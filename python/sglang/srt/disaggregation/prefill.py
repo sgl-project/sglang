@@ -621,14 +621,17 @@ class PrefillBootstrapQueue:
             return False
 
         req.time_stats.set_bootstrap_done_time()
-        decode_prefix_len = req.disagg_kv_sender.pop_decode_prefix_len()
+        self.init_sender(req, req.disagg_kv_sender.pop_decode_prefix_len())
+        req.pending_bootstrap = False
+        return True
+
+    def init_sender(self, req: Req, decode_prefix_len: int) -> None:
+        """Size the sender for the KV past the prefix decode already holds."""
         req.start_send_idx = decode_prefix_len
         # Base of the staging chunk grid (suffix-relative send coordinates).
         req.disagg_decode_prefix_len = decode_prefix_len
         num_pages = self._num_pages_to_send(req, decode_prefix_len)
         req.disagg_kv_sender.init(num_pages, req.metadata_buffer_index)
-        req.pending_bootstrap = False
-        return True
 
     def _num_pages_to_send(self, req: Req, decode_prefix_len: int) -> int:
         return kv_to_page_num(
@@ -1922,6 +1925,11 @@ class SchedulerDisaggregationPrefillMixin:
                     len(req.origin_input_ids),
                 )
             elif computed:
+                if get_parallel().pp_size > 1:
+                    # The loop processes this chunk's microbatch result later,
+                    # so its forward may still be writing the KV: the transfer
+                    # worker waits on the loop's event for its newest launch.
+                    req.disagg_kv_sender._next_send_wait_event = self.launch_event
                 self.send_kv(req)
 
             if self.chunked_req is not None:
@@ -1970,13 +1978,14 @@ class SchedulerDisaggregationPrefillMixin:
             return
         # Early-send issues the KV read before this step's forward is enqueued,
         # but under overlap scheduling the PRIOR step's prefill forward may still
-        # be writing these prefix pages on forward_stream. Record a completion
-        # event now so the transfer worker can wait on those writes before the
-        # RDMA read, instead of racing them.
+        # be writing these prefix pages on forward_stream: the transfer worker
+        # waits on an event recorded behind it. (Under PP this runs inside
+        # forward_stream_ctx, so the send's own index copy already follows
+        # every earlier forward.)
         if self.enable_overlap:
             ev = self.device_module.Event()
             ev.record(self.forward_stream)
-            req.disagg_kv_sender._early_send_wait_event = ev
+            req.disagg_kv_sender._next_send_wait_event = ev
         self.send_kv(req, end_idx=cached_end)
 
     def _pp_pd_early_send_enabled(self: Scheduler) -> bool:
@@ -2082,7 +2091,7 @@ class SchedulerDisaggregationPrefillMixin:
     ) -> None:
         if wait_event is not None:
             # Consumed by the first transfer chunk; the worker waits before reading.
-            req.disagg_kv_sender._early_send_wait_event = wait_event
+            req.disagg_kv_sender._next_send_wait_event = wait_event
         self._send_kv(
             req,
             len(req.origin_input_ids),
