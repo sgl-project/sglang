@@ -11,6 +11,7 @@ from xgrammar.structural_tag import (
     OptionalFormat,
     OrFormat,
     RegexFormat,
+    RepeatFormat,
     SequenceFormat,
     StarFormat,
     TagFormat,
@@ -325,6 +326,89 @@ def _restrict_schema_type(
     return _with_root_definitions(result, root_schema)
 
 
+def _length_constrained_string_format(
+    schema: Dict[str, Any],
+) -> Optional[Format]:
+    """Format for strings constrained only by ``minLength``/``maxLength``.
+
+    The ``qwen_xml`` JSON-schema string rule cannot keep the Kimi-K3 close
+    marker out of the value: with a length keyword it excludes nothing, so
+    ``<|close|>`` may appear inside the value and the server-side
+    ``<|close|>tools<|sep|>`` stop then truncates the tool call. Until
+    xgrammar keeps both length bounds and ``excludes`` (mlc-ai/xgrammar#989),
+    build the value from structural-tag formats instead: exactly
+    ``minLength`` characters that cannot start the close marker, then free
+    text that excludes it, capped at the remaining ``maxLength`` budget.
+
+    Trade-off: the counted prefix forbids ``<`` outright in the first
+    ``minLength`` characters, which is stricter than the schema (a ``<`` that
+    is not part of ``<|close|>`` would be legal there) but never looser. Once
+    ``minLength`` is reached the tail admits ``<`` again. Only schemas whose
+    keys are length bounds or annotations qualify; anything else (``pattern``,
+    ``format``, ``enum``, ``const``, ``$ref``, combiners, ...) keeps the
+    ``qwen_xml`` schema format. Unconstrained strings return ``None`` here so
+    the plain-string handling stays untouched.
+    """
+    if not set(schema).issubset(
+        {
+            "type",
+            "minLength",
+            "maxLength",
+            "title",
+            "description",
+            "default",
+            "examples",
+            "deprecated",
+            "readOnly",
+            "writeOnly",
+            "$comment",
+        }
+    ):
+        return None
+    min_length = schema.get("minLength", 0)
+    max_length = schema.get("maxLength")
+    if isinstance(min_length, bool) or not isinstance(min_length, int):
+        return None
+    if max_length is not None and (
+        isinstance(max_length, bool) or not isinstance(max_length, int)
+    ):
+        return None
+    if min_length < 0 or (max_length is not None and max_length < 0):
+        return None
+    if max_length is not None and max_length < min_length:
+        return None
+    if min_length == 0 and max_length is None:
+        return None
+
+    tail_max_chars = None if max_length is None else max_length - min_length
+    tail = AnyTextFormat(excludes=[_CLOSE_TOKEN], max_chars=tail_max_chars)
+    if min_length == 0:
+        return tail
+    prefix = _counted_non_close_chars(min_length)
+    return SequenceFormat(elements=[prefix, tail])
+
+
+# A spelled-out prefix costs ~21ms of one-time compile per character, so
+# only short prefixes are spelled out; longer ones fall back to a counted
+# repetition, which keeps compile cheap but costs ~200ms of extra bitmask
+# work spread over the last few fills before the count is reached.
+_SPELLED_OUT_PREFIX_LIMIT = 128
+
+
+def _counted_non_close_chars(count: int) -> Format:
+    """Exactly ``count`` characters, none of which is ``<``.
+
+    Spelling the characters out in a single regex keeps the per-token
+    bitmask cost flat (~0.01ms) all the way to the count; a counted
+    repetition instead costs ~6-47ms per fill over the last ~9 positions
+    before the count is reached, on every request. The spelled-out form is
+    therefore used whenever it is cheap enough to compile.
+    """
+    if count <= _SPELLED_OUT_PREFIX_LIMIT:
+        return RegexFormat(pattern="[^<]" * count)
+    return RepeatFormat(min=count, max=count, content=RegexFormat(pattern="[^<]"))
+
+
 def _value_format(
     schema: Union[bool, Dict[str, Any]],
     json_type: str,
@@ -359,6 +443,10 @@ def _value_format(
             nonnegative.pop("exclusiveMinimum", None)
             nonnegative["minimum"] = 0
             schema = {"anyOf": [negative, nonnegative]}
+    if json_type == "string" and isinstance(schema, dict):
+        length_format = _length_constrained_string_format(schema)
+        if length_format is not None:
+            return length_format
     return JSONSchemaFormat(
         json_schema=schema,
         style="qwen_xml" if json_type == "string" else "json",
