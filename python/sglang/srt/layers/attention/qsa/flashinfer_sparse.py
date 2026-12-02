@@ -30,7 +30,10 @@ prefill node, whose pool needs the same zero fill; the decode node cannot check 
 
 The wrapper plans capacity per batch size and binds the live tensor ABI on its
 first eager run; SGLang's CUDA-graph capture is preceded by two eager warmups,
-so every captured batch size is planned before capture.
+so every captured batch size is planned before capture. FlashInfer picks the
+kernel variant (split-KV fanout, scheduler) from the batch size, so an eager
+batch above the graph range can need one that no captured size compiled; it
+compiles on that first use and FlashInfer's JIT cache keeps it on disk.
 """
 
 from __future__ import annotations
