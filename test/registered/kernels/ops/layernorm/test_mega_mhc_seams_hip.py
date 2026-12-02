@@ -4,6 +4,7 @@ import unittest
 
 import torch
 
+from sglang.srt.environ import envs
 from sglang.srt.layers.layernorm import RMSNorm
 from sglang.srt.models import deepseek_v4_mhc as mhc
 from sglang.srt.utils import is_gfx95_supported, is_hip
@@ -99,6 +100,38 @@ class TestMegaMhcSeams(CustomTestCase):
         self._assert_passes_through(
             hc=_sublayer(seed=0), state=mhc.HcState(streams=pending)
         )
+
+    def test_closed_seam_passes_states_it_cannot_open_through(self):
+        """Decode and verify steps, an input or a triplet a previous post already
+        built, and an empty batch keep the unfused path."""
+        residual = torch.zeros(7, HC, H, device="cuda", dtype=torch.bfloat16)
+        stats = (
+            torch.zeros(7, HC, device="cuda"),
+            torch.zeros(7, HC, device="cuda"),
+            torch.zeros(7, HC, HC, device="cuda"),
+        )
+        cases = {
+            "not extend": (mhc.HcState(streams=residual), False),
+            "input set": (
+                mhc.HcState(streams=residual, input=mhc.HcNormed(residual[:, 0])),
+                True,
+            ),
+            "stats set": (mhc.HcState(streams=residual, stats=stats), True),
+            "zero rows": (mhc.HcState(streams=residual[:0]), True),
+        }
+        hc = _sublayer(seed=0)
+        for name, (state, extend) in cases.items():
+            with self.subTest(name):
+                self._assert_passes_through(hc=hc, state=state, extend=extend)
+
+    def test_closed_seam_gate_needs_the_switch_and_a_fusable_norm(self):
+        hc = _sublayer(seed=0)
+        with envs.SGLANG_OPT_DSV41_MEGA_MHC_PREFILL.override(False):
+            self.assertFalse(mhc.can_use_mega_closed_seam(hc))
+        with envs.SGLANG_OPT_DSV41_MEGA_MHC_PREFILL.override(True):
+            self.assertTrue(mhc.can_use_mega_closed_seam(hc))
+            hc.norm.weight.data = hc.norm.weight.data.float()
+            self.assertFalse(mhc.can_use_mega_closed_seam(hc))
 
 
 if __name__ == "__main__":
