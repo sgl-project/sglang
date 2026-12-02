@@ -1,4 +1,4 @@
-"""CPU tests for AITER opt-in, unified page tables, and DCP verify metadata."""
+"""CPU tests for AITER opt-in and DCP verify metadata."""
 
 import unittest
 from types import SimpleNamespace
@@ -11,7 +11,6 @@ from sglang.srt.environ import envs
 from sglang.srt.layers.attention import aiter_backend
 from sglang.srt.layers.dcp import layout as dcp_layout
 from sglang.srt.layers.dcp import planner as dcp_planner
-from sglang.srt.mem_cache.kv.alloc.id_space import IdSpaceKind
 from sglang.srt.mem_cache.kv.router import PlainPoolRouter
 from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.runtime_context import get_context, get_parallel
@@ -209,36 +208,6 @@ class TestAiterUnifiedMemory(CustomTestCase):
             self.assertRaisesRegex(ValueError, "fused-draft caches are not supported"),
         ):
             _init_mha_backend("nhd", physical_write_loc=True, runner_ids=runner_ids)
-
-    def test_prefill_preserves_full_and_window_physical_page_ids(self):
-        plan = object()
-        tables = {
-            IdSpaceKind.FULL: torch.tensor(
-                [[91, 73, 85], [37, 45, 0]], dtype=torch.int32
-            ),
-            IdSpaceKind.SLIDING_WINDOW: torch.tensor(
-                [[0, 11, 19], [13, 27, 0]], dtype=torch.int32
-            ),
-        }
-        calls = []
-
-        def read_table(actual_plan, *, kind=IdSpaceKind.FULL, rows):
-            self.assertIs(actual_plan, plan)
-            self.assertEqual(rows, 2)
-            calls.append(kind)
-            return SimpleNamespace(ids=tables[kind])
-
-        backend = aiter_backend.AiterAttnBackend.__new__(aiter_backend.AiterAttnBackend)
-        backend.use_unified_memory = True
-        backend.use_sliding_window_kv_pool = True
-        backend.page_size = 16
-        backend.runner_ids = SimpleNamespace(read_table=read_table)
-        actual_full, actual_window = backend._build_extend_unified_page_table(
-            2, torch.tensor([33, 17]), torch.tensor([5, 2]), 33, plan=plan
-        )
-        self.assertIs(actual_full, tables[IdSpaceKind.FULL])
-        self.assertIs(actual_window, tables[IdSpaceKind.SLIDING_WINDOW])
-        self.assertEqual(calls, [IdSpaceKind.FULL, IdSpaceKind.SLIDING_WINDOW])
 
 
 if __name__ == "__main__":

@@ -530,9 +530,9 @@ class TestFusedDraftWindowMetadata(CustomTestCase):
         """BUG REGRESSION. With the draft backend lists gone, an aiter draft
         fused into the window sub-pool failed at init asking its pool for a
         full view, and a mixed draft later read a static full -> window slot
-        table its pool does not have. AITER now reads the routed views' layout,
-        rejects fused drafts at init even with unified memory enabled, and
-        guards the untranslated path against pools that need translated IDs."""
+        table its pool does not have. aiter now reads the layout of the views
+        the pool routes to, and refuses at init a pool that takes physical
+        write ids, which its window path cannot read."""
         self._fixture(64, 128)
         pool = self.bound_pool
         self.assertIsNone(pool.layer_router.sub_pool(IdSpaceKind.FULL))
@@ -546,9 +546,8 @@ class TestFusedDraftWindowMetadata(CustomTestCase):
         window pool, so a guard on the window pool alone let it through; its
         normal prefill then gathered the cached prefix's ids straight from the
         request table, which hold virtual ids, for KV stored at physical ids.
-        With a moved prefix the two differ and the draft read other rows.
-        AITER rejects fused drafts at init even with unified memory enabled;
-        the untranslated path rejects pools that need translated IDs."""
+        With a moved prefix the two differ and the draft read other rows. aiter
+        now refuses at init any pool that takes physical write ids."""
         placement = place_fused_draft(
             profile=DraftKVProfile(
                 num_layers=1,

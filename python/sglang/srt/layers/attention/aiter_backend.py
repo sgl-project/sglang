@@ -955,23 +955,16 @@ class AiterAttnBackend(AttentionBackend):
             if not envs.SGLANG_ENABLE_AITER_UNIFIED_MEMORY.get():
                 raise RuntimeError(
                     "AITER unified memory is experimental and disabled by default. "
-                    "Set SGLANG_ENABLE_AITER_UNIFIED_MEMORY=1 only with the AITER "
-                    "fixes listed in the unified-memory documentation."
+                    "Set SGLANG_ENABLE_AITER_UNIFIED_MEMORY=1 to opt in."
                 )
             if (
                 not self.runner_ids.reads_are_translated
                 or self.runner_ids.is_fused_draft
-                or self.use_mla
-                or self.kv_cache_is_vectorized_5d
                 or self.input_dtype != torch.bfloat16
-                or self.kv_cache_dtype not in (torch.bfloat16, fp8_dtype)
-                or self.head_dim != self.v_head_dim
             ):
                 raise ValueError(
-                    "AITER unified memory requires translated MHA, BF16 queries "
-                    "and BF16 or native FP8 KV, "
-                    "equal K/V head dimensions; MLA, "
-                    "vectorized and fused-draft caches are not supported."
+                    "AITER unified memory requires translated reads and BF16 queries; "
+                    "fused-draft caches are not supported."
                 )
             from sglang.kernels.ops.kvcache.kvcache import can_use_store_cache
 
@@ -4119,19 +4112,15 @@ class AiterAttnBackend(AttentionBackend):
                         swa_page_table = self.cuda_graph_swa_page_table
 
                     if self.use_unified_memory:
-                        for kind, out in (
-                            (IdSpaceKind.FULL, kv_indices),
-                            (IdSpaceKind.SLIDING_WINDOW, swa_page_table),
-                        ):
-                            if out is None:
-                                continue
-                            self.runner_ids.copy_page_table(plan, kind=kind, out=out)
-                            table = self.runner_ids.read_table(
-                                plan, kind=kind, rows=out.shape[0]
+                        self.runner_ids.copy_page_table(
+                            plan, kind=IdSpaceKind.FULL, out=kv_indices
+                        )
+                        if swa_page_table is not None:
+                            self.runner_ids.copy_page_table(
+                                plan,
+                                kind=IdSpaceKind.SLIDING_WINDOW,
+                                out=swa_page_table,
                             )
-                            # Preserve a cached table that aliases this buffer.
-                            # The producer clears interior tails and padded rows.
-                            out[:, table.ids.shape[1] :].zero_()
                     elif spec_info is not None:
                         self._build_unified_page_table_from_spec(
                             spec_info,

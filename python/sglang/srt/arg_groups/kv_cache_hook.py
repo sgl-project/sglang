@@ -1034,14 +1034,11 @@ def handle_page_major_kv_layout(server_args: Any):
     if "aiter" in backends and not use_mla_backend(server_args):
         assert envs.SGLANG_ENABLE_AITER_UNIFIED_MEMORY.get(), (
             "AITER unified memory is experimental and disabled by default. "
-            "Set SGLANG_ENABLE_AITER_UNIFIED_MEMORY=1 only with the AITER "
-            "fixes listed in the unified-memory documentation."
+            "Set SGLANG_ENABLE_AITER_UNIFIED_MEMORY=1 to opt in."
         )
-        # Unified attention consumes translated full and window page tables.
         assert not model_config.has_asymmetric_kv, (
             "--enable-unified-memory with aiter requires equal K/V head dimensions."
         )
-        # Auto is checked against the actual query/KV dtypes by the backend.
         assert cfg.dtype in ("auto", "bfloat16") and cfg.kv_cache_dtype in (
             "auto",
             "bf16",
