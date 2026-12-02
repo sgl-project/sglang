@@ -130,7 +130,9 @@ def batch(mode, bs, rows):
     )
 
 
-def install(*, archs, lookups=None, is_load_observed=False, model_type="fake"):
+def install(
+    *, archs, lookups=None, is_load_observed=False, model_type="fake", backend=BACKEND
+):
     """install_monokernel_forward on an Lm, as rank 0 of two whose gathered lookups
     are lookups, or as the only rank."""
     lm = Lm()
@@ -139,7 +141,7 @@ def install(*, archs, lookups=None, is_load_observed=False, model_type="fake"):
     gather = {"return_value": lookups} if lookups else {"side_effect": lambda x: [x]}
     gpu = SimpleNamespace(multi_processor_count=256)
     with (
-        patch.object(binding, "_backend", return_value=BACKEND),
+        patch.object(binding, "_backend", return_value=backend),
         patch.object(binding, "device_isa", return_value="gfx950"),
         patch.object(binding, "_gather_tp", **gather),
         patch.object(torch.cuda, "current_device", return_value=0),
@@ -180,6 +182,10 @@ class TestMonokernelFramework(CustomTestCase):
         registry_patch = patch.dict(registry._REGISTRY, clear=True)
         registry_patch.start()
         self.addCleanup(registry_patch.stop)
+        # the tests stub torch.cuda: keep the binding on it on hosts with an XPU
+        device_patch = patch.object(binding, "_device_module", return_value=torch.cuda)
+        device_patch.start()
+        self.addCleanup(device_patch.stop)
         registry.register(backend=BACKEND, architecture=ARCH, path=f"{__name__}:SPEC")
         registry.register(
             backend=BACKEND, architecture="Unchecked", path=f"{__name__}:UNCHECKED"
@@ -383,6 +389,69 @@ class TestMonokernelFramework(CustomTestCase):
         # hf_config: it keeps its forward instead of reaching the model checks
         lm = install(archs=["Unchecked"], is_load_observed=True, model_type="other")
         self.assertNotIn("forward", vars(lm))
+
+    def test_an_eagle_chain_draft_runs_decode_steps(self):
+        # an EAGLE / NEXTN drafter's loop runs decode steps of one token a request
+        registry.register(
+            backend=BACKEND, architecture="Draft", path=f"{__name__}:ONE_TOKEN_DRAFT"
+        )
+        publish(
+            ServerArgs(
+                model_path="dummy",
+                enable_amd_monokernel=True,
+                speculative_algorithm="EAGLE",
+                speculative_num_steps=3,
+                speculative_eagle_topk=1,
+                speculative_num_draft_tokens=4,
+                disable_cuda_graph=True,
+            ),
+            role="test",
+        )
+        self.addCleanup(reset_context)
+        lm = install(archs=["Draft"], is_load_observed=True)
+        self.assertEqual(lm(torch.zeros(1), None, batch("decode", 2, 2)), "mono")
+        self.assertEqual(
+            lm(torch.zeros(1), None, batch("target_verify", 2, 2)), "normal"
+        )
+
+    def test_a_chain_draft_serves_draft_extend_steps_on_xpu_only(self):
+        # the draft extend step (the verified positions, draft-width rows a request)
+        # routes on a backend whose plugin runs it; elsewhere it keeps the model's
+        # forward, as before
+        publish(
+            ServerArgs(
+                model_path="dummy",
+                enable_amd_monokernel=True,
+                speculative_algorithm="EAGLE",
+                speculative_num_steps=3,
+                speculative_eagle_topk=1,
+                speculative_num_draft_tokens=4,
+                disable_cuda_graph=True,
+            ),
+            role="test",
+        )
+        self.addCleanup(reset_context)
+        for backend, want in ((BACKEND, "normal"), ("xpu", "mono")):
+            with self.subTest(backend=backend):
+                registry.register(
+                    backend=backend,
+                    architecture="Draft",
+                    path=f"{__name__}:ONE_TOKEN_DRAFT",
+                )
+                lm = install(archs=["Draft"], is_load_observed=True, backend=backend)
+                # widths (1, 2, 4, 6, 12): 4 rows is 1 request, 12 rows is 3
+                for bs, rows, route in ((1, 4, want), (3, 12, want), (2, 8, "normal")):
+                    step = batch("draft_extend_v2", bs, rows)
+                    self.assertEqual(lm(torch.zeros(1), None, step), route, (bs, rows))
+                self.assertEqual(
+                    lm(torch.zeros(1), None, batch("decode", 2, 2)), "mono"
+                )
+        # the draft's keys: a verify width other than the extend's is no key
+        keys = binding._draft_extend_keys(backend="xpu", widths=WIDTHS, sizes={1, 2})
+        self.assertEqual(
+            sorted((k.forward_mode, k.batch_size, k.tokens_per_request) for k in keys),
+            [("draft_extend", 1, 4)],
+        )
 
     def test_every_rank_takes_the_same_lookup_branch(self):
         # every rank refuses together: one returning alone would hang its peers

@@ -284,6 +284,12 @@ def _set_xpu_ccl_defaults() -> None:
     # oneCCL reads this when the first communicator is created. On Arc Pro B70 (TP4,
     # PCIe) it cuts graph-mode decode-size all-reduces from 17-26 us to 15-16 us
     # and leaves prefill-size ones unchanged; a user-set value wins.
+    # With the XPU monokernels the path stays off: their decode graphs give wrong
+    # tokens (a repeated token) when the all-reduces around the monokernel use it;
+    # eager steps and the default path are fine.
+    if getattr(get_exec().kernel, "enable_xpu_monokernel", False):
+        os.environ.setdefault("CCL_SYCL_ALLREDUCE_ARC", "0")
+        return
     if "Arc" in torch.xpu.get_device_name():
         os.environ.setdefault("CCL_SYCL_ALLREDUCE_ARC", "1")
 
