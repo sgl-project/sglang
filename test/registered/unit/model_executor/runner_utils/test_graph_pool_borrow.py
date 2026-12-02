@@ -36,6 +36,16 @@ class TestGraphPoolBorrow(CustomTestCase):
         stack = contextlib.ExitStack()
         self.addCleanup(stack.close)
         stack.enter_context(pool.get_resources().override(graph_pool_borrow=self.state))
+        # The DFLASH pre-warm reads the PD role, the DP layout and the PP width.
+        self.disagg = SimpleNamespace(disaggregation_mode="null")
+        stack.enter_context(
+            patch.object(dflash_worker_v2, "get_disagg", return_value=self.disagg)
+        )
+        stack.enter_context(
+            get_parallel().override(
+                attn_dp_enabled=False, pp_size=1, pp_max_micro_batch_size=None
+            )
+        )
 
     def tearDown(self):
         if torch.cuda.is_available():
@@ -927,11 +937,6 @@ class TestGraphPoolBorrow(CustomTestCase):
             envs.SGLANG_ENABLE_GRAPH_POOL_BORROW.override(False),
             patch.object(
                 dflash_worker_v2,
-                "get_parallel",
-                return_value=SimpleNamespace(attn_dp_enabled=False),
-            ),
-            patch.object(
-                dflash_worker_v2,
                 "compute_dflash_sampling_correct_drafts_and_bonus",
                 rehearse,
             ),
@@ -1093,11 +1098,6 @@ class TestGraphPoolBorrow(CustomTestCase):
             envs.SGLANG_ENABLE_GRAPH_POOL_BORROW.override(False),
             patch.object(
                 dflash_worker_v2,
-                "get_parallel",
-                return_value=SimpleNamespace(attn_dp_enabled=False),
-            ),
-            patch.object(
-                dflash_worker_v2,
                 "compute_dflash_sampling_correct_drafts_and_bonus",
                 rehearse,
             ),
@@ -1110,6 +1110,102 @@ class TestGraphPoolBorrow(CustomTestCase):
                 worker.prewarm_sampling()
         self.assertEqual(len(calls), 3)
         self.assertIsNone(worker.model_runner.sampling_prewarm_result)
+
+    @unittest.skipUnless(torch.cuda.is_available(), "requires CUDA")
+    def test_dflash_prewarm_rehearses_a_batch_past_the_largest_graph(self):
+        """With more running slots than the largest decode graph, the pre-warm's
+        graph batch is capped at the graph, but a batch up to the running limit
+        still verifies, eagerly: that batch is the one rehearsed, on a matrix of
+        its own, and its logits are what KV sizing holds back."""
+        shared = GraphSharedOutput(device=torch.device("cuda"), max_rows=8)
+        buffer = shared.get_logits_buffer(32, rows=8)
+        worker = self._dflash_prewarm_worker(graph_shared_output=shared)
+        # Graphs up to 2 requests (8 logits rows), 4 running slots.
+        worker.model_runner.max_running_requests = 4
+        worker.model_runner.max_decode_logits_rows = lambda: 8
+
+        seen, result = self._rehearse_logits(worker)
+
+        self.assertEqual([tuple(logits.shape) for logits, _ in seen], [(16, 32)] * 2)
+        for logits, _ in seen:
+            self.assertNotEqual(logits.data_ptr(), buffer.data_ptr())
+        # 4 requests x 4 draft tokens x 32 vocab x 4 bytes.
+        self.assertEqual(result.sampling_input_bytes, 4 * 4 * 32 * 4)
+
+    @unittest.skipUnless(torch.cuda.is_available(), "requires CUDA")
+    def test_dflash_prewarm_rehearses_the_running_limit_under_dp_attention(self):
+        """The running limit is per DP worker already, and a rank's batch past
+        the largest graph verifies eagerly like any other: same rehearsal."""
+        shared = GraphSharedOutput(device=torch.device("cuda"), max_rows=8)
+        worker = self._dflash_prewarm_worker(graph_shared_output=shared)
+        worker.model_runner.max_running_requests = 4
+        worker.model_runner.max_decode_logits_rows = lambda: 8
+
+        with get_parallel().override(attn_dp_enabled=True):
+            seen, result = self._rehearse_logits(worker)
+
+        self.assertEqual([tuple(logits.shape) for logits, _ in seen], [(16, 32)] * 2)
+        self.assertEqual(result.sampling_input_bytes, 4 * 4 * 32 * 4)
+
+    @unittest.skipUnless(torch.cuda.is_available(), "requires CUDA")
+    def test_dflash_prewarm_stops_at_the_pipeline_micro_batch(self):
+        """Under pipeline parallelism a stage's batch is capped at the
+        micro-batch (the running limit split over the stages unless set), so a
+        batch past the largest graph that the cap rules out is not rehearsed."""
+        cases = [
+            # (pp_size, pp_max_micro_batch_size, eager batch rehearsed)
+            (2, None, 0),  # 4 running slots over 2 stages: batches of 2, all graphed
+            (2, 3, 3),  # an explicit cap of 3 leaves one batch past the graph
+            (1, None, 4),  # no pipeline: the running limit itself
+        ]
+        for pp_size, micro_batch, eager_bs in cases:
+            with self.subTest(pp_size=pp_size, micro_batch=micro_batch):
+                shared = GraphSharedOutput(device=torch.device("cuda"), max_rows=8)
+                buffer = shared.get_logits_buffer(32, rows=8)
+                worker = self._dflash_prewarm_worker(graph_shared_output=shared)
+                worker.model_runner.max_running_requests = 4
+                worker.model_runner.max_decode_logits_rows = lambda: 8
+
+                with get_parallel().override(
+                    pp_size=pp_size, pp_max_micro_batch_size=micro_batch
+                ):
+                    seen, result = self._rehearse_logits(worker)
+
+                on_buffer = [
+                    logits.data_ptr() == buffer.data_ptr() for logits, _ in seen
+                ]
+                self.assertEqual(on_buffer, [eager_bs == 0] * 2)
+                self.assertEqual(result.sampling_input_bytes, eager_bs * 4 * 32 * 4)
+
+    def test_dflash_prewarm_skips_the_verify_rehearsal_on_a_prefill_server(self):
+        """A PD prefill server serves no verify round and captures no
+        target-verify graph: rehearsing one would demand a logits matrix at
+        startup for a round that never runs."""
+        self.disagg.disaggregation_mode = "prefill"
+        plain = object()  # what the runner's own pre-warm returns
+        worker = self._dflash_prewarm_worker(
+            graph_shared_output=object(),
+            decode_cuda_graph_runner=None,
+            prewarm_sampling=lambda: plain,
+        )
+
+        def rehearse(**kwargs):
+            raise AssertionError("verify sampling rehearsed on a prefill server")
+
+        with (
+            patch.object(dflash_worker_v2, "is_cuda", return_value=True),
+            patch.object(
+                dflash_worker_v2,
+                "is_dflash_sampling_verify_available",
+                return_value=True,
+            ),
+            patch.object(
+                dflash_worker_v2,
+                "compute_dflash_sampling_correct_drafts_and_bonus",
+                rehearse,
+            ),
+        ):
+            self.assertIs(worker.prewarm_sampling(), plain)
 
     @unittest.skipUnless(torch.cuda.is_available(), "requires CUDA")
     def test_dflash_prewarm_oom_names_the_fix(self):

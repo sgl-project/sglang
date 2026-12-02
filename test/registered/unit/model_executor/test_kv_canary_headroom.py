@@ -41,6 +41,7 @@ class TestCanaryHeadroom(CustomTestCase):
         eager_gap=False,
         pool=None,
         draft_pools=None,
+        sampling_input_gib=0,
     ):
         config = MemoryPoolConfig(max_total_num_tokens=1024)
         if pool is None:
@@ -57,7 +58,10 @@ class TestCanaryHeadroom(CustomTestCase):
             mem_fraction_static=0.875,
             max_running_requests=16 if eager_gap else None,
             model_config=SimpleNamespace(is_multimodal=False),
-            sampling_prewarm_result=SimpleNamespace(sampling_headroom_bytes=6 * _GIB),
+            sampling_prewarm_result=SimpleNamespace(
+                sampling_input_bytes=sampling_input_gib * _GIB,
+                sampling_headroom_bytes=6 * _GIB,
+            ),
             canary_manager=target,
             kv_cache_configurator=Mock(),
             max_total_num_tokens=1_000_000,
@@ -134,6 +138,19 @@ class TestCanaryHeadroom(CustomTestCase):
                 self.assertEqual(
                     self._resize(
                         None, (None,), graph_borrow=graph_borrow, eager_gap=eager_gap
+                    ),
+                    (20 - headroom - 1 + 2) * _GIB,
+                )
+
+    def test_borrowing_still_reserves_the_logits_a_sampling_round_allocates(self):
+        """Borrowing serves the sampling temporaries out of graph storage, but a
+        logits matrix a verify round allocates itself (eager, or after a
+        deferred gather) comes from the regular allocator: it stays reserved."""
+        for graph_borrow, headroom in ((True, 5), (False, 6)):
+            with self.subTest(graph_borrow=graph_borrow):
+                self.assertEqual(
+                    self._resize(
+                        None, (None,), graph_borrow=graph_borrow, sampling_input_gib=5
                     ),
                     (20 - headroom - 1 + 2) * _GIB,
                 )

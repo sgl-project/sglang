@@ -59,6 +59,7 @@ from sglang.srt.model_loader.weight_utils import get_pp_stage_load_group
 from sglang.srt.models.dflash import DFlashMLAAttention
 from sglang.srt.platforms import current_platform
 from sglang.srt.runtime_context import (
+    get_disagg,
     get_exec,
     get_memory,
     get_parallel,
@@ -1121,12 +1122,26 @@ class DFlashWorkerV2(BaseSpecWorker):
         self.draft_model_runner.capture_tail_hooks.append(prefetch.capture_tail_hook)
 
     def _prewarm_batch_size(self, block_size: int) -> int:
-        """Largest batch the non-greedy verify path can see in one step."""
+        """Largest verify batch a decode graph replays (what the shared logits
+        buffer holds), within the running limit."""
         bs = self.model_runner.max_decode_logits_rows() // block_size
         max_running_requests = self.model_runner.max_running_requests
         if max_running_requests is not None:
             bs = min(bs, int(max_running_requests))
         return max(1, bs)
+
+    def _running_batch_limit(self, bs: int) -> int:
+        """Largest verify batch the scheduler can form: its running limit (per
+        DP worker already), or under pipeline parallelism the micro-batch cap,
+        which the scheduler defaults to the running limit split over the stages."""
+        running = int(self.model_runner.max_running_requests or bs)
+        parallel = get_parallel()
+        if parallel.pp_size > 1:
+            running = min(
+                running,
+                parallel.pp_max_micro_batch_size or max(running // parallel.pp_size, 1),
+            )
+        return running
 
     def _measure_sampling_peak(
         self,
@@ -1170,21 +1185,22 @@ class DFlashWorkerV2(BaseSpecWorker):
             return None
         return shared_output
 
-    def _largest_eager_verify_batch(self, bs: int) -> int:
-        """The largest batch up to `bs` whose verify runs eagerly for its size
+    def _largest_eager_verify_batch(self, limit: int) -> int:
+        """The largest batch up to `limit` whose verify runs eagerly for its size
         (DecodeCudaGraphRunner.can_run_graph), with logits of its own rather than
-        the shared buffer; 0 when every batch up to `bs` replays a graph. A
+        the shared buffer; 0 when every batch up to `limit` replays a graph. A
         backend that replays any size without padding is over-counted, on the
         safe side; rarer eager rounds (embedding overrides) are not modelled."""
         runner = getattr(self.model_runner, "decode_cuda_graph_runner", None)
         if runner is None:
-            # No decode graph is captured (yet): every batch verifies eagerly.
-            return bs
+            # No decode graph was captured: every batch verifies eagerly.
+            return limit
         if runner.disable_padding:
             # Without padding, only a captured batch size replays a graph.
             captured = set(runner.capture_bs)
-            return max((b for b in range(1, bs + 1) if b not in captured), default=0)
-        return bs if bs > max(runner.capture_bs) else 0
+            return max((b for b in range(1, limit + 1) if b not in captured), default=0)
+        # Padded: any batch up to the largest graph replays one.
+        return limit if limit > max(runner.capture_bs) else 0
 
     def _rehearsal_free_bytes(self) -> Tuple[int, int]:
         """Free device memory, and memory PyTorch holds cached but unused."""
@@ -1352,26 +1368,32 @@ class DFlashWorkerV2(BaseSpecWorker):
             not self._hosts_draft
             or not (is_cuda() or is_gfx95_supported())
             or not is_dflash_sampling_verify_available()
+            # A PD prefill server serves no verify round (its target-verify
+            # graphs are not captured either).
+            or get_disagg().disaggregation_mode == "prefill"
         ):
             return self.model_runner.prewarm_sampling()
 
         block_size = int(self.block_size)
         vocab_size = self.model_config.vocab_size
+        # The largest batch a decode graph replays, and the largest batch the
+        # scheduler can form: a batch between the two still runs, eagerly.
         bs = self._prewarm_batch_size(block_size)
         free_before = self._rehearsal_free_bytes()
         shared_output = self._verify_logits_shared_output(bs * block_size)
+        eager_bs = self._largest_eager_verify_batch(self._running_batch_limit(bs))
 
         # Each kind of verify round serving can run is rehearsed for real: the
-        # full batch, and the largest batch that verifies eagerly, which makes a
-        # logits matrix of its own even when graph rounds use the buffer. With
-        # the KV cache already sized, a round that does not fit fails here; with
-        # post-capture sizing, the largest measured need is what it holds back.
-        rounds = [(bs, shared_output)]
-        if shared_output is not None:
-            eager_bs = self._largest_eager_verify_batch(bs)
-            if eager_bs == bs:
-                rounds = [(bs, None)]
-            elif eager_bs:
+        # largest graph batch, and the largest batch that verifies eagerly, which
+        # makes a logits matrix of its own even when graph rounds use the buffer.
+        # With the KV cache already sized, a round that does not fit fails here;
+        # with post-capture sizing, the largest measured need is held back.
+        if shared_output is None or eager_bs >= bs:
+            # One round on a matrix of its own covers the graph rounds too.
+            rounds = [(max(bs, eager_bs), None)]
+        else:
+            rounds = [(bs, shared_output)]
+            if eager_bs:
                 rounds.append((eager_bs, None))
 
         measured = [
