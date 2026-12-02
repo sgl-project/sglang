@@ -2,6 +2,7 @@
 title: GLM-5.1
 metatags:
     description: "Deploy GLM-5.1 with SGLang on NVIDIA H100/H200/B300/GB300, AMD MI300X/MI325X/MI355X, and Ascend Atlas 800I A3 NPUs."
+modalities: [text]
 ---
 
 ## 1. Model Introduction

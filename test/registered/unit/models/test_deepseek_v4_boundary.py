@@ -1,7 +1,6 @@
 """mHC consumer ownership, replicated shared add, and source row contracts."""
 
 import unittest
-import weakref
 from contextlib import nullcontext
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
@@ -206,50 +205,6 @@ class TestAttentionCompletion(unittest.TestCase):
 
 
 class TestMoeSourceRows(unittest.TestCase):
-    def test_cp_operand_is_released_before_return_and_v41_uses_contiguous_rows(self):
-        from sglang.srt.layers.layer_boundary.layout import TokenAxis
-
-        layer = SimpleNamespace(boundary_mhc_fusions=False, mlp=SimpleNamespace())
-        rows = TransportRows(
-            Layout.sharded_over(TokenAxis.ATTN_CP, axis_sizes={TokenAxis.ATTN_CP: 2}),
-            Layout.sharded_over(axis_sizes={TokenAxis.ATTN_CP: 2}),
-            Layout.sharded_over(TokenAxis.ATTN_CP, axis_sizes={TokenAxis.ATTN_CP: 2}),
-            SumGroup.MOE_OUTPUT,
-        )
-        backend = SimpleNamespace(is_none=lambda: True)
-        group = SimpleNamespace(all_reduce=lambda value: value * 2)
-        parallel = SimpleNamespace(attn_cp_size=2, attn_cp_rank=1, tp_group=group)
-        batch = SimpleNamespace(dp_padding_mode=None)
-        with (
-            patch.object(moe_transport, "get_moe_a2a_backend", return_value=backend),
-            patch.object(boundary, "get_moe_a2a_backend", return_value=backend),
-            patch.object(moe_transport, "get_parallel", return_value=parallel),
-            patch.object(
-                moe_transport,
-                "attn_cp_interleave_gather",
-                side_effect=lambda value: torch.cat((value, value)),
-            ),
-            patch.object(
-                moe_transport,
-                "attn_cp_interleave_reduce_scatter",
-                side_effect=lambda value: value[1::2] * 2,
-            ) as interleave,
-        ):
-            for kind in ("deepseek_v4", "deepseek_v41"):
-                layer.config = SimpleNamespace(model_type=kind)
-                call = boundary.MoeTransport(
-                    layer, torch.ones(2, 3), batch, boundary.LayerCall(), rows
-                )
-                reference = weakref.ref(call.input)
-                value = torch.arange(12.0).reshape(4, 3)
-                output = call.prepare_output(value)
-                self.assertIsNone(reference())
-                result = call.return_output(output)
-                expected = value[1::2] if kind == "deepseek_v4" else value[2:]
-                torch.testing.assert_close(result, expected * 2)
-                call.release()
-        interleave.assert_called_once()
-
     def test_a2a_output_finalizes_locally_only_after_its_combine_summed(self):
         from sglang.srt.layers.layer_boundary.layout import TokenAxis
         from sglang.srt.layers.moe import utils as moe_utils

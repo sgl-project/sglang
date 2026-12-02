@@ -886,6 +886,55 @@ def _mask_dp_pad_topk_ids_kernel(
         tl.store(topk_ids_ptr + row * TOPK + offs, -1, mask=offs < TOPK)
 
 
+@triton.jit
+def _mask_zero_rows_topk_ids_kernel(
+    hidden_ptr,
+    topk_ids_ptr,
+    stride_h,
+    fill_id,
+    PREFIX: tl.constexpr,
+    TOPK: tl.constexpr,
+    BLOCK: tl.constexpr,
+):
+    row = tl.program_id(0).to(tl.int64)
+    x = tl.load(hidden_ptr + row * stride_h + tl.arange(0, PREFIX)).to(tl.float32)
+    if tl.max(tl.abs(x), axis=0) == 0.0:
+        offs = tl.arange(0, BLOCK)
+        tl.store(topk_ids_ptr + row * TOPK + offs, fill_id, mask=offs < TOPK)
+
+
+def mask_zero_hidden_moe_topk_ids(
+    hidden_states: torch.Tensor, topk_ids: torch.Tensor, fill_id: int
+) -> None:
+    """Route rows whose hidden prefix is all zero to ``fill_id`` in place.
+
+    The HIP MAX_LEN DP gather zero-fills every rank's pad rows before the gather
+    (``dp_gather_replicate_zero_pad`` / ``_mask_dp_pad_rows``), while the decode
+    graph's per-rank counts are the bucket size, so a zero row is the only pad mark
+    that survives replay; a normalized real row is never zero.
+    """
+    rows, topk = topk_ids.shape
+    prefix = 512
+    if (
+        rows == 0
+        or hidden_states.shape[0] != rows
+        or hidden_states.shape[-1] < prefix
+        or hidden_states.stride(-1) != 1
+        or not topk_ids.is_contiguous()
+    ):
+        return
+    _mask_zero_rows_topk_ids_kernel[(rows,)](
+        hidden_states,
+        topk_ids,
+        hidden_states.stride(0),
+        fill_id,
+        PREFIX=prefix,
+        TOPK=topk,
+        BLOCK=triton.next_power_of_2(topk),
+        num_warps=2,
+    )
+
+
 def mask_dp_pad_moe_topk_ids(topk_ids: torch.Tensor) -> None:
     """Set MAX_LEN pad rows' (post-translation, local) topk_ids to -1 in place.
 
@@ -931,14 +980,18 @@ def _dp_gather_via_all_gatherv_fp8(
     dequantize back to exact zeros — the MoE-tail invariant is preserved.
     The combine leg (reduce_scatterv) stays bf16: NCCL SUM cannot run on fp8."""
     from sglang.kernels.ops.quantization.fp8_kernel import (
+        _per_token_group_quant_8bit_raw,
         sglang_per_token_group_quant_fp8,
     )
 
     rows = global_tokens.shape[0]
     hidden = global_tokens.shape[-1]
-    q, s = sglang_per_token_group_quant_fp8(
-        local_real.contiguous(), _DP_GATHER_FP8_GROUP
+    # sglang_per_token_group_quant_fp8 ends in a CUDA-only JIT kernel; the triton
+    # one keeps the same row-major fp32 group-128 scales the dequant below reads.
+    quant = (
+        _per_token_group_quant_8bit_raw if _is_hip else sglang_per_token_group_quant_fp8
     )
+    q, s = quant(local_real.contiguous(), _DP_GATHER_FP8_GROUP)
     gq, gs = _get_dp_gather_fp8_bufs(rows, hidden, global_tokens.device)
     tp_group = get_parallel().tp_group
     tp_group.all_gatherv(q.view(torch.uint8), sizes=sizes, output=gq)
@@ -1102,6 +1155,61 @@ def _dp_gather(
         _dp_gather_via_all_reduce(
             global_tokens, local_tokens, forward_batch, is_partial
         )
+
+
+@triton.jit
+def _copy_rows_zero_pad_kernel(
+    src_ptr,
+    dst_ptr,
+    n_real_ptr,
+    HIDDEN: tl.constexpr,
+    BLOCK: tl.constexpr,
+):
+    row = tl.program_id(0).to(tl.int64)
+    offs = tl.program_id(1) * BLOCK + tl.arange(0, BLOCK)
+    mask = offs < HIDDEN
+    if row < tl.load(n_real_ptr):
+        v = tl.load(src_ptr + row * HIDDEN + offs, mask=mask)
+    else:
+        v = tl.zeros([BLOCK], dtype=dst_ptr.dtype.element_ty)
+    tl.store(dst_ptr + row * HIDDEN + offs, v, mask=mask)
+
+
+def dp_gather_replicate_zero_pad(
+    global_tokens: torch.Tensor,
+    local_tokens: torch.Tensor,
+    forward_batch: ForwardBatch,
+) -> bool:
+    """dp_gather_replicate of MAX_LEN rows whose pad rows (from
+    forward_batch.num_token_non_padded on) go out as zeros, the masking done by the
+    kernel that stages the rows into the aiter all-gather's registered pool. False
+    (nothing gathered) where that path does not apply."""
+    n_real = forward_batch.num_token_non_padded
+    if (
+        not envs.SGLANG_HIP_DP_FUSED_PAD_GATHER.get()
+        or n_real is None
+        or not isinstance(n_real, torch.Tensor)
+        or forward_batch.dp_padding_mode is None
+        or not forward_batch.dp_padding_mode.is_max_len()
+        or get_parallel().attn_cp_size > 1
+        or get_parallel().attn_tp_size != 1
+        or world_dp_gather_enabled()
+        or local_tokens.dim() != 2
+        or local_tokens.shape[0] == 0
+    ):
+        return False
+    hidden = local_tokens.shape[1]
+    block = min(1024, triton.next_power_of_2(hidden))
+
+    def stage(dst: torch.Tensor, src: torch.Tensor) -> None:
+        _copy_rows_zero_pad_kernel[(src.shape[0], triton.cdiv(hidden, block))](
+            src, dst, n_real, HIDDEN=hidden, BLOCK=block
+        )
+
+    _note_dp_gather_in_prefill_graph()
+    return get_parallel().tp_group.aiter_all_gather_staged(
+        global_tokens, local_tokens, stage
+    )
 
 
 def dp_gather_partial(

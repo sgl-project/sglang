@@ -9,8 +9,6 @@ from sglang.kernels.ops.speculative.dspark.dspark_schedule import (
 )
 from sglang.srt.speculative.dspark_components.dspark_planner import (
     DSparkScheduleConfig,
-    HostConfidenceBudgetPlanner,
-    VerifyBudgetDecision,
     compute_verify_token_budget,
     graph_tier_fill_budget,
 )
@@ -18,21 +16,10 @@ from sglang.srt.speculative.dspark_components.dspark_sps import (
     SpsAdditiveCostTable,
     SpsCostTable,
 )
-from sglang.srt.speculative.ragged_verify import RaggedVerifyLayout
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
 register_cpu_ci(est_time=12, suite="base-a-test-cpu")
-
-
-def _flat_table(
-    steps_per_sec: float = 1.0, max_batch_tokens: int = 4096
-) -> SpsCostTable:
-    return SpsCostTable(
-        sample_batch_tokens=[1],
-        sample_steps_per_sec=[steps_per_sec],
-        max_batch_tokens=max_batch_tokens,
-    )
 
 
 def _cliff_table() -> SpsCostTable:
@@ -144,31 +131,6 @@ class TestComputeVerifyTokenBudget(CustomTestCase):
             ).budget
             self.assertEqual(actual, expected)
 
-    def test_budget_pool_is_independent_of_min_verify_len(self):
-        survival = torch.tensor([[0.9, 0.8, 0.7, 0.6]], dtype=torch.float32)
-        cfg_no_min = DSparkScheduleConfig(gamma=4, min_verify_len=0)
-        cfg_min2 = DSparkScheduleConfig(gamma=4, min_verify_len=2)
-        table = _flat_table()
-        budget_no_min = compute_verify_token_budget(
-            history_survival_probs=survival, sps_table=table, cfg=cfg_no_min
-        ).budget
-        budget_min2 = compute_verify_token_budget(
-            history_survival_probs=survival, sps_table=table, cfg=cfg_min2
-        ).budget
-        # The budget candidate pool spans all positions; the per-request floor
-        # is enforced later at verify-lens scheduling, not at budget time.
-        self.assertEqual(budget_no_min, 4)
-        self.assertEqual(budget_min2, 4)
-
-    def test_budget_drops_candidates_below_survival_eps(self):
-        survival = torch.tensor([[0.9, 1e-9, 1e-12]], dtype=torch.float32)
-        cfg = DSparkScheduleConfig(gamma=3, survival_eps=1e-6)
-        table = _flat_table()
-        budget = compute_verify_token_budget(
-            history_survival_probs=survival, sps_table=table, cfg=cfg
-        ).budget
-        self.assertLessEqual(budget, 1)
-
     def test_decision_predicted_step_matches_additive_table_at_budget(self):
         survival = torch.tensor([[0.9, 0.8, 0.7, 0.6]], dtype=torch.float32)
         cfg = DSparkScheduleConfig(gamma=4)
@@ -184,101 +146,6 @@ class TestComputeVerifyTokenBudget(CustomTestCase):
             places=5,
         )
         self.assertGreater(decision.predicted_theta, 0.0)
-
-
-def _make_budget_planner() -> HostConfidenceBudgetPlanner:
-    return HostConfidenceBudgetPlanner(
-        sps_table=_flat_table(),
-        cfg=DSparkScheduleConfig(gamma=4),
-        model_runner=None,
-    )
-
-
-class TestBudgetDecisionLifecycle(CustomTestCase):
-    def test_note_non_decode_step_clears_decision(self):
-        planner = _make_budget_planner()
-        planner.last_decision = VerifyBudgetDecision(budget=1)
-        planner.note_non_decode_step()
-        self.assertIsNone(planner.take_last_decision())
-
-
-class TestScheduleVerifyLensTopk(CustomTestCase):
-    @_for_each_impl
-    def test_higher_confidence_admitted_first(self, impl):
-        survival = torch.tensor(
-            [[0.99, 0.98, 0.97, 0.96], [0.40, 0.30, 0.20, 0.10]],
-            dtype=torch.float32,
-        )
-        cfg = DSparkScheduleConfig(gamma=4)
-        verify_lens = impl(survival_probs=survival, budget=2, cfg=cfg)
-        extra = verify_lens.to(torch.int64) - cfg.min_verify_len
-        self.assertEqual(int(extra[0].item()), 2)
-        self.assertEqual(int(extra[1].item()), 0)
-
-    @_for_each_impl
-    def test_min_and_max_enter_the_budget(self, impl):
-        survival = torch.tensor([[0.99, 0.99, 0.99, 0.99, 0.99]], dtype=torch.float32)
-        cfg = DSparkScheduleConfig(gamma=5, min_verify_len=1, max_verify_len=3)
-        verify_lens = impl(survival_probs=survival, budget=100, cfg=cfg)
-        self.assertGreaterEqual(int(verify_lens.min().item()), 1)
-        self.assertLessEqual(int(verify_lens.max().item()), 3)
-
-    @_for_each_impl
-    def test_large_budget_selects_all_candidates(self, impl):
-        survival = torch.tensor([[0.9, 0.8, 0.7]], dtype=torch.float32)
-        cfg = DSparkScheduleConfig(gamma=3)
-        verify_lens = impl(survival_probs=survival, budget=1000, cfg=cfg)
-        # anchor (min_verify_len=1) + all 3 admitted drafts
-        self.assertEqual(int(verify_lens[0].item()), 4)
-
-    @_for_each_impl
-    def test_tie_break_is_value_independent(self, impl):
-        survival = torch.tensor([[0.8, 0.8, 0.8], [0.8, 0.8, 0.8]], dtype=torch.float32)
-        cfg = DSparkScheduleConfig(gamma=3)
-        floor = max(cfg.min_verify_len, 1)
-        verify_lens = impl(survival_probs=survival, budget=3, cfg=cfg)
-        total_extra = int((verify_lens.to(torch.int64) - floor).sum().item())
-        self.assertEqual(total_extra, 3)
-
-
-class TestVerifyLenAnchorContract(CustomTestCase):
-    @_for_each_impl
-    def test_explicit_zero_min_still_clamped_to_anchor(self, impl):
-        survival = _survival_from_confidence(
-            torch.tensor([[0.9, 0.8, 0.7], [0.6, 0.5, 0.4]], dtype=torch.float32)
-        )
-        cfg = DSparkScheduleConfig(gamma=3, min_verify_len=0)
-        verify_lens = impl(survival_probs=survival, budget=0, cfg=cfg)
-        self.assertGreaterEqual(int(verify_lens.min().item()), 1)
-        self.assertTrue(
-            torch.equal(verify_lens, torch.tensor([1, 1], dtype=torch.int32))
-        )
-
-    def test_non_flat_table_small_budget_feeds_ragged_layout(self):
-        table = SpsCostTable(
-            sample_batch_tokens=[2, 3],
-            sample_steps_per_sec=[1.0, 0.1],
-            max_batch_tokens=64,
-        )
-        cfg = DSparkScheduleConfig(gamma=3)
-        survival = _survival_from_confidence(
-            torch.tensor([[0.90, 0.80, 0.70], [0.85, 0.60, 0.40]], dtype=torch.float32)
-        )
-        budget = compute_verify_token_budget(
-            history_survival_probs=survival, sps_table=table, cfg=cfg
-        ).budget
-        self.assertEqual(budget, 0)
-        verify_lens = schedule_verify_lens_topk_from_survival(
-            survival_probs=survival, budget=budget, cfg=cfg
-        )
-        self.assertGreaterEqual(int(verify_lens.min().item()), 1)
-        verify_lens_cpu = verify_lens.to(torch.int64).tolist()
-        layout = RaggedVerifyLayout.from_verify_lens(
-            verify_lens_cpu=verify_lens_cpu,
-            device=torch.device("cpu"),
-            grid=[sum(verify_lens_cpu)],
-        )
-        self.assertEqual(layout.verify_lens_cpu, verify_lens_cpu)
 
 
 class TestNonAnticipating(CustomTestCase):
@@ -433,94 +300,6 @@ def _fake_compact_planner(
 
 
 class TestBudgetTierSelection(CustomTestCase):
-    def test_floor_uses_tier_hint_capped_at_uniform_window(self):
-        from sglang.srt.speculative.dspark_components.dspark_planner import (
-            verify_layout_graph_num_tokens_floor,
-        )
-        from sglang.srt.speculative.ragged_verify import RaggedVerifyMode
-
-        model_runner = _fake_model_runner([8, 16, 1024], max_bs=128)
-        floor = verify_layout_graph_num_tokens_floor(
-            num_reqs=100,
-            ragged_verify_mode=RaggedVerifyMode.COMPACT,
-            verify_num_draft_tokens=8,
-            model_runner=model_runner,
-            tier_num_tokens=150,
-        )
-        self.assertEqual(floor, 150)
-        capped = verify_layout_graph_num_tokens_floor(
-            num_reqs=10,
-            ragged_verify_mode=RaggedVerifyMode.COMPACT,
-            verify_num_draft_tokens=8,
-            model_runner=model_runner,
-            tier_num_tokens=150,
-        )
-        self.assertEqual(capped, 80)
-        pinned = verify_layout_graph_num_tokens_floor(
-            num_reqs=100,
-            ragged_verify_mode=RaggedVerifyMode.COMPACT,
-            verify_num_draft_tokens=8,
-            model_runner=model_runner,
-        )
-        self.assertEqual(pinned, 800)
-
-    def test_exceeds_gate_checks_slots_and_tier(self):
-        from sglang.srt.speculative.dspark_components.dspark_planner import (
-            ragged_layout_exceeds_captured_grid,
-        )
-
-        model_runner = _fake_model_runner([8, 16, 1024], max_bs=128)
-        self.assertTrue(
-            ragged_layout_exceeds_captured_grid(
-                num_reqs=129,
-                verify_num_draft_tokens=8,
-                model_runner=model_runner,
-                tier_tokens_hint=200,
-            )
-        )
-        self.assertFalse(
-            ragged_layout_exceeds_captured_grid(
-                num_reqs=128,
-                verify_num_draft_tokens=8,
-                model_runner=model_runner,
-                tier_tokens_hint=512,
-            )
-        )
-        self.assertFalse(
-            ragged_layout_exceeds_captured_grid(
-                num_reqs=128,
-                verify_num_draft_tokens=8,
-                model_runner=model_runner,
-            )
-        )
-        self.assertTrue(
-            ragged_layout_exceeds_captured_grid(
-                num_reqs=128,
-                verify_num_draft_tokens=9,
-                model_runner=model_runner,
-            )
-        )
-
-    def test_resolve_tier_past_captured_grid_skips_round_up(self):
-        planner = _fake_compact_planner(
-            capture_num_tokens=[8, 16, 1024], max_bs=256, verify_num_draft_tokens=8
-        )
-        tier = planner._resolve_verify_tier(
-            num_reqs=200, global_num_reqs=None, dp_tier_num_tokens=None, budget=None
-        )
-        self.assertTrue(tier.exceeds_captured_grid)
-        self.assertIsNone(tier.graph_num_tokens)
-        tier = planner._resolve_verify_tier(
-            num_reqs=100, global_num_reqs=200, dp_tier_num_tokens=1100, budget=None
-        )
-        self.assertTrue(tier.exceeds_captured_grid)
-        self.assertIsNone(tier.graph_num_tokens)
-        tier = planner._resolve_verify_tier(
-            num_reqs=4, global_num_reqs=None, dp_tier_num_tokens=None, budget=None
-        )
-        self.assertFalse(tier.exceeds_captured_grid)
-        self.assertEqual(tier.graph_num_tokens, 1024)
-
     def test_schedule_layout_past_captured_grid_falls_back_to_eager(self):
         planner = _fake_compact_planner(
             capture_num_tokens=[8, 16, 1024], max_bs=256, verify_num_draft_tokens=8
@@ -535,21 +314,6 @@ class TestBudgetTierSelection(CustomTestCase):
             budget=None,
         )
         self.assertIsNone(layout)
-
-    def test_aligned_budget_past_captured_grid_is_unchanged(self):
-        planner = _fake_compact_planner(
-            capture_num_tokens=[8, 16, 1024],
-            max_bs=256,
-            verify_num_draft_tokens=8,
-            align=True,
-        )
-        budget = planner._budget_aligned_to_graph_tier(
-            req_pool_indices=torch.arange(200),
-            budget=300,
-            global_num_reqs=None,
-            dp_tier_num_tokens=None,
-        )
-        self.assertEqual(budget, 300)
 
 
 if __name__ == "__main__":

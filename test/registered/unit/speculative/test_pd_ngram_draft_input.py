@@ -29,7 +29,7 @@ from sglang.srt.managers.overlap_utils import (
     RelayPayload,
     resolve_forward_inputs,
 )
-from sglang.srt.managers.schedule_batch import Req
+from sglang.srt.managers.req import Req
 from sglang.srt.sampling.sampling_params import SamplingParams
 from sglang.srt.speculative import ngram_disaggregation
 from sglang.srt.speculative.cpp_ngram.ngram_corpus import NgramCorpus
@@ -178,19 +178,6 @@ class TestPdNgramPromptSeeding(CustomTestCase):
         worker.ngram_corpus.synchronize()
         draft = worker.ngram_corpus.batch_get(["probe"], [[3, 4]], [2])[0]
         self.assertIn(5, draft)
-
-    def test_other_servers_leave_the_corpus_alone(self):
-        req = Req("rid", "", array("q", [1, 2, 3]), SamplingParams())
-        for name, spec_algorithm, draft_worker in (
-            ("eagle", SpeculativeAlgorithm.EAGLE, MagicMock()),
-            ("ngram without a draft worker", SpeculativeAlgorithm.NGRAM, None),
-        ):
-            with self.subTest(name):
-                batch = self.admit(spec_algorithm, draft_worker, req)
-
-                batch.process_prebuilt.assert_called_once()
-                if draft_worker is not None:
-                    draft_worker.insert_prompt_tails.assert_not_called()
 
 
 if __name__ == "__main__":

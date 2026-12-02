@@ -77,6 +77,12 @@
         "cooldown_interval_minutes": 0,
         "reason": "custom override"
     },
+    "TallMessiWu": {
+        "can_tag_run_ci_label": true,
+        "can_rerun_failed_ci": true,
+        "cooldown_interval_minutes": 0,
+        "reason": "custom override"
+    },
     "UNIDY2002": {
         "can_tag_run_ci_label": true,
         "can_rerun_failed_ci": true,
@@ -455,6 +461,12 @@
         "cooldown_interval_minutes": 60,
         "reason": "custom override"
     },
+    "yz-wqf": {
+        "can_tag_run_ci_label": true,
+        "can_rerun_failed_ci": true,
+        "cooldown_interval_minutes": 0,
+        "reason": "custom override"
+    },
     "zRzRzRzRzRzRzR": {
         "can_tag_run_ci_label": true,
         "can_rerun_failed_ci": true,
@@ -476,7 +488,7 @@
     "zx3xyy": {
         "can_tag_run_ci_label": true,
         "can_rerun_failed_ci": true,
-        "cooldown_interval_minutes": 60,
+        "cooldown_interval_minutes": 0,
         "reason": "custom override"
     },
     "zyzshishui": {
