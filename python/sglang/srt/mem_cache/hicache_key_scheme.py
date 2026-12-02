@@ -12,7 +12,7 @@
 # limitations under the License.
 # ==============================================================================
 
-"""Unified L3 key scheme (``--hicache-storage-key-scheme unified``).
+"""Unified L3 key scheme (``--kv-storage-key-scheme unified``).
 
 Replaces the rank/topology key suffixes (``_{tp_rank}_{tp_size}``,
 ``_{pp_size}_{pp_rank}``, ``_cp{r}_{s}``) with one topology-free coordinate::
@@ -162,14 +162,14 @@ def resolve_head_group_num(local_kv_heads: int) -> int:
     from sglang.srt.runtime_context import get_memory
 
     memory = get_memory()
-    if memory.hicache_storage_key_scheme != "unified":
+    if memory.kv_storage_key_scheme != "unified":
         return 1
-    head_group = memory.hicache_storage_head_partition
+    head_group = memory.kv_storage_head_partition
     if head_group is None:
         return 1
     if local_kv_heads % head_group != 0:
         raise ValueError(
-            f"--hicache-storage-head-partition {head_group} must divide this rank's "
+            f"--kv-storage-head-partition {head_group} must divide this rank's "
             f"{local_kv_heads} kv heads."
         )
     return local_kv_heads // head_group
@@ -323,15 +323,15 @@ def _resolve_head_group(
             # An explicit head_group is the operator attesting it is sharding.
             raise NotImplementedError(
                 "the unified key scheme cannot derive a namespace at 1 kv head "
-                "per rank; set --hicache-storage-head-partition, or use "
-                "--hicache-storage-key-scheme rank-suffix."
+                "per rank; set --kv-storage-head-partition, or use "
+                "--kv-storage-key-scheme rank-suffix."
             )
         if local_kv_heads != total_kv_heads:
             # Correct but unshareable: another attn-TP size derives a different
             # digest and misses everything. Nothing else reports this -- the
             # symptom is a 0% hit rate against a populated store.
             logger.warning(
-                "unified key scheme: --hicache-storage-head-partition is unset, so "
+                "unified key scheme: --kv-storage-head-partition is unset, so "
                 "this namespace is keyed to this rank's %d of %d kv heads and "
                 "can only share objects with deployments at attn-TP %d. Set it "
                 "to total_kv_heads / lcm of the fleet's attn-TP sizes to share "

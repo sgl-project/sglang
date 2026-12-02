@@ -473,8 +473,8 @@ class TestMooncakeUnifiedLinker(CustomTestCase):
             patch.dict("sys.modules", _fake_mooncake_modules(cluster)),
             get_context().override_server_args(
                 served_model_name="org/model",
-                hicache_storage_key_scheme="unified",
-                hicache_storage_head_partition=head_partition,
+                kv_storage_key_scheme="unified",
+                kv_storage_head_partition=head_partition,
             ),
             get_parallel().override(attn_tp_rank=0, attn_dcp_rank=0),
         ):

@@ -45,7 +45,6 @@ class DevicePoolEntry:
         self.layer_mapping = layer_mapping
         self.page_size = page_size
         self.packed = packed
-        self.rows_are_pages = rows_are_pages
         # MLA-family pages have no head dimension to shard, so every attention-TP
         # rank holds identical bytes; KDA state in the same group is sharded.
         self.tp_replicated = tp_replicated
@@ -413,7 +412,7 @@ def _build_kv_device_pool_group(
         return _build_dsa_device_pool_group(kvcache, page_size, mtp_draft_device_pools)
     if (
         not isinstance(kvcache, (MHATokenToKVPool, MLATokenToKVPool))
-        or get_memory().hicache_storage_key_scheme != "unified"
+        or get_memory().kv_storage_key_scheme != "unified"
     ):
         raise ValueError(
             "The direct external linker supports only DSA among single KV "

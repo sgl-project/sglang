@@ -3,7 +3,6 @@
 
 from __future__ import annotations
 
-import hashlib
 from typing import TYPE_CHECKING
 
 import msgspec
@@ -17,7 +16,6 @@ from sglang.srt.runtime_context import (
     get_model,
     get_parallel,
     get_serving,
-    get_spec,
 )
 
 if TYPE_CHECKING:
@@ -70,30 +68,6 @@ def _canonical_entry(
     )
 
 
-def _raw_layout_identity(entry: DevicePoolEntry, draft_identity: tuple | None) -> str:
-    """Identify raw bytes by buffer order, geometry, and layer assignments."""
-    geometry = (
-        str(entry.name),
-        str(entry.indices_from_pool),
-        type(entry.device_pool).__qualname__,
-        str(getattr(entry.device_pool, "kv_layout", "")),
-        str(getattr(entry.device_pool, "kv_cache_layout", "")),
-        entry.packed,
-        entry.rows_are_pages,
-        [
-            [
-                (str(buffer.dtype), buffer.shape[1:], buffer.stride()[1:])
-                for buffer in group
-            ]
-            for group in entry.components
-        ],
-        sorted(entry.layer_mapping.items()),
-        draft_identity,
-    )
-    digest = hashlib.sha256(msgspec.msgpack.encode(geometry)).hexdigest()
-    return f"linker-device-v1-{digest}"
-
-
 def _head_group_entry(entry: DevicePoolEntry, head_group_num: int) -> DevicePoolEntry:
     """Expose each token's contiguous head slice as a page-strided buffer."""
     page_size = entry.page_size
@@ -132,19 +106,45 @@ def _head_group_entry(entry: DevicePoolEntry, head_group_num: int) -> DevicePool
 def build_linker_storage_layout(
     kvcache, pool_group: DevicePoolGroup, *, params: CacheInitParams
 ) -> LinkerStorageLayout:
-    """Match HiCache keys for canonical KV and isolate all other byte formats."""
+    """Match HiCache's page-unified keys and bytes for a dense MHA or MLA pool."""
     memory = get_memory()
-    if memory.hicache_storage_key_scheme != "unified":
+    if memory.kv_storage_key_scheme != "unified":
         return LinkerStorageLayout(get_model().model_path, None, pool_group.entry_map)
+    # Side pools (indexers, windows, Mamba state, drafts) have no page-unified
+    # byte order yet, so reject them instead of keying them ad hoc.
+    side_pools = sorted(
+        str(name) for name in pool_group.entry_map if name != PoolName.KV
+    )
+    if side_pools:
+        raise ValueError(
+            "--kv-storage-key-scheme unified with the direct linker supports only a "
+            f"dense MHA or MLA KV pool; this model also has: {', '.join(side_pools)}."
+        )
+    primary = pool_group.entry_map.get(PoolName.KV)
+    canonical = (
+        _canonical_entry(primary, pool_group.num_layers)
+        if primary is not None
+        else None
+    )
+    if canonical is None:
+        raise ValueError(
+            "--kv-storage-key-scheme unified with the direct linker requires a dense "
+            "MHA or MLA KV pool without packed drafts or scale buffers."
+        )
+    entry, local_heads = canonical
     parallel = get_parallel()
-    entries = dict(pool_group.entry_map)
-    primary = entries.get(PoolName.KV)
-    dtype = normalize_dtype((kvcache if primary is None else primary.device_pool).dtype)
+    dtype = normalize_dtype(entry.device_pool.dtype)
     # Same model id as cache_controller.storage_model_name for an untagged pool.
     model_name = "-".join(
         filter(None, (get_serving().served_model_name, f"dtype_{dtype}"))
     )
-    parallel_geometry = dict(
+    plan = plan_unified_kv(
+        model_id=model_name,
+        dtype=dtype,
+        page_size=entry.page_size,
+        rank_replicated=local_heads == 0,
+        local_kv_heads=local_heads,
+        head_group=memory.kv_storage_head_partition,
         attn_tp_rank=parallel.attn_tp_rank,
         attn_tp_size=parallel.attn_tp_size,
         attn_cp_size=params.attn_cp_size,
@@ -152,77 +152,11 @@ def build_linker_storage_layout(
         end_layer=kvcache.start_layer + pool_group.num_layers,
         is_final_stage=params.pp_rank == params.pp_size - 1,
     )
-    canonical = primary and _canonical_entry(primary, pool_group.num_layers)
-    suffixes = {}
-    if canonical is not None:
-        entry, local_heads = canonical
-        plan = plan_unified_kv(
-            model_id=model_name,
-            dtype=dtype,
-            page_size=entry.page_size,
-            rank_replicated=local_heads == 0,
-            local_kv_heads=local_heads,
-            head_group=memory.hicache_storage_head_partition,
-            **parallel_geometry,
-        )
-        # HiCache's page_unified kernels move a token's head-group row in 16-byte units.
-        if entry.kv_buffer[0][0].nbytes // plan.head_group_num % 16:
-            raise ValueError("Page-unified head-group rows must be 16-byte multiples.")
-        entries[PoolName.KV] = (
-            _head_group_entry(entry, plan.head_group_num)
-            if plan.head_group_num > 1
-            else entry
-        )
-        suffixes[PoolName.KV] = plan.suffixes
-    elif memory.hicache_storage_head_partition is not None and not (
-        pool_group.rank_replicated or primary.tp_replicated
-    ):
-        raise ValueError(
-            "--hicache-storage-head-partition requires a dense page-unified KV "
-            "pool in the direct linker."
-        )
-
-    draft_identity = None
-    if (
-        params.mtp_draft_device_pools
-        or params.sidecar_draft_device_pools
-        or params.mtp_draft_mamba_pools
-    ):
-        spec = get_spec()
-        draft_identity = (
-            spec.speculative_algorithm,
-            spec.speculative_draft_model_path,
-            spec.speculative_draft_model_revision,
-            spec.speculative_draft_model_quantization,
-            spec.speculative_draft_kv_cache_dtype,
-            spec.speculative_draft_window_size,
-            spec.speculative_draft_sink_size,
-        )
-    for name, entry in entries.items():
-        if name in suffixes:
-            continue
-        if any(
-            not buffer[0].is_contiguous()
-            or (
-                not entry.rows_are_pages
-                and buffer.stride(0) * buffer.element_size()
-                != buffer.nbytes // buffer.shape[0]
-            )
-            for buffer in entry.kv_buffer
-        ):
-            raise ValueError(f"Unified linker keys require dense page rows for {name}.")
-        entry_dtype = getattr(entry.device_pool, "dtype", entry.kv_buffer[0].dtype)
-        plan = plan_unified_kv(
-            model_id=model_name,
-            dtype=normalize_dtype(entry_dtype),
-            page_size=entry.page_size,
-            rank_replicated=pool_group.rank_replicated or entry.tp_replicated,
-            # Raw layouts keep the entire local shard in one object. One dummy
-            # head per rank makes the namespace specific to the attention TP size.
-            local_kv_heads=1,
-            head_group=1,
-            object_layout=_raw_layout_identity(entry, draft_identity),
-            **parallel_geometry,
-        )
-        suffixes[name] = plan.suffixes
-    return LinkerStorageLayout(model_name, suffixes, entries)
+    # HiCache's page_unified kernels move a token's head-group row in 16-byte units.
+    if entry.kv_buffer[0][0].nbytes // plan.head_group_num % 16:
+        raise ValueError("Page-unified head-group rows must be 16-byte multiples.")
+    if plan.head_group_num > 1:
+        entry = _head_group_entry(entry, plan.head_group_num)
+    return LinkerStorageLayout(
+        model_name, {PoolName.KV: plan.suffixes}, {PoolName.KV: entry}
+    )

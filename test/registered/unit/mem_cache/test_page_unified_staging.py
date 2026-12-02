@@ -62,8 +62,8 @@ def _cpu_staging_environment(*, dcp_size=1, **memory_overrides):
         hicache_ratio=2.0,
         hicache_size=0,
         enable_hierarchical_cache=True,
-        hicache_storage_key_scheme="unified",
-        hicache_storage_head_partition=2,
+        kv_storage_key_scheme="unified",
+        kv_storage_head_partition=2,
     )
     vars(memory).update(memory_overrides)
     platform = SimpleNamespace(
