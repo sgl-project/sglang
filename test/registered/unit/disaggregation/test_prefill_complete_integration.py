@@ -973,6 +973,9 @@ class TestAllocationIntegration(CustomTestCase):
         )
         queue._check_if_req_exceed_kv_capacity = Mock(return_value=False)
         queue.create_sender = Mock()
+        queue.scheduler = SimpleNamespace(
+            attn_tp_cpu_group=None, attn_cp_cpu_group=None
+        )
         req = SimpleNamespace(
             owner_list=None,
             to_finish=None,
@@ -980,6 +983,11 @@ class TestAllocationIntegration(CustomTestCase):
             bootstrap_host="prefill",
             bootstrap_room=1,
         )
+        single_rank = patch(
+            "sglang.srt.disaggregation.prefill.all_reduce_flags",
+            side_effect=lambda flags, group, op: flags,
+        )
+        self.enterContext(single_rank)
         queue.add(req, 8)
         queue.admit_room_waiters()
         queue.create_sender.assert_not_called()
@@ -988,6 +996,48 @@ class TestAllocationIntegration(CustomTestCase):
         queue.admit_room_waiters()
         queue.create_sender.assert_called_once_with(req, 8)
         self.assertEqual((list(queue.queue), list(queue.room_waiters)), ([req], []))
+
+    def test_room_waiter_waits_while_another_rank_holds_the_room(self):
+        """Attention TP and CP ranks conclude a room on their own clocks; a
+        waiter stays queued until every rank released the room."""
+        table = self.prefill.deferred_bootstrap
+        queue = PrefillBootstrapQueue.__new__(PrefillBootstrapQueue)
+        queue.kv_manager = SimpleNamespace(deferred_bootstrap=table)
+        queue.queue = IndexedReqList(ListKind.PD_BOOTSTRAP)
+        queue.room_waiters = IndexedReqList(
+            ListKind.PD_ROOM_WAITERS, req_of=lambda waiter: waiter[0]
+        )
+        queue._check_if_req_exceed_kv_capacity = Mock(return_value=False)
+        queue.create_sender = Mock()
+        queue.scheduler = SimpleNamespace(
+            attn_tp_cpu_group="tp", attn_cp_cpu_group="cp"
+        )
+        req = SimpleNamespace(
+            owner_list=None,
+            to_finish=None,
+            finished_reason=None,
+            bootstrap_host="prefill",
+            bootstrap_room=1,
+        )
+        peer_holds_room = {"tp": [1], "cp": [1]}
+        self.enterContext(
+            patch(
+                "sglang.srt.disaggregation.prefill.all_reduce_flags",
+                side_effect=lambda flags, group, op: [
+                    max(f, p) for f, p in zip(flags, peer_holds_room[group])
+                ],
+            )
+        )
+        queue.add(req, 8)
+        self.assertEqual(list(queue.queue), [])
+        queue.admit_room_waiters()
+        queue.create_sender.assert_not_called()
+        peer_holds_room["tp"] = [0]
+        queue.admit_room_waiters()
+        queue.create_sender.assert_not_called()
+        peer_holds_room["cp"] = [0]
+        queue.admit_room_waiters()
+        queue.create_sender.assert_called_once_with(req, 8)
 
     def test_success_reaches_decode_before_release_and_resume_waits(self):
         """The transfer worker tells decode at once. A retraction resume that
