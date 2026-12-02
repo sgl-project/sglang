@@ -1076,7 +1076,7 @@ return {
     b300: "lmsysorg/sglang:dev",
     h200: "lmsysorg/sglang:dev",
     h100: "lmsysorg/sglang:dev",
-    b70: "lmsysorg/sglang:v0.5.23-xpu",
+    b70: "lmsysorg/sglang:v1.0.0-xpu",
   },
 
   showPlaygroundLink: false,
