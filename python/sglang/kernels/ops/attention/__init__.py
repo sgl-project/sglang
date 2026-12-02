@@ -834,3 +834,14 @@ for _op, _module in (
         )
     )
 del _op, _module
+
+register_kernel(
+    KernelSpec(
+        op="attention.inkling2_rel_verify_mxfp8_partials_sm120",
+        backend=KernelBackend.JIT,
+        target="sglang.kernels.ops.attention.inkling2_rel_verify_mxfp8_sm120:rel_verify_mxfp8_partials_sm120",
+        capabilities=frozenset(
+            {CapabilityRequirement.cuda(min_sm=(12, 0), max_sm=(12, 1))}
+        ),
+    )
+)

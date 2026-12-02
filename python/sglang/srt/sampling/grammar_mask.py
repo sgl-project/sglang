@@ -30,8 +30,8 @@ from sglang.srt.constrained.base_grammar_backend import (
 )
 
 if TYPE_CHECKING:
+    from sglang.srt.sampling.host_verify_tree import HostVerifyTree
     from sglang.srt.sampling.sampling_batch_info import SamplingBatchInfo
-    from sglang.srt.speculative.host_verify_tree import HostVerifyTree
 
 logger = logging.getLogger(__name__)
 
