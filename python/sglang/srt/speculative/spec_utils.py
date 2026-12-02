@@ -40,6 +40,7 @@ from sglang.srt.managers.schedule_batch import set_mamba_track_indices_from_reqs
 from sglang.srt.mem_cache.kv.alloc.id_space import IdSpaceKind
 from sglang.srt.mem_cache.kv.decl import STATE_PART
 from sglang.srt.runtime_context import (
+    get_context,
     get_disagg,
     get_exec,
     get_memory,
@@ -1009,22 +1010,34 @@ def _verify_commit_step_indices(
 
 
 def _working_mamba_slot_outlives_verify() -> bool:
+    # Standalone unit tests call commit_mamba_states_after_verify without a
+    # published server runtime context.
+    ctx = get_context()
+    if not ctx.is_config_namespace_published("exec"):
+        return False
     # True when a reader takes the working slot's `temporal` as the committed state.
     tree_donates_slot = not (
         get_exec().mamba.enable_mamba_extra_buffer
-        or get_memory().disable_radix_cache
+        or (
+            ctx.is_config_namespace_published("memory")
+            and get_memory().disable_radix_cache
+        )
         or get_exec().mamba.decode_state_free_radix
     )
     # A PD decode retraction copies the slot out, and a streaming session
     # hands it to the next turn, with or without a radix tree.
     retraction_backs_up_slot = (
-        get_disagg().disaggregation_mode == "decode"
+        ctx.is_config_namespace_published("disagg")
+        and get_disagg().disaggregation_mode == "decode"
         and get_disagg().disaggregation_decode_retraction_backup != "none"
     )
     return (
         tree_donates_slot
         or retraction_backs_up_slot
-        or get_serving().enable_streaming_session
+        or (
+            ctx.is_config_namespace_published("serving")
+            and get_serving().enable_streaming_session
+        )
     )
 
 
