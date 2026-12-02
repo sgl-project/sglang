@@ -341,7 +341,7 @@ async fn dispatch<T: Transport>(
         response_load_guards,
         &metrics,
         expiration_token.clone(),
-        stream_abort,
+        stream_abort.clone(),
         decode_slot,
     );
     // A logprob merge needs prefill's body, so it waits for prefill too.
@@ -349,7 +349,7 @@ async fn dispatch<T: Transport>(
     let dispatch = async {
         match prefill_task {
             Some((task, prefill)) => {
-                forward_pd::<T>(task, prefill, response, wait_for_prefill).await
+                forward_pd::<T>(task, prefill, response, wait_for_prefill, stream_abort).await
             }
             None => (response.await, None, None),
         }
@@ -505,11 +505,21 @@ fn json_error_has_bootstrap_marker(bytes: &[u8]) -> bool {
     let Ok(val) = serde_json::from_slice::<serde_json::Value>(bytes) else {
         return false;
     };
+    let native_abort_msg = val.pointer("/meta_info/finish_reason").and_then(|fr| {
+        let is_abort = fr.get("type").and_then(|v| v.as_str()) == Some("abort");
+        let is_500 = fr.get("status_code").and_then(|v| v.as_u64()) == Some(500);
+        if is_abort && is_500 {
+            fr.get("message").and_then(|v| v.as_str())
+        } else {
+            None
+        }
+    });
     let msg = val
         .pointer("/error/message")
         .and_then(|v| v.as_str())
         .or_else(|| val.get("message").and_then(|v| v.as_str()))
-        .or_else(|| val.get("detail").and_then(|v| v.as_str()));
+        .or_else(|| val.get("detail").and_then(|v| v.as_str()))
+        .or(native_abort_msg);
     msg.is_some_and(|m| m.contains(PREFILL_BOOTSTRAP_FAILURE_MARKER))
 }
 
@@ -638,13 +648,41 @@ impl Transport for Http {
     async fn inspect_prefill_bootstrap_failure(response: Self::Response) -> (Self::Response, bool) {
         if response.status() == StatusCode::INTERNAL_SERVER_ERROR {
             let (parts, body) = response.into_parts();
-            let Ok(bytes) = axum::body::to_bytes(body, 64 * 1024).await else {
-                let mut err = Response::from_parts(parts, Body::empty());
-                *err.status_mut() = StatusCode::BAD_GATEWAY;
-                return (err, false);
-            };
-            let matched = json_error_has_bootstrap_marker(&bytes);
-            return (Response::from_parts(parts, Body::from(bytes)), matched);
+            let mut stream = body.into_data_stream();
+            let mut peeked: Vec<Bytes> = Vec::new();
+            let mut buf: Vec<u8> = Vec::new();
+            let mut exceeded = false;
+
+            while let Some(next) = stream.next().await {
+                match next {
+                    Ok(chunk) => {
+                        if buf.len().saturating_add(chunk.len()) > 64 * 1024 {
+                            peeked.push(chunk);
+                            exceeded = true;
+                            break;
+                        }
+                        buf.extend_from_slice(&chunk);
+                        peeked.push(chunk);
+                    }
+                    Err(err) => {
+                        let prefix = futures::stream::iter(peeked.into_iter().map(Ok));
+                        let tail = futures::stream::once(async move { Err(err) }).chain(stream);
+                        return (
+                            Response::from_parts(parts, Body::from_stream(prefix.chain(tail))),
+                            false,
+                        );
+                    }
+                }
+            }
+            if exceeded {
+                let replayed = futures::stream::iter(peeked.into_iter().map(Ok)).chain(stream);
+                return (
+                    Response::from_parts(parts, Body::from_stream(replayed)),
+                    false,
+                );
+            }
+            let matched = json_error_has_bootstrap_marker(&buf);
+            return (Response::from_parts(parts, Body::from(buf)), matched);
         }
 
         let is_sse = response.status().is_success()
@@ -1058,6 +1096,7 @@ async fn forward_pd<T: Transport>(
     prefill: Arc<Worker>,
     decode: impl Future<Output = Result<T::Response, ApiError>>,
     wait_for_prefill: bool,
+    stream_abort: CancellationToken,
 ) -> (Result<T::Response, ApiError>, Option<Blame>, Option<Bytes>) {
     // Set on decode's first poll, which is where `forward_to_response_worker`
     // begins and the request reaches the worker. Read from the same task, so
@@ -1065,7 +1104,13 @@ async fn forward_pd<T: Transport>(
     let dispatched = AtomicBool::new(false);
     let decode = async {
         dispatched.store(true, Ordering::Relaxed);
-        decode.await
+        match decode.await {
+            Ok(resp) => {
+                let (resp, matched) = T::inspect_prefill_bootstrap_failure(resp).await;
+                (Ok(resp), matched)
+            }
+            Err(err) => (Err(err), false),
+        }
     };
     let mut decode = std::pin::pin!(decode);
     let blame = |prefill| {
@@ -1081,7 +1126,7 @@ async fn forward_pd<T: Transport>(
             outcome = &mut task => return match outcome {
                 Ok(PrefillOutcome::Completed(body)) => match held {
                     Some(response) => (response, None, body),
-                    None => (decode.await, None, body),
+                    None => (decode.await.0, None, body),
                 },
                 Ok(PrefillOutcome::Failed(failure)) => (failure, blame(prefill), None),
                 Err(_) => match held {
@@ -1090,15 +1135,8 @@ async fn forward_pd<T: Transport>(
                 },
             },
             // Dropping the handle leaves prefill running.
-            response = &mut decode, if held.is_none() => {
-                let (response, is_bootstrap_fail) = match response {
-                    Ok(resp) => {
-                        let (resp, matched) = T::inspect_prefill_bootstrap_failure(resp).await;
-                        (Ok(resp), matched)
-                    }
-                    Err(err) => (Err(err), false),
-                };
-                if is_bootstrap_fail {
+            (response, is_bootstrap_fail) = &mut decode, if held.is_none() => {
+                if is_bootstrap_fail || stream_abort.is_cancelled() {
                     held = Some(response);
                     continue;
                 }
@@ -1382,8 +1420,14 @@ mod tests {
                 PrefillOutcome::Completed(Some(Bytes::from_static(b"p")))
             });
             let decode = async { Ok(Response::new(Body::empty())) };
-            let (response, blame, body) =
-                forward_pd::<Http>(task, Arc::clone(&prefill), decode, wait).await;
+            let (response, blame, body) = forward_pd::<Http>(
+                task,
+                Arc::clone(&prefill),
+                decode,
+                wait,
+                CancellationToken::new(),
+            )
+            .await;
             assert!(response.is_ok() && blame.is_none());
             assert_eq!(done.load(Ordering::SeqCst), wait);
             assert_eq!(body, wait.then(|| Bytes::from_static(b"p")));
@@ -1415,8 +1459,14 @@ mod tests {
             *err.status_mut() = axum::http::StatusCode::INTERNAL_SERVER_ERROR;
             Ok(err)
         };
-        let (response, blame, _body) =
-            forward_pd::<Http>(task, Arc::clone(&prefill), decode, false).await;
+        let (response, blame, _body) = forward_pd::<Http>(
+            task,
+            Arc::clone(&prefill),
+            decode,
+            false,
+            CancellationToken::new(),
+        )
+        .await;
         let resp = response.unwrap();
         assert_eq!(resp.status(), axum::http::StatusCode::BAD_REQUEST);
         assert!(blame.is_some());
@@ -1446,8 +1496,14 @@ mod tests {
                 .insert(CONTENT_TYPE, HeaderValue::from_static("text/event-stream"));
             Ok(resp)
         };
-        let (response, blame, _body) =
-            forward_pd::<Http>(task, Arc::clone(&prefill), decode, false).await;
+        let (response, blame, _body) = forward_pd::<Http>(
+            task,
+            Arc::clone(&prefill),
+            decode,
+            false,
+            CancellationToken::new(),
+        )
+        .await;
         let resp = response.unwrap();
         assert_eq!(resp.status(), axum::http::StatusCode::BAD_REQUEST);
         assert!(blame.is_some());
@@ -1471,8 +1527,14 @@ mod tests {
             *err.status_mut() = axum::http::StatusCode::SERVICE_UNAVAILABLE;
             Ok(err)
         };
-        let (response, blame, _body) =
-            forward_pd::<Http>(task, Arc::clone(&prefill), decode, true).await;
+        let (response, blame, _body) = forward_pd::<Http>(
+            task,
+            Arc::clone(&prefill),
+            decode,
+            true,
+            CancellationToken::new(),
+        )
+        .await;
         let resp = response.unwrap();
         assert_eq!(resp.status(), axum::http::StatusCode::SERVICE_UNAVAILABLE);
         assert!(blame.is_none());

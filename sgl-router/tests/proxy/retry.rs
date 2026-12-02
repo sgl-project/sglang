@@ -643,3 +643,194 @@ async fn pd_decode_503_retries_immediately_without_waiting_for_prefill() {
     assert!(hit(&healthy));
     assert!(retries(&ctx) >= 1);
 }
+
+/// Native `/generate` with `stream=true` encodes bootstrap abort inside
+/// `meta_info.finish_reason` (`type="abort"`, `status_code=500`, `message`).
+/// Router must recognize the marker, wait for prefill's 400, and return the
+/// original 400 body with zero retries.
+#[tokio::test]
+async fn pd_native_generate_stream_sse_bootstrap_error_first_returns_prefill_400_without_retry() {
+    use crate::common::streaming::collect_body;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let prefill_hits = Arc::new(AtomicUsize::new(0));
+    let hits_clone = Arc::clone(&prefill_hits);
+    let expected_body = r#"{"error":{"message":"bad image on native generate","type":"BadRequestError","code":400}}"#;
+    tokio::spawn(async move {
+        while let Ok((mut sock, _)) = listener.accept().await {
+            let hits = Arc::clone(&hits_clone);
+            tokio::spawn(async move {
+                let mut buf = [0u8; 4096];
+                let _ = sock.read(&mut buf).await;
+                hits.fetch_add(1, Ordering::SeqCst);
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                let resp = format!(
+                    "HTTP/1.1 400 Bad Request\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    expected_body.len(),
+                    expected_body
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+            });
+        }
+    });
+
+    let decode_sse = MockWorker::start(vec![
+        "data: {\"text\":\"\",\"meta_info\":{\"id\":\"r\",\"finish_reason\":{\"type\":\"abort\",\"status_code\":500,\"message\":\"Decode handshake failed with PD_PREFILL_BOOTSTRAP_FAILED: Prefill bootstrap failed\"}}}\n\n",
+        "data: [DONE]\n\n",
+    ])
+    .await;
+    let ctx = router_ctx(
+        &[
+            ("p-slow-400", &format!("http://{addr}"), WorkerMode::Prefill),
+            ("d-fast-native-sse", &decode_sse.url, WorkerMode::Decode),
+        ],
+        3,
+        false,
+    );
+    let app = build_router(ctx.clone());
+    let response = app
+        .oneshot(
+            Request::post("/generate")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    json!({
+                        "input_ids": [1, 2],
+                        "sampling_params": {"max_new_tokens": 1},
+                        "stream": true
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    let body = collect_body(response.into_body()).await;
+    assert_eq!(String::from_utf8_lossy(&body), expected_body);
+    assert_eq!(prefill_hits.load(Ordering::SeqCst), 1);
+    assert!(hit(&decode_sse));
+    assert_eq!(retries(&ctx), 0);
+}
+
+/// If Decode already sent HTTP 200 SSE headers and has not emitted its first
+/// chunk yet while Prefill returns 400, the outer `select!` must still pick
+/// Prefill's 400 immediately rather than blocking on Decode's first chunk.
+#[tokio::test]
+async fn pd_decode_200_headers_pending_first_chunk_returns_prefill_400_immediately() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let p_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let p_addr = p_listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        while let Ok((mut sock, _)) = p_listener.accept().await {
+            tokio::spawn(async move {
+                let mut buf = [0u8; 4096];
+                let _ = sock.read(&mut buf).await;
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                let body =
+                    r#"{"error":{"message":"encoder 400","type":"BadRequestError","code":400}}"#;
+                let resp = format!(
+                    "HTTP/1.1 400 Bad Request\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+            });
+        }
+    });
+
+    let d_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let d_addr = d_listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        while let Ok((mut sock, _)) = d_listener.accept().await {
+            tokio::spawn(async move {
+                let mut buf = [0u8; 4096];
+                let _ = sock.read(&mut buf).await;
+                // Send 200 SSE headers immediately, then stall before first chunk.
+                let _ = sock
+                    .write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n\r\n")
+                    .await;
+                tokio::time::sleep(Duration::from_secs(5)).await;
+            });
+        }
+    });
+
+    let ctx = router_ctx(
+        &[
+            ("p-400", &format!("http://{p_addr}"), WorkerMode::Prefill),
+            (
+                "d-headers-only",
+                &format!("http://{d_addr}"),
+                WorkerMode::Decode,
+            ),
+        ],
+        3,
+        false,
+    );
+    let app = build_router(ctx.clone());
+    let start = std::time::Instant::now();
+    let response = app
+        .oneshot(
+            Request::post("/v1/chat/completions")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    json!({
+                        "model": "tiny",
+                        "messages": [{"role": "user", "content": "hi"}],
+                        "stream": true
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    assert!(
+        start.elapsed() < Duration::from_secs(2),
+        "waited for decode first chunk instead of returning prefill 400: {:?}",
+        start.elapsed()
+    );
+    assert_eq!(retries(&ctx), 0);
+}
+
+/// An unmarked HTTP 500 body larger than the 64 KiB inspection cap must pass
+/// through with status 500 and its full body intact (never rewritten to 502).
+#[tokio::test]
+async fn pd_decode_large_unmarked_500_passes_through_intact() {
+    use crate::common::streaming::collect_body;
+
+    let large_msg = "x".repeat(65 * 1024);
+    let body_json = serde_json::json!({"error": {"message": large_msg}});
+    let decode =
+        MockWorker::start_returning_error(StatusCode::INTERNAL_SERVER_ERROR, body_json).await;
+    let prefill = MockWorker::start(vec![]).await;
+    let ctx = router_ctx(
+        &[
+            ("p", &prefill.url, WorkerMode::Prefill),
+            ("d-large-500", &decode.url, WorkerMode::Decode),
+        ],
+        1,
+        false,
+    );
+    let app = build_router(ctx);
+    let response = app
+        .oneshot(
+            Request::post("/generate")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    json!({"input_ids": [1, 2], "sampling_params": {"max_new_tokens": 1}})
+                        .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+    let body = collect_body(response.into_body()).await;
+    assert!(body.len() > 64 * 1024);
+    assert!(String::from_utf8_lossy(&body).contains(&large_msg));
+}
