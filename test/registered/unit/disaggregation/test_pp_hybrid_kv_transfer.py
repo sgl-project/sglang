@@ -210,20 +210,18 @@ class TestNpuMlaLayerMetadata(CustomTestCase):
         gpu_pool.layer_num, gpu_pool.page_size = 2, 2
         gpu_pool.kv_buffer = torch.empty((2, 2, 2, 1, 4))
 
-        kv_args = KVArgs()
-        mgr = object.__new__(MooncakeKVManager)
-        mgr.kv_args = kv_args
-        self.assertFalse(kv_args.dsa_index_k_replicated_on_decode)
-        self.assertTrue(mgr._dsa_index_k_relayout)
-
-        # Reuse the args to check that setup clears a previous pool's policy.
+        # P/D creates fresh KVArgs for each manager before setting up its pool.
         for name, pool, replicated in (
             ("npu_indexer", indexed_pool, True),
             ("npu_dense", dense_pool, False),
-            ("npu_indexer_again", indexed_pool, True),
             ("gpu_mla", gpu_pool, False),
         ):
             with self.subTest(pool=name):
+                kv_args = KVArgs()
+                mgr = object.__new__(MooncakeKVManager)
+                mgr.kv_args = kv_args
+                self.assertFalse(kv_args.dsa_index_k_replicated_on_decode)
+                self.assertTrue(mgr._dsa_index_k_relayout)
                 setup_state_kv_args(kv_args, _static_storage(pool), total_kv_layers=2)
                 self.assertEqual(kv_args.dsa_index_k_replicated_on_decode, replicated)
                 self.assertEqual(mgr._dsa_index_k_relayout, not replicated)

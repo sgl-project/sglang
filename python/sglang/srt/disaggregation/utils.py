@@ -1957,7 +1957,6 @@ def setup_state_kv_args(
     from sglang.srt.mem_cache.memory_pool import DSATokenToKVPool
 
     kv_args.state_types = []
-    kv_args.dsa_index_k_replicated_on_decode = False
     kv_args.dsa_index_k_token_bytes = None
     kv_args.state_sub_pools = []
     kv_args.state_wire_keys = []
