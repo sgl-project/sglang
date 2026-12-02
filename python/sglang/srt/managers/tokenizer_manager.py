@@ -70,6 +70,7 @@ from sglang.srt.configs.model_config import (
 from sglang.srt.configs.nemotron_decision import (
     is_nemotron_decision,
     nemotron_decision_packing_error,
+    validate_packed_decision_request,
 )
 from sglang.srt.constants import HEALTH_CHECK_RID_PREFIX
 from sglang.srt.disaggregation.encoder.receiver import create_mm_receiver
@@ -803,12 +804,14 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
         self.model_config = model_config_class.from_server_args(server_args)
         self.is_generation = self.model_config.is_generation
         self.is_single_token_read = is_nemotron_decision(self.model_config.hf_config)
-        self.can_pack_decision = (
-            self.is_single_token_read
-            and nemotron_decision_packing_error(
-                self.model_config.hf_config, self.model_config.dtype
+        self.decision_packing_error = (
+            nemotron_decision_packing_error(
+                self.model_config.hf_config,
+                self.model_config.dtype,
+                get_device().device,
             )
-            is None
+            if self.is_single_token_read
+            else None
         )
         self.single_read_max_input_tokens = (
             self.model_config.nemotron_decision_config["max_input_tokens"]
@@ -1736,39 +1739,13 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
         # truncation below could cut the prompt.
         self._validate_joint_schema_request(obj, input_ids)
         if isinstance(obj, GenerateReqInput) and obj.decision_layout is not None:
-            from sglang.srt.configs.nemotron_decision import (
-                validate_packed_decision_layout,
-            )
-
-            if not self.is_single_token_read:
-                raise ValueError(
-                    "generation decision_layout requires Nemotron Decision"
-                )
-            if not self.can_pack_decision:
-                raise ValueError(
-                    "This server does not support packed decision_layout; it requires state_end_token_id and float16 or bfloat16 activations"
-                )
-            if input_ids is None:
-                raise ValueError("packed decision_layout requires input token IDs")
-            slots = validate_packed_decision_layout(
-                obj.decision_layout,
+            validate_packed_decision_request(
+                obj,
                 input_ids,
-                self.model_config.hf_config.mask_token_id,
-                self.model_config.nemotron_decision_config["max_questions"],
-                self.model_config.hf_config.state_end_token_id,
+                self.model_config,
+                is_single_token_read=self.is_single_token_read,
+                packing_error=self.decision_packing_error,
             )
-            if (
-                not obj.return_logprob
-                or obj.logprob_start_len != 0
-                or obj.token_indices_to_pool != slots
-                or not obj.token_ids_logprob
-                or obj.multi_item_delimiter_indices is not None
-                or obj.session_id is not None
-                or obj.session_params is not None
-            ):
-                raise ValueError(
-                    "packed Decision reads require prefill-only logprobs at every question mask and no session"
-                )
         if self.is_single_token_read:
             if isinstance(obj, GenerateReqInput) and obj.session_params is not None:
                 raise ValueError(

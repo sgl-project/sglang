@@ -25,7 +25,7 @@ class TestSamplingMaskValidation(CustomTestCase):
         self.addCleanup(override.restore)
         self.manager = TokenizerManager.__new__(TokenizerManager)
         self.manager.is_single_token_read = False
-        self.manager.can_pack_decision = False
+        self.manager.decision_packing_error = None
         self.manager.max_req_len = 128
         self.manager.max_req_input_len = 122
         self.manager.num_reserved_tokens = 0
@@ -106,11 +106,12 @@ class TestSamplingMaskValidation(CustomTestCase):
         with self.assertRaisesRegex(ValueError, "requires Nemotron"):
             self.manager._validate_one_request(request(), ids)
         self.manager.is_single_token_read = True
+        self.manager.decision_packing_error = "Packed decision reads require CUDA"
         with self.assertRaisesRegex(
-            ValueError, "does not support packed decision_layout"
+            ValueError, "packed decision_layout: Packed decision reads require CUDA"
         ):
             self.manager._validate_one_request(request(), ids)
-        self.manager.can_pack_decision = True
+        self.manager.decision_packing_error = None
         self.manager._validate_one_request(request(), ids)
         for updates, error in (
             (

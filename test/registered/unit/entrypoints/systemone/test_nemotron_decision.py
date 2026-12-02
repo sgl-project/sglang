@@ -23,6 +23,7 @@ from sglang.srt.configs.nemotron_decision import (
     nemotron_decision_attention_layout,
 )
 from sglang.srt.entrypoints.systemone.nemotron_decision import NemotronDecisionEncoder
+from sglang.srt.runtime_context import get_context, override_platform
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
@@ -443,6 +444,8 @@ class TestNemotronDecisionEncoding(CustomTestCase):
             create_decision_encoder,
         )
 
+        self.enterContext(override_platform(is_cuda=True))
+        self.enterContext(get_context().override_server_args(device="cuda"))
         self._separator_encoder()
         model_config = SimpleNamespace(
             hf_config=self.config,
@@ -470,6 +473,32 @@ class TestNemotronDecisionEncoding(CustomTestCase):
         self.config.decision_attention_layout = "state_sees_no_questions"
         with self.assertRaisesRegex(ValueError, "activations"):
             create_decision_encoder(model_config, self.tokenizer, 4096)
+
+    def test_separate_default_rejects_packed_request_on_non_cuda(self):
+        import torch
+
+        from sglang.srt.entrypoints.systemone.nemotron_decision import (
+            create_decision_encoder,
+        )
+
+        self._separator_encoder()
+        model_config = SimpleNamespace(
+            hf_config=self.config,
+            nemotron_decision_config=self.metadata,
+            dtype=torch.bfloat16,
+        )
+        with (
+            override_platform(is_cuda=False),
+            get_context().override_server_args(device="xpu"),
+        ):
+            encoder = create_decision_encoder(model_config, self.tokenizer, 4096)
+        self.assertEqual(
+            encoder.resolve_attention_layout(None), "state_sees_own_question"
+        )
+        with self.assertRaisesRegex(ValueError, "require CUDA"):
+            encoder.resolve_attention_layout(
+                {"decision_attention_layout": "state_sees_no_questions"}
+            )
 
     def test_layout_selection_stays_with_each_concurrent_request(self):
         from sglang.srt.entrypoints.openai.serving_decisions import (

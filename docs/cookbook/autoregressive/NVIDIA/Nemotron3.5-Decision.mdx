@@ -244,7 +244,7 @@ Adapters can change the answer probabilities and selected answer. Validate your 
 
 Set `read_kwargs.decision_attention_layout` on either API to choose the layout
 for each request. No extra launch flag is needed when the checkpoint has a
-`state_end_token_id` and the server uses FP16 or BF16 activations. Online FP8
+`state_end_token_id` and the CUDA server uses FP16 or BF16 activations. Online FP8
 and NVFP4 weights also use BF16 activations.
 
 Add this field to either request example above:

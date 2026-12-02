@@ -19,6 +19,7 @@ from sglang.srt.entrypoints.openai.protocol import (
 )
 from sglang.srt.entrypoints.systemone.nemotron_packing import score_packed_decisions
 from sglang.srt.entrypoints.systemone.protocol import NemotronDecisionRequest
+from sglang.srt.runtime_context import get_device
 
 
 class NemotronDecisionEncoder:
@@ -344,7 +345,9 @@ class NemotronDecisionEncoder:
 def create_decision_encoder(model_config, tokenizer, max_prompt_tokens):
     if tokenizer is None or not is_nemotron_decision(model_config.hf_config):
         return None
-    error = nemotron_decision_packing_error(model_config.hf_config, model_config.dtype)
+    error = nemotron_decision_packing_error(
+        model_config.hf_config, model_config.dtype, get_device().device
+    )
     if (
         nemotron_decision_attention_layout(model_config.hf_config)
         == PACKED_ATTENTION_LAYOUT

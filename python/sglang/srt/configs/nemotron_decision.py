@@ -2,15 +2,25 @@
 # Licensed under the Apache License, Version 2.0.
 """Checkpoint metadata for Nemotron Decision's bidirectional reads."""
 
+from __future__ import annotations
+
 import json
 import math
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 import torch
 from transformers import PretrainedConfig
 from transformers.utils import cached_file
 
+from sglang.srt.runtime_context import get_platform
+
+if TYPE_CHECKING:
+    from sglang.srt.configs.model_config import ModelConfig
+    from sglang.srt.managers.io_struct import GenerateReqInput
+
 PACKED_ATTENTION_LAYOUT = "state_sees_no_questions"
+PACKED_DECISION_CUDA_ERROR = "Packed decision reads require CUDA and FlashInfer"
 
 
 def resolved_architecture(architectures) -> str | None:
@@ -51,13 +61,19 @@ def nemotron_decision_attention_layout(config: PretrainedConfig) -> str:
 
 
 def nemotron_decision_packing_error(
-    config: PretrainedConfig, dtype: torch.dtype
+    config: PretrainedConfig, dtype: torch.dtype, device: str
 ) -> str | None:
     if vars(config).get("state_end_token_id") is None:
         return "Packed reads require state_end_token_id in the checkpoint"
     if dtype not in (torch.float16, torch.bfloat16):
         return "Packed decision reads require float16 or bfloat16 activations"
+    if not supports_packed_decision_device(device):
+        return PACKED_DECISION_CUDA_ERROR
     return None
+
+
+def supports_packed_decision_device(device: str) -> bool:
+    return device == "cuda" and get_platform().is_cuda
 
 
 def load_nemotron_decision_config(model_path: str, revision: str | None) -> dict:
@@ -129,3 +145,40 @@ def validate_packed_decision_layout(
     if [i for i, token in enumerate(input_ids) if token == mask_token_id] != slots:
         raise ValueError("each packed question must end with its only mask token")
     return slots
+
+
+def validate_packed_decision_request(
+    request: GenerateReqInput,
+    input_ids: list[int] | None,
+    model_config: ModelConfig,
+    *,
+    is_single_token_read: bool,
+    packing_error: str | None,
+) -> None:
+    if not is_single_token_read:
+        raise ValueError("generation decision_layout requires Nemotron Decision")
+    if packing_error is not None:
+        raise ValueError(
+            f"This server does not support packed decision_layout: {packing_error}"
+        )
+    if input_ids is None:
+        raise ValueError("packed decision_layout requires input token IDs")
+    slots = validate_packed_decision_layout(
+        request.decision_layout,
+        input_ids,
+        model_config.hf_config.mask_token_id,
+        model_config.nemotron_decision_config["max_questions"],
+        model_config.hf_config.state_end_token_id,
+    )
+    if (
+        not request.return_logprob
+        or request.logprob_start_len != 0
+        or request.token_indices_to_pool != slots
+        or not request.token_ids_logprob
+        or request.multi_item_delimiter_indices is not None
+        or request.session_id is not None
+        or request.session_params is not None
+    ):
+        raise ValueError(
+            "packed Decision reads require prefill-only logprobs at every question mask and no session"
+        )

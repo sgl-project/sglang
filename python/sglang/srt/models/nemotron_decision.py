@@ -14,6 +14,21 @@ from sglang.srt.models.ministral3 import Ministral3ForCausalLM, Ministral3Model
 from sglang.srt.models.utils import WeightsMapper
 
 
+def _expand_ranges(ranges, size, *, dtype, device):
+    offsets, lengths = [], []
+    output_start = 0
+    for start, end in ranges:
+        offsets.append(start - output_start)
+        lengths.append(end - start)
+        output_start += end - start
+    offsets, lengths = torch.tensor(
+        [offsets, lengths], dtype=dtype, device=device
+    ).unbind()
+    # Supplying the size avoids reading the repeat count back from the GPU.
+    indices = torch.repeat_interleave(offsets, lengths, output_size=size)
+    return indices.add_(torch.arange(size, dtype=dtype, device=device))
+
+
 class PackedDecisionAttention:
     def __init__(self):
         self.active = False
@@ -27,18 +42,18 @@ class PackedDecisionAttention:
         )
         if not self.active:
             return
-        query_ptr, key_ptr, gather, reset_positions = [0], [0], [], []
+        query_ptr, key_ptr, gather_ranges, position_ranges = [0], [0], [], []
         offset = 0
         for length, layout in zip(forward_batch.extend_seq_lens_cpu, layouts):
             if layout is None:
                 segments = [(length, [(offset, offset + length)])]
-                reset_positions.extend(range(length))
+                position_ranges.append((0, length))
             else:
                 if sum(layout) != length:
                     raise RuntimeError("packed Decision requires a complete prefill")
                 shared, *questions = layout
                 segments = [(shared, [(offset, offset + shared)])]
-                reset_positions.extend(range(shared))
+                position_ranges.append((0, shared))
                 at = offset + shared
                 for question_length in questions:
                     segments.append(
@@ -47,24 +62,23 @@ class PackedDecisionAttention:
                             [(offset, offset + shared), (at, at + question_length)],
                         )
                     )
-                    reset_positions.extend(range(shared, shared + question_length))
+                    position_ranges.append((shared, shared + question_length))
                     at += question_length
             for query_length, ranges in segments:
                 query_ptr.append(query_ptr[-1] + query_length)
-                for start, end in ranges:
-                    gather.extend(range(start, end))
-                key_ptr.append(len(gather))
+                gather_ranges.extend(ranges)
+                key_ptr.append(key_ptr[-1] + sum(end - start for start, end in ranges))
             offset += length
         self.num_tokens = offset
         self.query_ptr_cpu = torch.tensor(query_ptr, dtype=torch.int32)
         self.key_ptr_cpu = torch.tensor(key_ptr, dtype=torch.int32)
-        self.kv_indices = torch.tensor(
-            gather, dtype=torch.int32, device=positions.device
+        self.kv_indices = _expand_ranges(
+            gather_ranges, key_ptr[-1], dtype=torch.int32, device=positions.device
         )
         self.last_page_len = torch.ones(len(query_ptr) - 1, dtype=torch.int32)
         positions[:offset].copy_(
-            torch.tensor(
-                reset_positions, dtype=positions.dtype, device=positions.device
+            _expand_ranges(
+                position_ranges, offset, dtype=positions.dtype, device=positions.device
             )
         )
         self.needs_plan = True

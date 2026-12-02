@@ -1358,18 +1358,37 @@ class TestNemotronDecisionStartup(CustomTestCase):
             state_end_token_id=101,
             decision_attention_layout="state_sees_own_question",
         )
-        args = SimpleNamespace(dllm_algorithm=None, speculative_algorithm=None)
-        self.assertEqual(
-            collect_model_override_declarations("NemotronForDecision", args, config), []
-        )
-        config.decision_attention_layout = "state_sees_no_questions"
-        self.assertEqual(
-            collect_model_override_declarations("NemotronForDecision", args, config), []
-        )
-        self.assertEqual(
-            collect_model_override_declarations("Ministral3ForCausalLM", args, config),
-            [],
-        )
+        for device, is_cuda in (("cuda", True), ("xpu", False), ("cpu", True)):
+            args = SimpleNamespace(
+                device=device, dllm_algorithm=None, speculative_algorithm=None
+            )
+            with (
+                self.subTest(device=device, is_cuda=is_cuda),
+                override_platform(is_cuda=is_cuda, is_hip=False),
+            ):
+                config.decision_attention_layout = "state_sees_own_question"
+                self.assertFalse(
+                    collect_model_override_declarations(
+                        "NemotronForDecision", args, config
+                    )
+                )
+                config.decision_attention_layout = "state_sees_no_questions"
+                if device == "cuda":
+                    self.assertFalse(
+                        collect_model_override_declarations(
+                            "NemotronForDecision", args, config
+                        )
+                    )
+                else:
+                    with self.assertRaisesRegex(ValueError, "require CUDA"):
+                        collect_model_override_declarations(
+                            "NemotronForDecision", args, config
+                        )
+                self.assertFalse(
+                    collect_model_override_declarations(
+                        "Ministral3ForCausalLM", args, config
+                    )
+                )
 
     def test_registered_guard_rejects_generation_modes(self):
         config = SimpleNamespace(is_causal=False, sliding_window=None)
