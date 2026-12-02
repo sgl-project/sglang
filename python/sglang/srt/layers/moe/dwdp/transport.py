@@ -196,6 +196,10 @@ class DWDPTransport:
                     dtype=spec.dtype,
                     device_id=device_id,
                 )
+                if spec.strides is not None:
+                    peer_tensor = peer_tensor.as_strided(
+                        peer_tensor.shape, spec.strides
+                    )
                 self._peer_views[(peer_rank, layer_idx, name)] = peer_tensor
 
         if not use_fabric:
