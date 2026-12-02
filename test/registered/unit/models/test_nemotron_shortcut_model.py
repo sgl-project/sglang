@@ -1,12 +1,13 @@
 """Nemotron Shortcut's model setup on CPU: the hybrid layout and supported
-settings read from the checkpoint's config, and GDP state snapshots for the
-radix cache."""
+settings read from the checkpoint's config, GDP state snapshots for the radix
+cache, and the processor's image-token rows."""
 
 import unittest
 from types import SimpleNamespace
 from unittest.mock import patch
 
 import torch
+from PIL import Image
 from transformers import PretrainedConfig
 
 from sglang.test.ci.ci_register import register_cpu_ci
@@ -25,6 +26,9 @@ from sglang.srt.configs.nemotron_shortcut import (  # noqa: E402
 )
 from sglang.srt.layers.attention.linear.gdp_backend import (  # noqa: E402
     build_gdp_track_plan,
+)
+from sglang.srt.multimodal.processors.nemotron_shortcut import (  # noqa: E402
+    NemotronShortcutMMProcessor,
 )
 
 register_cpu_ci(est_time=20, suite="base-a-test-cpu")
@@ -186,6 +190,33 @@ class TestGDPTrackPlan(CustomTestCase):
         self.assertIsNone(plan.first_tokens)
         self.assertIsNone(plan.pre_src)
         self.assertEqual((_list(plan.post_src), _list(plan.post_dst)), ([4], [8]))
+
+
+# (width, height) -> rows of image tokens, as the checkpoint's own processor
+# emits them (row breaks plus the end token) for a 1036 longest edge and
+# 28-pixel merged patches.
+CHECKPOINT_ROWS = {
+    (640, 427): 16,
+    (1, 1): 1,
+    (27, 29): 2,
+    (2000, 300): 6,
+    (300, 2000): 37,
+    (1036, 1036): 37,
+    (1037, 1035): 37,
+    (4096, 3072): 28,
+    (55, 1100): 37,
+}
+
+
+class TestImageRows(CustomTestCase):
+    def test_rows_match_the_checkpoint_processor(self):
+        processor = NemotronShortcutMMProcessor.__new__(NemotronShortcutMMProcessor)
+        processor._merged_patch = 28
+        processor._longest_edge = 1036
+        images = [Image.new("RGB", size) for size in CHECKPOINT_ROWS]
+        self.assertEqual(
+            processor._get_image_nrows(images), list(CHECKPOINT_ROWS.values())
+        )
 
 
 if __name__ == "__main__":
