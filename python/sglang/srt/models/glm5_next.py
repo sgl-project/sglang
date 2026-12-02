@@ -1658,6 +1658,11 @@ class Glm5NextModel(nn.Module):
                 zero_allocator=zero_allocator,
             )
 
+        from sglang.srt.layers.moe.token_dispatcher.flashinfer import (
+            join_nvlink_one_sided_pending,
+        )
+
+        join_nvlink_one_sided_pending()
         if not self.pp_group.is_last_rank:
             return residual_batch.to_pp(hidden_states, forward_batch)
         else:

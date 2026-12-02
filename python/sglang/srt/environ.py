@@ -1553,6 +1553,15 @@ class Envs:
     SGLANG_TRTLLM_MLA_WORKSPACE_MB = EnvInt(_k31_gb_best(256, 150))
     # Use FlashInfer's fused atomic CUTLASS/CuTe DSL MoE finalize.
     SGLANG_FLASHINFER_MOE_FUSED_FINALIZE = EnvBool(False)
+    # Opt-in fused NVFP4 MoE A2A sentinel dispatch/routing, finalize/combine, and alt-stream quant overlap.
+    SGLANG_OPT_MOE_A2A_FUSED_FINALIZE = EnvBool(False)
+    SGLANG_OPT_MOE_A2A_FOLD_SHARED = EnvBool(False)
+    SGLANG_OPT_MOE_A2A_FUSED_DISPATCH = EnvBool(False)
+    SGLANG_OPT_MOE_A2A_FUSED_DISPATCH_ROUTE_CTAS = EnvInt(0)
+    SGLANG_OPT_MOE_A2A_FUSED_DISPATCH_THREADS = EnvInt(256)
+    SGLANG_OPT_MOE_A2A_FUSED_DISPATCH_MAX_TOKENS = EnvInt(256)
+    SGLANG_OPT_MOE_A2A_SOURCE_LANES = EnvInt(0)
+    SGLANG_OPT_MOE_A2A_OVERLAP_FP4_QUANT = EnvBool(False)
     # Experimental Nemotron small-M NVFP4 path; validated only on SM120.
     SGLANG_OPT_SM120_NVFP4_PHASE_LAYOUT = EnvBool(False)
     # Master switch for the experimental TRT-LLM LoRA fast path; when OFF (default) every
