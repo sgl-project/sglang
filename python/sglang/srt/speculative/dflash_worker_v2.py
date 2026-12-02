@@ -3644,7 +3644,6 @@ class DFlashWorkerV2(BaseSpecWorker):
         batch.out_cache_loc = verify_out_cache_loc
         if batch.hisparse_coordinator is not None:
             batch.hisparse_coordinator.prepare_spec_verify(batch)
-        sampling_info = batch.sampling_info
 
         seq_lens_pre_verify = (
             batch.seq_lens.clone() if self._need_mamba_verify_commit else None
@@ -3780,8 +3779,8 @@ class DFlashWorkerV2(BaseSpecWorker):
             )
 
         sampling_mask_capture = SpeculativeSamplingMaskCapture.from_logits(
-            sampling_info,
-            next_token_logits=logits_output.next_token_logits,
+            info,
+            next_token_logits=None if argmax_on_shard else logits,
             draft_input=draft_input,
             draft_token_num=int(self.block_size),
             bs=bs,

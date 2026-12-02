@@ -1331,7 +1331,7 @@ class DSparkWorkerV2(BaseSpecWorker):
             )
         sampling_mask_capture = SpeculativeSamplingMaskCapture.from_logits(
             sampling_info,
-            next_token_logits=logits_output.next_token_logits,
+            next_token_logits=target_logits,
             draft_input=draft_input,
             draft_token_num=self.verify_num_draft_tokens,
             bs=bs,
