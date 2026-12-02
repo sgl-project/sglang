@@ -32,6 +32,7 @@ from sglang.srt.layers.attention.qsa.sparse_attn import (
     qwen_sparse_kv_extraction_compact_triton,
     sparse_gqa_fwd_interface_triton_ck,
     sparse_gqa_paged_prefill_triton,
+    sparse_gqa_packed_decode_triton,
 )
 from sglang.srt.layers.attention.qwen_sparse_attn_backend import (
     QwenSparseAttnBackend,
@@ -47,6 +48,43 @@ COMPRESS_RATIO = 4
 TOKEN_TOPK = 2048
 BLOCK_TOPK = TOKEN_TOPK // COMPRESS_RATIO
 FINAL_TOPK = TOKEN_TOPK + COMPRESS_RATIO - 1
+
+
+@pytest.mark.parametrize("query_heads,kv_heads", [(3, 1), (24, 2)])
+def test_qsa_packed_decode_matches_variable_length_reference(query_heads, kv_heads):
+    if not torch.cuda.is_available():
+        pytest.skip("CUDA required")
+    torch.manual_seed(2026)
+    lengths = [1, 17, 129]
+    device = "cuda"
+    cu_q = torch.arange(4, dtype=torch.int32, device=device)
+    cu_k = torch.tensor([0, 1, 18, 147], dtype=torch.int32, device=device)
+    kv_lens = torch.tensor(lengths, dtype=torch.int32, device=device)
+    q = torch.randn(3, query_heads, 256, device=device, dtype=torch.bfloat16)
+    k = torch.randn(147, kv_heads, 256, device=device, dtype=torch.bfloat16)
+    v = torch.randn_like(k)
+    indices = torch.arange(256, device=device, dtype=torch.int32).expand(3, -1)
+    indices = indices.masked_fill(indices >= kv_lens[:, None], -1).contiguous()
+    actual = sparse_gqa_packed_decode_triton(
+        q, k, v, indices, cu_q, cu_k, kv_lens, 256**-0.5
+    )
+    expected = torch.empty_like(q)
+    offset = 0
+    for row, length in enumerate(lengths):
+        keys = (
+            k[offset : offset + length]
+            .float()
+            .repeat_interleave(query_heads // kv_heads, dim=1)
+        )
+        values = (
+            v[offset : offset + length]
+            .float()
+            .repeat_interleave(query_heads // kv_heads, dim=1)
+        )
+        scores = torch.einsum("hd,khd->hk", q[row].float(), keys) * 256**-0.5
+        expected[row] = torch.einsum("hk,khd->hd", scores.softmax(-1), values)
+        offset += length
+    torch.testing.assert_close(actual, expected, rtol=2e-2, atol=2e-2)
 
 
 def test_qsa_chunk_prefill_accepts_fp8_cached_prefix():
