@@ -24,21 +24,21 @@ LEGACY_VERSIONS: SupportedVersions = {0: (0, 0)}
 def encode_route_versions(
     versions: SupportedVersions,
 ) -> Tuple[List[int], List[List[int]]]:
-    """The ``(wire_versions, transport_versions)`` lists sent on ``/route``."""
-    wire_versions = sorted(versions)
-    return wire_versions, [list(versions[header_ver]) for header_ver in wire_versions]
+    """The ``(header_vers, transport_vers)`` lists sent on ``/route``."""
+    header_vers = sorted(versions)
+    return header_vers, [list(versions[header_ver]) for header_ver in header_vers]
 
 
 def decode_route_versions(
-    wire_versions: Optional[List[int]], transport_versions: Optional[List[List[int]]]
+    *, header_vers: Optional[List[int]], transport_vers: Optional[List[List[int]]]
 ) -> Optional[SupportedVersions]:
     """None when the prefill predates negotiation and sent neither list."""
-    if wire_versions is None:
+    if header_vers is None:
         return None
     return {
         int(header_ver): (int(lowest), int(highest))
         for header_ver, (lowest, highest) in zip(
-            wire_versions, transport_versions, strict=True
+            header_vers, transport_vers, strict=True
         )
     }
 

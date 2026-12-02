@@ -159,8 +159,8 @@ class PrefillServerInfo:
     # None when the prefill predates version negotiation.
     transfer_backend: Optional[str] = None
     # Parallel lists: Header Vers, and the [min, max] Transport Ver under each.
-    wire_versions: Optional[List[int]] = None
-    transport_versions: Optional[List[List[int]]] = None
+    header_vers: Optional[List[int]] = None
+    transport_vers: Optional[List[List[int]]] = None
 
     # PD true-retraction rebootstrap: the prefill's HTTP API port. The decode
     # already knows the prefill host (the bootstrap_addr host), so it can POST
@@ -175,8 +175,8 @@ class PrefillServerInfo:
     target_pp_ranks: Optional[List[int]] = None
     required_dst_info_num: Optional[int] = None
     required_prefill_response_num: Optional[int] = None
-    wire_version: Optional[int] = None
-    transport_version: Optional[int] = None
+    header_ver: Optional[int] = None
+    transport_ver: Optional[int] = None
 
     def __post_init__(self):
         self.attn_tp_size = int(self.attn_tp_size)
@@ -1674,9 +1674,11 @@ class CommonKVManager(BaseKVManager):
                 f"{self.transfer_backend}. Both servers must use the same "
                 f"--disaggregation-transfer-backend value."
             )
-        info.wire_version, info.transport_version = negotiate_versions(
+        info.header_ver, info.transport_ver = negotiate_versions(
             local=self.supported_versions,
-            remote=decode_route_versions(info.wire_versions, info.transport_versions),
+            remote=decode_route_versions(
+                header_vers=info.header_vers, transport_vers=info.transport_vers
+            ),
         )
 
         if info.page_size is not None and info.page_size != self.kv_args.page_size:
@@ -1992,7 +1994,7 @@ class CommonKVManager(BaseKVManager):
             "prefill_http_port": get_serving().port,
         }
 
-        payload["wire_versions"], payload["transport_versions"] = encode_route_versions(
+        payload["header_vers"], payload["transport_vers"] = encode_route_versions(
             self.supported_versions
         )
         payload["decode_allocation_policy"] = (
@@ -2034,7 +2036,8 @@ class CommonKVManager(BaseKVManager):
                     logger.debug("Prefill successfully registered to bootstrap server.")
                     return
                 logger.warning(
-                    f"Prefill register attempt {attempt + 1}/{max_retries} failed: status {response.status_code}"
+                    f"Prefill register attempt {attempt + 1}/{max_retries} failed: "
+                    f"status {response.status_code}: {response.text}"
                 )
             except Exception as e:
                 # Walk to root cause to skip misleading urllib3 wrapper messages
@@ -3511,8 +3514,8 @@ class CommonKVBootstrapServer(BaseKVBootstrapServer):
         self.page_size = None
         self.kv_cache_dtype: Optional[str] = None
         self.transfer_backend: Optional[str] = None
-        self.wire_versions: Optional[list] = None
-        self.transport_versions: Optional[list] = None
+        self.header_vers: Optional[list] = None
+        self.transport_vers: Optional[list] = None
         self.kv_layout: Optional[str] = None
         self.dsv41_spec_layout: Optional[dict] = None
         self.spec_kv_layout: Optional[dict] = None
@@ -3613,14 +3616,14 @@ class CommonKVBootstrapServer(BaseKVBootstrapServer):
         dsv41_spec_layout = data.get("dsv41_spec_layout")
         spec_kv_layout = data.get("spec_kv_layout")
         transfer_backend = data.get("transfer_backend")
-        wire_versions = data.get("wire_versions")
-        transport_versions = data.get("transport_versions")
+        header_vers = data.get("header_vers")
+        transport_vers = data.get("transport_vers")
 
         if self._registered_count and (
             self.transfer_backend,
-            self.wire_versions,
-            self.transport_versions,
-        ) != (transfer_backend, wire_versions, transport_versions):
+            self.header_vers,
+            self.transport_vers,
+        ) != (transfer_backend, header_vers, transport_vers):
             return web.Response(
                 text="Transfer backend or PD versions differ across prefill ranks",
                 status=400,
@@ -3644,8 +3647,8 @@ class CommonKVBootstrapServer(BaseKVBootstrapServer):
                 text="Inconsistent prefill allocation policies", status=400
             )
         self.transfer_backend = transfer_backend
-        self.wire_versions = wire_versions
-        self.transport_versions = transport_versions
+        self.header_vers = header_vers
+        self.transport_vers = transport_vers
         self.dsv41_spec_layout = dsv41_spec_layout
         if self.spec_kv_layout is None:
             self.spec_kv_layout = spec_kv_layout
@@ -3763,8 +3766,8 @@ class CommonKVBootstrapServer(BaseKVBootstrapServer):
                 page_size=self.page_size,
                 kv_cache_dtype=self.kv_cache_dtype,
                 transfer_backend=self.transfer_backend,
-                wire_versions=self.wire_versions,
-                transport_versions=self.transport_versions,
+                header_vers=self.header_vers,
+                transport_vers=self.transport_vers,
                 kv_layout=self.kv_layout,
                 dsv41_spec_layout=self.dsv41_spec_layout,
                 spec_kv_layout=self.spec_kv_layout,
@@ -3790,13 +3793,13 @@ class CommonKVBootstrapServer(BaseKVBootstrapServer):
                 payload.pop("kv_layout")
             if info.transfer_backend is None:
                 payload.pop("transfer_backend")
-            if info.wire_versions is None:
-                payload.pop("wire_versions")
-            if info.transport_versions is None:
-                payload.pop("transport_versions")
+            if info.header_vers is None:
+                payload.pop("header_vers")
+            if info.transport_vers is None:
+                payload.pop("transport_vers")
             # Decode fills in the negotiated pair; prefill never sends one.
-            payload.pop("wire_version")
-            payload.pop("transport_version")
+            payload.pop("header_ver")
+            payload.pop("transport_ver")
             # No state entries are stated as none, as a server that predates
             # them answers, so an older decode reads a dense prefill's answer.
             if not info.state_wire:
