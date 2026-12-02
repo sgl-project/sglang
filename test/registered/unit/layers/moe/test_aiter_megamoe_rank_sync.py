@@ -141,6 +141,76 @@ def test_counts_of_this_rank_alone_pass_no_row_bound(
 
 
 @pytest.mark.parametrize(
+    "kwargs, small, large, fused",
+    [
+        ({}, 512, True, False),
+        ({"max_tokens": 512}, 512, False, True),
+        ({"max_tokens": 600}, 512, False, False),
+        ({"max_tokens": 600}, 512, True, True),
+    ],
+)
+def test_fused_route_detection(kwargs, small, large, fused):
+    import sglang.srt.layers.moe.mega_moe_flydsl as mega
+
+    op = SimpleNamespace(small_m_mtpr=small, large_m_available=large)
+    assert mega._takes_fused_route(op, kwargs) is fused
+
+
+def test_fused_route_does_not_overlap_the_shared_experts(monkeypatch):
+    import sglang.srt.layers.moe.mega_moe_flydsl as mega
+
+    monkeypatch.setattr(mega, "get_is_capture_mode", lambda: True)
+    monkeypatch.setattr(mega.envs.SGLANG_AITER_MEGA_RANK_SYNC, "get", lambda: False)
+    moe = SimpleNamespace(alt_stream=object(), num_fused_shared_experts=0)
+    for fused in (True, False):
+        assert (
+            mega._should_overlap_shared_and_routed(moe, 32, fused_route=fused)
+            is not fused
+        )
+
+
+@pytest.mark.parametrize("counts, fused", [([300, 0], True), ([600, 0], False)])
+def test_overlap_follows_the_route_of_the_plan_the_call_runs(
+    monkeypatch, no_prefill_cp, counts, fused
+):
+    import sglang.srt.layers.moe.mega_moe_flydsl as mega
+
+    class Op(_TakesMaxTokens):
+        small_m_mtpr = 512
+        large_m_available = False
+
+    op, seen = Op(), {}
+
+    def should_overlap(moe, num_tokens, *, fused_route):
+        seen["fused_route"] = fused_route
+        return False
+
+    def run(moe, hidden_states, forward_batch, input_ids_global, plan):
+        seen["plan"] = plan
+        return hidden_states
+
+    monkeypatch.setattr(mega, "get_dp_global_num_tokens", lambda: counts)
+    monkeypatch.setattr(mega, "_select_mtpr", lambda forward_batch: 8192)
+    monkeypatch.setattr(mega, "_get_or_build_mega_moe", lambda *a, **k: op)
+    monkeypatch.setattr(mega, "_should_overlap_shared_and_routed", should_overlap)
+    monkeypatch.setattr(mega, "_run_mega_routed", run)
+    moe = SimpleNamespace(
+        config=SimpleNamespace(
+            hidden_size=_FLASH[0],
+            num_experts_per_tok=6,
+            moe_intermediate_size=_FLASH[1],
+            swiglu_limit=0.0,
+        ),
+        num_fused_shared_experts=0,
+        experts=SimpleNamespace(num_experts=_FLASH[2]),
+        _forward_shared_experts=lambda hidden_states: None,
+    )
+    mega.forward_mega_moe(moe, torch.zeros(4, _FLASH[0]))
+    assert seen["fused_route"] is fused
+    assert seen["plan"] == (op, 8192, {"max_tokens": counts[0]})
+
+
+@pytest.mark.parametrize(
     "hip, gfx1250, expected",
     [
         (True, False, True),

@@ -164,6 +164,16 @@ def _row_bound_kwargs(mega, run_tokens: int, mtpr: int) -> dict[str, int]:
     return {"max_tokens": rows}
 
 
+def _takes_fused_route(mega, forward_kwargs: dict[str, int]) -> bool:
+    """Whether aiter routes this call to a small- or large-input kernel."""
+    max_tokens = forward_kwargs.get("max_tokens")
+    if max_tokens is None:
+        return False
+    # route_for: a small capacity that covers max_tokens, else the large route when
+    # it is built, else staged.
+    return max_tokens <= mega.small_m_mtpr or mega.large_m_available
+
+
 def _ep_rank_world():
     parallel = get_parallel()
     return parallel.moe_ep_rank, parallel.moe_ep_size
@@ -404,7 +414,16 @@ def forward_mega_moe(
     input_ids_global: torch.Tensor | None = None,
 ) -> torch.Tensor:
     num_tokens = hidden_states.shape[0]
-    overlap = _should_overlap_shared_and_routed(moe, num_tokens)
+    if _is_gfx1250:
+        # MegaMoEGfx1250 has no fused small-/large-input route to plan.
+        plan = None
+        fused_route = False
+    else:
+        plan = _mega_call_plan(moe, num_tokens, forward_batch)
+        fused_route = _takes_fused_route(plan[0], plan[2])
+    overlap = _should_overlap_shared_and_routed(
+        moe, num_tokens, fused_route=fused_route
+    )
     if overlap:
         current_stream = torch.cuda.current_stream()
         moe.alt_stream.wait_stream(current_stream)
@@ -415,7 +434,9 @@ def forward_mega_moe(
         stream_context = nullcontext()
 
     with stream_context:
-        output = _run_mega_routed(moe, hidden_states, forward_batch, input_ids_global)
+        output = _run_mega_routed(
+            moe, hidden_states, forward_batch, input_ids_global, plan
+        )
     if overlap:
         current_stream.wait_stream(moe.alt_stream)
     if shared_output is not None:
@@ -426,8 +447,15 @@ def forward_mega_moe(
 def _should_overlap_shared_and_routed(
     moe: DeepseekV2MoE,
     num_tokens: int,
+    *,
+    fused_route: bool,
 ) -> bool:
     if envs.SGLANG_AITER_MEGA_RANK_SYNC.get():
+        return False
+    # The fused small-/large-input kernels need their whole grid resident while they
+    # wait on the peer ranks; a shared-expert kernel beside them on the other stream
+    # can keep CTAs out and deadlock the call.
+    if fused_route:
         return False
     return (
         moe.alt_stream is not None
@@ -437,12 +465,34 @@ def _should_overlap_shared_and_routed(
     )
 
 
+def _mega_call_plan(moe: DeepseekV2MoE, num_rows: int, forward_batch):
+    """This call's instance, its MTPR and the route-bound kwargs of its forward."""
+    hidden_size = moe.config.hidden_size
+    inter_dim = moe.config.moe_intermediate_size
+    experts = moe.experts.num_experts
+    selected_mtpr = _select_mtpr(forward_batch)
+    mega = _get_or_build_mega_moe(
+        moe.experts,
+        model_dim=hidden_size,
+        inter_dim=inter_dim,
+        experts=experts,
+        topk=moe.config.num_experts_per_tok + moe.num_fused_shared_experts,
+        quant=envs.SGLANG_AMD_FLYDSL_MEGA_QUANT.get() or "a8w4",
+        swiglu_limit=float(getattr(moe.config, "swiglu_limit", 0.0) or 0.0),
+        mtpr=selected_mtpr,
+    )
+    forward_kwargs = _row_bound_kwargs(mega, num_rows, selected_mtpr)
+    return mega, selected_mtpr, forward_kwargs
+
+
 def _run_mega_routed(
     moe: DeepseekV2MoE,
     hidden_states: torch.Tensor,
     forward_batch: ForwardBatch | None,
     input_ids_global: torch.Tensor | None,
+    plan: tuple | None = None,
 ) -> torch.Tensor:
+    """``plan`` is the caller's _mega_call_plan of these rows, when it made one."""
     num_tokens = hidden_states.shape[0]
     hidden_size = moe.config.hidden_size
     topk = moe.config.num_experts_per_tok + moe.num_fused_shared_experts
@@ -495,21 +545,20 @@ def _run_mega_routed(
         topk_ids = hidden_states.new_empty((0, topk), dtype=torch.int32)
         topk_weights = hidden_states.new_empty((0, topk), dtype=torch.float32)
 
-    selected_mtpr = _select_mtpr(forward_batch)
     x_in = x_in.contiguous()
     topk_ids = topk_ids.contiguous()
     topk_weights = topk_weights.contiguous()
-    assert x_in.shape[0] <= selected_mtpr, (
-        f"Aiter MegaMoE local tokens {x_in.shape[0]} exceed MTPR {selected_mtpr}"
-    )
-    swiglu_limit = float(getattr(moe.config, "swiglu_limit", 0.0) or 0.0)
     if _is_gfx1250:
+        selected_mtpr = _select_mtpr(forward_batch)
+        assert x_in.shape[0] <= selected_mtpr, (
+            f"Aiter MegaMoE local tokens {x_in.shape[0]} exceed MTPR {selected_mtpr}"
+        )
         mega = _get_or_build_mega_moe_gfx1250(
             moe.experts,
             model_dim=hidden_size,
             experts=experts,
             topk=topk,
-            swiglu_limit=swiglu_limit,
+            swiglu_limit=float(getattr(moe.config, "swiglu_limit", 0.0) or 0.0),
             mtpr=selected_mtpr,
         )
         _, ep_world = _ep_rank_world()
@@ -526,18 +575,13 @@ def _run_mega_routed(
             ),
         )[:num_tokens]
     else:
-        mega = _get_or_build_mega_moe(
-            moe.experts,
-            model_dim=hidden_size,
-            inter_dim=moe.config.moe_intermediate_size,
-            experts=experts,
-            topk=topk,
-            quant=envs.SGLANG_AMD_FLYDSL_MEGA_QUANT.get() or "a8w4",
-            swiglu_limit=swiglu_limit,
-            mtpr=selected_mtpr,
+        mega, selected_mtpr, forward_kwargs = plan or _mega_call_plan(
+            moe, x_in.shape[0], forward_batch
+        )
+        assert x_in.shape[0] <= selected_mtpr, (
+            f"Aiter MegaMoE local tokens {x_in.shape[0]} exceed MTPR {selected_mtpr}"
         )
         _swap_layer_weights(mega, moe.experts)
-        forward_kwargs = _row_bound_kwargs(mega, x_in.shape[0], selected_mtpr)
         output = mega.forward(
             x_in, topk_weights, topk_ids, slice_output=False, **forward_kwargs
         )[:num_tokens]
