@@ -138,16 +138,30 @@ def _configure_rocm_fp8_wo_a_gemm(model_config: Any, download_dir: str | None) -
         logger.info("Disabled ROCm fp8 wo_a GEMM for checkpoint dtype %s", dtype)
 
 
+# The SGLANG_MAMBA_CONV_DTYPE value this hook set for the previous launch in this
+# process, if any. The default goes through os.environ so the scheduler processes
+# inherit it, so it has to be withdrawn before the next launch resolves.
+_mamba_conv_dtype_defaulted: str | None = None
+
+
 def _default_mamba_conv_dtype_to_float16(model_config: Any) -> None:
     # The mamba/GDN conv state caches activations, so it must match the model dtype;
     # SGLANG_MAMBA_CONV_DTYPE defaults to bfloat16, which float16 models write into.
     import torch
 
+    global _mamba_conv_dtype_defaulted
+    env = envs.SGLANG_MAMBA_CONV_DTYPE
     if (
-        model_config.dtype == torch.float16
-        and not envs.SGLANG_MAMBA_CONV_DTYPE.is_set()
+        _mamba_conv_dtype_defaulted is not None
+        and os.environ.get(env.name) == _mamba_conv_dtype_defaulted
     ):
-        envs.SGLANG_MAMBA_CONV_DTYPE.set("float16")
+        # Ours, not the user's: drop it so a later bfloat16 launch keeps bfloat16.
+        env.clear()
+    _mamba_conv_dtype_defaulted = None
+
+    if model_config.dtype == torch.float16 and not env.is_set():
+        env.set("float16")
+        _mamba_conv_dtype_defaulted = "float16"
 
 
 def handle_model_specific_adjustments(server_args: Any):

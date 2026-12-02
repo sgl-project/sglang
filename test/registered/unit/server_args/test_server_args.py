@@ -2469,6 +2469,35 @@ class TestMambaConvDtypeDefault(CustomTestCase):
                     )
                     self.assertEqual(envs.SGLANG_MAMBA_CONV_DTYPE.get(), expected)
 
+    def test_float16_default_does_not_leak_into_later_launch(self):
+        """A float16 launch followed by a bfloat16 one in the same process (e.g. two
+        sgl.Engine instances) must not keep the float16 default."""
+        from sglang.srt.arg_groups import model_hook
+        from sglang.srt.environ import envs
+
+        with patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("SGLANG_MAMBA_CONV_DTYPE", None)
+            with patch.object(model_hook, "_mamba_conv_dtype_defaulted", None):
+                model_hook._default_mamba_conv_dtype_to_float16(
+                    SimpleNamespace(dtype=torch.float16)
+                )
+                self.assertEqual(envs.SGLANG_MAMBA_CONV_DTYPE.get(), "float16")
+                model_hook._default_mamba_conv_dtype_to_float16(
+                    SimpleNamespace(dtype=torch.bfloat16)
+                )
+                self.assertFalse(envs.SGLANG_MAMBA_CONV_DTYPE.is_set())
+                self.assertEqual(envs.SGLANG_MAMBA_CONV_DTYPE.get(), "bfloat16")
+
+                # A value the user sets in between is theirs and is kept.
+                model_hook._default_mamba_conv_dtype_to_float16(
+                    SimpleNamespace(dtype=torch.float16)
+                )
+                envs.SGLANG_MAMBA_CONV_DTYPE.set("float32")
+                model_hook._default_mamba_conv_dtype_to_float16(
+                    SimpleNamespace(dtype=torch.bfloat16)
+                )
+                self.assertEqual(envs.SGLANG_MAMBA_CONV_DTYPE.get(), "float32")
+
 
 class TestContextParallelServerArgs(CustomTestCase):
     def setUp(self):
