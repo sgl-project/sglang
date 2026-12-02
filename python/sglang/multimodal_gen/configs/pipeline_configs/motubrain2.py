@@ -164,14 +164,22 @@ class Motubrain2PipelineConfig(PipelineConfig):
     def add_pipeline_cli_args(parser: argparse.ArgumentParser) -> None:
         from sglang.multimodal_gen.runtime.utils.argparse import StoreBoolean
 
-        for flag, help_text in (
-            ("--mxfp8", "Load standalone Motubrain MXFP8 weights"),
-            ("--encoder-offload", "Offload inactive Motubrain encoders to CPU"),
-        ):
-            if flag not in parser._option_string_actions:
-                parser.add_argument(
-                    flag, action=StoreBoolean, default=None, help=help_text
-                )
+        if not any(action.dest == "mxfp8" for action in parser._actions):
+            parser.add_argument(
+                "--mxfp8",
+                dest="mxfp8",
+                action=StoreBoolean,
+                default=None,
+                help="Load standalone Motubrain MXFP8 weights (true or false)",
+            )
+        if not any(action.dest == "encoder_offload" for action in parser._actions):
+            parser.add_argument(
+                "--encoder-offload",
+                dest="encoder_offload",
+                action=StoreBoolean,
+                default=None,
+                help="Offload inactive Motubrain encoders to CPU (true or false)",
+            )
 
     def update_pipeline_config(self, source_pipeline_dict: dict[str, Any]) -> None:
         _reject_legacy_mxfp8_keys(source_pipeline_dict)

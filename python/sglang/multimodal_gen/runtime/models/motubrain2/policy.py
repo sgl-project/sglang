@@ -459,14 +459,13 @@ class Motubrain2PolicyModel(nn.Module):
 
             native_options = argparse.ArgumentParser(add_help=False)
             add_policy_options(native_options)
-            for option in ("mxfp8", "encoder_offload"):
-                if (
-                    getattr(config, option)
-                    and native_options.get_default(option) is None
-                ):
-                    raise ImportError(
-                        f"Upgrade Motubrain2 to use --{option.replace('_', '-')}"
-                    )
+            if config.mxfp8 and native_options.get_default("mxfp8") is None:
+                raise ImportError("Upgrade Motubrain2 to load standalone MXFP8 weights")
+            if (
+                config.encoder_offload
+                and native_options.get_default("encoder_offload") is None
+            ):
+                raise ImportError("Upgrade Motubrain2 to use --encoder-offload")
         wan_subfolder = (
             config.resolved_wan_subfolder
             if config.resolved_wan_subfolder is not None

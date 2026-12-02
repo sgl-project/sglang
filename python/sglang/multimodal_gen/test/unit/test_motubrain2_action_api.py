@@ -154,13 +154,7 @@ class NativeOutputValidityTest(unittest.TestCase):
                     Motubrain2PolicyModel.from_pretrained(bundle, config)
                 config.mxfp8 = False
                 with (
-                    patch.object(
-                        native_cli,
-                        "add_policy_options",
-                        lambda parser: parser.add_argument(
-                            "--mxfp8", action="store_true"
-                        ),
-                    ),
+                    patch.object(native_cli, "add_policy_options", lambda parser: None),
                     self.assertRaisesRegex(ImportError, "--encoder-offload"),
                 ):
                     Motubrain2PolicyModel.from_pretrained(bundle, config)

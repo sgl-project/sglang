@@ -63,7 +63,7 @@ export const config = {
               ? "Select a compatible Blackwell GPU for standalone MXFP8."
               : "Download the standalone checkpoint and select Local directory.",
           description:
-            "Loads a complete standalone MXFP8 bundle with materialize_dtype bf16 and compile false.",
+            "Loads a complete local standalone MXFP8 bundle with materialize_dtype bf16 and compile false.",
         },
       ],
     },

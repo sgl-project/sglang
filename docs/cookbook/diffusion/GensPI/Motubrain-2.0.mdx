@@ -42,7 +42,7 @@ pip install -e examples/runtime/multimodal/motubrain2_backend
 
 </Accordion>
 
-Create `sglang.json` with your encoder locations and the robot profile from the target checkpoint. The example uses the Nano-Base Astribot S1 profile. Supply `action_stats` if the statistics are outside the profile directory. Standalone encoder `.pth` files also need `wan_config` or `da3_config`.
+Create `sglang.json` pointing at your frozen encoders and robot profile (add `"action_stats"` when normalization stats sit outside the profile directory, and `"wan_config"` / `"da3_config"` for standalone `.pth` files):
 
 ```json Config
 {
@@ -53,19 +53,13 @@ Create `sglang.json` with your encoder locations and the robot profile from the 
 }
 ```
 
-Add `--encoder-offload` to the serve command to run Wan, DA3 and T5Gemma on the GPU while holding inactive encoder weights on the CPU. T5Gemma transfers one block at a time. This mode requires a CUDA encoder device and applies to BF16 and standalone MXFP8. The pipeline JSON accepts `"encoder_offload": true` as well. For example, start a downloaded Nano-Base checkpoint using the explicit backend:
-
-```bash Command
-sglang serve /path/to/Motubrain2.0-Nano-Base --model-type motubrain2 \
-  --pipeline-config-path /path/to/sglang.json --encoder-offload
-```
+For BF16 or standalone MXFP8, pass `--encoder-offload` or set `"encoder_offload": true` in the pipeline JSON. Wan, DA3 and T5Gemma run on CUDA and keep idle weights on the CPU. T5Gemma loads one block at a time.
 
 For MXFP8, SGLang and the native `mxfp8` extra pin different FlashInfer builds. The tested worker uses PyTorch 2.14.0 with CUDA 13.0, loading FlashInfer 0.7.5 and portalocker 4.4.2 from a separate Python package directory. Install that pair there and scope the override to the Motubrain server process:
 
 ```bash Command
 MXFP8_SITE=$(mktemp -d)
 python -m pip install --no-deps --target "$MXFP8_SITE" flashinfer-python==0.7.5 portalocker==4.4.2
-PYTHONPATH="$MXFP8_SITE${PYTHONPATH:+:$PYTHONPATH}" python -c 'from flashinfer.gemm import mm_mxfp8'
 PYTHONPATH="$MXFP8_SITE${PYTHONPATH:+:$PYTHONPATH}" sglang serve /path/to/Motubrain2.0-Nano-Base \
   --model-type motubrain2 --pipeline-config-path /path/to/sglang.json --encoder-offload --mxfp8
 ```
@@ -102,7 +96,7 @@ Pick `Motubrain2.0-Distill` for lower-step Astribot control (`24x25`), `Motubrai
     </tr>
     <tr>
       <td style={{padding: "9px 12px"}}>Geometry encoder (<code>da3</code>)</td>
-      <td style={{padding: "9px 12px"}}>Optional frozen DA3 encoder, required when checkpoint <code>config.json</code> declares <code>feature_layers</code> (all three published checkpoints).</td>
+      <td style={{padding: "9px 12px"}}>Optional frozen DA3 encoder, required when checkpoint <code>config.json</code> declares <code>feature_layers</code> (including Nano-Base).</td>
     </tr>
   </tbody>
 </table>
