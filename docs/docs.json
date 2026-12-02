@@ -10,6 +10,30 @@
   },
   "redirects": [
     {
+      "source": "/cookbook/use-cases/robotics-physical-ai",
+      "destination": "/cookbook/browse/by-use-case#robotics"
+    },
+    {
+      "source": "/cookbook/vla/intro",
+      "destination": "/cookbook/browse/by-modality#action"
+    },
+    {
+      "source": "/cookbook/vla/FLUX/FLUX-3-Action",
+      "destination": "/cookbook/diffusion/FLUX/FLUX-3-Action"
+    },
+    {
+      "source": "/cookbook/vla/GensPI/Motubrain-2.0",
+      "destination": "/cookbook/diffusion/GensPI/Motubrain-2.0"
+    },
+    {
+      "source": "/cookbook/vla/OpenPI/Pi0.5",
+      "destination": "/cookbook/diffusion/OpenPI/Pi0.5"
+    },
+    {
+      "source": "/cookbook/vla/Runway/Praxis-1",
+      "destination": "/cookbook/diffusion/Runway/Praxis-1"
+    },
+    {
       "source": "/cookbook/autoregressive/Ernie/:slug*",
       "destination": "/cookbook/autoregressive/Baidu/:slug*"
     },
@@ -1605,7 +1629,8 @@
                     "group": "Black Forest Labs",
                     "pages": [
                       "cookbook/diffusion/FLUX/FLUX.3",
-                      "cookbook/diffusion/FLUX/FLUX"
+                      "cookbook/diffusion/FLUX/FLUX",
+                      "cookbook/diffusion/FLUX/FLUX-3-Action"
                     ]
                   },
                   {
@@ -1618,6 +1643,13 @@
                     "group": "FireRedTeam",
                     "pages": [
                       "cookbook/diffusion/FireRed/FireRed-Image-Edit"
+                    ]
+                  },
+                  {
+                    "group": "GensPI",
+                    "tag": "NEW",
+                    "pages": [
+                      "cookbook/diffusion/GensPI/Motubrain-2.0"
                     ]
                   },
                   {
@@ -1704,6 +1736,12 @@
                     ]
                   },
                   {
+                    "group": "OpenPI",
+                    "pages": [
+                      "cookbook/diffusion/OpenPI/Pi0.5"
+                    ]
+                  },
+                  {
                     "group": "Qwen",
                     "pages": [
                       "cookbook/diffusion/Qwen-Image/Qwen-Image-2.1",
@@ -1717,6 +1755,13 @@
                       "cookbook/diffusion/LingBot-Video/LingBot-Video-MoE",
                       "cookbook/diffusion/LingBot-World/LingBot-World",
                       "cookbook/diffusion/LingBot-World/LingBot-World-2.0"
+                    ]
+                  },
+                  {
+                    "group": "Runway",
+                    "tag": "NEW",
+                    "pages": [
+                      "cookbook/diffusion/Runway/Praxis-1"
                     ]
                   },
                   {
@@ -1750,41 +1795,10 @@
                 ]
               },
               {
-                "group": "Action Models",
+                "group": "Browse",
                 "pages": [
-                  "cookbook/vla/intro",
-                  {
-                    "group": "Black Forest Labs",
-                    "pages": [
-                      "cookbook/vla/FLUX/FLUX-3-Action"
-                    ]
-                  },
-                  {
-                    "group": "GensPI",
-                    "tag": "NEW",
-                    "pages": [
-                      "cookbook/vla/GensPI/Motubrain-2.0"
-                    ]
-                  },
-                  {
-                    "group": "OpenPI",
-                    "pages": [
-                      "cookbook/vla/OpenPI/Pi0.5"
-                    ]
-                  },
-                  {
-                    "group": "Runway",
-                    "tag": "NEW",
-                    "pages": [
-                      "cookbook/vla/Runway/Praxis-1"
-                    ]
-                  }
-                ]
-              },
-              {
-                "group": "Use Cases",
-                "pages": [
-                  "cookbook/use-cases/robotics-physical-ai"
+                  "cookbook/browse/by-modality",
+                  "cookbook/browse/by-use-case"
                 ]
               },
               {
