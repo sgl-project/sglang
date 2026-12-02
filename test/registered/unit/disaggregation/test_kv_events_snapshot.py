@@ -40,6 +40,21 @@ register_cpu_ci(est_time=10, suite="base-a-test-cpu")
 GPU = StorageMedium.GPU.value
 CPU = StorageMedium.CPU.value
 
+# Two live batches, sequences 0 and 1, as a publisher without a snapshot
+# endpoint encodes them: [ts, [BlockStored], attn_dp_rank].
+FIXTURE_BATCHES = [
+    bytes.fromhex(
+        "93cb3ff80000000000009186a474797065ab426c6f636b53746f726564ac626c6f636b"
+        "5f68617368657392" + pair + "b1706172656e745f626c6f636b5f68617368c0a974"
+        "6f6b656e5f696473980001020304050607aa626c6f636b5f73697a6504a76c6f7261"
+        "5f6964c000"
+    )
+    for pair in ("6566", "6667")
+]
+# The snapshot header after them, without its last element (the id):
+# [format 1, available, cursor 1, index 0, total 1, ...].
+FIXTURE_HEADER_PREFIX = bytes.fromhex("9601c3010001")
+
 
 class Index:
     """A subscriber's index that counts stores, as llm-d's does: a block
@@ -175,6 +190,20 @@ class TestPackBatchFrame(CustomTestCase):
                     encoder.encode(batch.attn_dp_rank),
                 )
                 self.assertEqual(frame, encoder.encode(batch), (count, rank))
+                publisher_id = bytes(range(16))
+                frame = _pack_batch_frame(
+                    encoder.encode(batch.ts),
+                    [encoder.encode(event) for event in batch.events],
+                    encoder.encode(batch.attn_dp_rank),
+                    encoder.encode(publisher_id),
+                )
+                self.assertEqual(
+                    frame,
+                    encoder.encode(
+                        (batch.ts, batch.events, batch.attn_dp_rank, publisher_id)
+                    ),
+                    (count, rank),
+                )
 
 
 class TestKVCacheShadow(CustomTestCase):
@@ -507,6 +536,7 @@ class TestSnapshotSocket(CustomTestCase):
         name = f"{self.id()}-{random.getrandbits(32)}"
         self.live = f"inproc://kv-live-{name}"
         self.snapshot = f"inproc://kv-snapshot-{name}"
+        self.replay = f"inproc://kv-replay-{name}"
 
     def _publisher(self, **config):
         publisher = EventPublisherFactory.create(
@@ -572,6 +602,68 @@ class TestSnapshotSocket(CustomTestCase):
             self.fail("no live batch arrived")
         sub.setsockopt(zmq.RCVTIMEO, 5000)
         return seq
+
+    def _replay(self, start):
+        """Payloads the replay socket returns from sequence ``start`` on."""
+        dealer = self.ctx.socket(zmq.DEALER)
+        self.addCleanup(dealer.close, 0)
+        dealer.setsockopt(zmq.RCVTIMEO, 5000)
+        dealer.connect(self.replay)
+        dealer.send_multipart([b"", start.to_bytes(8, "big")])
+        payloads = []
+        while True:
+            _delimiter, _topic, seq, payload = dealer.recv_multipart()
+            if seq == (-1).to_bytes(8, "big", signed=True):
+                return payloads
+            payloads.append(payload)
+
+    def _live_fixture(self, publisher):
+        """Publish the fixture batches; the live payloads a subscriber gets."""
+        sub = self._subscribe()
+        first_seq = self._first_seq(publisher, sub)
+        for frame in FIXTURE_BATCHES:
+            publisher.publish(decode(frame))
+        return first_seq, [sub.recv_multipart()[2] for _ in FIXTURE_BATCHES]
+
+    def test_without_snapshot_endpoint_the_bytes_are_unchanged(self):
+        # Live and replayed batches keep three elements, encoded in one call.
+        publisher = self._publisher(replay_endpoint=self.replay)
+        self.assertIsNone(publisher._publisher_id)
+        first_seq, live = self._live_fixture(publisher)
+        self.assertEqual(live, FIXTURE_BATCHES)
+        encoder = msgspec.msgpack.Encoder()
+        self.assertEqual(live, [encoder.encode(decode(f)) for f in FIXTURE_BATCHES])
+        self.assertEqual(self._replay(first_seq + 1), FIXTURE_BATCHES)
+
+    def test_with_snapshot_endpoint_batches_and_header_carry_the_id(self):
+        publisher = self._publisher(
+            snapshot_endpoint=self.snapshot, replay_endpoint=self.replay
+        )
+        publisher_id = publisher._publisher_id
+        self.assertEqual(len(publisher_id), 16)
+        # The id is a fourth element, a msgpack bin8 of 16 bytes.
+        with_id = [
+            b"\x94" + frame[1:] + b"\xc4\x10" + publisher_id
+            for frame in FIXTURE_BATCHES
+        ]
+        # Nobody subscribes yet: the fixture batches are sequences 0 and 1.
+        for frame in FIXTURE_BATCHES:
+            publisher.publish(decode(frame))
+        publisher._event_queue.join()
+
+        dealer = self.ctx.socket(zmq.DEALER)
+        self.addCleanup(dealer.close, 0)
+        dealer.setsockopt(zmq.RCVTIMEO, 5000)
+        dealer.connect(self.snapshot)
+        dealer.send_multipart([b"", SNAPSHOT_REQUEST])
+        _delimiter, header, _batch = dealer.recv_multipart()
+        self.assertEqual(header, FIXTURE_HEADER_PREFIX + b"\xc4\x10" + publisher_id)
+
+        # Replayed batches are the bytes that went out live.
+        self.assertEqual(self._replay(0), with_id)
+        _first_seq, live = self._live_fixture(publisher)
+        self.assertEqual(live, with_id)
+        self.assertEqual(msgspec.msgpack.decode(live[0])[3], publisher_id)
 
     def test_idle_publisher_sends_nothing(self):
         # Snapshots add no traffic of their own to the live stream.
