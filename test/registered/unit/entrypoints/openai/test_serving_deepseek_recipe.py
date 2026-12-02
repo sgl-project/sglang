@@ -546,7 +546,7 @@ class TestNativeToolLoading(CustomTestCase):
         self.assertEqual(chat_request.input_ids, encoding.encode(expected))
         self.assertEqual(
             [(tool.function.name, tool.function.strict) for tool in chat_request.tools],
-            [("search_docs", None), ("create_ticket", True)],
+            [("search_docs", False), ("create_ticket", True)],
         )
 
     def test_responses_search_results_reuse_exact_definitions(self):
@@ -644,7 +644,7 @@ class TestNativeToolLoading(CustomTestCase):
             _dsml_call("get_weather", city="Paris"),
             previous_response_id=events[-1]["response"]["id"],
             tools=tools,
-            input=[found],
+            input=[{"type": "reasoning", "content": []}, found],
         )
         prompt = engine.prompts[-1]
         loaded = prompt.index("### Updated Tool Schemas")
@@ -656,13 +656,30 @@ class TestNativeToolLoading(CustomTestCase):
         )
 
         result = _result(call.call_id)
+        native_prompts = []
+        prepare = serving.prepare_native_prompt
+
+        def capture_prompt(*args, **kwargs):
+            prompt = prepare(*args, **kwargs)
+            native_prompts.append(prompt)
+            return prompt
+
         for later in ([], [{**DEFERRED_WEATHER, "strict": True}]):
-            respond(
-                "Sunny.",
-                previous_response_id=called.id,
-                tools=[SEARCH_TOOL, *later],
-                input=[result],
+            with patch.object(
+                serving, "prepare_native_prompt", side_effect=capture_prompt
+            ):
+                respond(
+                    "Sunny.",
+                    previous_response_id=called.id,
+                    tools=[SEARCH_TOOL, *later],
+                    input=[result],
+                )
+            weather = next(
+                tool
+                for tool in native_prompts[-1].tools
+                if tool.function.name == "get_weather"
             )
+            self.assertNotEqual(weather.function.strict, True)
         sent_back = [
             {"role": "user", "content": "Weather in Paris?"},
             search[-1],

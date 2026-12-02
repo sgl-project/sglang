@@ -155,6 +155,16 @@ class TestEncodeRequestInputEdges(CustomTestCase):
         }
         self.assertIsNotNone(validate_encode_request(request))
 
+    def test_nested_empty_mm_items_are_rejected_before_dispatch(self):
+        request = {
+            "req_id": "r",
+            "modality": "image",
+            "mm_items": [[]],
+            "num_parts": 1,
+            "part_idx": 0,
+        }
+        self.assertIsNotNone(validate_encode_request(request))
+
 
 class TestGrpcSend(CustomTestCase):
     def test_send_without_a_staged_embedding_reports_an_error(self):

@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, Any, Optional, Sequence
+from typing import TYPE_CHECKING, Optional, Sequence
 
 import msgspec
 import torch
@@ -13,7 +13,7 @@ from sglang.srt.utils.device import async_h2d, is_cuda, rows_where
 
 from ..batch_layout import seed_and_commit_masks
 from ..config import SYNTHID_CONFIG_FIELDS, WatermarkRequestConfig
-from ..interface import NO_WATERMARK_VIEW_FIELDS, SampleWatermark, VerifyWatermark
+from ..interface import SampleWatermark, VerifyWatermark
 from .algorithm import SynthIDConfig
 from .watermark import FilterProbs, SynthIDWatermark
 
@@ -368,11 +368,6 @@ class SynthIDVerify(VerifyWatermark):
             rows.take(accept.accept_tokens()),
             rows.take(accept.accept_lens),
         )
-
-
-def watermark_view_fields(rows: SynthIDRows) -> dict[str, Any]:
-    # check_server_args refuses the NV mega runtime, the fields' only reader.
-    return NO_WATERMARK_VIEW_FIELDS
 
 
 def check_server_args(cfg: ResolvingConfig) -> None:

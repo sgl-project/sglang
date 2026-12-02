@@ -158,9 +158,8 @@ class TestDecodeHiCacheL2(CustomTestCase):
 
     def _insert(self, length):
         key = RadixKey(self.tokens[:length])
-        slots = self.allocator.alloc(length)
-        result = self.cache.insert(InsertParams(key=key, value=slots))
-        self.allocator.free(slots[: result.prefix_len])
+        # The cache frees the duplicate prefix of the inserted value itself.
+        self.cache.insert(InsertParams(key=key, value=self.allocator.alloc(length)))
         return self.cache.match_prefix(MatchPrefixParams(key=key)).last_device_node
 
     def _backup(self, node):

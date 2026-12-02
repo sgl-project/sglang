@@ -1273,6 +1273,12 @@
                 "pages": [
                   "cookbook/autoregressive/intro",
                   {
+                    "group": "Amazon",
+                    "pages": [
+                      "cookbook/autoregressive/Amazon/Ergo"
+                    ]
+                  },
+                  {
                     "group": "Baidu",
                     "pages": [
                       "cookbook/autoregressive/Baidu/ERNIE-5.5-Flash",
