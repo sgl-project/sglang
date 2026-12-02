@@ -427,7 +427,7 @@ class Req(ReqDllmMixin):
         self.sampling_params = sampling_params
         # Seed this row samples with in a seeded batch when it has no sampling_seed.
         self.filler_seed = filler_seed
-        # Index in the sampling params pool's PenaltyStatusPool, held while the
+        # Index in the sampling params pool's PenaltyStatePool, held while the
         # request uses a penalty; a retraction keeps it.
         self.penalty_index: Optional[int] = None
         self.custom_logit_processor = custom_logit_processor
@@ -713,8 +713,8 @@ class Req(ReqDllmMixin):
 
         # For overlap schedule, we delay the kv transfer until `process_batch_result_disagg_prefill` rather than `process_prefill_chunk` in non-overlap
         # This is because kv is not ready in `process_prefill_chunk`.
-        # We use `tmp_end_idx` to store the end index of the kv cache to send.
-        self.tmp_end_idx: int = -1
+        # We use `end_send_idx` to store the end index of the kv cache to send.
+        self.end_send_idx: int = -1
         # Decode-side cached-prefix length; base of the staging chunk grid
         # (start_send_idx starts here but advances with every send).
         self.disagg_decode_prefix_len: int = 0
