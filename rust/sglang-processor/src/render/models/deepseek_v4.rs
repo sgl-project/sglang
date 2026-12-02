@@ -43,9 +43,12 @@ const BUDGET_TIER_LINE: &str = "Reasoning Effort: 75";
 /// The checkpoint tokenizer, encoding a rendered prompt as SGLang does: special
 /// segments with the added vocabulary, plain text without it (recipe's
 /// `PromptTokenizer`), and a task's continuation prefix with it (`encode_text`).
+#[derive(Clone)]
 pub struct DeepSeekTokenizer {
     full: Arc<Tokenizer>,
     plain: Tokenizer,
+    #[cfg(feature = "tokenizer")]
+    fast_plain: Option<Arc<fastokens::Tokenizer>>,
 }
 
 impl DeepSeekTokenizer {
@@ -58,7 +61,23 @@ impl DeepSeekTokenizer {
         Ok(Self {
             full: Arc::new(full),
             plain,
+            #[cfg(feature = "tokenizer")]
+            fast_plain: None,
         })
+    }
+
+    #[cfg(feature = "tokenizer")]
+    pub(super) fn enable_fastokens(&mut self) -> Result<(), String> {
+        // Serialize the recipe's plain tokenizer so the fast encoder sees the
+        // same BPE model and no added vocabulary.
+        let plain = self.plain.to_string(false).map_err(|e| e.to_string())?;
+        let spec = serde_json::from_str(&plain).map_err(|e| e.to_string())?;
+        if !crate::tokenizer::bpe_covers_input(&spec) {
+            return Err("fastokens needs an UNK token or full byte coverage for BPE".into());
+        }
+        let fast = fastokens::Tokenizer::from_json(spec).map_err(|e| e.to_string())?;
+        self.fast_plain = Some(Arc::new(fast));
+        Ok(())
     }
 
     /// The tokenizer with its added vocabulary, which output parsing decodes with.
@@ -73,6 +92,14 @@ impl DeepSeekTokenizer {
             .ok_or("a DeepSeek prompt is segmented")?;
         let mut ids = Vec::new();
         for segment in segments {
+            #[cfg(feature = "tokenizer")]
+            if !segment.allow_special
+                && let Some(fast) = &self.fast_plain
+                && let Ok(encoded) = fast.encode_with_special_tokens(segment.text, false)
+            {
+                ids.extend(encoded);
+                continue;
+            }
             let tokenizer = if segment.allow_special {
                 &*self.full
             } else {
@@ -569,4 +596,37 @@ fn attach_task(
     }
     segments.push(RenderedSegment::new(token, true));
     Ok(())
+}
+
+#[cfg(all(test, feature = "tokenizer"))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fastokens_keeps_recipe_segment_boundaries() {
+        // "ab" is added vocabulary. The ordinary segment must still split it
+        // into two base tokens, even when the user types the control spelling.
+        let tokenizer_json = json!({
+            "model": {
+                "type": "BPE", "unk_token": "[UNK]",
+                "vocab": {"[UNK]": 0, "a": 1, "b": 2}, "merges": []
+            },
+            "added_tokens": [{
+                "id": 3, "content": "ab", "single_word": false, "lstrip": false,
+                "rstrip": false, "normalized": false, "special": true
+            }]
+        });
+        let mut tokenizer = DeepSeekTokenizer::from_json(&tokenizer_json.to_string()).unwrap();
+        let prompt = RenderedPrompt::segmented(vec![
+            RenderedSegment::new("ab", true),
+            RenderedSegment::new("ab", false),
+            RenderedSegment::new("ab", true),
+        ]);
+        let reference = tokenizer.encode(&prompt).unwrap();
+        assert_eq!(reference, [3, 1, 2, 3]);
+
+        tokenizer.enable_fastokens().unwrap();
+        assert!(tokenizer.fast_plain.is_some());
+        assert_eq!(tokenizer.encode(&prompt).unwrap(), reference);
+    }
 }

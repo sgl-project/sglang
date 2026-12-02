@@ -110,7 +110,7 @@ fn load_resolved_tokenizer(file: &str, add_special_tokens: bool) -> Result<Token
 
 /// Without an UNK id or complete byte coverage, fastokens can return
 /// different merges around characters the BPE vocabulary does not cover.
-fn bpe_covers_input(spec: &serde_json::Value) -> bool {
+pub(crate) fn bpe_covers_input(spec: &serde_json::Value) -> bool {
     let model = &spec["model"];
     if model["type"] != "BPE" || model["unk_token"].is_string() {
         return true;

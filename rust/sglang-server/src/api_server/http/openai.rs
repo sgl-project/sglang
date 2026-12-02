@@ -72,7 +72,7 @@ pub(crate) fn load_chat_support(server_args: &ServerArgs) -> Option<ChatFormatte
     if server_args.skip_tokenizer_init || server_args.tokenizer_path.is_empty() {
         return None;
     }
-    let (formatter, error) = sglang_processor::select_chat_formatter(&ChatFormatterOptions {
+    let (mut formatter, error) = sglang_processor::select_chat_formatter(&ChatFormatterOptions {
         tokenizer_path: server_args.tokenizer_path.clone(),
         model_path: server_args.model_path.clone(),
         revision: server_args.revision.clone(),
@@ -96,14 +96,16 @@ pub(crate) fn load_chat_support(server_args: &ServerArgs) -> Option<ChatFormatte
         return None;
     }
     if server_args.tokenizer_backend == "fastokens"
-        && matches!(
-            &formatter,
-            Some(ChatFormatter::DeepSeekV4(Some(_)) | ChatFormatter::DeepSeekV41(Some(_)))
-        )
+        && let Some(formatter) = &mut formatter
     {
-        tracing::warn!(
-            "DeepSeek V4/V4.1 chat uses the checkpoint tokenizer regardless of --tokenizer-backend"
-        );
+        match formatter.enable_deepseek_fastokens() {
+            Ok(true) => tracing::info!("DeepSeek recipe prompt encoder: fastokens"),
+            Ok(false) => {}
+            Err(error) => tracing::warn!(
+                %error,
+                "DeepSeek recipe prompt encoder: using the checkpoint tokenizer"
+            ),
+        }
     }
     formatter
 }
