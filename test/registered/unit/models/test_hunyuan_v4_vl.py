@@ -729,6 +729,7 @@ def _install_fused_layout(indexer, monkeypatch):
     del indexer.wk
     del indexer.weights_proj
     monkeypatch.setattr(indexer, "use_dsa_indexer_fusion", True)
+    monkeypatch.setattr(dsa_indexer, "_is_cuda", True)
 
     def forbid_hadamard(x):
         raise AssertionError("the fused layout stores index Q/K without Hadamard")

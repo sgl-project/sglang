@@ -362,6 +362,8 @@ class ServerArgs:
         "HYV4VLForConditionalGeneration",
         "Gemma4ForConditionalGeneration",
         "HYV4FlashForConditionalGeneration",
+        "KimiK3ForConditionalGeneration",
+        "KimiK31ForConditionalGeneration",
     )
 
     # The attention-backend allow-list is enforced via
