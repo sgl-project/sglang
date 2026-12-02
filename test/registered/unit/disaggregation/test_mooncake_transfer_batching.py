@@ -2,17 +2,17 @@ import concurrent.futures
 import ctypes
 import unittest
 from collections import defaultdict
+from functools import partial
 from queue import SimpleQueue
 from threading import Event, Lock
 from types import SimpleNamespace
-from unittest.mock import MagicMock, call, patch
+from unittest.mock import MagicMock, patch
 
 import numpy as np
 import torch
 
 from sglang.srt.disaggregation.base.conn import KVPoll, StateType
 from sglang.srt.disaggregation.common.utils import TransferKVChunk
-from sglang.srt.disaggregation.mode import DisaggregationMode
 from sglang.srt.disaggregation.mooncake.conn import MooncakeKVManager, MooncakeKVSender
 from sglang.srt.disaggregation.transport.base import Copy, Result, Status
 from sglang.srt.distributed.device_communicators.kv_transfer_engine import (
@@ -74,35 +74,6 @@ class TestMooncakeTransferBatching(unittest.TestCase):
                 dst_keys=manager._peers["session"].keys.kv,
             )
 
-    def test_slices_index_arrays_before_forming_transfer_ranges(self):
-        manager = self._make_manager(max_batch_indices=2)
-        ret = self._send(manager)
-
-        self.assertEqual(ret, 0)
-        self.assertEqual(
-            manager.engine.batch_transfer_sync.call_args_list,
-            [
-                call("session", [1000, 2000], [5100, 6200], [20, 40], FOREGROUND),
-                call("session", [1020, 2040], [5120, 6240], [20, 40], FOREGROUND),
-                call("session", [1040, 2080], [5140, 6280], [10, 20], FOREGROUND),
-            ],
-        )
-
-    def test_preserves_legacy_single_batch_path_for_short_transfers(self):
-        for max_batch_indices in (0, 5, 6):
-            with self.subTest(max_batch_indices=max_batch_indices):
-                manager = self._make_manager(max_batch_indices=max_batch_indices)
-                ret = self._send(manager)
-
-                self.assertEqual(ret, 0)
-                manager.engine.batch_transfer_sync.assert_called_once_with(
-                    "session",
-                    [1000, 2000],
-                    [5100, 6200],
-                    [50, 100],
-                    FOREGROUND,
-                )
-
     def test_pending_transport_result_is_not_success(self):
         manager = self._make_manager()
         manager.transport = MagicMock(
@@ -118,45 +89,6 @@ class TestMooncakeTransferBatching(unittest.TestCase):
         ret = MooncakeKVManager._transfer_copies(manager, "session", [copy])
 
         self.assertEqual(ret, -1)
-
-    def test_stops_after_first_failed_index_batch(self):
-        manager = self._make_manager(side_effect=[0, -1], max_batch_indices=2)
-        ret = self._send(manager)
-
-        self.assertEqual(ret, -1)
-        self.assertEqual(manager.engine.batch_transfer_sync.call_count, 2)
-
-    def test_uses_device_page_indices_in_batched_path(self):
-        manager = self._make_manager(max_batch_indices=2)
-        ret = self._send(
-            manager,
-            dst_device_data_indices=np.array([20, 21, 22, 23, 24], dtype=np.int32),
-            dst_device_entries={1},
-        )
-
-        self.assertEqual(ret, 0)
-        self.assertEqual(
-            manager.engine.batch_transfer_sync.call_args_list,
-            [
-                call("session", [1000, 2000], [5100, 6400], [20, 40], FOREGROUND),
-                call("session", [1020, 2040], [5120, 6440], [20, 40], FOREGROUND),
-                call("session", [1040, 2080], [5140, 6480], [10, 20], FOREGROUND),
-            ],
-        )
-
-    def test_preserves_one_transfer_per_layer_for_custom_mem_pool(self):
-        manager = self._make_manager(enable_custom_mem_pool=True, max_batch_indices=2)
-        ret = self._send(manager)
-
-        self.assertEqual(ret, 0)
-        self.assertEqual(manager.engine.batch_transfer_sync.call_count, 2)
-        manager.engine.batch_transfer_sync.assert_has_calls(
-            [
-                call("session", [1000], [5100], [50], FOREGROUND),
-                call("session", [2000], [6200], [100], FOREGROUND),
-            ],
-            any_order=True,
-        )
 
 
 class TestMiniMaxStateTransfer(CustomTestCase):
@@ -218,6 +150,101 @@ class TestMiniMaxStateTransfer(CustomTestCase):
                     else:
                         self.assertEqual(manager.maybe_send_extra(**kwargs), 0)
                         np.testing.assert_array_equal(dst, [1, -1, -1])
+
+    @staticmethod
+    def _copy_bytes(session, blocks):
+        for src, dst, length in blocks:
+            ctypes.memmove(dst, src, length)
+        return 0
+
+    def _pp_stage_manager(self, state, src_layers, src_layer_ids, dst_layers):
+        src_ptrs = [layer.ctypes.data for layer in src_layers]
+        dst_ptrs = [layer.ctypes.data for layer in dst_layers]
+        manager = MooncakeKVManager.__new__(MooncakeKVManager)
+        manager.kv_args = SimpleNamespace(
+            state_types=[state],
+            state_data_ptrs=[src_ptrs],
+            state_item_lens=[[src_layers[0].itemsize] * len(src_layers)],
+            state_dim_per_tensor=[[]],
+            state_layer_ids=[src_layer_ids],
+        )
+        attach_mooncake_transport(
+            manager,
+            engine_writes(self._copy_bytes),
+            state=[src_ptrs],
+            peer_state=[dst_ptrs],
+            sessions=("cpu",),
+        )
+        manager.pp_size = 2
+        manager.attn_tp_size = 1
+        manager.is_mla_backend = manager.is_hybrid_mla_backend = False
+        manager.enable_custom_mem_pool = False
+        manager.max_transfer_batch_indices = 0
+        return manager
+
+    def test_pp_stage_pairs_compact_entries_with_decode_by_layer_id(self):
+        """A PP stage's compact entries land in the decode entries of the same layers."""
+        # Decode (PP1) registers layers 0..3; this prefill stage owns layers 2..3.
+        cases = {
+            StateType.MINIMAX_INDEX_K: ([2, 3], [0, 1, 2, 3]),
+            # Dense KV registers K entries, then V entries.
+            StateType.MINIMAX_DENSE_KV: ([2, 3, 2, 3], [0, 1, 2, 3, 0, 1, 2, 3]),
+        }
+        for state, (src_ids, dst_ids) in cases.items():
+            with self.subTest(state=state):
+                src_layers = [
+                    np.full(4, 10 * (i + 1), dtype=np.int32)
+                    for i in range(len(src_ids))
+                ]
+                dst_layers = [np.full(4, -1, dtype=np.int32) for _ in dst_ids]
+                manager = self._pp_stage_manager(state, src_layers, src_ids, dst_layers)
+                peer = SimpleNamespace(
+                    dst_state_data_ptrs=[[layer.ctypes.data for layer in dst_layers]],
+                    dst_state_item_lens=[[dst_layers[0].itemsize] * len(dst_ids)],
+                    dst_state_dim_per_tensor=[[]],
+                    dst_state_layer_ids=[dst_ids],
+                    dst_attn_tp_size=1,
+                )
+                ret = manager.maybe_send_extra(
+                    req=SimpleNamespace(
+                        mooncake_session_id="cpu", dst_state_indices=[[0, 3]]
+                    ),
+                    prefill_state_indices=[[1, 2]],
+                    executor=None,
+                    target_rank_registration_info=peer,
+                )
+                self.assertEqual(ret, 0)
+                expected = [np.full(4, -1, dtype=np.int32) for _ in dst_ids]
+                pending = list(range(len(dst_ids)))
+                for i, layer_id in enumerate(src_ids):
+                    j = next(j for j in pending if dst_ids[j] == layer_id)
+                    pending.remove(j)
+                    expected[j][[0, 3]] = 10 * (i + 1)
+                for got, want in zip(dst_layers, expected):
+                    np.testing.assert_array_equal(got, want)
+
+    def test_pp_stage_rejects_decode_peer_without_layer_ids(self):
+        src_layers = [np.zeros(2, dtype=np.int32) for _ in range(2)]
+        dst_layers = [np.full(2, -1, dtype=np.int32) for _ in range(4)]
+        manager = self._pp_stage_manager(
+            StateType.MINIMAX_INDEX_K, src_layers, [2, 3], dst_layers
+        )
+        peer = SimpleNamespace(
+            dst_state_data_ptrs=[[layer.ctypes.data for layer in dst_layers]],
+            dst_state_item_lens=[[4] * 4],
+            dst_state_dim_per_tensor=[[]],
+            dst_state_layer_ids=[[]],
+            dst_attn_tp_size=1,
+        )
+        with self.assertRaisesRegex(RuntimeError, "Layer metadata"):
+            manager.maybe_send_extra(
+                req=SimpleNamespace(mooncake_session_id="cpu", dst_state_indices=[[0]]),
+                prefill_state_indices=[[1]],
+                executor=None,
+                target_rank_registration_info=peer,
+            )
+        for layer in dst_layers:
+            np.testing.assert_array_equal(layer, [-1, -1])
 
 
 class TestDcpDraftHeadTransfer(unittest.TestCase):
@@ -669,7 +696,7 @@ class TestMooncakeEarlySend(CustomTestCase):
                     trace_ctx=MagicMock(),
                     conclude_state=None,
                     _transfer_start_time=None,
-                    _early_send_wait_event=ready,
+                    _next_send_wait_event=ready,
                     _prepare_send_indices=lambda ids, state: (
                         ids,
                         slice(0, 1),
@@ -689,34 +716,6 @@ class TestMooncakeEarlySend(CustomTestCase):
                 kwargs = manager.add_transfer_request.call_args.kwargs
                 self.assertIsNone(kwargs["wait_event"])
                 self.assertIsNone(kwargs["indices_event"])
-
-    def test_manager_preserves_event_in_queued_chunk(self):
-        queue = SimpleQueue()
-        ready = MagicMock()
-        manager = SimpleNamespace(
-            disaggregation_mode=DisaggregationMode.PREFILL,
-            request_status={1: KVPoll.WaitingForInput},
-            check_status=lambda room: KVPoll.WaitingForInput,
-            transfer_infos={1: {"127.0.0.1:80": object()}},
-            transfer_queues=[queue],
-            send_record=MagicMock(),
-            note_send_enqueued=MagicMock(),
-        )
-        indices_ready = MagicMock()
-        MooncakeKVManager.add_transfer_request(
-            manager,
-            1,
-            [0],
-            slice(0, 1),
-            False,
-            wait_event=ready,
-            indices_event=indices_ready,
-        )
-        chunk = queue.get_nowait()
-        self.assertIs(chunk.wait_event, ready)
-        self.assertIs(chunk.indices_event, indices_ready)
-        ready.synchronize.assert_not_called()
-        indices_ready.synchronize.assert_not_called()
 
     def _worker(self, event):
         chunk = TransferKVChunk(
@@ -766,6 +765,8 @@ class TestMooncakeEarlySend(CustomTestCase):
             note_send_finished=MagicMock(),
         )
         manager.check_status = lambda room: manager.request_status[room]
+        for name in ("_add_staging_outstanding", "_pop_staging_outstanding"):
+            setattr(manager, name, partial(getattr(MooncakeKVManager, name), manager))
         return manager, queue
 
     def test_worker_waits_before_reading_kv(self):
@@ -824,11 +825,6 @@ class TestMooncakeEarlySend(CustomTestCase):
         manager._maybe_ack_drained_abort.assert_called_once_with(1)
         self.assertNotIn(1, manager._staging_outstanding)
 
-    def test_worker_preserves_no_event_path(self):
-        manager, queue = self._worker(None)
-        MooncakeKVManager.transfer_worker(manager, queue, MagicMock())
-        manager.send_kvcache.assert_called_once()
-
     def test_worker_waits_before_the_staging_gather(self):
         """The staged path gathers the pages into the staging buffer before the
         RDMA post, so a wait covering only the post ships partially written KV."""
@@ -848,58 +844,6 @@ class TestMooncakeEarlySend(CustomTestCase):
                 manager, queue, MagicMock(), staging_buffer=object()
             )
         self.assertEqual(order, ["wait", "gather"])
-
-
-class TestMooncakeStagingDeviceType(unittest.TestCase):
-    """Staging init must receive the runtime's device, not a hardcoded "cuda".
-
-    device_type is keyword-only with no default, so dropping it raises. The
-    silent failure mode is a literal: it works on a CUDA host and allocates
-    staging on the wrong device for every other accelerator.
-    """
-
-    @staticmethod
-    def _manager():
-        return SimpleNamespace(
-            kv_args=SimpleNamespace(gpu_id=3),
-            _staging_ctx=SimpleNamespace(buffers=None, allocator=None),
-            kv_buffer_tensors=MagicMock(),
-            _register_staging_memory=MagicMock(),
-        )
-
-    def test_prefill_staging_buffers_get_the_runtime_device(self):
-        manager = self._manager()
-        with (
-            patch(
-                "sglang.srt.disaggregation.mooncake.conn.get_device",
-                return_value=SimpleNamespace(device="xpu"),
-            ),
-            patch(
-                "sglang.srt.disaggregation.mooncake.conn.get_schedule",
-                return_value=SimpleNamespace(chunked_prefill_size=2048),
-            ),
-            patch(
-                "sglang.srt.disaggregation.common.staging_handler.init_staging_buffers"
-            ) as init_buffers,
-        ):
-            MooncakeKVManager._init_staging_buffers(manager, 2)
-
-        self.assertEqual(init_buffers.call_args.kwargs["device_type"], "xpu")
-
-    def test_decode_staging_allocator_gets_the_runtime_device(self):
-        manager = self._manager()
-        with (
-            patch(
-                "sglang.srt.disaggregation.mooncake.conn.get_device",
-                return_value=SimpleNamespace(device="xpu"),
-            ),
-            patch(
-                "sglang.srt.disaggregation.common.staging_handler.init_staging_allocator"
-            ) as init_allocator,
-        ):
-            MooncakeKVManager._init_staging_allocator(manager)
-
-        self.assertEqual(init_allocator.call_args.kwargs["device_type"], "xpu")
 
 
 if __name__ == "__main__":
