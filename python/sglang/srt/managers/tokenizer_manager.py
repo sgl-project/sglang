@@ -320,6 +320,8 @@ class ReqState:
 
     dispatched: bool = False
     abort_sent: bool = False
+    # Receipt cancellation restores abort_sent, but not this accounting record.
+    abort_metric_recorded: bool = False
     # Distinct from the caller's reusable rid, and never inferred from output.
     request_instance_id: Optional[str] = None
     # obj.input_ids was dropped after dispatch, so the request cannot be dumped.
@@ -2984,7 +2986,8 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
         if state.abort_sent:
             return False
         state.abort_sent = True
-        if self.enable_metrics:
+        if self.enable_metrics and not state.abort_metric_recorded:
+            state.abort_metric_recorded = True
             self.metrics_collector.observe_one_aborted_request(
                 self.metrics_collector.labels
             )
@@ -3227,6 +3230,8 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
         if not abort_all:
             if state is not None:
                 if state.abort_sent:
+                    if not self.enable_cancel_retirement_receipts:
+                        return
                     instance_id = state.request_instance_id
                     if instance_id in self._cancel_retirement_deferred_aborts:
                         # An existing wait owns this instance; remember the
@@ -3255,12 +3260,18 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
         if (
             self.enable_metrics
             and not metric_already_recorded
-            and (abort_all or newly_aborted)
+            and (
+                state is None
+                or abort_all
+                or (newly_aborted and not state.abort_metric_recorded)
+            )
         ):
             # TODO: also use custom_labels from the request
             self.metrics_collector.observe_one_aborted_request(
                 self.metrics_collector.labels
             )
+        if state is not None and (newly_aborted or metric_already_recorded):
+            state.abort_metric_recorded = True
 
     async def pause_generation(self, obj: PauseGenerationReqInput):
         if self.tokenizer_ipc_name is not None:
