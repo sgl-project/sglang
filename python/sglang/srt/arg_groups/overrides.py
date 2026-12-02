@@ -1890,10 +1890,13 @@ def _moe_runner_backend_quant_constraints(view: Any) -> dict:
         # trtllm-gen MoE has no kernels for consumer Blackwell. The batched-GEMM
         # runner of the pinned flashinfer keeps only configs whose cubin arch
         # matches the device (isArchCompatible: Sm100a->100, Sm100f->100/103,
-        # Sm103a->103, Sm107a->107 in its Rubin build), and fused_moe/api.py says
-        # it outright for FP8: _TRTLLM_ROUTED_FP8_ARCHS = (100, 103), "the outer
-        # JIT module compiles for major 12 as well, but those cubins fail at
-        # runtime on SM120/121". The launcher's own gate admits major 12, so the
+        # Sm103a->103, Sm107a->107 in its Rubin build), and fused_moe/api.py names
+        # the set outright: _TRTLLM_ROUTED_ARCHS and _TRTLLM_ROUTED_FP8_ARCHS are
+        # both (100, 103, 107) at the 0.7.5.post1 pin, under "the outer JIT module
+        # compiles for major 12 as well, but those cubins fail at runtime on
+        # SM120/121", and SM110/120/121 are said there to "need upstream cubins
+        # first". At the 0.7.2 pin this arm was first written against the FP8 tuple
+        # was (100, 103). The launcher's own gate admits major 12, so the
         # refusal lands at the first MoE call, in that runner's constructor
         # (trtllm_batched_gemm_runner.cu): "the trtllm-gen batched GEMM cubin
         # manifest contains no kernels runnable on sm120". The modelopt_fp4 arm
