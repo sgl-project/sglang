@@ -377,7 +377,8 @@ class HunyuanVideoResnetBlockCausal3D(nn.Module):
                 in_channels, out_channels, 1, 1, 0
             )
         self.spatial_parallel = False
-        # set on the decoder's blocks; the encoder's blocks carry no gate
+        # set on the decoder's blocks; the encoder's only through
+        # gate_encoder_group_norm_fast_path
         self.decode_fast_path_gate: VaeFastPathGate | None = None
 
     def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
@@ -720,6 +721,7 @@ class HunyuanVideoEncoder3D(nn.Module):
         self.conv_out = HunyuanVideoCausalConv3d(
             block_out_channels[-1], conv_out_channels, kernel_size=3
         )
+        self.decode_fast_path_gate: VaeFastPathGate | None = None
 
     def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
         hidden_states = self.conv_in(hidden_states)
@@ -729,8 +731,8 @@ class HunyuanVideoEncoder3D(nn.Module):
         assert self.mid_block is not None
         hidden_states = self.mid_block(hidden_states)
 
-        hidden_states = apply_group_norm_silu(
-            hidden_states, self.conv_norm_out, self.conv_act
+        hidden_states = _group_norm_silu(
+            hidden_states, self.conv_norm_out, self.conv_act, self.decode_fast_path_gate
         )
         hidden_states = self.conv_out(hidden_states)
 
@@ -932,6 +934,21 @@ class AutoencoderKLHunyuanVideo(ParallelTiledVAE):
                 ):
                     module.decode_fast_path_gate = decode_gate
             register_vae_fast_path_gate(self, decode_gate)
+
+    def gate_encoder_group_norm_fast_path(self) -> None:
+        """Put the encoder's fused GroupNorm+SiLU behind the decode gate too.
+
+        By default the encoder always runs the fused kernel, which is not
+        bit-identical to the eager chain. After this call it runs only inside
+        ``use_vae_fast_path(self, True)``, so a pipeline whose output depends on
+        an exact encode can tie it to the request's quality level.
+        """
+        gate = self.decoder.decode_fast_path_gate
+        for module in self.encoder.modules():
+            if isinstance(
+                module, (HunyuanVideoResnetBlockCausal3D, HunyuanVideoEncoder3D)
+            ):
+                module.decode_fast_path_gate = gate
 
     def _should_use_spatial_parallel_decode(self, z: torch.Tensor) -> bool:
         return (
