@@ -84,7 +84,7 @@ class VerifyWatermark(Protocol):
         """The logits to verify against: ``logits`` watermarked in place, or a
         watermarked copy when ``keep_logits``.
 
-        ``custom_mask`` None means a chain draft: ``draft_tokens`` and
+        ``custom_mask`` None means a block draft: ``draft_tokens`` and
         ``positions`` are [batch, draft_token_num].
         """
         ...
