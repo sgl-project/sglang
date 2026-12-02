@@ -373,7 +373,9 @@ class HiSparsePagedAllocatorMixin:
             self._reclaimer.run_deferred_releases(block=True)
 
 
-class HiSparseTokenToKVPoolAllocator(HiSparsePagedAllocatorMixin, HiSparseAllocatorBase):
+class HiSparseTokenToKVPoolAllocator(
+    HiSparsePagedAllocatorMixin, HiSparseAllocatorBase
+):
     _reclaimer = None  # (class default for allocators built without __init__)
     _buffered_prompt_tokens = 0  # (class default)
 
@@ -1041,10 +1043,6 @@ class DeepSeekV4HiSparseTokenToKVPoolAllocator(
             self._hs_device_free_rows() * self.compress_ratio,
         )
 
-    def holds_request_tokens(self) -> bool:
-        """Whether a request holds logical slots, which it gives back when it ends."""
-        return self.logical_attn_allocator.full_available_size() < self.size_full
-
     def configure_paged_buffer(
         self, *, device_buffer_size: int, padded_buffer_size: int
     ) -> None:
@@ -1067,6 +1065,34 @@ class DeepSeekV4HiSparseTokenToKVPoolAllocator(
         P = self.hisparse_page_size
         paged_prefill = -(-prefill_rows // P) * P
         return max(padded_rows - paged_prefill, 0) * self.compress_ratio
+
+    def alloc_buffer_extra(self, prefill_tokens: int):
+        """Paged residency: the device rows the hot buffer of a prompt that stays
+        buffered adds to its prefill pages (`request_slot_reserve`'s charge),
+        taken with its request slot: requests admitted before its staging
+        completes cannot take them. Empty when it needs none, None when they do
+        not fit."""
+        need = (
+            self.request_slot_reserve(
+                has_req_pool_slot=False, prefill_tokens=prefill_tokens
+            )
+            // self.compress_ratio
+        )
+        if need == 0:
+            return torch.empty(0, dtype=torch.int64, device=self.device)
+        dev = self.hisparse_attn_allocator
+        if dev.available_size() < need:
+            self._reclaimer.reclaim_device(need)
+            if dev.available_size() < need:
+                return None
+        return dev.alloc(need)
+
+    def free_buffer_extra(self, slots: torch.Tensor) -> None:
+        """Give back rows `alloc_buffer_extra` handed out (whole pages)."""
+        if slots.numel() == 0:
+            return
+        P = self.hisparse_page_size
+        self.free_device_pages(handed_over(slots)[::P] // P)
 
     def swa_available_size(self):
         return self.logical_attn_allocator.swa_available_size()

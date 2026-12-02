@@ -62,7 +62,9 @@ class TestHiSparseWriteSlotsOnce(CustomTestCase):
             pool.hs_write_slots(loc, layer_id)
         mapping = pool.full_to_hisparse_device_index_mapping
         version = mapping._version
-        mapping.data[100:164] = torch.arange(9000, 9064, device="cuda")  # as a kernel writes it
+        mapping.data[100:164] = torch.arange(
+            9000, 9064, device="cuda"
+        )  # as a kernel writes it
         self.assertEqual(mapping._version, version)
         again = pool.hs_write_slots(loc, 0)
         self.assertEqual(len(translations), 2)
@@ -79,7 +81,9 @@ class TestHiSparseWriteSlotsOnce(CustomTestCase):
         other = loc.clone()  # equal contents, another tensor
         pool.hs_write_slots(other, 2)
         self.assertEqual(len(translations), 3)
-        pool.full_to_hisparse_device_index_mapping[5] = 1  # the map written inside the forward
+        pool.full_to_hisparse_device_index_mapping[5] = (
+            1  # the map written inside the forward
+        )
         fresh = pool.hs_write_slots(other, 3)
         self.assertEqual(len(translations), 4)
         self.assertTrue(torch.equal(fresh, self._expect(pool, other)))
@@ -100,16 +104,22 @@ def _cache_state(seed):
     i32 = dict(dtype=torch.int32, device="cuda")
     total = DEV_PAGES + HOST_PAGES
     redir = torch.full((total + 1,), -1, **i32)
-    holes = torch.randperm(DEV_PAGES, generator=gen)[:24]  # frames whose home page the group reads from host
+    holes = torch.randperm(DEV_PAGES, generator=gen)[
+        :24
+    ]  # frames whose home page the group reads from host
     hole_hosts = torch.randperm(HOST_PAGES, generator=gen)[:24]
     redir[holes.cuda()] = (DEV_PAGES + hole_hosts).to(torch.int32).cuda()
-    guests = torch.randperm(HOST_PAGES, generator=gen)[24:40]  # host pages the group reads from a frame
+    guests = torch.randperm(HOST_PAGES, generator=gen)[
+        24:40
+    ]  # host pages the group reads from a frame
     redir[(DEV_PAGES + guests).cuda()] = holes[:16].to(torch.int32).cuda()
     n = 900
     frames = torch.randint(1, DEV_PAGES, (n,), generator=gen)
     hosts = HOST_F0 + torch.randint(0, HOST_PAGES, (n,), generator=gen)
     on_host = torch.rand(n, generator=gen) < 0.6
-    slots = torch.where(on_host, hosts, frames) * PAGE + torch.randint(0, PAGE, (n,), generator=gen)
+    slots = torch.where(on_host, hosts, frames) * PAGE + torch.randint(
+        0, PAGE, (n,), generator=gen
+    )
     slots[torch.rand(n, generator=gen) < 0.05] = -1  # padding
     state = dict(
         redir=redir,
@@ -142,7 +152,16 @@ def _plan(state, slots, *, fused: bool, cap: int, claims=None):
     cb = CACHE_ROWS // BLOCK
     out = torch.empty_like(slots)
     s["stamp"].add_(1)
-    red = (slots, out, n, s["redir"], s["cnt"], HOST_F0, DEV_PAGES, DEV_PAGES + HOST_PAGES)
+    red = (
+        slots,
+        out,
+        n,
+        s["redir"],
+        s["cnt"],
+        HOST_F0,
+        DEV_PAGES,
+        DEV_PAGES + HOST_PAGES,
+    )
     row = (s["tag"], s["tep"], s["ep"], s["used"])
     if fused:
         K.redirect_slots_mark[(nb,)](
@@ -197,12 +216,18 @@ class TestHiSparseRowCacheFusedPlan(CustomTestCase):
             unfused = {key: value.clone() for key, value in fused.items()}
             got = _plan(fused, slots, fused=True, cap=cap)
             want = _plan(
-                unfused, slots, fused=False, cap=cap, claims=(fused["cval"], fused["cst"])
+                unfused,
+                slots,
+                fused=False,
+                cap=cap,
+                claims=(fused["cval"], fused["cst"]),
             )
             for name, a, b in zip(("redirected", "indexer", "reusing"), want, got):
                 self.assertTrue(torch.equal(a, b), f"plan {plan}: {name} table")
             total = int(unfused["tot"])
-            self.assertEqual(total, int(fused["tot"]), f"plan {plan}: install list length")
+            self.assertEqual(
+                total, int(fused["tot"]), f"plan {plan}: install list length"
+            )
             for key in ("cnt", "tag", "tep", "used", "cval", "cst", "stat", "stamp"):
                 self.assertTrue(
                     torch.equal(unfused[key], fused[key]), f"plan {plan}: {key}"
@@ -234,7 +259,13 @@ class TestHiSparseRowCacheFusedPlan(CustomTestCase):
         fused, slots = _cache_state(0)
         unfused = {key: value.clone() for key, value in fused.items()}
         _plan(fused, slots, fused=True, cap=CACHE_ROWS)
-        _plan(unfused, slots, fused=False, cap=CACHE_ROWS, claims=(fused["cval"], fused["cst"]))
+        _plan(
+            unfused,
+            slots,
+            fused=False,
+            cap=CACHE_ROWS,
+            claims=(fused["cval"], fused["cst"]),
+        )
         total = int(fused["tot"])
         self.assertTrue(torch.equal(unfused["src"][:total], fused["src"][:total]))
         # the same compaction with every block's count taken as zero: all blocks write from offset 0

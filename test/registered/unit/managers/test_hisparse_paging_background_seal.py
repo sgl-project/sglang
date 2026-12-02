@@ -134,7 +134,9 @@ class TestBackgroundSealOfPromptPages(CustomTestCase):
         paging.score = torch.tensor([0.0, 1.0, 2.0, 3.0, 4.0, 5.0])
         paging.frame_lp = torch.tensor([10, 11, 12, 13, 14, -1])
         paging.lp_prompt = torch.zeros(16, dtype=torch.bool)
-        paging.lp_prompt[torch.tensor([10, 12, 13])] = True  # page 11: written by decode
+        paging.lp_prompt[torch.tensor([10, 12, 13])] = (
+            True  # page 11: written by decode
+        )
         paging.lp_rid = torch.zeros(16, dtype=torch.int64)
         paging.lp_pos = torch.arange(16)
         paging.host_first = torch.full((16,), -1, dtype=torch.int64)
@@ -160,23 +162,29 @@ class TestBackgroundSealOfPromptPages(CustomTestCase):
         paging = self._paging()
         self.assertTrue(paging._seal_prompt_pages(2))
         # The two coldest prompt pages; frame 1 is a decode page.
-        (host_locs, device_locs, stream), = self.host.copies
+        ((host_locs, device_locs, stream),) = self.host.copies
         self.assertEqual(stream, "seal")
         self.assertEqual(device_locs, list(range(0, PAGE)) + list(range(8, 12)))
         self.assertEqual(self.log, [("seal", "waits for", "scheduler")])
         # Nothing took effect: an eviction cannot pick a page whose copy is running.
         self.assertFalse(paging.finish_seal())
         self.assertEqual(paging.xframe.tolist(), [True, True, True, True, False, False])
-        self.assertEqual((paging.num_exclusive_pages, paging.num_evictable_pages), (4, 1))
+        self.assertEqual(
+            (paging.num_exclusive_pages, paging.num_evictable_pages), (4, 1)
+        )
 
         self.device.events[-1].done = True
         self.assertTrue(paging.finish_seal())
         self.assertFalse(self.device.events[-1].waited)
-        self.assertEqual(paging.xframe.tolist(), [False, True, False, True, False, False])
+        self.assertEqual(
+            paging.xframe.tolist(), [False, True, False, True, False, False]
+        )
         self.assertEqual(
             paging.evictable.tolist(), [True, False, True, False, True, False]
         )
-        self.assertEqual((paging.num_exclusive_pages, paging.num_evictable_pages), (2, 3))
+        self.assertEqual(
+            (paging.num_exclusive_pages, paging.num_evictable_pages), (2, 3)
+        )
         self.assertEqual(paging.host_first[torch.tensor([10, 12])].tolist(), [400, 404])
         self.assertEqual(paging.early_seals, [1, 2])
         # The seal took effect on the release stream; nothing waited for the copy.
@@ -214,7 +222,9 @@ class TestBackgroundSealOfPromptPages(CustomTestCase):
             self.assertTrue(paging._seal_prompt_pages(2))
         sel, lp = paging._seal_pending[1:3]
         for pick in (sel, lp):
-            self.assertTrue(any(t is pick and stream == "scheduler" for t, stream in marked))
+            self.assertTrue(
+                any(t is pick and stream == "scheduler" for t, stream in marked)
+            )
 
     def test_one_copy_at_a_time_and_only_into_free_host_slots(self):
         paging = self._paging()
@@ -232,8 +242,12 @@ class TestBackgroundSealOfPromptPages(CustomTestCase):
         self.assertTrue(paging._seal_prompt_pages(4))  # three such pages exist
         self.device.events[-1].done = True
         paging.finish_seal()
-        self.assertEqual(paging.xframe.tolist(), [False, True, False, False, False, False])
-        self.assertEqual((paging.num_exclusive_pages, paging.num_evictable_pages), (1, 4))
+        self.assertEqual(
+            paging.xframe.tolist(), [False, True, False, False, False, False]
+        )
+        self.assertEqual(
+            (paging.num_exclusive_pages, paging.num_evictable_pages), (1, 4)
+        )
         self.assertEqual(len(self.host.freed), PAGE)
         self.assertEqual(paging.early_seals, [1, 3])
         # Nothing is left to copy beside the steps until a prompt arrives.

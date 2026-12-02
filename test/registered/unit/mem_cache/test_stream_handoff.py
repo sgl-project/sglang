@@ -99,7 +99,9 @@ def test_a_reader_waits_on_the_device_for_a_maker_that_has_not_run():
 
     with patch.object(stream_handoff, "device_module", _Device(reader)):
         stream_handoff.handed_over(tensor)
-    assert reader.waits == [made]  # a wait queued on the reader's stream; the host waited for nothing
+    assert reader.waits == [
+        made
+    ]  # a wait queued on the reader's stream; the host waited for nothing
     tensor.record_stream.assert_called_once_with(reader)
 
 
@@ -147,8 +149,9 @@ def test_the_merge_takes_the_free_list_and_every_staged_piece():
     assert marked.took(first) and marked.took(second)
     taken, marked = _Taken(), _Taken()
 
-    with patch.object(paged_allocator, "handed_over", taken), patch.object(
-        paged_allocator, "staged", marked
+    with (
+        patch.object(paged_allocator, "handed_over", taken),
+        patch.object(paged_allocator, "staged", marked),
     ):
         allocator.merge_and_sort_free()
         merged = allocator._free_pages
@@ -181,8 +184,9 @@ def test_every_allocation_takes_the_free_list_and_marks_what_it_leaves():
     ):
         before = allocator._free_pages
         taken, marked = _Taken(), _Taken()
-        with patch.object(paged_allocator, "handed_over", taken), patch.object(
-            paged_allocator, "staged", marked
+        with (
+            patch.object(paged_allocator, "handed_over", taken),
+            patch.object(paged_allocator, "staged", marked),
         ):
             assert allocate() is not None
         assert taken.took(before)

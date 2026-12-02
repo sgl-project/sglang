@@ -316,7 +316,9 @@ class HiSparseDSATokenToKVPool(HiSparseDevicePoolMappingMixin, DSATokenToKVPool)
         place, the same capture state, and layer ids that only grow; anything else translates again.
         The map's entries for a forward's write locations are set before its launch and do not change
         while it runs, so the reused table is the one every layer would compute."""
-        if not (getattr(self, "_hs_wloc_once", False) and loc.is_cuda and loc.ndim == 1):
+        if not (
+            getattr(self, "_hs_wloc_once", False) and loc.is_cuda and loc.ndim == 1
+        ):
             return self.translate_loc_to_hisparse_device(loc)
         mapping = self.full_to_hisparse_device_index_mapping
         capturing = torch.cuda.is_current_stream_capturing()
@@ -334,7 +336,15 @@ class HiSparseDSATokenToKVPool(HiSparseDevicePoolMappingMixin, DSATokenToKVPool)
             self._hs_wloc_stats[1] += 1
             return memo[6]
         out = self.translate_loc_to_hisparse_device(loc)
-        self._hs_wloc_memo = [loc, loc._version, mapping, mapping._version, capturing, layer_id, out]
+        self._hs_wloc_memo = [
+            loc,
+            loc._version,
+            mapping,
+            mapping._version,
+            capturing,
+            layer_id,
+            out,
+        ]
         self._hs_wloc_stats[0] += 1
         return out
 

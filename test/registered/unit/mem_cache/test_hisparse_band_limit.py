@@ -1,7 +1,6 @@
 """The device pages a paged HiSparse allocator hands out stop at the band's last page."""
 
 from types import SimpleNamespace
-from unittest.mock import MagicMock, patch
 
 import torch
 

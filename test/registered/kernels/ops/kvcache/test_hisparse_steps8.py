@@ -46,7 +46,9 @@ def _request_tables():
     num_logical = NUM_REQUEST_SLOTS * MAX_CONTEXT_LEN
     req_to_token = torch.randperm(num_logical, generator=generator, dtype=torch.int32)
     req_to_token = req_to_token.view(NUM_REQUEST_SLOTS, MAX_CONTEXT_LEN).cuda()
-    mapping = torch.randperm(num_logical, generator=generator) + (2**31 - 1 - num_logical)
+    mapping = torch.randperm(num_logical, generator=generator) + (
+        2**31 - 1 - num_logical
+    )
     resident = torch.tensor([0, 1, 0, 0, 1, 0], dtype=torch.int8, device="cuda")
     return req_to_token, mapping.cuda(), resident
 
@@ -116,7 +118,10 @@ class TestHiSparseResidentRowsEightSteps(CustomTestCase):
         num_reqs = req_pool_indices.numel()
         torch.manual_seed(2)
         wide = torch.randint(
-            -2, MAX_CONTEXT_LEN, (num_reqs, NUM_STEPS, NUM_TOP_K + 64), dtype=torch.int32
+            -2,
+            MAX_CONTEXT_LEN,
+            (num_reqs, NUM_STEPS, NUM_TOP_K + 64),
+            dtype=torch.int32,
         ).cuda()
         wide_out = torch.full_like(wide, -7)
         top_k, output = wide[:, :, :NUM_TOP_K], wide_out[:, :, :NUM_TOP_K]
@@ -138,7 +143,9 @@ class TestHiSparseResidentRowsEightSteps(CustomTestCase):
         expected = self._expected(top_k, seq_lens, req_pool_indices, tables, -7)
         torch.testing.assert_close(output[:2], expected[:2], rtol=0, atol=0)
         positions = top_k[2].long()
-        selected = (positions >= 0) & (positions < seq_lens.view(num_reqs, NUM_STEPS, 1)[2])
+        selected = (positions >= 0) & (
+            positions < seq_lens.view(num_reqs, NUM_STEPS, 1)[2]
+        )
         logical = tables[0][4, positions.clamp(min=0)].long()
         torch.testing.assert_close(
             output[2], torch.where(selected, tables[1][logical], -1).to(torch.int32)
@@ -200,7 +207,9 @@ class TestHiSparseSpecSwapEightSteps(CustomTestCase):
         ).contiguous()
         seq_lens = torch.full((NUM_STEPS,), 32768, dtype=torch.int32, device="cuda")
 
-        out = helpers._run_swap(top_k_tokens=top_k_tokens, seq_lens=seq_lens, state=state)
+        out = helpers._run_swap(
+            top_k_tokens=top_k_tokens, seq_lens=seq_lens, state=state
+        )
         torch.cuda.synchronize()
 
         helpers._assert_output_matches_tokens(state, out, top_k_tokens)
@@ -227,7 +236,9 @@ class TestHiSparseSpecSwapEightSteps(CustomTestCase):
         top_k_tokens = torch.stack(rows).to(torch.int32).cuda().contiguous()
         seq_lens = torch.full((2 * NUM_STEPS,), 65536, dtype=torch.int32, device="cuda")
 
-        out = helpers._run_swap(top_k_tokens=top_k_tokens, seq_lens=seq_lens, state=state)
+        out = helpers._run_swap(
+            top_k_tokens=top_k_tokens, seq_lens=seq_lens, state=state
+        )
         torch.cuda.synchronize()
 
         helpers._assert_output_matches_tokens(state, out, top_k_tokens)
@@ -237,7 +248,8 @@ class TestHiSparseSpecSwapEightSteps(CustomTestCase):
                 int(out[req].unique().numel()), int(top_k_tokens[req].unique().numel())
             )
             self.assertEqual(
-                int(state.swap_state.scratch_state[0, req].item()), 400 + NUM_STEPS * 148
+                int(state.swap_state.scratch_state[0, req].item()),
+                400 + NUM_STEPS * 148,
             )
 
     def test_rounds_that_need_nearly_every_hot_slot(self):
@@ -259,7 +271,9 @@ class TestHiSparseSpecSwapEightSteps(CustomTestCase):
             metadata_occurrences=NUM_STEPS * NUM_TOP_K,
         )
         generator = torch.Generator().manual_seed(4)
-        seq_lens = torch.full((2 * NUM_STEPS,), seq_len, dtype=torch.int32, device="cuda")
+        seq_lens = torch.full(
+            (2 * NUM_STEPS,), seq_len, dtype=torch.int32, device="cuda"
+        )
         # `core` positions are shared by the eight steps: the union is
         # core + 8 x (2048 - core) distinct positions.
         for round_idx, core in enumerate((1900, 256, 0, 128, 0, 64, 0, 0, 256, 0)):
@@ -292,7 +306,9 @@ class TestHiSparseSpecSwapEightSteps(CustomTestCase):
         to it resolves its misses."""
         helpers = _swap_helpers()
         state = self._state(helpers, 2, 32768)
-        step = torch.arange(NUM_TOP_K, dtype=torch.int32, device="cuda") + self.HOT - 1548
+        step = (
+            torch.arange(NUM_TOP_K, dtype=torch.int32, device="cuda") + self.HOT - 1548
+        )
         top_k_tokens = step.view(1, 1, -1).repeat(2, NUM_STEPS, 1).contiguous()
         seq_lens = torch.full((2 * NUM_STEPS,), 32768, dtype=torch.int32, device="cuda")
         seq_lens[:NUM_STEPS] = 0
@@ -303,7 +319,9 @@ class TestHiSparseSpecSwapEightSteps(CustomTestCase):
         rows_per_req = state.device_buffer.shape[0] // 2
         rows_before = state.device_buffer[:rows_per_req].clone()
 
-        out = helpers._run_swap(top_k_tokens=top_k_tokens, seq_lens=seq_lens, state=state)
+        out = helpers._run_swap(
+            top_k_tokens=top_k_tokens, seq_lens=seq_lens, state=state
+        )
         torch.cuda.synchronize()
 
         self.assertTrue(torch.all(out[0] == -1).item())

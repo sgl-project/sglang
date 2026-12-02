@@ -73,19 +73,17 @@ from sglang.srt.mem_cache.allocator.hisparse import (
     DeepSeekV4HiSparseTokenToKVPoolAllocator,
     HiSparseTokenToKVPoolAllocator,
 )
-from sglang.srt.mem_cache.hisparse_memory_pool import HiSparseDSATokenToKVPool
-from sglang.srt.mem_cache.hisparse_paged_layout import logical_rows
 from sglang.srt.mem_cache.memory_pool import (
     HybridLinearKVPool,
     KVCache,
     MiniMaxSparseKVPool,
     ReqToTokenPool,
 )
-from sglang.srt.mem_cache.stream_handoff import handed_over, staged
 from sglang.srt.mem_cache.memory_pool_host import DeepSeekV4PagedHostPool
 from sglang.srt.mem_cache.pool_host.common import make_kernel_ptr_table
 from sglang.srt.mem_cache.pool_host.mha import HiSparseMHATokenToKVPoolHost
 from sglang.srt.mem_cache.pool_host.mla import MLATokenToKVPoolHost
+from sglang.srt.mem_cache.stream_handoff import handed_over, staged
 from sglang.srt.model_executor.runner_utils.capture_mode import (
     get_capture_attention_variant,
 )
@@ -815,9 +813,13 @@ class _HsUnifiedDSV4Host(DeepSeekV4PagedHostPool):
 
 class HiSparseCoordinator:
     hs_spec_res = False  # (class default for coordinators built without __init__)
-    _recv_buffer_hold = None  # (class default) req slot -> buffer slots kept for a PD transfer
+    # (class default) req slot -> buffer slots kept for a PD transfer, or for a
+    # buffered DeepSeek-V4 prompt until its staging completes
+    _recv_buffer_hold = None
     hs_el = None  # (class default)
-    hs_band = False  # (class default) the ranges lend a band of the index-key reservation
+    hs_band = (
+        False  # (class default) the ranges lend a band of the index-key reservation
+    )
     hs_geo = None  # (class default) the pool's row geometry under paged residency
     _hs_verify_sel = None  # (class default)
     enable_resident = False
@@ -1339,6 +1341,34 @@ class HiSparseCoordinator:
             self._recv_buffer_hold[req.kv.req_pool_idx] = staged(slots)
         return True
 
+    def hold_buffered_device_rows(self, reqs) -> None:
+        """DeepSeek-V4 paged residency: a prompt that will stay buffered takes the
+        device rows its hot buffer adds to its prefill pages with its request
+        slot, as admission charged them. Its buffer is built when its staging
+        completes, steps later; requests admitted meanwhile must not take them."""
+        if not (self.enable_resident and self.is_dsv4_hisparse):
+            return
+        for req in reqs:
+            rid = req.kv.req_pool_idx
+            held = self._recv_buffer_hold
+            if held is not None and rid in held:
+                continue
+            total = len(req.full_untruncated_fill_ids)
+            if self.host_token_len(total) > self._buffered_prompt_limit():
+                continue  # stays resident on its prefill pages
+            slots = self.token_to_kv_pool_allocator.alloc_buffer_extra(total)
+            if slots is None:
+                logger.warning(
+                    "HiSparse paged: no device rows to hold for the hot buffer of "
+                    "request %s; they are taken when its staging completes",
+                    req.rid,
+                )
+                continue
+            if slots.numel() > 0:
+                if held is None:
+                    held = self._recv_buffer_hold = {}
+                held[rid] = staged(slots)
+
     def _give_back_buffer_hold(self, req_pool_idx: int) -> None:
         """The request builds its buffer now, or ends without one."""
         held = self._recv_buffer_hold
@@ -1500,20 +1530,6 @@ class HiSparseCoordinator:
         req.hisparse_staging = False
         self._skip_first_backup[req.kv.req_pool_idx] = True
         logger.debug("HiSparse: admitting request %s directly", req.rid)
-
-    def hs_req_rows(
-        self, rid: int, start: int, end: int, step: int = 1
-    ) -> torch.Tensor:
-        """Logical row locations of request slot `rid`'s row positions [start, end) with stride `step`
-        (a row holds compress_ratio tokens)."""
-        return logical_rows(
-            self.req_to_token_pool.req_to_token,
-            rid,
-            start,
-            end,
-            step,
-            self.hs_geo.compress_ratio if self.hs_geo is not None else 1,
-        )
 
     def host_token_len(self, kv_allocated_len: int) -> int:
         if self.is_dsv4_hisparse:
@@ -2375,6 +2391,9 @@ class HiSparseCoordinator:
         finish_count = int(queue_size.item())
         move([req for _, _, req in staged[:finish_count]], dst)
         for _, _, req in staged[:finish_count]:
+            # The rows held since its request slot are this buffer's: give them
+            # back to the allocator, which hands them out again just below.
+            self._give_back_buffer_hold(req.kv.req_pool_idx)
             # prepare device buffer and update req, or keep the whole prefill resident
             if self._can_stay_resident(req):
                 self._make_resident(req)
@@ -2587,9 +2606,9 @@ class HiSparseCoordinator:
             if resident:
                 b = self._gpu_rows(buffered)
                 buf_rows, buf_locs = buf_rows[b], buf_locs[b]
-            self.req_device_buffer_token_locs[
-                :, buf_rows, self.device_buffer_size
-            ] = buf_locs.to(torch.int32)
+            self.req_device_buffer_token_locs[:, buf_rows, self.device_buffer_size] = (
+                buf_locs.to(torch.int32)
+            )
         compressed_locs = self.token_to_kv_pool_allocator.get_last_loc_compressed(
             out_cache_loc[idx]
         )

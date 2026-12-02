@@ -29,7 +29,12 @@ def _v4_req_to_token(pages):
 class TestLogicalRows(CustomTestCase):
     def test_ratio_one_is_the_request_row_slice(self):
         req_to_token = torch.randperm(4 * 512).to(torch.int32).view(4, 512)
-        for start, end, step in ((0, 512, 64), (64, 448, 64), (63, 448, 64), (5, 300, 1)):
+        for start, end, step in (
+            (0, 512, 64),
+            (64, 448, 64),
+            (63, 448, 64),
+            (5, 300, 1),
+        ):
             got = logical_rows(req_to_token, 2, start, end, step, 1)
             want = req_to_token[2, start:end:step]
             self.assertEqual(got.dtype, want.dtype)
@@ -50,7 +55,7 @@ class TestLogicalRows(CustomTestCase):
         lasts = logical_rows(req_to_token, 0, C4_PAGE - 1, len(rows), C4_PAGE, 4).long()
         self.assertEqual((lasts - firsts).tolist(), [C4_PAGE - 1] * len(pages))
         # Every token of a row maps to that row (the compressor writes at the closing one).
-        closing = req_to_token[0, 3 :: 4].long() // 4
+        closing = req_to_token[0, 3::4].long() // 4
         self.assertTrue(torch.equal(closing, want))
 
 

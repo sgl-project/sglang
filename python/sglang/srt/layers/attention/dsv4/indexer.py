@@ -35,12 +35,12 @@ from sglang.srt.environ import envs
 from sglang.srt.layers.attention.dsa.dsa_topk_backend import DSATopKBackend
 from sglang.srt.layers.attention.dsa.utils import aiter_can_use_preshuffle_paged_mqa
 from sglang.srt.layers.attention.dsv4.compressor import Compressor
-from sglang.srt.layers.attention.graph_variants import HISPARSE_RESIDENT
 from sglang.srt.layers.attention.dsv4.metadata import (
     NonPagedIndexerPlan,
     PagedIndexerMetadata,
     iter_row_chunks,
 )
+from sglang.srt.layers.attention.graph_variants import HISPARSE_RESIDENT
 from sglang.srt.layers.attention.mqa_logits_utils import (
     mqa_logits_row_bytes,
     mqa_logits_rows_per_chunk,
@@ -48,14 +48,14 @@ from sglang.srt.layers.attention.mqa_logits_utils import (
 from sglang.srt.layers.linear import ReplicatedLinear
 from sglang.srt.layers.utils.common import add_prefix
 from sglang.srt.model_executor.forward_mode import ForwardMode
-from sglang.srt.model_executor.runner_utils.capture_mode import (
-    get_capture_attention_variant,
-)
 from sglang.srt.model_executor.runner_backend_utils.breakable_cuda_graph.context import (
     is_in_breakable_cuda_graph,
 )
 from sglang.srt.model_executor.runner_backend_utils.tc_piecewise_cuda_graph import (
     is_in_tc_piecewise_cuda_graph,
+)
+from sglang.srt.model_executor.runner_utils.capture_mode import (
+    get_capture_attention_variant,
 )
 from sglang.srt.runtime_context import (
     get_exec,
@@ -901,8 +901,6 @@ class C4IndexerBackendMixin:
             hisparse_decode
             and hisparse_coordinator.enable_resident
             and get_capture_attention_variant() == HISPARSE_RESIDENT
-            and c4_indexer.layer_id
-            not in getattr(token_to_kv_pool, "c4_resident_layer_ids", ())
         )
         if hisparse_resident_graph:
             topk_page_table = hisparse_coordinator.resident_page_table_for(

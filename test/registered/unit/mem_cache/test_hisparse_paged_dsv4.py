@@ -135,7 +135,10 @@ class _PoolCase(CustomTestCase):
         self.addCleanup(patcher.stop)
 
     def _paged_pool(self, resident=""):
-        env = {"SGLANG_HISPARSE_PAGED": "1", "SGLANG_HISPARSE_RESIDENT_LAYERS": resident}
+        env = {
+            "SGLANG_HISPARSE_PAGED": "1",
+            "SGLANG_HISPARSE_RESIDENT_LAYERS": resident,
+        }
         with mock.patch.dict(os.environ, env):
             return _pool()
 
@@ -178,7 +181,9 @@ class TestPagedC4Pool(_PoolCase):
         el = c4._hs_el
         self.assertIsNone(el["ik"])
         self.assertTrue(el["pinned"])
-        self.assertEqual((el["k_min"], el["k_max"], el["band_max"]), (c4.size,) * 2 + (0,))
+        self.assertEqual(
+            (el["k_min"], el["k_max"], el["band_max"]), (c4.size,) * 2 + (0,)
+        )
         self.assertEqual(el["dev_max_page"], c4.size // C4)
 
     def test_paged_off_builds_the_plain_pool(self):
@@ -299,7 +304,9 @@ class TestPagedDSV4Allocator(_PoolCase):
         )
         allocator.free_group_begin()  # no deferred frees under paged residency
         allocator.free(locs)
-        self.assertFalse(allocator.full_to_hisparse_device_index_mapping[compressed].any())
+        self.assertFalse(
+            allocator.full_to_hisparse_device_index_mapping[compressed].any()
+        )
         allocator.free_group_end()
         self.assertEqual(dev.available_size(), free + C4)
 
@@ -338,7 +345,9 @@ class TestPagedDSV4Allocator(_PoolCase):
             locs
         )
         self.assertTrue(
-            bool((allocator.full_to_hisparse_device_index_mapping[compressed] > 0).all())
+            bool(
+                (allocator.full_to_hisparse_device_index_mapping[compressed] > 0).all()
+            )
         )
 
     def test_a_buffered_prompt_is_charged_its_hot_buffer(self):
@@ -358,6 +367,32 @@ class TestPagedDSV4Allocator(_PoolCase):
         self.assertEqual(reserve(300, has_slot=True), 0)
         self.assertEqual(reserve(1000), 0)  # 250 rows: resident, keeps its pages
 
+    def test_a_buffered_prompt_holds_its_hot_buffer_rows(self):
+        allocator = self._allocator()
+        allocator.configure_paged_buffer(device_buffer_size=128, padded_buffer_size=192)
+        reclaimer = _Reclaimer(allocator)
+        allocator.set_reclaimer(reclaimer)
+        dev = allocator.hisparse_attn_allocator
+        free = dev.available_size()
+        admit = allocator.available_size()
+        # 75 rows on two prefill pages: the buffer adds one page, held now.
+        slots = allocator.alloc_buffer_extra(300)
+        self.assertEqual(slots.numel(), 192 - 128)
+        self.assertEqual(dev.available_size(), free - (192 - 128))
+        # A later admission no longer sees the held rows.
+        self.assertEqual(allocator.available_size(), admit - (192 - 128) * 4)
+        self.assertEqual(allocator.alloc_buffer_extra(1000).numel(), 0)  # resident
+        allocator.free_buffer_extra(slots)
+        self.assertEqual(dev.available_size(), free)
+        # Short of rows: resident pages move to host for them.
+        allocator.taken = dev.alloc(dev.available_size())
+        slots = allocator.alloc_buffer_extra(300)
+        self.assertEqual(reclaimer.reclaims, [192 - 128])
+        self.assertEqual(slots.numel(), 192 - 128)
+        # Nothing left to move: the hold does not fit.
+        reclaimer.reclaim_device = lambda need: False
+        self.assertIsNone(allocator.alloc_buffer_extra(300))
+
     def test_clear_keeps_the_reserved_pages(self):
         allocator = self._allocator()
         reclaimer = _Reclaimer(allocator)
@@ -370,19 +405,89 @@ class TestPagedDSV4Allocator(_PoolCase):
         self.assertNotIn(page, allocator.hisparse_attn_allocator.free_pages.tolist())
 
 
+class TestPagedDSV4BufferHold(_PoolCase):
+    """A buffered prompt's hot-buffer rows are held from its request slot on, so
+    requests admitted before its staging completes cannot take them."""
+
+    _allocator = TestPagedDSV4Allocator._allocator
+
+    def test_buffer_rows_held_from_the_request_slot_to_staging(self):
+        # Short prompts only, so nothing is resident and nothing can be reclaimed.
+        allocator = self._allocator()
+        allocator.configure_paged_buffer(device_buffer_size=128, padded_buffer_size=192)
+        allocator.set_reclaimer(_Reclaimer(allocator))
+        dev = allocator.hisparse_attn_allocator
+        coordinator = object.__new__(HiSparseCoordinator)
+        coordinator.page_size = C4
+        coordinator.compress_ratio = 4
+        coordinator.device_buffer_size = 128
+        coordinator.padded_buffer_size = 192
+        coordinator.enable_resident = True
+        coordinator.is_dsv4_hisparse = True
+        coordinator.hs_short_resident = False
+        coordinator.token_to_kv_pool_allocator = allocator
+
+        def no_reclaim(need):
+            raise AssertionError("nothing is resident")
+
+        coordinator.reclaim_device = no_reclaim
+
+        def req(rid, tokens):
+            return SimpleNamespace(
+                rid=f"r{rid}",
+                kv=SimpleNamespace(req_pool_idx=rid, kv_allocated_len=tokens),
+                full_untruncated_fill_ids=[0] * tokens,
+                extend_end=tokens,
+                hisparse_staging=True,
+            )
+
+        a, long_req = req(1, 300), req(2, 1000)
+        free = dev.available_size()
+        coordinator.hold_buffered_device_rows([a, long_req])
+        coordinator.hold_buffered_device_rows([a])  # a later chunk: held once
+        self.assertEqual(set(coordinator._recv_buffer_hold), {1})
+        self.assertEqual(dev.available_size(), free - (192 - 128))
+        # Requests admitted before a's staging completes take every free row.
+        dev.alloc(dev.available_size())
+
+        built = []
+        coordinator.alloc_device_buffer = lambda r: built.append(
+            (r.rid, dev.available_size())
+        )
+        coordinator._can_stay_resident = lambda r: False
+        coordinator.run_deferred_releases = lambda: None
+        coordinator.tp_world_size = 1
+        coordinator._skip_first_backup = {}
+        done = SimpleNamespace(query=lambda: True)
+
+        class _Queue(list):
+            def items(self):
+                return list(self)
+
+        coordinator.ack_staging_queue = _Queue([(None, done, a)])
+        with mock.patch.object(hc, "move", lambda items, dst: None):
+            ready = coordinator.move_ready_reqs([])
+        self.assertEqual(ready, [a])
+        self.assertEqual(built, [("r1", 192 - 128)])  # its held rows, given back
+        self.assertFalse(coordinator._recv_buffer_hold)
+
+
 class TestPagedDSV4Coordinator(CustomTestCase):
     def test_what_paged_v4_does_not_cover_is_refused(self):
         def check(env=None, mode="null", backend="flashmla", draft=0):
-            with mock.patch.dict(os.environ, env or {}), mock.patch(
-                "sglang.srt.runtime_context.get_disagg",
-                lambda: SimpleNamespace(disaggregation_mode=mode),
-            ), mock.patch(
-                "sglang.srt.runtime_context.get_exec",
-                lambda: SimpleNamespace(
-                    kernel=SimpleNamespace(dsv4_attn_backend=backend)
+            with (
+                mock.patch.dict(os.environ, env or {}),
+                mock.patch(
+                    "sglang.srt.runtime_context.get_disagg",
+                    lambda: SimpleNamespace(disaggregation_mode=mode),
                 ),
-            ), mock.patch.object(
-                torch.cuda, "is_available", lambda: True
+                mock.patch(
+                    "sglang.srt.runtime_context.get_exec",
+                    lambda: SimpleNamespace(
+                        kernel=SimpleNamespace(dsv4_attn_backend=backend)
+                    ),
+                ),
+                mock.patch.object(torch.cuda, "is_available", lambda: True),
             ):
                 check_dsv4_paged_supported(num_draft_tokens=draft)
 
@@ -471,7 +576,9 @@ class TestPagedDSV4Coordinator(CustomTestCase):
                 torch.tensor([seq]),
                 torch.tensor([rid]),
             )
-            self.assertEqual(coordinator._hs_pt_batch, (rid,))  # the graph choice, every step
+            self.assertEqual(
+                coordinator._hs_pt_batch, (rid,)
+            )  # the graph choice, every step
             took = before - dev.available_size()
             if seq % 4:
                 self.assertEqual(took, 0)
@@ -518,12 +625,13 @@ class TestPagedDSV4RowCache(CustomTestCase):
         paging.rc_src = paging.rc_dst = torch.zeros((2, 8), dtype=torch.int32)
         paging.rc_total = torch.zeros((2, 1), dtype=torch.int32)
         split, linear = _Launch(), _Launch()
-        with mock.patch.object(hp.paging_kernels, "row_cache_copy_dsv4", split), mock.patch.object(
-            hp.paging_kernels, "row_cache_copy", linear
+        with (
+            mock.patch.object(hp.paging_kernels, "row_cache_copy_dsv4", split),
+            mock.patch.object(hp.paging_kernels, "row_cache_copy", linear),
         ):
             paging._rc_copy(1, 1, inline=True)
         self.assertEqual(linear.calls, [])
-        (grid, args, kw), = split.calls
+        ((grid, args, kw),) = split.calls
         self.assertEqual(grid, (8,))
         self.assertEqual(args[1], 1)  # the layer's pointer column
         # 8-byte words: a page of 4680, a slot's 72 value words, scales from word 4608
@@ -549,8 +657,9 @@ class TestPagedDSV4RowCache(CustomTestCase):
         page_table = torch.tensor([[2, 5], [7, 0]], dtype=torch.int32)
         lens = torch.tensor([100, 30])
         owner, other = object(), object()
-        with mock.patch.object(hc, "resident_page_table", table), mock.patch.object(
-            torch.cuda, "is_current_stream_capturing", lambda: False
+        with (
+            mock.patch.object(hc, "resident_page_table", table),
+            mock.patch.object(torch.cuda, "is_current_stream_capturing", lambda: False),
         ):
             first = coordinator.resident_page_table_for(page_table, lens, owner=owner)
             again = coordinator.resident_page_table_for(page_table, lens, owner=owner)
@@ -606,7 +715,9 @@ class TestPagedDSV4Seal(CustomTestCase):
             mem_pool_device=None,
             req_to_host_pool=torch.full((1, 4 * C4), -1, dtype=torch.int64),
             req_to_host_pool_allocated_len=torch.zeros(1, dtype=torch.int64),
-            _resident={rid: SimpleNamespace(kv=SimpleNamespace(kv_allocated_len=4 * 200))},
+            _resident={
+                rid: SimpleNamespace(kv=SimpleNamespace(kv_allocated_len=4 * 200))
+            },
             _hs_staged_len={rid: 100},
         )
         paging.seal_all()  # rows [100, 192): the staged prefix ends inside page 1

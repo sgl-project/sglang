@@ -206,9 +206,7 @@ class TestHiSparseDeferredRelease(CustomTestCase):
         for event in self.events:
             event.done = True
         coordinator.run_deferred_releases()
-        self.assertEqual(
-            [call[1] for call in calls if call[0] == "row"], ["a", "b"]
-        )
+        self.assertEqual([call[1] for call in calls if call[0] == "row"], ["a", "b"])
 
     def test_a_request_that_ends_twice_is_released_once(self):
         calls = self.calls

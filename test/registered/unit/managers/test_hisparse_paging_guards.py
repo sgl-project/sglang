@@ -52,7 +52,9 @@ class _DeviceModule:
 def _paging():
     paging = object.__new__(HiSparsePagingManager)
     paging._coordinator = SimpleNamespace(page_size=PAGE)
-    paging._guard_counts = torch.zeros(HiSparsePagingManager.GUARD_SLOTS, dtype=torch.int64)
+    paging._guard_counts = torch.zeros(
+        HiSparsePagingManager.GUARD_SLOTS, dtype=torch.int64
+    )
     paging._guard_pending = collections.deque()
     paging._guard_serial = 0
     paging.guard_breaches = {}
@@ -75,16 +77,24 @@ class TestGuardReadsWithoutWaiting(CustomTestCase):
 
     def test_a_count_is_read_only_once_its_stream_has_run_it(self):
         paging = _paging()
-        paging._guard("an eviction took pages that have no host copy", torch.tensor(2), "eviction of 9 pages")
+        paging._guard(
+            "an eviction took pages that have no host copy",
+            torch.tensor(2),
+            "eviction of 9 pages",
+        )
         self.assertEqual(self.device.events[0].stream, "scheduler")
 
         paging.check_guards()  # still queued: nothing is read, nothing waits
         self.assertFalse(self.device.events[0].synchronized)
 
         self.device.events[0].done = True
-        with self.assertRaisesRegex(RuntimeError, "took pages that have no host copy: 2 .eviction of 9 pages"):
+        with self.assertRaisesRegex(
+            RuntimeError, "took pages that have no host copy: 2 .eviction of 9 pages"
+        ):
             paging.check_guards()
-        self.assertEqual(paging.guard_breaches, {"an eviction took pages that have no host copy": 1})
+        self.assertEqual(
+            paging.guard_breaches, {"an eviction took pages that have no host copy": 1}
+        )
 
     def test_a_zero_count_passes_and_later_guards_are_still_read(self):
         paging = _paging()
@@ -135,7 +145,10 @@ class TestGroupTickPlan(CustomTestCase):
 
     def _plan(self):
         home_hp, has_host = hp.home_host_pages(
-            frame_lp=self.frame_lp, host_first=self.host_first, page_size=PAGE, num_host_pages=16
+            frame_lp=self.frame_lp,
+            host_first=self.host_first,
+            page_size=PAGE,
+            num_host_pages=16,
         )
         elig = hp.guest_frames_eligible(
             evictable=self.evictable, has_host=has_host, group_state=self.state
@@ -165,11 +178,21 @@ class TestGroupTickPlan(CustomTestCase):
         frames = torch.tensor([[1, 2], [2, 4]])
         home = torch.tensor([[True, True], [False, True]])
         self.assertEqual(
-            int(hp.home_victims_without_host_slot(home=home, frames=frames, has_host=has_host)), 1
+            int(
+                hp.home_victims_without_host_slot(
+                    home=home, frames=frames, has_host=has_host
+                )
+            ),
+            1,
         )
         home = torch.tensor([[True, False], [False, True]])
         self.assertEqual(
-            int(hp.home_victims_without_host_slot(home=home, frames=frames, has_host=has_host)), 0
+            int(
+                hp.home_victims_without_host_slot(
+                    home=home, frames=frames, has_host=has_host
+                )
+            ),
+            0,
         )
 
 
@@ -202,7 +225,9 @@ class TestEvictionGuard(CustomTestCase):
         self.assertEqual(self._count([1, 3, 4]), 2)
 
     def test_a_flagged_frame_whose_page_has_no_host_slot_is_counted(self):
-        self.candidates[3] = True  # a second owner registered on a frame that kept its old flag
+        self.candidates[3] = (
+            True  # a second owner registered on a frame that kept its old flag
+        )
         self.assertEqual(self._count([1, 3]), 1)
 
 
@@ -236,7 +261,9 @@ class TestRegistrationGuard(CustomTestCase):
         self.assertEqual(self._count([2 * PAGE]), 1)
         self.frame_lp[1] = -1  # released by its page, its exclusive flag left behind
         self.assertEqual(self._count([1 * PAGE]), 1)
-        self.assertEqual(self._count([1 * PAGE], exclusive=None), 0)  # no such table without exclusive placement
+        self.assertEqual(
+            self._count([1 * PAGE], exclusive=None), 0
+        )  # no such table without exclusive placement
 
     def test_the_padding_page_and_rows_outside_the_frames_are_counted(self):
         self.assertEqual(self._count([0, 5 * PAGE, 3 * PAGE]), 2)
@@ -263,13 +290,19 @@ class TestReleaseGuard(CustomTestCase):
         ).tolist()
 
     def test_pages_in_their_frames_and_pages_on_host_pass(self):
-        self.assertEqual(self._astray([1 * PAGE, 2 * PAGE, 24 + 8]), [False, False, False])
+        self.assertEqual(
+            self._astray([1 * PAGE, 2 * PAGE, 24 + 8]), [False, False, False]
+        )
 
     def test_a_page_mapped_to_another_page_s_frame_is_astray(self):
-        self.assertEqual(self._astray([1 * PAGE, 3 * PAGE, 24 + 8]), [False, True, False])
+        self.assertEqual(
+            self._astray([1 * PAGE, 3 * PAGE, 24 + 8]), [False, True, False]
+        )
 
     def test_a_page_mapped_to_a_frame_nothing_is_registered_on_is_astray(self):
-        self.assertEqual(self._astray([4 * PAGE, 2 * PAGE, 24 + 8]), [True, False, False])
+        self.assertEqual(
+            self._astray([4 * PAGE, 2 * PAGE, 24 + 8]), [True, False, False]
+        )
 
     def test_the_padding_page_is_astray(self):
         self.assertEqual(self._astray([1 * PAGE, 0, 24 + 8]), [False, True, False])
@@ -299,7 +332,8 @@ class TestReleaseGuard(CustomTestCase):
             ),
         )
         with self.assertRaisesRegex(
-            RuntimeError, "not in the frames registered for them: 1 .request slot 1 with 3 registered pages"
+            RuntimeError,
+            "not in the frames registered for them: 1 .request slot 1 with 3 registered pages",
         ):
             paging.release(1)
         self.assertEqual(self.frame_lp.tolist(), [-1, 20, 21, 30, -1])

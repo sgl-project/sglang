@@ -42,7 +42,11 @@ def picks_without_host_copy(
 
 
 def home_host_pages(
-    *, frame_lp: torch.Tensor, host_first: torch.Tensor, page_size: int, num_host_pages: int
+    *,
+    frame_lp: torch.Tensor,
+    host_first: torch.Tensor,
+    page_size: int,
+    num_host_pages: int,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Per frame: (the host page of its home page, whether that page has a host slot), from ONE read of the
     host-slot table. A frame without a home page, or whose page has no slot, gets host page 0 and False."""
@@ -55,7 +59,9 @@ def guest_frames_eligible(
 ) -> torch.Tensor:
     """[groups, frames]: frames a group may put a guest in. A home page in place (state -2) must be evictable
     AND have had its host slot in the read that gave its host page; a frame already away (>= -1) is free to take."""
-    return (evictable[None, :] & has_host[None, :] & (group_state == -2)) | (group_state >= -1)
+    return (evictable[None, :] & has_host[None, :] & (group_state == -2)) | (
+        group_state >= -1
+    )
 
 
 def home_victims_without_host_slot(
@@ -119,7 +125,9 @@ class HiSparsePagingManager:
     # call may not read back (its stream is fenced behind the batch in flight) the count is taken on that
     # stream into pinned memory and read once the stream has run it (`check_guards`, every step).
     GUARD_SLOTS = 256
-    _guard_counts = None  # (class default for managers built without __init__: no guard)
+    _guard_counts = (
+        None  # (class default for managers built without __init__: no guard)
+    )
 
     def __init__(self, coordinator: HiSparseCoordinator):
         self._coordinator = coordinator
@@ -299,9 +307,14 @@ class HiSparsePagingManager:
         # table whose hits the redirect kernel already marked (under the plan's stamp)
         self._rc_fused = bool(envs.SGLANG_HISPARSE_PAGED_ROWCACHE_FUSED.get())
         self._rc_premarked = None
-        self.rc_plans = [0, 0]  # plans whose hits the redirect's kernel marked, plans that marked themselves
+        self.rc_plans = [
+            0,
+            0,
+        ]  # plans whose hits the redirect's kernel marked, plans that marked themselves
         rc = max(0, int(envs.SGLANG_HISPARSE_PAGED_ROWCACHE_ROWS.get()))
-        if rc and (coordinator.enable_prefetch or not self._geo.rowcache_needs_prefetch):
+        if rc and (
+            coordinator.enable_prefetch or not self._geo.rowcache_needs_prefetch
+        ):
             if rc & (rc - 1) or rc < 1024:
                 raise RuntimeError(
                     "HiSparse paged: SGLANG_HISPARSE_PAGED_ROWCACHE_ROWS must be a power of two >= 1024"
@@ -382,7 +395,9 @@ class HiSparsePagingManager:
                 self._redirect_mark_raw(z1, 0, z2)
                 self._rc_premarked = z2
                 self._rc_plan(z2, 0)
-                self._rc_stamp.fill_(1)  # as after the one plan above: the stamps stay those of the unfused plan
+                self._rc_stamp.fill_(
+                    1
+                )  # as after the one plan above: the stamps stay those of the unfused plan
                 self.rc_plans = [0, 0]
             self._rc_copy(0, 0)
             self._rc_copy(0, 0, inline=True)
@@ -443,7 +458,9 @@ class HiSparsePagingManager:
         """`count` (a device scalar made on the current stream) must be zero: checked without waiting for it."""
         if self._guard_counts is None:
             return
-        if len(self._guard_pending) >= self.GUARD_SLOTS:  # the oldest slot is about to be written again
+        if (
+            len(self._guard_pending) >= self.GUARD_SLOTS
+        ):  # the oldest slot is about to be written again
             self._guard_pending[0][2].synchronize()
             self.check_guards()
         slot = self._guard_serial % self.GUARD_SLOTS
@@ -805,12 +822,18 @@ class HiSparsePagingManager:
         P = coordinator.page_size
         dev = coordinator.token_to_kv_pool_allocator.hisparse_attn_allocator
         short = need_slots - dev.available_size()
-        if short <= 0 or not self.exclusive or coordinator.decode_producer_stream is None:
+        if (
+            short <= 0
+            or not self.exclusive
+            or coordinator.decode_producer_stream is None
+        ):
             return True
         self.finish_seal()
         need_pages = -(-short // P)
         if self.num_evictable_pages >= need_pages:
-            return self._gfinish(block=False)  # an eviction needs no group move in flight
+            return self._gfinish(
+                block=False
+            )  # an eviction needs no group move in flight
         if self._seal_pending is not None:
             return False
         if not self._seal_dry and self._seal_prompt_pages(
@@ -901,7 +924,9 @@ class HiSparsePagingManager:
                 sel, lp = sel[idx], lp[idx]
             host_first = self._to_device(host_locs.view(k, P)[keep, 0].contiguous())
             if self._check and bool((self.host_first[lp] != -1).any()):
-                raise RuntimeError("HiSparse paged: a sealed page already had host slots")
+                raise RuntimeError(
+                    "HiSparse paged: a sealed page already had host slots"
+                )
             # Slot before flag: an eviction's pick and a group tick queued on other streams read the flags
             # and the slots in separate kernels (`evict`, `_gtick`).
             self._set_host_slots(lp, host_first)
@@ -1281,7 +1306,9 @@ class HiSparsePagingManager:
         st = self._rc_stamp
         premarked, self._rc_premarked = self._rc_premarked is slots, None
         self.rc_plans[0 if premarked else 1] += 1
-        if not premarked:  # else: the fused redirect advanced the stamp and marked this table's hits
+        if (
+            not premarked
+        ):  # else: the fused redirect advanced the stamp and marked this table's hits
             self._rc_stamp.add_(1)
             K.row_cache_mark[(nb,)](
                 flat,
@@ -1316,7 +1343,9 @@ class HiSparsePagingManager:
         cb = C // B
         cnt = torch.empty(cb, dtype=torch.int32, device=flat.device)
         K.row_cache_count[(cb,)](self.rc_cst, st, cnt, BLOCK=B)
-        if self._rc_fused:  # block offsets and the list's length inside the compacting kernel
+        if (
+            self._rc_fused
+        ):  # block offsets and the list's length inside the compacting kernel
             K.row_cache_compact_scan[(cb,)](
                 self.rc_cst,
                 self.rc_cval,
@@ -1640,7 +1669,10 @@ class HiSparsePagingManager:
         # and "has a host slot" therefore come from one read, and a frame flagged evictable later without a
         # slot in that read is left to the next tick: it would be redirected to host page 0.
         home_hp, has_host = home_host_pages(
-            frame_lp=self.frame_lp, host_first=self.host_first, page_size=P, num_host_pages=H
+            frame_lp=self.frame_lp,
+            host_first=self.host_first,
+            page_size=P,
+            num_host_pages=H,
         )  # [D]
         # A release that runs meanwhile clears a frame's evictable flag, then its page, and only then waits
         # for this tick (`_gfinish(block=True)`) and drops the frame's group state: read here with its page
@@ -1949,7 +1981,8 @@ class HiSparsePagingManager:
             unlisted = self._seal_unlisted.pop(rid, None)
             pending = self._seal_pending
             self.finish_seal(
-                block=pending is not None and (unlisted is None or pending[5] <= unlisted)
+                block=pending is not None
+                and (unlisted is None or pending[5] <= unlisted)
             )
         end = self.registered_len.pop(rid, 0)
         if self.exclusive:

@@ -584,7 +584,9 @@ class HiSparseC4DevicePool(HiSparseDevicePoolMappingMixin, DeepSeekV4SingleKVPoo
         )
         self._hs_va = fam
         self.kv_buffer = [
-            fam.view(l, num_pages * page_bytes).view(torch.uint8).view(num_pages, page_bytes)
+            fam.view(l, num_pages * page_bytes)
+            .view(torch.uint8)
+            .view(num_pages, page_bytes)
             for l in range(self.layer_num)
         ]
         for buf in self.kv_buffer:  # the static pool's torch.zeros

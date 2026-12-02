@@ -77,9 +77,7 @@ class TestShortPromptsResident(CustomTestCase):
 
             coordinator.reserve_buffered_host_rows([_req(300), _req(5000, 4)])
 
-            self.assertEqual(
-                coordinator.paging.ensure_host.call_count, expected_calls
-            )
+            self.assertEqual(coordinator.paging.ensure_host.call_count, expected_calls)
             self.assertEqual(
                 coordinator.mem_pool_host.alloc_paged_token_slots.call_count,
                 expected_calls,
