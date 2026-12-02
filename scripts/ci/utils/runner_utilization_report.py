@@ -1045,6 +1045,7 @@ def format_report(
     longest_waits: list = None,
     top_n: int = 20,
     coverage_hours: float = None,
+    stopped_for_quota: bool = False,
 ) -> str:
     """One compact summary table — original schema, fixed columns.
 
@@ -1065,6 +1066,16 @@ def format_report(
         f"**Generated:** {datetime.now(timezone.utc).strftime('%Y-%m-%d %H:%M UTC')}",
         "",
     ]
+    if stopped_for_quota:
+        # Covers the case the other warnings miss: a stop before any run
+        # was listed leaves an empty table with full coverage and no
+        # failed fetches.
+        lines.append(
+            "⚠️ **Quota warning**: the scan stopped early to leave the "
+            "shared GitHub API quota to CI jobs. The numbers below cover "
+            "only what was fetched before then, which may be nothing."
+        )
+        lines.append("")
     if coverage_hours < hours - 0.05:
         lines.append(
             f"⚠️ **Coverage warning**: the run listing hit the API safety "
@@ -1260,6 +1271,7 @@ def main():
         fetch_failure_pct,
         longest_waits=longest_waits,
         coverage_hours=coverage_hours,
+        stopped_for_quota=_quota_reserve is not None and _quota_reserve.stopped,
     )
     if args.job_name_filter:
         report = report.replace(

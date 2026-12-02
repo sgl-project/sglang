@@ -661,6 +661,31 @@ class TestQuotaReserve(unittest.TestCase):
         self.assertEqual(sleeps, [605.0])  # longer than the 120s retry budget
         self.assertEqual(run.call_args.kwargs["timeout"], 30)
 
+    def test_stop_on_first_request_reports_a_quota_warning(self):
+        # Quota already below the reserve when the scan starts, with the
+        # reset past the wait budget: nothing is fetched, and the report
+        # must say why instead of showing a clean, empty table.
+        output = io.StringIO()
+        with (
+            patch.object(
+                rur,
+                "read_core_quota",
+                return_value=(15000, 5000, rur.time.time() + 3000),
+            ),
+            patch.object(rur.subprocess, "run") as run,
+            patch.object(rur, "_quota_reserve", None),
+            patch.dict(os.environ, {"GITHUB_STEP_SUMMARY": ""}),
+            patch.object(sys, "argv", ["rur", "--repo", "o/r"]),
+            redirect_stdout(output),
+        ):
+            rur.main()
+        run.assert_not_called()
+        self.assertIn("Quota warning", output.getvalue())
+
+    def test_no_quota_warning_when_the_scan_was_not_stopped(self):
+        report = rur.format_report([], 24, 0.0)
+        self.assertNotIn("Quota warning", report)
+
     def test_run_listing_keeps_newest_runs_when_stopped(self):
         page = {
             "total_count": 500,
