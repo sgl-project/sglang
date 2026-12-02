@@ -313,7 +313,9 @@ class CompressedTensorsConfig(QuantizationConfig):
                 )
                 return Mxfp4MoEMethod(prefix=prefix)
 
-            layer.scheme = self._get_moe_scheme_from_dict(scheme_dict)
+            layer.scheme = self._get_moe_scheme_from_dict(
+                scheme_dict, getattr(layer, "moe_runner_config", None)
+            )
             if layer.scheme is None:  # ignored layer
                 use_flashinfer_trtllm_moe = (
                     get_moe_runner_backend().is_flashinfer_trtllm()
@@ -1012,7 +1014,8 @@ class CompressedTensorsConfig(QuantizationConfig):
         self, layer: torch.nn.Module, layer_name: Optional[str] = None
     ) -> Optional[CompressedTensorsMoEScheme]:
         return self._get_moe_scheme_from_dict(
-            self._get_moe_scheme_dict(layer, layer_name)
+            self._get_moe_scheme_dict(layer, layer_name),
+            getattr(layer, "moe_runner_config", None),
         )
 
     def _get_moe_scheme_dict(
@@ -1052,7 +1055,9 @@ class CompressedTensorsConfig(QuantizationConfig):
         return scheme_dict
 
     def _get_moe_scheme_from_dict(
-        self, scheme_dict: dict[str, QuantizationArgs | str | None] | None
+        self,
+        scheme_dict: dict[str, QuantizationArgs | str | None] | None,
+        runner_config: MoeRunnerConfig | None = None,
     ) -> CompressedTensorsMoEScheme | None:
         if scheme_dict is None:
             return None
@@ -1085,8 +1090,12 @@ class CompressedTensorsConfig(QuantizationConfig):
                     )
                 return CompressedTensorsW4A4Mxfp4MegaMoE()
             if self._is_xpu_mxfp4_w4a4(input_quant):
-                return XPUCompressedTensorsW4A4Mxfp4MoE()
-            if input_quant is not None:
+                if runner_config is None or runner_config.swiglu_limit is None:
+                    return XPUCompressedTensorsW4A4Mxfp4MoE()
+                logger.info_once(
+                    "Using Intel XPU MXFP4 W4A16 MoE to preserve SwiGLU clamping"
+                )
+            elif input_quant is not None:
                 logger.warning_once(
                     "Serving MXFP4 MoE weight-only; activation quantization is ignored."
                 )

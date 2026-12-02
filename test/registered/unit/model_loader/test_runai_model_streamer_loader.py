@@ -2,6 +2,7 @@ import concurrent.futures
 import tempfile
 import threading
 import unittest
+from types import SimpleNamespace
 from unittest.mock import patch
 
 import torch
@@ -12,9 +13,11 @@ import sglang.srt.model_loader.weight_utils as weight_utils
 from sglang.srt.configs.load_config import LoadConfig, LoadFormat
 from sglang.srt.models.deepseek_common import deepseek_weight_loader
 from sglang.srt.models.deepseek_v4 import (
+    DeepseekV4ForCausalLM,
     _dequant_fp8_wo_a,
     _dequant_fp8_wo_a_streaming,
 )
+from sglang.srt.models.deepseek_v4_nextn import DeepseekV4ForCausalLMNextN
 from sglang.srt.utils import runai_utils
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
@@ -23,6 +26,80 @@ register_cpu_ci(est_time=12, suite="base-a-test-cpu")
 
 
 class TestRunaiModelStreamerLoader(CustomTestCase):
+    def test_deepseek_v4_maps_mixed_checkpoint_targets(self):
+        targets = [
+            "layers.0.ffn.experts.0.w1",
+            "layers.0.attn.wkv",
+            "Linear",
+            r"re:^model\.layers\.\d+\.mlp",
+        ]
+        expected = [
+            "model.layers.0.mlp.experts.0.gate_proj",
+            "model.layers.0.self_attn.wkv",
+            "Linear",
+            targets[-1],
+        ]
+        for quantization_config in (
+            {
+                "quant_method": "compressed-tensors",
+                "format": "mixed-precision",
+                "config_groups": {"experts": {"format": "mxfp4-pack-quantized"}},
+            },
+            {"quant_method": "auto-round", "data_type": "mx_fp"},
+        ):
+            with self.subTest(quantization_config=quantization_config):
+                config = SimpleNamespace(quantization_config=quantization_config)
+                mapper = DeepseekV4ForCausalLM.get_hf_to_sglang_mapper(config)
+                self.assertEqual(mapper.apply_list(targets), expected)
+                draft_mapper = DeepseekV4ForCausalLMNextN.get_hf_to_sglang_mapper(
+                    config
+                )
+                self.assertEqual(
+                    draft_mapper.apply_list(["mtp.0.ffn.experts.0.w1", "mtp.0.e_proj"]),
+                    ["model.decoder.mlp.experts.0.gate_proj", "model.e_proj"],
+                )
+
+        config = SimpleNamespace(
+            quantization_config={
+                "quant_method": "compressed-tensors",
+                "format": "float-quantized",
+            }
+        )
+        self.assertIsNone(DeepseekV4ForCausalLM.get_hf_to_sglang_mapper(config))
+
+    def test_deepseek_v4_streaming_mxfp8_wo_a_dequantizes_per_row(self):
+        prefix = "layers.0.attn.wo_a"
+        weight = torch.ones(2, 64).to(torch.float8_e4m3fn)
+        scales = torch.tensor([[127, 128], [126, 129]], dtype=torch.uint8)
+        expected = torch.tensor([[1, 2], [0.5, 4]], dtype=torch.bfloat16)
+        expected = expected.repeat_interleave(32, dim=1)
+        checkpoint = [(f"{prefix}.weight", weight), (f"{prefix}.weight_scale", scales)]
+        for entries in (checkpoint, checkpoint[::-1]):
+            [(name, converted)] = list(
+                _dequant_fp8_wo_a_streaming(entries, mxfp_checkpoint=True)
+            )
+            self.assertEqual(name, f"{prefix}.weight")
+            torch.testing.assert_close(converted, expected)
+        for entry in checkpoint:
+            with self.assertRaisesRegex(ValueError, "Missing DeepSeek V4 wo_a"):
+                list(_dequant_fp8_wo_a_streaming([entry], mxfp_checkpoint=True))
+        with self.assertRaisesRegex(ValueError, "Expected row-major E8M0 MXFP8 scales"):
+            list(
+                _dequant_fp8_wo_a_streaming(
+                    [checkpoint[0], (checkpoint[1][0], scales[:1])],
+                    mxfp_checkpoint=True,
+                )
+            )
+
+    def test_deepseek_v4_streaming_leaves_legacy_wo_a_weight_scale_untouched(self):
+        scale = torch.ones(1, 1, dtype=torch.float32)
+        name = "layers.0.attn.wo_a.weight_scale"
+        [(output_name, output_scale)] = list(
+            _dequant_fp8_wo_a_streaming([(name, scale)])
+        )
+        self.assertEqual(output_name, name)
+        self.assertIs(output_scale, scale)
+
     def test_local_directory_wildcard_rejected(self):
         """A directory wildcard must fail loudly on local paths too, not match nothing."""
         loader = loader_mod.RunaiModelStreamerLoader(

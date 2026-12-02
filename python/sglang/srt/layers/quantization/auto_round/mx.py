@@ -19,23 +19,26 @@ def _ct_target(target: str) -> str:
     return f"re:{target}"
 
 
-def _from_compressed_tensors_config(cls, config: dict[str, Any]):
-    """Accept AutoRound-produced CT metadata behind the AutoRound CLI."""
-    provider = str(config.get("provider", "")).lower()
+def is_compressed_tensors_mxfp(config: dict[str, Any]) -> bool:
     quant_format = str(config.get("format", "")).lower()
-    is_mxfp_format = quant_format in _MX_FORMATS or (
+    return quant_format in _MX_FORMATS or (
         quant_format == "mixed-precision"
         and any(
             group.get("format") in _MX_FORMATS
-            for group in config["config_groups"].values()
+            for group in (config.get("config_groups") or {}).values()
         )
     )
+
+
+def _from_compressed_tensors_config(cls, config: dict[str, Any]):
+    """Accept AutoRound-produced CT metadata behind the AutoRound CLI."""
+    provider = str(config.get("provider", "")).lower()
     if provider and provider not in {"auto-round", "autoround", "auto_round"}:
         raise ValueError(
             "--quantization auto-round accepts compressed-tensors metadata "
             f"only from AutoRound, got provider={provider!r}"
         )
-    if not is_mxfp_format:
+    if not is_compressed_tensors_mxfp(config):
         raise ValueError(
             "--quantization auto-round accepts compressed-tensors metadata "
             "only for MXFP4/MXFP8 formats"

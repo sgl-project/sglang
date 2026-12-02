@@ -113,6 +113,7 @@ from sglang.srt.layers.moe.utils import (
     should_skip_post_experts_all_reduce,
     uses_per_rank_fused_shared_slots,
 )
+from sglang.srt.layers.quantization.auto_round.mx import is_compressed_tensors_mxfp
 from sglang.srt.layers.quantization.fp8 import Fp8Config, Fp8LinearMethod
 from sglang.srt.layers.quantization.fp8_utils import (
     Mxfp8DenseGemmBackend,
@@ -171,6 +172,7 @@ from sglang.srt.model_loader.utils import maybe_executor_submit, should_async_lo
 from sglang.srt.model_loader.weight_utils import (
     RUNAI_STREAMER_TENSOR_ATTR,
     default_weight_loader,
+    resolve_expert_param_name,
 )
 from sglang.srt.models import deepseek_v4_boundary as hc_boundary
 from sglang.srt.models import deepseek_v4_mhc as mhc
@@ -4843,6 +4845,16 @@ def _is_quark_checkpoint(config: DeepSeekV4Config) -> bool:
     return quantization_config.get("quant_method") == "quark"
 
 
+def _is_mxfp_checkpoint(config: DeepSeekV4Config) -> bool:
+    quant = getattr(config, "quantization_config", None) or {}
+    method = quant.get("quant_method")
+    if method in {"compressed-tensors", "auto-round", "auto_round"}:
+        return is_compressed_tensors_mxfp(quant) or (
+            method != "compressed-tensors" and quant.get("data_type") == "mx_fp"
+        )
+    return False
+
+
 def _v41_vision_a2a_supported() -> bool:
     backend = get_moe_a2a_backend()
     return backend.is_none() or (_is_cuda and backend.is_megamoe())
@@ -4855,9 +4867,11 @@ class DeepseekV4ForCausalLM(
 
     @classmethod
     def get_hf_to_sglang_mapper(cls, config) -> Optional[WeightsMapper]:
-        # The loader hands this mapper to every quant config; other formats were
-        # written against different names, so only Quark checkpoints get it.
-        return _QUARK_CKPT_TO_SGLANG_MAPPER if _is_quark_checkpoint(config) else None
+        if _is_quark_checkpoint(config):
+            return _QUARK_CKPT_TO_SGLANG_MAPPER
+        if _is_mxfp_checkpoint(config):
+            return _DeepSeekV4QuantTargetMapper()
+        return None
 
     def __init__(
         self,
@@ -5636,7 +5650,11 @@ class DeepseekV4ForCausalLM(
         # while the layer allocated an FP8 parameter (or vice versa) fails the
         # weight loader's dtype check.
         if not (self.wo_a_fp8 or self.use_npu_arch35_mxfp8_wo_a):
-            weights = _prepare_deepseek_v4_weights(weights, self.quant_config)
+            weights = _prepare_deepseek_v4_weights(
+                weights,
+                self.quant_config,
+                mxfp_checkpoint=_is_mxfp_checkpoint(self.config),
+            )
 
         stacked_params_mapping = DEEPSEEK_V4_STACKED_PARAMS_MAPPING
 
@@ -5807,8 +5825,10 @@ class DeepseekV4ForCausalLM(
                             param_name, weight_name, expert_id, shard_id = mapping
                             if weight_name not in name:
                                 continue
-                            resolved_name = name.replace(weight_name, param_name)
-                            if resolved_name not in params_dict:
+                            resolved_name = resolve_expert_param_name(
+                                name.replace(weight_name, param_name), params_dict
+                            )
+                            if resolved_name is None:
                                 skip_unmaterialized_expert_param = True
                                 continue
                             param = params_dict[resolved_name]
@@ -5897,8 +5917,10 @@ class DeepseekV4ForCausalLM(
                                 in params_dict
                                 and (
                                     name.endswith(".wq_a.weight")
+                                    or name.endswith(".wq_a.weight_scale")
                                     or name.endswith(".wq_a.weight_scale_inv")
                                     or name.endswith(".wkv.weight")
+                                    or name.endswith(".wkv.weight_scale")
                                     or name.endswith(".wkv.weight_scale_inv")
                                     or name.endswith(".wq_a.qweight")
                                     or name.endswith(".wkv.qweight")
@@ -6035,6 +6057,18 @@ class DeepseekV4ForCausalLM(
 EntryClass = [DeepseekV4ForCausalLM]
 
 
+class _DeepSeekV4QuantTargetMapper(WeightsMapper):
+    """Map literal quantization targets; regex targets use runtime module names."""
+
+    def _map_name(self, key: str) -> Optional[str]:
+        if key.startswith("re:"):
+            return key
+        mapped = DeepseekV4ForCausalLM.remap_weight_name_to_dpsk_hf_format(
+            f"{key}.weight"
+        ).removesuffix(".weight")
+        return super()._map_name(mapped)
+
+
 def _dequant_fp8(weight: torch.Tensor, scale: torch.Tensor) -> torch.Tensor:
     from einops import rearrange
 
@@ -6067,47 +6101,82 @@ def _clone_if_runai_streamed_tensor(tensor: torch.Tensor) -> torch.Tensor:
 
 def _dequant_fp8_wo_a_streaming(
     weights: Iterable[Tuple[str, torch.Tensor]],
+    *,
+    mxfp_checkpoint: bool = False,
 ) -> Iterable[Tuple[str, torch.Tensor]]:
-    pending: dict[str, dict[str, torch.Tensor]] = {}
+    pending_weights: dict[str, torch.Tensor] = {}
+    pending_scales: dict[str, tuple[str, torch.Tensor]] = {}
     saw_wo_a_scale = False
     emitted = False
 
     for name, tensor in weights:
-        if name.endswith(".wo_a.weight"):
-            prefix = name[: -len(".weight")]
-            bucket = pending.setdefault(prefix, {})
-            scale = bucket.pop("scale", None)
-            if scale is not None:
-                pending.pop(prefix, None)
-                emitted = True
-                yield name, _dequant_fp8(tensor, scale)
-            else:
-                bucket["weight"] = _clone_if_runai_streamed_tensor(tensor)
+        prefix, _, suffix = name.rpartition(".")
+        if not prefix.endswith(".wo_a"):
+            yield name, tensor
             continue
 
-        if name.endswith(".wo_a.scale"):
+        if suffix == "weight" and (
+            not mxfp_checkpoint or tensor.dtype == torch.float8_e4m3fn
+        ):
+            weight = tensor
+            scale_entry = pending_scales.pop(prefix, None)
+            if scale_entry is None:
+                pending_weights[prefix] = _clone_if_runai_streamed_tensor(tensor)
+                continue
+            scale_suffix, scale = scale_entry
+        elif suffix == "scale" or (mxfp_checkpoint and suffix == "weight_scale"):
             saw_wo_a_scale = True
-            prefix = name[: -len(".scale")]
-            bucket = pending.setdefault(prefix, {})
-            weight = bucket.pop("weight", None)
-            if weight is not None:
-                pending.pop(prefix, None)
-                emitted = True
-                yield prefix + ".weight", _dequant_fp8(weight, tensor)
-            else:
-                bucket["scale"] = _clone_if_runai_streamed_tensor(tensor)
+            scale_suffix, scale = suffix, tensor
+            weight = pending_weights.pop(prefix, None)
+            if weight is None:
+                pending_scales[prefix] = (
+                    suffix,
+                    _clone_if_runai_streamed_tensor(tensor),
+                )
+                continue
+        else:
+            yield name, tensor
             continue
 
-        yield name, tensor
+        if scale_suffix == "weight_scale":
+            converted = _dequant_mxfp8_wo_a(prefix, weight, scale)
+        else:
+            converted = _dequant_fp8(weight, scale)
+        emitted = True
+        yield f"{prefix}.weight", converted
 
+    if mxfp_checkpoint and (pending_weights or pending_scales):
+        missing = sorted(pending_weights.keys() | pending_scales.keys())
+        raise ValueError(f"Missing DeepSeek V4 wo_a weight or scale: {missing}")
     if emitted:
         logger.info("Finished streaming dequant fp8 wo_a")
-    for prefix, bucket in pending.items():
-        if "weight" in bucket:
-            assert not saw_wo_a_scale, f"{prefix}.scale is missing"
-            yield prefix + ".weight", bucket["weight"]
-        if "scale" in bucket:
-            yield prefix + ".scale", bucket["scale"]
+    for prefix, weight in pending_weights.items():
+        assert not saw_wo_a_scale, f"{prefix}.scale is missing"
+        yield f"{prefix}.weight", weight
+    for prefix, (_, scale) in pending_scales.items():
+        yield f"{prefix}.scale", scale
+
+
+def _dequant_mxfp8_wo_a(
+    prefix: str, weight: torch.Tensor, scale: torch.Tensor
+) -> torch.Tensor:
+    from sglang.srt.layers.quantization.compressed_tensors.schemes.compressed_tensors_w8a8_mxfp8 import (
+        MXFP8_GROUP_SIZE,
+        dequant_mxfp8_weight,
+    )
+
+    if (
+        scale.dtype not in (torch.uint8, torch.float8_e8m0fnu)
+        or weight.ndim != 2
+        or weight.shape[1] % MXFP8_GROUP_SIZE
+        or scale.shape != (weight.shape[0], weight.shape[1] // MXFP8_GROUP_SIZE)
+    ):
+        raise ValueError(
+            f"Expected row-major E8M0 MXFP8 scales for {prefix}; "
+            f"got {scale.dtype} scales of shape {tuple(scale.shape)} "
+            f"for weight shape {tuple(weight.shape)}"
+        )
+    return dequant_mxfp8_weight(weight, scale)
 
 
 def _dequant_fp8_wo_a(
@@ -6132,6 +6201,8 @@ def _dequant_fp8_wo_a(
 def _prepare_deepseek_v4_weights(
     weights: Iterable[Tuple[str, torch.Tensor]],
     quant_config: Optional[QuantizationConfig],
+    *,
+    mxfp_checkpoint: bool = False,
 ) -> Iterable[Tuple[str, torch.Tensor]]:
     """Keep Expert Pack GGUF weights on the streaming load path."""
 
@@ -6140,7 +6211,7 @@ def _prepare_deepseek_v4_weights(
         return weights
     if quant_config is not None and quant_config.get_name() == "quark":
         weights = _rename_quark_fp8_block_scales(weights)
-    return _dequant_fp8_wo_a_streaming(weights)
+    return _dequant_fp8_wo_a_streaming(weights, mxfp_checkpoint=mxfp_checkpoint)
 
 
 def _rename_quark_fp8_block_scales(

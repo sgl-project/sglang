@@ -87,7 +87,7 @@ class FusedMoE(torch.nn.Module):
     is aliased onto `FusedMoE`; the name is what makes the MoE lookup resolve."""
 
 
-def _get_scheme(kind, config_dict, capability):
+def _get_scheme(kind, config_dict, capability, runner_config=None):
     """`capability` drives _check_scheme_supported; the native w4a4 schemes read
     get_platform().is_blackwell instead, so both are set."""
     quant_config = (
@@ -103,10 +103,31 @@ def _get_scheme(kind, config_dict, capability):
             return quant_config.get_linear_scheme(
                 torch.nn.Linear(16, 16), layer_name=LINEAR_LAYER
             )
-        return quant_config.get_moe_scheme(FusedMoE(), layer_name=MOE_LAYER)
+        layer = FusedMoE()
+        layer.moe_runner_config = runner_config
+        return quant_config.get_moe_scheme(layer, layer_name=MOE_LAYER)
 
 
 class TestFp4SchemeSelection(CustomTestCase):
+    def test_xpu_mxfp4_clamped_experts_keep_w4a16(self):
+        kernel = SimpleNamespace(is_xe3_arch=lambda: True)
+        with (
+            mock.patch.object(compressed_tensors, "_is_xpu", True),
+            mock.patch.dict(sys.modules, {"sgl_kernel": kernel}),
+        ):
+            for limit, expected in (
+                (None, XPUCompressedTensorsW4A4Mxfp4MoE),
+                (10.0, CompressedTensorsW4A16Mxfp4MoE),
+            ):
+                with self.subTest(swiglu_limit=limit):
+                    scheme = _get_scheme(
+                        "moe",
+                        _make_config("mxfp4"),
+                        (3, 5),
+                        MoeRunnerConfig(swiglu_limit=limit),
+                    )
+                    self.assertIs(type(scheme), expected)
+
     def test_xpu_mxfp4_dispatch_preserves_activation_metadata(self):
         kernel = SimpleNamespace(is_xe3_arch=lambda: True)
         with (
@@ -394,7 +415,7 @@ class TestWeightOnlyFp4WeightCreation(CustomTestCase):
 class TestXpuMxfp4WeightOnlyMoe(CustomTestCase):
     def test_packed_weights_match_xpu_kernel_dtype(self):
         scheme = CompressedTensorsW4A16Mxfp4MoE()
-        scheme.moe_runner_config = MoeRunnerConfig()
+        scheme.moe_runner_config = MoeRunnerConfig(swiglu_limit=10.0)
         layer = SimpleNamespace(
             w13_weight_packed=torch.tensor([[[0x81, 0xFE]]], dtype=torch.uint8),
             w2_weight_packed=torch.tensor([[[0x90, 0xFF]]], dtype=torch.uint8),
@@ -425,6 +446,7 @@ class TestXpuMxfp4WeightOnlyMoe(CustomTestCase):
                     self.assertEqual(expected.dtype, torch.uint8)
                 self.assertIs(kwargs["w1_scale"], layer.w13_weight_scale)
                 self.assertIs(kwargs["w2_scale"], layer.w2_weight_scale)
+                self.assertEqual(kwargs["swiglu_limit"], 10.0)
 
 
 class TestWeightOnlyFp4BackendSelection(CustomTestCase):
