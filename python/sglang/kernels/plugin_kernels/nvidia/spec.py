@@ -16,9 +16,6 @@ from sglang.kernels.plugin_kernels.megakernel.spec import (
     BuiltMegakernel as BuiltMegakernel,
 )
 from sglang.kernels.plugin_kernels.megakernel.spec import Feature as Feature
-from sglang.kernels.plugin_kernels.megakernel.spec import (
-    GrammarMaskView as GrammarMaskView,
-)
 from sglang.kernels.plugin_kernels.megakernel.spec import HooksFactory as HooksFactory
 from sglang.kernels.plugin_kernels.megakernel.spec import LocalKeysFn as LocalKeysFn
 from sglang.kernels.plugin_kernels.megakernel.spec import (
@@ -26,13 +23,6 @@ from sglang.kernels.plugin_kernels.megakernel.spec import (
 )
 from sglang.kernels.plugin_kernels.megakernel.spec import Numerics as Numerics
 from sglang.kernels.plugin_kernels.megakernel.spec import NumericsKind as NumericsKind
-from sglang.kernels.plugin_kernels.megakernel.spec import PostVerifyIO as PostVerifyIO
-from sglang.kernels.plugin_kernels.megakernel.spec import (
-    PostVerifyOutput as PostVerifyOutput,
-)
-from sglang.kernels.plugin_kernels.megakernel.spec import (
-    PostVerifyStrategy as PostVerifyStrategy,
-)
 from sglang.kernels.plugin_kernels.megakernel.spec import (
     RecurrentCommitIO as RecurrentCommitIO,
 )
@@ -60,26 +50,7 @@ from sglang.kernels.plugin_kernels.megakernel.spec import (
     SupportsStateSlotReset as SupportsStateSlotReset,
 )
 from sglang.kernels.plugin_kernels.megakernel.spec import (
-    VerifyLogitBiasView as VerifyLogitBiasView,
-)
-from sglang.kernels.plugin_kernels.megakernel.spec import (
-    VerifyLogitsView as VerifyLogitsView,
-)
-from sglang.kernels.plugin_kernels.megakernel.spec import (
-    VerifyPenaltiesView as VerifyPenaltiesView,
-)
-from sglang.kernels.plugin_kernels.megakernel.spec import VerifyRunner as VerifyRunner
-from sglang.kernels.plugin_kernels.megakernel.spec import (
-    VerifySamplingView as VerifySamplingView,
-)
-from sglang.kernels.plugin_kernels.megakernel.spec import (
-    VerifyTreeView as VerifyTreeView,
-)
-from sglang.kernels.plugin_kernels.megakernel.spec import (
     VocabShardView as VocabShardView,
-)
-from sglang.kernels.plugin_kernels.megakernel.spec import (
-    WatermarkStateView as WatermarkStateView,
 )
 from sglang.kernels.plugin_kernels.megakernel.spec import find_spec as find_spec
 from sglang.kernels.plugin_kernels.megakernel.spec import register as register
