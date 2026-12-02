@@ -37,6 +37,31 @@ pub(crate) fn resolve_chat_template_file(path: &str, revision: Option<&str>) -> 
     discover_chat_template_in_dir(&directory).map(|path| path.to_string_lossy().into_owned())
 }
 
+#[cfg(feature = "render")]
+pub(crate) fn checkpoint_chat_templates(
+    path: &str,
+    revision: Option<&str>,
+) -> Vec<(String, PathBuf)> {
+    let Some(directory) = model_directory(path, revision) else {
+        return Vec::new();
+    };
+    let default = directory.join("chat_template.jinja");
+    let mut templates = Vec::new();
+    if default.is_file() {
+        templates.push(("default".into(), default));
+    }
+    for path in sorted_directory_files(&directory.join("additional_chat_templates")) {
+        if path
+            .extension()
+            .is_some_and(|extension| extension == "jinja")
+            && let Some(name) = path.file_stem().and_then(|name| name.to_str())
+        {
+            templates.push((name.to_owned(), path));
+        }
+    }
+    templates
+}
+
 fn model_directory(path: &str, revision: Option<&str>) -> Option<PathBuf> {
     let input = Path::new(path);
     if input.is_dir() {
@@ -107,15 +132,18 @@ fn discover_chat_template_in_dir(directory: &Path) -> Option<PathBuf> {
     })
 }
 
-fn sorted_directory_files(directory: &Path) -> impl Iterator<Item = PathBuf> {
-    let mut files = std::fs::read_dir(directory)
+fn directory_files(directory: &Path) -> impl Iterator<Item = PathBuf> {
+    std::fs::read_dir(directory)
         .ok()
         .into_iter()
         .flatten()
         .flatten()
         .map(|entry| entry.path())
         .filter(|path| path.is_file())
-        .collect::<Vec<_>>();
+}
+
+fn sorted_directory_files(directory: &Path) -> impl Iterator<Item = PathBuf> {
+    let mut files = directory_files(directory).collect::<Vec<_>>();
     files.sort();
     files.into_iter()
 }
@@ -178,6 +206,23 @@ mod tests {
         ));
         std::fs::create_dir_all(&path).unwrap();
         path
+    }
+
+    #[cfg(feature = "render")]
+    #[test]
+    fn discovers_an_additional_template_without_a_root_template() {
+        let directory = temp_model_dir("additional-templates");
+        let named = directory.join("additional_chat_templates");
+        std::fs::create_dir(&named).unwrap();
+        let template = named.join("tool_use.jinja");
+        std::fs::write(&template, "{{ messages }}").unwrap();
+        std::fs::write(named.join("ignored.txt"), "").unwrap();
+
+        assert_eq!(
+            checkpoint_chat_templates(directory.to_str().unwrap(), None),
+            vec![("tool_use".into(), template)]
+        );
+        std::fs::remove_dir_all(directory).unwrap();
     }
 
     #[test]

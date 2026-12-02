@@ -296,10 +296,19 @@ fn processor_fixture_parity() {
         let fixture: serde_json::Value =
             serde_json::from_str(&std::fs::read_to_string(entry.path()).unwrap()).unwrap();
         let model = fixture["model"].as_str().unwrap();
+        let Some(revision) = fixture["revision"].as_str() else {
+            continue;
+        };
+        // Generic HF Jinja checkpoints (e.g. Qwen3.5-9B) are covered by
+        // `sglang-processor`'s own `parity` suite; router migration to the
+        // shared Jinja encoder is deferred to PR 1b.
+        if model == "Qwen/Qwen3.5-9B" {
+            continue;
+        }
         let snapshot = hub_cache().map(|hub| {
             hub.join(format!("models--{}", model.replace('/', "--")))
                 .join("snapshots")
-                .join(fixture["revision"].as_str().unwrap())
+                .join(revision)
         });
         let Some(tokenizer_path) = ["tokenizer.json", "tiktoken.model"]
             .iter()
@@ -312,8 +321,9 @@ fn processor_fixture_parity() {
         // One registry per server `--default-chat-template-kwargs`.
         let mut registries: HashMap<String, TokenizerRegistry> = HashMap::new();
         for case in fixture["cases"].as_array().unwrap() {
-            // A server-side template override is the processor's to check.
-            if case.get("chat_template").is_some() {
+            // A server-side template override or /v1/tokenize-only case is the
+            // processor's to check.
+            if case.get("chat_template").is_some() || case.get("tokenize").is_some() {
                 continue;
             }
             let defaults = case["default_chat_template_kwargs"].clone();
@@ -326,6 +336,10 @@ fn processor_fixture_parity() {
             });
             let name = format!("{model} {}", case["name"]);
             let ids = reg.encode_chat(model, &case["request"]);
+            if case.get("render_fallback").is_some() || case.get("encode_only").is_some() {
+                assert!(ids.is_none(), "{name}: router must decline to worker");
+                continue;
+            }
             if !case["error"].is_null() {
                 if refuses_images_as_text_only(case) && !reg.media_token_ids().is_empty() {
                     check_image_chat(reg, model, &name, &case["request"], ids);

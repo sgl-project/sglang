@@ -1,6 +1,6 @@
 //! Native port of Python's `conversation.py` legacy chat templates.
 
-use std::path::Path;
+use std::{collections::HashMap, path::Path};
 
 use dynamo_protocols::types::{
     ChatCompletionRequestAssistantMessageContent, ChatCompletionRequestAssistantMessageContentPart,
@@ -11,6 +11,7 @@ use dynamo_protocols::types::{
 use dynamo_renderer::OAIChatLikeRequest;
 use serde_json::Value;
 
+use super::thinking::{ThinkingPolicy, fixed_checkpoint_policy, legacy_template_toggle};
 use super::{OneOrMany, TemplateError};
 
 mod builtins;
@@ -91,10 +92,255 @@ impl Default for LegacySpec {
 #[derive(Clone)]
 pub struct LegacyFormatter {
     pub(super) spec: LegacySpec,
+    reasoning: PrefixPolicy,
+    pub(super) model_hooks: super::models::ModelReasoningHooks,
+}
+
+/// The serving layer can append a reasoning opener after the conversation is
+/// rendered. Checkpoint detection overrides detector defaults in Python.
+#[derive(Clone, Copy, Default)]
+enum PrefixPolicy {
+    #[default]
+    Never,
+    Always,
+    Toggle {
+        key: &'static str,
+        default_enabled: bool,
+    },
+    Effort,
+    EffortToggle {
+        default_enabled: bool,
+        disable_values: &'static [&'static str],
+    },
+    MiniMax,
+}
+
+impl PrefixPolicy {
+    fn for_parser(parser: &str, checkpoint: Option<&str>) -> Self {
+        // `reasoning_parser.py`: these detectors think internally and never
+        // require the opener from `_apply_conversation_template`.
+        match parser {
+            "deepseek-v3" | "deepseek-v4" | "deepseek-v41" | "dots" | "ernie55" | "flint"
+            | "gigachat4" | "glm45" | "interns1" | "iquest_q1" | "ling3" | "mimo" | "minimax"
+            | "nanbeige" | "poolside_v1" | "qwen3" | "qwen3-thinking" | "xing4_0" => {
+                return Self::Never;
+            }
+            "minimax-m3" => return Self::MiniMax,
+            _ => {}
+        }
+        if let Some((default_enabled, disable_values)) =
+            super::models::ModelEffort::legacy_effort_toggle(parser, checkpoint)
+        {
+            return Self::EffortToggle {
+                default_enabled,
+                disable_values,
+            };
+        }
+        if let Some(source) = checkpoint {
+            match fixed_checkpoint_policy(source) {
+                Some(ThinkingPolicy::Always) => return Self::Always,
+                Some(ThinkingPolicy::ReasoningEffort) => return Self::Effort,
+                _ => {}
+            }
+            if super::models::ModelEffort::detect(source).suppresses_legacy_toggle() {
+                return Self::Never;
+            }
+            match legacy_template_toggle(source) {
+                ThinkingPolicy::TemplateToggle {
+                    key,
+                    default_enabled,
+                } => {
+                    return Self::Toggle {
+                        key,
+                        default_enabled,
+                    };
+                }
+                ThinkingPolicy::Always => return Self::Always,
+                _ => {}
+            }
+        }
+        // `_get_reasoning_from_request` falls back to the detector's own
+        // reasoning_default.
+        match parser {
+            "kimi_k2" | "kimi_k3" => Self::Toggle {
+                key: "thinking",
+                default_enabled: true,
+            },
+            "nemotron_3" | "granite_thinking_parser" => Self::Toggle {
+                key: "enable_thinking",
+                default_enabled: true,
+            },
+            "gemma4" => Self::Toggle {
+                key: "enable_thinking",
+                default_enabled: false,
+            },
+            "mistral" => Self::Effort,
+            _ => Self::Always,
+        }
+    }
 }
 
 impl LegacyFormatter {
+    pub(super) fn new(spec: LegacySpec) -> Self {
+        Self {
+            spec,
+            reasoning: PrefixPolicy::Never,
+            model_hooks: Default::default(),
+        }
+    }
+
+    pub(super) fn configure_reasoning(&mut self, parser: &str, checkpoint: Option<&str>) {
+        self.reasoning = PrefixPolicy::for_parser(parser, checkpoint);
+        let effort = checkpoint
+            .map(super::models::ModelEffort::detect)
+            .unwrap_or_default();
+        self.model_hooks
+            .configure_template_parser(Some(parser), effort);
+    }
+
+    pub(super) fn effective_hooks(&self) -> super::models::ModelReasoningHooks {
+        self.model_hooks
+    }
+
+    pub(super) fn may_append_reasoning_prefix(
+        &self,
+        kwargs: &HashMap<String, Value>,
+        effort: Option<&Value>,
+    ) -> bool {
+        match self.reasoning {
+            PrefixPolicy::Never => false,
+            PrefixPolicy::Always => true,
+            PrefixPolicy::Toggle {
+                key,
+                default_enabled: true,
+            } => kwargs.get(key) != Some(&Value::Bool(false)),
+            PrefixPolicy::Toggle {
+                key,
+                default_enabled: false,
+            } => kwargs.get(key) == Some(&Value::Bool(true)),
+            PrefixPolicy::Effort => effort.is_some_and(|value| value != "none"),
+            PrefixPolicy::EffortToggle {
+                default_enabled,
+                disable_values,
+            } => effort.map_or(default_enabled, |value| {
+                !value
+                    .as_str()
+                    .is_some_and(|text| disable_values.contains(&text))
+            }),
+            PrefixPolicy::MiniMax => kwargs
+                .get("thinking_mode")
+                .is_some_and(|value| value == "enabled"),
+        }
+    }
+
     pub(super) fn render(&self, request: &dyn OAIChatLikeRequest) -> Result<String, TemplateError> {
+        self.render_with_continuation(request, false)
+    }
+
+    /// Render a raw JSON chat body through the legacy conversation template,
+    /// handling case-insensitive roles and Pydantic-validated messages without
+    /// requiring Dynamo's strict typed `CreateChatCompletionRequest`.
+    pub(super) fn render_raw_with_continuation(
+        &self,
+        body: &Value,
+        continuing: bool,
+        add_generation_prompt: bool,
+    ) -> Result<String, TemplateError> {
+        let mut system_message = self.spec.system_message.clone();
+        let mut messages: Vec<(String, String)> = Vec::new();
+        let raw_messages = body["messages"]
+            .as_array()
+            .ok_or_else(|| TemplateError::Renderer {
+                message: "messages must be an array".into(),
+            })?;
+        let mut last_is_assistant = false;
+        for message in raw_messages {
+            let role = message["role"]
+                .as_str()
+                .unwrap_or_default()
+                .to_ascii_lowercase();
+            last_is_assistant = role == "assistant";
+            match role.as_str() {
+                "system" => {
+                    // `conversation.py::generate_chat_conv`: `content: None` leaves
+                    // `conv.system_message` unchanged rather than raising.
+                    if !message["content"].is_null() {
+                        system_message = extract_raw_single_text(&message["content"], "system")?;
+                    }
+                }
+                "user" => {
+                    let content = match &message["content"] {
+                        Value::String(text) => text.clone(),
+                        Value::Array(parts) => {
+                            let mut text = String::new();
+                            for part in parts {
+                                match part["type"].as_str() {
+                                    Some("text") => {
+                                        text.push_str(part["text"].as_str().unwrap_or_default());
+                                    }
+                                    _ => {
+                                        return Err(TemplateError::MediaContent { role: "user" });
+                                    }
+                                }
+                            }
+                            text
+                        }
+                        _ => return Err(TemplateError::NonTextContent { role: "user" }),
+                    };
+                    messages.push((self.spec.roles.0.clone(), content));
+                }
+                "assistant" => {
+                    let content = if message.get("content").is_none_or(Value::is_null) {
+                        String::new()
+                    } else {
+                        extract_raw_single_text(&message["content"], "assistant")?
+                    };
+                    messages.push((self.spec.roles.1.clone(), content));
+                }
+                "developer" => return Err(TemplateError::UnsupportedRole { role: "developer" }),
+                "tool" => return Err(TemplateError::UnsupportedRole { role: "tool" }),
+                "function" => return Err(TemplateError::UnsupportedRole { role: "function" }),
+                _ => {
+                    return Err(TemplateError::Renderer {
+                        message: format!("unsupported legacy role: {role}"),
+                    });
+                }
+            }
+        }
+        let continuing = continuing && last_is_assistant;
+        if !continuing && add_generation_prompt {
+            messages.push((self.spec.roles.1.clone(), String::new()));
+        }
+        let mut prompt = self.render_prompt(&system_message, &messages)?;
+        if continuing {
+            self.strip_continuation_suffix(&mut prompt);
+        }
+        Ok(prompt)
+    }
+
+    fn strip_continuation_suffix(&self, prompt: &mut String) {
+        // _apply_conversation_template strips stops, then separators.
+        let stops = match &self.spec.stop_str {
+            Some(OneOrMany::One(stop)) => std::slice::from_ref(stop),
+            Some(OneOrMany::Many(stops)) => stops.as_slice(),
+            None => &[],
+        };
+        for suffix in stops.iter().map(String::as_str).chain(
+            [Some(self.spec.sep.as_str()), self.spec.sep2.as_deref()]
+                .into_iter()
+                .flatten(),
+        ) {
+            if let Some(rest) = prompt.strip_suffix(suffix) {
+                prompt.truncate(rest.len());
+            }
+        }
+    }
+
+    pub(super) fn render_with_continuation(
+        &self,
+        request: &dyn OAIChatLikeRequest,
+        continuing: bool,
+    ) -> Result<String, TemplateError> {
         let mut system_message = self.spec.system_message.clone();
         let mut messages: Vec<(String, String)> = Vec::new();
         let typed_messages = request
@@ -152,10 +398,19 @@ impl LegacyFormatter {
                 }
             }
         }
-        if request.should_add_generation_prompt() {
+        let continuing = continuing
+            && matches!(
+                typed_messages.last(),
+                Some(ChatCompletionRequestMessage::Assistant(_))
+            );
+        if !continuing && request.should_add_generation_prompt() {
             messages.push((self.spec.roles.1.clone(), String::new()));
         }
-        self.render_prompt(&system_message, &messages)
+        let mut prompt = self.render_prompt(&system_message, &messages)?;
+        if continuing {
+            self.strip_continuation_suffix(&mut prompt);
+        }
+        Ok(prompt)
     }
 
     fn render_prompt(
@@ -602,6 +857,23 @@ fn sep2<'a>(spec: &'a LegacySpec, style: &str) -> Result<&'a str, TemplateError>
         })
 }
 
+/// Raw JSON text extraction for system / assistant legacy messages.
+fn extract_raw_single_text(content: &Value, role: &'static str) -> Result<String, TemplateError> {
+    match content {
+        Value::String(text) => Ok(text.clone()),
+        Value::Array(parts) => {
+            let mut texts = parts
+                .iter()
+                .filter_map(|part| (part["type"] == "text").then(|| part["text"].as_str())?);
+            match (texts.next(), texts.next()) {
+                (Some(text), None) if parts.len() == 1 => Ok(text.to_owned()),
+                _ => Err(TemplateError::NonTextContent { role }),
+            }
+        }
+        _ => Err(TemplateError::NonTextContent { role }),
+    }
+}
+
 /// Python `generate_chat_conv` system extraction: a plain string, or an array
 /// with exactly one `text` part.
 fn extract_system_text(
@@ -862,9 +1134,7 @@ mod tests {
             ]
         }))
         .unwrap();
-        LegacyFormatter { spec: spec(style) }
-            .render(&request)
-            .unwrap()
+        LegacyFormatter::new(spec(style)).render(&request).unwrap()
     }
 
     /// Every separator style renders exactly like Python's `Conversation.get_prompt()`.
@@ -986,7 +1256,7 @@ mod tests {
         .unwrap();
         let mut spec = spec("LLAMA2");
         spec.system_message = String::new();
-        let rendered = LegacyFormatter { spec }.render(&request).unwrap();
+        let rendered = LegacyFormatter::new(spec).render(&request).unwrap();
         assert_eq!(rendered, "[INST] Hello ASSISTANT World|sep2|USER");
     }
 
@@ -1003,7 +1273,7 @@ mod tests {
             ]
         }))
         .unwrap();
-        let rendered = LegacyFormatter { spec }.render(&request).unwrap();
+        let rendered = LegacyFormatter::new(spec).render(&request).unwrap();
         assert_eq!(rendered, "USER: Hello|sep|ASSISTANT: World|sep|ASSISTANT:");
     }
 
@@ -1021,7 +1291,7 @@ mod tests {
             }]
         }))
         .unwrap();
-        let rendered = LegacyFormatter { spec }.render(&request).unwrap();
+        let rendered = LegacyFormatter::new(spec).render(&request).unwrap();
         assert_eq!(
             rendered,
             "sys|sep|USER\nx Audio 1: <|audio_bos|><|AUDIO|><|audio_eos|>\n y Audio 2: <|audio_bos|><|AUDIO|><|audio_eos|>\n|sep|ASSISTANT\n"
@@ -1041,7 +1311,7 @@ mod tests {
             }]
         }))
         .unwrap();
-        let rendered = LegacyFormatter { spec }.render(&request).unwrap();
+        let rendered = LegacyFormatter::new(spec).render(&request).unwrap();
         assert_eq!(
             rendered,
             "sysUSER: <|IMAGE_START|><|IMAGE_PLACEHOLDER|><|IMAGE_END|>What is this?\nASSISTANT: "
@@ -1060,7 +1330,7 @@ mod tests {
         // on a list / None) — error deliberately.
         let mut spec = spec("QWEN2_VL_EMBED");
         spec.stop_str = Some(OneOrMany::Many(vec!["a".into(), "b".into()]));
-        let error = LegacyFormatter { spec }.render(&request).unwrap_err();
+        let error = LegacyFormatter::new(spec).render(&request).unwrap_err();
         assert!(error.to_string().contains("stop_str"));
         // The built-in gme-qwen2-vl registers a single-string stop.
         let spec = builtin_template("gme-qwen2-vl").unwrap();
@@ -1105,9 +1375,7 @@ mod tests {
     /// roles are rejected.
     #[test]
     fn content_extraction_matches_python() {
-        let formatter = LegacyFormatter {
-            spec: spec("CHATML"),
-        };
+        let formatter = LegacyFormatter::new(spec("CHATML"));
         // User array content concatenates text parts.
         let request = serde_json::from_value::<CreateChatCompletionRequest>(serde_json::json!({
             "model": "test",
@@ -1182,11 +1450,9 @@ mod tests {
             ],
             ..Default::default()
         };
-        let rendered = LegacyFormatter {
-            spec: spec("ADD_COLON_SINGLE"),
-        }
-        .render(&request)
-        .unwrap();
+        let rendered = LegacyFormatter::new(spec("ADD_COLON_SINGLE"))
+            .render(&request)
+            .unwrap();
         assert_eq!(rendered, "sys|sep|USER: Hello|sep|ASSISTANT:");
     }
 

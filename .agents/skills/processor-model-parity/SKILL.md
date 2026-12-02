@@ -40,12 +40,12 @@ to `rust/sglang-processor/` unless they start with `python/`.
 | Piece | File | Needed when |
 |---|---|---|
 | Identity -> formatter | `src/render/selection.rs` (`select_chat_formatter`) | always; mirror the order of `chat_encoding.resolve_chat_encoding_spec` |
-| Formatter variant | `src/render/mod.rs` (`ChatFormatter`, its `render_request` arm, plus the `render_prompt`, `stop_strs` and `resolve_thinking` arms) | always |
+| Formatter variant | `src/render/mod.rs` (`ChatFormatter`, its `render_chat_request`, `prepare_chat_with`, `validate_chat_format_mode`, `render_prompt`, `stop_strs`, `resolve_thinking`, `allows_compat_fallback`, and `supports_openai_lowering` arms) | always |
 | SGLang-specific steps | `src/render/models/<model>.rs`, re-exported in `models/mod.rs` | only where Dynamo diverges from Python |
-| Parity cases | `tests/fixtures/parity/<model-id>.json` | always |
+| Parity cases | `tests/fixtures/parity/<model-id>.json` (and `tests/fixtures/selection_parity.json` for parser/layout selection) | always |
 | README row | the `render` table in `README.md` | always |
 
-No new test code: `tests/parity.rs` checks every fixture in the directory.
+No new test code: `tests/parity.rs` checks every fixture in `tests/fixtures/parity/`, and `tests/selection_parity.rs` checks `tests/fixtures/selection_parity.json`.
 
 `render_request(Value, ..)` takes the SGLang request **body**, not Dynamo's
 `OAIChatLikeRequest`, because Python reads fields the trait lacks (`task`,
@@ -78,10 +78,12 @@ renders the model:
      replaces the request effort; server `--default-chat-template-kwargs` merge in.
    - `chat_encoding.resolve_chat_encoding_spec`: which branch renders the model
      (a spec such as `dsv4`, `dsv32`, `kimi_k3`, `inkling`, or `None` for Jinja).
-     It also reads the server's `--tool-call-parser` and whether the tokenizer has
-     a chat template. If the deployment depends on the parser, set
-     `tool_call_parser` in the fixture, and add it to `ChatFormatterOptions` in the
-     same PR. Note any per-checkpoint state the server resolves once.
+     It also reads the server's `--tool-call-parser` (and `--reasoning-parser`
+     where relevant) and whether the tokenizer has a chat template. If the
+     deployment depends on the parser, set `tool_call_parser` (or
+     `reasoning_parser`) in the fixture and mirror Python's precedence in
+     `select_chat_formatter` (`ChatFormatterOptions` already carries both
+     fields). Note any per-checkpoint state the server resolves once.
    - That spec's branch in `serving_chat._apply_jinja_template` / `_encode_messages`:
      message dumping, content flattening, `_handle_last_assistant_message`, system
      insertion, tools, model-specific fields, the encoder or `apply_chat_template`
@@ -151,20 +153,33 @@ renders the model:
   special tokens (`_render_and_encode_chat_template` passes
   `add_special_tokens=False` to a tokenizer that adds them), and the continuation
   prefix alone with them, less a leading BOS
-  (`_append_assistant_prefix_to_prompt_ids`). `tests/parity.rs` does both, using the
-  fixture's `bos_token_id`; `render_prompt` returns the prefix as its own segment so
-  hosts keep that boundary. A template that prints `{{ bos_token }}` itself (StepFun)
-  over a tokenizer that adds BOS (`add_bos_token`) shows the difference.
+  (`_append_assistant_prefix_to_prompt_ids`). `tests/parity.rs` loads the
+  tokenizer with `DynamoTokenizer::load` and encodes via `PreparedChat::encode`
+  and `ChatFormatter::encode_chat_request`, which preserve segment and
+  continuation boundaries (`TextTokenizer::encode_chat` strips one leading BOS
+  from the continuation suffix). Legacy conversation templates encode the whole
+  prompt with normal special tokens. A template that prints `{{ bos_token }}`
+  itself (StepFun) over a tokenizer that adds BOS (`add_bos_token`) shows the
+  difference.
   (`continuation_bos`, `continuation_after_text`, StepFun's `continuation_starts_with_bos`)
 - **Errors**: reject what Python rejects. A case Python raises on is recorded with
-  `error`, and `tests/parity.rs` then requires `render_request` to fail. That
-  includes pydantic rejections and Python crashes (a 500 is still a rejection).
-  (`invalid_tool_arguments`, `continuation_only`) If Dynamo rejects a shape Python accepts, say in the
-  PR that hosts fall back to the engine for it.
-- **Known gaps**: when a mismatch is inside Dynamo and out of the processor's
-  reach, fix it upstream and mark the case `known_gap` with the reason. The test
-  reports the case without failing, and fails once it matches so the marker gets
-  removed. Check a newer Dynamo release first. (`tool_float_values`: Dynamo's `deepseek::common::to_json`)
+  `error`, and `tests/parity.rs` then requires `prepare_chat` (or the tokenize
+  entry point) to fail with `TemplateError::Renderer` (or `NeedsRenderFallback`
+  when a text-only fixture rejects media parts). That includes pydantic rejections
+  and Python crashes (a 500 is still a rejection).
+  (`invalid_tool_arguments`, `continuation_only`) For shapes Python accepts that
+  the processor intentionally declines so hosts fall back to their existing path
+  (such as `input_ids`, beam prefixes, or unverified tool-schema regexes), mark
+  the case `render_fallback` with the expected decline substring.
+- **Known gaps**: when a mismatch is inside locked Dynamo crates and out of the
+  processor's reach, fix it upstream and guard it fail-closed in the processor by
+  returning `TemplateError::NeedsRenderFallback`, marking the case `known_gap`
+  with the reason. `tests/parity.rs` requires every `known_gap` case to return
+  `NeedsRenderFallback` (failing if it unexpectedly succeeds or errors
+  differently) so hosts never emit mismatched prompts. Check a newer Dynamo
+  release first. (Qwen3.8 / MiniMax-M3 `tool_float_values`: `serde_json` /
+  Dynamo `tojson` float formatting; `shared-jinja` `message-display`: bare
+  container display in MiniJinja)
 
 ## Generating fixtures
 
@@ -200,27 +215,41 @@ When a new spec needs more, extend `serving_chat()` in the script (one place):
 - **More server state:** set the extra attribute that `__init__` resolves, for
   example the chat encoding adapter (`_encoding_adapter`).
 
-A spec that tokenizes inside `apply_chat_template(tokenize=True)` (Kimi K3) is
-recorded by the template's text output. Its `render_request` returns the
-segments the checkpoint encodes, and `tests/parity.rs` encodes them one by one.
+A spec that tokenizes inside `apply_chat_template(tokenize=True)` (Kimi K3)
+records `prompt` from the rendered template text whenever it matches
+`tok.decode(ids, skip_special_tokens=False)`, and records `prompt_source: "decoded_ids"`
+only when token-level processing changes the decoded view (such as truncation or
+`continuation_bos`). Its `prepare_chat` returns a `PreparedChat` with
+`PromptChunking::KimiK3` and optional `truncate_prompt_to`, and
+`PreparedChat::encode` applies chunked encoding and truncation before appending
+the assistant continuation.
+
+Checkpoint template discovery layouts and `tool_call_parser` overrides live in
+`tests/fixtures/selection_parity.json`, generated by
+`tests/scripts/generate_selection_parity.py` and verified by
+`tests/selection_parity.rs`.
 
 Pin `revision` to a commit hash and regenerate only on purpose.
 
 ## Verify
 
 ```sh
+rust/sglang-processor/tests/scripts/cache_chat_tokenizers.sh
+rust/sglang-processor/tests/scripts/cache_deepseek_files.sh
+
 cd rust
-cargo test -p sglang-processor --locked                                       # text, offline
-HF_HUB_CACHE=<hub cache> cargo test -p sglang-processor --test parity --locked  # + token ids
-cargo clippy -p sglang-processor --all-targets --locked -- -D warnings
-cargo check -p sglang-processor --no-default-features --features render,tokenizer --locked
+cargo test -p sglang-processor --locked                                       # text + offline fixtures
+SGLANG_TEST_REQUIRE_TOKENIZERS=1 cargo test -p sglang-processor --all-features --locked
+cargo clippy -p sglang-processor --all-targets --all-features --locked -- -D warnings
+cargo test -p sglang-processor --no-default-features --features render,tokenizer --locked
 ```
 
-The token check loads the pinned commit's snapshot from the cache. When the
-snapshot is missing, the test prints `token ids not checked` (visible with
-`-- --nocapture`), so confirm that line is absent before claiming token parity.
-A formatter that encodes its own prompts (DeepSeek-V4 and V4.1, through
-`encode_request`) is checked with the checkpoint's own tokenizer.
+The token check loads the pinned commit's snapshot from the cache (set
+`HF_HUB_CACHE` if using a custom hub cache). With
+`SGLANG_TEST_REQUIRE_TOKENIZERS=1`, missing pinned chat/DeepSeek tokenizers fail
+the test instead of printing `token ids not checked`. A formatter that encodes
+its own prompts (DeepSeek-V4 and V4.1, through `encode_request` / `prepare_chat`)
+is checked with the checkpoint's own tokenizer.
 
 ## OpenAI layer
 

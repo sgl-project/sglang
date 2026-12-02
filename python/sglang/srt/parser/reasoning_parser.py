@@ -974,6 +974,8 @@ class KimiK3Detector(BaseReasoningFormatDetector):
         return StreamingParseResult(normal_text=self._drain_content())
 
     def finish(self) -> StreamingParseResult:
+        if not self._tools_passthrough:
+            self._buffer = strip_partial_marker_suffix(self._buffer)
         streamed_chars = sum(map(len, self._streamed_reasoning))
         self._streamed_reasoning.clear()
         if not self._force_nonempty_content:
@@ -986,12 +988,16 @@ class KimiK3Detector(BaseReasoningFormatDetector):
             self._buffer = ""
             self.replayed_reasoning_chars = streamed_chars
             return StreamingParseResult(normal_text=self._clean_content(text))
-        if self._in_reasoning and not self.stream_reasoning and self._buffer:
+        buffer, self._buffer = self._buffer, ""
+        if not buffer:
+            return StreamingParseResult()
+        if self._in_reasoning:
             # super().finish() would emit this buffer as content under
             # force_nonempty_content — the leak the flag exists to prevent.
-            buffer, self._buffer = self._buffer, ""
+            if buffer.startswith(self.think_start_token):
+                buffer = buffer[len(self.think_start_token) :]
             return StreamingParseResult(reasoning_text=buffer)
-        return StreamingParseResult()
+        return StreamingParseResult(normal_text=buffer)
 
     def _drain_content(self) -> str:
         buf = self._buffer

@@ -1,0 +1,257 @@
+{
+  "checkpoint_layouts": {
+    "embedded_template": "BLUE {{ messages[0]['content'] }}",
+    "root_template": "prefix \\n {{ messages[0]['content'] }}",
+    "additional_template": "suffix {{ messages[0]['content'] }}",
+    "cases": [
+      {
+        "name": "embedded_only",
+        "has_embedded": true,
+        "has_root": false,
+        "has_additional": false,
+        "request": {
+          "messages": [
+            {
+              "role": "user",
+              "content": "red"
+            }
+          ]
+        },
+        "prompt": "BLUE red",
+        "token_ids": [
+          17,
+          7
+        ],
+        "token_count": 2,
+        "token_sha256": "7a62b448028fc27825f536b2d5eddb43f5df06c104d342d6021358d44470d018"
+      },
+      {
+        "name": "embedded_plus_additional",
+        "has_embedded": true,
+        "has_root": false,
+        "has_additional": true,
+        "request": {
+          "messages": [
+            {
+              "role": "user",
+              "content": "red"
+            }
+          ]
+        },
+        "prompt": "suffix red",
+        "token_ids": [
+          19,
+          7
+        ],
+        "token_count": 2,
+        "token_sha256": "c91afc041512de8ac1a6fac48d10f9bb3cccdf8de341e996e1a79d6c3252a552"
+      },
+      {
+        "name": "root_plus_additional",
+        "has_embedded": false,
+        "has_root": true,
+        "has_additional": true,
+        "request": {
+          "messages": [
+            {
+              "role": "user",
+              "content": "red"
+            }
+          ]
+        },
+        "prompt": "prefix \\n red",
+        "token_ids": [
+          18,
+          0,
+          0,
+          7
+        ],
+        "token_count": 4,
+        "token_sha256": "7b9b0aa68e27054794c7c07b101247162a9cd117eff09ae143f7cc3dc8cff1c8"
+      },
+      {
+        "name": "embedded_plus_root",
+        "has_embedded": true,
+        "has_root": true,
+        "has_additional": false,
+        "request": {
+          "messages": [
+            {
+              "role": "user",
+              "content": "red"
+            }
+          ]
+        },
+        "prompt": "prefix \\n red",
+        "token_ids": [
+          18,
+          0,
+          0,
+          7
+        ],
+        "token_count": 4,
+        "token_sha256": "7b9b0aa68e27054794c7c07b101247162a9cd117eff09ae143f7cc3dc8cff1c8"
+      }
+    ]
+  },
+  "deepseek_v4_override": {
+    "request": {
+      "messages": [
+        {
+          "role": "user",
+          "content": "red"
+        }
+      ]
+    },
+    "special_tokens": [
+      "<｜begin▁of▁sentence｜>",
+      "<｜User｜>",
+      "<｜Assistant｜>",
+      "<think>",
+      "</think>"
+    ],
+    "default": {
+      "prompt": "\n  default\\nuser:red!assistant:  ",
+      "token_ids": [
+        0,
+        0,
+        0,
+        20,
+        7,
+        13,
+        11,
+        20
+      ],
+      "token_count": 8,
+      "token_sha256": "96b29ab4a357a7a87efd8e6150913f3506674dd5c0929ad054d45a54646dcf7f"
+    },
+    "deepseekv4": {
+      "prompt": "<｜begin▁of▁sentence｜> <｜User｜> red <｜Assistant｜> </think>",
+      "token_ids": [
+        34,
+        35,
+        7,
+        36,
+        38
+      ],
+      "token_count": 5,
+      "token_sha256": "8624865a06d421ff558995bd35a65766b30bbda742c10f2112338a152896373e"
+    }
+  },
+  "kimi_k3_neutral_override": {
+    "model": "moonshotai/Kimi-K3",
+    "revision": "f831ab66814297da540d832a5235f8e904f29d06",
+    "neutral_config": {
+      "architectures": [
+        "LlamaForCausalLM"
+      ],
+      "model_type": "deepseek_v3",
+      "vocab_size": 163840
+    },
+    "request": {
+      "messages": [
+        {
+          "role": "user",
+          "content": "red"
+        }
+      ],
+      "reasoning_effort": "low"
+    },
+    "tool_call_parser": "kimi_k3",
+    "prompt": "<|open|>message role=\"system\" type=\"thinking-effort\"<|sep|>`thinking_effort` guides on how much to think in your thinking channel (not including the response channel), supported values include `low`, `medium`, `high`, and `max`.\nNow the system is invoked with `thinking_effort=low`.<|close|>message<|sep|><|end_of_msg|><|open|>message role=\"user\"<|sep|>red<|close|>message<|sep|><|end_of_msg|><|open|>message role=\"assistant\"<|sep|><|open|>think<|sep|>",
+    "token_ids": [
+      163587,
+      2778,
+      6244,
+      878,
+      14062,
+      1,
+      1798,
+      878,
+      130400,
+      59991,
+      470,
+      1,
+      163589,
+      63,
+      130400,
+      123074,
+      470,
+      63,
+      28560,
+      418,
+      1632,
+      2455,
+      308,
+      2704,
+      306,
+      651,
+      9545,
+      8491,
+      347,
+      2976,
+      3411,
+      276,
+      4503,
+      8491,
+      904,
+      9141,
+      4661,
+      3867,
+      1268,
+      1332,
+      5713,
+      1268,
+      50004,
+      5713,
+      1268,
+      19421,
+      5713,
+      316,
+      1268,
+      5354,
+      16518,
+      10048,
+      276,
+      2403,
+      387,
+      42070,
+      472,
+      1268,
+      130400,
+      123074,
+      470,
+      28,
+      1332,
+      11369,
+      163588,
+      2778,
+      163589,
+      163586,
+      163587,
+      2778,
+      6244,
+      878,
+      2482,
+      1,
+      163589,
+      1586,
+      163588,
+      2778,
+      163589,
+      163586,
+      163587,
+      2778,
+      6244,
+      878,
+      69702,
+      1,
+      163589,
+      163587,
+      39964,
+      163589
+    ],
+    "token_count": 90,
+    "token_sha256": "77c48420ce8daec322cb7850d867010c5e23b7ff85e36e6d149591bd54289b8e"
+  }
+}

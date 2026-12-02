@@ -27,7 +27,7 @@ use super::core::{CoreError, ReceivedAs};
 use super::handlers::{CoreCall, CoreHandle};
 use super::http::openai::chat::{
     OutputParsing, SamplingDefaults, chat_event_stream, chat_sampling, prepare_chat_prompt,
-    starts_in_reasoning, unary_chat_response,
+    resolve_chat_reasoning_state, unary_chat_response,
 };
 use super::http::openai::pd_routing::PDRoutingFields;
 use super::http::openai::{ChatFormatter, ChatTemplateKwargs, unix_seconds_u32};
@@ -607,26 +607,28 @@ impl Anthropic<'_> {
 
     /// Render `chat_request` with the served template, `kwargs` riding the
     /// body as `chat_template_kwargs` so the renderer reads them as it does
-    /// an OpenAI request's.
+    /// an OpenAI request's. Returns both the rendered prompt and the raw body
+    /// used for request-level reasoning state resolution.
     fn render(
         &self,
         formatter: &ChatFormatter,
         chat_request: &mut CreateChatCompletionRequest,
         kwargs: Option<&ChatTemplateKwargs>,
-    ) -> Result<RenderedChat, AnthropicFailure> {
+    ) -> Result<(RenderedChat, serde_json::Value), AnthropicFailure> {
         let mut body = serde_json::to_value(&*chat_request)
             .map_err(|error| AnthropicFailure::invalid(error.to_string()))?;
         if let Some(kwargs) = kwargs {
             body["chat_template_kwargs"] = serde_json::to_value(kwargs)
                 .map_err(|error| AnthropicFailure::invalid(error.to_string()))?;
         }
-        prepare_chat_prompt(
+        let rendered = prepare_chat_prompt(
             formatter,
-            body,
+            body.clone(),
             chat_request,
             &self.server_args.default_chat_template_kwargs,
         )
-        .map_err(AnthropicFailure::invalid)
+        .map_err(AnthropicFailure::invalid)?;
+        Ok((rendered, body))
     }
 
     /// Render, resolve sampling, and submit one chat generation, as the
@@ -662,7 +664,7 @@ impl Anthropic<'_> {
         }
         let reasoning_parser = self.server_args.reasoning_parser.clone();
         let tools = (!tools.is_empty()).then_some(tools);
-        let rendered = self.render(formatter, &mut chat_request, kwargs.as_ref())?;
+        let (rendered, body) = self.render(formatter, &mut chat_request, kwargs.as_ref())?;
         let mut sampling = chat_sampling(
             &chat_request,
             SamplingDefaults::CHAT,
@@ -686,8 +688,14 @@ impl Anthropic<'_> {
         .normalize(1, 1)
         .map_err(|error| AnthropicFailure::invalid(error.to_string()))?;
         let uses_tool_call_structural_tag = sampling.structural_tag.is_some();
-        let starts_in_reasoning =
-            starts_in_reasoning(reasoning_parser.as_deref(), rendered.prompt.as_str());
+        let force_reasoning = resolve_chat_reasoning_state(
+            formatter,
+            reasoning_parser.as_deref(),
+            &body,
+            &self.server_args.default_chat_template_kwargs,
+            rendered.prompt.as_str(),
+            &mut sampling,
+        );
         let native = GenerateRequest {
             rid: Rid::new(),
             chat_prompt: Some(Box::new(rendered)),
@@ -711,7 +719,7 @@ impl Anthropic<'_> {
             parsing: OutputParsing::Text {
                 reasoning_parser,
                 reasoning_options: ReasoningOptions {
-                    force_reasoning: starts_in_reasoning.then_some(true),
+                    force_reasoning,
                     ..Default::default()
                 },
                 tool_parser: parser,
@@ -793,7 +801,7 @@ impl Anthropic<'_> {
             ..Default::default()
         };
         let (mut chat_request, kwargs) = self.to_chat_request(&messages_request)?;
-        let rendered = self.render(formatter, &mut chat_request, kwargs.as_ref())?;
+        let (rendered, _) = self.render(formatter, &mut chat_request, kwargs.as_ref())?;
         let ids = self
             .core
             .tokenize_chat(rendered)
@@ -1448,6 +1456,74 @@ mod tests {
         let json = serde_json::to_value(&chat).unwrap();
         assert_eq!(json["messages"][1]["reasoning_content"], "hmm");
         assert_eq!(json["messages"][1]["content"], "ok");
+    }
+
+    #[tokio::test]
+    async fn kimi_k3_submit_respects_thinking_toggle_and_keeps_special_tokens() {
+        use crate::api_server::handlers::{CoreConfig, CoreHandle, CoreMetadata};
+        use crate::message::request::RequestKind;
+        use crate::tokenizer_manager::wiring::TmEvent;
+
+        let server_args = ServerArgs {
+            reasoning_parser: Some("kimi_k3".into()),
+            ..Default::default()
+        };
+        let (tx, rx) = flume::unbounded::<TmEvent>();
+        let core = CoreHandle::new(
+            tx,
+            flume::unbounded().0,
+            CoreConfig {
+                response_capacity: 4,
+                response_activity: Default::default(),
+                startup_ready: true,
+                is_disaggregation: false,
+                mm_limits: Default::default(),
+                multimodal: false,
+                peer_endpoints: vec![],
+                metadata: CoreMetadata::from(&server_args),
+                metrics: None,
+                request_log: None,
+                generate_validator: None,
+                abort_hook: None,
+            },
+        );
+        let formatter = ChatFormatter::KimiK3;
+        let anthropic = Anthropic {
+            core: &core,
+            chat_formatter: Some(&formatter),
+            server_args: &server_args,
+        };
+        for (thinking, expected_force) in [
+            (Some(serde_json::json!({"type": "disabled"})), Some(false)),
+            (None, Some(true)),
+        ] {
+            let mut payload = serde_json::json!({
+                "model": "m",
+                "max_tokens": 8,
+                "messages": [{"role": "user", "content": "hi"}],
+            });
+            if let Some(thinking) = thinking {
+                payload["thinking"] = thinking;
+            }
+            let submitted = anthropic.submit(request(payload), false).await.unwrap();
+            let OutputParsing::Text {
+                reasoning_options, ..
+            } = submitted.parsing
+            else {
+                panic!("expected text output parsing");
+            };
+            assert_eq!(reasoning_options.force_reasoning, expected_force);
+            let TmEvent::Intake { request, .. } = rx.try_recv().unwrap() else {
+                panic!("expected generation intake");
+            };
+            let RequestKind::Generate(generate) = request.kind else {
+                panic!("expected generate request");
+            };
+            assert!(
+                !generate.sampling_params.skip_special_tokens,
+                "Kimi K3 must preserve special tokens on /v1/messages"
+            );
+        }
     }
 
     /// The stream state machine over OpenAI chunks emits Python's event

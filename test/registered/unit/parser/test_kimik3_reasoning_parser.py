@@ -289,6 +289,131 @@ def _stream_with_finish(detector: KimiK3Detector, chunks: list[str]) -> tuple[st
     return reasoning + result.reasoning_text, content + result.normal_text
 
 
+@pytest.mark.parametrize("stream_reasoning", [False, True])
+@pytest.mark.parametrize("force_nonempty_content", [False, True])
+@pytest.mark.parametrize(
+    ("suffix", "expected_content"),
+    [
+        ("<|close|>response", "answer"),
+        ("<|close|>", "answer"),
+        (" <", "answer <"),
+    ],
+)
+def test_truncated_response_stream_matches_unary(
+    stream_reasoning: bool,
+    force_nonempty_content: bool,
+    suffix: str,
+    expected_content: str,
+) -> None:
+    chunks = ["reason", THINK_CLOSE, RESPONSE_OPEN, "answer", suffix]
+    unary = KimiK3Detector(
+        force_reasoning=True, force_nonempty_content=force_nonempty_content
+    ).detect_and_parse("".join(chunks))
+    expected = ("reason", expected_content)
+    assert (unary.reasoning_text, unary.normal_text) == expected
+    assert (
+        _stream_with_finish(
+            KimiK3Detector(
+                force_reasoning=True,
+                stream_reasoning=stream_reasoning,
+                force_nonempty_content=force_nonempty_content,
+            ),
+            chunks,
+        )
+        == expected
+    )
+
+
+@pytest.mark.parametrize("stream_reasoning", [False, True])
+@pytest.mark.parametrize("force_nonempty_content", [False, True])
+@pytest.mark.parametrize(
+    ("chunks", "expected_reasoning"),
+    [
+        (["still going ", "<"], "still going <"),
+        (["still going", "<|close|>"], "still going"),
+        (["still going", "<|close|>think"], "still going"),
+    ],
+)
+def test_truncated_reasoning_stream_matches_unary(
+    stream_reasoning: bool,
+    force_nonempty_content: bool,
+    chunks: list[str],
+    expected_reasoning: str,
+) -> None:
+    unary = KimiK3Detector(
+        force_reasoning=True, force_nonempty_content=force_nonempty_content
+    ).detect_and_parse("".join(chunks))
+    expected = (expected_reasoning, "")
+    assert (unary.reasoning_text, unary.normal_text) == expected
+    assert (
+        _stream_with_finish(
+            KimiK3Detector(
+                force_reasoning=True,
+                stream_reasoning=stream_reasoning,
+                force_nonempty_content=force_nonempty_content,
+            ),
+            chunks,
+        )
+        == expected
+    )
+
+
+@pytest.mark.parametrize("stream_reasoning", [False, True])
+@pytest.mark.parametrize("force_nonempty_content", [False, True])
+@pytest.mark.parametrize("tool_tail", ["<|close|>tools", "<|close|>"])
+def test_tools_passthrough_finish_preserves_trailing_markers(
+    stream_reasoning: bool,
+    force_nonempty_content: bool,
+    tool_tail: str,
+) -> None:
+    chunks = ["plan", THINK_CLOSE, TOOLS_OPEN, "raw", tool_tail]
+    expected_content = f"{TOOLS_OPEN}raw{tool_tail}"
+    unary = KimiK3Detector(
+        force_reasoning=True, force_nonempty_content=force_nonempty_content
+    ).detect_and_parse("".join(chunks))
+    expected = ("plan", expected_content)
+    assert (unary.reasoning_text, unary.normal_text) == expected
+    assert (
+        _stream_with_finish(
+            KimiK3Detector(
+                force_reasoning=True,
+                stream_reasoning=stream_reasoning,
+                force_nonempty_content=force_nonempty_content,
+            ),
+            chunks,
+        )
+        == expected
+    )
+
+
+@pytest.mark.parametrize("stream_reasoning", [False, True])
+@pytest.mark.parametrize("force_nonempty_content", [False, True])
+def test_tools_passthrough_finish_preserves_held_partial_marker_after_skipped_think(
+    stream_reasoning: bool,
+    force_nonempty_content: bool,
+) -> None:
+    # Skipped think channel enables `_discard_delayed_think_close`, so
+    # `_drain_content` holds the trailing `<|close|>` in `_buffer` until
+    # `finish()`; `_tools_passthrough` must keep it verbatim.
+    chunks = [RESPONSE_CLOSE, TOOLS_OPEN, "raw", "<|close|>"]
+    expected_content = f"{TOOLS_OPEN}raw<|close|>"
+    unary = KimiK3Detector(
+        force_reasoning=True, force_nonempty_content=force_nonempty_content
+    ).detect_and_parse("".join(chunks))
+    expected = ("", expected_content)
+    assert (unary.reasoning_text, unary.normal_text) == expected
+    detector = KimiK3Detector(
+        force_reasoning=True,
+        stream_reasoning=stream_reasoning,
+        force_nonempty_content=force_nonempty_content,
+    )
+    reasoning, content = _stream(detector, chunks)
+    assert detector._tools_passthrough
+    assert detector._buffer == "<|close|>"
+    end = detector.finish()
+    assert (reasoning + end.reasoning_text, content + end.normal_text) == expected
+
+
 @pytest.mark.parametrize(
     ("text", "reasoning", "content"),
     [

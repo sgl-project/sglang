@@ -9,20 +9,17 @@ use axum::body::{Body, Bytes};
 use axum::http::{HeaderMap, StatusCode, header::CONTENT_TYPE};
 use axum::response::{IntoResponse, Response};
 use futures::StreamExt;
-use serde::Deserialize;
 use serde_json::{Map, Value};
 use sglang_api_types::api::v1::{GenerateResponse, GenerateStreamError};
+use sglang_processor::DynamoTokenizer;
 use sglang_processor::dynamo_tokenizers::{DecodeResult, Tokenizer};
 use sglang_processor::openai::{
     ChatModel, ChatResponder, OpenAiHeaders, OpenAiSettings, OpenAiTokenizer, ROUTING_KEY_HEADER,
-    Reply, TokenPieces, lower_chat,
+    Reply, TokenPieces, lower_chat_value,
 };
-use sglang_processor::{DynamoTokenizer, TemplateArgs, TemplateError};
 
 use super::super::request_headers::apply_header_overrides;
-use super::chat::ChatBody;
 use super::pd_routing::HintRoute;
-use super::template::RenderedChat;
 use super::{AppState, ChatFormatter};
 use crate::api_server::core::{CoreError, OpenAiRequest, ReceivedAs};
 use crate::api_server::http::native_api::{
@@ -128,44 +125,62 @@ impl OpenAiChat {
         formatter: &ChatFormatter,
         request: &Value,
         defaults: &super::ChatTemplateKwargs,
+        render_declined: &mut bool,
     ) -> Option<Vec<u32>> {
-        if let Some(ids) = formatter.encode_request(request.clone(), defaults) {
-            return ids.ok();
-        }
-        // Only the template needs the typed request, so a body the SGLang path
-        // renders need not fit Dynamo's stricter type.
-        let (prompt, continuation) = match formatter.render_request(request.clone(), defaults) {
-            Err(TemplateError::NeedsRenderFallback { .. }) => {
-                let ChatBody { request: chat, raw } = ChatBody::deserialize(request).ok()?;
-                let args = TemplateArgs::new(&raw, defaults);
-                formatter.render_template(&chat.request, &args).ok()?
+        match formatter.encode_chat_request_with(
+            request,
+            defaults,
+            &*self.tokenizer,
+            super::template::STANDALONE_PREPARE_OPTIONS,
+        ) {
+            Ok(ids) => Some(ids.into_iter().map(|id| id as u32).collect()),
+            Err(sglang_processor::TemplateError::NeedsRenderFallback { .. }) => {
+                *render_declined = true;
+                None
             }
-            rendered => rendered.ok()?,
-        };
-        let rendered = RenderedChat {
-            prompt,
-            continuation,
-            ids: None,
-        };
-        let ids = rendered.encode(&*self.tokenizer).ok()?;
-        Some(ids.into_iter().map(|id| id as u32).collect())
+            Err(_) => None,
+        }
     }
 }
 
-/// Serve a chat body through the processor, or `None` to leave it to the
-/// Dynamo-typed handler.
+/// Input for the typed handler when lowering is disabled or declines.
+pub(super) enum Fallback {
+    Bytes,
+    Parsed { raw: Value, render_declined: bool },
+}
+
+/// Serve a chat body through the processor, returning the parsed request on decline.
 pub(super) async fn chat(
     state: &Arc<AppState>,
     headers: &HeaderMap,
     body: &Bytes,
-) -> Option<Response> {
-    state.openai_chat.as_ref()?;
+) -> Result<Response, Fallback> {
+    state.openai_chat.as_ref().ok_or(Fallback::Bytes)?;
     let header = |name: &str| headers.get(name)?.to_str().ok().map(str::to_owned);
     let routing_key = header(ROUTING_KEY_HEADER);
     let sglext_ids = ["x-sglext-return-input-ids", "x-sglext-return-output-ids"]
         .into_iter()
         .any(|name| header(name).as_deref() == Some("1"));
-    let (mut generate, mut responder) = lower(state, body.clone(), routing_key, sglext_ids).await?;
+    let body_bytes = body.clone();
+    let render_state = state.clone();
+    let (generate, mut responder) = tokio::task::spawn_blocking(move || {
+        let raw = serde_json::from_slice(&body_bytes).map_err(|_| Fallback::Bytes)?;
+        let mut render_declined = false;
+        lower_value(
+            &render_state,
+            &raw,
+            routing_key.as_deref(),
+            sglext_ids,
+            &mut render_declined,
+        )
+        .ok_or(Fallback::Parsed {
+            raw,
+            render_declined,
+        })
+    })
+    .await
+    .map_err(|_| Fallback::Bytes)??;
+    let mut generate = serde_json::to_value(generate).expect("api.v1 types serialize to JSON");
     // Python logs the request once it validates, before adapting it.
     state
         .core
@@ -173,14 +188,14 @@ pub(super) async fn chat(
 
     let stream = generate["stream"] == true;
     if let Err(error) = copy_prompt_per_choice(&mut generate) {
-        return Some(error_response(StatusCode::BAD_REQUEST, &error.to_string()));
+        return Ok(error_response(StatusCode::BAD_REQUEST, &error.to_string()));
     }
     // Python's `adapted_request` takes the router's override headers.
     if state.server_args.enable_request_header_overrides
         && let Err(error) = apply_header_overrides(&mut generate, headers)
     {
         // `apply_header_overrides` raises `HTTPException(400)`, typed by its status.
-        return Some(typed_error_response(StatusCode::BAD_REQUEST, "400", &error));
+        return Ok(typed_error_response(StatusCode::BAD_REQUEST, "400", &error));
     }
     // Below the override header, `X-Data-Parallel-Rank` names the DP rank.
     match HintRoute::ChatCompletions
@@ -189,14 +204,14 @@ pub(super) async fn chat(
         Ok(Some(rank)) => generate["routed_dp_rank"] = rank.into(),
         Ok(None) => {}
         Err(error) => {
-            return Some(typed_error_response(StatusCode::BAD_REQUEST, "400", &error));
+            return Ok(typed_error_response(StatusCode::BAD_REQUEST, "400", &error));
         }
     }
     // Failures before the first frame answer unary even for a stream: Python
     // awaits the first chunk before it starts the stream.
     let (requests, is_batch) = match generate_requests(state, generate) {
         Ok(requests) => requests,
-        Err((code, message, _)) => return Some(error_response(code, &message)),
+        Err((code, message, _)) => return Ok(error_response(code, &message)),
     };
     let timing = RequestTiming::new();
     let request_states: Vec<RequestState> = requests
@@ -206,7 +221,7 @@ pub(super) async fn chat(
     let received = ReceivedAs::Typed(state.core.logged_headers(headers));
     let calls: Vec<_> = match state.core.generate_batch(requests, received).await {
         Ok(calls) => calls.into_iter().zip(request_states).collect(),
-        Err(error) => return Some(error_response(error.http_status(), &error.to_string())),
+        Err(error) => return Ok(error_response(error.http_status(), &error.to_string())),
     };
 
     if !stream {
@@ -223,7 +238,7 @@ pub(super) async fn chat(
         .await;
         let items = match drained {
             Ok(items) => items,
-            Err(error) => return Some(call_error_response(&error)),
+            Err(error) => return Ok(call_error_response(&error)),
         };
         // Every item is a frame: a failed one answered above.
         let output = items
@@ -233,7 +248,7 @@ pub(super) async fn chat(
                 serde_json::from_value::<GenerateResponse>(value)
             })
             .collect::<Result<Vec<_>, _>>();
-        return Some(
+        return Ok(
             match output.ok().and_then(|output| responder.unary(output)) {
                 Some(reply) => reply_response(reply),
                 None => error_response(
@@ -255,7 +270,7 @@ pub(super) async fn chat(
         };
         match stream_data(&mut responder, &data) {
             Ok(events) => first = events,
-            Err(reply) => return Some(reply_response(reply)),
+            Err(reply) => return Ok(reply_response(reply)),
         }
     }
     let events = async_stream::stream! {
@@ -271,13 +286,11 @@ pub(super) async fn chat(
             }
         }
     };
-    Some(
-        (
-            [(CONTENT_TYPE, "text/event-stream; charset=utf-8")],
-            Body::from_stream(events),
-        )
-            .into_response(),
+    Ok((
+        [(CONTENT_TYPE, "text/event-stream; charset=utf-8")],
+        Body::from_stream(events),
     )
+        .into_response())
 }
 
 /// A `/generate` item as the processor reads it: a frame, or its error body.
@@ -302,51 +315,40 @@ fn stream_data(responder: &mut ChatResponder, data: &str) -> Result<Vec<String>,
     }
 }
 
-/// The prompt ids lowered chat would send for a chat `body`, or `None` where
-/// chat leaves the request to the typed handler.
-pub(super) async fn prompt_ids(state: &Arc<AppState>, body: Bytes) -> Option<Vec<i64>> {
-    let (generate, _) = lower(state, body, None, false).await?;
-    generate["input_ids"]
-        .as_array()?
-        .iter()
-        .map(Value::as_i64)
-        .collect()
-}
-
-/// [`lower_chat`] with this server's processor, as JSON, under the request's
-/// routing key and sglext-ids header.
-async fn lower(
-    state: &Arc<AppState>,
-    body: Bytes,
-    routing_key: Option<String>,
+fn lower_value(
+    state: &AppState,
+    raw: &Value,
+    routing_key: Option<&str>,
     sglext_ids: bool,
-) -> Option<(Value, ChatResponder)> {
-    let state = state.clone();
-    // Rendering and tokenizing are CPU work, kept off the async workers.
-    let (generate, responder) = tokio::task::spawn_blocking(move || {
-        let openai = state.openai_chat.as_ref()?;
-        let formatter = state.chat_formatter.as_ref()?;
-        let headers = OpenAiHeaders {
-            routing_key: routing_key.as_deref(),
-            custom_labels: None,
-            sglext_ids,
-        };
-        let defaults = &state.server_args.default_chat_template_kwargs;
-        let render = |request: &Value| openai.render(formatter, request, defaults);
-        lower_chat(
-            &body,
-            &headers,
-            &openai.settings,
-            &openai.model,
-            render,
-            Some(openai.pieces.clone()),
-        )
-        .ok()
-    })
-    .await
-    .ok()??;
-    let generate = serde_json::to_value(generate).expect("api.v1 types serialize to JSON");
-    Some((generate, responder))
+    render_declined: &mut bool,
+) -> Option<(sglang_api_types::api::v1::GenerateRequest, ChatResponder)> {
+    let openai = state.openai_chat.as_ref()?;
+    let formatter = state.chat_formatter.as_ref()?;
+    if !formatter.supports_openai_lowering() {
+        // The typed handler combines the conversation delimiters with request stops.
+        return None;
+    }
+    let headers = OpenAiHeaders {
+        routing_key,
+        custom_labels: None,
+        sglext_ids,
+    };
+    lower_chat_value(
+        raw,
+        &headers,
+        &openai.settings,
+        &openai.model,
+        |request| {
+            openai.render(
+                formatter,
+                request,
+                &state.server_args.default_chat_template_kwargs,
+                render_declined,
+            )
+        },
+        Some(openai.pieces.clone()),
+    )
+    .ok()
 }
 
 /// A prompt's fields whose list form is repeated with it across `n` choices.
@@ -523,6 +525,53 @@ mod tests {
         let state =
             answering_app_state_with_item(Arc::new(args), formatter, Some(tokenizer()), answer);
         super::super::routes().with_state(state)
+    }
+
+    #[tokio::test]
+    async fn chat_preserves_typed_role_and_fallback_errors() {
+        let formatter = checkpoint_formatter(
+            &json!({"model_type":"llama"}),
+            "{% for m in messages %}{{ m.content }}{% endfor %}",
+        );
+        let app = |tokenizer| {
+            super::super::routes().with_state(answering_app_state_with(
+                super::super::test_utils::server_args(),
+                formatter.clone(),
+                tokenizer,
+                "ok",
+            ))
+        };
+        let path = "/v1/chat/completions";
+        let body = json!({"model":"model","messages":[{"role":"SYSTEM","content":"red"}]});
+        for worker in [Some(tokenizer()), None] {
+            assert_eq!(
+                post_json(app(worker), path, body.clone()).await.status(),
+                StatusCode::OK
+            );
+        }
+
+        for ids in [json!("bad"), json!([null])] {
+            let body = json!({"model":"model", "messages":[{"role":"user","content":"red"}], "input_ids":ids});
+            let direct = post_json(app(None), path, body.clone()).await;
+            let fallback = post_json(app(Some(tokenizer())), path, body).await;
+            assert_eq!(direct.status(), StatusCode::BAD_REQUEST);
+            assert_eq!(direct.status(), fallback.status());
+            assert_eq!(body_json(direct).await, body_json(fallback).await);
+        }
+
+        for invalid in [r#"{"messages":["#, r#"{"input_ids":"bad"} trailing"#] {
+            let request = || {
+                axum::http::Request::post(path)
+                    .header(CONTENT_TYPE, "application/json")
+                    .body(Body::from(invalid))
+                    .unwrap()
+            };
+            let direct = oneshot(app(None), request()).await;
+            let fallback = oneshot(app(Some(tokenizer())), request()).await;
+            assert_eq!(direct.status(), StatusCode::BAD_REQUEST);
+            assert_eq!(direct.status(), fallback.status());
+            assert_eq!(body_json(direct).await, body_json(fallback).await);
+        }
     }
 
     /// An `n` past the batch cap is a 400 before the prompt is copied, not a
@@ -917,17 +966,6 @@ mod tests {
             ),
             (Some("work"), Some("answer"))
         );
-    }
-
-    /// `/tokenize` takes what chat takes, such as a mixed-case role Dynamo's
-    /// typed request rejects, and returns the ids chat would send.
-    #[tokio::test]
-    async fn tokenize_takes_what_chat_takes() {
-        let app = lowered_state(|rid| chunk(rid, "ok", true));
-        let messages =
-            json!([{"role": "System", "content": "Be brief."}, {"role": "user", "content": "hi"}]);
-        let response = post_json(app, "/v1/tokenize", json!({"messages": messages})).await;
-        assert_eq!(response.status(), StatusCode::OK);
     }
 
     /// A request the processor does not reproduce reaches the typed handler.

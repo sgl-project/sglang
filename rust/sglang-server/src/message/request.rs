@@ -21,7 +21,7 @@ use crate::message::ids::Rid;
 use crate::utils::fsm::RequestState;
 use crate::utils::{environ::env_i64, error::Error};
 use sglang_api_types::api::v1 as api_v1;
-use sglang_processor::dynamo_renderer::RenderedPrompt;
+pub use sglang_processor::PreparedChat as RenderedChat;
 
 /// Hard cap on how many scheduler requests one `/generate` HTTP call may expand
 /// into. Every column below is allocated per item before anything is dispatched,
@@ -623,40 +623,6 @@ pub enum TokenizeInput {
         add_special_tokens: bool,
     },
     Chat(Box<RenderedChat>),
-}
-
-/// A rendered chat prompt and the `continue_final_message` text after it.
-#[derive(Debug, Clone)]
-pub struct RenderedChat {
-    pub prompt: RenderedPrompt,
-    pub continuation: String,
-    /// The ids a formatter that encodes its own prompts returned: DeepSeek-V4
-    /// and V4.1 through deepseek-recipe (`ChatFormatter::encode_request`).
-    pub ids: Option<Vec<u32>>,
-}
-
-impl RenderedChat {
-    /// Python's chat encode, through the processor's tokenizer.
-    pub fn encode(
-        &self,
-        tokenizer: &dyn sglang_processor::TextTokenizer,
-    ) -> Result<Vec<i32>, sglang_processor::ProcessorError> {
-        if let Some(ids) = &self.ids {
-            return Ok(ids.iter().map(|&id| id as i32).collect());
-        }
-        let segments = self.prompt.encode_segments().unwrap_or_else(|| {
-            vec![sglang_processor::dynamo_tokenizers::EncodeSegment::new(
-                self.prompt.as_str(),
-                true,
-            )]
-        });
-        tokenizer.encode_chat(&segments, &self.continuation)
-    }
-
-    #[cfg(test)]
-    pub fn into_text(self) -> String {
-        self.prompt.into_text() + &self.continuation
-    }
 }
 
 /// A single in-flight generation request (one item after adapter fan-out),
