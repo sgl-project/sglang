@@ -432,6 +432,8 @@ def get_default_attn_backend(server_args: Any, use_mla_backend: bool, model_conf
         elif (
             get_platform().is_sm100
             and is_no_spec_infer_or_topk_one(resolved_view(server_args))
+            # trtllm-gen FMHA has no E5M2 KV kernels; flashinfer/triton do.
+            and cfg.kv_cache_dtype != "fp8_e5m2"
             and (
                 cfg.speculative_algorithm is None
                 or cfg.speculative_eagle_topk is not None

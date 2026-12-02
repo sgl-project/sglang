@@ -2441,6 +2441,28 @@ class TestFa4PageSizeAutoForce(CustomTestCase):
         self.assertEqual(resolved_view(args).page_size, 128)
 
 
+class TestTrtllmMhaKvCacheDtype(CustomTestCase):
+    """trtllm-gen FMHA on SM100 has no E5M2 KV kernels; reject it at startup."""
+
+    def _args(self, kv_cache_dtype):
+        args = ServerArgs(
+            model_path="dummy",
+            attention_backend="trtllm_mha",
+            kv_cache_dtype=kv_cache_dtype,
+        )
+        args._model_config = MagicMock()
+        return args
+
+    @override_platform(is_sm100=True)
+    def test_sm100_rejects_fp8_e5m2(self):
+        with self.assertRaisesRegex(ValueError, "fp8_e5m2"):
+            handle_attention_backend_compatibility(self._args("fp8_e5m2"))
+
+    @override_platform(is_sm100=True)
+    def test_sm100_accepts_fp8_e4m3(self):
+        handle_attention_backend_compatibility(self._args("fp8_e4m3"))
+
+
 class TestContextParallelServerArgs(CustomTestCase):
     def setUp(self):
         self.parser = server_args_module.argparse.ArgumentParser()
