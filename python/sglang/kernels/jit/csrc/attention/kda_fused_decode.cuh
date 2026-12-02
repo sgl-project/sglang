@@ -48,6 +48,7 @@
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>
 #include <limits>
+#include <type_traits>
 
 // Local PTX primitives (cp.async / mbarrier / async-proxy fence)
 
@@ -140,12 +141,37 @@ constexpr int kChunkV = 32;
 constexpr int kNumChunks = kDimV / kChunkV;
 constexpr int kRowsPerWarp = kChunkV / kWarps;
 
-template <bool kStreamingStore>
-SGL_DEVICE void store_state_float4(float* ptr, float4 value) {
-  if constexpr (kStreamingStore) {
-    __stcs(reinterpret_cast<float4*>(ptr), value);
+// The recurrence always runs in fp32; a bf16 state is widened on load and
+// rounded on store.
+template <bool kStreamingStore, typename StateT>
+SGL_DEVICE void store_state4(StateT* ptr, float4 value) {
+  if constexpr (std::is_same_v<StateT, float>) {
+    if constexpr (kStreamingStore) {
+      __stcs(reinterpret_cast<float4*>(ptr), value);
+    } else {
+      *reinterpret_cast<float4*>(ptr) = value;
+    }
   } else {
-    *reinterpret_cast<float4*>(ptr) = value;
+    const __nv_bfloat162 lo = __floats2bfloat162_rn(value.x, value.y);
+    const __nv_bfloat162 hi = __floats2bfloat162_rn(value.z, value.w);
+    const uint2 packed = make_uint2(*reinterpret_cast<const uint32_t*>(&lo), *reinterpret_cast<const uint32_t*>(&hi));
+    if constexpr (kStreamingStore) {
+      __stcs(reinterpret_cast<uint2*>(ptr), packed);
+    } else {
+      *reinterpret_cast<uint2*>(ptr) = packed;
+    }
+  }
+}
+
+template <typename StateT>
+SGL_DEVICE float4 load_state4(const StateT* ptr) {
+  if constexpr (std::is_same_v<StateT, float>) {
+    return *reinterpret_cast<const float4*>(ptr);
+  } else {
+    const uint2 packed = *reinterpret_cast<const uint2*>(ptr);
+    const float2 lo = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&packed.x));
+    const float2 hi = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&packed.y));
+    return make_float4(lo.x, lo.y, hi.x, hi.y);
   }
 }
 
@@ -157,23 +183,23 @@ SGL_DEVICE void store_state_float4(float* ptr, float4 value) {
 
 // 1D TMA bulk copy gmem -> smem; the issuing thread arrives with expect-tx on
 // the mbarrier, completion is observed via ptx::mbar_wait_parity.
-template <int kStageChunkV, bool kEvictFirst = false>
+template <int kStageChunkV, bool kEvictFirst = false, typename StateT>
 SGL_DEVICE void tma_state_chunk_stage(
-    float* s_state,
-    const float* state,
+    StateT* s_state,
+    const StateT* state,
     int slot,
     int i_hv,
     int64_t state_slot_stride,
     int chunk,
     int stage,
     uint64_t* bar) {
-  constexpr uint32_t kBytes = kStageChunkV * kDimK * sizeof(float);
-  float* dst = s_state + stage * kStageChunkV * kDimK;
-  // 16B-aligned for any slot iff state_slot_stride*sizeof(float) % 16 == 0
+  constexpr uint32_t kBytes = kStageChunkV * kDimK * sizeof(StateT);
+  StateT* dst = s_state + stage * kStageChunkV * kDimK;
+  // 16B-aligned for any slot iff state_slot_stride*sizeof(StateT) % 16 == 0
   // (checked on the host); the intra-slot chunk offset is a multiple
-  // of kStageChunkV*kDimK*4, always 16B-aligned.
+  // of kStageChunkV*kDimK*sizeof(StateT), always 16B-aligned.
   const int64_t slot_base = static_cast<int64_t>(slot) * state_slot_stride;
-  const float* src = state + slot_base + ((i_hv * kDimV + chunk * kStageChunkV) * kDimK);
+  const StateT* src = state + slot_base + ((i_hv * kDimV + chunk * kStageChunkV) * kDimK);
 #if KDA_FUSED_DECODE_HAS_TMA
   ptx::fence_async_smem();
   ptx::mbar_arrive_expect_tx(bar, kBytes);
@@ -278,7 +304,7 @@ SGL_DEVICE float block_reduce_sum_active_for(float value, float* scratch) {
 // sigmoid in-kernel. kUseLowerBound picks the forget-gate form; the state is staged
 // through kTmaStages 1D-TMA stages; kStreamState loads the state with an L2
 // evict-first policy and stores it with streaming (.cs) stores.
-template <int kHeads, bool kUseLowerBound, int kTmaStages, bool kUsePDL, bool kStreamState>
+template <int kHeads, bool kUseLowerBound, int kTmaStages, bool kUsePDL, bool kStreamState, typename StateT>
 // Shapes below use K3's per-TP-rank sizing (linear_attn_config: num_heads=96 over
 // TP={8,16,32} -> H=HV={12,6,3} local heads; head_dim=128 -> kDimK=kDimV=128; kSeg = H*128;
 // short_conv_kernel_size=4 -> kKernelWidth=4, kConvStateWidth=3). B is the live
@@ -305,13 +331,13 @@ __global__ __launch_bounds__(kThreads, 2) void kda_decode_fusion_many_heads_kern
                                                 // + v
     const float* __restrict__ onorm_weight,     // [128] onorm RMSNorm scale, shared across all heads
     const int* __restrict__ ssm_state_indices,  // [B] recurrent-state slot per token; <0 marks a padded cuda-graph slot
-    float* __restrict__ state,  // [slots, HV, 128, 128] recurrent KDA state h, inner [V,K] contiguous, slot pitch =
-                                // state_slot_stride
-    __nv_bfloat16* __restrict__ out,  // [B, hv_count*128] fused-decode output, row i_n, col i_hv*128 + v
-    float lower_bound,                // linear_attn_config.gate_lower_bound (-5.0 for K3) when kUseLowerBound
-    float scale,                      // query scale applied after L2-normalization
-    float onorm_eps,                  // onorm RMSNorm epsilon
-    int64_t x_row_stride,             // element stride between consecutive tokens' rows in x_q/x_k/x_v (>= 3*H*128)
+    StateT* __restrict__ state,                 // [slots, HV, 128, 128] fp32 or bf16 recurrent KDA state h, inner [V,K]
+                                                // contiguous, slot pitch = state_slot_stride
+    __nv_bfloat16* __restrict__ out,            // [B, hv_count*128] fused-decode output, row i_n, col i_hv*128 + v
+    float lower_bound,                          // linear_attn_config.gate_lower_bound (-5.0 for K3) when kUseLowerBound
+    float scale,                                // query scale applied after L2-normalization
+    float onorm_eps,                            // onorm RMSNorm epsilon
+    int64_t x_row_stride,  // element stride between consecutive tokens' rows in x_q/x_k/x_v (>= 3*H*128)
     // 32-bit like their offsets below (the host bounds them): int64 here costs ~1.5% at mid batch.
     int32_t g_row_stride,         // element stride between consecutive tokens' rows in g (>= HV*128)
     int32_t beta_row_stride,      // element stride between consecutive tokens' rows in beta (>= HV)
@@ -346,9 +372,10 @@ __global__ __launch_bounds__(kThreads, 2) void kda_decode_fusion_many_heads_kern
   const int hkv_dim = h_count * kDimK;
   const int hvv_dim = hv_count * kDimV;
 
-  // Dynamic size: kTmaStages TMA stages (16KB per stage; kTmaStages == kNumChunks
-  // means no buffer reuse).
-  extern __shared__ __align__(16) float s_state[];
+  // Dynamic size: kTmaStages TMA stages (kChunkV*kDimK states per stage;
+  // kTmaStages == kNumChunks means no buffer reuse).
+  extern __shared__ __align__(16) unsigned char s_state_raw[];
+  StateT* s_state = reinterpret_cast<StateT*>(s_state_raw);
   __shared__ float s_q[kDimK];
   __shared__ float s_k[kDimK];
   __shared__ float s_decay[kDimK];
@@ -489,7 +516,7 @@ __global__ __launch_bounds__(kThreads, 2) void kda_decode_fusion_many_heads_kern
     }
     ptx::mbar_wait_parity(&s_tma_bar[chunk % kTmaStages], (chunk / kTmaStages) & 1);
 
-    const float* state_stage = s_state + (chunk % kTmaStages) * kChunkV * kDimK;
+    const StateT* state_stage = s_state + (chunk % kTmaStages) * kChunkV * kDimK;
 
 #pragma unroll
     for (int row = 0; row < kRowsPerWarp; row += 2) {
@@ -502,8 +529,8 @@ __global__ __launch_bounds__(kThreads, 2) void kda_decode_fusion_many_heads_kern
       float dot_hk_a = 0.0f;
       float dot_hk_b = 0.0f;
 
-      const float4 raw_h_a = *reinterpret_cast<const float4*>(state_stage + v_row_a * kDimK + k_base);
-      const float4 raw_h_b = *reinterpret_cast<const float4*>(state_stage + v_row_b * kDimK + k_base);
+      const float4 raw_h_a = load_state4(state_stage + v_row_a * kDimK + k_base);
+      const float4 raw_h_b = load_state4(state_stage + v_row_b * kDimK + k_base);
       h_a_vals[0] = raw_h_a.x * r_decay[0];
       h_a_vals[1] = raw_h_a.y * r_decay[1];
       h_a_vals[2] = raw_h_a.z * r_decay[2];
@@ -534,8 +561,8 @@ __global__ __launch_bounds__(kThreads, 2) void kda_decode_fusion_many_heads_kern
       const float h_b_1 = h_b_vals[1] + r_k[1] * v_new1;
       const float h_b_2 = h_b_vals[2] + r_k[2] * v_new1;
       const float h_b_3 = h_b_vals[3] + r_k[3] * v_new1;
-      store_state_float4<kStreamState>(state + state_idx_a, make_float4(h_a_0, h_a_1, h_a_2, h_a_3));
-      store_state_float4<kStreamState>(state + state_idx_b, make_float4(h_b_0, h_b_1, h_b_2, h_b_3));
+      store_state4<kStreamState>(state + state_idx_a, make_float4(h_a_0, h_a_1, h_a_2, h_a_3));
+      store_state4<kStreamState>(state + state_idx_b, make_float4(h_b_0, h_b_1, h_b_2, h_b_3));
       dot_hq_a = h_a_0 * r_q[0] + h_a_1 * r_q[1] + h_a_2 * r_q[2] + h_a_3 * r_q[3];
       dot_hq_b = h_b_0 * r_q[0] + h_b_1 * r_q[1] + h_b_2 * r_q[2] + h_b_3 * r_q[3];
 
@@ -581,17 +608,19 @@ __global__ __launch_bounds__(kThreads, 2) void kda_decode_fusion_many_heads_kern
   }
 }
 
-// One module per (head count, gate form), chosen in
+// One module per (head count, gate form, state dtype), chosen in
 // kernels/ops/attention/kda_fused_decode.py. The TMA stage count and the
 // streaming-state policy depend on the batch size and are picked here.
-template <int kHeads, bool kUseLowerBound, bool kStreamStateEligible, bool kUsePDL>
+template <int kHeads, bool kUseLowerBound, bool kStreamStateEligible, bool kUsePDL, bool kStateBf16>
 struct KdaFusedDecodeKernel {
   static_assert(kHeads == 3 || kHeads == 6 || kHeads == 8 || kHeads == 12 || kHeads == 16);
   static_assert(!kStreamStateEligible || kHeads == 8 || kHeads == 16);
+  using StateT = std::conditional_t<kStateBf16, __nv_bfloat16, float>;
+  using StateDType = std::conditional_t<kStateBf16, bf16_t, fp32_t>;
 
   template <int kTmaStages, bool kStreamState>
   static constexpr auto kKernel =
-      kda_decode_fusion_many_heads_kernel<kHeads, kUseLowerBound, kTmaStages, kUsePDL, kStreamState>;
+      kda_decode_fusion_many_heads_kernel<kHeads, kUseLowerBound, kTmaStages, kUsePDL, kStreamState, StateT>;
 
   template <bool kStreamState>
   static auto select_kernel(bool few_blocks) {
@@ -611,7 +640,7 @@ struct KdaFusedDecodeKernel {
       const tvm::ffi::TensorView dt_bias,       // [H*128] fp32
       const tvm::ffi::TensorView onorm_g,       // [B, H*128] bf16, row-strided
       const tvm::ffi::TensorView onorm_weight,  // [128] fp32
-      const tvm::ffi::TensorView state,         // [slots, H, 128, 128] fp32; inner-contiguous, 16B-aligned slot pitch
+      const tvm::ffi::TensorView state,         // [slots, H, 128, 128] StateT; inner-contiguous, 16B-aligned slot pitch
       const tvm::ffi::TensorView indices,       // [B] int32 (< 0 = padded slot)
       const tvm::ffi::TensorView out,           // [B, H*128] bf16 dense
       double scale,
@@ -680,7 +709,7 @@ struct KdaFusedDecodeKernel {
     // slot pitch from state.stride(0); only the inner [HV, V, K] contiguity
     // (strides {V*K, K, 1}) is load-bearing here.
     TensorMatcher({Slots_, kH, 128, 128})
-        .with_dtype<fp32_t>()
+        .with_dtype<StateDType>()
         .with_device(device)
         .with_strides({-1, 128 * 128, 128, 1})
         .ensure_alignment(16)  // required by TMA
@@ -721,7 +750,7 @@ struct KdaFusedDecodeKernel {
       if (num_blocks <= 1024) kernel = select_kernel<true>(few_blocks);
     }
     const int smem_stages = few_blocks ? 4 : 3;
-    const size_t smem_bytes = static_cast<size_t>(smem_stages) * kChunkV * kDimK * sizeof(float);
+    const size_t smem_bytes = static_cast<size_t>(smem_stages) * kChunkV * kDimK * sizeof(StateT);
     runtime::set_max_dynamic_smem(kernel, smem_bytes);
 
     LaunchKernel(dim3(B, kH), dim3(kThreads), device.unwrap(), smem_bytes)
@@ -746,7 +775,7 @@ struct KdaFusedDecodeKernel {
             static_cast<const __nv_bfloat16*>(onorm_g.data_ptr()),
             static_cast<const fp32_t*>(onorm_weight.data_ptr()),
             static_cast<const int32_t*>(indices.data_ptr()),
-            static_cast<fp32_t*>(state.data_ptr()),
+            static_cast<StateT*>(state.data_ptr()),
             static_cast<__nv_bfloat16*>(out.data_ptr()),
             static_cast<float>(lower_bound),
             static_cast<float>(scale),

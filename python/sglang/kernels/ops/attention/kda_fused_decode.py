@@ -42,14 +42,16 @@ _CONV_STATE_W = 3  # kernel width 4 -> 3 cached tokens
 
 
 @cache_once
-def precompile_kda_fused_decode(num_heads: int, use_lower_bound: bool) -> Module:
-    """The module for one local head count and forget-gate form."""
+def precompile_kda_fused_decode(
+    num_heads: int, use_lower_bound: bool, state_bf16: bool = False
+) -> Module:
+    """The module for one local head count, forget-gate form and state dtype."""
     # Measured on H200 at 8/16 heads: evict-first state traffic is 1-9% faster up
     # to 1024 (token, head) blocks and 1-2% slower from 1600. Blackwell was not
     # measured with it, so it keeps the default policy.
     stream_state = num_heads in (8, 16) and current_arch().is_sm(9)
     args = make_cpp_args(
-        num_heads, use_lower_bound, stream_state, is_arch_support_pdl()
+        num_heads, use_lower_bound, stream_state, is_arch_support_pdl(), state_bf16
     )
     return load_jit(
         "kda_fused_decode",
@@ -70,8 +72,8 @@ def covered(
     onorm_g: torch.Tensor,
 ) -> bool:
     """The kernel is compiled for the K3 KDA decode regime: H heads of 128,
-    packed [T, 3*H*128] qkv rows, transposed [slots, 3, 3*H*128] conv pool, fp32
-    [slots, H, 128, 128] ssm pool (inner-contiguous, any 16B-aligned slot pitch — the
+    packed [T, 3*H*128] qkv rows, transposed [slots, 3, 3*H*128] conv pool, fp32 or
+    bf16 [slots, H, 128, 128] ssm pool (inner-contiguous, any 16B-aligned slot pitch — the
     kernel reads the real slot stride), one token per request."""
     # JIT-compiled CUDA kernel: reject anything the launch cannot run. The
     # shape/dtype/stride checks below say nothing about the device.
@@ -102,7 +104,7 @@ def covered(
         and b.dtype == torch.bfloat16
         and onorm_g.dtype == torch.bfloat16
         and conv_states.dtype == torch.bfloat16
-        and ssm_states.dtype == torch.float32
+        and ssm_states.dtype in (torch.float32, torch.bfloat16)
         and cache_indices.dtype == torch.int32
         and mixed_qkv.stride(-1) == 1
         and a.stride(-1) == 1
@@ -120,7 +122,7 @@ def covered(
         and ssm_states.stride(-3) == V * K
         # The state is staged with 1D TMA, which needs every slot 16B-aligned
         # (the dense and the K3 envelope pitches both are).
-        and ssm_states.stride(0) % 4 == 0
+        and ssm_states.stride(0) * ssm_states.element_size() % 16 == 0
         and cache_indices.is_contiguous()
     )
 
@@ -153,7 +155,9 @@ def kda_fused_decode(
     H = ssm_states.shape[-3]
     seg = H * 128
     out = torch.empty((B, seg), dtype=torch.bfloat16, device=mixed_qkv.device)
-    module = precompile_kda_fused_decode(H, lower_bound is not None)
+    module = precompile_kda_fused_decode(
+        H, lower_bound is not None, ssm_states.dtype == torch.bfloat16
+    )
     module.run(
         mixed_qkv,
         a,
