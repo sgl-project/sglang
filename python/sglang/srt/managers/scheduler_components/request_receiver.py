@@ -131,6 +131,11 @@ class SchedulerRequestReceiver:
         if self.input_blocker is not None:
             recv_reqs = self.input_blocker.handle(recv_reqs)
 
+        # The encoder-disaggregation receiver rebuilds prompts from the text
+        # after the broadcast, so it keeps every request whole.
+        if recv_reqs and self.mm_receiver is None:
+            _drop_tokenized_input_text(recv_reqs)
+
         recv_reqs = self._broadcast_reqs_across_ranks(recv_reqs, local_reqs)
 
         if get_parallel().pp_rank == 0:
@@ -387,3 +392,17 @@ def _broadcast_via_exchange(
     data = torch.empty(size, dtype=torch.uint8)
     torch.distributed.broadcast(data, src=tp_group.ranks[0], group=tp_group.cpu_group)
     return pickle.loads(data.numpy().tobytes())
+
+
+def _drop_tokenized_input_text(recv_reqs: List) -> None:
+    """Ranks read only the ids of a tokenized text-only request, so its prompt
+    text need not be broadcast."""
+    for req in recv_reqs:
+        if (
+            isinstance(req, TokenizedGenerateReqInput)
+            and req.input_ids is not None
+            and req.mm_inputs is None
+            and not req.need_wait_for_mm_inputs
+            and not req.encoder_urls
+        ):
+            req.input_text = None
