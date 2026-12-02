@@ -96,6 +96,7 @@ class TestDSparkQuaRotEmbeddingDispatch(CustomTestCase):
                 model._glm_dspark_quarot_config = object()
                 model.draft_config = SimpleNamespace(is_mla=False)
                 capture = _CaptureLayer()
+                capture.input_layernorm = nn.LayerNorm(4)
                 model.layers = nn.ModuleList([capture])
                 forwarded = []
 

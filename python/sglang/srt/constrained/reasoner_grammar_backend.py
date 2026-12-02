@@ -22,7 +22,7 @@ import torch
 from transformers import PreTrainedTokenizer, PreTrainedTokenizerFast
 
 from sglang.srt.environ import envs
-from sglang.srt.parser.reasoning_parser import ReasoningParser
+from sglang.srt.parser.reasoning_parser import ErgoReasoningDetector, ReasoningParser
 from sglang.srt.parser.response_template import ResponseTemplateReasoningDetector
 from sglang.srt.utils.token_sequence_matcher import TokenSequenceMatcher
 
@@ -397,7 +397,7 @@ class ReasonerGrammarObject(BaseGrammarObject):
         return self.apply_vocab_mask_fn
 
     def copy(self):
-        new_obj = ReasonerGrammarObject(
+        new_obj = type(self)(
             grammar=self.grammar.copy() if self.grammar is not None else None,
             think_end_ids=self.think_end_ids,
             think_excluded_token_ids=self.think_excluded_token_ids,
@@ -446,6 +446,37 @@ class ReasonerGrammarObject(BaseGrammarObject):
             self._finished = finished
 
 
+class ErgoReasonerGrammarObject(ReasonerGrammarObject):
+    """Strict thinking for Ergo requires a non-empty reasoning block.
+
+    The reasoning close ``<ctrl2>`` is masked until at least one reasoning token
+    has been generated. When the thinking budget is exhausted the close is
+    allowed regardless, so the block always terminates.
+    """
+
+    def fill_vocab_mask(self, vocab_mask: torch.Tensor, idx: int) -> None:
+        super().fill_vocab_mask(vocab_mask, idx)
+        if (
+            self.enable_token_filter
+            and self._block_is_empty()
+            and self._can_think_more()
+        ):
+            self.token_filter_fn(
+                vocab_mask,
+                list(self.think_end_ids),
+                idx,
+                is_allowed=False,
+                reset_vocab_mask=False,
+            )
+
+    def _block_is_empty(self) -> bool:
+        return (
+            self._is_thinking()
+            and self._matched_think_end_tokens == 0
+            and self.tokens_in_think == len(self._opening)
+        )
+
+
 class ReasonerGrammarBackend(BaseGrammarBackend):
     def __init__(
         self,
@@ -492,6 +523,11 @@ class ReasonerGrammarBackend(BaseGrammarBackend):
                     "by the tokenizer."
                 )
         self._enable_strict_thinking = enable_strict_thinking
+        self._grammar_object_cls = (
+            ErgoReasonerGrammarObject
+            if isinstance(detector, ErgoReasoningDetector)
+            else ReasonerGrammarObject
+        )
         self._answer_frame = reasoning_parser.detector.get_answer_frame()
         if self._answer_frame is not None:
             self.grammar_backend.reserve_framing_tokens(
@@ -521,11 +557,16 @@ class ReasonerGrammarBackend(BaseGrammarBackend):
         tokenizer: Union[PreTrainedTokenizer, PreTrainedTokenizerFast],
     ) -> Optional[List[int]]:
         excluded_ids = []
-        if (not self.enable_strict_thinking) or (
-            not reasoning_parser.detector.think_excluded_tokens
-        ):
+        if not self.enable_strict_thinking:
             return None
-        for token in reasoning_parser.detector.think_excluded_tokens:
+        detector = reasoning_parser.detector
+        get_excluded_ids = getattr(detector, "get_think_excluded_token_ids", None)
+        if get_excluded_ids is not None:
+            # A detector framing by token ids names them; no text encodes to them.
+            return get_excluded_ids(tokenizer) or None
+        if not detector.think_excluded_tokens:
+            return None
+        for token in detector.think_excluded_tokens:
             new_ids = tokenizer.encode(token, add_special_tokens=False)
             if not new_ids:
                 raise ValueError(
@@ -548,7 +589,7 @@ class ReasonerGrammarBackend(BaseGrammarBackend):
                 move_vocab_mask_fn=self.grammar_backend.move_vocab_mask,
                 apply_vocab_mask_fn=self.grammar_backend.apply_vocab_mask,
             )
-        obj = ReasonerGrammarObject(
+        obj = self._grammar_object_cls(
             grammar=grammar,
             think_end_ids=self.think_end_ids,
             think_excluded_token_ids=self.think_excluded_token_ids,
