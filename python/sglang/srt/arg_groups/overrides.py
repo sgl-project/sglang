@@ -946,6 +946,15 @@ _DEEPSEEK_FAMILY_ARCHS = frozenset(
 )
 
 
+def _serves_float16(hf_config: Any, view: Any) -> bool:
+    """Whether the model loads in float16, the dtype ModelConfig resolves."""
+    import torch
+
+    from sglang.srt.configs.model_config import _get_and_verify_dtype
+
+    return _get_and_verify_dtype(hf_config, view.dtype) == torch.float16
+
+
 @register_post_process
 def _deepseek_moe_quant_resolution(view: Any) -> dict:
     """Resolve DeepSeek MoE quantization after DSA has read the input quantization."""
@@ -1005,7 +1014,8 @@ def _deepseek_moe_quant_resolution(view: Any) -> dict:
                 quantization
                 in ["fp8", "modelopt_fp8", "modelopt_fp4", "modelopt_mixed"]
                 or is_kimi_k2_k25_thinking_int4
-                or quantization is None
+                # The unquantized trtllm MoE kernels are BF16 only.
+                or (quantization is None and not _serves_float16(hf_config, view))
             )
         ):
             overrides["moe_runner_backend"] = "flashinfer_trtllm"
@@ -1503,6 +1513,11 @@ def _mla_kv_cache_dtype_checks(view: Any) -> dict:
         if view.kv_cache_dtype not in ["fp8_e4m3", "bf16", "auto"]:
             raise ValueError(
                 "TensorRT-LLM MLA backend only supports kv-cache-dtype of fp8_e4m3, bf16, or auto."
+            )
+        if view.dtype in ("float16", "half"):
+            raise ValueError(
+                "TensorRT-LLM MLA backend does not support --dtype float16; use "
+                "--dtype bfloat16 or another attention backend."
             )
     return {}
 
