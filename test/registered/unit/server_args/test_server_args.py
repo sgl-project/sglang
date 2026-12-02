@@ -4577,9 +4577,10 @@ class TestDeepEPv2Args(CustomTestCase):
         )
         handle_a2a_moe(args)
 
-    def test_legacy_deepep_low_latency_rejects_float16(self):
-        # DeepEP low-latency dispatch asserts BF16 input at decode graph capture.
-        for mode in ("auto", "low_latency"):
+    def test_legacy_deepep_rejects_float16(self):
+        # DeepEP dispatch/combine are BF16-only in every mode; FP16 crashed at
+        # decode graph capture (low_latency) or the first post-MoE norm (normal).
+        for mode in ("auto", "low_latency", "normal"):
             for dtype in ("float16", "half"):
                 with self.subTest(mode=mode, dtype=dtype):
                     args = self._args(

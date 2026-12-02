@@ -458,12 +458,11 @@ def handle_a2a_moe(server_args: Any):
         )
 
     if a2a_backend == "deepep":
-        # DeepEP low-latency dispatch asserts BF16 activations at the first
-        # decode (CUDA graph capture), long after startup.
-        if cfg.deepep_mode != "normal" and cfg.dtype in ("float16", "half"):
+        # FP16 fails in every DeepEP mode: low-latency asserts BF16 at decode graph
+        # capture; normal mode hits a dtype mismatch at the first post-MoE add-norm.
+        if cfg.dtype in ("float16", "half"):
             raise ValueError(
-                "DeepEP low-latency dispatch (--deepep-mode "
-                f"{cfg.deepep_mode}) does not support float16 activations; "
+                "--moe-a2a-backend deepep does not support float16 activations; "
                 "use --dtype bfloat16."
             )
         if cfg.moe_runner_backend == "flashinfer_cutedsl":
