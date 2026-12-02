@@ -388,7 +388,7 @@ class MooncakeDirectLinker(UnifiedCacheLinker):
         return results
 
     def lookup(self, rid: str, transfers: list[PoolTransfer]) -> list[int]:
-        if self.pp_stage_suffixes is not None:
+        if self.pp_stage_suffixes is not None and self.pp_rank == 0:
             return self.lookup_many([(rid, transfers)])[0]
         expanded = self.pool_group.resolve_transfers(transfers)
         if not expanded:

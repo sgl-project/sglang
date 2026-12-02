@@ -3937,7 +3937,7 @@ class Scheduler(
         # stages match within it. True when the request awaits the batched probe.
         if get_parallel().pp_rank != 0:
             req.external_cache_hit_length = recv_req.external_cache_hit_length
-            req.external_cache_store_hit = recv_req.external_cache_store_hit
+            req.external_cache_store_start = recv_req.external_cache_store_start
             # Matching mutates the tree, so every stage replays PP0's arrival match.
             req.init_next_round_input(self.tree_cache, cow_mamba=False)
             return False
@@ -3959,7 +3959,7 @@ class Scheduler(
     @staticmethod
     def _publish_pp_linker_boundary(req: Req, recv_req) -> None:
         recv_req.external_cache_hit_length = req.external_cache_hit_length
-        recv_req.external_cache_store_hit = req.external_cache_store_hit
+        recv_req.external_cache_store_start = req.external_cache_store_start
         req.pp_external_boundary_frozen = True
 
     def _can_batch_linker_ingress_request(self, recv_req) -> bool:

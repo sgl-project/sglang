@@ -471,6 +471,12 @@ class UnifiedCacheLinkerWrapper:
             key = key[:known_hit_len]
         if device_hit_len >= len(key):
             return result
+        if known_hit_len is not None:
+            # PP0 probed the store only from where its device prefix ended; a
+            # tail starting before that is recomputed, never loaded unprobed.
+            store_start = req.external_cache_store_start
+            if store_start is None or device_hit_len < store_start:
+                return result
 
         tail_hashes = self._tail_hashes(key, result, device_hit_len)
         if not tail_hashes:
@@ -493,9 +499,6 @@ class UnifiedCacheLinkerWrapper:
             transfers=lookup_transfers,
         )
         if known_hit_len is not None:
-            # Also covers a device prefix evicted since PP0 published.
-            req.external_cache_store_hit = True
-            req.pp_linker_verdict_end = known_hit_len
             return self._apply_prepared_match(prepared, len(tail_hashes))
         if self._ingress_match_capture is not None:
             self._ingress_match_capture.append(prepared)
@@ -525,7 +528,7 @@ class UnifiedCacheLinkerWrapper:
                 req.external_cache_hit_length or 0,
                 prepared.device_hit_len + hit_pages * page,
             )
-            req.external_cache_store_hit = True
+            req.external_cache_store_start = prepared.device_hit_len
         if hit_pages == 0:
             return result
         hit_tokens = hit_pages * page

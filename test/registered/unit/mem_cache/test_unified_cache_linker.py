@@ -1124,6 +1124,35 @@ class TestUnifiedCacheLinkerPythonBackend(
         self.assertEqual(match.host_hit_length, len(tokens))
         consumer.linker.release_request(req.cache_request_handle)
 
+    def test_pp_published_boundary_loads_only_the_probed_store_range(self):
+        cfg = CacheConfig(page_size=2, kv_size=64, max_context_len=64)
+        self.cfg = cfg
+        stored_keys = defaultdict(set)
+        producer, producer_allocator, producer_req_pool = build_fixture(cfg)
+        producer_linker = _InMemoryUnifiedCacheLinker(stored_keys)
+        producer.init_cache_linker(producer_linker)
+        tokens = list(range(1, 9))
+        self._insert(producer, producer_allocator, producer_req_pool, tokens)
+        producer_linker.complete_next_offload(True)
+        producer.check_hicache_events()
+
+        consumer, _, consumer_req_pool = build_fixture(cfg)
+        consumer_linker = _InMemoryUnifiedCacheLinker(stored_keys)
+        consumer.init_cache_linker(consumer_linker)
+        consumer.pp_size, consumer.pp_rank = 2, 1
+        key = RadixKey(array("q", tokens))
+        for store_start, host_hit_length in ((None, 0), (4, 0), (0, len(tokens))):
+            req = self._make_req(consumer_req_pool)
+            req.external_cache_hit_length = len(tokens)
+            req.external_cache_store_start = store_start
+            match = consumer.match_prefix(MatchPrefixParams(key=key, req=req))
+            self.assertEqual(match.device_prefix_len, 0)
+            self.assertEqual(match.host_hit_length, host_hit_length)
+            self.assertEqual(consumer.linker.has_hit(req.rid), bool(host_hit_length))
+            self.assertEqual(req.pp_linker_verdict_end, 0)
+            consumer.linker.release_request(req.cache_request_handle)
+        self.assertEqual(consumer_linker.lookup_calls, [])
+
     def test_failed_split_offload_retries_and_reset_releases_locks(self):
         cfg = CacheConfig(page_size=1, kv_size=64, max_context_len=64)
         self.cfg = cfg

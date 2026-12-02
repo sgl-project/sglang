@@ -506,7 +506,8 @@ class Req(ReqDllmMixin):
         # which later stages reuse instead of probing the store. None outside PP.
         self.external_cache_hit_length: Optional[int] = None
         self.pp_external_boundary_frozen = False
-        self.external_cache_store_hit = False
+        # Where the part of that prefix PP0 found in the store starts, or None.
+        self.external_cache_store_start: Optional[int] = None
         # Prefix end whose load verdict the PP ring still owes this request.
         self.pp_linker_verdict_end = 0
         self.pp_linker_verdict_pending = False
@@ -1116,7 +1117,7 @@ class Req(ReqDllmMixin):
             )
 
     def pp_linker_owed_verdict_end(self) -> int:
-        if not self.external_cache_store_hit:
+        if self.external_cache_store_start is None:
             return 0
         return self.external_cache_hit_length or 0
 

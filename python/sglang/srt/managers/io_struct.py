@@ -1342,8 +1342,9 @@ class TokenizedGenerateReqInput(BaseReq, kw_only=True):
     # Internal PP handoff: the absolute prefix boundary PP0 found in the
     # external cache; later stages reuse it instead of querying again.
     external_cache_hit_length: Optional[int] = None
-    # Internal PP handoff: part of that boundary comes from the external store.
-    external_cache_store_hit: bool = False
+    # Internal PP handoff: where the part of that boundary PP0 found in the
+    # external store starts; None when the boundary lies on device.
+    external_cache_store_start: Optional[int] = None
 
     def wrap_pickle_fields(self):
         self.mm_inputs = wrap_object_fields_as_pickle(self.mm_inputs)
