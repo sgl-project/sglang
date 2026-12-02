@@ -228,6 +228,14 @@ class QuickAllReduce:
                 self.first_min_bytes,
                 self.qr_max_size,
             )
+        if self.first_min_bytes > 0 and self.qr_quant_level != QuickReduceRegime.INT4:
+            logger.warning(
+                "SGLANG_ROCM_QUICK_REDUCE_FIRST_MIN_BYTES was tuned with the INT4 codec; "
+                "with %s it replaces that codec's own minimum size and can be slower, "
+                "so measure the value for %s.",
+                self.qr_quant_level.name,
+                self.qr_quant_level.name,
+            )
         if envs.SGLANG_ROCM_QUICK_REDUCE_FIRST_MIN_BYTES.is_set():
             logger.info(
                 "SGLANG_ROCM_QUICK_REDUCE_FIRST_MIN_BYTES=%r: quick all-reduce %s goes "

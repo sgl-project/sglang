@@ -301,6 +301,21 @@ def test_quick_allreduce_first_min_bytes_logs_group_setting_on_rank_0(
     ) == logs
 
 
+@pytest.mark.parametrize("quantization,warns", [("INT8", True), ("INT4", False)])
+def test_quick_allreduce_first_min_bytes_warns_for_codec_other_than_int4(
+    monkeypatch, caplog, quantization, warns
+):
+    from sglang.srt.distributed.device_communicators import quick_all_reduce
+
+    monkeypatch.setenv("ROCM_QUICK_REDUCE_QUANTIZATION", quantization)
+    monkeypatch.setenv("ROCM_QUICK_REDUCE_MAX_SIZE_BYTES_MB", "512")
+    monkeypatch.setenv("SGLANG_ROCM_QUICK_REDUCE_FIRST_MIN_BYTES", "1048576")
+    quick_reduce = _quick_all_reduce_before_init(monkeypatch)
+    with caplog.at_level("WARNING", logger=quick_all_reduce.logger.name):
+        quick_reduce.init_quick_all_reduce()
+    assert ("tuned with the INT4 codec" in caplog.text) == warns
+
+
 @pytest.mark.parametrize("quantization", ["NONE", "INT5"])
 def test_quick_allreduce_first_min_bytes_without_quick_allreduce_warns(
     monkeypatch, caplog, quantization
