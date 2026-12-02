@@ -30,7 +30,10 @@ from sglang.srt.entrypoints.context import (
     SimpleContext,
     StreamingHarmonyContext,
 )
-from sglang.srt.entrypoints.harmony_utils import get_encoding
+from sglang.srt.entrypoints.harmony_utils import (
+    get_developer_message,
+    get_encoding,
+)
 from sglang.srt.entrypoints.openai.protocol import (
     ChatCompletionMessageGenericParam,
     MessageProcessingResult,
@@ -1221,6 +1224,41 @@ def test_streaming_harmony_context_continues_after_tool_output():
     assert final.channel == "final"
     assert final.content[0].text == "ok"
     assert context.num_output_tokens == len(call_ids) + len(final_ids)
+
+
+@pytest.mark.parametrize(
+    "description", [{}, {"description": None}, {"description": "Get the weather"}]
+)
+def test_harmony_function_tool_description_is_optional(description):
+    """Bug regression: a function tool without a description (optional in the
+    Responses API) failed harmony's ToolDescription validation with HTTP 400."""
+    request = ResponsesRequest(
+        model="x",
+        input="hi",
+        tools=[
+            {
+                "type": "function",
+                "name": "get_weather",
+                "parameters": {
+                    "type": "object",
+                    "properties": {"city": {"type": "string"}},
+                },
+                **description,
+            }
+        ],
+    )
+    message = get_developer_message(request.instructions, request.tools)
+    encoding = get_encoding()
+    rendered = encoding.decode(
+        encoding.render_conversation(Conversation.from_messages([message]))
+    )
+
+    assert "type get_weather = (_: {" in rendered
+    text = description.get("description")
+    if text:
+        assert f"// {text}\ntype get_weather" in rendered
+    else:
+        assert "{\n\ntype get_weather" in rendered
 
 
 if __name__ == "__main__":
