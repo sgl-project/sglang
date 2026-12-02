@@ -1,6 +1,7 @@
 """Nemotron Shortcut's serving setup on CPU: expert runner selection and
-routing, MXFP8 CuTe-DSL expert gates, and SDSA backend gates."""
+routing, MXFP8 CuTe-DSL expert gates, SDSA backend gates, and launch defaults."""
 
+import os
 import unittest
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -12,6 +13,8 @@ from sglang.test.test_utils import CustomTestCase, maybe_stub_sgl_kernel
 
 maybe_stub_sgl_kernel()
 
+from sglang.srt.arg_groups import nemotron_shortcut_hook  # noqa: E402
+from sglang.srt.environ import envs  # noqa: E402
 from sglang.srt.layers.attention import sdsa_backend  # noqa: E402
 from sglang.srt.layers.attention.trtllm_mha_backend import (  # noqa: E402
     TRTLLMHAAttnBackend,
@@ -205,6 +208,114 @@ class TestSdsaAttnBackendInit(CustomTestCase):
         # Top-k slots index one-token pages of a single KV head.
         with self.assertRaises(NotImplementedError):
             self._init(_runner(num_kv_heads=2))
+
+
+_PER_TOKEN = envs.SGLANG_FLASHINFER_NVFP4_PER_TOKEN_ACTIVATION.name
+_MODEL_PATH = "/models/checkpoint"
+
+
+def _launch_view(**overrides):
+    fields = dict(
+        model_path=_MODEL_PATH,
+        quantization=None,
+        _quantization_explicitly_unset=False,
+        moe_runner_backend="auto",
+        speculative_algorithm=None,
+        speculative_draft_model_path=None,
+        speculative_moe_runner_backend=None,
+        speculative_num_steps=None,
+        speculative_eagle_topk=None,
+        speculative_num_draft_tokens=None,
+    )
+    fields.update(overrides)
+    return SimpleNamespace(**fields)
+
+
+class TestLaunchDefaults(CustomTestCase):
+    """A launch with no backend flags must pick runners that have the experts'
+    soft clamp, and the MTP head's own settings."""
+
+    def _apply(
+        self,
+        *,
+        ckpt_quant="modelopt_mixed",
+        model_type="nemotron4_text",
+        env=None,
+        **flags,
+    ):
+        model_config = SimpleNamespace(
+            hf_text_config=SimpleNamespace(
+                model_type=model_type, num_nextn_predict_layers=2
+            ),
+            quantization=ckpt_quant,
+        )
+        declared = {}
+        environ = {} if env is None else {_PER_TOKEN: env}
+        with (
+            patch.dict(os.environ, environ, clear=False),
+            patch.object(
+                nemotron_shortcut_hook,
+                "resolving_view",
+                return_value=_launch_view(**flags),
+            ),
+            patch.object(
+                nemotron_shortcut_hook, "model_config_of", return_value=model_config
+            ),
+            patch.object(
+                nemotron_shortcut_hook,
+                "declare_resolution",
+                side_effect=lambda _args, _source, **fields: declared.update(fields),
+            ),
+        ):
+            if env is None:
+                os.environ.pop(_PER_TOKEN, None)
+            nemotron_shortcut_hook.apply_nemotron_shortcut_launch_defaults(None)
+            return declared, os.environ.get(_PER_TOKEN)
+
+    def test_quantized_experts_default_to_cutedsl(self):
+        for quant in ("modelopt_mixed", "mxfp8"):
+            declared, _ = self._apply(ckpt_quant=quant)
+            self.assertEqual(
+                declared,
+                dict(quantization=quant, moe_runner_backend="flashinfer_cutedsl"),
+            )
+
+    def test_bf16_experts_default_to_triton(self):
+        declared, per_token = self._apply(ckpt_quant=None)
+        self.assertEqual(declared, dict(moe_runner_backend="triton"))
+        self.assertIsNone(per_token)
+
+    def test_mtp_defaults_to_the_checkpoints_head(self):
+        declared, _ = self._apply(speculative_algorithm="EAGLE")
+        self.assertEqual(declared["speculative_draft_model_path"], _MODEL_PATH)
+        # The MTP head is unquantized in every checkpoint.
+        self.assertEqual(declared["speculative_moe_runner_backend"], "triton")
+        self.assertEqual(
+            (
+                declared["speculative_num_steps"],
+                declared["speculative_eagle_topk"],
+                declared["speculative_num_draft_tokens"],
+            ),
+            (2, 1, 3),
+        )
+
+    def test_explicit_flags_and_other_models_are_left_alone(self):
+        declared, _ = self._apply(
+            quantization="modelopt_mixed",
+            moe_runner_backend="marlin",
+            speculative_algorithm="EAGLE",
+            speculative_draft_model_path="/draft",
+            speculative_moe_runner_backend="flashinfer_cutedsl",
+            speculative_num_steps=3,
+        )
+        self.assertEqual(declared, {})
+        self.assertEqual(self._apply(model_type="other"), ({}, None))
+
+    def test_nvfp4_experts_on_cutedsl_default_to_per_token(self):
+        self.assertEqual(self._apply()[1], "True")
+        self.assertEqual(self._apply(ckpt_quant="modelopt_fp4")[1], "True")
+        self.assertIsNone(self._apply(ckpt_quant="mxfp8")[1])
+        self.assertEqual(self._apply(env="0")[1], "0")
 
 
 if __name__ == "__main__":
