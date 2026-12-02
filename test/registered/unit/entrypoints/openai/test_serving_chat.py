@@ -5212,6 +5212,29 @@ class KimiK3ThinkingTestCase(unittest.TestCase):
         self.chat._process_messages(request, is_multimodal=False)
         return self.tm.tokenizer.apply_chat_template.call_args.kwargs
 
+    def _use_model_type(self, model_type):
+        self.tm.model_config.hf_config.model_type = model_type
+        _use_chat_encoding(self.chat, "kimi_k3")
+
+    def test_medium_effort_maps_to_a_level_the_encoder_accepts(self):
+        # The K3 and K3.1 encoders (encoding_k3.py) assert that thinking_effort
+        # is one of low/high/max, so "medium" must be mapped before them.
+        for model_type in ("kimi_k3", "kimi_k31"):
+            with self.subTest(model_type=model_type):
+                self._use_model_type(model_type)
+                kwargs = self._template_kwargs(reasoning_effort="medium")
+                self.assertEqual(kwargs["thinking_effort"], "high")
+
+    def test_k31_rejects_medium_thinking_effort_kwarg(self):
+        self._use_model_type("kimi_k31")
+        request = ChatCompletionRequest(
+            model="x",
+            messages=self.MESSAGES,
+            chat_template_kwargs={"thinking_effort": "medium"},
+        )
+        with self.assertRaisesRegex(ValueError, "thinking_effort must be one of"):
+            self.chat._process_messages(request, is_multimodal=False)
+
     def test_keep_is_accepted(self):
         request = ChatCompletionRequest(
             model="x", messages=self.MESSAGES, thinking={"keep": "none"}
