@@ -45,6 +45,7 @@ from sglang.srt.disaggregation.mori.buffers import (
 )
 from sglang.srt.disaggregation.mori.transport import (
     MoriHandle,
+    MoriPostError,
     MoriRemoteBuffers,
     MoriTransport,
 )
@@ -362,6 +363,8 @@ class _SubmissionLocal(threading.local):
     """
 
     statuses: Optional[List[MoriHandle]] = None
+    # Copies a coalescing submission has queued for one peer but not posted yet.
+    copies: Optional[List[Copy]] = None
 
 
 class MoriKVManager(CommonKVManager):
@@ -375,6 +378,7 @@ class MoriKVManager(CommonKVManager):
     # is tagged. Mori has always shipped the failure reason with it.
     kv_status_msg_tag = MORI_GUARD
     kv_status_msg_carries_reason = True
+    _coalesce_transfers = False
 
     def __init__(
         self,
@@ -402,6 +406,7 @@ class MoriKVManager(CommonKVManager):
         self._send_aux_rdma = envs.SGLANG_MORI_SEND_AUX_RDMA.get()
         self._register_local_buffers()
         if self.disaggregation_mode == DisaggregationMode.PREFILL:
+            self._coalesce_transfers = envs.SGLANG_OPT_MORI_COALESCE_TRANSFERS.get()
             self._num_shards = max(1, envs.SGLANG_MORI_TRANSFER_SHARDS.get())
             self._transfer_queues: List[FastQueue] = [
                 FastQueue() for _ in range(self._num_shards)
@@ -587,6 +592,8 @@ class MoriKVManager(CommonKVManager):
 
         if self._should_skip_transfer(room):
             if not self.enable_deferred_decode_kv_release:
+                # No drainer in this mode: the writes settle before their handles drop.
+                self.transport.wait(statuses)
                 return True
             # Aborted after submit: the writes must still quiesce before the ACK,
             # but that wait belongs to the drainer, not this shard worker.
@@ -633,17 +640,6 @@ class MoriKVManager(CommonKVManager):
         return failure_reason, is_quiescent
 
     def _submit_transfer_chunk(self, kv_chunk: TransferKVChunk) -> List[MoriHandle]:
-        if not self.enable_deferred_decode_kv_release:
-            return self._submit_kv_transfer(
-                kv_chunk.room,
-                kv_chunk.prefill_kv_indices,
-                kv_chunk.index_slice,
-                kv_chunk.is_last_chunk,
-                aux_index=kv_chunk.prefill_aux_index,
-                state_indices=kv_chunk.state_indices,
-                num_kv_tokens=kv_chunk.num_kv_tokens,
-            )
-
         self._submission_local.statuses = []
         try:
             return self._submit_kv_transfer(
@@ -656,9 +652,14 @@ class MoriKVManager(CommonKVManager):
                 num_kv_tokens=kv_chunk.num_kv_tokens,
             )
         except Exception as exc:
+            statuses = list(self._submission_local.statuses)
+            if not self.enable_deferred_decode_kv_release:
+                # No drainer in this mode: the posted writes settle here, before
+                # their handles are dropped.
+                self.transport.wait(statuses)
+                raise
             raise _MoriTransferSubmissionError(
-                f"Transfer submission failed: {exc}",
-                list(self._submission_local.statuses),
+                f"Transfer submission failed: {exc}", statuses
             ) from exc
         finally:
             self._submission_local.statuses = None
@@ -1199,7 +1200,22 @@ class MoriKVManager(CommonKVManager):
         if not len(plan):
             return []
 
-        statuses = [self.transport.write(remote=remote, src=src, dst=dst, ranges=plan)]
+        copy = Copy(src=src, dst=dst, ranges=plan)
+        copies = self._submission_local.copies
+        if copies is not None:
+            copies.append(copy)
+            return []
+        return self._post_copies(remote=remote, copies=[copy])
+
+    def _post_copies(
+        self, remote: MoriRemoteBuffers, copies: List[Copy]
+    ) -> List[MoriHandle]:
+        try:
+            statuses = self.transport.write_all(remote=remote, copies=copies)
+        except MoriPostError as exc:
+            # The copies posted before the one that raised stay tracked.
+            self._record_submitted_statuses(exc.handles)
+            raise
         self._record_submitted_statuses(statuses)
         return statuses
 
@@ -1506,9 +1522,7 @@ class MoriKVManager(CommonKVManager):
                     ),
                 )
             )
-        statuses = self.transport.write_all(remote=peer.remote, copies=copies)
-        self._record_submitted_statuses(statuses)
-        return statuses
+        return self._post_copies(remote=peer.remote, copies=copies)
 
     def send_aux_tcp(
         self,
@@ -1982,6 +1996,9 @@ class MoriKVManager(CommonKVManager):
         for target in targets:
             info = target.info
             peer_info = target.peer_info
+            if self._coalesce_transfers:
+                # Set for every peer, so a list left behind by a raise is never reused.
+                self._submission_local.copies = []
 
             if not info.is_dummy:
                 if peer_info.requires_dcp_relayout:
@@ -2013,6 +2030,17 @@ class MoriKVManager(CommonKVManager):
                 result_statuses.extend(
                     self.send_state(peer_info, state_indices, info.dst_state_indices)
                 )
+
+            if self._coalesce_transfers:
+                copies = self._submission_local.copies
+                self._submission_local.copies = None
+                if copies:
+                    result_statuses.extend(
+                        self._post_copies(
+                            remote=self._peers[peer_info.engine_key].remote,
+                            copies=copies,
+                        )
+                    )
 
             if (
                 is_last_chunk
