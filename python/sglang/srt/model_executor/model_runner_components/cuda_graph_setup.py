@@ -35,6 +35,7 @@ from sglang.srt.model_executor.graph_memory_usage import (
 )
 from sglang.srt.model_executor.graph_shared_output import GraphSharedOutput
 from sglang.srt.model_executor.hook_manager import register_forward_hooks
+from sglang.srt.model_executor.model_interfaces import DecoderTailGraphCapture
 from sglang.srt.model_executor.runner import (
     EagerRunner,
     PrefillCudaGraphRunner,
@@ -464,6 +465,25 @@ def capture_cuda_graphs(
             memory_phase=decode_phase,
             memory_usage_gb=0,
             capture_time=0,
+        )
+
+    # Tail graphs are independent of the outer prefill graph. Capture them
+    # after the ordinary runners, before hooks and init-finished publication.
+    # DSpark drafts need not expose a target model body. Keep this optional
+    # target-only step out of draft/deferred setup and standalone models.
+    if (
+        not model_runner.is_draft_worker
+        and not defer_distributed_setup
+        and isinstance(model_runner.model, DecoderTailGraphCapture)
+    ):
+        memory_gb, seconds = model_runner.model.capture_decoder_tail_graphs(
+            model_runner, eager_runner, prefill.runner
+        )
+        prefill = GraphCapture(
+            runner=prefill.runner,
+            memory_phase=prefill.memory_phase,
+            memory_usage_gb=prefill.memory_usage_gb + memory_gb,
+            capture_time=prefill.capture_time + seconds,
         )
 
     if finalize:
