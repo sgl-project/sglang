@@ -218,6 +218,29 @@ class TestReceiverControlMessages(CustomTestCase):
         receiver._connect_to_bootstrap_server = connect
         return receiver, sent
 
+    def test_mori_rdma_uses_registered_decode_stride(self):
+        receiver, _ = self._make_receiver("mori")
+        decode = receiver.kv_mgr
+        decode.kv_args.aux_item_lens = [128]
+        frames = decode.build_receiver_registration_message()
+        mori_conn = "sglang.srt.disaggregation.mori.conn"
+        with (
+            patch(f"{mori_conn}.EngineDesc.unpack", create=True),
+            patch(f"{mori_conn}.MemoryDesc.unpack", create=True),
+        ):
+            info = self.mori_registration_type.from_zmq(frames[1:])
+
+        sender, _ = self._make_receiver("mori")
+        prefill = sender.kv_mgr
+        prefill._peers = {
+            info.engine_key: SimpleNamespace(keys=decode._local_keys, remote=object())
+        }
+        prefill._submission_local = SimpleNamespace(statuses=None)
+        prefill.transport.write_all = Mock(return_value=[])
+        prefill.send_aux_rdma(info, prefill_aux_index=2, dst_aux_index=1, room=17)
+        (copy,) = prefill.transport.write_all.call_args.kwargs["copies"]
+        self.assertEqual(copy.ranges.tolist(), [[128, 128, 64]])
+
     def test_registration_wire_is_preserved_for_all_peers(self):
         """Registration refactors must preserve each backend's legacy frame layout."""
         ptr = struct.pack("Q", 0x1000)
@@ -312,12 +335,10 @@ class TestReceiverControlMessages(CustomTestCase):
                 receiver.kv_mgr.customized_info_enabled = enabled
                 receiver.kv_mgr.exchange_aux_item_lens = exchange
                 expected_frames = list(expected[backend])
-                # aux_item_lens is empty when disabled. It follows aux_ptrs, or is
-                # the last frame on mori, whose older prefills read frames by index.
-                aux_item_lens = struct.pack("Q", 64) if exchange else b""
                 if backend == "mori":
-                    expected_frames.append(aux_item_lens)
+                    expected_frames.append(struct.pack("<Q", 64))
                 else:
+                    aux_item_lens = struct.pack("Q", 64) if exchange else b""
                     expected_frames.insert(
                         expected_frames.index(aux) + 1, aux_item_lens
                     )
@@ -333,7 +354,9 @@ class TestReceiverControlMessages(CustomTestCase):
                         patch(f"{mori_conn}.MemoryDesc.unpack", create=True),
                     ):
                         info = self.mori_registration_type.from_zmq(frames[1:])
-                    self.assertEqual(info.dst_aux_item_lens, [64] if exchange else None)
+                        legacy = self.mori_registration_type.from_zmq(frames[1:-1])
+                    self.assertEqual(info.dst_aux_item_lens, [64])
+                    self.assertIsNone(legacy.dst_aux_item_lens)
                     self.assertEqual(info.dst_kv_layer_ids, [7])
                     continue
                 if backend == "nixl":

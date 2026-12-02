@@ -2055,8 +2055,7 @@ class CommonKVManager(BaseKVManager):
         wire = state_wire(self.kv_args)
         if wire:
             payload["state_wire"] = wire
-        if self.exchange_aux_item_lens:
-            payload["aux_item_lens"] = self._required_aux_item_lens()
+        payload["aux_item_lens"] = self._required_aux_item_lens()
 
         if envs.SGLANG_RUST_SERVER.get() and self.attn_dp_size > 1:
             topology_rows = get_parallel().world_group.all_gather_object(payload)

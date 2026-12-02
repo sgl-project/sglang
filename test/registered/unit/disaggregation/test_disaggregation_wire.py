@@ -956,7 +956,7 @@ class TestDisaggregationWire(unittest.TestCase):
             state_types=None,
         )
         for exchange, checksum, expected_aux in (
-            (False, False, None),
+            (False, False, [8, 64, 128, 64, 64]),
             (True, False, [8, 64, 128, 64, 64]),
             (True, True, [8, 64, 128, 64]),
         ):
@@ -972,10 +972,7 @@ class TestDisaggregationWire(unittest.TestCase):
             ):
                 reg_mgr.register_to_bootstrap()
             sent = put_mock.call_args.kwargs["json"]
-            if expected_aux is None:
-                self.assertNotIn("aux_item_lens", sent)
-            else:
-                self.assertEqual(sent["aux_item_lens"], expected_aux)
+            self.assertEqual(sent["aux_item_lens"], expected_aux)
 
         def init_receiver(
             *,
@@ -1067,7 +1064,16 @@ class TestDisaggregationWire(unittest.TestCase):
                 True,
             ),
             (
-                "neither exchanges",
+                "decode-only DSA row precedes the room marker at default settings",
+                {
+                    "prefill_aux": [64] * hidden_states + [64, 64],
+                    "decode_aux": [64] * hidden_states + [64, 128, 64],
+                    "decode_exchange": False,
+                },
+                False,
+            ),
+            (
+                "legacy prefill omits sizes at default settings",
                 {
                     "prefill_aux": None,
                     "decode_aux": [8, 64, 128, 64],

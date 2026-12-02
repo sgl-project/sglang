@@ -2118,12 +2118,8 @@ class MoriKVManager(CommonKVManager):
             dcp_rank,
             packed_state_layer_ids,
             packed_kv_layer_ids,
-            (
-                struct.pack(
-                    f"<{len(self.kv_args.aux_item_lens)}Q", *self.kv_args.aux_item_lens
-                )
-                if self.exchange_aux_item_lens
-                else b""
+            struct.pack(
+                f"<{len(self.kv_args.aux_item_lens)}Q", *self.kv_args.aux_item_lens
             ),
         ]
 
