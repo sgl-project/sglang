@@ -1,4 +1,6 @@
 import unittest
+from array import array
+from http import HTTPStatus
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
@@ -11,6 +13,7 @@ from sglang.srt.layers.logits_processor import (
     SamplingMaskOutput,
     SamplingMaskStatus,
 )
+from sglang.srt.managers.schedule_batch import FINISH_ABORT, Req
 from sglang.srt.managers.scheduler_components.batch_result_processor import (
     SchedulerBatchResultProcessor,
 )
@@ -18,6 +21,7 @@ from sglang.srt.managers.utils import GenerationBatchResult
 from sglang.srt.model_executor.forward_batch_info import CaptureHiddenMode
 from sglang.srt.runtime_context import get_context
 from sglang.srt.sampling.sampling_mask import SamplingMaskRows
+from sglang.srt.sampling.sampling_params import SamplingParams
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
@@ -486,6 +490,56 @@ class TestSamplingMaskStatusErrors(CustomTestCase):
         )
         self.assertEqual(invalid.status_code, 500)
         self.assertEqual(invalid.err_type, "InternalServerError")
+
+    def test_admission_abort_without_sampling_mask_keeps_its_error(self):
+        """An over-long prompt leaves no room to generate (max_new_tokens 0), so
+        its abort stub runs prefill-only and the sampler returns no mask."""
+        processor = _make_processor(self)
+        req = Req(
+            rid="over-long",
+            origin_input_text="",
+            origin_input_ids=array("q", range(16)),
+            sampling_params=SamplingParams(max_new_tokens=0),
+            return_sampling_mask=True,
+        )
+        with patch(
+            "sglang.srt.managers.schedule_batch.get_parallel",
+            return_value=SimpleNamespace(tp_rank=0),
+        ):
+            req.set_finish_with_abort("Input length exceeds the maximum.")
+        batch = SimpleNamespace(
+            reqs=[req],
+            return_logprob=False,
+            return_hidden_states=False,
+            return_hidden_states_mode=CaptureHiddenMode.NULL,
+            spec_info=None,
+            prefill_stats=None,
+            dp_cooperation_info=None,
+            decoding_reqs=None,
+        )
+        result = SimpleNamespace(
+            copy_done=None,
+            auxiliary_host_output=None,
+            routed_experts_output=None,
+            indexer_topk_output=None,
+            logits_output=LogitsProcessorOutput(next_token_logits=None),
+            kv_weight_version_record=None,
+            next_token_ids=torch.zeros(1, dtype=torch.int64),
+            extend_input_len_per_req=None,
+            extend_logprob_start_len_per_req=None,
+            grammar_advanced=False,
+            can_run_cuda_graph=False,
+            skipped_output_comm=False,
+        )
+        module = "sglang.srt.managers.scheduler_components.batch_result_processor"
+        with (
+            patch(f"{module}.release_kv_cache"),
+            patch(f"{module}.checkpoint_kv_cache"),
+        ):
+            processor.process_batch_result_prefill(batch, result)
+
+        self.assertIsInstance(req.finished_reason, FINISH_ABORT)
+        self.assertEqual(req.finished_reason.status_code, HTTPStatus.BAD_REQUEST)
 
 
 class TestDecodeHiddenStateRetention(CustomTestCase):
