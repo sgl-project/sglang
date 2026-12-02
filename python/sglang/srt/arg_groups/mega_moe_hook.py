@@ -11,9 +11,36 @@ from sglang.srt.arg_groups.overrides import declare_resolution
 from sglang.srt.connector import ConnectorType
 from sglang.srt.environ import envs
 from sglang.srt.runtime_context import attn_dp_enabled_of, get_platform
-from sglang.srt.utils.common import ceil_align, parse_connector_type
+from sglang.srt.utils.common import ceil_align, ceil_div, parse_connector_type
 
 logger = logging.getLogger(__name__)
+
+# The PPU path drives DeepGEMM's MXFP4 MegaMoE kernels directly instead of the
+# MoE runner, so the build has to expose all four entry points.
+_PPU_MEGA_MOE_DEEP_GEMM_APIS = (
+    "get_symm_buffer_for_mega_moe",
+    "mega_moe_pre_dispatch",
+    "fp4_fp4_mega_moe",
+    "transform_weights_for_mega_moe",
+)
+
+
+def _require_ppu_mega_moe_deep_gemm_apis() -> None:
+    try:
+        import deep_gemm
+    except ImportError as exc:
+        raise ValueError(
+            "--moe-a2a-backend megamoe on PPU requires the PPU DeepGEMM build"
+        ) from exc
+
+    missing = [
+        name for name in _PPU_MEGA_MOE_DEEP_GEMM_APIS if not hasattr(deep_gemm, name)
+    ]
+    if missing:
+        raise ValueError(
+            "--moe-a2a-backend megamoe on PPU requires a DeepGEMM build with the "
+            "PPU MegaMoE entry points; missing: " + ", ".join(missing)
+        )
 
 
 def handle_mega_moe(server_args: ServerArgs) -> None:
@@ -33,7 +60,14 @@ def check_mega_moe_compat(server_args: ServerArgs) -> None:
             "--enable-single-batch-overlap."
         )
     platform = get_platform()
-    if not (
+    if platform.is_sail:
+        if platform.device_sm == 80:
+            # The SM80 path depends on the resolved model and quantization.
+            return
+        if platform.device_sm < 89:
+            raise ValueError("--moe-a2a-backend megamoe on PPU requires SM89 or newer.")
+        _require_ppu_mega_moe_deep_gemm_apis()
+    elif not (
         (platform.is_cuda and (platform.is_sm90 or platform.is_sm100))
         or platform.is_hip
     ):
@@ -50,8 +84,12 @@ MEGA_MOE_NO_FALLBACK_ARCHS = frozenset(
     {
         "DeepseekV4ForCausalLM",
         "KimiK31ForConditionalGeneration",
+        "GlmMoeDsaForCausalLM",
+        "Glm5NextForConditionalGeneration",
         "InternS2PreviewForConditionalGeneration",
         "MellumForCausalLM",
+        "MiniMaxM3SparseForCausalLM",
+        "MiniMaxM3SparseForConditionalGeneration",
         "Qwen2MoeForCausalLM",
         "Qwen3MoeForCausalLM",
         "Qwen3NextForCausalLM",
@@ -79,14 +117,44 @@ def validate_mega_moe_token_budget_for_model(server_args: ServerArgs) -> None:
     if cfg.moe_a2a_backend != "megamoe" or cfg.encoder_only:
         return
     validate_flydsl_decode_capacity(server_args)
-    if parse_connector_type(cfg.model_path) == ConnectorType.INSTANCE:
+    platform = get_platform()
+    sm80_int8 = platform.is_sail and platform.device_sm == 80
+    remote_instance = parse_connector_type(cfg.model_path) == ConnectorType.INSTANCE
+    if sm80_int8 and (remote_instance or cfg.load_format == "remote_instance"):
+        raise ValueError(
+            "PPU SM80 INT8 MegaMoE does not support remote instance loading."
+        )
+    if remote_instance:
         return
     model_config = model_config_of(server_args)
+    if sm80_int8:
+        if not (
+            model_config.hf_config.model_type == "deepseek_v41"
+            and model_config.quantization == "w8a8_int8"
+            and not model_config.is_fp4_experts
+        ):
+            raise ValueError(
+                "--moe-a2a-backend megamoe on PPU SM80 requires DeepSeek-V4.1 "
+                "with INT8 experts and --quantization w8a8_int8."
+            )
+        from sglang.srt.layers.moe.mega_moe_sm80 import (
+            require_sm80_int8_mega_moe_apis,
+        )
+
+        require_sm80_int8_mega_moe_apis()
+
     model_arch = model_config.hf_config.architectures[0]
-    if mega_moe_needs_token_budget(
+    qwen_interleave = (
+        model_arch == "Qwen4ExpForConditionalGeneration"
+        and cfg.enable_prefill_cp
+        and cfg.cp_strategy == "interleave"
+    )
+    if qwen_interleave or mega_moe_needs_token_budget(
         model_arch, model_config.hf_quant_config, cfg.quantization
     ):
-        validate_mega_moe_token_budget(server_args, model_arch)
+        validate_mega_moe_token_budget(
+            server_args, model_arch, require_eager_decode_bound=sm80_int8
+        )
 
 
 def mega_moe_decode_tokens_per_rank(cfg) -> int:
@@ -156,7 +224,12 @@ def validate_flydsl_decode_capacity(server_args: ServerArgs) -> None:
         )
 
 
-def validate_mega_moe_token_budget(server_args: ServerArgs, model_label: str) -> None:
+def validate_mega_moe_token_budget(
+    server_args: ServerArgs,
+    model_label: str,
+    *,
+    require_eager_decode_bound: bool = False,
+) -> None:
     cfg = resolving_view(server_args)
     if cfg.moe_a2a_backend != "megamoe":
         return
@@ -166,15 +239,23 @@ def validate_mega_moe_token_budget(server_args: ServerArgs, model_label: str) ->
     max_tokens_per_rank = (
         envs.SGLANG_OPT_DEEPGEMM_MEGA_MOE_NUM_MAX_TOKENS_PER_RANK.get()
     )
+    minimax = model_label in (
+        "MiniMaxM3SparseForCausalLM",
+        "MiniMaxM3SparseForConditionalGeneration",
+    )
     if cfg.disaggregation_mode != "prefill":
         decode_tokens = mega_moe_decode_tokens_per_rank(cfg)
+        if (minimax or require_eager_decode_bound) and cfg.max_running_requests is None:
+            raise ValueError(
+                f"{model_label} MegaMoE needs --max-running-requests to bound eager decode / verify rows."
+            )
         if (
-            model_label == "KimiK31ForConditionalGeneration"
-            and cfg.max_running_requests is not None
-        ):
-            # Kimi repacks its experts at load and has no oversized eager fallback.
+            minimax
+            or require_eager_decode_bound
+            or model_label == "KimiK31ForConditionalGeneration"
+        ) and cfg.max_running_requests is not None:
             eager_requests = ceil_align(
-                cfg.max_running_requests // cfg.attn_dp_size,
+                max(1, cfg.max_running_requests // cfg.attn_dp_size),
                 cfg.tp_size // cfg.attn_dp_size,
             )
             tokens_per_request = (
@@ -182,13 +263,17 @@ def validate_mega_moe_token_budget(server_args: ServerArgs, model_label: str) ->
                 if cfg.speculative_algorithm
                 else 1
             )
+            if require_eager_decode_bound and cfg.speculative_algorithm:
+                tokens_per_request = max(
+                    tokens_per_request, cfg.speculative_eagle_topk or 1
+                )
             decode_tokens = max(decode_tokens, eager_requests * tokens_per_request)
         if max_tokens_per_rank < decode_tokens:
             raise ValueError(
                 f"{model_label} with MegaMoE requires "
                 "SGLANG_OPT_DEEPGEMM_MEGA_MOE_NUM_MAX_TOKENS_PER_RANK to cover the "
                 "largest decode / verify forward on one rank. Current values: "
-                f"largest decode graph bucket x tokens per request = {decode_tokens}, "
+                f"required_per_rank={decode_tokens}, "
                 f"SGLANG_OPT_DEEPGEMM_MEGA_MOE_NUM_MAX_TOKENS_PER_RANK="
                 f"{max_tokens_per_rank}. Raise the env var to at least "
                 f"{decode_tokens} or lower --cuda-graph-max-bs / "
@@ -213,13 +298,14 @@ def validate_mega_moe_token_budget(server_args: ServerArgs, model_label: str) ->
     from sglang.srt.configs.model_config import KIMI_K3_ARCHS
 
     kimi = model_label in KIMI_K3_ARCHS
-    if kimi:
+    if kimi or minimax:
         prefill_tokens = max(prefill_tokens, getattr(cfg, "max_prefill_tokens", 0) or 0)
         graph = cfg.cuda_graph_config.prefill if cfg.cuda_graph_config else None
         if graph is not None and graph.backend != "disabled":
             prefill_tokens = max(
                 prefill_tokens, graph.max_bs or 0, max(graph.bs or [0])
             )
+    if kimi:
         # Kimi repacks its experts at load and has no non-mega fallback, so the
         # whole prefill forward must fit the MegaMoE workspace of the EP group.
         ep_capacity = max_tokens_per_rank * (cfg.ep_size or 1)
@@ -237,7 +323,11 @@ def validate_mega_moe_token_budget(server_args: ServerArgs, model_label: str) ->
     if cfg.enable_prefill_cp:
         token_partition_size = cfg.attn_cp_size
         token_partition_name = "attn_cp_size"
-        token_alignment = token_partition_size if kimi else 1
+        qwen_interleave = (
+            model_label == "Qwen4ExpForConditionalGeneration"
+            and cfg.cp_strategy == "interleave"
+        )
+        token_alignment = token_partition_size if kimi or qwen_interleave else 1
         local_chunked_prefill_size = (
             prefill_tokens + token_partition_size - 1
         ) // token_partition_size
@@ -249,6 +339,18 @@ def validate_mega_moe_token_budget(server_args: ServerArgs, model_label: str) ->
             1,
         )
         local_chunked_prefill_size = cfg.chunked_prefill_size
+        # CP has its own padding and layout; keep its existing budget.
+        if cfg.attn_cp_size == 1 and token_alignment > 1:
+            graph = cfg.cuda_graph_config.prefill if cfg.cuda_graph_config else None
+            if graph is not None and graph.backend != "disabled" and graph.bs:
+                local_chunked_prefill_size = max(
+                    local_chunked_prefill_size, max(graph.bs)
+                )
+            token_partition_size, token_alignment = token_alignment, 1
+            token_partition_name = "attn_tp_size (after attention DP)"
+            local_chunked_prefill_size = ceil_div(
+                local_chunked_prefill_size, token_partition_size
+            )
     elif kimi and cfg.tp_size // cfg.attn_cp_size > 1:
         token_partition_size = cfg.tp_size // cfg.attn_cp_size
         token_partition_name = "attn_tp_size (SP-MoE rows)"

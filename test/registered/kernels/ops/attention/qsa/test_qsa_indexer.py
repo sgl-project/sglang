@@ -207,6 +207,204 @@ def test_fused_compress_matches_eager(
         assert_bit_comparable(pool_new.compressed, pool_ref.compressed)
 
 
+def _run_interleave_compress(indexer, pool, raw, members, rope, pending, writes):
+    from sglang.kernels.ops.attention.qsa_indexer import (
+        qsa_index_k_interleave_compress_store,
+    )
+
+    rotary = indexer.rotary_emb
+    device = raw.device
+    gathered = raw.new_zeros((4, (raw.shape[0] + 3) // 4, HEAD_DIM))
+    for rank in range(4):
+        shard = raw[rank::4, 0]
+        gathered[rank, : shard.shape[0]].copy_(shard)
+    qsa_index_k_interleave_compress_store(
+        gathered.view(-1, HEAD_DIM),
+        members,
+        rope,
+        pending,
+        pool.key_state.view(-1, HEAD_DIM),
+        pool.qsa_rope_position_buffer,
+        rotary.cos_sin_cache,
+        indexer._rope_axis_map(device),
+        indexer.k_layernorm.weight.data,
+        writes,
+        pool.compressed.view(-1, HEAD_DIM),
+        4,
+        RATIO,
+        RATIO,
+        rotary.rotary_dim,
+        indexer.k_layernorm.variance_epsilon,
+        rotary.is_neox_style,
+    )
+
+
+@pytest.mark.parametrize("compressed_dtype", [torch.bfloat16, torch.float8_e4m3fn])
+def test_interleave_compress_matches_reference(compressed_dtype):
+    device = torch.device("cuda")
+    torch.manual_seed(1)
+    rotary = _make_rotary([24, 20, 20], True, device)
+    indexer = _make_indexer(rotary, device)
+    ref = FakePool(16, 16, device, compressed_dtype=compressed_dtype)
+    actual = FakePool(16, 16, device, compressed_dtype=compressed_dtype)
+    raw = torch.randn(15, 1, HEAD_DIM, device=device, dtype=torch.bfloat16)
+    positions = torch.arange(45, device=device).reshape(3, 15)
+    rope = positions.T.contiguous()
+    members = torch.tensor([0, 8], device=device)
+    writes = torch.tensor([2, 6], dtype=torch.int32, device=device)
+    pending = torch.tensor(
+        [0, 1, 2, 3, 4, 8, 9, 10, 0, 1, 2, 3, 12, 13, 14], device=device
+    )
+    metadata = SimpleNamespace(
+        token_to_kv_pool=ref,
+        compress_member_rows=members,
+        compress_group_positions=members + RATIO - 1,
+        write_locs=writes,
+        extend_rope_matrix=rope,
+        is_cuda_graph=False,
+    )
+    indexer.update_key_state_and_compress(
+        raw, positions[0], positions, metadata, state_slots=pending
+    )
+    _run_interleave_compress(indexer, actual, raw, members, rope, pending, writes)
+    if compressed_dtype == torch.float8_e4m3fn:
+        assert_fp8_within_one_ulp(actual.compressed, ref.compressed)
+    else:
+        assert_bit_comparable(actual.compressed, ref.compressed)
+    torch.testing.assert_close(actual.key_state[RATIO:], ref.key_state[RATIO:])
+    torch.testing.assert_close(
+        actual.qsa_rope_position_buffer[RATIO:], ref.qsa_rope_position_buffer[RATIO:]
+    )
+
+
+@pytest.mark.parametrize("compressed_dtype", [torch.bfloat16, torch.float8_e4m3fn])
+@pytest.mark.parametrize("completion", ["extend", "paged"])
+def test_interleave_pending_only_then_compress(compressed_dtype, completion):
+    device = torch.device("cuda")
+    generator = torch.Generator(device=device).manual_seed(4)
+    indexer = _make_indexer(_make_rotary([24, 20, 20], True, device), device)
+    reference = FakePool(12, 8, device, compressed_dtype=compressed_dtype)
+    actual = FakePool(12, 8, device, compressed_dtype=compressed_dtype)
+    raw = torch.randn(
+        6, 1, HEAD_DIM, dtype=torch.bfloat16, device=device, generator=generator
+    )
+    rope = torch.arange(18, device=device).reshape(6, 3)
+    pending_slots = torch.tensor([0, 1, 4, 5], device=device)
+    no_members = pending_slots[:0]
+    no_writes = no_members.to(torch.int32)
+    reserved_keys = torch.full_like(actual.key_state[:RATIO], 7)
+    reserved_rope = torch.full_like(actual.qsa_rope_position_buffer[:RATIO], 11)
+    actual.key_state[:RATIO].copy_(reserved_keys)
+    actual.qsa_rope_position_buffer[:RATIO].copy_(reserved_rope)
+
+    _run_interleave_compress(
+        indexer, actual, raw[:4], no_members, rope[:4], pending_slots, no_writes
+    )
+    reference.set_qsa_key_state_buffer(0, pending_slots[2:], raw[2:4])
+    reference.set_qsa_rope_position_buffer(pending_slots[2:], rope[2:4].T)
+    torch.testing.assert_close(actual.key_state[RATIO:], reference.key_state[RATIO:])
+    torch.testing.assert_close(
+        actual.qsa_rope_position_buffer[RATIO:],
+        reference.qsa_rope_position_buffer[RATIO:],
+    )
+    torch.testing.assert_close(actual.compressed.float(), reference.compressed.float())
+
+    writes = torch.tensor([2], dtype=torch.int32, device=device)
+    group_positions = rope.new_tensor([RATIO - 1])
+    if completion == "extend":
+        # A group-aligned extend supplies all four keys in the new gather.
+        members = rope.new_tensor([0])
+        discard_slots = torch.arange(RATIO, device=device)
+        metadata = SimpleNamespace(
+            token_to_kv_pool=reference,
+            compress_member_rows=members,
+            compress_group_positions=group_positions,
+            extend_rope_matrix=rope[2:],
+            write_locs=writes,
+            is_cuda_graph=False,
+        )
+        indexer.update_key_state_and_compress(
+            raw[2:], discard_slots, rope[2:].T, metadata, state_slots=discard_slots
+        )
+        _run_interleave_compress(
+            indexer, actual, raw[2:], members, rope[2:], discard_slots, writes
+        )
+    else:
+        # Paged continuation completes the group from the ring.
+        group_slots = torch.arange(4, 8, device=device)
+        for pool in (reference, actual):
+            metadata = SimpleNamespace(
+                token_to_kv_pool=pool,
+                compress_member_rows=None,
+                compress_group_positions=group_positions,
+                compress_group_ring_locs=group_slots[None, :],
+                write_locs=writes,
+                is_cuda_graph=False,
+            )
+            indexer.update_key_state_and_compress(
+                raw[4:],
+                group_slots[-2:] % RATIO,
+                rope[4:].T,
+                metadata,
+                state_slots=group_slots[-2:],
+            )
+    assert torch.count_nonzero(reference.compressed[2].float()).item() > 0
+    if compressed_dtype == torch.float8_e4m3fn:
+        assert_fp8_within_one_ulp(actual.compressed, reference.compressed)
+    else:
+        assert_bit_comparable(actual.compressed, reference.compressed)
+    torch.testing.assert_close(actual.key_state[:RATIO], reserved_keys)
+    torch.testing.assert_close(actual.qsa_rope_position_buffer[:RATIO], reserved_rope)
+
+
+def test_prepare_qsa_compacts_mapped_slots():
+    from sglang.kernels.ops.attention.qsa_flashattn import _prepare_qsa
+
+    device = torch.device("cuda")
+    indices = torch.tensor(
+        [
+            [-1, 2, 0, 3, 1, -1, 5, 2],
+            [-1, 2, 4, 3, 1, 7, -1, 0],
+            [-1, -1, 3, 4, 5, 6, 7, 9],
+            [4, 2, -1, 0, 1, -1, -1, -1],
+        ],
+        dtype=torch.int32,
+        device=device,
+    )
+    table = torch.tensor([[2, 3, -1, 20, 5], [11, 8, 12, -1, 7]], device=device)
+    batches = torch.tensor([0, 1, 0, 1], device=device)
+    requests = torch.tensor([1, 0], device=device)
+    lengths = torch.tensor([3, 5], device=device)
+    slots = torch.full_like(indices, -1)
+    counts = torch.empty(4, dtype=torch.int32, device=device)
+    _prepare_qsa[(4,)](
+        None,
+        indices,
+        table,
+        batches,
+        requests,
+        lengths,
+        None,
+        slots,
+        counts,
+        1,
+        8,
+        table.shape[1],
+        16,
+        True,
+        False,
+        1,
+        8,
+    )
+    assert counts.tolist() == [4, 3, 0, 3]
+    assert slots.tolist() == [
+        [12, 11, 8, 12, -1, -1, -1, -1],
+        [5, 3, 2, -1, -1, -1, -1, -1],
+        [-1, -1, -1, -1, -1, -1, -1, -1],
+        [5, 2, 3, -1, -1, -1, -1, -1],
+    ]
+
+
 def test_fused_q_prep_fp8_matches_eager_cast():
     """fp8 Q from the fused prep must match the eager Q cast at the end (one ulp)."""
     device = torch.device("cuda")

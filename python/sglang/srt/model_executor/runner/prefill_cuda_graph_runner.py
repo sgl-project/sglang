@@ -366,6 +366,16 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
         return isinstance(self.model_runner.attn_backend, DeepseekSparseAttnBackend)
 
     def __init__(self, model_runner: ModelRunner):
+        prefill_backend = get_exec().graph.cuda_graph_config.prefill.backend
+        if (
+            prefill_backend == Backend.FULL
+            and model_runner.is_draft_worker
+            and is_qwen4_exp(model_runner.model_config.hf_config)
+        ):
+            raise ValueError(
+                "Qwen4 MTP draft does not support --cuda-graph-backend-prefill full; "
+                "use breakable, tc_piecewise or disabled to retain target-state fusion."
+            )
         if get_schedule().enable_mixed_chunk:
             backend = get_exec().graph.cuda_graph_config.prefill.backend
             assert backend in (Backend.BREAKABLE, Backend.FULL), (
@@ -982,6 +992,10 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
                         if embeds_name in kwargs:
                             kwargs[embeds_name] = None
                             break
+                if self._qwen_bcg_mtp_draft:
+                    mtp_input_fusion = self.model_runner.model._mtp_input_fusion
+                    if mtp_input_fusion is not None:
+                        kwargs["mtp_input_fusion"] = mtp_input_fusion
                 output = self.layer_model.forward(
                     input_ids,
                     positions,
@@ -1503,6 +1517,14 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
             and batch_size > self._captured_attn_metadata_max_bs
         ):
             return False
+        if getattr(self, "use_captured_attn_metadata", False):
+            graph_bs_limit = getattr(
+                self.model_runner.attn_backend,
+                "max_breakable_prefill_graph_batch_size",
+                None,
+            )
+            if graph_bs_limit is not None and batch_size > graph_bs_limit:
+                return False
         # LoRA replays need prepare_lora_batch's static metadata. lora_manager
         # keeps LoRA prefill eager on every rank under dp attention, so the
         # schedule-time vote derives this from enable_lora alone.
@@ -2131,6 +2153,9 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
 
         static_forward_batch = ForwardBatch(
             forward_mode=pcg_forward_mode,
+            # DP sync may relabel IDLE/DECODE as EXTEND to participate in the
+            # same graph. Eager breaks still need the logical request mode.
+            _original_forward_mode=forward_batch._original_forward_mode,
             batch_size=bs,
             input_ids=input_ids,
             input_embeds=input_embeds,
@@ -2376,8 +2401,8 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
             # text-only batches they are get_input_embeddings()(input_ids).
             # Copy them into the slot before replay so the graph sees the
             # current request's embeddings (mirrors main's BCG closure).
-            # The Qwen MTP draft passes its HC stream as inputs_embeds;
-            # its slot is registered at hidden_size * hc_count width.
+            # The Qwen MTP draft passes token embeddings as inputs_embeds;
+            # the separate HC stream stays in spec_info.hidden_states.
             if (
                 self.model_runner.pp_group.is_first_rank
                 and self.buffer_registry.has_slot("input_embeds")

@@ -15,9 +15,12 @@ from sglang.srt.environ import envs
 from sglang.srt.layers.attention.mqa_logits_utils import (
     mqa_logits_row_bytes,
     mqa_logits_rows_per_chunk,
+    sail_mqa_logits,
+    sail_paged_mqa_logits,
 )
 from sglang.srt.runtime_context import get_platform
 from sglang.srt.utils.common import ceil_align
+from sglang.srt.utils.device import get_device_sm, is_sail
 
 from .candidate_table import CANDIDATE_BLOCK_SIZE
 
@@ -27,18 +30,32 @@ def _is_sm100() -> bool:
 
 
 @functools.cache
+def _auto_bf16_index_logits() -> bool:
+    """bf16 where the ranking kernels take bf16 scores: SM100, and SAIL/PPU from
+    sm89, where the precompiled DeepSelect wheel is the bf16 top-k."""
+    if is_sail():
+        return get_device_sm() >= 89
+    return _is_sm100()
+
+
+@functools.cache
 def index_logits_dtype() -> torch.dtype:
-    """bf16 on SM100, where the reference kernels score in bf16; fp32 elsewhere.
+    """bf16 where the reference kernels score in bf16; fp32 elsewhere.
     SGLANG_OPT_DSV41_BF16_INDEX_LOGITS, when set, overrides the choice."""
     forced = envs.SGLANG_OPT_DSV41_BF16_INDEX_LOGITS.get()
-    bf16 = _is_sm100() if forced is None else forced
+    bf16 = _auto_bf16_index_logits() if forced is None else forced
     return torch.bfloat16 if bf16 else torch.float32
 
 
 @functools.cache
 def index_weights_dtype() -> torch.dtype:
-    """DeepGEMM reduces in the head weights' dtype and takes bf16 weights only on
-    SM100 with bf16 logits."""
+    """DeepGEMM reduces in the head weights' dtype: bf16 on SAIL SM89+ (MXFP4)
+    and SM100 with bf16 logits; fp32 elsewhere (or index_logits_dtype() on SAIL
+    below SM89, where int8_*_mqa_logits infer output dtype from weights)."""
+    if is_sail():
+        if get_device_sm() >= 89:
+            return torch.bfloat16
+        return index_logits_dtype()
     if index_logits_dtype() == torch.bfloat16 and _is_sm100():
         return torch.bfloat16
     return torch.float32
@@ -47,7 +64,7 @@ def index_weights_dtype() -> torch.dtype:
 def deep_gemm_paged_varlen() -> bool:
     """Whether paged DeepGEMM logits take the current API: SM100 with bf16 weights
     and logits, query rows as varlen tokens grouped by request ``indices``."""
-    return index_weights_dtype() == torch.bfloat16
+    return not is_sail() and index_weights_dtype() == torch.bfloat16
 
 
 # Width alignment of the flat logits: covers block-wise reads of up to 64 columns, and 128 B of bf16, which
@@ -123,7 +140,7 @@ def _flat_index_logits_tiles_fp8(
 
 def flat_index_logits_tiles(
     *,
-    q: tuple[torch.Tensor, torch.Tensor],
+    q: tuple[torch.Tensor, torch.Tensor] | torch.Tensor,
     kv: tuple[torch.Tensor, torch.Tensor],
     weights: torch.Tensor,
     starts: torch.Tensor,
@@ -135,19 +152,28 @@ def flat_index_logits_tiles(
     ``logits[i, j]`` scores query row ``rows.start + i`` against ``kv[starts + j]``,
     garbage past the row's ``lengths``; the width is ``max(context_lengths)``
     aligned to ``FLAT_LOGITS_WIDTH_ALIGN``."""
-    rows = q[0].shape[0]
+    is_packed = isinstance(q, tuple)
+    q_tensor = q[0] if is_packed else q
+    rows = q_tensor.shape[0]
     width = ceil_align(max(context_lengths, default=0), FLAT_LOGITS_WIDTH_ALIGN)
     if rows == 0 or width == 0:
         return
+    if is_sail():
+        max_logits_mb = envs.SGLANG_SPARSE_INDEXER_MAX_LOGITS_MB.get()
+        if max_logits_mb <= 0:
+            raise ValueError("SGLANG_SPARSE_INDEXER_MAX_LOGITS_MB must be positive")
+        # PPU obeys the same MB knob as the INT8 indexer in place of the
+        # caller's generic budget; the sliced tile is its only live logits
+        # tensor, so the planner's row accounting applies as-is.
+        budget_bytes = max_logits_mb * 1024 * 1024
     rows_per_chunk = flat_index_logits_rows_per_tile(
-        rows, width, heads=q[0].shape[1], budget_bytes=budget_bytes
+        rows, width, heads=q_tensor.shape[1], budget_bytes=budget_bytes
     )
     if flat_index_logits_widen_to_fp8():
         yield from _flat_index_logits_tiles_fp8(
             q, kv, weights, starts, lengths, width, rows_per_chunk
         )
         return
-    from deep_gemm import fp8_fp4_mqa_logits
 
     weights = weights.to(index_weights_dtype())
     if weights.dtype == torch.bfloat16:
@@ -157,23 +183,33 @@ def flat_index_logits_tiles(
         logits_kwargs = {"logits_dtype": index_logits_dtype()}
     for offset in range(0, rows, rows_per_chunk):
         tile = slice(offset, min(offset + rows_per_chunk, rows))
-        tile_starts = starts[tile]
-        yield (
-            tile,
-            fp8_fp4_mqa_logits(
+        if is_sail():
+            q_tile = (q[0][tile], q[1][tile]) if is_packed else q[tile]
+            logits = sail_mqa_logits(
+                q_tile,
+                kv,
+                weights[tile],
+                starts[tile],
+                starts[tile] + lengths[tile],
+                max_seqlen_k=width,
+            )
+        else:
+            from deep_gemm import fp8_fp4_mqa_logits
+
+            logits = fp8_fp4_mqa_logits(
                 (q[0][tile], q[1][tile]),
                 kv,
                 weights[tile],
-                tile_starts,
-                tile_starts + lengths[tile],
+                starts[tile],
+                starts[tile] + lengths[tile],
                 *logits_args,
                 **logits_kwargs,
-            ),
-        )
+            )
+        yield tile, logits
 
 
 def deep_gemm_fp4_paged_mqa_logits(
-    q_fp4: Tuple[torch.Tensor, torch.Tensor],
+    q_fp4: Tuple[torch.Tensor, torch.Tensor] | torch.Tensor,
     k_cache: torch.Tensor,
     weights: torch.Tensor,
     seq_lens: torch.Tensor,
@@ -182,12 +218,23 @@ def deep_gemm_fp4_paged_mqa_logits(
     max_seq_len: int,
     indices: Optional[torch.Tensor] = None,
 ) -> torch.Tensor:
-    """DeepGEMM paged fp4 logits; no hadamard, the reference does not apply one.
+    """DeepGEMM paged fp4/int8 logits; no hadamard, the reference does not apply one.
 
     With ``indices`` (the request of each query row, see
     :func:`deep_gemm_paged_varlen`) the rows are varlen tokens with per-row
     ``seq_lens`` / ``page_table`` and ``deep_gemm_metadata`` was built with the
     same ``indices``; without, the 0.2.3-style call."""
+    if is_sail():
+        return sail_paged_mqa_logits(
+            q_fp4,
+            k_cache,
+            weights.to(index_weights_dtype()),
+            seq_lens,
+            page_table,
+            deep_gemm_metadata,
+            max_seq_len,
+            indices=indices,
+        )
     from deep_gemm import fp8_fp4_paged_mqa_logits
 
     sl = seq_lens.to(torch.int32)
@@ -209,19 +256,34 @@ def deep_gemm_fp4_paged_mqa_logits(
 
 def sparse_logits(
     q_fp4: torch.Tensor,
-    q_sf: torch.Tensor,
+    q_sf: torch.Tensor | None,
     k_cache: torch.Tensor,
     weights: torch.Tensor,
     schedule: torch.Tensor,
     topk_blocks: int,
 ) -> torch.Tensor:
-    """bf16 logits ``[rows, topk_blocks * 8]`` of the published blocks: ``q_fp4``
-    ``[rows, 1, heads, 64]`` int8 with ``q_sf`` ``[rows, 1, heads]`` int32 (packed
-    ue8m0), ``k_cache`` ``[pages, page_size, 1, 68]`` uint8 whose page stride is
-    a multiple of 512 bytes, ``weights`` ``[rows, heads]`` bf16, ``schedule`` the
-    ``build_sparse_indexer_schedule`` of the ``topk_blocks`` published blocks."""
+    """bf16 logits ``[rows, topk_blocks * 8]`` of the published blocks.
+
+    For FP4 (``q_sf`` is not None): ``q_fp4`` ``[rows, 1, heads, 64]`` int8 with
+    ``q_sf`` ``[rows, 1, heads]`` int32 (packed ue8m0), ``k_cache``
+    ``[pages, page_size, 1, 68]`` uint8.
+    For INT8 (``q_sf`` is None, SAIL SM80): ``q_fp4`` ``[rows, 1, heads, 128]``
+    int8, ``k_cache`` ``[pages, page_size, 1, 132]`` uint8.
+    Both require ``k_cache`` page stride a multiple of 512 bytes, ``weights``
+    ``[rows, heads]`` bf16, and ``schedule`` from
+    ``build_sparse_indexer_schedule``."""
     import deep_gemm
 
+    if q_sf is None:
+        logits = deep_gemm.int8_paged_sparse_mqa_logits(
+            q_fp4.contiguous(),
+            k_cache,
+            weights.to(torch.bfloat16).contiguous(),
+            schedule,
+            topk_blocks,
+            CANDIDATE_BLOCK_SIZE,
+        )
+        return logits[:, : topk_blocks * CANDIDATE_BLOCK_SIZE]
     return deep_gemm.fp8_fp4_paged_sparse_mqa_logits(
         (q_fp4, q_sf),
         k_cache,

@@ -436,6 +436,46 @@ def attn_backend_wrapper(runner: "ModelRunner", full_attn_backend: "AttentionBac
         is_minimax_sparse,
         uses_minimax_m3_nvfp4_native_stack,
     )
+    from sglang.srt.configs.step5 import Step5Config
+
+    if isinstance(runner.model_config.hf_text_config, Step5Config):
+        # The three MTP layers are SWA-only and own no target DSA storage.
+        if runner.is_draft_worker:
+            return full_attn_backend
+
+        from sglang.srt.configs.step5 import get_step5_position_padding
+        from sglang.srt.layers.attention.step5_backend import Step5AttentionBackend
+
+        if runner.prefill_attention_backend_str not in (
+            "fa3",
+            "fa4",
+        ) or (
+            runner.decode_attention_backend_str != runner.prefill_attention_backend_str
+        ):
+            raise ValueError("Step5 eager target requires FA3 or FA4 for SWA")
+        spec = get_spec()
+        return Step5AttentionBackend(
+            swa_backend=full_attn_backend,
+            kv_pool=runner.token_to_kv_pool,
+            req_to_token_pool=runner.req_to_token_pool,
+            context_len=runner.model_config.context_len,
+            position_padding=get_step5_position_padding(),
+            speculative_eagle_topk=(
+                spec.speculative_eagle_topk
+                if spec.speculative_algorithm is not None
+                else 1
+            ),
+            speculative_num_steps=(
+                spec.speculative_num_steps
+                if spec.speculative_algorithm is not None
+                else 0
+            ),
+            speculative_num_draft_tokens=(
+                spec.speculative_num_draft_tokens
+                if spec.speculative_algorithm is not None
+                else 1
+            ),
+        )
 
     if isinstance(runner.model_config.hf_text_config, Dots3Config):
         return runner.model_config.hf_text_config.wrap_attention_backend(
@@ -517,8 +557,21 @@ def attn_backend_wrapper(runner: "ModelRunner", full_attn_backend: "AttentionBac
         prefill_default = None
         if hybrid_gdn_config(runner.model_config) is not None and not is_npu():
             prefill_default = flashinfer_gdn_prefill_default(runner)
-        elif hybrid_kda_config(runner.model_config) is not None and not is_npu():
+        elif (
+            hybrid_kda_config(runner.model_config) is not None
+            and not is_npu()
+            and not is_sail()
+        ):
             prefill_default = flashinfer_kda_prefill_default(runner)
+        if prefill_default is None and not is_npu():
+            # Per-runner PPU KDA default (SAIL PLA prefill). Kept per runner so
+            # a heterogeneous target/draft pair cannot hand a FlashKDA prefill
+            # backend to a GDN runner, which has no such kernel.
+            from sglang.srt.layers.attention.linear.kda_backend import (
+                ppu_pla_prefill_default,
+            )
+
+            prefill_default = ppu_pla_prefill_default(runner.model_config)
         runner.linear_attn_backends = resolve_linear_attn_backends(
             prefill_default=prefill_default
         )
@@ -546,7 +599,7 @@ def attn_backend_wrapper(runner: "ModelRunner", full_attn_backend: "AttentionBac
                 ), (
                     "ascend backend is the only supported backend on NPU for hybrid GDN models, use --attention-backend ascend to specify the backend."
                 )
-            logger.info(f"Using hybrid linear attention backend for hybrid GDN models.")
+            logger.info("Using hybrid linear attention backend for hybrid GDN models.")
             linear_attn_backend = _create_linear_attention_backend(
                 runner, GDNAttnBackend
             )

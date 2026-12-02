@@ -88,7 +88,9 @@ _is_xpu = is_xpu()
 _is_musa = is_musa()
 _is_mlu = is_mlu()
 
-TensorMetadata = namedtuple("TensorMetadata", ["device", "dtype", "size"])
+TensorMetadata = namedtuple(
+    "TensorMetadata", ["device", "dtype", "size"], module=__name__
+)
 
 # use int value instead of ReduceOp.SUM to support torch compile
 REDUCE_OP_SUM = int(torch.distributed.ReduceOp.SUM)

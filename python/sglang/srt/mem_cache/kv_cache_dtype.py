@@ -8,7 +8,7 @@ from sglang.srt.mem_cache.platform_kv_cache_dtype import (
     registered_kv_cache_storage_dtype,
 )
 from sglang.srt.platforms import current_platform
-from sglang.srt.utils import is_hip
+from sglang.srt.utils.device import is_hip, is_sail
 
 if TYPE_CHECKING:
     from sglang.srt.layers.quantization.base_config import QuantizationConfig
@@ -44,6 +44,7 @@ def configure_kv_cache_dtype(
     is_dflash: bool,
     speculative_draft_attention_backend: str,
     speculative_draft_kv_cache_dtype: Optional[str] = None,
+    full_attention_only: bool = False,
 ) -> tuple[str, torch.dtype]:
     """(label, torch dtype) of a runner's KV cache; a pool in the compute
     dtype is labelled "auto", which backends gate FP8 casts and descales on."""
@@ -114,6 +115,24 @@ def configure_kv_cache_dtype(
         # "auto" is the tag for an unquantized pool; backends gate descale on it.
         kv_cache_dtype_str = "auto"
 
+    if (
+        is_draft_worker
+        and is_dflash
+        and is_sail()
+        and speculative_draft_attention_backend == "flashmla"
+        and kv_cache_dtype != model_dtype
+    ):
+        logger.info(
+            "PPU DFLASH FlashMLA draft: overriding KV cache dtype %s -> %s "
+            "(sliding-window sparse attention requires compute-dtype KV).",
+            kv_cache_dtype,
+            model_dtype,
+        )
+        kv_cache_dtype = model_dtype
+        kv_cache_dtype_str = "auto"
+
+    if full_attention_only and kv_cache_dtype != model_dtype:
+        return "auto", model_dtype
     return kv_cache_dtype_str, kv_cache_dtype
 
 

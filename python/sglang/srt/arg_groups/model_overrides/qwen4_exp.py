@@ -78,9 +78,11 @@ def _qwen4_exp_overrides(server_args: Any, hf_config: Any) -> dict:
     if cfg.qsa_indexer_dtype == "fp8_e4m3":
         # fp8 scoring runs on TileLang fp8 GEMMs, validated on Hopper and Blackwell.
         platform = get_platform()
-        if not (platform.is_cuda and (platform.is_sm90 or platform.is_sm100)):
+        cuda_fp8 = platform.is_cuda and (platform.is_sm90 or platform.is_sm100)
+        sail_fp8 = platform.is_sail and platform.device_sm == 89
+        if not (cuda_fp8 or sail_fp8):
             raise ValueError(
-                "--qsa-indexer-dtype fp8_e4m3 requires a CUDA SM90/SM100 GPU"
+                "--qsa-indexer-dtype fp8_e4m3 requires CUDA SM90/SM100 or SAIL PPU SM89"
             )
         if profile is None:
             raise ValueError(

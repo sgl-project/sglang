@@ -27,13 +27,14 @@ from sglang.srt.runtime_context import (
     get_exec,
     get_parallel,
     get_platform,
+    get_schedule,
     get_spec,
 )
 
 logger = logging.getLogger(__name__)
 from sglang.kernels.ops.attention.dsa.dequant_k_cache import (
     concat_cast_kv_fp8_pad,
-    dequantize_k_cache_paged_dsa,
+    dequantize_k_cache_paged_dsa_dispatch,
     gather_cast_kv_fp8_pad_paged,
     gather_dequant_requant_fp8_paged_dsa,
 )
@@ -107,9 +108,14 @@ from sglang.srt.layers.attention.dsa.utils import (
     resolve_paged_mqa_logits_metadata_fn,
     should_use_dsa_fused_topk,
 )
+from sglang.srt.layers.attention.dsa_nvtx import dsa_sparse_nvtx
 from sglang.srt.layers.attention.kv_shard_hooks import (
     get_kv_shard_pool,
     prepare_kv_shard_forward,
+)
+from sglang.srt.layers.attention.mqa_logits_utils import (
+    SailPagedMQAMetadata,
+    sail_paged_mqa_metadata,
 )
 from sglang.srt.layers.attention.trtllm_mla_backend import (
     grow_multi_ctas_kv_counter_buffer_if_needed,
@@ -136,7 +142,9 @@ from sglang.srt.utils import (
     is_cuda,
     is_gfx95_supported,
     is_hip,
+    is_sail,
     is_xpu,
+    print_info_once,
     print_warning_once,
 )
 from sglang.srt.utils.torch_memory_saver_adapter import TorchMemorySaverAdapter
@@ -181,7 +189,7 @@ def prepare_kv_for_attention(
 _is_cuda = is_cuda()
 _is_hip = is_hip()
 _is_xpu = is_xpu()
-
+_is_sail = is_sail()
 if _is_hip:
     from sglang.kernels.ops.attention.dsa.triton_kernel import get_valid_kv_indices
     from sglang.kernels.ops.quantization.fp8_kernel import fp8_dtype
@@ -410,7 +418,7 @@ class DSAMetadata:
     flashmla_metadata: Optional[DSAFlashMLAMetadata] = None
     # DeepGEMM schedule metadata for paged MQA logits (decode/target_verify/draft_extend only).
     # Precomputed once per forward batch and reused across layers.
-    paged_mqa_schedule_metadata: Optional[torch.Tensor] = None
+    paged_mqa_schedule_metadata: Optional[torch.Tensor | SailPagedMQAMetadata] = None
     # 2D context_lens used to build the schedule above; the indexer reuses it
     # as DG's `context_lens` arg so the broadcast doesn't rebuild per layer.
     paged_mqa_ctx_lens_2d: Optional[torch.Tensor] = None
@@ -631,10 +639,23 @@ def _validate_flashmla_sparse_q8_backend(
                 "--kv-cache-dtype bfloat16."
             )
         if device_sm_major != 9:
-            raise ValueError(
-                "--dsa-prefill-backend flashmla_sparse_q8 is SM90-only; got compute "
-                f"capability sm_{device_sm_major}x."
-            )
+            # PPU (sail) does not run the Hopper kernel this rule describes: on
+            # sm89+ it consumes the same fp8 q/KV prep through flash_mla's
+            # quantized sparse-prefill entry (the contract carried on the 0.5.21
+            # adaptation line). Reject PPU below sm89, and reject any build whose
+            # flash_mla lacks the entry, at launch rather than mid-forward.
+            if not (_is_sail and get_platform().device_sm >= 89):
+                raise ValueError(
+                    "--dsa-prefill-backend flashmla_sparse_q8 is SM90-only; got compute "
+                    f"capability sm_{device_sm_major}x."
+                )
+            import flash_mla
+
+            if not hasattr(flash_mla, "flash_mla_sparse_quantized_fwd"):
+                raise ValueError(
+                    "--dsa-prefill-backend flashmla_sparse_q8 on PPU requires a "
+                    "flash_mla build that exports flash_mla_sparse_quantized_fwd."
+                )
         # The q8 route hands top-k to the kernel as ragged ids and never binds the
         # page table HiSparse would translate, so the two cannot be combined.
         if hisparse_enabled:
@@ -729,6 +750,28 @@ def _validate_unified_pool_backend(
         )
 
 
+def _validate_flashmla_sparse_fp8_kv_backend(
+    *,
+    prefill_impl: str,
+    kv_cache_store_fp8: bool,
+    qk_rope_head_dim: int,
+) -> None:
+    # Sparse FlashMLA prefill reads the fp8 pool through the framework dequant
+    # (dequantize_k_cache_paged_dsa), which packs the rope half into the row
+    # (kv_lora_rank + qk_rope_head_dim). A NoPE / zero-RoPE model has no rope
+    # half to dequantize into, and the fp8 packed layout for that case is not
+    # supported by the kernel side yet, so refuse it at launch instead of
+    # failing inside the first prefix extend. Mirrors the flashmla_sparse_q8
+    # refusal above.
+    if prefill_impl == "flashmla_sparse" and kv_cache_store_fp8:
+        if qk_rope_head_dim == 0:
+            raise ValueError(
+                "--dsa-prefill-backend flashmla_sparse does not support an "
+                "fp8_e4m3 KV cache for NoPE MLA models (qk_rope_head_dim=0) yet; "
+                "use --kv-cache-dtype bfloat16."
+            )
+
+
 class DeepseekSparseAttnBackend(
     DSAMetadataManagementMixin,
     DeepseekSparseAttnBackendKPoolMixin,
@@ -787,7 +830,9 @@ class DeepseekSparseAttnBackend(
         self.device = model_runner.device
         assert isinstance(model_runner.page_size, int)
         self.num_splits = (
-            1 if get_exec().deterministic.enable_deterministic_inference else 0
+            1
+            if get_exec().deterministic.enable_deterministic_inference and not _is_sail
+            else 0
         )
         hf_config = model_runner.model_config.hf_config
         self.use_dsa = is_deepseek_dsa(hf_config)
@@ -801,7 +846,8 @@ class DeepseekSparseAttnBackend(
         self.plans_padded_extend_rows = kimi_k31
         # Every model's PAGED extend takes the packed v2 top-k for an unsharded
         # batch; this flag also sends prefill-CP shards to it (DSATopKBackend).
-        self.dsa_packed_extend_topk = _is_hip or kimi_k31
+        self.kimi_k31 = kimi_k31
+        self.dsa_packed_extend_topk = _is_hip or self.kimi_k31
         self.dsa_index_kpool = get_dsa_index_kpool(hf_config)
         self.physical_page_size = model_runner.page_size // self.dsa_index_kpool
         self.dsa_shards_index_k = dsa_shards_index_k()
@@ -836,6 +882,9 @@ class DeepseekSparseAttnBackend(
         self.qk_rope_head_dim = model_runner.model_config.qk_rope_head_dim
         # FlashMLA cannot tell the 528 B/token zero-RoPE cache from V4.1 by shape.
         self.flashmla_kv_format = "V32_NO_ROPE" if self.qk_rope_head_dim == 0 else "V32"
+        self.indexer_head_dim = model_runner.model_config.index_head_dim
+        self.num_indexer_heads = model_runner.model_config.hf_text_config.index_n_heads
+        self.num_indexer_heads = model_runner.model_config.hf_text_config.index_n_heads
 
         assert model_runner.req_to_token_pool is not None
         self.req_to_token_pool = model_runner.req_to_token_pool
@@ -1003,6 +1052,7 @@ class DeepseekSparseAttnBackend(
                     kv_dtype=fp8_dtype,
                 )
 
+        self.flashmla_padding = 64
         # Speculative decoding
         self.topk = get_spec().speculative_eagle_topk or 0
         self.speculative_num_steps = speculative_num_steps
@@ -1036,6 +1086,7 @@ class DeepseekSparseAttnBackend(
             self.device_capability = torch.cuda.get_device_capability()
         self.device_sm_major = self.device_capability[0]
         self.kv_cache_dtype = model_runner.kv_cache_dtype
+        self._sail_q8_q_graph_buf: Optional[torch.Tensor] = None
         self.sparse_prefill_small_heads = _small_heads_prefill_enabled(
             self.device_sm_major,
             self.kv_cache_dtype,
@@ -1045,15 +1096,38 @@ class DeepseekSparseAttnBackend(
             self.dsa_prefill_impl,
         )
         # Unsupported flashmla_sparse_q8 configs must fail at launch, not mid-forward.
-        _validate_flashmla_sparse_q8_backend(
-            prefill_impl=self.dsa_prefill_impl,
-            decode_impl=self.dsa_decode_impl,
-            kv_cache_dtype=self.kv_cache_dtype,
-            kv_cache_store_fp8=self.dsa_kv_cache_store_fp8,
-            qk_rope_head_dim=self.qk_rope_head_dim,
-            device_sm_major=self.device_sm_major,
-            hisparse_enabled=self.hisparse_coordinator is not None,
-        )
+        if _is_sail and "flashmla_sparse_q8" in (
+            self.dsa_prefill_impl,
+            self.dsa_decode_impl,
+        ):
+            from sglang.srt.hardware_backend.sail.attention.flash_mla import (
+                validate_sail_flashmla_sparse_q8,
+            )
+
+            validate_sail_flashmla_sparse_q8(
+                prefill_impl=self.dsa_prefill_impl,
+                decode_impl=self.dsa_decode_impl,
+                kv_cache_dtype=self.kv_cache_dtype,
+                kv_cache_store_fp8=self.dsa_kv_cache_store_fp8,
+                kv_lora_rank=self.kv_lora_rank,
+                qk_rope_head_dim=self.qk_rope_head_dim,
+                device_capability=self.device_capability,
+                dsa_index_topk=self.dsa_index_topk,
+                dsa_index_kpool=self.dsa_index_kpool,
+                replicated_dcp=self.attn_dcp_size > 1 and not self.dsa_shards_index_k,
+                hisparse_enabled=self.hisparse_coordinator is not None,
+                mixed_chunk_enabled=get_schedule().enable_mixed_chunk,
+            )
+        else:
+            _validate_flashmla_sparse_q8_backend(
+                prefill_impl=self.dsa_prefill_impl,
+                decode_impl=self.dsa_decode_impl,
+                kv_cache_dtype=self.kv_cache_dtype,
+                kv_cache_store_fp8=self.dsa_kv_cache_store_fp8,
+                qk_rope_head_dim=self.qk_rope_head_dim,
+                device_sm_major=self.device_sm_major,
+                hisparse_enabled=self.hisparse_coordinator is not None,
+            )
         _validate_unified_pool_backend(
             translates_ids=self.runner_ids is not None
             and self.runner_ids.is_translating,
@@ -1065,6 +1139,16 @@ class DeepseekSparseAttnBackend(
             return_indexer_topk=get_exec().features.enable_return_indexer_topk,
             hisparse_enabled=self.hisparse_coordinator is not None,
         )
+        # This launch rejection is PPU-specific: the sail build is the only
+        # configuration where the packed-fp8 sparse path was validated, and
+        # non-sail platforms keep their pre-existing behavior (CUDA paths
+        # untouched).
+        if _is_sail:
+            _validate_flashmla_sparse_fp8_kv_backend(
+                prefill_impl=self.dsa_prefill_impl,
+                kv_cache_store_fp8=self.dsa_kv_cache_store_fp8,
+                qk_rope_head_dim=self.qk_rope_head_dim,
+            )
 
         if self.dsa_prefill_impl == "triton_sparse_mla":
             _validate_triton_sparse_mla_backend(
@@ -1351,18 +1435,74 @@ class DeepseekSparseAttnBackend(
             ctx_lens.dtype
         )
 
+    def _paged_mqa_schedule_metadata_extra(self) -> Tuple[int, int, int, torch.dtype]:
+        if envs.SGLANG_SAIL_BF16_INDEXER.get():
+            q_dtype = torch.bfloat16
+        elif self.device_capability < (8, 9) or self.token_to_kv_pool.use_fp4_indexer:
+            q_dtype = torch.int8
+        else:
+            q_dtype = torch.float8_e4m3fn
+        return (1, self.num_indexer_heads, self.indexer_head_dim, q_dtype)
+
+    def _build_paged_mqa_schedule_metadata(
+        self,
+        seqlens_32_2d: torch.Tensor,
+        request_indices: Optional[torch.Tensor] = None,
+    ) -> Optional[torch.Tensor | SailPagedMQAMetadata]:
+        if _is_sail and not envs.SGLANG_SAIL_BF16_INDEXER.get():
+            if request_indices is not None:
+                return sail_paged_mqa_metadata(
+                    seqlens_32_2d,
+                    64,
+                    max(32, self.num_indexer_heads),
+                    self.indexer_head_dim,
+                    torch.int8,
+                    request_indices,
+                )
+            # Build PPU schedules at indexer compute with the actual Q, owners, and SM count.
+            return None
+        extra = {}
+        return resolve_paged_mqa_logits_metadata_fn()(
+            seqlens_32_2d, 64, resolve_num_sms(), **extra
+        )
+
     def _refresh_paged_mqa_schedule_metadata(
         self,
         metadata: DSAMetadata,
         seqlens_32_2d: torch.Tensor,
     ) -> None:
-        new_schedule = resolve_paged_mqa_logits_metadata_fn()(
-            seqlens_32_2d, 64, resolve_num_sms()
-        )
-        if metadata.paged_mqa_schedule_metadata is None:
+        current_schedule = metadata.paged_mqa_schedule_metadata
+        if isinstance(current_schedule, SailPagedMQAMetadata):
+            current_schedule.copy_(
+                self._build_paged_mqa_schedule_metadata(
+                    seqlens_32_2d, request_indices=metadata.token_to_batch_idx
+                )
+            )
+            return
+        new_schedule = self._build_paged_mqa_schedule_metadata(seqlens_32_2d)
+        if current_schedule is None:
             object.__setattr__(metadata, "paged_mqa_schedule_metadata", new_schedule)
-        else:
-            metadata.paged_mqa_schedule_metadata.copy_(new_schedule)
+            return
+
+        if current_schedule.shape == new_schedule.shape:
+            current_schedule.copy_(new_schedule)
+            return
+
+        if (
+            current_schedule.dim() == new_schedule.dim()
+            and current_schedule.shape[1:] == new_schedule.shape[1:]
+            and current_schedule.shape[0] >= new_schedule.shape[0]
+        ):
+            current_schedule.zero_()
+            current_schedule[: new_schedule.shape[0]].copy_(new_schedule)
+            return
+
+        raise RuntimeError(
+            "DSA paged MQA schedule metadata buffer is too small for CUDA graph "
+            f"replay: buffer_shape={tuple(current_schedule.shape)}, "
+            f"new_shape={tuple(new_schedule.shape)}. This usually means the graph "
+            "was captured with insufficient max context length."
+        )
 
     def _dcp_topk_length_buffer(
         self, forward_mode: ForwardMode, seqlens_expanded: torch.Tensor
@@ -1475,7 +1615,10 @@ class DeepseekSparseAttnBackend(
             return dsa_backend_hip.dcp_gather_kv_cache(
                 self, kv_cache, forward_batch, metadata
             )
-        rows = kv_cache.view(torch.uint8).view(-1, self.kv_cache_dim)
+        if _is_sail:
+            rows = kv_cache.view(-1, self.kv_cache_dim).view(torch.uint8)
+        else:
+            rows = kv_cache.view(torch.uint8).view(-1, self.kv_cache_dim)
         gathered = dcp_gather_request_rows(
             rows[metadata.dcp_local_kv_rows], forward_batch.seq_lens_cpu
         )
@@ -1723,8 +1866,14 @@ class DeepseekSparseAttnBackend(
                 )
                 kpool_inputs.full_seqlens_expanded = seqlens_expanded
 
-            if can_dsa_prefill_cp_interleave(forward_batch):
-                strategy = get_cp_strategy()
+            # Launch flags alone do not prove a live strategy owns this batch.
+            # Rewrite the request metadata only through the bound V2 strategy.
+            strategy = (
+                get_cp_strategy()
+                if can_dsa_prefill_cp_interleave(forward_batch)
+                else None
+            )
+            if strategy is not None:
                 seqlens_expanded = strategy.shard_local_tokens(seqlens_expanded)
                 extend_seq_lens_cpu, extend_seq_lens, bs_idx_cpu, bs_idx = (
                     strategy.shard_per_request(extend_seq_lens_cpu, extend_seq_lens)
@@ -1844,8 +1993,8 @@ class DeepseekSparseAttnBackend(
             # NOTE: block_kv arg must be 64 here — DG computes SPLIT_KV =
             # block_kv * 4 and both DG's and the indexer's compute kernels
             # require SPLIT_KV = 256; this is independent of the cache page size.
-            paged_mqa_schedule_metadata = resolve_paged_mqa_logits_metadata_fn()(
-                paged_mqa_ctx_lens_2d, 64, resolve_num_sms()
+            paged_mqa_schedule_metadata = self._build_paged_mqa_schedule_metadata(
+                paged_mqa_ctx_lens_2d
             )
         elif _IS_GFX95:
             paged_mqa_ctx_lens_2d = dsa_backend_hip.sharded_index_k_ctx_lens(
@@ -2057,6 +2206,12 @@ class DeepseekSparseAttnBackend(
                     dtype=torch.bfloat16,
                     device=self.device,
                 )
+            if _is_sail and self.dsa_decode_impl == "flashmla_sparse_q8":
+                self._sail_q8_q_graph_buf = torch.empty(
+                    (max_num_tokens, self.num_q_heads, self.kv_cache_dim),
+                    dtype=torch.float8_e4m3fn,
+                    device=self.device,
+                )
             page_table = (
                 None
                 if self.dsa_drop_wide_page_table
@@ -2248,6 +2403,7 @@ class DeepseekSparseAttnBackend(
 
         paged_mqa_schedule_metadata = None
         paged_mqa_ctx_lens_2d = None
+        request_indices = None
         if is_cuda() and (
             forward_mode.is_decode_or_idle()
             or forward_mode.is_target_verify()
@@ -2256,8 +2412,35 @@ class DeepseekSparseAttnBackend(
             paged_mqa_ctx_lens_2d = self._build_paged_mqa_schedule_2d_ctx_lens(
                 forward_mode, cache_seqlens_int32, seqlens_expanded, bs
             )
-            paged_mqa_schedule_metadata = resolve_paged_mqa_logits_metadata_fn()(
-                paged_mqa_ctx_lens_2d, 64, resolve_num_sms()
+            if _is_sail and forward_mode.is_target_verify():
+                indexer_pool = getattr(
+                    self.token_to_kv_pool, "full_kv_pool", self.token_to_kv_pool
+                )
+                if getattr(indexer_pool, "use_fp4_indexer", False):
+                    # Fixed verify rows keep their request owners across replays.
+                    request_indices = (
+                        dsa_cu_seqlens_q[:-1] // self.speculative_num_draft_tokens
+                    )
+            # CUDA graph captures the schedule tensor's shape and data pointer.
+            # Reserve schedule capacity for the largest context this graph can
+            # replay; per-replay code refreshes the valid prefix in-place.
+            capacity_ctx_lens = torch.full_like(
+                paged_mqa_ctx_lens_2d, self.req_to_token.shape[1]
+            )
+            if not self.dsa_shards_index_k:
+                paged_mqa_ctx_lens_2d = capacity_ctx_lens
+            if (
+                self.dsa_shards_index_k
+                and request_indices is not None
+                and not envs.SGLANG_SAIL_BF16_INDEXER.get()
+            ):
+                # The grouped FP4 schedule is sized by query rows, and its
+                # live KV bounds must match the local page table at capture.
+                schedule_ctx_lens_2d = paged_mqa_ctx_lens_2d
+            else:
+                schedule_ctx_lens_2d = capacity_ctx_lens
+            paged_mqa_schedule_metadata = self._build_paged_mqa_schedule_metadata(
+                schedule_ctx_lens_2d, request_indices=request_indices
             )
         elif _IS_GFX95:
             paged_mqa_ctx_lens_2d = dsa_backend_hip.sharded_index_k_ctx_lens(
@@ -2281,6 +2464,7 @@ class DeepseekSparseAttnBackend(
             dsa_seqlens_expanded=seqlens_expanded,
             real_page_table=real_page_table,
             dsa_extend_seq_lens_list=dsa_extend_seq_lens_list,
+            token_to_batch_idx=request_indices,
             topk_v2_plan=self._build_topk_v2_plan(seqlens_expanded),
             dcp_topk_length=self._dcp_topk_length_buffer(
                 forward_mode, seqlens_expanded
@@ -2566,6 +2750,7 @@ class DeepseekSparseAttnBackend(
                     schedule_seqlens_expanded,
                     bs,
                 )
+
             self._refresh_paged_mqa_schedule_metadata(metadata, seqlens_32_2d)
             self._refresh_topk_v2_plan(metadata)
             # `copy_` preserves the buffer's data_ptr that the captured graph captured.
@@ -2687,6 +2872,7 @@ class DeepseekSparseAttnBackend(
 
         self.forward_metadata = metadata
 
+    @dsa_sparse_nvtx
     def forward_extend(
         self,
         q: torch.Tensor,
@@ -2717,7 +2903,11 @@ class DeepseekSparseAttnBackend(
             )
             else self.dsa_prefill_impl
         )
-        if attn_sink is not None and dsa_impl != "flashmla_sparse":
+        if (
+            attn_sink is not None
+            and dsa_impl != "flashmla_sparse"
+            and not (_is_sail and dsa_impl == "flashmla_sparse_q8")
+        ):
             raise RuntimeError(
                 f"Learnable attention sinks require flashmla_sparse, got {dsa_impl}"
             )
@@ -2809,6 +2999,13 @@ class DeepseekSparseAttnBackend(
             dsa_impl == "flashmla_sparse_q8"
             and topk_indices is not None
             and topk_transform_method != TopkTransformMethod.RAGGED
+            and not (
+                _is_sail
+                and (
+                    phase == "decode"
+                    or forward_batch.forward_mode == ForwardMode.EXTEND
+                )
+            )
         ):
             raise NotImplementedError(
                 "--dsa-prefill-backend flashmla_sparse_q8 supports EXTEND and MIXED "
@@ -2930,6 +3127,40 @@ class DeepseekSparseAttnBackend(
             "flashmla_sparse_q8",
             "triton_sparse_mla",
         ):
+            if q_rope is not None:
+                q_all = concat_mla_absorb_q_general(q_nope, q_rope)
+            if _is_sail and dsa_impl == "flashmla_sparse_q8" and phase == "decode":
+                return self._forward_sail_flashmla_sparse_q8_decode(
+                    q_all=q_all,
+                    kv_cache=kv_cache,
+                    page_table_1=page_table_1,
+                    sm_scale=layer.scaling,
+                    v_head_dim=layer.v_head_dim,
+                    metadata=metadata,
+                    dcp_partial=self.dsa_shards_index_k
+                    and forward_batch.forward_mode.is_target_verify(),
+                    attn_sink=attn_sink,
+                )
+
+            # The PPU sparse FlashMLA kernel requires 64 query heads. Preserve
+            # its padding contract independently of the community helper's
+            # architecture-specific padding.
+            if (
+                _is_sail
+                and not self.kimi_k31
+                and dsa_impl != "flashmla_sparse_q8"
+                and layer.tp_q_head_num % self.flashmla_padding != 0
+            ):
+                assert self.flashmla_padding % layer.tp_q_head_num == 0
+                print_info_once(
+                    f"padding num_heads to {self.flashmla_padding} due to sparse attn kernel requirement"
+                )
+                q_padded = q_all.new_empty(
+                    (q_all.shape[0], self.flashmla_padding, q_all.shape[2])
+                )
+                q_padded[:, : layer.tp_q_head_num, :] = q_all
+                q_all = q_padded
+
             if topk_transform_method == TopkTransformMethod.RAGGED:
                 _has_prefix = any(forward_batch.extend_prefix_lens_cpu)
                 page_table_1 = topk_indices
@@ -2937,7 +3168,7 @@ class DeepseekSparseAttnBackend(
                 # flashmla_sparse_q8: FP8 compute on SM90 over a bf16 or fp8_e4m3 KV
                 # cache. The helper fuses the q concat with the bf16->fp8 cast; prefix
                 # batches hand over the paged cache as-is, others pass fresh bf16 KV.
-                if dsa_impl == "flashmla_sparse_q8":
+                if dsa_impl == "flashmla_sparse_q8" and not _is_sail:
                     if _has_prefix:
                         page_table_1_flattened = (
                             self.forward_metadata.page_table_1_flattened
@@ -2992,14 +3223,27 @@ class DeepseekSparseAttnBackend(
                         self.forward_metadata.page_table_1_flattened
                     )
                     assert page_table_1_flattened is not None
-                    kv_cache = dequantize_k_cache_paged_dsa(
-                        kv_cache, page_table_1_flattened
-                    )
+                    if (
+                        _is_sail
+                        and self.dsa_shards_index_k
+                        and dsa_impl in ("flashmla_sparse", "flashmla_sparse_q8")
+                    ):
+                        page_table_1_flattened = torch.arange(
+                            page_table_1_flattened.numel(),
+                            dtype=page_table_1_flattened.dtype,
+                            device=page_table_1_flattened.device,
+                        )
+                    if _is_sail and not self.dsa_kv_cache_store_fp8:
+                        kv_cache = kv_cache.view(-1, 1, self.kv_cache_dim).index_select(
+                            0, page_table_1_flattened.long()
+                        )
+                    else:
+                        kv_cache = dequantize_k_cache_paged_dsa_dispatch(
+                            kv_cache, page_table_1_flattened
+                        )
                 else:
                     kv_cache = _cat([k, k_rope], dim=-1)
 
-            if q_rope is not None:
-                q_all = concat_mla_absorb_q_general(q_nope, q_rope)
             if dsa_impl == "triton_sparse_mla":
                 return self._forward_triton_sparse_mla(
                     q_all=q_all,
@@ -3009,6 +3253,31 @@ class DeepseekSparseAttnBackend(
                     v_head_dim=layer.v_head_dim,
                     topk_length=metadata.dsa_cache_seqlens_int32,
                 )
+            if _is_sail and dsa_impl == "flashmla_sparse_q8":
+                from sglang.srt.hardware_backend.sail.attention.flash_mla import (
+                    forward_sail_flashmla_sparse_q8_prefill,
+                )
+
+                return forward_sail_flashmla_sparse_q8_prefill(
+                    q_all=q_all,
+                    kv_cache=kv_cache,
+                    page_table_1=page_table_1,
+                    kv_dim=self.kv_lora_rank + self.qk_rope_head_dim,
+                    sm_scale=layer.scaling,
+                    v_head_dim=layer.v_head_dim,
+                    topk_length=metadata.dsa_cache_seqlens_int32,
+                    attn_sink=attn_sink,
+                )
+            if _is_sail:
+                return self._forward_flashmla_sparse(
+                    q_all=q_all,
+                    kv_cache=kv_cache,
+                    page_table_1=page_table_1,
+                    sm_scale=layer.scaling,
+                    v_head_dim=layer.v_head_dim,
+                    topk_length=metadata.dsa_cache_seqlens_int32,
+                    attn_sink=attn_sink,
+                )[:, : layer.tp_q_head_num, :]
             return self._forward_flashmla_sparse(
                 q_all=q_all,
                 kv_cache=kv_cache,
@@ -3115,6 +3384,7 @@ class DeepseekSparseAttnBackend(
                 f"Unsupported {dsa_impl = } for forward_extend. Consider using an other attention backend."
             )
 
+    @dsa_sparse_nvtx
     def forward_decode(
         self,
         q: torch.Tensor,
@@ -3140,7 +3410,11 @@ class DeepseekSparseAttnBackend(
         dsa_impl = self._resolve_kpool_tail_backend(topk_indices, self.dsa_decode_impl)
         self._check_kpool_tail_backend(topk_indices, dsa_impl, "decode")
 
-        if attn_sink is not None and dsa_impl != "flashmla_sparse":
+        if (
+            attn_sink is not None
+            and dsa_impl != "flashmla_sparse"
+            and not (_is_sail and dsa_impl == "flashmla_sparse_q8")
+        ):
             raise RuntimeError(
                 f"Learnable attention sinks require flashmla_sparse, got {dsa_impl}"
             )
@@ -3236,6 +3510,19 @@ class DeepseekSparseAttnBackend(
                 seq_lens=metadata.dsa_cache_seqlens_int32,
                 sm_scale=layer.scaling,
                 skip_softmax_threshold_scale_factor=envs.SGLANG_SKIP_SOFTMAX_DECODE_THRESHOLD_SCALE_FACTOR.get(),
+            )
+        elif _is_sail and dsa_impl == "flashmla_sparse_q8":
+            if q_all is None:
+                q_all = concat_mla_absorb_q_general(q_nope, q_rope)
+            return self._forward_sail_flashmla_sparse_q8_decode(
+                q_all=q_all,
+                kv_cache=kv_cache,
+                page_table_1=page_table_1,
+                sm_scale=layer.scaling,
+                v_head_dim=layer.v_head_dim,
+                metadata=metadata,
+                dcp_partial=self.dsa_shards_index_k,
+                attn_sink=attn_sink,
             )
         elif dsa_impl == "flashmla_kv":
             if q_rope is not None:
@@ -3430,11 +3717,19 @@ class DeepseekSparseAttnBackend(
         required_padding = (
             64 if use_small_heads else (128 if self.device_sm_major >= 10 else 64)
         )
+        if _is_sail and self.kimi_k31:
+            required_padding = (
+                (num_heads + required_padding - 1) // required_padding
+            ) * required_padding
 
         need_padding = num_heads % required_padding != 0
 
         if need_padding:
-            assert use_small_heads or required_padding % num_heads == 0, (
+            assert (
+                use_small_heads
+                or required_padding % num_heads == 0
+                or (_is_sail and self.kimi_k31 and num_heads < required_padding)
+            ), (
                 f"num_heads {num_heads} cannot be padded to {required_padding}. "
                 f"TP size may be too large for this model."
             )
@@ -3456,6 +3751,20 @@ class DeepseekSparseAttnBackend(
             sink_input[:num_heads].copy_(attn_sink)
 
         # indices shape must be (s_q, h_kv=1, topk), keep h_kv=1 unchanged
+        # PPU int8: kpool tail tokens can break the 128 alignment of topk_indices,
+        # which the PPU FlashMLA sparse kernel asserts on; -1 padding is masked
+        # by the kernel just like the existing short-context tail padding.
+        if _is_sail and page_table_1.shape[-1] % 128 != 0:
+            old_topk = page_table_1.shape[-1]
+            new_topk = ((old_topk + 127) // 128) * 128
+            padding_size = new_topk - old_topk
+            padding = torch.full(
+                (page_table_1.shape[0], padding_size),
+                -1,
+                dtype=page_table_1.dtype,
+                device=page_table_1.device,
+            )
+            page_table_1 = torch.cat([page_table_1, padding], dim=-1)
         indices_input = page_table_1.unsqueeze(1)
 
         # topk_length is the per-row count of valid indices
@@ -3508,7 +3817,7 @@ class DeepseekSparseAttnBackend(
         a real attention kernel (loud NaNs, not silent corruption, but still a
         failed forward).
         """
-        if self.dsa_prefill_impl != "flashmla_sparse_q8":
+        if _is_sail or self.dsa_prefill_impl != "flashmla_sparse_q8":
             return False
         # Born-fp8 q is EXTEND-only. MIXED routes RAGGED as well but stays on
         # the bf16-q hand-off (the helper casts); decode/idle, target-verify and
@@ -3628,6 +3937,49 @@ class DeepseekSparseAttnBackend(
         out[:, :width].copy_(topk_indices)
         return out
 
+    def _forward_sail_flashmla_sparse_q8_decode(
+        self,
+        q_all: torch.Tensor,
+        kv_cache: torch.Tensor,
+        page_table_1: torch.Tensor,
+        sm_scale: float,
+        v_head_dim: int,
+        metadata: DSAMetadata,
+        *,
+        dcp_partial: bool = False,
+        attn_sink: Optional[torch.Tensor] = None,
+    ):
+        from sglang.srt.hardware_backend.sail.attention.flash_mla import (
+            forward_sail_flashmla_sparse_q8_decode,
+        )
+
+        if dcp_partial:
+            topk_length = metadata.dcp_topk_length
+            assert topk_length is not None
+            pad = page_table_1.shape[0] - topk_length.shape[0]
+            if pad > 0:
+                topk_length = torch.nn.functional.pad(topk_length, (0, pad))
+        else:
+            rows = q_all.shape[0]
+            seqlens = metadata.dsa_cache_seqlens_int32
+            topk_length = (
+                seqlens[:rows]
+                if seqlens is not None and seqlens.shape[0] >= rows
+                else None
+            )
+        return forward_sail_flashmla_sparse_q8_decode(
+            q_all=q_all,
+            kv_cache=kv_cache,
+            page_table_1=page_table_1,
+            kv_dim=self.kv_cache_dim,
+            sm_scale=sm_scale,
+            v_head_dim=v_head_dim,
+            topk_length=topk_length,
+            q_graph_buf=self._sail_q8_q_graph_buf,
+            dcp_partial=dcp_partial,
+            attn_sink=attn_sink,
+        )
+
     def _forward_flashmla_sparse_q8kv8(
         self,
         q_nope: torch.Tensor,
@@ -3667,9 +4019,12 @@ class DeepseekSparseAttnBackend(
         The top-k width is -1 padded to a multiple of 128 before the pad band
         is sized (kpool rows are index_topk + index_kpool - 1 wide).
         """
-        from sglang.kernels.ops.attention.sparse_mla_q8kv8_prefill_sm90 import (
-            sparse_mla_q8kv8_prefill_fwd,
-        )
+        if _is_sail:
+            from flash_mla import flash_mla_sparse_quantized_fwd
+        else:
+            from sglang.kernels.ops.attention.sparse_mla_q8kv8_prefill_sm90 import (
+                sparse_mla_q8kv8_prefill_fwd,
+            )
 
         num_tokens, num_heads, d_nope = q_nope.shape
         head_dim = d_nope + q_rope.shape[-1]
@@ -3842,20 +4197,36 @@ class DeepseekSparseAttnBackend(
             )
             self._q8kv8_out_bufs = out_bufs
 
-        o, _, _ = sparse_mla_q8kv8_prefill_fwd(
-            q=q_fp8,
-            kv=kv_padded,
-            indices=page_table_1.unsqueeze(1),
-            sm_scale=sm_scale,
-            q_scale=identity_scale,
-            kv_scale=identity_scale,
-            d_v=v_head_dim,
-            attn_sink=None,
-            topk_length=topk_length,
-            out=out_bufs[0][:s_q],
-            max_logits=out_bufs[1][:s_q],
-            lse=out_bufs[2][:s_q],
-        )
+        if _is_sail:
+            # PPU: identical fp8 q/KV prep and identity scale, consumed by the
+            # flash_mla quantized entry (0.5.21 argument set); the sm90 kernel's
+            # aux outputs (max_logits/lse) are not part of this contract.
+            o, _, _ = flash_mla_sparse_quantized_fwd(
+                q=q_fp8,
+                kv=kv_padded,
+                indices=page_table_1.unsqueeze(1),
+                sm_scale=sm_scale,
+                d_v=v_head_dim,
+                attn_sink=None,
+                topk_length=topk_length,
+                out=out_bufs[0][:s_q],
+                compute_aux=False,
+            )
+        else:
+            o, _, _ = sparse_mla_q8kv8_prefill_fwd(
+                q=q_fp8,
+                kv=kv_padded,
+                indices=page_table_1.unsqueeze(1),
+                sm_scale=sm_scale,
+                q_scale=identity_scale,
+                kv_scale=identity_scale,
+                d_v=v_head_dim,
+                attn_sink=None,
+                topk_length=topk_length,
+                out=out_bufs[0][:s_q],
+                max_logits=out_bufs[1][:s_q],
+                lse=out_bufs[2][:s_q],
+            )
 
         # Trim the output back to the original head count if we padded.
         if need_padding:
@@ -3948,6 +4319,16 @@ class DeepseekSparseAttnBackend(
             q_nope.dtype,
             q_nope.device,
         )
+        # Skip redundant concat when alt_stream already pre-packed (q_nope, q_rope)
+        # into this in-place padded buffer and passed back zero-copy views of it.
+        if (
+            q_nope.data_ptr() == out.data_ptr()
+            and q_rope.data_ptr()
+            == out.data_ptr() + self.kv_lora_rank * q_nope.element_size()
+            and q_nope.stride() == out.stride()
+            and q_rope.stride() == out.stride()
+        ):
+            return out
         concat_mla_absorb_q_general(q_nope, q_rope, out=out[:, :num_heads])
         return out
 
@@ -3971,6 +4352,17 @@ class DeepseekSparseAttnBackend(
                 buf = torch.zeros(shape, dtype=dtype, device=device)
                 eager_bufs[target] = buf
         return buf[:rows]
+
+    @property
+    def _flashmla_decode_compute_fp8(self) -> bool:
+        # The kernel must be told the storage dtype: when the pool already holds
+        # fp8 (dsa_kv_cache_store_fp8) the env flag alone is not enough -- on PPU
+        # it defaults to False, which would make the kernel read fp8 data as
+        # bf16. Keep it OR'ed with the actual store dtype.
+        return (
+            envs.SGLANG_DSA_FLASHMLA_BACKEND_DECODE_COMPUTE_FP8.get()
+            or self.dsa_kv_cache_store_fp8
+        )
 
     def _forward_flashmla_kv(
         self,
@@ -4011,7 +4403,10 @@ class DeepseekSparseAttnBackend(
         kv_cache = kv_cache.view(-1, self.physical_page_size, 1, self.kv_cache_dim)
         assert self.physical_page_size == 64, "only page size 64 is supported"
 
-        if not self.dsa_kv_cache_store_fp8:
+        if (
+            envs.SGLANG_DSA_FLASHMLA_BACKEND_DECODE_COMPUTE_FP8.get()
+            and not self.dsa_kv_cache_store_fp8
+        ):
             # inefficiently quantize the whole cache
             kv_cache = quantize_k_cache(kv_cache, scale_ue8m0=self.kv_scale_ue8m0)
 
@@ -4028,10 +4423,23 @@ class DeepseekSparseAttnBackend(
                 # SM90 needs static top-k; -1 padding masks nonlocal keys.
                 topk_length = None
             num_splits = None
+        elif _is_sail and self.dsa_index_kpool > 1:
+            assert (
+                page_table_1.shape[-1] == self.dsa_index_topk + self.dsa_index_kpool - 1
+            )
+            padding = (-page_table_1.shape[-1]) % 64
+            if padding:
+                page_table_1 = torch.cat(
+                    (
+                        page_table_1,
+                        page_table_1.new_full((page_table_1.shape[0], padding), -1),
+                    ),
+                    dim=1,
+                )
+            topk_length = cache_seqlens[: page_table_1.shape[0]]
         indices = page_table_1.unsqueeze(1)
-        assert (
-            indices.shape[-1] == self.dsa_index_topk
-        )  # requirement of FlashMLA decode kernel
+        if not (_is_sail and self.dsa_index_kpool > 1 and not dcp_partial):
+            assert indices.shape[-1] == self.dsa_index_topk
         if dcp_partial:
             tile_scheduler_metadata = self._dcp_flashmla_sched_meta(
                 q_input, indices, topk_length
@@ -4058,7 +4466,7 @@ class DeepseekSparseAttnBackend(
             block_table=torch.empty(
                 (q_input.shape[0], 0), dtype=torch.int32, device=q_all.device
             ),
-            is_fp8_kvcache=True,
+            is_fp8_kvcache=self._flashmla_decode_compute_fp8,
             kv_format=self.flashmla_kv_format,
         )
         if target_q_heads != num_q_heads:
@@ -5078,6 +5486,11 @@ class DeepseekSparseAttnBackend(
         # Set MLA implementation only if not using MHA
         if not self.use_mha and self.enable_auto_select_prefill_impl:
             if self.dsa_kv_cache_store_fp8:
+                if _is_sail:
+                    # PPU has no dense fp8 FlashMLA kernel; the sparse prefill
+                    # path is the only fp8-capable one (framework dequant).
+                    self.dsa_prefill_impl = "flashmla_sparse"
+                    return
                 if (
                     is_blackwell()
                     and forward_batch is not None
@@ -5105,7 +5518,13 @@ class DeepseekSparseAttnBackend(
             # disable for MTP
             (
                 self.dsa_kv_cache_store_fp8
-                or self.dsa_prefill_impl == "flashmla_sparse_q8"
+                or (
+                    self.dsa_prefill_impl == "flashmla_sparse_q8"
+                    and not (
+                        _is_sail
+                        and getattr(self, "kv_cache_dtype", None) == torch.float8_e4m3fn
+                    )
+                )
             )
             # flashmla_sparse_q8 always gathers KV into a contiguous fp8 buffer;
             # it is RAGGED whatever the pool dtype, since its dispatch lives there.
@@ -5157,6 +5576,8 @@ class DeepseekSparseAttnBackend(
         if num_heads_q is None:
             num_heads_q = self.flashmla_kv_num_q_heads
 
+        topk_length = cache_seqlens if (_is_sail and self.dsa_index_kpool > 1) else None
+
         flashmla_metadata, num_splits = self._call_get_mla_metadata(
             cache_seqlens=cache_seqlens,
             # TODO doc says `num_q_tokens_per_q_seq * num_heads_q // num_heads_k`
@@ -5164,8 +5585,10 @@ class DeepseekSparseAttnBackend(
             num_q_tokens_per_head_k=seq_len_q * num_heads_q // 1,
             num_heads_k=1,
             num_heads_q=num_heads_q,
-            is_fp8_kvcache=True,
+            is_fp8_kvcache=self._flashmla_decode_compute_fp8,
             topk=self.dsa_index_topk,
+            # [Ported from v0.5.18_rel feat/glm-5.3-flash B1 6dd5c0cc6e]
+            topk_length=topk_length,
         )
 
         return DSAFlashMLAMetadata(

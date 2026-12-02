@@ -328,8 +328,20 @@ class RoutedKVCache(KVCache):
         loc: torch.Tensor,
         index_k: torch.Tensor,
         index_k_scale: torch.Tensor,
+        dcp_size: int = 1,
+        dcp_rank: int = 0,
     ) -> None:
         route = self.layer_router.layer(layer_id, INDEX_K_PART)
-        route.view.set_index_k_scale_buffer(
-            route.view_layer_id, loc, index_k, index_k_scale
-        )
+        if dcp_size == 1 and dcp_rank == 0:
+            route.view.set_index_k_scale_buffer(
+                route.view_layer_id, loc, index_k, index_k_scale
+            )
+        else:
+            route.view.set_index_k_scale_buffer(
+                route.view_layer_id,
+                loc,
+                index_k,
+                index_k_scale,
+                dcp_size=dcp_size,
+                dcp_rank=dcp_rank,
+            )

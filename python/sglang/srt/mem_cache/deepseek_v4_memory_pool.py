@@ -36,6 +36,7 @@ from sglang.kernels.ops.kvcache.dsv4_c128_cleanup import (
 from sglang.kernels.ops.kvcache.dsv4_main_kv_store import NopeFp8RopeBf16Pack
 from sglang.srt.constants import GPU_MEMORY_TYPE_KV_CACHE
 from sglang.srt.environ import envs
+from sglang.srt.layers.attention.dsv4.indexer_quant import use_dsv41_int8_indexer
 from sglang.srt.layers.attention.hip_flash_mla import resolve_hip_flashmla_backend
 from sglang.srt.mem_cache.base_hisparse_memory_pool import (
     HiSparseDevicePoolMappingMixin,
@@ -53,6 +54,7 @@ from sglang.srt.mem_cache.hicache_storage import PoolName
 from sglang.srt.mem_cache.memory_pool import KVCache
 from sglang.srt.runtime_context import get_exec, get_platform, get_spec
 from sglang.srt.utils import ceil_div, is_gfx95_supported, is_hip
+from sglang.srt.utils.device import is_sail
 
 logger = logging.getLogger(__name__)
 
@@ -203,7 +205,41 @@ def resolve_compressed_kv_layout(
     assert kv_layout.encoding is KVLayout.V41, f"{kv_layout} is not a main-cache layout"
     use_fp4 = option == "fp4" or (option is None and compress_ratio in (1, 2))
     encoding = KVLayout.V41_FP4 if use_fp4 else KVLayout.V41
+    # The compressed cache must use the same arrangement as the main cache: the
+    # decode kernel reads both with one geometry (see KVLayout.row_addressing).
     return encoding.with_interleaved(kv_layout.is_interleaved)
+
+
+def flashmla_supports_v41_kv_layouts() -> bool:
+    """Whether the installed FlashMLA advertises the V4.1 packed KV formats.
+
+    The layouts themselves are just bytes per token, so a FlashMLA build without
+    the 528 B (fp8) / 288 B (fp4) decode paths accepts the launch and only fails
+    once a request needs attention. Both the standalone package used on PPU and
+    the sgl-kernel copy used on CUDA document the formats in the decode entry
+    point's docstring, so probe that.
+    """
+
+    def advertises(entry) -> bool:
+        doc = getattr(entry, "__doc__", None) or ""
+        return "528" in doc and "288" in doc
+
+    try:
+        import flash_mla  # standalone build (PPU / PYTHONPATH installs)
+    except Exception:
+        flash_mla = None
+    if flash_mla is not None and advertises(
+        getattr(flash_mla, "flash_mla_with_kvcache", None)
+    ):
+        return True
+    if is_sail():
+        # SAIL dispatches the standalone wheel; NVIDIA capability is irrelevant.
+        return False
+    try:
+        from sgl_kernel.flash_mla import flash_mla_with_kvcache
+    except Exception:
+        return False
+    return advertises(flash_mla_with_kvcache)
 
 
 def select_dsv4_kv_layout() -> Tuple[KVLayout, Optional[str]]:
@@ -212,7 +248,13 @@ def select_dsv4_kv_layout() -> Tuple[KVLayout, Optional[str]]:
     AITER attention."""
     mode = envs.SGLANG_DSV4_KV_LAYOUT.get().lower()
     option = envs.SGLANG_DSV4_COMPRESSED_KV_LAYOUT.get().lower()
-    if get_exec().kernel.dsv4_attn_backend == "flashmla_mega" and mode != "v41_new":
+    # The PPU MegaAttention reads the interleaved V4.1 rows that SAIL's "auto"
+    # already selects; only CUDA MegaAttention needs the block-split layout.
+    if (
+        get_exec().kernel.dsv4_attn_backend == "flashmla_mega"
+        and mode != "v41_new"
+        and not is_sail()
+    ):
         mode = "v41"
     if get_exec().kernel.dsv4_attn_backend == "trtllm":
         assert mode in ("auto", "v4") and option in ("auto", "fp8"), (
@@ -238,11 +280,34 @@ def select_dsv4_kv_layout() -> Tuple[KVLayout, Optional[str]]:
                 "V4.1 KV layouts on HIP require gfx950 with aiter_sparse attention, "
                 "which reads the block-split v41 layout"
             )
+        if mode == "v41_new":
+            raise ValueError(
+                "the interleaved V4.1 layouts are CUDA/PPU only; gfx950 AITER reads "
+                "the block-split v41 layout"
+            )
         return KVLayout.V41, option
-    if mode == "auto" and not is_sm100:
+    # SAIL (PPU) ships the V4.1 packed layouts through its own FlashMLA build;
+    # sm89 boards (M890P) run the same kernels for these formats.
+    is_sail_sm89 = is_sail() and get_platform().device_sm >= 89
+    if mode == "auto" and not (is_sm100 or is_sail_sm89):
         return KVLayout.V4, None
-    assert is_sm100, "the V4.1 KV cache layouts need an SM100 / SM103 GPU"
-    return (KVLayout.V41_NEW if mode == "v41_new" else KVLayout.V41), option
+    assert is_sm100 or is_sail_sm89, (
+        "the V4.1 KV cache layouts need an SM100 / SM103 GPU, or SAIL (PPU) sm89+"
+    )
+    assert flashmla_supports_v41_kv_layouts(), (
+        "SGLANG_DSV4_KV_LAYOUT selects a V4.1 layout but the installed FlashMLA "
+        "does not advertise the 528 B / 288 B KV formats; upgrade flash_mla or "
+        "unset SGLANG_DSV4_KV_LAYOUT"
+    )
+    # The PPU FlashMLA reads a token's scales at the tail of its own row, i.e. the
+    # interleaved arrangement, so SAIL defaults to V41_NEW. CUDA defaults to the
+    # block-split V41 that pairs with the sgl-kernel FlashMLA build.
+    if is_sail_sm89 and mode == "v41":
+        raise ValueError(
+            "SAIL FlashMLA requires token-interleaved V4.1 caches; use auto or v41_new"
+        )
+    interleaved = mode == "v41_new" or (mode == "auto" and is_sail_sm89)
+    return (KVLayout.V41_NEW if interleaved else KVLayout.V41), option
 
 
 class DeepSeekV4SingleKVPool(KVCache):
@@ -395,6 +460,35 @@ class DeepSeekV4SingleKVPool(KVCache):
     def get_kv_buffer(self, layer_id: int) -> Tuple[torch.Tensor, torch.Tensor]:
         raise NotImplementedError("Use get_key_buffer instead.")
 
+    def _cpu_copy_offsets(self, indices: torch.Tensor) -> torch.Tensor:
+        kv_layout = (
+            KVLayout.UNIFORM_FP8
+            if isinstance(self, DeepSeekV4UniformFP8KVPool)
+            else self.kv_layout
+        )
+        loc = indices.to(self.device, dtype=torch.int64)
+        page = loc // self.page_size
+        slot = loc % self.page_size
+        data_stride, scale_base, scale_stride = kv_layout.row_addressing(self.page_size)
+        byte = torch.arange(kv_layout.bytes_per_token, device=self.device)
+        return page[:, None] * self.bytes_per_page_padded + torch.where(
+            byte < kv_layout.data_bytes,
+            slot[:, None] * data_stride + byte,
+            scale_base + slot[:, None] * scale_stride + byte - kv_layout.data_bytes,
+        )
+
+    def get_cpu_copy(self, indices: torch.Tensor):
+        offsets = self._cpu_copy_offsets(indices)
+        return [
+            buf.view(torch.uint8).flatten()[offsets].to("cpu", copy=True)
+            for buf in self.kv_buffer
+        ]
+
+    def load_cpu_copy(self, kv_cache_cpu, indices: torch.Tensor):
+        offsets = self._cpu_copy_offsets(indices)
+        for buf, layer_cpu in zip(self.kv_buffer, kv_cache_cpu):
+            buf.view(torch.uint8).flatten()[offsets] = layer_cpu.to(self.device)
+
 
 class DeepSeekV4UniformFP8KVPool(DeepSeekV4SingleKVPool):
     """Each token is 448 NoPE + 64 RoPE contiguous e4m3 values, without in-cache
@@ -528,13 +622,22 @@ class HiSparseC4DevicePool(HiSparseDevicePoolMappingMixin, DeepSeekV4SingleKVPoo
         loc = self.translate_loc_to_hisparse_device(loc)
         return super().set_key_buffer_fused(layer_id, loc, cache_k, freqs_cis)
 
-    def get_cpu_copy(self, indices, mamba_indices=None, req_pool_index=None):
-        raise NotImplementedError("HiSparseC4DevicePool does not support get_cpu_copy")
+    def get_cpu_copy(
+        self, indices: torch.Tensor, mamba_indices=None, req_pool_index=None
+    ):
+        # Caller passes compressed indices; this pool stores in hisparse-device coords.
+        device_indices = self.translate_loc_to_hisparse_device(indices)
+        return super().get_cpu_copy(device_indices)
 
     def load_cpu_copy(
-        self, kv_cache_cpu, indices, mamba_indices=None, req_pool_index=None
+        self,
+        kv_cache_cpu,
+        indices: torch.Tensor,
+        mamba_indices=None,
+        req_pool_index=None,
     ):
-        raise NotImplementedError("HiSparseC4DevicePool does not support load_cpu_copy")
+        device_indices = self.translate_loc_to_hisparse_device(indices)
+        super().load_cpu_copy(kv_cache_cpu, device_indices)
 
 
 # Low-ratio indexer-K pool page, in compressed slots: the DeepGEMM indexer reads
@@ -558,8 +661,8 @@ class DeepSeekV4IndexerPool(KVCache):
 
     @property
     def index_key_bytes_per_token(self) -> int:
-        # GetKAndS reads it; index_k_with_scale_buffer keeps fp8 keys.
-        return self.index_head_dim
+        # GetKAndS uses the physical key width, excluding its four scale bytes.
+        return self.index_head_dim // 2 if self.use_fp4_indexer else self.index_head_dim
 
     def __init__(
         self,
@@ -605,6 +708,11 @@ class DeepSeekV4IndexerPool(KVCache):
         return get_dsv4_indexer_bytes_per_token(
             self.index_head_dim, self.use_fp4_indexer
         )
+
+    @property
+    def packed_bytes_per_token(self) -> int:
+        """K-side bytes per token in the cache buffer (excludes scales)."""
+        return self.index_key_bytes_per_token
 
     def _create_buffer(self):
         page_bytes = self.page_size * self.get_bytes_per_token()
@@ -808,6 +916,19 @@ class DeepSeekV4IndexerPool(KVCache):
         scales = buf[page, scale_cols].contiguous().view(torch.int32).squeeze(-1)
         return payload, scales
 
+    def get_index_k_int8(
+        self, layer_id: int, slots: torch.Tensor
+    ) -> Tuple[torch.Tensor, torch.Tensor]:
+        """INT8 rows at `slots`: (payload int8 [n, 128], fp32 scales [n]),
+        from the page layout [page_size * 128 payload | page_size * 4 scale]."""
+        from sglang.kernels.ops.attention.dsv4.int8_indexer import gather_int8_index_k
+
+        assert not self.use_fp4_indexer, (
+            "int8 readback only applies to the non-fp4 132-byte layout"
+        )
+        buf = self.index_k_with_scale_buffer[layer_id - self.start_layer]
+        return gather_int8_index_k(buf, slots, self.page_size)
+
     def get_index_k_dequant(
         self, layer_id: int, slots: Optional[torch.Tensor] = None
     ) -> torch.Tensor:
@@ -834,6 +955,121 @@ class DeepSeekV4IndexerPool(KVCache):
         exps = buf[page, scale_cols].to(torch.int32) & 0xFF  # [n, 4]
         scales = torch.exp2(exps.float() - 127).repeat_interleave(32, dim=-1)
         return (vals * scales).to(torch.bfloat16)
+
+    @property
+    def _scale_bytes_per_token(self) -> int:
+        return self.get_bytes_per_token() - self.packed_bytes_per_token
+
+    def _gather_per_token_index_k_scale(
+        self, layer_id: int, loc: torch.Tensor
+    ) -> Tuple[torch.Tensor, torch.Tensor]:
+        """Per-loc inverse of the indexer store path; returns uint8 (k, scale)."""
+        if self.index_k_with_scale_buffer is None:
+            raise NotImplementedError(
+                "CPU token copy does not support split AITER FP4 index pages"
+            )
+        buf = self.index_k_with_scale_buffer[layer_id]
+        num_tokens = loc.shape[0]
+        buf_numel_per_page = buf.shape[1]
+        page_size = self.page_size
+        k_bytes = self.packed_bytes_per_token
+        s_bytes_per_token = self._scale_bytes_per_token
+        s_offset_in_page = page_size * k_bytes
+        device = buf.device
+
+        loc_i64 = loc.to(torch.int64)
+        loc_page = loc_i64 // page_size
+        loc_slot = loc_i64 % page_size
+
+        flat_buf = buf.flatten()
+        k_offsets = (loc_page * buf_numel_per_page + loc_slot * k_bytes)[
+            :, None
+        ] + torch.arange(k_bytes, dtype=torch.int64, device=device)[None, :]
+        index_k = flat_buf[k_offsets.flatten()].view(num_tokens, k_bytes).contiguous()
+
+        s_offsets = (
+            loc_page * buf_numel_per_page
+            + s_offset_in_page
+            + loc_slot * s_bytes_per_token
+        )[:, None] + torch.arange(s_bytes_per_token, dtype=torch.int64, device=device)[
+            None, :
+        ]
+        index_k_scale = (
+            flat_buf[s_offsets.flatten()]
+            .view(num_tokens, s_bytes_per_token)
+            .contiguous()
+        )
+        return index_k, index_k_scale
+
+    def _scatter_per_token_index_k_scale(
+        self,
+        layer_id: int,
+        loc: torch.Tensor,
+        index_k_bytes: torch.Tensor,
+        index_k_scale_bytes: torch.Tensor,
+    ):
+        if self.index_k_with_scale_buffer is None:
+            raise NotImplementedError(
+                "CPU token copy does not support split AITER FP4 index pages"
+            )
+        buf = self.index_k_with_scale_buffer[layer_id]
+        buf_numel_per_page = buf.shape[1]
+        page_size = self.page_size
+        k_bytes = self.packed_bytes_per_token
+        s_bytes_per_token = self._scale_bytes_per_token
+        s_offset_in_page = page_size * k_bytes
+        device = buf.device
+
+        loc_i64 = loc.to(torch.int64)
+        loc_page = loc_i64 // page_size
+        loc_slot = loc_i64 % page_size
+
+        flat_buf = buf.flatten()
+        k_offsets = (loc_page * buf_numel_per_page + loc_slot * k_bytes)[
+            :, None
+        ] + torch.arange(k_bytes, dtype=torch.int64, device=device)[None, :]
+        flat_buf[k_offsets.flatten()] = index_k_bytes.contiguous().view(-1)
+
+        s_offsets = (
+            loc_page * buf_numel_per_page
+            + s_offset_in_page
+            + loc_slot * s_bytes_per_token
+        )[:, None] + torch.arange(s_bytes_per_token, dtype=torch.int64, device=device)[
+            None, :
+        ]
+        flat_buf[s_offsets.flatten()] = index_k_scale_bytes.contiguous().view(-1)
+
+    def get_cpu_copy(self, indices: torch.Tensor):
+        if indices.numel() == 0:
+            return [
+                {"index_k": None, "index_k_scale": None} for _ in range(self.layer_num)
+            ]
+
+        loc = indices.to(self.device, dtype=torch.int64)
+        layers_cpu = []
+        for layer_id in range(self.layer_num):
+            index_k, index_k_scale = self._gather_per_token_index_k_scale(layer_id, loc)
+            layers_cpu.append(
+                {
+                    "index_k": index_k.to("cpu", copy=True),
+                    "index_k_scale": index_k_scale.to("cpu", copy=True),
+                }
+            )
+        return layers_cpu
+
+    def load_cpu_copy(self, kv_cache_cpu, indices: torch.Tensor):
+        if indices.numel() == 0:
+            return
+
+        loc = indices.to(self.device, dtype=torch.int64)
+        for layer_id, layer_cpu in enumerate(kv_cache_cpu):
+            if layer_cpu["index_k"] is None:
+                continue
+            index_k = layer_cpu["index_k"].to(self.device, non_blocking=True)
+            index_k_scale = layer_cpu["index_k_scale"].to(
+                self.device, non_blocking=True
+            )
+            self._scatter_per_token_index_k_scale(layer_id, loc, index_k, index_k_scale)
 
 
 class _CompressedPoolConfig(NamedTuple):
@@ -1900,7 +2136,8 @@ class DeepSeekV4TokenToKVPool(BaseSWAKVPool):
     ) -> DeepSeekV4IndexerPool:
         """Build the c4 lightning-indexer K pool (packed CUDA layout).
         Overridden by :class:`DSV4NPUTokenToKVPool` to swap in the
-        dedicated-buffer NPU variant. ``force_fp4`` forces the fp4 low-ratio layout.
+        dedicated-buffer NPU variant. ``force_fp4`` selects the low-ratio layout,
+        which uses FP4 by default or INT8 on unsupported/opt-in SAIL devices.
         ``global_page_size`` is the model-wide logical page size, as for
         :meth:`_make_kv_pool`."""
         if force_fp4:
@@ -1912,7 +2149,7 @@ class DeepSeekV4TokenToKVPool(BaseSWAKVPool):
                 layer_num,
                 device,
                 enable_memory_saver,
-                use_fp4_indexer=True,
+                use_fp4_indexer=not use_dsv41_int8_indexer(),
                 global_page_size=global_page_size,
             )
             # The dsv41 low-ratio indexer rounds to nearest even (reference rounding).
@@ -2271,6 +2508,16 @@ class DeepSeekV4TokenToKVPool(BaseSWAKVPool):
             compress_layer_id, slots
         )
 
+    def get_low_ratio_index_k_int8(
+        self, layer_id: int, slots: torch.Tensor
+    ) -> Tuple[torch.Tensor, torch.Tensor]:
+        """INT8 index-K rows at `slots`: (payload int8 [n, 128], fp32 scales [n])."""
+        self.wait_layer_transfer(layer_id)
+        compress_ratio, compress_layer_id, _ = self.layer_mapping[layer_id]
+        return self._indexer_pool(compress_ratio).get_index_k_int8(
+            compress_layer_id, slots
+        )
+
     def get_index_k_page_size(self, compress_ratio: int = 4) -> int:
         return self._indexer_pool(compress_ratio).page_size
 
@@ -2487,3 +2734,139 @@ class DeepSeekV4TokenToKVPool(BaseSWAKVPool):
         return self._indexer_pool(compress_ratio).set_index_fp4(
             compress_layer_id, loc, cache_k
         )
+
+    def _compute_swa_mask_and_locs(
+        self, indices: torch.Tensor, valid_mask: Optional[torch.Tensor] = None
+    ):
+        # full_to_swa_index_mapping is sparse: positions outside the sliding
+        # window or evicted by _evict_swa during decode hit the sentinel 0.
+        # The save-time mask must drive the load-side restore — the new
+        # alloc would otherwise give fresh slots to positions that originally
+        # had no swa data.
+        swa_locs_all = self.full_to_swa_index_mapping[indices]
+        if valid_mask is None:
+            valid_mask = swa_locs_all > 0
+        else:
+            valid_mask = valid_mask.to(swa_locs_all.device, dtype=torch.bool) & (
+                swa_locs_all > 0
+            )
+        valid_swa_locs = swa_locs_all[valid_mask].to(torch.int64)
+        return valid_mask, valid_swa_locs
+
+    def _split_compressed_indices(self, indices: torch.Tensor):
+        return {
+            ratio: (indices[((indices + 1) % ratio) == 0] // ratio).to(torch.int64)
+            for ratio in self.kv_pools.keys() | self.index_pools.keys()
+        }
+
+    def _cpu_copy_state_locs(self, pool, swa_locs, req_pool_index):
+        if pool.request_scoped:
+            assert req_pool_index is not None, (
+                "request-scoped state needs req_pool_index"
+            )
+            req = torch.as_tensor(
+                req_pool_index, dtype=torch.int64, device=self.device
+            ).reshape(-1)
+            return (
+                req[:, None] * pool.ring_size
+                + torch.arange(pool.ring_size, device=self.device)
+            ).flatten()
+        swa_pages = swa_locs // self.swa_page_size
+        return swa_pages * pool.ring_size + (swa_locs % pool.ring_size)
+
+    def get_cpu_copy(
+        self, indices: torch.Tensor, mamba_indices=None, req_pool_index=None
+    ):
+        del mamba_indices
+        if self._unified_kv:
+            raise NotImplementedError(
+                "DeepSeekV4TokenToKVPool.get_cpu_copy is not implemented for unified_kv"
+            )
+        if not torch.is_tensor(indices):
+            indices = torch.as_tensor(indices, dtype=torch.int64, device=self.device)
+        else:
+            indices = indices.to(self.device, dtype=torch.int64)
+
+        valid_swa_mask, valid_swa_locs = self._compute_swa_mask_and_locs(indices)
+        compressed_indices = self._split_compressed_indices(indices)
+
+        result = {
+            "swa": self.swa_kv_pool.get_cpu_copy(valid_swa_locs),
+            "compressed_kv": {
+                ratio: pool.get_cpu_copy(compressed_indices[ratio])
+                for ratio, pool in self.kv_pools.items()
+                if pool is not None
+            },
+            "indexer": {
+                ratio: pool.get_cpu_copy(compressed_indices[ratio])
+                for ratio, pool in self.index_pools.items()
+            },
+            "compress_state": [],
+            "indexer_compress_state": [],
+            "valid_swa_mask": valid_swa_mask.detach().to("cpu", copy=True),
+        }
+
+        for cs_pool, idx_pool in zip(
+            self.compress_state_pools, self.indexer_compress_state_pools
+        ):
+            for name, pool in (
+                ("compress_state", cs_pool),
+                ("indexer_compress_state", idx_pool),
+            ):
+                result[name].append(
+                    pool.get_cpu_copy(
+                        self._cpu_copy_state_locs(pool, valid_swa_locs, req_pool_index)
+                    )
+                    if pool is not None
+                    else None
+                )
+        return result
+
+    def load_cpu_copy(
+        self,
+        kv_cache_cpu,
+        indices: torch.Tensor,
+        mamba_indices=None,
+        req_pool_index=None,
+    ):
+        del mamba_indices
+        if self._unified_kv:
+            raise NotImplementedError(
+                "DeepSeekV4TokenToKVPool.load_cpu_copy is not implemented "
+                "for unified_kv"
+            )
+        if not torch.is_tensor(indices):
+            indices = torch.as_tensor(indices, dtype=torch.int64, device=self.device)
+        else:
+            indices = indices.to(self.device, dtype=torch.int64)
+
+        saved_swa_mask = kv_cache_cpu["valid_swa_mask"].to(
+            indices.device, dtype=torch.bool
+        )
+        # The allocator owns current SWA occupancy. Restore only old checkpoint
+        # rows that still have a live destination, never the reserved zero slot.
+        restore_rows = (
+            self.full_to_swa_index_mapping[indices][saved_swa_mask] > 0
+        ).cpu()
+        _, valid_swa_locs = self._compute_swa_mask_and_locs(indices, saved_swa_mask)
+        compressed_indices = self._split_compressed_indices(indices)
+
+        swa_cpu = [layer[restore_rows] for layer in kv_cache_cpu["swa"]]
+        self.swa_kv_pool.load_cpu_copy(swa_cpu, valid_swa_locs)
+        for ratio, data in kv_cache_cpu["compressed_kv"].items():
+            self.kv_pools[ratio].load_cpu_copy(data, compressed_indices[ratio])
+        for ratio, data in kv_cache_cpu["indexer"].items():
+            self.index_pools[ratio].load_cpu_copy(data, compressed_indices[ratio])
+
+        for pools, states in (
+            (self.compress_state_pools, kv_cache_cpu["compress_state"]),
+            (self.indexer_compress_state_pools, kv_cache_cpu["indexer_compress_state"]),
+        ):
+            for pool, state in zip(pools, states):
+                if pool is not None and state is not None:
+                    if not pool.request_scoped:
+                        state = state[restore_rows]
+                    pool.load_cpu_copy(
+                        state,
+                        self._cpu_copy_state_locs(pool, valid_swa_locs, req_pool_index),
+                    )

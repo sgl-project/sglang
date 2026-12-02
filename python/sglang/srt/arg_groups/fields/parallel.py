@@ -299,14 +299,17 @@ class Parallel(msgspec.Struct):
     ] = None
     disable_attn_tp_gather: A[
         bool,
-        "Disable scheduler-side attn_tp_gather (the upstream SP path "
-        "that pads num_tokens to attn_tp_size and pre-allocates a gathered "
-        "buffer). Use for models that manage SP scatter/gather at the "
-        "model level (e.g., perform their own all_gather/reduce_scatter "
-        "inside attention) and do not consume the upstream gathered_buffer. "
-        "Without this, the cuda graph runner pads num_tokens to attn_tp_size, "
-        "which can cause kernel autotuners to select wrong-sized variants "
-        "at small batches.",
+        Arg(
+            help="Disable scheduler-side attn_tp_gather (the upstream SP path "
+            "that pads num_tokens to attn_tp_size and pre-allocates a gathered "
+            "buffer). Use for models that manage SP scatter/gather at the "
+            "model level (e.g., perform their own all_gather/reduce_scatter "
+            "inside attention) and do not consume the upstream gathered_buffer. "
+            "Without this, the device graph runner pads num_tokens to attn_tp_size, "
+            "which can cause kernel autotuners to select wrong-sized variants "
+            "at small batches.",
+            resolvable=True,
+        ),
     ] = False
     enable_p2p_check: A[
         bool,
@@ -431,6 +434,10 @@ class Parallel(msgspec.Struct):
             "This process's rank in the WORLD group as built. A scale-up "
             "does not renumber it."
         )
+    )
+    launch_pp_size = Derived(
+        fn="sglang.srt.runtime_context.launch_pp_size_of",
+        doc="Published PP width, unaffected by the last-stage draft's scoped PP1 topology.",
     )
     launch_world_size = Derived(
         fn="sglang.srt.runtime_context.launch_world_size_of",

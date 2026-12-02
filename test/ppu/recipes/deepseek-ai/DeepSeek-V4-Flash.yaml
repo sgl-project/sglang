@@ -1,0 +1,127 @@
+schema_version: ppu-serving/v1
+ppu:
+  framework: sglang
+  visibility: public
+  assets: {model: deepseek-v4-flash-mxfp4, tokenizer: deepseek-v4-flash-mxfp4}
+  hf_model_id: T-HEAD/DeepSeek-V4-Flash-0731-MoE-Quant-W-MXFP4-A-MXFP4-Dense-Quant-W-FP8-PerChannel-A-FP8-PerToken
+  golden_model_key: deepseek_v4_mxfp4
+  topology: {kind: single_node, nodes: 1, devices_per_node: 8}
+  default_features: [deepep]
+  external_env: [DG_USE_MOE_DYNAMIC_TILE, HGGC_EMBEDDED_COPY_THRESHOLD]
+model:
+  model_id: deepseek-ai/DeepSeek-V4-Flash
+  base_args: []
+features:
+  deepep:
+    args:
+      - --attn-dp-size
+      - "8"
+      - --enable-dp-lm-head
+      - --moe-a2a-backend
+      - deepep
+      - --deepep-mode
+      - auto
+      - --moe-dense-tp-size
+      - "1"
+      - --dist-timeout
+      - "3600"
+      - --watchdog-timeout
+      - "3600"
+    env:
+      NCCL_CUMEM_ENABLE: "1"
+      SGLANG_DEEPEP_NUM_MAX_DISPATCH_TOKENS_PER_RANK: "512"
+      SGLANG_SAIL_DEEPEP_RECV_HOOK: "0"
+variants:
+  default:
+    precision: mxfp4
+    hardware: zhenwu_m890
+    extra_args:
+      - --tp-size
+      - "8"
+      - --page-size
+      - "256"
+      - --mem-fraction-static
+      - "0.8"
+      - --chunked-prefill-size
+      - "10240"
+      - --cuda-graph-max-bs-decode
+      - "64"
+      - --disable-prefill-cuda-graph
+      - --reasoning-parser
+      - deepseek-v4
+      - --disable-custom-all-reduce
+      - --disable-shared-experts-fusion
+      - --trust-remote-code
+    extra_env:
+      DG_USE_MOE_DYNAMIC_TILE: "1"
+      HGGC_EMBEDDED_COPY_THRESHOLD: "0x10000"
+  w8a8_810e:
+    precision: w8a8_int8
+    hardware: zhenwu_810e
+    topology: {kind: single_node, nodes: 1, devices_per_node: 8}
+    assets: {model: deepseek-v4-flash-810e-w8a8, tokenizer: deepseek-v4-flash-810e-w8a8}
+    hf_model_id: T-HEAD/DeepSeek-V4-Flash-0731-Quant-W-INT8-PerChannel-A-INT8-PerToken
+    golden_model_key: deepseek_v4_flash_w8a8
+    served_name: deepseek-v4-flash-810e-w8a8
+    extra_args:
+      - --trust-remote-code
+      - --tp-size
+      - "8"
+      - --mem-fraction-static
+      - "0.8"
+      - --cuda-graph-backend-prefill
+      - "disabled"
+      - --dist-timeout
+      - "60000"
+      - --watchdog-timeout
+      - "60000"
+      - --soft-watchdog-timeout
+      - "60000"
+      - --cuda-graph-max-bs-decode
+      - "64"
+      - --disable-shared-experts-fusion
+      - --disable-custom-all-reduce
+      - --quantization
+      - "w8a8_int8"
+      - --speculative-algorithm
+      - "DSPARK"
+      - --speculative-attention-mode
+      - "decode"
+      - --speculative-dspark-block-size
+      - "5"
+    extra_env:
+      SGLANG_DEEPEP_NUM_MAX_DISPATCH_TOKENS_PER_RANK: "512"
+      SGLANG_DSV4_FP4_EXPERTS: "0"
+      SGLANG_OPT_USE_TOPK_V2: "0"
+      SGLANG_SAIL_DSV4_USE_FLASH_MLA_SPARSE_FWD: "0"
+presets:
+  tp8:
+    hardware: zhenwu_m890
+    variants: [default]
+    select:
+      features:
+        deepep: false
+    env:
+      SGLANG_OPT_FLASHMLA_SPARSE_PREFILL: "0"
+  dp_ep_low_latency:
+    hardware: zhenwu_810e
+    variants: [w8a8_810e]
+    select:
+      features:
+        deepep: false
+    args:
+      - --reasoning-parser
+      - "deepseek-v4"
+      - --tool-call-parser
+      - "deepseekv4"
+      - --moe-dense-tp-size
+      - "1"
+      - --enable-dp-lm-head
+      - --moe-a2a-backend
+      - "deepep"
+      - --deepep-mode
+      - "auto"
+      - --attn-dp-size
+      - "8"
+    env:
+      SGLANG_ALLOW_OVERWRITE_LONGER_CONTEXT_LEN: "1"

@@ -132,6 +132,12 @@ class TestPrefillCudaGraphRunnerHelpers(CustomTestCase):
         ):
             with (
                 self.subTest(attn_tp_size=attn_tp_size, dense_tp_size=dense_tp_size),
+                patch(
+                    "sglang.srt.runtime_context.process_model_config",
+                    return_value=SimpleNamespace(
+                        hf_config=SimpleNamespace(engram_layer_ids=())
+                    ),
+                ),
                 get_parallel().override(
                     tp_size=8,
                     moe_ep_size=1,
@@ -244,6 +250,34 @@ class TestPrefillCudaGraphRunnerHelpers(CustomTestCase):
             callbacks[0]()
         self.assertEqual(len(layer._qsa_prefill_topk_bridges), 1)
         self.assertEqual(captured.tolist(), [[5, 5]] * 2 + [[0, 0]] * 4)
+
+    def test_qsa_idle_replay_clears_bridge_without_reading_stale_metadata(self):
+        from sglang.srt.models import qwen4_exp
+
+        # DP sync fabricates an EXTEND request for an idle rank. The full-attn
+        # backend intentionally retains the preceding nonempty batch's metadata.
+        layer = SimpleNamespace(_compute_qsa_topk_indices_eager=Mock())
+        for previous_rows in (923, 967):
+            with self.subTest(previous_rows=previous_rows):
+                layer._compute_qsa_topk_indices_eager.side_effect = RuntimeError(
+                    f"positions=48, mapping={previous_rows}"
+                )
+                batch = SimpleNamespace(
+                    forward_mode=ForwardMode.EXTEND,
+                    _original_forward_mode=ForwardMode.IDLE,
+                    global_num_token_non_padded_cpu=0,
+                )
+                bridge = torch.full((48, 8), 7, dtype=torch.int32)
+                with patch.object(
+                    qwen4_exp,
+                    "get_tc_piecewise_forward_context",
+                    return_value=SimpleNamespace(forward_batch=batch),
+                ):
+                    qwen4_exp._breakable_qsa_indexer.run_eager(
+                        layer, torch.empty(48, 4), torch.arange(48), bridge
+                    )
+                self.assertEqual(torch.count_nonzero(bridge).item(), 0)
+        layer._compute_qsa_topk_indices_eager.assert_not_called()
 
     def test_ple_replay_uses_live_request_layout(self):
         from sglang.srt.mem_cache.kv.alloc.runner_ids import RunnerIds
@@ -717,7 +751,61 @@ class TestPrefillCudaGraphRunnerHelpers(CustomTestCase):
 
         self.assertIs(output, live_embeds)
 
-    def test_bcg_mtp_draft_replay_fills_hc_width_input_embeds_slot(self):
+    def test_qwen_mtp_capture_fuses_target_hidden_states(self):
+        """Capture must vary with target states even for fixed token embeddings."""
+        embeddings = torch.tensor([[1.0, 2.0]])
+        outputs = []
+        runner = PrefillCudaGraphRunner.__new__(PrefillCudaGraphRunner)
+        runner._qwen_bcg_mtp_draft = True
+        runner._qwen_bcg_hc_sidechannel = False
+        runner.enable_cp_bcg_capture = False
+        runner._uses_eager_prefill_tail = lambda: True
+        runner._capture_pp_proxy_tensors = lambda _num_tokens: None
+        runner._get_layer_model_positions = lambda batch: batch.positions
+        runner._prefill_forward_context = lambda batch: nullcontext()
+        runner.model_runner = SimpleNamespace(
+            model=SimpleNamespace(_mtp_input_fusion=torch.add)
+        )
+
+        def forward(
+            input_ids,
+            positions,
+            forward_batch,
+            input_embeds=None,
+            mtp_input_fusion=None,
+        ):
+            del input_ids, positions
+            if mtp_input_fusion is None:
+                return input_embeds
+            return mtp_input_fusion(input_embeds, forward_batch.spec_info.hidden_states)
+
+        runner.layer_model = SimpleNamespace(forward=forward)
+        with (
+            patch(
+                "sglang.srt.model_executor.runner.prefill_cuda_graph_runner.set_dp_buffer_len"
+            ),
+            patch(
+                "sglang.srt.model_executor.runner.prefill_cuda_graph_runner.set_is_extend_in_batch"
+            ),
+        ):
+            for target_value in (0.0, 3.0):
+                batch = SimpleNamespace(
+                    input_ids=None,
+                    positions=None,
+                    input_embeds=embeddings,
+                    spec_info=SimpleNamespace(
+                        hidden_states=torch.full_like(embeddings, target_value)
+                    ),
+                    global_dp_buffer_len=None,
+                    dp_padding_mode=SimpleNamespace(is_max_len=lambda: False),
+                    global_num_tokens_cpu=None,
+                )
+                outputs.append(runner._run_forward(batch, 1))
+
+        torch.testing.assert_close(outputs[0], embeddings)
+        torch.testing.assert_close(outputs[1], embeddings + 3.0)
+
+    def test_bcg_mtp_draft_replay_fills_token_width_input_embeds_slot(self):
         runner = PrefillCudaGraphRunner.__new__(PrefillCudaGraphRunner)
         runner._is_full_backend = False
         runner.is_dsv41_model = False
@@ -725,7 +813,7 @@ class TestPrefillCudaGraphRunnerHelpers(CustomTestCase):
         runner._qwen_bcg_mtp_draft = True
         runner._input_embeds_arg_idx = 3
         runner.buffer_registry = SimpleNamespace(has_slot=lambda _name: True)
-        slot = torch.empty((8, 2 * 4))
+        slot = torch.empty((8, 2))
         runner._fill_input_embeds_slot = Mock(
             side_effect=lambda args, *_: slot[:1].copy_(args[3])
         )
@@ -734,10 +822,10 @@ class TestPrefillCudaGraphRunnerHelpers(CustomTestCase):
         runner.model_runner = SimpleNamespace(
             pp_group=SimpleNamespace(is_first_rank=True),
             model=SimpleNamespace(
-                # The draft hands its hc stream to the body in the inputs_embeds slot.
+                # The body receives token embeddings before fusion with the HC stream.
                 forward=lambda ids, positions, batch, **_kwargs: (
                     runner.layer_model.forward(
-                        ids, positions, batch, torch.zeros((1, 8))
+                        ids, positions, batch, torch.zeros((1, 2))
                     )
                 )
             ),

@@ -1,0 +1,60 @@
+schema_version: ppu-serving/v1
+ppu:
+  framework: sglang
+  visibility: public
+  assets: {model: qwen3.8-27b, tokenizer: qwen3.8-27b}
+  hf_model_id: Qwen/Qwen3.8-27B
+  topology: {kind: single_node, nodes: 1, devices_per_node: 2}
+model:
+  model_id: Qwen/Qwen3.8-27B
+  base_args: []
+variants:
+  default:
+    precision: bf16
+    hardware: zhenwu_m890
+    extra_args:
+      - --tp-size
+      - "2"
+      - --dtype
+      - bfloat16
+      - --context-length
+      - "16384"
+      - --disable-custom-all-reduce
+      - --trust-remote-code
+  bf16_810e:
+    precision: bf16
+    hardware: zhenwu_810e
+    allow_shared_fields: [hf_model_id]
+    topology: {kind: single_node, nodes: 1, devices_per_node: 1}
+    assets: {model: qwen3.8-27b-810e-bf16, tokenizer: qwen3.8-27b-810e-bf16}
+    hf_model_id: Qwen/Qwen3.8-27B
+    golden_model_key: qwen3.8_27b_bf16
+    served_name: qwen3.8-27b-810e-bf16
+    extra_args:
+      - --trust-remote-code
+      - --tp-size
+      - "1"
+      - --attention-backend
+      - "fa3"
+      - --mem-fraction-static
+      - "0.85"
+      - --page-size
+      - "64"
+      - --dist-timeout
+      - "60000"
+      - --watchdog-timeout
+      - "60000"
+      - --soft-watchdog-timeout
+      - "60000"
+      - --log-level
+      - "info"
+      - --disable-custom-all-reduce
+      - --disable-shared-experts-fusion
+      - --stream-interval
+      - "128"
+      - --cuda-graph-max-bs-decode
+      - "128"
+      - --decode-log-interval
+      - "1"
+      - --reasoning-parser
+      - "qwen3"

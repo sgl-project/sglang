@@ -30,6 +30,101 @@ from sglang.srt.utils.device import is_host_cpu_arm64
 logger = logging.getLogger(__name__)
 
 
+def handle_ppu_backends(server_args: Any):
+    # PPU INT8 MoE / linear layers run on the acext backend. Initialize the
+    # acext CUDA path (defaulting it on) and validate the acext version, then
+    # size its token limit from the resolved chunked-prefill size.
+    if not get_platform().is_sail:
+        return
+    from sglang.srt.environ import envs
+    from sglang.srt.hardware_backend.sail.acext_utils import (
+        check_acext_version_compatibility,
+        set_acext_token_limit,
+    )
+
+    cfg = resolving_view(server_args)
+    if not envs.SGLANG_SAIL_USE_ACEXT_CUDA.is_set():
+        envs.SGLANG_SAIL_USE_ACEXT_CUDA.set(True)
+    if envs.SGLANG_SAIL_USE_ACEXT_CUDA.get():
+        check_acext_version_compatibility()
+    # deep gemm init
+    if not envs.SGLANG_SAIL_DEEPGEMM_DENSE.is_set():
+        envs.SGLANG_SAIL_DEEPGEMM_DENSE.set(True)
+    if not envs.SGLANG_SAIL_DEEPGEMM_MOE.is_set():
+        envs.SGLANG_SAIL_DEEPGEMM_MOE.set(True)
+    # DSA FlashMLA decode compute stays non-FP8 on PPU by default.
+    if not envs.SGLANG_DSA_FLASHMLA_BACKEND_DECODE_COMPUTE_FP8.is_set():
+        envs.SGLANG_DSA_FLASHMLA_BACKEND_DECODE_COMPUTE_FP8.set(False)
+    from sglang.srt.arg_groups.model_override_base import model_config_of
+    from sglang.srt.configs.model_config import is_deepseek_dsa
+
+    if is_deepseek_dsa(model_config_of(server_args).hf_config):
+        if cfg.dsa_decode_backend is None:
+            declare_resolution(
+                server_args,
+                "_handle_ppu_backends",
+                dsa_decode_backend="flashmla_kv",
+            )
+            logger.info(
+                "PPU fa3 does not support q_v; defaulting the DSA decode "
+                "backend to flashmla_kv."
+            )
+        elif cfg.dsa_decode_backend == "fa3":
+            raise ValueError(
+                "--dsa-decode-backend fa3 is not supported on PPU: the fa3 "
+                'vendor library rejects q_v ("q_v is only supported for '
+                'Hopper GPUs") and the DSA fa3 decode path requires it. Use '
+                "--dsa-decode-backend flashmla_kv instead (the PPU default)."
+            )
+    # Read the alias before testing whether the canonical variable is set.
+    envs.SGLANG_SAIL_PLA_CUDA.get()
+    if not envs.SGLANG_SAIL_PLA_CUDA.is_set():
+        envs.SGLANG_SAIL_PLA_CUDA.set(True)
+    # Disable DeepSeek-V4 topk_v2 on PPU by default.
+    if not envs.SGLANG_OPT_USE_TOPK_V2.is_set():
+        envs.SGLANG_OPT_USE_TOPK_V2.set(False)
+    # K3's Blackwell-specific fused paths cannot run on PPU. Keep the
+    # flags false so an explicit environment setting cannot re-enable them.
+    # SGLANG_K3_FUSED_FRONT stays at its default (True): the PPU W4A16
+    # MMA/fused-MoE path relies on the fused MoE front.
+    for field in (
+        envs.SGLANG_K3_AR_FUSION,
+        envs.SGLANG_K3_SP_COLLECTIVE,
+        envs.SGLANG_K3_SP_ATTN_RES,
+    ):
+        field.set(False)
+    # Disable shared experts fusion for mxfp4 and mixed_precision_w4: those
+    # models use a different quant method for routed experts and shared
+    # experts, so the fused shared-expert path cannot run.
+    from sglang.srt.arg_groups.model_override_base import model_config_of
+    from sglang.srt.configs.quant_utils import get_quantization_config
+
+    quant_method = get_quantization_config(model_config_of(server_args).hf_config)
+    if quant_method in ("mxfp4", "mixed_precision_w4"):
+        declare_resolution(
+            server_args,
+            "_handle_ppu_backends",
+            disable_shared_experts_fusion=True,
+        )
+        logger.info(
+            f"{quant_method} model uses different quant method for routed experts and shared experts. --disable-shared-experts-fusion is automatically set."
+        )
+    # Disable custom allreduce by default on PPU (use pccl allreduce for perf).
+    if not cfg.disable_custom_all_reduce:
+        declare_resolution(
+            server_args,
+            "_handle_ppu_backends",
+            disable_custom_all_reduce=True,
+        )
+        logger.info(
+            "Disable custom allreduce and use pccl allreduce on ppu for better perf."
+        )
+    if cfg.chunked_prefill_size is not None:
+        set_acext_token_limit(
+            acext_num_tokens=int(cfg.chunked_prefill_size * 0.5),
+        )
+
+
 def handle_hardware_runtime_validation(server_args: Any):
     # `server_args` is accepted, not read: every resolution-hook step takes
     # it, uniformly, so `run_hook` never has to special-case an arity. The
@@ -296,15 +391,88 @@ def _sail_flashmla_fp8_kv_cache_fallback(view: Any) -> dict:
         "fp8_e5m2",
     ):
         return {}
+    if (
+        get_platform().device_sm == 89
+        and view.kv_cache_dtype == "fp8_e4m3"
+        and attention_backends_of(view) == ("dsa", "dsa")
+        and view.dsa_prefill_backend == view.dsa_decode_backend == "flashmla_sparse_q8"
+    ):
+        return {}
 
     prefill_backend, decode_backend = attention_backends_of(view)
+    # Sparse FlashMLA prefill + FlashMLA KV decode: the sparse kernel only
+    # consumes bf16, and the framework dequantizes the fp8 prefix KV
+    # (dequantize_k_cache_paged_dsa) in front of it while the pool itself is
+    # still written as fp8 (quantize on write). The capacity win survives
+    # and the decode phase uses the fp8-capable KV kernel, so this
+    # combination is supported and must not be forced back to
+    # compute-dtype KV.
+    # Four restrictions keep the exemption to what is actually validated:
+    #  * Both phases really run DSA. The sub-backend flags below only pick
+    #    kernels inside the DSA backend; with a non-DSA phase (e.g.
+    #    --attention-backend triton --prefill-attention-backend dsa) the
+    #    decode would run a kernel that asserts the fp8 DSA store is off
+    #    (MLATokenToKVPool.set_kv_buffer), so it must still fall back.
+    #  * device_sm == 89. Above SM89 the k-pool tail route can hand the
+    #    sparse prefill to another kernel (_resolve_kpool_tail_backend maps
+    #    sm_10x to trtllm and sm_9x to fa3), which is a different,
+    #    unvalidated path for an fp8-stored pool.
+    #  * --enable-mixed-chunk off. A mixed batch is not an EXTEND batch, so
+    #    get_topk_transform_method() keeps it on PAGED top-k and the fp8
+    #    prefix dequant -- which only lives in the RAGGED branch -- never
+    #    runs; the bf16-only sparse kernel would be handed the fp8 pool.
+    #  * --enable-hisparse off. The HiSparse backend whitelist is keyed on
+    #    the KV dtype (flashmla_sparse is only allowed for compute-dtype
+    #    KV), and that validation runs after this pass, so keeping fp8 here
+    #    would turn a working HiSparse deployment into a startup error.
+    # The Q8KV8 sparse prefill backend casts q and KV to fp8 per call and
+    # reads a bf16 or fp8_e4m3 pool by design (see
+    # _validate_flashmla_sparse_q8_backend), so it shares the sparse path
+    # above and must stay exempt too: otherwise an explicit
+    # --kv-cache-dtype fp8_e4m3 --dsa-prefill-backend flashmla_sparse_q8
+    # is still downgraded to auto whenever the decode backend is a
+    # flashmla one, which is how the 0.5.21 line runs fp8 KV + q8.
+    # PD-multiplexing prefills run SPLIT_PREFILL batches, which bypass the
+    # RAGGED dequant path this exemption was validated on (same shape as
+    # mixed-chunk), so it stays out. The packed-fp8 quantize/dequant
+    # kernels also only support a 64-wide rope layout, so configurations
+    # with any other qk_rope_head_dim (e.g. 128) keep the bf16 fallback
+    # instead of crashing on the first KV write.
+    if (
+        view.kv_cache_dtype == "fp8_e4m3"
+        and get_platform().device_sm == 89
+        and (prefill_backend, decode_backend) == ("dsa", "dsa")
+        and not getattr(view, "enable_mixed_chunk", False)
+        and not getattr(view, "enable_hisparse", False)
+        and not getattr(view, "enable_pdmux", False)
+        and getattr(model_config_of(view).hf_config, "qk_rope_head_dim", None) == 64
+        and view.dsa_prefill_backend in ("flashmla_sparse", "flashmla_sparse_q8")
+        and view.dsa_decode_backend == "flashmla_kv"
+        # The draft-flashmla incompatibility below stays in force: SailFlashMLA
+        # rejects fp8 KV, so an exempt target pair must not keep fp8 when the
+        # EAGLE/NextN draft runs flashmla on the inherited pool.
+        and getattr(view, "speculative_draft_attention_backend", None) != "flashmla"
+    ):
+        return {}
     incompatible = []
     if "flashmla" in (prefill_backend, decode_backend):
         incompatible.append("flashmla")
     if view.speculative_draft_attention_backend == "flashmla":
         incompatible.append("draft flashmla")
-    if view.dsa_prefill_backend == "flashmla_sparse":
-        incompatible.append("flashmla_sparse")
+    dsa_flashmla = ("flashmla_sparse", "flashmla_kv", "flashmla_auto")
+    if "dsa" in (prefill_backend, decode_backend) and (
+        view.dsa_prefill_backend in dsa_flashmla
+        or view.dsa_decode_backend in dsa_flashmla
+    ):
+        # Only the validated sparse pair reads stored E4M3 directly. Other
+        # combinations retain compute-dtype KV until their prefix paths adapt.
+        supported = (
+            get_platform().device_sm >= 89
+            and view.kv_cache_dtype == "fp8_e4m3"
+            and view.dsa_prefill_backend == view.dsa_decode_backend == "flashmla_kv"
+        )
+        if not supported:
+            incompatible.append("DSA FlashMLA backend combination")
     if not incompatible:
         return {}
 

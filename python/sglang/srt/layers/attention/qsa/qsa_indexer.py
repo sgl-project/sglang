@@ -6,6 +6,10 @@ from typing import Optional, Tuple
 
 import torch
 
+from sglang.kernels.ops.attention.qsa.deep_gemm_avg import (
+    can_use_deep_gemm_fp8_avg_mqa,
+    deep_gemm_fp8_avg_mqa_prefill,
+)
 from sglang.srt.batch_invariant_ops import is_batch_invariant_mode_enabled
 from sglang.srt.layers.attention.qsa.kernel import (
     average_pool_qsa_keys,
@@ -19,6 +23,7 @@ from sglang.srt.layers.attention.qsa.metadata import (
 )
 from sglang.srt.layers.attention.qsa.mqa import (
     HAS_TILELANG,
+    _qsa_decode_padded_heads,
     qsa_mqa_decode,
     qsa_mqa_prefill,
     qsa_mqa_prefill_relative,
@@ -41,6 +46,25 @@ _is_npu = is_npu()
 # Cap on the fp32 [query_rows, compressed_keys] prefill logits workspace;
 # top-k is per row, so tiling rows does not change the selection.
 _QSA_PREFILL_LOGITS_BUDGET_BYTES = 128 * 1024 * 1024
+
+
+def _shared_verify_query_width(forward_batch, is_target_verify, heads, head_dim):
+    """Automatically share K for uniform three- or four-query verify only."""
+    if (
+        not is_target_verify
+        or heads != 4
+        or head_dim != 128
+        or is_batch_invariant_mode_enabled()
+        or forward_batch.ragged_verify_layout is not None
+    ):
+        return 1
+    spec = forward_batch.spec_info
+    if spec is None or getattr(spec, "tree_topk", getattr(spec, "topk", 1)) != 1:
+        return 1
+    width = getattr(spec, "num_tokens_per_req", -1)
+    if width is None or width <= 0:
+        width = getattr(spec, "draft_token_num", 1)
+    return int(width) if width in (3, 4) else 1
 
 
 def _qsa_prefill_row_chunk_size(rows: int, keys: int, heads: int) -> int:
@@ -441,16 +465,15 @@ class QSAIndexer(MultiPlatformOp):
         query_positions: torch.Tensor,
         sequence_lengths_for_rows: torch.Tensor,
         max_row_keys: Optional[int] = None,
+        *,
+        max_seqlen_k: int | None = None,
     ) -> torch.Tensor:
-        """Top-k token selection for packed prefill rows.
+        """Select request-local blocks from native or original scorer layouts.
 
-        ``max_row_keys`` (host int, the longest request's compressed-block count)
-        switches scoring to request-relative logits: [rows, max_row_keys] instead
-        of [rows, all compressed keys of the batch]. The latter caps a chunk at
-        a few dozen rows once a batch holds many long prefixes, so the scoring
-        kernel ran as thousands of one-CTA launches. Selection is unchanged: the
-        top-k reads only each row's own section and returns indices relative to
-        the row's start either way."""
+        Keep request-relative TileLang scoring when native scoring is
+        disabled. Its host-known max_row_keys also bounds native output; callers
+        of the earlier adapter may still supply max_seqlen_k explicitly.
+        """
         rows = q.shape[0]
         output = torch.empty(
             (rows, self.token_topk + self.compress_ratio - 1),
@@ -460,6 +483,12 @@ class QSAIndexer(MultiPlatformOp):
         if rows == 0:
             return output
 
+        use_native = (
+            self.block_topk == 512
+            and compressed_keys.shape[0] > 0
+            and can_use_deep_gemm_fp8_avg_mqa(q)
+            and compressed_keys.dtype == torch.bfloat16
+        )
         relative = (
             not _is_npu
             and max_row_keys is not None
@@ -467,14 +496,24 @@ class QSAIndexer(MultiPlatformOp):
             and q.is_cuda
             and HAS_TILELANG
         )
-        row_chunk_size = _qsa_prefill_row_chunk_size(
-            rows,
-            max_row_keys if relative else compressed_keys.shape[0],
-            q.shape[1],
-        )
+        native_capacity = max_seqlen_k if max_seqlen_k is not None else max_row_keys
+        if use_native:
+            if native_capacity is None:
+                # Shape-only upper bound for callers without host request lengths;
+                # never read GPU sequence lengths back to choose a capacity.
+                native_capacity = compressed_keys.shape[0]
+            if native_capacity <= 0:
+                raise ValueError("native QSA prefill requires a positive host K bound")
+            # FP32 native rows have a 1024-byte-aligned physical stride.
+            logits_width = (native_capacity + 255) // 256 * 256
+        else:
+            logits_width = max_row_keys if relative else compressed_keys.shape[0]
+        row_chunk_size = _qsa_prefill_row_chunk_size(rows, logits_width, q.shape[1])
         for row_start in range(0, rows, row_chunk_size):
             row_end = min(row_start + row_chunk_size, rows)
             chunk_slice = slice(row_start, row_end)
+            chunk_starts = row_starts[chunk_slice]
+            chunk_ends = row_ends[chunk_slice]
             if compressed_keys.shape[0] == 0:
                 block_indices = torch.full(
                     (row_end - row_start, self.block_topk),
@@ -483,34 +522,37 @@ class QSAIndexer(MultiPlatformOp):
                     device=q.device,
                 )
                 logits = None
-            elif relative:
-                chunk_starts = row_starts[chunk_slice]
-                chunk_lengths = row_ends[chunk_slice] - chunk_starts
-                logits = qsa_mqa_prefill_relative(
-                    q[chunk_slice],
-                    compressed_keys,
-                    chunk_starts,
-                    row_ends[chunk_slice],
-                    max_row_keys,
-                )
-                block_indices = qsa_fast_topk(
-                    logits,
-                    torch.zeros_like(chunk_starts),
-                    chunk_lengths,
-                    topk=self.block_topk,
-                )
             else:
-                logits = qsa_mqa_prefill(
-                    q[chunk_slice],
-                    compressed_keys,
-                    row_starts[chunk_slice],
-                    row_ends[chunk_slice],
+                if use_native:
+                    logits = deep_gemm_fp8_avg_mqa_prefill(
+                        q[chunk_slice],
+                        compressed_keys,
+                        chunk_starts,
+                        chunk_ends,
+                        max_seqlen_k=native_capacity,
+                    )
+                elif relative:
+                    logits = qsa_mqa_prefill_relative(
+                        q[chunk_slice],
+                        compressed_keys,
+                        chunk_starts,
+                        chunk_ends,
+                        max_row_keys,
+                    )
+                else:
+                    logits = qsa_mqa_prefill(
+                        q[chunk_slice], compressed_keys, chunk_starts, chunk_ends
+                    )
+                topk_starts = (
+                    torch.zeros_like(chunk_starts)
+                    if use_native or relative
+                    else chunk_starts
+                )
+                topk_ends = (
+                    chunk_ends - chunk_starts if use_native or relative else chunk_ends
                 )
                 block_indices = qsa_fast_topk(
-                    logits,
-                    row_starts[chunk_slice],
-                    row_ends[chunk_slice],
-                    topk=self.block_topk,
+                    logits, topk_starts, topk_ends, topk=self.block_topk
                 )
             selected = expand_qsa_block_indices(
                 block_indices,
@@ -533,6 +575,7 @@ class QSAIndexer(MultiPlatformOp):
         query_positions: torch.Tensor,
         sequence_lengths: torch.Tensor,
         defer_expansion: bool = False,
+        verify_query_group_size: int = 1,
     ) -> torch.Tensor:
         # fast_topk (k = 512) writes 0..length-1 for rows that fit k without reading
         # their scores, and never reads past a row's length.
@@ -549,6 +592,7 @@ class QSAIndexer(MultiPlatformOp):
             compressed_lengths,
             max_model_len,
             min_scored_len=self.block_topk if use_fast_topk else 0,
+            verify_query_group_size=verify_query_group_size,
         )
         if use_fast_topk:
             # Decode rows start at zero, so compressed lengths double as row lengths;
@@ -584,7 +628,7 @@ class QSAIndexer(MultiPlatformOp):
         indexer_metadata,
         global_rope_positions: torch.Tensor,
     ) -> torch.Tensor:
-        """Prefill CP: score only this rank's zigzag query rows.
+        """Prefill CP: score only this rank's query rows.
 
         ``hidden_states``/``positions`` are the local (padded) rows and their
         RoPE positions. Index q/k are projected for the local rows only; the raw
@@ -596,14 +640,18 @@ class QSAIndexer(MultiPlatformOp):
         with the local query rows the sparse attention consumes.
         """
         strategy = get_cp_strategy()
-        if strategy is None or strategy.kind != ContextParallelStrategyKind.ZIGZAG:
+        if strategy is None or strategy.kind not in (
+            ContextParallelStrategyKind.ZIGZAG,
+            ContextParallelStrategyKind.INTERLEAVE,
+        ):
             strategy_name = strategy.name if strategy is not None else "none"
-            raise NotImplementedError(
-                "QSA prefill CP only supports the zigzag strategy; "
-                f"got {strategy_name}."
-            )
+            raise NotImplementedError(f"Unsupported QSA prefill CP: {strategy_name}.")
         meta = forward_batch.attn_cp_metadata
-        num_local = int(meta.total_q_prev_tokens + meta.total_q_next_tokens)
+        if strategy.kind == ContextParallelStrategyKind.INTERLEAVE:
+            local_lengths = meta.per_rank_logical_token or meta.per_rank_actual_token
+            num_local = local_lengths[strategy.cp_rank]
+        else:
+            num_local = int(meta.total_q_prev_tokens + meta.total_q_next_tokens)
         global_logical = getattr(forward_batch, "positions", None)
         global_logical = (
             global_logical[0] if global_logical.ndim == 2 else global_logical
@@ -618,33 +666,78 @@ class QSAIndexer(MultiPlatformOp):
         positions = (
             positions[:, :num_local] if positions.ndim == 2 else positions[:num_local]
         )
+        pool = indexer_metadata.token_to_kv_pool
         # Use the compressed-cache dtype for Q. Leaving cache_loc unset defers
-        # the ring store until raw local K has been gathered into global order.
-        q, token_k, _ = self.project_qk(
-            hidden_states,
-            positions,
-            pool=indexer_metadata.token_to_kv_pool,
-        )
-        # Raw keys of all new tokens in global packed order: the ring store
-        # and compression use the global write plan unchanged. Cached prefix
-        # groups already reside in the compressed-K pool on every rank.
-        token_k_local = token_k.reshape(num_local, -1).contiguous()
-        token_k_full = cp_materialize_global_token_order(
-            token_k_local, forward_batch
-        ).reshape(-1, self.index_kv_heads, self.index_head_dim)
+        # the ring store until the raw keys have been all-gathered.
+        q, token_k, _ = self.project_qk(hidden_states, positions, pool=pool)
+        token_k_local = token_k.reshape(
+            num_local, self.index_kv_heads * self.index_head_dim
+        ).contiguous()
         global_rope = (
             global_rope_positions[:, :num_global]
             if global_rope_positions.ndim == 2
             else global_rope_positions[:num_global]
         )
-        self.update_key_state_and_compress(
-            token_k_full,
-            global_logical,
-            global_rope,
-            indexer_metadata,
-            state_slots=indexer_metadata.pending_ring_slots,
-            state_stored=False,
-        )
+        if (
+            strategy.kind == ContextParallelStrategyKind.INTERLEAVE
+            and meta.gather_index is None
+            and indexer_metadata.compress_member_rows is not None
+            and indexer_metadata.pending_ring_slots is not None
+            and indexer_metadata.write_locs is not None
+            and self.compress_ratio <= 16
+            and token_k_local.dtype == pool.index_state_dtype
+            and self._use_fused_compress(pool)
+        ):
+            from sglang.kernels.ops.attention.qsa_indexer import (
+                qsa_index_k_interleave_compress_store,
+            )
+            from sglang.srt.layers.cp.interleave import attn_cp_interleave_gather
+            from sglang.srt.layers.cp.padding import pad_local_rows
+
+            # Keep AG's rank-major storage. The fused consumer applies the
+            # logical transpose while reading, without a global K copy.
+            gathered_k = attn_cp_interleave_gather(
+                pad_local_rows(token_k_local, meta, dim=0)
+            )
+            rope_matrix = indexer_metadata.extend_rope_matrix
+            if rope_matrix is None:
+                rope_matrix = build_rope_position_matrix(global_rope, num_global)
+            pending_keys = pool.get_qsa_key_state_buffer(self.layer_id)
+            compressed_k = pool.get_qsa_compressed_k_buffer(self.layer_id)
+            qsa_index_k_interleave_compress_store(
+                gathered_k,
+                indexer_metadata.compress_member_rows,
+                rope_matrix,
+                indexer_metadata.pending_ring_slots,
+                pending_keys.view(pending_keys.shape[0], -1),
+                pool.qsa_rope_position_buffer,
+                self.rotary_emb.cos_sin_cache,
+                self._rope_axis_map(gathered_k.device),
+                self.k_layernorm.weight.data,
+                indexer_metadata.write_locs,
+                compressed_k.view(compressed_k.shape[0], -1),
+                strategy.cp_size,
+                pool.qsa_compress_ratio,
+                self.compress_ratio,
+                self.rotary_emb.rotary_dim,
+                self.k_layernorm.variance_epsilon,
+                self.rotary_emb.is_neox_style,
+            )
+        else:
+            # Raw keys of all new tokens in global packed order: the ring store
+            # and compression use the global write plan unchanged. Cached prefix
+            # groups already reside in the compressed-K pool on every rank.
+            token_k_full = cp_materialize_global_token_order(
+                token_k_local, forward_batch
+            ).reshape(-1, self.index_kv_heads, self.index_head_dim)
+            self.update_key_state_and_compress(
+                token_k_full,
+                global_logical,
+                global_rope,
+                indexer_metadata,
+                state_slots=indexer_metadata.pending_ring_slots,
+                state_stored=False,
+            )
         compressed_keys, row_starts, row_ends, sequence_lengths = (
             indexer_metadata.get_prefill_mqa_inputs(
                 self.layer_id, local_logical, query_sequence_ids=local_sequence_ids
@@ -744,8 +837,7 @@ class QSAIndexer(MultiPlatformOp):
             pool=indexer_metadata.token_to_kv_pool,
             cache_loc=state_slots,
             q_heads_padded=(
-                # The tilelang decode MQA kernel needs query heads in multiples of 8.
-                ((self.index_n_heads + 7) // 8) * 8
+                _qsa_decode_padded_heads(self.index_n_heads)
                 if (forward_mode.is_decode() or is_target_verify or is_draft_extend)
                 else None
             ),
@@ -770,6 +862,12 @@ class QSAIndexer(MultiPlatformOp):
                 max_model_len,
                 logical_positions,
                 indexer_metadata.get_seqlens_int32(),
+                verify_query_group_size=_shared_verify_query_width(
+                    forward_batch,
+                    is_target_verify,
+                    self.index_n_heads,
+                    self.index_head_dim,
+                ),
                 defer_expansion=q.is_cuda and indexer_metadata.defer_block_expansion,
             )
 

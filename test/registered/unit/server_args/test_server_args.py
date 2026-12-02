@@ -669,6 +669,7 @@ class TestPrepareServerArgs(CustomTestCase):
             with self.assertRaisesRegex(ValueError, "overlap"):
                 args.resolve_once()
 
+    @override_platform(is_sail=False)
     def test_megamoe_requires_sm90_or_sm100(self):
         # is_hip is pinned as well: override_platform only replaces the facts it is
         # given, so on a ROCm host these would otherwise describe a machine that is
@@ -689,6 +690,35 @@ class TestPrepareServerArgs(CustomTestCase):
             is_cuda=True, is_sm90=False, is_sm100=True, is_hip=False
         ):
             ServerArgs(model_path="dummy", moe_a2a_backend="megamoe").resolve_once()
+
+    @patch("sglang.srt.arg_groups.mega_moe_hook._require_ppu_mega_moe_deep_gemm_apis")
+    def test_megamoe_requires_ppu_sm89_or_newer(self, require_apis):
+        from sglang.srt.arg_groups.model_override_base import resolved_view
+
+        for sm in (89, 90):
+            with override_platform(
+                is_cuda=False,
+                is_sm90=False,
+                is_sm100=False,
+                is_hip=False,
+                is_sail=True,
+                device_sm=sm,
+            ):
+                args = ServerArgs(model_path="dummy", moe_a2a_backend="megamoe")
+                args.resolve_once()
+                self.assertEqual(resolved_view(args).moe_a2a_backend, "megamoe")
+
+        with override_platform(
+            is_cuda=False,
+            is_sm90=False,
+            is_sm100=False,
+            is_hip=False,
+            is_sail=True,
+            device_sm=88,
+        ):
+            args = ServerArgs(model_path="dummy", moe_a2a_backend="megamoe")
+            with self.assertRaisesRegex(ValueError, "SM89"):
+                args.resolve_once()
 
     def test_megamoe_token_budget_must_cover_chunked_prefill(self):
         from sglang.srt.arg_groups.mega_moe_hook import validate_mega_moe_token_budget
@@ -712,6 +742,101 @@ class TestPrepareServerArgs(CustomTestCase):
                 16384
             ):
                 validate_mega_moe_token_budget(args, "Qwen3MoeForCausalLM")
+
+    def test_qwen4_interleave_megamoe_validates_padded_rows(self):
+        from sglang.srt.arg_groups import mega_moe_hook as hook
+        from sglang.srt.environ import envs
+
+        cfg = SimpleNamespace(
+            moe_a2a_backend="megamoe",
+            encoder_only=False,
+            model_path="dummy",
+            quantization="fp8",
+            disaggregation_mode="prefill",
+            pp_size=1,
+            enable_dynamic_chunking=False,
+            enable_prefill_cp=True,
+            attn_cp_size=4,
+            cp_strategy="interleave",
+        )
+        model = SimpleNamespace(
+            hf_config=SimpleNamespace(
+                architectures=["Qwen4ExpForConditionalGeneration"]
+            ),
+            hf_quant_config={},
+        )
+        for chunk_size, cap, required in (
+            (65536, 16384, 16384),
+            (65536, 8192, 16384),
+            (65537, 16384, 16388),
+            (65537, 16388, 16388),
+            (3, 4, 4),
+        ):
+            cfg.chunked_prefill_size = chunk_size
+            with (
+                self.subTest(chunk_size=chunk_size, cap=cap),
+                patch.object(hook, "resolving_view", return_value=cfg),
+                patch.object(hook, "model_config_of", return_value=model),
+                override_platform(is_hip=False),
+                envs.SGLANG_OPT_DEEPGEMM_MEGA_MOE_NUM_MAX_TOKENS_PER_RANK.override(cap),
+            ):
+                if cap < required:
+                    with self.assertRaisesRegex(
+                        ValueError, f"required_per_rank={required}"
+                    ):
+                        hook.validate_mega_moe_token_budget_for_model(None)
+                else:
+                    hook.validate_mega_moe_token_budget_for_model(None)
+
+    def test_minimax_megamoe_eager_and_prefill_graph_capacity(self):
+        from sglang.srt.arg_groups import mega_moe_hook as hook
+        from sglang.srt.environ import envs
+
+        for architecture in (
+            "MiniMaxM3SparseForCausalLM",
+            "MiniMaxM3SparseForConditionalGeneration",
+        ):
+            cfg = SimpleNamespace(
+                moe_a2a_backend="megamoe",
+                disaggregation_mode="null",
+                cuda_graph_config=SimpleNamespace(
+                    decode=SimpleNamespace(max_bs=16),
+                    prefill=SimpleNamespace(backend="disabled", max_bs=0, bs=[]),
+                ),
+                max_running_requests=None,
+                attn_dp_size=1,
+                tp_size=1,
+                speculative_algorithm=None,
+                speculative_num_draft_tokens=None,
+                pp_size=1,
+                enable_dynamic_chunking=False,
+                chunked_prefill_size=32,
+                enable_prefill_cp=False,
+                attn_cp_size=1,
+            )
+            with (
+                self.subTest(architecture=architecture),
+                patch.object(hook, "resolving_view", return_value=cfg),
+                patch.object(hook, "attn_dp_enabled_of", return_value=False),
+                override_platform(is_hip=False),
+                envs.SGLANG_OPT_DEEPGEMM_MEGA_MOE_NUM_MAX_TOKENS_PER_RANK.override(64),
+            ):
+                with self.assertRaisesRegex(ValueError, "max-running-requests"):
+                    hook.validate_mega_moe_token_budget(None, architecture)
+                cfg.max_running_requests = 65
+                with self.assertRaisesRegex(ValueError, "largest decode"):
+                    hook.validate_mega_moe_token_budget(None, architecture)
+                cfg.max_running_requests = 64
+                hook.validate_mega_moe_token_budget(None, architecture)
+                cfg.max_prefill_tokens = 65
+                with self.assertRaisesRegex(ValueError, "required_per_rank=65"):
+                    hook.validate_mega_moe_token_budget(None, architecture)
+                cfg.max_prefill_tokens = 64
+                cfg.cuda_graph_config.prefill = SimpleNamespace(
+                    backend="full", max_bs=32, bs=[32, 65]
+                )
+                with self.assertRaisesRegex(ValueError, "required_per_rank=65"):
+                    hook.validate_mega_moe_token_budget(None, architecture)
 
     def test_megamoe_token_budget_uses_resolved_dp_chunked_prefill(self):
         from sglang.srt.arg_groups.mega_moe_hook import validate_mega_moe_token_budget
@@ -745,6 +870,59 @@ class TestPrepareServerArgs(CustomTestCase):
                 ):
                     validate_mega_moe_token_budget(args, "Qwen3MoeForCausalLM")
 
+            # TP16 / DP2 shards the same DP-local chunk across eight ranks.
+            cap = envs.SGLANG_OPT_DEEPGEMM_MEGA_MOE_NUM_MAX_TOKENS_PER_RANK
+            for ep_size, cp_size, required in (
+                (16, 1, 1024),
+                (8, 1, 1024),
+                (16, 2, 8192),
+            ):
+                with self.subTest(ep_size=ep_size, cp_size=cp_size):
+                    declare_resolution(
+                        args,
+                        "test_megamoe_sp_moe_budget",
+                        tp_size=16,
+                        ep_size=ep_size,
+                        attn_cp_size=cp_size,
+                    )
+                    with cap.override(required):
+                        validate_mega_moe_token_budget(args, "Qwen3MoeForCausalLM")
+                    with (
+                        cap.override(required - 1),
+                        self.assertRaisesRegex(
+                            ValueError, f"required_per_rank={required}"
+                        ),
+                    ):
+                        validate_mega_moe_token_budget(args, "Qwen3MoeForCausalLM")
+
+            for backend, required in (
+                (Backend.DISABLED, 1024),
+                (Backend.BREAKABLE, 2048),
+            ):
+                with self.subTest(prefill_backend=backend):
+                    declare_resolution(
+                        args,
+                        "test_megamoe_sp_moe_capture_budget",
+                        attn_cp_size=1,
+                        disaggregation_mode="prefill",
+                        cuda_graph_config=CudaGraphConfig(
+                            prefill=PhaseConfig(backend=backend, bs=[8192, 16384])
+                        ),
+                    )
+                    with cap.override(required):
+                        validate_mega_moe_token_budget(
+                            args, "KimiK31ForConditionalGeneration"
+                        )
+                    with (
+                        cap.override(required - 1),
+                        self.assertRaisesRegex(
+                            ValueError, f"required_per_rank={required}"
+                        ),
+                    ):
+                        validate_mega_moe_token_budget(
+                            args, "KimiK31ForConditionalGeneration"
+                        )
+
     def test_megamoe_token_budget_gate_by_arch_and_nvfp4(self):
         from sglang.srt.arg_groups.mega_moe_hook import mega_moe_needs_token_budget
 
@@ -753,6 +931,10 @@ class TestPrepareServerArgs(CustomTestCase):
             "MellumForCausalLM",
             "Qwen3MoeForCausalLM",
             "DeepseekV4ForCausalLM",
+            "GlmMoeDsaForCausalLM",
+            "Glm5NextForConditionalGeneration",
+            "MiniMaxM3SparseForCausalLM",
+            "MiniMaxM3SparseForConditionalGeneration",
         ):
             self.assertTrue(mega_moe_needs_token_budget(arch, {}, None), arch)
         # MXFP4 DeepSeek-family models keep their runtime fallback.

@@ -300,7 +300,7 @@ SGL_DEVICE int local_len(int L, int q) {
 
 // Buffer layout (uint64_t entries): [2 parities][max_rows][kNumRanks * kCandK + kTopK],
 // the candidate block of every rank, then this rank's full local top-k.
-template <int kNumRanks, int kTopK, int kCandK>
+template <int kNumRanks, int kTopK, int kCandK, bool kUseMulticast>
 __global__ void __launch_bounds__(32 * kNumRanks, kNumRanks == 8 ? 3 : 1)
     merge_kernel(const __grid_constant__ Params p) {
   static_assert(kNumRanks == 8 || kNumRanks == 16, "one warp per rank: 8 or 16 ranks");
@@ -333,15 +333,26 @@ __global__ void __launch_bounds__(32 * kNumRanks, kNumRanks == 8 ? 3 : 1)
   // ---- push the best kCandK to every rank; keep the full top-k tagged for peers' fallback reads ----
   bool sel[kPerThread];
   select_at_least(own, select_kth(visit_keys(own), min(n_own, kCandK), s), sel);
-  uint64_t* const dst = p.multicast_ptr + base + static_cast<int64_t>(p.dcp_rank) * kCandK;
   compact<kCandK, kThreads>(
       sel,
       [&](int e, int i) { stage[e] = pack_entry(v[i].x, v[i].y, tag); },
       [&](int e) { stage[e] = pack_entry(0, -1, tag); },
       s);
   __syncthreads();
-  for (int e = tid; e < kCandK; e += kThreads)
-    device::ptx::multimem_store_relaxed(dst + e, stage[e]);
+  if constexpr (kUseMulticast) {
+    uint64_t* const dst = p.multicast_ptr + base + static_cast<int64_t>(p.dcp_rank) * kCandK;
+    for (int e = tid; e < kCandK; e += kThreads)
+      device::ptx::multimem_store_relaxed(dst + e, stage[e]);
+  } else {
+    const int dst_rank = (p.dcp_rank + warp) % kNumRanks;
+    const uint32_t lane = device::get_lane_id();
+    uint64_t* const dst =
+        reinterpret_cast<uint64_t*>(p.peer_ptrs[dst_rank]) + base + static_cast<int64_t>(p.dcp_rank) * kCandK;
+#pragma unroll
+    for (int i = 0; i < kPerLane; ++i) {
+      device::ptx::store_relaxed_sys(dst + lane + 32 * i, stage[lane + 32 * i]);
+    }
+  }
 #pragma unroll
   for (int i = 0; i < kPerThread; ++i)
     device::ptx::store_relaxed_sys(p.buffer + full_off + tid + i * kThreads, pack_entry(v[i].x, v[i].y, tag));
@@ -405,9 +416,9 @@ __global__ void __launch_bounds__(32 * kNumRanks, kNumRanks == 8 ? 3 : 1)
 
 }  // namespace dcp_topk_merge
 
-template <int64_t kNumRanks, int64_t kTopK, int64_t kCandK>
+template <int64_t kNumRanks, int64_t kTopK, int64_t kCandK, bool kUseMulticast = true>
 struct DcpTopKMergeKernel {
-  static constexpr auto kernel = dcp_topk_merge::merge_kernel<kNumRanks, kTopK, kCandK>;
+  static constexpr auto kernel = dcp_topk_merge::merge_kernel<kNumRanks, kTopK, kCandK, kUseMulticast>;
 
   /// \brief Merges one batch of decode rows; dcp_topk_merge.py holds the contract.
   static void

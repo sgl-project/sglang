@@ -4,6 +4,8 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING, Optional
 
+from sglang.kernels.fused_op import register_fused_op
+from sglang.kernels.ops.moe.step5_router_topk import Step5RouterTopKOp
 from sglang.kernels.registry import register_kernel
 from sglang.kernels.selector import get_kernel
 from sglang.kernels.spec import (
@@ -17,6 +19,24 @@ if TYPE_CHECKING:
     import torch
 
 _HIP = frozenset({CapabilityRequirement.HIP})
+
+register_kernel(
+    KernelSpec(
+        op="moe.sigmoid_gate_mul_add_bf16",
+        backend=KernelBackend.TRITON,
+        target="sglang.kernels.ops.moe.shared_gate_finalize:sigmoid_gate_mul_add_bf16",
+        capabilities=CUDA_ONLY | _HIP,
+    )
+)
+
+register_kernel(
+    KernelSpec(
+        op="moe.mask_topk_ids_to_int64",
+        backend=KernelBackend.JIT,
+        target="sglang.kernels.ops.moe.dsv4:mask_topk_ids_to_int64",
+        capabilities=CUDA_ONLY,
+    )
+)
 
 register_kernel(
     KernelSpec(
@@ -257,7 +277,14 @@ register_kernel(
         capabilities=CUDA_ONLY,
     )
 )
-
+register_kernel(
+    KernelSpec(
+        op="moe.situ_and_mul_masked_post_quant_int8",
+        backend=KernelBackend.JIT,
+        target="sglang.kernels.ops.moe.kimi_k3_situ_and_mul_quant:situ_and_mul_masked_post_quant_int8",
+        capabilities=CUDA_ONLY,
+    )
+)
 
 # Public entry points inventoried by logical operator group (RFC #29630).
 register_kernel(
@@ -273,6 +300,14 @@ register_kernel(
         op="moe.gemma4_fused_routing",
         backend=KernelBackend.TRITON,
         target="sglang.kernels.ops.moe.gemma4_routing:gemma4_fused_routing",
+    )
+)
+register_kernel(
+    KernelSpec(
+        op="moe.local_expert_lookup",
+        backend=KernelBackend.TRITON,
+        target="sglang.kernels.ops.moe.local_expert_map:local_expert_lookup",
+        capabilities=frozenset({CapabilityRequirement.CUDA}),
     )
 )
 register_kernel(
@@ -396,3 +431,16 @@ register_kernel(
         capabilities=CUDA_ONLY,
     )
 )
+
+register_kernel(
+    KernelSpec(
+        op="moe.eplb_add_to_row",
+        backend=KernelBackend.JIT,
+        target="sglang.kernels.ops.moe.eplb_stats:add_to_row",
+    )
+)
+
+_STEP5_ROUTER_TOPK = register_fused_op(
+    Step5RouterTopKOp(), __name__, "_STEP5_ROUTER_TOPK"
+)
+__all__.append("Step5RouterTopKOp")

@@ -170,6 +170,11 @@ def parallel_widths_of(cfg: Any) -> dict:
     )
 
 
+def launch_pp_size_of(cfg: Any) -> int:
+    """Published launch PP width, before the draft's scoped PP1 topology."""
+    return cfg.pp_size
+
+
 def launch_world_size_of(cfg: Any):
     """Return the initial WORLD width, including existing ranks below a joiner.
 
@@ -659,6 +664,8 @@ class Resources(_FlagGroupBase):
     # (owning accessors live in sglang.srt.eplb).
     expert_distribution_recorder: Any = None
     expert_location_metadata: Any = None
+    expert_location_updater: Any = None
+    eplb_async_host_mirror_manager: Any = None
     # LPLB: layer_id -> solver.
     lplb_solvers: dict = msgspec.field(default_factory=dict)
     # Named side streams (see RuntimeContext.get_stream): name -> stream.
@@ -2019,6 +2026,18 @@ def max_speculative_num_draft_tokens() -> int | None:
         ),
         default=None,
     )
+
+
+def max_decode_batch_tokens() -> int:
+    """The largest token count one decode or verify batch can carry: the
+    running-request bound times the widest draft speculative decoding may use,
+    so per-batch workspaces sized from it also cover adaptive widening."""
+    requests = (
+        get_schedule().max_running_requests
+        or get_exec().graph.cuda_graph_config.decode.max_bs
+        or 1
+    )
+    return requests * (max_speculative_num_draft_tokens() or 1)
 
 
 def uses_mla_backend() -> bool:

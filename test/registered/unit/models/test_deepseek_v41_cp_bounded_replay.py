@@ -85,21 +85,24 @@ class TestCpBoundedReplayOutput(CustomTestCase):
                     body.pp_group = SimpleNamespace(
                         is_first_rank=False, is_last_rank=True
                     )
+                    body.config = SimpleNamespace(
+                        model_type="deepseek_v41", vision_n_layers=0
+                    )
                     body.hc_mult, body.hidden_size = 1, 2
                     body.dspark_layers_to_capture = [0] if capture else None
                     body.hc_pre_from_prev_sublayer = True
                     body._can_run_tbo = mock.Mock(return_value=False)
                     body.norm = torch.nn.Identity()
 
-                    def layers(*args):
+                    def layers(*args, **_kwargs):
                         packer = args[-1]
                         if packer is not None:
                             packer.slot(markers).copy_(markers + 5000)
                         return markers[:, None, :], None, tail
 
                     body._forward_layers_hc_pre_from_prev = layers
-                    batch = SimpleNamespace()
                     ids = torch.arange(local_tokens)
+                    batch = SimpleNamespace(input_ids=ids)
                     with (
                         mock.patch.object(deepseek_v4, "_is_cuda", True),
                         mock.patch.object(deepseek_v4, "_is_npu", False),
@@ -319,6 +322,11 @@ class TestEagerCpOutputHook(CustomTestCase):
                 get_parallel().override(pp_group=SimpleNamespace(is_last_rank=True)),
                 mock.patch.object(
                     deepseek_v4_nextn,
+                    "is_dsa_enable_prefill_cp",
+                    return_value=False,
+                ),
+                mock.patch.object(
+                    deepseek_v4_nextn,
                     "DeepseekV4ModelNextN",
                     return_value=mock.Mock(spec=[], return_value=local),
                 ),
@@ -400,7 +408,9 @@ class TestEagerCpOutputHook(CustomTestCase):
         ):
             actual = eager_runner.EagerRunner._execute_extend_cp(runner, batch, {})
         self.assertIs(actual, result)
-        model.postprocess_cp_output.assert_called_once_with(raw, batch)
+        model.postprocess_cp_output.assert_called_once_with(
+            raw, batch, input_ids=batch.input_ids
+        )
         generic.assert_not_called()
 
 

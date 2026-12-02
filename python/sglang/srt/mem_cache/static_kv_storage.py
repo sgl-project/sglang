@@ -72,6 +72,7 @@ def kv_storage_of(
     shape: Optional[StaticPoolShape] = None,
     draft_token_to_kv_pool=None,
     num_hidden_layers: Optional[int] = None,
+    draft_kv_pools: Optional[Tuple] = None,
 ) -> KVStorage | StaticKVStorage:
     """What a request's lifecycle, the pool observers and a PD peer go through:
     a unified pool's own storage, else the static pools' one `StaticKVStorage`,
@@ -90,8 +91,14 @@ def kv_storage_of(
         token_to_kv_pool_allocator._static_kv_storage = static
     if shape is not None:
         static.bind_shape(shape)
-    if draft_token_to_kv_pool is not None or num_hidden_layers is not None:
-        static.bind_transfer_draft(draft_token_to_kv_pool, num_hidden_layers)
+    if (
+        draft_token_to_kv_pool is not None
+        or num_hidden_layers is not None
+        or draft_kv_pools is not None
+    ):
+        static.bind_transfer_draft(
+            draft_token_to_kv_pool, num_hidden_layers, draft_kv_pools=draft_kv_pools
+        )
     return static
 
 
@@ -148,6 +155,7 @@ class StaticKVStorage:
         self._allocator = token_to_kv_pool_allocator
         self._shape = shape
         self._draft_token_to_kv_pool = draft_token_to_kv_pool
+        self._draft_kv_pools: Tuple = ()
         self._num_hidden_layers = num_hidden_layers
         self._owner_region: Optional[Region] = None
         self._state_entries: Optional[_StaticStateEntries] = None
@@ -171,15 +179,23 @@ class StaticKVStorage:
         self._shape = shape
 
     def bind_transfer_draft(
-        self, draft_token_to_kv_pool, num_hidden_layers: Optional[int]
+        self,
+        draft_token_to_kv_pool,
+        num_hidden_layers: Optional[int],
+        *,
+        draft_kv_pools: Optional[Tuple] = None,
     ) -> None:
-        """The draft pool a PD peer registers with the target's, and the
-        target's layer count; the state entries are rebuilt from them."""
-        if (draft_token_to_kv_pool, num_hidden_layers) != (
+        """Bind the PD draft and its ordered layers, then rebuild the state entries."""
+        pools = (
+            self._draft_kv_pools if draft_kv_pools is None else tuple(draft_kv_pools)
+        )
+        if (draft_token_to_kv_pool, num_hidden_layers, pools) != (
             self._draft_token_to_kv_pool,
             self._num_hidden_layers,
+            self._draft_kv_pools,
         ):
             self._draft_token_to_kv_pool = draft_token_to_kv_pool
+            self._draft_kv_pools = pools
             self._num_hidden_layers = num_hidden_layers
             self._state_entries = None
 
@@ -189,7 +205,9 @@ class StaticKVStorage:
         self._shape = other._shape
         self._window_retention = other._window_retention
         self.bind_transfer_draft(
-            other._draft_token_to_kv_pool, other._num_hidden_layers
+            other._draft_token_to_kv_pool,
+            other._num_hidden_layers,
+            draft_kv_pools=other._draft_kv_pools,
         )
 
     def resume_units(
@@ -756,6 +774,14 @@ class StaticKVStorage:
             return self._owner_region
         return self._states().regions[sub_pool]
 
+    @property
+    def mamba_state_shard_on_attn_cp(self) -> bool:
+        state = self._allocator.state
+        pool = getattr(self._allocator.get_kvcache(), "mamba_pool", None)
+        if pool is None and state is not None:
+            pool = state.pool
+        return bool(getattr(pool, "state_shard_on_attn_cp", False))
+
     def wire_entries(self) -> Tuple[WireEntry, ...]:
         return self._states().wire_entries
 
@@ -857,6 +883,7 @@ class StaticKVStorage:
                 draft_token_to_kv_pool=self._draft_token_to_kv_pool,
                 total_kv_layers=self._num_hidden_layers,
                 state_pool=None if state is None else state.pool,
+                draft_kv_pools=self._draft_kv_pools,
             )
         return self._state_entries
 
@@ -910,6 +937,7 @@ def _static_state_entries(
     draft_token_to_kv_pool,
     total_kv_layers: Optional[int],
     state_pool,
+    draft_kv_pools: Tuple = (),
 ) -> _StaticStateEntries:
     """A static pool's state entries in the order PD peers register them; a
     draft's state rides in the target's entries where the pool family shares
@@ -1096,13 +1124,41 @@ def _static_state_entries(
             if getattr(token_to_kv_pool, "use_dsa", False):
                 dsa_pool = token_to_kv_pool.full_kv_pool
                 dsa_ptrs, dsa_lens, dsa_item_lens = dsa_pool.get_state_buf_infos()
+                draft_dsa_pool = None
+                if draft_token_to_kv_pool is not None:
+                    draft_dsa_pool = (
+                        draft_token_to_kv_pool.layer_router.wrapped_view()
+                        or draft_token_to_kv_pool
+                    )
+                dsa_layer_ids = None
+                if isinstance(draft_dsa_pool, DSATokenToKVPool):
+                    if total_kv_layers is None:
+                        raise ValueError(
+                            "Hybrid DSA draft state transfer requires total_kv_layers"
+                        )
+                    dp, dl, di = draft_dsa_pool.get_state_buf_infos()
+                    dsa_ptrs += dp
+                    dsa_lens += dl
+                    dsa_item_lens += di
+                    dsa_layer_ids = list(
+                        token_to_kv_pool.full_attention_layer_id_mapping
+                    ) + remap_draft_layer_ids(
+                        list(range(draft_dsa_pool.layer_num)), total_kv_layers
+                    )
                 add(
                     StateType.DSA,
                     dsa_ptrs,
                     dsa_lens,
                     dsa_item_lens,
+                    layer_ids=dsa_layer_ids,
                 )
-                append_dsa_tail(dsa_pool)
+                if isinstance(draft_dsa_pool, DSATokenToKVPool):
+                    tp, tl, ti = dsa_pool.get_compress_tail_buf_infos()
+                    dp, dl, di = draft_dsa_pool.get_compress_tail_buf_infos()
+                    if tp or dp:
+                        add(StateType.DSA_TAIL, tp + dp, tl + dl, ti + di)
+                else:
+                    append_dsa_tail(dsa_pool)
             if isinstance(token_to_kv_pool, QSATokenToKVPool):
                 qsa_ptrs, qsa_lens, qsa_item_lens = (
                     token_to_kv_pool.get_qsa_pending_state_buf_infos()
@@ -1293,6 +1349,12 @@ def _static_state_entries(
         if row_ptrs:
             add(StateType.REQUEST_ROW, row_ptrs, row_lens, row_item_lens)
 
+    # Use the pool's ordering for page state and request-row state.
+    getter = getattr(token_to_kv_pool, "get_pd_state_components", None)
+    if getter is not None:
+        for name, buf_infos in getter():
+            add(StateType(name), *buf_infos)
+
     # The recurrent state pool, when the KV pool does not describe it (a
     # window KV pool beside a state sub-pool).
     if StateType.MAMBA not in types and state_pool is not None:
@@ -1317,6 +1379,27 @@ def _static_state_entries(
             *owner_view.get_kv_scale_buf_infos(),
             layer_ids=owner_view.model_layer_ids,
         )
+
+    # Each draft layer uses the target's FULL-to-SWA map and registers its own window state.
+    from sglang.srt.mem_cache.swa_memory_pool import SWAKVPool
+
+    swa_mapping = getattr(token_to_kv_pool, "full_to_swa_index_mapping", None)
+    seen_pools = {id(token_to_kv_pool)}
+    for draft_pool in draft_kv_pools:
+        if (
+            id(draft_pool) not in seen_pools
+            and swa_mapping is not None
+            and isinstance(draft_pool, SWAKVPool)
+            and draft_pool.swa_layer_nums > 0
+            and draft_pool.full_to_swa_index_mapping is swa_mapping
+        ):
+            seen_pools.add(id(draft_pool))
+            add(
+                StateType.SWA,
+                *draft_pool.get_state_buf_infos(),
+                kv_layout=draft_pool.swa_kv_pool.kv_cache_layout,
+                view=lambda pool=draft_pool: pool.swa_kv_pool,
+            )
 
     regions = {}
     views = {}

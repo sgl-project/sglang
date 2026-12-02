@@ -95,6 +95,7 @@ from sglang.srt.utils import (
     is_gfx95_supported,
     is_hip,
     is_npu,
+    is_sail,
     is_xpu,
     next_power_of_2,
 )
@@ -391,7 +392,7 @@ class ReqToTokenPool:
     pre_alloc_size: int = 0
     # Class default: some decode pools borrow another __init__ (see
     # DecodeReqToTokenPool) but inherit alloc_rows.
-    _on_alloc_rows: Optional[Callable[[List[int]], None]] = None
+    _on_alloc_rows: tuple[Callable[[List[int]], None], ...] = ()
     # A table without recurrent state holds no state slots: no state pool, slot
     # allocator or checkpoint pool. Tables with state set all three.
     mamba_pool: Optional[MambaPool] = None
@@ -466,8 +467,8 @@ class ReqToTokenPool:
         select_index = self.free_slots[-need_size:]
         del self.free_slots[-need_size:]
         self.req_generation[select_index] += 1
-        if self._on_alloc_rows is not None:
-            self._on_alloc_rows(select_index)
+        for hook in self._on_alloc_rows:
+            hook(select_index)
         return select_index
 
     def free_rows(self, indices: List[int]) -> None:
@@ -496,8 +497,7 @@ class ReqToTokenPool:
         self._aux_cache = aux_cache
 
     def register_on_alloc_rows(self, hook: Callable[[List[int]], None]) -> None:
-        assert self._on_alloc_rows is None
-        self._on_alloc_rows = hook
+        self._on_alloc_rows += (hook,)
 
     def reset_aux_cache_allocator(self) -> None:
         if self._aux_cache is not None:
@@ -1116,6 +1116,9 @@ class MambaPool:
         # attn_tp_size (GDN: [key_dim, key_dim, value_dim]); None otherwise.
         self.conv_shard_groups = getattr(cache_params.shape, "conv_shard_groups", None)
         self.conv_slice_axis = getattr(cache_params.shape, "conv_slice_axis", 0)
+        self.state_shard_on_attn_cp = getattr(
+            cache_params, "state_shard_on_attn_cp", False
+        )
         self._warmup_fused_copy_slot_kernel()
 
     def get_device_pool_infos(self) -> tuple[DevicePoolInfo, ...]:
@@ -4737,12 +4740,24 @@ class HybridLinearKVPool(KVCache):
         loc: torch.Tensor,
         index_k: torch.Tensor,
         index_k_scale: torch.Tensor,
+        dcp_size: int = 1,
+        dcp_rank: int = 0,
     ) -> None:
         assert self.use_dsa, "set_index_k_scale_buffer called when use_dsa is False"
         layer_id = self._transfer_full_attention_id(layer_id)
-        self.full_kv_pool.set_index_k_scale_buffer(
-            layer_id, loc, index_k, index_k_scale
-        )
+        if dcp_size == 1 and dcp_rank == 0:
+            self.full_kv_pool.set_index_k_scale_buffer(
+                layer_id, loc, index_k, index_k_scale
+            )
+        else:
+            self.full_kv_pool.set_index_k_scale_buffer(
+                layer_id,
+                loc,
+                index_k,
+                index_k_scale,
+                dcp_size=dcp_size,
+                dcp_rank=dcp_rank,
+            )
 
     def get_index_k_with_scale_buffer(self, layer_id: int) -> torch.Tensor:
         assert self.use_dsa, (
@@ -5462,7 +5477,12 @@ class MLATokenToKVPoolFP4(MLATokenToKVPool):
 
 class DSATokenToKVPool(MLATokenToKVPool):
     quant_block_size = 128
-    index_k_with_scale_buffer_dtype = torch.uint8
+    # MXFP4 quant block — must match downcast_to_mxfp4_indexer / fused store mxfp4.
+    mxfp4_block_size = 32
+    use_bf16_indexer = envs.SGLANG_SAIL_BF16_INDEXER.get() and is_sail()
+    index_k_with_scale_buffer_dtype = (
+        torch.uint8 if not use_bf16_indexer else torch.bfloat16
+    )
     rope_storage_dtype = torch.bfloat16  # rope is always stored in bf16
     # The fp8 index-K layout; __init__ sets the instance value.
     use_fp4_indexer = False
@@ -5470,8 +5490,13 @@ class DSATokenToKVPool(MLATokenToKVPool):
 
     @staticmethod
     def index_bytes_per_token_for(
-        index_head_dim: int, use_fp4_indexer: bool = False
+        index_head_dim: int,
+        use_fp4_indexer: bool = False,
+        use_bf16_indexer: bool = False,
     ) -> int:
+        if use_bf16_indexer:
+            # Storage elements; memory sizing multiplies by the dtype width.
+            return index_head_dim
         if use_fp4_indexer:
             # Packed E2M1 values and four per-32 UE8M0 exponents.
             return index_head_dim // 2 + index_head_dim // 32
@@ -5482,6 +5507,19 @@ class DSATokenToKVPool(MLATokenToKVPool):
         """Bytes of one token's index-K values, without its scale."""
         # Packed E2M1 stores two values per byte.
         return self.index_head_dim // 2 if self.use_fp4_indexer else self.index_head_dim
+
+    @staticmethod
+    def use_fp4_indexer_for_current_platform(index_kpool: int = 1) -> bool:
+        if is_sail():
+            from sglang.kernels.ops.attention.dsa.triton_kernel import (
+                is_fp4_indexer_cache_enabled,
+            )
+
+            return index_kpool == 1 and is_fp4_indexer_cache_enabled()
+        return (
+            get_exec().kernel.enable_fp4_indexer
+            or get_exec().kernel.enable_dsa_fp4_indexer
+        )
 
     def __init__(
         self,
@@ -5542,7 +5580,7 @@ class DSATokenToKVPool(MLATokenToKVPool):
         if self.use_fp4_indexer and index_kpool != 1:
             raise ValueError("FP4 indexer does not yet support pooled index keys.")
         self.index_bytes_per_token = self.index_bytes_per_token_for(
-            index_head_dim, self.use_fp4_indexer
+            index_head_dim, self.use_fp4_indexer, self.use_bf16_indexer
         )
         self.index_kpool = index_kpool
         self.index_kpool_compress = index_kpool_compress
@@ -5553,6 +5591,7 @@ class DSATokenToKVPool(MLATokenToKVPool):
         self.index_page_size = self.page_size // index_kpool
         if dcp_replicated:
             self.index_page_size //= get_parallel().attn_dcp_size
+        self.use_fp4_indexer = use_fp4_indexer
         if index_buf_size is None:
             dcp_size = get_parallel().attn_dcp_size
             index_buf_size = (
@@ -5570,6 +5609,14 @@ class DSATokenToKVPool(MLATokenToKVPool):
             else [False] * layer_num
         )
         assert len(self.skip_topk_layers) == layer_num
+        if self.use_fp4_indexer:
+            assert not self.use_bf16_indexer, (
+                "FP4 indexer cache is incompatible with SGLANG_SAIL_BF16_INDEXER"
+            )
+            assert index_head_dim % self.mxfp4_block_size == 0, (
+                f"index_head_dim={index_head_dim} must be divisible by MXFP4 block {self.mxfp4_block_size}"
+            )
+            assert is_sail() or get_exec().kernel.enable_fp4_indexer
 
         physical_page_size = self.index_page_size
         self.index_k_fp4 = (
@@ -5817,6 +5864,22 @@ class DSATokenToKVPool(MLATokenToKVPool):
             self._compress_tail_k[idx][req_pool_idx, slots] = key_tail
             self._compress_tail_score[idx][req_pool_idx, slots] = score_tail
 
+    @property
+    def packed_bytes_per_token(self) -> int:
+        """K-side bytes per token in the cache buffer (excludes scales)."""
+        if self.use_fp4_indexer:
+            return self.index_head_dim // 2
+        return self.index_head_dim
+
+    @property
+    def scale_bytes_per_token(self) -> int:
+        """Per-token scale bytes. FP8: head_dim/quant_block * 4. FP4: head_dim/32 ue8m0 bytes."""
+        if self.use_bf16_indexer:
+            return 0
+        if self.use_fp4_indexer:
+            return self.index_head_dim // self.mxfp4_block_size
+        return (self.index_head_dim // self.quant_block_size) * 4
+
     def _clear_buffers(self):
         super()._clear_buffers()
         self.index_key_cache.clear()
@@ -5855,8 +5918,25 @@ class DSATokenToKVPool(MLATokenToKVPool):
         loc: torch.Tensor,
         index_k: torch.Tensor,
         index_k_scale: torch.Tensor,
+        dcp_size: int = 1,
+        dcp_rank: int = 0,
     ) -> None:
-        self.index_key_cache.store_quantized(layer_id, loc, index_k, index_k_scale)
+        assert not self.use_fp4_indexer, (
+            "Unfused FP4 cache insert is not supported. The FP4 path requires "
+            "the fused store kernel (fused_store_index_k_mxfp4_cache); the "
+            "scalar (k_fp8, k_scale) tensors here have no FP4 analog."
+        )
+        if dcp_size == 1 and dcp_rank == 0:
+            self.index_key_cache.store_quantized(layer_id, loc, index_k, index_k_scale)
+        else:
+            self.index_key_cache.store_quantized(
+                layer_id,
+                loc,
+                index_k,
+                index_k_scale,
+                dcp_size=dcp_size,
+                dcp_rank=dcp_rank,
+            )
 
     def _get_compress_tail_cpu_copy(self, req_pool_index):
         if not self.kpool_use_compress or req_pool_index is None:
@@ -6161,9 +6241,30 @@ class MHATokenToKOnlyPool(KVCache):
 
 
 def get_minimax_sparse_index_dtype(
-    *, fp8_attn_gemm: bool, kv_cache_dtype: torch.dtype, model_dtype: torch.dtype
+    *,
+    fp8_attn_gemm: bool,
+    kv_cache_dtype: torch.dtype,
+    model_dtype: torch.dtype,
+    model_config,
+    page_size: int,
 ) -> torch.dtype:
     """Return the index-K cache dtype; the pool's cell-size estimate must match it."""
+    # SAIL must not bypass its MSA gate via another platform's fp8 fast path.
+    # Keep allocation and cell-size estimation on this single dtype decision.
+    # Local import avoids a foundational memory_pool -> attention import cycle.
+    if current_platform.is_sail():
+        from sglang.srt.layers.attention.minimax_sparse_ops.msa_ppu import (
+            ppu_msa_indexer_fp8_available,
+        )
+
+        if ppu_msa_indexer_fp8_available(
+            model_config,
+            page_size=page_size,
+            main_dtype=kv_cache_dtype,
+            model_dtype=model_dtype,
+        ):
+            return torch.float8_e4m3fn
+        return model_dtype
     # fp8 attn-GEMM mode runs the indexer GEMMs in fp8 too. On Hopper, fp8_e4m3 KV
     # also stores the index K in fp8 for the fp16-widened Triton decode; elsewhere
     # plain fp8 KV keeps the index K in the model dtype.

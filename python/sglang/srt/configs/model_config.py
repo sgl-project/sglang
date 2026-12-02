@@ -11,14 +11,15 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 # ==============================================================================
-
 import copy
 import json
 import logging
 import math
 import os
+from collections.abc import Mapping
 from enum import Enum, IntEnum, auto
 from functools import cached_property, lru_cache
+from numbers import Integral
 from pathlib import Path
 from typing import Any, Callable, List, Optional, Set, Union
 
@@ -580,6 +581,24 @@ def get_minimax_sparse_disable_value_layer_ids(sparse_cfg: dict) -> list[int]:
     return [i for i, f in enumerate(flags) if f != 0]
 
 
+def get_minimax_sparse_window_blocks(sparse_cfg: dict) -> tuple[int, int]:
+    """Return (init_blocks, local_blocks) of the always-attended sparse window."""
+    block_size_k = sparse_cfg["sparse_block_size"]
+    if "sparse_init_block" in sparse_cfg:
+        init_blocks = sparse_cfg["sparse_init_block"]
+    else:
+        init_blocks = (
+            sparse_cfg["sparse_init_tokens"] + block_size_k - 1
+        ) // block_size_k
+    if "sparse_local_block" in sparse_cfg:
+        local_blocks = sparse_cfg["sparse_local_block"]
+    else:
+        local_blocks = (
+            sparse_cfg["sparse_local_tokens"] + block_size_k - 1
+        ) // block_size_k + 1
+    return init_blocks, local_blocks
+
+
 def get_minimax_sparse_score_type(sparse_cfg: dict) -> str:
     score_type = sparse_cfg.get("sparse_score_type", "max")
     assert score_type in (
@@ -698,6 +717,10 @@ class ModelConfig:
         speculative_algorithm: Optional[str] = None,
         is_draft_quantization_explicit: bool = False,
         uocr_v2_default_context_len: int = FALLBACK_CONTEXT_LENGTH,
+        tokenizer_path: Optional[str] = None,
+        tokenizer_mode: str = "auto",
+        tokenizer_backend: str = "huggingface",
+        skip_tokenizer_init: bool = False,
     ) -> None:
         # Parse args
         self.model_path = model_path
@@ -869,25 +892,10 @@ class ModelConfig:
             self.is_fp4_experts = True
             logger.info("Detected MiMo-V2 mxfp4 routed-expert layout.")
 
-        # DSV4 mxfp4 layout applies only when the ckpt does not opt in above.
-        if is_deepseek_v4(self.hf_config) and routed_experts_quant_method is None:
-            self.is_fp4_experts = envs.SGLANG_DSV4_FP4_EXPERTS.get()
-            if (
-                not envs.SGLANG_DSV4_FP4_EXPERTS.is_set()
-                or envs.SGLANG_DSV4_FP4_DEQUANT.is_set()
-            ):
-                from sglang.srt.configs.deepseek_v4 import try_detect_fp4_experts
-
-                detected = try_detect_fp4_experts(self.model_path)
-                if detected is not None:
-                    self.is_fp4_experts = detected
-                    logger.info(
-                        "Auto-detected DSV4 routed-expert layout: is_fp4_experts=%s",
-                        self.is_fp4_experts,
-                    )
-            if envs.SGLANG_DSV4_FP4_DEQUANT.get():
-                envs.SGLANG_DSV4_FP4_DEQUANT.set(self.is_fp4_experts is not None)
-
+        infer_dsv4_expert_layout = (
+            is_deepseek_v4(self.hf_config) and routed_experts_quant_method is None
+        )
+        if infer_dsv4_expert_layout:
             # HF config.json inherits topk_group=4 from the V3 template, but
             # DSV4 trains with no group limiting (sqrtsoftplus + full-expert
             # top-k). Force topk_group == n_group so deepseek_v2.py:531's
@@ -1014,12 +1022,45 @@ class ModelConfig:
         # Derive context length and model shapes
         self._derive_context_length(context_length)
         self._derive_model_shapes()
+        self._resolve_step5_vocabulary(
+            tokenizer_path=tokenizer_path or model_path,
+            tokenizer_mode=tokenizer_mode,
+            tokenizer_backend=tokenizer_backend,
+            skip_tokenizer_init=skip_tokenizer_init,
+            trust_remote_code=trust_remote_code,
+            revision=revision,
+        )
 
         # Update hybrid model
         self._derive_hybrid_model()
 
         # Verify quantization
         self._verify_quantization()
+
+        if infer_dsv4_expert_layout:
+            # The safetensors I8 storage tag is also used for packed MXFP4.
+            int8_experts = (
+                self.quantization == "w8a8_int8"
+                or str(quantization_config.get("expert_dtype", "")).lower() == "int8"
+            )
+            self.is_fp4_experts = (
+                False if int8_experts else envs.SGLANG_DSV4_FP4_EXPERTS.get()
+            )
+            if not int8_experts and (
+                not envs.SGLANG_DSV4_FP4_EXPERTS.is_set()
+                or envs.SGLANG_DSV4_FP4_DEQUANT.is_set()
+            ):
+                from sglang.srt.configs.deepseek_v4 import try_detect_fp4_experts
+
+                detected = try_detect_fp4_experts(self.model_path)
+                if detected is not None:
+                    self.is_fp4_experts = detected
+                    logger.info(
+                        "Auto-detected DSV4 routed-expert layout: is_fp4_experts=%s",
+                        self.is_fp4_experts,
+                    )
+            if envs.SGLANG_DSV4_FP4_DEQUANT.get():
+                envs.SGLANG_DSV4_FP4_DEQUANT.set(self.is_fp4_experts is not None)
 
         if getattr(self.hf_config, "dual_chunk_attention_config", None) is not None:
             logger.warning(
@@ -1061,11 +1102,14 @@ class ModelConfig:
         model_revision: str = None,
         is_draft_model: bool = False,
         context_length: Optional[int] = None,
+        tokenizer_path: Optional[str] = None,
         **kwargs,
     ):
         for record_type in type(server_args).__mro__:
             factory = _MODEL_CONFIG_FACTORIES.get(record_type)
             if factory is not None:
+                if tokenizer_path is not None:
+                    kwargs["tokenizer_path"] = tokenizer_path
                 return factory(
                     server_args,
                     model_path=model_path,
@@ -1075,7 +1119,18 @@ class ModelConfig:
                     **kwargs,
                 )
 
+        from sglang.srt.runtime_context import get_context, get_serving
+
         cfg = resolving_view(server_args)
+        context = get_context()
+        tokenizer_cfg = (
+            get_serving()
+            if context.is_config_namespace_published("serving")
+            and context.server_args is server_args
+            else cfg
+        )
+        if tokenizer_path is None:
+            tokenizer_path = tokenizer_cfg.tokenizer_path
         quantization = (
             cfg.speculative_draft_model_quantization
             if is_draft_model
@@ -1116,6 +1171,10 @@ class ModelConfig:
             uocr_v2_default_context_len=UocrDocumentConfig.from_args(
                 cfg
             ).default_context_length(),
+            tokenizer_path=tokenizer_path,
+            tokenizer_mode=tokenizer_cfg.tokenizer_mode,
+            tokenizer_backend=tokenizer_cfg.tokenizer_backend,
+            skip_tokenizer_init=tokenizer_cfg.skip_tokenizer_init,
             **kwargs,
         )
 
@@ -1144,10 +1203,51 @@ class ModelConfig:
             is_multimodal_breakable_cuda_graph_supported(self.hf_config.architectures)
         )
 
+    def _resolve_step5_vocabulary(
+        self,
+        *,
+        tokenizer_path,
+        tokenizer_mode,
+        tokenizer_backend,
+        skip_tokenizer_init,
+        trust_remote_code,
+        revision,
+    ):
+        from sglang.srt.configs.step5 import Step5Config, resolve_step5_vocab_size
+
+        if not isinstance(self.hf_text_config, Step5Config):
+            return
+        tokenizer = None
+        if not skip_tokenizer_init:
+            from sglang.srt.hf_transformers import get_tokenizer
+
+            tokenizer = get_tokenizer(
+                tokenizer_path,
+                tokenizer_mode=tokenizer_mode,
+                tokenizer_backend=tokenizer_backend,
+                trust_remote_code=trust_remote_code,
+                revision=revision,
+            )
+        self.vocab_size = resolve_step5_vocab_size(
+            config=self.hf_text_config,
+            tokenizer_vocab_size=(
+                tokenizer_token_id_upper_bound(tokenizer)
+                if tokenizer is not None
+                else None
+            ),
+        )
+        validate_step5_special_tokens(
+            config=self.hf_text_config,
+            generation_config=self.hf_generation_config,
+            tokenizer=tokenizer,
+            vocab_size=self.vocab_size,
+        )
+
     def _config_draft_model(self):
         is_draft_model = self.is_draft_model
 
         from sglang.srt.configs.dots3 import Dots3Config
+        from sglang.srt.configs.step5 import Step5Config
 
         if is_draft_model and isinstance(self.hf_text_config, Dots3Config):
             self.hf_config.architectures[0] = (
@@ -1245,6 +1345,9 @@ class ModelConfig:
             self.hf_config.num_nextn_predict_layers = 1
         if is_draft_model and self.hf_config.architectures[0] == "Step3p5ForCausalLM":
             self.hf_config.architectures[0] = "Step3p5MTP"
+        if is_draft_model and self.hf_config.architectures[0] == "Step5ForCausalLM":
+            # Keep the main depth and absolute MTP metadata from this checkpoint.
+            self.hf_config.architectures[0] = "Step5MTP"
         if (
             is_draft_model
             and self.hf_config.architectures[0] == "InklingForConditionalGeneration"
@@ -1261,12 +1364,26 @@ class ModelConfig:
             and self.hf_config.architectures[0] == "GigaChat35ForCausalLM"
         ):
             self.hf_config.architectures[0] = "GigaChat35ForCausalLMNextN"
-        if (
-            is_draft_model
-            and self.hf_config.architectures[0] == "Step3p7ForConditionalGeneration"
+        if is_draft_model and self.hf_config.architectures[0] in (
+            "Step3p7ForConditionalGeneration",
+            "Step5ForConditionalGeneration",
         ):
+            if isinstance(self.hf_text_config, Step5Config):
+                image_token_id = self.hf_config.image_token_id
+                self.hf_text_config.mtp_image_token_id = (
+                    image_token_id
+                    if type(image_token_id) is int
+                    and 0 <= image_token_id < self.hf_text_config.vocab_size
+                    else 0
+                )
             self.hf_config = self.hf_text_config
-            self.hf_config.architectures = ["Step3p5MTP"]
+            self.hf_config.architectures = [
+                (
+                    "Step5MTP"
+                    if self.hf_text_config.model_type in ("step5", "step5")
+                    else "Step3p5MTP"
+                )
+            ]
         if is_draft_model and self.hf_config.architectures[0] in [
             "BailingMoeV2ForCausalLM",
             "BailingMoeForCausalLM",
@@ -2184,6 +2301,16 @@ class ModelConfig:
 
     # adapted from https://github.com/vllm-project/vllm/blob/v0.6.4.post1/vllm/config.py
     def _verify_quantization(self) -> None:
+        # Qwen4Exp can bundle a BF16 MTP draft inside an MXFP4 target.
+        # An explicit draft opt-out must survive target checkpoint detection.
+        if (
+            self.is_draft_model
+            and self.is_draft_quantization_explicit
+            and self.quantization is None
+            and _hf_arch(self.hf_config) == "Qwen4ExpForCausalLMMTP"
+        ):
+            return
+
         # Deferred: the registry imports every quantization method's kernels.
         from sglang.srt.layers.quantization import QUANTIZATION_METHODS
 
@@ -2679,6 +2806,7 @@ piecewise_cuda_graph_disabled_model_archs = [
     "Ernie5_5_MoeForCausalLMDSpark",
     "Qwen3NextForCausalLM",
     "Glm5NextForConditionalGeneration",
+    "GlmMoeDsaForCausalLMNextN",
     "BailingMoeV2_5ForCausalLM",
     "LLaDAModelLM",
 ]
@@ -2713,6 +2841,7 @@ multimodal_breakable_cuda_graph_supported_model_archs = [
     "KimiK3ForConditionalGeneration",
     "KimiK31ForConditionalGeneration",
     "KimiK25ForConditionalGeneration",
+    "Step5ForConditionalGeneration",
     "MiniMaxM3SparseForCausalLM",
     "MiniMaxM3SparseForConditionalGeneration",
 ]
@@ -2994,6 +3123,12 @@ def get_hybrid_layer_ids(
     elif "Step3p5MTP" in model_architectures:
         swa_attention_layer_ids = [0]
         full_attention_layer_ids = []
+    elif "Step5MTP" in model_architectures:
+        from sglang.srt.configs.step5 import get_step5_mtp_layer_ids
+
+        swa, full = get_step5_mtp_layer_ids(config=hf_text_config)
+        swa_attention_layer_ids = list(swa)
+        full_attention_layer_ids = list(full)
     elif (
         "BeamForCausalLM" in model_architectures
         or "Gemma4ForCausalLM" in model_architectures
@@ -3076,3 +3211,94 @@ def get_hybrid_layer_ids(
         swa_attention_layer_ids = None
         full_attention_layer_ids = None
     return swa_attention_layer_ids, full_attention_layer_ids
+
+
+def _nonnegative_integer(value, *, source: str) -> int:
+    if isinstance(value, bool) or not isinstance(value, Integral) or value < 0:
+        raise ValueError(f"Tokenizer {source} requires non-negative integer IDs/bounds")
+    return int(value)
+
+
+def tokenizer_token_id_upper_bound(tokenizer) -> int:
+    """Use IDs as well as counts; added/special tokens can exceed a sparse map.
+
+    Only unsupported optional tokenizer APIs are ignored. Exceptions raised
+    while reading an implemented vocabulary map propagate to startup.
+    No tokenizer object is modified or retained in a global cache.
+    """
+    bounds = []
+
+    def add_ids(values, source):
+        if values is not None:
+            bounds.extend(
+                _nonnegative_integer(value, source=source) + 1
+                for value in values
+                if value is not None
+            )
+
+    # The methods themselves are optional on third-party tokenizer objects.
+    try:
+        get_vocab = tokenizer.get_vocab
+    except AttributeError:
+        get_vocab = None
+    try:
+        get_added_vocab = tokenizer.get_added_vocab
+    except AttributeError:
+        get_added_vocab = None
+    for method in (get_vocab, get_added_vocab):
+        if method is None:
+            continue
+        try:
+            vocab = method()
+        except NotImplementedError:
+            continue
+        if vocab is not None:
+            if not isinstance(vocab, Mapping):
+                raise ValueError("Tokenizer vocabulary must be a token-to-ID mapping")
+            add_ids(vocab.values(), "vocabulary")
+
+    try:
+        special_ids = tokenizer.all_special_ids
+    except (AttributeError, NotImplementedError):
+        special_ids = None
+    add_ids(special_ids, "all_special_ids")
+    try:
+        count = len(tokenizer)
+    except (TypeError, NotImplementedError):
+        count = None
+    try:
+        base_count = tokenizer.vocab_size
+    except (AttributeError, NotImplementedError):
+        base_count = None
+    for value in (count, base_count):
+        if value is not None:
+            bounds.append(_nonnegative_integer(value, source="vocabulary size"))
+    try:
+        max_id = tokenizer.max_token_id
+    except (AttributeError, NotImplementedError):
+        max_id = None
+    if max_id is not None:
+        if isinstance(max_id, bool) or not isinstance(max_id, Integral) or max_id < -1:
+            raise ValueError("Tokenizer max_token_id requires an integer >= -1")
+        bounds.append(int(max_id) + 1)
+    if not bounds or max(bounds) <= 0:
+        raise ValueError("Tokenizer has no positive token-ID upper bound")
+    return max(bounds)
+
+
+def validate_step5_special_tokens(
+    *, config, generation_config, tokenizer, vocab_size: int
+) -> None:
+    for owner in (config, generation_config, tokenizer):
+        if owner is None:
+            continue
+        for values in (owner.bos_token_id, owner.eos_token_id, owner.pad_token_id):
+            if values is None:
+                continue
+            if not isinstance(values, (list, tuple)):
+                values = (values,)
+            for value in values:
+                if type(value) is not int or not 0 <= value < vocab_size:
+                    raise ValueError(
+                        "Step5 BOS/EOS/pad token is outside effective vocabulary"
+                    )

@@ -53,6 +53,7 @@ from sglang.kernels.ops.attention.dsa.dcp_topk_merge import (
 )
 from sglang.kernels.ops.attention.dsv4.topk import (
     topk_transform_candidates_v2,
+    topk_transform_packed_v2,
     topk_transform_paged_v2,
 )
 from sglang.srt.distributed.device_communicators.custom_all_reduce_utils import (
@@ -186,12 +187,23 @@ class DcpTopKMerge:
     stream, never concurrently, with the same rows in the same order on every
     rank."""
 
-    def __init__(self, group, max_rows: int, topk: int, buffer: torch.Tensor, handle):
+    def __init__(
+        self,
+        group,
+        max_rows: int,
+        topk: int,
+        buffer: torch.Tensor,
+        handle,
+        *,
+        multicast_ptr: Optional[int] = None,
+    ):
         device = group.device
         self.dcp_rank = group.rank_in_group
         self.max_rows = max_rows
         self.buffer = buffer
-        self.multicast_ptr = handle.multicast_ptr
+        self.multicast_ptr = (
+            handle.multicast_ptr if multicast_ptr is None else multicast_ptr
+        )
         self.peer_ptrs = torch.tensor(
             handle.buffer_ptrs, dtype=torch.int64, device=device
         )
@@ -204,10 +216,17 @@ class DcpTopKMerge:
 
     @classmethod
     def create(
-        cls, group, max_rows: int, topk: int, dcp_rank: int
+        cls,
+        group,
+        max_rows: int,
+        topk: int,
+        dcp_rank: int,
+        *,
+        allow_multicast: bool = True,
     ) -> Optional[DcpTopKMerge]:
         """Collective over ``group``. None unless it has 8 ranks (16 with the
-        megakernel), top-k is 2048, and its GPUs share NVLink multicast."""
+        megakernel), top-k is 2048, and its GPUs share NVLink multicast or
+        intra-node P2P peer buffers."""
         import torch.distributed._symmetric_memory as symm_mem
 
         # the certificate counts rank q's keys as positions p % world == q
@@ -240,10 +259,18 @@ class DcpTopKMerge:
         buffer.zero_()
         torch.cuda.synchronize(group.device)
         handle = symm_mem.rendezvous(buffer, group.device_group.group_name)
-        if handle.multicast_ptr == 0:
-            print_info_once("DSA DCP top-k merge off: no multicast")
+        use_multicast = allow_multicast and handle.multicast_ptr != 0
+        if not use_multicast and not all(handle.buffer_ptrs):
+            print_info_once("DSA DCP top-k merge off: no multicast or peer buffers")
             return None
-        return cls(group, max_rows, topk, buffer, handle)
+        return cls(
+            group,
+            max_rows,
+            topk,
+            buffer,
+            handle,
+            multicast_ptr=handle.multicast_ptr if use_multicast else 0,
+        )
 
     def usable(self, rows: int) -> bool:
         return rows <= self.max_rows
@@ -681,3 +708,29 @@ def init_dcp_fused_topk(
             parallel.dcp_group, max_rows, topk, page_size, parallel.attn_dcp_rank
         )
     return _FUSED_TOPK is not None
+
+
+def dcp_all_visible(
+    global_lens: torch.Tensor,
+    page_table: torch.Tensor,
+    topk: int,
+    page_size: int,
+) -> torch.Tensor:
+    """Decode / target verify: every visible position as widened KV slots, for
+    rows that see at most ``topk`` keys (the indexer's k-only path), -1 padded."""
+    span = page_size * get_parallel().attn_dcp_size
+    rows = global_lens.shape[0]
+    scores = torch.zeros((rows, topk), dtype=torch.float32, device=global_lens.device)
+    out = torch.empty((rows, topk), dtype=torch.int32, device=global_lens.device)
+    if rows == 0:
+        return out
+    topk_transform_packed_v2(
+        scores,
+        global_lens.to(torch.int32),
+        page_table,
+        out,
+        span,
+        row_starts=torch.zeros(rows, dtype=torch.int32, device=global_lens.device),
+        deterministic=True,
+    )
+    return out

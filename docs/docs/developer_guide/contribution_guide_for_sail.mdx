@@ -1,0 +1,340 @@
+---
+title: "Contribution guide for SAIL"
+description: "Develop SGLang-for-SAIL: source builds, local tests, recipe-based PPU CI, kernel changes, and pull requests."
+mode: wide
+---
+This guide covers how to build SGLang-for-SAIL from source, test changes locally, and use PPU CI for pull request validation.
+
+These requirements apply to all pull requests in this repository.
+
+Unless noted, run all commands from the repository root.
+
+## Install SGLang from source
+
+### Fork and clone the repository
+
+Fork [t-head/sglang-for-sail](https://github.com/t-head/sglang-for-sail), clone it, and branch from your intended PR base. Confirm the base branch with maintainers; not every release uses `main`.
+
+```bash
+# Replace YOUR_USERNAME with your GitHub account.
+git clone https://github.com/YOUR_USERNAME/sglang-for-sail.git
+cd sglang-for-sail
+git remote add upstream https://github.com/t-head/sglang-for-sail.git
+git fetch upstream
+# Replace x.x.x with the target release version.
+BASE_BRANCH=release/x.x.x
+git switch -c feature/my-change "upstream/$BASE_BRANCH"
+```
+
+### Build from source
+
+Follow the [SAIL source build instructions](/docs/hardware-platforms/sail) to build `sglang-kernel` (imported as `sgl_kernel`) and `sglang`. Skip the initial `git clone` and `cd sglang` commands. Run the remaining commands from your existing `sglang-for-sail` checkout.
+
+## Format code with pre-commit
+
+Formatting follows `.pre-commit-config.yaml`: Ruff and isort for Python, clang-format for C++/CUDA, plus checks for spelling, secrets, and registered tests.
+
+```bash
+python3 -m pip install pre-commit
+pre-commit install
+pre-commit run --all-files
+```
+
+For a focused check, use `pre-commit run --files PATH_TO_CHANGED_FILE`. Inspect automatic changes and rerun until checks pass; repository-wide runs may need extra tooling for the affected languages.
+
+Work on a topic branch rather than committing directly to the target branch. The Mintlify link-check hook is opt-in and runs at the manual stage (see the documentation section below).
+
+## Run and add unit tests
+
+Add unit tests for any new feature or bug fix to ensure coverage and prevent regressions.
+
+### Unit tests (no server required)
+
+Unit tests live under `test/registered/unit/`, mirroring the `python/sglang/srt/` tree. They validate component logic **without** a server or real model weights, and are CPU-only. GPU operator tests belong under `test/registered/kernels/ops/`. Install the runtime and test dependencies for your environment first.
+
+SGLang supports both [unittest](https://docs.python.org/3/library/unittest.html) and [pytest](https://docs.pytest.org/). Per `test/registered/unit/README.md`, each test file should:
+
+- Use `CustomTestCase` for unittest classes.
+- Add a top-level CI registration (below).
+- Include an entry point so CI can run the file directly; for pytest, propagate the status with `sys.exit(pytest.main(...))`.
+
+```python
+from sglang.test.ci.ci_register import register_cpu_ci
+
+register_cpu_ci(est_time=5, suite="base-a-test-cpu")
+```
+
+Use a measured runtime estimate. Validate registration changes with `python3 scripts/lint/check_registered_tests.py`.
+
+**Run tests locally:**
+
+```bash
+# Closest to how CI executes an individual registered test file
+python3 test/registered/unit/mem_cache/test_radix_cache_unit.py
+
+# Run a registered CI suite
+python3 test/run_suite.py --hw cpu --suite base-a-test-cpu
+
+# Pytest remains useful for local directory-level discovery
+pytest test/registered/unit/mem_cache/ -v
+```
+
+### E2E tests (server required)
+
+For tests that launch a server, see `test/registered/README.md` for placement guidance.
+
+### PPU recipes and hardware tests
+
+PPU recipe CI is configured under `test/ppu/`, with orchestration under `scripts/ci/ppu/`:
+
+| Location | Purpose |
+| --- | --- |
+| `test/ppu/recipes/` | Serving arguments, environment, features, presets, and hardware overrides. |
+| `test/ppu/policy/models/` | Per-model `fast_sanity` and `model_sanity` policies and resource requirements. |
+| `test/ppu/policy/datasets/` and `test/ppu/golden/` | Dataset definitions and accuracy references. |
+| `test/ppu/unit/`, `test/ppu/module/`, `test/ppu/e2e/` | Device-facing tests, separate from recipe selection. |
+| `test/registered/` | Registered suites, including the single-device PPU suite. |
+
+See `scripts/ci/ppu/README.md` for runner prerequisites. The two tiers differ:
+
+- **Fast Sanity**: full-layer dummy weights, with streaming and non-streaming probes.
+- **Model Sanity**: real weights, full GSM8K evaluation, KV-cache checks, and diagnostic microbenchmarks.
+
+Recipe jobs request 2, 4, or 8 PPU cards; they are not an A → B → C single-/dual-device pipeline.
+
+#### Add or update a Model Recipe
+
+Treat the committed `ppu-serving/v1` recipe as the source of serving parameters. When adding a model or changing its serving features or parameters, update `test/ppu/recipes/<org>/<model>.yaml` in the same PR. Use `test/ppu/recipes/zai-org/GLM-5.3.yaml` as a starting point and consult the [Model Recipe authoring guide](https://github.com/t-head/sglang-for-sail/blob/9b9cb110c178187bdf2bcdbfd0147a321afab0bc/test/ppu/AUTHORING.md). Use the supported preset slots as applicable (`prefill`, `decode`, `decode_ep`, and the PD pair `pd_prefill` / `pd_decode`) and place board-specific settings under `zhenwu_m890` or `zhenwu_810e`.
+
+- Keep private IPs, registry domains, host paths, physical NIC names, credentials, and shell commands out of YAML. Use `ppu.assets`, `hf_model_id`, and supported placeholders such as `{master_addr}` and `{ib_devices}`.
+- Leave cache switches and runner-injected options out of recipe arguments. The runner enables cache for accuracy validation and disables it for performance benchmarking. It supplies options such as `--host`, `--port`, `--load-format`, `--model-path`, and `--served-model-name`.
+- Coordinate with the test team before changing the recipe parser, PPU workflows, model gate eligibility, or accuracy tolerances. Confirm model weights and runner capacity before enabling a gate. Update `replaces_legacy_cases` in the model policy when a Model Sanity policy replaces existing cases.
+
+Update your checkout with the target branch before editing. Run these checks from the repository root with Python 3.12 and PyYAML. Substitute `upstream/release/x.x.x` if `origin` points to your fork. Replace `x.x.x` with the target release version.
+
+```bash
+python3 -m pip install PyYAML
+python3 -B scripts/ci/ppu/ppu_recipe.py validate --all --sglang-parser skip
+python3 -B scripts/ci/ppu/ppu_recipe.py diff --base-ref origin/release/x.x.x
+python3 -B scripts/ci/ppu/ppu_recipe.py render-matrix --output test/ppu/README.md
+python3 -B scripts/ci/ppu/ppu_recipe.py render-matrix --check
+python3 -B -m unittest discover -s scripts/ci/ppu -p 'test_recipe*.py'
+```
+
+Commit the regenerated `test/ppu/README.md` with the recipe and let the generator own its contents. In a provisioned SAIL runtime, also run `validate --all --require-sglang-parser` to check the installed server parser.
+
+If you are backporting to an older commit whose recipe CLI only provides `validate` and `resolve`, run `validate` and compare the output of `resolve` from the base and candidate with matching hardware, variant, and preset options.
+
+For changes under `test/ppu/` or to model E2E cases, complete the three **Model Recipe Sign-off** items in the PR body. Use this checklist if the PR template omits it:
+
+```markdown
+### Model Recipe Sign-off
+- [ ] Preserved required topology, parallelism, quantization, KV dtype, tool-call and reasoning parsers, and speculative decoding. Reviewed the CI Resolved Command Diff and confirmed each change is intentional.
+- [ ] Verified behavior on PPU beyond HTTP 200 with non-empty content or reasoning, complete SSE [DONE] framing, or GSM8K accuracy within the policy tolerance, as applicable.
+- [ ] Updated replaces_legacy_cases when applicable, passed local validation and the generated matrix check where available, and linked verification evidence.
+```
+
+Run Fast Sanity for the affected models before requesting merge. Changes to an 810E model's recipe, policy, or golden reference automatically include that model's 810E policy in the PR matrix when eligible. Model owners investigate `NEW_OR_CHANGED` and `RECURRING` model regressions. Route `NOT_RUN` and `INFRA_ABORT` to the test team. Link formal acceptance results to the recipe commit and its resolved command.
+
+For CI infrastructure changes, run `node --test scripts/ci/ppu/test_ppu_approval.cjs`. On Linux with `flock`, `git`, `jq`, PyYAML, and `huggingface-hub`, also run `bash scripts/ci/ppu/run_selftests.sh`.
+
+To run the separate registered PPU suite, first update your checkout with the target branch:
+
+```bash
+# Requires a provisioned single-device PPU runtime and its model/dataset assets.
+python3 test/run_suite.py --hw ppu --suite stage-a-test-1-gpu-ppu --continue-on-error
+```
+
+This suite is not recipe Fast Sanity. CI prepares its environment through `scripts/ci/ppu/build_and_test.sh` and `prepare_runtime.py`. Registering a test with `register_ppu_ci(...)` does not add it to the recipe matrix.
+
+The runner validates all registered suites before selecting tests. If your checkout reports an unrelated registration error, run the affected test file directly in the provisioned PPU runtime. To run the single-device EAGLE3 and DFlash smoke checks in CI, use the legacy dispatch described below.
+
+## Write documentation
+
+Documentation is a good way for new contributors to learn the SGLang codebase. See [docs/README.md](https://github.com/t-head/sglang-for-sail/blob/9b9cb110c178187bdf2bcdbfd0147a321afab0bc/docs/README.md) for the current Mintlify setup and validation commands.
+
+## Test the accuracy
+
+Include accuracy self-test results for changes that affect model behavior or could regress numerical correctness. If accuracy testing does not apply, explain why in the PR body. For example, a documentation-only PR can describe its documentation checks.
+
+- For functionality or accuracy fixes, show the failure on the baseline and the corrected behavior on the candidate. Include before-and-after accuracy results when the fix affects model output.
+- For new features, show the behavior with the feature enabled and compare it with the disabled state or baseline. Include accuracy results for features that can affect model output.
+- For kernel optimizations, link the accuracy unit tests and their `register_ppu_ci` registration when they run in a registered PPU suite.
+
+Choose an evaluation appropriate for the affected model and feature. For example, after launching a server, run the unified GSM8K evaluator:
+
+```bash
+# Launch a server
+sglang serve --model-path Qwen/Qwen3-8B
+
+# Evaluate
+sgl-eval run gsm8k \
+  --base-url http://127.0.0.1:30000/v1 \
+  --num-examples 200
+```
+
+Please note that the above script is primarily a sanity check, not a rigorous accuracy or speed test.
+This test can have significant variance (1%–5%) in accuracy due to batching and the non-deterministic nature of the inference engine.
+Also, do not rely on the "Latency/Output throughput" from this script, as it is not a proper speed test.
+
+GSM8K is too easy for many state-of-the-art models, so use a more challenging or feature-specific evaluation when appropriate. See [Evaluating New Models with SGLang](/docs/developer_guide/evaluating_new_models) for current MMLU, GSM8K, HellaSwag, GPQA, HumanEval, and MMMU commands. Additional examples are available in [test/manual/eval](https://github.com/sgl-project/sglang/tree/main/test/manual/eval).
+
+## Benchmark the speed
+
+For performance-related changes, benchmark the baseline and candidate under the same workload. For a performance feature, compare it disabled and enabled. For a kernel optimization, compare representative input shapes and report the effect on end-to-end model serving.
+
+For serving benchmarks, report mean time to first token (TTFT), mean time per output token (TPOT), and average input and output throughput per device. Include units and the device count used to normalize throughput. See [Benchmark and Profiling](/docs/developer_guide/benchmark_and_profiling) for commands.
+
+## Reproduce validation results
+
+Include the steps needed to reproduce the behavior, accuracy, and performance evidence in the PR body:
+
+- Identify the baseline and candidate revisions, model and dtype, hardware and topology, and dependency versions.
+- Include the launch and test commands, required arguments and environment variables, feature switches, dataset or inputs, workload sizes, and concurrency.
+- Describe any setup differences between runs. Use placeholders for machine-specific paths, addresses, hostnames, and local image names. Remove credentials and sensitive environment details.
+
+## Pull request titles
+
+Use the repository-wide format checked by CI:
+
+```text
+[Type] scope: title
+[Type] [Hardware] scope: title
+```
+
+- **Type**: `Feat`, `Fix`, `Refactor`, `Perf`, `Doc`, `Test`, `CI`, `Chore`, or `Misc`. Use `Doc` for documentation PRs.
+- **Scope**: A required module or model name. Use `/` for submodules, such as `diffusion/scheduler`; there is no fixed scope list or letter-case requirement.
+- **Hardware**: Optional, for hardware-specific changes only. Use a single uppercase tag, such as `AMD` or `NVIDIA`, except for the canonical spellings `Intel`, `Apple`, `Huawei`, and `Ascend`.
+- **Title**: A short, clear description in the imperative mood. Use one space between fields and after the colon, with no leading or trailing whitespace.
+- **Reverts**: Keep GitHub's default title, `Revert "original title"`.
+
+For example:
+
+```text
+[Fix] attention: Fix KV cache indexing
+[Perf] diffusion/scheduler: Reduce scheduling overhead
+[Perf] [AMD] diffusion/attention: Optimize decode performance
+[Fix] [PPU] attention: Correct KV cache indexing
+```
+
+Write commit messages that explain the change and its motivation. Include dependencies or porting context when relevant. The title check applies only to PR titles.
+
+## Prepare the pull request for review
+
+- Keep the PR focused on a single change and squash its commits locally into one commit before merge.
+- Address and resolve high-priority review findings, including those raised by automated review, before requesting merge.
+
+## Requesting a review for merge
+
+Find any of the following reviewers to review your pull request:
+
+- @wzw285933
+- @Vinsmoke86
+- @yuhe-drinks-soda
+- @YaohuiiiiPeng
+- @Soda4542
+- @coldpudding-ali
+- @chunjianghc
+- @xuehengz
+- @linkewy
+- @xujiantaoxjt-cyber
+
+## Run PPU CI
+
+Use the PPU checks below for validation. Leave community CI at its default settings. Community checks may appear on the PR, and their results are outside PPU acceptance criteria.
+
+### Run checks on a pull request
+
+| Check in GitHub Actions | What it verifies | Labels |
+| --- | --- | --- |
+| **PR Test (PPU)** | Fast Sanity checks that affected models can start and serve requests on PPU. | `run-ci` and `run-ci-ppu` |
+| **Nightly Test (PPU)** | Model Sanity checks accuracy with real model weights. | `run-ci` and `run-ci-ppu-nightly` |
+
+1. Mark the PR ready for review. These workflows accept PRs targeting `main`, `sail_ci_cd`, or a branch matching `release/**`.
+2. Ask a maintainer to review the latest commit and apply `run-ci` and the label for the check you need.
+3. After each push, ask a maintainer to remove and reapply the check-specific label. The same process applies to fork PRs.
+4. Open the PR's **Checks** tab and verify that the run passed for your latest commit. For a Recipe change, confirm Fast Sanity covered the affected models.
+
+### Run a check manually
+
+In **Actions**, select the check, choose **Run workflow**, and select the branch you want to validate. Manual runs require write access.
+
+- **PR Test (PPU)** runs Fast Sanity. Use `model_filter` to enter comma-separated policy names for specific models. Choose `run_legacy_sanity` only for standalone EAGLE3 and DFlash smoke checks.
+- **Nightly Test (PPU)** runs Model Sanity. Leave `target_ref` blank to test the selected branch. Use `model_filter` to enter comma-separated policy names for specific models.
+
+## Code style guidance
+- Avoid code duplication. If the same code snippet (more than five lines) appears multiple times, extract it into a shared function.
+- Minimize device synchronization. Reduce expensive CPU-GPU synchronization operations, such as `tensor.item()` or `tensor.cpu()`, whenever possible. Use vectorized code.
+- Prioritize extreme efficiency. SGLang is a runtime, and most of your code runs on the critical path for every request. Optimize all minor overheads as much as possible, especially in the model forward code.
+  - A common pattern is some runtime checks in the model forward pass (e.g., [this](https://github.com/sgl-project/sglang/blob/f1b0eda55c2c4838e8ab90a0fac7fb1e3d7064ab/python/sglang/srt/models/deepseek_v2.py#L486-L491)). These are very likely the same for every layer. Please cache the result as a single boolean value in `__init__` whenever possible.
+- Make functions as pure as possible. Avoid in-place modification of arguments.
+- Prefer immutable data and compute configuration-derived values once during initialization when their inputs cannot change.
+- Keep functions under roughly 100 lines and make orchestration functions read like high-level pseudocode by extracting details into focused helpers.
+- Keep files concise. If a file exceeds 2,000 lines of code, split it into cohesive smaller modules.
+- Avoid adding mixins; prefer composition or plain functions. Use `msgspec.Struct` for new data containers instead of `dataclasses.dataclass` or `attrs`.
+- Prefer keyword arguments for calls with two or more arguments, and pass callees the specific values they need instead of a large state-holding object.
+- In a file, put core data structures at the top of the file. Put utility functions at the bottom of the file.
+- Keep tests run fast.
+  - If a single test file runs longer than 500 seconds, split it into multiple smaller files (e.g., `test_eagle_infer_a.py`, `test_eagle_infer_b.py`).
+  - If a single job in a GitHub Actions workflow runs longer than 30 minutes, split it into smaller jobs or steps.
+  - Reuse server launches across test methods in E2E test files.
+- Never use `pickle.loads()`, `pickle.load()`, or `recv_pyobj()` to deserialize untrusted or network-received data. Python's [pickle module is not secure](https://docs.python.org/3/library/pickle.html) — it can execute arbitrary code during deserialization. Use safe serialization formats such as [msgpack](https://github.com/jcrist/msgspec) or JSON instead.
+- When supporting new hardware or features, follow these guidelines:
+  - Do not drastically change existing code.
+  - Always prefer new files to introduce specific components for your new hardware (e.g., `allocator_ascend.py`).
+  - If you write multiple if/else blocks for new features, ensure the common path (e.g., NVIDIA hardware or the existing code path) is the first branch.
+
+## How to update kernels in SGLang
+
+Choose the path based on the kernel's dependencies:
+
+- **JIT** (in-tree): lightweight kernels with no CUTLASS or other large C++ dependency.
+- **AOT** (`sglang-kernel`): heavyweight kernels, large C++ dependencies, or operations needing wheel packaging and Torch operator registration.
+
+### Update sglang-kernel
+
+The `sglang-kernel` distribution lives under `python/sglang/kernels/aot/` and is imported as `sgl_kernel`. PPU CI builds native SAIL candidate wheels; the CUDA build path and released pins in `python/pyproject.toml` are not a substitute for the SAIL build config. Test the changed kernel and its caller together, and keep packaged runtime dependencies compatible with the release image.
+
+For an AOT kernel change:
+
+1. Implement the kernel under `python/sglang/kernels/aot/csrc/` and update its declaration and Torch registration. For SAIL, check `common_extension_sail.cc` and the source lists in `setup_sail.py`; update the CUDA CMake configuration only when that build also needs the change.
+2. Expose the Python API under `python/sglang/kernels/aot/python/sgl_kernel/`.
+3. Add correctness tests under `python/sglang/kernels/aot/tests/`, or registered operator regressions under `test/registered/kernels/ops/`, and benchmarks when applicable.
+4. Rebuild through the native SAIL build entry point above and run the affected tests on PPU hardware.
+
+### Update JIT kernels
+
+For lightweight operations, prefer the in-tree JIT path under `python/sglang/kernels/jit/`. SAIL compilation support includes `python/sglang/kernels/jit/utils/compile/sailify.py`; shared operator wrappers live under `python/sglang/kernels/ops/`. See [JIT kernel development](/docs/developer_guide/development_jit_kernel_guide), and validate the SAIL compiler path as well as numerical correctness.
+
+## PPU development notes
+
+### Hardware backends
+
+The runtime backend is `python/sglang/srt/hardware_backend/ppu/`, with platform identity in `python/sglang/srt/platforms/sail.py`.
+
+- `SailSRTPlatform` uses CUDA-compatible PyTorch device operations. Its platform identity is SAIL, but its device type stays `cuda`; do not replace tensor device strings with `ppu` or `sail`.
+- Auto-detection recognizes SAIL before generic CUDA. Use `current_platform.is_sail()` for platform-specific behavior. `SGLANG_PLATFORM` selects installed plugin entry points; it is not a generic device-name override.
+- For targeted adaptations, use the hook framework in `python/sglang/srt/plugins/hook_registry.py` and existing SAIL hook modules. Ensure new hook modules are imported by the SAIL init path before their targets are used.
+- Keep hardware-specific implementations isolated and preserve shared backend interfaces. The NPU port can provide design examples, but its device and installation behavior differs from SAIL.
+
+### Cherry-pick workflow
+
+When porting an upstream fix or carrying SAIL adaptations to a new upstream base:
+
+- Scan upstream commits for relevant changes and analyze each commit's message and diff.
+- Apply patches one by one, resolving conflicts against the existing PPU adaptations.
+- When resolving conflicts involving new upstream features (e.g., new hardware support), retain both the upstream feature and the existing PPU path.
+- Record the source commit and verify renamed imports, hook targets, kernel build configuration, and test registration.
+- Run local structural/unit checks and the affected PPU hardware tests. Request Fast Sanity and, for model-output changes, the relevant Model Sanity policies; do not treat a successful cherry-pick as validation.
+
+## Tips for newcomers
+
+If you want to contribute but don't have a specific idea in mind, pick issues labeled "good first issue" or "help wanted". These tasks typically have lower complexity and provide an excellent introduction to the codebase.
+
+Also check out the following materials as startup guide:
+- [Mini-SGLang](https://github.com/sgl-project/mini-sglang) for a quick overview on the structure of SGLang.
+- [Code Walk-through](https://github.com/zhaochenyang20/Awesome-ML-SYS-Tutorial/tree/main/sglang/code-walk-through) for a deeper look into SGLang's workflow.
+
+If you have any questions, please feel free to reach out to the team.
+
+Thank you for contributing to SGLang-for-SAIL.

@@ -17,6 +17,7 @@ from torch.nn.parameter import Parameter
 from sglang.kernels.fused_op import BaseFusedOp
 from sglang.srt.batch_invariant_ops import is_batch_invariant_mode_enabled
 from sglang.srt.environ import envs
+from sglang.srt.layers import deep_gemm_wrapper
 from sglang.srt.layers.amx_utils import (
     CPUQuantMethod,
     _amx_process_weight_after_loading,
@@ -45,6 +46,7 @@ from sglang.srt.model_executor.runner_utils.prefill_graph import (
     is_in_prefill_graph_scope,
 )
 from sglang.srt.runtime_context import (
+    get_buffer,
     get_exec,
     get_lora,
     get_platform,
@@ -52,12 +54,14 @@ from sglang.srt.runtime_context import (
 from sglang.srt.utils import (
     cpu_has_amx_support,
     get_bool_env_var,
+    get_device_sm,
     is_cpu,
     is_cuda,
     is_gfx95_supported,
     is_gfx115_supported,
     is_hip,
     is_npu,
+    is_sail,
     is_xpu,
     use_intel_amx_backend,
 )
@@ -199,6 +203,157 @@ def _prefer_triton_a16w16(x: torch.Tensor, weight: torch.Tensor) -> bool:
         and x.is_contiguous()
         and weight.is_contiguous()
     )
+
+
+_is_ppu = is_sail()
+# PPU1.0 (SM80, e.g. 810E) and later satisfy DeepGEMM's own configurer floor
+# (sm_version >= 80); the switch below is what actually gates the BF16 path.
+_PPU_BF16_DENSE_MIN_SM = 80
+# Cached at import (same pattern as deep_gemm_wrapper.compile_utils) so the
+# per-layer hot path does not re-query the device capability.
+_PPU_BF16_DENSE_DEVICE_SM = get_device_sm() if _is_ppu else 0
+
+
+def _ppu_bf16_dense_enabled() -> bool:
+    """Whether the unquantized BF16 dense GEMM may take the PPU DeepGEMM path.
+
+    OFF by default (see envs.SGLANG_SAIL_DEEPGEMM_DENSE_BF16): on 810E the
+    DeepGEMM path is slower than the acblas/vendor GEMM it replaces (see the
+    linked issue), so it stays opt-in pending DeepGEMM-side tuning. The env is
+    read per call so the value can also come from ServerArgs after import.
+    """
+    return (
+        _is_ppu
+        and envs.SGLANG_SAIL_DEEPGEMM_DENSE_BF16.get()
+        and deep_gemm_wrapper.ENABLE_JIT_DEEPGEMM
+        and _PPU_BF16_DENSE_DEVICE_SM >= _PPU_BF16_DENSE_MIN_SM
+        # Batch-invariant mode replaces aten::mm/aten::addmm with deterministic
+        # kernels, but it cannot intercept this opaque kernel call, so routing
+        # here would silently opt the layer out of --enable-deterministic-
+        # inference. Keep the acblas path, same as `_can_accumulate_into_addend`.
+        and not is_batch_invariant_mode_enabled()
+        # Keep Dynamo/export graphs untouched: the tested scope of this patch
+        # is eager/CUDA-graph inference only.
+        and not torch.compiler.is_compiling()
+    )
+
+
+def _is_k_major_bf16_dense(x, weight, bias) -> bool:
+    """Only K-major (nt) bf16 operands are supported and the DeepGEMM kernel
+    requires an even N plus a 16-element K alignment. Bias-carrying layers are
+    excluded as well, but for a precision reason rather than a shape one:
+    `F.linear` adds the bias inside the fp32 accumulator, while this path would
+    add it to the already rounded bf16 result, which is both less accurate and
+    slower. Every unsupported layer keeps the acblas path, so enabling the
+    switch never changes its behaviour.
+    """
+    if not (
+        x.dtype == torch.bfloat16
+        and weight.dtype == torch.bfloat16
+        and weight.dim() == 2
+        and x.dim() >= 1
+        # A zero-length feature dim would divide by zero when the caller
+        # computes the flattened M.
+        and x.shape[-1] > 0
+        and x.is_contiguous()
+        and weight.is_contiguous()
+        and bias is None
+    ):
+        return False
+    n, k = weight.shape
+    return n % 2 == 0 and k % 16 == 0 and x.shape[-1] == k and x.device == weight.device
+
+
+def _ppu_gemm_nt_bf16_fake(A: torch.Tensor, B: torch.Tensor, C: torch.Tensor) -> None:
+    # Fake impl for export/tracing: C is mutated in place, nothing to return.
+    return None
+
+
+@register_custom_op(mutates_args=["C"], fake_impl=_ppu_gemm_nt_bf16_fake)
+def _ppu_gemm_nt_bf16(A: torch.Tensor, B: torch.Tensor, C: torch.Tensor) -> None:
+    deep_gemm_wrapper.gemm_nt_bf16bf16bf16(A, B, C)
+
+
+@register_custom_op(mutates_args=["C"], fake_impl=_ppu_gemm_nt_bf16_fake)
+def _ppu_decode_router_gemm_nt_bf16(
+    A: torch.Tensor, B: torch.Tensor, C: torch.Tensor
+) -> None:
+    deep_gemm_wrapper.gemm_nt_bf16bf16bf16(A, B, C, warmup_m_list=tuple(range(2, 33)))
+
+
+# Counters used as evidence for the DeepGEMM bf16 dense route:
+#   hit      - the DeepGEMM kernel was called successfully
+#   fallback - the switch is on but the shape/dtype gate did not match; every
+#              bias-carrying layer lands here by construction
+#              (see _is_k_major_bf16_dense), behaviour is acblas
+#   error    - the kernel raised and we fell back; this is a DEFECT signal and
+#              must be 0 in a validation run
+def _ppu_bf16_dense_stats():
+    return get_buffer(
+        "sail_bf16_dense_stats", lambda: {"hit": 0, "fallback": 0, "error": 0}
+    )
+
+
+def _ppu_bf16_dense_linear(
+    x: torch.Tensor, weight: torch.Tensor, *, decode_only: bool = False
+) -> torch.Tensor:
+    # `bias` is deliberately not accepted: the gate only routes bias-free
+    # layers so the GEMM result is the final result.
+    x_shapes = x.shape
+    m = x.numel() // x_shapes[-1]
+    if m == 0:
+        return torch.empty(
+            (*x_shapes[:-1], weight.shape[0]),
+            dtype=torch.bfloat16,
+            device=x.device,
+        )
+    out = torch.empty((m, weight.shape[0]), dtype=torch.bfloat16, device=x.device)
+    try:
+        if decode_only:
+            _ppu_decode_router_gemm_nt_bf16(x.view(-1, x_shapes[-1]), weight, out)
+        else:
+            _ppu_gemm_nt_bf16(x.view(-1, x_shapes[-1]), weight, out)
+    except Exception as exc:  # noqa: BLE001
+        # Never take the server down on an opt-in path: count it, log once with
+        # the failing shape, and serve this layer from acblas instead.
+        _ppu_bf16_dense_stats()["error"] += 1
+        if _ppu_bf16_dense_stats()["error"] == 1:
+            logger.warning(
+                "DeepGEMM bf16 dense fallback (M=%s N=%s K=%s): %s",
+                m,
+                weight.shape[0],
+                weight.shape[1],
+                exc,
+            )
+        # Release every strong reference to the routed (M, N) buffer before the
+        # fallback allocates its own, otherwise a large prefill needs two output
+        # buffers at once and can OOM where plain F.linear would have fitted.
+        # Three things can hold it: this local, the callee frame kept alive by
+        # the exception traceback (its output argument is the same buffer), and
+        # a chained exception's cause/context. The diagnostic text is already in
+        # the log line above, so dropping the traceback loses nothing. Rebinding
+        # to None rather than `del` keeps the following success-path reference
+        # analysable.
+        out = None
+        exc.with_traceback(None)
+        exc.__cause__ = None
+        exc.__context__ = None
+        return F.linear(x, weight)
+    _ppu_bf16_dense_stats()["hit"] += 1
+    # SAIL-DG-BF16-HIT is the kernel-hit evidence marker used by the 810E
+    # validation; keep the message and cadence stable.
+    if (
+        _ppu_bf16_dense_stats()["hit"] <= 20
+        or _ppu_bf16_dense_stats()["hit"] % 500 == 0
+    ):
+        logger.warning(
+            "SAIL-DG-BF16-HIT n=%s M=%s N=%s K=%s",
+            _ppu_bf16_dense_stats()["hit"],
+            m,
+            weight.shape[0],
+            weight.shape[1],
+        )
+    return out.view(*x_shapes[:-1], -1)
 
 
 class Bf16GemmBackend(Enum):
@@ -717,9 +872,7 @@ def _bf16_gemm_dispatch_impl(
         output = _hopper_bf16_gemv(x.view(-1, x.shape[-1]), weight).view(
             *x.shape[:-1], -1
         )
-    elif _use_cutedsl_bf16_gemm is not None and _use_cutedsl_bf16_gemm(
-        m, weight.shape[0], weight.shape[1]
-    ):
+    elif _can_use_cutedsl_bf16_gemm(x, weight):
         output = _cutedsl_bf16_gemm(x.view(-1, x.shape[-1]), weight, bias).view(
             *x.shape[:-1], -1
         )
@@ -734,6 +887,18 @@ def _bf16_gemm_dispatch_impl(
     if addend is not None:
         output.add_(addend)
     return output
+
+
+def _can_use_cutedsl_bf16_gemm(x: torch.Tensor, weight: torch.Tensor) -> bool:
+    """Return whether the specialized kernel supports this input layout."""
+    return (
+        x.stride(-1) == 1
+        and weight.stride(-1) == 1
+        and _use_cutedsl_bf16_gemm is not None
+        and _use_cutedsl_bf16_gemm(
+            x.numel() // x.shape[-1], weight.shape[0], weight.shape[1]
+        )
+    )
 
 
 @register_custom_op(fake_impl=_bf16_gemm_dispatch_fake)
@@ -1083,6 +1248,24 @@ class UnquantizedLinearMethod(LinearMethodBase):
                 return bf16_gemm_dispatch(x, layer.weight, bias)
             return _bf16_gemm_dispatch_impl(x, layer.weight, bias)
 
+        # PPU: route K-major BF16 dense GEMM to DeepGEMM only when the switch
+        # is explicitly enabled; everything else keeps the acblas path below.
+        layer_opt_in = (
+            not torch.compiler.is_compiling()
+            and get_bf16_gemm_backend().is_auto()
+            and _PPU_BF16_DENSE_DEVICE_SM == 89
+            and getattr(layer, "_ppu_decode_small_bf16", False)
+            and x.ndim == 2
+            and 1 < x.shape[0] <= 32
+            and tuple(layer.weight.shape) == (512, 2560)
+            and deep_gemm_wrapper.ENABLE_JIT_DEEPGEMM
+            and not is_batch_invariant_mode_enabled()
+        )
+        if _ppu_bf16_dense_enabled() or layer_opt_in:
+            if _is_k_major_bf16_dense(x, layer.weight, bias):
+                return _ppu_bf16_dense_linear(x, layer.weight, decode_only=layer_opt_in)
+            _ppu_bf16_dense_stats()["fallback"] += 1
+
         if bias is not None:
             # RowParallelLinear holds its bias on TP rank 0 only, and FlashInfer
             # syncs each tuning call across TP ranks.
@@ -1152,9 +1335,7 @@ class UnquantizedLinearMethod(LinearMethodBase):
             and (bias is None or bias.dtype == torch.bfloat16)
             and not layer.weight.requires_grad
             and (bias is None or not bias.requires_grad)
-            and _use_cutedsl_bf16_gemm(
-                x.shape[0], layer.weight.shape[0], layer.weight.shape[1]
-            )
+            and _can_use_cutedsl_bf16_gemm(x, layer.weight)
         ):
             from sglang.kernels.ops.gemm.cutedsl_bf16_gemm import (
                 cutedsl_bf16_gemm_out,
@@ -1245,9 +1426,14 @@ class UnquantizedFusedMoEMethod(FusedMoEMethodBase, BaseFusedOp):
         self,
         use_flashinfer_trtllm_moe: bool = False,
         use_deep_gemm: bool = False,
+        use_flashinfer_cutlass: bool | None = None,
     ):
         super().__init__()
-        self.use_flashinfer_cutlass = get_moe_runner_backend().is_flashinfer_cutlass()
+        self.use_flashinfer_cutlass = (
+            get_moe_runner_backend().is_flashinfer_cutlass()
+            if use_flashinfer_cutlass is None
+            else use_flashinfer_cutlass
+        )
         self.with_bias = False
         self.use_flashinfer_trtllm_moe = use_flashinfer_trtllm_moe
         self.use_deep_gemm = use_deep_gemm
@@ -1405,6 +1591,25 @@ class UnquantizedFusedMoEMethod(FusedMoEMethodBase, BaseFusedOp):
             layer.w13_kernel.process_weights_after_loading(layer, "w13")
             layer.w2_kernel.process_weights_after_loading(layer, "w2")
 
+        if (
+            self.use_flashinfer_trtllm_moe
+            and layer.moe_runner_config.silu_clamp_mode == "post"
+        ):
+            limit = layer.moe_runner_config.gemm1_clamp_limit
+            if limit is None or limit <= 0:
+                raise ValueError(
+                    "TRTLLM BF16 post-SiLU clamp requires a positive limit"
+                )
+            layer.register_buffer(
+                "step_bf16_clamp_limit",
+                torch.full(
+                    (layer.num_local_experts,),
+                    limit,
+                    dtype=torch.float32,
+                    device=layer.w13_weight.device,
+                ),
+            )
+
         self._maybe_interleave_w13_for_fused_swiglu(layer)
         from sglang.srt.layers.moe.gluon_backend import prepare_gluon_moe_weights
 
@@ -1498,7 +1703,10 @@ class UnquantizedFusedMoEMethod(FusedMoEMethodBase, BaseFusedOp):
                 self._cache_permute_indices,
                 expert_tile,
                 _TRTLLM_BF16_EPILOGUE_TILE_M,
-                is_gated_act_gemm=layer.moe_runner_config.is_gated,
+                is_gated_act_gemm=(
+                    layer.moe_runner_config.is_gated
+                    and layer.moe_runner_config.silu_clamp_mode != "post"
+                ),
             )
         return get_w2_permute_indices_with_cache(
             self._cache_permute_indices,
@@ -1662,10 +1870,21 @@ class UnquantizedFusedMoEMethod(FusedMoEMethodBase, BaseFusedOp):
         self, layer: torch.nn.Module, moe_runner_config: MoeRunnerConfig
     ):
         self.moe_runner_config = moe_runner_config
-        if self.use_flashinfer_trtllm_moe:
+        if (
+            deep_gemm_wrapper.ENABLE_JIT_DEEPGEMM
+            and is_sail()
+            and (
+                get_moe_a2a_backend().is_deepep() or get_moe_a2a_backend().is_mooncake()
+            )
+        ):
+            backend = MoeRunnerBackend.DEEP_GEMM
+        elif self.use_flashinfer_trtllm_moe:
             backend = (
                 MoeRunnerBackend.FLASHINFER_TRTLLM_ROUTED
-                if get_moe_runner_backend().is_flashinfer_trtllm_routed()
+                if (
+                    get_moe_runner_backend().is_flashinfer_trtllm_routed()
+                    or moe_runner_config.silu_clamp_mode == "post"
+                )
                 else MoeRunnerBackend.FLASHINFER_TRTLLM
             )
         elif self.use_flashinfer_cutlass:
@@ -1679,8 +1898,16 @@ class UnquantizedFusedMoEMethod(FusedMoEMethodBase, BaseFusedOp):
             layer.w2_kernel = NPUUnquantMoEMethod()
             moe_runner_config.layer = layer
             backend = MoeRunnerBackend.ASCEND
+        elif (
+            get_moe_runner_backend().is_auto()
+            and envs.SGLANG_SAIL_DEEPGEMM_MOE.get()
+            and deep_gemm_wrapper.ENABLE_JIT_DEEPGEMM
+        ):
+            backend = MoeRunnerBackend.DEEP_GEMM
         else:
             backend = MoeRunnerBackend.TRITON
+        if backend.is_deep_gemm() and is_sail():
+            import sglang.srt.layers.moe.moe_runner.ppu_deepgemm_moe  # noqa: F401 – triggers @register_fused_func
         self.runner = MoeRunner(backend, moe_runner_config)
 
         # aiter CK fused-MoE only supports some shapes / activations; else use triton.
@@ -1758,7 +1985,10 @@ class UnquantizedFusedMoEMethod(FusedMoEMethodBase, BaseFusedOp):
 
             # Only use_fp8=False when SGLANG_DEEPEP_BF16_DISPATCH is true,
             # otherwise use_fp8=True for FP8 dispatch path
-            use_fp8 = not envs.SGLANG_DEEPEP_BF16_DISPATCH.get()
+            use_fp8 = (
+                not envs.SGLANG_DEEPEP_BF16_DISPATCH.get()
+                and w13_weight.dtype == torch.float8_e4m3fn
+            )
             quant_info = DeepGemmMoeQuantInfo(
                 w13_weight=w13_weight,
                 w2_weight=w2_weight,
@@ -1792,6 +2022,7 @@ class UnquantizedFusedMoEMethod(FusedMoEMethodBase, BaseFusedOp):
                 gemm2_weights=layer.w2_weight,
                 global_num_experts=layer.num_experts,
                 local_expert_offset=layer.moe_ep_rank * layer.num_local_experts,
+                gemm1_clamp_limit=getattr(layer, "step_bf16_clamp_limit", None),
             )
             return self.runner.run(dispatch_output, quant_info)
         else:

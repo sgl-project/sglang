@@ -37,16 +37,21 @@ import tempfile
 import pytest
 import torch
 
+from sglang.kernels.ops.attention.dsv4.candidate_blocks import candidate_block_ids
 from sglang.kernels.ops.attention.dsv4.topk import (
     plan_topk_v2,
+    topk_transform_candidates,
     topk_transform_candidates_v2,
     topk_transform_packed_v2,
     topk_transform_paged_v2,
     topk_transform_ragged_v2,
 )
 from sglang.srt.environ import envs
+from sglang.srt.layers.attention.dsa import dsa_dcp_sharded
+from sglang.srt.runtime_context import get_parallel
 from sglang.srt.utils import is_hip
 from sglang.test.ci.ci_register import register_amd_ci, register_cuda_ci
+from sglang.test.test_utils import published_topology
 
 register_cuda_ci(est_time=150, stage="base-b-kernel-unit", runner_config="1-gpu-large")
 register_amd_ci(est_time=30, stage="base-a-jit-kernel-unit", runner_config="amd")
@@ -962,6 +967,102 @@ def test_topk_v2_candidates_match_ragged(seq: int, with_row_starts: bool) -> Non
         assert bool((cand[row, ~valid, 0] == 0).all())
 
 
+@pytest.mark.skipif(is_hip(), reason="CUDA candidate epilogue")
+@torch.inference_mode()
+def test_ppu_bf16_logits_candidate_graph_replay() -> None:
+    """BF16 paged logits must run natively in the candidate kernel under graph replay."""
+    topk, rows, width, world, rank = 2048, 2, 2051, 8, 3
+    logits = torch.empty(rows, 2064, device="cuda", dtype=torch.bfloat16)[:, :width]
+    lengths = torch.tensor([width, 0], device="cuda", dtype=torch.int32)
+    rng = torch.Generator(device="cuda").manual_seed(23)
+    with (
+        published_topology(tp_size=world, dcp_size=world),
+        get_parallel().override(attn_dcp_rank=rank),
+    ):
+        logits.normal_(generator=rng)
+        dsa_dcp_sharded._local_candidates(logits, lengths, topk)
+        torch.cuda.synchronize()
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            candidates = dsa_dcp_sharded._local_candidates(logits, lengths, topk)
+        for _ in range(2):
+            logits.normal_(generator=rng)
+            before = logits.clone()
+            order = torch.argsort(logits[0], descending=True, stable=True)[:topk]
+            graph.replay()
+            assert torch.equal(logits, before)
+            sorted_positions, permutation = candidates[0, :, 1].sort()
+            expected = order.sort().values
+            assert torch.equal(sorted_positions, expected * world + rank)
+            scores = candidates[0, permutation, 0].view(torch.float32)
+            assert torch.equal(scores, logits[0, expected].float())
+            assert bool((candidates[1, :, 1] == -1).all())
+
+
+@pytest.mark.skipif(is_hip(), reason="CUDA candidate epilogue")
+@pytest.mark.parametrize("seq", [100, 2048, 5000, 12000, 24000, 40000])
+@pytest.mark.parametrize("with_row_starts", [False, True])
+@torch.inference_mode()
+def test_topk_v2_candidates_bf16(seq: int, with_row_starts: bool) -> None:
+    """Native bf16 candidate top-k handles unaligned strides/starts, wide range,
+    and stable ties without mutating the input buffer."""
+    k, batch, world, rank = 2048, 5, 8, 5
+    g = torch.Generator(device="cuda").manual_seed(seq + 101)
+    # Deliberately unaligned row stride (not a multiple of 4 or 8).
+    width = seq + 19
+    scores = torch.randn(batch, width, generator=g, device="cuda").to(torch.bfloat16)
+    # Row 0: normal + ties + values beyond fp16 max; Row 1: overflow ties (> k)
+    # including -0.0/+0.0; Row 2: shorter window with -inf ties;
+    # Row 3: saturated top bin (4095) with > k values including +inf; Row 4: empty.
+    scores[0, :3] = torch.tensor([1e5, -1e5, 7e4], device="cuda", dtype=torch.bfloat16)
+    scores[0, 7:400] = scores[0, 7:8]
+    scores[1].zero_()
+    scores[1, ::2] = torch.tensor(-0.0, device="cuda", dtype=torch.bfloat16)
+    scores[1, 17] = 1.0
+    scores[2].fill_(float("-inf"))
+    scores[2, 5:10] = 2.0
+    scores[3].fill_(2e5)
+    scores[3, 10:25] = float("inf")
+    before = scores.clone()
+    seq_lens = torch.tensor(
+        [seq, seq, max(seq // 3, 1), seq, 0], dtype=torch.int32, device="cuda"
+    )
+    starts = (
+        torch.tensor([0, 3, 13, 1, 5], dtype=torch.int32, device="cuda")
+        if with_row_starts
+        else None
+    )
+    cand = torch.full((batch, k, 2), -2, dtype=torch.int32, device="cuda")
+    topk_transform_candidates_v2(
+        scores,
+        seq_lens,
+        out_candidates=cand,
+        dcp_size=world,
+        dcp_rank=rank,
+        row_starts=starts,
+        deterministic=True,
+    )
+    assert torch.equal(scores, before), "bf16 candidates must not mutate scores"
+    for row in range(batch):
+        length = int(seq_lens[row])
+        start = 0 if starts is None else int(starts[row])
+        window = scores[row, start : start + length]
+        expected_n = min(length, k)
+        expected = (
+            torch.argsort(window.float(), descending=True, stable=True)[:expected_n]
+            .sort()
+            .values
+        )
+        pos = cand[row, :, 1].long()
+        valid = pos >= 0
+        assert int(valid.sum()) == expected_n
+        assert torch.equal(pos[valid].sort().values, expected * world + rank)
+        local = (pos[valid] - rank) // world
+        want_bits = window[local].float().view(torch.int32)
+        assert torch.equal(cand[row, valid, 0], want_bits)
+        assert bool((cand[row, ~valid, 0] == 0).all())
+
+
 def _candidate_sets(scores, seq_lens, k, dcp_size, dcp_rank, **kwargs):
     cand = torch.full(
         (scores.shape[0], k, 2), -7, dtype=torch.int32, device=scores.device
@@ -1217,8 +1318,133 @@ def test_topk_v2_split_short_row_zero_bin_page_table(lens, width) -> None:
         _assert_topk_values(scores[row, :n], torch.tensor(our_raw[row]), k)
 
 
+CANDIDATE_CONFIGS = [
+    # rows at or below k (trivial path), at the block-count edges, and well past
+    # the block window, where only the kept blocks are read
+    ("short", [1, 512]),
+    ("at_window", [8192, 16384, 16383]),
+    ("over_window", [32768, 65536, 131072]),
+    ("ragged", [517, 2048, 8193, 40000, 131071]),
+]
+
+
+def _candidate_scores(lengths: list[int]) -> torch.Tensor:
+    """Ragged rows pasted into one fp32 matrix. Untied on purpose: with repeated
+    values the fp16 coarse histogram cannot separate elements sitting on a bin
+    boundary, so the two kernels may legitimately disagree on those (which is
+    what `MAX_PERMIT_ERROR` covers elsewhere in this file)."""
+    width = (max(lengths) + 7) & ~7  # amax8 reads each block as one 32 B load
+    scores = torch.full(
+        (len(lengths), width), OUTSIDE_SCORE, dtype=torch.float32, device="cuda"
+    )
+    for row, length in enumerate(lengths):
+        scores[row, :length] = torch.randn(length, device="cuda")
+    return scores
+
+
+@pytest.mark.parametrize("k,topk_blocks", [(512, 1024), (1024, 2048), (1024, 1025)])
+@pytest.mark.parametrize("name,lengths", CANDIDATE_CONFIGS)
+@torch.inference_mode()
+def test_topk_v2_candidates(
+    name: str, lengths: list[int], k: int, topk_blocks: int
+) -> None:
+    """The two-level selection equals the full-width top-k when k < topk_blocks; equal counts are rejected."""
+    torch.manual_seed(len(lengths) * 104729 + k + topk_blocks)
+    device = "cuda"
+    scores = _candidate_scores(lengths)
+    lens = torch.tensor(lengths, dtype=torch.int32, device=device)
+    # non-zero per-row bias: the emitted position is `column + out_offsets[row]`
+    offsets = torch.arange(len(lengths), dtype=torch.int32, device=device) * 7919
+
+    blocks = candidate_block_ids(scores, lens, (lens + 7) // 8, topk_blocks)
+    our = torch.empty((len(lengths), k), dtype=torch.int32, device=device)
+    if topk_blocks <= k:
+        with pytest.raises(ValueError, match="candidate block count must exceed"):
+            topk_transform_candidates(
+                scores, lens, blocks, out_offsets=offsets, out_indices=our
+            )
+        return
+    topk_transform_candidates(
+        scores, lens, blocks, out_offsets=offsets, out_indices=our
+    )
+    dense = torch.empty_like(our)
+    topk_transform_ragged_v2(scores, lens, out_offsets=offsets, out_indices=dense)
+
+    bias = offsets.cpu().tolist()
+    for row, length in enumerate(lengths):
+        window = scores[row, :length]
+        picks = {}
+        for label, out in (("candidate", our), ("dense", dense)):
+            local = [v - bias[row] for v in out[row].cpu().tolist() if v != -1]
+            if length > k:
+                assert len(local) == k, f"{name} row {row} {label}: {len(local)}"
+            assert len(set(local)) == len(local), (
+                f"{name} row {row} {label}: duplicates"
+            )
+            assert all(0 <= i < length for i in local), (
+                f"{name} row {row} {label}: out of window"
+            )
+            picks[label] = (
+                window[torch.tensor(local, dtype=torch.long, device=device)]
+                .sort()
+                .values
+            )
+        # Untied fp32 scores: the two levels must pick the exact same columns.
+        assert torch.equal(picks["candidate"], picks["dense"]), (
+            f"{name} row {row} k={k} topk_blocks={topk_blocks}"
+        )
+
+
+@pytest.mark.parametrize("topk_blocks", [64, 512, 2048])
+@pytest.mark.parametrize("name,lengths", CANDIDATE_CONFIGS)
+@torch.inference_mode()
+def test_topk_v2_candidate_block_ids(
+    name: str, lengths: list[int], topk_blocks: int
+) -> None:
+    """Level one keeps the blocks with the largest 8-column maximum plus the newest
+    one, and -1 pads past ``min(topk_blocks, ceil(len / 8))``."""
+    torch.manual_seed(len(lengths) * 7919 + topk_blocks)
+    device = "cuda"
+    scores = _candidate_scores(lengths)
+    lens = torch.tensor(lengths, dtype=torch.int32, device=device)
+    nblocks = (lens + 7) // 8
+    blocks = candidate_block_ids(scores, lens, nblocks, topk_blocks)
+
+    for row, length in enumerate(lengths):
+        nb = int(nblocks[row])
+        kept = min(topk_blocks, nb)
+        ids = [v for v in blocks[row].cpu().tolist() if v != -1]
+        assert len(ids) == kept, f"{name} row {row}: {len(ids)} != {kept}"
+        assert len(set(ids)) == kept, f"{name} row {row}: duplicate block ids"
+        assert all(0 <= i < nb for i in ids), f"{name} row {row}: block id out of range"
+        assert nb - 1 in ids, f"{name} row {row}: the newest block must be kept"
+        # amax8_varlen's keys: the 8-column maximum, the newest one +inf
+        maxima = scores[row, : nb * 8].reshape(nb, 8).max(dim=1).values.clone()
+        maxima[nb - 1] = float("inf")
+        want = maxima.topk(kept).values.sort().values
+        got = maxima[torch.tensor(ids, dtype=torch.long, device=device)].sort().values
+        assert torch.equal(got, want), f"{name} row {row} topk_blocks={topk_blocks}"
+
+    # `out=` reuses the caller's persistent buffer (the prefill graph path)
+    buf = torch.empty(len(lengths), topk_blocks, dtype=torch.int32, device=device)
+    again = candidate_block_ids(scores, lens, nblocks, topk_blocks, out=buf)
+    assert again is buf
+    assert torch.equal(again.sort(dim=1).values, blocks.sort(dim=1).values)
+
+
 if __name__ == "__main__":
     if "--mode-check" in sys.argv:
         _mode_check()
         sys.exit(0)
     sys.exit(pytest.main([__file__, "-v"]))
+
+
+def test_candidate_window_equal_to_topk_is_rejected():
+    scores = torch.zeros(1, 16)
+    lens = torch.tensor([16], dtype=torch.int32)
+    blocks = torch.zeros(1, 2, dtype=torch.int32)
+    out = torch.empty(1, 2, dtype=torch.int32)
+    with pytest.raises(ValueError, match="candidate block count must exceed"):
+        topk_transform_candidates(
+            scores, lens, blocks, out_offsets=torch.zeros_like(lens), out_indices=out
+        )

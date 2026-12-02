@@ -16,7 +16,7 @@ from __future__ import annotations
 
 import logging
 import math
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from enum import IntEnum, auto
 from typing import (
     TYPE_CHECKING,
@@ -49,6 +49,7 @@ from sglang.srt.eplb.expert_location_dispatch import (
     topk_ids_logical_to_physical,
     topk_ids_logical_to_physical_and_record,
 )
+from sglang.srt.eplb.expert_location_updater import get_global_expert_location_updater
 from sglang.srt.layers.dp_attention import is_allocation_symmetric
 from sglang.srt.layers.moe import (
     get_moe_a2a_backend,
@@ -58,6 +59,7 @@ from sglang.srt.layers.moe.utils import (
     MoeRunnerBackendLike,
     RoutingMethodType,
     has_per_rank_fused_shared_slots,
+    is_deepep_class_backend,
 )
 from sglang.srt.model_executor.forward_context import (
     get_forward_context,
@@ -263,6 +265,9 @@ class TopKConfig:
     renormalize: bool = True
     shared_experts: SharedExpertsConfig = SharedExpertsConfig()
     custom_routing_function: Optional[Callable] = None
+    # Opt-in callbacks accept the device count and mask device padded IDs.
+    # Postprocessing retains ownership when remapping/capture can alter IDs.
+    custom_routing_handles_padding: bool = False
     correction_bias: Optional[torch.Tensor] = None
     torch_native: bool = False
     routed_scaling_factor: Optional[float] = None
@@ -697,6 +702,7 @@ class TopK(BaseFusedOp):
         num_expert_group: Optional[int] = None,
         renormalize: bool = True,
         custom_routing_function: Optional[Callable] = None,
+        custom_routing_handles_padding: bool = False,
         scoring_func: str = "softmax",
         correction_bias: Optional[torch.Tensor] = None,
         quant_config: Optional[QuantizationConfig] = None,
@@ -708,6 +714,7 @@ class TopK(BaseFusedOp):
         allow_routed_experts_capture: bool = True,
         sqrtsoftplus_log1p: bool = False,
         fused_gate_packed_ids: bool = False,
+        replicated_inputs: bool = False,
     ):
         # NOTE: scoring_func is not used for now, but we keep it for future use
         # see https://github.com/sgl-project/sglang/pull/4505 for more details
@@ -721,6 +728,7 @@ class TopK(BaseFusedOp):
             get_flags().moe.in_speculative_scope if is_draft is None else is_draft
         )
         self._runner_backend_bound = False
+        self.replicated_inputs = replicated_inputs
 
         shared_experts = get_model().shared_experts
         self.enable_waterfill = shared_experts.use_waterfill
@@ -739,6 +747,7 @@ class TopK(BaseFusedOp):
             num_expert_group=num_expert_group,
             shared_experts=shared_experts,
             custom_routing_function=custom_routing_function,
+            custom_routing_handles_padding=custom_routing_handles_padding,
             correction_bias=correction_bias,
             routed_scaling_factor=routed_scaling_factor,
             apply_routed_scaling_factor_on_output=apply_routed_scaling_factor_on_output,
@@ -755,17 +764,25 @@ class TopK(BaseFusedOp):
         )
 
     def routing_inputs(self):
-        return resolve_routing_inputs(layer_id=self.layer_id, is_draft=self.is_draft)
+        return self._resolve_routing_inputs(None, None)
 
     def _resolve_routing_inputs(
         self, num_token_non_padded, expert_location_dispatch_info
     ):
-        return resolve_routing_inputs(
+        num_token_non_padded, info = resolve_routing_inputs(
             layer_id=self.layer_id,
             is_draft=self.is_draft,
             num_token_non_padded=num_token_non_padded,
             expert_location_dispatch_info=expert_location_dispatch_info,
         )
+        if self.replicated_inputs and info is not None:
+            # The local partial-output path requires the same replica selection across ranks.
+            if info.ep_dispatch_algorithm == "fake":
+                raise ValueError(
+                    "Replicated MoE inputs do not support rank-random fake logits"
+                )
+            info = replace(info, rank_invariant=True)
+        return num_token_non_padded, info
 
     def bind_runner_backend(
         self,
@@ -869,6 +886,11 @@ class TopK(BaseFusedOp):
         """router_logits_partials (ROCm decode router): fp32 split-K partials whose
         fixed-order sum is the logits; router_logits is then a buffer the fused gate
         fills, and any other reader first reduces the partials into it."""
+        updater = get_global_expert_location_updater()
+        if updater is not None:
+            updater.set_current_layer_id(self.layer_id, is_nextn=self.is_draft)
+            updater.wait_gpu_stage()
+
         explicit_dispatch_info = expert_location_dispatch_info is not None
         num_token_non_padded, expert_location_dispatch_info = (
             self._resolve_routing_inputs(
@@ -1958,11 +1980,34 @@ def _zero_topk_weights_padded_region(
     topk_weights[_padded_row_mask(topk_weights, num_token_non_padded), :] = 0.0
 
 
+def _mask_topk_ids_padded_region_to_int64(
+    topk_ids: torch.Tensor,
+    num_token_non_padded: Optional[torch.Tensor] = None,
+) -> torch.Tensor:
+    """Mask padded rows then return int64 topk_ids.
+    On PPU with int32 input, fuses mask+cast in one kernel.
+    """
+    if (
+        num_token_non_padded is not None
+        and _is_sail
+        and topk_ids.dtype == torch.int32
+        and topk_ids.is_contiguous()
+        and topk_ids.shape[1] <= 32
+    ):
+        from sglang.kernels.ops.moe.dsv4 import mask_topk_ids_to_int64
+
+        return mask_topk_ids_to_int64(topk_ids, num_token_non_padded)
+    _mask_topk_ids_padded_region(topk_ids, num_token_non_padded)
+    return topk_ids.to(torch.int64)
+
+
 @torch.compile(dynamic=True, backend=get_compiler_backend())
 def _biased_grouped_topk_postprocess(
-    topk_ids, expert_location_dispatch_info, num_token_non_padded
+    topk_ids, expert_location_dispatch_info, num_token_non_padded, cast_to_int64=False
 ):
     topk_ids = topk_ids_logical_to_physical(topk_ids, expert_location_dispatch_info)
+    if cast_to_int64:
+        return _mask_topk_ids_padded_region_to_int64(topk_ids, num_token_non_padded)
     _mask_topk_ids_padded_region(topk_ids, num_token_non_padded)
     return topk_ids
 
@@ -2641,7 +2686,13 @@ def _post_process_topk_ids(
             topk_ids = torch.cat([routed_cols, shared_cols], dim=-1)
             # ExpertDistributionRecorder tracks only EPLB physical routed experts.
             recorder_topk_ids = routed_cols
+            if _is_sail and topk_ids.dtype == torch.int32 and is_deepep_class_backend():
+                # Retain the target's separate shared-slot mask/record contract.
+                topk_ids = topk_ids.to(torch.int64)
         else:
+            cast_to_int64 = (
+                _is_sail and topk_ids.dtype == torch.int32 and is_deepep_class_backend()
+            )
             fused_topk_ids = None
             recorder = get_global_expert_distribution_recorder()
             load_buffer = recorder.get_current_pass_count_buffer()
@@ -2654,7 +2705,12 @@ def _post_process_topk_ids(
                 )
             if fused_topk_ids is not None:
                 topk_ids = fused_topk_ids
-                _mask_topk_ids_padded_region(topk_ids, num_token_non_padded)
+                if cast_to_int64:
+                    topk_ids = _mask_topk_ids_padded_region_to_int64(
+                        topk_ids, num_token_non_padded
+                    )
+                else:
+                    _mask_topk_ids_padded_region(topk_ids, num_token_non_padded)
                 recorder_was_fused = True
             else:
                 # A remap table indexed by -1 aliases its last entry, so only the
@@ -2667,6 +2723,7 @@ def _post_process_topk_ids(
                         if padded_rows_masked and expert_location_dispatch_info is None
                         else num_token_non_padded
                     ),
+                    cast_to_int64=cast_to_int64,
                 )
     elif _is_hip:
         # On AMD HIP the aiter MoE kernels do not handle topk_ids=-1 safely
@@ -2860,6 +2917,23 @@ def select_experts(
     renormalize = topk_config.renormalize
     num_shared_topk_slots = topk_config.num_shared_topk_slots
     custom_routing_function = topk_config.custom_routing_function
+    # Only fold the final device ID mask into a custom router when no later
+    # routing transform can replace IDs. Capture observes unmasked logical IDs
+    # on the legacy path, so retain that ordering when capture is active.
+    custom_padding_fused = (
+        _is_cuda
+        and custom_routing_function is not None
+        and dynamic_expert_bias is None
+        and not use_grouped_topk
+        and topk_config.custom_routing_handles_padding
+        and num_token_non_padded is not None
+        and expert_location_dispatch_info is None
+        and not is_expert_remapping_enabled()
+        and num_shared_topk_slots == 0
+        and get_global_experts_capturer() is None
+        and not envs.SGLANG_SIMULATE_UNIFORM_EXPERTS.get()
+        and not envs.SGLANG_SIMULATE_ROUND_ROBIN_EXPERTS.get()
+    )
     correction_bias = (
         topk_config.correction_bias
         if dynamic_expert_bias is None
@@ -3127,16 +3201,19 @@ def select_experts(
                 **_fused_topk_kwargs,
             )
     else:
-        # custom_routing_function itself is padding-unaware; its output on
-        # padded rows is garbage. That is fine because _post_process_topk_ids
-        # below masks rows >= num_token_non_padded (-1 on CUDA, 0 + zeroed
-        # weights on HIP) after the logical->physical remap.
+        # Pass the padding count only when the callback can apply the final ID mask.
         fold_scale_after_routing = True
+        padding_kwargs = (
+            {"num_token_non_padded": num_token_non_padded}
+            if custom_padding_fused
+            else {}
+        )
         topk_weights, topk_ids = custom_routing_function(
             hidden_states=hidden_states,
             gating_output=router_logits,
             topk=top_k_for_gate,
             renormalize=renormalize,
+            **padding_kwargs,
         )
 
     if (
@@ -3165,7 +3242,7 @@ def select_experts(
         topk_weights=topk_weights,
         topk_config=topk_config,
         router_logits=router_logits,
-        num_token_non_padded=num_token_non_padded,
+        num_token_non_padded=None if custom_padding_fused else num_token_non_padded,
         layer_id=layer_id,
         expert_location_dispatch_info=expert_location_dispatch_info,
         padded_rows_masked=padded_rows_masked,

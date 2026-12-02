@@ -5,7 +5,7 @@ import os
 from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass
 from functools import partial
-from typing import Any, Iterable, Optional, Set, Tuple, Union
+from typing import Any, Callable, Iterable, Optional, Set, Tuple, Union
 
 import msgspec
 import sympy
@@ -32,7 +32,7 @@ from sglang.srt.layers.aux_hidden_states import AuxHiddenStateList
 from sglang.srt.layers.cp.utils import (
     cp_gather_after_forward,
     cp_shard_hidden_states,
-    cp_split_before_forward,
+    cp_shard_position_ids,
     is_cp_active,
 )
 from sglang.srt.layers.dp_attention import (
@@ -146,6 +146,13 @@ def _breakable_qsa_indexer(layer, hidden_states, positions, output):
     allocates a new bridge when ``output`` is None."""
     # Read the live batch on every replay of this eager break.
     forward_batch = get_tc_piecewise_forward_context().forward_batch
+    if getattr(forward_batch, "global_num_token_non_padded_cpu", None) == 0:
+        # An idle DP rank runs a dummy EXTEND graph for collective participation.
+        # Its attention backend skips metadata init and can retain the preceding
+        # real batch's mapping. No index keys or MTP selections may be updated.
+        assert output is not None, "qsa top-k bridge not allocated before replay"
+        output.zero_()
+        return
     topk = layer._compute_qsa_topk_indices_eager(
         hidden_states=hidden_states,
         positions=positions,
@@ -2321,13 +2328,26 @@ class Qwen4ExpModel(Qwen3_5ForCausalLM):
         forward_batch: ForwardBatch,
         inputs_embeds: Optional[torch.Tensor] = None,
         pp_proxy_tensors: Optional[PPProxyTensors] = None,
+        mtp_input_fusion: Optional[
+            Callable[[torch.Tensor, torch.Tensor], torch.Tensor]
+        ] = None,
     ) -> Union[torch.Tensor, Tuple[torch.Tensor, torch.Tensor], PPProxyTensors]:
+        shards_rows = _shards_rows_over_cp(forward_batch)
         if self.pp_group.is_first_rank:
             if inputs_embeds is not None:
                 hidden_states = inputs_embeds
             else:
                 hidden_states = self.embed_tokens(input_ids)
             residual_batch.start(forward_batch)
+            if shards_rows:
+                hidden_states = cp_shard_hidden_states(hidden_states, forward_batch)
+            if mtp_input_fusion is not None:
+                target_hidden_states = forward_batch.spec_info.hidden_states
+                if shards_rows:
+                    target_hidden_states = cp_shard_hidden_states(
+                        target_hidden_states, forward_batch
+                    )
+                hidden_states = mtp_input_fusion(hidden_states, target_hidden_states)
         else:
             assert pp_proxy_tensors is not None
             # Only the first stage embeds multimodal inputs; the last stage needs
@@ -2339,11 +2359,8 @@ class Qwen4ExpModel(Qwen3_5ForCausalLM):
                 pp_proxy_tensors, forward_batch
             )
 
-        shards_rows = _shards_rows_over_cp(forward_batch)
         if shards_rows:
-            hidden_states, positions = cp_split_before_forward(
-                hidden_states, positions, forward_batch
-            )
+            positions = cp_shard_position_ids(positions, forward_batch)
 
         breakable_ple = (
             self.has_ple
