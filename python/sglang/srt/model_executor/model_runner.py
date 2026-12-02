@@ -1741,10 +1741,14 @@ class ModelRunner:
     def model_context(self):
         """Select the per-model values of this runner's current model.
 
-        The one place a runner binds them: every path that builds, captures or
-        executes this runner's model enters it. It restores the previous values
-        on exit, including on exceptions, and reads ``self.model`` when entered,
-        so a replaced model brings its own values.
+        The one place a runner binds them. These phases enter it: every forward
+        (including the model's ``prepare_for_forward`` hook), the preparation
+        ``initialize`` runs once the model is loaded, attention-backend
+        construction and CUDA graph setup, capture and replay. The rest of
+        ``load_model`` (the platform post-load hook, kernel precompilation,
+        monokernel install, KV-scale loading) does not. It restores the
+        previous values on exit, including on exceptions, and reads
+        ``self.model`` when entered, so a replaced model brings its own values.
         """
         return get_model().override(shared_experts=self.model.shared_experts_config)
 
@@ -2211,20 +2215,13 @@ class ModelRunner:
         forward_batch.mamba_cow_src_indices = None
         forward_batch.mamba_cow_dst_indices = None
 
+    @_in_model_scope
     def _forward_raw(
         self,
         forward_batch: ForwardBatch,
         pp_proxy_tensors: Optional[PPProxyTensors],
     ) -> ModelRunnerOutput:
         # The model's own hooks (prepare_for_forward) run inside the scope too.
-        with self.model_context():
-            return self._forward_in_model_scope(forward_batch, pp_proxy_tensors)
-
-    def _forward_in_model_scope(
-        self,
-        forward_batch: ForwardBatch,
-        pp_proxy_tensors: Optional[PPProxyTensors],
-    ) -> ModelRunnerOutput:
         prepare = getattr(self.model, "prepare_for_forward", None)
         if prepare is not None:
             prepare(forward_batch)
