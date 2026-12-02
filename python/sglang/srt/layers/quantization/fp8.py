@@ -3783,7 +3783,11 @@ class Fp8MoEMethod(FusedMoEMethodBase):
 
         fp8_activations = getattr(layer, "fp8_activations", None)
         if fp8_activations is None:
-            fp8_activations = _is_shuffle_moe_mxfp4 and gate_up_interleaved is True
+            fp8_activations = (
+                _is_shuffle_moe_mxfp4
+                and gate_up_interleaved is True
+                and swiglu_limit == 0.0
+            )
 
         return AiterMoeQuantInfo(
             w13_weight=w13_weight,

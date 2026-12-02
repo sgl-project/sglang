@@ -167,8 +167,12 @@ class TestFp8MoEAiterQuantInfo(CustomTestCase):
                     patch.object(
                         fp8_module, "_require_fp4_dtype", return_value=torch.uint8
                     ),
-                    patch.object(fp8_module, "shuffle_scale", shuffle_scale),
-                    patch.object(fp8_module, "shuffle_weight", shuffle_weight),
+                    patch.object(
+                        fp8_module, "shuffle_scale", shuffle_scale, create=True
+                    ),
+                    patch.object(
+                        fp8_module, "shuffle_weight", shuffle_weight, create=True
+                    ),
                     patch.object(
                         fp8_module,
                         "get_moe_a2a_backend",
@@ -240,7 +244,7 @@ class TestFp8MoEAiterQuantInfo(CustomTestCase):
         self.assertEqual(quant_info.swiglu_limit, 0.0)
         self.assertIsNone(quant_info.fused_moe_kwargs)
 
-    def test_native_fp4_forwards_interleaved_layout_without_clamp(self):
+    def test_native_fp4_infers_fp8_activations_only_without_clamp(self):
         method = Fp8MoEMethod(
             Fp8Config(
                 is_checkpoint_fp8_serialized=True,
@@ -271,10 +275,19 @@ class TestFp8MoEAiterQuantInfo(CustomTestCase):
             patch.object(fp8_module, "_is_shuffle_moe_mxfp4", True),
             patch.object(fp8_module, "_require_fp4_dtype", return_value=torch.uint8),
         ):
+            method.moe_runner_config = MoeRunnerConfig(swiglu_limit=10.0)
+            clamped_quant_info = method.maybe_get_hip_aiter_quant_info(layer)
+            method.moe_runner_config = MoeRunnerConfig(swiglu_limit=0.0)
             quant_info = method.maybe_get_hip_aiter_quant_info(layer)
             layer.fp8_activations = False
             explicit_false_quant_info = method.maybe_get_hip_aiter_quant_info(layer)
 
+        self.assertIsNotNone(clamped_quant_info)
+        self.assertEqual(clamped_quant_info.swiglu_limit, 10.0)
+        self.assertFalse(clamped_quant_info.fp8_activations)
+        self.assertEqual(
+            clamped_quant_info.fused_moe_kwargs, {"gate_mode": "interleave"}
+        )
         self.assertIsNotNone(quant_info)
         self.assertEqual(quant_info.quant_type, AiterQuantType.PER_1X32)
         self.assertEqual(quant_info.swiglu_limit, 0.0)
