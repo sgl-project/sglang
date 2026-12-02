@@ -2516,15 +2516,16 @@ def _execute_server_warmup(server_args: ServerArgs):
         # TODO Workaround the bug that embedding errors for list of size 1
         if get_parallel().num_dp_ranks == 1:
             json_data["input_ids"] = json_data["input_ids"][0]
-    elif vlm_warmup is not None and get_disagg().disaggregation_mode == "null":
-        json_data = vlm_warmup
     elif (
         model_info["is_generation"]
         and get_disagg().disaggregation_mode == "null"
         and (prefill_len := warmup_prefill_len()) is not None
     ):
-        # Measured HSA reserve: a chunk-sized prefill, so the cap covers the largest extend forward
+        # Measured HSA reserve: a chunk-sized prefill (before the VLM warmup, which is shorter), so the cap covers
+        # the largest extend forward
         json_data["input_ids"] = [10] * prefill_len
+    elif vlm_warmup is not None and get_disagg().disaggregation_mode == "null":
+        json_data = vlm_warmup
     else:
         json_data["text"] = [
             "The capital city of France is"
