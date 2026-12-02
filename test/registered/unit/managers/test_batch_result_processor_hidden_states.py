@@ -21,6 +21,7 @@ from sglang.srt.managers.scheduler_components.request_list import (
     ListKind,
 )
 from sglang.srt.managers.utils import GenerationBatchResult
+from sglang.srt.mem_cache.base_prefix_cache import CacheRequestOutcome
 from sglang.srt.model_executor.forward_mode import CaptureHiddenMode, ForwardMode
 from sglang.srt.runtime_context import get_context
 from sglang.srt.sampling.sampling_params import SamplingParams
@@ -529,7 +530,7 @@ class TestNonSpecDecodeGrammar(CustomTestCase):
     """Non-spec decode advances the grammar in resolve_output_ids, before the
     row's append and finish check."""
 
-    def _decode_one_token(self, grammar) -> Req:
+    def _decode_one_token(self, grammar):
         sp = SamplingParams(max_new_tokens=16, temperature=0)
         sp.normalize(None)
         req = Req(
@@ -560,12 +561,14 @@ class TestNonSpecDecodeGrammar(CustomTestCase):
                 SchedulerBatchResultProcessor, "_handle_finish_state_updated_req"
             ),
         ):
-            _make_processor(self).process_batch_result_decode(batch, result)
-        return req
+            processor = _make_processor(self)
+            processor.tree_cache.finish = Mock()
+            processor.process_batch_result_decode(batch, result)
+        return req, processor
 
     def test_grammar_terminating_token_finishes_its_own_step(self):
         # Token 8 is in no stop set: only the grammar ends the request.
-        req = self._decode_one_token(_TerminateOnFirstToken(reject=False))
+        req, _ = self._decode_one_token(_TerminateOnFirstToken(reject=False))
 
         self.assertEqual(req.output_ids, [5, 8])
         self.assertEqual(req.grammar.accepted, [8])
@@ -573,12 +576,17 @@ class TestNonSpecDecodeGrammar(CustomTestCase):
         self.assertEqual(req.finished_reason.matched, 8)
         self.assertTrue(req.grammar.finished)
 
-    def test_rejected_token_aborts_its_own_step_unappended(self):
-        req = self._decode_one_token(_TerminateOnFirstToken(reject=True))
+    def test_rejected_token_aborts_its_own_step_released_without_checkpoint(self):
+        req, processor = self._decode_one_token(_TerminateOnFirstToken(reject=True))
 
         self.assertEqual(req.output_ids, [5])
         self.assertIsInstance(req.finished_reason, FINISH_ABORT)
         self.assertTrue(req.grammar.finished)
+        # Under overlap its KV is one slot longer than its tokens: the abort
+        # release skips the checkpoint, so the cache releases the KV.
+        processor.tree_cache.finish.assert_called_once_with(
+            req.cache_request_handle, CacheRequestOutcome.ABORT
+        )
 
 
 class TestDecodeHiddenStateRetention(CustomTestCase):

@@ -1070,8 +1070,8 @@ class SchedulerBatchResultProcessor:
     ) -> List[List[int]]:
         """Per row of ``batch``, the output ids processing ``result`` adds to
         req.output_ids, resolved once and memoized on ``result``: a decode row's
-        accepted run (its one sampled token without speculation), an extend
-        row's sampled token, nothing for the chunked request.
+        accepted run (its one sampled token without speculation, or nothing
+        when its grammar rejected it), an extend row's sampled token, nothing for the chunked request.
 
         Resolving them advances the grammar FSM of each row still in the batch
         (not a beam row), before its finish check, and cuts a decode run at the
@@ -1227,7 +1227,14 @@ class SchedulerBatchResultProcessor:
                 self._maybe_update_reasoning_tokens(req, next_token_id)
             req.update_finish_state(new_accept_len)
 
-            if sampling_mask_finish_reason is not None:
+            # A non-spec row has no output ids only when its grammar rejected
+            # the token (resolve_output_ids aborted it). Its KV is one slot
+            # longer than its tokens under overlap, so like the sampling-mask
+            # abort it is released without a checkpoint.
+            grammar_rejected = not is_spec and not next_token_id
+            if sampling_mask_finish_reason is not None or grammar_rejected:
+                if grammar_rejected:
+                    req.grammar.finished = req.finished()
                 self._handle_sampling_mask_abort(req)
                 continue
 
