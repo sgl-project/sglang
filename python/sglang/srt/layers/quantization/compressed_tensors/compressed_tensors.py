@@ -30,11 +30,7 @@ from compressed_tensors.quantization import (
 )
 from pydantic import BaseModel
 
-from sglang.srt.layers.moe import (
-    MoeRunnerConfig,
-    get_moe_a2a_backend,
-    get_moe_runner_backend,
-)
+from sglang.srt.layers.moe import MoeRunnerConfig, get_moe_runner_backend
 from sglang.srt.layers.quantization.base_config import (
     FusedMoEMethodBase,
     LinearMethodBase,
@@ -47,7 +43,6 @@ from sglang.srt.layers.quantization.compressed_tensors.schemes import (
     CompressedTensorsMoEScheme,
     CompressedTensorsMxInt4MoE,
     CompressedTensorsW4A4Fp4,
-    CompressedTensorsW4A4Mxfp4MegaMoE,
     CompressedTensorsW4A4Nvfp4MoE,
     CompressedTensorsW4A16Fp4,
     CompressedTensorsW4A16Mxfp4,
@@ -86,7 +81,7 @@ from sglang.srt.layers.quantization.unquant import (
     UnquantizedLinearMethod,
 )
 from sglang.srt.platforms.device_mixin import DeviceCapability
-from sglang.srt.runtime_context import get_exec, get_platform
+from sglang.srt.runtime_context import get_platform
 from sglang.srt.utils import is_cpu, is_cuda, is_hip, is_npu, is_xpu
 
 _is_cpu = is_cpu()
@@ -279,7 +274,8 @@ class CompressedTensorsConfig(QuantizationConfig):
             config = self.config or {}
             expert_layout = config.get("expert_layout")
             is_split_mxfp4 = (
-                scheme_dict is not None
+                _is_xpu
+                and scheme_dict is not None
                 and (scheme_dict.get("format") or self.quant_format)
                 == CompressionFormat.mxfp4_pack_quantized.value
                 and (
@@ -662,11 +658,12 @@ class CompressedTensorsConfig(QuantizationConfig):
         is_per_tensor_activation = input_quant.strategy == QuantizationStrategy.TENSOR
         return is_symmetric_activation and is_per_tensor_activation
 
-    def _is_dynamic_mxfp4(self, input_quant: QuantizationArgs | None) -> bool:
-        return self._is_mxfp4_linear(input_quant) and input_quant.dynamic is True
-
     def _is_xpu_mxfp4_w4a4(self, input_quant: QuantizationArgs | None) -> bool:
-        if not (_is_xpu and self._is_dynamic_mxfp4(input_quant)):
+        if not (
+            _is_xpu
+            and self._is_mxfp4_linear(input_quant)
+            and input_quant.dynamic is True
+        ):
             return False
         from sgl_kernel import is_xe3_arch
 
@@ -874,8 +871,8 @@ class CompressedTensorsConfig(QuantizationConfig):
                 )
             if input_quant is not None:
                 logger.warning_once(
-                    "Native MXFP4 W4A4 linear is unavailable on this device; serving "
-                    "this checkpoint weight-only via FP4 Marlin instead. Activation "
+                    "MXFP4 w4a4 has no native kernel; serving this checkpoint "
+                    "weight-only via FP4 Marlin instead. Activation "
                     "quantization is ignored."
                 )
             return CompressedTensorsW4A16Mxfp4(
@@ -1073,31 +1070,23 @@ class CompressedTensorsConfig(QuantizationConfig):
             if _is_npu:
                 logger.info_once("Using NPUCompressedTensorsW4A8mxfp4MoE")
                 return NPUCompressedTensorsW4A8mxfp4MoE()
-            has_input_global_scale = input_quant is not None and not input_quant.dynamic
-            if get_moe_a2a_backend().is_megamoe():
-                if not (
-                    get_platform().is_sm100 and get_exec().moe.enable_w4a4_mxfp4_megamoe
-                ):
-                    raise ValueError(
-                        "Split-expert MXFP4 MegaMoE requires SM100 and "
-                        "--enable-w4a4-mxfp4-megamoe. For W4A16 use "
-                        "--moe-a2a-backend none."
-                    )
-                if input_quant is not None and not self._is_dynamic_mxfp4(input_quant):
-                    raise ValueError(
-                        "Split-expert MXFP4 MegaMoE requires either weight-only "
-                        "metadata or dynamic group-32 MXFP4 activations."
-                    )
-                return CompressedTensorsW4A4Mxfp4MegaMoE()
+            has_input_global_scale = input_quant is not None and (
+                not _is_xpu or not input_quant.dynamic
+            )
             if self._is_xpu_mxfp4_w4a4(input_quant):
                 if runner_config is None or runner_config.swiglu_limit is None:
                     return XPUCompressedTensorsW4A4Mxfp4MoE()
                 logger.info_once(
                     "Using Intel XPU MXFP4 W4A16 MoE to preserve SwiGLU clamping"
                 )
-            elif input_quant is not None:
+            elif _is_xpu and input_quant is not None:
                 logger.warning_once(
                     "Serving MXFP4 MoE weight-only; activation quantization is ignored."
+                )
+            elif input_quant is not None:
+                logger.warning_once(
+                    "MXFP4 w4a4 MoE is served weight-only via FP4 Marlin. "
+                    "Activation quantization is ignored."
                 )
             return CompressedTensorsW4A16Mxfp4MoE(
                 has_input_global_scale=has_input_global_scale

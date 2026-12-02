@@ -17,12 +17,11 @@ from sglang.srt.layers.quantization.fp8_utils import (
     resolve_mxfp8_dense_gemm_backend,
 )
 from sglang.srt.layers.utils.common import copy_or_rebind_param
-from sglang.srt.utils import is_cuda, is_xpu
+from sglang.srt.utils import is_xpu
 
 __all__ = ["CompressedTensorsW8A8MXFp8"]
 
 _is_xpu = is_xpu()
-_is_cuda = is_cuda()
 logger = logging.getLogger(__name__)
 MXFP8_GROUP_SIZE = 32
 
@@ -68,13 +67,14 @@ def _xpu_mxfp8_supported(device_index: int) -> bool:
 class CompressedTensorsW8A8MXFp8(CompressedTensorsLinearScheme):
     def __init__(self, weight_quant: QuantizationArgs, input_quant: QuantizationArgs):
         self.group_size = MXFP8_GROUP_SIZE
-        if not (_is_cuda or _is_xpu):
+        backend = resolve_mxfp8_dense_gemm_backend()
+        if not _is_xpu and not (backend.is_xpu_scaled_mm() or backend.is_unsupported()):
             raise NotImplementedError(
-                "compressed-tensors MXFP8 dense linear requires CUDA or XPU."
+                "compressed-tensors MXFP8 W8A8 is only implemented on XPU, got MXFP8 "
+                f"backend {backend.value}."
             )
-        self.use_native = (
-            _is_xpu
-            and resolve_mxfp8_dense_gemm_backend().is_xpu_scaled_mm()
+        self.use_native = not _is_xpu or (
+            backend.is_xpu_scaled_mm()
             and _xpu_mxfp8_supported(torch.xpu.current_device())
         )
         if self.use_native:
@@ -89,7 +89,7 @@ class CompressedTensorsW8A8MXFp8(CompressedTensorsLinearScheme):
         # TODO: torch.xpu.get_device_capability
         if _is_xpu:
             return 20
-        return 80
+        return 100
 
     def create_weights(
         self,

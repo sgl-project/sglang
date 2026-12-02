@@ -15,7 +15,6 @@ from .compressed_tensors_w4a16_mxfp4 import (
     XPUCompressedTensorsW4A4Mxfp4,
 )
 from .compressed_tensors_w4a16_mxfp4_moe import (
-    CompressedTensorsW4A4Mxfp4MegaMoE,
     CompressedTensorsW4A16Mxfp4MoE,
     XPUCompressedTensorsW4A4Mxfp4MoE,
 )
@@ -62,7 +61,6 @@ __all__ = [
     "CompressedTensorsW4A16Fp4",
     "CompressedTensorsW4A16Mxfp4",
     "CompressedTensorsW4A16Mxfp4MoE",
-    "CompressedTensorsW4A4Mxfp4MegaMoE",
     "XPUCompressedTensorsW4A4Mxfp4",
     "XPUCompressedTensorsW4A4Mxfp4MoE",
     "CompressedTensorsW4A16Nvfp4MoE",

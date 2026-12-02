@@ -20,7 +20,6 @@ logger = logging.getLogger(__name__)
 
 __all__ = [
     "CompressedTensorsW4A16Mxfp4MoE",
-    "CompressedTensorsW4A4Mxfp4MegaMoE",
     "XPUCompressedTensorsW4A4Mxfp4MoE",
 ]
 
@@ -174,11 +173,7 @@ class CompressedTensorsW4A16Mxfp4MoE(CompressedTensorsMoEScheme):
         if _is_xpu:
             logger.info_once("Using Intel XPU grouped GEMM for weight-only MXFP4 MoE")
         else:
-            logger.info_once("Using FP4 Marlin for weight-only MXFP4 MoE")
             self.runner = MoeRunner(MoeRunnerBackend.MARLIN, moe_runner_config)
-
-    def get_moe_runner_backend(self, layer):
-        return None if _is_xpu else MoeRunnerBackend.MARLIN
 
     def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
         self._drop_input_global_scales(layer)
@@ -264,80 +259,11 @@ class CompressedTensorsW4A16Mxfp4MoE(CompressedTensorsMoEScheme):
                 )
             )
 
-        return self.runner.run(dispatch_output, self.get_marlin_quant_info(layer))
-
-    def get_marlin_quant_info(self, layer):
         from sglang.srt.layers.quantization.mxfp4_marlin_moe import (
             build_marlin_moe_quant_info,
         )
 
-        return build_marlin_moe_quant_info(layer)
-
-
-class CompressedTensorsW4A4Mxfp4MegaMoE(CompressedTensorsW4A16Mxfp4MoE):
-    """Split-expert MXFP4 with dynamic MXFP4 activations on SM100 MegaMoE."""
-
-    @classmethod
-    def get_min_capability(cls) -> int:
-        return 100
-
-    def create_moe_runner(
-        self, layer: torch.nn.Module, moe_runner_config: MoeRunnerConfig
-    ) -> None:
-        if not moe_runner_config.is_gated or moe_runner_config.activation != "silu":
-            raise ValueError("Split MXFP4 MegaMoE requires gated SiLU experts.")
-        logger.info_once("Using DeepGEMM MegaMoE (mxf4xmxf4) for split MXFP4 MoE")
-
-    def get_moe_runner_backend(self, layer: torch.nn.Module) -> None:
-        return None
-
-    def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
-        from deep_gemm import (
-            transform_sf_into_required_layout,
-            transform_weights_for_mega_moe,
-        )
-
-        from sglang.srt.layers.moe.mega_moe import check_mega_moe_shapes
-
-        mma_type = "mxf4xmxf4"
-        check_mega_moe_shapes(
-            hidden=layer.hidden_size,
-            intermediate=layer.intermediate_size_per_partition,
-            mma_type=mma_type,
-        )
-
-        def pack(weight: torch.Tensor, scale: torch.Tensor):
-            num_experts, rows, packed_columns = weight.shape
-            scales = transform_sf_into_required_layout(
-                scale.view(torch.float8_e8m0fnu).float(),
-                mn=rows,
-                k=packed_columns * 2,
-                recipe=(1, MXFP4_GROUP_SIZE),
-                num_groups=num_experts,
-                disable_ue8m0_cast=False,
-            )
-            return weight.view(torch.int8), scales
-
-        layer.mega_l1_weights, layer.mega_l2_weights = transform_weights_for_mega_moe(
-            pack(layer.w13_weight_packed.data, layer.w13_weight_scale.data),
-            pack(layer.w2_weight_packed.data, layer.w2_weight_scale.data),
-            mma_type=mma_type,
-        )
-        layer.w13_weight_packed.data, layer.w13_weight_scale.data = (
-            layer.mega_l1_weights
-        )
-        layer.w2_weight_packed.data, layer.w2_weight_scale.data = layer.mega_l2_weights
-        self._drop_input_global_scales(layer)
-        layer._mega_moe_weights_built = True
-
-    def apply_weights(
-        self,
-        layer: torch.nn.Module,
-        dispatch_output: StandardDispatchOutput,
-    ) -> CombineInput:
-        raise RuntimeError(
-            "Split MXFP4 MegaMoE must run through the model's MegaMoE forward."
-        )
+        return self.runner.run(dispatch_output, build_marlin_moe_quant_info(layer))
 
 
 class XPUCompressedTensorsW4A4Mxfp4MoE(CompressedTensorsW4A16Mxfp4MoE):

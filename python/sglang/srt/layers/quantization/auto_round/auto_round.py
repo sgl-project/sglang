@@ -17,11 +17,12 @@ from sglang.srt.layers.quantization.auto_round.routing import (
 )
 from sglang.srt.layers.quantization.base_config import QuantizationConfig
 from sglang.srt.layers.quantization.utils import get_scalar_types
-from sglang.srt.utils import cpu_has_amx_support
+from sglang.srt.utils import cpu_has_amx_support, is_xpu
 
 logger = logging.getLogger(__name__)
 ScalarType, scalar_types = get_scalar_types()
 _is_cpu_amx_available = cpu_has_amx_support()
+_is_xpu = is_xpu()
 
 _CPU_AMX_REQUIRED_MSG = (
     "SGLang's AutoRound CPU inference path currently requires the Intel AMX "
@@ -284,6 +285,10 @@ class AutoRoundConfig(QuantizationConfig):
 
     def get_quant_method(self, layer: torch.nn.Module, prefix: str):
         if self.mx_delegate is not None:
+            if not _is_xpu:
+                raise NotImplementedError(
+                    "AutoRound MXFP inference is supported only on Intel XPU."
+                )
             return self.mx_delegate.get_quant_method(layer, prefix)
         if "gptq" in self.packing_format or "gptq" in self.backend:
             return self.apply_gptq_quant_layer(layer, prefix, self.backend)

@@ -17,15 +17,13 @@ import torch
 
 from sglang.srt.layers.moe.moe_runner.base import MoeRunnerConfig
 from sglang.srt.layers.moe.token_dispatcher import StandardDispatchOutput
-from sglang.srt.layers.moe.utils import MoeA2ABackend
-from sglang.srt.layers.quantization.auto_round import AutoRoundConfig
+from sglang.srt.layers.quantization.auto_round import AutoRoundConfig, auto_round
 from sglang.srt.layers.quantization.compressed_tensors import compressed_tensors
 from sglang.srt.layers.quantization.compressed_tensors.compressed_tensors import (
     CompressedTensorsConfig,
 )
 from sglang.srt.layers.quantization.compressed_tensors.schemes import (
     CompressedTensorsW4A4Fp4,
-    CompressedTensorsW4A4Mxfp4MegaMoE,
     CompressedTensorsW4A16Fp4,
     CompressedTensorsW4A16Mxfp4,
     CompressedTensorsW4A16Mxfp4MoE,
@@ -179,34 +177,11 @@ class TestFp4SchemeSelection(CustomTestCase):
         ):
             _get_scheme("moe", _make_config("mxfp4"), (3, 5))
 
-    def test_split_mxfp4_megamoe_requires_sm100_and_explicit_w4a4(self):
-        launch_options = SimpleNamespace(enable_w4a4_mxfp4_megamoe=True)
-        with (
-            mock.patch.object(
-                compressed_tensors,
-                "get_moe_a2a_backend",
-                return_value=MoeA2ABackend.MEGAMOE,
-            ),
-            mock.patch.object(
-                compressed_tensors,
-                "get_exec",
-                return_value=SimpleNamespace(moe=launch_options),
-            ),
-            override_platform(is_sm100=True),
-        ):
-            for variant in ("mxfp4a16", "mxfp4"):
-                with self.subTest(variant=variant):
-                    result = _get_scheme("moe", _make_config(variant), SM100)
-                    self.assertIsInstance(result, CompressedTensorsW4A4Mxfp4MegaMoE)
-            static_activations = dict(MXFP4_WEIGHTS, dynamic=False)
-            with self.assertRaisesRegex(ValueError, "dynamic group-32"):
-                _get_scheme("moe", _make_config("mxfp4", static_activations), SM100)
-            with override_platform(is_sm100=False):
-                with self.assertRaisesRegex(ValueError, "requires SM100"):
-                    _get_scheme("moe", _make_config("mxfp4a16"), SM90)
-            launch_options.enable_w4a4_mxfp4_megamoe = False
-            with self.assertRaisesRegex(ValueError, "enable-w4a4-mxfp4-megamoe"):
-                _get_scheme("moe", _make_config("mxfp4a16"), SM100)
+    def test_auto_round_mx_inference_requires_xpu(self):
+        config = AutoRoundConfig.from_config(_make_config("mxfp4a16"))
+        with mock.patch.object(auto_round, "_is_xpu", False):
+            with self.assertRaisesRegex(NotImplementedError, "only on Intel XPU"):
+                config.get_quant_method(FusedMoE(), MOE_LAYER)
 
     def test_fp4_weights_with_non_nvfp4_activations_raise(self):
         """Mismatched activation quantization must not be served weight-only."""
@@ -251,10 +226,8 @@ class TestFp4SchemeSelection(CustomTestCase):
                         config["provider"] = provider
                     quant_config = config_class.from_config(config)
                     with (
-                        mock.patch(
-                            "torch.cuda.get_device_capability", return_value=SM90
-                        ),
-                        mock.patch("torch.cuda.is_available", return_value=True),
+                        mock.patch.object(compressed_tensors, "_is_xpu", True),
+                        mock.patch.object(auto_round, "_is_xpu", True),
                         mock.patch(
                             "sglang.srt.layers.quantization.mxfp4.Mxfp4MoEMethod"
                         ) as fused_method,
