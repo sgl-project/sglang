@@ -407,6 +407,7 @@ class TestXPUGraphMetadata(CustomTestCase):
         backend.max_num_pages = -(-max_context_len // page_size)
         backend.is_encoder_decoder = False
         backend.device = "cpu"
+        backend.topk = 1
 
         backend.req_to_token = torch.zeros((4, max_context_len), dtype=torch.int32)
         backend.init_cuda_graph_state(max_bs=2, max_num_tokens=2)
