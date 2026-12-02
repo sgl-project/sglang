@@ -230,6 +230,7 @@ from sglang.srt.managers.min_free_slots_delayer import (
     MinFreeSlotsDelayer,
     resolve_min_free_slots,
 )
+from sglang.srt.managers.mm_schedule import clear_mm_embedding_cache
 from sglang.srt.managers.mm_utils import duplicate_pad_mm_input_ids
 from sglang.srt.managers.multimodal_processor import get_mm_processor, import_processors
 from sglang.srt.managers.overlap_utils import (
@@ -263,7 +264,7 @@ from sglang.srt.managers.schedule_policy import (
     mamba_prefill_chunk_grid,
 )
 from sglang.srt.managers.scheduler_components.batch_result_processor import (
-    SchedulerBatchResultProcessor,
+    get_batch_result_processor_class,
 )
 from sglang.srt.managers.scheduler_components.deferred_responses import (
     DeferredResponses,
@@ -702,6 +703,8 @@ class Scheduler(
                 cache_controller.write_fence_stream = (
                     self.tp_worker.model_runner.forward_stream
                 )
+                # Overlap only: under PP a Mamba no_buffer state copy can still
+                # write a freed slot on the current stream.
                 cache_controller.forward_on_fence_stream = self.enable_overlap
         self.emit_metrics_constants()
         self.maybe_init_hccl_dp_prewarm()
@@ -1258,19 +1261,10 @@ class Scheduler(
                     else None
                 ),
             )
+        self.init_streams(model_runner)
         device_module = torch.get_device_module(model_runner.device)
-        self.schedule_stream = (
-            None
-            if use_mlx()
-            else device_module.Stream(priority=envs.SGLANG_PLB_STREAM_PRIORITY.get())
-        )
-        # Match run_batch / _pp_launch_batch so warmup allocations stay reusable.
-        forward_stream = (
-            model_runner.forward_stream
-            if self.enable_overlap or get_parallel().pp_size > 1 or use_mlx()
-            else self.schedule_stream
-        )
-        with device_module.stream(forward_stream):
+        # Warm up on the forward stream so the allocations stay reusable.
+        with device_module.stream(self.forward_stream):
             prewarm_graph_pool_borrow()
             if self.draft_worker is None:
                 model_runner.prewarm_sampling()
@@ -1327,7 +1321,7 @@ class Scheduler(
             self.max_req_input_len,
             self.random_seed,
             self.device,
-            self.forward_stream,
+            _,
             _,
             _,
             _,
@@ -1834,6 +1828,23 @@ class Scheduler(
                 scheduler=self,
             )
 
+    @property
+    def runs_ahead_of_forward(self) -> bool:
+        """An earlier forward may still run while the next batch is built
+        (overlap, PP); MLX's own overlap loop is not covered."""
+        return self.enable_overlap or get_parallel().pp_size > 1
+
+    def init_streams(self, model_runner) -> None:
+        # A scheduler that runs ahead of forwards gets its own stream so its
+        # work does not queue behind them; otherwise both share one stream.
+        self.forward_stream = model_runner.forward_stream
+        if self.runs_ahead_of_forward:
+            self.schedule_stream = torch.get_device_module(model_runner.device).Stream(
+                priority=envs.SGLANG_PLB_STREAM_PRIORITY.get()
+            )
+        else:
+            self.schedule_stream = self.forward_stream
+
     def _gpu_work_on_forward_stream(self) -> bool:
         # Muse Spark's monokernel launches need every one of their workgroups resident
         # at once (they wait on each other); a kernel on another stream that takes a CU
@@ -2201,9 +2212,7 @@ class Scheduler(
 
         if self.device == "cpu":
             self.schedule_stream.synchronize = lambda: None  # No-op for CPU
-        elif (is_cuda() or _is_hip) and (
-            self.enable_overlap or get_parallel().pp_size > 1
-        ):
+        elif (is_cuda() or _is_hip) and self.schedule_stream is not self.forward_stream:
             # CUDA/HIP streams come from a fixed round-robin pool. Redraw if this
             # stream aliases forward_stream, which would eliminate scheduler
             # overlap. Only CUDA/HIP streams expose a ``cuda_stream`` handle;
@@ -2238,7 +2247,7 @@ class Scheduler(
     def wait_for_launched_forward(self) -> None:
         """Order later schedule_stream work after every launched forward, not only
         after its shared reads; an in_place pause can leave one reading the weights."""
-        if self.enable_overlap or get_parallel().pp_size > 1:
+        if self.forward_stream is not self.schedule_stream:
             self.schedule_stream.wait_stream(self.forward_stream)
 
     def increment_scheduler_iterations(self) -> None:
@@ -2385,7 +2394,7 @@ class Scheduler(
         """Grammar barrier (spec-v2 overlap): advance the FSM over any not-yet
         -processed decode result still in the queue, so a following verify()'s
         bitmask sees the previous batch's committed tokens. Invoked mid-worker
-        (before generate_token_bitmask) so the CPU advance overlaps the target
+        (before build_verify_grammar_mask) so the CPU advance overlaps the target
         verify forward. Idempotent; no-op when the queue is empty or has no grammar.
         """
         for prev_batch, prev_result in self.result_queue:
@@ -3118,7 +3127,8 @@ class Scheduler(
             )
 
     def init_batch_result_processor(self) -> None:
-        self.batch_result_processor = SchedulerBatchResultProcessor(
+        processor_class = get_batch_result_processor_class()
+        self.batch_result_processor = processor_class(
             is_generation=self.is_generation,
             disaggregation_mode=self.disaggregation_mode,
             model_config=self.model_config,
@@ -3653,7 +3663,6 @@ class Scheduler(
                 self.enable_overlap,
                 bound_runtime=isinstance(self.draft_worker, BaseSpecWorker)
                 and self.draft_worker.has_bound_runtime,
-                supports_grammar=not self.spec_algorithm.is_dfly(),
             )
             if error_msg is not None:
                 req.set_finish_with_abort(error_msg)
@@ -5543,7 +5552,7 @@ class Scheduler(
         self._on_step_forward_recorded(forward_done)
         return forward_done
 
-    def _set_sampling_step_state(self, batch: ScheduleBatch) -> None:
+    def _set_sampling_launch_state(self, batch: ScheduleBatch) -> None:
         if batch.forward_mode.is_decode():
             if batch.decode_rows is None or not batch.decode_rows.matches(batch):
                 batch.decode_rows = DecodeRows.build(batch, self.sampling_params_pool)
@@ -5555,7 +5564,7 @@ class Scheduler(
                 batch.req_pool_indices[:num_reqs],
                 batch.req_pool_indices_cpu[:num_reqs],
             )
-        batch.sampling_info.set_step_state(
+        batch.sampling_info.set_launch_state(
             batch.reqs, rows, num_prefill_rows=batch.num_prefill_rows()
         )
 
@@ -5587,11 +5596,11 @@ class Scheduler(
             # later request matched as device prefix; don't early-send them (#44070).
             load_pending = batch.hicache_consumer_index >= 0
             for req in batch.reqs:
-                self.maybe_send_cached_prefix_chunk(req, allow_send=not load_pending)
+                self.maybe_send_cached_prefix(req, allow_send=not load_pending)
 
         # Run forward
         if self.is_generation:
-            self._set_sampling_step_state(batch)
+            self._set_sampling_launch_state(batch)
             if self.enable_overlap:
                 # Self-gates on batch.spec_info.future_indices; non-spec_v2
                 # no-ops (ForwardBatch.init_new lazily computes the sum).
@@ -6624,6 +6633,9 @@ class Scheduler(
             if self.draft_worker:
                 self.draft_worker.clear_cache_pool()
 
+            # Encoder outputs depend on the weights; drop them before empty_cache().
+            clear_mm_embedding_cache()
+
             if empty_cache:
                 current_platform.empty_cache()
             # Per-DP-group leader logs once: ranks within a DP group are
@@ -6908,7 +6920,7 @@ class Scheduler(
                 and (req := self.chunked_req) is not None
             ):
                 # Retract skips the chunk step that sets this result's KV send boundary.
-                req.tmp_end_idx = min(req.extend_end, len(req.origin_input_ids))
+                req.end_send_idx = min(req.extend_end, len(req.origin_input_ids))
             tmp_batch, tmp_result = self.result_queue.popleft()
             self.process_batch_result(tmp_batch, tmp_result)
         elif self.enable_overlap_mlx:
@@ -7266,10 +7278,9 @@ class Scheduler(
     ) -> UnloadLoRAAdapterReqOutput:
         """Unload the lora adapter."""
 
-        if self.enable_overlap or get_parallel().pp_size > 1:
-            # The unload zeroes the adapter's pool slot on this stream; a step
-            # launched before this request may still run that adapter.
-            self.schedule_stream.wait_stream(self.forward_stream)
+        # The unload zeroes the adapter's pool slot on this stream; a step
+        # launched before this request may still run that adapter.
+        self.wait_for_launched_forward()
         result = self.tp_worker.unload_lora_adapter(recv_req)
         return result
 
