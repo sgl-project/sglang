@@ -1603,8 +1603,7 @@ class ErgoResidual(nn.Module):
             torch.where(
                 scale < 1.0,
                 torch.sqrt(1.0 - sigmoid * sigmoid),
-                sigmoid
-                * torch.sqrt(2.0 * torch.exp(-scale) + torch.exp(-2.0 * scale)),
+                sigmoid * torch.sqrt(2.0 * torch.exp(-scale) + torch.exp(-2.0 * scale)),
             )
         )
 
