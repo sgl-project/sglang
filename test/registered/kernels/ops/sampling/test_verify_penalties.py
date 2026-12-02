@@ -6,12 +6,12 @@ import pytest
 import torch
 
 from sglang.srt.sampling import penalties
-from sglang.srt.sampling.penalties import PenaltyStatusPool
+from sglang.srt.sampling.penalties import PenaltyStatePool
 from sglang.srt.sampling.sampling_batch_info import SamplingBatchInfo, SamplingFacts
 from sglang.srt.sampling.sampling_params import SamplingParams
 from sglang.srt.sampling.sampling_pipeline import _adjust_before_watermark
 from sglang.test.ci.ci_register import register_cuda_ci
-from sglang.test.sampling_test_utils import build_step_penalties
+from sglang.test.sampling_test_utils import build_penalty_rows
 
 register_cuda_ci(est_time=60, stage="base-b-kernel-unit", runner_config="1-gpu-small")
 
@@ -107,11 +107,11 @@ def _decode_one_token_at_a_time(logits_row, req, path, device):
     """`logits_row` as non-spec decoding penalizes it after `req`'s output and `path`,
     one committed token per step."""
     decoded = SimpleNamespace(**{**vars(req), "penalty_index": None, "output_ids": []})
-    pool = PenaltyStatusPool(VOCAB_SIZE, device)
+    pool = PenaltyStatePool(VOCAB_SIZE, device)
     pool.alloc([decoded])
     pool.reset_history([decoded])
     for token in req.output_ids + path:
-        step = build_step_penalties([decoded], pool)
+        step = build_penalty_rows([decoded], pool)
         if step is not None:
             step.commit(torch.tensor([token], device=device))
     info = SamplingBatchInfo(
@@ -123,7 +123,7 @@ def _decode_one_token_at_a_time(logits_row, req, path, device):
         vocab_size=VOCAB_SIZE,
         device=device,
     )
-    info.step_penalties = build_step_penalties([decoded], pool)
+    info.penalties = build_penalty_rows([decoded], pool)
     row = logits_row.to(device).clone()[None]
     _adjust_before_watermark(row, info, observer=None)
     return row[0]
@@ -149,10 +149,10 @@ def _expected(logits, reqs, tokens, parents, device):
 def _setup(device, dtype, width, tree, seed, reqs=None):
     rng = random.Random(seed)
     reqs = reqs or _requests()
-    pool = PenaltyStatusPool(VOCAB_SIZE, device)
+    pool = PenaltyStatePool(VOCAB_SIZE, device)
     pool.alloc(reqs)
     pool.reset_history(reqs)
-    step = build_step_penalties(reqs, pool)
+    step = build_penalty_rows(reqs, pool)
     bs = len(reqs)
     parents = [
         _random_parents(width, rng) if tree else list(range(-1, width - 1))
@@ -235,7 +235,7 @@ def test_commit_kernel_matches_torch_fallback(token_dtype) -> None:
     pools = {}
     for device in ("cpu", "cuda"):
         reqs = _requests()
-        pool = PenaltyStatusPool(VOCAB_SIZE, device)
+        pool = PenaltyStatePool(VOCAB_SIZE, device)
         pool.alloc(reqs)
         pool.reset_history(reqs)
         pools[device] = (pool, reqs)
@@ -250,7 +250,7 @@ def test_commit_kernel_matches_torch_fallback(token_dtype) -> None:
             torch.rand(bs, k, generator=torch.Generator().manual_seed(k)) < 0.7
         )
         for device, (pool, reqs) in pools.items():
-            step = build_step_penalties(reqs, pool)
+            step = build_penalty_rows(reqs, pool)
             step.commit(
                 tokens.to(device)[:, ::2], accept_mask.to(device) if k > 1 else None
             )
