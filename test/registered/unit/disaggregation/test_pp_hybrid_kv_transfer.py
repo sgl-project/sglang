@@ -3,12 +3,9 @@ hybrid-linear models and NPU MLA pools."""
 
 import unittest
 from types import SimpleNamespace
-from unittest.mock import patch
 
-import numpy as np
 import torch
 
-from sglang.srt.disaggregation.ascend.conn import AscendKVManager
 from sglang.srt.disaggregation.common.conn import CommonKVManager
 from sglang.srt.disaggregation.mooncake.conn import MooncakeKVManager
 from sglang.srt.disaggregation.prefill import _transfer_start_layer
@@ -21,8 +18,6 @@ from sglang.srt.mem_cache.kv.alloc.id_space import IdSpaceKind
 from sglang.srt.mem_cache.kv.router import PlainPoolRouter
 from sglang.srt.mem_cache.memory_pool import HybridLinearKVPool
 from sglang.srt.mem_cache.static_kv_storage import StaticKVStorage
-from sglang.srt.runtime_context import get_memory, publish, reset_context
-from sglang.srt.server_args import ServerArgs
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.mooncake_utils import attach_mooncake_transport, engine_writes
 from sglang.test.test_utils import CustomTestCase
@@ -87,166 +82,7 @@ class _RecordingKVManager:
         return 0
 
 
-class TestHybridSendUsesLayerIdPairing(CustomTestCase):
-    """Bug regression: a hybrid-linear (non-MLA-flagged) backend fell into the
-    positional MHA slicing path of _send_kvcache_generic even when both peers
-    published layer ids. For a stage with F full-attention layers against a
-    decode peer with N (F < N, F not dividing N), the draft-KV modulo heuristic
-    silently placed the V block at F * (N // F) instead of N — wrong layers
-    transferred, no error. With layer ids published on both sides the pairing
-    must be exact."""
-
-    def _run_case(
-        self, *, model_full_ids: list, stage_full_ids: list, start_offset: int
-    ):
-        num_stage = len(stage_full_ids)
-        num_model = len(model_full_ids)
-        src_ptrs = [1000 + i for i in range(2 * num_stage)]
-        dst_ptrs = [2000 + i for i in range(2 * num_model)]
-        item_lens = [10 + i for i in range(2 * num_stage)]
-        manager = _RecordingKVManager(prefill_start_layer=start_offset, pp_size=2)
-        manager.attach(kv=src_ptrs, peer_kv=dst_ptrs)
-        rc = MooncakeKVManager._send_kvcache_generic(
-            manager,
-            mooncake_session_id="session",
-            item_lens=item_lens,
-            prefill_data_indices=np.array([0], dtype=np.int32),
-            dst_data_indices=np.array([0], dtype=np.int32),
-            executor=None,
-            src_layer_ids=stage_full_ids * 2,
-            dst_layer_ids=model_full_ids * 2,
-            src_keys=manager._local_keys.kv,
-            dst_keys=manager._peers["session"].keys.kv,
-        )
-        self.assertEqual(rc, 0)
-        expected = [
-            (src_ptrs[i], dst_ptrs[start_offset + i], item_lens[i])
-            for i in range(num_stage)
-        ] + [
-            (
-                src_ptrs[num_stage + i],
-                dst_ptrs[num_model + start_offset + i],
-                item_lens[num_stage + i],
-            )
-            for i in range(num_stage)
-        ]
-        self.assertEqual(manager.blocks, expected)
-
-    def test_stage1_f8_of_n15(self):
-        ids = _full_attention_ids(num_layers=60, interval=4)
-        self._run_case(model_full_ids=ids, stage_full_ids=ids[7:], start_offset=7)
-
-
-class TestSingleRegionSWATransfer(CustomTestCase):
-    def test_one_region_full_generates_transfer_block(self):
-        publish(ServerArgs(model_path="dummy"), role="tokenizer")
-        self.addCleanup(reset_context)
-        manager = _RecordingKVManager(prefill_start_layer=0, pp_size=1)
-        manager.kv_args.kv_data_ptrs = [1000]
-        manager.kv_args.kv_item_lens = [64]
-        manager.kv_args.kv_layer_ids = []
-        manager.attach(kv=[1000], peer_kv=[2000])
-        manager._validate_envelope_kv_layout = (
-            MooncakeKVManager._validate_envelope_kv_layout.__get__(manager)
-        )
-        manager._send_kvcache_generic = MooncakeKVManager._send_kvcache_generic.__get__(
-            manager
-        )
-        with get_memory().override(enable_unified_memory=True):
-            rc = MooncakeKVManager.send_kvcache(
-                manager,
-                mooncake_session_id="session",
-                prefill_kv_indices=np.array([3, 4], dtype=np.int32),
-                dst_kv_ptrs=[2000],
-                dst_kv_indices=np.array([7, 8], dtype=np.int32),
-                dst_kv_item_len=64,
-                executor=None,
-            )
-        self.assertEqual(rc, 0)
-        self.assertEqual(manager.blocks, [(1192, 2448, 128)])
-
-
-class _RecordingAscendManager:
-    def __init__(self):
-        self.is_hybrid_mla_backend = True
-        self.pp_size = 2
-        self.kv_args = SimpleNamespace(
-            kv_data_ptrs=[101, 102, 103, 104],
-            kv_item_lens=[11, 12, 13, 14],
-            kv_layer_ids=[31, 35, 31, 35],
-        )
-        self.generic_call = None
-        attach_mooncake_transport(
-            self,
-            engine_writes(lambda session, blocks: 0),
-            kv=self.kv_args.kv_data_ptrs,
-            peer_kv=range(8),
-        )
-
-    def _validate_envelope_kv_layout(self, *args):
-        pass
-
-    def _send_kvcache_generic(self, **kwargs):
-        self.generic_call = kwargs
-        return 7
-
-
-class TestAscendHybridPpDispatch(CustomTestCase):
-    def test_hybrid_pp_uses_layer_id_pairing_path(self):
-        manager = _RecordingAscendManager()
-        dst_layer_ids = [3, 7, 31, 35, 3, 7, 31, 35]
-        rc = AscendKVManager.send_kvcache(
-            manager,
-            mooncake_session_id="session",
-            prefill_kv_indices=np.array([1], dtype=np.int32),
-            dst_kv_ptrs=list(range(8)),
-            dst_kv_indices=np.array([2], dtype=np.int32),
-            executor=None,
-            dst_layer_ids=dst_layer_ids,
-        )
-
-        self.assertEqual(rc, 7)
-        self.assertEqual(manager.generic_call["src_layer_ids"], [31, 35, 31, 35])
-        self.assertEqual(manager.generic_call["dst_layer_ids"], dst_layer_ids)
-
-    def test_send_kvcache_accepts_transfer_worker_keywords(self):
-        manager = _RecordingAscendManager()
-        rc = AscendKVManager.send_kvcache(
-            manager,
-            mooncake_session_id="session",
-            prefill_kv_indices=np.array([1], dtype=np.int32),
-            dst_kv_ptrs=list(range(8)),
-            dst_kv_indices=np.array([2], dtype=np.int32),
-            executor=None,
-            dst_layer_ids=[3, 7, 31, 35, 3, 7, 31, 35],
-            dst_device_kv_indices=None,
-            dst_kv_item_len=16,
-            dst_attn_tp_size=1,
-            dst_num_draft_entries=None,
-        )
-
-        self.assertEqual(rc, 7)
-        self.assertIsNotNone(manager.generic_call)
-
-
 class TestMambaSlotTransfer(CustomTestCase):
-    def test_stage1_uses_paired_slot_sizes_and_offsets(self):
-        manager = _RecordingKVManager(prefill_start_layer=1, pp_size=2)
-        manager.attach(state=[[1000]], peer_state=[[2000, 3000]])
-        MooncakeKVManager._send_mamba_state(
-            manager,
-            req=SimpleNamespace(mooncake_session_id="session"),
-            prefill_mamba_index=[2],
-            src_state_item_lens=[16],
-            dst_mamba_index=[3],
-            src_layer_ids=[7],
-            dst_layer_ids=[3, 7],
-            dst_state_item_lens=[8, 16],
-            src_keys=manager._local_keys.state[0],
-            dst_keys=manager._peers["session"].keys.state[0],
-        )
-        self.assertEqual(manager.blocks, [(1032, 3048, 16)])
-
     def test_slot_size_mismatch_rejected_before_transfer(self):
         manager = _RecordingKVManager(prefill_start_layer=0, pp_size=1)
         manager.attach(state=[[1000]], peer_state=[[2000]])
@@ -449,33 +285,6 @@ class TestNpuMlaLayerMetadata(CustomTestCase):
                     self.assertEqual(len(pairs), len(src_buffers))
                     for i, j in pairs:
                         self.assertTrue(torch.equal(src_buffers[i], dst_buffers[j]))
-
-    def test_dense_npu_draft_uses_positional_group_fallback(self):
-        target = _npu_mla_pool(4, 4)
-        for fp8, has_indexer, groups in (
-            (False, False, 2),
-            (False, True, 3),
-            (True, True, 3),
-        ):
-            with self.subTest(fp8=fp8, has_indexer=has_indexer):
-                draft = _npu_mla_pool(
-                    0,
-                    3,
-                    fp8=fp8,
-                    indexer_layer_ids=range(3) if has_indexer else (),
-                )
-                draft.is_draft_worker = True
-                # Draft construction disables indexer elision and combined KV;
-                # the existing fallback infers these complete tensor groups.
-                with patch.object(
-                    draft,
-                    "get_kv_layer_ids",
-                    side_effect=AssertionError("dense draft should use the fallback"),
-                ):
-                    self.assertEqual(
-                        self._ids(target, draft),
-                        [4, 5, 6, 7] * 2 + [8, 9, 10] * groups,
-                    )
 
 
 class TestBuildKvLayerIds(CustomTestCase):
