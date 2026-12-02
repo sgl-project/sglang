@@ -2,6 +2,8 @@
 title: Motubrain 2.0
 description: Deploy GensPI Motubrain 2.0 world action policies over HTTP and OpenPI WebSockets with SGLang Diffusion.
 tag: WAM
+modalities: [action]
+use_cases: [robotics]
 ---
 
 import { DiffusionModelTags } from "/src/snippets/diffusion/model-tags.jsx"
@@ -111,7 +113,7 @@ Pick `Motubrain2.0-Distill` for lower-step Astribot control (`24x25`), `Motubrai
 
 The matching `-serving` IDs and `GensPI/motubrain2-serving` are also registered. Active camera keys, observation frame counts, state width, and action shape always load from `profile.json` and `config.json` at startup and are exposed at `GET /v1/actions/metadata`.
 
-References: [Motubrain 2.0 repo](https://github.com/shengshu-ai/Motubrain-2.0), [Action Models](/cookbook/vla/intro), [Robotics & Physical AI](/cookbook/use-cases/robotics-physical-ai), and [Action generation API](/docs/sglang-diffusion/api/openai_api#action-generation-sglang-extension).
+References: [Motubrain 2.0 repo](https://github.com/shengshu-ai/Motubrain-2.0), [Action Models](/cookbook/browse/by-modality#action), [Robotics & Physical AI](/cookbook/browse/by-use-case#robotics), and [Action generation API](/docs/sglang-diffusion/api/openai_api#action-generation-sglang-extension).
 
 ## 3. API usage
 

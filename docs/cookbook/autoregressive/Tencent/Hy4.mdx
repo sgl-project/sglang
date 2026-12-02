@@ -2,6 +2,7 @@
 title: Hy4
 description: "Deploy Tencent Hy4 with SGLang — a 770B-parameter MoE vision-language model with DeepSeek Sparse Attention and DFly2 speculative decoding, in FP8 on H200, B200, B300 and GB300."
 tag: NEW
+modalities: [text]
 ---
 
 ## Deployment
