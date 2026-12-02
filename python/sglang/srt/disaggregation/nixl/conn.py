@@ -273,7 +273,9 @@ class _StateLayoutMismatch(ValueError):
 # A post NIXL rejected. NIXL may already have writes of the request on the wire
 # and does not wait for them, so the room must never be acked.
 class _NixlPostError(RuntimeError):
-    pass
+    def __init__(self, message, xfer_handle):
+        super().__init__(message)
+        self.xfer_handle = xfer_handle
 
 
 def _raise_if_not_created(
@@ -293,8 +295,10 @@ def _raise_if_rejected(handles: List[NixlHandle], *, error_msg: str) -> None:
     for handle in handles:
         if handle.xfer is not None and handle.result is not None:
             if handle.error is not None:
-                raise _NixlPostError(f"{error_msg}: {handle.error}") from handle.error
-            raise _NixlPostError(error_msg)
+                raise _NixlPostError(
+                    f"{error_msg}: {handle.error}", handle
+                ) from handle.error
+            raise _NixlPostError(error_msg, handle)
 
 
 def _require_posted(
@@ -753,9 +757,12 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
             # Mirror mooncake: one staging buffer per worker queue, all
             # built before workers spawn so each worker owns a private
             # buffer (no cross-worker contention on the staging ring).
+            overlap = self.enable_staging and envs.SGLANG_NIXL_STAGING_OVERLAP.get()
             if self.enable_staging:
                 self._init_staging_prefill_ctx()
-                self._init_staging_buffers(len(self.transfer_queues))
+                self._staging_ctx.buffers = self._allocate_staging_buffers(
+                    len(self.transfer_queues) * (2 if overlap else 1)
+                )
             if (
                 get_parallel().enable_cp_tp_group_sharing
                 and get_device().device == "cuda"
@@ -795,6 +802,9 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
                         queue,
                         staging_buffer,
                         i,
+                        self._staging_ctx.buffers[i + len(self.transfer_queues)]
+                        if overlap
+                        else None,
                     ),
                     daemon=True,
                 ).start()
@@ -1090,12 +1100,12 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
         self._staging_ctx = DecodeStagingContext()
         self._init_staging_allocator()
 
-    def _init_staging_buffers(self, count: int):
+    def _allocate_staging_buffers(self, count: int):
         from sglang.srt.disaggregation.common.staging_handler import (
             init_staging_buffers,
         )
 
-        self._staging_ctx.buffers = init_staging_buffers(
+        return init_staging_buffers(
             self._register_staging_memory,
             self.kv_args,
             count,
@@ -1205,7 +1215,7 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
         return self.transport.write_all(self._peers[peer_name].remote, copies)
 
     def _await_handles(
-        self, handles: List[NixlHandle], *, failure_seen: bool
+        self, handles: List[NixlHandle], *, failure_seen: bool, ready_notifications=None
     ) -> Tuple[bool, bool]:
         """Poll until every handle settled. Returns ``(settled, any_failed)``.
 
@@ -1224,6 +1234,10 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
                     return False, True
                 if result.status is Status.PENDING:
                     all_settled = False
+                elif ready_notifications:
+                    ready = ready_notifications.pop(id(handle), None)
+                    if ready is not None:
+                        self.send_chunk_ready(**ready[1])
             if all_settled:
                 return True, failure_seen
             if deadline is None:
@@ -1697,7 +1711,9 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
                 )
             self._init_hetero_tp_prep_handle(peer_info.agent_name, peer_info)
 
-    def transfer_worker(self, queue: FastQueue, staging_buffer=None, worker_index=0):
+    def transfer_worker(
+        self, queue: FastQueue, staging_buffer=None, worker_index=0, spare=None
+    ):
         # Per-worker staging strategy: lazy-created on first chunk so we
         # see kv_buffer_tensors (set by ModelRunner after engine init).
         # Never cache on self -- multiple workers would race the ring.
@@ -1705,6 +1721,12 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
         # The wait_event wait is this thread's first device call; with no device
         # bound it opens a context on device 0 on every rank not on GPU 0.
         device_bound = False
+        # Retain source handles after failed batches. A subsequent staged chunk
+        # can reuse this worker's registered allocation once the WRITEs settle.
+        unsettled_staging = []
+        overlap = spare is not None
+        first_overlap = True
+        alternate_staging = (spare, ()) if overlap else None
 
         while True:
             kv_chunk: TransferKVChunk = queue.get()
@@ -1712,6 +1734,8 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
             handles: List[Any] = []
             settle_timed_out = False
             room_transfer_infos = None
+            staged_handles = []
+            rejected_staged_post = False
             try:
                 if room not in self.request_status:
                     logger.debug(
@@ -1794,47 +1818,47 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
                     self._kv_packers[worker_index] if self.enable_kv_packing else None
                 )
 
-                reqs_to_be_processed = (
-                    ()
-                    if kv_chunk.staging_payload_sent
-                    else list(room_transfer_infos.values())
-                )
+                reqs_to_be_processed = [
+                    req
+                    for req in room_transfer_infos.values()
+                    if not req.is_dummy
+                    and (
+                        kv_chunk.pending_staging_peers is None
+                        or req.agent_name in kv_chunk.pending_staging_peers
+                    )
+                ]
                 # Note(kpham-sgl): Pack each DCP rank once into its fixed region.
                 # NIXL reads regions asynchronously; the chunk barrier prevents
                 # reuse until every transfer completes.
                 packed_source_by_dcp_rank = {}
 
-                # Set when staging allocation/watermark is not yet ready and
-                # the chunk has been re-enqueued. We then break out of the
-                # per-req loop and `continue` the worker main loop without
-                # touching room status -- the next pop will retry.
-                staging_deferred = False
-
                 for req in reqs_to_be_processed:
                     assert room == req.room
-                    if req.is_dummy:
-                        continue
-
-                    assert req.agent_name in self.decode_kv_args_table
-                    dst_info = self.decode_kv_args_table[req.agent_name]
-                    self.validate_aux_buffers(
-                        dst_info.dst_aux_ptrs, dst_info.dst_aux_item_lens
-                    )
-                    if dst_info.unified_layout_error:
-                        raise ValueError(dst_info.unified_layout_error)
-                    decode_tp_size = dst_info.decode_tp_size
+                    dst = self.decode_kv_args_table[req.agent_name]
+                    self.validate_aux_buffers(dst.dst_aux_ptrs, dst.dst_aux_item_lens)
+                    if dst.unified_layout_error:
+                        raise ValueError(dst.unified_layout_error)
                     if self.kv_shard_state_peer_only:
-                        # Every prefill rank checks, not only the state peer:
-                        # a decode that cannot pair would otherwise finish
-                        # without its state or with only some KV pages.
-                        kv_shard_mismatch = self._kv_shard_peer_mismatch(
-                            decode_tp_size
+                        mismatch = self._kv_shard_peer_mismatch(
+                            dst.decode_tp_size
                         ) or self._kv_shard_fan_in_mismatch(req.required_dst_info_num)
-                        if kv_shard_mismatch is not None:
-                            raise RuntimeError(kv_shard_mismatch)
+                        if mismatch is not None:
+                            raise RuntimeError(mismatch)
 
+                sources = {}
+                deferred_peers = set()
+                ready_on_done = {}
+                for i, req in enumerate(reqs_to_be_processed):
+                    dst_info = self.decode_kv_args_table[req.agent_name]
+                    decode_tp_size = dst_info.decode_tp_size
                     src_prefill_kv_indices = kv_chunk.prefill_kv_indices
-                    if len(src_prefill_kv_indices) and self.kv_args.kv_data_ptrs:
+                    # Skip KV RDMA transfer when there are no pages to send
+                    # (e.g., decode-side radix cache matched the entire prefix).
+                    # Aux data is still sent below when is_last_chunk=True.
+                    num_pages = (
+                        len(src_prefill_kv_indices) if self.kv_args.kv_data_ptrs else 0
+                    )
+                    if num_pages:
                         is_dcp_transfer = dst_info.requires_dcp_relayout
                         if is_dcp_transfer:
                             chunked_dst_kv_indice = req.dst_kv_indices
@@ -1842,55 +1866,63 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
                             chunked_dst_kv_indice = req.dst_kv_indices[
                                 kv_chunk.index_slice
                             ]
-                            if len(chunked_dst_kv_indice) < len(src_prefill_kv_indices):
+
+                            # NOTE: This is temporarily a workaround to deal with the case where the prefill_kv_indices
+                            # is mismatched with the dst_kv_indices when page size > 1, this should never happen.
+                            if len(chunked_dst_kv_indice) < num_pages:
                                 logger.warning(
-                                    "Truncating %d prefill pages to %d destination pages for %s",
-                                    len(src_prefill_kv_indices),
-                                    len(chunked_dst_kv_indice),
-                                    req.agent_name,
+                                    f"len(chunked_dst_kv_indice) = {len(chunked_dst_kv_indice)}, len(kv_chunk.prefill_kv_indices) = {len(kv_chunk.prefill_kv_indices)}"
                                 )
+                                num_pages = len(chunked_dst_kv_indice)
                                 src_prefill_kv_indices = src_prefill_kv_indices[
-                                    : len(chunked_dst_kv_indice)
+                                    :num_pages
                                 ]
 
-                    # An empty prefix still needs the last chunk's state and aux.
-                    if len(src_prefill_kv_indices) and self.kv_args.kv_data_ptrs:
+                    if num_pages:
                         # Decide which kv send path to use:
                         #   1. Staging (heterogeneous TP, both sides have
                         #      registered staging, watermark/alloc ready)
                         #   2. send_kvcache (MLA or homogeneous TP)
                         #   3. send_kvcache_slice (heterogeneous TP fallback,
                         #      or staging hard-failed for this chunk)
-                        use_staging = (
-                            self.enable_staging
-                            and staging_strategy is not None
-                            and not self.is_mla_backend
-                            and not self.is_hybrid_mla_backend
-                            and decode_tp_size != self.attn_tp_size
-                            and (
-                                dst_info.staging_base_ptr != 0
-                                or dst_info.staging_total_size != 0
-                            )
+                        use_staging = staging_strategy is not None and self._can_stage(
+                            dst_info
                         )
 
                         kv_handles = None
                         if use_staging:
-                            kv_handles, deferred, staging_chunk_idx = (
-                                self._do_staging_transfer(
-                                    staging_strategy,
-                                    kv_chunk,
-                                    src_prefill_kv_indices,
-                                    req,
-                                    dst_info,
-                                    queue,
+                            if unsettled_staging:
+                                staging_buffer, alternate_staging = (
+                                    self._recover_staging_source(
+                                        staging_buffer,
+                                        unsettled_staging,
+                                        alternate_staging,
+                                    )
                                 )
-                            )
+                                staging_strategy.staging_buffer = staging_buffer
+                                unsettled_staging = []
+                            try:
+                                kv_handles, deferred, staging_chunk_idx = (
+                                    self._do_staging_transfer(
+                                        staging_strategy,
+                                        kv_chunk,
+                                        src_prefill_kv_indices,
+                                        req,
+                                        dst_info,
+                                        sources[req.agent_name]
+                                        if sources
+                                        else staging_buffer,
+                                    )
+                                )
+                            except _NixlPostError:
+                                rejected_staged_post = overlap
+                                raise
                             if deferred:
-                                # Chunk re-enqueued; stop processing remaining
-                                # reqs for this chunk and let the worker loop
-                                # pick it up again on the next pop.
-                                staging_deferred = True
-                                break
+                                deferred_peers.add(req.agent_name)
+                                continue
+                            # A staged KV write submits one Copy to one peer.
+                            if overlap:
+                                staged_handles.extend(kv_handles)
 
                         if kv_handles is None:
                             if is_dcp_transfer:
@@ -1987,19 +2019,7 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
                         if kv_handles:
                             handles.extend(kv_handles)
                             if use_staging:
-                                # The next peer may gather into the same source
-                                # staging buffer. Wait before reusing it and
-                                # before allowing decode to scatter this write.
-                                settled, failed = self._await_handles(
-                                    kv_handles, failure_seen=False
-                                )
-                                if not settled:
-                                    settle_timed_out = True
-                                if not settled or failed:
-                                    raise RuntimeError(
-                                        f"NIXL staging transfer failed room={room}"
-                                    )
-                                self.send_chunk_ready(
+                                ready = dict(
                                     room=room,
                                     chunk_idx=staging_chunk_idx,
                                     page_start=kv_chunk.index_slice.start,
@@ -2007,6 +2027,66 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
                                     writer_id=req.agent_name,
                                     targets=[(req.endpoint, req.dst_port)],
                                 )
+                                if len(kv_handles) != 1:
+                                    raise RuntimeError(
+                                        "Expected one handle for a staged NIXL WRITE"
+                                    )
+                                kv_xfer_handle = kv_handles[0]
+                                # A previous peer may have completed during this gather.
+                                # Its decoder can begin scattering before aux/state posts.
+                                if ready_on_done:
+                                    if first_overlap:
+                                        logger.info(
+                                            "NIXL worker posted a staged WRITE before observing the prior peer's completion"
+                                        )
+                                        first_overlap = False
+                                    for key, (prior_handle, prior_ready) in list(
+                                        ready_on_done.items()
+                                    ):
+                                        previous = self.transport.status(prior_handle)
+                                        if previous.status is Status.FAILED:
+                                            raise RuntimeError(
+                                                f"NIXL staging transfer failed room={room}"
+                                            )
+                                        if previous.status is Status.DONE:
+                                            self.send_chunk_ready(**prior_ready)
+                                            del ready_on_done[key]
+                                state = self.transport.status(kv_xfer_handle).status
+                                if state is Status.FAILED:
+                                    raise RuntimeError(
+                                        f"NIXL staging transfer failed room={room}"
+                                    )
+                                if overlap and state is Status.PENDING and not sources:
+                                    # A fast WRITE leaves the full source available.
+                                    # Plan disjoint views only while the NIC is still
+                                    # reading this peer's slice at offset zero.
+                                    sources = self._staging_views(
+                                        staging_buffer,
+                                        kv_chunk,
+                                        reqs_to_be_processed[i:],
+                                    )
+                                if (
+                                    state is Status.PENDING
+                                    and req.agent_name in sources
+                                ):
+                                    ready_on_done[id(kv_xfer_handle)] = (
+                                        kv_xfer_handle,
+                                        ready,
+                                    )
+                                else:
+                                    if state is Status.PENDING:
+                                        settled, failed = self._await_handles(
+                                            [kv_xfer_handle], failure_seen=False
+                                        )
+                                        if not settled:
+                                            settle_timed_out = True
+                                        if not settled or failed:
+                                            raise RuntimeError(
+                                                f"NIXL staging transfer failed room={room}"
+                                            )
+                                    # Start decode scatter before the next gather.
+                                    handles.pop()
+                                    self.send_chunk_ready(**ready)
 
                     if kv_chunk.is_last_chunk:
                         dst_info = self.decode_kv_args_table[req.agent_name]
@@ -2044,7 +2124,9 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
                             )
                         )
 
-                settled, _ = self._await_handles(handles, failure_seen=False)
+                settled, _ = self._await_handles(
+                    handles, failure_seen=False, ready_notifications=ready_on_done
+                )
                 if not settled:
                     settle_timed_out = True
                     raise RuntimeError(
@@ -2052,18 +2134,15 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
                         f"{NIXL_ERR_SETTLE_TIMEOUT_S}s after a peer handle failed"
                     )
 
-                if staging_deferred:
-                    # Drain posted writes before the retry reuses this worker's
-                    # packing buffers; the re-enqueued chunk stays counted.
-                    continue
-                if (
+                if deferred_peers or (
                     self.enable_staging
                     and kv_chunk.is_last_chunk
                     and self._staging_outstanding.get(room, 0) > 1
                 ):
-                    # The last chunk's data and aux have already landed. Requeue
-                    # only its success notification behind the earlier deferred chunk.
-                    kv_chunk.staging_payload_sent = True
+                    # Publish room Success only after every earlier chunk drains.
+                    # When this chunk has finished every peer, retry the empty set
+                    # so its KV, aux and CHUNK_READY notifications are sent once.
+                    kv_chunk.pending_staging_peers = deferred_peers
                     with self._staging_ctx.watermark_cv:
                         self._staging_ctx.watermark_cv.wait(STAGING_WATERMARK_WAIT_S)
                     queue.put(kv_chunk)
@@ -2117,6 +2196,14 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
                 notify = False
                 if not settle_timed_out:
                     notify, _ = self._await_handles(handles, failure_seen=True)
+                if rejected_staged_post:
+                    # The rejected write was not returned to the caller. Keep its
+                    # handle and source alive whenever completion is unknown.
+                    staged_handles.append(e.xfer_handle)
+                    if not self._staging_sources_settled([e.xfer_handle]):
+                        notify = False
+                if not notify:
+                    unsettled_staging.extend(staged_handles)
                 if notify:
                     if (
                         isinstance(e, _NixlPostError)
@@ -2142,7 +2229,7 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
                     self.update_status(room, KVPoll.Failed)
                     # This chunk stays counted in _staging_outstanding, so no
                     # drain ACK can follow; discard the target and fall back to
-                    # the timeout.
+                    # the timeout. Decode's own deadline cannot fence a late WRITE.
                     self.poison_deferred_ack_room(room)
                 # Settle first; NIXL 1.3.0 undoes a reload when an old handle fails.
                 # room_transfer_infos survives the sender's clear() of this room.
@@ -2825,6 +2912,86 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
             handles=handles,
         )
 
+    def _can_stage(self, dst_info):
+        return (
+            self.enable_staging
+            and not self.is_mla_backend
+            and not self.is_hybrid_mla_backend
+            and dst_info.decode_tp_size != self.attn_tp_size
+            and (dst_info.staging_base_ptr != 0 or dst_info.staging_total_size != 0)
+        )
+
+    def _staging_sources_settled(self, handles):
+        return all(self.transport.status(h).status is Status.DONE for h in handles)
+
+    def _recover_staging_source(self, current, handles, alternate):
+        # A failed or unreadable status cannot fence outstanding RDMA reads.
+        if self._staging_sources_settled(handles):
+            return current, alternate
+        replacement, old_handles = alternate
+        if not self._staging_sources_settled(old_handles):
+            raise RuntimeError("Both NIXL worker staging buffers have unsettled WRITEs")
+        # Keep the old handles with their source. Only this worker can rotate it
+        # back in, and only after all its WRITEs have settled.
+        return replacement, (current, handles)
+
+    def _staging_views(self, buffer, chunk, peers):
+        """Partition the registered source when every destination fits."""
+        if (
+            len(peers) < 2
+            or not len(chunk.prefill_kv_indices)
+            or not self.kv_args.kv_data_ptrs
+        ):
+            return {}
+        regions = {}
+        offset = 0
+        for req in peers:
+            dst = self.decode_kv_args_table[req.agent_name]
+            if not self._can_stage(dst):
+                continue
+            pages = len(chunk.prefill_kv_indices)
+            if not dst.requires_dcp_relayout:
+                pages = min(pages, len(req.dst_kv_indices[chunk.index_slice]))
+            if not pages:
+                continue
+            _, _, size = self._staging_source_slice(
+                dst.decode_tp_rank, dst.decode_tp_size, pages
+            )
+            if not size or offset + size > buffer.get_size():
+                logger.info_once(
+                    "NIXL staging uses serial WRITEs when peer slices exceed the worker buffer"
+                )
+                return {}
+            regions[req.agent_name] = (offset, size)
+            offset = (offset + size + 15) // 16 * 16
+        if len(regions) < 2:
+            return {}
+        return {peer: buffer.view(off, size) for peer, (off, size) in regions.items()}
+
+    def _staging_source_slice(self, dst_rank, dst_tp, pages):
+        from sglang.srt.disaggregation.common.staging_buffer import (
+            compute_head_slice_params,
+            resolve_total_kv_heads,
+        )
+
+        kv = self.kv_buffer_tensors
+        k = kv["k_buffers"]
+        total_heads = resolve_total_kv_heads(self.kv_args, self.attn_tp_size)
+        local_rank = self.kv_args.engine_rank % self.attn_tp_size
+        head_start, num_heads, _, _ = compute_head_slice_params(
+            self.attn_tp_size, dst_tp, local_rank, dst_rank, total_heads
+        )
+        size = (
+            pages
+            * kv["page_size"]
+            * num_heads
+            * k[0].shape[-1]
+            * k[0].element_size()
+            * len(k)
+            * 2
+        )
+        return head_start, num_heads, size
+
     def send_kvcache_staged(
         self,
         peer_name: str,
@@ -2835,10 +3002,10 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
         dst_attn_tp_size: int,
         dst_kv_item_len: int,
         staging_buffer=None,
+        src_offset: int = 0,
     ) -> Optional[List[Handle]]:
         """Transfer KV cache via staging buffers (gather -> bulk RDMA -> scatter on decode)."""
         from sglang.srt.disaggregation.common.staging_buffer import (
-            compute_head_slice_params,
             compute_staging_layout,
             gather_all_layers_to_staging,
             resolve_total_kv_heads,
@@ -2857,18 +3024,10 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
         total_kv_heads = resolve_total_kv_heads(self.kv_args, self.attn_tp_size)
 
         local_tp_rank = self.kv_args.engine_rank % self.attn_tp_size
-        src_head_start, num_heads_to_send, _, _ = compute_head_slice_params(
-            self.attn_tp_size,
-            dst_attn_tp_size,
-            local_tp_rank,
-            dst_tp_rank,
-            total_kv_heads,
+        src_head_start, num_heads_to_send, per_rank_bytes = self._staging_source_slice(
+            dst_tp_rank, dst_attn_tp_size, len(prefill_kv_indices)
         )
-
         num_tokens = len(prefill_kv_indices) * page_size
-        per_layer_bytes = num_tokens * num_heads_to_send * head_dim * dtype_size
-        per_rank_bytes = per_layer_bytes * num_layers * 2
-
         num_writers, writer_rank_bytes, total_staging_needed = compute_staging_layout(
             self.attn_tp_size,
             dst_attn_tp_size,
@@ -2898,7 +3057,7 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
         # the staging buffer is fully populated and visible to the NIC by the
         # time we post the RDMA WRITE below. No extra sync needed (matches
         # mooncake's send_kvcache_staged behavior).
-        gather_all_layers_to_staging(
+        written = gather_all_layers_to_staging(
             k_buffers,
             v_buffers,
             prefill_kv_indices,
@@ -2911,6 +3070,11 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
             ),
         )
 
+        if written != per_rank_bytes:
+            raise RuntimeError(
+                f"NIXL staging gathered {written} bytes, expected {per_rank_bytes}"
+            )
+
         dst_write_ptr = (
             self.decode_kv_args_table[peer_name].staging_base_ptr
             + dst_staging_offset
@@ -2921,10 +3085,16 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
                 peer_name,
                 [
                     Copy(
-                        src=self._staging_keys[staging_buffer.get_ptr()],
+                        src=self._staging_keys[staging_buffer.get_ptr() - src_offset],
                         dst=PEER_STAGING_KEY,
                         ranges=copy_ranges(
-                            [(0, dst_staging_offset + rank_offset, per_rank_bytes)]
+                            [
+                                (
+                                    src_offset,
+                                    dst_staging_offset + rank_offset,
+                                    per_rank_bytes,
+                                )
+                            ]
                         ),
                     )
                 ],
@@ -2961,27 +3131,10 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
         src_prefill_kv_indices: npt.NDArray[np.int32],
         req: TransferInfo,
         dst_info: KVArgsRegisterInfo,
-        queue: FastQueue,
+        staging_buffer,
     ):
-        """Attempt staging transfer. Returns (handles, deferred, chunk_idx).
-
-        Mirrors mooncake._do_staging_transfer semantics:
-          - staging not ready (watermark/alloc pending) -> ``queue.put(kv_chunk)``
-            re-enqueue the chunk and return ``(None, True, chunk_idx)``. Caller should
-            ``break`` out of the per-req loop and ``continue`` the worker
-            main loop without updating room status -- the chunk will be
-            retried on the next pop.
-          - oversized chunk (will never fit) -> raise RuntimeError.
-          - staging successfully posted -> return ``(handles, False, chunk_idx)``.
-            The caller waits for DONE before reusing its staging buffer and
-            sending ZMQ CHUNK_READY.
-          - send_kvcache_staged returned None (chunk cannot fit; decode buffer
-            too small, kv_buffer_tensors missing, etc.) -> raise RuntimeError
-            instead of falling back to the slice path.
-        """
-        page_start = kv_chunk.index_slice.start
         num_pages = len(src_prefill_kv_indices)
-
+        page_start = kv_chunk.index_slice.start
         ready, chunk_idx, c_offset, _, c_end = staging_strategy.check_ready(
             req, page_start, num_pages, session_id=req.agent_name
         )
@@ -2997,18 +3150,13 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
                     f"(room={kv_chunk.room}). Increase "
                     f"SGLANG_DISAGG_STAGING_POOL_SIZE_MB."
                 )
-            # Not ready yet: wait (bounded) for a watermark advance, then
-            # re-enqueue to retry. A plain block-until-ready would head-of-line
-            # block other rooms on this single worker thread.
-            with self._staging_ctx.watermark_cv:
-                self._staging_ctx.watermark_cv.wait(STAGING_WATERMARK_WAIT_S)
-            queue.put(kv_chunk)
-            return (None, True, chunk_idx)
+            return None, True, chunk_idx
 
         if not 0 <= c_offset < c_end <= dst_info.staging_total_size:
             raise ValueError(
                 f"Invalid decode staging reservation [{c_offset}, {c_end}) "
-                f"for room {kv_chunk.room}, pool size {dst_info.staging_total_size}"
+                f"for room {kv_chunk.room}, chunk {chunk_idx}, "
+                f"pool size {dst_info.staging_total_size}"
             )
         handles = self.send_kvcache_staged(
             req.agent_name,
@@ -3018,7 +3166,9 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
             dst_info.decode_tp_rank,
             dst_info.decode_tp_size,
             dst_info.dst_kv_item_len,
-            staging_buffer=staging_strategy.staging_buffer,
+            staging_buffer=staging_buffer,
+            src_offset=staging_buffer.get_ptr()
+            - staging_strategy.staging_buffer.get_ptr(),
         )
         if handles is None:
             # A silent slice fallback would leak this chunk's decode-side

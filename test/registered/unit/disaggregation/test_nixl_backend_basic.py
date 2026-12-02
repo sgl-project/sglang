@@ -5,6 +5,7 @@ import threading
 import types
 import unittest
 from collections import defaultdict
+from contextlib import nullcontext
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
@@ -836,13 +837,15 @@ class TestNixlTransferWorker(CustomTestCase):
         mgr.decode_kv_args_table = {"agent": peer}
         mgr.enable_staging = True
         mgr._staging_ctx = PrefillStagingContext()
-        mgr._try_create_staging_strategy = MagicMock(return_value=object())
+        mgr._try_create_staging_strategy = MagicMock(return_value=SimpleNamespace())
         mgr.transport.status = MagicMock(return_value=DONE)
         mgr.send_aux = MagicMock(side_effect=lambda peer, *args: [f"aux-{peer}"])
         mgr.send_chunk_ready = MagicMock()
         return mgr
 
-    def _run_staging_worker(self, mgr, chunks):
+    def _run_staging_worker(
+        self, mgr, chunks, staging_buffer=None, *, spare=None, overlap=True
+    ):
         pending = list(chunks)
 
         def get():
@@ -851,8 +854,13 @@ class TestNixlTransferWorker(CustomTestCase):
             return pending.pop(0)
 
         queue = SimpleNamespace(get=get, put=pending.append)
+        if staging_buffer is None:
+            staging_buffer = MagicMock()
+        mgr._try_create_staging_strategy.return_value.staging_buffer = staging_buffer
+        if spare is None and overlap:
+            spare = self._cpu_staging_source()
         with self.assertRaises(SystemExit):
-            mgr.transfer_worker(queue, staging_buffer=object())
+            mgr.transfer_worker(queue, staging_buffer=staging_buffer, spare=spare)
 
     def test_staged_peer_truncation_is_local(self):
         mgr = self._make_staging_manager(27)
@@ -864,12 +872,12 @@ class TestNixlTransferWorker(CustomTestCase):
         chunk = self._make_chunk(27, [7, 9], is_last_chunk=True)
         sent = []
 
-        def stage(_strategy, _chunk, indices, req, _target, _queue):
+        def stage(_strategy, _chunk, indices, req, _target, _source):
             sent.append((req.agent_name, indices.tolist()))
             return [req.agent_name], False, 0
 
         mgr._do_staging_transfer = stage
-        self._run_staging_worker(mgr, [chunk])
+        self._run_staging_worker(mgr, [chunk], overlap=False)
         self.assertEqual(sent, [("agent", [7]), ("other", [7, 9])])
         self.assertEqual(chunk.prefill_kv_indices.tolist(), [7, 9])
         self.assertEqual(
@@ -891,12 +899,17 @@ class TestNixlTransferWorker(CustomTestCase):
             strategy.check_ready.return_value = (True, 0, 128, 0, end)
             with self.assertRaisesRegex(ValueError, "reservation"):
                 mgr._do_staging_transfer(
-                    strategy, chunk, chunk.prefill_kv_indices, req, dst, None
+                    strategy,
+                    chunk,
+                    chunk.prefill_kv_indices,
+                    req,
+                    dst,
+                    strategy.staging_buffer,
                 )
         mgr.send_kvcache_staged.assert_not_called()
         strategy.check_ready.return_value = (True, 0, 128, 0, 160)
         mgr._do_staging_transfer(
-            strategy, chunk, chunk.prefill_kv_indices, req, dst, None
+            strategy, chunk, chunk.prefill_kv_indices, req, dst, strategy.staging_buffer
         )
         self.assertEqual(mgr.send_kvcache_staged.call_args.args[2:4], (128, 32))
 
@@ -909,11 +922,10 @@ class TestNixlTransferWorker(CustomTestCase):
         events = []
         attempts = []
 
-        def stage(_strategy, chunk, _indices, _req, _info, queue):
+        def stage(_strategy, chunk, _indices, _req, _info, _source):
             page_start = chunk.index_slice.start
             attempts.append(page_start)
             if len(attempts) == 1:
-                queue.put(chunk)
                 return None, True, 0
             return [f"kv-{page_start}"], False, page_start
 
@@ -924,13 +936,700 @@ class TestNixlTransferWorker(CustomTestCase):
         mgr.send_kv_status_message.side_effect = lambda **kw: events.append(
             ("status", kw["status"])
         )
-        self._run_staging_worker(mgr, [first, last])
+        self._run_staging_worker(mgr, [first, last], overlap=False)
         self.assertEqual(attempts, [0, 1, 0])
         self.assertEqual(
             events, [("chunk", 1), ("chunk", 0), ("status", KVPoll.Success)]
         )
         self.assertNotIn(room, mgr.transfer_infos)
         self.assertNotIn(room, mgr._staging_outstanding)
+
+    def _two_staged_peers(self, room):
+        mgr = self._make_staging_manager(room)
+        requests = mgr.transfer_infos[room]
+        requests["other"] = TransferInfo(
+            **{**vars(requests["agent"]), "agent_name": "other", "dst_port": 5556}
+        )
+        peer = mgr.decode_kv_args_table["agent"]
+        peer.decode_tp_rank = 0
+        peer.staging_total_size = 4096
+        peer.dst_kv_item_len = 4
+        mgr.decode_kv_args_table["other"] = SimpleNamespace(
+            **{**vars(peer), "decode_tp_rank": 1, "staging_base_ptr": 0xA000}
+        )
+        return mgr
+
+    def _attach_staging_source(self, mgr, agent, ptr, size):
+        """Use the production registration and address translation above a test NIC."""
+        attach_nixl_transport(mgr, agent)
+        mgr._register_staging_memory(ptr, size)
+        for name, peer in mgr.decode_kv_args_table.items():
+            mgr._peers[name] = mgr._import_peer(
+                SimpleNamespace(
+                    agent_name=name,
+                    agent_metadata=name.encode("ascii"),
+                    dst_kv_ptrs=[],
+                    dst_aux_ptrs=[],
+                    dst_state_data_ptrs=[],
+                    dst_kv_mem_kinds=[],
+                    gpu_id=peer.gpu_id,
+                    staging_base_ptr=peer.staging_base_ptr,
+                )
+            )
+
+    def test_staged_fanout_reads_each_head_from_its_own_source_until_done(self):
+        import torch
+
+        from sglang.srt.disaggregation.common import staging_buffer as staging
+
+        # Two pages of two tokens each. Distinct layer, token, head, K/V
+        # values expose an incorrect source offset or a premature slot reuse.
+        keys = [
+            torch.arange(24, dtype=torch.uint8).reshape(6, 2, 2) + i * 32
+            for i in range(2)
+        ]
+        values = [k + 96 for k in keys]
+        pages = [2, 0]
+        payload_size = 32
+        for buf_size, enabled in ((4096, True), (payload_size, True), (4096, False)):
+            overlap = enabled and buf_size > payload_size
+            with self.subTest(buf_size=buf_size, enabled=enabled):
+                mgr = self._two_staged_peers(27)
+                mgr.kv_args.total_kv_head_num = 2
+                mgr.kv_args.page_size = 2
+                mgr.kv_buffer_tensors = dict(
+                    k_buffers=keys, v_buffers=values, page_size=2
+                )
+                # Only device allocation and stream operations are mocked. Use
+                # the torch gather, byte views and NIXL descriptors from production.
+                buf = object.__new__(staging.StagingBuffer)
+                buf.buffer = torch.empty(buf_size, dtype=torch.uint8)
+                buf.device, buf.device_module = buf.buffer.device, torch.cpu
+                buf.gpu_id, buf.data_ptr, buf.size_bytes = (
+                    0,
+                    buf.buffer.data_ptr(),
+                    buf_size,
+                )
+                buf._gather_stream = MagicMock()
+                strategy = MagicMock(staging_buffer=buf)
+
+                strategy.check_ready.return_value = (
+                    True,
+                    0,
+                    128,
+                    0,
+                    128 + payload_size,
+                )
+                mgr._try_create_staging_strategy.return_value = strategy
+                writes, completed, posted, received = {}, [], [], {}
+                notifications = []
+                pending_polls = []
+
+                def init_xfer(op, src, dst, peer):
+                    self.assertEqual(op, "WRITE")
+                    writes[peer] = (src, dst)
+                    return peer
+
+                def finish(peer):
+                    if peer in received:
+                        return
+                    src, _ = writes[peer]
+                    offset = int(src[0, 0]) - buf.get_ptr()
+                    count = int(src[0, 1])
+                    received[peer] = bytes(buf.buffer[offset : offset + count].tolist())
+                    completed.append(peer)
+
+                def state(peer):
+                    if peer not in writes:  # auxiliary last-chunk metadata
+                        return "DONE"
+                    if peer == "agent" and "other" not in completed:
+                        # Force the first poll to observe an active WRITE. In the
+                        # one-slot case it completes on the next poll. Bound the
+                        # delay to make a serial regression fail without hanging.
+                        pending_polls.append(peer)
+                        if len(pending_polls) <= (3 if overlap else 1):
+                            return "PROC"
+                    finish(peer)
+                    return "DONE"
+
+                agent = StagingFakeAgent()
+                agent.get_xfer_descs = lambda desc, kind: desc
+                agent.initialize_xfer = init_xfer
+                agent.transfer = lambda peer: posted.append(peer) or "PROC"
+                agent.check_xfer_state = state
+                self._attach_staging_source(mgr, agent, buf.get_ptr(), buf_size)
+                mgr.send_aux.side_effect = lambda peer, *_: [
+                    NixlHandle(xfer=f"aux-{peer}")
+                ]
+                mgr.send_chunk_ready.side_effect = lambda **kw: notifications.append(
+                    (kw["writer_id"], kw["writer_id"] in received, kw["targets"])
+                )
+                chunk = self._make_chunk(27, pages, is_last_chunk=True)
+                with (
+                    patch.object(staging, "_USE_TRITON_STAGING", False),
+                    patch.object(
+                        staging, "device_stream_context", return_value=nullcontext()
+                    ),
+                ):
+                    self._run_staging_worker(
+                        mgr, [chunk], staging_buffer=buf, overlap=enabled
+                    )
+
+                self.assertEqual(posted, ["agent", "other"])
+                self.assertEqual(completed, ["other", "agent"] if overlap else posted)
+                self.assertEqual(
+                    [int(writes[peer][0][0, 0]) - buf.get_ptr() for peer in posted],
+                    [0, payload_size if overlap else 0],
+                )
+                self.assertEqual(len(agent.register_memory_calls), 1)
+                for rank, peer in enumerate(posted):
+                    expected = torch.cat(
+                        [t[[4, 5, 0, 1], rank].flatten() for t in keys + values]
+                    )
+                    self.assertEqual(received[peer], bytes(expected.tolist()))
+                    self.assertEqual(
+                        int(writes[peer][1][0, 0]),
+                        mgr.decode_kv_args_table[peer].staging_base_ptr + 128,
+                    )
+                self.assertEqual([n[0] for n in notifications], completed)
+                self.assertCountEqual(
+                    notifications,
+                    [
+                        ("agent", True, [("127.0.0.1", 5555)]),
+                        ("other", True, [("127.0.0.1", 5556)]),
+                    ],
+                )
+                self.assertEqual(
+                    [c.args[0] for c in mgr.send_aux.call_args_list], posted
+                )
+                self.assertEqual(mgr.request_status[27], KVPoll.Success)
+
+    def test_staged_writers_stay_within_the_decode_reservation(self):
+        import torch
+
+        from sglang.srt.disaggregation.common import staging_buffer as staging
+
+        mgr = self._two_staged_peers(38)
+        agent = StagingFakeAgent()
+        self._attach_staging_source(mgr, agent, 0x2000, 64)
+        mgr.attn_tp_size = mgr.kv_args.total_kv_head_num = 2
+        kv = torch.empty((2, 1, 4), dtype=torch.uint8)
+        mgr.kv_buffer_tensors = dict(k_buffers=[kv], v_buffers=[kv], page_size=2)
+        req = mgr.transfer_infos[38]["agent"]
+        dst = mgr.decode_kv_args_table["agent"]
+        dst.decode_tp_size = 1
+        chunk = self._make_chunk(38, [0], False)
+        source = MagicMock()
+        source.fits.return_value = True
+        source.get_ptr.return_value = 0x2000
+        strategy = MagicMock(staging_buffer=source)
+
+        def transfer(offset, end):
+            strategy.check_ready.return_value = (True, 0, offset, 1, end)
+            return mgr._do_staging_transfer(
+                strategy, chunk, chunk.prefill_kv_indices, req, dst, source
+            )
+
+        with patch.object(staging, "gather_all_layers_to_staging") as gather:
+            # The pool has 4096 bytes. Even writer 0 must reject a slot
+            # containing just its own 16 bytes when the two writers need 32.
+            with self.assertRaisesRegex(RuntimeError, "cannot fit chunk"):
+                transfer(128, 144)
+            for offset, end in ((128, 128), (144, 128), (128, 4097), (-1, 31)):
+                with (
+                    self.subTest(offset=offset, end=end),
+                    self.assertRaises(ValueError),
+                ):
+                    transfer(offset, end)
+            gather.assert_not_called()
+            self.assertEqual(agent.initialize_xfer_calls, [])
+            gather.return_value = 15
+            with self.assertRaisesRegex(RuntimeError, "gathered 15 bytes, expected 16"):
+                transfer(128, 160)
+            self.assertEqual(agent.initialize_xfer_calls, [])
+            gather.return_value = 16
+            for rank in range(2):
+                mgr.kv_args.engine_rank = rank
+                handle, deferred, chunk_idx = transfer(128, 160)
+                self.assertEqual(
+                    ([h.xfer for h in handle], deferred, chunk_idx),
+                    (["handle"], False, 0),
+                )
+                dst_desc, _ = agent.get_xfer_descs_calls[-1]
+                self.assertEqual(
+                    dst_desc.tolist(),
+                    [[dst.staging_base_ptr + 128 + rank * 16, 16, dst.gpu_id]],
+                )
+
+            # A rejected post can leave bytes in flight. Even a later DONE from
+            # the low-level agent must not supersede the transport's failed result.
+            from sglang.srt.disaggregation.nixl.conn import _NixlPostError
+
+            agent.transfer = MagicMock(
+                side_effect=RuntimeError("rejected after create")
+            )
+            with self.assertRaises(_NixlPostError) as rejected:
+                transfer(128, 160)
+            handle = rejected.exception.xfer_handle
+            self.assertIsInstance(handle, NixlHandle)
+            self.assertEqual(handle.xfer, "handle")
+            agent.check_xfer_state = MagicMock(return_value="DONE")
+            self.assertFalse(mgr._staging_sources_settled([handle]))
+            agent.check_xfer_state.assert_not_called()
+            # An unreadable status on an accepted post has the same effect.
+            agent.transfer = MagicMock(return_value="PROC")
+            agent.check_xfer_state.side_effect = RuntimeError("peer disappeared")
+            handles, _, _ = transfer(128, 160)
+            self.assertFalse(mgr._staging_sources_settled(handles))
+            agent.check_xfer_state.side_effect = None
+            self.assertFalse(mgr._staging_sources_settled(handles))
+            agent.check_xfer_state.assert_called_once()
+
+    def _two_room_fanout(self, room):
+        mgr = self._two_staged_peers(room)
+        next_room = room + 1
+        mgr.transfer_infos[next_room] = {
+            name: TransferInfo(**{**vars(req), "room": next_room})
+            for name, req in mgr.transfer_infos[room].items()
+        }
+        mgr.request_status[next_room] = KVPoll.WaitingForInput
+        mgr.req_to_decode_prefix_len[next_room] = 0
+        mgr._reload_invalidated_peers = MagicMock()
+        mgr._staging_source_slice = MagicMock(return_value=(0, 1, 32))
+        buffer = MagicMock()
+        buffer.get_size.return_value = 4096
+        strategy = MagicMock(staging_buffer=buffer)
+        strategy.check_ready.return_value = (True, 0, 0, 0, 32)
+        mgr._try_create_staging_strategy.return_value = strategy
+        return mgr, buffer, strategy
+
+    def test_staged_fanout_notifies_fast_peer_before_gathering_the_next(self):
+        room = 37
+        mgr, buffer, _ = self._two_room_fanout(room)
+        events = []
+
+        def send(peer, *_args, staging_buffer, **_kwargs):
+            self.assertIs(staging_buffer, buffer)
+            events.append(("gather", peer))
+            return [peer]
+
+        mgr.send_kvcache_staged = send
+        mgr.send_chunk_ready.side_effect = lambda **kw: events.append(
+            ("ready", kw["writer_id"])
+        )
+        self._run_staging_worker(
+            mgr, [self._make_chunk(room, [0], True)], staging_buffer=buffer
+        )
+        self.assertEqual(
+            events,
+            [
+                ("gather", "agent"),
+                ("ready", "agent"),
+                ("gather", "other"),
+                ("ready", "other"),
+            ],
+        )
+        buffer.view.assert_not_called()
+        self.assertEqual(mgr.request_status[room], KVPoll.Success)
+
+    def test_staged_fanout_progresses_across_opposite_per_peer_watermarks(self):
+        # Each decode rank has one slot. The second reservation becomes
+        # writable only after that rank scatters the first from CHUNK_READY.
+        rooms = (30, 31)
+        mgr, buffer, strategy = self._two_room_fanout(rooms[0])
+        order = {"agent": list(rooms), "other": list(reversed(rooms))}
+        delivered = []
+        writes = []
+        completed_aux = []
+
+        def ready(req, _start, _count, *, session_id):
+            if strategy.check_ready.call_count > 16:
+                raise AssertionError("staging worker made no progress")
+            active = order[session_id]
+            return bool(active and active[0] == req.room), 0, 0, 0, 32
+
+        def chunk_ready(*, room, writer_id, **kwargs):
+            self.assertEqual(order[writer_id].pop(0), room)
+            delivered.append((room, writer_id))
+
+        def send(peer, indices, *args, **kwargs):
+            transfer = int(indices[0]), peer
+            writes.append(transfer)
+            return [("kv", *transfer)]
+
+        def state(handle):
+            kind, room, peer = handle
+            if kind == "aux":
+                completed_aux.append((room, peer))
+            return DONE
+
+        def status(*, bootstrap_room, status, **kwargs):
+            self.assertEqual(status, KVPoll.Success)
+            for peer in order:
+                self.assertIn((bootstrap_room, peer), delivered)
+                self.assertIn((bootstrap_room, peer), completed_aux)
+
+        strategy.check_ready.side_effect = ready
+        mgr.send_kvcache_staged = send
+        mgr.send_chunk_ready.side_effect = chunk_ready
+        mgr.send_aux.side_effect = lambda peer, room, *_: [("aux", room, peer)]
+        mgr.send_kv_status_message.side_effect = status
+        mgr.transport.status.side_effect = state
+        chunks = [self._make_chunk(room, [room], True) for room in rooms]
+        for chunk in chunks:
+            chunk.prefill_aux_index = chunk.room
+        self._run_staging_worker(mgr, chunks, staging_buffer=buffer)
+        expected = [(room, peer) for room in rooms for peer in order]
+        self.assertCountEqual(writes, expected)
+        self.assertCountEqual(delivered, expected)
+        self.assertCountEqual(
+            [(c.args[1], c.args[0]) for c in mgr.send_aux.call_args_list], expected
+        )
+        self.assertEqual(mgr.send_kv_status_message.call_count, len(rooms))
+        self.assertTrue(all(mgr.request_status[r] == KVPoll.Success for r in rooms))
+        self.assertFalse(mgr._staging_outstanding)
+
+    def test_staged_fanout_sends_last_chunk_aux_when_one_peer_has_no_pages(self):
+        room = 33
+        mgr, buffer, strategy = self._two_room_fanout(room)
+        mgr.transfer_infos[room]["agent"].dst_kv_indices = np.array([], dtype=np.int32)
+        mgr.send_kvcache_staged = MagicMock(return_value=["kv-other"])
+        self._run_staging_worker(
+            mgr, [self._make_chunk(room, [0], True)], staging_buffer=buffer
+        )
+        self.assertEqual(
+            [c.kwargs["session_id"] for c in strategy.check_ready.call_args_list],
+            ["other"],
+        )
+        mgr.send_kvcache_staged.assert_called_once()
+        self.assertEqual(mgr.send_kvcache_staged.call_args.args[0], "other")
+        self.assertEqual(mgr.send_chunk_ready.call_args.kwargs["writer_id"], "other")
+        self.assertCountEqual(
+            [c.args[0] for c in mgr.send_aux.call_args_list], ["agent", "other"]
+        )
+        self.assertEqual(mgr.request_status[room], KVPoll.Success)
+
+    def test_staged_fanout_rejects_invalid_peer_with_pending_reservation(self):
+        mgr, buffer, strategy = self._two_room_fanout(32)
+        mgr.decode_kv_args_table["agent"].unified_layout_error = "rejected peer layout"
+
+        def ready(req, *args, **kwargs):
+            if strategy.check_ready.call_count > 4:
+                raise AssertionError("worker kept waiting for incompatible peer")
+            return req.agent_name != "agent", 0, -1, 0, 32
+
+        strategy.check_ready.side_effect = ready
+        mgr.send_kvcache_staged = MagicMock()
+        self._run_staging_worker(
+            mgr, [self._make_chunk(32, [0], True)], staging_buffer=buffer
+        )
+        self.assertEqual(mgr.failure_records[32], "rejected peer layout")
+        mgr.send_kvcache_staged.assert_not_called()
+        mgr.send_aux.assert_not_called()
+
+    @staticmethod
+    def _cpu_staging_source():
+        # Backing memory is shared by views of this source, independent across
+        # allocations. The POST fake may inspect these bytes much later.
+        raw = memoryview(bytearray(512))
+        return SimpleNamespace(
+            raw=raw,
+            get_ptr=lambda: id(raw.obj),
+            get_size=lambda: len(raw),
+            view=lambda offset, size: SimpleNamespace(
+                raw=raw[offset : offset + size], get_ptr=lambda: id(raw.obj) + offset
+            ),
+        )
+
+    def test_staged_fanout_keeps_source_after_ambiguous_post(self):
+        from sglang.srt.disaggregation.nixl.conn import _NixlPostError
+
+        room, next_room = 34, 35
+        for deferred_release in (False, True):
+            with self.subTest(deferred_release=deferred_release):
+                mgr, _, _ = self._two_room_fanout(room)
+                mgr.enable_deferred_decode_kv_release = deferred_release
+                mgr.poison_deferred_ack_room = MagicMock()
+                mgr._maybe_ack_drained_abort = MagicMock()
+                source = self._cpu_staging_source()
+                spare = self._cpu_staging_source()
+                mgr._staging_ctx.buffers = [source, spare]
+                mgr._allocate_staging_buffers = MagicMock(
+                    side_effect=AssertionError("runtime GPU allocation")
+                )
+                posted = {}
+                completed = []
+
+                def send(peer, indices, *_args, staging_buffer, **_kwargs):
+                    r = int(indices[0])
+                    payload = bytes([r, int(peer == "other")]) * 16
+                    window = staging_buffer.raw[: len(payload)]
+                    window[:] = payload
+                    posted[r, peer] = (window, payload)
+                    if r == room and peer == "other":
+                        raise _NixlPostError("partially posted", (r, peer))
+                    return [(r, peer)]
+
+                def state(handle):
+                    if handle == (room, "other"):
+                        return Result(Status.FAILED, reason="injected status failure")
+                    if handle == (room, "agent") and (room, "other") not in posted:
+                        return Result(Status.PENDING)
+                    if handle in posted:
+                        completed.append(handle)
+                    return DONE
+
+                mgr.send_kvcache_staged = send
+                mgr.transport.status.side_effect = state
+                chunks = [self._make_chunk(r, [r], True) for r in (room, next_room)]
+                self._run_staging_worker(
+                    mgr, chunks, staging_buffer=source, spare=spare
+                )
+                self.assertEqual(mgr.request_status[room], KVPoll.Failed)
+                self.assertEqual(mgr.request_status[next_room], KVPoll.Success)
+                self.assertIn((room, "agent"), completed)
+                self.assertEqual(mgr._staging_outstanding[room], 1)
+                mgr._allocate_staging_buffers.assert_not_called()
+                self.assertEqual(len(mgr._staging_ctx.buffers), 2)
+                self.assertIs(mgr._staging_ctx.buffers[0], source)
+                self.assertIs(mgr._staging_ctx.buffers[1], spare)
+                mgr.poison_deferred_ack_room.assert_called_once_with(room)
+                self.assertNotIn(
+                    (room,),
+                    [c.args for c in mgr._maybe_ack_drained_abort.call_args_list],
+                )
+                self.assertCountEqual(
+                    [
+                        (c.kwargs["room"], c.kwargs["writer_id"])
+                        for c in mgr.send_chunk_ready.call_args_list
+                    ],
+                    [(next_room, "agent"), (next_room, "other")],
+                )
+                # Re-read the ambiguous WRITE's source after a complete healthy
+                # room. A GPU/NIC could still be reading it at this time.
+                ambiguous_window, expected = posted[room, "other"]
+                self.assertIs(ambiguous_window.obj, source.raw.obj)
+                self.assertEqual(bytes(ambiguous_window), expected)
+                for peer in ("agent", "other"):
+                    self.assertIs(posted[next_room, peer][0].obj, spare.raw.obj)
+                mgr.send_kv_status_message.assert_called_once()
+                self.assertEqual(
+                    mgr.send_kv_status_message.call_args.kwargs["bootstrap_room"],
+                    next_room,
+                )
+                self.assertEqual(
+                    mgr.send_kv_status_message.call_args.kwargs["status"],
+                    KVPoll.Success,
+                )
+
+    def test_fanout_retains_unsettled_staging_across_rooms(self):
+        from sglang.srt.disaggregation.nixl.conn import _NixlPostError
+
+        first, second, blocked, recovered = 28, 29, 30, 31
+        mgr, _, _ = self._two_room_fanout(first)
+        for room in (blocked, recovered):
+            mgr.transfer_infos[room] = {
+                name: TransferInfo(**{**vars(req), "room": room})
+                for name, req in mgr.transfer_infos[first].items()
+            }
+            mgr.request_status[room] = KVPoll.WaitingForInput
+            mgr.req_to_decode_prefix_len[room] = 0
+        mgr.poison_deferred_ack_room = MagicMock()
+        source, spare = self._cpu_staging_source(), self._cpu_staging_source()
+        mgr._allocate_staging_buffers = MagicMock(
+            side_effect=AssertionError("runtime GPU allocation")
+        )
+        posted = {}
+
+        def send(peer, indices, *_args, staging_buffer, **_kwargs):
+            room = int(indices[0])
+            window = staging_buffer.raw[:8]
+            window[:] = bytes([room]) * 8
+            if room == first and peer == "other":
+                raise RuntimeError("could not create second peer's transfer")
+            posted[room, peer] = window
+            if room == second:
+                raise _NixlPostError("rejected by backend", (room, peer))
+            return [(room, peer)]
+
+        def state(handle):
+            if (
+                handle == (first, "agent")
+                and mgr.request_status[blocked] != KVPoll.Failed
+            ):
+                return Result(Status.PENDING)
+            if handle == (second, "agent"):
+                # A terminal/error or stale handle on the rejected POST never
+                # permits reuse. It can remain unrecoverable after reconnect.
+                return Result(Status.FAILED, reason="backend error at status poll")
+            return DONE
+
+        mgr.send_kvcache_staged = send
+        mgr.transport.status.side_effect = state
+        rooms = (first, second, blocked, recovered)
+        chunks = [self._make_chunk(r, [r], True) for r in rooms]
+        with patch("sglang.srt.disaggregation.nixl.conn.NIXL_ERR_SETTLE_TIMEOUT_S", 0):
+            self._run_staging_worker(mgr, chunks, staging_buffer=source, spare=spare)
+        self.assertEqual(
+            [mgr.request_status[r] for r in rooms],
+            [KVPoll.Failed] * 3 + [KVPoll.Success],
+        )
+        mgr._allocate_staging_buffers.assert_not_called()
+        self.assertEqual(
+            list(posted),
+            [
+                (first, "agent"),
+                (second, "agent"),
+                (recovered, "agent"),
+                (recovered, "other"),
+            ],
+        )
+        self.assertIs(posted[first, "agent"].obj, source.raw.obj)
+        self.assertIs(posted[second, "agent"].obj, spare.raw.obj)
+        self.assertEqual(bytes(posted[second, "agent"]), bytes([second]) * 8)
+        self.assertIs(posted[recovered, "agent"].obj, source.raw.obj)
+        self.assertCountEqual(
+            [c.args for c in mgr.poison_deferred_ack_room.call_args_list],
+            [(first,), (second,)],
+        )
+        self.assertEqual(
+            [
+                (c.kwargs["bootstrap_room"], c.kwargs["status"])
+                for c in mgr.send_kv_status_message.call_args_list
+            ],
+            [(blocked, KVPoll.Failed), (recovered, KVPoll.Success)],
+        )
+
+    def test_replicated_heads_and_partial_fit(self):
+        import torch
+
+        mgr = self._two_staged_peers(27)
+        mgr.kv_args.total_kv_head_num = 2
+        kv = torch.empty(2, 2, 8, dtype=torch.uint8)
+        mgr.kv_buffer_tensors = dict(k_buffers=[kv], v_buffers=[kv], page_size=1)
+        requests = mgr.transfer_infos[27]
+        for rank, name in enumerate(("agent", "other", "third", "fourth")):
+            requests[name] = TransferInfo(
+                **{**vars(requests["agent"]), "agent_name": name}
+            )
+            mgr.decode_kv_args_table[name] = SimpleNamespace(
+                **{
+                    **vars(mgr.decode_kv_args_table["agent"]),
+                    "decode_tp_rank": rank,
+                    "decode_tp_size": 4,
+                }
+            )
+        peers = list(requests.values())
+        chunk = self._make_chunk(27, [0], False)
+        buf = MagicMock()
+        buf.get_size.return_value = 32
+        buf.view.side_effect = lambda off, size: (off, size)
+        # Two KV heads replicated across four peers. No three- or four-peer
+        # plan fits, but the last pair can still overlap after previous WRITEs drain.
+        self.assertEqual(mgr._staging_views(buf, chunk, peers), {})
+        self.assertEqual(mgr._staging_views(buf, chunk, peers[1:]), {})
+        self.assertEqual(
+            mgr._staging_views(buf, chunk, peers[2:]),
+            {"third": (0, 16), "fourth": (16, 16)},
+        )
+        buf.get_size.return_value = 16
+        self.assertEqual(mgr._staging_views(buf, chunk, peers[2:]), {})
+
+    def test_incomplete_plan_fails_before_second_gather(self):
+        room = 37
+        mgr, buffer, _ = self._two_room_fanout(room)
+        mgr._staging_views = MagicMock(return_value={"agent": buffer})
+        mgr.send_kvcache_staged = MagicMock(return_value=["first"])
+        mgr.transport.status.side_effect = [Result(Status.PENDING), DONE]
+        self._run_staging_worker(
+            mgr, [self._make_chunk(room, [0], False)], staging_buffer=buffer
+        )
+        self.assertEqual(mgr.send_kvcache_staged.call_count, 1)
+        self.assertEqual(mgr.request_status[room], KVPoll.Failed)
+
+    def test_last_staging_chunk_waits_for_earlier_peer_before_room_success(self):
+        for outcome in ("ready", "oversized", "abort"):
+            with self.subTest(outcome=outcome):
+                room = 27
+                mgr = self._two_staged_peers(room)
+                # Exercise the same per-stage held flag consulted by PP0.
+                from sglang.srt.disaggregation.common.conn import _pp_held_key
+                from sglang.srt.disaggregation.pp_consensus_store import (
+                    PPConsensusStore,
+                )
+
+                with (
+                    patch.object(PPConsensusStore, "_init_zmq"),
+                    patch.object(PPConsensusStore, "_worker_loop"),
+                ):
+                    store = PPConsensusStore(2, 0, None)
+                store[room] = mgr.request_status[room]
+                mgr.request_status = store
+                mgr._staging_lock = threading.Lock()
+                first = self._make_chunk(room, [1], is_last_chunk=False)
+                last = self._make_chunk(room, [2], is_last_chunk=True)
+                last.index_slice = slice(1, 2)
+                events = []
+                posts = []
+                waits = 0
+
+                def check_ready(req, index, num_pages, session_id):
+                    nonlocal waits
+                    if req.agent_name == "other" and index == 0:
+                        waits += 1
+                        self.assertEqual(store[_pp_held_key(room)], 1)
+                        if waits < 3:
+                            if waits == 2 and outcome == "abort":
+                                # After decode's waiting timeout, its ABORT must
+                                # still reach a live prefill room.
+                                mgr._handle_abort_notification(
+                                    [b"ABORT", str(room).encode("ascii")]
+                                )
+                            return False, index, -1, 0, -1
+                        if outcome == "oversized":
+                            return (
+                                False,
+                                index,
+                                FakeStagingAllocator.ALLOC_OVERSIZED,
+                                0,
+                                -1,
+                            )
+                    return True, index, 0, 0, 128
+
+                def post(peer, indices, *_args, **_kwargs):
+                    index = int(indices[0]) - 1
+                    posts.append((peer, index))
+                    return [f"{peer}-{index}"]
+
+                mgr._try_create_staging_strategy.return_value = SimpleNamespace(
+                    check_ready=check_ready
+                )
+                mgr._reload_invalidated_peers = MagicMock()
+                mgr.send_kvcache_staged = post
+                mgr.send_chunk_ready.side_effect = lambda **kw: events.append(
+                    ("chunk", kw["writer_id"], kw["chunk_idx"])
+                )
+                mgr.send_kv_status_message.side_effect = lambda **kw: events.append(
+                    ("status", kw["status"])
+                )
+                self._run_staging_worker(mgr, [first, last])
+                expected = [("agent", 0), ("agent", 1), ("other", 1)]
+                if outcome == "ready":
+                    expected.append(("other", 0))
+                self.assertEqual(posts, expected)
+                self.assertCountEqual(
+                    [c.args[0] for c in mgr.send_aux.call_args_list], ["agent", "other"]
+                )
+                status = KVPoll.Success if outcome == "ready" else KVPoll.Failed
+                self.assertEqual(mgr.request_status[room], status)
+                statuses = [] if outcome == "abort" else [("status", status)]
+                self.assertEqual(
+                    events, [("chunk", peer, idx) for peer, idx in expected] + statuses
+                )
+                self.assertEqual(mgr._staging_outstanding.get(room, 0), 0)
+                self.assertEqual(store[_pp_held_key(room)], 0)
+                if outcome == "ready":
+                    self.assertNotIn(room, mgr.transfer_infos)
 
     def test_early_send_wait_event_is_synchronized_before_the_staging_gather(self):
         """With staging on, the wait precedes the staging strategy build.
