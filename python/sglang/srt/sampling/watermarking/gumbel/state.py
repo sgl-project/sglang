@@ -487,6 +487,35 @@ class WatermarkState:
             out=buffers.temps[:bs],
         )
 
+    def _ensure_pivot_buffers(
+        self, num_rows: int, vocab_size: int
+    ) -> dict[str, torch.Tensor]:
+        from sglang.kernels.ops.sampling.textseal_selector import (
+            watermark_selector_num_splits,
+        )
+
+        p_sz = num_rows * watermark_selector_num_splits(vocab_size)
+        bufs = getattr(self, "_pivot_buffers", None)
+        if (
+            bufs is None
+            or bufs["split_max"].numel() < p_sz
+            or bufs["tau_u_buf"].numel() < num_rows
+        ):
+            dev = self.token_ids.device
+            bufs = {
+                "split_max": torch.empty((p_sz,), dtype=torch.float32, device=dev),
+                "split_max_u": torch.empty((p_sz,), dtype=torch.int32, device=dev),
+                "split_sum_exp": torch.empty((p_sz,), dtype=torch.float32, device=dev),
+                "tau_u_buf": torch.empty((num_rows,), dtype=torch.int32, device=dev),
+                "max_tie_buf": torch.empty((num_rows,), dtype=torch.int32, device=dev),
+                "row_max_buf": torch.empty(
+                    (num_rows,), dtype=torch.float32, device=dev
+                ),
+                "active_out": torch.empty((num_rows,), dtype=torch.bool, device=dev),
+            }
+            self._pivot_buffers = bufs
+        return bufs
+
     def _can_use_unsorted_triton(
         self, logits: torch.Tensor, sampling_info: SamplingBatchInfo
     ) -> bool:
@@ -605,6 +634,7 @@ class WatermarkState:
                 partial_scores=partial_scores,
                 partial_token_ids=partial_token_ids,
                 output_token_ids=output_token_ids,
+                **self._ensure_pivot_buffers(num_rows, logits.shape[1]),
             )
             return context_hashes, eligible & (selected_tokens >= 0)
         keys_b, mixing_thresholds = self._dual_key_rows(req_pool_indices)
@@ -768,10 +798,10 @@ class WatermarkState:
                 sampling_info.top_ks,
                 context_hashes,
                 eligible,
-                record_context=use_unsorted,
+                record_context=False,
             )
             if use_unsorted:
-                force_watermark_tokens_unsorted_triton(
+                selected_tokens = force_watermark_tokens_unsorted_triton(
                     logits=logits,
                     context_hashes=context_hashes,
                     eligible=eligible,
@@ -784,24 +814,25 @@ class WatermarkState:
                     partial_token_ids=partial_token_ids,
                     output_token_ids=output_token_ids,
                 )
-                return
-            selected_tokens = force_watermark_tokens_pivot_triton(
-                logits=logits,
-                context_hashes=context_hashes,
-                eligible=eligible,
-                temperatures=sampling_info.temperatures,
-                keys=keys,
-                keys_b=keys_b,
-                mixing_thresholds=mixing_thresholds,
-                top_ks=sampling_info.top_ks,
-                top_ps=sampling_info.top_ps,
-                min_ps=sampling_info.min_ps,
-                max_probability=self.max_probability,
-                rows_per_config=1,
-                partial_scores=partial_scores,
-                partial_token_ids=partial_token_ids,
-                output_token_ids=output_token_ids,
-            )
+            else:
+                selected_tokens = force_watermark_tokens_pivot_triton(
+                    logits=logits,
+                    context_hashes=context_hashes,
+                    eligible=eligible,
+                    temperatures=sampling_info.temperatures,
+                    keys=keys,
+                    keys_b=keys_b,
+                    mixing_thresholds=mixing_thresholds,
+                    top_ks=sampling_info.top_ks,
+                    top_ps=sampling_info.top_ps,
+                    min_ps=sampling_info.min_ps,
+                    max_probability=self.max_probability,
+                    rows_per_config=1,
+                    partial_scores=partial_scores,
+                    partial_token_ids=partial_token_ids,
+                    output_token_ids=output_token_ids,
+                    **self._ensure_pivot_buffers(logits.shape[0], logits.shape[1]),
+                )
             record_watermark_contexts_triton(
                 self.watermarked_context_hashes,
                 self.num_watermarked_contexts,
