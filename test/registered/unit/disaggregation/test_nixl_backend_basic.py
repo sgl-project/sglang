@@ -974,6 +974,18 @@ class TestNixlNodeFailure(CustomTestCase):
         self.assertNotIn(5, mgr.failure_records)
         self.assertEqual(mgr.heartbeat_failures, {"10.0.0.2:8998": 1})
 
+    def test_heartbeat_preserves_success_published_before_taking_status_lock(self):
+        mgr = self._make_manager()
+        addr = "10.0.0.1:8998"
+        mgr.addr_to_rooms_tracker[addr] = {3}
+        with patch.object(mgr, "_status_lock") as lock:
+            lock.__enter__.side_effect = lambda: mgr.request_status.update(
+                {3: KVPoll.Success}
+            )
+            mgr._handle_node_failure(addr)
+        self.assertEqual(mgr.request_status[3], KVPoll.Success)
+        self.assertNotIn(3, mgr.failure_records)
+
     def test_a_prefill_reached_again_after_a_loss_needs_its_misses_again(self):
         """A prefill dropped after max_failures missed heartbeats, then reached
         again by a new request, is dropped again only after as many: one

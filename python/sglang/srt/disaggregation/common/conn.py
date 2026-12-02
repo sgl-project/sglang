@@ -2510,6 +2510,11 @@ class CommonKVManager(BaseKVManager):
         t.start()
         return t
 
+    def _fail_decode_room_locked(self, room: int, reason: str) -> None:
+        """Fail a live decode room while holding the same lock as clear()."""
+        self.record_failure(room, reason)
+        self.request_status[room] = KVPoll.Failed
+
     def _on_heartbeat_success(self, bootstrap_addr: str):
         """Hook called on successful heartbeat. Override for backend-specific cleanup."""
         pass
@@ -2548,15 +2553,17 @@ class CommonKVManager(BaseKVManager):
 
         affected_rooms = []
         for room in possible_affected_rooms:
-            if (
-                room in self.request_status
-                and self.check_status(room) != KVPoll.Success
-            ):
-                self.record_failure(
+            with self._status_lock:
+                if self.request_status.get(room) in (
+                    None,
+                    KVPoll.Success,
+                    KVPoll.Failed,
+                ):
+                    continue
+                self._fail_decode_room_locked(
                     room,
                     f"Lost connection with prefill instance (bootstrap_addr: {failed_bootstrap_addr})",
                 )
-                self.update_status(room, KVPoll.Failed)
                 affected_rooms.append(room)
 
         logger.error(

@@ -1949,43 +1949,22 @@ class MoriKVManager(CommonKVManager):
         data_length = struct.unpack(">I", msg[4])[0]
         data = msg[5]
 
-        if len(data) != data_length:
-            logger.error(f"AUX_DATA length mismatch for bootstrap_room {room}")
-            return
-
-        try:
-            with self._status_lock:
-                # clear() removes the room under this lock, before the scheduler
-                # can hand its slot to another request: a late row stops here.
-                status = self.request_status.get(room)
-                if status is None:
-                    return
-                if status == KVPoll.Failed:
-                    # Its rows no longer matter; keep the marker set so the
-                    # metadata gate releases the room.
-                    self._write_room_marker(room, aux_index)
-                    return
+        with self._status_lock:
+            # clear() removes the room under this lock before its slot can be reused.
+            status = self.request_status.get(room)
+            if status is None or status == KVPoll.Failed:
+                return
+            try:
+                if len(data) != data_length:
+                    raise ValueError(
+                        f"expected {data_length} bytes, received {len(data)}"
+                    )
                 AuxDataCodec.deserialize_data_to_buffer(
                     self.kv_args, buffer_index, aux_index, data
                 )
-        except ValueError as exc:
-            logger.error(f"Dropped AUX_DATA for bootstrap_room {room}: {exc}")
-            # The row stays unwritten: fail the room, or the decode commits it.
-            self.record_failure(room, f"AUX_DATA rejected: {exc}")
-            self.update_status(room, KVPoll.Failed)
-            with self._status_lock:
-                if room in self.request_status:
-                    # The marker row may never come: write it so the metadata
-                    # gate stops waiting and fails the room.
-                    self._write_room_marker(room, aux_index)
-
-    def _write_room_marker(self, room: int, aux_index: int) -> None:
-        AuxDataCodec.deserialize_data_to_buffer(
-            self.kv_args,
-            len(self._required_aux_item_lens()) - 1,
-            aux_index,
-            struct.pack("Q", room),
-        )
+            except ValueError as exc:
+                logger.error(f"Dropped AUX_DATA for bootstrap_room {room}: {exc}")
+                self._fail_decode_room_locked(room, f"AUX_DATA rejected: {exc}")
 
     def _submit_kv_transfer(
         self,
@@ -2186,8 +2165,6 @@ class MoriKVSender(CommonKVSender):
 
 class MoriKVReceiver(CommonKVReceiver):
     def dropped_aux_row(self) -> bool:
-        # A Mori decode marks a room Failed after Success only for a dropped
-        # AUX_DATA row; clear() pops the status, so nothing goes stale.
         return self.kv_mgr.request_status.get(self.bootstrap_room) == KVPoll.Failed
 
 

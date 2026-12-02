@@ -3084,31 +3084,32 @@ class TestAscendHybridLayerSplitMetadata(CustomTestCase):
 
 class TestMetadataGateDroppedAuxRow(CustomTestCase):
     def test_gate_fails_a_room_whose_aux_row_was_dropped(self):
-        """A receiver that cached Success must not commit a dropped row once the
-        room marker lands."""
-        buffers = SimpleNamespace(bootstrap_room=torch.tensor([[9], [9], [0]]))
+        """A rejected row fails even when the room marker is still zero."""
+        buffers = SimpleNamespace(bootstrap_room=torch.tensor([[9], [9], [0], [0]]))
         decode_reqs = [
             SimpleNamespace(
                 req=SimpleNamespace(bootstrap_host="127.0.0.1"),
                 metadata_buffer_index=index,
                 kv_receiver=SimpleNamespace(dropped_aux_row=lambda d=dropped: d),
             )
-            for index, dropped in enumerate((False, True, True))
+            for index, dropped in enumerate((False, True, True, False))
         ]
-        polls = [int(KVPoll.Success)] * 3
+        polls = [int(KVPoll.Success)] * len(decode_reqs)
         _apply_metadata_gate(polls, decode_reqs, buffers)
         self.assertEqual(
             polls,
-            [int(KVPoll.Success), int(KVPoll.Failed), int(KVPoll.Transferring)],
+            [
+                int(KVPoll.Success),
+                int(KVPoll.Failed),
+                int(KVPoll.Failed),
+                int(KVPoll.Transferring),
+            ],
         )
 
 
 class TestMoriDroppedAuxRow(CustomTestCase):
     def test_dropped_row_fails_the_room_and_late_rows_keep_to_owned_slots(self):
-        """A dropped row fails its room and writes its marker at once, so the
-        metadata gate never waits on rows that may not come. A failed room's
-        later rows only keep its marker set, and a cleared room's rows never
-        land, as its slot may belong to another request by then."""
+        """Reject a row while its room owns the slot and ignore later writes."""
         stub = mori_stub()
         if stub is not None:
             stub.start()
@@ -3127,36 +3128,51 @@ class TestMoriDroppedAuxRow(CustomTestCase):
             aux_item_lens=[8, 8],
         )
         manager.request_status = {
-            7: KVPoll.Success,
+            0: KVPoll.Success,
             11: KVPoll.Success,
             13: KVPoll.Failed,
+            15: KVPoll.Success,
         }
         manager.failure_records = {}
         manager.failure_lock = threading.Lock()
         manager._status_lock = threading.Lock()
         manager.deferred_bootstrap = None
 
-        def receive(room, buffer_index, aux_index, data):
+        def receive(room, buffer_index, aux_index, data, declared_len=None):
             manager._handle_aux_data(
                 [
                     MoriKVManager.AUX_DATA_HEADER,
                     str(room).encode("ascii"),
                     str(buffer_index).encode("ascii"),
                     str(aux_index).encode("ascii"),
-                    struct.pack(">I", len(data)),
+                    struct.pack(
+                        ">I", len(data) if declared_len is None else declared_len
+                    ),
                     data,
                 ]
             )
 
-        receive(7, 0, 0, b"\x01" * 16)
-        self.assertEqual(manager.request_status[7], KVPoll.Failed)
-        # A trailing row of room 7 cannot clear the marker its drop wrote.
-        receive(7, 1, 0, struct.pack("Q", 0))
+        record_failure = manager.record_failure
+
+        def record_while_owned(room, reason):
+            self.assertTrue(manager._status_lock.locked())
+            record_failure(room, reason)
+
+        with patch.object(manager, "record_failure", side_effect=record_while_owned):
+            receive(0, 0, 0, b"\x01" * 16)
+        self.assertEqual(manager.request_status[0], KVPoll.Failed)
+        self.assertIn("AUX_DATA rejected", manager.failure_records[0])
+        receive(0, 1, 0, struct.pack("Q", 0))
         receive(11, 1, 1, struct.pack("Q", 11))
         # Room 9 was cleared and slot 1 now belongs to room 11.
         receive(9, 1, 1, struct.pack("Q", 9))
         receive(13, 0, 2, struct.pack("Q", 5))
-        self.assertEqual((list(rows), list(markers)), ([0, 0, 0], [7, 11, 13]))
+        receive(9, 0, 1, b"\x01" * 16)
+        receive(15, 1, 2, b"", declared_len=8)
+        self.assertEqual(manager.request_status[15], KVPoll.Failed)
+        self.assertIn("expected 8 bytes, received 0", manager.failure_records[15])
+        self.assertNotIn(9, manager.failure_records)
+        self.assertEqual((list(rows), list(markers)), ([0, 0, 0], [0, 11, 0]))
 
 
 if __name__ == "__main__":
