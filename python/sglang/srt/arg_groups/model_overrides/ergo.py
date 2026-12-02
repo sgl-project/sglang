@@ -57,11 +57,13 @@ def _ergo_overrides(server_args: Any, hf_config: Any) -> dict:
         raise ValueError("Ergo with --quantization mxfp4 requires a Blackwell GPU.")
     if cfg.ep_size > 1:
         if cfg.moe_a2a_backend == "none":
-            overrides["moe_a2a_backend"] = "deepep_v2"
+            if not cfg._moe_a2a_backend_explicitly_set:
+                overrides["moe_a2a_backend"] = "deepep_v2"
         elif cfg.moe_a2a_backend != "deepep_v2":
             raise ValueError(
                 "Ergo with --ep-size > 1 requires --moe-a2a-backend deepep_v2 "
-                f"(default); got {cfg.moe_a2a_backend!r}."
+                "(default) or none (all-reduce EP); "
+                f"got {cfg.moe_a2a_backend!r}."
             )
     # Only the target's experts are quantized; by now a draft has inherited
     # --quantization unless the user chose one for it.

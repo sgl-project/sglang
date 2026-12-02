@@ -262,6 +262,13 @@ class ServerArgs:
 
     def __post_init__(self):
         """Leave construction unresolved; launchers and publishers call ``resolve_once``."""
+        self._handle_input_defaults()
+
+    def _handle_input_defaults(self) -> None:
+        if self._moe_a2a_backend_explicitly_set is None:
+            self._moe_a2a_backend_explicitly_set = self.moe_a2a_backend is not None
+        if self.moe_a2a_backend is None:
+            self.moe_a2a_backend = "none"
 
     def resolve_once(self) -> None:
         """Resolve once, preserving declarations across pickling to child processes.
