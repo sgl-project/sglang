@@ -661,7 +661,7 @@ class Req(ReqDllmMixin):
         # capture routed experts
         self.return_routed_experts = return_routed_experts
         self.routed_experts_start_len = routed_experts_start_len
-        self.routed_experts: Optional[torch.Tensor] = (
+        self.routed_experts: Optional[np.ndarray] = (
             None  # cpu tensor: shape (seqlen, topk)
         )
 
