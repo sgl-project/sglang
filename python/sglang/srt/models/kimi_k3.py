@@ -3654,6 +3654,9 @@ class KimiK3LinearModel(nn.Module):
             if (
                 self.kda_dwdp.mla is not None
                 and config.q_lora_rank is not None
+                and not (
+                    get_parallel().dcp_enabled and get_parallel().dcp_replicate_q_proj
+                )
                 and all(
                     self.kda_dwdp.mla.can_bind_pair(
                         self.layers[li].self_attn.q_b_proj,
