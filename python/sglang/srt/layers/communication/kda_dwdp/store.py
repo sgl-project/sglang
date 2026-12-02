@@ -255,39 +255,6 @@ class ShardStore:
         return self.shard.numel() * es, self.slots.numel() * es
 
 
-class HcclShardStore(ShardStore):
-    """Reconstruct one layer at a time with HCCL, on the model stream."""
-
-    def _allocate_shards(self, numel: int) -> None:
-        self.group_size = dist.get_world_size(self.group)
-        self.shard = self.slots.new_empty(numel)
-        max_shard = max(layout.shard_numel for layout in self.layouts)
-        self._gathered = self.shard.new_empty(self.group_size * max_shard)
-        self._ops = [layout.copy_ops(self.group_rank) for layout in self.layouts]
-
-    def copy_unit(self, u: int) -> None:
-        width = self.layouts[u].shard_numel
-        offset = self._unit_offset[u]
-        gathered = self._gathered[: self.group_size * width]
-        dist.all_gather_into_tensor(
-            gathered, self.shard[offset : offset + width], group=self.group
-        )
-        gathered = gathered.view(self.group_size, width)
-        slot = self.slots[0]
-        for op in self._ops[u]:
-            src = gathered[
-                op.src_rank, op.src_offset : op.src_offset + op.rows * op.cols
-            ]
-            dst = slot.as_strided(
-                (op.rows, op.cols), (op.dst_pitch or op.cols, 1), op.dst_offset
-            )
-            dst.copy_(src.view_as(dst))
-
-    def nbytes(self) -> Tuple[int, int]:
-        shard_bytes, slot_bytes = super().nbytes()
-        return shard_bytes, slot_bytes + self._gathered.nbytes
-
-
 def _release(device_id: int, local: VmmReservation, peer_maps: list) -> None:
     if sys.is_finalizing():
         # The driver tears the context down at exit anyway.

@@ -18,7 +18,7 @@ from sglang.srt.layers.communication.kda_dwdp.layout import (
     shard_group_layout,
 )
 from sglang.srt.layers.communication.kda_dwdp.prefetch import SlotPrefetcher
-from sglang.srt.layers.communication.kda_dwdp.store import HcclShardStore, ShardStore
+from sglang.srt.layers.communication.kda_dwdp.store import ShardStore
 from sglang.srt.layers.quantization.unquant import UnquantizedLinearMethod
 from sglang.srt.model_executor.runner_backend_utils.breakable_cuda_graph.breakable_cuda_graph import (
     eager_on_graph,
@@ -80,11 +80,15 @@ class DwdpWeights:
             self._group_size,
         )
         if self._store is None:
-            store_type = HcclShardStore if _is_npu else ShardStore
+            store_type = ShardStore
+            if _is_npu:
+                from sglang.srt.hardware_backend.npu.kda_vmm import NpuVmmShardStore
+
+                store_type = NpuVmmShardStore
             self._store = store_type(
                 unit_layers=self.layers,
                 slot_numel=layout.slot_numel,
-                num_slots=1 if _is_npu else NUM_SLOTS,
+                num_slots=NUM_SLOTS,
                 dtype=in_w.dtype,
                 device=self._device,
                 dummy_load=self._dummy_load,
@@ -127,10 +131,9 @@ class DwdpWeights:
         if self._store is None:
             raise RuntimeError(f"DWDP {self.name}: no layer was bound")
         self._store.map_shards(self._group, self._group_rank)
-        if not _is_npu:
-            self._prefetch = SlotPrefetcher(
-                self._store.copy_unit, num_slots=NUM_SLOTS, device=self._device
-            )
+        self._prefetch = SlotPrefetcher(
+            self._store.copy_unit, num_slots=NUM_SLOTS, device=self._device
+        )
         shard_b, slot_b = self._store.nbytes()
         es = self._store.slots.element_size()
         replicated_b = es * sum(
@@ -146,7 +149,7 @@ class DwdpWeights:
             self._group_size,
             len(self.layers),
             shard_b / 1e9,
-            self._store.slots.shape[0],
+            NUM_SLOTS,
             slot_b / 1e9,
             replicated_b / 1e9,
         )
@@ -155,17 +158,9 @@ class DwdpWeights:
         self._store.finish_load()
 
     def needs_layer_hook(self, layer_idx: int) -> bool:
-        return layer_idx in self._unit_index or (
-            not _is_npu and layer_idx > self.layers[-1]
-        )
+        return layer_idx in self._unit_index or layer_idx > self.layers[-1]
 
     def on_layer_start(self, layer_idx: int) -> None:
-        if _is_npu:
-            # All attention-DP ranks, including idle ranks, enter the same
-            # layer hooks. Do not prefetch across forwards with collectives.
-            self._store.copy_unit(self._unit_index[layer_idx])
-            return
-
         # The previous sharded layer's kernels are all enqueued, so its slot is free.
         if self._running is not None:
             self._prefetch.release(self._running)
@@ -183,8 +178,7 @@ class DwdpWeights:
             self._prefetch.issue(nxt)
 
     def wait_issued(self) -> None:
-        if self._prefetch is not None:
-            self._prefetch.wait_issued()
+        self._prefetch.wait_issued()
 
 
 class KdaDwdp:
@@ -204,13 +198,12 @@ class KdaDwdp:
             list(tp_group.ranks), par.attn_tp_size, group_size, tp_group.rank_in_group
         )
         # Every rank creates every subgroup, in the same order (torch.distributed contract).
-        backend = "hccl" if _is_npu else "gloo"
-        groups = [dist.new_group(m, backend=backend) for m in group_members]
+        groups = [dist.new_group(m, backend="gloo") for m in group_members]
         common = dict(
             group=groups[my_group],
             group_rank=group_rank,
             group_size=group_size,
-            device=torch.device("cuda", torch.cuda.current_device()),
+            device=tp_group.device,
             dummy_load=dummy_load,
         )
         self.shared = (
