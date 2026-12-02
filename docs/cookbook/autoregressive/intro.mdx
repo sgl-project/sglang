@@ -8,6 +8,11 @@ metatags:
 
 <CardGroup cols={3}>
   <Card
+    title="Amazon"
+    mode="card"
+    href="/cookbook/autoregressive/Amazon/Ergo"
+  />
+  <Card
     title="Reflection"
     mode="card"
     href="/cookbook/autoregressive/Reflection/Beam-1_0"

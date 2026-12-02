@@ -7,7 +7,11 @@ import json
 import math
 import re
 
-from sglang.srt.configs.nemotron_decision import is_nemotron_decision
+from sglang.srt.configs.nemotron_decision import (
+    PACKED_ATTENTION_LAYOUT,
+    is_nemotron_decision,
+    nemotron_decision_attention_layout,
+)
 from sglang.srt.entrypoints.openai.protocol import (
     DecisionChoiceQuestion,
     DecisionScoreQuestion,
@@ -20,6 +24,7 @@ class NemotronDecisionEncoder:
     prompt_format_version = 2
 
     def __init__(self, *, config, metadata, tokenizer, max_prompt_tokens):
+        self.default_attention_layout = nemotron_decision_attention_layout(config)
         self.tokenizer = tokenizer
         self.metadata = metadata
         self.mask_token_id = config.mask_token_id
@@ -37,7 +42,8 @@ class NemotronDecisionEncoder:
                 )
             self.label_ids[kind] = [item[0] for item in ids]
         controls = sorted(
-            tokenizer.get_added_vocab(), key=lambda token: (-len(token), token)
+            (token for token in tokenizer.get_added_vocab() if token),
+            key=lambda token: (-len(token), token),
         )
         self.control_tokens = re.compile("|".join(map(re.escape, controls)) or "(?!)")
         self.state_end_token_id = vars(config).get("state_end_token_id")
@@ -51,6 +57,7 @@ class NemotronDecisionEncoder:
             if (
                 type(token_id) is not int
                 or token_id not in added
+                or not added[token_id]
                 or token_id == self.mask_token_id
             ):
                 raise ValueError(
@@ -72,12 +79,27 @@ class NemotronDecisionEncoder:
                 self._encode_content(dict(state=None, question="", options=[]))
             )
 
+    def resolve_attention_layout(self, read_kwargs):
+        options = read_kwargs or {}
+        allowed_keys = {"decision_attention_layout"}
+        unknown = options.keys() - allowed_keys
+        if unknown:
+            raise ValueError(f"unsupported read_kwargs: {sorted(unknown)}")
+        layout = options.get("decision_attention_layout", self.default_attention_layout)
+        if layout not in ("state_sees_own_question", PACKED_ATTENTION_LAYOUT):
+            raise ValueError(
+                "read_kwargs.decision_attention_layout must be "
+                "'state_sees_own_question' or 'state_sees_no_questions', "
+                f"got {layout!r}"
+            )
+        if layout == PACKED_ATTENTION_LAYOUT:
+            raise ValueError("This server does not support packed decision reads")
+        return layout
+
     def validate_request(self, request):
         if len(request.questions) > self.metadata["max_questions"]:
             return f"Nemotron Decision supports at most {self.metadata['max_questions']} questions"
         for name, question in request.questions.items():
-            if "instructions" not in question.model_fields_set:
-                return f"question {name!r} requires instructions"
             count = 2 if question.type == "noul" else len(question.criteria)
             limit = min(
                 len(self.label_ids[question.type]),
@@ -207,10 +229,16 @@ class NemotronDecisionEncoder:
                 if position < len(escapes) and escapes[position].start() <= start:
                     continue
                 # JSON escapes preserve the value without producing a control token.
+                ch = text[start]
+                escaped = (
+                    f"\\u{ord(ch):04x}"
+                    if ord(ch) <= 0xFFFF
+                    else json.dumps(ch, ensure_ascii=True)[1:-1]
+                )
                 pieces.extend(
                     (
                         text[last:start],
-                        f"\\u{ord(text[start]):04x}",
+                        escaped,
                         text[start + 1 : match.end()],
                     )
                 )
@@ -241,7 +269,8 @@ class NemotronDecisionEncoder:
         if cached is not None:
             # Include the added token so its whitespace rules stay the same.
             tail = self.tokenizer.encode(separator + suffix, add_special_tokens=False)
-            return cached + tail[1:]
+            if tail and tail[0] == self.state_end_token_id:
+                return cached + tail[1:]
         ids = self.tokenizer.encode(rendered, add_special_tokens=False)
         if separator and ids.count(self.state_end_token_id) == 1:
             boundary = ids.index(self.state_end_token_id) + 1

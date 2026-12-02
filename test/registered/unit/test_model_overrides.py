@@ -554,6 +554,50 @@ class TestGoldenModelOverrides(_IsolatedPublish):
         "config_groups": {"group_0": {"format": "float-quantized"}},
     }
 
+    def test_inkling2_mxfp8_kv_on_sm90(self):
+        """MXFP8 KV on SM90 reads scales interleaved per 128-token page, so a bare
+        launch defaults the page size to 128, and rejects compact ragged verify;
+        BF16 on SM90, Blackwell FA4 and an explicit page size keep theirs."""
+        from sglang.srt.arg_groups.model_overrides.inkling import _inkling_overrides
+
+        def page_size(sm=90, kv_cache_dtype="mxfp8", page_size=None, spec=None):
+            hf = SimpleNamespace(architectures=["Inkling2ForConditionalGeneration"])
+            args = SimpleNamespace(
+                tool_call_parser="inkling2",
+                reasoning_parser="inkling",
+                tp_size=1,
+                moe_dp_size=1,
+                ep_size=1,
+                attn_dp_size=1,
+                moe_a2a_backend="none",
+                kv_cache_dtype=kv_cache_dtype,
+                page_size=page_size,
+                speculative_algorithm=spec,
+                swa_full_tokens_ratio=0.1,
+                mamba_full_memory_ratio=0.1,
+                mamba_radix_cache_strategy="extra_buffer",
+                disable_radix_cache=False,
+                attention_backend="fa4",
+                prefill_attention_backend=None,
+                decode_attention_backend=None,
+            )
+            with override_platform(
+                is_cuda=True, device_sm=sm, is_sm90=sm == 90, is_sm120=False
+            ):
+                return _inkling_overrides(args, hf).get("page_size", page_size)
+
+        self.assertEqual(page_size(), 128)
+        self.assertIsNone(page_size(kv_cache_dtype="auto"))
+        self.assertIsNone(page_size(sm=100))
+        self.assertEqual(page_size(page_size=256), 256)
+        # The MXFP8 verify kernel gives every request the same draft count.
+        self.assertEqual(page_size(spec="DSPARK"), 128)
+        with (
+            envs.SGLANG_RAGGED_VERIFY_MODE.override("compact"),
+            self.assertRaisesRegex(ValueError, "SGLANG_RAGGED_VERIFY_MODE"),
+        ):
+            page_size(spec="DSPARK")
+
     def _nemotron_h_args(self, *, quantized_layers):
         hf_config = SimpleNamespace(
             architectures=["NemotronHForCausalLM"],
@@ -642,6 +686,23 @@ class TestGoldenModelOverrides(_IsolatedPublish):
             resolution_result(sa, "attention_backend"), deterministic_fills[0]
         )
         self.assertEqual(self._leaf("attention_backend"), deterministic_fills[0])
+
+    def test_deterministic_inference_disables_mixed_chunk(self):
+        """A mixed batch runs decode tokens through the extend kernels, so deterministic
+        mode must not put prefill and decode tokens in one batch."""
+        sa = self._construct(
+            "LlamaForCausalLM",
+            "llama",
+            enable_deterministic_inference=True,
+            enable_mixed_chunk=True,
+        )
+        self.assertFalse(resolution_result(sa, "enable_mixed_chunk"))
+        self.assertTrue(
+            resolution_result(
+                self._construct("LlamaForCausalLM", "llama", enable_mixed_chunk=True),
+                "enable_mixed_chunk",
+            )
+        )
 
     def test_deterministic_incompatible_backend_raises(self):
         from sglang.srt.arg_groups.model_override_base import ResolvedView
@@ -1089,18 +1150,21 @@ class TestNemotronDecisionStartup(CustomTestCase):
         )
         from sglang.srt.server_args import ServerArgs
 
-        for memory_gib, architecture in (
-            (48, "NemotronForDecision"),
-            (64, "NemotronForDecision"),
-            (64, "Ministral3ForCausalLM"),
+        for memory_gib, architecture, supplied in (
+            (48, "NemotronForDecision", None),
+            (48, "NemotronForDecision", 32768),
+            (64, "NemotronForDecision", None),
+            (64, "Ministral3ForCausalLM", None),
         ):
             with self.subTest(
                 memory_gib=memory_gib,
                 architecture=architecture,
+                supplied=supplied,
             ):
                 args = ServerArgs(
                     model_path="dummy",
                     device="cuda",
+                    max_prefill_tokens=supplied,
                     cuda_graph_config=CudaGraphConfig(
                         decode=PhaseConfig(backend=Backend.DISABLED, max_bs=1, bs=[1]),
                         prefill=PhaseConfig(
@@ -1120,22 +1184,17 @@ class TestNemotronDecisionStartup(CustomTestCase):
                     context_len=262144,
                     nemotron_decision_config={"max_input_tokens": 131072},
                 )
-                with (
-                    patch(
-                        "sglang.srt.arg_groups.memory_hook.get_device_memory_capacity",
-                        return_value=memory_gib * 1024,
-                    ),
-                    patch(
-                        "sglang.srt.arg_groups.model_overrides.nemotron_decision.get_device_memory_capacity",
-                        return_value=memory_gib * 1024,
-                    ),
+                with patch(
+                    "sglang.srt.arg_groups.memory_hook.get_device_memory_capacity",
+                    return_value=memory_gib * 1024,
                 ):
                     handle_gpu_memory_settings(args)
                 fraction = resolution_result(args, "mem_fraction_static")
                 if memory_gib < 60:
-                    self.assertEqual(fraction, 0.487)
+                    self.assertEqual(fraction, 0.851 if supplied == 32768 else 0.862)
                     self.assertEqual(
-                        resolution_result(args, "max_prefill_tokens"), 16384
+                        resolution_result(args, "max_prefill_tokens"),
+                        supplied or 16384,
                     )
                 elif architecture == "Ministral3ForCausalLM":
                     self.assertEqual(fraction, 0.803)
@@ -1160,8 +1219,7 @@ class TestNemotronDecisionStartup(CustomTestCase):
 
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
-            Ministral3Config(
-                architectures=["NemotronForDecision"],
+            base_config = dict(
                 hidden_size=128,
                 intermediate_size=256,
                 num_hidden_layers=2,
@@ -1173,6 +1231,9 @@ class TestNemotronDecisionStartup(CustomTestCase):
                 sliding_window=None,
                 mask_token_id=100,
                 dtype="bfloat16",
+            )
+            Ministral3Config(
+                architectures=["NemotronForDecision"], **base_config
             ).save_pretrained(root)
             (root / "decision.json").write_text(
                 json.dumps(
@@ -1229,6 +1290,39 @@ class TestNemotronDecisionStartup(CustomTestCase):
                     self.assertEqual(
                         resolution_result(args, "chunked_prefill_size"), -1
                     )
+                    self.assertEqual(
+                        sum(
+                            source == "nemotron_decision_prefill_defaults"
+                            for source, _ in args._resolved_overrides
+                        ),
+                        1,
+                    )
+
+            fallback_root = root / "fallback"
+            fallback_root.mkdir()
+            shutil.copy(root / "decision.json", fallback_root / "decision.json")
+            shutil.copy(
+                root / "decision_template.jinja",
+                fallback_root / "decision_template.jinja",
+            )
+            Ministral3Config(
+                architectures=["UnregisteredDecisionWrapper", "NemotronForDecision"],
+                **{**base_config, "is_causal": True},
+            ).save_pretrained(fallback_root)
+            with (
+                override_platform(
+                    is_cuda=True,
+                    is_hip=False,
+                    is_sm90=True,
+                    is_hopper_with_cuda_12_3=True,
+                ),
+                patch(
+                    "sglang.srt.arg_groups.memory_hook.get_device_memory_capacity",
+                    return_value=80 * 1024,
+                ),
+                self.assertRaisesRegex(ValueError, "bidirectional attention"),
+            ):
+                ServerArgs(model_path=str(fallback_root), device="cuda").resolve_once()
 
     def test_rocm_is_rejected_before_causal_attention_can_run(self):
         config = SimpleNamespace(is_causal=False, sliding_window=None)

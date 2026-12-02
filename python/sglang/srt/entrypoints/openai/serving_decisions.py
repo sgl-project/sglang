@@ -53,6 +53,7 @@ _PARSER_TOGGLE_MODES = (
 )
 # Answer text of a finished reply, rendered only to see what precedes an answer.
 _REPLY_SENTINEL = "DECISION_ANSWER"
+_UNSET = object()
 
 
 class QuestionView(msgspec.Struct, frozen=True):
@@ -74,7 +75,7 @@ class OpenAIServingDecisions(OpenAIServingBase):
     # Named in setup refusals, so each decision route reports itself.
     route = "/v1/decisions"
 
-    def __init__(self, chat_serving: OpenAIServingChat):
+    def __init__(self, chat_serving: OpenAIServingChat, question_encoder: Any = _UNSET):
         super().__init__(chat_serving.tokenizer_manager)
         # Render the way the chat route does, and refuse where it renders differently.
         self.template_manager = chat_serving.template_manager
@@ -85,10 +86,14 @@ class OpenAIServingDecisions(OpenAIServingBase):
         self.joint_head_config = self.tokenizer_manager.model_config.joint_head_config
         self.pointer_head = self.tokenizer_manager.model_config.pointer_head
         tokenizer = self.tokenizer_manager.tokenizer
-        self.question_encoder = create_decision_encoder(
-            self.tokenizer_manager.model_config,
-            tokenizer,
-            self.tokenizer_manager.max_req_input_len,
+        self.question_encoder = (
+            create_decision_encoder(
+                self.tokenizer_manager.model_config,
+                tokenizer,
+                self.tokenizer_manager.max_req_input_len,
+            )
+            if question_encoder is _UNSET
+            else question_encoder
         )
         self.prompt_format_version = (
             PROMPT_FORMAT_VERSION
@@ -140,6 +145,9 @@ class OpenAIServingDecisions(OpenAIServingBase):
         return "decision-"
 
     def _validate_request(self, request: DecisionRequest) -> Optional[str]:
+        error = self._validate_read_kwargs(request.read_kwargs)
+        if error is not None:
+            return error
         error = self._validate_server(request.model) or self._validate_images(
             request.images
         )
@@ -161,6 +169,15 @@ class OpenAIServingDecisions(OpenAIServingBase):
                 f"uses version {self.prompt_format_version}"
             )
         return self._validate_reasoning(request.chat_template_kwargs)
+
+    def _validate_read_kwargs(self, read_kwargs) -> Optional[str]:
+        if self.question_encoder is None:
+            return "This model does not support read_kwargs" if read_kwargs else None
+        try:
+            self.question_encoder.resolve_attention_layout(read_kwargs)
+        except ValueError as e:
+            return str(e)
+        return None
 
     def _validate_server(self, model: str) -> Optional[str]:
         """Refuse servers this route cannot render faithfully."""
