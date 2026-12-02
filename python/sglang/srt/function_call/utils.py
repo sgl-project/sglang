@@ -474,6 +474,48 @@ def get_schema_properties(schema: Any) -> Dict[str, Any]:
     return merged
 
 
+def _enum_value_types(values: list) -> Iterable[str]:
+    for value in values:
+        if value is None:
+            yield "null"
+        elif isinstance(value, bool):
+            yield "boolean"
+        elif isinstance(value, int):
+            yield "integer"
+        elif isinstance(value, float):
+            yield "number"
+        elif isinstance(value, str):
+            yield "string"
+        elif isinstance(value, list):
+            yield "array"
+        elif isinstance(value, dict):
+            yield "object"
+
+
+def extract_types_from_schema(schema: Any) -> list[str]:
+    """Collect candidate types for tool argument coercion, defaulting to string."""
+    if not isinstance(schema, dict):
+        return ["string"]
+
+    types: set[str] = set()
+    declared = schema.get("type")
+    if isinstance(declared, str):
+        types.add(declared)
+    elif isinstance(declared, list):
+        types.update(t for t in declared if isinstance(t, str))
+
+    enum = schema.get("enum")
+    if isinstance(enum, list):
+        types.update(_enum_value_types(enum))
+
+    for keyword in ("anyOf", "oneOf", "allOf"):
+        branches = schema.get(keyword)
+        if isinstance(branches, list):
+            for branch in branches:
+                types.update(extract_types_from_schema(branch))
+    return list(types) if types else ["string"]
+
+
 def infer_type_from_json_schema(schema: Dict[str, Any]) -> Optional[str]:
     """
     Infer the primary type of a parameter from JSON Schema.
@@ -532,33 +574,10 @@ def infer_type_from_json_schema(schema: Dict[str, Any]) -> Optional[str]:
                 return types[0]
 
     # Priority 3: Handle enum (infer type from enum values)
-    if "enum" in schema and isinstance(schema["enum"], list):
-        if not schema["enum"]:
-            return "string"
-
-        # Infer type from enum values
-        enum_types = set()
-        for value in schema["enum"]:
-            if value is None:
-                enum_types.add("null")
-            elif isinstance(value, bool):
-                enum_types.add("boolean")
-            elif isinstance(value, int):
-                enum_types.add("integer")
-            elif isinstance(value, float):
-                enum_types.add("number")
-            elif isinstance(value, str):
-                enum_types.add("string")
-            elif isinstance(value, list):
-                enum_types.add("array")
-            elif isinstance(value, dict):
-                enum_types.add("object")
-
-        # If type is uniform, return that type
-        if len(enum_types) == 1:
-            return enum_types.pop()
-        # Mixed types, prioritize string
-        return "string"
+    enum = schema.get("enum")
+    if isinstance(enum, list):
+        enum_types = set(_enum_value_types(enum))
+        return enum_types.pop() if len(enum_types) == 1 else "string"
 
     # Priority 4: Handle allOf (must satisfy all types)
     if "allOf" in schema and isinstance(schema["allOf"], list):
