@@ -62,6 +62,7 @@ class _Tokens(list):
         super().__init__(tokens)
         self.token_ids = self
         self.extra_key, self.cache_salt = extra_key, cache_salt
+        self.request_cache_salt = cache_salt
         self.is_bigram = is_bigram
 
     def raw_token_ids(self):
