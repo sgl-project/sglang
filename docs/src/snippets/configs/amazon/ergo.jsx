@@ -575,7 +575,6 @@ sgl-eval run gsm8k \\
 
     const vrCommonEnv = [
       ...nvCoreEnv,
-      "SGLANG_OPT_SPEC_VERIFY_FAST_PROBS=1",
       "SGLANG_OPT_ERGO_ROUTER_GEMV=1",
       "SGLANG_OPT_ERGO_VR_GEMM_TABLE=1",
       "SGLANG_OPT_ERGO_FUSE_FFN_OUT_NORMS=1",
@@ -585,10 +584,8 @@ sgl-eval run gsm8k \\
       ...vrCommonEnv,
       "SGLANG_ERGO_PREFILL_SEQ_PARALLEL=1",
       "SGLANG_PRIMS_TS_PARTITIONED=1",
-      "SGLANG_TRTLLM_MHA_PRIMS_TS_SWA=1",
       "SGLANG_OPT_ERGO_PERSISTENT_EXPERTS=1",
       "SGLANG_OPT_ERGO_PERSISTENT_EXPERTS_WINDOWS=2",
-      "SGLANG_TRTLLM_MHA_ENCODER_VERIFY_KV_SPLITS=19",
     ]);
 
     const vrMegaMoeEnv = mnnvl([
