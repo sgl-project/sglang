@@ -123,6 +123,20 @@ class CustomSpecAlgo:
     def carries_draft_hidden_states(self) -> bool:
         return False
 
+    def has_draft_model(self) -> bool:
+        """Whether this algorithm's worker builds a draft model runner, whose
+        model the scheduler then resolves before any worker exists.
+
+        Default: only when ``--speculative-draft-model-path`` names a draft,
+        since a target-only algorithm (suffix or n-gram proposals) builds none
+        and must not get a draft config made up from the target checkpoint.
+        Override to return ``True`` for a worker that builds its draft from the
+        target's checkpoint (an MTP head) without that flag.
+        """
+        from sglang.srt.runtime_context import get_spec
+
+        return get_spec().speculative_draft_model_path is not None
+
     def need_topk(self) -> bool:
         return False
 

@@ -98,14 +98,9 @@ def linear_attn_state_dtype(model_config: ModelConfig) -> torch.dtype:
 
 def roles_with_models(spec_algorithm: SpeculativeAlgorithm) -> tuple[ModelRole, ...]:
     """The roles a scheduler builds model runners for."""
-    if (
-        spec_algorithm.is_none()
-        or spec_algorithm.is_ngram()
-        or spec_algorithm.is_uno()
-        or spec_algorithm.is_dfly()
-    ):
-        return (ModelRole.TARGET,)
-    return (ModelRole.TARGET, ModelRole.DRAFT)
+    if spec_algorithm.has_draft_model():
+        return (ModelRole.TARGET, ModelRole.DRAFT)
+    return (ModelRole.TARGET,)
 
 
 def model_execution_config(role: ModelRole) -> Optional[ModelExecutionConfig]:

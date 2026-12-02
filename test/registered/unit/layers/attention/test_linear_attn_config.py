@@ -183,6 +183,60 @@ class TestRolesWithModels(CustomTestCase):
                 self.assertEqual(ModelRole.DRAFT in roles, has_draft)
                 self.assertIn(ModelRole.TARGET, roles)
 
+    def test_a_plugin_algorithm_owns_a_draft_only_when_it_has_one(self):
+        from sglang.srt.speculative.spec_registry import CustomSpecAlgo
+
+        class _MtpPlugin(CustomSpecAlgo):
+            def has_draft_model(self) -> bool:
+                return True
+
+        target_only = CustomSpecAlgo("TARGET_ONLY_TEST", lambda server_args: object)
+        mtp = _MtpPlugin("MTP_FROM_TARGET_TEST", lambda server_args: object)
+        for draft_path, algorithm, has_draft in (
+            (None, target_only, False),
+            ("org/draft", target_only, True),
+            (None, mtp, True),
+        ):
+            with (
+                self.subTest(draft_path=draft_path, algorithm=algorithm.name),
+                get_context().override_server_args(
+                    speculative_draft_model_path=draft_path
+                ),
+            ):
+                roles = roles_with_models(algorithm)
+                self.assertEqual(ModelRole.DRAFT in roles, has_draft)
+
+    def test_scheduler_builds_no_draft_config_for_a_target_only_plugin(self):
+        from sglang.srt.managers import scheduler as scheduler_module
+        from sglang.srt.managers.scheduler import Scheduler
+        from sglang.srt.speculative.spec_registry import CustomSpecAlgo
+
+        target_config = SimpleNamespace(name="target")
+        resolved = {}
+        fake = SimpleNamespace(
+            spec_algorithm=CustomSpecAlgo(
+                "TARGET_ONLY_TEST", lambda server_args: object
+            ),
+            model_config=target_config,
+            server_args=None,
+        )
+        with (
+            get_context().override_server_args(),
+            patch.object(
+                scheduler_module.ModelConfig,
+                "from_server_args",
+                side_effect=AssertionError("no draft config may be built"),
+            ),
+            patch.object(
+                scheduler_module,
+                "resolve_model_execution_configs",
+                side_effect=lambda configs: resolved.update(configs) or {},
+            ),
+            patch.object(scheduler_module, "install_model_execution_configs"),
+        ):
+            Scheduler.init_model_execution_configs(fake)
+        self.assertEqual(resolved, {ModelRole.TARGET: target_config})
+
 
 if __name__ == "__main__":
     unittest.main()
