@@ -257,6 +257,7 @@ class TestHostKVCache(CustomTestCase):
         return index_pool, host
 
     def test_index_k_host_buffer_ownership(self):
+        """Rebuilt index-K buffers must not retain views into their old backing."""
         for layout in ("layer_first", "page_first", "page_first_direct"):
             with self.subTest(layout=layout):
                 _, host = self._make_index_k_pools(layout)
