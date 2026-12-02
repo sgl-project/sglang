@@ -31,7 +31,10 @@ class LoRAOverlapLoader:
         )
 
     def try_overlap_load_lora(
-        self, lora_id: Optional[str], running_loras: set[Optional[str]]
+        self,
+        lora_id: Optional[str],
+        running_loras: set[Optional[str]],
+        in_flight_loras: Optional[set[Optional[str]]] = None,
     ) -> bool:
         """
         Check a LoRA adapter's asynchronous load status, and try to load it if there's capacity
@@ -48,7 +51,9 @@ class LoRAOverlapLoader:
             return True
 
         assert lora_pipeline_load_status == LoRAOverlapLoadStatus.NOT_LOADED
-        if not self._try_start_overlap_load(lora_id, running_loras):
+        if not self._try_start_overlap_load(
+            lora_id, running_loras, in_flight_loras=in_flight_loras
+        ):
             return False
         logger.debug(f"Loading LoRA adapter {lora_id} asynchronously")
 
@@ -81,9 +86,25 @@ class LoRAOverlapLoader:
             del self.lora_to_overlap_load_event[lora_id]
 
     def _try_start_overlap_load(
-        self, lora_id: Optional[str], running_loras: set[Optional[str]]
+        self,
+        lora_id: Optional[str],
+        running_loras: set[Optional[str]],
+        in_flight_loras: Optional[set[Optional[str]]] = None,
     ) -> bool:
-        loras_to_be_loaded = running_loras | self.lora_to_overlap_load_event.keys()
+        # Protect slots still read by the forward stream without reloading adapters
+        # that have since been unloaded.
+        active_in_flight = (
+            {
+                uid
+                for uid in in_flight_loras
+                if uid in self.lora_manager.memory_pool.uid_to_buffer_id
+            }
+            if in_flight_loras
+            else set()
+        )
+        loras_to_be_loaded = (
+            running_loras | active_in_flight | self.lora_to_overlap_load_event.keys()
+        )
 
         new_lora_set = {lora_id} | loras_to_be_loaded
         if not self.lora_manager.validate_lora_batch(new_lora_set):

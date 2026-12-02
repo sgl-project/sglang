@@ -4929,6 +4929,15 @@ class Scheduler(
             # Account for LoRAs that are already loaded in the adder, such as chunked requests
             running_loras.update(req.lora_id for req in adder.can_run_list)
 
+            # Queued forwards can still read LoRA slots after their requests finish.
+            in_flight_loras = None
+            if self.enable_lora_overlap_loading and self.result_queue:
+                in_flight_loras = {
+                    req.lora_id
+                    for inflight_batch, _ in self.result_queue
+                    for req in inflight_batch.reqs
+                }
+
             if self.lora_drainer:
                 lora_manager = self.tp_worker.model_runner.lora_manager
                 self.lora_drainer.update_draining_state(
@@ -4984,7 +4993,9 @@ class Scheduler(
                 and not self.policy.can_join_continuing_chunk(req)
             ):
                 break
-            if self.enable_lora and not self.can_schedule_lora_req(req, running_loras):
+            if self.enable_lora and not self.can_schedule_lora_req(
+                req, running_loras, in_flight_loras=in_flight_loras
+            ):
                 if bounded_active:
                     self.policy.mark_admission_skipped(req)
                 continue
@@ -5244,7 +5255,10 @@ class Scheduler(
         return new_batch, running_batch
 
     def can_schedule_lora_req(
-        self, req: Req, running_loras: set[Optional[str]]
+        self,
+        req: Req,
+        running_loras: set[Optional[str]],
+        in_flight_loras: Optional[set[Optional[str]]] = None,
     ) -> bool:
         """
         Check if a LoRA request can be scheduled.
@@ -5263,7 +5277,7 @@ class Scheduler(
             # For overlapping loading of LoRA weights with computation, we will load each
             # adapter one at a time, as opposed to loading them in one batch
             return self.lora_overlap_loader.try_overlap_load_lora(
-                req.lora_id, running_loras
+                req.lora_id, running_loras, in_flight_loras=in_flight_loras
             )
         else:
             new_lora_set = {req.lora_id} | running_loras
@@ -7328,6 +7342,10 @@ class Scheduler(
         # launched before this request may still run that adapter.
         self.wait_for_launched_forward()
         result = self.tp_worker.unload_lora_adapter(recv_req)
+        if self.enable_lora_overlap_loading and result.success:
+            self.lora_overlap_loader.load_stream.wait_stream(
+                self.device_module.current_stream()
+            )
         return result
 
     def init_weights_send_group_for_remote_instance(
