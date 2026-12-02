@@ -1040,8 +1040,6 @@ class _EarlySendScheduler(SchedulerDisaggregationPrefillMixin):
         self.transfer_backend = TransferBackend.MOONCAKE
         self.enable_staging = False
         self.enable_overlap = False
-        self.device_module = SimpleNamespace(Event=Mock)
-        self.forward_stream = object()
         self.token_to_kv_pool_allocator = SimpleNamespace(page_size=64)
         # The wait event each send saw on its sender when it was issued.
         self.send_wait_events = []
@@ -1120,7 +1118,7 @@ class TestIntermediateChunkSend(CustomTestCase):
                 scheduler.send_kv.assert_called_once_with(req)
                 (wait_event,) = scheduler.send_wait_events
                 if waits:
-                    # The loop's event for its newest launch: this chunk's forward.
+                    # The loop's event for its newest launch, at or after this chunk's.
                     self.assertIs(wait_event, scheduler.launch_event)
                 else:
                     self.assertIsNone(wait_event)
