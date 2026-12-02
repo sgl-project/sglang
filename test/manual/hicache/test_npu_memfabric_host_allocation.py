@@ -8,8 +8,10 @@ from unittest.mock import Mock, patch
 
 import torch
 
-from sglang.srt.mem_cache.deepseek_v4_memory_pool import DeepSeekV4TokenToKVPool
 from sglang.srt.mem_cache.hicache_storage import PoolName
+from sglang.srt.mem_cache.hybrid_cache.hybrid_pool_assembler import (
+    _dsv4_host_mapping_lengths,
+)
 from sglang.srt.mem_cache.pool_host import base, mla, npu_host_memory
 
 
@@ -160,13 +162,12 @@ class TestMemfabricHostAllocation(unittest.TestCase):
             PoolName.DEEPSEEK_V4_C128_ROPE: paged(1, 7),
         }
         for layout, expected in {
-            "layer_first": [24, 24, 24, 16, 16, 12, 8, 8, 32, 32, 64, 64, 10, 14],
-            "page_first": [72, 32, 12, 16, 64, 128, 10, 14],
+            "layer_first": [18, 18, 18, 16, 16, 12, 8, 8, 24, 24, 48, 48, 10, 14],
+            "page_first": [54, 32, 12, 16, 48, 96, 10, 14],
+            "page_first_direct": [54, 32, 12, 16, 48, 96, 10, 14],
         }.items():
             with self.subTest(layout=layout):
-                lengths = DeepSeekV4TokenToKVPool.get_mapping_lengths(
-                    infos, (4, 4, 2), 1, layout
-                )
+                lengths = _dsv4_host_mapping_lengths(infos, (4, 3, 2), 1, layout)
                 self.assertEqual(lengths, expected)
 
     def test_zero_capacity_and_acl_skip_reservation(self):

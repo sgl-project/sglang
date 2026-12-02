@@ -787,6 +787,56 @@ def _build_dsv4_rope_entry(
     )
 
 
+def _dsv4_host_mapping_lengths(
+    pool_infos: dict[PoolName, DevicePoolInfo],
+    host_pages: tuple[int, int, int],
+    num_draft_swa_layers: int,
+    layout: str,
+) -> list[int]:
+    """Collect the allocation lengths for DSV4 Host pools before they are built."""
+    full_pages, swa_pages, c128_pages = host_pages
+    lengths = []
+
+    def add_paged(name: PoolName, pages: int, draft_layers: int = 0) -> None:
+        info = pool_infos.get(name)
+        if info is not None:
+            region = info.buffer_info
+            layer_num = len(region.buffers) + draft_layers
+            if layer_num:
+                lengths.extend(
+                    DeepSeekV4PagedHostPool.mapping_lengths_for(
+                        pages, layer_num, region.page_bytes, layout
+                    )
+                )
+
+    add_paged(PoolName.SWA, swa_pages, num_draft_swa_layers)
+    c4 = pool_infos.get(PoolName.DEEPSEEK_V4_C4)
+    if c4 is not None and c4.layer_ids:
+        for name in (
+            PoolName.DEEPSEEK_V4_C4,
+            PoolName.DEEPSEEK_V4_C4_INDEXER,
+            PoolName.DEEPSEEK_V4_C4_INDEXER_SCALE,
+            PoolName.DEEPSEEK_V4_C4_ROPE,
+        ):
+            add_paged(name, full_pages)
+        for name in (
+            PoolName.DEEPSEEK_V4_C4_STATE,
+            PoolName.DEEPSEEK_V4_C4_INDEXER_STATE,
+        ):
+            checkpoint = pool_infos.get(name)
+            if checkpoint is not None and checkpoint.buffer_info.states:
+                lengths.extend(
+                    DeepSeekV4StateHostPool.mapping_lengths_for(
+                        swa_pages, checkpoint.buffer_info.states, layout
+                    )
+                )
+    c128 = pool_infos.get(PoolName.DEEPSEEK_V4_C128)
+    if c128 is not None and c128.layer_ids:
+        add_paged(PoolName.DEEPSEEK_V4_C128, c128_pages)
+        add_paged(PoolName.DEEPSEEK_V4_C128_ROPE, c128_pages)
+    return lengths
+
+
 def build_deepseek_v4_hicache_stack(
     *,
     params: CacheInitParams,
@@ -862,7 +912,7 @@ def build_deepseek_v4_hicache_stack(
     if is_npu() and memfabric_host_memory_enabled():
         ensure_memfabric_host_capacity(
             sum(
-                kvcache.get_mapping_lengths(
+                _dsv4_host_mapping_lengths(
                     infos,
                     (num_host_pages, swa_num_host_pages, c128_num_host_pages),
                     len(mtp_swa_device_buffers),
