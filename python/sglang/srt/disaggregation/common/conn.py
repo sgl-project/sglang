@@ -730,6 +730,38 @@ class CommonKVManager(BaseKVManager):
         )
         self._dcp_pack_max_tokens = max_tokens
 
+    def max_transfer_tokens(self, bootstrap_room: int) -> Optional[int]:
+        """The most KV tokens one send of the room carries: bounded by the DCP
+        pack buffer when one of its decode peers needs a relayout."""
+        if self._dcp_pack_max_tokens is None:
+            return None
+        for peer, info in self.transfer_infos.get(bootstrap_room, {}).items():
+            if (
+                not info.is_dummy
+                and self.decode_kv_args_table[peer].requires_dcp_relayout
+            ):
+                return self._dcp_pack_max_tokens
+        return None
+
+    def _on_transfer_info_ready(self, bootstrap_room: int) -> int:
+        """Every decode peer of the room sent its transfer info (bootstrap
+        thread): record the replica factor and the prefix decode already holds
+        (the first one a peer sets), and mark the room WaitingForInput. Returns
+        the prefix length."""
+        infos = self.transfer_infos[bootstrap_room]
+        self.resolve_kv_replica_factor(infos)
+        decode_prefix_len = next(
+            (
+                info.decode_prefix_len
+                for info in infos.values()
+                if info.decode_prefix_len is not None
+            ),
+            0,
+        )
+        self.req_to_decode_prefix_len[bootstrap_room] = decode_prefix_len
+        self.update_status(bootstrap_room, KVPoll.WaitingForInput)
+        return decode_prefix_len
+
     def check_status(self, bootstrap_room: int) -> KVPoll:
         return self.request_status[bootstrap_room]
 
@@ -944,11 +976,11 @@ class CommonKVManager(BaseKVManager):
     def _notify_bootstrap(self, room: int, notification: BootstrapNotification) -> None:
         if notification is None:
             return
-        endpoint, failed = notification
+        endpoints, failed = notification
         # Use the normal status channel; readiness does not authorize writes.
         # No room-table lock is held while sending to a potentially dead peer.
         self.send_kv_status_message(
-            targets=[endpoint],
+            targets=endpoints,
             bootstrap_room=room,
             status=KVPoll.Failed if failed else KVPoll.WaitingForInput,
             failure_reason="Prefill bootstrap failed" if failed else None,
@@ -962,12 +994,13 @@ class CommonKVManager(BaseKVManager):
         try:
             room = int(msg[1])
             endpoint = (msg[2].decode("ascii"), int(msg[3]))
+            fan_in = int(msg[4]) if msg[0] == b"BOOTSTRAP" and len(msg) > 4 else 1
         except (IndexError, ValueError, UnicodeDecodeError):
             logger.warning("Dropping malformed bootstrap control message")
             return True
         if msg[0] == b"BOOTSTRAP":
             self._notify_bootstrap(
-                room, self.deferred_bootstrap.register(room, endpoint)
+                room, self.deferred_bootstrap.register(room, endpoint, fan_in=fan_in)
             )
             return True
         # Retain cancellation even if it beats source creation. Let the backend
@@ -2283,6 +2316,13 @@ class CommonKVManager(BaseKVManager):
             )
             return src_kv_ptrs, sliced_dst
 
+        # NPU DSV4 main pool registers three regions per C4 layer: [C4 KV, index K, index scale].
+        if state_type is None and c4_full and len(dst_kv_ptrs) == 3 * c4_full:
+            dst = []
+            for offset in (0, c4_full, 2 * c4_full):
+                dst.extend(dst_kv_ptrs[offset + c4_off_s : offset + c4_off_e])
+            return src_kv_ptrs, dst
+
         # SWA may omit nextn entries present in mla_ratios; use its buffer count.
         # C128 state ships separately as DSV4_REQUEST_STATE.
         swa_L = len(dst_kv_ptrs) - 2 * c4_full
@@ -2451,7 +2491,7 @@ class CommonKVSender(BaseKVSender):
         self._transfer_num_kv_indices = 0
         self._transfer_num_state_indices = 0
         self._transfer_start_time: Optional[float] = None
-        self._early_send_wait_event: Optional[object] = None
+        self._next_send_wait_event: Optional[object] = None
         self.trace_ctx = TraceNullContext()
         if self.kv_mgr.sender_trace_module and get_observability().enable_trace:
             self.trace_ctx = TraceReqContext(
@@ -2545,23 +2585,24 @@ class CommonKVSender(BaseKVSender):
             )
 
     def pop_decode_prefix_len(self) -> int:
-        return self.kv_mgr.req_to_decode_prefix_len.pop(self.bootstrap_room, 0)
+        decode_prefix_len = self.kv_mgr.req_to_decode_prefix_len.pop(
+            self.bootstrap_room, 0
+        )
+        # send() finds the last send by counting pages from the decode prefix,
+        # which reaches the total only from a page-aligned start; fail the room
+        # instead of leaving it waiting for a last send that never comes.
+        page_size = self.kv_mgr.kv_args.page_size
+        if decode_prefix_len % page_size != 0:
+            self.kv_mgr.record_failure(
+                self.bootstrap_room,
+                f"decode prefix length {decode_prefix_len} is not aligned to "
+                f"page size {page_size}",
+            )
+            self.kv_mgr.update_status(self.bootstrap_room, KVPoll.Failed)
+        return decode_prefix_len
 
     def get_max_transfer_tokens(self) -> Optional[int]:
-        if self.kv_mgr._dcp_pack_max_tokens is None:
-            return None
-        for peer, info in self.kv_mgr.transfer_infos.get(
-            self.bootstrap_room, {}
-        ).items():
-            if (
-                not info.is_dummy
-                and self.kv_mgr.decode_kv_args_table[peer].requires_dcp_relayout
-            ):
-                return self.kv_mgr._dcp_pack_max_tokens
-        return None
-
-    def should_send_kv_chunk(self, num_pages: int, last_chunk: bool) -> bool:
-        return num_pages > 0 or last_chunk
+        return self.kv_mgr.max_transfer_tokens(self.bootstrap_room)
 
     def get_transfer_metric(self) -> KVTransferMetric:
         total_bytes = self._transfer_num_kv_indices * self.kv_mgr.kv_item_lens_sum
@@ -2618,7 +2659,7 @@ class CommonKVSender(BaseKVSender):
                 shard_rank=self.kv_mgr.kv_shard_rank,
                 shard_size=self.kv_mgr.kv_shard_size,
             )
-            # Like the scheduler, skip a non-final chunk with nothing to send.
+            # Like the scheduler, skip a chunk that is not the last and has nothing to send.
             if len(kv_indices) == 0 and not is_last_chunk:
                 return kv_indices, index_slice, is_last_chunk, True
         elif (
@@ -2662,10 +2703,11 @@ class CommonKVSender(BaseKVSender):
         ):
             self._transfer_start_time = time.perf_counter()
 
-        # The early-send event belongs to exactly one chunk; the Mooncake, Mori
-        # and NIXL workers synchronize on it before reading source KV.
-        wait_event = self._early_send_wait_event
-        self._early_send_wait_event = None
+        # The wait event belongs to exactly one chunk, the next one sent; the
+        # Mooncake, Mori and NIXL workers synchronize on it before reading
+        # source KV.
+        wait_event = self._next_send_wait_event
+        self._next_send_wait_event = None
         self.kv_mgr.add_transfer_request(
             self.bootstrap_room,
             kv_indices,
@@ -2926,10 +2968,16 @@ class CommonKVReceiver(BaseKVReceiver):
                 f"prefill={info.decode_allocation_policy}, decode={policy}. "
                 "Set --disaggregation-decode-allocation-policy identically on both roles."
             )
-        elif policy == "prefill_complete" and (
-            info.attn_tp_size != 1 or info.attn_cp_size != 1
+        elif policy == "prefill_complete" and info.attn_cp_size != 1:
+            reason = "prefill_complete requires peer attention CP1"
+        elif policy == "prefill_complete" and info.required_prefill_response_num != (
+            len(info.target_tp_ranks) * len(info.target_pp_ranks)
         ):
-            reason = "prefill_complete requires peer attention TP1/CP1"
+            # A recompute reuses the room only after every registered rank concludes.
+            reason = (
+                "prefill_complete requires decode attention TP of at least the "
+                "prefill attention TP for MLA models"
+            )
         if reason is not None:
             self.kv_mgr.record_failure(self.bootstrap_room, reason)
             self.kv_mgr.update_status(self.bootstrap_room, KVPoll.Failed)
@@ -2972,6 +3020,7 @@ class CommonKVReceiver(BaseKVReceiver):
                             str(self.bootstrap_room).encode("ascii"),
                             self.kv_mgr.local_ip.encode("ascii"),
                             str(self.kv_mgr.rank_port).encode("ascii"),
+                            str(self.required_dst_info_num).encode("ascii"),
                         ]
                     )
         except zmq.ZMQError:
