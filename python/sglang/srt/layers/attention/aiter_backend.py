@@ -78,6 +78,32 @@ try:
     _unified_attention_has_equal_seqlen_q = (
         "equal_seqlen_q" in inspect.signature(unified_attention).parameters
     )
+except ImportError as e:
+    # The aiter package is AMD ROCm-only and may be absent. Record the
+    # failure instead of only printing about it, so constructing the backend
+    # fails fast at startup with an actionable error instead of dying with a
+    # NameError on the first forward pass (sgl-project/sglang#54722).
+    _AITER_IMPORT_ERROR: Optional[ImportError] = e
+    _unified_attention_has_equal_seqlen_q = False
+    # Bind the names so the module still imports and tests can patch them;
+    # AiterAttnBackend.__init__ raises before any of them is called.
+    flash_attn_varlen_fp8_pertensor_func = None
+    flash_attn_varlen_func = None
+    get_mla_metadata_info_v1 = None
+    get_mla_metadata_v1 = None
+    get_ps_metadata_info_v1 = None
+    get_ps_metadata_v1 = None
+    mha_batch_prefill_func = None
+    mla_prefill_ps_asm_fwd = None
+    mla_reduce_v1 = None
+    paged_attention_ragged = None
+    mla_decode_fwd = None
+    mla_prefill_fwd = None
+    unified_attention = None
+else:
+    _AITER_IMPORT_ERROR = None
+
+try:
     from sglang.kernels.ops.attention.unified_attention_3d_mtp import (
         asm_verify_attn_enabled,
         reset_verify_attn_plan_cache,
@@ -86,10 +112,11 @@ try:
         unified_attention_3d_mtp_ragged_func,
     )
 except ImportError:
-    _unified_attention_has_equal_seqlen_q = False
-    print(
-        "aiter is AMD specific kernel library. Please make sure aiter is installed on your AMD device."
-    )
+    asm_verify_attn_enabled = None
+    reset_verify_attn_plan_cache = None
+    unified_attention_3d_mtp_decode_func = None
+    unified_attention_3d_mtp_func = None
+    unified_attention_3d_mtp_ragged_func = None
 
 
 try:
@@ -777,6 +804,13 @@ class AiterAttnBackend(AttentionBackend):
         kv_indptr_buf: Optional[torch.Tensor] = None,
         topk: int = 1,
     ):
+        if _AITER_IMPORT_ERROR is not None:
+            raise ImportError(
+                "attention_backend='aiter' requires the aiter package, "
+                "which is only available on AMD ROCm devices. Install "
+                "aiter on a ROCm device, or select a backend supported "
+                "on this platform (e.g. --attention-backend triton)."
+            ) from _AITER_IMPORT_ERROR
         super().__init__()
         # Lazy import to avoid the initialization of cuda context
         from sglang.kernels.ops.attention.extend_attention import extend_attention_fwd
