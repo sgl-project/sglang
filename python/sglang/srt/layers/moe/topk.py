@@ -2794,7 +2794,7 @@ def _post_process_topk_ids(
             log2phy_prob = solve_lplb_prob(
                 lp_routed_ids, expert_location_dispatch_info, layer_id
             )
-        if num_shared_topk_slots > 0:
+        if router_wrote_shared_cols:
             shared_cols = topk_ids[:, -num_shared_topk_slots:]
             routed_cols = topk_ids_logical_to_physical(
                 topk_ids[:, :-num_shared_topk_slots],
@@ -2894,7 +2894,7 @@ def _post_process_topk_ids(
             num_physical_routed_experts,
             topk_config,
         )
-        if _is_cuda:
+        if not _is_hip:
             # The remap shifts a padded row's -1 and gives it a live shared slot.
             _mask_topk_ids_padded_region(topk_ids, num_token_non_padded)
     elif num_shared_topk_slots > 0 and fused_shared_experts_scaling_factor is not None:
