@@ -517,6 +517,7 @@ class WatermarkState:
         from sglang.kernels.ops.sampling.textseal_selector import (
             can_use_finite_topk_watermark,
             force_speculative_watermark_tokens_triton,
+            force_watermark_tokens_pivot_triton,
             force_watermark_tokens_unsorted_triton,
             prepare_speculative_watermark_contexts_triton,
         )
@@ -569,11 +570,11 @@ class WatermarkState:
             full_mask,
         )
         if not finite_top_k:
+            keys_b, mixing_thresholds = self._dual_key_rows(req_pool_indices)
+            partial_scores, partial_token_ids, output_token_ids = (
+                self._ensure_selection_buffers(num_rows, logits.shape[1])
+            )
             if self._can_use_unsorted_triton(logits, sampling_info):
-                keys_b, mixing_thresholds = self._dual_key_rows(req_pool_indices)
-                partial_scores, partial_token_ids, output_token_ids = (
-                    self._ensure_selection_buffers(num_rows, logits.shape[1])
-                )
                 selected_tokens = force_watermark_tokens_unsorted_triton(
                     logits=logits,
                     context_hashes=context_hashes,
@@ -588,33 +589,24 @@ class WatermarkState:
                     output_token_ids=output_token_ids,
                 )
                 return context_hashes, eligible & (selected_tokens >= 0)
-            expanded_req_pool_indices = req_pool_indices.repeat_interleave(
-                draft_token_num
-            )
-            keys_b, mixing_thresholds = self._dual_key_rows(expanded_req_pool_indices)
-            partial_scores, partial_token_ids, output_token_ids = (
-                self._ensure_selection_buffers(num_rows, logits.shape[1])
-            )
-            selected = force_watermark_tokens(
+            selected_tokens = force_watermark_tokens_pivot_triton(
                 logits=logits,
                 context_hashes=context_hashes,
                 eligible=eligible,
-                temperatures=sampling_info.temperatures.repeat_interleave(
-                    draft_token_num, dim=0
-                ),
-                top_ks=sampling_info.top_ks.repeat_interleave(draft_token_num, dim=0),
-                top_ps=sampling_info.top_ps.repeat_interleave(draft_token_num, dim=0),
-                min_ps=sampling_info.min_ps.repeat_interleave(draft_token_num, dim=0),
-                keys=keys.repeat_interleave(draft_token_num),
+                temperatures=sampling_info.temperatures,
+                keys=keys,
                 keys_b=keys_b,
                 mixing_thresholds=mixing_thresholds,
-                max_top_k=sampling_info.facts.max_top_k,
+                top_ks=sampling_info.top_ks,
+                top_ps=sampling_info.top_ps,
+                min_ps=sampling_info.min_ps,
+                max_probability=self.max_probability,
+                rows_per_config=draft_token_num,
                 partial_scores=partial_scores,
                 partial_token_ids=partial_token_ids,
                 output_token_ids=output_token_ids,
-                max_probability=self.max_probability,
             )
-            return context_hashes, selected
+            return context_hashes, eligible & (selected_tokens >= 0)
         keys_b, mixing_thresholds = self._dual_key_rows(req_pool_indices)
         _, _, output_token_ids = self._ensure_selection_buffers(
             num_rows, logits.shape[1]
@@ -728,9 +720,11 @@ class WatermarkState:
         if logits.is_cuda:
             from sglang.kernels.ops.sampling.textseal_selector import (
                 can_use_finite_topk_watermark,
+                force_watermark_tokens_pivot_triton,
                 force_watermark_tokens_unsorted_triton,
                 force_watermark_tokens_with_state_triton,
                 prepare_watermark_contexts_triton,
+                record_watermark_contexts_triton,
             )
 
             batch_size = req_pool_indices.shape[0]
@@ -791,6 +785,31 @@ class WatermarkState:
                     output_token_ids=output_token_ids,
                 )
                 return
+            selected_tokens = force_watermark_tokens_pivot_triton(
+                logits=logits,
+                context_hashes=context_hashes,
+                eligible=eligible,
+                temperatures=sampling_info.temperatures,
+                keys=keys,
+                keys_b=keys_b,
+                mixing_thresholds=mixing_thresholds,
+                top_ks=sampling_info.top_ks,
+                top_ps=sampling_info.top_ps,
+                min_ps=sampling_info.min_ps,
+                max_probability=self.max_probability,
+                rows_per_config=1,
+                partial_scores=partial_scores,
+                partial_token_ids=partial_token_ids,
+                output_token_ids=output_token_ids,
+            )
+            record_watermark_contexts_triton(
+                self.watermarked_context_hashes,
+                self.num_watermarked_contexts,
+                req_pool_indices,
+                context_hashes,
+                eligible & (selected_tokens >= 0),
+            )
+            return
         else:
             contexts, context_lengths = self.contexts_tail(
                 req_pool_indices, context_windows

@@ -566,5 +566,72 @@ def test_draft_watermark_coupling_matches_target_selector():
             history[r].append(int(drafted[r].item()))
 
 
+@pytest.mark.parametrize("max_probability", [1.0, 0.7])
+def test_pivot_fast_path_matches_reference_all_regimes(max_probability):
+    from sglang.kernels.ops.sampling.textseal_selector import (
+        force_watermark_tokens_pivot_triton,
+    )
+
+    device = "cuda"
+    vocab_size = 20000
+    gen = torch.Generator(device=device).manual_seed(77)
+    logits = (torch.randn((6, vocab_size), generator=gen, device=device) * 2.0).to(
+        torch.bfloat16
+    )
+    logits[0].zero_()
+    logits[1] = (torch.arange(vocab_size, device=device) % 7).to(torch.bfloat16)
+    logits[2, :200] = -torch.inf
+    logits[5, 0] = 20.0
+
+    temps = torch.tensor([[0.8], [1.1], [0.7], [1.0], [1.3], [0.9]], device=device)
+    top_ks = torch.tensor(
+        [50, 120, 5000, vocab_size, 64, vocab_size], dtype=torch.int32, device=device
+    )
+    top_ps = torch.tensor([1.0, 0.9, 0.95, 0.85, 0.5, 1.0], device=device)
+    min_ps = torch.tensor([0.0, 0.05, 0.0, 0.02, 0.0, 0.0], device=device)
+    ctx_hashes = torch.tensor(
+        [11, 22, 33, 44, 55, 66], dtype=torch.int64, device=device
+    )
+    keys = torch.tensor(
+        [1, 2, 0x0123456789ABCDEF, -1, 99, 123], dtype=torch.int64, device=device
+    )
+    keys_b = torch.tensor(
+        [9, 8, 0x1111222233334444, 7, 6, 5], dtype=torch.int64, device=device
+    )
+    mix = torch.full((6,), 1 << 31, dtype=torch.int64, device=device)
+    eligible = torch.tensor([True, True, True, True, False, True], device=device)
+
+    ref_logits = logits.clone()
+    ref_sel = force_watermark_tokens_triton(
+        ref_logits,
+        ctx_hashes,
+        eligible,
+        temps,
+        top_ks,
+        top_ps,
+        min_ps,
+        keys,
+        keys_b,
+        mix,
+        max_probability=max_probability,
+    )
+    piv_logits = logits.clone()
+    piv_sel = force_watermark_tokens_pivot_triton(
+        piv_logits,
+        ctx_hashes,
+        eligible,
+        temps,
+        keys,
+        keys_b,
+        mix,
+        top_ks=top_ks,
+        top_ps=top_ps,
+        min_ps=min_ps,
+        max_probability=max_probability,
+    )
+    assert torch.equal(piv_sel, ref_sel)
+    assert torch.equal(piv_logits, ref_logits)
+
+
 if __name__ == "__main__":
     sys.exit(pytest.main([__file__]))

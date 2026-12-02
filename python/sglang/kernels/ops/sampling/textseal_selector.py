@@ -793,6 +793,492 @@ def _watermark_force_partial_argmax_kernel(
 
 
 @triton.jit
+def _f2u(x):
+    u = x.to(tl.uint32, bitcast=True)
+    return tl.where((u & 0x80000000) != 0, u ^ 0xFFFFFFFF, u ^ 0x80000000)
+
+
+@triton.jit
+def _u2f(k):
+    raw = tl.where((k & 0x80000000) == 0, k ^ 0xFFFFFFFF, k ^ 0x80000000)
+    return raw.to(tl.float32, bitcast=True)
+
+
+@triton.jit
+def _watermark_pivot_stats_kernel(
+    logits,
+    eligible,
+    temperatures,
+    split_max,
+    split_max_u,
+    split_sum_exp,
+    vocab_size: tl.constexpr,
+    num_splits: tl.constexpr,
+    BLOCK_SIZE: tl.constexpr,
+    ROWS_PER_CONFIG: tl.constexpr,
+):
+    row = tl.program_id(0).to(tl.int64)
+    split = tl.program_id(1)
+    out_off = row * num_splits + split
+    if tl.load(eligible + row) != 0:
+        cfg_row = row // ROWS_PER_CONFIG
+        offs = split * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
+        in_bounds = offs < vocab_size
+        vals = tl.load(
+            logits + row * vocab_size + offs, mask=in_bounds, other=-float("inf")
+        ).to(tl.float32)
+        temp = tl.load(temperatures + cfg_row).to(tl.float32)
+        inv_t = tl.where(temp > 0.0, 1.0 / temp, 1.0)
+        scaled = vals * inv_t
+        valid = in_bounds & (scaled == scaled) & (scaled > -float("inf"))
+        s_clean = tl.where(valid, tl.where(scaled == 0.0, 0.0, scaled), -float("inf"))
+        smax = tl.max(s_clean, axis=0)
+        smax_safe = tl.where(smax > -float("inf"), smax, 0.0)
+        smax_u = tl.where(smax > -float("inf"), _f2u(smax), tl.full((), 0, tl.uint32))
+        sexp = tl.sum(tl.where(valid, tl.exp(s_clean - smax_safe), 0.0), axis=0)
+        tl.store(split_max + out_off, smax)
+        tl.store(split_max_u + out_off, smax_u.to(tl.int32))
+        tl.store(split_sum_exp + out_off, sexp)
+    else:
+        tl.store(split_max + out_off, -float("inf"))
+        tl.store(split_max_u + out_off, 0)
+        tl.store(split_sum_exp + out_off, 0.0)
+
+
+@triton.jit
+def _watermark_pivot_search_kernel(
+    logits,
+    eligible,
+    temperatures,
+    top_ks,
+    top_ps,
+    min_ps,
+    split_max,
+    split_max_u,
+    split_sum_exp,
+    max_probability,
+    out_tau_u,
+    out_max_tie,
+    out_row_max,
+    out_active,
+    vocab_size: tl.constexpr,
+    num_splits: tl.constexpr,
+    NUM_SPLITS_POW2: tl.constexpr,
+    BLOCK_SIZE: tl.constexpr,
+    ROWS_PER_CONFIG: tl.constexpr,
+    HAS_TOP_K: tl.constexpr,
+    HAS_TOP_P: tl.constexpr,
+    HAS_MIN_P: tl.constexpr,
+    APPLY_ENTROPY_GATE: tl.constexpr,
+):
+    row = tl.program_id(0).to(tl.int64)
+    if tl.load(eligible + row) != 0:
+        cfg_row = row // ROWS_PER_CONFIG
+        sp = tl.arange(0, NUM_SPLITS_POW2)
+        sp_mask = sp < num_splits
+        smax_v = tl.load(
+            split_max + row * num_splits + sp, mask=sp_mask, other=-float("inf")
+        )
+        sexp_v = tl.load(split_sum_exp + row * num_splits + sp, mask=sp_mask, other=0.0)
+        row_max = tl.max(smax_v, axis=0)
+        row_max_safe = tl.where(row_max > -float("inf"), row_max, 0.0)
+        row_z = tl.sum(
+            tl.where(
+                sp_mask & (smax_v > -float("inf")),
+                sexp_v * tl.exp(smax_v - row_max_safe),
+                0.0,
+            ),
+            axis=0,
+        )
+        has_valid = (row_max > -float("inf")) & (row_z > 0.0)
+        if APPLY_ENTROPY_GATE:
+            p_max = 1.0 / tl.where(row_z > 0.0, row_z, 1.0)
+            has_valid = has_valid & (p_max <= max_probability)
+        if has_valid:
+            temp = tl.load(temperatures + cfg_row).to(tl.float32)
+            inv_t = tl.where(temp > 0.0, 1.0 / temp, 1.0)
+            if HAS_TOP_K:
+                raw_k = tl.load(top_ks + cfg_row).to(tl.int32)
+                eff_k = tl.where(raw_k <= 0, vocab_size, tl.minimum(raw_k, vocab_size))
+            else:
+                eff_k = tl.full((), vocab_size, tl.int32)
+            if HAS_TOP_P:
+                top_p = tl.load(top_ps + cfg_row).to(tl.float32)
+            else:
+                top_p = tl.full((), 1.0, tl.float32)
+            if HAS_MIN_P:
+                min_p = tl.load(min_ps + cfg_row).to(tl.float32)
+            else:
+                min_p = tl.full((), 0.0, tl.float32)
+
+            min_p_t = tl.where(
+                min_p > 0.0,
+                row_max + tl.log(tl.where(min_p > 0.0, min_p, 1.0)),
+                -float("inf"),
+            )
+            min_p_u = tl.where(
+                min_p > 0.0,
+                _f2u(tl.where(min_p_t == 0.0, 0.0, min_p_t)).to(tl.uint32).to(tl.int64),
+                tl.full((), 0, tl.int64),
+            )
+            floor_t = row_max - 103.0
+            floor_u = (
+                _f2u(tl.where(floor_t == 0.0, 0.0, floor_t)).to(tl.uint32).to(tl.int64)
+            )
+            base_u = tl.maximum(min_p_u, floor_u)
+            hi_u = (
+                _f2u(tl.where(row_max == 0.0, 0.0, row_max)).to(tl.uint32).to(tl.int64)
+            )
+
+            tau_u = base_u
+            max_tie = tl.full((), vocab_size, tl.int32)
+            need_search = (eff_k < vocab_size) | (top_p < 1.0)
+            if need_search:
+                p_lim = top_p * row_z
+                lo = tl.maximum(base_u - 1, 0)
+                hi = hi_u
+                # Check if all tokens >= base_u already fit within (top_k, top_p).
+                c_lo = tl.full((), 0, tl.int32)
+                m_lo = tl.full((), 0.0, tl.float32)
+                for s_idx in range(num_splits):
+                    smax_u_i = (
+                        tl.load(split_max_u + row * num_splits + s_idx)
+                        .to(tl.uint32)
+                        .to(tl.int64)
+                    )
+                    if smax_u_i > lo:
+                        offs = s_idx * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
+                        in_b = offs < vocab_size
+                        v = (
+                            tl.load(
+                                logits + row * vocab_size + offs,
+                                mask=in_b,
+                                other=-float("inf"),
+                            ).to(tl.float32)
+                            * inv_t
+                        )
+                        ok = in_b & (v == v) & (v > -float("inf"))
+                        sc = tl.where(ok, tl.where(v == 0.0, 0.0, v), -float("inf"))
+                        uv = tl.where(
+                            ok,
+                            _f2u(sc).to(tl.uint32).to(tl.int64),
+                            tl.full((), 0, tl.int64),
+                        )
+                        ab = ok & (uv > lo)
+                        c_lo += tl.sum(ab.to(tl.int32), axis=0)
+                        m_lo += tl.sum(tl.where(ab, tl.exp(sc - row_max), 0.0), axis=0)
+                if not ((c_lo < eff_k) & (m_lo <= p_lim)):
+                    # 8-way (7-pivot) search: invariant too_high(hi)=True, too_high(lo)=False.
+                    for _ in range(11):
+                        if hi - lo > 1:
+                            span = hi - lo
+                            p1 = lo + (span * 1) // 8
+                            p2 = lo + (span * 2) // 8
+                            p3 = lo + (span * 3) // 8
+                            p4 = lo + (span * 4) // 8
+                            p5 = lo + (span * 5) // 8
+                            p6 = lo + (span * 6) // 8
+                            p7 = lo + (span * 7) // 8
+                            c1 = tl.full((), 0, tl.int32)
+                            c2 = tl.full((), 0, tl.int32)
+                            c3 = tl.full((), 0, tl.int32)
+                            c4 = tl.full((), 0, tl.int32)
+                            c5 = tl.full((), 0, tl.int32)
+                            c6 = tl.full((), 0, tl.int32)
+                            c7 = tl.full((), 0, tl.int32)
+                            m1 = tl.full((), 0.0, tl.float32)
+                            m2 = tl.full((), 0.0, tl.float32)
+                            m3 = tl.full((), 0.0, tl.float32)
+                            m4 = tl.full((), 0.0, tl.float32)
+                            m5 = tl.full((), 0.0, tl.float32)
+                            m6 = tl.full((), 0.0, tl.float32)
+                            m7 = tl.full((), 0.0, tl.float32)
+                            for s_idx in range(num_splits):
+                                smax_u_i = (
+                                    tl.load(split_max_u + row * num_splits + s_idx)
+                                    .to(tl.uint32)
+                                    .to(tl.int64)
+                                )
+                                if smax_u_i > lo:
+                                    offs = s_idx * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
+                                    in_b = offs < vocab_size
+                                    v = (
+                                        tl.load(
+                                            logits + row * vocab_size + offs,
+                                            mask=in_b,
+                                            other=-float("inf"),
+                                        ).to(tl.float32)
+                                        * inv_t
+                                    )
+                                    ok = in_b & (v == v) & (v > -float("inf"))
+                                    sc = tl.where(
+                                        ok, tl.where(v == 0.0, 0.0, v), -float("inf")
+                                    )
+                                    uv = tl.where(
+                                        ok,
+                                        _f2u(sc).to(tl.uint32).to(tl.int64),
+                                        tl.full((), 0, tl.int64),
+                                    )
+                                    ev = tl.where(
+                                        ok & (uv > lo), tl.exp(sc - row_max), 0.0
+                                    )
+                                    a1 = ok & (uv > p1)
+                                    a2 = ok & (uv > p2)
+                                    a3 = ok & (uv > p3)
+                                    a4 = ok & (uv > p4)
+                                    a5 = ok & (uv > p5)
+                                    a6 = ok & (uv > p6)
+                                    a7 = ok & (uv > p7)
+                                    c1 += tl.sum(a1.to(tl.int32), axis=0)
+                                    c2 += tl.sum(a2.to(tl.int32), axis=0)
+                                    c3 += tl.sum(a3.to(tl.int32), axis=0)
+                                    c4 += tl.sum(a4.to(tl.int32), axis=0)
+                                    c5 += tl.sum(a5.to(tl.int32), axis=0)
+                                    c6 += tl.sum(a6.to(tl.int32), axis=0)
+                                    c7 += tl.sum(a7.to(tl.int32), axis=0)
+                                    m1 += tl.sum(tl.where(a1, ev, 0.0), axis=0)
+                                    m2 += tl.sum(tl.where(a2, ev, 0.0), axis=0)
+                                    m3 += tl.sum(tl.where(a3, ev, 0.0), axis=0)
+                                    m4 += tl.sum(tl.where(a4, ev, 0.0), axis=0)
+                                    m5 += tl.sum(tl.where(a5, ev, 0.0), axis=0)
+                                    m6 += tl.sum(tl.where(a6, ev, 0.0), axis=0)
+                                    m7 += tl.sum(tl.where(a7, ev, 0.0), axis=0)
+                            th1 = (c1 < eff_k) & (m1 <= p_lim)
+                            th2 = (c2 < eff_k) & (m2 <= p_lim)
+                            th3 = (c3 < eff_k) & (m3 <= p_lim)
+                            th4 = (c4 < eff_k) & (m4 <= p_lim)
+                            th5 = (c5 < eff_k) & (m5 <= p_lim)
+                            th6 = (c6 < eff_k) & (m6 <= p_lim)
+                            th7 = (c7 < eff_k) & (m7 <= p_lim)
+                            lo = tl.where(th1, lo, p1)
+                            lo = tl.where(th2, lo, p2)
+                            lo = tl.where(th3, lo, p3)
+                            lo = tl.where(th4, lo, p4)
+                            lo = tl.where(th5, lo, p5)
+                            lo = tl.where(th6, lo, p6)
+                            lo = tl.where(th7, lo, p7)
+                            hi = tl.where(th7, p7, hi)
+                            hi = tl.where(th6, p6, hi)
+                            hi = tl.where(th5, p5, hi)
+                            hi = tl.where(th4, p4, hi)
+                            hi = tl.where(th3, p3, hi)
+                            hi = tl.where(th2, p2, hi)
+                            hi = tl.where(th1, p1, hi)
+                    if hi >= base_u:
+                        tau_u = hi
+                        c_s = tl.full((), 0, tl.int32)
+                        m_s = tl.full((), 0.0, tl.float32)
+                        e_t = tl.full((), 0, tl.int32)
+                        for s_idx in range(num_splits):
+                            smax_u_i = (
+                                tl.load(split_max_u + row * num_splits + s_idx)
+                                .to(tl.uint32)
+                                .to(tl.int64)
+                            )
+                            if smax_u_i >= hi:
+                                offs = s_idx * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
+                                in_b = offs < vocab_size
+                                v = (
+                                    tl.load(
+                                        logits + row * vocab_size + offs,
+                                        mask=in_b,
+                                        other=-float("inf"),
+                                    ).to(tl.float32)
+                                    * inv_t
+                                )
+                                ok = in_b & (v == v) & (v > -float("inf"))
+                                sc = tl.where(
+                                    ok, tl.where(v == 0.0, 0.0, v), -float("inf")
+                                )
+                                uv = tl.where(
+                                    ok,
+                                    _f2u(sc).to(tl.uint32).to(tl.int64),
+                                    tl.full((), 0, tl.int64),
+                                )
+                                st = ok & (uv > hi)
+                                eq = ok & (uv == hi)
+                                c_s += tl.sum(st.to(tl.int32), axis=0)
+                                m_s += tl.sum(
+                                    tl.where(st, tl.exp(sc - row_max), 0.0), axis=0
+                                )
+                                e_t += tl.sum(eq.to(tl.int32), axis=0)
+                        k_rem = eff_k - c_s
+                        p_tie = tl.exp(_u2f(hi.to(tl.uint32)) - row_max)
+                        ratio = tl.minimum(
+                            (p_lim - m_s) / tl.maximum(p_tie, 1e-38),
+                            float(vocab_size),
+                        )
+                        p_rem = tl.where(
+                            top_p >= 1.0,
+                            vocab_size,
+                            tl.floor(tl.maximum(ratio, 0.0)).to(tl.int32) + 1,
+                        )
+                        rem = tl.minimum(k_rem, p_rem)
+                        if rem <= 0:
+                            max_tie = tl.full((), -1, tl.int32)
+                        elif rem < e_t:
+                            seen = tl.full((), 0, tl.int32)
+                            found = tl.full((), vocab_size, tl.int32)
+                            for s_idx in range(num_splits):
+                                smax_u_i = (
+                                    tl.load(split_max_u + row * num_splits + s_idx)
+                                    .to(tl.uint32)
+                                    .to(tl.int64)
+                                )
+                                if (smax_u_i >= hi) & (seen < rem):
+                                    offs = s_idx * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
+                                    in_b = offs < vocab_size
+                                    v = (
+                                        tl.load(
+                                            logits + row * vocab_size + offs,
+                                            mask=in_b,
+                                            other=-float("inf"),
+                                        ).to(tl.float32)
+                                        * inv_t
+                                    )
+                                    ok = in_b & (v == v) & (v > -float("inf"))
+                                    sc = tl.where(
+                                        ok, tl.where(v == 0.0, 0.0, v), -float("inf")
+                                    )
+                                    uv = tl.where(
+                                        ok,
+                                        _f2u(sc).to(tl.uint32).to(tl.int64),
+                                        tl.full((), 0, tl.int64),
+                                    )
+                                    eq = ok & (uv == hi)
+                                    cnt = tl.sum(eq.to(tl.int32), axis=0)
+                                    if seen + cnt >= rem:
+                                        need = rem - seen
+                                        cs = tl.cumsum(eq.to(tl.int32), axis=0)
+                                        found = tl.min(
+                                            tl.where(
+                                                eq & (cs == need),
+                                                offs.to(tl.int32),
+                                                vocab_size,
+                                            ),
+                                            axis=0,
+                                        )
+                                    seen += cnt
+                            max_tie = found
+
+            tl.store(out_tau_u + row, tau_u.to(tl.uint32).to(tl.int32))
+            tl.store(out_max_tie + row, max_tie)
+            tl.store(out_row_max + row, row_max)
+            tl.store(out_active + row, True)
+        else:
+            tl.store(out_active + row, False)
+    else:
+        tl.store(out_active + row, False)
+
+
+@triton.jit
+def _watermark_pivot_select_kernel(
+    logits,
+    context_hashes,
+    active,
+    temperatures,
+    tau_u_ptr,
+    max_tie_ptr,
+    row_max_ptr,
+    keys,
+    keys_b,
+    mixing_thresholds,
+    partial_scores,
+    partial_token_ids,
+    vocab_size: tl.constexpr,
+    num_splits: tl.constexpr,
+    BLOCK_SIZE: tl.constexpr,
+    DUAL_KEY: tl.constexpr,
+    ROWS_PER_CONFIG: tl.constexpr,
+):
+    row = tl.program_id(0).to(tl.int64)
+    split = tl.program_id(1)
+    out_off = row * num_splits + split
+    if tl.load(active + row) != 0:
+        cfg_row = row // ROWS_PER_CONFIG
+        offs = split * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
+        in_bounds = offs < vocab_size
+        vals = tl.load(
+            logits + row * vocab_size + offs, mask=in_bounds, other=-float("inf")
+        ).to(tl.float32)
+        temp = tl.load(temperatures + cfg_row).to(tl.float32)
+        inv_t = tl.where(temp > 0.0, 1.0 / temp, 1.0)
+        scaled = vals * inv_t
+        valid = in_bounds & (scaled == scaled) & (scaled > -float("inf"))
+        s_clean = tl.where(valid, tl.where(scaled == 0.0, 0.0, scaled), -float("inf"))
+        uv = tl.where(
+            valid, _f2u(s_clean).to(tl.uint32).to(tl.int64), tl.full((), 0, tl.int64)
+        )
+        tau_u = tl.load(tau_u_ptr + row).to(tl.uint32).to(tl.int64)
+        max_tie = tl.load(max_tie_ptr + row).to(tl.int32)
+        row_max = tl.load(row_max_ptr + row).to(tl.float32)
+        is_cand = (
+            valid
+            & (tl.exp(s_clean - row_max) > 0.0)
+            & ((uv > tau_u) | ((uv == tau_u) & (offs.to(tl.int32) <= max_tie)))
+        )
+
+        key = tl.load(keys + cfg_row).to(tl.uint64)
+        ctx_hash = tl.load(context_hashes + row).to(tl.uint32)
+        if DUAL_KEY:
+            key_b = tl.load(keys_b + cfg_row).to(tl.uint64)
+            ms = tl.full((), 0, tl.uint32)
+            ms = murmur3_mix(ms, (key & 0xFFFFFFFF).to(tl.uint32)).to(tl.uint32)
+            ms = murmur3_mix(ms, ((key >> 32) & 0xFFFFFFFF).to(tl.uint32)).to(tl.uint32)
+            ms = murmur3_mix(ms, (key_b & 0xFFFFFFFF).to(tl.uint32)).to(tl.uint32)
+            ms = murmur3_mix(ms, ((key_b >> 32) & 0xFFFFFFFF).to(tl.uint32)).to(
+                tl.uint32
+            )
+            ms = murmur3_mix(ms, ctx_hash).to(tl.uint32)
+            use_a = fmix32(ms ^ 20).to(tl.uint64) < tl.load(
+                mixing_thresholds + cfg_row
+            ).to(tl.uint64)
+            key = tl.where(use_a, key, key_b)
+
+        pref = tl.full((), 0, tl.uint32)
+        pref = murmur3_mix(pref, (key & 0xFFFFFFFF).to(tl.uint32)).to(tl.uint32)
+        pref = murmur3_mix(pref, ((key >> 32) & 0xFFFFFFFF).to(tl.uint32)).to(tl.uint32)
+        pref = murmur3_mix(pref, ctx_hash).to(tl.uint32)
+        hashed = fmix32(murmur3_mix(pref, offs.to(tl.uint32)) ^ 16)
+        scores = tl.where(
+            is_cand,
+            s_clean - tl.log(-_log_uniform_from_hash(hashed)),
+            -float("inf"),
+        )
+        local_score = tl.max(scores, axis=0)
+        local_tok = tl.min(
+            tl.where(scores == local_score, offs.to(tl.uint32), 0xFFFFFFFF), axis=0
+        )
+        tl.store(partial_scores + out_off, local_score)
+        tl.store(partial_token_ids + out_off, local_tok.to(tl.int32))
+        tl.store(logits + row * vocab_size + offs, -float("inf"), mask=in_bounds)
+    else:
+        tl.store(partial_scores + out_off, -float("inf"))
+        tl.store(partial_token_ids + out_off, 0)
+
+
+@triton.jit
+def _record_watermark_contexts_kernel(
+    watermarked_context_hashes,
+    num_watermarked_contexts,
+    req_pool_indices,
+    context_hashes,
+    selected,
+    max_contexts_per_req: tl.constexpr,
+):
+    row = tl.program_id(0).to(tl.int64)
+    if tl.load(selected + row) != 0:
+        pool_index = tl.load(req_pool_indices + row).to(tl.int64)
+        count = tl.load(num_watermarked_contexts + pool_index)
+        if count < max_contexts_per_req:
+            tl.store(
+                watermarked_context_hashes + pool_index * max_contexts_per_req + count,
+                tl.load(context_hashes + row).to(tl.int32),
+            )
+            tl.store(num_watermarked_contexts + pool_index, count + 1)
+
+
+@triton.jit
 def _watermark_force_unsorted_partial_kernel(
     logits,
     context_hashes,
@@ -1432,6 +1918,195 @@ def compute_draft_watermark_prefix_triton(
         HAS_DRAFTED=has_drafted,
         num_warps=1,
     )
+
+
+def record_watermark_contexts_triton(
+    watermarked_context_hashes: torch.Tensor,
+    num_watermarked_contexts: torch.Tensor,
+    req_pool_indices: torch.Tensor,
+    context_hashes: torch.Tensor,
+    selected: torch.Tensor,
+) -> None:
+    batch_size = req_pool_indices.shape[0]
+    if batch_size == 0:
+        return
+    _record_watermark_contexts_kernel[(batch_size,)](
+        watermarked_context_hashes,
+        num_watermarked_contexts,
+        req_pool_indices,
+        context_hashes,
+        selected,
+        max_contexts_per_req=watermarked_context_hashes.shape[1],
+        num_warps=1,
+    )
+
+
+def force_watermark_tokens_pivot_triton(
+    logits: torch.Tensor,
+    context_hashes: torch.Tensor,
+    eligible: torch.Tensor,
+    temperatures: torch.Tensor,
+    keys: torch.Tensor,
+    keys_b: torch.Tensor | None = None,
+    mixing_thresholds: torch.Tensor | None = None,
+    *,
+    top_ks: torch.Tensor | None = None,
+    top_ps: torch.Tensor | None = None,
+    min_ps: torch.Tensor | None = None,
+    max_probability: float = 1.0,
+    rows_per_config: int = 1,
+    partial_scores: torch.Tensor | None = None,
+    partial_token_ids: torch.Tensor | None = None,
+    output_token_ids: torch.Tensor | None = None,
+    split_max: torch.Tensor | None = None,
+    split_max_u: torch.Tensor | None = None,
+    split_sum_exp: torch.Tensor | None = None,
+    tau_u_buf: torch.Tensor | None = None,
+    max_tie_buf: torch.Tensor | None = None,
+    row_max_buf: torch.Tensor | None = None,
+    active_out: torch.Tensor | None = None,
+) -> torch.Tensor:
+    if (keys_b is None) != (mixing_thresholds is None):
+        raise ValueError(
+            "dual-key watermark selection requires both key B and mixing thresholds"
+        )
+    dual_key = keys_b is not None
+    keys_b = keys if keys_b is None else keys_b
+    mixing_thresholds = (
+        context_hashes[: keys.shape[0]]
+        if mixing_thresholds is None
+        else mixing_thresholds
+    )
+    num_rows, vocab_size = logits.shape
+    if num_rows != keys.shape[0] * rows_per_config:
+        raise ValueError("watermark rows do not match the batch layout")
+    device = logits.device
+    if output_token_ids is None:
+        output_token_ids = torch.empty(num_rows, dtype=torch.int32, device=device)
+    else:
+        output_token_ids = output_token_ids[:num_rows]
+    if num_rows == 0:
+        return output_token_ids
+
+    num_splits = watermark_selector_num_splits(vocab_size)
+    partial_size = num_rows * num_splits
+    partial_scores = (
+        torch.empty(partial_size, dtype=torch.float32, device=device)
+        if partial_scores is None
+        else partial_scores[:partial_size]
+    )
+    partial_token_ids = (
+        torch.empty(partial_size, dtype=torch.int32, device=device)
+        if partial_token_ids is None
+        else partial_token_ids[:partial_size]
+    )
+    split_max = (
+        torch.empty(partial_size, dtype=torch.float32, device=device)
+        if split_max is None
+        else split_max[:partial_size]
+    )
+    split_max_u = (
+        torch.empty(partial_size, dtype=torch.int32, device=device)
+        if split_max_u is None
+        else split_max_u[:partial_size]
+    )
+    split_sum_exp = (
+        torch.empty(partial_size, dtype=torch.float32, device=device)
+        if split_sum_exp is None
+        else split_sum_exp[:partial_size]
+    )
+    tau_u_buf = (
+        torch.empty(num_rows, dtype=torch.int32, device=device)
+        if tau_u_buf is None
+        else tau_u_buf[:num_rows]
+    )
+    max_tie_buf = (
+        torch.empty(num_rows, dtype=torch.int32, device=device)
+        if max_tie_buf is None
+        else max_tie_buf[:num_rows]
+    )
+    row_max_buf = (
+        torch.empty(num_rows, dtype=torch.float32, device=device)
+        if row_max_buf is None
+        else row_max_buf[:num_rows]
+    )
+    active = (
+        torch.empty(num_rows, dtype=torch.bool, device=device)
+        if active_out is None
+        else active_out[:num_rows]
+    )
+    flat_temps = temperatures.reshape(-1)
+    _watermark_pivot_stats_kernel[(num_rows, num_splits)](
+        logits,
+        eligible,
+        flat_temps,
+        split_max,
+        split_max_u,
+        split_sum_exp,
+        vocab_size=vocab_size,
+        num_splits=num_splits,
+        BLOCK_SIZE=_BLOCK_SIZE,
+        ROWS_PER_CONFIG=rows_per_config,
+        num_warps=8,
+    )
+    _watermark_pivot_search_kernel[(num_rows,)](
+        logits,
+        eligible,
+        flat_temps,
+        top_ks if top_ks is not None else flat_temps,
+        top_ps if top_ps is not None else flat_temps,
+        min_ps if min_ps is not None else flat_temps,
+        split_max,
+        split_max_u,
+        split_sum_exp,
+        max_probability,
+        tau_u_buf,
+        max_tie_buf,
+        row_max_buf,
+        active,
+        vocab_size=vocab_size,
+        num_splits=num_splits,
+        NUM_SPLITS_POW2=triton.next_power_of_2(num_splits),
+        BLOCK_SIZE=_BLOCK_SIZE,
+        ROWS_PER_CONFIG=rows_per_config,
+        HAS_TOP_K=top_ks is not None,
+        HAS_TOP_P=top_ps is not None,
+        HAS_MIN_P=min_ps is not None,
+        APPLY_ENTROPY_GATE=max_probability < 1.0,
+        num_warps=8,
+    )
+    _watermark_pivot_select_kernel[(num_rows, num_splits)](
+        logits,
+        context_hashes,
+        active,
+        flat_temps,
+        tau_u_buf,
+        max_tie_buf,
+        row_max_buf,
+        keys,
+        keys_b,
+        mixing_thresholds,
+        partial_scores,
+        partial_token_ids,
+        vocab_size=vocab_size,
+        num_splits=num_splits,
+        BLOCK_SIZE=_BLOCK_SIZE,
+        DUAL_KEY=dual_key,
+        ROWS_PER_CONFIG=rows_per_config,
+        num_warps=8,
+    )
+    _watermark_finalize_and_write_kernel[(num_rows,)](
+        logits,
+        active,
+        partial_scores,
+        partial_token_ids,
+        output_token_ids,
+        vocab_size=vocab_size,
+        num_splits=num_splits,
+        BLOCK_SIZE=triton.next_power_of_2(num_splits),
+        num_warps=1,
+    )
+    return output_token_ids
 
 
 def force_watermark_tokens_unsorted_triton(
