@@ -1541,10 +1541,21 @@ class XPUAttentionBackend(AttentionBackend):
         # Use precomputed metadata across all layers
         metadata = self.forward_metadata
         local_attn_metadata = getattr(metadata, "local_attn_metadata", None)
+        has_irope = hasattr(layer, "use_irope") and layer.use_irope
+        if (
+            has_irope
+            and self.attention_chunk_size is not None
+            and local_attn_metadata is None
+        ):
+            raise ValueError(
+                "XPU decode graph does not support models with "
+                "attention_chunk_size and use_irope (chunked local attention); "
+                "local_attn_metadata is None."
+            )
         use_local_attn = (
             self.attention_chunk_size is not None
             and local_attn_metadata is not None
-            and (hasattr(layer, "use_irope") and layer.use_irope)
+            and has_irope
         )
 
         # When Spec Decode enabled, forward_decode would be called with two mode:
@@ -1809,6 +1820,21 @@ class XPUAttentionBackend(AttentionBackend):
 
     def init_cuda_graph_state(self, max_bs: int, max_num_tokens: int):
         """Pre-allocate fixed-size tensors reused across XPU graph captures."""
+        if getattr(self, "use_mla", False):
+            workspace_decode_size = flash_mla_decode_get_workspace_size(
+                max_seq_len=self.max_kv_len,
+                num_batches=max_bs,
+                num_heads=self.num_local_heads,
+                page_size=self.page_size,
+                num_kv_splits=1,
+            )
+            if (
+                not hasattr(self, "workspace_decode")
+                or self.workspace_decode.numel() < workspace_decode_size
+            ):
+                self.workspace_decode = torch.empty(
+                    workspace_decode_size, device=self.device, dtype=torch.uint8
+                )
         self.decode_cuda_graph_metadata = {
             "cache_seqlens": torch.zeros(max_bs, dtype=torch.int32, device=self.device),
             "cu_seqlens_q": torch.arange(
@@ -1918,6 +1944,13 @@ class XPUAttentionBackend(AttentionBackend):
         assert forward_mode.is_decode_or_idle() or is_verify or is_draft_extend, (
             "XPUAttentionBackend XPU graph only supports decode / target-verify / draft-extend modes"
         )
+        topk = getattr(self, "topk", 0) or 0
+        if topk > 1 and (is_verify or is_draft_decode):
+            raise NotImplementedError(
+                f"XPUAttentionBackend graph mode does not yet support tree speculative "
+                f"decoding with topk > 1 (got topk={topk}); use --speculative-eagle-topk 1 "
+                "or disable decode graph."
+            )
 
         q_len_per_req, kv_len_offset = self._spec_query_kv_offsets(
             is_verify, is_draft_extend, is_draft_decode, spec_info
@@ -1969,9 +2002,38 @@ class XPUAttentionBackend(AttentionBackend):
         metadata.max_seq_len_k = max_len + kv_len_offset
 
         # target-verify and draft-extend pack multiple query rows per request;
-        # rebuild cu_seqlens_q as a strided ramp (0, q, 2q, ...). Plain/draft
-        # decode keep the identity ramp already stored in the pre-allocated buffer.
-        if q_len_per_req > 1:
+        # draft-extend may carry variable per-request accepted lengths via
+        # spec_info.extend_seq_lens_tensor, whereas target-verify uses a uniform
+        # strided ramp (0, q, 2q, ...). Plain/draft decode restore the identity
+        # ramp so switching modes on the same backend never leaves stale offsets.
+        if is_draft_extend:
+            extend_seq_lens_tensor = getattr(spec_info, "extend_seq_lens_tensor", None)
+            extend_seq_lens_cpu = getattr(spec_info, "extend_seq_lens_cpu", None)
+            if extend_seq_lens_tensor is not None:
+                extend_seq_lens = extend_seq_lens_tensor[:bs].to(torch.int32)
+            elif extend_seq_lens_cpu is not None:
+                extend_seq_lens = torch.as_tensor(
+                    extend_seq_lens_cpu[:bs],
+                    dtype=torch.int32,
+                    device=metadata.cu_seqlens_q.device,
+                )
+            else:
+                extend_seq_lens = torch.full(
+                    (bs,),
+                    q_len_per_req,
+                    dtype=torch.int32,
+                    device=metadata.cu_seqlens_q.device,
+                )
+            metadata.max_seq_len_q = (
+                int(max(extend_seq_lens_cpu[:bs]))
+                if extend_seq_lens_cpu
+                else q_len_per_req
+            )
+            metadata.cu_seqlens_q[0] = 0
+            metadata.cu_seqlens_q[1 : bs + 1].copy_(
+                torch.cumsum(extend_seq_lens, dim=0, dtype=torch.int32)
+            )
+        elif q_len_per_req > 1:
             metadata.max_seq_len_q = q_len_per_req
             metadata.cu_seqlens_q[: bs + 1].copy_(
                 torch.arange(
@@ -1984,6 +2046,14 @@ class XPUAttentionBackend(AttentionBackend):
             )
         else:
             metadata.max_seq_len_q = 1
+            metadata.cu_seqlens_q[: bs + 1].copy_(
+                torch.arange(
+                    0,
+                    bs + 1,
+                    dtype=torch.int32,
+                    device=metadata.cu_seqlens_q.device,
+                )
+            )
 
         if self.is_encoder_decoder and forward_batch.encoder_lens is not None:
             kv_seqlens = (seq_lens + kv_len_offset).to(torch.int32)

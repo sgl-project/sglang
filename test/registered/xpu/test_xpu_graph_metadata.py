@@ -1100,6 +1100,146 @@ class TestXPUGraphMetadata(CustomTestCase):
         self.assertEqual(len(backend._outputs), 0)
         self.assertEqual(reset_called, [True])
 
+    def test_forward_decode_rejects_missing_local_attn_metadata_with_irope(self):
+        backend = XPUAttentionBackend.__new__(XPUAttentionBackend)
+        backend.attention_chunk_size = 1024
+        backend.dcp_size = 1
+        backend.topk = 1
+        backend.forward_metadata = SimpleNamespace(local_attn_metadata=None)
+
+        layer_irope = SimpleNamespace(
+            use_irope=True,
+            is_cross_attention=False,
+            attn_type=None,
+            sliding_window_size=-1,
+        )
+        forward_batch = SimpleNamespace(
+            batch_size=1,
+            spec_info=None,
+            out_cache_loc=None,
+            encoder_out_cache_loc=None,
+        )
+
+        with self.assertRaisesRegex(
+            ValueError,
+            "XPU decode graph does not support models with attention_chunk_size and use_irope",
+        ):
+            backend.forward_decode(
+                q=torch.zeros((1, 1, 16)),
+                k=None,
+                v=None,
+                layer=layer_irope,
+                forward_batch=forward_batch,
+                save_kv_cache=False,
+            )
+
+    def test_decode_metadata_rejects_topk_gt_1_and_handles_variable_draft_extend(self):
+        backend = XPUAttentionBackend.__new__(XPUAttentionBackend)
+        backend.device = "cpu"
+        backend.page_size = 64
+        backend.max_kv_len = 256
+        backend.max_num_pages = 4
+        backend.use_mla = False
+        backend.use_sliding_window_kv_pool = False
+        backend.is_encoder_decoder = False
+        backend.req_to_token = torch.zeros((4, 256), dtype=torch.int32)
+        backend._set_decode_page_metadata = lambda **kwargs: None
+        backend._get_decode_tier_limits = lambda: ()
+        backend.init_cuda_graph_state(max_bs=4, max_num_tokens=16)
+
+        # 1. topk > 1 must fail fast with NotImplementedError in graph mode
+        backend.topk = 2
+        spec_verify_batch = SimpleNamespace(
+            batch_size=2,
+            forward_mode=ForwardMode.TARGET_VERIFY,
+            req_pool_indices=torch.tensor([1, 2], dtype=torch.int64),
+            seq_lens=torch.tensor([32, 48], dtype=torch.int64),
+            seq_lens_cpu=torch.tensor([32, 48], dtype=torch.int64),
+            spec_info=SimpleNamespace(num_tokens_per_req=4),
+        )
+        with self.assertRaisesRegex(
+            NotImplementedError,
+            "does not yet support tree speculative decoding with topk > 1",
+        ):
+            backend._init_full_cg_decode_metadata(spec_verify_batch, in_capture=True)
+
+        # 2. DRAFT_EXTEND_V2 variable extend_seq_lens_tensor updates cu_seqlens_q
+        backend.topk = 1
+        draft_extend_capture = SimpleNamespace(
+            batch_size=3,
+            forward_mode=ForwardMode.DRAFT_EXTEND_V2,
+            req_pool_indices=torch.tensor([1, 2, 0], dtype=torch.int64),
+            seq_lens=torch.tensor([20, 30, 1], dtype=torch.int64),
+            seq_lens_cpu=torch.tensor([20, 30, 1], dtype=torch.int64),
+            spec_info=SimpleNamespace(
+                num_tokens_per_req=4,
+                extend_seq_lens_tensor=torch.tensor([4, 4, 4], dtype=torch.int32),
+                extend_seq_lens_cpu=[4, 4, 4],
+            ),
+        )
+        backend._init_full_cg_decode_metadata(draft_extend_capture, in_capture=True)
+        m = backend.decode_cuda_graph_metadata[3]
+        self.assertEqual(m.max_seq_len_q, 4)
+        self.assertTrue(
+            torch.equal(m.cu_seqlens_q, torch.tensor([0, 4, 8, 12], dtype=torch.int32))
+        )
+
+        # Replay with variable accepted lengths [2, 3, 4] (req0 accepted 2, req1 accepted 3, req2 padded 4)
+        draft_extend_replay = SimpleNamespace(
+            batch_size=3,
+            forward_mode=ForwardMode.DRAFT_EXTEND_V2,
+            req_pool_indices=torch.tensor([1, 2, 0], dtype=torch.int64),
+            seq_lens=torch.tensor([22, 33, 1], dtype=torch.int64),
+            seq_lens_cpu=torch.tensor([22, 33, 1], dtype=torch.int64),
+            spec_info=SimpleNamespace(
+                num_tokens_per_req=4,
+                extend_seq_lens_tensor=torch.tensor([2, 3, 4], dtype=torch.int32),
+                extend_seq_lens_cpu=[2, 3, 4],
+            ),
+        )
+        backend._init_full_cg_decode_metadata(draft_extend_replay, in_capture=False)
+        self.assertEqual(m.max_seq_len_q, 4)
+        self.assertTrue(
+            torch.equal(m.cu_seqlens_q, torch.tensor([0, 2, 5, 9], dtype=torch.int32))
+        )
+
+        # 3. Switching back to plain DECODE restores identity ramp [0, 1, 2, 3]
+        plain_decode = SimpleNamespace(
+            batch_size=3,
+            forward_mode=ForwardMode.DECODE,
+            req_pool_indices=torch.tensor([1, 2, 3], dtype=torch.int64),
+            seq_lens=torch.tensor([23, 34, 15], dtype=torch.int64),
+            seq_lens_cpu=torch.tensor([23, 34, 15], dtype=torch.int64),
+            spec_info=None,
+        )
+        backend._init_full_cg_decode_metadata(plain_decode, in_capture=False)
+        self.assertEqual(m.max_seq_len_q, 1)
+        self.assertTrue(
+            torch.equal(m.cu_seqlens_q, torch.tensor([0, 1, 2, 3], dtype=torch.int32))
+        )
+
+    def test_breakable_backend_registers_xpu_scratchpad_owner(self):
+        from sglang.srt.model_executor.runner_backend.breakable_cuda_graph_backend import (
+            BreakableCudaGraphBackend,
+        )
+
+        reset_sgl_kernel_graph_scratchpads()
+        runner = SimpleNamespace(
+            model_runner=SimpleNamespace(device="xpu", token_to_kv_pool=None),
+            device_module=SimpleNamespace(graph_pool_handle=lambda: ("xpu_pool", 1)),
+        )
+        with patch(
+            "sglang.srt.model_executor.runner_backend.breakable_cuda_graph_backend.get_parallel",
+            return_value=SimpleNamespace(tp_group=SimpleNamespace()),
+        ):
+            bcg_backend = BreakableCudaGraphBackend(runner, enable_memory_saver=False)
+
+        with bcg_backend.capture_session(stream=None):
+            self.assertIn(id(bcg_backend), _ACTIVE_GRAPH_FINALIZERS)
+
+        bcg_backend.cleanup()
+        self.assertNotIn(id(bcg_backend), _ACTIVE_GRAPH_FINALIZERS)
+
 
 if __name__ == "__main__":
     unittest.main()

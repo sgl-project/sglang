@@ -123,6 +123,14 @@ class BreakableCudaGraphBackend(DedupedCudaGraphMixin, BaseBreakableGraphBackend
 
     @contextmanager
     def capture_session(self, stream: torch.cuda.Stream):
+        if getattr(self._model_runner, "device", None) == "xpu":
+            from sglang.srt.hardware_backend.xpu.xpu_scratchpad_patch import (
+                patch_sgl_kernel_scratchpad_buffers,
+                register_graph_scratchpad_owner,
+            )
+
+            patch_sgl_kernel_scratchpad_buffers()
+            register_graph_scratchpad_owner(self)
         if self._pool is None:
             self._pool = get_or_create_global_graph_memory_pool(self._device_module)
         set_graph_pool_id(self._pool)
@@ -323,3 +331,9 @@ class BreakableCudaGraphBackend(DedupedCudaGraphMixin, BaseBreakableGraphBackend
         self._capture_inputs.clear()
         self._pool = None
         self._shared_output_buffer = None
+        if getattr(self._model_runner, "device", None) == "xpu":
+            from sglang.srt.hardware_backend.xpu.xpu_scratchpad_patch import (
+                unregister_graph_scratchpad_owner,
+            )
+
+            unregister_graph_scratchpad_owner(self)

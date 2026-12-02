@@ -459,7 +459,8 @@ class BreakableCUDAGraphCapture:
 
     def __exit__(self, *args: object):
         try:
-            self._end_current_segment()
+            if self._current_graph is not None:
+                self._end_current_segment()
         finally:
             _forked_streams_var.reset(self._forked_token)
             _current_stream_var.reset(self._stream_token)
@@ -536,6 +537,7 @@ class BreakableCUDAGraphCapture:
         # no-op. Torch warns about it on every such capture_end; expected here.
         with warnings.catch_warnings():
             warnings.filterwarnings("ignore", message="The CUDA Graph is empty")
+            warnings.filterwarnings("ignore", message="The XPU Graph is empty")
             if self._segment_ctx is not None:
                 segment_ctx, self._segment_ctx = self._segment_ctx, None
                 segment_ctx.__exit__(None, None, None)
