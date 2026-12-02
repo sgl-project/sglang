@@ -19,7 +19,7 @@ from sglang.srt.layers.parameter import (
 from sglang.srt.layers.quantization.compressed_tensors.schemes import (
     CompressedTensorsLinearScheme,
 )
-from sglang.srt.layers.quantization.utils import requantize_with_max_scale
+from sglang.srt.layers.quantization.utils import convert_to_channelwise
 from sglang.srt.utils import is_cpu, is_cuda
 
 __all__ = [
@@ -105,6 +105,7 @@ class CompressedTensorsW8A8Int8(CompressedTensorsLinearScheme):
                 data=torch.empty(len(output_partition_sizes), dtype=torch.float32),
                 weight_loader=weight_loader,
             )
+            weight_scale[:] = torch.finfo(torch.float32).min
         layer.register_parameter("weight_scale", weight_scale)
 
         # INPUT SCALE
@@ -157,18 +158,18 @@ class CompressedTensorsW8A8Int8(CompressedTensorsLinearScheme):
             layer.azp_adj = None
             return
 
-        # If per tensor, when we have a fused module (e.g. QKV) with per
-        # tensor scales (thus N scales being passed to the kernel),
-        # requantize so we can always run per channel
+        # Expand per-shard scales for the kernel while preserving the INT8 weights.
         if self.strategy == QuantizationStrategy.TENSOR:
-            max_w_scale, weight = requantize_with_max_scale(
-                weight=layer.weight,
-                weight_scale=layer.weight_scale,
-                logical_widths=layer.logical_widths,
-            )
+            weight_scale = layer.weight_scale.data.reshape(-1)
+            if weight_scale.numel() == 1:
+                weight_scale = weight_scale.reshape(())
+            elif weight_scale[-1] <= torch.finfo(torch.float8_e4m3fn).min:
+                # A fused checkpoint leaves the later shard scales unset.
+                weight_scale = weight_scale.max()
+            weight_scale = convert_to_channelwise(weight_scale, layer.logical_widths)
 
-            layer.weight = Parameter(weight.t(), requires_grad=False)
-            layer.weight_scale = Parameter(max_w_scale, requires_grad=False)
+            layer.weight = Parameter(layer.weight.t(), requires_grad=False)
+            layer.weight_scale = Parameter(weight_scale, requires_grad=False)
 
         # If channelwise, scales are already lined up, so just transpose.
         elif self.strategy == QuantizationStrategy.CHANNEL:
