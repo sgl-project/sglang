@@ -235,6 +235,15 @@ class UnifiedCacheLinker(ABC):
         """Read all layers; the future completes after all device writes stop."""
         return None
 
+    supports_load_hints = False
+
+    def hint_load(self, rid: str, transfers: list[PoolTransfer]) -> None:
+        """Ask the store to stage what a queued request will likely load.
+
+        Must not block; the load itself is unaffected by the outcome.
+        """
+        return None
+
     @abstractmethod
     def lookup(self, rid: str, transfers: list[PoolTransfer]) -> list[int]:
         """Return every prefix length (in pages) that is fully restorable.
@@ -387,6 +396,11 @@ class UnifiedCacheLinkerWrapper:
         # Page-aligned radix-key prefix excluded from offload during an insert.
         self.offload_skip_prefix_len = 0
 
+        self.queue_hints = (
+            self.load_mode != "prefetch"
+            and cache.pp_size == 1
+            and cache_linker.supports_load_hints
+        )
         cache.tree_core.enable_external_cache_linker = True
         self.saved_write_through_threshold = cache.write_through_threshold
         cache.write_through_threshold = 1
@@ -461,9 +475,43 @@ class UnifiedCacheLinkerWrapper:
             ),
         )
 
+    def _hint_queued(self, req: Req) -> None:
+        """Match a request as it is queued and hint its store hit for loading.
+
+        Every rank queues the same requests in the same order, so the lookup's
+        collective lines up, as in prefetch mode.
+        """
+        if (
+            self.cache.disable
+            or req.finished()
+            or req.positional_embed_overrides is not None
+        ):
+            return
+        from sglang.srt.mem_cache.common import match_kv_cache
+
+        previous = self.hit_markers.get(req.rid)
+        match_kv_cache(req, self.cache, req.origin_input_ids + req.output_ids)
+        marker = self.hit_markers.get(req.rid)
+        if marker is None or marker is previous:
+            return
+        transfers = []
+        for component in self._components:
+            transfer = component.build_external_linker_transfer(
+                LinkerTransferPhase.LOOKUP, None, marker.tail_hashes
+            )
+            if transfer is None:
+                return
+            transfers.append(transfer)
+        try:
+            self.cache_linker.hint_load(req.rid, transfers)
+        except Exception:
+            logger.warning("External linker load hint failed", exc_info=True)
+
     def prefetch(self, req: Req) -> None:
         """Stage a queued request; publish only after all ranks succeed."""
         if self.load_mode != "prefetch":
+            if self.queue_hints:
+                self._hint_queued(req)
             return
         request = req.cache_request_handle
         for previous in self.prefetches:
