@@ -112,6 +112,24 @@ class TestTraceReqContextEnabled(unittest.TestCase):
             )
             ctx.trace_req_finish(ts=2000)
 
+    def test_root_span_continues_the_callers_trace(self):
+        """A request that arrives with a traceparent header joins that trace
+        as a child of the caller's span, and records its PD bootstrap room."""
+        trace_id = "0af7651916cd43dd8448eb211c80319c"
+        caller_span_id = "b7ad6b7169203331"
+        ctx = TraceReqContext(
+            rid="req-1",
+            bootstrap_room=0xFF,
+            role="prefill",
+            external_trace_header={"traceparent": f"00-{trace_id}-{caller_span_id}-01"},
+        )
+        ctx.trace_req_start(ts=1000)
+
+        self.assertEqual(format(ctx.root_span.context.trace_id, "032x"), trace_id)
+        self.assertEqual(format(ctx.root_span.parent.span_id, "016x"), caller_span_id)
+        self.assertEqual(ctx.root_span.attributes["bootstrap_room"], "0xff")
+        ctx.trace_req_finish(ts=2000)
+
     def test_trace_slice_with_events_cache(self):
         ctx = TraceReqContext(rid="req-1")
         ctx.trace_req_start(ts=1000)
