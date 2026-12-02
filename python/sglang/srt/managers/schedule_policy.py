@@ -625,7 +625,7 @@ class SchedulePolicy:
             )
 
         for r, key_ids, threshold in candidates:
-            key = RadixKey.from_request(r, key_ids)
+            key = RadixKey.from_req(r, key_ids)
             match_result = self.waiting_queue_radix_tree.match_prefix(
                 MatchPrefixParams(key=key)
             )

@@ -54,7 +54,7 @@ class TestMediaCacheNamespace(CustomTestCase):
         self.assertEqual(req.cache_salt, "sglang-mm-v1:" + expected.hex())
         self.assertIsNone(req.mm_cache_proof)
         self.assertEqual(
-            RadixKey.from_request(req, req.origin_input_ids).token_ids,
+            RadixKey.from_req(req, req.origin_input_ids).token_ids,
             req.origin_input_ids,
         )
 
@@ -75,14 +75,14 @@ class TestMediaCacheNamespace(CustomTestCase):
                     continue
                 self.assertIsNotNone(req.mm_cache_proof)
                 original = req.origin_input_ids[:]
-                key = RadixKey.from_request(req, req.origin_input_ids)
+                key = RadixKey.from_req(req, req.origin_input_ids)
                 self.assertEqual(req.origin_input_ids, original)
                 changed = [
                     i for i, (a, b) in enumerate(zip(original, key.token_ids)) if a != b
                 ]
                 self.assertEqual(changed, list(range(start, start + 5)))
                 # A capped lookup views the projected prefix, not unmodified model IDs.
-                limited = RadixKey.from_request(req, req.origin_input_ids, limit=page)
+                limited = RadixKey.from_req(req, req.origin_input_ids, limit=page)
                 self.assertEqual(limited.raw_token_ids(), key.token_ids[:page])
 
     def test_rebind_drops_stale_proof(self):
@@ -98,7 +98,7 @@ class TestMediaCacheNamespace(CustomTestCase):
         for salt in (None, "team-a"):
             with self.subTest(salt=salt):
                 text = _request([], salt=salt)
-                key = RadixKey.from_request(text, text.origin_input_ids)
+                key = RadixKey.from_req(text, text.origin_input_ids)
                 self.assertEqual(key.cache_salt, salt)
                 self.assertIs(key.token_ids, text.origin_input_ids)
         media = _request([_image(1, 16, 16)])
@@ -139,7 +139,7 @@ class TestMediaCacheNamespace(CustomTestCase):
         ):
             cache, allocator, _ = build_fixture(cfg, tree_core_backend="rust")
         first = _request([_image(1, 16, 16)])
-        key = RadixKey.from_request(first, first.origin_input_ids)
+        key = RadixKey.from_req(first, first.origin_input_ids)
         cache.insert(InsertParams(key=key, value=allocator.alloc(len(key))))
         for label, items, salt, expected in (
             ("appended image", [_image(1, 16, 16), _image(2, 48, 16)], "team-a", 48),
