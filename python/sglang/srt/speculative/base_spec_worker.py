@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import logging
 from abc import ABC, abstractmethod
 from dataclasses import dataclass
 from enum import Enum
@@ -14,7 +15,13 @@ from sglang.srt.model_executor.graph_memory_usage import (
     merge_graph_memory_usage,
     merge_graph_time_usage,
 )
-from sglang.srt.runtime_context import get_disagg, get_exec, get_memory, get_schedule
+from sglang.srt.runtime_context import (
+    get_disagg,
+    get_exec,
+    get_memory,
+    get_parallel,
+    get_schedule,
+)
 
 if TYPE_CHECKING:
     from sglang.srt.managers.tp_worker import TpModelWorker
@@ -23,6 +30,8 @@ if TYPE_CHECKING:
         SamplingPrewarmResult,
     )
     from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
+
+logger = logging.getLogger(__name__)
 
 
 class HiCacheDraftMode(str, Enum):
@@ -41,6 +50,8 @@ class HiCacheDraftPlan:
 def _can_pack_hicache_mtp(
     spec_algorithm: SpeculativeAlgorithm,
     draft_runners: tuple[ModelRunner, ...],
+    *,
+    target_pool,
 ) -> bool:
     is_nextn_mtp = (
         spec_algorithm.is_eagle()
@@ -53,7 +64,73 @@ def _can_pack_hicache_mtp(
         spec_algorithm.is_dspark()
         and uses_compressed_kv_attention(draft_runners[0].model_config.hf_config)
     )
-    return is_nextn_mtp or is_dspark_compressed_kv
+    if not (is_nextn_mtp or is_dspark_compressed_kv):
+        return False
+    memory = get_memory()
+    uses_host_pool = memory.enable_hierarchical_cache or (
+        not memory.enable_unified_cache_external_linker
+        and get_disagg().disaggregation_decode_retraction_backup == "host_pool"
+    )
+    if not uses_host_pool:
+        return True
+    draft_pools = tuple(runner.token_to_kv_pool for runner in draft_runners)
+    if _packed_swa_rows_match_target(target_pool, draft_pools):
+        return True
+    logger.info("HiCache draft SWA page size differs from target; using DRAFT_SWA.")
+    return False
+
+
+def _packed_swa_rows_match_target(target_pool, draft_pools) -> bool:
+    """Whether every packed draft SWA row fits the target SWA host pages.
+
+    A DSpark draft keeps its own architecture: a V4 draft under a V4.1 target
+    has 608 B rows against the target's 544 B pages, so it needs a DRAFT_SWA
+    sidecar instead of the target's packed SWA rows.
+    """
+    from sglang.srt.mem_cache.deepseek_v4_memory_pool import DeepSeekV4TokenToKVPool
+
+    if not isinstance(target_pool, DeepSeekV4TokenToKVPool):
+        return True
+    target_swa = target_pool.swa_kv_pool
+    if target_swa is None:
+        return True
+    target_row_bytes = target_swa.paged_buffer_info().page_bytes
+    for draft in draft_pools:
+        if not isinstance(draft, DeepSeekV4TokenToKVPool):
+            continue
+        draft_swa = draft.swa_kv_pool
+        if draft_swa is None:
+            continue
+        if draft_swa.paged_buffer_info().page_bytes != target_row_bytes:
+            return False
+    return True
+
+
+def _check_hicache_draft_dcp_layout(
+    mode: HiCacheDraftMode, draft_pools: tuple[object, ...]
+) -> None:
+    """Under DCP, packed host rows translate a draft with the target's owner
+    rule, while a sidecar mirrors it untranslated. A DSA draft pool records
+    which of the two layouts it has, so refuse a plan that reads the other."""
+    from sglang.srt.mem_cache.memory_pool import DSATokenToKVPool
+
+    dsa_pools = [pool for pool in draft_pools if isinstance(pool, DSATokenToKVPool)]
+    if not dsa_pools or get_parallel().attn_dcp_size <= 1:
+        return
+    if mode == HiCacheDraftMode.PACKED and any(p.dcp_replicated for p in dsa_pools):
+        raise NotImplementedError(
+            "HiCache packs this DSA MTP draft into the target's DCP-sharded "
+            "host rows, but its device KV pool is replicated across the DCP "
+            "group. The draft KV must shard like the target."
+        )
+    if mode == HiCacheDraftMode.SIDECAR and not all(
+        p.dcp_replicated for p in dsa_pools
+    ):
+        raise NotImplementedError(
+            "HiCache mirrors this DSA draft in an untranslated sidecar, but its "
+            "device KV pool is DCP-sharded. Only a packed NextN MTP draft "
+            "shares the target's DCP translation."
+        )
 
 
 class EagleDraftWorkerBase(ABC):
@@ -293,7 +370,12 @@ class BaseSpecWorker(ABC):
             return HiCacheDraftPlan(
                 mode=HiCacheDraftMode.FUSED, device_pools=draft_pools
             )
-        if _can_pack_hicache_mtp(spec_algorithm, draft_runners):
+        if _can_pack_hicache_mtp(
+            spec_algorithm,
+            draft_runners,
+            target_pool=target_model_runner.token_to_kv_pool,
+        ):
+            _check_hicache_draft_dcp_layout(HiCacheDraftMode.PACKED, draft_pools)
             target_model_runner.mtp_draft_device_pools = draft_pools
             target_mamba_pool = (
                 target_model_runner.token_to_kv_pool.layer_router.part_view(STATE_PART)
@@ -326,11 +408,13 @@ class BaseSpecWorker(ABC):
                 "The external linker supports one non-packed draft KV pool."
             )
 
+        # Preserve the legacy non-packed HiCache behavior: multi-layer
+        # EAGLE registers only the first draft runner as the sidecar.
+        sidecar_pools = draft_pools[:1]
+        _check_hicache_draft_dcp_layout(HiCacheDraftMode.SIDECAR, sidecar_pools)
         return HiCacheDraftPlan(
             mode=HiCacheDraftMode.SIDECAR,
-            # Preserve the legacy non-packed HiCache behavior: multi-layer
-            # EAGLE registers only the first draft runner as the sidecar.
-            device_pools=draft_pools[:1],
+            device_pools=sidecar_pools,
         )
 
     def init_hicache_draft_plan(self) -> None:
@@ -351,12 +435,14 @@ class BaseSpecWorker(ABC):
         memory_pool_config=None,
         req_to_token_pool=None,
         token_to_kv_pool_allocator=None,
+        sampling_params_pool=None,
     ):
         if self.draft_worker is not None:
             self.draft_worker.alloc_memory_pool(
                 memory_pool_config=memory_pool_config,
                 req_to_token_pool=req_to_token_pool,
                 token_to_kv_pool_allocator=token_to_kv_pool_allocator,
+                sampling_params_pool=sampling_params_pool,
             )
         self.req_to_token_pool = req_to_token_pool
         self.token_to_kv_pool_allocator = token_to_kv_pool_allocator
@@ -378,6 +464,12 @@ class BaseSpecWorker(ABC):
         controller without forcing a GPU→CPU sync in the worker hot path.
         """
         pass
+
+    @property
+    def has_bound_runtime(self) -> bool:
+        """Whether a kernel build's runtime runs the decode round in place of
+        this worker's own round."""
+        return False
 
     def note_request_finished(self, *, rid: str, natural_stop: bool) -> None:
         """Hook called by the batch-result processor when a request finishes.
