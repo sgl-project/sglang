@@ -115,13 +115,20 @@ def compute_post_capture_kv_resize(
                 )
                 / 1024,
             )
-    if not graph_pool_borrow_enabled():
-        # Borrowing serves the sampling temporaries out of idle graph storage;
-        # without it they need real headroom the KV pool must not claim.
-        headroom_gb = max(
-            headroom_gb,
-            model_runner.sampling_prewarm_result.sampling_headroom_bytes / (1 << 30),
+    # Borrowing serves the sampling temporaries out of idle graph storage;
+    # without it they need real headroom the KV pool must not claim. A logits
+    # matrix a round allocates itself (sampling_input_bytes) comes from the
+    # regular allocator either way.
+    sampling_prewarm = model_runner.sampling_prewarm_result
+    headroom_gb = max(
+        headroom_gb,
+        (
+            sampling_prewarm.sampling_input_bytes
+            if graph_pool_borrow_enabled()
+            else sampling_prewarm.sampling_headroom_bytes
         )
+        / (1 << 30),
+    )
     mm_reservation_gb = mm_runtime_reservation_gb(
         is_multimodal=model_runner.model_config.is_multimodal,
         mm_feature_transport=get_mm().mm_feature_transport,
