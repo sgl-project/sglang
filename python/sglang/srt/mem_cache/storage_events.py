@@ -15,15 +15,21 @@ from sglang.srt.disaggregation.kv_events import BlockRemoved, BlockStored
 logger = logging.getLogger(__name__)
 
 
-def page_rows(events: list) -> list[Optional[tuple[int, bool, int]]]:
+def page_rows(
+    events: list, *, digests: bool = True
+) -> list[Optional[tuple[int, bool, int]]]:
     """A shard's events as the (block hash, stored, identity digest) rows it
-    sends the publisher; None marks an event the reducer cannot use."""
+    sends the publisher; None marks an event the reducer cannot use. Without
+    digests every digest is 0, for a reducer with one shard."""
     rows = []
     for event in events:
         if isinstance(event, BlockStored) and len(event.block_hashes) == 1:
-            encoded = msgspec.msgpack.encode(event)
-            digest = hashlib.blake2b(encoded, digest_size=8).digest()
-            rows.append((event.block_hashes[0], True, int.from_bytes(digest, "little")))
+            digest = 0
+            if digests:
+                encoded = msgspec.msgpack.encode(event)
+                hashed = hashlib.blake2b(encoded, digest_size=8).digest()
+                digest = int.from_bytes(hashed, "little")
+            rows.append((event.block_hashes[0], True, digest))
         elif isinstance(event, BlockRemoved):
             rows.extend((block_hash, False, 0) for block_hash in event.block_hashes)
         else:
@@ -35,15 +41,17 @@ class StorageEventReducer:
     """Join per-shard backend residency into one page-level event stream.
 
     A page is stored once every shard in ``range(shard_count)`` holds it and
-    removed as soon as any shard drops it. Shards report page_rows(); the
-    publisher's own shard also passes its events, single-page
+    removed as soon as any shard drops it. Shards report page_rows(), with
+    digests only when there is more than one shard; the publisher's own shard
+    also passes the events its rows came from, single-page
     BlockStored/BlockRemoved as HiCacheStorage.take_kv_events describes, whose
     identities are published. The stores of one update are ordered parent
     before child.
 
     Fails closed: an event it cannot use is dropped, and a page whose shards
-    disagree on its identity digest is withheld (and removed if it was
-    published) until every shard has dropped it. Each cause is logged once,
+    disagree on its identity digest, or that the publisher's rows store
+    without an event, is withheld (and removed if it was published) until
+    every shard has dropped it. Each cause is logged once,
     not raised, since this runs on the scheduler thread; only cyclic prefix
     metadata, which no tree can produce, raises.
     """
@@ -71,8 +79,6 @@ class StorageEventReducer:
             raise ValueError("Storage inventory does not cover every attention shard")
         if local_shard not in rows_by_shard:
             raise ValueError("The storage inventory publisher has no shard")
-        # The publisher's rows come from its own events, so each store has its identity.
-        rows_by_shard = {**rows_by_shard, local_shard: page_rows(local_events)}
         local_stores = {
             event.block_hashes[0]: event
             for event in local_events
@@ -94,7 +100,13 @@ class StorageEventReducer:
                     self._warn("Attention shards disagree on page metadata")
                     self._conflicted.add(block_hash)
                 if shard == local_shard:
-                    self._metadata.setdefault(block_hash, local_stores[block_hash])
+                    if block_hash in local_stores:
+                        self._metadata.setdefault(block_hash, local_stores[block_hash])
+                    else:
+                        self._warn(
+                            "The publisher's rows store a page it has no event for"
+                        )
+                        self._conflicted.add(block_hash)
                 resident.add(shard)
         result = []
         for block_hash in sorted(touched):

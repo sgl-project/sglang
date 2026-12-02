@@ -944,7 +944,7 @@ class RustUnifiedTreeCore(UnifiedTreeCoreInterface):
             )
             for event in tagged
         ]
-        return self.kv_events.metadata_for_events(keys, events)
+        return dict(zip(keys, events, strict=True))
 
     def all_mamba_values_flatten(self) -> torch.Tensor:
         return self._binding.all_mamba_values_flatten()

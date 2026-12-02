@@ -1,5 +1,6 @@
 """Backend-owned residency events are kept apart from framework residency."""
 
+import queue
 import sys
 import threading
 import unittest
@@ -21,6 +22,7 @@ from sglang.srt.mem_cache.events import KVCacheEventRecorder, _StorageEventSpan
 from sglang.srt.mem_cache.hicache_storage import (
     HiCacheStorage,
     HiCacheStorageFailureInjector,
+    PoolName,
 )
 from sglang.srt.mem_cache.hybrid_cache.hybrid_cache_controller import (
     HybridCacheController,
@@ -70,7 +72,10 @@ class _Tokens(list):
 
 def reduce(reducer, batches, local_shard=0):
     """One drain: every shard sends rows; the publisher also keeps its events."""
-    rows = {shard: page_rows(events) for shard, events in batches.items()}
+    digests = reducer.shard_count > 1
+    rows = {
+        shard: page_rows(events, digests=digests) for shard, events in batches.items()
+    }
     return reducer.update(
         rows, local_shard=local_shard, local_events=batches[local_shard]
     )
@@ -95,6 +100,7 @@ class TestStorageEventReducer(CustomTestCase):
         self.assertEqual((block, is_stored), (17, True))
         self.assertNotEqual(digest, page_rows([other])[0][2])
         self.assertEqual(page_rows([stored()]), [(17, True, digest)])
+        self.assertEqual(page_rows([stored()], digests=False), [(17, True, 0)])
         self.assertEqual(
             page_rows([BlockRemoved(block_hashes=[17, 18])]),
             [(17, False, 0), (18, False, 0)],
@@ -110,6 +116,30 @@ class TestStorageEventReducer(CustomTestCase):
         )
         with self.assertRaisesRegex(ValueError, "publisher has no shard"):
             reducer.update({0: [], 1: []}, local_shard=2, local_events=[])
+
+    def test_publisher_rows_are_its_residency(self):
+        """Its events only name identities; its rows are not rebuilt from them."""
+        reducer = StorageEventReducer(2)
+        rows = {0: [], 1: page_rows([stored()])}
+        self.assertEqual(
+            reducer.update(rows, local_shard=0, local_events=[stored()]), []
+        )
+
+    def test_a_stored_row_without_its_event_is_withheld(self):
+        """Fails closed instead of raising KeyError on the scheduler thread."""
+        reducer = StorageEventReducer(1)
+        self.assertEqual(reduce(reducer, {0: [stored()]}), [stored()])
+        unmatched = {0: page_rows([stored()], digests=False)}
+        with self.assertLogs("sglang.srt.mem_cache.storage_events", "WARNING") as logs:
+            self.assertEqual(
+                reducer.update(unmatched, local_shard=0, local_events=[]),
+                [removed()],
+            )
+        self.assertIn("no event", logs.output[0])
+        # Withheld while held, even with its event; dropped, it publishes again.
+        self.assertEqual(reduce(reducer, {0: [stored()]}), [])
+        self.assertEqual(reduce(reducer, {0: [removed()]}), [])
+        self.assertEqual(reduce(reducer, {0: [stored()]}), [stored()])
 
     def test_stores_are_ordered_parent_before_child(self):
         reducer = StorageEventReducer(1)
@@ -140,19 +170,19 @@ class TestStorageEventReducer(CustomTestCase):
 
     def test_each_cause_is_logged_once(self):
         logger_name = "sglang.srt.mem_cache.storage_events"
-        reducer = StorageEventReducer(1)
+        reducer = StorageEventReducer(2)
         other = stored()
         other.token_ids = [3, 4]
         with self.assertLogs(logger_name, "WARNING") as unsupported:
-            reduce(reducer, {0: [AllBlocksCleared()]})
+            reduce(reducer, {0: [AllBlocksCleared()], 1: []})
         with self.assertNoLogs(logger_name, "WARNING"):
-            reduce(reducer, {0: [AllBlocksCleared()]})
+            reduce(reducer, {0: [AllBlocksCleared()], 1: []})
         # An earlier cause does not silence a different one.
         with self.assertLogs(logger_name, "WARNING") as conflict:
-            self.assertEqual(reduce(reducer, {0: [stored(), other]}), [])
+            self.assertEqual(reduce(reducer, {0: [stored()], 1: [other]}), [])
         self.assertNotEqual(unsupported.output, conflict.output)
         with self.assertNoLogs(logger_name, "WARNING"):
-            self.assertEqual(reduce(reducer, {0: [stored(5), stored(5, 6)]}), [])
+            self.assertEqual(reduce(reducer, {0: [stored(5)], 1: [stored(5, 6)]}), [])
 
     def test_drops_multi_page_stores_and_other_events(self):
         wide = stored()
@@ -201,43 +231,6 @@ class TestOwnershipOnTheWire(CustomTestCase):
 
 
 class TestStorageEventMetadata(CustomTestCase):
-    def test_metadata_splits_pages_and_drops_attribution(self):
-        coalesced = BlockStored(
-            block_hashes=[5, 6],
-            parent_block_hash=4,
-            token_ids=[1, 2, 3, 4],
-            block_size=2,
-            lora_id=None,
-            medium=StorageMedium.CPU,
-            cache_salt="salt",
-            session_id="session",
-            lora_name="adapter",
-            mm_routing_spans=[[(0, 1, "x")], []],
-        )
-        metadata = KVCacheEventRecorder.metadata_for_events(["a", "b"], [coalesced])
-        self.assertEqual(list(metadata), ["a", "b"])
-        first, second = metadata["a"], metadata["b"]
-        self.assertEqual((first.block_hashes, first.parent_block_hash), ([5], 4))
-        self.assertEqual((second.block_hashes, second.parent_block_hash), ([6], 5))
-        self.assertEqual((first.token_ids, second.token_ids), ([1, 2], [3, 4]))
-        for page in (first, second):
-            self.assertIsNone(page.session_id)
-            self.assertIsNone(page.mm_routing_spans)
-            self.assertIsNone(page.ownership)
-            self.assertEqual((page.cache_salt, page.lora_name), ("salt", "adapter"))
-
-    def test_metadata_rejects_a_page_count_that_differs_from_its_keys(self):
-        two_pages = BlockStored(
-            block_hashes=[5, 6],
-            parent_block_hash=None,
-            token_ids=[1, 2, 3, 4],
-            block_size=2,
-            lora_id=None,
-        )
-        for keys in (["a"], ["a", "b", "c"]):
-            with self.subTest(keys=keys), self.assertRaises(ValueError):
-                KVCacheEventRecorder.metadata_for_events(keys, [two_pages])
-
     def test_disabled_recorder_describes_pages_without_publishing(self):
         """A non-publishing attention shard still describes its own pages."""
         recorder = KVCacheEventRecorder(enabled=False, page_size=2)
@@ -252,6 +245,53 @@ class TestStorageEventMetadata(CustomTestCase):
         self.assertEqual(first.medium, StorageMedium.CPU)
         self.assertEqual(recorder.take(), [])
         self.assertFalse(recorder.enabled)
+
+    def test_record_store_enqueues_each_page_as_it_is_built(self):
+        """A long node never holds all its page events before enqueueing."""
+        from sglang.srt.mem_cache import events
+
+        recorder = KVCacheEventRecorder(enabled=True, page_size=2)
+        node = _StorageEventSpan(
+            _Tokens([1, 2, 3, 4, 5, 6]), hash_value=["0a" * 32, "0b" * 32, "0c" * 32]
+        )
+        built, built_at_enqueue = [], []
+        build = events.hash_str_to_int64
+        enqueue = recorder.enqueue
+
+        def record_build(hash_str):
+            built.append(hash_str)
+            return build(hash_str)
+
+        def record_enqueue(event):
+            built_at_enqueue.append(len(built))
+            enqueue(event)
+
+        with (
+            patch.object(events, "hash_str_to_int64", record_build),
+            patch.object(recorder, "enqueue", record_enqueue),
+        ):
+            recorder.record_store(node)
+        self.assertEqual(built_at_enqueue, [1, 2, 3])
+        (event,) = recorder.take()
+        self.assertEqual(event.token_ids, [1, 2, 3, 4, 5, 6])
+
+    def test_snapshot_pairs_pages_with_lazily_filled_hashes(self):
+        """storage_metadata keys pages by hash values its own build fills in."""
+        from sglang.srt.mem_cache import utils
+
+        def fake_hash(key, prior_hash=None, page_size=None):
+            return ["%02x" % token * 32 for token in key.token_ids[::page_size]]
+
+        recorder = KVCacheEventRecorder(enabled=False, page_size=2)
+        node = _StorageEventSpan(_Tokens([1, 2, 3, 4]))
+        with patch.object(utils, "get_storage_hash_str", fake_hash):
+            metadata = recorder.storage_metadata(node)
+        self.assertEqual(node.hash_value, ["01" * 32, "03" * 32])
+        self.assertEqual(list(metadata), node.hash_value)
+        first, second = metadata["01" * 32], metadata["03" * 32]
+        self.assertEqual(first.block_hashes, [int("01" * 8, 16)])
+        self.assertEqual(second.parent_block_hash, first.block_hashes[0])
+        self.assertEqual((first.token_ids, second.token_ids), ([1, 2], [3, 4]))
 
     def test_snapshot_never_enables_multimodal_label_registry(self):
         """Only a publishing dynamo-format recorder may fill the registry."""
@@ -305,6 +345,15 @@ class TestStorageEventMetadata(CustomTestCase):
         self.assertEqual((first.token_ids, second.token_ids), ([5, 6], [7, 8]))
         self.assertEqual(recorder.take(), [])
 
+        # The hit query's keys are reused as they are; nothing is re-hashed.
+        calls.clear()
+        with patch.object(events, "get_storage_hash_str", fake_hash):
+            reused = recorder.prefetch_storage_metadata(
+                tail, [1, 2, 3, 4], "0b" * 32, storage_keys=pages
+            )
+        self.assertEqual(calls, [])
+        self.assertEqual(reused, metadata)
+
     def test_namespaced_prefetch_builds_only_its_span(self):
         """The prefix is replayed for its hashes, but never built into events."""
         from sglang.srt.mem_cache import events, storage_key_binding
@@ -349,8 +398,13 @@ class TestStorageEventMetadata(CustomTestCase):
                 suffix = recorder.prefetch_storage_metadata(tail, [1, 2], hashes[0])
                 self.assertEqual(suffix, {hashes[1]: complete[hashes[1]]})
                 # The prefetch hit query reuses these keys as its storage chain.
+                hit_keys = get_storage_hash_str(tail, hashes[0], page_size=2)
+                self.assertEqual(list(suffix), hit_keys)
                 self.assertEqual(
-                    list(suffix), get_storage_hash_str(tail, hashes[0], page_size=2)
+                    recorder.prefetch_storage_metadata(
+                        tail, [1, 2], hashes[0], storage_keys=hit_keys
+                    ),
+                    suffix,
                 )
                 if extra is not None:
                     # Namespaced event IDs need the prefix replayed and verified.
@@ -458,50 +512,86 @@ class TestKvEventMetadataPlumbing(CustomTestCase):
         self.assertEqual(backend.take_kv_events(), [])
         self.assertIsNone(backend.get_kv_hint_source())
 
-    def test_hit_query_builds_identities_for_hit_pages_only(self):
-        """A miss builds nothing; a hit builds its hit pages, for the reads only."""
-        for hit_pages, assume_stored, built_tokens in (
-            (0, False, None),
-            (2, False, 4),
-            (0, True, 6),
+    def _run_prefetch_thread(self, builder, local_pages, peer_pages):
+        """Run one hit query through the prefetch thread, reducing (MIN) with a
+        peer that holds ``peer_pages``; return the operation it hands on."""
+        ctrl = HybridCacheController.__new__(HybridCacheController)
+        ctrl.page_size = 2
+        ctrl.storage_backend = MagicMock()
+        ctrl.storage_backend.batch_exists.return_value = local_pages
+        ctrl.storage_stop_event = threading.Event()
+        ctrl.prefetch_queue = queue.Queue()
+        ctrl.prefetch_hits_sync_groups = []
+        ctrl.mem_pool_host = SimpleNamespace(entry_map={PoolName.KV: None})
+        ctrl._host_pool_schemas = []
+        peer = torch.tensor([peer_pages * 2, peer_pages])
+        ctrl._all_reduce = lambda values, *_: values.copy_(torch.minimum(values, peer))
+        handed_on = []
+
+        def hand_on(operation):
+            handed_on.append(operation)
+            ctrl.storage_stop_event.set()
+
+        ctrl.prefetch_hit_queue = SimpleNamespace(put=hand_on)
+        ctrl.prefetch_queue.put(
+            PrefetchOperation(
+                CacheRequestHandle("r-1", 0),
+                [1, 2, 3, 4, 5, 6],
+                "prior",
+                kv_event_metadata_builder=builder,
+            )
+        )
+        with (
+            patch.object(hybrid_cc_module, "get_thread_caller_info", return_value=None),
+            patch.object(
+                hybrid_cc_module,
+                "get_storage_hash_str",
+                return_value=["h0", "h1", "h2"],
+            ),
         ):
-            with self.subTest(hit_pages=hit_pages, assume_stored=assume_stored):
-                ctrl = HybridCacheController.__new__(HybridCacheController)
-                ctrl.page_size = 2
-                ctrl.storage_backend = MagicMock()
-                ctrl.storage_backend.batch_exists.return_value = hit_pages
-                ctrl.storage_stop_event = threading.Event()
+            ctrl.prefetch_thread_func()
+        (operation,) = handed_on
+        return operation, ctrl.storage_backend.batch_exists.call_args.args[1]
+
+    def test_identities_are_built_for_the_rank_agreed_hit_pages(self):
+        """A miss builds nothing; a hit builds from the agreed hit page keys,
+        for the reads only, not the lookup."""
+        for local_pages, peer_pages, built_keys in (
+            (0, 3, None),
+            (3, 0, None),
+            (3, 1, ["h0"]),
+            (2, 3, ["h0", "h1"]),
+        ):
+            with self.subTest(local_pages=local_pages, peer_pages=peer_pages):
                 metadata = {"h0": stored()}
                 builder = MagicMock(return_value=metadata)
-                operation = PrefetchOperation(
-                    CacheRequestHandle("r-1", 0),
-                    [1, 2, 3, 4, 5, 6],
-                    "prior",
-                    assume_stored=assume_stored,
-                    kv_event_metadata_builder=builder,
+                operation, lookup = self._run_prefetch_thread(
+                    builder, local_pages, peer_pages
                 )
-                with (
-                    patch.object(
-                        hybrid_cc_module, "get_thread_caller_info", return_value=None
-                    ),
-                    patch.object(
-                        hybrid_cc_module,
-                        "get_storage_hash_str",
-                        return_value=["h0", "h1", "h2"],
-                    ),
-                ):
-                    ctrl._storage_hit_query(operation)
-                if not assume_stored:
-                    lookup = ctrl.storage_backend.batch_exists.call_args.args[1]
-                    self.assertNotIn("kv_event_metadata", lookup.extra_info or {})
-                if built_tokens is None:
+                self.assertNotIn("kv_event_metadata", lookup.extra_info or {})
+                if built_keys is None:
                     builder.assert_not_called()
                     self.assertIsNone(operation.kv_event_metadata)
                 else:
-                    builder.assert_called_once_with(built_tokens)
+                    builder.assert_called_once_with(built_keys)
+                    self.assertEqual(operation.hash_value, built_keys)
                     self.assertIs(
                         _storage_read_extra(operation)["kv_event_metadata"], metadata
                     )
+
+    def test_failed_identity_build_keeps_the_hit(self):
+        """Advertising is optional: the hit restores unadvertised, and the
+        failure is logged as an identity failure, not a storage failure."""
+        builder = MagicMock(side_effect=ValueError("bad span"))
+        with self.assertLogs("sglang.srt", "ERROR") as logs:
+            operation, _ = self._run_prefetch_thread(builder, 2, 3)
+        builder.assert_called_once_with(["h0", "h1"])
+        self.assertEqual(operation.storage_hit_count, 4)
+        self.assertEqual(operation.hash_value, ["h0", "h1"])
+        self.assertIsNone(operation.kv_event_metadata)
+        self.assertNotIn("kv_event_metadata", _storage_read_extra(operation) or {})
+        (message,) = logs.output
+        self.assertIn("KV event identity build failed for request r-1", message)
 
     @unittest.skipUnless(
         sys.platform == "linux", "HiCache native hasher requires Linux"
@@ -528,12 +618,24 @@ class TestKvEventMetadataPlumbing(CustomTestCase):
                     )
                     full = recorder.prefetch_storage_metadata(key, prefix, last)
                     self.assertEqual(len(full), 3)
+                    hit_keys = get_storage_hash_str(key, last, page_size=2)
                     for pages in (1, 2):
+                        cut = dict(list(full.items())[:pages])
                         self.assertEqual(
                             recorder.prefetch_storage_metadata(
                                 key[: pages * 2], prefix, last
                             ),
-                            dict(list(full.items())[:pages]),
+                            cut,
+                        )
+                        # As the controller builds it: from the hit query's keys.
+                        self.assertEqual(
+                            recorder.prefetch_storage_metadata(
+                                key[: pages * 2],
+                                prefix,
+                                last,
+                                storage_keys=hit_keys[:pages],
+                            ),
+                            cut,
                         )
 
     def test_storage_publishing_records_lora_names_on_every_shard(self):
@@ -660,12 +762,12 @@ class TestUnifiedRadixCacheEventPlumbing(CustomTestCase):
                 if not carries:
                     self.assertNotIn("kv_event_metadata_builder", kwargs)
                     continue
-                kwargs["kv_event_metadata_builder"](2)
-                key, prefix, last_hash = (
-                    recorder.prefetch_storage_metadata.call_args.args
-                )
+                kwargs["kv_event_metadata_builder"](["k0"])
+                call = recorder.prefetch_storage_metadata.call_args
+                key, prefix, last_hash = call.args
                 self.assertEqual(list(key.token_ids), [5, 6])
                 self.assertEqual((prefix, last_hash), ([1, 2], "0b" * 32))
+                self.assertEqual(call.kwargs, {"storage_keys": ["k0"]})
 
     def _prefetch_cache(self, backend):
         from collections import defaultdict

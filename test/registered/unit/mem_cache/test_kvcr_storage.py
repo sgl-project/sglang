@@ -482,12 +482,10 @@ class TestKVCRStorage(CustomTestCase):
             for key, expected in ((a, 8), (b, 0)):
                 operation = StorageOperation(None, key)
                 operation.assume_stored = False
-                operation.kv_event_metadata_builder = None
                 self.assertEqual(controller._storage_hit_query(operation)[1], expected)
             head = get_storage_hash_str(a[:4], page_size=2)
             tail = StorageOperation(None, a[4:], last_hash=head[-1], prefix_keys=head)
             tail.assume_stored = False
-            tail.kv_event_metadata_builder = None
             found, count = controller._storage_hit_query(tail)
             self.assertEqual(found, hashes[2:])
             self.assertEqual(count, 4)

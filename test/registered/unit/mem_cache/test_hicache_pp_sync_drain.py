@@ -1,5 +1,6 @@
 """Unit tests for HiCache PP synchronization."""
 
+import hashlib
 import time
 import unittest
 from collections import deque
@@ -310,6 +311,20 @@ class TestStorageKvEventSync(CustomTestCase):
         peers = {"tp": [{1: page_rows([_page(5)])}, {}]}
         self._drain(cache, sizes, rank=0, roots={"tp": 0}, peers=peers)
         self.assertEqual(recorder.take(), [_page(5)])
+
+    def test_publisher_digests_its_pages_once_and_one_shard_never(self):
+        # The publisher reuses its sent rows; one shard has no digest to compare.
+        for shard_count, digests in ((2, 1), (1, 0)):
+            with self.subTest(shard_count=shard_count):
+                backend = _PublishingBackend(shard=0, shard_count=shard_count)
+                backend.take_kv_events.return_value = [_page(5)]
+                recorder = KVCacheEventRecorder(enabled=True, page_size=2)
+                cache, sizes = self._gathering_cache(backend, recorder)
+                peers = {"tp": [{1: page_rows([_page(5)])}]}
+                with patch.object(hashlib, "blake2b", wraps=hashlib.blake2b) as blake:
+                    self._drain(cache, sizes, rank=0, roots={"tp": 0}, peers=peers)
+                self.assertEqual(blake.call_count, digests)
+                self.assertEqual(recorder.take(), [_page(5)])
 
     def test_cp_gathers_to_cp_rank_0_before_tp(self):
         backend = _PublishingBackend(shard=2, shard_count=4)

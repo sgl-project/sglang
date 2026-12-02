@@ -2975,14 +2975,17 @@ class UnifiedRadixCache(BasePrefixCache):
 
         aux_xfers = [x for xfers in comp_xfers.values() for x in xfers]
         aux_xfers.extend(sidecar_xfers)
-        # Built after the hit query, for its hit pages only; passed only when
+        # Built after the hit query, from its hit page keys; passed only when
         # this shard publishes, keeping every other call shape.
         event_kwargs = {}
         if self.builds_storage_kv_event_metadata:
-            recorder = self.tree_core.kv_events
-            event_kwargs["kv_event_metadata_builder"] = lambda tokens: (
+            recorder, page_size = self.tree_core.kv_events, self.page_size
+            event_kwargs["kv_event_metadata_builder"] = lambda keys: (
                 recorder.prefetch_storage_metadata(
-                    prefetch_key[:tokens], matched_prefix_tokens, last_hash
+                    prefetch_key[: len(keys) * page_size],
+                    matched_prefix_tokens,
+                    last_hash,
+                    storage_keys=keys,
                 )
             )
         submission = self.cache_controller.submit_prefetch(
@@ -4589,9 +4592,11 @@ class UnifiedRadixCache(BasePrefixCache):
         backend = self.cache_controller.storage_backend
         reducer = self._storage_event_reducer
         events = backend.take_kv_events()
-        # Replicas of a shard are out of range; they send nothing.
+        # Replicas of a shard are out of range; they send nothing. One shard has
+        # no other to compare identity digests with.
+        digests = reducer.shard_count > 1
         batches = (
-            {backend.kv_event_shard: page_rows(events)}
+            {backend.kv_event_shard: page_rows(events, digests=digests)}
             if backend.kv_event_shard < reducer.shard_count
             else {}
         )

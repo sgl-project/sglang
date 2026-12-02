@@ -124,9 +124,11 @@ class HiCacheStorageExtraInfo:
     #       BlockStored the framework would publish for that page (hash,
     #       parent, token ids, cache salt, LoRA name), without session or
     #       multimodal routing labels. A missing page, or an empty map, means
-    #       "do not advertise that page". A prefetch read's map covers its hit
-    #       pages. Decode-offload backups and PP > 1 carry none. In buffer
-    #       mode, only the KV pool's write (with its sidecars) carries it.
+    #       "do not advertise that page". A prefetch read's map covers the
+    #       hit pages all ranks agreed on. Decode-offload backups and PP > 1
+    #       carry none. In buffer mode, the KV pool's write (with its
+    #       sidecars) or an all-pages pool's write beside a logical KV carries
+    #       it; trailing-window writes carry none.
     extra_info: Optional[dict] = None
 
 

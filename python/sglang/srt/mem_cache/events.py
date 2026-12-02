@@ -22,7 +22,7 @@ from __future__ import annotations
 
 import logging
 from collections import OrderedDict
-from typing import TYPE_CHECKING, Any, Iterable, Optional
+from typing import TYPE_CHECKING, Any, Iterable, Iterator, Optional
 
 import msgspec
 
@@ -434,7 +434,7 @@ class KVCacheEventRecorder:
         medium: StorageMedium,
         session_id: Optional[str],
         routing_spans: bool,
-    ) -> list[BlockStored]:
+    ) -> Iterator[BlockStored]:
         """One parent-linked BlockStored per ``page_size`` chunk of ``node``."""
         event_hash_values = self._node_event_hash_values(node)
         namespace_seed = self._namespace_seed(node)
@@ -449,7 +449,6 @@ class KVCacheEventRecorder:
             else self.lora_names.get(node.key.extra_key)
         )
 
-        events = []
         page_index = 0
         logical_len = len(node.key)
         is_bigram = node.key.is_bigram
@@ -469,28 +468,25 @@ class KVCacheEventRecorder:
                 namespace_seed=namespace_seed,
             )
 
-            events.append(
-                BlockStored(
-                    block_hashes=[block_hash],
-                    parent_block_hash=parent_block_hash,
-                    token_ids=page_tokens,
-                    block_size=len(page_tokens),
-                    lora_id=None,
-                    medium=medium,
-                    cache_salt=node.key.cache_salt,
-                    session_id=session_id,
-                    lora_name=lora_name,
-                    mm_routing_spans=(
-                        mm_routing_spans(page_tokens, len(page_tokens), 1)
-                        if routing_spans and not is_bigram
-                        else None
-                    ),
-                )
+            yield BlockStored(
+                block_hashes=[block_hash],
+                parent_block_hash=parent_block_hash,
+                token_ids=page_tokens,
+                block_size=len(page_tokens),
+                lora_id=None,
+                medium=medium,
+                cache_salt=node.key.cache_salt,
+                session_id=session_id,
+                lora_name=lora_name,
+                mm_routing_spans=(
+                    mm_routing_spans(page_tokens, len(page_tokens), 1)
+                    if routing_spans and not is_bigram
+                    else None
+                ),
             )
 
             parent_block_hash = block_hash
             page_index += 1
-        return events
 
     def record_remove(self, node: Any, medium=None) -> None:
         # One BlockRemoved per radix node.
@@ -531,53 +527,30 @@ class KVCacheEventRecorder:
         works with events disabled, because every attention shard, not only
         the publishing rank, describes the pages it hands its backend.
         """
-        pages = self._page_stores(
-            node, medium=StorageMedium.CPU, session_id=None, routing_spans=False
+        pages = list(
+            self._page_stores(
+                node, medium=StorageMedium.CPU, session_id=None, routing_spans=False
+            )
         )
-        # _page_stores fills node.hash_value when it was not yet set.
+        # Read only after the build: _page_stores fills node.hash_value if unset.
         return dict(zip(node.hash_value, pages, strict=True))
-
-    @staticmethod
-    def metadata_for_events(keys: Iterable[str], events: list) -> dict:
-        """Split coalesced BlockStored events into one per storage page key.
-
-        Keeps only the page's identity, so every shard builds equal metadata:
-        session attribution and multimodal routing labels are dropped.
-        """
-        pages = []
-        for event in events:
-            parent = event.parent_block_hash
-            for index, block_hash in enumerate(event.block_hashes):
-                pages.append(
-                    BlockStored(
-                        block_hashes=[block_hash],
-                        parent_block_hash=parent,
-                        token_ids=event.token_ids[
-                            index * event.block_size : (index + 1) * event.block_size
-                        ],
-                        block_size=event.block_size,
-                        lora_id=event.lora_id,
-                        medium=event.medium,
-                        cache_salt=event.cache_salt,
-                        lora_name=event.lora_name,
-                    )
-                )
-                parent = block_hash
-        return dict(zip(keys, pages, strict=True))
 
     def prefetch_storage_metadata(
         self,
         key: RadixKey,
         matched_prefix_tokens: Optional[list[int]],
         last_hash: Optional[str],
+        *,
+        storage_keys: Optional[list[str]] = None,
     ) -> dict:
         """Describe the pages a prefetch of ``key`` may read.
 
         Un-namespaced spans extend ``last_hash`` directly, as the controller
-        keys its reads; only namespaced spans replay and verify the prefix, and
-        are empty when it does not reproduce ``last_hash``. Either way only the
-        span's own pages are built. The backend still proves actual residency
-        before it publishes a page.
+        keys its reads, and reuse ``storage_keys`` (the hit query's keys for
+        ``key``) when given; only namespaced spans replay and verify the
+        prefix, and are empty when it does not reproduce ``last_hash``. Either
+        way only the span's own pages are built. The backend still proves
+        actual residency before it publishes a page.
         """
         if key.extra_key is None and key.cache_salt is None:
             # Un-namespaced event IDs are the storage chain itself, so a page's
@@ -585,14 +558,12 @@ class KVCacheEventRecorder:
             prefix = matched_prefix_tokens or ()
             if len(prefix) % self.page_size or (last_hash is None) != (not prefix):
                 return {}
-            return self.storage_metadata(
-                _continuing_span(
-                    key,
-                    hash_value=get_storage_hash_str(
-                        key, last_hash, page_size=self.page_size
-                    ),
-                    parent_hash=last_hash,
+            if storage_keys is None:
+                storage_keys = get_storage_hash_str(
+                    key, last_hash, page_size=self.page_size
                 )
+            return self.storage_metadata(
+                _continuing_span(key, hash_value=storage_keys, parent_hash=last_hash)
             )
         span = verified_storage_span(
             key, self.page_size, matched_prefix_tokens, last_hash

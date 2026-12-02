@@ -59,6 +59,7 @@ from sglang.srt.mem_cache.hybrid_cache.hybrid_cache_controller import (
 from sglang.srt.mem_cache.kv.plan import TREE_WINDOW
 from sglang.srt.mem_cache.memory_pool import ReqToTokenPool
 from sglang.srt.mem_cache.radix_cache import RadixKey
+from sglang.srt.mem_cache.rust_tree_core import adapter as rust_adapter
 from sglang.srt.mem_cache.rust_tree_core.adapter import (
     RustUnifiedTreeCore,
     _tlru_float_config,
@@ -1977,9 +1978,35 @@ def test_backup_and_prefetch_storage_identities_match_across_tree_cores(
             assert prefetch == {
                 page: backup[page] for page in storage_keys[prefix_pages:]
             }
+            # As the controller builds it, from the hit query's storage keys.
+            assert prefetch == core.kv_events.prefetch_storage_metadata(
+                RadixKey(
+                    tokens[split:],
+                    extra_key=extra_key,
+                    cache_salt=salt,
+                    is_bigram=is_eagle,
+                ),
+                tokens[:split].tolist(),
+                storage_keys[prefix_pages - 1] if prefix_pages else None,
+                storage_keys=storage_keys[prefix_pages:],
+            )
         assert core.take_events() == []
         backups[backend] = backup
     assert backups["rust"] == backups["python"]
+
+
+def test_rust_snapshot_skips_multimodal_routing_spans(monkeypatch):
+    """Identities drop the spans, so a dynamo-format snapshot never computes them."""
+
+    def fail(*args):
+        raise AssertionError("snapshot computed multimodal routing spans")
+
+    monkeypatch.setattr(rust_adapter, "mm_routing_spans", fail)
+    core = _tree_core(page_size=2, dynamo_kv_event_format=True)
+    node = _insert(core, [1, 2, 7, 8], [10, 11, 12, 13]).last_device_node
+    metadata = core.storage_event_metadata(node)
+    assert len(metadata) == 2
+    assert all(page.mm_routing_spans is None for page in metadata.values())
 
 
 @pytest.mark.parametrize("backend", ["python", "rust"])

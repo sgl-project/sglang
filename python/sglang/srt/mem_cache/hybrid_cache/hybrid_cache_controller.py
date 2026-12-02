@@ -214,11 +214,11 @@ class PrefetchOperation(StorageOperation):
         assume_stored: bool = False,
         *,
         storage_read_metadata: Optional[dict[str, Any]] = None,
-        kv_event_metadata_builder: Optional[Callable[[int], dict]] = None,
+        kv_event_metadata_builder: Optional[Callable[[list[str]], dict]] = None,
     ):
         self.storage_read_metadata = storage_read_metadata
-        # Builds kv_event_metadata for the first N tokens of the span, once
-        # the hit query knows N; only for a shard that publishes KV events.
+        # Builds kv_event_metadata from the rank-agreed hit page keys, a prefix
+        # of the span's; only for a shard that publishes KV events.
         self.kv_event_metadata_builder = kv_event_metadata_builder
         self.handle = handle
         self.request_id = handle.rid
@@ -335,10 +335,20 @@ def _storage_read_extra(operation: PrefetchOperation) -> Optional[dict]:
     return fields or None
 
 
-def _build_kv_event_metadata(operation: PrefetchOperation, hit_tokens: int) -> None:
+def _build_kv_event_metadata(operation: PrefetchOperation, hit_pages: int) -> None:
     # Only the reads carry identities, so a miss builds none.
-    if operation.kv_event_metadata_builder is not None and hit_tokens:
-        operation.kv_event_metadata = operation.kv_event_metadata_builder(hit_tokens)
+    if operation.kv_event_metadata_builder is None or not hit_pages:
+        return
+    try:
+        operation.kv_event_metadata = operation.kv_event_metadata_builder(
+            operation.all_hash_values[:hit_pages]
+        )
+    except Exception:
+        # Advertising is optional: the hit still restores, unadvertised.
+        logger.exception(
+            "HiCache KV event identity build failed for request %s",
+            operation.request_id,
+        )
 
 
 def _storage_write_extra(operation: StorageOperation) -> Optional[dict]:
@@ -1352,7 +1362,7 @@ class HybridCacheController(BaseHiCacheController):
         assume_stored: bool = False,
         *,
         storage_read_metadata: Optional[dict[str, Any]] = None,
-        kv_event_metadata_builder: Optional[Callable[[int], dict]] = None,
+        kv_event_metadata_builder: Optional[Callable[[list[str]], dict]] = None,
     ) -> PrefetchOperation:
         operation = PrefetchOperation(
             handle,
@@ -1392,7 +1402,7 @@ class HybridCacheController(BaseHiCacheController):
         assume_stored: bool = False,
         *,
         storage_read_metadata: Optional[dict[str, Any]] = None,
-        kv_event_metadata_builder: Optional[Callable[[int], dict]] = None,
+        kv_event_metadata_builder: Optional[Callable[[list[str]], dict]] = None,
     ) -> PrefetchSubmission:
         if self.pp_prefetch_command_group is None:
             return PrefetchSubmission(
@@ -1735,7 +1745,6 @@ class HybridCacheController(BaseHiCacheController):
             kv_hit_pages = len(hash_value)
             operation.pool_storage_result.update_kv_hit_pages(kv_hit_pages)
             operation.query_pool_hit_pages = {}
-            _build_kv_event_metadata(operation, kv_hit_pages * self.page_size)
             return hash_value, kv_hit_pages * self.page_size
 
         # Carry caller_id/caller_role + the exported span ids (when present)
@@ -1770,7 +1779,6 @@ class HybridCacheController(BaseHiCacheController):
             if transfer.name in pool_hits:
                 operation.query_pool_hit_pages[transfer.name] = pool_hits[transfer.name]
 
-        _build_kv_event_metadata(operation, kv_hit_pages * self.page_size)
         return (
             hash_value[:kv_hit_pages],
             kv_hit_pages * self.page_size,
@@ -1826,10 +1834,15 @@ class HybridCacheController(BaseHiCacheController):
             for pool, pages in zip(pools, reduced[len(hits) :], strict=True)
             if pages != _NO_POOL_VERDICT
         }
-        if len(hits) == 1:
-            return storage_hit_count
-        restorable = reduced[: len(hits)]
-        return max(i for i, ok in enumerate(restorable) if ok) * self.page_size
+        if len(hits) > 1:
+            restorable = reduced[: len(hits)]
+            storage_hit_count = (
+                max(i for i, ok in enumerate(restorable) if ok) * self.page_size
+            )
+        # After the reduce and outside the query's guard, so a failed build
+        # never turns this hit into a miss on any rank.
+        _build_kv_event_metadata(operation, storage_hit_count // self.page_size)
+        return storage_hit_count
 
     def _move_pool_indices(
         self, host_pool, host_indices, device_indices, *, write_back_jit: bool
