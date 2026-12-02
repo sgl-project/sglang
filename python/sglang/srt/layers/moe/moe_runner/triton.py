@@ -55,6 +55,8 @@ class TritonMoeQuantInfo(MoeQuantInfo):
     b13: Optional[torch.Tensor] = None
     b2: Optional[torch.Tensor] = None
     use_mxfp8: bool = False
+    # MXFP4 weights (packed E2M1 + UE8M0 scales) x BF16 activations, ROCm gfx950.
+    use_mxfp4_w4a16: bool = False
     use_fp8_w8a8: bool = False
     use_int8_w8a8: bool = False
     use_int8_w8a16: bool = False
@@ -78,6 +80,35 @@ class TritonMoeQuantInfo(MoeQuantInfo):
 def _topk_ids_may_be_nonlocal(config: MoeRunnerConfig) -> bool:
     # only expert parallelism can route a token to an expert this rank does not hold
     return config.num_experts is None or config.num_experts != config.num_local_experts
+
+
+def _fused_experts_mxfp4_w4a16(
+    hidden_states: torch.Tensor,
+    topk_weights: torch.Tensor,
+    topk_ids: torch.Tensor,
+    quant_info: TritonMoeQuantInfo,
+    config: MoeRunnerConfig,
+) -> torch.Tensor:
+    from sglang.kernels.ops.moe.mxfp4_w4a16_moe_rocm import fused_experts_mxfp4_w4a16
+
+    if quant_info.b13 is not None or quant_info.b2 is not None:
+        raise NotImplementedError("MXFP4 w4a16 MoE does not support expert bias.")
+    if config.apply_router_weight_on_input or config.no_combine_keep_router_weight:
+        raise NotImplementedError(
+            "MXFP4 w4a16 MoE applies the router weights only when combining."
+        )
+    return fused_experts_mxfp4_w4a16(
+        hidden_states,
+        quant_info.w13_weight,
+        quant_info.w2_weight,
+        quant_info.w13_scale,
+        quant_info.w2_scale,
+        topk_weights,
+        topk_ids,
+        activation=config.activation,
+        is_gated=config.is_gated,
+        no_combine=config.no_combine,
+    )
 
 
 class TritonRunnerCore(MoeRunnerCore):
@@ -125,6 +156,16 @@ class TritonRunnerCore(MoeRunnerCore):
                 "Triton MoE runner does not support NVIDIA MXFP8; use "
                 "--moe-runner-backend deep_gemm (or flashinfer_trtllm/cutlass)."
             )
+
+        if quant_info.use_mxfp4_w4a16:
+            out = _fused_experts_mxfp4_w4a16(
+                runner_input.hidden_states,
+                runner_input.topk_weights,
+                runner_input.topk_ids,
+                quant_info,
+                self.config,
+            )
+            return TritonRunnerOutput(hidden_states=out)
 
         from sglang.srt.layers.moe.moe_runner.triton_utils.fused_moe import (
             _fused_moe_kernel_sequence,
@@ -220,6 +261,15 @@ def fused_experts_none_to_triton(
             swiglu_limit=runner_config.swiglu_limit,
             gate_up_interleaved=runner_config.gate_up_interleaved,
             sanitize_topk_ids=_topk_ids_may_be_nonlocal(runner_config),
+        )
+    elif quant_info.use_mxfp4_w4a16:
+        topk_weights, topk_ids, _ = dispatch_output.topk_output
+        output = _fused_experts_mxfp4_w4a16(
+            dispatch_output.hidden_states,
+            topk_weights,
+            topk_ids,
+            quant_info,
+            runner_config,
         )
     else:
         if quant_info.use_mxfp8 and is_cuda():

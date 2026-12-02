@@ -1197,6 +1197,10 @@ class Mxfp4MoEMethod(FusedMoEMethodBase):
                         layer.w2_weight_bias.float(), requires_grad=False
                     )
             return
+        elif self._uses_rocm_mxfp4_w4a16(layer):
+            # The Triton runner multiplies BF16 activations with the checkpoint
+            # layout as loaded (packed E2M1 [E, N, K/2], UE8M0 [E, N, K/32]).
+            return
         elif _is_xpu:
             # sgl-kernel-xpu's W4A16 grouped GEMM consumes the checkpoint MXFP4
             # layout as-is: packed e2m1 [E, N, K/2] uint8 plus N-outer ue8m0
@@ -1245,6 +1249,19 @@ class Mxfp4MoEMethod(FusedMoEMethodBase):
             layer.w13_weight = Parameter(w13_weight.data, requires_grad=False)
             layer.w2_weight = Parameter(w2_weight.data, requires_grad=False)
         torch.cuda.empty_cache()
+
+    def _uses_rocm_mxfp4_w4a16(self, layer: torch.nn.Module) -> bool:
+        """gfx950 Triton runner on non-gated ReLU2 experts (Ergo): the experts
+        stay MXFP4 instead of being dequantized to BF16 after loading."""
+        config = layer.moe_runner_config
+        return (
+            _is_hip
+            and is_gfx95_supported()
+            and not self.use_aiter_moe
+            and not self.use_marlin
+            and not config.is_gated
+            and config.activation == "relu2"
+        )
 
     def _process_weights_for_sm90_cutlass(self, layer):
         """De-interleave + pad + halving-swap + byte-interleave MXFP4 weights
@@ -1884,6 +1901,18 @@ class Mxfp4MoEMethod(FusedMoEMethodBase):
             return self._apply_sm100_trtllm_gen(layer, dispatch_output)
         if self.use_aiter_moe:
             return self._apply_aiter(layer, dispatch_output)
+
+        if self._uses_rocm_mxfp4_w4a16(layer):
+            quant_info = TritonMoeQuantInfo(
+                w13_weight=layer.w13_weight,
+                w2_weight=layer.w2_weight,
+                b13=getattr(layer, "w13_weight_bias", None),
+                b2=getattr(layer, "w2_weight_bias", None),
+                use_mxfp4_w4a16=True,
+                w13_scale=layer.w13_weight_scale,
+                w2_scale=layer.w2_weight_scale,
+            )
+            return self.runner.run(dispatch_output, quant_info)
 
         quant_info = TritonMoeQuantInfo(
             w13_weight=layer.w13_weight,
