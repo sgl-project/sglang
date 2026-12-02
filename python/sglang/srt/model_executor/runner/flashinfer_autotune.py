@@ -17,7 +17,6 @@ import contextlib
 import datetime
 import functools
 import hashlib
-import json
 import logging
 import uuid
 from pathlib import Path
@@ -30,8 +29,10 @@ from sglang.srt.layers.dp_attention import get_eager_max_batch_size
 from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.runtime_context import (
     get_exec,
+    get_lora,
     get_model,
     get_parallel,
+    get_platform,
     get_schedule,
     get_spec,
     max_prefill_buffer_tokens,
@@ -44,13 +45,16 @@ if TYPE_CHECKING:
     from sglang.srt.distributed.parallel_state import GroupCoordinator
     from sglang.srt.model_executor.model_runner import ModelRunner
     from sglang.srt.model_executor.runner.base_runner import BaseRunner
+    from sglang.srt.model_executor.runner.decode_cuda_graph_runner import (
+        DecodeCudaGraphRunner,
+    )
 
 logger = logging.getLogger(__name__)
 
 FLASHINFER_AUTOTUNE_WORKAROUND_SKIPS = frozenset()
 
 
-def get_flashinfer_autotune_skip_ops(model_runner: ModelRunner) -> set[str]:
+def get_flashinfer_autotune_skip_ops() -> set[str]:
     skip_ops = set(get_exec().kernel.flashinfer_autotune_skip_ops or ())
     skip_ops.update(FLASHINFER_AUTOTUNE_WORKAROUND_SKIPS)
     return skip_ops
@@ -216,7 +220,7 @@ def flashinfer_autotune_cache_path(model_runner: ModelRunner) -> Path:
     model_key_parts.append("candidate_selection=v2_default")
     model_key_parts.append("dummy_tokens=varied")
     # A different skip policy must not reuse previously tuned tactics.
-    skip_ops = get_flashinfer_autotune_skip_ops(mr)
+    skip_ops = get_flashinfer_autotune_skip_ops()
     model_key_parts.append("skip_ops=" + ",".join(sorted(skip_ops)))
     if mr.is_draft_worker:
         model_key_parts.append(f"draft_quant={mr.model_config.quantization}")
@@ -231,7 +235,7 @@ def flashinfer_autotune_cache_path(model_runner: ModelRunner) -> Path:
         / cache_key
     )
     cache_dir.mkdir(parents=True, exist_ok=True)
-    rank_key = f"rank_tp{get_parallel().tp_rank}_pp{get_parallel().pp_rank}_dp{get_parallel().dp_rank or 0}"
+    rank_key = _rank_key()
     if (
         get_exec().moe.moe_runner_backend == "flashinfer_megamoe"
         and not mr.is_draft_worker
@@ -245,6 +249,187 @@ def flashinfer_autotune_cache_path(model_runner: ModelRunner) -> Path:
         # must use separate SGLANG_CACHE_DIRs.
         rank_key += f"_gpu{current_platform.get_device_uuid(mr.gpu_id)}"
     return cache_dir / f"{rank_key}.json"
+
+
+def _rank_key() -> str:
+    """This rank's place in the deployment, naming its cache file or store."""
+    parallel = get_parallel()
+    return f"rank_tp{parallel.tp_rank}_pp{parallel.pp_rank}_dp{parallel.dp_rank or 0}"
+
+
+# FlashInfer's managed store is selected only where its lifecycle was validated
+# end to end: SM90 and SM100-family GPUs.
+_MANAGED_AUTOTUNE_CACHE_SM_MAJORS = (9, 10)
+
+
+def uses_flashinfer_managed_autotune_cache() -> bool:
+    """One answer per process: the store attaches process-wide, for target and draft."""
+    # Disabled reuse writes a fresh per-run JSON file instead.
+    if not envs.SGLANG_FLASHINFER_AUTOTUNE_CACHE.get():
+        return False
+    # MegaMoE's namespaced records need one writer per GPU file.
+    if get_exec().moe.moe_runner_backend == "flashinfer_megamoe":
+        return False
+    # Multi-rank only on the layouts validated so far; elastic EP capacity counts as ranks.
+    if get_parallel().max_world_size > 1 and not _managed_cache_covers_multi_rank():
+        return False
+    platform = get_platform()
+    return (
+        platform.has_flashinfer
+        and platform.device_capability[0] in _MANAGED_AUTOTUNE_CACHE_SM_MAJORS
+    )
+
+
+def _managed_cache_covers_multi_rank() -> bool:
+    """Fixed TP / EP on one node, with or without DP replicas. Pipeline stages, more
+    than one node, DP attention and elastic EP keep the per-rank JSON cache."""
+    parallel = get_parallel()
+    return (
+        parallel.nnodes == 1
+        and parallel.pp_size == 1
+        and not parallel.attn_dp_enabled
+        and not parallel.max_ep_size
+        and not parallel.ep_join_rank_offset
+        and get_exec().moe.elastic_ep_backend is None
+    )
+
+
+def flashinfer_managed_autotune_cache_root() -> Path:
+    """Process-wide config only, so the target and draft resolve one store."""
+    skip_ops = get_flashinfer_autotune_skip_ops()
+    model_key = "|".join(
+        [
+            # FlashInfer keys its version and the GPU below the root. A single
+            # rank adds no rank, so data-parallel replicas share one store; each
+            # rank of a multi-rank deployment gets its own (below).
+            str(get_model().model_path),
+            str(get_model().dtype),
+            str(get_model().quantization),
+            str(get_exec().moe.moe_runner_backend),
+            str(get_parallel().tp_size),
+            str(get_parallel().pp_size),
+            str(get_parallel().attn_dp_size),
+            str(get_parallel().moe_ep_size),
+            "candidate_selection=v2_default",
+            "dummy_tokens=varied",
+            "skip_ops=" + ",".join(sorted(skip_ops)),
+        ]
+    )
+    cache_key = hashlib.sha256(model_key.encode()).hexdigest()[:16]
+    root = (
+        Path(envs.SGLANG_CACHE_DIR.get()).expanduser()
+        / "flashinfer"
+        / "autotune"
+        / "managed"
+        / cache_key
+    )
+    # One writer per store, as with the per-rank JSON files: the ranks agree on
+    # every winner while tuning, and no other rank overwrites it afterwards.
+    if get_parallel().max_world_size > 1:
+        root /= _rank_key()
+    return root
+
+
+def attach_flashinfer_managed_autotune_cache(model_runner: ModelRunner) -> None:
+    """Attach before anything tunes; serving reads only the attached store."""
+    mr = model_runner
+    if not uses_flashinfer_managed_autotune_cache():
+        return
+    # Else the store would serve tuned tactics to a process that declines them.
+    if not (
+        should_run_flashinfer_autotune(mr)
+        or should_run_flashinfer_autotune(mr, for_speculative_draft=True)
+    ):
+        return
+    from flashinfer import autotune_v2
+
+    root = flashinfer_managed_autotune_cache_root()
+    # Replay mode tunes nothing; the process scope leaves the store attached,
+    # and attaching the root a process already has is a no-op.
+    with autotune_v2(mode="replay", cache_root=root):
+        pass
+
+
+def uses_flashinfer_capture_replay(runner: DecodeCudaGraphRunner) -> bool:
+    """Whether this runner's decode capture must be served entirely by the store."""
+    from sglang.srt.model_executor.runner_backend.full_cuda_graph_backend import (
+        FullCudaGraphBackend,
+    )
+
+    mr = runner.model_runner
+    # Draft runners subclass the decode runner without its full field set, so they
+    # are ruled out before any runner field is read.
+    # FlashInfer's strict replay is single-rank only: on a miss one rank would tune
+    # while the others capture. Checked here, not inherited from the store's scope.
+    # Foundry captures or restores each shape itself; a restored graph looks nothing up.
+    return (
+        not mr.is_draft_worker
+        and get_parallel().max_world_size == 1
+        and uses_flashinfer_managed_autotune_cache()
+        and not get_foundry_adapter().enabled
+        and isinstance(runner.backend, FullCudaGraphBackend)
+        and runner.capture_forward_mode == ForwardMode.DECODE
+        and not runner.enable_torch_compile
+        and not get_exec().overlap.enable_two_batch_overlap
+        and not get_lora().enable_lora
+        and should_run_flashinfer_autotune(mr)
+    )
+
+
+def capture_with_flashinfer_replay(
+    runner: DecodeCudaGraphRunner,
+    capture: Callable[[], None],
+    forward_fn: Callable[[], object],
+    post_warmup_hook: Optional[Callable[[], None]],
+) -> None:
+    """Capture one decode shape from stored tactics, tuning any it lacks first."""
+    if not uses_flashinfer_capture_replay(runner):
+        capture()
+        return
+    from flashinfer import autotune_v2
+
+    # The process's own store, selected for these contexts only.
+    store = dict(
+        cache_root=flashinfer_managed_autotune_cache_root(),
+        cache_scope="context",
+        skip_ops=get_flashinfer_autotune_skip_ops(),
+    )
+    miss = _capture_strictly(autotune_v2, store, capture)
+    if miss is None:
+        return
+    logger.info("FlashInfer autotune: %s; tuning this decode shape.", miss)
+    # The miss raised in an eager warmup or in capture, neither of which kept a graph.
+    try:
+        with autotune_v2(mode="tune", **store):
+            forward_fn()
+    finally:
+        if post_warmup_hook is not None:
+            post_warmup_hook()
+    miss = _capture_strictly(autotune_v2, store, capture)
+    if miss is None:
+        return
+    # A bug, not an expected state; capture as without this check rather than fail.
+    logger.warning(
+        "FlashInfer autotune: %s even after tuning this decode shape; "
+        "capturing it with the default tactic.",
+        miss,
+    )
+    capture()
+
+
+def _capture_strictly(
+    autotune_v2, store: dict, capture: Callable[[], None]
+) -> Optional[RuntimeError]:
+    """Capture under strict replay; return FlashInfer's miss error instead of raising it."""
+    report = None
+    try:
+        with autotune_v2(mode="replay", strict_replay=True, **store) as report:
+            capture()
+    except RuntimeError as exc:
+        if report is None or not report.misses:
+            raise
+        return exc
+    return None
 
 
 def _autotune_tactic_sync_group(
@@ -279,52 +464,61 @@ def _autotune_process_group(group: Optional[torch.distributed.ProcessGroup]):
         set_autotune_process_group(previous)
 
 
-def _autotune_cache_digest(cache_path: Path, env: dict[str, str]) -> str:
-    """Hash of what this rank would load from ``cache_path`` ("" for nothing).
+@contextlib.contextmanager
+def flashinfer_autotune_context(model_runner: ModelRunner, *, run_lm_head: bool):
+    from sglang.srt.layers.logits_processor import autotune_dummy_run_mode
 
-    Includes the environment: ``load_configs`` ignores the whole file when its
-    ``_metadata`` stamp disagrees with the environment reading it, so equal
-    tactics alone do not mean two ranks load the same thing.
-    """
-    if not cache_path.is_file():
-        return ""
-    try:
-        configs = json.loads(cache_path.read_text())
-    except (OSError, ValueError):
-        return ""
-    if not isinstance(configs, dict):
-        return ""
-    payload = {"file": configs, "env": env}
-    return hashlib.sha256(json.dumps(payload, sort_keys=True).encode()).hexdigest()
+    mr = model_runner
+    if uses_flashinfer_managed_autotune_cache():
+        tuning = _managed_cache_autotune()
+    else:
+        tuning = _json_cache_autotune(mr)
 
-
-def _drop_diverged_autotune_cache(
-    cache_path: Path, group: torch.distributed.ProcessGroup, env: dict[str, str]
-) -> None:
-    """Enter tuning with the same cache on every rank, or with none at all.
-
-    A cache hit skips a profile, so caches that disagree desync the reduction.
-    """
-    digests: list[str] = [""] * torch.distributed.get_world_size(group)
-    torch.distributed.all_gather_object(
-        digests, _autotune_cache_digest(cache_path, env), group=group
-    )
-    if len(set(digests)) == 1:
-        return
-    log_info_on_rank0(
-        logger,
-        "FlashInfer autotune: per-rank caches disagree, discarding them and "
-        "tuning from scratch so all ranks agree on the tactics.",
-    )
-    cache_path.unlink(missing_ok=True)
+    # Run warmup on the non-default stream to avoid NCCL 2.29+ cudaMemcpyBatchAsync
+    # calls on default stream (unsupported by CUDA) when --enable-symm-mem is used.
+    mr.forward_stream.wait_stream(torch.cuda.current_stream())
+    with torch.get_device_module(mr.device).stream(mr.forward_stream):
+        with tuning, autotune_dummy_run_mode(run_lm_head=run_lm_head):
+            yield
+    torch.cuda.current_stream().wait_stream(mr.forward_stream)
+    logger.info("FlashInfer autotune completed.")
 
 
 @contextlib.contextmanager
-def flashinfer_autotune_context(model_runner: ModelRunner, *, run_lm_head: bool):
+def _managed_cache_autotune():
+    """Tune into this rank's managed store, agreeing on winners across TP.
+
+    Over the sync group FlashInfer reduces the timings and checks every cache
+    hit, so a rank whose store misses or disagrees makes the whole group
+    re-profile that entry together. The process scope keeps the store attached
+    for serving after warmup; it is not reloaded, so serving keeps the winners
+    the group agreed on.
+    """
     from flashinfer import autotune_v2
 
-    # The gate below decides on the same inputs load_configs does.
-    from flashinfer.autotuner import AutoTuner, _collect_metadata, autotune
+    root = flashinfer_managed_autotune_cache_root()
+    sync_group = _autotune_tactic_sync_group(get_parallel().tp_group)
+    logger.info("Running FlashInfer autotune with managed cache: %s", root)
+    with (
+        _autotune_process_group(sync_group),
+        autotune_v2(
+            mode="tune",
+            cache_root=root,
+            skip_ops=get_flashinfer_autotune_skip_ops(),
+        ),
+    ):
+        yield
+
+
+@contextlib.contextmanager
+def _json_cache_autotune(model_runner: ModelRunner):
+    """Tune with this rank's JSON cache, loading it before and saving it after."""
+    from flashinfer import autotune_v2
+    from flashinfer.autotuner import AutoTuner, autotune
+
+    from sglang.srt.layers.moe.flashinfer_megamoe_autotune import (
+        megamoe_autotune_context,
+    )
 
     mr = model_runner
     cache_path = flashinfer_autotune_cache_path(mr)
@@ -332,8 +526,6 @@ def flashinfer_autotune_context(model_runner: ModelRunner, *, run_lm_head: bool)
     reuse_cache = envs.SGLANG_FLASHINFER_AUTOTUNE_CACHE.get()
     if reuse_cache:
         autotune_cache = cache_path
-        if sync_group is not None:
-            _drop_diverged_autotune_cache(cache_path, sync_group, _collect_metadata())
         logger.info("Running FlashInfer autotune with cache: %s", autotune_cache)
     else:
         timestamp = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
@@ -348,58 +540,46 @@ def flashinfer_autotune_context(model_runner: ModelRunner, *, run_lm_head: bool)
             autotune_cache,
         )
 
-    # Run warmup on the non-default stream to avoid NCCL 2.29+ cudaMemcpyBatchAsync
-    # calls on default stream (unsupported by CUDA) when --enable-symm-mem is used.
-    mr.forward_stream.wait_stream(torch.cuda.current_stream())
-    with torch.get_device_module(mr.device).stream(mr.forward_stream):
-        from sglang.srt.layers.logits_processor import autotune_dummy_run_mode
-        from sglang.srt.layers.moe.flashinfer_megamoe_autotune import (
-            megamoe_autotune_context,
+    skip_ops = get_flashinfer_autotune_skip_ops()
+    # autotune(cache=...) clears all file-loaded tactics on entry, which would drop
+    # the target's tactics when the draft worker loads; load and save them by hand.
+    tuner = AutoTuner.get()
+    if reuse_cache and autotune_cache.is_file():
+        tuner.load_configs(str(autotune_cache))
+    mega_context = empty_context()
+    if (
+        get_exec().moe.moe_runner_backend == "flashinfer_megamoe"
+        and not mr.is_draft_worker
+        and "flashinfer_megamoe" not in skip_ops
+    ):
+        # The chunk size is already per DP rank. Prepare one prefill profile
+        # independently of the optional full-model EXTEND autotune pass.
+        prefill_num_tokens = (
+            max_prefill_buffer_tokens() or get_schedule().max_prefill_tokens
         )
-
-        skip_ops = get_flashinfer_autotune_skip_ops(mr)
-        # autotune(cache=...) clears all file-loaded tactics on entry, which would drop
-        # the target's tactics when the draft worker loads; load and save them by hand.
-        tuner = AutoTuner.get()
-        if reuse_cache and autotune_cache.is_file():
-            tuner.load_configs(str(autotune_cache))
-        mega_context = empty_context()
-        if (
-            get_exec().moe.moe_runner_backend == "flashinfer_megamoe"
-            and not mr.is_draft_worker
-            and "flashinfer_megamoe" not in skip_ops
-        ):
-            # The chunk size is already per DP rank. Prepare one prefill profile
-            # independently of the optional full-model EXTEND autotune pass.
-            prefill_num_tokens = (
-                max_prefill_buffer_tokens() or get_schedule().max_prefill_tokens
-            )
-            mega_context = megamoe_autotune_context(
-                decode_num_tokens=max(
-                    mr.max_decode_logits_rows(),
-                    get_eager_max_batch_size(mr.max_running_requests)
-                    * mr.decode_num_tokens_per_req(
-                        num_draft_tokens=max_speculative_num_draft_tokens()
-                    ),
+        mega_context = megamoe_autotune_context(
+            decode_num_tokens=max(
+                mr.max_decode_logits_rows(),
+                get_eager_max_batch_size(mr.max_running_requests)
+                * mr.decode_num_tokens_per_req(
+                    num_draft_tokens=max_speculative_num_draft_tokens()
                 ),
-                prefill_num_tokens=prefill_num_tokens,
-            )
-        with (
-            _autotune_process_group(sync_group),
-            autotune(
-                True,
-                cache=None if reuse_cache else str(autotune_cache),
-                skip_ops=skip_ops,
             ),
-            autotune_v2(mode="tune", persistent_cache=False),
-            mega_context,
-            autotune_dummy_run_mode(run_lm_head=run_lm_head),
-        ):
-            yield
-        if reuse_cache:
-            tuner.save_configs(str(autotune_cache))
-    torch.cuda.current_stream().wait_stream(mr.forward_stream)
-    logger.info("FlashInfer autotune completed.")
+            prefill_num_tokens=prefill_num_tokens,
+        )
+    with (
+        _autotune_process_group(sync_group),
+        autotune(
+            True,
+            cache=None if reuse_cache else str(autotune_cache),
+            skip_ops=skip_ops,
+        ),
+        autotune_v2(mode="tune", persistent_cache=False),
+        mega_context,
+    ):
+        yield
+    if reuse_cache:
+        tuner.save_configs(str(autotune_cache))
 
 
 @contextlib.contextmanager
@@ -484,19 +664,20 @@ def maybe_flashinfer_autotune_extend(
 ) -> None:
     """Also autotune kernels at the prefill token ceiling.
 
-    The decode-shaped autotune only covers token counts up to the decode
-    batch size, so larger prefill/extend batches fall outside the tuned
-    buckets and run flashinfer's default heuristic — which can be far
-    slower than the tuned tactic (e.g. trtllm-gen fp4 MoE is ~30% slower
-    untuned at >=8k tokens on sm100). One extra forward at the largest
-    per-rank extend token count tunes all buckets up to it.
+    The decode-shaped autotune only covers token counts up to
+    ``decode_num_tokens`` (decode or speculative verify rows), so larger
+    prefill/extend batches fall outside the tuned buckets and run flashinfer's
+    default heuristic — which can be far slower than the tuned tactic (e.g.
+    trtllm-gen fp4 MoE is ~30% slower untuned at >=8k tokens on sm100). One
+    extra forward at the largest per-rank extend token count tunes all buckets
+    up to it. A model-owned ``autotune_prefill_kernels`` hook instead receives
+    the larger of the prefill ceiling and ``decode_num_tokens``, so it also
+    covers the widest verify-row bucket.
     """
     mr = runner.model_runner
     # Prefer the per-rank scheduler buffer while preserving the legacy ceiling
     # when chunked prefill is disabled.
     num_tokens = max_prefill_buffer_tokens() or get_schedule().max_prefill_tokens
-    if num_tokens <= (decode_num_tokens or 0):
-        return  # decode-shaped autotune already covered these buckets
     # DSpark's dummy forward is TARGET_VERIFY-shaped and misses large prefill GEMMs.
     prefill_autotune = getattr(mr.model, "autotune_prefill_kernels", None)
     wants_prefill_autotune = getattr(mr.model, "wants_prefill_autotune", None)
@@ -506,10 +687,14 @@ def maybe_flashinfer_autotune_extend(
         prefill_autotune = None
     if prefill_autotune is not None and mr.is_generation and not mr.is_draft_worker:
         with flashinfer_autotune_context(mr, run_lm_head=False):
-            tuned = prefill_autotune(num_tokens, dtype=mr.dtype)
+            tuned = prefill_autotune(
+                max(num_tokens, decode_num_tokens or 0), dtype=mr.dtype
+            )
         if tuned:
             return
 
+    if num_tokens <= (decode_num_tokens or 0):
+        return  # decode-shaped autotune already covered these buckets
     if not envs.SGLANG_FLASHINFER_AUTOTUNE_EXTEND.get():
         return
     if not mr.is_generation or mr.is_draft_worker:

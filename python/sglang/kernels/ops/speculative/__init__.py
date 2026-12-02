@@ -22,6 +22,11 @@ _TRITON_KERNELS = [
     ("cache_locs", "generate_draft_decode_kv_indices"),
     ("cache_locs", "generate_draft_decode_window_kv_indices"),
     ("dflash", "compute_dflash_correct_drafts_and_bonus"),
+    ("dflash", "dflash_commit_block"),
+    ("dflash", "dflash_chain_accept_indices"),
+    ("dflash_sparse_verify", "pack_shard_topk"),
+    ("dflash_sparse_verify", "merge_shard_topk"),
+    ("dflash_sparse_verify", "sparse_chain_speculative_sampling"),
     ("eagle", "fill_bonus_tokens"),
     ("eagle", "fill_accept_out_cache_loc"),
     ("gather_spec_extras", "gather_spec_extras"),
@@ -95,6 +100,16 @@ register_kernel(
         target="sglang.kernels.ops.speculative.dspark.markov_walk:markov_walk",
         capabilities=frozenset(
             {CapabilityRequirement.cuda(min_sm=(9, 0), max_sm=(9, 0))}
+        ),
+    )
+)
+register_kernel(
+    KernelSpec(
+        op="speculative.markov_fold_step",
+        backend=KernelBackend.TRITON,
+        target="sglang.kernels.ops.speculative.dspark.markov_sample:markov_fold_step",
+        capabilities=frozenset(
+            {CapabilityRequirement.cuda(min_sm=(12, 0), max_sm=(12, 9))}
         ),
     )
 )
