@@ -30,13 +30,16 @@ struct MambaTransferParams {
   int64_t num_layers;
 };
 
+template <bool Paired>
 __global__
 __launch_bounds__(kBlockSize, 1) void transfer_mamba_load_kernel(const __grid_constant__ MambaTransferParams params) {
   const int tid = threadIdx.x;
 
   for (int64_t item_id = static_cast<int64_t>(blockIdx.x); item_id < params.num_items; item_id += gridDim.x) {
     const int64_t src_page = params.src_indices[item_id];
-    const int64_t dst_page = params.dst_indices[item_id];
+    const auto dst_ids = params.dst_indices + item_id * (Paired ? 2 : 1);
+    const int64_t dst_page = dst_ids[0];
+    char* second = Paired ? params.dst_base + dst_ids[1] * params.item_size : nullptr;
 
     const char* src = params.src_base + src_page * params.src_layout_dim + params.layer_id * params.item_size;
 
@@ -49,9 +52,15 @@ __launch_bounds__(kBlockSize, 1) void transfer_mamba_load_kernel(const __grid_co
       for (off = base + kBytesPerBlockPerStep; off < params.item_size; off += kBytesPerBlockPerStep) {
         uint4 v_next = device::details::load_nc(reinterpret_cast<const uint4*>(src + off));
         device::details::store_nc(reinterpret_cast<uint4*>(dst + off - kBytesPerBlockPerStep), v_cur);
+        if constexpr (Paired) {
+          device::details::store_nc(reinterpret_cast<uint4*>(second + off - kBytesPerBlockPerStep), v_cur);
+        }
         v_cur = v_next;
       }
       device::details::store_nc(reinterpret_cast<uint4*>(dst + off - kBytesPerBlockPerStep), v_cur);
+      if constexpr (Paired) {
+        device::details::store_nc(reinterpret_cast<uint4*>(second + off - kBytesPerBlockPerStep), v_cur);
+      }
     }
   }
 }
@@ -95,7 +104,8 @@ struct TransferMambaKernel {
       const tvm::ffi::TensorView dst_indices,
       const int64_t layer_id,
       const int64_t item_size,
-      const int64_t src_layout_dim) {
+      const int64_t src_layout_dim,
+      const bool paired_load) {
     using namespace host;
 
     auto L = SymbolicSize{"num_indices"};
@@ -104,7 +114,10 @@ struct TransferMambaKernel {
     TensorMatcher({L})  //
         .with_dtype<int64_t>()
         .with_device<kDLGPU>(device_)
-        .verify(src_indices)
+        .verify(src_indices);
+    TensorMatcher({L.unwrap() * (paired_load ? 2 : 1)})
+        .with_dtype<int64_t>()
+        .with_device<kDLGPU>(device_)
         .verify(dst_indices);
 
     RuntimeCheck(item_size > 0, "transfer_mamba: item_size must be positive");
@@ -130,7 +143,11 @@ struct TransferMambaKernel {
         .num_layers = 1,
     };
 
-    LaunchKernel(grid, kBlockSize, device)(transfer_mamba_load_kernel, params);
+    if (paired_load) {
+      LaunchKernel(grid, kBlockSize, device)(transfer_mamba_load_kernel<true>, params);
+    } else {
+      LaunchKernel(grid, kBlockSize, device)(transfer_mamba_load_kernel<false>, params);
+    }
   }
 
   // Backup: layer_first -> page_first (all layers at once)

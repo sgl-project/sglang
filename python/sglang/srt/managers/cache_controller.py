@@ -153,11 +153,14 @@ class CacheOperation:
     def _merge_pool_transfers(
         ops: List[CacheOperation],
     ) -> Optional[List[PoolTransfer]]:
-        grouped: dict[tuple[PoolName, Optional[PoolName]], List[PoolTransfer]] = {}
+        grouped: dict[
+            tuple[PoolName, Optional[PoolName], bool], List[PoolTransfer]
+        ] = {}
         for op in ops:
             for transfer in op.pool_transfers or []:
                 grouped.setdefault(
-                    (transfer.name, transfer.indices_from_pool), []
+                    (transfer.name, transfer.indices_from_pool, transfer.paired_load),
+                    [],
                 ).append(transfer)
         if not grouped:
             return None
@@ -174,6 +177,7 @@ class CacheOperation:
                 keys=[key for t in transfers if t.keys for key in t.keys] or None,
                 hit_policy=transfers[0].hit_policy,
                 indices_from_pool=transfers[0].indices_from_pool,
+                paired_load=transfers[0].paired_load,
             )
             for transfers in grouped.values()
         ]

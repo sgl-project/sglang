@@ -47,6 +47,7 @@ def transfer_kv_mamba_pf_lf(
     item_size: int,
     src_layout_dim: int,
     num_warps_per_item: int = 32,
+    paired_load: bool = False,
 ):
     module = _jit_transfer_mamba_module()
     module.transfer_kv_mamba_pf_lf(
@@ -57,6 +58,7 @@ def transfer_kv_mamba_pf_lf(
         layer_id,
         item_size,
         src_layout_dim,
+        paired_load,
     )
 
 

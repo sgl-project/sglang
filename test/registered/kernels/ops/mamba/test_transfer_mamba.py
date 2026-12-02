@@ -436,5 +436,88 @@ def test_captured_mamba_state_round_trip(layout, io_backend, kind):
         host.destroy()
 
 
+@pytest.mark.skipif(torch.version.cuda is None, reason="CUDA paired load")
+def test_mixed_paired_load_after_layer_event():
+    from sglang.srt.managers.cache_controller import CacheOperation
+    from sglang.srt.mem_cache.hicache_storage import PoolName, PoolTransfer
+    from sglang.srt.mem_cache.hybrid_cache.hybrid_cache_controller import (
+        HybridCacheController,
+    )
+    from sglang.srt.mem_cache.l2_transfer import L2TransferEngine
+
+    host = make_host_pool(torch.float16, "page_first")
+    entry = SimpleNamespace(
+        name=PoolName.MAMBA,
+        host_pool=host,
+        device_pool=host.device_pool,
+        device_translate=None,
+        layer_mapper=lambda layer: layer,
+        packed_draft_device_pools=(),
+    )
+    ctrl = SimpleNamespace(
+        io_backend="kernel",
+        is_kv_sharded=False,
+        mem_pool_host=SimpleNamespace(
+            entry_map={PoolName.MAMBA: entry}, anchor_entry=entry
+        ),
+    )
+    src = torch.tensor([5], device=DEVICE)
+    node = PoolTransfer(PoolName.MAMBA, src, src + 1, nodes_to_load=[1])
+    req = PoolTransfer(PoolName.MAMBA, src, src + 2)
+    single = PoolTransfer(PoolName.MAMBA, src + 3, src + 4)
+    pair = HybridCacheController._pair_mamba_load
+    assert pair(ctrl, [req]) == [req]  # host-only
+    req.host_indices = single.host_indices
+    assert len(pair(ctrl, [node, req])) == 2
+    req.host_indices = src
+    ctrl.io_backend = "direct"
+    assert len(pair(ctrl, [node, req])) == 2
+    ctrl.io_backend = "kernel"
+    host.layout = "page_first_direct"
+    assert len(pair(ctrl, [node, req])) == 2
+    host.layout = "page_first"
+    fused = pair(ctrl, [node, req])
+    assert len(fused) == 1 and fused[0].paired_load
+    engine = L2TransferEngine("kernel")
+    empty = src[:0]
+    layers = [host.buffer_info.temporal, *host.buffer_info.conv]
+    rng = torch.Generator().manual_seed(42)
+    for buf in [host.temporal_buffer, *host.conv_buffer]:
+        buf.view(torch.uint8).random_(256, generator=rng)
+
+    def run(first):
+        for buf in layers:
+            buf.zero_()
+        ops = [
+            CacheOperation(empty, empty, i, pool_transfers=group)
+            for i, group in enumerate((first, [single]))
+        ]
+        merged = CacheOperation.merge_ops(ops)
+        assert HybridCacheController._transfer_num_bytes(ctrl, merged) == (
+            (2 if first[0].paired_load else 3) * host.size_per_token
+        )
+        transfers = HybridCacheController._l2_transfers(
+            ctrl, empty, empty, merged.pool_transfers
+        )
+        events = [torch.cuda.Event() for _ in range(NUM_LAYERS)]
+        engine.submit_host_to_device(
+            transfers,
+            transfer_layer_id_max=NUM_LAYERS,
+            on_layer_done=lambda i: events[i].record(),
+        )
+        snapshots = []
+        for i, event in enumerate(events):
+            event.wait()
+            snapshots.extend(buf[i].view(torch.uint8).clone() for buf in layers)
+        return snapshots
+
+    baseline = run([node, req])
+    candidate = run(fused)
+    for old, new in zip(baseline, candidate):
+        assert torch.equal(old, new)
+        assert torch.equal(new[6], new[7])
+        assert new[6].any() and new[9].any()
+
+
 if __name__ == "__main__":
     sys.exit(pytest.main([__file__, "-v", "-s"]))

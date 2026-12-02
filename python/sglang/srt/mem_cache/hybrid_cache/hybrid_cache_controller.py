@@ -44,6 +44,7 @@ from sglang.srt.mem_cache.hicache_storage import (
 from sglang.srt.mem_cache.l2_transfer import L2Transfer
 from sglang.srt.mem_cache.pool_host import HostPoolGroup, PoolEntry
 from sglang.srt.mem_cache.pool_host.base import uses_shared_host_layout
+from sglang.srt.mem_cache.pool_host.mamba import MambaPoolHost
 from sglang.srt.mem_cache.pool_host.mha import MHATokenToKVPoolHost
 from sglang.srt.mem_cache.pool_host.page_interleave import PageInterleaveHostPool
 from sglang.srt.mem_cache.pool_host.unified import UnifiedPageEnvelopeHostPool
@@ -1133,6 +1134,7 @@ class HybridCacheController(BaseHiCacheController):
                     device_pool=entry.device_pool,
                     host_indices=pool_transfer.host_indices,
                     device_indices=pool_transfer.device_indices,
+                    paired_load=pool_transfer.paired_load,
                     layer_mapper=entry.layer_mapper,
                     device_translate=entry.device_translate,
                 )
@@ -1195,7 +1197,8 @@ class HybridCacheController(BaseHiCacheController):
             if transfer.indices_from_pool is not None or transfer.host_indices is None:
                 continue
             name = str(transfer.name)
-            counts[name] = counts.get(name, 0) + len(transfer.host_indices)
+            slots = len(transfer.host_indices) * (2 if transfer.paired_load else 1)
+            counts[name] = counts.get(name, 0) + slots
         return counts
 
     def _transfer_num_bytes(self, op: CacheOperation) -> int:
@@ -1225,8 +1228,9 @@ class HybridCacheController(BaseHiCacheController):
         source_len = {self.mem_pool_host.anchor_entry.name: kv_tokens}
         for t in op.pool_transfers or []:
             if t.indices_from_pool is None and t.host_indices is not None:
-                source_len[t.name] = source_len.get(t.name, 0) + transferred_tokens(
-                    t.host_indices
+                slots = transferred_tokens(t.host_indices)
+                source_len[t.name] = source_len.get(t.name, 0) + slots * (
+                    2 if t.paired_load else 1
                 )
         for t in op.pool_transfers or []:
             entry = self.mem_pool_host.entry_map.get(t.name)
@@ -1242,6 +1246,45 @@ class HybridCacheController(BaseHiCacheController):
                 )
             num_bytes += num_slots * entry.host_pool.size_per_token
         return num_bytes
+
+    def _pair_mamba_load(self, transfers):
+        # Only rewrite the submission. The radix tree still owns the original
+        # descriptors, and derived pools already cover both destinations.
+        if not transfers or self.io_backend != "kernel" or self.is_kv_sharded:
+            return transfers
+        for i, (node, request) in enumerate(zip(transfers, transfers[1:])):
+            if (
+                node.name != PoolName.MAMBA
+                or request.name != node.name
+                or not node.nodes_to_load
+                or request.nodes_to_load
+                or node.host_indices is None
+                or node.host_indices is not request.host_indices
+                or node.host_indices.numel() != 1
+                or node.device_indices is None
+                or request.device_indices is None
+                or node.device_indices.numel() != 1
+                or request.device_indices.numel() != 1
+            ):
+                continue
+            entry = self.mem_pool_host.entry_map[node.name]
+            pool = entry.host_pool
+            if (
+                type(pool) is MambaPoolHost
+                and torch.version.cuda is not None
+                and pool.layout == "page_first"
+                and not pool.slot_state_device_tensors
+                and not entry.packed_draft_device_pools
+            ):
+                paired = replace(
+                    node,
+                    device_indices=torch.cat(
+                        (node.device_indices, request.device_indices)
+                    ),
+                    paired_load=True,
+                )
+                return [*transfers[:i], paired, *transfers[i + 2 :]]
+        return transfers
 
     def load(
         self,
@@ -1303,6 +1346,7 @@ class HybridCacheController(BaseHiCacheController):
                     full_allocator.free(device_indices)
             return None
 
+        pool_transfers = self._pair_mamba_load(pool_transfers)
         self.load_queue.append(
             CacheOperation(
                 host_indices,
