@@ -271,6 +271,10 @@ class GumbelDraftCoupler(DraftWatermarkCoupler):
     ) -> bool:
         rows = None if sampling_info is None else sampling_info.watermark
         bs = req_pool_indices.shape[0]
+        assert bs <= self.buffers.prefix.shape[0], (
+            f"batch size {bs} exceeds draft watermark buffer capacity "
+            f"{self.buffers.prefix.shape[0]}"
+        )
         if isinstance(rows, GumbelRows):
             self.state.stage_draft_buffers(
                 self.buffers,
@@ -309,6 +313,10 @@ class GumbelDraftCoupler(DraftWatermarkCoupler):
         )
 
         bs = logits.shape[0]
+        assert bs <= self.buffers.prefix.shape[0], (
+            f"batch size {bs} exceeds draft watermark buffer capacity "
+            f"{self.buffers.prefix.shape[0]}"
+        )
         if drafted_tokens is None:
             assert step < self.buffers.dtok.shape[1], (
                 f"draft step {step} exceeds dtok width {self.buffers.dtok.shape[1]}"

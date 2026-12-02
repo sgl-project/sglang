@@ -672,6 +672,10 @@ def test_unsorted_force_and_speculative_verify():
     assert state.num_watermarked_contexts.tolist() == [1, 1]
 
     # Speculative verify unsorted path (max_top_k=None, dual-key) matches reference.
+    from sglang.kernels.ops.sampling.textseal_selector import (
+        force_watermark_tokens_triton,
+    )
+
     draft_token_num = 4
     verify_state = WatermarkState(
         max_num_reqs=2,
@@ -681,9 +685,8 @@ def test_unsorted_force_and_speculative_verify():
         mixing_probability=0.5,
         device=device,
     )
-    verify_state.init_from_prompt(
-        req_pool_indices, [[10, 11, 12, 13], [20, 21, 22, 23]]
-    )
+    prompts = [[10, 11, 12, 13], [20, 21, 22, 23]]
+    verify_state.init_from_prompt(req_pool_indices, prompts)
     draft_tokens = torch.tensor(
         [[14, 15, 16, 17], [24, 25, 26, 27]], dtype=torch.int64, device=device
     )
@@ -705,6 +708,28 @@ def test_unsorted_force_and_speculative_verify():
         keep_logits=False,
     )
     assert (torch.isfinite(out_logits).sum(dim=-1) == 1).all()
+
+    ref_hashes = []
+    for req_idx, prompt in enumerate(prompts):
+        chain = list(prompt) + draft_tokens[req_idx, 1:].tolist()
+        for pos in range(draft_token_num):
+            ref_hashes.append(hash_context(chain[pos : pos + 4]))
+    keys_b, mixing_thresholds = verify_state._dual_key_rows(req_pool_indices)
+    ref_logits = verify_logits.clone()
+    ref_selected = force_watermark_tokens_triton(
+        ref_logits,
+        torch.tensor(ref_hashes, dtype=torch.int64, device=device),
+        torch.ones(2 * draft_token_num, dtype=torch.bool, device=device),
+        sampling_info.temperatures.repeat_interleave(draft_token_num, dim=0),
+        sampling_info.top_ks.repeat_interleave(draft_token_num),
+        sampling_info.top_ps.repeat_interleave(draft_token_num),
+        sampling_info.min_ps.repeat_interleave(draft_token_num),
+        rows.keys.repeat_interleave(draft_token_num),
+        keys_b.repeat_interleave(draft_token_num),
+        mixing_thresholds.repeat_interleave(draft_token_num),
+    )
+    assert torch.equal(torch.argmax(out_logits, dim=-1).to(torch.int32), ref_selected)
+    assert torch.equal(out_logits, ref_logits)
 
 
 if __name__ == "__main__":

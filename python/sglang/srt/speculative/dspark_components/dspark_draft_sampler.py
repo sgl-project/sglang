@@ -267,9 +267,7 @@ class DsparkDraftSampler:
             else self._step_logits(base_logits)[:bs],
             greedy_draft=self.greedy_draft,
             sharded_accept=self.sharded_accept,
-            wm_buffers=(
-                None if self._wm_coupler is None else self._wm_coupler.buffers
-            ),
+            wm_buffers=(None if self._wm_coupler is None else self._wm_coupler.buffers),
         )
         self.out[: draft_tokens.numel()].copy_(draft_tokens.reshape(-1))
         return draft_tokens, confidence_features

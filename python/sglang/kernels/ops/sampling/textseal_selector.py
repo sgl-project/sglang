@@ -829,15 +829,15 @@ def _watermark_force_unsorted_partial_kernel(
         if DUAL_KEY:
             key_b = tl.load(keys_b + config_row).to(tl.uint64)
             mask_state = tl.full((), 0, tl.uint32)
-            mask_state = murmur3_mix(
-                mask_state, (key & 0xFFFFFFFF).to(tl.uint32)
-            ).to(tl.uint32)
+            mask_state = murmur3_mix(mask_state, (key & 0xFFFFFFFF).to(tl.uint32)).to(
+                tl.uint32
+            )
             mask_state = murmur3_mix(
                 mask_state, ((key >> 32) & 0xFFFFFFFF).to(tl.uint32)
             ).to(tl.uint32)
-            mask_state = murmur3_mix(
-                mask_state, (key_b & 0xFFFFFFFF).to(tl.uint32)
-            ).to(tl.uint32)
+            mask_state = murmur3_mix(mask_state, (key_b & 0xFFFFFFFF).to(tl.uint32)).to(
+                tl.uint32
+            )
             mask_state = murmur3_mix(
                 mask_state, ((key_b >> 32) & 0xFFFFFFFF).to(tl.uint32)
             ).to(tl.uint32)
@@ -848,9 +848,9 @@ def _watermark_force_unsorted_partial_kernel(
             key = tl.where(use_key_a, key, key_b)
 
         prefix_state = tl.full((), 0, tl.uint32)
-        prefix_state = murmur3_mix(
-            prefix_state, (key & 0xFFFFFFFF).to(tl.uint32)
-        ).to(tl.uint32)
+        prefix_state = murmur3_mix(prefix_state, (key & 0xFFFFFFFF).to(tl.uint32)).to(
+            tl.uint32
+        )
         prefix_state = murmur3_mix(
             prefix_state, ((key >> 32) & 0xFFFFFFFF).to(tl.uint32)
         ).to(tl.uint32)
@@ -980,9 +980,7 @@ def _compute_draft_watermark_prefix_kernel(
                 tl.uint32
             )
             ms = murmur3_mix(ms, ctx_hash).to(tl.uint32)
-            use_a = fmix32(ms ^ 20).to(tl.uint64) < tl.load(mix_ptr + row).to(
-                tl.uint64
-            )
+            use_a = fmix32(ms ^ 20).to(tl.uint64) < tl.load(mix_ptr + row).to(tl.uint64)
             key = tl.where(use_a, key, key_b)
         pref = tl.full((), 0, tl.uint32)
         pref = murmur3_mix(pref, (key & 0xFFFFFFFF).to(tl.uint32)).to(tl.uint32)
@@ -1414,7 +1412,9 @@ def compute_draft_watermark_prefix_triton(
         bs = out_prefix.shape[0]
     if bs == 0:
         return
-    has_drafted = drafted_tokens is not None and step > 0
+    if step > 0 and drafted_tokens is None:
+        raise ValueError("drafted_tokens is required when step > 0")
+    has_drafted = step > 0
     _compute_draft_watermark_prefix_kernel[(bs,)](
         wm_buffers.hist,
         wm_buffers.base_len,

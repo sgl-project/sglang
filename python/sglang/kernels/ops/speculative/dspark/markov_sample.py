@@ -236,9 +236,7 @@ def _markov_sample_finish_kernel(
     tl.store(OUT + row, result.to(tl.int64))
     if STORE_WM_ONEHOT:
         local = result - VOCAB_START
-        in_shard = (
-            (tl.load(WM_ACTIVE + row) != 0) & (local >= 0) & (local < WIDTH)
-        )
+        in_shard = (tl.load(WM_ACTIVE + row) != 0) & (local >= 0) & (local < WIDTH)
         tl.store(
             L + row.to(tl.int64) * LS + local.to(tl.int64),
             tl.full((), 0.0, L.dtype.element_ty),
@@ -782,11 +780,7 @@ class MarkovSampleStep:
         world = gathered.shape[0] // rows
         result = torch.empty(rows, device=base_logits.device, dtype=torch.int64)
         onehot_args = {}
-        if (
-            logits_out is not None
-            and wm_prefix is not None
-            and wm_active is not None
-        ):
+        if logits_out is not None and wm_prefix is not None and wm_active is not None:
             onehot_args = dict(
                 L=logits_out,
                 LS=logits_out.stride(0),
@@ -945,11 +939,7 @@ class MarkovSampleStep:
         maximum = finite.amax(dim=-1, keepdim=True)
         wins = torch.where(has_nan, nan, valid & (finite == maximum))
         result = torch.where(wins, indices, _NO_INDEX.value).amin(dim=-1)
-        if (
-            logits_out is not None
-            and wm_prefix is not None
-            and wm_active is not None
-        ):
+        if logits_out is not None and wm_prefix is not None and wm_active is not None:
             active_rows = wm_active.bool()
             neg_inf = torch.full_like(logits_out, -torch.inf)
             logits_out.copy_(torch.where(active_rows[:, None], neg_inf, logits_out))
