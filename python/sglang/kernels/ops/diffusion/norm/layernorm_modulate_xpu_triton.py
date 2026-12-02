@@ -372,6 +372,7 @@ def _launch(x, update, gate, scale, shift, out, residual_out, eps, *, gated):
         WG=work_group,
         SIMD=_SIMD,
         GATED=gated,
+        HAS_SHIFT=has_shift,
         # layout only, the result does not depend on it; fastest on Arc Pro B70
         num_warps=4,
     )
