@@ -6195,6 +6195,7 @@ class TestRustServerUnsupportedArgs(CustomTestCase):
         "ssl_ca_certs": ["--ssl-ca-certs", "ca.pem"],
         "ssl_keyfile_password": ["--ssl-keyfile-password", "pw"],
         "enable_ssl_refresh": ["--enable-ssl-refresh"],
+        "allowed_local_media_paths": ["--allowed-local-media-paths", "/media"],
         "enable_trace": ["--enable-trace"],
         "completion_template": ["--completion-template", "deepseek_coder"],
         "hf_chat_template_name": ["--hf-chat-template-name", "tool_use"],
@@ -6292,6 +6293,13 @@ class TestRustServerUnsupportedArgs(CustomTestCase):
             ),
             ["--return-output-ids"],
         )
+
+    def test_empty_local_media_allowlist_is_refused_in_rust_server_mode(self):
+        with self.assertRaisesRegex(
+            ValueError, "does not support --allowed-local-media-paths:"
+        ):
+            self._resolve(["--allowed-local-media-paths"])
+        self._resolve(["--allowed-local-media-paths"], rust_server=False)
 
     def test_supported_and_default_valued_args_pass(self):
         self._resolve(
