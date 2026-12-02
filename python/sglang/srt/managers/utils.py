@@ -34,7 +34,10 @@ from sglang.srt.utils.device import is_cuda, is_pin_memory_available
 from sglang.srt.utils.weight_versions import compute_weight_version_spans
 
 if TYPE_CHECKING:
-    from sglang.srt.managers.async_d2h_copy_worker import HostCopyDone
+    from sglang.srt.managers.async_d2h_copy_worker import (
+        AsyncD2HCopyWorker,
+        HostCopyDone,
+    )
     from sglang.srt.managers.auxiliary_output import (
         DeviceAuxiliaryOutput,
         HostAuxiliaryOutput,
@@ -550,7 +553,7 @@ class EmbeddingBatchResult:
         pooled_hidden_states: Raw hidden states before the task head.  Present
             only when the batch contained ``return_pooled_hidden_states=True``
             requests.  Tensor (uniform shapes) or list of tensors (MIS).
-        copy_done: CUDA event recorded after the async CPU copy completes.
+        copy_done: Device event or worker completion for the CPU copy.
         unified_forward_done: The unified pool's record of an overlapped
             forward; processing the result retires it.
     """
@@ -565,8 +568,34 @@ class EmbeddingBatchResult:
     forward_launch: Optional[ForwardLaunch] = None
 
     @torch.profiler.record_function("copy_embedding_to_cpu")
-    def copy_to_cpu(self):
+    def copy_to_cpu(self, copy_worker: Optional[AsyncD2HCopyWorker] = None):
         """Copy embeddings and pooled hidden states to CPU for overlap scheduling."""
+        if (
+            copy_worker is not None
+            and isinstance(self.embeddings, torch.Tensor)
+            and self.embeddings.device.type != "cpu"
+            and self.embeddings.layout == torch.strided
+            and self.pooled_hidden_states is None
+        ):
+            # Snapshot on the producer stream before another graph replay can
+            # overwrite its output buffer while the worker is still copying.
+            embeddings = self.embeddings.clone()
+            host_embeddings = torch.empty(
+                embeddings.shape,
+                dtype=embeddings.dtype,
+                device="cpu",
+                pin_memory=is_pin_memory_available(embeddings.device),
+            )
+
+            # Inference mode is thread-local; the destination may have been
+            # allocated as an inference tensor by the scheduler.
+            @torch.inference_mode()
+            def copy_embeddings():
+                host_embeddings.copy_(embeddings)
+
+            self.copy_done = copy_worker.submit(copy_embeddings)
+            self.embeddings = host_embeddings
+            return
         if isinstance(self.embeddings, torch.Tensor):
             self.copy_done = torch.get_device_module(self.embeddings.device).Event()
             self.embeddings = _async_d2h(self.embeddings)
