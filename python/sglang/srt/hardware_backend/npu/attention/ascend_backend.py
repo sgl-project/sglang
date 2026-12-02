@@ -704,10 +704,18 @@ class AscendAttnBackend(AttentionBackend):
         # present, instead of statically gating on needs_cpu_seq_lens. When the
         # mirror is absent (true mirrorless), fall through to the else branch.
         # QFA uses device lengths even when the hybrid linear backend needs a CPU mirror.
+        # For CANN FlashAttn prefill, seqused_kv bounds accesses to the page table.
+        # Use its full width to avoid reading a device scalar for a Python slice.
+        use_full_cann_block_table = (
+            self.use_cann_flash_attn
+            and forward_batch.forward_mode == ForwardMode.EXTEND
+            and not self.is_hybrid_swa
+        )
         if (
             forward_batch.seq_lens_cpu is not None
             and not dense_mla_dcp_partial
             and not self.use_quant_flash_attn
+            and not use_full_cann_block_table
         ):
             seq_lens_max = forward_batch.seq_lens.max()
             if forward_batch.forward_mode.is_target_verify():

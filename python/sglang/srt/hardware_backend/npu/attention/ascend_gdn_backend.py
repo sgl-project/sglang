@@ -1,3 +1,4 @@
+from itertools import accumulate
 from typing import Optional, Tuple, Union
 
 import torch
@@ -39,20 +40,38 @@ class AscendGDNAttnBackend(AscendMambaAttnBackendBase):
         prefill_backend = backends.prefill
         self.kernel_dispatcher = GDNKernelDispatcher(decode_backend, prefill_backend)
 
-    def _prepare_mamba_track_metadata(self, forward_batch: ForwardBatch):
-        if self.forward_metadata.has_mamba_track_mask:
-            mamba_track_mask_indices = forward_batch.mamba_track_mask.nonzero(
-                as_tuple=True
-            )[0]
-            self.forward_metadata.conv_states_mask_indices = (
-                forward_batch.mamba_track_indices[mamba_track_mask_indices]
-            )
+    def _prepare_mamba_track_metadata(
+        self, forward_batch: ForwardBatch, *, use_host_metadata: bool = False
+    ):
+        metadata = self.forward_metadata
+        if not metadata.has_mamba_track_mask:
+            return
+
+        # Prefill metadata already selects these rows for the convolution inputs.
+        track_rows = metadata.mamba_track_mask_indices if use_host_metadata else None
+        if track_rows is None:
+            mask = forward_batch.mamba_prefill_track_mask_cpu
+            device_mask = forward_batch.mamba_track_mask
+            if (
+                use_host_metadata
+                and mask is not None
+                and len(mask) == device_mask.numel()
+                and forward_batch.tbo_parent_token_range is None
+            ):
+                rows = [position for position, track in enumerate(mask) if track]
+                track_rows = self._track_indices_to_device(rows)
+            else:
+                track_rows = device_mask.nonzero(as_tuple=True)[0]
+        track_slots = forward_batch.mamba_track_indices
+        metadata.conv_states_mask_indices = track_slots.index_select(0, track_rows)
 
     def prepare_gdn_inputs(
         self,
         bs: int,
         forward_mode: ForwardMode,
         spec_info: Optional[Union[EagleDraftInput, EagleVerifyInput]],
+        *,
+        forward_batch: Optional[ForwardBatch] = None,
     ):
         cache_indices = self.forward_metadata.mamba_cache_indices
         self.num_accept_tokens = torch.ones(
@@ -84,17 +103,32 @@ class AscendGDNAttnBackend(AscendMambaAttnBackendBase):
         self.fla_chunk_indices = None
         self.fla_empty_seq_indices = None
         if forward_mode.is_prefill() and not forward_mode.is_target_verify():
-            self.fla_cu_seqlens = self.forward_metadata.query_start_loc.to(
-                device="cpu", dtype=torch.int64
-            ).tolist()
-            self.fla_chunk_indices = [
+            query_start_loc = self.forward_metadata.query_start_loc
+            lengths = (
+                forward_batch.extend_seq_lens_cpu
+                if forward_batch is not None
+                else None
+            )
+            if (
+                lengths is not None
+                and len(lengths) == query_start_loc.numel() - 1
+                and getattr(forward_batch, "tbo_parent_token_range", None) is None
+            ):
+                # The eager scheduler already owns the live lengths. FLA 26.10
+                # takes host arrays, so derive them directly from that batch.
+                self.fla_cu_seqlens = (0, *accumulate(lengths))
+            else:
+                self.fla_cu_seqlens = tuple(
+                    query_start_loc.to(device="cpu", dtype=torch.int64).tolist()
+                )
+            self.fla_chunk_indices = tuple(
                 index
                 for seq, (begin, end) in enumerate(
                     zip(self.fla_cu_seqlens, self.fla_cu_seqlens[1:])
                 )
                 for chunk in range((end - begin + 63) // 64)
                 for index in (seq, chunk)
-            ]
+            )
             empty_sequences = [
                 seq
                 for seq, (begin, end) in enumerate(
@@ -131,8 +165,9 @@ class AscendGDNAttnBackend(AscendMambaAttnBackendBase):
             forward_batch.batch_size,
             forward_batch.forward_mode,
             forward_batch.spec_info,
+            forward_batch=forward_batch,
         )
-        self._prepare_mamba_track_metadata(forward_batch)
+        self._prepare_mamba_track_metadata(forward_batch, use_host_metadata=True)
         self.graph_mode = False
 
     def _get_conv_weights_t(self, layer: RadixLinearAttention) -> torch.Tensor:
