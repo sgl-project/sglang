@@ -239,6 +239,7 @@ class TestKimiK3BfaOverlap(CustomTestCase):
             gate=module(8),
             routed_expert_down_proj=module(16),
             _front_w=None,
+            _latent_dwdp=False,
         )
 
         def update():
@@ -246,9 +247,15 @@ class TestKimiK3BfaOverlap(CustomTestCase):
             owner.gate.weight = owner.gate.weight + 1
             owner.routed_expert_down_proj.weight.add_(2)
 
-        with patch(
-            "sglang.srt.models.kimi_k3.envs.SGLANG_K3_FUSED_FRONT.get",
-            return_value=True,
+        with (
+            patch(
+                "sglang.srt.models.kimi_k3.envs.SGLANG_K3_FUSED_FRONT.get",
+                return_value=True,
+            ),
+            patch(
+                "sglang.srt.models.kimi_k3.get_parallel",
+                return_value=SimpleNamespace(dwdp_size=1),
+            ),
         ):
             self._check_reload(
                 lambda: KimiK3MoE._merge_front_weights(owner),

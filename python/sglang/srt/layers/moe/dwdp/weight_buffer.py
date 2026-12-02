@@ -155,6 +155,8 @@ class WeightBuffer:
                 dtype=spec.dtype,
                 device_id=self._device_id,
             )
+            if spec.strides is not None:
+                full_tensor = full_tensor.as_strided(spec.full_shape, spec.strides)
 
             self._tensors[layer_idx][name] = full_tensor
 

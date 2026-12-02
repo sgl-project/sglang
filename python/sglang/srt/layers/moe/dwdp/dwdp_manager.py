@@ -210,7 +210,9 @@ class DwdpManager:
         lang_model = model._modules.get("language_model")
         if lang_model is not None:
             model = lang_model
-        decoder = model._modules.get("model") or model
+        # Use public accessor so model wrappers exposing `model` as a property
+        # (e.g. Dots3's thinker wrapper) resolve their decoder cleanly.
+        decoder = model.model if hasattr(model, "model") else model
         moe_layers = []
         for layer_idx, layer in enumerate(decoder.layers):
             experts = next(

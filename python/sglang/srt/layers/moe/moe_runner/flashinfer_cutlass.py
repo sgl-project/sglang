@@ -18,10 +18,7 @@ from sglang.srt.distributed.device_communicators.pynccl_allocator import (
     use_symmetric_memory,
 )
 from sglang.srt.environ import envs
-from sglang.srt.layers.dp_attention import (
-    deployment_attn_dp_size,
-    is_allocation_symmetric,
-)
+from sglang.srt.layers.dp_attention import is_allocation_symmetric
 from sglang.srt.layers.moe.moe_runner.base import (
     MoeQuantInfo,
     MoeRunnerConfig,
@@ -177,7 +174,12 @@ def _cutlass_moe_tune_max_num_tokens(num_tokens: int) -> int:
         return next_power_of_2(num_tokens)
     prefill_tokens = max_prefill_buffer_tokens() or get_schedule().max_prefill_tokens
     # Under DWDP each rank runs MoE strictly on its own local tokens (no DP all-gather).
-    dp_scale = 1 if get_parallel().dwdp_size > 1 else deployment_attn_dp_size()
+    parallel = get_parallel()
+    dp_scale = (
+        1
+        if parallel.dwdp_size > 1
+        else (parallel.num_dp_ranks if parallel.attn_dp_enabled else 1)
+    )
     return min(
         prefill_tokens * dp_scale,
         _FLASHINFER_DEFAULT_TUNE_MAX_NUM_TOKENS,

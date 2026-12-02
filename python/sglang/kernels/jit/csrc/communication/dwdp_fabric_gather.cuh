@@ -102,6 +102,7 @@ __global__ void dwdp_fabric_gather_tma_kernel(const __grid_constant__ DwdpGather
   for (int s = 0; s < kDwdpTmaStages; ++s) {
     device::ptx::mbar_init(&bars[s], 1);
   }
+  device::ptx::fence_proxy_async_shared();
 
   // Locate initial op for t_begin.
   uint32_t op = 0;

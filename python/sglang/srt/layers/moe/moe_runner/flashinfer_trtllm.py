@@ -1596,6 +1596,7 @@ def reserve_trtllm_mxfp4_moe_workspace(
         return
     if current is not None:
         buffers.pop(_MXFP4_MOE_WORKSPACE)
+        del current
         torch.cuda.empty_cache()
     buffers[_MXFP4_MOE_WORKSPACE] = torch.empty(
         num_bytes, dtype=torch.uint8, device=layer.w13_weight.device

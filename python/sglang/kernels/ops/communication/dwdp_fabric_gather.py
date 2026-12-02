@@ -64,9 +64,15 @@ def dwdp_fabric_gather(
     num_ctas: int = 32,
     device_id: int | None = None,
     stream: torch.cuda.Stream | None = None,
-    mode: DwdpGatherMode = DwdpGatherMode.TMA,
+    mode: DwdpGatherMode | None = None,
 ) -> None:
     """Gather a batch of contiguous peer NVLink VMM slices onto ``stream`` (or current stream)."""
+    if mode is None:
+        mode = (
+            DwdpGatherMode.TMA
+            if can_use_dwdp_fabric_gather(DwdpGatherMode.TMA, dst_ptrs.numel(), True)
+            else DwdpGatherMode.VECTOR
+        )
     if device_id is None:
         device_id = torch.cuda.current_device()
     if stream is None:
