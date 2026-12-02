@@ -154,6 +154,10 @@ class TestPPUCIWorkflow(CustomTestCase):
                 )
 
     def test_device_jobs_require_build_but_not_manual_checks(self):
+        self.assertEqual(
+            self.jobs["check-changes"]["if"],
+            "github.repository == 'sgl-project/sglang'",
+        )
         self.assertNotIn("ppu-ci-selftest", self.jobs)
         self.assertCountEqual(
             self.jobs["ppu-build"]["needs"], ["check-changes", "pr-gate"]
