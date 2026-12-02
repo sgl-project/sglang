@@ -408,16 +408,12 @@ void biased_grouped_topk_kernel_impl(
     alignas(64) float scores2[NUM_EXPERTS];
 
     using elem_t = std::pair<float, int32_t>;
-    std::vector<elem_t> queue(num_groups);
+    alignas(64) elem_t queue[NUM_EXPERTS];
+    alignas(64) elem_t queue2[NUM_EXPERTS];
 
     for (int64_t i = begin; i < end; ++i) {
-      // Compute sigmoid in scalar float to match the torch reference path
-      // used by biased_grouped_topk_impl (gating_output.float().sigmoid()).
-      const scalar_t* token_logits = gating_output + i * NUM_EXPERTS;
-      for (int64_t expert = 0; expert < NUM_EXPERTS; ++expert) {
-        float x = static_cast<float>(token_logits[expert]);
-        scores[expert] = 1.f / (1.f + std::exp(-x));
-      }
+      // do sigmoid to get scores
+      sigmoid<scalar_t, NUM_EXPERTS>(scores, gating_output + i * NUM_EXPERTS);
       apply_bias<param_t, NUM_EXPERTS>(scores2, scores, bias);
 
       for (int64_t g = 0; g < num_groups; ++g) {
@@ -446,36 +442,35 @@ void biased_grouped_topk_kernel_impl(
 
       // find group topk
       std::partial_sort(
-          queue.begin(), queue.begin() + topk_group, queue.end(), [](const elem_t& x, const elem_t& y) -> bool {
+          queue, queue + topk_group, queue + num_groups, [](const elem_t& x, const elem_t& y) -> bool {
             if (x.first != y.first) {
               return x.first > y.first;
             }
             return x.second < y.second;
           });
 
-      alignas(64) float tmp_scores[NUM_EXPERTS];
-      for (int64_t e = 0; e < NUM_EXPERTS; ++e) {
-        tmp_scores[e] = -std::numeric_limits<float>::infinity();
-      }
-
       for (int64_t g = 0; g < topk_group; ++g) {
         int32_t group_idx = queue[g].second;
         for (int64_t e = 0; e < num_experts_per_group; ++e) {
           int32_t expert_idx = group_idx * num_experts_per_group + e;
-          tmp_scores[expert_idx] = scores2[expert_idx];
+          queue2[g * num_experts_per_group + e] = {scores2[expert_idx], expert_idx};
         }
       }
 
-      // Use ATen topk(sorted=False) so tie behavior matches
-      // biased_grouped_topk_impl exactly.
-      auto tmp_scores_tensor =
-          at::from_blob(tmp_scores, {NUM_EXPERTS}, at::TensorOptions().dtype(at::kFloat).device(at::kCPU));
-      auto topk_result = at::topk(tmp_scores_tensor, TOPK, -1, true, false);
-      auto topk_idx_tensor = std::get<1>(topk_result);
-      const int64_t* topk_idx_ptr = topk_idx_tensor.template data_ptr<int64_t>();
+      // find global topk
+      std::partial_sort(
+          queue2,
+          queue2 + TOPK,
+          queue2 + topk_group * num_experts_per_group,
+          [](const elem_t& x, const elem_t& y) -> bool {
+            if (x.first != y.first) {
+              return x.first > y.first;
+            }
+            return x.second < y.second;
+          });
 
       for (int j = 0; j < TOPK; ++j) {
-        int32_t index = static_cast<int32_t>(topk_idx_ptr[j]);
+        int32_t index = queue2[j].second;
         topk_ids[i * TOPK + j] = index;
         topk_weights[i * TOPK + j] = scores[index];
       }
