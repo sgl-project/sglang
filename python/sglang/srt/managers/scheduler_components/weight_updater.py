@@ -544,14 +544,10 @@ class SchedulerWeightUpdaterManager:
         if error is not None:
             return ReleaseMemoryOccupationReqOutput(success=False, message=error)
 
-        # Idempotent: skip tags that are already released.
-        tags = [tag for tag in tags if tag not in self.offload_tags]
-        comm_in_tags = backend_tag is not None and backend_tag in tags
-
         idle = self.is_fully_idle(
             ignore_waiting=scheduler is not None and scheduler.pause_state.paused
         )
-        if comm_in_tags:
+        if backend is not None and backend_tag in tags:
             # Only the comm backend runs world-group collectives, so only this
             # case joins a cross-rank vote. Every rank must enter it, idle or
             # not, or a refusing rank would leave its peers in the vote.
@@ -576,6 +572,10 @@ class SchedulerWeightUpdaterManager:
                 "running or queued. Finish them, or pause generation in retract "
                 "mode, then retry.",
             )
+
+        # Idempotent: skip tags that are already released.
+        tags = [tag for tag in tags if tag not in self.offload_tags]
+        comm_in_tags = backend_tag is not None and backend_tag in tags
 
         # Claim each tag as its step completes, so a partial failure is recorded.
         applied = set()
@@ -670,15 +670,23 @@ class SchedulerWeightUpdaterManager:
                 if reason is not None:
                     raise ValueError(reason)
 
+            # Only tags that are still released are resumed; a repeated or
+            # partially retried request drops the tags it already restored.
+            requested = tags
+            tags = [tag for tag in requested if tag in self.offload_tags]
+
             # Recapturing graphs reads weights and the KV cache, so the comm
             # rebuild waits for a request that brings them back.
             pending = (
-                sorted((self.offload_tags & set(backend.resume_requires)) - set(tags))
+                sorted(
+                    (self.offload_tags & set(backend.resume_requires))
+                    - set(requested)
+                )
                 if (comm_released and backend is not None)
                 else []
             )
 
-            if comm_released and backend_tag not in tags:
+            if comm_released and backend_tag not in requested:
                 if pending:
                     # A legacy client waking in stages: rebuild the comms on the
                     # request that completes the dependency set, not here.
@@ -688,7 +696,7 @@ class SchedulerWeightUpdaterManager:
                         backend_tag,
                         pending,
                     )
-                else:
+                elif tags:
                     logger.info(
                         "'%s' was released; adding it to the resume tag set so "
                         "the device communication domains are rebuilt.",
@@ -702,13 +710,6 @@ class SchedulerWeightUpdaterManager:
                     "the same request."
                 )
             comm_in_tags = backend_tag is not None and backend_tag in tags
-
-            not_released = sorted(set(tags) - self.offload_tags)
-            if not_released:
-                raise ValueError(
-                    "Cannot resume memory occupation tag(s) that are not "
-                    f"currently released: {not_released}"
-                )
         except ValueError as e:
             # Request-local: no rank enters the backend, so do not join a world
             # collective (that would hang under pp). Log-only, no error channel.
