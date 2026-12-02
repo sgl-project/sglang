@@ -1424,8 +1424,8 @@ class SchedulerDisaggregationPrefillMixin:
                     get_disagg().disaggregation_decode_allocation_policy
                     == "prefill_complete"
                 ):
-                    if req.pending_bootstrap and self._can_hold_parked_kv_send():
-                        self.issue_last_kv_send(req)
+                    if req.pending_bootstrap and self._can_send_kv_on_transfer_info():
+                        self.send_kv_on_transfer_info(req)
                     req.disagg_kv_sender.mark_prefill_complete()
                 if not req.pending_bootstrap:
                     self.send_kv(req)
@@ -1563,12 +1563,12 @@ class SchedulerDisaggregationPrefillMixin:
         for req, poll in zip(transfer_queue, polls):
             if (
                 req.pending_bootstrap
-                and req.last_kv_send_issued
+                and req.kv_sent_on_transfer_info
                 and poll != KVPoll.Bootstrapping
             ):
-                # Its send is out: the request is handled below as one in
-                # transfer, a failure included.
-                self.finish_issued_bootstrap(req)
+                # The event queued its send: the request is handled below as
+                # one in transfer, a failure included.
+                self.finish_bootstrap_after_send(req)
             if req.pending_bootstrap:
                 # Parked: prefill finished before bootstrap completed.
                 if self.handle_pending_bootstrap(req, poll):
@@ -1763,7 +1763,7 @@ class SchedulerDisaggregationPrefillMixin:
                 f"Unexpected poll state {poll} for req {req.rid} in handle_pending_bootstrap"
             )
 
-    def _can_hold_parked_kv_send(self: Scheduler) -> bool:
+    def _can_send_kv_on_transfer_info(self: Scheduler) -> bool:
         """PP resolves parked requests on a cross-stage poll, unified memory may
         move the rows a held send pins, and a DCP relayout bounds each send by
         the pack buffer, which only decode's transfer info tells."""
@@ -1774,18 +1774,18 @@ class SchedulerDisaggregationPrefillMixin:
             and kv_manager._dcp_pack_max_tokens is None
         )
 
-    def issue_last_kv_send(self: Scheduler, req: Req) -> None:
-        """Send a parked request's KV at its prefill result; the KV manager holds
-        it until decode's transfer info arrives. Under prefill_complete decode
-        holds no prefix, and no prefill cache is write-through, so finalize's
-        second checkpoint is not needed."""
+    def send_kv_on_transfer_info(self: Scheduler, req: Req) -> None:
+        """Build a parked request's last send now, on the scheduler thread; the
+        KV manager holds it and queues it when decode's transfer info arrives.
+        Under prefill_complete decode holds no prefix, and no prefill cache is
+        write-through, so finalize's second checkpoint is not needed."""
         self.disagg_prefill_bootstrap_queue.init_sender(req, decode_prefix_len=0)
         self.send_kv(req)
-        req.last_kv_send_issued = True
+        req.kv_sent_on_transfer_info = True
 
-    def finish_issued_bootstrap(self: Scheduler, req: Req) -> None:
-        """The room left Bootstrapping with the issued send queued, or failed;
-        only the bookkeeping is left."""
+    def finish_bootstrap_after_send(self: Scheduler, req: Req) -> None:
+        """The room left Bootstrapping with the held send queued, or failed; only
+        the bookkeeping is left."""
         req.time_stats.set_bootstrap_done_time()
         req.pending_bootstrap = False
 

@@ -229,7 +229,7 @@ class TestPrefillCompleteResult(CustomTestCase):
         scheduler.process_batch_result_disagg_prefill(batch, result)
         self.assertEqual(observed, [([11], [1.0, 2.0], [5, 6], True)])
         self.assertTrue(req.pending_bootstrap)
-        # The parked request's last send is issued here, not at a later poll.
+        # The parked request's last send is built here, not at a later poll.
         scheduler.send_kv.assert_called_once_with(req)
 
     @patch(

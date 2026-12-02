@@ -495,7 +495,7 @@ class TestAllocationIntegration(CustomTestCase):
         class _Req:
             owner_list = None
             release_mm_inputs_on_abort = Req.release_mm_inputs_on_abort
-            last_kv_send_issued = False
+            kv_sent_on_transfer_info = False
 
         req = _Req()
         req.rid = "retry-mm"
@@ -680,8 +680,8 @@ class TestAllocationIntegration(CustomTestCase):
         ]
         return puts
 
-    def issuing_scheduler(self, sender):
-        """A parked request and the scheduler that issues its last send."""
+    def scheduler_with_parked_req(self, sender):
+        """A parked request and the scheduler that builds its last send."""
         req = FakeReq(
             rid="parked",
             disagg_kv_sender=sender,
@@ -708,12 +708,12 @@ class TestAllocationIntegration(CustomTestCase):
         )
         return scheduler, req
 
-    def test_issued_last_send_starts_on_the_bootstrap_thread(self):
+    def test_send_on_transfer_info_is_queued_on_the_bootstrap_thread(self):
         sender, receiver = self.sender(), self.receiver()
         self.flush()
         puts = self.transfer_queue_puts(self.prefill)
-        scheduler, req = self.issuing_scheduler(sender)
-        scheduler.issue_last_kv_send(req)
+        scheduler, req = self.scheduler_with_parked_req(sender)
+        scheduler.send_kv_on_transfer_info(req)
         sender.mark_prefill_complete()
         self.flush()
         self.assertEqual(receiver.poll(), KVPoll.WaitingForInput)
