@@ -52,7 +52,7 @@ def check_prepared_sage_route(
     if q.dtype not in (torch.bfloat16, torch.float16) or q.shape[-1] != 128:
         return result("unsupported dtype/head dimension")
     world = get_ulysses_parallel_world_size()
-    if world not in (4, 8) or q.shape[1] % world:
+    if world not in (2, 4, 8) or q.shape[1] % world:
         return result("unsupported Ulysses geometry")
     total = q.shape[0] * world
     cu = cu_seqlens_host
