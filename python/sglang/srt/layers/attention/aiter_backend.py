@@ -189,8 +189,39 @@ _use_mla_ps_kernel = get_bool_env_var("SGLANG_AITER_MLA_PERSIST", "True")
 
 # Measured on gfx950 (bf16 KV, 16 heads): 2, 4 and 8 splits keep every row bitwise
 # equal at any batch size. 8, the largest, keeps long-KV decode parallel at small
-# batches.
+# batches. An empirical property of aiter's split-KV kernel (aiter 285579b62 and
+# 581579ab51); test_aiter_mla_decode_deterministic.py rechecks it on gfx950.
 _DETERMINISTIC_MLA_KV_SPLITS = 8
+
+
+def _check_deterministic_mla_decode(
+    *,
+    num_head: int,
+    kernel_num_head_padded: int,
+    input_dtype: torch.dtype,
+    kv_cache_dtype: torch.dtype,
+) -> None:
+    """Startup check for MLA decode with the fixed split count in deterministic mode."""
+    if kernel_num_head_padded != 16:
+        # Measured on gfx950: with fixed splits the split-KV kernel is batch-invariant
+        # at 16 heads; at 32 and 128 heads rows still change with the batch.
+        raise ValueError(
+            "Deterministic inference runs aiter MLA decode only with 16 attention "
+            f"heads per GPU (after padding), but this model has {num_head}. Use "
+            "--decode-attention-backend triton or a TP size that gives 16 or fewer "
+            "heads per GPU."
+        )
+    if kv_cache_dtype != torch.bfloat16 or input_dtype != torch.bfloat16:
+        # The resolved dtypes: --kv-cache-dtype auto takes an FP8-KV checkpoint's or
+        # follows --dtype; fp8 MLA decode may dispatch to Gluon or the persistent
+        # kernel, and only bf16 activations with a bf16 cache were verified.
+        raise ValueError(
+            "Deterministic inference runs aiter MLA decode only with bf16 activations "
+            f"and a bf16 KV cache, but they resolved to {input_dtype} and "
+            f"{kv_cache_dtype}. Use --dtype bfloat16 with --kv-cache-dtype bf16 (or "
+            "auto on a checkpoint without an FP8 KV cache), or "
+            "--decode-attention-backend triton."
+        )
 
 
 # Use fp8 prefill only on gfx95
@@ -1261,30 +1292,12 @@ class AiterAttnBackend(AttentionBackend):
             # for the split-KV kernel above a batch size), so deterministic mode runs
             # the split-KV kernel with a fixed split count.
             if self.deterministic_mla_kv_splits is not None:
-                # Measured on gfx950: with fixed splits the split-KV kernel is
-                # batch-invariant at 16 heads; at 32 and 128 heads rows still change
-                # with the batch.
-                if may_run_mla_decode and self.mla_kernel_num_head_padded != 16:
-                    raise ValueError(
-                        "Deterministic inference runs aiter MLA decode only with 16 "
-                        "attention heads per GPU (after padding), but this model has "
-                        f"{self.num_head}. Use --decode-attention-backend triton "
-                        "or a TP size that gives 16 or fewer heads per GPU."
-                    )
-                # The resolved dtypes: --kv-cache-dtype auto takes an FP8-KV
-                # checkpoint's or follows --dtype; fp8 MLA decode may dispatch to Gluon
-                # or the persistent kernel, and only bf16 activations with a bf16
-                # cache were verified.
-                if may_run_mla_decode and (
-                    self.kv_cache_dtype != torch.bfloat16
-                    or self.input_dtype != torch.bfloat16
-                ):
-                    raise ValueError(
-                        "Deterministic inference runs aiter MLA decode only with bf16 "
-                        "activations and a bf16 KV cache, but they resolved to "
-                        f"{self.input_dtype} and {self.kv_cache_dtype}. Use --dtype "
-                        "bfloat16 with --kv-cache-dtype bf16 (or auto on a checkpoint "
-                        "without an FP8 KV cache), or --decode-attention-backend triton."
+                if may_run_mla_decode:
+                    _check_deterministic_mla_decode(
+                        num_head=self.num_head,
+                        kernel_num_head_padded=self.mla_kernel_num_head_padded,
+                        input_dtype=self.input_dtype,
+                        kv_cache_dtype=self.kv_cache_dtype,
                     )
                 _use_mla_ps_kernel = False
                 fast_mode = False

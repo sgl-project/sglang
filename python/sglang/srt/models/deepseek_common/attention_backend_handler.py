@@ -185,9 +185,6 @@ def handle_attention_aiter(attn, forward_batch):
     # kernels; route through the MHA path (radix_attention swaps attn_mqa for
     # its attn_mha companion) so capture/replay use valid head/dim metadata.
     if is_in_tc_piecewise_cuda_graph() or is_in_breakable_cuda_graph():
-        # Decode reads the compressed MLA cache, also inside a breakable decode graph.
-        if forward_batch.forward_mode.is_decode_or_idle():
-            return AttnForwardMethod.MLA
         return AttnForwardMethod.MHA
     if forward_batch.forward_mode.is_extend_without_speculative():
         if not _support_mha_one_shot(attn, forward_batch, "aiter"):
