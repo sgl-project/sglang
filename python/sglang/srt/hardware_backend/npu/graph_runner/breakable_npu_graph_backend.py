@@ -26,7 +26,8 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING
 
-from sglang.srt.layers.moe import get_moe_a2a_backend, get_moe_ascend_ops_config
+from sglang.srt.hardware_backend.npu.moe.config import get_moe_ascend_ops_config
+from sglang.srt.layers.moe import get_moe_a2a_backend
 from sglang.srt.model_executor.runner_backend.breakable_cuda_graph_backend import (
     BreakableCudaGraphBackend,
 )
@@ -62,12 +63,15 @@ class BreakableNPUGraphBackend(BreakableCudaGraphBackend):
         # AllToAllV sizes its buffers from live per-expert counts read on the
         # host, which a captured segment cannot do.  Reject at construction so
         # the failure lands at startup, before any capture.
-        if (
-            get_moe_a2a_backend().is_ascend_ops()
-            and get_moe_ascend_ops_config().prefill != "allgather"
-        ):
-            raise ValueError(
-                "breakable NPU prefill graph requires ascend_ops prefill=allgather; "
-                "alltoallv reads live expert counts from the host, which capture "
-                "cannot do"
+        if get_moe_a2a_backend().is_ascend_ops():
+            config = get_moe_ascend_ops_config(
+                is_draft=getattr(
+                    cuda_graph_runner.model_runner, "is_draft_worker", False
+                )
             )
+            if config.prefill != "allgather":
+                raise ValueError(
+                    "breakable NPU prefill graph requires ascend_ops prefill=allgather; "
+                    "alltoallv reads live expert counts from the host, which capture "
+                    "cannot do"
+                )

@@ -31,13 +31,14 @@ from sglang.srt.layers.layer_boundary.output import DeferredFinalize
 from sglang.srt.layers.layer_boundary.row_transport import ComputeTransport
 from sglang.srt.layers.moe import (
     get_moe_a2a_backend,
-    get_moe_ascend_ops_config,
     should_use_dp_reduce_scatterv,
 )
+from sglang.srt.layers.moe.token_dispatcher.ascend_ops import AscendOpsDispatcher
 from sglang.srt.runtime_context import get_forward, get_parallel
-from sglang.srt.utils import get_bool_env_var, is_hip
+from sglang.srt.utils import get_bool_env_var, is_hip, is_npu
 
 _is_hip = is_hip()
+_is_npu = is_npu()
 SHARED_EXPERT_LOCAL = get_bool_env_var("SGLANG_DP_SHARED_EXPERT_LOCAL")
 
 
@@ -209,6 +210,7 @@ class MoeRowTransport(ComputeTransport):
             if _use_cp and get_moe_a2a_backend().is_none()
             else nullcontext()
         )
+        self._dispatcher = moe.experts.dispatcher if _is_npu else None
         self.input = hidden_states
         self.input_ids, self.input_ids_global = input_ids, input_ids_global
         self.batch = forward_batch
@@ -295,10 +297,11 @@ class MoeRowTransport(ComputeTransport):
     @contextmanager
     def scope(self):
         row_layout = nullcontext()
+        dispatcher = self._dispatcher
         if (
-            get_is_extend_in_batch()
-            and get_moe_a2a_backend().is_ascend_ops()
-            and get_moe_ascend_ops_config().prefill == "allgather"
+            isinstance(dispatcher, AscendOpsDispatcher)
+            and dispatcher.moe_ascend_ops_config.prefill == "allgather"
+            and get_is_extend_in_batch()
         ):
             row_layout = get_forward().scoped(
                 ascend_allgather_row_sizes=self._ascend_allgather_row_sizes()
