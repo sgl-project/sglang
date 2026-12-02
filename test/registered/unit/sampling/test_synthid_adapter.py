@@ -11,7 +11,8 @@ from sglang.srt.arg_groups.validation_hook import check_watermark_server_args
 from sglang.srt.environ import envs
 from sglang.srt.sampling.sampling_batch_info import SamplingBatchInfo, SamplingFacts
 from sglang.srt.sampling.sampling_params import TOP_K_ALL, SamplingParams
-from sglang.srt.sampling.verify_accept import ChainAccept
+from sglang.srt.sampling.verify_accept import BlockAccept
+from sglang.srt.sampling.verify_rows import VerifyRows
 from sglang.srt.sampling.watermarking.config import load_watermark_config
 from sglang.srt.sampling.watermarking.redaction import redact_watermark_secrets
 from sglang.srt.sampling.watermarking.synthid import adapter
@@ -293,15 +294,12 @@ class TestSynthIDEngine(CustomTestCase):
         logits = torch.randn(9, 16)
         original = logits.clone()
 
-        verify = engine.bind_verify(rows, full_mask=True)
+        verify = engine.bind_verify(rows)
         verified = verify.apply(
             logits,
             sampling_info=info,
             req_pool_indices=req_pool_indices,
-            draft_tokens=draft_tokens.view(-1),
-            positions=torch.zeros(9, dtype=torch.int64),
-            draft_token_num=3,
-            custom_mask=torch.ones(27, dtype=torch.bool),
+            verify_rows=VerifyRows.block(draft_tokens),
             keep_logits=True,
         )
 
@@ -321,11 +319,11 @@ class TestSynthIDEngine(CustomTestCase):
         accept_tokens = torch.tensor([[1, 0, 0], [4, 5, 0], [10, 11, 12]])
         accept_lens = torch.tensor([1, 2, 3], dtype=torch.int32)
         verify.commit(
-            ChainAccept(
-                correct_len=accept_lens - 1,
-                bonus=torch.tensor([1, 5, 12]),
-                commit_lens=accept_lens,
-                out_tokens=accept_tokens,
+            BlockAccept(
+                num_correct_drafts=accept_lens - 1,
+                bonus_tokens=torch.tensor([1, 5, 12]),
+                accept_lens=accept_lens,
+                tokens=accept_tokens,
                 new_seq_lens=accept_lens,
             )
         )
@@ -340,7 +338,7 @@ class TestSynthIDEngine(CustomTestCase):
         engine = adapter.SynthIDEngine(watermark, allow_fused_sample=False)
         logits = torch.randn(3, 16)
         logits[1, 0] = float("nan")
-        verify = engine.bind_verify(_rows([True]), full_mask=True)
+        verify = engine.bind_verify(_rows([True]))
         # The NaN probe would raise first when a run enables it (rerun CI does).
         with (
             envs.SGLANG_SANITIZE_NAN_LOGITS.override(True),
@@ -351,10 +349,7 @@ class TestSynthIDEngine(CustomTestCase):
                 logits,
                 sampling_info=_info(1),
                 req_pool_indices=torch.tensor([5]),
-                draft_tokens=torch.tensor([1, 2, 3]),
-                positions=torch.zeros(3, dtype=torch.int64),
-                draft_token_num=3,
-                custom_mask=torch.ones(9, dtype=torch.bool),
+                verify_rows=VerifyRows.block(torch.tensor([[1, 2, 3]])),
                 keep_logits=True,
             )
 
