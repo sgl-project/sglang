@@ -33,6 +33,7 @@ from sglang.srt.runtime_context import (
     get_model,
     get_parallel,
     get_platform,
+    get_resources,
     get_schedule,
     get_spec,
     max_prefill_buffer_tokens,
@@ -263,7 +264,9 @@ _MANAGED_AUTOTUNE_CACHE_SM_MAJORS = (9, 10)
 
 
 def uses_flashinfer_managed_autotune_cache() -> bool:
-    """One answer per process: the store attaches process-wide, for target and draft."""
+    """Whether the parallel layout in scope keeps its tactics in the managed store.
+    Runners ask through ``_process_managed_cache_root``, where the target's answer
+    holds for its draft too."""
     # Disabled reuse writes a fresh per-run JSON file instead.
     if not envs.SGLANG_FLASHINFER_AUTOTUNE_CACHE.get():
         return False
@@ -281,13 +284,12 @@ def uses_flashinfer_managed_autotune_cache() -> bool:
 
 
 def _managed_cache_covers_multi_rank() -> bool:
-    """Fixed TP / EP on one node, with or without DP replicas. Pipeline stages, more
-    than one node, DP attention and elastic EP keep the per-rank JSON cache."""
+    """Fixed TP / EP on one node, with or without DP replicas or DP attention. Pipeline
+    stages, more than one node and elastic EP keep the per-rank JSON cache."""
     parallel = get_parallel()
     return (
         parallel.nnodes == 1
         and parallel.pp_size == 1
-        and not parallel.attn_dp_enabled
         and not parallel.max_ep_size
         and not parallel.ep_join_rank_offset
         and get_exec().moe.elastic_ep_backend is None
@@ -295,7 +297,9 @@ def _managed_cache_covers_multi_rank() -> bool:
 
 
 def flashinfer_managed_autotune_cache_root() -> Path:
-    """Process-wide config only, so the target and draft resolve one store."""
+    """This rank's store in the parallel layout in scope. Runners attach and tune
+    through ``_process_managed_cache_root``, which a draft's narrower scope can't
+    change."""
     skip_ops = get_flashinfer_autotune_skip_ops()
     model_key = "|".join(
         [
@@ -330,10 +334,34 @@ def flashinfer_managed_autotune_cache_root() -> Path:
     return root
 
 
+def _process_managed_cache_root(model_runner: ModelRunner) -> Optional[Path]:
+    """The one store this process tunes into and serves from; None keeps the
+    per-rank JSON cache.
+
+    The target decides for the process and its draft follows. A draft runs in a
+    narrower layout (``patch_tensor_parallel_group`` under DP attention or
+    attention CP, ``draft_pp_context`` under pipeline stages), whose widths and
+    ranks name another store, or admit the store where the target keeps the JSON
+    cache. Attaching a second store replaces the first for every later lookup in
+    the process.
+    """
+    resources = get_resources()
+    if not model_runner.is_draft_worker or resources.flashinfer_autotune_root is None:
+        resources.flashinfer_autotune_root = (
+            flashinfer_managed_autotune_cache_root()
+            if uses_flashinfer_managed_autotune_cache()
+            else False
+        )
+    return resources.flashinfer_autotune_root or None
+
+
 def attach_flashinfer_managed_autotune_cache(model_runner: ModelRunner) -> None:
     """Attach before anything tunes; serving reads only the attached store."""
     mr = model_runner
-    if not uses_flashinfer_managed_autotune_cache():
+    # First, so a target decides for the process even when it attaches nothing:
+    # its draft then follows it, and never a target of an earlier engine.
+    root = _process_managed_cache_root(mr)
+    if root is None:
         return
     # Else the store would serve tuned tactics to a process that declines them.
     if not (
@@ -343,7 +371,6 @@ def attach_flashinfer_managed_autotune_cache(model_runner: ModelRunner) -> None:
         return
     from flashinfer import autotune_v2
 
-    root = flashinfer_managed_autotune_cache_root()
     # Replay mode tunes nothing; the process scope leaves the store attached,
     # and attaching the root a process already has is a no-op.
     with autotune_v2(mode="replay", cache_root=root):
@@ -390,7 +417,7 @@ def capture_with_flashinfer_replay(
 
     # The process's own store, selected for these contexts only.
     store = dict(
-        cache_root=flashinfer_managed_autotune_cache_root(),
+        cache_root=_process_managed_cache_root(runner.model_runner),
         cache_scope="context",
         skip_ops=get_flashinfer_autotune_skip_ops(),
     )
@@ -469,8 +496,9 @@ def flashinfer_autotune_context(model_runner: ModelRunner, *, run_lm_head: bool)
     from sglang.srt.layers.logits_processor import autotune_dummy_run_mode
 
     mr = model_runner
-    if uses_flashinfer_managed_autotune_cache():
-        tuning = _managed_cache_autotune()
+    root = _process_managed_cache_root(mr)
+    if root is not None:
+        tuning = _managed_cache_autotune(root)
     else:
         tuning = _json_cache_autotune(mr)
 
@@ -485,7 +513,7 @@ def flashinfer_autotune_context(model_runner: ModelRunner, *, run_lm_head: bool)
 
 
 @contextlib.contextmanager
-def _managed_cache_autotune():
+def _managed_cache_autotune(root: Path):
     """Tune into this rank's managed store, agreeing on winners across TP.
 
     Over the sync group FlashInfer reduces the timings and checks every cache
@@ -496,7 +524,6 @@ def _managed_cache_autotune():
     """
     from flashinfer import autotune_v2
 
-    root = flashinfer_managed_autotune_cache_root()
     sync_group = _autotune_tactic_sync_group(get_parallel().tp_group)
     logger.info("Running FlashInfer autotune with managed cache: %s", root)
     with (
