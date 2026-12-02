@@ -466,12 +466,15 @@ class TestNpuDcpBufferAndLseHelpers(unittest.TestCase):
         pool.v_buffer = [torch.empty(4, 8, 1, 1)]
         pool.dcp_size = 4
         pool.is_draft_worker = False
-        pool.dsa_kv_cache_store_fp8 = False
+        pool.dsa_kv_cache_store_c8 = False
         pool.index_head_dim = 2
         pool.page_size = 8
         pool.index_page_size = 8
         pool.index_k_buffer = [torch.empty(4, 8, 1, 2)]
         pool.index_k_scale_buffer = [torch.empty(4, 8, 1)]
+        pool.start_layer = 0
+        pool.layer_num = 1
+        pool.indexer_layer_ids = (0,)
 
         ptrs, lens, item_lens = pool.get_contiguous_buf_infos()
         buffers = (
@@ -511,8 +514,9 @@ class TestNpuDcpBufferAndLseHelpers(unittest.TestCase):
             updates.append((len(lses), len(outputs)))
             return outputs[0], lses[0]
 
-        fake_torch_npu = types.SimpleNamespace(npu_attention_update=fake_update)
-        with patch.dict(sys.modules, {"torch_npu": fake_torch_npu}):
+        with patch(
+            "sglang.srt.layers.dcp.comm.attention_update", fake_update, create=True
+        ):
             got = cp_lse_ag_out_rs_mla_npu(out, lse, group)
         self.assertEqual(updates, [(2, 2)])
         self.assertEqual(group.calls[0][0], group.calls[0][1])
