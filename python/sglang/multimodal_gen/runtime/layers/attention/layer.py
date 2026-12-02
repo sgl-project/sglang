@@ -27,6 +27,12 @@ from sglang.multimodal_gen.runtime.distributed.communication_op import (
     sequence_model_parallel_all_gather,
     sequence_model_parallel_all_to_all_4D,
 )
+from sglang.multimodal_gen.runtime.distributed.device_communicators.ipc_kv_gather import (
+    ENABLED as _IPC_KV_GATHER_ENABLED,
+)
+from sglang.multimodal_gen.runtime.distributed.device_communicators.ipc_kv_gather import (
+    ipc_kv_gather as _ipc_kv_gather,
+)
 from sglang.multimodal_gen.runtime.distributed.parallel_state import (
     get_ring_parallel_rank,
     get_ring_parallel_world_size,
@@ -1763,6 +1769,30 @@ class USPAttention(nn.Module):
             self._pipeline_declined.add(key)
         return out
 
+    def forward_into(
+        self,
+        q: torch.Tensor,
+        k: torch.Tensor,
+        v: torch.Tensor,
+        out: torch.Tensor,
+    ) -> bool:
+        """Unmasked local attention written straight into ``out`` (any token stride).
+
+        Returns False, having written nothing, when the call is not the plain
+        single-rank dense case -- the caller then runs ``forward`` and copies.
+        Takes no mask or replicated-token arguments: every path that needs them
+        rewrites the sequence, so there is nothing to write through.
+        """
+        if (
+            not (self.skip_sequence_parallel or get_sequence_parallel_world_size() == 1)
+            or self.capture_dense_attention
+            or get_request_skip_softmax_params() is not None
+        ):
+            return False
+        return self.attn_impl.forward_into(
+            q, k, v, out, get_forward_context().attn_metadata
+        )
+
     def forward_qk_filled(
         self, q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, fill_all
     ) -> torch.Tensor | None:
@@ -1881,16 +1911,23 @@ class USPAttention(nn.Module):
             )
 
         kv_prefix = num_replicated_prefix or num_replicated_kv_prefix
-        k = self._gather_sharded_sequence(
-            k,
-            num_replicated_prefix=kv_prefix,
-            num_replicated_suffix=num_replicated_suffix,
-        )
-        v = self._gather_sharded_sequence(
-            v,
-            num_replicated_prefix=kv_prefix,
-            num_replicated_suffix=num_replicated_suffix,
-        )
+        gathered = None
+        if _IPC_KV_GATHER_ENABLED and not kv_prefix and not num_replicated_suffix:
+            # Opt-in: one IPC exchange for K and V instead of two NCCL gathers.
+            gathered = _ipc_kv_gather(k, v, get_sp_world_size())
+        if gathered is not None:
+            k, v = gathered
+        else:
+            k = self._gather_sharded_sequence(
+                k,
+                num_replicated_prefix=kv_prefix,
+                num_replicated_suffix=num_replicated_suffix,
+            )
+            v = self._gather_sharded_sequence(
+                v,
+                num_replicated_prefix=kv_prefix,
+                num_replicated_suffix=num_replicated_suffix,
+            )
 
         if attn_mask is None and attn_mask_meta is None:
             return self.attn_impl.forward(q, k, v, ctx_attn_metadata)

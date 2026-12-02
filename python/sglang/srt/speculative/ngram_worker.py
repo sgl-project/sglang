@@ -21,6 +21,8 @@ from sglang.srt.runtime_context import (
     get_schedule,
     get_spec,
 )
+from sglang.srt.sampling.host_verify_tree import HostVerifyTree
+from sglang.srt.sampling.verify_rows import VerifyRows
 from sglang.srt.server_args import ServerArgs
 from sglang.srt.speculative.base_spec_worker import BaseSpecWorker, EagleDraftWorkerBase
 from sglang.srt.speculative.cpp_ngram.ngram_corpus import NgramCorpus
@@ -28,7 +30,6 @@ from sglang.srt.speculative.eagle_worker_common import (
     accept_draft_tree,
     bind_eagle_runtime_hooks,
 )
-from sglang.srt.speculative.host_verify_tree import HostVerifyTree
 from sglang.srt.speculative.ngram_info import NgramVerifyInput
 from sglang.srt.speculative.spec_utils import (
     commit_mamba_states_after_verify,
@@ -447,8 +448,8 @@ class NGRAMWorker(BaseSpecWorker):
 
         if batch.forward_mode.is_target_verify():
             # NGRAM watermark contexts use the full-mask layout.
-            verify = self.model_runner.sampling_pipeline.plan_verify(
-                batch, watermark_full_mask=True
+            verify = self.model_runner.sampling_pipeline.bind_verify(
+                batch, VerifyRows.tree(verify_input, full_mask=True)
             )
             batch_result = self.target_worker.forward_batch_generation(
                 batch, pp_proxy_tensors=pp_proxy_tensors, is_verify=True
@@ -459,7 +460,6 @@ class NGRAMWorker(BaseSpecWorker):
                 batch_result.can_run_cuda_graph,
             )
 
-            verify_input: NgramVerifyInput = batch.spec_info
             host_tree = None
             if verify.needs_host_tree:
                 # From the host tree rather than the device output: no readback to
@@ -473,24 +473,22 @@ class NGRAMWorker(BaseSpecWorker):
                     retrieve_next_sibling_cpu,
                     torch.from_numpy(req_drafts).to(torch.int64).view(bs, -1),
                 )
-            accept = verify.run(
+            logits, sampling_info = verify.adjust(
                 logits_output,
-                draft_tokens=verify_input.draft_token.reshape(
-                    bs, verify_input.draft_token_num
-                ),
-                tree=verify_input,
                 host_tree=host_tree,
                 # Host corpus lookup, so NGRAM stays synchronous: nothing pending.
                 barrier=None,
-                accept_core=lambda logits, sampling_info: accept_draft_tree(
-                    verify,
-                    logits,
-                    sampling_info,
-                    verify_input=verify_input,
-                    logits_output=logits_output,
-                    speculative_runtime_hooks=self._speculative_runtime_hooks,
-                ),
             )
+            accept = accept_draft_tree(
+                batch,
+                logits,
+                sampling_info,
+                watermark=verify.watermark is not None,
+                verify_input=verify_input,
+                logits_output=logits_output,
+                speculative_runtime_hooks=self._speculative_runtime_hooks,
+            )
+            accept = verify.commit(accept, logits_output=logits_output)
             predict, accept_lens, accept_index = (
                 accept.tokens,
                 accept.accept_lens,
