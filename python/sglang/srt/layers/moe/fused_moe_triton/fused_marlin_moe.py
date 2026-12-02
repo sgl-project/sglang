@@ -17,6 +17,8 @@ if _is_cuda:
     from sgl_kernel import moe_sum_reduce
 
     from sglang.kernels.ops.activation.activation import (
+        gelu_and_mul,
+        gelu_tanh_and_mul,
         silu_and_mul,
         silu_and_mul_with_activation_rounding,
     )
@@ -167,6 +169,7 @@ def fused_marlin_moe(
     w2_bias: Optional[torch.Tensor] = None,
     workspace: Optional[torch.Tensor] = None,
     num_bits: int = 8,
+    quant_type_id: Optional[int] = None,
     is_k_full: bool = True,
     inplace: bool = False,
     routed_scaling_factor: Optional[float] = None,
@@ -199,6 +202,9 @@ def fused_marlin_moe(
     - topk_ids (torch.Tensor): Indices of topk-k elements.
     - w1_zeros (Optional[torch.Tensor]): Optional zero points to be used for w1.
     - w2_zeros (Optional[torch.Tensor]): Optional zero points to be used for w2.
+    - quant_type_id (Optional[int]): ScalarType id of the expert weights, e.g.
+        ``scalar_types.float8_e4m3fn.id`` for FP8 with float group scales.
+        Inferred from num_bits, the zero points and the scales when None.
     - num_bits (int): The number of bits in expert weights quantization.
     - no_combine (bool): Return the router-weighted per-(token, expert) outputs,
         ``[num_tokens, topk, hidden]``, instead of their top-k sum.
@@ -302,12 +308,20 @@ def fused_marlin_moe(
             max_workspace_size, dtype=torch.int, device=device, requires_grad=False
         )
 
-    scalar_type1 = get_scalar_type(
-        num_bits, w1_zeros is not None, w1_scale, w1_global_scale
-    )
-    scalar_type2 = get_scalar_type(
-        num_bits, w2_zeros is not None, w2_scale, w2_global_scale
-    )
+    if quant_type_id is None:
+        scalar_type1 = get_scalar_type(
+            num_bits, w1_zeros is not None, w1_scale, w1_global_scale
+        )
+        scalar_type2 = get_scalar_type(
+            num_bits, w2_zeros is not None, w2_scale, w2_global_scale
+        )
+    else:
+        from sgl_kernel.scalar_type import ScalarType
+
+        scalar_type1 = scalar_type2 = ScalarType.from_id(quant_type_id)
+        assert scalar_type1.size_bits == num_bits, (
+            f"quant_type_id {scalar_type1} does not have {num_bits} bits"
+        )
 
     intermediate_cache2 = torch.empty(
         (M * topk_ids.shape[1], N),
@@ -385,6 +399,10 @@ def fused_marlin_moe(
             situ_beta=gemm1_alpha if gemm1_alpha is not None else 4.0,
             linear_beta=clamp_limit,
         )
+    elif activation == "gelu" and is_gated:
+        gelu_and_mul(intermediate_cache1.view(-1, gemm1_n), intermediate_cache2)
+    elif activation == "gelu_tanh" and is_gated:
+        gelu_tanh_and_mul(intermediate_cache1.view(-1, gemm1_n), intermediate_cache2)
     elif activation == "silu" and not is_gated:
         intermediate_cache2 = F.silu(intermediate_cache1.view(-1, N))
     elif activation == "relu2" and not is_gated:

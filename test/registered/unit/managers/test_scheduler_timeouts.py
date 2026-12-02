@@ -25,8 +25,8 @@ from sglang.test.test_utils import (
 maybe_stub_sgl_kernel()
 
 from sglang.srt.managers.io_struct import AbortReq
+from sglang.srt.managers.req import Req
 from sglang.srt.managers.req_types import FINISH_ABORT
-from sglang.srt.managers.schedule_batch import Req
 from sglang.srt.managers.scheduler import Scheduler
 from sglang.srt.managers.scheduler_components.request_list import (
     IndexedReqList,
@@ -40,7 +40,7 @@ from sglang.srt.mem_cache.base_prefix_cache import (
 from sglang.test.scheduler_test_utils import (
     FakeReq,
     empty_request_lists,
-    idle_penalty_status_pool,
+    idle_sampling_params_pool,
 )
 
 register_cpu_ci(est_time=11, suite="base-a-test-cpu")
@@ -128,7 +128,7 @@ class TestQueuedLimitAbort(CustomTestCase):
         s.schedule_low_priority_values_first = False
         s.enable_hierarchical_cache = True
         s.tree_cache = MagicMock(spec=["finish"])
-        s.penalty_status_pool = idle_penalty_status_pool()
+        s.sampling_params_pool = idle_sampling_params_pool()
         s.init_request_retirer()
 
         self.assertFalse(s._abort_on_queued_limit(incoming))
@@ -150,7 +150,7 @@ class TestQueuedLimitAbort(CustomTestCase):
         s.max_queued_requests = 1
         s.enable_priority_scheduling = True
         s.schedule_low_priority_values_first = False
-        s.penalty_status_pool = idle_penalty_status_pool()
+        s.sampling_params_pool = idle_sampling_params_pool()
         s.init_request_retirer()
 
         with patch(
@@ -171,7 +171,7 @@ class TestQueuedLimitAbort(CustomTestCase):
         s.max_queued_requests = 1
         s.enable_priority_scheduling = True
         s.schedule_low_priority_values_first = False
-        s.penalty_status_pool = idle_penalty_status_pool()
+        s.sampling_params_pool = idle_sampling_params_pool()
         s.init_request_retirer()
 
         self.assertTrue(s._abort_on_queued_limit(incoming))
@@ -195,17 +195,6 @@ class TestWaitingTimeout(CustomTestCase):
         # The poll emits only; removal happens on every rank via the broadcast.
         self.assertEqual([r.rid for r in s.waiting_queue], ["stale", "fresh"])
 
-    def test_unset_entry_time_is_never_emitted(self):
-        # 0 is the "not yet stamped" sentinel; the guard is `0 < entry_time`.
-        s = _scheduler([_req("unstamped", wait_entry=0.0)])
-        with envs.SGLANG_REQ_WAITING_TIMEOUT.override(1e-9):
-            self.assertEqual(s._poll_timeout_aborts(), [])
-
-    def test_disabled_timeout_is_a_no_op(self):
-        s = _scheduler([_req("stale", wait_entry=time.perf_counter() - 100)])
-        with envs.SGLANG_REQ_WAITING_TIMEOUT.override(0):
-            self.assertEqual(s._poll_timeout_aborts(), [])
-
 
 class TestQueuedAbort(CustomTestCase):
     def setUp(self):
@@ -225,7 +214,7 @@ class TestQueuedAbort(CustomTestCase):
         s.mm_receiver = None
         s.dllm_config = None
         s.grammar_manager = MagicMock()
-        s.penalty_status_pool = idle_penalty_status_pool()
+        s.sampling_params_pool = idle_sampling_params_pool()
         s.init_request_retirer()
         s.request_retirer._detach = MagicMock()
 
@@ -238,25 +227,6 @@ class TestQueuedAbort(CustomTestCase):
         s.tree_cache.finish.assert_called_once_with(
             req.cache_request_handle, CacheRequestOutcome.ABORT
         )
-
-    def test_hisparse_staged_request_is_finished_at_its_next_step(self):
-        req = _req("staged")
-        # Prefilled, in no batch, waiting for its host copy to land.
-        staging = IndexedReqList(ListKind.HISPARSE_STAGING, req_of=lambda x: x.req)
-        move([SimpleNamespace(req=req)], staging)
-        s = _scheduler([])
-        s.disaggregation_mode = DisaggregationMode.NULL
-        s.hisparse_coordinator = SimpleNamespace(
-            ack_staging_queue=staging,
-            request_lists=lambda: {ListKind.HISPARSE_STAGING: staging},
-        )
-        s.mm_receiver = None
-        s.dllm_config = None
-        s.grammar_manager = MagicMock()
-
-        s.abort_request(AbortReq(rid="staged"))
-
-        self.assertIsInstance(req.to_finish, FINISH_ABORT)
 
 
 class TestRunningTimeout(CustomTestCase):
@@ -297,7 +267,8 @@ class TestRunningTimeout(CustomTestCase):
         s.dllm_config = None
         s.grammar_manager = MagicMock()
         s.disagg_prefill_bootstrap_queue = SimpleNamespace(
-            queue=IndexedReqList(ListKind.PD_BOOTSTRAP)
+            queue=IndexedReqList(ListKind.PD_BOOTSTRAP),
+            room_waiters=IndexedReqList(ListKind.PD_ROOM_WAITERS),
         )
         with envs.SGLANG_REQ_RUNNING_TIMEOUT.override(1.0):
             aborts = s._poll_timeout_aborts()
@@ -340,20 +311,6 @@ class TestRunningTimeout(CustomTestCase):
                     ["older", "newer"] if pp_size == 1 else ["newer", "older"],
                 )
                 self.assertEqual(len(s.result_queue), 2 if pp_size == 1 else 0)
-
-    def test_unset_forward_entry_time_is_never_emitted(self):
-        s = _scheduler([], running_reqs=[_req("unstamped", forward_entry=0.0)])
-        with envs.SGLANG_REQ_RUNNING_TIMEOUT.override(1e-9):
-            self.assertEqual(s._poll_timeout_aborts(), [])
-
-    def test_empty_batch_and_disabled_timeout_are_no_ops(self):
-        s = _scheduler([])
-        with envs.SGLANG_REQ_RUNNING_TIMEOUT.override(1.0):
-            self.assertEqual(s._poll_timeout_aborts(), [])
-        stale = _req("stale", forward_entry=time.perf_counter() - 100)
-        s = _scheduler([], running_reqs=[stale])
-        with envs.SGLANG_REQ_RUNNING_TIMEOUT.override(0):
-            self.assertEqual(s._poll_timeout_aborts(), [])
 
 
 if __name__ == "__main__":

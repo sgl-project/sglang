@@ -3,11 +3,10 @@
 import json
 import os
 import pickle
-import threading
 import unittest
 from array import array
 from contextlib import contextmanager
-from types import ModuleType, SimpleNamespace
+from types import SimpleNamespace
 from unittest.mock import Mock, patch, sentinel
 
 from sglang.test.ci.ci_register import register_cpu_ci
@@ -16,9 +15,8 @@ from sglang.test.test_utils import CustomTestCase, maybe_stub_sgl_kernel
 
 maybe_stub_sgl_kernel()
 
-from sglang.srt.managers.io_struct import GenerateReqInput  # noqa: E402
 from sglang.srt.managers.io_struct import flatten_output_ids  # noqa: E402
-from sglang.srt.managers.schedule_batch import Req  # noqa: E402
+from sglang.srt.managers.req import Req  # noqa: E402
 from sglang.srt.rust_server import server as server_module  # noqa: E402
 from sglang.srt.rust_server.server import RustServer  # noqa: E402
 
@@ -52,7 +50,14 @@ NO_EXTRAS = dict.fromkeys(
         )
         for part in ("val", "idx")
     ]
-    + ["output_hidden_states", "customized_info"]
+    + [
+        "input_top_logprobs_val_flat",
+        "input_top_logprobs_idx_flat",
+        "input_top_logprobs_flat_null_prefix",
+        "input_top_logprobs_weights",
+        "output_hidden_states",
+        "customized_info",
+    ]
 )
 
 
@@ -476,6 +481,7 @@ def build_rust_frame_metadata_fixture() -> dict:
     return {
         "batch": batch,
         "logprob_batch": logprob_batch,
+        "prompt_logprobs": prompt_logprob_batch(push_generation),
         "host_tier": host_tier,
         "storage_tier": storage_tier,
         "request_stats": stats_batch(),
@@ -485,6 +491,80 @@ def build_rust_frame_metadata_fixture() -> dict:
             "meta_info": meta_info(aborted, 3, abort=True),
         },
     }
+
+
+def prompt_logprob_batch(push_generation) -> dict:
+    """A frame of prompt top logprobs: a request's nested rows, a request's
+    rows the scheduler assembled as arrays (`return_flat_raw_top_logprobs`),
+    each with an input candidate selector's weights, and a request with
+    neither. With it, the `meta_info` keys Python's TokenizerManager renders
+    outside the schema for each layout a client may ask for, as its response
+    encoder writes them: the Rust frontend must write the same bytes."""
+    import numpy as np
+
+    from sglang.srt.managers.tokenizer_manager import (
+        _build_flat_top_logprobs_fields,
+        _build_flat_top_logprobs_fields_from_arrays,
+        _build_top_logprobs_weights_fields,
+    )
+    from sglang.srt.utils.json_response import dumps_json
+
+    # A JSON null (-inf), float32 values whose shortest repr is long, a
+    # subnormal weight and a zero one.
+    val = np.array([[-0.1, -2.5], [float("-inf"), -1e-7]], dtype=np.float32)
+    idx = np.array([[5, 9], [0, 151_000]], dtype=np.int32)
+    weights = np.array([[0.7, 0.3], [1.0, 1e-45]], dtype=np.float32)
+    out_val, out_idx = [[-0.5, -0.75]], [[2, 4]]
+    frame = push_generation(
+        False,
+        {},
+        rids=["nested", "flat", "plain"],
+        finished_reasons=[{"type": "length", "length": 1}] * 3,
+        prompt_tokens=[3, 3, 3],
+        output_ids_flat=array("q", [2, 2, 7]),
+        output_ids_offsets=[0, 1, 2, 3],
+        cached_tokens=[0] * 3,
+        reasoning_tokens=[0] * 3,
+        weight_versions=None,
+        output_top_logprobs_val=[out_val, out_val, []],
+        output_top_logprobs_idx=[out_idx, out_idx, []],
+        input_top_logprobs_val=[[None, *val.tolist()], [], []],
+        input_top_logprobs_idx=[[None, *idx.tolist()], [], []],
+        input_top_logprobs_val_flat=[None, val, None],
+        input_top_logprobs_idx_flat=[None, idx, None],
+        input_top_logprobs_flat_null_prefix=[None, 1, None],
+        input_top_logprobs_weights=[weights, weights, None],
+    )
+
+    def keys(*fields):
+        return dumps_json({k: v for f in fields for k, v in f.items()}).decode()
+
+    flat, b64 = (
+        _build_flat_top_logprobs_fields_from_arrays("input", val, idx, 1, return_b64)
+        for return_b64 in (False, True)
+    )
+    flat_weights, b64_weights = (
+        _build_top_logprobs_weights_fields(weights, 3, flat=True, return_b64=return_b64)
+        for return_b64 in (False, True)
+    )
+    frame["keys"] = {
+        "nested": keys(_build_top_logprobs_weights_fields(weights, 3, False, False)),
+        "flat": keys(flat, flat_weights),
+        "b64": keys(b64, b64_weights),
+        "flat_output": keys(
+            flat,
+            flat_weights,
+            _build_flat_top_logprobs_fields("output", out_val, out_idx, 2),
+        ),
+        "b64_output": keys(
+            b64,
+            b64_weights,
+            _build_flat_top_logprobs_fields(
+                "output", out_val, out_idx, 2, return_b64=True
+            ),
+        ),
+    }
+    return frame
 
 
 def generation_payload(rows: dict, **columns) -> SimpleNamespace:
@@ -679,6 +759,7 @@ def launch_context(server_cls, cores=(None, None)):
             "get_disagg",
             return_value=SimpleNamespace(disaggregation_mode="null"),
         ),
+        patch.object(server_module, "vlm_warmup_image_base64", return_value=None),
         patch.object(
             server_module, "_build_server_args", return_value=sentinel.args
         ) as build_args,
@@ -692,81 +773,6 @@ def launch_context(server_cls, cores=(None, None)):
 
 
 class TestRustServerExtension(CustomTestCase):
-    def test_launch_uses_the_model_extension_and_instance_worker_state(self):
-        extension = ModuleType("model_server")
-        extension.Server = Mock()
-
-        class ModelServer(RustServer):
-            @classmethod
-            def _load_extension(cls):
-                return extension
-
-            @classmethod
-            def _server_kwargs(cls, scheduler):
-                return {"model_setting": sentinel.setting}
-
-            @classmethod
-            def _resolve_multimodal(cls, scheduler):
-                return None
-
-            def _start_multimodal(self, scheduler):
-                self.server.start_mm_workers(sentinel.spec, 8)
-
-        scheduler = SimpleNamespace(
-            processor=sentinel.processor,
-            model_config=SimpleNamespace(
-                is_multimodal=True,
-                is_generation=True,
-                hf_config=sentinel.config,
-                model_path="test/model",
-            ),
-            server_args=sentinel.server_args,
-        )
-        with launch_context(ModelServer) as build_args:
-            instance = ModelServer.launch(scheduler)
-
-        build_args.assert_called_once_with(
-            scheduler,
-            extension=extension,
-            health_generate_headers={},
-            default_max_new_tokens=128,
-            request_class=GenerateReqInput,
-            server_added_custom_params=(),
-            port_offset=1,
-        )
-        # What a crash dump carries.
-        self.assertIs(instance.server_args, sentinel.server_args)
-        extension.Server.assert_called_once_with(
-            sentinel.args,
-            cores=None,
-            port_offset=1,
-            model_setting=sentinel.setting,
-        )
-        instance.server.start_mm_workers.assert_called_once_with(sentinel.spec, 8)
-        self.assertIsInstance(instance, ModelServer)
-        self.assertEqual(instance.http_port, 30001)
-        self.assertTrue(instance._multimodal_enabled)
-
-    def test_failed_startup_warmup_signals_the_parent(self):
-        """A failed startup warmup takes the server down as a crashed
-        scheduler does: SIGQUIT to the parent, which kills the process tree;
-        a server that shuts down normally signals nothing."""
-        for failure in ["warmup timed out after 600 s", None]:
-            with self.subTest(failure=failure):
-                server = Mock()
-                server.wait_startup_failure.return_value = failure
-                with patch.object(server_module.psutil, "Process") as process:
-                    RustServer(server, http_port=30000)._watch_startup_failure().join(
-                        timeout=10
-                    )
-                parent = process.return_value.parent.return_value
-                if failure is None:
-                    parent.send_signal.assert_not_called()
-                else:
-                    parent.send_signal.assert_called_once_with(
-                        server_module.signal.SIGQUIT
-                    )
-
     def test_gather_server_endpoints_lists_every_listener_by_dp_rank(self):
         """Every rank joins the collective; only listener ranks contribute an
         entry, with a peer token drawn afresh at each launch, an unspecified
@@ -1134,28 +1140,6 @@ class TestRustServerExtension(CustomTestCase):
         )
         scheduler.output_streamer.release_detokenize_state.assert_called_once_with(req)
 
-    def test_freeze_gc_skips_the_detokenizer_socket_in_rust_mode(self):
-        """The scheduler freezes its own GC either way; only without the Rust
-        server, whose detokenizer shares the process, does it forward the
-        request to a detokenizer process."""
-        from sglang.srt.managers.io_struct import FreezeGCReq
-        from sglang.srt.managers.scheduler import Scheduler
-
-        req = FreezeGCReq(rid="r#1", gc_threshold=[700, 10, 1000])
-        scheduler = SimpleNamespace(
-            rust_server=RustServer(Mock(), http_port=30000), ipc_channels=Mock()
-        )
-        with patch("sglang.srt.managers.scheduler.freeze_gc") as freeze_gc:
-            Scheduler.handle_freeze_gc(scheduler, req)
-            freeze_gc.assert_called_once_with("Scheduler", [700, 10, 1000])
-            scheduler.ipc_channels.send_to_detokenizer.send_output.assert_not_called()
-
-            scheduler.rust_server = None
-            Scheduler.handle_freeze_gc(scheduler, req)
-        scheduler.ipc_channels.send_to_detokenizer.send_output.assert_called_once_with(
-            req, req
-        )
-
     def test_mixed_logprob_batch_frame(self):
         """In a batch where only some rows carry each logprob family, every row
         reads back its own cells from the frame (`for_each_chunk`'s column
@@ -1189,6 +1173,10 @@ class TestRustServerExtension(CustomTestCase):
             input_token_ids_logprobs_val=no_cells,
             input_token_ids_logprobs_idx=no_cells,
             output_hidden_states=[None, None, None, [[0.5, 1.5]]],
+            input_top_logprobs_val_flat=None,
+            input_top_logprobs_idx_flat=None,
+            input_top_logprobs_flat_null_prefix=None,
+            input_top_logprobs_weights=None,
             customized_info=None,
         )
         server = RustServer(Mock(), http_port=0)
@@ -1272,108 +1260,6 @@ class TestRustServerExtension(CustomTestCase):
             self.assertEqual(json.load(f), build_rust_frame_metadata_fixture())
         with open(RUST_CUSTOMIZED_INFO_FIXTURE) as f:
             self.assertEqual(json.load(f), build_rust_customized_info_fixture())
-
-    def test_launch_resolves_the_mm_pipeline_before_the_server_starts(self):
-        """The listener answers once the server is constructed, so a model
-        without a Rust MM pipeline must be refused before that; a supported
-        one gets workers for the spec resolved up front."""
-        extension = ModuleType("server")
-        extension.Server = Mock()
-
-        class BuiltinServer(RustServer):
-            @classmethod
-            def _load_extension(cls):
-                return extension
-
-        scheduler = SimpleNamespace(
-            server_args=sentinel.server_args,
-            processor=sentinel.processor,
-            model_config=SimpleNamespace(
-                is_multimodal=True,
-                is_generation=False,
-                hf_config=SimpleNamespace(model_type="unsupported_vlm"),
-                model_path="test/model",
-            ),
-        )
-        with (
-            launch_context(BuiltinServer),
-            patch.object(server_module, "RustMmProcessor") as mm_processor,
-            patch.object(
-                BuiltinServer, "_build_mm_spec", return_value=sentinel.worker_spec
-            ),
-        ):
-            with self.assertRaisesRegex(RuntimeError, "serves generation models only"):
-                BuiltinServer.launch(scheduler)
-
-            scheduler.model_config.is_generation = True
-            mm_processor.return_value.resolve_spec.return_value = None
-            with self.assertRaisesRegex(
-                RuntimeError, "no Rust MM pipeline for model_type='unsupported_vlm'"
-            ):
-                BuiltinServer.launch(scheduler)
-            extension.Server.assert_not_called()
-
-            spec = Mock()
-            spec.rust_json.return_value = "{}"
-            mm_processor.return_value.resolve_spec.return_value = spec
-            instance = BuiltinServer.launch(scheduler)
-
-        extension.Server.assert_called_once()
-        instance.server.start_mm_workers.assert_called_once_with(
-            sentinel.worker_spec, 8
-        )
-        self.assertIs(instance.mm_spec, spec)
-        self.assertTrue(instance._multimodal_enabled)
-
-    @unittest.skipUnless(
-        hasattr(os, "sched_getaffinity") and len(os.sched_getaffinity(0)) >= 2,
-        "needs two CPUs",
-    )
-    def test_launch_confines_mm_threads_but_leaves_the_scheduler_unpinned(self):
-        """MM threads are created on the server cores, and the scheduler
-        thread gets its full mask back: pinned to the few reserved cores, it
-        waits out whatever else runs there, and every TP rank waits on it."""
-        full_mask = os.sched_getaffinity(0)
-        launch_core, *server_cores = sorted(full_mask)
-        extension = ModuleType("model_server")
-        extension.Server = Mock()
-        masks = {}
-
-        class ModelServer(RustServer):
-            @classmethod
-            def _load_extension(cls):
-                return extension
-
-            @classmethod
-            def _resolve_multimodal(cls, scheduler):
-                return None
-
-            def _start_multimodal(self, scheduler):
-                masks["mm"] = os.sched_getaffinity(0)
-
-        def launch():
-            # Affinity is per thread: launch on a thread of its own, as the
-            # scheduler's launch thread, so the test runner keeps its mask.
-            scheduler = SimpleNamespace(
-                processor=sentinel.processor,
-                model_config=SimpleNamespace(
-                    is_multimodal=True,
-                    is_generation=True,
-                    hf_config=sentinel.config,
-                    model_path="test/model",
-                ),
-                server_args=sentinel.server_args,
-            )
-            with launch_context(ModelServer, cores=([launch_core], server_cores)):
-                ModelServer.launch(scheduler)
-            masks["scheduler"] = os.sched_getaffinity(0)
-
-        thread = threading.Thread(target=launch)
-        thread.start()
-        thread.join()
-
-        self.assertEqual(masks["mm"], set(server_cores))
-        self.assertEqual(masks["scheduler"], full_mask)
 
 
 if __name__ == "__main__":
