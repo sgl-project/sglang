@@ -754,8 +754,10 @@ async fn tenant_headers_are_validated_and_off_mode_preserves_headers() {
 }
 
 fn backend_context(engine: &Engine) -> Arc<AppContext> {
+    backend_context_with_queue(engine, tenant_limits(128, 10_000))
+}
+fn backend_context_with_queue(engine: &Engine, mut queue: WeightedQueueConfig) -> Arc<AppContext> {
     let mut cfg = config(1);
-    let mut queue = tenant_limits(128, 10_000);
     queue.max_inflight = 8;
     queue.backend = Some(
         sgl_router::server::backend_capacity::BackendCapacityConfig {
@@ -1051,6 +1053,86 @@ async fn backend_missing_feedback_timeout_and_cancel_do_not_leak_after_recovery(
     a.release.send(()).unwrap();
     running.await.unwrap();
     assert_no_arrival(&mut engine).await;
+}
+
+#[tokio::test]
+async fn backend_full_pool_pending_head_preserves_other_deadlines_and_recovers() {
+    for mode in [QueueMode::Request, QueueMode::Tenant] {
+        let mut engine = engine().await;
+        let mut queue = tenant_limits(2, 10_000);
+        queue.mode = mode;
+        queue.max_queued_requests = 2;
+        let mut ctx = backend_context_with_queue(&engine, queue);
+        Arc::get_mut(&mut ctx).unwrap().proxy =
+            Arc::new(Proxy::new(Duration::from_millis(1_000)).unwrap());
+        report_load(&ctx, &engine, 1, std::time::Instant::now());
+
+        // An older low-weight request expires behind a newer high-weight head.
+        let timed = tenant_enqueue(&ctx, "expired", "expired", "1");
+        tokio::time::sleep(Duration::from_millis(600)).await;
+        let head = tenant_enqueue(&ctx, "cancelled-head", "head", "100");
+        error(
+            &dispatch(&ctx, tenant_request("full", "full", "1")).await,
+            StatusCode::TOO_MANY_REQUESTS,
+            "weighted_queue_full",
+        );
+        let response = tokio::time::timeout(Duration::from_millis(700), timed)
+            .await
+            .expect("the request behind a Pending head must observe its own deadline");
+        error(
+            &response,
+            StatusCode::GATEWAY_TIMEOUT,
+            "weighted_queue_timeout",
+        );
+        let head = poll_ingress(head);
+        // Timeout frees one queue slot even while the full-pool head stays Pending.
+        let cancelled_follower = tenant_enqueue(&ctx, "cancelled-follower", "low", "1");
+        drop(cancelled_follower);
+        // Dropping a follower must also reclaim its slot without scanning past the head.
+        let low = tenant_enqueue(&ctx, "low", "low", "1");
+        drop(head);
+        // Cancellation must reclaim the remaining slot without charging service.
+        let high = tenant_enqueue(&ctx, "high", "head", "100");
+        assert_no_arrival(&mut engine).await;
+        let low = tokio::spawn(finish(low));
+        let high = tokio::spawn(finish(high));
+        report_load(&ctx, &engine, 0, std::time::Instant::now());
+        let first = arrival(&mut engine).await;
+        assert_eq!(first.id, "high");
+        first.release.send(()).unwrap();
+        let second = arrival(&mut engine).await;
+        assert_eq!(second.id, "low");
+        second.release.send(()).unwrap();
+        high.await.unwrap();
+        low.await.unwrap();
+        assert_no_arrival(&mut engine).await;
+    }
+}
+
+#[tokio::test]
+async fn backend_full_pool_shutdown_releases_pending_head_and_followers() {
+    for mode in [QueueMode::Request, QueueMode::Tenant] {
+        let mut engine = engine().await;
+        let mut queue = tenant_limits(2, 10_000);
+        queue.mode = mode;
+        let ctx = backend_context_with_queue(&engine, queue);
+        report_load(&ctx, &engine, 1, std::time::Instant::now());
+        let head = tenant_enqueue(&ctx, "head", "head", "100");
+        let follower = tenant_enqueue(&ctx, "follower", "follower", "1");
+        assert_no_arrival(&mut engine).await;
+        ctx.mark_not_ready();
+        for waiter in [head, follower] {
+            let response = tokio::time::timeout(Duration::from_secs(1), waiter)
+                .await
+                .expect("shutdown must wake every full-pool waiter");
+            error(
+                &response,
+                StatusCode::SERVICE_UNAVAILABLE,
+                "weighted_queue_unavailable",
+            );
+        }
+        assert_no_arrival(&mut engine).await;
+    }
 }
 
 #[tokio::test]

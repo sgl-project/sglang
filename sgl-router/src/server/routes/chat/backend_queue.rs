@@ -87,7 +87,11 @@ where
                 }
                 None => {}
             }
-            if tokio::time::Instant::now() >= slot.retry_at && backend.has_capacity(&model) {
+            // All queued requests share this model's worker pool.
+            if !backend.has_capacity(&model) {
+                return QueueReadiness::Pending;
+            }
+            if tokio::time::Instant::now() >= slot.retry_at {
                 notify.notify_one();
                 return QueueReadiness::Pending;
             }

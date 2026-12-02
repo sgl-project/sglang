@@ -348,7 +348,7 @@ impl WeightedQueue {
                     {
                         QueueReadiness::Ready => Some(Ok(None)),
                         QueueReadiness::Blocked => None,
-                        // Selection is still running for the next eligible request.
+                        // Readiness is pending for the next eligible request.
                         // Preserve its turn without claiming capacity or virtual time.
                         QueueReadiness::Pending => Some(Err(())),
                     }
