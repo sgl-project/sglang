@@ -860,10 +860,17 @@ class USPAttention(nn.Module):
         enable_packed_qkv_input_a2a: bool = False,
         is_cross_attention: bool = False,
         capture_dense_attention: bool = False,
+        global_num_heads: int | None = None,
         **extra_impl_args,
     ) -> None:
         """
         Args:
+            global_num_heads:
+              query heads of the layer before TP sharding. Lets the torch
+              SDPA backend keep heads sharded by TP or Ulysses on the same
+              flash kernel as the unsharded layer for "exact" quality
+              requests. Defaults to ``num_heads``, which covers Ulysses
+              sharding only.
             skip_sequence_parallel:
               when KV is replicated across all SP ranks (e.g. cross-attention to
               text/image encoder outputs), the full USP pipeline is redundant:
@@ -914,6 +921,7 @@ class USPAttention(nn.Module):
             num_kv_heads=num_kv_heads,
             prefix=f"{prefix}.impl",
             is_cross_attention=is_cross_attention,
+            global_num_heads=global_num_heads or num_heads,
             **extra_impl_args,
         )
         self.attn_impl = impl_cls(**self._attn_impl_ctor_kwargs)
@@ -1739,6 +1747,30 @@ class USPAttention(nn.Module):
         if out is None:
             self._pipeline_declined.add(key)
         return out
+
+    def forward_into(
+        self,
+        q: torch.Tensor,
+        k: torch.Tensor,
+        v: torch.Tensor,
+        out: torch.Tensor,
+    ) -> bool:
+        """Unmasked local attention written straight into ``out`` (any token stride).
+
+        Returns False, having written nothing, when the call is not the plain
+        single-rank dense case -- the caller then runs ``forward`` and copies.
+        Takes no mask or replicated-token arguments: every path that needs them
+        rewrites the sequence, so there is nothing to write through.
+        """
+        if (
+            not (self.skip_sequence_parallel or get_sequence_parallel_world_size() == 1)
+            or self.capture_dense_attention
+            or get_request_skip_softmax_params() is not None
+        ):
+            return False
+        return self.attn_impl.forward_into(
+            q, k, v, out, get_forward_context().attn_metadata
+        )
 
     def forward_qk_filled(
         self, q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, fill_all
