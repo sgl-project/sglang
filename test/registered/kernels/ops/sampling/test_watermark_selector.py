@@ -581,11 +581,14 @@ def test_pivot_fast_path_matches_reference_all_regimes(max_probability):
     logits[0].zero_()
     logits[1] = (torch.arange(vocab_size, device=device) % 7).to(torch.bfloat16)
     logits[2, :200] = -torch.inf
-    logits[5, 0] = 20.0
+    # Row 5: untruncated top prob 0.5 <= 0.7, but after top_k=2 top prob is 0.833 > 0.7.
+    logits[5].fill_(-torch.inf)
+    logits[5, 0] = torch.log(torch.tensor(0.5))
+    logits[5, 1:6] = torch.log(torch.tensor(0.1))
 
-    temps = torch.tensor([[0.8], [1.1], [0.7], [1.0], [1.3], [0.9]], device=device)
+    temps = torch.tensor([[0.8], [1.1], [0.7], [1.0], [1.3], [1.0]], device=device)
     top_ks = torch.tensor(
-        [50, 120, 5000, vocab_size, 64, vocab_size], dtype=torch.int32, device=device
+        [50, 120, 5000, vocab_size, 64, 2], dtype=torch.int32, device=device
     )
     top_ps = torch.tensor([1.0, 0.9, 0.95, 0.85, 0.5, 1.0], device=device)
     min_ps = torch.tensor([0.0, 0.05, 0.0, 0.02, 0.0, 0.0], device=device)

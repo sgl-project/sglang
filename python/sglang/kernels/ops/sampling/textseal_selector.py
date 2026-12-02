@@ -947,6 +947,7 @@ def _watermark_pivot_search_kernel(
             )
             tau_u = base_u
             max_tie = tl.full((), vocab_size, tl.int32)
+            kept_mass = row_z
 
             if (eff_k < vocab_size) | (top_p < 1.0):
                 p_lim = top_p * row_z
@@ -967,6 +968,7 @@ def _watermark_pivot_search_kernel(
                         ab = ok & (uv > lo)
                         c_lo += tl.sum(ab.to(tl.int32), axis=0)
                         m_lo += tl.sum(tl.where(ab, tl.exp(sc - row_max), 0.0), axis=0)
+                kept_mass = m_lo
                 if not ((c_lo < eff_k) & (m_lo <= p_lim)):
                     # Quick narrow probe at row_max - 12 to skip the flat tail and prune splits.
                     probe_t = row_max - 12.0
@@ -1080,6 +1082,8 @@ def _watermark_pivot_search_kernel(
                             tl.floor(tl.maximum(ratio, 0.0)).to(tl.int32) + 1,
                         )
                         rem = tl.minimum(eff_k - c_s, p_rem)
+                        kept_ties = tl.maximum(tl.minimum(rem, e_t), 0)
+                        kept_mass = m_s + kept_ties.to(tl.float32) * p_tie
                         if rem <= 0:
                             max_tie = tl.full((), -1, tl.int32)
                         elif rem < e_t:
@@ -1114,11 +1118,36 @@ def _watermark_pivot_search_kernel(
                                         )
                                     seen += cnt
                             max_tie = found
+            elif APPLY_ENTROPY_GATE:
+                if min_p > 0.0:
+                    m_mp = tl.full((), 0.0, tl.float32)
+                    for s_idx in range(num_splits):
+                        smax_u_i = (
+                            tl.load(split_max_u + row * num_splits + s_idx)
+                            .to(tl.uint32)
+                            .to(tl.int64)
+                        )
+                        if smax_u_i >= base_u:
+                            offs_mp, ok, sc, uv = _load_scaled_u(
+                                logits, row, s_idx, inv_t, vocab_size, BLOCK_SIZE
+                            )
+                            m_mp += tl.sum(
+                                tl.where(
+                                    ok & (uv >= base_u), tl.exp(sc - row_max), 0.0
+                                ),
+                                axis=0,
+                            )
+                    kept_mass = m_mp
 
+            keep_row = tl.full((), True, tl.int1)
+            if APPLY_ENTROPY_GATE:
+                keep_row = (kept_mass > 0.0) & (
+                    (1.0 / tl.where(kept_mass > 0.0, kept_mass, 1.0)) <= max_probability
+                )
             tl.store(out_tau_u + row, tau_u.to(tl.uint32).to(tl.int32))
             tl.store(out_max_tie + row, max_tie)
             tl.store(out_row_max + row, row_max)
-            tl.store(out_active + row, True)
+            tl.store(out_active + row, keep_row)
         else:
             tl.store(out_active + row, False)
     else:
