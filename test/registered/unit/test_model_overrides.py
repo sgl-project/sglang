@@ -991,6 +991,45 @@ class TestQwen3VLHopperServingOverrides(CustomTestCase):
         self.assertEqual(envs.SGLANG_MM_FEATURE_CACHE_MB.get(), 3 * 1024)
 
 
+class TestGptOssSm100SpeculativeBackend(CustomTestCase):
+    """trtllm_mha verifies linear drafts only (page_size 64): gpt-oss + NGRAM, whose
+    default is a breadth-10 tree, was rejected at startup by the paged-topk check."""
+
+    def _backend(self, **spec):
+        from types import SimpleNamespace
+
+        from sglang.srt.arg_groups.model_overrides import gpt_oss as gpt_oss_module
+        from sglang.srt.server_args import ServerArgs
+
+        server_args = ServerArgs(model_path="dummy", **spec)
+        with override_platform(is_sm100=True, is_sm90=False, is_xpu=False):
+            overrides = gpt_oss_module._gpt_oss_overrides(
+                server_args, SimpleNamespace(quantization_config=None)
+            )
+        return overrides["attention_backend"]
+
+    def test_tree_drafts_leave_trtllm_mha(self):
+        cases = (
+            ({}, "trtllm_mha"),
+            ({"speculative_algorithm": "NGRAM"}, "triton"),
+            (
+                {
+                    "speculative_algorithm": "NGRAM",
+                    "speculative_ngram_max_bfs_breadth": 1,
+                },
+                "trtllm_mha",
+            ),
+            ({"speculative_algorithm": "EAGLE", "speculative_eagle_topk": 4}, "triton"),
+            (
+                {"speculative_algorithm": "EAGLE", "speculative_eagle_topk": 1},
+                "trtllm_mha",
+            ),
+        )
+        for spec, expected in cases:
+            with self.subTest(**spec):
+                self.assertEqual(self._backend(**spec), expected)
+
+
 def _sm100_head_dim_model_config(head_dim, v_head_dim=None, *, swa_head_dim=None):
     v_head_dim = head_dim if v_head_dim is None else v_head_dim
     swa_head_dim = head_dim if swa_head_dim is None else swa_head_dim
