@@ -55,6 +55,7 @@ from sglang.srt.arg_groups.model_override_base import (
     resolved_view,
     resolving_view,
 )
+from sglang.srt.disaggregation import late_bind
 from sglang.srt.elastic_ep.expert_backup_manager import run_expert_backup_manager
 from sglang.srt.entrypoints.engine_info_bootstrap_server import (
     EngineInfoBootstrapServer,
@@ -629,6 +630,10 @@ class Engine(EngineScoreMixin, EngineBase):
         generator = self.tokenizer_manager.generate_request(obj, None)
 
         if stream is True:
+            if late_bind.engine_waits_for_bind(server_args=self.server_args, obj=obj):
+                # PD prefill late binding: the caller routes the decode leg when
+                # this returns, so return once the prefill streams its bind chunk.
+                return await late_bind.hold_until_first_output(generator)
             return generator
         else:
             return await generator.__anext__()

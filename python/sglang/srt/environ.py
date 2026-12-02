@@ -913,6 +913,10 @@ class Envs:
     # Under overlap, publish decode KV destinations one iteration later instead of
     # reading them back inline; False restores the inline publish.
     SGLANG_ENABLE_DISAGG_DECODE_DEFERRED_PUBLISH = EnvBool(True)
+    # PD prefill with optimistic prefill: hold Engine.async_generate(stream=True)
+    # until the prefill completes, so a router that routes decode when it returns
+    # picks the decode engine then (see disaggregation/late_bind.py).
+    SGLANG_PD_LATE_BIND = EnvBool(False)
 
     # ===================================================================
     # Distributed and model-parallel runtime

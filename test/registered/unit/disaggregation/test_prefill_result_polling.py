@@ -995,6 +995,33 @@ class TestPrefillResultPolling(CustomTestCase):
                 )
                 scheduler.send_kv.assert_called_once_with(other.reqs[0])
 
+    def test_late_binding_binds_a_request_when_its_prefill_parks(self):
+        # The engine holds a late-bound request's stream until this bind chunk,
+        # and its decode peer is routed only after that.
+        for late_bind_on in (False, True):
+            with self.subTest(late_bind_on=late_bind_on):
+                batch = _batch(1)
+                req = batch.reqs[0]
+                req.stream = True
+                req.pending_bootstrap = True
+                req.metadata_buffer_index = 0
+                scheduler = _Scheduler([batch, None, None], {1: _result()}, {1: 1})
+                scheduler.output_streamer = SimpleNamespace(stream_output=Mock())
+                with envs.SGLANG_PD_LATE_BIND.override(late_bind_on):
+                    _run_loop(
+                        scheduler,
+                        disaggregation_mode="prefill",
+                        optimistic_prefill_attempts=1,
+                    )
+
+                self.assertEqual(list(scheduler.disagg_prefill_transfer_queue), [req])
+                scheduler.send_kv.assert_not_called()
+                stream = scheduler.output_streamer.stream_output
+                if late_bind_on:
+                    stream.assert_called_once_with([req], False, None)
+                else:
+                    stream.assert_not_called()
+
     def _run_ranks(self, worker, world_size, *args):
         context = multiprocessing.get_context("spawn")
         with tempfile.TemporaryDirectory() as directory:
