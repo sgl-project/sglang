@@ -8,7 +8,7 @@ import logging
 from dataclasses import dataclass, fields, replace
 from typing import Any, Optional
 
-from sglang.srt.runtime_context import get_flags, get_platform
+from sglang.srt.runtime_context import get_disagg, get_flags, get_platform
 
 logger = logging.getLogger(__name__)
 
@@ -78,8 +78,8 @@ class AscendOpsConfig:
         return cls(**data) if base is None else replace(base, **data)
 
 
-def _parse_modes(
-    target_json: Optional[str], draft_json: Optional[str]
+def _effective_modes(
+    target_json: Optional[str], draft_json: Optional[str], *, prefill_only: bool
 ) -> tuple[AscendOpsConfig, AscendOpsConfig]:
     try:
         target = AscendOpsConfig.from_json_str(target_json)
@@ -89,13 +89,23 @@ def _parse_modes(
         draft = AscendOpsConfig.from_json_str(draft_json, base=target)
     except ValueError as exc:
         raise ValueError(f"Invalid --speculative-moe-ascend-ops-config: {exc}") from exc
+    if prefill_only:
+        # An inactive Decode mode must not drive buffer sizing or weight preparation.
+        target = replace(target, decode="low_latency")
+        draft = replace(draft, decode="low_latency")
     return target, draft
+
+
+def _is_fixed_prefill(disagg: Any) -> bool:
+    return disagg.disaggregation_mode == "prefill" and not disagg.enable_pd_role_switch
 
 
 def initialize_ascend_ops_config(
     target_json: Optional[str], draft_json: Optional[str]
 ) -> None:
-    target, draft = _parse_modes(target_json, draft_json)
+    target, draft = _effective_modes(
+        target_json, draft_json, prefill_only=_is_fixed_prefill(get_disagg())
+    )
     moe = get_flags().moe
     moe.moe_ascend_ops_config = target
     moe.speculative_ascend_ops_config = draft
@@ -117,14 +127,6 @@ def _validate_dspark_mega_moe_geometry(
     view: Any, target_modes: AscendOpsConfig, draft_modes: AscendOpsConfig
 ) -> None:
     """Bundled DeepSeek V4 MoE stages share the target's EP group."""
-    prefill_only = (
-        view.disaggregation_mode == "prefill" and not view.enable_pd_role_switch
-    )
-    if prefill_only and (
-        target_modes.prefill != "fused_op" or draft_modes.prefill != "fused_op"
-    ):
-        return
-
     from sglang.srt.arg_groups.model_override_base import model_config_of
     from sglang.srt.speculative.dspark_components.dspark_config import (
         checkpoint_bundles_dspark_draft,
@@ -155,7 +157,7 @@ def _validate_dspark_mega_moe_geometry(
     )
     if draft_modes.prefill == "fused_op":
         overrides["prefill"] = "alltoallv"
-    if not prefill_only and draft_modes.decode == "fused_op":
+    if draft_modes.decode == "fused_op":
         overrides["decode"] = "low_latency"
     raise ValueError(
         "AscendOps MegaMoE uses one symmetric buffer per EP group. "
@@ -187,7 +189,9 @@ def resolve_ascend_ops_speculative_draft(view: Any) -> dict:
     if not get_platform().is_npu:
         raise ValueError("The ascend_ops MoE backend is only supported on NPU.")
 
-    target, draft = _parse_modes(view.moe_ascend_ops_config, draft_json)
+    target, draft = _effective_modes(
+        view.moe_ascend_ops_config, draft_json, prefill_only=_is_fixed_prefill(view)
+    )
     if (
         view.speculative_algorithm == "DSPARK"
         and target.uses_fused_op
@@ -195,7 +199,7 @@ def resolve_ascend_ops_speculative_draft(view: Any) -> dict:
     ):
         _validate_dspark_mega_moe_geometry(view, target, draft)
     logger.info(
-        "AscendOps MoE config: target=%s, draft=%s",
+        "Effective AscendOps MoE modes: target=%s, draft=%s",
         target,
         draft if has_draft else None,
     )
