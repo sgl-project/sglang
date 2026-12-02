@@ -14,9 +14,10 @@ from sglang.srt.hardware_backend.npu.attention.mla_cache import (
     build_mla_prefix_token_indices,
     gather_mla_cache_tokens,
 )
-from sglang.test.ci.ci_register import register_cpu_ci
+from sglang.test.ci.ci_register import register_npu_ci
+from sglang.test.test_utils import CustomTestCase
 
-register_cpu_ci(est_time=5, suite="base-a-test-cpu")
+register_npu_ci(est_time=5, suite="extra-a-test-npu")
 
 DEVICES = ["cpu"]
 if os.environ.get("SGLANG_TEST_NPU") == "1":
@@ -25,7 +26,7 @@ if os.environ.get("SGLANG_TEST_NPU") == "1":
     DEVICES.append("npu")
 
 
-class TestNpuMlaPrefixCache(unittest.TestCase):
+class TestNpuMlaPrefixCache(CustomTestCase):
     def check_gather(
         self, lengths, page_size, head_dim, dtype, device, is_nz, *, compact=True
     ):

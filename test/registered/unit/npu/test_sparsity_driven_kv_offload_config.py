@@ -11,11 +11,12 @@ from sglang.srt.hardware_backend.npu.sparsity_driven_kv_offload.config import (
     get_sparsity_driven_kv_offload_sparse_context_len,
     is_sparsity_driven_kv_offload_enabled,
 )
-from sglang.srt.managers.schedule_batch import ReqKvInfo
+from sglang.srt.managers.req import ReqKvInfo
 from sglang.srt.mem_cache.memory_pool import ReqToTokenPool
-from sglang.test.ci.ci_register import register_cpu_ci
+from sglang.test.ci.ci_register import register_npu_ci
+from sglang.test.test_utils import CustomTestCase
 
-register_cpu_ci(est_time=9, suite="base-a-test-cpu")
+register_npu_ci(est_time=9, suite="extra-a-test-npu")
 
 
 def _make_glm51_model_config():
@@ -36,7 +37,7 @@ def _glm_indexer_types():
     return ["full" if layer_id in full_layers else "shared" for layer_id in range(78)]
 
 
-class TestSparsityDrivenKVOffloadConfig(unittest.TestCase):
+class TestSparsityDrivenKVOffloadConfig(CustomTestCase):
     def test_sparse_offload_cell_size_matches_compact_owner_count(self):
         model_config = _make_glm51_model_config()
         model_config.hf_config.indexer_types = _glm_indexer_types()
@@ -211,13 +212,13 @@ def _import_manager_module():
         )
 
 
-class TestSparseKVRequestAllocHook(unittest.TestCase):
+class TestSparseKVRequestAllocHook(CustomTestCase):
     def test_alloc_resets_slot_maps_of_newly_allocated_rows_only(self):
         """Allocating request rows through the hooked pool must reset the sparse
         slot map of each fresh row and keep the map of a request that keeps its row."""
         manager_module = _import_manager_module()
         pool = ReqToTokenPool(
-            size=3, max_context_len=8, device="cpu", enable_memory_saver=False
+            size=3, row_width=8, device="cpu", enable_memory_saver=False
         )
         manager = manager_module.SparseKVCacheManager.__new__(
             manager_module.SparseKVCacheManager

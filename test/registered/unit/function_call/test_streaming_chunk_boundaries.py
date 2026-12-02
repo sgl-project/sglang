@@ -529,6 +529,7 @@ SAMPLES = {
         suffix="\n<｜tool_calls_end｜>",
     ),
     "step3p5": _QWEN3_CODER,
+    "step5": _QWEN3_CODER,
     # arcee-ai/Trinity-Mini
     "trinity": Sample(calls=_HERMES.calls, separator="\n"),
     # XingChen-AGI/Xing4.0-29B-A4B
@@ -540,6 +541,9 @@ SAMPLES = {
         special_tokens=("<tool_call>", "</tool_call>"),
     ),
 }
+
+# GigaChat4 inherits the GCML tool-call format from GigaChat3.5.
+SAMPLES["gigachat4"] = SAMPLES["gigachat35"]
 
 # Parsers that cannot be driven from a fixed sample, with the reason.
 NOT_COVERED = {

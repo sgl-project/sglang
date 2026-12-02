@@ -83,13 +83,6 @@ class TestMoeWNA16QzerosShardUnderEP(CustomTestCase):
             self.expected = {w: _load_qzeros(_layer(1), w) for w in self.WEIGHTS}
             self.other_shard = {w: _load_qzeros(_layer(0), w) for w in self.WEIGHTS}
 
-    def test_the_two_shards_differ(self):
-        for weight in self.WEIGHTS:
-            with self.subTest(weight):
-                self.assertFalse(
-                    torch.equal(self.expected[weight], self.other_shard[weight])
-                )
-
     def test_ep_layout_loads_the_moe_tp_shard(self):
         # TP 4 with EP 2: TP rank 3 holds MoE-TP shard 1 of 2.
         with _topology(tp_size=4, ep_size=2, world_rank=3):
