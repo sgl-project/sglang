@@ -29,6 +29,7 @@ from sglang.srt.layers.attention.xpu_backend import (
     XPUAttentionBackend,
     _check_tree_spec_compat,
     _decode_layer_shapes,
+    _needs_host_seq_lens,
     _tree_expand_entry_shapes,
     _tree_expand_scratch_layout,
 )
@@ -58,6 +59,7 @@ from sglang.srt.model_executor.runner.prefill_cuda_graph_runner import (
 )
 from sglang.srt.runtime_context import get_context
 from sglang.srt.speculative.ragged_verify import RaggedVerifyLayout
+from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
 from sglang.test.ci.ci_register import register_xpu_ci
 from sglang.test.test_utils import CustomTestCase
 
@@ -2030,11 +2032,8 @@ class TestXPUGraphMetadata(CustomTestCase):
             self.assertEqual(mla_out.stride(), (8192, 512, 1))
             self.assertEqual(mla_out.dtype, torch.bfloat16)
 
-    @unittest.skipUnless(torch.xpu.is_available(), "Intel XPU not available")
-    def test_graph_replay_without_host_lens_bounds_the_key_span(self):
-        """DSpark replays its graphs without a host copy of seq_lens; attention that
-        runs outside the graph still reads the key bound, so a capture-time bound
-        left stale at replay hides most of the KV cache."""
+    @staticmethod
+    def _graph_verify_backend():
         backend = XPUAttentionBackend.__new__(XPUAttentionBackend)
         backend.device = "xpu"
         backend.needs_cpu_seq_lens = False
@@ -2047,24 +2046,32 @@ class TestXPUGraphMetadata(CustomTestCase):
             2 * 64, dtype=torch.int32, device="xpu"
         ).view(2, 64)
         backend.init_cuda_graph_state(max_bs=2, max_num_tokens=16)
-        spec_info = SimpleNamespace(num_tokens_per_req=8)
 
-        def run(seq_lens, *, in_capture):
+        def run(seq_lens, *, in_capture, ragged_verify_layout=None):
             backend._init_full_cg_decode_metadata(
                 SimpleNamespace(
                     batch_size=2,
                     forward_mode=ForwardMode.TARGET_VERIFY,
-                    spec_info=spec_info,
+                    spec_info=SimpleNamespace(num_tokens_per_req=8),
                     seq_lens=torch.tensor(seq_lens, dtype=torch.int64, device="xpu"),
                     seq_lens_cpu=None,
                     req_pool_indices=torch.tensor([0, 1], device="xpu"),
                     encoder_lens=None,
                     out_cache_loc=None,
+                    ragged_verify_layout=ragged_verify_layout,
                 ),
                 in_capture=in_capture,
             )
             return backend.decode_cuda_graph_metadata[2]
 
+        return run
+
+    @unittest.skipUnless(torch.xpu.is_available(), "Intel XPU not available")
+    def test_graph_replay_without_host_lens_bounds_the_key_span(self):
+        """DSpark replays its graphs without a host copy of seq_lens; the page-table
+        fill sized by the key bound runs at replay, so a capture-time bound left
+        stale there hides most of the KV cache."""
+        run = self._graph_verify_backend()
         run([1, 1], in_capture=True)
         metadata = run([40, 50], in_capture=False)
         self.assertGreaterEqual(metadata.max_seq_len_k, 50 + 8)
@@ -2072,6 +2079,34 @@ class TestXPUGraphMetadata(CustomTestCase):
             torch.equal(
                 metadata.cache_seqlens_int32.cpu(),
                 torch.tensor([48, 58], dtype=torch.int32),
+            )
+        )
+
+    @unittest.skipUnless(torch.xpu.is_available(), "Intel XPU not available")
+    def test_graph_replay_follows_the_ragged_verify_layout(self):
+        """A compact (ragged) verify graph packs only each request's verify_len
+        queries; replaying the uniform ramp would misalign every request after the
+        first and give each a full window of keys."""
+        run = self._graph_verify_backend()
+        capture = RaggedVerifyLayout.from_verify_lens(
+            verify_lens_cpu=[8, 8], device=torch.device("xpu"), grid=[16]
+        )
+        run([1, 1], in_capture=True, ragged_verify_layout=capture)
+        # A tier that fits exactly, so no padding tokens join the last row.
+        live = RaggedVerifyLayout.from_verify_lens(
+            verify_lens_cpu=[3, 7], device=torch.device("xpu"), grid=[10, 16]
+        )
+        metadata = run([40, 50], in_capture=False, ragged_verify_layout=live)
+        self.assertEqual(metadata.max_seq_len_q, 8)
+        self.assertTrue(
+            torch.equal(
+                metadata.cu_seqlens_q.cpu(), torch.tensor([0, 3, 10], dtype=torch.int32)
+            )
+        )
+        self.assertTrue(
+            torch.equal(
+                metadata.cache_seqlens_int32.cpu(),
+                torch.tensor([43, 57], dtype=torch.int32),
             )
         )
 
@@ -2140,6 +2175,79 @@ class TestXPUGraphMetadata(CustomTestCase):
         )
         expected_max_k = (33 if host_lens else backend.max_kv_len) + 8
         self.assertEqual(metadata.max_seq_len_k, expected_max_k)
+
+    def test_eager_draft_extend_builds_from_device_lens(self):
+        """EAGLE and DFLASH overlapped draft extends arrive without host copies of
+        seq_lens and extend_seq_lens; the metadata must still bound every row's
+        queries and keys, or the extend reads a truncated window."""
+        for host_lens in (True, False):
+            with self.subTest(host_lens=host_lens):
+                self._check_eager_draft_extend(host_lens=host_lens)
+
+    def test_host_lens_dropped_only_on_paged_kv(self):
+        """Page size 1 gathers keys per layer across the page-table width, which a
+        device-only key bound widens to the whole KV table; DFLASH and EAGLE must
+        keep the host lens there, and an unlisted algorithm keeps them everywhere."""
+        algo = SpeculativeAlgorithm
+        for spec_algorithm in (algo.DFLASH, algo.EAGLE, algo.EAGLE3):
+            with self.subTest(spec_algorithm=spec_algorithm):
+                self.assertTrue(
+                    _needs_host_seq_lens(spec_algorithm=spec_algorithm, page_size=1)
+                )
+                self.assertFalse(
+                    _needs_host_seq_lens(spec_algorithm=spec_algorithm, page_size=64)
+                )
+        self.assertFalse(_needs_host_seq_lens(spec_algorithm=algo.DSPARK, page_size=1))
+        self.assertTrue(
+            _needs_host_seq_lens(spec_algorithm=algo.STANDALONE, page_size=64)
+        )
+
+    def _check_eager_draft_extend(self, *, host_lens):
+        backend = XPUAttentionBackend.__new__(XPUAttentionBackend)
+        backend.dcp_size = 1
+        backend.page_size = 1
+        backend.use_sliding_window_kv_pool = False
+        backend.use_mla = False
+        backend.max_kv_len = 64
+        backend.speculative_num_draft_tokens = 4
+        backend.req_to_token_pool = SimpleNamespace(
+            req_to_token=torch.arange(2 * 64, dtype=torch.int32).view(2, 64)
+        )
+        extend_lens = [2, 4]
+        seq_lens = torch.tensor([30, 41], dtype=torch.int64)
+        forward_batch = SimpleNamespace(
+            batch_size=2,
+            forward_mode=ForwardMode.DRAFT_EXTEND_V2,
+            seq_lens=seq_lens,
+            seq_lens_cpu=seq_lens if host_lens else None,
+            extend_seq_lens=torch.tensor(extend_lens, dtype=torch.int32),
+            extend_seq_lens_cpu=extend_lens if host_lens else None,
+            extend_prefix_lens_cpu=None,
+            req_pool_indices=torch.tensor([0, 1], dtype=torch.int64),
+            spec_info=None,
+            encoder_lens=None,
+            out_cache_loc=None,
+        )
+
+        backend.init_forward_metadata(forward_batch)
+
+        metadata = backend.forward_metadata
+        self.assertEqual(metadata.max_seq_len_q, 4)
+        self.assertTrue(
+            torch.equal(
+                metadata.cu_seqlens_q, torch.tensor([0, 2, 6], dtype=torch.int32)
+            )
+        )
+        self.assertEqual(
+            metadata.max_seq_len_k, 41 if host_lens else backend.max_kv_len
+        )
+        for row, seq_len in enumerate(seq_lens.tolist()):
+            self.assertTrue(
+                torch.equal(
+                    metadata.page_table[row, :seq_len],
+                    backend.req_to_token_pool.req_to_token[row, :seq_len],
+                )
+            )
 
 
 _TREE_HQ, _TREE_HK, _TREE_D = 32, 8, 128

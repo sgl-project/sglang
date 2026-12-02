@@ -11,11 +11,14 @@ from sglang.kernels.ops.attention.verify_mla import verify_shared_kv_fwd
 from sglang.srt.layers.attention.triton_backend import (
     _should_use_verify_shared_kv,
 )
-from sglang.srt.utils import get_hip_version
-from sglang.test.ci.ci_register import register_amd_ci
+from sglang.srt.utils import get_device, get_hip_version
+from sglang.test.ci.ci_register import register_amd_ci, register_xpu_ci
 from sglang.test.test_utils import CustomTestCase
 
 register_amd_ci(est_time=30, suite="base-b-test-1-gpu-small-amd-mi35x")
+register_xpu_ci(est_time=25, suite="extra-test-1-gpu-xpu")
+
+DEVICE = get_device()
 
 BF16_ATOL = 2e-2
 BF16_RTOL = 1e-2
@@ -32,7 +35,7 @@ def _build_inputs(
     h_kv=1,
     cache_dtype=torch.bfloat16,
 ):
-    device = "cuda"
+    device = DEVICE
     dtype = torch.bfloat16
     generator = torch.Generator(device=device).manual_seed(0)
     prefix_lens_t = torch.tensor(prefix_lens, dtype=torch.int32, device=device)
@@ -57,7 +60,9 @@ def _build_inputs(
     return q, k, v, k_buffer, v_buffer, qo_indptr, kv_indptr, kv_indices
 
 
-@unittest.skipIf(not torch.cuda.is_available(), "GPU required")
+@unittest.skipIf(
+    not (torch.cuda.is_available() or torch.xpu.is_available()), "GPU required"
+)
 class TestVerifySharedKV(CustomTestCase):
     def test_split_partials_preserve_cancellation_residual(self):
         from sglang.kernels.ops.attention.verify_mla import VerifyMLA, block_config
@@ -66,16 +71,16 @@ class TestVerifySharedKV(CustomTestCase):
             with self.subTest(head_dim=dim):
                 block_h, block_n, num_warps = block_config(dim)
                 prefix = 2 * block_n
-                q = torch.zeros(3, 16, dim, device="cuda", dtype=torch.bfloat16)
-                k = torch.zeros(3, 1, dim, device="cuda", dtype=q.dtype)
+                q = torch.zeros(3, 16, dim, device=DEVICE, dtype=torch.bfloat16)
+                k = torch.zeros(3, 1, dim, device=DEVICE, dtype=q.dtype)
                 v = torch.zeros_like(k)
-                kb = torch.zeros(prefix, 1, dim, device="cuda", dtype=q.dtype)
+                kb = torch.zeros(prefix, 1, dim, device=DEVICE, dtype=q.dtype)
                 vb = torch.full_like(kb, -32)
                 vb[:block_n] = 32
                 vb[:7] = 32.25
-                qo = torch.tensor([0, 3], device="cuda", dtype=torch.int32)
-                kp = torch.tensor([0, prefix], device="cuda", dtype=torch.int32)
-                ids = torch.arange(prefix, device="cuda", dtype=torch.int64)
+                qo = torch.tensor([0, 3], device=DEVICE, dtype=torch.int32)
+                kp = torch.tensor([0, prefix], device=DEVICE, dtype=torch.int32)
+                ids = torch.arange(prefix, device=DEVICE, dtype=torch.int64)
                 kernel = VerifyMLA(
                     1,
                     16,
@@ -85,10 +90,11 @@ class TestVerifySharedKV(CustomTestCase):
                     block_h=block_h,
                     block_n=block_n,
                     num_warps=num_warps,
+                    device=DEVICE,
                 )
                 # Uniform attention: opposite V blocks leave a total of 1.75.
                 ref = 1.75 / (
-                    prefix + torch.arange(1, 4, device="cuda", dtype=torch.float64)
+                    prefix + torch.arange(1, 4, device=DEVICE, dtype=torch.float64)
                 )
                 ref = ref[:, None, None].expand_as(q)
                 out = kernel(q, k, v, kb, vb, qo, kp, ids, dim**-0.5)
@@ -96,8 +102,10 @@ class TestVerifySharedKV(CustomTestCase):
                 # Growing cached scratch must retain the same precision policy.
                 kernel.grow_buffers(2)
                 self.assertEqual(kernel.att_out.dtype, torch.float32)
-                graph = torch.cuda.CUDAGraph()
-                with torch.cuda.graph(graph):
+                graph = (
+                    torch.xpu.XPUGraph() if DEVICE == "xpu" else torch.cuda.CUDAGraph()
+                )
+                with torch.get_device_module(DEVICE).graph(graph):
                     out = kernel(q, k, v, kb, vb, qo, kp, ids, dim**-0.5)
                 graph.replay()
                 torch.testing.assert_close(out.double(), ref, atol=5e-5, rtol=0)
@@ -383,7 +391,11 @@ class TestVerifySharedKV(CustomTestCase):
             "sglang.srt.layers.attention.triton_backend.is_gfx95_supported",
             return_value=False,
         ):
-            self.assertFalse(_should_use_verify_shared_kv(qwen, 1, False, True))
+            with patch("sglang.srt.layers.attention.triton_backend._is_xpu", False):
+                self.assertFalse(_should_use_verify_shared_kv(qwen, 1, False, True))
+            with patch("sglang.srt.layers.attention.triton_backend._is_xpu", True):
+                self.assertTrue(_should_use_verify_shared_kv(qwen, 1, False, True))
+                self.assertFalse(_should_use_verify_shared_kv(qwen, 2, False, True))
 
 
 if __name__ == "__main__":
