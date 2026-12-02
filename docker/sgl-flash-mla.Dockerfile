@@ -9,9 +9,9 @@ ARG ARCH=x86_64
 ARG CUDA_VERSION=13.4
 ARG PYTHON_VERSION=3.12
 ARG PYTHON_TAG=cp312-cp312
-ARG TORCH_VER=2.14.1
-# PyTorch CUDA channel the build torch comes from (cu130 or cu134).
-ARG TORCH_CUDA_TAG=cu130
+ARG TORCH_VER=2.15.0
+# PyTorch CUDA channel the build torch comes from (cu134 or cu130).
+ARG TORCH_CUDA_TAG=cu134
 ARG PIP_DEFAULT_INDEX=https://pypi.python.org/simple
 ARG PYTORCH_MIRROR=download.pytorch.org
 

@@ -7,7 +7,7 @@
 #   CUDA_VERSION:   13.4
 #   FLASHMLA_SRC:   path to a checkout of sgl-project/FlashMLA (submodules included)
 #   ARCH:           x86_64 (default) or aarch64
-#   CU_TAG:         cu130 (default) or cu134 -- the PyTorch CUDA channel the wheel
+#   CU_TAG:         cu134 (default) or cu130 -- the PyTorch CUDA channel the wheel
 #                   is built against and published for. TORCH_VER in the
 #                   environment picks the torch version (default: the Dockerfile's).
 #
@@ -18,10 +18,10 @@
 #
 # On the two version numbers: the kernels are compiled by CUDA 13.4, because they
 # use `cvt` with `.scaled::n2::ue8m0` (nvcc >= 13.1) and older toolkits emit
-# suboptimal instructions for them. The +cu130 tag describes the *runtime* the
+# suboptimal instructions for them. The +<CU_TAG> tag describes the *runtime* the
 # wheel is published for: the extensions link libcudart.so.13, whose SONAME
-# carries only the major version, and call no cudart API newer than 13.0, so a
-# 13.4-built wheel loads against the cu130 torch SGLang ships.
+# carries only the major version, and call no cudart API newer than 13.0, so the
+# wheel also loads against a torch from an older CUDA 13 channel.
 set -ex
 
 if [ $# -lt 3 ]; then
@@ -33,7 +33,7 @@ PYTHON_VERSION="$1"
 CUDA_VERSION="$2"
 FLASHMLA_SRC="$(cd "$3" && pwd)"
 ARCH="${4:-$(uname -i)}"
-CU_TAG="${5:-cu130}"
+CU_TAG="${5:-cu134}"
 
 if [ "${CUDA_VERSION}" != "13.4" ]; then
   echo "Unsupported CUDA_VERSION: ${CUDA_VERSION} (the kernels require 13.4)" >&2
