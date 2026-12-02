@@ -481,9 +481,16 @@ class CommonKVManager(BaseKVManager):
         )
         self.deferred_bootstrap = None
         if self.defer_decode_allocation:
-            if any(state != StateType.DSA for state in args.state_types):
+            unsupported_states = set(args.state_types) - {
+                StateType.DSA,
+                StateType.MAMBA,
+                StateType.DRAFT_RING,
+                StateType.REQUEST_ROW,
+            }
+            if unsupported_states:
                 raise ValueError(
-                    "prefill_complete currently supports full-attention and DSA KV pools only"
+                    "prefill_complete does not support state pools "
+                    f"{sorted(s.name for s in unsupported_states)}"
                 )
             if disaggregation_mode == DisaggregationMode.PREFILL:
                 self.deferred_bootstrap = DeferredBootstrap(
