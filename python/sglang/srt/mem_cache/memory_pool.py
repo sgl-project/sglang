@@ -79,6 +79,7 @@ from sglang.srt.mem_cache.kv.alloc.id_space import IdSpace, IdSpaceKind
 from sglang.srt.mem_cache.kv.memory.views import MHAKVView, MLAKVView
 from sglang.srt.mem_cache.kv.router import KVLayerRouter, PlainPoolRouter
 from sglang.srt.mem_cache.kv.state_storage import StateStorage
+from sglang.srt.mem_cache.kv_cache_dtype import mxfp8_kv_via_bf16
 from sglang.srt.mem_cache.kv_vmm_backing import KvVmmBufferOwner
 from sglang.srt.mem_cache.layout.token_major import (
     build_mamba_entry_views,
@@ -2105,6 +2106,8 @@ class KvBufferDesc:
 
 class KVCache(abc.ABC):
     layer_shard_enabled: bool = False
+    # Only the MLA pool's own door can be written by an external kernel.
+    supports_external_mla_kv_write: bool = False
     post_capture_active: bool = False
     rows_are_dcp_collapsed: bool = False
 
@@ -4149,7 +4152,7 @@ class MHATokenToKVPoolMXFP8(MHATokenToKVPool):
                     for _ in range(self.layer_num)
                 ]
                 self.dq_k_buffer = self.dq_v_buffer = None
-                if self.layer_num and get_platform().is_sm120:
+                if self.layer_num and mxfp8_kv_via_bf16(platform=get_platform()):
                     self.dq_k_buffer = torch.zeros(
                         (m, n, k), dtype=torch.bfloat16, device=self.device
                     )
@@ -5255,6 +5258,23 @@ class MLATokenToKVPool(KVCache, MLAKVView):
         if self.write_loc_is_dcp_resolved or self.dcp_replicated:
             return 1
         return get_parallel().attn_dcp_size
+
+    @property
+    def supports_external_mla_kv_write(self) -> bool:
+        """Whether an external kernel may write the rows this pool's MLA door writes."""
+        return (
+            type(self).set_mla_kv_buffer is MLATokenToKVPool.set_mla_kv_buffer
+            and type(self)._write_mla_kv_buffer is MLATokenToKVPool._write_mla_kv_buffer
+            and type(self)._scatter_mla_rows is MLATokenToKVPool._scatter_mla_rows
+            and not self.requires_physical_write_loc
+            and self._write_loc_dcp_span == get_parallel().attn_dcp_size
+        )
+
+    def owned_write_rows(self, loc: torch.Tensor) -> torch.Tensor:
+        """``loc`` as this rank's rows, -1 at the reserved slot 0 or another rank's."""
+        span = self._write_loc_dcp_span
+        owned = (loc % span == get_parallel().attn_dcp_rank) & (loc != 0)
+        return torch.where(owned, loc // span, -1)
 
     def _scatter_mla_rows(
         self,
