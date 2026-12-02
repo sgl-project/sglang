@@ -262,10 +262,13 @@ class TestXpuCclDefaults(CustomTestCase):
         from sglang.srt.distributed import bootstrap
 
         kernel = SimpleNamespace(enable_xpu_monokernel=True)
+        graph = SimpleNamespace(cuda_graph_config=None)
         with (
             patch.dict("os.environ", {"CCL_SYCL_ALLREDUCE_ARC": "1"}) as env,
             patch.object(
-                bootstrap, "get_exec", return_value=SimpleNamespace(kernel=kernel)
+                bootstrap,
+                "get_exec",
+                return_value=SimpleNamespace(kernel=kernel, graph=graph),
             ),
         ):
             bootstrap._set_xpu_ccl_defaults()

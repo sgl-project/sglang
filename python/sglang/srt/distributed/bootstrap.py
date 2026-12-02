@@ -31,6 +31,7 @@ from sglang.srt.layers.dp_attention import (
     lm_head_vp_spans_replicas,
 )
 from sglang.srt.layers.layernorm_sp import initialize_layernorm_sp
+from sglang.srt.model_executor.cuda_graph_config import Backend
 from sglang.srt.platforms import current_platform
 from sglang.srt.runtime_context import (
     get_device,
@@ -294,8 +295,19 @@ def _set_xpu_ccl_defaults() -> None:
     # With the XPU monokernels the path stays off: their decode graphs give wrong
     # tokens (a repeated token) when the all-reduces around the monokernel use it;
     # eager steps and the default path are fine.
-    if getattr(get_exec().kernel, "enable_xpu_monokernel", False):
-        os.environ.setdefault("CCL_SYCL_ALLREDUCE_ARC", "0")
+    execution = get_exec()
+    if getattr(execution.kernel, "enable_xpu_monokernel", False):
+        arc = os.environ.setdefault("CCL_SYCL_ALLREDUCE_ARC", "0")
+        if (
+            arc == "1"
+            and (graph := execution.graph.cuda_graph_config) is not None
+            and graph.decode.backend != Backend.DISABLED
+        ):
+            raise ValueError(
+                "CCL_SYCL_ALLREDUCE_ARC=1 is incompatible with XPU monokernel "
+                "decode graphs because oneCCL can read stale peer data during "
+                "replay. Set CCL_SYCL_ALLREDUCE_ARC=0 or disable decode graphs."
+            )
         return
     if "Arc" in torch.xpu.get_device_name():
         os.environ.setdefault("CCL_SYCL_ALLREDUCE_ARC", "1")

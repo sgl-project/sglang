@@ -487,7 +487,11 @@ def install_monokernel_forward(
         for reason in rank_reasons
     ]
     if reasons:
-        raise ValueError(f"{_flag()}: " + "; ".join(reasons))
+        message = "; ".join(reasons)
+        if spec.allow_model_fallback:
+            logger.info("monokernel %s: %s: the normal forward", spec.name, message)
+            return
+        raise ValueError(f"{_flag()}: {message}")
 
     mode, tokens = _server_step()
     if spec.tokens_per_request is not None:
@@ -519,6 +523,12 @@ def install_monokernel_forward(
     if any(other != served for other in _gather_tp(served)):
         raise RuntimeError(f"{_flag()}: the ranks route different graph keys")
     if not served:
+        if spec.allow_model_fallback:
+            logger.info(
+                "monokernel %s has no supported step width: the normal forward",
+                spec.name,
+            )
+            return
         raise ValueError(
             f"{_flag()}: {spec.name} has no width for this "
             f"server's steps ({tokens} tokens a request)"
@@ -656,7 +666,8 @@ def _draft_extend_keys(
     *, backend: str, widths: tuple[int, ...], sizes: set[int]
 ) -> frozenset[ShapeKey]:
     """The graph keys of a chain draft's draft extend steps: every request holds the
-    verify width's tokens. ``sizes`` are the captured batch sizes (empty without graphs)."""
+    verify width's tokens. ``sizes`` are the captured batch sizes (empty without graphs).
+    """
     tokens = int(get_spec().speculative_num_draft_tokens or 0)
     if backend not in _DRAFT_EXTEND_BACKENDS or tokens < 2:
         return frozenset()
