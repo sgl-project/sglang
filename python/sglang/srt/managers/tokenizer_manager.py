@@ -231,6 +231,7 @@ from sglang.srt.server_args import (
 from sglang.srt.speculative.spec_decoding_metrics import (
     populate_spec_info,
 )
+from sglang.srt.state_capturer.routed_experts_codec import RoutedExpertsEncoder
 from sglang.srt.utils import (
     configure_gc_logging,
     freeze_gc,
@@ -755,6 +756,7 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
 
         # Init running status
         self.init_running_status()
+        self.init_routed_experts_encoder()
 
         # Init logging and dumping
         self.init_request_logging_and_dumping()
@@ -937,6 +939,11 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
     def is_ready(self) -> bool:
         """Return whether this server should receive new requests."""
         return not self.is_pause and self.is_healthy()
+
+    def init_routed_experts_encoder(self):
+        self.routed_experts_encoder = RoutedExpertsEncoder(
+            get_exec().features.routed_experts_encoding
+        )
 
     def init_request_logging_and_dumping(self):
         # TODO: Refactor and organize the log export code.
@@ -3503,8 +3510,8 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                 if val is not None:
                     # BatchStrOutput is pre-encoded by the detokenizer;
                     # BatchTokenIDOutput (skip_tokenizer_init) bypasses it.
-                    if isinstance(val, torch.Tensor):
-                        val = pybase64.b64encode(val.numpy().tobytes()).decode("utf-8")
+                    if not isinstance(val, str):
+                        val = self.routed_experts_encoder.encode(val)
                     meta_info["routed_experts"] = val
             if getattr(recv_obj, "indexer_topk", None):
                 val = recv_obj.indexer_topk[i]

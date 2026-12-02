@@ -6,6 +6,7 @@ import torch
 import torch.nn.functional as F
 
 from sglang.srt.configs.model_config import ModelConfig
+from sglang.srt.eplb.expert_location import get_global_expert_location_metadata
 from sglang.srt.layers.dp_attention import (
     attn_tp_all_gather_into_tensor,
     dp_slot_in,
@@ -27,10 +28,28 @@ from sglang.srt.runtime_context import (
     is_scheduler_io_rank,
 )
 from sglang.srt.state_capturer.base import BaseTopkCapturer, TopkCaptureOutput
+from sglang.srt.state_capturer.routed_experts_codec import (
+    ZSTD,
+    decode_routed_experts,
+    is_zstd_routed_experts,
+)
 from sglang.srt.utils.device import async_d2h
 
 # Key of the routed-expert rows in the tensor dicts pipeline stages exchange.
 PP_ROUTED_EXPERTS_KEY = "routed_experts"
+
+
+def _host_dtype() -> torch.dtype:
+    """Narrowest dtype holding every captured id: capture records logical ids, whose
+    count, unlike the physical one, never changes at runtime."""
+    metadata = get_global_expert_location_metadata()
+    if metadata is None:
+        return torch.int32
+    if metadata.num_logical_experts <= 1 << 8:
+        return torch.uint8
+    if metadata.num_logical_experts <= 1 << 15:
+        return torch.int16  # CPU indexing has no uint16 kernels
+    return torch.int32
 
 
 def _is_scattered_a2a_backend() -> bool:
@@ -95,6 +114,13 @@ class RoutedExpertsCapturer(BaseTopkCapturer):
         self.stage_start_layer = stage_start_layer
         self.stage_end_layer = stage_end_layer
         self.is_pipelined = get_parallel().pp_size > 1
+        # Sorting and narrowing change the rows clients see, so only zstd does them.
+        # Pipeline stages relay the rows over NCCL, which has no int16, so they
+        # stay int32 there.
+        self.sort_rows = get_exec().features.routed_experts_encoding == ZSTD
+        self.rows_dtype = (
+            _host_dtype() if self.sort_rows and not self.is_pipelined else torch.int32
+        )
         topk_size = model_config.hf_text_config.num_experts_per_tok
         num_layers = model_config.hf_text_config.num_hidden_layers
 
@@ -121,6 +147,7 @@ class RoutedExpertsCapturer(BaseTopkCapturer):
             # slice of the rows to the next stage, so all keep a device cache.
             allocate_host_cache=is_scheduler_io_rank(),
             allocate_device_cache=is_scheduler_io_rank() or self.is_pipelined,
+            host_dtype=self.rows_dtype,
         )
 
         # Rebuild the full token batch before routed-expert readback.
@@ -188,6 +215,13 @@ class RoutedExpertsCapturer(BaseTopkCapturer):
             cuda_graph_batch=cuda_graph_batch,
             no_copy_to_cpu=no_copy_to_cpu or self.is_pipelined,
         )
+
+    def _canonicalize_rows(self, slice_gpu: torch.Tensor) -> torch.Tensor:
+        # Replay needs only the expert set; sorted rows compress far better. Only the
+        # padded rows hold -1, and they are sliced off before this, so narrowing is exact.
+        if self.sort_rows:
+            slice_gpu = slice_gpu.sort(dim=-1).values
+        return slice_gpu.to(self.rows_dtype)
 
     def _get_local_slice(
         self,
@@ -278,14 +312,11 @@ def destroy_global_experts_capturer():
 
 
 def extract_routed_experts_from_meta_info(data):
-    # To solve the performance issue, we return the experts_ids in base64
-    # We left this function for user to change it back to normal int32
-    # See detokenizer_manager::_extract_routed_experts
-    routed_experts_base64 = data["meta_info"].get("routed_experts", None)
-    routed_experts = np.frombuffer(
-        pybase64.b64decode(routed_experts_base64.encode("utf-8")), dtype=np.int32
-    )
-    return routed_experts
+    """Flat int32 routed experts from a response, in either encoding."""
+    payload = data["meta_info"]["routed_experts"]
+    if not is_zstd_routed_experts(payload):
+        return np.frombuffer(pybase64.b64decode(payload, validate=True), dtype=np.int32)
+    return decode_routed_experts(payload).astype(np.int32).reshape(-1)
 
 
 def disable_routed_experts_capture_for_draft(model: Any) -> None:
