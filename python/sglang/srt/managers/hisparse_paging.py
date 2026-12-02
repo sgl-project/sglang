@@ -1198,20 +1198,49 @@ class HiSparsePagingManager:
                 continue
             logical = self._req_rows(rid, staged, end).to(torch.int64)
             device_locs = mapping[logical]
-            host_locs = coordinator.mem_pool_host.alloc_paged_token_slots(
+            host = coordinator.mem_pool_host
+            host_locs = host.alloc_paged_token_slots(
                 coordinator.req_to_host_pool,
                 coordinator.req_to_host_pool_allocated_len,
                 rid,
                 staged,
                 end - staged,
             )
-            coordinator.mem_pool_host.backup_from_device_all_layer(
-                coordinator.mem_pool_device, host_locs, device_locs, io_backend="kernel"
-            )
+            self._backup_rows(host, staged, host_locs, device_locs)
             coordinator._hs_staged_len[rid] = end
             self.stats[2] += 1
             self.stats[3] += end - staged
             self.register(rid, req)
+
+    def _backup_rows(self, host, staged: int, host_locs, device_locs) -> None:
+        """Copy rows [staged, end) of one request to host; end is a page boundary.
+
+        A host pool that moves whole pages for any count that is a multiple of a page
+        (DeepSeek-V4's) would take an unaligned run of that length for whole pages:
+        the rows up to the first page boundary go row by row, the whole pages after
+        them page by page."""
+        P = self._coordinator.page_size
+        by_rows = getattr(host, "backup_tokens_from_device_all_layer", None)
+        head = min(-staged % P, int(host_locs.numel()))
+        if by_rows is not None and head:
+            by_rows(host_locs[:head], device_locs[:head])
+            host_locs, device_locs = host_locs[head:], device_locs[head:]
+            if self._check and host_locs.numel():
+                ok = (
+                    host_locs.numel() % P == 0
+                    and bool((host_locs[::P] % P == 0).all())
+                    and bool((device_locs[::P] % P == 0).all())
+                )
+                if not ok:
+                    raise RuntimeError(
+                        "HiSparse paged: a seal's whole pages are not page-aligned"
+                    )
+        host.backup_from_device_all_layer(
+            self._coordinator.mem_pool_device,
+            host_locs,
+            device_locs,
+            io_backend="kernel",
+        )
 
     def _fold(self) -> None:
         """Fold the selection counters into the decayed scores of the HBM frames and the host pages."""

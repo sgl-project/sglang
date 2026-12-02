@@ -83,6 +83,7 @@ from sglang.srt.mem_cache.memory_pool import (
 )
 from sglang.srt.mem_cache.stream_handoff import handed_over, staged
 from sglang.srt.mem_cache.memory_pool_host import DeepSeekV4PagedHostPool
+from sglang.srt.mem_cache.pool_host.common import make_kernel_ptr_table
 from sglang.srt.mem_cache.pool_host.mha import HiSparseMHATokenToKVPoolHost
 from sglang.srt.mem_cache.pool_host.mla import MLATokenToKVPoolHost
 from sglang.srt.model_executor.runner_utils.capture_mode import (
@@ -755,6 +756,63 @@ class _HsUnifiedMLAHost(MLATokenToKVPoolHost):
         return
 
 
+def check_dsv4_paged_supported(*, num_draft_tokens: int) -> None:
+    """Reject what paged residency on DeepSeek-V4 does not cover yet."""
+    from sglang.srt.runtime_context import get_disagg, get_exec
+
+    what = None
+    if num_draft_tokens > 0:
+        what = "speculative decoding (MTP)"
+    elif envs.SGLANG_HISPARSE_PAGED_EXCLUSIVE.get():
+        what = "SGLANG_HISPARSE_PAGED_EXCLUSIVE"
+    elif envs.SGLANG_HISPARSE_PAGED_SHORT_RESIDENT.get():
+        what = "SGLANG_HISPARSE_PAGED_SHORT_RESIDENT"
+    elif get_disagg().disaggregation_mode not in (None, "null"):
+        what = "PD disaggregation"
+    elif _is_hip or _is_xpu or not torch.cuda.is_available():
+        what = "a platform other than CUDA (it needs CUDA virtual memory management)"
+    elif get_exec().kernel.dsv4_attn_backend in ("flashmla_mega", "trtllm"):
+        what = (
+            f"--dsv4-attn-backend {get_exec().kernel.dsv4_attn_backend} (its KV "
+            "layout is not V4; DeepSeek-V4.1 needs --dsv4-attn-backend flashmla)"
+        )
+    if what is not None:
+        raise ValueError(
+            f"SGLANG_HISPARSE_PAGED on DeepSeek-V4 is not supported with {what} yet."
+        )
+
+
+class _HsUnifiedDSV4Host(DeepSeekV4PagedHostPool):
+    """The DeepSeek-V4 ratio-4 host pool over the host pages of the device pool's
+    address range (no allocation, no registration: the range is pinned and mapped
+    for the GPU, so the transfer kernels use its addresses directly). Host slot s
+    is row host_row0 + s of the range."""
+
+    def __init__(self, *args, hs_device_pool=None, **kwargs):
+        self._hs_device_pool = hs_device_pool
+        super().__init__(*args, **kwargs)
+
+    def _allocate_host_buffers(self) -> None:
+        assert self.layout == "layer_first", self.layout
+        self.kv_buffer = self._hs_device_pool.hs_host_region()
+        assert len(self.kv_buffer) == self.layer_num and all(
+            tuple(b.shape) == (self.num_host_pages, self.item_bytes)
+            for b in self.kv_buffer
+        ), "HiSparse unified VA: host pages do not match the host pool"
+        self.data_refs = list(self.kv_buffer)
+        self.data_ptrs = make_kernel_ptr_table(
+            self.data_refs, self.gpu_device, host_memory_registered=False
+        )
+        logger.info(
+            "HiSparse unified VA: DeepSeek-V4 host pool of %d pages mapped in the "
+            "device pool's range",
+            self.num_host_pages,
+        )
+
+    def destroy(self):
+        return
+
+
 class HiSparseCoordinator:
     hs_spec_res = False  # (class default for coordinators built without __init__)
     _recv_buffer_hold = None  # (class default) req slot -> buffer slots kept for a PD transfer
@@ -823,13 +881,27 @@ class HiSparseCoordinator:
                 + page_size
                 - 1
             ) // page_size
-            self.mem_pool_host = DeepSeekV4PagedHostPool(
+            host_kw = {}
+            host_cls = DeepSeekV4PagedHostPool
+            if self._hs_unified:
+                # The host pages of the device pool's range: at least today's host pool.
+                va_pages = self.mem_pool_device._hs_va.host_rows // page_size
+                if va_pages < num_host_pages:
+                    raise ValueError(
+                        f"HiSparse paged: {va_pages} host pages in the ratio-4 range, "
+                        f"{num_host_pages} needed"
+                    )
+                num_host_pages = va_pages
+                host_cls = _HsUnifiedDSV4Host
+                host_kw = dict(pin_memory=False, hs_device_pool=self.mem_pool_device)
+            self.mem_pool_host = host_cls(
                 pool_name="dsv4_hisparse_c4",
                 device_buffers=self.mem_pool_device.kv_buffer,
                 item_bytes=self.mem_pool_device.bytes_per_page_padded,
                 num_host_pages=num_host_pages,
                 slot_page_size=page_size,
                 layout="layer_first",
+                **host_kw,
             )
             self.item_size_bytes = (
                 self.mem_pool_device.kv_cache_total_dim
@@ -1001,8 +1073,22 @@ class HiSparseCoordinator:
         self.enable_resident = envs.SGLANG_HISPARSE_PAGED.get()
         if self.enable_resident and not self._hs_unified:
             raise ValueError(
-                "SGLANG_HISPARSE_PAGED needs the DSA HiSparse pool on its mapped "
-                "address range (not DeepSeek V4, MiniMax or a hybrid-linear pool)."
+                "SGLANG_HISPARSE_PAGED needs a HiSparse pool on its mapped address "
+                "range: the DSA pool (GLM-5.x, DeepSeek-V3.2) or the DeepSeek-V4 "
+                "ratio-4 pool. MiniMax and hybrid linear-attention pools are not "
+                "supported yet."
+            )
+        if self.enable_resident and self.is_dsv4_hisparse:
+            check_dsv4_paged_supported(num_draft_tokens=num_draft_tokens)
+            # Resident ratio-4 layers (SGLANG_HISPARSE_RESIDENT_LAYERS) live in a pool
+            # of their own (c4_resident_kv_pool) that the coordinator never sees: the
+            # pool here, and so the range, the paging groups and the host pool, holds
+            # the offloaded layers only.
+            assert not self._resident_pool_layers
+            # A buffered prompt's hot buffer is charged at admission.
+            self.token_to_kv_pool_allocator.configure_paged_buffer(
+                device_buffer_size=self.device_buffer_size,
+                padded_buffer_size=self.padded_buffer_size,
             )
         # Exclusive placement: a page in the device pool holds a host slot only
         # until the slot is needed, so the logical pool may exceed the host pool.
@@ -2282,7 +2368,10 @@ class HiSparseCoordinator:
             if self._can_stay_resident(req):
                 self._make_resident(req)
             else:
-                if (
+                if self.enable_resident and self.is_dsv4_hisparse:
+                    # The whole hot buffer is taken now, past the prefill's pages.
+                    self._dsv4_reclaim_for_buffer(req)
+                elif (
                     self._resident
                 ):  # a prompt just under the buffer size takes one extra page
                     self.reclaim_device(self.mem_pool_device.page_size)
@@ -2291,6 +2380,26 @@ class HiSparseCoordinator:
             req.hisparse_staging = False
             ready_reqs.append(req)
         return ready_reqs
+
+    def _dsv4_buffer_shortfall(self, req: Req) -> int:
+        """Device rows alloc_device_buffer adds to a buffered DeepSeek-V4 prompt's
+        prefill pages: the padded buffer is allocated whole."""
+        P = self.page_size
+        rows = req.extend_end // self.compress_ratio
+        return max(self.padded_buffer_size - -(-rows // P) * P, 0)
+
+    def _dsv4_reclaim_for_buffer(self, req: Req) -> None:
+        need = self._dsv4_buffer_shortfall(req)
+        dev = self.token_to_kv_pool_allocator.hisparse_attn_allocator
+        if need <= dev.available_size():
+            return
+        self.reclaim_device(need)
+        if dev.available_size() < need:
+            raise RuntimeError(
+                f"HiSparse paged: no room for the hot buffer of request {req.rid}: "
+                f"{need} device rows needed, {dev.available_size()} free after moving "
+                "resident pages to host"
+            )
 
     def prepare_spec_verify(self, batch: ScheduleBatch) -> None:
         self.spec_swap.prepare_verify(batch)
@@ -2381,6 +2490,16 @@ class HiSparseCoordinator:
                 )
             return
 
+        if self.enable_resident:
+            self._dsv4_paged_decode_locs(
+                seq_lens,
+                out_cache_loc,
+                req_pool_indices,
+                seq_lens_cpu,
+                req_pool_indices_cpu,
+            )
+            return
+
         active_reqs = seq_lens % self.compress_ratio == 0
         if not torch.any(active_reqs):
             return
@@ -2407,6 +2526,101 @@ class HiSparseCoordinator:
         self.mem_pool_device.full_to_hisparse_device_index_mapping[compressed_locs] = (
             reserved_buffer_loc
         )
+
+    def _dsv4_paged_decode_locs(
+        self,
+        seq_lens: torch.Tensor,
+        out_cache_loc: torch.Tensor,
+        req_pool_indices: torch.Tensor,
+        seq_lens_cpu: torch.Tensor,
+        req_pool_indices_cpu: torch.Tensor,
+    ) -> None:
+        """DeepSeek-V4 decode prep under paged residency. A step whose new token
+        closes a compressed row (seq_len % 4 == 0) maps that row's logical slot to
+        a device row: the reserved buffer slot of a buffered request, or for a
+        resident request a paged device row next to its previous row (or a fresh
+        page). The rows to update are picked on the host mirrors: no sync."""
+        r = self.compress_ratio
+        # Every step: the graph choice (all-resident or mixed).
+        self._hs_build_dev_page_table(
+            req_pool_indices, seq_lens_cpu, req_pool_indices_cpu
+        )
+        seq_cpu = [int(x) for x in seq_lens_cpu.tolist()]
+        rpi_cpu = [int(x) for x in req_pool_indices_cpu.tolist()]
+        active = [i for i, n in enumerate(seq_cpu) if n % r == 0]
+        if not active:
+            return
+        resident = [j for j, i in enumerate(active) if rpi_cpu[i] in self._resident]
+        buffered = [j for j, i in enumerate(active) if rpi_cpu[i] not in self._resident]
+        idx = self._gpu_rows(active)
+        active_seq_lens = seq_lens[idx]
+        active_req_pool_indices = req_pool_indices[idx]
+        compressed_seq_lens = active_seq_lens // r
+        reserved_positions = (compressed_seq_lens - 1).clamp(
+            max=self.device_buffer_size
+        )
+        reserved_buffer_loc = self.req_to_device_buffer[
+            active_req_pool_indices, reserved_positions
+        ]
+        if resident:
+            self._resident_steps += 1
+            res_idx = self._gpu_rows(resident)
+            reserved_buffer_loc[res_idx] = self._dsv4_resident_decode_locs(
+                active_seq_lens[res_idx],
+                active_req_pool_indices[res_idx],
+                [seq_cpu[active[j]] // r for j in resident],
+            )
+        if buffered:
+            # A resident request has no buffer: its reserved column stays as it is.
+            buf_rows, buf_locs = active_req_pool_indices, reserved_buffer_loc
+            if resident:
+                b = self._gpu_rows(buffered)
+                buf_rows, buf_locs = buf_rows[b], buf_locs[b]
+            self.req_device_buffer_token_locs[
+                :, buf_rows, self.device_buffer_size
+            ] = buf_locs.to(torch.int32)
+        compressed_locs = self.token_to_kv_pool_allocator.get_last_loc_compressed(
+            out_cache_loc[idx]
+        )
+        self.mem_pool_device.full_to_hisparse_device_index_mapping[compressed_locs] = (
+            reserved_buffer_loc
+        )
+
+    def _dsv4_resident_decode_locs(
+        self,
+        seq_lens: torch.Tensor,
+        req_pool_indices: torch.Tensor,
+        rows_cpu: List[int],
+    ) -> torch.Tensor:
+        """Device rows of the compressed rows resident requests close this step:
+        the row after the previous one in its page, or the first of a fresh page.
+        seq_lens: token counts (each a multiple of 4); rows_cpu: their row counts."""
+        r = self.compress_ratio
+        P = self.page_size
+        dev = self.token_to_kv_pool_allocator.hisparse_attn_allocator
+        need_pages = sum(1 for c in rows_cpu if (c - 1) % P == 0)
+        if need_pages * P > dev.available_size():
+            self.reclaim_device(need_pages * P)
+        mapping = self.token_to_kv_pool_allocator.full_to_hisparse_device_index_mapping
+        # Row c - 2 holds token 4c - 5 (a resident request has more rows than a
+        # buffer, so c >= 2); it shares the open page with row c - 1 unless that one
+        # starts a page, and an open page is never sealed, so its slot is a device row.
+        prev_logical = (
+            self.req_to_token_pool.req_to_token[req_pool_indices, seq_lens - r - 1].to(
+                torch.int64
+            )
+            // r
+        )
+        new_locs = dev.alloc_decode(
+            seq_lens // r,
+            torch.tensor(rows_cpu, dtype=torch.int64),
+            mapping[prev_logical],
+        )
+        if new_locs is None:
+            raise RuntimeError(
+                "HiSparse resident decode allocation failed after reclaim"
+            )
+        return new_locs.to(torch.int64)
 
     def _eager_backup_previous_token(
         self,
@@ -2803,6 +3017,8 @@ class HiSparseCoordinator:
             mapping=self.token_to_kv_pool_allocator.full_to_hisparse_device_index_mapping,
             num_real_reqs=self.num_real_reqs,
             output=top_k_indices,
+            # positions and seq_lens are in compressed rows on DeepSeek-V4
+            compress_ratio=self.compress_ratio if self.is_dsv4_hisparse else 1,
         )
 
     def swap_in_selected_blocks(
