@@ -599,12 +599,13 @@ class TestAllocationIntegration(CustomTestCase):
         move(reqs, scheduler.disagg_prefill_transfer_queue)
         scheduler.attn_cp_cpu_group = scheduler.attn_tp_cpu_group = object()
         scheduler.output_streamer = Mock()
-        scheduler.send_kv_chunk = Mock()
+        scheduler.send_kv = Mock()
         enter_scope(
             self,
+            # Single rank: the TP/CP reduction is the identity.
             patch(
-                "sglang.srt.disaggregation.prefill.poll_and_all_reduce_attn_cp_tp_group",
-                side_effect=lambda senders, *groups: [s.poll() for s in senders],
+                "sglang.srt.disaggregation.utils._all_reduce_polls",
+                side_effect=lambda polls, group: polls,
             ),
         )
         enter_scope(
@@ -640,11 +641,11 @@ class TestAllocationIntegration(CustomTestCase):
         )
         self.assertEqual(scheduler.process_disagg_prefill_transfer_queue(), [])
         self.assertEqual(list(scheduler.disagg_prefill_transfer_queue), [req])
-        scheduler.send_kv_chunk.assert_not_called()
+        scheduler.send_kv.assert_not_called()
         # This is the existing metadata-received transition, not readiness.
         self.prefill.update_status(1, KVPoll.WaitingForInput)
         self.assertEqual(scheduler.process_disagg_prefill_transfer_queue(), [])
-        scheduler.send_kv_chunk.assert_called_once_with(req, last_chunk=True)
+        scheduler.send_kv.assert_called_once_with(req)
         self.assertFalse(req.pending_bootstrap)
 
     def test_parked_prefill_reclaims_only_one_slot(self):
@@ -835,7 +836,7 @@ class TestAllocationIntegration(CustomTestCase):
         )
         self.pp_step(schedulers)
         for scheduler, req in zip(schedulers, reqs):
-            scheduler.send_kv_chunk.assert_not_called()
+            scheduler.send_kv.assert_not_called()
             self.assertTrue(req.pending_bootstrap)
             # The queued request is admitted on the same shared poll.
             self.assertEqual([r.rid for r in scheduler.waiting_queue], ["queued"])
@@ -849,7 +850,7 @@ class TestAllocationIntegration(CustomTestCase):
         )
         self.pp_step(schedulers)
         for scheduler, req in zip(schedulers, reqs):
-            scheduler.send_kv_chunk.assert_called_once_with(req, last_chunk=True)
+            scheduler.send_kv.assert_called_once_with(req)
             self.assertFalse(req.pending_bootstrap)
             self.assertEqual(list(scheduler.disagg_prefill_transfer_queue), [req])
 
@@ -865,7 +866,7 @@ class TestAllocationIntegration(CustomTestCase):
         for scheduler, req in zip(schedulers, reqs):
             scheduler.handle_bootstrap_failure.assert_called_once_with(req)
             self.assertEqual(list(scheduler.disagg_prefill_transfer_queue), [])
-            scheduler.send_kv_chunk.assert_not_called()
+            scheduler.send_kv.assert_not_called()
 
     def test_pp_stage_local_bootstrap_failure_drops_waiting_prefill_everywhere(self):
         """Under PP no stage-local poll may drop a waiting request, so without the
@@ -904,7 +905,7 @@ class TestAllocationIntegration(CustomTestCase):
             self.assertEqual(scheduler.process_disagg_prefill_transfer_queue(), [])
         self.assertEqual(self.pp_syncs, [])
         scheduler.handle_bootstrap_failure.assert_not_called()
-        scheduler.send_kv_chunk.assert_not_called()
+        scheduler.send_kv.assert_not_called()
         self.assertTrue(req.pending_bootstrap)
         self.assertEqual(list(scheduler.disagg_prefill_transfer_queue), [req])
 
