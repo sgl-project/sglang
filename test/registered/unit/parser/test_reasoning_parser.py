@@ -1081,6 +1081,34 @@ class TestGptOssDetector(CustomTestCase):
 
         self.detector = GptOssDetector()
 
+    def test_stream_reasoning_false_holds_the_analysis(self):
+        """Bug regression: stream_reasoning=False streamed gpt-oss analysis piece
+        by piece; it must arrive once, when the answer starts, or from finish()
+        when the stream ends inside the analysis."""
+        from sglang.srt.parser.reasoning_parser import GptOssDetector
+
+        chunks = [
+            "<|channel|>analysis<|message|>",
+            "Let me ",
+            "think.",
+            "<|end|><|start|>assistant<|channel|>final<|message|>",
+            "The answer",
+            " is 42.",
+        ]
+        detector = GptOssDetector(stream_reasoning=False)
+        results = [detector.parse_streaming_increment(chunk) for chunk in chunks]
+        reasoning = [r.reasoning_text for r in results if r.reasoning_text]
+        self.assertEqual(reasoning, ["Let me think."])
+        self.assertEqual("".join(r.normal_text for r in results), "The answer is 42.")
+        self.assertEqual(detector.finish().reasoning_text, "")
+
+        detector = GptOssDetector(stream_reasoning=False)
+        for chunk in chunks[:3]:
+            self.assertEqual(
+                detector.parse_streaming_increment(chunk).reasoning_text, ""
+            )
+        self.assertEqual(detector.finish().reasoning_text, "Let me think.")
+
     def test_streaming_analysis_then_final(self):
         """Test streaming parse across multiple chunks."""
         chunks = [

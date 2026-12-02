@@ -1238,6 +1238,14 @@ class GptOssDetector(BaseReasoningFormatDetector):
                 normal_parts.append(e.raw_text if e.raw_text else e.content)
         normal_text = "".join(normal_parts)
 
+        if not self.stream_reasoning:
+            # Hold the analysis until the answer starts, as the base detector does;
+            # finish() flushes _buffer when the stream ends inside the analysis.
+            self._buffer += reasoning_text
+            if not normal_text:
+                return StreamingParseResult()
+            reasoning_text, self._buffer = self._buffer, ""
+
         return StreamingParseResult(
             normal_text=normal_text,
             reasoning_text=reasoning_text,
