@@ -3,16 +3,13 @@
 
 import importlib
 import logging
-from typing import TYPE_CHECKING, Any, Dict
+from typing import Any, Dict
 
 from sglang.srt.mem_cache.hicache_storage import (
     HiCacheStorage,
     HiCacheStorageConfig,
     _maybe_wrap_hicache_storage_failure_injector,
 )
-
-if TYPE_CHECKING:
-    pass
 
 logger = logging.getLogger(__name__)
 
@@ -184,7 +181,7 @@ class StorageBackendFactory:
             return backend_class(storage_config, mem_pool_host)
         elif backend_name == "nixl":
             return backend_class(storage_config)
-        elif backend_name == "mooncake":
+        elif backend_name in ("mooncake", "kvcr"):
             backend = backend_class(storage_config, mem_pool_host)
             return backend
         elif backend_name == "npu_memcache":
@@ -253,6 +250,10 @@ StorageBackendFactory.register_backend(
     "mooncake",
     "sglang.srt.mem_cache.storage.mooncake_store.mooncake_store",
     "MooncakeStore",
+)
+
+StorageBackendFactory.register_backend(
+    "kvcr", "sglang.srt.mem_cache.storage.kvcr.kvcr_store", "KVCRStore"
 )
 
 StorageBackendFactory.register_backend(
