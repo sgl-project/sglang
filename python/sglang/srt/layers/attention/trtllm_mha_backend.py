@@ -1921,8 +1921,12 @@ class TRTLLMHAAttnBackend(FlashInferAttnBackend):
 
         num_requests = seq_lens.shape[0]
         # DCP's causal prefixes and graph buffers use the original row order.
+        # A sliding-window layer reads at most window_left + 1 tokens per request, so
+        # its requests are already balanced and length groups only add launches.
         num_splits = (
-            1 if self.dcp_size > 1 else min(self.decode_seq_len_splits, num_requests)
+            1
+            if self.dcp_size > 1 or window_left >= 0
+            else min(self.decode_seq_len_splits, num_requests)
         )
         if num_splits == 1:
             return run_group(
