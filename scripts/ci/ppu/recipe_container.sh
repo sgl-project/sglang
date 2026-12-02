@@ -9,7 +9,16 @@ jit_dir=${PPU_CI_RECIPE_JIT_DIR:-/jit}
 phase() { printf '%s\n' "$1" > "$artifact_dir/worker-phase.txt"; }
 phase runtime_dependencies
 unset PYTHONPATH PYTHONHOME VIRTUAL_ENV
-export HF_HOME="$artifact_dir/hf-cache" HF_HUB_OFFLINE=1 HF_DATASETS_OFFLINE=1
+cleanup_dirs=()
+cleanup() {
+    if (( ${#cleanup_dirs[@]} > 0 )); then
+        rm -rf -- "${cleanup_dirs[@]}"
+    fi
+}
+trap cleanup EXIT
+hf_home_dir=$(mktemp -d "${TMPDIR:-/tmp}/sglang-recipe-hf-home.XXXXXX")
+cleanup_dirs+=("$hf_home_dir")
+export HF_HOME="$hf_home_dir" HF_MODULES_CACHE="$hf_home_dir/modules" HF_HUB_OFFLINE=1 HF_DATASETS_OFFLINE=1
 if [[ -n "${PPU_CI_HF_CACHE_ROOT:-}" ]]; then
     export HF_HUB_CACHE="$PPU_CI_HF_CACHE_ROOT/hub"
     export HUGGINGFACE_HUB_CACHE="$HF_HUB_CACHE"
@@ -22,13 +31,6 @@ cd "$source_dir"
 skip_wheel_install="${PPU_CI_SKIP_WHEEL_INSTALL:-false}"
 [[ "$skip_wheel_install" == true || "$skip_wheel_install" == false ]] || exit 2
 checker=scripts/ci/ppu/check_dependencies.py
-cleanup_dirs=()
-cleanup() {
-    if (( ${#cleanup_dirs[@]} > 0 )); then
-        rm -rf -- "${cleanup_dirs[@]}"
-    fi
-}
-trap cleanup EXIT
 python3 -I -B "$checker" snapshot "$artifact_dir/dependencies-before.json"
 if [[ "$skip_wheel_install" == false ]]; then
     # The release image owns the SDK, PyTorch, DeepGEMM, FlashMLA and EvalScope.
