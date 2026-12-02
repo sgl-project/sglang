@@ -809,7 +809,9 @@ class DefaultModelLoader(BaseModelLoader):
                 weights_iterator = pt_weights_iterator(hf_weights_files)
 
         if tensor_filter is not None:
-            weights_iterator = _checked_local_experts(weights_iterator, tensor_filter)
+            weights_iterator = _checked_local_experts(
+                weights=weights_iterator, tensor_filter=tensor_filter
+            )
 
         if self.load_config.draft_model_idx is not None:
             return self._filter_mtp_weights(

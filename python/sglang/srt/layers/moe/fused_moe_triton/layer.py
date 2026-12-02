@@ -1285,7 +1285,10 @@ class FusedMoE(torch.nn.Module):
         return frozenset(
             expert_id
             for expert_id in range(num_experts)
-            if next(self._weight_loader_expert_ids(params[0], expert_id), None)
+            if next(
+                self._weight_loader_expert_ids(param=params[0], expert_id=expert_id),
+                None,
+            )
             is not None
         )
 
