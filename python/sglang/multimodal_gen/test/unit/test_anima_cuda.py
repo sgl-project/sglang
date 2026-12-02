@@ -192,6 +192,43 @@ def test_transformer_matches_cosmos(dtype, batch_size, monkeypatch):
         assert len(calls) == 11 * norms_per_forward
 
 
+@pytest.mark.skipif(
+    not torch.cuda.is_available() or torch.cuda.get_device_capability() != (10, 3),
+    reason="Anima gated residual normalization requires SM103",
+)
+@torch.no_grad()
+def test_gated_residual_norm_matches_eager_and_observes_hooks():
+    torch.manual_seed(41)
+    hidden = 2048
+    norm = anima.AnimaAdaLayerNorm(hidden, rank=16).cuda().bfloat16().eval()
+    residual = torch.randn(1, 37, hidden, device="cuda", dtype=torch.bfloat16)
+    update = torch.randn_like(residual)
+    gate, shift, scale, next_gate = torch.randn(
+        1, 1, 4 * hidden, device="cuda", dtype=residual.dtype
+    ).chunk(4, dim=-1)
+    values = (shift, scale, next_gate)
+    expected_residual = residual + gate * update
+    expected, _ = norm(expected_residual, None, None, values=values)
+    args = (norm, residual, update, gate, None, None, values)
+    with patch.object(
+        anima, "flux2_gated_resnorm_raw", wraps=anima.flux2_gated_resnorm_raw
+    ) as fused:
+        actual, result, returned_gate = anima._residual_then_norm(*args)
+        fused.assert_called_once()
+        assert torch.equal(actual, expected)
+        assert torch.equal(result, expected_residual)
+        assert returned_gate is next_gate
+
+        def zero_norm(_module, _args, out):
+            return torch.zeros_like(out)
+
+        with norm.norm.register_forward_hook(zero_norm):
+            actual, _, _ = anima._residual_then_norm(*args)
+            hooked, _ = norm(expected_residual, None, None, values=values)
+            assert torch.equal(actual, hooked)
+            fused.assert_called_once()
+
+
 @torch.no_grad()
 def test_conditioner_masks_source_and_zero_pads_output(monkeypatch):
     args = ServerArgs(

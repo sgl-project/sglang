@@ -1,6 +1,6 @@
-// Bit-exact FLUX.2 gated residual + LayerNorm + adaLN modulation.
+// Bit-exact gated residual + LayerNorm + adaLN modulation.
 //
-// The D=6144 kernel reproduces both the eager bf16 residual update and
+// The D=2048 and D=6144 kernels reproduce both the eager bf16 residual update and
 // PyTorch's 128-thread vectorized LayerNorm Welford tree. Unsupported shapes
 // stay on the existing unfused model path.
 
@@ -18,14 +18,11 @@ namespace sglang {
 
 namespace flux2_gated_resnorm {
 
-constexpr int kHidden = 6144;
 constexpr int kThreads = 128;
 constexpr int kWarps = kThreads / device::kWarpThreads;
 constexpr int kVecElems = 4;
-constexpr int kIterations = kHidden / (kThreads * kVecElems);
 
 static_assert(kWarps == 4);
-static_assert(kIterations == 12);
 
 struct Params {
   void* output;
@@ -106,7 +103,10 @@ SGL_DEVICE WelfordState warp_welford(WelfordState state, int lane) {
   return state;
 }
 
+template <int kHidden>
 __global__ void kernel(const Params __grid_constant__ params) {
+  static_assert(kHidden == 2048 || kHidden == 6144);
+  constexpr int kIterations = kHidden / (kThreads * kVecElems);
   using namespace device;
   using Vec = AlignedVector<bf16_t, kVecElems>;
 
@@ -185,6 +185,7 @@ __global__ void kernel(const Params __grid_constant__ params) {
   }
 }
 
+template <int kHidden>
 struct Kernel {
   static void
   run(tvm::ffi::TensorView output,
@@ -221,7 +222,7 @@ struct Kernel {
         .shift = shift.data_ptr(),
         .eps = static_cast<float>(eps),
     };
-    LaunchKernel(static_cast<uint32_t>(rows.unwrap()), kThreads, device.unwrap())(kernel, params);
+    LaunchKernel(static_cast<uint32_t>(rows.unwrap()), kThreads, device.unwrap())(kernel<kHidden>, params);
   }
 };
 
