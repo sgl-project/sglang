@@ -1456,8 +1456,10 @@ struct TopKKernel {
   template <TopKMode kMode, uint32_t kClusterSize, uint32_t kOccupancy>
   static void launch_small_batch_cluster(const TopKPagedParams& params, const DLDevice device) {
     using namespace host;
-    // Page-table modes stage the row's page table in smem while the selection runs.
-    constexpr bool kStage = kMode == TopKMode::PAGE_TABLE || kMode == TopKMode::DUAL_OUTPUT;
+    // Page-table modes stage the row's page table in smem while the selection runs. Blackwell only: on Hopper
+    // (H200) staging is slower for 8K rows at 12-24 rows per batch.
+    constexpr bool kStage =
+        SGL_ARCH_BLACKWELL_OR_GREATER && (kMode == TopKMode::PAGE_TABLE || kMode == TopKMode::DUAL_OUTPUT);
     constexpr uint32_t kDynSmem = (kMaxTopK + (kStage ? kPtCap : 0)) * sizeof(int32_t);
     const auto kernel = [] {
       if constexpr (kStage)
