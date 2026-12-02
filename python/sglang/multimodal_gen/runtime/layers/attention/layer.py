@@ -133,6 +133,10 @@ def _resolve_sp_attention_mode(
     return "kv_gather", args.sp_split_auto
 
 
+def _is_npu_tensor(tensor: torch.Tensor) -> bool:
+    return tensor.device.type == "npu"
+
+
 def _kv_gather_unsupported_reason(
     *,
     qkv_pre_all_to_all: bool,
@@ -959,6 +963,66 @@ class USPAttention(nn.Module):
             USPAttention._usp_a2a_stream = torch.get_device_module().Stream()
         return USPAttention._usp_a2a_stream
 
+    def _forward_npu_masked_fa(
+        self,
+        q: torch.Tensor,
+        k: torch.Tensor,
+        v: torch.Tensor,
+        attn_mask_meta: dict,
+        ctx_attn_metadata,
+        *,
+        q_prefix: torch.Tensor | None = None,
+        k_prefix: torch.Tensor | None = None,
+        v_prefix: torch.Tensor | None = None,
+    ) -> torch.Tensor | None:
+        """Pack unmasked tokens on Ascend NPU and dispatch to Ascend FA."""
+        segmented_prefix = q_prefix is not None
+        bs = q.shape[0]
+        seq = q.shape[1] + (q_prefix.shape[1] if segmented_prefix else 0)
+        indices = attn_mask_meta["indices"]
+        inv_indices = attn_mask_meta["inv_indices"]
+        assert inv_indices.shape[0] == bs * seq, (
+            "attn_mask_meta shape does not match attn_mask"
+        )
+        if indices.shape[0] == 0:
+            return None
+
+        if segmented_prefix:
+            q_full = torch.cat([q_prefix, q], dim=1)
+            k_full = torch.cat([k_prefix, k], dim=1)
+            v_full = torch.cat([v_prefix, v], dim=1)
+        else:
+            q_full, k_full, v_full = q, k, v
+
+        if indices.shape[0] == bs * seq:
+            return self.attn_impl.forward(q_full, k_full, v_full, ctx_attn_metadata)
+
+        idx = indices.to(dtype=torch.long)
+        q_unpad = q_full.reshape(-1, *q_full.shape[-2:]).index_select(0, idx)
+        k_unpad = k_full.reshape(-1, *k_full.shape[-2:]).index_select(0, idx)
+        v_unpad = v_full.reshape(-1, *v_full.shape[-2:]).index_select(0, idx)
+        if bs == 1:
+            dense_seq = indices.shape[0]
+            out_dense = self.attn_impl.forward(
+                q_unpad.reshape(1, dense_seq, *q_unpad.shape[-2:]),
+                k_unpad.reshape(1, dense_seq, *k_unpad.shape[-2:]),
+                v_unpad.reshape(1, dense_seq, *v_unpad.shape[-2:]),
+                ctx_attn_metadata,
+            )
+            out_unpad = out_dense.flatten(0, 1)
+        else:
+            out_unpad = self.attn_impl.forward_varlen(
+                q_unpad,
+                k_unpad,
+                v_unpad,
+                cu_seqlens=attn_mask_meta["cu_seqlens"],
+                max_seqlen=attn_mask_meta["max_seqlen"],
+                attn_metadata=ctx_attn_metadata,
+            )
+        out_padded = out_unpad.new_zeros((bs * seq, *out_unpad.shape[-2:]))
+        out_padded.index_copy_(0, idx, out_unpad)
+        return out_padded.view(bs, seq, *out_unpad.shape[-2:])
+
     def forward(
         self,
         q: torch.Tensor,
@@ -1194,14 +1258,17 @@ class USPAttention(nn.Module):
                 # to cutlassF. Meta-gated to opt in callers that drop masked
                 # query rows downstream (zero-filled on output, differs from
                 # SDPA semantics). Without meta, fall through to SDPA.
-                if (
+                varlen_fa_eligible = (
                     _VARLEN_FA_ENABLED
+                    and attn_mask is not None
                     and attn_mask_meta is not None
+                    and "indices" in attn_mask_meta
+                    and "cu_seqlens" in attn_mask_meta
+                    and "inv_indices" in attn_mask_meta
                     and self.backend == AttentionBackendEnum.FA
                     and attn_mask.dim() == 2
                     and attn_mask.dtype
                     in (torch.bool, torch.uint8, torch.int32, torch.int64)
-                    and q.device.type == "cuda"
                     and attn_mask.device == q.device
                     and q.dtype in (torch.float16, torch.bfloat16)
                     and (
@@ -1215,7 +1282,8 @@ class USPAttention(nn.Module):
                         not segmented_prefix
                         or q_prefix.shape == k_prefix.shape == v_prefix.shape
                     )
-                ):
+                )
+                if varlen_fa_eligible and q.device.type == "cuda":
                     bs = q.shape[0]
                     seq = q.shape[1] + (q_prefix.shape[1] if segmented_prefix else 0)
                     indices = attn_mask_meta["indices"]
@@ -1285,6 +1353,19 @@ class USPAttention(nn.Module):
                             ver=_fa_backend.fa_ver,
                         )
                         return fused_scatter_to_padded(out_unpad, inv_indices, bs, seq)
+                elif varlen_fa_eligible and _is_npu_tensor(q) and not self.causal:
+                    out = self._forward_npu_masked_fa(
+                        q,
+                        k,
+                        v,
+                        attn_mask_meta,
+                        ctx_attn_metadata,
+                        q_prefix=q_prefix,
+                        k_prefix=k_prefix,
+                        v_prefix=v_prefix,
+                    )
+                    if out is not None:
+                        return out
 
                 if segmented_prefix:
                     q = torch.cat([q_prefix, q], dim=1)
@@ -2082,6 +2163,7 @@ class USPAttention(nn.Module):
                     v_group,
                     joint_mask,
                     attn_mask_meta=joint_mask_meta,
+                    attn_metadata=ctx_attn_metadata,
                 )
             return self.attn_impl.forward(q_group, k_group, v_group, ctx_attn_metadata)
 
@@ -2184,7 +2266,12 @@ class USPAttention(nn.Module):
         if attn_mask is not None:
             assert rep_first, "the joint key mask is built in [rep, shard] order"
             return self._masked_local_attention(
-                q, k, v, attn_mask, attn_mask_meta=attn_mask_meta
+                q,
+                k,
+                v,
+                attn_mask,
+                attn_mask_meta=attn_mask_meta,
+                attn_metadata=ctx_attn_metadata,
             )
         return self.attn_impl.forward(q, k, v, ctx_attn_metadata)
 
@@ -2195,6 +2282,7 @@ class USPAttention(nn.Module):
         v: torch.Tensor,
         attn_mask: torch.Tensor,
         attn_mask_meta: dict | None = None,
+        attn_metadata=None,
     ) -> torch.Tensor:
         """Rank-local attention with a [B, S] key mask over full-sequence
         q/k/v (heads may already be sharded). Mirrors the single-rank masked
@@ -2202,16 +2290,19 @@ class USPAttention(nn.Module):
         dropped-query-row semantics (masked rows zero-filled on output), SDPA
         with an additive mask otherwise.
         """
-        if (
+        varlen_fa_eligible = (
             _VARLEN_FA_ENABLED
             and attn_mask_meta is not None
+            and "indices" in attn_mask_meta
+            and "cu_seqlens" in attn_mask_meta
+            and "inv_indices" in attn_mask_meta
             and self.backend == AttentionBackendEnum.FA
             and attn_mask.dtype in (torch.bool, torch.uint8, torch.int32, torch.int64)
-            and q.device.type == "cuda"
             and attn_mask.device == q.device
             and q.dtype in (torch.float16, torch.bfloat16)
             and q.shape[:2] == attn_mask.shape == k.shape[:2] == v.shape[:2]
-        ):
+        )
+        if varlen_fa_eligible and q.device.type == "cuda":
             bs, seq = q.shape[0], q.shape[1]
             meta = attn_mask_meta
             indices = meta["indices"]
@@ -2230,6 +2321,12 @@ class USPAttention(nn.Module):
                     ver=_fa_backend.fa_ver,
                 )
                 return fused_scatter_to_padded(out_unpad, meta["inv_indices"], bs, seq)
+        elif varlen_fa_eligible and _is_npu_tensor(q) and not self.causal:
+            out = self._forward_npu_masked_fa(
+                q, k, v, attn_mask_meta, attn_metadata
+            )
+            if out is not None:
+                return out
 
         q_ = q.transpose(1, 2)
         k_ = k.transpose(1, 2)

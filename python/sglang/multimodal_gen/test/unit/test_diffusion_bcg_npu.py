@@ -10,6 +10,7 @@ from unittest.mock import MagicMock, patch
 
 import torch
 import torch.nn as nn
+import torch.nn.functional as F
 from sglang.multimodal_gen.runtime.breakable_cuda_graph import (
     prompt_padding as bcg_padding,
 )
@@ -454,6 +455,217 @@ class TestWanPromptPadderAndCaptureChecks(unittest.TestCase):
             self.assertIsNone(
                 qwen_dit._qwen_modulation_cache_key(timestep, None, hidden)
             )
+
+
+class _FakeMaskedAscendImpl:
+    def __init__(self, softmax_scale: float) -> None:
+        self.softmax_scale = softmax_scale
+        self.dense_calls: list[tuple[int, object]] = []
+        self.varlen_calls: list[tuple[tuple[int, ...], list[int], object]] = []
+
+    def forward(self, q, k, v, attn_metadata=None):
+        self.dense_calls.append((q.shape[1], attn_metadata))
+        out = F.scaled_dot_product_attention(
+            q.transpose(1, 2),
+            k.transpose(1, 2),
+            v.transpose(1, 2),
+            dropout_p=0.0,
+            is_causal=False,
+            scale=self.softmax_scale,
+        )
+        return out.transpose(1, 2)
+
+    def forward_varlen(
+        self,
+        q,
+        k,
+        v,
+        *,
+        cu_seqlens,
+        max_seqlen,
+        attn_metadata=None,
+    ):
+        del max_seqlen
+        bounds = cu_seqlens.tolist()
+        self.varlen_calls.append((tuple(q.shape), bounds, attn_metadata))
+        out = torch.empty_like(q)
+        for start, stop in zip(bounds[:-1], bounds[1:]):
+            if start == stop:
+                continue
+            seg = F.scaled_dot_product_attention(
+                q[start:stop].unsqueeze(0).transpose(1, 2),
+                k[start:stop].unsqueeze(0).transpose(1, 2),
+                v[start:stop].unsqueeze(0).transpose(1, 2),
+                dropout_p=0.0,
+                is_causal=False,
+                scale=self.softmax_scale,
+            )
+            out[start:stop].copy_(seg.transpose(1, 2)[0])
+        return out
+
+
+class TestNpuMaskedVarlenAttention(unittest.TestCase):
+    def _make_usp_attention(
+        self,
+        *,
+        backend: AttentionBackendEnum = AttentionBackendEnum.FA,
+        causal: bool = False,
+        head_dim: int = 8,
+    ):
+        attention = _make_attention(attn_layer.USPAttention, backend=backend)
+        attention.causal = causal
+        attention.softmax_scale = head_dim**-0.5
+        attention.allow_cudnn_sdp = False
+        attention.attn_impl = _FakeMaskedAscendImpl(attention.softmax_scale)
+        return attention
+
+    def test_npu_masked_fa_bs1_segmented_prefix_matches_sdpa(self):
+        torch.manual_seed(0)
+        bs, seq_prefix, seq_img, heads, head_dim = 1, 6, 4, 2, 8
+        attention = self._make_usp_attention(head_dim=head_dim)
+        q_prefix = torch.randn(bs, seq_prefix, heads, head_dim, dtype=torch.bfloat16)
+        k_prefix = torch.randn_like(q_prefix)
+        v_prefix = torch.randn_like(q_prefix)
+        q_img = torch.randn(bs, seq_img, heads, head_dim, dtype=torch.bfloat16)
+        k_img = torch.randn_like(q_img)
+        v_img = torch.randn_like(q_img)
+        attn_mask = torch.tensor(
+            [[True, True, True, False, False, False, True, True, True, True]],
+            dtype=torch.bool,
+        )
+        meta = attn_layer.build_varlen_mask_meta(attn_mask)
+
+        with (
+            patch.object(attn_layer, "_is_npu_tensor", return_value=True),
+            patch.object(
+                attn_layer,
+                "get_forward_context",
+                return_value=SimpleNamespace(attn_metadata="npu-meta"),
+            ),
+            patch.object(attn_layer, "get_ring_parallel_world_size", return_value=1),
+            patch.object(
+                attn_layer, "get_sequence_parallel_world_size", return_value=1
+            ),
+        ):
+            out = attention(
+                q_img,
+                k_img,
+                v_img,
+                attn_mask=attn_mask,
+                attn_mask_meta=meta,
+                q_prefix=q_prefix,
+                k_prefix=k_prefix,
+                v_prefix=v_prefix,
+            )
+
+        self.assertEqual(attention.attn_impl.dense_calls, [(7, "npu-meta")])
+        self.assertEqual(attention.attn_impl.varlen_calls, [])
+
+        q_full = torch.cat([q_prefix, q_img], dim=1)
+        k_full = torch.cat([k_prefix, k_img], dim=1)
+        v_full = torch.cat([v_prefix, v_img], dim=1)
+        ref = F.scaled_dot_product_attention(
+            q_full.transpose(1, 2),
+            k_full.transpose(1, 2),
+            v_full.transpose(1, 2),
+            attn_mask=attn_mask[:, None, None, :],
+            dropout_p=0.0,
+            is_causal=False,
+            scale=attention.softmax_scale,
+        ).transpose(1, 2)
+        self.assertTrue(
+            torch.allclose(out[attn_mask], ref[attn_mask], atol=1e-2, rtol=1e-2)
+        )
+        self.assertTrue(torch.all(out[~attn_mask] == 0))
+
+    def test_npu_masked_fa_bs2_calls_forward_varlen_and_matches_sdpa(self):
+        torch.manual_seed(1)
+        bs, seq, heads, head_dim = 2, 5, 2, 8
+        attention = self._make_usp_attention(head_dim=head_dim)
+        q = torch.randn(bs, seq, heads, head_dim, dtype=torch.bfloat16)
+        k = torch.randn_like(q)
+        v = torch.randn_like(q)
+        attn_mask = torch.tensor(
+            [
+                [True, True, True, False, False],
+                [True, True, False, False, False],
+            ],
+            dtype=torch.bool,
+        )
+        meta = attn_layer.build_varlen_mask_meta(attn_mask)
+
+        with (
+            patch.object(attn_layer, "_is_npu_tensor", return_value=True),
+            patch.object(
+                attn_layer,
+                "get_forward_context",
+                return_value=SimpleNamespace(attn_metadata="npu-varlen"),
+            ),
+            patch.object(attn_layer, "get_ring_parallel_world_size", return_value=1),
+            patch.object(
+                attn_layer, "get_sequence_parallel_world_size", return_value=1
+            ),
+        ):
+            out = attention(q, k, v, attn_mask=attn_mask, attn_mask_meta=meta)
+
+        self.assertEqual(attention.attn_impl.dense_calls, [])
+        self.assertEqual(
+            attention.attn_impl.varlen_calls,
+            [((5, heads, head_dim), [0, 3, 5], "npu-varlen")],
+        )
+
+        ref = F.scaled_dot_product_attention(
+            q.transpose(1, 2),
+            k.transpose(1, 2),
+            v.transpose(1, 2),
+            attn_mask=attn_mask[:, None, None, :],
+            dropout_p=0.0,
+            is_causal=False,
+            scale=attention.softmax_scale,
+        ).transpose(1, 2)
+        self.assertTrue(
+            torch.allclose(out[attn_mask], ref[attn_mask], atol=1e-2, rtol=1e-2)
+        )
+        self.assertTrue(torch.all(out[~attn_mask] == 0))
+
+    def test_npu_masked_local_attention_routes_to_ascend_fa(self):
+        torch.manual_seed(2)
+        bs, seq, heads, head_dim = 1, 6, 2, 8
+        q = torch.randn(bs, seq, heads, head_dim, dtype=torch.bfloat16)
+        k = torch.randn_like(q)
+        v = torch.randn_like(q)
+        attn_mask = torch.tensor(
+            [[True, True, True, True, False, False]], dtype=torch.bool
+        )
+        meta = attn_layer.build_varlen_mask_meta(attn_mask)
+
+        fa_attn = self._make_usp_attention(
+            backend=AttentionBackendEnum.FA, head_dim=head_dim
+        )
+        with patch.object(attn_layer, "_is_npu_tensor", return_value=True):
+            out = fa_attn._masked_local_attention(
+                q, k, v, attn_mask, attn_mask_meta=meta, attn_metadata="local-meta"
+            )
+        self.assertEqual(fa_attn.attn_impl.dense_calls, [(4, "local-meta")])
+        self.assertTrue(torch.all(out[~attn_mask] == 0))
+
+        sdpa_attn = self._make_usp_attention(
+            backend=AttentionBackendEnum.TORCH_SDPA, head_dim=head_dim
+        )
+        with patch.object(attn_layer, "_is_npu_tensor", return_value=True):
+            sdpa_attn._masked_local_attention(
+                q, k, v, attn_mask, attn_mask_meta=meta, attn_metadata="local-meta"
+            )
+        self.assertEqual(sdpa_attn.attn_impl.dense_calls, [])
+
+        causal_attn = self._make_usp_attention(
+            backend=AttentionBackendEnum.FA, causal=True, head_dim=head_dim
+        )
+        with patch.object(attn_layer, "_is_npu_tensor", return_value=True):
+            causal_attn._masked_local_attention(
+                q, k, v, attn_mask, attn_mask_meta=meta, attn_metadata="local-meta"
+            )
+        self.assertEqual(causal_attn.attn_impl.dense_calls, [])
 
 
 if __name__ == "__main__":
