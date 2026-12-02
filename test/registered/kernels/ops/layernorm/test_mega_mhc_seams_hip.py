@@ -45,7 +45,7 @@ def _assert_seam_close(actual, expected):
     the fp32 noise of the two projections."""
     (rows, stats), (expected_rows, expected_stats) = actual, expected
     torch.testing.assert_close(
-        rows.float(), expected_rows.float(), atol=6e-2, rtol=6e-2
+        rows.float(), expected_rows.float(), atol=3e-2, rtol=3e-2
     )
     for name, value, expected_value in zip(
         ("pre", "post", "comb"), stats, expected_stats
