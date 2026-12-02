@@ -502,6 +502,10 @@ class TestUnifiedSWAHeadGeometry(CustomTestCase):
     on GPU hosts, so an asymmetric model (MiMo-V2-Flash, 192/128) allocated
     192-wide V rows in both sub-pools while the boot solve priced 128."""
 
+    def setUp(self):
+        memory = SimpleNamespace(enable_layer_major_kv_layout=False)
+        self.enterContext(patch.object(kcc, "get_memory", return_value=memory))
+
     def _configurator(self):
         cfg = kcc.KVCacheConfigurator.__new__(kcc.KVCacheConfigurator)
         # The window the runner resolved for its layers.
@@ -702,7 +706,9 @@ class TestFusedDraftDecision(CustomTestCase):
             ),
         )
         memory = SimpleNamespace(
-            enable_unified_memory=True, enable_hierarchical_cache=hicache
+            enable_unified_memory=True,
+            enable_hierarchical_cache=hicache,
+            enable_layer_major_kv_layout=False,
         )
         spec = SimpleNamespace(
             speculative_num_steps=1,

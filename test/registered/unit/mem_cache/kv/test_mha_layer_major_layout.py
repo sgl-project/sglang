@@ -13,7 +13,11 @@ from sglang.srt.mem_cache.kv.decl import (
     kv_layer_decls,
 )
 from sglang.srt.mem_cache.kv.layout.composite import CompositeSubPoolSpec
-from sglang.srt.mem_cache.kv.layout.mha import LayerMajorMHAView
+from sglang.srt.mem_cache.kv.layout.mha import (
+    LayerMajorMHAView,
+    MHAView,
+    gather_kv_rows,
+)
 from sglang.srt.mem_cache.kv.plan import plan_kv_storage
 from sglang.srt.mem_cache.kv.sizing import KVSizingInputs, size_plan
 from sglang.srt.mem_cache.memory_pool import KVWriteLoc
@@ -145,6 +149,46 @@ class TestLayerMajorMHAPages(CustomTestCase):
         self.assertEqual(int((view._arena.raw != 0).sum()), written)
         for other in (0, 2):
             self.assertFalse(bool(view.get_key_buffer(other).any()))
+
+    def test_a_row_gather_reads_token_rows_not_pages(self):
+        """Shared-KV prefill gathers K and V rows by token id. Indexing a paged
+        view by the id reads whole pages, and runs out of bounds past the page
+        count."""
+        storage = _storage(_plan(_geometry()))
+        view = storage.view("full")
+        k_read = view.get_key_buffer(1)
+        k_read.copy_(torch.randn(k_read.shape).to(k_read.dtype))
+        loc = torch.tensor([_PAGE + 1, k_read.shape[0] * _PAGE - 1], dtype=torch.int64)
+        rows = gather_kv_rows(k_read, loc)
+        self.assertEqual(tuple(rows.shape), (2, _HEADS, _K_DIM))
+        self.assertTrue(torch.equal(rows[0], k_read[1, 1]))
+        self.assertTrue(torch.equal(rows[1], k_read[-1, _PAGE - 1]))
+        flat = torch.arange(24, dtype=torch.float32).view(6, 2, 2)
+        self.assertTrue(torch.equal(gather_kv_rows(flat, loc[:1]), flat[loc[:1]]))
+
+    def test_a_flat_view_keeps_its_own_row_count(self):
+        """A replicated dense draft has more rows than its sub-pool has dense
+        rows; the write bound must come from the bound views, or a valid write
+        to the upper rows trips the device assert."""
+        rows, page = 24, 4
+        view = object.__new__(MHAView)
+        view._bind(
+            arena=SimpleNamespace(device="cpu"),
+            sub_pool="draft",
+            k_buffer=[torch.zeros(rows, _HEADS, _K_DIM, dtype=torch.bfloat16)],
+            v_buffer=[torch.zeros(rows, _HEADS, _V_DIM, dtype=torch.bfloat16)],
+            head_num=_HEADS,
+            head_dim=_K_DIM,
+            v_head_dim=_V_DIM,
+            dtype=torch.bfloat16,
+            page_size=page,
+            entry_bytes=_K_ROW + _V_ROW,
+            model_layer_ids=(0,),
+            start_layer=0,
+            end_layer=0,
+            enable_alt_stream=False,
+        )
+        self.assertEqual(view.size, rows - page)
 
     def test_token_major_plan_is_not_composite(self):
         """Only a layer-major declaration moves MHA rows into a composite unit."""

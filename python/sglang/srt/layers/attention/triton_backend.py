@@ -37,6 +37,7 @@ from sglang.srt.layers.dcp import (
 )
 from sglang.srt.layers.radix_attention import AttentionType
 from sglang.srt.mem_cache.kv.alloc.id_space import IdSpaceKind
+from sglang.srt.mem_cache.kv.layout.mha import gather_kv_rows
 from sglang.srt.mem_cache.memory_pool import KVWriteLoc
 from sglang.srt.model_executor.cuda_graph_config import (
     Backend,
@@ -1851,8 +1852,8 @@ class TritonAttnBackend(AttentionBackend):
             if window_locs is not None and sub_pool in window_locs:
                 cache_loc = window_locs[sub_pool]
             k_buffer, v_buffer = self.kv_layers.read(layer.layer_id).kv()
-            k = k_buffer[cache_loc]
-            v = v_buffer[cache_loc]
+            k = gather_kv_rows(k_buffer, cache_loc)
+            v = gather_kv_rows(v_buffer, cache_loc)
         elif k is None or v is None:
             raise ValueError("Both k and v should be None or not None")
         else:

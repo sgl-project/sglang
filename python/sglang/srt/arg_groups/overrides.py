@@ -470,6 +470,16 @@ def supports_mamba_cache_extra_buffer(view: Any, hf_config: Any) -> bool:
 
 
 @register_post_process
+def _layer_major_kv_page_size(view: Any) -> dict:
+    """The layer-major layout's page tokens are the page size. Runs before the
+    passes that pick a policy from the page size (the Mamba radix cache
+    strategy), so they see the size the layout implies."""
+    if view.page_size is None and view.enable_layer_major_kv_layout:
+        return {"page_size": view.layer_major_kv_page_tokens}
+    return {}
+
+
+@register_post_process
 def _mamba_radix_cache_resolution(view: Any) -> dict:
     """Resolve hybrid-Mamba cache settings using the current page size and overlap policy."""
     from sglang.srt.configs.linear_attn_model_registry import get_linear_attn_spec
@@ -1715,9 +1725,6 @@ def _deterministic_aiter_prefill_page_size(view: Any) -> dict:
 def _page_size_default(view: Any) -> dict:
     if view.page_size is not None:
         return {}
-    if view.enable_layer_major_kv_layout:
-        return {"page_size": view.layer_major_kv_page_tokens}
-
     # SHUFFLE 5D vectorized KV layout (aiter backend + pa_decode_gluon)
     # is tuned for and prefers page_size=64 — making it the default
     # when the layout flag is set avoids users having to pass

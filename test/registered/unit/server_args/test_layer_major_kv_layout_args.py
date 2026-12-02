@@ -11,7 +11,11 @@ from types import SimpleNamespace
 import msgspec
 
 from sglang.srt.arg_groups.kv_cache_hook import handle_page_major_kv_layout
-from sglang.srt.arg_groups.overrides import _page_size_default
+from sglang.srt.arg_groups.overrides import (
+    POST_PROCESS_PASSES,
+    _layer_major_kv_page_size,
+    _mamba_radix_cache_resolution,
+)
 from sglang.srt.configs.model_config import AttentionArch
 from sglang.srt.server_args import ServerArgs
 from sglang.test.ci.ci_register import register_cpu_ci
@@ -70,9 +74,18 @@ class TestLayerMajorKVLayoutArgs(unittest.TestCase):
             enable_layer_major_kv_layout=True,
             layer_major_kv_page_tokens=32,
         )
-        self.assertEqual(_page_size_default(view), {"page_size": 32})
+        self.assertEqual(_layer_major_kv_page_size(view), {"page_size": 32})
         view.page_size = 16
-        self.assertEqual(_page_size_default(view), {})
+        self.assertEqual(_layer_major_kv_page_size(view), {})
+
+    def test_the_page_size_is_set_before_the_mamba_policy_reads_it(self):
+        """The auto Mamba radix cache strategy picks no_buffer for an unset
+        page size, which a 64-token page then cannot run with; the layout's
+        page size has to be resolved first."""
+        self.assertLess(
+            POST_PROCESS_PASSES.index(_layer_major_kv_page_size),
+            POST_PROCESS_PASSES.index(_mamba_radix_cache_resolution),
+        )
 
     def test_another_page_size_is_refused(self):
         self.assertIn("sets the page size", _refusal(page_size=32))

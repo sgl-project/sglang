@@ -330,7 +330,7 @@ class MHAView(MHAKVView):
         self.k_buffer, self.v_buffer = k_buffer, v_buffer
         # The pages the view spans, and one page envelope's bytes (all layers).
         self.num_pages = (
-            dense_rows(arena, sub_pool) if k_buffer else arena.extent_entries(sub_pool)
+            _view_rows(k_buffer[0]) if k_buffer else arena.extent_entries(sub_pool)
         ) // page_size
         self.page_bytes = page_size * entry_bytes
         # Rows 0..page_size-1 are the padding sink; physical ids run to the rows.
@@ -904,6 +904,22 @@ class LayerMajorMHAView(MHAView):
         raise NotImplementedError(
             "retraction backs a unified pool up by whole units in its arena"
         )
+
+
+def _view_rows(buffer: torch.Tensor) -> int:
+    """Token rows of a flat ``(rows, head_num, head_dim)`` or a paged
+    ``(pages, page_size, head_num, head_dim)`` K or V view."""
+    return buffer.shape[0] * buffer.shape[1] if buffer.dim() == 4 else buffer.shape[0]
+
+
+def gather_kv_rows(buffer: torch.Tensor, loc: torch.Tensor) -> torch.Tensor:
+    """Rows ``loc`` of a flat or a paged K or V view, as ``(len(loc), head_num,
+    head_dim)``. In a paged view token ``loc`` is row ``loc % page_size`` of page
+    ``loc // page_size``, so indexing its first dimension by ``loc`` reads pages."""
+    if buffer.dim() != 4:
+        return buffer[loc]
+    page_size = buffer.shape[1]
+    return buffer[torch.div(loc, page_size, rounding_mode="floor"), loc % page_size]
 
 
 def _head_rows(

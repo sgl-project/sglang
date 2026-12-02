@@ -62,8 +62,6 @@ POSITIONAL_FIELD_ORDER = (
     "prefill_only_disable_kv_cache",
     "disable_radix_cache",
     "enable_page_major_kv_layout",
-    "enable_layer_major_kv_layout",
-    "layer_major_kv_page_tokens",
     "enable_unified_memory",
     "disable_chunked_prefix_cache",
     "disable_overlap_schedule",
@@ -601,5 +599,7 @@ POSITIONAL_FIELD_ORDER = (
     "allow_private_media_hosts",
     "_moe_runner_backend_explicitly_set",
     "_speculative_moe_runner_backend_explicitly_set",
+    "enable_layer_major_kv_layout",
+    "layer_major_kv_page_tokens",
 )
 # fmt: on
