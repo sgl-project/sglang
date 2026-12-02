@@ -189,27 +189,19 @@ def _pack_qkv_norm_rope_kernel(
         v_ptr + segment_row[:, None] * stride_v_row + head_offset, mask=mask, other=0.0
     )
 
-    # RMSNorm, rounded after the normalization and after the weight like eager.
-    q = (q / tl.sqrt(tl.sum(q * q, axis=1) / HEAD_SIZE + eps)[:, None]).to(dtype)
-    k = (k / tl.sqrt(tl.sum(k * k, axis=1) / HEAD_SIZE + eps)[:, None]).to(dtype)
-    q = (q.to(tl.float32) * tl.load(q_weight_ptr + cols).to(tl.float32)[None, :]).to(
-        dtype
-    )
-    k = (k.to(tl.float32) * tl.load(k_weight_ptr + cols).to(tl.float32)[None, :]).to(
-        dtype
-    )
+    # RMSNorm, weight and RoPE stay in fp32; Q/K are rounded once at the store.
+    q = q / tl.sqrt(tl.sum(q * q, axis=1) / HEAD_SIZE + eps)[:, None]
+    k = k / tl.sqrt(tl.sum(k * k, axis=1) / HEAD_SIZE + eps)[:, None]
+    q = q * tl.load(q_weight_ptr + cols).to(tl.float32)[None, :]
+    k = k * tl.load(k_weight_ptr + cols).to(tl.float32)[None, :]
 
     # Interleaved (non-NeoX) rotation; the table holds (cos, sin) per pair.
     rotation = tl.load(
         rope_ptr + row[:, None] * HEAD_SIZE + cols[None, :], mask=mask, other=0.0
     )
     cos, sin = tl.split(tl.reshape(rotation, (BLOCK_VECTORS, HEAD_SIZE // 2, 2)))
-    q_re, q_im = tl.split(
-        tl.reshape(q.to(tl.float32), (BLOCK_VECTORS, HEAD_SIZE // 2, 2))
-    )
-    k_re, k_im = tl.split(
-        tl.reshape(k.to(tl.float32), (BLOCK_VECTORS, HEAD_SIZE // 2, 2))
-    )
+    q_re, q_im = tl.split(tl.reshape(q, (BLOCK_VECTORS, HEAD_SIZE // 2, 2)))
+    k_re, k_im = tl.split(tl.reshape(k, (BLOCK_VECTORS, HEAD_SIZE // 2, 2)))
     q = tl.reshape(
         tl.join(q_re * cos - q_im * sin, q_re * sin + q_im * cos),
         (BLOCK_VECTORS, HEAD_SIZE),
