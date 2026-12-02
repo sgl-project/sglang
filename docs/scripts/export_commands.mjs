@@ -14,7 +14,7 @@ const MODES = ["balanced", "low-latency", "high-throughput"];
 const EXPORTED_PAGES = join(docs, "cookbook/autoregressive");
 // Hardware the CLI Guide cannot detect from a device name: CPU, Apple, TPU and Ascend NPU, whose
 // commands target other builds, and Vera Rubin, whose device name no cell has recorded yet.
-const UNDETECTED_HARDWARE = new Set(["xeon", "mac", "tpu7x", "a3", "a5", "vera-rubin"]);
+const UNDETECTED_HARDWARE = new Set(["xeon", "mac", "tpu7x", "a3", "a5", "vera-rubin", "arc_b"]);
 
 const engineSource = readFileSync(join(docs, "src/snippets/_deployment.jsx"), "utf8");
 const start = engineSource.indexOf("// ==== COMMAND ENGINE ====");
@@ -42,8 +42,6 @@ for (const path of walk(join(docs, "cookbook")).filter((path) => path.endsWith("
   if (name && source.includes("<Deployment")) pagesByConfig.set(name, [...(pagesByConfig.get(name) || []), path]);
 }
 const exportedConfigs = [...pagesByConfig]
-  // Hy4-flash still needs its model-support image, including DFLY support.
-  .filter(([name]) => name !== "tencent/hy4-flash.jsx")
   .filter(([, paths]) => paths.some((path) => path.startsWith(`${EXPORTED_PAGES}/`)))
   .map(([name, paths]) => {
     if (paths.length !== 1) throw new Error(`${name}: expected one Cookbook page rendering it, found ${paths.length}`);
