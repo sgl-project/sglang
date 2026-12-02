@@ -35,6 +35,68 @@ read_output() {
     awk -F= -v key="$1" '$1 == key {print substr($0, length(key)+2)}' "$GITHUB_OUTPUT" | tail -1
 }
 
+resolve_scheduled_epoch() {
+    local count="${1:-1}" pod_list="" pod_json="" i from_list=true
+    pod_list=$(timeout 15s kubectl get pods -n "$INPUT_NAMESPACE" -l "ppu-job=$JOB_NAME" -o json 2>/dev/null || true)
+    if [[ -z "$pod_list" ]]; then
+        from_list=false
+        pod_list='{"items":[]}'
+        for (( i = 0; i < count; i++ )); do
+            pod_json=$(timeout 15s kubectl -n "$INPUT_NAMESPACE" get pod "$JOB_NAME-worker-$i" -o json 2>/dev/null || true)
+            [[ -n "$pod_json" ]] || return 1
+            pod_list=$(jq --argjson p "$pod_json" '.items += [$p]' <<< "$pod_list") || return 1
+        done
+    fi
+    POD_LIST_JSON="$pod_list" EXPECTED_WORKERS="$count" START_EPOCH="$JOB_START_TIME" FROM_POD_LIST="$from_list" \
+        python3 -I -B - <<'PY'
+import datetime, json, os, re
+
+start = int(os.environ["START_EPOCH"])
+count = int(os.environ["EXPECTED_WORKERS"])
+from_list = os.environ["FROM_POD_LIST"] == "true"
+prefix = os.environ["JOB_NAME"] + "-worker-"
+ts_re = re.compile(r"^(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2})(?:\.\d+)?(Z|[+-]\d{2}:\d{2})$")
+data = json.loads(os.environ["POD_LIST_JSON"])
+items = data.get("items") if isinstance(data, dict) else None
+if not isinstance(items, list) or len(items) < count:
+    raise SystemExit(1)
+if not from_list and all(
+    isinstance(item, dict) and "conditions" not in (item.get("status") or {})
+    for item in items
+):
+    print(start)
+    raise SystemExit(0)
+by_name = {
+    item.get("metadata", {}).get("name"): item
+    for item in items
+    if isinstance(item, dict)
+}
+epochs = []
+for idx in range(count):
+    pod = by_name.get(f"{prefix}{idx}") if by_name.get(f"{prefix}{idx}") else (items[idx] if not from_list else None)
+    if not isinstance(pod, dict):
+        raise SystemExit(1)
+    conds = (pod.get("status") or {}).get("conditions") or []
+    sched = next(
+        (
+            c.get("lastTransitionTime")
+            for c in conds
+            if isinstance(c, dict)
+            and c.get("type") == "PodScheduled"
+            and c.get("status") == "True"
+        ),
+        None,
+    )
+    m = ts_re.fullmatch(str(sched or "").strip())
+    if not m:
+        raise SystemExit(1)
+    tz = "+00:00" if m.group(2) == "Z" else m.group(2)
+    dt = datetime.datetime.fromisoformat(m.group(1) + tz)
+    epochs.append(int(dt.timestamp()))
+print(max(start, min(epochs)))
+PY
+}
+
 record_runtime_image() {
     local public_digest
     public_digest=$(python3 -B scripts/ci/ppu/recipe_image.py verify-pod "$1" \
@@ -161,6 +223,7 @@ SKIP_WHEEL_INSTALL=${PPU_CI_SKIP_WHEEL_INSTALL:-false}
 EXPECTED_IMAGE_REPO=""
 EXPECTED_IMAGE_DIGEST=""
 RECIPE_TREE_SHA256=""
+EXEC_TIMEOUT_MINUTES=""
 case "$mode" in
     fast_sanity|model_sanity)
         [[ "$MODEL_KEY" =~ ^[a-z0-9][a-z0-9.-]*$ && -f "test/ppu/policy/models/$MODEL_KEY.yaml" ]]
@@ -174,7 +237,11 @@ case "$mode" in
         INPUT_NODE_SELECTOR="board-type=$PPU_CI_BOARD"
         INPUT_NPROC_PER_NODE=$RECIPE_PPU_COUNT
         INPUT_TIMEOUT_MINUTES=330
-        [[ "$mode" != fast_sanity ]] || INPUT_TIMEOUT_MINUTES=30
+        if [[ "$mode" == fast_sanity ]]; then
+            INPUT_TIMEOUT_MINUTES=${PPU_CI_FAST_SANITY_QUEUE_TIMEOUT_MINUTES:-90}
+            EXEC_TIMEOUT_MINUTES=${PPU_CI_FAST_SANITY_EXEC_TIMEOUT_MINUTES:-30}
+            [[ "$INPUT_TIMEOUT_MINUTES" =~ ^[1-9][0-9]*$ && "$EXEC_TIMEOUT_MINUTES" =~ ^[1-9][0-9]*$ ]] || exit 2
+        fi
         resolved_image_json=$(python3 -B scripts/ci/ppu/recipe_image.py resolve \
             --image-tag "${PPU_CI_RUNTIME_IMAGE_TAG:-}" \
             --image-digest "${PPU_CI_RUNTIME_IMAGE_DIGEST:-}")
@@ -302,13 +369,18 @@ export JOB_START_TIME JOB_DEADLINE
 JOB_START_TIME=$(read_output start_time)
 JOB_DEADLINE=$(read_output deadline)
 [[ "$JOB_START_TIME" =~ ^[0-9]+$ && "$JOB_DEADLINE" =~ ^[0-9]+$ ]]
-queue_s=$(read_output queue_duration_seconds)
-[[ "$queue_s" =~ ^[0-9]+$ ]] || exit 1
+if [[ -n "$EXEC_TIMEOUT_MINUTES" ]]; then
+    scheduled_epoch=$(resolve_scheduled_epoch 1)
+    [[ "$scheduled_epoch" =~ ^[0-9]+$ ]] || exit 1
+    JOB_DEADLINE=$(( scheduled_epoch + EXEC_TIMEOUT_MINUTES * 60 ))
+fi
 
 phase cluster_worker
 run_backend cluster_worker "$infra/monitor.sh"
 INPUT_JOB_STATUS=$(read_output job_status)
 [[ "$INPUT_JOB_STATUS" == succeeded ]]
+queue_s=$(read_output queue_duration_seconds)
+[[ "$queue_s" =~ ^[0-9]+$ ]] || exit 1
 if [[ "$mode" != legacy ]]; then
     # The kubelet reports the worker's resolved pullable image reference.
     phase image_resolution

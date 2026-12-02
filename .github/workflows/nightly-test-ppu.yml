@@ -388,10 +388,10 @@ jobs:
     runs-on: k8s-runner-group-cpu-thead
     container:
       image: ghcr.io/actions/actions-runner:latest
-    timeout-minutes: ${{ inputs.tier == 'fast_sanity' && 40 || 360 }}
+    timeout-minutes: ${{ inputs.tier == 'fast_sanity' && 135 || 360 }}
     strategy:
       fail-fast: false
-      max-parallel: ${{ inputs.tier == 'fast_sanity' && 32 || 4 }}
+      max-parallel: ${{ inputs.tier == 'fast_sanity' && 8 || 4 }}
       matrix: ${{ fromJSON(needs.plan.outputs.models) }}
     env:
       MODEL_KEY: ${{ matrix.model }}
@@ -496,10 +496,10 @@ jobs:
     runs-on: k8s-runner-group-cpu-thead
     container:
       image: ghcr.io/actions/actions-runner:latest
-    timeout-minutes: ${{ inputs.tier == 'fast_sanity' && 40 || 360 }}
+    timeout-minutes: ${{ inputs.tier == 'fast_sanity' && 135 || 360 }}
     strategy:
       fail-fast: false
-      max-parallel: ${{ inputs.tier == 'fast_sanity' && 32 || 2 }}
+      max-parallel: ${{ inputs.tier == 'fast_sanity' && 4 || 2 }}
       matrix: ${{ fromJSON(needs.plan.outputs.models-810e) }}
     env:
       MODEL_KEY: ${{ matrix.model }}
