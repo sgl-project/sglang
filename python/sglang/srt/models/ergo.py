@@ -10,27 +10,41 @@ import torch.nn.functional as F
 from torch import nn
 
 from sglang.kernels.ops.activation.activation import relu2
+from sglang.kernels.ops.gemm.bf16_fp32 import linear_bf16_fp32
 from sglang.kernels.ops.layernorm.ergo_norm_residual import ergo_norm_residual_norm
 from sglang.kernels.ops.layernorm.fused_rmsnorm import fused_rmsnorm
 from sglang.kernels.ops.moe import ep_moe_kernels as _ep
+from sglang.kernels.ops.moe.ergo import pack_shared_routed
 from sglang.srt.configs.ergo import ErgoConfig
+from sglang.srt.distributed.device_communicators.pynccl_allocator import (
+    use_symmetric_memory,
+)
 from sglang.srt.layers import linear as _lin
 from sglang.srt.layers import vocab_parallel_embedding as _vpe
 from sglang.srt.layers.dp_attention import is_dp_attention_enabled
 from sglang.srt.layers.logits_processor import LogitsProcessor
 from sglang.srt.layers.moe.fused_moe_triton import FusedMoE
-from sglang.srt.layers.moe.token_dispatcher import base as _td
+from sglang.srt.layers.moe.token_dispatcher.base import (
+    CombineInput,
+    DispatchOutput,
+    RoutewiseLayout,
+)
 from sglang.srt.layers.moe.token_dispatcher.deepep_v2 import DeepEPv2CombineInput
 from sglang.srt.layers.moe.token_dispatcher.standard import StandardCombineInput
 from sglang.srt.layers.moe.topk import TopK, TopKOutputFormat
-from sglang.srt.layers.moe.utils import get_moe_runner_backend
+from sglang.srt.layers.moe.utils import get_moe_a2a_backend, get_moe_runner_backend
 from sglang.srt.layers.quantization.fp8 import Fp8Config, Fp8MoEMethod
 from sglang.srt.layers.quantization.fp8_utils import mxfp8_group_quantize
 from sglang.srt.layers.quantization.mxfp4 import Mxfp4MoEMethod, Mxfp4OnlineMoEMethod
 from sglang.srt.layers.radix_attention import RadixAttention
 from sglang.srt.layers.rotary_embedding import get_rope
 from sglang.srt.layers.utils.common import add_prefix
-from sglang.srt.runtime_context import get_parallel
+from sglang.srt.model_executor.forward_batch_info import ForwardBatch
+from sglang.srt.model_executor.runner_backend_utils.breakable_cuda_graph import (
+    eager_on_graph,
+    is_in_breakable_cuda_graph,
+)
+from sglang.srt.runtime_context import get_forward, get_parallel
 
 
 class ErgoModel(nn.Module):
@@ -229,9 +243,19 @@ class ErgoMoEFeedForward(nn.Module):
             raise ValueError("Ergo MoE requires --ep-size equal to --tp-size")
         h, ne, self.rms_norm_eps = c.hidden_size, c.num_experts, c.rms_norm_eps
         self.attn_tp_size, self.attn_tp_rank = p.attn_tp_size, p.attn_tp_rank
+        self.allreduce_ep = p.moe_ep_size > 1 and get_moe_a2a_backend().is_none()
+        if self.allreduce_ep and self.attn_tp_size != p.moe_ep_size:
+            raise ValueError(
+                "Ergo all-reduce EP (--moe-a2a-backend none) needs every EP rank "
+                "to hold all tokens: use attention TP over the whole EP group "
+                "(no attention DP)."
+            )
         n_loc = ne // p.moe_ep_size
         self.first_local_expert_id = p.moe_ep_rank * n_loc
         self.end_local_expert_id = self.first_local_expert_id + n_loc
+        self.global_topk_ids = (
+            get_moe_runner_backend().is_flashinfer_mxfp4() and p.moe_ep_size > 1
+        )
         self.gate_kernel = nn.Parameter(torch.empty(ne, h, dtype=torch.bfloat16))
         self.router_bias = nn.Parameter(torch.empty(ne, dtype=torch.float32))
         tk = {"top_k": c.num_experts_per_tok, "layer_id": lid, "renormalize": True}
@@ -251,9 +275,10 @@ class ErgoMoEFeedForward(nn.Module):
         ex |= {"intermediate_size": c.moe_intermediate_size, "layer_id": lid}
         ex |= {"quant_config": ex_qcfg, "prefix": pf("experts")}
         ex |= {"activation": "relu2", "is_gated": False, "inplace": False}
-        self.experts = FusedMoE(**ex, no_combine=True)
+        self.experts = FusedMoE(**ex, no_combine=True, no_combine_rows=True)
         self.expert_output_norm = ErgoNormScale((ne, h))
         sh_tp = p.enable_shared_experts_attn_tp and self.attn_tp_size > 1
+        self.shard_shared_expert = sh_tp
         si = c.shared_intermediate_size
         s_kw = {"bias": False, "parallel_group": "attn_tp" if sh_tp else "replicated"}
         self.shared_up_proj = _lin.ColumnParallelLinear(
@@ -263,56 +288,203 @@ class ErgoMoEFeedForward(nn.Module):
         self.shared_down_proj = _lin.RowParallelLinear(si, h, **d_kw, **s_kw)
         self.shared_expert_output_norm = ErgoNormScale((h,))
 
-    def forward(self, x: torch.Tensor, fb) -> torch.Tensor:
-        sh, _ = self.shared_up_proj(x)
-        sh, _ = self.shared_down_proj(relu2(sh, fast_math=False))
-        if self.attn_tp_size == 1:
-            routed = self._run_routed_experts(x)
-        else:
-            q, rem = divmod(n := x.shape[0], self.attn_tp_size)
-            # Match tensor_split so DeepEP v2 shards differ by at most one row.
-            shard = x.tensor_split(self.attn_tp_size)[self.attn_tp_rank]
-            r_sl, grp = self._run_routed_experts(shard), get_parallel().attn_tp_group
-            if n == 0 or rem == 0:
-                routed = r_sl if n == 0 else grp.all_gather(r_sl, dim=0)
-            else:
-                sz, h = q + 1, r_sl.shape[-1]
-                pad = r_sl if r_sl.shape[0] == sz else r_sl.new_zeros((sz, h))
-                if pad is not r_sl:
-                    pad[: r_sl.shape[0]] = r_sl
-                g = grp.all_gather(pad, dim=0).view(self.attn_tp_size, sz, h)
-                head, tail = g[:rem].reshape(-1, h), g[rem:, :q].reshape(-1, h)
-                routed = head if q == 0 else torch.cat((head, tail), 0)
-        sh_sc = self.shared_expert_output_norm.scale
-        sh_n = _rms_norm_rows_(sh, sh_sc, self.rms_norm_eps)
-        return (routed.float() + sh_n.float()).to(x.dtype)
-
-    def _run_routed_experts(self, x: torch.Tensor) -> torch.Tensor:
-        topk_out = self.topk_router(x, F.linear(x.float(), self.gate_kernel.float()))
-        disp = self.experts.dispatcher
-        d_out = disp.dispatch(hidden_states=x, topk_output=topk_out)
-        routes = self.experts.run_moe_core(dispatch_output=d_out)
-        return disp.combine(combine_input=self._finalize_routes(d_out, routes))
-
-    def _finalize_routes(self, d_out: _td.DispatchOutput, routes: _td.CombineInput):
-        lo, hi = self.first_local_expert_id, self.end_local_expert_id
-        sc, hs = self.expert_output_norm.scale[lo:hi], routes.hidden_states
-        eps = self.rms_norm_eps
-        is_std = isinstance(routes, StandardCombineInput)
-        if is_std or routes.routewise_layout == _td.RoutewiseLayout.TOKEN_TOPK:
-            ids = d_out.topk_output.topk_ids if is_std else d_out.topk_ids
-            w = d_out.topk_output.topk_weights if is_std else routes.topk_weights
-            out = _ep.expert_rmsnorm_weighted_sum(
-                hs, ids.to(torch.int32), w.float(), sc, eps
+    def forward(
+        self,
+        hidden_states: torch.Tensor,
+        forward_batch: ForwardBatch,
+    ) -> torch.Tensor:
+        # Preserve prefill reduction order and avoid doubling large messages.
+        combine_shared = self.shard_shared_expert and (
+            forward_batch.forward_mode.is_decode_or_idle()
+            or forward_batch.forward_mode.is_target_verify()
+        )
+        shared, _ = self.shared_up_proj(hidden_states)
+        shared, _ = self.shared_down_proj(
+            relu2(shared, fast_math=False), skip_all_reduce=combine_shared
+        )
+        if self.allreduce_ep:
+            routed = self._routed_experts(hidden_states)
+            shared, routed = self._reduce_allreduce_ep(
+                shared, routed, combine_shared=combine_shared
             )
-            cls = StandardCombineInput if is_std else DeepEPv2CombineInput
-            return cls(out) if is_std else cls(out, routes.topk_weights)
+        elif self.attn_tp_size == 1:
+            routed = self._routed_experts(hidden_states)
+        else:
+            num_tokens = hidden_states.shape[0]
+            q, rem = divmod(num_tokens, self.attn_tp_size)
+            first_token = (
+                self.attn_tp_rank * (q + 1)
+                if self.attn_tp_rank < rem
+                else rem * (q + 1) + (self.attn_tp_rank - rem) * q
+            )
+            # Match tensor_split so DeepEP v2 shards differ by at most one row.
+            routed_slice = self._routed_experts(
+                hidden_states.tensor_split(self.attn_tp_size)[self.attn_tp_rank]
+            )
+            shared, routed = self._gather_routed_slices(
+                shared,
+                routed_slice,
+                num_tokens=num_tokens,
+                q=q,
+                rem=rem,
+                first_token=first_token,
+                combine_shared=combine_shared,
+            )
+        shared_normed = _rms_norm_rows_(
+            shared, self.shared_expert_output_norm.scale, self.rms_norm_eps
+        )
+        return (routed.float() + shared_normed.float()).to(hidden_states.dtype)
+
+    def _allreduce_packed_shared_routed(
+        self,
+        group,
+        shared: torch.Tensor,
+        routed: torch.Tensor,
+        first_token: int,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        num_tokens = shared.shape[0]
+        with use_symmetric_memory(group):
+            combined = shared.new_empty((2 * num_tokens, shared.shape[-1]))
+        pack_shared_routed(combined, shared, routed, first_token)
+        combined = group.all_reduce(combined)
+        return combined[:num_tokens], combined[num_tokens:]
+
+    def _reduce_allreduce_ep(
+        self,
+        shared: torch.Tensor,
+        routed: torch.Tensor,
+        *,
+        combine_shared: bool,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        if routed.shape[0] == 0:
+            return shared, routed
+        group = get_parallel().attn_tp_group
+        if combine_shared:
+            return self._allreduce_packed_shared_routed(group, shared, routed, 0)
+        return shared, group.all_reduce(routed)
+
+    def _gather_routed_slices(
+        self,
+        shared: torch.Tensor,
+        routed_slice: torch.Tensor,
+        *,
+        num_tokens: int,
+        q: int,
+        rem: int,
+        first_token: int,
+        combine_shared: bool,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        if num_tokens == 0:
+            return shared, routed_slice
+        group = get_parallel().attn_tp_group
+        if combine_shared:
+            # Keep shared partials separate until after reduction: RMSNorm
+            # is nonlinear, while routed token slices have disjoint owners.
+            return self._allreduce_packed_shared_routed(
+                group, shared, routed_slice, first_token
+            )
+        if rem == 0:
+            return shared, group.all_gather(routed_slice, dim=0)
+        slice_size, h = q + 1, routed_slice.shape[-1]
+        if routed_slice.shape[0] == slice_size:
+            padded = routed_slice
+        else:
+            padded = routed_slice.new_zeros((slice_size, h))
+            padded[: routed_slice.shape[0]] = routed_slice
+        g = group.all_gather(padded, dim=0).view(self.attn_tp_size, slice_size, h)
+        head = g[:rem].reshape(-1, h)
+        routed = head if q == 0 else torch.cat((head, g[rem:, :q].reshape(-1, h)), 0)
+        return shared, routed
+
+    def _routed_experts(self, hidden_states: torch.Tensor) -> torch.Tensor:
+        # DeepEP v2 reads prefill receive counts on the host between graph segments.
+        if is_in_breakable_cuda_graph() and get_moe_a2a_backend().is_deepep_v2():
+            routed = torch.empty_like(hidden_states)
+            self._run_routed_experts_into(hidden_states, routed)
+            return routed
+        return self._run_routed_experts(hidden_states)
+
+    @eager_on_graph
+    def _run_routed_experts_into(
+        self, hidden_states: torch.Tensor, routed: torch.Tensor
+    ) -> None:
+        # Graph capture and warmup clear the extend flag the dispatcher reads.
+        with get_forward().scoped(is_extend_in_batch=True):
+            routed.copy_(self._run_routed_experts(hidden_states))
+
+    def compute_router_logits(self, hidden_states: torch.Tensor) -> torch.Tensor:
+        return linear_bf16_fp32(hidden_states, self.gate_kernel)
+
+    def _run_routed_experts(self, hidden_states: torch.Tensor) -> torch.Tensor:
+        router_logits = self.compute_router_logits(hidden_states)
+        topk_output = self.topk_router(hidden_states, router_logits)
+        dispatcher = self.experts.dispatcher
+        dispatch_output = dispatcher.dispatch(
+            hidden_states=hidden_states, topk_output=topk_output
+        )
+        routes = self.experts.run_moe_core(dispatch_output=dispatch_output)
+        return dispatcher.combine(
+            combine_input=self._finalize_routes(dispatch_output, routes)
+        )
+
+    def _local_expert_ids(self, topk_ids: torch.Tensor) -> torch.Tensor:
+        if not self.global_topk_ids:
+            return topk_ids.to(torch.int32)
+        local = topk_ids.to(torch.int32) - self.first_local_expert_id
+        num_local = self.end_local_expert_id - self.first_local_expert_id
+        return torch.where((local >= 0) & (local < num_local), local, -1)
+
+    def _finalize_routes(
+        self, d_out: DispatchOutput, routes: CombineInput
+    ) -> CombineInput:
+        scales = self.expert_output_norm.scale[
+            self.first_local_expert_id : self.end_local_expert_id
+        ]
+        if isinstance(routes, StandardCombineInput):
+            local_topk = d_out.topk_output
+            local_ids = self._local_expert_ids(local_topk.topk_ids)
+            if routes.route_index is not None:
+                return StandardCombineInput(
+                    hidden_states=_ep.expert_rmsnorm_weighted_sum_indexed(
+                        routes.hidden_states,
+                        routes.route_index,
+                        local_ids,
+                        local_topk.topk_weights.float(),
+                        scales,
+                        self.rms_norm_eps,
+                    )
+                )
+            return StandardCombineInput(
+                hidden_states=_ep.expert_rmsnorm_weighted_sum(
+                    routes.hidden_states,
+                    local_ids,
+                    local_topk.topk_weights.float(),
+                    scales,
+                    self.rms_norm_eps,
+                )
+            )
         assert isinstance(routes, DeepEPv2CombineInput)
-        tp = min(32, max(8, -(-d_out.expected_m // 32)))
-        rw, ends = routes.topk_weights.float(), d_out.psum_num_recv_tokens_per_expert
-        kw = {"alignment": d_out.expert_alignment, "token_programs": tp}
-        _ep.expert_rmsnorm_masked_inplace(hs, ends, sc, eps, **kw, route_weights=rw)
-        return DeepEPv2CombineInput(hs, None)
+        if routes.routewise_layout == RoutewiseLayout.TOKEN_TOPK:
+            return DeepEPv2CombineInput(
+                _ep.expert_rmsnorm_weighted_sum(
+                    routes.hidden_states,
+                    d_out.topk_ids.to(torch.int32),
+                    routes.topk_weights.float(),
+                    scales,
+                    self.rms_norm_eps,
+                ),
+                routes.topk_weights,
+            )
+        _ep.expert_rmsnorm_masked_inplace(
+            routes.hidden_states,
+            d_out.psum_num_recv_tokens_per_expert,
+            scales,
+            self.rms_norm_eps,
+            alignment=d_out.expert_alignment,
+            token_programs=min(32, max(8, -(-d_out.expected_m // 32))),
+            route_weights=routes.topk_weights.float(),
+        )
+        return DeepEPv2CombineInput(routes.hidden_states, None)
 
 
 class ErgoRMSNorm(nn.Module):

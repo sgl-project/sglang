@@ -1462,6 +1462,11 @@ def post_permute_deep_gemm_to_standard(
     if runner_config.no_combine:
         # Unweighted [tokens, top_k, hidden] routes; remote (-1) slots stay 0.
         rows = runner_output.hidden_states.view(-1, hidden_states_shape[1])
+        if runner_config.no_combine_rows:
+            route_index = torch.where(
+                topk_ids < 0, -1, src2dst.view(topk_ids.shape)
+            ).to(torch.int32)
+            return StandardCombineInput(hidden_states=rows, route_index=route_index)
         route_out = rows[src2dst.view(-1).clamp_min(0).to(torch.int64)].view(
             *topk_ids.shape, hidden_states_shape[1]
         )

@@ -2510,7 +2510,11 @@ class TestErgoServingBundle(CustomTestCase):
                 patch(target, return_value=tok),
             ):
                 dkv = "fp8_e4m3" if ex else None
-                kw = {"enable_strict_thinking": strict} if ex else {}
+                kw = (
+                    {"enable_strict_thinking": strict, "moe_a2a_backend": "none"}
+                    if ex
+                    else {}
+                )
                 kw |= {"ep_size": 4, "speculative_algorithm": "DSPARK"}
                 kw |= {"grammar_backend": gb, "speculative_draft_kv_cache_dtype": dkv}
                 sa = ServerArgs(model_path="dummy", **kw)
@@ -2519,7 +2523,8 @@ class TestErgoServingBundle(CustomTestCase):
                 validate_declarations(sa, decls)
                 sa._resolved_overrides.extend(decls)
                 vals = ["ergo", "ergo", {"thinking": True}, gb or "xgrammar"]
-                vals += [expected_strict, "deep_gemm", "deepep_v2", dkv or "bf16"]
+                vals += [expected_strict, "deep_gemm"]
+                vals += ["none" if ex else "deepep_v2", dkv or "bf16"]
                 self.assertEqual([resolution_result(sa, k) for k in ks.split()], vals)
 
 

@@ -224,8 +224,10 @@ def disable_breakable_cudagraph_if_incompatible(server_args: Any):
             lambda: (
                 resolved_view(server_args).moe_a2a_backend
                 not in (
+                    None,
                     "none",
                     "deepep",
+                    "deepep_v2",
                     "megamoe",
                     "flashinfer_nvlink_one_sided",
                     "flashinfer_megamoe",
