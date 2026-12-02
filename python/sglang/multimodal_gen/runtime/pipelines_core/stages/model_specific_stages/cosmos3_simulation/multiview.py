@@ -1770,12 +1770,16 @@ class Cosmos3MultiviewDecodingStage(Cosmos3DecodingStage):
         batch.latents = latents
         batch.raw_latent_shape = tuple(latents.shape)
         # Frames reach the encoder camera by camera, the order of the clip.
-        stream = self._encode_while_decoding(batch, server_args)
         output_rank_streams = self._streams_frames(batch) and (
             output_rank_video_path(
                 batch, server_args, int(latents.shape[0]), device=latents.device
             )
             is not None
+        )
+        stream = (
+            self._encode_while_decoding(batch, server_args)
+            if output_rank_streams
+            else None
         )
         output_file_paths = None
         streamed_saved = False

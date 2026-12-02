@@ -139,7 +139,7 @@ A single test, class, or method on a PR runs through `/rerun-test`, not a stage 
 
 ### Testing workflow changes
 
-`pr-test.yml` and `pr-test-extra.yml` run on `pull_request_target` (PRs into `main` and `release/*`), so a PR's CI runs the workflow files, and every `_pr-test-*.yml` they call, from its base branch. Scripts, tests, and local composite actions (`.github/actions/*`) come from the PR checkout and are tested as usual. To test workflow edits:
+`pr-test.yml` and `pr-test-extra.yml` run on `pull_request_target` (any PR, whatever its base), so a PR's CI runs this workflow, and every `_pr-test-*.yml` it calls, from the default branch, never from the PR or its base. A stacked PR, one into another PR's branch, therefore runs the same workflow as a PR into `main`. Scripts, tests, and local composite actions (`.github/actions/*`) come from the PR checkout and are tested as usual; a PR's edits to them change its own runs. To test workflow edits:
 
 - **Branch in `sgl-project/sglang`:** `gh workflow run pr-test.yml --ref <branch>` (add `-f run_all_tests=true` or other inputs as needed). A dispatch runs the branch's workflow files and needs write access. It does not report the PR's required check, so the PR still needs a normal run before merge; link the dispatch run in the PR description.
 - **Fork PR:** a maintainer reviews the workflow change, pushes the branch to `sgl-project/sglang`, and dispatches it there.

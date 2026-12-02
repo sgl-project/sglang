@@ -41,6 +41,20 @@ class TestMXFP8AttentionSelection(unittest.TestCase):
             npu_dynamic_mx_quant=object(), npu_fused_infer_attention_score_v2=object()
         )
         self.enterContext(patch.object(torch.ops, "npu", self.ops))
+        self.enterContext(
+            patch.multiple(
+                ascend_fa,
+                dynamic_mx_quant=self.ops.npu_dynamic_mx_quant,
+                fused_infer_attention_score_v2=self.ops.npu_fused_infer_attention_score_v2,
+                create=True,
+            )
+        )
+        self.enterContext(
+            patch(
+                "sglang.srt.hardware_backend.npu.utils.is_npu_op_supported",
+                return_value=True,
+            )
+        )
         self.server_args = SimpleNamespace(attention_backend=None)
         self.enterContext(
             patch.object(

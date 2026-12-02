@@ -21,6 +21,7 @@ import PIL.Image
 import torch
 import torch.nn.functional as F
 
+from sglang.multimodal_gen import envs as diffusion_envs
 from sglang.multimodal_gen.configs.models.dits.cosmos_dreams import (
     HISTORY_MODE_FULL,
     TEXT_TOKENS_TRAINING_MAX,
@@ -782,9 +783,9 @@ class CausalDecodeQueue:
 
     Each chunk waits for the producing stream and decodes with the decoder's
     feature cache carried across chunks. Its frames go to ``encoder`` when there
-    is one, otherwise they land in pinned host memory asynchronously; leaving the
-    context drains the stream and resets the VAE, then ``finish`` concatenates
-    the completed frames.
+    is one, otherwise they land in pinned host memory asynchronously. Leaving
+    the context drains the stream and resets the VAE, then ``finish``
+    concatenates the completed frames.
     """
 
     def __init__(
@@ -1511,17 +1512,27 @@ class CosmosDreamsRolloutStage(PipelineStage):
             device=device,
             stream=self._decode_stream,
             fast_path=quality_allows(batch.sampling_params.quality, "lossless"),
-            encoder=self._streamed_encoder(batch),
+            encoder=self._streamed_encoder(batch, device),
         )
 
-    def _streamed_encoder(self, batch: Req) -> EncodeWhileDecoding | None:
+    def _streamed_encoder(
+        self, batch: Req, device: torch.device
+    ) -> EncodeWhileDecoding | None:
         save_file_path = streamed_video_output_path(batch, self.server_args, 1)
         if save_file_path is None:
             return None
+        use_nvenc = False
+        if diffusion_envs.SGLANG_USE_NVENC:
+            from sglang.multimodal_gen.runtime.postprocess.nvenc_video_encoder import (
+                supports_nvenc,
+            )
+
+            use_nvenc = supports_nvenc(device)
         return EncodeWhileDecoding(
             save_file_path,
             batch,
             finish_frames=Cosmos3DecodingStage._postprocess_streamed_chunk,
+            use_nvenc=use_nvenc,
         )
 
     def _rollout_context(self, batch: Req, device: torch.device) -> _RolloutContext:
