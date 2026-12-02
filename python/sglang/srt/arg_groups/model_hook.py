@@ -138,6 +138,18 @@ def _configure_rocm_fp8_wo_a_gemm(model_config: Any, download_dir: str | None) -
         logger.info("Disabled ROCm fp8 wo_a GEMM for checkpoint dtype %s", dtype)
 
 
+def _default_mamba_conv_dtype_to_float16(model_config: Any) -> None:
+    # The mamba/GDN conv state caches activations, so it must match the model dtype;
+    # SGLANG_MAMBA_CONV_DTYPE defaults to bfloat16, which float16 models write into.
+    import torch
+
+    if (
+        model_config.dtype == torch.float16
+        and not envs.SGLANG_MAMBA_CONV_DTYPE.is_set()
+    ):
+        envs.SGLANG_MAMBA_CONV_DTYPE.set("float16")
+
+
 def handle_model_specific_adjustments(server_args: Any):
     cfg = resolving_view(server_args)
     from sglang.srt.configs.model_config import (
@@ -225,6 +237,8 @@ def handle_model_specific_adjustments(server_args: Any):
             disable_radix_cache=True,
             chunked_prefill_size=-1,
         )
+
+    _default_mamba_conv_dtype_to_float16(model_config)
 
     _hybrid_spec = get_linear_attn_spec(hf_config)
     if _hybrid_spec is not None and _hybrid_spec.uses_mamba_radix_cache:

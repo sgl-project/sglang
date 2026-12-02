@@ -2441,6 +2441,35 @@ class TestFa4PageSizeAutoForce(CustomTestCase):
         self.assertEqual(resolved_view(args).page_size, 128)
 
 
+class TestMambaConvDtypeDefault(CustomTestCase):
+    """The mamba/GDN conv state caches activations: a float16 model crashed at the
+    first prefill writing float16 into the bfloat16 default conv-state pool."""
+
+    def test_float16_model_defaults_conv_state_to_float16(self):
+        from sglang.srt.arg_groups.model_hook import (
+            _default_mamba_conv_dtype_to_float16,
+        )
+        from sglang.srt.environ import envs
+
+        cases = (
+            (torch.float16, None, "float16"),
+            (torch.bfloat16, None, "bfloat16"),
+            (torch.float16, "bfloat16", "bfloat16"),  # an explicit setting wins
+        )
+        for model_dtype, env_value, expected in cases:
+            with self.subTest(model_dtype=model_dtype, env=env_value):
+                env = (
+                    {} if env_value is None else {"SGLANG_MAMBA_CONV_DTYPE": env_value}
+                )
+                with patch.dict(os.environ, env, clear=False):
+                    if env_value is None:
+                        os.environ.pop("SGLANG_MAMBA_CONV_DTYPE", None)
+                    _default_mamba_conv_dtype_to_float16(
+                        SimpleNamespace(dtype=model_dtype)
+                    )
+                    self.assertEqual(envs.SGLANG_MAMBA_CONV_DTYPE.get(), expected)
+
+
 class TestContextParallelServerArgs(CustomTestCase):
     def setUp(self):
         self.parser = server_args_module.argparse.ArgumentParser()
