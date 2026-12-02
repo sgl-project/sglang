@@ -294,6 +294,14 @@ class InvariantCheckLevel(IntEnum):
     STRICT = 2
 
 
+def _env_or(*names: str) -> Callable[[], bool]:
+    """Default on where any of ``names`` or the K31 GB optimization is on."""
+    return lambda: (
+        envs.SGLANG_ENABLE_NV_MEGA_RUNTIME_K31_GB_OPTIMIZATION.get()
+        or any(getattr(envs, name).get() for name in names)
+    )
+
+
 def _k31_gb_best(best: Any, default: Any) -> Callable[[], Any]:
     return lambda: (
         best
@@ -1975,18 +1983,22 @@ class Envs:
     SGLANG_OPT_DFLASH_FUSED_CANDIDATE_AG = EnvBool(
         SGLANG_ENABLE_NV_MEGA_RUNTIME_K31_GB_OPTIMIZATION.get
     )
-    # Capture the DFLASH aux append (draft KV) as CUDA graphs.
-    SGLANG_OPT_DFLASH_AUX_GRAPH = EnvBool(
+    # Replay the DFLASH round's eager tail from per-batch-size CUDA graphs: the
+    # accept and the KDA commit (dflash_round_graphs.py), and by default the aux
+    # append on its side stream with a batched input copy (AUX_GRAPH, AUX_OVERLAP
+    # and BATCHED_SMALL_COPY follow it). Off unless the K31 GB optimization is on:
+    # its static FP32 verify logits are not charged to the KV budget.
+    SGLANG_OPT_DFLASH_ROUND_GRAPH = EnvBool(
         SGLANG_ENABLE_NV_MEGA_RUNTIME_K31_GB_OPTIMIZATION.get
     )
+    # Capture the DFLASH aux append (draft KV) as CUDA graphs.
+    SGLANG_OPT_DFLASH_AUX_GRAPH = EnvBool(_env_or("SGLANG_OPT_DFLASH_ROUND_GRAPH"))
     # Build the DFLASH Mamba commit indices in one kernel on preallocated buffers.
     SGLANG_OPT_DFLASH_COMMIT_METADATA = EnvBool(
         SGLANG_ENABLE_NV_MEGA_RUNTIME_K31_GB_OPTIMIZATION.get
     )
     # Replay the DFLASH aux graph on a side stream over the draft prep.
-    SGLANG_OPT_DFLASH_AUX_OVERLAP = EnvBool(
-        SGLANG_ENABLE_NV_MEGA_RUNTIME_K31_GB_OPTIMIZATION.get
-    )
+    SGLANG_OPT_DFLASH_AUX_OVERLAP = EnvBool(_env_or("SGLANG_OPT_DFLASH_ROUND_GRAPH"))
     # Defer the TP gather of an unsoftcapped target-verify vocab shard. The DFLASH
     # sampled and megakernel accept paths defer it unless this is set to 0.
     SGLANG_OPT_DFLASH_DEFER_PLAIN_GATHER = EnvBool(False)
@@ -2000,7 +2012,7 @@ class Envs:
     )
     # Batch DFLASH decode's small device copies into one SM kernel.
     SGLANG_OPT_DFLASH_BATCHED_SMALL_COPY = EnvBool(
-        SGLANG_ENABLE_NV_MEGA_RUNTIME_K31_GB_OPTIMIZATION.get
+        _env_or("SGLANG_OPT_DFLASH_ROUND_GRAPH")
     )
     SGLANG_ENABLE_LILICORR_SAMPLING = EnvBool(False)
     SGLANG_LILICORR_REQUIRE_SAMPLING = EnvBool(False)
