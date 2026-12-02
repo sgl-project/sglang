@@ -292,6 +292,24 @@ def handle_kda_dwdp(server_args: Any):
             f"(got {hf_config.architectures[0]})."
         )
     graph = cfg.cuda_graph_config
+    if get_platform().is_npu:
+        if (
+            cfg.dwdp_size > 1
+            or cfg.enable_two_batch_overlap
+            or cfg.enable_single_batch_overlap
+        ):
+            raise ValueError(
+                "NPU KDA DWDP requires synchronized attention-DP forwards and "
+                "does not support independent DWDP or batch overlap."
+            )
+        if graph is None or any(
+            getattr(graph, phase).backend != Backend.DISABLED
+            for phase in ("prefill", "decode")
+        ):
+            raise ValueError(
+                "NPU KDA DWDP requires eager execution; set "
+                "--cuda-graph-backend-prefill disabled and --cuda-graph-backend-decode disabled."
+            )
     for phase in ("prefill", "decode"):
         if graph is not None and getattr(graph, phase).backend == Backend.FULL:
             raise ValueError(
