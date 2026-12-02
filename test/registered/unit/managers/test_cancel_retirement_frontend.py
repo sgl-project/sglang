@@ -307,8 +307,8 @@ class TestCancelRetirementFrontend(unittest.IsolatedAsyncioTestCase, CustomTestC
         state = self._state()
         other = self._state(rid="other", instance="instance-b")
         self.tm._cancel_retirement_abort_marks["other-wait"] = other
-        self.tm._cancel_retirement_abort_mark_ids["other-wait"] = (
-            other.request_instance_id
+        self.tm._cancel_retirement_wait_instance_ids[other.request_instance_id] = (
+            "other-wait"
         )
 
         class NoValueScans(dict):
@@ -316,8 +316,8 @@ class TestCancelRetirementFrontend(unittest.IsolatedAsyncioTestCase, CustomTestC
             def values(self):
                 raise AssertionError("abort must not scan wait-owned states")
 
-        self.tm._cancel_retirement_abort_mark_ids = NoValueScans(
-            self.tm._cancel_retirement_abort_mark_ids
+        self.tm._cancel_retirement_wait_instance_ids = NoValueScans(
+            self.tm._cancel_retirement_wait_instance_ids
         )
         self.tm._cancel_retirement_abort_marks = NoValueScans(
             self.tm._cancel_retirement_abort_marks
@@ -330,9 +330,6 @@ class TestCancelRetirementFrontend(unittest.IsolatedAsyncioTestCase, CustomTestC
         )
 
         self.tm._cancel_retirement_abort_marks["current-wait"] = state
-        self.tm._cancel_retirement_abort_mark_ids["current-wait"] = (
-            state.request_instance_id
-        )
         self.tm._cancel_retirement_wait_instance_ids[state.request_instance_id] = (
             "current-wait"
         )
@@ -390,7 +387,7 @@ class TestCancelRetirementFrontend(unittest.IsolatedAsyncioTestCase, CustomTestC
             state.request_instance_id, self.tm._cancel_retirement_deferred_aborts
         )
         self.assertNotIn(
-            state.request_instance_id, self.tm._cancel_retirement_abort_mark_ids
+            state.request_instance_id, self.tm._cancel_retirement_wait_instance_ids
         )
         await self._no_request()
 
@@ -410,9 +407,9 @@ class TestCancelRetirementFrontend(unittest.IsolatedAsyncioTestCase, CustomTestC
         self.assertIsInstance(replayed, AbortReq)
         self.assertEqual(replayed.rid, state.obj.rid)
         self.tm.metrics_collector.observe_one_aborted_request.assert_called_once()
-        self.assertFalse(self.tm._cancel_retirement_abort_mark_ids)
+        self.assertFalse(self.tm._cancel_retirement_abort_marks)
         self.assertNotIn(
-            state.request_instance_id, self.tm._cancel_retirement_abort_mark_ids
+            state.request_instance_id, self.tm._cancel_retirement_wait_instance_ids
         )
         self.assertNotIn(
             state.request_instance_id, self.tm._cancel_retirement_deferred_aborts
@@ -695,6 +692,16 @@ class TestCancelRetirementFrontend(unittest.IsolatedAsyncioTestCase, CustomTestC
                 "enqueue-failure-replay",
                 self.tm._cancel_retirement_abort_marks,
             )
+            self.assertNotIn(
+                state.request_instance_id,
+                self.tm._cancel_retirement_wait_instance_ids,
+            )
+            self.tm.abort_request(state.obj.rid)
+            self.assertNotIn(
+                state.request_instance_id,
+                self.tm._cancel_retirement_deferred_aborts,
+            )
+            await self._no_request()
 
     async def test_enqueue_failure_does_not_replay_into_reused_rid(self):
         loop = asyncio.get_running_loop()

@@ -194,6 +194,19 @@ class TestSchedulerCancellationRetirement(CustomTestCase):
         init.assert_not_called()
         clock.assert_not_called()
 
+    def test_completed_receipt_does_not_copy_empty_pending_list(self):
+        class NoPendingValues(dict):
+            def values(self):
+                raise AssertionError("pending values must not be copied")
+
+        scheduler = self._scheduler()
+        scheduler._cancellation_retirements = {"completed": object()}
+        scheduler._cancellation_retirement_pending = NoPendingValues()
+        scheduler._cancellation_retirement_completed = deque()
+        scheduler._cancellation_retirement_retries = []
+        with patch("sglang.srt.managers.scheduler.time.monotonic", return_value=1.0):
+            scheduler._check_cancellation_retirements()
+
     def test_queued_output_precedes_release_but_receipt_follows_real_release(self):
         scheduler = self._scheduler()
         # UnifiedRadixCache is the default even with static, non-unified pools.

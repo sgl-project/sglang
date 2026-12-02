@@ -7127,8 +7127,9 @@ class Scheduler(
                     entry, now + CANCELLATION_RETIREMENT_RETRY_S
                 )
 
-        for entry in list(self._cancellation_retirement_pending.values()):
-            self._check_cancellation_retirement(entry, now)
+        if self._cancellation_retirement_pending:
+            for entry in list(self._cancellation_retirement_pending.values()):
+                self._check_cancellation_retirement(entry, now)
 
     def _iter_cancellation_retirement_candidates(self):
         for requests in self.request_lists().values():
