@@ -1,9 +1,7 @@
 """SchedulerBatchResultProcessor._flush_prefill: a generation prefill's per-request
 KV calls are queued and run in order, before free_group_end and the send. A subclass
 that sends first gets the same KV calls, in the same order and one free group. A PD
-decode admission sends the first token per --disaggregation-decode-first-token-stream.
-A decode step sends first and then releases its finished requests, in the same free
-group."""
+decode admission sends the first token per --disaggregation-decode-first-token-stream."""
 
 import unittest
 from array import array
@@ -210,6 +208,29 @@ class TestFlushPrefill(CustomTestCase):
                 )
                 self.assertLess(log.index("consume"), log.index(SEND))
 
+    def test_decode_sends_before_the_finished_release(self):
+        reqs = [_decode_req("r0", 2), _decode_req("r1", 8)]
+        self.assertEqual(
+            _run(SchedulerBatchResultProcessor, decode_reqs=reqs),
+            ["free_group_begin", SEND, ("release", "r0", True), "free_group_end"],
+        )
+
+    def test_decode_keeps_release_first_where_the_send_depends_on_it(self):
+        # An abort leaves finished_len to the send; a consumer defers only released requests.
+        for to_finish, auxiliary in ((FINISH_ABORT(), False), (None, True)):
+            with self.subTest(auxiliary=auxiliary):
+                log = _run(
+                    SchedulerBatchResultProcessor,
+                    decode_reqs=[_decode_req("r0", 2, to_finish)],
+                    auxiliary=auxiliary,
+                )
+                self.assertEqual(
+                    log,
+                    ["free_group_begin", ("release", "r0", True)]
+                    + ["consume"] * auxiliary
+                    + [SEND, "free_group_end"],
+                )
+
 
 class TestPrebuiltFirstToken(CustomTestCase):
     def test_running_requests_send_the_prefill_token_only_at_admission(self):
@@ -239,33 +260,6 @@ class TestPrebuiltFirstToken(CustomTestCase):
                     processor.process_batch_result_prebuilt(batch)
                 (stream_reqs, _), _ = streamer.stream_output.call_args
                 self.assertEqual([req.rid for req in stream_reqs], sent)
-
-    def test_decode_sends_before_the_finished_release(self):
-        """The final output does not wait for the prefix-cache insert, which still
-        runs in the step's free group, before the scheduler's next iteration."""
-        reqs = [_decode_req("r0", 2), _decode_req("r1", 8)]
-        self.assertEqual(
-            _run(SchedulerBatchResultProcessor, decode_reqs=reqs),
-            ["free_group_begin", SEND, ("release", "r0", True), "free_group_end"],
-        )
-
-    def test_decode_keeps_release_first_where_the_send_depends_on_it(self):
-        # A requested finish (here an abort) leaves finished_len for the send to
-        # fill, and the release reads it; a consumer of auxiliary output may
-        # defer_response only a released request.
-        for to_finish, auxiliary in ((FINISH_ABORT(), False), (None, True)):
-            with self.subTest(auxiliary=auxiliary):
-                log = _run(
-                    SchedulerBatchResultProcessor,
-                    decode_reqs=[_decode_req("r0", 2, to_finish)],
-                    auxiliary=auxiliary,
-                )
-                self.assertEqual(
-                    log,
-                    ["free_group_begin", ("release", "r0", True)]
-                    + ["consume"] * auxiliary
-                    + [SEND, "free_group_end"],
-                )
 
 
 def _running_req(cache, start):

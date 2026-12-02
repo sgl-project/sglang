@@ -1602,8 +1602,6 @@ class SchedulerBatchResultProcessor:
         *,
         pending_releases: Optional[List[Tuple[Req, bool]]] = None,
     ):
-        """A finished request's release goes to ``pending_releases``, which the
-        caller runs after sending the step's outputs; without it, it runs here."""
         lazy = get_exec().mamba.enable_mamba_extra_buffer_lazy
         known_mamba_boundary = None
         completed_mamba_boundary = None
