@@ -66,7 +66,7 @@ void fused_sigmoid_mul_kernel_impl(
   using fVec = at::vec::Vectorized<float>;
 
   constexpr int64_t kVecSize = bVec::size();
-  at::parallel_for(0, num_tokens, 0, [&](int64_t begin, int64_t end) {
+  at::parallel_for(0, num_tokens, parallel_grain(dim), [&](int64_t begin, int64_t end) {
     for (int64_t i = begin; i < end; ++i) {
       const scalar_t* __restrict__ i_ptr = input + i * dim;
       const scalar_t* __restrict__ g_ptr = gate + i * g_strideT;
