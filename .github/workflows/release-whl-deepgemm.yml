@@ -144,6 +144,9 @@ jobs:
           merge-multiple: true
           pattern: deepgemm-wheel-cuda13.4-${{ matrix.wheel_arch }}
 
+      - name: Set up Python 3.12 venv
+        uses: ./.github/actions/setup-test-venv
+
       - name: Install wheel and deps
         env:
           CU_TAG: cu134
