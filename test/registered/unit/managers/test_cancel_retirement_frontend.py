@@ -654,6 +654,14 @@ class TestCancelRetirementFrontend(unittest.IsolatedAsyncioTestCase, CustomTestC
                 "enqueue-failure-replay",
                 self.tm._cancel_retirement_abort_marks,
             )
+            self.assertNotIn(
+                state.request_instance_id, self.tm._cancel_retirement_wait_instance_ids
+            )
+            self.tm.abort_request(state.obj.rid)
+            self.assertNotIn(
+                state.request_instance_id, self.tm._cancel_retirement_deferred_aborts
+            )
+            await self._no_request()
 
     async def test_enqueue_failure_does_not_replay_into_reused_rid(self):
         loop = asyncio.get_running_loop()

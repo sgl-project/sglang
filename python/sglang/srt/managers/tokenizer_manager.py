@@ -3084,6 +3084,15 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                             self._cancel_retirement_abort_mark_ids.pop(
                                 cancellation_id, None
                             )
+                            if (
+                                self._cancel_retirement_wait_instance_ids.get(
+                                    instance_id
+                                )
+                                == cancellation_id
+                            ):
+                                self._cancel_retirement_wait_instance_ids.pop(
+                                    instance_id, None
+                                )
                             replay = self._restore_rejected_abort(
                                 rid, instance_id, state
                             )
