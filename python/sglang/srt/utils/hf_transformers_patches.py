@@ -22,11 +22,15 @@ Call ``apply_all_hf_patches()`` before any ``from_pretrained`` call; it is
 idempotent.
 """
 
+import contextlib
+import functools
 import importlib.abc
 import importlib.util
 import inspect
 import logging
+import os
 import sys
+import threading
 
 # Plain logger: importing sglang.srt.utils here would pull torch and triton
 # into every importer of this module.
@@ -58,6 +62,7 @@ def apply_all_hf_patches():
 
     # v5 general patches
     _ensure_is_torch_fx_available_compat()
+    _patch_remote_code_cache_lock()
 
     # CI-only: neutralize HF API calls inside tokenizer from_pretrained
     patch_is_base_mistral_in_ci()
@@ -394,6 +399,77 @@ def _ensure_is_torch_fx_available_compat() -> None:
         return
 
     _import_utils.is_torch_fx_available = lambda: True
+
+
+_REMOTE_CODE_CACHE_LOCK_FILE = ".sglang_remote_code.lock"
+_remote_code_cache_thread_lock = threading.RLock()
+_remote_code_cache_lock_depth = 0
+
+
+def _patch_remote_code_cache_lock():
+    """Serialize the remote-code copy into ``HF_MODULES_CACHE`` across processes.
+
+    ``get_cached_module_file`` copies remote code with ``shutil.copyfile``
+    (truncate, then write) under only a per-process lock, so ranks loading one
+    cold cache at once can import a half-written module. With an exclusive
+    ``flock`` around it, the first process copies complete files and the
+    others find byte-identical files, which transformers does not rewrite.
+    Where flock is unavailable, the copy runs unlocked as before.
+
+    Workaround for huggingface/transformers#50843; drop once transformers
+    copies remote code atomically.
+    """
+    try:
+        from transformers import dynamic_module_utils
+    except ImportError:
+        return
+    original = getattr(dynamic_module_utils, "get_cached_module_file", None)
+    if original is None or getattr(original, "_sglang_cache_lock", False):
+        return
+
+    @functools.wraps(original)
+    def get_cached_module_file(*args, **kwargs):
+        with _remote_code_cache_lock(dynamic_module_utils.HF_MODULES_CACHE):
+            return original(*args, **kwargs)
+
+    get_cached_module_file._sglang_cache_lock = True
+    dynamic_module_utils.get_cached_module_file = get_cached_module_file
+
+
+@contextlib.contextmanager
+def _remote_code_cache_lock(cache_dir):
+    # Reentrant: get_cached_module_file recurses for hub relative imports, and
+    # flock on a second descriptor would wait on this process's own lock.
+    global _remote_code_cache_lock_depth
+    with _remote_code_cache_thread_lock:
+        fd = _flock_cache_dir(cache_dir) if _remote_code_cache_lock_depth == 0 else None
+        _remote_code_cache_lock_depth += 1
+        try:
+            yield
+        finally:
+            _remote_code_cache_lock_depth -= 1
+            if fd is not None:
+                os.close(fd)  # releases the flock
+
+
+def _flock_cache_dir(cache_dir):
+    fd = None
+    try:
+        import fcntl
+
+        os.makedirs(cache_dir, exist_ok=True)
+        fd = os.open(
+            os.path.join(cache_dir, _REMOTE_CODE_CACHE_LOCK_FILE),
+            os.O_RDWR | os.O_CREAT,
+            0o666,
+        )
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        return fd
+    except (ImportError, OSError) as e:
+        if fd is not None:
+            os.close(fd)
+        logger.debug("HF modules cache lock unavailable (%s); copying unlocked", e)
+        return None
 
 
 # ---------------------------------------------------------------------------
