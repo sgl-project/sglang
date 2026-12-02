@@ -6099,6 +6099,17 @@ class Scheduler(
                 self.process_batch_result_disagg_prefill(batch, result)
             else:
                 self.batch_result_processor.process_batch_result_prefill(batch, result)
+            # Decode batches converted to extend carry no prefill work sample.
+            if (stats := batch.prefill_stats) is not None:
+                self.tree_cache.observe_prefill_tokens(
+                    stats.log_input_tokens + stats.log_replay_tokens
+                )
+                self.metrics_reporter.report_prefill_stats(
+                    batch=batch,
+                    prefill_stats=stats,
+                    can_run_cuda_graph=result.can_run_cuda_graph,
+                    dp_cooperation_info=batch.dp_cooperation_info,
+                )
         elif batch.forward_mode.is_prebuilt():
             # An inner idle batch ran a forward (`_run_batch_prebuilt`), and
             # its launch is this result's: the host sees that forward end

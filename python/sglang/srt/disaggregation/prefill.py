@@ -1488,13 +1488,6 @@ class SchedulerDisaggregationPrefillMixin:
                 any(req.return_logprob for req in aborted_reqs),
             )
 
-        can_run_cuda_graph = result.can_run_cuda_graph
-        self.metrics_reporter.report_prefill_stats(
-            batch=batch,
-            prefill_stats=batch.prefill_stats,
-            can_run_cuda_graph=can_run_cuda_graph,
-            dp_cooperation_info=batch.dp_cooperation_info,
-        )
         self.maybe_send_health_check_signal()
 
     def _abort_prefill_transfer(self: Scheduler, recv_req: AbortReq) -> None:

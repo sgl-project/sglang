@@ -103,12 +103,6 @@ class SchedulerDllmMixin:
             self.dllm_config.requires_separate_context_encoding
             and not batch.forward_mode.is_dllm_extend()
         ):
-            self.metrics_reporter.report_prefill_stats(
-                batch=batch,
-                prefill_stats=batch.prefill_stats,
-                can_run_cuda_graph=result.can_run_cuda_graph,
-                dp_cooperation_info=batch.dp_cooperation_info,
-            )
             return
 
         fdfo_mode = self.dllm_config.first_done_first_out_mode
@@ -180,13 +174,6 @@ class SchedulerDllmMixin:
 
             self.output_streamer.stream_output(batch.reqs, batch.return_logprob)
             self.token_to_kv_pool_allocator.free_group_end()
-
-        self.metrics_reporter.report_prefill_stats(
-            batch=batch,
-            prefill_stats=batch.prefill_stats,
-            can_run_cuda_graph=result.can_run_cuda_graph,
-            dp_cooperation_info=batch.dp_cooperation_info,
-        )
 
     def _finish_dllm_request_if_needed(self: Scheduler, req: Req) -> None:
         if (
