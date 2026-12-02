@@ -6,6 +6,7 @@ import unittest
 from array import array
 from collections import Counter, deque
 from contextlib import contextmanager, nullcontext
+from datetime import timedelta
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock, call, patch
@@ -15,7 +16,13 @@ import torch.distributed as dist
 
 from sglang.srt.disaggregation.base import KVPoll
 from sglang.srt.disaggregation.mode import FAKE_BOOTSTRAP_HOST, DisaggregationMode
-from sglang.srt.disaggregation.prefill import SchedulerDisaggregationPrefillMixin
+from sglang.srt.disaggregation.prefill import (
+    PREFILL_TRANSFER_POLL_INTERVAL_S,
+    PREFILL_TRANSFER_POLL_LAYER_STRIDE,
+    SchedulerDisaggregationPrefillMixin,
+    _decoder_layers,
+    _LaunchTimeTransferPolls,
+)
 from sglang.srt.disaggregation.utils import (
     ReqToMetadataIdxAllocator,
     TransferBackend,
@@ -254,6 +261,10 @@ class _Scheduler(SchedulerDisaggregationPrefillMixin):
         self.disagg_prefill_transfer_queue = _sending()
         self.send_kv = Mock()
         self.process_pending_chunked_abort = Mock()
+        # No decoder layer list: the normal loop's launch-time polls hook nothing.
+        self.tp_worker = SimpleNamespace(
+            model_runner=SimpleNamespace(model=torch.nn.Module())
+        )
         self.dp_attn_adapter = SimpleNamespace(
             maybe_prepare_mlp_sync_batch=lambda batch: batch,
             shutdown_vote_pending=lambda: False,
@@ -414,6 +425,90 @@ def _single_rank_gloo_group():
     dist.init_process_group("gloo", store=dist.HashStore(), rank=0, world_size=1)
     try:
         yield
+    finally:
+        dist.destroy_process_group()
+
+
+def _normal_loop_rank_worker(rank, rendezvous):
+    dist.init_process_group(
+        "gloo",
+        init_method=f"file://{rendezvous}",
+        rank=rank,
+        world_size=2,
+        timeout=timedelta(seconds=20),
+    )
+    try:
+        rank_groups = [dist.new_group([r]) for r in range(2)]
+
+        class TransferScheduler(_Scheduler):
+            def process_disagg_prefill_transfer_queue(self):
+                self.actions.append((self.iteration, "inflight", None))
+                return SchedulerDisaggregationPrefillMixin.process_disagg_prefill_transfer_queue(
+                    self
+                )
+
+        # The forward finishes after 2 queries on rank 0 and 5 on rank 1.
+        first = _batch(1)
+        first.reqs[0].pending_bootstrap = False
+        first.reqs[0].disagg_kv_sender = SimpleNamespace(
+            poll=lambda: KVPoll.Transferring
+        )
+        scheduler = TransferScheduler(
+            [first, None, None],
+            {1: _result(_Event(ready_after_queries=(2, 5)[rank]))},
+            {},
+        )
+        scheduler.enable_overlap = False
+        scheduler.tp_cpu_group = dist.group.WORLD
+        scheduler.attn_tp_cpu_group = dist.group.WORLD
+        scheduler.attn_cp_cpu_group = rank_groups[rank]
+        allocator = ReqToMetadataIdxAllocator(2)
+        scheduler.req_to_metadata_buffer_idx_allocator = allocator
+        scheduler.output_streamer = SimpleNamespace(stream_output=Mock())
+        scheduler.request_retirer = leaving_retirer()
+        released = []
+        leave = scheduler.request_retirer.release.side_effect
+        scheduler.request_retirer.release.side_effect = lambda req, **kwargs: (
+            leave(req),
+            released.append(list(scheduler.actions)),
+        )
+        # A prior request's KV is in flight: rank 0 reports Success at once,
+        # rank 1 from its third poll.
+        poll = Mock(return_value=KVPoll.Success)
+        if rank == 1:
+            poll.side_effect = [KVPoll.Transferring] * 2 + [KVPoll.Success] * 8
+        prior = _batch(0).reqs[0]
+        prior.metadata_buffer_index = allocator.alloc()
+        prior.pending_bootstrap = False
+        prior.bootstrap_host = FAKE_BOOTSTRAP_HOST
+        prior.disagg_kv_sender = SimpleNamespace(poll=poll, clear=Mock())
+        scheduler.disagg_prefill_transfer_queue = _sending([prior])
+        with patch("sglang.srt.disaggregation.prefill.time.sleep"):
+            _run_loop(scheduler, enabled=False, tp_size=2, ranks={"world_rank": rank})
+
+        # Both ranks poll the transfer through the forward in lockstep and
+        # release it at the first poll that reduces to Success on both (the
+        # third), before the forward's result, then stop polling: the queue
+        # is empty. Rank 1's forward is still running, so its result blocks.
+        assert len(released) == 1, released
+        assert released[0][-1] == (0, "inflight", None), released
+        assert released[0].count((0, "inflight", None)) == 3, released
+        assert (0, "process_result", 1) not in released[0], released
+        event = scheduler.copy_events[1]
+        trace = [a for a in scheduler.actions if a[0] == 0]
+        wait = trace[: trace.index((0, "process_result", 1))]
+        outcome = [
+            wait.count((0, "inflight", None)),
+            event.queries,
+            event.blocking_synchronizations,
+            poll.call_count,
+            prior.metadata_buffer_index,
+        ]
+        assert outcome == [3, 3, rank, 3, -1], outcome
+        # Batch 1's request entered the queue after its result and is polled
+        # once per step from then on.
+        assert len(scheduler.disagg_prefill_transfer_queue) == 1
+        assert trace[-1] == (0, "inflight", None), trace
     finally:
         dist.destroy_process_group()
 
@@ -994,6 +1089,246 @@ class TestPrefillResultPolling(CustomTestCase):
                     {b.forward_iter: 1 for b in [*chunks, other]},
                 )
                 scheduler.send_kv.assert_called_once_with(other.reqs[0])
+
+    def _run_normal_loop(self, scheduler, **topology):
+        scheduler.enable_overlap = False
+        intervals = []
+        with patch(
+            "sglang.srt.disaggregation.prefill.time.sleep",
+            side_effect=intervals.append,
+        ):
+            _run_loop(scheduler, enabled=False, **topology)
+        return intervals
+
+    def test_normal_loop_retires_transfers_while_the_forward_runs(self):
+        # The step used to block in the result processing and poll transfers
+        # only after it; it now polls them until the forward ends.
+        scheduler = _Scheduler(
+            [_batch(1), None], {1: _result(_Event(ready_after_queries=3))}, {}
+        )
+        scheduler.disagg_prefill_transfer_queue = _sending(
+            [FakeReq(rid="transferring")]
+        )
+        intervals = self._run_normal_loop(scheduler)
+
+        steps = ("launch", "inflight", "process_result", "result")
+        trace = [a[1] for a in scheduler.actions if a[0] == 0 and a[1] in steps]
+        self.assertEqual(
+            trace,
+            ["launch", "inflight", "inflight", "process_result", "result", "inflight"],
+        )
+        event = scheduler.copy_events[1]
+        self.assertEqual(event.queries, 3)
+        self.assertEqual(event.blocking_synchronizations, 0)
+        self.assertEqual(intervals, [PREFILL_TRANSFER_POLL_INTERVAL_S] * 2)
+        self.assertEqual(scheduler.result_processes, {1: 1})
+
+    def test_normal_loop_blocks_on_results_without_a_safe_transfer_wait(self):
+        # Attention-CP peers sit outside the readiness reduce under attention DP.
+        for inflight, topology in (
+            ([], {}),
+            (
+                [FakeReq(rid="transferring")],
+                {"tp_size": 4, "attn_dp_size": 2, "attn_cp_size": 2},
+            ),
+        ):
+            with self.subTest(inflight=bool(inflight), topology=topology):
+                scheduler = _Scheduler([_batch(1), None], {1: _result()}, {})
+                scheduler.disagg_prefill_transfer_queue = _sending(inflight)
+                intervals = self._run_normal_loop(scheduler, **topology)
+
+                steps = ("launch", "inflight", "process_result", "result")
+                trace = [a[1] for a in scheduler.actions if a[0] == 0 and a[1] in steps]
+                self.assertEqual(
+                    trace, ["launch", "process_result", "result", "inflight"]
+                )
+                event = scheduler.copy_events[1]
+                self.assertEqual(event.queries, 0)
+                self.assertEqual(event.blocking_synchronizations, 1)
+                self.assertEqual(intervals, [])
+
+    def test_normal_loop_stops_polling_once_the_transfer_queue_drains(self):
+        class DrainingScheduler(_Scheduler):
+            def process_disagg_prefill_transfer_queue(self):
+                super().process_disagg_prefill_transfer_queue()
+                if self.actions.count((0, "inflight", None)) == 2:
+                    self.disagg_prefill_transfer_queue = _sending()
+
+        scheduler = DrainingScheduler([_batch(1), None], {1: _result()}, {})
+        scheduler.disagg_prefill_transfer_queue = _sending(
+            [FakeReq(rid="transferring")]
+        )
+        intervals = self._run_normal_loop(scheduler)
+
+        trace = [a for a in scheduler.actions if a[0] == 0]
+        wait = trace[: trace.index((0, "process_result", 1))]
+        self.assertEqual(wait.count((0, "inflight", None)), 2)
+        event = scheduler.copy_events[1]
+        self.assertEqual(event.queries, 2)
+        self.assertEqual(event.blocking_synchronizations, 1)
+        self.assertEqual(intervals, [PREFILL_TRANSFER_POLL_INTERVAL_S] * 2)
+
+    def test_normal_loop_wait_event_follows_the_result_submission(self):
+        scheduler = _Scheduler([], {}, {})
+        recorded = _Event(recorded=False)
+        scheduler.device_module = SimpleNamespace(Event=lambda: recorded)
+        copy = _Event()
+        self.assertIs(scheduler._forward_done_event(_result(copy)), copy)
+        # Delayed sampling has not submitted the copy: nothing to wait on, so
+        # the step keeps its blocking result processing.
+        self.assertIsNone(scheduler._forward_done_event(_result(delayed=True)))
+        # No copy to wait on: an event recorded after the forward's launch.
+        bare = GenerationBatchResult(next_token_ids=torch.tensor([11]))
+        self.assertIs(scheduler._forward_done_event(bare), recorded)
+        self.assertEqual(recorded.records, 1)
+
+        scheduler.disagg_prefill_transfer_queue = _sending(
+            [FakeReq(rid="transferring")]
+        )
+        status = torch.empty(1, dtype=torch.int32)
+        with published_topology():
+            scheduler.dp_tp_group = SimpleNamespace(world_size=1)
+            scheduler._retire_transfers_during_forward(_result(delayed=True), status)
+        self.assertEqual(scheduler.actions, [])
+
+    @unittest.skipUnless(dist.is_gloo_available(), "requires Gloo")
+    def test_normal_loop_ranks_poll_in_lockstep_and_release_after_success(self):
+        self._run_ranks(_normal_loop_rank_worker, 2)
+
+    def test_launch_polls_hook_every_strided_decoder_layer(self):
+        stride = PREFILL_TRANSFER_POLL_LAYER_STRIDE
+        layers = torch.nn.ModuleList(torch.nn.Identity() for _ in range(2 * stride + 1))
+        causal_lm = SimpleNamespace(model=SimpleNamespace(layers=layers))
+        polled = []
+        polls = _LaunchTimeTransferPolls(poll=lambda: polled.append(True))
+        polls.install(model=causal_lm)
+        # Installed once per loop.
+        polls.install(model=causal_lm)
+        x = torch.zeros(1)
+        with polls.launching(transfers_in_flight=True):
+            for index, layer in enumerate(layers):
+                layer(x)
+                self.assertEqual(len(polled), (index + 1) // stride)
+        polls.remove()
+        self.assertFalse(any(layer._forward_pre_hooks for layer in layers))
+        # A multimodal wrapper keeps the decoder stack under its language model;
+        # a model with neither layout gets no polls.
+        wrapper = SimpleNamespace(language_model=causal_lm)
+        self.assertIs(_decoder_layers(wrapper), layers)
+        self.assertIsNone(_decoder_layers(torch.nn.Module()))
+
+    def test_normal_loop_polls_from_layers_only_while_launching_with_transfers(self):
+        stride = PREFILL_TRANSFER_POLL_LAYER_STRIDE
+        layers = torch.nn.ModuleList(torch.nn.Identity() for _ in range(2 * stride + 1))
+
+        def run_layers():
+            x = torch.zeros(1)
+            for layer in layers:
+                layer(x)
+
+        class LaunchScheduler(_Scheduler):
+            def run_batch(self, batch):
+                run_layers()
+                return super().run_batch(batch)
+
+            def process_batch_result(self, batch, result):
+                # A forward outside the launch does not poll.
+                run_layers()
+                super().process_batch_result(batch, result)
+
+            def stream_transferred_outputs(self):
+                self.actions.append((self.iteration, "launch_poll", None))
+                return []
+
+        for inflight in ([], [FakeReq(rid="transferring")]):
+            with self.subTest(inflight=bool(inflight)):
+                scheduler = LaunchScheduler(
+                    [_batch(1), None], {1: _result(_Event(ready=True))}, {}
+                )
+                scheduler.tp_worker.model_runner.model = SimpleNamespace(
+                    model=SimpleNamespace(layers=layers)
+                )
+                scheduler.disagg_prefill_transfer_queue = _sending(inflight)
+                self._run_normal_loop(scheduler)
+
+                polls = [a for a in scheduler.actions if a[1] == "launch_poll"]
+                self.assertEqual(
+                    polls, [(0, "launch_poll", None)] * (2 * len(inflight))
+                )
+                # The loop removes its hooks on exit (a PD role switch re-enters it).
+                self.assertFalse(any(layer._forward_pre_hooks for layer in layers))
+
+    def test_launch_poll_streams_concluded_transfers_and_retirement_skips_them(self):
+        class TransferScheduler(_Scheduler):
+            process_disagg_prefill_transfer_queue = SchedulerDisaggregationPrefillMixin.process_disagg_prefill_transfer_queue
+
+        scheduler = TransferScheduler([], {}, {})
+        allocator = ReqToMetadataIdxAllocator(4)
+        scheduler.req_to_metadata_buffer_idx_allocator = allocator
+
+        def stream_output(reqs, return_logprob, skip_req):
+            # As the real streamer, fill a missing finished_len.
+            for req in reqs:
+                if req.finished_len is None:
+                    req.finished_len = len(req.output_ids)
+
+        scheduler.output_streamer = SimpleNamespace(
+            stream_output=Mock(side_effect=stream_output)
+        )
+        scheduler.request_retirer = leaving_retirer()
+        release = scheduler.request_retirer.release
+        leave = release.side_effect
+        lens_at_release = {}
+        release.side_effect = lambda req, **kwargs: (
+            lens_at_release.setdefault(req.rid, req.finished_len),
+            leave(req),
+        )
+        reqs = {}
+        polls = {
+            "done": KVPoll.Success,
+            "sending": KVPoll.Transferring,
+            "logprob": KVPoll.Success,
+        }
+        for rid, state in polls.items():
+            req = Req(rid, "", [1, 2, 3, 4], SamplingParams())
+            req.metadata_buffer_index = allocator.alloc()
+            req.pending_bootstrap = False
+            req.bootstrap_host = FAKE_BOOTSTRAP_HOST
+            req.disagg_kv_sender = SimpleNamespace(
+                poll=Mock(return_value=state), clear=Mock()
+            )
+            req.return_logprob = rid == "logprob"
+            reqs[rid] = req
+        scheduler.disagg_prefill_transfer_queue = _sending(list(reqs.values()))
+        stream = scheduler.output_streamer.stream_output
+        done = reqs["done"]
+        with _single_rank_gloo_group(), published_topology():
+            streamed = scheduler.stream_transferred_outputs()
+            # Streamed during the launch, but nothing is released: the pages,
+            # metadata buffer and queue slot stay until the forward is done.
+            self.assertEqual(streamed, [done])
+            stream.assert_called_once_with([done], False, None)
+            self.assertTrue(done.finished())
+            self.assertIsNone(done.finished_len)
+            release.assert_not_called()
+            self.assertEqual(len(scheduler.disagg_prefill_transfer_queue), 3)
+            self.assertNotEqual(done.metadata_buffer_index, -1)
+            # A second launch-time poll does not stream it again.
+            self.assertEqual(scheduler.stream_transferred_outputs(), [])
+            self.assertEqual(stream.call_count, 1)
+
+            retired = scheduler.process_disagg_prefill_transfer_queue()
+        # The queue's poll retires both concluded transfers and streams only
+        # the one whose output was not sent yet.
+        self.assertEqual({req.rid for req in retired}, {"done", "logprob"})
+        self.assertEqual(stream.call_count, 2)
+        self.assertEqual(stream.call_args.args[0], [reqs["logprob"]])
+        # Both releases see finished_len as it was before any stream.
+        self.assertEqual(lens_at_release, {"done": None, "logprob": None})
+        self.assertEqual(done.metadata_buffer_index, -1)
+        self.assertEqual(
+            [req.rid for req in scheduler.disagg_prefill_transfer_queue], ["sending"]
+        )
 
     def _run_ranks(self, worker, world_size, *args):
         context = multiprocessing.get_context("spawn")

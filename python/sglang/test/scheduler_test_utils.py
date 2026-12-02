@@ -34,6 +34,8 @@ class FakeReq(SimpleNamespace):
     # Req's exit_ledger fields.
     exit_via = None
     send_via = None
+    # Req's PD prefill transfer-queue field.
+    disagg_output_streamed = False
 
 
 def idle_penalty_state_pool() -> PenaltyStatePool:
