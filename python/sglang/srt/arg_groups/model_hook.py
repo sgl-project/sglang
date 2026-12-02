@@ -26,6 +26,7 @@ from sglang.srt.arg_groups.overrides import (
     _enforce_disable_allreduce_fusion,
     _flashinfer_allreduce_fusion_auto_enable,
     _hrm_text_attention_force,
+    _layer_major_kv_page_size,
     _mamba_radix_cache_resolution,
     _sparse_head_overlap_disable,
     collect_model_override_declarations,
@@ -992,6 +993,8 @@ def handle_mamba_radix_cache(server_args: Any, hf_config: Any):
         validate_mamba_no_buffer,
     )
 
+    # The auto strategy reads the page size, which the layer-major layout implies.
+    run_post_process_pass(server_args, _layer_major_kv_page_size)
     run_post_process_pass(server_args, _mamba_radix_cache_resolution)
     view = resolved_view(server_args)
     if not view.uses_mamba_radix_cache:

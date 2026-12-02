@@ -11,10 +11,11 @@ from types import SimpleNamespace
 import msgspec
 
 from sglang.srt.arg_groups.kv_cache_hook import handle_page_major_kv_layout
+from sglang.srt.arg_groups.model_hook import handle_mamba_radix_cache
+from sglang.srt.arg_groups.model_override_base import resolved_view
 from sglang.srt.arg_groups.overrides import (
-    POST_PROCESS_PASSES,
     _layer_major_kv_page_size,
-    _mamba_radix_cache_resolution,
+    _page_size_default,
 )
 from sglang.srt.configs.model_config import AttentionArch
 from sglang.srt.server_args import ServerArgs
@@ -78,14 +79,34 @@ class TestLayerMajorKVLayoutArgs(unittest.TestCase):
         view.page_size = 16
         self.assertEqual(_layer_major_kv_page_size(view), {})
 
-    def test_the_page_size_is_set_before_the_mamba_policy_reads_it(self):
-        """The auto Mamba radix cache strategy picks no_buffer for an unset
-        page size, which a 64-token page then cannot run with; the layout's
-        page size has to be resolved first."""
-        self.assertLess(
-            POST_PROCESS_PASSES.index(_layer_major_kv_page_size),
-            POST_PROCESS_PASSES.index(_mamba_radix_cache_resolution),
+    def test_the_default_page_size_pass_takes_the_layout_page_tokens(self):
+        """The pipeline calls passes by name; a model that never reaches the
+        Mamba handler gets the layout's page size from the default pass."""
+        view = SimpleNamespace(
+            page_size=None,
+            enable_layer_major_kv_layout=True,
+            layer_major_kv_page_tokens=32,
         )
+        self.assertEqual(_page_size_default(view), {"page_size": 32})
+
+    def test_the_mamba_policy_sees_the_layout_page_size(self):
+        """With the overlap scheduler off, the auto Mamba radix cache strategy
+        picks no_buffer for an unset page size, which a 64-token page cannot
+        run with. The layout's page size has to be resolved before it."""
+        sa = ServerArgs(model_path="dummy")
+        for name, value in {
+            "enable_unified_memory": True,
+            "enable_layer_major_kv_layout": True,
+            "layer_major_kv_page_tokens": 64,
+            "disable_overlap_schedule": True,
+        }.items():
+            msgspec.Struct.__setattr__(sa, name, value)
+        hf_config = SimpleNamespace(architectures=["Qwen3_5ForCausalLM"])
+        setattr(sa, "_model_config", SimpleNamespace(hf_config=hf_config))
+        handle_mamba_radix_cache(sa, hf_config)
+        view = resolved_view(sa)
+        self.assertEqual(view.page_size, 64)
+        self.assertEqual(view.mamba_radix_cache_strategy, "extra_buffer")
 
     def test_another_page_size_is_refused(self):
         self.assertIn("sets the page size", _refusal(page_size=32))

@@ -471,9 +471,9 @@ def supports_mamba_cache_extra_buffer(view: Any, hf_config: Any) -> bool:
 
 @register_post_process
 def _layer_major_kv_page_size(view: Any) -> dict:
-    """The layer-major layout's page tokens are the page size. Runs before the
-    passes that pick a policy from the page size (the Mamba radix cache
-    strategy), so they see the size the layout implies."""
+    """The layer-major layout's page tokens are the page size. The pipeline calls
+    passes by name: this one runs ahead of the Mamba radix cache strategy, which
+    picks a policy from the page size, and again from ``_page_size_default``."""
     if view.page_size is None and view.enable_layer_major_kv_layout:
         return {"page_size": view.layer_major_kv_page_tokens}
     return {}
@@ -1725,6 +1725,9 @@ def _deterministic_aiter_prefill_page_size(view: Any) -> dict:
 def _page_size_default(view: Any) -> dict:
     if view.page_size is not None:
         return {}
+    layer_major = _layer_major_kv_page_size(view)
+    if layer_major:
+        return layer_major
     # SHUFFLE 5D vectorized KV layout (aiter backend + pa_decode_gluon)
     # is tuned for and prefers page_size=64 — making it the default
     # when the layout flag is set avoids users having to pass
