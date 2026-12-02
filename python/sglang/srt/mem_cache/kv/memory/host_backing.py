@@ -359,26 +359,27 @@ class _SharedPageEnvelopeHostBacking:
     @contextmanager
     def _quiesced_layout(self):
         """Drain leases and their transfer events before mutating the backing."""
-        if self._layout_lease_state.depth:
-            raise RuntimeError(
-                "Cannot compact a unified host pool while the current thread "
-                "holds a layout lease."
-            )
-        while self._compacting:
-            self._layout_condition.wait()
-        self._compacting = True
-        try:
-            while self._layout_users:
+        with self._layout_condition:
+            if self._layout_lease_state.depth:
+                raise RuntimeError(
+                    "Cannot compact a unified host pool while the current thread "
+                    "holds a layout lease."
+                )
+            while self._compacting:
                 self._layout_condition.wait()
-            # A failed wait leaves the mapping in use. Keep the events until
-            # all have completed so the next clear, compaction or destroy waits again.
-            for event in self._pending_transfer_events.values():
-                event.synchronize()
-            self._pending_transfer_events.clear()
-            yield
-        finally:
-            self._compacting = False
-            self._layout_condition.notify_all()
+            self._compacting = True
+            try:
+                while self._layout_users:
+                    self._layout_condition.wait()
+                # A failed wait leaves the mapping in use. Keep the events until
+                # all have completed so clear, compaction or destroy waits again.
+                for event in self._pending_transfer_events.values():
+                    event.synchronize()
+                self._pending_transfer_events.clear()
+                yield
+            finally:
+                self._compacting = False
+                self._layout_condition.notify_all()
 
     def acquire_layout(self) -> None:
         with self._layout_condition:
@@ -388,6 +389,8 @@ class _SharedPageEnvelopeHostBacking:
             self._prune_completed_transfer_events_locked()
             while self._compacting:
                 self._layout_condition.wait()
+            if self._destroyed:
+                raise RuntimeError("Cannot acquire a destroyed unified host backing.")
             self._layout_users += 1
             self._layout_lease_state.depth = 1
 

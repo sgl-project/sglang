@@ -682,20 +682,31 @@ class TestUnifiedPageEnvelopeHostPool(CustomTestCase):
         self.addCleanup(swa.destroy)
         backing = full.shared_allocation_domain
         self.assertIsNotNone(full.alloc(full.page_size))
+        swa_indices = swa.alloc(swa.page_size)
+        swa.set_from_flat_data_page(
+            int(swa_indices[0]), torch.full((swa.item_bytes,), 37, dtype=torch.uint8)
+        )
         available = full.available_size()
         event = MagicMock()
         event.query.return_value = False
-        event.synchronize.side_effect = [
-            RuntimeError("wait"),
-            RuntimeError("wait"),
-            None,
-        ]
+        event.synchronize.side_effect = [RuntimeError("wait"), None]
         backing.acquire_layout()
         backing.release_layout(finish_event=event)
 
         with self.assertRaisesRegex(RuntimeError, "wait"):
             full.clear()
         self.assertEqual(full.available_size(), available)
+        full.clear()
+        self.assertEqual(full.available_size(), available + full.page_size)
+        self.assertEqual(backing.sides[full.pool_label].logical_to_physical, {})
+        self.assertTrue(torch.all(swa.get_data_page(int(swa_indices[0])) == 37))
+        self.assertEqual(event.synchronize.call_count, 2)
+
+        destroy_event = MagicMock()
+        destroy_event.query.return_value = False
+        destroy_event.synchronize.side_effect = [RuntimeError("wait"), None]
+        backing.acquire_layout()
+        backing.release_layout(finish_event=destroy_event)
         swa.destroy()
         with self.assertRaisesRegex(RuntimeError, "wait"):
             full.destroy()
@@ -704,7 +715,109 @@ class TestUnifiedPageEnvelopeHostPool(CustomTestCase):
         full.destroy()
         full.destroy()
         self.assertIsNone(backing.raw)
-        self.assertEqual(event.synchronize.call_count, 3)
+        self.assertEqual(destroy_event.synchronize.call_count, 2)
+        with self.assertRaisesRegex(RuntimeError, "destroyed"):
+            backing.acquire_layout()
+
+    def test_allocation_retries_compaction_without_losing_live_pages(self):
+        """A failed compaction fence must preserve mappings until allocation retries."""
+        full, swa = _build_unified_host_pair(_build_unified_swa_pool())
+        self.addCleanup(full.destroy)
+        self.addCleanup(swa.destroy)
+        backing = full.shared_allocation_domain
+        indices = full.alloc(full.available_size())
+        self.assertGreaterEqual(indices.numel(), 3 * full.page_size)
+        pages = indices[full.page_size :: full.page_size].tolist()
+        expected = {}
+        for value, page in enumerate(pages, 1):
+            data = torch.full((full.item_bytes,), value % 251, dtype=torch.uint8)
+            full.set_from_flat_data_page(page, data)
+            expected[page] = data
+        full.free(indices[: full.page_size])
+        original = dict(backing.sides[full.pool_label].logical_to_physical)
+        event = MagicMock()
+        event.query.return_value = False
+        event.synchronize.side_effect = [RuntimeError("compact fence"), None]
+        backing.acquire_layout()
+        backing.release_layout(finish_event=event)
+
+        with self.assertRaisesRegex(RuntimeError, "compact fence"):
+            swa.alloc(swa.page_size)
+        self.assertEqual(backing.sides[full.pool_label].logical_to_physical, original)
+        self.assertEqual(backing.sides[swa.pool_label].logical_to_physical, {})
+        self.assertIsNotNone(swa.alloc(swa.page_size))
+        self.assertNotEqual(
+            backing.sides[full.pool_label].logical_to_physical, original
+        )
+        self.assertEqual(event.synchronize.call_count, 2)
+        for page, data in expected.items():
+            torch.testing.assert_close(full.get_data_page(page), data)
+
+    def test_quiesced_layout_owns_its_condition_lock(self):
+        """Quiescing without a caller-owned lock must still drain and notify safely."""
+        full, swa = _build_unified_host_pair(_build_unified_swa_pool())
+        self.addCleanup(full.destroy)
+        self.addCleanup(swa.destroy)
+        backing = full.shared_allocation_domain
+        with backing._quiesced_layout():
+            self.assertIsNotNone(backing.raw)
+        self.assertIsNotNone(full.alloc(full.page_size))
+
+    def test_layout_waiter_rejects_backing_destroyed_while_waiting(self):
+        """A lease blocked by final destroy must wake with an error, not freed storage."""
+        full, swa = _build_unified_host_pair(_build_unified_swa_pool())
+        self.addCleanup(full.destroy)
+        self.addCleanup(swa.destroy)
+        backing = full.shared_allocation_domain
+        swa.destroy()
+        backing.acquire_layout()
+        destroy_waiting, lease_waiting = threading.Event(), threading.Event()
+        failures = []
+        outcomes = []
+        original_wait = backing._layout_condition.wait
+
+        def wait(timeout=None):
+            event = (
+                destroy_waiting
+                if threading.current_thread().name == "backing-destroy"
+                else lease_waiting
+            )
+            event.set()
+            return original_wait(timeout)
+
+        def destroy():
+            try:
+                full.destroy()
+            except BaseException as error:
+                failures.append(error)
+
+        def acquire():
+            try:
+                backing.acquire_layout()
+            except RuntimeError as error:
+                outcomes.append(str(error))
+            else:
+                backing.release_layout()
+                outcomes.append("acquired freed backing")
+
+        destroyer = threading.Thread(target=destroy, name="backing-destroy")
+        waiter = threading.Thread(target=acquire, name="layout-waiter")
+        with patch.object(backing._layout_condition, "wait", side_effect=wait):
+            try:
+                destroyer.start()
+                self.assertTrue(destroy_waiting.wait(5))
+                waiter.start()
+                self.assertTrue(lease_waiting.wait(5))
+            finally:
+                backing.release_layout()
+                destroyer.join(5)
+                if waiter.ident is not None:
+                    waiter.join(5)
+        self.assertFalse(destroyer.is_alive())
+        self.assertFalse(waiter.is_alive())
+        self.assertEqual(failures, [])
+        self.assertEqual(len(outcomes), 1)
+        self.assertIn("destroyed", outcomes[0])
 
     def test_shared_hosts_use_one_captured_description_per_device_pool(self):
         """Shared backing and both hosts must consume the same captured views."""
