@@ -3018,8 +3018,17 @@ class KimiK3MLAAttention(DeepseekV2AttentionMLA):
         prologue.k_gate_weight = self._proj_front_w[sum(self._proj_front_sizes[:2]) :]
 
     def _projection_front_applies(self, hidden_states, forward_batch) -> bool:
+        from sglang.srt.lora.layers import BaseLayerWithLoRA
+
+        projections = (
+            self.fused_qkv_a_proj_with_mqa,
+            self.indexer.wk,
+            self.indexer.weights_proj,
+        )
         return (
             self._proj_front_w is not None
+            # a LoRA wrapper adds its delta to the base weight the front merged
+            and not any(isinstance(m, BaseLayerWithLoRA) for m in projections)
             and isinstance(hidden_states, torch.Tensor)
             and hidden_states.shape[0]
             >= envs.SGLANG_ROCM_K3_MLA_PROJ_FRONT_MIN_TOKENS.get()

@@ -9,6 +9,8 @@ K31_BF16_TUNED_GEMM = os.path.join(
 K31_BF16_DECODE_GEMM = os.path.join(
     os.path.dirname(os.path.abspath(__file__)), "kimi_k31_bf16_decode_gemm.csv"
 )
+# its first M: a server that verifies fewer rows would only pay the preload
+K31_DECODE_GEMM_MIN_M = 360
 
 
 def apply_kimi_k31_rocm_env_defaults(*, verifies_drafts: bool) -> None:

@@ -23,6 +23,7 @@ gfx950,256,440,160,64,torch.bfloat16,hipblaslt,18488.0,,sol_a,7.15
 gfx950,256,480,160,64,torch.bfloat16,hipblaslt,18487.0,,sol_a,7.2
 gfx950,240,520,160,64,torch.bfloat16,hipblaslt,18487.0,,sol_a,7.15
 gfx942,256,560,160,64,torch.bfloat16,hipblaslt,18487.0,,sol_a,7.15
+gfx950,256,600,160,64,torch.bfloat16,flydsl,,,fly_a,
 """
 
 
@@ -43,7 +44,13 @@ class TestDecodeGemmTable(CustomTestCase):
         chip_info = types.ModuleType("aiter.jit.utils.chip_info")
         chip_info.get_gfx_runtime = lambda: "gfx950"
         chip_info.get_cu_num = lambda: 256
+        # AITER 285579b6 (the ROCm 7.2.0 image): no SKINNY_POLICY, k_stagger or b_non_temporal
+        gemm_kernels = types.ModuleType("aiter.ops.flydsl.gemm_kernels")
+        gemm_kernels.get_flydsl_hgemm_kernel_params = lambda name: {"block_m": 64}
+        flydsl = types.ModuleType("aiter.ops.flydsl")
+        flydsl.gemm_kernels = gemm_kernels
         modules = {"aiter": aiter, chip_info.__name__: chip_info}
+        modules.update({flydsl.__name__: flydsl, gemm_kernels.__name__: gemm_kernels})
         self.enterContext(envs.SGLANG_ROCM_DECODE_GEMM_TABLE.override(path))
         self.enterContext(patch.dict(sys.modules, modules))
         self.enterContext(patch.object(unquant_hip, "_use_aiter", True))
@@ -51,7 +58,11 @@ class TestDecodeGemmTable(CustomTestCase):
         self.enterContext(
             patch("sglang.srt.utils.device.get_hip_version", lambda: (7, 15, 26333))
         )
-        for cached in (unquant_hip._decode_rows, unquant_hip._hipblaslt_solution_ok):
+        for cached in (
+            unquant_hip._decode_rows,
+            unquant_hip._hipblaslt_solution_ok,
+            unquant_hip._flydsl_row_launch,
+        ):
             cached.cache_clear()
             self.addCleanup(cached.cache_clear)
 
@@ -70,8 +81,9 @@ class TestDecodeGemmTable(CustomTestCase):
         self.assertIsNone(self._run(401))
 
     def test_skips_rows_this_runtime_cannot_trust(self):
-        # a renumbered solution, another ROCm, another CU count, another gfx
-        for m in (440, 480, 520, 560):
+        # a renumbered solution, another ROCm, another CU count, another gfx, and a
+        # FlyDSL row whose launch parameters this AITER does not have
+        for m in (440, 480, 520, 560, 600):
             self.assertIsNone(self._run(m), m)
         self.assertEqual(self.launched, [])
 

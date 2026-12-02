@@ -257,9 +257,15 @@ def handle_model_specific_adjustments(server_args: Any):
         if model_arch == "KimiK31ForConditionalGeneration" and get_platform().is_gfx95:
             from sglang.srt.models.kimi_k3_amd import env_defaults
 
+            block = (
+                cfg.speculative_dflash_block_size or cfg.speculative_num_draft_tokens
+            )
+            verify_rows = (cfg.max_running_requests or 0) * (block or 0)
             env_defaults.apply_kimi_k31_rocm_env_defaults(
                 verifies_drafts=cfg.speculative_algorithm is not None
                 and cfg.disaggregation_mode != "prefill"
+                # 0: a limit is unset
+                and verify_rows not in range(1, env_defaults.K31_DECODE_GEMM_MIN_M)
             )
 
     if model_arch == "UnlimitedOCRV2ForCausalLM":

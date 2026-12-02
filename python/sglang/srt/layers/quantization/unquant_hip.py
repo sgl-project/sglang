@@ -60,7 +60,12 @@ def _flydsl_row_launch(kernel_name: str) -> Optional[dict]:
     from aiter.ops.flydsl import gemm_kernels
 
     p = gemm_kernels.get_flydsl_hgemm_kernel_params(kernel_name)
-    if p is None or p.get("policy") in (gemm_kernels.SKINNY_POLICY, "bs"):
+    # an AITER without k_stagger / b_non_temporal cannot launch the row as tuned
+    if (
+        p is None
+        or p.get("policy") in ("sk", "bs")
+        or not all(key in p for key in _FLYDSL_LAUNCH_KEYS)
+    ):
         return None
     return {key: p[key] for key in _FLYDSL_LAUNCH_KEYS}
 
