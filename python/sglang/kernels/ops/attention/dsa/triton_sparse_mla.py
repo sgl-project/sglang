@@ -32,6 +32,10 @@ _PREFERRED_BLOCK_K = 64
 _MIN_BLOCK_K = 16
 _INDEX_ELEMENT_SIZE = 4
 _I32_MAX = (1 << 31) - 1
+_IS_GFX95 = is_gfx95_supported()
+_GLM53_DSA_INDEX_TOPK = 2048
+_GLM53_DSA_INDEX_KPOOL = 4
+GLM53_MAX_TOKENS_BY_HEADS = {8: 131072, 16: 65536}
 # Measured on MI355X, 64 heads, topk 2048: the decode plan with more splits (1-14 rows)
 # ran 1.05-2.5x slower than the BLOCK_H=16 path; at 16 splits it is at parity.
 _DECODE_MAX_SPLITS = 16
@@ -41,6 +45,40 @@ _SUPPORTED_INPUT_DTYPES = (
     torch.float8_e4m3fn,
     torch.float8_e4m3fnuz,
 )
+
+
+def can_use_glm53_triton_sparse_attention(
+    *,
+    q_dtype: torch.dtype,
+    kv_dtype: torch.dtype,
+    num_tokens: int | None,
+    num_heads: int,
+    q_nope_dim: int,
+    q_rope_dim: int,
+    kv_dim: int,
+    d_v: int,
+    topk_width: int,
+    dsa_index_topk: int = _GLM53_DSA_INDEX_TOPK,
+    dsa_index_kpool: int = _GLM53_DSA_INDEX_KPOOL,
+    is_gfx95: bool | None = None,
+) -> bool:
+    """Return whether a shape is inside the validated GLM-5.3 envelope."""
+    max_tokens = GLM53_MAX_TOKENS_BY_HEADS.get(num_heads)
+    natural_topk_width = dsa_index_topk + dsa_index_kpool - 1
+    return (
+        (_IS_GFX95 if is_gfx95 is None else is_gfx95)
+        and q_dtype == torch.bfloat16
+        and kv_dtype == torch.bfloat16
+        and max_tokens is not None
+        and (num_tokens is None or 0 < num_tokens <= max_tokens)
+        and q_nope_dim == 512
+        and q_rope_dim == 0
+        and kv_dim == 512
+        and d_v == 512
+        and dsa_index_topk == _GLM53_DSA_INDEX_TOPK
+        and dsa_index_kpool == _GLM53_DSA_INDEX_KPOOL
+        and topk_width == natural_topk_width
+    )
 
 
 def _validate_input_dtypes(
@@ -404,6 +442,24 @@ def _row_strides(x: torch.Tensor) -> tuple[torch.Tensor, int, int]:
 def _prune_configs(configs, named_args, **kwargs):
     """Drop wasteful configs and retain the established FP8 search space."""
     topk = named_args["topk"]
+    if can_use_glm53_triton_sparse_attention(
+        q_dtype=torch.bfloat16,
+        kv_dtype=torch.bfloat16,
+        num_tokens=named_args["q_nope_ptr"].shape[0],
+        num_heads=kwargs["H"],
+        q_nope_dim=kwargs["D_V"],
+        q_rope_dim=kwargs["D_TAIL"],
+        kv_dim=kwargs["D_V"] + kwargs["D_TAIL"],
+        d_v=kwargs["D_V"],
+        topk_width=topk,
+    ):
+        return [
+            config
+            for config in configs
+            if config.kwargs["BLOCK_N"] == 32
+            and config.num_warps == 2
+            and config.num_stages == 3
+        ]
     max_block_n = _sparse_mla_block_k(named_args["kv_ptr"])
     candidates = configs
     if kwargs["KV_SCALED"] and is_gfx95_supported():
@@ -475,7 +531,6 @@ def _sparse_mla_fwd_split_dim_kernel(
     s_i = tl.program_id(0).to(tl.int64)
 
     h = tl.arange(0, H)
-    dt = tl.arange(0, D_TAIL)
     g = tl.arange(0, _G)
 
     input_type = kv_ptr.dtype.element_ty if USE_FP8_DOT else tl.bfloat16
@@ -487,9 +542,11 @@ def _sparse_mla_fwd_split_dim_kernel(
         q2 = tl.load(q_row + (2 * _G + g)[None, :]).to(input_type)
     if NUM_GROUPS >= 4:
         q3 = tl.load(q_row + (3 * _G + g)[None, :]).to(input_type)
-    q_tail = tl.load(
-        q_rope_ptr + s_i * STRIDE_QR_T + h[:, None] * STRIDE_QR_H + dt[None, :]
-    ).to(input_type)
+    if D_TAIL > 0:
+        dt = tl.arange(0, D_TAIL)
+        q_tail = tl.load(
+            q_rope_ptr + s_i * STRIDE_QR_T + h[:, None] * STRIDE_QR_H + dt[None, :]
+        ).to(input_type)
 
     neg_large = -3.4028234663852886e38
     m_i = tl.full([H], neg_large, tl.float32)
@@ -521,9 +578,10 @@ def _sparse_mla_fwd_split_dim_kernel(
             kv2 = _load_kv_group(kbase, valid, 2, D_V, KV_SCALED).to(input_type)
         if NUM_GROUPS >= 4:
             kv3 = _load_kv_group(kbase, valid, 3, D_V, KV_SCALED).to(input_type)
-        kv_tail = _load_kv_tail(kbase, valid, D_V, D_TAIL, NUM_GROUPS, KV_SCALED).to(
-            input_type
-        )
+        if D_TAIL > 0:
+            kv_tail = _load_kv_tail(
+                kbase, valid, D_V, D_TAIL, NUM_GROUPS, KV_SCALED
+            ).to(input_type)
 
         qk = tl.dot(q0, tl.trans(kv0))
         if NUM_GROUPS >= 2:
@@ -532,7 +590,8 @@ def _sparse_mla_fwd_split_dim_kernel(
             qk += tl.dot(q2, tl.trans(kv2))
         if NUM_GROUPS >= 4:
             qk += tl.dot(q3, tl.trans(kv3))
-        qk += tl.dot(q_tail, tl.trans(kv_tail))
+        if D_TAIL > 0:
+            qk += tl.dot(q_tail, tl.trans(kv_tail))
         qk = qk * qk_scale
         qk = tl.where(valid[None, :], qk, neg_large)
 
@@ -784,7 +843,6 @@ def _sparse_mla_fused_kernel(
 
     h_offs = pid_h * BLOCK_H + tl.arange(0, BLOCK_H)
     h_mask = h_offs < H
-    dt = tl.arange(0, D_TAIL)
     g = tl.arange(0, _G)
 
     input_type = kv_ptr.dtype.element_ty if USE_FP8_DOT else tl.bfloat16
@@ -813,11 +871,13 @@ def _sparse_mla_fused_kernel(
             mask=h_mask[:, None],
             other=0.0,
         ).to(input_type)
-    q_tail = tl.load(
-        q_rope_ptr + t * STRIDE_QR_T + h_offs[:, None] * STRIDE_QR_H + dt[None, :],
-        mask=h_mask[:, None],
-        other=0.0,
-    ).to(input_type)
+    if D_TAIL > 0:
+        dt = tl.arange(0, D_TAIL)
+        q_tail = tl.load(
+            q_rope_ptr + t * STRIDE_QR_T + h_offs[:, None] * STRIDE_QR_H + dt[None, :],
+            mask=h_mask[:, None],
+            other=0.0,
+        ).to(input_type)
 
     neg_large = -3.4028234663852886e38
     m_i = tl.full((BLOCK_H,), neg_large, dtype=tl.float32)
@@ -858,9 +918,10 @@ def _sparse_mla_fused_kernel(
             kv2 = _load_kv_group(kv_base, valid, 2, D_V, KV_SCALED).to(input_type)
         if NUM_GROUPS >= 4:
             kv3 = _load_kv_group(kv_base, valid, 3, D_V, KV_SCALED).to(input_type)
-        kv_tail = _load_kv_tail(kv_base, valid, D_V, D_TAIL, NUM_GROUPS, KV_SCALED).to(
-            input_type
-        )
+        if D_TAIL > 0:
+            kv_tail = _load_kv_tail(
+                kv_base, valid, D_V, D_TAIL, NUM_GROUPS, KV_SCALED
+            ).to(input_type)
 
         scores = tl.dot(q0, tl.trans(kv0))
         if NUM_GROUPS >= 2:
@@ -869,7 +930,8 @@ def _sparse_mla_fused_kernel(
             scores += tl.dot(q2, tl.trans(kv2))
         if NUM_GROUPS >= 4:
             scores += tl.dot(q3, tl.trans(kv3))
-        scores += tl.dot(q_tail, tl.trans(kv_tail))
+        if D_TAIL > 0:
+            scores += tl.dot(q_tail, tl.trans(kv_tail))
         scores = scores * qk_scale
         scores = tl.where(valid[None, :], scores, neg_large)
 
@@ -1014,7 +1076,6 @@ def _sparse_mla_split_k_kernel(
 
     h_offs = pid_h * BLOCK_H + tl.arange(0, BLOCK_H)
     h_mask = h_offs < H
-    dt = tl.arange(0, D_TAIL)
     GW: tl.constexpr = _G if GROUP_W == 0 else GROUP_W
     g = tl.arange(0, GW)
 
@@ -1044,11 +1105,13 @@ def _sparse_mla_split_k_kernel(
             mask=h_mask[:, None],
             other=0.0,
         ).to(input_type)
-    q_tail = tl.load(
-        q_rope_ptr + t * STRIDE_QR_T + h_offs[:, None] * STRIDE_QR_H + dt[None, :],
-        mask=h_mask[:, None],
-        other=0.0,
-    ).to(input_type)
+    if D_TAIL > 0:
+        dt = tl.arange(0, D_TAIL)
+        q_tail = tl.load(
+            q_rope_ptr + t * STRIDE_QR_T + h_offs[:, None] * STRIDE_QR_H + dt[None, :],
+            mask=h_mask[:, None],
+            other=0.0,
+        ).to(input_type)
 
     if USE_TOPK_LENGTH:
         # The reduce reads all KV_SPLITS partials, so a split left with no tiles
@@ -1129,9 +1192,10 @@ def _sparse_mla_split_k_kernel(
             kv3 = _load_kv_group(
                 kv_base, valid, 3, D_V, KV_SCALED, GW, KV_CACHE_MOD
             ).to(input_type)
-        kv_tail = _load_kv_tail(
-            kv_base, valid, D_V, D_TAIL, NUM_GROUPS, KV_SCALED, KV_CACHE_MOD
-        ).to(input_type)
+        if D_TAIL > 0:
+            kv_tail = _load_kv_tail(
+                kv_base, valid, D_V, D_TAIL, NUM_GROUPS, KV_SCALED, KV_CACHE_MOD
+            ).to(input_type)
 
         scores = tl.dot(q0, tl.trans(kv0))
         if NUM_GROUPS >= 2:
@@ -1140,7 +1204,8 @@ def _sparse_mla_split_k_kernel(
             scores += tl.dot(q2, tl.trans(kv2))
         if NUM_GROUPS >= 4:
             scores += tl.dot(q3, tl.trans(kv3))
-        scores += tl.dot(q_tail, tl.trans(kv_tail))
+        if D_TAIL > 0:
+            scores += tl.dot(q_tail, tl.trans(kv_tail))
         scores = scores * qk_scale
         scores = tl.where(valid[None, :], scores, neg_large)
 
