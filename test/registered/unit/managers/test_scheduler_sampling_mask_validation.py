@@ -78,6 +78,7 @@ def _handle_pd_request(
 
 class TestSchedulerSamplingMaskValidation(CustomTestCase):
     def test_fake_decode_has_no_prefill_distribution_even_with_wire_buffers(self):
+        """Fake decode must reject capture before reading unwritten first-token metadata."""
         for backend, host in (
             (TransferBackend.MOONCAKE, FAKE_BOOTSTRAP_HOST),
             (TransferBackend.FAKE, None),

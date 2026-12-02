@@ -505,6 +505,7 @@ class TestSamplingMask(SamplingMaskTestMixin, CustomTestCase):
         )
 
     def test_zero_output_has_empty_sampling_rows(self):
+        """Zero-token requests must not expose a sampled dummy row."""
         for params in ({"top_k": 2}, {"top_k": -1, "top_p": 0.99}):
             for mode in ("selected", "support"):
                 with self.subTest(params=params, mode=mode):
