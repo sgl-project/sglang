@@ -31,6 +31,12 @@ from sglang.srt.layers.quantization.unquant import (
 )
 from sglang.srt.layers.radix_attention import RadixAttention
 from sglang.srt.layers.utils.common import add_prefix, set_weight_attrs
+from sglang.srt.mem_cache.kv_cache_dtype import mxfp8_kv_via_bf16
+from sglang.srt.model_executor.cuda_graph_config import (
+    Backend,
+    Phase,
+    check_cuda_graph_backend,
+)
 from sglang.srt.model_executor.forward_context import get_attn_backend
 from sglang.srt.model_executor.runner_utils.capture_mode import get_is_capture_mode
 from sglang.srt.models.inkling_common.attn import (
@@ -41,12 +47,16 @@ from sglang.srt.models.inkling_common.attn import (
 from sglang.srt.models.inkling_common.inkling2_sconv import ShortConvolution
 from sglang.srt.models.inkling_common.sconv import SconvType
 from sglang.srt.runtime_context import (
+    get_disagg,
     get_exec,
+    get_flags,
     get_forward,
     get_model,
     get_parallel,
     get_platform,
+    get_spec,
 )
+from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
 from sglang.srt.utils import get_device_core_count
 
 PADDED_DECODE_MIN_TOKENS = 8
@@ -67,6 +77,40 @@ def wave_fill_splits(tiles, sms, max_splits=128, min_fill=0.9):
         if fill > best_fill:
             best, best_fill = splits, fill
     return best
+
+
+def _worker_can_decode():
+    # A PD prefill worker decodes only after a role switch or in a decode graph
+    # capture, and capture_decode_graph skips that capture for a speculative target.
+    disagg = get_disagg()
+    if disagg.disaggregation_mode != "prefill" or disagg.enable_pd_role_switch:
+        return True
+    # A draft model builds inside draft_model_build_scope.
+    speculative_target = (
+        SpeculativeAlgorithm.from_string(
+            get_spec().speculative_algorithm
+        ).is_speculative()
+        and not get_flags().moe.in_speculative_scope
+    )
+    return not (
+        speculative_target or check_cuda_graph_backend(Phase.DECODE, Backend.DISABLED)
+    )
+
+
+def _check_mxfp8_decode_prologue(fused_decode_prologue):
+    # SM90 and SM120 decode an MXFP8 cache only through the relative-bias decode
+    # kernel, which runs on the fused decode prologue.
+    if (
+        not fused_decode_prologue
+        and get_model().kv_cache_dtype == "mxfp8"
+        and mxfp8_kv_via_bf16(platform=get_platform())
+        and _worker_can_decode()
+    ):
+        raise ValueError(
+            f"--kv-cache-dtype mxfp8 on SM{get_platform().device_sm} needs Inkling 2's "
+            "fused decode prologue, which this attention config does not allow "
+            "(for example use_value_norm_no_gamma=false)."
+        )
 
 
 class AttentionSources(NamedTuple):
@@ -98,6 +142,7 @@ class QKL2Clip(nn.Module):
         self.threshold = threshold
         self.eps = eps
         self.tp_rank = tp_rank
+        self.hip = get_platform().is_hip
         if learnable_scale:
             self.scale = nn.Parameter(torch.empty(num_heads, dim), requires_grad=False)
             set_weight_attrs(self.scale, {"weight_loader": self.weight_loader})
@@ -113,6 +158,12 @@ class QKL2Clip(nn.Module):
         param.data.copy_(loaded_weight)
 
     def forward(self, x, *, output_scale=None):
+        if self.hip:
+            from sglang.kernels.ops.layernorm.inkling2_norm_hip import l2_clip
+
+            return l2_clip(
+                x, self.threshold, self.eps, scale=self.scale, output_scale=output_scale
+            ).view(x.shape)
         from sglang.kernels.ops.layernorm.inkling2_qk_l2_clip import (
             qk_l2_clip_fwd_cutedsl,
         )
@@ -145,6 +196,7 @@ class Inkling2Attention(nn.Module):
         self.d_rel = config.d_rel
         self.is_local = is_local
         self.layer_id = layer_id
+        self.hip = get_platform().is_hip
         self.scaling = self.head_dim**-0.5
         self.rel_extent = config.sliding_window_size if is_local else config.rel_extent
         self.log_scaling_n_floor = config.log_scaling_n_floor
@@ -280,7 +332,12 @@ class Inkling2Attention(nn.Module):
             and self.q_l2_clip.eps == self.k_l2_clip.eps == self.rel_l2_clip.eps
             and self.k_sconv.use_residual
             and self.v_sconv.use_residual
+            # ROCm: its decode prologue rounds differently from the prefill route
+            and not (
+                self.hip and get_exec().deterministic.enable_deterministic_inference
+            )
         )
+        _check_mxfp8_decode_prologue(self.fused_decode_prologue)
         self.attn_padded = (
             nn.ModuleList(
                 RadixAttention(
@@ -361,10 +418,12 @@ class Inkling2Attention(nn.Module):
         *,
         verify=False,
         shear=None,
+        kv_pool=None,
     ):
         """_prologue and rel_logits_proj in one kernel; q and the rel bias come out
         padded when padded. With verify (MTP verify tokens), the K/V conv windows
-        are saved instead of updating the conv cache; shear: see attention_prologue."""
+        are saved instead of updating the conv cache; shear: see attention_prologue.
+        kv_pool (k_buffer, v_buffer, loc) also stores K and V into the KV cache."""
         meta = self.k_sconv._conv_state(forward_batch)
         if self.is_local:
             k_weight, v_weight = self.k_sconv._weight_2d(), self.v_sconv._weight_2d()
@@ -375,7 +434,7 @@ class Inkling2Attention(nn.Module):
             k_proj = self.k_sconv.weight_proj.to(k.dtype)
             v_proj = self.v_sconv.weight_proj.to(v.dtype)
             if (
-                uses_k_groups(k_source, k_proj)
+                uses_k_groups(k_source, k_proj, partials=True)
                 and k_source.shape[0] <= PAIRED_PARTIALS_MAX_TOKENS
                 and k_source.stride() == v_source.stride()
                 and k_proj.stride() == v_proj.stride()
@@ -427,6 +486,7 @@ class Inkling2Attention(nn.Module):
                 if verify
                 else None
             ),
+            kv_pool=kv_pool,
         )
 
     def _project_qkvr(self, x):
@@ -520,11 +580,11 @@ class Inkling2Attention(nn.Module):
             )
 
     def _forward(self, hidden_states, positions, forward_batch, *, attn, attn_padded):
-        assert serving_attention_backend(forward_batch) == "fa4", (
-            "Inkling2 requires FA4 attention"
-        )
+        assert serving_attention_backend(forward_batch) == (
+            "triton" if self.hip else "fa4"
+        ), "Inkling2 requires FA4 attention (Triton on ROCm)"
         mxfp8 = get_model().kv_cache_dtype == "mxfp8"
-        fa4_mxfp8 = mxfp8 and not get_platform().is_sm120
+        fa4_mxfp8 = mxfp8 and not mxfp8_kv_via_bf16(platform=get_platform())
         sources = (
             AttentionSources(hidden_states, hidden_states, hidden_states)
             if isinstance(hidden_states, torch.Tensor)
@@ -533,6 +593,12 @@ class Inkling2Attention(nn.Module):
         mode = forward_batch.forward_mode
         q, k, v, r, gate, sinks = self._project_sources(sources, mode)
         tokens = q.shape[0]
+        if self.hip:
+            from sglang.srt.models.inkling_common.inkling2_attn_hip import forward
+
+            return forward(
+                self, attn, q, k, v, r, gate, sinks, sources, positions, forward_batch
+            )
         verify = mode.is_target_verify()
         compact = (
             not fa4_mxfp8
