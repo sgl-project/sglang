@@ -26,7 +26,12 @@ from sglang.srt.layers.dcp import (
     cp_lse_ag_out_rs_mla,
     dcp_a2a_lse_reduce,
 )
-from sglang.srt.layers.dcp.layout import is_mla_dcp_lse_base_on_e
+from sglang.srt.layers.dcp.layout import (
+    dcp_projects_before_merge,
+    dsa_shards_index_k,
+    is_mla_dcp_lse_base_on_e,
+)
+from sglang.srt.layers.dcp.prefill_route import DcpOwnedRoute
 from sglang.srt.layers.layer_boundary import get_attn_tp_context
 from sglang.srt.layers.logits_processor import get_in_autotune_dummy_run
 from sglang.srt.layers.quantization.fp8_utils import (
@@ -35,6 +40,7 @@ from sglang.srt.layers.quantization.fp8_utils import (
     view_aiter_fused_rms_transposed_fp8_scale_tuple,
 )
 from sglang.srt.layers.quantization.unquant import UnquantizedLinearMethod
+from sglang.srt.layers.quantization.unquant_hip import a16w16_linear
 from sglang.srt.layers.rotary_embedding.base import RotaryEmbedding
 from sglang.srt.layers.rotary_embedding.rope_variant import (
     DeepseekScalingRotaryEmbedding,
@@ -79,10 +85,12 @@ from sglang.srt.utils import (
     cdiv,
     get_bool_env_var,
     get_device_core_count,
+    print_warning_once,
 )
 
 logger = logging.getLogger(__name__)
 _SGLANG_EXPERIMENTAL_LORA_OPTI = envs.SGLANG_EXPERIMENTAL_LORA_OPTI.get()
+# One per owned attention kernel (asm or Triton), whose costs differ.
 
 if TYPE_CHECKING:
     from sglang.srt.models.deepseek_v2 import DeepseekV2AttentionMLA
@@ -363,7 +371,17 @@ def rocm_absorb_v_bmm(
                 device=attn_output.device,
                 dtype=torch.bfloat16,
             )
-            if _use_gfx1250_absorb_bmm and _gfx1250_absorb_bmm_ok(
+            from sglang.kernels.ops.attention.dsa import mla_v_absorb as _vab
+
+            if (
+                get_exec().kernel.enable_amd_monokernel
+                and isinstance(attn.w_scale, (int, float))
+                and attn.w_scale == 1.0
+                and _vab.covered(attn_output, attn.w_vc)
+            ):
+                # the monokernel's decode-sized batch: one launch, what the bmm writes
+                _vab.mla_v_absorb(attn_output, attn.w_vc, _bmm_buf)
+            elif _use_gfx1250_absorb_bmm and _gfx1250_absorb_bmm_ok(
                 x=attn_output, w=attn.w_vc, w_scale=attn.w_scale
             ):
                 batched_gemm_bf16(
@@ -496,6 +514,59 @@ def _fused_rope_cat_and_cache(
     )
 
 
+def _dcp_fused_kv_write_matches_pool() -> bool:
+    """Whether the fused kernel's KV write is the pool's own: fp8 DSA rows."""
+    pool = get_token_to_kv_pool()
+    return (
+        pool.use_dsa and pool.supports_external_mla_kv_write and pool.dtype == fp8_dtype
+    )
+
+
+def _dcp_owned_cache_loc(forward_batch: ForwardBatch) -> torch.Tensor:
+    """``out_cache_loc`` as this rank's KV rows, by the pool's own mapping.
+
+    Computed once per batch. A memo from a warmup run is not reused under graph
+    capture, where it would be a constant in the graph.
+    """
+    loc = forward_batch.out_cache_loc
+    capturing = torch.cuda.is_current_stream_capturing()
+    memo = getattr(forward_batch, "_dcp_owned_cache_loc", None)
+    if memo is None or memo[0] is not loc or memo[1] != capturing:
+        memo = (loc, capturing, get_token_to_kv_pool().owned_write_rows(loc))
+        forward_batch._dcp_owned_cache_loc = memo
+    return memo[2]
+
+
+def _dcp_fused_rope_cat_and_cache(
+    attn: DeepseekV2AttentionMLA,
+    q_nope_out: torch.Tensor,
+    q_pe: torch.Tensor,
+    k_nope: torch.Tensor,
+    k_pe: torch.Tensor,
+    positions: torch.Tensor,
+    forward_batch: ForwardBatch,
+) -> torch.Tensor:
+    """RoPE, the fp8 ``[q_nope | q_pe]`` row the asm attention reads, and this
+    rank's share of the KV write, in one AITER kernel."""
+    q8, _, _, _ = fused_qk_rope_cat_and_cache_mla(
+        q_nope_out,
+        q_pe,
+        k_nope,
+        k_pe,
+        get_token_to_kv_pool().get_key_buffer(attn.attn_mqa.layer_id),
+        _dcp_owned_cache_loc(forward_batch),
+        positions,
+        attn.rotary_emb.cos_cache,
+        attn.rotary_emb.sin_cache,
+        attn.attn_mqa.k_scale,
+        attn.rotary_emb.is_neox_style,
+        # set_mla_kv_buffer casts the fp8 DSA rows without a scale.
+        apply_scale=False,
+        q_out_dtype=fp8_dtype,
+    )
+    return q8
+
+
 def _can_fuse_bmm_rope_cat_and_cache(attn: DeepseekV2AttentionMLA) -> bool:
     """Whether one AITER kernel can do the q absorb, the RoPE and the KV write.
 
@@ -574,6 +645,39 @@ class DeepseekMLARocmForwardMixin:
     does dispatch ``run_mla_indexer``.
     """
 
+    def _dcp_asm_mla_eligible(self: DeepseekV2AttentionMLA, q_nope) -> bool:
+        from sglang.kernels.ops.attention.dsa.asm_sparse_mla_dcp import (
+            ASM_KV_LORA_RANK,
+            ASM_MAX_ROWS,
+            ASM_NUM_HEADS,
+            ASM_ROPE_DIM,
+            asm_sparse_mla_dcp_available,
+        )
+
+        if q_nope.shape[0] > ASM_MAX_ROWS:
+            return False
+        eligible = getattr(self, "_dcp_asm_mla_ok", None)
+        if eligible is None:
+            eligible = (
+                _use_aiter_gfx95
+                and self.dcp_size > 1
+                and self.rotary_emb is not None
+                and _dcp_fused_kv_write_matches_pool()
+                and self._dcp_q_gather_dtype() == torch.float8_e4m3fn
+                and self.num_local_heads * self.dcp_size == ASM_NUM_HEADS
+                and self.kv_lora_rank == ASM_KV_LORA_RANK
+                and self.qk_rope_head_dim == ASM_ROPE_DIM
+                and self.w_kc_qrep is not None
+            )
+            if eligible and not asm_sparse_mla_dcp_available():
+                print_warning_once(
+                    "DCP owned sparse MLA: aiter has no non-persistent fp8 qh64 "
+                    "MLA asm kernel, so the owned route runs the Triton kernel."
+                )
+                eligible = False
+            self._dcp_asm_mla_ok = eligible
+        return eligible
+
     def forward_absorb_rocm_prepare(
         self: DeepseekV2AttentionMLA,
         positions: torch.Tensor,
@@ -586,14 +690,31 @@ class DeepseekMLARocmForwardMixin:
         from sglang.srt.model_executor.runner import get_is_capture_mode
 
         q_replicate_active = (
-            self.is_dcp_q_replicate_phase(forward_batch)
-            and not self.use_deep_gemm_bmm
-            and self.w_kc_qrep is not None
-            and self.q_b_proj_qrep_weight is not None
+            self.is_dcp_q_replicate_phase(forward_batch) and self._dcp_q_replicated()
         )
         q_lora = None
         topk_indices = None
-        if self.q_lora_rank is not None:
+        # A monokernel plugin that already ran the projection front (fused_qkv_a,
+        # the q / kv norms, q_b: ``_mono_pre``) hands its outputs in.
+        pre = self.__dict__.get("_mono_pre")
+        if self.q_lora_rank is not None and pre is not None:
+            q = pre["q"].view(-1, self.num_local_heads, self.qk_head_dim)
+            latent_cache = pre["latent"]
+            k_nope = pre["k_nope"].unsqueeze(1)
+            q_lora = pre["q_lora"]
+            if self.should_run_indexer(prev_topk_indices):
+                topk_indices = self.indexer(
+                    x=hidden_states,
+                    q_lora=q_lora,
+                    positions=positions,
+                    forward_batch=forward_batch,
+                    layer_id=self.layer_id,
+                )
+            else:
+                topk_indices = maybe_capture_indexer_topk(
+                    self.layer_id, prev_topk_indices
+                )
+        elif self.q_lora_rank is not None:
             q, latent_cache = (
                 get_attn_tp_context()
                 .fetch_qkv_latent()
@@ -714,7 +835,7 @@ class DeepseekMLARocmForwardMixin:
             else:
                 k_nope = k_nope.unsqueeze(1)
                 if q_replicate_active:
-                    q = torch.nn.functional.linear(q, self.q_b_proj_qrep_weight).view(
+                    q = a16w16_linear(q, self.q_b_proj_qrep_weight).view(
                         -1,
                         self.num_local_heads * self.dcp_size,
                         self.qk_head_dim,
@@ -737,9 +858,7 @@ class DeepseekMLARocmForwardMixin:
                         )
         else:
             if q_replicate_active:
-                q = torch.nn.functional.linear(
-                    hidden_states, self.q_b_proj_qrep_weight
-                ).view(
+                q = a16w16_linear(hidden_states, self.q_b_proj_qrep_weight).view(
                     -1,
                     self.num_local_heads * self.dcp_size,
                     self.qk_head_dim,
@@ -756,13 +875,24 @@ class DeepseekMLARocmForwardMixin:
 
         # The fused kernel wins at decode-sized batches (decode, target verify,
         # draft extend); prefill shapes run faster as the two separate launches.
+        # a monokernel plugin that ran q_nope @ w_kc hands q_nope_out in
+        pre_qn = pre.get("q_nope_out") if pre is not None else None
         fuse_bmm_rope_cache = (
-            not q_replicate_active
+            pre_qn is None
+            and not q_replicate_active
             and not forward_batch.forward_mode.is_extend_or_draft_extend_or_mixed()
             and _can_fuse_bmm_rope_cat_and_cache(self)
         )
 
-        if q_replicate_active and not is_in_tc_piecewise_cuda_graph():
+        pack_q8_for_asm = (
+            q_replicate_active
+            and not is_in_tc_piecewise_cuda_graph()
+            and self._dcp_asm_mla_eligible(q_nope)
+        )
+        if pre_qn is not None:
+            # the plugin's q_nope @ w_kc, already token-major
+            q_nope_out = pre_qn
+        elif q_replicate_active and not is_in_tc_piecewise_cuda_graph():
             # Write token-major directly; a head-major result would need a full
             # [T, H, kv_lora_rank] transpose copy before attention.
             q_nope_out = q_nope.new_empty(
@@ -830,7 +960,16 @@ class DeepseekMLARocmForwardMixin:
                 elif is_kv_b_lora_active(self):
                     q_nope_out = apply_kv_b_lora_q_correction(self, q_nope, q_nope_out)
 
-        if self._applies_rope_in_prepare(forward_batch):
+        if pack_q8_for_asm:
+            # The fp8 asm attention reads one [T, H, kv_lora_rank + rope] row;
+            # the KV write is done here, so core skips it.
+            q8 = _dcp_fused_rope_cat_and_cache(
+                self, q_nope_out, q_pe, k_nope, k_pe, positions, forward_batch
+            )
+            q_nope_out, q_pe = q8.split(
+                [self.kv_lora_rank, self.qk_rope_head_dim], dim=-1
+            )
+        elif self._applies_rope_in_prepare(forward_batch):
             q_pe, k_pe = self.rotary_emb(positions, q_pe, k_pe)
 
         # all_gather q_pe, q_nope_out,take tp8 as an example， q_pe [B, H, ROPE_DIM], q_nope_out [B, H, NOPE_DIM] gathered to [B, H * dcp_world_size, ROPE_DIM] [B, H * dcp_world_size, NOPE_DIM] for decode batch, and all gather k_pe, k_nope for extend batch.
@@ -844,9 +983,12 @@ class DeepseekMLARocmForwardMixin:
                     )
             elif forward_batch.forward_mode.is_extend():
                 # Assemble the full sequence into dcp_kv_buffer, which the
-                # backend attends over instead of the sharded local cache.
+                # backend attends over instead of the sharded local cache
+                # (on gfx950, K3.1's sharded index-K backend gathers its own
+                # cache; a gathered DSA prefill still reads this buffer).
                 if (
-                    forward_batch.attn_dcp_metadata is not None
+                    not (_is_gfx95_supported and dsa_shards_index_k())
+                    and forward_batch.attn_dcp_metadata is not None
                     and forward_batch.attn_dcp_metadata.dcp_kv_buffer is not None
                 ):
                     all_gather_kv_cache_for_mla_extend(
@@ -876,6 +1018,7 @@ class DeepseekMLARocmForwardMixin:
             topk_indices,
             llama_4_scaling,
             q_nope if fuse_bmm_rope_cache else None,
+            pack_q8_for_asm,
         )
 
     def _applies_rope_in_prepare(
@@ -925,6 +1068,7 @@ class DeepseekMLARocmForwardMixin:
         topk_indices,
         llama_4_scaling,
         q_nope_unabsorbed=None,
+        asm_q8: bool = False,
     ):
         save_kv_cache = True
 
@@ -1018,6 +1162,9 @@ class DeepseekMLARocmForwardMixin:
                         forward_batch,
                         q_rope=q_pe,
                         k_rope=k_pe,
+                        # Prepare wrote the KV with the asm query.
+                        save_kv_cache=not asm_q8,
+                        asm_q8=asm_q8,
                         **extra_args,
                         **(
                             dict(topk_indices=topk_indices)
@@ -1119,9 +1266,7 @@ class DeepseekMLARocmForwardMixin:
                 )
             else:
                 dcp_comm_backend = get_parallel().dcp_comm_backend
-                is_lse_base_on_e = is_mla_dcp_lse_base_on_e(
-                    self.current_attention_backend
-                )
+                is_lse_base_on_e = self._dcp_lse_base_on_e(asm_q8)
                 if self._dcp_project_before_merge():
                     # Project-before-merge: the LSE merge is linear in the
                     # partial output, so V-project every group head first and
@@ -1237,12 +1382,32 @@ class DeepseekMLARocmForwardMixin:
         return dtype
 
     def _dcp_project_before_merge(self: DeepseekV2AttentionMLA) -> bool:
+        return dcp_projects_before_merge(
+            w_vc_replicated=self.w_vc_qrep is not None,
+            o_proj_unquantized=isinstance(
+                self.o_proj.quant_method, UnquantizedLinearMethod
+            ),
+            kv_b_lora_active=is_kv_b_lora_active(self)
+            or _SGLANG_EXPERIMENTAL_LORA_OPTI,
+        )
+
+    def dcp_owned_route(self: DeepseekV2AttentionMLA) -> DcpOwnedRoute:
+        """The owned DCP route this layer takes, for the DSA backend to price
+        its gathered prefill against."""
+        return DcpOwnedRoute(
+            v_head_dim=self.v_head_dim,
+            project_before_merge=self._dcp_project_before_merge(),
+            q_all_gather=not self._dcp_q_replicated(),
+            ag_rs_merge=get_parallel().dcp_comm_backend not in ("a2a", "fi_a2a"),
+        )
+
+    def _dcp_q_replicated(self: DeepseekV2AttentionMLA) -> bool:
+        """Whether --dcp-replicate-q-proj built this layer's full-head Q weights,
+        so the owned DCP route builds every head's query without a gather."""
         return (
-            get_parallel().dcp_comm_backend == "a2a"
-            and self.w_vc_qrep is not None
-            and isinstance(self.o_proj.quant_method, UnquantizedLinearMethod)
-            and not is_kv_b_lora_active(self)
-            and not _SGLANG_EXPERIMENTAL_LORA_OPTI
+            not self.use_deep_gemm_bmm
+            and self.w_kc_qrep is not None
+            and self.q_b_proj_qrep_weight is not None
         )
 
     def _dcp_project_partials(
@@ -1255,6 +1420,10 @@ class DeepseekMLARocmForwardMixin:
             attn_output.transpose(0, 1), self.w_vc_qrep, out=projected.transpose(0, 1)
         )
         return projected
+
+    def _dcp_lse_base_on_e(self: DeepseekV2AttentionMLA, asm_q8: bool) -> bool:
+        # The asm owned attention returns a natural-log LSE.
+        return is_mla_dcp_lse_base_on_e(self.current_attention_backend) or asm_q8
 
     def _skip_rope_for_dsa_tilelang_fused(self: DeepseekV2AttentionMLA) -> bool:
         """
