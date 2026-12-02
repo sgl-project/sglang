@@ -165,7 +165,9 @@ class TestGraphRoutingContext(CustomTestCase):
         runner.capture_tail_hooks = []
         runner.capture_head_hooks = []
         runner.canary_manager = None
+        runner.expert_location_updater = None
         runner.model = model
+        runner.init_nvtx_profiler()
         return runner
 
     def _debug_runner(self):
@@ -189,7 +191,9 @@ class TestGraphRoutingContext(CustomTestCase):
         runner.tbo_plugin = SimpleNamespace(
             capture_one_batch_size=lambda *args, **kw: None
         )
-        runner.deepep_adapter = SimpleNamespace(capture=lambda **kwargs: None)
+        runner.deepep_adapter = SimpleNamespace(
+            capture=lambda **kwargs: None, capture_complete=lambda: None
+        )
         stream = _CpuStream()
         runner.device_module = SimpleNamespace(
             Stream=_CpuStream,

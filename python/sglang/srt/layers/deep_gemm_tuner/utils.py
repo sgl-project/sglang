@@ -7,7 +7,7 @@ import threading
 
 from deep_gemm.deep_gemm_tuner import get_deep_gemm_luts
 
-from sglang.srt.distributed.parallel_state import get_moe_ep_group, get_tp_group
+from sglang.srt.runtime_context import get_parallel
 
 logger = logging.getLogger(__name__)
 
@@ -47,12 +47,14 @@ def handle_deepgemm_signal(signum, frame):
     rank = -1
     world_size = 1
     try:
-        rank = get_moe_ep_group().rank
-        world_size = get_moe_ep_group().world_size
+        ep_group = get_parallel().moe_ep_group
+        rank = ep_group.rank
+        world_size = ep_group.world_size
     except:
         try:
-            rank = get_tp_group().rank
-            world_size = get_tp_group().world_size
+            tp_group = get_parallel().tp_group
+            rank = tp_group.rank
+            world_size = tp_group.world_size
         except:
             pass
     if rank == 0:

@@ -83,7 +83,7 @@ class _FakeMoELayer(torch.nn.Module):
         self.num_local_experts = NUM_EXPERTS
         self.hidden_size = HIDDEN_SIZE
         self.intermediate_size_per_partition = INTERMEDIATE_SIZE
-        self.moe_runner_config = SimpleNamespace(is_gated=True)
+        self.moe_runner_config = SimpleNamespace(is_gated=True, silu_clamp_mode=None)
         generator = torch.Generator().manual_seed(seed)
         self.w13_weight = torch.nn.Parameter(
             torch.randn(
