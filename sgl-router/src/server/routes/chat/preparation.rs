@@ -24,7 +24,6 @@ use sglang_processor::openai::{
     lower_chat, lower_completion, GenerateRequest, OpenAiHeaders, OpenAiSettings, Responder,
     ROUTING_KEY_HEADER,
 };
-use std::collections::HashMap;
 use std::sync::Arc;
 
 /// Startup-owned rendering and tokenization resources. Engine settings and routing
@@ -57,24 +56,55 @@ impl Preprocessor {
         &self.tokenizers
     }
 
-    fn forwarding_scope(&self, model: &ModelId) -> ForwardingScope {
-        if self.disable_input_ids_forwarding {
-            return ForwardingScope::Never;
+    fn forwarding_scope(
+        &self,
+        model: &ModelId,
+        settings: Result<Option<&OpenAiSettings>, ()>,
+    ) -> Result<ForwardingScope, &'static str> {
+        let settings = settings
+            .map_err(|_| "engine_settings_differ")?
+            .ok_or("engine_settings_unknown")?;
+        if !self.tokenizers.has_chat_formatter(&model.0) {
+            return Ok(ForwardingScope::Never);
         }
-        self.tokenizers.forwarding_scope(&model.0)
+        if !self.tokenizers.compatible(&model.0, settings) {
+            return Err("worker_chat_encoder_differs");
+        }
+        if settings.chat_template.is_some() || settings.hf_chat_template_name.is_some() {
+            return Err("worker_chat_template_override");
+        }
+        let defaults_match = match &settings.default_chat_template_kwargs {
+            None => self.default_chat_template_kwargs.is_empty(),
+            Some(kwargs) => {
+                kwargs.len() == self.default_chat_template_kwargs.len()
+                    && kwargs
+                        .iter()
+                        .all(|(key, val)| self.default_chat_template_kwargs.get(key) == Some(val))
+            }
+        };
+        if !defaults_match {
+            return Err("default_chat_template_kwargs_differ");
+        }
+        if self.disable_input_ids_forwarding {
+            return Ok(ForwardingScope::Never);
+        }
+        Ok(self.tokenizers.forwarding_scope(&model.0))
     }
 
     /// The `/generate` body and response builder SGLang's OpenAI layer would use,
     /// or why the request goes to the engine's own route.
     fn lower_openai(
         &self,
-        settings: Option<&OpenAiSettings>,
+        settings: Result<Option<&OpenAiSettings>, ()>,
+        scope: Result<ForwardingScope, &'static str>,
         path: &str,
-        model: &ModelId,
+        render: impl FnOnce(&Value) -> Option<Vec<u32>>,
         headers: &HeaderMap,
         body: &[u8],
     ) -> Result<(GenerateRequest, Responder), &'static str> {
-        let settings = settings.ok_or("engine_settings_unknown")?;
+        let settings = settings
+            .map_err(|_| "engine_settings_differ")?
+            .ok_or("engine_settings_unknown")?;
         let headers = OpenAiHeaders {
             // The router owns DP ranks; a client's header is never forwarded.
             routing_key: header_str(headers, ROUTING_KEY_HEADER),
@@ -93,18 +123,9 @@ impl Preprocessor {
                 .map_err(|unsupported| unsupported.0);
         }
         // Only renderers verified against SGLang render every chat.
-        if self.forwarding_scope(model) != ForwardingScope::AllText {
+        if scope? != ForwardingScope::AllText {
             return Err("chat_rendering_unverified");
         }
-        let engine_kwargs = settings
-            .default_chat_template_kwargs
-            .clone()
-            .unwrap_or_default();
-        if engine_kwargs.into_iter().collect::<HashMap<_, _>>() != self.default_chat_template_kwargs
-        {
-            return Err("default_chat_template_kwargs_differ");
-        }
-        let render = |request: &Value| self.tokenizers.encode_chat(&model.0, request);
         let chat_model = self.tokenizers.chat_model();
         lower_chat(body, &headers, settings, chat_model, render, tokenizer)
             .map(|(body, responder)| (body, Responder::Chat(Box::new(responder))))
@@ -295,7 +316,7 @@ impl Preprocessor {
     #[allow(clippy::too_many_arguments)]
     pub(super) fn openai(
         &self,
-        openai_settings: Option<&OpenAiSettings>,
+        openai_settings: Result<Option<&OpenAiSettings>, ()>,
         path: &'static str,
         model: ModelId,
         fields: RoutingFields,
@@ -320,8 +341,17 @@ impl Preprocessor {
             .map(|(field, value)| (field.wire_name(), value.to_string()))
             .collect();
         let with_defaults = append_fields(&body, &defaults).unwrap_or_else(|| body.clone());
+        let scope = self.forwarding_scope(&model, openai_settings);
+        let render = |request: &Value| self.tokenizers.encode_chat(&model.0, request);
         let lowered = self
-            .lower_openai(openai_settings, path, &model, headers, &with_defaults)
+            .lower_openai(
+                openai_settings,
+                scope,
+                path,
+                render,
+                headers,
+                &with_defaults,
+            )
             .and_then(|(generate, responder)| {
                 let generate =
                     serde_json::to_value(generate).map_err(|_| "generate_serialization")?;
@@ -329,6 +359,7 @@ impl Preprocessor {
             });
         self.metrics
             .record_openai_route(&model.0, lowered.as_ref().err().copied());
+        let render_declined = path == CHAT_PATH && matches!(lowered, Err("render"));
         if let Ok((mut generate, responder)) = lowered {
             // Null fields are `GenerateReqInput`'s defaults; dropping them keeps the
             // router's own `routed_dp_rank` and bootstrap fields from duplicating keys.
@@ -345,8 +376,13 @@ impl Preprocessor {
                 ..self.generate_value(model, generate, None)?
             });
         }
-        // Router-rendered `input_ids` go only into chat; completions are forwarded as sent.
-        let forwarding_scope = (path == CHAT_PATH).then(|| self.forwarding_scope(&model));
+        // Router-rendered `input_ids` and local cache-aware routing tokens both
+        // require compatible worker settings: when settings are unknown,
+        // conflicting, or incompatible, keep caller-supplied `input_ids` only.
+        // `--disable-input-ids-forwarding` returns `Ok(ForwardingScope::Never)`,
+        // so cache-aware routing still scores locally while forwarding is off.
+        let forwarding_scope =
+            (path == CHAT_PATH).then_some(scope.unwrap_or(ForwardingScope::Never));
         let can_forward_input_ids =
             forwarding_scope.is_some_and(|scope| scope != ForwardingScope::Never);
         let needs_tokens = should_tokenize_request(can_forward_input_ids, needs_request_tokens);
@@ -355,10 +391,16 @@ impl Preprocessor {
             .then(|| serde_json::from_slice(&body))
             .transpose()
             .map_err(|_| invalid_request())?;
-        let tokens = parsed_body
-            .as_ref()
-            .and_then(|parsed_body| request_tokens_for(&self.tokenizers, &model, parsed_body));
-        // Routing tokens can replace engine tokenization only for supported chat templates.
+        let tokens = parsed_body.as_ref().and_then(|body| {
+            if path == CHAT_PATH
+                && (render_declined || scope.is_err())
+                && !has_caller_input_ids(body)
+            {
+                None
+            } else {
+                request_tokens_for(&self.tokenizers, &model, body)
+            }
+        });
         let forwarding = forwarding_scope
             .map(|scope| input_ids_forwarding(scope, parsed_body.as_ref(), tokens.as_ref()));
         let input_tokens = input_token_count(tokens.as_ref(), &body);
@@ -1406,27 +1448,11 @@ fn request_has_non_text_content(value: &Value) -> bool {
         })
 }
 
-/// Image, video, and audio content parts need the engine's multimodal
+/// Image, video, audio, and file content parts need the engine's multimodal
 /// processor, so such chats can never carry `input_ids`. Other non-string
 /// parts (`refusal`, `thinking`, untyped) are ordinary guard exclusions.
 fn request_has_multimodal_content(value: &Value) -> bool {
-    value
-        .get("messages")
-        .and_then(|m| m.as_array())
-        .is_some_and(|msgs| {
-            msgs.iter().any(|m| {
-                m.get("content")
-                    .and_then(|c| c.as_array())
-                    .is_some_and(|parts| {
-                        parts.iter().any(|p| {
-                            matches!(
-                                p.get("type").and_then(|t| t.as_str()),
-                                Some("image_url" | "video_url" | "audio_url" | "input_audio")
-                            )
-                        })
-                    })
-            })
-        })
+    sglang_processor::has_media_parts(&value["messages"])
 }
 
 /// Media items of `/generate`'s `image_data`, `video_data` and `audio_data`:

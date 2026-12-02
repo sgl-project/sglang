@@ -25,7 +25,7 @@ pub use self::loader::load_chat_formatter;
 pub use self::media::{extract_images, extract_videos, has_image_parts};
 pub(crate) use self::models::deepseek_v4_thinking;
 #[cfg(feature = "tokenizer")]
-pub(crate) use self::models::kimi_k3_chunks;
+pub use self::models::kimi_k3_chunks;
 pub use self::models::{DeepSeekTokenizer, continues_final_message};
 use self::models::{
     ModelReasoningHooks, QWEN38_DEVELOPER_ERROR, deep_sort, encode_tools_to_typescript, is_glm53,
@@ -57,6 +57,17 @@ pub struct EncodedPrompt {
 pub enum OneOrMany<T> {
     One(T),
     Many(Vec<T>),
+}
+
+/// Forwarding eligibility scope for a loaded [`ChatFormatter`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ChatForwardingScope {
+    /// Never forward router-rendered `input_ids`.
+    Never,
+    /// Forward only ordinary text chats admitted by the guarded Jinja checks.
+    Guarded,
+    /// Verified model renderer: forward every text chat the shared preparation accepts.
+    AllText,
 }
 
 /// Options controlling shared chat request preparation and validation.
@@ -114,6 +125,8 @@ pub enum ChatFormatter {
     /// MiniMax-M3's and M3.1's Jinja template, which `render_request` renders as SGLang does.
     MiniMaxM3 {
         formatter: PromptFormatter,
+        /// MiniMax-M3.1 (template has no `thinking_mode` switch).
+        minimax_m31: bool,
         /// Python's content format; unknown formats decline parts-list requests.
         content_parts: Option<bool>,
         /// Private context key, chosen not to collide with template variables.
@@ -731,6 +744,92 @@ impl ChatFormatter {
         self.stop_strs().is_none()
     }
 
+    /// Whether this formatter is a native-only Dynamo fallback without a verified
+    /// SGLang raw-request renderer (e.g. DeepSeek-V3.2 / Inkling / Kimi-K2.5).
+    pub fn is_unverified_native(&self) -> bool {
+        matches!(
+            self,
+            Self::HuggingFace { jinja: None, .. } | Self::KimiK25 { .. }
+        )
+    }
+
+    /// Whether this formatter owns and invokes its own checkpoint tokenizer.
+    pub fn owns_tokenizer(&self) -> bool {
+        matches!(self, Self::DeepSeekV4(Some(_)) | Self::DeepSeekV41(Some(_)))
+    }
+
+    /// Whether this formatter is Kimi-K3 or Kimi-K3.1.
+    pub fn is_kimi_k3(&self) -> bool {
+        matches!(self, Self::KimiK3 | Self::KimiK31)
+    }
+
+    /// Whether this formatter is MiniMax-M3.1 (always-adaptive thinking, no
+    /// `thinking_mode` switch in the selected template).
+    pub fn is_minimax_m31(&self) -> bool {
+        matches!(
+            self,
+            Self::MiniMaxM3 {
+                minimax_m31: true,
+                ..
+            }
+        )
+    }
+
+    /// Forwarding eligibility scope for router-rendered `input_ids`.
+    /// Exhaustively matches every variant so new formatters must opt in.
+    pub fn forwarding_scope(&self) -> ChatForwardingScope {
+        match self {
+            Self::HuggingFace { jinja: None, .. }
+            | Self::KimiK25 { .. }
+            | Self::Legacy(_)
+            | Self::DeepSeekV4(None)
+            | Self::DeepSeekV41(None) => ChatForwardingScope::Never,
+            Self::HuggingFace { jinja: Some(_), .. } => ChatForwardingScope::Guarded,
+            Self::DeepSeekV4(Some(_))
+            | Self::DeepSeekV41(Some(_))
+            | Self::Glm53(..)
+            | Self::KimiK3
+            | Self::KimiK31
+            | Self::MiniMaxM3 { .. }
+            | Self::Qwen38 { .. }
+            | Self::Step3p5 { .. } => ChatForwardingScope::AllText,
+        }
+    }
+
+    /// Whether this formatter's prompt encoding is compatible with a worker's
+    /// configured reasoning and tool-call parsers.
+    pub fn compatible_with_parsers(
+        &self,
+        reasoning_parser: Option<&str>,
+        tool_call_parser: Option<&str>,
+        has_prompt_affixes: bool,
+    ) -> bool {
+        if matches!(self, Self::DeepSeekV4(None) | Self::DeepSeekV41(None)) {
+            return false;
+        }
+        if !has_prompt_affixes && !self.owns_tokenizer() {
+            return false;
+        }
+        let reasoning = reasoning_parser.map(str::to_ascii_lowercase);
+        if matches!(self, Self::Legacy(_)) && reasoning.is_some() {
+            return false;
+        }
+        if matches!(
+            reasoning.as_deref(),
+            Some("hunyuan" | "beam" | "response_template")
+        ) {
+            return false;
+        }
+        let tool_parser = tool_call_parser.map(str::to_ascii_lowercase);
+        match tool_parser.as_deref() {
+            Some("deepseekv4") => matches!(self, Self::DeepSeekV4(Some(_))),
+            Some("deepseekv41") => matches!(self, Self::DeepSeekV41(Some(_))),
+            Some("kimi_k3") => self.is_kimi_k3(),
+            Some("deepseekv32") => false,
+            _ => true,
+        }
+    }
+
     fn has_response_template_parser(&self) -> bool {
         match self {
             Self::HuggingFace {
@@ -1151,4 +1250,19 @@ pub enum TemplateError {
 
     #[error("unsupported message role `{role}` in legacy chat template")]
     UnsupportedRole { role: &'static str },
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{ChatFormatter, ChatForwardingScope};
+
+    #[test]
+    fn deepseek_without_checkpoint_tokenizer_never_forwards_or_matches_parsers() {
+        for (v41, parser) in [(false, "deepseekv4"), (true, "deepseekv41")] {
+            let fmt = ChatFormatter::deepseek_v4(v41, None).unwrap();
+            assert_eq!(fmt.forwarding_scope(), ChatForwardingScope::Never);
+            assert!(!fmt.compatible_with_parsers(None, Some(parser), true));
+            assert!(!fmt.compatible_with_parsers(None, None, true));
+        }
+    }
 }

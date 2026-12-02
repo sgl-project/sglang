@@ -9,7 +9,21 @@ use sgl_router::tokenizer::chat_formatter::ChatFormatter;
 /// The router renders text only; chats with media go to the worker.
 #[test]
 fn v41_leaves_media_to_the_worker() {
-    let formatter = ChatFormatter::deepseek_native(Some("deepseek_v41"), "alias").unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        dir.path().join("config.json"),
+        r#"{"model_type":"deepseek_v41"}"#,
+    )
+    .unwrap();
+    let file = dir.path().join("tokenizer.json");
+    std::fs::copy("tests/fixtures/tiny_tokenizer.json", &file).unwrap();
+    let formatter = ChatFormatter::load("alias", file.to_str().unwrap())
+        .unwrap()
+        .unwrap();
+    assert!(matches!(
+        formatter.processor(),
+        sglang_processor::ChatFormatter::DeepSeekV41(_)
+    ));
     let request = json!({"messages":[{"role":"user","content":[{"type":"image_url","image_url":{"url":"https://example.com/a.png"}}]}]});
     assert!(formatter.render(&request).is_err());
 }
@@ -287,4 +301,60 @@ fn assert_router_ids_match_processor(dir: &str) {
 #[test]
 fn v41_router_tokenizer_matches_processor_on_agentic_chats() {
     assert_router_ids_match_processor(MINI_V41);
+}
+
+/// The L1-cached / fast router-tokenizer path must run the exact same
+/// `validate_chat_input` checks as the uncached processor path.
+#[test]
+fn v41_router_tokenizer_validates_chat_input() {
+    for backend in [TokenizerBackend::Hf, TokenizerBackend::Fast] {
+        let (tok, _) = tokenizer_with_l1(&format!("{MINI_V41}/tokenizer.json"), backend, 16);
+        let processor = formatter(MINI_V41);
+        let routed = formatter(MINI_V41).with_router_tokenizer(&tok);
+        assert!(routed.encodes_with_router_tokenizer(), "{backend:?}");
+
+        for (label, request) in [
+            (
+                "tool_choice_required_without_tools",
+                json!({
+                    "messages": [{"role": "user", "content": "hi"}],
+                    "tool_choice": "required"
+                }),
+            ),
+            (
+                "non_portable_schema_regex",
+                json!({
+                    "messages": [{"role": "user", "content": "hi"}],
+                    "tools": [{
+                        "type": "function",
+                        "function": {
+                            "name": "f",
+                            "parameters": {
+                                "type": "object",
+                                "properties": {
+                                    "x": {"type": "string", "pattern": "(?<=a)b"}
+                                }
+                            }
+                        }
+                    }]
+                }),
+            ),
+            (
+                "chat_template_override_in_kwargs",
+                json!({
+                    "messages": [{"role": "user", "content": "hi"}],
+                    "chat_template_kwargs": {"chat_template": "{{ messages }}"}
+                }),
+            ),
+        ] {
+            assert!(
+                processor.encode(&tok, &request).is_err(),
+                "{backend:?} {label}: processor must reject/decline"
+            );
+            assert!(
+                routed.encode(&tok, &request).is_err(),
+                "{backend:?} {label}: routed L1/fast path must reject/decline"
+            );
+        }
+    }
 }

@@ -114,7 +114,7 @@ fn registry_of(
 /// A cache-aware router over `workers` whose KV prefixes come from the local `tree`.
 #[allow(dead_code)] // Only some test files route by a local radix tree.
 pub fn radix_router(workers: &[(&MockWorker, WorkerMode)], tree: HashTree) -> axum::Router {
-    radix_router_with(workers, tree, None)
+    radix_router_with(workers, tree, super::chat_worker_profile().openai)
 }
 
 /// [`radix_router`] whose workers reported default OpenAI settings, so
@@ -124,7 +124,7 @@ pub fn openai_router(workers: &[(&MockWorker, WorkerMode)]) -> axum::Router {
     radix_router_with(workers, HashTree::new(), Some(Arc::default()))
 }
 
-fn radix_router_with(
+pub fn radix_router_with(
     workers: &[(&MockWorker, WorkerMode)],
     tree: HashTree,
     openai: Option<Arc<OpenAiSettings>>,
@@ -159,7 +159,7 @@ pub fn reorg_radix_router(
         cfg.clone(),
         Arc::new(TokenizerRegistry::load_from_config(&cfg).unwrap()),
         Arc::new(Proxy::new(Duration::from_secs(5)).unwrap()),
-        Arc::new(registry_of(workers, None)),
+        Arc::new(registry_of(workers, super::chat_worker_profile().openai)),
         Arc::new(PolicyRegistry::default()),
     );
     ctx.chat_routing = ChatRouting::Reorg([(ModelId(MODEL.into()), resolver)].into());

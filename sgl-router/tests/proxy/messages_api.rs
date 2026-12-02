@@ -389,7 +389,10 @@ async fn minimax_m31_count_tokens_matches_generation_effort() {
     let mut cfg = config();
     cfg.model.tokenizer_path = Some(tokenizer.to_str().unwrap().into());
     cfg.model.aliases = vec!["s3://bucket/minimax".into()];
-    let ctx = build_ctx_with(mock.url.clone(), cfg);
+    let ctx = build_ctx_with_workers(
+        cfg,
+        [(mock.url.clone(), crate::common::chat_worker_profile())],
+    );
     for model in [MODEL, "s3://bucket/minimax"] {
         let mut counts = Vec::new();
         for effort in ["low", "minimal"] {

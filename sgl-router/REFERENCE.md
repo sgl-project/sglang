@@ -437,55 +437,53 @@ across engines whose own flags the router operator may not control.
 
 ## Chat rendering
 
-The router renders chat requests with dynamo-render (`dynamo-renderer`): the model's
-HF Jinja template from `tokenizer_config.json` or a sibling
-`chat_template.jinja`, or dynamo-render's built-in DeepSeek encoder (V4 family, V3.2)
-for template-less models. Cache-aware routing hashes the rendered tokens so its
-prefix queries match the blocks the engine caches. Models the engine encodes in
-code but dynamo-render cannot tokenize here (Inkling) route via raw prompt
-text, as does any model whose template fails to load or render.
+The router renders chat requests through `sglang-processor` (wrapping
+`dynamo-renderer`): the model's HF Jinja template from `tokenizer_config.json`
+or a sibling `chat_template.jinja`, or `sglang-processor`'s built-in DeepSeek
+(V4 family) and Kimi-K3 encoders for template-less models. Cache-aware routing
+hashes the rendered tokens so its prefix queries match the blocks the engine
+caches. Models whose template fails to load or whose request triggers a
+rendering fallback omit generated routing tokens (while still honoring caller
+`input_ids` when supplied).
 
 Some chats additionally forward the rendered tokens to the engine as
 `input_ids`, retaining the original messages, so the engine skips
-re-tokenizing. How many depends on the model's renderer. DeepSeek-V4's, V4.1's
-and Kimi-K3's native encoders and GLM-5.3's, MiniMax-M3's, Qwen3.8's and StepFun's
-templates are fixture-verified against SGLang's request normalization, so they forward every
-chat except multimodal ones and those with caller-provided `input_ids`. Renderers
-without that verification (HF Jinja templates)
-forward only plain text chat requests (string `content`, no tools, no template
-kwargs or reasoning controls or historical `reasoning_content`, no assistant
-continuation, no consecutive users or non-leading system turns) and warn
-`UNVERIFIED` at startup; every other request shape is rendered for routing
-only. A `continue_final_message` prefix is tokenized on its own with the special
-tokens the tokenizer adds around a text, less one leading BOS, as SGLang's
-`_append_assistant_prefix_to_prompt_ids` does.
+re-tokenizing. How many depends on the model's renderer and worker settings.
+DeepSeek-V4's, V4.1's and Kimi-K3's native encoders and GLM-5.3's, MiniMax-M3's,
+Qwen3.8's and StepFun's templates are fixture-verified against SGLang's request
+normalization, so they forward every chat except multimodal ones and those with
+caller-provided `input_ids`. Generic HF Jinja templates forward only guarded
+plain-text chat shapes (string `content`, no tools, no template kwargs or
+reasoning controls or historical `reasoning_content`, no assistant continuation,
+no consecutive users or non-leading system turns) and check template content
+format and container printing before accepting a request, declining to the
+engine with `NeedsRenderFallback` when MiniJinja semantics could differ from
+Python Jinja2. A `continue_final_message` prefix is tokenized on its own with
+the special tokens the tokenizer adds around a text, less one leading BOS, as
+SGLang's `_append_assistant_prefix_to_prompt_ids` does.
 
-Use matching model files on the router and workers, and set
-the same `--default-chat-template-kwargs`, `SGLANG_DEFAULT_THINKING`,
-`SGLANG_DSV4_REASONING_EFFORT`, and `SGLANG_DSV41_REASONING_EFFORT` on both.
-The router reads these render defaults from its own configuration and environment;
-it does not discover the workers' settings. Point `--tokenizer-path` at the workers'
-model snapshot so the V4 effort profile is read from the same
-`encoding/encoding_dsv4.py`.
+The router discovers each worker's OpenAI rendering settings from `/server_info`
+and enables `input_ids` forwarding only when all workers for the model report
+matching settings (including `frontend`), use compatible reasoning/tool parsers
+and tokenizer affixes, do not override `--chat-template` or
+`--hf-chat-template-name`, and match the router's
+`--default-chat-template-kwargs`. When worker settings are unknown,
+conflicting, or incompatible, both `input_ids` forwarding and router-generated
+cache-aware routing tokens are omitted so the policy never scores against
+mismatched IDs (original messages reach the workers, and caller-supplied
+`input_ids` are still honored). Use matching model files on the router and
+workers, and set the same `--default-chat-template-kwargs`,
+`SGLANG_DEFAULT_THINKING`, `SGLANG_DSV4_REASONING_EFFORT`, and
+`SGLANG_DSV41_REASONING_EFFORT` on both. Point `--tokenizer-path` at the
+workers' model snapshot so `sglang-processor` resolves the same checkpoint
+configuration, tokenizer, and DeepSeek recipe settings.
 
-Set `--disable-input-ids-forwarding` for this router's model when worker-side
-rendering has not been verified to match. This disables router-generated IDs
-for every routing policy; cache-aware routing still renders and tokenizes
-locally, and the original messages reach the workers for engine processing.
-Caller-supplied `input_ids` remain caller-owned and pass through unchanged.
-
-Forwarding logs its assumptions at startup. In particular, disable it when the
-router's render defaults differ from the workers', for worker template overrides
-not reflected in the router's model files, for worker parser overrides such as
-`--tool-call-parser deepseekv32` that select a native encoder over a shipped
-template, or conversation templates with stop strings (the engine's `input_ids`
-path skips those template stops). Disabling forwarding preserves engine behavior
-but does not establish parity for local routing hashes.
-
-Also set `--disable-input-ids-forwarding` for array-only templates: Dynamo may wrap
-string content into arrays differently from the worker. The pinned Dynamo renderer does not expose
-its conversion flag, so the router cannot automatically block these templates.
-Detailed content-format parity coverage follows in #39133.
+Set `--disable-input-ids-forwarding` for this router's model to disable
+router-generated `input_ids` unconditionally for every routing policy; when
+worker settings match and are compatible, cache-aware routing still renders and
+tokenizes locally while the original messages reach the workers for engine
+processing. Caller-supplied `input_ids` remain caller-owned and pass through
+unchanged.
 
 The Dynamo crates are pinned exactly and `Cargo.lock` is committed; CI builds
 with `--locked`, so rendered bytes cannot change without a reviewed diff.

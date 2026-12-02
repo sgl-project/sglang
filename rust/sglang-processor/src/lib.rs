@@ -56,13 +56,15 @@ pub use parser::{
     ReasoningStreamSplitter, ToolConstraint, chat_tool_definitions, dynamo_tool_choice,
     dynamo_tool_parser_name, parse_tool_calls, split_reasoning, tool_call_stream, tool_constraint,
 };
+#[cfg(all(feature = "render", feature = "tokenizer"))]
+pub use render::kimi_k3_chunks;
 #[cfg(feature = "render")]
 pub use render::{
-    ChatFormatter, ChatFormatterOptions, ChatPrepareOptions, DeepSeekTokenizer, EncodedPrompt,
-    OneOrMany, PreparedChat, TemplateArgs, TemplateError, ThinkingTemplates, ValidatedChat,
-    ValidatedTokenizeChat, continues_final_message, extract_images, extract_videos,
-    has_image_parts, load_chat_formatter, requested_effort, requested_thinking,
-    select_chat_formatter,
+    ChatFormatter, ChatFormatterOptions, ChatForwardingScope, ChatPrepareOptions,
+    DeepSeekTokenizer, EncodedPrompt, OneOrMany, PreparedChat, TemplateArgs, TemplateError,
+    ThinkingTemplates, ValidatedChat, ValidatedTokenizeChat, continues_final_message,
+    extract_images, extract_videos, has_image_parts, load_chat_formatter, requested_effort,
+    requested_thinking, select_chat_formatter,
 };
 #[cfg(any(feature = "parser", feature = "openai"))]
 pub use think::{ReasoningOptions, prompt_starts_in_reasoning};

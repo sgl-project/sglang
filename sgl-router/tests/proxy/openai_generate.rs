@@ -13,7 +13,7 @@ use sgl_router::state::kv_events::HashTree;
 use std::time::Duration;
 use tower::ServiceExt;
 
-use crate::common::cache_aware_fixture::{openai_router, radix_router, MODEL};
+use crate::common::cache_aware_fixture::{openai_router, MODEL};
 use crate::common::mock_worker::MockWorker;
 use crate::common::streaming::{collect_body, parse_sse_data};
 
@@ -123,7 +123,11 @@ async fn a_finished_stream_sends_no_abort() {
 async fn completions_go_to_the_engine_route_when_unsupported() {
     let engine = MockWorker::start(vec![]).await;
     // Without OpenAI settings from `/server_info`, the router cannot match SGLang.
-    let app = radix_router(&[(&engine, WorkerMode::Plain)], HashTree::new());
+    let app = crate::common::cache_aware_fixture::radix_router_with(
+        &[(&engine, WorkerMode::Plain)],
+        HashTree::new(),
+        None,
+    );
     let request = json!({"model": MODEL, "prompt": "hi"});
     assert_eq!(complete(&app, request.clone()).await.0, StatusCode::OK);
     let mut sent = engine.captured_json().await;

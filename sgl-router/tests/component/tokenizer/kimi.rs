@@ -123,7 +123,10 @@ fn kimi_tokens_match_sglang_on(backend: TokenizerBackend) {
     // SGLang's `_validate_request` rejects a required tool_choice without tools.
     let request = json!({"messages":[{"role":"user","content":"hi"}], "tool_choice":"required"});
     let err = formatter.encode(&tokenizer, &request).unwrap_err();
-    assert!(format!("{err:#}").contains("tool_choice"), "{err:#}");
+    assert!(
+        format!("{err:#}").contains("Tools cannot be empty if tool choice is set to required."),
+        "{err:#}"
+    );
     // Media renders on the engine; the router never forwards ids for it.
     let image = json!({"type":"image_url","image_url":{"url":"https://example.com/a.png"}});
     let request = json!({"messages":[{"role":"user","content":[image]}]});

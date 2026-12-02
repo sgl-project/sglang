@@ -171,9 +171,9 @@ pub(crate) fn render(
 }
 
 /// `tokenization_kimi.py` splits long text into 400k-char windows at 25k-char
-/// runs. Only used internally by `crate::tokenizer`.
+/// runs so BPE stays aligned with Kimi-K3's Python tokenizer.
 #[cfg(feature = "tokenizer")]
-pub(crate) fn kimi_k3_chunks<'a>(
+pub fn kimi_k3_chunks<'a>(
     segments: &[dynamo_tokenizers::EncodeSegment<'a>],
 ) -> Vec<dynamo_tokenizers::EncodeSegment<'a>> {
     use dynamo_tokenizers::EncodeSegment;

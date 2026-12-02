@@ -38,16 +38,18 @@ pub fn request_tokens_for(
             rendered_from_chat: false,
         });
     }
-    if tokenizers.has_chat_formatter(&model_id.0)
-        && value.get("messages").is_some_and(|m| m.is_array())
-    {
-        if let Some(ids) = tokenizers.encode_chat_for_routing(&model_id.0, value) {
-            return Some(RequestTokens {
-                ids,
-                rendered_from_chat: true,
-            });
-        }
+    if value["messages"].is_array() {
+        return tokenizers.chat_tokens(&model_id.0, value, true);
     }
+    routing_text_tokens(tokenizers, model_id, value)
+}
+
+/// Tokenize a non-chat prompt for routing.
+pub(crate) fn routing_text_tokens(
+    tokenizers: &TokenizerRegistry,
+    model_id: &ModelId,
+    value: &serde_json::Value,
+) -> Option<RequestTokens> {
     let text = extract_prompt_text_from_value(value)?;
     let ids = tokenize_text(tokenizers, model_id, &text)?;
     Some(RequestTokens {
@@ -77,18 +79,13 @@ fn tokenize_text(
     }
 }
 
-/// Extracts raw prompt text from a parsed request body.
+/// Extracts raw prompt text from a parsed non-chat request body.
 ///
 /// Supported shapes (in priority order):
 ///   1. `"prompt": "..."` — `/v1/completions`-style.
 ///   2. `"prompt": ["...", "..."]` — `/v1/completions` array form;
 ///      concatenated with `"\n"`.
-///   3. `"messages": [{"content": "..."}]` — `/v1/chat/completions`
-///      with string content; concatenated with `"\n"`.
-///   4. `"messages": [{"content": [{"text": "..."}]}]` — chat with
-///      multimodal content blocks; text-only blocks concatenated.
-///   5. `"text": "..."` — SGLang `/generate` native form.
-///
+///   3. `"text": "..."` — SGLang `/generate` native form.
 pub(crate) fn extract_prompt_text_from_value(v: &serde_json::Value) -> Option<String> {
     if let Some(s) = v.get("prompt").and_then(|p| p.as_str()) {
         return Some(s.to_string());
@@ -97,33 +94,6 @@ pub(crate) fn extract_prompt_text_from_value(v: &serde_json::Value) -> Option<St
         let parts: Vec<&str> = arr.iter().filter_map(|x| x.as_str()).collect();
         if !parts.is_empty() {
             return Some(parts.join("\n"));
-        }
-    }
-    if let Some(msgs) = v.get("messages").and_then(|m| m.as_array()) {
-        let mut buf = String::new();
-        for m in msgs {
-            match m.get("content") {
-                Some(serde_json::Value::String(s)) => {
-                    if !buf.is_empty() {
-                        buf.push('\n');
-                    }
-                    buf.push_str(s);
-                }
-                Some(serde_json::Value::Array(parts)) => {
-                    for part in parts {
-                        if let Some(t) = part.get("text").and_then(|t| t.as_str()) {
-                            if !buf.is_empty() {
-                                buf.push('\n');
-                            }
-                            buf.push_str(t);
-                        }
-                    }
-                }
-                _ => {}
-            }
-        }
-        if !buf.is_empty() {
-            return Some(buf);
         }
     }
     if let Some(s) = v.get("text").and_then(|t| t.as_str()) {

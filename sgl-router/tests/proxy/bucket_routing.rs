@@ -61,7 +61,7 @@ fn build_app_context(
         model: ModelConfig {
             aliases: Vec::new(),
             id: "tiny".into(),
-            tokenizer_path: Some("tests/fixtures/tiny_tokenizer.json".into()),
+            tokenizer_path: Some("tests/fixtures/plain-text-chat/tokenizer.json".into()),
             disable_input_ids_forwarding: false,
             tokenizer: Default::default(),
             policy,
@@ -90,7 +90,7 @@ fn build_app_context(
     let tokenizers = Arc::new(TokenizerRegistry::load_from_config(&config).unwrap());
     let registry = Arc::new(WorkerRegistry::default());
     for spec in specs {
-        let _ = registry.add(spec);
+        let _ = registry.add_with_cb(spec, None, crate::common::chat_worker_profile());
     }
     let policies = Arc::new(build_registry_with_defaults(&config).unwrap());
     let proxy = Arc::new(Proxy::new(Duration::from_secs(5)).unwrap());

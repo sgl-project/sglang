@@ -524,6 +524,49 @@ impl ModelFiles {
         path.is_file().then_some(path)
     }
 
+    /// Materialize the template assets before the shared, offline selector reads
+    /// the same snapshot as the tokenizer. Local tokenizers already have them.
+    pub(super) fn tokenizer_source(&self) -> &str {
+        &self.source
+    }
+
+    pub(super) fn processor_source(&self) -> Result<Option<String>> {
+        if let Some(dir) = &self.local_dir {
+            return Ok(Some(dir.to_string_lossy().into_owned()));
+        }
+        if let Some(names) = &self.repo_files {
+            for name in ["tokenizer_config.json", "config.json", "chat_template.json"] {
+                self.ensure_downloaded(name)?;
+            }
+            for name in names.iter().filter(|s| {
+                s.ends_with(".jinja")
+                    && (!s.contains('/') || s.starts_with("additional_chat_templates/"))
+            }) {
+                self.ensure_downloaded(name)?;
+            }
+        } else {
+            // Without a repo listing (e.g. offline cache or listing failure), optional
+            // files such as `chat_template.jinja` may not exist in the repo; probe
+            // best-effort rather than aborting on a missing optional asset.
+            for name in [
+                "tokenizer_config.json",
+                "config.json",
+                "chat_template.json",
+                "chat_template.jinja",
+            ] {
+                let _ = self.path(name);
+            }
+        }
+        Ok(self
+            .path("tokenizer_config.json")
+            .or_else(|| self.path("config.json"))
+            .or_else(|| self.path("chat_template.json"))
+            .or_else(|| self.path("chat_template.jinja"))
+            .or_else(|| self.path("tokenizer.json"))
+            .or_else(|| self.path("tiktoken.model"))
+            .and_then(|file| file.parent().map(|dir| dir.to_string_lossy().into_owned())))
+    }
+
     /// Fail if the model may ship `file` but it cannot be downloaded,
     /// which the readers below only warn about and report as absent.
     pub fn ensure_downloaded(&self, file: &str) -> Result<()> {

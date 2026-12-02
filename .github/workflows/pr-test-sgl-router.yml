@@ -94,7 +94,10 @@ jobs:
           # Fork PR code under pull_request_target: safe because pr-gate.yml approved this exact
           # commit first and the checkout keeps no credentials (persist-credentials: false).
           allow-unsafe-pr-checkout: ${{ github.event_name == 'pull_request_target' }}
-          sparse-checkout: sgl-router/tests/fixtures/tokenizer_parity
+          sparse-checkout: |
+            sgl-router/tests/fixtures/tokenizer_parity
+            rust/sglang-processor/tests/scripts/cache_chat_tokenizers.sh
+            rust/sglang-processor/tests/fixtures/parity
 
       - name: Fetch the parity matrix tokenizers
         env:
@@ -104,6 +107,7 @@ jobs:
           for model in $(jq -r .model_id sgl-router/tests/fixtures/tokenizer_parity/*/*.json | sort -u); do
             pipx run --spec huggingface_hub hf download "$model" tokenizer.json
           done
+          rust/sglang-processor/tests/scripts/cache_chat_tokenizers.sh
 
       - uses: actions/upload-artifact@v4
         with:
@@ -122,6 +126,7 @@ jobs:
       # compile Rust extensions. Off on PR events: the sccache action hands every
       # later step a token that writes main's cache.
       RUSTC_WRAPPER: ${{ github.event_name != 'pull_request_target' && 'sccache' || '' }}
+      SGLANG_TEST_REQUIRE_TOKENIZERS: "1"
       SCCACHE_GHA_ENABLED: ${{ github.event_name != 'pull_request_target' }}
     steps:
       - uses: actions/checkout@v4

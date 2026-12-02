@@ -10,45 +10,24 @@
 //! shape.
 
 use std::collections::HashMap;
-use std::sync::Arc;
 
 use anyhow::{Context, Result};
-use dynamo_renderer::{
-    deepseek_formatter_for, kimi_k3_formatter_for, may_be_fix_tool_schema, ChatTemplate,
-    ContextMixins, OAIChatLikeRequest, OAIPromptFormatter, PromptFormatter, RenderedPrompt,
-};
 use dynamo_tokenizers::{EncodeSegment, Tokenizer};
-use minijinja::Value;
 use serde_json::Value as JsonValue;
-use sglang_processor::ChatFormatter as ProcessorFormatter;
+use sglang_processor::{
+    select_chat_formatter, ChatFormatter as ProcessorFormatter, ChatFormatterOptions,
+    ProcessorError, TemplateError, TextTokenizer,
+};
 
 pub type ChatTemplateKwargs = HashMap<String, JsonValue>;
 
-// HF special_tokens_map names. dynamo-render supplies bos/eos/unk; the rest
-// are passed as template context defaults.
-const SPECIAL_TOKEN_KEYS: [&str; 7] = [
-    "bos_token",
-    "eos_token",
-    "unk_token",
-    "sep_token",
-    "pad_token",
-    "cls_token",
-    "mask_token",
-];
-
-/// Renders and tokenizes chat requests through dynamo-render.
+/// Worker-compatible chat preparation over the router's loaded tokenizer.
 pub struct ChatFormatter {
-    formatter: Arc<dyn OAIPromptFormatter>,
-    /// Template context defaults; request `chat_template_kwargs` override them.
-    defaults: ChatTemplateKwargs,
     /// Stripped from a separately tokenized continuation prefix, as SGLang does.
     bos_token: Option<String>,
     /// DeepSeek-V4, V4.1, GLM-5.3, Kimi-K3, MiniMax-M3, Qwen3.8 and StepFun render
     /// through `sglang_processor`.
-    processor: Option<ProcessorFormatter>,
-    /// MiniMax-M3.1: an M3 template with no `thinking_mode` switch, so thinking
-    /// is always adaptive (M3's template can turn it off).
-    minimax_m31: bool,
+    processor: ProcessorFormatter,
     /// Worker defaults, merged before model-specific effort conversion.
     worker_defaults: ChatTemplateKwargs,
     /// The special tokens the tokenizer adds around a text, which SGLang keeps on
@@ -75,58 +54,55 @@ impl ChatFormatter {
 
     /// [`Self::load`] over already opened model files.
     pub fn load_from(model_id: &str, files: &super::adapter::ModelFiles) -> Result<Option<Self>> {
-        let config = files.json("config.json")?.unwrap_or_default();
-        let mut model_type = config["model_type"].as_str().map(str::to_owned);
-        // SGLang also recognizes V4.1 checkpoints that retain a V4 model_type.
-        if config["architectures"][0]
-            .as_str()
-            .is_some_and(|a| a.contains("DeepseekV41"))
-        {
-            model_type = Some("deepseek_v41".into());
-        }
-        if let Some(kimi) = Self::kimi_native(model_type.as_deref(), model_id) {
-            return Ok(Some(kimi));
-        }
-        match model_type.as_deref() {
-            // These require tokenization paths not yet supported by this adapter.
-            Some("inkling_mm_model") => return Ok(None),
-            Some(t) if t.starts_with("deepseek_v4") => {
-                let mut formatter = Self::deepseek_native(model_type.as_deref(), model_id);
-                if let Some(formatter) = &mut formatter {
-                    formatter.attach_deepseek_tokenizer(files)?;
+        let Some(source) = files.processor_source()? else {
+            return Ok(None);
+        };
+        let (processor, error) = select_chat_formatter(&ChatFormatterOptions {
+            tokenizer_path: if std::path::Path::new(files.tokenizer_source()).is_file() {
+                files.tokenizer_source().to_owned()
+            } else {
+                source.clone()
+            },
+            model_path: if files.json("config.json")?.is_some() {
+                source
+            } else {
+                model_id.into()
+            },
+            ..Default::default()
+        });
+        let Some(processor) = processor else {
+            if let Some(msg) = error {
+                let is_missing = msg.ends_with(&TemplateError::Missing.to_string())
+                    || msg.ends_with(&TemplateError::MissingConfig.to_string());
+                if !is_missing {
+                    return Err(anyhow::anyhow!("{msg}"));
                 }
-                return Ok(formatter);
+                tracing::debug!(%model_id, error = %msg, "no shared chat formatter");
+            } else {
+                tracing::debug!(%model_id, "no shared chat formatter");
             }
-            _ => {}
+            return Ok(None);
+        };
+        if processor.is_unverified_native() {
+            return Ok(None);
         }
-        let cfg = files
-            .json("tokenizer_config.json")?
-            .unwrap_or_else(|| serde_json::json!({}));
-        let jinja = files.text("chat_template.jinja")?;
-        let mut formatter =
-            Self::from_tokenizer_config_with_type(cfg, jinja.as_deref(), model_type.as_deref())?
-                .or_else(|| Self::deepseek_native(model_type.as_deref(), model_id));
-        if let Some(formatter) = &mut formatter {
-            formatter.attach_deepseek_tokenizer(files)?;
-        }
-        Ok(formatter)
+        let cfg = files.json("tokenizer_config.json")?.unwrap_or_default();
+        Ok(Some(Self::new(processor, &cfg)))
     }
 
-    /// DeepSeek-V4 and V4.1 encode their own prompt ids, as SGLang's recipe
-    /// path does, with the checkpoint's `tokenizer.json`.
-    fn attach_deepseek_tokenizer(&mut self, files: &super::adapter::ModelFiles) -> Result<()> {
-        let v41 = match self.processor {
-            Some(ProcessorFormatter::DeepSeekV4(_)) => false,
-            Some(ProcessorFormatter::DeepSeekV41(_)) => true,
-            _ => return Ok(()),
-        };
-        let tokenizer = files
-            .tokenizer_text()?
-            .context("DeepSeek-V4 prompts need the checkpoint's tokenizer.json")?;
-        self.processor = Some(
-            ProcessorFormatter::deepseek_v4(v41, Some(&tokenizer)).map_err(anyhow::Error::msg)?,
-        );
-        Ok(())
+    fn new(processor: ProcessorFormatter, config: &JsonValue) -> Self {
+        let token = &config["bos_token"];
+        let bos_token = token
+            .as_str()
+            .or_else(|| token["content"].as_str())
+            .map(str::to_owned);
+        Self {
+            processor,
+            bos_token,
+            worker_defaults: Default::default(),
+            prompt_affixes: None,
+            router_encodes_segments: false,
+        }
     }
 
     /// HF Jinja template from `tokenizer_config.json`, overridden by a sibling
@@ -147,194 +123,62 @@ impl ChatFormatter {
         chat_template_jinja: Option<&str>,
         model_type: Option<&str>,
     ) -> Result<Option<Self>> {
-        let config = cfg
-            .as_object_mut()
-            .context("tokenizer_config.json must be an object")?;
-        // Tokenizer-only settings have types the renderer's config does not support.
-        config.retain(|key, _| {
-            key == "chat_template"
-                || SPECIAL_TOKEN_KEYS.contains(&key.as_str())
-                || key == "additional_special_tokens"
-        });
-        if let Some(template) = chat_template_jinja {
-            cfg["chat_template"] = template.into();
-        }
-        // HuggingFace supplies None when no retrieval documents are present.
-        let mut defaults = HashMap::from([("documents".into(), JsonValue::Null)]);
-        for key in SPECIAL_TOKEN_KEYS {
-            // Convert HF AddedToken objects to strings for dynamo-render.
-            if let Some(content) = added_token_content(&cfg[key]) {
-                cfg[key] = content.into();
-            }
-            if matches!(key, "bos_token" | "eos_token" | "unk_token") {
-                // Missing tokens render as `None` in dynamo-render; HF uses "".
-                // These config values take precedence over kwargs.
-                if cfg[key].is_null() {
-                    cfg[key] = "".into();
-                }
-            } else {
-                // Never reach the template except through kwargs.
-                defaults.insert(key.to_owned(), cfg[key].as_str().unwrap_or_default().into());
-            }
-        }
-        if let Some(extra) = cfg["additional_special_tokens"].as_array() {
-            let extra: Vec<JsonValue> = extra
-                .iter()
-                .map(|t| added_token_content(t).map_or_else(|| t.clone(), Into::into))
-                .collect();
-            cfg["additional_special_tokens"] = extra.clone().into();
-            defaults.insert("additional_special_tokens".into(), extra.into());
-        }
-        // HF's `[{name, template}]` list form -> dynamo-render's `[{name: template}]`.
-        for entry in cfg["chat_template"].as_array_mut().into_iter().flatten() {
-            if let (Some(name), Some(template)) =
-                (entry["name"].as_str(), entry["template"].as_str())
-            {
-                *entry = serde_json::json!({ name: template });
-            }
-        }
-        // GLM-5.3, MiniMax-M3, Qwen3.8 and StepFun render through `sglang_processor`.
-        // M3 is keyed on the checkpoint's `model_type` (Python's `is_minimax_m3`),
-        // the others on their template.
-        let processor = ProcessorFormatter::from_tokenizer_config_with_type(&cfg, model_type)
-            .ok()
-            .filter(|formatter| {
-                matches!(
-                    formatter,
-                    ProcessorFormatter::Glm53(..)
-                        | ProcessorFormatter::MiniMaxM3 { .. }
-                        | ProcessorFormatter::Qwen38 { .. }
-                        | ProcessorFormatter::Step3p5 { .. }
-                )
-            });
-        let minimax_m31 = matches!(processor, Some(ProcessorFormatter::MiniMaxM3 { .. }))
-            && !cfg["chat_template"].to_string().contains("thinking_mode");
-        let template: ChatTemplate =
-            serde_json::from_value(cfg).context("parse tokenizer_config.json")?;
-        if template.chat_template.is_none() {
+        if !cfg.is_object() {
             return Ok(None);
         }
-        let bos_token = template.bos_tok();
-        let PromptFormatter::OAI(formatter) =
-            PromptFormatter::from_parts(template, ContextMixins::default(), true)
-                .context("compile chat template")?;
-        Ok(Some(Self {
-            formatter,
-            defaults,
-            bos_token,
-            processor,
-            minimax_m31,
-            worker_defaults: ChatTemplateKwargs::new(),
-            prompt_affixes: None,
-            router_encodes_segments: false,
-        }))
-    }
-
-    /// Kimi-K3's native XTML formatter, rendered by `sglang_processor` and
-    /// tokenized with the checkpoint's chunked encoding.
-    pub fn kimi_native(model_type: Option<&str>, model_id: &str) -> Option<Self> {
-        let model_type = model_type.map(str::to_lowercase);
-        let PromptFormatter::OAI(formatter) =
-            kimi_k3_formatter_for(&model_type, &model_name(model_id), false)?;
-        Some(Self {
-            formatter,
-            defaults: HashMap::new(),
-            bos_token: Some("[BOS]".into()),
-            processor: Some(ProcessorFormatter::KimiK3),
-            minimax_m31: false,
-            worker_defaults: ChatTemplateKwargs::new(),
-            prompt_affixes: None,
-            router_encodes_segments: false,
-        })
-    }
-
-    /// Native DeepSeek encoders; V4.1 uses its own wire format.
-    pub fn deepseek_native(model_type: Option<&str>, model_id: &str) -> Option<Self> {
-        let name = model_name(model_id);
-        let model_type = model_type.map(str::to_lowercase);
-        if model_type.as_deref().is_some_and(|t| {
-            t.starts_with("deepseek_v4") && !matches!(t, "deepseek_v4" | "deepseek_v41")
-        }) {
-            return None;
+        if let Some(source) = chat_template_jinja {
+            cfg["chat_template"] = source.into();
         }
-        let PromptFormatter::OAI(formatter) = deepseek_formatter_for(&model_type, &name)?;
-        // Same rule dynamo-render applies for the name fallback: `deepseek` + one
-        // separator + a `v4` segment.
-        let version = name.strip_prefix("deepseek").unwrap_or("");
-        let version = version.strip_prefix(['-', '_', '.']).unwrap_or(version);
-        let is_deepseek_v4 = model_type
-            .as_deref()
-            .map_or(version.split(['-', '_', '.']).next() == Some("v4"), |t| {
-                t == "deepseek_v4"
-            });
-        let is_deepseek_v41 = model_type
-            .as_deref()
-            .map_or(name.contains("v4.1") || name.contains("v41"), |t| {
-                t == "deepseek_v41"
-            });
-        // Engine defaults: `SGLANG_DEFAULT_THINKING` and no reasoning-effort
-        // preamble; dynamo-render defaults to thinking at high effort.
-        let thinking = std::env::var("SGLANG_DEFAULT_THINKING")
-            .is_ok_and(|v| ["true", "1", "yes", "y"].contains(&v.to_lowercase().as_str()));
-        let defaults = HashMap::from([
-            ("thinking".into(), thinking.into()),
-            ("reasoning_effort".into(), "low".into()),
-        ]);
-        Some(Self {
-            formatter,
-            defaults,
-            bos_token: Some("<｜begin▁of▁sentence｜>".into()),
-            processor: if is_deepseek_v41 {
-                Some(ProcessorFormatter::DeepSeekV41(None))
-            } else {
-                is_deepseek_v4.then_some(ProcessorFormatter::DeepSeekV4(None))
-            },
-            minimax_m31: false,
-            worker_defaults: ChatTemplateKwargs::new(),
-            prompt_affixes: None,
-            router_encodes_segments: false,
-        })
+        if cfg["chat_template"].is_null() {
+            return Ok(None);
+        }
+        let formatter = ProcessorFormatter::from_tokenizer_config_with_type(&cfg, model_type)?;
+        Ok(Some(Self::new(formatter, &cfg)))
     }
 
     /// Whether the template always reasons, which SGLang's OpenAI layer reads.
     pub fn always_thinks(&self) -> bool {
-        self.processor
-            .as_ref()
-            .is_some_and(ProcessorFormatter::always_thinks)
+        self.processor.always_thinks()
     }
 
     /// The template's reasoning toggle kwarg and default, which SGLang's OpenAI layer reads.
     pub fn reasoning_toggle(&self) -> Option<(&'static str, bool)> {
-        self.processor
-            .as_ref()
-            .and_then(ProcessorFormatter::reasoning_toggle)
+        self.processor.reasoning_toggle()
     }
 
-    /// DeepSeek-V4, V4.1, GLM-5.3, Kimi-K3, MiniMax-M3, Qwen3.8 and StepFun are
-    /// fixture-verified against SGLang for every text chat.
+    /// Native recipes may forward any text request the shared preparation accepts.
     pub fn forwarding_scope(&self) -> super::ForwardingScope {
-        match self.processor {
-            Some(_) => super::ForwardingScope::AllText,
-            None => super::ForwardingScope::Guarded,
+        match self.processor.forwarding_scope() {
+            sglang_processor::ChatForwardingScope::Never => super::ForwardingScope::Never,
+            sglang_processor::ChatForwardingScope::Guarded => super::ForwardingScope::Guarded,
+            sglang_processor::ChatForwardingScope::AllText => super::ForwardingScope::AllText,
         }
+    }
+
+    pub(super) fn compatible(&self, settings: &sglang_processor::openai::OpenAiSettings) -> bool {
+        self.processor.compatible_with_parsers(
+            settings.reasoning_parser.as_deref(),
+            settings.tool_call_parser.as_deref(),
+            self.prompt_affixes.is_some(),
+        )
     }
 
     /// Kimi-K3 encodes in the checkpoint's chunks, and its OpenAI layer applies K3's rules
     /// (`chat_encoding_spec`).
     pub fn is_kimi_k3(&self) -> bool {
-        matches!(self.processor, Some(ProcessorFormatter::KimiK3))
+        self.processor.is_kimi_k3()
     }
 
     /// MiniMax-M3.1, whose always-adaptive thinking contract the chat route
     /// enforces at ingress. MiniMax-M3 shares its `model_type` but can disable
     /// thinking, so it is told apart by the template's `thinking_mode` switch.
     pub fn is_minimax_m31(&self) -> bool {
-        self.minimax_m31
+        self.processor.is_minimax_m31()
     }
 
     /// The `sglang_processor` formatter, for models that render through it.
-    pub fn processor(&self) -> Option<&ProcessorFormatter> {
-        self.processor.as_ref()
+    pub fn processor(&self) -> &ProcessorFormatter {
+        &self.processor
     }
 
     /// Apply the workers' `--default-chat-template-kwargs`; they fill keys the
@@ -359,7 +203,7 @@ impl ChatFormatter {
     /// ids are forwarded to the engine as `input_ids`, so the probes run the text
     /// where encoders split differently. Call after [`Self::with_defaults`].
     pub fn with_router_tokenizer(mut self, tokenizer: &Tokenizer) -> Self {
-        if !self.processor_encodes_deepseek() {
+        if !self.processor.owns_tokenizer() {
             return self;
         }
         match self.deepseek_parity(tokenizer) {
@@ -384,28 +228,17 @@ impl ChatFormatter {
         self.router_encodes_segments
     }
 
-    /// Whether the processor encodes DeepSeek-V4 / V4.1 prompts itself, i.e. has
-    /// the checkpoint's `tokenizer.json`.
-    fn processor_encodes_deepseek(&self) -> bool {
-        matches!(
-            self.processor,
-            Some(
-                ProcessorFormatter::DeepSeekV4(Some(_)) | ProcessorFormatter::DeepSeekV41(Some(_))
-            )
-        )
-    }
-
     /// `Ok` when `tokenizer` encodes every probe's rendered segments to the
     /// processor's ids.
     fn deepseek_parity(&self, tokenizer: &Tokenizer) -> Result<()> {
-        let formatter = self.processor.as_ref().context("no processor")?;
         for (index, probe) in deepseek_parity_probes().iter().enumerate() {
-            let expected = formatter
+            let expected = self
+                .processor
                 .encode_request(probe.clone(), &self.worker_defaults)
                 .context("processor does not encode")?
                 .with_context(|| format!("probe {index}: processor encode"))?;
             let actual = self
-                .encode_processor_segments(formatter, tokenizer, probe)
+                .encode_processor_segments(tokenizer, probe)
                 .with_context(|| format!("probe {index}: router encode"))?;
             anyhow::ensure!(
                 actual == expected,
@@ -428,11 +261,12 @@ impl ChatFormatter {
     /// (one with images, or an invalid one).
     fn encode_processor_segments(
         &self,
-        formatter: &ProcessorFormatter,
         tokenizer: &Tokenizer,
         request: &JsonValue,
     ) -> Result<Vec<u32>> {
-        let (prompt, prefix) = formatter
+        ProcessorFormatter::validate_chat_input(request, Default::default())?;
+        let (prompt, prefix) = self
+            .processor
             .render_request(request.clone(), &self.worker_defaults)
             .context("render chat")?;
         // deepseek-recipe renders a continued final message itself.
@@ -445,120 +279,12 @@ impl ChatFormatter {
             .context("a DeepSeek prompt is segmented")?;
         Ok(tokenizer.encode_segments(&segments)?.token_ids().to_vec())
     }
-    fn effective_effort(&self, request: &JsonValue) -> Option<JsonValue> {
-        request_effort(request).or_else(|| {
-            self.worker_defaults
-                .get("reasoning_effort")
-                .filter(|v| !v.is_null())
-                .cloned()
-        })
-    }
-
-    /// Request kwargs plus the thinking/effort defaults SGLang derives from
-    /// `reasoning` / `reasoning_effort` (`protocol.py::normalize_reasoning_inputs`).
-    fn template_kwargs(&self, request: &JsonValue) -> Result<ChatTemplateKwargs> {
-        let mut kwargs: ChatTemplateKwargs = match request.get("chat_template_kwargs") {
-            None | Some(JsonValue::Null) => ChatTemplateKwargs::new(),
-            Some(v) => serde_json::from_value(v.clone()).context("chat_template_kwargs")?,
-        };
-        // `reasoning.effort` overrides top-level `reasoning_effort`; `enabled`
-        // alone turns thinking on; any effort decides thinking by `!= "none"`.
-        // Explicit kwargs keep their values (the engine uses setdefault).
-        let reasoning = &request["reasoning"];
-        let mut thinking = None;
-        if reasoning.is_object() {
-            let enabled = match reasoning
-                .get("enabled")
-                .filter(|v| !v.is_null())
-                .or_else(|| reasoning.get("enable"))
-            {
-                Some(JsonValue::Bool(enabled)) => *enabled,
-                Some(JsonValue::String(s)) => {
-                    ["1", "true", "yes", "y", "on"].contains(&s.trim().to_lowercase().as_str())
-                }
-                _ => false,
-            };
-            if enabled {
-                thinking = Some(true);
-            }
-        }
-        let effort = [
-            reasoning.get("effort"),
-            reasoning.get("reasoning_effort"),
-            request.get("reasoning_effort"),
-        ]
-        .into_iter()
-        .flatten()
-        .find(|v| !v.is_null())
-        .cloned();
-        if let Some(effort) = &effort {
-            thinking = Some(effort != "none");
-        }
-        if let Some(thinking) = thinking {
-            kwargs.entry("thinking".into()).or_insert(thinking.into());
-            kwargs
-                .entry("enable_thinking".into())
-                .or_insert(thinking.into());
-        }
-        // serving_chat first pops the request kwarg into request.reasoning_effort,
-        // then merges worker defaults. Jinja receives those merged kwargs over
-        // the effective effort.
-        kwargs.remove("reasoning_effort");
-        for (key, value) in &self.worker_defaults {
-            kwargs.entry(key.clone()).or_insert_with(|| value.clone());
-        }
-        if let Some(effort) = self.effective_effort(request) {
-            kwargs.entry("reasoning_effort".into()).or_insert(effort);
-        }
-        for (key, value) in &self.defaults {
-            kwargs.entry(key.clone()).or_insert_with(|| value.clone());
-        }
-        Ok(kwargs)
-    }
-
-    /// Rendered prompt plus the assistant continuation prefix SGLang tokenizes
-    /// separately (`_handle_last_assistant_message`).
-    fn render_parts(&self, request: &JsonValue) -> Result<(RenderedPrompt, String)> {
-        if let Some(formatter) = &self.processor {
-            return formatter
-                .render_request(request.clone(), &self.worker_defaults)
-                .context("render chat");
-        }
-        let kwargs = self.template_kwargs(request)?;
-        let continuing = request["continue_final_message"] == true;
-        let mut messages: Vec<JsonValue> = request["messages"]
-            .as_array()
-            .context("messages must be an array")?
-            .iter()
-            .map(engine_message)
-            .collect();
-        let mut prefix = String::new();
-        if let Some(last) = messages.last_mut().filter(|m| m["role"] == "assistant") {
-            if let Some(content) = last["content"].as_str() {
-                if continuing {
-                    prefix = content.to_owned();
-                    messages.pop();
-                } else {
-                    *last = serde_json::json!({"role": "user", "content": content});
-                }
-            }
-        }
-        let prompt = self
-            .formatter
-            .render_prompt(&ChatRequest {
-                request,
-                messages,
-                kwargs,
-            })
-            .context("render chat template")?;
-        Ok((prompt, prefix))
-    }
 
     /// The chat's prompt ids as the engine renders them. A DeepSeek chat with
     /// images renders with its image placeholders (the engine expands each from
     /// the image's pixels), so these ids count the prompt without its images.
     pub fn encode(&self, tokenizer: &Tokenizer, request: &JsonValue) -> Result<Vec<u32>> {
-        self.encode_rendered(tokenizer, request).map(|(ids, _)| ids)
+        self.encode_rendered(tokenizer, request, false)
     }
 
     /// [`Self::encode`] for routing: a chat with images carries, after each
@@ -571,80 +297,107 @@ impl ChatFormatter {
         tokenizer: &Tokenizer,
         request: &JsonValue,
     ) -> Result<Vec<u32>> {
-        let (ids, images) = self.encode_rendered(tokenizer, request)?;
-        if images.is_empty() {
-            return Ok(ids);
-        }
-        Ok(super::tag_images(
-            ids,
-            &media_placeholders(tokenizer),
-            &images,
-        ))
+        self.encode_rendered(tokenizer, request, true)
     }
 
-    /// The chat's ids, with the sources of the images its placeholders stand for.
-    fn encode_rendered(
+    pub(super) fn encode_rendered(
         &self,
         tokenizer: &Tokenizer,
         request: &JsonValue,
-    ) -> Result<(Vec<u32>, Vec<String>)> {
-        if let Some(formatter) = self.processor.as_ref() {
-            // A text chat renders once and encodes on the router's tokenizer, errors
-            // included. Any other content part (an image, a `file` the recipe reads
-            // as an image, a video) takes the multimodal path below, which keeps
-            // placeholders or reports the error.
-            if self.router_encodes_segments && text_only_chat(request) {
-                let ids = self.encode_processor_segments(formatter, tokenizer, request)?;
-                return Ok((ids, Vec::new()));
-            }
-            // DeepSeek renders once, images included: a text chat's ids are the text
-            // path's exactly, and a chat with images (which that path refuses) keeps
-            // its image placeholders. Video still fails here.
-            let encoded =
-                match formatter.encode_multimodal_request(request.clone(), &self.worker_defaults) {
-                    Some(Ok(encoded)) => Some(Ok((encoded.ids, encoded.images))),
-                    Some(Err(err)) => Some(Err(err)),
-                    None => formatter
-                        .encode_request(request.clone(), &self.worker_defaults)
-                        .map(|ids| ids.map(|ids| (ids, Vec::new()))),
+        routing: bool,
+    ) -> Result<Vec<u32>> {
+        // A text chat on DeepSeek-V4 / V4.1 encodes on the router's L1-cached
+        // tokenizer once startup parity probes confirmed identical IDs.
+        if self.router_encodes_segments && text_only_chat(request) {
+            return self.encode_processor_segments(tokenizer, request);
+        }
+        if sglang_processor::has_media_parts(&request["messages"]) {
+            if let Some(encoded) = self
+                .processor
+                .encode_multimodal_request(request.clone(), &self.worker_defaults)
+            {
+                // The recipe encodes text and image placeholders in one pass.
+                let encoded = encoded?;
+                let ids = if routing && !encoded.images.is_empty() {
+                    super::tag_images(encoded.ids, &media_placeholders(tokenizer), &encoded.images)
+                } else {
+                    encoded.ids
                 };
-            if let Some(encoded) = encoded {
-                return encoded.context("render chat");
+                return Ok(ids);
             }
         }
-        let (prompt, prefix) = self.render_parts(request)?;
-        let mut ids = match prompt.encode_segments() {
-            Some(segments) if self.is_kimi_k3() => super::kimi::encode(tokenizer, &segments)?,
-            Some(segments) => tokenizer.encode_segments(&segments)?.token_ids().to_vec(),
-            None => super::adapter::encode(tokenizer, prompt.as_str())?,
+        let encoder = RouterTokenizer {
+            tokenizer,
+            formatter: self,
         };
-        if !prefix.is_empty() {
-            // `_append_assistant_prefix_to_prompt_ids`: SGLang encodes the assistant
-            // prefix separately, special tokens included, and removes its leading BOS.
-            let text = if self.is_kimi_k3() {
-                super::kimi::encode(tokenizer, &[EncodeSegment::control(&prefix)])?
-            } else {
-                super::adapter::encode(tokenizer, &prefix)?
-            };
-            let mut suffix = match &self.prompt_affixes {
-                Some(affixes) => [affixes.prefix.as_slice(), &text, &affixes.suffix].concat(),
-                None => text,
-            };
-            if let Some(bos) = self.bos_token.as_deref().filter(|s| !s.is_empty()) {
-                let bos = super::adapter::encode(tokenizer, bos)?;
-                if bos.len() == 1 && suffix.first() == bos.first() {
-                    suffix.remove(0);
-                }
-            }
-            ids.extend(suffix);
-        }
-        Ok((ids, Vec::new()))
+        let ids = self
+            .processor
+            .encode_chat_request(request, &self.worker_defaults, &encoder)?;
+        Ok(ids.into_iter().map(|id| id as u32).collect())
     }
 
-    /// Use `encode` for token ids to preserve continuation boundaries.
     pub fn render(&self, request: &JsonValue) -> Result<String> {
-        let (prompt, prefix) = self.render_parts(request)?;
-        Ok(prompt.into_text() + &prefix)
+        let (prompt, continuation) = self
+            .processor
+            .render_request(request.clone(), &self.worker_defaults)?;
+        Ok(prompt.into_text() + &continuation)
+    }
+}
+
+struct RouterTokenizer<'a> {
+    tokenizer: &'a Tokenizer,
+    formatter: &'a ChatFormatter,
+}
+
+impl TextTokenizer for RouterTokenizer<'_> {
+    fn bos_token_id(&self) -> Option<i32> {
+        let bos = self
+            .formatter
+            .bos_token
+            .as_deref()
+            .filter(|text| !text.is_empty())?;
+        if let Some(id) = self.tokenizer.token_to_id(bos).ok().flatten() {
+            return Some(id as i32);
+        }
+        // Some tiktoken backends only expose ordinary vocabulary entries to
+        // token_to_id. Fall back to encoding the configured BOS spelling with
+        // specials enabled.
+        match super::adapter::encode(self.tokenizer, bos).ok()?.as_slice() {
+            [id] => Some(*id as i32),
+            _ => None,
+        }
+    }
+
+    fn encode(&self, text: &str, add_special_tokens: bool) -> Result<Vec<i32>, ProcessorError> {
+        self.encode_segments(&[EncodeSegment::control(text)], add_special_tokens)
+    }
+
+    fn encode_segments(
+        &self,
+        segments: &[EncodeSegment<'_>],
+        add_special_tokens: bool,
+    ) -> Result<Vec<i32>, ProcessorError> {
+        let ids = if segments.len() == 1 && segments[0].allow_special {
+            super::adapter::encode(self.tokenizer, segments[0].text)
+        } else {
+            self.tokenizer
+                .encode_segments(segments)
+                .map(|enc| enc.token_ids().to_vec())
+        }
+        .map_err(|error| ProcessorError::Tokenize(error.to_string()))?;
+        if let Some(affixes) = self
+            .formatter
+            .prompt_affixes
+            .as_ref()
+            .filter(|_| add_special_tokens)
+        {
+            return Ok(affixes
+                .apply(&ids)
+                .into_iter()
+                .map(|id| id as i32)
+                .collect());
+        }
+        Ok(ids.into_iter().map(|id| id as i32).collect())
     }
 }
 
@@ -774,133 +527,6 @@ fn deepseek_parity_probes() -> Vec<JsonValue> {
         }),
     ]
 }
-/// Message fields the engine's request schema keeps for non-user roles.
-const GENERIC_MESSAGE_KEYS: [&str; 7] = [
-    "role",
-    "content",
-    "tool_call_id",
-    "name",
-    "reasoning_content",
-    "tool_calls",
-    "tools",
-];
-
-/// Normalize a message as SGLang's pydantic dump does before rendering: roles
-/// lowercased, unknown and null fields dropped, `user` reduced to role and
-/// content, null content blanked.
-fn engine_message(message: &JsonValue) -> JsonValue {
-    let role = message["role"].as_str().unwrap_or_default().to_lowercase();
-    let mut out = serde_json::Map::new();
-    if role != "user" {
-        for key in GENERIC_MESSAGE_KEYS {
-            if let Some(v) = message.get(key).filter(|v| !v.is_null()) {
-                out.insert(key.into(), v.clone());
-            }
-        }
-    }
-    let content = match &message["content"] {
-        JsonValue::Null => "".into(),
-        content => content.clone(),
-    };
-    out.insert("role".into(), role.into());
-    out.insert("content".into(), content);
-    out.into()
-}
-
-/// Lowercased last path segment of a model id, dynamo-render's name fallback.
-fn model_name(model_id: &str) -> String {
-    model_id
-        .rsplit('/')
-        .next()
-        .unwrap_or(model_id)
-        .to_lowercase()
-}
-
-/// `content` of an HF `AddedToken` object (`{"content": "<s>", "lstrip": ...}`).
-fn added_token_content(token: &JsonValue) -> Option<String> {
-    token
-        .as_object()?
-        .get("content")?
-        .as_str()
-        .map(str::to_owned)
-}
-
-struct ChatRequest<'a> {
-    request: &'a JsonValue,
-    /// Normalized copy of `request["messages"]`.
-    messages: Vec<JsonValue>,
-    kwargs: ChatTemplateKwargs,
-}
-
-impl OAIChatLikeRequest for ChatRequest<'_> {
-    fn model(&self) -> String {
-        self.request["model"]
-            .as_str()
-            .unwrap_or_default()
-            .to_owned()
-    }
-    fn messages(&self) -> Value {
-        Value::from_serialize(&self.messages)
-    }
-    fn tools(&self) -> Option<Value> {
-        let tools = self.request.get("tools")?;
-        // HF and the engine treat an empty list as "no tools"; dynamo-render's schema
-        // fixer would hand the template `[]`, which tools-branching templates
-        // render as a tool preamble.
-        if tools.as_array().is_none_or(|t| t.is_empty()) {
-            return None;
-        }
-        let mut tools = tools.clone();
-        // SGLang renders only the named tool for a function `tool_choice`.
-        if let Some(name) = self.request["tool_choice"]["function"]["name"].as_str() {
-            tools
-                .as_array_mut()?
-                .retain(|tool| tool["function"]["name"] == name);
-        }
-        may_be_fix_tool_schema(tools)
-    }
-    fn tool_choice(&self) -> Option<Value> {
-        self.request.get("tool_choice").map(Value::from_serialize)
-    }
-    fn reasoning_effort(&self) -> Option<Value> {
-        self.kwargs
-            .get("reasoning_effort")
-            .map(Value::from_serialize)
-    }
-    fn should_add_generation_prompt(&self) -> bool {
-        true
-    }
-    fn chat_template_args(&self) -> Option<&ChatTemplateKwargs> {
-        Some(&self.kwargs)
-    }
-}
-
-/// `serving_chat._convert_to_internal_request`: `chat_template_kwargs.reasoning_effort`
-/// replaces the validated request effort verbatim (thinking was already derived
-/// from the request fields); request-level values are coerced as pydantic does.
-fn request_effort(request: &JsonValue) -> Option<JsonValue> {
-    if let Some(effort) = request["chat_template_kwargs"]
-        .get("reasoning_effort")
-        .filter(|v| !v.is_null())
-    {
-        return Some(effort.clone());
-    }
-    let effort = [
-        request["reasoning"].get("effort"),
-        request["reasoning"].get("reasoning_effort"),
-        request.get("reasoning_effort"),
-    ]
-    .into_iter()
-    .flatten()
-    .find(|v| !v.is_null())?;
-    Some(match effort {
-        JsonValue::String(s) => s
-            .parse::<f64>()
-            .map_or_else(|_| effort.clone(), JsonValue::from),
-        JsonValue::Number(n) => n.as_f64().map_or_else(|| effort.clone(), JsonValue::from),
-        _ => effort.clone(),
-    })
-}
 
 #[cfg(test)]
 mod tests {
@@ -919,8 +545,12 @@ mod tests {
         json!({"model": "m", "messages": messages})
     }
 
+    fn native(formatter: ProcessorFormatter) -> ChatFormatter {
+        ChatFormatter::new(formatter, &JsonValue::Null)
+    }
+
     fn deepseek_v4() -> ChatFormatter {
-        ChatFormatter::deepseek_native(Some("deepseek_v4"), "any").unwrap()
+        native(ProcessorFormatter::DeepSeekV4(None))
     }
 
     #[test]
@@ -939,11 +569,19 @@ mod tests {
         let enc = ChatFormatter::from_tokenizer_config(cfg, Some("FILE"))
             .unwrap()
             .unwrap();
-        assert_eq!(enc.render(&request(json!([]))).unwrap(), "FILE");
+        assert_eq!(
+            enc.render(&request(json!([{"role":"user","content":"hi"}])))
+                .unwrap(),
+            "FILE"
+        );
         let enc = ChatFormatter::from_tokenizer_config(json!({}), Some("FILE"))
             .unwrap()
             .unwrap();
-        assert_eq!(enc.render(&request(json!([]))).unwrap(), "FILE");
+        assert_eq!(
+            enc.render(&request(json!([{"role":"user","content":"hi"}])))
+                .unwrap(),
+            "FILE"
+        );
     }
 
     /// Both the string and the `AddedToken` object forms are accepted.
@@ -953,7 +591,11 @@ mod tests {
             "chat_template": "{{ additional_special_tokens | join(',') }}",
             "additional_special_tokens": ["<a>", {"content": "<b>", "special": true}]
         }));
-        assert_eq!(enc.render(&request(json!([]))).unwrap(), "<a>,<b>");
+        assert_eq!(
+            enc.render(&request(json!([{"role":"user","content":"hi"}])))
+                .unwrap(),
+            "<a>,<b>"
+        );
     }
 
     #[test]
@@ -983,7 +625,11 @@ mod tests {
             "bos_token": {"content": "<|begin|>", "lstrip": false, "normalized": false,
                           "rstrip": false, "single_word": false, "special": true},
         }));
-        assert_eq!(enc.render(&request(json!([]))).unwrap(), "<|begin|>X");
+        assert_eq!(
+            enc.render(&request(json!([{"role":"user","content":"hi"}])))
+                .unwrap(),
+            "TOOLS"
+        );
     }
 
     #[test]
@@ -1002,7 +648,11 @@ mod tests {
         let enc = jinja(json!({
             "chat_template": "A{{ bos_token }}{{ eos_token }}{{ unk_token }}{{ sep_token }}{{ pad_token }}{{ cls_token }}{{ mask_token }}B"
         }));
-        assert_eq!(enc.render(&request(json!([]))).unwrap(), "AB");
+        assert_eq!(
+            enc.render(&request(json!([{"role":"user","content":"hi"}])))
+                .unwrap(),
+            "AB"
+        );
     }
 
     #[test]
@@ -1018,7 +668,8 @@ mod tests {
             "mask_token": "<mask>"
         }));
         assert_eq!(
-            enc.render(&request(json!([]))).unwrap(),
+            enc.render(&request(json!([{"role":"user","content":"hi"}])))
+                .unwrap(),
             "<s></s><unk><sep><pad><cls><mask>"
         );
     }
@@ -1049,7 +700,7 @@ mod tests {
     #[test]
     fn chat_template_kwargs_reach_the_template() {
         let enc = jinja(json!({"chat_template": "t={{ enable_thinking }}"}));
-        let mut req = request(json!([]));
+        let mut req = request(json!([{"role":"user","content":"hi"}]));
         assert_eq!(enc.render(&req).unwrap(), "t=");
         req["chat_template_kwargs"] = json!({"enable_thinking": true});
         assert_eq!(enc.render(&req).unwrap(), "t=True");
@@ -1063,7 +714,7 @@ mod tests {
         let enc = jinja(json!({
             "chat_template": "{% if tools is not none %}T:{{ tools | length }}{% endif %}X"
         }));
-        let mut req = request(json!([]));
+        let mut req = request(json!([{"role":"user","content":"hi"}]));
         assert_eq!(enc.render(&req).unwrap(), "X");
         req["tools"] = json!([]);
         assert_eq!(enc.render(&req).unwrap(), "X");
@@ -1171,7 +822,9 @@ mod tests {
     #[test]
     fn raise_exception_surfaces_as_error() {
         let enc = jinja(json!({"chat_template": "{{ raise_exception('bad messages') }}"}));
-        let err = enc.render(&request(json!([]))).unwrap_err();
+        let err = enc
+            .render(&request(json!([{"role":"user","content":"hi"}])))
+            .unwrap_err();
         assert!(format!("{err:#}").contains("bad messages"), "got: {err:#}");
     }
 
@@ -1180,22 +833,6 @@ mod tests {
         assert!(deepseek_v4().render(&json!({"model": "m"})).is_err());
     }
 
-    #[test]
-    fn deepseek_native_detection() {
-        assert!(ChatFormatter::deepseek_native(None, "deepseek-ai/DeepSeek-V4-Flash").is_some());
-        assert!(ChatFormatter::deepseek_native(None, "deepseek-v4-tiny").is_some());
-        assert!(ChatFormatter::deepseek_native(Some("deepseek_v4"), "alias").is_some());
-        assert!(ChatFormatter::deepseek_native(Some("deepseek_v41"), "alias").is_some());
-        assert!(ChatFormatter::deepseek_native(None, "deepseek-ai/DeepSeek-V4.1-Flash").is_some());
-        assert!(ChatFormatter::deepseek_native(Some("deepseek_v32"), "DeepSeek-V3.2").is_some());
-        assert!(ChatFormatter::deepseek_native(Some("inkling_mm_model"), "inkling").is_none());
-        assert!(ChatFormatter::deepseek_native(Some("llama"), "deepseek-v4").is_none());
-        assert!(ChatFormatter::deepseek_native(None, "deepseek-ai/DeepSeek-V3.2-Exp").is_none());
-        assert!(ChatFormatter::deepseek_native(None, "Qwen/Qwen3-0.6B").is_none());
-    }
-
-    /// Byte-exact against the engine's `/tokenize` in its default chat mode:
-    /// `[{user:"ABCD"}]` -> `[0, 128803, 51453, 128804, 128822]`.
     #[test]
     fn v4_single_user_turn() {
         let out = deepseek_v4()
@@ -1353,8 +990,7 @@ mod tests {
                 "max",
             ),
         ] {
-            let enc = ChatFormatter::kimi_native(Some("kimi_k3"), "kimi-k3")
-                .unwrap()
+            let enc = native(ProcessorFormatter::KimiK3)
                 .with_defaults(&serde_json::from_value(defaults.clone()).unwrap());
             let mut req = request(json!([{"role":"user","content":"hi"}]));
             req.as_object_mut()
@@ -1398,12 +1034,14 @@ mod tests {
             return;
         }
         for (model_type, effort) in [("deepseek_v4", "max"), ("deepseek_v41", "low")] {
-            let enc = ChatFormatter::deepseek_native(Some(model_type), model_type)
-                .unwrap()
-                .with_defaults(
-                    &serde_json::from_value(json!({"thinking":true, "reasoning_effort":null}))
-                        .unwrap(),
-                );
+            let enc = native(if model_type == "deepseek_v41" {
+                ProcessorFormatter::DeepSeekV41(None)
+            } else {
+                ProcessorFormatter::DeepSeekV4(None)
+            })
+            .with_defaults(
+                &serde_json::from_value(json!({"thinking":true, "reasoning_effort":null})).unwrap(),
+            );
             let mut req = request(json!([{"role":"user","content":"hi"}]));
             let actual = enc.render(&req).unwrap();
             req["reasoning_effort"] = json!(effort);
@@ -1447,7 +1085,7 @@ mod tests {
             }
             return;
         };
-        let enc = ChatFormatter::deepseek_native(Some("deepseek_v41"), "alias").unwrap();
+        let enc = native(ProcessorFormatter::DeepSeekV41(None));
         for (effort, budget) in [
             (None, default_budget.as_str()),
             (Some("low"), "50"),

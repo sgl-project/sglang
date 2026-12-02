@@ -77,7 +77,7 @@ fn build_ctx(url: String) -> Arc<AppContext> {
 }
 
 fn build_ctx_with_config(url: String, cfg: Config) -> Arc<AppContext> {
-    build_ctx_with_profile(url, cfg, WireProtocol::default().into())
+    build_ctx_with_profile(url, cfg, crate::common::chat_worker_profile())
 }
 
 /// [`build_ctx_with_config`] whose worker introspected as `profile`.
@@ -240,7 +240,7 @@ async fn forwarding_opt_out_keeps_ingress_tokens_for_routing() {
     assert_forwarded_unchanged(&ctx, &mock, &request).await;
 }
 
-/// Array-only deployments must opt out until Dynamo exposes its conversion flag.
+/// Array-only templates decline on string-content requests so the engine renders them.
 #[tokio::test]
 async fn array_only_template_opt_out_preserves_engine_processing() {
     let (_dir, cfg) = template_config(json!({
@@ -252,12 +252,11 @@ async fn array_only_template_opt_out_preserves_engine_processing() {
         without_forwarding(cfg, PolicyKind::CacheAware),
     );
     let request = json!({"model": MODEL, "messages": [{"role": "user", "content": "hello"}]});
-    assert!(!ctx
+    assert!(ctx
         .preprocessor
         .tokenizers()
         .encode_chat(MODEL, &request)
-        .unwrap()
-        .is_empty());
+        .is_none());
     assert_forwarded_unchanged(&ctx, &mock, &request).await;
 }
 
@@ -406,7 +405,7 @@ async fn reasoning_history_preserves_messages_without_forwarding_ids() {
     assert!(captured(&mock).get("input_ids").is_some());
 }
 
-/// Strict-template rewrites are used for routing only; the engine gets the original turns.
+/// A strict template rejection preserves the original turns and contributes no prefix IDs.
 #[tokio::test]
 async fn role_rewrites_preserve_messages_without_forwarding_ids() {
     let template = concat!(
@@ -437,12 +436,11 @@ async fn role_rewrites_preserve_messages_without_forwarding_ids() {
             .map(|role| json!({"role": role, "content": "text"}))
             .collect();
         let request = json!({"model": MODEL, "messages": messages});
-        assert!(!ctx
+        assert!(ctx
             .preprocessor
             .tokenizers()
             .encode_chat(MODEL, &request)
-            .unwrap()
-            .is_empty());
+            .is_none());
         assert_forwarded_unchanged(&ctx, &mock, &request).await;
     }
     let request = json!({"model": MODEL, "messages": [

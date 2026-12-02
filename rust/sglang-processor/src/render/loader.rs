@@ -288,6 +288,7 @@ impl ChatFormatter {
             Self::MiniMaxM3 {
                 formatter,
                 message_context,
+                minimax_m31: !source.unwrap_or_default().contains("thinking_mode"),
                 content_parts: source.and_then(super::content_format::takes_content_parts),
                 response_template_parser: false,
             }

@@ -105,14 +105,18 @@ fn context(workers: &[(&str, Stage, &MockWorker)], buckets: Vec<Bucket>) -> Arc<
     let registry = Arc::new(WorkerRegistry::default());
     for &(id, mode, worker) in workers {
         registry
-            .add(WorkerSpec {
-                id: WorkerId(id.into()),
-                url: worker.url.clone(),
-                mode,
-                model_ids: vec![ModelId("tiny".into())],
-                bootstrap_port: Some(8998),
-                ..Default::default()
-            })
+            .add_with_cb(
+                WorkerSpec {
+                    id: WorkerId(id.into()),
+                    url: worker.url.clone(),
+                    mode,
+                    model_ids: vec![ModelId("tiny".into())],
+                    bootstrap_port: Some(8998),
+                    ..Default::default()
+                },
+                None,
+                crate::common::chat_worker_profile(),
+            )
             .unwrap();
     }
     let tokenizers = Arc::new(TokenizerRegistry::load_from_config(&config).unwrap());
