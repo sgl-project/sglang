@@ -1,15 +1,13 @@
 import json
 import unittest
 
-from sglang.test.ascend.e2e.test_npu_accuracy_utils import (
-    TestNpuAccuracyMultiNodePdSepTestCaseBase,
-)
 from sglang.test.ascend.e2e.test_npu_multi_node_utils import (
     NIC_NAME,
     get_mooncake_master_server_address,
 )
 from sglang.test.ascend.e2e.test_npu_performance_utils import (
     DEEPSEEK_V4_FLASH_0731_W8A8_MODEL_PATH,
+    TestNpuPerfMultiNodePdSepTestCaseBase,
     assert_metrics,
     run_bench_serving,
 )
@@ -19,6 +17,7 @@ from sglang.test.ascend.test_ascend_utils import (
     write_memfabric_tent_conf,
 )
 from sglang.test.ci.ci_register import register_npu_ci
+from sglang.test.kits.basic_decode_correctness_kit import BasicDecodeCorrectnessMixin
 
 register_npu_ci(
     est_time=3800,
@@ -207,36 +206,12 @@ DEEPSEEK_V4_FLASH_0731_W8A8_PD_SEP_DECODE_ARGS = [
     6,
 ]
 
-# Generation config for Think High mode (thinking=true, reasoning_effort=high).
-DEEPSEEK_V4_FLASH_0731_W8A8_GENERATION_CONFIG_HIGH = {
-    "max_tokens": 125000,
-    "top_p": 1,
-    "temperature": 1,
-    "n": 1,
-    "extra_body": {
-        "chat_template_kwargs": {"thinking": True, "reasoning_effort": "high"}
-    },
-}
-
 
 class TestNPUDeepSeekV4Flash0731W8A8PDSEPMooncake(
-    TestNpuAccuracyMultiNodePdSepTestCaseBase
+    BasicDecodeCorrectnessMixin, TestNpuPerfMultiNodePdSepTestCaseBase
 ):
-    """Test NPU accuracy and L2/L3 cache hit rate for DSV4-Flash W8A8 16p 1P1D."""
+    """Test NPU L2/L3 cache hit rate for DSV4-Flash W8A8 16p 1P1D."""
 
-    # (reference: Flash W8A8 GPQA Diamond baseline is 0.874).
-    accuracy = 0.874
-    datasets = ["gpqa_diamond"]
-    # A single attempt: gsm8k's 3-retry budget would exceed the step timeout.
-    max_retries = 1
-    # Weekday nightly overrides this to gsm8k (baseline is provisional).
-    dataset_baselines = {
-        "gsm8k": 0.90,
-    }
-    generation_config = DEEPSEEK_V4_FLASH_0731_W8A8_GENERATION_CONFIG_HIGH
-    eval_batch_size = 128
-    # Use a subset of GPQA Diamond (198 questions) to cut the step runtime.
-    limit = 1
     # L2 host and L3 storage traffic must both be non-zero in the hit-rate test.
     min_hit_rate_pcts = {"host": 0, "storage": 0}
 
@@ -297,10 +272,6 @@ class TestNPUDeepSeekV4Flash0731W8A8PDSEPMooncake(
             "router_envs": {},
         }
         super().setUpClass()
-
-    def test_npu_deepseek_v4_flash_0731_w8a8_pd_sep_gpqa_high(self):
-        """Run NPU accuracy test for DSV4-Flash-0731 PD-Sep GPQA High mode."""
-        self.run_accuracy()
 
     def test_npu_deepseek_v4_flash_0731_w8a8_1p1d_16p_l2_l3_hit_rate(self):
         """Run the 32k GSP bench; assert_metrics checks the host and storage hit rates"""
