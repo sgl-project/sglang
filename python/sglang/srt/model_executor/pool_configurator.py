@@ -1407,7 +1407,8 @@ class DSV4PoolConfigurator(MemoryPoolConfigurator):
             use_bf16_indexer=self._npu_low_ratio_bf16,
         )
 
-        # Resolve backend row widths once this stage's KV owners are known.
+        # Resolve Ascend KV row widths from the allocation layouts once this
+        # stage's compressed KV owners are known.
         self._init_row_bytes(cfg.compress_ratios)
 
         # kvc.sliding_window_size is None on a runner without SWA layers.
@@ -1578,7 +1579,11 @@ class DSV4PoolConfigurator(MemoryPoolConfigurator):
                 )
 
     def _init_row_bytes(self, model_ratios: list[int]) -> None:
-        """Allow a backend configurator to apply its physical row widths."""
+        """Keep the default KV and C4 indexer row widths.
+
+        The Ascend NPU configurator overrides this method to use the widths
+        of its allocation layouts before calculating the pool budget.
+        """
 
     def num_layers(self, ratio: int) -> int:
         """Layers of this stage owning ratio's compressed storage."""
