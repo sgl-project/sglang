@@ -1271,7 +1271,8 @@ class TokenizerManagerScoreMixin:
         """Extract logprobs for label_token_ids from (logprob, token_id, text) tuples."""
         logprobs = {}
         if logprobs_data:
+            selected_labels = set(label_token_ids)
             for logprob, token_id, _ in logprobs_data:
-                if token_id in label_token_ids:
+                if token_id in selected_labels:
                     logprobs[token_id] = logprob
         return logprobs

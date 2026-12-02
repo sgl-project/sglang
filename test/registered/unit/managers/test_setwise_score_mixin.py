@@ -427,6 +427,20 @@ class TestGenerationSetwiseResults(CustomTestCase):
         self.assertAlmostEqual(res.scores[0][0][0], math.exp(-0.1), places=5)
         self.assertEqual(res.scores[0][0][1], 0.0)
 
+    def test_generation_label_subset_follows_candidate_order(self):
+        row = [(-2.0, 10, None), (0.0, 99, None), (-1.0, 20, None)]
+        result = self._result([row])
+        res = self.h._process_single_item_scoring_results(
+            [result],
+            label_token_ids=[[20, 30, 10]],
+            apply_softmax=True,
+            per_item_matrix=True,
+        )
+        first, missing, last = res.scores[0][0]
+        self.assertEqual(missing, 0.0)
+        self.assertAlmostEqual(first, 1 / (1 + math.exp(-1)))
+        self.assertAlmostEqual(last, 1 - first)
+
     def test_generation_setwise_empty_logprobs_raises(self):
         # No anchor logprobs -> hard error (a missing anchor would silently drop
         # that item's scores).
