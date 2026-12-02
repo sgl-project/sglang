@@ -14,21 +14,47 @@ except ImportError:
 _FLASHINFER_NORM_SUPPORTED_DTYPES = {torch.float16, torch.bfloat16}
 
 
-def _check_norm_alignment(*tensors: torch.Tensor) -> None:
-    if torch.compiler.is_dynamo_compiling():
-        return
+def _check_norm_alignment(*tensors: Optional[torch.Tensor]) -> None:
+    # Called only for nonempty external inputs after metadata validation.
     for t in tensors:
-        if t.numel() == 0:
+        if t is None:
             continue
         align_bytes = math.gcd(16, t.shape[-1] * t.element_size())
         if t.data_ptr() % align_bytes != 0:
             raise ValueError(
                 f"Tensor data pointer must be {align_bytes}-byte aligned for vectorized norm"
             )
-        if t.ndim >= 2 and (t.stride(-2) * t.element_size()) % align_bytes != 0:
-            raise ValueError(
-                f"Tensor row stride must be a multiple of {align_bytes} bytes for vectorized norm"
-            )
+        for size, stride in zip(t.shape[:-1], t.stride()[:-1]):
+            if size > 1 and (stride * t.element_size()) % align_bytes != 0:
+                raise ValueError(
+                    f"Tensor row stride must be a multiple of {align_bytes} bytes for vectorized norm"
+                )
+
+
+def _check_external_norm_inputs(input, weight, other, *, fused=False):
+    # FlashInfer bypasses SGLang's native registration. Validate metadata before
+    # either its launch or the empty-input return; no CUDA work is needed here.
+    if input.ndim not in ((2,) if fused else (2, 3)) or weight.ndim != 1:
+        raise ValueError(
+            "input must be 2D (or 3D for non-fused norm) and weight must be 1D"
+        )
+    if weight.shape[0] != input.shape[-1]:
+        raise ValueError("weight size must match the hidden size")
+    if (fused and other is None) or (other is not None and other.shape != input.shape):
+        raise ValueError("output/residual must have the same shape as input")
+    for name, tensor in (
+        ("input", input),
+        ("weight", weight),
+        ("residual" if fused else "output", other),
+    ):
+        if tensor is None:
+            continue
+        if not tensor.is_cuda or tensor.device != input.device:
+            raise ValueError(f"{name} must be on the same CUDA device as input")
+        if tensor.dtype != input.dtype:
+            raise ValueError(f"{name} must have the same dtype as input")
+        if tensor.stride(-1) != 1:
+            raise ValueError(f"{name} must be contiguous in the last dimension")
 
 
 def _rmsnorm_internal(
@@ -40,9 +66,6 @@ def _rmsnorm_internal(
 ) -> torch.Tensor:
     if out is None:
         out = torch.empty_like(input)
-    if not torch.compiler.is_dynamo_compiling() and input.numel() == 0:
-        return out
-    _check_norm_alignment(input, weight, out)
     if enable_pdl is None:
         enable_pdl = is_arch_support_pdl()
     torch.ops.sgl_kernel.rmsnorm.default(out, input, weight, eps, enable_pdl)
@@ -56,9 +79,6 @@ def _fused_add_rmsnorm_internal(
     eps: float,
     enable_pdl: Optional[bool],
 ) -> None:
-    if not torch.compiler.is_dynamo_compiling() and input.numel() == 0:
-        return
-    _check_norm_alignment(input, residual, weight)
     if enable_pdl is None:
         enable_pdl = is_arch_support_pdl()
     torch.ops.sgl_kernel.fused_add_rmsnorm.default(
@@ -75,9 +95,6 @@ def _gemma_rmsnorm_internal(
 ) -> torch.Tensor:
     if out is None:
         out = torch.empty_like(input)
-    if not torch.compiler.is_dynamo_compiling() and input.numel() == 0:
-        return out
-    _check_norm_alignment(input, weight, out)
     if enable_pdl is None:
         enable_pdl = is_arch_support_pdl()
     torch.ops.sgl_kernel.gemma_rmsnorm.default(out, input, weight, eps, enable_pdl)
@@ -91,9 +108,6 @@ def _gemma_fused_add_rmsnorm_internal(
     eps: float,
     enable_pdl: Optional[bool],
 ) -> None:
-    if not torch.compiler.is_dynamo_compiling() and input.numel() == 0:
-        return
-    _check_norm_alignment(input, residual, weight)
     if enable_pdl is None:
         enable_pdl = is_arch_support_pdl()
     torch.ops.sgl_kernel.gemma_fused_add_rmsnorm.default(
@@ -147,6 +161,10 @@ def rmsnorm(
         and input.dtype in _FLASHINFER_NORM_SUPPORTED_DTYPES
         and not torch.compiler.is_dynamo_compiling()
     ):
+        _check_external_norm_inputs(input, weight, out)
+        if input.numel() == 0:
+            return torch.empty_like(input) if out is None else out
+        _check_norm_alignment(input, weight, out)
         return _flashinfer_norm.rmsnorm(input, weight, eps, out, enable_pdl)
     else:
         return _rmsnorm_internal(input, weight, eps, out, enable_pdl)
@@ -187,6 +205,10 @@ def fused_add_rmsnorm(
         and input.dtype in _FLASHINFER_NORM_SUPPORTED_DTYPES
         and not torch.compiler.is_dynamo_compiling()
     ):
+        _check_external_norm_inputs(input, weight, residual, fused=True)
+        if input.numel() == 0:
+            return
+        _check_norm_alignment(input, residual, weight)
         _flashinfer_norm.fused_add_rmsnorm(input, residual, weight, eps, enable_pdl)
     else:
         _fused_add_rmsnorm_internal(input, residual, weight, eps, enable_pdl)
@@ -228,6 +250,10 @@ def gemma_rmsnorm(
         and input.dtype in _FLASHINFER_NORM_SUPPORTED_DTYPES
         and not torch.compiler.is_dynamo_compiling()
     ):
+        _check_external_norm_inputs(input, weight, out)
+        if input.numel() == 0:
+            return torch.empty_like(input) if out is None else out
+        _check_norm_alignment(input, weight, out)
         return _flashinfer_norm.gemma_rmsnorm(input, weight, eps, out, enable_pdl)
     else:
         return _gemma_rmsnorm_internal(input, weight, eps, out, enable_pdl)
@@ -268,6 +294,10 @@ def gemma_fused_add_rmsnorm(
         and input.dtype in _FLASHINFER_NORM_SUPPORTED_DTYPES
         and not torch.compiler.is_dynamo_compiling()
     ):
+        _check_external_norm_inputs(input, weight, residual, fused=True)
+        if input.numel() == 0:
+            return
+        _check_norm_alignment(input, residual, weight)
         _flashinfer_norm.gemma_fused_add_rmsnorm(
             input, residual, weight, eps, enable_pdl
         )

@@ -37,6 +37,11 @@ void sgl_fused_add_rmsnorm(
   CHECK_EQ(input.size(0), residual.size(0));
   CHECK_EQ(input.size(1), residual.size(1));
   CHECK_EQ(input.size(1), weight.size(0));
+  TORCH_CHECK(
+      input.scalar_type() == at::kHalf || input.scalar_type() == at::kBFloat16 || input.scalar_type() == at::kFloat,
+      "input must have dtype float16, bfloat16 or float32");
+  TORCH_CHECK(residual.scalar_type() == input.scalar_type(), "residual must have the same dtype as input");
+  TORCH_CHECK(weight.scalar_type() == input.scalar_type(), "weight must have the same dtype as input");
   unsigned int batch_size = input.size(0);
   unsigned int hidden_size = input.size(1);
   if (batch_size == 0 || hidden_size == 0) {
