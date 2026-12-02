@@ -29,6 +29,7 @@ from sglang.srt.managers.scheduler_components.request_list import (
 )
 from sglang.srt.mem_cache.kv.alloc.id_space import IdSpaceKind
 from sglang.srt.mem_cache.kv.router import PlainPoolRouter
+from sglang.srt.runtime_context import get_context
 from sglang.test.ci.ci_register import register_amd_ci, register_cuda_ci
 from sglang.test.scheduler_test_utils import FakeReq, release_only_retirer
 
@@ -477,6 +478,9 @@ class TestGetNewPrebuiltBatchChecksum(unittest.TestCase):
         if not torch.cuda.is_available():
             self.skipTest("CUDA not available")
         self.device = torch.device("cuda:0")
+        self.enterContext(
+            get_context().override_server_args(disable_overlap_schedule=True)
+        )
         self.num_pages = 8
         self.kv = _make_kv(num_layers=2, num_pages=self.num_pages, page_elems=32)
         self.item_len = 32 * 2

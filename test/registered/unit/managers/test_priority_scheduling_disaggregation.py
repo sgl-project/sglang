@@ -897,7 +897,10 @@ class TestDecodePrebuilt(unittest.TestCase):
         # The code under test reads its config from the bags.
         reset_context()
         self.addCleanup(reset_context)
-        publish(ServerArgs(model_path="dummy"), role="tokenizer")
+        publish(
+            ServerArgs(model_path="dummy", disable_overlap_schedule=True),
+            role="tokenizer",
+        )
 
     def _new_scheduler(self) -> Scheduler:
         scheduler = Scheduler.__new__(Scheduler)

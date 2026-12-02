@@ -828,8 +828,8 @@ class DFlashWorkerV2(BaseSpecWorker):
         # one; built before the KV pools are sized, so its allocations come out of the KV
         # budget.
         self._runtime = bind_dflash_runtime(self, target_model)
-        # Side stream only where KV frees wait on it (the overlap launch's readback;
-        # no unified memory or HiCache), and beside a bound runtime if it joins the aux.
+        # Side stream only where KV frees wait on it (overlap scheduler, no unified
+        # memory or HiCache), and beside a bound runtime only if it joins the aux.
         self._aux_overlap = (
             self._use_aux_graph
             and (self._runtime is None or "join_aux" in self._runtime.bindings)

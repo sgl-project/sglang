@@ -701,9 +701,8 @@ class Scheduler(
                 cache_controller.write_fence_stream = (
                     self.tp_worker.model_runner.forward_stream
                 )
-                # The overlap loop rules out a current-stream writer into a freed
-                # slot (a Mamba no_buffer state copy), so the write-back fences
-                # only forward_stream.
+                # Overlap only: under PP a Mamba no_buffer state copy can still
+                # write a freed slot on the current stream.
                 cache_controller.forward_on_fence_stream = (
                     get_schedule().launches_before_result
                 )
@@ -1128,7 +1127,7 @@ class Scheduler(
             nccl_port=self.nccl_port,
             sampling_barrier=(
                 self._sampling_barrier
-                if self.enable_overlap
+                if get_schedule().launches_before_result
                 and self.spec_algorithm.supports_sampling_barrier()
                 else None
             ),
@@ -1859,8 +1858,7 @@ class Scheduler(
         # A scheduler that runs ahead of forwards gets its own stream so its
         # work does not queue behind them; otherwise both share one stream.
         self.forward_stream = model_runner.forward_stream
-        # MLX overlaps with mx.async_eval, not torch streams.
-        if get_schedule().runs_ahead_of_forwards and not use_mlx():
+        if get_schedule().runs_ahead_of_forwards:
             self.schedule_stream = torch.get_device_module(model_runner.device).Stream(
                 priority=envs.SGLANG_PLB_STREAM_PRIORITY.get()
             )
@@ -5523,8 +5521,13 @@ class Scheduler(
         # List (not tuple) so that workers can register additional refs via
         # GenerationBatchResult.extra_keep_alive_refs after forward returns.
         self.batch_record_buf[self.batch_record_ct] = [batch, attr_snapshot]
-        if retired is not None and self.uocr_runtime is not None:
-            self.uocr_runtime.release_retired_snapshot(retired)
+        if (
+            retired is not None
+            and self.uocr_runtime is not None
+            and self.uocr_runtime.overlap_release is not None
+        ):
+            # Dropping the last refs can free large multimodal tensors; do it off-thread.
+            self.uocr_runtime.overlap_release.defer(retired)
 
     @contextmanager
     def _forward_isolation(self, batch: ScheduleBatch, *, overlap: bool):
@@ -7492,7 +7495,6 @@ def _dispatch_event_loop_once(scheduler: Scheduler):
     # A PD role switch can select a different loop on the same scheduler.
     scheduler.enable_continuous_input_polling = False
     scheduler.enable_skip_finishing_decode = False
-    # The overlap loops are the ones that launch a step before the last result.
     overlap = get_schedule().launches_before_result
     disaggregation_mode: DisaggregationMode = scheduler.disaggregation_mode
     if disaggregation_mode == DisaggregationMode.NULL:

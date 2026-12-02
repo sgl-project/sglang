@@ -26,13 +26,14 @@ class Schedule(msgspec.Struct):
     # ---- derived: computed at publish from the leaves below.
     launches_before_result = Derived(
         fn="sglang.srt.arg_groups.model_override_base.launches_before_result_of",
-        doc="Whether a request's next step launches before its previous result "
-        "is processed, so a finished request may still have a forward in flight.",
+        doc="Whether a request's previous step may still be in flight when it is "
+        "scheduled again (the torch overlap loop), so a finished request may still "
+        "have a forward in flight.",
     )
     runs_ahead_of_forwards = Derived(
         fn="sglang.srt.arg_groups.model_override_base.runs_ahead_of_forwards_of",
-        doc="Whether an earlier forward may still be unprocessed while the "
-        "scheduler builds the next batch.",
+        doc="Whether launched steps may still be in flight while the scheduler "
+        "builds the next batch (the torch overlap and PP loops).",
     )
 
     # -------------------------------------------------------------------------

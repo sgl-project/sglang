@@ -284,17 +284,9 @@ def launches_before_result_of(cfg: Any) -> bool:
 
 
 def runs_ahead_of_forwards_of(cfg: Any) -> bool:
-    """`runs_ahead_of_forwards`: the overlap and PP loops, and MLX's own overlap
-    loop, which the scheduler picks outside PD disaggregation only."""
-    from sglang.srt.hardware_backend.mlx.runtime import use_mlx
-
-    if cfg.pp_size > 1 or launches_before_result_of(cfg):
-        return True
-    return (
-        use_mlx()
-        and not cfg.disable_overlap_schedule
-        and cfg.disaggregation_mode == "null"
-    )
+    """`runs_ahead_of_forwards`: the torch overlap and PP loops. MLX's overlap
+    loop is not covered, as for `launches_before_result`."""
+    return cfg.pp_size > 1 or launches_before_result_of(cfg)
 
 
 def decode_state_free_radix_of(cfg: Any) -> bool:

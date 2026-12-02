@@ -1281,7 +1281,6 @@ def block_accept_tokens(candidates, num_correct_drafts, bonus_tokens):
 
 def validate_dflash_request(req: Req, bound_runtime: bool) -> Optional[str]:
     """bound_runtime is the same on every rank, so every rank rejects alike."""
-    # The overlap launch path does not carry hidden states for DFLASH yet.
     if get_schedule().launches_before_result and req.return_hidden_states:
         return "DFLASH speculative decoding does not support return_hidden_states yet."
 

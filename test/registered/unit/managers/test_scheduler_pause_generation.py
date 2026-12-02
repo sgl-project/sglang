@@ -105,13 +105,16 @@ class TestSchedulerPauseGeneration(CustomTestCase):
         publish(ServerArgs(model_path="dummy"), role="test")
         self.addCleanup(reset_context)
 
+    def _publish_overlap(self, overlap: bool) -> None:
+        self.enterContext(
+            get_context().override_server_args(disable_overlap_schedule=not overlap)
+        )
+
     def _new_scheduler(self) -> Scheduler:
         scheduler = Scheduler.__new__(Scheduler)
         scheduler.pause_state = PauseState()
         scheduler.enable_skip_finishing_decode = False
-        self.enterContext(
-            get_context().override_server_args(disable_overlap_schedule=True)
-        )
+        self._publish_overlap(False)
         scheduler.enable_overlap_mlx = False
         scheduler.last_batch = None
         scheduler.cur_batch_for_debug = None
@@ -310,9 +313,7 @@ class TestSchedulerPauseGeneration(CustomTestCase):
         # Records the pause time busy accounting sees, up to `now`, while the held
         # result drains.
         seen = []
-        self.enterContext(
-            get_context().override_server_args(disable_overlap_schedule=False)
-        )
+        self._publish_overlap(True)
         scheduler.last_batch = MagicMock()
         scheduler.result_queue = deque([(MagicMock(), MagicMock())])
         scheduler.process_batch_result = lambda batch, result: seen.append(
@@ -358,9 +359,7 @@ class TestSchedulerPauseGeneration(CustomTestCase):
         original_cur_batch = scheduler.cur_batch_for_debug
         original_chunked_req = scheduler.chunked_req
 
-        self.enterContext(
-            get_context().override_server_args(disable_overlap_schedule=False)
-        )
+        self._publish_overlap(True)
         scheduler.last_batch.forward_mode.is_extend.return_value = True
         scheduler.result_queue = deque([(MagicMock(), MagicMock())])
 
@@ -634,9 +633,7 @@ class TestSchedulerPauseGeneration(CustomTestCase):
     def test_retract_drain_happens_once_before_release(self):
         """retract with overlap drains the result_queue once before releasing reqs."""
         scheduler = self._new_scheduler()
-        self.enterContext(
-            get_context().override_server_args(disable_overlap_schedule=False)
-        )
+        self._publish_overlap(True)
         last_req = self._make_req("last")
         scheduler.running_batch = ScheduleBatch(reqs=[])
         scheduler.last_batch = self._make_batch(
@@ -692,9 +689,7 @@ class TestSchedulerPauseGeneration(CustomTestCase):
         ):
             with self.subTest(mode=mode):
                 scheduler = self._new_scheduler()
-                self.enterContext(
-                    get_context().override_server_args(disable_overlap_schedule=False)
-                )
+                self._publish_overlap(True)
                 scheduler.disaggregation_mode = mode
                 batch = ScheduleBatch(reqs=[], forward_mode=ForwardMode.EXTEND)
                 result = SimpleNamespace(delay_sample_func=None)

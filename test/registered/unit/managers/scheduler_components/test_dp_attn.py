@@ -157,8 +157,7 @@ class TestDPBalanceStats(CustomTestCase):
             "normal": (False, True, _DEVICE_GROUP),
             "overlap": (True, False, _CPU_GROUP),
             "pp2": (True, True, _CPU_GROUP),
-            "mlx_overlap": (True, False, _CPU_GROUP),
-            "mlx_pd": (False, False, _CPU_GROUP),
+            "mlx_overlap": (False, False, _CPU_GROUP),
         }
         for name, (runs_ahead, overlap_off, group) in loops.items():
             with (

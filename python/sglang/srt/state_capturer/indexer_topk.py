@@ -43,7 +43,6 @@ class IndexerTopkCapturer(BaseTopkCapturer):
             topk_size=self.index_topk,
             device=device,
             name="indexer_topk",
-            # The overlap launch copies the capture to the host with its result.
             no_copy_to_cpu=get_schedule().launches_before_result,
         )
 

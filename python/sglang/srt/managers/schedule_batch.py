@@ -2074,7 +2074,6 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
                     and not self.tree_cache.supports_prefix_sharing()
                 ):
                     pre_len = self.prefix_lens[idx]
-                    # The overlap loop's one-chunk lag; PP's chunk lag is not modeled yet.
                     if get_schedule().launches_before_result:
                         # In chunked prefill case, when the second extend batch is scheduling, the first extend batch is still running, so we cannot evict swa tokens
                         if req.extend_batch_idx < 2:
@@ -2103,7 +2102,6 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
                     # be in flight.
                     pre_len = self.prefix_lens[idx]
                     chunk = get_schedule().chunked_prefill_size
-                    # The overlap loop's one-chunk lag; PP's chunk lag is not modeled yet.
                     if get_schedule().launches_before_result and chunk > 0:
                         pre_len -= chunk
                     self._evict_swa(req, pre_len)

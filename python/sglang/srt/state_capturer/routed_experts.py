@@ -115,8 +115,7 @@ class RoutedExpertsCapturer(BaseTopkCapturer):
             topk_size=topk_size,
             device=device,
             name="routed_experts",
-            # The overlap launch copies the rows to the host with its result; under
-            # PP they ride to the next stage instead.
+            # Under PP the rows ride to the next stage instead of the host cache.
             no_copy_to_cpu=get_schedule().launches_before_result or self.is_pipelined,
             device_topk_size=topk_size + num_fused_shared_experts,
             # Other ranks compute the same ids (or join the gather below) and

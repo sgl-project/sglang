@@ -1184,7 +1184,6 @@ def compute_swa_request_cap(
             + (window + page_size) * get_disagg().disaggregation_decode_extra_slots
         )
     else:
-        # The overlap loop's one-chunk eviction lag; PP's chunk lag is not modeled yet.
         chunks_in_flight = 1 if get_schedule().disable_overlap_schedule else 2
         return (
             per_request * num_reqs
