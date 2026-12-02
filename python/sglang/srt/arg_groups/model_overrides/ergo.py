@@ -34,16 +34,30 @@ def _ergo_overrides(server_args: Any, hf_config: Any) -> dict:
         tok = get_tokenizer(cfg.tokenizer_path or cfg.model_path, **tkw)
         has_cp = getattr(tok, "control_protocol", None) is not None
         overrides["enable_strict_thinking"] = has_cp
-    quant = cfg.quantization or get_quantization_config(hf_config)
+    quantization = cfg.quantization or get_quantization_config(hf_config)
+    platform = get_platform()
+    on_hip = platform.is_hip
     if cfg.moe_runner_backend == "auto":
-        overrides["moe_runner_backend"] = "deep_gemm"
-    if quant == "mxfp4" and not get_platform().is_sm100:
+        overrides["moe_runner_backend"] = "aiter" if on_hip else "deep_gemm"
+    if quantization == "mxfp4" and not (platform.is_sm100 or on_hip):
         raise ValueError("Ergo with --quantization mxfp4 requires a Blackwell GPU.")
     a2a_backend = cfg.moe_a2a_backend or "none"
     a2a_explicit = server_args.moe_a2a_backend is not None
+    if on_hip:
+        runner = overrides.get("moe_runner_backend", cfg.moe_runner_backend)
+        if quantization != "mxfp4" or runner != "aiter":
+            raise ValueError(
+                "Ergo on ROCm requires MXFP4 experts on --moe-runner-backend "
+                f"aiter; got quantization={quantization!r}, runner={runner!r}."
+            )
+        if a2a_backend != "none":
+            raise ValueError(
+                "Ergo on ROCm requires --moe-a2a-backend none "
+                f"(all-reduce EP); got {a2a_backend!r}."
+            )
     if cfg.ep_size > 1:
         if a2a_backend == "none":
-            if not a2a_explicit:
+            if not a2a_explicit and not on_hip:
                 overrides["moe_a2a_backend"] = "deepep_v2"
         elif a2a_backend != "deepep_v2":
             raise ValueError(

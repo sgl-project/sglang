@@ -254,8 +254,9 @@ class ErgoMoEFeedForward(nn.Module):
         self.first_local_expert_id = p.moe_ep_rank * n_loc
         self.end_local_expert_id = self.first_local_expert_id + n_loc
         self.global_topk_ids = (
-            get_moe_runner_backend().is_flashinfer_mxfp4() and p.moe_ep_size > 1
-        )
+            get_moe_runner_backend().is_flashinfer_mxfp4()
+            or get_moe_runner_backend().is_aiter()
+        ) and p.moe_ep_size > 1
         self.gate_kernel = nn.Parameter(torch.empty(ne, h, dtype=torch.bfloat16))
         self.router_bias = nn.Parameter(torch.empty(ne, dtype=torch.float32))
         tk = {"top_k": c.num_experts_per_tok, "layer_id": lid, "renormalize": True}
