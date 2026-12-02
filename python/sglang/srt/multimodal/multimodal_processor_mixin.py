@@ -247,6 +247,20 @@ class MultimodalProcessorMixin:
         raise error from cause
 
     @staticmethod
+    def _chosen_load_kwargs(
+        *,
+        video_decode_device: Optional[str],
+        gpu_image_decode: Optional[GPUImageDecodeMode],
+    ) -> dict:
+        # Legacy loader overrides predate these arguments, so only chosen ones are sent.
+        load_kwargs = {}
+        if video_decode_device is not None:
+            load_kwargs["video_decode_device"] = video_decode_device
+        if gpu_image_decode is not None:
+            load_kwargs["gpu_image_decode"] = gpu_image_decode
+        return load_kwargs
+
+    @staticmethod
     def _get_preprocessed_input_format(data):
         """returns the detailed format if the provided data is already preprocessed.
         returns none if the provided data is not preprocessed
@@ -296,12 +310,9 @@ class MultimodalProcessorMixin:
             )
             return futures
 
-        # Legacy loader overrides predate these arguments, so only chosen ones are sent.
-        load_kwargs = {}
-        if video_decode_device is not None:
-            load_kwargs["video_decode_device"] = video_decode_device
-        if gpu_image_decode is not None:
-            load_kwargs["gpu_image_decode"] = gpu_image_decode
+        load_kwargs = self._chosen_load_kwargs(
+            video_decode_device=video_decode_device, gpu_image_decode=gpu_image_decode
+        )
         for idx, data in enumerate(data_list):
             logger.debug(
                 "[_submit_mm_data_loading_tasks_simple] submit load task: "

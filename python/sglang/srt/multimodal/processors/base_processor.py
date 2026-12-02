@@ -248,6 +248,8 @@ class BaseMultimodalProcessor(MultimodalProcessorMixin, ABC):
     # Placeholder tokens that the loader matches per modality; a processor without
     # them reads media its own way, so callers cannot tell which media it reads.
     mm_tokens: Optional[MultimodalSpecialTokens] = None
+    # Video decode device for the loaders; None keeps the class's video placement.
+    _video_decode_device: Optional[str] = None
 
     def __init__(
         self, hf_config, server_args, _processor, transport_mode, *args, **kwargs
@@ -281,9 +283,11 @@ class BaseMultimodalProcessor(MultimodalProcessorMixin, ABC):
         MultimodalProcessorMixin._initialize_processor(
             self, hf_config, _processor, processor_config=processor_config
         )
-        # nvJPEG would allocate on the GPU that CPU preprocessing keeps free.
+        # nvJPEG and GPU video decode would allocate on the GPU that CPU
+        # preprocessing keeps free.
         if get_mm().mm_preprocessing_device == "cpu":
             self.gpu_image_decode = False
+            self._video_decode_device = "cpu"
         self._cpu_executor_lock = threading.Lock()
         self.cpu_executor = self._create_cpu_executor()
 
@@ -846,7 +850,10 @@ class BaseMultimodalProcessor(MultimodalProcessorMixin, ABC):
                         frame_count_limit,
                         audio_sample_rate,
                         discard_alpha_channel,
-                        gpu_image_decode=self.gpu_image_decode,
+                        **self._chosen_load_kwargs(
+                            video_decode_device=self._video_decode_device,
+                            gpu_image_decode=self.gpu_image_decode,
+                        ),
                     )
                 )
                 task_info.append((modality, data, frame_count_limit))
@@ -1000,6 +1007,7 @@ class BaseMultimodalProcessor(MultimodalProcessorMixin, ABC):
             audio_data,
             audio_sample_rate=audio_sample_rate,
             discard_alpha_channel=discard_alpha_channel,
+            video_decode_device=self._video_decode_device,
             gpu_image_decode=self.gpu_image_decode,
         )
 

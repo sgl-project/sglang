@@ -616,6 +616,11 @@ def validate_mm_preprocessing_device(cfg: Any) -> None:
             "--mm-preprocessing-device=cuda requires --device=cuda; "
             f"the server device is {cfg.device!r}."
         )
+    if cfg.mm_preprocessing_device == "cuda" and cfg.rl_on_policy_target is not None:
+        raise ValueError(
+            "--mm-preprocessing-device=cuda conflicts with --rl-on-policy-target, "
+            "which preprocesses on CPU to match the trainer."
+        )
 
 
 def validate_buckets_rule(arg_name: str, buckets_rule: List[str]):

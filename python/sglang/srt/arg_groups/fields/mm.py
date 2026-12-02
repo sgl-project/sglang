@@ -177,8 +177,9 @@ class Mm(msgspec.Struct):
         Literal["auto", "cpu", "cuda"],
         "Device for fast visual (image and video) preprocessing, which runs in "
         "the tokenizer process. 'auto' preserves platform defaults. 'cpu' runs "
-        "shared HF preprocessing and JPEG decode on CPU without changing the "
-        "image processor backend. 'cuda' selects the serving GPU. Model-specific "
+        "shared HF preprocessing and JPEG and video decode on CPU without "
+        "changing the image processor backend. 'cuda' selects the serving GPU "
+        "and cannot be combined with --rl-on-policy-target. Model-specific "
         "video placement still takes precedence. Custom processors and GPU "
         "feature transports may still use CUDA; this is not a VRAM limit.",
     ] = "auto"

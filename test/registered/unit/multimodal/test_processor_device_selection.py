@@ -8,6 +8,7 @@ process-wide device, which the encode-server DP workers cannot express), and
 
 import asyncio
 import unittest
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import nullcontext
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
@@ -16,7 +17,10 @@ import torch
 from transformers import BaseImageProcessor, PreTrainedTokenizerFast
 
 from sglang.srt.multimodal.modality import Modality
-from sglang.srt.multimodal.processors.base_processor import BaseMultimodalProcessor
+from sglang.srt.multimodal.processors.base_processor import (
+    BaseMultimodalProcessor,
+    MultimodalSpecialTokens,
+)
 from sglang.srt.multimodal.processors.processor_config import MultimodalProcessorConfig
 from sglang.srt.multimodal.token_space_mm_process.process_strategy import (
     TokenSpaceProcessStrategy,
@@ -41,6 +45,7 @@ from sglang.test.test_utils import CustomTestCase
 register_cpu_ci(est_time=11, suite="base-a-test-cpu")
 
 BASE = "sglang.srt.multimodal.processors.base_processor"
+MIXIN = "sglang.srt.multimodal.multimodal_processor_mixin"
 PLACEMENT = "sglang.srt.multimodal.serving_preprocessing"
 
 
@@ -132,13 +137,40 @@ class TestFastImageProcessorDevice(CustomTestCase):
 
         for bad in ("cpuu", "gpu", ""):
             with self.subTest(setting=bad):
-                cfg = SimpleNamespace(mm_preprocessing_device=bad, device="cuda")
+                cfg = SimpleNamespace(
+                    mm_preprocessing_device=bad, device="cuda", rl_on_policy_target=None
+                )
                 with self.assertRaisesRegex(ValueError, "mm-preprocessing-device"):
                     validate_mm_preprocessing_device(cfg)
         with self.assertRaisesRegex(ValueError, "requires --device=cuda"):
             validate_mm_preprocessing_device(
-                SimpleNamespace(mm_preprocessing_device="cuda", device="cpu")
+                SimpleNamespace(
+                    mm_preprocessing_device="cuda",
+                    device="cpu",
+                    rl_on_policy_target=None,
+                )
             )
+
+    def test_rl_on_policy_target_keeps_preprocessing_on_cpu(self):
+        """Trainer parity needs CPU preprocessing: an explicit `cuda` is
+        rejected at startup, and the device decision still answers CPU when the
+        two meet anyway."""
+        from sglang.srt.arg_groups.validation_hook import (
+            validate_mm_preprocessing_device,
+        )
+
+        with self.assertRaisesRegex(ValueError, "conflicts with --rl-on-policy-target"):
+            validate_mm_preprocessing_device(
+                SimpleNamespace(
+                    mm_preprocessing_device="cuda",
+                    device="cuda",
+                    rl_on_policy_target="fsdp",
+                )
+            )
+        processor = _make(
+            base_gpu_id=3, rl_on_policy_target="fsdp", mm_preprocessing_device="cuda"
+        )
+        self.assertEqual(self._device(processor), "cpu")
 
     def test_setting_changes_the_artifact_fingerprint(self):
         """Artifacts preprocessed on CPU and GPU may differ numerically, so a
@@ -241,7 +273,50 @@ class TestPreprocessingCompetesWithTheScheduler(CustomTestCase):
                     )
 
 
-class TestGpuImageDecode(CustomTestCase):
+class TestCpuDecode(CustomTestCase):
+    def setUp(self):
+        reset_context()
+        self.addCleanup(reset_context)
+
+    def test_loader_overrides_forward_the_cpu_decode_choice(self):
+        """EmbeddingGemma2 overrides the per-item loader; its old signature
+        rejected the decode arguments, so every image or video request failed
+        once the shared loaders sent them."""
+        from sglang.srt.multimodal.processors.embedding_gemma2 import (
+            EmbeddingGemma2SGLangProcessor,
+        )
+
+        tokens = MultimodalSpecialTokens(
+            image_token="<image>", video_token="<video>"
+        ).build(None)
+        image = SimpleNamespace(mode="RGB", load=lambda: None)
+        for cls in (_StubProcessor, EmbeddingGemma2SGLangProcessor):
+            for path in ("fast_load_mm_data", "legacy_load_mm_data"):
+                with self.subTest(cls=cls.__name__, path=path):
+                    processor = _make(cls, mm_preprocessing_device="cpu")
+                    processor.gpu_image_decode = False
+                    processor._video_decode_device = "cpu"
+                    processor.io_executor = ThreadPoolExecutor(max_workers=1)
+                    self.addCleanup(processor.io_executor.shutdown)
+                    with (
+                        patch(
+                            f"{MIXIN}.load_image", return_value=(image, None)
+                        ) as load_image,
+                        patch(
+                            f"{MIXIN}.load_video", return_value="frames"
+                        ) as load_video,
+                    ):
+                        asyncio.run(
+                            getattr(processor, path)(
+                                prompt="<image><video>",
+                                multimodal_tokens=tokens,
+                                image_data=["img"],
+                                video_data=["clip"],
+                            )
+                        )
+                    load_image.assert_called_once_with("img", False)
+                    load_video.assert_called_once_with("clip", use_gpu=False)
+
     def test_load_single_item_uses_the_given_decode_mode(self):
         image = SimpleNamespace(mode="RGB", load=lambda: None)
         with patch(
@@ -340,6 +415,35 @@ class TestTokenSpaceDevices(CustomTestCase):
                     )
                 self.assertEqual(process.call_args.kwargs["image_device"], image_device)
                 self.assertEqual(process.call_args.kwargs["video_device"], video_device)
+
+    def test_cpu_setting_preprocesses_and_decodes_media_on_cpu(self):
+        server_args = ServerArgs(
+            model_path="dummy",
+            mm_process_config={},
+            enable_token_space_processor=True,
+            mm_processor_worker_num=1,
+            mm_preprocessing_device="cpu",
+        )
+        publish(server_args, role="test")
+        wrapper = TokenSpaceSGLangProcessor.for_strategy_and_serving_spec(
+            TokenSpaceProcessStrategy, TokenSpaceServingSpec
+        )(
+            None,
+            server_args,
+            PreTrainedTokenizerFast(tokenizer_object=_empty_tokenizer()),
+            None,
+        )
+        self.addCleanup(wrapper.shutdown)
+        wrapper._image_device = "cpu"
+        with patch.object(wrapper._core, "process", AsyncMock()) as process:
+            asyncio.run(
+                wrapper.process_mm_data_async(
+                    image_data=["image"], video_data=["video"], input_ids=[1]
+                )
+            )
+        self.assertEqual(process.call_args.kwargs["image_device"], "cpu")
+        self.assertEqual(process.call_args.kwargs["video_device"], "cpu")
+        self.assertIs(process.call_args.kwargs["gpu_image_decode"], False)
 
     def test_videos_decode_on_cpu_only_when_their_device_is_cpu(self):
         """The decode device can change pixels, so the trainer must decode as rollout did."""

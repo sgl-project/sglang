@@ -38,7 +38,7 @@ These options control different stages; CPU feature transport alone does **not**
 | Option | Controls |
 | --- | --- |
 | `--image-processor-backend` | HF implementation: `auto`, `torchvision`, or `pil`. Torchvision can run on CPU or GPU. |
-| `--mm-preprocessing-device` | Shared HF visual preprocessing: `auto` preserves platform defaults; `cpu` also disables GPU JPEG decode; `cuda` selects the serving GPU. |
+| `--mm-preprocessing-device` | Shared HF visual preprocessing: `auto` preserves platform defaults; `cpu` also disables GPU JPEG and video decode; `cuda` selects the serving GPU. |
 | `--mm-feature-transport` | How prepared features reach the scheduler: CPU memory, CUDA IPC, or CUDA VMM. |
 
 For example, on NVIDIA CUDA, keep torchvision but move Qwen2.5-VL preprocessing to CPU to leave more GPU memory for serving:
