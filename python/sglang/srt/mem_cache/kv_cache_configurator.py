@@ -3418,19 +3418,22 @@ class KVCacheConfigurator:
             and request_slots is not None
             and prefill_max_requests <= request_slots
         )
+        mamba_slack_raise_gb = 0.0
         if (
             self.mambaish_config is not None
             and self.post_capture_kv_active
             and not capped_full_prefill_role
         ):
             # Mamba state is a fixed pre-capture allocation, so it can't ride the ~0 post-capture slack.
-            slack_gb = max(
+            raised_slack_gb = max(
                 slack_gb,
                 pre_capture_activation_reserve_mb(
                     get_device_memory_capacity(self.device)
                 )
                 / 1024,
             )
+            mamba_slack_raise_gb = raised_slack_gb - slack_gb
+            slack_gb = raised_slack_gb
         mm_reservation_gb = mm_runtime_reservation_gb(
             is_multimodal=self.model_config.is_multimodal,
             mm_feature_transport=get_mm().mm_feature_transport,
@@ -3438,6 +3441,10 @@ class KVCacheConfigurator:
         rest_memory = available_gpu_memory - slack_gb - mm_reservation_gb
         if self.mambaish_config is not None and not get_memory().enable_unified_memory:
             rest_memory = self._handle_max_mamba_cache(rest_memory)
+            # The raised slack sized the physical mamba pool; the post-capture KV
+            # pool is only a virtual reservation here and is backed from measured
+            # free memory after capture, so its upper bound keeps that slack.
+            rest_memory += mamba_slack_raise_gb
         rest_memory -= self._dflash_draft_kv_ring_bytes() / (1 << 30)
 
         # Loaded weights (target + draft) can exceed the static budget

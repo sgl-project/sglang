@@ -119,7 +119,15 @@ def compute_post_capture_kv_resize(
             decode_max_bs,
             running_requests,
         )
-    if eager_decode_gap or mambaish_config(model_runner.model_config) is not None:
+    # Breakable prefill graphs replay any request count
+    # (PrefillCudaGraphRunner.can_run_graph), so a mamba-like model's prefill
+    # does not fall back to eager and the measured worst-shape transient covers
+    # it; Full prefill graphs have fixed request slots that batches can exceed.
+    mamba_prefill_eager_tail = (
+        mambaish_config(model_runner.model_config) is not None
+        and get_exec().graph.cuda_graph_config.prefill.backend != Backend.BREAKABLE
+    )
+    if eager_decode_gap or mamba_prefill_eager_tail:
         prefill_max_requests = get_schedule().prefill_max_requests
         request_slots = get_exec().graph.cuda_graph_config.prefill.full_prefill_max_req
         # Every prefill batch fits a captured bucket when batches are capped at the
