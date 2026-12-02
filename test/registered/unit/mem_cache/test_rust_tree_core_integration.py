@@ -1966,6 +1966,7 @@ def test_backup_and_prefetch_storage_identities_match_across_tree_cores(
             kv_event_lora_names=lora_names,
             is_eagle=is_eagle,
         )
+        core.keep_request_cache_salt()  # As a publishing backend does at launch.
         # Two inserts split the path, so the leaf links to a non-root parent.
         parent = _pump_insert(
             core,
@@ -1994,6 +1995,31 @@ def test_backup_and_prefetch_storage_identities_match_across_tree_cores(
         assert core.take_events() == []
         backups[backend] = backup
     assert backups["rust"] == backups["python"]
+
+
+@pytest.mark.parametrize(
+    "events, publishing, kept",
+    [(False, False, False), (True, False, True), (False, True, True)],
+)
+def test_rust_core_keeps_caller_salt_only_for_events_or_a_publishing_backend(
+    events, publishing, kept
+):
+    core = _tree_core(
+        enable_kv_cache_events=events, page_size=2, dynamo_kv_event_format=True
+    )
+    if publishing:
+        core.keep_request_cache_salt()
+    key = RadixKey(
+        array("q", [1, 2, 3, 4]),
+        cache_salt="sglang-mm-v1:00",
+        request_cache_salt="tenant-a",
+    )
+    node = _pump_insert(
+        core, InsertParams(key=key, value=torch.arange(10, 14, dtype=torch.int64))
+    ).last_device_node
+    assert {
+        page.request_cache_salt for page in core.storage_event_metadata(node).values()
+    } == {"tenant-a" if kept else msgspec.UNSET}
 
 
 def test_rust_snapshot_skips_multimodal_routing_spans(monkeypatch):

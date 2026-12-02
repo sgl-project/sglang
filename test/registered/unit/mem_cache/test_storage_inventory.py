@@ -460,6 +460,7 @@ class TestUnifiedRadixCacheEventPlumbing(CustomTestCase):
             ),
             storage_event_metadata=lambda node_id: {"p0": node_id},
             kv_events=MagicMock(enabled=False),
+            keep_request_cache_salt=MagicMock(),
         )
         cache.cache_controller = MagicMock(
             storage_backend=backend, storage_config=SimpleNamespace(dcp_size=1)
@@ -564,6 +565,8 @@ class TestUnifiedRadixCacheEventPlumbing(CustomTestCase):
             with self.subTest(publishes=publishes):
                 cache = self._cache(_RecordingBackend(publishes))
                 self.assertIs(cache.storage_kv_events_enabled, publishes)
+                # Every shard keeps the caller salt the publisher describes.
+                self.assertIs(cache.tree_core.keep_request_cache_salt.called, publishes)
                 # Gone with the backend, e.g. after the shutdown detach.
                 cache.cache_controller.storage_backend = None
                 self.assertFalse(cache.storage_kv_events_enabled)

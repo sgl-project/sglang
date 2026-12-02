@@ -598,9 +598,11 @@ class RustUnifiedTreeCore(UnifiedTreeCoreInterface):
             self.device = torch.device("cpu")
 
         self.enable_kv_cache_events = params.enable_kv_cache_events
-        # Not gated on events: a non-publishing shard still describes its
-        # storage pages, and must give them the publisher's identity.
-        self._emit_request_cache_salt = params.dynamo_kv_event_format
+        # A publishing storage backend also turns this on at launch, for
+        # every shard (keep_request_cache_salt).
+        self._emit_request_cache_salt = (
+            params.enable_kv_cache_events and params.dynamo_kv_event_format
+        )
         has_mamba = TREE_STATE in families
         from sglang.srt.mem_cache.kv_cache_configurator import (
             host_only_mamba_checkpoint,
@@ -952,6 +954,9 @@ class RustUnifiedTreeCore(UnifiedTreeCoreInterface):
             for event in tagged
         ]
         return dict(zip(keys, events, strict=True))
+
+    def keep_request_cache_salt(self) -> None:
+        self._emit_request_cache_salt = self.kv_events.dynamo_format
 
     def all_mamba_values_flatten(self) -> torch.Tensor:
         return self._binding.all_mamba_values_flatten()

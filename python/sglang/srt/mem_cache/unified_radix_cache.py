@@ -831,6 +831,7 @@ class UnifiedRadixCache(BasePrefixCache):
         # Fixed for the worker's lifetime: runtime attach of a publisher is rejected.
         self._storage_event_reducer = StorageEventReducer(backend.kv_event_shard_count)
         self._storage_kv_event_shard_in_range = in_range
+        self.tree_core.keep_request_cache_salt()
 
     @property
     def storage_kv_events_enabled(self) -> bool:

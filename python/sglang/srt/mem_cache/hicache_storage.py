@@ -122,13 +122,14 @@ class HiCacheStorageExtraInfo:
     # (not the lookups) of a prefetch also carry, independent of kv_hints:
     #   "kv_event_metadata": maps each storage page key to the single-page
     #       BlockStored the framework would publish for that page (hash,
-    #       parent, token ids, cache salt, LoRA name), without session or
-    #       multimodal routing labels. A missing page, or an empty map, means
-    #       "do not advertise that page". A prefetch read's map covers the
-    #       hit pages all ranks agreed on. Decode-offload backups and PP > 1
-    #       carry none. In buffer mode, the KV pool's write (with its
-    #       sidecars) or an all-pages pool's write beside a logical KV carries
-    #       it; trailing-window writes carry none.
+    #       parent, token ids, cache salt, LoRA name and, in the Dynamo format,
+    #       the caller's request_cache_salt when it differs from the cache
+    #       salt), without session or multimodal routing labels. A missing
+    #       page, or an empty map, means "do not advertise that page". A
+    #       prefetch read's map covers the hit pages all ranks agreed on.
+    #       Decode-offload backups and PP > 1 carry none. In buffer mode, the
+    #       KV pool's write (with its sidecars) or an all-pages pool's write
+    #       beside a logical KV carries it; trailing-window writes carry none.
     extra_info: Optional[dict] = None
 
 

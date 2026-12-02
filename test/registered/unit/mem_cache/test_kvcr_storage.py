@@ -249,7 +249,10 @@ def _hint_gate(backend, recorder, page_size=2):
     """The UnifiedRadixCache state its kv_hints gate reads, and nothing else."""
     cache = object.__new__(UnifiedRadixCache)
     cache.tree_core = SimpleNamespace(
-        enable_storage=True, page_size=page_size, kv_events=recorder
+        enable_storage=True,
+        page_size=page_size,
+        kv_events=recorder,
+        keep_request_cache_salt=lambda: None,
     )
     cache.cache_controller = SimpleNamespace(
         storage_backend=backend, storage_config=SimpleNamespace(dcp_size=1)
