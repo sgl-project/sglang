@@ -58,7 +58,7 @@ class TestDefaultModelLoader(CustomTestCase):
             with self.subTest(loader=loader_class.__name__):
                 events = []
                 loader = object.__new__(loader_class)
-                loader.load_config = object()
+                loader.load_config = LoadConfig()
                 model = Mock(quant_config=None)
                 model.eval.return_value = model
                 model.load_weights.side_effect = lambda weights: events.append(
@@ -118,6 +118,7 @@ class TestDefaultModelLoader(CustomTestCase):
                     resolved_source=resolved_source,
                     startup_prefetch_started=True,
                     startup_prefetch_active=True,
+                    tensor_filter=None,
                 )
 
 
