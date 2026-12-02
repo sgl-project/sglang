@@ -43,7 +43,12 @@ for _mod, _fn in _HC_NORM_KERNELS:
     )
 del _mod, _fn
 
-for _fn in ("fused_dual_residual_rmsnorm", "fused_rmsnorm"):
+for _fn in (
+    "fused_dual_residual_rmsnorm",
+    "fused_rmsnorm",
+    "fused_qk_rmsnorm_from_qkv",
+    "fused_qk_rmsnorm_rope_kv_from_qkv",
+):
     register_kernel(
         KernelSpec(
             op=f"layernorm.{_fn}",
@@ -185,3 +190,12 @@ for _fn in (
         )
     )
 del _fn
+
+register_kernel(
+    KernelSpec(
+        op="layernorm.ergo_moe_out_norm_residual_norm",
+        backend=KernelBackend.TRITON,
+        target="sglang.kernels.ops.layernorm.ergo_norm_residual:ergo_moe_out_norm_residual_norm",
+        capabilities=CUDA_ONLY,
+    )
+)

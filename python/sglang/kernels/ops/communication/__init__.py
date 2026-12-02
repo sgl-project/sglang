@@ -78,6 +78,17 @@ del _mod, _fn
 
 register_kernel(
     KernelSpec(
+        op="communication.ergo_persistent_experts",
+        backend=KernelBackend.JIT,
+        target="sglang.kernels.ops.communication.ergo_persistent_experts:ergo_persistent_experts",
+        capabilities=frozenset(
+            {CapabilityRequirement.cuda(min_sm=(10, 7), max_sm=(10, 7))}
+        ),
+    )
+)
+
+register_kernel(
+    KernelSpec(
         op="communication.engram_gather_peer",
         backend=KernelBackend.TRITON,
         target="sglang.kernels.ops.communication.engram_gather_peer:engram_gather_peer",
