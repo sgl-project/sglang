@@ -626,10 +626,10 @@ class UnifiedRadixCacheHiCacheSuite(UnifiedRadixCacheHiCacheFixtures):
 
     @requires_mamba
     def test_hicache_write_through_mamba_path_cap_frees_superseded_host_copy(self):
-        """Cap 1: the state a longer insert supersedes loses its device value and
-        its write-through host copy, and its host slot returns to the Mamba host
-        pool."""
-        # Cap 1 at construction (level 2), which both tree cores read; HiCache init
+        """Cap 2 (level 2): once a third insert extends the path past the cap,
+        the shallowest superseded state loses its device value and write-through
+        host copy, returning its host slot to the Mamba host pool."""
+        # Cap 2 at construction (level 2), which both tree cores read; HiCache init
         # then turns host counting on.
         cfg = replace(self.cfg, hybrid_cache_checkpoints_level=2)
         cache, allocator, req_to_token_pool = build_fixture(cfg)
@@ -642,17 +642,25 @@ class UnifiedRadixCacheHiCacheSuite(UnifiedRadixCacheHiCacheFixtures):
         cache.writing_check(write_back=True)
         node_a = match_prefix(cache, seq_a).best_match_node
         self.assertIsNotNone(node_host_value(cache, node_a, ComponentType.MAMBA))
-        free_after_first_backup = host_pool.available_size()
+
+        seq_ab = seq_a + self._make_seq(1000, 2)
+        self._insert(cache, allocator, req_to_token_pool, seq_ab)
+        cache.writing_check(write_back=True)
+        node_b = match_prefix(cache, seq_ab).best_match_node
+        self.assertIsNotNone(node_device_value(cache, node_a, ComponentType.MAMBA))
+        self.assertIsNotNone(node_host_value(cache, node_b, ComponentType.MAMBA))
+        free_at_cap = host_pool.available_size()
 
         self._insert(
-            cache, allocator, req_to_token_pool, seq_a + self._make_seq(1000, 2)
+            cache, allocator, req_to_token_pool, seq_ab + self._make_seq(2000, 2)
         )
         cache.writing_check(write_back=True)
 
         self.assertIsNone(node_device_value(cache, node_a, ComponentType.MAMBA))
         self.assertIsNone(node_host_value(cache, node_a, ComponentType.MAMBA))
+        self.assertIsNotNone(node_device_value(cache, node_b, ComponentType.MAMBA))
         # The new tail's backup took one host slot; the superseded state's came back.
-        self.assertEqual(host_pool.available_size(), free_after_first_backup)
+        self.assertEqual(host_pool.available_size(), free_at_cap)
         cache.sanity_check()
 
     @requires_mamba

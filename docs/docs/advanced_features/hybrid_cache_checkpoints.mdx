@@ -8,7 +8,7 @@ A hybrid model's linear-attention layers carry a recurrent state instead of per-
 
 | Level | Checkpoints | Best for |
 |---|---|---|
-| `2` (default) | Where two requests' prompts diverge, where each request's prompt ends, and where each request ends. A soft cap of one checkpoint per path, unless explicitly overridden. | Multi-turn chat, agents and tool loops, where each request extends the previous one's prompt or full context. |
+| `2` (default) | Where two requests' prompts diverge, where each request's prompt ends, and where each request ends. A soft cap of two checkpoints per path, unless explicitly overridden. | Multi-turn chat, agents and tool loops, where each request extends the previous one's prompt or full context. |
 | `3` | Also every prefill chunk and every `--mamba-track-interval` decode tokens. | Traffic that reuses the middle of an earlier prompt that no other request has diverged from yet. |
 
 The per-path cap is a pruning target, not a strict state-slot bound. Tail, fork, locked, and device-leaf states can be preserved, so a path may retain multiple checkpoints. Size the state pool for running requests and retained checkpoints, and verify actual occupancy.

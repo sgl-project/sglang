@@ -8,6 +8,7 @@ from unittest.mock import MagicMock, patch
 
 import torch
 
+from sglang.srt.environ import envs
 from sglang.srt.managers.req_types import FINISH_LENGTH, FINISH_MATCHED_TOKEN
 from sglang.srt.managers.schedule_batch import Req, ScheduleBatch
 from sglang.srt.managers.scheduler_components.batch_result_processor import (
@@ -18,12 +19,18 @@ from sglang.srt.managers.scheduler_components.request_list import (
     ListKind,
 )
 from sglang.srt.managers.utils import GenerationBatchResult
-from sglang.srt.mem_cache.base_prefix_cache import MatchPrefixParams
+from sglang.srt.mem_cache.base_prefix_cache import EvictParams, MatchPrefixParams
+from sglang.srt.mem_cache.common import checkpoint_kv_cache, match_kv_cache
 from sglang.srt.mem_cache.kv.advance import TrackingAdvance
 from sglang.srt.mem_cache.radix_cache import RadixKey
 from sglang.srt.mem_cache.static_kv_storage import acquire_rows, kv_storage_of
 from sglang.srt.mem_cache.unified_cache.component_type import ComponentType
-from sglang.srt.runtime_context import get_context, get_disagg
+from sglang.srt.runtime_context import (
+    get_context,
+    get_disagg,
+    mamba_checkpoint_grid,
+    mamba_track_grid,
+)
 from sglang.srt.sampling.sampling_params import SamplingParams
 from sglang.srt.speculative.spec_utils import (
     _verify_commit_step_indices,
@@ -521,6 +528,612 @@ class TestSpecDecodeRequestEndState(CustomTestCase):
         # leaves a 15-token key: the finish keeps the prompt's state at 8.
         states = _spec_request_states(2, "extra_buffer", True, 11, (2, 4), 0)
         self.assertEqual(states, [(8, 8)])
+
+
+class _DecodeSessionDriver:
+    """Drives real match_kv_cache, prefill checkpointing, prepare_for_decode,
+    _handle_finish_state_updated_req and release_kv_cache on CPU for multi-turn
+    and branching requests without mocks around the cache or tracking logic."""
+
+    def __init__(
+        self,
+        *,
+        level=2,
+        strategy="extra_buffer",
+        overlap=True,
+        page_size=512,
+        mamba_cache_chunk_size=64,
+        mamba_track_interval=256,
+        kv_size=16384,
+        max_context_len=8192,
+        mamba_cache_size=16,
+        skip_decode_lock=False,
+        mamba_max_states_per_path=None,
+    ):
+        self.level = level
+        self.strategy = strategy
+        self.lazy = strategy == "extra_buffer_lazy"
+        self.overlap = overlap
+        self.page_size = page_size
+        self.mamba_cache_chunk_size = mamba_cache_chunk_size
+        self.mamba_track_interval = mamba_track_interval
+        self.skip_decode_lock = skip_decode_lock
+        self.mamba_max_states_per_path = mamba_max_states_per_path
+        cfg = CacheConfig(
+            page_size=page_size,
+            components=(ComponentType.FULL, ComponentType.MAMBA),
+            enable_mamba_extra_buffer=True,
+            enable_mamba_extra_buffer_lazy=self.lazy,
+            enable_overlap_schedule=overlap,
+            kv_size=kv_size,
+            max_context_len=max_context_len,
+            mamba_cache_size=mamba_cache_size,
+            hybrid_cache_checkpoints_level=level,
+        )
+        with patch(
+            "sglang.test.kits.unified_radix_cache.fixtures.get_device",
+            return_value="cpu",
+        ):
+            self.cache, self.allocator, self.pool = build_fixture(
+                cfg, mamba_cache_chunk_size=mamba_cache_chunk_size
+            )
+        if mamba_max_states_per_path is not None:
+            self.cache.components[
+                ComponentType.MAMBA
+            ].mamba_max_states_per_path = mamba_max_states_per_path
+        self.storage = kv_storage_of(self.pool, self.allocator)
+        self.initial_mamba_free = self.pool.mamba_allocator.available_size()
+        self.initial_kv_free = self.allocator.available_size()
+        self.written = {}
+        self._req_counter = 0
+        self._next_output_token = 100_000
+        self.processor = SchedulerBatchResultProcessor(
+            is_generation=True,
+            disaggregation_mode=None,
+            model_config=SimpleNamespace(
+                think_end_ids=None, self_opened_think_start_ids=None
+            ),
+            token_to_kv_pool_allocator=self.allocator,
+            tree_cache=self.cache,
+            hisparse_coordinator=None,
+            beam_coordinator=MagicMock(),
+            request_retirer=release_only_retirer(tree_cache=self.cache),
+            req_to_token_pool=self.pool,
+            kv_weight_version_tracker=None,
+            decode_offload_manager=None,
+            metrics_collector=None,
+            metrics_reporter=MagicMock(),
+            draft_worker=None,
+            model_worker=SimpleNamespace(),
+            logprob_result_processor=None,
+            output_streamer=MagicMock(),
+            abort_request=lambda *args, **kwargs: None,
+            still_in_batch=lambda req: True,
+            prefill_launched_reqs=KeyedReqList(ListKind.PREFILL_LAUNCHED),
+        )
+
+    def _context_overrides(self):
+        return (
+            get_context().override_server_args(
+                mamba_radix_cache_strategy=self.strategy,
+                mamba_track_interval=self.mamba_track_interval,
+                _mamba_cache_chunk_size=self.mamba_cache_chunk_size,
+                disable_overlap_schedule=not self.overlap,
+                hybrid_cache_checkpoints_level=self.level,
+                mamba_max_states_per_path=self.mamba_max_states_per_path,
+            ),
+            envs.SGLANG_OPT_MAMBA_SKIP_DECODE_LOCK.override(self.skip_decode_lock),
+        )
+
+    def _alloc_kv(self, req, start, num_tokens):
+        if num_tokens <= 0:
+            return
+        locs = self.allocator.alloc(num_tokens)
+        assert locs is not None, f"KV allocator exhausted for {num_tokens} tokens"
+        self.pool.write((req.kv.req_pool_idx, slice(start, start + num_tokens)), locs)
+        req.kv.kv_committed_len = start + num_tokens
+        req.kv.kv_allocated_len = start + num_tokens
+
+    def _alloc_one_decode_token(self, batch):
+        req = batch.reqs[0]
+        pos = req.kv.kv_committed_len
+        loc = self.allocator.alloc(1)
+        assert loc is not None, "KV allocator exhausted during decode"
+        self.pool.write((req.kv.req_pool_idx, slice(pos, pos + 1)), loc)
+        req.kv.allocate_decode(1)
+        return loc
+
+    def _step_decode_batch(self, batch):
+        with (
+            patch(
+                "sglang.srt.managers.schedule_batch.alloc_for_decode",
+                side_effect=lambda b, token_per_req=1: self._alloc_one_decode_token(b),
+            ),
+            patch.object(torch.Tensor, "pin_memory", lambda t: t),
+        ):
+            batch.prepare_for_decode()
+        if batch.mamba_track_mask_cpu is not None and batch.mamba_track_mask_cpu[0]:
+            slot = int(batch.mamba_track_indices[0])
+            if slot > 0:
+                self.written[slot] = int(batch.seq_lens_cpu[0])
+        return batch.copy()
+
+    def run_request(self, prompt_tokens, output_tokens, *, prefill_chunk_size=None):
+        """Run one request through match -> prefill -> decode -> finish.
+
+        Returns (matched_prefix_len, full_tokens, prefill_intermediate_hits).
+        """
+        assert output_tokens >= 1
+        self._req_counter += 1
+        prompt = list(prompt_tokens)
+        sampling_params = SamplingParams(temperature=0, max_new_tokens=output_tokens)
+        sampling_params.normalize(None)
+        req = Req(
+            rid=f"req-{self._req_counter}",
+            origin_input_text="",
+            origin_input_ids=array("q", prompt),
+            sampling_params=sampling_params,
+        )
+
+        ctx_args, ctx_env = self._context_overrides()
+        with ctx_args, ctx_env:
+            match = match_kv_cache(req, self.cache, cow_mamba=True)
+            matched_len = match.device_prefix_len
+            skip_lock = (ComponentType.MAMBA,) if self.skip_decode_lock else ()
+            req.lock = self.cache.lock(
+                match.last_device_node, skip_lock_components=skip_lock
+            )
+            acquire_rows(self.pool, self.pool.state, [req])
+            if matched_len > 0:
+                prefix_kv = self.cache.path_device_indices(match.last_device_node)
+                self.pool.write((req.kv.req_pool_idx, slice(0, matched_len)), prefix_kv)
+                req.kv.protect_prefix(matched_len)
+                req.kv.set_row_len(matched_len)
+
+            # Prefill in one or multiple chunks.
+            chunk_size = prefill_chunk_size or len(prompt)
+            grid = mamba_checkpoint_grid(self.cache.page_size)
+            pos = matched_len
+            prefill_intermediate_hits = []
+            while pos < len(prompt):
+                chunk_end = min(pos + chunk_size, len(prompt))
+                self._alloc_kv(req, pos, chunk_end - pos)
+                req.extend_end = chunk_end
+                req.refresh_fill_ids()
+                boundary = (chunk_end // grid) * grid
+                if (
+                    boundary > pos
+                    and (boundary - pos) % self.mamba_cache_chunk_size == 0
+                ):
+                    track_pos = req.kv.mamba_next_track_idx
+                    self.storage.advance(
+                        req,
+                        tracking=TrackingAdvance(
+                            boundary=boundary,
+                            last_position=track_pos,
+                            next_position=track_pos
+                            if self.lazy
+                            else self.pool.get_mamba_ping_pong_other_idx(track_pos),
+                        ),
+                    )
+                    slot = int(req.kv.mamba_ping_pong_track_buffer[track_pos])
+                    self.written[slot] = boundary
+                is_last_chunk = chunk_end == len(prompt)
+                if not is_last_chunk:
+                    checkpoint_kv_cache(req, self.cache)
+                    prefill_intermediate_hits.append(_cached_len(self.cache, prompt))
+                else:
+                    first_tok = self._next_output_token
+                    self._next_output_token += 1
+                    req.output_ids.append(first_tok)
+                    req.refresh_fill_ids()
+                    if output_tokens == 1:
+                        req.finished_reason = FINISH_LENGTH(length=1)
+                        self.processor.request_retirer.release(req, checkpoint=True)
+                        self.cache.sanity_check()
+                        return (
+                            matched_len,
+                            prompt + list(req.output_ids),
+                            prefill_intermediate_hits,
+                        )
+                    checkpoint_kv_cache(req, self.cache)
+                pos = chunk_end
+
+            # Decode steps for remaining output_tokens - 1 tokens.
+            batch = ScheduleBatch(reqs=[req])
+            batch.req_to_token_pool = self.pool
+            batch.token_to_kv_pool_allocator = self.allocator
+            batch.tree_cache = self.cache
+            batch.device = "cpu"
+            batch.model_config = SimpleNamespace(is_encoder_decoder=False)
+            batch.enable_overlap = self.overlap
+            batch.spec_algorithm = SimpleNamespace(is_none=lambda: True)
+            batch.hisparse_coordinator = None
+            batch.req_pool_indices = torch.tensor(
+                [req.kv.req_pool_idx], dtype=torch.int64
+            )
+            batch.req_pool_indices_cpu = [req.kv.req_pool_idx]
+            batch.seq_lens = torch.tensor([len(prompt)], dtype=torch.int64)
+            batch.seq_lens_cpu = torch.tensor([len(prompt)], dtype=torch.int64)
+            batch.orig_seq_lens = torch.tensor([len(prompt)], dtype=torch.int32)
+
+            num_decode_steps = output_tokens - 1
+            pending_snapshot = self._step_decode_batch(batch)
+            for step in range(num_decode_steps):
+                is_last_step = step == num_decode_steps - 1
+                next_snapshot = (
+                    self._step_decode_batch(batch)
+                    if self.overlap and not is_last_step
+                    else None
+                )
+                tok = self._next_output_token
+                self._next_output_token += 1
+                req.output_ids.append(tok)
+                if is_last_step:
+                    req.finished_reason = FINISH_LENGTH(length=len(req.output_ids))
+                result = GenerationBatchResult(
+                    logits_output=SimpleNamespace(
+                        hidden_states=None,
+                        customized_info=None,
+                        sampling_mask_output=None,
+                    ),
+                    next_token_ids=[tok],
+                    speculative_num_draft_tokens=0,
+                )
+                self.processor._handle_finish_state_updated_req(
+                    req, pending_snapshot, result, 0, None
+                )
+                if not is_last_step:
+                    pending_snapshot = (
+                        next_snapshot
+                        if next_snapshot is not None
+                        else self._step_decode_batch(batch)
+                    )
+
+            self.cache.sanity_check()
+            return (
+                matched_len,
+                prompt + list(req.output_ids),
+                prefill_intermediate_hits,
+            )
+
+    def path_states(self, tokens):
+        """Return [(key_len, written_len)] along ``tokens``, deepest first."""
+        states = []
+        end = len(tokens)
+        while end > 0:
+            match = self.cache.match_prefix(
+                MatchPrefixParams(key=RadixKey(array("q", tokens[:end])))
+            )
+            if match.device_prefix_len == 0:
+                break
+            slot = self.cache.tree_core.get_component_device_value(
+                match.best_match_node, ComponentType.MAMBA
+            )
+            states.append(
+                (match.device_prefix_len, self.written.get(int(slot.reshape(-1)[0])))
+            )
+            end = match.device_prefix_len - 1
+        return states
+
+    def assert_no_slot_leaks(self, test_case: unittest.TestCase):
+        self.cache.sanity_check()
+        self.cache.evict(
+            EvictParams(
+                num_tokens=self.initial_kv_free * 2,
+                mamba_num=self.initial_mamba_free * 2,
+            )
+        )
+        self.cache.sanity_check()
+        test_case.assertEqual(
+            self.pool.mamba_allocator.available_size(), self.initial_mamba_free
+        )
+        test_case.assertEqual(self.allocator.available_size(), self.initial_kv_free)
+
+
+class TestPromptCheckpointAcrossDecodeBoundaries(CustomTestCase):
+    """Level 2 must retain both the prompt-end and latest decode checkpoints
+    (including under SGLANG_OPT_MAMBA_SKIP_DECODE_LOCK=1 and across multi-turn
+    continuations), and preserve the tracking state on slot exhaustion at
+    prefill completion."""
+
+    def test_level2_default_path_state_cap_is_two(self):
+        from sglang.srt.arg_groups.overrides import mamba_path_state_cap_of
+        from sglang.srt.server_args import ServerArgs
+
+        cache_l2, _, _ = _build(2)
+        self.assertEqual(
+            cache_l2.components[ComponentType.MAMBA].mamba_max_states_per_path, 2
+        )
+        override_args = ServerArgs(
+            model_path="dummy",
+            hybrid_cache_checkpoints_level=2,
+            mamba_max_states_per_path=1,
+        )
+        self.assertEqual(mamba_path_state_cap_of(override_args), 1)
+        cache_l3, _, _ = _build(3)
+        self.assertEqual(
+            cache_l3.components[ComponentType.MAMBA].mamba_max_states_per_path, -1
+        )
+
+    def test_cross_single_and_multi_512_boundaries_preserves_repeat_and_fork_hit(self):
+        # page_size=512 (e.g. DCP-widened page) with mamba_track_interval=256 yields
+        # a 512-token track grid. Crossing 0, 1, or 3 boundaries must preserve the
+        # prompt-end checkpoint at 1024 while keeping the latest decode checkpoint,
+        # including under SGLANG_OPT_MAMBA_SKIP_DECODE_LOCK=1.
+        prompt = list(range(1, 1301))  # 1300 tokens -> prefill boundary at 1024
+        for strategy, overlap, skip_lock in (
+            ("extra_buffer", True, False),
+            ("extra_buffer", True, True),
+            ("extra_buffer", False, False),
+            ("extra_buffer_lazy", True, False),
+            ("extra_buffer_lazy", True, True),
+        ):
+            for output_tokens, expected_tail in (
+                (100, 1024),  # stays below 1536 (0 crossings)
+                (300, 1536),  # crosses 1536 (1 crossing)
+                (1300, 2560),  # crosses 1536, 2048, 2560 (3 crossings)
+            ):
+                with self.subTest(
+                    strategy=strategy,
+                    overlap=overlap,
+                    skip_lock=skip_lock,
+                    output_tokens=output_tokens,
+                ):
+                    driver = _DecodeSessionDriver(
+                        level=2,
+                        strategy=strategy,
+                        overlap=overlap,
+                        page_size=512,
+                        mamba_cache_chunk_size=64,
+                        mamba_track_interval=256,
+                        skip_decode_lock=skip_lock,
+                    )
+                    m1, seq1, _ = driver.run_request(prompt, output_tokens)
+                    self.assertEqual(m1, 0)
+
+                    # Identical retry (max match P - 1 = 1299) hits 1024, never 0.
+                    m_repeat, _, _ = driver.run_request(prompt, 10)
+                    self.assertEqual(
+                        m_repeat, 1024, "identical retry lost prompt checkpoint"
+                    )
+
+                    # Prompt-end fork (shares full prompt, diverges at P) hits 1024.
+                    fork_prompt = prompt + list(range(500_000, 500_200))
+                    m_fork, _, _ = driver.run_request(fork_prompt, 10)
+                    self.assertEqual(
+                        m_fork, 1024, "prompt-end fork lost prompt checkpoint"
+                    )
+
+                    # Multi-turn continuation past the decode tail still hits expected_tail.
+                    cont_prompt = seq1 + list(range(600_000, 600_100))
+                    m_cont, _, _ = driver.run_request(cont_prompt, 10)
+                    self.assertEqual(m_cont, expected_tail)
+
+                    states = driver.path_states(seq1)
+                    for key_len, written_len in states:
+                        self.assertEqual(key_len, written_len)
+                    if expected_tail == 1024:
+                        self.assertEqual(states, [(1024, 1024)])
+                    else:
+                        self.assertEqual(
+                            states, [(expected_tail, expected_tail), (1024, 1024)]
+                        )
+
+                    driver.assert_no_slot_leaks(self)
+
+    def test_different_track_intervals_preserve_prompt_checkpoint_on_page_size_1(self):
+        # Covers standard page_size=1 with varied mamba_track_interval (64, 128, 256).
+        for interval in (64, 128, 256):
+            prompt = list(range(1, 3 * interval))  # 1 token short of 3 * interval
+            expected_prompt_ckpt = ((len(prompt)) // 64) * 64
+            with self.subTest(interval=interval):
+                driver = _DecodeSessionDriver(
+                    level=2,
+                    strategy="extra_buffer",
+                    overlap=True,
+                    page_size=1,
+                    mamba_cache_chunk_size=64,
+                    mamba_track_interval=interval,
+                    kv_size=4096,
+                    max_context_len=2048,
+                )
+                with driver._context_overrides()[0]:
+                    self.assertEqual(mamba_track_grid(1), interval)
+                _, seq1, _ = driver.run_request(prompt, output_tokens=2 * interval + 5)
+                expected_tail = ((len(seq1) - 1) // interval) * interval
+                self.assertEqual(
+                    driver.path_states(seq1),
+                    [
+                        (expected_tail, expected_tail),
+                        (expected_prompt_ckpt, expected_prompt_ckpt),
+                    ],
+                )
+                m_repeat, _, _ = driver.run_request(prompt, output_tokens=2)
+                self.assertEqual(m_repeat, expected_prompt_ckpt)
+                driver.assert_no_slot_leaks(self)
+
+    def test_multi_turn_linear_continuation_keeps_path_states_bounded_and_forkable(
+        self,
+    ):
+        # Five linear turns, including one turn whose new user delta is smaller than
+        # the 512-token grid (relying on the prior turn's decode checkpoint as its
+        # prompt anchor). Path occupancy must stay <= 2 states, every turn must hit
+        # the previous decode tail, and retrying the latest turn must hit its prompt
+        # anchor rather than falling back to 0.
+        for skip_lock in (False, True):
+            with self.subTest(skip_lock=skip_lock):
+                driver = _DecodeSessionDriver(
+                    level=2,
+                    strategy="extra_buffer",
+                    overlap=True,
+                    page_size=512,
+                    mamba_cache_chunk_size=64,
+                    mamba_track_interval=256,
+                    kv_size=32768,
+                    max_context_len=16384,
+                    mamba_cache_size=16,
+                    skip_decode_lock=skip_lock,
+                )
+                turn_deltas = [
+                    (700, 700),  # Turn 1: P=700 (ckpt 512), L=1400 (tail 1024)
+                    (200, 700),  # Turn 2: P=1600 (delta<512 past 1024, anchor 1536)
+                    (
+                        50,
+                        600,
+                    ),  # Turn 3: P=2350 (no new 512 boundary past 2048! anchor stays 2048)
+                    (600, 700),  # Turn 4: crosses new prefill + decode boundaries
+                    (120, 700),  # Turn 5: small delta + multi-boundary decode
+                ]
+                history = []
+                prev_tail = 0
+                tok_base = 10_000
+                for turn_idx, (user_delta, out_len) in enumerate(turn_deltas):
+                    prompt = history + list(range(tok_base, tok_base + user_delta))
+                    tok_base += user_delta + 100
+                    matched, seq, _ = driver.run_request(prompt, out_len)
+                    self.assertEqual(
+                        matched, prev_tail, f"turn {turn_idx} continuation hit"
+                    )
+                    states = driver.path_states(seq)
+                    self.assertLessEqual(
+                        len(states), 2, f"turn {turn_idx} exceeded path cap: {states}"
+                    )
+                    for key_len, written_len in states:
+                        self.assertEqual(key_len, written_len)
+
+                    # Verify retrying or forking at the current turn's prompt hits > 0.
+                    expected_anchor = (len(prompt) // 512) * 512
+                    probe_match = _cached_len(driver.cache, prompt[:-1])
+                    self.assertEqual(
+                        probe_match,
+                        expected_anchor,
+                        f"turn {turn_idx} retry lost prompt checkpoint",
+                    )
+
+                    prev_tail = ((len(seq) - 1) // 512) * 512
+                    history = seq
+
+                driver.assert_no_slot_leaks(self)
+
+    def test_multi_branch_forks_keep_shared_prompt_checkpoint_protected(self):
+        # Multiple sibling branches forked at the same prompt end must all hit the
+        # prompt checkpoint even after earlier siblings decode across boundaries.
+        driver = _DecodeSessionDriver(
+            level=2,
+            strategy="extra_buffer",
+            overlap=True,
+            page_size=512,
+            mamba_cache_chunk_size=64,
+            mamba_track_interval=256,
+            kv_size=32768,
+            max_context_len=8192,
+            mamba_cache_size=16,
+        )
+        prompt = list(range(1, 1201))  # prompt-end checkpoint at 1024
+        m0, _, _ = driver.run_request(prompt, output_tokens=1100)
+        self.assertEqual(m0, 0)
+
+        for branch_idx in range(3):
+            branch_prompt = prompt + list(
+                range(700_000 + branch_idx * 1000, 700_000 + branch_idx * 1000 + 300)
+            )
+            matched, seq, _ = driver.run_request(branch_prompt, output_tokens=700)
+            self.assertEqual(matched, 1024, f"branch {branch_idx} missed prompt ckpt")
+            for key_len, written_len in driver.path_states(seq):
+                self.assertEqual(key_len, written_len)
+
+        driver.assert_no_slot_leaks(self)
+
+    def test_upstream_fork_with_skip_decode_lock_cap_tradeoff(self):
+        # When an upstream fork checkpoint (at 1024) sits above a request's prompt
+        # end (1536) and decode tail (2560):
+        # - Under default decode locking, cap=2 retains 1536 (locked during finish).
+        # - Under SGLANG_OPT_MAMBA_SKIP_DECODE_LOCK=1, the fork node counts toward
+        #   holders but is protected from pruning, so cap=2 prunes unlocked 1536
+        #   and retry falls back to 1024; explicit cap=3 retains all three.
+        shared_sys = list(range(1, 1025))
+        req_a = shared_sys + list(range(200_000, 200_600))
+        req_b = shared_sys + list(range(300_000, 300_600))
+        req_c = shared_sys + list(range(400_000, 400_700))
+
+        cases = (
+            (False, None, [(2560, 2560), (1536, 1536), (1024, 1024)], 1536),
+            (True, None, [(2560, 2560), (1024, 1024)], 1024),
+            (True, 3, [(2560, 2560), (1536, 1536), (1024, 1024)], 1536),
+        )
+        for skip_lock, cap_override, expected_states, expected_retry in cases:
+            with self.subTest(skip_lock=skip_lock, cap_override=cap_override):
+                driver = _DecodeSessionDriver(
+                    level=2,
+                    strategy="extra_buffer",
+                    overlap=True,
+                    page_size=512,
+                    mamba_cache_chunk_size=64,
+                    mamba_track_interval=256,
+                    kv_size=32768,
+                    max_context_len=8192,
+                    mamba_cache_size=32,
+                    skip_decode_lock=skip_lock,
+                    mamba_max_states_per_path=cap_override,
+                )
+                driver.run_request(req_a, output_tokens=10)
+                driver.run_request(req_b, output_tokens=10, prefill_chunk_size=1024)
+                _, seq_c, _ = driver.run_request(req_c, output_tokens=1300)
+                self.assertEqual(driver.path_states(seq_c), expected_states)
+                m_retry, _, _ = driver.run_request(req_c, output_tokens=5)
+                self.assertEqual(m_retry, expected_retry)
+                driver.assert_no_slot_leaks(self)
+
+    def test_chunked_prefill_still_defers_intermediate_chunks_at_level2(self):
+        # Intermediate prefill chunks must stay deferred at level 2; only the final
+        # chunk publishes the prompt-end checkpoint (including when the last chunk
+        # itself is shorter than the checkpoint grid).
+        driver = _DecodeSessionDriver(
+            level=2,
+            strategy="extra_buffer",
+            overlap=True,
+            page_size=512,
+            mamba_cache_chunk_size=64,
+            mamba_track_interval=256,
+        )
+        prompt = list(
+            range(1, 1801)
+        )  # 3 chunks of 512 + tail chunk of 264 -> ckpt 1536
+        _, seq, intermediate_hits = driver.run_request(
+            prompt, output_tokens=700, prefill_chunk_size=512
+        )
+        self.assertEqual(intermediate_hits, [0, 0, 0])
+        self.assertEqual(driver.path_states(seq), [(2048, 2048), (1536, 1536)])
+        m_repeat, _, _ = driver.run_request(prompt, output_tokens=5)
+        self.assertEqual(m_repeat, 1536)
+        driver.assert_no_slot_leaks(self)
+
+    def test_slot_exhaustion_at_prefill_end_preserves_tracking_checkpoint_for_finish(
+        self,
+    ):
+        # When no replacement state slot is free at prefill end, the checkpoint
+        # stays in the request's tracking buffer instead of being cleared.
+        cache, allocator, pool = _build(2, page_size=4, enable_mamba_extra_buffer=True)
+        req = _running_req(cache, allocator, pool, up_to=12)
+        req.extend_end = len(PROMPT)
+        # Drain all remaining Mamba slots so _try_alloc_mamba_slot returns None.
+        drained = []
+        while (slot := pool.mamba_allocator.alloc(1)) is not None:
+            drained.append(slot)
+        try:
+            cache.checkpoint(req, up_to=len(PROMPT))
+            self.assertEqual(_cached_len(cache, PROMPT), 0)
+            self.assertEqual(req.kv.mamba_last_track_seqlen, 12)
+
+            req.finished_reason = FINISH_LENGTH(length=0)
+            cache.checkpoint(req, up_to=len(PROMPT))
+            self.assertEqual(_cached_len(cache, PROMPT), 12)
+            cache.unlock(req.lock)
+        finally:
+            for slot in drained:
+                pool.mamba_allocator.free(slot)
+        cache.sanity_check()
 
 
 if __name__ == "__main__":

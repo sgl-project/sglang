@@ -572,7 +572,7 @@ class ExecMamba(msgspec.Struct):
     mamba_path_state_cap = Derived(
         fn="sglang.srt.arg_groups.overrides.mamba_path_state_cap_of",
         doc="Mamba states kept per root-to-tail path (-1 is unlimited): an "
-        "explicit --mamba-max-states-per-path, else 1 below checkpoint level 3.",
+        "explicit --mamba-max-states-per-path, else 2 below checkpoint level 3.",
     )
     mamba_backend: A[
         str,
@@ -606,7 +606,7 @@ class ExecMamba(msgspec.Struct):
         Arg(
             help="Where a hybrid model's prefix cache checkpoints recurrent "
             "state. 2: branching points, prompt ends and request ends only, with a "
-            "soft cap of one state per path. "
+            "soft cap of two states per path. "
             "Host and storage tiers receive published states; models that also have "
             "sliding-window layers still checkpoint every chunk. 3: every "
             "prefill chunk and decode tracking boundary.",
