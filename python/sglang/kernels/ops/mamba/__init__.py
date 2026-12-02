@@ -23,7 +23,7 @@ register_kernel(
         backend=KernelBackend.FLASHINFER,
         target="sglang.kernels.ops.mamba.mamba2_spec_replay:verify_mamba2_replay",
         capabilities=frozenset(
-            {CapabilityRequirement.cuda(min_sm=(10, 0), max_sm=(10, 0))}
+            {CapabilityRequirement.cuda(min_sm=(10, 0), max_sm=(10, 3))}
         ),
     )
 )
@@ -33,7 +33,7 @@ register_kernel(
         backend=KernelBackend.FLASHINFER,
         target="sglang.kernels.ops.mamba.flashinfer_replay_materialize:materialize_flashinfer_mamba2",
         capabilities=frozenset(
-            {CapabilityRequirement.cuda(min_sm=(10, 0), max_sm=(10, 0))}
+            {CapabilityRequirement.cuda(min_sm=(10, 0), max_sm=(10, 3))}
         ),
     )
 )
