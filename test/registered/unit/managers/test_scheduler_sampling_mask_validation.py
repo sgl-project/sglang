@@ -12,18 +12,27 @@ from sglang.test.test_utils import CustomTestCase, maybe_stub_sgl_kernel
 maybe_stub_sgl_kernel()
 
 from sglang.srt.disaggregation.mode import DisaggregationMode
-from sglang.srt.disaggregation.utils import TransferBackend
+from sglang.srt.disaggregation.utils import TransferBackend, prepare_abort
 from sglang.srt.managers.req import Req
 from sglang.srt.managers.scheduler import Scheduler
+from sglang.srt.managers.scheduler_components.internal_state import (
+    SchedulerInternalStateController,
+    UpdateRejected,
+)
 from sglang.srt.runtime_context import get_context
 from sglang.srt.sampling.sampling_params import SamplingParams
 from sglang.srt.session.session_controller import SessionController
+from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
 from sglang.test.scheduler_test_utils import idle_sampling_params_pool
 
 register_cpu_ci(est_time=11, suite="base-a-test-cpu")
 
 
-def _handle_pd_request(mode, req):
+class _PastSamplingChecks(Exception):
+    pass
+
+
+def _handle_request(mode, req, spec_algorithm=SpeculativeAlgorithm.NONE):
     scheduler = Scheduler.__new__(Scheduler)
     scheduler.enable_session_radix_cache = False
     scheduler.model_config = SimpleNamespace(
@@ -37,11 +46,9 @@ def _handle_pd_request(mode, req):
     scheduler.dllm_config = None
     scheduler._maybe_namespace_elastic_radix_cache = MagicMock()
     scheduler._record_kv_event_lora_name = MagicMock()
-    scheduler.spec_algorithm = SimpleNamespace(
-        is_dflash_family=lambda: False,
-        uses_block_verify=lambda: False,
-        is_uno=lambda: False,
-    )
+    scheduler.spec_algorithm = spec_algorithm
+    scheduler.server_args = SimpleNamespace(sampling_mask_max_tokens=64)
+    scheduler.init_req_max_new_tokens = MagicMock(side_effect=_PastSamplingChecks)
     scheduler._add_request_to_queue = MagicMock()
     scheduler.output_streamer = MagicMock()
     scheduler.tree_cache = MagicMock()
@@ -55,21 +62,90 @@ def _handle_pd_request(mode, req):
         session_params=None,
         session_id=None,
         input_embeds=None,
+        mm_inputs=None,
         bootstrap_port=1,
         bootstrap_room=9,
     )
-    req.exit_via = req.send_via = req.kv.retraction_backup = None
-    req.kv.holds_kv = req.kv.holds_mamba = False
+    if isinstance(req, MagicMock):
+        req.exit_via = req.send_via = req.kv.retraction_backup = None
+        req.kv.holds_kv = req.kv.holds_mamba = False
+    passed = False
     with (
         patch(
             "sglang.srt.managers.scheduler.BeamCoordinator.request_beam_width",
             return_value=1,
         ),
         patch("sglang.srt.managers.scheduler.Req", return_value=req) as make_req,
-        patch("sglang.srt.managers.scheduler.prepare_abort") as abort,
+        patch(
+            "sglang.srt.managers.scheduler.prepare_abort", wraps=prepare_abort
+        ) as abort,
     ):
-        scheduler.handle_generate_request(recv_req)
-    return abort, scheduler._add_request_to_queue, make_req
+        try:
+            scheduler.handle_generate_request(recv_req)
+        except _PastSamplingChecks:
+            passed = True
+    return abort, scheduler._add_request_to_queue, passed, make_req
+
+
+def _sampling_req(sampling_params, *, logprobs=False, mask=False):
+    params = SamplingParams(max_new_tokens=8, **sampling_params)
+    params.normalize(None)
+    return Req(
+        "r",
+        "",
+        array("q", [1, 2]),
+        params,
+        return_logprob=logprobs,
+        return_sampling_logprobs=logprobs,
+        return_sampling_mask=mask,
+    )
+
+
+class TestSamplingCapture(CustomTestCase):
+    def test_speculative_decoding_validates_all_sampling_output_requests(self):
+        for sampling_params, flags, refused in (
+            ({"top_k": 20}, {"logprobs": True, "mask": True}, True),
+            ({}, {"logprobs": True}, True),
+            ({}, {"mask": True}, True),
+            ({}, {"logprobs": False, "mask": False}, False),
+        ):
+            with self.subTest(params=sampling_params, flags=flags):
+                abort, _, passed, _ = _handle_request(
+                    DisaggregationMode.NULL,
+                    _sampling_req(sampling_params, **flags),
+                    spec_algorithm=SpeculativeAlgorithm.EAGLE,
+                )
+                self.assertEqual(passed, not refused)
+                if refused:
+                    self.assertIn("speculative decoding", abort.call_args.args[1])
+                else:
+                    abort.assert_not_called()
+
+    def test_threshold_update_counts_all_sampling_output_requests(self):
+        for sampling_params, flags, refused in (
+            ({"top_k": 20}, {"logprobs": True, "mask": True}, True),
+            ({}, {"logprobs": True}, True),
+            ({}, {"mask": True}, True),
+            ({}, {"logprobs": False, "mask": False}, False),
+        ):
+            running = _sampling_req(sampling_params, **flags)
+            controller = SchedulerInternalStateController(
+                SimpleNamespace(
+                    spec_algorithm=SpeculativeAlgorithm.DFLASH,
+                    request_lists=lambda: {"running": [running]},
+                ),
+                record_step_time=False,
+            )
+            with self.subTest(params=sampling_params, flags=flags):
+                if refused:
+                    with self.assertRaises(UpdateRejected):
+                        controller._validate_accept_threshold(
+                            "speculative_accept_threshold_acc", 0.9
+                        )
+                else:
+                    controller._validate_accept_threshold(
+                        "speculative_accept_threshold_acc", 0.9
+                    )
 
 
 class TestSchedulerSamplingMaskValidation(CustomTestCase):
@@ -77,7 +153,7 @@ class TestSchedulerSamplingMaskValidation(CustomTestCase):
         """Neither PD role may queue mask requests without metadata buffers."""
         for mode in (DisaggregationMode.PREFILL, DisaggregationMode.DECODE):
             with self.subTest(mode=mode):
-                abort, add_to_queue, make_req = _handle_pd_request(
+                abort, add_to_queue, _, make_req = _handle_request(
                     mode, MagicMock(captures_sampling=True, return_logprob=False)
                 )
                 self.assertEqual(make_req.call_args.kwargs["vocab_size"], 120)
@@ -101,7 +177,7 @@ class TestSchedulerSamplingMaskValidation(CustomTestCase):
                 ):
                     req = MagicMock(captures_sampling=True, return_logprob=True)
                     req.logprob.top_logprobs_num = top_logprobs_num
-                    abort, add_to_queue, _ = _handle_pd_request(mode, req)
+                    abort, add_to_queue, _, _ = _handle_request(mode, req)
                     abort.assert_called_once()
                     self.assertIn(
                         (
@@ -115,6 +191,39 @@ class TestSchedulerSamplingMaskValidation(CustomTestCase):
                         abort.call_args.kwargs["status_code"], HTTPStatus.BAD_REQUEST
                     )
                     add_to_queue.assert_not_called()
+
+    def test_top_k_cap_applies_to_captured_mask_requests_only(self):
+        for sampling_params, flags, rejected in (
+            ({}, {"mask": True}, False),
+            ({"top_p": 0.9}, {"logprobs": True}, False),
+            ({"top_p": 0.9}, {"mask": True}, True),
+        ):
+            with self.subTest(params=sampling_params, flags=flags):
+                abort, _, passed, _ = _handle_request(
+                    DisaggregationMode.NULL, _sampling_req(sampling_params, **flags)
+                )
+                self.assertEqual(passed, not rejected)
+                if rejected:
+                    self.assertIn("return_sampling_mask", abort.call_args.args[1])
+                else:
+                    abort.assert_not_called()
+
+    def test_mlx_rejects_captured_requests_only(self):
+        for sampling_params, flags, rejected in (
+            ({"top_p": 0.9}, {"logprobs": True}, True),
+            ({"top_k": 20}, {"mask": True}, True),
+            ({}, {"logprobs": True}, False),
+        ):
+            with self.subTest(params=sampling_params, flags=flags):
+                with patch("sglang.srt.managers.scheduler.use_mlx", return_value=True):
+                    abort, _, passed, _ = _handle_request(
+                        DisaggregationMode.NULL, _sampling_req(sampling_params, **flags)
+                    )
+                self.assertEqual(passed, not rejected)
+                if rejected:
+                    self.assertIn("MLX backend", abort.call_args.args[1])
+                else:
+                    abort.assert_not_called()
 
     def test_rejected_streaming_turn_leaves_session_idle(self):
         """A turn rejected after `create_req` must not wedge its streaming session."""
@@ -173,8 +282,8 @@ class TestSchedulerSamplingMaskValidation(CustomTestCase):
                         replace=False,
                         drop_previous_output=False,
                     ),
-                    # The default top_k is invalid together with a sampling mask.
-                    sampling_params=SamplingParams(max_new_tokens=8),
+                    # Top-p without a finite top_k cannot return a sampling mask.
+                    sampling_params=SamplingParams(max_new_tokens=8, top_p=0.9),
                     return_sampling_mask=name == "sampling_mask",
                     return_logprob=False,
                     return_hidden_states=False,

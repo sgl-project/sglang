@@ -318,6 +318,7 @@ class ReqState:
 
     dispatched: bool = False
     abort_sent: bool = False
+    filters_sampling: bool = False
     # obj.input_ids was dropped after dispatch, so the request cannot be dumped.
     prompt_released: bool = False
     # Held at generate_request's pause gate; an abort_all leaves it to run
@@ -540,6 +541,8 @@ def _add_sampling_output_to_meta_info(
     chunk: Optional[SamplingMaskChunk],
     finished: bool,
 ):
+    if not state.filters_sampling:
+        return
     obj = state.obj
     if chunk is not None:
         if obj.return_sampling_logprobs:
@@ -1901,6 +1904,17 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
 
         # Build return object
         if isinstance(obj, GenerateReqInput):
+            if (
+                obj.return_sampling_logprobs
+                and not sampling_params.filters_sampling()
+                and not obj.return_logprob
+            ):
+                raise ValueError(
+                    "return_sampling_logprobs without top-k/top-p/min-p sampling "
+                    "requires return_logprob=true, because unfiltered requests omit "
+                    "output_token_sampling_logprobs and fall back to "
+                    "output_token_logprobs."
+                )
             session_params = (
                 SessionParams(**obj.session_params) if obj.session_params else None
             )
@@ -2204,6 +2218,7 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                     (tokenized_obj.mm_inputs,)
                 )
             )
+            self._record_filters_sampling(tokenized_obj)
             if self._skip_dispatch_if_aborted(tokenized_obj.rid):
                 return
             prepared_embeds = self.positional_embeds_transport.prepare_for_dispatch(
@@ -2360,6 +2375,15 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
         """Tell the DPC the retiring slots are staying, so it routes to them again."""
         self._dispatch_to_scheduler(ElasticDrainClearReq())
 
+    def _record_filters_sampling(
+        self,
+        tokenized_obj: Union[TokenizedGenerateReqInput, TokenizedEmbeddingReqInput],
+    ) -> None:
+        # Called before the abort check: a request aborted before dispatch still answers.
+        state = self.rid_to_state.get(tokenized_obj.rid)
+        if state is not None:
+            state.filters_sampling = tokenized_obj.sampling_params.filters_sampling()
+
     def _mark_state_dispatched(self, rid: str):
         """Record that *rid* reached the scheduler.
 
@@ -2413,6 +2437,8 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                     tokenized_obj.mm_inputs for tokenized_obj in tokenized_objs
                 )
             )
+            for tokenized_obj in tokenized_objs:
+                self._record_filters_sampling(tokenized_obj)
             tokenized_objs = self._drop_aborted_before_dispatch(tokenized_objs)
             if not tokenized_objs:
                 return
@@ -4312,7 +4338,7 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                         return_b64=state.obj.return_flat_raw_top_logprobs_b64,
                     )
                 )
-            if state.obj.return_flat_raw_sampling_mask:
+            if state.filters_sampling and state.obj.return_flat_raw_sampling_mask:
                 meta_info.update(
                     _build_flat_sampling_mask_fields(
                         [], return_b64=state.obj.return_flat_raw_sampling_mask_b64

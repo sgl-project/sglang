@@ -188,6 +188,50 @@ class TestSamplingMaskValidation(CustomTestCase):
                     return_logprob=return_sampling_logprobs,
                 )
 
+    def test_unfiltered_sampling_logprobs_requires_return_logprob(self):
+        self.manager.model_config.vocab_size = 32
+        self.manager.model_config.token_id_vocab_size = 32
+        self.manager.sampling_params_class = SamplingParams
+        self.manager.tokenizer = None
+        self.manager.fake_bootstrap_room_counter = 0
+        for name, preferred, params, flags, accepted in (
+            (
+                "unfiltered logprobs without return_logprob",
+                None,
+                {"temperature": 0.8},
+                {"return_sampling_logprobs": True, "return_logprob": False},
+                False,
+            ),
+            (
+                "preferred-params filtered logprobs without return_logprob",
+                {"top_k": 10},
+                {"temperature": 0.8},
+                {"return_sampling_logprobs": True, "return_logprob": False},
+                True,
+            ),
+            (
+                "unfiltered mask-only without return_logprob",
+                None,
+                {"temperature": 0.8},
+                {"return_sampling_mask": True, "return_logprob": False},
+                True,
+            ),
+        ):
+            with self.subTest(name=name):
+                self.manager.preferred_sampling_params = preferred
+                req = GenerateReqInput(
+                    input_ids=[1, 2, 3], sampling_params=params, **flags
+                )
+                req.normalize_batch_and_arguments()
+                self.manager.rid_to_state = {
+                    req.rid: SimpleNamespace(time_stats=APIServerReqTimeStats())
+                }
+                if accepted:
+                    self.manager._create_tokenized_object(req, "", req.input_ids)
+                else:
+                    with self.assertRaisesRegex(ValueError, "requires return_logprob"):
+                        self.manager._create_tokenized_object(req, "", req.input_ids)
+
     def test_flat_raw_sampling_mask_requires_sampling_mask(self):
         self._validate(None, return_flat_raw_sampling_mask=True)
         with self.assertRaisesRegex(
