@@ -2109,6 +2109,63 @@ mod tests {
         assert!(std::net::TcpStream::connect(grpc_addr).is_err());
     }
 
+    /// Retrying Generate on a fresh connection, even with the same public rid,
+    /// admits a new execution after the original stream has been dropped.
+    #[test]
+    fn grpc_retry_after_disconnect_admits_a_new_generation() {
+        use std::time::Duration;
+
+        let (http_addr, grpc_addr) = free_loopback_addrs();
+        let rt = start(test_config(http_addr, Some(grpc_addr)), None).expect("start runtime");
+        take_startup_freeze_gc(&rt);
+        let client_rt = tokio::runtime::Runtime::new().unwrap();
+        client_rt.block_on(async {
+            tokio::time::timeout(Duration::from_secs(10), async {
+                let request = grpc_ids_request(&[1, 2, 3], "retry");
+                let mut client = connect_grpc(grpc_addr).await;
+                let mut stream = client.generate(request.clone()).await.unwrap().into_inner();
+                let original = next_scheduler_rid(&rt);
+                assert!(
+                    rt.from_scheduler_tx
+                        .push(token_frame(original.clone(), &[7], false))
+                );
+                let item = stream.message().await.unwrap().unwrap();
+                let Some(proto::generate_stream_item::Item::Frame(partial)) = item.item else {
+                    panic!("expected a partial frame");
+                };
+                assert_eq!(partial.output_ids.unwrap().ids, [7]);
+                assert!(partial.meta_info.unwrap().finish_reason.is_none());
+                drop(stream);
+                drop(client);
+
+                assert!(
+                    rt.to_scheduler_rx.wait(Duration::from_secs(5)),
+                    "no abort after disconnect"
+                );
+                let abort = rt.to_scheduler_rx.drain(1);
+                let header = rmpv::decode::read_value(&mut &abort[0].header[..]).unwrap();
+                assert_eq!(header[0].as_str(), Some("AbortReq"));
+                assert_eq!(header[1].as_str(), Some(original.as_str()));
+
+                let mut client = connect_grpc(grpc_addr).await;
+                let mut stream = client.generate(request).await.unwrap().into_inner();
+                let retry = next_scheduler_rid(&rt);
+                assert_ne!(original, retry);
+                assert!(rt.from_scheduler_tx.push(terminal_token_frame(retry, &[9])));
+                let item = stream.message().await.unwrap().unwrap();
+                let Some(proto::generate_stream_item::Item::Frame(terminal)) = item.item else {
+                    panic!("expected a terminal frame");
+                };
+                assert_eq!(terminal.output_ids.unwrap().ids, [9]);
+                assert!(terminal.meta_info.unwrap().finish_reason.is_some());
+                assert!(stream.message().await.unwrap().is_none());
+            })
+            .await
+            .expect("timed out waiting for Generate");
+        });
+        rt.request_shutdown();
+    }
+
     /// An HTTP attach reaches the scheduler ring; after a successful reply,
     /// gRPC returns the updated HiCache configuration, verifying that both
     /// transports share the same state.
