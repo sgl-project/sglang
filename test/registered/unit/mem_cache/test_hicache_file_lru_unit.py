@@ -434,6 +434,25 @@ class TestHiCacheFileMetadataIntegration(HiCacheFileLRUTestBase):
         # Get should populate it back
         self.assertTrue(b.metadata_cache.contains(f"k1{suffix}"))
 
+    def test_set_recreates_externally_evicted_file(self):
+        with envs.SGLANG_HICACHE_FILE_BACKEND_STORAGE_DIR.override(None):
+            writer = self.make_backend(
+                subdir="shared", enable_metadata_cache=True, metadata_ttl=-1.0
+            )
+            key = "page"
+            value = _t(16, fill=7)
+            self.assertTrue(writer.set(key, value))
+            path = Path(self.tmpdir) / "shared" / f"{key}{writer.config_suffix}.bin"
+            self.assertTrue(path.is_file())
+            self.assertTrue(writer.metadata_cache.contains(path.stem))
+            path.unlink()
+
+            self.assertTrue(writer.set(key, value))
+            self.assertTrue(path.is_file(), "retry acknowledged a missing file")
+            reader = self.make_backend(subdir="shared")
+            restored = reader.get(key, target_location=torch.empty_like(value))
+            torch.testing.assert_close(restored, value)
+
     def test_eviction_removes_from_metadata_cache(self):
         # max_size=200, so setting three 100B tensors will evict the oldest
         b = self.make_backend(

@@ -1171,8 +1171,8 @@ class HiCacheFile(HiCacheStorage):
     def _set_file(self, suffixed: str, value: torch.Tensor) -> bool:
         tensor_path = os.path.join(self.file_path, f"{suffixed}.bin")
 
-        # Fast path: same key already on disk. Refresh recency and skip rewrite.
-        if self._file_exists(suffixed):
+        # A peer may have evicted the file since we cached its presence.
+        if self._file_exists(suffixed, allow_cached=False):
             logger.debug(f"Key {suffixed} already exists. Skipped.")
             self._evictor.touch(suffixed, tensor_path)
             return True
@@ -1222,11 +1222,12 @@ class HiCacheFile(HiCacheStorage):
     def exists(self, key: str) -> bool:
         return all(self._file_exists(stem) for stem in self._get_component_keys(key))
 
-    def _file_exists(self, key: str) -> bool:
+    def _file_exists(self, key: str, *, allow_cached: bool = True) -> bool:
         # Unified chunks may be shared with a differently sharded deployment,
         # whose evictor cannot invalidate this instance's metadata cache.
         if (
-            self._unified_suffixes is None
+            allow_cached
+            and self._unified_suffixes is None
             and self.metadata_cache is not None
             and self.metadata_cache.contains(key)
         ):
