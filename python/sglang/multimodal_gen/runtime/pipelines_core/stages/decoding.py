@@ -10,6 +10,7 @@ import weakref
 import torch
 import torch.nn as nn
 
+from sglang.multimodal_gen import envs as diffusion_envs
 from sglang.multimodal_gen.configs.sample.sampling_params import (
     quality_allows,
 )
@@ -253,8 +254,7 @@ class DecodingStage(PipelineStage):
         normalized_on_frames = (
             (lambda frames: on_frames(_to_unit_range(frames)))
             if on_frames is not None
-            and isinstance(self.vae, ParallelTiledVAE)
-            and self.vae.supports_decode_on_frames
+            and getattr(self.vae, "supports_decode_on_frames", False)
             else None
         )
         image = self.decode_raw(
@@ -318,10 +318,7 @@ class DecodingStage(PipelineStage):
             if not vae_autocast_enabled:
                 latents = latents.to(vae_dtype)
             decode_kwargs = {}
-            streams_frames = (
-                isinstance(self.vae, ParallelTiledVAE)
-                and self.vae.supports_decode_on_frames
-            )
+            streams_frames = getattr(self.vae, "supports_decode_on_frames", False)
             if on_frames is not None and streams_frames:
                 decode_kwargs["on_frames"] = on_frames
             with temporary_module_dtype(
@@ -398,7 +395,9 @@ class DecodingStage(PipelineStage):
         )
         if save_file_path is None:
             return None
-        return EncodeWhileDecoding(save_file_path, batch)
+        return EncodeWhileDecoding(
+            save_file_path, batch, use_nvenc=diffusion_envs.SGLANG_USE_NVENC
+        )
 
     @torch.no_grad()
     def forward(
