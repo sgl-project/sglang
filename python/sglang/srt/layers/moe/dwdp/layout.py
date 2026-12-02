@@ -281,8 +281,14 @@ def build_layer_weight_specs(
     for (layer_idx, name), param in local_params.items():
         chunk_shape = tuple(param.shape)
         # Preserve non-contiguous per-expert strides (e.g. MN-major packed MXFP4
-        # scales for DeepGEMM) across the composite VMM view.
-        strides = None if param.is_contiguous() else tuple(param.stride())
+        # scales for DeepGEMM) across the composite VMM view. Always derive the
+        # outer expert stride from the per-expert element count because a single
+        # local expert (chunk_shape[0] == 1) can carry an arbitrary stride(0)==1.
+        strides = (
+            None
+            if param.is_contiguous()
+            else (math.prod(chunk_shape[1:]),) + tuple(param.stride()[1:])
+        )
         specs.setdefault(layer_idx, {})[name] = WeightSpec(
             num_experts=num_routed_experts,
             chunk_shape=chunk_shape,

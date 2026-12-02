@@ -176,9 +176,9 @@ def _cutlass_moe_tune_max_num_tokens(num_tokens: int) -> int:
     # Under DWDP each rank runs MoE strictly on its own local tokens (no DP all-gather).
     parallel = get_parallel()
     dp_scale = (
-        1
-        if parallel.dwdp_size > 1
-        else (parallel.num_dp_ranks if parallel.attn_dp_enabled else 1)
+        parallel.num_dp_ranks
+        if parallel.attn_dp_enabled and parallel.dwdp_size <= 1
+        else 1
     )
     return min(
         prefill_tokens * dp_scale,
