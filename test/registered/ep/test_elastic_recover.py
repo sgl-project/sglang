@@ -49,7 +49,12 @@ MOE_RUNNER_BACKEND = os.environ.get(
 ).strip()
 ib_devices = get_rdma_devices_args()
 
-register_cuda_ci(est_time=268, stage="nightly", runner_config="8-gpu-h200")
+register_cuda_ci(
+    est_time=268,
+    stage="nightly",
+    runner_config="8-gpu-h200",
+    disabled="Temporarily disabled: Mooncake 0.3.14 EP JIT intermittently fails to spawn nvcc (exit_code=127, kvcache-ai/Mooncake#5316); re-enable once CI bumps to a Mooncake release that includes kvcache-ai/Mooncake#5356.",
+)
 
 
 def _visible_device_ids() -> list[str]:
