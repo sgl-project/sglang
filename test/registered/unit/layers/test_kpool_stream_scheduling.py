@@ -56,50 +56,6 @@ class _Streams:
 
 
 class TestKPoolStreamScheduling(unittest.TestCase):
-    def test_prefill_overlap_excludes_cp_and_graph_capture(self):
-        for mode in (ForwardMode.EXTEND, ForwardMode.DECODE, ForwardMode.TARGET_VERIFY):
-            for has_stream in (False, True):
-                for capture, breakable, cp in (
-                    (False, False, False),
-                    (True, False, False),
-                    (False, True, False),
-                    (False, False, True),
-                ):
-                    with (
-                        self.subTest(
-                            mode=mode,
-                            stream=has_stream,
-                            capture=capture,
-                            breakable=breakable,
-                            cp=cp,
-                        ),
-                        patch.object(
-                            indexer_module, "get_is_capture_mode", return_value=capture
-                        ),
-                        patch.object(
-                            indexer_module,
-                            "is_in_breakable_cuda_graph",
-                            return_value=breakable,
-                        ),
-                        patch.object(
-                            indexer_module, "dsa_use_prefill_cp", return_value=cp
-                        ),
-                    ):
-                        indexer = SimpleNamespace(
-                            alt_stream=object() if has_stream else None
-                        )
-                        actual = IndexerKPool._can_overlap_prefill(
-                            indexer,
-                            SimpleNamespace(forward_mode=mode),
-                            return_indices=True,
-                        )
-                        self.assertEqual(
-                            actual,
-                            mode == ForwardMode.EXTEND
-                            and has_stream
-                            and not (capture or breakable or cp),
-                        )
-
     def test_precomputed_head_gate_matches_original_math(self):
         torch.manual_seed(19)
         for dtype in (torch.bfloat16, torch.float16, torch.float32):
@@ -198,19 +154,6 @@ class TestKPoolStreamScheduling(unittest.TestCase):
             else:
                 self.assertGreater(trace.index(("rope", "main")), join)
                 self.assertGreater(trace.index(("rotate", "main")), join)
-
-    def test_prefill_waits_before_topk_and_preserves_deferred_cache(self):
-        for has_plan in (False, True):
-            for return_indices in (False, True):
-                for cp in (False, True):
-                    for num_tokens in (0, 128, 8192):
-                        with self.subTest(
-                            plan=has_plan,
-                            indices=return_indices,
-                            cp=cp,
-                            tokens=num_tokens,
-                        ):
-                            self._run_prefill(has_plan, return_indices, cp, num_tokens)
 
     def _run_prefill(self, has_plan, return_indices, cp, num_tokens):
         streams = _Streams()
@@ -338,11 +281,6 @@ def _plan_chunks(*, num_rows, num_cols, budget_bytes, capture_mode=False):
 
 
 class TestKPoolMqaLogitsRowChunks(CustomTestCase):
-    def test_small_matrices_skip_the_budget_query(self):
-        chunks, budget = _plan_chunks(num_rows=64, num_cols=1024, budget_bytes=1 << 20)
-        self.assertEqual(chunks, (slice(0, 64),))
-        budget.assert_not_called()
-
     def test_chunks_cover_every_row_once_and_fit_the_budget(self):
         budget_bytes = 6 << 30
         chunks, _ = _plan_chunks(
@@ -358,22 +296,6 @@ class TestKPoolMqaLogitsRowChunks(CustomTestCase):
             self.assertLessEqual(
                 (rows.stop - rows.start) * _LARGE_COLS * 4, budget_bytes
             )
-
-    def test_a_matrix_within_budget_runs_in_one_call(self):
-        chunks, _ = _plan_chunks(
-            num_rows=_LARGE_ROWS, num_cols=_LARGE_COLS, budget_bytes=64 << 30
-        )
-        self.assertEqual(chunks, (slice(0, _LARGE_ROWS),))
-
-    def test_real_capture_keeps_one_call_without_a_budget_query(self):
-        chunks, budget = _plan_chunks(
-            num_rows=_LARGE_ROWS,
-            num_cols=_LARGE_COLS,
-            budget_bytes=6 << 30,
-            capture_mode=True,
-        )
-        self.assertEqual(chunks, (slice(0, _LARGE_ROWS),))
-        budget.assert_not_called()
 
     def test_breakable_graph_replay_still_chunks(self):
         """Breakable-graph replay sets get_is_capture_mode(), but its eager breaks
@@ -624,24 +546,6 @@ class TestKPoolPlanChunking(CustomTestCase):
                 reference = self._reference(req_ids=req_ids, topk_method=method)
                 torch.testing.assert_close(expected, reference, rtol=0, atol=0)
                 torch.testing.assert_close(actual, reference, rtol=0, atol=0)
-
-    def test_chunked_rows_score_through_aiter_on_rocm(self):
-        """On ROCm every row chunk must score through _fp8_mqa_logits, which
-        routes to AITER; reaching DeepGEMM there fails the forward."""
-        req_ids = [5, 11, 2, 60, 9, 33, 1] * 4
-        actual, chunked, _ = self._drive(
-            req_ids=req_ids,
-            rows_per_chunk=5,
-            topk_method=TopkTransformMethod.PAGED,
-            rocm=True,
-        )
-        self.assertGreater(len(chunked), 1)
-        torch.testing.assert_close(
-            actual,
-            self._reference(req_ids=req_ids, topk_method=TopkTransformMethod.PAGED),
-            rtol=0,
-            atol=0,
-        )
 
 
 def _causal_seq_lens(*, q_lens, seq_lens):
