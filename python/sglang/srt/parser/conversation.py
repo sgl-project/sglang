@@ -1123,6 +1123,13 @@ MODEL_TYPE_TO_TEMPLATE = {
 
 
 @register_conv_template_matching_function
+def match_unlimited_svg(model_path: str):
+    # Must stay first: later model_type fallbacks map its config to deepseek-vl2.
+    if "unlimited-svg" in model_path.lower():
+        return "unlimited-ocr"
+
+
+@register_conv_template_matching_function
 def match_points_v15_chat(model_path: str):
     # reference: https://github.com/sgl-project/sglang/issues/12791
     if re.search(r"\bpoints\b", model_path, re.IGNORECASE):

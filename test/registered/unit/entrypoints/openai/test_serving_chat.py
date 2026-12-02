@@ -4541,6 +4541,60 @@ class TestRequestChatTemplateTrustGate(CustomTestCase):
             )
 
 
+class TestInlineImagePlaceholders(CustomTestCase):
+    def setUp(self):
+        super().setUp()
+        reset_context()
+        self.addCleanup(reset_context)
+        publish(ServerArgs(model_path="dummy"), role="tokenizer")
+
+    def _render(self, *, template_name, auto_map):
+        tokenizer_manager = _MockTokenizerManager()
+        tokenizer_manager.model_config.hf_config.auto_map = auto_map
+        template_manager = _MockTemplateManager()
+        template_manager.chat_template_name = template_name
+        chat = OpenAIServingChat(tokenizer_manager, template_manager)
+        request = ChatCompletionRequest(
+            model="x",
+            messages=[
+                {
+                    "role": "user",
+                    "content": [
+                        {
+                            "type": "image_url",
+                            "image_url": {"url": "data:image/png;base64,AAAA"},
+                        },
+                        {"type": "text", "text": "<image> SVG:"},
+                    ],
+                }
+            ],
+        )
+        return chat._apply_conversation_template(request, is_multimodal=True)
+
+    def test_unlimited_svg_prompt_keeps_a_single_image_placeholder(self):
+        """The authors' payload [image, "<image> SVG:"] was rendered with a second
+        placeholder, so one image failed the placeholder-count check."""
+        result = self._render(
+            template_name="unlimited-ocr",
+            auto_map={"AutoModel": "modeling_unlimitedsvg.UnlimitedSVGForCausalLM"},
+        )
+
+        self.assertEqual(result.prompt, "<image> SVG:")
+        self.assertEqual(len(result.image_data), 1)
+
+    def test_other_ocr_models_keep_prepending_the_image_placeholder(self):
+        """Unlimited-OCR v1 shares the template with Unlimited-SVG, so inline
+        placeholders must follow the model rather than the template name."""
+        deepseek_ocr = {"AutoModel": "modeling_deepseekocr.DeepseekOCRForCausalLM"}
+        for template_name, auto_map, expected in (
+            ("unlimited-ocr", {}, "<image><image> SVG:"),
+            ("deepseek-ocr", deepseek_ocr, "<image>\n<image> SVG:"),
+        ):
+            with self.subTest(template=template_name):
+                result = self._render(template_name=template_name, auto_map=auto_map)
+                self.assertEqual(result.prompt, expected)
+
+
 class TestStreamNullFieldsOutsideK3(CustomTestCase):
     def test_reasoning_content_key_kept(self):
         frame = json.loads(build_sse_content("id", 0, "m", 0, content="hi")[6:])
