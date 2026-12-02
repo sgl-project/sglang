@@ -11,7 +11,7 @@ discovers engines from a static URL list or Kubernetes EndpointSlices.
 - [Quick start](#quick-start)
 - [Key interfaces](#key-interfaces)
 - [Routing policies](#routing-policies)
-- [Request-weighted admission](#request-weighted-admission)
+- [Tenant-weighted admission](#tenant-weighted-admission)
 - [Deployment examples](#deployment-examples)
 - [Add a new policy](#add-a-new-policy)
 - [Other features](#other-features)
@@ -153,17 +153,17 @@ Both edges speak cleartext HTTP/2 where the peer does; see
 [operations](#operations). With `--grpc-port`, the router also serves the
 engine's [native gRPC](#native-grpc) API.
 
-### Request-weighted admission
+### Tenant-weighted admission
 
 Pass `--weighted-queue-config queue.json` to configure local admission, or use
-`--queue-mode off|request|tenant` with default limits (128 in flight).
+`--queue-mode off|tenant` with default limits (128 in flight).
 Without either flag, admission is off. The CLI mode overrides the file's mode;
 switching modes requires a restart. Off preserves the existing request path and
 does not consume scheduling headers.
 
 ```json
 {
-  "mode": "request",
+  "mode": "tenant",
   "max_inflight": 128,
   "max_queued_requests": 1024,
   "max_queued_body_bytes": 67108864,
@@ -172,7 +172,8 @@ does not consume scheduling headers.
 ```
 
 `max_inflight` is required in a file; the other fields default to the values above.
-Files without `mode` retain request-level scheduling. All
+Files without `mode` use tenant scheduling. The former `request` mode is no
+longer accepted; migrate to tenant mode and supply a stable tenant ID. All
 limits must be positive. HTTP inference and native gRPC Generate share the same
 queue. Health, management and local tokenization requests do not take a slot.
 
@@ -183,15 +184,7 @@ The gateway must replace client-supplied weights before forwarding them. The
 router consumes the header when enabled and does not forward it to workers.
 This header is a scheduling hint, not an authentication or authorization token.
 
-Each request receives a virtual finish position: the current virtual progress
-plus a fixed unit of work divided by its weight. The smallest position is
-admitted first, with arrival order breaking ties; each grant advances virtual
-progress to its position. A newly arriving high-weight request may overtake
-waiting work, but starts from the current progress rather than zero. Equal
-weights are FIFO. This schedules individual requests, not tenants or persistent
-task groups, and does not promise proportional GPU time or token throughput.
-
-With `mode: "tenant"`, the gateway must also set `x-sgl-tenant-id` to 1–128
+The gateway must also set `x-sgl-tenant-id` to 1–128
 visible ASCII characters. Missing, invalid or duplicate tenant IDs return 400
 (`invalid_tenant_id`). The router consumes both scheduling headers. Resolve
 API keys and external weight lookups in the gateway, mapping all keys for one
@@ -201,12 +194,13 @@ Each tenant has a FIFO queue in enqueue order, and only its head competes for
 admission. The tenant's virtual finish advances after each grant, giving
 continuously backlogged tenants proportional request shares. Idle tenants do not
 accumulate credit, and unused capacity is available to other tenants. The weight
-header sets the tenant weight; an update applies after its currently scheduled head. Default tenant
+header sets the tenant weight; an update applies after its currently scheduled
+head. Weights allocate request shares, not GPU time or token throughput. Default tenant
 limits are `max_tenants: 1024`, `max_queued_requests_per_tenant: 128`, and
 `max_queued_body_bytes_per_tenant: 8388608`, in addition to the global limits.
 These bounds apply to waiting work; tenant state is reclaimed when its queue empties.
 
-Either enabled mode can add backend capacity feedback:
+Tenant admission can add backend capacity feedback:
 
 ```json
 {

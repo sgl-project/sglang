@@ -184,7 +184,9 @@ fn context_config(engine: &Engine, cfg: Config) -> Arc<AppContext> {
     ))
 }
 fn request(id: &str, weight: Option<&str>, stream: bool) -> Request<Body> {
-    let mut req = Request::post("/v1/chat/completions").header("content-type", "application/json");
+    let mut req = Request::post("/v1/chat/completions")
+        .header("content-type", "application/json")
+        .header("x-sgl-tenant-id", "default");
     if let Some(weight) = weight {
         req = req.header("x-sgl-request-weight", weight);
     }
@@ -250,17 +252,22 @@ fn error(response: &axum::response::Response, status: StatusCode, code: &str) {
 }
 
 #[tokio::test]
-async fn weighted_public_requests_reorder_and_keep_low_weight_progressing() {
+async fn weighted_public_tenants_reorder_and_keep_low_weight_progressing() {
     let mut engine = engine().await;
     let ctx = context(&engine, Some(limits(128, 10_000)));
     let queue = ctx.weighted_queue.as_ref().unwrap();
     let blocker = queue
-        .acquire(1, 0, tokio::time::Instant::now() + Duration::from_secs(10))
+        .acquire_for(
+            Some("blocker"),
+            1,
+            0,
+            tokio::time::Instant::now() + Duration::from_secs(10),
+        )
         .await
         .unwrap();
-    let four = enqueue(&ctx, "four", "4");
-    let two = enqueue(&ctx, "two", "2");
-    let one = enqueue(&ctx, "one", "1");
+    let four = tenant_enqueue(&ctx, "four", "four", "4");
+    let two = tenant_enqueue(&ctx, "two", "two", "2");
+    let one = tenant_enqueue(&ctx, "one", "one", "1");
     let mut tasks = vec![
         tokio::spawn(finish(four)),
         tokio::spawn(finish(two)),
@@ -270,7 +277,7 @@ async fn weighted_public_requests_reorder_and_keep_low_weight_progressing() {
     let a = arrival(&mut engine).await;
     assert_eq!(a.id, "four");
     assert_eq!(a.forwarded_weight, None);
-    let high = enqueue(&ctx, "high", "100");
+    let high = tenant_enqueue(&ctx, "high", "high", "100");
     tasks.push(tokio::spawn(finish(high)));
     a.release.send(()).unwrap();
     let a = arrival(&mut engine).await;
@@ -282,10 +289,9 @@ async fn weighted_public_requests_reorder_and_keep_low_weight_progressing() {
     let mut current = a;
     let mut saw_two = false;
     let mut saw_one = false;
-    // Serving weight two leaves two high requests with the same virtual finish tag.
-    // Each subsequent progress step may therefore require two high completions.
+    // Keep the same high-weight tenant backlogged while lower-weight tenants wait.
     for _ in 0..200 {
-        let high = enqueue(&ctx, "high", "100");
+        let high = tenant_enqueue(&ctx, "high", "high", "100");
         tasks.push(tokio::spawn(finish(high)));
         current.release.send(()).unwrap();
         current = arrival(&mut engine).await;
@@ -317,7 +323,12 @@ async fn public_rejections_and_cancelled_waiters_never_reach_engine() {
     let ctx = context(&engine, Some(limits(1, 100)));
     let queue = ctx.weighted_queue.as_ref().unwrap();
     let blocker = queue
-        .acquire(1, 0, tokio::time::Instant::now() + Duration::from_secs(10))
+        .acquire_for(
+            Some("blocker"),
+            1,
+            0,
+            tokio::time::Instant::now() + Duration::from_secs(10),
+        )
         .await
         .unwrap();
     for value in ["0", "101", "-1", "1.5", "", "abc"] {
@@ -501,7 +512,8 @@ async fn retry_keeps_one_admission_slot_across_worker_attempts() {
     );
     let permit = tokio::time::timeout(
         Duration::from_secs(5),
-        ctx.weighted_queue.as_ref().unwrap().acquire(
+        ctx.weighted_queue.as_ref().unwrap().acquire_for(
+            Some("probe"),
             1,
             0,
             tokio::time::Instant::now() + Duration::from_secs(5),
@@ -526,7 +538,12 @@ async fn request_budget_includes_queue_and_retry_backoff() {
         .weighted_queue
         .as_ref()
         .unwrap()
-        .acquire(1, 0, tokio::time::Instant::now() + Duration::from_secs(5))
+        .acquire_for(
+            Some("blocker"),
+            1,
+            0,
+            tokio::time::Instant::now() + Duration::from_secs(5),
+        )
         .await
         .unwrap();
     let started = tokio::time::Instant::now();
@@ -704,9 +721,10 @@ async fn tenant_quota_cancellation_and_timeout_release_tenant_capacity() {
 #[tokio::test]
 async fn tenant_headers_are_validated_and_off_mode_preserves_headers() {
     let engine = engine().await;
-    let ctx = context(&engine, Some(tenant_limits(8, 10_000)));
+    let ctx = context(&engine, Some(limits(8, 10_000)));
     for tenant in [None, Some(""), Some("a b"), Some("\t")] {
         let mut req = request("invalid", Some("1"), false);
+        req.headers_mut().remove("x-sgl-tenant-id");
         if let Some(tenant) = tenant {
             req.headers_mut()
                 .insert("x-sgl-tenant-id", tenant.parse().unwrap());
@@ -1057,82 +1075,76 @@ async fn backend_missing_feedback_timeout_and_cancel_do_not_leak_after_recovery(
 
 #[tokio::test]
 async fn backend_full_pool_pending_head_preserves_other_deadlines_and_recovers() {
-    for mode in [QueueMode::Request, QueueMode::Tenant] {
-        let mut engine = engine().await;
-        let mut queue = tenant_limits(2, 10_000);
-        queue.mode = mode;
-        queue.max_queued_requests = 2;
-        let mut ctx = backend_context_with_queue(&engine, queue);
-        Arc::get_mut(&mut ctx).unwrap().proxy =
-            Arc::new(Proxy::new(Duration::from_millis(1_000)).unwrap());
-        report_load(&ctx, &engine, 1, std::time::Instant::now());
+    let mut engine = engine().await;
+    let mut queue = tenant_limits(2, 10_000);
+    queue.max_queued_requests = 2;
+    let mut ctx = backend_context_with_queue(&engine, queue);
+    Arc::get_mut(&mut ctx).unwrap().proxy =
+        Arc::new(Proxy::new(Duration::from_millis(1_000)).unwrap());
+    report_load(&ctx, &engine, 1, std::time::Instant::now());
 
-        // An older low-weight request expires behind a newer high-weight head.
-        let timed = tenant_enqueue(&ctx, "expired", "expired", "1");
-        tokio::time::sleep(Duration::from_millis(600)).await;
-        let head = tenant_enqueue(&ctx, "cancelled-head", "head", "100");
-        error(
-            &dispatch(&ctx, tenant_request("full", "full", "1")).await,
-            StatusCode::TOO_MANY_REQUESTS,
-            "weighted_queue_full",
-        );
-        let response = tokio::time::timeout(Duration::from_millis(700), timed)
-            .await
-            .expect("the request behind a Pending head must observe its own deadline");
-        error(
-            &response,
-            StatusCode::GATEWAY_TIMEOUT,
-            "weighted_queue_timeout",
-        );
-        let head = poll_ingress(head);
-        // Timeout frees one queue slot even while the full-pool head stays Pending.
-        let cancelled_follower = tenant_enqueue(&ctx, "cancelled-follower", "low", "1");
-        drop(cancelled_follower);
-        // Dropping a follower must also reclaim its slot without scanning past the head.
-        let low = tenant_enqueue(&ctx, "low", "low", "1");
-        drop(head);
-        // Cancellation must reclaim the remaining slot without charging service.
-        let high = tenant_enqueue(&ctx, "high", "head", "100");
-        assert_no_arrival(&mut engine).await;
-        let low = tokio::spawn(finish(low));
-        let high = tokio::spawn(finish(high));
-        report_load(&ctx, &engine, 0, std::time::Instant::now());
-        let first = arrival(&mut engine).await;
-        assert_eq!(first.id, "high");
-        first.release.send(()).unwrap();
-        let second = arrival(&mut engine).await;
-        assert_eq!(second.id, "low");
-        second.release.send(()).unwrap();
-        high.await.unwrap();
-        low.await.unwrap();
-        assert_no_arrival(&mut engine).await;
-    }
+    // An older low-weight request expires behind a newer high-weight head.
+    let timed = tenant_enqueue(&ctx, "expired", "expired", "1");
+    tokio::time::sleep(Duration::from_millis(600)).await;
+    let head = tenant_enqueue(&ctx, "cancelled-head", "head", "100");
+    error(
+        &dispatch(&ctx, tenant_request("full", "full", "1")).await,
+        StatusCode::TOO_MANY_REQUESTS,
+        "weighted_queue_full",
+    );
+    let response = tokio::time::timeout(Duration::from_millis(700), timed)
+        .await
+        .expect("the request behind a Pending head must observe its own deadline");
+    error(
+        &response,
+        StatusCode::GATEWAY_TIMEOUT,
+        "weighted_queue_timeout",
+    );
+    let head = poll_ingress(head);
+    // Timeout frees one queue slot even while the full-pool head stays Pending.
+    let cancelled_follower = tenant_enqueue(&ctx, "cancelled-follower", "low", "1");
+    drop(cancelled_follower);
+    // Dropping a follower must also reclaim its slot without scanning past the head.
+    let low = tenant_enqueue(&ctx, "low", "low", "1");
+    drop(head);
+    // Cancellation must reclaim the remaining slot without charging service.
+    let high = tenant_enqueue(&ctx, "high", "head", "100");
+    assert_no_arrival(&mut engine).await;
+    let low = tokio::spawn(finish(low));
+    let high = tokio::spawn(finish(high));
+    report_load(&ctx, &engine, 0, std::time::Instant::now());
+    let first = arrival(&mut engine).await;
+    assert_eq!(first.id, "high");
+    first.release.send(()).unwrap();
+    let second = arrival(&mut engine).await;
+    assert_eq!(second.id, "low");
+    second.release.send(()).unwrap();
+    high.await.unwrap();
+    low.await.unwrap();
+    assert_no_arrival(&mut engine).await;
 }
 
 #[tokio::test]
 async fn backend_full_pool_shutdown_releases_pending_head_and_followers() {
-    for mode in [QueueMode::Request, QueueMode::Tenant] {
-        let mut engine = engine().await;
-        let mut queue = tenant_limits(2, 10_000);
-        queue.mode = mode;
-        let ctx = backend_context_with_queue(&engine, queue);
-        report_load(&ctx, &engine, 1, std::time::Instant::now());
-        let head = tenant_enqueue(&ctx, "head", "head", "100");
-        let follower = tenant_enqueue(&ctx, "follower", "follower", "1");
-        assert_no_arrival(&mut engine).await;
-        ctx.mark_not_ready();
-        for waiter in [head, follower] {
-            let response = tokio::time::timeout(Duration::from_secs(1), waiter)
-                .await
-                .expect("shutdown must wake every full-pool waiter");
-            error(
-                &response,
-                StatusCode::SERVICE_UNAVAILABLE,
-                "weighted_queue_unavailable",
-            );
-        }
-        assert_no_arrival(&mut engine).await;
+    let mut engine = engine().await;
+    let queue = tenant_limits(2, 10_000);
+    let ctx = backend_context_with_queue(&engine, queue);
+    report_load(&ctx, &engine, 1, std::time::Instant::now());
+    let head = tenant_enqueue(&ctx, "head", "head", "100");
+    let follower = tenant_enqueue(&ctx, "follower", "follower", "1");
+    assert_no_arrival(&mut engine).await;
+    ctx.mark_not_ready();
+    for waiter in [head, follower] {
+        let response = tokio::time::timeout(Duration::from_secs(1), waiter)
+            .await
+            .expect("shutdown must wake every full-pool waiter");
+        error(
+            &response,
+            StatusCode::SERVICE_UNAVAILABLE,
+            "weighted_queue_unavailable",
+        );
     }
+    assert_no_arrival(&mut engine).await;
 }
 
 #[tokio::test]

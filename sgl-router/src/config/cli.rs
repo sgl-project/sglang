@@ -123,7 +123,7 @@ pub struct ModelArgs {
 
 #[derive(clap::Args, Debug)]
 pub struct ServerArgs {
-    /// Optional JSON configuration for request-weighted admission.
+    /// Optional JSON configuration for tenant-weighted admission.
     #[arg(long, value_name = "FILE")]
     pub weighted_queue_config: Option<std::path::PathBuf>,
     /// Override the configured queue mode; without a file, use default limits.
@@ -1553,11 +1553,7 @@ mod tests {
     fn queue_mode_selects_defaults_and_overrides_the_file() {
         use crate::server::weighted_queue::QueueMode;
         use std::io::Write;
-        for (value, expected) in [
-            ("off", QueueMode::Off),
-            ("request", QueueMode::Request),
-            ("tenant", QueueMode::Tenant),
-        ] {
+        for (value, expected) in [("off", QueueMode::Off), ("tenant", QueueMode::Tenant)] {
             let config = into_config_owned(with_model(&[
                 "--worker-urls",
                 "http://10.0.0.1:30000",
@@ -1584,6 +1580,13 @@ mod tests {
         let queue = config.server.weighted_queue.unwrap();
         assert_eq!(queue.mode, QueueMode::Off);
         assert_eq!(queue.max_inflight, 7);
+        assert!(Cli::try_parse_from(with_model(&[
+            "--worker-urls",
+            "http://10.0.0.1:30000",
+            "--queue-mode",
+            "request"
+        ]))
+        .is_err());
         assert!(Cli::try_parse_from(with_model(&[
             "--worker-urls",
             "http://10.0.0.1:30000",
@@ -1615,6 +1618,7 @@ mod tests {
             ]))
             .unwrap();
             let queue = config.server.weighted_queue.unwrap();
+            assert_eq!(queue.mode, crate::server::weighted_queue::QueueMode::Tenant);
             assert_eq!(
                 (
                     queue.max_inflight,
@@ -1631,6 +1635,7 @@ mod tests {
     fn weighted_queue_config_rejects_invalid_files() {
         use std::io::Write;
         for json in [
+            r#"{"mode":"request","max_inflight":1}"#,
             r#"{"max_inflight":0}"#,
             r#"{"max_inflight":1,"max_queued_requests":0}"#,
             r#"{"max_inflight":1,"max_queued_body_bytes":0}"#,

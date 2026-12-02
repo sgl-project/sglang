@@ -757,7 +757,7 @@ async fn errors_arrive_as_grpc_status() {
     assert_eq!(codes, [Code::Internal, Code::Unavailable]);
 }
 
-/// Native streaming and HTTP ingress share one request-level admission budget.
+/// Native streaming and HTTP ingress share one tenant admission budget.
 #[tokio::test]
 async fn weighted_queue_native_metadata_and_stream_share_http_capacity() {
     use axum::body::Body;
@@ -765,6 +765,13 @@ async fn weighted_queue_native_metadata_and_stream_share_http_capacity() {
     use tokio::sync::{mpsc, oneshot};
     use tower::ServiceExt;
 
+    let tenant_generate = || {
+        let mut request = tonic::Request::new(generate(true));
+        request
+            .metadata_mut()
+            .insert("x-sgl-tenant-id", "default".parse().unwrap());
+        request
+    };
     for cancel in [false, true] {
         let (arrived, mut arrivals) = mpsc::unbounded_channel::<oneshot::Sender<()>>();
         let port = MockEngine::default()
@@ -772,6 +779,7 @@ async fn weighted_queue_native_metadata_and_stream_share_http_capacity() {
                 "Generate",
                 move |request: tonic::Request<proto::GenerateRequest>| {
                     assert!(request.metadata().get("x-sgl-request-weight").is_none());
+                    assert!(request.metadata().get("x-sgl-tenant-id").is_none());
                     let (release, wait) = oneshot::channel();
                     arrived.send(release).unwrap();
                     stream::once(async { Ok(frame("first", false)) })
@@ -795,8 +803,12 @@ async fn weighted_queue_native_metadata_and_stream_share_http_capacity() {
         .unwrap();
         Arc::get_mut(&mut ctx).unwrap().weighted_queue = Some(queue);
         let mut client = serve_grpc(ctx.clone()).await;
+        assert_eq!(
+            client.generate(generate(true)).await.unwrap_err().code(),
+            Code::InvalidArgument
+        );
         for value in ["0", "101", "bad"] {
-            let mut request = tonic::Request::new(generate(true));
+            let mut request = tenant_generate();
             request
                 .metadata_mut()
                 .insert("x-sgl-request-weight", value.parse().unwrap());
@@ -805,7 +817,7 @@ async fn weighted_queue_native_metadata_and_stream_share_http_capacity() {
                 Code::InvalidArgument
             );
         }
-        let mut duplicate = tonic::Request::new(generate(true));
+        let mut duplicate = tenant_generate();
         duplicate
             .metadata_mut()
             .append("x-sgl-request-weight", "1".parse().unwrap());
@@ -818,7 +830,7 @@ async fn weighted_queue_native_metadata_and_stream_share_http_capacity() {
         );
         assert!(arrivals.try_recv().is_err());
 
-        let mut request = tonic::Request::new(generate(true));
+        let mut request = tenant_generate();
         request
             .metadata_mut()
             .insert("x-sgl-request-weight", "4".parse().unwrap());
@@ -830,6 +842,7 @@ async fn weighted_queue_native_metadata_and_stream_share_http_capacity() {
             .unwrap();
         let http = axum::http::Request::post("/v1/chat/completions")
             .header("content-type", "application/json")
+            .header("x-sgl-tenant-id", "default")
             .body(Body::from(
                 json!({"model":"tiny","messages":[{"role":"user","content":"queued"}]}).to_string(),
             ))
@@ -842,7 +855,7 @@ async fn weighted_queue_native_metadata_and_stream_share_http_capacity() {
             Poll::Pending
         ));
         assert_eq!(
-            client.generate(generate(true)).await.unwrap_err().code(),
+            client.generate(tenant_generate()).await.unwrap_err().code(),
             Code::ResourceExhausted
         );
         assert!(arrivals.try_recv().is_err());
@@ -856,8 +869,9 @@ async fn weighted_queue_native_metadata_and_stream_share_http_capacity() {
         }
         // A subsequent RPC must acquire the released permit and reach the engine.
         let mut next_client = client.clone();
+        let next_request = tenant_generate();
         let next =
-            tokio::spawn(async move { collect(next_client.generate(generate(true)).await).await });
+            tokio::spawn(async move { collect(next_client.generate(next_request).await).await });
         let release = tokio::time::timeout(Duration::from_secs(5), arrivals.recv())
             .await
             .unwrap()

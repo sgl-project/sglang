@@ -16,7 +16,6 @@ use tokio::{sync::oneshot, time::Instant};
 pub enum QueueMode {
     Off,
     #[default]
-    Request,
     Tenant,
 }
 
@@ -51,7 +50,7 @@ impl Default for WeightedQueueConfig {
     fn default() -> Self {
         Self {
             max_inflight: 1,
-            mode: QueueMode::Request,
+            mode: QueueMode::Tenant,
             backend: None,
             max_tenants: default_requests(),
             max_queued_requests_per_tenant: default_tenant_requests(),
@@ -149,7 +148,6 @@ struct State {
     bytes: usize,
     progress: u128,
     sequence: u128,
-    waiting: BTreeMap<Key, Waiter>,
     tenants: BTreeMap<String, Tenant>,
     eligible: BTreeMap<Key, String>,
     queued: usize,
@@ -164,29 +162,16 @@ pub struct QueuePermit {
 struct Ticket {
     queue: Arc<WeightedQueue>,
     key: Key,
-    tenant: Option<String>,
+    tenant: String,
 }
 
 impl WeightedQueue {
-    pub fn mode(&self) -> QueueMode {
-        self.config.mode
-    }
-
     pub fn new(config: WeightedQueueConfig) -> Result<Arc<Self>, String> {
         config.validate()?;
         Ok(Arc::new(Self {
             config,
             state: Mutex::new(State::default()),
         }))
-    }
-
-    pub async fn acquire(
-        self: &Arc<Self>,
-        weight: u8,
-        body_bytes: usize,
-        deadline: Instant,
-    ) -> Result<QueuePermit, QueueError> {
-        self.acquire_for(None, weight, body_bytes, deadline).await
     }
 
     pub async fn acquire_for(
@@ -245,7 +230,6 @@ impl WeightedQueue {
                 .checked_add(1_000_000u128.div_ceil(u128::from(weight)))
                 .ok_or(QueueError::Closed)?;
             if ready.is_none()
-                && state.waiting.is_empty()
                 && state.eligible.is_empty()
                 && state.inflight < self.config.max_inflight
             {
@@ -259,7 +243,7 @@ impl WeightedQueue {
                 .bytes
                 .checked_add(body_bytes)
                 .ok_or(QueueError::Full)?;
-            if state.waiting.len() + state.queued >= self.config.max_queued_requests
+            if state.queued >= self.config.max_queued_requests
                 || bytes > self.config.max_queued_body_bytes
             {
                 return Err(QueueError::Full);
@@ -274,47 +258,44 @@ impl WeightedQueue {
                 sender,
                 ready,
             };
-            if let Some(id) = tenant {
-                if let Some(entry) = state.tenants.get_mut(id) {
-                    if entry.waiting.len() >= self.config.max_queued_requests_per_tenant
-                        || entry
-                            .bytes
-                            .checked_add(body_bytes)
-                            .is_none_or(|n| n > self.config.max_queued_body_bytes_per_tenant)
-                    {
-                        return Err(QueueError::Full);
-                    }
-                    entry.bytes += body_bytes;
-                    entry.weight = weight;
-                    entry.waiting.push_back((sequence, waiter));
-                } else {
-                    if state.tenants.len() >= self.config.max_tenants
-                        || body_bytes > self.config.max_queued_body_bytes_per_tenant
-                    {
-                        return Err(QueueError::Full);
-                    }
-                    state.eligible.insert(key, id.to_owned());
-                    state.tenants.insert(
-                        id.to_owned(),
-                        Tenant {
-                            waiting: VecDeque::from([(sequence, waiter)]),
-                            bytes: body_bytes,
-                            weight,
-                            key,
-                        },
-                    );
+            let id = tenant.unwrap();
+            if let Some(entry) = state.tenants.get_mut(id) {
+                if entry.waiting.len() >= self.config.max_queued_requests_per_tenant
+                    || entry
+                        .bytes
+                        .checked_add(body_bytes)
+                        .is_none_or(|n| n > self.config.max_queued_body_bytes_per_tenant)
+                {
+                    return Err(QueueError::Full);
                 }
-                state.queued += 1;
+                entry.bytes += body_bytes;
+                entry.weight = weight;
+                entry.waiting.push_back((sequence, waiter));
             } else {
-                state.waiting.insert(key, waiter);
+                if state.tenants.len() >= self.config.max_tenants
+                    || body_bytes > self.config.max_queued_body_bytes_per_tenant
+                {
+                    return Err(QueueError::Full);
+                }
+                state.eligible.insert(key, id.to_owned());
+                state.tenants.insert(
+                    id.to_owned(),
+                    Tenant {
+                        waiting: VecDeque::from([(sequence, waiter)]),
+                        bytes: body_bytes,
+                        weight,
+                        key,
+                    },
+                );
             }
+            state.queued += 1;
             state.bytes = bytes;
             (
                 receiver,
                 Ticket {
                     queue: self.clone(),
                     key,
-                    tenant: tenant.map(str::to_owned),
+                    tenant: id.to_owned(),
                 },
                 self.pump(&mut state),
             )
@@ -354,7 +335,7 @@ impl WeightedQueue {
                     }
                 }
             };
-            let (finish, waiter, error) = if self.config.mode == QueueMode::Tenant {
+            let (finish, waiter, error) = {
                 let Some((key, id, error)) = state.eligible.iter().find_map(|(key, id)| {
                     available(&state.tenants[id].waiting.front().unwrap().1)
                         .map(|error| (*key, id.clone(), error))
@@ -383,19 +364,6 @@ impl WeightedQueue {
                 } else {
                     state.tenants.remove(&id);
                 }
-                (key.0, waiter, error)
-            } else {
-                let Some((key, error)) = state
-                    .waiting
-                    .iter()
-                    .find_map(|(key, waiter)| available(waiter).map(|error| (*key, error)))
-                else {
-                    break;
-                };
-                let Ok(error) = error else {
-                    break;
-                };
-                let waiter = state.waiting.remove(&key).unwrap();
                 (key.0, waiter, error)
             };
             state.bytes -= waiter.bytes;
@@ -450,7 +418,7 @@ impl WeightedQueue {
             state.bytes = 0;
             state.eligible.clear();
             state.queued = 0;
-            let mut waiting: Vec<_> = std::mem::take(&mut state.waiting).into_values().collect();
+            let mut waiting = Vec::new();
             for (_, tenant) in std::mem::take(&mut state.tenants) {
                 waiting.extend(tenant.waiting.into_iter().map(|(_, waiter)| waiter));
             }
@@ -464,31 +432,28 @@ impl WeightedQueue {
 impl Drop for Ticket {
     fn drop(&mut self) {
         let mut state = self.queue.state.lock().unwrap();
-        if let Some(id) = &self.tenant {
-            if let Some(entry) = state.tenants.get_mut(id) {
-                if let Some(index) = entry.waiting.iter().position(|(seq, _)| *seq == self.key.1) {
-                    let (_, waiter) = entry.waiting.remove(index).unwrap();
-                    entry.bytes -= waiter.bytes;
-                    let old_key = entry.key;
-                    let next_key = entry.waiting.front().map(|(seq, _)| (old_key.0, *seq));
+        let id = &self.tenant;
+        if let Some(entry) = state.tenants.get_mut(id) {
+            if let Some(index) = entry.waiting.iter().position(|(seq, _)| *seq == self.key.1) {
+                let (_, waiter) = entry.waiting.remove(index).unwrap();
+                entry.bytes -= waiter.bytes;
+                let old_key = entry.key;
+                let next_key = entry.waiting.front().map(|(seq, _)| (old_key.0, *seq));
+                if let Some(key) = next_key {
+                    entry.key = key;
+                }
+                state.bytes -= waiter.bytes;
+                state.queued -= 1;
+                if index == 0 {
+                    state.eligible.remove(&old_key);
                     if let Some(key) = next_key {
-                        entry.key = key;
-                    }
-                    state.bytes -= waiter.bytes;
-                    state.queued -= 1;
-                    if index == 0 {
-                        state.eligible.remove(&old_key);
-                        if let Some(key) = next_key {
-                            state.eligible.insert(key, id.clone());
-                        }
-                    }
-                    if next_key.is_none() {
-                        state.tenants.remove(id);
+                        state.eligible.insert(key, id.clone());
                     }
                 }
+                if next_key.is_none() {
+                    state.tenants.remove(id);
+                }
             }
-        } else if let Some(waiter) = state.waiting.remove(&self.key) {
-            state.bytes -= waiter.bytes;
         }
         let deliveries = self.queue.pump(&mut state);
         drop(state);
@@ -525,7 +490,7 @@ mod tests {
     #[test]
     fn configuration_defaults_and_validation() {
         let config: WeightedQueueConfig = serde_json::from_str(r#"{"max_inflight":2}"#).unwrap();
-        assert_eq!(config.mode, QueueMode::Request);
+        assert_eq!(config.mode, QueueMode::Tenant);
         assert_eq!(config.max_tenants, 1024);
         assert_eq!(config.max_queued_requests_per_tenant, 128);
         assert_eq!(config.max_queued_body_bytes_per_tenant, 8 * 1024 * 1024);
@@ -538,6 +503,10 @@ mod tests {
                 .is_err()
         );
         assert!(serde_json::from_str::<WeightedQueueConfig>("{}").is_err());
+        assert!(serde_json::from_str::<WeightedQueueConfig>(
+            r#"{"max_inflight":2,"mode":"request"}"#
+        )
+        .is_err());
         assert!(WeightedQueueConfig {
             max_inflight: 0,
             ..config
@@ -549,17 +518,17 @@ mod tests {
     #[tokio::test]
     async fn weighted_order_and_new_arrivals_use_current_progress() {
         let q = queue(1);
-        let held = q.acquire(1, 1, deadline()).await.unwrap();
-        let mut low = Box::pin(q.acquire(1, 1, deadline()));
-        let mut middle = Box::pin(q.acquire(2, 1, deadline()));
-        let mut high = Box::pin(q.acquire(4, 1, deadline()));
+        let held = q.acquire_for(Some("held"), 1, 1, deadline()).await.unwrap();
+        let mut low = Box::pin(q.acquire_for(Some("low"), 1, 1, deadline()));
+        let mut middle = Box::pin(q.acquire_for(Some("middle"), 2, 1, deadline()));
+        let mut high = Box::pin(q.acquire_for(Some("high"), 4, 1, deadline()));
         assert!(poll!(&mut low).is_pending());
         assert!(poll!(&mut middle).is_pending());
         assert!(poll!(&mut high).is_pending());
         drop(held);
         let high = high.await.unwrap();
         assert!(poll!(&mut middle).is_pending());
-        let mut newcomer = Box::pin(q.acquire(100, 1, deadline()));
+        let mut newcomer = Box::pin(q.acquire_for(Some("newcomer"), 100, 1, deadline()));
         assert!(poll!(&mut newcomer).is_pending());
         drop(high);
         let newcomer = newcomer.await.unwrap();
@@ -567,7 +536,7 @@ mod tests {
         let mut held = middle.await.unwrap();
         // Repeated high-weight arrivals eventually finish behind the old request.
         for _ in 0..100 {
-            let mut next = Box::pin(q.acquire(100, 1, deadline()));
+            let mut next = Box::pin(q.acquire_for(Some("next"), 100, 1, deadline()));
             assert!(poll!(&mut next).is_pending());
             drop(held);
             if let std::task::Poll::Ready(permit) = poll!(&mut low) {
@@ -583,13 +552,13 @@ mod tests {
     #[tokio::test]
     async fn equal_weights_are_fifo_and_cancellation_reclaims_budget() {
         let q = queue(1);
-        let held = q.acquire(1, 1, deadline()).await.unwrap();
-        let mut first = Box::pin(q.acquire(2, 10, deadline()));
-        let mut second = Box::pin(q.acquire(2, 6, deadline()));
+        let held = q.acquire_for(Some("same"), 1, 1, deadline()).await.unwrap();
+        let mut first = Box::pin(q.acquire_for(Some("same"), 2, 10, deadline()));
+        let mut second = Box::pin(q.acquire_for(Some("same"), 2, 6, deadline()));
         assert!(poll!(&mut first).is_pending());
         assert!(poll!(&mut second).is_pending());
         assert!(matches!(
-            q.acquire(1, 1, deadline()).await,
+            q.acquire_for(Some("same"), 1, 1, deadline()).await,
             Err(QueueError::Full)
         ));
         drop(held);
@@ -605,21 +574,21 @@ mod tests {
     async fn timeout_close_and_invalid_weight() {
         let q = queue(1);
         assert!(matches!(
-            q.acquire(0, 1, deadline()).await,
+            q.acquire_for(Some("same"), 0, 1, deadline()).await,
             Err(QueueError::InvalidWeight)
         ));
-        let held = q.acquire(1, 1, deadline()).await.unwrap();
+        let held = q.acquire_for(Some("same"), 1, 1, deadline()).await.unwrap();
         assert!(matches!(
-            q.acquire(1, 1, deadline()).await,
+            q.acquire_for(Some("same"), 1, 1, deadline()).await,
             Err(QueueError::Timeout)
         ));
         assert_eq!(q.state.lock().unwrap().bytes, 0);
-        let mut waiter = Box::pin(q.acquire(1, 1, deadline()));
+        let mut waiter = Box::pin(q.acquire_for(Some("same"), 1, 1, deadline()));
         assert!(poll!(&mut waiter).is_pending());
         q.close();
         assert!(matches!(waiter.await, Err(QueueError::Closed)));
         assert!(matches!(
-            q.acquire(1, 1, deadline()).await,
+            q.acquire_for(Some("same"), 1, 1, deadline()).await,
             Err(QueueError::Closed)
         ));
         drop(held);
@@ -629,8 +598,8 @@ mod tests {
     #[tokio::test]
     async fn cancelled_delivery_releases_claimed_capacity() {
         let q = queue(1);
-        let mut held = q.acquire(1, 1, deadline()).await.unwrap();
-        let mut waiter = Box::pin(q.acquire(1, 1, deadline()));
+        let mut held = q.acquire_for(Some("same"), 1, 1, deadline()).await.unwrap();
+        let mut waiter = Box::pin(q.acquire_for(Some("same"), 1, 1, deadline()));
         assert!(poll!(&mut waiter).is_pending());
         // Reproduce cancellation between claiming capacity and sending the permit.
         let deliveries = {
@@ -643,7 +612,7 @@ mod tests {
         drop(waiter);
         WeightedQueue::deliver(deliveries);
         assert_eq!(q.state.lock().unwrap().inflight, 0);
-        let permit = q.acquire(1, 1, deadline()).await.unwrap();
+        let permit = q.acquire_for(Some("same"), 1, 1, deadline()).await.unwrap();
         drop(permit);
     }
 
@@ -657,11 +626,12 @@ mod tests {
             ..Default::default()
         })
         .unwrap();
-        let held = q.acquire(1, 1, deadline()).await.unwrap();
-        let mut waiter = Box::pin(q.acquire(1, 1, Instant::now() + Duration::from_secs(1)));
+        let held = q.acquire_for(Some("same"), 1, 1, deadline()).await.unwrap();
+        let mut waiter =
+            Box::pin(q.acquire_for(Some("same"), 1, 1, Instant::now() + Duration::from_secs(1)));
         assert!(poll!(&mut waiter).is_pending());
         assert!(matches!(
-            q.acquire(1, 0, deadline()).await,
+            q.acquire_for(Some("same"), 1, 0, deadline()).await,
             Err(QueueError::Full)
         ));
         tokio::time::advance(Duration::from_secs(2)).await;
@@ -674,8 +644,8 @@ mod tests {
     #[tokio::test]
     async fn close_after_claim_preserves_existing_grant() {
         let q = queue(1);
-        let mut held = q.acquire(1, 1, deadline()).await.unwrap();
-        let mut waiter = Box::pin(q.acquire(1, 1, deadline()));
+        let mut held = q.acquire_for(Some("same"), 1, 1, deadline()).await.unwrap();
+        let mut waiter = Box::pin(q.acquire_for(Some("same"), 1, 1, deadline()));
         assert!(poll!(&mut waiter).is_pending());
         let deliveries = q.release();
         held.queue.take();
@@ -692,7 +662,7 @@ mod tests {
         for _ in 0..16 {
             let q = q.clone();
             tasks.push(tokio::spawn(async move {
-                let permit = q.acquire(1, 1, deadline()).await.unwrap();
+                let permit = q.acquire_for(Some("same"), 1, 1, deadline()).await.unwrap();
                 assert!(q.state.lock().unwrap().inflight <= 3);
                 tokio::task::yield_now().await;
                 drop(permit);
@@ -718,14 +688,17 @@ mod tests {
         let active = Arc::new(AtomicUsize::new(0));
         let mut held = Vec::new();
         for _ in 0..4 {
-            held.push(q.acquire(1, 0, deadline()).await.unwrap());
+            held.push(q.acquire_for(Some("same"), 1, 0, deadline()).await.unwrap());
         }
         let mut waiters = Vec::new();
         for weight in 1..=48 {
             let queue = q.clone();
             let active = active.clone();
             let mut waiter = Box::pin(async move {
-                let permit = queue.acquire(weight, 1, deadline()).await.unwrap();
+                let permit = queue
+                    .acquire_for(Some("same"), weight, 1, deadline())
+                    .await
+                    .unwrap();
                 assert!(active.fetch_add(1, Ordering::SeqCst) < 4);
                 tokio::task::yield_now().await;
                 active.fetch_sub(1, Ordering::SeqCst);
@@ -750,13 +723,16 @@ mod tests {
         let mut recovered = Vec::new();
         for _ in 0..4 {
             recovered.push(
-                tokio::time::timeout(Duration::from_secs(5), q.acquire(1, 0, deadline()))
-                    .await
-                    .unwrap()
-                    .unwrap(),
+                tokio::time::timeout(
+                    Duration::from_secs(5),
+                    q.acquire_for(Some("same"), 1, 0, deadline()),
+                )
+                .await
+                .unwrap()
+                .unwrap(),
             );
         }
-        let mut fifth = Box::pin(q.acquire(1, 0, deadline()));
+        let mut fifth = Box::pin(q.acquire_for(Some("same"), 1, 0, deadline()));
         assert!(poll!(&mut fifth).is_pending());
         drop(fifth);
         drop(recovered);
@@ -957,8 +933,14 @@ mod tests {
             ..Default::default()
         })
         .unwrap();
-        let a = q.acquire(1, usize::MAX, deadline()).await.unwrap();
-        let b = q.acquire(1, usize::MAX, deadline()).await.unwrap();
+        let a = q
+            .acquire_for(None, 1, usize::MAX, deadline())
+            .await
+            .unwrap();
+        let b = q
+            .acquire_for(None, 1, usize::MAX, deadline())
+            .await
+            .unwrap();
         assert_eq!(q.state.lock().unwrap().inflight, 0);
         drop((a, b));
     }
@@ -966,85 +948,71 @@ mod tests {
     #[tokio::test]
     async fn pending_selection_preserves_turn_ahead_of_ready_waiters() {
         use std::sync::atomic::{AtomicBool, Ordering};
-        for mode in [QueueMode::Tenant, QueueMode::Request] {
-            let q = WeightedQueue::new(WeightedQueueConfig {
-                mode,
-                ..Default::default()
+        let q = WeightedQueue::new(WeightedQueueConfig::default()).unwrap();
+        let selected = Arc::new(AtomicBool::new(false));
+        let pending: Arc<ReadyCheck> = {
+            let selected = selected.clone();
+            Arc::new(move || {
+                if selected.load(Ordering::SeqCst) {
+                    QueueReadiness::Ready
+                } else {
+                    QueueReadiness::Pending
+                }
             })
-            .unwrap();
-            let selected = Arc::new(AtomicBool::new(false));
-            let pending: Arc<ReadyCheck> = {
-                let selected = selected.clone();
-                Arc::new(move || {
-                    if selected.load(Ordering::SeqCst) {
-                        QueueReadiness::Ready
-                    } else {
-                        QueueReadiness::Pending
-                    }
-                })
-            };
-            let mut high =
-                Box::pin(q.acquire_for_when(Some("high"), 4, 0, deadline(), Some(pending)));
-            assert!(poll!(&mut high).is_pending());
-            let mut low = Box::pin(q.acquire_for_when(
-                Some("low"),
-                1,
-                0,
-                deadline(),
-                Some(Arc::new(|| QueueReadiness::Ready)),
-            ));
-            assert!(poll!(&mut low).is_pending());
-            q.refresh_dispatch();
-            assert!(poll!(&mut low).is_pending());
-            assert_eq!(q.state.lock().unwrap().progress, 0);
-            assert_eq!(q.state.lock().unwrap().inflight, 0);
-            selected.store(true, Ordering::SeqCst);
-            q.refresh_dispatch();
-            let high = high.await.unwrap();
-            assert!(poll!(&mut low).is_pending());
-            assert_eq!(q.state.lock().unwrap().progress, 250_000);
-            drop(high);
-            drop(low.await.unwrap());
-            assert_eq!(q.state.lock().unwrap().inflight, 0);
-        }
+        };
+        let mut high = Box::pin(q.acquire_for_when(Some("high"), 4, 0, deadline(), Some(pending)));
+        assert!(poll!(&mut high).is_pending());
+        let mut low = Box::pin(q.acquire_for_when(
+            Some("low"),
+            1,
+            0,
+            deadline(),
+            Some(Arc::new(|| QueueReadiness::Ready)),
+        ));
+        assert!(poll!(&mut low).is_pending());
+        q.refresh_dispatch();
+        assert!(poll!(&mut low).is_pending());
+        assert_eq!(q.state.lock().unwrap().progress, 0);
+        assert_eq!(q.state.lock().unwrap().inflight, 0);
+        selected.store(true, Ordering::SeqCst);
+        q.refresh_dispatch();
+        let high = high.await.unwrap();
+        assert!(poll!(&mut low).is_pending());
+        assert_eq!(q.state.lock().unwrap().progress, 250_000);
+        drop(high);
+        drop(low.await.unwrap());
+        assert_eq!(q.state.lock().unwrap().inflight, 0);
     }
 
     #[tokio::test]
     async fn backend_blocked_requests_preserve_virtual_time_and_weight_order() {
         use std::sync::atomic::{AtomicBool, Ordering};
-        for mode in [QueueMode::Tenant, QueueMode::Request] {
-            let q = WeightedQueue::new(WeightedQueueConfig {
-                mode,
-                ..Default::default()
+        let q = WeightedQueue::new(WeightedQueueConfig::default()).unwrap();
+        let ready = Arc::new(AtomicBool::new(false));
+        let check: Arc<ReadyCheck> = {
+            let ready = ready.clone();
+            Arc::new(move || {
+                if ready.load(Ordering::SeqCst) {
+                    QueueReadiness::Ready
+                } else {
+                    QueueReadiness::Blocked
+                }
             })
-            .unwrap();
-            let ready = Arc::new(AtomicBool::new(false));
-            let check: Arc<ReadyCheck> = {
-                let ready = ready.clone();
-                Arc::new(move || {
-                    if ready.load(Ordering::SeqCst) {
-                        QueueReadiness::Ready
-                    } else {
-                        QueueReadiness::Blocked
-                    }
-                })
-            };
-            let mut low =
-                Box::pin(q.acquire_for_when(Some("low"), 1, 1, deadline(), Some(check.clone())));
-            assert!(poll!(&mut low).is_pending());
-            assert_eq!(q.state.lock().unwrap().progress, 0);
-            let mut high =
-                Box::pin(q.acquire_for_when(Some("high"), 4, 1, deadline(), Some(check)));
-            assert!(poll!(&mut high).is_pending());
-            assert_eq!(q.state.lock().unwrap().progress, 0);
-            ready.store(true, Ordering::SeqCst);
-            q.refresh_dispatch();
-            let high = high.await.unwrap();
-            assert!(poll!(&mut low).is_pending());
-            assert_eq!(q.state.lock().unwrap().progress, 250_000);
-            drop(high);
-            drop(low.await.unwrap());
-        }
+        };
+        let mut low =
+            Box::pin(q.acquire_for_when(Some("low"), 1, 1, deadline(), Some(check.clone())));
+        assert!(poll!(&mut low).is_pending());
+        assert_eq!(q.state.lock().unwrap().progress, 0);
+        let mut high = Box::pin(q.acquire_for_when(Some("high"), 4, 1, deadline(), Some(check)));
+        assert!(poll!(&mut high).is_pending());
+        assert_eq!(q.state.lock().unwrap().progress, 0);
+        ready.store(true, Ordering::SeqCst);
+        q.refresh_dispatch();
+        let high = high.await.unwrap();
+        assert!(poll!(&mut low).is_pending());
+        assert_eq!(q.state.lock().unwrap().progress, 250_000);
+        drop(high);
+        drop(low.await.unwrap());
     }
 
     #[tokio::test]

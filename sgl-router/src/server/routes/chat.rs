@@ -212,7 +212,7 @@ async fn serve_http_backend(
     body: Bytes,
     start: Instant,
 ) -> Result<Response<Body>, ApiError> {
-    let (tenant, weight) = queue_hint(&ctx, &mut headers)?;
+    let (tenant, weight) = queue_hint(&mut headers)?;
     let body_bytes = body.len();
     let (request, routing) = prepare(&ctx, endpoint, &headers, body).await?;
     let (permit, selected) = {
@@ -249,7 +249,7 @@ pub async fn route_generate(
 ) -> (Result<GrpcResponse, ApiError>, Option<RequestLogContext>) {
     let start = Instant::now();
     let hint = if ctx.backend_capacity.is_some() {
-        match queue_hint(ctx, &mut headers) {
+        match queue_hint(&mut headers) {
             Ok(hint) => hint,
             Err(error) => return (Err(error), None),
         }
@@ -356,7 +356,7 @@ async fn queue_admit(
     let Some(queue) = &ctx.weighted_queue else {
         return Ok(None);
     };
-    let (tenant, weight) = queue_hint(ctx, headers)?;
+    let (tenant, weight) = queue_hint(headers)?;
     let budget = ctx.request_budget();
     let deadline = start
         .checked_add(budget)
@@ -369,8 +369,8 @@ async fn queue_admit(
     ))
 }
 
-fn queue_hint(ctx: &AppContext, headers: &mut HeaderMap) -> Result<(Option<String>, u8), ApiError> {
-    use crate::server::weighted_queue::{QueueError, QueueMode};
+fn queue_hint(headers: &mut HeaderMap) -> Result<(Option<String>, u8), ApiError> {
+    use crate::server::weighted_queue::QueueError;
     let mut values = headers.get_all("x-sgl-request-weight").iter();
     let weight = match values.next() {
         None => 1,
@@ -388,31 +388,21 @@ fn queue_hint(ctx: &AppContext, headers: &mut HeaderMap) -> Result<(Option<Strin
             weight
         }
     };
-    let tenant = if ctx
-        .weighted_queue
-        .as_ref()
-        .is_some_and(|queue| queue.mode() == QueueMode::Tenant)
+    let mut ids = headers.get_all("x-sgl-tenant-id").iter();
+    let id = ids.next().ok_or(QueueError::InvalidTenant)?.as_bytes();
+    if ids.next().is_some()
+        || id.is_empty()
+        || id.len() > 128
+        || !id.iter().all(u8::is_ascii_graphic)
     {
-        let mut ids = headers.get_all("x-sgl-tenant-id").iter();
-        let id = ids.next().ok_or(QueueError::InvalidTenant)?.as_bytes();
-        if ids.next().is_some()
-            || id.is_empty()
-            || id.len() > 128
-            || !id.iter().all(u8::is_ascii_graphic)
-        {
-            return Err(QueueError::InvalidTenant.into());
-        }
-        Some(
-            std::str::from_utf8(id)
-                .map_err(|_| QueueError::InvalidTenant)?
-                .to_owned(),
-        )
-    } else {
-        None
-    };
+        return Err(QueueError::InvalidTenant.into());
+    }
+    let tenant = std::str::from_utf8(id)
+        .map_err(|_| QueueError::InvalidTenant)?
+        .to_owned();
     headers.remove("x-sgl-request-weight");
     headers.remove("x-sgl-tenant-id");
-    Ok((tenant, weight))
+    Ok((Some(tenant), weight))
 }
 
 impl Endpoint {
