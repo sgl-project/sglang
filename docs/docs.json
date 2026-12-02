@@ -10,8 +10,36 @@
   },
   "redirects": [
     {
+      "source": "/cookbook/use-cases/robotics-physical-ai",
+      "destination": "/cookbook/browse/by-use-case#robotics"
+    },
+    {
+      "source": "/cookbook/vla/intro",
+      "destination": "/cookbook/browse/by-modality#action"
+    },
+    {
+      "source": "/cookbook/vla/FLUX/FLUX-3-Action",
+      "destination": "/cookbook/diffusion/FLUX/FLUX-3-Action"
+    },
+    {
+      "source": "/cookbook/vla/GensPI/Motubrain-2.0",
+      "destination": "/cookbook/diffusion/GensPI/Motubrain-2.0"
+    },
+    {
+      "source": "/cookbook/vla/OpenPI/Pi0.5",
+      "destination": "/cookbook/diffusion/OpenPI/Pi0.5"
+    },
+    {
+      "source": "/cookbook/vla/Runway/Praxis-1",
+      "destination": "/cookbook/diffusion/Runway/Praxis-1"
+    },
+    {
       "source": "/cookbook/autoregressive/Ernie/:slug*",
       "destination": "/cookbook/autoregressive/Baidu/:slug*"
+    },
+    {
+      "source": "/cookbook/diffusion/LingBot-Video/LingBot-Video",
+      "destination": "/cookbook/diffusion/LingBot-Video/LingBot-Video-MoE"
     },
     {
       "source": "/cookbook/autoregressive/Reflection/Beam-1.0",
@@ -107,7 +135,11 @@
     },
     {
       "source": "/advanced_features/dp_dpa_smg_guide.html",
-      "destination": "/docs/advanced_features/dp_dpa_smg_guide"
+      "destination": "/docs/advanced_features/dp_dpa_router_guide"
+    },
+    {
+      "source": "/docs/advanced_features/dp_dpa_smg_guide",
+      "destination": "/docs/advanced_features/dp_dpa_router_guide"
     },
     {
       "source": "/advanced_features/dp_for_multi_modal_encoder.html",
@@ -191,7 +223,11 @@
     },
     {
       "source": "/advanced_features/sgl_model_gateway.html",
-      "destination": "/docs/advanced_features/sgl_model_gateway"
+      "destination": "/docs/advanced_features/dp_dpa_router_guide"
+    },
+    {
+      "source": "/docs/advanced_features/sgl_model_gateway",
+      "destination": "/docs/advanced_features/dp_dpa_router_guide"
     },
     {
       "source": "/advanced_features/sglang_for_rl.html",
@@ -932,6 +968,7 @@
                   "docs/basic_usage/openai_api_embeddings"
                 ]
               },
+              "docs/basic_usage/cohere_api_embeddings",
               "docs/basic_usage/anthropic_api",
               "docs/basic_usage/ollama_api",
               "docs/basic_usage/offline_engine_api",
@@ -947,8 +984,10 @@
               "docs/advanced_features/server_arguments",
               "docs/advanced_features/session_radix_cache",
               "docs/advanced_features/radix_eviction_policy",
+              "docs/advanced_features/hybrid_cache_checkpoints",
               "docs/advanced_features/hyperparameter_tuning",
               "docs/advanced_features/text_watermarking",
+              "docs/advanced_features/synthid_text_watermarking",
               "docs/advanced_features/attention_backend",
               "docs/advanced_features/hisparse_guide",
               "docs/advanced_features/speculative_decoding",
@@ -961,7 +1000,7 @@
               "docs/advanced_features/quantization",
               "docs/advanced_features/quantized_kv_cache",
               "docs/advanced_features/reasoning_aware_compression",
-              "docs/advanced_features/dp_dpa_smg_guide",
+              "docs/advanced_features/dp_dpa_router_guide",
               "docs/advanced_features/prefill_cp",
               "docs/advanced_features/kv_cache_sharing",
               "docs/advanced_features/dcp",
@@ -981,15 +1020,24 @@
                   "docs/advanced_features/hicache_storage_runtime_attach_detach"
                 ]
               },
+              {
+                "group": "Unified Memory",
+                "pages": [
+                  "docs/advanced_features/unified_memory",
+                  "docs/advanced_features/unified_memory_design"
+                ]
+              },
+              "docs/advanced_features/hybrid_model_memory",
               "docs/advanced_features/sglang_simulator",
               "docs/advanced_features/vlm_query",
               "docs/advanced_features/dp_for_multi_modal_encoder",
               "docs/advanced_features/cuda_graph_for_multi_modal_encoder",
               "docs/advanced_features/breakable_cuda_graph",
-              "docs/advanced_features/sgl_model_gateway",
+              "docs/advanced_features/cuda_graph_persistence",
               "docs/advanced_features/llm-d",
               "docs/advanced_features/deterministic_inference",
               "docs/advanced_features/observability",
+              "docs/advanced_features/activation_monitors",
               "docs/advanced_features/model_loading",
               "docs/advanced_features/object_storage",
               "docs/advanced_features/checkpoint_engine",
@@ -1142,6 +1190,7 @@
                           "docs/hardware-platforms/ascend-npus/model-deployment/tutorials/deepseek_r1",
                           "docs/hardware-platforms/ascend-npus/model-deployment/tutorials/deepseek_v3_2",
                           "docs/hardware-platforms/ascend-npus/model-deployment/tutorials/deepseek_v4_flash",
+                          "docs/hardware-platforms/ascend-npus/model-deployment/tutorials/deepseek_v4.1_flash",
                           "docs/hardware-platforms/ascend-npus/model-deployment/tutorials/glm_5_1",
                           "docs/hardware-platforms/ascend-npus/model-deployment/tutorials/glm_5_2",
                           "docs/hardware-platforms/ascend-npus/model-deployment/tutorials/glm_5_3",
@@ -1202,6 +1251,12 @@
                     ]
                   },
                   {
+                    "group": "Diffusion",
+                    "pages": [
+                      "docs/hardware-platforms/ascend-npus/diffusion/disaggregation"
+                    ]
+                  },
+                  {
                     "group": "Development",
                     "pages": [
                       "docs/hardware-platforms/ascend-npus/development/contribution_guide",
@@ -1243,6 +1298,12 @@
                 "group": "Autoregressive Models",
                 "pages": [
                   "cookbook/autoregressive/intro",
+                  {
+                    "group": "Amazon",
+                    "pages": [
+                      "cookbook/autoregressive/Amazon/Ergo"
+                    ]
+                  },
                   {
                     "group": "Baidu",
                     "pages": [
@@ -1291,7 +1352,8 @@
                     "group": "GigaChat",
                     "pages": [
                       "cookbook/autoregressive/GigaChat/GigaChat3.5",
-                      "cookbook/autoregressive/GigaChat/GigaChat3.5-Reasoning"
+                      "cookbook/autoregressive/GigaChat/GigaChat3.5-Reasoning",
+                      "cookbook/autoregressive/GigaChat/GigaChat4"
                     ]
                   },
                   {
@@ -1337,6 +1399,7 @@
                   {
                     "group": "InclusionAI",
                     "pages": [
+                      "cookbook/autoregressive/InclusionAI/Ling-3.2-air",
                       "cookbook/autoregressive/InclusionAI/Ling-3.1-flash",
                       "cookbook/autoregressive/InclusionAI/Ling-3.0-flash-VL",
                       "cookbook/autoregressive/InclusionAI/Ling-3.0-flash",
@@ -1493,6 +1556,12 @@
                     ]
                   },
                   {
+                    "group": "RadixArk",
+                    "pages": [
+                      "cookbook/autoregressive/RadixArk/DaisyRose-27B"
+                    ]
+                  },
+                  {
                     "group": "Recursive",
                     "pages": [
                       "cookbook/autoregressive/Recursive/Flint"
@@ -1522,6 +1591,8 @@
                   {
                     "group": "Tencent",
                     "pages": [
+                      "cookbook/autoregressive/Tencent/Hy4",
+                      "cookbook/autoregressive/Tencent/Hy4-flash",
                       "cookbook/autoregressive/Tencent/Hy4-Preview",
                       "cookbook/autoregressive/Tencent/Hy3",
                       "cookbook/autoregressive/Tencent/Hunyuan3-Preview"
@@ -1530,6 +1601,8 @@
                   {
                     "group": "Thinking Machines",
                     "pages": [
+                      "cookbook/autoregressive/ThinkingMachines/Inkling-2-Mini",
+                      "cookbook/autoregressive/ThinkingMachines/Inkling-2-Small",
                       "cookbook/autoregressive/ThinkingMachines/Inkling",
                       "cookbook/autoregressive/ThinkingMachines/Inkling-Small"
                     ]
@@ -1556,16 +1629,29 @@
                   },
                   {
                     "group": "Black Forest Labs",
-                    "tag": "NEW",
                     "pages": [
                       "cookbook/diffusion/FLUX/FLUX.3",
-                      "cookbook/diffusion/FLUX/FLUX"
+                      "cookbook/diffusion/FLUX/FLUX",
+                      "cookbook/diffusion/FLUX/FLUX-3-Action"
                     ]
                   },
                   {
                     "group": "CircleStone",
                     "pages": [
                       "cookbook/diffusion/CircleStone/Anima"
+                    ]
+                  },
+                  {
+                    "group": "FireRedTeam",
+                    "pages": [
+                      "cookbook/diffusion/FireRed/FireRed-Image-Edit"
+                    ]
+                  },
+                  {
+                    "group": "GensPI",
+                    "tag": "NEW",
+                    "pages": [
+                      "cookbook/diffusion/GensPI/Motubrain-2.0"
                     ]
                   },
                   {
@@ -1590,12 +1676,12 @@
                   {
                     "group": "JD.com",
                     "pages": [
+                      "cookbook/diffusion/JoyAI-Image/JoyAI-Image-Edit",
                       "cookbook/diffusion/JoyEcho/JoyEcho"
                     ]
                   },
                   {
                     "group": "Kandinsky",
-                    "tag": "NEW",
                     "pages": [
                       "cookbook/diffusion/Kandinsky/Kandinsky6",
                       "cookbook/diffusion/Kandinsky/Kandinsky6-SR"
@@ -1615,6 +1701,13 @@
                     ]
                   },
                   {
+                    "group": "MAGI",
+                    "tag": "NEW",
+                    "pages": [
+                      "cookbook/diffusion/MAGI/MAGI-2"
+                    ]
+                  },
+                  {
                     "group": "Meituan",
                     "pages": [
                       "cookbook/diffusion/LongCat/LongCat-Image"
@@ -1622,8 +1715,10 @@
                   },
                   {
                     "group": "MiniMax",
+                    "tag": "NEW",
                     "pages": [
-                      "cookbook/diffusion/MiniMax/MiniMax-H3"
+                      "cookbook/diffusion/MiniMax/MiniMax-H3",
+                      "cookbook/diffusion/MiniMax/MiniMax-H3-Image"
                     ]
                   },
                   {
@@ -1643,6 +1738,12 @@
                     ]
                   },
                   {
+                    "group": "OpenPI",
+                    "pages": [
+                      "cookbook/diffusion/OpenPI/Pi0.5"
+                    ]
+                  },
+                  {
                     "group": "Qwen",
                     "pages": [
                       "cookbook/diffusion/Qwen-Image/Qwen-Image-2.1",
@@ -1659,6 +1760,13 @@
                     ]
                   },
                   {
+                    "group": "Runway",
+                    "tag": "NEW",
+                    "pages": [
+                      "cookbook/diffusion/Runway/Praxis-1"
+                    ]
+                  },
+                  {
                     "group": "SenseNova",
                     "pages": [
                       "cookbook/diffusion/SenseNova/SenseNova-U1.5-8B-MoT"
@@ -1667,6 +1775,7 @@
                   {
                     "group": "Tencent",
                     "pages": [
+                      "cookbook/diffusion/Tencent/Hunyuan3D-2",
                       "cookbook/diffusion/Tencent/HunyuanImage3",
                       "cookbook/diffusion/HY-Nomas/HY-Nomas"
                     ]
@@ -1679,7 +1788,6 @@
                   },
                   {
                     "group": "Wan",
-                    "tag": "NEW",
                     "pages": [
                       "cookbook/diffusion/Wan/Wan2.1",
                       "cookbook/diffusion/Wan/Wan2.2",
@@ -1689,23 +1797,10 @@
                 ]
               },
               {
-                "group": "VLA (Vision-Language-Action) Models",
+                "group": "Browse",
                 "pages": [
-                  "cookbook/vla/intro",
-                  {
-                    "group": "Black Forest Labs",
-                    "tag": "NEW",
-                    "pages": [
-                      "cookbook/vla/FLUX/FLUX-3-Action"
-                    ]
-                  },
-                  {
-                    "group": "OpenPI",
-                    "tag": "NEW",
-                    "pages": [
-                      "cookbook/vla/OpenPI/Pi0.5"
-                    ]
-                  }
+                  "cookbook/browse/by-modality",
+                  "cookbook/browse/by-use-case"
                 ]
               },
               {
@@ -1736,7 +1831,14 @@
               "docs/sglang-diffusion/index",
               "docs/sglang-diffusion/installation",
               "docs/sglang-diffusion/compatibility_matrix",
-              "docs/sglang-diffusion/disaggregation",
+              {
+                "group": "Disaggregated serving",
+                "pages": [
+                  "docs/sglang-diffusion/disaggregation",
+                  "docs/sglang-diffusion/disaggregation/stage-deployments",
+                  "docs/sglang-diffusion/disaggregation/stage-contracts"
+                ]
+              },
               {
                 "group": "Usage",
                 "pages": [
