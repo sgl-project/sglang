@@ -167,8 +167,13 @@ class NemotronShortcutForCausalLMMTP(nn.Module):
         }
         loaded: set[str] = set()
         for name, loaded_weight in weights:
-            # The draft attention is dense: the MTP indexer is not served.
-            if not name.startswith(_MTP_PREFIX) or ".indexer." in name:
+            # The draft attention is dense: the MTP indexer is not served. NVFP4
+            # KV-cache scales: the KV cache is served unquantized.
+            if (
+                not name.startswith(_MTP_PREFIX)
+                or ".indexer." in name
+                or name.endswith((".k_scale", ".v_scale"))
+            ):
                 continue
             load_nemotron_shortcut_weight(
                 params_dict,
