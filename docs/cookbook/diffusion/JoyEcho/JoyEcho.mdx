@@ -3,6 +3,7 @@ title: JoyAI-Echo
 description: Run JoyAI-Echo multi-shot audio–video generation with SGLang Diffusion.
 metatags:
     description: "Deploy and use JoyAI-Echo long-form audio–video generation with SGLang Diffusion, including single-shot and multi-shot memory-bank workflows."
+modalities: [video, audio]
 ---
 
 import { DiffusionModelTags } from '/src/snippets/diffusion/model-tags.jsx';
