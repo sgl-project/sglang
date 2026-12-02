@@ -67,7 +67,7 @@ class ShardStore:
         slot = self.slots[u % self.slots.shape[0]]
         return slot[spec.slot_offset : spec.slot_offset + rows * cols].view(rows, cols)
 
-    def map_shards(self, group, group_rank: int) -> None:
+    def _prepare_shards(self, group, group_rank: int) -> int:
         unbound = [l for l, lay in zip(self.unit_layers, self.layouts) if lay is None]
         if unbound:
             raise RuntimeError(f"DWDP: layers {unbound} were never bound")
@@ -77,10 +77,10 @@ class ShardStore:
         for layout in self.layouts:
             self._unit_offset.append(numel)
             numel += layout.shard_numel
-        self._allocate_shards(numel)
+        return numel
 
-    def _allocate_shards(self, numel: int) -> None:
-        group, group_rank = self.group, self.group_rank
+    def map_shards(self, group, group_rank: int) -> None:
+        numel = self._prepare_shards(group, group_rank)
         device_id = self.device.index
         es = self.slots.element_size()
         gran = get_device_granularity(device_id)

@@ -20,7 +20,6 @@ def _check(ret: int, operation: str) -> None:
         raise RuntimeError(f"NPU DWDP: {operation} failed with ACL error {ret}")
 
 
-# CANN V2 bindings adapted from sgl-project/sglang PR #40998.
 class _FabricHandleAPI:
     """CANN V2 ABI, which is not exposed by all pyACL versions."""
 
@@ -95,10 +94,11 @@ def _release(device, resources):
 class NpuVmmShardStore(ShardStore):
     """Map each rank's immutable shard and issue copies through torch_npu's queue."""
 
-    def _allocate_shards(self, numel):
+    def map_shards(self, group, group_rank: int) -> None:
         import acl
         import torch_npu
 
+        numel = self._prepare_shards(group, group_rank)
         rt = acl.rt
         device = self.slots.device
         es = self.slots.element_size()
