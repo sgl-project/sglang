@@ -2929,7 +2929,7 @@ def dump_metric(metric_name: str, value: Any, labels: Optional[dict] = None):
 
     Output channels:
       - JSONL: ${SGLANG_TEST_METRICS_OUTPUT}.${pid}.jsonl (if env var set)
-      - stdout: [METRIC] metric_name=value [labels=...]
+      - stdout: [METRIC] metric_name=value [test=TestClass.test_method] [labels=...]
 
     This function never fails tests - all errors are silently caught.
     """
@@ -2997,7 +2997,12 @@ def dump_metric(metric_name: str, value: Any, labels: Optional[dict] = None):
                 )
         else:
             labels_str = ""
-        print(f"[METRIC] {metric_name}={converted_value}{labels_str}")
+        # The test method, so log readers can tell metrics of one file's tests
+        # apart; left out when the caller isn't a test.
+        test_str = ""
+        if test_case.rsplit(".", 1)[-1].startswith("test"):
+            test_str = f" test={''.join(test_case.split())}"
+        print(f"[METRIC] {metric_name}={converted_value}{test_str}{labels_str}")
 
     except Exception as e:
         # Silent failure - never break tests
@@ -3023,8 +3028,21 @@ def _get_test_context() -> tuple[str, str]:
     import inspect
 
     frame = inspect.currentframe()
-    # Assumes direct callsite: frame -> _get_test_context -> dump_metric -> caller
-    # If dump_metric gets wrapped, may need to scan upward
+    # Kits and eval helpers call dump_metric on a test's behalf: the test is the
+    # nearest unittest test method up the stack, not the direct caller.
+    f = frame.f_back.f_back if frame and frame.f_back else None
+    while f is not None:
+        test_self = f.f_locals.get("self")
+        is_test_method = f.f_code.co_name.startswith("test")
+        if is_test_method and isinstance(test_self, unittest.TestCase):
+            return (
+                _repo_relative_path(f.f_code.co_filename),
+                f"{test_self.__class__.__name__}.{f.f_code.co_name}",
+            )
+        f = f.f_back
+
+    # Not inside a unittest test: the direct callsite
+    # (frame -> _get_test_context -> dump_metric -> caller).
     if frame and frame.f_back and frame.f_back.f_back:
         caller = frame.f_back.f_back
         filename = _repo_relative_path(caller.f_code.co_filename)
