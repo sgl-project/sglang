@@ -262,6 +262,7 @@ class ErgoMoEFeedForward(nn.Module):
                 "supported with --moe-runner-backend flashinfer_mxfp4; use "
                 f"--moe-runner-backend deep_gemm (layer_id={lid}, rank={p.moe_ep_rank})."
             )
+        self.global_topk_ids = get_moe_runner_backend().is_aiter() and p.moe_ep_size > 1
         self.gate_kernel = nn.Parameter(torch.empty(ne, h, dtype=torch.bfloat16))
         self.router_bias = nn.Parameter(torch.empty(ne, dtype=torch.float32))
         tk = {"top_k": c.num_experts_per_tok, "layer_id": lid, "renormalize": True}
@@ -441,6 +442,13 @@ class ErgoMoEFeedForward(nn.Module):
             combine_input=self._finalize_routes(dispatch_output, routes)
         )
 
+    def _local_expert_ids(self, topk_ids: torch.Tensor) -> torch.Tensor:
+        if not self.global_topk_ids:
+            return topk_ids.to(torch.int32)
+        local = topk_ids.to(torch.int32) - self.first_local_expert_id
+        num_local = self.end_local_expert_id - self.first_local_expert_id
+        return torch.where((local >= 0) & (local < num_local), local, -1)
+
     def _finalize_routes(
         self, d_out: DispatchOutput, routes: CombineInput
     ) -> CombineInput:
@@ -449,7 +457,7 @@ class ErgoMoEFeedForward(nn.Module):
         ]
         if isinstance(routes, StandardCombineInput):
             local_topk = d_out.topk_output
-            local_ids = local_topk.topk_ids.to(torch.int32)
+            local_ids = self._local_expert_ids(local_topk.topk_ids)
             if routes.route_index is not None:
                 return StandardCombineInput(
                     hidden_states=_ep.expert_rmsnorm_weighted_sum_indexed(

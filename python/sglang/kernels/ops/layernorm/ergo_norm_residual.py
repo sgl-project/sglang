@@ -3,6 +3,9 @@ import torch
 import triton
 import triton.language as tl
 
+# ROCm wavefronts are 64 wide; 16 warps fill the 1024-thread block limit.
+_MAX_WARPS = 16 if torch.version.hip is not None else 32
+
 
 # x * rsqrt(mean(x^2) + eps) * weight matches F.rms_norm rounding order.
 @triton.jit
@@ -35,7 +38,7 @@ def ergo_norm_residual_norm(branch, residual, bw, bc, rc, nw, *, eps: float):
         raise ValueError(f"norm weights/coefficients must be [{h}]")
     r_out, n_in = torch.empty_like(residual), torch.empty_like(branch)
     bh = triton.next_power_of_2(h)
-    nw_ = max(min(triton.next_power_of_2(triton.cdiv(h, 256)), 32), 4)
+    nw_ = max(min(triton.next_power_of_2(triton.cdiv(h, 256)), _MAX_WARPS), 4)
     args = (r_out, n_in, branch.contiguous(), residual.contiguous(), *w)
     _ergo_norm_residual_norm_kernel[(nr,)](*args, eps, h, bh, num_warps=nw_)
     return r_out, n_in
