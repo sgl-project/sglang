@@ -121,3 +121,100 @@ class InklingAnswerFrame(AnswerFrame):
     def owns_turn(self, structural_tag: str) -> bool:
         # Only the canonical auto-tool schema owns the full turn; user restrictions may not.
         return json.loads(structural_tag) == _canonical_inkling_auto_tool_schema()
+
+
+# o200k_harmony token IDs, shared by every gpt-oss checkpoint.
+HARMONY_RETURN = 200002
+HARMONY_CONSTRAIN = 200003
+HARMONY_CHANNEL = 200005
+HARMONY_START = 200006
+HARMONY_END = 200007
+HARMONY_MESSAGE = 200008
+HARMONY_CALL = 200012
+_HARMONY_ASSISTANT = 173781
+_HARMONY_FINAL = 17196
+
+
+def _harmony_token(token_id: int) -> dict:
+    return {"type": "token", "token": token_id}
+
+
+def _const(text: str) -> dict:
+    return {"type": "const_string", "value": text}
+
+
+class GptOssAnswerFrame(AnswerFrame):
+    """Harmony puts the answer in a final-channel message after the analysis one.
+
+    The prompt ends at ``<|start|>assistant``, so the turn is an optional
+    ``<|channel|>analysis<|message|>...<|end|><|start|>assistant``, then
+    ``<|channel|>final<|message|>``, the constrained content and ``<|return|>``.
+    """
+
+    framed_key_types = ("json", "regex", "ebnf")
+
+    def framing_token_ids(self) -> List[int]:
+        return [
+            HARMONY_RETURN,
+            HARMONY_CONSTRAIN,
+            HARMONY_CHANNEL,
+            HARMONY_START,
+            HARMONY_END,
+            HARMONY_MESSAGE,
+            HARMONY_CALL,
+        ]
+
+    def ends_in_open_answer_block(self, input_ids: Sequence[int]) -> bool:
+        last_start = next(
+            (
+                i
+                for i in range(len(input_ids) - 1, -1, -1)
+                if input_ids[i] == HARMONY_START
+            ),
+            -1,
+        )
+        if last_start < 0:
+            return False
+        header = [_HARMONY_ASSISTANT, HARMONY_CHANNEL, _HARMONY_FINAL, HARMONY_MESSAGE]
+        message = input_ids[last_start + 1 :]
+        return list(message[: len(header)]) == header and HARMONY_END not in message
+
+    def structural_tag(
+        self, content: dict, *, in_answer_block: bool, max_think_tokens: int
+    ) -> dict:
+        elements = [content, _harmony_token(HARMONY_RETURN)]
+        if in_answer_block:
+            return {
+                "type": "structural_tag",
+                "format": {"type": "sequence", "elements": elements},
+            }
+        thinking = {"type": "any_tokens", "exclude_tokens": [HARMONY_END]}
+        if max_think_tokens >= 0:
+            thinking["max_tokens"] = max_think_tokens
+        analysis_message = {
+            "type": "sequence",
+            "elements": [
+                _harmony_token(HARMONY_CHANNEL),
+                _const("analysis"),
+                _harmony_token(HARMONY_MESSAGE),
+                thinking,
+                _harmony_token(HARMONY_END),
+                _harmony_token(HARMONY_START),
+                _const("assistant"),
+            ],
+        }
+        elements = [
+            {"type": "optional", "content": analysis_message},
+            _harmony_token(HARMONY_CHANNEL),
+            _const("final"),
+            _harmony_token(HARMONY_MESSAGE),
+            *elements,
+        ]
+        return {
+            "type": "structural_tag",
+            "format": {"type": "sequence", "elements": elements},
+        }
+
+    def owns_turn(self, structural_tag: str) -> bool:
+        # gpt-oss tool tags frame only the call, after the reasoning boundary.
+        return False
