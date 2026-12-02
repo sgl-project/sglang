@@ -1960,16 +1960,12 @@ class Scheduler(
 
     def _normal_loop_steps(self) -> EventLoopSteps:
         return EventLoopSteps(
-            run_generation=self._run_generation_normal,
-            run_embedding=self._run_embedding_normal,
             drain_before_pause_retract=lambda: None,
             count_unprocessed_results=lambda ignore_idle_batches: 0,
         )
 
     def _overlap_loop_steps(self) -> EventLoopSteps:
         return EventLoopSteps(
-            run_generation=self._run_generation_overlap,
-            run_embedding=self._run_embedding_overlap,
             drain_before_pause_retract=self._drain_overlap_result_before_pause_retract,
             count_unprocessed_results=self._pending_results,
         )
@@ -5654,20 +5650,242 @@ class Scheduler(
         # Run forward
         if self.is_generation:
             self._set_sampling_launch_state(batch)
-            batch_result = self.loop_steps.run_generation(batch, pp_proxy_tensors)
+            if get_schedule().launches_before_result:
+                # Self-gates on batch.spec_info.future_indices; non-spec_v2
+                # no-ops (ForwardBatch.init_new lazily computes the sum).
+                gpu_only_lens = (
+                    _is_hip
+                    and self._confidence_budget_prepare is None
+                    and not getattr(self.future_map, "needs_cpu_seq_lens", True)
+                )
+                if not gpu_only_lens:
+                    self.future_map.resolve_seq_lens_cpu(batch)
+                if self._confidence_budget_prepare is not None:
+                    self._confidence_budget_prepare(batch, self.future_map)
+
+                with self.forward_stream_ctx:
+                    self.forward_stream.wait_stream(self.schedule_stream)
+                    if gpu_only_lens:
+                        # publish_ready was recorded on forward_stream: stream order
+                        # fences the gather, no host sync / event wait needed.
+                        self.future_map.resolve_seq_lens_cpu(batch, stream_ordered=True)
+                    # resolve consumes SB staging (prefill_input_ids_cpu /
+                    # mix_running_indices). Run OUTSIDE isolation so the
+                    # snapshot captures the post-consume state — restoring
+                    # post-forward must not un-consume staging.
+                    input_ids_from_graph = self.resolve_forward_inputs(
+                        batch, self.future_map
+                    )
+
+                    with self._forward_isolation(batch, overlap=True):
+                        future_indices = batch.req_pool_indices
+
+                        # Spec_v2 fires on_publish mid-worker (between verify and
+                        # draft_extend) so schedule prep can overlap with draft_extend.
+                        # Non-spec has no later work — scheduler publishes after return.
+                        fwd_kwargs = {}
+                        if not batch.spec_algorithm.is_none():
+                            fwd_kwargs["on_publish"] = partial(
+                                self.future_map.publish, future_indices
+                            )
+                            # Grammar-overlap-capable workers advance the grammar FSM
+                            # inside verify() before building the bitmask; hand them the
+                            # barrier that resolves the previous batch's committed
+                            # tokens (overlapping the target forward).
+                            if batch.spec_algorithm.supports_grammar_overlap():
+                                fwd_kwargs["grammar_barrier"] = (
+                                    self._advance_pending_grammar
+                                )
+
+                        if input_ids_from_graph:
+                            fwd_kwargs["input_ids_from_graph"] = True
+
+                        # FIXME: pp is not compatible with overlap
+                        batch_result = self.model_worker.forward_batch_generation(
+                            batch, **fwd_kwargs
+                        )
+                        # Deferred decode graph I/O owns this step's relay.
+                        if batch.spec_algorithm.is_none() and not input_ids_from_graph:
+                            self.future_map.publish(future_indices, batch.seq_lens + 1)
+                        # Park any refs the worker wants kept alive 2 iters
+                        # (cross-stream tensor lifetime; pinned in the same
+                        # ring slot as the SB attr snapshot).
+                        if batch_result.extra_keep_alive_refs:
+                            self.batch_record_buf[self.batch_record_ct].extend(
+                                batch_result.extra_keep_alive_refs
+                            )
+                        if self.enable_unified_memory:
+                            # Before copy_to_cpu, so the event covers only the forward.
+                            batch_result.unified_forward_done = (
+                                self._record_unified_forward(
+                                    batch=batch,
+                                    stream=self.forward_stream,
+                                    written_tokens=batch.out_cache_loc,
+                                )
+                            )
+                        # FIXME(lsyin): maybe move this to forward_batch_generation
+                        batch_result.copy_done = self.device_module.Event()
+                        if batch_result.delay_sample_func is None:
+                            self._relay_forward_payload(
+                                batch, future_indices, batch_result
+                            )
+                            if _is_hip:
+                                # Cross-stream sync costs more than the tiny D2H it
+                                # overlaps.
+                                batch_result.copy_to_cpu(
+                                    return_logprob=batch.return_logprob,
+                                    return_hidden_states=batch.return_hidden_states,
+                                )
+                            else:
+                                self._copy_result_to_cpu(batch_result, batch)
+                        else:
+                            batch_result.future_indices = future_indices
+
+                # Next-iter input_ids relayed via future_map.
+                batch.input_ids = None
+
+                if not batch.spec_algorithm.is_none():
+                    batch.spec_info = batch_result.next_draft_input
+                    batch.spec_info.future_dsa_topk_indices_available = (
+                        batch.spec_info.dsa_topk_indices is not None
+                    )
+                    batch.spec_info.future_indices = future_indices
+            elif not batch.spec_algorithm.is_none():
+                is_verify_round = get_parallel().pp_size > 1 and not (
+                    batch.forward_mode.is_extend() or batch.is_extend_in_batch
+                )
+                # The relayed tree is what the requests carry between rounds;
+                # the rebuild below swaps it for this round's verify input, so
+                # hold on to it and put it back once the forward is done.
+                relay_input = batch.spec_info if is_verify_round else None
+                if is_verify_round:
+                    # PP+spec decode: every stage rebuilds the same verify
+                    # input from relayed per-req state (draft lives on the
+                    # last stage only).
+                    self._pp_spec_rebuild_verify_input(batch)
+                if not self.pp_group.is_last_rank:
+                    # PP+spec: non-last stages run only their model chunk on
+                    # the verify-shaped batch; sampling, accept and draft all
+                    # live on the last stage. The plain tp_worker path already
+                    # returns pp_hidden_states_proxy_tensors for relay.
+                    self.resolve_forward_inputs(batch, self.future_map)
+                    if is_verify_round:
+                        from sglang.srt.speculative.eagle_utils import (
+                            eagle_prepare_for_verify,
+                        )
+
+                        # Isolation is load-bearing: eagle_prepare_for_verify
+                        # mutates SB fields (forward_mode -> TARGET_VERIFY,
+                        # input_ids, out_cache_loc); without the restore the
+                        # next get_next_batch_to_run treats this decode batch
+                        # as extend and re-merges it (duplicate reqs).
+                        with self._forward_isolation(batch, overlap=False):
+                            verify_forward_batch, can_run_cuda_graph = (
+                                eagle_prepare_for_verify(
+                                    batch.spec_info,
+                                    self.req_to_token_pool,
+                                    batch,
+                                    self.tp_worker,
+                                )
+                            )
+                            batch_result = self.tp_worker.forward_batch_generation(
+                                batch=None,
+                                forward_batch=verify_forward_batch,
+                                pp_proxy_tensors=pp_proxy_tensors,
+                                is_verify=True,
+                            )
+                        batch_result.can_run_cuda_graph = can_run_cuda_graph
+                        # The isolation above restores batch.out_cache_loc, but
+                        # this stage still has to compact its own accepted-path
+                        # KV once the last stage relays which nodes it kept, so
+                        # the verify slots have to outlive the forward.
+                        batch_result.spec_verify_out_cache_loc = (
+                            verify_forward_batch.out_cache_loc
+                        )
+                    else:
+                        batch_result = self.model_worker.forward_batch_generation(
+                            batch, pp_proxy_tensors=pp_proxy_tensors
+                        )
+                    batch.input_ids = None
+                    # The verify input is per-round; between iterations
+                    # spec_info carries the relayed tree, which is
+                    # merge/filter-safe.
+                    batch.spec_info = relay_input
+                else:
+                    # Non-overlap: drive the V2 worker synchronously (no
+                    # future_map relay / on_publish).
+                    self.resolve_forward_inputs(batch, self.future_map)
+                    with self._forward_isolation(batch, overlap=False):
+                        batch_result = self.model_worker.forward_batch_generation(
+                            batch, pp_proxy_tensors=pp_proxy_tensors
+                        )
+                    # The isolation restore reverted the worker's in-forward SB edits;
+                    # re-apply what must carry to the next iter. Under PP the
+                    # tail draft already consumed the draft input in-round, and
+                    # the next round's tree comes from the relay, so the last
+                    # stage carries the same relayed tree as the others.
+                    batch.spec_info = (
+                        relay_input
+                        if is_verify_round
+                        else batch_result.next_draft_input
+                    )
+                    new_seq_lens = batch_result.new_seq_lens
+                    # Extend rounds return batch.seq_lens itself; copying it back
+                    # would block the scheduler until the whole forward has run.
+                    if new_seq_lens is not None and new_seq_lens is not batch.seq_lens:
+                        batch.seq_lens = new_seq_lens
+                        if batch.seq_lens_cpu is not None:
+                            batch.seq_lens_cpu = new_seq_lens.to("cpu")
+                            batch.seq_lens_sum = int(batch.seq_lens_cpu.sum())
+                    batch.input_ids = None  # rebuilt next iter from draft_token
+                    self.update_cache_from_scheduler(batch, batch_result)
+                    # Only the last PP rank owns real results requiring D2H; other ranks
+                    # consume device tensors rebuilt from the output ring.
+                    batch_result.copy_done = self.device_module.Event()
+                    if (
+                        batch_result.has_sampled_token_ids
+                        and get_parallel().pp_size == 1
+                    ):
+                        batch_result.copy_to_cpu(
+                            return_logprob=batch.return_logprob,
+                            return_hidden_states=batch.return_hidden_states,
+                        )
+            else:
+                kwargs = (
+                    {"pp_proxy_tensors": pp_proxy_tensors}
+                    if self.spec_algorithm.is_none()
+                    else {}
+                )
+                if self.enable_lora and get_parallel().pp_size > 1:
+                    kwargs["pp_loras"] = {
+                        req.lora_id for req in self._get_all_pp_reqs()
+                    }
+                self.resolve_forward_inputs(batch, self.future_map)
+                batch_result = self.model_worker.forward_batch_generation(
+                    batch, **kwargs
+                )
+                if batch_result.has_sampled_token_ids:
+                    # Non-spec: relay via future_map, gathered next iter.
+                    self._relay_forward_payload(
+                        batch, batch.req_pool_indices, batch_result
+                    )
+                    batch.input_ids = None
+                self.update_cache_from_scheduler(batch, batch_result)
+                self._copy_auxiliary_output_to_cpu(batch, batch_result)
 
             if self.uocr_runtime is not None:
                 # Commit the overlap text before the next batch is built from this one.
                 self.uocr_runtime.after_forward(batch, chunked_req=self.chunked_req)
             if (
                 self.enable_unified_memory
-                and batch_result.unified_forward_done is None
-                and get_schedule().runs_ahead_of_forwards
+                and not get_schedule().launches_before_result
+                and get_parallel().pp_size > 1
             ):
                 # A pipeline stage schedules its next microbatch while this
                 # forward runs; the current stream is the one the forward ran on.
-                # The overlap launch records its own forward; a scheduler that does
-                # not run ahead processes the result before the next allocation.
+                # A single stage runs the forward on the schedule stream and
+                # processes its result before the next allocation, so it records
+                # nothing.
                 batch_result.unified_forward_done = self._record_unified_forward(
                     batch=batch,
                     stream=self.device_module.current_stream(),
@@ -5693,7 +5911,37 @@ class Scheduler(
 
             ret = batch_result
         else:  # embedding or reward model
-            ret = self.loop_steps.run_embedding(batch)
+            if get_schedule().launches_before_result:
+                self.record_batch_in_overlap(batch)
+                with self.forward_stream_ctx:
+                    self.forward_stream.wait_stream(self.schedule_stream)
+                    self.resolve_forward_inputs(batch, self.future_map)
+                    pooler_output, can_run_cuda_graph = (
+                        self.tp_worker.forward_batch_embedding(batch)
+                    )
+                    ret = EmbeddingBatchResult(
+                        embeddings=pooler_output.embeddings,
+                        pooled_hidden_states=pooler_output.pooled_hidden_states,
+                        can_run_cuda_graph=can_run_cuda_graph,
+                    )
+                    if self.enable_unified_memory:
+                        # Before copy_to_cpu, so the event covers only the forward.
+                        ret.unified_forward_done = self._record_unified_forward(
+                            batch=batch,
+                            stream=self.forward_stream,
+                            written_tokens=batch.out_cache_loc,
+                        )
+                    ret.copy_to_cpu()
+            else:
+                self.resolve_forward_inputs(batch, self.future_map)
+                pooler_output, can_run_cuda_graph = (
+                    self.tp_worker.forward_batch_embedding(batch)
+                )
+                ret = EmbeddingBatchResult(
+                    embeddings=pooler_output.embeddings,
+                    pooled_hidden_states=pooler_output.pooled_hidden_states,
+                    can_run_cuda_graph=can_run_cuda_graph,
+                )
 
         if self.enable_unified_cache_external_linker:
             failed = self.tree_cache.finish_external_linker_loads(batch.reqs)
@@ -5705,257 +5953,6 @@ class Scheduler(
         self._maybe_report_active_ranks()
 
         ret.forward_launch = launch
-        return ret
-
-    def _run_generation_overlap(
-        self,
-        batch: ScheduleBatch,
-        pp_proxy_tensors: Optional[PPProxyTensors],
-    ) -> GenerationBatchResult:
-        # Self-gates on batch.spec_info.future_indices; non-spec_v2
-        # no-ops (ForwardBatch.init_new lazily computes the sum).
-        gpu_only_lens = (
-            _is_hip
-            and self._confidence_budget_prepare is None
-            and not getattr(self.future_map, "needs_cpu_seq_lens", True)
-        )
-        if not gpu_only_lens:
-            self.future_map.resolve_seq_lens_cpu(batch)
-        if self._confidence_budget_prepare is not None:
-            self._confidence_budget_prepare(batch, self.future_map)
-
-        with self.forward_stream_ctx:
-            self.forward_stream.wait_stream(self.schedule_stream)
-            if gpu_only_lens:
-                # publish_ready was recorded on forward_stream: stream order
-                # fences the gather, no host sync / event wait needed.
-                self.future_map.resolve_seq_lens_cpu(batch, stream_ordered=True)
-            # resolve consumes SB staging (prefill_input_ids_cpu /
-            # mix_running_indices). Run OUTSIDE isolation so the
-            # snapshot captures the post-consume state — restoring
-            # post-forward must not un-consume staging.
-            input_ids_from_graph = self.resolve_forward_inputs(batch, self.future_map)
-
-            with self._forward_isolation(batch, overlap=True):
-                future_indices = batch.req_pool_indices
-
-                # Spec_v2 fires on_publish mid-worker (between verify and
-                # draft_extend) so schedule prep can overlap with draft_extend.
-                # Non-spec has no later work — scheduler publishes after return.
-                fwd_kwargs = {}
-                if not batch.spec_algorithm.is_none():
-                    fwd_kwargs["on_publish"] = partial(
-                        self.future_map.publish, future_indices
-                    )
-                    # Grammar-overlap-capable workers advance the grammar FSM
-                    # inside verify() before building the bitmask; hand them the
-                    # barrier that resolves the previous batch's committed
-                    # tokens (overlapping the target forward).
-                    if batch.spec_algorithm.supports_grammar_overlap():
-                        fwd_kwargs["grammar_barrier"] = self._advance_pending_grammar
-
-                if input_ids_from_graph:
-                    fwd_kwargs["input_ids_from_graph"] = True
-
-                # FIXME: pp is not compatible with overlap
-                batch_result = self.model_worker.forward_batch_generation(
-                    batch, **fwd_kwargs
-                )
-                # Deferred decode graph I/O owns this step's relay.
-                if batch.spec_algorithm.is_none() and not input_ids_from_graph:
-                    self.future_map.publish(future_indices, batch.seq_lens + 1)
-                # Park any refs the worker wants kept alive 2 iters
-                # (cross-stream tensor lifetime; pinned in the same
-                # ring slot as the SB attr snapshot).
-                if batch_result.extra_keep_alive_refs:
-                    self.batch_record_buf[self.batch_record_ct].extend(
-                        batch_result.extra_keep_alive_refs
-                    )
-                if self.enable_unified_memory:
-                    # Before copy_to_cpu, so the event covers only the forward.
-                    batch_result.unified_forward_done = self._record_unified_forward(
-                        batch=batch,
-                        stream=self.forward_stream,
-                        written_tokens=batch.out_cache_loc,
-                    )
-                # FIXME(lsyin): maybe move this to forward_batch_generation
-                batch_result.copy_done = self.device_module.Event()
-                if batch_result.delay_sample_func is None:
-                    self._relay_forward_payload(batch, future_indices, batch_result)
-                    if _is_hip:
-                        # Cross-stream sync costs more than the tiny D2H it
-                        # overlaps.
-                        batch_result.copy_to_cpu(
-                            return_logprob=batch.return_logprob,
-                            return_hidden_states=batch.return_hidden_states,
-                        )
-                    else:
-                        self._copy_result_to_cpu(batch_result, batch)
-                else:
-                    batch_result.future_indices = future_indices
-
-        # Next-iter input_ids relayed via future_map.
-        batch.input_ids = None
-
-        if not batch.spec_algorithm.is_none():
-            batch.spec_info = batch_result.next_draft_input
-            batch.spec_info.future_dsa_topk_indices_available = (
-                batch.spec_info.dsa_topk_indices is not None
-            )
-            batch.spec_info.future_indices = future_indices
-        return batch_result
-
-    def _run_generation_normal(
-        self,
-        batch: ScheduleBatch,
-        pp_proxy_tensors: Optional[PPProxyTensors],
-    ) -> GenerationBatchResult:
-        if not batch.spec_algorithm.is_none():
-            is_verify_round = get_parallel().pp_size > 1 and not (
-                batch.forward_mode.is_extend() or batch.is_extend_in_batch
-            )
-            # The relayed tree is what the requests carry between rounds;
-            # the rebuild below swaps it for this round's verify input, so
-            # hold on to it and put it back once the forward is done.
-            relay_input = batch.spec_info if is_verify_round else None
-            if is_verify_round:
-                # PP+spec decode: every stage rebuilds the same verify
-                # input from relayed per-req state (draft lives on the
-                # last stage only).
-                self._pp_spec_rebuild_verify_input(batch)
-            if not self.pp_group.is_last_rank:
-                # PP+spec: non-last stages run only their model chunk on
-                # the verify-shaped batch; sampling, accept and draft all
-                # live on the last stage. The plain tp_worker path already
-                # returns pp_hidden_states_proxy_tensors for relay.
-                self.resolve_forward_inputs(batch, self.future_map)
-                if is_verify_round:
-                    from sglang.srt.speculative.eagle_utils import (
-                        eagle_prepare_for_verify,
-                    )
-
-                    # Isolation is load-bearing: eagle_prepare_for_verify
-                    # mutates SB fields (forward_mode -> TARGET_VERIFY,
-                    # input_ids, out_cache_loc); without the restore the
-                    # next get_next_batch_to_run treats this decode batch
-                    # as extend and re-merges it (duplicate reqs).
-                    with self._forward_isolation(batch, overlap=False):
-                        verify_forward_batch, can_run_cuda_graph = (
-                            eagle_prepare_for_verify(
-                                batch.spec_info,
-                                self.req_to_token_pool,
-                                batch,
-                                self.tp_worker,
-                            )
-                        )
-                        batch_result = self.tp_worker.forward_batch_generation(
-                            batch=None,
-                            forward_batch=verify_forward_batch,
-                            pp_proxy_tensors=pp_proxy_tensors,
-                            is_verify=True,
-                        )
-                    batch_result.can_run_cuda_graph = can_run_cuda_graph
-                    # The isolation above restores batch.out_cache_loc, but
-                    # this stage still has to compact its own accepted-path
-                    # KV once the last stage relays which nodes it kept, so
-                    # the verify slots have to outlive the forward.
-                    batch_result.spec_verify_out_cache_loc = (
-                        verify_forward_batch.out_cache_loc
-                    )
-                else:
-                    batch_result = self.model_worker.forward_batch_generation(
-                        batch, pp_proxy_tensors=pp_proxy_tensors
-                    )
-                batch.input_ids = None
-                # The verify input is per-round; between iterations
-                # spec_info carries the relayed tree, which is
-                # merge/filter-safe.
-                batch.spec_info = relay_input
-            else:
-                # Non-overlap: drive the V2 worker synchronously (no
-                # future_map relay / on_publish).
-                self.resolve_forward_inputs(batch, self.future_map)
-                with self._forward_isolation(batch, overlap=False):
-                    batch_result = self.model_worker.forward_batch_generation(
-                        batch, pp_proxy_tensors=pp_proxy_tensors
-                    )
-                # The isolation restore reverted the worker's in-forward SB edits;
-                # re-apply what must carry to the next iter. Under PP the
-                # tail draft already consumed the draft input in-round, and
-                # the next round's tree comes from the relay, so the last
-                # stage carries the same relayed tree as the others.
-                batch.spec_info = (
-                    relay_input if is_verify_round else batch_result.next_draft_input
-                )
-                new_seq_lens = batch_result.new_seq_lens
-                # Extend rounds return batch.seq_lens itself; copying it back
-                # would block the scheduler until the whole forward has run.
-                if new_seq_lens is not None and new_seq_lens is not batch.seq_lens:
-                    batch.seq_lens = new_seq_lens
-                    if batch.seq_lens_cpu is not None:
-                        batch.seq_lens_cpu = new_seq_lens.to("cpu")
-                        batch.seq_lens_sum = int(batch.seq_lens_cpu.sum())
-                batch.input_ids = None  # rebuilt next iter from draft_token
-                self.update_cache_from_scheduler(batch, batch_result)
-                # Only the last PP rank owns real results requiring D2H; other ranks
-                # consume device tensors rebuilt from the output ring.
-                batch_result.copy_done = self.device_module.Event()
-                if batch_result.has_sampled_token_ids and get_parallel().pp_size == 1:
-                    batch_result.copy_to_cpu(
-                        return_logprob=batch.return_logprob,
-                        return_hidden_states=batch.return_hidden_states,
-                    )
-        else:
-            kwargs = (
-                {"pp_proxy_tensors": pp_proxy_tensors}
-                if self.spec_algorithm.is_none()
-                else {}
-            )
-            if self.enable_lora and get_parallel().pp_size > 1:
-                kwargs["pp_loras"] = {req.lora_id for req in self._get_all_pp_reqs()}
-            self.resolve_forward_inputs(batch, self.future_map)
-            batch_result = self.model_worker.forward_batch_generation(batch, **kwargs)
-            if batch_result.has_sampled_token_ids:
-                # Non-spec: relay via future_map, gathered next iter.
-                self._relay_forward_payload(batch, batch.req_pool_indices, batch_result)
-                batch.input_ids = None
-            self.update_cache_from_scheduler(batch, batch_result)
-            self._copy_auxiliary_output_to_cpu(batch, batch_result)
-        return batch_result
-
-    def _run_embedding_overlap(self, batch: ScheduleBatch) -> EmbeddingBatchResult:
-        self.record_batch_in_overlap(batch)
-        with self.forward_stream_ctx:
-            self.forward_stream.wait_stream(self.schedule_stream)
-            self.resolve_forward_inputs(batch, self.future_map)
-            pooler_output, can_run_cuda_graph = self.tp_worker.forward_batch_embedding(
-                batch
-            )
-            ret = EmbeddingBatchResult(
-                embeddings=pooler_output.embeddings,
-                pooled_hidden_states=pooler_output.pooled_hidden_states,
-                can_run_cuda_graph=can_run_cuda_graph,
-            )
-            if self.enable_unified_memory:
-                # Before copy_to_cpu, so the event covers only the forward.
-                ret.unified_forward_done = self._record_unified_forward(
-                    batch=batch,
-                    stream=self.forward_stream,
-                    written_tokens=batch.out_cache_loc,
-                )
-            ret.copy_to_cpu()
-        return ret
-
-    def _run_embedding_normal(self, batch: ScheduleBatch) -> EmbeddingBatchResult:
-        self.resolve_forward_inputs(batch, self.future_map)
-        pooler_output, can_run_cuda_graph = self.tp_worker.forward_batch_embedding(
-            batch
-        )
-        ret = EmbeddingBatchResult(
-            embeddings=pooler_output.embeddings,
-            pooled_hidden_states=pooler_output.pooled_hidden_states,
-            can_run_cuda_graph=can_run_cuda_graph,
-        )
         return ret
 
     def _maybe_report_active_ranks(self) -> None:

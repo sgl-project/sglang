@@ -1173,8 +1173,6 @@ class TestMlxOverlapScheduler(unittest.TestCase):
         scheduler = SchedulerMlxOverlapMixin.__new__(SchedulerMlxOverlapMixin)
         # The loop only swaps in its retract drain; nothing here uses the steps.
         scheduler._normal_loop_steps = lambda: EventLoopSteps(
-            run_generation=None,
-            run_embedding=None,
             drain_before_pause_retract=None,
             count_unprocessed_results=None,
         )
