@@ -20,12 +20,11 @@ class SlotPrefetcher:
         self._copy_unit = copy_unit
         self.num_slots = num_slots
         self._device = device
-        self._runtime = torch.get_device_module(device)
-        self._stream = self._runtime.Stream(device=device)
-        self._stream_ctx = self._runtime.stream(self._stream)
-        self._ready = [self._runtime.Event() for _ in range(num_slots)]
-        self._consumed = [self._runtime.Event() for _ in range(num_slots)]
-        current = self._runtime.current_stream(device)
+        self._stream = torch.cuda.Stream(device=device)
+        self._stream_ctx = torch.cuda.stream(self._stream)
+        self._ready = [torch.cuda.Event() for _ in range(num_slots)]
+        self._consumed = [torch.cuda.Event() for _ in range(num_slots)]
+        current = torch.cuda.current_stream(device)
         for ev in self._consumed:
             ev.record(current)
         # unit -> ready event, for copies issued and not yet waited on.
@@ -38,7 +37,7 @@ class SlotPrefetcher:
             self._issued.append(unit)
 
     def _issue(self, unit: int) -> None:
-        if self._runtime.is_current_stream_capturing():
+        if torch.cuda.is_current_stream_capturing():
             raise RuntimeError(
                 "DWDP weight copies must be issued outside CUDA graph capture: run "
                 "prefill eager or with the breakable prefill graph (the hooks are eager "
@@ -55,16 +54,16 @@ class SlotPrefetcher:
     def wait(self, unit: int) -> None:
         if unit not in self._pending:
             self._issue(unit)
-        self._runtime.current_stream(self._device).wait_event(self._pending.pop(unit))
+        torch.cuda.current_stream(self._device).wait_event(self._pending.pop(unit))
 
     def release(self, unit: int) -> None:
         self._consumed[unit % self.num_slots].record(
-            self._runtime.current_stream(self._device)
+            torch.cuda.current_stream(self._device)
         )
 
     def wait_issued(self) -> None:
         issued, self._issued = self._issued, []
-        current = self._runtime.current_stream(self._device)
+        current = torch.cuda.current_stream(self._device)
         for unit in issued:
             ev = self._pending.get(unit)
             if ev is not None:

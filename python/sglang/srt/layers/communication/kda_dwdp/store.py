@@ -1,4 +1,4 @@
-"""DWDP weight shards and the buffers used to reconstruct a layer."""
+"""DWDP weight memory: this rank's shard, every group peer's shard mapped over NVLink, and the gather slots."""
 
 from __future__ import annotations
 
