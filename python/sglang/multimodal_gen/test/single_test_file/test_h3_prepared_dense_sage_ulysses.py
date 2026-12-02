@@ -2,7 +2,7 @@
 """Dense Sage prepared-QKV acceptance against live-only FP32 SDPA.
 
 Run with public FlashInfer >=0.7.4 and SageAttention built for SM120:
-  torchrun --standalone --nproc_per_node=4 test/manual/attention/test_h3_prepared_dense_sage_ulysses.py
+  torchrun --standalone --nproc_per_node=4 python/sglang/multimodal_gen/test/single_test_file/test_h3_prepared_dense_sage_ulysses.py
 
 Tests numerical attention error and distributed layout, not model quality.
 """

@@ -266,7 +266,10 @@ class TestSubBlockSparseAttentionDispatch(CustomTestCase):
                     self.assertEqual(kwargs["out"].dtype, torch.bfloat16)
                     self.assertEqual(kwargs["out"].device, q.device)
                     self.assertTrue(kwargs["out"].is_contiguous())
-                    self.assertEqual(result.data_ptr(), kwargs["out"].data_ptr())
+                    if packed:
+                        self.assertEqual(result.data_ptr(), kwargs["out"].data_ptr())
+                    else:
+                        self.assertTrue(result.is_contiguous())
                     self.assertEqual(result.stride(-1), 1)
 
     def test_platform_resolver_loads_sm120_dependency(self):

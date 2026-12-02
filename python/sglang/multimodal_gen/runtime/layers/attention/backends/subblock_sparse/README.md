@@ -114,8 +114,9 @@ and the online quantizer
 [FlashInfer #4691](https://github.com/flashinfer-ai/flashinfer/pull/4691),
 which the default FlashInfer install includes.
 The quantizer reads strided BHSD views, avoiding BF16 Q/K/V copies before
-quantization. The adapter returns a BSHD view of CAKE's output; the packed
-document path writes that view directly into its destination buffer.
+quantization. For packed QKV inputs, the adapter returns a BSHD view of CAKE's
+output; the packed document path writes it directly into its destination.
+Ordinary contiguous inputs retain contiguous BSHD output.
 Sparse block indices and per-row counts are made contiguous for CAKE.
 
 Enable it on SM90 or SM120 with:
@@ -232,7 +233,7 @@ This draft path needs FlashInfer containing
 [#5083](https://github.com/flashinfer-ai/flashinfer/pull/5083).
 The required interfaces are available in
 [FlashInfer 0.7.4](https://github.com/flashinfer-ai/flashinfer/releases/tag/v0.7.4).
-This branch inherits main's FlashInfer **0.7.4** and matching JIT-cache pins.
+This branch inherits main's FlashInfer and matching JIT-cache pins.
 Older FlashInfer **0.7.3 does not include `prepare_qkv`** and raises an
 actionable error; this PR adds no dependency-pin override. Prepared exchange
 uses **NCCL**; the public FlashInfer API rejects
@@ -341,9 +342,9 @@ Validation entry points:
 
 ```bash
 python -m pytest python/sglang/multimodal_gen/test/unit/test_minimax_h3_prepared_sage.py python/sglang/multimodal_gen/test/unit/test_cake_prepost_kernels.py python/sglang/multimodal_gen/test/unit/test_prepared_dense_sage.py -q
-torchrun --standalone --nproc_per_node=4 test/manual/attention/test_h3_prepared_sage_ulysses.py
-torchrun --standalone --nproc_per_node=4 test/manual/attention/test_h3_prepared_dense_sage_ulysses.py
-H3_BENCH_RESULT=result.json torchrun --standalone --nproc_per_node=4 test/manual/attention/bench_h3_prepared_sage_ulysses.py
+torchrun --standalone --nproc_per_node=4 python/sglang/multimodal_gen/test/single_test_file/test_h3_prepared_sage_ulysses.py
+torchrun --standalone --nproc_per_node=4 python/sglang/multimodal_gen/test/single_test_file/test_h3_prepared_dense_sage_ulysses.py
+H3_BENCH_RESULT=result.json torchrun --standalone --nproc_per_node=4 python/sglang/multimodal_gen/test/single_test_file/bench_h3_prepared_sage_ulysses.py
 ```
 
 The distributed check exercises strided QKV views, nonaligned shards, live

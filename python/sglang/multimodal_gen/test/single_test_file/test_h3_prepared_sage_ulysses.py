@@ -2,7 +2,7 @@
 """Multi-GPU acceptance for NCCL prepared Sage QKV and CAKE pre/post fusion.
 
 Run with FlashInfer containing #4924, #4951 and the SM120 tail/count fixes:
-  torchrun --standalone --nproc_per_node=4 test/manual/attention/test_h3_prepared_sage_ulysses.py
+  torchrun --standalone --nproc_per_node=4 python/sglang/multimodal_gen/test/single_test_file/test_h3_prepared_sage_ulysses.py
 
 This compares fused and unfused glue with the same quantized-operand router;
 it does not establish quality equivalence to BF16 routing or full H3 inference.

@@ -288,9 +288,10 @@ def _sm120_sage_fp8_sparse_attention(
         contiguous_block_indices=False,
         backend="cake",
     )
-    # Packed callers copy each segment into their output buffer, so returning
-    # the BSHD view avoids another full attention-output copy here.
-    return out.transpose(1, 2)
+    # Preserve contiguous BSHD output for ordinary contiguous callers. Packed
+    # QKV callers copy each segment into their destination and can use the view.
+    result = out.transpose(1, 2)
+    return result.contiguous() if q.is_contiguous() else result
 
 
 def _sm120_sparse_attention(
