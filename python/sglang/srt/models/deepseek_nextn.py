@@ -142,6 +142,14 @@ class DeepseekModelNextN(nn.Module):
 
         self.shared_head = nn.Module()
         self.shared_head.norm = RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
+        if _is_cuda:
+            from sglang.kernels.ops.layernorm.eh_norm_sm103 import (
+                is_eh_norm_sm103_enabled,
+                prepare_eh_norm_sm103,
+            )
+
+            if is_eh_norm_sm103_enabled() and torch.cuda.is_available():
+                prepare_eh_norm_sm103()
 
     def embed_input_ids(
         self, input_ids: torch.Tensor, forward_batch: ForwardBatch
