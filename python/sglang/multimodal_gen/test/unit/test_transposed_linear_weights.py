@@ -115,6 +115,21 @@ def test_a_weight_that_shares_storage_keeps_its_layout():
     assert model.column.weight.data_ptr() == packed.data_ptr()
 
 
+def test_a_quantized_layer_without_a_weight_is_skipped():
+    """Packed quantized layers (GGUF, Nunchaku) expose `qweight` and no `weight`."""
+    model = _model()
+    layer = model.column
+    del layer.weight
+    qweight = nn.Parameter(torch.zeros(12, 6, dtype=torch.uint8), requires_grad=False)
+    layer.register_parameter("qweight", qweight)
+    layer.quant_method = object()
+
+    assert transpose_linear_weights(model) == 3
+
+    assert not layer.weight_transposed
+    assert layer.qweight is qweight
+
+
 def test_a_weight_update_writes_the_checkpoint_layout():
     """A square [out, in] update must not land transposed; its shape check cannot catch that."""
     model = _model()

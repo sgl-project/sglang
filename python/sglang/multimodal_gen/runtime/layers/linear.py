@@ -424,11 +424,15 @@ def linear_weight_in_out(layer: LinearBase) -> torch.Tensor:
 
 
 def _can_transpose_weight(layer: LinearBase) -> bool:
+    # Quantized layers may have no `weight` (GGUF and Nunchaku register `qweight`).
+    if (
+        type(layer.quant_method) is not UnquantizedLinearMethod
+        or use_intel_amx_backend(layer)
+    ):
+        return False
     weight = layer.weight
     return (
-        type(layer.quant_method) is UnquantizedLinearMethod
-        and not use_intel_amx_backend(layer)
-        and weight.dim() == 2
+        weight.dim() == 2
         # A view into storage shared with other weights (packed projections) keeps its layout.
         and weight.untyped_storage().nbytes() == weight.nbytes
     )
