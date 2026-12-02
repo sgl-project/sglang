@@ -1646,15 +1646,36 @@ class LogitsProcessor(nn.Module):
             )
 
         # Rank-major rows: rank r's rows land at [r * num_rows, (r + 1) * num_rows).
-        gathered = torch.empty(
-            (tp_size * num_rows, hidden_states.shape[1]),
-            dtype=hidden_states.dtype,
-            device=hidden_states.device,
+        from sglang.srt.distributed.k4_dvp_runtime import (
+            try_draft_all_gather as _k4_draft_ag,
+            try_draft_argmax_partials as _k4_draft_argmax,
         )
-        group.all_gather_into_tensor(gathered, hidden_states.contiguous())
+
+        _local_h = hidden_states.contiguous()
+        gathered = _k4_draft_ag(group, _local_h)
+        if gathered is None:
+            gathered = torch.empty(
+                (tp_size * num_rows, hidden_states.shape[1]),
+                dtype=hidden_states.dtype,
+                device=hidden_states.device,
+            )
+            group.all_gather_into_tensor(gathered, _local_h)
         shard = lm_head.weight[tp_rank * local_width : (tp_rank + 1) * local_width]
         # The plain branch of _compute_lm_head, on this rank's vocab rows.
         logits = torch.matmul(gathered.to(shard.dtype), shard.T)
+        _k4_p = _k4_draft_argmax(
+            group,
+            logits,
+            num_rows=num_rows,
+            chunk=num_rows,
+            attn_tp_size=1,
+            attn_dp_size=tp_size,
+            vocab_shard_rank=tp_rank,
+            vocab_size=self.vocab_size,
+            logit_scale=self.logit_scale,
+        )
+        if _k4_p is not None:
+            return _k4_p
         if self.logit_scale is not None:
             logits.mul_(self.logit_scale)
         draft_topk1_shard_partials(
@@ -2302,7 +2323,8 @@ def _dp_lm_head_shard_layout_checks() -> Dict[str, bool]:
         "attn_cp_size==1": parallel.attn_cp_size == 1,
         "attn_dp_size>1": parallel.attn_dp_size > 1,
         "tp_size==attn_dp_size": parallel.tp_size == parallel.attn_dp_size,
-        "decode_role": get_disagg().disaggregation_mode == "decode",
+        "decode_role": get_disagg().disaggregation_mode == "decode"
+        or os.environ.get("SGLANG_K4_DRAFT_LM_HEAD_ALLOW_AGG", "0") == "1",
         # Sampled drafts need logits, and whether a batch samples differs per DP rank.
         "no_rejection_sampling": not get_spec().speculative_use_rejection_sampling,
     }

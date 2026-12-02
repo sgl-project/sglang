@@ -790,7 +790,12 @@ def _dp_gather_via_all_gather(
                 group=torch.distributed.group.WORLD,
             )
         else:
-            get_parallel().tp_group.all_gather_into_tensor(global_tokens, local_tokens)
+            from sglang.srt.distributed.k4_dvp_runtime import (
+                try_dense_all_gather as _k4_dense_ag,
+            )
+
+            if not _k4_dense_ag(get_parallel().tp_group, global_tokens, local_tokens):
+                get_parallel().tp_group.all_gather_into_tensor(global_tokens, local_tokens)
         return
 
     if not is_partial:
@@ -809,9 +814,16 @@ def _dp_gather_via_all_gather(
             group=torch.distributed.group.WORLD,
         )
     else:
-        get_parallel().tp_group.all_gather_into_tensor(
-            global_tokens, scattered_local_tokens
+        from sglang.srt.distributed.k4_dvp_runtime import (
+            try_dense_all_gather as _k4_dense_ag,
         )
+
+        if not _k4_dense_ag(
+            get_parallel().tp_group, global_tokens, scattered_local_tokens
+        ):
+            get_parallel().tp_group.all_gather_into_tensor(
+                global_tokens, scattered_local_tokens
+            )
 
 
 # Variable-length DP-MoE gather (reference https://github.com/ROCm/ATOM/pull/930): instead of padding every
@@ -1306,12 +1318,22 @@ def dp_reduce_scatter_tensor(output: torch.Tensor, input: torch.Tensor):
             get_parallel().tp_group.reduce_scatterv(input, output=output, sizes=sizes)
             return
     if get_parallel().tp_size == get_parallel().attn_dp_size:
-        get_parallel().tp_group.reduce_scatter_tensor(output, input)
+        from sglang.srt.distributed.k4_dvp_runtime import (
+            try_dense_reduce_scatter as _k4_dense_rs,
+        )
+
+        if not _k4_dense_rs(get_parallel().tp_group, output, input):
+            get_parallel().tp_group.reduce_scatter_tensor(output, input)
     else:
         scattered_local_tokens = input.tensor_split(get_parallel().tp_size)[
             get_parallel().tp_rank
         ]
-        get_parallel().tp_group.reduce_scatter_tensor(scattered_local_tokens, input)
+        from sglang.srt.distributed.k4_dvp_runtime import (
+            try_dense_reduce_scatter as _k4_dense_rs,
+        )
+
+        if not _k4_dense_rs(get_parallel().tp_group, scattered_local_tokens, input):
+            get_parallel().tp_group.reduce_scatter_tensor(scattered_local_tokens, input)
         if parallel.attn_cp_size > 1:
             # TP reduce-scatter splits each DP slot over CP x attention TP.
             # Restore both axes: decode (and warmup) holds the full DP slot on

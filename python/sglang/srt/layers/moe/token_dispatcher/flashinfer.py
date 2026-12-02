@@ -220,6 +220,18 @@ class FlashinferDispatcher(BaseDispatcher):
         is_speculative_model = get_flags().moe.speculative_context
 
         def make_moe_a2a(namespace: _WorkspaceNamespace) -> NVLinkOneSidedAlltoAll:
+            from sglang.srt.layers.moe import k1_moe_a2a as _k1_a2a
+
+            _k1_disp_fmt = None
+            if (
+                not is_speculative_model
+                and namespace == _WorkspaceNamespace.DECODE
+                and self.dispatch_type == FlashinferA2ADispatchType.NVFP4
+                and (_k1_a2a.moex_tail_enabled() or _k1_a2a.frecv_enabled())
+            ):
+                from flashinfer.fused_moe import QuantFormat as _FIQuantFormat
+
+                _k1_disp_fmt = _FIQuantFormat.NVFP4
             params = MoEEpCommParams(
                 num_experts=self.num_experts,
                 top_k=self.router_topk,
@@ -227,9 +239,9 @@ class FlashinferDispatcher(BaseDispatcher):
                     self.max_num_tokens, namespace=namespace
                 ),
                 hidden_size=self.hidden_size,
-                # No dispatch_format: BF16 rows bound every quantized format and
-                # cover layers whose dispatch falls back to BF16 (draft, EAGLE).
+                # No dispatch_format unless K1/K4 NVFP4 sentinel is enabled on target DECODE layers.
                 dtype=torch.bfloat16,
+                dispatch_format=_k1_disp_fmt,
                 invalid_expert_id=self.invalid_token_expert_id,
             )
             # FlashInfer's host-side workspace metadata must stay on the CPU even
@@ -249,6 +261,10 @@ class FlashinferDispatcher(BaseDispatcher):
             if enable_sp_prefill_a2a
             else None
         )
+        if not is_speculative_model:
+            from sglang.srt.layers.moe import k1_moe_a2a as _k1_a2a
+
+            _k1_a2a.register_dispatcher(self, group)
 
     def _start_a2a(self, *, sp_prefill: bool) -> None:
         if hasattr(self, "active_moe_a2a"):
@@ -393,7 +409,13 @@ class FlashinferDispatcher(BaseDispatcher):
             global_scale = (self.quant_config or {}).get("input_global_scale", None)
             assert global_scale is not None
             if x.shape[0] > 0:
-                x, x_sf = fp4_quantize(x, global_scale, is_sf_swizzled_layout=False)
+                from sglang.srt.layers.moe import k1_moe_a2a as _k1_a2a
+
+                _popped = _k1_a2a.pop_fp4_quant(x)
+                if _popped is not None:
+                    x, x_sf = _popped
+                else:
+                    x, x_sf = fp4_quantize(x, global_scale, is_sf_swizzled_layout=False)
             else:
                 x = torch.zeros(
                     0, self.hidden_size // 2, dtype=torch.uint8, device=x.device
@@ -482,15 +504,27 @@ class FlashinferDispatcher(BaseDispatcher):
         # so any rank below max leaves padding slots; FlashInfer sanitizes their
         # expert ids to MoEEpCommParams.invalid_expert_id so that downstream MoE
         # compute skips them.
+        from sglang.srt.layers.moe import k1_moe_a2a as _k1_a2a
+
+        _k1_a2a.join_pending()
         self._start_a2a(sp_prefill=is_sp_prefill)
+        _k1_a2a.set_active_dispatcher(self)
         try:
-            received = self.active_moe_a2a.dispatch(
-                x,
-                topk_ids,
-                topk_weights,
-                hidden_states_scale=x_sf,
-                runtime_max_tokens_per_rank=runtime_max_tokens_per_rank,
+            received = (
+                _k1_a2a.try_frecv_dispatch(
+                    self, x, x_sf, topk_ids, topk_weights, runtime_max_tokens_per_rank
+                )
+                if not is_sp_prefill
+                else None
             )
+            if received is None:
+                received = self.active_moe_a2a.dispatch(
+                    x,
+                    topk_ids,
+                    topk_weights,
+                    hidden_states_scale=x_sf,
+                    runtime_max_tokens_per_rank=runtime_max_tokens_per_rank,
+                )
             x = received.hidden_states
             x_sf = received.hidden_states_scale
             # TODO: fuse interleave into cutlass moe
@@ -515,6 +549,7 @@ class FlashinferDispatcher(BaseDispatcher):
                 output_dtype,
             )
         except Exception:
+            _k1_a2a.clear_active_dispatcher()
             self._clear_active_a2a()
             raise
 
@@ -559,8 +594,14 @@ class FlashinferDispatcher(BaseDispatcher):
                 "FlashInfer A2A FP8 MoE combine payload must be BF16, but "
                 f"received {hidden_states.dtype}."
             )
+        from sglang.srt.layers.moe import k1_moe_a2a as _k1_a2a
+
         try:
+            _k1_out = _k1_a2a.try_fused_combine(self, hidden_states)
+            if _k1_out is not None:
+                return _k1_out
             # FlashInfer detects a payload already in its combine input buffer.
             return self.active_moe_a2a.combine(hidden_states)
         finally:
+            _k1_a2a.clear_active_dispatcher()
             self._clear_active_a2a()

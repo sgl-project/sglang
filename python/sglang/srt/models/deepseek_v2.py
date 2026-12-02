@@ -1655,6 +1655,34 @@ class DeepseekV2MoE(nn.Module):
                         shared_output = self._forward_shared_experts(hidden_states)
                         shared_output.record_stream(self.alt_stream)
                         shared_event = self.alt_stream.record_event()
+                        from sglang.srt.layers.moe import k1_moe_a2a as _k1_a2a
+
+                        if (
+                            _k1_a2a.overlap_fp4_quant_enabled()
+                            and hidden_states.dtype == torch.bfloat16
+                            and hasattr(self.experts, "dispatcher")
+                            and getattr(self.experts.dispatcher, "quant_config", None)
+                            and self.experts.dispatcher.quant_config.get("input_global_scale") is not None
+                        ):
+                            from sglang.srt.layers.moe.token_dispatcher.flashinfer import (
+                                FlashinferA2ADispatchType,
+                                FlashinferDispatcher,
+                                fp4_quantize,
+                            )
+
+                            _disp = self.experts.dispatcher
+                            if (
+                                isinstance(_disp, FlashinferDispatcher)
+                                and _disp._effective_dispatch_type() == FlashinferA2ADispatchType.NVFP4
+                            ):
+                                _gs = _disp.quant_config["input_global_scale"]
+                                _q, _qsf = fp4_quantize(
+                                    hidden_states, _gs, is_sf_swizzled_layout=False
+                                )
+                                _q.record_stream(self.alt_stream)
+                                _qsf.record_stream(self.alt_stream)
+                                _qev = self.alt_stream.record_event()
+                                _k1_a2a.stash_fp4_quant(hidden_states, _q, _qsf, _qev)
                     if is_in_breakable_cuda_graph():
                         # The MoE call below is an eager break, so record
                         # and wait must share one capture; joining here means
@@ -1824,10 +1852,33 @@ class DeepseekV2MoE(nn.Module):
                 self.experts.dispatcher.register_post_combine_hook(_post_combine_hook)
             )
 
+        from sglang.srt.layers.moe import k1_moe_a2a as _k1_a2a
+
+        _k1_can_fold = (
+            _k1_a2a.fold_shared_enabled()
+            and hidden_states.shape[0] > 0
+            and not sbo_enabled_flag
+            and self.num_fused_shared_experts == 0
+            and shared_output is not None
+            and (self.routed_scaling_factor_fused_in_topk or self.routed_scaling_factor == 1.0)
+        )
+        if _k1_can_fold:
+            _k1_sh_ev = (
+                shared_event
+                if (self.alt_stream is not None and not is_in_breakable_cuda_graph())
+                else None
+            )
+            _k1_a2a.set_shared_context(shared_output, _k1_sh_ev)
+        else:
+            _k1_a2a.set_shared_context(None, None)
+
         final_hidden_states = self.experts(
             hidden_states=hidden_states,
             topk_output=topk_output,
         )
+
+        if _k1_a2a.consume_shared_folded():
+            return final_hidden_states
 
         if (
             hidden_states.shape[0] > 0
@@ -3507,6 +3558,9 @@ class DeepseekV2Model(nn.Module):
                     hidden_states, forward_batch, self.norm
                 )
 
+        from sglang.srt.layers.moe import k1_moe_a2a as _k1_a2a
+
+        _k1_a2a.join_pending()
         if len(aux_hidden_states) == 0:
             return hidden_states
         return hidden_states, aux_hidden_states.finalize()
