@@ -990,7 +990,6 @@ class OpenAIServingResponses(OpenAIServingChat):
                 if output_items is not None
                 else self._make_response_output_items_with_harmony(context)
             )
-            # num_reasoning_tokens isn't wired through HarmonyContext yet; stays 0.
             num_prompt_tokens = context.num_prompt_tokens
             num_generated_tokens = context.num_output_tokens
             num_cached_tokens = context.num_cached_tokens
