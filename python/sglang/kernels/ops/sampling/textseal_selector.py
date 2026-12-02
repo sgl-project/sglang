@@ -968,6 +968,35 @@ def _watermark_pivot_search_kernel(
                         c_lo += tl.sum(ab.to(tl.int32), axis=0)
                         m_lo += tl.sum(tl.where(ab, tl.exp(sc - row_max), 0.0), axis=0)
                 if not ((c_lo < eff_k) & (m_lo <= p_lim)):
+                    # Quick narrow probe at row_max - 12 to skip the flat tail and prune splits.
+                    probe_t = row_max - 12.0
+                    probe_u = (
+                        _f2u(tl.where(probe_t == 0.0, 0.0, probe_t))
+                        .to(tl.uint32)
+                        .to(tl.int64)
+                    )
+                    if (probe_u > lo) & (probe_u < hi):
+                        c_pr = tl.full((), 0, tl.int32)
+                        m_pr = tl.full((), 0.0, tl.float32)
+                        for s_idx in range(num_splits):
+                            smax_u_i = (
+                                tl.load(split_max_u + row * num_splits + s_idx)
+                                .to(tl.uint32)
+                                .to(tl.int64)
+                            )
+                            if smax_u_i > probe_u:
+                                offs_pr, ok, sc, uv = _load_scaled_u(
+                                    logits, row, s_idx, inv_t, vocab_size, BLOCK_SIZE
+                                )
+                                ap = ok & (uv > probe_u)
+                                c_pr += tl.sum(ap.to(tl.int32), axis=0)
+                                if top_p < 1.0:
+                                    m_pr += tl.sum(
+                                        tl.where(ap, tl.exp(sc - row_max), 0.0), axis=0
+                                    )
+                        pr_th = (c_pr < eff_k) & (m_pr <= p_lim)
+                        lo = tl.where(pr_th, lo, probe_u)
+                        hi = tl.where(pr_th, probe_u, hi)
                     # 4-way (3-pivot) search: invariant too_high(hi)=True, too_high(lo)=False.
                     for _iter in range(16):
                         if hi - lo > 1:
@@ -996,9 +1025,6 @@ def _watermark_pivot_search_kernel(
                                         vocab_size,
                                         BLOCK_SIZE,
                                     )
-                                    ev = tl.where(
-                                        ok & (uv > lo), tl.exp(sc - row_max), 0.0
-                                    )
                                     a1, a2, a3 = (
                                         ok & (uv > p1),
                                         ok & (uv > p2),
@@ -1007,9 +1033,13 @@ def _watermark_pivot_search_kernel(
                                     c1 += tl.sum(a1.to(tl.int32), axis=0)
                                     c2 += tl.sum(a2.to(tl.int32), axis=0)
                                     c3 += tl.sum(a3.to(tl.int32), axis=0)
-                                    m1 += tl.sum(tl.where(a1, ev, 0.0), axis=0)
-                                    m2 += tl.sum(tl.where(a2, ev, 0.0), axis=0)
-                                    m3 += tl.sum(tl.where(a3, ev, 0.0), axis=0)
+                                    if top_p < 1.0:
+                                        ev = tl.where(
+                                            ok & (uv > lo), tl.exp(sc - row_max), 0.0
+                                        )
+                                        m1 += tl.sum(tl.where(a1, ev, 0.0), axis=0)
+                                        m2 += tl.sum(tl.where(a2, ev, 0.0), axis=0)
+                                        m3 += tl.sum(tl.where(a3, ev, 0.0), axis=0)
                             th1 = (c1 < eff_k) & (m1 <= p_lim)
                             th2 = (c2 < eff_k) & (m2 <= p_lim)
                             th3 = (c3 < eff_k) & (m3 <= p_lim)
