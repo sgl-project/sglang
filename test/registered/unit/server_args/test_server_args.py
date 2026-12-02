@@ -4577,6 +4577,27 @@ class TestDeepEPv2Args(CustomTestCase):
         )
         handle_a2a_moe(args)
 
+    def test_legacy_deepep_low_latency_rejects_float16(self):
+        # DeepEP low-latency dispatch asserts BF16 input at decode graph capture.
+        for mode in ("auto", "low_latency"):
+            for dtype in ("float16", "half"):
+                with self.subTest(mode=mode, dtype=dtype):
+                    args = self._args(
+                        moe_a2a_backend="deepep",
+                        moe_runner_backend="deep_gemm",
+                        deepep_mode=mode,
+                        dtype=dtype,
+                    )
+                    with self.assertRaisesRegex(ValueError, "float16"):
+                        handle_a2a_moe(args)
+        handle_a2a_moe(
+            self._args(
+                moe_a2a_backend="deepep",
+                moe_runner_backend="deep_gemm",
+                dtype="bfloat16",
+            )
+        )
+
     def test_runner_restored_by_declaration_fails_fast(self):
         # Validate the declaration-resolved runner rather than the raw field.
         args = self._args(moe_runner_backend="auto")
