@@ -409,10 +409,10 @@ def chunk_grid(
 ) -> Optional[int]:
     """The largest multiple of the `chunk_granule` step that fits in a chunk: with
     it as the alignment, every cut of a long prompt lands at the same offsets.
-    ``align`` unchanged without chunking or when the chunk is below one step."""
+    None without chunking or when the chunk is below one step."""
     granule = chunk_granule(page_size, align)
     if chunk_size is None or chunk_size < granule:
-        return align
+        return None
     return chunk_size // granule * granule
 
 

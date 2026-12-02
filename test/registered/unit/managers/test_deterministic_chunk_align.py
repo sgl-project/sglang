@@ -96,6 +96,16 @@ class TestDeterministicChunkAlign(CustomTestCase):
         # mamba grid ended at lcm(10000, 64) = 40000, above the chunk.
         self.assertEqual(_kpool_align(True, chunk=10000, mamba_grid=64), 9984)
 
+    def test_chunk_below_one_page_keeps_the_alignment(self):
+        # No grid fits a 128-token chunk with 256-token pages: the chunk and the
+        # alignment stay as they were, and no continuation grid is set.
+        scheduler = _kpool_aligned(
+            deterministic=True, chunk=128, page=256, mamba_grid=64
+        )
+        self.assertEqual(scheduler.truncation_align_size, 64)
+        self.assertEqual(scheduler.chunked_prefill_size, 128)
+        self.assertIsNone(scheduler.deterministic_chunk_grid)
+
 
 if __name__ == "__main__":
     unittest.main()

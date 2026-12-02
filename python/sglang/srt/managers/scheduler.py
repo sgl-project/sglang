@@ -2017,22 +2017,23 @@ class Scheduler(
             and get_dsa_index_kpool(self.model_config.hf_config) > 1
         ):
             return
-        self.truncation_align_size = chunk_grid(
+        grid = chunk_grid(
             chunk_size=self.chunked_prefill_size,
             page_size=self.page_size,
             align=self.truncation_align_size,
         )
-        chunk = self.chunked_prefill_size
-        if chunk is not None and self.truncation_align_size < chunk:
+        if grid is None:
+            return
+        if grid < self.chunked_prefill_size:
             logger.info(
                 "Deterministic inference: chunked prefill size %d rounded down to %d, "
                 "a multiple of the page and of the prefill alignment.",
-                chunk,
-                self.truncation_align_size,
+                self.chunked_prefill_size,
+                grid,
             )
-            self.chunked_prefill_size = self.truncation_align_size
-        if self.chunked_prefill_size is not None:
-            self.deterministic_chunk_grid = self.truncation_align_size
+            self.chunked_prefill_size = grid
+        self.truncation_align_size = grid
+        self.deterministic_chunk_grid = grid
 
     def check_truncation_align_fits_chunk(self):
         """A chunk shorter than the alignment truncates to zero tokens, so a prompt
