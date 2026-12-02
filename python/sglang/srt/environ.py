@@ -1515,7 +1515,8 @@ class Envs:
     SGLANG_SKIP_SOFTMAX_DECODE_THRESHOLD_SCALE_FACTOR = EnvFloat(None)
     # Split TRTLLM-GEN decode attention into sorted, equal-size request groups.
     # One preserves the default single-call path; values above one are useful
-    # for batches whose KV sequence lengths have a large spread.
+    # for batches whose KV sequence lengths have a large spread. Sliding-window
+    # layers always run as one call.
     SGLANG_TRTLLM_MHA_DECODE_SEQ_LEN_SPLITS = EnvInt(1)
     # Split the KV of each (request, KV head) of a full-attention layer across at
     # least this many CTAs in TRTLLM-GEN fixed-q-len decode/verify (not ragged
@@ -1837,6 +1838,10 @@ class Envs:
     # same way whatever else shares its batch. Raise it to buy back bandwidth
     # on links that can drive more channels.
     SGLANG_DETERMINISTIC_NCCL_NCHANNELS = EnvInt(8)
+    # FlashInfer's batch-invariant kernels under the deterministic and
+    # batch-invariant modes on SM100/SM103/SM107 (the BF16 GEMM today); False
+    # returns to the previous DeepGEMM/Triton kernels.
+    SGLANG_ENABLE_DETERMINISTIC_FLASHINFER_BI_KERNELS = EnvBool(True)
     SGLANG_OPT_USE_CUSTOM_ALL_REDUCE_V2 = EnvBool(True)
     # ROCm CustomAllReduceV2 workspace sharing: auto, fabric or posix_fd
     SGLANG_HIP_VMM_HANDLE_TYPE = EnvStr("auto")
@@ -2756,6 +2761,8 @@ class Envs:
     # ===================================================================
     SGLANG_PLATFORM = EnvStr("")
     SGLANG_PLUGINS = EnvStr("")
+    # Keep the legacy exact "1" check in sync with the simulator bootstrap.
+    SGLANG_USE_CPU_ENGINE = EnvStr("0")
     # Read by the NVIDIA megakernel plugin, not by SGLang: a comma-separated
     # slot list that replaces the plugin's default. Empty runs the stock paths.
     SGLANG_NVIDIA_MEGAKERNEL_SLOTS = EnvTuple(())
