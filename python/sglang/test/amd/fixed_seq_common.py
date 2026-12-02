@@ -1,6 +1,6 @@
 """Shared harness for the MI35x fixed-sequence benchmark (random ISL/OSL sweeps).
 
-Each recipe is one model as its owner serves it, in its own file
+Each recipe is one model's fixed serving configuration, in its own file
 ``test/registered/amd/perf/mi35x/test_<model>_fixed_seq_mi35x.py`` with its own
 suite and its own leg in ``nightly-benchmark-amd.yml``. A recipe is split into
 server cells: one server configuration (flags and env) and the points measured
@@ -62,7 +62,6 @@ class Workload(msgspec.Struct, frozen=True):
     range_ratio: float
 
 
-# Client settings from the model owners' sweep scripts.
 WORKLOAD_1K1K = Workload(
     isl=1024, osl=1024, prompts_per_conc=10, warmups_per_conc=2, range_ratio=0.8
 )
@@ -196,7 +195,6 @@ def _client_command(
         sys.executable,
         "-m",
         "sglang.benchmark.serving",
-        # The OpenAI completions endpoint, as the owners' clients use.
         "--backend",
         "sglang-oai",
         "--base-url",

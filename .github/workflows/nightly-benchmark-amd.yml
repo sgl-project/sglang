@@ -12,7 +12,7 @@ name: Nightly Benchmark (AMD)
 # ids and reads the `agentx-<curve without dashes>-<point>` artifacts.
 #
 # The fixed-sequence sweep at the end is the other kind of job here: random
-# ISL/OSL throughput (1K/1K, 8K/1K, 70K/300) for the model owners' serving
+# ISL/OSL throughput (1K/1K, 8K/1K, 70K/300) for fixed serving
 # recipes, one server cell per job (see its section). The schedule runs it every
 # third day only, since the AgentX curves already fill a large part of each day.
 #
@@ -688,20 +688,19 @@ jobs:
           overwrite: true
 
   # ============================================================================
-  # Fixed-sequence sweep: the model owners' serving recipes on random ISL/OSL
-  # (1K/1K, 8K/1K, 70K/300), concurrency in powers of two over each recipe's
-  # range. A recipe is one test under
+  # Fixed-sequence sweep: fixed serving recipes on random ISL/OSL (1K/1K,
+  # 8K/1K, 70K/300), concurrency in powers of two over each recipe's range. A
+  # recipe is one test under
   # test/registered/amd/perf/mi35x/test_<recipe>_fixed_seq_mi35x.py (harness in
   # sglang.test.amd.fixed_seq_common) with its own suite, split into server cells,
   # one job each; the cell list below must match the test's CELLS (a cell the
-  # test does not know fails the job). Every cell gates on GSM8K
-  # before it measures. 14 node-jobs of 8-55 min (about 4.5 node-hours on
-  # 11-27); the schedule runs it every third day (UTC day number divisible by
-  # 3), dispatch any day. At most 2 cells run at a time
-  # (max-parallel below), so on those days they leave the rest of the partition
-  # to the AgentX curves, which start in the same run; a waiting cell waits in
-  # the GitHub queue, which its step timeout does not count. The servers run the
-  # owners' recipes as given, so unlike the curves above no loading env is added.
+  # test does not know fails the job). Every cell gates on GSM8K before it
+  # measures, and takes one node for 8-80 min. The schedule runs it every third
+  # day (UTC day number divisible by 3), dispatch any day. At most 2 cells run
+  # at a time (max-parallel below), so on those days they leave the rest of the
+  # partition to the AgentX curves, which start in the same run; a waiting cell
+  # waits in the GitHub queue, which its step timeout does not count. Unlike the
+  # curves above, no loading env is added to the recipes.
   # ============================================================================
   fixed-seq-plan:
     if: github.repository == 'sgl-project/sglang' && (github.event_name == 'schedule' || inputs.fixed_seq_recipe != 'none')
