@@ -48,6 +48,7 @@ def main():
     env = os.environ.copy()
     source = Path(env["PPU_CI_ARTIFACT_DIR"])
     outcome = env["RECIPE_OUTCOME"]
+    partial = outcome in ("failure", "cancelled")
     if env["TIER"] == "legacy":
         result = legacy_result(env, source)
         Path(sys.argv[1]).write_text(json.dumps(result, allow_nan=False) + "\n")
@@ -60,10 +61,46 @@ def main():
     result = {}
     if retained:
         runner_summary = source / "results/summary.json"
-        if runner_summary.is_file() and not runner_summary.is_symlink():
-            if runner_summary.stat().st_size > 8192:
-                raise ValueError("unexpected result size")
-            result = json.loads(runner_summary.read_text())
+        try:
+            if runner_summary.is_file() and not runner_summary.is_symlink():
+                if runner_summary.stat().st_size > 8192:
+                    raise ValueError("unexpected result size")
+                result = json.loads(runner_summary.read_text())
+        except (PermissionError, json.JSONDecodeError):
+            if not partial:
+                retained = False
+                result = {}
+    provenance_fields = {}
+    versions_fields = {}
+    if retained:
+        provenance = source / "provenance.json"
+        try:
+            if provenance.is_file() and not provenance.is_symlink():
+                record = json.loads(provenance.read_text())
+                for key in ("runtime_image", "recipe_tree_sha256"):
+                    provenance_fields[key] = record[key]
+        except (PermissionError, json.JSONDecodeError):
+            if not partial:
+                retained = False
+                result = {}
+                provenance_fields = {}
+        versions = source / "runtime-versions.json"
+        if retained:
+            try:
+                if (
+                    versions.is_file()
+                    and not versions.is_symlink()
+                    and versions.stat().st_size <= 4096
+                ):
+                    parsed_versions = json.loads(versions.read_text())
+                    if isinstance(parsed_versions, dict) and parsed_versions:
+                        versions_fields["runtime_versions"] = parsed_versions
+            except (PermissionError, json.JSONDecodeError):
+                if not partial:
+                    retained = False
+                    result = {}
+                    provenance_fields = {}
+                    versions_fields = {}
     if outcome == "success" and result.get("outcome") != "pass":
         outcome = "failure"
     if outcome != "success" or not retained:
@@ -85,20 +122,8 @@ def main():
     if env.get("PPU_CI_BOARD") == "OAM-810E":
         result["board"] = "OAM-810E"
     if retained:
-        provenance = source / "provenance.json"
-        if provenance.is_file() and not provenance.is_symlink():
-            record = json.loads(provenance.read_text())
-            for key in ("runtime_image", "recipe_tree_sha256"):
-                result[key] = record[key]
-        versions = source / "runtime-versions.json"
-        if (
-            versions.is_file()
-            and not versions.is_symlink()
-            and versions.stat().st_size <= 4096
-        ):
-            parsed_versions = json.loads(versions.read_text())
-            if isinstance(parsed_versions, dict) and parsed_versions:
-                result["runtime_versions"] = parsed_versions
+        result.update(provenance_fields)
+        result.update(versions_fields)
     Path(sys.argv[1]).write_text(json.dumps(result, allow_nan=False) + "\n")
     return int(result["outcome"] != "pass")
 

@@ -1,11 +1,11 @@
 # SPDX-License-Identifier: Apache-2.0
 # Adapted from vllm-project/vllm-sail@0163924 (Apache-2.0).
 
+import errno
 import hashlib
 import json
 import os
 import re
-import shutil
 import stat
 import tempfile
 from pathlib import Path
@@ -47,6 +47,90 @@ OPTIONAL_FILES = (
 
 
 RETENTION_SUBPATH = ("sglang", "logs", "sglang-for-sail")
+
+
+def _open_safe_relative_regular_file(root_fd: int, relative_path: str):
+    parts = Path(relative_path).parts
+    if (
+        not parts
+        or Path(relative_path).is_absolute()
+        or any(part in ("", ".", "..") for part in parts)
+    ):
+        raise ValueError("expected a relative recipe output")
+    opened_dirs: list[int] = []
+    cur_fd = root_fd
+    try:
+        for part in parts[:-1]:
+            try:
+                dir_info = os.stat(part, dir_fd=cur_fd, follow_symlinks=False)
+            except (FileNotFoundError, PermissionError):
+                raise
+            except OSError as exc:
+                raise ValueError("expected a regular recipe output directory") from exc
+            if not stat.S_ISDIR(dir_info.st_mode):
+                raise ValueError("expected a regular recipe output directory")
+            try:
+                next_fd = os.open(
+                    part,
+                    os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW,
+                    dir_fd=cur_fd,
+                )
+            except (FileNotFoundError, PermissionError):
+                raise
+            except OSError as exc:
+                # ELOOP / ENOTDIR indicate a symlink or non-directory component.
+                raise ValueError("expected a regular recipe output directory") from exc
+            try:
+                if not stat.S_ISDIR(os.fstat(next_fd).st_mode):
+                    os.close(next_fd)
+                    raise ValueError("expected a regular recipe output directory")
+            except Exception:
+                try:
+                    os.close(next_fd)
+                except OSError:
+                    pass
+                raise
+            opened_dirs.append(next_fd)
+            cur_fd = next_fd
+
+        try:
+            file_info = os.stat(parts[-1], dir_fd=cur_fd, follow_symlinks=False)
+        except (FileNotFoundError, PermissionError):
+            raise
+        except OSError as exc:
+            raise ValueError("expected a regular recipe output") from exc
+        if not stat.S_ISREG(file_info.st_mode):
+            raise ValueError("expected a regular recipe output")
+        try:
+            fd = os.open(
+                parts[-1],
+                os.O_RDONLY | os.O_NOFOLLOW | getattr(os, "O_NONBLOCK", 0),
+                dir_fd=cur_fd,
+            )
+        except (FileNotFoundError, PermissionError):
+            raise
+        except OSError as exc:
+            if exc.errno in (errno.ELOOP, errno.EISDIR, errno.ENOTDIR):
+                raise ValueError("expected a regular recipe output") from exc
+            raise
+        try:
+            info = os.fstat(fd)
+            if not stat.S_ISREG(info.st_mode):
+                os.close(fd)
+                raise ValueError("expected a regular recipe output")
+            return os.fdopen(fd, "rb")
+        except Exception:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+            raise
+    finally:
+        for dir_fd in reversed(opened_dirs):
+            try:
+                os.close(dir_fd)
+            except OSError:
+                pass
 
 
 def _check_dir_mode(directory: Path, *allowed_modes: int) -> None:
@@ -150,56 +234,120 @@ def retain(environ) -> None:
 
     source_dir = Path(environ["PPU_CI_ARTIFACT_DIR"])
     partial = environ.get("RECIPE_OUTCOME") in ("failure", "cancelled")
+    root_fd = os.open(source_dir, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
     try:
-        if not stat.S_ISDIR((source_dir / "results").lstat().st_mode):
-            raise ValueError("expected a recipe results directory")
-    except FileNotFoundError:
-        if not partial:
-            raise
-    required = {"launcher.log"}
-    if not partial:
-        required.update(RESULT_FILES)
-    entries = ["launcher.log", *RESULT_FILES, *OPTIONAL_FILES]
-    review_root = source_dir / "results/evalscope"
-    if review_root.is_dir() and not review_root.is_symlink():
-        entries.extend(
-            path.relative_to(source_dir).as_posix()
-            for path in sorted(review_root.rglob("*"))
-            if path.is_file() and path.suffix in (".json", ".jsonl", ".log")
-        )
-    with tempfile.TemporaryDirectory(prefix=".staging-", dir=parent) as staging_dir:
-        staging = Path(staging_dir)
-        published = staging / index["model_key"]
-        published.mkdir(mode=0o700)
-        files = {}
-        for relative_path in entries:
-            source = source_dir / relative_path
-            name = (
-                relative_path
-                if relative_path.startswith("results/evalscope/")
-                else source.name
-            )
-            try:
-                mode = source.lstat().st_mode
-            except FileNotFoundError:
-                if relative_path not in required:
-                    continue
+        if not stat.S_ISDIR(os.fstat(root_fd).st_mode):
+            raise ValueError("expected a recipe artifact directory")
+        try:
+            if not stat.S_ISDIR(
+                os.stat("results", dir_fd=root_fd, follow_symlinks=False).st_mode
+            ):
+                raise ValueError("expected a recipe results directory")
+        except FileNotFoundError:
+            if not partial:
                 raise
-            if not stat.S_ISREG(mode):
-                raise ValueError("expected a regular recipe output")
-            copied = published / name
-            copied.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-            shutil.copyfile(source, copied)
-            copied.chmod(0o600)
-            digest = hashlib.sha256()
-            with copied.open("rb") as stream:
-                for chunk in iter(lambda: stream.read(1024 * 1024), b""):
-                    digest.update(chunk)
-            files[name] = digest.hexdigest()
-        index_path = published / "index.json"
-        index_path.write_text(
-            json.dumps({**index, "files": files}, sort_keys=True) + "\n",
-            encoding="utf-8",
-        )
-        index_path.chmod(0o600)
-        published.rename(destination)
+        required = {"launcher.log"}
+        if not partial:
+            required.update(RESULT_FILES)
+        entries = ["launcher.log", *RESULT_FILES, *OPTIONAL_FILES]
+        try:
+            evalscope_info = os.stat(
+                "results/evalscope", dir_fd=root_fd, follow_symlinks=False
+            )
+        except FileNotFoundError:
+            evalscope_info = None
+        except PermissionError:
+            if not partial:
+                raise
+            evalscope_info = None
+        if evalscope_info is not None:
+            if not stat.S_ISDIR(evalscope_info.st_mode):
+                raise ValueError("expected a regular recipe output directory")
+            review_root = source_dir / "results" / "evalscope"
+            walk_errors: list[BaseException] = []
+
+            def _on_walk_error(exc: OSError) -> None:
+                if isinstance(exc, FileNotFoundError):
+                    return
+                if partial and isinstance(exc, PermissionError):
+                    return
+                walk_errors.append(exc)
+
+            for dirpath, dirnames, filenames in os.walk(
+                review_root, followlinks=False, onerror=_on_walk_error
+            ):
+                if walk_errors:
+                    raise walk_errors[0]
+                dirnames.sort()
+                filenames.sort()
+                current_dir = Path(dirpath)
+                kept_dirs = []
+                for dname in dirnames:
+                    try:
+                        dmode = (current_dir / dname).lstat().st_mode
+                    except FileNotFoundError:
+                        continue
+                    except PermissionError:
+                        if not partial:
+                            raise
+                        continue
+                    if not stat.S_ISDIR(dmode):
+                        raise ValueError("expected a regular recipe output directory")
+                    kept_dirs.append(dname)
+                dirnames[:] = kept_dirs
+                for fname in filenames:
+                    fpath = current_dir / fname
+                    try:
+                        fmode = fpath.lstat().st_mode
+                    except FileNotFoundError:
+                        continue
+                    except PermissionError:
+                        if not partial:
+                            raise
+                        continue
+                    if not stat.S_ISREG(fmode):
+                        raise ValueError("expected a regular recipe output")
+                    if fpath.suffix in (".json", ".jsonl", ".log"):
+                        entries.append(fpath.relative_to(source_dir).as_posix())
+            if walk_errors:
+                raise walk_errors[0]
+        with tempfile.TemporaryDirectory(prefix=".staging-", dir=parent) as staging_dir:
+            staging = Path(staging_dir)
+            published = staging / index["model_key"]
+            published.mkdir(mode=0o700)
+            files = {}
+            for relative_path in entries:
+                source = source_dir / relative_path
+                name = (
+                    relative_path
+                    if relative_path.startswith("results/evalscope/")
+                    else source.name
+                )
+                try:
+                    stream = _open_safe_relative_regular_file(root_fd, relative_path)
+                except FileNotFoundError:
+                    if relative_path not in required:
+                        continue
+                    raise
+                except PermissionError:
+                    if partial and relative_path not in required:
+                        continue
+                    raise
+                copied = published / name
+                copied.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+                digest = hashlib.sha256()
+                with stream, copied.open("wb") as out:
+                    for chunk in iter(lambda: stream.read(1024 * 1024), b""):
+                        out.write(chunk)
+                        digest.update(chunk)
+                copied.chmod(0o600)
+                files[name] = digest.hexdigest()
+            index_path = published / "index.json"
+            index_path.write_text(
+                json.dumps({**index, "files": files}, sort_keys=True) + "\n",
+                encoding="utf-8",
+            )
+            index_path.chmod(0o600)
+            published.rename(destination)
+    finally:
+        os.close(root_fd)

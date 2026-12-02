@@ -25,10 +25,13 @@ PHASES = {
 
 
 def _read_phase(path):
-    if path.is_file() and not path.is_symlink() and path.stat().st_size < 64:
-        phase = path.read_text(encoding="ascii", errors="replace").strip()
-        if phase in PHASES:
-            return phase
+    try:
+        if path.is_file() and not path.is_symlink() and path.stat().st_size < 64:
+            phase = path.read_text(encoding="ascii", errors="replace").strip()
+            if phase in PHASES:
+                return phase
+    except OSError:
+        return None
     return None
 
 

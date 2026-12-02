@@ -12,6 +12,7 @@ import re
 import signal
 import subprocess
 import sys
+import threading
 import time
 from pathlib import Path
 from urllib.error import URLError
@@ -61,47 +62,144 @@ class StartupError(RuntimeError):
     pass
 
 
+def _pod_stop_grace_seconds() -> float | None:
+    raw = os.environ.get("PPU_CI_POD_STOP_GRACE_SECONDS", "").strip()
+    if not raw or not re.fullmatch(r"[0-9]+", raw):
+        return None
+    return float(int(raw))
+
+
+def _kill_process_group_members(pgid: int, *, grace_s: float = 1.0) -> None:
+    """Terminate any surviving members of a process group after leader exit."""
+    if grace_s > 0:
+        try:
+            os.killpg(pgid, signal.SIGTERM)
+        except (ProcessLookupError, PermissionError):
+            return
+        deadline = time.monotonic() + grace_s
+        while time.monotonic() < deadline:
+            try:
+                os.killpg(pgid, 0)
+            except (ProcessLookupError, PermissionError):
+                return
+            time.sleep(0.05)
+    try:
+        os.killpg(pgid, signal.SIGKILL)
+    except (ProcessLookupError, PermissionError):
+        pass
+
+
+def _stop_process_group(process: subprocess.Popen) -> tuple[bool, int | None]:
+    """Terminate process group; return (signal_sent, returncode)."""
+    grace = _pod_stop_grace_seconds()
+    if grace is None:
+        term_timeout, kill_timeout, reap_grace = 15.0, 5.0, 1.0
+    elif grace >= 4.0:
+        term_timeout = min(15.0, grace - 2.0)
+        kill_timeout = min(5.0, max(0.5, grace - term_timeout))
+        reap_grace = min(1.0, max(0.1, grace - term_timeout))
+    else:
+        term_timeout = grace * 0.7
+        kill_timeout = max(0.2, grace * 0.25)
+        reap_grace = max(0.0, grace * 0.2)
+    if process.poll() is not None:
+        orig_rc = process.returncode
+        _kill_process_group_members(process.pid, grace_s=reap_grace)
+        return (False, orig_rc)
+    signal_sent = True
+    try:
+        os.killpg(process.pid, signal.SIGTERM)
+    except ProcessLookupError:
+        signal_sent = False
+    timed_out = False
+    try:
+        rc = process.wait(timeout=term_timeout)
+    except subprocess.TimeoutExpired:
+        timed_out = True
+        try:
+            os.killpg(process.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+        rc = process.wait(timeout=kill_timeout)
+    _kill_process_group_members(process.pid, grace_s=0.0 if timed_out else reap_grace)
+    return (signal_sent, rc)
+
+
 @contextlib.contextmanager
 def server(config, label, timings, ready_timeout):
-    with (RESULTS / f"sglang_serve_{label}.log").open("wb") as log:
-        phase("server_startup")
-        start = time.monotonic()
-        process = subprocess.Popen(
-            config["argv"],
-            env={**os.environ, **config["server_env"]},
-            stdout=log,
-            stderr=subprocess.STDOUT,
-            start_new_session=True,
-        )
-        try:
-            while time.monotonic() - start < ready_timeout:
-                if process.poll() is not None:
-                    phase("server_exit")
-                    raise StartupError("server_exit")
+    is_main = threading.current_thread() is threading.main_thread()
+    sig_state = {"defer": True, "received": None}
+
+    def _on_signal(signum, _frame):
+        if sig_state["defer"]:
+            if sig_state["received"] is None:
+                sig_state["received"] = signum
+            return
+        sig_state["defer"] = True
+        if sig_state["received"] is None:
+            sig_state["received"] = signum
+        for sig in (signal.SIGTERM, signal.SIGINT):
+            signal.signal(sig, signal.SIG_IGN)
+        raise SystemExit(128 + signum)
+
+    if is_main:
+        prev_term = signal.signal(signal.SIGTERM, _on_signal)
+        prev_int = signal.signal(signal.SIGINT, _on_signal)
+    else:
+        prev_term = None
+        prev_int = None
+    try:
+        with (RESULTS / f"sglang_serve_{label}.log").open("wb") as log:
+            phase("server_startup")
+            start = time.monotonic()
+            process = subprocess.Popen(
+                config["argv"],
+                env={**os.environ, **config["server_env"]},
+                stdout=log,
+                stderr=subprocess.STDOUT,
+                start_new_session=True,
+            )
+            try:
+                sig_state["defer"] = False
+                if sig_state["received"] is not None:
+                    raise SystemExit(128 + sig_state["received"])
+                while time.monotonic() - start < ready_timeout:
+                    if process.poll() is not None:
+                        phase("server_exit")
+                        raise StartupError("server_exit")
+                    try:
+                        with request("/health", timeout=3) as health:
+                            if health.status != 200:
+                                continue
+                        with request("/health_generate", timeout=10) as generated:
+                            if generated.status == 200:
+                                break
+                    except (URLError, TimeoutError, http.client.HTTPException, OSError):
+                        time.sleep(1)
+                else:
+                    phase("readiness_timeout")
+                    raise StartupError("readiness_timeout")
+                timings["cold_start_s"] = round(time.monotonic() - start, 3)
+                yield
+                sig_state["defer"] = True
+            finally:
                 try:
-                    with request("/health", timeout=3) as health:
-                        if health.status != 200:
-                            continue
-                    with request("/health_generate", timeout=10) as generated:
-                        if generated.status == 200:
-                            break
-                except (URLError, TimeoutError, http.client.HTTPException, OSError):
-                    time.sleep(1)
-            else:
-                phase("readiness_timeout")
-                raise StartupError("readiness_timeout")
-            timings["cold_start_s"] = round(time.monotonic() - start, 3)
-            yield
-        finally:
-            try:
-                os.killpg(process.pid, signal.SIGTERM)
-            except ProcessLookupError:
-                pass
-            try:
-                process.wait(timeout=15)
-            except subprocess.TimeoutExpired:
-                os.killpg(process.pid, signal.SIGKILL)
-                process.wait(timeout=5)
+                    sig_state["defer"] = True
+                except SystemExit as exc:
+                    sig_state["defer"] = True
+                    if (
+                        sig_state["received"] is None
+                        and isinstance(exc.code, int)
+                        and exc.code > 128
+                    ):
+                        sig_state["received"] = exc.code - 128
+                _stop_process_group(process)
+    finally:
+        if is_main:
+            signal.signal(signal.SIGTERM, prev_term)
+            signal.signal(signal.SIGINT, prev_int)
+        if sig_state["received"] is not None:
+            raise SystemExit(128 + sig_state["received"])
 
 
 def probes(cfg, *, fast):

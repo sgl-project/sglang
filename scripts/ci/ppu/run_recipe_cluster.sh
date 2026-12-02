@@ -252,6 +252,11 @@ else:
     if os.environ["TIER"] == "model_sanity":
         keys += ["PPU_CI_GSM8K_PATH"]
 values = {key: os.environ[key] for key in keys}
+stop_grace = os.environ.get("PPU_CI_POD_STOP_GRACE_SECONDS")
+if stop_grace is not None and stop_grace != "":
+    if not re.fullmatch(r"[0-9]+", stop_grace) or int(stop_grace) > 25:
+        raise ValueError("invalid worker input")
+    values["PPU_CI_POD_STOP_GRACE_SECONDS"] = stop_grace
 if os.environ["TIER"] != "legacy":
     spec = PINNED_MODEL_REVISION_SPECS.get(os.environ["MODEL_KEY"])
     if spec is not None:
@@ -272,6 +277,7 @@ for key, value in values.items():
         "PPU_CI_HF_MODEL_REVISION_REPO",
         "PPU_CI_SKIP_WHEEL_INSTALL",
         "PPU_CI_RECIPE_TREE_SHA256",
+        "PPU_CI_POD_STOP_GRACE_SECONDS",
     ):
         if not PurePosixPath(value).is_absolute() or ".." in PurePosixPath(value).parts:
             raise ValueError("expected an absolute worker path")
