@@ -404,6 +404,18 @@ def chunk_granule(page_size: int, align: Optional[int] = None) -> int:
     return page_size if not align else math.lcm(page_size, align)
 
 
+def chunk_grid(
+    chunk_size: Optional[int], page_size: int, align: Optional[int] = None
+) -> Optional[int]:
+    """The largest multiple of the `chunk_granule` step that fits in a chunk: with
+    it as the alignment, every cut of a long prompt lands at the same offsets.
+    ``align`` unchanged without chunking or when the chunk is below one step."""
+    granule = chunk_granule(page_size, align)
+    if chunk_size is None or chunk_size < granule:
+        return align
+    return chunk_size // granule * granule
+
+
 def smallest_admissible_chunk(
     chunk_size: Optional[int], page_size: int, align: Optional[int] = None
 ) -> Optional[int]:

@@ -360,7 +360,7 @@ from sglang.srt.mem_cache.allocator.page_interleave import page_interleave_shard
 from sglang.srt.mem_cache.capacity import shares_memory
 from sglang.srt.mem_cache.common import checkpoint_kv_cache, storage_prefetch_end
 from sglang.srt.mem_cache.events import KvEventLoraNames
-from sglang.srt.mem_cache.kv.alloc.demand import window_retirement
+from sglang.srt.mem_cache.kv.alloc.demand import chunk_grid, window_retirement
 from sglang.srt.mem_cache.kv.alloc.forward_steps import (
     ForwardLaunch,
     forward_steps_of,
@@ -776,6 +776,7 @@ class Scheduler(
         self.init_deterministic_inference_config()
         self.init_dsa_kpool_truncation_align()
         self.init_mamba_truncation_align()
+        self.init_dsa_deterministic_chunk_grid()
         self.check_truncation_align_fits_chunk()
 
         self.init_weight_updater()
@@ -1974,18 +1975,6 @@ class Scheduler(
                 self.truncation_align_size, dsa_index_kpool
             )
 
-        # Deterministic mode: a prompt's prefill depends on where it is split, so
-        # chunk ends go on the chunked-prefill grid (a multiple of the alignment above).
-        chunk = self.chunked_prefill_size
-        if (
-            get_exec().deterministic.enable_deterministic_inference
-            and chunk is not None
-            and chunk >= self.truncation_align_size
-        ):
-            self.truncation_align_size = (
-                chunk // self.truncation_align_size * self.truncation_align_size
-            )
-
     def init_mamba_truncation_align(self):
         """Under DCP a mamba checkpoint may only be donated where the cached
         prefix sits on the kernel chunk grid, so a chunk that stops anywhere
@@ -2006,6 +1995,28 @@ class Scheduler(
             self.truncation_align_size = math.lcm(
                 self.truncation_align_size, chunk_size
             )
+
+    def init_dsa_deterministic_chunk_grid(self):
+        """Deterministic inference on a DSA k-pool model: a prompt's prefill depends
+        on where it is split, so chunk ends go on the chunked-prefill grid. Runs after
+        every other alignment, so the grid is a multiple of all of them and of the
+        page."""
+        from sglang.srt.configs.model_config import (
+            get_dsa_index_kpool,
+            is_deepseek_dsa,
+        )
+
+        if not (
+            get_exec().deterministic.enable_deterministic_inference
+            and is_deepseek_dsa(self.model_config.hf_config)
+            and get_dsa_index_kpool(self.model_config.hf_config) > 1
+        ):
+            return
+        self.truncation_align_size = chunk_grid(
+            chunk_size=self.chunked_prefill_size,
+            page_size=self.page_size,
+            align=self.truncation_align_size,
+        )
 
     def check_truncation_align_fits_chunk(self):
         """A chunk shorter than the alignment truncates to zero tokens, so a prompt
