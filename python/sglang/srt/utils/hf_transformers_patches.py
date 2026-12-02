@@ -67,34 +67,58 @@ def _get_hf_dynmod_state(key: str) -> _HFDynamicModuleLockState:
         return state
 
 
+def _reset_hf_dynmod_states_after_fork() -> None:
+    """Drop inherited lock state in forked children without unlocking parent."""
+    global _HF_DYNMOD_STATES_GUARD
+    for state in list(_HF_DYNMOD_STATES.values()):
+        fd = state.fd
+        state.fd = None
+        state.depth = 0
+        if fd is not None:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+    _HF_DYNMOD_STATES.clear()
+    _HF_DYNMOD_STATES_GUARD = threading.Lock()
+
+
+if hasattr(os, "register_at_fork"):
+    os.register_at_fork(after_in_child=_reset_hf_dynmod_states_after_fork)
+
+
 def _resolve_hf_modules_cache_dir() -> str:
-    modules_cache = os.environ.get("HF_MODULES_CACHE")
-    if modules_cache:
-        return os.path.abspath(os.path.expanduser(modules_cache))
-    hf_home = os.environ.get("HF_HOME")
-    if hf_home:
-        return os.path.join(os.path.abspath(os.path.expanduser(hf_home)), "modules")
     hub_mod = sys.modules.get("transformers.utils.hub")
     if hub_mod is not None:
         hub_modules_cache = getattr(hub_mod, "HF_MODULES_CACHE", None)
         if isinstance(hub_modules_cache, (str, os.PathLike)):
-            return os.path.abspath(os.path.expanduser(os.fspath(hub_modules_cache)))
+            return os.path.realpath(os.path.expanduser(os.fspath(hub_modules_cache)))
+    modules_cache = os.environ.get("HF_MODULES_CACHE")
+    if modules_cache:
+        return os.path.realpath(os.path.expanduser(modules_cache))
+    hf_home = os.environ.get("HF_HOME")
+    if hf_home:
+        return os.path.realpath(os.path.join(os.path.expanduser(hf_home), "modules"))
     xdg_cache = os.environ.get("XDG_CACHE_HOME") or os.path.join(
         os.path.expanduser("~"), ".cache"
     )
-    return os.path.join(
-        os.path.abspath(os.path.expanduser(xdg_cache)),
-        "huggingface",
-        "modules",
+    return os.path.realpath(
+        os.path.join(
+            os.path.expanduser(xdg_cache),
+            "huggingface",
+            "modules",
+        )
     )
 
 
 def _resolve_hf_lock_dir() -> str:
-    for env_key in ("TMPDIR", "TEMP", "TMP"):
-        val = os.environ.get(env_key)
-        if val and os.path.isdir(val):
-            return os.path.abspath(val)
-    return tempfile.gettempdir()
+    if (
+        os.name != "nt"
+        and os.path.isdir("/tmp")
+        and os.access("/tmp", os.W_OK | os.X_OK)
+    ):
+        return os.path.realpath("/tmp")
+    return os.path.realpath(tempfile.gettempdir())
 
 
 @contextlib.contextmanager
@@ -108,9 +132,9 @@ def hf_dynamic_module_lock(trust_remote_code: bool = True):
     and raise spurious ``ImportError``.
 
     Acquires a per-process ``threading.RLock`` and a host-local ``flock``
-    under ``tempfile.gettempdir()`` only for the outermost acquisition in the
-    process so nested loader calls never self-deadlock on the open file
-    description.
+    under ``/tmp`` (falling back to ``tempfile.gettempdir()``) only for the
+    outermost acquisition in the process so nested loader calls never
+    self-deadlock on the open file description.
     """
     if not trust_remote_code:
         yield
@@ -159,7 +183,6 @@ def apply_all_hf_patches():
     global _applied
     if _applied:
         return
-    _applied = True
 
     _mute_diffusers_torchao_probe()
 
@@ -177,6 +200,7 @@ def apply_all_hf_patches():
     # CI-only: neutralize HF API calls inside tokenizer from_pretrained
     patch_is_base_mistral_in_ci()
 
+    _applied = True
     logger.debug("transformers compatibility patches applied")
 
 
@@ -545,15 +569,17 @@ def _patch_dynamic_module_loading() -> None:
             or mod_name.startswith(("transformers.", "sglang."))
         ):
             continue
-        if getattr(mod, "get_class_from_dynamic_module", None) is orig:
-            try:
-                setattr(
-                    mod,
-                    "get_class_from_dynamic_module",
-                    _locked_get_class_from_dynamic_module,
-                )
-            except (AttributeError, TypeError):
-                pass
+        try:
+            mod_dict = object.__getattribute__(mod, "__dict__")
+        except AttributeError:
+            continue
+        if (
+            isinstance(mod_dict, dict)
+            and mod_dict.get("get_class_from_dynamic_module") is orig
+        ):
+            mod_dict["get_class_from_dynamic_module"] = (
+                _locked_get_class_from_dynamic_module
+            )
 
 
 # ---------------------------------------------------------------------------

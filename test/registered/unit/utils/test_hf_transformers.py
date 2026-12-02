@@ -887,5 +887,23 @@ class TestLayerTypesValidationPatch(CustomTestCase):
             )
 
 
+class TestGetGenerationConfigLockBoundary(CustomTestCase):
+    def test_lock_oserror_is_propagated_not_swallowed_as_missing_config(self):
+        from sglang.srt.hf_transformers import common as hf_common
+
+        hf_common.get_generation_config.cache_clear()
+        with (
+            patch.object(
+                hf_common,
+                "hf_dynamic_module_lock",
+                side_effect=PermissionError("lock denied"),
+            ),
+            patch.object(hf_common.GenerationConfig, "from_pretrained") as mock_fp,
+        ):
+            with self.assertRaises(PermissionError):
+                hf_common.get_generation_config("dummy-model", trust_remote_code=True)
+            mock_fp.assert_not_called()
+
+
 if __name__ == "__main__":
     unittest.main()

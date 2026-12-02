@@ -9,7 +9,7 @@ import threading
 import time
 import unittest
 from pathlib import Path
-from types import ModuleType
+from types import ModuleType, SimpleNamespace
 from unittest.mock import patch
 
 from sglang.srt.utils import hf_transformers_patches
@@ -89,6 +89,66 @@ else:
         assert loaded.VALUE == "ok"
 """
 
+_FORK_TEST_CODE = """
+import importlib.util
+import os
+import sys
+import threading
+import time
+
+patches_path, cache_dir = sys.argv[1:3]
+os.environ["HF_MODULES_CACHE"] = cache_dir
+
+spec = importlib.util.spec_from_file_location("_hf_patches_fork_test", patches_path)
+mod = importlib.util.module_from_spec(spec)
+sys.modules["_hf_patches_fork_test"] = mod
+spec.loader.exec_module(mod)
+
+# Case 1: fork inside the lock-holding thread; child must block until parent releases.
+r_fd, w_fd = os.pipe()
+with mod.hf_dynamic_module_lock(True):
+    pid = os.fork()
+    if pid == 0:
+        os.close(r_fd)
+        with mod.hf_dynamic_module_lock(True):
+            os.write(w_fd, f"{time.monotonic():.6f}\\n".encode())
+        os.close(w_fd)
+        os._exit(0)
+    os.close(w_fd)
+    time.sleep(0.15)
+    parent_released = time.monotonic()
+
+_, status = os.waitpid(pid, 0)
+assert os.WIFEXITED(status) and os.WEXITSTATUS(status) == 0, f"child status={status}"
+child_acquired = float(os.read(r_fd, 64).decode().strip())
+os.close(r_fd)
+assert child_acquired >= parent_released - 0.01, (
+    f"child acquired lock before parent released: {child_acquired} < {parent_released}"
+)
+
+# Case 2: fork while another thread holds the lock; child must not inherit locked RLock.
+holder_entered = threading.Event()
+release_holder = threading.Event()
+
+def holder():
+    with mod.hf_dynamic_module_lock(True):
+        holder_entered.set()
+        release_holder.wait(timeout=5.0)
+
+t = threading.Thread(target=holder)
+t.start()
+assert holder_entered.wait(timeout=5.0)
+pid2 = os.fork()
+if pid2 == 0:
+    with mod.hf_dynamic_module_lock(True):
+        pass
+    os._exit(0)
+release_holder.set()
+t.join(timeout=5.0)
+_, status2 = os.waitpid(pid2, 0)
+assert os.WIFEXITED(status2) and os.WEXITSTATUS(status2) == 0, f"child2 status={status2}"
+"""
+
 
 def _run_concurrent_workers(
     cache_dir: Path, tmpdir: Path, *, use_lock: bool, num_workers: int = 8
@@ -153,8 +213,6 @@ class TestHFDynamicModuleLock(unittest.TestCase):
                 [],
                 f"Expected all workers to pass under hf_dynamic_module_lock, got: {failures}",
             )
-            lock_files = list(tmpdir.glob("sglang-hf-dynmod-*.lock"))
-            self.assertEqual(len(lock_files), 1)
 
     def test_reentrant_and_multithreaded_locking_in_same_process(self):
         with tempfile.TemporaryDirectory() as raw_root:
@@ -162,9 +220,16 @@ class TestHFDynamicModuleLock(unittest.TestCase):
             tmpdir = root / "tmp"
             tmpdir.mkdir()
             cache_dir = root / "hf_modules"
-            with patch.dict(
-                os.environ,
-                {"TMPDIR": str(tmpdir), "HF_MODULES_CACHE": str(cache_dir)},
+            with (
+                patch.dict(
+                    os.environ,
+                    {"HF_MODULES_CACHE": str(cache_dir)},
+                ),
+                patch.object(
+                    hf_transformers_patches,
+                    "_resolve_hf_lock_dir",
+                    return_value=str(tmpdir),
+                ),
             ):
                 with hf_dynamic_module_lock(True):
                     with hf_dynamic_module_lock(True):
@@ -198,23 +263,91 @@ class TestHFDynamicModuleLock(unittest.TestCase):
                 self.assertEqual(max_active, 1)
                 self.assertEqual(len(list(tmpdir.glob("sglang-hf-dynmod-*.lock"))), 1)
 
-    def test_trust_remote_code_false_is_noop(self):
+    def test_symlink_aliases_and_tmpdir_changes_share_same_lock_path(self):
         with tempfile.TemporaryDirectory() as raw_root:
             root = Path(raw_root)
-            tmpdir = root / "tmp"
-            tmpdir.mkdir()
-            with patch.dict(
-                os.environ,
-                {"TMPDIR": str(tmpdir), "HF_MODULES_CACHE": str(root / "modules")},
-            ):
-                with hf_dynamic_module_lock(False):
-                    pass
-                self.assertEqual(list(tmpdir.glob("sglang-hf-dynmod-*.lock")), [])
+            real_cache = root / "real_cache"
+            real_cache.mkdir()
+            alias_cache = root / "alias_cache"
+            alias_cache.symlink_to(real_cache)
+            tmpdir_a = root / "tmp_a"
+            tmpdir_b = root / "tmp_b"
+            tmpdir_a.mkdir()
+            tmpdir_b.mkdir()
 
-    def test_patch_dynamic_module_loading_wraps_and_updates_prebound_refs(self):
+            opened_paths = []
+            real_open = os.open
+
+            def capture_open(path, flags, mode=0o777):
+                opened_paths.append(path)
+                return real_open(root / f"sink-{len(opened_paths)}.lock", flags, mode)
+
+            fake_fcntl = SimpleNamespace(
+                LOCK_EX=1, LOCK_UN=2, flock=lambda fd, op: None
+            )
+            with (
+                patch.object(hf_transformers_patches.os, "open", capture_open),
+                patch.object(hf_transformers_patches, "_fcntl", fake_fcntl),
+            ):
+                with patch.dict(
+                    os.environ,
+                    {"HF_MODULES_CACHE": str(real_cache), "TMPDIR": str(tmpdir_a)},
+                ):
+                    with hf_dynamic_module_lock(True):
+                        pass
+
+                with patch.dict(
+                    os.environ,
+                    {"HF_MODULES_CACHE": str(alias_cache), "TMPDIR": str(tmpdir_b)},
+                ):
+                    with hf_dynamic_module_lock(True):
+                        pass
+
+            self.assertEqual(len(opened_paths), 2)
+            self.assertEqual(opened_paths[0], opened_paths[1])
+
+            # Once transformers.utils.hub is imported, its bound HF_MODULES_CACHE wins.
+            fake_hub = ModuleType("transformers.utils.hub")
+            fake_hub.HF_MODULES_CACHE = str(real_cache)
+            with (
+                patch.dict(sys.modules, {"transformers.utils.hub": fake_hub}),
+                patch.dict(os.environ, {"HF_MODULES_CACHE": str(root / "other")}),
+            ):
+                self.assertEqual(
+                    hf_transformers_patches._resolve_hf_modules_cache_dir(),
+                    os.path.realpath(str(real_cache)),
+                )
+
+    @unittest.skipUnless(hasattr(os, "fork"), "requires os.fork")
+    def test_fork_while_holding_lock_preserves_parent_lock_and_blocks_child(self):
+        with tempfile.TemporaryDirectory() as raw_root:
+            cache_dir = Path(raw_root) / "fork_modules"
+            proc = subprocess.run(
+                [sys.executable, "-c", _FORK_TEST_CODE, _PATCHES_PATH, str(cache_dir)],
+                capture_output=True,
+                text=True,
+                timeout=15,
+            )
+            self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+
+    def test_trust_remote_code_false_is_noop(self):
+        with patch.object(
+            hf_transformers_patches.os,
+            "open",
+            side_effect=AssertionError("os.open called"),
+        ):
+            with hf_dynamic_module_lock(False):
+                pass
+
+    def test_patch_dynamic_module_loading_skips_lazy_getattr_and_is_retryable(self):
+        class _LazyModule(ModuleType):
+            def __getattr__(self, name):
+                raise ModuleNotFoundError("No module named 'torchvision'")
+
         fake_transformers = ModuleType("transformers")
         fake_dmu = ModuleType("transformers.dynamic_module_utils")
         fake_auto = ModuleType("transformers.models.auto.tokenization_auto")
+        fake_lazy = _LazyModule("transformers.models.auto.image_processing_auto")
 
         def orig_get_class(class_ref, pretrained_model_name_or_path, **kwargs):
             return (
@@ -232,6 +365,7 @@ class TestHFDynamicModuleLock(unittest.TestCase):
                 "transformers": fake_transformers,
                 "transformers.dynamic_module_utils": fake_dmu,
                 "transformers.models.auto.tokenization_auto": fake_auto,
+                "transformers.models.auto.image_processing_auto": fake_lazy,
             },
         ):
             hf_transformers_patches._patch_dynamic_module_loading()
@@ -247,6 +381,40 @@ class TestHFDynamicModuleLock(unittest.TestCase):
                 patched("pkg.Cls", "/tmp/model", revision="main"),
                 ("pkg.Cls", "/tmp/model", '{"revision": "main"}'),
             )
+
+        # Failed apply_all_hf_patches() must not set _applied=True.
+        orig_applied = hf_transformers_patches._applied
+        try:
+            hf_transformers_patches._applied = False
+            with (
+                patch.object(hf_transformers_patches, "_mute_diffusers_torchao_probe"),
+                patch.object(
+                    hf_transformers_patches, "_patch_rope_parameters_validation"
+                ),
+                patch.object(hf_transformers_patches, "_patch_layer_types_validation"),
+                patch.object(hf_transformers_patches, "_patch_removed_symbols"),
+                patch.object(hf_transformers_patches, "_patch_image_processor_kwargs"),
+                patch.object(
+                    hf_transformers_patches, "_patch_image_process_cuda_tensor"
+                ),
+                patch.object(
+                    hf_transformers_patches, "_ensure_is_torch_fx_available_compat"
+                ),
+                patch.object(
+                    hf_transformers_patches,
+                    "_patch_dynamic_module_loading",
+                    side_effect=[RuntimeError("boom"), None],
+                ) as mock_patch,
+                patch.object(hf_transformers_patches, "patch_is_base_mistral_in_ci"),
+            ):
+                with self.assertRaises(RuntimeError):
+                    hf_transformers_patches.apply_all_hf_patches()
+                self.assertFalse(hf_transformers_patches._applied)
+                hf_transformers_patches.apply_all_hf_patches()
+                self.assertTrue(hf_transformers_patches._applied)
+                self.assertEqual(mock_patch.call_count, 2)
+        finally:
+            hf_transformers_patches._applied = orig_applied
 
 
 if __name__ == "__main__":
