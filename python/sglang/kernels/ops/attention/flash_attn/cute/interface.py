@@ -14,6 +14,7 @@ from quack.compile_utils import make_fake_tensor as fake_tensor
 from sglang.kernels.jit.cute_aot_cache import get_jit_cache
 from sglang.kernels.jit.utils import is_arch_support_pdl
 from sglang.kernels.ops.attention.flash_attn.cute.batch_invariance import (
+    batch_invariant_split_kv_size,
     is_batch_invariant,
 )
 from sglang.kernels.ops.attention.flash_attn.cute.testing import is_fake_mode
@@ -371,6 +372,62 @@ def _resolve_causal_local_window(
 
 def _group_tile_bias(qhead_per_kvhead_packgqa=1):
     return 128
+
+
+# Bound on the FP32 split partials of one batch-invariant split-KV launch; longer
+# query batches run in row slices.
+_BATCH_INVARIANT_PARTIAL_BYTES = 1 << 30
+# Every batch-invariant split-KV call merges with one combine kernel compiled for
+# this many splits, so a row merges the same way whatever its call's split count.
+_BATCH_INVARIANT_MAX_SPLITS = 256
+
+
+def _batch_invariant_num_splits(seqlen_k_bound: int) -> int:
+    split_size = batch_invariant_split_kv_size()
+    num_splits = max(1, (seqlen_k_bound + split_size - 1) // split_size)
+    if num_splits > _BATCH_INVARIANT_MAX_SPLITS:
+        raise ValueError(
+            f"Batch-invariant split-KV covers at most {_BATCH_INVARIANT_MAX_SPLITS} "
+            f"splits of {split_size} keys, got a {seqlen_k_bound}-key context."
+        )
+    return num_splits
+
+
+def _flash_attn_fwd_row_slices(
+    rows: int,
+    *,
+    q: torch.Tensor,
+    cu_seqlens_q: torch.Tensor,
+    seqused_k: torch.Tensor,
+    max_seqlen_q: Optional[int],
+    out: torch.Tensor,
+    lse: Optional[torch.Tensor],
+    **kwargs,
+) -> Tuple[torch.Tensor, Optional[torch.Tensor]]:
+    """Run a varlen batch-invariant forward over row slices of q. Under causal
+    masking each request keeps its bottom-right alignment: its rows past the slice
+    are dropped from both its query and its key count. Rows are bitwise the same as
+    in one launch."""
+    total_q = q.shape[0]
+    q_ends = cu_seqlens_q[1:]
+    for start in range(0, total_q, rows):
+        end = min(start + rows, total_q)
+        if kwargs["causal"]:
+            seqused_k_slice = (seqused_k - (q_ends - q_ends.clamp(max=end))).clamp(min=0)
+        else:
+            seqused_k_slice = seqused_k
+        _, lse_slice = _flash_attn_fwd(
+            q[start:end],
+            cu_seqlens_q=cu_seqlens_q.clamp(start, end) - start,
+            seqused_k=seqused_k_slice,
+            max_seqlen_q=end - start if max_seqlen_q is None else min(max_seqlen_q, end - start),
+            out=out[start:end],
+            return_lse=lse is not None,
+            **kwargs,
+        )
+        if lse is not None:
+            lse[:, start:end].copy_(lse_slice)
+    return out, lse
 
 
 def _flash_attn_fwd(
@@ -796,6 +853,67 @@ def _flash_attn_fwd(
         causal, window_size_left, window_size_right, mask_mod
     )
 
+    # Batch-invariant split-KV: splits of a fixed key count from key 0, so a row's
+    # splits do not depend on the batch or on its query tile. Local attention keeps
+    # one split.
+    batch_invariant_split_kv = (
+        num_splits < 1
+        and is_batch_invariant()
+        and batch_invariant_split_kv_size() > 0
+        and arch // 10 in [9, 10, 11]
+        and arch_forward_host is None
+        and not local
+        and q is not None
+        and qv is None
+        and head_dim == head_dim_v
+        and not (arch // 10 in [10, 11] and head_dim == 256)
+        and not (is_fp8 or fp8_kv_dequant or qk_blockscaled or v_blockscaled)
+        and score_mod is None
+        and mask_mod is None
+        and block_sparse_tensors is None
+        and gather_kv_indices is None
+        and rel_bias is None
+        and aux_tensors is None
+    )
+    if (
+        batch_invariant_split_kv
+        and page_table is not None
+        and cu_seqlens_q is not None
+        and seqused_q is None
+        and seqused_k is not None
+    ):
+        bi_rows = _BATCH_INVARIANT_PARTIAL_BYTES // (
+            _batch_invariant_num_splits(page_table.shape[1] * page_size)
+            * num_head
+            * head_dim_v
+            * 4
+        )
+        if total_q > bi_rows:
+            return _flash_attn_fwd_row_slices(
+                max(bi_rows, 1),
+                q=q,
+                cu_seqlens_q=cu_seqlens_q,
+                seqused_k=seqused_k,
+                max_seqlen_q=max_seqlen_q,
+                out=out,
+                lse=lse,
+                k=k,
+                max_seqlen_k=max_seqlen_k,
+                v=v,
+                page_table=page_table,
+                softmax_scale=softmax_scale,
+                causal=causal,
+                softcap=softcap,
+                learnable_sink=learnable_sink,
+                tile_mn=tile_mn,
+                mma_pv_is_rs=mma_pv_is_rs,
+                intra_wg_overlap=intra_wg_overlap,
+                num_threads=num_threads,
+                num_splits=num_splits,
+                pack_gqa=pack_gqa,
+                _arch=_arch,
+            )
+
     requested_use_clc_scheduler = utils._get_use_clc_scheduler_default()
     requested_disable_2cta = utils._get_disable_2cta_default(is_fwd=True)
 
@@ -954,6 +1072,14 @@ def _flash_attn_fwd(
             generic_heuristic=num_splits_heuristic,
         )
         num_splits = arch_forward_plan.num_splits
+    elif batch_invariant_split_kv and batch_invariant_split_kv_size() % tile_n == 0:
+        num_splits = _batch_invariant_num_splits(
+            page_table.shape[1] * page_size if page_table is not None else max_seqlen_k
+        )
+    elif num_splits < 1 and is_batch_invariant():
+        # The heuristic sizes splits from the whole batch. Tiles that do not divide
+        # the split size (SM90 head_dim 96 non-causal, 192, 256) keep one split.
+        num_splits = 1
     elif num_splits < 1:
         split_selector = num_splits_heuristic
         if arch // 10 == 9 and max_seqlen_q == 1:
@@ -983,6 +1109,21 @@ def _flash_attn_fwd(
     if qv is not None:
         # The qv kernel has no split-KV variant.
         num_splits = 1
+    split_kv_n_blocks = 0
+    if batch_invariant_split_kv and num_splits > 1:
+        split_kv_n_blocks = batch_invariant_split_kv_size() // tile_n
+    # The varlen scheduler runs only the splits that hold a row's keys and never
+    # writes the rest, so their LSE must read as empty.
+    # The varlen scheduler lets a CTA walk several splits, about 2 CTAs per SM. On
+    # SM100 only single-stage-Q tiles (decode) walk, see FlashAttentionForwardSm100;
+    # SM90 writes split O from registers, so any tile can.
+    split_kv_target_ctas = (
+        2 * num_SMs
+        if split_kv_n_blocks
+        and (cu_seqlens_q is not None or seqused_q is not None)
+        and (arch // 10 == 9 or q_stage == 1)
+        else 0
+    )
 
     # SM90 and forward-host kernels write FP32 only as split partials;
     # a single split's partial is the output itself.
@@ -1008,8 +1149,11 @@ def _flash_attn_fwd(
             dtype=torch.float32,
             device=device,
         )
-        lse_partial = torch.empty(
-            num_splits, *lse_shape, dtype=torch.float32, device=device
+        lse_partial = (torch.full if split_kv_n_blocks else torch.empty)(
+            (num_splits, *lse_shape),
+            *((float("-inf"),) if split_kv_n_blocks else ()),
+            dtype=torch.float32,
+            device=device,
         )
 
     use_2cta_instrs = (
@@ -1445,6 +1589,8 @@ def _flash_attn_fwd(
         sfk.ndim if sfk is not None else None,
         sfv.ndim if sfv is not None else None,
         batch_invariant,
+        split_kv_n_blocks,
+        split_kv_target_ctas,
         fa_logging.get_fa_log_level(),
         # dtype is the MMA dtype; FP8-KV also varies the Q/O and K/V tensor dtypes.
         q_dtype,
@@ -1578,6 +1724,8 @@ def _flash_attn_fwd(
                 bias_block_size=tile_bias,
                 rel_extent_padded=rel_extent_padded,
                 fp8_kv_dequant=fp8_kv_dequant,
+                split_kv_n_blocks=split_kv_n_blocks,
+                split_kv_target_ctas=split_kv_target_ctas,
             )
         elif arch // 10 in [10, 11]:
             if qv is not None:
@@ -1673,6 +1821,8 @@ def _flash_attn_fwd(
                             q_sf_interleaved=q_sf_interleaved,
                             kv_sf_interleaved=kv_sf_interleaved,
                             batch_invariant=batch_invariant,
+                            split_kv_n_blocks=split_kv_n_blocks,
+                            split_kv_target_ctas=split_kv_target_ctas,
                         )
                     ),
                 )
@@ -1935,6 +2085,9 @@ def _flash_attn_fwd(
             lse.transpose(-1, -2) if lse is not None else None,
             cu_seqlens_q,
             seqused_q,
+            # One combine kernel for every split count, so a row merges its splits
+            # the same way whatever the batch's longest context.
+            max_splits=_BATCH_INVARIANT_MAX_SPLITS if split_kv_n_blocks else None,
         )
     if (
         not fake_mode
@@ -2585,9 +2738,10 @@ def _fwd_combine_compile_key(
     cu_seqlens: Optional[torch.Tensor],
     seqused: Optional[torch.Tensor],
     varlen_batch_idx: Optional[torch.Tensor],
+    max_splits: Optional[int] = None,
 ) -> tuple:
     head_dim = out_partial.shape[-1]
-    num_splits = out_partial.shape[0]
+    num_splits = out_partial.shape[0] if max_splits is None else max_splits
     k_block_size = 64 if head_dim <= 64 else 128
     tile_m = 8 if k_block_size % 128 == 0 else (16 if k_block_size % 64 == 0 else 32)
     log_max_splits = max(math.ceil(math.log2(num_splits)), 4)
@@ -2617,6 +2771,7 @@ def _flash_attn_fwd_combine(
     num_splits_dynamic_ptr: Optional[torch.Tensor] = None,
     varlen_batch_idx: Optional[torch.Tensor] = None,
     semaphore_to_reset: Optional[torch.Tensor] = None,
+    max_splits: Optional[int] = None,
 ) -> None:
     """Forward combine kernel for split attention computation.
 
@@ -2635,6 +2790,7 @@ def _flash_attn_fwd_combine(
         num_splits_dynamic_ptr: Dynamic number of splits per batch
         semaphore_to_reset: Semaphore for synchronization
         k_block_size: Block size for head dimension
+        max_splits: Split count the kernel is compiled for (default: num_splits)
 
     Returns:
         None
@@ -2672,6 +2828,7 @@ def _flash_attn_fwd_combine(
         cu_seqlens,
         seqused,
         varlen_batch_idx,
+        max_splits=max_splits,
     )
     if compile_key not in _flash_attn_fwd_combine.compile_cache:
         _flash_attn_fwd_combine.compile_cache[compile_key] = _compile_fwd_combine(

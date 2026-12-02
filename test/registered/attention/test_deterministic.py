@@ -24,7 +24,7 @@ from sglang.test.test_utils import (
     is_in_amd_ci,
 )
 
-register_cuda_ci(est_time=285, stage="extra-a", runner_config="1-gpu-large")
+register_cuda_ci(est_time=380, stage="extra-a", runner_config="1-gpu-large")
 register_amd_ci(est_time=278, suite="extra-a-test-1-gpu-large-amd")
 register_amd_ci(est_time=278, suite="nightly-test-1-gpu-amd-mi35x", nightly=True)
 register_xpu_ci(est_time=207, suite="extra-test-1-gpu-xpu")
@@ -59,6 +59,22 @@ class TestFa3Deterministic(TestDeterministicBase):
             [
                 "--attention-backend",
                 "fa3",
+            ]
+        )
+        return args
+
+
+@unittest.skipIf(_is_xpu, "CUDA runner only")
+@unittest.skipIf(is_in_amd_ci(), "Skip for AMD CI.")
+class TestFa4Deterministic(TestDeterministicBase):
+    # Test with fa4 attention backend
+    @classmethod
+    def get_server_args(cls):
+        args = COMMON_SERVER_ARGS
+        args.extend(
+            [
+                "--attention-backend",
+                "fa4",
             ]
         )
         return args

@@ -243,6 +243,8 @@ class FlashAttentionForwardSm100:
         q_sf_interleaved: bool = False,
         kv_sf_interleaved: bool = False,
         batch_invariant: bool = False,
+        split_kv_n_blocks: int = 0,
+        split_kv_target_ctas: int = 0,
         tmem_load_red_max: bool = True,
     ):
         # MXFP8 block-scaled attention (see interface._flash_attn_fwd):
@@ -334,6 +336,8 @@ class FlashAttentionForwardSm100:
         # relative (sheared) bias
         self.has_bias = has_bias
         self.batch_invariant = batch_invariant
+        self.split_kv_n_blocks = split_kv_n_blocks
+        self.split_kv_target_ctas = split_kv_target_ctas
         self.rel_extent_padded = rel_extent_padded
         assert rel_extent_padded % n_block_size == 0
         self.bias_n_max = rel_extent_padded // n_block_size if has_bias else 0
@@ -394,6 +398,11 @@ class FlashAttentionForwardSm100:
         )
         if self.q_stage == 2 and self.v_dequant:
             self.overlap_sO_sQ = True
+        if self.split_kv_target_ctas > 0:
+            # A CTA that walks several splits loads the next Q while the last O is
+            # stored, so sO cannot alias sQ. At q_stage 1 that costs one KV stage.
+            assert self.q_stage == 1
+            self.overlap_sO_sQ = False
         if self.overlap_sO_sQ:
             self.is_persistent = False
 
@@ -403,7 +412,10 @@ class FlashAttentionForwardSm100:
 
         # ClC does not compose with these other features, so disable even if requested
         self.use_clc_scheduler = (
-            use_clc_scheduler and self.use_tma_KV and not self.overlap_sO_sQ
+            use_clc_scheduler
+            and self.use_tma_KV
+            and not self.overlap_sO_sQ
+            and self.split_kv_n_blocks == 0
         )
         self.sched_stages = 1
         if self.use_clc_scheduler:
@@ -1399,6 +1411,9 @@ class FlashAttentionForwardSm100:
             is_split_kv=self.is_split_kv,
             cluster_shape_mn=self.cluster_shape_mn,
             use_cluster_idx=not self.is_persistent and self.cta_group_size > 1,
+            mSeqUsedK=mSeqUsedK if const_expr(self.split_kv_n_blocks > 0) else None,
+            split_kv_size=self.split_kv_n_blocks * self.cta_tiler[1],
+            split_kv_target_ctas=self.split_kv_target_ctas,
         )
         tile_sched_params = TileScheduler.to_underlying_arguments(
             tile_sched_args, scheduling_mode=self.scheduling_mode
@@ -2092,6 +2107,7 @@ class FlashAttentionForwardSm100:
                 self.qhead_per_kvhead if const_expr(self.pack_gqa) else 1
             ),
             batch_invariant=self.batch_invariant,
+            split_kv_n_blocks=self.split_kv_n_blocks,
         )
         SeqlenInfoCls = partial(
             SeqlenInfoQK.create,

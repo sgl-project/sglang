@@ -77,8 +77,12 @@ if TYPE_CHECKING:
 
 from sgl_kernel import merge_state_v2
 
+# Deterministic FA4 splits the KV cache into chunks of this many keys from key 0,
+# the same for decode and prefill rows, and merges them in order.
+_DETERMINISTIC_SPLIT_KV_SIZE = 4096
 
-def _load_fa4_kernels(device_capability):
+
+def _load_fa4_kernels(device_capability, max_kv_len):
     """FA4 (varlen, kvcache, runtime policy) for this device."""
     if device_capability[0] == 12:
         from sglang.kernels.ops.attention.flash_attention_v4_sm120 import (
@@ -102,7 +106,13 @@ def _load_fa4_kernels(device_capability):
             set_batch_invariant,
         )
 
-        set_batch_invariant(True)
+        # FA4 merges at most 256 splits; longer contexts keep one split. One split
+        # of headroom covers target-verify page tables, wider by the draft tokens.
+        num_splits = -(-max_kv_len // _DETERMINISTIC_SPLIT_KV_SIZE)
+        set_batch_invariant(
+            True,
+            split_kv_size=_DETERMINISTIC_SPLIT_KV_SIZE if num_splits < 256 else 0,
+        )
     return flash_attn_varlen_func, flash_attn_with_kvcache, policy
 
 
@@ -382,7 +392,8 @@ class FlashAttentionBackend(AttentionBackend):
         # num_splits == 0 delegates SplitKV sizing to the selected FA runtime.
         deterministic = get_exec().deterministic.enable_deterministic_inference
         if self._get_fa_runtime_policy is None:
-            self.num_splits = 1 if deterministic else 0
+            # FA4 sizes deterministic splits per key position, not per batch.
+            self.num_splits = 1 if deterministic and self.fa_impl_ver == 3 else 0
             self.decode_num_splits = self.num_splits
             self._decode_uses_static_max_seqlen_k = False
         else:
@@ -445,10 +456,12 @@ class FlashAttentionBackend(AttentionBackend):
             self._get_fa_runtime_policy = None
             self._fa_kernels = {3: (flash_attn_varlen_func, flash_attn_with_kvcache)}
             if self.fa3_upgrades_to_fa4:
-                self._fa_kernels[4] = _load_fa4_kernels(device_capability)[:2]
+                self._fa_kernels[4] = _load_fa4_kernels(
+                    device_capability, self.max_kv_len
+                )[:2]
         elif self.fa_impl_ver == 4:
             flash_attn_varlen_func, flash_attn_with_kvcache, policy = _load_fa4_kernels(
-                device_capability
+                device_capability, self.max_kv_len
             )
             self._get_fa_runtime_policy = policy
             self._get_scheduler_metadata = None

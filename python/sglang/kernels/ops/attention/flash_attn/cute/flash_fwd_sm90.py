@@ -583,6 +583,9 @@ class FlashAttentionForwardSm90(FlashAttentionForwardBase):
             is_persistent=False,
             lpt=self.is_causal or self.is_local,
             is_split_kv=self.is_split_kv,
+            mSeqUsedK=mSeqUsedK if const_expr(self.split_kv_n_blocks > 0) else None,
+            split_kv_size=self.split_kv_n_blocks * self.tile_n,
+            split_kv_target_ctas=self.split_kv_target_ctas,
         )
         tile_sched_params = TileScheduler.to_underlying_arguments(tile_sched_args)
         grid_dim = TileScheduler.get_grid_shape(tile_sched_params)
@@ -856,6 +859,7 @@ class FlashAttentionForwardSm90(FlashAttentionForwardBase):
             qhead_per_kvhead_packgqa=(
                 self.qhead_per_kvhead if const_expr(self.pack_gqa) else 1
             ),
+            split_kv_n_blocks=self.split_kv_n_blocks,
         )
         SeqlenInfoCls = partial(
             SeqlenInfoQK.create,

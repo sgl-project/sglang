@@ -112,7 +112,7 @@ def _load_fa4_kernels(*, deterministic):
         patch.dict(sys.modules, modules),
         patch.object(flashattention_backend, "get_exec", return_value=exec_config),
     ):
-        flashattention_backend._load_fa4_kernels((9, 0))
+        flashattention_backend._load_fa4_kernels((9, 0), max_kv_len=4096)
     return batch_invariance.set_batch_invariant
 
 
