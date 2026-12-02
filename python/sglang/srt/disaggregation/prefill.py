@@ -1767,26 +1767,22 @@ class SchedulerDisaggregationPrefillMixin:
             )
 
     def _can_hold_parked_kv_send(self: Scheduler) -> bool:
-        """Whether a parked request's last send can wait in the KV manager for
-        decode's transfer info. PP resolves parked requests on a cross-stage
-        poll, and unified memory may move the rows a held send pins until
-        decode admits the request."""
+        """PP resolves parked requests on a cross-stage poll, and unified memory
+        may move the rows a held send pins."""
         return get_parallel().pp_size == 1 and not get_memory().enable_unified_memory
 
     def issue_last_kv_send(self: Scheduler, req: Req) -> None:
-        """Issue a parked request's last send before decode's transfer info
-        arrives; the KV manager holds it and queues it on that event. Decode
-        keeps no radix cache under prefill_complete, so it holds no prefix.
-        Finalize's second checkpoint is not needed: no prefill cache here is
-        write-through, so the result's checkpoint already published this KV."""
+        """Send a parked request's KV at its prefill result; the KV manager holds
+        it until decode's transfer info arrives. Under prefill_complete decode
+        holds no prefix, and no prefill cache is write-through, so finalize's
+        second checkpoint is not needed."""
         self.disagg_prefill_bootstrap_queue.init_sender(req, decode_prefix_len=0)
         self.send_kv(req)
         req.last_kv_send_issued = True
 
     def finish_issued_bootstrap(self: Scheduler, req: Req) -> None:
-        """Decode's transfer info arrived for a request whose last send was
-        issued, and queued that send: finish the bootstrap with no tree
-        operation, since the result's checkpoint already published this KV."""
+        """The transfer info arrived and queued the issued send; only the
+        bookkeeping is left."""
         req.time_stats.set_bootstrap_done_time()
         req.pending_bootstrap = False
 

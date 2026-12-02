@@ -414,9 +414,6 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
         self.enable_trace = get_observability().enable_trace
         # Set by teardown() to make worker threads exit (P<->D role switch).
         self._stopped = False
-        # Sends that arrived while their room was Bootstrapping, held until
-        # decode's transfer info is complete.
-        self._held_sends: Dict[int, List[TransferKVChunk]] = {}
         self._worker_threads: List[threading.Thread] = []
         # Checked in every role, so a bad value fails startup rather than a
         # later decode -> prefill role switch.
@@ -4029,10 +4026,7 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
             wait_event=wait_event,
             indices_event=indices_event,
         )
-        if (
-            self.check_status(bootstrap_room) == KVPoll.Bootstrapping
-            or bootstrap_room in self._held_sends
-        ) and self._hold_send(kv_chunk):
+        if self._hold_send(kv_chunk):
             return
 
         if bootstrap_room not in self.transfer_infos:
@@ -4055,21 +4049,23 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
         self.transfer_queues[shard_idx].put(kv_chunk)
 
     def _hold_send(self, kv_chunk: TransferKVChunk) -> bool:
-        """Hold a send that arrives before decode's transfer info is complete.
-        Only a parked request's last send does: every other send waits for the
-        bootstrap to finish."""
+        """Hold a send that arrives while its room is Bootstrapping, or while
+        the room still holds earlier ones: only a parked request's last send
+        does."""
         room = kv_chunk.room
+        record = (self._send_records or {}).get(room)
+        holding = record is not None and record.held is not None
+        if not holding and self.request_status.get(room) != KVPoll.Bootstrapping:
+            return False
         with self._status_lock:
-            held = self._held_sends.get(room)
-            if held is None:
-                if self.request_status.get(room) != KVPoll.Bootstrapping:
-                    return False
-                held = self._held_sends[room] = []
-            kv_chunk.send_record = self.send_record(room)
-            held.append(kv_chunk)
+            record = self.send_record(room)
+            if record.held is None:
+                record.held = []
+            kv_chunk.send_record = record
+            record.held.append(kv_chunk)
             # Counted before the bootstrap thread can queue it.
-            self.note_send_enqueued(room)
-        # Decode's transfer info may have arrived before this send.
+            record.queued += 1
+        # The room may have left Bootstrapping since the check above.
         self._release_held_sends(room)
         return True
 
@@ -4079,29 +4075,21 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
         return decode_prefix_len
 
     def _release_held_sends(self, room: int) -> None:
-        """Queue the room's held sends once decode's transfer info is complete.
-        The event and a send held after it both try, and the first one queues
-        them. A room that failed or was cleared drops them. Its transfer info
-        outlives this check: clear() pops the room's status under this lock
-        before its transfer info, and the worker pops that info only after the
-        room concluded."""
+        """Queue the room's held sends once it leaves Bootstrapping; a failed or
+        cleared room drops them."""
         with self._status_lock:
-            held = self._held_sends.get(room)
-            if not held:
+            record = (self._send_records or {}).get(room)
+            if record is None or not record.held:
                 return
             status = self.request_status.get(room, KVPoll.Failed)
             if status == KVPoll.Bootstrapping:
                 return
-            # abort() and clear() forget the room's sends without this lock.
-            self._held_sends.pop(room, None)
+            held, record.held = record.held, None
+            # clear() drops the status under this lock before the transfer info.
             if status == KVPoll.Failed or room not in self.transfer_infos:
                 return
             for kv_chunk in held:
                 self._queue_transfer_chunk(kv_chunk)
-
-    def _forget_sends(self, bootstrap_room: int) -> None:
-        super()._forget_sends(bootstrap_room)
-        self._held_sends.pop(bootstrap_room, None)
 
     def get_session_id(self):
         return self.transport.session_id

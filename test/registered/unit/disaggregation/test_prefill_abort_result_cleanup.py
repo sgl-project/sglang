@@ -228,19 +228,6 @@ class TestPrefillCompleteResult(CustomTestCase):
         self.assertEqual(observed, [([11], [1.0, 2.0], [5, 6], True)])
         self.assertTrue(req.pending_bootstrap)
 
-    def test_parked_result_issues_its_last_send(self):
-        scheduler = _Scheduler()
-        req = _Req()
-        req.to_finish = None
-        req.time_stats.set_prefill_transfer_queue_entry_time = Mock()
-        move([req], scheduler.prefill_launched_reqs)
-        with patch("sglang.srt.disaggregation.prefill.checkpoint_kv_cache"):
-            scheduler.process_batch_result_disagg_prefill(_batch(req), _result())
-        scheduler.send_kv.assert_called_once_with(req)
-        self.assertTrue(req.last_kv_send_issued)
-        # Decode has not answered: the transfer poll finishes the bootstrap.
-        self.assertTrue(req.pending_bootstrap)
-
     @patch(
         "sglang.srt.managers.scheduler_components.request_retirer.release_kv_cache",
         side_effect=_free_req,

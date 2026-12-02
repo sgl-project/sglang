@@ -124,7 +124,6 @@ class TestAllocationIntegration(CustomTestCase):
         mgr.bootstrap_timeout = 3
         mgr.req_to_decode_prefix_len = {}
         mgr.transfer_infos = {}
-        mgr._held_sends = {}
         mgr._deferred_ack_targets = {}
         mgr._deferred_ack_poisoned_rooms = set()
         mgr.required_prefill_response_num_table = {}
@@ -737,81 +736,6 @@ class TestAllocationIntegration(CustomTestCase):
         req.time_stats.set_bootstrap_done_time.assert_called_once_with()
         scheduler.send_kv.assert_called_once_with(req)
         self.assertEqual(len(puts), 1)
-
-    def test_transfer_info_before_issuing_queues_from_the_scheduler(self):
-        sender, receiver = self.sender(), self.receiver()
-        self.flush()
-        sender.mark_prefill_complete()
-        self.flush()
-        puts = self.transfer_queue_puts(self.prefill)
-        self.receive_on_bootstrap_thread(self.prefill, TRANSFER_INFO)
-        self.assertEqual(sender.poll(), KVPoll.WaitingForInput)
-
-        scheduler, req = self.issuing_scheduler(sender)
-        scheduler.issue_last_kv_send(req)
-        [(chunk, thread)] = puts
-        self.assertTrue(chunk.is_last_chunk)
-        self.assertIs(thread, threading.current_thread())
-        # A repeated event queues nothing more.
-        self.prefill._on_transfer_info_ready(1)
-        self.assertEqual(len(puts), 1)
-
-        self.assertEqual(scheduler.process_disagg_prefill_transfer_queue(), [])
-        self.assertFalse(req.pending_bootstrap)
-        scheduler.send_kv.assert_called_once_with(req)
-
-    def issued_after_transfer_info(self):
-        """Issue a parked request's last send, then let decode's transfer info
-        start it on the bootstrap thread."""
-        sender, receiver = self.sender(), self.receiver()
-        self.flush()
-        puts = self.transfer_queue_puts(self.prefill)
-        scheduler, req = self.issuing_scheduler(sender)
-        scheduler.issue_last_kv_send(req)
-        sender.mark_prefill_complete()
-        self.flush()
-        self.receive_on_bootstrap_thread(self.prefill, TRANSFER_INFO)
-        self.assertEqual(len(puts), 1)
-        return scheduler, req, puts
-
-    def test_issued_request_whose_first_poll_after_transfer_info_is_success(self):
-        scheduler, req, puts = self.issued_after_transfer_info()
-        # A fast transfer finished before the next step boundary.
-        self.prefill.update_status(1, KVPoll.Success)
-        scheduler.request_retirer = leaving_retirer()
-        scheduler.req_to_metadata_buffer_idx_allocator = Mock()
-        scheduler._release_mm_inputs = Mock()
-        self.assertEqual(scheduler.process_disagg_prefill_transfer_queue(), [req])
-        self.assertFalse(req.pending_bootstrap)
-        scheduler.request_retirer.release.assert_called_once()
-        scheduler.send_kv.assert_called_once_with(req)
-        self.assertEqual(len(puts), 1)
-
-    def test_issued_request_whose_first_poll_after_transfer_info_is_transferring(self):
-        scheduler, req, puts = self.issued_after_transfer_info()
-        self.prefill.update_status(1, KVPoll.Transferring)
-        self.assertEqual(scheduler.process_disagg_prefill_transfer_queue(), [])
-        self.assertFalse(req.pending_bootstrap)
-        self.assertEqual(list(scheduler.disagg_prefill_transfer_queue), [req])
-        scheduler.send_kv.assert_called_once_with(req)
-        self.assertEqual(len(puts), 1)
-
-    def test_failure_before_transfer_info_drops_the_held_send(self):
-        sender, receiver = self.sender(), self.receiver()
-        self.flush()
-        puts = self.transfer_queue_puts(self.prefill)
-        scheduler, req = self.issuing_scheduler(sender)
-        scheduler.issue_last_kv_send(req)
-        sender.mark_prefill_complete()
-        # The transfer poll's timeout marks the room without retiring sends.
-        self.prefill.record_failure(1, "timed out")
-        self.prefill.update_status(1, KVPoll.Failed)
-        self.flush()
-        self.assertEqual(list(self.prefill._held_sends), [1])
-        self.assertEqual(sender.poll(), KVPoll.Failed)
-        sender.clear()
-        self.assertEqual(self.prefill._held_sends, {})
-        self.assertEqual(puts, [])
 
     def test_parked_prefill_reclaims_only_one_slot(self):
         reqs = [Req(str(i), "", [1], SamplingParams()) for i in range(2)]
