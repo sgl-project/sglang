@@ -298,6 +298,10 @@ class SRTPlatform(DeviceMixin):
         """Whether this platform supports a draft backend for an algorithm."""
         return False
 
+    def request_window_nbytes(self, **kwargs) -> Optional[int]:
+        """Return exact request-window bytes, or None for default pool sizing."""
+        return None
+
     def support_mamba_cache_extra_buffer(self) -> bool:
         """Whether this out-of-tree platform supports Mamba cache snapshots."""
         return False
