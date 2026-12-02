@@ -30,11 +30,12 @@ from sglang.srt.mem_cache.allocator import (
 from sglang.srt.mem_cache.allocator.swa import SWATokenToKVPoolAllocator
 from sglang.srt.mem_cache.cache_init_params import CacheInitParams
 from sglang.srt.mem_cache.common import (
+    RetractionBackup,
     backup_kv_cache,
     release_kv_cache,
     restore_kv_cache,
 )
-from sglang.srt.mem_cache.hicache_storage import PoolName
+from sglang.srt.mem_cache.hicache_storage import PoolName, PoolTransfer
 from sglang.srt.mem_cache.kv_cache_builder import maybe_register_hicache_draft
 from sglang.srt.mem_cache.memory_pool import (
     MHATokenToKVPool,
@@ -42,6 +43,7 @@ from sglang.srt.mem_cache.memory_pool import (
     ReqToTokenPool,
 )
 from sglang.srt.mem_cache.memory_pool_host import LogicalHostPool
+from sglang.srt.mem_cache.pool_host import HostPoolGroup, PoolEntry
 from sglang.srt.mem_cache.static_kv_storage import StaticPoolShape, kv_storage_of
 from sglang.srt.mem_cache.swa_memory_pool import SWAKVPool
 from sglang.srt.mem_cache.unified_cache.components import ComponentType
@@ -72,6 +74,7 @@ class TestDecodeRetractionBackup(CustomTestCase):
         """A retried restore drain must not return completed slots or transfers twice."""
         slots = LogicalHostPool(size=2, page_size=1)
         cache = UnifiedRadixCache.__new__(UnifiedRadixCache)
+        cache._backup_release_progress = {}
         released_transfers = Mock()
         cache.host_pool_group = SimpleNamespace(
             free=slots.free, release_transfers=released_transfers
@@ -95,6 +98,104 @@ class TestDecodeRetractionBackup(CustomTestCase):
         first.synchronize.assert_called_once()
         self.assertEqual(second.synchronize.call_count, 2)
         self.assertEqual(cache._pending_restore_backups, [])
+
+    def _partially_released_backup(self):
+        pools = {
+            name: LogicalHostPool(size=2, page_size=1)
+            for name in (PoolName.KV, PoolName.SWA, PoolName.INDEXER)
+        }
+        cache = UnifiedRadixCache.__new__(UnifiedRadixCache)
+        cache.host_pool_group = HostPoolGroup(
+            [
+                PoolEntry(name, pool, None, lambda layer: layer)
+                for name, pool in pools.items()
+            ]
+        )
+        cache._backup_release_progress = {}
+        backup = RetractionBackup(
+            host_indices=pools[PoolName.KV].alloc(1),
+            pool_transfers=[
+                PoolTransfer(name=name, host_indices=pools[name].alloc(1))
+                for name in (PoolName.SWA, PoolName.INDEXER)
+            ],
+        )
+        event = Mock()
+        cache._pending_restore_backups = [(event, backup)]
+        return cache, pools, event
+
+    def test_reset_retry_preserves_partial_anchor_and_side_release(self):
+        """A later side-pool failure must not repeat successful anchor or side frees."""
+        cache, pools, event = self._partially_released_backup()
+        side = pools[PoolName.INDEXER]
+        free = side.free
+        attempts = 0
+
+        def fail_once(indices):
+            nonlocal attempts
+            attempts += 1
+            if attempts == 1:
+                raise RuntimeError("side release")
+            return free(indices)
+
+        with patch.object(side, "free", side_effect=fail_once):
+            with self.assertRaisesRegex(RuntimeError, "side release"):
+                cache._discard_restore_backups()
+            self.assertEqual(pools[PoolName.KV].available_size(), 2)
+            self.assertEqual(pools[PoolName.SWA].available_size(), 2)
+            self.assertEqual(side.available_size(), 1)
+            self.assertEqual(len(cache._pending_restore_backups), 1)
+            cache._discard_restore_backups()
+        self.assertEqual(cache._pending_restore_backups, [])
+        for pool in pools.values():
+            self.assertEqual(
+                pool.available_size(), pool.size, "backup release duplicated a free"
+            )
+            self.assertEqual(torch.unique(pool.alloc(pool.size)).numel(), pool.size)
+        self.assertEqual(cache._backup_release_progress, {})
+
+    def test_finish_restore_keeps_failed_discard_pending_for_retry(self):
+        """A failed discard must retain the request event and its remaining host slots."""
+        cache, pools, event = self._partially_released_backup()
+        kv = SimpleNamespace(restore_done_event=event)
+        side = pools[PoolName.INDEXER]
+        free = side.free
+        attempts = 0
+
+        def fail_once(indices):
+            nonlocal attempts
+            attempts += 1
+            if attempts == 1:
+                raise RuntimeError("side release")
+            return free(indices)
+
+        with patch.object(side, "free", side_effect=fail_once):
+            with self.assertRaisesRegex(RuntimeError, "side release"):
+                cache._finish_restore(kv)
+            self.assertIs(
+                kv.restore_done_event, event, "failed restore lost its completion event"
+            )
+            self.assertEqual(len(cache._pending_restore_backups), 1)
+            cache._finish_restore(kv)
+        self.assertIsNone(kv.restore_done_event)
+        self.assertEqual(cache._pending_restore_backups, [])
+        self.assertEqual(cache._backup_release_progress, {})
+        for pool in pools.values():
+            self.assertEqual(pool.available_size(), pool.size)
+            self.assertEqual(torch.unique(pool.alloc(pool.size)).numel(), pool.size)
+
+    def test_reset_reclaims_a_failed_direct_backup_discard(self):
+        """Reset must retry partial releases even when no restore event was queued."""
+        cache, pools, _ = self._partially_released_backup()
+        _, backup = cache._pending_restore_backups.pop()
+        side = pools[PoolName.INDEXER]
+        with patch.object(side, "free", side_effect=RuntimeError("side release")):
+            with self.assertRaisesRegex(RuntimeError, "side release"):
+                cache.discard_kv_cache_backup(backup)
+        cache._discard_restore_backups()
+        self.assertEqual(cache._backup_release_progress, {})
+        for pool in pools.values():
+            self.assertEqual(pool.available_size(), pool.size)
+            self.assertEqual(torch.unique(pool.alloc(pool.size)).numel(), pool.size)
 
     def test_host_receive_dense_subclass_checks_actual_buffer_geometry(self):
         class DensePool(MHATokenToKVPool):

@@ -9,7 +9,7 @@ import zlib
 from array import array
 from collections import deque
 from contextlib import ExitStack, nullcontext
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from http import HTTPStatus
 from queue import Queue
 from typing import (
@@ -222,6 +222,14 @@ class _OngoingPrefetch(NamedTuple):
     comp_xfers: dict[ComponentType, list[PoolTransfer]]
 
 
+@dataclass
+class _BackupReleaseProgress:
+    # Keep the backup alive while id(backup) identifies a partially freed entry.
+    backup: RetractionBackup
+    anchor_released: bool = False
+    next_transfer: int = 0
+
+
 class UnifiedRadixCache(BasePrefixCache):
     # Unlimited-OCR v2 split-document KV reuse; None for every other model.
     uocr_doc_reuse: Optional[DocReuse] = None
@@ -385,6 +393,7 @@ class UnifiedRadixCache(BasePrefixCache):
         # flight, each with its copy's finish event; their host slots are
         # returned once the copy has finished.
         self._pending_restore_backups: list[tuple[object, RetractionBackup]] = []
+        self._backup_release_progress: dict[int, _BackupReleaseProgress] = {}
         # Owns the storage backend lifecycle; built by init_hicache.
         self._storage_attachment: Optional[StorageAttachment] = None
         self.linker: Optional[UnifiedCacheLinkerWrapper] = None
@@ -2126,16 +2135,20 @@ class UnifiedRadixCache(BasePrefixCache):
 
     def _discard_restore_backups(self) -> None:
         """Wait for every pending restore copy and return its host slots."""
-        drained = 0
-        try:
-            for finish_event, backup in self._pending_restore_backups:
-                finish_event.synchronize()
-                self.discard_kv_cache_backup(backup)
-                drained += 1
-        finally:
-            # A later fence can fail after earlier host slots have been freed.
-            # A retried reset must resume at the first outstanding restore.
-            del self._pending_restore_backups[:drained]
+        while self._pending_restore_backups:
+            self._release_restore_backup(0)
+        # A failed direct discard (for example, backup construction rollback)
+        # may have no restore event, but reset must still reclaim its remainder.
+        for progress in list(self._backup_release_progress.values()):
+            self.discard_kv_cache_backup(progress.backup)
+
+    def _release_restore_backup(self, index: int) -> None:
+        finish_event, backup = self._pending_restore_backups[index]
+        finish_event.synchronize()
+        self.discard_kv_cache_backup(backup)
+        # Both the entry and its caller's event remain retryable until every
+        # anchor/side allocation has been reclaimed successfully.
+        del self._pending_restore_backups[index]
 
     def _finish_restore(self, kv: ReqKvInfo) -> None:
         """Wait for the copy restoring ``kv``'s row, if any, and return its host
@@ -2145,13 +2158,13 @@ class UnifiedRadixCache(BasePrefixCache):
         event = kv.restore_done_event
         if event is None:
             return
+        for i, (finish_event, _) in enumerate(self._pending_restore_backups):
+            if finish_event is event:
+                self._release_restore_backup(i)
+                kv.restore_done_event = None
+                return
         event.synchronize()
         kv.restore_done_event = None
-        for i, (finish_event, backup) in enumerate(self._pending_restore_backups):
-            if finish_event is event:
-                del self._pending_restore_backups[i]
-                self.discard_kv_cache_backup(backup)
-                return
 
     def backup_kv_cache(self, req: Req) -> Optional[RetractionBackup]:
         """Back up device KV to the host pool; None when it cannot fit after reclaim."""
@@ -2277,8 +2290,21 @@ class UnifiedRadixCache(BasePrefixCache):
         self._finish_restore(req.kv)
 
     def discard_kv_cache_backup(self, backup: RetractionBackup) -> None:
-        self.host_pool_group.free(backup.host_indices)
-        self.host_pool_group.release_transfers(backup.pool_transfers)
+        key = id(backup)
+        progress = self._backup_release_progress.get(key)
+        if progress is None:
+            progress = _BackupReleaseProgress(backup)
+            self._backup_release_progress[key] = progress
+        if not progress.anchor_released:
+            if backup.host_indices is not None:
+                self.host_pool_group.free(backup.host_indices)
+            progress.anchor_released = True
+        transfers = backup.pool_transfers or ()
+        while progress.next_transfer < len(transfers):
+            transfer = transfers[progress.next_transfer]
+            self.host_pool_group.release_transfers([transfer])
+            progress.next_transfer += 1
+        del self._backup_release_progress[key]
 
     # ---- HiCache: Backup / LoadBack ----
 
