@@ -145,9 +145,25 @@ class SchedulerWeightUpdaterManager:
     _plugin_state: Dict[str, Any] = field(default_factory=dict)
     tp_cpu_group: Any = field(init=False)
     _startup_rejections: Dict[str, str] = field(default_factory=dict)
+    _use_rejection_store: bool = False
 
     def __post_init__(self) -> None:
         self.tp_cpu_group = get_parallel().tp_group.cpu_group
+
+    def _sync_startup_rejections_from_store(
+        self, roles: Set[str]
+    ) -> None:
+        if not self._use_rejection_store:
+            return
+        store = get_global_tcp_store()
+        if store is None:
+            return
+        for role in roles:
+            if role in self._startup_rejections:
+                continue
+            key = f"weight_updater/startup_rejections/{role}"
+            if store.check([key]):
+                self._startup_rejections[role] = store.get(key).decode()
 
     def share_load_rejections(self) -> None:
         local: Dict[str, str] = {}
@@ -160,16 +176,13 @@ class SchedulerWeightUpdaterManager:
                     local[role] = reason
 
         elastic_ep = get_exec().moe.elastic_ep_backend is not None
+        self._use_rejection_store = elastic_ep
         ep_join_mode = get_exec().moe.ep_join_mode if elastic_ep else None
         store = get_global_tcp_store() if elastic_ep else None
-        store_key = "weight_updater/startup_rejections"
 
         per_rank = [local]
         if ep_join_mode is not None:
-            if store is not None and store.check([store_key]):
-                per_rank.append(
-                    msgspec.json.decode(store.get(store_key), type=Dict[str, str])
-                )
+            self._sync_startup_rejections_from_store(_parse_runner_selector("all"))
         elif torch.distributed.is_initialized():
             world = get_parallel().world_group
             if world.world_size > 1:
@@ -182,15 +195,19 @@ class SchedulerWeightUpdaterManager:
             for role, reason in rejections.items():
                 self._startup_rejections.setdefault(role, reason)
 
-        if (
-            ep_join_mode is None
-            and store is not None
-            and (
-                not torch.distributed.is_initialized()
-                or get_parallel().world_group.rank_in_group == 0
+        if store is not None:
+            to_publish = (
+                local
+                if ep_join_mode is not None
+                else (
+                    self._startup_rejections
+                    if not torch.distributed.is_initialized()
+                    or get_parallel().world_group.rank_in_group == 0
+                    else {}
+                )
             )
-        ):
-            store.set(store_key, msgspec.json.encode(self._startup_rejections))
+            for role, reason in to_publish.items():
+                store.set(f"weight_updater/startup_rejections/{role}", reason)
 
     @contextmanager
     def _observe_weight_load(self, source: str) -> Iterator[None]:
@@ -300,7 +317,9 @@ class SchedulerWeightUpdaterManager:
     def _first_load_rejection(
         self, runners: List[Tuple[str, Any]], op: str, selector: str = "all"
     ) -> Optional[str]:
-        for role in _parse_runner_selector(selector):
+        roles = _parse_runner_selector(selector)
+        self._sync_startup_rejections_from_store(roles)
+        for role in roles:
             if role in self._startup_rejections:
                 return self._startup_rejections[role]
         for _, runner in runners:
