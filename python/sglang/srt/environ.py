@@ -1951,6 +1951,9 @@ class Envs:
     SGLANG_OPT_FUSED_KDA_VERIFY = EnvBool(False)
     # A/B: keep the DFLASH draft greedy head eager (not folded in-graph).
     SGLANG_DFLASH_EAGER_DRAFT_SAMPLER = EnvBool(False)
+    # Overwrite DFLASH draft tokens with text the request already contains
+    # (greedy, grammar-free batches only). Replies can differ from drafting off.
+    SGLANG_DFLASH_NGRAM_DRAFT = EnvBool(False)
     # The DFLASH draft KV ring (speculative/dflash_draft_ring.py); resolved at
     # startup to off where it does not fit.
     SGLANG_ENABLE_DFLASH_DRAFT_KV_RING = EnvBool(False)
@@ -2528,6 +2531,32 @@ class Envs:
     # ===================================================================
     # Fuse the unpooler all-gather into the FFN-boundary norm-residual kernel.
     SGLANG_ENABLE_MUSE_SPARK_AG_NORM_FUSION = EnvBool(True)
+    # SM90 with 132 SMs: decode-sized (256 rows or fewer) dense projections and
+    # router products on TMA + WGMMA tile kernels. Every table entry is compared
+    # bit for bit with the existing GEMM on the device at start and dropped if
+    # it differs.
+    SGLANG_ENABLE_MUSE_SPARK_DECODE_PROJECTION_KERNEL = EnvBool(False)
+    # SM90, EP 8 (32 local of 256 experts), Marlin backend, no expert TP: routed
+    # NVFP4 experts at decode sizes (256 rows or fewer) on route tiles.
+    SGLANG_ENABLE_MUSE_SPARK_MARLIN_DECODE_KERNEL = EnvBool(False)
+    # SM90, Marlin backend, no expert TP: routed NVFP4 experts above 256 rows on
+    # a WGMMA grouped GEMM. Large passes can differ from the Marlin kernel in
+    # FP32 rounding before the BF16 store.
+    SGLANG_ENABLE_MUSE_SPARK_MARLIN_PREFILL_KERNEL = EnvBool(False)
+    # SM90: one-launch speculative-verify attention for 8 draft tokens per
+    # request on FP8 KV pages; self-tested against the existing path at start.
+    SGLANG_ENABLE_MUSE_SPARK_VERIFY_ATTENTION = EnvBool(False)
+    # SM90, TP 8 / EP 8, large prefill: a multicast-mapped output buffer reduced
+    # in place, row-owned layer boundaries, row-owned pre-expert projection and
+    # router, and the narrow exchange of the attention output.
+    SGLANG_ENABLE_MUSE_SPARK_EXCHANGE = EnvBool(False)
+    # SM90, TP 8 / EP 8, needs the prefill expert kernel above: in a full prefill
+    # chunk a less loaded rank computes up to three of a peer's experts.
+    SGLANG_ENABLE_MUSE_SPARK_EXPERT_SHARE = EnvBool(False)
+    # Read only with the exchange on: sum its addends with one multicast
+    # load-reduce (FP32 accumulation, one rounding). Set to 0 to keep the
+    # existing all-reduce's summation order.
+    SGLANG_ENABLE_MUSE_SPARK_LARGE_FP32_SUMS = EnvBool(True)
     # Muse Spark on MI355X (gfx950): AgentX fast paths, all on by default. Each
     # variable is the off-switch of one optimization; the paths are shape-gated, so
     # they only engage on the Muse Spark shapes they were measured on.

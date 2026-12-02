@@ -88,6 +88,7 @@ from sglang.srt.speculative.dflash_draft_ring import (
 )
 from sglang.srt.speculative.dflash_info import DFlashVerifyInput
 from sglang.srt.speculative.dflash_info_v2 import DFlashDraftInputV2
+from sglang.srt.speculative.dflash_ngram_draft import build_prompt_lookup
 from sglang.srt.speculative.dflash_utils import (
     _get_or_create_chain_verify_buffers,
     apply_dflash_simulated_acceptance,
@@ -973,6 +974,7 @@ class DFlashWorkerV2(BaseSpecWorker):
         token_to_kv_pool_allocator=None,
         sampling_params_pool=None,
     ):
+        self._ngram_drafts = None
         if not self._hosts_draft:
             return
         # Without draft windowing, the draft worker aliases the target
@@ -989,8 +991,35 @@ class DFlashWorkerV2(BaseSpecWorker):
                 token_to_kv_pool_allocator=token_to_kv_pool_allocator,
                 sampling_params_pool=sampling_params_pool,
             )
+        # Drafts from the requests' own tokens, one row per target request slot.
+        self._ngram_drafts = build_prompt_lookup(
+            block_size=int(self.block_size),
+            num_slots=self.model_runner.req_to_token_pool.req_to_token.shape[0],
+            device=self.device,
+        )
         if get_spec().speculative_dflash_draft_kv_ring:
             self._init_draft_kv_ring()
+
+    def _ngram_note_prefill(self, batch: ScheduleBatch, next_token_ids) -> None:
+        if self._ngram_drafts is not None:
+            self._ngram_drafts.note_prefill(batch.reqs, next_token_ids)
+
+    def _ngram_propose(self, batch: ScheduleBatch, prefix_lens, draft_tokens) -> None:
+        """Overwrite drafts in place; sampled or grammar-constrained steps keep the
+        draft model's tokens (their rows are still updated)."""
+        if self._ngram_drafts is None:
+            return
+        sampling_info = batch.sampling_info
+        greedy = (
+            sampling_info is None or sampling_info.facts.all_greedy
+        ) and not batch.has_grammar
+        self._ngram_drafts.propose(
+            batch.req_pool_indices, prefix_lens, draft_tokens, replace=greedy
+        )
+
+    def _ngram_note_commit(self, out_tokens, commit_lens) -> None:
+        if self._ngram_drafts is not None:
+            self._ngram_drafts.note_commit(out_tokens, commit_lens)
 
     def _init_draft_kv_ring(self) -> None:
         parallel = get_parallel()
@@ -3150,6 +3179,7 @@ class DFlashWorkerV2(BaseSpecWorker):
 
             # Avoid copying large hidden-state buffers to CPU in overlap scheduling.
             logits_output.hidden_states = None
+            self._ngram_note_prefill(batch, next_token_ids)
 
             batch_output.next_draft_input = self._make_next_draft_input_prefill(
                 bonus_tokens=next_token_ids,
@@ -3577,6 +3607,7 @@ class DFlashWorkerV2(BaseSpecWorker):
         ):
             draft_tokens[:, 0].copy_(block_ids[:, 0])
             draft_tokens[:, 1:].copy_(draft_next)
+        self._ngram_propose(batch, prefix_lens, draft_tokens)
 
         verify = self.target_worker.model_runner.sampling_pipeline.bind_verify(
             batch, VerifyRows.block(draft_tokens)
@@ -3708,6 +3739,7 @@ class DFlashWorkerV2(BaseSpecWorker):
                     num_accept_tokens=accept.accept_lens, block_size=block_size
                 ),
             )
+        self._ngram_note_commit(out_tokens, commit_lens)
 
         sampling_mask_capture = SpeculativeSamplingMaskCapture.from_logits(
             sampling_info,

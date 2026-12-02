@@ -52,6 +52,9 @@ def _qk_rms_norm_fwd_kernel(
     PAGE: tl.constexpr = 1,  # HND page size; 1 = slot rows
     USE_PDL: tl.constexpr = False,
     FP8_MAX: tl.constexpr = FP8_E4M3_MAX,
+    PAGED_FP8: tl.constexpr = False,
+    SKIP_INDEX: tl.constexpr = 0,
+    FIRST_HEAD: tl.constexpr = -1,
 ):
     # One (token, head) row per lane of the block; fp32 RMS reduction over D.
     if USE_PDL:
@@ -71,8 +74,14 @@ def _qk_rms_norm_fwd_kernel(
         HEADS: tl.constexpr = NUM_Q_HEADS + 2 * NUM_KV_HEADS
     else:
         HEADS: tl.constexpr = NUM_Q_HEADS + NUM_KV_HEADS
-    token = rows // HEADS
-    head = rows % HEADS
+    if FIRST_HEAD >= 0:
+        width: tl.constexpr = NUM_Q_HEADS if FIRST_HEAD == 0 else NUM_KV_HEADS
+        local = rows - (n_rows // HEADS) * FIRST_HEAD
+        token = local // width
+        head = FIRST_HEAD + local % width
+    else:
+        token = rows // HEADS
+        head = rows % HEADS
     is_q = head < NUM_Q_HEADS
     is_k = (head >= NUM_Q_HEADS) & (head < NUM_Q_HEADS + NUM_KV_HEADS)
     is_v = head >= NUM_Q_HEADS + NUM_KV_HEADS
@@ -105,13 +114,29 @@ def _qk_rms_norm_fwd_kernel(
         x = tl.where(is_even, x * cos - xp * sin, xp * sin + x * cos)
     if FP8_KV_STORE:
         x = x.to(QKV.dtype.element_ty).to(tl.float32)
-    if HAS_KV_STORE:
-        x = tl.where(is_v[:, None], raw.to(tl.float32), x)
-        if FP8_KV_STORE:
+    if HAS_KV_STORE and FIRST_HEAD != 0:
+        x = (
+            raw.to(tl.float32)
+            if FIRST_HEAD == 18
+            else tl.where(is_v[:, None], raw.to(tl.float32), x)
+        )
+        if FP8_KV_STORE and not PAGED_FP8:
             x = tl.minimum(tl.maximum(x, -FP8_MAX), FP8_MAX)
         loc = tl.load(CACHE_LOC + token, mask=row_mask, other=0).to(tl.int64)
         # Slot zero is reserved for CUDA-graph padding.
-        kv_mask = mask & (loc != 0)[:, None]
+        if PAGED_FP8:
+            invalid = (
+                row_mask & (loc != SKIP_INDEX) & ((loc < 0) | (loc >= kv_capacity))
+            )
+            tl.inline_asm_elementwise(
+                "{ .reg .pred p; setp.ne.u32 p, $1, 0; @p trap; mov.u32 $0, 0; }",
+                constraints="=r,r",
+                args=[invalid.to(tl.int32)],
+                dtype=tl.int32,
+                is_pure=False,
+                pack=1,
+            )
+        kv_mask = mask & (loc != SKIP_INDEX)[:, None]
         kv_head = tl.where(is_v, head - NUM_Q_HEADS - NUM_KV_HEADS, head - NUM_Q_HEADS)
         # HND: [page, head, offset, D]; PAGE == 1 is the slot-row layout.
         kv_dst = (
@@ -128,8 +153,10 @@ def _qk_rms_norm_fwd_kernel(
 
     q_dst = tl.where(is_q, (token * NUM_Q_HEADS + head) * D, 0)
     k_dst = tl.where(is_k, (token * NUM_KV_HEADS + head - NUM_Q_HEADS) * D, 0)
-    tl.store(Q_OUT + q_dst[:, None] + cols[None, :], x, mask=mask & is_q[:, None])
-    tl.store(K_OUT + k_dst[:, None] + cols[None, :], x, mask=mask & is_k[:, None])
+    if FIRST_HEAD <= 0:
+        tl.store(Q_OUT + q_dst[:, None] + cols[None, :], x, mask=mask & is_q[:, None])
+    if not PAGED_FP8:
+        tl.store(K_OUT + k_dst[:, None] + cols[None, :], x, mask=mask & is_k[:, None])
 
 
 def _triton_config(n_rows: int) -> tuple[int, int]:
