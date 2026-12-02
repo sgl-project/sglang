@@ -3,6 +3,8 @@ title: Pi0.5
 metatags:
     description: "Deploy OpenPI / LeRobot Pi0.5 diffusion Vision-Language-Action policies with SGLang's native multimodal_gen runtime."
 tag: dVLA
+modalities: [action]
+use_cases: [robotics]
 ---
 
 <div className="not-prose" style={{display: "flex", flexWrap: "wrap", gap: "6px", margin: "8px 0 30px"}}>
