@@ -40,7 +40,7 @@ def _symmetric(group, device, specs):
     except Exception as e:
         logger.warning("SP symmetric buffers: allocation failed (%s)", e)
         bufs = None
-    ok = torch.tensor([int(bufs is not None)], dtype=torch.int32)
+    ok = torch.tensor([int(bufs is not None)], dtype=torch.int32, device="cpu")
     torch.distributed.all_reduce(
         ok, op=torch.distributed.ReduceOp.MIN, group=group.cpu_group
     )

@@ -157,6 +157,7 @@ class TestMuseSparkSPExperts(unittest.TestCase):
             return torch.empty(shape, dtype=dtype)
 
         with (
+            torch.device("meta"),  # The model loader sets a non-CPU default device.
             patch.dict(sp._state, clear=True),
             patch.object(sp, "max_tokens", return_value=64),
             patch(
