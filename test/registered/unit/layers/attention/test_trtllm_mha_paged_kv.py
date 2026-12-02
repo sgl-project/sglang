@@ -31,7 +31,11 @@ from sglang.srt.layers.attention.trtllm_mha_backend import (
     TRTLLMHAAttnBackend,
     TRTLLMMHAMetadata,
 )
-from sglang.srt.layers.radix_attention import AttentionType
+from sglang.srt.layers.attention.trtllm_mha_prims_ts import (
+    PrimsTSFamily,
+    PrimsTSVerifyAttention,
+)
+from sglang.srt.layers.radix_attention import AttentionType, RadixAttention
 from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
@@ -712,6 +716,811 @@ class TestTRTLLMHAEncoderOnlyVerifyFold(CustomTestCase):
                 torch.testing.assert_close(
                     folded_out, expanded_out, atol=1e-6, rtol=1e-6
                 )
+
+
+class _StubRadixAttention(RadixAttention):
+    def __init__(
+        self,
+        *,
+        layer_id: int,
+        sliding_window_size: int,
+        num_q_heads: int,
+        num_kv_heads: int,
+        head_dim: int = 128,
+        attn_type: AttentionType = AttentionType.DECODER,
+    ):
+        torch.nn.Module.__init__(self)
+        self.layer_id = layer_id
+        self.sliding_window_size = sliding_window_size
+        self.tp_q_head_num = num_q_heads
+        self.tp_k_head_num = num_kv_heads
+        self.tp_v_head_num = num_kv_heads
+        self.head_dim = head_dim
+        self.v_head_dim = head_dim
+        self.attn_type = attn_type
+
+
+class _FakePrimsTSModule:
+    def __init__(self, *, size_fn=None, plan_fn=None, run_fn=None):
+        self.size_calls = []
+        self.wrapper_inits = 0
+        self.plan_calls = []
+        self.run_calls = []
+        self._size_fn = size_fn or (lambda *_a, **_kw: 64)
+        self._plan_fn = plan_fn
+        self._run_fn = run_fn
+        outer = self
+
+        class BatchDecodePagedTSWrapper:
+            def __init__(self, layout):
+                outer.wrapper_inits += 1
+                self.layout = layout
+                self._policy = {
+                    "splits_kv": 1,
+                    "mma_variant": "keeps_mma_ab",
+                    "tile_size_q": 128,
+                    "tile_size_kv": 128,
+                    "use_separate_reduction_kernel": False,
+                }
+
+            def plan(
+                self,
+                device,
+                batch_size,
+                num_qo_heads,
+                num_kv_heads,
+                head_dim,
+                page_size,
+                max_kv_len,
+                *,
+                max_q_len,
+                q_dtype,
+                kv_dtype,
+                out_dtype,
+                mask_type,
+                window_left,
+                workspace_buffer,
+            ):
+                outer.plan_calls.append((batch_size, max_q_len, window_left))
+                if outer._plan_fn is not None:
+                    outer._plan_fn(batch_size, max_q_len, window_left)
+
+            def run(
+                self,
+                q,
+                kv_cache,
+                seq_lens,
+                page_table,
+                *,
+                softmax_scale,
+                output_scale,
+                out,
+                validate,
+            ):
+                outer.run_calls.append((q.shape[0], q.shape[1], validate))
+                if outer._run_fn is not None:
+                    outer._run_fn(q, out)
+                else:
+                    out.zero_()
+
+        self.BatchDecodePagedTSWrapper = BatchDecodePagedTSWrapper
+
+    def get_prims_ts_batch_decode_workspace_size(
+        self,
+        batch_size,
+        num_qo_heads,
+        num_kv_heads,
+        head_dim,
+        page_size,
+        max_kv_len,
+        *,
+        seq_len_q,
+        q_dtype,
+        kv_dtype,
+        out_dtype,
+        mask_type,
+        window_left,
+        device,
+    ):
+        self.size_calls.append((batch_size, seq_len_q, window_left))
+        return self._size_fn(batch_size, seq_len_q, window_left)
+
+
+def _make_kv_pool(*, layout: str, kv_heads: int, page_size: int, head_dim: int = 128):
+    dtype = torch.float8_e4m3fn
+    if layout == "hnd":
+        k = torch.empty((2, kv_heads, page_size, head_dim), dtype=dtype)
+        v = torch.empty((2, kv_heads, page_size, head_dim), dtype=dtype)
+        use_hnd = True
+    else:
+        k = torch.empty((2 * page_size, kv_heads, head_dim), dtype=dtype)
+        v = torch.empty((2 * page_size, kv_heads, head_dim), dtype=dtype)
+        use_hnd = False
+    return SimpleNamespace(
+        use_hnd=use_hnd,
+        layer_router=SimpleNamespace(
+            read=lambda _layer_id: SimpleNamespace(kv=lambda: (k, v))
+        ),
+    )
+
+
+def _construct_ergo_backend(
+    *,
+    model_type: str = "ergo",
+    kv_cache_dtype: torch.dtype = torch.float8_e4m3fn,
+    kv_heads_per_rank: int = 4,
+    page_size: int = 64,
+    pool_layout: str = "hnd",
+    capability: tuple[int, int] = (10, 3),
+    is_draft_worker: bool = False,
+    full_splits_env=None,
+    min_bs_env=None,
+    fake_prims_ts=None,
+):
+    model = torch.nn.ModuleList(
+        [
+            _StubRadixAttention(
+                layer_id=0,
+                sliding_window_size=-1,
+                num_q_heads=kv_heads_per_rank * 8,
+                num_kv_heads=kv_heads_per_rank,
+                head_dim=128,
+                attn_type=AttentionType.DECODER,
+            ),
+            _StubRadixAttention(
+                layer_id=1,
+                sliding_window_size=511,
+                num_q_heads=kv_heads_per_rank * 8,
+                num_kv_heads=kv_heads_per_rank,
+                head_dim=128,
+                attn_type=AttentionType.DECODER,
+            ),
+        ]
+    )
+    pool = _make_kv_pool(
+        layout=pool_layout, kv_heads=kv_heads_per_rank, page_size=page_size
+    )
+    runner = SimpleNamespace(
+        model_config=SimpleNamespace(
+            context_len=128,
+            hidden_size=1024,
+            num_attention_heads=kv_heads_per_rank * 8,
+            head_dim=128,
+            v_head_dim=128,
+            hf_config=SimpleNamespace(model_type=model_type),
+            get_num_kv_heads=lambda _tp: kv_heads_per_rank,
+        ),
+        prefill_attention_backend_str="trtllm_mha",
+        decode_attention_backend_str="trtllm_mha",
+        kv_cache_dtype=kv_cache_dtype,
+        dtype=torch.bfloat16,
+        page_size=page_size,
+        req_to_token_pool=SimpleNamespace(
+            row_width=128,
+            req_to_token=torch.zeros((2, 128), dtype=torch.int32),
+        ),
+        token_to_kv_pool=pool,
+        device="cpu",
+        is_draft_worker=is_draft_worker,
+        max_running_requests=4,
+        model=model,
+    )
+    access = SimpleNamespace(kind=trtllm_mha_backend.KVCacheAttentionAccessKind.PLAIN)
+
+    def parent_init(backend, model_runner, *args, **kwargs):
+        backend.req_to_token_pool = model_runner.req_to_token_pool
+        backend.max_kv_len = model_runner.req_to_token_pool.row_width
+        backend.token_to_kv_pool = model_runner.token_to_kv_pool
+        backend.kv_cache_quant_method = SimpleNamespace(
+            resolve_attention_access=lambda *args: access
+        )
+        backend.runner_ids = SimpleNamespace(is_translating=False, is_fused_draft=False)
+        backend.workspace_buffer = torch.zeros(1024 * 1024, dtype=torch.uint8)
+
+    with contextlib.ExitStack() as stack:
+        if full_splits_env is None:
+            stack.enter_context(
+                patch.object(
+                    trtllm_mha_backend.envs.SGLANG_TRTLLM_MHA_FULL_ATTN_KV_SPLITS,
+                    "is_set",
+                    return_value=False,
+                )
+            )
+            stack.enter_context(
+                patch.object(
+                    trtllm_mha_backend.envs.SGLANG_TRTLLM_MHA_FULL_ATTN_KV_SPLITS,
+                    "get",
+                    return_value=0,
+                )
+            )
+        else:
+            stack.enter_context(
+                trtllm_mha_backend.envs.SGLANG_TRTLLM_MHA_FULL_ATTN_KV_SPLITS.override(
+                    full_splits_env
+                )
+            )
+        if min_bs_env is None:
+            stack.enter_context(
+                patch.object(
+                    trtllm_mha_backend.envs.SGLANG_TRTLLM_MHA_FULL_ATTN_KV_SPLITS_MIN_BS,
+                    "is_set",
+                    return_value=False,
+                )
+            )
+            stack.enter_context(
+                patch.object(
+                    trtllm_mha_backend.envs.SGLANG_TRTLLM_MHA_FULL_ATTN_KV_SPLITS_MIN_BS,
+                    "get",
+                    return_value=12,
+                )
+            )
+        else:
+            stack.enter_context(
+                trtllm_mha_backend.envs.SGLANG_TRTLLM_MHA_FULL_ATTN_KV_SPLITS_MIN_BS.override(
+                    min_bs_env
+                )
+            )
+        stack.enter_context(
+            patch.object(
+                trtllm_mha_backend.FlashInferAttnBackend, "__init__", parent_init
+            )
+        )
+        stack.enter_context(
+            patch.object(
+                trtllm_mha_backend,
+                "get_platform",
+                return_value=SimpleNamespace(is_sm90=False, is_sm120=False),
+            )
+        )
+        stack.enter_context(
+            patch.object(
+                trtllm_mha_backend,
+                "get_spec",
+                return_value=SimpleNamespace(
+                    speculative_eagle_topk=1, speculative_num_draft_tokens=9
+                ),
+            )
+        )
+        stack.enter_context(
+            patch.object(
+                trtllm_mha_backend,
+                "get_parallel",
+                return_value=SimpleNamespace(attn_tp_size=2),
+            )
+        )
+        stack.enter_context(
+            patch.object(
+                trtllm_mha_backend,
+                "get_buffer",
+                side_effect=lambda *args: torch.zeros(
+                    64 * 1024 * 1024, dtype=torch.uint8
+                ),
+            )
+        )
+        stack.enter_context(
+            patch.object(
+                trtllm_mha_backend, "resolve_window_kv_pool", return_value=None
+            )
+        )
+        stack.enter_context(
+            patch.object(
+                trtllm_mha_backend,
+                "make_persistent_multi_ctas_kv_counter_buffer",
+                return_value=torch.zeros(4096, dtype=torch.uint8),
+            )
+        )
+        stack.enter_context(patch.object(torch.version, "hip", None))
+        stack.enter_context(patch.object(torch.cuda, "is_available", return_value=True))
+        stack.enter_context(
+            patch.object(torch.cuda, "get_device_capability", return_value=capability)
+        )
+        stack.enter_context(
+            patch.object(
+                trtllm_mha_backend,
+                "flashinfer",
+                SimpleNamespace(
+                    utils=SimpleNamespace(get_device_sm_count=lambda _dev: 160)
+                ),
+                create=True,
+            )
+        )
+        if fake_prims_ts is not None:
+            fake_pkg = SimpleNamespace(prims_ts=fake_prims_ts)
+            stack.enter_context(
+                patch.dict(
+                    "sys.modules",
+                    {
+                        "flashinfer": SimpleNamespace(attention=fake_pkg),
+                        "flashinfer.attention": fake_pkg,
+                        "flashinfer.attention.prims_ts": fake_prims_ts,
+                    },
+                )
+            )
+        return TRTLLMHAAttnBackend(runner)
+
+
+class _FakeCudaTensor:
+    def __init__(self, tensor: torch.Tensor):
+        self._t = tensor
+        self.is_cuda = True
+        self.ndim = tensor.ndim
+        self.dtype = tensor.dtype
+        self.shape = tensor.shape
+        self.device = tensor.device
+
+    def numel(self) -> int:
+        return self._t.numel()
+
+    def is_contiguous(self) -> bool:
+        return self._t.is_contiguous()
+
+    def reshape(self, *shape):
+        return _FakeCudaTensor(self._t.reshape(*shape))
+
+    def view(self, *shape):
+        return self._t.view(*shape)
+
+    def to(self, dtype):
+        return _FakeCudaTensor(self._t.to(dtype))
+
+
+class _UntouchedSentinel:
+    def __getattr__(self, name):
+        raise AssertionError(f"unexpected attribute access: {name}")
+
+    def __len__(self):
+        raise AssertionError("unexpected len() access")
+
+    def __getitem__(self, item):
+        raise AssertionError(f"unexpected indexing: {item}")
+
+
+class TestTRTLLMHAPrimsTSPolicy(unittest.TestCase):
+    def test_unset_full_attn_kv_splits_leaves_auto_policy(self):
+        fake = _FakePrimsTSModule()
+        draft = _construct_ergo_backend(
+            model_type="qwen3",
+            kv_cache_dtype=torch.bfloat16,
+            is_draft_worker=True,
+            fake_prims_ts=fake,
+        )
+        self.assertEqual(draft._full_attn_kv_splits, 0)
+        self.assertIsNone(draft._prims_ts)
+        self.assertFalse(hasattr(draft, "_encoder_verify_kv_splits"))
+        self.assertFalse(hasattr(draft, "_ergo_kv_split_floor"))
+
+        for capability in ((10, 3), (10, 7)):
+            with self.subTest(capability=capability):
+                target = _construct_ergo_backend(
+                    model_type="ergo",
+                    kv_cache_dtype=torch.float8_e4m3fn,
+                    kv_heads_per_rank=4,
+                    pool_layout="hnd",
+                    capability=capability,
+                    fake_prims_ts=fake,
+                )
+                self.assertEqual(target._full_attn_kv_splits, 0)
+                self.assertIsNotNone(target._prims_ts)
+                self.assertIsNone(target._prims_ts.families["target"].max_batch_size)
+                self.assertEqual(target._prims_ts.families["swa"].max_batch_size, 64)
+                k_cache = torch.empty((2, 4, 64, 128), dtype=torch.float8_e4m3fn)
+                scope = target._full_attn_kv_split_scope(
+                    window_left=-1, batch_size=4, kv_cache=(k_cache, k_cache)
+                )
+                self.assertIsInstance(scope, contextlib.nullcontext)
+
+    def test_explicit_full_attn_kv_splits_and_min_bs_policy(self):
+        fake = _FakePrimsTSModule()
+        explicit_zero = _construct_ergo_backend(
+            kv_heads_per_rank=4,
+            pool_layout="hnd",
+            full_splits_env=0,
+            fake_prims_ts=fake,
+        )
+        self.assertEqual(explicit_zero._full_attn_kv_splits, 0)
+        self.assertIsNotNone(explicit_zero._prims_ts)
+        self.assertIsNone(explicit_zero._prims_ts.families["target"].max_batch_size)
+        self.assertEqual(explicit_zero._prims_ts.families["swa"].max_batch_size, 64)
+
+        fake_pos = _FakePrimsTSModule()
+        explicit_pos = _construct_ergo_backend(
+            kv_heads_per_rank=4,
+            pool_layout="hnd",
+            full_splits_env=8,
+            fake_prims_ts=fake_pos,
+        )
+        self.assertEqual(explicit_pos._full_attn_kv_splits, 8)
+        self.assertEqual(explicit_pos._full_attn_kv_split_min_bs, 12)
+        self.assertIsNotNone(explicit_pos._prims_ts)
+        self.assertIn("target", explicit_pos._prims_ts.families)
+        self.assertEqual(explicit_pos._prims_ts.families["target"].max_batch_size, 11)
+        self.assertIn("swa", explicit_pos._prims_ts.families)
+        self.assertEqual(explicit_pos._prims_ts.families["swa"].max_batch_size, 64)
+
+        with patch.object(
+            torch.cuda, "is_current_stream_capturing", return_value=False
+        ):
+            explicit_pos._prims_ts.prepare(1, 9)
+            explicit_pos._prims_ts.prepare(12, 9)
+        self.assertIn((1, 9, -1), fake_pos.plan_calls)
+        self.assertIn((1, 9, 511), fake_pos.plan_calls)
+        self.assertNotIn((12, 9, -1), fake_pos.plan_calls)
+        self.assertIn((12, 9, 511), fake_pos.plan_calls)
+
+        target_layer = _StubRadixAttention(
+            layer_id=0,
+            sliding_window_size=-1,
+            num_q_heads=32,
+            num_kv_heads=4,
+            head_dim=128,
+            attn_type=AttentionType.DECODER,
+        )
+        target_layer.scaling = 1.0 / math.sqrt(128)
+        explicit_pos.uses_trtllm_gen_native_fp4 = False
+        explicit_pos.prefill_uses_native_fp4 = False
+        explicit_pos.decode_uses_native_fp4 = False
+        explicit_pos.use_fmha_v2 = False
+
+        trtllm_calls = []
+        decode_ns = SimpleNamespace(get_device_sm_count=lambda _dev: 160)
+
+        def fake_trtllm_decode(**kwargs):
+            trtllm_calls.append(
+                (kwargs["query"].shape[0], decode_ns.get_device_sm_count(None))
+            )
+            return torch.zeros(kwargs["query"].shape, dtype=explicit_pos.q_data_type)
+
+        decode_ns.trtllm_batch_decode_with_kv_cache = fake_trtllm_decode
+
+        with (
+            patch.object(torch.version, "hip", None),
+            patch.object(torch.cuda, "is_current_stream_capturing", return_value=False),
+            patch.object(
+                trtllm_mha_backend,
+                "flashinfer",
+                SimpleNamespace(decode=decode_ns),
+                create=True,
+            ),
+        ):
+            explicit_pos.forward_metadata = TRTLLMMHAMetadata(
+                cache_seqlens_int32=torch.full((1,), 16, dtype=torch.int32),
+                max_seq_len_q=9,
+                page_table=torch.zeros((1, 2), dtype=torch.int32),
+                is_ragged_verify=False,
+            )
+            q_bs1 = _FakeCudaTensor(torch.zeros((9, 32 * 128), dtype=torch.bfloat16))
+            forward_batch_bs1 = SimpleNamespace(
+                forward_mode=ForwardMode.TARGET_VERIFY,
+                batch_size=1,
+            )
+            out_bs1 = explicit_pos.forward_extend(
+                q_bs1,
+                None,
+                None,
+                target_layer,
+                forward_batch_bs1,
+                save_kv_cache=False,
+            )
+            self.assertEqual(tuple(out_bs1.shape), (9, 32 * 128))
+            self.assertEqual(fake_pos.run_calls, [(1, 9, True)])
+            self.assertEqual(trtllm_calls, [])
+
+            explicit_pos.forward_metadata = TRTLLMMHAMetadata(
+                cache_seqlens_int32=torch.full((12,), 16, dtype=torch.int32),
+                max_seq_len_q=9,
+                page_table=torch.zeros((12, 2), dtype=torch.int32),
+                is_ragged_verify=False,
+            )
+            q_bs12 = torch.zeros((12 * 9, 32 * 128), dtype=torch.bfloat16)
+            forward_batch = SimpleNamespace(
+                forward_mode=ForwardMode.TARGET_VERIFY,
+                batch_size=12,
+            )
+            out_bs12 = explicit_pos.forward_extend(
+                q_bs12,
+                None,
+                None,
+                target_layer,
+                forward_batch,
+                save_kv_cache=False,
+            )
+            self.assertEqual(tuple(out_bs12.shape), (12 * 9, 32 * 128))
+            self.assertEqual(fake_pos.run_calls, [(1, 9, True)])
+            self.assertEqual(trtllm_calls, [(12 * 9, 8 * 4 * 12)])
+
+        explicit_pos_min1 = _construct_ergo_backend(
+            kv_heads_per_rank=4,
+            pool_layout="hnd",
+            full_splits_env=8,
+            min_bs_env=1,
+            fake_prims_ts=fake,
+        )
+        self.assertIsNotNone(explicit_pos_min1._prims_ts)
+        self.assertNotIn("target", explicit_pos_min1._prims_ts.families)
+        self.assertIn("swa", explicit_pos_min1._prims_ts.families)
+        self.assertEqual(explicit_pos_min1._prims_ts.families["swa"].max_batch_size, 64)
+
+        explicit_custom_min_bs = _construct_ergo_backend(
+            kv_heads_per_rank=4,
+            pool_layout="hnd",
+            capability=(10, 7),
+            full_splits_env=8,
+            min_bs_env=6,
+            fake_prims_ts=fake,
+        )
+        self.assertEqual(explicit_custom_min_bs._full_attn_kv_splits, 8)
+        self.assertEqual(explicit_custom_min_bs._full_attn_kv_split_min_bs, 6)
+        self.assertEqual(
+            explicit_custom_min_bs._prims_ts.families["target"].max_batch_size, 5
+        )
+        self.assertEqual(
+            explicit_custom_min_bs._prims_ts.families["swa"].max_batch_size, 64
+        )
+
+    def test_swa_prims_ts_caps_batch_size_at_64(self):
+        fake = _FakePrimsTSModule()
+        backend = _construct_ergo_backend(
+            kv_heads_per_rank=1,
+            pool_layout="nhd",
+            fake_prims_ts=fake,
+        )
+        self.assertIsNotNone(backend._prims_ts)
+        self.assertEqual(backend._prims_ts.families["swa"].max_batch_size, 64)
+        self.assertIsNone(backend._prims_ts.families["target"].max_batch_size)
+
+        with patch.object(
+            torch.cuda, "is_current_stream_capturing", return_value=False
+        ):
+            backend._prims_ts.prepare(64, 9)
+            backend._prims_ts.prepare(65, 9)
+            backend._prims_ts.prepare(128, 9)
+
+        self.assertIn((64, 9, 511), fake.plan_calls)
+        self.assertNotIn((65, 9, 511), fake.plan_calls)
+        self.assertNotIn((128, 9, 511), fake.plan_calls)
+        self.assertIn((64, 9, -1), fake.plan_calls)
+        self.assertIn((65, 9, -1), fake.plan_calls)
+        self.assertIn((128, 9, -1), fake.plan_calls)
+
+        swa_layer = _StubRadixAttention(
+            layer_id=1,
+            sliding_window_size=511,
+            num_q_heads=8,
+            num_kv_heads=1,
+            head_dim=128,
+            attn_type=AttentionType.DECODER,
+        )
+        swa_layer.scaling = 1.0 / math.sqrt(128)
+        backend.uses_trtllm_gen_native_fp4 = False
+        backend.prefill_uses_native_fp4 = False
+        backend.decode_uses_native_fp4 = False
+        backend.use_fmha_v2 = False
+
+        trtllm_calls = []
+
+        def fake_trtllm_decode(**kwargs):
+            trtllm_calls.append(kwargs["query"].shape[0])
+            return torch.zeros(kwargs["query"].shape, dtype=backend.q_data_type)
+
+        decode_ns = SimpleNamespace(
+            trtllm_batch_decode_with_kv_cache=fake_trtllm_decode
+        )
+        with (
+            patch.object(torch.version, "hip", None),
+            patch.object(torch.cuda, "is_current_stream_capturing", return_value=False),
+            patch.object(
+                trtllm_mha_backend,
+                "flashinfer",
+                SimpleNamespace(decode=decode_ns),
+                create=True,
+            ),
+        ):
+            for bs in (64, 65, 128):
+                backend.forward_metadata = TRTLLMMHAMetadata(
+                    cache_seqlens_int32=torch.full((bs,), 16, dtype=torch.int32),
+                    max_seq_len_q=9,
+                    page_table=torch.zeros((bs, 2), dtype=torch.int32),
+                    is_ragged_verify=False,
+                )
+                q = _FakeCudaTensor(
+                    torch.zeros((bs * 9, 8 * 128), dtype=torch.bfloat16)
+                )
+                forward_batch = SimpleNamespace(
+                    forward_mode=ForwardMode.TARGET_VERIFY,
+                    batch_size=bs,
+                )
+                out = backend.forward_extend(
+                    q,
+                    None,
+                    None,
+                    swa_layer,
+                    forward_batch,
+                    save_kv_cache=False,
+                )
+                self.assertEqual(tuple(out.shape), (bs * 9, 8 * 128))
+
+        self.assertEqual(fake.run_calls, [(64, 9, True)])
+        self.assertEqual(trtllm_calls, [65 * 9, 128 * 9])
+
+    def test_prims_ts_checks_kv_layout_before_planning(self):
+        fake = _FakePrimsTSModule()
+        tp4_nhd = _construct_ergo_backend(
+            kv_heads_per_rank=2,
+            page_size=64,
+            pool_layout="nhd",
+            fake_prims_ts=fake,
+        )
+        self.assertIsNone(tp4_nhd._prims_ts)
+        self.assertEqual(fake.plan_calls, [])
+
+        tp8_nhd = _construct_ergo_backend(
+            kv_heads_per_rank=1,
+            page_size=64,
+            pool_layout="nhd",
+            fake_prims_ts=fake,
+        )
+        self.assertIsNotNone(tp8_nhd._prims_ts)
+        self.assertEqual(set(tp8_nhd._prims_ts.families), {"target", "swa"})
+
+        tp4_hnd = _construct_ergo_backend(
+            kv_heads_per_rank=2,
+            page_size=64,
+            pool_layout="hnd",
+            fake_prims_ts=fake,
+        )
+        self.assertIsNotNone(tp4_hnd._prims_ts)
+        self.assertEqual(set(tp4_hnd._prims_ts.families), {"target", "swa"})
+
+    def test_prims_ts_caches_fallback_per_shape_and_logs_once(self):
+        def size_fn(batch_size, _q_len, _window):
+            return 256 if batch_size >= 64 else 32
+
+        def plan_fn(batch_size, _q_len, _window):
+            if batch_size == 32:
+                raise RuntimeError("largest capture bucket unsupported")
+
+        fake = _FakePrimsTSModule(size_fn=size_fn, plan_fn=plan_fn)
+        fam = PrimsTSFamily(
+            name="target",
+            mask_type="causal",
+            window_left=-1,
+            num_qo_heads=8,
+            num_kv_heads=1,
+            head_dim=128,
+        )
+        with patch.dict(
+            "sys.modules",
+            {
+                "flashinfer": SimpleNamespace(attention=SimpleNamespace(prims_ts=fake)),
+                "flashinfer.attention": SimpleNamespace(prims_ts=fake),
+                "flashinfer.attention.prims_ts": fake,
+            },
+        ):
+            prims = PrimsTSVerifyAttention(
+                [fam],
+                device=torch.device("cpu"),
+                page_size=64,
+                max_kv_len=128,
+                q_dtype=torch.float8_e4m3fn,
+                kv_dtype=torch.float8_e4m3fn,
+                out_dtype=torch.bfloat16,
+                workspace_buffer=torch.zeros(64, dtype=torch.uint8),
+            )
+
+        with (
+            patch.object(torch.cuda, "is_current_stream_capturing", return_value=False),
+            self.assertLogs(
+                "sglang.srt.layers.attention.trtllm_mha_prims_ts", level="WARNING"
+            ) as logs,
+        ):
+            self.assertIsNone(prims._plan("target", 64, 9))
+            self.assertIsNone(prims._plan("target", 64, 9))
+            self.assertEqual(len(fake.size_calls), 1)
+            self.assertEqual(fake.wrapper_inits, 0)
+
+            self.assertIsNone(prims._plan("target", 32, 9))
+            self.assertIsNone(prims._plan("target", 32, 9))
+            self.assertTrue(prims.active("target"))
+            wrapper = prims._plan("target", 8, 9)
+            self.assertIsNotNone(wrapper)
+            self.assertIs(prims._plan("target", 8, 9), wrapper)
+
+        self.assertEqual(len(logs.output), 2)
+        self.assertIn("batch 64, q_len 9", logs.output[0])
+        self.assertIn("batch 32, q_len 9", logs.output[1])
+
+        sentinel = _UntouchedSentinel()
+        self.assertIsNone(
+            prims.run(
+                "target",
+                sentinel,
+                sentinel,
+                torch.ones(64, dtype=torch.int32),
+                sentinel,
+                q_len=9,
+                num_qo_heads=8,
+                num_kv_heads=1,
+                head_dim=128,
+                window_left=-1,
+                softmax_scale=1.0,
+                output_scale=1.0,
+            )
+        )
+        self.assertEqual(len(fake.size_calls), 3)
+        self.assertEqual(fake.run_calls, [])
+
+        k_cache = torch.zeros((2, 1, 64, 128), dtype=torch.float8_e4m3fn)
+        v_cache = torch.zeros((2, 1, 64, 128), dtype=torch.float8_e4m3fn)
+        with (
+            patch.object(torch.version, "hip", None),
+            patch.object(torch.cuda, "is_current_stream_capturing", return_value=False),
+            patch.object(prims, "_plan", wraps=prims._plan) as plan_spy,
+        ):
+            for _ in range(3):
+                out = prims.run(
+                    "target",
+                    _FakeCudaTensor(
+                        torch.zeros((8 * 9, 8, 128), dtype=torch.float8_e4m3fn)
+                    ),
+                    (k_cache, v_cache),
+                    torch.ones(8, dtype=torch.int32),
+                    torch.zeros((8, 2), dtype=torch.int32),
+                    q_len=9,
+                    num_qo_heads=8,
+                    num_kv_heads=1,
+                    head_dim=128,
+                    window_left=-1,
+                    softmax_scale=1.0,
+                    output_scale=1.0,
+                )
+                self.assertIsNotNone(out)
+            bad_out = prims.run(
+                "target",
+                _FakeCudaTensor(torch.zeros((8 * 9, 8, 128), dtype=torch.bfloat16)),
+                (k_cache, v_cache),
+                torch.ones(8, dtype=torch.int32),
+                torch.zeros((8, 2), dtype=torch.int32),
+                q_len=9,
+                num_qo_heads=8,
+                num_kv_heads=1,
+                head_dim=128,
+                window_left=-1,
+                softmax_scale=1.0,
+                output_scale=1.0,
+            )
+            self.assertIsNone(bad_out)
+            self.assertEqual(plan_spy.call_count, 0)
+
+            for _ in range(3):
+                out4 = prims.run(
+                    "target",
+                    _FakeCudaTensor(
+                        torch.zeros((4 * 9, 8, 128), dtype=torch.float8_e4m3fn)
+                    ),
+                    (k_cache, v_cache),
+                    torch.ones(4, dtype=torch.int32),
+                    torch.zeros((4, 2), dtype=torch.int32),
+                    q_len=9,
+                    num_qo_heads=8,
+                    num_kv_heads=1,
+                    head_dim=128,
+                    window_left=-1,
+                    softmax_scale=1.0,
+                    output_scale=1.0,
+                )
+                self.assertIsNotNone(out4)
+            self.assertEqual(plan_spy.call_count, 1)
+        self.assertEqual(
+            fake.run_calls,
+            [
+                (8, 9, True),
+                (8, 9, False),
+                (8, 9, False),
+                (4, 9, False),
+                (4, 9, False),
+                (4, 9, False),
+            ],
+        )
 
 
 if __name__ == "__main__":
