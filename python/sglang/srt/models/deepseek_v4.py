@@ -4648,23 +4648,7 @@ class DeepseekV4Model(nn.Module):
                     hidden_states.shape[0], self.hc_mult, self.hidden_size
                 )
             if self.hc_pre_from_prev_sublayer:
-                # The previous stage's last sublayer produced this pre-mix;
-                # without it the first combine falls back to stream 0.
-                prev_pre = pp_proxy_tensors.tensors.get("mhc_pre")
-                if self.pp_group.world_size > 1 and prev_pre is None:
-                    raise ValueError(
-                        "mHC pre-mix hand-off across PP is missing: the "
-                        "previous stage did not send 'mhc_pre'"
-                    )
-                if prev_pre is not None and (
-                    prev_pre.dtype != torch.float32
-                    or prev_pre.shape != (hidden_states.shape[0], self.hc_mult)
-                ):
-                    raise ValueError(
-                        "mHC pre-mix has the wrong layout: expected fp32 "
-                        f"{(hidden_states.shape[0], self.hc_mult)}, got "
-                        f"{prev_pre.dtype} {tuple(prev_pre.shape)}"
-                    )
+                prev_pre = pp_proxy_tensors["mhc_pre"]
 
         if get_parallel().attn_dp_size > 1 and get_moe_a2a_backend().is_none():
             input_ids_global = torch.empty(
@@ -5113,11 +5097,7 @@ class DeepseekV4ForCausalLM(
             raise ValueError(
                 "DSPARK requires explicit layer_ids for aux hidden capture."
             )
-        # This model's draft runs only on the last stage, so every captured
-        # target layer must live there. The check belongs here: the actual
-        # draft config and the resolved stage range are both known, while the
-        # public resolver also serves drafts (e.g. Kimi K3) that relay captured
-        # states across stages.
+        # DSpark reads the resolved capture layers on the last PP stage.
         stage_start = int(self.model.start_layer)
         stage_end = int(self.model.end_layer)
         off_stage = sorted(

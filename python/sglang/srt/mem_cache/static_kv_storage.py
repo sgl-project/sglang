@@ -887,36 +887,20 @@ def _static_owner_region(token_to_kv_pool) -> Region:
         ptrs, lens, item_lens = token_to_kv_pool.get_sparse_kv_buf_infos()
     else:
         ptrs, lens, item_lens = token_to_kv_pool.get_contiguous_buf_infos()
-    # A pool describing its own export order under get_main_kv_layer_ids takes
-    # precedence: NPU DSV4.1's ratio groups are not a positional layer list.
-    # Otherwise wrapped pools, MiniMax sparse pools, and NPU MLA/DSV4 pools
-    # report per-entry layer ids for the peers to pair by.
-    get_main_layer_ids = getattr(token_to_kv_pool, "get_main_kv_layer_ids", None)
-    if get_main_layer_ids is not None:
-        layer_ids = get_main_layer_ids()
-    else:
-        layer_ids = (
-            token_to_kv_pool.get_kv_layer_ids()
-            if token_to_kv_pool.layer_router.wrapped_view() is not None
-            or isinstance(token_to_kv_pool, (MiniMaxSparseKVPool, NPUMLATokenToKVPool))
-            or (is_npu() and _is_dsv4_npu(token_to_kv_pool))
-            else ()
-        )
+    # Wrapped pools, MiniMax sparse pools, and NPU MLA/DSV4 pools report
+    # per-entry layer ids for the peers to pair by.
+    layer_ids = (
+        token_to_kv_pool.get_kv_layer_ids()
+        if token_to_kv_pool.layer_router.wrapped_view() is not None
+        or isinstance(token_to_kv_pool, (MiniMaxSparseKVPool, NPUMLATokenToKVPool))
+        or (is_npu() and _is_dsv4_npu(token_to_kv_pool))
+        else ()
+    )
     return Region(
         ptrs=tuple(ptrs),
         lens=tuple(lens),
         item_lens=tuple(item_lens),
         layer_ids=tuple(layer_ids),
-    )
-
-
-def _model_has_request_state_outside_stage(pool) -> bool:
-    """Whether the full model has request-scoped state this PP stage lacks."""
-    stage = set(pool.stage_layer_ids)
-    return any(
-        ratio in (2, 128)
-        for layer_id, ratio in enumerate(pool.compression_ratios)
-        if layer_id not in stage
     )
 
 
@@ -1080,27 +1064,13 @@ def _static_state_entries(
                         ring_item_lens,
                     )
             if hasattr(token_to_kv_pool, "get_request_state_buf_infos"):
-                c128_ptrs, c128_lens, c128_item_lens = (
-                    token_to_kv_pool.get_request_state_buf_infos()
-                )
-                if c128_ptrs:
+                ptrs, lens, items = token_to_kv_pool.get_request_state_buf_infos()
+                get_ids = getattr(token_to_kv_pool, "request_state_wire_layer_ids", None)
+                layer_ids = get_ids() if get_ids is not None else None
+                if ptrs or layer_ids is not None:
                     add(
-                        StateType.DSV4_REQUEST_STATE,
-                        c128_ptrs,
-                        c128_lens,
-                        c128_item_lens,
-                        layer_ids=(
-                            token_to_kv_pool.get_request_state_layer_ids()
-                            if isinstance(token_to_kv_pool, DeepSeekV4TokenToKVPool)
-                            else None
-                        ),
+                        StateType.DSV4_REQUEST_STATE, ptrs, lens, items, layer_ids=layer_ids
                     )
-                elif isinstance(
-                    token_to_kv_pool, DeepSeekV4TokenToKVPool
-                ) and _model_has_request_state_outside_stage(token_to_kv_pool):
-                    # A PP stage with no request-scoped layer still registers
-                    # the empty component: the wire order is positional.
-                    add(StateType.DSV4_REQUEST_STATE, [], [], [])
         elif router.wrapped_view() is not None:
             dim = (
                 token_to_kv_pool.get_state_dim_per_tensor()
@@ -1331,18 +1301,11 @@ def _static_state_entries(
             draft_state_type = StateType.SWA
 
         if draft_ptrs:
-            # A PP prefill stage registers only the last stage's draft entries;
-            # the ids keep the PP=1 decode peer from pairing positionally.
             add(
                 draft_state_type,
                 draft_ptrs,
                 draft_lens,
                 draft_item_lens,
-                layer_ids=(
-                    draft_token_to_kv_pool.get_swa_state_layer_ids()
-                    if hasattr(draft_token_to_kv_pool, "get_swa_state_layer_ids")
-                    else None
-                ),
             )
         row_ptrs, row_lens, row_item_lens = (
             draft_token_to_kv_pool.get_swa_valid_from_buf_infos()

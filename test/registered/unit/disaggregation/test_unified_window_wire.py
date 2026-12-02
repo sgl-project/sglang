@@ -101,14 +101,21 @@ class TestUnifiedWindowWire(CustomTestCase):
 
         # A static pool's entries name no sub-pool: its type's payload.
         static = SimpleNamespace(
-            state_types=[StateType.SWA, StateType.MAMBA], state_sub_pools=[None, None]
+            state_types=[StateType.SWA, StateType.DSV4_REQUEST_STATE],
+            state_sub_pools=[None, None],
+            state_data_ptrs=[[1], []],
         )
+        request_state = Mock()
         self.assertEqual(
             state_indices_per_entry(
-                static, static.state_types, {StateType.SWA: swa}, lambda _: "unused"
+                static,
+                static.state_types,
+                {StateType.SWA: swa, StateType.DSV4_REQUEST_STATE: request_state},
+                lambda _: "unused",
             ),
             ["type payload", None],
         )
+        request_state.assert_not_called()
 
     def test_peers_with_other_entries_are_refused(self):
         _, prefill = _registered(_WINDOWS)

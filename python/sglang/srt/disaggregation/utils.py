@@ -609,16 +609,15 @@ def state_indices_per_entry(
     sub-pool's pages, any other entry its state type's payload (or None)."""
     from sglang.srt.disaggregation.base.conn import StateType
 
-    return [
-        (
-            window_payload(sub_pool)
-            if sub_pool is not None and st == StateType.SWA
-            else payloads[st]()
-            if st in payloads
-            else None
-        )
-        for st, sub_pool in zip(state_types, kv_args.state_sub_pools)
-    ]
+    indices = []
+    for i, (st, sub_pool) in enumerate(zip(state_types, kv_args.state_sub_pools)):
+        if not kv_args.state_data_ptrs[i]:
+            indices.append(None)
+        elif sub_pool is not None and st == StateType.SWA:
+            indices.append(window_payload(sub_pool))
+        else:
+            indices.append(payloads[st]() if st in payloads else None)
+    return indices
 
 
 def all_reduce_flags(
@@ -1570,16 +1569,15 @@ def build_kv_layer_ids(
     into a reserved band above the target's layer range. Both PD peers run this
     against the same draft config and so agree on the band.
 
-    Returns [] for pools that cannot report ids, leaving the peers on positional
-    pairing. A pool reports them when it wraps one token KV view (its other
-    layers hold state), when its main page rows pair by layer id, or when it
-    describes its own ratio-group export (``get_main_kv_layer_ids``).
+    Returns [] when the owner exports buffers without layer IDs.
     """
-    # The owner region reports the ids its entries pair by. A unified pool's
-    # owner region is one whole-envelope entry with none, yet a pool wrapping
-    # one token KV view still pairs its draft's entries by id.
-    layer_ids = list(storage.regions(storage.owner).layer_ids)
-    if not layer_ids and token_to_kv_pool.layer_router.wrapped_view() is None:
+    owner = storage.regions(storage.owner)
+    layer_ids = list(owner.layer_ids)
+    if (
+        owner.ptrs
+        and not layer_ids
+        and token_to_kv_pool.layer_router.wrapped_view() is None
+    ):
         return []
     if draft_token_to_kv_pool is None:
         return layer_ids
@@ -1977,27 +1975,6 @@ def setup_state_kv_args(
         if isinstance(owner_view, DeepSeekV4TokenToKVPool)
         else None
     )
-    # PP positional slicing needs the model-wide low-ratio source layers:
-    # the ratio list cannot say which layers own a buffer.
-    kv_args.mla_source_layer_ids = None
-    if isinstance(owner_view, DeepSeekV4TokenToKVPool):
-        low_ratio_sources: Dict[int, List[int]] = {}
-        for layer in owner_view.kv_source_layers:
-            if layer >= len(owner_view.compression_ratios):
-                continue
-            ratio = owner_view.compression_ratios[layer]
-            if ratio in (1, 2):
-                low_ratio_sources.setdefault(ratio, []).append(layer)
-        # The positional fallback walks the wire order and needs ascending
-        # sources; a pool that publishes main-KV layer ids pairs by id instead.
-        if getattr(owner_view, "get_main_kv_layer_ids", None) is None:
-            for layers in low_ratio_sources.values():
-                if layers != sorted(layers):
-                    raise ValueError(
-                        "kv_source_layer_ids must be ascending for PP positional "
-                        "slicing"
-                    )
-        kv_args.mla_source_layer_ids = low_ratio_sources or None
     kv_args.kv_packable = _nixl_kv_packable(owner_view, draft_token_to_kv_pool)
     for entry in storage.wire_entries():
         region = storage.regions(entry.sub_pool, part=entry.part)
@@ -2090,7 +2067,9 @@ def _token_kv_view(token_to_kv_pool):
     return token_to_kv_pool.layer_router.wrapped_view() or token_to_kv_pool
 
 
-def get_dsv41_spec_layout(kv_args: KVArgs) -> Optional[dict]:
+def get_dsv41_spec_layout(
+    kv_args: KVArgs, *, legacy_layer_ids: bool = False
+) -> Optional[dict]:
     """Describe the positional transfer layout without pool capacities or pointers."""
     ratios = getattr(kv_args, "mla_compression_ratios", None) or []
     if 2 not in ratios or str(get_spec().speculative_algorithm).upper() != "DSPARK":
@@ -2116,10 +2095,7 @@ def get_dsv41_spec_layout(kv_args: KVArgs) -> Optional[dict]:
     return {
         "num_draft_tokens": get_spec().speculative_num_draft_tokens,
         "compression_ratios": list(ratios),
-        # NPU PP1 keeps the legacy bootstrap representation (no per-layer ids)
-        # so a mixed-version P/D pair still completes the handshake. The real
-        # ids travel in KVArgsRegisterInfo and drive entry pairing there.
-        "kv_layer_ids": [] if is_npu() else list(kv_args.kv_layer_ids),
+        "kv_layer_ids": [] if legacy_layer_ids else list(kv_args.kv_layer_ids),
         "kv_item_lens": list(kv_args.kv_item_lens),
         "state_types": [state_type.value for state_type in kv_args.state_types],
         "state_item_lens": [list(items) for items in kv_args.state_item_lens],

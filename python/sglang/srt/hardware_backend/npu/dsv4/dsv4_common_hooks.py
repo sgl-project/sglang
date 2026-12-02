@@ -28,8 +28,68 @@ from typing import TYPE_CHECKING
 
 import torch
 
+from sglang.srt.distributed.utils import get_pp_indices
+
 if TYPE_CHECKING:
     from sglang.srt.managers.schedule_batch import Req, ScheduleBatch
+
+
+def validate_dsv41_pp_partition(
+    hf_config,
+    *,
+    pp_size: int,
+    language_model_only: bool,
+) -> None:
+    """Raise when a PP split would break DSV4.1's per-stage shared state."""
+    if pp_size <= 1:
+        return
+    num_hidden_layers = int(hf_config.num_hidden_layers)
+
+    vision_layers = int(hf_config.vision_n_layers or 0)
+    if vision_layers > 0 and not language_model_only:
+        raise ValueError(
+            "DeepSeek-V4.1 pipeline parallelism requires --language-model-only "
+            f"today: this checkpoint carries a {vision_layers}-layer vision "
+            "tower, and the vision path rejects PP at model build. Use "
+            "--language-model-only or a text-only checkpoint."
+        )
+
+    ranges = []
+    for rank in range(pp_size):
+        start, end = get_pp_indices(num_hidden_layers, rank, pp_size)
+        if start >= end:
+            raise ValueError(f"PP stage {rank} has an empty layer range [{start}, {end})")
+        ranges.append((start, end))
+
+    ratios = list(hf_config.compress_ratios or ())
+    ratios.extend([0] * (num_hidden_layers - len(ratios)))
+
+    def check_sources(field: str, label: str) -> None:
+        sources = set(map(int, getattr(hf_config, field, None) or ()))
+        nearest = dict.fromkeys((1, 2))
+        for rank, (start, end) in enumerate(ranges):
+            for layer in range(start, end):
+                ratio = ratios[layer]
+                if ratio not in nearest:
+                    continue
+                if layer in sources:
+                    nearest[ratio] = layer
+                    continue
+                source = nearest[ratio]
+                if source is None or source < start:
+                    raise ValueError(
+                        f"PP stage {rank} [{start}, {end}) needs a local {label} "
+                        f"for layer {layer} (ratio {ratio}, source {source})"
+                    )
+
+    check_sources("kv_source_layer_ids", "kv_source")
+    check_sources("index_source_layer_ids", "index source")
+
+    candidate = int(hf_config.candidate_source_layer_id)
+    if 0 <= candidate < ranges[-1][0]:
+        raise ValueError(
+            f"Candidate source layer {candidate} must be on the last PP stage"
+        )
 
 
 def maybe_write_dsv4_extend(

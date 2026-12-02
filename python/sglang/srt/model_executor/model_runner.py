@@ -998,6 +998,8 @@ class ModelRunner:
         )
 
     def get_pp_proxy_hc_pre_width(self) -> int:
+        if self.is_draft_worker:
+            return 0
         return misc_utils.resolve_pp_proxy_hc_pre_width(
             model_config=self.model_config,
         )

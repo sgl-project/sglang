@@ -157,7 +157,6 @@ def _low_ratio_backend(*, ratios=(1, 2), window=128):
         r in (1, 2) for r in backend._dsv4_compress_ratios
     )
     # Non-PP layout: every layer of this stub model is on the stage.
-    backend._dsv4_stage_layer_ids = frozenset(range(len(backend._dsv4_compress_ratios)))
     backend._dsv4_sliding_window_size = window
     backend._dsv4_q_head_num = 64
     backend._dsv4_head_dim = 512
@@ -579,24 +578,37 @@ class TestPdBufferEnumeration(unittest.TestCase):
     def test_each_ratio_registers_its_kv_then_index_k_then_index_scale(self):
         page_size = 256
         (ptrs, lens, items), kv_pools, index_pools = self._pool(
-            ratios=(1, 2), page_size=page_size, kv_layers=2, index_layers=1
+            ratios=(1, 2), page_size=page_size, kv_layers=2, index_layers=2
         )
+        pool = SimpleNamespace(
+            c4_kv_pool=None,
+            kv_pools=kv_pools,
+            sources_by_ratio={1: [20, 26], 2: [2, 8]},
+            _indexer_pool=index_pools.__getitem__,
+        )
+        self.assertEqual(
+            dsv4_memory_pool.DSV4NPUTokenToKVPool.get_kv_layer_ids(pool),
+            [20, 26] * 3 + [2, 8] * 3,
+        )
+        ratio2_scales = index_pools[2].index_scale_buffer
+        index_pools[2].index_scale_buffer = [torch.empty(0), torch.empty(0)]
+        self.assertEqual(
+            dsv4_memory_pool.DSV4NPUTokenToKVPool.get_kv_layer_ids(pool),
+            [20, 26] * 3 + [2, 8] * 2,
+        )
+        index_pools[2].index_scale_buffer = ratio2_scales
         index_pages = page_size // DSV41_INDEX_PAGE_SIZE
         # Ratio 1 first (KV, K, scale), then ratio 2 -- the fixed order both PD
         # peers derive from the shared compression config. Ratio-1 compressed KV
         # item is one physical page; ratio 2 pages at half the full page.
         self.assertEqual(
             items,
-            [
-                page_size * 320,
-                page_size * 320,
-                DSV41_INDEX_PAGE_SIZE * 64 * index_pages,
-                DSV41_INDEX_PAGE_SIZE * 4 * index_pages,
-                (page_size // 2) * 320,
-                (page_size // 2) * 320,
-                DSV41_INDEX_PAGE_SIZE * 64 * (index_pages // 2),
-                DSV41_INDEX_PAGE_SIZE * 4 * (index_pages // 2),
-            ],
+            [page_size * 320] * 2
+            + [DSV41_INDEX_PAGE_SIZE * 64 * index_pages] * 2
+            + [DSV41_INDEX_PAGE_SIZE * 4 * index_pages] * 2
+            + [(page_size // 2) * 320] * 2
+            + [DSV41_INDEX_PAGE_SIZE * 64 * (index_pages // 2)] * 2
+            + [DSV41_INDEX_PAGE_SIZE * 4 * (index_pages // 2)] * 2,
         )
         for buf, ptr in zip(
             (

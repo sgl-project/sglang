@@ -115,16 +115,11 @@ def resolve_pp_proxy_hc_pre_width(*, model_config: ModelConfig) -> int:
 
 
 def validate_pp_proxy_mhc_pre(*, pp_proxy_tensors: Any, width: int) -> None:
-    """Reject a live proxy that cannot refresh a captured ``mhc_pre`` buffer.
-
-    The graph runners copy only the keys the live proxy carries, so a missing
-    or malformed ``mhc_pre`` (or a missing ``hidden_states``) would silently
-    replay the previous batch's rows. ``None`` stays valid: a draft runner
-    keeps its own singleton PP group and never consumes the target stage's
-    proxy, and a target stage without one fails its own model-level check.
-    """
-    if pp_proxy_tensors is None or width <= 0:
+    """Validate the live rows before graph replay copies them."""
+    if width <= 0:
         return
+    if pp_proxy_tensors is None:
+        raise ValueError("This PP stage requires a proxy carrying 'mhc_pre'")
     tensors = pp_proxy_tensors.tensors
     pre = tensors.get("mhc_pre")
     if pre is None:

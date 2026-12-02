@@ -724,51 +724,6 @@ class DSV4NPUTokenToKVPool(DeepSeekV4TokenToKVPool):
 
         return data_ptrs, data_lens, item_lens
 
-    def get_main_kv_layer_ids(self) -> List[int]:
-        """Global layer id for each entry of :meth:`get_contiguous_buf_infos`.
-
-        A PP prefill stage holds disjoint ratio groups, so PD must pair these
-        entries by layer id instead of by position. The order mirrors the
-        export exactly: the C4 group (KV, index K, index scale) when the model
-        has it, then each low-ratio group (KV, index K, index scale), skipping
-        the empty A3 index scales the export skips.
-        """
-        layer_ids: List[int] = []
-
-        def extend_group(layers: List[int], buffers) -> None:
-            assert len(buffers) == len(layers), (
-                "KV buffer count does not match its layer ids: "
-                f"{len(buffers)} buffers for {len(layers)} layers"
-            )
-            layer_ids.extend(layers)
-
-        if self.c4_kv_pool is not None:
-            c4_layers = list(self.sources_by_ratio.get(4, ()))
-            indexer_pool = self._indexer_pool(4)
-            extend_group(c4_layers, self.c4_kv_pool.kv_buffer)
-            extend_group(c4_layers, indexer_pool.index_k_buffer)
-            extend_group(c4_layers, indexer_pool.index_scale_buffer)
-
-        for ratio in NPUDSV4KVLayout.COMPRESSED_RATIOS:
-            kv_pool = self.kv_pools.get(ratio)
-            if kv_pool is None:
-                continue
-            sources = list(self.sources_by_ratio.get(ratio, ()))
-            extend_group(sources, kv_pool.kv_buffer)
-            indexer_pool = self._indexer_pool(ratio)
-            assert (
-                len(indexer_pool.index_k_buffer)
-                == len(sources)
-                == len(indexer_pool.index_scale_buffer)
-            ), "indexer buffer count does not match its source layers"
-            for buf, layer_id in zip(
-                (*indexer_pool.index_k_buffer, *indexer_pool.index_scale_buffer),
-                sources * 2,
-            ):
-                if buf.numel():
-                    layer_ids.append(layer_id)
-        return layer_ids
-
     def get_state_buf_infos(self) -> Tuple[List[int], List[int], List[int]]:
         """SWA KV, C4 attention state, then C4 indexer state, all SWA-page indexed."""
         buffers = self.swa_kv_pool.kv_buffer
@@ -800,18 +755,43 @@ class DSV4NPUTokenToKVPool(DeepSeekV4TokenToKVPool):
 
     def get_kv_layer_ids(self) -> List[int]:
         """Global layer id per main PD buffer, in registration order."""
-        if self.c4_kv_pool is None:
-            return []
-        c4_ids = self.sources_by_ratio.get(4, [])
-        indexer_pool = self._indexer_pool(4)
         ids: List[int] = []
-        for buffers in (
-            self.c4_kv_pool.kv_buffer,
-            indexer_pool.index_k_buffer,
-            indexer_pool.index_scale_buffer,
-        ):
-            ids.extend(layer_id for _, layer_id in zip(buffers, c4_ids))
+        if self.c4_kv_pool is not None:
+            c4_ids = self.sources_by_ratio.get(4, [])
+            indexer_pool = self._indexer_pool(4)
+            for buffers in (
+                self.c4_kv_pool.kv_buffer,
+                indexer_pool.index_k_buffer,
+                indexer_pool.index_scale_buffer,
+            ):
+                ids.extend(layer for _, layer in zip(buffers, c4_ids))
+
+        for ratio in NPUDSV4KVLayout.COMPRESSED_RATIOS:
+            pool = self.kv_pools.get(ratio)
+            if pool is None:
+                continue
+            layers = self.sources_by_ratio[ratio]
+            indexer = self._indexer_pool(ratio)
+            ids.extend(
+                layer for _, layer in zip(pool.kv_buffer, layers, strict=True)
+            )
+            for buffers in (indexer.index_k_buffer, indexer.index_scale_buffer):
+                ids.extend(
+                    layer
+                    for layer, buf in zip(layers, buffers, strict=True)
+                    if buf.numel()
+                )
         return ids
+
+    def request_state_wire_layer_ids(self) -> Optional[List[int]]:
+        if 2 not in self.compression_ratios:
+            return None
+        # An empty stage keeps its position in the PD state list.
+        return [
+            layer
+            for layer, pool in enumerate(self.compress_state_pools)
+            if pool is not None and pool.request_scoped
+        ]
 
     def get_c128_layer_ids(self) -> List[int]:
         if self.c128_kv_pool is None:
