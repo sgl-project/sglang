@@ -5,9 +5,6 @@ import time
 import warnings
 from typing import Dict, List, Optional, Union
 
-import aiohttp
-import msgspec
-import msgspec.structs
 import requests
 
 from sglang.lang.backend.base_backend import BaseBackend
@@ -379,6 +376,8 @@ class Runtime:
             *args: Additional arguments passed to ServerArgs.
             **kwargs: Additional keyword arguments passed to ServerArgs.
         """
+        import msgspec.structs
+
         # We delay the import of any `sglang.srt` components in `sglang.lang`, so users can run
         # client code without installing SRT server and its dependency if they want.
         from sglang.srt.entrypoints.http_server import launch_server
@@ -485,6 +484,8 @@ class Runtime:
         sampling_params: Optional[Dict] = None,
         session_id: Optional[str] = None,
     ):
+        import aiohttp
+
         if self.server_args.skip_tokenizer_init:
             json_data = {
                 "input_ids": prompt,
@@ -560,6 +561,8 @@ class Runtime:
         return json.dumps(response.json())
 
     async def get_server_info(self):
+        import aiohttp
+
         async with aiohttp.ClientSession() as session:
             async with session.get(f"{self.url}/server_info") as response:
                 if response.status == 200:
