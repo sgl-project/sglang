@@ -516,8 +516,14 @@ class Flux2PipelineConfig(FluxPipelineConfig):
     postprocess_text_funcs: tuple[Callable[[str], str], ...] = field(
         default_factory=lambda: (flux2_postprocess_text,)
     )
-    # Must match what postprocess_text_funcs reads.
-    text_encoder_output_layers: tuple[int, ...] = FLUX2_TEXT_ENCODER_OUTPUT_LAYERS
+
+    # The hidden states postprocess_text_funcs reads; the loader drops the
+    # layers after them. A read-only property rather than a field, so a
+    # pipeline config file cannot change the pruning without the postprocess.
+    @property
+    def text_encoder_output_layers(self) -> tuple[int, ...]:
+        return FLUX2_TEXT_ENCODER_OUTPUT_LAYERS
+
     vae_config: VAEConfig = field(default_factory=Flux2VAEConfig)
     text_encoder_extra_args: list[dict] = field(
         default_factory=lambda: [
@@ -844,7 +850,10 @@ class Flux2KleinPipelineConfig(Flux2PipelineConfig):
     postprocess_text_funcs: tuple[Callable[[str], str], ...] = field(
         default_factory=lambda: (flux2_klein_postprocess_text,)
     )
-    text_encoder_output_layers: tuple[int, ...] = FLUX2_KLEIN_TEXT_ENCODER_OUTPUT_LAYERS
+
+    @property
+    def text_encoder_output_layers(self) -> tuple[int, ...]:
+        return FLUX2_KLEIN_TEXT_ENCODER_OUTPUT_LAYERS
 
     def tokenize_prompt(self, prompts: list[str], tokenizer, tok_kwargs) -> dict:
         if prompts and isinstance(prompts[0], list):

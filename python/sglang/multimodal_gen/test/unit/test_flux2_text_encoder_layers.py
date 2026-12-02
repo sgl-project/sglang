@@ -53,6 +53,20 @@ def test_postprocess_reads_exactly_the_declared_layers(config_cls):
     torch.testing.assert_close(out, expected, rtol=0, atol=0)
 
 
+@pytest.mark.parametrize("config_cls", FLUX2_CONFIGS)
+def test_config_file_cannot_change_the_read_layers(config_cls):
+    # The loader prunes to these layers while postprocess_text_funcs still
+    # reads its own, so a pipeline config file must not be able to set them.
+    config = config_cls()
+    layers = config.text_encoder_output_layers
+
+    config.update_pipeline_config({"text_encoder_output_layers": [1, 2, 3]})
+
+    assert config.text_encoder_output_layers == layers
+    with pytest.raises(AttributeError):
+        config.text_encoder_output_layers = (1, 2, 3)
+
+
 def test_flux1_does_not_declare_output_layers():
     assert getattr(FluxPipelineConfig(), "text_encoder_output_layers", None) is None
 
