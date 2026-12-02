@@ -12,6 +12,9 @@ register_cpu_ci(est_time=11, suite="base-a-test-cpu")
 
 
 class _TakesMaxTokens:
+    small_m_mtpr = 512
+    large_m_available = False
+
     def forward(self, x, wts, ids, *, slice_output=True, max_tokens=None):
         pass
 
@@ -74,6 +77,9 @@ def test_idle_flash_rank_enters_with_the_widest_rank_bound(monkeypatch, no_prefi
     seen = {}
 
     class Op:
+        small_m_mtpr = 512
+        large_m_available = False
+
         def forward(self, x, wts, ids, *, slice_output=True, max_tokens=None):
             seen.update(rows=x.shape[0], max_tokens=max_tokens)
             return x
@@ -88,11 +94,14 @@ def test_idle_flash_rank_enters_with_the_widest_rank_bound(monkeypatch, no_prefi
             num_experts_per_tok=6,
             moe_intermediate_size=_FLASH[1],
             swiglu_limit=0.0,
+            num_hidden_layers=43,
         ),
         num_fused_shared_experts=0,
         experts=SimpleNamespace(num_experts=_FLASH[2]),
         routed_scaling_factor=1.0,
         routed_scaling_factor_fused_in_topk=True,
+        layer_id=0,
+        is_nextn=False,
     )
     mega._run_mega_routed(moe, torch.zeros(0, _FLASH[0]), None, None)
     assert seen == {"rows": 0, "max_tokens": 16384}
@@ -114,6 +123,54 @@ def test_graph_capture_passes_max_tokens_as_eager_does(monkeypatch, no_prefill_c
 def test_all_idle_ranks_keep_the_staged_route(monkeypatch, no_prefill_cp):
     monkeypatch.setattr(f"{_MEGA}.get_dp_global_num_tokens", lambda: [0, 0])
     assert _row_bound_kwargs(_TakesMaxTokens(), 0, 8192) == {}
+
+
+def test_each_layer_selects_its_layer_id_as_large_input_slot():
+    import sglang.srt.layers.moe.mega_moe_flydsl as mega
+
+    selected = []
+
+    class Large(_TakesMaxTokens):
+        large_m_available = True
+
+        def select_layer_state(self, slot):
+            selected.append(slot)
+
+    class Staged(_TakesMaxTokens):
+        def select_layer_state(self, slot):
+            pytest.fail("no large-input route")
+
+    for layer_id in (3, 7, 3):
+        mega._select_layer_slot(Large(), layer_id)
+    assert selected == [3, 7, 3]
+    mega._select_layer_slot(Staged(), 7)
+
+
+def test_mtp_layer_takes_a_slot_past_the_target_stack():
+    import sglang.srt.layers.moe.mega_moe_flydsl as mega
+
+    config = SimpleNamespace(num_hidden_layers=43)
+    target = SimpleNamespace(config=config, layer_id=0, is_nextn=False)
+    mtp = SimpleNamespace(config=config, layer_id=0, is_nextn=True)
+    assert mega._layer_slot(target) == 0
+    assert mega._layer_slot(mtp) == 43
+    # Within the slots the instance is built with.
+    assert mega._layer_slot(mtp) < 43 + mega._MTP_LAYER_SLOTS
+
+
+def test_older_aiter_keeps_its_single_large_input_slot():
+    import sglang.srt.layers.moe.mega_moe_flydsl as mega
+
+    class OneSlot(_NoRowBound):
+        # Built from AITER_MEGA_LARGE_M with the default single slot.
+        large_m_available = True
+
+        def select_layer_state(self, slot):
+            pytest.fail("the instance was not built with a slot per layer")
+
+    mega._select_layer_slot(OneSlot(), 7)
+    # Before the large-input route there is no large_m_available to read.
+    mega._select_layer_slot(_NoRowBound(), 7)
 
 
 def test_max_tokens_is_the_dp_max_even_when_local_rows_exceed_it(
@@ -154,6 +211,48 @@ def test_fused_route_detection(kwargs, small, large, fused):
 
     op = SimpleNamespace(small_m_mtpr=small, large_m_available=large)
     assert mega._takes_fused_route(op, kwargs) is fused
+
+
+@pytest.mark.parametrize("op, routed", [(_TakesMaxTokens, True), (_NoRowBound, False)])
+def test_routed_aiter_builds_layer_slots_and_preloads(monkeypatch, op, routed):
+    import sglang.srt.layers.moe.mega_moe_flydsl as mega
+
+    built, preloaded = [], []
+
+    class Op(op):
+        def __init__(self, **kwargs):
+            built.append(kwargs)
+
+        def preload_aot_bundles(self):
+            preloaded.append(self)
+
+    backend = SimpleNamespace(op=Op)
+    monkeypatch.setattr(mega, "_MEGA_MOE_INSTANCE", {})
+    monkeypatch.setattr(mega, "_import_aiter_megamoe", lambda: backend)
+    monkeypatch.setattr(mega, "_ensure_mori_shmem", lambda: None)
+    monkeypatch.setattr(mega, "_ep_rank_world", lambda: (0, 4))
+    monkeypatch.setattr(mega, "_capacities", lambda: (8192,))
+    monkeypatch.setattr(mega, "get_is_capture_mode", lambda: True)
+    layer = SimpleNamespace(
+        _mega_w1=None, _mega_w1_scale=None, _mega_w2=None, _mega_w2_scale=None
+    )
+    mega._get_or_build_mega_moe(
+        layer,
+        model_dim=_FLASH[0],
+        inter_dim=_FLASH[1],
+        experts=_FLASH[2],
+        topk=6,
+        quant="a8w4",
+        swiglu_limit=0.0,
+        mtpr=8192,
+        num_layers=43,
+    )
+    assert built[0].get("routed") == (True if routed else None)
+    assert built[0].get("large_m_state_slots") == (43 + 1 if routed else None)
+    # The small-input capacities are aiter's to choose.
+    assert "small_m_mtprs" not in built[0]
+    # Every built instance loads all its routes' kernels before serving.
+    assert len(preloaded) == len(built) == 1
 
 
 def test_fused_route_does_not_overlap_the_shared_experts(monkeypatch):
@@ -200,6 +299,7 @@ def test_overlap_follows_the_route_of_the_plan_the_call_runs(
             num_experts_per_tok=6,
             moe_intermediate_size=_FLASH[1],
             swiglu_limit=0.0,
+            num_hidden_layers=43,
         ),
         num_fused_shared_experts=0,
         experts=SimpleNamespace(num_experts=_FLASH[2]),

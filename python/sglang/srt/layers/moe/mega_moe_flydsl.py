@@ -35,6 +35,9 @@ logger = logging.getLogger(__name__)
 _MORI_SHMEM_READY = False
 _MEGA_MOE_INSTANCE: dict = {}
 _is_gfx1250 = is_gfx1250_supported()
+# Large-input slots past the target stack's: an MTP stack shares its instance and
+# has one layer.
+_MTP_LAYER_SLOTS = 1
 
 
 def _import_aiter_megamoe():
@@ -166,6 +169,22 @@ def _row_bound_kwargs(mega, run_tokens: int, mtpr: int) -> dict[str, int]:
     return {"max_tokens": rows}
 
 
+def _layer_slot(moe) -> int:
+    """This layer's large-input protocol slot: its layer_id, and past the target
+    stack's slots for a layer of an MTP stack, whose layer_ids restart at 0."""
+    if moe.is_nextn:
+        return moe.config.num_hidden_layers + moe.layer_id
+    return moe.layer_id
+
+
+def _select_layer_slot(mega, slot: int) -> None:
+    """Point a shared instance's large-input route at a layer's protocol slot."""
+    # Only a build that routes per call was sized with a slot per layer; older aiter
+    # builds hold a single slot, or have no large-input route at all.
+    if _routes_per_call(type(mega)) and mega.large_m_available:
+        mega.select_layer_state(slot)
+
+
 def _takes_fused_route(mega, forward_kwargs: dict[str, int]) -> bool:
     """Whether aiter routes this call to a small- or large-input kernel."""
     max_tokens = forward_kwargs.get("max_tokens")
@@ -270,6 +289,7 @@ def _get_or_build_mega_moe(
     quant: str,
     swiglu_limit: float,
     mtpr: int,
+    num_layers: int,
 ):
     rank, world = _ep_rank_world()
     shape_key = (rank, world, model_dim, inter_dim, experts, topk, quant, swiglu_limit)
@@ -278,6 +298,17 @@ def _get_or_build_mega_moe(
         return mega
     _ensure_mori_shmem()
     backend = _import_aiter_megamoe()
+    extra = {}
+    if _routes_per_call(backend.op):
+        # routed builds every fused route the layout and capacity support.
+        extra["routed"] = True
+        # Slots cost memory only on a capacity that builds the large-input route.
+        extra["large_m_state_slots"] = num_layers + _MTP_LAYER_SLOTS
+    else:
+        logger.warning(
+            "Aiter MegaMoE: this aiter's MegaMoEV2.forward takes no max_tokens, so "
+            "every call runs the staged route"
+        )
     # Construction synchronizes the device and barriers every EP rank, so all
     # capacities are built together on the first (eager) call, in the same order
     # on every rank: a capacity first used later could be inside graph capture.
@@ -299,7 +330,11 @@ def _get_or_build_mega_moe(
             w2_scale=layer._mega_w2_scale,
             max_tok_per_rank=capacity,
             swiglu_limit=swiglu_limit,
+            **extra,
         )
+        # Load every route's kernels now, on every rank together: a first-use load
+        # mid-serving stalls the peers already waiting inside a MegaMoE kernel.
+        _MEGA_MOE_INSTANCE[key].preload_aot_bundles()
         logger.info("Aiter MegaMoE: built capacity max_tok_per_rank=%d", capacity)
     return _MEGA_MOE_INSTANCE[(*shape_key, mtpr)]
 
@@ -482,6 +517,7 @@ def _mega_call_plan(moe: DeepseekV2MoE, num_rows: int, forward_batch):
         quant=envs.SGLANG_AMD_FLYDSL_MEGA_QUANT.get() or "a8w4",
         swiglu_limit=float(getattr(moe.config, "swiglu_limit", 0.0) or 0.0),
         mtpr=selected_mtpr,
+        num_layers=moe.config.num_hidden_layers,
     )
     forward_kwargs = _row_bound_kwargs(mega, num_rows, selected_mtpr)
     return mega, selected_mtpr, forward_kwargs
@@ -584,6 +620,7 @@ def _run_mega_routed(
             f"Aiter MegaMoE local tokens {x_in.shape[0]} exceed MTPR {selected_mtpr}"
         )
         _swap_layer_weights(mega, moe.experts)
+        _select_layer_slot(mega, _layer_slot(moe))
         output = mega.forward(
             x_in, topk_weights, topk_ids, slice_output=False, **forward_kwargs
         )[:num_tokens]

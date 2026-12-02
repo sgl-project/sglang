@@ -25,6 +25,7 @@ DECODE = 512
 EXPERTS = 384
 TOPK = 6
 HIDDEN = 8
+NUM_LAYERS = 43
 
 
 def _layer(value=0):
@@ -73,12 +74,26 @@ def runtime(monkeypatch):
     monkeypatch.setitem(sys.modules, utils.__name__, utils)
 
     class FakeMegaMoEV2:
+        """The surface of aiter's MegaMoEV2 that mega_moe_flydsl drives."""
+
+        small_m_mtpr = 512
+
         def __init__(self, **kwargs):
             assert not torch.cuda.is_current_stream_capturing()
             self.rank = kwargs["rank"]
             self.capacity = kwargs["max_tok_per_rank"]
+            self.state_slots = kwargs.get("large_m_state_slots", 1)
+            self.large_m_available = (
+                bool(kwargs.get("routed")) and self.capacity > self.small_m_mtpr
+            )
             state.events.append(("build", self.rank, self.capacity))
             state.instances[self.rank, self.capacity] = self
+
+        def preload_aot_bundles(self):
+            pass
+
+        def select_layer_state(self, slot):
+            assert 0 <= slot < self.state_slots
 
         def forward(self, x, weights, ids, *, slice_output=True, max_tokens=None):
             # aiter raises on a bound its own rows or its capacity do not fit.
@@ -118,13 +133,16 @@ def runtime(monkeypatch):
                 num_experts_per_tok=TOPK,
                 moe_intermediate_size=HIDDEN,
                 swiglu_limit=0.0,
+                num_hidden_layers=NUM_LAYERS,
             ),
             num_fused_shared_experts=0,
             experts=state.layer if layer is None else layer,
             gate=lambda h, forward_batch=None: torch.zeros(h.shape[0], EXPERTS),
             topk=topk,
             is_hash=False,
-            layer_id=0,
+            # The last layer: its large-input slot exists only if the build sized them.
+            layer_id=NUM_LAYERS - 1,
+            is_nextn=False,
             routed_scaling_factor=1.0,
             routed_scaling_factor_fused_in_topk=True,
         )
