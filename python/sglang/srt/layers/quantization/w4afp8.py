@@ -36,16 +36,6 @@ _FLASHINFER_WEIGHT_UPDATE_ERROR = (
     "its expert weights are reordered and interleaved after loading. "
     "Restart with --moe-runner-backend cutlass to use online weight updates."
 )
-_flashinfer_moe_enabled = False
-
-
-def flashinfer_w4afp8_weight_update_error() -> Optional[str]:
-    """Why online weight updates must be refused, or None.
-
-    Set while building the model on every rank, including pipeline stages that
-    hold no MoE layer, so all ranks reject an update before any weight is written.
-    """
-    return _FLASHINFER_WEIGHT_UPDATE_ERROR if _flashinfer_moe_enabled else None
 
 
 class W4AFp8Config(QuantizationConfig):
@@ -116,8 +106,10 @@ class W4AFp8Config(QuantizationConfig):
         from sglang.srt.layers.moe.utils import get_moe_runner_backend
 
         if get_moe_runner_backend().is_flashinfer_cutlass():
-            global _flashinfer_moe_enabled
-            _flashinfer_moe_enabled = True
+            # Mark every layer this config builds, not only the MoE layers, so a
+            # pipeline stage holding only dense layers rejects online updates too,
+            # while a draft model built from another config does not.
+            layer._derived_weight_cache_error = _FLASHINFER_WEIGHT_UPDATE_ERROR
 
         if isinstance(layer, LinearBase):
             if is_layer_skipped(prefix, self.ignored_layers):
@@ -476,7 +468,11 @@ class W4AFp8MoEMethod(FusedMoEMethodBase):
                 raise ValueError(
                     "FlashInfer W4AFP8 activation scales must be finite and positive."
                 )
-            setattr(layer, name, Parameter(scale, requires_grad=False))
+            # Rank-wide: with one local expert its shape still matches EPLB's
+            # per-expert filter, so keep it out of expert migration.
+            param = Parameter(scale, requires_grad=False)
+            param._sglang_require_global_experts = True
+            setattr(layer, name, param)
         # Derived scales are registered parameters so presharded loads restore
         # them in place and CPU offload stages them with the weights. They are
         # rank-wide, not per local expert, so EPLB must not migrate them.
@@ -490,7 +486,11 @@ class W4AFp8MoEMethod(FusedMoEMethodBase):
             ("w13_alpha", a1.expand(experts)),
             ("w2_alpha", a2.expand(experts)),
         ):
-            param = Parameter(value.contiguous(), requires_grad=False)
+            # Copy: expand() to the same size returns the input's own storage.
+            param = Parameter(
+                value.clone(memory_format=torch.contiguous_format),
+                requires_grad=False,
+            )
             param._sglang_require_global_experts = True
             layer.register_parameter(name, param)
         self._flashinfer_no_zeros = torch.empty(
