@@ -1386,7 +1386,7 @@ def instanttensor_weights_iterator(
     """Iterate over Safetensors weights with InstantTensor.
 
     Tensors whose whole name matches `host_tensor_pattern` are not staged on the
-    device: they follow the others as views of the mapped files.
+    device: they come first, as views of the mapped files.
     """
     if current_platform.device_type != "cuda":
         raise ValueError(
@@ -1427,13 +1427,15 @@ def instanttensor_weights_iterator(
         kwargs["backend"] = [available[name] for name in names]
 
     # An explicit tensor_filter is the caller's own selection and is left alone.
-    read_on_host = host_tensor_pattern is not None and "tensor_filter" not in kwargs
-    if read_on_host:
+    if host_tensor_pattern is not None and "tensor_filter" not in kwargs:
         _check_instanttensor_filters_collectively()
         kwargs.update(
             tensor_filter=[rf"(?!(?:{host_tensor_pattern})\Z).*"],
             tensor_name_match_mode="regex",
         )
+        # First: a model loads host tensors in background threads (should_async_load),
+        # so their rows are read while InstantTensor stages the rest.
+        yield from _mapped_safetensors_tensors(hf_weights_files, host_tensor_pattern)
 
     distributed = torch.distributed.is_initialized()
     if load_group is _DEFAULT_LOAD_GROUP:
@@ -1462,9 +1464,6 @@ def instanttensor_weights_iterator(
         if load_comm_group is not None:
             torch.cuda.current_stream().synchronize()
             torch.distributed.destroy_process_group(load_comm_group)
-
-    if read_on_host:
-        yield from _mapped_safetensors_tensors(hf_weights_files, host_tensor_pattern)
 
 
 def _check_instanttensor_filters_collectively() -> None:

@@ -302,6 +302,15 @@ class TestInstantTensorHostTensors(CustomTestCase):
         for name, tensor in loaded:
             self.assertTrue(torch.equal(tensor, self.values[name]), name)
 
+    def test_host_tensors_come_before_the_staged_ones(self):
+        """A model copies host tensors in background threads and goes on; after
+        the staged tensors, the two reads would not overlap."""
+        names = [
+            name
+            for name, _ in self._load(host_tensor_pattern=ENGRAM_TABLE_TENSOR_PATTERN)
+        ]
+        self.assertEqual(set(names[: len(self.TABLES)]), self.TABLES)
+
     def test_explicit_tensor_filter_is_left_alone(self):
         """A caller's own tensor_filter stays the whole selection: nothing is
         added to it and nothing is read beside it."""

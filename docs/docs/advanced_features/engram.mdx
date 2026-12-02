@@ -94,7 +94,7 @@ all-reduce.
   With `replication` `none`, each rank maps its shard with 2 MiB transparent huge pages and logs
   the coverage it got; without them, lookups are several times slower. With
   `--load-format instanttensor` the tables are not staged on the GPU: each rank reads its rows
-  from the mapped checkpoint files, after InstantTensor has loaded the other weights. This needs
+  from the mapped checkpoint files, while InstantTensor loads the other weights. This needs
   `instanttensor>=0.2.3`; a `tensor_filter` of your own in `--model-loader-extra-config` turns it
   off.
 - **`replication` `per_node`**: one shared memory file per TP group, which the other ranks open
