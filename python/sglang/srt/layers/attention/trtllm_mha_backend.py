@@ -18,6 +18,7 @@ from dataclasses import dataclass
 from functools import lru_cache
 from typing import TYPE_CHECKING, Optional, Sequence
 
+import msgspec
 import torch
 
 from sglang.kernels.ops.attention.trtllm_mha_graph_metadata import (
@@ -100,8 +101,7 @@ TRTLLM_MHA_DECODE_MAX_SPLIT_COST = 0.85
 TRTLLM_MHA_DECODE_MIN_REORDER_SPEEDUP = 1.02
 
 
-@dataclass(frozen=True)
-class TRTLLMMHACudaGraphVariant:
+class TRTLLMMHACudaGraphVariant(msgspec.Struct, frozen=True):
     seq_len_splits: int = 1
     reorder_requests: bool = False
 
@@ -345,6 +345,7 @@ class TRTLLMHAAttnBackend(FlashInferAttnBackend):
     needs_cpu_seq_lens: bool = False
 
     supports_ragged_verify_graph: bool = True
+    decode_seq_len_splits: int = 1
     decode_adaptive_scheduler: bool = False
     _decode_graph_variant = TRTLLMMHACudaGraphVariant()
     # Set in __init__ when decode length-group plans are reused within a forward.
@@ -600,7 +601,8 @@ class TRTLLMHAAttnBackend(FlashInferAttnBackend):
             adaptive_scheduler_enabled = adaptive_scheduler_env.get()
         else:
             adaptive_scheduler_enabled = (
-                torch.cuda.get_device_capability(model_runner.device) == (10, 3)
+                torch.device(self.device).type == "cuda"
+                and torch.cuda.get_device_capability(model_runner.device) == (10, 3)
                 and self.decode_seq_len_splits == 1
                 and not get_exec().overlap.enable_two_batch_overlap
                 and not get_exec().graph.disable_cuda_graph
@@ -1074,7 +1076,7 @@ class TRTLLMHAAttnBackend(FlashInferAttnBackend):
     ) -> None:
         if self.decode_split_hoist or (
             self.decode_seq_len_splits == 1
-            and not getattr(self, "decode_adaptive_scheduler", False)
+            and not self.decode_adaptive_scheduler
         ):
             return
         source["decode_seq_len_order"] = torch.empty(
@@ -1484,11 +1486,11 @@ class TRTLLMHAAttnBackend(FlashInferAttnBackend):
             if spec_info is not None:
                 # Draft Decode
                 # Here we only support topk = 1 for now.
-                metadata = self.forward_metadata
+                metadata = self.decode_cuda_graph_metadata[bs]
                 seqlen_offset = self.speculative_step_id + 1
             else:
                 # Normal Decode
-                metadata = self.forward_metadata
+                metadata = self.decode_cuda_graph_metadata[bs]
         elif forward_mode.is_target_verify():
             # Here we only support topk = 1 for now.
             metadata = self.target_verify_metadata[bs]
@@ -2097,14 +2099,22 @@ class TRTLLMHAAttnBackend(FlashInferAttnBackend):
                 )
 
         num_requests = seq_lens.shape[0]
+        # Standalone launches use the configured split count; normal forwards
+        # use their own metadata so graph variants remain local to the forward.
+        metadata = self.forward_metadata
+        seq_len_splits = (
+            self.decode_seq_len_splits
+            if metadata is None
+            else metadata.decode_seq_len_splits
+        )
         # A sliding-window layer reads at most window_left + 1 tokens per request, so
         # its requests are already balanced and length groups only add launches.
         num_splits = (
             1
             if window_left >= 0
-            else min(self.forward_metadata.decode_seq_len_splits, num_requests)
+            else min(seq_len_splits, num_requests)
         )
-        reorder_requests = self.forward_metadata.decode_reorder_requests
+        reorder_requests = metadata is not None and metadata.decode_reorder_requests
         if num_splits == 1 and not reorder_requests:
             return run_group(query, block_tables, seq_lens, out)
 
@@ -2124,7 +2134,7 @@ class TRTLLMHAAttnBackend(FlashInferAttnBackend):
 
         order = request_order
         if order is None:
-            order = torch.argsort(seq_lens)
+            order = torch.argsort(seq_lens, descending=reorder_requests)
             sorted_block_tables = block_tables.index_select(0, order)
             sorted_seq_lens = seq_lens.index_select(0, order)
         else:

@@ -31,6 +31,7 @@ from unittest import mock
 
 import torch
 
+from sglang.srt.layers.attention.base_attn_backend import AttentionBackend
 from sglang.srt.model_executor.runner import decode_cuda_graph_runner as mod
 from sglang.srt.model_executor.runner.decode_cuda_graph_runner import (
     DecodeCudaGraphRunner,
@@ -67,7 +68,8 @@ def _make_fake_self(capture_bs):
 
 
 def test_attention_graph_variant_hook_is_optional():
-    assert DecodeCudaGraphRunner._get_attention_variant_manager(object(), None) is None
+    backend = AttentionBackend()
+    assert DecodeCudaGraphRunner._get_attention_variant_manager(backend, None) is None
 
 
 def test_backend_attention_variant_keeps_model_and_logits_variants_independent():
@@ -236,7 +238,7 @@ class TestAttentionVariantSizes(CustomTestCase):
                 runner.model_runner = SimpleNamespace(
                     model=None, device="cpu", gpu_id=0
                 )
-                runner.attn_backend = SimpleNamespace()
+                runner.attn_backend = AttentionBackend()
                 runner.capture_forward_mode = None
                 runner.ragged_verify_mode = False
                 runner.attention_graph_variants = variants

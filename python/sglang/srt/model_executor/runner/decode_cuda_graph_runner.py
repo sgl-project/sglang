@@ -900,8 +900,7 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
     def _get_attention_variant_manager(
         attn_backend, forward_mode
     ) -> Optional[CudaGraphVariantManager]:
-        get_manager = getattr(attn_backend, "get_cuda_graph_variant_manager", None)
-        return get_manager(forward_mode) if get_manager is not None else None
+        return attn_backend.get_cuda_graph_variant_manager(forward_mode)
 
     @staticmethod
     def _set_backend_attention_variant(attn_backend, forward_mode, variant) -> None:
