@@ -681,10 +681,11 @@ FROM scratch AS mega_source_0
 WORKDIR /src
 
 # The GLM-5.3 release builds Mega from the commit pinned in docker/mega-release-ref.txt,
-# fetched from GLM53_MEGA_REPO. The SGL_NVIDIA_MEGA_* arguments CI passes are not used,
-# so every build of this branch gets the pinned Mega.
+# fetched from GLM53_MEGA_REPO (sgl-nvidia-mega branch glm53-agentx/consolidated holds it).
+# The SGL_NVIDIA_MEGA_* arguments CI passes are not used, so every build of this branch
+# gets the pinned Mega.
 FROM base AS mega_source_1
-ARG GLM53_MEGA_REPO="https://github.com/nvjullin/sgl-nvidia-mega.git"
+ARG GLM53_MEGA_REPO="https://github.com/sgl-project/sgl-nvidia-mega.git"
 COPY docker/mega-release-ref.txt /tmp/mega-release-ref.txt
 RUN ref="$(tr -d '[:space:]' < /tmp/mega-release-ref.txt)" \
     && { echo "${ref}" | grep -Eq '^[0-9a-f]{40}$' \
