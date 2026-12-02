@@ -182,6 +182,9 @@ class MLPSyncBatchInfo:
     decode_graph_max_seq_len: int = 0
     # 1 unless this rank's batch holds a non-greedy request (an idle rank does not vote).
     draft_all_greedy: int = 1
+    # Whether a draft graph reads the vote this step (speculative, rejection sampling);
+    # config-derived, so the same on every rank. Unused, the agreement is True as is.
+    draft_vote_used: bool = False
 
     # some gathered elements
     tp0_info_cpu: torch.Tensor = None
@@ -259,7 +262,9 @@ class MLPSyncBatchInfo:
         self.global_num_tokens_for_logprob = [self.num_tokens_for_logprob]
         self.global_attention_pairs = [self.attention_pairs]
         self.global_decode_graph_max_seq_len = self.decode_graph_max_seq_len
-        self.global_draft_all_greedy = bool(self.draft_all_greedy)
+        self.global_draft_all_greedy = (
+            bool(self.draft_all_greedy) if self.draft_vote_used else True
+        )
         self.any_health_check = self.is_health_check
         self.any_shutting_down = self.is_shutting_down
         if _ENABLE_METRICS_DP_ATTENTION:
@@ -352,7 +357,9 @@ class MLPSyncBatchInfo:
         self.global_attention_pairs = tp0_info_cpu[:, 10].tolist()
         self.any_shutting_down = bool(tp0_info_cpu[:, 11].max())
         self.global_decode_graph_max_seq_len = int(tp0_info_cpu[:, 13].max())
-        self.global_draft_all_greedy = bool(tp0_info_cpu[:, 14].min())
+        self.global_draft_all_greedy = (
+            bool(tp0_info_cpu[:, 14].min()) if self.draft_vote_used else True
+        )
         self.sync_wait_seconds = time.perf_counter() - sync_start
         if _ENABLE_METRICS_DP_ATTENTION:
             self.dp_cooperation_info = DPCooperationInfo.create(
@@ -585,19 +592,22 @@ def _local_decode_graph_max_seq_len(
     return max(req.seqlen for req in local_batch.reqs) + 2 * step_width
 
 
+def _draft_vote_used(spec_algorithm: SpeculativeAlgorithm) -> bool:
+    """Whether a draft graph reads the greedy vote: only the EAGLE draft graphs under
+    rejection sampling have a greedy and a sampling variant."""
+    return (
+        not spec_algorithm.is_none() and get_spec().speculative_use_rejection_sampling
+    )
+
+
 def _local_draft_all_greedy(
-    local_batch: Optional[ScheduleBatch], spec_algorithm: SpeculativeAlgorithm
+    local_batch: Optional[ScheduleBatch], *, vote_used: bool
 ) -> int:
     """Whether every request of this rank's batch is greedy; a rank without requests does
     not vote, so the gathered minimum is the busy ranks' agreement. Read from the
     requests: `sampling_info.facts` is only refreshed at launch, after this sync.
-    Only the EAGLE draft graphs under rejection sampling read the vote; otherwise every
-    rank votes 1 without scanning."""
-    if (
-        local_batch is None
-        or spec_algorithm.is_none()
-        or not get_spec().speculative_use_rejection_sampling
-    ):
+    Without a reader every rank votes 1 without scanning."""
+    if local_batch is None or not vote_used:
         return 1
     # top_k 1 is greedy (SamplingParams maps temperature 0 to it), as SamplingFacts.
     return int(all(req.sampling_params.top_k <= 1 for req in local_batch.reqs))
@@ -792,6 +802,7 @@ def prepare_mlp_sync_batch_raw(
         )
     skip_all_gather = should_skip_scheduler_all_gather(num_dp_ranks)
 
+    draft_vote_used = _draft_vote_used(model_runner.spec_algorithm)
     mlp_sync_info = MLPSyncBatchInfo(
         num_dp_ranks=num_dp_ranks,
         tp_size=attn_tp_size,
@@ -815,8 +826,9 @@ def prepare_mlp_sync_batch_raw(
             local_batch, model_runner.spec_algorithm
         ),
         draft_all_greedy=_local_draft_all_greedy(
-            local_batch, model_runner.spec_algorithm
+            local_batch, vote_used=draft_vote_used
         ),
+        draft_vote_used=draft_vote_used,
     )
 
     if num_dp_ranks == 1:

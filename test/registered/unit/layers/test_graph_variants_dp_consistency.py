@@ -234,28 +234,50 @@ class TestMLPSyncDecodeBound(CustomTestCase):
         )
         self.assertEqual(local(extend, eagle), 0)
 
-    def test_gathered_draft_all_greedy_is_the_minimum_over_ranks(self):
-        for votes, expected in (((1, 0, 1, 1), False), ((1, 1, 1, 1), True)):
-            infos = [
-                dataclasses.replace(self._info(0), draft_all_greedy=v) for v in votes
-            ]
-            rows = torch.cat([i._get_local_tensor("cpu") for i in infos])
-            info = dataclasses.replace(infos[0], num_dp_ranks=len(votes))
-
-            def exchange(flat, local, group, rows=rows):
-                flat.copy_(rows)
-
-            parallel = SimpleNamespace(
-                tp_group=SimpleNamespace(
-                    active_ranks_cpu=torch.ones(len(votes), dtype=torch.int32)
-                )
+    def _gather_votes(self, votes, *, vote_used):
+        infos = [
+            dataclasses.replace(
+                self._info(0), draft_all_greedy=v, draft_vote_used=vote_used
             )
-            with (
-                patch.object(dp_attn, "exchange_sync_rows", side_effect=exchange),
-                patch.object(dp_attn, "get_parallel", return_value=parallel),
-            ):
-                info.all_gather(device="cpu", group=None)
-            self.assertIs(info.global_draft_all_greedy, expected)
+            for v in votes
+        ]
+        rows = torch.cat([i._get_local_tensor("cpu") for i in infos])
+        info = dataclasses.replace(infos[0], num_dp_ranks=len(votes))
+
+        def exchange(flat, local, group):
+            flat.copy_(rows)
+
+        parallel = SimpleNamespace(
+            tp_group=SimpleNamespace(
+                active_ranks_cpu=torch.ones(len(votes), dtype=torch.int32)
+            )
+        )
+        with (
+            patch.object(dp_attn, "exchange_sync_rows", side_effect=exchange),
+            patch.object(dp_attn, "get_parallel", return_value=parallel),
+        ):
+            info.all_gather(device="cpu", group=None)
+        return info.global_draft_all_greedy
+
+    def test_gathered_draft_all_greedy_is_the_minimum_over_ranks(self):
+        self.assertIs(self._gather_votes((1, 0, 1, 1), vote_used=True), False)
+        self.assertIs(self._gather_votes((1, 1, 1, 1), vote_used=True), True)
+        # Without a reader the agreement is True without reducing the column.
+        self.assertIs(self._gather_votes((1, 0, 1, 1), vote_used=False), True)
+
+    def test_draft_vote_used(self):
+        used = dp_attn._draft_vote_used
+        eagle = SpeculativeAlgorithm.EAGLE
+        for rejection_sampling in (True, False):
+            spec = SimpleNamespace(
+                speculative_use_rejection_sampling=rejection_sampling
+            )
+            with patch.object(dp_attn, "get_spec", return_value=spec):
+                self.assertIs(used(eagle), rejection_sampling)
+        with patch.object(
+            dp_attn, "get_spec", side_effect=AssertionError("spec read without spec")
+        ):
+            self.assertFalse(used(SpeculativeAlgorithm.NONE))
 
     def test_local_draft_all_greedy(self):
         local = dp_attn._local_draft_all_greedy
@@ -270,31 +292,14 @@ class TestMLPSyncDecodeBound(CustomTestCase):
                 sampling_info=SimpleNamespace(facts=SimpleNamespace(all_greedy=True)),
             )
 
-        eagle = SpeculativeAlgorithm.EAGLE
-
-        def spec(rejection_sampling):
-            return patch.object(
-                dp_attn,
-                "get_spec",
-                return_value=SimpleNamespace(
-                    speculative_use_rejection_sampling=rejection_sampling
-                ),
-            )
-
-        with spec(True):
-            self.assertEqual(local(batch(1, 1), eagle), 1)
-            self.assertEqual(local(batch(1, 1 << 30), eagle), 0)
-            # A rank without requests does not vote.
-            self.assertEqual(local(batch(), eagle), 1)
-            self.assertEqual(local(None, eagle), 1)
+        self.assertEqual(local(batch(1, 1), vote_used=True), 1)
+        self.assertEqual(local(batch(1, 1 << 30), vote_used=True), 0)
+        # A rank without requests does not vote.
+        self.assertEqual(local(batch(), vote_used=True), 1)
+        self.assertEqual(local(None, vote_used=True), 1)
         # No draft graph reads the vote: no scan (these requests carry no params).
         unscannable = SimpleNamespace(reqs=[SimpleNamespace()])
-        with spec(False):
-            self.assertEqual(local(unscannable, eagle), 1)
-        with patch.object(
-            dp_attn, "get_spec", side_effect=AssertionError("spec read without spec")
-        ):
-            self.assertEqual(local(unscannable, SpeculativeAlgorithm.NONE), 1)
+        self.assertEqual(local(unscannable, vote_used=False), 1)
 
     def test_update_gather_batch_puts_the_bound_on_the_batch(self):
         info = self._info(1234)
