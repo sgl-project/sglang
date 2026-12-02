@@ -8,7 +8,7 @@ import logging
 from dataclasses import dataclass, fields, replace
 from typing import Any, Optional
 
-from sglang.srt.runtime_context import get_disagg, get_flags, get_platform
+from sglang.srt.runtime_context import get_disagg, get_flags, get_platform, get_spec
 
 logger = logging.getLogger(__name__)
 
@@ -96,15 +96,24 @@ def _effective_modes(
     return target, draft
 
 
-def _is_fixed_prefill(disagg: Any) -> bool:
-    return disagg.disaggregation_mode == "prefill" and not disagg.enable_pd_role_switch
+def _is_fixed_dspark_prefill(disagg: Any, algorithm: Optional[str]) -> bool:
+    # DSpark's fixed PD Prefill path skips target and draft Decode capture.
+    return (
+        algorithm == "DSPARK"
+        and disagg.disaggregation_mode == "prefill"
+        and not disagg.enable_pd_role_switch
+    )
 
 
 def initialize_ascend_ops_config(
     target_json: Optional[str], draft_json: Optional[str]
 ) -> None:
     target, draft = _effective_modes(
-        target_json, draft_json, prefill_only=_is_fixed_prefill(get_disagg())
+        target_json,
+        draft_json,
+        prefill_only=_is_fixed_dspark_prefill(
+            get_disagg(), get_spec().speculative_algorithm
+        ),
     )
     moe = get_flags().moe
     moe.moe_ascend_ops_config = target
@@ -190,7 +199,9 @@ def resolve_ascend_ops_speculative_draft(view: Any) -> dict:
         raise ValueError("The ascend_ops MoE backend is only supported on NPU.")
 
     target, draft = _effective_modes(
-        view.moe_ascend_ops_config, draft_json, prefill_only=_is_fixed_prefill(view)
+        view.moe_ascend_ops_config,
+        draft_json,
+        prefill_only=_is_fixed_dspark_prefill(view, view.speculative_algorithm),
     )
     if (
         view.speculative_algorithm == "DSPARK"
