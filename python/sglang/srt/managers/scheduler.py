@@ -93,6 +93,7 @@ from sglang.srt.configs.model_config import (
 from sglang.srt.constrained.grammar_manager import GrammarManager
 from sglang.srt.debug_utils.pr_fix_toggle import maybe_revert_pr_fix
 from sglang.srt.disaggregation import role_switch
+from sglang.srt.disaggregation.admit_cap import maybe_create_decode_admit_cap
 from sglang.srt.disaggregation.checksum import KvChecksumComputer
 from sglang.srt.disaggregation.decode import (
     DecodePreallocQueue,
@@ -1682,6 +1683,7 @@ class Scheduler(
         )
         self.disagg_decode_prealloc_queue = None
         self.disagg_decode_transfer_queue = None
+        self.disagg_decode_admit_cap = None
 
         self.disaggregation_mode = DisaggregationMode(get_disagg().disaggregation_mode)
         self.transfer_backend = TransferBackend(
@@ -1783,6 +1785,12 @@ class Scheduler(
                 num_reserved_decode_tokens=get_disagg().num_reserved_decode_tokens,
                 transfer_backend=self.transfer_backend,
                 draft_kv_ring=draft_kv_ring,
+            )
+
+            self.disagg_decode_admit_cap = maybe_create_decode_admit_cap(
+                pp_size=get_parallel().pp_size,
+                sync_groups=[self.attn_tp_cpu_group, self.attn_cp_cpu_group],
+                log_stats=get_parallel().tp_rank == 0,
             )
 
         elif self.disaggregation_mode == DisaggregationMode.PREFILL:

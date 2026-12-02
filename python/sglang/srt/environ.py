@@ -913,6 +913,10 @@ class Envs:
     # Under overlap, publish decode KV destinations one iteration later instead of
     # reading them back inline; False restores the inline publish.
     SGLANG_ENABLE_DISAGG_DECODE_DEFERRED_PUBLISH = EnvBool(True)
+    # PD decode: hold transferred requests while this many run; 0 admits as usual.
+    SGLANG_PD_DECODE_ADMIT_CAP = EnvInt(0)
+    # PD decode: admit a request held by the cap anyway after this many ms; unset: never.
+    SGLANG_PD_DECODE_ADMIT_MAX_WAIT_MS = EnvFloat(None)
 
     # ===================================================================
     # Distributed and model-parallel runtime
