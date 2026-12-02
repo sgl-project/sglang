@@ -274,7 +274,8 @@ class KVCacheEvent(
     scopes the whole request, including leading text, to its media identities.
     Routers must also honor that scope when estimating reusable prefixes.
 
-    ``EventBatch`` stays a positional array ``[ts, events, attn_dp_rank]``.
+    ``EventBatch`` stays a positional array ``[ts, events, attn_dp_rank]``; a
+    publisher with a snapshot endpoint appends ``publisher_id`` to live batches.
     """
 
 
@@ -431,6 +432,9 @@ class KVSnapshotHeader(
     cursor: int
     index: int
     total: int
+    # The id this publisher's live batches carry; a snapshot applies to the
+    # live stream only when the two match.
+    publisher_id: bytes
 
 
 class _SnapshotState(msgspec.Struct):
@@ -439,11 +443,14 @@ class _SnapshotState(msgspec.Struct):
     last_progress: float
 
 
-def _pack_batch_frame(ts: bytes, pieces: list[bytes], rank: bytes) -> bytes:
+def _pack_batch_frame(
+    ts: bytes, pieces: list[bytes], rank: bytes, publisher_id: bytes = b""
+) -> bytes:
     """msgpack bytes of ``[ts, [events...], attn_dp_rank]`` from encoded parts.
 
     Equal to encoding the ``EventBatch`` in one call. Events are encoded one
-    by one so the same bytes serve the live frame and the snapshot.
+    by one so the same bytes serve the live frame and the snapshot. A given
+    (encoded) ``publisher_id`` is appended as a fourth element.
     """
     n = len(pieces)
     if n < 16:
@@ -452,7 +459,8 @@ def _pack_batch_frame(ts: bytes, pieces: list[bytes], rank: bytes) -> bytes:
         header = b"\xdc" + n.to_bytes(2, "big")
     else:
         header = b"\xdd" + n.to_bytes(4, "big")
-    return b"".join((b"\x93", ts, header, *pieces, rank))
+    size = b"\x94" if publisher_id else b"\x93"
+    return b"".join((size, ts, header, *pieces, rank, publisher_id))
 
 
 class KVCacheShadow:
@@ -678,7 +686,11 @@ class ZmqEventPublisher(EventPublisher):
         a ``KVSnapshotHeader`` and a ``KVEventBatch`` of stores, parents
         before children. Like a replay it is sent a bounded number of
         messages per publishing step, so a large cache does not stall live
-        publication.
+        publication. With a snapshot endpoint, every live batch carries a
+        fourth element, ``[ts, events, attn_dp_rank, publisher_id]``: 16
+        random bytes fixed for the life of the publisher, also in the
+        snapshot header, so a subscriber can tell a restarted publisher from
+        a gap in the stream.
     buffer_steps:
         Number of past batches to keep for replay.
     hwm:
@@ -707,6 +719,8 @@ class ZmqEventPublisher(EventPublisher):
     _local_snapshot_endpoint: Optional[str] = None
     _shadow: Optional[KVCacheShadow] = None
     _last_seq: int = -1
+    _publisher_id: Optional[bytes] = None
+    _publisher_id_piece: bytes = b""
 
     def __init__(
         self,
@@ -748,6 +762,15 @@ class ZmqEventPublisher(EventPublisher):
         )
         self._pending_snapshots: OrderedDict[bytes, _SnapshotState] = OrderedDict()
         self._last_seq = -1
+        self._publisher_id: Optional[bytes] = (
+            os.urandom(16) if snapshot_endpoint is not None else None
+        )
+        # Encoded once; empty when live batches carry no id.
+        self._publisher_id_piece = (
+            b""
+            if self._publisher_id is None
+            else msgspec.msgpack.encode(self._publisher_id)
+        )
         self._hwm = hwm
         self._socket_setup()
         self._snapshot_socket_setup()
@@ -988,7 +1011,10 @@ class ZmqEventPublisher(EventPublisher):
                 )
                 self._shadow = None
         return _pack_batch_frame(
-            self._pack.encode(batch.ts), pieces, self._pack.encode(batch.attn_dp_rank)
+            self._pack.encode(batch.ts),
+            pieces,
+            self._pack.encode(batch.attn_dp_rank),
+            self._publisher_id_piece,
         )
 
     def _service_snapshot(self) -> None:
@@ -1051,6 +1077,7 @@ class ZmqEventPublisher(EventPublisher):
                         cursor=cursor,
                         index=index,
                         total=len(starts),
+                        publisher_id=self._publisher_id,
                     )
                 ),
                 _pack_batch_frame(ts, pieces[start : start + step], rank),
