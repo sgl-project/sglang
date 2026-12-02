@@ -457,14 +457,6 @@ class MambaMixer2(torch.nn.Module):
         # kernels to operate in continuous batching and in chunked prefill
         # modes; they are computed at top-level model forward since they
         # stay the same and reused for all mamba layers in the same iteration
-        state_indices_tensor = metadata.mamba_cache_indices
-        conv_state = layer_cache.conv[0]
-        ssm_state = layer_cache.temporal
-        intermediate_states = None
-        track_states = None
-
-        query_start_loc = metadata.query_start_loc
-
         padded_num_tokens = hidden_states.shape[0]
 
         # 1. Gated MLP's linear projection
@@ -482,6 +474,43 @@ class MambaMixer2(torch.nn.Module):
             ],
             dim=-1,
         )
+        preallocated_ssm_out, intermediate_states, track_states = (
+            self.convolve_and_scan(
+                hidden_states_B_C, dt, layer_cache, metadata, use_triton_causal_conv
+            )
+        )
+
+        # 4. gated MLP
+        # GatedRMSNorm internally applying SiLU to the gate
+        # SiLU is applied internally before normalization, unlike standard
+        # norm usage
+        hidden_states = self.norm(preallocated_ssm_out, gate)
+
+        mixer_out, _ = self.out_proj(hidden_states)
+        if output is not None:
+            output[:padded_num_tokens].copy_(mixer_out)
+
+        return mixer_out, intermediate_states, track_states
+
+    def convolve_and_scan(
+        self,
+        hidden_states_B_C: torch.Tensor,
+        dt: torch.Tensor,
+        layer_cache: MambaPool.State,
+        metadata: Mamba2Metadata,
+        use_triton_causal_conv: bool = False,
+    ):
+        """Convolve and scan a batch's projected rows, prefill tokens before
+        decode tokens. Returns the scan's output for every row and the states
+        a prefill tracks."""
+        state_indices_tensor = metadata.mamba_cache_indices
+        conv_state = layer_cache.conv[0]
+        ssm_state = layer_cache.temporal
+        intermediate_states = None
+        track_states = None
+
+        query_start_loc = metadata.query_start_loc
+
         conv_weights = self.conv1d.weight.view(
             self.conv1d.weight.size(0), self.conv1d.weight.size(2)
         )
@@ -508,7 +537,8 @@ class MambaMixer2(torch.nn.Module):
         has_prefill = num_prefills > 0
         has_decode = num_decodes > 0
         num_actual_tokens = num_prefill_tokens + num_decode_tokens
-        assert num_actual_tokens <= projected_states.shape[0]
+        padded_num_tokens = hidden_states_B_C.shape[0]
+        assert num_actual_tokens <= padded_num_tokens
         hidden_states_B_C = hidden_states_B_C[:num_actual_tokens]
         dt = dt[:num_actual_tokens]
 
@@ -539,11 +569,11 @@ class MambaMixer2(torch.nn.Module):
 
         preallocated_ssm_out = torch.empty(
             [
-                projected_states.shape[0],
+                padded_num_tokens,
                 (self.num_heads * self.head_dim) // self.tp_size,
             ],
-            dtype=hidden_states.dtype,
-            device=hidden_states.device,
+            dtype=hidden_states_B_C.dtype,
+            device=hidden_states_B_C.device,
         )
         # Rows past the batch's tokens are DP padding; keep them finite.
         if num_actual_tokens < preallocated_ssm_out.shape[0]:
@@ -759,17 +789,7 @@ class MambaMixer2(torch.nn.Module):
                     out=preallocated_ssm_out_d.view(num_decodes, -1, self.head_dim),
                 )
 
-        # 4. gated MLP
-        # GatedRMSNorm internally applying SiLU to the gate
-        # SiLU is applied internally before normalization, unlike standard
-        # norm usage
-        hidden_states = self.norm(preallocated_ssm_out, gate)
-
-        mixer_out, _ = self.out_proj(hidden_states)
-        if output is not None:
-            output[:padded_num_tokens].copy_(mixer_out)
-
-        return mixer_out, intermediate_states, track_states
+        return preallocated_ssm_out, intermediate_states, track_states
 
     @property
     def mamba_type(self) -> str:
