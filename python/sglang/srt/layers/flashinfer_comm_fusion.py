@@ -627,38 +627,47 @@ def _preflight_check_workspace_memory(
     allocation_sizes = []
     try:
         specs = [
-            (world_size, max_token_num, hidden_dim, dtype, backend, use_oneshot),
-            *(extra_specs or ()),
-        ]
-        cuda_driver = prop = None
-        if use_symm_device_memory:
-            cuda_driver = get_cuda_driver_bindings()
-            prop = _make_flashinfer_workspace_allocation_prop(cuda_driver)
-        for (
-            spec_ws,
-            spec_tokens,
-            spec_hidden,
-            spec_dtype,
-            spec_backend,
-            spec_oneshot,
-        ) in specs:
-            allocation_sizes.extend(
-                _compute_workspace_allocation_sizes(
-                    cuda_driver=cuda_driver,
-                    prop=prop,
-                    world_size=spec_ws,
-                    max_token_num=spec_tokens,
-                    hidden_dim=spec_hidden,
-                    dtype=spec_dtype,
-                    backend=spec_backend,
-                    use_symm_device_memory=use_symm_device_memory,
-                    use_oneshot=spec_oneshot,
-                )
+            spec
+            for spec in (
+                (world_size, max_token_num, hidden_dim, dtype, backend, use_oneshot),
+                *(extra_specs or ()),
             )
-        if use_symm_device_memory:
-            local_ok = _probe_cumem_create_sequence(cuda_driver, allocation_sizes, prop)
+            if spec[0] > 0 and spec[1] > 0
+        ]
+        if not specs:
+            local_ok = True
         else:
-            local_ok = torch.cuda.mem_get_info()[0] >= sum(allocation_sizes)
+            cuda_driver = prop = None
+            if use_symm_device_memory:
+                cuda_driver = get_cuda_driver_bindings()
+                prop = _make_flashinfer_workspace_allocation_prop(cuda_driver)
+            for (
+                spec_ws,
+                spec_tokens,
+                spec_hidden,
+                spec_dtype,
+                spec_backend,
+                spec_oneshot,
+            ) in specs:
+                allocation_sizes.extend(
+                    _compute_workspace_allocation_sizes(
+                        cuda_driver=cuda_driver,
+                        prop=prop,
+                        world_size=spec_ws,
+                        max_token_num=spec_tokens,
+                        hidden_dim=spec_hidden,
+                        dtype=spec_dtype,
+                        backend=spec_backend,
+                        use_symm_device_memory=use_symm_device_memory,
+                        use_oneshot=spec_oneshot,
+                    )
+                )
+            if use_symm_device_memory:
+                local_ok = _probe_cumem_create_sequence(
+                    cuda_driver, allocation_sizes, prop
+                )
+            else:
+                local_ok = torch.cuda.mem_get_info()[0] >= sum(allocation_sizes)
     except Exception as e:
         logger.warning(
             "FlashInfer workspace preflight probe failed (%s). "
@@ -1819,6 +1828,12 @@ def pre_initialize_workspaces(
             # 6-GPU nodes where outer TP4 groups enlarge while middle ranks
             # stay at base) never diverge into mismatched collectives.
             use_symm_device_memory = not is_confidential_compute()
+            moe_base_needs_alloc = _group_needs_alloc(
+                moe_ws, moe_rank, moe_coord, max_token_num
+            )
+            attn_base_needs_alloc = _group_needs_alloc(
+                attn_ws, attn_rank, attn_coord, max_token_num
+            )
             any_moe_enlarged = _sync_flag_across_groups(
                 moe_target > max_token_num,
                 joint_vote_groups,
@@ -1832,7 +1847,7 @@ def pre_initialize_workspaces(
 
             def _joint_probe(probe_moe: int, probe_attn: int) -> bool:
                 return _preflight_check_workspace_memory(
-                    world_size=moe_ws,
+                    world_size=moe_ws if probe_moe > 0 else 0,
                     max_token_num=probe_moe,
                     hidden_dim=hidden_dim,
                     dtype=effective_dtype,
@@ -1842,7 +1857,7 @@ def pre_initialize_workspaces(
                     use_oneshot=use_oneshot,
                     extra_specs=[
                         (
-                            attn_ws,
+                            attn_ws if probe_attn > 0 else 0,
                             probe_attn,
                             hidden_dim,
                             effective_dtype,
@@ -1855,11 +1870,23 @@ def pre_initialize_workspaces(
 
             preflight_ok = False
             if any_moe_enlarged or any_attn_enlarged:
-                preflight_ok = _joint_probe(moe_target, attn_target)
+                preflight_ok = _joint_probe(
+                    moe_target
+                    if (moe_target > max_token_num or moe_base_needs_alloc)
+                    else 0,
+                    attn_target
+                    if (attn_target > max_token_num or attn_base_needs_alloc)
+                    else 0,
+                )
             if not preflight_ok and any_moe_enlarged and any_attn_enlarged:
                 # Try preserving MoE prefill fusion with a base attention
                 # workspace before shrinking both groups to base.
-                if _joint_probe(moe_target, max_token_num):
+                if _joint_probe(
+                    moe_target
+                    if (moe_target > max_token_num or moe_base_needs_alloc)
+                    else 0,
+                    max_token_num if attn_base_needs_alloc else 0,
+                ):
                     logger.warning(
                         "FlashInfer joint workspace preflight failed for "
                         "enlarged MoE (ws=%d, max_token_num=%d) + Attention "
@@ -1889,9 +1916,21 @@ def pre_initialize_workspaces(
                     )
                     moe_target = max_token_num
                     attn_target = max_token_num
-                if not _joint_probe(max_token_num, max_token_num):
+                # On repeated warmup after a prior base fallback, live base
+                # owners may already cover max_token_num; do not require memory
+                # for a duplicate pair before falling back to reusing them.
+                any_base_needs_alloc = _sync_flag_across_groups(
+                    moe_base_needs_alloc or attn_base_needs_alloc,
+                    joint_vote_groups,
+                    op=dist.ReduceOp.BOR,
+                )
+                if any_base_needs_alloc and not _joint_probe(
+                    max_token_num if moe_base_needs_alloc else 0,
+                    max_token_num if attn_base_needs_alloc else 0,
+                ):
                     _flashinfer_allreduce_unavailable = True
                     _sync_allreduce_unavailable_across_tp()
+                    cleanup_flashinfer_workspace()
                     return
 
     # Initialize MoE workspace
