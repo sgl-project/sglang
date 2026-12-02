@@ -87,6 +87,7 @@ def use_fused_moe_lora_kernel(
     max_loras,
     num_experts,
     mul_routed_weight,
+    offset: int = 0,
 ):
     block_size = BLOCK_SIZE_M
     max_num_m_blocks = CEILDIV(
@@ -164,7 +165,7 @@ def use_fused_moe_lora_kernel(
         *shrink_tiles,
         *expand_tiles,
         mul_routed_weight,
-        offset=0,
+        offset=offset,
     )
 
 
@@ -288,6 +289,83 @@ def test_fused_moe_lora_kernel(launch, max_lora_rank, dtype, top_k_num, max_lora
     )
 
     torch.testing.assert_close(output, output2, atol=1e-2, rtol=1e-2)
+
+
+@pytest.mark.parametrize("launch", ["gate_up", "down"])
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
+def test_direct_add_preserves_nonzero_init_and_guard_columns(launch, dtype):
+    device = get_device()
+    set_random_seed(42)
+    torch.set_default_device(device)
+    num_tokens, num_sequences, max_loras, num_experts, top_k_num = 32, 4, 2, 8, 2
+    max_lora_rank, N, K, offset, trail = 16, 128, 128, 16, 8
+
+    topk_ids, topk_weights = assign_experts_to_tokens(
+        num_tokens, num_experts, top_k_num
+    )
+    token_lora_mapping, seg_indptr, req_to_lora = assign_loras_to_tokens(
+        num_tokens, num_sequences, max_loras
+    )
+    topk_ids, topk_weights = topk_ids.to(device), topk_weights.to(device)
+    token_lora_mapping = token_lora_mapping.to(device)
+    seg_indptr, req_to_lora = seg_indptr.to(device), req_to_lora.to(device)
+
+    r = max_lora_rank
+    if launch == "gate_up":
+        gate_up_a = torch.rand((max_loras, num_experts, 2 * r, K), dtype=dtype)
+        gate_up_b = torch.rand((max_loras, num_experts, 2 * N, r), dtype=dtype)
+        lora_a_stacked = [gate_up_a[:, :, :r], gate_up_a[:, :, r:]]
+        lora_b_stacked = [gate_up_b[:, :, :N], gate_up_b[:, :, N:]]
+        hidden_states = torch.rand((num_tokens, K), dtype=dtype)
+        mul_routed_weight = False
+    else:
+        lora_a_stacked = [torch.rand((max_loras, num_experts, r, K), dtype=dtype)]
+        lora_b_stacked = [torch.rand((max_loras, num_experts, N, r), dtype=dtype)]
+        hidden_states = torch.rand((num_tokens * top_k_num, K), dtype=dtype)
+        mul_routed_weight = True
+
+    width = len(lora_b_stacked) * N
+    output = torch.randn(
+        (num_tokens, top_k_num, offset + width + trail), dtype=dtype, device=device
+    )
+    expected = output.clone()
+
+    use_fused_moe_lora_kernel(
+        topk_ids,
+        topk_weights,
+        seg_indptr,
+        req_to_lora,
+        max_lora_rank,
+        top_k_num,
+        lora_a_stacked,
+        lora_b_stacked,
+        hidden_states,
+        output,
+        max_loras,
+        num_experts,
+        mul_routed_weight=mul_routed_weight,
+        offset=offset,
+    )
+    delta = use_torch(
+        hidden_states,
+        token_lora_mapping,
+        topk_ids,
+        topk_weights,
+        lora_a_stacked,
+        lora_b_stacked,
+        top_k_num,
+        mul_routed_weight=mul_routed_weight,
+    )
+    expected[:, :, offset : offset + width] += delta
+
+    assert torch.equal(output[:, :, :offset], expected[:, :, :offset])
+    assert torch.equal(output[:, :, offset + width :], expected[:, :, offset + width :])
+    torch.testing.assert_close(
+        output[:, :, offset : offset + width],
+        expected[:, :, offset : offset + width],
+        atol=1e-2,
+        rtol=1e-2,
+    )
 
 
 if __name__ == "__main__":
