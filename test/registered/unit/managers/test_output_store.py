@@ -31,6 +31,11 @@ from sglang.srt.managers.tokenizer_manager import (  # noqa: E402
     ReqState,
     _add_sampling_mask_to_meta_info,
 )
+from sglang.srt.runtime_context import get_context  # noqa: E402
+from sglang.srt.state_capturer.routed_experts_codec import (  # noqa: E402
+    BASE64_INT32,
+    RoutedExpertsEncoder,
+)
 
 register_cpu_ci(est_time=20, suite="base-a-test-cpu")
 
@@ -341,14 +346,21 @@ class TestMaybeCreateOutputStore(CustomTestCase):
 
 
 class TestDetokenizerReplayOutputs(CustomTestCase):
+    def setUp(self):
+        override = get_context().override_server_args()
+        override.install()
+        self.addCleanup(override.restore)
+
     def _handle(self, *, output_store_enabled):
         manager = DetokenizerManager.__new__(DetokenizerManager)
         manager.output_store_enabled = output_store_enabled
+        manager.vocab_size = None
+        manager.routed_experts_encoder = RoutedExpertsEncoder(BASE64_INT32)
         recv_obj = SimpleNamespace(
             **{f.name: None for f in msgspec.structs.fields(BatchTokenIDOutput)}
         )
         recv_obj.rids = []
-        recv_obj.routed_experts = [torch.tensor([[1, 2]], dtype=torch.int32)]
+        recv_obj.routed_experts = [np.array([[[1, 2]]], dtype=np.int32)]
         return manager.handle_batch_token_id_out(recv_obj), recv_obj.routed_experts
 
     def test_tensors_skip_base64_only_when_store_enabled(self):
@@ -359,7 +371,7 @@ class TestDetokenizerReplayOutputs(CustomTestCase):
         out, tensors = self._handle(output_store_enabled=False)
         self.assertEqual(
             out.routed_experts,
-            [pybase64.b64encode(tensors[0].numpy().tobytes()).decode("utf-8")],
+            [pybase64.b64encode(tensors[0].tobytes()).decode("utf-8")],
         )
         self.assertIsNone(out.routed_experts_raw)
 
