@@ -2217,6 +2217,59 @@ class ServingChatTestCase(CustomTestCase):
                 self.assertIsNone(params.get("ebnf"))
                 self.assertIsNone(params.get("structural_tag"))
 
+    def test_kimi_k3_json_answer_without_combined_grammar_keeps_quoted_markers(self):
+        """When the JSON format holds the whole output on its own, channel
+        markers quoted in the JSON are answer text, streamed or not, whether
+        the prompt or the output opened the response."""
+        self.chat.tool_call_parser = "kimi_k3"
+        self.tm._config_overrides["grammar_backend"] = "outlines"
+        self.addCleanup(self.tm._config_overrides.clear)
+        ending = "<|close|>response<|sep|><|close|>message<|sep|>"
+        for answer in (
+            '{"word":"' + TOOLS_OPEN + '"}',
+            '{"word":"<|open|>response<|sep|>x"}',
+            '{"word":"a<|close|>response<|sep|>b"}',
+        ):
+            for raw in (answer + ending, "<|open|>response<|sep|>" + answer + ending):
+                for stream, incremental in (
+                    (False, False),
+                    (True, False),
+                    (True, True),
+                ):
+                    with self.subTest(raw=raw, stream=stream, incremental=incremental):
+                        served = self._served(
+                            self._stopped_on_token(raw, 1),
+                            stream,
+                            incremental=incremental,
+                            **self._json_answer_fields(),
+                        )
+                        self.assertEqual(served, ("", answer, []))
+
+    def test_kimi_k3_json_answer_without_combined_grammar_has_no_tools_stop(self):
+        """When the JSON format holds the whole output on its own, no tools
+        section can end it, and the tools closer quoted in a JSON string must
+        not stop generation."""
+        self.chat.chat_encoding_spec = "kimi_k3"
+        self.chat._encoding_adapter = self.chat._build_chat_encoding_adapter()
+        unique_schema = {
+            "type": "array",
+            "items": {"type": "string"},
+            "uniqueItems": True,
+        }
+        for kwargs, config in (
+            ({"schema": unique_schema}, {}),
+            ({}, {"grammar_backend": "outlines"}),
+        ):
+            with self.subTest(config=config, kwargs=kwargs):
+                self.tm._config_overrides.update(config)
+                params = self._auto_tools_with_json_answer_sampling_params(
+                    "kimi_k3", strict=True, **kwargs
+                )
+                self.tm._config_overrides.clear()
+
+                self.assertIn("json_schema", params)
+                self.assertNotIn(TOOLS_CLOSE, params["stop"] or ())
+
     def test_glm_auto_tools_with_json_answer_follows_effective_reasoning(self):
         """GLM-5.3 thinks even with enable_thinking=false, so the answer grammar
         must admit the thinking block the reasoning parser expects."""

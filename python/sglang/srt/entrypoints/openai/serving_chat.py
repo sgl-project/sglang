@@ -1942,11 +1942,16 @@ class OpenAIServingChat(OpenAIServingBase):
                     thinking_mode=xgrammar_reasoning,
                 )
                 tool_call_constraint_covers_answer = tool_call_constraint is not None
-                request._response_parser_answer_excludes_calls = (
+                # Without the combined grammar the JSON format holds the whole
+                # output, so markers in it are quoted text as in a JSON answer.
+                is_kimi_json_answer = isinstance(parser.detector, KimiK3Detector) and (
                     tool_call_constraint_covers_answer
+                    or (
+                        answer_json_schema is not None and request.tool_choice == "auto"
+                    )
                 )
-                is_kimi_json_answer = tool_call_constraint_covers_answer and isinstance(
-                    parser.detector, KimiK3Detector
+                request._response_parser_answer_excludes_calls = (
+                    tool_call_constraint_covers_answer or is_kimi_json_answer
                 )
                 # The kimi_k3 reasoning parser unwraps a separated answer itself.
                 request._response_parser_json_answer_channel = (
@@ -2010,10 +2015,9 @@ class OpenAIServingChat(OpenAIServingBase):
                 required_parsed_natively = parser.detector.parses_required_natively()
                 if isinstance(parser.detector, ResponseTemplateToolDetector):
                     template_tool_parser = parser
-                if (
-                    self.chat_encoding_spec == "kimi_k3"
-                    and not tool_call_constraint_covers_answer
-                ):
+                # A JSON answer format holds the whole output, alone or with the
+                # calls, so the closer can only be quoted text in the JSON.
+                if self.chat_encoding_spec == "kimi_k3" and answer_json_schema is None:
                     tool_call_stop = parser.detector.eot_token
             if (
                 tool_call_constraint is None
