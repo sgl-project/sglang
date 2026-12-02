@@ -689,7 +689,8 @@ def _sparse_rejection_target_probs(
 ) -> torch.Tensor:
     """The dense rejection target probs (softmax, then the joint top-p and top-k
     renorm of _apply_joint_top_k_top_p) built on each row's top-k support, ties
-    kept, without a vocabulary-wide sort."""
+    kept, without a vocabulary-wide sort. Up to 32 logits tied with the k-th fit
+    in the window; a larger tie group is cut to the window."""
     from sglang.srt.speculative.dflash_utils import _adjust_top_p_for_top_k
 
     rows, vocab_size = next_token_logits.shape
@@ -718,6 +719,7 @@ def _sparse_rejection_target_probs(
         )
         probs = probs.masked_fill(probs < ascending.gather(1, cutoff), 0.0)
         probs.div_(probs.sum(-1, keepdim=True))
+    maybe_detect_nan(probs, "verify: sparse target_probs")
     target_probs = torch.zeros_like(next_token_logits, dtype=torch.float32)
     return target_probs.scatter_(1, token_ids, probs)
 
