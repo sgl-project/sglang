@@ -507,6 +507,8 @@ class TestSamplingMaskStatusErrors(CustomTestCase):
         processor.model_worker.prepare_for_kv_cache_release.assert_called_once_with(req)
         release.assert_called_once_with(req, processor.tree_cache, checkpoint=False)
         processor.output_streamer.stream_output.assert_called_once_with([req], False)
+        # The finish row committed no token, so it adds nothing to the count.
+        self.assertEqual(processor.metrics_reporter.num_generated_tokens, 0)
 
 
 class _TerminateOnFirstToken:
@@ -568,13 +570,14 @@ class TestNonSpecDecodeGrammar(CustomTestCase):
 
     def test_grammar_terminating_token_finishes_its_own_step(self):
         # Token 8 is in no stop set: only the grammar ends the request.
-        req, _ = self._decode_one_token(_TerminateOnFirstToken(reject=False))
+        req, processor = self._decode_one_token(_TerminateOnFirstToken(reject=False))
 
         self.assertEqual(req.output_ids, [5, 8])
         self.assertEqual(req.grammar.accepted, [8])
         self.assertIsInstance(req.finished_reason, FINISH_MATCHED_TOKEN)
         self.assertEqual(req.finished_reason.matched, 8)
         self.assertTrue(req.grammar.finished)
+        self.assertEqual(processor.metrics_reporter.num_generated_tokens, 1)
 
     def test_rejected_token_aborts_its_own_step_released_without_checkpoint(self):
         req, processor = self._decode_one_token(_TerminateOnFirstToken(reject=True))
@@ -587,6 +590,20 @@ class TestNonSpecDecodeGrammar(CustomTestCase):
         processor.tree_cache.finish.assert_called_once_with(
             req.cache_request_handle, CacheRequestOutcome.ABORT
         )
+        # The row committed nothing, so it adds nothing to the throughput count.
+        self.assertEqual(processor.metrics_reporter.num_generated_tokens, 0)
+
+    def test_accept_grammar_tokens_reports_rejection(self):
+        processor = _make_processor(self)
+        req = SimpleNamespace(
+            rid="r", grammar=_TerminateOnFirstToken(reject=False), request_finish=Mock()
+        )
+        self.assertEqual(processor._accept_grammar_tokens(req, [8, 9]), ([8], False))
+        req.request_finish.assert_not_called()
+
+        req.grammar = _TerminateOnFirstToken(reject=True)
+        self.assertEqual(processor._accept_grammar_tokens(req, [8]), ([], True))
+        req.request_finish.assert_called_once()
 
 
 class TestDecodeHiddenStateRetention(CustomTestCase):

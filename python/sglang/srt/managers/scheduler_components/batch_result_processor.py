@@ -978,9 +978,6 @@ class SchedulerBatchResultProcessor:
         """Settle a spec-v2 verify (overlap and non-overlap): metrics, the
         adaptive controller, each row's KV commit of its output ids, and its
         accept counters."""
-        assert result.next_token_ids.is_cpu
-        assert result.accept_lens.is_cpu
-
         self.metrics_reporter.snapshot_spec_decode_metrics(batch, result)
 
         accept_lens = result.accept_lens.tolist()
@@ -1030,12 +1027,13 @@ class SchedulerBatchResultProcessor:
 
     def _accept_grammar_tokens(
         self, req: Req, tokens: Union[int, List[int]]
-    ) -> List[int]:
+    ) -> Tuple[List[int], bool]:
         """Advance the grammar over the accepted token(s), stopping at the token
         that terminates it.
 
         ``tokens`` is an extend row's sampled token or a decode row's run.
-        Returns the retained prefix; the suffix past grammar completion, or
+        Returns the retained prefix and whether the grammar rejected a token
+        (the request is then aborted); the suffix past grammar completion, or
         from a rejected token on, is dropped so it is never committed to KV nor
         emitted. Advances the grammar FSM only -- ``grammar.finished`` is
         synced by the caller once the finish state is updated.
@@ -1043,6 +1041,7 @@ class SchedulerBatchResultProcessor:
         if isinstance(tokens, int):
             tokens = [tokens]
         retained = []
+        rejected = False
         try:
             for token_id in tokens:
                 req.grammar.accept_token(token_id)
@@ -1050,6 +1049,7 @@ class SchedulerBatchResultProcessor:
                 if req.grammar.is_terminated():
                     break
         except ValueError as e:
+            rejected = True
             # accept_token raises ValueError if the token is not in the grammar
             # (misconfigured grammar or invalid token); abort the request.
             logger.error(
@@ -1063,7 +1063,7 @@ class SchedulerBatchResultProcessor:
                     "InternalServerError",
                 )
             )
-        return retained
+        return retained, rejected
 
     def resolve_output_ids(
         self, result: GenerationBatchResult, batch: ScheduleBatch
@@ -1092,6 +1092,7 @@ class SchedulerBatchResultProcessor:
             next_token_ids = next_token_ids.tolist()
 
         output_ids = []
+        grammar_rejected_rows = [False] * len(batch.reqs)
         if batch.forward_mode.is_decode():
             if batch.spec_algorithm.is_none():
                 accept_lens = [1] * len(batch.reqs)
@@ -1107,7 +1108,9 @@ class SchedulerBatchResultProcessor:
                     and still_in_batch_rows[i]
                     and req.beam_group is None
                 ):
-                    run = self._accept_grammar_tokens(req, run)
+                    run, grammar_rejected_rows[i] = self._accept_grammar_tokens(
+                        req, run
+                    )
                 output_ids.append(run)
         else:
             for i, req in enumerate(batch.reqs):
@@ -1118,6 +1121,7 @@ class SchedulerBatchResultProcessor:
                     self._accept_grammar_tokens(req, next_token_ids[i])
                 output_ids.append([next_token_ids[i]])
         result.output_ids = output_ids
+        result.grammar_rejected_rows = grammar_rejected_rows
         return output_ids
 
     def process_batch_result_idle(
@@ -1159,7 +1163,7 @@ class SchedulerBatchResultProcessor:
         self.materialize_sampling_mask_output(batch.reqs, logits_output)
         materialize_typed_customized_info(logits_output)
 
-        next_token_ids, next_token_logprobs = self._normalize_decode_outputs(
+        output_ids, next_token_logprobs = self._normalize_decode_outputs(
             batch=batch,
             result=result,
             still_in_batch_rows=still_in_batch_rows,
@@ -1168,7 +1172,6 @@ class SchedulerBatchResultProcessor:
 
         batch_size = batch.batch_size()
         num_generated_tokens = result.get_num_generated_tokens(batch_size)
-        self.metrics_reporter.num_generated_tokens += num_generated_tokens
         if not batch.spec_algorithm.is_none():
             self.metrics_reporter.update_spec_metrics(
                 batch_size,
@@ -1187,6 +1190,8 @@ class SchedulerBatchResultProcessor:
         # Folds the relay point's selection into the DAG and sets the finish
         # states the loop below observes. Beam + spec is rejected at admission.
         reqs_still_in_batch = self._reqs_still_in_batch(batch, still_in_batch_rows)
+        # Tokens the forward produced for rows that committed no output.
+        num_uncommitted_tokens = 0
         if batch.spec_algorithm.is_none() and logits_output is not None:
             self.beam_coordinator.commit_decode(reqs_still_in_batch, batch.forward_iter)
 
@@ -1205,9 +1210,9 @@ class SchedulerBatchResultProcessor:
                 )
                 continue
 
-            # next_token_id is the row's output ids (one without speculation),
+            # row_output_ids is the row's output ids (one without speculation),
             # already grammar-cut in resolve_output_ids.
-            next_token_id = next_token_ids[i]
+            row_output_ids = output_ids[i]
             is_spec = not batch.spec_algorithm.is_none()
 
             req.time_stats.set_last_decode_finish_time()
@@ -1222,20 +1227,26 @@ class SchedulerBatchResultProcessor:
                 req.request_finish(sampling_mask_finish_reason)
                 new_accept_len = 0
             else:
-                req.output_ids.extend(next_token_id)
-                new_accept_len = len(next_token_id)
-                self._maybe_update_reasoning_tokens(req, next_token_id)
+                req.output_ids.extend(row_output_ids)
+                new_accept_len = len(row_output_ids)
+                self._maybe_update_reasoning_tokens(req, row_output_ids)
             req.update_finish_state(new_accept_len)
 
-            # A non-spec row has no output ids only when its grammar rejected
-            # the token (resolve_output_ids aborted it). Its KV is one slot
+            # A non-spec row whose grammar rejected its token (resolve_output_ids
+            # aborted it) commits nothing. Its KV is one slot
             # longer than its tokens under overlap, so like the sampling-mask
             # abort it is released without a checkpoint.
-            grammar_rejected = not is_spec and not next_token_id
+            grammar_rejected = not is_spec and result.grammar_rejected_rows[i]
             if sampling_mask_finish_reason is not None or grammar_rejected:
                 if grammar_rejected:
                     req.grammar.finished = req.finished()
-                self._handle_sampling_mask_abort(req)
+                num_uncommitted_tokens += (
+                    result.num_correct_drafts_per_req_cpu[i]
+                    + result.num_non_draft_tokens_per_req
+                    if is_spec
+                    else 1
+                )
+                self._release_uncommitted_abort(req)
                 continue
 
             self._handle_finish_state_updated_req(
@@ -1247,7 +1258,7 @@ class SchedulerBatchResultProcessor:
                     req=req,
                     i=i,
                     batch=batch,
-                    next_token_id=next_token_id,
+                    row_output_ids=row_output_ids,
                     next_token_logprobs=next_token_logprobs,
                     logits_output=logits_output,
                 )
@@ -1261,7 +1272,7 @@ class SchedulerBatchResultProcessor:
                 # hidden_states is [bs * stride, hidden_dim], one row per emitted
                 # token; speculative workers record their padded row width.
                 stride = _get_speculative_output_stride(result) if is_spec else 1
-                accept_len = len(next_token_id)
+                accept_len = len(row_output_ids)
                 start = i * stride
                 self._append_decode_hidden_states(
                     req=req,
@@ -1283,6 +1294,9 @@ class SchedulerBatchResultProcessor:
         self.output_streamer.stream_output(reqs_still_in_batch, batch.return_logprob)
         self.token_to_kv_pool_allocator.free_group_end()
 
+        self.metrics_reporter.num_generated_tokens += (
+            num_generated_tokens - num_uncommitted_tokens
+        )
         self.metrics_reporter.forward_ct_decode = (
             self.metrics_reporter.forward_ct_decode + 1
         ) % (1 << 30)
@@ -1302,11 +1316,9 @@ class SchedulerBatchResultProcessor:
     ) -> Tuple[List[List[int]], Optional[List[float]]]:
         next_token_logprobs = None
         # The sampling barrier may have resolved them inside verify().
-        next_token_ids = self.resolve_output_ids(result, batch)
+        output_ids = self.resolve_output_ids(result, batch)
         if not batch.spec_algorithm.is_none():
-            self._commit_spec_v2_tokens(
-                result, batch, still_in_batch_rows, next_token_ids
-            )
+            self._commit_spec_v2_tokens(result, batch, still_in_batch_rows, output_ids)
 
         if batch.return_logprob:
             next_token_logprobs = logits_output.next_token_logprobs.tolist()
@@ -1322,7 +1334,7 @@ class SchedulerBatchResultProcessor:
                 logits_output.next_token_token_ids_logprobs_val = _rows_to_lists(
                     logits_output.next_token_token_ids_logprobs_val
                 )
-        return next_token_ids, next_token_logprobs
+        return output_ids, next_token_logprobs
 
     def _apply_decode_logprobs(
         self,
@@ -1330,7 +1342,7 @@ class SchedulerBatchResultProcessor:
         req: Req,
         i: int,
         batch: ScheduleBatch,
-        next_token_id: Union[int, List[int]],
+        row_output_ids: List[int],
         next_token_logprobs: list,
         logits_output: LogitsProcessorOutput,
     ) -> None:
@@ -1338,11 +1350,11 @@ class SchedulerBatchResultProcessor:
         # the scalar logprob still needs wrapping.
         if not batch.spec_algorithm.is_none():
             accepted_logprobs = next_token_logprobs[i]
-            accepted_ids = next_token_id
+            accepted_ids = row_output_ids
             max_accept = len(accepted_logprobs)
         else:
             accepted_logprobs = [next_token_logprobs[i]]
-            accepted_ids = next_token_id
+            accepted_ids = row_output_ids
             max_accept = 1
 
         for j, tok_id in enumerate(accepted_ids):
@@ -1531,8 +1543,9 @@ class SchedulerBatchResultProcessor:
         if callable(prepare_release):
             prepare_release(req)
 
-    def _handle_sampling_mask_abort(self, req: Req) -> None:
-        """Release a request whose sampled token must not be committed."""
+    def _release_uncommitted_abort(self, req: Req) -> None:
+        """Release a request whose step committed no output: a sampling-mask
+        finish or a grammar-rejected token."""
         if req.multimodal_inputs is not None and req.session is None:
             req.multimodal_inputs.release_features()
         if get_disagg().disaggregation_decode_enable_offload_kvcache:

@@ -160,6 +160,9 @@ class GenerationBatchResult:
     # req.output_ids; set once by SchedulerBatchResultProcessor.resolve_output_ids,
     # which advances the grammar FSM as it resolves them.
     output_ids: Optional[List[List[int]]] = None
+    # Per batch row, whether resolve_output_ids saw the grammar reject a decode
+    # row's token (always False for extend rows); set together with output_ids.
+    grammar_rejected_rows: Optional[List[bool]] = None
 
     # FIXME(lsyin): maybe move to a better place?
     # sync path: forward stream -> output processor

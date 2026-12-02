@@ -219,7 +219,7 @@ class TestResolveOutputIds(CustomTestCase):
             accept_lens=torch.tensor([2, 3, 2]),
             speculative_output_stride=3,
         )
-        accept = lambda req, run: req.grammar.append(run) or run[:1]
+        accept = lambda req, run: (req.grammar.append(run) or run[:1], False)
         output_ids = self._resolve(
             result,
             [plain, grammar, left],
