@@ -781,6 +781,8 @@ class Req(ReqDllmMixin):
         self.metrics_collector = metrics_collector
         if time_stats is not None:
             self.time_stats = SchedulerReqTimeStats.new_from_obj(time_stats)
+            if disagg_mode is not None:
+                self.time_stats.disagg_mode = disagg_mode
         else:
             self.time_stats = SchedulerReqTimeStats(disagg_mode=disagg_mode)
         self.time_stats.set_metrics_collector(metrics_collector)
