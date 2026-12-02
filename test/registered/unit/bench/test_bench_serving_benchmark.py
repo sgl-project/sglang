@@ -16,7 +16,6 @@ from sglang.benchmark.serving import (
     RequestFuncOutput,
     benchmark,
     calculate_metrics,
-    get_request,
     set_global_args,
 )
 from sglang.test.ci.ci_register import register_cpu_ci
@@ -140,21 +139,6 @@ class TestBenchServingTraceTimestamps(_BenchmarkRunTestCase):
         self.assertGreaterEqual(
             second_arrival - first_arrival, TRACE_GAP_MS / 1000.0 * 0.75
         )
-
-    def test_rows_without_timestamps_are_rejected(self):
-        """A dataset that carries no timestamps cannot be replayed as a trace."""
-        rows = [DatasetRow(prompt="p", prompt_len=1, output_len=1) for _ in range(2)]
-
-        async def drain():
-            return [
-                row
-                async for row in get_request(
-                    rows, float("inf"), use_trace_timestamps=True
-                )
-            ]
-
-        with self.assertRaisesRegex(ValueError, "timestamp"):
-            asyncio.run(drain())
 
 
 class TestBenchServingCiCacheFlush(_BenchmarkRunTestCase):

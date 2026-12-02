@@ -231,10 +231,10 @@ from sglang.srt.utils import (
 )
 from sglang.srt.utils.custom_op import register_custom_op
 
-# NPU-only: bind torch_npu here so _compute_q_b / _forward_prepare can call
-# torch_npu.npu_rms_norm directly (imports elsewhere aren't visible in this module).
 if _is_npu:
-    import torch_npu
+    from sgl_kernel_npu.operators import matmul as npu_matmul_ops
+    from sgl_kernel_npu.operators import norm as npu_norm_ops
+    from sgl_kernel_npu.operators import quant as npu_quant_ops
 
 
 class MhcOps(NamedTuple):
@@ -2139,7 +2139,7 @@ class MQALayer(MqaAttentionBase):
             stream_q.wait_event(q_lora_ready)
             q, _ = self.wq_b(q_lora)
             q = q.view(-1, self.n_local_heads, self.head_dim)
-            q = torch_npu.npu_rms_norm(q, self.q_rms_norm_ones, self.eps)[0]
+            q = npu_norm_ops.rms_norm(q, self.q_rms_norm_ones, self.eps)[0]
             cos4_q, sin4_q = self._get_npu_rope_position_cache(
                 forward_batch, positions, q.dtype, inverse=False
             )
@@ -2510,7 +2510,7 @@ class MQALayer(MqaAttentionBase):
             # V4 normalizes each query head before RoPE; V4.1 (q_head_norm
             # False) does not -- its only q norm is the q_lora one above.
             if self.q_head_norm:
-                q = torch_npu.npu_rms_norm(q, self.q_rms_norm_ones, self.eps)[0]
+                q = npu_norm_ops.rms_norm(q, self.q_rms_norm_ones, self.eps)[0]
 
             if qkv_a is not None:
                 kv = qkv_a[..., self.q_lora_rank :]
@@ -3110,10 +3110,10 @@ class MQALayer(MqaAttentionBase):
                 )
                 o = Mxfp8SwizzledInput(*out) if fuse_mxfp8_quant else out[0]
             elif self.use_npu_arch35_mxfp8_wo_a:
-                o, o_scale = torch_npu.npu_dynamic_mx_quant(
+                o, o_scale = npu_quant_ops.dynamic_mx_quant(
                     o, dst_type=torch.float8_e4m3fn
                 )
-                o = torch_npu.npu_transpose_quant_batchmatmul(
+                o = npu_matmul_ops.transpose_quant_batchmatmul(
                     o,
                     self.wo_a.weight,
                     dtype=torch.bfloat16,
@@ -3221,6 +3221,10 @@ class MQALayer(MqaAttentionBase):
             )
             and not should_skip_mlp_all_reduce()
         )
+        if _is_gfx95_supported and not defer_all_reduce:
+            fused_o = _hip.fused_wo_b(self, o)
+            if fused_o is not None:
+                return fused_o
         o, _ = self.wo_b(
             o.flatten(1) if isinstance(o, torch.Tensor) else o,
             skip_all_reduce=defer_all_reduce,
@@ -4962,6 +4966,9 @@ class DeepseekV4ForCausalLM(
         request/KV/draft state is touched; the runner owns the autotune context."""
         if getattr(self.config, "model_type", None) != "deepseek_v41":
             return 0
+        from flashinfer.fused_moe.utils import map_to_hybrid_bucket_uncapped
+
+        num_tokens = map_to_hybrid_bucket_uncapped(num_tokens)
         seen = set()
         # The backbone excludes vision and lm_head, whose prefill shapes differ.
         for layer in self.model.modules():
@@ -5463,6 +5470,12 @@ class DeepseekV4ForCausalLM(
                 module.mega_shared_l1_weights, module.mega_shared_l2_weights = (
                     build_mega_moe_shared_weights(module.shared_experts)
                 )
+
+        if _is_gfx95_supported:
+            # only MQALayer routes wo_b through _hip.fused_wo_b
+            _hip.prepare_fused_wo_b(
+                [m.wo_b for m in self.modules() if isinstance(m, MQALayer)]
+            )
 
     @staticmethod
     def remap_weight_name_to_dpsk_hf_format(
