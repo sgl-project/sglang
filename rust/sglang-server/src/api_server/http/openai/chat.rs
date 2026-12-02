@@ -94,13 +94,13 @@ async fn chat_completions(
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
-    // Ahead of the lowerer, which declines every `n` this refuses and would
-    // otherwise parse and clone the whole body first.
-    if let Some(message) = n_error(&body) {
-        return openai_error(StatusCode::BAD_REQUEST, message, false);
-    }
     if let Some(response) = lowered::chat(&state, &headers, &body).await {
         return response;
+    }
+    // The lowerer validates `n`; fallback must preserve null and large-number
+    // errors before Dynamo's narrower request type can erase or reject them.
+    if let Some(message) = n_error(&body) {
+        return openai_error(StatusCode::BAD_REQUEST, message, false);
     }
     let ChatBody {
         request:

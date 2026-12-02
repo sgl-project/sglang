@@ -240,7 +240,7 @@ pub(super) fn answering_app_state_with_request(
     answering_app_state_built(server_args, formatter, tokenizer, answer, None)
 }
 
-fn answering_app_state_built(
+pub(super) fn answering_app_state_built(
     server_args: Arc<ServerArgs>,
     formatter: super::ChatFormatter,
     tokenizer: Option<sglang_processor::dynamo_tokenizers::Tokenizer>,
@@ -910,12 +910,9 @@ async fn streaming_submit_failure_answers_inside_the_stream() {
     assert!(text.contains("[DONE]"));
 }
 
-/// The OpenAI routes log their requests with the whitelisted headers of the
-/// HTTP request, as Python's tokenizer manager does, and from level 2 the
-/// OpenAI request first, as Python's `serving_base` does.
-#[tokio::test]
-async fn openai_request_lines_carry_whitelisted_headers() {
-    let log = crate::api_server::core::RequestLog::for_test(
+/// In-memory request logging with the OpenAI request line enabled.
+pub(super) fn openai_request_log() -> Arc<crate::api_server::core::RequestLog> {
+    crate::api_server::core::RequestLog::for_test(
         Some(crate::message::config::RequestLogConfig {
             max_length: 1 << 30,
             skip_names: vec!["text".into()],
@@ -934,7 +931,15 @@ async fn openai_request_lines_carry_whitelisted_headers() {
             files: Vec::new(),
         }),
         false,
-    );
+    )
+}
+
+/// The OpenAI routes log their requests with the whitelisted headers of the
+/// HTTP request, as Python's tokenizer manager does, and from level 2 the
+/// OpenAI request first, as Python's `serving_base` does.
+#[tokio::test]
+async fn openai_request_lines_carry_whitelisted_headers() {
+    let log = openai_request_log();
     let app = routes().with_state(answering_app_state_logged(log.clone()));
     let messages = json!([{"role": "user", "content": "hi"}]);
     for (path, body) in [
@@ -1009,8 +1014,7 @@ async fn openai_request_lines_carry_whitelisted_headers() {
             json!({"model": "model", "prompt": "hi", "n": null}),
             false,
         ),
-        // Chat reads `n` at its own call site, ahead of the lowerer, so cover
-        // it as well as the completions one above.
+        // Chat's typed fallback preserves explicit null before logging too.
         (
             "/v1/chat/completions",
             json!({"model": "model", "messages": messages, "n": null}),

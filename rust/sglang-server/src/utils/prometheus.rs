@@ -14,6 +14,8 @@ use std::hash::Hash;
 use std::io;
 use std::path::Path;
 
+use super::python_float_repr;
+
 /// One `MmapedDict` entry: the JSON key (see [`mmap_key`]), the value and the
 /// timestamp (read only by `mostrecent` gauges).
 #[derive(Clone, Debug, PartialEq)]
@@ -509,44 +511,6 @@ pub fn float_to_go_string(d: f64) -> String {
     }
 }
 
-/// Python `repr(float)` for a finite value: the shortest round-trip digits,
-/// fixed-point for decimal exponents in `[-4, 16)`, scientific otherwise.
-fn python_float_repr(d: f64) -> String {
-    if d == 0.0 {
-        return if d.is_sign_negative() { "-0.0" } else { "0.0" }.into();
-    }
-    // `{:e}` gives the same shortest digits: `-1.25e-5`, `1e16`.
-    let sci = format!("{d:e}");
-    let (mantissa, exp) = sci.split_once('e').expect("{:e} has an exponent");
-    let exp: i32 = exp.parse().expect("{:e} exponent is an integer");
-    let (sign, mantissa) = match mantissa.strip_prefix('-') {
-        Some(mantissa) => ("-", mantissa),
-        None => ("", mantissa),
-    };
-    let digits: String = mantissa.chars().filter(|c| *c != '.').collect();
-    if (-4..16).contains(&exp) {
-        if exp < 0 {
-            format!("{sign}0.{}{digits}", "0".repeat((-exp - 1) as usize))
-        } else {
-            let int_len = exp as usize + 1;
-            if digits.len() <= int_len {
-                format!("{sign}{digits}{}.0", "0".repeat(int_len - digits.len()))
-            } else {
-                format!("{sign}{}.{}", &digits[..int_len], &digits[int_len..])
-            }
-        }
-    } else {
-        let (first, rest) = digits.split_at(1);
-        let rest = if rest.is_empty() {
-            String::new()
-        } else {
-            format!(".{rest}")
-        };
-        let exp_sign = if exp < 0 { '-' } else { '+' };
-        format!("{sign}{first}{rest}e{exp_sign}{:02}", exp.abs())
-    }
-}
-
 /// The files Python's `glob(os.path.join(path, '*.db'))` matches, in
 /// directory order, with their contents. A file that vanishes between listing
 /// and reading (a dead process's live gauge) is skipped, as Python does.
@@ -671,7 +635,9 @@ mod tests {
             (1.0, "1.0", "1.0"),
             (0.1, "0.1", "0.1"),
             (0.0001, "0.0001", "0.0001"),
+            (-0.0001, "-0.0001", "-0.0001"),
             (0.00001, "1e-05", "1e-05"),
+            (-0.00001, "-1e-05", "-1e-05"),
             (1.5e-7, "1.5e-07", "1.5e-07"),
             (123.456, "123.456", "123.456"),
             (100000.0, "100000.0", "100000.0"),
@@ -679,10 +645,14 @@ mod tests {
             (1100000.0, "1100000.0", "1.1e+06"),
             (12345678.9, "12345678.9", "1.23456789e+07"),
             (1e15, "1000000000000000.0", "1e+015"),
+            (-1e15, "-1000000000000000.0", "-1000000000000000.0"),
             (1e16, "1e+16", "1e+16"),
+            (-1e16, "-1e+16", "-1e+16"),
             (1.2345e20, "1.2345e+20", "1.2345e+20"),
             (-2500000.0, "-2500000.0", "-2500000.0"),
             (1e-300, "1e-300", "1e-300"),
+            (f64::from_bits(1), "5e-324", "5e-324"),
+            (-f64::from_bits(1), "-5e-324", "-5e-324"),
         ] {
             assert_eq!(python_float_repr(value), repr, "{value}");
             assert_eq!(float_to_go_string(value), go, "{value}");
@@ -690,6 +660,7 @@ mod tests {
         assert_eq!(float_to_go_string(f64::INFINITY), "+Inf");
         assert_eq!(float_to_go_string(f64::NEG_INFINITY), "-Inf");
         assert_eq!(float_to_go_string(f64::NAN), "NaN");
+        assert_eq!(float_to_go_string(-f64::NAN), "NaN");
     }
 
     #[test]

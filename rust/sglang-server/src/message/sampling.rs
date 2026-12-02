@@ -9,7 +9,7 @@ use std::fmt;
 use serde::{Deserialize, Serialize};
 
 use super::types::OneOrMany;
-use crate::utils::{error::Error, regex::RegexPattern};
+use crate::utils::{error::Error, python_float_repr, regex::RegexPattern};
 
 /// `_SAMPLING_EPS` — temperatures in `[0, eps)` mean greedy decoding.
 const SAMPLING_EPS: f64 = 1e-6;
@@ -536,7 +536,7 @@ impl SamplingParams {
                     return Err(bad(format!(
                         "logit_bias values must be finite numbers with magnitude <= \
                          {LOGIT_BIAS_ABS_MAX:?}, got {} for token {key}.",
-                        py_float_repr(bias)
+                        python_float_repr(bias)
                     )));
                 }
             }
@@ -613,25 +613,6 @@ impl SamplingParams {
 
 fn bad(msg: String) -> Error {
     Error::Validation(msg)
-}
-
-/// Python's `repr(float)` over the values this message prints: non-finite, or
-/// finite past [`LOGIT_BIAS_ABS_MAX`], where `repr` is always the exponent form
-/// with a positive exponent. `{:e}` gives the same shortest round-trip digits.
-fn py_float_repr(x: f64) -> String {
-    if x.is_nan() {
-        return "nan".to_owned();
-    }
-    if x.is_infinite() {
-        return if x > 0.0 { "inf" } else { "-inf" }.to_owned();
-    }
-    // Below the bound `repr` takes the fixed-point form, which this does not
-    // write: `1e-5` would come back as `1e+-5`.
-    debug_assert!(
-        x.abs() > LOGIT_BIAS_ABS_MAX,
-        "repr of {x:e} is not exponent form"
-    );
-    format!("{x:e}").replacen('e', "e+", 1)
 }
 
 /// Widen a `str | [str]` API alias into the list form the internal field holds.
@@ -1196,9 +1177,12 @@ mod tests {
             ((-1e30_f64).next_down(), "-1.0000000000000002e+30"),
             (1e31, "1e+31"),
             (-1e31, "-1e+31"),
+            (f64::MAX, "1.7976931348623157e+308"),
+            (-f64::MAX, "-1.7976931348623157e+308"),
             (f64::INFINITY, "inf"),
             (f64::NEG_INFINITY, "-inf"),
             (f64::NAN, "nan"),
+            (-f64::NAN, "nan"),
         ] {
             let want = format!(
                 "logit_bias values must be finite numbers with magnitude <= 1e30, \
