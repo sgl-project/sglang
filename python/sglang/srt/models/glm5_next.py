@@ -168,6 +168,29 @@ def swiglu_clamped(y: torch.Tensor, limit: float):
     return F.silu(gate) * up
 
 
+def _fused_qkv_a_cat_dim(
+    q_a: torch.Tensor,
+    kv_a: torch.Tensor,
+    fused_cat_dim: int,
+    target_shape: torch.Size,
+) -> int:
+    """Concat dim for the fused q_a/kv_a projection that reproduces the target.
+
+    AWQ/AWQ-Marlin pack the shards and concatenate along ``fused_cat_dim``
+    (1), while mixed-precision checkpoints keep these attention projections in
+    BF16 ``[out, in]`` and concatenate along dim 0. Prefer the configured dim
+    and only switch when it cannot reproduce the parameter's shape.
+    """
+    if q_a.dim() != 2 or kv_a.dim() != 2:
+        return fused_cat_dim
+    for dim in (fused_cat_dim, 1 - fused_cat_dim):
+        shape = [q_a.size(0), q_a.size(1)]
+        shape[dim] = q_a.size(dim) + kv_a.size(dim)
+        if tuple(shape) == tuple(target_shape):
+            return dim
+    return fused_cat_dim
+
+
 class Glm5NextVisionMLP(GlmOcrVisionMLP):
     def __init__(
         self,
@@ -2074,13 +2097,6 @@ class Glm5NextForConditionalGeneration(nn.Module):
                             q_a_proj_name in cached_a_proj
                             and kv_a_proj_name in cached_a_proj
                         ):
-                            fused_weight = torch.cat(
-                                [
-                                    cached_a_proj[q_a_proj_name],
-                                    cached_a_proj[kv_a_proj_name],
-                                ],
-                                dim=fused_cat_dim,
-                            )
                             target = (
                                 name.replace("q_a_proj", "fused_qkv_a_proj_with_mqa")
                                 if "q_a_proj" in name
@@ -2092,6 +2108,19 @@ class Glm5NextForConditionalGeneration(nn.Module):
                             target = maybe_map_fp8_block_scale_name(target)
                             if target in params_dict:
                                 param = params_dict[target]
+                                cat_dim = _fused_qkv_a_cat_dim(
+                                    cached_a_proj[q_a_proj_name],
+                                    cached_a_proj[kv_a_proj_name],
+                                    fused_cat_dim,
+                                    param.shape,
+                                )
+                                fused_weight = torch.cat(
+                                    [
+                                        cached_a_proj[q_a_proj_name],
+                                        cached_a_proj[kv_a_proj_name],
+                                    ],
+                                    dim=cat_dim,
+                                )
                                 weight_loader = getattr(
                                     param, "weight_loader", default_weight_loader
                                 )
