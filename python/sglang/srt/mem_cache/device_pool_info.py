@@ -228,6 +228,7 @@ class PageEnvelopeBufferInfo(msgspec.Struct, frozen=True, kw_only=True):
     pages: torch.Tensor
     page_size: int
     grow_direction: str
+    token_rows: bool = False
 
     def validate(self) -> None:
         if (

@@ -936,6 +936,37 @@ class TestUnifiedPageEnvelopeHostPool(CustomTestCase):
                 with self.subTest(page_size=page_size, pool=host.pool_label):
                     self._check_envelope_copy_dispatch(host)
 
+    def test_token_row_copies_need_packed_token_entries(self):
+        """Hybrid-SWA MHA envelopes, with or without fused draft, copy token rows."""
+        region = DenseDraftRegion(
+            lane_num=1, head_num=2, head_dim=4, store_dtype=torch.float16
+        )
+        placement = FusedDraftPlacement.from_counts(
+            counts={"full": [1]}, regions={"full": region}
+        )
+        for fused_draft in (None, placement):
+            with self.subTest(fused_draft=fused_draft is not None):
+                bundle = _build_unified_swa_pool(
+                    64, fused_draft=fused_draft, total_bytes=4096 * 64
+                )
+                router = bundle.token_to_kv_pool.layer_router
+                for name in ("full", "swa"):
+                    info = router.view(name)._page_envelope_info()
+                    self.assertTrue(info.token_rows)
+                if fused_draft is not None:
+                    self.assertTrue(bundle.storage.host_layout("full").token_rows)
+                for host in _build_unified_host_pair(bundle):
+                    self.addCleanup(host.destroy)
+                    with (
+                        patch.object(unified_host, "_is_cuda", True),
+                        patch.object(
+                            host,
+                            "_device_page_buffer",
+                            SimpleNamespace(device=torch.device("cuda")),
+                        ),
+                    ):
+                        self.assertTrue(host._copies_token_rows("kernel"))
+
     def _check_envelope_copy_dispatch(self, host):
         page_size = host.page_size
         src_pages, dst_pages = torch.tensor([5, 2, 7]), torch.tensor([0, 6, 3])
@@ -961,6 +992,16 @@ class TestUnifiedPageEnvelopeHostPool(CustomTestCase):
                     host._copies_token_rows(backend),
                     cuda and device == "cuda" and backend == "kernel" and page_size > 1,
                 )
+        with (
+            patch.object(unified_host, "_is_cuda", True),
+            patch.object(
+                host,
+                "_device_page_buffer",
+                SimpleNamespace(device=torch.device("cuda")),
+            ),
+            patch.object(host, "_token_rows", False),
+        ):
+            self.assertFalse(host._copies_token_rows("kernel"))
 
         host_tokens, device_tokens = tokens(dst_pages), tokens(src_pages)
         for rows in (True, False):

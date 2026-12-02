@@ -18,6 +18,7 @@ class PageEnvelopeHostLayout(msgspec.Struct, frozen=True, kw_only=True):
     start_layer: int = 0
     end_layer: int = 0
     device_layer_num: int = 1
+    token_rows: bool = False
 
     @property
     def size(self):
@@ -60,8 +61,13 @@ class PageEnvelopeHostLayout(msgspec.Struct, frozen=True, kw_only=True):
                 pages=self.buffer,
                 page_size=self.page_size,
                 grow_direction=self.grow_direction,
+                token_rows=self.token_rows,
             ),
         )
+
+
+def packs_token_entries(band, page_size: int) -> bool:
+    return not band.copies_whole_units and band.unit_entries == page_size
 
 
 def page_envelope_host_layout(arena, name, capacity, page_size):
@@ -74,4 +80,5 @@ def page_envelope_host_layout(arena, name, capacity, page_size):
         registration_bytes=arena.accessible_bytes,
         page_size=page_size,
         capacity=capacity,
+        token_rows=packs_token_entries(band, page_size),
     )

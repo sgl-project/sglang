@@ -1161,7 +1161,6 @@ def test_unified_envelope_kernel_copy_moves_whole_pages(dtype, page_size, side):
 def test_unified_envelope_kernel_copy_with_unaligned_token_share():
     """Pages whose per-token share is not 8-byte aligned still copy byte-exact."""
     publish(ServerArgs(model_path="dummy"), role="tokenizer")
-    # A composite unit padded to lcm(4, 16, 48): 60 bytes per token.
     page_size, page_bytes, num_pages = 4, 240, 8
     device_pages = torch.zeros(num_pages, page_bytes, dtype=torch.uint8, device=DEVICE)
     host = PageEnvelopeHostLayout(
@@ -1170,6 +1169,7 @@ def test_unified_envelope_kernel_copy_with_unaligned_token_share():
         registration_bytes=device_pages.nbytes,
         page_size=page_size,
         capacity=num_pages * page_size,
+        token_rows=True,
     ).build(
         HostPoolOptions(
             ratio=1.0,
@@ -1204,6 +1204,147 @@ def test_unified_envelope_kernel_copy_with_unaligned_token_share():
         )
         torch.cuda.synchronize()
         assert torch.equal(device_pages, expected)
+    finally:
+        torch.cuda.synchronize()
+        host.destroy()
+        reset_context()
+
+
+@pytest.mark.skipif(not is_cuda(), reason="Row-split envelope copy is CUDA only")
+def test_unified_envelope_kernel_copy_keeps_composite_units_whole():
+    """DSA composite units copy as whole pages, byte-exact in both directions."""
+    from types import SimpleNamespace
+
+    from sglang.srt.mem_cache.kv.build import UnifiedBuildContext, build_kv_storage
+    from sglang.srt.mem_cache.kv.decl import (
+        FP8_DS_MLA,
+        FullLayerParts,
+        IndexKeyGeometry,
+        MLAGeometry,
+        MLARowFormat,
+        StateGeometry,
+        kv_layer_decls,
+    )
+    from sglang.srt.mem_cache.kv.layout.mla import LayerMajorMLAView
+    from sglang.srt.mem_cache.kv.plan import plan_kv_storage
+    from sglang.srt.mem_cache.kv.sizing import KVSizingInputs, size_plan
+    from sglang.test.unified_allocator_fixtures import setup_allocator_context
+
+    publish(ServerArgs(model_path="dummy"), role="tokenizer")
+    setup_allocator_context()
+    page_size = 4
+    decls = kv_layer_decls(
+        full_layer_ids=(0, 2, 4),
+        full_geometry=MLAGeometry(
+            kv_lora_rank=8,
+            qk_rope_head_dim=8,
+            kv_cache_dtype=torch.float8_e4m3fn,
+            row_format=MLARowFormat(name=FP8_DS_MLA, row_bytes=32, scale_ue8m0=True),
+            layer_major=True,
+        ),
+        full_layer_parts=(
+            FullLayerParts(
+                layer_ids=(0, 4), geometry=IndexKeyGeometry(index_head_dim=128)
+            ),
+        ),
+        state_layer_ids=(1, 3),
+        state_geometry=StateGeometry(
+            conv_state_shapes=((3, 8),),
+            conv_dtype=torch.bfloat16,
+            temporal_state_shape=(1, 4, 8),
+            temporal_dtype=torch.float32,
+        ),
+    )
+    plan = plan_kv_storage(decls, page_size=page_size)
+    storage = build_kv_storage(
+        plan,
+        size_plan(
+            plan,
+            KVSizingInputs(
+                full_tokens=64,
+                state_slots=4,
+                max_running_requests=2,
+                context_len=64,
+                req_to_token_row_width=64,
+                alignment=1,
+            ),
+        ),
+        UnifiedBuildContext(
+            device=DEVICE,
+            start_layer=0,
+            end_layer=5,
+            enable_memory_saver=False,
+            need_sort=False,
+            max_num_reqs=2,
+            state_cache_params=SimpleNamespace(layers=(1, 3)),
+        ),
+    )
+    assert isinstance(storage.view("full"), LayerMajorMLAView)
+    host = storage.host_layout("full").build(
+        HostPoolOptions(
+            ratio=1.0,
+            size=0,
+            page_size=page_size,
+            layout="layer_first",
+            allocator_type="default",
+            pool_label="full",
+        )
+    )
+    device_pages = host._device_page_buffer
+    host_pages = host._host_page_buffer_view
+    assert host.item_bytes == plan.owner().spec.page_bytes() == 1440
+    assert host.size_per_token == 360
+    assert not host._token_rows
+
+    count = min(device_pages.shape[0], host_pages.shape[0]) // 2
+    generator = torch.Generator().manual_seed(0)
+    device_ids = torch.randperm(device_pages.shape[0], generator=generator)[:count]
+    host_ids = torch.randperm(host_pages.shape[0], generator=generator)[:count]
+    copy_kernel = unified_host.transfer_kv_per_layer_mla
+    launches = []
+
+    def recorded(**kwargs):
+        launches.append(kwargs)
+        return copy_kernel(**kwargs)
+
+    def rows(pages):
+        return (pages[:, None] * page_size + torch.arange(page_size)).reshape(-1)
+
+    def check_launch(src_pages, dst_pages):
+        (launch,) = launches
+        launches.clear()
+        assert launch["item_size"] == host.item_bytes
+        assert torch.equal(launch["src_indices"].cpu(), src_pages)
+        assert torch.equal(launch["dst_indices"].cpu(), dst_pages)
+
+    try:
+        with patch.object(
+            unified_host, "transfer_kv_per_layer_mla", side_effect=recorded
+        ):
+            device_pages.copy_(torch.randint_like(device_pages, 256))
+            host_pages.copy_(torch.randint_like(host_pages, 256))
+            expected = host_pages.clone()
+            expected[host_ids] = device_pages[device_ids.to(DEVICE)].cpu()
+            host.backup_from_device_all_layer_physical(
+                None, rows(host_ids).to(DEVICE), rows(device_ids).to(DEVICE), "kernel"
+            )
+            torch.cuda.synchronize()
+            assert torch.equal(host_pages, expected)
+            check_launch(device_ids, host_ids)
+
+            host_pages.copy_(torch.randint_like(host_pages, 256))
+            expected = device_pages.clone()
+            expected[device_ids.to(DEVICE)] = host_pages[host_ids].to(DEVICE)
+            host.load_to_device_per_layer_physical(
+                None,
+                rows(host_ids).to(DEVICE),
+                rows(device_ids).to(DEVICE),
+                0,
+                "kernel",
+            )
+            torch.cuda.synchronize()
+            assert torch.equal(device_pages, expected)
+            check_launch(host_ids, device_ids)
     finally:
         torch.cuda.synchronize()
         host.destroy()

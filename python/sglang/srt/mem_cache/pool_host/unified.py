@@ -104,6 +104,7 @@ class UnifiedPageEnvelopeHostPool(HostKVCache):
         self._host_page_buffer_view = _shared_backing.page_buffer(pool_label)
         self.size_per_token = page_bytes // page_size
         self.item_bytes = page_bytes
+        self._token_rows = buffer_info.token_rows
         self.page_size = page_size
         self.page_num = _shared_backing.sides[pool_label].page_num
         self.device_capacity_tokens = (
@@ -353,8 +354,8 @@ class UnifiedPageEnvelopeHostPool(HostKVCache):
             io_backend == "kernel"
             and _is_cuda
             and self.page_size > 1
-            # The copy kernel moves 8-byte words; composite units can pad a page
-            # to a size whose per-token share is not word aligned.
+            and self._token_rows
+            # The copy kernel moves 8-byte words.
             and self.size_per_token % 8 == 0
             and self._device_page_buffer.device.type == "cuda"
         )
