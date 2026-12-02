@@ -28,6 +28,7 @@ class _StubReq:
         self.output_ids = array("q")
         self.extra_key = None
         self.cache_salt = None
+        self._user_cache_salt = None
         self.prefix_len = 0
         self.last_node = None
         self.last_host_node = None
@@ -92,7 +93,7 @@ class TestMatchKvCacheForceMiss(unittest.TestCase):
     def test_bidir_checkpoint_and_split_or_staged_matches(self):
         import torch
 
-        from sglang.srt.managers.schedule_batch import ReqKvInfo
+        from sglang.srt.managers.req import ReqKvInfo
         from sglang.srt.mem_cache.base_prefix_cache import MatchPrefixParams
         from sglang.srt.mem_cache.buffer_mode.pipeline import BufferModePipeline
 

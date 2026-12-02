@@ -57,12 +57,16 @@ import uvloop
 import zmq
 import zmq.asyncio
 from fastapi import BackgroundTasks
+from transformers import PreTrainedTokenizerFast
 
 from sglang.srt.beam_search.output import (
     build_beam_search_out,
     try_build_beam_search_out_dict,
 )
-from sglang.srt.configs.model_config import ModelConfig
+from sglang.srt.configs.model_config import (
+    ModelConfig,
+    is_encoderless_language_only_model,
+)
 from sglang.srt.constants import HEALTH_CHECK_RID_PREFIX
 from sglang.srt.disaggregation.encoder.receiver import create_mm_receiver
 from sglang.srt.disaggregation.mode import DisaggregationMode
@@ -91,6 +95,11 @@ from sglang.srt.managers.disagg_service import start_disagg_service
 from sglang.srt.managers.embed_types import (
     PositionalEmbeds,
     validate_positional_embed_overrides,
+)
+from sglang.srt.managers.embedding_truncation import (
+    embedding_effective_token_limit,
+    embedding_input_token_limit,
+    truncate_embedding_input,
 )
 from sglang.srt.managers.io_struct import (
     AbortReq,
@@ -156,6 +165,7 @@ from sglang.srt.mem_cache.events import attach_mm_routing_labels
 from sglang.srt.model_executor.forward_batch_info import (
     get_server_return_hidden_states_mode,
 )
+from sglang.srt.multimodal.media_budget import media_budget
 from sglang.srt.multimodal.mm_utils import has_valid_data
 from sglang.srt.multimodal.token_space_mm_process.registry import (
     register_token_space_models,
@@ -285,6 +295,18 @@ def _reject_missing_dispatched_encoder_embedding(request_obj, mm_inputs):
             detail=(
                 "The encoder did not return multimodal embeddings. "
                 "The request was not run locally in language-only mode."
+            ),
+        )
+
+
+def _reject_local_mm_without_encoder(*, mm_needs_remote_encoder: bool):
+    """Refuse local multimodal work on a language-only server that built no encoder."""
+    if mm_needs_remote_encoder:
+        raise fastapi.HTTPException(
+            status_code=HTTPStatus.SERVICE_UNAVAILABLE,
+            detail=(
+                "No encoder is registered with this language-only server, "
+                "which does not load the encoder locally."
             ),
         )
 
@@ -1006,6 +1028,12 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
 
         # Encoder Disaggregation
         self.encoder_bootstrap_server = None
+        self.mm_needs_remote_encoder = (
+            get_disagg().language_only
+            and is_encoderless_language_only_model(
+                self.model_config.hf_config.architectures
+            )
+        )
         if get_disagg().language_only:
             from sglang.srt.disaggregation.encoder.receiver import (
                 EncoderBootstrapServer,
@@ -1230,11 +1258,17 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
         return input_ids, token_type_ids
 
     async def _tokenize_texts(
-        self, texts: Union[str, List[str]], is_cross_encoder: bool = False
+        self,
+        texts: Union[str, List[str]],
+        is_cross_encoder: bool = False,
+        add_special_tokens: Optional[bool] = None,
+        return_special_tokens_mask: bool = False,
     ) -> Union[
-        Tuple[List[int], Optional[List[int]]],
-        Tuple[List[List[int]], Optional[List[List[int]]]],
+        Tuple[List[int], Optional[List[int]], Optional[List[int]]],
+        Tuple[List[List[int]], Optional[List[List[int]]], Optional[List[List[int]]]],
     ]:
+        """Return input_ids, token_type_ids, and the tokenizer's special-token
+        mask; the mask is None unless return_special_tokens_mask is set."""
         if (
             texts is None
             or (isinstance(texts, list) and len(texts) == 0)
@@ -1252,6 +1286,12 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
             {"return_token_type_ids": is_cross_encoder} if is_cross_encoder else {}
         )
 
+        if add_special_tokens is not None:
+            tokenizer_kwargs["add_special_tokens"] = add_special_tokens
+        if return_special_tokens_mask:
+            tokenizer_kwargs["return_special_tokens_mask"] = True
+        special_tokens_mask = None
+
         # Step 3: Choose tokenization strategy
         use_async_tokenizer = (
             self.async_dynamic_batch_tokenizer is not None
@@ -1265,6 +1305,8 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
             )
             # Convert to batch format for consistency
             input_ids = [result["input_ids"]]
+            if return_special_tokens_mask:
+                special_tokens_mask = [result["special_tokens_mask"]]
             token_type_ids = (
                 [result["token_type_ids"]]
                 if is_cross_encoder and result.get("token_type_ids")
@@ -1273,12 +1315,21 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
         else:
             logger.debug(f"Using regular tokenizer for {len(tokenizer_input)} inputs")
 
-            if not is_cross_encoder and (not getattr(self.tokenizer, "is_fast", False)):
-                input_ids = [self.tokenizer.encode(t) for t in tokenizer_input]
+            if (
+                not is_cross_encoder
+                and not return_special_tokens_mask
+                and not isinstance(self.tokenizer, PreTrainedTokenizerFast)
+            ):
+                input_ids = [
+                    self.tokenizer.encode(t, **tokenizer_kwargs)
+                    for t in tokenizer_input
+                ]
                 token_type_ids = None
             else:
                 encoded = self.tokenizer(tokenizer_input, **tokenizer_kwargs)
                 input_ids = encoded["input_ids"]
+                if return_special_tokens_mask:
+                    special_tokens_mask = encoded["special_tokens_mask"]
                 token_type_ids = (
                     encoded.get("token_type_ids") if is_cross_encoder else None
                 )
@@ -1289,21 +1340,30 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
         # rather than mutating tokenizer-global post-processing state.
         if (
             self.model_config.is_embedding_gemma
+            and add_special_tokens is not False
             and self.tokenizer.eos_token_id is not None
         ):
-            input_ids = [
-                (
-                    ids
-                    if ids and ids[-1] == self.tokenizer.eos_token_id
-                    else [*ids, self.tokenizer.eos_token_id]
-                )
-                for ids in input_ids
-            ]
+            # Preserve tokenizer-owned output buffers across requests.
+            input_ids = list(input_ids)
+            if special_tokens_mask is not None:
+                special_tokens_mask = list(special_tokens_mask)
+            for index, ids in enumerate(input_ids):
+                if not ids or ids[-1] != self.tokenizer.eos_token_id:
+                    input_ids[index] = [*ids, self.tokenizer.eos_token_id]
+                    if special_tokens_mask is not None:
+                        special_tokens_mask[index] = [*special_tokens_mask[index], 1]
+                elif special_tokens_mask is not None:
+                    special_tokens_mask[index] = [*special_tokens_mask[index][:-1], 1]
 
         # Step 4: Extract results based on input format
-        return self._extract_tokenizer_results(
+        input_ids, token_type_ids = self._extract_tokenizer_results(
             input_ids, token_type_ids, input_format, original_batch_size
         )
+        if special_tokens_mask is not None:
+            special_tokens_mask, _ = self._extract_tokenizer_results(
+                special_tokens_mask, None, input_format, original_batch_size
+            )
+        return input_ids, token_type_ids, special_tokens_mask
 
     async def _tokenize_one_request(
         self,
@@ -1314,6 +1374,7 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
         input_embeds = None
         input_text = obj.text
         token_type_ids = None
+        special_tokens_mask = None
         contains_mm_input = obj.contains_mm_input()
         is_cross_encoder_request = (
             isinstance(obj, EmbeddingReqInput) and obj.is_cross_encoder_request
@@ -1324,6 +1385,15 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                     "input_embeds is provided while disable_radix_cache is False. "
                     "Please add `--disable-radix-cache` when you launch the server "
                     "if you want to use input_embeds as inputs."
+                )
+            if get_spec().speculative_algorithm:
+                raise ValueError(
+                    "input_embeds is provided while speculative decoding is "
+                    "enabled. Speculative algorithms need the prompt's token "
+                    "ids, and draft models consume the request's embeddings in "
+                    "their prefill (a crash when draft and target hidden sizes "
+                    "differ, a corrupted draft KV cache otherwise). Launch the "
+                    "server without --speculative-algorithm to use input_embeds."
                 )
             input_embeds = obj.input_embeds
             input_ids = obj.input_ids
@@ -1355,9 +1425,20 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                 # Use empty placeholder - multimodal processor will override
                 input_ids = []
             else:
-                input_ids, token_type_ids = await self._tokenize_texts(
-                    input_text, is_cross_encoder_request
-                )
+                if isinstance(obj, EmbeddingReqInput):
+                    (
+                        input_ids,
+                        token_type_ids,
+                        special_tokens_mask,
+                    ) = await self._tokenize_embedding_texts(
+                        input_text, obj, is_cross_encoder_request
+                    )
+                else:
+                    (
+                        input_ids,
+                        token_type_ids,
+                        special_tokens_mask,
+                    ) = await self._tokenize_texts(input_text, is_cross_encoder_request)
 
         if contains_mm_input and get_disagg().language_model_only:
             raise ValueError(
@@ -1400,87 +1481,97 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                 obj.video_data = [obj.video_data]
             if obj.audio_data is not None and not isinstance(obj.audio_data, list):
                 obj.audio_data = [obj.audio_data]
-            if contains_mm_input:
-                self._validate_mm_limits(obj)
-                # mm_content_hashes is a GenerateReqInput field; EmbeddingReqInput
-                # has no such attribute.
-                if isinstance(obj, GenerateReqInput):
-                    self._normalize_mm_content_hashes(obj)
+            with media_budget():
+                if contains_mm_input:
+                    self._validate_mm_limits(obj)
+                    # mm_content_hashes is a GenerateReqInput field; EmbeddingReqInput
+                    # has no such attribute.
+                    if isinstance(obj, GenerateReqInput):
+                        self._normalize_mm_content_hashes(obj)
 
-            mm_inputs = None
-            mm_processor_input = (
-                input_ids
-                if self.mm_processor.prefer_tokenized_input and input_ids is not None
-                else (input_text or input_ids)
-            )
+                mm_inputs = None
+                mm_processor_input = (
+                    input_ids
+                    if self.mm_processor.prefer_tokenized_input
+                    and input_ids is not None
+                    else (input_text or input_ids)
+                )
 
-            if (
-                not get_disagg().language_only
-                or get_disagg().encoder_transfer_backend == "zmq_to_tokenizer"
-            ):
-                if get_disagg().language_only:
-                    mm_inputs = await self.mm_receiver.recv_mm_data(
-                        request_obj=obj,
-                        mm_processor=self.mm_processor,
-                        prompt=mm_processor_input,
-                        need_wait_for_mm_inputs=obj.need_wait_for_mm_inputs,
-                    )
-                    _reject_missing_dispatched_encoder_embedding(obj, mm_inputs)
-                if mm_inputs is None:
+                if (
+                    not get_disagg().language_only
+                    or get_disagg().encoder_transfer_backend == "zmq_to_tokenizer"
+                ):
                     if get_disagg().language_only:
-                        logger.warning(
-                            "Encoder embedding not available, "
-                            "falling back to local mm processing"
+                        mm_inputs = await self.mm_receiver.recv_mm_data(
+                            request_obj=obj,
+                            mm_processor=self.mm_processor,
+                            prompt=mm_processor_input,
+                            need_wait_for_mm_inputs=obj.need_wait_for_mm_inputs,
                         )
+                        _reject_missing_dispatched_encoder_embedding(obj, mm_inputs)
+                    if mm_inputs is None:
+                        if get_disagg().language_only:
+                            logger.warning(
+                                "Encoder embedding not available, "
+                                "falling back to local mm processing"
+                            )
+                        mm_inputs = await self.mm_processor.process_mm_data_async(
+                            image_data=obj.image_data,
+                            audio_data=obj.audio_data,
+                            input_text=mm_processor_input,
+                            request_obj=obj,
+                        )
+                elif (
+                    get_disagg().language_only
+                    and get_disagg().encoder_transfer_backend
+                    in ["zmq_to_scheduler", "mooncake"]
+                    and not obj.need_wait_for_mm_inputs
+                ):
+                    # In language_only mode with zmq_to_scheduler/mooncake, if we didn't dispatch
+                    # to encoder (e.g., only one image), process locally like non-language_only mode
+                    _reject_local_mm_without_encoder(
+                        mm_needs_remote_encoder=self.mm_needs_remote_encoder
+                    )
                     mm_inputs = await self.mm_processor.process_mm_data_async(
                         image_data=obj.image_data,
                         audio_data=obj.audio_data,
                         input_text=mm_processor_input,
                         request_obj=obj,
                     )
-            elif (
-                get_disagg().language_only
-                and get_disagg().encoder_transfer_backend
-                in ["zmq_to_scheduler", "mooncake"]
-                and not obj.need_wait_for_mm_inputs
-            ):
-                # In language_only mode with zmq_to_scheduler/mooncake, if we didn't dispatch
-                # to encoder (e.g., only one image), process locally like non-language_only mode
-                mm_inputs = await self.mm_processor.process_mm_data_async(
-                    image_data=obj.image_data,
-                    audio_data=obj.audio_data,
-                    input_text=mm_processor_input,
-                    request_obj=obj,
-                )
 
-            if mm_inputs and mm_inputs.input_ids is not None:
-                input_ids = mm_inputs.input_ids
-            if mm_inputs and mm_inputs.token_type_ids is not None:
-                token_type_ids = mm_inputs.token_type_ids
-                if not isinstance(token_type_ids, list):
-                    token_type_ids = token_type_ids.flatten().tolist()
-            # Routing hints are not proof of feature identity. Actual contents
-            # remain authoritative even if a caller reuses a stale hash.
-            if isinstance(obj, GenerateReqInput) and obj.mm_hashes:
-                logger.warning(
-                    "mm_hashes no longer override multimodal cache identities; "
-                    "the server hashes actual encoder inputs."
-                )
-            if mm_inputs and mm_inputs.mm_items:
-                self.mm_processor.finalize_cache_identities(mm_inputs)
-            if mm_inputs and isinstance(obj, GenerateReqInput):
-                attach_mm_routing_labels(
-                    mm_inputs.mm_items, obj.mm_routing_labels_by_modality()
-                )
-            if (
-                envs.SGLANG_MM_PRECOMPUTE_HASH.get()
-                and mm_inputs
-                and mm_inputs.mm_items
-            ):
-                await self.mm_processor.hash_executor.set_pad_values(mm_inputs.mm_items)
+                if mm_inputs and mm_inputs.input_ids is not None:
+                    input_ids = mm_inputs.input_ids
+                if mm_inputs and mm_inputs.token_type_ids is not None:
+                    token_type_ids = mm_inputs.token_type_ids
+                    if not isinstance(token_type_ids, list):
+                        token_type_ids = token_type_ids.flatten().tolist()
+                # Routing hints are not proof of feature identity. Actual contents
+                # remain authoritative even if a caller reuses a stale hash.
+                if isinstance(obj, GenerateReqInput) and obj.mm_hashes:
+                    logger.warning(
+                        "mm_hashes no longer override multimodal cache identities; "
+                        "the server hashes actual encoder inputs."
+                    )
+                if mm_inputs and mm_inputs.mm_items:
+                    self.mm_processor.finalize_cache_identities(mm_inputs)
+                if mm_inputs and isinstance(obj, GenerateReqInput):
+                    attach_mm_routing_labels(
+                        mm_inputs.mm_items, obj.mm_routing_labels_by_modality()
+                    )
+                if (
+                    envs.SGLANG_MM_PRECOMPUTE_HASH.get()
+                    and mm_inputs
+                    and mm_inputs.mm_items
+                ):
+                    await self.mm_processor.hash_executor.set_pad_values(
+                        mm_inputs.mm_items
+                    )
         else:
             mm_inputs = None
 
+        input_ids, token_type_ids, mm_inputs = self._truncate_embedding_input(
+            obj, input_ids, token_type_ids, mm_inputs, special_tokens_mask
+        )
         is_multimodal = mm_inputs is not None or (
             isinstance(obj, GenerateReqInput) and bool(obj.need_wait_for_mm_inputs)
         )
@@ -1519,6 +1610,86 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                 raise ValueError(f"Conflicting content hashes for image_data[{index}]")
             normalized.append(provided or embedded)
         obj.mm_content_hashes = normalized
+
+    @staticmethod
+    def _embedding_tokenizer_kwargs(obj) -> Dict[str, bool]:
+        """Tokenizer options an embedding request opts into; empty otherwise."""
+        if not isinstance(obj, EmbeddingReqInput):
+            return {}
+        kwargs = {}
+        if obj.embedding_add_special_tokens is not None:
+            kwargs["add_special_tokens"] = obj.embedding_add_special_tokens
+        # Only tokenizer-added tokens in plain, single-sequence text have a
+        # generic truncation rule. Rendered templates disable special tokens;
+        # multimodal requests are validated after processor expansion instead.
+        if (
+            obj.embedding_truncate in ("END", "START")
+            and obj.embedding_add_special_tokens is not False
+            and not obj.is_cross_encoder_request
+            and not obj.contains_mm_input()
+        ):
+            kwargs["return_special_tokens_mask"] = True
+        return kwargs
+
+    async def _tokenize_embedding_texts(self, texts, obj, is_cross_encoder=False):
+        """Defer the special-token mask until a request exceeds its token budget."""
+        mask_kwargs = self._embedding_tokenizer_kwargs(obj)
+        kwargs = dict(mask_kwargs)
+        kwargs.pop("return_special_tokens_mask", None)
+        input_ids, token_type_ids, _ = await self._tokenize_texts(
+            texts, is_cross_encoder, **kwargs
+        )
+        if "return_special_tokens_mask" not in mask_kwargs:
+            return input_ids, token_type_ids, None
+
+        limit = embedding_effective_token_limit(
+            truncate=obj.embedding_truncate,
+            max_tokens=obj.embedding_max_tokens,
+            input_token_limit=self._embedding_input_token_limit(),
+        )
+        input_ids_list = [input_ids] if isinstance(texts, str) else input_ids
+        if all(len(ids) <= limit for ids in input_ids_list):
+            return input_ids, token_type_ids, None
+        return await self._tokenize_texts(texts, is_cross_encoder, **mask_kwargs)
+
+    def _embedding_input_token_limit(self) -> int:
+        schedule = get_schedule()
+        return embedding_input_token_limit(
+            max_req_input_len=self.max_req_input_len,
+            max_prefill_tokens=(
+                schedule.max_prefill_tokens
+                if schedule.chunked_prefill_size <= 0
+                else None
+            ),
+        )
+
+    def _truncate_embedding_input(
+        self,
+        obj,
+        input_ids,
+        token_type_ids=None,
+        mm_inputs=None,
+        special_tokens_mask=None,
+    ):
+        if not isinstance(obj, EmbeddingReqInput) or obj.embedding_truncate is None:
+            return input_ids, token_type_ids, mm_inputs
+
+        limit = self._embedding_input_token_limit()
+        input_ids, token_type_ids, mm_inputs = truncate_embedding_input(
+            input_ids,
+            truncate=obj.embedding_truncate,
+            max_tokens=obj.embedding_max_tokens,
+            input_token_limit=limit,
+            token_type_ids=token_type_ids,
+            mm_inputs=mm_inputs,
+            special_tokens_mask=special_tokens_mask,
+        )
+        if not input_ids:
+            raise ValueError(
+                "Embedding input is empty after preprocessing or truncation; "
+                "provide non-empty input and use max_tokens greater than 0."
+            )
+        return input_ids, token_type_ids, mm_inputs
 
     def _validate_one_request(
         self,
@@ -2129,6 +2300,16 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
         """Handle batch tokenization for text inputs only."""
         logger.debug(f"Starting batch tokenization for {batch_size} text requests")
 
+        # A request-scoped token budget applies after processor expansion, so
+        # budgeted multimodal embeddings take the per-request path.
+        if any(
+            isinstance(obj[i], EmbeddingReqInput)
+            and obj[i].embedding_truncate is not None
+            and obj[i].contains_mm_input()
+            for i in range(batch_size)
+        ):
+            return [await self._tokenize_one_request(obj[i]) for i in range(batch_size)]
+
         # If batch does not have text nothing to tokenize
         # so lets construct the return object
         if not self._batch_has_text(batch_size, obj):
@@ -2148,20 +2329,41 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
         )
 
         # Batch tokenize all texts using unified method
-        input_ids_list, token_type_ids_list = await self._tokenize_texts(
-            texts, is_cross_encoder_request
-        )
+        if isinstance(obj, EmbeddingReqInput):
+            (
+                input_ids_list,
+                token_type_ids_list,
+                special_tokens_masks,
+            ) = await self._tokenize_embedding_texts(
+                texts, obj, is_cross_encoder_request
+            )
+        else:
+            (
+                input_ids_list,
+                token_type_ids_list,
+                special_tokens_masks,
+            ) = await self._tokenize_texts(texts, is_cross_encoder_request)
 
         # Process all requests
         tokenized_objs = []
         for i, req in enumerate(requests):
-            self._validate_one_request(obj[i], input_ids_list[i])
             token_type_ids = (
                 token_type_ids_list[i] if token_type_ids_list is not None else None
             )
+            input_ids, token_type_ids, _ = self._truncate_embedding_input(
+                req,
+                input_ids_list[i],
+                token_type_ids,
+                special_tokens_mask=(
+                    special_tokens_masks[i]
+                    if special_tokens_masks is not None
+                    else None
+                ),
+            )
+            self._validate_one_request(req, input_ids)
             tokenized_objs.append(
                 self._create_tokenized_object(
-                    req, req.text, input_ids_list[i], None, None, token_type_ids
+                    req, req.text, input_ids, None, None, token_type_ids
                 )
             )
         logger.debug(f"Completed batch processing for {batch_size} requests")

@@ -14,7 +14,7 @@ from unittest.mock import MagicMock, patch
 import pytest
 import torch
 
-from sglang.srt.managers.schedule_batch import Req, ReqKvInfo
+from sglang.srt.managers.req import Req, ReqKvInfo
 from sglang.srt.managers.scheduler import Scheduler
 from sglang.srt.mem_cache.base_prefix_cache import (
     CacheRequestHandle,
@@ -219,6 +219,7 @@ def _cache_for_wrapper(**kwargs):
         "pp_size": 1,
         "pp_group": None,
         "metrics_collector": None,
+        "token_to_kv_pool_allocator": None,
     }
     defaults.update(kwargs)
     # The stand-in's window slots, as a tree with these slots reports them.
@@ -2259,6 +2260,7 @@ def test_bidir_linker_rejects_partial_and_preserves_complete_split_state(
             full_untruncated_fill_ids=array("q", [1, 2, 3, 4, 5, 6]),
             extra_key=None,
             cache_salt=None,
+            _user_cache_salt=None,
             init_next_round_input=lambda *_args, **_kwargs: None,
             _compute_max_prefix_len=lambda _n: 4,
         )

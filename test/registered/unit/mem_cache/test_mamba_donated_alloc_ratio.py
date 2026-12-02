@@ -17,7 +17,7 @@ from unittest.mock import PropertyMock, patch
 
 import torch
 
-from sglang.srt.managers.schedule_batch import Req
+from sglang.srt.managers.req import Req
 from sglang.srt.mem_cache.base_prefix_cache import (
     DecLockRefParams,
     IncLockRefResult,
@@ -1066,6 +1066,7 @@ class TestBidirMambaCacheBoundaries(CustomTestCase):
                     mamba=SimpleNamespace(
                         enable_mamba_extra_buffer=True,
                         enable_mamba_extra_buffer_lazy=False,
+                        enable_mamba_decode_tracking=True,
                     )
                 ),
             ),
