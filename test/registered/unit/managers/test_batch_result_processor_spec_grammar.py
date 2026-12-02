@@ -212,6 +212,21 @@ class TestSpecV2GrammarTruncation(CustomTestCase):
         # No pre-claim: commit the full retained run (no -1 refund).
         self.assertEqual(req.kv.kv_committed_len, 2)
 
+    def test_runs_the_barrier_computed_advance_the_grammar_once(self):
+        req = _make_req(terminate_after=2)
+        proc = _make_processor()
+        batch = _FakeBatch([req])
+        result = _make_result(4, [3], [101, 102, 103, 0])
+
+        # The sampling barrier, inside the next verify, then result processing.
+        runs = proc.committed_runs(result, batch)
+        predict_tokens = proc._resolve_spec_v2_tokens(result, batch, [True])
+
+        self.assertIs(predict_tokens, runs)
+        self.assertEqual(predict_tokens, [[101, 102]])
+        self.assertEqual(req.grammar.accepted, [101, 102])
+        self.assertEqual(req.kv.kv_committed_len, 2)
+
 
 class TestReasoningTokenAccounting(CustomTestCase):
     def test_reasoning_count_stops_before_lookahead(self):
@@ -368,7 +383,10 @@ class TestFinishedMambaSpecCheckpoint(CustomTestCase):
                 result = _make_result(3, [3], [4, 5, 6])
                 result.num_correct_drafts_per_req_cpu = [2]
                 result.num_non_draft_tokens_per_req = non_draft
-                result.grammar_retained_tokens = [retained]
+                if retained is None:
+                    req.grammar = None
+                else:
+                    result.committed_runs = [retained]
                 self.assertEqual(
                     processor._mamba_can_cache_finished_req(req, result, 0), expected
                 )

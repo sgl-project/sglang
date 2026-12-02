@@ -273,20 +273,20 @@ class TestSpecDecodeLengthSnapshot(CustomTestCase):
                     speculative_output_stride=8,
                 )
 
-                def settle_grammar(result, batch):
+                def committed_runs(result, batch):
                     # Mutating request state must not affect the earlier snapshot.
                     for req in batch.reqs:
                         req.seqlen += 20
+                    return [[0], list(range(8, 16)), [16, 17, 18]]
 
                 processor = types.SimpleNamespace(
                     metrics_reporter=reporter,
                     model_worker=types.SimpleNamespace(on_verify_complete_cpu=Mock()),
-                    advance_grammar_fsm=settle_grammar,
+                    committed_runs=committed_runs,
                 )
-                tokens = SchedulerBatchResultProcessor._resolve_spec_v2_tokens(
+                SchedulerBatchResultProcessor._resolve_spec_v2_tokens(
                     processor, result, batch, [True, False, False]
                 )
-                self.assertEqual([len(ids) for ids in tokens], [1, 8, 3])
                 self.assertEqual([req.kv.kv_committed_len for req in reqs], [1, 0, 0])
                 metrics = reporter._build_scheduled_request_metrics(batch, result)
                 self.assertEqual(metrics.num_decode_requests, 3)

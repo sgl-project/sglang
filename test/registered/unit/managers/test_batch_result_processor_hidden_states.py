@@ -21,7 +21,7 @@ from sglang.srt.managers.scheduler_components.request_list import (
     ListKind,
 )
 from sglang.srt.managers.utils import GenerationBatchResult
-from sglang.srt.model_executor.forward_mode import CaptureHiddenMode
+from sglang.srt.model_executor.forward_mode import CaptureHiddenMode, ForwardMode
 from sglang.srt.runtime_context import get_context
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.scheduler_test_utils import FakeReq, release_only_retirer
@@ -265,7 +265,7 @@ class TestPrefillHiddenStateOffsets(CustomTestCase):
                     next_token_ids=torch.tensor([0, 1]),
                     extend_input_len_per_req=[2, 3],
                     extend_logprob_start_len_per_req=None,
-                    grammar_advanced=False,
+                    committed_runs=None,
                     can_run_cuda_graph=False,
                     skipped_output_comm=False,
                 )
@@ -286,6 +286,62 @@ class TestPrefillHiddenStateOffsets(CustomTestCase):
 
                 self.assertEqual(middle.hidden_states, [])
                 self.assertEqual(last.hidden_states, [[22.0]])
+
+
+class TestPrefillGrammarAfterBarrier(CustomTestCase):
+    def test_prefill_token_advances_the_grammar_once(self):
+        """The sampling barrier may compute an extend result's runs before
+        processing, advancing the grammar; processing then does not advance it
+        again."""
+        for barrier in (True, False):
+            with self.subTest(barrier=barrier):
+                req = _PrefillReq(rid="r", return_hidden_states=False)
+                req.grammar = Mock(**{"is_terminated.return_value": False})
+                batch = SimpleNamespace(
+                    reqs=[req],
+                    chunked_req=None,
+                    forward_mode=ForwardMode.EXTEND,
+                    decoding_reqs=[],
+                    return_logprob=False,
+                    return_hidden_states=False,
+                    return_hidden_states_mode=CaptureHiddenMode.NULL,
+                    spec_info=None,
+                    prefill_stats=None,
+                    dp_cooperation_info=None,
+                )
+                result = SimpleNamespace(
+                    copy_done=None,
+                    auxiliary_host_output=None,
+                    routed_experts_output=None,
+                    indexer_topk_output=None,
+                    kv_weight_version_record=None,
+                    logits_output=None,
+                    next_token_ids=torch.tensor([7]),
+                    extend_input_len_per_req=[2],
+                    extend_logprob_start_len_per_req=None,
+                    committed_runs=None,
+                    can_run_cuda_graph=False,
+                    skipped_output_comm=False,
+                )
+                processor = _make_processor(self)
+                if barrier:
+                    self.assertEqual(processor.committed_runs(result, batch), [[7]])
+
+                with (
+                    patch(
+                        "sglang.srt.managers.scheduler_components."
+                        "batch_result_processor.checkpoint_kv_cache"
+                    ),
+                    patch(
+                        "sglang.srt.managers.scheduler_components."
+                        "batch_result_processor.get_memory",
+                        return_value=SimpleNamespace(enable_hisparse=False),
+                    ),
+                ):
+                    processor.process_batch_result_prefill(batch, result)
+
+                req.grammar.accept_token.assert_called_once_with(7)
+                self.assertEqual(req.output_ids, [7])
 
 
 class TestRowsStillInBatch(CustomTestCase):
@@ -335,7 +391,7 @@ class TestRowsStillInBatch(CustomTestCase):
                     next_token_ids=torch.tensor([7, 8]),
                     extend_input_len_per_req=[2, 3],
                     extend_logprob_start_len_per_req=None,
-                    grammar_advanced=False,
+                    committed_runs=None,
                     can_run_cuda_graph=False,
                     skipped_output_comm=False,
                 )

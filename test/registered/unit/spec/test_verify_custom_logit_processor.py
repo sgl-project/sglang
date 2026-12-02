@@ -5,7 +5,7 @@ req.output_ids yet lead every row's prefix."""
 import itertools
 import unittest
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import torch
 
@@ -15,6 +15,7 @@ from sglang.srt.managers.scheduler import Scheduler
 from sglang.srt.managers.scheduler_components.batch_result_processor import (
     SchedulerBatchResultProcessor,
 )
+from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.sampling.custom_logit_processor import (
     ROW_PREFIX_KEY,
     CustomLogitProcessor,
@@ -190,66 +191,94 @@ class TestPendingOutputIdsLeadRowPrefixes(CustomTestCase):
         self.assertEqual(seen, [[[ROOT], [ROOT, 2], [ROOT, 2, 3], [], [2], [2, 3]]])
 
 
-class TestPendingOutputIds(CustomTestCase):
-    def _pending(self, result, reqs, *, decode, chunked_req=None, left=()):
-        batch = SimpleNamespace(
-            reqs=reqs,
-            chunked_req=chunked_req,
-            forward_mode=SimpleNamespace(
-                is_decode=lambda: decode, is_extend=lambda: not decode
-            ),
-        )
-        processor = SimpleNamespace(still_in_batch=lambda req: req not in left)
-        return SchedulerBatchResultProcessor.pending_output_ids(
-            processor, result, batch
-        )
-
-    def test_decode_lists_each_accepted_run(self):
-        plain, grammar, no_processor, left = (
-            _Req(custom_logit_processor="p", grammar=None),
-            _Req(custom_logit_processor="p", grammar="fsm"),
-            _Req(custom_logit_processor=None, grammar=None),
-            _Req(custom_logit_processor="p", grammar=None),
-        )
-        result = SimpleNamespace(
-            copy_done=None,
-            next_token_ids=torch.tensor([1, 2, 0, 3, 4, 5, 6, 0, 0, 7, 8, 0]),
-            accept_lens=torch.tensor([2, 3, 1, 2]),
-            speculative_output_stride=3,
-            # advance_grammar_fsm cut the grammar request's run at termination
-            grammar_retained_tokens=[None, [3], None, None],
-        )
-        self.assertEqual(
-            self._pending(
-                result, [plain, grammar, no_processor, left], decode=True, left=(left,)
-            ),
-            {plain: [1, 2], grammar: [3]},
-        )
-
-    def test_extend_lists_the_prefill_token_except_a_middle_chunk(self):
-        done, chunked = (_Req(custom_logit_processor="p") for _ in range(2))
-        result = SimpleNamespace(copy_done=None, next_token_ids=torch.tensor([9, 4]))
-        self.assertEqual(
-            self._pending(result, [done, chunked], decode=False, chunked_req=chunked),
-            {done: [9]},
-        )
-
-    def test_the_barrier_advances_the_grammar_then_merges_queued_results(self):
-        req = _Req()
-        calls = []
+class TestCommittedRuns(CustomTestCase):
+    def _runs(self, result, reqs, *, mode, accept, chunked_req=None, left=()):
+        batch = SimpleNamespace(reqs=reqs, chunked_req=chunked_req, forward_mode=mode)
         processor = SimpleNamespace(
-            advance_grammar_fsm=lambda result, batch: calls.append(("fsm", result)),
-            pending_output_ids=lambda result, batch: (
-                calls.append(("pending", result)) or {req: [result]}
+            _rows_still_in_batch=lambda batch: [req not in left for req in batch.reqs],
+            _accept_grammar_tokens=accept,
+        )
+        return SchedulerBatchResultProcessor.committed_runs(processor, result, batch)
+
+    def test_decode_holds_each_accepted_run_cut_by_the_grammar(self):
+        """The grammar keeps the first token of the run it accepts; a grammar
+        request that left the batch keeps its run and advances nothing."""
+        plain, grammar, left = _Req(grammar=None), _Req(grammar=[]), _Req(grammar=[])
+        result = SimpleNamespace(
+            committed_runs=None,
+            copy_done=Mock(),
+            next_token_ids=torch.tensor([1, 2, 0, 3, 4, 5, 6, 7, 0]),
+            accept_lens=torch.tensor([2, 3, 2]),
+            speculative_output_stride=3,
+        )
+        accept = lambda req, run: req.grammar.append(run) or run[:1]
+        runs = self._runs(
+            result,
+            [plain, grammar, left],
+            mode=ForwardMode.DECODE,
+            accept=accept,
+            left=(left,),
+        )
+        self.assertEqual(runs, [[1, 2], [3], [6, 7]])
+        self.assertEqual((grammar.grammar, left.grammar), ([[3, 4, 5]], []))
+        # Memoized: a second call neither waits on the copy nor advances again.
+        self.assertIs(
+            self._runs(
+                result, [plain, grammar, left], mode=ForwardMode.DECODE, accept=accept
+            ),
+            runs,
+        )
+        self.assertEqual(grammar.grammar, [[3, 4, 5]])
+        result.copy_done.synchronize.assert_called_once()
+
+    def test_extend_holds_the_sampled_token_and_nothing_for_a_middle_chunk(self):
+        done, chunked = _Req(grammar=[]), _Req(grammar=[])
+        result = SimpleNamespace(
+            committed_runs=None, copy_done=None, next_token_ids=torch.tensor([9, 4])
+        )
+        runs = self._runs(
+            result,
+            [done, chunked],
+            mode=ForwardMode.EXTEND,
+            accept=lambda req, token: req.grammar.append(token),
+            chunked_req=chunked,
+        )
+        self.assertEqual(runs, [[9], []])
+        self.assertEqual((done.grammar, chunked.grammar), ([9], []))
+
+    def test_the_barrier_merges_processor_runs_and_skips_results_it_needs_nothing_from(
+        self,
+    ):
+        processor_req, left, plain = _Req(), _Req(), _Req()
+        for req in (processor_req, left):
+            req.custom_logit_processor = "p"
+        plain.custom_logit_processor = None
+
+        def queued(mode, reqs, runs, has_grammar=False):
+            batch = SimpleNamespace(
+                forward_mode=mode, reqs=reqs, has_grammar=has_grammar
+            )
+            return batch, runs
+
+        queue = [
+            queued(ForwardMode.DECODE, [processor_req, left], [[1, 2], [5]]),
+            queued(ForwardMode.DECODE, [plain], [[6]]),
+            queued(ForwardMode.DECODE, [plain], [[7]], has_grammar=True),
+            queued(ForwardMode.PREBUILT, [processor_req], [[8]]),
+            queued(ForwardMode.EXTEND, [plain, processor_req], [[3], [9]]),
+        ]
+        computed = []
+        scheduler = SimpleNamespace(
+            result_queue=queue,
+            still_in_batch=lambda req: req is not left,
+            batch_result_processor=SimpleNamespace(
+                committed_runs=lambda runs, batch: computed.append(runs) or runs
             ),
         )
-        scheduler = SimpleNamespace(
-            result_queue=[("b1", 1), ("b2", 2)], batch_result_processor=processor
-        )
-        self.assertEqual(Scheduler._sampling_barrier(scheduler), {req: [1, 2]})
         self.assertEqual(
-            calls, [("fsm", 1), ("pending", 1), ("fsm", 2), ("pending", 2)]
+            Scheduler._sampling_barrier(scheduler), {processor_req: [1, 2, 9]}
         )
+        self.assertEqual(computed, [[[1, 2], [5]], [[7]], [[3], [9]]])
 
 
 class TestCustomLogitProcessorSync(CustomTestCase):

@@ -156,12 +156,10 @@ class GenerationBatchResult:
     # algorithms have one bonus token; UNO also emits its clean root.
     num_non_draft_tokens_per_req: int = 1
 
-    # Grammar FSM advance memoization (spec-v2 overlap). advance_grammar_fsm sets
-    # these once — eagerly via the scheduler's sampling barrier inside verify(), or
-    # lazily in _resolve_spec_v2_tokens — and the latter consumes
-    # grammar_retained_tokens instead of re-advancing the FSM.
-    grammar_advanced: bool = False
-    grammar_retained_tokens: Optional[list] = None
+    # Per batch row, the tokens processing this result commits; set once by
+    # SchedulerBatchResultProcessor.committed_runs, which advances the grammar
+    # FSM as it computes them.
+    committed_runs: Optional[List[List[int]]] = None
 
     # FIXME(lsyin): maybe move to a better place?
     # sync path: forward stream -> output processor

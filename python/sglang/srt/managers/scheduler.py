@@ -2404,12 +2404,22 @@ class Scheduler(
         """
         pending_output_ids: Dict[Req, List[int]] = {}
         for prev_batch, prev_result in self.result_queue:
-            self.batch_result_processor.advance_grammar_fsm(prev_result, prev_batch)
-            tokens = self.batch_result_processor.pending_output_ids(
-                prev_result, prev_batch
-            )
-            for req, req_tokens in tokens.items():
-                pending_output_ids.setdefault(req, []).extend(req_tokens)
+            mode = prev_batch.forward_mode
+            if not (mode.is_decode() or mode.is_extend()):
+                continue
+            processor_rows = [
+                i
+                for i, req in enumerate(prev_batch.reqs)
+                if req.custom_logit_processor is not None and self.still_in_batch(req)
+            ]
+            # Computing the runs advances the grammar FSM the verify's bitmask
+            # reads; a result with no grammar and no processor row gives this
+            # verify nothing, so its copy is not waited on.
+            if not processor_rows and not prev_batch.has_grammar:
+                continue
+            runs = self.batch_result_processor.committed_runs(prev_result, prev_batch)
+            for i in processor_rows:
+                pending_output_ids.setdefault(prev_batch.reqs[i], []).extend(runs[i])
         return pending_output_ids
 
     def ingest_requests(self, stop_at_pause: bool = False) -> List:

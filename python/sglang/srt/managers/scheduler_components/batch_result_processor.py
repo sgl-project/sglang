@@ -8,7 +8,6 @@ from typing import (
     TYPE_CHECKING,
     Any,
     Callable,
-    Dict,
     List,
     Optional,
     Tuple,
@@ -588,7 +587,7 @@ class SchedulerBatchResultProcessor:
                         self._apply_prefill_grammar(
                             req=req,
                             next_token_id=next_token_id,
-                            already_advanced=result.grammar_advanced,
+                            already_advanced=result.committed_runs is not None,
                         )
 
                 else:
@@ -981,9 +980,7 @@ class SchedulerBatchResultProcessor:
 
         self.metrics_reporter.snapshot_spec_decode_metrics(batch, result)
 
-        next_token_ids = result.next_token_ids.tolist()
         accept_lens = result.accept_lens.tolist()
-        stride = _get_speculative_output_stride(result)
         num_non_draft = result.num_non_draft_tokens_per_req
         result.num_correct_drafts_per_req_cpu = [
             length - num_non_draft for length in accept_lens
@@ -1008,44 +1005,29 @@ class SchedulerBatchResultProcessor:
             result.num_correct_drafts_per_req_cpu, batch_size=len(batch.reqs)
         )
 
-        # Advance the grammar FSM over this batch's committed tokens (idempotent):
-        # a worker with the sampling barrier already did this inside verify();
-        # otherwise advance now. The run below consumes
-        # result.grammar_retained_tokens instead of re-advancing.
-        self.advance_grammar_fsm(result, batch)
-
-        predict_tokens = []
+        # The sampling barrier may have computed them inside verify().
+        committed_runs = self.committed_runs(result, batch)
         for i, req in enumerate(batch.reqs):
-            accept_tokens = next_token_ids[i * stride : i * stride + accept_lens[i]]
-
             if not still_in_batch_rows[i]:
                 # Nothing to settle: no worker pre-claims the bonus, so
                 # kv_committed_len already holds the committed prefix.
-                pass
-            else:
-                if req.grammar is not None:
-                    # FSM already advanced + truncated by advance_grammar_fsm; reuse
-                    # the retained (grammar-legal) run instead of advancing again.
-                    accept_tokens = result.grammar_retained_tokens[i]
+                continue
 
-                # Commit the full accepted run (drafts + bonus).
-                num_accept_tokens = len(accept_tokens)
-                req.kv.commit_decode(num_accept_tokens)
-                req.spec_verify_ct += 1
+            # Commit the full accepted run (drafts + bonus).
+            req.kv.commit_decode(len(committed_runs[i]))
+            req.spec_verify_ct += 1
 
-                num_correct_drafts = result.num_correct_drafts_per_req_cpu[i]
-                req.spec_num_correct_drafts += num_correct_drafts
-                req.update_spec_correct_drafts_histogram(num_correct_drafts)
+            num_correct_drafts = result.num_correct_drafts_per_req_cpu[i]
+            req.spec_num_correct_drafts += num_correct_drafts
+            req.update_spec_correct_drafts_histogram(num_correct_drafts)
 
-                if block_accept_lens is not None:
-                    req.spec_num_block_accept_tokens += block_accept_lens[i]
-                if cap_lens is not None:
-                    req.spec_num_cap_tokens += cap_lens[i]
-                    req.update_spec_cap_lens_histogram(cap_lens[i])
+            if block_accept_lens is not None:
+                req.spec_num_block_accept_tokens += block_accept_lens[i]
+            if cap_lens is not None:
+                req.spec_num_cap_tokens += cap_lens[i]
+                req.update_spec_cap_lens_histogram(cap_lens[i])
 
-            predict_tokens.append(accept_tokens)
-
-        return predict_tokens
+        return committed_runs
 
     def _accept_grammar_tokens(
         self, req: Req, tokens: Union[int, List[int]]
@@ -1084,104 +1066,48 @@ class SchedulerBatchResultProcessor:
             )
         return retained
 
-    def advance_grammar_fsm(
+    def committed_runs(
         self, result: GenerationBatchResult, batch: ScheduleBatch
-    ) -> None:
-        """Advance each req's grammar FSM over the tokens THIS batch committed, and
-        (for decode) memoize the grammar-truncated run on ``result``.
+    ) -> List[List[int]]:
+        """Per row of ``batch``, the tokens processing ``result`` appends to
+        req.output_ids, computed once and memoized on ``result``: a spec decode
+        row's accepted run, an extend row's sampled token, nothing for the
+        chunked request.
 
-        This is the single place the spec-v2 FSM advances. It is idempotent
-        (``result.grammar_advanced``) so it runs either eagerly — inside ``verify(N)``
-        via the scheduler's sampling barrier, so the advance overlaps the target-verify
-        forward — or lazily from the result processors on the non-overlap / non-EAGLE
-        paths. It handles both decode (the accepted spec run) and extend (the single
-        prefilled token) results, so the barrier can resolve whatever the previous
-        batch was — e.g. the extend->decode boundary.
-
-        It checks the rows still in the batch itself: the sampling barrier calls it
-        during ``run_batch``, before the step is processed.
+        Computing them advances the grammar FSM of each row still in the batch
+        and cuts a decode run at the token that terminates its grammar, so the
+        over-drafted suffix is never committed to KV nor emitted. The sampling
+        barrier computes them inside verify(), so this overlaps the target
+        forward; otherwise spec decode processing does, and prefill processing
+        advances the FSM itself. A row that left the batch keeps its accepted
+        run; nothing commits it.
         """
-        if result.grammar_advanced or not batch.has_grammar:
-            return
-        is_decode = batch.forward_mode.is_decode()
-        if not (is_decode or batch.forward_mode.is_extend()):
-            return
+        if result.committed_runs is not None:
+            return result.committed_runs
         still_in_batch_rows = self._rows_still_in_batch(batch)
         if result.copy_done is not None:
             result.copy_done.synchronize()
         next_token_ids = result.next_token_ids.tolist()
 
-        if not is_decode:
-            # Extend: advance over the single token each completed-prefill req emitted
-            # (mirrors process_batch_result_prefill's per-req token indexing).
+        runs = []
+        if batch.forward_mode.is_decode():
+            accept_lens = result.accept_lens.tolist()
+            stride = _get_speculative_output_stride(result)
             for i, req in enumerate(batch.reqs):
-                if (
-                    req.grammar is None
-                    or not still_in_batch_rows[i]
-                    or req is batch.chunked_req
-                ):
+                run = next_token_ids[i * stride : i * stride + accept_lens[i]]
+                if req.grammar is not None and still_in_batch_rows[i]:
+                    run = self._accept_grammar_tokens(req, run)
+                runs.append(run)
+        else:
+            for i, req in enumerate(batch.reqs):
+                if req is batch.chunked_req:
+                    runs.append([])
                     continue
-                self._accept_grammar_tokens(req, next_token_ids[i])
-            result.grammar_advanced = True
-            return
-
-        # Decode: only the spec-v2 path reaches here (the sampling barrier for
-        # spec-overlap workers and _resolve_spec_v2_tokens). Non-spec grammar decode
-        # advances its FSM in process_batch_result_decode and has no accept_lens, so
-        # bail out defensively.
-        if result.accept_lens is None:
-            return
-        accept_lens = result.accept_lens.tolist()
-        stride = _get_speculative_output_stride(result)
-        retained = [None] * len(batch.reqs)
-        for i, req in enumerate(batch.reqs):
-            if req.grammar is None or not still_in_batch_rows[i]:
-                continue
-            accept_tokens = next_token_ids[i * stride : i * stride + accept_lens[i]]
-            # Stop accepting once the grammar terminates so the over-drafted suffix
-            # is never committed to KV nor emitted; this advances the FSM.
-            retained[i] = self._accept_grammar_tokens(req, accept_tokens)
-        result.grammar_retained_tokens = retained
-        result.grammar_advanced = True
-
-    def pending_output_ids(
-        self, result: GenerationBatchResult, batch: ScheduleBatch
-    ) -> Dict[Req, List[int]]:
-        """The tokens processing ``result`` will append to req.output_ids, for
-        each request with a custom logit processor; the sampling barrier hands
-        them to a verify that launches before ``result`` is processed. Call it
-        after ``advance_grammar_fsm``: a grammar request commits its retained
-        run. Mirrors what ``process_batch_result_prefill`` and
-        ``_resolve_spec_v2_tokens`` commit."""
-        rows = [
-            i
-            for i, req in enumerate(batch.reqs)
-            if req.custom_logit_processor is not None and self.still_in_batch(req)
-        ]
-        is_decode = batch.forward_mode.is_decode()
-        if not rows or not (is_decode or batch.forward_mode.is_extend()):
-            return {}
-        if result.copy_done is not None:
-            result.copy_done.synchronize()
-        next_token_ids = result.next_token_ids.tolist()
-
-        if not is_decode:
-            return {
-                batch.reqs[i]: [next_token_ids[i]]
-                for i in rows
-                if batch.reqs[i] is not batch.chunked_req
-            }
-
-        accept_lens = result.accept_lens.tolist()
-        stride = _get_speculative_output_stride(result)
-        pending = {}
-        for i in rows:
-            req = batch.reqs[i]
-            if req.grammar is not None:
-                pending[req] = result.grammar_retained_tokens[i]
-            else:
-                pending[req] = next_token_ids[i * stride : i * stride + accept_lens[i]]
-        return pending
+                if req.grammar is not None and still_in_batch_rows[i]:
+                    self._accept_grammar_tokens(req, next_token_ids[i])
+                runs.append([next_token_ids[i]])
+        result.committed_runs = runs
+        return runs
 
     def process_batch_result_idle(
         self,
@@ -1271,7 +1197,7 @@ class SchedulerBatchResultProcessor:
                 continue
 
             # next_token_id is a per-req list: 1 token for non-spec, the verified
-            # run for spec (already grammar-truncated in _resolve_spec_v2_tokens).
+            # run for spec (already grammar-truncated in committed_runs).
             next_token_id = next_token_ids[i]
             is_spec = not batch.spec_algorithm.is_none()
 
@@ -1331,7 +1257,7 @@ class SchedulerBatchResultProcessor:
             if req.grammar is not None:
                 if not is_spec:
                     # Normal decode advances the grammar for its single token
-                    # here; spec already advanced it in _resolve_spec_v2_tokens.
+                    # here; spec already advanced it in committed_runs.
                     self._accept_grammar_tokens(req, next_token_id)
                 req.grammar.finished = req.finished()
 
@@ -1718,15 +1644,14 @@ class SchedulerBatchResultProcessor:
         if req.owned_kv_len() != req.kv.kv_committed_len:
             return False
 
-        retained = result.grammar_retained_tokens
-        if retained is None or retained[i] is None:
+        if req.grammar is None:
             return True
 
         num_verified = (
             result.num_correct_drafts_per_req_cpu[i]
             + result.num_non_draft_tokens_per_req
         )
-        return len(retained[i]) == num_verified
+        return len(result.committed_runs[i]) == num_verified
 
     def commit_handoff_token(
         self,
@@ -1939,11 +1864,12 @@ class SchedulerBatchResultProcessor:
         elif result.num_correct_drafts_per_req_cpu is not None:
             cur = req.seqlen - 1
             num_non_draft = result.num_non_draft_tokens_per_req
-            retained = result.grammar_retained_tokens
-            if retained is not None and retained[i] is not None:
+            if req.grammar is not None:
                 # NOTE(kpham-sgl): grammar-truncated run, minus non-draft
                 # tokens ahead of the tracked verify window (UNO's root).
-                num_committed = max(len(retained[i]) - (num_non_draft - 1), 0)
+                num_committed = max(
+                    len(result.committed_runs[i]) - (num_non_draft - 1), 0
+                )
             else:
                 num_committed = result.num_correct_drafts_per_req_cpu[i] + 1
             prev = cur - num_committed
