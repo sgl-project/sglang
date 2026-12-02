@@ -27,7 +27,8 @@ from sglang.srt.managers.io_struct import (
     ShutdownReq,
     TokenizedGenerateReqInput,
 )
-from sglang.srt.managers.schedule_batch import NextBatchPlan, Req, ScheduleBatch
+from sglang.srt.managers.req import Req
+from sglang.srt.managers.schedule_batch import NextBatchPlan, ScheduleBatch
 from sglang.srt.managers.schedule_policy import SchedulePolicy
 from sglang.srt.managers.scheduler import Scheduler, _dispatch_event_loop_once
 from sglang.srt.managers.scheduler_components.deferred_responses import (
@@ -251,7 +252,7 @@ class _Scheduler(SchedulerDisaggregationPrefillMixin):
         self._maybe_clear_mm_inputs = Mock()
         self.maybe_send_health_check_signal = Mock()
         self.disagg_prefill_transfer_queue = _sending()
-        self.send_kv_chunk = Mock()
+        self.send_kv = Mock()
         self.process_pending_chunked_abort = Mock()
         self.dp_attn_adapter = SimpleNamespace(
             maybe_prepare_mlp_sync_batch=lambda batch: batch,
@@ -888,11 +889,11 @@ class TestPrefillResultPolling(CustomTestCase):
                 _run_loop(scheduler, enabled=enabled)
 
                 self.assertEqual(
-                    scheduler.send_kv_chunk.call_args_list,
+                    scheduler.send_kv.call_args_list,
                     [
-                        call(req, last_chunk=False, end_idx=4),
-                        call(req, last_chunk=False, end_idx=8),
-                        call(req, last_chunk=True),
+                        call(req, end_idx=4),
+                        call(req, end_idx=8),
+                        call(req),
                     ],
                 )
                 # Pause must not take a cache snapshot that resume repeats.
@@ -992,9 +993,7 @@ class TestPrefillResultPolling(CustomTestCase):
                     scheduler.result_processes,
                     {b.forward_iter: 1 for b in [*chunks, other]},
                 )
-                scheduler.send_kv_chunk.assert_called_once_with(
-                    other.reqs[0], last_chunk=True
-                )
+                scheduler.send_kv.assert_called_once_with(other.reqs[0])
 
     def _run_ranks(self, worker, world_size, *args):
         context = multiprocessing.get_context("spawn")
@@ -1022,7 +1021,8 @@ class _ForwardLaunched(Exception):
 
 
 class _EarlySendScheduler(SchedulerDisaggregationPrefillMixin):
-    """Just enough Scheduler state for run_batch to reach the forward launch."""
+    """Just enough Scheduler state for run_batch to reach the forward launch,
+    and for process_prefill_chunk to send a chunk."""
 
     _on_step_launch = Scheduler._on_step_launch
 
@@ -1041,7 +1041,17 @@ class _EarlySendScheduler(SchedulerDisaggregationPrefillMixin):
         self.enable_staging = False
         self.enable_overlap = False
         self.token_to_kv_pool_allocator = SimpleNamespace(page_size=64)
-        self.send_kv_chunk = Mock()
+        # The wait event each send saw on its sender when it was issued.
+        self.send_wait_events = []
+        self.send_kv = Mock(
+            side_effect=lambda req, **kwargs: self.send_wait_events.append(
+                getattr(
+                    getattr(req, "disagg_kv_sender", None),
+                    "_next_send_wait_event",
+                    None,
+                )
+            )
+        )
 
     @property
     def is_generation(self):
@@ -1081,11 +1091,37 @@ class TestCachedPrefixEarlySend(CustomTestCase):
                     with self.assertRaises(_ForwardLaunched):
                         Scheduler.run_batch(scheduler, batch)
                 if expect_send:
-                    scheduler.send_kv_chunk.assert_called_once_with(
-                        req, last_chunk=False, end_idx=128
-                    )
+                    scheduler.send_kv.assert_called_once_with(req, end_idx=128)
                 else:
-                    scheduler.send_kv_chunk.assert_not_called()
+                    scheduler.send_kv.assert_not_called()
+
+
+class TestIntermediateChunkSend(CustomTestCase):
+    def test_pp_chunk_send_waits_on_its_own_microbatch_forward(self):
+        """Under PP the loop sends a chunk before it processes the result of
+        the microbatch that computed it, so that forward may still be writing
+        the KV; overlap defers the send to result processing instead."""
+        for pp_size, waits in ((1, False), (2, True)):
+            scheduler = _EarlySendScheduler()
+            scheduler.launch_event = object()
+            req = _Request(
+                prefix_len=0, extend_end=128, disagg_kv_sender=SimpleNamespace()
+            )
+            scheduler.chunked_req = req
+            scheduler.checkpoint_disagg_prefill = Mock()
+            scheduler.check_bootstrap = lambda req: True
+            with self.subTest(pp_size=pp_size), published_topology(pp_size=pp_size):
+                scheduler.process_prefill_chunk(
+                    last_batch=None,
+                    running_batch=SimpleNamespace(batch_is_full=True),
+                )
+                scheduler.send_kv.assert_called_once_with(req)
+                (wait_event,) = scheduler.send_wait_events
+                if waits:
+                    # The loop's event for its newest launch, at or after this chunk's.
+                    self.assertIs(wait_event, scheduler.launch_event)
+                else:
+                    self.assertIsNone(wait_event)
 
 
 if __name__ == "__main__":
