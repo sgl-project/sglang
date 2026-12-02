@@ -82,6 +82,7 @@ if _is_musa:
         # ver=4 caller (VisionFlash4Attention) is gated to CUDA.
         return flash_attn_varlen_func(*args, **kwargs)
 
+
 if _is_xpu:
     from sgl_kernel.flash_attn import flash_attn_varlen_func
 
