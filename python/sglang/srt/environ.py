@@ -2489,6 +2489,11 @@ class Envs:
     # Set 1 for the legacy split writer. Omits Hadamard; pre-quant logits match.
     # Separate from the CUDA flag: that one also packs wk+weights_proj.
     SGLANG_DISABLE_AITER_FUSED_FP8_DSA_INDEXER = EnvBool(False)
+    # Indexer fallback path (non-dual-stream decode, eager extend): build the SSMax
+    # head gate with one ssmax_scale_gates launch, as the dual-stream path does.
+    # Opt-in: differs from the eager chain by a few fp32 ulp, or by one bf16
+    # rounding where torch.compile fused that chain. Ignored with weights_proj LoRA.
+    SGLANG_ENABLE_DSA_INDEXER_FUSED_SSMAX_GATE = EnvBool(False)
     # Opt-in perf path for --dsa-prefill-backend flashmla_sparse_q8: fuse the
     # absorbed q bmm with the nope/rope concat + fp8 cast so q is written
     # directly in fp8 ("born fp8") and the standalone concat-cast kernel

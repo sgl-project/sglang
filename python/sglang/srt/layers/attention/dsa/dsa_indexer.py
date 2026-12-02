@@ -483,6 +483,10 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
             self.ssmax_scaling_b = nn.Parameter(
                 torch.empty(self.n_heads, dtype=torch.float32), requires_grad=False
             )
+        self.fused_ssmax_gate = (
+            self.ssmax_scaling_s is not None
+            and envs.SGLANG_ENABLE_DSA_INDEXER_FUSED_SSMAX_GATE.get()
+        )
         # [wk | weights_proj] rows for the merged GEMM
         self._wk_gate_weight: Optional[torch.Tensor] = None
         self.num_init_tokens = self.num_local_tokens = 0
@@ -2856,6 +2860,7 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
             else:
                 x_for_gate = x
 
+            ssmax_applied = False
             if in_piecewise_or_breakable_cuda_graph:
                 if self.use_dsa_indexer_fusion:
                     weights = scale_head_gate_graph(
@@ -2879,9 +2884,14 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
             elif weights_proj_lora:
                 weights = self.weights_proj(x_for_gate)[0].float() * self.n_heads**-0.5
                 weights = self._apply_q_scale_and_softmax_scale(weights, q_scale)
+            elif self.fused_ssmax_gate:
+                weights = self._apply_q_scale_softmax_scale_and_ssmax(
+                    self._project_and_scale_head_gates(x_for_gate), q_scale, positions
+                )
+                ssmax_applied = True
             else:
                 weights = self._get_logits_head_gate(x_for_gate, q_scale)
-            if not self.use_dsa_indexer_fusion:
+            if not self.use_dsa_indexer_fusion and not ssmax_applied:
                 weights = self._apply_ssmax_to_scaled_gates(weights, positions)
 
         if _is_cuda or _is_hip or _is_xpu:
