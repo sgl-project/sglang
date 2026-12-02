@@ -1538,8 +1538,9 @@ class PrefillAdder:
             self.log_storage_hit_tokens += storage_hit
 
         fulfilled_storage_hit = req.fulfilled_storage_hit_len(prefix_len)
+        storage_hit = req.storage_hit_length
         reason = None
-        if fulfilled_storage_hit < req.storage_hit_length:
+        if fulfilled_storage_hit < storage_hit:
             reason = (
                 "device_capacity"
                 if req.needs_host_load_back()
@@ -1551,6 +1552,17 @@ class PrefillAdder:
             fulfilled_tokens=fulfilled_storage_hit,
             reason=reason,
         )
+        if storage_hit > 0 and req.time_stats.trace_ctx.tracing_enable:
+            req.time_stats.trace_ctx.trace_event(
+                "hicache_storage_admission",
+                level=1,
+                attrs={
+                    "storage_hit_tokens": storage_hit,
+                    "admitted_storage_tokens": fulfilled_storage_hit,
+                    "device_prefix_tokens": prefix_len,
+                    "outcome": reason or "fulfilled",
+                },
+            )
 
     def _get_dllm_remain_tokens(
         self, req: Optional[Req] = None, *, reuses_kv: bool = False
