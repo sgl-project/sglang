@@ -368,7 +368,7 @@ export const DiffusionModelCatalog = ({ category }) => {
     {
       name: "FLUX 3 Action",
       modelIds: ["black-forest-labs/flux-3-action-droid"],
-      cookbook: "/cookbook/vla/FLUX/FLUX-3-Action",
+      cookbook: "/cookbook/diffusion/FLUX/FLUX-3-Action",
     },
     {
       name: "Praxis-1",
@@ -376,7 +376,7 @@ export const DiffusionModelCatalog = ({ category }) => {
         "runwayml/praxis-1-droid-lerobot",
         "runwayml/praxis-1-yam-lerobot",
       ],
-      cookbook: "/cookbook/vla/Runway/Praxis-1",
+      cookbook: "/cookbook/diffusion/Runway/Praxis-1",
     },
     {
       name: "LingBotWorld",
@@ -402,7 +402,7 @@ export const DiffusionModelCatalog = ({ category }) => {
     {
       name: "Pi0.5",
       modelIds: ["lerobot/pi05_base", "lerobot/pi05_libero_base"],
-      cookbook: "/cookbook/vla/OpenPI/Pi0.5",
+      cookbook: "/cookbook/diffusion/OpenPI/Pi0.5",
     },
     {
       name: "Motubrain 2.0",
@@ -411,7 +411,7 @@ export const DiffusionModelCatalog = ({ category }) => {
         "GensPI/Motubrain2.0-Distill",
         "GensPI/Motubrain2.0-Base-AgileX-Piper",
       ],
-      cookbook: "/cookbook/vla/GensPI/Motubrain-2.0",
+      cookbook: "/cookbook/diffusion/GensPI/Motubrain-2.0",
     },
   ],
   };
