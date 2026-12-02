@@ -20,6 +20,7 @@ from sglang.srt.arg_groups.arg_utils import A, Arg, resolvable_fields
 from sglang.srt.arg_groups.model_override_base import register_model_override
 from sglang.srt.arg_groups.model_overrides import qwen3_vl as qwen3_vl_module
 from sglang.srt.arg_groups.overrides import (
+    _check_dsa_backend_constraints,
     collect_model_override_declarations,
     resolution_result,
     validate_declarations,
@@ -1043,6 +1044,55 @@ class TestSm100DefaultAttnBackendHeadDims(CustomTestCase):
 
     def test_asymmetric_kv_still_uses_fa4(self):
         self.assertEqual(self._default(_sm100_head_dim_model_config(192, 128)), "fa4")
+
+
+# Re-homed from test_dsa_dcp_backend_defaults.py, which #53964 dropped from the
+# per-commit CPU suite. The calls pass the geometry that
+# _check_dsa_backend_constraints gained after those cases were first written.
+_CAPABILITY = "torch.cuda.get_device_capability"
+_DSA_GEOMETRY = dict(kv_lora_rank=512, qk_rope_head_dim=64)
+
+
+class TestDsaTrtllmDeviceConstraint(CustomTestCase):
+    """The trtllm DSA backend dispatches flashinfer's TRT-LLM-GEN MLA kernels,
+    which the pinned flashinfer builds only for SM100/SM103/SM107, so asking for
+    it on another device must be refused at launch instead of mid-forward."""
+
+    def test_trtllm_allowed_only_where_pinned_flashinfer_builds_it(self):
+        # Matches the pinned flashinfer's own answer text so a probe failure
+        # cannot pass as a rejection; loosening this gate to `major == 10`
+        # turns the (10, 1) case red.
+        refusal = "requires SM100/SM103/SM107"
+        with patch(_CAPABILITY, return_value=(10, 0)):
+            _check_dsa_backend_constraints(
+                "fp8_e4m3", "trtllm", "trtllm", hip=False, **_DSA_GEOMETRY
+            )
+        for capability in ((12, 0), (12, 1), (11, 0), (10, 1), (9, 0)):
+            with self.subTest(capability=capability):
+                with patch(_CAPABILITY, return_value=capability):
+                    with self.assertRaisesRegex(ValueError, refusal):
+                        _check_dsa_backend_constraints(
+                            "fp8_e4m3",
+                            "trtllm",
+                            "trtllm",
+                            hip=False,
+                            **_DSA_GEOMETRY,
+                        )
+
+    def test_refusal_names_the_route_it_accepts_on_sm12x(self):
+        # The message points at tilelang for both phases under FP8 KV, so the
+        # combination it names must really pass these checks on SM120: tilelang
+        # on both phases leaves the layout rule's second arm false, and the
+        # native raw FP8 NoPE geometry it would otherwise need is the
+        # flashmla_sparse_q8 + tilelang pair, not this one.
+        with patch(_CAPABILITY, return_value=(12, 0)):
+            with self.assertRaisesRegex(ValueError, "tilelang for both phases"):
+                _check_dsa_backend_constraints(
+                    "fp8_e4m3", "trtllm", "trtllm", hip=False, **_DSA_GEOMETRY
+                )
+            _check_dsa_backend_constraints(
+                "fp8_e4m3", "tilelang", "tilelang", hip=False, **_DSA_GEOMETRY
+            )
 
 
 if __name__ == "__main__":

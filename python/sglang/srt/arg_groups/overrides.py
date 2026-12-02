@@ -624,10 +624,11 @@ def _check_dsa_backend_constraints(
             )
 
     # Ordered after the device-free rules so nothing that reports without a GPU
-    # is masked by this probe. A tilelang + trtllm mix is refused below as a
-    # layout error before reaching here. trtllm is the auto-selected FP8 default
-    # on every SM >= 10, so this also covers a launch with no DSA flag at all on
-    # SM11x/SM12x. The accepted set is the pinned flashinfer's own dispatch
+    # is masked by this probe. A trtllm + tilelang mix skips this arm and the
+    # layout rule below refuses it, since that rule wants tilelang on both
+    # phases unless the Q8-raw/TileLang geometry applies. trtllm is the
+    # auto-selected FP8 default on every SM >= 10, so this also covers a launch
+    # with no DSA flag at all on SM11x/SM12x. The accepted set is the pinned flashinfer's own dispatch
     # condition (_resolve_dsv4_sparse_mla_backend, mla/_core.py): 0.7.2 builds
     # TRT-LLM-GEN MLA for SM100/SM103/SM107, 0.7.1 only for SM100/SM103 -- move
     # this set when the pin moves.
