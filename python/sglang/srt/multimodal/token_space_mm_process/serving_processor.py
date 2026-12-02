@@ -115,6 +115,7 @@ class TokenSpaceSGLangProcessor:
             media_url_timeout=mm.media_url_timeout,
             allow_local_media_files=mm.allow_local_media_files,
             allow_private_media_hosts=mm.allow_private_media_hosts,
+            allowed_local_media_paths=mm.allowed_local_media_paths,
             keep_mm_features_on_device=self._feature_transport.keep_mm_features_on_device,
         )
         self._core = TokenSpaceProcessor.for_strategy(strategy_class)(
