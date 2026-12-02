@@ -6,12 +6,13 @@ from unittest.mock import MagicMock, patch
 import requests
 
 from sglang.test.ci.ci_register import register_cpu_ci
+from sglang.test.test_utils import CustomTestCase
 from sglang.utils import download_and_cache_file
 
-register_cpu_ci(est_time=2, suite="base-a-test-cpu")
+register_cpu_ci(est_time=10, suite="base-a-test-cpu")
 
 
-class TestDownloadCache(unittest.TestCase):
+class TestDownloadCache(CustomTestCase):
     def setUp(self):
         directory = tempfile.TemporaryDirectory()
         self.addCleanup(directory.cleanup)
@@ -27,6 +28,8 @@ class TestDownloadCache(unittest.TestCase):
         return response
 
     def test_interrupted_download_is_retried(self):
+        """An interrupted transfer must not become a cache hit on the next call."""
+
         def interrupted():
             yield b"partial"
             raise requests.exceptions.ConnectionError("transfer interrupted")
@@ -66,6 +69,17 @@ class TestDownloadCache(unittest.TestCase):
             )
         get.assert_not_called()
         self.assertEqual(self.target.read_bytes(), b"existing cache")
+
+    def test_long_destination_name(self):
+        """Temporary names must not overflow when the destination name is valid."""
+        self.target = self.root / ("a" * 220 + ".jsonl")
+        response = self.response([b"completedata"])
+        with patch("sglang.utils.requests.get", return_value=response):
+            self.assertEqual(
+                download_and_cache_file(self.url, str(self.target)), str(self.target)
+            )
+        self.assertEqual(self.target.read_bytes(), b"completedata")
+        self.assertEqual(list(self.root.iterdir()), [self.target])
 
     def test_http_error_leaves_no_cache(self):
         response = self.response([])

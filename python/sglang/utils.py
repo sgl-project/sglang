@@ -298,7 +298,7 @@ def download_and_cache_file(url: str, filename: Optional[str] = None):
             # Keep the download on the same filesystem for atomic publication.
             temp_path = os.path.join(
                 os.path.dirname(os.path.abspath(filename)),
-                f".{os.path.basename(filename)}.{uuid.uuid4().hex}.part",
+                f".sglang-download-{uuid.uuid4().hex}.part",
             )
             # Exclusive creation also preserves the usual umask-based file mode.
             with open(temp_path, "xb") as f:
