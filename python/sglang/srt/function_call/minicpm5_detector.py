@@ -1,16 +1,9 @@
 import json
 import logging
 import xml.etree.ElementTree as ET
-from collections import defaultdict
-from functools import cached_property
 from typing import Dict, List, Optional, Tuple
 
 import regex
-from jsonschema import Draft202012Validator
-from jsonschema.exceptions import SchemaError
-from referencing import Registry
-from referencing.exceptions import Unresolvable
-from referencing.jsonschema import DRAFT202012
 
 from sglang.srt.entrypoints.openai.protocol import Tool
 from sglang.srt.function_call.base_format_detector import BaseFormatDetector
@@ -106,185 +99,22 @@ def _decoded_xml_params(block: str) -> dict[str, str]:
     return values
 
 
-_COMBINATORS = ("allOf", "anyOf", "oneOf")
-_UNRESOLVED = object()
-
-
-def _subresource(resolver, schema):
-    return resolver.in_subresource(DRAFT202012.create_resource(schema))
-
-
-def _field_type(field, resolver, text, hints_by_node):
-    """Infer a coercion hint and whether the original text can satisfy the type."""
-    if not isinstance(field, dict):
-        return None, True
-    key = id(field)
-    if key in hints_by_node:
-        return hints_by_node[key]
-    hints_by_node[key] = _UNRESOLVED, True
-    unresolved = False
-    hints = field.copy()
-    declared = field.get("type")
-    if isinstance(declared, list):
-        allows_text = "string" in declared
-        other_types = [t for t in declared if t not in ("string", "null")]
-        if allows_text and other_types:
-            # Mixed types prefer main's decoded value; nullable strings keep their text.
-            hints["type"] = other_types
-    else:
-        allows_text = not isinstance(declared, str) or declared == "string"
-    if "const" in field:
-        hints.setdefault("enum", [field["const"]])
-    if "enum" in hints:
-        # An unmatched string literal cannot supply the string alternative.
-        literals = [v for v in hints["enum"] if not isinstance(v, str) or v == text]
-        if literals:
-            hints["enum"] = literals
-        else:
-            del hints["enum"]
-    for keyword in _COMBINATORS:
-        if keyword in field:
-            children = [
-                _field_type(child, _subresource(resolver, child), text, hints_by_node)
-                for child in field[keyword]
-            ]
-            if keyword == "allOf":
-                allows_text = allows_text and all(allowed for _, allowed in children)
-            types = [hint for hint, _ in children]
-            unresolved |= _UNRESOLVED in types
-            hints[keyword] = [{"type": t} for t in types if isinstance(t, str)]
-            if not hints[keyword]:
-                del hints[keyword]
-    if "$ref" in field:
+def parse_arguments(json_value):
+    try:
+        return json.loads(json_value), True
+    except ValueError:
         try:
-            target = resolver.lookup(field["$ref"])
-            inherited, target_allows_text = _field_type(
-                target.contents, target.resolver, text, hints_by_node
-            )
-            allows_text = allows_text and target_allows_text
-            unresolved |= inherited is _UNRESOLVED
-            if isinstance(inherited, str):
-                hints.setdefault("allOf", []).append({"type": inherited})
-        except Unresolvable:
-            unresolved = True
-    hint = infer_type_from_json_schema(hints) or (_UNRESOLVED if unresolved else None)
-    hints_by_node[key] = hint, allows_text
-    return hints_by_node[key]
+            return safe_literal_eval(json_value), True
+        except (TypeError, ValueError, SyntaxError):
+            return json_value, False
 
 
-class _ArgumentTypes:
-    """Static field declarations for one tool call, independent of generated values."""
-
-    def __init__(self, schema):
-        self.schema = schema
-        self.fields = defaultdict(list)
-        self.required = set()
-        self.base_properties = get_schema_properties(schema)
-        self.known_names = set(self.base_properties)
-        self.has_choices = False
-        self.registry = Registry()
-        resolver = self.registry.resolver_with_root(DRAFT202012.create_resource(schema))
-        pending = [(schema, resolver, False)]
-        visited = set()
-        while pending:
-            node, scope, conditional = pending.pop()
-            key = (id(node), conditional)
-            if not isinstance(node, dict) or key in visited:
-                continue
-            visited.add(key)
-            if not conditional:
-                self.required.update(node.get("required", ()))
-            properties = node.get("properties", {})
-            if not conditional or not self.base_properties:
-                self.known_names.update(properties)
-            for name, field in properties.items():
-                self.fields[name].append(
-                    (field, _subresource(scope, field), conditional)
-                )
-            self.has_choices |= "anyOf" in node or "oneOf" in node
-            for keyword in _COMBINATORS:
-                for child in node.get(keyword, ()):
-                    pending.append(
-                        (
-                            child,
-                            _subresource(scope, child),
-                            conditional or keyword != "allOf",
-                        )
-                    )
-            if "$ref" in node:
-                try:
-                    target = scope.lookup(node["$ref"])
-                    pending.append((target.contents, target.resolver, conditional))
-                except Unresolvable:
-                    pass
-
-    @cached_property
-    def validator(self):
-        return Draft202012Validator(self.schema, registry=self.registry)
-
-    def decode(self, key, text):
-        fields = self.fields.get(key, ())
-        hints_by_node = {}
-        typed = []
-        allows_text = True
-        for field, scope, conditional in fields:
-            hint, field_allows_text = _field_type(field, scope, text, hints_by_node)
-            if not conditional:
-                allows_text = allows_text and field_allows_text
-            if hint is not None:
-                typed.append((hint, conditional))
-        if not typed:
-            return text
-        fixed = [hint for hint, conditional in typed if not conditional]
-        hints = fixed or [hint for hint, _ in typed]
-        ambiguous = _UNRESOLVED in hints or (not fixed and len(set(hints)) > 1)
-        if ambiguous:
-            # Match main's direct-type coercion when the static alternatives disagree.
-            base = self.base_properties.get(key)
-            prefer_text = isinstance(base, dict) and base.get("type") == "string"
-        else:
-            prefer_text = hints[0] == "string"
-        simple = (
-            len(fields) == 1
-            and isinstance(fields[0][0], dict)
-            and isinstance(fields[0][0].get("type"), str)
-            and not any(k in fields[0][0] for k in ("$ref", *_COMBINATORS))
-        )
-        if simple and prefer_text:
-            return text
-        try:
-            parsed = json.loads(text)
-        except ValueError:
-            try:
-                parsed = safe_literal_eval(text)
-            except (TypeError, ValueError, SyntaxError):
-                return text
-        preferred, other = (text, parsed) if prefer_text else (parsed, text)
-        if simple or ambiguous or preferred == other:
-            return preferred
-        # An unconditional type already rules out switching back to the raw text.
-        if not prefer_text and not allows_text:
-            return parsed
-
-        def accepts(value):
-            results = [
-                next(self.validator.descend(value, field, resolver=scope), None) is None
-                for field, scope, conditional in fields
-                if not conditional
-            ]
-            if results:
-                return all(results)
-            return any(
-                next(self.validator.descend(value, field, resolver=scope), None) is None
-                for field, scope, _ in fields
-            )
-
-        try:
-            if not accepts(preferred) and accepts(other):
-                return other
-        except (Unresolvable, SchemaError):
-            pass
-        return preferred
+def _convert_param_value(key: str, val_text: str, props: dict) -> object:
+    arg_type = infer_type_from_json_schema(props.get(key, {}))
+    if arg_type is None or arg_type == "string":
+        return val_text
+    parsed_val, _ = parse_arguments(val_text)
+    return parsed_val
 
 
 def _parse_function_block(
@@ -296,7 +126,7 @@ def _parse_function_block(
 
     func_name = (m.group(1) or "").strip()
     pos = m.end()
-    raw_arguments = {}
+    arguments: Dict[str, object] = {}
 
     close_idx = _find_function_close(text, pos)
     if close_idx == -1:
@@ -307,9 +137,11 @@ def _parse_function_block(
     tool = tools_by_name.get(func_name)
     if tool is None:
         return None, end_pos, True
-    types = _ArgumentTypes(tool.function.parameters or {})
-    props = types.known_names
-    required = types.required
+    params = (
+        tool.function.parameters if isinstance(tool.function.parameters, dict) else {}
+    )
+    props = get_schema_properties(params)
+    required = set(params.get("required") or ())
     decoded = _decoded_xml_params(text[start:end_pos])
     pos_in_body = pos
 
@@ -327,7 +159,7 @@ def _parse_function_block(
             val_text, val_end = _extract_param_value(text, val_start, end_pos)
             pos_in_body = val_end
 
-            if key in raw_arguments:
+            if key in arguments:
                 logger.warning(
                     "Ignoring duplicate param '%s' in tool call '%s'",
                     key,
@@ -335,7 +167,16 @@ def _parse_function_block(
                 )
                 continue
 
-            raw_arguments[key] = _parameter_text(val_text, decoded.get(key))
+            if props and key not in props and key not in required:
+                logger.warning(
+                    "Ignoring unknown param '%s' in tool call '%s'",
+                    key,
+                    func_name,
+                )
+                continue
+
+            val_text = _parameter_text(val_text, decoded.get(key))
+            arguments[key] = _convert_param_value(key, val_text, props)
             continue
 
         if text.startswith(PARAM_OPEN, pos_in_body):
@@ -350,21 +191,6 @@ def _parse_function_block(
             continue
 
         break
-
-    arguments = {}
-    for key, value in raw_arguments.items():
-        if props and key not in props and key not in required:
-            if types.has_choices:
-                # Main rejects this call; dropping only this parameter would truncate it.
-                return None, end_pos, True
-            logger.warning(
-                "Ignoring unknown param '%s' in tool call '%s'",
-                key,
-                func_name,
-            )
-            continue
-
-        arguments[key] = types.decode(key, value)
 
     if not required.issubset(arguments):
         logger.warning(
