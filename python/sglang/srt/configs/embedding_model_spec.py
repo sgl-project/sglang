@@ -183,7 +183,13 @@ def embedding_support_matrix() -> list[dict[str, Any]]:
     rows.append(
         {
             "architecture": "Ministral3Model (is_causal=false, pooling=avg)",
-            **_embedding_nemotron3_spec().as_dict(),
+            **_bidirectional_mean_embedding_spec("embedding_nemotron3").as_dict(),
+        }
+    )
+    rows.append(
+        {
+            "architecture": "PPLXQwen3Model",
+            **_bidirectional_mean_embedding_spec("pplx_qwen3").as_dict(),
         }
     )
     return rows
@@ -234,9 +240,9 @@ def _embedding_gemma_spec() -> EmbeddingModelSpec:
     )
 
 
-def _embedding_nemotron3_spec() -> EmbeddingModelSpec:
+def _bidirectional_mean_embedding_spec(family: str) -> EmbeddingModelSpec:
     return EmbeddingModelSpec(
-        family="embedding_nemotron3",
+        family=family,
         task=EmbeddingTask.EMBED,
         execution=EmbeddingExecution.ENCODER_ONLY,
         attention=AttentionPattern.BIDIRECTIONAL,
@@ -369,7 +375,10 @@ def resolve_embedding_model_spec(
         return _embedding_gemma_spec()
 
     if "EmbeddingNemotron3Model" in architecture_set:
-        return _embedding_nemotron3_spec()
+        return _bidirectional_mean_embedding_spec("embedding_nemotron3")
+
+    if "PPLXQwen3Model" in architecture_set:
+        return _bidirectional_mean_embedding_spec("pplx_qwen3")
 
     if architecture_set & _CLASSIFICATION_ARCHITECTURES:
         return _classification_spec(

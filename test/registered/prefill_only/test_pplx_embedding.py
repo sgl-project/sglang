@@ -7,7 +7,7 @@ from sglang.srt.entrypoints.engine import Engine
 from sglang.test.ci.ci_register import register_cuda_ci
 from sglang.test.test_utils import CustomTestCase
 
-register_cuda_ci(est_time=60, stage="base-b", runner_config="1-gpu-small")
+register_cuda_ci(est_time=120, stage="extra-a", runner_config="1-gpu-small")
 
 MODEL = "perplexity-ai/pplx-embed-v1-0.6b"
 PROMPTS = [
@@ -36,18 +36,17 @@ def hf_mean_pooled(prompts):
 
 class TestPPLXEmbedding(CustomTestCase):
     def test_matches_hf_bidirectional_mean_pooling(self):
-        """SGLang embeddings must match the checkpoint's bidirectional mean-pooled output."""
+        """A bare launch must match the checkpoint's bidirectional mean-pooled output."""
         expected = hf_mean_pooled(PROMPTS)
         engine = Engine(
-            model_path=MODEL,
-            is_embedding=True,
-            trust_remote_code=True,
-            dtype="bfloat16",
-            disable_radix_cache=True,
-            chunked_prefill_size=-1,
-            mem_fraction_static=0.3,
+            model_path=MODEL, trust_remote_code=True, mem_fraction_static=0.3
         )
         try:
+            info = engine.get_server_info()
+            self.assertFalse(engine.tokenizer_manager.model_config.is_generation)
+            self.assertEqual(info["dtype"], "bfloat16")
+            self.assertTrue(info["disable_radix_cache"])
+            self.assertEqual(info["chunked_prefill_size"], -1)
             actual = torch.tensor([out["embedding"] for out in engine.encode(PROMPTS)])
         finally:
             engine.shutdown()
