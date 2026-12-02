@@ -329,6 +329,47 @@ def row_cache_copy(
         tl.store(bp + d0[:, None] * ROWW + w[None, :], v, mask=mm)
 
 
+# row_cache_copy for DeepSeek-V4 ratio-4 rows, which are not contiguous: in a page of PAGE slots (PAGE_W 8-byte
+# words), slot o keeps its value at words [o * VAL_W, (o + 1) * VAL_W) and its scale at word SCALE_OFF_W + o. Row r
+# is slot r % PAGE of page r // PAGE of the layer's range (device or host page alike).
+@triton.jit
+def row_cache_copy_dsv4(
+    ptrs_ptr,
+    gk,
+    src_ptr,
+    dst_ptr,
+    tot_ptr,
+    NB: tl.constexpr,
+    RPI: tl.constexpr,
+    PAGE: tl.constexpr,
+    PAGE_W: tl.constexpr,
+    VAL_W: tl.constexpr,
+    SCALE_OFF_W: tl.constexpr,
+    TILE: tl.constexpr,
+):
+    p = tl.program_id(0)
+    total = tl.load(tot_ptr)
+    bp = tl.cast(tl.load(ptrs_ptr + gk), tl.pointer_type(tl.uint64))
+    r = tl.arange(0, RPI)
+    w = tl.arange(0, TILE)
+    wm = w < VAL_W
+    n_it = (total + NB * RPI - 1) // (NB * RPI)
+    for it in range(0, n_it):
+        k = (it * NB + p) * RPI + r
+        km = k < total
+        s0 = tl.load(src_ptr + k, mask=km, other=0).to(tl.int64)
+        d0 = tl.load(dst_ptr + k, mask=km, other=0).to(tl.int64)
+        s_page = (s0 // PAGE) * PAGE_W
+        d_page = (d0 // PAGE) * PAGE_W
+        s_slot = s0 % PAGE
+        d_slot = d0 % PAGE
+        mm = km[:, None] & wm[None, :]
+        v = tl.load(bp + (s_page + s_slot * VAL_W)[:, None] + w[None, :], mask=mm)
+        tl.store(bp + (d_page + d_slot * VAL_W)[:, None] + w[None, :], v, mask=mm)
+        sc = tl.load(bp + s_page + SCALE_OFF_W + s_slot, mask=km)
+        tl.store(bp + d_page + SCALE_OFF_W + d_slot, sc, mask=km)
+
+
 # Pair p: rows [src[p], src[p] + PAGE) -> rows [dst[p], ...) of every layer of group grp[p] (ptrs[grp, k]: the
 # layer's base address, 0 = no layer), when ok[p]. Rows of ROW bytes.
 @triton.jit

@@ -10,7 +10,10 @@ import torch
 from sglang.kernels.ops.kvcache import hisparse_paging as paging_kernels
 from sglang.srt.environ import envs
 from sglang.srt.layers.attention.graph_variants import HISPARSE_RESIDENT
-from sglang.srt.mem_cache.hisparse_paged_layout import logical_rows
+from sglang.srt.mem_cache.hisparse_paged_layout import (
+    DSV4_VALUE_BYTES,
+    logical_rows,
+)
 from sglang.srt.mem_cache.stream_handoff import handed_over, staged
 from sglang.srt.model_executor.runner_utils.capture_mode import (
     get_capture_attention_variant,
@@ -306,6 +309,10 @@ class HiSparsePagingManager:
             if self._geo.row_copy == "linear" and self._row % 8:
                 raise RuntimeError(
                     "HiSparse paged: the row cache copies 8-byte words; the KV row size is not a multiple of 8"
+                )
+            if self._geo.row_copy == "dsv4_split" and self._geo.page_bytes % 8:
+                raise RuntimeError(
+                    "HiSparse paged: the row cache copies 8-byte words; the KV page size is not a multiple of 8"
                 )
             if tpl != 1:
                 raise RuntimeError(
@@ -1377,9 +1384,28 @@ class HiSparsePagingManager:
     def _rc_copy(self, g: int, layer_id: int, inline: bool = False) -> None:
         """Install group g's planned rows in `layer_id`. On the stream that is current. inline: the indexer layer's
         own copy, which nothing overlaps: four times the programs of the side-stream copies."""
-        coordinator = self._coordinator
         row = self._row
         nb = self._rc_blocks * (4 if inline else 1)
+        if self._geo.row_copy == "dsv4_split":
+            # a row is a value run and a scale word inside its page
+            P = self._geo.page_rows
+            val_w = DSV4_VALUE_BYTES // 8
+            paging_kernels.row_cache_copy_dsv4[(nb,)](
+                self.gptrs,
+                self._layer_k[layer_id],
+                self.rc_src[g],
+                self.rc_dst[g],
+                self.rc_total[g],
+                NB=nb,
+                RPI=64,
+                PAGE=P,
+                PAGE_W=self._geo.page_bytes // 8,
+                VAL_W=val_w,
+                SCALE_OFF_W=P * DSV4_VALUE_BYTES // 8,
+                TILE=1 << (val_w - 1).bit_length(),
+                num_warps=8,
+            )
+            return
         paging_kernels.row_cache_copy[(nb,)](
             self.gptrs,
             self._layer_k[layer_id],

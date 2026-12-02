@@ -1703,10 +1703,21 @@ class HiSparseCoordinator:
             or get_capture_attention_variant() != HISPARSE_RESIDENT
         ):
             return None
-        page_table = attn_metadata.real_page_table
+        return self.resident_page_table_for(
+            attn_metadata.real_page_table,
+            attn_metadata.dsa_seqlens_expanded,
+            owner=attn_metadata,
+        )
+
+    def resident_page_table_for(
+        self, page_table: torch.Tensor, seq_lens: torch.Tensor, owner
+    ) -> torch.Tensor:
+        """The resident page table of a forward's logical page table (pages of
+        page_size rows; seq_lens in rows). Built once per forward (`owner`: the
+        metadata it belongs to) and reused by its later layers."""
         # A graph's warm-up and its capture each build their own.
         key = (
-            id(attn_metadata),
+            id(owner),
             torch.cuda.is_current_stream_capturing(),
             page_table.data_ptr(),
             tuple(page_table.shape),
@@ -1717,7 +1728,7 @@ class HiSparseCoordinator:
         table = resident_page_table(
             page_table=page_table,
             mapping=self.token_to_kv_pool_allocator.full_to_hisparse_device_index_mapping,
-            seq_lens=attn_metadata.dsa_seqlens_expanded,
+            seq_lens=seq_lens,
             page_size=self.page_size,
         )
         self._hs_pt_memo = (key, table)

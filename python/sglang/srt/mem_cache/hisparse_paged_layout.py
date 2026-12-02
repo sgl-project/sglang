@@ -26,6 +26,10 @@ import torch
 # rows are DeepSeek-V4 C4 slots, 576 value bytes at off*576 and 8 scale bytes at
 # 64*576 + off*8 inside a 64-slot page of page_bytes.
 ROW_COPY_KINDS = ("linear", "dsv4_split")
+# A DeepSeek-V4 ratio-4 slot: its value bytes (448 nope fp8 + 64 rope bf16) at
+# slot * 576 of its page, its scale bytes (7 ue8m0 + 1 pad) after all the values.
+DSV4_VALUE_BYTES = 576
+DSV4_SCALE_BYTES = 8
 
 
 @dataclass(frozen=True)

@@ -51,7 +51,11 @@ from sglang.srt.mem_cache.deepseek_v4_buffer_info import (
 from sglang.srt.mem_cache.deepseek_v4_compress_state import CompressStatePool
 from sglang.srt.mem_cache.device_pool_info import DevicePoolInfo
 from sglang.srt.mem_cache.hicache_storage import PoolName
-from sglang.srt.mem_cache.hisparse_paged_layout import HiSparsePagedGeometry
+from sglang.srt.mem_cache.hisparse_paged_layout import (
+    DSV4_SCALE_BYTES,
+    DSV4_VALUE_BYTES,
+    HiSparsePagedGeometry,
+)
 from sglang.srt.mem_cache.memory_pool import KVCache
 from sglang.srt.runtime_context import get_exec, get_platform, get_spec
 from sglang.srt.utils import ceil_div, is_gfx95_supported, is_hip, is_npu, is_xpu
@@ -627,6 +631,12 @@ class HiSparseC4DevicePool(HiSparseDevicePoolMappingMixin, DeepSeekV4SingleKVPoo
     def hs_paged_geometry(self) -> HiSparsePagedGeometry:
         """Paging's view: a row is one compressed entry (4 tokens) in a page of 64
         padded to bytes_per_page_padded, i.e. row_stride = page bytes / 64."""
+        # The row cache's split copy: a slot's value run, then all slots' scales.
+        assert self.kv_layout.row_addressing(self.page_size) == (
+            DSV4_VALUE_BYTES,
+            self.page_size * DSV4_VALUE_BYTES,
+            DSV4_SCALE_BYTES,
+        ), self.kv_layout
         return HiSparsePagedGeometry(
             page_rows=self.page_size,
             row_stride=self.bytes_per_page_padded // self.page_size,

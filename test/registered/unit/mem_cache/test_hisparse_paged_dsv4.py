@@ -488,6 +488,79 @@ class TestPagedDSV4Coordinator(CustomTestCase):
         self.assertTrue(bool((coordinator.req_device_buffer_token_locs == -1).all()))
 
 
+class _Launch:
+    """Records a Triton launch: kernel[grid](*args, **constexprs)."""
+
+    def __init__(self):
+        self.calls = []
+
+    def __getitem__(self, grid):
+        return lambda *args, **kw: self.calls.append((grid, args, kw))
+
+
+class TestPagedDSV4RowCache(CustomTestCase):
+    def test_a_v4_row_is_copied_as_its_value_and_its_scale(self):
+        from sglang.srt.managers import hisparse_paging as hp
+        from sglang.srt.mem_cache.hisparse_paged_layout import HiSparsePagedGeometry
+
+        paging = object.__new__(HiSparsePagingManager)
+        paging._geo = HiSparsePagedGeometry(
+            page_rows=C4,
+            row_stride=PAGE_BYTES // C4,
+            compress_ratio=4,
+            row_copy="dsv4_split",
+            rowcache_needs_prefetch=False,
+        )
+        paging._row = paging._geo.row_stride
+        paging._rc_blocks = 2
+        paging._layer_k = [0, 1]
+        paging.gptrs = torch.zeros((2, 1), dtype=torch.int64)
+        paging.rc_src = paging.rc_dst = torch.zeros((2, 8), dtype=torch.int32)
+        paging.rc_total = torch.zeros((2, 1), dtype=torch.int32)
+        split, linear = _Launch(), _Launch()
+        with mock.patch.object(hp.paging_kernels, "row_cache_copy_dsv4", split), mock.patch.object(
+            hp.paging_kernels, "row_cache_copy", linear
+        ):
+            paging._rc_copy(1, 1, inline=True)
+        self.assertEqual(linear.calls, [])
+        (grid, args, kw), = split.calls
+        self.assertEqual(grid, (8,))
+        self.assertEqual(args[1], 1)  # the layer's pointer column
+        # 8-byte words: a page of 4680, a slot's 72 value words, scales from word 4608
+        self.assertEqual(
+            (kw["PAGE"], kw["PAGE_W"], kw["VAL_W"], kw["SCALE_OFF_W"], kw["TILE"]),
+            (C4, PAGE_BYTES // 8, 576 // 8, C4 * 576 // 8, 128),
+        )
+
+    def test_the_resident_page_table_is_built_once_per_forward(self):
+        built = []
+
+        def table(*, page_table, mapping, seq_lens, page_size):
+            built.append((page_table.data_ptr(), seq_lens.tolist(), page_size))
+            return mapping[page_table.long() * page_size] // page_size
+
+        coordinator = object.__new__(HiSparseCoordinator)
+        coordinator.page_size = C4
+        coordinator._hs_pt_memo = None
+        mapping = torch.arange(16 * C4, dtype=torch.int64) + 3 * C4
+        coordinator.token_to_kv_pool_allocator = SimpleNamespace(
+            full_to_hisparse_device_index_mapping=mapping
+        )
+        page_table = torch.tensor([[2, 5], [7, 0]], dtype=torch.int32)
+        lens = torch.tensor([100, 30])
+        owner, other = object(), object()
+        with mock.patch.object(hc, "resident_page_table", table), mock.patch.object(
+            torch.cuda, "is_current_stream_capturing", lambda: False
+        ):
+            first = coordinator.resident_page_table_for(page_table, lens, owner=owner)
+            again = coordinator.resident_page_table_for(page_table, lens, owner=owner)
+            coordinator.resident_page_table_for(page_table, lens, owner=other)
+        self.assertIs(first, again)
+        self.assertEqual(len(built), 2)
+        self.assertEqual(built[0][1:], ([100, 30], C4))
+        self.assertEqual(first.tolist(), [[5, 8], [10, 3]])
+
+
 class _Host:
     """A V4 host pool that records how rows reach it."""
 
