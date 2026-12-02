@@ -979,11 +979,11 @@ class TestMlaPrefixFia(unittest.TestCase):
         with (
             patch(f"{module_name}.is_mla_preprocess_enabled", return_value=False),
             patch(
-                f"{module_name}.torch_npu.npu_fused_infer_attention_score_v2",
+                f"{module_name}.fused_infer_attention_score_v2",
                 side_effect=self._fia_reference,
             ) as fia,
             patch(
-                f"{module_name}.torch_npu.npu_attention_update",
+                f"{module_name}.attention_update",
                 side_effect=self._update_reference,
             ) as update,
             patch(f"{module_name}.torch_npu.atb", None),
