@@ -216,6 +216,73 @@ def test_kernels_complete_on_sm_partition():
     assert res.returncode == 0, res.stderr[-4000:]
 
 
+def _check_standalone_draft_weight_resume():
+    from types import SimpleNamespace
+
+    from sglang.srt.layers.muse_spark import muse_spark_nvfp4_moe
+    from sglang.srt.managers.io_struct import (
+        ReleaseMemoryOccupationReqInput,
+        ResumeMemoryOccupationReqInput,
+    )
+    from sglang.srt.managers.scheduler_components.weight_updater import (
+        SchedulerWeightUpdaterManager,
+    )
+    from sglang.srt.models.muse_spark import bind_hopper_post_load_hook
+    from sglang.srt.runtime_context import get_context, get_parallel
+    from sglang.srt.utils.torch_memory_saver_adapter import TorchMemorySaverAdapter
+
+    device = torch.device("cuda", 0)
+    target, draft = torch.nn.Module(), torch.nn.Module()
+    with (
+        get_context().override_server_args(enable_memory_saver=True),
+        get_parallel().override(tp_group=SimpleNamespace(world_size=1, cpu_group=None)),
+    ):
+        bind_hopper_post_load_hook(draft)
+        # Only the standalone draft repacked a fused expert layer.
+        muse_spark_nvfp4_moe._PENDING_RUNTIME_DEVICES.add(device)
+        draft.precompile_kernels_after_loading()
+        manager = SchedulerWeightUpdaterManager(
+            tp_worker=SimpleNamespace(model_runner=SimpleNamespace(model=target)),
+            draft_worker=SimpleNamespace(model_runner=SimpleNamespace(model=draft)),
+            memory_saver_adapter=TorchMemorySaverAdapter.create(enable=True),
+            is_fully_idle=lambda **_: True,
+            flush_cache=lambda: True,
+        )
+        ws, big = m._workspace(0), m._big_workspace(0)
+        tables = (ws["ctr"], ws["split"], big["ctr"], big["maps"])
+        w13, w2 = (_experts(n)[2] for n in (2 * H, H))
+        g13, g2 = _gs()[:, :E]
+        x, ids, tw, norm = _inputs(1, E, 0, 42)
+        args = (x, ids, tw, w13, g13, w2, g2, norm.float())
+        expected = m.nvfp4_w4a16_moe_with_post_norm(*args)
+        saved = [t.cpu() for t in tables]
+        free_before = torch.cuda.mem_get_info()[0]
+        assert manager.release_memory_occupation(
+            ReleaseMemoryOccupationReqInput(tags=["weights"])
+        ).success
+        assert torch.cuda.mem_get_info()[0] - free_before >= big["xt"].nbytes
+        manager.resume_memory_occupation(
+            ResumeMemoryOccupationReqInput(tags=["weights"])
+        )
+        # Check descriptors before launching a kernel that could read an invalid address.
+        for name, tensor, original in zip(
+            ("ctr", "split", "big_ctr", "maps"), tables, saved
+        ):
+            assert torch.equal(tensor.cpu(), original), name
+        assert torch.equal(m.nvfp4_w4a16_moe_with_post_norm(*args), expected)
+
+
+@sm90
+def test_standalone_draft_weight_resume():
+    from sglang.srt.utils.torch_memory_saver_adapter import TorchMemorySaverAdapter
+
+    # Start with the memory-saver preload hook and fresh per-device kernel caches.
+    with TorchMemorySaverAdapter.create(enable=True).configure_subprocess():
+        subprocess.run(
+            [sys.executable, __file__, "--draft-weight-resume"], check=True, timeout=300
+        )
+
+
 @sm90
 def test_big_workspace_holds_padded_chunk():
     """A prefill chunk that is not a multiple of 128 or of tp: SP pads it to tp * ceil(chunk / tp)
@@ -240,4 +307,7 @@ def test_wide_ids_stay_skipped():
 
 
 if __name__ == "__main__":
-    sys.exit(pytest.main([__file__, "-v"]))
+    if sys.argv[1:] == ["--draft-weight-resume"]:
+        _check_standalone_draft_weight_resume()
+    else:
+        sys.exit(pytest.main([__file__, "-v"]))
