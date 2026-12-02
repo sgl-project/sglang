@@ -215,15 +215,29 @@ class QuickAllReduce:
         # A qr_max_size of 0 keeps the kernel default (2GB).
         self._ptr = ops.init_custom_qr(self.rank, self.world_size, qr_max_size)
         self.qr_max_size = qr_max_size if qr_max_size > 0 else ops.qr_max_size()
-        if self.rank == 0 and self.first_min_bytes > self.qr_max_size:
+        if self.rank == 0:
+            self._log_first_min_bytes()
+        self.create_shared_buffer()
+        self.disabled = False
+
+    def _log_first_min_bytes(self):
+        if self.first_min_bytes > self.qr_max_size:
             logger.warning(
                 "SGLANG_ROCM_QUICK_REDUCE_FIRST_MIN_BYTES (%d) is above the quick "
                 "all-reduce maximum size (%d), so it has no effect.",
                 self.first_min_bytes,
                 self.qr_max_size,
             )
-        self.create_shared_buffer()
-        self.disabled = False
+        if envs.SGLANG_ROCM_QUICK_REDUCE_FIRST_MIN_BYTES.is_set():
+            logger.info(
+                "SGLANG_ROCM_QUICK_REDUCE_FIRST_MIN_BYTES=%r: quick all-reduce %s goes "
+                "ahead of the custom all-reduce from %d bytes at world size %d "
+                "(0 = never).",
+                envs.SGLANG_ROCM_QUICK_REDUCE_FIRST_MIN_BYTES.get(),
+                self.qr_quant_level.name,
+                self.first_min_bytes,
+                self.world_size,
+            )
 
     def _read_first_min_bytes(self) -> int:
         value = envs.SGLANG_ROCM_QUICK_REDUCE_FIRST_MIN_BYTES.get()
