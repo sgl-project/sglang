@@ -257,6 +257,7 @@ class TestMultiVectorEncoderConfig(CustomTestCase):
         dense_bias=False,
         skiplist_tasks=("document",),
         max_seq_length=None,
+        edit=None,
     ):
         Qwen3_5Config(
             architectures=["Qwen3_5Model"],
@@ -314,6 +315,9 @@ class TestMultiVectorEncoderConfig(CustomTestCase):
                 "keep_only_token_ids": None,
             },
         }
+        if edit is not None:
+            filename, key, value = edit
+            files[filename][key] = value
         for name, content in files.items():
             os.makedirs(os.path.dirname(os.path.join(directory, name)), exist_ok=True)
             with open(os.path.join(directory, name), "w") as f:
@@ -451,6 +455,56 @@ class TestMultiVectorEncoderConfig(CustomTestCase):
                     json.dump(content, f)
                 with self.assertRaisesRegex(ValueError, key):
                     load_multi_vector_encoder(checkpoint, None)
+
+    def test_settings_the_server_does_not_reproduce_stop_startup(self):
+        """Pipeline parallelism and each export setting the served head would silently
+        ignore must stop startup, each with its own error."""
+        token_pooling = {
+            "path": "3_HierarchicalTokenPooling",
+            "type": "sentence_transformers.multi_vector_encoder.modules.HierarchicalTokenPooling",
+        }
+        for edit, pp_size, error in (
+            (None, 2, "--pp-size 1"),
+            (
+                ("config_sentence_transformers.json", "default_prompt_name", "query"),
+                1,
+                "default_prompt_name",
+            ),
+            (
+                (
+                    "sentence_bert_config.json",
+                    "query_expansion",
+                    {"strategy": "fixed", "attend": False, "length": 32},
+                ),
+                1,
+                "query expansion",
+            ),
+            (("modules.json", 3, token_pooling), 1, "MultiVectorMask and Normalize"),
+            (
+                ("2_MultiVectorMask/config.json", "keep_only_token_ids", [0]),
+                1,
+                "documents alone",
+            ),
+            (
+                (
+                    "1_Dense/config.json",
+                    "activation_function",
+                    "torch.nn.modules.activation.Tanh",
+                ),
+                1,
+                "activation or residual",
+            ),
+        ):
+            with (
+                self.subTest(error=error),
+                TemporaryDirectory() as checkpoint,
+                mock.patch.dict(os.environ),
+            ):
+                self._checkpoint(checkpoint, edit=edit)
+                with self.assertRaisesRegex(ValueError, error):
+                    ServerArgs(
+                        model_path=checkpoint, device="cuda", pp_size=pp_size
+                    ).resolve_once()
 
 
 class TestDefaultContextLength(CustomTestCase):

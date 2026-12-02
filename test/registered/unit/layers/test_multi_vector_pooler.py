@@ -79,9 +79,9 @@ class TestMultiVectorEmbeddings(CustomTestCase):
         )
 
         actual = multi_vector_embeddings(
-            hidden_states,
-            input_ids,
-            seq_lens,
+            hidden_states=hidden_states,
+            input_ids=input_ids,
+            seq_lens=seq_lens,
             projection=dense.linear,
             query_token_id=query,
             skiplist_token_ids=skiplist,

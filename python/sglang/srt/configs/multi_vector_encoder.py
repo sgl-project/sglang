@@ -153,7 +153,7 @@ def full_attention_interval(layer_types: Sequence[str]) -> int:
     """The full_attention_interval that puts full attention where layer_types does.
 
     The Qwen3.5 layer layout follows full_attention_interval, while the reference
-    follows layer_types; pplx-embed-v2-late declares an interval its layer_types do not.
+    follows layer_types; the two disagree on pplx-embed-v2-late-0.6b.
     """
     if set(layer_types) == {"linear_attention", "full_attention"}:
         interval = layer_types.index("full_attention") + 1

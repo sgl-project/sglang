@@ -22,7 +22,7 @@ from sglang.test.test_utils import (
     terminate_and_kill_process_tree,
 )
 
-register_cuda_ci(est_time=180, stage="extra-a", runner_config="1-gpu-small")
+register_cuda_ci(est_time=300, stage="extra-a", runner_config="1-gpu-small")
 
 MODEL = "perplexity-ai/pplx-embed-v2-late-0.6b"
 

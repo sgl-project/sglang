@@ -13,10 +13,10 @@ from sglang.srt.model_executor.forward_batch_info import ForwardBatch
 
 
 def multi_vector_embeddings(
+    *,
     hidden_states: torch.Tensor,
     input_ids: torch.Tensor,
     seq_lens: Sequence[int],
-    *,
     projection: nn.Linear,
     query_token_id: int,
     skiplist_token_ids: torch.Tensor,
@@ -65,9 +65,9 @@ class MultiVectorPooler(nn.Module):
     ) -> EmbeddingPoolerOutput:
         return EmbeddingPoolerOutput(
             embeddings=multi_vector_embeddings(
-                hidden_states,
-                forward_batch.input_ids,
-                forward_batch.extend_seq_lens_cpu,
+                hidden_states=hidden_states,
+                input_ids=forward_batch.input_ids,
+                seq_lens=forward_batch.extend_seq_lens_cpu,
                 projection=self.projection,
                 query_token_id=self.query_token_id,
                 skiplist_token_ids=self.skiplist_token_ids,

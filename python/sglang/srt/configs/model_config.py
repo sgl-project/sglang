@@ -808,10 +808,7 @@ class ModelConfig:
             # A bare Ministral3 backbone configured as a mean-pooled embedder.
             self.hf_config.architectures = ["EmbeddingNemotron3Model"]
         self.multi_vector_encoder = None
-        if (
-            self.hf_config.architectures == ["Qwen3_5Model"]
-            and self.decision_config is None
-        ):
+        if self.hf_config.architectures == ["Qwen3_5Model"]:
             self.multi_vector_encoder = load_multi_vector_encoder(
                 self.model_path, revision
             )
@@ -820,7 +817,8 @@ class ModelConfig:
             # encoder, served for text only.
             self.hf_config.architectures = [PPLX_EMBED_V2_LATE_ARCH]
             self.hf_config.language_model_only = True
-            # Its declared interval disagrees with its layer_types, which the reference follows.
+            # The Qwen3.5 layout follows full_attention_interval;
+            # set it from layer_types, which the reference follows.
             self.hf_text_config.full_attention_interval = (
                 self.multi_vector_encoder.full_attention_interval
             )
