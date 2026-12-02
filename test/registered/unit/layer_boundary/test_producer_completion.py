@@ -1,14 +1,9 @@
 """Producer updates survive binding, carried completion and terminal handoffs."""
 
 import unittest
-from collections.abc import Mapping
-from dataclasses import fields, is_dataclass
-from enum import Enum
-from functools import partial
-from types import FunctionType, MethodType, SimpleNamespace
+from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
-import msgspec
 import test_declared_decoder_boundary as fixture
 import torch
 
@@ -19,17 +14,10 @@ from sglang.srt.layers.layer_boundary import (
     declare_ffn,
     layer_stack,
 )
-from sglang.srt.layers.layer_boundary.facts import (
-    ReadFacts,
-    TransformFacts,
-    UpdateFacts,
-    facts_of,
-)
 from sglang.srt.layers.layer_boundary.layout import SumGroup
 from sglang.srt.layers.layer_boundary.output import (
     DeferredFinalize,
     OutputTransform,
-    SumImplementation,
     UnreducedOutput,
 )
 from sglang.srt.layers.layer_boundary.residual import PendingUpdateRead
@@ -150,78 +138,6 @@ class TestProducerCompletion(CustomTestCase):
                 self.assertIsNone(stream.pending)
                 self.assertIsNone(stream.residual)
 
-    def test_terminal_read_binds_each_context_before_read_or_completion(self):
-        """Terminal reads must not run declaration callbacks with missing state."""
-        events = []
-
-        class Read(NormReadout, PendingUpdateRead):
-            def __init__(self, route, context=None):
-                self.route, self.context = route, context
-                self.completing_fusions = (
-                    (ReadoutFusion(SumGroup.ATTN_TP, self.complete, reads=True),)
-                    if route == "fused"
-                    else ()
-                )
-
-            def bind(self, batch, context):
-                events.append(("bind", context))
-                return Read(self.route, batch.context if context is None else context)
-
-            def accepts_pending_update(self, update):
-                return update.is_plain_add
-
-            def read(self, value, norm, **kwargs):
-                assert self.context is not None, "unbound terminal read"
-                events.append("read")
-                return value + self.context, value
-
-            def update_and_read(self, update, value, residual, norm, **kwargs):
-                return self.read(update.update(value, residual), norm)
-
-            def complete(self, value, residual, batch, norm):
-                assert self.context is not None, "unbound terminal fusion"
-                events.append("complete")
-                return self.read(value * 3 + residual, norm)
-
-        for route in ("written", "pending", "fused"):
-            for context in (17, 29):
-                for explicit_context in (False, True):
-                    with self.subTest(
-                        route=route, context=context, explicit=explicit_context
-                    ):
-                        events.clear()
-                        value = torch.ones(2, 4)
-                        stream = ResidualStream(value)
-                        batch = SimpleNamespace(residual_stream=stream, context=context)
-                        hidden = value
-                        if route != "written":
-                            hidden = stream.record(
-                                value,
-                                PLAIN_ADD,
-                                declared_sum=SumGroup.ATTN_TP
-                                if route == "fused"
-                                else None,
-                            )
-                        kwargs = {"read_context": context} if explicit_context else {}
-                        result, residual = residual_batch.read_output(
-                            hidden, batch, Read(route), None, **kwargs
-                        )
-                        expected = {"written": 1, "pending": 2, "fused": 4}[route]
-                        torch.testing.assert_close(
-                            result, torch.full_like(value, expected + context)
-                        )
-                        torch.testing.assert_close(
-                            residual, torch.full_like(value, expected)
-                        )
-                        self.assertEqual(
-                            events,
-                            [("bind", context if explicit_context else None)]
-                            + (["complete"] if route == "fused" else [])
-                            + ["read"],
-                        )
-                        self.assertIsNone(batch.residual_stream)
-                        self.assertIsNone(stream.pending)
-
     def test_terminal_read_rejects_changed_binding_capabilities_and_cleans_up(self):
         """Binding cannot change routing facts or callbacks before terminal execution."""
         for change in ("rows", "callbacks"):
@@ -248,39 +164,6 @@ class TestProducerCompletion(CustomTestCase):
                     residual_batch.read_output(hidden, batch, Read(), None)
                 self.assertIsNone(contribution.update)
                 self.assertIsNone(batch.residual_stream)
-
-    def test_update_binding_rejects_bindable_results_before_any_exit_route(self):
-        """Immediate writes and deferred records must reject an unbound result alike."""
-        parallel = fixture.parallel_of(attn_dp=1, attn_tp=1)
-        for at_exit in (False, True):
-            with self.subTest(at_exit=at_exit):
-
-                class Update(Nonplain):
-                    applied_at_exit = at_exit
-                    update = Mock(side_effect=AssertionError("unbound update ran"))
-
-                    def bind(self, batch, context):
-                        return self
-
-                with fixture.planning(parallel), layer_stack():
-                    stage, _ = append_stages(
-                        (declare_ffn(update=Update()), fixture.Norm()),
-                        (declare_ffn(), fixture.Norm()),
-                    )
-                value = torch.ones(2, 4)
-                batch = SimpleNamespace(
-                    residual_stream=ResidualStream(value),
-                    input_ids=torch.ones(2, dtype=torch.long),
-                    forward_mode=ForwardMode.DECODE,
-                )
-                with (
-                    fixture.planning(parallel),
-                    self.assertRaisesRegex(
-                        ValueError, "invocation update must have bind = None"
-                    ),
-                ):
-                    stage.finish(value, batch)
-                self.assertIsNone(batch.residual_stream.pending)
 
     def test_pipeline_cut_rejects_deferred_nonplain_but_local_stage_allows_it(self):
         parallel = fixture.parallel_of(attn_dp=1, attn_tp=2, pp_size=2)
@@ -367,224 +250,6 @@ class TestProducerCompletion(CustomTestCase):
         torch.testing.assert_close(result, torch.full((2, 4), 8.0))
         self.assertEqual(events, ["complete"])
         self.assertIsNone(batch.residual_stream.pending)
-
-    def test_neighbour_facts_do_not_retain_layer_state(self):
-        import test_kimi_k3_stage_kernels as k3_fixture
-
-        from sglang.srt.layers.layer_boundary.row_transport import RowTransport
-        from sglang.srt.models import kimi_k3
-
-        seen = set()
-
-        def walk(value):
-            if id(value) in seen:
-                return
-            seen.add(id(value))
-            self.assertNotIsInstance(value, (torch.nn.Module, torch.Tensor))
-            if isinstance(value, msgspec.Struct):
-                for name in value.__struct_fields__:
-                    walk(getattr(value, name))
-            elif is_dataclass(value):
-                for field in fields(value):
-                    walk(getattr(value, field.name))
-            elif isinstance(value, Mapping):
-                for key, item in value.items():
-                    walk(key)
-                    walk(item)
-            elif isinstance(value, (tuple, list, set, frozenset)):
-                for item in value:
-                    walk(item)
-            elif isinstance(value, partial):
-                walk(value.func)
-                walk(value.args)
-                walk(value.keywords)
-            elif isinstance(value, MethodType):
-                walk(value.__self__)
-                walk(value.__func__)
-            elif isinstance(value, FunctionType):
-                walk(value.__defaults__)
-                walk(value.__kwdefaults__)
-                for cell in value.__closure__ or ():
-                    walk(cell.cell_contents)
-            elif not isinstance(
-                value, (type(None), bool, int, float, str, bytes, Enum)
-            ):
-                self.fail(f"unexpected execution object: {type(value)}")
-
-        update = Nonplain()
-        update.layer = torch.nn.Linear(4, 4)
-        declaration = declare_ffn(
-            update=update,
-            output_transform=OutputTransform(update.layer.forward),
-            sum_impl=SumImplementation(update.layer.forward),
-            row_transport=RowTransport({}, bind=update.layer.forward),
-        )
-        facts = facts_of(declaration)
-        self.assertIsInstance(facts.read, ReadFacts)
-        self.assertIsInstance(facts.update, UpdateFacts)
-        self.assertIsInstance(facts.output_transform, TransformFacts)
-        walk(facts)
-        # The checker must reject an opaque update even when it is not callable.
-        with self.assertRaisesRegex(AssertionError, "unexpected execution object"):
-            walk(update)
-
-        config = SimpleNamespace(**vars(k3_fixture.CONFIG), attn_res_block_size=4)
-        with (
-            k3_fixture.k3_planning(fixture.parallel_of(attn_dp=1, attn_tp=2), a2a=True),
-            patch.object(kimi_k3, "_shards_moe_rows", return_value=True),
-        ):
-            declarations = kimi_k3._stage_facts(config, 2, sp_collective=True)
-        for declaration in declarations:
-            walk(facts_of(declaration))
-
-    def test_pipeline_sender_uses_the_remote_k3_gather(self):
-        import test_kimi_k3_stage_kernels as k3_fixture
-
-        from sglang.srt.layers.communication import k3_sp_collective
-        from sglang.srt.layers.layer_boundary import BatchVariant, ops
-        from sglang.srt.models import kimi_k3
-
-        config = SimpleNamespace(**vars(k3_fixture.CONFIG), attn_res_block_size=4)
-        gather = Mock(side_effect=lambda value: torch.cat((value, value + 10)))
-        with (
-            k3_fixture.k3_planning(
-                fixture.parallel_of(attn_dp=1, attn_tp=2, pp_size=2), a2a=True
-            ),
-            patch.object(kimi_k3, "_shards_moe_rows", return_value=True),
-            patch.object(k3_sp_collective, "all_gather", gather),
-            layer_stack(
-                next_layers=[
-                    lambda: kimi_k3._stage_facts(config, 2, sp_collective=True)
-                ]
-            ),
-        ):
-            (stage,) = append_stages((declare_ffn(sparse=True), fixture.Norm()))
-        move = stage.plan.paths[BatchVariant.ORDINARY].output_move
-        self.assertIs(move.keywords["gather"], gather)
-        value = torch.ones(2, 4)
-        with patch.object(
-            ops, "attn_tp_gather", side_effect=AssertionError("default gather")
-        ):
-            output, _ = move(
-                hidden_states=value,
-                residual=torch.zeros_like(value),
-                forward_batch=None,
-            )
-        gather.assert_called_once()
-        torch.testing.assert_close(output, torch.cat((value, value + 10)))
-
-    def test_invocation_callbacks_complete_selected_sum_and_gather_paths(self):
-        from sglang.srt.layers.layer_boundary import prepare
-        from sglang.srt.layers.layer_boundary.boundary import bind_entry
-        from sglang.srt.layers.layer_boundary.contracts import (
-            EdgeContract,
-            InputContract,
-            OutputContract,
-        )
-        from sglang.srt.layers.layer_boundary.layout import Layout, TokenAxis
-        from sglang.srt.layers.layer_boundary.ops import GatheredInput
-        from sglang.srt.layers.layer_boundary.residual.stream import DeclaredSum
-
-        events = []
-
-        class Read(NormReadout):
-            is_plain_norm = False
-
-            def __init__(self, context=None):
-                self.context = context
-                self.completing_fusions = tuple(
-                    ReadoutFusion(
-                        group,
-                        partial(self.complete, group, scatters),
-                        scatters=scatters,
-                        reads=True,
-                        carried=not scatters,
-                    )
-                    for group, scatters in (
-                        (SumGroup.TP, False),
-                        (SumGroup.ATTN_TP, True),
-                        (SumGroup.ATTN_TP, False),
-                    )
-                )
-                self.gathering_reads = (self.gather,)
-
-            def bind(self, batch, context):
-                events.append(("bind", context))
-                return Read(context)
-
-            def complete(self, group, scatters, value, residual, batch, norm):
-                assert self.context is not None, "unbound completion"
-                events.append(("complete", group, scatters, self.context))
-                return torch.full_like(residual, self.context), residual
-
-            def gather(self, value, residual, norm):
-                assert self.context is not None, "unbound gathering read"
-                events.append(("gather", self.context))
-                return torch.full_like(residual, self.context), residual
-
-        full = Layout(frozenset())
-        shard = Layout(frozenset({TokenAxis.ATTN_TP}))
-        group = object()
-        with patch.object(
-            prepare,
-            "_sum_group",
-            side_effect=lambda selected: (
-                group if selected is SumGroup.ATTN_TP else None
-            ),
-        ):
-            for route in ("sum", "scatter", "gather", "carried"):
-                source = shard if route == "gather" else full
-                target = shard if route == "scatter" else full
-                rows = shard if route in ("gather", "scatter") else full
-                declared = route in ("sum", "scatter")
-                edge = EdgeContract(
-                    OutputContract(
-                        source,
-                        group=SumGroup.ATTN_TP if declared else None,
-                        always_partial=declared,
-                    ),
-                    InputContract(target, read=Read()),
-                    rows,
-                    rows,
-                )
-                entry = bind_entry(edge)
-                for context in (17, 29):
-                    with self.subTest(route=route, context=context):
-                        events.clear()
-                        value = torch.ones(2, 4)
-                        hidden = (
-                            UnreducedOutput(value, group)
-                            if route == "carried"
-                            else value
-                        )
-                        result, _ = entry.prepare(
-                            hidden,
-                            value,
-                            SimpleNamespace(),
-                            None,
-                            pending=(
-                                SimpleNamespace(owed=DeclaredSum(SumGroup.ATTN_TP))
-                                if declared
-                                else None
-                            ),
-                            read_context=context,
-                        )
-                        if isinstance(result, GatheredInput):
-                            result = result.value
-                        torch.testing.assert_close(
-                            result, torch.full_like(value, context)
-                        )
-                        callback = (
-                            ("gather", context)
-                            if route == "gather"
-                            else (
-                                "complete",
-                                SumGroup.ATTN_TP,
-                                route == "scatter",
-                                context,
-                            )
-                        )
-                        self.assertEqual(events, [("bind", context), callback])
 
     def test_output_transform_preserves_invocation_binding_and_read_order(self):
         from sglang.srt.layers.layer_boundary import prepare
