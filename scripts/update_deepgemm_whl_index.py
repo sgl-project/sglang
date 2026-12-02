@@ -1,14 +1,14 @@
 # Generates a PEP 503 simple index for sgl-deep-gemm wheels under
 # sgl-whl/cu<version>/sgl-deep-gemm/index.html. Mirrors the layout used by
 # update_kernel_whl_index.py so consumers can `pip install
-# sgl-deep-gemm --extra-index-url https://...whl/cu130` (or cu134).
+# sgl-deep-gemm --extra-index-url https://...whl/cu134`.
 
 import argparse
 import hashlib
 import pathlib
 import re
 
-SUPPORTED_CUDA_VERSIONS = ["130", "134"]
+SUPPORTED_CUDA_VERSIONS = ["134"]
 
 
 def ensure_root_link(cuda_root):
