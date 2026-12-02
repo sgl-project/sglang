@@ -152,7 +152,7 @@ class DFlyWorkerV2(BaseSpecWorker):
             return self._forward_prefill(batch, on_publish)
         if batch.forward_mode.is_idle():
             return self._forward_idle(on_publish)
-        return self._forward_decode(batch, on_publish)
+        return self._forward_decode(batch, on_publish, verify_barrier)
 
     def _forward_prefill(self, batch: ScheduleBatch, on_publish):
         result = self.target_worker.forward_batch_generation(
@@ -195,7 +195,7 @@ class DFlyWorkerV2(BaseSpecWorker):
             new_seq_lens=next_draft_input.new_seq_lens,
         )
 
-    def _forward_decode(self, batch: ScheduleBatch, on_publish):
+    def _forward_decode(self, batch: ScheduleBatch, on_publish, verify_barrier):
         draft_input = batch.spec_info
         if not isinstance(draft_input, DFlashDraftInputV2):
             raise RuntimeError("DFLY expects DFlashDraftInputV2 on the running batch")
@@ -217,7 +217,9 @@ class DFlyWorkerV2(BaseSpecWorker):
         host_tree = (
             HostVerifyTree.from_block(candidates) if verify.needs_host_tree else None
         )
-        logits, info = verify.adjust(logits_output, host_tree=host_tree, barrier=None)
+        logits, info = verify.adjust(
+            logits_output, host_tree=host_tree, barrier=verify_barrier
+        )
         num_correct_drafts, bonus_tokens, target_predict = self._accept(
             candidates=candidates,
             next_token_logits=logits,
