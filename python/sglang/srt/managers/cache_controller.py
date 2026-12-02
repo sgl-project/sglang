@@ -369,9 +369,13 @@ def check_dcp_l3_extra_pool(entry: Any, anchor: Any) -> None:
 
 
 class HiCacheController:
-    # EWMA of the storage read time per page over fully read batches, written
-    # by the prefetch reader; None until a batch has been read.
+    # Storage read time per page over recent fully read batches and the
+    # time.monotonic() of the newest one, written by the prefetch reader;
+    # None until a batch has been read from the attached backend.
     prefetch_seconds_per_page: Optional[float] = None
+    prefetch_read_observed_at: float = 0.0
+    # EWMAs of the pages and of the seconds of a read batch.
+    _prefetch_read_ewma: Optional[tuple[float, float]] = None
     # Default for controllers built without __init__ (unit tests read backup_skip).
     storage_backend = None
 
@@ -901,6 +905,9 @@ class HiCacheController:
         self.storage_backend = None
         self.storage_backend_type = None
         self.enable_storage = False
+        # The next backend is measured from its own reads.
+        self._prefetch_read_ewma = None
+        self.prefetch_seconds_per_page = None
         self.page_get_func = self._generic_page_get
         self.page_set_func = self._generic_page_set
         # Now it's safe to clear the stop event for future re-attach.
@@ -1390,12 +1397,18 @@ class HiCacheController:
         return count
 
     def _observe_prefetch_read(self, num_pages: int, seconds: float) -> None:
-        sample = seconds / num_pages
-        previous = self.prefetch_seconds_per_page
-        self.prefetch_seconds_per_page = (
-            # Weight of the newest sample: arbitrary.
-            sample if previous is None else 0.7 * previous + 0.3 * sample
-        )
+        # A short last batch pays the per-call cost for few pages; averaging
+        # pages and seconds separately keeps it from standing for a full batch.
+        previous = self._prefetch_read_ewma
+        if previous is None:
+            pages, total = float(num_pages), seconds
+        else:
+            # Weight of the newest batch: arbitrary.
+            pages = 0.7 * previous[0] + 0.3 * num_pages
+            total = 0.7 * previous[1] + 0.3 * seconds
+        self._prefetch_read_ewma = (pages, total)
+        self.prefetch_seconds_per_page = total / pages
+        self.prefetch_read_observed_at = time.monotonic()
 
     def _page_transfer(self, operation: PrefetchOperation) -> int:
         # Transfer batch by batch

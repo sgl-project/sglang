@@ -680,6 +680,10 @@ class SchedulerBatchResultProcessor:
         # None on decode->extend converted batches; they are decode work and
         # have no prefill stats to report.
         if batch.prefill_stats is not None:
+            self.tree_cache.observe_prefill_tokens(
+                batch.prefill_stats.log_input_tokens
+                + batch.prefill_stats.log_replay_tokens
+            )
             self.metrics_reporter.report_prefill_stats(
                 batch=batch,
                 prefill_stats=batch.prefill_stats,

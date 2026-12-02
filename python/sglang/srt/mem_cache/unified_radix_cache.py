@@ -211,8 +211,11 @@ _DEADLINE_PREFETCH_POLICIES = ("timeout", "earliest_completion")
 # to the previous batch that the gap is forward time.
 _PREFILL_RATE_MIN_TOKENS = 1024
 _PREFILL_RATE_MAX_GAP_S = 2.0
-# Weight of the newest sample in the rate averages. Arbitrary.
+# Weight of the newest sample in the prefill rate average. Arbitrary.
 _RATE_EWMA_ALPHA = 0.3
+# A read rate older than this is not used: the next hits are read under the
+# timeout budget and measure it again. Arbitrary.
+_READ_RATE_MAX_AGE_S = 10.0
 
 
 class _StoragePrefetchWait(msgspec.Struct):
@@ -390,6 +393,9 @@ class UnifiedRadixCache(BasePrefixCache):
         )
         self.pp_rank = params.pp_rank
         self.pp_size = params.pp_size
+        # Ranks measure different rates, so one of them makes the
+        # earliest_completion decision; the deadline vote's MAX carries it.
+        self._decides_fetch_or_prefill = self._is_first_rank_of_tp_reduce()
         # Rounds of PP-sync sends to keep un-waited: the PP loop's own run-ahead,
         # since a gloo send only completes once the next rank posts its recv.
         self.pp_sync_window = max(1, params.pp_size + params.pp_async_batch_depth)
@@ -447,14 +453,25 @@ class UnifiedRadixCache(BasePrefixCache):
             f"Tree Core: {type(self.tree_core).__name__}"
         )
 
+    def _tp_reduce_groups(self) -> list:
+        groups = [
+            group
+            for group in (self.attn_cp_group, self.attn_tp_group)
+            if group is not None and torch.distributed.get_world_size(group=group) > 1
+        ]
+        if not groups and self.tp_world_size > 1:
+            groups = [self.tp_group]
+        return groups
+
+    def _is_first_rank_of_tp_reduce(self) -> bool:
+        return all(
+            torch.distributed.get_rank(group=group) == 0
+            for group in self._tp_reduce_groups()
+        )
+
     def _all_reduce_attn_groups(self, tensor: torch.Tensor, op):
-        reduced = False
-        for group in (self.attn_cp_group, self.attn_tp_group):
-            if group is not None and torch.distributed.get_world_size(group=group) > 1:
-                torch.distributed.all_reduce(tensor, op=op, group=group)
-                reduced = True
-        if not reduced and self.tp_world_size > 1:
-            torch.distributed.all_reduce(tensor, op=op, group=self.tp_group)
+        for group in self._tp_reduce_groups():
+            torch.distributed.all_reduce(tensor, op=op, group=group)
 
     def _bound_async_work(self) -> None:
         self.work_rounds.append([])
@@ -3043,7 +3060,7 @@ class UnifiedRadixCache(BasePrefixCache):
         gap = now - self._prefill_observed_at
         self._prefill_observed_at = now
         # Small batches and batches after an idle gap say little about the rate.
-        if num_tokens >= _PREFILL_RATE_MIN_TOKENS and gap < _PREFILL_RATE_MAX_GAP_S:
+        if num_tokens >= _PREFILL_RATE_MIN_TOKENS and 0 < gap < _PREFILL_RATE_MAX_GAP_S:
             sample = num_tokens / gap
             previous = self._prefill_tokens_per_s
             self._prefill_tokens_per_s = (
@@ -3060,14 +3077,19 @@ class UnifiedRadixCache(BasePrefixCache):
         pages queued ahead of it; prefilling the same tokens finishes after
         the prefill work already released here. The hit is read when that is
         estimated to finish first, and otherwise released to prefill at once.
-        Without a measured read rate and prefill rate nothing is decided and
+        Without a prefill rate and a recent read rate nothing is decided and
         the timeout budget alone applies.
         """
         seconds_per_page = self.cache_controller.prefetch_seconds_per_page
         tokens_per_s = self._prefill_tokens_per_s
-        if seconds_per_page is None or tokens_per_s is None:
-            return
         now = time.monotonic()
+        if (
+            seconds_per_page is None
+            or tokens_per_s is None
+            or now - self.cache_controller.prefetch_read_observed_at
+            > _READ_RATE_MAX_AGE_S
+        ):
+            return
         backlog = max(
             0.0,
             self._prefill_backlog_tokens
@@ -3092,11 +3114,13 @@ class UnifiedRadixCache(BasePrefixCache):
                 # Already read.
                 operation.fetch_decided = True
                 continue
-            read_s = (pages_ahead + pages) * seconds_per_page
+            # A hit first decided after a stale read rate may be partly read.
+            unread_pages = pages - operation.completed_tokens // self.page_size
+            read_s = (pages_ahead + unread_pages) * seconds_per_page
             prefill_s = (backlog + tokens) / tokens_per_s
             operation.fetch_decided = read_s <= prefill_s
             if operation.fetch_decided:
-                pages_ahead += pages
+                pages_ahead += unread_pages
             else:
                 backlog += tokens
         self._prefill_backlog_tokens = backlog
@@ -3125,7 +3149,10 @@ class UnifiedRadixCache(BasePrefixCache):
         operations = [info.operation for info in self.ongoing_prefetch.values()]
         expired = [0] * len(operations)
         if self.pp_rank == 0:
-            if self.prefetch_stop_policy == "earliest_completion":
+            if (
+                self.prefetch_stop_policy == "earliest_completion"
+                and self._decides_fetch_or_prefill
+            ):
                 self._decide_fetch_or_prefill(operations)
             expired = [
                 int(self._prefetch_deadline_expired(operation))
