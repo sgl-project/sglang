@@ -76,7 +76,8 @@ class TestValidateInputLength(CustomTestCase):
                 )
             )
 
-    def test_bidir_validation_rejects_unsupported_configs_and_measures_embeds(self):
+    def test_bidir_validation_rejects_unsupported_configs_and_input_embeds(self):
+        from sglang.srt.configs.model_config import _has_noncausal_attention_fields
         from sglang.srt.managers.io_struct import GenerateReqInput
         from sglang.srt.managers.scheduler import Scheduler
         from sglang.srt.managers.tokenizer_manager import TokenizerManager
@@ -86,7 +87,7 @@ class TestValidateInputLength(CustomTestCase):
         req_over = _req(1019)
         req_over.bidir_prefix_len = 4
         msg = validate_input_length(
-            req_over,
+            req=req_over,
             max_req_input_len=1018,
             allow_auto_truncate=True,
             is_multimodal=False,
@@ -98,14 +99,12 @@ class TestValidateInputLength(CustomTestCase):
             cfg = SimpleNamespace(
                 is_hybrid_swa=False,
                 sliding_window_size=None,
+                has_inactive_beam_window=False,
+                has_custom_sliding_window=False,
+                attention_chunk_size=None,
+                has_noncausal_attention=False,
                 is_encoder_decoder=False,
                 is_generation=True,
-                hf_config=SimpleNamespace(architectures=["Qwen2ForCausalLM"]),
-                hf_text_config=SimpleNamespace(
-                    attention_chunk_size=None,
-                    is_causal=True,
-                    use_bidirectional_attention=False,
-                ),
             )
             for k, v in overrides.items():
                 setattr(cfg, k, v)
@@ -122,30 +121,48 @@ class TestValidateInputLength(CustomTestCase):
         override.install()
         self.addCleanup(override.restore)
 
-        # Accepts input_embeds and measures embeds length over input_ids.
+        # Rejects input_embeds with bidir_prefix_len.
         tm.model_config = _base_cfg()
-        emb_obj = GenerateReqInput(input_embeds=[[0.1, 0.2]] * 6, bidir_prefix_len=4)
-        tm._validate_bidir_prefix_len(obj=emb_obj, input_ids=None)
-        both_obj = GenerateReqInput(
-            input_ids=[1, 2], input_embeds=[[0.1, 0.2]] * 6, bidir_prefix_len=5
-        )
-        tm._validate_bidir_prefix_len(obj=both_obj, input_ids=[1, 2])
-        with self.assertRaises(ValueError) as ctx:
-            tm._validate_bidir_prefix_len(
-                obj=GenerateReqInput(input_embeds=[[0.1, 0.2]] * 4, bidir_prefix_len=5),
-                input_ids=[1] * 8,
-            )
-        self.assertNotIn(chr(59), str(ctx.exception))
+        for emb_obj, ids in (
+            (GenerateReqInput(input_embeds=[[0.1, 0.2]] * 6, bidir_prefix_len=4), None),
+            (
+                GenerateReqInput(
+                    input_ids=[1, 2], input_embeds=[[0.1, 0.2]] * 6, bidir_prefix_len=5
+                ),
+                [1, 2],
+            ),
+            (
+                GenerateReqInput(input_embeds=[[0.1, 0.2]] * 4, bidir_prefix_len=5),
+                [1] * 8,
+            ),
+        ):
+            with self.assertRaises(ValueError) as ctx:
+                tm._validate_bidir_prefix_len(obj=emb_obj, input_ids=ids)
+            self.assertIn("input_embeds", str(ctx.exception))
+            self.assertNotIn(chr(59), str(ctx.exception))
 
         # Rejects unsupported model and cache configurations.
         bad_configs = [
             _base_cfg(sliding_window_size=128),
-            _base_cfg(hf_text_config=SimpleNamespace(attention_chunk_size=64)),
+            _base_cfg(attention_chunk_size=64),
             _base_cfg(is_encoder_decoder=True),
             _base_cfg(is_generation=False),
-            _base_cfg(hf_text_config=SimpleNamespace(is_causal=False)),
-            _base_cfg(hf_text_config=SimpleNamespace(use_bidirectional_attention=True)),
-            _base_cfg(hf_config=SimpleNamespace(architectures=["HrmTextForCausalLM"])),
+            *(
+                _base_cfg(
+                    has_noncausal_attention=_has_noncausal_attention_fields(
+                        config_fields=raw_cfg,
+                        text_fields=raw_text,
+                    )
+                )
+                for raw_cfg, raw_text in (
+                    ({"architectures": ["Qwen2ForCausalLM"]}, {"is_causal": False}),
+                    (
+                        {"architectures": ["Qwen2ForCausalLM"]},
+                        {"use_bidirectional_attention": True},
+                    ),
+                    ({"architectures": ["HrmTextForCausalLM"]}, {}),
+                )
+            ),
         ]
         probe = GenerateReqInput(input_ids=[1, 2, 3, 4], bidir_prefix_len=2)
         for bad in bad_configs:
@@ -169,7 +186,7 @@ class TestValidateInputLength(CustomTestCase):
             finally:
                 ov2.restore()
 
-        # Scheduler rejects non-hybrid sliding_window_size > 0 too.
+        # Scheduler also rejects a resolved positive window.
         sched = Scheduler.__new__(Scheduler)
         sched.token_to_kv_pool_allocator = SimpleNamespace(window_pool_names=lambda: ())
         sched.sliding_window_size = 128

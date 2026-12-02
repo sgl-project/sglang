@@ -154,6 +154,7 @@ class TestPrefillCudaGraphPadding(CustomTestCase):
                     multimodal_inputs=None,
                     seq_lens_cpu=active.seq_lens_cpu,
                     reqs=[],
+                    has_bidir_reqs=False,
                 )
                 votes = [
                     _local_prefill_cuda_graph_vote(

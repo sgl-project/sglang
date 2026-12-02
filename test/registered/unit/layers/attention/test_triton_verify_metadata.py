@@ -303,28 +303,34 @@ def test_bidir_triton_guards_non_causal_swa_fp8_hip_and_one_shot(monkeypatch):
     layer_enc.attn_type = AttentionType.ENCODER_ONLY
     layer_enc.window_anchor_at_start = False
     with pytest.raises(NotImplementedError):
-        backend.forward_extend(q, q, q, layer_enc, fwd, save_kv_cache=False)
+        backend.forward_extend(
+            q=q, k=q, v=q, layer=layer_enc, forward_batch=fwd, save_kv_cache=False
+        )
 
     layer_swa = _make_layer(sliding_window_size=16)
     layer_swa.window_anchor_at_start = False
     with pytest.raises(NotImplementedError):
-        backend.forward_extend(q, q, q, layer_swa, fwd, save_kv_cache=False)
+        backend.forward_extend(
+            q=q, k=q, v=q, layer=layer_swa, forward_batch=fwd, save_kv_cache=False
+        )
 
     layer_anchor = _make_layer(sliding_window_size=-1)
     layer_anchor.window_anchor_at_start = True
-    monkeypatch.setattr(tb_mod, "_is_hip", True)
-    monkeypatch.setattr(tb_mod, "_hip", hip_mod, raising=False)
+    monkeypatch.setattr(target=tb_mod, name="_is_hip", value=True)
+    monkeypatch.setattr(target=tb_mod, name="_hip", value=hip_mod, raising=False)
     monkeypatch.setattr(
-        hip_mod,
-        "anchored_window_kv",
-        lambda _b, _l, _f: (
+        target=hip_mod,
+        name="anchored_window_kv",
+        value=lambda _b, _l, _f: (
             torch.zeros(2, dtype=torch.int32),
             torch.zeros(1, dtype=torch.int64),
         ),
     )
-    monkeypatch.setattr(hip_mod, "check_extend", lambda *_a: None)
+    monkeypatch.setattr(target=hip_mod, name="check_extend", value=lambda *_a: None)
     with pytest.raises(NotImplementedError):
-        backend.forward_extend(q, q, q, layer_anchor, fwd, save_kv_cache=False)
+        backend.forward_extend(
+            q=q, k=q, v=q, layer=layer_anchor, forward_batch=fwd, save_kv_cache=False
+        )
 
     # Dense FP8 chunked MHA, dense one-shot, DeepSeek FP8 prefill, and HIP shortcuts reject bidir.
     fp8_layer = SimpleNamespace(
@@ -338,11 +344,18 @@ def test_bidir_triton_guards_non_causal_swa_fp8_hip_and_one_shot(monkeypatch):
     fp8_q = torch.zeros((4, 12, 192), dtype=torch.float8_e4m3fn)
     fp8_v = torch.zeros((4, 12, 128), dtype=torch.float8_e4m3fn)
     assert not backend._can_run_dense_fp8_chunked_mha(
-        fp8_q, fp8_q, fp8_v, fp8_layer, fwd
+        q=fp8_q, k=fp8_q, v=fp8_v, layer=fp8_layer, forward_batch=fwd
     )
     with pytest.raises(NotImplementedError):
         backend._forward_extend_dense_one_shot(
-            q, q, q, q, layer_enc, fwd, causal=True, logits_soft_cap=0.0
+            q=q,
+            k=q,
+            v=q,
+            o=q,
+            layer=layer_enc,
+            forward_batch=fwd,
+            causal=True,
+            logits_soft_cap=0.0,
         )
 
     hip_be = SimpleNamespace(
@@ -361,13 +374,29 @@ def test_bidir_triton_guards_non_causal_swa_fp8_hip_and_one_shot(monkeypatch):
         qk_head_dim=64,
         v_head_dim=64,
     )
-    assert not hip_mod.takes_rel_extend(hip_be, torch.zeros(1), None, hip_layer)
-    assert not hip_mod.takes_draft_block(hip_be, hip_layer, None, None, None, 0.0, -1)
+    assert not hip_mod.takes_rel_extend(
+        backend=hip_be, rel_bias=torch.zeros(1), sinks=None, layer=hip_layer
+    )
+    assert not hip_mod.takes_draft_block(
+        backend=hip_be,
+        layer=hip_layer,
+        rel_bias=None,
+        score_mod=None,
+        sinks=None,
+        logits_soft_cap=0.0,
+        sliding_window_size=-1,
+    )
 
-    monkeypatch.setattr(abh, "_is_hip", True)
-    monkeypatch.setattr(abh, "is_gfx95_supported", lambda: True)
-    monkeypatch.setattr(abh.envs.SGLANG_TRITON_FP8_PREFILL_ATTN, "get", lambda: True)
-    monkeypatch.setattr(abh, "get_parallel", lambda: SimpleNamespace(dcp_enabled=False))
+    monkeypatch.setattr(target=abh, name="_is_hip", value=True)
+    monkeypatch.setattr(target=abh, name="is_gfx95_supported", value=lambda: True)
+    monkeypatch.setattr(
+        target=abh.envs.SGLANG_TRITON_FP8_PREFILL_ATTN, name="get", value=lambda: True
+    )
+    monkeypatch.setattr(
+        target=abh,
+        name="get_parallel",
+        value=lambda: SimpleNamespace(dcp_enabled=False),
+    )
     ds_attn = SimpleNamespace(
         kv_cache_dtype="fp8_e4m3",
         num_local_heads=12,
@@ -381,9 +410,9 @@ def test_bidir_triton_guards_non_causal_swa_fp8_hip_and_one_shot(monkeypatch):
         extend_prefix_lens_cpu=[4],
         bidir_blocks=[(2, 4)],
     )
-    assert not abh._can_use_triton_dense_fp8_prefill(ds_attn, ds_fwd)
+    assert not abh._can_use_triton_dense_fp8_prefill(attn=ds_attn, forward_batch=ds_fwd)
     ds_fwd.bidir_blocks = None
-    assert abh._can_use_triton_dense_fp8_prefill(ds_attn, ds_fwd)
+    assert abh._can_use_triton_dense_fp8_prefill(attn=ds_attn, forward_batch=ds_fwd)
 
 
 if __name__ == "__main__":

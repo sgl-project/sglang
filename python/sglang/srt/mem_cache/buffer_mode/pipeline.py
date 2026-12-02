@@ -1571,8 +1571,9 @@ class BufferModePipeline:
         if joint_len >= staged_end or (
             req.bidir_prefix_len >= 0 and staged_end < req.bidir_prefix_len
         ):
-            # The joint match already covers the staged span, or the staged
-            # prefix stops short of a block-bidirectional state boundary.
+            # The joint match already covers the staged span; a shorter FULL-only
+            # prefix would strand the slots recomputed below cache_protected_len.
+            # A bidir state block matches only whole; drop a shorter staged prefix.
             self._resolve_device_covered(req)
             return True
         key = RadixKey(

@@ -1802,7 +1802,7 @@ class UnifiedRadixCache(BasePrefixCache):
             # prefix.
             for comp in self._components_tuple:
                 comp.cleanup_after_caching_req(
-                    req, is_finished=is_finished, insert_params=cleanup_params
+                    req=req, is_finished=is_finished, insert_params=cleanup_params
                 )
             return
         req.kv.record_insert(page_aligned_len)
@@ -1887,7 +1887,7 @@ class UnifiedRadixCache(BasePrefixCache):
         # cleanup
         for comp in self._components_tuple:
             comp.cleanup_after_caching_req(
-                req,
+                req=req,
                 is_finished=is_finished,
                 insert_result=result,
                 insert_params=cleanup_params,
@@ -1906,7 +1906,7 @@ class UnifiedRadixCache(BasePrefixCache):
             from sglang.srt.managers.req_types import FINISH_ABORT
 
             if not isinstance(req.finished_reason, FINISH_ABORT):
-                self.session_refs.register_session_ref(req, leaf=last_node)
+                self.session_refs.register_session_ref(req=req, leaf=last_node)
 
         # After the last prefill chunk, decode retires the request's own window, so
         # the rest of the forward must enter the tree now to keep a window at its end.

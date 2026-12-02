@@ -812,6 +812,14 @@ class ModelConfig:
             self.hf_config.architectures, self.hf_text_config
         )
         self.is_embedding_gemma = is_embedding_gemma(self.hf_text_config)
+        (
+            self.has_noncausal_attention,
+            self.has_inactive_beam_window,
+            self.has_custom_sliding_window,
+        ) = _bidir_attention_capabilities(
+            hf_config=self.hf_config,
+            hf_text_config=self.hf_text_config,
+        )
         self.embedding_model_spec = resolve_embedding_model_spec(
             self.hf_config.architectures,
             is_embedding_requested=bool(is_embedding),
@@ -2679,6 +2687,54 @@ def is_embedding_nemotron3(config) -> bool:
         and fields.get("is_causal") is False
         and fields.get("pooling") == "avg"
     )
+
+
+_UNSUPPORTED_BIDIR_WINDOW_ARCHS = frozenset(
+    {
+        "IQuestLoopCoderForCausalLM",
+        "JetNemotronForCausalLM",
+        "JetVLMForConditionalGeneration",
+    }
+)
+
+
+def _has_noncausal_attention_fields(*, config_fields: dict, text_fields: dict) -> bool:
+    architectures = config_fields.get("architectures") or ()
+    is_hrm_text = (
+        config_fields.get("model_type") == "hrm_text"
+        or "HrmTextForCausalLM" in architectures
+    )
+    return (
+        text_fields.get("is_causal") is False
+        or bool(text_fields.get("use_bidirectional_attention"))
+        or is_hrm_text
+    )
+
+
+def _bidir_attention_capabilities(
+    *, hf_config, hf_text_config
+) -> tuple[bool, bool, bool]:
+    config_fields = hf_config.to_dict()
+    text_fields = (
+        config_fields if hf_text_config is hf_config else hf_text_config.to_dict()
+    )
+    architectures = config_fields.get("architectures") or ()
+    has_noncausal = _has_noncausal_attention_fields(
+        config_fields=config_fields, text_fields=text_fields
+    )
+    layer_types = text_fields.get("layer_types")
+    # Matches _is_listed_hybrid_swa_model: all-full Beam builds no sliding window.
+    has_inactive_beam_window = (
+        "BeamForCausalLM" in architectures
+        and isinstance(layer_types, (list, tuple))
+        and bool(layer_types)
+        and "sliding_attention" not in layer_types
+    )
+    # These architectures build local windows outside top-level sliding_window.
+    has_custom_window = any(
+        arch in _UNSUPPORTED_BIDIR_WINDOW_ARCHS for arch in architectures
+    )
+    return has_noncausal, has_inactive_beam_window, has_custom_window
 
 
 def is_generation_model(model_architectures: List[str], is_embedding: bool = False):

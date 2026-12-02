@@ -415,8 +415,8 @@ def validate_input_length(
     """
     is_bidir = req.bidir_prefix_len >= 0
     error_msg = get_input_length_error(
-        len(req.origin_input_ids),
-        max_req_input_len,
+        input_len=len(req.origin_input_ids),
+        max_req_input_len=max_req_input_len,
         is_multimodal=is_multimodal,
         is_bidir=is_bidir,
     )

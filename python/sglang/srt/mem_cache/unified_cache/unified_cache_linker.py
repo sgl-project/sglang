@@ -451,7 +451,11 @@ class UnifiedCacheLinkerWrapper:
         return result._replace(
             last_host_node=result.best_match_node,
             host_hit_length=hit_tokens,
-            full_kv_hit_length=max(result.full_kv_hit_length, total_hit),
+            full_kv_hit_length=(
+                max(result.full_kv_hit_length, total_hit)
+                if req.bidir_prefix_len >= 0
+                else result.full_kv_hit_length
+            ),
             window_host_hit_lengths=window_hits,
             mamba_host_hit_length=max(
                 result.mamba_host_hit_length, mamba_host_hit_length

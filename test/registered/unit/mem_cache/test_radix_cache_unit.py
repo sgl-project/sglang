@@ -486,6 +486,7 @@ class TestRadixCache(CustomTestCase):
             priority=0,
             last_node=cache.root_node,
             lock=None,
+            bidir_prefix_len=-1,
         )
         req.full_untruncated_fill_ids = token_ids
         req.origin_input_ids = token_ids
@@ -538,6 +539,7 @@ class TestRadixCache(CustomTestCase):
             priority=priority,
             last_node=cache.root_node,
             lock=None,
+            bidir_prefix_len=-1,
         )
 
         up_to = len(prompt_ids) + len(output_ids)

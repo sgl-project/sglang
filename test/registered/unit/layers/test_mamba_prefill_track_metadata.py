@@ -306,7 +306,7 @@ class TestMambaPrefillTrackMetadata(unittest.TestCase):
             self.assertEqual(getattr(forward, host), expected)
             self.assertEqual(getattr(forward, device).tolist(), expected)
 
-    def test_bidir_normalize_skips_none_and_forward_batch_collects_in_one_pass(self):
+    def test_bidir_normalize_skips_none_and_forward_batch_collects_bidir_blocks(self):
         from sglang.srt.managers.io_struct import GenerateReqInput
 
         inp = GenerateReqInput(text=["a"] * 4)
@@ -358,6 +358,7 @@ class TestMambaPrefillTrackMetadata(unittest.TestCase):
         )
         ext_batch = ScheduleBatch(
             reqs=reqs,
+            has_bidir_reqs=True,
             device="cpu",
             forward_mode=ForwardMode.EXTEND,
             input_ids=torch.tensor([1, 2, 3, 4, 5, 6, 7]),
@@ -371,8 +372,8 @@ class TestMambaPrefillTrackMetadata(unittest.TestCase):
             extend_num_tokens=7,
         )
         fwd_ext = ForwardBatch.init_new(
-            ext_batch,
-            runner,
+            batch=ext_batch,
+            model_runner=runner,
             capture_hidden_mode=CaptureHiddenMode.NULL,
             return_hidden_states_before_norm=False,
         )
@@ -382,6 +383,7 @@ class TestMambaPrefillTrackMetadata(unittest.TestCase):
 
         ver_batch = ScheduleBatch(
             reqs=reqs,
+            has_bidir_reqs=True,
             device="cpu",
             forward_mode=ForwardMode.TARGET_VERIFY,
             input_ids=torch.tensor([1, 2]),
@@ -395,8 +397,8 @@ class TestMambaPrefillTrackMetadata(unittest.TestCase):
             ),
         )
         fwd_ver = ForwardBatch.init_new(
-            ver_batch,
-            runner,
+            batch=ver_batch,
+            model_runner=runner,
             capture_hidden_mode=CaptureHiddenMode.NULL,
             return_hidden_states_before_norm=False,
         )
@@ -446,6 +448,7 @@ def make_verify_batch():
             SimpleNamespace(kv=SimpleNamespace(mamba_next_track_idx=p))
             for p in (0, None, 1)
         ],
+        has_bidir_reqs=False,
         req_pool_indices=torch.tensor([2, 0, 1]),
         req_to_token_pool=SimpleNamespace(
             req_index_to_mamba_ping_pong_track_buffer_mapping=mapping

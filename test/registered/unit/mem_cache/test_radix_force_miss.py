@@ -111,7 +111,7 @@ class TestMatchKvCacheForceMiss(unittest.TestCase):
         req.lock = None
         req.kv = ReqKvInfo(req_pool_idx=0)
         req.kv.set_row_len(12)
-        tree.checkpoint(req, up_to=12)
+        tree.checkpoint(req=req, up_to=12)
         hit = tree.match_prefix(
             MatchPrefixParams(key=RadixKey(array("q", range(10, 22))))
         )
@@ -121,7 +121,7 @@ class TestMatchKvCacheForceMiss(unittest.TestCase):
         req_zero.full_untruncated_fill_ids = array("q", [1, 2, 3, 4])
         req_zero.bidir_prefix_len = 0
         tree_zero = RadixCache.create_simulated()
-        tree_zero.checkpoint(req_zero, up_to=4)
+        tree_zero.checkpoint(req=req_zero, up_to=4)
         self.assertEqual(tree_zero.total_size(), 0)
 
         class _SplitTree:
@@ -159,7 +159,7 @@ class TestMatchKvCacheForceMiss(unittest.TestCase):
             mamba_cow_src_index=None,
             mamba_needs_clear=False,
         )
-        match_kv_cache(req_split, _SplitTree(2, 2))
+        match_kv_cache(req=req_split, tree_cache=_SplitTree(dev_len=2, host_len=2))
         self.assertEqual((req_split.prefix_len, req_split.host_hit_length), (2, 2))
 
         req_partial = _StubReq([1, 2, 3, 4, 5, 6])
@@ -170,7 +170,7 @@ class TestMatchKvCacheForceMiss(unittest.TestCase):
             mamba_cow_src_index=None,
             mamba_needs_clear=False,
         )
-        match_kv_cache(req_partial, _SplitTree(0, 2))
+        match_kv_cache(req=req_partial, tree_cache=_SplitTree(dev_len=0, host_len=2))
         self.assertEqual((req_partial.prefix_len, req_partial.host_hit_length), (0, 0))
 
         resolved = []

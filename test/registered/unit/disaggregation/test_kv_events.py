@@ -151,13 +151,15 @@ class TestNamespacedBlockHash(CustomTestCase):
         from array import array
         from types import SimpleNamespace
 
+        from sglang.srt.disaggregation.kv_events import (
+            _escape_causal_extra_key,
+            _is_bidir_extra_key,
+            _unescape_causal_extra_key,
+        )
         from sglang.srt.managers.schedule_batch import Req
         from sglang.srt.mem_cache.events import (
             KvEventLoraNames,
-            escape_causal_extra_key,
             event_namespace_seed,
-            is_bidir_extra_key,
-            unescape_causal_extra_key,
         )
         from sglang.srt.sampling.sampling_params import SamplingParams
 
@@ -172,13 +174,13 @@ class TestNamespacedBlockHash(CustomTestCase):
                 bidir_prefix_len=-1,
             )
             self.assertEqual(req.extra_key, key)
-            self.assertFalse(is_bidir_extra_key(req.extra_key))
+            self.assertFalse(_is_bidir_extra_key(req.extra_key))
 
         # Adversarial control-prefixed causal keys escape injectively and invert.
         raw_ctrl = "\x1fsglang_bidir:abcd|0|"
-        escaped = escape_causal_extra_key(raw_ctrl)
-        self.assertFalse(is_bidir_extra_key(escaped))
-        self.assertEqual(unescape_causal_extra_key(escaped), raw_ctrl)
+        escaped = _escape_causal_extra_key(raw_ctrl)
+        self.assertFalse(_is_bidir_extra_key(escaped))
+        self.assertEqual(_unescape_causal_extra_key(escaped), raw_ctrl)
 
         bidir_req = Req(
             rid="b-1",
@@ -188,16 +190,26 @@ class TestNamespacedBlockHash(CustomTestCase):
             extra_key="bidirectional-translation",
             bidir_prefix_len=4,
         )
-        self.assertTrue(is_bidir_extra_key(bidir_req.extra_key))
+        self.assertTrue(_is_bidir_extra_key(bidir_req.extra_key))
 
         lora_names = KvEventLoraNames()
-        causal_seed = event_namespace_seed(None, None, False, lora_names)
-        bidir_seed = event_namespace_seed(bidir_req.extra_key, None, False, lora_names)
+        causal_seed = event_namespace_seed(
+            extra_key=None,
+            cache_salt=None,
+            dynamo_format=False,
+            lora_names=lora_names,
+        )
+        bidir_seed = event_namespace_seed(
+            extra_key=bidir_req.extra_key,
+            cache_salt=None,
+            dynamo_format=False,
+            lora_names=lora_names,
+        )
         self.assertIsNone(causal_seed)
         self.assertIsNotNone(bidir_seed)
         self.assertNotEqual(
-            namespaced_block_hash(123, namespace_seed=bidir_seed),
-            namespaced_block_hash(123, namespace_seed=causal_seed),
+            namespaced_block_hash(block_hash=123, namespace_seed=bidir_seed),
+            namespaced_block_hash(block_hash=123, namespace_seed=causal_seed),
         )
 
         # Rust adapter default-format events mirror event_namespace_seed.
@@ -211,12 +223,12 @@ class TestNamespacedBlockHash(CustomTestCase):
             )
 
             stored_c = _kv_event_from_tagged(
-                ("block_stored", [123], None, [1, 2], 2, "GPU", None, None, None),
-                lora_names,
-                False,
+                event=("block_stored", [123], None, [1, 2], 2, "GPU", None, None, None),
+                lora_names=lora_names,
+                dynamo_format=False,
             )
             stored_b = _kv_event_from_tagged(
-                (
+                event=(
                     "block_stored",
                     [123],
                     None,
@@ -227,20 +239,24 @@ class TestNamespacedBlockHash(CustomTestCase):
                     None,
                     bidir_req.extra_key,
                 ),
-                lora_names,
-                False,
+                lora_names=lora_names,
+                dynamo_format=False,
             )
             removed_c = _kv_event_from_tagged(
-                ("block_removed", [123], "GPU", None), lora_names, False
+                event=("block_removed", [123], "GPU", None),
+                lora_names=lora_names,
+                dynamo_format=False,
             )
             removed_b = _kv_event_from_tagged(
-                ("block_removed", [123], "GPU", bidir_req.extra_key), lora_names, False
+                event=("block_removed", [123], "GPU", bidir_req.extra_key),
+                lora_names=lora_names,
+                dynamo_format=False,
             )
         self.assertEqual(stored_c.block_hashes, [123])
         self.assertEqual(removed_c.block_hashes, [123])
         self.assertEqual(
             stored_b.block_hashes,
-            [namespaced_block_hash(123, namespace_seed=bidir_seed)],
+            [namespaced_block_hash(block_hash=123, namespace_seed=bidir_seed)],
         )
         self.assertEqual(removed_b.block_hashes, stored_b.block_hashes)
 
@@ -264,7 +280,7 @@ class TestNamespacedBlockHash(CustomTestCase):
         )
         from sglang.srt.runtime_context import get_parallel
 
-        lora_names.register(b1, "adapter-x")
+        lora_names.register(req=b1, lora_name="adapter-x")
         self.assertEqual(lora_names.get(b2.extra_key), "adapter-x")
         with get_parallel().override(tp_rank=0):
             b1.set_finish_with_abort("aborted")

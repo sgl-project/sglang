@@ -4929,6 +4929,8 @@ class Scheduler(
             if bounded_active
             else self.waiting_queue
         )
+        batch_has_bidir = any(r.bidir_prefix_len >= 0 for r in adder.can_run_list)
+        batch_has_embeds = any(r.input_embeds is not None for r in adder.can_run_list)
         for req in candidates:
             if bounded_active and not self.policy.allows_admission(req):
                 break
@@ -4948,14 +4950,15 @@ class Scheduler(
                     self.policy.mark_admission_skipped(req)
                 continue
 
-            # A forward batch runs one pooling mode and one input mode, so
-            # setwise readout (token_indices_to_pool) or input_embeds requests
-            # stay separate from requests of the opposite mode.
+            # A forward batch runs one pooling mode, so setwise readout requests
+            # (token_indices_to_pool) cannot share a batch with last-token ones.
+            # Admit only the first request's mode; the other stays queued.
+            # Bidir rows are token-ID only; input_embeds replaces input_ids batch-wide.
             if adder.can_run_list and (
                 (req.token_indices_to_pool is not None)
                 != (adder.can_run_list[0].token_indices_to_pool is not None)
-                or (req.input_embeds is not None)
-                != (adder.can_run_list[0].input_embeds is not None)
+                or (req.bidir_prefix_len >= 0 and batch_has_embeds)
+                or (req.input_embeds is not None and batch_has_bidir)
             ):
                 if bounded_active:
                     self.policy.mark_admission_skipped(req)
@@ -5033,11 +5036,17 @@ class Scheduler(
                     if bounded_active:
                         self.policy.mark_admission_skipped(req)
                     continue
+            prev_can_run_len = len(adder.can_run_list)
             res = adder.add_one_req(
                 req,
                 has_chunked_req=(self.chunked_req is not None),
                 truncation_align_size=self.truncation_align_size,
             )
+            if len(adder.can_run_list) > prev_can_run_len:
+                if req.bidir_prefix_len >= 0:
+                    batch_has_bidir = True
+                if req.input_embeds is not None:
+                    batch_has_embeds = True
 
             if self.enable_lora:
                 running_loras.add(req.lora_id)

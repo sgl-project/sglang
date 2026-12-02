@@ -90,6 +90,11 @@ from sglang.srt.disaggregation.base import BaseKVSender
 from sglang.srt.disaggregation.decode_schedule_batch_mixin import (
     ScheduleBatchDisaggregationDecodeMixin,
 )
+from sglang.srt.disaggregation.kv_events import (
+    _encode_bidir_extra_key,
+    _escape_causal_extra_key,
+    _unescape_causal_extra_key,
+)
 from sglang.srt.disaggregation.mode import FAKE_BOOTSTRAP_HOST, DisaggregationMode
 from sglang.srt.dllm.mixin.req import ReqDllmMixin
 from sglang.srt.environ import envs
@@ -131,11 +136,6 @@ from sglang.srt.mem_cache.common import (
     RetractionBackup,
     evict_from_tree_cache,
     match_kv_cache,
-)
-from sglang.srt.mem_cache.events import (
-    encode_bidir_extra_key,
-    escape_causal_extra_key,
-    unescape_causal_extra_key,
 )
 from sglang.srt.mem_cache.kv.advance import TrackingAdvance
 from sglang.srt.mem_cache.kv.alloc.demand import windows_retire_by_forward
@@ -607,9 +607,11 @@ class Req(ReqDllmMixin):
             state_hash = hashlib.sha256(
                 array("q", origin_input_ids[:bidir_prefix_len]).tobytes()
             ).hexdigest()
-            extra_key = encode_bidir_extra_key(state_hash, extra_key)
+            extra_key = _encode_bidir_extra_key(
+                state_hash=state_hash, caller_key=extra_key
+            )
         else:
-            extra_key = escape_causal_extra_key(extra_key)
+            extra_key = _escape_causal_extra_key(extra_key)
 
         self.extra_key = extra_key
         self.cache_salt = cache_salt or None
@@ -1698,7 +1700,7 @@ class Req(ReqDllmMixin):
             "bootstrap_port": self.bootstrap_port,
             "bootstrap_room": self.bootstrap_room,
             "priority": self.priority,
-            "extra_key": unescape_causal_extra_key(self.extra_key),
+            "extra_key": _unescape_causal_extra_key(self.extra_key),
             "cache_salt": self.cache_salt,
             "routing_key": self.routing_key,
             "routed_dp_rank": self.disagg_prefill_dp_rank,
@@ -1745,7 +1747,7 @@ class Req(ReqDllmMixin):
         # The boundary indexed the dropped prompt, so the one-token stub runs
         # causally under the caller key.
         if self.bidir_prefix_len >= 0:
-            self.extra_key = escape_causal_extra_key(
+            self.extra_key = _escape_causal_extra_key(
                 self.extra_key.split("|", 2)[2] or None
             )
         self.bidir_prefix_len = -1
@@ -1834,8 +1836,6 @@ def mamba_lazy_spec_in_window(
     kv_committed_len lags device seq_lens by up to one verify under overlap;
     the 2x window absorbs it.
     """
-    if req.bidir_prefix_len >= 0:
-        return False
     seq_len = req.kv.kv_committed_len
     window = 2 * max_draft_tokens
     return seq_len // mamba_track_interval != (seq_len + window) // mamba_track_interval
@@ -1869,12 +1869,16 @@ def set_mamba_track_indices_from_reqs(
     )
 
 
-def unresumable_abort_message() -> str:
+def unresumable_abort_message(*, is_bidir: bool = False) -> str:
     if get_disagg().disaggregation_mode == "decode":
+        if is_bidir:
+            return (
+                "Retracted request aborted: the rebootstrap recomputes the KV from "
+                "token ids, which cannot rebuild bidir_prefix_len attention. Retry later."
+            )
         return (
             "Retracted request aborted: the rebootstrap recomputes the KV from "
-            "token ids, which cannot rebuild multimodal inputs, embeds or "
-            "bidir_prefix_len attention. Retry later."
+            "token ids, which cannot rebuild multimodal inputs or embeds. Retry later."
         )
     return (
         "Retracted request aborted: an input_embeds request that has sent output "
@@ -1951,7 +1955,7 @@ def retract_all(
         ):
             req.request_finish(
                 FINISH_ABORT(
-                    unresumable_abort_message(),
+                    unresumable_abort_message(is_bidir=req.bidir_prefix_len >= 0),
                     status_code=HTTPStatus.SERVICE_UNAVAILABLE,
                 )
             )
@@ -2209,6 +2213,8 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
     # Has grammar
     has_grammar: bool = False
 
+    has_bidir_reqs: bool = False
+
     # The sum of all sequence lengths
     seq_lens_sum: int = None
     extend_num_tokens: Optional[int] = None
@@ -2282,6 +2288,7 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
             enable_overlap=enable_overlap,
             return_logprob=return_logprob,
             has_grammar=any(req.grammar for req in reqs),
+            has_bidir_reqs=any(req.bidir_prefix_len >= 0 for req in reqs),
             device=req_to_token_pool.device,
             spec_algorithm=spec_algorithm,
             return_hidden_states=return_hidden_states_mode.need_capture(),
@@ -2806,7 +2813,9 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
             # checkpoint grid. Without DCP, keep tracking snapshots relative to
             # that request prefix so later chunks can continue donating states.
             boundary = prefill_checkpoint_boundary(
-                prefix_len, track_extend_len, checkpoint_grid
+                prefix_len=prefix_len,
+                extend_len=track_extend_len,
+                checkpoint_grid=checkpoint_grid,
             )
             mask = boundary is not None
             mamba_track_seqlen_aligned = prefix_len if boundary is None else boundary
@@ -3316,6 +3325,10 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
         rows = []
         for i, req in enumerate(self.reqs):
             assert req.kv.mamba_ping_pong_track_buffer is not None
+            if req.bidir_prefix_len >= 0:
+                # No slot (-1): a verify must not overwrite the state-block checkpoint.
+                track_positions.append(-1)
+                continue
             if not mamba_lazy_spec_in_window(
                 req, mamba_track_interval, max_draft_tokens
             ):
@@ -3398,7 +3411,7 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
             mamba_track_interval = mamba_track_grid(self.tree_cache.page_size)
             track_remainders_cpu = self.seq_lens_cpu % mamba_track_interval
             track_mask_cpu = track_remainders_cpu == 0
-            if track_mask_cpu.any():
+            if self.has_bidir_reqs and track_mask_cpu.any():
                 for i, req in enumerate(self.reqs):
                     if req.bidir_prefix_len >= 0:
                         track_mask_cpu[i] = False
@@ -3418,7 +3431,7 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
             self.mamba_track_mask_cpu = track_mask_cpu.tolist()
             if self.enable_overlap:
                 track_mask_next = track_remainders_cpu == mamba_track_interval - 1
-                if track_mask_next.any():
+                if self.has_bidir_reqs and track_mask_next.any():
                     for i, req in enumerate(self.reqs):
                         if req.bidir_prefix_len >= 0:
                             track_mask_next[i] = False
@@ -3459,6 +3472,7 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
             # Filter out all requests. Stale tensors are left as-is: is_empty()
             # keys off reqs, so callers drop the batch before a forward reads them.
             self.reqs = []
+            self.has_bidir_reqs = False
             self.return_hidden_states = False
             self.return_hidden_states_mode = CaptureHiddenMode.NULL
             return
@@ -3516,6 +3530,9 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
             self.token_ids_logprobs = None
 
         self.has_grammar = any(req.grammar for req in self.reqs)
+        self.has_bidir_reqs = self.has_bidir_reqs and any(
+            req.bidir_prefix_len >= 0 for req in self.reqs
+        )
         self.return_hidden_states_mode = get_batch_return_hidden_states_mode(self.reqs)
         self.return_hidden_states = self.return_hidden_states_mode.need_capture()
 
@@ -3582,6 +3599,7 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
 
         self.return_logprob = self.return_logprob or other.return_logprob
         self.has_grammar = self.has_grammar or other.has_grammar
+        self.has_bidir_reqs = self.has_bidir_reqs or other.has_bidir_reqs
         self.return_hidden_states_mode = max(
             self.return_hidden_states_mode, other.return_hidden_states_mode
         )
@@ -3612,6 +3630,7 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
             out_cache_loc=self.out_cache_loc,
             return_logprob=self.return_logprob,
             has_grammar=self.has_grammar,
+            has_bidir_reqs=self.has_bidir_reqs,
             return_hidden_states=self.return_hidden_states,
             return_hidden_states_mode=self.return_hidden_states_mode,
             decoding_reqs=self.decoding_reqs,

@@ -2217,7 +2217,7 @@ def test_bidir_linker_rejects_partial_and_preserves_complete_split_state(
         inc_lock_ref=lambda _node: SimpleNamespace(to_dec_params=lambda: object()),
     )
     backend = _FakeLinker()
-    wrapper = UnifiedCacheLinkerWrapper(cache, backend)
+    wrapper = UnifiedCacheLinkerWrapper(cache=cache, cache_linker=backend)
     key = RadixKey(array("q", [1, 2, 3, 4]))
 
     with patch(
@@ -2232,7 +2232,7 @@ def test_bidir_linker_rejects_partial_and_preserves_complete_split_state(
             best_match_node=0,
         )
         req_partial = SimpleNamespace(rid="bidir-partial", bidir_prefix_len=4)
-        out_partial = wrapper.match(key, req_partial, partial_res)
+        out_partial = wrapper.match(key=key, req=req_partial, result=partial_res)
         assert out_partial.host_hit_length == 0
         assert "bidir-partial" not in wrapper.hit_markers
 
@@ -2243,7 +2243,7 @@ def test_bidir_linker_rejects_partial_and_preserves_complete_split_state(
             best_match_node=1,
         )
         req_split = SimpleNamespace(rid="bidir-split", bidir_prefix_len=4)
-        out_split = wrapper.match(key, req_split, split_res)
+        out_split = wrapper.match(key=key, req=req_split, result=split_res)
         assert out_split.host_hit_length == 2
         assert out_split.full_kv_hit_length == 4
         assert "bidir-split" in wrapper.hit_markers
@@ -2251,7 +2251,7 @@ def test_bidir_linker_rejects_partial_and_preserves_complete_split_state(
         wrapper.load_mode = "prefetch"
         prefetch_req = SimpleNamespace(
             rid="bidir-prefetch",
-            cache_request_handle=CacheRequestHandle("bidir-prefetch", 0),
+            cache_request_handle=CacheRequestHandle(rid="bidir-prefetch", attempt_id=0),
             bidir_prefix_len=4,
             prefix_len=0,
             last_node=0,

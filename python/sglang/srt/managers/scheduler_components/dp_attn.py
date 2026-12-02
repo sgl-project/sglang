@@ -425,6 +425,18 @@ def _local_decode_cuda_graph_vote(
     )
 
 
+def _has_bidir_prefill_reqs(batch: ScheduleBatch) -> bool:
+    if not batch.has_bidir_reqs:
+        return False
+    decoding = batch.decoding_reqs
+    if not decoding:
+        return True
+    decoding_ids = {id(req) for req in decoding}
+    return any(
+        req.bidir_prefix_len >= 0 and id(req) not in decoding_ids for req in batch.reqs
+    )
+
+
 def _local_prefill_cuda_graph_vote(
     *,
     local_batch: Optional[ScheduleBatch],
@@ -523,7 +535,7 @@ def _local_prefill_cuda_graph_vote(
             else None
         ),
         has_bidir_blocks=mode in (ForwardMode.EXTEND, ForwardMode.MIXED)
-        and any(r.bidir_prefix_len >= 0 for r in local_batch.reqs),
+        and _has_bidir_prefill_reqs(local_batch),
     )
 
 

@@ -1160,6 +1160,12 @@ def prepare_mamba_track_for_verify(batch: ScheduleBatch) -> None:
             "lazy spec verify without a track plan: mamba_lazy_spec_prepare "
             "must run in prepare_for_decode for every spec decode iteration"
         )
+    elif batch.has_bidir_reqs:
+        # No slot (-1): a verify must not overwrite the state-block checkpoint.
+        track_positions = [
+            -1 if req.bidir_prefix_len >= 0 else req.kv.mamba_next_track_idx
+            for req in batch.reqs
+        ]
     if track_positions is None and _VERIFY_TRACK_INDICES is not None:
         _VERIFY_TRACK_INDICES.set_from_reqs(batch)
     else:

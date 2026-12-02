@@ -222,6 +222,7 @@ from sglang.srt.server_args import (
 from sglang.srt.speculative.spec_decoding_metrics import (
     populate_spec_info,
 )
+from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
 from sglang.srt.utils import (
     configure_gc_logging,
     freeze_gc,
@@ -1553,8 +1554,8 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
             obj.bidir_prefix_len not in (None, -1)
         )
         error_msg = get_input_length_error(
-            input_len,
-            self.max_req_input_len,
+            input_len=input_len,
+            max_req_input_len=self.max_req_input_len,
             is_multimodal=is_multimodal,
             is_bidir=is_bidir,
         )
@@ -1684,36 +1685,20 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
             )
         if obj.bidir_prefix_len < 0:
             return
-        from transformers import PretrainedConfig
-
-        hf_text_cfg = self.model_config.hf_text_config
-        if isinstance(hf_text_cfg, PretrainedConfig):
-            hf_text_dict = hf_text_cfg.to_dict()
-        elif isinstance(hf_text_cfg, dict):
-            hf_text_dict = hf_text_cfg
-        elif hf_text_cfg is not None:
-            hf_text_dict = vars(hf_text_cfg)
-        else:
-            hf_text_dict = {}
-        attn_chunk = hf_text_dict.get("attention_chunk_size")
-        architectures = self.model_config.hf_config.architectures or ()
+        attn_chunk = self.model_config.attention_chunk_size
         sliding_window = self.model_config.sliding_window_size
         budget_ratio = get_schedule().shortest_prefill_budget_min_ratio
-        memory = get_memory()
         if (
             attention_backends()[0] != "triton"
             or get_schedule().page_size != 1
             or self.model_config.is_hybrid_swa
-            or (sliding_window is not None and sliding_window > 0)
-            or (isinstance(attn_chunk, int) and attn_chunk > 0)
-            or self.model_config.is_encoder_decoder
-            or not self.model_config.is_generation
-            or hf_text_dict.get("is_causal") is False
-            or bool(hf_text_dict.get("use_bidirectional_attention"))
-            or "HrmTextForCausalLM" in architectures
-            or get_exec().dllm.dllm_algorithm is not None
-            or memory.enable_flexkv
-            or memory.radix_cache_backend == "flexkv"
+            or (
+                sliding_window is not None
+                and sliding_window > 0
+                and not self.model_config.has_inactive_beam_window
+            )
+            or self.model_config.has_custom_sliding_window
+            or (attn_chunk is not None and attn_chunk > 0)
             or get_exec().deterministic.enable_deterministic_inference
             or get_parallel().attn_dcp_size > 1
             or get_exec().overlap.enable_two_batch_overlap
@@ -1723,23 +1708,49 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
             )
         ):
             raise ValueError(
-                "bidir_prefix_len requires a causal generation model with "
-                "--attention-backend triton, --page-size 1, and no sliding-window, "
-                "chunked local attention, FlexKV, dLLM, "
-                "--enable-deterministic-inference, DCP, --enable-two-batch-overlap, "
-                "or --shortest-prefill-boundary-halving-chunks token budget."
+                "bidir_prefix_len requires --attention-backend triton with "
+                "--page-size 1 and no sliding-window or "
+                "chunked local attention, without "
+                "--enable-deterministic-inference, DCP, "
+                "--enable-two-batch-overlap, or a "
+                "--shortest-prefill-boundary-halving-chunks prefill token "
+                "budget."
+            )
+        memory = get_memory()
+        if memory.enable_flexkv or memory.radix_cache_backend == "flexkv":
+            # FlexKV keys lookup and store by token ids alone, dropping extra_key.
+            raise ValueError("bidir_prefix_len cannot be combined with FlexKV.")
+        if memory.enable_lmcache:
+            # LMCache salts lookup and store through one caller-controlled string space.
+            raise ValueError("bidir_prefix_len cannot be combined with LMCache.")
+        if (
+            not self.model_config.is_generation
+            or self.model_config.is_encoder_decoder
+            or self.model_config.has_noncausal_attention
+            or get_exec().dllm.dllm_algorithm is not None
+        ):
+            # extend_attention_fwd applies block_boundaries only on causal layers.
+            raise ValueError(
+                "bidir_prefix_len requires a causal decoder generation model "
+                "without --dllm-algorithm."
+            )
+        if SpeculativeAlgorithm.from_string(
+            get_spec().speculative_algorithm
+        ).is_eagle():
+            # Non-hybrid EAGLE trees key by bigram: a P-token state has only P - 1 keys.
+            raise ValueError(
+                "bidir_prefix_len cannot be combined with EAGLE/NEXTN "
+                "speculative decoding."
             )
         if obj.session_params is not None:
             raise ValueError("bidir_prefix_len cannot be combined with session_params.")
+        if obj.input_embeds is not None:
+            raise ValueError("bidir_prefix_len cannot be combined with input_embeds.")
         if obj.contains_mm_input():
             raise ValueError(
                 "bidir_prefix_len cannot be combined with multimodal input."
             )
-        prompt_len = (
-            len(obj.input_embeds)
-            if obj.input_embeds is not None
-            else (len(input_ids) if input_ids is not None else 0)
-        )
+        prompt_len = len(input_ids) if input_ids is not None else 0
         chunk = get_schedule().chunked_prefill_size
         if obj.bidir_prefix_len > prompt_len or (
             chunk is not None and 0 < chunk < prompt_len

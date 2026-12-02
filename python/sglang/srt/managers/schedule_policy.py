@@ -1966,7 +1966,8 @@ class PrefillAdder:
             if not can_admit:
                 return self._refused()
         if (
-            chunk_limit is not None
+            req.bidir_prefix_len >= 0
+            and chunk_limit is not None
             and cand_extend_input_len > chunk_limit
             and self._cuts_bidir_prompt(
                 req=req,

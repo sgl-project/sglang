@@ -809,7 +809,7 @@ class TestBidirMambaCacheBoundaries(CustomTestCase):
         req_state.kv.mamba_ping_pong_track_buffer = torch.tensor(
             [1, 2], dtype=torch.int64
         )
-        component._track_state_only_end(req_state, 80)
+        component._track_state_only_end(req=req_state, token_ids_len=80)
         self.assertEqual(len(copied), 1)
         self.assertEqual(req_state.kv.mamba_last_track_seqlen, 80)
 
@@ -825,27 +825,33 @@ class TestBidirMambaCacheBoundaries(CustomTestCase):
         req_sq.kv.mamba_last_track_seqlen = 64
         req_sq.kv.mamba_pool_idx = torch.tensor(4, dtype=torch.int64)
         req_sq.kv.mamba_ping_pong_track_buffer = torch.tensor([5, 6], dtype=torch.int64)
-        component._track_state_only_end(req_sq, 80)
+        component._track_state_only_end(req=req_sq, token_ids_len=80)
         self.assertEqual(len(copied), 1)
 
         component.cache.enable_mamba_extra_buffer = False
         component.host_only_checkpoint = False
         component._state = lambda: (
             SimpleNamespace(
-                settle_replay=lambda *_a: 0,
+                settle_replay=lambda *_a, **_kw: 0,
                 quantizes_checkpoints=lambda _s: False,
             ),
             "mamba",
         )
         self.assertEqual(
             component.prepare_for_caching_req(
-                req_sq, InsertParams(), token_ids_len=80, is_finished=True
+                req=req_sq,
+                insert_params=InsertParams(),
+                token_ids_len=80,
+                is_finished=True,
             ),
             0,
         )
         self.assertEqual(
             component.prepare_for_caching_req(
-                req_state, InsertParams(), token_ids_len=80, is_finished=True
+                req=req_state,
+                insert_params=InsertParams(),
+                token_ids_len=80,
+                is_finished=True,
             ),
             80,
         )
@@ -858,7 +864,10 @@ class TestBidirMambaCacheBoundaries(CustomTestCase):
         )
         self.assertEqual(
             component.prepare_for_caching_req(
-                req_over, InsertParams(), token_ids_len=80, is_finished=False
+                req=req_over,
+                insert_params=InsertParams(),
+                token_ids_len=80,
+                is_finished=False,
             ),
             0,
         )
@@ -893,7 +902,7 @@ class TestBidirMambaCacheBoundaries(CustomTestCase):
         )
         req_sq.kv.req_pool_idx = 0
         req_sq.full_untruncated_fill_ids = array("q", range(120))
-        ucache._checkpoint_into_tree(req_sq, up_to=120)
+        ucache._checkpoint_into_tree(req=req_sq, up_to=120)
         self.assertEqual(seen_lens[-1], 80)
         self.assertEqual(len(fallback_calls), 1)
 
@@ -906,7 +915,7 @@ class TestBidirMambaCacheBoundaries(CustomTestCase):
         )
         req_causal.kv.req_pool_idx = 0
         req_causal.full_untruncated_fill_ids = array("q", range(12))
-        ucache._checkpoint_into_tree(req_causal, up_to=12)
+        ucache._checkpoint_into_tree(req=req_causal, up_to=12)
         self.assertEqual(len(fallback_calls), 1)
 
         # LMCacheUnifiedRadixCache.checkpoint caps up_to at bidir_prefix_len.
@@ -944,20 +953,20 @@ class TestBidirMambaCacheBoundaries(CustomTestCase):
                 "checkpoint",
                 lambda _s, _r, up_to: lm_seen.append(up_to),
             ):
-                lm_cache.checkpoint(req_sq, up_to=120)
+                lm_cache.checkpoint(req=req_sq, up_to=120)
         self.assertEqual(lm_seen, [80, 80, 80])
 
         # Decode Mamba tracking is suppressed for bidir requests.
         req_sq.kv.set_row_len(126)
-        self.assertFalse(
-            mamba_lazy_spec_in_window(
-                req_sq, mamba_track_interval=64, max_draft_tokens=4
-            )
-        )
+        lazy_sb = ScheduleBatch.__new__(ScheduleBatch)
+        lazy_sb.reqs = [req_sq]
+        lazy_sb._alloc_tracking_slots = lambda candidates: [True] * len(candidates)
+        lazy_sb.mamba_lazy_spec_prepare(mamba_track_interval=64, max_draft_tokens=4)
+        self.assertEqual(lazy_sb.mamba_lazy_spec_track_positions_cpu, [-1])
         req_causal.kv.set_row_len(126)
         self.assertTrue(
             mamba_lazy_spec_in_window(
-                req_causal, mamba_track_interval=64, max_draft_tokens=4
+                req=req_causal, mamba_track_interval=64, max_draft_tokens=4
             )
         )
         proc = SimpleNamespace(
@@ -966,15 +975,15 @@ class TestBidirMambaCacheBoundaries(CustomTestCase):
             )
         )
         SchedulerBatchResultProcessor._mamba_prefix_cache_update(
-            proc,
-            req_sq,
-            SimpleNamespace(
+            self=proc,
+            req=req_sq,
+            batch=SimpleNamespace(
                 token_to_kv_pool_allocator=SimpleNamespace(
                     state=SimpleNamespace(tracks_decode_state=True)
                 )
             ),
-            SimpleNamespace(),
-            0,
+            result=SimpleNamespace(),
+            i=0,
         )
 
         # Prefill Mamba track end caps at bidir_prefix_len.
@@ -1034,6 +1043,7 @@ class TestBidirMambaCacheBoundaries(CustomTestCase):
         dec_causal.kv.mamba_next_track_idx = 0
         dec_sb = ScheduleBatch.__new__(ScheduleBatch)
         dec_sb.reqs = [dec_bidir, dec_causal]
+        dec_sb.has_bidir_reqs = True
         dec_sb.device = "cpu"
         dec_sb.enable_overlap = True
         dec_sb.model_config = SimpleNamespace(is_encoder_decoder=False)
