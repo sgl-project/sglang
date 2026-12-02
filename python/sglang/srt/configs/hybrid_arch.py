@@ -2,6 +2,8 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING, Any
 
+import torch
+
 from sglang.srt.configs.bailing_hybrid import BailingHybridConfig
 from sglang.srt.configs.falcon_h1 import FalconH1Config
 from sglang.srt.configs.granitemoehybrid import GraniteMoeHybridConfig
@@ -15,6 +17,7 @@ from sglang.srt.configs.lfm2_moe import Lfm2MoeConfig
 from sglang.srt.configs.lfm2_vl import Lfm2VlConfig
 from sglang.srt.configs.mamba import FalconMambaConfig, MambaConfig
 from sglang.srt.configs.mamba2 import Mamba2Config
+from sglang.srt.configs.mamba_utils import mamba2_state_dtype
 from sglang.srt.configs.minicpm import MiniCPMHybridConfig
 from sglang.srt.configs.nano_nemotron_vl import NemotronH_Nano_VL_V2_Config
 from sglang.srt.configs.nemotron_h import NemotronHConfig
@@ -53,6 +56,18 @@ def hybrid_gdn_config(model_config: ModelConfig):
     ):
         return config
     return None
+
+
+def linear_state_dtype(model_config: ModelConfig) -> torch.dtype:
+    """The SSM (temporal) state dtype of the model's linear-attention state
+    pool, without building its cache params (they need the parallel layout).
+
+    GDN configs build their cache params with ``mamba2_state_dtype(self)``, so a
+    checkpoint's ``mamba_ssm_dtype`` counts; KDA and lightning configs build
+    theirs with ``mamba2_state_dtype(None)`` and ignore it. A unit test keeps
+    this equal to ``mambaish_config(model_config).mamba2_cache_params``'s dtype.
+    """
+    return mamba2_state_dtype(hybrid_gdn_config(model_config)).temporal
 
 
 def mamba2_config(model_config: ModelConfig):

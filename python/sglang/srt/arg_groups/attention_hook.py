@@ -290,21 +290,21 @@ def handle_attention_backend_compatibility(server_args: Any):
     run_post_process_pass(server_args, _deterministic_aiter_prefill_page_size)
 
 
-def _ssm_state_dtype(server_args: Any) -> str:
-    """The SSM state dtype the model's state pool will be built with.
-
-    ``--mamba-ssm-dtype`` (which resolution later exports as
-    ``SGLANG_MAMBA_SSM_DTYPE``), else that variable, else the checkpoint's
-    ``mamba_ssm_dtype``, else float32: ``mamba2_state_dtype``'s precedence.
+def ssm_state_dtype(server_args: Any) -> str:
+    """The SSM state dtype the model's linear-attention state pool will be
+    built with: ``--mamba-ssm-dtype`` (which resolution later exports as
+    ``SGLANG_MAMBA_SSM_DTYPE``), else what the model's own state config
+    resolves (``linear_state_dtype``: the variable, then, for GDN models only,
+    the checkpoint's ``mamba_ssm_dtype``, then float32).
     """
     import torch
 
-    from sglang.srt.configs.mamba_utils import mamba2_state_dtype
+    from sglang.srt.configs.hybrid_arch import linear_state_dtype
 
     cfg = resolving_view(server_args)
     if cfg.mamba_ssm_dtype is not None:
         return cfg.mamba_ssm_dtype
-    dtype = mamba2_state_dtype(model_config_of(server_args).hf_config).temporal
+    dtype = linear_state_dtype(model_config_of(server_args))
     return {
         torch.float32: "float32",
         torch.bfloat16: "bfloat16",
@@ -318,13 +318,16 @@ def handle_linear_attn_backend(server_args: Any):
 
     # SM100+: default to FlashInfer GDN decode (and MTP verify, via pool API)
     # when the user hasn't explicitly chosen a decode backend and the SSM
-    # state is bf16 (required by FlashInfer GDN on SM100+).
+    # state is bf16 (required by FlashInfer GDN on SM100+). Model families
+    # that keep Triton (Kimi) declare their decode backend before this runs.
+    # ReplaySSM decodes on Triton (or Helion), so no default overrides it.
     # Fixed in FlashInfer v0.6.7: flashinfer-ai/flashinfer#2810
     if (
         cfg.linear_attn_decode_backend is None
         and cfg.linear_attn_backend != "helion"
+        and not cfg.enable_linear_replayssm
         and get_platform().is_sm100
-        and _ssm_state_dtype(server_args) == "bfloat16"
+        and ssm_state_dtype(server_args) == "bfloat16"
         # Stage 4: flashinfer's recurrent_kda compiles the state slot stride
         # as a free int64, so it reads the page-major/unified envelope-strided
         # state correctly — the unified-memory skip is no longer needed (the
@@ -377,7 +380,7 @@ def handle_linear_attn_backend(server_args: Any):
         decode == "flashinfer"
         and get_platform().is_cuda
         and torch.cuda.get_device_capability()[0] >= 10
-        and (state_dtype := _ssm_state_dtype(server_args)) != "bfloat16"
+        and (state_dtype := ssm_state_dtype(server_args)) != "bfloat16"
     ):
         raise ValueError(
             "--linear-attn-decode-backend flashinfer on SM100+ requires "
@@ -409,7 +412,7 @@ def handle_linear_attn_backend(server_args: Any):
         verify == "flashinfer"
         and get_platform().is_cuda
         and torch.cuda.get_device_capability()[0] >= 10
-        and (state_dtype := _ssm_state_dtype(server_args)) != "bfloat16"
+        and (state_dtype := ssm_state_dtype(server_args)) != "bfloat16"
     ):
         raise ValueError(
             "--linear-attn-verify-backend flashinfer on SM100+ requires "

@@ -1,9 +1,12 @@
-"""Launch-time FlashInfer GDN checks read the SSM state dtype the pool will hold.
+"""Launch-time FlashInfer linear-attention checks read the SSM state dtype
+the pool will hold.
 
 On SM100+, FlashInfer GDN decode and verify need a bf16 SSM state. The state
 pool's dtype follows ``--mamba-ssm-dtype``, else ``SGLANG_MAMBA_SSM_DTYPE``,
-else the checkpoint config's ``mamba_ssm_dtype``, else float32; the launch
-checks follow the same precedence instead of the flag alone.
+else (GDN models only) the checkpoint config's ``mamba_ssm_dtype``, else
+float32; the launch checks follow the same precedence instead of the flag
+alone. Kimi keeps its Triton decode default for every source of a bf16 state,
+and no default picks a decode backend that ReplaySSM rejects.
 """
 
 import unittest
@@ -15,7 +18,11 @@ import torch
 
 from sglang.srt.arg_groups import attention_hook
 from sglang.srt.arg_groups.attention_hook import handle_linear_attn_backend
+from sglang.srt.arg_groups.kimi_k3_hook import apply_kimi_k3_linear_attn_defaults
 from sglang.srt.arg_groups.overrides import resolution_result
+from sglang.srt.configs.bailing_hybrid import BailingHybridConfig
+from sglang.srt.configs.kimi_linear import KimiLinearConfig
+from sglang.srt.configs.qwen3_next import Qwen3NextConfig
 from sglang.srt.environ import envs
 from sglang.srt.runtime_context import override_platform
 from sglang.srt.server_args import ServerArgs
@@ -26,9 +33,17 @@ register_cpu_ci(est_time=5, suite="base-a-test-cpu")
 
 
 class TestLinearAttnStateDtypeAdmission(CustomTestCase):
-    def _handle(self, *, checkpoint_dtype=None, env_dtype=None, **fields):
+    def _handle(
+        self,
+        *,
+        checkpoint_dtype=None,
+        env_dtype=None,
+        hf_config=None,
+        kimi=False,
+        **fields,
+    ):
         server_args = ServerArgs(model_path="dummy", **fields)
-        hf_config = SimpleNamespace()
+        hf_config = Qwen3NextConfig() if hf_config is None else hf_config
         if checkpoint_dtype is not None:
             hf_config.mamba_ssm_dtype = checkpoint_dtype
         with ExitStack() as stack:
@@ -41,10 +56,16 @@ class TestLinearAttnStateDtypeAdmission(CustomTestCase):
                 patch.object(
                     attention_hook,
                     "model_config_of",
-                    return_value=SimpleNamespace(hf_config=hf_config),
+                    return_value=SimpleNamespace(
+                        hf_config=hf_config,
+                        linear_attn_registry_result=None,
+                        is_draft_model=False,
+                    ),
                 )
             )
             stack.enter_context(envs.SGLANG_MAMBA_SSM_DTYPE.override(env_dtype))
+            if kimi:
+                apply_kimi_k3_linear_attn_defaults(server_args)
             handle_linear_attn_backend(server_args)
         return server_args
 
@@ -95,6 +116,49 @@ class TestLinearAttnStateDtypeAdmission(CustomTestCase):
                     resolution_result(server_args, "linear_attn_decode_backend"),
                     expected,
                 )
+
+    def test_kimi_keeps_triton_decode_for_every_bf16_state_source(self):
+        for name, kwargs in (
+            ("flag", {"mamba_ssm_dtype": "bfloat16"}),
+            ("environment", {"env_dtype": "bfloat16"}),
+        ):
+            for replayssm in (False, True):
+                with self.subTest(name=name, replayssm=replayssm):
+                    server_args = self._handle(
+                        hf_config=KimiLinearConfig(),
+                        kimi=True,
+                        enable_linear_replayssm=replayssm,
+                        **kwargs,
+                    )
+                    self.assertEqual(
+                        resolution_result(server_args, "linear_attn_decode_backend"),
+                        "triton",
+                    )
+                    self.assertIsNone(
+                        resolution_result(server_args, "linear_attn_verify_backend")
+                    )
+
+    def test_a_kda_checkpoint_dtype_does_not_reach_its_pool(self):
+        """KDA pools ignore the checkpoint's mamba_ssm_dtype; so does the default."""
+        server_args = self._handle(
+            hf_config=KimiLinearConfig(), checkpoint_dtype="bfloat16"
+        )
+        self.assertIsNone(resolution_result(server_args, "linear_attn_decode_backend"))
+
+    def test_no_decode_default_under_replayssm(self):
+        """ReplaySSM decodes on Triton or Helion; a bf16 state keeps it accepted."""
+        for name, hf_config in (
+            ("gdn", Qwen3NextConfig()),
+            ("kda", BailingHybridConfig(short_conv_kernel_size=4)),
+        ):
+            for source in ({"mamba_ssm_dtype": "bfloat16"}, {"env_dtype": "bfloat16"}):
+                with self.subTest(model=name, source=source):
+                    server_args = self._handle(
+                        hf_config=hf_config, enable_linear_replayssm=True, **source
+                    )
+                    self.assertIsNone(
+                        resolution_result(server_args, "linear_attn_decode_backend")
+                    )
 
     def test_flag_alone_still_admits(self):
         server_args = self._handle(
