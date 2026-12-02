@@ -209,14 +209,15 @@ class TestPlaceholderMismatchIsClientError(CustomTestCase):
                     )
                 )
 
-    def test_glm5_next_rejects_images_dropped_by_the_prompt(self):
+    def test_glm_v_rejects_images_dropped_by_the_prompt(self):
         """A legacy or custom template must not turn an image request into text."""
         import torch
 
         from sglang.srt.multimodal.processors.glm4v import Glm4vImageProcessor
 
         processor = object.__new__(Glm4vImageProcessor)
-        processor.hf_config = SimpleNamespace(model_type="glm5_next")
+        processor.hf_config = SimpleNamespace()
+        processor.IMAGE_TOKEN = "<|image|>"
         processor._processor = SimpleNamespace()
         processor.video_config = {}
         processor.skip_tokenizer_init = False
@@ -236,7 +237,7 @@ class TestPlaceholderMismatchIsClientError(CustomTestCase):
                 "sglang.srt.multimodal.processors.glm4v.MRotaryEmbedding.get_rope_index_glm4v",
                 return_value=(torch.zeros(3, 1, 1), torch.zeros(1)),
             ),
-            self.assertRaisesRegex(ValueError, "GLM-5.3-Flash.*image placeholder"),
+            self.assertRaisesRegex(ValueError, "no <\\|image\\|> placeholder"),
         ):
             asyncio.run(
                 processor.process_mm_data_async(
