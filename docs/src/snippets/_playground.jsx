@@ -482,6 +482,35 @@ export const Playground = ({ config }) => {
   };
   const cpEnabledIn = (flags) =>
     CP_ENABLE_HEADS.some((head) => hasFlag(flags, head));
+  // Apply a speculative preset's CLI flags and environment as one selection.
+  const applySpeculativeOption = ({ flags, env, value, fc, sel, h, derived }) => {
+    if (value === "current") return { flags, env };
+    if (derived && value === derived) return { flags, env };
+    const picked = (fc.options || []).find((p) => p.id === value);
+    if (picked && h.evaluateChip(picked, {
+      ...sel,
+      dpAttnOn: h.dpAttnOnIn(flags),
+      cpOn: cpEnabledIn(flags),
+    }).disabled) return { flags, env };
+
+    flags = flags.filter((flag) => {
+      const head = flag.split(/[\s=]/)[0];
+      return !head.startsWith("--speculative-") &&
+        !["--enable-linear-replayssm-spec", "--linear-replayssm-cache-len"].includes(head);
+    });
+    const preset = (fc.options || []).find((p) => p.id === value);
+    if (preset?.flags?.length) flags = h.insertBeforeTail(flags, preset.flags);
+
+    // Preset environment variables are owned by this axis: remove a previous
+    // preset's values before adding the selected preset's environment.
+    const envKeys = [...(fc.stripEnv || [])];
+    for (const option of (fc.options || [])) {
+      for (const entry of (option.env || [])) envKeys.push(entry.split("=")[0]);
+    }
+    if (envKeys.length) env = h.stripEnvByPrefix(env, envKeys);
+    if (preset?.env?.length) env = [...env, ...preset.env];
+    return { flags, env };
+  };
   // Strategy a cell's flags carry: --cp-strategy first, else a mapped legacy
   // mode flag, else null (no strategy baked).
   const bakedCpStrategy = (flags) =>
@@ -784,6 +813,20 @@ export const Playground = ({ config }) => {
       },
 
       apply: ({ flags, env, value, fc, sel, h, derived }) => {
+        // A pick made before another axis changed (e.g. TP) can be disabled
+        // under the live facts; drop it back to inherit, as the attention axis does.
+        const facts = {
+          ...(sel || {}),
+          dpAttnOn: h.dpAttnOnIn(flags),
+          cpOn: cpEnabledIn(flags),
+          effTp: h.parseIntFlagAny(flags, h.TP_HEADS),
+        };
+        const pickBlocked = (entries, picked) => {
+          const e = picked === null ? null : h.findEntry(entries || [], picked);
+          return !!(e !== null && e !== undefined && h.evaluateChip(e, facts).disabled);
+        };
+        if (pickBlocked(fc.backend?.options, value.backend)) value = { ...value, backend: null };
+        if (pickBlocked(fc.ep?.values, value.ep)) value = { ...value, ep: null };
         if (value.backend !== null) {
           flags = h.stripFlagsByFirstToken(flags, [
             "--moe-a2a-backend", "--moe-runner-backend",
@@ -1040,28 +1083,7 @@ export const Playground = ({ config }) => {
         return algorithmOnly ? algorithmOnly.id : "current";
       },
 
-      apply: ({ flags, env, value, fc, sel, h, derived }) => {
-        if (value === "current") return { flags, env };
-        // No-op when the pick already matches base (preserves flag position).
-        if (derived && value === derived) return { flags, env };
-        const picked = (fc.options || []).find((p) => p.id === value);
-        if (picked && h.evaluateChip(picked, {
-          ...sel,
-          dpAttnOn: h.dpAttnOnIn(flags),
-        }).disabled) {
-          return { flags, env };
-        }
-        // Model-specific draft precision and acceptance settings belong to the
-        // old algorithm too; Off/DFlash must not inherit them from EAGLE.
-        flags = flags.filter((flag) => {
-          const head = flag.split(/[\s=]/)[0];
-          return !head.startsWith("--speculative-") &&
-            !["--enable-linear-replayssm-spec", "--linear-replayssm-cache-len"].includes(head);
-        });
-        const preset = (fc.options || []).find((p) => p.id === value);
-        if (preset?.flags?.length) flags = h.insertBeforeTail(flags, preset.flags);
-        return { flags, env };
-      },
+      apply: (args) => applySpeculativeOption(args),
 
       render: ({ axisId, value, setValue, fc, base, s, h, renderChip, derived }) => {
         const opts = fc.options || [];
@@ -1458,9 +1480,14 @@ export const Playground = ({ config }) => {
             if (item.transferBackend && item.transferBackend !== pdBackend) return false;
             return !item.when || h.matchConstraint(sel, item.when);
           });
-          const amdIo = roleOverride || (isAmd && fc.amdIo);
+          // Per-hardware io override: fc.ioByHw[hw] = { memLayout, ioBackend, ratio,
+          // writePolicy?, prefetchPolicy?, storage? } (storage: false = host tier only,
+          // no storage backend flags). fc.amdIo is the legacy AMD-only form.
+          const hwIo = sel && fc.ioByHw && fc.ioByHw[sel.hw];
+          const amdIo = roleOverride || hwIo || (isAmd && fc.amdIo);
           const ratio = (amdIo && amdIo.ratio) || 2;
-          const useAmdIo = isAmd && amdIo;
+          const useAmdIo = !!(amdIo && (isAmd || hwIo));
+          const storageAllowed = !(hwIo && hwIo.storage === false);
           const adds = [
             "--enable-hierarchical-cache",
             `--hicache-ratio ${ratio}`,
@@ -1482,7 +1509,7 @@ export const Playground = ({ config }) => {
             ? value.writePolicy : ((amdIo && amdIo.writePolicy) || "write_through");
           adds.push(`--hicache-write-policy ${writePolicy}`);
           // When amdStorageFileOnly is set, AMD emits storage flags only for "file".
-          if ((isAmd && fc.amdStorageFileOnly) ? backend === "file" : !!backend) {
+          if (storageAllowed && ((isAmd && fc.amdStorageFileOnly) ? backend === "file" : !!backend)) {
             adds.push(`--hicache-storage-backend ${backend}`,
                       `--hicache-storage-prefetch-policy ${(amdIo && amdIo.prefetchPolicy) || "wait_complete"}`);
           } else if (amdIo && amdIo.prefetchPolicy) {
@@ -1882,14 +1909,22 @@ export const Playground = ({ config }) => {
     const pdRoleSel = resolvedCell && resolvedCell.pd ? resolvedCell.pdMode
       : (pdFc && (pdFc.modes || []).length && pdDelta)
         ? pdDelta.mode : ((sel && sel.pdMode) || "off");
+    // Same for the picked speculative algorithm: the attention axis composes
+    // first, and its CP gate must see the algorithm the command ends with.
+    const specPick = ((pgFeatures.speculative && pgFeatures.speculative.options) || [])
+      .find((o) => o.id === allDeltas.speculative && o.id !== "current");
+    let pendingSpecAlgorithm = specPick
+      ? ((findFlagArg(specPick.flags || [], "--speculative-algorithm") || "").toUpperCase() || null)
+      : undefined;
     for (const [axisId, handler] of Object.entries(AXIS_HANDLERS)) {
       const fc = pgFeatures[axisId];
       if (!fc) continue;
       const value = allDeltas[axisId];
       if (value === undefined) continue;
       const derived = derivedMap ? derivedMap[axisId] : null;
-      const specAlgorithm = (findFlagArg(
-        flags, "--speculative-algorithm") || "").toUpperCase() || null;
+      const specAlgorithm = pendingSpecAlgorithm !== undefined ? pendingSpecAlgorithm
+        : (findFlagArg(flags, "--speculative-algorithm") || "").toUpperCase() || null;
+      if (axisId === "speculative") pendingSpecAlgorithm = undefined;
       const liveSel = { ...sel, specAlgorithm, pdMode: pdRoleSel,
         workerNnodes: resolvedCell?.nnodes ?? parseNnodes(sel.nodes) };
       const out = handler.apply({ flags, env, value, fc, sel: liveSel, h: helpers, derived });
@@ -2057,7 +2092,14 @@ export const Playground = ({ config }) => {
       const envBlock = pdMode && pgFeatures.pdDisagg?.exportEnv
         ? cellEnv.map((e) => `export ${e}\n`).join("")
         : cellEnv.length ? cellEnv.join(" \\\n") + " \\\n" : "";
-      cmd = `${envBlock}sglang serve \\\n${flagBlock}`;
+      const pythonSetupCommand = typeof config.pythonSetupCommand === "function"
+        ? config.pythonSetupCommand(sel)
+        : (config.pythonSetupCommand || "");
+      const pythonCommand = typeof config.pythonCommand === "function"
+        ? config.pythonCommand(sel)
+        : (config.pythonCommand || "sglang serve");
+      const setupBlock = pythonSetupCommand ? `${pythonSetupCommand} &&\n` : "";
+      cmd = `${setupBlock}${envBlock}${pythonCommand} \\\n${flagBlock}`;
     }
     const cellHints = (cell.pd ? cell.hints || [] : []).filter(() =>
       f.some((x) => x === "--enable-unified-cache-external-linker"));
