@@ -466,50 +466,40 @@ class TestNpuDcpSparseAttentionContract(unittest.TestCase):
 
 
 class TestNpuDcpBufferAndLseHelpers(unittest.TestCase):
+    def _hybrid_dsa_pool(self, shard_index_k, rank=0):
+        with rc.get_parallel().override(attn_dcp_size=2, attn_dcp_rank=rank):
+            return NPUDSATokenToKVPool(
+                size=256,
+                page_size=128,
+                kv_lora_rank=512,
+                dtype=torch.bfloat16,
+                qk_rope_head_dim=64,
+                layer_num=2,
+                device="cpu",
+                index_head_dim=128,
+                enable_memory_saver=False,
+                skip_topk_layers=[False, True],
+                shard_index_k=shard_index_k,
+            )
+
     def test_hybrid_dsa_index_k_capacity(self):
-        with patch(
-            "sglang.srt.hardware_backend.npu.memory_pool_npu.get_parallel",
-            return_value=SimpleNamespace(attn_dcp_size=2, attn_dcp_rank=0),
-        ):
-            for shard_index_k, index_pages in ((False, 4), (True, 3)):
-                pool = NPUDSATokenToKVPool(
-                    size=256,
-                    page_size=128,
-                    kv_lora_rank=512,
-                    dtype=torch.bfloat16,
-                    qk_rope_head_dim=64,
-                    layer_num=2,
-                    device="cpu",
-                    index_head_dim=128,
-                    enable_memory_saver=False,
-                    skip_topk_layers=[False, True],
-                    shard_index_k=shard_index_k,
-                )
-                self.assertEqual(pool.size, 256)
-                self.assertEqual(pool.index_size, 256)
-                self.assertEqual(
-                    pool.index_k_buffer.shape,
-                    (1, index_pages, 128, 1, 128),
-                )
+        for sharded, pages in ((False, 4), (True, 3)):
+            pool = self._hybrid_dsa_pool(sharded)
+            self.assertEqual(pool.index_size, 256)
+            self.assertEqual(pool.index_k_buffer.shape, (1, pages, 128, 1, 128))
 
     def test_sharded_index_k_cpu_copy_restores_only_owned_rows(self):
-        pool = object.__new__(NPUMLATokenToKVPool)
-        pool.shard_index_k = True
-        pool.dcp_size, pool.dcp_rank, pool.page_size = 2, 1, 2
-        pool.layer_num, pool.start_layer, pool.index_kpool = 1, 0, 1
-        pool.indexer_layer_id_to_slot = {0: 0}
-        pool.index_k_scale_buffer = None
-        pool.dsa_kv_cache_store_c8 = False
-        pool.cpu_offloading_chunk_size = 4
-        pool.index_k_buffer = torch.arange(4).view(1, 2, 2, 1, 1)
-        indices = torch.tensor([4, 5, 6, 7])
-
+        pool = self._hybrid_dsa_pool(True, rank=1)
+        buffer = pool.index_k_buffer.fill_(-1)
+        buffer[0, 1, :2].fill_(2)
+        expected = buffer.clone()
+        # Rank 1 owns only the two rows after the page boundary.
+        indices = torch.arange(382, 386)
         saved = pool._get_index_cache_cpu_copy(indices)
-        self.assertEqual(saved[0][0][0].flatten().tolist(), [2, 3])
-
-        pool.index_k_buffer.fill_(-1)
+        torch.testing.assert_close(saved[0][0][0], expected[0, 1, :2])
+        buffer.fill_(-1)
         pool._load_index_cache_cpu_copy(saved, indices)
-        self.assertEqual(pool.index_k_buffer.flatten().tolist(), [-1, -1, 2, 3])
+        torch.testing.assert_close(buffer, expected)
 
     def test_retraction_indices_map_target_kv_to_rank_local_slots(self):
         pool = SimpleNamespace(dcp_size=4, dcp_rank=2, page_size=2)

@@ -164,18 +164,16 @@ def test_dcp_prefill_metadata_prepares_index_k_gather_plan(backend):
     backend.token_to_kv_pool.full_kv_pool = SimpleNamespace(
         shard_index_k=True, index_page_size=4
     )
-    backend.req_to_token = torch.tensor(
+    backend.req_to_token = backend.req_to_token_pool.req_to_token = torch.tensor(
         [list(range(32, 40)) + list(range(64, 72)), list(range(16, 24)) + [0] * 8]
     )
-    backend.req_to_token_pool.req_to_token = backend.req_to_token
     batch = make_batch(ForwardMode.EXTEND, [13, 5])
     batch.seq_lens_cpu = batch.seq_lens.clone()
-    batch.extend_seq_lens_cpu = [13, 5]
+    batch.extend_seq_lens_cpu = batch.seq_lens.tolist()
     batch.extend_prefix_lens_cpu = [0, 0]
     batch.attn_dcp_metadata = batch.origin_out_cache_loc = None
 
-    parallel = SimpleNamespace(attn_dcp_size=2, attn_dcp_rank=0)
-    with patch.object(mod, "get_parallel", return_value=parallel):
+    with mod.get_parallel().override(attn_dcp_size=2, attn_dcp_rank=0):
         backend.init_forward_metadata(batch)
 
     pages, block_table = backend.forward_metadata.index_k_prefill_gather_plan
