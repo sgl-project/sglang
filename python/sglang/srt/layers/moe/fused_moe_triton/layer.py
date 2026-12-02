@@ -451,6 +451,7 @@ class FusedMoE(torch.nn.Module):
         quant_method: Optional[FusedMoEMethodBase] = None,
         uses_expert_location: bool = True,
         allow_fp8_blockwise_tail: bool = False,
+        host_backed_weights: bool = False,
     ):
         super().__init__()
         if params_dtype is None:
@@ -574,6 +575,13 @@ class FusedMoE(torch.nn.Module):
         self.weight_load_method = None
         server_args = get_server_args()
         kt_config = create_kt_config_from_server_args(server_args, layer_id)
+        if host_backed_weights and (
+            kt_config is not None or get_exec().moe.enable_paged_experts
+        ):
+            raise ValueError(
+                f"Host-backed experts (rank={self.moe_ep_rank}, layer={layer_id}) "
+                "cannot be combined with paged experts or KT-EP."
+            )
         if kt_config is not None:
             if self.quant_method is not None:
                 gpu_method = self.quant_method
@@ -644,6 +652,13 @@ class FusedMoE(torch.nn.Module):
         )
         self.supports_deferred_finalize = False
 
+        # Under torch.device("meta") (e.g. structural signatures), keep meta tensors
+        # without querying CUDA or allocating pinned host memory.
+        self._has_host_backed_weights = (
+            host_backed_weights and torch.get_default_device().type != "meta"
+        )
+        self._host_backed_weights: Dict[str, torch.Tensor] = {}
+
         self.quant_method.create_weights(
             layer=self,
             num_experts=self.num_local_experts,
@@ -658,6 +673,16 @@ class FusedMoE(torch.nn.Module):
             with_bias=with_bias,
             moe_intermediate_size=intermediate_size,
         )
+        if self._has_host_backed_weights and set(self._host_backed_weights) != {
+            "w13_weight",
+            "w2_weight",
+        }:
+            raise RuntimeError(
+                f"Host-backed experts (rank={self.moe_ep_rank}, "
+                f"layer={layer_id}): quant method "
+                f"{type(self.quant_method).__name__} did not allocate "
+                "host-backed w13_weight and w2_weight."
+            )
 
         _validate_gluon_quant_method(self, self.quant_method)
         self.quant_method.create_moe_runner(self, self.moe_runner_config)

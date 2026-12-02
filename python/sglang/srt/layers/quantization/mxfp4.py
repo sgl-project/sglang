@@ -35,6 +35,7 @@ from sglang.srt.layers.amx_utils import (
     _amx_process_weight_after_loading,
 )
 from sglang.srt.layers.moe import MoeRunner, MoeRunnerBackend, MoeRunnerConfig
+from sglang.srt.layers.moe.host_backed_experts import allocate_host_backed_weight
 from sglang.srt.layers.moe.moe_runner.triton import TritonMoeQuantInfo
 from sglang.srt.layers.moe.utils import (
     get_moe_a2a_backend,
@@ -664,12 +665,18 @@ class Mxfp4MoEMethod(FusedMoEMethodBase):
 
         self.hidden_size = hidden_size
         # Fused gate_up_proj (column parallel)
+        w13_shape = (
+            layer.num_local_experts,
+            _w13_rows(layer, intermediate_size_per_partition_after_pad, self),
+            hidden_size // 2,
+        )
         w13_weight = torch.nn.Parameter(
-            torch.zeros(
-                layer.num_local_experts,
-                _w13_rows(layer, intermediate_size_per_partition_after_pad, self),
-                hidden_size // 2,
-                dtype=weight_dtype,
+            (
+                allocate_host_backed_weight(
+                    layer, "w13_weight", w13_shape, dtype=weight_dtype, zero=True
+                )
+                if getattr(layer, "_has_host_backed_weights", False)
+                else torch.zeros(*w13_shape, dtype=weight_dtype)
             ),
             requires_grad=False,
         )
@@ -708,12 +715,18 @@ class Mxfp4MoEMethod(FusedMoEMethodBase):
             set_weight_attrs(w13_weight_bias, extra_weight_attrs)
 
         # down_proj (row parallel)
+        w2_shape = (
+            layer.num_local_experts,
+            hidden_size,
+            intermediate_size_per_partition_after_pad // 2,
+        )
         w2_weight = torch.nn.Parameter(
-            torch.zeros(
-                layer.num_local_experts,
-                hidden_size,
-                intermediate_size_per_partition_after_pad // 2,
-                dtype=weight_dtype,
+            (
+                allocate_host_backed_weight(
+                    layer, "w2_weight", w2_shape, dtype=weight_dtype, zero=True
+                )
+                if getattr(layer, "_has_host_backed_weights", False)
+                else torch.zeros(*w2_shape, dtype=weight_dtype)
             ),
             requires_grad=False,
         )

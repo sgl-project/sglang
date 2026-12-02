@@ -363,7 +363,12 @@ class WeightCacheDaemon:
 
         # Refuse unsupported quant methods before creating distributed groups
         # or touching model weights.
-        check_ipc_quant_support(quant_method, quant_config, where="daemon")
+        check_ipc_quant_support(
+            quant_method,
+            quant_config,
+            where="daemon",
+            model_config=model_config,
+        )
         check_hip_vmm_support(self.transport_name, quant_method)
         # Elastic EP moves an engine rank's expert shard when it recovers or
         # joins, and rearms EPLB rebalancing: this daemon holds one shard.

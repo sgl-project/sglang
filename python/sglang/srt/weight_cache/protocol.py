@@ -150,8 +150,40 @@ def is_ipc_quant_supported(quant_method: str, quant_config: Any) -> bool:
     return bool(predicate(quant_config))
 
 
+def _has_host_backed_ergo_experts(model_config: Optional[ModelConfig]) -> bool:
+    num_gpu_layers = envs.SGLANG_ERGO_GPU_EXPERT_LAYERS.get()
+    if num_gpu_layers is None:
+        return False
+    if model_config is None:
+        return True
+    hf_config = getattr(model_config, "hf_config", None)
+    if hf_config is None:
+        return True
+    architectures = getattr(hf_config, "architectures", None) or ()
+    model_type = getattr(hf_config, "model_type", None)
+    if model_type != "ergo" and "ErgoForCausalLM" not in architectures:
+        return False
+    num_experts = getattr(hf_config, "num_experts", None)
+    if type(num_experts) is int and num_experts <= 0:
+        return False
+    num_hidden_layers = getattr(hf_config, "num_hidden_layers", None)
+    num_dense_blocks = getattr(hf_config, "num_dense_blocks", None)
+    if (
+        type(num_experts) is not int
+        or type(num_hidden_layers) is not int
+        or type(num_dense_blocks) is not int
+    ):
+        return True
+    num_routed_layers = max(0, num_hidden_layers - num_dense_blocks)
+    return num_routed_layers > 0 and num_gpu_layers < num_routed_layers
+
+
 def check_ipc_quant_support(
-    quant_method: str, quant_config: Any, *, where: str
+    quant_method: str,
+    quant_config: Any,
+    *,
+    where: str,
+    model_config: Optional[ModelConfig] = None,
 ) -> None:
     """Hard-error unless `quant_method` is verified safe for IPC zero-copy sharing.
 
@@ -165,6 +197,15 @@ def check_ipc_quant_support(
             f"[weight_cache:{where}] SGLANG_OPT_GLM53_KDA_PTPC_MODULES quantizes "
             f"BF16 KDA projections at load, which CUDA IPC weight sharing does not "
             f"support. Unset it or disable the weight cache (--weight-cache-mode off)."
+        )
+    if _has_host_backed_ergo_experts(model_config):
+        num_gpu_layers = envs.SGLANG_ERGO_GPU_EXPERT_LAYERS.get()
+        raise UnsupportedQuantForIPCError(
+            f"[weight_cache:{where}] SGLANG_ERGO_GPU_EXPERT_LAYERS="
+            f"{num_gpu_layers} places Ergo routed experts in pinned host "
+            f"memory, which CUDA IPC weight sharing does not support. "
+            f"Unset it, keep all routed expert layers on GPU, or disable "
+            f"the weight cache (--weight-cache-mode off)."
         )
     if is_ipc_quant_supported(quant_method, quant_config):
         return

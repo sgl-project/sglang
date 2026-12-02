@@ -29,6 +29,7 @@ from sglang.srt.layers.moe import (
     get_moe_a2a_backend,
     get_moe_runner_backend,
 )
+from sglang.srt.layers.moe.host_backed_experts import allocate_host_backed_weight
 from sglang.srt.layers.moe.moe_runner.triton import TritonMoeQuantInfo
 from sglang.srt.layers.moe.utils import (
     route_dropped_experts_to_local,
@@ -1400,7 +1401,14 @@ class UnquantizedFusedMoEMethod(FusedMoEMethodBase, BaseFusedOp):
             else intermediate_size_per_partition
         )
         w13_weight_n, w13_weight_k = (w13_up_dim, hidden_size)
-        if pad_ld_for_xpu:
+        if getattr(layer, "_has_host_backed_weights", False):
+            w13_weight_data = allocate_host_backed_weight(
+                layer,
+                "w13_weight",
+                (num_experts, w13_weight_n, w13_weight_k),
+                dtype=params_dtype,
+            )
+        elif pad_ld_for_xpu:
             w13_weight_data = _empty_xpu_moe_expert_weight(
                 num_experts, w13_weight_n, w13_weight_k, params_dtype
             )
@@ -1425,7 +1433,14 @@ class UnquantizedFusedMoEMethod(FusedMoEMethodBase, BaseFusedOp):
             hidden_size,
             intermediate_size_per_partition,
         )
-        if pad_ld_for_xpu:
+        if getattr(layer, "_has_host_backed_weights", False):
+            w2_weight_data = allocate_host_backed_weight(
+                layer,
+                "w2_weight",
+                (num_experts, w2_weight_n, w2_weight_k),
+                dtype=params_dtype,
+            )
+        elif pad_ld_for_xpu:
             w2_weight_data = _empty_xpu_moe_expert_weight(
                 num_experts, w2_weight_n, w2_weight_k, params_dtype
             )
