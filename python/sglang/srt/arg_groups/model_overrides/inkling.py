@@ -9,7 +9,9 @@ from sglang.srt.arg_groups.model_override_base import (
     model_config_of,
     resolving_view,
 )
+from sglang.srt.arg_groups.model_overrides import inkling_hip as _hip
 from sglang.srt.configs.inkling2 import INKLING2_ARCHS
+from sglang.srt.mem_cache.kv_cache_dtype import mxfp8_kv_via_bf16
 from sglang.srt.runtime_context import get_platform
 
 logger = logging.getLogger(__name__)
@@ -53,38 +55,38 @@ def _inkling_overrides(server_args: Any, hf_config: Any) -> dict:
 
     overrides: Dict[str, Any] = {}
     inkling2 = any(arch in INKLING2_ARCHS for arch in hf_config.architectures)
+    # ROCm uses Triton; encoder-only servers never run Inkling2 language attention.
+    requires_fa4 = inkling2 and not get_platform().is_hip and not cfg.encoder_only
+    if requires_fa4:
+        non_fa4 = [
+            f"--{name.replace('_', '-')} {value}"
+            for name in (
+                "attention_backend",
+                "prefill_attention_backend",
+                "decode_attention_backend",
+            )
+            if (value := getattr(cfg, name, None)) is not None and value != "fa4"
+        ]
+        if non_fa4:
+            raise ValueError(
+                f"Inkling2 requires FA4 attention, got {', '.join(non_fa4)}. "
+                "Use fa4 or leave the attention backends unset."
+            )
+        if cfg.attention_backend is None and (
+            cfg.prefill_attention_backend == "fa4"
+            or cfg.decode_attention_backend == "fa4"
+        ):
+            # A split override covers only one phase; the other would inherit
+            # the generic backend (fa3 on Hopper, trtllm_mha on SM100).
+            overrides["attention_backend"] = "fa4"
+
     if inkling2:
-        # Inkling2 attention runs only on FA4 (inkling2_attn.py asserts it). Reject
-        # other backends here: otherwise prefill CUDA-graph capture or the first
-        # forward fails with an unrelated error. Encoder-only (EPD) servers build
-        # only the vision tower and never run this attention, so they stay usable.
-        if not cfg.encoder_only:
-            non_fa4 = [
-                f"--{name.replace('_', '-')} {value}"
-                for name in (
-                    "attention_backend",
-                    "prefill_attention_backend",
-                    "decode_attention_backend",
-                )
-                if (value := getattr(cfg, name, None)) is not None and value != "fa4"
-            ]
-            if non_fa4:
-                raise ValueError(
-                    f"Inkling2 requires FA4 attention, got {', '.join(non_fa4)}. "
-                    "Use fa4 or leave the attention backends unset."
-                )
-            if cfg.attention_backend is None and (
-                cfg.prefill_attention_backend == "fa4"
-                or cfg.decode_attention_backend == "fa4"
-            ):
-                # A split fa4 override covers only its phase. The other phase and
-                # the base would otherwise fall back to the generic default (fa3
-                # on Hopper, trtllm_mha on SM100), which Inkling2 cannot run.
-                overrides["attention_backend"] = "fa4"
         if cfg.tool_call_parser is None:
             overrides["tool_call_parser"] = "inkling2"
         if cfg.reasoning_parser is None:
             overrides["reasoning_parser"] = "inkling"
+        if get_platform().is_hip:
+            _hip.validate(cfg)
         moe_ranks = cfg.tp_size // cfg.moe_dp_size
         # On SM100 / SM103 / SM107, quantized experts above the routed-kernel batch
         # run only on MegaMoE at full speed.
@@ -115,25 +117,29 @@ def _inkling_overrides(server_args: Any, hf_config: Any) -> dict:
             # Page size 1 left 0.5 GB after the KV pool; requests ran out of memory.
             if cfg.page_size is None:
                 overrides["page_size"] = 128
+        if mxfp8_kv_via_bf16(platform=get_platform()) and cfg.kv_cache_dtype == "mxfp8":
+            # The scales are interleaved per 128-token page.
+            if cfg.page_size is None:
+                overrides["page_size"] = 128
             # MXFP8 verify runs only on the bias decode kernel, which gives every
             # request the same draft count, not compact ragged verify's own.
-            if cfg.kv_cache_dtype == "mxfp8":
-                from sglang.srt.speculative.ragged_verify import (
-                    RaggedVerifyMode,
-                    read_ragged_verify_mode,
-                )
-                from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
+            from sglang.srt.speculative.ragged_verify import (
+                RaggedVerifyMode,
+                read_ragged_verify_mode,
+            )
+            from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
 
-                algorithm = SpeculativeAlgorithm.from_string(cfg.speculative_algorithm)
-                if (
-                    algorithm.supports_ragged_verify()
-                    and read_ragged_verify_mode() is RaggedVerifyMode.COMPACT
-                ):
-                    raise ValueError(
-                        "Inkling2 with --kv-cache-dtype mxfp8 on SM120 verifies "
-                        "every request's whole draft block; use "
-                        "SGLANG_RAGGED_VERIFY_MODE=static or cap-accept."
-                    )
+            algorithm = SpeculativeAlgorithm.from_string(cfg.speculative_algorithm)
+            if (
+                algorithm.supports_ragged_verify()
+                and read_ragged_verify_mode() is RaggedVerifyMode.COMPACT
+            ):
+                device_sm = get_platform().device_sm
+                raise ValueError(
+                    f"Inkling2 with --kv-cache-dtype mxfp8 on SM{device_sm} verifies "
+                    "every request's whole draft block; use "
+                    "SGLANG_RAGGED_VERIFY_MODE=static or cap-accept."
+                )
     # NOTE: the full-graph prefill default is NOT set here. cuda-graph config is
     # resolved in __post_init__ before declarations are materialized, so a
     # cuda_graph_backend_prefill declared here lands too late (the breakable
@@ -167,17 +173,15 @@ def _inkling_overrides(server_args: Any, hf_config: Any) -> dict:
     # (mirrors the MiniMax-M3 SM100 fa4-default above); an explicit
     # --attention-backend / --prefill/decode-attention-backend still wins.
     if is_attention_backend_not_set(cfg):
-        # Inkling2 attention asserts fa4, which SM120 runs on its FA4 forward host.
+        # Inkling2 has a separate FA4 forward path on SM120.
         if (
             get_platform().is_sm90
             or get_platform().is_sm100
             or (inkling2 and get_platform().is_sm120)
         ):
             inkling_attn_backend = "fa4"
-        elif inkling2 and not cfg.encoder_only:
-            # A bare Inkling2 launch would otherwise pick triton here and hit the
-            # model's FA4 assert on the first forward. Encoder-only servers build
-            # no LLM, so triton remains valid for the vision tower.
+        elif requires_fa4:
+            # Do not default to Triton only to hit the model's FA4 assertion.
             raise ValueError(
                 "Inkling2 requires FA4 attention, which is unavailable on this "
                 "platform. Use a Hopper or Blackwell GPU, or run with "

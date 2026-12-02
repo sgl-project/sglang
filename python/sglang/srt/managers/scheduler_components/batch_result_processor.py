@@ -26,8 +26,9 @@ from sglang.srt.layers.logits_processor import (
     TokenCustomizedInfo,
 )
 from sglang.srt.managers.auxiliary_output import CommittedTokens
+from sglang.srt.managers.req import Req
 from sglang.srt.managers.req_types import FINISH_ABORT, FINISH_MATCHED_TOKEN
-from sglang.srt.managers.schedule_batch import Req, ScheduleBatch
+from sglang.srt.managers.schedule_batch import ScheduleBatch
 from sglang.srt.mem_cache.common import checkpoint_kv_cache
 from sglang.srt.mem_cache.kv.advance import TrackingAdvance
 from sglang.srt.mem_cache.static_kv_storage import kv_storage_of
@@ -202,11 +203,14 @@ class SchedulerBatchResultProcessor:
                 req.time_stats.set_quick_finish_time()
                 self.request_retirer.release(req, checkpoint=True)
 
-        # Running requests send the prefill token with their first decode output.
+        # With "first_decode", running requests send the prefill token with their
+        # first decode output instead (--disaggregation-decode-first-token-stream).
         # Note: Logprobs should be handled on the prefill engine.
-        self.output_streamer.stream_output(
-            [req for req in batch.reqs if req.finished()], batch.return_logprob
-        )
+        if get_disagg().disaggregation_decode_first_token_stream == "admission":
+            stream_reqs = batch.reqs
+        else:
+            stream_reqs = [req for req in batch.reqs if req.finished()]
+        self.output_streamer.stream_output(stream_reqs, batch.return_logprob)
         if use_free_group:
             self.token_to_kv_pool_allocator.free_group_end()
 
@@ -1205,6 +1209,8 @@ class SchedulerBatchResultProcessor:
             )
 
         self.token_to_kv_pool_allocator.free_group_begin()
+        # Releases of the requests finishing in this step, run after their send.
+        pending_releases: List[Tuple[Req, bool]] = []
 
         # Folds the relay point's selection into the DAG and sets the finish
         # states the loop below observes. Beam + spec is rejected at admission.
@@ -1254,7 +1260,13 @@ class SchedulerBatchResultProcessor:
                 continue
 
             self._handle_finish_state_updated_req(
-                req, batch, result, i, logits_output, new_accept_len
+                req,
+                batch,
+                result,
+                i,
+                logits_output,
+                new_accept_len,
+                pending_releases=pending_releases,
             )
 
             if req.return_logprob:
@@ -1293,6 +1305,8 @@ class SchedulerBatchResultProcessor:
                 req.grammar.finished = req.finished()
 
         if auxiliary_output is not None:
+            # A consumer may defer_response a finished request: release first.
+            self._run_pending_releases(pending_releases)
             self.consume_auxiliary_output(
                 batch,
                 auxiliary_output,
@@ -1300,6 +1314,7 @@ class SchedulerBatchResultProcessor:
             )
 
         self.output_streamer.stream_output(reqs_still_in_batch, batch.return_logprob)
+        self._run_pending_releases(pending_releases)
         self.token_to_kv_pool_allocator.free_group_end()
 
         self.metrics_reporter.forward_ct_decode = (
@@ -1559,6 +1574,12 @@ class SchedulerBatchResultProcessor:
         if callable(prepare_release):
             prepare_release(req)
 
+    def _run_pending_releases(self, pending_releases: List[Tuple[Req, bool]]) -> None:
+        for req, checkpoint in pending_releases:
+            self._prepare_kv_cache_release(req)
+            self.request_retirer.release(req, checkpoint=checkpoint)
+        pending_releases.clear()
+
     def _handle_sampling_mask_abort(self, req: Req) -> None:
         """Release a request whose sampled token must not be committed."""
         if req.multimodal_inputs is not None and req.session is None:
@@ -1578,6 +1599,8 @@ class SchedulerBatchResultProcessor:
         i: int,
         logits_output: LogitsProcessorOutput,
         num_new_tokens: int = 1,
+        *,
+        pending_releases: Optional[List[Tuple[Req, bool]]] = None,
     ):
         lazy = get_exec().mamba.enable_mamba_extra_buffer_lazy
         known_mamba_boundary = None
@@ -1648,13 +1671,17 @@ class SchedulerBatchResultProcessor:
                 self.decode_offload_manager.offload_kv_cache(req)
                 self.decode_offload_manager.finalize_release_on_finish(req)
             else:
-                self._prepare_kv_cache_release(req)
                 checkpoint = (
                     req.mamba_lazy_checkpoint
                     if get_exec().mamba.enable_mamba_extra_buffer_lazy
                     else True
                 )
-                self.request_retirer.release(req, checkpoint=checkpoint)
+                # The send fills a None finished_len, which the release reads.
+                if pending_releases is not None and req.finished_len is not None:
+                    pending_releases.append((req, checkpoint))
+                else:
+                    self._prepare_kv_cache_release(req)
+                    self.request_retirer.release(req, checkpoint=checkpoint)
 
             req.time_stats.set_completion_time()
 
@@ -1740,7 +1767,9 @@ class SchedulerBatchResultProcessor:
                 think_end_ids = request_think_end_ids
             if not think_end_ids:
                 return
-        req.update_reasoning_tokens(next_token_id, think_end_ids)
+        req.update_reasoning_tokens(
+            next_token_id, think_end_ids, self.model_config.think_end_lookahead_id
+        )
 
     def _mamba_prefix_cache_update(
         self,
@@ -1921,3 +1950,25 @@ class SchedulerBatchResultProcessor:
                 release_positions=(1 - track_idx,),
             ),
         )
+
+
+class NoDecodeTrackingResultProcessor(SchedulerBatchResultProcessor):
+    """Preserve the prompt checkpoint while processing decode results."""
+
+    __slots__ = ()
+
+    def _mamba_prefix_cache_update(
+        self,
+        req: Req,
+        batch: ScheduleBatch,
+        result: GenerationBatchResult,
+        i: int,
+        known_boundary: bool = False,
+    ) -> None:
+        pass
+
+
+def get_batch_result_processor_class() -> type[SchedulerBatchResultProcessor]:
+    if get_exec().mamba.disable_mamba_decode_tracking:
+        return NoDecodeTrackingResultProcessor
+    return SchedulerBatchResultProcessor
