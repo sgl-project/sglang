@@ -678,16 +678,24 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
         return (
             self.has_grammar
             and not self.spec_algorithm.is_none()
-            and not self.spec_algorithm.supports_grammar_overlap()
+            and not self.spec_algorithm.supports_sampling_barrier()
         )
 
-    def custom_logit_processor_needs_sync(self) -> bool:
+    def custom_logit_processor_needs_sync(self, *, mixed_chunk: bool) -> bool:
         """Custom logit processors at verify read req.output_ids, which only
-        result processing extends."""
-        return (
-            self.sampling_info is not None
-            and self.sampling_info.facts.custom_logit_processor
-            and not self.spec_algorithm.is_none()
+        result processing extends. A mixed step samples without the barrier."""
+        info = self.sampling_info
+        if (
+            info is None
+            or not info.facts.custom_logit_processor
+            or self.spec_algorithm.is_none()
+        ):
+            return False
+        if mixed_chunk or not self.spec_algorithm.supports_sampling_barrier():
+            return True
+        return any(
+            not entry.processor.supports_row_prefix
+            for entry in info.custom_logit_processors
         )
 
     def prepare_encoder_info_extend(
@@ -820,7 +828,7 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
 
         # Init tensors
         reqs = self.reqs
-        input_ids = [r.get_fill_ids()[r.prefix_len :] for r in reqs]
+        input_ids = [r.get_extend_ids() for r in reqs]
         extend_num_tokens = sum(len(ids) for ids in input_ids)
         seq_lens = [r.extend_end for r in reqs]
         orig_seq_lens = [max(r.extend_end, len(r.origin_input_ids)) for r in reqs]
@@ -1592,7 +1600,7 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
             vocab_size=self.model_config.vocab_size, device=self.device
         )
         # Workers launch some idle batches themselves, without the scheduler's builds.
-        self.sampling_info.set_step_state(
+        self.sampling_info.set_launch_state(
             [], SamplingRows.empty(self.device), num_prefill_rows=0
         )
 
@@ -1744,7 +1752,7 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
                 self.req_pool_indices_cpu,
             )
 
-        if get_exec().mamba.enable_mamba_extra_buffer:
+        if get_exec().mamba.enable_mamba_decode_tracking:
             mamba_track_interval = mamba_track_grid(self.tree_cache.page_size)
             track_remainders_cpu = self.seq_lens_cpu % mamba_track_interval
             track_mask_cpu = track_remainders_cpu == 0
@@ -1777,6 +1785,15 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
             self.mamba_track_mask = track_mask_cpu.pin_memory().to(
                 device=self.device, non_blocking=True
             )
+        elif self.mamba_track_mask is not None or self.mamba_track_mask_cpu is not None:
+            # An intact prefill batch can still point at its prompt checkpoint.
+            self.mamba_track_mask = None
+            self.mamba_track_indices = None
+            self.mamba_track_seqlens = None
+            self.mamba_track_buffer_indices = None
+            self.mamba_track_mask_cpu = None
+            self.mamba_track_mask_next_cpu = None
+            self.mamba_decode_batch_idx_cpu = None
 
     def filter_batch(
         self,

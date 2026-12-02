@@ -23,6 +23,9 @@ import torch
 
 from sglang.srt.configs.draft_parallel import DraftParallelSpec, DraftTPExecution
 from sglang.srt.environ import envs
+from sglang.srt.kernel_plugins.nvidia.speculative_runtime import (
+    STOCK_SPECULATIVE_RUNTIME_HOOKS,
+)
 from sglang.srt.layers.attention.qsa.config import parse_qsa_profile
 from sglang.srt.layers.dp_attention import require_gathered_buffer
 from sglang.srt.layers.moe.utils import (
@@ -62,7 +65,6 @@ from sglang.srt.speculative.eagle_utils import (
     organize_draft_results,
 )
 from sglang.srt.speculative.eagle_worker_common import (
-    STOCK_SPECULATIVE_RUNTIME_HOOKS,
     bind_eagle_runtime_hooks,
     build_eagle_verify_input,
     check_draft_branch_tail_copy,
@@ -713,7 +715,7 @@ class MultiLayerEagleDraftWorker(EagleDraftWorkerBase):
                     forward_batch.sampling_info.top_ks
                     if self.use_fused_draft_sample
                     else None,
-                    sampling_seed=forward_batch.sampling_info.sampling_seed,
+                    sampling_seeds=forward_batch.sampling_info.sampling_seeds,
                     positions=forward_batch.seq_lens,
                     draft_step=step,
                     fused=self.use_fused_draft_sample,
@@ -928,7 +930,7 @@ class MultiLayerEagleDraftWorker(EagleDraftWorkerBase):
                             forward_batch.sampling_info.top_ks
                             if self.use_fused_draft_sample
                             else None,
-                            sampling_seed=forward_batch.sampling_info.sampling_seed,
+                            sampling_seeds=forward_batch.sampling_info.sampling_seeds,
                             positions=forward_batch.seq_lens,
                             draft_step=step,
                             fused=self.use_fused_draft_sample,
@@ -1011,7 +1013,7 @@ class MultiLayerEagleDraftWorker(EagleDraftWorkerBase):
                         forward_batch.sampling_info.top_ks
                         if self.use_fused_draft_sample
                         else None,
-                        sampling_seed=forward_batch.sampling_info.sampling_seed,
+                        sampling_seeds=forward_batch.sampling_info.sampling_seeds,
                         positions=forward_batch.seq_lens,
                         draft_step=step,
                         fused=self.use_fused_draft_sample,
@@ -1152,7 +1154,7 @@ class MultiLayerEagleWorkerV2(BaseSpecWorker):
         self,
         batch: ScheduleBatch,
         on_publish=None,
-        grammar_barrier=None,
+        sampling_barrier=None,
         pp_proxy_tensors=None,
     ):
         self.draft_worker.last_draft_extend_staged = False
@@ -1208,7 +1210,7 @@ class MultiLayerEagleWorkerV2(BaseSpecWorker):
             assert verify_input.is_verify_input()
             batch.spec_info = verify_input
             staged = self.draft_worker._draft_extend_plan_for_decode(batch)
-            batch_output = self.verify(batch, grammar_barrier=grammar_barrier)
+            batch_output = self.verify(batch, sampling_barrier=sampling_barrier)
             # Publish before draft_extend so the fence is at verify-end.
             if on_publish is not None:
                 on_publish(batch_output.new_seq_lens)
@@ -1220,7 +1222,7 @@ class MultiLayerEagleWorkerV2(BaseSpecWorker):
             )
             return batch_output
 
-    def verify(self, batch: ScheduleBatch, grammar_barrier=None):
+    def verify(self, batch: ScheduleBatch, sampling_barrier=None):
         return run_eagle_verify(
             batch,
             speculative_runtime_hooks=self._speculative_runtime_hooks,
@@ -1233,5 +1235,5 @@ class MultiLayerEagleWorkerV2(BaseSpecWorker):
             num_draft_tokens=self.speculative_num_draft_tokens,
             device=self.device,
             finalize_tree_path=False,
-            grammar_barrier=grammar_barrier,
+            sampling_barrier=sampling_barrier,
         )
