@@ -40,7 +40,10 @@ class TestXLMRobertaPooling(CustomTestCase):
             position_embedding_type="absolute",
         )
         self.config.save_pretrained(self.root)
-        publish(ServerArgs(model_path=str(self.root), is_embedding=True), role="test")
+        publish(
+            ServerArgs(model_path=str(self.root), is_embedding=True, device="cpu"),
+            role="test",
+        )
 
     def set_pooling(self, config, module_type="sentence_transformers.models.Pooling"):
         (self.root / "modules.json").write_text(
