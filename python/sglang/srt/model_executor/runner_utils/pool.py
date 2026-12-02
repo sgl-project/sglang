@@ -137,6 +137,10 @@ class GraphPoolPrecarve:
         if self.minted or not envs.SGLANG_ENABLE_GRAPH_POOL_PRECARVE.get():
             yield
             return
+        if not is_cuda():
+            raise NotImplementedError(
+                "SGLANG_ENABLE_GRAPH_POOL_PRECARVE=1 is only supported on CUDA devices."
+            )
         torch.cuda.synchronize()
         # Shrink the cache first so the warmup's reserved growth is its own
         # footprint. Reserved (not allocated) is the stat to use: allocated
