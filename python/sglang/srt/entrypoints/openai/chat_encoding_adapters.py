@@ -3,7 +3,7 @@ concrete adapters load only when selected."""
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, Any, Callable, Literal, Optional, Protocol
+from typing import TYPE_CHECKING, Any, Callable, Literal, Optional, Protocol, Union
 
 import msgspec
 
@@ -17,9 +17,27 @@ if TYPE_CHECKING:
         UsageInfo,
     )
     from sglang.srt.function_call.core_types import ToolCallItem
+    from sglang.srt.multimodal.media_io import ImageData
 
 EncodingBackend = Literal["builtin", "recipe"]
 HistoryToolCallArguments = Literal["strict", "lenient", "as_sent"]
+NativeProtocol = Literal["responses", "messages"]
+
+
+class NativePrompt(msgspec.Struct, frozen=True, kw_only=True):
+    """A Responses or Messages request rendered from its own wire form."""
+
+    prompt_ids: list[int]
+    tools: list[Tool]
+    """The tools the model can call after the request's history: those loaded from
+    the start and those the history has loaded since."""
+    image_data: list[ImageData] = []
+    """The images the prompt's placeholders stand for, in order."""
+    namespace_names: dict[str, tuple[str, str]] = {}
+    """The call name of each namespace member, mapped to its namespace and the
+    name the request gives it there."""
+    resolved_search_results: dict[int, list[dict[str, Any]]] = {}
+    """Resolved Responses tool definitions by input index, for history storage."""
 
 
 class ChatOutputHooks(msgspec.Struct, frozen=True, kw_only=True):
@@ -216,6 +234,25 @@ class ChatEncodingOutputAdapter(Protocol):
     ) -> ResponsesOutputStream: ...
 
 
+class NativeRequestEncoder(Protocol):
+    def encode_native(
+        self,
+        *,
+        protocol: NativeProtocol,
+        body: dict[str, Any],
+        thinking: bool,
+        effort: Union[str, int, float, None],
+        response_schema: Optional[dict[str, Any]],
+        resolved_input_prefix: int = 0,
+    ) -> NativePrompt:
+        """``body`` carries the request's conversation, tools and, for
+        ``tool_choice="none"``, its choice; ``thinking`` and ``effort`` are the
+        handler's decisions, as for ``encode_messages``. ``response_schema`` is
+        the JSON schema the answer follows; a trailing assistant turn is re-sent
+        as a user turn."""
+        ...
+
+
 class ChatEncodingAdapter(Protocol):
     collects_openai_media: bool
     """Whether media still has to be collected from the OpenAI messages after
@@ -243,6 +280,12 @@ class ChatEncodingAdapter(Protocol):
     @property
     def output(self) -> Optional[ChatEncodingOutputAdapter]:
         """None when the configured parsers leave output to the text parsers."""
+        ...
+
+    @property
+    def native_encoder(self) -> Optional[NativeRequestEncoder]:
+        """None when Responses and Messages requests that load tools mid-conversation
+        have no rendering of their own wire form."""
         ...
 
     def encode_messages(
@@ -470,6 +513,18 @@ def _build_deepseek_recipe(
     )
 
 
+def _build_ernie55(ctx: ChatEncodingAdapterContext) -> Optional[ChatEncodingAdapter]:
+    if ctx.tokenizer is None:
+        return None  # --skip-tokenizer-init: the server encodes no chat prompts.
+    from sglang.srt.entrypoints.openai.serving_ernie55 import (
+        Ernie55ChatEncodingAdapter,
+    )
+
+    return Ernie55ChatEncodingAdapter(
+        tokenizer=ctx.tokenizer, chat_hooks=ctx.chat_hooks
+    )
+
+
 _BUILDERS: dict[
     str,
     dict[
@@ -480,6 +535,7 @@ _BUILDERS: dict[
     "inkling": {"builtin": _build_inkling},
     "kimi_k3": {"builtin": _build_kimi_k3},
     "inkling2": {"builtin": _build_inkling2},
+    "ernie5_5": {"builtin": _build_ernie55},
     "dsv4": {"builtin": _build_deepseek_recipe},
     "dsv41": {"builtin": _build_deepseek_recipe},
 }
