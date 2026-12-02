@@ -6,12 +6,22 @@ from types import SimpleNamespace
 import msgspec
 import torch
 
+from sglang.srt.mem_cache.capacity import create_prefill_budget
+from sglang.srt.mem_cache.kv.alloc.demand import KVDemand
 from sglang.srt.mem_cache.kv.build import UnifiedBuildContext, build_kv_storage
 from sglang.srt.mem_cache.kv.decl import MHAGeometry, StateGeometry, kv_layer_decls
 from sglang.srt.mem_cache.kv.plan import plan_kv_storage
 from sglang.srt.mem_cache.kv.sizing import KVSizingInputs, size_plan
 from sglang.test.ci.ci_register import register_cpu_ci
-from sglang.test.unified_allocator_fixtures import setup_allocator_context
+from sglang.test.token_demand import demand_windows
+from sglang.test.unified_allocator_fixtures import (
+    hold_band,
+    largest_take,
+    setup_allocator_context,
+)
+
+# A request that holds no request row: no other holder of memory unless a
+# test takes rows for one.
 
 register_cpu_ci(est_time=5, suite="base-a-test-cpu")
 
@@ -48,6 +58,7 @@ def _build(*, window, lazy):
                 max_total_tokens=512,
                 max_running_requests=2,
                 context_len=512,
+                req_to_token_row_width=512,
                 alignment=1,
             ),
         ),
@@ -64,7 +75,6 @@ def _build(*, window, lazy):
             need_sort=False,
             lazy_compaction=lazy,
             max_num_reqs=2,
-            model_context_len=512,
             state_cache_params=SimpleNamespace(layers=(2,)),
         ),
     )
@@ -73,11 +83,14 @@ def _build(*, window, lazy):
 def _cache():
     return SimpleNamespace(
         sliding_window_size=16,
+        window_retain_size=lambda component: 16,
         full_evictable_size=lambda: 0,
         window_evictable_size=lambda component: 0,
         mamba_evictable_size=lambda: 0,
         supports_mamba=lambda: True,
         supports_prefix_sharing=lambda: True,
+        window_checkpoint_interval=lambda: 0,
+        transfers_in_flight=lambda: False,
     )
 
 
@@ -88,7 +101,7 @@ class TestStateAdmissionLimits(unittest.TestCase):
                 with self.subTest(window=window, lazy=lazy):
                     storage = _build(window=window, lazy=lazy)
                     allocator = storage.allocator
-                    budget = allocator.create_prefill_budget(_cache())
+                    budget = create_prefill_budget(allocator, _cache())
                     self.assertEqual(allocator.full_attn_allocator.max_live_tokens, 512)
                     self.assertGreater(
                         allocator.mamba_allocator.entry_bytes,
@@ -117,27 +130,13 @@ class TestStateAdmissionLimits(unittest.TestCase):
                         self.assertIsNotNone(allocator.alloc(3))
                     self.assertFalse(allocator.verify_byte_accounting())
                     self.assertEqual(allocator.full_attn_allocator.allocated_count(), 6)
-                    self.assertFalse(allocator.can_reserve(507, 1))
+                    self.assertFalse(
+                        allocator.admits(
+                            KVDemand(507, demand_windows(allocator, 507, 1))
+                        )
+                    )
 
-    def test_fractional_pending_tokens_round_up_at_the_physical_boundary(self):
-        allocator = _build(window=False, lazy=True).allocator
-        allocator.full_attn_allocator.max_live_tokens = None
-        low, high = (
-            0,
-            allocator.arena.total_bytes // allocator.full_attn_allocator.entry_bytes
-            + 1,
-        )
-        while low < high:
-            mid = (low + high + 1) // 2
-            if allocator.prefill_state_fits(mid, 0, 1):
-                low = mid
-            else:
-                high = mid - 1
-        self.assertGreater(low, 0)
-        self.assertTrue(allocator.prefill_state_fits(low, 0, 1))
-        self.assertFalse(allocator.prefill_state_fits(low + 0.5, 0, 1))
-
-    def test_pinned_window_keeps_the_physical_state_surcharge(self):
+    def test_held_window_admission_is_its_take(self):
         from sglang.srt.mem_cache.kv.alloc.chain import ChainAllocator, ChainRoles
         from sglang.srt.mem_cache.kv.layout.mha import MHASubPoolSpec
         from sglang.srt.mem_cache.kv.layout.state import MambaSubPoolSpec
@@ -195,24 +194,30 @@ class TestStateAdmissionLimits(unittest.TestCase):
         full = owner.alloc(20)
         self.assertIsNotNone(full)
         window.alloc_with_virtual(full)
-        allocator.add_pin_source(("swa",), lambda: True)
+        hold_band(window)
         self.assertEqual(state.available_size(), 20)
         self.assertEqual(owner.available_size(), 20)
         self.assertEqual(window.available_size(), 20)
-        budget = allocator.create_prefill_budget(_cache())
+        budget = create_prefill_budget(allocator, _cache())
         self.assertTrue(budget.state_slots_fit(12))
-        self.assertGreaterEqual(budget.remaining_total, 12)
-        self.assertGreaterEqual(budget.remaining_swa, 12)
-        self.assertFalse(
-            budget.check_prefill(
-                extend_input_len=11,
-                total_tokens=12,
-                max_new_tokens=0,
-                input_tokens=11,
-                chunk_limit=None,
-                state_slots=12,
-            )[0]
-        )
+        # Each side alone takes 12 tokens; together they need not.
+        self.assertTrue(allocator.units_fit({owner.sub_pool_name: 12}))
+        self.assertTrue(allocator.units_fit({window.sub_pool_name: 12}))
+        held = {p: int(window.ids.physical_to_virtual[p]) for p in window.fixed_pages()}
+        fits = budget.check_prefill(
+            extend_input_len=11,
+            total_tokens=12,
+            max_new_tokens=0,
+            input_tokens=11,
+            chunk_limit=None,
+            state_slots=12,
+        )[0]
+        # The held window's pages stay; the admission answer is the takes'.
+        slots = state.alloc(12)
+        tokens = allocator.alloc(12) if slots is not None else None
+        self.assertEqual(fits, tokens is not None)
+        for page, virtual in held.items():
+            self.assertEqual(int(window.ids.physical_to_virtual[page]), virtual)
         self.assertFalse(allocator.verify_byte_accounting())
 
     def test_pending_state_still_consumes_shared_memory(self):
@@ -220,8 +225,8 @@ class TestStateAdmissionLimits(unittest.TestCase):
             with self.subTest(window=window):
                 storage = _build(window=window, lazy=True)
                 allocator = storage.allocator
-                budget = allocator.create_prefill_budget(_cache())
-                slots = allocator.mamba_allocator.schedulable_available_size() + 1
+                budget = create_prefill_budget(allocator, _cache())
+                slots = largest_take(allocator, allocator.sub_pool_roles()[2]) + 1
                 self.assertFalse(
                     budget.check_prefill(
                         extend_input_len=1,
@@ -234,41 +239,183 @@ class TestStateAdmissionLimits(unittest.TestCase):
                 )
 
 
-class TestStateChunkProgress(unittest.TestCase):
-    def test_pending_state_chunk_bound_uses_physical_pressure(self):
-        for window in (False, True):
-            with self.subTest(window=window):
-                storage = _build(window=window, lazy=True)
-                allocator = storage.allocator
-                allocator.full_attn_allocator.max_live_tokens = None
-                budget = allocator.create_prefill_budget(_cache())
-                budget.reserve(0, 0, state_slots=1)
-                limit = int(budget.available_chunk_tokens(1 << 20))
-                selected = budget.fit_chunk(
-                    extend_input_len=limit + 1,
-                    max_new_tokens=0,
+def _build_token_heavy(
+    *,
+    budget_bytes=40 << 20,
+    context_len=2048,
+    head_num=16,
+    window=64,
+    page_size=1,
+):
+    """A FULL/window/state pool whose KV rows, not its state slots, take most
+    of the bytes, so a long cached prefix fills it."""
+    setup_allocator_context()
+    kv = MHAGeometry(
+        head_num=head_num, head_dim=128, v_head_dim=128, kv_cache_dtype=torch.bfloat16
+    )
+    plan = plan_kv_storage(
+        kv_layer_decls(
+            full_layer_ids=(0,),
+            full_geometry=kv,
+            window_layer_ids=(1,),
+            window_geometry=kv,
+            window=window,
+            state_layer_ids=(2,),
+            state_geometry=StateGeometry(
+                conv_state_shapes=((3, 3072),),
+                conv_dtype=torch.bfloat16,
+                temporal_state_shape=(16, 128, 128),
+                temporal_dtype=torch.float32,
+            ),
+            checkpoint_interval=64,
+        ),
+        page_size=page_size,
+    )
+    sized = size_plan(
+        plan,
+        KVSizingInputs(
+            budget_bytes=budget_bytes,
+            max_running_requests=2,
+            context_len=context_len,
+            req_to_token_row_width=context_len,
+            alignment=page_size,
+        ),
+    )
+    return build_kv_storage(
+        plan,
+        sized,
+        UnifiedBuildContext(
+            device="cpu",
+            start_layer=0,
+            end_layer=3,
+            enable_memory_saver=False,
+            need_sort=False,
+            lazy_compaction=True,
+            max_num_reqs=2,
+            state_cache_params=SimpleNamespace(layers=(2,)),
+        ),
+    )
+
+
+class TestCachedStateHitMakesProgress(unittest.TestCase):
+    """Regression: a lone cached-prefix hit whose held state (working copy and
+    pinned checkpoint) crowds its chunk is cut to a chunk that runs, not left
+    waiting on its own state forever."""
+
+    PREFIX, CHUNK, ALIGN, NEW = 1024, 256, 64, 4
+
+    def _admission(self, extend):
+        storage = _build_token_heavy()
+        allocator = storage.allocator
+        window = allocator.window_pool_names()[0]
+        # The cached prefix: its rows, the window behind its end, its state's
+        # working copy and the checkpoint that copy came from. Nothing else
+        # holds memory.
+        ids = allocator.alloc(self.PREFIX)
+        self.assertIsNotNone(ids)
+        allocator.free_window(window, ids[: self.PREFIX - 64])
+        working, checkpoint = allocator.alloc_state_slots(2).tolist()
+        req = SimpleNamespace(
+            kv=SimpleNamespace(
+                req_pool_idx=None,
+                holds_mamba=True,
+                mamba_ping_pong_track_buffer=None,
+                mamba_cow_src_index=torch.tensor([checkpoint]),
+            )
+        )
+        budget = create_prefill_budget(allocator, _cache_with_window(64))
+        pending = budget.request_state_slots(req)
+        held = budget.request_held_state_slots(req)
+        kwargs = dict(
+            extend_input_len=extend,
+            total_tokens=extend + self.NEW + allocator.page_size,
+            max_new_tokens=self.NEW,
+            input_tokens=self.PREFIX + extend,
+            chunk_limit=self.CHUNK,
+            state_slots=pending,
+            chunk_align=self.ALIGN,
+        )
+        return storage, budget, held, kwargs
+
+    def test_a_lone_cached_hit_is_cut_to_a_chunk_that_runs(self):
+        stalled = []
+        # Prompts the pool fits only once the request's chunk is cut, those
+        # whose cut chunk also needs the cached window rows counted once.
+        for extend in range(3120, 3504, 8):
+            storage, budget, held, kwargs = self._admission(extend)
+            self.assertEqual(held, 2)  # the working copy and the checkpoint
+            # As if other work held memory: pressure that subsides waits, so
+            # only the empty-pool check decides whether the chunk is cut.
+            budget._waiting_frees_memory = lambda: True
+            if budget.check_prefill(**kwargs) != (False, None):
+                continue
+            # Left out, the held state made the request wait on itself.
+            stalled.append(extend)
+            admitted, limit = budget.check_prefill(held_state_slots=held, **kwargs)
+            self.assertTrue(admitted, extend)
+            self.assertLess(limit, self.CHUNK)
+            self.assertEqual(limit % self.ALIGN, 0)
+            # The chunk it is cut to passes the shape check and is taken.
+            self.assertTrue(
+                budget.can_allocate_prefill(
+                    paged_input=limit + storage.allocator.page_size,
+                    extend_input_len=limit,
+                    max_new_tokens=self.NEW,
                     chunk_limit=limit,
-                    state_slots=0,
+                    admitted_chunk_limit=limit,
+                    cached_tokens=self.PREFIX,
                 )
-                self.assertIsNotNone(selected)
-                self.assertGreater(selected, 0)
-                if window:
-                    # The split policy's nominal 512-token window bound is
-                    # already tighter than this arena's pending-state pressure.
-                    self.assertEqual(selected, limit)
-                else:
-                    self.assertLess(selected, limit)
-                self.assertTrue(
-                    budget.can_allocate_prefill(
-                        paged_input=selected + allocator.page_size,
-                        extend_input_len=selected,
-                        max_new_tokens=0,
-                        chunk_limit=selected,
-                    )
-                )
-                self.assertIsNotNone(allocator.alloc_state_slots(1))
-                self.assertIsNotNone(allocator.alloc(selected))
-                self.assertEqual(storage.accounting_violations(), [])
+            )
+            self.assertIsNotNone(storage.allocator.alloc(limit))
+        self.assertTrue(stalled, "no configuration reproduced the stall")
+
+    def test_nothing_freeing_memory_aborts_rather_than_waits(self):
+        """A request that fits only an empty pool waits while something will give
+        memory back; with nothing to wait for it is unschedulable, not queued."""
+        storage, budget, held, kwargs = self._admission(3000)
+        # Memory nothing will give back: no request row holds it.
+        self.assertIsNotNone(storage.allocator.alloc(600))
+        refused = budget.check_prefill(held_state_slots=held, **kwargs)
+        self.assertEqual(refused, (False, None))
+        self.assertTrue(budget.unschedulable)
+        # Work admitted earlier in the pass frees memory once it ends.
+        budget.reserve(64, 0)
+        self.assertEqual(
+            budget.check_prefill(held_state_slots=held, **kwargs), (False, None)
+        )
+        self.assertFalse(budget.unschedulable)
+        # A forward in flight returns its freed pages once processed.
+        storage, budget, held, kwargs = self._admission(3000)
+        self.assertIsNotNone(storage.allocator.alloc(600))
+        storage.allocator.forward_steps.forward_launched()
+        storage.allocator.forward_steps.forward_recorded(object())
+        self.assertEqual(
+            budget.check_prefill(held_state_slots=held, **kwargs), (False, None)
+        )
+        self.assertFalse(budget.unschedulable)
+
+    def test_buffer_mode_copies_count_as_memory_coming_back(self):
+        """A buffer-mode host copy (storage without a host pool) in flight
+        frees device entries when it ends: the cache reports it, so the idle
+        backstop waits for it rather than abort."""
+        from sglang.srt.mem_cache.unified_radix_cache import UnifiedRadixCache
+
+        for idle in (True, False):
+            cache = SimpleNamespace(
+                ongoing_write_through={},
+                ongoing_load_back={},
+                ongoing_backup={},
+                ongoing_prefetch={},
+                buffer_pipeline=SimpleNamespace(is_idle=lambda idle=idle: idle),
+            )
+            self.assertIs(UnifiedRadixCache.transfers_in_flight(cache), not idle)
+
+
+def _cache_with_window(window):
+    cache = _cache()
+    cache.sliding_window_size = window
+    cache.window_retain_size = lambda component: window
+    return cache
 
 
 if __name__ == "__main__":

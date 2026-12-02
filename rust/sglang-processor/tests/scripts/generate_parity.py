@@ -5,9 +5,12 @@ Each fixture names a checkpoint (`model`, `revision`, optionally the server's
 `default_chat_template_kwargs`. This validates and renders every case with
 `OpenAIServingChat` on that checkpoint and records the prompt and its token ids,
 or the error SGLang raises, plus the `config.json` fields the processor reads
-and the Jinja template a checkpoint renders with.
+and the Jinja template a checkpoint renders with, with the special tokens its
+context carries. The tokenizer comes from SGLang's `get_tokenizer`.
 
 MiniMax cases may also supply `chat_template` for a server-side template override.
+A fixture with `"multimodal": true` is served as a multimodal model and also
+records the image and video URLs the processor receives, in order.
 
 Run from rust/sglang-processor in a SGLang Python environment with the
 checkpoints cached:
@@ -24,7 +27,6 @@ from pathlib import Path
 from types import SimpleNamespace
 
 from huggingface_hub import snapshot_download
-from transformers import AutoTokenizer
 
 # Fixtures must not depend on the generating machine's environment.
 os.environ["SGLANG_DEFAULT_THINKING"] = "false"
@@ -34,6 +36,7 @@ os.environ["SGLANG_DSV41_REASONING_EFFORT"] = ""
 from sglang.srt.entrypoints.openai import chat_encoding
 from sglang.srt.entrypoints.openai.protocol import ChatCompletionRequest
 from sglang.srt.entrypoints.openai.serving_chat import OpenAIServingChat
+from sglang.srt.hf_transformers.tokenizer import get_tokenizer
 from sglang.srt.parser.jinja_template_utils import detect_jinja_template_content_format
 from sglang.srt.parser.template_manager import TemplateManager
 from sglang.srt.runtime_context import publish, reset_context
@@ -66,9 +69,11 @@ class RecordingTokenizer:
         return getattr(self.tokenizer, name)
 
 
-def serving_chat(model, path, revision, config, tokenizer, tool_call_parser):
+def serving_chat(
+    model, path, revision, config, tokenizer, tool_call_parser, is_multimodal
+):
     """The state `OpenAIServingChat.__init__` resolves for this checkpoint, without
-    a reasoning parser. Served text-only: the processor leaves media to the engine."""
+    a reasoning parser."""
     server = object.__new__(OpenAIServingChat)
     hf_config = SimpleNamespace(
         model_type=config.get("model_type"),
@@ -78,7 +83,13 @@ def serving_chat(model, path, revision, config, tokenizer, tool_call_parser):
         tokenizer=tokenizer,
         processor=None,
         model_path=path,
-        model_config=SimpleNamespace(is_multimodal=False, hf_config=hf_config),
+        model_config=SimpleNamespace(
+            is_multimodal=is_multimodal,
+            hf_config=hf_config,
+            # `_validate_request` bounds `top_logprobs` by it.
+            vocab_size=config.get("vocab_size")
+            or config.get("text_config", {}).get("vocab_size"),
+        ),
     )
     server.template_manager = TemplateManager()
     server.template_manager.load_chat_template(server.tokenizer_manager, None, model)
@@ -99,6 +110,11 @@ def serving_chat(model, path, revision, config, tokenizer, tool_call_parser):
     return server
 
 
+def media_urls(items):
+    """`ImageData`, `VideoData` or a bare URL, as the URL."""
+    return [getattr(item, "url", item) for item in items or []]
+
+
 def generate(fixture_path):
     fixture = json.loads(fixture_path.read_text())
     path = snapshot_download(
@@ -111,11 +127,8 @@ def generate(fixture_path):
     # The server args `_validate_request` reads.
     reset_context()
     publish(ServerArgs(model_path=path), role="tokenizer")
-    tok = RecordingTokenizer(
-        AutoTokenizer.from_pretrained(
-            path, local_files_only=True, trust_remote_code=True
-        )
-    )
+    # SGLang's loader, whose fixes for transformers v5 the engine's tokenizer gets.
+    tok = RecordingTokenizer(get_tokenizer(path, trust_remote_code=True))
     server = serving_chat(
         fixture["model"],
         path,
@@ -123,15 +136,22 @@ def generate(fixture_path):
         config,
         tok,
         fixture.get("tool_call_parser"),
+        fixture.get("multimodal", False),
     )
     # What the processor reads from config.json.
     fixture["config"] = {
         key: config[key] for key in ("model_type", "architectures") if key in config
     }
     fixture["bos_token_id"] = tok.bos_token_id
-    # Jinja checkpoints render with their template; keep it so the test runs offline.
+    # Jinja checkpoints render with their template; keep it so the test runs offline,
+    # with the special tokens the template context carries.
     if server.chat_encoding_spec is None:
         fixture["chat_template"] = tok.chat_template
+        fixture["special_tokens"] = {
+            name: getattr(tok, name)
+            for name in ("bos_token", "eos_token", "unk_token")
+            if getattr(tok, name) is not None
+        }
     inputs = (
         "name",
         "request",
@@ -166,7 +186,11 @@ def generate(fixture_path):
                 effort = request.chat_template_kwargs.pop("reasoning_effort", None)
                 if effort is not None:
                     request.reasoning_effort = effort
-            ids = server._process_messages(request, is_multimodal=False).prompt_ids
+            result = server._process_messages(
+                request,
+                is_multimodal=server.tokenizer_manager.model_config.is_multimodal,
+            )
+            ids = result.prompt_ids
         except AttributeError:
             raise  # The stub server lacks what this model's path reads; extend it.
         except Exception as error:
@@ -184,12 +208,19 @@ def generate(fixture_path):
                 b"".join(i.to_bytes(4, "little") for i in ids)
             ).hexdigest(),
         )
+        if fixture.get("multimodal"):
+            case.update(
+                image_data=media_urls(result.image_data),
+                video_data=media_urls(result.video_data),
+            )
     keys = (
         "model",
         "revision",
         "tool_call_parser",
+        "multimodal",
         "config",
         "bos_token_id",
+        "special_tokens",
         "chat_template",
     )
     head = {k: fixture[k] for k in keys if k in fixture}

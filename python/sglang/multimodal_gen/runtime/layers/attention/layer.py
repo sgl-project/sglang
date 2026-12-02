@@ -27,6 +27,12 @@ from sglang.multimodal_gen.runtime.distributed.communication_op import (
     sequence_model_parallel_all_gather,
     sequence_model_parallel_all_to_all_4D,
 )
+from sglang.multimodal_gen.runtime.distributed.device_communicators.ipc_kv_gather import (
+    ENABLED as _IPC_KV_GATHER_ENABLED,
+)
+from sglang.multimodal_gen.runtime.distributed.device_communicators.ipc_kv_gather import (
+    ipc_kv_gather as _ipc_kv_gather,
+)
 from sglang.multimodal_gen.runtime.distributed.parallel_state import (
     get_ring_parallel_rank,
     get_ring_parallel_world_size,
@@ -136,6 +142,7 @@ def _kv_gather_unsupported_reason(
     replicated_mode_count: int,
     attn_mask: torch.Tensor | None,
     num_replicated_kv_prefix: int,
+    query_len: int,
 ) -> str | None:
     """Call shapes the gather path does not take; explicit mode fails closed
     on these, auto falls back to the Ulysses exchange for the call."""
@@ -153,6 +160,11 @@ def _kv_gather_unsupported_reason(
             return "K/V-gather SP masked attention expects a [B, S_local] mask."
         if torch.is_floating_point(attn_mask):
             return "K/V-gather SP supports boolean or integer padding masks."
+        # the gather path reads the mask as the local rows of one sequence: its
+        # keys after the gather, and the query rows to zero. A cross-attention
+        # key mask has another length
+        if attn_mask.shape[1] != query_len:
+            return "K/V-gather SP masked attention expects one mask row per query row."
     return None
 
 
@@ -854,10 +866,17 @@ class USPAttention(nn.Module):
         enable_packed_qkv_input_a2a: bool = False,
         is_cross_attention: bool = False,
         capture_dense_attention: bool = False,
+        global_num_heads: int | None = None,
         **extra_impl_args,
     ) -> None:
         """
         Args:
+            global_num_heads:
+              query heads of the layer before TP sharding. Lets the torch
+              SDPA backend keep heads sharded by TP or Ulysses on the same
+              flash kernel as the unsharded layer for "exact" quality
+              requests. Defaults to ``num_heads``, which covers Ulysses
+              sharding only.
             skip_sequence_parallel:
               when KV is replicated across all SP ranks (e.g. cross-attention to
               text/image encoder outputs), the full USP pipeline is redundant:
@@ -908,6 +927,7 @@ class USPAttention(nn.Module):
             num_kv_heads=num_kv_heads,
             prefix=f"{prefix}.impl",
             is_cross_attention=is_cross_attention,
+            global_num_heads=global_num_heads or num_heads,
             **extra_impl_args,
         )
         self.attn_impl = impl_cls(**self._attn_impl_ctor_kwargs)
@@ -1108,6 +1128,7 @@ class USPAttention(nn.Module):
                 replicated_mode_count=replicated_mode_count,
                 attn_mask=attn_mask,
                 num_replicated_kv_prefix=num_replicated_kv_prefix,
+                query_len=q.shape[1],
             )
             if unsupported is None:
                 return self._forward_with_kv_gather(
@@ -1671,7 +1692,8 @@ class USPAttention(nn.Module):
         """
         groups = envs.SGLANG_DIFFUSION_ULYSSES_PIPELINE_GROUPS
         if (
-            not q.is_cuda
+            envs.SGLANG_DIFFUSION_FLASHINFER_ULYSSES
+            or not q.is_cuda
             or groups in (0, 1)
             or self.backend not in PIPELINED_ATTENTION_BACKENDS
             or torch.compiler.is_compiling()
@@ -1731,6 +1753,30 @@ class USPAttention(nn.Module):
         if out is None:
             self._pipeline_declined.add(key)
         return out
+
+    def forward_into(
+        self,
+        q: torch.Tensor,
+        k: torch.Tensor,
+        v: torch.Tensor,
+        out: torch.Tensor,
+    ) -> bool:
+        """Unmasked local attention written straight into ``out`` (any token stride).
+
+        Returns False, having written nothing, when the call is not the plain
+        single-rank dense case -- the caller then runs ``forward`` and copies.
+        Takes no mask or replicated-token arguments: every path that needs them
+        rewrites the sequence, so there is nothing to write through.
+        """
+        if (
+            not (self.skip_sequence_parallel or get_sequence_parallel_world_size() == 1)
+            or self.capture_dense_attention
+            or get_request_skip_softmax_params() is not None
+        ):
+            return False
+        return self.attn_impl.forward_into(
+            q, k, v, out, get_forward_context().attn_metadata
+        )
 
     def forward_qk_filled(
         self, q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, fill_all
@@ -1850,16 +1896,23 @@ class USPAttention(nn.Module):
             )
 
         kv_prefix = num_replicated_prefix or num_replicated_kv_prefix
-        k = self._gather_sharded_sequence(
-            k,
-            num_replicated_prefix=kv_prefix,
-            num_replicated_suffix=num_replicated_suffix,
-        )
-        v = self._gather_sharded_sequence(
-            v,
-            num_replicated_prefix=kv_prefix,
-            num_replicated_suffix=num_replicated_suffix,
-        )
+        gathered = None
+        if _IPC_KV_GATHER_ENABLED and not kv_prefix and not num_replicated_suffix:
+            # Opt-in: one IPC exchange for K and V instead of two NCCL gathers.
+            gathered = _ipc_kv_gather(k, v, get_sp_world_size())
+        if gathered is not None:
+            k, v = gathered
+        else:
+            k = self._gather_sharded_sequence(
+                k,
+                num_replicated_prefix=kv_prefix,
+                num_replicated_suffix=num_replicated_suffix,
+            )
+            v = self._gather_sharded_sequence(
+                v,
+                num_replicated_prefix=kv_prefix,
+                num_replicated_suffix=num_replicated_suffix,
+            )
 
         if attn_mask is None and attn_mask_meta is None:
             return self.attn_impl.forward(q, k, v, ctx_attn_metadata)
@@ -2474,6 +2527,7 @@ def _make_breakable_attention_forward(forward_method):
                 and self.backend
                 in (
                     AttentionBackendEnum.TORCH_SDPA,
+                    AttentionBackendEnum.TORCH_CUDNN_SDPA,
                     AttentionBackendEnum.DYNAMIC_CUDNN_SDPA,
                 )
             )

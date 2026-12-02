@@ -20,7 +20,7 @@ from unittest.mock import MagicMock, patch
 from sglang.srt.managers.scheduler_components.pause_state import PauseState
 from sglang.test.ci.ci_register import register_mlx_ci
 
-register_mlx_ci(est_time=5, suite="stage-a-unit-test-mlx")
+register_mlx_ci(est_time=5, suite="extra-unit-test-mlx")
 
 _IS_APPLE_SILICON = platform.system() == "Darwin" and platform.machine() == "arm64"
 _HAS_MLX = importlib.util.find_spec("mlx") is not None
@@ -187,7 +187,7 @@ class TestOverlapLoopStampsLaunchTs(unittest.TestCase):
         self.assertEqual(len(launch_ts_at_copy_time), 1)
         self.assertEqual(launch_ts_at_copy_time[0], 1.0)
 
-    def test_chained_launch_restamps_launch_ts(self):
+    def _run_two_decodes(self, *, still_running):
         from sglang.srt.hardware_backend.mlx.scheduler_mixin import (
             SchedulerMlxOverlapMixin,
         )
@@ -200,6 +200,7 @@ class TestOverlapLoopStampsLaunchTs(unittest.TestCase):
         events = []
         req = MagicMock()
         req.finished.return_value = False
+        scheduler.running_reqs = [req] if still_running else []
         batch = MagicMock()
         batch.reqs = [req]
         fresh_copy = MagicMock()
@@ -248,6 +249,12 @@ class TestOverlapLoopStampsLaunchTs(unittest.TestCase):
             self.assertRaises(_StopLoop),
         ):
             SchedulerMlxOverlapMixin.event_loop_overlap_mlx(scheduler)
+        return scheduler, events, batch, chained_copy
+
+    def test_chained_launch_restamps_launch_ts(self):
+        scheduler, events, batch, chained_copy = self._run_two_decodes(
+            still_running=True
+        )
 
         scheduler.tp_worker.async_chained_decode_mlx.assert_called_once()
         self.assertLess(events.index("launch_ts:2.0"), events.index("chained_forward"))
@@ -256,6 +263,10 @@ class TestOverlapLoopStampsLaunchTs(unittest.TestCase):
         # the next fresh launch; per-step timing consumes the batch copy.
         self.assertEqual(batch.forward_iter, 2)
         self.assertEqual(batch.launch_ts, 1.0)
+
+    def test_no_chain_after_a_request_left_running(self):
+        scheduler, _, _, _ = self._run_two_decodes(still_running=False)
+        scheduler.tp_worker.async_chained_decode_mlx.assert_not_called()
 
 
 @unittest.skipUnless(_IS_APPLE_SILICON and _HAS_MLX, _SKIP_REASON)
@@ -368,6 +379,8 @@ class TestRetractPauseDrainsInflightJob(unittest.TestCase):
         scheduler.disaggregation_mode = DisaggregationMode.NULL
         scheduler.chunked_req = None
         scheduler.decode_offload_manager = None
+        scheduler.hisparse_coordinator = None
+        scheduler.dllm_config = None
         scheduler.last_batch = None
         scheduler.waiting_queue = []
         scheduler.result_queue = deque()
@@ -383,8 +396,11 @@ class TestRetractPauseDrainsInflightJob(unittest.TestCase):
         scheduler.pause_generation.side_effect = Scheduler.pause_generation.__get__(
             scheduler
         )
-        scheduler._retract_batch.side_effect = Scheduler._retract_batch.__get__(
+        scheduler._retract_batches.side_effect = Scheduler._retract_batches.__get__(
             scheduler
+        )
+        scheduler._start_pause_window.side_effect = (
+            Scheduler._start_pause_window.__get__(scheduler)
         )
 
         req = MagicMock()

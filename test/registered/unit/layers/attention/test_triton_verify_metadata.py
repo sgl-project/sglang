@@ -7,6 +7,7 @@ import torch
 from sglang.srt.layers.attention.triton_backend import (
     ForwardMetadata,
     TritonAttnBackend,
+    WindowRail,
 )
 from sglang.srt.layers.radix_attention import AttentionType
 from sglang.srt.mem_cache.kv.alloc.id_space import IdSpaceKind
@@ -37,6 +38,7 @@ class _RunnerIds:
         out,
         kv_start_idx=None,
         kind=IdSpaceKind.FULL,
+        num_token_blocks=1,
     ):
         out.zero_()
         return False
@@ -70,10 +72,12 @@ def _make_backend(batch_size, capture_width=7):
     backend.device = torch.device("cpu")
     backend.num_draft_tokens = 9
     backend.target_verify_num_tokens_per_req = capture_width
-    backend.max_context_len = 128
+    backend.max_kv_len = 128
     backend.qo_indptr = torch.zeros(batch_size + 1, dtype=torch.int32)
     backend.kv_indptr = torch.zeros(batch_size + 1, dtype=torch.int32)
-    backend.window_kv_indptr = torch.zeros(batch_size + 1, dtype=torch.int32)
+    backend.window_lengths = {}
+    backend.window_write_sub_pools = ()
+    backend.window_kv_indptr = {}
     backend.mask_indptr = torch.zeros(batch_size + 1, dtype=torch.int64)
     backend.cuda_graph_kv_indices = torch.zeros(256, dtype=torch.int64)
     backend.runner_ids = _RunnerIds()
@@ -159,22 +163,25 @@ def test_graph_capture_and_padded_replay_use_bonus_token_width(
     _assert_verify_width(backend, batch_size)
 
 
-@pytest.mark.parametrize("with_spec_info", (False, True))
-def test_unified_target_verify_uses_resolved_metadata(with_spec_info):
-    batch_size = 2
-    backend = _RecordingTritonBackend.__new__(_RecordingTritonBackend)
+def _make_extend_backend(batch_size, *, deterministic, backend_cls=TritonAttnBackend):
+    backend = backend_cls.__new__(backend_cls)
     backend.device = torch.device("cpu")
     backend.dcp_size = 1
-    backend.enable_deterministic = True
+    backend.enable_deterministic = deterministic
     backend.use_dense_fp8_chunked_prefill = False
     backend.allow_bidirectional_attention_in_extend = False
     backend.page_size = 1
     backend.use_sliding_window_kv_pool = False
+    backend.window_write_sub_pools = ()
     layer_kv = SimpleNamespace(
         key=lambda: torch.zeros((1, 1, 4)), value=lambda: torch.zeros((1, 1, 4))
     )
+    # The window layer's KV lives in the full sub-pool; its one rail reads it.
     backend.token_to_kv_pool = SimpleNamespace(
-        layer_router=SimpleNamespace(read=lambda _layer_id: layer_kv)
+        layer_router=SimpleNamespace(
+            read=lambda _layer_id: layer_kv,
+            route=lambda _layer_id: SimpleNamespace(sub_pool="full"),
+        )
     )
     backend.forward_metadata = ForwardMetadata(
         attn_logits=None,
@@ -183,15 +190,27 @@ def test_unified_target_verify_uses_resolved_metadata(with_spec_info):
         num_kv_splits=None,
         kv_indptr=torch.zeros(batch_size + 1, dtype=torch.int32),
         kv_indices=torch.zeros(1, dtype=torch.int64),
-        qo_indptr=torch.tensor([0, 7, 14], dtype=torch.int32),
+        qo_indptr=torch.arange(batch_size + 1, dtype=torch.int32) * 7,
         custom_mask=None,
         mask_indptr=None,
-        window_kv_indptr=torch.tensor([0, 8, 20], dtype=torch.int32),
-        window_kv_indices=torch.zeros(20, dtype=torch.int64),
-        window_num_kv_splits=None,
-        window_kv_offsets=None,
+        windows={
+            "full": WindowRail(
+                kv_indptr=torch.zeros(batch_size + 1, dtype=torch.int32),
+                kv_indices=torch.zeros(batch_size * 10, dtype=torch.int64),
+            )
+        },
     )
-    layer = SimpleNamespace(
+    backend.dllm_attention = None
+    backend.draft_bf16_dot = False
+    backend.use_verify_gfx115 = False
+    backend.verify_mla_draft_fwd = None
+    backend.use_verify_shared_kv = False
+    backend.use_verify_splitkv = False
+    return backend
+
+
+def _make_layer(sliding_window_size):
+    return SimpleNamespace(
         layer_id=0,
         qk_head_dim=4,
         v_head_dim=4,
@@ -202,10 +221,22 @@ def test_unified_target_verify_uses_resolved_metadata(with_spec_info):
         logit_cap=0.0,
         is_cross_attention=False,
         attn_type=AttentionType.DECODER,
-        sliding_window_size=16,
+        sliding_window_size=sliding_window_size,
         scaling=0.5,
         xai_temperature_len=None,
     )
+
+
+@pytest.mark.parametrize("with_spec_info", (False, True))
+def test_unified_target_verify_uses_resolved_metadata(with_spec_info):
+    batch_size = 2
+    backend = _make_extend_backend(
+        batch_size, deterministic=True, backend_cls=_RecordingTritonBackend
+    )
+    backend.forward_metadata.windows["full"].kv_indptr = torch.tensor(
+        [0, 8, 20], dtype=torch.int32
+    )
+    layer = _make_layer(sliding_window_size=16)
     forward_batch = SimpleNamespace(
         batch_size=batch_size,
         forward_mode=ForwardMode.TARGET_VERIFY,

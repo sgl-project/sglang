@@ -10,7 +10,7 @@ import triton
 import triton.language as tl
 
 from sglang.srt.arg_groups.model_override_base import (
-    ep_scale_joiner_of,
+    ep_offset_joiner_of,
     resolving_view,
 )
 from sglang.srt.distributed import (
@@ -89,16 +89,26 @@ def dp_slot_in(per_rank) -> int:
     The sequence carries one entry per replica of the gather this process
     takes part in, so its length is the gather width. Length one is the
     all-gather-skipped batch, which carries this process's entry alone.
+
+    Under elastic EP it may be wider (dp_capacity_for); retirees are the tail.
     """
     if len(per_rank) == 1:
         return 0
     width = dp_gather_width()
-    if len(per_rank) != width:
+    if len(per_rank) != width and not (
+        len(per_rank) > width and get_exec().moe.elastic_ep_backend is not None
+    ):
         raise ValueError(
             f"a per-replica sequence of {len(per_rank)} entries does not "
             f"belong to a DP gather of width {width}"
         )
-    return dp_gather_slot()
+    slot = dp_gather_slot()
+    if slot >= len(per_rank):
+        raise ValueError(
+            f"DP slot {slot} is outside a per-replica sequence of "
+            f"{len(per_rank)} entries"
+        )
+    return slot
 
 
 def dp_gather_slot() -> int:
@@ -415,6 +425,50 @@ def get_dp_global_num_tokens() -> List[int]:
     return _DpGatheredBufferWrapper.get_dp_global_num_tokens()
 
 
+def ascend_allgather_row_sizes_for_batch(
+    forward_batch,
+    *,
+    use_cp: bool,
+    use_tp_attn_a2a_scatter: Optional[bool],
+) -> Optional[List[int]]:
+    """Per-TP-rank row counts for the ascend_ops prefill allgather path.
+
+    ``use_tp_attn_a2a_scatter`` describes the MoE input layout when
+    ``attn_tp_size > 1``: True means each attention-TP rank holds a contiguous
+    slice of the DP shard, False means the full shard is gathered on every
+    rank, and None means the layout is unknown. ``None`` is also returned when
+    the counts cannot be derived from the batch alone, so the dispatcher must
+    exchange row counts on the fly.
+    """
+    parallel = get_parallel()
+    if use_cp:
+        if parallel.attn_cp_size == parallel.tp_size:
+            metadata = forward_batch.attn_cp_metadata
+            return getattr(metadata, "per_rank_actual_token", None)
+        return None
+
+    if parallel.attn_cp_size != 1 or parallel.attn_dp_size == 1:
+        return None
+    dp_rows = forward_batch.global_num_tokens_padded_cpu
+    if dp_rows is None or len(dp_rows) != parallel.attn_dp_size:
+        return None
+    attn_tp_size = parallel.attn_tp_size
+    if attn_tp_size == 1:
+        return dp_rows
+    if use_tp_attn_a2a_scatter is None:
+        return None
+    if use_tp_attn_a2a_scatter:
+        # Match tensor_split(attn_tp_size)[attn_tp_rank]: the first
+        # ``rows % attn_tp_size`` ranks take one extra row.
+        row_sizes = []
+        for rows in dp_rows:
+            base, extra = divmod(rows, attn_tp_size)
+            row_sizes.extend(base + (rank < extra) for rank in range(attn_tp_size))
+        return row_sizes
+    # Gathered: every attention-TP rank holds the whole DP shard.
+    return [rows for rows in dp_rows for _ in range(attn_tp_size)]
+
+
 def get_dp_hidden_size() -> int:
     return _DpGatheredBufferWrapper.get_dp_hidden_size()
 
@@ -467,7 +521,8 @@ def initialize_dp_attention_flags(server_args: ServerArgs):
     dp.enabled = get_parallel().attn_dp_enabled
 
     if get_exec().moe.elastic_ep_backend is not None and get_parallel().max_ep_size:
-        if ep_scale_joiner_of(resolving_view(server_args)):
+        # Resolved, since this process's publish may not have happened yet.
+        if ep_offset_joiner_of(resolving_view(server_args)):
             dp.joiner_skip_all_gather = True
 
 
@@ -575,6 +630,16 @@ def reject_attn_tp_shard_with_tp_reduce(
 
 def is_allocation_symmetric() -> bool:
     return not is_dp_attention_enabled() or is_dp_max_padding()
+
+
+def dp_capacity_for(dp_size: int) -> int:
+    """Graph-facing DP buffer width: the max_ep_size pool ceiling, not the live width.
+
+    Same in every process, joiners included; callable before DP attention is set up."""
+    max_ep_size = get_parallel().max_ep_size
+    if not max_ep_size or get_exec().moe.elastic_ep_backend is None:
+        return dp_size
+    return max(dp_size, max_ep_size)
 
 
 def get_dp_local_info(forward_batch: ForwardBatch) -> Tuple[torch.Tensor, torch.Tensor]:
@@ -821,6 +886,55 @@ def _mask_dp_pad_topk_ids_kernel(
         tl.store(topk_ids_ptr + row * TOPK + offs, -1, mask=offs < TOPK)
 
 
+@triton.jit
+def _mask_zero_rows_topk_ids_kernel(
+    hidden_ptr,
+    topk_ids_ptr,
+    stride_h,
+    fill_id,
+    PREFIX: tl.constexpr,
+    TOPK: tl.constexpr,
+    BLOCK: tl.constexpr,
+):
+    row = tl.program_id(0).to(tl.int64)
+    x = tl.load(hidden_ptr + row * stride_h + tl.arange(0, PREFIX)).to(tl.float32)
+    if tl.max(tl.abs(x), axis=0) == 0.0:
+        offs = tl.arange(0, BLOCK)
+        tl.store(topk_ids_ptr + row * TOPK + offs, fill_id, mask=offs < TOPK)
+
+
+def mask_zero_hidden_moe_topk_ids(
+    hidden_states: torch.Tensor, topk_ids: torch.Tensor, fill_id: int
+) -> None:
+    """Route rows whose hidden prefix is all zero to ``fill_id`` in place.
+
+    The HIP MAX_LEN DP gather zero-fills every rank's pad rows before the gather
+    (``dp_gather_replicate_zero_pad`` / ``_mask_dp_pad_rows``), while the decode
+    graph's per-rank counts are the bucket size, so a zero row is the only pad mark
+    that survives replay; a normalized real row is never zero.
+    """
+    rows, topk = topk_ids.shape
+    prefix = 512
+    if (
+        rows == 0
+        or hidden_states.shape[0] != rows
+        or hidden_states.shape[-1] < prefix
+        or hidden_states.stride(-1) != 1
+        or not topk_ids.is_contiguous()
+    ):
+        return
+    _mask_zero_rows_topk_ids_kernel[(rows,)](
+        hidden_states,
+        topk_ids,
+        hidden_states.stride(0),
+        fill_id,
+        PREFIX=prefix,
+        TOPK=topk,
+        BLOCK=triton.next_power_of_2(topk),
+        num_warps=2,
+    )
+
+
 def mask_dp_pad_moe_topk_ids(topk_ids: torch.Tensor) -> None:
     """Set MAX_LEN pad rows' (post-translation, local) topk_ids to -1 in place.
 
@@ -866,14 +980,18 @@ def _dp_gather_via_all_gatherv_fp8(
     dequantize back to exact zeros — the MoE-tail invariant is preserved.
     The combine leg (reduce_scatterv) stays bf16: NCCL SUM cannot run on fp8."""
     from sglang.kernels.ops.quantization.fp8_kernel import (
+        _per_token_group_quant_8bit_raw,
         sglang_per_token_group_quant_fp8,
     )
 
     rows = global_tokens.shape[0]
     hidden = global_tokens.shape[-1]
-    q, s = sglang_per_token_group_quant_fp8(
-        local_real.contiguous(), _DP_GATHER_FP8_GROUP
+    # sglang_per_token_group_quant_fp8 ends in a CUDA-only JIT kernel; the triton
+    # one keeps the same row-major fp32 group-128 scales the dequant below reads.
+    quant = (
+        _per_token_group_quant_8bit_raw if _is_hip else sglang_per_token_group_quant_fp8
     )
+    q, s = quant(local_real.contiguous(), _DP_GATHER_FP8_GROUP)
     gq, gs = _get_dp_gather_fp8_bufs(rows, hidden, global_tokens.device)
     tp_group = get_parallel().tp_group
     tp_group.all_gatherv(q.view(torch.uint8), sizes=sizes, output=gq)
@@ -977,7 +1095,7 @@ def note_rank_barrier_in_prefill_graph() -> None:
     """For breaks that capture graphs of their own behind TP-group barriers."""
     dp = get_flags().dp
     if dp.capturing_prefill_graph:
-        dp.prefill_graph_has_rank_barrier = True
+        dp.prefill_graph_shape_has_rank_barrier = True
 
 
 def _dp_gather(
@@ -1037,6 +1155,61 @@ def _dp_gather(
         _dp_gather_via_all_reduce(
             global_tokens, local_tokens, forward_batch, is_partial
         )
+
+
+@triton.jit
+def _copy_rows_zero_pad_kernel(
+    src_ptr,
+    dst_ptr,
+    n_real_ptr,
+    HIDDEN: tl.constexpr,
+    BLOCK: tl.constexpr,
+):
+    row = tl.program_id(0).to(tl.int64)
+    offs = tl.program_id(1) * BLOCK + tl.arange(0, BLOCK)
+    mask = offs < HIDDEN
+    if row < tl.load(n_real_ptr):
+        v = tl.load(src_ptr + row * HIDDEN + offs, mask=mask)
+    else:
+        v = tl.zeros([BLOCK], dtype=dst_ptr.dtype.element_ty)
+    tl.store(dst_ptr + row * HIDDEN + offs, v, mask=mask)
+
+
+def dp_gather_replicate_zero_pad(
+    global_tokens: torch.Tensor,
+    local_tokens: torch.Tensor,
+    forward_batch: ForwardBatch,
+) -> bool:
+    """dp_gather_replicate of MAX_LEN rows whose pad rows (from
+    forward_batch.num_token_non_padded on) go out as zeros, the masking done by the
+    kernel that stages the rows into the aiter all-gather's registered pool. False
+    (nothing gathered) where that path does not apply."""
+    n_real = forward_batch.num_token_non_padded
+    if (
+        not envs.SGLANG_HIP_DP_FUSED_PAD_GATHER.get()
+        or n_real is None
+        or not isinstance(n_real, torch.Tensor)
+        or forward_batch.dp_padding_mode is None
+        or not forward_batch.dp_padding_mode.is_max_len()
+        or get_parallel().attn_cp_size > 1
+        or get_parallel().attn_tp_size != 1
+        or world_dp_gather_enabled()
+        or local_tokens.dim() != 2
+        or local_tokens.shape[0] == 0
+    ):
+        return False
+    hidden = local_tokens.shape[1]
+    block = min(1024, triton.next_power_of_2(hidden))
+
+    def stage(dst: torch.Tensor, src: torch.Tensor) -> None:
+        _copy_rows_zero_pad_kernel[(src.shape[0], triton.cdiv(hidden, block))](
+            src, dst, n_real, HIDDEN=hidden, BLOCK=block
+        )
+
+    _note_dp_gather_in_prefill_graph()
+    return get_parallel().tp_group.aiter_all_gather_staged(
+        global_tokens, local_tokens, stage
+    )
 
 
 def dp_gather_partial(
@@ -1189,29 +1362,6 @@ def _tbo_event(key) -> torch.cuda.Event:
     return ev
 
 
-def dp_gather_partial_async(
-    global_tokens: torch.Tensor,
-    local_tokens: torch.Tensor,
-    forward_batch: ForwardBatch,
-    event_key=("gather", 0),
-) -> torch.cuda.Event:
-    """Launch `dp_gather_partial` (all_gatherv) on the shared DP TBO comm stream;
-    re-record + return a PERSISTENT event (keyed by `event_key`) that fires when
-    the gather completes. Caller yields, then `compute_stream.wait_event(ev)`
-    before reading `global_tokens`."""
-    comm = get_dp_tbo_comm_stream()
-    compute = torch.cuda.current_stream()
-    # Keep buffers alive across streams (caching allocator).
-    local_tokens.record_stream(comm)
-    global_tokens.record_stream(comm)
-    ev = _tbo_event(event_key)
-    with torch.cuda.stream(comm):
-        comm.wait_stream(compute)  # inputs were produced on the compute stream
-        dp_gather_partial(global_tokens, local_tokens, forward_batch)
-        ev.record(comm)
-    return ev
-
-
 # Persistent grow-only buffers for non-EP DP TBO, keyed by (kind, tbo_subbatch).
 # Reused across ALL layers (and forwards) so the caching allocator does not churn
 # a fresh per-layer `torch.empty` for the 8x DP-gather / combine buffers. That
@@ -1295,11 +1445,6 @@ def attn_tp_all_gather_into_tensor(output: torch.Tensor, input: torch.Tensor):
 
 def attn_cp_all_gather_into_tensor(output: torch.Tensor, input: torch.Tensor):
     return get_parallel().attn_cp_group.all_gather_into_tensor(output, input)
-
-
-def get_moe_cp_group() -> GroupCoordinator:
-    """Returns the MOE_DP group, which includes CP partners when attn_cp_size > moe_dp_size."""
-    return get_parallel().moe_dp_group
 
 
 def get_moe_cp_rank() -> int:
