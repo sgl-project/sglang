@@ -451,6 +451,7 @@ class GenerateReqInput:
             self.rid = [uuid.uuid4().hex for _ in range(len(self.rid))]
         else:
             self.rid = uuid.uuid4().hex
+        self.user_provided_rid = False
         return self.rid
 
     def _validate_rid_uniqueness(self):
@@ -503,6 +504,7 @@ class GenerateReqInput:
         if self.session_id is not None and self.session_params is not None:
             raise ValueError("session_id and session_params cannot both be set.")
         self._handle_parallel_sampling()
+        self.user_provided_rid = self.rid is not None
 
         if self.is_single:
             self._normalize_single_inputs()
@@ -1211,6 +1213,7 @@ class GenerateReqInput:
                 else None
             ),
         )
+        sub.user_provided_rid = getattr(self, "user_provided_rid", True)
         cache[i] = sub
         return sub
 
@@ -1339,6 +1342,11 @@ class TokenizedGenerateReqInput(BaseReq, kw_only=True):
     token_ids_logprob_rows: Optional[List[List[int]]] = None
     # Internal: the scheduler overwrites it on receipt; see Req.filler_seed.
     filler_seed: Optional[int] = None
+    # Per-request identity stamped once by a multi-tokenizer worker so
+    # DetokenizeStateTable isolates concurrent or reused rids across ranks.
+    detokenize_id: Optional[str] = None
+    # Whether the rid was supplied by the caller (vs. auto-generated UUID).
+    caller_provided_rid: bool = True
 
     def wrap_pickle_fields(self):
         self.mm_inputs = wrap_object_fields_as_pickle(self.mm_inputs)
@@ -1463,6 +1471,7 @@ class EmbeddingReqInput:
             self.rid = [uuid.uuid4().hex for _ in range(len(self.rid))]
         else:
             self.rid = uuid.uuid4().hex
+        self.user_provided_rid = False
         return self.rid
 
     def _validate_rid_uniqueness(self):
@@ -1531,6 +1540,7 @@ class EmbeddingReqInput:
             self._validate_mm_batch_lengths()
 
         # Fill in default arguments
+        self.user_provided_rid = self.rid is not None
         if self.is_single:
             if self.rid is None:
                 self.rid = uuid.uuid4().hex
@@ -1694,6 +1704,7 @@ class EmbeddingReqInput:
                     else None
                 ),
             )
+        sub.user_provided_rid = getattr(self, "user_provided_rid", True)
         cache[i] = sub
         return sub
 
@@ -1733,6 +1744,10 @@ class TokenizedEmbeddingReqInput(BaseReq, kw_only=True):
     time_stats: Optional[PickleWrapper] = None
     # LoRA adapter name; KV events namespace this request's blocks by it.
     lora_name: Optional[str] = None
+    # Per-request identity stamped once by a multi-tokenizer worker.
+    detokenize_id: Optional[str] = None
+    # Whether the rid was supplied by the caller (vs. auto-generated UUID).
+    caller_provided_rid: bool = True
 
     def wrap_pickle_fields(self):
         self.mm_inputs = wrap_object_fields_as_pickle(self.mm_inputs)
@@ -1947,11 +1962,15 @@ class BatchTokenIDOutput(BaseBatchReq, kw_only=True):
     # requests with an input candidate selector: one row per non-null entry.
     # None when no request in the batch has a selector.
     input_top_logprobs_weights: Optional[List[Optional[np.ndarray]]] = None
+    # Distinguishes concurrent or reused instances of a public rid at the detokenizer.
+    detokenize_ids: Optional[List[Optional[str]]] = None
 
 
 class DetokenizeReleaseReq(BaseReq, kw_only=True):
     """Drops the detokenizer's state of a request that ended outside the output
     stream; sent on the output socket, so it follows the request's last row."""
+
+    detokenize_id: Optional[str] = None
 
 
 class BatchStrOutput(BaseBatchReq, kw_only=True):

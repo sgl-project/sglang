@@ -341,6 +341,7 @@ class Req(ReqDllmMixin):
         dimensions: Optional[int] = None,
         encoding_format: Optional[str] = None,
         http_worker_ipc: Optional[str] = None,
+        detokenize_id: Optional[str] = None,
         time_stats: Optional[
             Union[APIServerReqTimeStats, DPControllerReqTimeStats]
         ] = None,
@@ -557,6 +558,9 @@ class Req(ReqDllmMixin):
         self.send_token_offset: int = 0
         # Whether the DetokenizeHeader went out, so the detokenizer holds its state.
         self.detokenize_header_sent = False
+        # Per-request identity stamped once by a multi-tokenizer worker so all
+        # TP/PP ranks agree and DetokenizeStateTable isolates same-rid streams.
+        self.detokenize_id: Optional[str] = detokenize_id
         # TODO (Byron): send_output_token_logprobs_offset and send_token_offset can be different in disaggregation mode
         # because the decode server does not have the first output token logprobs
         self.send_output_token_logprobs_offset: int = 0

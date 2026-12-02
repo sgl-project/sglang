@@ -487,8 +487,10 @@ class TestSchedulerMmTransportBoundary(CustomTestCase):
 
     def test_embedding_request_aborts_broadcast_processing_error(self):
         from sglang.srt.managers import scheduler as scheduler_module
+        from sglang.srt.managers.scheduler_components.live_rids import LiveRids
 
         scheduler = object.__new__(scheduler_module.Scheduler)
+        scheduler.live_rids = LiveRids()
         scheduler.tokenizer = object()
         scheduler.disable_radix_cache = False
         scheduler._maybe_namespace_elastic_radix_cache = MagicMock()

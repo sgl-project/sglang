@@ -29,6 +29,7 @@ import sys
 import threading
 import time
 import traceback
+import uuid
 from array import array
 from collections import deque
 from contextlib import nullcontext
@@ -1966,6 +1967,7 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                 token_indices_to_pool=obj.token_indices_to_pool,
                 encoder_urls=obj.encoder_urls,
                 mm_routing_labels=obj.mm_routing_labels_by_modality(),
+                caller_provided_rid=getattr(obj, "user_provided_rid", True),
             )
         elif isinstance(obj, EmbeddingReqInput):
             # Resolve unresolved embed overrides now that input_ids are available
@@ -2003,6 +2005,7 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                 multi_item_delimiter_indices=obj.multi_item_delimiter_indices,
                 token_indices_to_pool=obj.token_indices_to_pool,
                 decision_layout=obj.decision_layout,
+                caller_provided_rid=getattr(obj, "user_provided_rid", True),
             )
 
         tokenized_obj.time_stats = self.rid_to_state[obj.rid].time_stats
@@ -2768,6 +2771,8 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                         copy.copy(item) for item in tokenized_obj.mm_inputs.mm_items
                     ]
                 tokenized_obj.rid = tmp_obj.regenerate_rid()
+                tokenized_obj.caller_provided_rid = False
+                tokenized_obj.detokenize_id = None
                 tokenized_obj.sampling_params = copy.copy(tokenized_obj.sampling_params)
                 tokenized_obj.sampling_params.max_new_tokens = 0
                 tokenized_obj.stream = False
@@ -2801,6 +2806,8 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                             copy.copy(item) for item in tokenized_obj.mm_inputs.mm_items
                         ]
                     tokenized_obj.rid = tmp_obj.regenerate_rid()
+                    tokenized_obj.caller_provided_rid = False
+                    tokenized_obj.detokenize_id = None
                     self._init_req_state(tmp_obj)
                     state = self.rid_to_state[tmp_obj.rid]
                     # Initial states own the references until every sample exists.
@@ -5018,10 +5025,17 @@ def get_tokenizer_worker_class(server_args: ServerArgs) -> Type[TokenizerManager
 def stamp_http_worker_ipc(obj: Any, ipc_name: str) -> None:
     if isinstance(obj, BaseReq):
         obj.http_worker_ipc = ipc_name
+        if (
+            isinstance(obj, (TokenizedGenerateReqInput, TokenizedEmbeddingReqInput))
+            and obj.detokenize_id is None
+        ):
+            obj.detokenize_id = uuid.uuid4().hex
     elif isinstance(
         obj, (BatchTokenizedGenerateReqInput, BatchTokenizedEmbeddingReqInput)
     ):
         for req in obj:
             req.http_worker_ipc = ipc_name
+            if req.detokenize_id is None:
+                req.detokenize_id = uuid.uuid4().hex
     elif isinstance(obj, BaseBatchReq):
         obj.http_worker_ipcs = [ipc_name] * len(obj.rids)

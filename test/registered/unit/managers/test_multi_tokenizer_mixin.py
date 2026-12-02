@@ -373,6 +373,7 @@ class TestMultiTokenizerMixin(CustomTestCase):
             http_worker_ipc="worker-a",
         )
         output.detokenize_headers = [header, None]
+        output.detokenize_ids = ["id-0", "id-1"]
         router = _make_router({"token-rid-0": "detok-a", "token-rid-1": "detok-b"})
         sent = []
         router._send = lambda target, obj: sent.append((target, obj))
@@ -381,10 +382,18 @@ class TestMultiTokenizerMixin(CustomTestCase):
 
         self.assertEqual(
             [
-                (target, obj.detokenize_headers, obj.http_worker_ipcs)
+                (
+                    target,
+                    obj.detokenize_headers,
+                    obj.detokenize_ids,
+                    obj.http_worker_ipcs,
+                )
                 for target, obj in sent
             ],
-            [("detok-a", [header], [None]), ("detok-b", [None], ["worker-b"])],
+            [
+                ("detok-a", [header], ["id-0"], [None]),
+                ("detok-b", [None], ["id-1"], ["worker-b"]),
+            ],
         )
 
     def test_embedding_split_preserves_per_request_fields(self):

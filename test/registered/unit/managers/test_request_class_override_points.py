@@ -26,6 +26,7 @@ from sglang.srt.managers.io_struct import (
 )
 from sglang.srt.managers.req import Req
 from sglang.srt.managers.scheduler import Scheduler
+from sglang.srt.managers.scheduler_components.live_rids import LiveRids
 from sglang.srt.managers.tokenizer_manager import TokenizerManager
 from sglang.srt.observability.req_time_stats import APIServerReqTimeStats
 from sglang.srt.runtime_context import get_context, get_parallel
@@ -63,6 +64,7 @@ class _TaggedTokenizerManager(TokenizerManager):
 
 def _scheduler(sessions, queued):
     scheduler = Scheduler.__new__(_TaggedScheduler)
+    scheduler.live_rids = LiveRids()
     scheduler.session_controller = sessions
     scheduler.enable_session_radix_cache = False
     scheduler.disaggregation_mode = DisaggregationMode.NULL

@@ -5,7 +5,8 @@ test/registered/disaggregation/test_disaggregation_dp_attention.py.
 
 Fragility: scheduler tests bypass `DataParallelController.__init__` via `__new__` and
 inject only the attrs the schedulers read (`workers`, `_active_workers`, `_draining_slots`,
-`round_robin_counter`, `dp_budget`). `status` / `dp_active` / `max_dp_size` are for
+`round_robin_counter`, `dp_budget`, and `_rid_slots` with its capacity, which
+every caller-supplied rid dispatch records). `status` / `dp_active` / `max_dp_size` are for
 `update_active_ranks`. Update `_make_controller` if a scheduler starts reading another
 attr. `maybe_external_dp_rank_routing` is exercised as the real method, no mock. The
 refresh-throttle tests inject `load_snapshot_reader` and `_last_refresh_time` on top of
@@ -17,6 +18,7 @@ import importlib
 import threading
 import time
 import unittest
+from collections import OrderedDict
 from contextlib import nullcontext
 from types import ModuleType, SimpleNamespace
 from unittest.mock import MagicMock, call, patch
@@ -94,6 +96,8 @@ def _make_controller(
     ctl.round_robin_counter = 0
     ctl.health_round_robin_counter = 0
     ctl.dp_budget = DPBudget(num_dp_ranks=num_dp_ranks)
+    ctl._rid_slots = OrderedDict()
+    ctl._rid_slots_capacity = 1 << 16
     return ctl
 
 
@@ -104,6 +108,7 @@ def _req(
     rid="USER",
     time_stats=None,
     input_embeds=None,
+    caller_provided_rid=True,
 ):
     """Req stand-in; SimpleNamespace avoids pinning to the Req dataclass schema.
 
@@ -116,6 +121,7 @@ def _req(
         bootstrap_room=bootstrap_room,
         input_ids=None if input_embeds is not None else (input_ids or []),
         input_embeds=input_embeds,
+        caller_provided_rid=caller_provided_rid,
     )
 
 
@@ -555,6 +561,95 @@ class TestTotalRequestsScheduler(CustomTestCase):
             2,
             "DPBudget must record the dispatch by incrementing the counter",
         )
+
+
+class TestRidFollowsItsSlot(CustomTestCase):
+    """A scheduler refuses a second live request with a rid only among its own
+    requests, so a request reusing a caller-supplied rid follows the earlier one
+    to its slot (#49903)."""
+
+    def _controller(self, method=LoadBalanceMethod.ROUND_ROBIN, capacity=1 << 16):
+        ctl = _make_controller(num_dp_ranks=4)
+        ctl.load_balance_method = method
+        if method == LoadBalanceMethod.FOLLOW_BOOTSTRAP_ROOM:
+            ctl.dispatching = ctl.follow_bootstrap_room_scheduler
+        else:
+            ctl.dispatching = ctl.round_robin_scheduler
+        ctl.refresh_load_budget_on_dispatch = False
+        ctl._rid_slots_capacity = capacity
+        # The slot of each request sent, in order.
+        self.sent_to = []
+        for slot, worker in enumerate(ctl.workers):
+            worker.send_pyobj.side_effect = lambda *_, slot=slot, **__: (
+                self.sent_to.append(slot)
+            )
+        return ctl
+
+    @staticmethod
+    def _dispatch(ctl, *reqs):
+        for req in reqs:
+            ctl.dispatching_with_trace(req)
+
+    def test_request_reusing_a_rid_goes_to_the_earlier_ones_slot(self):
+        ctl = self._controller()
+        self._dispatch(
+            ctl,
+            _req(rid="shared"),
+            _req(rid="other"),
+            _req(rid="shared"),
+            _req(rid="third"),
+        )
+        # Round robin alone would have sent the second "shared" to slot 2.
+        self.assertEqual(self.sent_to, [0, 1, 0, 2])
+
+    def test_auto_generated_rids_do_not_enter_or_evict_the_lru(self):
+        ctl = self._controller(capacity=1)
+        self._dispatch(
+            ctl,
+            _req(rid="caller-1", caller_provided_rid=True),
+            _req(rid="auto-1", caller_provided_rid=False),
+            _req(rid="auto-2", caller_provided_rid=False),
+            _req(rid="caller-1", caller_provided_rid=True),
+        )
+        self.assertEqual(list(ctl._rid_slots), ["caller-1"])
+        self.assertEqual(self.sent_to, [0, 1, 2, 0])
+
+    def test_a_pinned_request_keeps_its_pin(self):
+        ctl = self._controller()
+        self._dispatch(
+            ctl,
+            _req(rid="shared"),
+            _req(rid="shared", routed_dp_rank=3),
+            # Followed to where the rid was last sent.
+            _req(rid="shared"),
+        )
+        self.assertEqual(self.sent_to, [0, 3, 3])
+
+    def test_a_request_routed_by_its_bootstrap_room_keeps_its_room(self):
+        ctl = self._controller(LoadBalanceMethod.FOLLOW_BOOTSTRAP_ROOM)
+        self._dispatch(
+            ctl,
+            _req(rid="shared", bootstrap_room=1),
+            _req(rid="shared", bootstrap_room=2),
+        )
+        self.assertEqual(self.sent_to, [1, 2])
+
+    def test_a_draining_slot_takes_no_follower(self):
+        ctl = self._controller()
+        self._dispatch(ctl, _req(rid="shared"))
+        ctl._draining_slots = {0}
+        self._dispatch(ctl, _req(rid="shared"))
+        self.assertEqual(self.sent_to[0], 0)
+        self.assertNotEqual(self.sent_to[1], 0)
+
+    def test_the_oldest_rid_is_forgotten_past_capacity(self):
+        ctl = self._controller(capacity=2)
+        self._dispatch(ctl, _req(rid="a"), _req(rid="b"), _req(rid="c"))
+        self.assertEqual(list(ctl._rid_slots), ["b", "c"])
+        # "a" is dispatched afresh, by round robin, which is at slot 3 by now.
+        self._dispatch(ctl, _req(rid="a"))
+        self.assertEqual(self.sent_to, [0, 1, 2, 3])
+        self.assertEqual(list(ctl._rid_slots), ["c", "a"])
 
 
 class TestUpdateActiveRanks(CustomTestCase):

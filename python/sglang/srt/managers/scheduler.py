@@ -296,6 +296,7 @@ from sglang.srt.managers.scheduler_components.ipc_channels import SchedulerIpcCh
 from sglang.srt.managers.scheduler_components.kv_events_publisher import (
     SchedulerKvEventsPublisher,
 )
+from sglang.srt.managers.scheduler_components.live_rids import LiveRids
 from sglang.srt.managers.scheduler_components.load_inquirer import SchedulerLoadInquirer
 from sglang.srt.managers.scheduler_components.load_publisher import (
     SchedulerLoadPublisher,
@@ -1436,6 +1437,8 @@ class Scheduler(
         # Set by the ShutdownReq handler to break the event loop for graceful shutdown.
         self.gracefully_exit = False
         self.waiting_queue = IndexedReqList(ListKind.WAITING, abort=self._abort_waiting)
+        # The live request of each queued rid, to refuse a second one at intake.
+        self.live_rids = LiveRids()
         # Read on every prefill pass, so cache it.
         self.log_schedule_decisions = get_observability().log_schedule_decisions
         # The running decoding batch for continuous batching
@@ -3459,6 +3462,8 @@ class Scheduler(
             ):
                 for item in recv_req.mm_inputs.mm_items:
                     mm_cleanup.callback(item.release_transport_proxies)
+            if self._refuse_duplicate_rid(recv_req):
+                return
             self._handle_generate_request(
                 recv_req, mm_cleanup, mm_input_error=mm_input_error
             )
@@ -3532,6 +3537,7 @@ class Scheduler(
                 extra_key=recv_req.extra_key,
                 cache_salt=recv_req.cache_salt,
                 http_worker_ipc=recv_req.http_worker_ipc,
+                detokenize_id=getattr(recv_req, "detokenize_id", None),
                 dllm_config=self.dllm_config,
                 time_stats=recv_req.time_stats,
                 multi_item_delimiter_indices=recv_req.multi_item_delimiter_indices,
@@ -3583,6 +3589,7 @@ class Scheduler(
                 disagg_mode=self.disaggregation_mode,
                 req_factory=partial(self._create_generation_req, recv_req),
             )
+            req.detokenize_id = getattr(recv_req, "detokenize_id", None)
             if self.enable_session_radix_cache:
                 req.session_generation = self.tree_cache.ensure_session_generation(
                     session_id
@@ -3611,6 +3618,7 @@ class Scheduler(
                 recv_req.sampling_params,
                 vocab_size=self.model_config.token_id_vocab_size,
                 http_worker_ipc=recv_req.http_worker_ipc,
+                detokenize_id=getattr(recv_req, "detokenize_id", None),
                 filler_seed=recv_req.filler_seed,
             )
             req.tokenizer = self.tokenizer
@@ -3874,6 +3882,7 @@ class Scheduler(
 
         # Expected here too: the grammar queue holds it before it is queued.
         self.invariant_checker.expect_output(req)
+        self.live_rids.add(req)
         added_to_grammar_queue = self.grammar_manager.process_req_with_grammar(req)
         if not added_to_grammar_queue:
             self._add_request_to_queue(req)
@@ -4036,6 +4045,8 @@ class Scheduler(
         # Every request the scheduler keeps owes its output from here; one rejected
         # at intake without being queued sends it in the call that built it.
         self.invariant_checker.expect_output(req)
+        # Counted as live while a list holds it; one refused at the door is not.
+        self.live_rids.add(req)
         if not self._set_or_validate_priority(req):
             return
         if is_retracted:
@@ -4080,6 +4091,37 @@ class Scheduler(
             disaggregation_mode=self.disaggregation_mode,
             transfer_backend=self.transfer_backend,
         )
+
+    def _refuse_duplicate_rid(
+        self, recv_req: Union[TokenizedGenerateReqInput, TokenizedEmbeddingReqInput]
+    ) -> bool:
+        """Refuse `recv_req` with a 400 if a live request already holds its rid.
+
+        A tokenizer worker checks a rid only against its own requests, so with
+        `--tokenizer-worker-num > 1` two clients can both send one caller-supplied
+        rid (#49903). The refusal goes straight to the duplicate's tokenizer worker
+        as an abort: an output through the detokenizer would risk touching state
+        for the rid, and a release through the retirer would end cache work keyed
+        by the live request's rid.
+        """
+        if self.live_rids.get(recv_req.rid) is None:
+            return False
+        error_msg = f"Duplicate request ID detected: {recv_req.rid}"
+        logger.warning(error_msg)
+        req = Req(
+            recv_req.rid,
+            recv_req.input_text,
+            recv_req.input_ids if recv_req.input_ids is not None else array("q"),
+            recv_req.sampling_params,
+            http_worker_ipc=recv_req.http_worker_ipc,
+            time_stats=recv_req.time_stats,
+        )
+        reason = FINISH_ABORT(error_msg, HTTPStatus.BAD_REQUEST)
+        req.time_stats.trace_ctx.abort(abort_info={"reason": error_msg})
+        self.send_abort_output(
+            make_abort_req(req, finished_reason=reason.to_json()), req
+        )
+        return True
 
     def _reject_bad_request(self, req: Req, error_msg: str) -> None:
         """Return a validation error as a 400 without running the model."""
@@ -4232,6 +4274,8 @@ class Scheduler(
             ):
                 for item in recv_req.mm_inputs.mm_items:
                     mm_cleanup.callback(item.release_transport_proxies)
+            if self._refuse_duplicate_rid(recv_req):
+                return
             self._handle_embedding_request(
                 recv_req, mm_cleanup, mm_input_error=mm_input_error
             )
@@ -4256,6 +4300,7 @@ class Scheduler(
             encoding_format=recv_req.encoding_format,
             lora_id=recv_req.lora_id,
             http_worker_ipc=recv_req.http_worker_ipc,
+            detokenize_id=getattr(recv_req, "detokenize_id", None),
             time_stats=recv_req.time_stats,
             return_pooled_hidden_states=recv_req.return_pooled_hidden_states,
             multi_item_delimiter_indices=recv_req.multi_item_delimiter_indices,

@@ -39,6 +39,7 @@ from sglang.srt.managers.incremental_detokenize import (
     DetokenizeHeader,
     DetokenizeState,
     DetokenizeStateTable,
+    detokenize_state_key,
 )
 from sglang.srt.managers.io_struct import (
     BatchEmbeddingOutput,
@@ -273,6 +274,11 @@ class DetokenizerManager(MultiHttpWorkerDetokenizerMixin):
             results[i] = text
         return results
 
+    @staticmethod
+    def _state_key(recv_obj: BatchTokenIDOutput, index: int):
+        ids = recv_obj.detokenize_ids
+        return detokenize_state_key(recv_obj.rids[index], ids[index] if ids else None)
+
     def _update_detokenize_states(
         self, recv_obj: BatchTokenIDOutput
     ) -> List[Optional[DetokenizeState]]:
@@ -281,12 +287,13 @@ class DetokenizerManager(MultiHttpWorkerDetokenizerMixin):
         beam_outputs = recv_obj.beam_search_output
         states = []
         for i, rid in enumerate(recv_obj.rids):
+            key = self._state_key(recv_obj, i)
             header = None if headers is None else headers[i]
             if header is not None:
                 s = self.detokenize_state_table.start(
-                    rid=rid, header=header, vocab_size=vocab_size
+                    rid=key, header=header, vocab_size=vocab_size
                 )
-            elif (s := self.detokenize_state_table.get(rid)) is None:
+            elif (s := self.detokenize_state_table.get(key)) is None:
                 logger.warning(
                     f"Dropped the text of an output for {rid=}, which has no detokenize "
                     "state: it was evicted, or already released when the request "
@@ -356,7 +363,7 @@ class DetokenizerManager(MultiHttpWorkerDetokenizerMixin):
                 continue
             finished_reason = recv_obj.finished_reasons[i]
             if finished_reason is not None:
-                self.detokenize_state_table.release(recv_obj.rids[i])
+                self.detokenize_state_table.release(self._state_key(recv_obj, i))
             output_strs.append(
                 s.step(
                     read_text=read_texts[i],
@@ -473,7 +480,9 @@ class DetokenizerManager(MultiHttpWorkerDetokenizerMixin):
         )
 
     def handle_detokenize_release_req(self, recv_req: DetokenizeReleaseReq):
-        self.detokenize_state_table.release(recv_req.rid)
+        self.detokenize_state_table.release(
+            detokenize_state_key(recv_req.rid, recv_req.detokenize_id)
+        )
 
     def handle_freeze_gc_req(self, recv_req: FreezeGCReq):
         freeze_gc("Detokenizer Manager", recv_req.gc_threshold)

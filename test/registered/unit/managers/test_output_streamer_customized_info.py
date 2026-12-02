@@ -81,6 +81,7 @@ class _FakeReq(FakeReq):
     ):
         self.rid = rid
         self.http_worker_ipc = None
+        self.detokenize_id = None
         self._finished = finished
         self.finished_reason = (
             SimpleNamespace(to_json=lambda: {"type": "stop"}) if finished else None
@@ -1015,11 +1016,18 @@ class TestOutputStreamerDetokenizeHeader(unittest.TestCase):
     def setUp(self):
         _enter_streamer_scope(self)
 
-    def _req(self, rid="r", ipc="worker-a"):
+    def _req(self, rid="r", ipc="worker-a", detokenize_id=None):
         sampling_params = SamplingParams(skip_special_tokens=False)
         sampling_params.normalize(None)
-        req = Req(rid, "", array("q", range(7)), sampling_params, stream=True)
-        req.http_worker_ipc = ipc
+        req = Req(
+            rid,
+            "",
+            array("q", range(7)),
+            sampling_params,
+            stream=True,
+            http_worker_ipc=ipc,
+            detokenize_id=detokenize_id,
+        )
         return req
 
     def test_header_goes_out_on_first_output_only(self):
@@ -1071,7 +1079,7 @@ class TestOutputStreamerDetokenizeHeader(unittest.TestCase):
     def test_release_follows_a_sent_header_only(self):
         outputs = []
         streamer = _streamer(outputs)
-        req = self._req()
+        req = self._req(detokenize_id="tok-1")
 
         streamer.release_detokenize_state(req)
         self.assertEqual(outputs, [])
@@ -1079,12 +1087,15 @@ class TestOutputStreamerDetokenizeHeader(unittest.TestCase):
         req.output_ids.append(7)
         streamer.stream_output([req], False)
         streamer.release_detokenize_state(req)
-        self.assertEqual(outputs[-1], DetokenizeReleaseReq(rid="r"))
+        self.assertEqual(
+            outputs[-1], DetokenizeReleaseReq(rid="r", detokenize_id="tok-1")
+        )
 
-    def test_finished_rows_carry_their_route(self):
+    def test_finished_rows_carry_their_route_and_detokenize_id(self):
         outputs = []
         streamer = _streamer(outputs)
-        running, done = self._req("running"), self._req("done", ipc="worker-b")
+        running = self._req("running", detokenize_id="id-run")
+        done = self._req("done", ipc="worker-b", detokenize_id="id-done")
 
         for step in range(2):
             for req in (running, done):
@@ -1095,6 +1106,8 @@ class TestOutputStreamerDetokenizeHeader(unittest.TestCase):
 
         self.assertIsNone(outputs[0].http_worker_ipcs)
         self.assertEqual(outputs[1].http_worker_ipcs, [None, "worker-b"])
+        for output in outputs:
+            self.assertEqual(output.detokenize_ids, ["id-run", "id-done"])
 
     def test_skip_tokenizer_init_rows_carry_ipc_and_no_header(self):
         outputs = []

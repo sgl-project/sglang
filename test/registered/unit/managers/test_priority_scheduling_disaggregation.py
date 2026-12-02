@@ -26,6 +26,7 @@ from sglang.srt.managers.req import Req, ReqKvInfo  # noqa: E402
 from sglang.srt.managers.req_types import FINISH_ABORT  # noqa: E402
 from sglang.srt.managers.schedule_batch import ScheduleBatch  # noqa: E402
 from sglang.srt.managers.scheduler import Scheduler  # noqa: E402
+from sglang.srt.managers.scheduler_components.live_rids import LiveRids
 from sglang.srt.managers.scheduler_components.pause_state import PauseState
 from sglang.srt.managers.scheduler_components.request_list import (
     IndexedReqList,
@@ -74,6 +75,7 @@ class TestDisaggregationPriorityQueueing(unittest.TestCase):
         scheduler.enable_unified_cache_external_linker = False
         scheduler.processed_tokens_counter = 0
         scheduler.waiting_queue = IndexedReqList(ListKind.WAITING)
+        scheduler.live_rids = LiveRids()
         scheduler._prefetch_kvcache = MagicMock()
         scheduler.tree_cache = MagicMock()
         scheduler._abort_on_queued_limit = MagicMock(return_value=False)

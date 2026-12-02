@@ -201,7 +201,9 @@ class SchedulerOutputStreamer:
 
     def release_detokenize_state(self, req: Req) -> None:
         if req.detokenize_header_sent:
-            self.send_to_detokenizer.send_output(DetokenizeReleaseReq(rid=req.rid))
+            self.send_to_detokenizer.send_output(
+                DetokenizeReleaseReq(rid=req.rid, detokenize_id=req.detokenize_id)
+            )
 
     def get_request_stats(self, req: Req, completion_tokens: int) -> Dict[str, Any]:
         """A finished request's ``meta_info`` keys that Python's
@@ -895,8 +897,13 @@ class _GenerationStreamAccumulator:
                 customized_info, self.uocr_forced_tokens
             )
         dp_ranks = [dp_rank] * len(self.rids) if self.rids else None
+        detokenize_ids = None
+        if self.output_sink is OutputSink.DETOKENIZER:
+            ids = [req.detokenize_id for req in self.output_reqs]
+            detokenize_ids = ids if any(ids) else None
         return BatchTokenIDOutput(
             rids=self.rids,
+            detokenize_ids=detokenize_ids,
             # The tokenizer-side router reads the list on every TOKENIZER batch,
             # idle ones included.
             http_worker_ipcs=(

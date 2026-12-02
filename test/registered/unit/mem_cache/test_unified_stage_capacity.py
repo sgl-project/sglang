@@ -203,8 +203,10 @@ def _request_stage(
 
     from sglang.srt.disaggregation.mode import DisaggregationMode
     from sglang.srt.managers.scheduler import Scheduler
+    from sglang.srt.managers.scheduler_components.live_rids import LiveRids
 
     s = Scheduler.__new__(Scheduler)
+    s.live_rids = LiveRids()
     s.token_to_kv_pool_allocator = allocator
     if allocator.stage_capacity is not None:
         s._pp_checked_allocator = allocator

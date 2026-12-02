@@ -39,6 +39,7 @@ from sglang.srt.managers.scheduler_components.deferred_responses import (
 from sglang.srt.managers.scheduler_components.kv_events_publisher import (
     SchedulerKvEventsPublisher,
 )
+from sglang.srt.managers.scheduler_components.live_rids import LiveRids
 from sglang.srt.managers.scheduler_components.pause_state import PauseState
 from sglang.srt.managers.scheduler_components.pool_stats_observer import PoolStats
 from sglang.srt.managers.scheduler_components.request_list import (
@@ -151,6 +152,7 @@ class TestSchedulerPauseGeneration(CustomTestCase):
         scheduler.uocr_runtime = None
         scheduler.server_args = MagicMock()
         scheduler.waiting_queue = IndexedReqList(ListKind.WAITING)
+        scheduler.live_rids = LiveRids()
         # pause_generation zeros gen_throughput and flushes KV events.
         scheduler.metrics_reporter = MagicMock()
         scheduler.metrics_reporter.current_scheduler_metrics_enabled = False

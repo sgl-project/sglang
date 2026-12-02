@@ -20,6 +20,7 @@ import signal
 import threading
 import time
 import traceback
+from collections import OrderedDict
 from collections.abc import Callable
 from dataclasses import dataclass
 from enum import Enum, auto
@@ -209,6 +210,13 @@ class DataParallelController:
             LoadBalanceMethod.TOTAL_REQUESTS,
             LoadBalanceMethod.TOTAL_TOKENS,
         )
+        # The slot each recent caller-supplied rid was sent to. A scheduler
+        # refuses a second live request with a rid only among its own requests,
+        # so a request reusing a caller-supplied rid follows the earlier one to
+        # its slot (#49903). Bounded like the detokenizer's state table, oldest
+        # evicted first.
+        self._rid_slots: OrderedDict[str, int] = OrderedDict()
+        self._rid_slots_capacity = envs.SGLANG_DETOKENIZER_MAX_STATES.get()
 
         parallel = get_parallel()
         self.launch_dp_size: int = parallel.num_dp_ranks
@@ -429,6 +437,8 @@ class DataParallelController:
         req.time_stats = wrap_as_pickle(time_stats)
         if is_health_check:
             self.dispatch_health_check(req)
+        elif (slot := self._slot_of_rid(req)) is not None:
+            self._send_request(slot, req)
         else:
             self.dispatching(req)
         req.time_stats = time_stats
@@ -929,6 +939,36 @@ class DataParallelController:
         logger.debug(f"Choose worker {slot} for health check")
         sock_send(self.workers[slot], req)
 
+    def _slot_of_rid(self, req: Req) -> int | None:
+        """The slot of the last request sent with `req`'s caller-supplied rid,
+        if `req` may follow it there. Auto-generated UUIDs are skipped; a
+        request pinned to a rank or by its bootstrap room keeps its route; a
+        slot that left or is draining takes no followers."""
+        if (
+            req.rid is None
+            or not getattr(req, "caller_provided_rid", True)
+            or req.routed_dp_rank is not None
+        ):
+            return None
+        if (
+            self.load_balance_method == LoadBalanceMethod.FOLLOW_BOOTSTRAP_ROOM
+            and getattr(req, "bootstrap_room", None) is not None
+        ):
+            return None
+        slot = self._rid_slots.get(req.rid)
+        if slot is None or slot not in self._routable_workers():
+            return None
+        return slot
+
+    def _send_request(self, slot: int, req: Req) -> None:
+        """Send a request to `slot`, remembering the slot for caller-supplied rids."""
+        if req.rid is not None and getattr(req, "caller_provided_rid", True):
+            self._rid_slots.pop(req.rid, None)
+            self._rid_slots[req.rid] = slot
+            if len(self._rid_slots) > self._rid_slots_capacity:
+                self._rid_slots.popitem(last=False)
+        sock_send(self.workers[slot], req)
+
     def maybe_external_dp_rank_routing(self, req: Req):
         if req.routed_dp_rank is not None:
             rank = req.routed_dp_rank
@@ -941,7 +981,7 @@ class DataParallelController:
             ):
                 raise DPRoutingUnavailable(f"DP rank {rank} is not active.")
             logger.debug(f"Direct routing to DP rank {rank}")
-            sock_send(self.workers[rank], req)
+            self._send_request(rank, req)
             return True
         return False
 
@@ -958,7 +998,7 @@ class DataParallelController:
         slot = active[self.round_robin_counter % len(active)]
         self.round_robin_counter = (self.round_robin_counter + 1) % len(active)
         logger.debug(f"Choose worker {slot}")
-        sock_send(self.workers[slot], req)
+        self._send_request(slot, req)
 
     def follow_bootstrap_room_scheduler(self, req: Req):
         if self.maybe_external_dp_rank_routing(req):
@@ -970,13 +1010,13 @@ class DataParallelController:
             self.round_robin_scheduler(req)
             return
         target_rank = req.bootstrap_room % len(self.workers)
-        sock_send(self.workers[self._redirect_if_draining(target_rank)], req)
+        self._send_request(self._redirect_if_draining(target_rank), req)
 
     def total_requests_scheduler(self, req: Req):
         if self.maybe_external_dp_rank_routing(req):
             return
         target_worker = self.dp_budget.dispatch(LoadBalanceMethod.TOTAL_REQUESTS)
-        sock_send(self.workers[self._redirect_if_draining(target_worker)], req)
+        self._send_request(self._redirect_if_draining(target_worker), req)
 
     def total_tokens_scheduler(self, req: Req):
         if self.maybe_external_dp_rank_routing(req):
@@ -988,7 +1028,7 @@ class DataParallelController:
         target_worker = self.dp_budget.dispatch(
             LoadBalanceMethod.TOTAL_TOKENS, estimated_tokens=estimated_tokens
         )
-        sock_send(self.workers[self._redirect_if_draining(target_worker)], req)
+        self._send_request(self._redirect_if_draining(target_worker), req)
 
     def _redirect_if_draining(self, slot: int) -> int:
         """Move a pick from the full worker set off a draining slot, round-robin."""
