@@ -289,45 +289,46 @@ void rotary_embedding_kernel_impl(
     scalar_t* __restrict__ key,
     const RopeParams& p,
     const CachePos& cache_pos) {
-  at::parallel_for(0, p.rows(), 0, [&](int64_t begin, int64_t end) {
-    int64_t bs = 0, seq = 0;
-    data_index_init(begin, bs, p.batches, seq, p.seqlen);
-    for (int64_t i = begin; i < end; ++i) {
-      auto cache = cache_pos(i);
-      const auto offsets = p.row_offsets(i, bs, seq);
-      for (int64_t h = 0; h < p.num_heads; ++h) {
-        scalar_t* q_in = query + offsets[0] + h * p.q_strideH;
-        scalar_t* q_out;
-        if constexpr (inplace) {
-          q_out = q_in;
-        } else {
-          q_out = query_out + offsets[2] + h * p.q_out_strideH;
+  at::parallel_for(
+      0, p.rows(), parallel_grain((p.num_heads + p.num_heads_kv) * p.rotary_dim), [&](int64_t begin, int64_t end) {
+        int64_t bs = 0, seq = 0;
+        data_index_init(begin, bs, p.batches, seq, p.seqlen);
+        for (int64_t i = begin; i < end; ++i) {
+          auto cache = cache_pos(i);
+          const auto offsets = p.row_offsets(i, bs, seq);
+          for (int64_t h = 0; h < p.num_heads; ++h) {
+            scalar_t* q_in = query + offsets[0] + h * p.q_strideH;
+            scalar_t* q_out;
+            if constexpr (inplace) {
+              q_out = q_in;
+            } else {
+              q_out = query_out + offsets[2] + h * p.q_out_strideH;
+            }
+            if constexpr (mode == RotaryMode::NeoxFull) {
+              RotaryEmbedInternal<scalar_t, mode>::apply(
+                  q_out, q_in, cache, p.rotary_dim, p.q_strideD, inplace ? p.q_strideD : p.q_out_strideD);
+            } else {
+              RotaryEmbedInternal<scalar_t, mode>::apply(q_out, q_in, cache, p.rotary_dim);
+            }
+          }
+          for (int64_t h = 0; h < p.num_heads_kv; ++h) {
+            scalar_t* k_in = key + offsets[1] + h * p.k_strideH;
+            scalar_t* k_out;
+            if constexpr (inplace) {
+              k_out = k_in;
+            } else {
+              k_out = key_out + offsets[3] + h * p.k_out_strideH;
+            }
+            if constexpr (mode == RotaryMode::NeoxFull) {
+              RotaryEmbedInternal<scalar_t, mode>::apply(
+                  k_out, k_in, cache, p.rotary_dim, p.k_strideD, inplace ? p.k_strideD : p.k_out_strideD);
+            } else {
+              RotaryEmbedInternal<scalar_t, mode>::apply(k_out, k_in, cache, p.rotary_dim);
+            }
+          }
+          data_index_step(bs, p.batches, seq, p.seqlen);
         }
-        if constexpr (mode == RotaryMode::NeoxFull) {
-          RotaryEmbedInternal<scalar_t, mode>::apply(
-              q_out, q_in, cache, p.rotary_dim, p.q_strideD, inplace ? p.q_strideD : p.q_out_strideD);
-        } else {
-          RotaryEmbedInternal<scalar_t, mode>::apply(q_out, q_in, cache, p.rotary_dim);
-        }
-      }
-      for (int64_t h = 0; h < p.num_heads_kv; ++h) {
-        scalar_t* k_in = key + offsets[1] + h * p.k_strideH;
-        scalar_t* k_out;
-        if constexpr (inplace) {
-          k_out = k_in;
-        } else {
-          k_out = key_out + offsets[3] + h * p.k_out_strideH;
-        }
-        if constexpr (mode == RotaryMode::NeoxFull) {
-          RotaryEmbedInternal<scalar_t, mode>::apply(
-              k_out, k_in, cache, p.rotary_dim, p.k_strideD, inplace ? p.k_strideD : p.k_out_strideD);
-        } else {
-          RotaryEmbedInternal<scalar_t, mode>::apply(k_out, k_in, cache, p.rotary_dim);
-        }
-      }
-      data_index_step(bs, p.batches, seq, p.seqlen);
-    }
-  });
+      });
 }
 
 }  // namespace
