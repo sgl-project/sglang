@@ -1954,17 +1954,30 @@ class PrefillAdder:
         if old_len >= cand_remaining:
             return False
         unused = min(self.rem_chunk_tokens, self.rem_input_tokens)
-        max_extra = min(
+        raw_extra_cap = min(
             cand_remaining - old_len,
             self._chunked_req_uncapped_limit - old_len,
             unused,
         )
-        if max_extra <= 0:
+        if raw_extra_cap <= 0:
             return False
-        mem_extra = self.memory_budget.reclaim_chunk_capacity(max_extra)
+        old_paged = self.ceil_paged_tokens(old_len)
+        max_paged_extra = self.ceil_paged_tokens(old_len + raw_extra_cap) - old_paged
+        mem_extra = self.memory_budget.reclaim_chunk_capacity(max_paged_extra)
         if mem_extra <= 0:
             return False
-        cap = old_len + mem_extra
+        cap = min(old_len + raw_extra_cap, old_len + mem_extra)
+        # Finishing a non-page-aligned prompt tail charges ceil_paged_tokens(target_len);
+        # if that rounded charge exceeds unused chunk tokens or immediate KV capacity,
+        # keep the chunk truncated at the largest fitting aligned boundary instead of
+        # aborting reclamation.
+        if cap == cand_remaining:
+            finish_paged = self.ceil_paged_tokens(cand_remaining) - old_paged
+            finish_charge = (
+                cand_remaining - old_len if self.exact_chunk_fill else finish_paged
+            )
+            if finish_paged > mem_extra or finish_charge > unused:
+                cap = cand_remaining - 1
         target_len = self.floor_chunked_tokens(cap, cand_remaining)
         if target_len < cand_remaining:
             align = (
@@ -1976,9 +1989,7 @@ class PrefillAdder:
         if target_len <= old_len:
             return False
         extra = target_len - old_len
-        delta_paged = self.ceil_paged_tokens(target_len) - self.ceil_paged_tokens(
-            old_len
-        )
+        delta_paged = self.ceil_paged_tokens(target_len) - old_paged
         delta_charge = extra if self.exact_chunk_fill else delta_paged
         if delta_charge > unused or delta_paged > mem_extra:
             return False

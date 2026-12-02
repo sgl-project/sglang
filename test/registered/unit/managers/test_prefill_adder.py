@@ -530,6 +530,59 @@ class TestPrefillAdder(CustomTestCase):
         self.assertEqual(adder.memory_budget.remaining_current, 0)
         self.assertGreater(adder.memory_budget.current_offset, before_offset)
 
+    def test_shortest_prefill_reclaim_finishes_unaligned_prompt_tail(self):
+        adder = self.create_shortest_prefill_adder()
+        policy = SchedulePolicy(
+            policy="shortest-prefill-first",
+            tree_cache=RadixCache.create_simulated(),
+            enable_hierarchical_cache=True,
+            enable_priority_scheduling=False,
+            schedule_low_priority_values_first=False,
+        )
+        # 3073 = 1536 + 1537; the 1537-token tail rounds to 1792 KV slots (page_size=256),
+        # which fits within both unused chunk budget (2048) and remaining_current.
+        continuation = self.create_shared_req("continuation-unaligned")
+        continuation.full_untruncated_fill_ids = list(range(3073))
+        admitted_short = self.create_shared_req("short")
+        admitted_short.origin_input_ids = list(range(512))
+        admitted_short.full_untruncated_fill_ids = admitted_short.origin_input_ids
+        admitted_short.num_matched_prefix_tokens = 0
+        rejected = self.create_shared_req("rejected")
+        rejected.origin_input_ids = list(range(8192))
+        rejected.full_untruncated_fill_ids = rejected.origin_input_ids
+        rejected.num_matched_prefix_tokens = 8192 - 2048
+        rejected.prefix_len = 0
+        rejected.host_hit_length = 8192 - 2048
+        rejected.best_match_node = rejected.last_node
+        rejected.needs_host_load_back.return_value = True
+        self.mock_tree_cache.init_load_back.return_value = (0, rejected.last_node)
+
+        adder.chunked_req_limit = policy.shortest_prefill_chunk_limit(
+            continuation,
+            [admitted_short, rejected],
+            adder.rem_chunk_tokens,
+            adder.page_size,
+            processed_tokens=0,
+        )
+        self.assertIs(adder.add_chunked_req(continuation), continuation)
+        self.assertEqual(continuation.extend_len, 1536)
+        self.assertEqual(
+            adder.add_one_req(
+                admitted_short, has_chunked_req=True, truncation_align_size=None
+            ),
+            AddReqResult.CONTINUE,
+        )
+        self.assertEqual(
+            adder.add_one_req(
+                rejected, has_chunked_req=True, truncation_align_size=None
+            ),
+            AddReqResult.OTHER,
+        )
+        self.assertTrue(adder.reclaim_chunked_req(continuation))
+        self.assertEqual(continuation.extend_len, 3073)
+        self.assertEqual(adder.rem_chunk_tokens, 256)
+        self.assertEqual(adder.log_input_tokens, 3585)
+
     def test_shortest_prefill_preserves_memory_admission(self):
         adder = self.create_shortest_prefill_adder()
         self.mock_token_allocator.available_size.return_value = 256
