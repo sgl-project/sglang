@@ -1468,7 +1468,26 @@ class LogitsProcessor(nn.Module):
             )
             # A shared FP32 buffer must not change the lm_head's output precision.
             # Keep the same rounding as the unbuffered path unless FP32 is enabled.
-            if use_mm_out_dtype and (
+            tgv_logits = None
+            if (
+                use_mm_out_dtype
+                and envs.SGLANG_OPT_BF16_TGV_H4096_DISPATCH.get()
+                and self.rl_on_policy_target is None
+                and not use_intel_amx_backend(lm_head)
+            ):
+                from sglang.kernels.ops.gemm.cutedsl_bf16_gemm import (
+                    compute_lm_head_with_tgv,
+                )
+
+                tgv_logits = compute_lm_head_with_tgv(
+                    hidden_states,
+                    lm_head.weight,
+                    out,
+                    want_fp32=(self.use_fp32_lm_head or self.use_fp32_lm_head_output),
+                )
+            if tgv_logits is not None:
+                logits = tgv_logits
+            elif use_mm_out_dtype and (
                 self.use_fp32_lm_head or self.use_fp32_lm_head_output
             ):
                 from sglang.srt.layers.quantization.unquant import (

@@ -42,6 +42,7 @@ from cutlass.cute.runtime import from_dlpack, make_fake_stream
 
 from sglang.kernels.arch import current_arch
 from sglang.kernels.kernel_api_logging import debug_kernel_api
+from sglang.srt.environ import envs
 from sglang.srt.utils import is_sm100_supported
 from sglang.srt.utils.custom_op import direct_register_custom_op
 
@@ -1360,6 +1361,9 @@ def _grid_ctas(m: int, n: int, cta_m: int, cta_n: int, num_mma_ctas: int) -> int
 def _pick_tactic(m: int, n: int, k: int) -> int:
     """The tactic a model registered for this m (register_tgv_m_ranges), else
     the first ladder tactic whose grid fits one wave of the SMs."""
+    h4096_override = _h4096_tgv_override(m, n, k)
+    if h4096_override is not None and h4096_override[0] and h4096_override[1] is not None:
+        return h4096_override[1]
     tactic = _model_tgv_tactic(m, n, k)
     if tactic is not None:
         return tactic
@@ -1495,6 +1499,87 @@ _MUSE_SPARK_TGV_M_RANGES = {
 }
 
 
+# Opt-in SM103 BF16 dense & LM-head TGV dispatch rules for H=4096 models,
+# calibrated under cold-L2 CUDA-graph replay.
+# Map (n, k) -> tuple of (m_lo, m_hi, use_tgv, tactic_or_None).
+_SM103_H4096_TGV_OVERRIDES: dict[
+    tuple[int, int], tuple[tuple[int, int, bool, Optional[int]], ...]
+] = {
+    # KDA fused qkvbfg (TP2): stock heuristic rejects k < 6144; TGV wins M <= 32.
+    (12576, 4096): ((1, 3, True, 11), (4, 16, True, 12), (17, 32, True, 26)),
+    # LM head (TP2 / TP4): stock heuristic rejects n > 12288; TGV wins M <= 32.
+    (77440, 4096): ((1, 16, True, 12), (17, 32, True, 21)),
+    (38720, 4096): ((1, 32, True, 1),),
+    # Shared-expert gate_up (TP2): tactic 21 outperforms ladder pick for M <= 16.
+    (2048, 4096): ((1, 16, True, 21),),
+    # KDA o_proj / eh_proj (TP4): tactic 21 wins M <= 16; M >= 17 regresses under
+    # TGV vs cuBLAS, so explicitly route M in [17, 64] to cuBLAS.
+    (4096, 2048): ((1, 16, True, 21), (17, 64, False, None)),
+    # eh_proj (TP2): TGV wins for M <= 16.
+    (4096, 4096): ((1, 16, True, None),),
+}
+
+
+def _h4096_tgv_override(
+    m: int, n: int, k: int
+) -> Optional[tuple[bool, Optional[int]]]:
+    if not envs.SGLANG_OPT_BF16_TGV_H4096_DISPATCH.get():
+        return None
+    if not is_sm100_supported():
+        return None
+    rules = _SM103_H4096_TGV_OVERRIDES.get((n, k))
+    if rules is None:
+        return None
+    for m_lo, m_hi, take_tgv, tactic in rules:
+        if m_lo <= m <= m_hi:
+            return take_tgv, tactic
+    return None
+
+
+def compute_lm_head_with_tgv(
+    hidden_states: torch.Tensor,
+    weight: torch.Tensor,
+    out: Optional[torch.Tensor],
+    *,
+    want_fp32: bool,
+) -> Optional[torch.Tensor]:
+    """Optional SM10x TGV fast path for BF16 lm_head (preserves FP32 output)."""
+    if not envs.SGLANG_OPT_BF16_TGV_H4096_DISPATCH.get():
+        return None
+    if (
+        not is_sm100_supported()
+        or not hidden_states.is_cuda
+        or hidden_states.dtype != torch.bfloat16
+        or weight.dtype != torch.bfloat16
+        or hidden_states.dim() != 2
+        or weight.dim() != 2
+        or hidden_states.stride(-1) != 1
+        or weight.stride(-1) != 1
+    ):
+        return None
+    m, k = int(hidden_states.shape[0]), int(hidden_states.shape[1])
+    n = int(weight.shape[0])
+    if m <= 0 or k % 8 != 0:
+        return None
+    override = _h4096_tgv_override(m, n, k)
+    if override is None or not override[0]:
+        return None
+    target_dtype = torch.float32 if want_fp32 else torch.bfloat16
+    if (
+        out is not None
+        and out.is_contiguous()
+        and out.dtype == target_dtype
+        and out.shape == (m, n)
+        and out.device == hidden_states.device
+    ):
+        target_out = out
+    else:
+        target_out = torch.empty(
+            (m, n), dtype=target_dtype, device=hidden_states.device
+        )
+    return cutedsl_bf16_gemm_out(hidden_states, weight, target_out)
+
+
 def use_cutedsl_bf16_gemm(m: int, n: int, k: int) -> bool:
     """TGV-vs-cuBLAS (``F.linear``) decision, CUPTI-measured on B300 under CUDA
     graph capture (cold L2). Conservative: ties and unmeasured regions fall
@@ -1506,6 +1591,9 @@ def use_cutedsl_bf16_gemm(m: int, n: int, k: int) -> bool:
         return False
     if k % 8 != 0:  # TMA requires 16B-aligned rows
         return False
+    h4096_override = _h4096_tgv_override(m, n, k)
+    if h4096_override is not None:
+        return h4096_override[0]
     m_range = _MUSE_SPARK_TGV_M_RANGES.get((n, k))
     if m_range is not None:
         return m_range[0] <= m <= m_range[1]
