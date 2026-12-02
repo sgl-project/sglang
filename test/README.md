@@ -2,12 +2,12 @@
 
 This page covers principles and essentials: folder layout, how to run tests, registration, and suite selection. For complete references, see the skill guides:
 
-- **Writing tests** — templates, fixtures, model selection, complete suite tables, checklist: [`.claude/skills/write-sglang-test/SKILL.md`](../.claude/skills/write-sglang-test/SKILL.md)
-- **CI pipeline internals** — stage flow diagrams, fail-fast layers, gating, partitioning, execution modes, debugging failures: [`.claude/skills/ci-workflow-guide/SKILL.md`](../.claude/skills/ci-workflow-guide/SKILL.md)
+- **Writing tests** — templates, fixtures, model selection, complete suite tables, checklist: [`.agents/skills/write-sglang-test/SKILL.md`](../.agents/skills/write-sglang-test/SKILL.md)
+- **CI pipeline internals** — stage flow diagrams, fail-fast layers, gating, partitioning, execution modes, debugging failures: [`.agents/skills/ci-workflow-guide/SKILL.md`](../.agents/skills/ci-workflow-guide/SKILL.md)
 
 ## CI Pipeline Overview
 
-The CI pipeline runs in three sequential stages: **A** (pre-flight, ~3 min) → **B** (basic, ~30 min) → **C** (advanced, ~30 min). Kernel and multimodal-gen tests run in parallel with stage B. For details on stage gating, fail-fast mechanisms, execution modes (PR vs scheduled vs manual dispatch), and debugging CI failures, see the [CI workflow guide](../.claude/skills/ci-workflow-guide/SKILL.md).
+The CI pipeline runs in three sequential stages: **A** (pre-flight, ~3 min) → **B** (basic, ~30 min) → **C** (advanced, ~30 min). Kernel and multimodal-gen tests run in parallel with stage B. For details on stage gating, fail-fast mechanisms, execution modes (PR vs scheduled vs manual dispatch), and debugging CI failures, see the [CI workflow guide](../.agents/skills/ci-workflow-guide/SKILL.md).
 
 ## Folder Organization
 
@@ -100,7 +100,7 @@ imported by absolute path:
 
 ## Choosing a Suite
 
-Use the lightest suite that meets your test's needs. Full suite tables are in the [write-sglang-test skill](../.claude/skills/write-sglang-test/SKILL.md#all-ci-suites).
+Use the lightest suite that meets your test's needs. Full suite tables are in the [write-sglang-test skill](../.agents/skills/write-sglang-test/SKILL.md#all-ci-suites).
 
 | Need | Suite |
 |------|-------|
@@ -110,11 +110,11 @@ Use the lightest suite that meets your test's needs. Full suite tables are in th
 | JIT kernel correctness | `base-b-kernel-unit-test-1-gpu-large` |
 | JIT kernel benchmarks | `base-b-kernel-benchmark-test-1-gpu-large` |
 | Multi-GPU (2/4/8) | `base-b-test-2-gpu-large`, `base-c-test-*` |
-| Off the core default path | `extra-*`, `nightly-*`, or `weekly-*` suites; see [Choosing a Tier](../.claude/skills/write-sglang-test/SKILL.md#choosing-a-tier) |
+| Off the core default path | `extra-*`, `nightly-*`, or `weekly-*` suites; see [Choosing a Tier](../.agents/skills/write-sglang-test/SKILL.md#choosing-a-tier) |
 
 ## Steps for Adding a Test
 
-See the [write-sglang-test skill](../.claude/skills/write-sglang-test/SKILL.md) for templates, fixtures, model selection, and a complete checklist.
+See the [write-sglang-test skill](../.agents/skills/write-sglang-test/SKILL.md) for templates, fixtures, model selection, and a complete checklist.
 
 Before adding a registered test, identify the production change that would make
 it fail. Prefer extending an existing fixture/server launch over adding another
@@ -141,7 +141,7 @@ This README mostly describes the NVIDIA GPU CI pipeline. Other hardware backends
 - Use as few GPUs as possible. Prefer 1-GPU runners.
 - Each test file should take < 500 seconds; split if longer.
 - Each GitHub Actions job should take < 30 minutes; split if longer.
-- If tests are too slow for per-commit, move them to a later tier ([Choosing a Tier](../.claude/skills/write-sglang-test/SKILL.md#choosing-a-tier)); `/rerun-test` still runs them on a PR.
+- If tests are too slow for per-commit, move them to a later tier ([Choosing a Tier](../.agents/skills/write-sglang-test/SKILL.md#choosing-a-tier)); `/rerun-test` still runs them on a PR.
 - New GSM8K or MMLU accuracy checks should use sgl-eval (`sglang.test.sgl_eval_utils.run_sgl_eval` or `sgl-eval run`) instead of adding another dataset or evaluator copy.
 
 ## Other Notes
