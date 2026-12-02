@@ -3122,8 +3122,20 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                             cancellation_id
                         )
 
-                        def _release_abort_mark(_):
+                        def _release_abort_mark(fut: asyncio.Future) -> None:
+                            replay = False
+                            output = fut.result()
+                            if output.status != "retired":
+                                marked_state = self._cancel_retirement_abort_marks.get(
+                                    cancellation_id
+                                )
+                                if marked_state is state:
+                                    replay = self._restore_rejected_abort(
+                                        rid, instance_id, state
+                                    )
                             self._release_cancel_retirement_wait(cancellation_id)
+                            if replay:
+                                self._replay_deferred_abort(rid)
 
                         # Bound marker ownership to the same five-minute receipt,
                         # including local expiry if a scheduler reply is lost.

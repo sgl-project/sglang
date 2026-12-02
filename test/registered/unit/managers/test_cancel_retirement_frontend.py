@@ -898,6 +898,56 @@ class TestCancelRetirementFrontend(unittest.IsolatedAsyncioTestCase, CustomTestC
         self.assertEqual(expired.json()["status"], "unknown")
         self.assertIn("expired", expired.json()["reason"].lower())
 
+    async def test_unresolved_expiry_restores_deferred_abort(self):
+        self.tm._cancel_retirement_registry = CancellationRetirementRegistry(
+            capacity=1, ttl_seconds=0
+        )
+        state = self._state()
+        pending = await self._cancel()
+        self.assertEqual(pending.status_code, 202)
+        await self._next_request()
+        self.tm._release_req_states_on_failure({state.obj.rid: state})
+        await self._no_request()
+        other = await self._cancel("other-operation", rid="missing")
+        self.assertEqual(other.status_code, 409)
+        replayed = await self._next_request()
+        self.assertIsInstance(replayed, AbortReq)
+        self.assertEqual(replayed.rid, state.obj.rid)
+        self.assertTrue(state.abort_metric_recorded)
+        self.assertNotIn(
+            state.request_instance_id, self.tm._cancel_retirement_wait_instance_ids
+        )
+        self.assertNotIn(
+            state.request_instance_id, self.tm._cancel_retirement_deferred_aborts
+        )
+
+    async def test_expiry_does_not_replay_into_reused_rid(self):
+        self.tm._cancel_retirement_registry = CancellationRetirementRegistry(
+            capacity=1, ttl_seconds=0
+        )
+        old_state = self._state(instance="instance-a")
+        pending = await self._cancel()
+        self.assertEqual(pending.status_code, 202)
+        await self._next_request()
+        self.tm.abort_request(old_state.obj.rid)
+        await self._no_request()
+        new_state = self._state(instance="instance-b")
+        other = await self._cancel("other-operation", rid="missing")
+        self.assertEqual(other.status_code, 409)
+        for _ in range(10):
+            if old_state.request_instance_id not in (
+                self.tm._cancel_retirement_deferred_aborts
+            ):
+                break
+            await asyncio.sleep(0)
+        self.assertIs(self.tm.rid_to_state[old_state.obj.rid], new_state)
+        self.assertNotIn(
+            old_state.request_instance_id,
+            self.tm._cancel_retirement_deferred_aborts,
+        )
+        self.assertFalse(new_state.abort_sent)
+        await self._no_request()
+
     async def test_registry_expiry_stops_at_the_oldest_live_receipt(self):
         registry = CancellationRetirementRegistry(ttl_seconds=10)
         clock = SimpleNamespace(now=0.0)
