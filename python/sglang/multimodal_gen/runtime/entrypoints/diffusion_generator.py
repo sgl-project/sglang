@@ -590,7 +590,7 @@ class DiffGenerator:
         if req.data_type == DataType.ACTION:
             size = ("action",)
         else:
-            size = (req.height, req.width, req.num_frames)
+            size = output_batch.output_size or (req.height, req.width, req.num_frames)
         return dict(
             prompt=req.prompt,
             size=size,
