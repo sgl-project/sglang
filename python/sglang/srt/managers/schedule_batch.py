@@ -1589,7 +1589,7 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
             vocab_size=self.model_config.vocab_size, device=self.device
         )
         # Workers launch some idle batches themselves, without the scheduler's builds.
-        self.sampling_info.set_step_state(
+        self.sampling_info.set_launch_state(
             [], SamplingRows.empty(self.device), num_prefill_rows=0
         )
 
