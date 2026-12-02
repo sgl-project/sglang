@@ -459,7 +459,9 @@ def test_chunked_prefill_excludes_padded_next_prompt_tokens(token_id, expected):
     batch = ScheduleBatch.init_new(
         reqs=[],
         req_to_token_pool=SimpleNamespace(device="cpu"),
-        token_to_kv_pool_allocator=None,
+        token_to_kv_pool_allocator=SimpleNamespace(
+            get_kvcache=lambda: SimpleNamespace(device="cpu")
+        ),
         tree_cache=None,
         model_config=SimpleNamespace(vocab_size=8, token_id_vocab_size=6),
         spec_algorithm=None,
