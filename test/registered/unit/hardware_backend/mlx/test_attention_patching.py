@@ -1175,7 +1175,7 @@ class TestMlxOverlapScheduler(unittest.TestCase):
         scheduler._normal_loop_steps = lambda: EventLoopSteps(
             run_generation=None,
             run_embedding=None,
-            drain_before_retract=None,
+            drain_before_pause_retract=None,
             count_unprocessed_results=None,
         )
         scheduler.ingest_requests = lambda: []

@@ -115,6 +115,9 @@ class RoutedExpertsCapturer(BaseTopkCapturer):
             topk_size=topk_size,
             device=device,
             name="routed_experts",
+            # The overlap launch copies the rows to the host with its result; under
+            # PP they ride to the next stage instead.
+            no_copy_to_cpu=get_schedule().launches_before_result or self.is_pipelined,
             device_topk_size=topk_size + num_fused_shared_experts,
             # Other ranks compute the same ids (or join the gather below) and
             # send nothing, so they keep no rows. Under PP every rank sends its
@@ -122,9 +125,6 @@ class RoutedExpertsCapturer(BaseTopkCapturer):
             allocate_host_cache=is_scheduler_io_rank(),
             allocate_device_cache=is_scheduler_io_rank() or self.is_pipelined,
         )
-        # The overlap launch copies the rows to the host with its result; under PP
-        # they ride to the next stage instead.
-        self.no_copy_to_cpu = get_schedule().launches_before_result or self.is_pipelined
 
         # Rebuild the full token batch before routed-expert readback.
         if _is_scattered_a2a_backend():

@@ -155,7 +155,7 @@ def _retired_peak(
         patch(
             "sglang.srt.managers.schedule_batch.get_schedule",
             return_value=SimpleNamespace(
-                chunked_prefill_size=chunk, disable_overlap_schedule=not overlap
+                chunked_prefill_size=chunk, launches_before_result=overlap
             ),
         ),
     ):

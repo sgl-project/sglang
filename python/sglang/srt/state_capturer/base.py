@@ -119,9 +119,6 @@ class TopkCaptureOutput:
 
 
 class BaseTopkCapturer:
-    # Leave the capture on the device for the caller to move; each subclass sets it.
-    no_copy_to_cpu: bool
-
     def __init__(
         self,
         num_tokens: int,
@@ -130,6 +127,7 @@ class BaseTopkCapturer:
         topk_size: int,
         device: str,
         name: str,
+        no_copy_to_cpu: bool,
         device_topk_size: Optional[int] = None,
         allocate_host_cache: bool = True,
         allocate_device_cache: bool = True,
@@ -139,7 +137,9 @@ class BaseTopkCapturer:
         are dropped before writing to host_cache via [:topk_size] truncation.
         Without a device cache, forwards capture and copy nothing; without a
         host cache, callers must check has_host_cache before get_topk.
+        no_copy_to_cpu leaves each capture on the device for the caller to move.
         """
+        self.no_copy_to_cpu = no_copy_to_cpu
         self.num_layers = num_layers
         self.topk_size = topk_size
         self.device_topk_size = (

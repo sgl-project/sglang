@@ -153,7 +153,7 @@ class SchedulerMlxOverlapMixin:
         """
         self.loop_steps = replace(
             self._normal_loop_steps(),
-            drain_before_retract=self._drain_mlx_pending_jobs,
+            drain_before_pause_retract=self._drain_mlx_pending_jobs,
         )
 
         def _launch_fresh(batch: ScheduleBatch) -> MlxPendingJob:

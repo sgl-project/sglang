@@ -1962,7 +1962,7 @@ class Scheduler(
         return EventLoopSteps(
             run_generation=self._run_generation_normal,
             run_embedding=self._run_embedding_normal,
-            drain_before_retract=lambda: None,
+            drain_before_pause_retract=lambda: None,
             count_unprocessed_results=lambda ignore_idle_batches: 0,
         )
 
@@ -1970,7 +1970,7 @@ class Scheduler(
         return EventLoopSteps(
             run_generation=self._run_generation_overlap,
             run_embedding=self._run_embedding_overlap,
-            drain_before_retract=self._drain_overlap_result_before_retract,
+            drain_before_pause_retract=self._drain_overlap_result_before_pause_retract,
             count_unprocessed_results=self._pending_results,
         )
 
@@ -6448,7 +6448,7 @@ class Scheduler(
             return len(self.result_queue)
         return sum(1 for batch, _ in self.result_queue if not batch.is_empty())
 
-    def _drain_overlap_result_before_retract(self) -> None:
+    def _drain_overlap_result_before_pause_retract(self) -> None:
         """Process the overlap loop's unprocessed result of the last batch."""
         if self.last_batch:
             if (
@@ -6975,7 +6975,7 @@ class Scheduler(
             self._publish_paused_state()
             return
 
-        self.loop_steps.drain_before_retract()
+        self.loop_steps.drain_before_pause_retract()
         # The pause starts once the in-flight result has drained.
         self._start_pause_window()
         self._retract_batches([(self.running_batch, self.last_batch)])

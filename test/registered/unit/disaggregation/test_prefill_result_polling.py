@@ -141,8 +141,8 @@ class _Scheduler(SchedulerDisaggregationPrefillMixin):
     launch_batch_sample_if_needed = Scheduler.launch_batch_sample_if_needed
     _copy_result_to_cpu = Scheduler._copy_result_to_cpu
     pause_generation = Scheduler.pause_generation
-    _drain_overlap_result_before_retract = (
-        Scheduler._drain_overlap_result_before_retract
+    _drain_overlap_result_before_pause_retract = (
+        Scheduler._drain_overlap_result_before_pause_retract
     )
     _pending_results = Scheduler._pending_results
     _start_pause_window = Scheduler._start_pause_window
@@ -364,13 +364,13 @@ class _Scheduler(SchedulerDisaggregationPrefillMixin):
 
     def _normal_loop_steps(self):
         return SimpleNamespace(
-            drain_before_retract=lambda: None,
+            drain_before_pause_retract=lambda: None,
             count_unprocessed_results=lambda ignore_idle_batches: 0,
         )
 
     def _overlap_loop_steps(self):
         return SimpleNamespace(
-            drain_before_retract=self._drain_overlap_result_before_retract,
+            drain_before_pause_retract=self._drain_overlap_result_before_pause_retract,
             count_unprocessed_results=self._pending_results,
         )
 

@@ -276,7 +276,8 @@ def startup_weight_load_overlap_of(cfg: Any) -> bool:
 
 def launches_before_result_of(cfg: Any) -> bool:
     """`launches_before_result`: the overlap loop only (the scheduler picks the
-    PP loop first). MLX's own overlap loop is not covered by any reader."""
+    PP loop first). MLX's overlap loop also launches before the result, but no
+    reader handles it, so the fact stays False there."""
     from sglang.srt.hardware_backend.mlx.runtime import use_mlx
 
     return cfg.pp_size == 1 and not cfg.disable_overlap_schedule and not use_mlx()
