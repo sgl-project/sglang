@@ -131,12 +131,9 @@ class TestIsBlockScaleFp8(unittest.TestCase):
         self.assertFalse(self.fn(proj))
 
     def test_non_128_block_k_returns_false(self):
-        """Any block_k other than the fused group size is rejected (K/64 here)."""
-        proj = _make_proj(
-            torch.float8_e4m3fn,
-            weight_scale_shape=(64, 8),
-            scale_name="weight_scale_inv",
-        )
+        """A weight_scale block_k other than the fused group size is rejected
+        (K/64 here); only Fp8LinearMethod's weight_scale_inv has a block size."""
+        proj = _make_proj(torch.float8_e4m3fn, weight_scale_shape=(64, 8))
         self.assertFalse(self.fn(proj))
 
 
