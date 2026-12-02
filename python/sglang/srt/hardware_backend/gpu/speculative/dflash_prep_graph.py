@@ -72,6 +72,10 @@ class DFlashPrepGraph:
             reasons.append("selector/lilicorr/domino draft")
         if get_parallel().attn_dp_enabled:
             reasons.append("dp attention")
+        draft_runner_ids = getattr(worker.draft_model_runner, "runner_ids", None)
+        if getattr(draft_runner_ids, "is_translating", False):
+            # The graph does not bind the draft's read plan / physical write slots.
+            reasons.append("translating draft KV pool")
         from sglang.srt.model_executor.forward_batch_info import (
             enable_num_token_non_padded,
         )
@@ -149,7 +153,7 @@ class DFlashPrepGraph:
                 with torch.cuda.graph(g, pool=self._pool, stream=ctx.stream):
                     self._body(bs)
                 r = self.runner
-                attn = r._replay_attn_backend()
+                attn = r.attn_backend
                 leaves = [attn] + list(getattr(attn, "attn_backend_list", None) or [])
                 self.states[bs] = dict(
                     graph=g,
@@ -225,7 +229,7 @@ class DFlashPrepGraph:
         draft_prefix_lens, suffix_start = compact_draft_lens(
             prefix_lens,
             int(w.draft_window_size),
-            w.page_size if w.page_size > 1 else 1,
+            max(w._draft_compact_page_size, 1),
         )
         w._rebuild_compact_draft_cache(
             req_pool_indices=rpi,
@@ -240,7 +244,8 @@ class DFlashPrepGraph:
         # replay path never consults it).
         seq_lens_cpu = self.seq_lens_cpu_buf[:bs]
         seq_lens_cpu.fill_(
-            int(w.draft_window_size) + (w.page_size if w.page_size > 1 else 0)
+            int(w.draft_window_size)
+            + (w._draft_compact_page_size if w._draft_compact_page_size > 1 else 0)
         )
         fb = ForwardBatch(
             forward_mode=ForwardMode.TARGET_VERIFY,

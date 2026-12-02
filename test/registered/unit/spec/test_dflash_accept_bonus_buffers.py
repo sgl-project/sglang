@@ -21,7 +21,7 @@ class TestAcceptBonusBuffers(CustomTestCase):
     def test_slots_alternate_and_keep_addresses(self):
         buffers = _AcceptBonusBuffers()
         first, second, third = (buffers.take(4, **_KW) for _ in range(3))
-        # accept_len is step-local and shared; the handed-off outputs alternate.
+        # num_correct_drafts is step-local and shared; the handed-off outputs alternate.
         self.assertEqual(first[0].data_ptr(), second[0].data_ptr())
         for a, b in zip(first[1:], second[1:]):
             self.assertNotEqual(a.data_ptr(), b.data_ptr())
@@ -37,9 +37,9 @@ class TestAcceptBonusBuffers(CustomTestCase):
     def test_smaller_batch_reuses_and_larger_batch_doubles(self):
         buffers = _AcceptBonusBuffers()
         buffers.take(4, **_KW)
-        accept_len = buffers.accept_len
+        num_correct_drafts = buffers.num_correct_drafts
         buffers.take(3, **_KW)
-        self.assertIs(buffers.accept_len, accept_len)
+        self.assertIs(buffers.num_correct_drafts, num_correct_drafts)
         self.assertEqual(buffers.cap, 4)
         buffers.take(5, **_KW)
         self.assertEqual(buffers.cap, 8)

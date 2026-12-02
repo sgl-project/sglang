@@ -36,6 +36,9 @@ class DFlashWorkerV2ROCm(DFlashWorkerV2):
             self._tail_graph_on and not self.use_compact_draft_cache
         )
         self._tail_graph_states: dict = {}
+        # bs -> signature captured at startup (eager capture only).
+        self._tail_graph_captured_bs: dict = {}
+        self._tail_graph_replays = 0
         self._tail_graph_pool = None
         self._tail_graph_commit_buf: Optional[torch.Tensor] = None
 
@@ -71,6 +74,15 @@ class DFlashWorkerV2ROCm(DFlashWorkerV2):
                 if 0 < int(b) <= 64 and int(b) * block_size <= max_tokens
             }
         )
+
+    def _setup_tail_graphs(self, decode_graphs_on: bool) -> None:
+        # The final decode-graph decision, including the low-memory fallback.
+        self._tail_graph_on = self._tail_graph_on and decode_graphs_on
+        self._tail_graph_eager_capture = (
+            self._tail_graph_eager_capture and decode_graphs_on
+        )
+        if self._tail_graph_eager_capture:
+            self._capture_tail_graphs()
 
     def _capture_tail_graphs(self) -> None:
         if not self._tail_graph_eager_capture:
@@ -126,44 +138,33 @@ class DFlashWorkerV2ROCm(DFlashWorkerV2):
                 sig = self._tail_graph_sig(
                     target_hidden, cache_loc, cache_loc_2d, positions
                 )
-                try:
-                    for _ in range(2):
-                        torch.cuda.synchronize()
-                        if tp_group is not None:
-                            tp_group.barrier()
-                        self._append_target_hidden_to_draft_kv_by_loc(
-                            target_hidden=target_hidden,
-                            cache_loc=cache_loc,
-                            cache_loc_2d=cache_loc_2d,
-                            positions=positions,
-                            commit_lens=commit_static,
-                        )
+                # A capture error propagates (no per-rank fallback) and fails
+                # startup on every rank instead of desynchronizing the barriers.
+                for _ in range(2):
                     torch.cuda.synchronize()
-                    graph = torch.cuda.CUDAGraph()
-                    with torch.cuda.graph(
-                        graph, pool=self._tail_graph_pool, stream=ctx.stream
-                    ):
-                        self._append_target_hidden_to_draft_kv_by_loc(
-                            target_hidden=target_hidden,
-                            cache_loc=cache_loc,
-                            cache_loc_2d=cache_loc_2d,
-                            positions=positions,
-                            commit_lens=commit_static,
-                        )
-                except Exception:
-                    logger.warning(
-                        "DFlash eager tail graph capture failed for bs=%d; "
-                        "running the eager draft-KV tail for it.",
-                        bs,
-                        exc_info=True,
+                    if tp_group is not None:
+                        tp_group.barrier()
+                    self._append_target_hidden_to_draft_kv_by_loc(
+                        target_hidden=target_hidden,
+                        cache_loc=cache_loc,
+                        cache_loc_2d=cache_loc_2d,
+                        positions=positions,
+                        commit_lens=commit_static,
                     )
-                    self._tail_graph_states[sig] = {
-                        "warm": 0,
-                        "graph": None,
-                        "failed": True,
-                    }
-                    continue
+                torch.cuda.synchronize()
+                graph = torch.cuda.CUDAGraph()
+                with torch.cuda.graph(
+                    graph, pool=self._tail_graph_pool, stream=ctx.stream
+                ):
+                    self._append_target_hidden_to_draft_kv_by_loc(
+                        target_hidden=target_hidden,
+                        cache_loc=cache_loc,
+                        cache_loc_2d=cache_loc_2d,
+                        positions=positions,
+                        commit_lens=commit_static,
+                    )
                 self._tail_graph_states[sig] = {"warm": 0, "graph": graph}
+                self._tail_graph_captured_bs[bs] = sig
                 captured.append(bs)
         torch.cuda.synchronize()
         if captured and getattr(self, "_target_tp_rank", get_parallel().tp_rank) == 0:
@@ -215,6 +216,12 @@ class DFlashWorkerV2ROCm(DFlashWorkerV2):
         st = self._tail_graph_states.get(sig)
         if st is None:
             if eager_only:
+                if bs in self._tail_graph_captured_bs:
+                    raise RuntimeError(
+                        f"DFlash tail graph for bs={bs} was captured at startup, "
+                        "but this step's inputs moved (a static buffer was "
+                        "reallocated); the captured graph would never replay."
+                    )
                 return False
             # One graph per input signature (normally one per batch size);
             # bounded so a flapping signature cannot recapture forever.
@@ -231,40 +238,32 @@ class DFlashWorkerV2ROCm(DFlashWorkerV2):
             if eager_only:
                 return False
             st["warm"] += 1
-            if st["warm"] <= 3 or st.get("failed"):
+            if st["warm"] <= 3:
                 return False
             if self._tail_graph_pool is None:
                 self._tail_graph_pool = torch.cuda.graph_pool_handle()
             commit_static.copy_(commit_lens)
             graph = torch.cuda.CUDAGraph()
-            try:
-                torch.cuda.synchronize()
-                with torch.cuda.graph(
-                    graph, pool=self._tail_graph_pool, capture_error_mode="thread_local"
-                ):
-                    self._append_target_hidden_to_draft_kv_by_loc(
-                        target_hidden=target_hidden,
-                        cache_loc=cache_loc,
-                        cache_loc_2d=cache_loc_2d,
-                        positions=positions,
-                        commit_lens=commit_static,
-                    )
-            except Exception:
-                logger.warning(
-                    "DFlash tail graph capture failed for bs=%d; "
-                    "running the eager draft-KV tail for it.",
-                    bs,
-                    exc_info=True,
+            torch.cuda.synchronize()
+            with torch.cuda.graph(
+                graph, pool=self._tail_graph_pool, capture_error_mode="thread_local"
+            ):
+                self._append_target_hidden_to_draft_kv_by_loc(
+                    target_hidden=target_hidden,
+                    cache_loc=cache_loc,
+                    cache_loc_2d=cache_loc_2d,
+                    positions=positions,
+                    commit_lens=commit_static,
                 )
-                st["failed"] = True
-                return False
             st["graph"] = graph
             if get_parallel().tp_rank == 0:
                 logger.info("Captured draft-KV tail bs=%d", bs)
             graph.replay()
+            self._tail_graph_replays += 1
             return True
         commit_static.copy_(commit_lens)
         st["graph"].replay()
+        self._tail_graph_replays += 1
         return True
 
     def _kv_fuse_store(self, attn, k, v, positions, cache_loc_2d, commit_lens) -> bool:
@@ -289,6 +288,9 @@ class DFlashWorkerV2ROCm(DFlashWorkerV2):
             and v.dtype == torch.bfloat16
             and k.dim() == 2
             and k.shape[1] == hd
+            # the fused kernel's tile is tl.arange(0, hd // 2)
+            and hd % 2 == 0
+            and (hd // 2) & (hd // 2 - 1) == 0
             and k.stride(1) == 1
             and v.stride(1) == 1
             and rope is not None
@@ -378,6 +380,6 @@ class DFlashWorkerV2ROCm(DFlashWorkerV2):
             return compact_draft_lens(
                 prefix_lens,
                 int(self.draft_window_size),
-                self.page_size if self.page_size > 1 else 1,
+                max(self._draft_compact_page_size, 1),
             )
         return super()._compact_draft_prefix_lens(prefix_lens)

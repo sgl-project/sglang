@@ -147,6 +147,8 @@ class TestDFlashWorkerPlatformHooks(CustomTestCase):
             _tail_graph_on=True,
             _tail_graph_eager_capture=True,
             _tail_graph_states={},
+            _tail_graph_captured_bs={},
+            _tail_graph_replays=0,
             _tail_graph_pool=None,
             _tail_graph_commit_buf=torch.zeros((64,), dtype=torch.int32),
         )
@@ -188,6 +190,46 @@ class TestDFlashWorkerPlatformHooks(CustomTestCase):
         # Compact-window worker skips eager startup capture.
         lazy_rocm = _worker(DFlashWorkerV2ROCm, _tail_graph_eager_capture=False)
         lazy_rocm._capture_tail_graphs()
+
+    def test_tail_graph_captured_bs_with_moved_inputs_fails_loudly(self):
+        rocm = _worker(
+            DFlashWorkerV2ROCm,
+            _tail_graph_on=True,
+            _tail_graph_eager_capture=True,
+            _tail_graph_states={},
+            _tail_graph_captured_bs={1: ("startup-signature",)},
+            _tail_graph_replays=0,
+            _tail_graph_pool=None,
+            _tail_graph_commit_buf=torch.zeros((64,), dtype=torch.int32),
+        )
+        fake_hidden = mock.MagicMock(spec=torch.Tensor)
+        fake_hidden.dim.return_value = 2
+        fake_hidden.is_cuda = True
+        fake_hidden.data_ptr.return_value = 0x2000
+        fake_hidden.shape = (8, 4)
+        fake_hidden.stride.return_value = (4, 1)
+        fake_hidden.dtype = torch.bfloat16
+        with self.assertRaisesRegex(RuntimeError, "captured at startup"):
+            rocm._replay_tail_graph(
+                target_hidden=fake_hidden,
+                cache_loc=_TAIL_KW["cache_loc"],
+                cache_loc_2d=_TAIL_KW["cache_loc_2d"],
+                positions=_TAIL_KW["positions"],
+                commit_lens=torch.tensor([3], dtype=torch.int32),
+                bs=1,
+            )
+
+    def test_tail_graphs_off_without_decode_graphs(self):
+        rocm = _worker(
+            DFlashWorkerV2ROCm,
+            _tail_graph_on=True,
+            _tail_graph_eager_capture=True,
+        )
+        with mock.patch.object(DFlashWorkerV2ROCm, "_capture_tail_graphs") as cap:
+            rocm._setup_tail_graphs(False)
+        cap.assert_not_called()
+        self.assertFalse(rocm._tail_graph_on)
+        self.assertFalse(rocm._tail_graph_eager_capture)
 
 
 if __name__ == "__main__":
