@@ -5298,14 +5298,16 @@ class DeepseekSparseAttnBackend(
             # Decode passes the full KV length; only the first top-k width
             # slots of a row hold its selected keys.
             lengths = torch.clamp(lengths, max=page_table_1.shape[1])
-        if (
-            shard_q
-            and not partial
-            and self._prims_ts_prefill_shard_q
-            and (
-                metadata.shard_q_bounds is not None
-                or rows >= _PRIMS_TS_SHARD_Q_MIN_ROWS
+        shard_q = shard_q and not partial and self._prims_ts_prefill_shard_q
+        live = 0
+        if shard_q:
+            live = (
+                metadata.shard_q_bounds[-1]
+                if metadata.shard_q_bounds is not None
+                else min(sum(metadata.dsa_extend_seq_lens_list), rows)
             )
+        if (
+            live >= _PRIMS_TS_SHARD_Q_MIN_ROWS
             # Without DCP only the peer-push exchange pays; over NCCL all-to-all
             # the row split is slower than the replicated prefill.
             and (
@@ -5321,6 +5323,7 @@ class DeepseekSparseAttnBackend(
                 layer=layer,
                 k_scale=k_scale,
                 metadata=metadata,
+                live=live,
             )
         out, lse = self._prims_ts.forward(
             q=q_all,
@@ -5401,14 +5404,47 @@ class DeepseekSparseAttnBackend(
         layer: RadixAttention,
         k_scale: float,
         metadata: DSAMetadata,
+        live: int,
     ) -> torch.Tensor:
         """Full-KV prefill split by rows instead of heads: rank r of the
         head-sharded group attends its row block with all world*H heads. The
         kernel is bound by reading each row's top-k KV, which every rank
         otherwise reads in full. q_all [rows, H, 576] E4M3 with this rank's
-        heads; returns [rows, H, 512]."""
+        heads; returns [rows, H, 512]. Only the first ``live`` rows are split;
+        DP / MLP-sync padding rows after them come back as zeros."""
         world = self._shard_q_world
         group, rank = self._shard_q_group()
+        rows = q_all.shape[0]
+        assert live <= rows, (live, rows)
+        out = self._forward_prims_ts_shard_q_live(
+            q_all[:live],
+            kv_cache,
+            indices[:live],
+            lengths[:live],
+            layer,
+            k_scale,
+            metadata,
+            world,
+            group,
+            rank,
+        )
+        if live < rows:
+            out = torch.cat([out, out.new_zeros((rows - live, *out.shape[1:]))])
+        return out
+
+    def _forward_prims_ts_shard_q_live(
+        self,
+        q_all,
+        kv_cache,
+        indices,
+        lengths,
+        layer,
+        k_scale,
+        metadata,
+        world,
+        group,
+        rank,
+    ) -> torch.Tensor:
         rows = q_all.shape[0]
         exchange = get_shard_q_exchange(group)
         if exchange is None:
@@ -5417,7 +5453,7 @@ class DeepseekSparseAttnBackend(
             )
         if metadata.shard_q_bounds is not None:
             bounds, bounds_gpu = metadata.shard_q_bounds, metadata.shard_q_bounds_gpu
-            assert bounds[-1] <= rows, (bounds[-1], rows)
+            assert bounds[-1] == rows, (bounds[-1], rows)
         else:
             per = -(-rows // world)
             bounds = [min(r * per, rows) for r in range(world + 1)]
@@ -5426,9 +5462,8 @@ class DeepseekSparseAttnBackend(
                 bounds_gpu = torch.tensor(bounds, dtype=torch.int32, device=self.device)
                 self._shard_q_even_bounds[rows] = bounds_gpu
         lo, hi = bounds[rank], bounds[rank + 1]
-        live = bounds[-1]
         q_rows = exchange.exchange_q(
-            q_all[:live],
+            q_all,
             bounds_gpu,
             max_count=max(b - a for a, b in zip(bounds, bounds[1:])),
             count=hi - lo,
@@ -5441,10 +5476,7 @@ class DeepseekSparseAttnBackend(
             sm_scale=layer.scaling,
             kv_scale=k_scale,
         )
-        out = exchange.exchange_out(out, row0=lo, rows=live)
-        if live < rows:
-            out = torch.cat([out, out.new_zeros((rows - live, *out.shape[1:]))])
-        return out
+        return exchange.exchange_out(out, row0=lo, rows=rows)
 
     def _forward_prims_ts_shard_q_nccl(
         self, q_all, indices, lengths, kv_cache, layer, k_scale, group, rank
