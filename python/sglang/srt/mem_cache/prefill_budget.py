@@ -316,6 +316,14 @@ class PrefillBudget:
                 self.ceil_paged_tokens(unfinished_input_len) + deferred_max_new_tokens
             )
 
+    def reclaim_chunk_capacity(self, max_extra: int) -> int:
+        """Additional immediate tokens a committed chunked continuation may absorb now."""
+        return max(0, min(max_extra, int(self.remaining_current)))
+
+    def commit_reclaim(self, extra_paged: int) -> None:
+        """Record immediate KV pages shifted from a committed tail into this pass."""
+        self.current_offset += extra_paged
+
 
 class SWAPrefillBudget(PrefillBudget):
     """Separate FULL/SWA partitions, including per-request SWA rings."""
@@ -560,6 +568,13 @@ class SWAPrefillBudget(PrefillBudget):
             self.swa_offset += window_rest
             if self.all_swa:
                 self.total_offset += window_rest
+
+    def reclaim_chunk_capacity(self, max_extra: int) -> int:
+        # Only safe when the continuation already owns a fixed SWA ring slot
+        # and its FULL tail was committed to total_offset.
+        if self.all_swa or not self.req_ring:
+            return 0
+        return super().reclaim_chunk_capacity(max_extra)
 
 
 class ChainPrefillBudget(PrefillBudget):
@@ -1214,6 +1229,17 @@ class ChainPrefillBudget(PrefillBudget):
         for name, _ in self.windows:
             self.window_offsets[name] += committed.window_tokens[name]
             self.window_current_offsets[name] += now.window_tokens[name]
+
+    def reclaim_chunk_capacity(self, max_extra: int) -> int:
+        if self.windows or max_extra <= 0:
+            return 0
+        return self._chunk_cap(
+            max_chunk_tokens=max_extra,
+            chunk_limit=max_extra,
+            host_hit_lengths=None,
+            state_slots=0,
+            now=True,
+        )
 
     def _load_back_demand(
         self,

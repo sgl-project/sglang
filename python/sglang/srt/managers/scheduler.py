@@ -5040,6 +5040,7 @@ class Scheduler(
         if (
             resumed_req is not None
             and resumed_req is self.chunked_req
+            and resumed_req in adder.can_run_list
             and adder.reclaim_chunked_req(resumed_req)
         ):
             # Reclaimed chunk budget finished the prompt in this pass.

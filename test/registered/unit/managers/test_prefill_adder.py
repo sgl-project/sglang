@@ -488,6 +488,48 @@ class TestPrefillAdder(CustomTestCase):
         self.assertEqual(adder.rem_chunk_tokens, 512)
         self.assertEqual(adder.log_input_tokens, 3584)
 
+    def test_shortest_prefill_reclaim_respects_remaining_current_kv_budget(self):
+        adder = self.create_shortest_prefill_adder()
+        policy = SchedulePolicy(
+            policy="shortest-prefill-first",
+            tree_cache=RadixCache.create_simulated(),
+            enable_hierarchical_cache=True,
+            enable_priority_scheduling=False,
+            schedule_low_priority_values_first=False,
+        )
+        continuation = self.create_shared_req("continuation")
+        continuation.full_untruncated_fill_ids = list(range(16384))
+        waiting = self.create_shared_req("host-miss")
+        waiting.origin_input_ids = list(range(8192))
+        waiting.full_untruncated_fill_ids = waiting.origin_input_ids
+        waiting.num_matched_prefix_tokens = 8192 - 3072
+        waiting.prefix_len = 0
+        waiting.host_hit_length = 8192 - 3072
+        waiting.best_match_node = waiting.last_node
+        waiting.needs_host_load_back.return_value = True
+        self.mock_tree_cache.init_load_back.return_value = (0, waiting.last_node)
+
+        adder.chunked_req_limit = policy.shortest_prefill_chunk_limit(
+            continuation,
+            [waiting],
+            adder.rem_chunk_tokens,
+            adder.page_size,
+            processed_tokens=0,
+        )
+        self.assertIs(adder.add_chunked_req(continuation), continuation)
+        self.assertEqual(continuation.extend_len, 1024)
+        # Simulate another admitted request consuming almost all immediate KV,
+        # leaving only 1024 tokens in remaining_current.
+        before_offset = adder.memory_budget.current_offset
+        adder.memory_budget.current_offset = (
+            adder.memory_budget._available_and_evictable() - 1024
+        )
+        self.assertFalse(adder.reclaim_chunked_req(continuation))
+        # Expansion is bounded by remaining_current (1024), not unused chunk (3072).
+        self.assertEqual(continuation.extend_len, 2048)
+        self.assertEqual(adder.memory_budget.remaining_current, 0)
+        self.assertGreater(adder.memory_budget.current_offset, before_offset)
+
     def test_shortest_prefill_preserves_memory_admission(self):
         adder = self.create_shortest_prefill_adder()
         self.mock_token_allocator.available_size.return_value = 256

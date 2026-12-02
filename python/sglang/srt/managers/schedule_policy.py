@@ -1954,23 +1954,36 @@ class PrefillAdder:
         if old_len >= cand_remaining:
             return False
         unused = min(self.rem_chunk_tokens, self.rem_input_tokens)
-        cap = min(cand_remaining, self._chunked_req_uncapped_limit, old_len + unused)
+        max_extra = min(
+            cand_remaining - old_len,
+            self._chunked_req_uncapped_limit - old_len,
+            unused,
+        )
+        if max_extra <= 0:
+            return False
+        mem_extra = self.memory_budget.reclaim_chunk_capacity(max_extra)
+        if mem_extra <= 0:
+            return False
+        cap = old_len + mem_extra
         target_len = self.floor_chunked_tokens(cap, cand_remaining)
         if target_len < cand_remaining:
-            target_len = target_len // self.page_size * self.page_size
-            if self.mamba_chunk_grid > 1:
-                target_len = target_len // self.mamba_chunk_grid * self.mamba_chunk_grid
+            align = (
+                math.lcm(self.page_size, self.mamba_chunk_grid)
+                if self.mamba_chunk_grid > 1
+                else self.page_size
+            )
+            target_len = target_len // align * align
         if target_len <= old_len:
             return False
         extra = target_len - old_len
-        delta_charge = (
-            extra
-            if self.exact_chunk_fill
-            else self.ceil_paged_tokens(target_len) - self.ceil_paged_tokens(old_len)
+        delta_paged = self.ceil_paged_tokens(target_len) - self.ceil_paged_tokens(
+            old_len
         )
-        if delta_charge > unused:
+        delta_charge = extra if self.exact_chunk_fill else delta_paged
+        if delta_charge > unused or delta_paged > mem_extra:
             return False
         req.extend_end = req.prefix_len + target_len
+        self.memory_budget.commit_reclaim(delta_paged)
         self.rem_input_tokens -= delta_charge
         self.rem_chunk_tokens -= delta_charge
         self.log_input_tokens += extra
