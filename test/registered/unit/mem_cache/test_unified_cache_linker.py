@@ -681,6 +681,30 @@ class TestLinkerDevicePrefetch(CustomTestCase):
                 assert not hit_tokens or hit_tokens // 2 in leased
                 assert reduced == reduced_sizes
 
+    def test_queue_hint_does_not_publish_a_layer_wise_hit(self):
+        cache, backend, req, allocator = self._fixture(swa=True, load_mode="layer_wise")
+        available = allocator.available_size()
+        hints = []
+        backend.hint_load = lambda rid, transfers: hints.append(
+            {t.name: t.keys for t in transfers}
+        )
+        self._enqueue(cache, req)
+        assert not hints
+        backend.supports_load_hints = True
+        self._enqueue(cache, req)
+        (candidate,) = hints
+        assert len(candidate[PoolName.KV]) == 3
+        assert candidate[PoolName.SWA] == candidate[PoolName.KV][-1:]
+        assert not cache.linker.has_hit(req.rid)
+        assert req.host_hit_length == 0
+        assert allocator.available_size() == available
+        # The eventual load must use a fresh match, even after a hint.
+        backend.restorable = [1]
+        match = cache.match_prefix(
+            MatchPrefixParams(key=RadixKey(req.origin_input_ids[:-1]), req=req)
+        )
+        assert match.host_hit_length == cache.page_size
+
     def test_prefetch_starts_load_immediately_with_default_sync_lookup(self):
         cache, backend, req, allocator = self._fixture(async_lookup=False)
         available = allocator.available_size()

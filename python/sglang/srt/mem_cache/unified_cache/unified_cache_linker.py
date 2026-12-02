@@ -269,6 +269,15 @@ class UnifiedCacheLinker(ABC):
         """Read all layers; the future completes after all device writes stop."""
         return None
 
+    supports_load_hints = False
+
+    def hint_load(self, rid: str, transfers: list[PoolTransfer]) -> None:
+        """Ask the store to probe and stage a queued request's candidate keys.
+
+        Must not block; the load itself is unaffected by the outcome.
+        """
+        return None
+
     def prefetch_direct(self, transfers: list[PoolTransfer]) -> Future[bool] | None:
         """Read all layers directly from storage, bypassing peer fanout."""
         return self.prefetch(transfers)
@@ -788,6 +797,18 @@ class UnifiedCacheLinkerWrapper:
     def prefetch(self, req: Req) -> None:
         """Stage a queued request; publish only after all ranks succeed."""
         if self.load_mode != "prefetch":
+            if (
+                self.cache_linker.supports_load_hints
+                and self.cache.pp_size == 1
+                and not self.cache.disable
+                and not req.finished()
+                and req.positional_embed_overrides is None
+            ):
+                # Capture only the candidate keys. A hint is local to this
+                # rank and must not publish a hit or enter a collective.
+                prepared = self.prepare_ingress_match(req)
+                if prepared is not None:
+                    self.cache_linker.hint_load(req.rid, prepared.transfers)
             return
         request = req.cache_request_handle
         for previous in self.prefetches:
