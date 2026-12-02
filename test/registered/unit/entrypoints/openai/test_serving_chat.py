@@ -2806,6 +2806,168 @@ class ServingChatTestCase(CustomTestCase):
                 order.append(part)
         self.assertEqual(order, ["Sure.", "<call>", " Done."])
 
+    def test_continued_qwen_tool_call_streams_arguments_before_parameter_end(self):
+        self.chat.tool_call_parser = "qwen3_coder"
+        req = ChatCompletionRequest(
+            model="x",
+            messages=[
+                {"role": "user", "content": "Say hello"},
+                {
+                    "role": "assistant",
+                    "content": "<tool_call>\n<function=speak>\n<parameter=text>\n",
+                },
+            ],
+            continue_final_message=True,
+            stream=True,
+            tools=[
+                {
+                    "type": "function",
+                    "function": {
+                        "name": "speak",
+                        "parameters": {
+                            "type": "object",
+                            "properties": {"text": {"type": "string"}},
+                        },
+                    },
+                }
+            ],
+        )
+        parsers, has_calls = {}, {}
+
+        async def parse(delta):
+            return [
+                json.loads(line.removeprefix("data: "))["choices"][0]["delta"]
+                async for line in self.chat._process_tool_call_stream(
+                    0, delta, parsers, {"meta_info": {"id": "test"}}, req, has_calls, 0
+                )
+            ]
+
+        loop = get_or_create_event_loop()
+        first = loop.run_until_complete(parse("Hello"))
+        self.assertTrue(all(not item["content"] for item in first))
+        calls = [item["tool_calls"][0]["function"] for item in first]
+        self.assertEqual(
+            [call["name"] for call in calls if call.get("name")], ["speak"]
+        )
+        args = "".join(call.get("arguments") or "" for call in calls)
+        self.assertIn("Hello", args)
+        rest = loop.run_until_complete(parse("!</parameter></function></tool_call>"))
+        args += "".join(item["tool_calls"][0]["function"]["arguments"] for item in rest)
+        self.assertEqual(json.loads(args), {"text": "Hello!"})
+        for message, continued in (
+            ({"role": "assistant", "content": req.messages[-1].content}, False),
+            ({"role": "user", "content": req.messages[-1].content}, True),
+            (
+                {
+                    "role": "assistant",
+                    "content": "<tool_call><function=f></function></tool_call>",
+                },
+                True,
+            ),
+        ):
+            other = ChatCompletionRequest(
+                model="x",
+                messages=[message],
+                tools=req.tools,
+                continue_final_message=continued,
+            )
+            self.assertEqual(self.chat._continued_tool_call(other), "")
+
+    def test_continued_qwen25_cascade_profile_streams_arguments_at_byte_boundaries(
+        self,
+    ):
+        import codecs
+
+        # Fork main calls Qwen25Detector "qwen"; the 0.5.23 MUSA image calls it "qwen25".
+        self.chat.tool_call_parser = "qwen"
+        opening = '<tool_call>\n{"name": "tts_start", "arguments": {"text": "'
+        tool = {
+            "type": "function",
+            "function": {
+                "name": "tts_start",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "text": {"type": "string"},
+                        "screen": {"type": "string"},
+                    },
+                },
+            },
+        }
+        messages = [
+            {"role": "user", "content": "What is two plus two?"},
+            {"role": "assistant", "content": opening},
+        ]
+        req = ChatCompletionRequest(
+            model="Qwen3-4B-Instruct-2507",
+            messages=messages,
+            tools=[tool],
+            continue_final_message=True,
+            tool_choice="auto",
+            stream=True,
+        )
+        parsers, has_calls, calls = {}, {}, []
+
+        async def collect(text, *, flush=False):
+            async for line in self.chat._process_tool_call_stream(
+                0,
+                text,
+                parsers,
+                {"meta_info": {"id": "test"}},
+                req,
+                has_calls,
+                0,
+                flush=flush,
+            ):
+                delta = json.loads(line.removeprefix("data: "))["choices"][0]["delta"]
+                self.assertFalse(delta.get("content"))
+                self.assertFalse(delta.get("reasoning_content"))
+                calls.extend(delta.get("tool_calls") or [])
+
+        loop = get_or_create_event_loop()
+
+        def fragments():
+            return "".join(item["function"].get("arguments") or "" for item in calls)
+
+        decoder = codecs.getincrementaldecoder("utf-8")()
+        text = '答：四。Say "four" ☺'
+        for byte in json.dumps(text, ensure_ascii=False)[1:-1].encode():
+            if chunk := decoder.decode(bytes([byte])):
+                loop.run_until_complete(collect(chunk))
+        self.assertIn("答：四。", fragments())
+        tail = '", "screen":"2 + 2 = 4"}}\n</tool_call>'
+        for i, char in enumerate(tail):
+            loop.run_until_complete(collect(char, flush=i + 1 == len(tail)))
+        self.assertEqual(
+            [item["function"]["name"] for item in calls if item.get("id")],
+            ["tts_start"],
+        )
+        self.assertEqual(json.loads(fragments()), {"text": text, "screen": "2 + 2 = 4"})
+
+        for turns, choice in (
+            ([*messages, {"role": "user", "content": "Go on"}], "auto"),
+            ([{"role": "assistant", "content": "Quote: " + opening}], "auto"),
+            (
+                [
+                    {
+                        "role": "assistant",
+                        "content": opening.replace("tts_start", "not_offered"),
+                    }
+                ],
+                "auto",
+            ),
+            (messages, "required"),
+            (messages, {"type": "function", "function": {"name": "tts_start"}}),
+        ):
+            other = ChatCompletionRequest(
+                model="m",
+                messages=turns,
+                tools=[tool],
+                tool_choice=choice,
+                continue_final_message=True,
+            )
+            self.assertEqual(self.chat._continued_tool_call(other), "")
+
     def test_template_messages_thinking_replay(self):
         from sglang.srt.entrypoints.anthropic.protocol import AnthropicMessagesRequest
         from sglang.srt.entrypoints.anthropic.serving import AnthropicServing

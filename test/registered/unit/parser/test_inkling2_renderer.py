@@ -15,6 +15,7 @@ from sglang.srt.parser.inkling_output import (
 )
 from sglang.srt.parser.inkling_renderer import (
     load_tml_renderers,
+    parse_inkling_tool_prefill,
     render_inkling_messages,
 )
 from sglang.test.ci.ci_register import register_cpu_ci
@@ -107,6 +108,138 @@ _WEATHER_TOOL = {
     "type": "function",
     "function": {"name": "weather", "parameters": {"type": "object"}},
 }
+
+
+def test_explicit_continued_tool_prefill_streams_only_its_argument():
+    opening = (
+        "<|message_model|><|content_thinking|>private<|end_message|>"
+        '<|message_model|>weather<|content_invoke_tool_json|>{"name":"weather","args":{"city":"'
+    )
+    assert parse_inkling_tool_prefill(opening, {"unoffered"}, spec="inkling2") is None
+    assert (
+        parse_inkling_tool_prefill(
+            opening.replace('"weather"', '"other"'), {"weather"}, spec="inkling2"
+        )
+        is None
+    )
+    prefill = parse_inkling_tool_prefill(opening, {"weather"}, spec="inkling2")
+    text = '海口 } "X"\\☺'
+    continued = _ids(json.dumps(text, ensure_ascii=False)[1:-1].encode())
+    end = _ids('"}}', "<|end_message|>")
+    for stream in (False, True):
+        parser = InklingOutputParser(
+            separate_reasoning=True,
+            parse_tool_calls=True,
+            spec="inkling2",
+            tool_prefill=prefill,
+            stream_prefill=stream,
+        )
+        assert parser.num_consumed_tokens == 0
+        items = []
+        for token in continued:
+            delta = parser.feed([token])
+            assert not delta.content and not delta.reasoning
+            items.extend(delta.tool_calls)
+        if stream:
+            assert "海口" in "".join(item.arguments for item in items)
+        else:
+            assert not items
+        final = parser.finish(end)
+        assert not final.content and not final.reasoning
+        items.extend(final.tool_calls)
+        assert [item.name for item in items if item.name] == ["weather"]
+        assert {item.index for item in items} == {0}
+        assert json.loads("".join(item.arguments for item in items)) == {"city": text}
+    for finish, suffix in (("abort", '"}}'), ("finish", '","bad":NaN}}')):
+        parser = InklingOutputParser(
+            separate_reasoning=True,
+            parse_tool_calls=True,
+            spec="inkling2",
+            tool_prefill=prefill,
+            stream_prefill=True,
+        )
+        started = parser.feed(continued)
+        stop = _ids(suffix) if finish == "abort" else _ids(suffix, "<|end_message|>")
+        items = started.merge(getattr(parser, finish)(stop)).tool_calls
+        with pytest.raises(json.JSONDecodeError):
+            json.loads("".join(item.arguments for item in items))
+
+
+def test_served_tool_prefill_encodes_control_tokens_and_streams_one_call(
+    serving_context, served
+):
+    from sglang.srt.entrypoints.openai.protocol import ChatCompletionRequest
+    from sglang.srt.runtime_context import get_context
+
+    adapter = _inkling2_serving(served)._encoding_adapter
+    opening = '<|message_model|>weather<|content_invoke_tool_json|>{"name":"weather","args":{"city":"'
+    messages = [
+        {"role": "user", "content": "q"},
+        {"role": "assistant", "content": opening},
+    ]
+    req = ChatCompletionRequest(
+        model="m",
+        messages=messages,
+        tools=[_WEATHER_TOOL],
+        stream=True,
+        continue_final_message=True,
+    )
+    ids = adapter.encode_messages(
+        messages=messages.copy(),
+        request=req,
+        tools=[_WEATHER_TOOL],
+        thinking=False,
+        image_data=[],
+    )
+    prefill = _ids(
+        "<|message_model|>",
+        "weather",
+        "<|content_invoke_tool_json|>",
+        '{"name":"weather","args":{"city":"',
+    )
+    assert ids[-len(prefill) :] == prefill
+    assert req.stop_token_ids == _ids("<|end_message|>")
+    state, open_calls = {}, {}
+    output = []
+
+    with get_context().override_server_args(incremental_streaming_output=True):
+        sent = 0
+        for position, chunk in enumerate(
+            [_ids("Shanghai"), _ids('"}}'), _ids("<|end_message|>")]
+        ):
+            sent += len(chunk)
+            stop = {"type": "stop", "matched": chunk[-1]} if position == 2 else None
+            lines = adapter.stream_chat_chunks(
+                content={
+                    "output_ids": chunk,
+                    "meta_info": {
+                        "id": "test",
+                        "completion_tokens": sent,
+                        "finish_reason": stop,
+                    },
+                },
+                index=0,
+                request=req,
+                created=0,
+                parser_dict=state,
+                has_tool_calls=open_calls,
+                choice_logprobs=None,
+                finish_reason_type=stop and stop["type"],
+                usage=None,
+            )
+            for line in lines:
+                delta = json.loads(line.removeprefix("data: "))["choices"][0]["delta"]
+                assert not delta.get("content") and not delta.get("reasoning_content")
+                output.extend(delta["tool_calls"])
+            args = "".join(item["function"]["arguments"] for item in output)
+            if position < 2:
+                assert "Shanghai" in args
+                with pytest.raises(json.JSONDecodeError):
+                    json.loads(args)
+    assert [item["function"].get("name") for item in output if item.get("id")] == [
+        "weather"
+    ]
+    assert json.loads(args) == {"city": "Shanghai"}
 
 
 def _message(kind, body, *, name=None, closed=True):

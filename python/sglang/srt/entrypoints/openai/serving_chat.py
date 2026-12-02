@@ -3,6 +3,7 @@ from __future__ import annotations
 import copy
 import json
 import logging
+import re
 import time
 import uuid
 from collections import OrderedDict
@@ -3076,7 +3077,7 @@ class OpenAIServingChat(OpenAIServingBase):
             ):
                 history_tool_calls_cnt = self._get_history_tool_calls_cnt(request)
                 tool_calls, text, finish_reason = self._process_tool_calls(
-                    text,
+                    self._continued_tool_call(request) + text,
                     effective_tools,
                     finish_reason,
                     request.tool_choice,
@@ -3758,6 +3759,37 @@ class OpenAIServingChat(OpenAIServingBase):
             and request.chat_template_kwargs.get(config.toggle_param) is True
         )
 
+    def _continued_tool_call(self, request: ChatCompletionRequest) -> str:
+        """Recover a native opening, not a quoted example or an earlier turn."""
+        if (
+            self.tool_call_parser not in ("qwen", "qwen3_coder")
+            or not request.continue_final_message
+            or not request.messages
+            or request.tool_choice not in (None, "auto")
+        ):
+            return ""
+        message = request.messages[-1]
+        if message.role != "assistant" or not isinstance(message.content, str):
+            return ""
+        # Only trusted structure at the start of the continued assistant turn.
+        # The incomplete JSON value is intentional; no generated content is replayed.
+        if self.tool_call_parser == "qwen":
+            opening = re.fullmatch(
+                r'<tool_call>\n\s*\{\s*"name"\s*:\s*"([\w.-]+)"\s*,\s*'
+                r'"arguments"\s*:\s*\{\s*"[\w.-]+"\s*:\s*"',
+                message.content,
+            )
+        else:
+            opening = re.fullmatch(
+                r"<tool_call>\s*<function=([\w.-]+)>\s*<parameter=[\w.-]+>\s*",
+                message.content,
+            )
+        if opening and any(
+            tool.function.name == opening[1] for tool in self._effective_tools(request)
+        ):
+            return message.content
+        return ""
+
     async def _process_tool_call_stream(
         self,
         index: int,
@@ -3780,6 +3812,7 @@ class OpenAIServingChat(OpenAIServingBase):
         """
         effective_tools = self._effective_tools(request)
         if index not in parser_dict:
+            delta = self._continued_tool_call(request) + delta
             is_required = request.tool_choice == "required" or isinstance(
                 request.tool_choice, ToolChoice
             )

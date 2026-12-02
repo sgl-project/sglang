@@ -3,8 +3,10 @@ from __future__ import annotations
 import functools
 import json
 import math
+import re
 import uuid
 from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
 from types import SimpleNamespace
 from typing import Any
 
@@ -223,6 +225,59 @@ def render_inkling_assistant_prefix(prefix: str, *, spec: str = "inkling") -> li
         tokenizer.encode_special(_special_name(CONTENT_TEXT)),
         *tokenizer.encode_ordinary(prefix),
     ]
+
+
+@dataclass(frozen=True)
+class InklingToolPrefill:
+    ids: list[int]
+    name: str
+    arguments: str
+    arguments_offset: int
+
+
+_TOOL_PREFILL = re.compile(
+    r"(?:<\|message_model\|><\|content_thinking\|>(?P<thinking>(?:(?!<\|).)*)<\|end_message\|>)?"
+    r"<\|message_model\|>(?P<header>[\w.-]+)<\|content_invoke_tool_json\|>"
+    r'(?P<payload>\s*\{\s*"name"\s*:\s*(?P<name>"(?:[^"\\]|\\.)*")\s*,\s*"args"\s*:\s*'
+    r'(?P<arguments>\{\s*"(?:[^"\\]|\\.)+"\s*:\s*"))',
+    re.DOTALL,
+)
+
+
+def parse_inkling_tool_prefill(
+    prefix: str, names: set[str], *, spec: str
+) -> InklingToolPrefill | None:
+    """Recognize only an offered call opening up to its first string value."""
+    match = _TOOL_PREFILL.fullmatch(prefix)
+    if match is None or match["header"] not in names:
+        return None
+    try:
+        payload = json.loads(match["payload"] + '"}}')
+    except ValueError:
+        return None
+    if payload["name"] != match["header"]:
+        return None
+    tokenizer = load_tml_renderers(spec).tokenizer
+    ids = []
+    if match["thinking"] is not None:
+        ids += [
+            tokenizer.encode_special("message_model"),
+            tokenizer.encode_special("content_thinking"),
+            *tokenizer.encode_ordinary(match["thinking"]),
+            tokenizer.encode_special("end_message"),
+        ]
+    ids += [
+        tokenizer.encode_special("message_model"),
+        *tokenizer.encode_ordinary(match["header"]),
+        tokenizer.encode_special("content_invoke_tool_json"),
+        *tokenizer.encode_ordinary(match["payload"]),
+    ]
+    return InklingToolPrefill(
+        ids,
+        match["header"],
+        match["arguments"],
+        match.start("arguments") - match.start("payload"),
+    )
 
 
 def _to_chat_messages(
