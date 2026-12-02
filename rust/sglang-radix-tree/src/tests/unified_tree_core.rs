@@ -10081,3 +10081,667 @@ fn overlap_context_reaches_swa_before_it_replaces_unlocked_full_ids() {
     assert!(step.actions.is_empty());
     tc.sanity_check(&[], &[]);
 }
+
+// ---------------------------------------------------------------------------
+// Bounded peel eviction (CacheInitParams::peel_xmax / peel_ymin / peel_lmin)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn parse_peel_env_value_accepts_clean_input_and_rejects_garbage() {
+    use crate::unified_tree_core::parse_peel_env_value as parse;
+    assert_eq!(parse("X", "0").unwrap(), 0);
+    assert_eq!(parse("X", "65536").unwrap(), 65536);
+    // Whitespace and empty mean unset.
+    assert_eq!(parse("X", "").unwrap(), 0);
+    assert_eq!(parse("X", "  ").unwrap(), 0);
+    assert_eq!(parse("X", " 8192 ").unwrap(), 8192);
+    // A typo must fail loudly, naming the variable and the bad value.
+    for bad in ["-1", "16k", "1.5", "0x40", "junk"] {
+        let err = parse("SGLANG_RADIX_PEEL_XMAX", bad).unwrap_err();
+        assert!(err.contains("SGLANG_RADIX_PEEL_XMAX"), "{err}");
+        assert!(err.contains(bad), "{err}");
+    }
+}
+
+#[test]
+fn parse_peel_env_switch_accepts_booleans_and_rejects_garbage() {
+    use crate::unified_tree_core::parse_peel_env_switch as parse;
+    // Empty means unset: the switch was not configured at all.
+    assert_eq!(parse("S", "").unwrap(), None);
+    assert_eq!(parse("S", "  ").unwrap(), None);
+    for on in ["1", "true", "True", "ON", "yes", " Yes "] {
+        assert_eq!(parse("S", on).unwrap(), Some(true), "{on:?}");
+    }
+    for off in ["0", "false", "False", "OFF", "no", " no "] {
+        assert_eq!(parse("S", off).unwrap(), Some(false), "{off:?}");
+    }
+    for bad in ["2", "enabled", "y", "-1", "16k"] {
+        let err = parse("SGLANG_RADIX_PEEL_ENABLED", bad).unwrap_err();
+        assert!(err.contains("SGLANG_RADIX_PEEL_ENABLED"), "{err}");
+        assert!(err.contains(bad), "{err}");
+    }
+}
+
+fn peel_core(xmax: usize, ymin: usize, lmin: usize) -> UnifiedTreeCore<Vec<i64>> {
+    UnifiedTreeCore::new(
+        CacheInitParams {
+            peel_xmax: xmax,
+            peel_ymin: ymin,
+            peel_lmin: lmin,
+            ..Default::default()
+        },
+        vec![FULL],
+    )
+}
+
+#[test]
+fn peel_splits_head_tail_and_frees_only_tail() {
+    let mut core = peel_core(
+        /* xmax = */ 2, /* ymin = */ 2, /* lmin = */ 4,
+    );
+    let root = core.arena.root();
+    let node = add_leaf(&mut core, root, vec![1, 2, 3, 4, 5, 6]);
+    let id = core.arena.node(node).id;
+    assert_eq!(core.evictable_size_(FULL), 6);
+
+    let (backup, step) = core.evict_device_leaf(id, false).unwrap();
+    assert!(backup.is_none());
+    // Only the peeled suffix (2 tokens) was released, not the whole leaf.
+    assert_eq!(step.tracker[&FULL], 2);
+    assert!(step.device_frees[&FULL][0].equal(&Tensor::from_slice(&[4i64, 5])));
+    assert_eq!(core.evictable_size_(FULL), 4);
+
+    // The kept head still serves the first four tokens with the original KV:
+    // the matched device indices are exactly the head's slice of the leaf.
+    let result = core.match_prefix(&match_params(&vec![1, 2, 3, 4, 5]));
+    assert_eq!(result.full_kv_hit_length, 4);
+    assert!(matched_device_indices(&core, &result).equal(&Tensor::from_slice(&[0i64, 1, 2, 3])));
+    core.sanity_check(&[], &[]);
+}
+
+#[test]
+fn peel_small_node_whole_evicts() {
+    let mut core = peel_core(2, 2, 4);
+    let root = core.arena.root();
+    let node = add_leaf(&mut core, root, vec![1, 2, 3]);
+    let id = core.arena.node(node).id;
+
+    let (_, step) = core.evict_device_leaf(id, false).unwrap();
+    assert_eq!(step.tracker[&FULL], 3);
+    assert_eq!(core.evictable_size_(FULL), 0);
+    assert!(core.arena.resolve(id).is_err());
+    core.sanity_check(&[], &[]);
+}
+
+#[test]
+fn peel_fragment_rule_whole_evicts() {
+    // keep = 6 - 2 = 4 < ymin = 5, so the leaf is whole-evicted instead of
+    // leaving a uselessly small head.
+    let mut core = peel_core(2, 5, 1);
+    let root = core.arena.root();
+    let node = add_leaf(&mut core, root, vec![1, 2, 3, 4, 5, 6]);
+    let id = core.arena.node(node).id;
+
+    let (_, step) = core.evict_device_leaf(id, false).unwrap();
+    assert_eq!(step.tracker[&FULL], 6);
+    assert_eq!(core.evictable_size_(FULL), 0);
+    core.sanity_check(&[], &[]);
+}
+
+#[test]
+fn peel_rounds_the_cut_to_whole_pages_and_skips_unaligned_leaves() {
+    // Page size 2, xmax 3: the cut rounds down to 2 pages' worth (2 tokens).
+    let mut core = UnifiedTreeCore::new(
+        CacheInitParams {
+            page_size: 2,
+            peel_xmax: 3,
+            peel_ymin: 2,
+            peel_lmin: 2,
+            ..Default::default()
+        },
+        vec![FULL],
+    );
+    let root = core.arena.root();
+    let node = add_leaf(&mut core, root, vec![1, 2, 3, 4, 5, 6]);
+    let id = core.arena.node(node).id;
+    let (_, step) = core.evict_device_leaf(id, false).unwrap();
+    assert_eq!(step.tracker[&FULL], 2);
+    assert_eq!(core.evictable_size_(FULL), 4);
+    core.sanity_check(&[], &[]);
+
+    // A page-unaligned leaf is never peeled: whole eviction.
+    let mut core = UnifiedTreeCore::new(
+        CacheInitParams {
+            page_size: 2,
+            peel_xmax: 2,
+            peel_ymin: 2,
+            peel_lmin: 2,
+            ..Default::default()
+        },
+        vec![FULL],
+    );
+    let root = core.arena.root();
+    let node = add_leaf(&mut core, root, vec![1, 2, 3, 4, 5]);
+    let id = core.arena.node(node).id;
+    let (_, step) = core.evict_device_leaf(id, false).unwrap();
+    assert_eq!(step.tracker[&FULL], 5);
+    core.sanity_check(&[], &[]);
+}
+
+#[test]
+fn peel_disabled_by_default_matches_full_eviction() {
+    let mut core = core();
+    let root = core.arena.root();
+    let node = add_leaf(&mut core, root, vec![1, 2, 3, 4, 5, 6]);
+    let id = core.arena.node(node).id;
+
+    let (_, step) = core.evict_device_leaf(id, false).unwrap();
+    assert_eq!(step.tracker[&FULL], 6);
+    assert_eq!(core.evictable_size_(FULL), 0);
+    core.sanity_check(&[], &[]);
+}
+
+#[test]
+fn peel_head_re_admitted_within_the_same_walk() {
+    let mut core = peel_core(2, 2, 4);
+    let leaf = core
+        .insert(&insert_params(
+            &vec![1, 2, 3, 4, 5, 6],
+            &[10, 11, 12, 13, 14, 15],
+        ))
+        .last_device_node_id
+        .expect("inserted device node");
+
+    // A budget far above the single cut: the walk cursor transfers to the
+    // fresh head on peel, so once the tail's eviction runs the head is
+    // re-admitted and popped again within the SAME walk. (The pre-fix
+    // behavior -- head stranded out of the heap snapshot until the next
+    // walk -- starved evict_for_alloc and OOMed the allocator.)
+    core.evict_device_start(FULL, 10);
+    let (candidate, step) = core.evict_device_next_node(FULL, &HashMap::new());
+    assert!(step.device_frees.is_empty());
+    assert_eq!(candidate, Some(leaf));
+    let (_, freed) = core.evict_device_leaf(leaf, false).unwrap();
+    assert_eq!(freed.tracker[&FULL], 2);
+
+    let head = core
+        .match_prefix(&match_params(&vec![1, 2, 3, 4]))
+        .best_match_node_id;
+    let (again, _) = core.evict_device_next_node(FULL, &HashMap::new());
+    assert_eq!(
+        again,
+        Some(head),
+        "the peeled head must be re-admitted mid-walk after the tail's eviction"
+    );
+    // len == lmin still peels (strict lower bound), keeping len - xmax = 2.
+    let (_, freed2) = core.evict_device_leaf(again.unwrap(), false).unwrap();
+    assert_eq!(freed2.tracker[&FULL], 2);
+    core.evict_device_end(FULL);
+    assert_eq!(core.evictable_size_(FULL), 2);
+    core.sanity_check(&[], &[]);
+}
+
+#[test]
+fn peel_head_reenters_the_next_walk() {
+    let mut core = peel_core(2, 2, 4);
+    let leaf = core
+        .insert(&insert_params(
+            &vec![1, 2, 3, 4, 5, 6],
+            &[10, 11, 12, 13, 14, 15],
+        ))
+        .last_device_node_id
+        .expect("inserted device node");
+
+    // Walk one: peel the tail off.
+    core.evict_device_start(FULL, 10);
+    let (candidate, _) = core.evict_device_next_node(FULL, &HashMap::new());
+    assert_eq!(candidate, Some(leaf));
+    let (_, freed) = core.evict_device_leaf(leaf, false).unwrap();
+    assert_eq!(freed.tracker[&FULL], 2);
+    core.evict_device_end(FULL);
+
+    // The surviving head re-enters the next walk and is chewed again:
+    // len == lmin still peels (strict lower bound), keeping len - xmax = 2.
+    let head = core
+        .match_prefix(&match_params(&vec![1, 2, 3, 4]))
+        .best_match_node_id;
+    core.evict_device_start(FULL, 10);
+    let (candidate, _) = core.evict_device_next_node(FULL, &HashMap::new());
+    assert_eq!(candidate, Some(head));
+    let (_, freed) = core.evict_device_leaf(head, false).unwrap();
+    assert_eq!(freed.tracker[&FULL], 2);
+    core.evict_device_end(FULL);
+
+    // ...until the leftover head (len 2) falls under lmin and drops whole:
+    // a 6-token leaf is fully evicted across three walks, 2 + 2 + 2.
+    let head2 = core
+        .match_prefix(&match_params(&vec![1, 2]))
+        .best_match_node_id;
+    core.evict_device_start(FULL, 10);
+    let (candidate, _) = core.evict_device_next_node(FULL, &HashMap::new());
+    assert_eq!(candidate, Some(head2));
+    let (_, freed) = core.evict_device_leaf(head2, false).unwrap();
+    assert_eq!(freed.tracker[&FULL], 2);
+    core.evict_device_end(FULL);
+    assert_eq!(core.evictable_size_(FULL), 0);
+    core.sanity_check(&[], &[]);
+}
+
+#[test]
+fn peel_backed_leaf_demotes_only_tail_and_keeps_head_backed() {
+    let mut tc = peel_core(2, 2, 4);
+    tc.insert(&insert_params(
+        &vec![1, 2, 3, 4, 5, 6],
+        &[10, 11, 12, 13, 14, 15],
+    ));
+    let leaf = tc
+        .match_prefix(&match_params(&vec![1, 2, 3, 4, 5, 6]))
+        .best_match_node_id;
+    tc.commit_backup(
+        leaf,
+        Tensor::from_slice(&[100i64, 101, 102, 103, 104, 105]),
+        HashMap::new(),
+    )
+    .expect("live test node");
+    tc.mark_write_through_pending(vec![leaf], leaf)
+        .expect("live test node");
+    tc.finish_write_through(vec![leaf], leaf)
+        .expect("live test node");
+
+    let (backup, step) = tc.evict_device_leaf(leaf, false).unwrap();
+    assert!(backup.is_none());
+    assert_eq!(step.tracker[&FULL], 2);
+
+    // The head keeps both its device value and its host backup...
+    let head_id = tc
+        .match_prefix(&match_params(&vec![1, 2, 3, 4]))
+        .best_match_node_id;
+    let head = tc.arena.resolve(head_id).expect("live test node");
+    let head_node = tc.arena.node(head);
+    assert!(head_node.has_device_value(FULL));
+    assert!(head_node.backuped());
+    assert!(
+        head_node
+            .host_value(FULL)
+            .equal(&Tensor::from_slice(&[100i64, 101, 102, 103]))
+    );
+    assert_eq!(tc.evictable_size_(FULL), 4);
+
+    // ...and the demoted tail keeps its host copy loadable: the split must
+    // not lose or duplicate host coverage.
+    let tail = *tc
+        .arena
+        .node(head)
+        .children
+        .values()
+        .next()
+        .expect("peeled tail survives as the head's child");
+    let (kv_xfer, comp_xfers) = tc
+        .build_load_back_spec(tc.arena.node(tail).id, /* req = */ None)
+        .expect("live test node");
+    assert!(comp_xfers.is_empty());
+    assert!(
+        kv_xfer
+            .host_indices
+            .unwrap()
+            .equal(&Tensor::from_slice(&[104i64, 105]))
+    );
+    tc.sanity_check(&[], &[]);
+}
+
+#[test]
+fn peel_skips_buffer_only_host_mode() {
+    let mut core = peel_core(2, 2, 4);
+    let root = core.arena.root();
+    let node = add_leaf(&mut core, root, vec![1, 2, 3, 4, 5, 6]);
+    let id = core.arena.node(node).id;
+
+    core.is_host_memory_buffer_only = true;
+    let (_, step) = core.evict_device_leaf(id, false).unwrap();
+    assert_eq!(step.tracker[&FULL], 6);
+    assert_eq!(core.evictable_size_(FULL), 0);
+    core.sanity_check(&[], &[]);
+}
+
+#[test]
+fn peel_randomized_prefix_and_ledger_invariants() {
+    let mut tc = peel_core(3, 2, 3);
+    let mut lcg: u64 = 0x2026_1125;
+    let mut rand = move || {
+        lcg = lcg
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1_442_695_040_888_963_407);
+        (lcg >> 33) as usize
+    };
+
+    let mut keys: Vec<Vec<i64>> = Vec::new();
+    for _ in 0..400 {
+        if rand() % 10 < 6 {
+            // Insert a key that shares prefixes with earlier ones.
+            let len = 1 + rand() % 8;
+            let key: Vec<i64> = (0..len).map(|i| ((rand() % 4) + i) as i64).collect();
+            let value: Vec<i64> = key.iter().map(|k| k + 100).collect();
+            tc.insert(&insert_params(&key, &value));
+            keys.push(key);
+        } else if tc.evictable_size_(FULL) > 0 {
+            // Run a small eviction walk, peeling as it goes.
+            let budget = 1 + rand() % 4;
+            tc.evict_device_start(FULL, budget);
+            let mut freed = 0;
+            while freed < budget {
+                let (candidate, _) = tc.evict_device_next_node(FULL, &HashMap::new());
+                let Some(victim) = candidate else {
+                    break;
+                };
+                let victim_len = tc
+                    .arena
+                    .node(tc.arena.resolve(victim).expect("live test node"))
+                    .key
+                    .atom_len();
+                let (_, step) = tc.evict_device_leaf(victim, false).unwrap();
+                let step_freed = step.tracker[&FULL];
+                freed += step_freed;
+                // Each step either peels (bounded by peel_xmax) or whole-drops
+                // a leaf too small to peel (lmin / fragment-rule fallback),
+                // freeing exactly the victim's length by design.
+                assert!(step_freed == victim_len || step_freed <= 3);
+            }
+            tc.evict_device_end(FULL);
+        }
+        tc.sanity_check(&[], &[]);
+    }
+
+    // Every surviving prefix match stays internally consistent: the device
+    // indices cover exactly the reported hit length.
+    for key in keys.iter().step_by(7) {
+        let result = tc.match_prefix(&match_params(key));
+        let indices = matched_device_indices(&tc, &result);
+        assert_eq!(indices.numel(), result.full_kv_hit_length);
+    }
+    tc.sanity_check(&[], &[]);
+}
+
+// ==== Peel × multi-component coverage (MLA/DSA rides FULL; SWA/Mamba hybrids) ====
+//
+// The peel unit tests above run [FULL]-only cores, and the SWA/Mamba
+// randomized sequences run with peel disabled (default peel_xmax = 0). These
+// tests close that gap: hybrid component sets with peel knobs active, driven
+// through the same randomized op sequence with an unbounded eviction budget so
+// every evictable leaf passes through evict_device_leaf (and thus peel)
+// between sanity checks.
+
+fn run_peel_random_op_sequence(mut tc: UnifiedTreeCore<Vec<i64>>, page: usize, mamba: bool) {
+    let cts: Vec<ComponentType> = tc.components.iter().map(|c| c.component_type()).collect();
+    let mut rng = 0x0DDBA11BAB1E5C0Du64;
+    let mut kv_next = 1000i64;
+    let mut mamba_next = 1i64;
+    for step in 0..600 {
+        let depth = page * (1 + (xorshift64(&mut rng) % 4) as usize);
+        let key: Vec<i64> = (0..depth)
+            .map(|_| 1 + (xorshift64(&mut rng) % 5) as i64)
+            .collect();
+        match xorshift64(&mut rng) % 4 {
+            0 => {
+                tc.insert(&sequence_insert_params(
+                    &key,
+                    0,
+                    &mut kv_next,
+                    &mut mamba_next,
+                    mamba,
+                ));
+            }
+            1 => {
+                let first = tc.match_prefix(&match_params(&key)).device_prefix_len;
+                let second = tc.match_prefix(&match_params(&key)).device_prefix_len;
+                assert_eq!(first, second);
+            }
+            2 => {
+                let anchor = tc.match_prefix(&match_params(&key)).best_match_node_id;
+                let lock = tc
+                    .inc_lock_ref(anchor, ComponentSet::EMPTY)
+                    .expect("live match anchor");
+                let params = lock.to_dec_params();
+                tc.dec_lock_ref(anchor, &params, /* skip_swa = */ false)
+                    .expect("live match anchor");
+            }
+            _ => {
+                let matched = tc.match_prefix(&match_params(&key));
+                let anchor = matched.best_match_node_id;
+                let matched_len = matched.device_prefix_len;
+                let lock = tc
+                    .inc_lock_ref(anchor, ComponentSet::EMPTY)
+                    .expect("live match anchor");
+                tc.insert(&sequence_insert_params(
+                    &key,
+                    matched_len,
+                    &mut kv_next,
+                    &mut mamba_next,
+                    mamba,
+                ));
+                let params = lock.to_dec_params();
+                tc.dec_lock_ref(anchor, &params, /* skip_swa = */ false)
+                    .expect("live match anchor");
+            }
+        }
+        if step % 8 == 7 {
+            for &ct in &cts {
+                let mut tracker: HashMap<ComponentType, usize> =
+                    cts.iter().map(|&c| (c, 0)).collect();
+                let mut device_frees = HashMap::new();
+                let mut host_frees = HashMap::new();
+                tc.evict_device_start(ct, /* request_cnt = */ 1_000_000);
+                loop {
+                    let (next, step_result) = tc.evict_device_next_node(ct, &tracker);
+                    accumulate_step(
+                        step_result,
+                        &mut tracker,
+                        &mut device_frees,
+                        &mut host_frees,
+                    );
+                    let Some(leaf) = next else { break };
+                    let (_, evict_result) = tc
+                        .evict_device_leaf(leaf, /* is_write_back = */ false)
+                        .expect("live eviction candidate");
+                    accumulate_step(
+                        evict_result,
+                        &mut tracker,
+                        &mut device_frees,
+                        &mut host_frees,
+                    );
+                }
+                tc.evict_device_end(ct);
+            }
+        }
+        tc.sanity_check(&[], &[]);
+    }
+}
+
+#[test]
+fn random_op_sequence_holds_on_a_peeled_paged_swa_core() {
+    let tc = UnifiedTreeCore::<Vec<i64>>::new(
+        CacheInitParams {
+            page_size: 2,
+            swa_sliding_window_size: Some(8),
+            peel_xmax: 4,
+            peel_ymin: 2,
+            peel_lmin: 4,
+            ..CacheInitParams::default()
+        },
+        vec![FULL, SWA],
+    );
+    run_peel_random_op_sequence(tc, 2, /* mamba = */ false);
+}
+
+#[test]
+fn random_op_sequence_holds_on_a_peeled_mamba_core() {
+    let tc = UnifiedTreeCore::<Vec<i64>>::new(
+        CacheInitParams {
+            page_size: 1,
+            mamba_cache_chunk_size: Some(256),
+            peel_xmax: 3,
+            peel_ymin: 1,
+            peel_lmin: 3,
+            ..CacheInitParams::default()
+        },
+        vec![FULL, MAMBA],
+    );
+    run_peel_random_op_sequence(tc, 1, /* mamba = */ true);
+}
+
+#[test]
+fn random_op_sequence_holds_on_a_peeled_swa_mamba_core() {
+    let tc = UnifiedTreeCore::<Vec<i64>>::new(
+        CacheInitParams {
+            page_size: 1,
+            swa_sliding_window_size: Some(8),
+            mamba_cache_chunk_size: Some(256),
+            peel_xmax: 3,
+            peel_ymin: 1,
+            peel_lmin: 3,
+            ..CacheInitParams::default()
+        },
+        vec![FULL, SWA, MAMBA],
+    );
+    run_peel_random_op_sequence(tc, 1, /* mamba = */ true);
+}
+
+#[test]
+fn peel_on_mamba_hybrid_keeps_head_full_kv_and_strips_head_mamba() {
+    let mut tc = UnifiedTreeCore::<Vec<i64>>::new(
+        CacheInitParams {
+            page_size: 1,
+            // Small chunk so the checkpoint grid (lcm(2, 1) = 2) divides the
+            // kept head and the mamba branching point is visible.
+            mamba_cache_chunk_size: Some(2),
+            peel_xmax: 2,
+            peel_ymin: 2,
+            peel_lmin: 4,
+            ..CacheInitParams::default()
+        },
+        vec![FULL, MAMBA],
+    );
+    let key: Vec<i64> = vec![1, 2, 3, 4, 5, 6];
+    let mut kv_next = 100i64;
+    let mut mamba_next = 1i64;
+    tc.insert(&sequence_insert_params(
+        &key,
+        0,
+        &mut kv_next,
+        &mut mamba_next,
+        true,
+    ));
+    let leaf = tc.match_prefix(&match_params(&key)).best_match_node_id;
+
+    // The leaf holds both a FULL value and a MAMBA state before the peel.
+    let (_, step) = tc.evict_device_leaf(leaf, false).unwrap();
+    // Peel released only the tail's 2 FULL tokens.
+    assert_eq!(step.tracker[&FULL], 2);
+    assert_eq!(tc.evictable_size_(FULL), 4);
+
+    // The all-component prefix breaks at the head: mamba is leaf-only and a
+    // split cannot derive a mid-key recurrent state, so no mamba value
+    // anchors the head and the hybrid match yields no all-device prefix.
+    let result = tc.match_prefix(&match_params(&vec![1, 2, 3, 4]));
+    assert_eq!(result.device_prefix_len, 0);
+    // The FULL-KV hit still spans the kept head's KV...
+    assert_eq!(result.full_kv_hit_length, 4);
+    // ...and the mamba component reports a checkpoint-grid-aligned branching
+    // point there: the request reuses the head's FULL KV while recomputing
+    // the mamba state from its latest anchor.
+    assert_eq!(result.mamba_branching_seqlen, Some(4));
+
+    // ...and, per the leaf-only mamba contract, the internal head carries no
+    // mamba device value (the split strips it; the tail's state was freed with
+    // the tail).
+    let head = tc
+        .arena
+        .resolve(result.last_device_node_id)
+        .expect("live head node");
+    assert!(!tc.arena.node(head).has_device_value(MAMBA));
+
+    tc.sanity_check(&[], &[]);
+}
+
+// ==== Peel x joint Full/SWA eviction walk ====
+//
+// The joint walk re-admits a FULL victim's parent through last_full_parent.
+// Peeling splits the victim, so the node that becomes the D-leaf once the
+// tail is gone is the fresh head, not the pre-split parent; peel_split_
+// must transfer the cursor or the joint heap dries up with the head still
+// resident (the same stranding the per-component walk cursors guard
+// against). The leaf also carries a live SWA window (insert alone never
+// stores one), so the walk's SWA side runs for real: victims follow the
+// canonical strip sequence (evict_device_next_node(SWA) request ->
+// finish_swa_state_eviction), the peel splits redistribute the SWA window
+// across head and tail, and the per-component SWA cursor re-admits the
+// fragments. The walk must drain both sides completely.
+
+#[test]
+fn joint_walk_drains_peeled_leaves_and_re_admits_the_head() {
+    let mut tc = UnifiedTreeCore::<Vec<i64>>::new(
+        CacheInitParams {
+            page_size: 1,
+            swa_sliding_window_size: Some(8),
+            joint_lru: true,
+            peel_xmax: 2,
+            peel_ymin: 2,
+            peel_lmin: 4,
+            ..CacheInitParams::default()
+        },
+        vec![FULL, SWA],
+    );
+    let key: Vec<i64> = vec![1, 2, 3, 4, 5, 6];
+    let mut kv_next = 100i64;
+    let mut mamba_next = 1i64;
+    // One insert; the leaf comes from its return value — a match walk cannot
+    // reach the leaf, because with no SWA value in the tree yet the SWA
+    // validator stops every match at the root.
+    let leaf = tc
+        .insert(&sequence_insert_params(
+            &key,
+            0,
+            &mut kv_next,
+            &mut mamba_next,
+            false,
+        ))
+        .last_device_node_id
+        .expect("inserted device node");
+    assert_eq!(tc.evictable_size_(FULL), 6);
+    let idx = tc.arena.resolve(leaf).expect("live leaf node");
+    // Give the leaf a live SWA device value (only set_component_device_value
+    // stores one; insert never does).
+    let len = tc.arena.node(idx).key.atom_len();
+    tc.set_component_device_value(
+        tc.arena.node(idx).id,
+        SWA,
+        Tensor::from_slice(&vec![0i64; len]),
+    )
+    .expect("live test node");
+
+    tc.start_joint_eviction();
+    let mut freed = 0usize;
+    while let Some((component, victim)) = tc.next_joint_eviction_victim() {
+        if component == FULL {
+            let (_, step) = tc.evict_device_leaf(victim, false).unwrap();
+            freed += step.tracker.get(&FULL).copied().unwrap_or(0);
+        } else {
+            // Canonical SWA strip: request the pending internal backup (this
+            // advances the SWA walk and re-admits split fragments), then
+            // finish whatever node it reports.
+            let (_, step) = tc.evict_device_next_node(SWA, &HashMap::new());
+            if let Some(pending) = step.swa_backup_node_id {
+                tc.finish_swa_state_eviction(pending);
+            }
+        }
+    }
+    tc.end_joint_eviction();
+
+    // Every FULL token left the device through the joint walk, heads
+    // included: 6 = 2 (first cut's tail) + 2 (second cut's tail) + 2
+    // (sub-lmin head, whole-evicted).
+    assert_eq!(freed, 6);
+    assert_eq!(tc.evictable_size_(FULL), 0);
+    // The SWA side drained too: no device window entries survive.
+    assert!(tc.device_lru_list(SWA).get_lru_no_lock(&tc.arena).is_none());
+    tc.sanity_check(&[], &[]);
+}
