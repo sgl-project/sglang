@@ -1,3 +1,4 @@
+import asyncio
 import os
 import threading
 import unittest
@@ -37,6 +38,7 @@ class TestBaseProcessorConfigExtraction(CustomTestCase):
         mm_processor_worker_num=0,
         mm_io_worker_num=0,
         image_processor=None,
+        mm_preprocessing_device="auto",
     ):
         """Create a BaseMultimodalProcessor via the real __init__ with mocked deps."""
         from sglang.srt.multimodal.processors.base_processor import (
@@ -52,6 +54,7 @@ class TestBaseProcessorConfigExtraction(CustomTestCase):
             tokenizer_worker_num=1,
             trust_mm_content_hashes=False,
             media_url_max_file_size_mb=64,
+            mm_preprocessing_device=mm_preprocessing_device,
         )
         override.install()
         self.addCleanup(override.restore)
@@ -125,6 +128,48 @@ class TestBaseProcessorConfigExtraction(CustomTestCase):
             )
         self.assertEqual(proc.mm_processor_worker_num, 1)
         self.assertIsNone(proc.mm_processor_executor)
+
+    def test_cpu_preprocessing_decodes_on_cpu_and_keeps_two_workers(self):
+        """nvJPEG and torchcodec would allocate on the GPU that CPU
+        preprocessing keeps free, and CPU work no longer contends with the
+        scheduler for that GPU."""
+        from transformers import BaseImageProcessor
+
+        from sglang.srt.multimodal.processors.base_processor import (
+            MultimodalSpecialTokens,
+        )
+
+        tokens = MultimodalSpecialTokens(
+            image_token="<image>", video_token="<video>"
+        ).build(None)
+        image = SimpleNamespace(mode="RGB", load=lambda: None)
+        mixin = "sglang.srt.multimodal.multimodal_processor_mixin"
+        for setting, decode_on_gpu, workers in (("auto", True, 1), ("cpu", False, 2)):
+            with self.subTest(setting=setting):
+                with self._patch_platform(cuda_alike=True, device_type="cuda"):
+                    proc = self._make_processor(
+                        {},
+                        image_processor=MagicMock(spec=BaseImageProcessor),
+                        mm_preprocessing_device=setting,
+                    )
+                self.addCleanup(proc.shutdown)
+                self.assertEqual(proc.mm_processor_worker_num, workers)
+                with (
+                    patch(
+                        f"{mixin}.load_image", return_value=(image, None)
+                    ) as load_image,
+                    patch(f"{mixin}.load_video", return_value="frames") as load_video,
+                ):
+                    asyncio.run(
+                        proc.fast_load_mm_data(
+                            prompt="<image><video>",
+                            multimodal_tokens=tokens,
+                            image_data=["img"],
+                            video_data=["clip"],
+                        )
+                    )
+                load_image.assert_called_once_with("img", decode_on_gpu)
+                load_video.assert_called_once_with("clip", use_gpu=decode_on_gpu)
 
 
 class TestStreamOrderedMmFeaturePool(CustomTestCase):

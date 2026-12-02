@@ -13,11 +13,20 @@ _is_npu = is_npu()
 _is_xpu = is_xpu()
 
 
+def _preprocessing_forced_onto_cpu(
+    *, rl_on_policy_target: Optional[str], mm_preprocessing_device: str
+) -> bool:
+    return (
+        _is_cpu or rl_on_policy_target is not None or mm_preprocessing_device == "cpu"
+    )
+
+
 def preprocessing_competes_with_the_scheduler(
     processor,
     *,
     disable_fast_image_processor: bool,
     rl_on_policy_target: Optional[str],
+    mm_preprocessing_device: str,
 ) -> bool:
     """Whether image preprocessing contends with the serving accelerator.
 
@@ -25,7 +34,10 @@ def preprocessing_competes_with_the_scheduler(
     the same accelerator as the scheduler. A second preprocessing worker there
     adds device contention rather than CPU preprocessing parallelism.
     """
-    if _is_cpu or rl_on_policy_target is not None:
+    if _preprocessing_forced_onto_cpu(
+        rl_on_policy_target=rl_on_policy_target,
+        mm_preprocessing_device=mm_preprocessing_device,
+    ):
         return False
     if disable_fast_image_processor:
         return False
@@ -63,11 +75,20 @@ def resolve_auto_mm_processor_worker_num(
 
 
 def fast_image_processor_device(
-    processor, *, base_gpu_id: int, rl_on_policy_target: Optional[str]
+    processor,
+    *,
+    base_gpu_id: int,
+    rl_on_policy_target: Optional[str],
+    mm_preprocessing_device: str,
 ) -> Optional[str]:
     """The device for the fast image processor, or None to leave it unset."""
-    if _is_cpu or rl_on_policy_target is not None:
+    if _preprocessing_forced_onto_cpu(
+        rl_on_policy_target=rl_on_policy_target,
+        mm_preprocessing_device=mm_preprocessing_device,
+    ):
         return "cpu"
+    if mm_preprocessing_device == "cuda":
+        return f"cuda:{base_gpu_id}"
     if _is_xpu:
         return "xpu"
     if _is_npu:
