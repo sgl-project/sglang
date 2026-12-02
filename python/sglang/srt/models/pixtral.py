@@ -52,7 +52,8 @@ from sglang.srt.managers.req_types import MultimodalDataItem, MultimodalInputs
 from sglang.srt.model_loader.weight_utils import default_weight_loader
 from sglang.srt.models.mistral import MistralForCausalLMMistralFormat
 from sglang.srt.models.mistral_large_3 import MistralLarge3ForCausalLM
-from sglang.srt.runtime_context import get_exec
+from sglang.srt.multimodal.mm_utils import get_dp_encoder_lb_assignment
+from sglang.srt.runtime_context import get_exec, get_mm, get_parallel
 
 PATCH_MERGE = "patch_merge"
 
@@ -66,6 +67,12 @@ def _use_grouped_vit_attention() -> bool:
         envs.SGLANG_ENABLE_PIXTRAL_GROUPED_VIT.get()
         and not get_exec().deterministic.enable_deterministic_inference
     )
+
+
+def _use_dp_vit_encoder() -> bool:
+    # The encoder is replicated (plain nn.Linear), so data parallelism only
+    # shards the images over the attention-TP group.
+    return get_mm().mm_enable_dp_encoder and get_parallel().attn_tp_size > 1
 
 
 # Vision encoder
@@ -151,7 +158,9 @@ class PixtralForConditionalGeneration(nn.Module):
             )
 
         self.vision_encoder = VisionTransformer(
-            self.vision_args, grouped_attention=_use_grouped_vit_attention()
+            self.vision_args,
+            grouped_attention=_use_grouped_vit_attention(),
+            dp_encoder=_use_dp_vit_encoder(),
         )
 
         if self.vision_args.add_pre_mm_projector_layer_norm:
@@ -372,7 +381,12 @@ def get_sub_grids(
 
 
 class VisionTransformer(nn.Module):
-    def __init__(self, args: VisionEncoderArgs, grouped_attention: bool = False):
+    def __init__(
+        self,
+        args: VisionEncoderArgs,
+        grouped_attention: bool = False,
+        dp_encoder: bool = False,
+    ):
         super().__init__()
         self.args = args
         self.patch_conv = Conv2dLayer(
@@ -389,6 +403,7 @@ class VisionTransformer(nn.Module):
         assert head_dim % 2 == 0, "ROPE requires even head_dim"
         self._freqs_cis: torch.Tensor | None = None
         self.grouped_attention = grouped_attention
+        self.dp_encoder = dp_encoder
         self._grouped_logged = False
 
     @property
@@ -431,8 +446,17 @@ class VisionTransformer(nn.Module):
                 all tokens of all images of shape (N_toks, D)
         """
         patch_embeds_list = [self.patch_conv(img.to(self.dtype)) for img in images]
-        # An item holding several stacked images (B > 1) keeps the masked path.
-        if self.grouped_attention and all(p.shape[0] == 1 for p in patch_embeds_list):
+        # An item holding several stacked images (B > 1) keeps the masked path,
+        # replicated; a lone image stays replicated too.
+        one_image_each = all(p.shape[0] == 1 for p in patch_embeds_list)
+        if self.dp_encoder and one_image_each and len(patch_embeds_list) > 1:
+            return self._forward_dp(patch_embeds_list)
+        return self._encode(patch_embeds_list, one_image_each=one_image_each)
+
+    def _encode(
+        self, patch_embeds_list: list[torch.Tensor], one_image_each: bool
+    ) -> torch.Tensor:
+        if self.grouped_attention and one_image_each:
             return self._forward_grouped(patch_embeds_list)
 
         patch_embeds = [p.flatten(2).permute(0, 2, 1) for p in patch_embeds_list]
@@ -481,6 +505,38 @@ class VisionTransformer(nn.Module):
             y = self.transformer(x, mask=None, freqs_cis=freqs_cis)
             for j, i in enumerate(idx):
                 outs[i] = y[j]
+        return torch.cat(outs, dim=0).unsqueeze(0)
+
+    def _forward_dp(self, patch_embeds_list: list[torch.Tensor]) -> torch.Tensor:
+        # Each attention-TP rank encodes a patch-balanced share of the images and
+        # one all-gather, padded to the largest share, restores all of them.
+        # Every rank of the group must see the same image list.
+        parallel = get_parallel()
+        tp_size, tp_rank = parallel.attn_tp_size, parallel.attn_tp_rank
+        patches = [p.shape[-2] * p.shape[-1] for p in patch_embeds_list]
+        order, counts, loads = get_dp_encoder_lb_assignment(
+            sizes=patches, num_gpus=tp_size
+        )
+        bounds = [0, *itertools.accumulate(counts)]
+        mine = order[bounds[tp_rank] : bounds[tp_rank + 1]]
+
+        hidden = self.args.hidden_size
+        max_len = max(loads)
+        local = patch_embeds_list[0].new_empty((max_len, hidden))
+        if mine:
+            encoded = self._encode(
+                [patch_embeds_list[i] for i in mine], one_image_each=True
+            )[0]
+            local[: encoded.shape[0]] = encoded
+        gathered = parallel.attn_tp_group.all_gather(local, dim=0)
+        gathered = gathered.view(tp_size, max_len, hidden)
+
+        outs: list[Optional[torch.Tensor]] = [None] * len(patch_embeds_list)
+        for rank in range(tp_size):
+            offset = 0
+            for i in order[bounds[rank] : bounds[rank + 1]]:
+                outs[i] = gathered[rank, offset : offset + patches[i]]
+                offset += patches[i]
         return torch.cat(outs, dim=0).unsqueeze(0)
 
 

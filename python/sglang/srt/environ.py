@@ -2069,6 +2069,10 @@ class Envs:
     # Mistral-format Pixtral ViT: attend within each image (same-size images
     # batched, no mask) instead of one masked attention over all images' patches.
     SGLANG_ENABLE_PIXTRAL_GROUPED_VIT = EnvBool(False)
+    # Encode the image items of every request in a prefill batch in one ViT call,
+    # HIP/XPU and multi-run image items included; only for allowed encoders
+    # (mm_schedule._supports_cross_request_image_batch: Pixtral, grouped attention).
+    SGLANG_ENABLE_CROSS_REQUEST_IMAGE_VIT_BATCH = EnvBool(False)
     SGLANG_MM_SKIP_COMPUTE_HASH = EnvBool(False)
     # Name every media identity of a request in its KV namespace, even those its
     # padded prompt binds; requests then share KV only with identical media lists.
