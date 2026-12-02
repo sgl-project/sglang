@@ -28,6 +28,10 @@ def merge_state_kernel(
     s_lse = float("-inf") if s_lse == float("inf") else s_lse
 
     max_lse = tl.maximum(p_lse, s_lse)
+    # Both states empty (lse = -inf, e.g. zero-length padded slots): keep the
+    # subtraction below finite so the result is the empty state (output 0,
+    # lse -inf) instead of NaN from (-inf) - (-inf). Same guard as dcp_kernels.
+    max_lse = tl.where(max_lse == float("-inf"), 0.0, max_lse)
     p_lse = p_lse - max_lse
     s_lse = s_lse - max_lse
     out_se = tl.exp(p_lse) + tl.exp(s_lse)
@@ -53,8 +57,9 @@ def merge_state_kernel(
         mask=head_mask,
     )
 
-    p_scale = tl.exp(p_lse) / out_se
-    s_scale = tl.exp(s_lse) / out_se
+    safe_se = tl.where(out_se == 0.0, 1.0, out_se)
+    p_scale = tl.exp(p_lse) / safe_se
+    s_scale = tl.exp(s_lse) / safe_se
     out = p_out * p_scale + s_out * s_scale
     tl.store(
         output + token_idx * num_heads * HEAD_SIZE + head_idx * HEAD_SIZE + head_arange,
