@@ -9,7 +9,7 @@ from __future__ import annotations
 
 import copy
 import re
-from typing import Iterable, Optional
+from typing import Iterable, Optional, Union
 
 import torch
 import torch.nn.functional as F
@@ -25,10 +25,12 @@ from sglang.kernels.ops.moe.ep_moe_kernels import (
     expert_rmsnorm_weighted_sum_indexed,
 )
 from sglang.kernels.ops.moe.ergo import pack_shared_routed
+from sglang.kernels.ops.moe.prims_ts_routes import expert_rmsnorm_permuted_routes
 from sglang.srt.configs.ergo import ErgoConfig
 from sglang.srt.distributed.device_communicators.pynccl_allocator import (
     use_symmetric_memory,
 )
+from sglang.srt.environ import envs
 from sglang.srt.layers.aux_hidden_states import AuxHiddenStates
 from sglang.srt.layers.dp_attention import (
     get_is_extend_in_batch,
@@ -46,6 +48,7 @@ from sglang.srt.layers.moe.fused_moe_triton import FusedMoE
 from sglang.srt.layers.moe.token_dispatcher.base import (
     CombineInput,
     DispatchOutput,
+    PermutedRoutes,
     RoutewiseLayout,
 )
 from sglang.srt.layers.moe.token_dispatcher.deepep_v2 import DeepEPv2CombineInput
@@ -152,6 +155,14 @@ class ErgoForCausalLM(nn.Module):
         )
         self.logits_processor = LogitsProcessor(config)
         self._weights_loaded = False
+        self._derived_weight_cache_error = (
+            "Online weight updates are unsupported with SGLANG_PRIMS_TS_PARTITIONED=1: "
+            "partition shards retain prepared weights. Restart with "
+            "SGLANG_PRIMS_TS_PARTITIONED=0 to update weights."
+            if get_moe_runner_backend().is_flashinfer_prims_ts()
+            and envs.SGLANG_PRIMS_TS_PARTITIONED.get()
+            else None
+        )
 
     @torch.no_grad()
     def forward(
@@ -173,6 +184,8 @@ class ErgoForCausalLM(nn.Module):
         )
 
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> None:
+        if self._weights_loaded and self._derived_weight_cache_error is not None:
+            raise RuntimeError(self._derived_weight_cache_error)
         expected_names = _checkpoint_weight_names(self)
         loaded_names = set()
         # An expert stack may come whole or as slabs named `<stack>[first:end]`.
@@ -696,11 +709,23 @@ class ErgoMoEFeedForward(nn.Module):
     def _finalize_routes(
         self,
         dispatch_output: DispatchOutput,
-        routes: CombineInput,
+        routes: Union[CombineInput, PermutedRoutes],
     ) -> CombineInput:
         expert_scales = self.expert_output_norm.scale[
             self.first_local_expert_id : self.end_local_expert_id
         ]
+        if isinstance(routes, PermutedRoutes):
+            finalized = expert_rmsnorm_permuted_routes(
+                routes.hidden_states,
+                routes.route_rows,
+                routes.route_experts,
+                routes.route_weights,
+                expert_scales,
+                self.rms_norm_eps,
+                top_k=routes.top_k,
+                num_out_rows=routes.num_out_rows,
+            )
+            return StandardCombineInput(hidden_states=finalized)
         if isinstance(routes, StandardCombineInput):
             local_topk = dispatch_output.topk_output
             if routes.route_index is not None:
@@ -842,7 +867,10 @@ def _quantizes_experts_on_load(quant_config: Optional[QuantizationConfig]) -> bo
         isinstance(quant_config, Fp8Config)
         and quant_config.use_mxfp8
         and not quant_config.is_checkpoint_fp8_serialized
-        and get_moe_runner_backend().is_deep_gemm()
+        and (
+            get_moe_runner_backend().is_deep_gemm()
+            or get_moe_runner_backend().is_flashinfer_prims_ts()
+        )
     )
 
 

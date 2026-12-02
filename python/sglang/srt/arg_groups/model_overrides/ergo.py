@@ -50,6 +50,24 @@ def _ergo_overrides(server_args: Any, hf_config: Any) -> dict:
     # Ergo's experts are non-gated and normalized per route before a token's
     # routes are summed: the DeepGEMM runner returns those routes, and with
     # expert parallelism DeepEP v2 carries them between ranks.
+    if cfg.moe_runner_backend == "flashinfer_prims_ts":
+        checkpoint_quantization = get_quantization_config(hf_config)
+        if quantization != "mxfp8" and not (
+            quantization == "mxfp4" and checkpoint_quantization == "mxfp4"
+        ):
+            raise ValueError(
+                "flashinfer_prims_ts requires MXFP8 or a static MXFP4 checkpoint."
+            )
+        if not get_platform().is_sm100:
+            raise ValueError("flashinfer_prims_ts requires SM100-family GPUs.")
+        if (
+            cfg.ep_size <= 1
+            or cfg.moe_a2a_backend != "none"
+            or not cfg._moe_a2a_backend_explicitly_set
+        ):
+            raise ValueError(
+                "flashinfer_prims_ts requires --ep-size > 1 and explicit --moe-a2a-backend none."
+            )
     if cfg.moe_runner_backend == "auto":
         overrides["moe_runner_backend"] = "deep_gemm"
     # DeepGEMM's packed-FP4 GEMM exists for Blackwell only.

@@ -466,3 +466,18 @@ for _fn in (
         )
     )
 del _fn
+
+
+for _fn in (
+    "prims_ts_token_routes",
+    "expert_rmsnorm_permuted_routes",
+):
+    register_kernel(
+        KernelSpec(
+            op=f"moe.{_fn}",
+            backend=KernelBackend.TRITON,
+            target=f"sglang.kernels.ops.moe.prims_ts_routes:{_fn}",
+            capabilities=CUDA_ONLY,
+        )
+    )
+del _fn
