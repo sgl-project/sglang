@@ -2039,6 +2039,11 @@ SGLang supports various environment variables that can be used to configure its 
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>On gfx95x with <code>SGLANG_USE_AITER=1</code>, quantize the BF16 GDN <code>in_proj_qkvz</code> and <code>out_proj</code> of Qwen3.5 / Qwen3.8 to MXFP4 after load. Projections with N or K not a multiple of 256 stay BF16. Batches of up to 64 rows run the AITER preshuffled MXFP4 GEMM if AITER has a tuned config for the shape. All other batches run the ASM <code>gemm_a4w4</code>. Set to <code>0</code> to keep the BF16 projections.</td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}><code>true</code></td>
     </tr>
+    <tr>
+      <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}><code>SGLANG_ROCM_QUICK_REDUCE_FIRST_MIN_BYTES</code></td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>All-reduces of at least this many bytes run QuickReduce ahead of the custom all-reduce, also below the codec's own minimum size; <code>0</code> keeps the custom all-reduce first. The value is one integer for every TP size, or comma-separated <code>world_size:bytes</code> pairs such as <code>4:2097152,8:6291456</code>, where <code>world_size</code> is the size of the all-reduce group (the TP size for the TP group) and a size that is not listed keeps the custom all-reduce first. A malformed value logs a warning and counts as <code>0</code>. It needs <code>ROCM_QUICK_REDUCE_QUANTIZATION</code> set to a codec and applies to that codec; it was tuned with <code>INT4</code>, and another codec logs a warning. Deterministic inference and the fused all-reduce + RMSNorm paths keep the custom all-reduce. The best value depends on the GPU, the TP size and the codec: <code>943718</code>, measured on MI355X (gfx950) at TP4 with AITER's FlyDSL INT4 kernels, is too low on gfx942 (MI300X), where it can make decode slower. On gfx942 with INT4, use about 2 MiB at TP4 and 6 MiB at TP8 (<code>4:2097152,8:6291456</code>).</td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}><code>0</code></td>
+    </tr>
   </tbody>
 </table>
 
