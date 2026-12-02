@@ -23,7 +23,6 @@ Set TORCH_VERSION to override the PyTorch version the wheel is built against
 (defaults: 2.14.1 for CUDA 13.0, 2.15.0 for CUDA 13.4). The wheel requires
 exactly that torch version.
 
-Only the CUDA 13.0 build also writes a PyPI wheel to <deepep-source>/dist-pypi.
 EOF
 }
 
@@ -168,32 +167,28 @@ auditwheel repair \
     --exclude libnvToolsExt.so.1 \
     "${raw_wheels[0]}"
 
-if [[ "${CUDA_TAG}" == cu130 ]]; then
-    tagged_wheels=(/output/dist/sgl_deep_ep-*+cu130-*.whl)
-    if [[ ${#tagged_wheels[@]} -ne 1 ]]; then
-        echo "Expected exactly one CUDA 13 wheel, found ${#tagged_wheels[@]}" >&2
-        exit 1
-    fi
-    unpack_root="$(mktemp -d -t sgl-deep-ep-pypi.XXXXXX)"
-    python -m wheel unpack "${tagged_wheels[0]}" --dest "${unpack_root}"
-    unpacked="$(find "${unpack_root}" -mindepth 1 -maxdepth 1 -type d | head -1)"
-    dist_info="$(find "${unpacked}" -maxdepth 1 -type d -name "*.dist-info" | head -1)"
-    metadata="${dist_info}/METADATA"
-    original_version="$(sed -n "s/^Version:[[:space:]]*//p" "${metadata}" | head -1)"
-    public_version="${original_version%+cu130}"
-    if [[ "${original_version}" == "${public_version}" ]]; then
-        echo "CUDA 13 wheel metadata lacks the +cu130 local version" >&2
-        exit 1
-    fi
-    sed -i "s/^Version:.*/Version: ${public_version}/" "${metadata}"
-    old_dist_info="$(basename "${dist_info}")"
-    new_dist_info="${old_dist_info/${original_version}/${public_version}}"
-    mv "${dist_info}" "$(dirname "${dist_info}")/${new_dist_info}"
-    python -m wheel pack "${unpacked}" --dest-dir /output/dist-pypi
+tagged_wheels=(/output/dist/sgl_deep_ep-*+${CUDA_TAG}-*.whl)
+if [[ ${#tagged_wheels[@]} -ne 1 ]]; then
+    echo "Expected exactly one ${CUDA_TAG} wheel, found ${#tagged_wheels[@]}" >&2
+    exit 1
 fi
+unpack_root="$(mktemp -d -t sgl-deep-ep-pypi.XXXXXX)"
+python -m wheel unpack "${tagged_wheels[0]}" --dest "${unpack_root}"
+unpacked="$(find "${unpack_root}" -mindepth 1 -maxdepth 1 -type d | head -1)"
+dist_info="$(find "${unpacked}" -maxdepth 1 -type d -name "*.dist-info" | head -1)"
+metadata="${dist_info}/METADATA"
+original_version="$(sed -n "s/^Version:[[:space:]]*//p" "${metadata}" | head -1)"
+public_version="${original_version%+${CUDA_TAG}}"
+if [[ "${original_version}" == "${public_version}" ]]; then
+    echo "The ${CUDA_TAG} wheel metadata lacks the +${CUDA_TAG} local version" >&2
+    exit 1
+fi
+sed -i "s/^Version:.*/Version: ${public_version}/" "${metadata}"
+old_dist_info="$(basename "${dist_info}")"
+new_dist_info="${old_dist_info/${original_version}/${public_version}}"
+mv "${dist_info}" "$(dirname "${dist_info}")/${new_dist_info}"
+python -m wheel pack "${unpacked}" --dest-dir /output/dist-pypi
 
 ls -lh /output/dist/*.whl
-if [[ "${CUDA_TAG}" == cu130 ]]; then
-    ls -lh /output/dist-pypi/*.whl
-fi
+ls -lh /output/dist-pypi/*.whl
 '
