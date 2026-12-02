@@ -351,7 +351,12 @@ class AscendGDNAttnBackend(AscendMambaAttnBackendBase):
             if cu_seqlens is not None
             else None
         )
-        h = k.new_empty(
+        # chunk_state must match initial_state's dtype: the AscendC kernel
+        # rejects a mismatch ("chunk_state dtype must match initial_state").
+        # initial_state is read from the SSM state pool (fp32) while k is bf16
+        # after l2norm_fwd, so deriving h from k breaks every prefill.
+        chunk_state_ref = initial_state if initial_state is not None else k
+        h = chunk_state_ref.new_empty(
             len(chunk_indices), v.shape[-2], v.shape[-1], k.shape[-1]
         )  # [NT, NH, DV, Dk]
 
