@@ -10,8 +10,8 @@ use super::pydantic_dump::{
     continues_final_message, engine_message, parse_tool_arguments, split_jinja_continuation,
 };
 use super::template_context::{
-    TemplateRequest, join_text_parts, prepare_model_jinja_args, prints_unlike_python,
-    template_tools,
+    TemplateRequest, has_negative_zero, has_negative_zero_or_huge_int_float, join_text_parts,
+    prepare_model_jinja_args, template_tools,
 };
 use crate::render::RenderError;
 use crate::render::template::{ChatInput, explicit_jinja_continuation, finish_jinja_continuation};
@@ -57,6 +57,10 @@ pub(crate) fn render(
     let Some(Value::Array(messages)) = request.get_mut("messages").map(Value::take) else {
         return Err("messages must be an array".into());
     };
+    let has_unrepresentable_number = messages
+        .iter()
+        .chain(tools.iter().flatten())
+        .any(has_negative_zero_or_huge_int_float);
     let mut messages = messages
         .into_iter()
         .map(|message| template_message(message, content_parts))
@@ -71,19 +75,8 @@ pub(crate) fn render(
         return Err(DEVELOPER_ERROR.into());
     }
     messages.iter_mut().for_each(join_text_parts);
-    if messages.iter().any(trims_unlike_python) {
-        return Err(RenderError::Declined(
-            "text Python's trim strips unlike minijinja's".into(),
-        ));
-    }
-    if messages
-        .iter()
-        .chain(tools.iter().flatten())
-        .any(prints_unlike_python)
-    {
-        return Err(RenderError::Declined(
-            "numbers serde_json prints unlike Python".into(),
-        ));
+    if has_unrepresentable_number || messages.iter().any(has_negative_zero) {
+        return Err(RenderError::Declined("-0 or >64-bit integer".into()));
     }
     let final_text = explicit_jinja_continuation(format, &mut args, &mut messages)?;
     let PromptFormatter::OAI(formatter) = formatter;
@@ -144,17 +137,6 @@ fn template_message(message: Value, content_parts: bool) -> Result<Value, Render
         kept.into()
     };
     Ok(message)
-}
-
-/// Whether the template's `trim` of the message's text differs: Python's also strips
-/// the ASCII separators U+001C..U+001F, which minijinja's keeps.
-fn trims_unlike_python(message: &Value) -> bool {
-    let separator = |c: char| ('\u{1c}'..='\u{1f}').contains(&c);
-    ["content", "reasoning_content"]
-        .iter()
-        .filter_map(|key| message[*key].as_str())
-        .map(str::trim)
-        .any(|text| text.starts_with(separator) || text.ends_with(separator))
 }
 
 #[cfg(test)]

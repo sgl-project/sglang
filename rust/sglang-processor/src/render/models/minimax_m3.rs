@@ -11,9 +11,10 @@ use super::pydantic_dump::{
     continues_final_message, engine_message, parse_tool_arguments, split_jinja_continuation,
 };
 use super::template_context::{
-    PreservedRequest, prepare_model_jinja_args, prints_unlike_python, template_tools,
+    PreservedRequest, has_negative_zero, has_negative_zero_or_huge_int_float,
+    prepare_model_jinja_args, template_tools,
 };
-use crate::py::{python_float, python_json_compact};
+use crate::py::python_json_compact;
 use crate::reasoning::normalized_request_effort;
 use crate::render::RenderError;
 use crate::render::template::{ChatInput, explicit_jinja_continuation, finish_jinja_continuation};
@@ -29,17 +30,10 @@ pub(crate) fn is_minimax_m3(template: &str) -> bool {
     template.contains("<mm:think>") || template.contains("]<]minimax[>[")
 }
 
-/// The checkpoint template prints tool-call argument scalars through its `to_xml`
-/// macro; a custom template may print them otherwise, `tojson` among them.
-pub(crate) fn prints_arguments_as_xml(template: &str) -> bool {
-    template.contains("macro to_xml(val, ns)") && template.contains("to_xml(v, ns_token)")
-}
-
 /// Render an SGLang chat request body. Returns the prompt and the
 /// `continue_final_message` prefix, which SGLang tokenizes separately.
 pub(crate) fn render(
     formatter: &PromptFormatter,
-    xml_arguments: bool,
     content_parts: Option<bool>,
     message_context: &str,
     mut request: Value,
@@ -62,15 +56,12 @@ pub(crate) fn render(
         },
     )?;
     let tools = template_tools(&request, input)?;
+    let has_unrepresentable_number = messages
+        .iter()
+        .chain(tools.iter().flatten())
+        .any(has_negative_zero_or_huge_int_float);
     for message in &mut messages {
         parse_tool_arguments(message)?;
-    }
-    // Other templates get numbers, and the check below declines the floats
-    // minijinja prints unlike Python.
-    if xml_arguments {
-        for arguments in messages.iter_mut().flat_map(tool_arguments) {
-            python_floats(arguments)?;
-        }
     }
     // The template renders tool results by position, not by `tool_call_id`.
     let mut messages = canonical_tool_order(messages)
@@ -96,14 +87,8 @@ pub(crate) fn render(
     }) {
         return Err(RenderError::Declined("content parts with no text".into()));
     }
-    if messages
-        .iter()
-        .chain(tools.iter().flatten())
-        .any(prints_unlike_python)
-    {
-        return Err(RenderError::Declined(
-            "numbers serde_json prints unlike Python".into(),
-        ));
+    if has_unrepresentable_number || messages.iter().any(has_negative_zero) {
+        return Err(RenderError::Declined("-0 or >64-bit integer".into()));
     }
     let final_text = explicit_jinja_continuation(format, &mut args, &mut messages)?;
     let PromptFormatter::OAI(formatter) = formatter;
@@ -255,37 +240,6 @@ pub(in crate::render) fn normalize(
     *effort = current.filter(|e| e.as_str().is_some_and(|e| REASONING_EFFORTS.contains(&e)));
 }
 
-/// Each assistant tool call's parsed `function.arguments`.
-fn tool_arguments(message: &mut Value) -> impl Iterator<Item = &mut Value> {
-    let is_assistant = message["role"] == "assistant";
-    message
-        .get_mut("tool_calls")
-        .filter(|_| is_assistant)
-        .and_then(Value::as_array_mut)
-        .into_iter()
-        .flatten()
-        .filter_map(|call| call.get_mut("function")?.get_mut("arguments"))
-}
-
-/// The template prints argument scalars with `{{ val }}`, so floats (orjson reads
-/// integers beyond 64 bits as floats too) reach it as Python's `repr` of them.
-/// serde_json reads JSON `-0` as `-0.0` where orjson reads the integer `0`.
-fn python_floats(value: &mut Value) -> Result<(), RenderError> {
-    match value {
-        Value::Number(number) if number.is_f64() => {
-            let float = number.as_f64().unwrap_or_default();
-            if float == 0.0 && float.is_sign_negative() {
-                return Err(RenderError::Declined("-0".into()));
-            }
-            *value = python_float(float).into();
-        }
-        Value::Array(items) => items.iter_mut().try_for_each(python_floats)?,
-        Value::Object(fields) => fields.values_mut().try_for_each(python_floats)?,
-        _ => {}
-    }
-    Ok(())
-}
-
 /// `_canonicalize_tool_message_order(sort_text_runs=True)`: each run of tool results
 /// after an assistant's tool calls, sorted into call order when the ids pair one to one.
 pub(super) fn canonical_tool_order(messages: Vec<Value>) -> Vec<Value> {
@@ -430,39 +384,8 @@ mod tests {
         ]})
     }
 
-    /// Only the checkpoint templates print argument scalars through `to_xml`.
-    #[test]
-    fn checkpoint_templates_print_arguments_as_xml() {
-        for name in ["minimax-m3", "minimax-m3.1-flash"] {
-            let path = format!(
-                "{}/tests/fixtures/parity/{name}.json",
-                env!("CARGO_MANIFEST_DIR")
-            );
-            let fixture: Value =
-                serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
-            let formatter = checkpoint(fixture["chat_template"].as_str().unwrap());
-            assert!(
-                matches!(
-                    formatter,
-                    ChatFormatter::MiniMaxM3 {
-                        xml_arguments: true,
-                        ..
-                    }
-                ),
-                "{name}"
-            );
-        }
-        assert!(matches!(
-            checkpoint("{{ messages | tojson }}"),
-            ChatFormatter::MiniMaxM3 {
-                xml_arguments: false,
-                ..
-            }
-        ));
-    }
-
     /// A custom template that prints arguments with `tojson` keeps their floats
-    /// numbers, as Python does, rather than M3's `repr` strings.
+    /// numbers, as Python does.
     #[test]
     fn custom_template_keeps_float_arguments() {
         let formatter = checkpoint("{{ messages[1].tool_calls[0].function.arguments | tojson }}");
@@ -470,9 +393,13 @@ mod tests {
             render(&formatter, tool_history("1.5")).unwrap(),
             r#"{"x": 1.5}"#
         );
-        // A float minijinja prints unlike Python is left to the template path.
+        assert_eq!(
+            render(&formatter, tool_history("1e20")).unwrap(),
+            r#"{"x": 1e+20}"#
+        );
+        // JSON `-0` cannot be distinguished from `-0.0` through serde_json.
         assert!(matches!(
-            render(&formatter, tool_history("1e20")),
+            render(&formatter, tool_history("-0")),
             Err(TemplateError::NeedsRenderFallback { .. })
         ));
     }

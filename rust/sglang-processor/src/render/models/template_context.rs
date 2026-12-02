@@ -147,6 +147,26 @@ pub(super) fn has_negative_zero(value: &Value) -> bool {
     }
 }
 
+/// Whether `value` from the raw request body holds a number `serde_json` cannot
+/// match with Python's Pydantic model: `-0` (parsed as `-0.0` where Python reads
+/// `0`) or an `f64` outside `i64::MIN..=u64::MAX` (where `serde_json` coerces
+/// >64-bit JSON integers to floats, while Python keeps arbitrary-precision `int`).
+pub(super) fn has_negative_zero_or_huge_int_float(value: &Value) -> bool {
+    match value {
+        Value::Number(number) => {
+            number.is_f64()
+                && number.as_f64().is_some_and(|f| {
+                    (f == 0.0 && f.is_sign_negative())
+                        || f <= -9_223_372_036_854_775_808.0
+                        || f >= 18_446_744_073_709_551_616.0
+                })
+        }
+        Value::Array(items) => items.iter().any(has_negative_zero_or_huge_int_float),
+        Value::Object(fields) => fields.values().any(has_negative_zero_or_huge_int_float),
+        _ => false,
+    }
+}
+
 /// Whether `value` holds a number Dynamo's serde_json prints unlike Python's
 /// `json.dumps`: floats in exponent notation (`1e-06`, `1e+16`), integers
 /// beyond 64 bits, and negative zero, which serde_json also reads from `-0`.
@@ -266,5 +286,45 @@ impl OAIChatLikeRequest for PreservedRequest {
 
     fn chat_template_args(&self) -> Option<&HashMap<String, Value>> {
         Some(&self.args)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::Value;
+
+    use super::{has_negative_zero, has_negative_zero_or_huge_int_float};
+
+    #[test]
+    fn huge_int_float_guard_catches_out_of_64bit_range_without_rejecting_normal_floats() {
+        for declined in [
+            "-0",
+            "-0.0",
+            r#"{"default": 123456789012345678901234567890}"#,
+            r#"{"default": 18446744073709551616}"#,
+            r#"{"default": -9223372036854775809}"#,
+        ] {
+            let value: Value = serde_json::from_str(declined).unwrap();
+            assert!(
+                has_negative_zero_or_huge_int_float(&value),
+                "expected decline for {declined}"
+            );
+        }
+        for accepted in [
+            "0",
+            "0.0",
+            "1e-06",
+            "1e+16",
+            "-9223372036854775808",
+            "18446744073709551615",
+            r#"{"arguments": "{\"x\": 123456789012345678901234567890}"}"#,
+        ] {
+            let value: Value = serde_json::from_str(accepted).unwrap();
+            assert!(
+                !has_negative_zero_or_huge_int_float(&value),
+                "expected accept for {accepted}"
+            );
+            assert!(!has_negative_zero(&value));
+        }
     }
 }

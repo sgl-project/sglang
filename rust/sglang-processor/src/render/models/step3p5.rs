@@ -12,7 +12,8 @@ use super::pydantic_dump::{
     validate_tool_choice,
 };
 use super::template_context::{
-    PreservedRequest, has_negative_zero, prepare_model_jinja_args, template_tools,
+    PreservedRequest, has_negative_zero, has_negative_zero_or_huge_int_float,
+    prepare_model_jinja_args, template_tools,
 };
 use crate::render::RenderError;
 use crate::render::template::{ChatInput, explicit_jinja_continuation, finish_jinja_continuation};
@@ -60,6 +61,10 @@ pub(crate) fn render(
     }
     let tools = template_tools(&request, input)?;
     let mut messages: Vec<Value> = messages.into_iter().map(engine_message).collect();
+    let has_unrepresentable_number = messages
+        .iter()
+        .chain(tools.iter().flatten())
+        .any(has_negative_zero_or_huge_int_float);
     for message in &mut messages {
         parse_tool_arguments(message)?;
     }
@@ -73,12 +78,8 @@ pub(crate) fn render(
     if messages.is_empty() {
         return Err("no messages to render".into());
     }
-    if messages
-        .iter()
-        .chain(tools.iter().flatten())
-        .any(has_negative_zero)
-    {
-        return Err(RenderError::Declined("-0".into()));
+    if has_unrepresentable_number || messages.iter().any(has_negative_zero) {
+        return Err(RenderError::Declined("-0 or >64-bit integer".into()));
     }
     let final_text = explicit_jinja_continuation(format, &mut args, &mut messages)?;
     let PromptFormatter::OAI(formatter) = formatter;

@@ -16,7 +16,7 @@ use super::legacy::{
 use super::thinking::ThinkingTemplates;
 use super::{
     ChatFormatter, JinjaTemplate, TemplateError, is_glm53, is_minimax_m3, is_qwen38, is_step3p5,
-    preserve_messages, prints_arguments_as_xml, takes_content_parts,
+    preserve_messages, takes_content_parts,
 };
 
 pub fn load_chat_formatter(
@@ -288,7 +288,6 @@ impl ChatFormatter {
             Self::MiniMaxM3 {
                 formatter,
                 message_context,
-                xml_arguments: source.is_some_and(prints_arguments_as_xml),
                 content_parts: source.and_then(super::content_format::takes_content_parts),
                 response_template_parser: false,
             }

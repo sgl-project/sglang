@@ -114,8 +114,9 @@ mod tests {
         );
     }
 
-    /// Floats Qwen3.8's renderer declines (serde_json prints them unlike Python)
-    /// render through the template instead of failing the request.
+    /// Negative-zero floats Qwen3.8's strict renderer declines (serde_json
+    /// cannot distinguish `-0` from `-0.0`) still render through the template
+    /// instead of failing the request.
     #[test]
     fn declined_requests_render_through_the_template() {
         let path = concat!(
@@ -127,14 +128,43 @@ mod tests {
         let formatter = checkpoint_formatter(&fixture["config"], template);
         assert!(matches!(formatter, ChatFormatter::Qwen38 { .. }));
 
-        for name in ["history_float_arguments", "tool_float_values"] {
-            let case = fixture["cases"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .find(|case| case["name"] == name)
-                .unwrap();
-            let body = case["request"].clone();
+        let cases = [
+            (
+                "history_negative_zero_arguments",
+                serde_json::json!({
+                    "model": "m",
+                    "messages": [
+                        {"role": "user", "content": "Hi"},
+                        {"role": "assistant", "content": null, "tool_calls": [{
+                            "id": "a",
+                            "type": "function",
+                            "function": {"name": "foo", "arguments": "{\"x\": -0.0}"}
+                        }]},
+                        {"role": "tool", "tool_call_id": "a", "content": "r"},
+                        {"role": "user", "content": "More"}
+                    ]
+                }),
+            ),
+            (
+                "tool_negative_zero_default",
+                serde_json::json!({
+                    "model": "m",
+                    "messages": [{"role": "user", "content": "Hi"}],
+                    "tools": [{
+                        "type": "function",
+                        "function": {
+                            "name": "foo",
+                            "parameters": {
+                                "type": "object",
+                                "properties": {"x": {"type": "number", "default": -0.0}}
+                            }
+                        }
+                    }]
+                }),
+            ),
+        ];
+
+        for (name, body) in cases {
             assert!(matches!(
                 formatter.render_request(body.clone(), &HashMap::new()),
                 Err(TemplateError::NeedsRenderFallback { .. })
