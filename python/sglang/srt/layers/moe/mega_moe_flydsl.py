@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 import functools
+import inspect
 import logging
 from contextlib import nullcontext
 from types import SimpleNamespace
@@ -16,6 +17,7 @@ from sglang.kernels.ops.moe.fill_padded_rows import _fill_padded_rows
 from sglang.srt.environ import envs
 from sglang.srt.layers.attention.dsa.utils import is_dsa_enable_prefill_cp
 from sglang.srt.layers.dp_attention import (
+    dp_gather_width,
     get_dp_global_num_tokens,
     get_is_extend_in_batch,
 )
@@ -106,8 +108,7 @@ def _select_mtpr(forward_batch: ForwardBatch | None) -> int:
     """The capacity this forward runs with; every EP rank must pick the same one.
 
     Local token counts, graph buckets and graph-vs-eager can differ across
-    ranks (DP counts are gathered only under require_mlp_tp_gather), so only
-    the step kind decides.
+    ranks, so only the step kind decides.
     """
     mtpr = _mtpr()
     decode_mtpr = _decode_mtpr()
@@ -119,6 +120,48 @@ def _select_mtpr(forward_batch: ForwardBatch | None) -> int:
         return decode_mtpr
     # is_extend_in_batch is max-reduced over the DP group.
     return mtpr if get_is_extend_in_batch() else decode_mtpr
+
+
+@functools.cache
+def _forward_params(op_cls) -> frozenset[str]:
+    return frozenset(inspect.signature(op_cls.forward).parameters)
+
+
+def _routes_per_call(op_cls) -> bool:
+    """Whether this MegaMoEv2 picks a staged, small- or large-input route per call."""
+    return "max_tokens" in _forward_params(op_cls)
+
+
+def _row_bound_kwargs(mega, run_tokens: int, mtpr: int) -> dict[str, int]:
+    """The source-row count of the widest EP rank, as MegaMoEv2 takes it.
+
+    Every rank must plan a call alike, idle ranks with zero rows included, or
+    the collective dispatch hangs. aiter takes the bound as ``max_tokens``,
+    which picks the route (small-input, large-input or staged). Builds without
+    it, and prefill CP, whose DP counts are not per-rank rows, keep aiter's
+    per-call default.
+    ``max_tokens`` is the gathered DP max alone: a rank whose own rows exceed it
+    makes aiter raise rather than plan a route its peers do not.
+    The route follows from the rows alone, captured or eager, and a graph bakes
+    the route of its bucket's rows. So the ranks of one call must read the same
+    DP counts. On a decode step the DP group replays the graph on every rank or
+    runs eagerly on every rank.
+    A batch without a count per DP rank (a DP-local draft, a skipped MLP
+    all-gather) names this rank's rows alone, so it keeps the default too.
+    """
+    if not _routes_per_call(type(mega)) or is_dsa_enable_prefill_cp():
+        return {}
+    global_num_tokens = get_dp_global_num_tokens()
+    dp_width = dp_gather_width()
+    if dp_width > 1 and len(global_num_tokens or ()) < dp_width:
+        return {}
+    # The DP counts include graph padding; without them (attention TP) every
+    # rank runs the same rows.
+    tokens = max(global_num_tokens) if global_num_tokens else run_tokens
+    rows = min(tokens, mtpr)
+    if rows <= 0:
+        return {}
+    return {"max_tokens": rows}
 
 
 def _ep_rank_world():
@@ -494,9 +537,10 @@ def _run_mega_routed(
             mtpr=selected_mtpr,
         )
         _swap_layer_weights(mega, moe.experts)
-        output = mega.forward(x_in, topk_weights, topk_ids, slice_output=False)[
-            :num_tokens
-        ]
+        forward_kwargs = _row_bound_kwargs(mega, x_in.shape[0], selected_mtpr)
+        output = mega.forward(
+            x_in, topk_weights, topk_ids, slice_output=False, **forward_kwargs
+        )[:num_tokens]
 
     if not moe.routed_scaling_factor_fused_in_topk:
         output.mul_(moe.routed_scaling_factor)

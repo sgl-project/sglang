@@ -1,0 +1,182 @@
+import sys
+from types import SimpleNamespace
+
+import pytest
+import torch
+
+from sglang.srt.layers.moe.mega_moe_flydsl import _row_bound_kwargs
+from sglang.srt.layers.moe.utils import MoeA2ABackend
+from sglang.test.ci.ci_register import register_cpu_ci
+
+register_cpu_ci(est_time=11, suite="base-a-test-cpu")
+
+
+class _TakesMaxTokens:
+    def forward(self, x, wts, ids, *, slice_output=True, max_tokens=None):
+        pass
+
+
+class _NoRowBound:
+    def forward(self, x, wts, ids, *, slice_output=True):
+        pass
+
+
+_FLASH = (5120, 2304, 384)
+_MEGA = "sglang.srt.layers.moe.mega_moe_flydsl"
+
+
+@pytest.fixture
+def no_prefill_cp(monkeypatch):
+    monkeypatch.setattr(f"{_MEGA}.is_dsa_enable_prefill_cp", lambda: False)
+
+
+@pytest.fixture(autouse=True)
+def one_count_per_dp_rank(monkeypatch):
+    """The DP counts a test publishes hold one entry per DP rank of the group; no
+    counts are attention TP."""
+    import sglang.srt.layers.moe.mega_moe_flydsl as mega
+
+    monkeypatch.setattr(
+        mega, "dp_gather_width", lambda: len(mega.get_dp_global_num_tokens() or [0])
+    )
+
+
+def test_ranks_pass_the_widest_source_rank_as_max_tokens(monkeypatch, no_prefill_cp):
+    path = f"{_MEGA}.get_dp_global_num_tokens"
+    # Busy ranks, an idle rank with zero rows, and the MTPR clamp.
+    monkeypatch.setattr(path, lambda: [16384, 10542, 0, 16384])
+    for run_tokens in (16384, 10542, 0):
+        assert _row_bound_kwargs(_TakesMaxTokens(), run_tokens, 16384) == {
+            "max_tokens": 16384
+        }
+    assert _row_bound_kwargs(_TakesMaxTokens(), 0, 8192) == {"max_tokens": 8192}
+    # Without synced DP counts every rank runs the same rows.
+    monkeypatch.setattr(path, lambda: None)
+    assert _row_bound_kwargs(_TakesMaxTokens(), 64, 512) == {"max_tokens": 64}
+
+
+def test_aiter_without_max_tokens_keeps_the_per_call_default(
+    monkeypatch, no_prefill_cp
+):
+    monkeypatch.setattr(f"{_MEGA}.get_dp_global_num_tokens", lambda: [300, 0])
+    assert _row_bound_kwargs(_NoRowBound(), 0, 512) == {}
+
+
+def test_prefill_cp_keeps_the_per_call_default(monkeypatch):
+    monkeypatch.setattr(f"{_MEGA}.is_dsa_enable_prefill_cp", lambda: True)
+    monkeypatch.setattr(f"{_MEGA}.get_dp_global_num_tokens", lambda: [300, 0])
+    assert _row_bound_kwargs(_TakesMaxTokens(), 0, 512) == {}
+
+
+def test_idle_flash_rank_enters_with_the_widest_rank_bound(monkeypatch, no_prefill_cp):
+    import sglang.srt.layers.moe.mega_moe_flydsl as mega
+
+    seen = {}
+
+    class Op:
+        def forward(self, x, wts, ids, *, slice_output=True, max_tokens=None):
+            seen.update(rows=x.shape[0], max_tokens=max_tokens)
+            return x
+
+    monkeypatch.setattr(mega, "get_dp_global_num_tokens", lambda: [16384, 0, 9000])
+    monkeypatch.setattr(mega, "_select_mtpr", lambda forward_batch: 16384)
+    monkeypatch.setattr(mega, "_get_or_build_mega_moe", lambda *a, **k: Op())
+    monkeypatch.setattr(mega, "_swap_layer_weights", lambda op, layer: None)
+    moe = SimpleNamespace(
+        config=SimpleNamespace(
+            hidden_size=_FLASH[0],
+            num_experts_per_tok=6,
+            moe_intermediate_size=_FLASH[1],
+            swiglu_limit=0.0,
+        ),
+        num_fused_shared_experts=0,
+        experts=SimpleNamespace(num_experts=_FLASH[2]),
+        routed_scaling_factor=1.0,
+        routed_scaling_factor_fused_in_topk=True,
+    )
+    mega._run_mega_routed(moe, torch.zeros(0, _FLASH[0]), None, None)
+    assert seen == {"rows": 0, "max_tokens": 16384}
+
+
+def test_graph_capture_passes_max_tokens_as_eager_does(monkeypatch, no_prefill_cp):
+    # The route follows from the rows alone, so a capture and its eager warmup
+    # plan the same one, large-input included.
+    for capturing in (False, True):
+        monkeypatch.setattr(
+            torch.cuda, "is_current_stream_capturing", lambda: capturing
+        )
+        monkeypatch.setattr(f"{_MEGA}.get_dp_global_num_tokens", lambda: [600, 0])
+        assert _row_bound_kwargs(_TakesMaxTokens(), 0, 8192) == {"max_tokens": 600}
+        monkeypatch.setattr(f"{_MEGA}.get_dp_global_num_tokens", lambda: [512, 0])
+        assert _row_bound_kwargs(_TakesMaxTokens(), 0, 8192) == {"max_tokens": 512}
+
+
+def test_all_idle_ranks_keep_the_staged_route(monkeypatch, no_prefill_cp):
+    monkeypatch.setattr(f"{_MEGA}.get_dp_global_num_tokens", lambda: [0, 0])
+    assert _row_bound_kwargs(_TakesMaxTokens(), 0, 8192) == {}
+
+
+def test_max_tokens_is_the_dp_max_even_when_local_rows_exceed_it(
+    monkeypatch, no_prefill_cp
+):
+    monkeypatch.setattr(f"{_MEGA}.get_dp_global_num_tokens", lambda: [300, 200])
+    # Every rank passes the same bound; aiter refuses the inconsistent rank.
+    assert _row_bound_kwargs(_TakesMaxTokens(), 400, 8192) == {"max_tokens": 300}
+
+
+@pytest.mark.parametrize("counts", [[7], [480], None])
+def test_counts_of_this_rank_alone_pass_no_row_bound(
+    monkeypatch, no_prefill_cp, counts
+):
+    # A DP-local draft or a skipped MLP all-gather leaves each of the two DP ranks
+    # its own count: 7 and 480 rows would plan the 256 and the 512 small-input
+    # capacity of one call.
+    monkeypatch.setattr(f"{_MEGA}.dp_gather_width", lambda: 2)
+    monkeypatch.setattr(f"{_MEGA}.get_dp_global_num_tokens", lambda: counts)
+    rows = counts[0] if counts else 7
+    assert _row_bound_kwargs(_TakesMaxTokens(), rows, 8192) == {}
+    # With one DP rank the same count is every rank's.
+    monkeypatch.setattr(f"{_MEGA}.dp_gather_width", lambda: 1)
+    assert _row_bound_kwargs(_TakesMaxTokens(), rows, 8192) == {"max_tokens": rows}
+
+
+@pytest.mark.parametrize(
+    "hip, gfx1250, expected",
+    [
+        (True, False, True),
+        # MegaMoEGfx1250 plans no route from the DP counts.
+        (True, True, False),
+        (False, False, False),
+    ],
+)
+def test_hip_megamoe_syncs_every_dp_count_under_dp_lm_head(
+    monkeypatch, hip, gfx1250, expected
+):
+    """Without the full DP vector, each aiter MegaMoEv2 rank would pass its own row
+    count as max_tokens and ranks would plan different routes."""
+    from sglang.srt.layers import dp_attention
+
+    parallel = SimpleNamespace(
+        attn_dp_enabled=True,
+        num_dp_ranks=4,
+        moe_dense_tp_size=1,
+        enable_dp_lm_head=True,
+        tp_size=4,
+    )
+    monkeypatch.setattr(dp_attention, "_is_hip", hip)
+    monkeypatch.setattr(dp_attention, "_is_gfx1250", gfx1250)
+    monkeypatch.setattr(dp_attention, "get_parallel", lambda: parallel)
+    monkeypatch.setattr(
+        dp_attention,
+        "get_exec",
+        lambda: SimpleNamespace(moe=SimpleNamespace(elastic_ep_backend=None)),
+    )
+    assert (
+        dp_attention.require_mlp_tp_gather(moe_a2a_backend=MoeA2ABackend.MEGAMOE)
+        is expected
+    )
+    assert not dp_attention.require_mlp_tp_gather(moe_a2a_backend=MoeA2ABackend.DEEPEP)
+
+
+if __name__ == "__main__":
+    sys.exit(pytest.main([__file__, "-v"]))

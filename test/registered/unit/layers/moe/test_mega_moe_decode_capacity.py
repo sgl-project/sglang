@@ -63,6 +63,11 @@ def runtime(monkeypatch):
     monkeypatch.setattr(mega, "get_dp_global_num_tokens", lambda: state.global_tokens)
     monkeypatch.setattr(mega, "_ensure_mori_shmem", lambda: None)
     monkeypatch.setattr(mega, "_ep_rank_world", lambda: (state.rank, 8))
+    # The DP counts a test publishes hold one entry per DP rank of the group.
+    monkeypatch.setattr(
+        mega, "dp_gather_width", lambda: len(state.global_tokens or [0])
+    )
+    monkeypatch.setattr(mega, "is_dsa_enable_prefill_cp", lambda: False)
     utils = ModuleType("sglang.srt.models.deepseek_common.utils")
     utils._use_aiter = True
     monkeypatch.setitem(sys.modules, utils.__name__, utils)
@@ -75,7 +80,9 @@ def runtime(monkeypatch):
             state.events.append(("build", self.rank, self.capacity))
             state.instances[self.rank, self.capacity] = self
 
-        def forward(self, x, weights, ids, slice_output=False):
+        def forward(self, x, weights, ids, *, slice_output=True, max_tokens=None):
+            # aiter raises on a bound its own rows or its capacity do not fit.
+            assert max_tokens is None or x.shape[0] <= max_tokens <= self.capacity
             state.events.append(("forward", self.rank, self.capacity))
             state.source_shapes.append((x.shape, weights.shape, ids.shape))
             return torch.full_like(x, self.capacity)
