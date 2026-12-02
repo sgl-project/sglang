@@ -224,11 +224,16 @@ def resolve_cutedsl_standard_scales(
     return w1_alpha, fc2_input_scale, w2_alpha, used_input_scale
 
 
-def _cutedsl_wrapper_activation_type(activation: str, activation_type_cls: Any) -> Any:
+def _cutedsl_wrapper_activation_type(
+    activation: str, activation_type_cls: Any, clamp_limit: Optional[float] = None
+) -> Any:
     # FlashInfer selects SiTU as the gated Swiglu path plus situ_beta.
     if activation in ("silu", "situ"):
         return activation_type_cls.Swiglu
     if activation == "relu2":
+        # relu(L * tanh(x / L))^2 when the layer carries a clamp limit.
+        if clamp_limit is not None:
+            return activation_type_cls.ClampedRelu2
         return activation_type_cls.Relu2
     raise ValueError(
         f"CuteDSL MoE wrapper supports 'silu'/'situ' (gated) or 'relu2' "
@@ -349,6 +354,17 @@ def ensure_cutedsl_wrapper(layer: torch.nn.Module) -> None:
     # be inplace-updated during later CUDA graph capture (which runs outside
     # inference_mode), so we must opt out here.
     situ_kwargs = {}
+    relu2_clamp = (
+        layer.moe_runner_config.gemm1_clamp_limit
+        if layer.moe_runner_config.activation == "relu2"
+        else None
+    )
+    if relu2_clamp is not None:
+        # Kept on the layer: captured CUDA graphs read it by address.
+        layer._cutedsl_clamped_relu2_limit = torch.tensor(
+            [relu2_clamp], dtype=torch.float32, device=layer.w13_weight.device
+        )
+        situ_kwargs = dict(clamped_relu2_limit=layer._cutedsl_clamped_relu2_limit)
     if layer.moe_runner_config.activation == "situ":
         # SiTU's beta / linear beta, applied in the GEMM1 epilogue.
         situ_kwargs = dict(
@@ -369,7 +385,7 @@ def ensure_cutedsl_wrapper(layer: torch.nn.Module) -> None:
             device=str(layer.w13_weight.device),
             use_fused_finalize=envs.SGLANG_FLASHINFER_MOE_FUSED_FINALIZE.get(),
             activation_type=_cutedsl_wrapper_activation_type(
-                layer.moe_runner_config.activation, ActivationType
+                layer.moe_runner_config.activation, ActivationType, relu2_clamp
             ),
             quant_mode=quant_mode,
             swap_ab=use_cutedsl_moe_swap_ab(layer.w13_weight.device),
