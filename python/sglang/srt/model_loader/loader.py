@@ -465,7 +465,7 @@ class DefaultModelLoader(BaseModelLoader):
 
         safetensors_index_file: Optional[str] = SAFE_WEIGHTS_INDEX_NAME
         skip_weight_names: frozenset[str] = frozenset()
-        """Raw checkpoint keys already supplied by an external weight source."""
+        """Raw checkpoint keys explicitly supplied by another source for this load."""
 
         @classmethod
         def init_new(cls, model_config: ModelConfig, model):
@@ -480,10 +480,6 @@ class DefaultModelLoader(BaseModelLoader):
                 model_config=model_config,
                 safetensors_index_file=getattr(
                     model, "safetensors_index_file", SAFE_WEIGHTS_INDEX_NAME
-                ),
-                # The model publishes these names after validating its binding.
-                skip_weight_names=frozenset(
-                    getattr(model, "externally_supplied_checkpoint_weights", ())
                 ),
             )
 
@@ -4145,6 +4141,11 @@ class RunaiModelStreamerLoader(BaseModelLoader):
         self, source: Source
     ) -> Generator[Tuple[str, torch.Tensor], None, None]:
         """Get an iterator for the model weights based on the load format."""
+        if source.skip_weight_names:
+            raise ValueError(
+                "Externally supplied checkpoint weights require the mmap safetensors loader"
+            )
+
         from sglang.srt.model_loader.weight_utils import (
             runai_safetensors_weights_iterator,
         )

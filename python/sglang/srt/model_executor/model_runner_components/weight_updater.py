@@ -52,14 +52,6 @@ def _unsupported_derived_weight_cache_error(
     including references retained by captured CUDA graphs. These constraints
     must be startup-determined and rank-uniform so all workers reject together.
     """
-    if model is not None and getattr(
-        model, "externally_supplied_checkpoint_weights", ()
-    ):
-        return (
-            "Online weight updates are not supported while external checkpoint "
-            "weights are bound. Restart with the new checkpoint and external weights."
-        )
-
     if model is not None and any(
         getattr(module, "_hc_attn_tf32_parts", None) is not None
         or getattr(module, "_hc_ffn_tf32_parts", None) is not None
