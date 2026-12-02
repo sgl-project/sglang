@@ -20,8 +20,8 @@ logger = logging.getLogger(__name__)
 
 UOCR_PAGE_GUARD_PROCESSOR = "sglang:uocr-page-guard"
 
-# custom_params key on each speculative verify row: the tokens after
-# req.output_ids (committed ones not appended yet under overlap, then the drafts).
+# custom_params key on each speculative verify row and each overlap decode row: the
+# tokens after req.output_ids (committed ones not appended yet, then the drafts).
 ROW_PREFIX_KEY = "__row_prefix__"
 
 
@@ -49,8 +49,9 @@ class CustomLogitProcessor(ABC):
     # Whether the processor is right on every speculative verify row: it reads a
     # row's tokens as req.output_ids + params[ROW_PREFIX_KEY], or no history.
     # Otherwise verify runs it on each request's first row only, after a sync,
-    # and commits one token per round for that request. Each row gets its own
-    # copy of the request's params.
+    # and commits one token per round for that request, and an overlap decode
+    # samples after the last result is processed. Each row gets its own copy of
+    # the request's params.
     supports_row_prefix: bool = False
 
     @abstractmethod
@@ -618,6 +619,13 @@ def apply_custom_logit_processor(
         logger.debug(
             f"Custom logit processor {entry.processor.__class__.__name__} is applied."
         )
+
+
+def has_first_row_only_processor(sampling_info: "SamplingBatchInfo") -> bool:
+    return sampling_info.facts.custom_logit_processor and any(
+        not entry.processor.supports_row_prefix
+        for entry in sampling_info.custom_logit_processors
+    )
 
 
 def first_row_only_batch_indices(

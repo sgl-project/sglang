@@ -1214,7 +1214,7 @@ class SchedulerDisaggregationPrefillMixin:
                 war_barrier_pending = False
 
             # Run sample of the current batch
-            # It depends on the result of the last batch (e.g., grammar), so we run it after the last batch is processed.
+            # A delayed sample reads the last batch's processed result, so it runs after it.
             self.launch_batch_sample_if_needed(batch_result, batch)
 
             # Update last_batch and scheduler status

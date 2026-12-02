@@ -84,12 +84,15 @@ class SamplingPipeline(msgspec.Struct, frozen=True):
         *,
         observer: Optional[SamplingObserver],
         graph_token_ids: Optional[torch.Tensor],
+        row_prefixes: Optional[List[List[int]]] = None,
     ) -> torch.Tensor:
         """Sample the step's next tokens and commit them; logprobs and the
         observer's output land in `logits_output`.
 
         `graph_token_ids`: tokens a CUDA graph already sampled from these
         logits; they replace the stages after the watermark.
+        `row_prefixes`: per row, the output ids the queued results have yet to
+        append, read by the custom logit processors.
         """
         sampling_info = forward_batch.sampling_info
         maybe_detect_nan(logits_output.next_token_logits, "sampler: model logits")
@@ -128,6 +131,7 @@ class SamplingPipeline(msgspec.Struct, frozen=True):
                 logits_output.next_token_logits,
                 sampler_info,
                 logprob_logits=logprob_logits,
+                row_prefixes=row_prefixes,
             )
             next_token_ids = self.sampler(
                 logits_output,
@@ -347,7 +351,8 @@ def _adjust_after_watermark(
     row_prefixes: Optional[List[List[int]]] = None,
 ) -> torch.Tensor:
     """Custom logit processor, then sanitize, in place. A verify passes its
-    width as ``rows_per_request`` and each row's prefix."""
+    width as ``rows_per_request``; a verify or an overlap decode passes each
+    row's prefix."""
     _custom_logit_processor_stage(
         logits,
         sampling_info,

@@ -23,6 +23,7 @@ from sglang.srt.managers.scheduler_components.request_list import (
 from sglang.srt.managers.utils import GenerationBatchResult
 from sglang.srt.mem_cache.common import release_kv_cache
 from sglang.srt.mem_cache.kv_weight_version_tracker import KvWeightVersionTracker
+from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.runtime_context import get_context
 from sglang.srt.sampling.sampling_params import (
     REQUEST_REASONING_END_TOKEN_IDS_KEY,
@@ -237,6 +238,23 @@ class TestSpecV2GrammarTruncation(CustomTestCase):
         self.assertEqual(predict_tokens, [[101, 102]])
         self.assertEqual(req.grammar.accepted, [101, 102])
         self.assertEqual(req.kv.kv_committed_len, 2)
+
+
+class TestPrefillOutputIds(CustomTestCase):
+    def test_a_spliced_window_prefill_adds_no_output_ids(self):
+        spliced, sampled = _make_req(terminate_after=9), _make_req(terminate_after=9)
+        proc = replace(
+            _make_processor(),
+            uocr_runtime=SimpleNamespace(splices_prefill=lambda req: req is spliced),
+        )
+        batch = SimpleNamespace(
+            reqs=[spliced, sampled], chunked_req=None, forward_mode=ForwardMode.EXTEND
+        )
+        result = GenerationBatchResult(next_token_ids=torch.tensor([7, 8]))
+
+        self.assertEqual(proc.resolve_output_ids(result, batch), [[], [8]])
+        # Prefill result processing advances a spliced row's grammar too.
+        self.assertEqual(spliced.grammar.accepted, [7])
 
 
 class TestReasoningTokenAccounting(CustomTestCase):

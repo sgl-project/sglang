@@ -209,12 +209,16 @@ class UocrSchedulerRuntime:
 
     # -- Results and accounting --
 
+    def splices_prefill(self, req: Req) -> bool:
+        """Whether the window's first outputs were spliced in, not sampled."""
+        st = req.uocr_doc
+        return st is not None and st.skip_prefill_append
+
     def consume_spliced_prefill(self, req: Req) -> bool:
         """True once for a window whose first outputs were spliced in, not sampled."""
-        st = req.uocr_doc
-        if st is None or not st.skip_prefill_append:
+        if not self.splices_prefill(req):
             return False
-        st.skip_prefill_append = False
+        req.uocr_doc.skip_prefill_append = False
         return True
 
     def forced_tokens(self, req: Req) -> int:

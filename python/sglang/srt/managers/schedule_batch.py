@@ -90,6 +90,7 @@ from sglang.srt.model_executor.encoder_swa_replay import resets_swa_window
 from sglang.srt.model_executor.forward_mode import CaptureHiddenMode, ForwardMode
 from sglang.srt.multimodal.modality import Modality
 from sglang.srt.observability.metrics_collector import DPBalanceStats, DPCooperationInfo
+from sglang.srt.sampling.custom_logit_processor import has_first_row_only_processor
 from sglang.srt.sampling.sampling_batch_info import SamplingBatchInfo
 from sglang.srt.sampling.sampling_params_pool import SamplingRows
 
@@ -683,7 +684,7 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
 
     def custom_logit_processor_needs_sync(self, *, mixed_chunk: bool) -> bool:
         """Custom logit processors at verify read req.output_ids, which only
-        result processing extends. A mixed step ignores the barrier's pending output ids."""
+        result processing extends. A mixed step calls the barrier for grammar only."""
         info = self.sampling_info
         if (
             info is None
@@ -693,10 +694,7 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
             return False
         if mixed_chunk or not self.spec_algorithm.supports_sampling_barrier():
             return True
-        return any(
-            not entry.processor.supports_row_prefix
-            for entry in info.custom_logit_processors
-        )
+        return has_first_row_only_processor(info)
 
     def prepare_encoder_info_extend(
         self, input_ids: List[array[int]], seq_lens: List[int]
