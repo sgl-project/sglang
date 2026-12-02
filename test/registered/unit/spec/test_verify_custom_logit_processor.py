@@ -140,8 +140,8 @@ def _verify(batch, verify_input):
     )
 
 
-class TestPendingTokensLeadRowPrefixes(CustomTestCase):
-    def test_block_and_tree_rows_start_with_the_pending_tokens(self):
+class TestPendingOutputIdsLeadRowPrefixes(CustomTestCase):
+    def test_block_and_tree_rows_start_with_the_pending_output_ids(self):
         block = HostVerifyTree.from_block(torch.tensor([[ROOT, 2, 3], [ROOT, 7, 8]]))
         self.assertEqual(
             block.row_prefixes([[], [6, ROOT]]),
@@ -190,7 +190,7 @@ class TestPendingTokensLeadRowPrefixes(CustomTestCase):
         self.assertEqual(seen, [[[ROOT], [ROOT, 2], [ROOT, 2, 3], [], [2], [2, 3]]])
 
 
-class TestPendingOutputTokens(CustomTestCase):
+class TestPendingOutputIds(CustomTestCase):
     def _pending(self, result, reqs, *, decode, chunked_req=None, left=()):
         batch = SimpleNamespace(
             reqs=reqs,
@@ -200,7 +200,7 @@ class TestPendingOutputTokens(CustomTestCase):
             ),
         )
         processor = SimpleNamespace(still_in_batch=lambda req: req not in left)
-        return SchedulerBatchResultProcessor.pending_output_tokens(
+        return SchedulerBatchResultProcessor.pending_output_ids(
             processor, result, batch
         )
 
@@ -239,14 +239,14 @@ class TestPendingOutputTokens(CustomTestCase):
         calls = []
         processor = SimpleNamespace(
             advance_grammar_fsm=lambda result, batch: calls.append(("fsm", result)),
-            pending_output_tokens=lambda result, batch: (
+            pending_output_ids=lambda result, batch: (
                 calls.append(("pending", result)) or {req: [result]}
             ),
         )
         scheduler = SimpleNamespace(
             result_queue=[("b1", 1), ("b2", 2)], batch_result_processor=processor
         )
-        self.assertEqual(Scheduler._verify_barrier(scheduler), {req: [1, 2]})
+        self.assertEqual(Scheduler._sampling_barrier(scheduler), {req: [1, 2]})
         self.assertEqual(
             calls, [("fsm", 1), ("pending", 1), ("fsm", 2), ("pending", 2)]
         )

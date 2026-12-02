@@ -220,7 +220,7 @@ class VerifyStep(msgspec.Struct, frozen=True):
         facts = batch.sampling_info.facts
         grammar_mask = row_prefixes = None
         if host_tree is not None:
-            pending = barrier() if barrier is not None else {}
+            pending_output_ids = barrier() if barrier is not None else {}
             if facts.grammar:
                 grammar_mask = build_verify_grammar_mask(
                     grammars=batch.sampling_info.grammars,
@@ -230,7 +230,7 @@ class VerifyStep(msgspec.Struct, frozen=True):
                 )
             if facts.custom_logit_processor:
                 row_prefixes = host_tree.row_prefixes(
-                    [pending.get(req, []) for req in batch.reqs]
+                    [pending_output_ids.get(req, []) for req in batch.reqs]
                 )
         logits, sampling_info = logits_output.next_token_logits, batch.sampling_info
         if facts.edits_logits and not batch.forward_mode.is_idle():

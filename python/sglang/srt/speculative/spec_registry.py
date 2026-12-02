@@ -113,10 +113,10 @@ class CustomSpecAlgo:
     def supports_ragged_verify(self) -> bool:
         return False
 
-    def supports_verify_barrier(self) -> bool:
-        # Whether the worker calls the scheduler's verify barrier inside verify(),
+    def supports_sampling_barrier(self) -> bool:
+        # Whether the worker calls the scheduler's sampling barrier inside verify(),
         # for the grammar FSM advance and the custom logit processors' pending
-        # tokens, so spec decode with either keeps overlap.
+        # output ids, so spec decode with either keeps overlap.
         return False
 
     def has_draft_kv(self) -> bool:

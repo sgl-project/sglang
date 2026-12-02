@@ -678,12 +678,12 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
         return (
             self.has_grammar
             and not self.spec_algorithm.is_none()
-            and not self.spec_algorithm.supports_verify_barrier()
+            and not self.spec_algorithm.supports_sampling_barrier()
         )
 
     def custom_logit_processor_needs_sync(self, *, mixed_chunk: bool) -> bool:
         """Custom logit processors at verify read req.output_ids, which only
-        result processing extends. With the verify barrier, the tokens it lacks
+        result processing extends. With the sampling barrier, the tokens it lacks
         lead each row prefix instead, which only a processor that declares
         `supports_row_prefix` reads. A mixed step samples its decoding rows
         without the barrier, so `mixed_chunk` keeps the sync."""
@@ -694,7 +694,7 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
             or self.spec_algorithm.is_none()
         ):
             return False
-        if mixed_chunk or not self.spec_algorithm.supports_verify_barrier():
+        if mixed_chunk or not self.spec_algorithm.supports_sampling_barrier():
             return True
         return any(
             not entry.processor.supports_row_prefix

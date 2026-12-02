@@ -18,7 +18,7 @@ class TestStandaloneV2SpeculativeDecodingBase(
     StandaloneServerBase, CustomTestCase, RegexConstrainedMixin, JSONConstrainedMixin
 ):
     # Hosts the constrained mixins: overlap is on, so they exercise the
-    # verify barrier path.
+    # sampling barrier path.
     attention_backend = "fa3"
 
 

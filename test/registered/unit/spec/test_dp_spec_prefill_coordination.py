@@ -270,7 +270,7 @@ class TestDPSpecPrefillCoordinationWorker(CustomTestCase):
                     record("target", current)
                     if not is_prefill:
                         self.assertIs(current.spec_info, verify_input)
-                        self.assertEqual(kwargs["verify_barrier"], "barrier")
+                        self.assertEqual(kwargs["sampling_barrier"], "barrier")
                     return result
 
                 def extend(current, *args, **kwargs):

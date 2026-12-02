@@ -754,7 +754,7 @@ class FrozenKVMTPWorkerV2(EAGLEWorkerV2):
         )
 
     def forward_batch_generation(
-        self, batch: ScheduleBatch, on_publish=None, verify_barrier=None
+        self, batch: ScheduleBatch, on_publish=None, sampling_barrier=None
     ):
         # Mirrors EAGLEWorkerV2.forward_batch_generation; the only frozen-specific
         # change is the idle draft-input (FrozenKVMTPDraftInput + recurrent hidden
@@ -801,7 +801,7 @@ class FrozenKVMTPWorkerV2(EAGLEWorkerV2):
                 verify_input = self.draft_worker.draft(batch)
             assert verify_input.is_verify_input()
             batch.spec_info = verify_input
-            batch_output = self.verify(batch, verify_barrier=verify_barrier)
+            batch_output = self.verify(batch, sampling_barrier=sampling_barrier)
             # Publish before draft-extend so the fence is at verify-end.
             if on_publish is not None:
                 on_publish(batch_output.new_seq_lens)

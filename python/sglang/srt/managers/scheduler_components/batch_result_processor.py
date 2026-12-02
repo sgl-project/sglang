@@ -913,7 +913,7 @@ class SchedulerBatchResultProcessor:
     def _apply_prefill_grammar(
         self, *, req: Req, next_token_id: int, already_advanced: bool = False
     ) -> None:
-        # The verify barrier may have already advanced the FSM over this prefilled
+        # The sampling barrier may have already advanced the FSM over this prefilled
         # token (spec overlap path); only advance if not, but always sync
         # grammar.finished.
         if not already_advanced:
@@ -1009,7 +1009,7 @@ class SchedulerBatchResultProcessor:
         )
 
         # Advance the grammar FSM over this batch's committed tokens (idempotent):
-        # a worker with the verify barrier already did this inside verify();
+        # a worker with the sampling barrier already did this inside verify();
         # otherwise advance now. The run below consumes
         # result.grammar_retained_tokens instead of re-advancing.
         self.advance_grammar_fsm(result, batch)
@@ -1092,13 +1092,13 @@ class SchedulerBatchResultProcessor:
 
         This is the single place the spec-v2 FSM advances. It is idempotent
         (``result.grammar_advanced``) so it runs either eagerly — inside ``verify(N)``
-        via the scheduler's verify barrier, so the advance overlaps the target-verify
+        via the scheduler's sampling barrier, so the advance overlaps the target-verify
         forward — or lazily from the result processors on the non-overlap / non-EAGLE
         paths. It handles both decode (the accepted spec run) and extend (the single
         prefilled token) results, so the barrier can resolve whatever the previous
         batch was — e.g. the extend->decode boundary.
 
-        It checks the rows still in the batch itself: the verify barrier calls it
+        It checks the rows still in the batch itself: the sampling barrier calls it
         during ``run_batch``, before the step is processed.
         """
         if result.grammar_advanced or not batch.has_grammar:
@@ -1125,7 +1125,7 @@ class SchedulerBatchResultProcessor:
             result.grammar_advanced = True
             return
 
-        # Decode: only the spec-v2 path reaches here (the verify barrier for
+        # Decode: only the spec-v2 path reaches here (the sampling barrier for
         # spec-overlap workers and _resolve_spec_v2_tokens). Non-spec grammar decode
         # advances its FSM in process_batch_result_decode and has no accept_lens, so
         # bail out defensively.
@@ -1144,11 +1144,11 @@ class SchedulerBatchResultProcessor:
         result.grammar_retained_tokens = retained
         result.grammar_advanced = True
 
-    def pending_output_tokens(
+    def pending_output_ids(
         self, result: GenerationBatchResult, batch: ScheduleBatch
     ) -> Dict[Req, List[int]]:
         """The tokens processing ``result`` will append to req.output_ids, for
-        each request with a custom logit processor; the verify barrier hands
+        each request with a custom logit processor; the sampling barrier hands
         them to a verify that launches before ``result`` is processed. Call it
         after ``advance_grammar_fsm``: a grammar request commits its retained
         run. Mirrors what ``process_batch_result_prefill`` and

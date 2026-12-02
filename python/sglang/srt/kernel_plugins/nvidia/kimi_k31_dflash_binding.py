@@ -75,7 +75,7 @@ class DFlashRuntime(Protocol):
         batch: ScheduleBatch,
         *,
         on_publish: Optional[Callable[..., None]],
-        verify_barrier: Optional[Callable[[], Any]],
+        sampling_barrier: Optional[Callable[[], Any]],
     ) -> Optional[GenerationBatchResult]:
         """The decode branch of ``forward_batch_generation``. None, decided alike on
         every TP rank before any launch, runs SGLang's round. A runtime that binds
@@ -83,7 +83,7 @@ class DFlashRuntime(Protocol):
         pending append before its draft forward, and returns ``aux_done`` as the
         result's ``side_stream_done`` after appending there itself. A round that
         applies the grammar mask or custom logit processors passes
-        ``verify_barrier`` to ``VerifyStep.adjust``: under overlap it advances the
+        ``sampling_barrier`` to ``VerifyStep.adjust``: under overlap it advances the
         grammar FSM and returns the previous step's tokens, which req.output_ids
         lacks yet."""
 

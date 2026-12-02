@@ -169,10 +169,10 @@ class SpeculativeAlgorithm(Enum):
         graphs in the decode cuda graph runner."""
         return self.is_dflash_family()
 
-    def supports_verify_barrier(self) -> bool:
-        # Whether the worker calls the scheduler's verify barrier inside verify(),
+    def supports_sampling_barrier(self) -> bool:
+        # Whether the worker calls the scheduler's sampling barrier inside verify(),
         # for the grammar FSM advance and the custom logit processors' pending
-        # tokens, so spec decode with either keeps overlap.
+        # output ids, so spec decode with either keeps overlap.
         # Needs a GPU draft phase to hide the grammar CPU work under: NGRAM drafts
         # from a host corpus lookup, so it stays synchronous by design.
         # STANDALONE inherits the EAGLE V2 worker's verify path, barrier included.
