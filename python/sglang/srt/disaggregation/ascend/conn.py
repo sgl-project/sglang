@@ -1,6 +1,5 @@
 import concurrent.futures
 import logging
-from functools import cached_property
 from typing import List, Optional, Tuple
 
 import numpy as np
@@ -11,7 +10,6 @@ from sglang.srt.disaggregation.base.conn import StateType
 from sglang.srt.disaggregation.common.utils import group_concurrent_contiguous
 from sglang.srt.disaggregation.mooncake.buffers import group_units
 from sglang.srt.disaggregation.mooncake.conn import (
-    KVArgsRegisterInfo,
     MooncakeKVBootstrapServer,
     MooncakeKVManager,
     MooncakeKVReceiver,
@@ -88,9 +86,6 @@ def _build_page_interleaved_dcp_plan(
 
 
 class AscendKVManager(MooncakeKVManager):
-    # PP1 keeps the legacy bootstrap layout; registration carries the layer IDs.
-    legacy_dsv41_spec_layer_ids = True
-
     def __init__(
         self,
         args,
@@ -246,41 +241,6 @@ class AscendKVManager(MooncakeKVManager):
         layers_current_pp_stage = len(src_kv_ptrs)
         return src_kv_ptrs, sliced_dst_kv_ptrs, layers_current_pp_stage
 
-    @cached_property
-    def _uses_dsv41_pp_kv(self) -> bool:
-        return self.pp_size > 1 and any(
-            ratio in (1, 2)
-            for ratio in (getattr(self.kv_args, "mla_compression_ratios", None) or ())
-        )
-
-    def _kv_layout_mismatch(self, info: KVArgsRegisterInfo) -> Optional[str]:
-        if not self._uses_dsv41_pp_kv:
-            return super()._kv_layout_mismatch(info)
-        args = self.kv_args
-        n_src, n_dst = len(args.kv_data_ptrs), len(info.dst_kv_ptrs)
-        if not n_src:
-            return None
-        if (
-            len(args.kv_layer_ids) != n_src
-            or len(info.dst_kv_layer_ids or ()) != n_dst
-            or len(args.kv_item_lens) != n_src
-            or len(info.dst_kv_item_lens or ()) != n_dst
-        ):
-            return "DeepSeek-V4.1 PP requires a layer ID and item length for each KV entry"
-        if info.requires_dcp_relayout:
-            return None
-        try:
-            return self._state_stride_mismatch(
-                num_src_entries=n_src,
-                num_dst_entries=n_dst,
-                item_lens=args.kv_item_lens,
-                dst_item_lens=info.dst_kv_item_lens,
-                src_layer_ids=args.kv_layer_ids,
-                dst_layer_ids=info.dst_kv_layer_ids,
-            )
-        except RuntimeError as exc:
-            return f"DeepSeek-V4.1 PP KV layout could not be paired: {exc}"
-
     def send_kvcache(
         self,
         mooncake_session_id: str,
@@ -299,30 +259,26 @@ class AscendKVManager(MooncakeKVManager):
                 "Ascend PD transfer does not support HiSparse "
                 "destination device KV indices"
             )
-        self._validate_envelope_kv_layout(
-            dst_kv_ptrs, dst_kv_item_len, dst_attn_tp_size
-        )
-        if self._uses_dsv41_pp_kv:
-            if not self.kv_args.kv_data_ptrs:
-                return 0
-            if not self.kv_args.kv_layer_ids or not dst_layer_ids:
-                raise RuntimeError("DeepSeek-V4.1 PP KV transfer requires layer IDs")
-        if self._uses_dsv41_pp_kv or (
+        if not self.kv_args.kv_data_ptrs:
+            return 0
+        if self._uses_pp_kv_layer_ids(dst_layer_ids) or (
             self.is_hybrid_mla_backend
             and (self.pp_size > 1 or get_parallel().enable_dsa_cache_layer_split)
         ):
-            return self._send_kvcache_generic(
-                mooncake_session_id=mooncake_session_id,
-                item_lens=self.kv_args.kv_item_lens,
-                prefill_data_indices=prefill_kv_indices,
-                dst_data_indices=dst_kv_indices,
-                executor=executor,
-                src_layer_ids=self.kv_args.kv_layer_ids,
+            return super().send_kvcache(
+                mooncake_session_id,
+                prefill_kv_indices,
+                dst_kv_ptrs,
+                dst_kv_indices,
+                executor,
                 dst_layer_ids=dst_layer_ids,
-                src_keys=self._local_keys.kv,
-                dst_keys=self._peers[mooncake_session_id].keys.kv,
+                dst_kv_item_len=dst_kv_item_len,
+                dst_attn_tp_size=dst_attn_tp_size,
             )
 
+        self._validate_envelope_kv_layout(
+            dst_kv_ptrs, dst_kv_item_len, dst_attn_tp_size
+        )
         # Group by indices
         prefill_kv_blocks, dst_kv_blocks = group_concurrent_contiguous(
             prefill_kv_indices, dst_kv_indices

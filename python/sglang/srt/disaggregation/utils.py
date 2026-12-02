@@ -2067,9 +2067,10 @@ def _token_kv_view(token_to_kv_pool):
     return token_to_kv_pool.layer_router.wrapped_view() or token_to_kv_pool
 
 
-def get_dsv41_spec_layout(
-    kv_args: KVArgs, *, legacy_layer_ids: bool = False
-) -> Optional[dict]:
+_DSV41_SPEC_SHARED_FIELDS = ("num_draft_tokens", "compression_ratios")
+
+
+def get_dsv41_spec_layout(kv_args: KVArgs) -> Optional[dict]:
     """Describe the positional transfer layout without pool capacities or pointers."""
     ratios = getattr(kv_args, "mla_compression_ratios", None) or []
     if 2 not in ratios or str(get_spec().speculative_algorithm).upper() != "DSPARK":
@@ -2077,15 +2078,14 @@ def get_dsv41_spec_layout(
 
     from sglang.srt.disaggregation.base.conn import StateType
 
-    # The per-rank fields differ across PP stages; keep the wire schema
-    # rank-uniform for the bootstrap and decode peer comparisons.
+    shared = {
+        "num_draft_tokens": get_spec().speculative_num_draft_tokens,
+        "compression_ratios": list(ratios),
+    }
     if get_parallel().pp_size > 1:
-        if kv_args.state_types.count(StateType.SWA) < 1:
+        if StateType.SWA not in kv_args.state_types:
             raise RuntimeError("DeepSeek-V4.1 DSpark PD requires target SWA state")
-        return {
-            "num_draft_tokens": get_spec().speculative_num_draft_tokens,
-            "compression_ratios": list(ratios),
-        }
+        return shared
 
     if kv_args.state_types.count(StateType.SWA) != 2:
         raise RuntimeError(
@@ -2093,13 +2093,28 @@ def get_dsv41_spec_layout(
         )
 
     return {
-        "num_draft_tokens": get_spec().speculative_num_draft_tokens,
-        "compression_ratios": list(ratios),
-        "kv_layer_ids": [] if legacy_layer_ids else list(kv_args.kv_layer_ids),
+        **shared,
+        # Preserve Ascend's PP1 bootstrap schema; the transfer registers real IDs.
+        "kv_layer_ids": (
+            []
+            if get_disagg().disaggregation_transfer_backend == "ascend"
+            else list(kv_args.kv_layer_ids)
+        ),
         "kv_item_lens": list(kv_args.kv_item_lens),
         "state_types": [state_type.value for state_type in kv_args.state_types],
         "state_item_lens": [list(items) for items in kv_args.state_item_lens],
     }
+
+
+def dsv41_spec_layout_mismatches(
+    local: Optional[dict], peer: Optional[dict], *, prefill_pp_size: int
+) -> list[str]:
+    local, peer = local or {}, peer or {}
+    # PP prefill publishes only fields common to all stages.
+    keys = (
+        _DSV41_SPEC_SHARED_FIELDS if prefill_pp_size > 1 else local.keys() | peer.keys()
+    )
+    return sorted(key for key in keys if local.get(key) != peer.get(key))
 
 
 def get_spec_kv_layout(kv_args: KVArgs) -> Optional[dict]:

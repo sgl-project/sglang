@@ -1118,6 +1118,9 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
         )
         return PeerBuffers(remote=remote, keys=keys)
 
+    def _uses_pp_kv_layer_ids(self, dst_layer_ids: Optional[List[int]]) -> bool:
+        return self.pp_size > 1 and bool(self.kv_args.kv_layer_ids or dst_layer_ids)
+
     def _kv_layout_mismatch(self, info: KVArgsRegisterInfo) -> Optional[str]:
         """Reject a decode peer whose KV page stride differs from ours.
 
@@ -1130,13 +1133,14 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
         Checked for MLA pools, pools that publish KV layer ids, and plain MHA
         pools at the same attn TP size; not for TP-sliced MHA.
         """
+        args = self.kv_args
+        n_src = len(args.kv_data_ptrs)
         if (
-            not self.kv_args.kv_item_lens
-            or not info.dst_kv_item_lens
+            not n_src
             or info.requires_dcp_relayout
-            # `_validate_envelope_kv_layout` checks the unified-memory envelope.
+            # The envelope validator handles unified memory.
             or get_memory().enable_unified_memory
-            # TP-sliced MHA (`send_kvcache_slice`) has a different stride by design.
+            # TP-sliced MHA has a different stride by design.
             or not (
                 self.is_mla_backend
                 or self.is_hybrid_mla_backend
@@ -1144,26 +1148,42 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
             )
         ):
             return None
+
+        n_dst = len(info.dst_kv_ptrs)
+        use_layer_ids = self._uses_pp_kv_layer_ids(info.dst_kv_layer_ids)
+        if use_layer_ids:
+            if (
+                len(args.kv_layer_ids or ()) != n_src
+                or len(info.dst_kv_layer_ids or ()) != n_dst
+                or len(args.kv_item_lens) != n_src
+                or len(info.dst_kv_item_lens or ()) != n_dst
+            ):
+                return "PP KV transfer requires a layer ID and item length for each entry"
+        elif not args.kv_item_lens or not info.dst_kv_item_lens:
+            return None
+
         try:
             if _uses_flat_entry_layout(
                 mla_backend=self.is_mla_backend or self.is_hybrid_mla_backend,
                 force_flat=False,
-                has_layer_ids=bool(self.kv_args.kv_layer_ids or info.dst_kv_layer_ids),
+                has_layer_ids=bool(args.kv_layer_ids or info.dst_kv_layer_ids),
                 state_type=None,
-                num_src_entries=len(self.kv_args.kv_data_ptrs),
-                num_dst_entries=len(info.dst_kv_ptrs),
+                num_src_entries=n_src,
+                num_dst_entries=n_dst,
             ):
                 mismatch = self._state_stride_mismatch(
-                    num_src_entries=len(self.kv_args.kv_data_ptrs),
-                    num_dst_entries=len(info.dst_kv_ptrs),
-                    item_lens=self.kv_args.kv_item_lens,
+                    num_src_entries=n_src,
+                    num_dst_entries=n_dst,
+                    item_lens=args.kv_item_lens,
                     dst_item_lens=info.dst_kv_item_lens,
-                    src_layer_ids=self.kv_args.kv_layer_ids,
+                    src_layer_ids=args.kv_layer_ids,
                     dst_layer_ids=info.dst_kv_layer_ids,
                 )
             else:
                 mismatch = self._mha_kv_stride_mismatch(info)
         except Exception as e:
+            if use_layer_ids:
+                return f"PP KV layout could not be paired: {e}"
             # Same policy as the state check: never kill the bootstrap thread.
             logger.warning(
                 "Could not pre-check the KV layout for session %s: %s",
@@ -1175,7 +1195,7 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
             return None
         return (
             f"PD KV layout mismatch ({mismatch}, page_size="
-            f"{self.kv_args.page_size}). Prefill and decode allocated different "
+            f"{args.page_size}). Prefill and decode allocated different "
             "KV cache layouts, e.g. different DSA attention backends "
             "(--dsa-prefill-backend / --dsa-decode-backend) or --kv-cache-dtype; "
             "use the same settings on both roles."
