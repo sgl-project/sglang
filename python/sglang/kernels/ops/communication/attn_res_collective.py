@@ -7,7 +7,11 @@ from typing import TYPE_CHECKING, Callable
 
 import torch
 
-from sglang.kernels.ops.attention.attn_res import _jit_fused_tma_module, _tuning
+from sglang.kernels.ops.attention.attn_res import (
+    _jit_fused_lamport_module,
+    _jit_fused_tma_module,
+    _tuning,
+)
 from sglang.kernels.ops.communication.comm_registry import CommRegistry
 from sglang.srt.utils.custom_op import register_custom_op
 
@@ -164,5 +168,47 @@ def attn_res_fused_pull_rs(
         max_blocks,
         # prefix_out, not input: the shard this rank actually aggregates.
         *_tuning(nvb, prefix_out.shape[0]),
+    )
+    return out, prefix_out
+
+
+def attn_res_fused_lamport(
+    comm: Communicator,
+    input: torch.Tensor,
+    residual: torch.Tensor | None,
+    prefix_out: torch.Tensor,
+    bank: torch.Tensor,
+    cw: torch.Tensor,
+    ow: torch.Tensor,
+    out: torch.Tensor,
+    nvb: int,
+    eps: float,
+    *,
+    two_shot: bool | None = None,
+    cluster_size: int | None = None,
+    write_prefix: bool = False,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Fused Lamport AR + residual + attention-residual + output RMSNorm."""
+    num_tokens = input.shape[0]
+    if two_shot is None:
+        two_shot = num_tokens > 16
+    if cluster_size is None:
+        cluster_size = 4 if num_tokens <= 128 else 1
+    _jit_fused_lamport_module(
+        comm.world_size,
+        two_shot,
+        cluster_size,
+    ).run(
+        comm,
+        input,
+        residual,
+        prefix_out,
+        bank,
+        cw,
+        ow,
+        out,
+        nvb,
+        eps,
+        write_prefix,
     )
     return out, prefix_out

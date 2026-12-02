@@ -55,6 +55,36 @@ def _jit_fused_tma_module(
     )
 
 
+@cache_once
+def _jit_fused_lamport_module(
+    world_size: int,
+    two_shot: bool,
+    cluster_size: int,
+) -> Module:
+    """Compile and cache the cluster-per-token Lamport-AR + attn_res + RMSNorm kernel."""
+    cuda = current_arch().cuda
+    major, minor = cuda.capability if cuda is not None else (0, 0)
+    if major < 10 or major == 12:
+        raise RuntimeError(
+            "attn_res_fused_lamport requires SM100+ excluding SM12x; "
+            f"SM{major}{minor} is unsupported"
+        )
+    args = make_cpp_args(
+        _DIM,
+        _MAX_BANK_ROWS,
+        cluster_size,
+        world_size,
+        two_shot,
+    )
+    return load_jit(
+        _make_name("fused_lamport"),
+        *args,
+        cuda_files=["kimi_k3/attn_res/fused_tma.cuh"],
+        cuda_wrappers=[("run", f"AttnResFusedLamportKernel<{args}>::run")],
+        extra_cuda_cflags=["-O3", "--use_fast_math"],
+    )
+
+
 # Benchmarked-best (chunk_rows, occupancy, consumer_regs) per nvb
 # (GB200/GB300-class, H=7168). nvb=1 is latency-bound per token, so 2 CTAs/SM
 # (occupancy=2, which excludes setmaxnreg: 4*Nc + 2*Np > 512) wins large T by
