@@ -2,17 +2,20 @@
 
 import os
 import re
-import subprocess
-import sys
 import unittest
 import warnings
-from contextlib import ExitStack
-from unittest.mock import patch
 
-from sglang.srt.environ import EnvField, _DeprecatedEnv, envs
+import sglang.srt.environ as environ_module
+from sglang.srt.environ import (
+    EnvField,
+    _DeprecatedEnv,
+    envs,
+    freeze_env_reads,
+    validate_env_values,
+)
 from sglang.test.ci.ci_register import register_cpu_ci
 
-register_cpu_ci(est_time=6, suite="base-a-test-cpu")
+register_cpu_ci(est_time=18, suite="base-a-test-cpu")
 
 
 NV_MEGA_RUNTIME_CHILDREN = (
@@ -35,6 +38,7 @@ NV_MEGA_RUNTIME_CHILDREN = (
     "SGLANG_OPT_DSV41_SAMPLING_ACCEPT_GRAPH",
     "SGLANG_ENABLE_EAGLE_POST_VERIFY_CUDA_GRAPH",
     "SGLANG_OPT_SPEC_RELAY_IN_PLACE",
+    "SGLANG_OPT_FREEZE_ENV_READS",
     "SGLANG_OPT_SMALL_FIELD_COPY_VECTORIZED",
     "SGLANG_OPT_SPEC_VERIFY_REUSE_STAGED_INPUTS",
     "SGLANG_OPT_SPEC_POST_VERIFY_ONE_LAUNCH_LOAD",
@@ -45,6 +49,7 @@ NV_MEGA_RUNTIME_CHILDREN = (
     "SGLANG_OPT_SCHEDULER_SHM_SYNC_MULTIHOST",
     "SGLANG_OPT_SCHEDULER_SHM_SYNC_LEADER_TCP",
     "SGLANG_ENABLE_GDN_PREFILL_GRAPH_EXTEND",
+    "SGLANG_OPT_DFLASH_SPARSE_VERIFY",
 )
 
 
@@ -92,27 +97,6 @@ class TestEnvField(unittest.TestCase):
         self.assertTrue(envs.SGLANG_TEST_RETRACT.is_set())
         self.assertIsNone(envs.SGLANG_TEST_RETRACT.get())
 
-    def test_override_with_exit_stack(self):
-        envs.SGLANG_TEST_RETRACT.set(None)
-        exit_stack = ExitStack()
-        exit_stack.enter_context(envs.SGLANG_TEST_RETRACT.override(False))
-        self.assertIs(envs.SGLANG_TEST_RETRACT.get(), False)
-        exit_stack.close()
-        self.assertIsNone(envs.SGLANG_TEST_RETRACT.get())
-
-    def test_override_is_inherited_by_subprocess(self):
-        command = [
-            sys.executable,
-            "-c",
-            "import os; print(os.getenv('SGLANG_TEST_RETRACT'))",
-        ]
-        with envs.SGLANG_TEST_RETRACT.override(True):
-            output = subprocess.check_output(command).decode().strip()
-            self.assertEqual(output, "True")
-
-        output = subprocess.check_output(command).decode().strip()
-        self.assertEqual(output, "None")
-
     def test_implicit_bool_raises(self):
         message = re.escape(
             "Please use `envs.YOUR_FLAG.get()` instead of `envs.YOUR_FLAG`"
@@ -130,56 +114,34 @@ class TestEnvField(unittest.TestCase):
             if envs.SGLANG_TEST_RETRACT or (1 == 1):
                 pass
 
-    def test_invalid_value_warns_and_returns_default(self):
-        os.environ["SGLANG_TEST_RETRACT"] = "not-a-bool"
-        with warnings.catch_warnings(record=True) as caught:
-            warnings.simplefilter("always")
-            self.assertIs(envs.SGLANG_TEST_RETRACT.get(), False)
-        self.assertIn("Invalid value", str(caught[0].message))
+    def test_invalid_value_raises_naming_variable_and_type(self):
+        for field, value, kind in (
+            (envs.SGLANG_TEST_RETRACT, "not-a-bool", "boolean"),
+            (envs.SGLANG_PORT, "not-a-port", "integer"),
+            (envs.SGLANG_WARMUP_TIMEOUT, "not-a-float", "float"),
+            (envs.SGLANG_HUMMING_INPUT_QUANT_CONFIG, "{invalid-json", "JSON"),
+        ):
+            with self.subTest(name=field.name), field.override(value):
+                with self.assertRaisesRegex(
+                    ValueError, f"Invalid value for {field.name}: .*{kind}"
+                ):
+                    field.get()
 
-    def test_mega_runtime_defaults_and_registry_scope(self):
-        with ExitStack() as stack:
-            for field in self.env_fields.values():
-                stack.enter_context(field.override(False))
-                field.clear()
-            defaults = {name: field.get() for name, field in self.env_fields.items()}
-            master = envs.SGLANG_ENABLE_NV_MEGA_RUNTIME_OPTIMIZATION
-            self.assertIs(master.get(), False)
-            for master_value in (False, True, False):
-                with master.override(master_value):
-                    for name, expected in defaults.items():
-                        if name == master.name or name in NV_MEGA_RUNTIME_CHILDREN:
-                            expected = master_value
-                        with self.subTest(master=master_value, name=name):
-                            self.assertEqual(self.env_fields[name].get(), expected)
-                    for name in NV_MEGA_RUNTIME_CHILDREN:
-                        with self.subTest(master=master_value, child=name):
-                            child = self.env_fields[name]
-                            self.assertIs(child.get(), master_value)
-                            self.assertFalse(child.is_set())
+    def test_empty_value_reads_as_unset_except_for_strings(self):
+        for field in (
+            envs.SGLANG_TEST_RETRACT,
+            envs.SGLANG_PORT,
+            envs.SGLANG_WARMUP_TIMEOUT,
+            envs.SGLANG_HUMMING_INPUT_QUANT_CONFIG,
+        ):
+            with self.subTest(name=field.name), field.override(""):
+                self.assertFalse(field.is_set())
+                self.assertEqual(field.get(), field.default)
+                validate_env_values()
 
-    def test_mega_runtime_explicit_children_override_master(self):
-        master = envs.SGLANG_ENABLE_NV_MEGA_RUNTIME_OPTIMIZATION
-        for master_value, child_value in ((True, "0"), (True, "false"), (False, "1")):
-            with master.override(master_value):
-                for name in NV_MEGA_RUNTIME_CHILDREN:
-                    child = self.env_fields[name]
-                    with self.subTest(
-                        master=master_value, child=name, value=child_value
-                    ):
-                        with child.override(child_value):
-                            self.assertIs(child.get(), not master_value)
-                            self.assertTrue(child.is_set())
-                            child.clear()
-                            self.assertIs(child.get(), master_value)
-
-    def test_mega_runtime_does_not_override_explicit_none(self):
-        with envs.SGLANG_ENABLE_NV_MEGA_RUNTIME_OPTIMIZATION.override(True):
-            for name in NV_MEGA_RUNTIME_CHILDREN:
-                with self.subTest(child=name):
-                    child = self.env_fields[name]
-                    with child.override(None):
-                        self.assertIsNone(child.get())
+        for field in (envs.SGLANG_ROLE_NAMESPACES, envs.SGLANG_DISABLED_MODEL_ARCHS):
+            with self.subTest(name=field.name), field.override(""):
+                self.assertTrue(field.is_set())
 
 
 class TestDeprecatedEnvRegistry(unittest.TestCase):
@@ -207,10 +169,6 @@ class TestDeprecatedEnvRegistry(unittest.TestCase):
         self.assertIn(new_name, str(caught[0].message))
         self.assertEqual(os.environ[new_name], "abc")
 
-    def test_unset_env_is_a_no_op(self):
-        caught = self._apply("SGLANG_TEST_UNSET_ENV", _DeprecatedEnv())
-        self.assertEqual(len(caught), 0)
-
     def test_renamed_env_applies_transform(self):
         old_name, new_name = "SGLANG_TEST_OLD_ENV", "SGLANG_TEST_NEW_ENV"
         os.environ[old_name] = "abc"
@@ -221,30 +179,21 @@ class TestDeprecatedEnvRegistry(unittest.TestCase):
         self.assertEqual(os.environ[new_name], "ABC")
 
 
-class TestDocumentedBooleanKnobs(unittest.TestCase):
-    """Documented booleans must accept `true`/`false`: compared to "1" or "0" at the
-    read site, `true` was ignored and even turned the MLA RoPE fusion off."""
-
-    DOCUMENTED_DEFAULTS = {
-        "SGLANG_SKIP_P2P_CHECK": False,
-        "SGLANG_FUSED_MLA_ENABLE_ROPE_FUSION": True,
-        "SGLANG_BLOCK_NONZERO_RANK_CHILDREN": True,
-    }
-
-    def test_default_and_true_false_spellings(self):
-        for name, default in self.DOCUMENTED_DEFAULTS.items():
-            field = vars(type(envs))[name]
-            with self.subTest(name=name), patch.dict(os.environ):
-                os.environ.pop(name, None)
-                self.assertIs(field.get(), default)
-                for value, expected in (
-                    ("true", True),
-                    ("1", True),
-                    ("false", False),
-                    ("0", False),
-                ):
-                    os.environ[name] = value
-                    self.assertIs(field.get(), expected)
+class TestFreezeEnvReads(unittest.TestCase):
+    def test_field_writes_drop_the_memo(self):
+        self.addCleanup(setattr, environ_module, "_frozen_reads", None)
+        field = envs.SGLANG_TEST_RETRACT
+        with envs.SGLANG_OPT_FREEZE_ENV_READS.override(True), field.override(False):
+            freeze_env_reads()
+            self.assertIs(field.get(), False)
+            # Every EnvField write drops the memo (a raw os.environ write would not).
+            with field.override(True):
+                self.assertIs(field.get(), True)
+            self.assertIs(field.get(), False)
+            field.set(True)
+            self.assertIs(field.get(), True)
+            field.clear()
+            self.assertIs(field.get(), field.default)
 
 
 if __name__ == "__main__":

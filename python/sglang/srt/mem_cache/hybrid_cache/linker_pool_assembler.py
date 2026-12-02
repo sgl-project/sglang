@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Iterable, Sequence
 from dataclasses import replace
 from functools import partial
 from typing import Any
@@ -10,6 +10,7 @@ from typing import Any
 import numpy as np
 import torch
 
+from sglang.srt.environ import envs
 from sglang.srt.layers.dcp.layout import maybe_dcp_kernel_indices
 from sglang.srt.mem_cache.hicache_storage import (
     PoolHitPolicy,
@@ -38,9 +39,19 @@ class DevicePoolEntry:
         dcp_sharded: bool = False,
         index_mapper: Callable[[torch.Tensor], torch.Tensor] | None = None,
     ):
+        from sglang.srt.mem_cache.page_interleave_pool import (
+            PageInterleaveKVPoolMixin,
+        )
+
         self.name = name
         self.indices_from_pool = indices_from_pool
         self.device_pool = device_pool
+        # A page-interleaved pool holds only the pages its shard rank owns.
+        self.placement = None
+        self.shard_rank = 0
+        if isinstance(device_pool, PageInterleaveKVPoolMixin):
+            self.placement = device_pool.placement
+            self.shard_rank = device_pool.shard_rank
         self.components = [list(component) for component in components]
         self.layer_mapping = layer_mapping
         self.page_size = page_size
@@ -81,11 +92,37 @@ class DevicePoolEntry:
                 offset += size
             self._component_offsets.append(offsets)
 
+    @property
+    def objects_per_page(self) -> int:
+        # A packed entry stores a whole page as one object.
+        return 1 if self.packed else len(self.components)
+
     def get_hybrid_pool_buffer(self) -> list[torch.Tensor]:
         return self.kv_buffer
 
     def translate_indices(self, indices: torch.Tensor) -> torch.Tensor:
         return self._index_mapper(indices) if self._index_mapper else indices
+
+    def owned_pages(
+        self, keys: list[str], indices: torch.Tensor, start_owner: int
+    ) -> tuple[list[str], torch.Tensor]:
+        """Keys and pool-local indices of the pages this shard rank owns."""
+        pages = indices.reshape(-1, self.page_size)
+        if len(keys) != len(pages):
+            raise ValueError(
+                f"Pool {self.name} got {len(keys)} keys for {len(pages)} pages."
+            )
+        # Owners follow the host-tracked rotation, so slicing needs no device read.
+        shard_size = self.placement.spec.shard_size
+        first = (self.shard_rank - start_owner) % shard_size
+        owned = pages[first::shard_size].flatten()
+        if envs.SGLANG_DEBUG_MEMORY_POOL.get() and len(owned):
+            owners = self.placement.owner_of(owned).unique().tolist()
+            assert owners == [self.shard_rank], (
+                f"Pool {self.name}: start owner {start_owner} selects pages "
+                f"owned by {owners}, not shard rank {self.shard_rank}"
+            )
+        return keys[first::shard_size], self.placement.local_index(owned)
 
     def _rows(self, indices: torch.Tensor) -> list[int]:
         slots = indices.detach().to(device="cpu", dtype=torch.int64).flatten()
@@ -136,36 +173,58 @@ class DevicePoolEntry:
     def prepare_locations(self, indices: torch.Tensor) -> list[int]:
         return self._rows(indices)
 
-    def get_prepared_layer_range_meta(
-        self, locations: list[int] | np.ndarray, layer: int
-    ):
-        """Range metadata for one layer, one nested list per object.
+    def get_prepared_layer_range_meta(self, locations: Sequence[int], layer: int):
+        return self.get_prepared_layers_range_meta(locations, (layer,))
 
-        Every row emits the same (size, offset) items, so all rows share one
-        read-only list each; the pointers are affine in the row.
+    def get_prepared_layers_range_meta(
+        self, locations: Sequence[int], layers: Iterable[int]
+    ) -> tuple[list, list, list] | None:
+        """Ranges that read every mapped layer of ``layers`` for each location.
+
+        Packed entries return one range list per location (layer-major); other
+        entries return one per location and component item, holding that item's
+        slice of every layer. None when no layer is mapped.
         """
-        mapped = self.layer_mapping.get(layer)
-        if mapped is None:
+        per_layer = []
+        for layer in layers:
+            mapped = self.layer_mapping.get(layer)
+            if mapped is None:
+                continue
+            buffer_indices = [mapped] if isinstance(mapped, int) else list(mapped)
+            per_layer.append(
+                [
+                    (*component[index], offsets[index])
+                    for component, offsets in zip(
+                        self.buffer_meta, self._component_offsets
+                    )
+                    for index in buffer_indices
+                ]
+            )
+        if not per_layer:
             return None
-        buffer_indices = [mapped] if isinstance(mapped, int) else list(mapped)
 
-        items = [
-            (*component[buffer_index], offsets[buffer_index])
-            for component, offsets in zip(self.buffer_meta, self._component_offsets)
-            for buffer_index in buffer_indices
-        ]
-        base = np.array([item[0] for item in items], dtype=np.int64)
-        stride = np.array([item[1] for item in items], dtype=np.int64)
+        # Per-row Python loops dominated large loads; build the grid in numpy.
         rows = np.asarray(locations, dtype=np.int64)
-        ptrs = rows[:, None] * stride + base
-        row_sizes = [item[2] for item in items]
-        row_offsets = [item[3] for item in items]
         if self.packed:
-            return ptrs.tolist(), [row_sizes] * len(rows), [row_offsets] * len(rows)
+            items = np.array(
+                [item for items in per_layer for item in items], dtype=np.int64
+            )
+            ptrs = rows[:, None] * items[:, 1] + items[:, 0]
+            # Every row shares one read-only size and offset list.
+            sizes, offsets = items[:, 2].tolist(), items[:, 3].tolist()
+            return ptrs.tolist(), [sizes] * len(rows), [offsets] * len(rows)
+
+        if len({len(items) for items in per_layer}) != 1:
+            raise ValueError(
+                f"Pool {self.name} maps a different number of buffers per layer."
+            )
+        # (item, layer, field): one range list per item gathers all layers.
+        items = np.array(per_layer, dtype=np.int64).transpose(1, 0, 2)
+        ptrs = rows[:, None, None] * items[None, :, :, 1] + items[None, :, :, 0]
         return (
-            ptrs.reshape(-1, 1).tolist(),
-            [[value] for value in row_sizes] * len(rows),
-            [[value] for value in row_offsets] * len(rows),
+            ptrs.reshape(-1, items.shape[1]).tolist(),
+            items[:, :, 2].tolist() * len(rows),
+            items[:, :, 3].tolist() * len(rows),
         )
 
 
@@ -214,17 +273,28 @@ class DevicePoolGroup:
             source = by_name.get(source_name)
             if source is None or not source.keys:
                 continue
+            entry = self.entry_map[name]
             indices = source.device_indices
+            keys = list(source.keys)
+            if entry.placement is not None and indices is not None:
+                if source.start_owner is None:
+                    raise ValueError(
+                        f"Pool {name} is page-interleaved but the transfer has "
+                        "no start owner."
+                    )
+                # May leave no keys; the transfer stays so every rank takes
+                # the same queue/ACK path.
+                keys, indices = entry.owned_pages(keys, indices, source.start_owner)
             resolved.append(
                 replace(
                     source,
                     name=name,
                     host_indices=(
-                        self.entry_map[name].translate_indices(indices)
+                        entry.translate_indices(indices)
                         if indices is not None
                         else None
                     ),
-                    keys=list(source.keys),
+                    keys=keys,
                     hit_policy=(
                         PoolHitPolicy.ALL_PAGES
                         if source_name == PoolName.KV
@@ -757,21 +827,23 @@ def _build_mamba_device_pool_group(
                     index_mapper=dcp_mapper,
                 )
             )
+    num_layers = 1 + max(layer for entry in entries for layer in entry.layer_mapping)
+    num_layers = max(
+        [num_layers, *(pool.layer_num for pool in params.sidecar_draft_device_pools)]
+    )
     entries.extend(
         _sidecar_draft_entries(
-            params, page_size, dcp_size=dcp_size, dcp_mapper=dcp_mapper
+            params, page_size, num_layers, dcp_size=dcp_size, dcp_mapper=dcp_mapper
         )
     )
-    num_layers = max(layer for entry in entries for layer in entry.layer_mapping)
     # Not rank_replicated: the Mamba state is TP-sharded.
-    return DevicePoolGroup(
-        entries, num_layers + 1, page_size, restores_sidecar_drafts=True
-    )
+    return DevicePoolGroup(entries, num_layers, page_size, restores_sidecar_drafts=True)
 
 
 def _sidecar_draft_entries(
     params: Any,
     page_size: int,
+    num_layers: int,
     *,
     dcp_size: int = 1,
     dcp_mapper: Callable[[torch.Tensor], torch.Tensor] | None = None,
@@ -784,9 +856,11 @@ def _sidecar_draft_entries(
         draft_page_size = page_size // dcp_size if draft_dcp_sharded else page_size
         if draft_pool.page_size != draft_page_size:
             raise ValueError("Draft KV page size must match the tree page size.")
-        # Draft layer i rides transfer layer i; the draft reads it only after
-        # the batch's loads finish.
-        layer_mapping = {layer: layer for layer in range(draft_pool.layer_num)}
+        if draft_pool.layer_num > num_layers:
+            raise ValueError("Draft KV has more layers than the target transfers.")
+        # Draft depth i waits on the tail transfer layer carrying its KV.
+        offset = num_layers - draft_pool.layer_num
+        layer_mapping = {offset + layer: layer for layer in range(draft_pool.layer_num)}
         if type(draft_pool) is MLATokenToKVPool:
             entry = DevicePoolEntry(
                 name=PoolName.DRAFT,
@@ -861,7 +935,7 @@ def _build_minimax_m3_nvfp4_device_pool_group(
             page_size=page_size,
             rows_are_pages=True,
         ),
-        *_sidecar_draft_entries(params, page_size),
+        *_sidecar_draft_entries(params, page_size, main_pool.layer_num),
     ]
     # Not rank_replicated: the KV heads are TP-sharded.
     return DevicePoolGroup(

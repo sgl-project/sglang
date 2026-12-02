@@ -1,6 +1,7 @@
 ---
 title: Kimi-K3
 description: "Deploy Moonshot AI's Kimi-K3 with SGLang — a 2.8T-parameter hybrid Mixture-of-Experts vision-language model (Kimi Delta Attention + MLA, 16/896 active experts) with NVIDIA, AMD, and NPU recipes."
+modalities: [text]
 ---
 
 ## Deployment
@@ -39,8 +40,8 @@ For how to launch the image, see [Install → Method 3: Using Docker](../../../d
 <Tab title="NPU">
 
 ```bash Command
-docker pull quay.io/ascend/sglang:main-cann9.1.0-a3   # Ascend A3 Series
-docker pull lmsysorg/sglang:main-cann9.1.0-950        # Ascend 950PR/DT Series
+docker pull quay.io/ascend/sglang:main-cann9.2.0-a3   # Ascend A3 Series
+docker pull lmsysorg/sglang:main-cann9.2.0-950        # Ascend 950PR/DT Series
 ```
 
 For host and platform setup, see the
