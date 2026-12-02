@@ -24,8 +24,11 @@ from sglang.srt.model_executor.runner_backend_utils.breakable_cuda_graph.breakab
     eager_on_graph,
 )
 from sglang.srt.runtime_context import get_parallel
+from sglang.srt.utils import is_npu
 
 logger = logging.getLogger(__name__)
+
+_is_npu = is_npu()
 
 # The running layer's slot and the next sharded layer's, gathered while it runs.
 NUM_SLOTS = 2
@@ -77,11 +80,11 @@ class DwdpWeights:
             self._group_size,
         )
         if self._store is None:
-            store_type = HcclShardStore if self._device.type == "npu" else ShardStore
+            store_type = HcclShardStore if _is_npu else ShardStore
             self._store = store_type(
                 unit_layers=self.layers,
                 slot_numel=layout.slot_numel,
-                num_slots=1 if self._device.type == "npu" else NUM_SLOTS,
+                num_slots=1 if _is_npu else NUM_SLOTS,
                 dtype=in_w.dtype,
                 device=self._device,
                 dummy_load=self._dummy_load,
@@ -124,7 +127,7 @@ class DwdpWeights:
         if self._store is None:
             raise RuntimeError(f"DWDP {self.name}: no layer was bound")
         self._store.map_shards(self._group, self._group_rank)
-        if not isinstance(self._store, HcclShardStore):
+        if not _is_npu:
             self._prefetch = SlotPrefetcher(
                 self._store.copy_unit, num_slots=NUM_SLOTS, device=self._device
             )
@@ -153,11 +156,11 @@ class DwdpWeights:
 
     def needs_layer_hook(self, layer_idx: int) -> bool:
         return layer_idx in self._unit_index or (
-            self._device.type != "npu" and layer_idx > self.layers[-1]
+            not _is_npu and layer_idx > self.layers[-1]
         )
 
     def on_layer_start(self, layer_idx: int) -> None:
-        if isinstance(self._store, HcclShardStore):
+        if _is_npu:
             # All attention-DP ranks, including idle ranks, enter the same
             # layer hooks. Do not prefetch across forwards with collectives.
             self._store.copy_unit(self._unit_index[layer_idx])
@@ -201,7 +204,7 @@ class KdaDwdp:
             list(tp_group.ranks), par.attn_tp_size, group_size, tp_group.rank_in_group
         )
         # Every rank creates every subgroup, in the same order (torch.distributed contract).
-        backend = "hccl" if tp_group.device.type == "npu" else "gloo"
+        backend = "hccl" if _is_npu else "gloo"
         groups = [dist.new_group(m, backend=backend) for m in group_members]
         common = dict(
             group=groups[my_group],
