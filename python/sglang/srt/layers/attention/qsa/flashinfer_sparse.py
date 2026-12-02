@@ -99,12 +99,6 @@ def plan_rows(rows: int) -> int:
     return -(-rows // 64) * 64
 
 
-class _Plan(msgspec.Struct, frozen=True):
-    wrapper: object
-    workspace: torch.Tensor
-    out: torch.Tensor
-
-
 class _Padded(msgspec.Struct, frozen=True):
     q: torch.Tensor
     seq_lens: torch.Tensor
@@ -160,9 +154,11 @@ class FlashInferSparseDecode:
         self.max_pages = -(-max_context_len // page_size)
         self.device = torch.device(device)
         self.dtype = dtype
-        # Each wrapper binds one layer's K/V storage, so plans are per (rows, layer).
-        # Workspaces stay under 1 MiB each (<= 512 rows, 256K context).
-        self._plans: Dict[Tuple[int, int], _Plan] = {}
+        # Each wrapper binds one layer's K/V storage, so wrappers are per (rows, layer).
+        self._plans: Dict[Tuple[int, int], object] = {}
+        # Layers run one after another on one stream and a run leaves nothing in the
+        # workspace for the next one, so the wrappers of a batch size share it.
+        self._workspaces: Dict[int, torch.Tensor] = {}
         self._tables: Dict[int, torch.Tensor] = {}
         self._padded: Dict[int, _Padded] = {}
 
@@ -227,23 +223,13 @@ class FlashInferSparseDecode:
         padded.block_ids[:live].copy_(block_ids)
         return padded.q, padded.block_ids, padded.seq_lens
 
-    def _plan(
-        self,
-        *,
-        rows: int,
-        layer_id: int,
-        q5: torch.Tensor,
-        k_hnd: torch.Tensor,
-        table: torch.Tensor,
-    ) -> _Plan:
-        plan = self._plans.get((rows, layer_id))
-        if plan is not None:
-            return plan
-        if torch.cuda.is_current_stream_capturing():
-            raise RuntimeError(
-                "FlashInfer sparse decode must run once eagerly for batch size "
-                f"{rows} before CUDA-graph capture"
-            )
+    def _workspace(
+        self, *, rows: int, q5: torch.Tensor, k_hnd: torch.Tensor, table: torch.Tensor
+    ) -> torch.Tensor:
+        """The workspace every layer's wrapper for ``rows`` shares."""
+        workspace = self._workspaces.get(rows)
+        if workspace is not None:
+            return workspace
         workspace_bytes = self._workspace_size(
             q5,
             k_hnd,
@@ -255,7 +241,37 @@ class FlashInferSparseDecode:
             kv_block_size=self.compress_ratio,
             split_kv=True,
         )
-        workspace = torch.empty(workspace_bytes, dtype=torch.uint8, device=self.device)
+        # Zeroed once and bound whole to every wrapper: FlashInfer's contract for
+        # plans that share a workspace on one stream.
+        workspace = torch.zeros(workspace_bytes, dtype=torch.uint8, device=self.device)
+        self._workspaces[rows] = workspace
+        logger.debug(
+            "QSA FlashInfer sparse decode workspace: rows=%d, %d B "
+            "(%d B over %d batch sizes)",
+            rows,
+            workspace_bytes,
+            sum(buffer.numel() for buffer in self._workspaces.values()),
+            len(self._workspaces),
+        )
+        return workspace
+
+    def _plan(
+        self,
+        *,
+        rows: int,
+        layer_id: int,
+        q5: torch.Tensor,
+        k_hnd: torch.Tensor,
+        table: torch.Tensor,
+    ):
+        wrapper = self._plans.get((rows, layer_id))
+        if wrapper is not None:
+            return wrapper
+        if torch.cuda.is_current_stream_capturing():
+            raise RuntimeError(
+                "FlashInfer sparse decode must run once eagerly for batch size "
+                f"{rows} before CUDA-graph capture"
+            )
         wrapper = self._wrapper_cls()
         wrapper.plan(
             batch_size=rows,
@@ -267,7 +283,9 @@ class FlashInferSparseDecode:
             block_topk=self.block_topk,
             max_seq_len_kv=self.max_context_len,
             device=self.device,
-            workspace_buffer=workspace,
+            workspace_buffer=self._workspace(
+                rows=rows, q5=q5, k_hnd=k_hnd, table=table
+            ),
             group_size=1,
             packed_query=False,
             split_kv=True,
@@ -275,20 +293,8 @@ class FlashInferSparseDecode:
             kv_dtype=self.dtype,
             out_dtype=self.dtype,
         )
-        out = torch.empty(
-            (rows, 1, 1, self.num_qo_heads, self.head_dim),
-            dtype=self.dtype,
-            device=self.device,
-        )
-        plan = _Plan(wrapper=wrapper, workspace=workspace, out=out)
-        self._plans[(rows, layer_id)] = plan
-        logger.debug(
-            "QSA FlashInfer sparse decode planned: rows=%d layer=%d workspace=%d B",
-            rows,
-            layer_id,
-            workspace_bytes,
-        )
-        return plan
+        self._plans[(rows, layer_id)] = wrapper
+        return wrapper
 
     def forward(
         self,
@@ -322,19 +328,24 @@ class FlashInferSparseDecode:
         k_hnd = self._hnd_view(k_buffer)
         v_hnd = self._hnd_view(v_buffer)
         table = self._block_table(page_table=page_table, rows=planned_rows)
-        plan = self._plan(
+        wrapper = self._plan(
             rows=planned_rows, layer_id=layer_id, q5=q5, k_hnd=k_hnd, table=table
         )
-        plan.wrapper.run(
+        out = torch.empty(
+            (planned_rows, 1, 1, self.num_qo_heads, self.head_dim),
+            dtype=self.dtype,
+            device=self.device,
+        )
+        wrapper.run(
             q=q5,
             paged_kv_cache=(k_hnd, v_hnd),
             block_table=table,
             indexer_block_ids=block_ids,
             seq_lens=seq_lens,
             sm_scale=sm_scale,
-            out=plan.out,
+            out=out,
         )
-        return plan.out[:rows].view(rows, self.num_qo_heads * self.head_dim)
+        return out[:rows].view(rows, self.num_qo_heads * self.head_dim)
 
 
 __all__ = [

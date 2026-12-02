@@ -159,11 +159,10 @@ def test_cuda_graph_replay_follows_live_inputs():
         exact_rows=True,
     )
     # The eager run plans, compiles and binds the tensor ABI; capture reuses it.
-    out = sparse.forward(**inputs)
+    sparse.forward(**inputs)
     graph = torch.cuda.CUDAGraph()
     with torch.cuda.graph(graph):
         captured = sparse.forward(**inputs)
-    assert captured.data_ptr() == out.data_ptr()
     graph.replay()
     torch.cuda.synchronize()
     assert_matches(
@@ -186,44 +185,51 @@ def test_cuda_graph_replay_follows_live_inputs():
 
 
 @needs_sparse
-def test_layers_get_their_own_plans():
+def test_layers_keep_their_own_kv_eagerly_and_in_one_graph():
+    """Each layer's wrapper binds its own K/V while the layers of a batch size
+    share one workspace, eagerly and inside one CUDA graph."""
     lens = LENS[:8]
     rows = len(lens)
     q, k0, v0, page_table, req_to_token, seq_lens, blocks = make_problem(lens, 3)
-    k1, v1 = torch.randn_like(k0), torch.randn_like(v0)
+    caches = [(k0, v0), (torch.randn_like(k0), torch.randn_like(v0))]
+    outs = [torch.empty_like(q).view(rows, -1) for _ in caches]
     sparse = make_sparse(LENGTH)
-    for _ in range(2):
-        out0 = sparse.forward(
-            q=q.view(rows, -1),
-            k_buffer=k0,
-            v_buffer=v0,
-            page_table=page_table,
-            block_ids=blocks,
-            seq_lens=seq_lens,
-            sm_scale=SCALE,
-            layer_id=0,
-            exact_rows=True,
-        ).clone()
-        out1 = sparse.forward(
-            q=q.view(rows, -1),
-            k_buffer=k1,
-            v_buffer=v1,
-            page_table=page_table,
-            block_ids=blocks,
-            seq_lens=seq_lens,
-            sm_scale=SCALE,
-            layer_id=1,
-            exact_rows=True,
-        ).clone()
+
+    def run_layers():
+        for layer_id, (k, v) in enumerate(caches):
+            out = sparse.forward(
+                q=q.view(rows, -1),
+                k_buffer=k,
+                v_buffer=v,
+                page_table=page_table,
+                block_ids=blocks,
+                seq_lens=seq_lens,
+                sm_scale=SCALE,
+                layer_id=layer_id,
+                exact_rows=True,
+            )
+            outs[layer_id].copy_(out)
+
+    def check():
+        torch.cuda.synchronize()
+        for (k, v), out in zip(caches, outs):
+            assert_matches(
+                out.view(rows, HEADS, DIM),
+                reference(q, k, v, req_to_token, seq_lens, blocks),
+            )
+
+    run_layers()
+    run_layers()
+    check()
     assert set(sparse._plans) == {(rows, 0), (rows, 1)}
-    assert_matches(
-        out0.view(rows, HEADS, DIM),
-        reference(q, k0, v0, req_to_token, seq_lens, blocks),
-    )
-    assert_matches(
-        out1.view(rows, HEADS, DIM),
-        reference(q, k1, v1, req_to_token, seq_lens, blocks),
-    )
+    assert len(sparse._workspaces) == 1
+    # Both layers in one graph, as a decode graph runs them, then a new step.
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        run_layers()
+    q.copy_(torch.randn_like(q))
+    graph.replay()
+    check()
 
 
 @needs_sparse
