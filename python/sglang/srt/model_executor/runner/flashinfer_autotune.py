@@ -182,6 +182,8 @@ def flashinfer_autotune_cache_path(model_runner: ModelRunner) -> Path:
     ]
     # Retune caches created before FlashInfer's default tactic joined the race.
     model_key_parts.append("candidate_selection=v2_default")
+    # Retune winners measured before Torch and TVM-FFI streams were aligned.
+    model_key_parts.append("profiling_stream=torch_ffi_v1")
     # A different skip policy must not reuse previously tuned tactics.
     skip_ops = get_flashinfer_autotune_skip_ops(mr)
     model_key_parts.append("skip_ops=" + ",".join(sorted(skip_ops)))
@@ -288,6 +290,8 @@ def _drop_diverged_autotune_cache(
 
 @contextlib.contextmanager
 def flashinfer_autotune_context(model_runner: ModelRunner, *, run_lm_head: bool):
+    import tvm_ffi
+
     from flashinfer import autotune_v2
 
     # The gate below decides on the same inputs load_configs does.
@@ -318,7 +322,11 @@ def flashinfer_autotune_context(model_runner: ModelRunner, *, run_lm_head: bool)
     # Run warmup on the non-default stream to avoid NCCL 2.29+ cudaMemcpyBatchAsync
     # calls on default stream (unsupported by CUDA) when --enable-symm-mem is used.
     mr.forward_stream.wait_stream(torch.cuda.current_stream())
-    with torch.get_device_module(mr.device).stream(mr.forward_stream):
+    # Scalar-only FlashInfer launches cannot infer the Torch stream from tensors.
+    # Keep the native delay on the warmup stream, before the timing events.
+    with tvm_ffi.use_torch_stream(
+        torch.get_device_module(mr.device).stream(mr.forward_stream)
+    ):
         from sglang.srt.layers.logits_processor import autotune_dummy_run_mode
         from sglang.srt.layers.moe.flashinfer_megamoe_autotune import (
             megamoe_autotune_context,
