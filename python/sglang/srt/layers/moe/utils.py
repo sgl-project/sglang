@@ -5,7 +5,7 @@ import logging
 from contextlib import contextmanager
 from dataclasses import dataclass
 from enum import Enum, IntEnum
-from typing import Any, NamedTuple, Optional
+from typing import NamedTuple, Optional
 
 import msgspec
 import torch
@@ -593,17 +593,17 @@ class MoeBackends(msgspec.Struct, frozen=True, kw_only=True):
     accessors below read it.
     """
 
-    runner_backend: Any
+    runner_backend: MoeRunnerBackendLike
     # Whether the user passed this runner for this model.
     runner_backend_explicit: bool = False
-    a2a_backend: Any
+    a2a_backend: MoeA2ABackend
     disable_fp4_allgather: bool = False
     # Construction-time choices: layers built under this value keep them.
     # Whether the model is a speculative draft.
     is_draft: bool = False
     # Draft MoE layers use a one-sided all-to-all workspace of their own.
     speculative_context: bool = False
-    boundary_reduction: Any = None
+    boundary_reduction: Optional[str] = None
     enable_w4a4_mxfp4_megamoe: bool = False
 
 
@@ -785,24 +785,17 @@ def draft_model_build_scope():
     they read: the draft marker, boundary reduction and MegaMoE MMA type.
 
     The draft's runner and all-to-all backend in that value are the ones its
-    worker builds it with; the worker's speculative contexts around this scope
-    must have selected the same ones.
+    algorithm declares (``draft_builds_with_own_moe_backends``); the worker's
+    speculative contexts around this scope must have selected the same ones,
+    registered and platform workers included.
     """
-    from sglang.srt.configs.model_execution import (
-        ModelRole,
-        draft_builds_with_own_moe_backends,
-        model_execution_config,
-    )
+    from sglang.srt.configs.model_execution import ModelRole, model_execution_config
 
     current = current_moe_backends()
     entry = model_execution_config(ModelRole.DRAFT)
-    if (
-        entry is None
-        or entry.moe_backends is None
-        or draft_builds_with_own_moe_backends() is None
-    ):
-        # No resolved draft entry (tests, tools), or a worker that is not
-        # sglang's own: derive the values from the scope it built.
+    if entry is None or entry.moe_backends is None:
+        # No resolved draft entry (tests, tools): derive the values from the
+        # scope the worker built.
         view = draft_build_moe_backends(current)
     else:
         view = entry.moe_backends
@@ -823,14 +816,28 @@ def _check_draft_build_backends(current: MoeBackends, resolved: MoeBackends) -> 
     if differs:
         raise RuntimeError(
             "The draft is being built with MoE choices that differ from the ones "
-            f"resolved for it ({', '.join(differs)}): {current} vs {resolved}."
+            f"resolved for it ({', '.join(differs)}): {current} vs {resolved}. "
+            "Its shared-expert layout was decided under the resolved ones; a "
+            "registered speculative algorithm whose worker builds its draft "
+            "otherwise declares that in draft_builds_with_own_moe_backends()."
         )
+
+
+def shared_experts_fusion_reads_quant_config(model_class) -> bool:
+    """Whether resolving ``model_class``'s layout asks its fusion gate, the only
+    reader of the quant config; a class without the gate needs none built."""
+    return (
+        not get_exec().moe.disable_shared_experts_fusion
+        and getattr(model_class, "shared_experts_fusion_disable_reason", None)
+        is not None
+    )
 
 
 def resolve_shared_experts_config(
     model_class, hf_config, quant_config
 ) -> SharedExpertsConfig:
-    """Resolve a model layout before construction; fusion requires both hooks."""
+    """Resolve a model layout before construction; fusion requires both hooks.
+    ``quant_config`` is read only when ``shared_experts_fusion_reads_quant_config``."""
     disabled = get_exec().moe.disable_shared_experts_fusion
     gate = getattr(model_class, "shared_experts_fusion_disable_reason", None)
     if not disabled:

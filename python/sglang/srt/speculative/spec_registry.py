@@ -142,6 +142,22 @@ class CustomSpecAlgo:
             or self.is_dflash_family()
         )
 
+    def draft_builds_with_own_moe_backends(self) -> tuple[bool, bool]:
+        """(own runner, own all-to-all): whether this algorithm's worker builds
+        its draft with the draft's own MoE runner and all-to-all backend
+        (``--speculative-moe-*``) instead of the target's.
+
+        The scheduler resolves the draft's shared-expert layout under this
+        answer before any worker exists, and the draft's build must use the same
+        choices (a mismatch fails the build). Default: the EAGLE-family rule
+        applied to this class's ``is_*()`` answers, which matches a plugin that
+        reuses sglang's EAGLE worker. Override it for a worker that builds its
+        draft otherwise.
+        """
+        from sglang.srt.speculative.spec_info import eagle_family_draft_moe_backends
+
+        return eagle_family_draft_moe_backends(self)
+
     def need_topk(self) -> bool:
         return False
 

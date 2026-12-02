@@ -57,7 +57,6 @@ class RoutedExpertsCapturer(BaseTopkCapturer):
     @staticmethod
     def create(
         *,
-        model: torch.nn.Module,
         model_config: ModelConfig,
         num_tokens: int,
         max_running_requests: int,

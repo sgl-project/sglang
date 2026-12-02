@@ -1423,7 +1423,6 @@ class ModelRunner:
 
         set_global_experts_capturer(
             RoutedExpertsCapturer.create(
-                model=self.model,
                 model_config=self.model_config,
                 num_tokens=self.runner_ids.capture_token_capacity(
                     self.max_token_pool_size

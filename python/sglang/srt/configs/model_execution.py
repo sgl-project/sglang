@@ -8,6 +8,7 @@ code reads a ``get_model()`` leaf without knowing which model it serves.
 
 from __future__ import annotations
 
+import copy
 import enum
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Mapping, Optional
@@ -68,6 +69,21 @@ def resolve_model_execution_configs(
     Runs once per scheduler process, after the device is set and before any
     worker is built.
     """
+    from sglang.srt.hardware_backend.mlx.runtime import use_mlx
+
+    if use_mlx():
+        # The scheduler then builds MLX workers, which load and quantize the
+        # model natively: nothing here would build it with PyTorch, so no
+        # PyTorch quant config or kernel choice is resolved for it.
+        return MappingProxyType(
+            {
+                role: ModelExecutionConfig(
+                    moe_backends=build_moe_backends(role),
+                    shared_experts=SharedExpertsConfig(),
+                )
+                for role in model_configs
+            }
+        )
     launch = LinearAttnLaunch.from_published()
     platform = LinearAttnPlatformFacts.probe()
     state_config = _recurrent_state_config(model_configs)
@@ -124,13 +140,20 @@ def resolve_role_shared_experts(
     it with."""
     from sglang.srt.model_executor.model_runner_components.load_model_utils import (
         build_model_selection_load_config,
+        legacy_gpu_dtype,
     )
     from sglang.srt.model_loader.loader import resolve_model_shared_experts
-    from sglang.srt.runtime_context import get_model, get_spec
+    from sglang.srt.runtime_context import get_device, get_model, get_spec
 
     load_format = (
         get_spec().speculative_draft_load_format if role is ModelRole.DRAFT else None
     )
+    # The runner builds the model in the dtype this device supports; its quant
+    # config is validated against that dtype, so resolve with the same one.
+    runner_dtype = legacy_gpu_dtype(get_device().device)
+    if runner_dtype is not None:
+        model_config = copy.copy(model_config)
+        model_config.dtype = runner_dtype
     with get_model().override(moe_backends=moe_backends):
         return resolve_model_shared_experts(
             model_config, build_model_selection_load_config(load_format)
@@ -141,39 +164,28 @@ def build_moe_backends(role: ModelRole) -> MoeBackends:
     """The MoE choices a role's layers are built with.
 
     The served model uses the process's choices. A draft takes its own
-    runner and all-to-all backend only where its speculative worker builds it
-    with them: EAGLE and frozen-KV MTP drafts take both, multi-layer EAGLE
-    drafts their own runner, and STANDALONE, DFlash, DSpark and Inkling2 drafts
-    (and drafts of out-of-tree workers) keep the target's.
+    runner and all-to-all backend as its speculative algorithm declares
+    (``draft_builds_with_own_moe_backends``): EAGLE and frozen-KV MTP drafts
+    take both, multi-layer EAGLE drafts their own runner, and STANDALONE,
+    DFlash, DSpark and Inkling2 drafts keep the target's.
     """
     target = moe_backends_from_flags()
     if role is ModelRole.TARGET:
         return target
-    own_runner, own_a2a = draft_builds_with_own_moe_backends() or (False, False)
+    own_runner, own_a2a = draft_builds_with_own_moe_backends()
     return draft_build_moe_backends(
         draft_moe_backends(target, own_runner=own_runner, own_a2a=own_a2a)
     )
 
 
-def draft_builds_with_own_moe_backends() -> Optional[tuple[bool, bool]]:
-    """(own runner, own all-to-all) for the configured algorithm's draft; None
-    for a registered or platform worker, which builds its draft its own way
-    (its entry then assumes the target's choices)."""
+def draft_builds_with_own_moe_backends() -> tuple[bool, bool]:
+    """(own runner, own all-to-all) for the configured algorithm's draft, as
+    the algorithm declares it (a registered algorithm may override it)."""
     from sglang.srt.runtime_context import get_spec
     from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
 
-    spec = get_spec()
-    algorithm = SpeculativeAlgorithm.from_string(spec.speculative_algorithm)
-    if (
-        not isinstance(algorithm, SpeculativeAlgorithm)
-        or algorithm.get_platform_worker_cls() is not None
-    ):
-        return None
-    if algorithm.is_frozen_kv_mtp():
-        return True, True
-    if algorithm.is_eagle():
-        return True, not spec.enable_multi_layer_eagle
-    return False, False
+    algorithm = SpeculativeAlgorithm.from_string(get_spec().speculative_algorithm)
+    return algorithm.draft_builds_with_own_moe_backends()
 
 
 def _resolve_one(
