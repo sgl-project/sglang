@@ -64,6 +64,7 @@ def test_mha_projects_full_prefix_kv(prefix_lens, cache_path, weight_layout):
         # Serialized block FP8 checkpoints store 128-wide block scales as
         # weight_scale_inv, which the fused RMSNorm and quantization accepts.
         kv_b_proj.weight_scale_inv = torch.ones(1, rank // 128)
+        kv_b_proj.quant_method = SimpleNamespace(weight_block_size=[128, 128])
     elif weight_layout == "mxfp8":
         # MXFP8 scales cover 32-wide blocks, which the group-128 fused kernel
         # cannot consume, so the layer keeps its normal input quantization.

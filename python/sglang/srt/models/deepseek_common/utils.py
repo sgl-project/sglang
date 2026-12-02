@@ -99,26 +99,32 @@ def _has_fp8_weight_scale(proj: torch.nn.Module) -> bool:
 
 def _is_block_scale_fp8(proj: torch.nn.Module) -> bool:
     """Whether proj is block-scale fp8 with 128-wide K blocks, the only layout the
-    gfx95 fused fp8 kernels accept. The 2-D scale is `weight_scale_inv` under
-    Fp8LinearMethod and `weight_scale` elsewhere; per-channel ([N, 1]) and MXFP8
-    ([1, 32] blocks) scales are rejected."""
+    gfx95 fused fp8 kernels accept. Fp8LinearMethod keeps the 2-D scale as an fp32
+    `weight_scale_inv` and must use [128, 128] blocks; other quant methods keep it
+    as `weight_scale`. Per-channel ([N, 1]) and MXFP8 ([1, 32] blocks) scales are
+    rejected."""
     if not hasattr(proj, "weight") or proj.weight.dtype != torch.float8_e4m3fn:
         return False
     weight = proj.weight
     if weight.dim() != 2:
         return False
-    in_features = weight.shape[-1]
-    for name in _FP8_WEIGHT_SCALE_NAMES:
-        weight_scale = getattr(proj, name, None)
-        if weight_scale is None or weight_scale.dim() != 2:
-            continue
-        scale_cols = weight_scale.shape[-1]
-        if scale_cols <= 1:
-            continue
-        # ceil-div: scale columns cover ceil(K / block_k) groups.
-        if -(-in_features // scale_cols) == GFX95_FUSED_FP8_GROUP_SIZE:
-            return True
-    return False
+    weight_scale = getattr(proj, "weight_scale_inv", None)
+    if weight_scale is not None:
+        block_size = getattr(
+            getattr(proj, "quant_method", None), "weight_block_size", None
+        )
+        if weight_scale.dtype != torch.float32 or list(block_size or ()) != [128, 128]:
+            return False
+    if weight_scale is None:
+        weight_scale = getattr(proj, "weight_scale", None)
+    if weight_scale is None or weight_scale.dim() != 2:
+        return False
+    scale_cols = weight_scale.shape[-1]
+    # ceil-div: scale columns cover ceil(K / block_k) groups.
+    return (
+        scale_cols > 1
+        and -(-weight.shape[-1] // scale_cols) == GFX95_FUSED_FP8_GROUP_SIZE
+    )
 
 
 def awq_dequantize_func():

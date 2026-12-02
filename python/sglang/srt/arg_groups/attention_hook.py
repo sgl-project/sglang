@@ -344,6 +344,13 @@ def handle_linear_attn_backend(server_args: Any):
             "(FlashKDA stays on prefill)."
         )
 
+    # FlyDSL also shares the choice list but has only a GDN prefill kernel.
+    if decode == "flydsl" or cfg.linear_attn_verify_backend == "flydsl":
+        raise ValueError(
+            "FlyDSL supports linear-attention prefill only. Use "
+            "--linear-attn-prefill-backend flydsl and keep decode/verify on triton."
+        )
+
     if (
         decode == "flashinfer"
         and cfg.mamba_ssm_dtype != "bfloat16"
@@ -624,6 +631,18 @@ def handle_deterministic_inference(server_args: Any):
                 server_args,
                 "_handle_deterministic_inference",
                 enable_aiter_allreduce_fusion=False,
+            )
+
+        # A mixed batch runs its decode tokens through the prefill (extend) kernels,
+        # so a decode step's result would depend on whether a prefill shares the batch.
+        if cfg.enable_mixed_chunk:
+            logger.warning(
+                "Disable --enable-mixed-chunk because deterministic inference is enabled."
+            )
+            declare_resolution(
+                server_args,
+                "_handle_deterministic_inference",
+                enable_mixed_chunk=False,
             )
 
         # Moved to the resolution pipeline (arg_groups/overrides.py:

@@ -30,14 +30,16 @@ def _make_proj(
     weight_dtype,
     weight_scale_shape=None,
     scale_name="weight_scale",
-    scale_dtype=torch.float32,
+    weight_block_size=None,
 ):
     """Create a fake projection module with the given weight/scale configuration."""
     proj = SimpleNamespace()
     proj.weight = torch.empty(64, 512, dtype=weight_dtype)
     if weight_scale_shape is not None:
-        scale = torch.empty(*weight_scale_shape, dtype=scale_dtype)
+        scale = torch.empty(*weight_scale_shape, dtype=torch.float32)
         setattr(proj, scale_name, scale)
+    if weight_block_size is not None:
+        proj.quant_method = SimpleNamespace(weight_block_size=weight_block_size)
     return proj
 
 
@@ -79,24 +81,36 @@ class TestIsBlockScaleFp8(unittest.TestCase):
         proj = _make_proj(torch.float8_e4m3fn, weight_scale_shape=(64,))
         self.assertFalse(self.fn(proj))
 
+    def test_block_scale_inv_fp8_returns_true(self):
+        """Fp8LinearMethod block quant: fp32 weight_scale_inv [N/128, K/128]."""
+        proj = _make_proj(torch.float8_e4m3fn)
+        proj.weight_scale_inv = torch.empty(1, 4, dtype=torch.float32)
+        proj.quant_method = SimpleNamespace(weight_block_size=[128, 128])
+        self.assertTrue(self.fn(proj))
+
+    def test_block_32_scale_inv_fp8_returns_false(self):
+        """[32, 32] blocks need K/32 activation scales; the fused kernels emit K/128."""
+        proj = _make_proj(torch.float8_e4m3fn)
+        proj.weight_scale_inv = torch.empty(2, 16, dtype=torch.float32)
+        proj.quant_method = SimpleNamespace(weight_block_size=[32, 32])
+        self.assertFalse(self.fn(proj))
+
+    def test_scale_inv_without_block_size_returns_false(self):
+        """weight_scale_inv with no known block size stays on the unfused path."""
+        proj = _make_proj(torch.float8_e4m3fn)
+        proj.weight_scale_inv = torch.empty(1, 4, dtype=torch.float32)
+        self.assertFalse(self.fn(proj))
+
+    def test_mxfp8_scale_inv_returns_false(self):
+        """MXFP8 keeps uint8 e8m0 scales in weight_scale_inv [N, K/32]."""
+        proj = _make_proj(torch.float8_e4m3fn)
+        proj.weight_scale_inv = torch.empty(64, 16, dtype=torch.uint8)
+        self.assertFalse(self.fn(proj))
+
     def test_no_weight_attribute_returns_false(self):
         """No weight attribute — should return False gracefully."""
         proj = SimpleNamespace()
         self.assertFalse(self.fn(proj))
-
-    def test_block_scale_fp8_weight_scale_inv_returns_true(self):
-        """Fp8LinearMethod block-scale: weight_scale_inv [N, K/128]: True.
-
-        Native DeepSeek/GLM fp8 checkpoints ship the block scale as
-        `weight_scale_inv` (45932 such tensors in DeepSeek-V3.2, zero named
-        `weight_scale`), so reading only `weight_scale` misses them.
-        """
-        proj = _make_proj(
-            torch.float8_e4m3fn,
-            weight_scale_shape=(64, 4),
-            scale_name="weight_scale_inv",
-        )
-        self.assertTrue(self.fn(proj))
 
     def test_per_channel_fp8_weight_scale_inv_returns_false(self):
         """Per-channel under the _inv name: weight_scale_inv [N, 1]: False."""
@@ -113,22 +127,6 @@ class TestIsBlockScaleFp8(unittest.TestCase):
             torch.bfloat16,
             weight_scale_shape=(64, 4),
             scale_name="weight_scale_inv",
-        )
-        self.assertFalse(self.fn(proj))
-
-    def test_mxfp8_group32_returns_false(self):
-        """MXFP8: fp8 weight, 2-D uint8 weight_scale_inv, block [1, 32]: False.
-
-        MXFP8 takes the same block_quant branch and also registers a 2-D
-        `weight_scale_inv`, but K/32 scale columns and UE8M0 uint8 values are
-        incompatible with the group-128 fused kernels, so a shape-only check
-        would misroute it. K=512 with 16 columns implies block_k=32.
-        """
-        proj = _make_proj(
-            torch.float8_e4m3fn,
-            weight_scale_shape=(64, 16),
-            scale_name="weight_scale_inv",
-            scale_dtype=torch.uint8,
         )
         self.assertFalse(self.fn(proj))
 
@@ -169,6 +167,7 @@ class TestDetectGfx95QuantFormat(CustomTestCase):
             torch.float8_e4m3fn,
             weight_scale_shape=(64, 4),
             scale_name="weight_scale_inv",
+            weight_block_size=[128, 128],
         )
         self.assertEqual(self.fn(self._fake_layer(proj)), "fp8")
 
@@ -283,6 +282,7 @@ def _absorb_v(*, kv_b_lora, bmm_into_buffer):
             torch.float8_e4m3fn,
             weight_scale_shape=(64, 4),
             scale_name="weight_scale_inv",
+            weight_block_size=[128, 128],
         ),
         kv_b_proj=SimpleNamespace(set_lora=kv_b_lora),
     )
