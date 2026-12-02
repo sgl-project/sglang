@@ -3,6 +3,7 @@ from __future__ import annotations
 from sglang.srt.runtime_context import (
     get_buffer,
     get_exec,
+    get_memory,
     get_parallel,
     get_platform,
 )
@@ -35,6 +36,13 @@ from sglang.srt.layers.attention.base_attn_backend import (
     AttentionBackend,
     resolve_window_id_space,
     resolve_window_kv_pool,
+)
+from sglang.srt.layers.attention.flashinfer_batch_invariant import (
+    check_model_for_batch_invariant_attention,
+    check_radix_cache_for_fixed_split_attention,
+    kv_page_size_for_batch_invariant_attention,
+    pack_kv_pages,
+    use_flashinfer_batch_invariant_attention,
 )
 from sglang.srt.layers.cp.base import (
     CPAttentionBackendKind,
@@ -479,7 +487,37 @@ class FlashInferAttnBackend(AttentionBackend):
         self.prefill_split_tile_size = None
         self.decode_split_tile_size = None
         self.disable_cuda_graph_kv_split = False
-        if self.enable_deterministic:
+        # FlashInfer's batch-invariant wrappers replace the fixed-split FA2
+        # configuration below.
+        self.batch_invariant = (
+            self.__class__ is FlashInferAttnBackend
+            and use_flashinfer_batch_invariant_attention(
+                model_runner.server_args, model_runner.model_config
+            )
+        )
+        self.wrapper_kwargs = {}
+        self.prefill_plan_kwargs = {}
+        # Page size of the KV indices FlashInfer plans over; 1 is one index per token.
+        self.kv_page_size = 1
+        if self.batch_invariant:
+            check_model_for_batch_invariant_attention(model_runner)
+            self.kv_page_size = kv_page_size_for_batch_invariant_attention(model_runner)
+            assert not self.use_sliding_window_kv_pool
+            assert self.flashinfer_kv_cache_dtype == torch.bfloat16
+            self.prefill_backend = "auto"
+            self.decode_backend = "auto"
+            self.wrapper_kwargs = {"batch_invariant": True}
+            # A batch-invariant plan without causal=True is the non-causal one.
+            self.prefill_plan_kwargs = {"causal": True}
+            logger.info(
+                "Deterministic inference uses FlashInfer batch-invariant attention."
+            )
+        elif self.enable_deterministic:
+            if self.__class__ is FlashInferAttnBackend:
+                check_radix_cache_for_fixed_split_attention(
+                    model_runner.server_args,
+                    radix_cache_enabled=not get_memory().disable_radix_cache,
+                )
             self.decode_use_tensor_cores = True
             self.prefill_split_tile_size = (
                 envs.SGLANG_FLASHINFER_PREFILL_SPLIT_TILE_SIZE.get()
@@ -597,6 +635,7 @@ class FlashInferAttnBackend(AttentionBackend):
                         self.workspace_buffer,
                         "NHD",
                         backend=self.prefill_backend,
+                        **self.wrapper_kwargs,
                     )
                 )
                 self.prefill_wrappers_verify.append(
@@ -612,6 +651,7 @@ class FlashInferAttnBackend(AttentionBackend):
                     "NHD",
                     backend=self.decode_backend,
                     use_tensor_cores=self.decode_use_tensor_cores,
+                    **self.wrapper_kwargs,
                 )
             )
 
@@ -728,6 +768,19 @@ class FlashInferAttnBackend(AttentionBackend):
             use_ragged=False,
             extend_no_prefix=False,
             cp_wrapper=wrapper,
+        )
+
+    def _get_flashinfer_kv_buffer(self, layer_id: int):
+        k, v = self.kv_layers.read(layer_id).kv()
+        if self.kv_page_size == 1:
+            return k, v
+        return self._as_kv_pages(k), self._as_kv_pages(v)
+
+    def _as_kv_pages(self, buf: torch.Tensor) -> torch.Tensor:
+        """[slots, heads, dim] as [pages, page_size, heads, dim]."""
+        num_pages = buf.shape[0] // self.kv_page_size
+        return buf[: num_pages * self.kv_page_size].view(
+            num_pages, self.kv_page_size, *buf.shape[1:]
         )
 
     def _check_kv_attention_access(self, phase: str, access) -> None:
@@ -1303,6 +1356,7 @@ class FlashInferAttnBackend(AttentionBackend):
                 paged_kv_indptr_buffer=self.kv_indptr[i][: num_tokens + 1],
                 paged_kv_indices_buffer=self.cuda_graph_kv_indices[i],
                 paged_kv_last_page_len_buffer=self.kv_last_page_len[:num_tokens],
+                **self.wrapper_kwargs,
             )
             for i in range(self.num_wrappers)
         ]
@@ -1451,6 +1505,10 @@ class FlashInferAttnBackend(AttentionBackend):
             )
             for _ in range(self.num_wrappers)
         ]
+        wrapper_kwargs = dict(self.wrapper_kwargs)
+        if self.batch_invariant:
+            # The first capture is the largest bucket; later buckets share the wrapper.
+            wrapper_kwargs["max_total_num_rows"] = max_num_tokens
         return [
             BatchPrefillWithPagedKVCacheWrapper(
                 self.full_cg_prefill_workspace_buffer,
@@ -1461,6 +1519,7 @@ class FlashInferAttnBackend(AttentionBackend):
                 paged_kv_indptr_buf=self.full_cg_prefill_kv_indptr[i],
                 paged_kv_indices_buf=self.full_cg_prefill_kv_indices[i],
                 paged_kv_last_page_len_buf=self.kv_last_page_len[:num_slots],
+                **wrapper_kwargs,
             )
             for i in range(self.num_wrappers)
         ]
@@ -1595,7 +1654,7 @@ class FlashInferAttnBackend(AttentionBackend):
                 v_cur=v,
             )
         else:
-            kv_cache = self.kv_layers.read(layer.layer_id).kv()
+            kv_cache = self._get_flashinfer_kv_buffer(layer.layer_id)
 
         # use paged attention
         if not self.forward_metadata.use_ragged:
@@ -1759,7 +1818,7 @@ class FlashInferAttnBackend(AttentionBackend):
                 )
             )
         else:
-            kv_cache = self.kv_layers.read(layer.layer_id).kv()
+            kv_cache = self._get_flashinfer_kv_buffer(layer.layer_id)
 
         # Call the wrapped function
         o = decode_wrapper.forward(
@@ -1816,6 +1875,8 @@ class FlashInferIndicesUpdaterDecode:
             self.update = self.update_sliding_window
         elif self.attn_backend.dispatch_reason == WrapperDispatch.CROSS_ATTENTION:
             self.update = self.update_cross_attention
+        elif self.attn_backend.kv_page_size > 1:
+            self.update = self.update_kv_pages
         else:
             assert self.attn_backend.num_wrappers == 1
             self.update = self.update_single_wrapper
@@ -2091,9 +2152,64 @@ class FlashInferIndicesUpdaterDecode:
         if locally_override:
             global_override_indptr_cpu = None
 
+    def update_kv_pages(
+        self,
+        seq_lens: torch.Tensor,
+        seq_lens_cpu: Optional[torch.Tensor],
+        seq_lens_sum: int,
+        decode_wrappers: List[BatchDecodeWithPagedKVCacheWrapper],
+        encoder_lens: Optional[torch.Tensor],
+        spec_info: Optional[SpecInput],
+        fixed_split_size: Optional[int] = None,
+        disable_split_kv: Optional[bool] = None,
+        *,
+        plan: IterationIds,
+        req_pool_indices: torch.Tensor,
+    ):
+        """Plan over the pool's pages; the lengths are handed over on the host."""
+        assert spec_info is None
+        wrapper = decode_wrappers[0]
+        kv_indptr, kv_indices, kv_indptr_cpu, kv_last_page_len = pack_kv_pages(
+            self.attn_backend.req_to_token_pool.req_to_token,
+            req_pool_indices,
+            seq_lens,
+            seq_lens_cpu,
+            self.attn_backend.kv_page_size,
+            self.kv_indptr[0],
+            # Directly write to the cuda graph input buffer
+            wrapper._paged_kv_indices_buf if wrapper.is_cuda_graph_enabled else None,
+        )
+        plan_kwargs = {}
+        if (
+            hasattr(wrapper.begin_forward, "func")
+            and wrapper.begin_forward.func == fast_decode_plan
+        ):
+            plan_kwargs["global_override_indptr_cpu"] = kv_indptr_cpu
+        wrapper.begin_forward(
+            kv_indptr,
+            kv_indices,
+            kv_last_page_len,
+            self.num_qo_heads,
+            self.num_kv_heads,
+            self.head_dim,
+            self.attn_backend.kv_page_size,
+            data_type=self.data_type,
+            q_data_type=self.q_data_type,
+            non_blocking=True,
+            fixed_split_size=fixed_split_size,
+            disable_split_kv=(
+                disable_split_kv if disable_split_kv is not None else False
+            ),
+            **plan_kwargs,
+        )
+
 
 class FlashInferIndicesUpdaterPrefill:
+    # Extra plan arguments of the paged wrapper.
+    paged_plan_kwargs: dict = {}
+
     def __init__(self, model_runner: ModelRunner, attn_backend: FlashInferAttnBackend):
+        self.paged_plan_kwargs = attn_backend.prefill_plan_kwargs
         # Parse Constants
         # Plan with the max per-layer head count: FlashInfer bakes num_qo_heads
         # into the plan, and layers running more heads than planned are
@@ -2123,6 +2239,8 @@ class FlashInferIndicesUpdaterPrefill:
             self.update = self.update_sliding_window
         elif self.attn_backend.dispatch_reason == WrapperDispatch.CROSS_ATTENTION:
             self.update = self.update_cross_attention
+        elif self.attn_backend.kv_page_size > 1:
+            self.update = self.update_kv_pages
         else:
             assert self.attn_backend.num_wrappers == 1
             self.update = self.update_single_wrapper
@@ -2198,6 +2316,55 @@ class FlashInferIndicesUpdaterPrefill:
             seq_lens_cpu=seq_lens_cpu,
             custom_kv_indices=custom_kv_indices,
             plan=plan,
+        )
+
+    def update_kv_pages(
+        self,
+        req_pool_indices: torch.Tensor,
+        seq_lens: torch.Tensor,
+        seq_lens_cpu: Optional[torch.Tensor],
+        seq_lens_sum: int,
+        prefix_lens: Optional[torch.Tensor],
+        prefill_wrappers: List[BatchPrefillWithPagedKVCacheWrapper],
+        use_ragged: bool,
+        encoder_lens: Optional[torch.Tensor],
+        spec_info: Optional[SpecInput],
+        fixed_split_size: Optional[int] = None,
+        multi_item_params: Optional[MultiItemScoringParams] = None,
+        cross_attention_custom_mask: Optional[torch.Tensor] = None,
+        extend_prefix_lens_cpu: Optional[List[int]] = None,
+        custom_kv_indices: Optional[torch.Tensor] = None,
+        *,
+        plan: IterationIds,
+    ):
+        """Plan the paged wrapper over the pool's pages."""
+        assert spec_info is None and prefix_lens is not None
+        assert not use_ragged and custom_kv_indices is None
+        bs = len(seq_lens)
+        qo_indptr = self.qo_indptr[0]
+        kv_indptr, kv_indices, _, kv_last_page_len = pack_kv_pages(
+            self.attn_backend.req_to_token_pool.req_to_token,
+            req_pool_indices,
+            seq_lens,
+            seq_lens_cpu,
+            self.attn_backend.kv_page_size,
+            self.kv_indptr[0],
+        )
+        qo_indptr[1 : bs + 1] = torch.cumsum(seq_lens - prefix_lens, dim=0)
+        prefill_wrappers[0].begin_forward(
+            qo_indptr[: bs + 1],
+            kv_indptr,
+            kv_indices,
+            kv_last_page_len,
+            self.num_qo_heads,
+            self.num_kv_heads,
+            self.head_dim,
+            self.attn_backend.kv_page_size,
+            q_data_type=self.q_data_type,
+            kv_data_type=self.data_type,
+            non_blocking=True,
+            fixed_split_size=fixed_split_size,
+            **self.paged_plan_kwargs,
         )
 
     def update_sliding_window(
@@ -2603,6 +2770,7 @@ class FlashInferIndicesUpdaterPrefill:
         uniform_q_len = _verify_plan_uniform_q_len(spec_info)
         if uniform_q_len is not None:
             paged_plan_kwargs["uniform_q_len"] = uniform_q_len
+        paged_plan_kwargs.update(self.paged_plan_kwargs)
 
         wrapper_paged.begin_forward(
             qo_indptr,
