@@ -144,7 +144,12 @@ def _xpu_rmsnorm_tanh_mul_add(
     weights, gate = operands
     if scale is None:
         return xpu_rmsnorm_tanh_gate_residual(
-            x, gate, residual, weights[0], norm.variance_epsilon
+            x,
+            gate,
+            residual,
+            weights[0],
+            norm.variance_epsilon,
+            fp32_norm=torch.is_autocast_enabled("xpu"),
         )
     if not (
         scale.dtype == x.dtype
@@ -162,6 +167,7 @@ def _xpu_rmsnorm_tanh_mul_add(
         weights[1],
         scale.contiguous(),
         norm.variance_epsilon,
+        fp32_norm=torch.is_autocast_enabled("xpu"),
     )
 
 
@@ -256,7 +262,13 @@ def zimage_rmsnorm_scale(
         operands = _xpu_fusion_operands(x, scale, None, norm)
         if operands is not None:
             (weight,), scale = operands
-            return xpu_rmsnorm_scale(x, weight, scale, norm.variance_epsilon)
+            return xpu_rmsnorm_scale(
+                x,
+                weight,
+                scale,
+                norm.variance_epsilon,
+                fp32_norm=torch.is_autocast_enabled("xpu"),
+            )
     return norm(x) * scale
 
 
