@@ -418,6 +418,32 @@ class TestCancelRetirementFrontend(unittest.IsolatedAsyncioTestCase, CustomTestC
             state.request_instance_id, self.tm._cancel_retirement_deferred_aborts
         )
 
+    async def test_forwarded_abort_for_remote_worker_restores_dispatch_metric(self):
+        self.tm.enable_metrics = True
+        self.tm.metrics_collector = Mock()
+        with get_serving().override(tokenizer_worker_num=2):
+            self.tm.abort_request("remote-rid")
+        self.tm.metrics_collector.observe_one_aborted_request.assert_called_once()
+        request = await self._next_request()
+        self.assertIsInstance(request, AbortReq)
+        self.assertEqual(request.rid, "remote-rid")
+        await self._no_request()
+
+    async def test_refused_wait_does_not_double_count_a_manual_abort(self):
+        state = self._state()
+        self.tm.enable_metrics = True
+        self.tm.metrics_collector = Mock()
+        await self._cancel()
+        control = await self._next_request()
+        self.tm.metrics_collector.observe_one_aborted_request.assert_called_once()
+
+        self._receipt(control, status="unsupported", reason="unsupported_request_queue")
+        self.tm.abort_request(state.obj.rid)
+        self.tm.metrics_collector.observe_one_aborted_request.assert_called_once()
+        request = await self._next_request()
+        self.assertIsInstance(request, AbortReq)
+        await self._no_request()
+
     async def test_static_support_is_snapshotted_at_startup(self):
         with patch.object(
             self.tm,
