@@ -384,6 +384,13 @@ register_op(
     spec.CUDA_SM90_ONLY,
     module="minimax_sparse.prefill.union_tile_fp8_sm90",
 )
+# gfx950 only: supports_aiter_sparse_mla_prefill checks the arch.
+register_op(
+    "attention.aiter_sparse_mla_prefill",
+    KernelBackend.AITER,
+    spec.HIP_ONLY,
+    module="dsa.aiter_sparse_mla_prefill",
+)
 register_op(
     "attention.gluon_sparse_prefill",
     KernelBackend.AITER,
