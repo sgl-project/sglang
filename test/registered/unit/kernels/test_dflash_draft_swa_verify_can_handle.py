@@ -4,9 +4,11 @@ kernel compiles: R = (hq / hkv) * next_pow2(L) rows must be a power of two in
 at JIT time."""
 
 import unittest
+from unittest import mock
 
 import torch
 
+from sglang.kernels.ops.attention import dflash_draft_swa_verify
 from sglang.kernels.ops.attention.dflash_draft_swa_verify import can_handle
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
@@ -46,6 +48,10 @@ class TestDFlashDraftSwaVerifyCanHandle(CustomTestCase):
             (4, 1, 17),  # L > 16
         ]:
             self.assertFalse(_accepts(hq, hkv, l), (hq, hkv, l))
+
+    def test_gfx1250_stays_on_extend_kernel(self):
+        with mock.patch.object(dflash_draft_swa_verify, "_IS_GFX1250", True):
+            self.assertFalse(_accepts(4, 1, 8))
 
 
 if __name__ == "__main__":

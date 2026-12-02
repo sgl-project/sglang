@@ -74,7 +74,7 @@ def _case(seqs, hq, hkv, d, dv, l, window, full_prefix):
 
 def _torch_ref(c, window, sm_scale):
     """Row l of a request with P prefix keys sees prefix key n iff
-    P + l <= n + W (any n without a window) and block key j iff j <= l."""
+    P + l <= n + W and block key j iff j <= l and l <= j + W (index P + j)."""
     q, k, v = c["q"], c["k"], c["v"]
     g = q.shape[1] // k.shape[1]
     out = torch.empty(*q.shape[:2], v.shape[-1], device="cuda")
@@ -89,7 +89,7 @@ def _torch_ref(c, window, sm_scale):
         col = torch.arange(p + l, device="cuda")[None, :]
         vis = col <= p + row
         if window > 0:
-            vis &= (col >= p) | (p + row <= col + window)
+            vis &= p + row <= col + window
         scores = torch.einsum(
             "lhd,nhd->hln", q[rows].float(), keys.repeat_interleave(g, 1)
         )
@@ -159,6 +159,22 @@ class TestDFlashDraftSwaVerify(CustomTestCase):
             self._check(out, ref.float(), seqs[:4])
             for n_splits in (8, 32):
                 self._check(_fused(c, l, WINDOW, n_splits), out, (seqs[:4], n_splits))
+
+    def test_window_smaller_than_block(self):
+        # W < L: late block rows lose early block keys, as in extend_attention_fwd.
+        hq, hkv, d, l = 4, 1, 128, 8
+        for window in (1, 4, 7):
+            c = _case([1, 5, 100, 4097], hq, hkv, d, d, l, window, False)
+            self.assertTrue(_accepts(c, l), window)
+            self._check(_fused(c, l, window), _torch_ref(c, window, d**-0.5), window)
+            ref = torch.empty_like(c["q"])
+            extend_attention_fwd(
+                c["q"], c["k"].contiguous(), c["v"].contiguous(), ref,
+                c["k_buffer"], c["v_buffer"], c["qo_indptr"], c["kv_indptr"],
+                c["kv_indices"], None, True, None, l, 1.0, 1.0, d**-0.5,
+                sliding_window_size=window, page_size=PAGE,
+            )  # fmt: skip
+            self._check(_fused(c, l, window), ref.float(), ("extend", window))
 
 
 if __name__ == "__main__":

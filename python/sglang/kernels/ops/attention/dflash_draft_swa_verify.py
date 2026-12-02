@@ -5,7 +5,7 @@ across programs whose partials are merged with a log-sum-exp combine (which
 also runs the causal block-block part). Masking matches ``extend_attention_fwd``
 with ``SLIDING_WINDOW_SIZE = W`` and ``IS_CAUSAL``: query row l of a request
 with P window keys sees prefix key n iff ``P + l <= n + W``, block key j iff
-``j <= l``. Results equal it up to fp32 summation order.
+``j <= l`` and ``l <= j + W``. Results equal it up to fp32 summation order.
 """
 
 from __future__ import annotations
@@ -14,9 +14,12 @@ import torch
 import triton
 import triton.language as tl
 
-from sglang.srt.utils import is_hip
+from sglang.srt.utils import is_gfx1250_supported, is_hip
 
 _IS_HIP = is_hip()
+# gfx1250 keeps softmax weights in fp32 for P.V in extend_attention_fwd; this
+# kernel's P.V is bf16, so that arch stays on the extend kernel.
+_IS_GFX1250 = _IS_HIP and is_gfx1250_supported()
 _AMD_KW = {"waves_per_eu": 2, "matrix_instr_nonkdim": 16} if _IS_HIP else {}
 
 
@@ -111,6 +114,8 @@ def _draft_swa_stage1(
         )
         qk = tl.dot(q, ke.to(q.dtype)) * sm_scale  # [R, L_PAD]
         vis = mask_r[:, None] & mask_j[None, :] & (offs_j[None, :] <= row_l[:, None])
+        if SLIDING_WINDOW > 0:
+            vis = vis & (row_l[:, None] <= offs_j[None, :] + SLIDING_WINDOW)
         qk = tl.where(vis, qk, float("-inf"))
         ve = tl.load(
             V_Ext
@@ -277,6 +282,8 @@ def can_handle(
     xai_temperature_len,
     score_mod,
 ) -> bool:
+    if _IS_GFX1250:
+        return False
     if not causal or sinks is not None or score_mod is not None:
         return False
     if logit_cap and logit_cap > 0:
