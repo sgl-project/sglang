@@ -821,7 +821,9 @@ class TopK(BaseFusedOp):
         )
         if self.topk_config.output_format is not None:
             return
-        if runner_backend is not None and (
+        if get_moe_a2a_backend().is_megamoe():
+            output_format = TopKOutputFormat.STANDARD
+        elif runner_backend is not None and (
             runner_backend.is_flashinfer_trtllm()
             and _can_bypass_trtllm_routing(self.topk_config)
             or runner_backend.is_flashinfer_mxfp4()

@@ -252,7 +252,7 @@ class _Scheduler(SchedulerDisaggregationPrefillMixin):
         self._maybe_clear_mm_inputs = Mock()
         self.maybe_send_health_check_signal = Mock()
         self.disagg_prefill_transfer_queue = _sending()
-        self.send_kv_chunk = Mock()
+        self.send_kv = Mock()
         self.process_pending_chunked_abort = Mock()
         self.dp_attn_adapter = SimpleNamespace(
             maybe_prepare_mlp_sync_batch=lambda batch: batch,
@@ -889,11 +889,11 @@ class TestPrefillResultPolling(CustomTestCase):
                 _run_loop(scheduler, enabled=enabled)
 
                 self.assertEqual(
-                    scheduler.send_kv_chunk.call_args_list,
+                    scheduler.send_kv.call_args_list,
                     [
-                        call(req, last_chunk=False, end_idx=4),
-                        call(req, last_chunk=False, end_idx=8),
-                        call(req, last_chunk=True),
+                        call(req, end_idx=4),
+                        call(req, end_idx=8),
+                        call(req),
                     ],
                 )
                 # Pause must not take a cache snapshot that resume repeats.
@@ -993,9 +993,7 @@ class TestPrefillResultPolling(CustomTestCase):
                     scheduler.result_processes,
                     {b.forward_iter: 1 for b in [*chunks, other]},
                 )
-                scheduler.send_kv_chunk.assert_called_once_with(
-                    other.reqs[0], last_chunk=True
-                )
+                scheduler.send_kv.assert_called_once_with(other.reqs[0])
 
     def _run_ranks(self, worker, world_size, *args):
         context = multiprocessing.get_context("spawn")
@@ -1042,7 +1040,7 @@ class _EarlySendScheduler(SchedulerDisaggregationPrefillMixin):
         self.enable_staging = False
         self.enable_overlap = False
         self.token_to_kv_pool_allocator = SimpleNamespace(page_size=64)
-        self.send_kv_chunk = Mock()
+        self.send_kv = Mock()
 
     @property
     def is_generation(self):
@@ -1082,11 +1080,9 @@ class TestCachedPrefixEarlySend(CustomTestCase):
                     with self.assertRaises(_ForwardLaunched):
                         Scheduler.run_batch(scheduler, batch)
                 if expect_send:
-                    scheduler.send_kv_chunk.assert_called_once_with(
-                        req, last_chunk=False, end_idx=128
-                    )
+                    scheduler.send_kv.assert_called_once_with(req, end_idx=128)
                 else:
-                    scheduler.send_kv_chunk.assert_not_called()
+                    scheduler.send_kv.assert_not_called()
 
 
 if __name__ == "__main__":

@@ -245,6 +245,7 @@ class TRTLLMHAAttnBackend(FlashInferAttnBackend):
     _ring_page_cols: Optional[torch.Tensor] = None
     # Set in __init__ when SGLANG_TRTLLM_MHA_PRIMS_TS_* moves verify calls to Prims-TS.
     _prims_ts: Optional[PrimsTSVerifyAttention] = None
+    _encoder_verify_kv_splits: int = 0
 
     def shared_read_ends(self, fm: ForwardMode) -> SharedReadEnds:
         # Prefill metadata init snapshots all scheduler-shared inputs pre-replay.
@@ -1896,7 +1897,11 @@ class TRTLLMHAAttnBackend(FlashInferAttnBackend):
                 )
 
         num_requests = seq_lens.shape[0]
-        num_splits = min(self.decode_seq_len_splits, num_requests)
+        # A sliding-window layer reads at most window_left + 1 tokens per request, so
+        # its requests are already balanced and length groups only add launches.
+        num_splits = (
+            1 if window_left >= 0 else min(self.decode_seq_len_splits, num_requests)
+        )
         if num_splits == 1:
             return run_group(query, block_tables, seq_lens, out)
 
@@ -2281,7 +2286,7 @@ class TRTLLMHAAttnBackend(FlashInferAttnBackend):
                     encoder_sinks = (
                         None
                         if attention_sink is None
-                        else attention_sink.view(kv_heads, 1, group)
+                        else attention_sink.reshape(kv_heads, 1, group)
                         .expand(-1, window, -1)
                         .reshape(-1)
                     )
@@ -2316,7 +2321,7 @@ class TRTLLMHAAttnBackend(FlashInferAttnBackend):
                     )
                 if not self.expand_encoder_only_verify:
                     o = (
-                        o.view(bs, kv_heads, window, group, layer.head_dim)
+                        o.reshape(bs, kv_heads, window, group, layer.head_dim)
                         .transpose(1, 2)
                         .reshape(q.shape)
                     )
@@ -2506,7 +2511,7 @@ class TRTLLMHAAttnBackend(FlashInferAttnBackend):
 
         if uses_native_fp4:
             o = self._finalize_nvfp4_output(o, forward_batch)
-        return o.view(-1, layer.tp_q_head_num * layer.head_dim)
+        return o.reshape(-1, layer.tp_q_head_num * layer.head_dim)
 
 
 class TRTLLMHAAttnMultiStepDraftBackend(FlashInferMultiStepDraftBackend):
