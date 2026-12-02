@@ -1,6 +1,7 @@
 ---
 title: GLM-5.2
 description: "Deploy GLM-5.2 with SGLang — Z.ai's DeepSeek-Sparse-Attention (DSA) Mixture-of-Experts model with MTP speculative decoding and 1M context, on H200, B200, B300, GB300, and AMD MI300X/MI325X/MI355X, plus Ascend NPU recipes."
+modalities: [text]
 ---
 
 ## Deployment
