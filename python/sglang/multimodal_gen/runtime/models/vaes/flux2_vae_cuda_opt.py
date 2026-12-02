@@ -96,26 +96,55 @@ class FusedGroupNormSiLU(nn.Module):
         )
 
 
-def _decoder_conv_forward(self: nn.Conv2d, input: torch.Tensor) -> torch.Tensor:
-    # On SM103 cuDNN dispatches a separate broadcast add for these BF16 convs.
+def _plain_biased_conv(conv: nn.Conv2d) -> bool:
+    return (
+        type(conv) is nn.Conv2d
+        and conv.bias is not None
+        and "forward" not in vars(conv)
+        and not conv._forward_hooks
+        and not conv._forward_pre_hooks
+    )
+
+
+def _conv_with_bias(conv, x, residual=None):
+    # SM103 cuDNN emits a separate broadcast add for these BF16 convolutions.
+    out = conv._conv_forward(x, conv.weight, None)
+    if can_use_conv_bias_epilogue(out, conv.bias, residual):
+        return conv_bias_epilogue(out, conv.bias, residual)
+    out.add_(conv.bias.to(out.dtype).view(1, -1, 1, 1))
+    return out if residual is None else residual + out
+
+
+def _decoder_resnet_forward(self, input_tensor, temb, *args, **kwargs):
     if (
         not self._sgl_gate.enabled
+        or self.output_scale_factor != 1.0
+        or self.training
+        or temb is not None
+        or args
+        or kwargs
         or torch.compiler.is_compiling()
         or torch.is_grad_enabled()
-        or not input.is_cuda
-        or input.dtype != torch.bfloat16
+        or not input_tensor.is_cuda
+        or input_tensor.dtype != torch.bfloat16
+        or not input_tensor.is_contiguous(memory_format=torch.channels_last)
         or (
             torch.is_autocast_enabled("cuda")
-            and torch.get_autocast_dtype("cuda") != input.dtype
+            and torch.get_autocast_dtype("cuda") != input_tensor.dtype
         )
-        or not input.is_contiguous(memory_format=torch.channels_last)
-        or self.bias is None
+        or nn.modules.module._global_forward_hooks
+        or nn.modules.module._global_forward_pre_hooks
+        or not _plain_biased_conv(self.conv1)
+        or not _plain_biased_conv(self.conv2)
     ):
-        return nn.Conv2d.forward(self, input)
-    out = self._conv_forward(input, self.weight, None)
-    if can_use_conv_bias_epilogue(out, self.bias):
-        return conv_bias_epilogue(out, self.bias)
-    return out.add_(self.bias.to(out.dtype).view(1, -1, 1, 1))
+        return type(self).forward(self, input_tensor, temb, *args, **kwargs)
+
+    x = _conv_with_bias(self.conv1, self.nonlinearity(self.norm1(input_tensor)))
+    x = self.dropout(self.nonlinearity(self.norm2(x)))
+    residual = (
+        input_tensor if self.conv_shortcut is None else self.conv_shortcut(input_tensor)
+    )
+    return _conv_with_bias(self.conv2, x, residual)
 
 
 def _install_norm_silu(
@@ -146,11 +175,9 @@ def _install_norm_silu(
             m.norm1 = FusedGroupNormSiLU(m.norm1, gate)
             m.norm2 = FusedGroupNormSiLU(m.norm2, gate)
             m.nonlinearity = nn.Identity()
-            if vectorize_conv_bias:
-                for conv in (m.conv1, m.conv2):
-                    if type(conv) is nn.Conv2d and "forward" not in vars(conv):
-                        conv._sgl_gate = gate
-                        conv.forward = MethodType(_decoder_conv_forward, conv)
+            if vectorize_conv_bias and "forward" not in vars(m):
+                m._sgl_gate = gate
+                m.forward = MethodType(_decoder_resnet_forward, m)
             count += 2
     if (
         type(getattr(module, "conv_norm_out", None)) is nn.GroupNorm
