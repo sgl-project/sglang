@@ -2,6 +2,7 @@
 title: Qwen3
 metatags:
     description: "Deploy Qwen3 series models with SGLang - featuring advanced reasoning, 256K context, and flexible Dense/MoE architectures for edge to cloud."
+modalities: [text]
 ---
 
 
