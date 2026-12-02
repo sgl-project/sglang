@@ -191,42 +191,50 @@ class TestPendingOutputIdsLeadRowPrefixes(CustomTestCase):
         self.assertEqual(seen, [[[ROOT], [ROOT, 2], [ROOT, 2, 3], [], [2], [2, 3]]])
 
 
-class TestCommittedRuns(CustomTestCase):
-    def _runs(self, result, reqs, *, mode, accept, chunked_req=None, left=()):
-        batch = SimpleNamespace(reqs=reqs, chunked_req=chunked_req, forward_mode=mode)
+class TestResolveOutputIds(CustomTestCase):
+    def _resolve(self, result, reqs, *, mode, accept, chunked_req=None, left=()):
+        batch = SimpleNamespace(
+            reqs=reqs,
+            chunked_req=chunked_req,
+            forward_mode=mode,
+            spec_algorithm=SimpleNamespace(is_none=lambda: False),
+        )
         processor = SimpleNamespace(
             _rows_still_in_batch=lambda batch: [req not in left for req in batch.reqs],
             _accept_grammar_tokens=accept,
         )
-        return SchedulerBatchResultProcessor.committed_runs(processor, result, batch)
+        return SchedulerBatchResultProcessor.resolve_output_ids(
+            processor, result, batch
+        )
 
     def test_decode_holds_each_accepted_run_cut_by_the_grammar(self):
         """The grammar keeps the first token of the run it accepts; a grammar
         request that left the batch keeps its run and advances nothing."""
-        plain, grammar, left = _Req(grammar=None), _Req(grammar=[]), _Req(grammar=[])
+        plain, left = _Req(grammar=None), _Req(grammar=[])
+        grammar = _Req(grammar=[], beam_group=None)
         result = SimpleNamespace(
-            committed_runs=None,
+            output_ids=None,
             copy_done=Mock(),
             next_token_ids=torch.tensor([1, 2, 0, 3, 4, 5, 6, 7, 0]),
             accept_lens=torch.tensor([2, 3, 2]),
             speculative_output_stride=3,
         )
         accept = lambda req, run: req.grammar.append(run) or run[:1]
-        runs = self._runs(
+        output_ids = self._resolve(
             result,
             [plain, grammar, left],
             mode=ForwardMode.DECODE,
             accept=accept,
             left=(left,),
         )
-        self.assertEqual(runs, [[1, 2], [3], [6, 7]])
+        self.assertEqual(output_ids, [[1, 2], [3], [6, 7]])
         self.assertEqual((grammar.grammar, left.grammar), ([[3, 4, 5]], []))
         # Memoized: a second call neither waits on the copy nor advances again.
         self.assertIs(
-            self._runs(
+            self._resolve(
                 result, [plain, grammar, left], mode=ForwardMode.DECODE, accept=accept
             ),
-            runs,
+            output_ids,
         )
         self.assertEqual(grammar.grammar, [[3, 4, 5]])
         result.copy_done.synchronize.assert_called_once()
@@ -234,16 +242,16 @@ class TestCommittedRuns(CustomTestCase):
     def test_extend_holds_the_sampled_token_and_nothing_for_a_middle_chunk(self):
         done, chunked = _Req(grammar=[]), _Req(grammar=[])
         result = SimpleNamespace(
-            committed_runs=None, copy_done=None, next_token_ids=torch.tensor([9, 4])
+            output_ids=None, copy_done=None, next_token_ids=torch.tensor([9, 4])
         )
-        runs = self._runs(
+        output_ids = self._resolve(
             result,
             [done, chunked],
             mode=ForwardMode.EXTEND,
             accept=lambda req, token: req.grammar.append(token),
             chunked_req=chunked,
         )
-        self.assertEqual(runs, [[9], []])
+        self.assertEqual(output_ids, [[9], []])
         self.assertEqual((done.grammar, chunked.grammar), ([9], []))
 
     def test_the_barrier_merges_processor_runs_and_skips_results_it_needs_nothing_from(
@@ -254,11 +262,11 @@ class TestCommittedRuns(CustomTestCase):
             req.custom_logit_processor = "p"
         plain.custom_logit_processor = None
 
-        def queued(mode, reqs, runs, has_grammar=False):
+        def queued(mode, reqs, output_ids, has_grammar=False):
             batch = SimpleNamespace(
                 forward_mode=mode, reqs=reqs, has_grammar=has_grammar
             )
-            return batch, runs
+            return batch, output_ids
 
         queue = [
             queued(ForwardMode.DECODE, [processor_req, left], [[1, 2], [5]]),
@@ -272,7 +280,9 @@ class TestCommittedRuns(CustomTestCase):
             result_queue=queue,
             still_in_batch=lambda req: req is not left,
             batch_result_processor=SimpleNamespace(
-                committed_runs=lambda runs, batch: computed.append(runs) or runs
+                resolve_output_ids=lambda output_ids, batch: (
+                    computed.append(output_ids) or output_ids
+                )
             ),
         )
         self.assertEqual(

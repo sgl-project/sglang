@@ -273,20 +273,20 @@ class TestSpecDecodeLengthSnapshot(CustomTestCase):
                     speculative_output_stride=8,
                 )
 
-                def committed_runs(result, batch):
-                    # Mutating request state must not affect the earlier snapshot.
-                    for req in batch.reqs:
-                        req.seqlen += 20
-                    return [[0], list(range(8, 16)), [16, 17, 18]]
-
                 processor = types.SimpleNamespace(
                     metrics_reporter=reporter,
                     model_worker=types.SimpleNamespace(on_verify_complete_cpu=Mock()),
-                    committed_runs=committed_runs,
                 )
-                SchedulerBatchResultProcessor._resolve_spec_v2_tokens(
-                    processor, result, batch, [True, False, False]
+                SchedulerBatchResultProcessor._commit_spec_v2_tokens(
+                    processor,
+                    result,
+                    batch,
+                    [True, False, False],
+                    [[0], list(range(8, 16)), [16, 17, 18]],
                 )
+                # Mutating request state must not affect the earlier snapshot.
+                for req in batch.reqs:
+                    req.seqlen += 20
                 self.assertEqual([req.kv.kv_committed_len for req in reqs], [1, 0, 0])
                 metrics = reporter._build_scheduled_request_metrics(batch, result)
                 self.assertEqual(metrics.num_decode_requests, 3)

@@ -64,7 +64,7 @@ _UNO_DECODE = (
 )
 _RESOLVE = (
     "managers/scheduler_components/batch_result_processor.py",
-    "SchedulerBatchResultProcessor._resolve_spec_v2_tokens",
+    "SchedulerBatchResultProcessor._commit_spec_v2_tokens",
 )
 _SS = "session/streaming_session.py"
 _OWNER_SITES = {

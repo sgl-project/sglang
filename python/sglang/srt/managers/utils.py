@@ -156,10 +156,10 @@ class GenerationBatchResult:
     # algorithms have one bonus token; UNO also emits its clean root.
     num_non_draft_tokens_per_req: int = 1
 
-    # Per batch row, the tokens processing this result commits; set once by
-    # SchedulerBatchResultProcessor.committed_runs, which advances the grammar
-    # FSM as it computes them.
-    committed_runs: Optional[List[List[int]]] = None
+    # Per batch row, the output ids processing this result adds to
+    # req.output_ids; set once by SchedulerBatchResultProcessor.resolve_output_ids,
+    # which advances the grammar FSM as it resolves them.
+    output_ids: Optional[List[List[int]]] = None
 
     # FIXME(lsyin): maybe move to a better place?
     # sync path: forward stream -> output processor
