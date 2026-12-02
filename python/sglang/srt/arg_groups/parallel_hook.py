@@ -239,6 +239,19 @@ _KDA_DWDP_LOAD_FORMATS_REFUSED = (
 )
 
 
+# MoE all-to-all backends under which Kimi-K3 may replicate its shared experts
+# (``kimi_k3._uses_ep_a2a``).
+_KDA_DWDP_EP_A2A_BACKENDS = (
+    "megamoe",
+    "flashinfer_megamoe",
+    "deepep",
+    "ascend_ops",
+    "mooncake",
+    "ascend_fuseep",
+    "mori",
+)
+
+
 def handle_kda_dwdp(server_args: Any):
     cfg = resolving_view(server_args)
     size = cfg.kda_dwdp_size
@@ -261,7 +274,24 @@ def handle_kda_dwdp(server_args: Any):
         attn_cp_size=view.attn_cp_size,
         attn_dp_size=cfg.attn_dp_size,
     )
-    if cfg.attn_dp_size <= 1 or cfg.attn_dp_size % size != 0:
+    if cfg.attn_dp_size <= 1:
+        # Pure TP: the KDA projections are TP-sharded, so only the shared experts,
+        # replicated on every rank of an EP all-to-all MoE, are sharded.
+        shared_tp = cfg.shared_experts_tp_size
+        if shared_tp is None and cfg.enable_shared_experts_attn_tp:
+            shared_tp = attn_tp_size
+        if cfg.moe_a2a_backend not in _KDA_DWDP_EP_A2A_BACKENDS or shared_tp not in (
+            None,
+            1,
+        ):
+            raise ValueError(
+                f"--kda-dwdp-size ({size}) without attention DP shards only replicated "
+                "shared experts: it needs an EP all-to-all MoE backend "
+                f"({', '.join(_KDA_DWDP_EP_A2A_BACKENDS)}; got "
+                f"{cfg.moe_a2a_backend!r}) and --shared-experts-tp-size 1 (got "
+                f"{shared_tp})."
+            )
+    elif cfg.attn_dp_size % size != 0:
         raise ValueError(
             f"--kda-dwdp-size ({size}) needs attention DP and must divide the "
             f"attention-DP size ({cfg.attn_dp_size}; attention TP {attn_tp_size})."

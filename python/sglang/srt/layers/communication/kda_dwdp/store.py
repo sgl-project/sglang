@@ -134,6 +134,28 @@ class ShardStore:
         start = self._unit_offset[u] + pc.shard_offset
         return self.shard[start : start + pc.rows * pc.cols].view(pc.rows, pc.cols)
 
+    def tp_views(self, u: int) -> Tuple[torch.Tensor, torch.Tensor]:
+        """This rank's shard of unit ``u`` as its TP-sharded weights: the in-proj's row
+        blocks stacked (pieces laid out back to back) and the column-split out-proj."""
+        layout = self.layouts[u]
+        ins = [j for j, pc in enumerate(layout.pieces) if pc.param == 0]
+        outs = [j for j, pc in enumerate(layout.pieces) if pc.param == 1]
+        if len(outs) != 1 or layout.specs[1].row_blocks:
+            raise ValueError("DWDP TP views need a column-split out-proj")
+        first = layout.pieces[ins[0]]
+        off = first.shard_offset
+        for j in ins:
+            pc = layout.pieces[j]
+            if pc.shard_offset != off or pc.cols != first.cols:
+                raise ValueError("DWDP TP views need contiguous in-proj pieces")
+            off += pc.rows * pc.cols
+        base = self._unit_offset[u]
+        rows = sum(layout.pieces[j].rows for j in ins)
+        in_view = self.shard[base + first.shard_offset : base + off].view(
+            rows, first.cols
+        )
+        return in_view, self._piece(u, outs[0])
+
     def load(self, u: int, i: int, loaded: torch.Tensor, row_offset: int = 0) -> None:
         layout = self.layouts[u]
         spec = layout.specs[i]

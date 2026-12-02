@@ -6,13 +6,15 @@
 #   - MLA output gate (mla_use_output_gate)
 #   - Full-rank KDA gate (use_full_rank_gate)
 
+import contextlib
+import functools
 import logging
 import re
 from array import array
 from collections.abc import Iterable
 from functools import cached_property
 from types import SimpleNamespace
-from typing import TYPE_CHECKING, List, Optional, Tuple
+from typing import TYPE_CHECKING, Callable, List, Optional, Tuple
 
 import torch
 from torch import nn
@@ -782,7 +784,9 @@ class KimiK3MoE(nn.Module):
                     f"Shared-expert intermediate size ({shared_intermediate_size}) "
                     f"must be divisible by shared-expert TP size ({shared_tp})."
                 )
-            self.shared_experts = KimiK3MLP(
+            dwdp_shared = kda_dwdp is not None and kda_dwdp.shared is not None
+            self._dwdp_tp_split = dwdp_shared and kda_dwdp.tp_split
+            mlp_args = dict(
                 hidden_size=config.hidden_size,
                 intermediate_size=shared_intermediate_size,
                 hidden_act=config.hidden_act,
@@ -790,17 +794,43 @@ class KimiK3MoE(nn.Module):
                 prefix=f"{prefix}.shared_experts",
                 activation_situ_beta=config.activation_situ_beta,
                 activation_situ_linear_beta=config.activation_situ_linear_beta,
-                parallel_group=shared_experts_parallel_group,
             )
-            if kda_dwdp is not None and kda_dwdp.shared is not None:
+            # DWDP rebinds both weights to its gather slots: build them without
+            # device storage, so the replicated weights are never allocated (a
+            # transient 264 MB per layer would leave the allocator fragmented).
+            with torch.device("meta") if dwdp_shared else contextlib.nullcontext():
+                self.shared_experts = KimiK3MLP(
+                    **mlp_args, parallel_group=shared_experts_parallel_group
+                )
+                # TP-split DWDP: the TP-sharded shared experts, run outside
+                # sequence parallelism on views of this rank's shard (its TP
+                # slice). Not a registered submodule: the checkpoint loads into
+                # the shard through ``shared_experts``.
+                tp_mlp = (
+                    KimiK3MLP(**mlp_args, parallel_group="tp")
+                    if self._dwdp_tp_split
+                    else None
+                )
+            if dwdp_shared:
                 kda_dwdp.shared.bind_pair(
                     layer_idx,
                     owner=self.shared_experts,
                     in_proj=self.shared_experts.gate_up_proj,
                     out_proj=self.shared_experts.down_proj,
+                    tp_in_proj=tp_mlp.gate_up_proj if tp_mlp is not None else None,
+                    tp_out_proj=tp_mlp.down_proj if tp_mlp is not None else None,
                 )
+            if self._dwdp_tp_split:
+                self._shared_experts_tp_group = get_parallel().tp_group
+            object.__setattr__(self, "_shared_experts_tp_mlp", tp_mlp)
         else:
             self.shared_experts = None
+            self._dwdp_tp_split = False
+        # The shared-expert MLP a pass runs (_select_shared_pass); a plain
+        # attribute, not a second registration of a submodule.
+        object.__setattr__(self, "_shared_mlp", self.shared_experts)
+        self._sp_rows_pass = False
+        self._shared_serial = False
 
         # SBO (single batch overlap): shared experts are bf16 + tp1-replicated
         # (~264 MB/layer/rank), the routed path is a2a-latency bound in decode
@@ -1325,13 +1355,32 @@ class KimiK3MoE(nn.Module):
         self._shared_experts_tp_group.reduce_scatter_tensor(output, shared_output)
         return output
 
+    def _select_shared_pass(self, sp_rows: bool) -> None:
+        """TP-split DWDP: a sequence-parallel pass runs the gathered whole shared
+        experts on this rank's rows (no collective); any other pass runs the
+        TP-sharded ones on this rank's shard, gathering rows and reduce-scattering
+        the partial sums as without DWDP. Host-side, static per captured graph."""
+        if not self._dwdp_tp_split:
+            return
+        self._shared_experts_tp1 = sp_rows
+        self._shared_experts_tp_comm = not sp_rows
+        # On this rank's ~2k SP rows the whole shared MLP is a short full-machine
+        # GEMM pair; on the side stream it competes with MegaMoE's persistent
+        # grid and stretches it, so it runs on the current stream instead.
+        self._shared_serial = sp_rows
+        object.__setattr__(
+            self,
+            "_shared_mlp",
+            self.shared_experts if sp_rows else self._shared_experts_tp_mlp,
+        )
+
     def _forward_shared_experts(self, hidden_states: torch.Tensor) -> torch.Tensor:
         """Run TP-sharded shared experts while DeepEP tokens stay scattered."""
         if not self._shared_experts_tp_comm:
-            return self.shared_experts(hidden_states)
+            return self._shared_mlp(hidden_states)
 
         gathered_hidden_states = self._gather_shared_expert_inputs(hidden_states)
-        gathered_shared_output = self.shared_experts(gathered_hidden_states)
+        gathered_shared_output = self._shared_mlp(gathered_hidden_states)
         return self._reduce_scatter_shared_experts(
             gathered_shared_output, hidden_states
         )
@@ -1400,7 +1449,7 @@ class KimiK3MoE(nn.Module):
                     shared_input = self._gather_shared_expert_inputs(hidden_states)
                     shared_input.record_stream(self.alt_stream)
                 return
-            if self._sbo_shared_overlap:
+            if self._sbo_shared_overlap and not self._shared_serial:
                 current_stream = torch.cuda.current_stream()
                 # Keep HCCL collectives on the current stream. The alternate
                 # stream only executes the shared-expert MLP.
@@ -1409,7 +1458,7 @@ class KimiK3MoE(nn.Module):
                     shared_input = self._gather_shared_expert_inputs(hidden_states)
                 self.alt_stream.wait_stream(current_stream)
                 with torch.cuda.stream(self.alt_stream):
-                    shared_output = self.shared_experts(shared_input)
+                    shared_output = self._shared_mlp(shared_input)
                     shared_event = self.alt_stream.record_event()
             else:
                 shared_output = self._forward_shared_experts(hidden_states)
@@ -1430,7 +1479,7 @@ class KimiK3MoE(nn.Module):
                 # gate, TopK and latent down projection finish on current.
                 self.alt_stream.wait_stream(torch.cuda.current_stream())
                 with torch.cuda.stream(self.alt_stream):
-                    shared_output = self.shared_experts(shared_input)
+                    shared_output = self._shared_mlp(shared_input)
                     shared_compute_event = self.alt_stream.record_event()
 
             def post_dispatch(dispatcher, dispatch_output):
@@ -1901,11 +1950,15 @@ class KimiK3MoE(nn.Module):
         take every row, and their sums are reduce-scattered back."""
         with get_forward().scoped(sp_active=False):
             if _uses_ep_a2a():
-                return self.forward(
-                    hidden_states,
-                    prefix_sum=prefix_sum,
-                    valid_token_count=valid_token_count,
-                )
+                self._sp_rows_pass = True
+                try:
+                    return self.forward(
+                        hidden_states,
+                        prefix_sum=prefix_sum,
+                        valid_token_count=valid_token_count,
+                    )
+                finally:
+                    self._sp_rows_pass = False
             full = k3_sp_collective.sp_all_gather(
                 hidden_states, layernorm_sp.sp_num_tokens()
             )
@@ -1969,6 +2022,7 @@ class KimiK3MoE(nn.Module):
         hidden_states = hidden_states.view(-1, hidden_size)
         if get_forward().sp_active:
             return self._forward_sp_rows(hidden_states, prefix_sum, valid_token_count)
+        self._select_shared_pass(self._sp_rows_pass)
         if cp_shard_rows:
             return self._forward_cp_shard_rows(hidden_states)
         if hidden_states.shape[0] > 0 and self._eligible_for_fused_front:
@@ -2316,7 +2370,7 @@ class KimiK3DeltaAttention(nn.Module):
         self._kda_hip_fused_decode_ready = False
         if sp_moe:
             _route_sp_o_proj_output(self.o_proj)
-        self._kda_dwdp = kda_dwdp is not None
+        self._kda_dwdp = kda_dwdp is not None and kda_dwdp.kda is not None
         if self._kda_dwdp:
             if not self.use_full_rank_gate or self.head_group != "attn_tp":
                 raise ValueError(
@@ -3368,13 +3422,20 @@ class KimiK3DecoderLayer(nn.Module):
         positions: torch.Tensor,
         forward_batch: ForwardBatch,
         zero_allocator: BumpAllocator,
+        after_gather: Optional[Callable[[], None]] = None,
     ) -> torch.Tensor:
+        """``after_gather`` runs once the attention input is on every row (the SP
+        all-gather is enqueued), before the attention itself."""
         if not get_forward().sp_active:
+            if after_gather is not None:
+                after_gather()
             return self._attend(hidden_states, positions, forward_batch, zero_allocator)
         # Attention takes every row, and its output is a TP-partial sum.
         rows = k3_sp_collective.sp_all_gather(
             hidden_states, layernorm_sp.sp_num_tokens()
         )
+        if after_gather is not None:
+            after_gather()
         with get_forward().scoped(sp_active=False):
             partial = self._attend(rows, positions, forward_batch, zero_allocator)
         return k3_sp_collective.sp_reduce_scatter(partial)
@@ -3429,17 +3490,34 @@ class KimiK3DecoderLayer(nn.Module):
         zero_allocator: BumpAllocator,
         capture_gathered: Optional[AuxHiddenStateAccumulator] = None,
     ) -> torch.Tensor:
-        if self._kda_dwdp is not None:
-            self._kda_dwdp.on_layer_start(self.layer_idx)
+        dwdp = self._kda_dwdp
+        if dwdp is not None and dwdp.tp_split and not get_forward().sp_active:
+            # TP-split DWDP: outside sequence parallelism the shared experts run
+            # TP-sharded on this rank's shard; nothing to gather.
+            dwdp = None
+        # Pure-TP DWDP starts the next layer's gather after this layer's attention
+        # all-gather (inside _run_self_attn under sequence parallelism), so the
+        # copy-engine pull does not share NVLink with it.
+        after_gather = None
+        if dwdp is not None:
+            if dwdp.tp_only:
+                after_gather = functools.partial(dwdp.on_layer_start, self.layer_idx)
+            else:
+                dwdp.on_layer_start(self.layer_idx)
         hidden_states = self.attn_boundary.prepare(
             hidden_states, forward_batch, capture_gathered=capture_gathered
         )
         hidden_states = self._run_self_attn(
-            hidden_states, positions, forward_batch, zero_allocator
+            hidden_states,
+            positions,
+            forward_batch,
+            zero_allocator,
+            after_gather=after_gather,
         )
         hidden_states = self.attn_boundary.finish(hidden_states, forward_batch)
-        if self._kda_dwdp is not None:
-            self._kda_dwdp.wait_issued()
+        # The batch's token count: positions are never sequence-sharded.
+        if dwdp is not None and dwdp.waits_for_issued(positions.shape[0]):
+            dwdp.wait_issued()
         hidden_states = self.ffn_boundary.prepare(hidden_states, forward_batch)
         if isinstance(self.mlp, KimiK3MoE) and self.mlp._use_mega_moe:
             if is_interleave_extend(forward_batch):
@@ -3565,15 +3643,23 @@ class KimiK3LinearModel(nn.Module):
             shard_shared = (
                 _replicates_shared_experts() and (config.num_shared_experts or 0) > 0
             )
+            # Pure TP (no attention DP): the KDA projections are TP-sharded, not
+            # replicated; only the replicated shared experts are sharded.
+            tp_only = get_parallel().attn_dp_size <= 1
             self.kda_dwdp = KdaDwdp(
                 group_size=dwdp_size,
-                kda_layers=[l for l in config.linear_layer_ids if l < num_layers],
+                kda_layers=(
+                    []
+                    if tp_only
+                    else [l for l in config.linear_layer_ids if l < num_layers]
+                ),
                 shared_expert_layers=(
                     [l for l in range(num_layers) if _is_moe_layer(config, l)]
                     if shard_shared
                     else ()
                 ),
                 dummy_load=get_model().load_format == "dummy",
+                tp_only=tp_only,
             )
         self.layers, self.start_layer, self.end_layer = make_pp_layers(
             config.num_hidden_layers,
