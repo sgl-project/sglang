@@ -2389,7 +2389,9 @@ class Scheduler(
         # hand them over.
         return (
             last_batch.grammar_needs_sync()
-            or last_batch.custom_logit_processor_needs_sync()
+            or last_batch.custom_logit_processor_needs_sync(
+                mixed_chunk=self.is_mixed_chunk
+            )
         )
 
     def _resolve_pending_results(self) -> Dict[Req, List[int]]:

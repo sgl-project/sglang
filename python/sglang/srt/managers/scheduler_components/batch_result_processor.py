@@ -1009,10 +1009,9 @@ class SchedulerBatchResultProcessor:
         )
 
         # Advance the grammar FSM over this batch's committed tokens (idempotent):
-        # the EAGLE overlap path already did this inside verify() via the grammar
-        # barrier; otherwise advance now. advance_grammar_fsm self-gates on per-req
-        # grammar (the queued batch.copy() does not carry has_grammar) and consumes
-        # result.grammar_retained_tokens below instead of re-advancing.
+        # a worker with the verify barrier already did this inside verify();
+        # otherwise advance now. The run below consumes
+        # result.grammar_retained_tokens instead of re-advancing.
         self.advance_grammar_fsm(result, batch)
 
         predict_tokens = []
