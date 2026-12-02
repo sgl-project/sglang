@@ -1,4 +1,6 @@
-"""Speculative verify runs a custom logit processor on each row's own history."""
+"""Speculative verify runs a custom logit processor on each row's own history.
+Under overlap, the committed tokens result processing has not appended to
+req.output_ids yet lead every row's prefix."""
 
 import itertools
 import unittest
@@ -8,6 +10,11 @@ from unittest.mock import patch
 import torch
 
 from sglang.srt.layers.logits_processor import LogitsProcessorOutput
+from sglang.srt.managers.schedule_batch import ScheduleBatch
+from sglang.srt.managers.scheduler import Scheduler
+from sglang.srt.managers.scheduler_components.batch_result_processor import (
+    SchedulerBatchResultProcessor,
+)
 from sglang.srt.sampling.custom_logit_processor import (
     ROW_PREFIX_KEY,
     CustomLogitProcessor,
@@ -25,6 +32,7 @@ from sglang.srt.speculative import eagle_utils
 from sglang.srt.speculative.dspark_components.dspark_worker_v2 import DSparkWorkerV2
 from sglang.srt.speculative.eagle_worker_common import accept_draft_tree
 from sglang.srt.speculative.ngram_info import NgramVerifyInput
+from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
 from sglang.test.ci.ci_register import register_cuda_ci
 from sglang.test.test_utils import CustomTestCase
 
@@ -130,6 +138,146 @@ def _verify(batch, verify_input):
         rows=VerifyRows.tree(verify_input, full_mask=False),
         watermark=None,
     )
+
+
+class TestPendingTokensLeadRowPrefixes(CustomTestCase):
+    def test_block_and_tree_rows_start_with_the_pending_tokens(self):
+        block = HostVerifyTree.from_block(torch.tensor([[ROOT, 2, 3], [ROOT, 7, 8]]))
+        self.assertEqual(
+            block.row_prefixes([[], [6, ROOT]]),
+            [[], [2], [2, 3], [6, ROOT], [6, ROOT, 7], [6, ROOT, 7, 8]],
+        )
+        self.assertEqual(
+            _host_tree(_tree(), 1).row_prefixes([[6]]),
+            [[6], [6, 2], [6, 5], [6, 2, 3]],
+        )
+
+    def test_adjust_calls_the_barrier_once_before_the_grammar_mask(self):
+        batch = _batch(_CountUp(), greedy=True, device="cpu")
+        batch.sampling_info.facts = SamplingFacts(
+            all_greedy=True, any_greedy=True, grammar=True, custom_logit_processor=True
+        )
+        req = batch.reqs[0]
+        events, seen = [], []
+
+        def barrier():
+            events.append("barrier")
+            return {req: [ROOT]}
+
+        module = "sglang.srt.sampling.sampling_pipeline"
+        with (
+            patch(
+                f"{module}.build_verify_grammar_mask",
+                side_effect=lambda **kwargs: events.append("grammar mask"),
+            ),
+            patch(
+                f"{module}.apply_custom_logit_processor",
+                side_effect=lambda t, info, **kwargs: seen.append(
+                    kwargs["row_prefixes"]
+                ),
+            ),
+        ):
+            VerifyStep(
+                batch=batch,
+                rows=VerifyRows.block(torch.zeros(2, 3, dtype=torch.long)),
+                watermark=None,
+            ).adjust(
+                LogitsProcessorOutput(next_token_logits=torch.zeros(6, VOCAB)),
+                host_tree=_host_tree(_chain(), 2),
+                barrier=barrier,
+            )
+        self.assertEqual(events, ["barrier", "grammar mask"])
+        self.assertEqual(seen, [[[ROOT], [ROOT, 2], [ROOT, 2, 3], [], [2], [2, 3]]])
+
+
+class TestPendingOutputTokens(CustomTestCase):
+    def _pending(self, result, reqs, *, decode, chunked_req=None, left=()):
+        batch = SimpleNamespace(
+            reqs=reqs,
+            chunked_req=chunked_req,
+            forward_mode=SimpleNamespace(
+                is_decode=lambda: decode, is_extend=lambda: not decode
+            ),
+        )
+        processor = SimpleNamespace(still_in_batch=lambda req: req not in left)
+        return SchedulerBatchResultProcessor.pending_output_tokens(
+            processor, result, batch
+        )
+
+    def test_decode_lists_each_accepted_run(self):
+        plain, grammar, no_processor, left = (
+            _Req(custom_logit_processor="p", grammar=None),
+            _Req(custom_logit_processor="p", grammar="fsm"),
+            _Req(custom_logit_processor=None, grammar=None),
+            _Req(custom_logit_processor="p", grammar=None),
+        )
+        result = SimpleNamespace(
+            copy_done=None,
+            next_token_ids=torch.tensor([1, 2, 0, 3, 4, 5, 6, 0, 0, 7, 8, 0]),
+            accept_lens=torch.tensor([2, 3, 1, 2]),
+            speculative_output_stride=3,
+            # advance_grammar_fsm cut the grammar request's run at termination
+            grammar_retained_tokens=[None, [3], None, None],
+        )
+        self.assertEqual(
+            self._pending(
+                result, [plain, grammar, no_processor, left], decode=True, left=(left,)
+            ),
+            {plain: [1, 2], grammar: [3]},
+        )
+
+    def test_extend_lists_the_prefill_token_except_a_middle_chunk(self):
+        done, chunked = (_Req(custom_logit_processor="p") for _ in range(2))
+        result = SimpleNamespace(copy_done=None, next_token_ids=torch.tensor([9, 4]))
+        self.assertEqual(
+            self._pending(result, [done, chunked], decode=False, chunked_req=chunked),
+            {done: [9]},
+        )
+
+    def test_the_barrier_advances_the_grammar_then_merges_queued_results(self):
+        req = _Req()
+        calls = []
+        processor = SimpleNamespace(
+            advance_grammar_fsm=lambda result, batch: calls.append(("fsm", result)),
+            pending_output_tokens=lambda result, batch: (
+                calls.append(("pending", result)) or {req: [result]}
+            ),
+        )
+        scheduler = SimpleNamespace(
+            result_queue=[("b1", 1), ("b2", 2)], batch_result_processor=processor
+        )
+        self.assertEqual(Scheduler._resolve_pending_results(scheduler), {req: [1, 2]})
+        self.assertEqual(
+            calls, [("fsm", 1), ("pending", 1), ("fsm", 2), ("pending", 2)]
+        )
+
+
+class TestCustomLogitProcessorSync(CustomTestCase):
+    def test_sync_without_the_barrier_for_a_first_row_only_processor_or_mixed(self):
+        for name, processor, mixed_chunk, want in [
+            ("EAGLE", _CountUp(), False, False),
+            ("DFLASH", _CountUp(), False, False),
+            ("DFLY", _CountUp(), False, False),
+            ("EAGLE", _CountUpWithoutRowPrefix(), False, True),
+            ("EAGLE", _CountUp(), True, True),
+            ("NGRAM", _CountUp(), False, True),
+            ("UNO", _CountUp(), False, True),
+        ]:
+            batch = SimpleNamespace(
+                sampling_info=_sampling_info(processor, greedy=True, device="cpu"),
+                spec_algorithm=SpeculativeAlgorithm.from_string(name),
+            )
+            with self.subTest(
+                algorithm=name,
+                processor=type(processor).__name__,
+                mixed_chunk=mixed_chunk,
+            ):
+                self.assertEqual(
+                    ScheduleBatch.custom_logit_processor_needs_sync(
+                        batch, mixed_chunk=mixed_chunk
+                    ),
+                    want,
+                )
 
 
 class TestFirstRowOnlyAccept(CustomTestCase):
