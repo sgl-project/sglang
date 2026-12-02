@@ -1930,10 +1930,11 @@ class TestKV4Compatibility(unittest.TestCase):
                     handle_kv4_compatibility(args)
 
     @override_platform(is_cuda=True, is_sm100=True, is_sm120=False)
-    def test_sm100_native_nvfp4_rejects_pd_disaggregation(self):
-        args = self._make_nvfp4_args(disaggregation_mode="decode")
-        with self.assertRaisesRegex(ValueError, "PD disaggregation"):
-            handle_kv4_compatibility(args)
+    def test_sm100_native_nvfp4_allows_pd_disaggregation(self):
+        for mode in ("prefill", "decode"):
+            with self.subTest(mode=mode):
+                args = self._make_nvfp4_args(disaggregation_mode=mode)
+                handle_kv4_compatibility(args)
 
     @override_platform(is_cuda=True, is_sm100=True, is_sm120=False)
     def test_nvfp4_rejects_unified_memory(self):

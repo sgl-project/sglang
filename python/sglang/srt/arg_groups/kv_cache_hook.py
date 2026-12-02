@@ -367,12 +367,6 @@ def handle_kv4_compatibility(server_args: Any) -> None:
                 "_handle_kv4_compatibility",
                 speculative_attention_mode="decode",
             )
-        if uses_sm100_trtllm_nvfp4 and cfg.disaggregation_mode != "null":
-            raise ValueError(
-                "SM100 native NVFP4 with trtllm_mha does not yet support PD "
-                "disaggregation because its physical block-scale layout is not "
-                "implemented by the KV transfer path."
-            )
         if uses_sm100_trtllm_nvfp4 and (
             cfg.enable_hierarchical_cache or cfg.enable_lmcache
         ):
