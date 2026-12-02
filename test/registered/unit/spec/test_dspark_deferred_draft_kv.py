@@ -206,7 +206,7 @@ class TestEpilogueStagesOnlyAfterItsProjection(CustomTestCase):
         self.assertTrue(
             torch.equal(
                 deferred_draft_kv.commit_lens[:bs],
-                epilogue.read_accept(bs).commit_lens.to(torch.int32),
+                epilogue.read_accept(bs).accept_lens.to(torch.int32),
             )
         )
         self.assertTrue(

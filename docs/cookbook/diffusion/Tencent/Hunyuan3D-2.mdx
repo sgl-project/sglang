@@ -3,6 +3,7 @@ title: Hunyuan3D-2
 description: "Deploy Hunyuan3D-2 with SGLang Diffusion to generate textured or shape-only 3D meshes from an image."
 metatags:
     description: "Serve Hunyuan3D-2 for image-to-3D mesh generation, with optional texture painting, using SGLang Diffusion."
+modalities: [3d]
 ---
 
 import { DiffusionModelTags } from '/src/snippets/diffusion/model-tags.jsx';
