@@ -4,11 +4,14 @@ from unittest.mock import Mock, patch
 
 from sglang.srt.utils import bench_utils
 from sglang.test.ci.ci_register import register_cpu_ci
+from sglang.test.test_utils import CustomTestCase
 
-register_cpu_ci(est_time=2, suite="base-a-test-cpu")
+register_cpu_ci(est_time=15, suite="base-a-test-cpu")
 
 
-class TestBenchKinetoTimeUnits(unittest.TestCase):
+class TestBenchKinetoTimeUnits(CustomTestCase):
+    """Seconds-formatted profiler rows must contribute to timing averages."""
+
     def run_bench(self, rows, kernel_names, *, multiple=False):
         # Only the final two columns (device average and call count) are parsed.
         table = "Name Device time avg # of Calls\n" + "\n".join(rows)
