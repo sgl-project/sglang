@@ -445,7 +445,7 @@ class TestUBTreeRuntimeConfig(CustomTestCase):
         self.assertFalse(algo.is_dflash())
         self.assertTrue(algo.is_dflash_family())
         self.assertFalse(algo.supports_mixed_chunk())
-        self.assertFalse(algo.supports_grammar_overlap())
+        self.assertFalse(algo.supports_sampling_barrier())
         self.assertFalse(algo.supports_ragged_verify())
         self.assertFalse(algo.supports_prefill_shared_read_done())
 

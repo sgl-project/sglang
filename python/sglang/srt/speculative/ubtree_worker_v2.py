@@ -500,7 +500,6 @@ class UBTreeWorkerV2(DFlashWorkerV2):
         self,
         batch,
         on_publish=None,
-        grammar_barrier=None,
         pp_proxy_tensors=None,
     ):
         if batch.return_logprob:
@@ -518,7 +517,6 @@ class UBTreeWorkerV2(DFlashWorkerV2):
             return super().forward_batch_generation(
                 batch,
                 on_publish=on_publish,
-                grammar_barrier=grammar_barrier,
                 pp_proxy_tensors=pp_proxy_tensors,
             )
         if batch.spec_info is None:

@@ -173,13 +173,11 @@ class SpeculativeAlgorithm(Enum):
         graphs in the decode cuda graph runner."""
         return self.is_dflash_family() and not self.is_ubtree()
 
-    def supports_grammar_overlap(self) -> bool:
-        # Whether the worker advances the grammar FSM inside verify() (via the
-        # scheduler's grammar barrier), letting spec + grammar decode overlap.
-        # Needs a GPU draft phase to hide the grammar CPU work under: NGRAM drafts
-        # from a host corpus lookup, so it stays synchronous by design.
+    def supports_sampling_barrier(self) -> bool:
+        # Whether verify() calls the sampling barrier. Needs a GPU draft phase to
+        # hide its CPU work under: NGRAM drafts on the host, so it stays sync.
         # STANDALONE inherits the EAGLE V2 worker's verify path, barrier included.
-        return self.is_eagle() or self in _GRAMMAR_OVERLAP
+        return self.is_eagle() or self in _SAMPLING_BARRIER
 
     def create_cuda_graph_verify_input(
         self, *, custom_mask, num_tokens_per_req: int, is_draft_worker: bool
@@ -434,10 +432,11 @@ _PREFILL_SHARED_READ_DONE = (
     SpeculativeAlgorithm.DFLASH,
     SpeculativeAlgorithm.DSPARK,
 )
-_GRAMMAR_OVERLAP = (
+_SAMPLING_BARRIER = (
     SpeculativeAlgorithm.STANDALONE,
     SpeculativeAlgorithm.DFLASH,
     SpeculativeAlgorithm.DSPARK,
+    SpeculativeAlgorithm.DFLY,
 )
 
 
