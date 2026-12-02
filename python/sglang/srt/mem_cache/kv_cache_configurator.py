@@ -1403,50 +1403,101 @@ class KVCacheConfigurator:
         model_cls, _ = get_model_architecture(draft_model_config)
         return resolve_sliding_layer_window_size(model_cls, draft_model_config)
 
-    def _all_window_dflash_draft(self, draft_model_config, *, draft_backend) -> bool:
+    def _all_window_dflash_miss(self, draft_model_config, *, draft_backend):
+        from sglang.srt.mem_cache.layout.fused_draft import WindowMiss
         from sglang.srt.speculative.dflash_utils import get_dflash_layer_types
 
         mc = draft_model_config
         spec = get_spec()
         parallel = get_parallel()
-        if not (
-            get_platform().is_cuda
-            and self.spec_algorithm.is_dflash()
-            and self._unified_window_and_state()[0]
-            and not self.is_hybrid_swa_compress
-            and not self.use_mla_backend
-            and mc.attention_arch != AttentionArch.MLA
-            and not mc.disable_hybrid_swa_memory
-            and spec.speculative_draft_window_size is None
-            and get_model().kv_cache_dtype in _PLAIN_KV_DTYPES
-            and spec.speculative_draft_kv_cache_dtype in (None, *_PLAIN_KV_DTYPES)
-            and not parallel.attn_dp_enabled
-            and parallel.attn_cp_size == 1
-            and parallel.attn_dcp_size == 1
-            and draft_backend in _WINDOW_DRAFT_BACKENDS
-            # DFlashAttention sizes K/V from the regular geometry; a window band
-            # sizes its rows from the swa_* one.
-            and mc.get_swa_num_kv_heads(1) == mc.get_num_kv_heads(1)
-            and (mc.swa_head_dim, mc.swa_v_head_dim) == (mc.head_dim, mc.v_head_dim)
-        ):
-            return False
+        if not get_platform().is_cuda:
+            return WindowMiss(reason="window placement needs CUDA")
+        if not self.spec_algorithm.is_dflash():
+            return WindowMiss(reason="window placement needs DFLASH")
+        if not self._unified_window_and_state()[0]:
+            return WindowMiss(reason="the target has no sliding-window sub-pool")
+        if self.is_hybrid_swa_compress:
+            return WindowMiss(
+                reason="window placement does not support a compressed hybrid-SWA "
+                "target"
+            )
+        if self.use_mla_backend or mc.attention_arch == AttentionArch.MLA:
+            return WindowMiss(reason="window placement does not support MLA")
+        if mc.disable_hybrid_swa_memory:
+            return WindowMiss(reason="hybrid SWA memory is disabled")
+        if spec.speculative_draft_window_size is not None:
+            return WindowMiss(
+                reason="--speculative-draft-window-size="
+                f"{spec.speculative_draft_window_size} is set"
+            )
+        if get_model().kv_cache_dtype not in _PLAIN_KV_DTYPES:
+            return WindowMiss(
+                reason=f"--kv-cache-dtype={get_model().kv_cache_dtype} is not one "
+                f"of {list(_PLAIN_KV_DTYPES)}"
+            )
+        if spec.speculative_draft_kv_cache_dtype not in (None, *_PLAIN_KV_DTYPES):
+            return WindowMiss(
+                reason="--speculative-draft-kv-cache-dtype="
+                f"{spec.speculative_draft_kv_cache_dtype} is not one of "
+                f"{list(_PLAIN_KV_DTYPES)}"
+            )
+        if parallel.attn_dp_enabled:
+            return WindowMiss(reason="attention DP is enabled")
+        if parallel.attn_cp_size != 1:
+            return WindowMiss(reason=f"attention CP size is {parallel.attn_cp_size}")
+        if parallel.attn_dcp_size != 1:
+            return WindowMiss(reason=f"attention DCP size is {parallel.attn_dcp_size}")
+        if draft_backend not in _WINDOW_DRAFT_BACKENDS:
+            return WindowMiss(
+                reason=f"the draft attention backend {draft_backend!r} is not one "
+                f"of {list(_WINDOW_DRAFT_BACKENDS)}"
+            )
+        # DFlashAttention sizes K/V from the regular geometry; a window band
+        # sizes its rows from the swa_* one.
+        if mc.get_swa_num_kv_heads(1) != mc.get_num_kv_heads(1) or (
+            mc.swa_head_dim,
+            mc.swa_v_head_dim,
+        ) != (mc.head_dim, mc.v_head_dim):
+            return WindowMiss(
+                reason="the draft's sliding-window KV geometry differs from its "
+                "regular one"
+            )
         layer_types = get_dflash_layer_types(mc.hf_config)
-        return (
-            layer_types is not None
-            and len(layer_types) == mc.num_hidden_layers > 0
-            and all(kind == "sliding_attention" for kind in layer_types)
-        )
+        if layer_types is None:
+            return WindowMiss(
+                reason="the draft declares no layer_types", fixable_by_draft=True
+            )
+        if not len(layer_types) == mc.num_hidden_layers > 0:
+            return WindowMiss(
+                reason=f"the draft declares {len(layer_types)} layer types for "
+                f"{mc.num_hidden_layers} layers",
+                fixable_by_draft=True,
+            )
+        if not all(kind == "sliding_attention" for kind in layer_types):
+            return WindowMiss(
+                reason="not every draft layer declares sliding_attention",
+                fixable_by_draft=True,
+            )
+        return None
 
     def _draft_window_layers(self, draft_model_config, *, draft_backend) -> tuple:
-        from sglang.srt.mem_cache.layout.fused_draft import draft_swa_layer_ids
+        from sglang.srt.mem_cache.layout.fused_draft import (
+            WindowMiss,
+            draft_swa_layer_ids,
+        )
 
         swa_ids = draft_swa_layer_ids(draft_model_config)
         if swa_ids:
-            return swa_ids, self._draft_sliding_layer_window(draft_model_config)
-        if not self._all_window_dflash_draft(
+            return (
+                swa_ids,
+                self._draft_sliding_layer_window(draft_model_config),
+                None,
+            )
+        miss = self._all_window_dflash_miss(
             draft_model_config, draft_backend=draft_backend
-        ):
-            return (), None
+        )
+        if miss is not None:
+            return (), None, miss
         from sglang.srt.model_executor.model_runner_components.load_model_utils import (
             resolve_sliding_layer_window_size,
         )
@@ -1456,8 +1507,15 @@ class KVCacheConfigurator:
         window = resolve_sliding_layer_window_size(model_cls, draft_model_config)
         # sliding_window 1 resolves to window_left 0, which no window band holds.
         if window is None or window <= 0:
-            return (), None
-        return tuple(range(draft_model_config.num_hidden_layers)), window
+            return (
+                (),
+                None,
+                WindowMiss(
+                    reason=f"the draft's sliding window resolves to {window}",
+                    fixable_by_draft=True,
+                ),
+            )
+        return tuple(range(draft_model_config.num_hidden_layers)), window, None
 
     def _fused_draft_decision(self):
         """Place each draft kind by lifetime and price its own row geometry.
@@ -1467,11 +1525,11 @@ class KVCacheConfigurator:
         """
         from sglang.srt.mem_cache.kv.layout.base import _store_dtype_for
         from sglang.srt.mem_cache.layout.fused_draft import (
-            WINDOW_HOST,
             FusedDraftDecision,
             PlacementContext,
             draft_kv_profile,
             place_fused_draft,
+            window_sharing_refusal,
         )
 
         aux = self.spec_aux_config
@@ -1529,7 +1587,7 @@ class KVCacheConfigurator:
             return FusedDraftDecision(
                 declined="draft prefill and decode backends use different DCP widths"
             )
-        window_layer_ids, window = self._draft_window_layers(
+        window_layer_ids, window, window_miss = self._draft_window_layers(
             aux.draft_model_config, draft_backend=draft_backend
         )
         profile = draft_kv_profile(
@@ -1570,34 +1628,39 @@ class KVCacheConfigurator:
             speculative_draft_kv_cache_dtype=draft_kv_cache_dtype,
             model_config=aux.draft_model_config,
         )
+        ctx = PlacementContext(
+            host_names=self._unified_host_names(),
+            target_windows=self._unified_target_windows(),
+            dcp_size=get_parallel().attn_dcp_size,
+        )
         decision = place_fused_draft(
             profile=profile,
             num_runners=num_runners,
-            ctx=PlacementContext(
-                host_names=self._unified_host_names(),
-                target_windows=self._unified_target_windows(),
-                dcp_size=get_parallel().attn_dcp_size,
-            ),
+            ctx=ctx,
             store_dtype=_store_dtype_for(region_kv_dtype),
             kv_dtype=region_kv_dtype,
         )
 
         if decision.placement is None:
             return decision
-        hosts = decision.placement.hosts()
         # PD transfer of a fused draft is validated only for drafts riding in
         # the target's window sub-pools.
-        if get_disagg().disaggregation_mode != "null" and (
-            decision.placement.new_bands
-            or any(decision.placement.host_kind(h) is not WINDOW_HOST for h in hosts)
-        ):
+        refusal = (
+            window_sharing_refusal(
+                placement=decision.placement,
+                profile=profile,
+                ctx=ctx,
+                window_miss=window_miss,
+            )
+            if get_disagg().disaggregation_mode != "null"
+            else None
+        )
+        if refusal is not None:
             return FusedDraftDecision(
                 declined=(
                     "PD disaggregation with unified memory supports a speculative "
                     "draft only when all its layers share the target's "
-                    f"sliding-window sub-pools; this draft would use {list(hosts)}. "
-                    "Use an all-sliding-window DFLASH draft whose window matches "
-                    "the target's, without --speculative-draft-window-size."
+                    f"sliding-window sub-pools; {refusal}"
                 )
             )
         draft = aux.draft_model_config

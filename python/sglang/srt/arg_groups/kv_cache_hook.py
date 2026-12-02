@@ -703,7 +703,9 @@ def handle_unified_memory_pool(server_args: Any) -> None:
         ), (
             "--enable-unified-memory with PD disaggregation supports speculative "
             "decoding only for DFLASH on CUDA with the Mooncake transfer backend "
-            "and --speculative-draft-attention-backend trtllm_mha or fa4."
+            "and --speculative-draft-attention-backend trtllm_mha or fa4; every "
+            "draft layer must also share the target's sliding-window sub-pools, "
+            "which KV pool planning checks."
         )
         # This flag also selects decode's non-blocking metadata readback, which
         # records a receive as in flight before its destination is published.
