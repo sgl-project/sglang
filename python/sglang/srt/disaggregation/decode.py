@@ -184,7 +184,7 @@ _is_npu = is_npu()
 
 if TYPE_CHECKING:
     from sglang.srt.managers.io_struct import AbortReq
-    from sglang.srt.managers.schedule_batch import Req
+    from sglang.srt.managers.req import Req
     from sglang.srt.managers.scheduler import Scheduler
     from sglang.srt.mem_cache.kv.storage import KVStorage
     from sglang.srt.speculative.dflash_draft_ring import DFlashDraftKVRing
@@ -2056,6 +2056,10 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
 
         for decode_req in failed_reqs:
             self.scheduler.request_retirer.release(decode_req.req, checkpoint=False)
+            if self.kv_manager.enable_deferred_decode_kv_release:
+                self.kv_manager.clear_deferred_abort_state(
+                    decode_req.req.bootstrap_room
+                )
 
         move(preallocated_reqs, dst)
         self.note_destinations_queued(len(preallocated_reqs))
@@ -4210,12 +4214,7 @@ class SchedulerDisaggregationDecodeMixin:
     def _flush_staging_scatters(self: Scheduler) -> None:
         handler = self.disagg_decode_transfer_queue.staging_handler
         if handler is not None and handler._defer_scatter:
-            stream = (
-                self.forward_stream
-                if self.enable_overlap or get_parallel().pp_size > 1
-                else self.schedule_stream
-            )
-            handler.flush_pending_scatters(stream)
+            handler.flush_pending_scatters(self.forward_stream)
 
     def _run_batch_prebuilt(
         self: Scheduler, batch: ScheduleBatch
@@ -4508,13 +4507,6 @@ class SchedulerDisaggregationDecodeMixin:
         # copy is recorded by are built on the schedule stream, where page moves
         # read them: on the forward stream they would not exist yet.
         on_forward = get_memory().hicache_io_backend == "kernel"
-        # As in run_batch: without overlap or PP, forwards run on the schedule
-        # stream.
-        forward_stream = (
-            self.forward_stream
-            if self.enable_overlap or get_parallel().pp_size > 1
-            else self.schedule_stream
-        )
         if not on_forward and self.enable_overlap:
             # A finished request can still have one redundant forward in flight,
             # and a copy may write a reused row: order the copies after it. Fence
@@ -4525,7 +4517,7 @@ class SchedulerDisaggregationDecodeMixin:
             start_restore_kv_cache(
                 req,
                 self.tree_cache,
-                copy_stream=forward_stream if on_forward else None,
+                copy_stream=self.forward_stream if on_forward else None,
             )
 
     def _host_restores_ready(self: Scheduler) -> set[int]:

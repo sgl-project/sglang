@@ -72,6 +72,8 @@ class PlatformCapabilities(msgspec.Struct, frozen=True, kw_only=True):
     ``supports_megakernel``: enable target-specific megakernel selection on
     this out-of-tree platform. ``accepts_legacy_megakernel_flag`` also accepts
     the old NVIDIA flag as a deprecated explicit request on that platform.
+    ``supports_flashinfer``: FlashInfer can run on this platform when the
+    package is installed and enabled.
     """
 
     supports_triton: bool = False
@@ -81,6 +83,7 @@ class PlatformCapabilities(msgspec.Struct, frozen=True, kw_only=True):
     supports_pynccl: bool = False
     supports_megakernel: bool = False
     accepts_legacy_megakernel_flag: bool = False
+    supports_flashinfer: bool = False
 
 
 class SRTPlatform(DeviceMixin):
