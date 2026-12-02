@@ -10,7 +10,6 @@ from sglang.srt.disaggregation.utils import pre_alloc_fill_len
 from sglang.srt.layers.activation import SiluAndMul
 from sglang.srt.speculative.dflash_draft_ring import DFlashDraftKVRing
 from sglang.srt.speculative.domino_utils import corrector_unary_scores
-from sglang.srt.speculative.dspark_components.dspark_draft import resolve_greedy_mask
 
 if TYPE_CHECKING:
     from sglang.srt.managers.schedule_batch import ScheduleBatch
@@ -129,14 +128,14 @@ class CorrectorSampling(msgspec.Struct, frozen=True, kw_only=True):
 def _sampling_params(
     *, bs: int, sampling_info, device: torch.device
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    if sampling_info is None:
+    if sampling_info is None or sampling_info.facts.all_greedy:
         return (
             torch.ones(bs, dtype=torch.float32, device=device),
             torch.ones(bs, dtype=torch.bool, device=device),
         )
     return (
         sampling_info.temperatures.view(-1)[:bs].float().clamp_min(1e-5),
-        resolve_greedy_mask(bs=bs, sampling_info=sampling_info, device=device),
+        (sampling_info.top_ks <= 1).view(-1)[:bs],
     )
 
 
@@ -565,8 +564,8 @@ class CorrectorDraftSampler:
             (max_bs, slots, pool), dtype=torch.float32, device=device
         )
 
-    def stage_sampling_params(self, *, bs: int, sampling_info) -> None:
-        if not self.sampling_enabled:
+    def prepare_step(self, *, bs: int, sampling_info) -> None:
+        if not self.sampling_enabled or bs > self.max_bs:
             return
         temperatures, greedy_mask = _sampling_params(
             bs=bs, sampling_info=sampling_info, device=self.out.device

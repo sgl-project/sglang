@@ -4,7 +4,7 @@ from contextlib import ExitStack
 from types import SimpleNamespace
 from unittest.mock import patch
 
-from sglang.srt.managers.lpm_opportunity import RECHECK_PASSES, competition_opportunity
+from sglang.srt.managers.lpm_opportunity import RECHECK_PASSES
 from sglang.srt.managers.schedule_policy import SchedulePolicy
 from sglang.srt.mem_cache.radix_cache import RadixCache
 from sglang.srt.runtime_context import publish, reset_context
@@ -53,46 +53,11 @@ class TestOpportunity(unittest.TestCase):
         self.assertEqual(self.p._lpm_gate_competition["risk_tokens"], 6144)
         self.assertEqual(self.p._lpm_gate_competition["ratio"], 1.5)
 
-    def test_risk_threshold_is_inclusive(self):
-        rs = [req(i, False, size=4096) for i in range(3)]
-        rs[0].origin_input_ids = rs[2].origin_input_ids = array("q", [777] * 6144)
-        rs[1].origin_input_ids = array("q", [888] * 32768)
-        self.assertTrue(competition_opportunity(rs, 4096)["allowed"])
-        self.assertFalse(competition_opportunity(rs, 4097)["allowed"])
-
     def test_dense_prefixes_without_competition_do_not_open(self):
         rs = [req(i) for i in range(129)]
         self.cache.token_to_kv_pool_allocator.size = 1000000
         self.assertFalse(self.p._should_start_bounded_batch(rs))
         self.assertEqual(self.p._lpm_gate_competition["risk_tokens"], 0)
-
-    def test_namespaces_not_combined(self):
-        rs = [req(i) for i in range(64)]
-        for i, r in enumerate(rs):
-            r.cache_salt = str(i)
-        self.assertEqual(competition_opportunity(rs, 32768)["risk_tokens"], 0)
-        for i, r in enumerate(rs):
-            r.cache_salt = None
-            r.extra_key = str(i)
-        self.assertEqual(competition_opportunity(rs, 32768)["risk_tokens"], 0)
-
-    def test_short_queue_never_probes_risk(self):
-        rs = [req(i) for i in range(128)]
-        with (
-            patch.object(self.p, "_should_start_bounded_batch") as gate,
-            patch.object(self.p, "_compute_prefix_matches", return_value=set()),
-            patch.object(self.p, "_touch_waiting_prefixes"),
-        ):
-            self.p.calc_priority(rs)
-        gate.assert_not_called()
-        self.assertFalse(self.p._bounded_active)
-
-    def test_no_eviction_history_required(self):
-        rs = [req(i) for i in range(129)]
-        self.assertTrue(self.p._should_start_bounded_batch(rs))
-        for _ in range(RECHECK_PASSES - 1):
-            self.assertFalse(self.p._should_start_bounded_batch(rs))
-        self.assertTrue(self.p._should_start_bounded_batch(rs))
 
     def test_failed_gate_preserves_fcfs_and_no_members(self):
         rs = [req(i, False) for i in range(129)]

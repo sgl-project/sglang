@@ -79,13 +79,14 @@ class DFlashRuntime(Protocol):
         batch: ScheduleBatch,
         *,
         on_publish: Optional[Callable[..., None]],
-        grammar_barrier: Optional[Callable[[], Any]],
     ) -> Optional[GenerationBatchResult]:
         """The decode branch of ``forward_batch_generation``. None, decided alike on
         every TP rank before any launch, runs SGLang's round. A runtime that binds
         ``join_aux`` lets SGLang's aux append run on its side stream: it joins the
         pending append before its draft forward, and returns ``aux_done`` as the
-        result's ``side_stream_done`` after appending there itself."""
+        result's ``side_stream_done`` after appending there itself. A round that
+        applies the grammar mask or custom logit processors passes
+        ``target_worker.sampling_barrier`` to ``VerifyStep.adjust``."""
 
 
 # ---- Binding: the worker state a runtime may read.
@@ -133,7 +134,9 @@ BINDINGS: dict[str, WorkerMember] = {
     ),
     "accept_block": WorkerMember("_accept_block", Callable),
     # the stock round's phases, for a runtime that composes its round from both
-    "draft_sampler": WorkerMember("_draft_sampler", object),  # set by init_cuda_graphs
+    "draft_sampler": WorkerMember(
+        "_unwrapped_draft_sampler", object
+    ),  # set by init_cuda_graphs
     "append_target_hidden_decode": WorkerMember(
         "_append_target_hidden_decode", Callable
     ),

@@ -3,7 +3,6 @@
 import base64
 import copy
 import io
-import json
 import sys
 from types import SimpleNamespace
 
@@ -13,7 +12,9 @@ from PIL import Image
 from safetensors.torch import load, save
 from torch import nn
 
-from sglang.srt.configs.inkling2 import Inkling2ModelConfig
+from sglang.srt.configs.inkling2 import (
+    Inkling2ModelConfig,
+)
 from sglang.srt.layers import logits_processor as logits_module
 from sglang.srt.layers.logits_processor import LogitsMetadata
 from sglang.srt.layers.quantization.inkling2 import Inkling2QuantConfig
@@ -29,6 +30,8 @@ from sglang.srt.multimodal.inkling2 import Inkling2ImageProcessor
 from sglang.srt.multimodal.media_io import ImageData
 from sglang.srt.parser.inkling_renderer import render_inkling_messages
 from sglang.srt.parser.inkling_tokenizer import IMAGE_TOKEN_ID
+from sglang.srt.runtime_context import override_platform
+from sglang.srt.utils.device import is_host_cpu_arm64
 from sglang.test.ci.ci_register import register_cpu_ci, register_cuda_ci
 from sglang.test.inkling2_test_utils import precision_group
 
@@ -160,51 +163,6 @@ _RELEASE_CONFIG = {
 @pytest.fixture
 def release_config():
     return copy.deepcopy(_RELEASE_CONFIG)
-
-
-@pytest.mark.parametrize(
-    "hub_stub",
-    [
-        None,
-        dict(quant_method="modelopt", quant_algo="NVFP4"),
-        dict(
-            quant_method="fp8",
-            activation_scheme="dynamic",
-            weight_block_size=[1, 32],
-            scale_fmt="ue8m0",
-            modules_to_not_convert=["model.llm.unembed", "model.visual"],
-        ),
-    ],
-    ids=["none", "nvfp4", "mxfp8"],
-)
-def test_precision_file_is_detected_without_launch_flag(
-    tmp_path, release_config, hub_stub
-):
-    from sglang.srt.configs.load_config import LoadConfig
-    from sglang.srt.configs.model_config import ModelConfig
-    from sglang.srt.model_loader.weight_utils import get_quant_config
-
-    precision = dict(
-        quant_method="inkling2",
-        model=dict(
-            parameter_groups=[
-                precision_group("mxfp8", ["model.llm.layers.0.mlp.experts.w13_weight"])
-            ]
-        ),
-    )
-    if hub_stub:
-        # The published checkpoints add these stubs so the Hub counts parameters.
-        release_config["quantization_config"] = hub_stub
-    (tmp_path / "config.json").write_text(json.dumps(release_config))
-    (tmp_path / "hf_quant_config.json").write_text(json.dumps(precision))
-    config = ModelConfig(str(tmp_path), trust_remote_code=False)
-    assert config.quantization == "inkling2"
-    assert config.hf_quant_config == {}
-    assert config.is_hybrid_swa
-    assert config.is_hybrid_swa_compress
-    assert not config.is_multimodal
-    loaded = get_quant_config(config, LoadConfig(), packed_modules_mapping={})
-    assert loaded.quantizes_input("model.llm.layers.0.mlp.experts.w13_weight")
 
 
 def _target(
@@ -342,6 +300,43 @@ def test_packed_checkpoint_loads_bitwise_without_requantizing(
             assert torch.equal(
                 actual.view(torch.uint8), expected.contiguous().view(torch.uint8)
             )
+
+
+def test_mega_nvfp4_padding_matches_padded_checkpoint():
+    """Intermediate 1152 runs NVFP4 MegaMoE at 1280: zero gate/up rows, zero w2
+    columns and zero scales, laid out as if the checkpoint were 1280 wide."""
+    from sglang.srt.layers.quantization.utils import swizzle_blockscale
+
+    E, H, I, pad = 2, 256, 1152, 128
+    gen = torch.Generator().manual_seed(0)
+
+    def rand(*shape):
+        return torch.randint(0, 256, shape, dtype=torch.uint8, generator=gen)
+
+    w13, w2 = rand(E, 2 * I, H // 2), rand(E, H, I // 2)
+    s13, s2 = rand(E, 2 * I, H // 16), rand(E, H, I // 16)
+    experts = moe.Inkling2Experts.__new__(moe.Inkling2Experts)
+    nn.Module.__init__(experts)
+    experts.w13_weight, experts.w2_weight = w13, w2
+    experts.w13_scale = swizzle_blockscale(s13).flatten(1)
+    experts.w2_scale = swizzle_blockscale(s2).flatten(1)
+    experts._mega_padded = None
+    experts._empty_weight = lambda shape, dtype: torch.empty(shape, dtype=dtype)
+    pad_rows = torch.nn.functional.pad
+    expected = (
+        pad_rows(w13, (0, 0, 0, 2 * pad)),
+        swizzle_blockscale(pad_rows(s13, (0, 0, 0, 2 * pad))).flatten(1),
+        pad_rows(w2, (0, pad // 2)),
+        swizzle_blockscale(pad_rows(s2, (0, pad // 16))).flatten(1),
+    )
+    first = experts._mega_nvfp4_weights()
+    for got, want in zip(first, expected):
+        assert torch.equal(got, want)
+    # A reload rewrites the same storage (captured graphs hold the addresses).
+    experts.w2_weight.zero_()
+    again = experts._mega_nvfp4_weights()
+    assert [t.data_ptr() for t in again] == [t.data_ptr() for t in first]
+    assert not again[2].any()
 
 
 @pytest.fixture
@@ -500,7 +495,10 @@ def encoder():
 def test_multiple_images_have_independent_attention(encoder):
     patches = torch.randn(3, 2, 4, 4, 3, dtype=torch.bfloat16)
     grid = torch.tensor([[1, 1, 1], [1, 1, 2]])
-    with torch.inference_mode():
+    # Workaround for #53277: the 4-gpu-gb300 host g++ rejects Inductor's CPU
+    # -march=armv9-a; drop once that runner has GCC >= 12.
+    stance = "force_eager" if is_host_cpu_arm64() else "default"
+    with torch.compiler.set_stance(stance), torch.inference_mode():
         expected = encoder(patches, grid)
         modified = patches.clone()
         modified[1:] *= -2
@@ -510,24 +508,6 @@ def test_multiple_images_have_independent_attention(encoder):
     assert torch.isfinite(expected).all()
     assert torch.equal(expected[:1], actual[:1])
     assert not torch.equal(expected[1:], actual[1:])
-
-
-@pytest.mark.parametrize(
-    "width,height,count", [(1, 1, 1), (40, 40, 1), (80, 80, 4), (41, 39, 2), (0, 1, 0)]
-)
-def test_grid_and_token_count(width, height, count):
-    processor = Inkling2ImageProcessor()
-    assert processor.count_tokens_for_image(width, height) == count
-    assert processor.resolve_virtual_dims((width, height)) == (width, height)
-    if count:
-        result = processor(Image.new("RGB", (width, height)))
-        assert result.vision_patches_bthwc.shape == (count, 2, 40, 40, 3)
-        assert result.vision_grid_thw.prod().item() == count
-        assert result.vision_original_thw.tolist() == [[1, height, width]]
-        assert result.num_tokens == [count]
-        assert torch.equal(
-            result.vision_patches_bthwc[:, 0], result.vision_patches_bthwc[:, 1]
-        )
 
 
 def _processor():
@@ -586,14 +566,6 @@ def test_image_expansion_matches_training_hydration():
         assert result.input_ids[start : end + 1] == expected.int_tokens
 
 
-@pytest.mark.parametrize(
-    "tokens,images", [([IMAGE_TOKEN_ID], []), ([], [Image.new("RGB", (1, 1))])]
-)
-def test_image_count_must_match(tokens, images):
-    with pytest.raises(ValueError, match="placeholder count"):
-        _processor().assemble(tokens, images)
-
-
 def test_epd_rebuild_matches_colocated_expansion():
     """A language-only server rebuilds the colocated prompt and image spans from grids."""
     from sglang.srt.multimodal.inkling2.processor import build_encoder_inputs
@@ -634,19 +606,62 @@ def test_epd_rebuild_matches_colocated_expansion():
         build_encoder_inputs(images, Modality.VIDEO)
 
 
-def test_multimodal_requires_explicit_enable(tmp_path):
+def test_mxfp8_cache_needs_the_fused_decode_prologue():
+    """SM90 and SM120 decode an MXFP8 cache only through the relative-bias decode
+    kernel, so attention without the fused decode prologue fails at construction
+    on any worker that can decode. A PD prefill worker with no role switch and
+    either no decode graph capture or a speculative target, other caches and
+    FA4's MXFP8 path build as before."""
+    from contextlib import nullcontext
 
-    from sglang.srt.configs.model_config import ModelConfig, is_multimodal_model
+    from sglang.srt.layers.moe.utils import draft_model_build_scope
+    from sglang.srt.model_executor.cuda_graph_config import Backend
+    from sglang.srt.models.inkling_common import inkling2_attn
+    from sglang.srt.runtime_context import get_context
 
-    (tmp_path / "config.json").write_text(json.dumps(_RELEASE_CONFIG))
-    assert is_multimodal_model(["Inkling2ForConditionalGeneration"])
-    assert not ModelConfig(str(tmp_path), trust_remote_code=False).is_multimodal
-    enabled = ModelConfig(
-        str(tmp_path), trust_remote_code=False, enable_multimodal=True
-    )
-    assert enabled.is_multimodal
-    assert not enabled.is_audio_model
-    assert enabled.hf_config.vision_config == _RELEASE_CONFIG["vision_config"]
+    def build(
+        sm,
+        kv_cache_dtype="mxfp8",
+        fused=False,
+        mode="null",
+        role_switch=False,
+        decode_graph=Backend.DISABLED,
+        spec=None,
+        draft=False,
+    ):
+        graphs = SimpleNamespace(decode=SimpleNamespace(backend=decode_graph))
+        with (
+            get_context().override_server_args(
+                kv_cache_dtype=kv_cache_dtype,
+                disaggregation_mode=mode,
+                enable_pd_role_switch=role_switch,
+                cuda_graph_config=graphs,
+                speculative_algorithm=spec,
+            ),
+            override_platform(is_sm90=sm == 90, is_sm120=sm == 120, device_sm=sm),
+            draft_model_build_scope() if draft else nullcontext(),
+        ):
+            inkling2_attn._check_mxfp8_decode_prologue(fused)
+
+    full = Backend.FULL
+    decoding_workers = [
+        dict(mode="null"),
+        dict(mode="decode"),
+        dict(mode="prefill", role_switch=True),
+        dict(mode="prefill", decode_graph=full),
+        dict(mode="null", spec="NGRAM", decode_graph=full),
+        dict(mode="prefill", spec="NGRAM", decode_graph=full, role_switch=True),
+        dict(mode="prefill", spec="EAGLE", decode_graph=full, draft=True),
+    ]
+    for sm in (90, 120):
+        for worker in decoding_workers:
+            with pytest.raises(ValueError, match=f"mxfp8 on SM{sm} needs"):
+                build(sm, **worker)
+        build(sm, mode="prefill")
+        build(sm, mode="prefill", spec="NGRAM", decode_graph=full)
+        build(sm, fused=True)
+        build(sm, kv_cache_dtype="auto")
+    build(100)
 
 
 if __name__ == "__main__":

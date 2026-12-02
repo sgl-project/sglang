@@ -4,6 +4,7 @@ from types import SimpleNamespace
 import torch
 from torch import nn
 
+from sglang.srt.sampling.sampling_batch_info import SamplingFacts
 from sglang.srt.speculative.domino_corrector import (
     CorrectorContext,
     CorrectorDraftSampler,
@@ -385,10 +386,12 @@ class TestCorrectorDraftSampler(unittest.TestCase):
 
         # Sampled: request 0 draws, request 1 is greedy, slot 1 is uncorrected.
         sampling_info = SimpleNamespace(
-            temperatures=torch.tensor([[0.8], [0.0]]), top_ks=torch.tensor([50, 1])
+            temperatures=torch.tensor([[0.8], [0.0]]),
+            top_ks=torch.tensor([50, 1]),
+            facts=SamplingFacts(),
         )
         head = sampler(1, 5, sampling_enabled=True)
-        head.stage_sampling_params(bs=2, sampling_info=sampling_info)
+        head.prepare_step(bs=2, sampling_info=sampling_info)
         torch.manual_seed(3)
         capture(head)
         tokens = head.out.view(2, -1)
