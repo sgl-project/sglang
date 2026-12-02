@@ -49,7 +49,7 @@ from sglang.srt.sampling.grammar_mask import (
 from sglang.srt.sampling.logit_bias import apply_logit_bias
 from sglang.srt.sampling.verify_accept import VerifyAccept
 from sglang.srt.utils.async_probe import (
-    maybe_detect_inf,
+    maybe_detect_logits_inf,
     maybe_detect_nan,
     sanitize_nan_logits,
 )
@@ -214,7 +214,7 @@ class VerifyStep(msgspec.Struct, frozen=True):
         Under overlap, `barrier` advances the grammar FSM over the queued results
         and returns per request the output ids they have yet to append."""
         maybe_detect_nan(logits_output.next_token_logits, "verify: model logits")
-        maybe_detect_inf(logits_output.next_token_logits, "verify: model logits")
+        maybe_detect_logits_inf(logits_output.next_token_logits, "verify: model logits")
         batch = self.batch
         facts = batch.sampling_info.facts
         grammar_mask = row_prefixes = None

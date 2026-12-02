@@ -168,6 +168,16 @@ def maybe_detect_inf(tensor: Optional[torch.Tensor], msg: str = ""):
     torch._assert_async(~torch.any(torch.isinf(tensor)), f"Inf detected! {msg}")
 
 
+def maybe_detect_logits_inf(tensor: Optional[torch.Tensor], msg: str = ""):
+    """Async +Inf check for logits, where -inf is a mask value (e.g. padded
+    vocab columns) rather than an overflow."""
+    if not envs.SGLANG_ENABLE_ASYNC_ASSERT.get():
+        return
+    if tensor is None:
+        return
+    torch._assert_async(~torch.any(torch.isposinf(tensor)), f"Inf detected! {msg}")
+
+
 def maybe_detect_in_closed_range(
     tensor: Optional[torch.Tensor], low: float, high: float, msg: str = ""
 ):
