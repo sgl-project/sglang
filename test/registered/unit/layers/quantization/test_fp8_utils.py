@@ -125,6 +125,9 @@ class TestMxfp8MoeScaleLayout(CustomTestCase):
             def is_flashinfer_trtllm_routed(self):
                 return False
 
+            def is_flashinfer_prims_ts(self):
+                return False
+
             def is_deep_gemm(self):
                 return False
 

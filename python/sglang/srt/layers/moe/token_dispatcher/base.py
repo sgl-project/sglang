@@ -17,6 +17,7 @@ from typing import (
     runtime_checkable,
 )
 
+import msgspec
 import torch
 
 if TYPE_CHECKING:
@@ -308,6 +309,15 @@ class RoutewiseCombineInput(CombineInput, Protocol):
     hidden_states: torch.Tensor
     topk_weights: torch.Tensor
     routewise_layout: RoutewiseLayout
+
+
+class PermutedRoutes(msgspec.Struct, frozen=True):
+    hidden_states: torch.Tensor
+    route_rows: torch.Tensor
+    route_experts: torch.Tensor
+    route_weights: torch.Tensor
+    top_k: int
+    num_out_rows: int
 
 
 # ------------------------------ Base Dispatcher -------------------------------------

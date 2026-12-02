@@ -15,10 +15,12 @@ from sglang.kernels.ops.layernorm.ergo_norm_residual import ergo_norm_residual_n
 from sglang.kernels.ops.layernorm.fused_rmsnorm import fused_rmsnorm
 from sglang.kernels.ops.moe import ep_moe_kernels as _ep
 from sglang.kernels.ops.moe.ergo import pack_shared_routed
+from sglang.kernels.ops.moe.prims_ts_routes import expert_rmsnorm_permuted_routes
 from sglang.srt.configs.ergo import ErgoConfig
 from sglang.srt.distributed.device_communicators.pynccl_allocator import (
     use_symmetric_memory,
 )
+from sglang.srt.environ import envs
 from sglang.srt.layers import linear as _lin
 from sglang.srt.layers import vocab_parallel_embedding as _vpe
 from sglang.srt.layers.dp_attention import is_dp_attention_enabled
@@ -27,6 +29,7 @@ from sglang.srt.layers.moe.fused_moe_triton import FusedMoE
 from sglang.srt.layers.moe.token_dispatcher.base import (
     CombineInput,
     DispatchOutput,
+    PermutedRoutes,
     RoutewiseLayout,
 )
 from sglang.srt.layers.moe.token_dispatcher.deepep_v2 import DeepEPv2CombineInput
@@ -85,6 +88,14 @@ class ErgoForCausalLM(nn.Module):
         o_kw = {"prefix": pfx, "use_attn_tp_group": dp_lm}
         self.output = _vpe.ParallelLMHead(config.vocab_size, config.hidden_size, **o_kw)
         self.logits_processor, self._weights_loaded = LogitsProcessor(config), False
+        self._derived_weight_cache_error = (
+            "Online weight updates are unsupported with SGLANG_PRIMS_TS_PARTITIONED=1: "
+            "partition shards retain prepared weights. Restart with "
+            "SGLANG_PRIMS_TS_PARTITIONED=0 to update weights."
+            if get_moe_runner_backend().is_flashinfer_prims_ts()
+            and envs.SGLANG_PRIMS_TS_PARTITIONED.get()
+            else None
+        )
 
     @torch.no_grad()
     def forward(self, input_ids, positions, forward_batch, input_embeds=None):
@@ -93,6 +104,8 @@ class ErgoForCausalLM(nn.Module):
         return lp(input_ids, h, self.output, forward_batch, aux_hidden_states=aux)
 
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> None:
+        if self._weights_loaded and self._derived_weight_cache_error is not None:
+            raise RuntimeError(self._derived_weight_cache_error)
         expected, loaded, local_ex = _checkpoint_weight_names(self), set(), {}
         p = get_parallel()
         for ckpt_name, weight in weights:
@@ -264,11 +277,16 @@ class ErgoMoEFeedForward(nn.Module):
         tk |= {"apply_routed_scaling_factor_on_output": True}
         self.topk_router = TopK(**tk, output_format=TopKOutputFormat.STANDARD)
         is_mxfp8 = isinstance(qcfg, Fp8Config) and qcfg.use_mxfp8
-        dg = get_moe_runner_backend().is_deep_gemm()
-        q_on_load = is_mxfp8 and not qcfg.is_checkpoint_fp8_serialized and dg
-        self.quantize_experts_on_load = q_on_load
-        ex_qcfg = copy.copy(qcfg) if q_on_load else qcfg
-        if q_on_load:
+        runner_backend = get_moe_runner_backend()
+        self.quantize_experts_on_load = (
+            is_mxfp8
+            and not qcfg.is_checkpoint_fp8_serialized
+            and (
+                runner_backend.is_deep_gemm() or runner_backend.is_flashinfer_prims_ts()
+            )
+        )
+        ex_qcfg = copy.copy(qcfg) if self.quantize_experts_on_load else qcfg
+        if self.quantize_experts_on_load:
             ex_qcfg.is_checkpoint_fp8_serialized = True
         pf = lambda n: add_prefix(n, prefix)
         ex = {"num_experts": ne, "top_k": c.num_experts_per_tok, "hidden_size": h}
@@ -435,11 +453,23 @@ class ErgoMoEFeedForward(nn.Module):
         return torch.where((local >= 0) & (local < num_local), local, -1)
 
     def _finalize_routes(
-        self, d_out: DispatchOutput, routes: CombineInput
+        self, d_out: DispatchOutput, routes: CombineInput | PermutedRoutes
     ) -> CombineInput:
         scales = self.expert_output_norm.scale[
             self.first_local_expert_id : self.end_local_expert_id
         ]
+        if isinstance(routes, PermutedRoutes):
+            finalized = expert_rmsnorm_permuted_routes(
+                routes.hidden_states,
+                routes.route_rows,
+                routes.route_experts,
+                routes.route_weights,
+                scales,
+                self.rms_norm_eps,
+                top_k=routes.top_k,
+                num_out_rows=routes.num_out_rows,
+            )
+            return StandardCombineInput(hidden_states=finalized)
         if isinstance(routes, StandardCombineInput):
             local_topk = d_out.topk_output
             local_ids = self._local_expert_ids(local_topk.topk_ids)
