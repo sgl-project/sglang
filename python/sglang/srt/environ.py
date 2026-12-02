@@ -1838,6 +1838,10 @@ class Envs:
     # same way whatever else shares its batch. Raise it to buy back bandwidth
     # on links that can drive more channels.
     SGLANG_DETERMINISTIC_NCCL_NCHANNELS = EnvInt(8)
+    # FlashInfer's batch-invariant kernels under the deterministic and
+    # batch-invariant modes on SM100/SM103/SM107 (the BF16 GEMM today); False
+    # returns to the previous DeepGEMM/Triton kernels.
+    SGLANG_ENABLE_DETERMINISTIC_FLASHINFER_BI_KERNELS = EnvBool(True)
     SGLANG_OPT_USE_CUSTOM_ALL_REDUCE_V2 = EnvBool(True)
     # ROCm CustomAllReduceV2 workspace sharing: auto, fabric or posix_fd
     SGLANG_HIP_VMM_HANDLE_TYPE = EnvStr("auto")
@@ -2306,6 +2310,12 @@ class Envs:
     # V4.1 ratio-1 index-K pool in aiter's row-group page-8 layout (8 consecutive 8-slot pages per
     # 64-slot page), so a candidate consumer layer scores only its published blocks.
     SGLANG_HIP_DSV41_INDEX_K_PAGE8 = EnvBool(False)
+    # Encoder SWA replay on HIP: fold each hit's replay rows into its extend
+    # instead of running a separate replay forward first.
+    SGLANG_HIP_FOLD_ENCODER_SWA_REPLAY = EnvBool(True)
+    # Encoder SWA replay on HIP: decode and target-verify read and write the
+    # per-request SWA ring in place; only prefill/extend stage it in the workspace.
+    SGLANG_HIP_REQUEST_WINDOW_DIRECT = EnvBool(True)
 
     # cache, GEMM, and distributed
     SGLANG_OPT_FP8_WO_A_GEMM = EnvBool(True)
