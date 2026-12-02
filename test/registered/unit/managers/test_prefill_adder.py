@@ -440,6 +440,39 @@ class TestPrefillAdder(CustomTestCase):
                 self.assertIsNone(req.extend_end)
                 self.assertEqual(adder.memory_budget.total_offset, before)
 
+    def test_deterministic_continuation_ends_on_the_chunk_grid_or_waits(self):
+        """A continuing chunk cut short of a full grid unit, by free memory or by the
+        shortest-prefill cap, waits instead of ending off the grid, so where a prompt
+        is split does not follow the server's load."""
+        self.mock_tree_cache.supports_mamba.return_value = False
+        self.mock_tree_cache.supports_prefix_sharing.return_value = False
+        cases = [
+            # (free tokens, chunk cap, grid, expected extend_len; None waits)
+            (100_000, None, 1024, 1024),
+            (700, None, 1024, None),
+            (100_000, 256, 1024, 1024),
+            # Without the grid the chunk takes what memory allows, off the grid.
+            (700, None, None, 700),
+        ]
+        for available, cap, grid, expected in cases:
+            with self.subTest(available=available, cap=cap, grid=grid):
+                self.mock_token_allocator.available_size.return_value = available
+                adder = self.create_adder(
+                    self.create_running_batch(),
+                    page_size=64,
+                    rem_chunk_tokens=1024,
+                    continuation_chunk_grid=grid,
+                )
+                adder.chunked_req_limit = cap
+                req = self.create_shared_req("continuation")
+                req.full_untruncated_fill_ids = list(range(100_000))
+                if expected is None:
+                    self.assertIs(adder.add_chunked_req(req), req)
+                    self.assertEqual(adder.can_run_list, [])
+                else:
+                    adder.add_chunked_req(req)
+                    self.assertEqual(req.extend_len, expected)
+
     def test_sharded_continuation_waits_for_memory_but_not_for_a_short_chunk(self):
         """Under KV sharding the chunk ends on a page; when that leaves nothing,
         the continuation waits if memory bounds it, else runs the chunk as is."""

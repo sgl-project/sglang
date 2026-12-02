@@ -1123,9 +1123,13 @@ class PrefillAdder:
         prefill_tile_block_m: int = 64,
         request_retirer: Optional[RequestRetirer] = None,
         kv_awaiting_transfer: bool = False,
+        continuation_chunk_grid: Optional[int] = None,
     ):
         self.page_size = page_size
         self.mamba_chunk_grid = mamba_prefill_chunk_grid(tree_cache)
+        # A continuing chunk cut short of the prompt ends on this grid or waits, so
+        # where a prompt is split does not follow memory or load (deterministic DSA).
+        self.continuation_chunk_grid = continuation_chunk_grid
         self.windows_retire_behind_checkpoints = windows_retire_behind_checkpoints(
             tree_cache
         )
@@ -1815,6 +1819,8 @@ class PrefillAdder:
                 # A cut below the grid waits: the room kept for shorter
                 # requests must leave the continuation one grid unit.
                 limit = max(limit, self.mamba_chunk_grid)
+            if self.continuation_chunk_grid is not None:
+                limit = max(limit, self.continuation_chunk_grid)
             _rem_tokens = min(_rem_tokens, limit)
 
         cand_extend_input_len = len(req.full_untruncated_fill_ids) - req.prefix_len
@@ -1838,6 +1844,9 @@ class PrefillAdder:
         new_len = self.floor_chunked_tokens(
             min(cand_extend_input_len, _rem_tokens), cand_extend_input_len
         )
+        grid = self.continuation_chunk_grid
+        if grid is not None and new_len < cand_extend_input_len:
+            new_len = new_len // grid * grid
         if new_len <= 0:
             # No progress this pass: wait rather than run an empty chunk.
             return req

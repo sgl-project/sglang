@@ -529,6 +529,9 @@ class Scheduler(
     rust_server: Optional[RustServer] = None
     # The alignment a truncated prefill chunk is cut to; None leaves it free.
     truncation_align_size: Optional[int] = None
+    # Deterministic DSA k-pool models: every chunk end, continuing ones too, lies
+    # on this grid; None elsewhere.
+    deterministic_chunk_grid: Optional[int] = None
 
     # Class-level default so on_idle's stall gate works even if a fork
     # overrides init_load_publisher (which would otherwise not set it).
@@ -2007,6 +2010,7 @@ class Scheduler(
             is_deepseek_dsa,
         )
 
+        self.deterministic_chunk_grid = None
         if not (
             get_exec().deterministic.enable_deterministic_inference
             and is_deepseek_dsa(self.model_config.hf_config)
@@ -2027,6 +2031,8 @@ class Scheduler(
                 self.truncation_align_size,
             )
             self.chunked_prefill_size = self.truncation_align_size
+        if self.chunked_prefill_size is not None:
+            self.deterministic_chunk_grid = self.truncation_align_size
 
     def check_truncation_align_fits_chunk(self):
         """A chunk shorter than the alignment truncates to zero tokens, so a prompt
@@ -4827,7 +4833,12 @@ class Scheduler(
 
         # Determine chunked_prefill_size for this batch
         chunked_prefill_size = self.chunked_prefill_size
-        if self.chunked_req is not None and self.dynamic_chunk_sizer is not None:
+        if (
+            self.chunked_req is not None
+            and self.dynamic_chunk_sizer is not None
+            # A deterministic chunk grid fixes the chunk size.
+            and self.deterministic_chunk_grid is None
+        ):
             history_len = self.chunked_req.prefix_len
             dynamic_size = self.dynamic_chunk_sizer.predict(history_len)
             if dynamic_size is not None:
@@ -4870,6 +4881,7 @@ class Scheduler(
             prefill_tile_block_m=prefill_tile_block_m,
             request_retirer=self.request_retirer,
             kv_awaiting_transfer=bool(self.disagg_prefill_transfer_queue),
+            continuation_chunk_grid=self.deterministic_chunk_grid,
         )
 
         # The request between two chunks: in chunked_reqs, not in waiting_queue.
