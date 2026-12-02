@@ -4026,7 +4026,7 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
             wait_event=wait_event,
             indices_event=indices_event,
         )
-        if self._hold_send(kv_chunk):
+        if self._hold_until_transfer_info(kv_chunk):
             return
 
         if bootstrap_room not in self.transfer_infos:
@@ -4048,7 +4048,7 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
         shard_idx = session_port_sum % len(self.transfer_queues)
         self.transfer_queues[shard_idx].put(kv_chunk)
 
-    def _hold_send(self, kv_chunk: TransferKVChunk) -> bool:
+    def _hold_until_transfer_info(self, kv_chunk: TransferKVChunk) -> bool:
         """Hold a send that arrives while its room is Bootstrapping, or while
         the room still holds earlier ones: only a parked request's last send
         does. A held send counts as queued."""
@@ -4066,15 +4066,15 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
             # Counted before the bootstrap thread can queue it.
             record.queued += 1
         # The room may have left Bootstrapping since the check above.
-        self._release_held_sends(room)
+        self._queue_held_sends(room)
         return True
 
     def _on_transfer_info_ready(self, bootstrap_room: int) -> int:
         decode_prefix_len = super()._on_transfer_info_ready(bootstrap_room)
-        self._release_held_sends(bootstrap_room)
+        self._queue_held_sends(bootstrap_room)
         return decode_prefix_len
 
-    def _release_held_sends(self, room: int) -> None:
+    def _queue_held_sends(self, room: int) -> None:
         """Queue the room's held sends once it leaves Bootstrapping; a failed or
         cleared room drops them."""
         with self._status_lock:
