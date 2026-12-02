@@ -26,6 +26,7 @@ from sglang.srt.configs.hybrid_arch import mambaish_config
 from sglang.srt.environ import envs
 from sglang.srt.kernel_plugins.nvidia.kimi_k31_dflash_binding import (
     bind_dflash_runtime,
+    runtime_plans_verify_beside_draft,
 )
 from sglang.srt.layers.dp_attention import get_dp_tp_group
 from sglang.srt.layers.layernorm_sp import is_muse_spark_architecture
@@ -541,6 +542,11 @@ class DFlashWorkerV2(BaseSpecWorker):
     draft_window_ring: Optional[DFlashDraftWindowRing] = None
     _verify_planner: Optional[DSparkVerifyPlanner] = None
     _aux_pending: bool = False
+    # The split aux append (_aux_project_decode / _aux_store_decode): its static
+    # input buffers, this round's projection, and the runtime's fused store per key.
+    _aux_split_bufs: Optional[dict] = None
+    _aux_projected: Optional[tuple] = None
+    _aux_store_kernels: Optional[dict] = None
     _use_round_graph: bool = False
     _round_graphs: Optional[DFlashRoundGraphs] = None
 
@@ -1218,6 +1224,10 @@ class DFlashWorkerV2(BaseSpecWorker):
             if capture_decode_cuda_graph:
                 # Must run before capture so the draft graph folds it in.
                 self._draft_sampler = self._maybe_build_draft_sampler()
+                # Its same-width inputs would otherwise share storage with the
+                # target's verify graph, which the runtime fills during the replay.
+                if runtime_plans_verify_beside_draft(self._runtime):
+                    self.draft_model_runner.private_graph_inputs = True
                 if self._draft_sampler is not None:
                     self.draft_model_runner.capture_tail_hooks.append(
                         make_draft_sampler_capture_hook(self._draft_sampler)
@@ -2782,6 +2792,280 @@ class DFlashWorkerV2(BaseSpecWorker):
         if self._aux_pending:
             torch.cuda.current_stream(self.device).wait_event(self._aux_done)
             self._aux_pending = False
+
+    # ---- The aux append split around the accept, for a bound runtime's round.
+    #
+    # The aux graph projects the whole verify block and then writes only the
+    # committed rows, so all of it waits for the accept. Split in two, the
+    # projection (the context fc and each MLA draft layer's normalized latent and
+    # rotated k_pe) replays on the aux side stream right after the verify, beside
+    # the accept; after the accept, a second graph writes the committed rows. Same
+    # kernels on the same inputs as the one-graph append, so the draft KV holds
+    # the same bytes.
+
+    def _aux_split_available(self, *, bs: int) -> bool:
+        """Whether the split aux append serves a decode block of ``bs`` requests:
+        the aux graph on its side stream, MLA draft layers written per layer (no
+        fused writer, as with a draft window ring; no ROCm context writer), no
+        lilicorr anchor."""
+        capture_bs = self.model_runner.decode_cuda_graph_capture_bs
+        return (
+            self._aux_overlap
+            and self.lilicorr is None
+            and (
+                self.draft_window_ring is not None
+                or not (
+                    self._use_fused_kv_materialize and self._fused_kv_helper is not None
+                )
+            )
+            and not is_gfx95_supported()
+            and 0 < bs <= max(capture_bs, default=0)
+            and all(
+                isinstance(layer.self_attn, DFlashMLAAttention)
+                for layer in self.draft_model.layers
+            )
+        )
+
+    def _aux_side_stream(self) -> torch.cuda.Stream:
+        if self._aux_stream is None:
+            self._aux_stream = torch.cuda.Stream(device=self.device)
+            self._aux_done = torch.cuda.Event()
+        return self._aux_stream
+
+    def _aux_split_buffer(self, name: str, shape, dtype) -> torch.Tensor:
+        if self._aux_split_bufs is None:
+            self._aux_split_bufs = {}
+        key = (name, tuple(shape), dtype)
+        buf = self._aux_split_bufs.get(key)
+        if buf is None:
+            buf = torch.zeros(shape, dtype=dtype, device=self.device)
+            self._aux_split_bufs[key] = buf
+        return buf
+
+    def _aux_project_decode(
+        self, *, target_hidden: torch.Tensor, positions: torch.Tensor, bs: int
+    ) -> bool:
+        """The commit-independent part of a decode block's aux append, replayed on
+        the aux side stream behind the current stream (the verify). False, with
+        nothing launched: not served (``_aux_split_available``); append with
+        ``_append_target_hidden_decode`` instead. ``_aux_store_decode`` must follow
+        in the same round."""
+        if not self._aux_split_available(bs=bs):
+            return False
+        rows = int(positions.numel())
+        if rows % bs:
+            return False
+        # Trailing alignment-padding rows are not the block's.
+        target_hidden = target_hidden[:rows]
+        stream = self._aux_side_stream()
+        current = torch.cuda.current_stream(self.device)
+        # A TP-split fc all-reduces: project in program order, on this stream.
+        projected = self.draft_model.fc_tp_columns is not None
+        if projected:
+            with torch.inference_mode(), draft_tp_context(self.draft_parallel_layout):
+                target_hidden = self.draft_model.project_target_hidden(target_hidden)
+            target_hidden.record_stream(stream)
+        max_rows = max(self.model_runner.decode_cuda_graph_capture_bs) * (rows // bs)
+        width = int(target_hidden.shape[-1])
+        hidden_buf = self._aux_split_buffer(
+            "hidden", (max_rows, width), target_hidden.dtype
+        )[:rows]
+        pos_buf = self._aux_split_buffer("positions", (max_rows,), torch.int64)[:rows]
+        key = ("project", rows, width, target_hidden.dtype, projected)
+        entry = self._aux_graphs.get(key)
+        if entry is None:
+            hidden_buf.copy_(target_hidden)
+            pos_buf.copy_(positions)
+            entry = self._capture_aux_projection(
+                hidden_buf=hidden_buf, pos_buf=pos_buf, projected=projected
+            )
+            self._aux_graphs[key] = entry
+            logger.info("DFLASH aux projection CUDA graph captured rows=%d", rows)
+        stream.wait_stream(current)
+        with torch.cuda.stream(stream):
+            hidden_buf.copy_(target_hidden)
+            pos_buf.copy_(positions)
+            entry[0].replay()
+        self._aux_projected = (rows, bs, entry[1], pos_buf)
+        return True
+
+    def _capture_aux_projection(
+        self, *, hidden_buf: torch.Tensor, pos_buf: torch.Tensor, projected: bool
+    ) -> tuple:
+        def project():
+            with torch.inference_mode(), draft_tp_context(self.draft_parallel_layout):
+                ctx_hidden = (
+                    hidden_buf
+                    if projected
+                    else self.draft_model.project_target_hidden(hidden_buf)
+                )
+                return [
+                    layer.self_attn.project_context_kv(
+                        pos_buf,
+                        self.draft_model.prepare_context_hidden_for_kv(
+                            layer, ctx_hidden
+                        ),
+                    )
+                    for layer in self.draft_model.layers
+                ]
+
+        current = torch.cuda.current_stream(self.device)
+        capture = torch.cuda.Stream(device=self.device)
+        capture.wait_stream(current)
+        with torch.cuda.stream(capture):
+            project()
+        current.wait_stream(capture)
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph, stream=capture):
+            kv = project()
+        current.wait_stream(capture)
+        return graph, kv
+
+    def _aux_store_decode(
+        self,
+        *,
+        cache_loc: torch.Tensor,
+        cache_loc_2d: torch.Tensor,
+        commit_lens: torch.Tensor,
+        ring_cache_loc: Optional[torch.Tensor] = None,
+    ) -> None:
+        """After the accept: the committed rows of this round's projection
+        (``_aux_project_decode``) into the draft KV at ``cache_loc`` and, given
+        ``ring_cache_loc``, into the draft window ring at those locations, as
+        ``_append_target_hidden_decode``. On the aux side stream: the round returns
+        ``_aux_done`` and the next draft joins it."""
+        projected = self._aux_projected
+        self._aux_projected = None
+        if projected is None:
+            raise RuntimeError("DFLASH aux store without this round's projection")
+        rows, bs, kv, pos_buf = projected
+        if tuple(cache_loc_2d.shape) != (bs, rows // bs):
+            raise ValueError(
+                f"DFLASH aux store: {tuple(cache_loc_2d.shape)=} for {rows} rows"
+            )
+        max_bs = max(self.model_runner.decode_cuda_graph_capture_bs)
+        block = rows // bs
+        loc_buf = self._aux_split_buffer("loc", (max_bs * block,), torch.int64)[:rows]
+        commit_buf = self._aux_split_buffer("commit", (max_bs,), torch.int32)[:bs]
+        inputs = [cache_loc, commit_lens]
+        static_bufs = [loc_buf, commit_buf]
+        ring_buf = None
+        if ring_cache_loc is not None:
+            if self.draft_window_ring is None:
+                raise ValueError(
+                    "DFLASH aux store: ring locations without a window ring"
+                )
+            ring_buf = self._aux_split_buffer(
+                "ring_loc", (max_bs * block,), ring_cache_loc.dtype
+            )[:rows]
+            inputs.append(ring_cache_loc.reshape(-1))
+            static_bufs.append(ring_buf)
+        store_key = (rows, bs, ring_buf is not None, id(kv))
+        fused = self._aux_store_kernel(store_key=store_key, kv=kv, rows=rows, bs=bs)
+        key = ("store", fused is not None) + store_key
+        graph = self._aux_graphs.get(key)
+        if graph is None or not (
+            self._batched_small_copy and try_small_copy(static_bufs, inputs)
+        ):
+            for dst, src in zip(static_bufs, inputs):
+                dst.copy_(src)
+        if graph is None:
+            graph = self._capture_aux_store(
+                fused=fused,
+                kv=kv,
+                loc_buf=loc_buf,
+                commit_buf=commit_buf,
+                ring_buf=ring_buf,
+                pos_buf=pos_buf,
+                bs=bs,
+                block=block,
+            )
+            self._aux_graphs[key] = graph
+            logger.info(
+                "DFLASH aux store CUDA graph captured rows=%d window_ring=%s fused=%s",
+                rows,
+                ring_buf is not None,
+                fused is not None,
+            )
+        self._replay_aux_overlapped(graph)
+
+    def _aux_store_kernel(self, *, store_key: tuple, kv, rows: int, bs: int):
+        """The bound runtime's one-kernel store for a store graph (its optional
+        ``build_aux_store``), or None: SGLang's per-layer writers."""
+        if self._aux_store_kernels is None:
+            self._aux_store_kernels = {}
+        if store_key in self._aux_store_kernels:
+            return self._aux_store_kernels[store_key]
+        build = getattr(self._runtime, "build_aux_store", None)
+        fused, why = (
+            (None, "no runtime store")
+            if build is None
+            else build(
+                attns=[layer.self_attn.attn_mqa for layer in self.draft_model.layers],
+                kv=kv,
+                pool=self.draft_model_runner.token_to_kv_pool,
+                ring_pool=(self.draft_window_ring.pool if store_key[2] else None),
+                corrector_context=None,
+                context=None,
+                rows=rows,
+                bs=bs,
+            )
+        )
+        self._aux_store_kernels[store_key] = fused
+        if build is not None and get_parallel().tp_rank == 0:
+            if fused is None:
+                logger.info("DFLASH aux store keeps SGLang's writers: %s", why)
+            else:
+                logger.info("DFLASH aux store on one kernel: %s", fused.describe())
+        return fused
+
+    def _capture_aux_store(
+        self, *, fused, kv, loc_buf, commit_buf, ring_buf, pos_buf, bs, block
+    ) -> torch.cuda.CUDAGraph:
+        """One store graph over the static inputs: SGLang's per-layer writers, or
+        the runtime's one-kernel store."""
+        pool = self.draft_model_runner.token_to_kv_pool
+        ring_pool = None if ring_buf is None else self.draft_window_ring.pool
+
+        def store():
+            if fused is not None:
+                fused.launch(
+                    loc=loc_buf,
+                    commit_lens=commit_buf,
+                    ring_loc=ring_buf,
+                    corrector_rpi=None,
+                    positions=pos_buf,
+                )
+                return
+            with torch.inference_mode(), draft_tp_context(self.draft_parallel_layout):
+                for layer, (k_nope, k_pe) in zip(self.draft_model.layers, kv):
+                    layer.self_attn.store_context_kv(
+                        pool=pool,
+                        k_nope=k_nope,
+                        k_pe=k_pe,
+                        cache_loc=loc_buf,
+                        cache_loc_2d=loc_buf.view(bs, block),
+                        commit_lens=commit_buf,
+                        ring_pool=ring_pool,
+                        ring_cache_loc_2d=(
+                            None if ring_buf is None else ring_buf.view(bs, block)
+                        ),
+                    )
+
+        # Behind this round's projection (on the aux stream) and the accept.
+        current = torch.cuda.current_stream(self.device)
+        capture = torch.cuda.Stream(device=self.device)
+        capture.wait_stream(current)
+        capture.wait_stream(self._aux_side_stream())
+        # Warm-up before capture: rewriting only the committed rows is idempotent.
+        with torch.cuda.stream(capture):
+            store()
+        current.wait_stream(capture)
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph, stream=capture):
+            store()
+        current.wait_stream(capture)
+        return graph
 
     def _append_target_hidden_sequential(
         self,

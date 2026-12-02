@@ -260,6 +260,9 @@ class VocabParallelEmbedding(torch.nn.Module):
             assert use_attn_tp_group is False
             tp_rank = 0
             self.tp_size = 1
+        # A lookup that reads each id's row from its owner rank without the all-reduce
+        # (serves / embed); set by a megakernel binding, e.g. sgl_nvidia_mega's peer table.
+        self._peer_gather = None
 
         self.num_embeddings = num_embeddings
         self.org_vocab_size = org_num_embeddings or num_embeddings
@@ -513,6 +516,8 @@ class VocabParallelEmbedding(torch.nn.Module):
         maybe_detect_oob(
             input_, 0, self.num_embeddings, "VocabParallelEmbedding input id"
         )
+        if self._peer_gather is not None and self._peer_gather.serves(input_):
+            return self._peer_gather.embed(input_)
         output_parallel = self._embed_local_shard(input_)
         # Replicated attention-TP peers have matching shapes, so all of them
         # can skip the collective for an empty idle batch.

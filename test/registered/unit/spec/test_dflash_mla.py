@@ -337,6 +337,61 @@ class TestDFlashMLA(CustomTestCase):
         expected[[3, 4, 8]] = torch.cat((latent, rope), dim=-1)[[0, 1, 3]]
         torch.testing.assert_close(pool.kv_buffer[0], expected, rtol=0, atol=0)
 
+    def test_split_context_write_matches_the_one_piece_write(self):
+        """A decode round may project the context before the accept and store the
+        committed rows after it; the pool and the window ring then hold the same
+        bytes as the one-piece write_context_kv."""
+        torch.manual_seed(0)
+        model = DFlashDraftModel(Qwen3Config(**_export_fields()))
+        with torch.no_grad():
+            for param in model.parameters():
+                param.copy_(torch.randn_like(param) * 0.2)
+        attn = model.layers[0].self_attn
+
+        def pool():
+            out = MLATokenToKVPool(
+                size=31,
+                page_size=1,
+                dtype=torch.float32,
+                kv_lora_rank=KV_LORA,
+                qk_rope_head_dim=ROPE,
+                layer_num=1,
+                device="cpu",
+                enable_memory_saver=False,
+            )
+            out.kv_buffer[0].fill_(7)
+            return out
+
+        ctx_hidden, positions = torch.randn(4, HIDDEN), torch.tensor([0, 1, 5, 6])
+        kw = dict(
+            cache_loc=torch.tensor([3, 4, 8, 9]),
+            cache_loc_2d=torch.tensor([[3, 4], [8, 9]]),
+            commit_lens=torch.tensor([1, 2], dtype=torch.int32),
+            ring_cache_loc_2d=torch.tensor([[11, 12], [20, 21]]),
+        )
+        written = []
+        for split in (False, True):
+            kv_pool, ring = pool(), pool()
+            with torch.no_grad():
+                if split:
+                    k_nope, k_pe = attn.project_context_kv(positions, ctx_hidden)
+                    attn.store_context_kv(
+                        pool=kv_pool, k_nope=k_nope, k_pe=k_pe, ring_pool=ring, **kw
+                    )
+                else:
+                    attn.write_context_kv(
+                        pool=kv_pool,
+                        positions=positions,
+                        hidden_states=ctx_hidden,
+                        ring_pool=ring,
+                        **kw,
+                    )
+            written.append((kv_pool.kv_buffer[0].clone(), ring.kv_buffer[0].clone()))
+        for one_piece, split in zip(*written):
+            torch.testing.assert_close(split, one_piece, rtol=0, atol=0)
+        # Rows past commit_lens stay unwritten in both.
+        self.assertTrue(bool((written[1][0][4] == 7).all()))
+
 
 if __name__ == "__main__":
     unittest.main()

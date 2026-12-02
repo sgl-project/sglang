@@ -45,7 +45,6 @@ def _server(
     draft_window_size=None,
     draft_backend="cutedsl_mla",
     unified_memory=False,
-    megakernel=False,
 ):
     spec = SimpleNamespace(
         speculative_draft_window_size=draft_window_size,
@@ -64,9 +63,6 @@ def _server(
             runtime_context,
             "get_memory",
             return_value=SimpleNamespace(enable_unified_memory=unified_memory),
-        ),
-        patch.object(
-            model_config, "_nvidia_megakernel_enabled", return_value=megakernel
         ),
     ):
         yield
@@ -121,8 +117,6 @@ class TestDFlashWindowDraftRankLocal(CustomTestCase):
             "a compact draft window": dict(draft_window_size=2048),
             "another draft backend": dict(draft_backend="triton"),
             "unified memory": dict(unified_memory=True),
-            # its DFlash runtime composes the round and does not write the ring
-            "the megakernel": dict(megakernel=True),
         }
         for why, kwargs in cases.items():
             with self.subTest(why), _server(**kwargs):

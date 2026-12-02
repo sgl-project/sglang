@@ -812,6 +812,34 @@ class DFlashMLAAttention(DeepseekV2AttentionMLA):
         ``ring_pool``: the same rows also go to a rank-local draft window ring at
         ``ring_cache_loc_2d`` (dflash_draft_window_ring.py)."""
         k_nope, k_pe = self.project_context_kv(positions, hidden_states)
+        self.store_context_kv(
+            pool=pool,
+            k_nope=k_nope,
+            k_pe=k_pe,
+            cache_loc=cache_loc,
+            swa_cache_loc=swa_cache_loc,
+            cache_loc_2d=cache_loc_2d,
+            commit_lens=commit_lens,
+            ring_pool=ring_pool,
+            ring_cache_loc_2d=ring_cache_loc_2d,
+        )
+
+    def store_context_kv(
+        self,
+        *,
+        pool,
+        k_nope: torch.Tensor,
+        k_pe: torch.Tensor,
+        cache_loc: torch.Tensor,
+        swa_cache_loc: Optional[torch.Tensor] = None,
+        cache_loc_2d: Optional[torch.Tensor] = None,
+        commit_lens: Optional[torch.Tensor] = None,
+        ring_pool=None,
+        ring_cache_loc_2d: Optional[torch.Tensor] = None,
+    ) -> None:
+        """The KV write of ``project_context_kv``'s output. Its only input from the
+        accept is commit_lens, so a decode round may project before the accept and
+        store after it."""
         if ring_pool is not None:
             if cache_loc_2d is None or ring_cache_loc_2d is None:
                 raise ValueError(

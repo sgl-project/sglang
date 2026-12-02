@@ -281,12 +281,6 @@ def dflash_window_mla_draft_attends_locally(config, dcp_size: int) -> bool:
 _RANK_LOCAL_DRAFT_BACKENDS = ("cutedsl_mla", "trtllm_mla")
 
 
-def _nvidia_megakernel_enabled() -> bool:
-    from sglang.srt.kernel_plugins.nvidia.binding import megakernel_enabled
-
-    return bool(megakernel_enabled())
-
-
 def dflash_draft_attends_rank_local(config, dcp_size: int) -> bool:
     """Whether this server runs a DFLASH window MLA draft's attention rank-local
     (``dflash_window_mla_draft_attends_locally``) over a rank-local window ring
@@ -297,9 +291,10 @@ def dflash_draft_attends_rank_local(config, dcp_size: int) -> bool:
     attention reads. On by default (SGLANG_OPT_DFLASH_DRAFT_WINDOW_RING). Not on a
     PD prefill server, which never runs the draft's attention, nor next to the
     DCP-sharded draft KV ring (SGLANG_ENABLE_DFLASH_DRAFT_KV_RING), a compact draft
-    window, unified memory, another draft backend, or --enable-nvidia-megakernel: a
-    megakernel DFlash runtime composes its own decode round (draft forward and aux
-    append at the draft pool's locations) and does not write the ring.
+    window, unified memory, or another draft backend. Under --enable-nvidia-megakernel
+    a DFlash runtime that composes its own decode round serves it only if it binds the
+    ring (``kimi_k31_dflash_binding.WINDOW_RING_BINDINGS``); SGLang's round runs
+    otherwise.
     """
     if not dflash_window_mla_draft_attends_locally(config, dcp_size):
         return False
@@ -311,8 +306,7 @@ def dflash_draft_attends_rank_local(config, dcp_size: int) -> bool:
 
     spec = get_spec()
     return (
-        not _nvidia_megakernel_enabled()
-        and get_disagg().disaggregation_mode != "prefill"
+        get_disagg().disaggregation_mode != "prefill"
         and spec.speculative_draft_window_size is None
         and spec.speculative_draft_attention_backend in _RANK_LOCAL_DRAFT_BACKENDS
         and not get_memory().enable_unified_memory

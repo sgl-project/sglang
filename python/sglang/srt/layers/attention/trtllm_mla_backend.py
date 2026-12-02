@@ -51,7 +51,10 @@ from sglang.kernels.ops.attention.utils import (
 from sglang.kernels.ops.quantization.fp8_kernel import scaled_fp8_quant
 from sglang.srt.environ import envs
 from sglang.srt.kernel_plugins.nvidia.binding import megakernel_enabled
-from sglang.srt.layers.attention.dsa.dsa_dcp import dcp_trtllm_sparse_attention
+from sglang.srt.layers.attention.dsa.dsa_dcp import (
+    dcp_trtllm_sparse_attention,
+    trtllm_rows_per_call,
+)
 from sglang.srt.layers.attention.flashinfer_mla_backend import (
     FlashInferMLAAttnBackend,
     FlashInferMLAMultiStepDraftBackend,
@@ -1597,6 +1600,69 @@ class TRTLLMMLABackend(FlashInferMLAAttnBackend):
         if is_mla_dcp_lse_base_on_e(self.decode_attention_backend_str):
             lse = lse * math.log(2.0)
         return out.contiguous().flatten(1), lse.contiguous()
+
+    def forward_window_latent(
+        self,
+        q: torch.Tensor,
+        layer: RadixAttention,
+        forward_batch: ForwardBatch,
+        out: torch.Tensor,
+    ) -> bool:
+        """A DFLASH draft's sliding-window core for a caller that merges nothing:
+        ``q`` [rows, heads, 576] FP8 (absorbed, RoPE'd; the block rows' keys already
+        in the cache) -> ``out`` [rows, heads, kv_lora_rank] BF16, written in place.
+
+        The same trtllm-gen sparse decode as ``_forward_sliding_window`` (row p
+        attends [p - window, p]) without its LSE, zero-key fixup and output copy:
+        only for rank-local windows (no DCP on this backend), where every row owns
+        at least its own key. Returns False, launching nothing, when the call does
+        not fit (DCP, padded heads, a non-FP8 cache, an autotune dummy run); the
+        caller then runs the attention module."""
+        rows, heads, head_dim = q.shape
+        if (
+            self._dcp.dcp_enabled
+            or layer.sliding_window_size < 0
+            or trtllm_padded_heads(heads) != heads
+            or self.data_type != torch.float8_e4m3fn
+            or q.dtype != self.data_type
+            or out.shape != (rows, heads, self.kv_lora_rank)
+            or out.dtype != torch.bfloat16
+            or not out.is_contiguous()
+            or get_in_autotune_dummy_run()
+            or rows >= self._window_row_indptr.numel()
+            or rows
+            > trtllm_rows_per_call(
+                workspace_bytes=self.workspace_buffer.numel()
+                * self.workspace_buffer.element_size(),
+                heads=heads,
+            )
+        ):
+            return False
+        metadata = (
+            getattr(forward_batch, "decode_trtllm_mla_metadata", None)
+            or self.forward_decode_metadata
+        )
+        k_cache = self.kv_layers.read(layer.layer_id).key()
+        kv_cache = paged_row_view(k_cache, self.page_size).unsqueeze(1)
+        indices, counts = self._window_sparse_indices(layer, forward_batch)
+        flashinfer.decode.trtllm_batch_decode_with_kv_cache_mla(
+            query=q.view(rows, 1, heads, head_dim),
+            kv_cache=kv_cache,
+            workspace_buffer=self.workspace_buffer,
+            qk_nope_head_dim=self.qk_nope_head_dim,
+            kv_lora_rank=self.kv_lora_rank,
+            qk_rope_head_dim=self.qk_rope_head_dim,
+            block_tables=indices.unsqueeze(1),
+            seq_lens=counts,
+            max_seq_len=metadata.max_seq_len_k,
+            sparse_mla_top_k=indices.shape[1],
+            out=out.view(rows, 1, heads, -1),
+            bmm1_scale=self._compute_decode_bmm1_scale(layer),
+            backend="trtllm-gen",
+            skip_softmax_threshold_scale_factor=envs.SGLANG_SKIP_SOFTMAX_DECODE_THRESHOLD_SCALE_FACTOR.get(),
+            multi_ctas_kv_counter_buffer=self._window_counter_buffer,
+        )
+        return True
 
     def forward_extend(
         self,

@@ -449,6 +449,9 @@ class ModelRunner:
         self.capture_tail_hooks = []
         # Called as hook(graph_runner, forward_batch) first inside each decode graph capture.
         self.capture_head_hooks = []
+        # Set before capture when another runner fills its graph inputs while this
+        # runner's graphs replay; such inputs must not share the process-wide pool.
+        self.private_graph_inputs = False
         self.page_size = get_schedule().page_size
         self.req_to_token_pool = req_to_token_pool
         # Set with req_to_token_pool by alloc_memory_pool; a draft runner's is the
