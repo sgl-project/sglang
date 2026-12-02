@@ -252,6 +252,11 @@ class MoeRowTransport(ComputeTransport):
         self.gathered_rows = gathered_rows
 
     def return_output(self, hidden_states):
+        from sglang.srt.models.deepseek_v2 import TpAlignedMoEOutput
+
+        if isinstance(hidden_states, TpAlignedMoEOutput):
+            # This opt-in supports replicated rows only and owns its complete sum.
+            return hidden_states.complete()
         forward_batch = self.batch
         _use_cp = self._use_cp
         _use_tp_moe_gather = self._use_tp_moe_gather
@@ -414,6 +419,12 @@ class MoeFinalize(DeferredFinalize, frozen=True):
     partial: object = None
 
     def complete(self, *, reduce=True):
+        from sglang.srt.models.deepseek_v2 import TpAlignedMoEOutput
+
+        if isinstance(self.pieces, TpAlignedMoEOutput):
+            if not reduce:
+                raise ValueError("MoE TP alignment cannot leave a reduce-scatter sum.")
+            return self.pieces.complete()
         from sglang.srt.layers.moe import post_experts_all_reduce
         from sglang.srt.layers.moe.utils import should_add_replicated_moe_output
 

@@ -12,7 +12,9 @@ from sglang.srt.layers.layer_boundary.row_transport import TransportRows
 from sglang.srt.models import deepseek_v4_boundary as boundary
 from sglang.srt.models import deepseek_v4_mhc as mhc
 from sglang.srt.models.deepseek_common import moe_transport
+from sglang.srt.models.deepseek_v2 import TpAlignedMoEOutput
 from sglang.test.ci.ci_register import register_cpu_ci
+from sglang.test.test_utils import CustomTestCase
 
 register_cpu_ci(est_time=10, suite="base-a-test-cpu")
 
@@ -256,6 +258,89 @@ class TestMoeSourceRows(unittest.TestCase):
                     self.assertIsInstance(output, boundary.MoeFinalize)
                     self.assertIs(output.completion_group, SumGroup.MOE_OUTPUT)
                 call.release()
+
+
+class TestMoeTpAlignedPost(CustomTestCase):
+    """Complete independent BF16 shards exactly once before mHC."""
+
+    def setUp(self):
+        super().setUp()
+        self.cfg = mhc.HcConfig(2, 4, 1e-5, 1e-6, 2, True, False)
+        self.hc = SimpleNamespace(cfg=self.cfg)
+        self.residual = torch.zeros(1, 2, 2, dtype=torch.bfloat16)
+        self.coefficients = (
+            torch.ones(1, 2),
+            torch.ones(1, 2),
+            torch.zeros(1, 2, 2),
+        )
+        # Exercise the real eager post on CPU, bypassing compilation and GPU ops.
+        for context in (
+            mhc.envs.SGLANG_OPT_USE_FLASHINFER_MHC.override(False),
+            mhc.envs.SGLANG_OPT_USE_TILELANG_MHC_POST.override(False),
+            patch.object(mhc, "compile_in_capture_mode", side_effect=lambda fn: fn),
+            patch.object(mhc, "_is_hip", False),
+            patch.object(mhc, "_is_npu", False),
+            patch.object(mhc, "_is_xpu", False),
+            patch.object(
+                mhc, "get_platform", return_value=SimpleNamespace(is_blackwell=False)
+            ),
+        ):
+            context.__enter__()
+            self.addCleanup(context.__exit__, None, None, None)
+
+    def test_shared_merge_rounds_per_shard_and_boundaries_sum_once(self):
+        from sglang.srt.layers.quantization.mxfp4_flashinfer_cutlass_moe import (
+            Mxfp4FlashinferCutlassMoEMethod,
+        )
+        from sglang.srt.models import deepseek_v2
+
+        routed = torch.tensor([[[1.0, 1.0]], [[-1.0, -1.0]]], dtype=torch.bfloat16)
+        shared = torch.tensor(
+            [[[1 / 256, 1 / 256]], [[0.0, 0.0]]], dtype=torch.bfloat16
+        )
+        experts = SimpleNamespace(
+            quant_method=object.__new__(Mxfp4FlashinferCutlassMoEMethod),
+            should_fuse_routed_scaling_factor_in_topk=True,
+        )
+        pieces = TpAlignedMoEOutput(routed, shared, experts, 1.0, False)
+        source_shared = shared.clone()
+
+        def gather(output, local):
+            self.assertEqual(local.dtype, torch.bfloat16)
+            torch.testing.assert_close(local, routed, atol=0, rtol=0)
+            output.zero_()
+            output[:2].copy_(local)
+
+        group = SimpleNamespace(
+            world_size=4, all_gather_into_tensor=Mock(side_effect=gather)
+        )
+        with (
+            patch.object(
+                deepseek_v2,
+                "get_parallel",
+                return_value=SimpleNamespace(tp_group=group),
+            ),
+            patch("sglang.srt.layers.moe.post_experts_all_reduce") as ordinary_reduce,
+        ):
+            result = mhc.run_moe_post(
+                self.hc,
+                pieces,
+                self.residual,
+                stats_stream=None,
+                next=None,
+                world_size=4,
+                precomputed=self.coefficients,
+            )
+            torch.testing.assert_close(result.residual, self.residual, atol=0, rtol=0)
+            group.all_gather_into_tensor.assert_called_once()
+            group.all_gather_into_tensor.reset_mock()
+            output = boundary.MoeFinalize(pieces).complete()
+            torch.testing.assert_close(output, torch.zeros_like(output), atol=0, rtol=0)
+            group.all_gather_into_tensor.assert_called_once()
+            ordinary_reduce.assert_not_called()
+            with self.assertRaisesRegex(ValueError, "reduce-scatter"):
+                boundary.MoeFinalize(pieces).complete(reduce=False)
+        torch.testing.assert_close(shared, source_shared, atol=0, rtol=0)
 
 
 if __name__ == "__main__":

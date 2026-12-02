@@ -1008,6 +1008,11 @@ def run_moe_post(
     from sglang.srt.layers.quantization.mxfp4_flashinfer_trtllm_moe import (
         can_fuse_all_reduce,
     )
+    from sglang.srt.models.deepseek_v2 import TpAlignedMoEOutput
+
+    if isinstance(out, TpAlignedMoEOutput):
+        # The fixed shard sum is complete and BF16 before any mHC arithmetic.
+        out = out.complete()
 
     if (
         isinstance(out, MoEOutput)

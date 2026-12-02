@@ -1396,6 +1396,12 @@ class Fp8LinearMethod(LinearMethodBase):
         x: torch.Tensor,
         bias: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
+        if getattr(layer, "moe_tp_alignment", False):
+            from sglang.srt.models.deepseek_v4_moe import project_shared_tp_aligned
+
+            if bias is not None:
+                raise ValueError("MoE TP alignment does not support shared down bias.")
+            return project_shared_tp_aligned(self, layer, x)
         if self.use_marlin:
             return torch.ops.sglang.apply_fp8_marlin_linear(
                 input=x,

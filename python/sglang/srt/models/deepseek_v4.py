@@ -3673,6 +3673,7 @@ class DeepseekV4DecoderLayerBase(nn.Module):
         """The MoE counterpart of `_can_fuse_attn_mhc`."""
         return (
             mhc.fused_mhc_tp_ok(self.mlp.tp_size)
+            and not getattr(self.mlp, "tp_alignment", False)
             and get_moe_a2a_backend().is_none()
             and not self.mlp._shared_expert_tp1
             and not should_skip_post_experts_all_reduce(is_tp_path=True)

@@ -146,7 +146,7 @@ from sglang.srt.layers.moe.utils import (
     sum_post_experts_output,
 )
 from sglang.srt.layers.quantization.base_config import QuantizationConfig
-from sglang.srt.layers.quantization.fp8 import Fp8Config
+from sglang.srt.layers.quantization.fp8 import Fp8Config, Fp8LinearMethod
 from sglang.srt.layers.quantization.fp8_utils import (
     emit_transposed_bpreshuffle_scale,
     materialize_bpreshuffle_fp8_scale,
@@ -649,6 +649,39 @@ class MergedMoEOutput(MoEOutput):
         return self.routed
 
 
+class TpAlignedMoEOutput(MoEOutput):
+    """Independent BF16 TP8-shaped shards; their complete sum is still owed."""
+
+    def get_merged(self) -> torch.Tensor:
+        if (
+            self.shared_is_replicated
+            or self.shared is None
+            or self.routed.dtype != torch.bfloat16
+            or self.shared.dtype != torch.bfloat16
+            or self.routed.ndim != 3
+            or self.routed.shape != self.shared.shape
+        ):
+            raise ValueError(
+                "MoE TP alignment requires matching routed/shared BF16 shards."
+            )
+        return torch.stack(
+            [
+                maybe_fuse_routed_scale_and_shared_add(
+                    self.experts,
+                    routed,
+                    shared.clone(),
+                    self.routed_scaling_factor,
+                )
+                for routed, shared in zip(self.routed, self.shared)
+            ]
+        )
+
+    def complete(self) -> torch.Tensor:
+        from sglang.srt.models.deepseek_v4_moe import sum_moe_tp_aligned
+
+        return sum_moe_tp_aligned(self.get_merged(), get_parallel().tp_group)
+
+
 def _scale_routed_and_add_shared(
     routed: torch.Tensor,
     shared: Optional[torch.Tensor],
@@ -870,6 +903,14 @@ class DeepseekV2MoE(nn.Module):
                     )
                 )
 
+        self.tp_alignment = (
+            is_deepseek_v4 and envs.SGLANG_ENABLE_DSV41_MOE_TP_ALIGNMENT.get()
+        )
+        if self.tp_alignment and not getattr(
+            self.experts.quant_method, "tp_alignment", False
+        ):
+            raise ValueError("MoE TP alignment requires SM90 CUTLASS W4A16.")
+
         self.shared_experts_is_int8 = False
         self.shared_experts_is_fp8 = False
         self.shared_experts_weight_block_size = None
@@ -989,6 +1030,42 @@ class DeepseekV2MoE(nn.Module):
                     )
                     self.shared_experts_weight_block_size = self.shared_experts.gate_up_proj.quant_method.quant_config.weight_block_size
 
+        if self.tp_alignment:
+            down = (
+                self.shared_experts.down_proj
+                if self.shared_experts is not None
+                else None
+            )
+            method = down.quant_method if down is not None else None
+            if not (
+                config.model_type == "deepseek_v41"
+                and config.num_experts_per_tok == 6
+                and config.n_shared_experts == 1
+                and down is not None
+                and not self._shared_expert_tp1
+                and isinstance(method, Fp8LinearMethod)
+                and method.block_quant
+                and method.weight_block_size == [32, 32]
+                and not method.use_mxfp8
+                and not method.use_marlin
+                and down.input_size % (8 * 32) == 0
+                and down.input_size_per_partition
+                == down.input_size // get_parallel().tp_size
+                and get_moe_a2a_backend().is_none()
+                and get_parallel().attn_cp_size == 1
+                and not is_expert_remapping_enabled()
+                and not (get_lora().enable_lora or get_lora().lora_paths)
+                and not SboFlags.fuse_shared_experts_inside_sbo()
+                and not is_tbo_enabled()
+            ):
+                raise ValueError(
+                    "MoE TP alignment requires DSv4.1 with one TP-sharded block32 "
+                    "FP8 shared expert and top-k=6; CP, A2A, LoRA and expert remapping "
+                    "are unsupported."
+                )
+            down.moe_tp_alignment = True
+            self.shared_experts.allow_fused_down = False
+
         self.top_k = config.num_experts_per_tok
 
         if (
@@ -1092,6 +1169,50 @@ class DeepseekV2MoE(nn.Module):
         the V2/V3 layer-boundary handoff. ``leave_output_sum`` returns those
         pieces with the selected finalize kernel, for
         a boundary that owns reduction and the replicated shared add."""
+        if self.tp_alignment:
+            if (
+                get_forward().sp_active
+                or get_forward().mlp_reduce_scatter
+                or is_in_tc_piecewise_cuda_graph()
+                or skip_shared_experts
+            ):
+                raise ValueError(
+                    "MoE TP alignment does not support sequence parallelism, "
+                    "reduce-scatter, TC piecewise graphs, or local shared experts."
+                )
+            if hidden_states.ndim != 2 or hidden_states.dtype != torch.bfloat16:
+                raise ValueError("MoE TP alignment requires BF16 [M, hidden] input.")
+            if hidden_states.shape[0] == 0:
+                empty = hidden_states.new_empty(
+                    (8 // self.tp_size, 0, hidden_states.shape[1])
+                )
+                pieces = TpAlignedMoEOutput(
+                    empty, empty, self.experts, self.routed_scaling_factor, False
+                )
+                return (
+                    pieces
+                    if return_moe_output or leave_output_sum or not self.reduce_results
+                    else pieces.complete()
+                )
+            topk_output = self._gate_and_topk(
+                hidden_states,
+                gemm_output_zero_allocator,
+                input_ids_global,
+                self.gate.e_score_correction_bias_vl is not None and not self.is_hash,
+            )
+            # Bypass the opaque 2-D piecewise op: the runner returns independent
+            # [8/TP, M, hidden] BF16 shards, never a locally summed tensor.
+            routed = self.experts.forward_impl(hidden_states, topk_output)
+            shared = self._forward_shared_experts(
+                hidden_states, gemm_output_zero_allocator
+            )
+            pieces = TpAlignedMoEOutput(
+                routed, shared, self.experts, self.routed_scaling_factor, False
+            )
+            if return_moe_output or leave_output_sum or not self.reduce_results:
+                return pieces
+            return pieces.complete()
+
         from sglang.srt.layers.moe.gluon_backend import (
             forward_gluon_moe,
             should_use_gluon_moe,
