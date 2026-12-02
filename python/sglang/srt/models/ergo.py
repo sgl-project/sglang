@@ -1594,12 +1594,18 @@ class ErgoResidual(nn.Module):
     def refresh_coefficients(self) -> None:
         scale = self.scale.data
         sigmoid = torch.sigmoid(scale)
-        self.branch_coefficient = sigmoid
+        # Write in place: CUDA graphs captured at startup read these buffers'
+        # addresses, so rebinding them would leave graphs on stale memory after
+        # an online weight update.
+        self.branch_coefficient.copy_(sigmoid)
         # sqrt(1 - sigmoid^2), rewritten for large scales where it cancels.
-        self.residual_coefficient = torch.where(
-            scale < 1.0,
-            torch.sqrt(1.0 - sigmoid * sigmoid),
-            sigmoid * torch.sqrt(2.0 * torch.exp(-scale) + torch.exp(-2.0 * scale)),
+        self.residual_coefficient.copy_(
+            torch.where(
+                scale < 1.0,
+                torch.sqrt(1.0 - sigmoid * sigmoid),
+                sigmoid
+                * torch.sqrt(2.0 * torch.exp(-scale) + torch.exp(-2.0 * scale)),
+            )
         )
 
 
