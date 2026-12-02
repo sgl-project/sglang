@@ -40,6 +40,7 @@ from typing import Callable, Optional
 import torch
 import torch.distributed as dist
 
+from sglang.srt.distributed.utils import reduce_scatter_single
 from sglang.srt.runtime_context import get_flags, get_forward, get_parallel
 from sglang.srt.utils import is_npu
 from sglang.srt.utils.common import ceil_align
@@ -201,7 +202,7 @@ def reduce_scatter_token_rows(
     if hasattr(group, "reduce_scatter_tensor"):
         group.reduce_scatter_tensor(output, full_partial)
     else:
-        dist.reduce_scatter_tensor(output, full_partial, group=group)
+        reduce_scatter_single(output, full_partial, group=group)
     return output
 
 
