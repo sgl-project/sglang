@@ -133,7 +133,8 @@ class TestDSparkObserve(CustomTestCase):
         worker._observe_acceptance(
             features=torch.zeros(2, 4),
             accept=SimpleNamespace(
-                correct_len=torch.tensor([1, 2]), cap_trim_lens=torch.tensor([0, 1])
+                num_correct_drafts=torch.tensor([1, 2]),
+                cap_trim_lens=torch.tensor([0, 1]),
             ),
             layout=layout,
         )

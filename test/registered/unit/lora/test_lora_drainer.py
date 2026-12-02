@@ -11,7 +11,7 @@ from sglang.test.test_utils import CustomTestCase, maybe_stub_sgl_kernel
 maybe_stub_sgl_kernel()
 
 from sglang.srt.lora.lora_drainer import LoRADrainer
-from sglang.srt.managers.schedule_batch import Req
+from sglang.srt.managers.req import Req
 
 register_cpu_ci(est_time=5, suite="base-a-test-cpu")
 
