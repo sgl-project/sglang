@@ -174,6 +174,8 @@ class TestTraceReqContextEnabled(unittest.TestCase):
 
                 self.assertEqual(thread_span.status.status_code, status)
                 self.assertEqual(thread_span.attributes["reason"], abort_info["reason"])
+                # A missing status is left off the span, not exported as null.
+                self.assertNotIn(None, thread_span.attributes.values())
 
     def test_aborted_request_records_its_status_on_the_root_span(self):
         """error.type carries the status; as on thread spans, only a 5xx is an error."""
