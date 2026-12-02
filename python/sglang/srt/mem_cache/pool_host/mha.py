@@ -405,11 +405,24 @@ class MHATokenToKVPoolHost(HostKVCache):
         self.staging_v_buffer = None
         self.staging_buffer = None
         self.can_use_write_back_jit = False
-        if not current_platform.capabilities.hicache_device_kernels:
-            return
+        capabilities = current_platform.capabilities
         if self.layout == "page_unified":
+            if not (
+                capabilities.hicache_device_kernels
+                or capabilities.hicache_page_unified_torch
+            ):
+                return
+            if capabilities.hicache_page_unified_torch and any(
+                info.transfer_buffers is None for info in self._buffer_infos
+            ):
+                raise NotImplementedError(
+                    "page_unified torch relayout needs each pool's contiguous "
+                    "all-layer KV tensors"
+                )
             self._require_packed_device_rows("page_unified staged write-back")
             self._init_page_unified_staging(write_back_staging)
+            return
+        if not capabilities.hicache_device_kernels:
             return
         # The staged kernel reads whole device pages, so it needs packed rows.
         if self.layout != "page_first" or not self.device_rows_packed:
@@ -592,7 +605,11 @@ class MHATokenToKVPoolHost(HostKVCache):
             else:
                 raise ValueError(f"Unsupported layout: {self.layout}")
         elif io_backend == "kernel_ascend":
-            if self.layout == "page_first_direct":
+            if self.layout == "page_unified" and self._page_unified_active():
+                self._page_unified_load_torch(
+                    host_indices, device_indices, host_layer_id
+                )
+            elif self.layout == "page_first_direct":
                 layer_start = 0
                 for device_k, device_v, host_k, host_v in self._npu_transfer_buffers():
                     local_layer = host_layer_id - layer_start
@@ -616,6 +633,82 @@ class MHATokenToKVPoolHost(HostKVCache):
                 raise ValueError(f"Unsupported layout: {self.layout}")
         else:
             raise ValueError(f"Unsupported IO backend: {io_backend}")
+
+    def _page_unified_device_layers(self):
+        """Yield one pool's contiguous all-layer ``(k, v)`` exchange tensors."""
+        for info in self._buffer_infos:
+            if info.transfer_buffers is None:
+                raise NotImplementedError(
+                    "page_unified torch relayout needs the pool's contiguous "
+                    "all-layer KV tensors"
+                )
+            yield info.transfer_buffers()
+
+    def _page_unified_layer(self, host_layer_id: int):
+        """The device page buffer of one host layer row.
+
+        The relayout addresses whole pages, so it reads the contiguous all-layer
+        exchange tensors, not the token-major ``device_k_buffers`` views.
+        """
+        layer_start = 0
+        for device_k, device_v in self._page_unified_device_layers():
+            local_layer = host_layer_id - layer_start
+            if 0 <= local_layer < device_k.shape[0]:
+                return device_k[local_layer], device_v[local_layer]
+            layer_start += device_k.shape[0]
+        raise IndexError(f"host layer {host_layer_id} is outside the device layers")
+
+    def _page_unified_layer_pairs(self):
+        k_layers = []
+        v_layers = []
+        for device_k, device_v in self._page_unified_device_layers():
+            k_layers.extend(device_k[index] for index in range(device_k.shape[0]))
+            v_layers.extend(device_v[index] for index in range(device_v.shape[0]))
+        return k_layers, v_layers
+
+    def _page_unified_write_back_torch(self, host_indices, device_indices):
+        from sglang.srt.mem_cache.pool_host.page_unified_relayout import (
+            mha_write_back_chunk,
+        )
+
+        device_k_layers, device_v_layers = self._page_unified_layer_pairs()
+        host_pages = self._page_ids(host_indices).to("cpu")
+        device_pages = self._page_ids(device_indices).to(self._transfer_device)
+        page_count = host_pages.numel()
+        capacity = max(self.staging_page_capacity, 1)
+        for begin in range(0, page_count, capacity):
+            end = min(begin + capacity, page_count)
+            mha_write_back_chunk(
+                layout=self.page_unified_layout,
+                device_k_layers=device_k_layers,
+                device_v_layers=device_v_layers,
+                device_page_ids=device_pages[begin:end],
+                host_page_ids=host_pages[begin:end],
+                staging=self.staging_buffer[: end - begin],
+                host_buffer=self.kv_buffer,
+            )
+
+    def _page_unified_load_torch(self, host_indices, device_indices, host_layer_id):
+        from sglang.srt.mem_cache.pool_host.page_unified_relayout import (
+            mha_load_layer,
+        )
+
+        device_k_layer, device_v_layer = self._page_unified_layer(host_layer_id)
+        host_pages = self._page_ids(host_indices).to("cpu")
+        device_pages = self._page_ids(device_indices).to(self._transfer_device)
+        page_count = host_pages.numel()
+        capacity = max(self.staging_page_capacity, 1)
+        for begin in range(0, page_count, capacity):
+            end = min(begin + capacity, page_count)
+            mha_load_layer(
+                layout=self.page_unified_layout,
+                device_k_layer=device_k_layer,
+                device_v_layer=device_v_layer,
+                device_page_ids=device_pages[begin:end],
+                host_page_ids=host_pages[begin:end],
+                host_buffer=self.kv_buffer,
+                host_layer_id=host_layer_id,
+            )
 
     def _npu_transfer_buffers(self):
         layer_start = 0
@@ -756,7 +849,9 @@ class MHATokenToKVPoolHost(HostKVCache):
             else:
                 raise ValueError(f"Unsupported layout: {self.layout}")
         elif io_backend == "kernel_ascend":
-            if self.layout == "page_first_direct":
+            if self.layout == "page_unified" and self._page_unified_active():
+                self._page_unified_write_back_torch(host_indices, device_indices)
+            elif self.layout == "page_first_direct":
                 for device_k, device_v, host_k, host_v in self._npu_transfer_buffers():
                     transfer_kv_all_layer_kv_split_lf_pf(
                         device_indices=device_indices,

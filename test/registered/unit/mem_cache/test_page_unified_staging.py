@@ -67,7 +67,9 @@ def _cpu_staging_environment(*, dcp_size=1, **memory_overrides):
     )
     vars(memory).update(memory_overrides)
     platform = SimpleNamespace(
-        capabilities=SimpleNamespace(hicache_device_kernels=True)
+        capabilities=SimpleNamespace(
+            hicache_device_kernels=True, hicache_page_unified_torch=False
+        )
     )
 
     def allocate_host(dims, *, dtype, device, **kwargs):

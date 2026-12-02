@@ -94,6 +94,21 @@ class MLAHostAllocation(msgspec.Struct, frozen=True, kw_only=True):
     packed_fp8: bool = False
 
 
+def _native_layer_slots(infos, device_layer_num: int):
+    """Controller layer id -> ``(pool index, slot in that pool's buffers)``.
+
+    Packed draft ids follow the device's full target layer range, one slot each.
+    """
+    slots = {}
+    for info_index, info in enumerate(infos):
+        for slot, layer_id in enumerate(info.layer_indices):
+            controller = (
+                layer_id if info_index == 0 else device_layer_num + info_index - 1
+            )
+            slots[controller] = (info_index, slot)
+    return slots
+
+
 class MLATokenToKVPoolHost(HiSparseHostPoolMixin, HostKVCache):
     """Host mirror built by the assembler or HiSparse from captured MLA buffers.
 
@@ -206,6 +221,17 @@ class MLATokenToKVPoolHost(HiSparseHostPoolMixin, HostKVCache):
             if isinstance(buffer_info.buffers, MLASplitBuffers):
                 self._native_buffers = buffer_info.buffers
                 self._native_infos = infos
+                # Both the write-back and the load-back address device rows
+                # through this map, drafts included.
+                self._native_buffers_by_info = []
+                for info in infos:
+                    native_info = info.buffers
+                    assert isinstance(native_info, MLASplitBuffers)
+                    self._native_buffers_by_info.append(native_info)
+                self._native_buffers_by_info = tuple(self._native_buffers_by_info)
+                self._native_slot_by_layer = _native_layer_slots(
+                    infos, self._device_layer_num
+                )
                 native = self._native_buffers
                 self._v_dtype = self.dtype
                 if (
@@ -605,11 +631,46 @@ class MLATokenToKVPoolHost(HiSparseHostPoolMixin, HostKVCache):
         self.staging_token_capacity = 0
         self.staging_buffer = None
         self.can_use_write_back_jit = False
-        if not current_platform.capabilities.hicache_device_kernels:
-            return
+        capabilities = current_platform.capabilities
         if self.layout == "page_unified":
+            if not (
+                capabilities.hicache_device_kernels
+                or capabilities.hicache_page_unified_torch
+            ):
+                return
+            native = self._native_buffers
+            if capabilities.hicache_page_unified_torch:
+                # The torch relayout gathers whole device pages out of the
+                # native split buffers; a fused KV buffer has none to read.
+                if native is None or native.k is None:
+                    raise NotImplementedError(
+                        "page_unified on the torch relayout needs the native "
+                        "MLA split buffers; this pool uses a combined KV buffer."
+                    )
+                # Indexer rows are compressed and live in their own buffer,
+                # which a unified page has no cell for.
+                if native.index_k is not None:
+                    raise NotImplementedError(
+                        "page_unified does not back up the DSA indexer KV; use "
+                        "layer_first_kv_split or page_first_kv_split for "
+                        "indexer models."
+                    )
+            if (
+                native is not None
+                and native.v is not None
+                and native.v_width > 0
+                and native.v.dtype != self.dtype
+            ):
+                # A unified page has one itemsize; ModelSlim-style FP8 latent +
+                # BF16 rope cannot be described by it.
+                raise NotImplementedError(
+                    "page_unified does not support mixed K/V dtypes "
+                    f"({native.k.dtype} latent, {native.v.dtype} rope)."
+                )
             self._require_packed_device_rows("page_unified staged write-back")
             self._init_page_unified_staging(write_back_staging)
+            return
+        if not capabilities.hicache_device_kernels:
             return
         # The staged kernel reads whole device pages, so it needs packed rows.
         if (
@@ -747,7 +808,12 @@ class MLATokenToKVPoolHost(HiSparseHostPoolMixin, HostKVCache):
             else:
                 raise ValueError(f"Unsupported layout: {self.layout}")
         elif io_backend == "kernel_ascend":
-            if self.layout == "page_first_kv_split":
+            if self.layout == "page_unified" and self._page_unified_active():
+                self._page_unified_load_torch(
+                    host_indices, device_indices, host_layer_id, layer_id
+                )
+                return
+            elif self.layout == "page_first_kv_split":
                 transfer = transfer_kv_per_layer_kv_split_pf_lf
             elif self.layout == "layer_first_kv_split":
                 transfer = transfer_kv_per_layer_kv_split
@@ -773,6 +839,89 @@ class MLATokenToKVPoolHost(HiSparseHostPoolMixin, HostKVCache):
                 )
         else:
             raise ValueError(f"Unsupported IO backend: {io_backend}")
+
+    def _page_unified_native_layers(self):
+        """Per host layer row, the device page buffer it copies.
+
+        Unowned shard rows stay ``None`` and the relayout skips them.
+        """
+        layout = self.page_unified_layout
+        k_layers = [None] * layout.layer_num
+        v_layers = [None] * layout.layer_num
+        for controller, (info_index, slot) in self._native_slot_by_layer.items():
+            native = self._native_buffers_by_info[info_index]
+            row = self._host_layer_by_controller[controller]
+            if native.k is not None:
+                k_layers[row] = native.k[slot]
+            if native.v is not None and native.v_width > 0:
+                v_layers[row] = native.v[slot]
+        return k_layers, v_layers
+
+    def _page_unified_write_back_torch(self, host_indices, device_indices):
+        from sglang.srt.mem_cache.pool_host.page_unified_relayout import (
+            mla_write_back_chunk,
+        )
+
+        native = self._native_buffers
+        if native is None or native.k is None:
+            raise NotImplementedError(
+                "page_unified torch write-back needs the native MLA split buffers"
+            )
+        layout = self.page_unified_layout
+        native_k_layers, native_v_layers = self._page_unified_native_layers()
+        host_pages = self._page_ids(host_indices).to("cpu")
+        device_pages = self._page_ids(device_indices).to(self._transfer_device)
+        page_count = host_pages.numel()
+        capacity = max(self.staging_page_capacity, 1)
+        for begin in range(0, page_count, capacity):
+            end = min(begin + capacity, page_count)
+            mla_write_back_chunk(
+                layout=layout,
+                native_k_layers=native_k_layers,
+                native_v_layers=(
+                    native_v_layers if native.v_width > 0 else None
+                ),
+                k_width=native.k_width,
+                v_width=native.v_width,
+                device_page_ids=device_pages[begin:end],
+                host_page_ids=host_pages[begin:end],
+                staging=self.staging_buffer[: end - begin],
+                host_buffer=self.kv_buffer,
+            )
+
+    def _page_unified_load_torch(
+        self, host_indices, device_indices, host_layer_id, layer_id
+    ):
+        from sglang.srt.mem_cache.pool_host.page_unified_relayout import (
+            mla_load_layer,
+        )
+
+        native = self._native_buffers
+        if native is None or native.k is None:
+            raise NotImplementedError(
+                "page_unified torch load-back needs the native MLA split buffers"
+            )
+        info_index, slot = self._native_slot_by_layer[layer_id]
+        native_info = self._native_buffers_by_info[info_index]
+        native_k_layer = native_info.k[slot]
+        native_v_layer = native_info.v[slot] if native.v_width > 0 else None
+        host_pages = self._page_ids(host_indices).to("cpu")
+        device_pages = self._page_ids(device_indices).to(self._transfer_device)
+        page_count = host_pages.numel()
+        capacity = max(self.staging_page_capacity, 1)
+        for begin in range(0, page_count, capacity):
+            end = min(begin + capacity, page_count)
+            mla_load_layer(
+                layout=self.page_unified_layout,
+                native_k_layer=native_k_layer,
+                native_v_layer=native_v_layer,
+                k_width=native.k_width,
+                v_width=native.v_width,
+                device_page_ids=device_pages[begin:end],
+                host_page_ids=host_pages[begin:end],
+                host_buffer=self.kv_buffer,
+                host_layer_id=host_layer_id,
+            )
 
     def _backup_from_device_per_layer(
         self,
@@ -858,6 +1007,11 @@ class MLATokenToKVPoolHost(HiSparseHostPoolMixin, HostKVCache):
             # backup via the same all-layer kv-split kernel.
             if is_draft or layer_id != 0:
                 return
+            if self.layout == "page_unified":
+                if self._page_unified_active():
+                    self._page_unified_write_back_torch(host_indices, device_indices)
+                    return
+                raise ValueError(f"Unsupported layout: {self.layout}")
             if self.layout == "page_first_kv_split":
                 transfer = transfer_kv_all_layer_kv_split_lf_pf
             elif self.layout == "layer_first_kv_split":
@@ -1180,7 +1334,10 @@ class MLATokenToKVPoolHost(HiSparseHostPoolMixin, HostKVCache):
             else:
                 raise ValueError(f"Unsupported layout: {self.layout}")
         elif io_backend == "kernel_ascend":
-            if self.layout == "page_first_kv_split":
+            if self.layout == "page_unified" and self._page_unified_active():
+                self._page_unified_write_back_torch(host_indices, device_indices)
+                return
+            elif self.layout == "page_first_kv_split":
                 transfer = transfer_kv_all_layer_kv_split_lf_pf
             elif self.layout == "layer_first_kv_split":
                 transfer = transfer_kv_all_layer_kv_split
