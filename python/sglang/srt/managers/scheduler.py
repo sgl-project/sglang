@@ -4882,7 +4882,7 @@ class Scheduler(
             prefill_tile_block_m=prefill_tile_block_m,
             request_retirer=self.request_retirer,
             kv_awaiting_transfer=bool(self.disagg_prefill_transfer_queue),
-            continuation_chunk_grid=self.deterministic_chunk_grid,
+            deterministic_chunk_grid=self.deterministic_chunk_grid,
         )
 
         # The request between two chunks: in chunked_reqs, not in waiting_queue.

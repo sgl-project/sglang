@@ -461,7 +461,7 @@ class TestPrefillAdder(CustomTestCase):
                     self.create_running_batch(),
                     page_size=64,
                     rem_chunk_tokens=1024,
-                    continuation_chunk_grid=grid,
+                    deterministic_chunk_grid=grid,
                 )
                 adder.chunked_req_limit = cap
                 req = self.create_shared_req("continuation")
@@ -498,6 +498,40 @@ class TestPrefillAdder(CustomTestCase):
                 if expected is None:
                     self.assertEqual(adder.can_run_list, [])
                     self.assertIsNone(req.extend_end)
+                else:
+                    self.assertEqual(req.extend_len, expected)
+
+    def test_deterministic_ignore_eos_chunk_ends_on_the_chunk_grid(self):
+        """With the radix cache off, ignore-EOS requests take their own admission
+        path; its cut also lands on the grid, so the chunk end does not follow the
+        chunk budget a batchmate left, or the request waits."""
+        self.mock_tree_cache.supports_mamba.return_value = False
+        self.mock_tree_cache.supports_prefix_sharing.return_value = False
+        self.mock_tree_cache.disable = True
+        self.mock_token_allocator.available_size.return_value = 100_000
+        cases = [
+            # (chunk budget left, grid, expected extend_len; None waits)
+            (3192, 1024, 3072),
+            (700, 1024, None),
+            (3192, None, 3192),
+        ]
+        for budget, grid, expected in cases:
+            with self.subTest(budget=budget, grid=grid):
+                adder = self.create_adder(
+                    self.create_running_batch(),
+                    page_size=64,
+                    rem_chunk_tokens=budget,
+                    deterministic_chunk_grid=grid,
+                )
+                req = self.create_shared_req("long", max_new_tokens=16)
+                req.sampling_params.ignore_eos = True
+                req.full_untruncated_fill_ids = list(range(20_000))
+                req.origin_input_ids = req.full_untruncated_fill_ids
+                adder.add_one_req(
+                    req, has_chunked_req=False, truncation_align_size=grid
+                )
+                if expected is None:
+                    self.assertEqual(adder.can_run_list, [])
                 else:
                     self.assertEqual(req.extend_len, expected)
 
