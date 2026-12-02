@@ -38,7 +38,7 @@ class CudaProjection(ast.NodeTransformer):
         return ast.Constant(False) if node.id == "_is_sail" else node
 
     def visit_Attribute(self, node):
-        if ast.unparse(node) == "platform.is_sail":
+        if ast.unparse(node) in ("platform.is_sail", "get_platform().is_sail"):
             return ast.Constant(False)
         return self.generic_visit(node)
 
@@ -209,11 +209,254 @@ def check_tests(ported):
     )
 
 
+class MigrationProjection(CudaProjection):
+    """Check non-SAIL wiring, removing only verified inert state and default arguments."""
+
+    inert = {
+        "sail": False,
+        "sm80_int8": False,
+        "channelwise_fp8": False,
+        "sail_budget": False,
+        "strict_eager": False,
+        "eager_and_graph_budget": False,
+        "defer_sail_expert_layout": False,
+        "valid_rows": None,
+        "int8_validator": None,
+        "self.use_ppu_mega_moe": False,
+        "self.use_sail_mega_moe": False,
+    }
+    optional = {
+        "validate_mega_moe_token_budget": {
+            "require_eager_decode_bound": False,
+            "ppu_channelwise_fp8": False,
+        },
+        "_run_mega_routed": {"valid_rows": None},
+        "run_mega_routed_experts": {"activation_alpha": None},
+    }
+    remote = ast.parse(
+        "parse_connector_type(cfg.model_path) == ConnectorType.INSTANCE", mode="eval"
+    ).body
+
+    def visit_Name(self, node):
+        if isinstance(node.ctx, ast.Load):
+            if node.id in self.inert:
+                return ast.Constant(self.inert[node.id])
+            if node.id == "remote_instance":
+                return copy.deepcopy(self.remote)
+        return super().visit_Name(node)
+
+    def visit_Attribute(self, node):
+        name = ast.unparse(node)
+        if isinstance(node.ctx, ast.Load) and name in self.inert:
+            return ast.Constant(self.inert[name])
+        return super().visit_Attribute(node)
+
+    def visit_Assign(self, node):
+        names = [ast.unparse(target) for target in node.targets]
+        node.value = self.visit(node.value)
+        if all(name in self.inert for name in names):
+            assert isinstance(node.value, ast.Constant), names
+            assert all(node.value.value is self.inert[name] for name in names), names
+            return None
+        if names == ["remote_instance"]:
+            assert dump(node.value) == dump(self.remote)
+            return None
+        return node
+
+    def visit_Compare(self, node):
+        node = self.generic_visit(node)
+        if (
+            isinstance(node.left, ast.Constant)
+            and len(node.ops) == 1
+            and isinstance(node.comparators[0], ast.Constant)
+            and isinstance(node.ops[0], (ast.Is, ast.IsNot))
+        ):
+            same = node.left.value is node.comparators[0].value
+            return ast.Constant(same if isinstance(node.ops[0], ast.Is) else not same)
+        return node
+
+    def visit_Call(self, node):
+        node = super().visit_Call(node)
+        if not isinstance(node, ast.Call):
+            return node
+        allowed = self.optional.get(ast.unparse(node.func), {})
+        keywords = []
+        for keyword in node.keywords:
+            if keyword.arg in allowed:
+                assert isinstance(keyword.value, ast.Constant)
+                assert keyword.value.value is allowed[keyword.arg]
+            elif keyword.arg is None and isinstance(keyword.value, ast.Dict):
+                assert not keyword.value.keys, "Non-SAIL path has SAIL-only kwargs"
+            else:
+                keywords.append(keyword)
+        node.keywords = keywords
+        return node
+
+    def visit_FunctionDef(self, node):
+        node = self.generic_visit(node)
+        allowed = self.optional.get(node.name, {})
+        kept = []
+        for argument, default in zip(node.args.kwonlyargs, node.args.kw_defaults):
+            if argument.arg in allowed:
+                assert isinstance(default, ast.Constant)
+                assert default.value is allowed[argument.arg]
+            else:
+                kept.append((argument, default))
+        node.args.kwonlyargs = [argument for argument, _ in kept]
+        node.args.kw_defaults = [default for _, default in kept]
+        # valid_rows is the new trailing positional parameter with a default.
+        if node.name == "_run_mega_routed" and node.args.args[-1].arg == "valid_rows":
+            assert isinstance(node.args.defaults[-1], ast.Constant)
+            assert node.args.defaults[-1].value is None
+            node.args.args.pop()
+            node.args.defaults.pop()
+        used = {n.id for n in ast.walk(node) if isinstance(n, ast.Name)}
+        body = []
+        for statement in node.body:
+            if (
+                node.name == "apply_weights"
+                and isinstance(statement, ast.Assign)
+                and [ast.unparse(target) for target in statement.targets] == ["x"]
+                and ast.unparse(statement.value) == "dispatch_output.hidden_states"
+            ):
+                # Normalize the removed F841 assignment only when x is unused.
+                assert not any(
+                    isinstance(n, ast.Name)
+                    and n.id == "x"
+                    and isinstance(n.ctx, ast.Load)
+                    for n in ast.walk(node)
+                )
+                continue
+            if (
+                isinstance(statement, ast.ImportFrom)
+                and statement.module == "sglang.srt.utils"
+            ):
+                if all(
+                    alias.name in {"is_sail", "get_device_sm"}
+                    for alias in statement.names
+                ):
+                    statement.names = [
+                        alias for alias in statement.names if alias.name in used
+                    ]
+                    if not statement.names:
+                        continue
+            body.append(statement)
+        if node.name == "validate_mega_moe_token_budget":
+            merged = []
+            for statement in body:
+                if (
+                    merged
+                    and isinstance(statement, ast.If)
+                    and isinstance(merged[-1], ast.If)
+                    and ast.unparse(statement.test) == "kimi"
+                    and dump(statement.test) == dump(merged[-1].test)
+                    and not statement.orelse
+                    and not merged[-1].orelse
+                ):
+                    assert not any(
+                        isinstance(n, ast.Name)
+                        and n.id == "kimi"
+                        and isinstance(n.ctx, ast.Store)
+                        for previous in merged[-1].body
+                        for n in ast.walk(previous)
+                    )
+                    merged[-1].body.extend(statement.body)
+                else:
+                    merged.append(statement)
+            body = merged
+        node.body = body
+        if node.name == "forward_mega_moe" and len(body) >= 2:
+            assignment, returned = body[-2:]
+            if (
+                isinstance(assignment, ast.Assign)
+                and [ast.unparse(t) for t in assignment.targets] == ["output"]
+                and isinstance(assignment.value, ast.Call)
+                and ast.unparse(assignment.value.func) == "self._add_shared"
+                and isinstance(returned, ast.Return)
+                and isinstance(returned.value, ast.Name)
+                and returned.value.id == "output"
+            ):
+                node.body[-2:] = [ast.Return(assignment.value)]
+        return node
+
+
+def check_migration(base):
+    """Compare pre-existing shared definitions, not vendor kernel numerics or performance."""
+    total = 0
+    for relative in (
+        "arg_groups/mega_moe_hook.py",
+        "configs/model_config.py",
+        "layers/moe/mega_moe.py",
+        "layers/quantization/compressed_tensors/schemes/compressed_tensors_w8a8_fp8_moe.py",
+        "layers/quantization/w8a8_int8.py",
+        "lora/layers.py",
+        "models/deepseek_v4.py",
+        "models/minimax_m3.py",
+    ):
+        path = SRT + relative
+        before = definitions(git_source(base, path))
+        after = definitions(working_source(path))
+        for name, original in before.items():
+            assert name in after, f"Removed definition: {path}:{name}"
+            expected = MigrationProjection().visit(
+                CudaProjection().visit(copy.deepcopy(original))
+            )
+            actual = MigrationProjection().visit(
+                CudaProjection().visit(copy.deepcopy(after[name]))
+            )
+            if isinstance(actual, ast.ClassDef):
+                old_methods = {
+                    n.name for n in expected.body if isinstance(n, ast.FunctionDef)
+                }
+                kept = []
+                for method in actual.body:
+                    if (
+                        isinstance(method, ast.FunctionDef)
+                        and method.name not in old_methods
+                    ):
+                        assert (
+                            method.name == "restore_weights_before_loading"
+                            and not method.body
+                        )
+                    else:
+                        kept.append(method)
+                actual.body = kept
+            if dump(expected) != dump(actual):
+                import difflib
+
+                print(
+                    "".join(
+                        difflib.unified_diff(
+                            ast.unparse(ast.fix_missing_locations(expected)).splitlines(
+                                True
+                            ),
+                            ast.unparse(ast.fix_missing_locations(actual)).splitlines(
+                                True
+                            ),
+                            fromfile=f"{base}:{path}:{name}",
+                            tofile=f"working:{path}:{name}",
+                        )
+                    )
+                )
+                raise AssertionError(f"Non-SAIL AST residual: {path}:{name}")
+            total += 1
+    print(f"PASS: {total} pre-existing shared definition non-SAIL ASTs match {base}")
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--base", required=True)
     parser.add_argument("--ported", default="12139ac8e79f2693a8e35654d61598696821cf53")
+    parser.add_argument(
+        "--migration",
+        action="store_true",
+        help="Verify non-SAIL isolation after the INT8/FP8 extraction",
+    )
     args = parser.parse_args()
-    check_cuda(args.base)
-    check_relocations(args.ported)
-    check_tests(args.ported)
+    if args.migration:
+        check_migration(args.base)
+        check_tests(args.base)
+    else:
+        check_cuda(args.base)
+        check_relocations(args.ported)
+        check_tests(args.ported)

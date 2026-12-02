@@ -1589,7 +1589,7 @@ class TestDeepGemmMegaMoeApi(CustomTestCase):
                 )
 
     def test_ppu_experts_ready_from_sm89(self):
-        """Admit transformed weights of all three supported precisions only."""
+        """Check device precision contracts for MXFP4 and channelwise FP8."""
         with patch.object(mega_moe, "_is_sail", True):
             for sm in (88, 89, 90):
                 for precision in ("mxf4xmxf4", "fp8xmxfp4", "bf16xmxfp4", "fp8xfp8"):
@@ -1604,7 +1604,7 @@ class TestDeepGemmMegaMoeApi(CustomTestCase):
                         )
                         self.assertEqual(
                             mega_moe.is_mega_moe_experts_ready(experts),
-                            sm >= 89 and precision != "fp8xfp8",
+                            sm == 89 if precision == "fp8xfp8" else sm >= 89,
                         )
                         experts._mega_moe_weights_built = False
                         self.assertFalse(mega_moe.is_mega_moe_experts_ready(experts))

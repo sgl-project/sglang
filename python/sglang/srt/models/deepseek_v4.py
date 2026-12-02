@@ -5097,6 +5097,14 @@ class DeepseekV4ForCausalLM(
             )
         if not get_exec().moe.enforce_shared_experts_fusion:
             return "Config does not support fused shared expert(s)."
+        if get_platform().is_sail:
+            from sglang.srt.hardware_backend.sail.moe.mega_moe_sm80 import (
+                shared_experts_fusion_disable_reason,
+            )
+
+            reason = shared_experts_fusion_disable_reason(hf_config, quant_config)
+            if reason is not None:
+                return reason
         if hf_config.n_shared_experts != 1:
             raise ValueError(
                 "DeepSeek V4 shared-experts fusion expects exactly one shared "
@@ -5606,6 +5614,13 @@ class DeepseekV4ForCausalLM(
     def load_weights(self, weights: Iterable[Tuple[str, torch.Tensor]], is_nextn=False):
         params_dict = dict(self.named_parameters())
         loaded_params: Set[str] = set()
+        int8_validator = None
+        if get_platform().is_sail:
+            from sglang.srt.hardware_backend.sail.moe.mega_moe_sm80 import (
+                checkpoint_validator,
+            )
+
+            int8_validator = checkpoint_validator(self, params_dict)
 
         if is_nextn:
             if hasattr(self.config, "num_nextn_predict_layers"):
@@ -5800,6 +5815,14 @@ class DeepseekV4ForCausalLM(
                                 continue
                             param = params_dict[resolved_name]
                             weight_loader = param.weight_loader
+                            if int8_validator is not None:
+                                loaded_weight = int8_validator.validate(
+                                    resolved_name,
+                                    name,
+                                    loaded_weight,
+                                    expert_id,
+                                    shard_id,
+                                )
                             maybe_executor_submit(
                                 executor=executor,
                                 futures=futures,
@@ -5954,6 +5977,8 @@ class DeepseekV4ForCausalLM(
             for future in concurrent.futures.as_completed(futures):
                 future.result()
 
+        if int8_validator is not None:
+            int8_validator.finish()
         assert len(cache_compressor_weight) == 0
         assert len(cache_wqkv_a_weight) == 0, cache_wqkv_a_weight.keys()
         if skipped_by_group:

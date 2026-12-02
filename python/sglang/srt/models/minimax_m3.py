@@ -536,6 +536,12 @@ class MiniMaxM3MoE(nn.Module):
     def forward_mega_moe(
         self, hidden_states: torch.Tensor, forward_batch: ForwardBatch
     ):
+        if get_platform().is_sail:
+            from sglang.srt.hardware_backend.sail.moe.mega_moe import (
+                forward_mega_moe_minimax,
+            )
+
+            return forward_mega_moe_minimax(self, hidden_states, forward_batch)
         from sglang.srt.layers.moe.mega_moe import (
             is_mega_moe_experts_ready,
             run_mega_routed_experts,

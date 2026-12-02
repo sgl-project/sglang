@@ -1,0 +1,998 @@
+"""SAIL INT8/FP8 MegaMoE platform contracts; numerical tests use separate PPU files."""
+
+import ast
+import copy
+import runpy
+import sys
+import unittest
+from contextlib import ExitStack, contextmanager
+from pathlib import Path
+from types import ModuleType
+from types import SimpleNamespace as NS
+from unittest.mock import Mock, patch
+
+import torch
+
+from sglang.test.ci.ci_register import register_ppu_ci
+from sglang.test.test_utils import CustomTestCase, maybe_stub_sgl_kernel
+
+maybe_stub_sgl_kernel()
+
+from sglang.srt.arg_groups import mega_moe_hook as hook
+from sglang.srt.environ import envs
+from sglang.srt.hardware_backend.sail.moe import mega_moe as sail
+from sglang.srt.hardware_backend.sail.moe import mega_moe_config as config
+from sglang.srt.hardware_backend.sail.moe import mega_moe_sm80 as int8
+from sglang.srt.hardware_backend.sail.quantization import fp8_mega_moe as fp8
+from sglang.srt.hardware_backend.sail.quantization.fp8_mega_moe_scheme import (
+    SailFp8MegaMoEScheme,
+)
+from sglang.srt.layers.moe import MoeA2ABackend, MoeRunnerBackend, mega_moe
+from sglang.srt.layers.moe.fused_moe_triton import FusedMoE
+from sglang.srt.layers.quantization.compressed_tensors.schemes import (
+    compressed_tensors_w8a8_fp8_moe as fp8_scheme,
+)
+from sglang.srt.layers.quantization.w8a8_int8 import W8A8Int8Config
+from sglang.srt.runtime_context import get_flags, override_platform
+
+register_ppu_ci(est_time=15, suite="extra-test-1-gpu-ppu")
+
+
+def model(arch="Glm5NextForConditionalGeneration", quant=None):
+    return NS(
+        hf_config=NS(architectures=[arch], model_type="deepseek_v41"),
+        quantization="w8a8_int8",
+        is_fp4_experts=False,
+        hf_quant_config=quant or {},
+    )
+
+
+def args(**overrides):
+    values = dict(
+        moe_a2a_backend="megamoe",
+        encoder_only=False,
+        model_path="/checkpoint",
+        load_format="auto",
+        quantization=None,
+        disaggregation_mode="decode",
+        cuda_graph_config=NS(
+            decode=NS(max_bs=32, backend="disabled"),
+            prefill=NS(max_bs=0, bs=[], backend="disabled"),
+        ),
+        max_running_requests=64,
+        attn_dp_size=1,
+        tp_size=1,
+        ep_size=1,
+        pp_size=1,
+        attn_cp_size=1,
+        speculative_algorithm=None,
+        speculative_num_draft_tokens=None,
+        speculative_eagle_topk=None,
+        enable_dynamic_chunking=False,
+        chunked_prefill_size=32,
+        max_prefill_tokens=32,
+        enable_prefill_cp=False,
+    )
+    return NS(**(values | overrides))
+
+
+def quant_config(targets=None, ignore=None):
+    return dict(
+        quant_method="compressed-tensors",
+        format="float-quantized",
+        config_groups={
+            "group_0": dict(
+                targets=targets or ["Linear"],
+                weights=dict(num_bits=8, type="float", strategy="channel"),
+                input_activations=dict(
+                    num_bits=8, type="float", strategy="token", dynamic=True
+                ),
+            )
+        },
+        ignore=ignore or [],
+    )
+
+
+class TestSailMegaMoEQuantization(CustomTestCase):
+    def setUp(self):
+        super().setUp()
+        self.stack = ExitStack()
+        self.addCleanup(self.stack.close)
+        self.stack.enter_context(
+            override_platform(is_sail=True, device_sm=89, is_hip=False)
+        )
+        self.stack.enter_context(patch.object(sail, "_device_sm", 89))
+        self.stack.enter_context(
+            patch.object(sail, "_mega_moe_max_num_sms", return_value=130)
+        )
+        self.stack.enter_context(
+            patch("torch.cuda.current_stream", return_value="stream0")
+        )
+        self.stack.enter_context(
+            patch("torch.cuda.is_current_stream_capturing", return_value=False)
+        )
+        self.stack.enter_context(patch.object(mega_moe, "_is_sail", True))
+        self.stack.enter_context(
+            get_flags().moe.override(
+                a2a_backend=MoeA2ABackend.MEGAMOE,
+                runner_backend=MoeRunnerBackend.AUTO,
+            )
+        )
+        self.stack.enter_context(
+            envs.SGLANG_OPT_DEEPGEMM_MEGA_MOE_NUM_MAX_TOKENS_PER_RANK.override(64)
+        )
+        self.dg = ModuleType("deep_gemm")
+        self.dg.get_num_sms = Mock(return_value=132)
+        self.dg.set_num_sms = Mock()
+        self.dg.mega_moe_pre_dispatch = Mock()
+        self.dg.get_symm_buffer_for_mega_moe = Mock(
+            side_effect=lambda *a, **kw: NS(
+                x=object(),
+                x_sf=object(),
+                topk_idx=object(),
+                topk_weights=object(),
+            )
+        )
+        self.stack.enter_context(patch.dict(sys.modules, {"deep_gemm": self.dg}))
+        sail._MEGA_MOE_SYMM_BUFFER.clear()
+        self.addCleanup(sail._MEGA_MOE_SYMM_BUFFER.clear)
+        self.stack.enter_context(
+            patch(
+                "sglang.srt.runtime_context.get_parallel",
+                return_value=NS(
+                    moe_ep_group=NS(device_group=object()),
+                ),
+            )
+        )
+        self.stack.enter_context(
+            patch.object(
+                config,
+                "attn_dp_enabled_of",
+                side_effect=lambda cfg: cfg.attn_dp_size > 1,
+            )
+        )
+
+    @contextmanager
+    def scheme(
+        self,
+        *,
+        arch="Glm5NextForConditionalGeneration",
+        strategy="channel",
+        input_strategy="token",
+        dynamic=True,
+        cpu_offload_gb=0,
+        offload_group_size=0,
+    ):
+        from compressed_tensors.quantization import QuantizationArgs
+
+        weights = QuantizationArgs(num_bits=8, type="float", strategy=strategy)
+        inputs = QuantizationArgs(
+            num_bits=8, type="float", strategy=input_strategy, dynamic=dynamic
+        )
+        with (
+            patch.object(fp8_scheme, "_is_sail", True),
+            patch.object(fp8, "process_model_config", return_value=model(arch)),
+            patch.object(
+                fp8,
+                "get_exec",
+                return_value=NS(
+                    offload=NS(
+                        cpu_offload_gb=cpu_offload_gb,
+                        offload_group_size=offload_group_size,
+                    )
+                ),
+            ),
+        ):
+            yield SailFp8MegaMoEScheme(weights, inputs)
+
+    def fp8_apis(self):
+        self.dg.fp8_fp8_mega_moe = Mock(side_effect=lambda y, *a, **kw: y.fill_(3.25))
+        self.dg.transform_weights_for_fp8_mega_moe = Mock(
+            side_effect=lambda a, b, **kw: (a, b)
+        )
+
+    def experts(self, mma="fp8xfp8"):
+        return NS(
+            num_experts=2,
+            _mega_moe_mma_type=mma,
+            _mega_moe_weights_built=True,
+            mega_l1_weights=(object(), object()),
+            mega_l2_weights=(object(), object()),
+            w13_weight=torch.zeros((2, 8, 8), dtype=torch.int8),
+            w2_weight=torch.zeros((2, 8, 4), dtype=torch.int8),
+            w13_weight_scale=torch.ones(2, 8),
+            w2_weight_scale=torch.ones(2, 8),
+        )
+
+    def run_experts(self, experts, tokens=2, **kwargs):
+        return mega_moe.run_mega_routed_experts(
+            experts,
+            torch.ones(tokens, 256, dtype=torch.bfloat16),
+            torch.zeros(tokens, 2, dtype=torch.int32) if tokens else None,
+            torch.ones(tokens, 2, dtype=torch.float64) if tokens else None,
+            hidden_size=256,
+            intermediate_size=128,
+            top_k=2,
+            num_tokens=tokens,
+            **kwargs,
+        )
+
+    def test_fp8_weight_and_scale_interleave_ownership_and_idempotency(self):
+        self.fp8_apis()
+        rows = torch.arange(256).reshape(2, 16, 8).transpose(0, 1).reshape(-1)
+        self.dg.transform_weights_for_fp8_mega_moe.side_effect = lambda a, b, **kw: (
+            (a[0].view(torch.uint8)[:, rows].view(a[0].dtype), a[1][:, rows]),
+            b,
+        )
+        for arch in fp8.CHANNELWISE_FP8_ARCHS:
+            with self.subTest(arch=arch), self.scheme(arch=arch) as method:
+                layer = torch.nn.Module()
+                layer.num_fused_shared_experts = 0
+                layer.moe_tp_size = 1
+                layer.moe_runner_config = NS(is_gated=True)
+                method.create_weights(layer, 1, 256, 128, torch.bfloat16)
+                layer.w13_weight.data.copy_(
+                    (torch.arange(256) * 0.25)[None, :, None].expand(1, 256, 256)
+                )
+                layer.w13_weight_scale.data.copy_(torch.arange(256)[None, :, None] + 1)
+                layer.w2_weight.data.zero_()
+                original = layer.w13_weight.view(torch.uint8).clone()
+                parameter = layer.w13_weight
+                method.process_weights_after_loading(layer)
+                pointer = layer.w13_weight.data_ptr()
+                method.process_weights_after_loading(layer)
+                self.assertIs(layer.w13_weight, parameter)
+                self.assertIs(layer.mega_l1_weights[0], parameter)
+                self.assertEqual(pointer, layer.w13_weight.data_ptr())
+                torch.testing.assert_close(
+                    layer.w13_weight.view(torch.uint8), original[:, rows]
+                )
+                torch.testing.assert_close(
+                    layer.w13_weight_scale[0, :16, 0],
+                    torch.tensor([*range(1, 9), *range(129, 137)], dtype=torch.float32),
+                )
+                with self.assertRaisesRegex(RuntimeError, "ordinary MoE runner"):
+                    method.apply_weights(layer, None)
+                with self.assertRaisesRegex(RuntimeError, "reload"):
+                    method.restore_weights_before_loading(layer)
+                self.assertIn(
+                    "Online weight updates", layer._derived_weight_cache_error
+                )
+                self.assertIn("cannot be exported", layer._weight_export_error)
+
+    def test_fp8_requires_only_selected_vendor_exports(self):
+        sail.validate_mega_moe(89)
+        with self.assertRaisesRegex(ValueError, "fp8_fp8_mega_moe"):
+            with self.scheme():
+                pass
+        self.fp8_apis()
+        with self.scheme() as method:
+            self.assertTrue(method.use_ppu_mega_moe)
+        for name in ("fp4_fp4_mega_moe", "fp8_fp4_mega_moe", "bf16_fp4_mega_moe"):
+            self.assertFalse(hasattr(self.dg, name))
+
+    def test_fp8_rejects_quantization_arch_offload_runner_and_sm(self):
+        self.fp8_apis()
+        for options, error in (
+            ({"strategy": "tensor", "input_strategy": "tensor"}, "channelwise"),
+            ({"input_strategy": "tensor", "dynamic": False}, "channelwise"),
+            ({"arch": "DeepseekV3ForCausalLM"}, "no ordinary-runner fallback"),
+            ({"cpu_offload_gb": 1}, "offloading"),
+            ({"offload_group_size": 2}, "offloading"),
+        ):
+            with (
+                self.subTest(options=options),
+                self.assertRaisesRegex(ValueError, error),
+            ):
+                with self.scheme(**options):
+                    pass
+        with get_flags().moe.override(runner_backend=MoeRunnerBackend.TRITON):
+            with self.assertRaisesRegex(ValueError, "directly"):
+                with self.scheme():
+                    pass
+        for sm in (80, 90, 100):
+            with (
+                override_platform(device_sm=sm),
+                self.assertRaisesRegex(ValueError, "SM89"),
+            ):
+                with self.scheme():
+                    pass
+
+    def test_fp8_layer_and_runner_contracts(self):
+        self.fp8_apis()
+        with self.scheme() as method:
+            for attributes, error in (
+                ({"num_fused_shared_experts": 1}, "separate shared"),
+                ({"with_bias": True}, "expert bias"),
+                ({"moe_tp_size": 2}, "unsharded"),
+            ):
+                layer = NS(
+                    **(dict(num_fused_shared_experts=0, moe_tp_size=1) | attributes)
+                )
+                with (
+                    self.subTest(attributes=attributes),
+                    self.assertRaisesRegex(ValueError, error),
+                ):
+                    method.create_weights(layer, 1, 256, 128, torch.bfloat16)
+            layer = NS(num_fused_shared_experts=0, moe_tp_size=1)
+            for h, i in ((0, 128), (256, 0), (128, 128), (256, 64), (-256, 128)):
+                with self.subTest(h=h, i=i), self.assertRaises(ValueError):
+                    method.create_weights(layer, 1, h, i, torch.bfloat16)
+            base = dict(
+                is_gated=True,
+                apply_router_weight_on_input=False,
+                no_combine=False,
+                activation="silu",
+            )
+            for overrides in (
+                dict(is_gated=False),
+                dict(apply_router_weight_on_input=True),
+                dict(no_combine=True),
+                dict(activation="gelu"),
+            ):
+                with self.assertRaises(ValueError):
+                    method.create_moe_runner(layer, NS(**(base | overrides)))
+            method.create_moe_runner(layer, NS(**base))
+            self.assertIsNone(method.get_moe_runner_backend(layer))
+
+    def test_fp8_dispatch_oai_scaling_and_idle_placeholder(self):
+        self.fp8_apis()
+        experts = self.experts()
+        for tokens in (2, 0, 1):
+            output = self.run_experts(
+                experts,
+                tokens,
+                activation="swigluoai",
+                activation_alpha=1.7,
+                activation_clamp=10.0,
+                routed_scaling_factor=2.0,
+            )
+            self.assertEqual(output.shape, (tokens, 256))
+            if tokens:
+                torch.testing.assert_close(output, torch.full_like(output, 6.5))
+            dispatch = self.dg.mega_moe_pre_dispatch.call_args
+            self.assertEqual(dispatch.kwargs["group_size"], 0)
+            self.assertEqual(dispatch.args[1].dtype, torch.int64)
+            self.assertEqual(dispatch.args[2].dtype, torch.float32)
+            torch.testing.assert_close(dispatch.args[2], torch.ones(tokens, 2))
+            call = self.dg.fp8_fp8_mega_moe.call_args
+            self.assertEqual(call.args[0].shape[0], max(tokens, 1))
+            self.assertEqual(call.kwargs["activation"], "swiglu_oai")
+            self.assertEqual(call.kwargs["activation_alpha"], 1.7)
+            self.assertEqual(call.kwargs["activation_clamp"], 10.0)
+            self.assertNotIn("recipe", call.kwargs)
+
+    def test_fp8_workspace_keys_quantization_activation_stream_and_precision(self):
+        group = object()
+
+        def workspace(mma, activation="swiglu"):
+            return mega_moe._get_mega_moe_symm_buffer(
+                group, 8, 64, 2, 256, 128, mma_type=mma, activation=activation
+            )
+
+        a = workspace("fp8xfp8")
+        self.assertIs(a, workspace("fp8xfp8"))
+        self.assertEqual(
+            self.dg.get_symm_buffer_for_mega_moe.call_args.kwargs["quantization"],
+            "channelwise",
+        )
+        self.assertIsNot(a, workspace("fp8xfp8", "swiglu_oai"))
+        self.assertIsNot(a, workspace("fp8xmxfp4"))
+        self.assertNotIn(
+            "quantization", self.dg.get_symm_buffer_for_mega_moe.call_args.kwargs
+        )
+        with patch("torch.cuda.current_stream", return_value="stream1"):
+            self.assertIsNot(a, workspace("fp8xfp8"))
+
+    def test_fp8_readiness_capture_and_no_fallback(self):
+        experts = self.experts()
+        for sm in (80, 89, 90, 100):
+            with patch.object(sail, "_device_sm", sm):
+                self.assertEqual(mega_moe.is_mega_moe_experts_ready(experts), sm == 89)
+        with self.assertRaisesRegex(RuntimeError, "eager"):
+            sail.validate_execution(experts, capturing=True)
+        with self.assertRaisesRegex(RuntimeError, "no unpacked fallback"):
+            sail.validate_execution(experts, 65, 64, capturing=False)
+        with self.assertRaisesRegex(RuntimeError, "no unpacked fallback"):
+            self.run_experts(experts, 65)
+        self.dg.mega_moe_pre_dispatch.assert_not_called()
+        experts._mega_moe_weights_built = False
+        with self.assertRaisesRegex(RuntimeError, "packed"):
+            mega_moe.should_use_mega_moe(NS(experts=experts), torch.ones(1, 256))
+        experts._mega_moe_weights_built = True
+        with patch.object(sail, "get_is_capture_mode", return_value=True):
+            with self.assertRaisesRegex(RuntimeError, "eager"):
+                mega_moe.should_use_mega_moe(NS(experts=experts), torch.ones(1, 256))
+        for options in (
+            dict(num_shared_experts=1),
+            dict(shared_l1_weights=()),
+            dict(shared_l2_weights=()),
+        ):
+            with self.assertRaisesRegex(ValueError, "separate shared"):
+                self.run_experts(experts, **options)
+
+    def test_int8_sm_budget_and_dispatch_are_isolated(self):
+        experts = self.experts("int8xint8")
+        self.dg.int8_int8_mega_moe = Mock(side_effect=lambda y, *a, **kw: y.zero_())
+        with patch.object(sail, "_device_sm", 80):
+            with self.assertRaisesRegex(RuntimeError, "no unpacked fallback"):
+                self.run_experts(experts, 65)
+            self.dg.mega_moe_pre_dispatch.assert_not_called()
+            for tokens in (2, 0):
+                result = self.run_experts(experts, tokens, routed_scaling_factor=2.0)
+                self.assertEqual(result.shape, (tokens, 256))
+                call = self.dg.int8_int8_mega_moe.call_args
+                self.assertIs(call.args[1][0], experts.w13_weight)
+                self.assertIs(call.args[2][1], experts.w2_weight_scale)
+                self.assertEqual(
+                    self.dg.mega_moe_pre_dispatch.call_args.kwargs["mma_type"],
+                    "int8xint8",
+                )
+                self.assertEqual(
+                    self.dg.mega_moe_pre_dispatch.call_args.kwargs["group_size"], 0
+                )
+                torch.testing.assert_close(
+                    self.dg.mega_moe_pre_dispatch.call_args.args[2],
+                    torch.full((tokens, 2), 2.0),
+                )
+        self.dg.get_num_sms.assert_not_called()
+        self.dg.set_num_sms.assert_not_called()
+        with self.assertRaisesRegex(RuntimeError, "supported SM"):
+            self.run_experts(experts)
+
+    def test_int8_pack_owning_parameters_and_loading_guards(self):
+        layer = torch.nn.Module()
+        for name, shape, dtype in (
+            ("w13_weight", (2, 8, 8), torch.int8),
+            ("w2_weight", (2, 8, 4), torch.int8),
+            ("w13_weight_scale", (2, 8, 1), torch.float32),
+            ("w2_weight_scale", (2, 8, 1), torch.float32),
+        ):
+            layer.register_parameter(
+                name,
+                torch.nn.Parameter(torch.ones(shape, dtype=dtype), requires_grad=False),
+            )
+        parameter = layer.w13_weight
+        self.dg.transform_weights_for_mega_moe = Mock(side_effect=lambda a, b: (a, b))
+        with patch(
+            "sglang.srt.runtime_context.get_model", return_value=NS(load_format="auto")
+        ):
+            with self.assertRaisesRegex(ValueError, "loader"):
+                int8.process_weights_after_loading(layer)
+            layer.w13_weight._sm80_int8_checkpoint_validated = True
+            int8.process_weights_after_loading(layer)
+            int8.process_weights_after_loading(layer)
+        self.dg.transform_weights_for_mega_moe.assert_called_once()
+        self.assertIs(layer.w13_weight, parameter)
+        self.assertEqual(layer.w13_weight_scale.shape, (2, 8))
+        self.assertIn("cannot be exported", layer._weight_export_error)
+        self.assertIn("Online weight updates", layer._derived_weight_cache_error)
+        with self.assertRaisesRegex(RuntimeError, "reload"):
+            int8.restore_weights_before_loading(layer)
+        with (
+            patch.object(int8, "selected", return_value=True),
+            patch("sglang.srt.layers.quantization.w8a8_int8._is_sail", True),
+        ):
+            method = W8A8Int8Config({}).get_quant_method(
+                object.__new__(FusedMoE), "model.layers.0.mlp.experts"
+            )
+            method.create_moe_runner(layer, NS())
+            self.assertIsNone(method.get_moe_runner_backend(layer))
+            with self.assertRaisesRegex(RuntimeError, "MegaMoE path"):
+                method.apply(layer, None)
+
+    def test_int8_checkpoint_shard_validation_and_completeness(self):
+        prefix = "model.layers.0.mlp.experts"
+        params = {
+            f"{prefix}.{suffix}": torch.nn.Parameter(
+                torch.empty(1), requires_grad=False
+            )
+            for suffix in (
+                "w13_weight",
+                "w2_weight",
+                "w13_weight_scale",
+                "w2_weight_scale",
+            )
+        }
+        stub = NS(
+            config=NS(moe_intermediate_size=4, hidden_size=8, n_routed_experts=2),
+            num_fused_shared_experts=0,
+        )
+        tracker = int8.ExpertCheckpointValidator(stub, params)
+        with self.assertRaisesRegex(ValueError, "INT8 weight"):
+            tracker.validate(f"{prefix}.w13_weight", "gate", torch.ones(4, 8), 0, "w1")
+        with self.assertRaisesRegex(ValueError, "channel scale"):
+            tracker.validate(
+                f"{prefix}.w13_weight_scale", "scale", torch.ones(1), 0, "w1"
+            )
+        with self.assertRaisesRegex(ValueError, "missing expert shards"):
+            tracker.finish()
+        for expert in range(2):
+            for shard in ("w1", "w3", "w2"):
+                shape = (8, 4) if shard == "w2" else (4, 8)
+                suffix = "w2" if shard == "w2" else "w13"
+                tracker.validate(
+                    f"{prefix}.{suffix}_weight",
+                    "weight",
+                    torch.ones(shape, dtype=torch.int8),
+                    expert,
+                    shard,
+                )
+                scale = tracker.validate(
+                    f"{prefix}.{suffix}_weight_scale",
+                    "scale",
+                    torch.ones(shape[0]),
+                    expert,
+                    shard,
+                )
+                self.assertEqual(scale.shape, (shape[0], 1))
+        tracker.finish()
+        self.assertTrue(params[f"{prefix}.w13_weight"]._sm80_int8_checkpoint_validated)
+
+    def test_int8_shared_fusion_respects_projection_ignore_and_nextn(self):
+        prefix = "model.layers.1.mlp.shared_experts"
+        self.assertTrue(int8.can_fuse_shared_expert_at(W8A8Int8Config({}), prefix))
+        for ignore in (
+            prefix,
+            f"{prefix}.gate_proj",
+            r"re:.*\.shared_experts\.down_proj$",
+        ):
+            quant = W8A8Int8Config({"ignore": [ignore]})
+            self.assertFalse(int8.can_fuse_shared_expert_at(quant, prefix))
+            self.assertIsNotNone(
+                int8.shared_experts_fusion_disable_reason(
+                    NS(num_hidden_layers=1, num_nextn_predict_layers=1), quant
+                )
+            )
+
+    def test_int8_layout_skips_fp4_probe_for_resolved_quantization(self):
+        for quant, expert_dtype in (("w8a8_int8", ""), (None, "INT8")):
+            m = NS(quantization=quant, model_path="/checkpoint", is_fp4_experts=True)
+            with patch(
+                "sglang.srt.configs.deepseek_v4.try_detect_fp4_experts"
+            ) as probe:
+                int8.infer_expert_layout(m, {"expert_dtype": expert_dtype})
+                self.assertFalse(m.is_fp4_experts)
+                probe.assert_not_called()
+
+    def test_packed_experts_reject_lora_before_initializing_wrapper(self):
+        from sglang.srt.lora.layers import FusedMoEWithLoRA
+
+        for mma in ("fp8xfp8", "int8xint8"):
+            with (
+                patch("sglang.srt.utils.is_sail", return_value=True),
+                self.assertRaisesRegex(ValueError, "LoRA"),
+            ):
+                FusedMoEWithLoRA(self.experts(mma), None)
+
+    def test_startup_resolves_real_expert_targets_and_ignores(self):
+        self.assertTrue(config.channelwise_fp8_routed_experts(quant_config()))
+        self.assertFalse(
+            config.channelwise_fp8_routed_experts(
+                quant_config(targets=["re:.*self_attn.*"])
+            )
+        )
+        for ignored in ("re:.*experts.*", "re:.*experts.*down_proj$"):
+            self.assertFalse(
+                config.channelwise_fp8_routed_experts(quant_config(ignore=[ignored]))
+            )
+        tensor_config = quant_config()
+        tensor_config["config_groups"]["group_0"]["weights"]["strategy"] = "tensor"
+        self.assertFalse(config.channelwise_fp8_routed_experts(tensor_config))
+
+    def test_startup_fp8_eager_and_precision_admission(self):
+        self.fp8_apis()
+        cfg = args()
+        self.assertEqual(
+            config.validate_resolved_model(cfg, model(quant=quant_config())),
+            (False, True),
+        )
+        with (
+            patch.object(hook, "resolving_view", return_value=cfg),
+            patch.object(
+                config, "model_config_of", return_value=model(quant=quant_config())
+            ),
+        ):
+            hook.validate_mega_moe_token_budget_for_model(None)
+            cfg.max_running_requests = None
+            with self.assertRaisesRegex(ValueError, "max-running-requests"):
+                hook.validate_mega_moe_token_budget_for_model(None)
+            cfg.max_running_requests = 64
+        for phase in ("decode", "prefill"):
+            bad = copy.deepcopy(cfg)
+            getattr(bad.cuda_graph_config, phase).backend = "full"
+            with self.assertRaisesRegex(ValueError, "disable-cuda-graph"):
+                config.validate_resolved_model(bad, model(quant=quant_config()))
+        with (
+            override_platform(device_sm=90),
+            self.assertRaisesRegex(ValueError, "SM89"),
+        ):
+            config.validate_resolved_model(cfg, model(quant=quant_config()))
+
+    def test_startup_int8_rejects_remote_and_wrong_model(self):
+        self.dg.int8_int8_mega_moe = Mock()
+        self.dg.transform_weights_for_mega_moe = Mock()
+        with override_platform(device_sm=80):
+            config.validate_remote_loading(args(), False)
+            for cfg, remote in (
+                (args(), True),
+                (args(load_format="remote_instance"), False),
+            ):
+                with self.assertRaisesRegex(ValueError, "remote instance"):
+                    config.validate_remote_loading(cfg, remote)
+            good = model("DeepseekV4ForCausalLM")
+            self.assertEqual(
+                config.validate_resolved_model(args(), good), (True, False)
+            )
+            for field, value in (("quantization", "fp8"), ("is_fp4_experts", True)):
+                bad = copy.deepcopy(good)
+                setattr(bad, field, value)
+                with self.assertRaisesRegex(ValueError, "DeepSeek-V4.1"):
+                    config.validate_resolved_model(args(), bad)
+            good.hf_config.model_type = "deepseek_v4"
+            with self.assertRaises(ValueError):
+                config.validate_resolved_model(args(), good)
+
+    def test_startup_eager_decode_and_speculative_bounds(self):
+        cfg = args(max_running_requests=128)
+        with patch.object(hook, "resolving_view", return_value=cfg):
+            with self.assertRaisesRegex(ValueError, "128"):
+                hook.validate_mega_moe_token_budget(
+                    None, "DeepseekV4ForCausalLM", require_eager_decode_bound=True
+                )
+            cfg.max_running_requests = 64
+            hook.validate_mega_moe_token_budget(
+                None, "DeepseekV4ForCausalLM", require_eager_decode_bound=True
+            )
+            cfg.speculative_algorithm = "EAGLE"
+            cfg.speculative_num_draft_tokens = 2
+            cfg.speculative_eagle_topk = 4
+            with self.assertRaisesRegex(ValueError, "256"):
+                hook.validate_mega_moe_token_budget(
+                    None, "DeepseekV4ForCausalLM", require_eager_decode_bound=True
+                )
+            cfg.max_running_requests = None
+            for arch, kwargs in (
+                ("DeepseekV4ForCausalLM", dict(require_eager_decode_bound=True)),
+                ("Glm5NextForConditionalGeneration", dict(ppu_channelwise_fp8=True)),
+                ("MiniMaxM3SparseForCausalLM", {}),
+            ):
+                with self.assertRaisesRegex(ValueError, "max-running-requests"):
+                    hook.validate_mega_moe_token_budget(None, arch, **kwargs)
+
+    def test_prefill_budget_includes_graphs_max_tokens_cp_and_dp(self):
+        for arch in fp8.CHANNELWISE_FP8_ARCHS:
+            cfg = args(disaggregation_mode="prefill", max_prefill_tokens=128)
+            with patch.object(hook, "resolving_view", return_value=cfg):
+                with self.assertRaisesRegex(ValueError, "required_per_rank=128"):
+                    hook.validate_mega_moe_token_budget(
+                        None, arch, ppu_channelwise_fp8=True
+                    )
+                cfg.enable_prefill_cp, cfg.attn_cp_size = True, 2
+                hook.validate_mega_moe_token_budget(
+                    None, arch, ppu_channelwise_fp8=True
+                )
+                cfg.enable_prefill_cp, cfg.attn_cp_size = False, 1
+                cfg.max_prefill_tokens = 32
+                cfg.cuda_graph_config.prefill = NS(backend="full", max_bs=129, bs=[256])
+                with self.assertRaisesRegex(ValueError, "256"):
+                    hook.validate_mega_moe_token_budget(
+                        None, arch, ppu_channelwise_fp8=True
+                    )
+                cfg.cuda_graph_config.prefill = NS(backend="disabled", max_bs=0, bs=[])
+                cfg.attn_dp_size, cfg.tp_size = 2, 4
+                cfg.max_prefill_tokens = 64
+                hook.validate_mega_moe_token_budget(
+                    None, arch, ppu_channelwise_fp8=True
+                )
+                cfg.max_prefill_tokens = 65
+                with self.assertRaisesRegex(ValueError, "required_per_rank=66"):
+                    hook.validate_mega_moe_token_budget(
+                        None, arch, ppu_channelwise_fp8=True
+                    )
+
+    def test_minimax_and_glm_mask_inputs_routes_shared_output_and_idle(self):
+        from sglang.srt.models.minimax_m3 import MiniMaxM3MoE
+
+        self.stack.enter_context(
+            patch(
+                "sglang.srt.hardware_backend.sail.moe.mega_moe.get_exec",
+                return_value=NS(moe=NS(enable_eplb=False)),
+            )
+        )
+        self.fp8_apis()
+        experts = self.experts()
+        experts._minimax_activation = "swigluoai"
+        experts.moe_runner_config = NS(swiglu_limit=10.0)
+        shared_inputs = []
+
+        def shared(x):
+            shared_inputs.append(x.clone())
+            return torch.ones_like(x)
+
+        topk = Mock(
+            return_value=NS(
+                topk_ids=torch.zeros(3, 2, dtype=torch.int32),
+                topk_weights=torch.ones(3, 2),
+            )
+        )
+        moe = NS(
+            experts=experts,
+            config=NS(
+                hidden_size=256,
+                intermediate_size=128,
+                moe_intermediate_size=128,
+                num_experts_per_tok=2,
+                swiglu_alpha=1.7,
+                swiglu_limit=10.0,
+            ),
+            alt_stream=None,
+            shared_experts=object(),
+            _forward_shared_experts=shared,
+            _compute_router_logits=lambda x: torch.zeros(x.shape[0], 2),
+            topk=topk,
+            trtllm_decode_with_mega_moe=False,
+            layer_id=0,
+            _add_shared=lambda y, s, forked: y + s if s is not None else y,
+            mega_shared_l1_weights=None,
+            mega_shared_l2_weights=None,
+            num_fused_shared_experts=0,
+            is_hash=False,
+            gate=lambda x, **kw: torch.zeros(x.shape[0], 2),
+            routed_scaling_factor_fused_in_topk=False,
+            routed_scaling_factor=2.0,
+        )
+        batch = NS(
+            num_token_non_padded=torch.tensor(2),
+            moe_num_token_non_padded=lambda: torch.tensor(2),
+        )
+        x = torch.ones(3, 256, dtype=torch.bfloat16)
+        x[2].fill_(float("nan"))
+        minimax = MiniMaxM3MoE.forward_mega_moe(moe, x, batch)
+        self.assertTrue(torch.isfinite(shared_inputs[-1]).all())
+        self.assertEqual(shared_inputs[-1][2].count_nonzero().item(), 0)
+        torch.testing.assert_close(minimax[:2], torch.full_like(minimax[:2], 4.25))
+        self.assertEqual(minimax[2].count_nonzero().item(), 0)
+        self.assertEqual(
+            self.dg.fp8_fp8_mega_moe.call_args.kwargs["activation_alpha"], 1.7
+        )
+        with patch.object(sail, "should_use_mega_gate", return_value=False):
+            glm = mega_moe.forward_mega_moe(moe, x, batch)
+        torch.testing.assert_close(glm[:2], torch.full_like(glm[:2], 7.5))
+        self.assertEqual(glm[2].count_nonzero().item(), 0)
+        dispatch = self.dg.mega_moe_pre_dispatch.call_args
+        self.assertTrue(torch.all(dispatch.args[1][2] == -1))
+        self.assertTrue(torch.all(dispatch.args[2][2] == 0))
+        self.assertTrue(torch.isfinite(dispatch.args[0]).all())
+        batch.num_token_non_padded = torch.tensor(0)
+        idle = MiniMaxM3MoE.forward_mega_moe(moe, x[:0], batch)
+        self.assertEqual(idle.shape, (0, 256))
+        self.assertEqual(self.dg.fp8_fp8_mega_moe.call_args.args[0].shape, (1, 256))
+        self.assertEqual(
+            self.dg.mega_moe_pre_dispatch.call_args.kwargs["num_tokens"], 0
+        )
+
+    def test_deepseek_loader_validates_before_cast_and_before_post_load(self):
+        from sglang.srt.models import deepseek_v4
+
+        prefix = "model.layers.0.mlp.experts"
+        params = {}
+        for suffix in (
+            "w13_weight",
+            "w2_weight",
+            "w13_weight_scale",
+            "w2_weight_scale",
+        ):
+            parameter = torch.nn.Parameter(torch.empty(1), requires_grad=False)
+            parameter.weight_loader = Mock()
+            params[f"{prefix}.{suffix}"] = parameter
+        stub = NS(
+            model=NS(start_layer=0, end_layer=1, layers=[]),
+            config=NS(
+                n_routed_experts=1,
+                num_hidden_layers=1,
+                model_type="deepseek_v41",
+                moe_intermediate_size=4,
+                hidden_size=8,
+            ),
+            num_fused_shared_experts=0,
+            num_layers=1,
+            vision=None,
+            wo_a_fp8=True,
+            use_npu_arch35_mxfp8_wo_a=False,
+            quant_config=W8A8Int8Config({}),
+            named_parameters=params.items,
+            remap_weight_name_to_dpsk_hf_format=lambda name, **kw: name,
+            pp_group=NS(is_first_rank=True, is_last_rank=True),
+            post_load_weights=Mock(),
+            _prewarm_mhc_kernels=Mock(),
+        )
+        weights = []
+        for projection, shape in (
+            ("gate_proj", (4, 8)),
+            ("up_proj", (4, 8)),
+            ("down_proj", (8, 4)),
+        ):
+            name = f"{prefix}.0.{projection}"
+            weights.extend(
+                [
+                    (f"{name}.weight", torch.ones(shape, dtype=torch.int8)),
+                    (f"{name}.weight_scale", torch.ones(shape[0])),
+                ]
+            )
+        with patch.object(int8, "selected", return_value=True):
+            with self.assertRaisesRegex(ValueError, "INT8 weight"):
+                deepseek_v4.DeepseekV4ForCausalLM.load_weights(
+                    stub, [(weights[0][0], weights[0][1].bfloat16()), *weights[1:]]
+                )
+            params[f"{prefix}.w13_weight"].weight_loader.assert_not_called()
+            with self.assertRaisesRegex(ValueError, "missing expert shards"):
+                deepseek_v4.DeepseekV4ForCausalLM.load_weights(stub, weights[:-1])
+            stub.post_load_weights.assert_not_called()
+            deepseek_v4.DeepseekV4ForCausalLM.load_weights(stub, weights)
+        stub.post_load_weights.assert_called_once()
+        self.assertTrue(params[f"{prefix}.w13_weight"]._sm80_int8_checkpoint_validated)
+        self.assertEqual(
+            params[f"{prefix}.w2_weight_scale"].weight_loader.call_args.args[1].shape,
+            (8, 1),
+        )
+
+    def test_model_config_initialization_defers_only_sail_sm80_layout(self):
+        from sglang.srt.configs import model_config as mc
+
+        class InitializationComplete(Exception):
+            pass
+
+        for is_sail, sm, quant in (
+            (True, 80, "w8a8_int8"),
+            (True, 80, None),
+            (True, 89, "w8a8_int8"),
+            (False, 80, "w8a8_int8"),
+        ):
+            events = []
+            hf = mc.PretrainedConfig(
+                architectures=["DeepseekV4ForCausalLM"],
+                model_type="deepseek_v41",
+                vision_n_layers=0,
+                n_group=8,
+                topk_group=4,
+                quantization_config={},
+            )
+            instance = object.__new__(mc.ModelConfig)
+
+            def resolve(config):
+                events.append("resolve")
+                config.quantization = quant
+
+            def probe(path):
+                events.append("probe")
+                return True
+
+            with ExitStack() as stack:
+                stack.enter_context(override_platform(is_sail=is_sail, device_sm=sm))
+                stack.enter_context(
+                    patch("sglang.srt.utils.is_sail", return_value=is_sail)
+                )
+                stack.enter_context(
+                    patch("sglang.srt.utils.get_device_sm", return_value=sm)
+                )
+                stack.enter_context(patch.object(mc, "get_config", return_value=hf))
+                stack.enter_context(
+                    patch.object(mc, "get_hf_text_config", side_effect=lambda cfg: cfg)
+                )
+                stack.enter_context(
+                    patch.object(mc, "get_generation_config", return_value=NS())
+                )
+                stack.enter_context(
+                    patch.object(
+                        mc, "_get_and_verify_dtype", return_value=torch.bfloat16
+                    )
+                )
+                stack.enter_context(
+                    patch(
+                        "sglang.srt.configs.deepseek_v4.try_detect_fp4_experts",
+                        side_effect=probe,
+                    )
+                )
+                stack.enter_context(envs.SGLANG_DSV4_FP4_EXPERTS.override(None))
+                stack.enter_context(envs.SGLANG_DSV4_FP4_DEQUANT.override(False))
+                for name in (
+                    "_validate_quantize_and_serve_config",
+                    "_maybe_pull_model_for_runai",
+                    "_maybe_pull_model_tokenizer_from_remote",
+                    "_config_draft_model",
+                    "_derive_multimodal_cuda_graph_support",
+                    "_derive_context_length",
+                    "_derive_model_shapes",
+                    "_derive_hybrid_model",
+                ):
+                    stack.enter_context(patch.object(mc.ModelConfig, name))
+                stack.enter_context(
+                    patch.object(
+                        mc.ModelConfig, "_get_sliding_window_size", return_value=None
+                    )
+                )
+                stack.enter_context(
+                    patch.object(mc.ModelConfig, "_verify_quantization", resolve)
+                )
+                # Stop after real initialization, before unrelated EOS/sampling setup.
+                stack.enter_context(
+                    patch.object(
+                        mc.ModelConfig,
+                        "_get_hf_eos_token_id",
+                        side_effect=InitializationComplete,
+                    )
+                )
+                with self.assertRaises(InitializationComplete):
+                    mc.ModelConfig.__init__(
+                        instance, "/checkpoint", enable_multimodal=False
+                    )
+            expected = (
+                (["resolve"] if quant == "w8a8_int8" else ["resolve", "probe"])
+                if is_sail and sm == 80
+                else ["probe", "resolve"]
+            )
+            self.assertEqual(events, expected)
+            self.assertEqual(instance.is_fp4_experts, expected != ["resolve"])
+            self.assertEqual(instance.hf_config.topk_group, 8)
+
+    def test_isolation_projection_keeps_cuda_changes_and_rejects_active_state(self):
+        verifier = runpy.run_path(
+            str(
+                Path(__file__).resolve().parents[3]
+                / "test/manual/moe/verify_sail_megamoe_isolation.py"
+            )
+        )
+        gate = verifier["CudaProjection"]
+        projection = verifier["MigrationProjection"]
+
+        def projected(source):
+            return projection().visit(gate().visit(ast.parse(source)))
+
+        original = "def run():\n    cuda_kernel()\n"
+        guarded = (
+            "def run():\n    if get_platform().is_sail:\n"
+            "        ppu_kernel()\n    else:\n        cuda_kernel()\n"
+        )
+        self.assertEqual(ast.dump(projected(original)), ast.dump(projected(guarded)))
+        self.assertNotEqual(
+            ast.dump(projected(original)),
+            ast.dump(
+                projected(guarded.replace("cuda_kernel()", "wrong_cuda_kernel()"))
+            ),
+        )
+        for source in (
+            "def run():\n    self.use_ppu_mega_moe = True\n",
+            "def run():\n    valid_rows = torch.ones(1)\n",
+            "def run():\n    validate_mega_moe_token_budget(None, 'x', ppu_channelwise_fp8=True)\n",
+        ):
+            with self.assertRaises(AssertionError):
+                projected(source)
+
+    def test_non_sail_quantization_shape_and_budget_are_unchanged(self):
+        with (
+            override_platform(is_sail=False),
+            patch.object(mega_moe, "_is_sail", False),
+        ):
+            with self.assertRaises(ValueError):
+                mega_moe.check_mega_moe_shapes(256, 128, "fp8xfp8")
+            mega_moe.check_mega_moe_shapes(512, 128, "fp8xfp8")
+            cfg = args(max_running_requests=None)
+            with patch.object(hook, "resolving_view", return_value=cfg):
+                hook.validate_mega_moe_token_budget(
+                    None, "MiniMaxM3SparseForCausalLM", ppu_channelwise_fp8=True
+                )
+            with patch.object(fp8_scheme, "_is_sail", False):
+                from compressed_tensors.quantization import QuantizationArgs
+
+                method = fp8_scheme.CompressedTensorsW8A8Fp8MoE(
+                    QuantizationArgs(num_bits=8, type="float", strategy="channel"),
+                    QuantizationArgs(
+                        num_bits=8, type="float", strategy="token", dynamic=True
+                    ),
+                )
+                self.assertFalse(hasattr(method, "use_ppu_mega_moe"))
+
+
+if __name__ == "__main__":
+    unittest.main()
