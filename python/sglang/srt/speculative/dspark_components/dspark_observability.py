@@ -18,8 +18,8 @@ from sglang.kernels.ops.speculative.dflash import (
 from sglang.srt.environ import envs
 from sglang.srt.kv_canary.runner.future_tensor import FutureTensors
 from sglang.srt.runtime_context import get_parallel
+from sglang.srt.sampling.sampling_batch_info import SamplingFacts
 from sglang.srt.sampling.sampling_params import TOP_K_ALL
-from sglang.srt.sampling.sampling_pipeline import VerifyRoute
 from sglang.srt.speculative.dspark_components.dspark_block_accept_estimator import (
     create_block_accept_estimate_recorder,
 )
@@ -830,11 +830,11 @@ class DsparkStepObservers:
         draft_tokens: torch.Tensor,
         draft_block,
         sampling_info,
-        route: VerifyRoute,
-        correct_len: torch.Tensor,
+        facts: SamplingFacts,
+        num_correct_drafts: torch.Tensor,
         cap_trim_lens: torch.Tensor,
-        bonus: torch.Tensor,
-        commit_lens: torch.Tensor,
+        bonus_tokens: torch.Tensor,
+        accept_lens: torch.Tensor,
         verify_token_budget: Optional[int],
         req_pool_indices: torch.Tensor,
         verify_tier_num_tokens: int,
@@ -869,22 +869,16 @@ class DsparkStepObservers:
                 draft_temperatures=draft_block.temperatures,
                 greedy_mask=draft_block.greedy_mask,
                 target_logits=target_logits,
-                target_temperatures=(
-                    sampling_info.temperatures
-                    if sampling_info is not None
-                    else draft_block.temperatures
-                ),
+                target_temperatures=sampling_info.temperatures,
                 truncated_sampling_mask=(
                     (sampling_info.top_ks != TOP_K_ALL)
                     | (sampling_info.top_ps != 1.0)
                     | (sampling_info.min_ps > 0)
-                    if sampling_info is not None
-                    else None
                 ),
-                logits_adjustments_are_noop=not route.adjusts_logits,
-                correct_len=correct_len,
+                logits_adjustments_are_noop=not facts.edits_logits,
+                correct_len=num_correct_drafts,
                 cap_trim_lens=cap_trim_lens,
-                bonus=bonus,
+                bonus=bonus_tokens,
                 prefix_lens=prefix_lens,
                 layout=layout,
             )
@@ -924,10 +918,10 @@ class DsparkStepObservers:
                     req_pool_indices=req_pool_indices,
                     prefix_lens=prefix_lens,
                     draft_tokens=draft_tokens,
-                    bonus_tokens=bonus,
-                    correct_len=correct_len,
+                    bonus_tokens=bonus_tokens,
+                    correct_len=num_correct_drafts,
                     cap_trim_lens=cap_trim_lens,
-                    commit_lens=commit_lens,
+                    commit_lens=accept_lens,
                     rids=[req.rid for req in reqs],
                 )
             )

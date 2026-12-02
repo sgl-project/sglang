@@ -15,7 +15,6 @@
 
 from __future__ import annotations
 
-import importlib
 import logging
 import os
 import platform
@@ -47,6 +46,7 @@ __all__ = [
     "is_xpu",
     "register_xpu_device_properties_for_dynamo",
     "is_npu",
+    "is_mlu",
     "is_host_cpu_x86",
     "is_host_cpu_arm64",
     "is_cpu",
@@ -299,6 +299,15 @@ is_blackwell = is_blackwell_supported
 
 
 @lru_cache(maxsize=1)
+def is_integrated_gpu() -> bool:
+    """True when the GPU's memory is host memory (GB10 / DGX Spark). A
+    Grace-coupled discrete GPU (GH200, GB200) reports False."""
+    if not is_cuda():
+        return False
+    return bool(torch.cuda.get_device_properties(0).is_integrated)
+
+
+@lru_cache(maxsize=1)
 def is_sm120_supported() -> bool:
     return _check_cuda_device_version(
         device_capability_majors=[12], cuda_version=(12, 8)
@@ -390,14 +399,13 @@ def xpu_has_xmx_support():
 
 
 @lru_cache(maxsize=1)
-def is_flashinfer_available():
-    """
-    Check whether flashinfer is available.
-    As of Oct. 6, 2024, it is only available on NVIDIA GPUs.
-    """
-    if not get_bool_env_var("SGLANG_IS_FLASHINFER_AVAILABLE", default="true"):
-        return False
-    return importlib.util.find_spec("flashinfer") is not None and is_cuda()
+def is_flashinfer_available() -> bool:
+    """Check whether FlashInfer is enabled, supported, and installed."""
+    return (
+        get_bool_env_var("SGLANG_IS_FLASHINFER_AVAILABLE", default="true")
+        and current_platform.capabilities.supports_flashinfer
+        and find_spec("flashinfer") is not None
+    )
 
 
 def is_nvidia_cublas_version_ge_12_9():
@@ -1315,7 +1323,9 @@ def get_compiler_backend(mode=None) -> str:
 
 
 def set_cuda_arch():
-    if is_flashinfer_available():
+    if (
+        current_platform.is_cuda() or current_platform.is_sail()
+    ) and is_flashinfer_available():
         capability = torch.cuda.get_device_capability()
         arch = f"{capability[0]}.{capability[1]}"
         os.environ["FLASHINFER_CUDA_ARCH_LIST"] = (
