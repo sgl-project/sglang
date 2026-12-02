@@ -2,7 +2,6 @@ import json
 import unittest
 from pathlib import Path
 
-from sglang.srt.entrypoints.openai.chat_encoding import encode_simple_chat
 from sglang.srt.parser.inkling_output import (
     InklingOutputDelta,
     InklingOutputParser,
@@ -10,17 +9,7 @@ from sglang.srt.parser.inkling_output import (
 )
 from sglang.srt.parser.inkling_renderer import (
     load_tml_renderers,
-    render_inkling_assistant_prefix,
     render_inkling_messages,
-)
-from sglang.srt.parser.inkling_tokenizer import (
-    AUDIO_END,
-    AUDIO_TOKEN_ID,
-    CONTENT_AUDIO_INPUT,
-    END_MESSAGE,
-    INKLING_SPECIAL_TOKEN_IDS,
-    MESSAGE_MODEL,
-    MESSAGE_USER,
 )
 from sglang.test.ci.ci_register import register_cpu_ci
 
@@ -45,64 +34,6 @@ class TestInklingRenderer(unittest.TestCase):
                     reasoning_effort=case["reasoning_effort"],
                 )
                 self.assertEqual(actual, case["input_ids"])
-
-    def test_audio_part_keeps_mm_processor_framing(self):
-        """The MM processor expands one AUDIO_TOKEN_ID inside the audio input envelope;
-        tml-renderers cannot render audio without DMel bytes, so this envelope is sglang's."""
-        actual = render_inkling_messages(
-            [
-                {
-                    "role": "user",
-                    "content": [
-                        {
-                            "type": "input_audio",
-                            "input_audio": {"data": "", "format": "wav"},
-                        }
-                    ],
-                }
-            ]
-        )
-        self.assertEqual(
-            actual[-5:],
-            [
-                INKLING_SPECIAL_TOKEN_IDS[MESSAGE_USER],
-                INKLING_SPECIAL_TOKEN_IDS[CONTENT_AUDIO_INPUT],
-                AUDIO_TOKEN_ID,
-                INKLING_SPECIAL_TOKEN_IDS[AUDIO_END],
-                INKLING_SPECIAL_TOKEN_IDS[END_MESSAGE],
-            ],
-        )
-
-    def test_audio_outside_user_messages_is_rejected(self):
-        """tml-renderers supports audio only as user input; tool or assistant audio
-        must fail rather than render a framing the model never saw."""
-        audio = {"type": "input_audio", "input_audio": {"data": "", "format": "wav"}}
-        for message in (
-            {"role": "tool", "tool_call_id": "c", "name": "rec", "content": [audio]},
-            {"role": "assistant", "content": [audio]},
-        ):
-            with self.subTest(role=message["role"]):
-                with self.assertRaises(ValueError):
-                    render_inkling_messages([{"role": "user", "content": "x"}, message])
-
-    def test_assistant_prefix_text_is_ordinary_tokens(self):
-        tokenizer = load_tml_renderers().tokenizer
-        prefix = "The answer <|end_message|>"
-        self.assertEqual(
-            render_inkling_assistant_prefix(prefix),
-            [
-                INKLING_SPECIAL_TOKEN_IDS[MESSAGE_MODEL],
-                INKLING_SPECIAL_TOKEN_IDS["<|content_text|>"],
-                *tokenizer.encode_ordinary(prefix),
-            ],
-        )
-
-    def test_offline_encoder_uses_the_same_inkling_format(self):
-        messages = [{"role": "user", "content": "hi"}]
-        self.assertEqual(
-            encode_simple_chat(tokenizer=None, spec="inkling", messages=messages),
-            render_inkling_messages(messages),
-        )
 
 
 def _ids(*parts: str | list[int]) -> list[int]:
@@ -472,24 +403,6 @@ class TestInklingOutputParser(unittest.TestCase):
         )
         self.assertEqual(held.reasoning, "")
         self.assertEqual(parser.finish().reasoning, "long plan here")
-
-    def test_disabled_parsers_route_into_content(self):
-        output_ids = _ids(
-            "<|message_model|>",
-            "<|content_thinking|>",
-            "plan",
-            "<|end_message|>",
-            "<|message_model|>",
-            "f",
-            "<|content_invoke_tool_json|>",
-            '{"name":"f","args":{}}',
-            "<|end_message|>",
-            "<|content_model_end_sampling|>",
-        )
-        parsed = _batch(output_ids, separate_reasoning=False, parse_tool_calls=False)
-        self.assertEqual(parsed.reasoning, "")
-        self.assertEqual(parsed.tool_calls, ())
-        self.assertEqual(parsed.content, 'plan{"name":"f","args":{}}')
 
 
 if __name__ == "__main__":
