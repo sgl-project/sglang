@@ -54,6 +54,13 @@ def run_resolution_pipeline(server_args: Any) -> None:
 
     run_hook(validate_removed_options, server_args)
 
+    from sglang.srt.arg_groups.speculative_hook import (
+        normalize_speculative_algorithm,
+    )
+
+    # Before any reader of speculative_algorithm: NONE means no speculative decoding.
+    run_hook(normalize_speculative_algorithm, server_args)
+
     from sglang.srt.arg_groups.mega_moe_hook import handle_mega_moe
 
     run_hook(handle_mega_moe, server_args)
