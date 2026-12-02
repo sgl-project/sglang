@@ -9,8 +9,8 @@ scans the vocabulary in the chain sampler. Here instead:
    its raw logits shard as int32 (value bits, global id) pairs, which the caller
    all-gathers rank-major;
 2. ``merge_shard_topk``: softcap the ``world * W`` candidates as
-   ``gathered_softcap_logits`` does, sort by (value desc, id asc), keep the first
-   ``max_top_k`` and the row argmax (lowest id among maxima, as ``torch.argmax``);
+   ``gathered_softcap_logits`` does, sort by (value desc, id asc) and keep the
+   first ``max_top_k``;
 3. ``sparse_chain_speculative_sampling``: the accept rule and residual resample of
    ``chain_speculative_sampling_triton`` with p the softmax over the row's kept
    top-k and q looked up in the selector's candidates.
@@ -64,7 +64,6 @@ def _merge_support_kernel(
     gathered_ptr,  # [world, rows, 2W] int32
     sup_vals_ptr,  # [rows, K_BLOCK] fp32, softcapped, sorted desc
     sup_ids_ptr,  # [rows, K_BLOCK] int32
-    argmax_ptr,  # [rows] int64
     num_rows,
     softcap,
     W: tl.constexpr,
@@ -101,8 +100,6 @@ def _merge_support_kernel(
     keep = offs < K_BLOCK
     tl.store(sup_vals_ptr + row * K_BLOCK + offs, out_vals, mask=keep)
     tl.store(sup_ids_ptr + row * K_BLOCK + offs, out_ids, mask=keep)
-    first = tl.sum(tl.where(offs == 0, out_ids, 0))
-    tl.store(argmax_ptr + row, first.to(tl.int64))
 
 
 @triton.jit
@@ -263,24 +260,22 @@ def pack_shard_topk(
 
 def merge_shard_topk(
     gathered: torch.Tensor, *, world: int, softcap: float, max_top_k: int
-) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+) -> Tuple[torch.Tensor, torch.Tensor]:
     """Top-``max_top_k`` support of the full softcapped rows from the rank-major
     all-gather ``[world * rows, 2W]`` of ``pack_shard_topk``.
 
-    Returns ``(sup_vals [rows, K] fp32 sorted desc, sup_ids [rows, K] int32,
-    argmax [rows] int64)``; columns ``>= max_top_k`` are padding.
+    Returns ``(sup_vals [rows, K] fp32 sorted desc, sup_ids [rows, K] int32)``;
+    columns ``>= max_top_k`` are padding.
     """
     rows = gathered.shape[0] // world
     w = gathered.shape[1] // 2
     k_block = max(16, triton.next_power_of_2(max_top_k))
     sup_vals = torch.empty((rows, k_block), dtype=torch.float32, device=gathered.device)
     sup_ids = torch.empty((rows, k_block), dtype=torch.int32, device=gathered.device)
-    argmax = torch.empty((rows,), dtype=torch.int64, device=gathered.device)
     _merge_support_kernel[(rows,)](
         gathered,
         sup_vals,
         sup_ids,
-        argmax,
         rows,
         softcap,
         W=w,
@@ -288,7 +283,7 @@ def merge_shard_topk(
         N_BLOCK=triton.next_power_of_2(world * w),
         K_BLOCK=k_block,
     )
-    return sup_vals, sup_ids, argmax
+    return sup_vals, sup_ids
 
 
 def sparse_chain_speculative_sampling(

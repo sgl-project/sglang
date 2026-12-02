@@ -181,14 +181,13 @@ def _check_parity(*, world, bs, top_ks, temperature, trials, seed, **case_kw):
         for other in supports[1:]:
             for a, b in zip(supports[0], other):
                 torch.testing.assert_close(a, b, rtol=0, atol=0)
-        sup_vals, _, argmax = supports[0]
+        sup_vals, _ = supports[0]
         full = _dense_full_logits(raw, world)
         k = draft_input.max_top_k
         # The merged support is the top-k of the full softcapped rows, sorted desc.
         torch.testing.assert_close(
             sup_vals[:, :k], torch.topk(full, k, dim=-1).values, rtol=0, atol=0
         )
-        torch.testing.assert_close(argmax, torch.argmax(full, dim=-1), rtol=0, atol=0)
 
         torch.cuda.manual_seed(1000 + t)
         with mock.patch.object(dflash_utils, "radix_topk", _topk_lowest_id_ties):

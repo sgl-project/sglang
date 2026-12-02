@@ -3749,12 +3749,13 @@ class DFlashWorkerV2(BaseSpecWorker):
                 logits_shard=logits,
                 max_top_k=draft_input.max_top_k,
             )
-            # The support's argmax is the full row's torch.argmax, for
-            # simulated acceptance; nothing on this path reads the dense logits.
-            target_predict = sparse_support[2].view(bs, int(self.block_size))
+            if SIMULATE_ACC_LEN > 0 and SIMULATE_ACC_TOKEN_MODE == "real-draft-token":
+                target_predict = target_lp.deferred_argmax(logits).view(
+                    bs, int(self.block_size)
+                )
         accept = self._accept_block(
             candidates=draft_tokens,
-            next_token_logits=None if target_predict is not None else logits,
+            next_token_logits=None if argmax_on_shard or sparse_on_shard else logits,
             sampling_info=info,
             draft_input=draft_input,
             prefix_lens=prefix_lens,

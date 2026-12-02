@@ -773,7 +773,7 @@ def test_sparse_verify_is_built_only_where_it_can_run(case, expected, monkeypatc
 
 
 def test_sparse_support_samples_even_with_a_resolved_argmax(monkeypatch):
-    """The sparse path also hands over the support's argmax as target_predict, which
+    """Real-draft-token simulation also hands the sparse path a resolved argmax, which
     alone means a greedy accept; the support must still route to the sampled accept,
     whose decision syncs like the dense selector accept's."""
     from sglang.srt.speculative import dflash_worker_v2 as worker_mod

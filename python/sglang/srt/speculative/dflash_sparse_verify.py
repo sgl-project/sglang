@@ -32,8 +32,7 @@ logger = logging.getLogger(__name__)
 # tp_size * next_power_of_2(top_k + 16) keys.
 _SPARSE_VERIFY_MAX_TOP_K = 64
 
-# merge_shard_topk's (values, ids, argmax) of the full softcapped verify rows.
-SparseSupport = Tuple[torch.Tensor, torch.Tensor, torch.Tensor]
+SparseSupport = Tuple[torch.Tensor, torch.Tensor]
 
 
 class DFlashSparseVerify:
@@ -154,7 +153,7 @@ class DFlashSparseVerify:
                 max_top_k=top_k,
                 col_offset=tp_group.rank_in_group * shard_width,
             )
-            sup_vals, sup_ids, _ = merge_shard_topk(
+            sup_vals, sup_ids = merge_shard_topk(
                 local.repeat(self._tp_size, 1),
                 world=self._tp_size,
                 softcap=self._softcap,
@@ -190,7 +189,7 @@ class DFlashSparseVerify:
     ) -> Tuple[torch.Tensor, torch.Tensor]:
         """The dense selector accept's (accept_len, bonus) on the merged support."""
         bs, block = candidates.shape
-        sup_vals, sup_ids, _ = support
+        sup_vals, sup_ids = support
         # The dense path's two draws, same shapes and order, so the RNG stream
         # continues as it would there.
         uniform_samples = torch.rand(
