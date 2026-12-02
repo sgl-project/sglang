@@ -180,6 +180,8 @@ class MLPSyncBatchInfo:
     drain_state: int = 0
     # Upper bound of the longest sequence in this rank's decode step (0 without one).
     decode_graph_max_seq_len: int = 0
+    # 1 unless this rank's batch holds a non-greedy request (an idle rank does not vote).
+    draft_all_greedy: int = 1
 
     # some gathered elements
     tp0_info_cpu: torch.Tensor = None
@@ -190,6 +192,7 @@ class MLPSyncBatchInfo:
     global_num_tokens_for_logprob: list[int] = None
     global_attention_pairs: list[int] = None
     global_decode_graph_max_seq_len: Optional[int] = None
+    global_draft_all_greedy: Optional[bool] = None
     tbo_split_seq_index: torch.Tensor = None
     global_forward_mode: int = None
     dp_cooperation_info: Optional[DPCooperationInfo] = None
@@ -213,6 +216,7 @@ class MLPSyncBatchInfo:
                 int(self.is_shutting_down),
                 self.drain_state,
                 self.decode_graph_max_seq_len,
+                self.draft_all_greedy,
                 # Read as the last column; new fields go before it.
                 int(departure_pending()),
             ],
@@ -237,6 +241,7 @@ class MLPSyncBatchInfo:
                 0,  # is_shutting_down
                 DRAIN_STATE_NO_LISTENER,  # drain_state
                 0,  # decode_graph_max_seq_len
+                1,  # draft_all_greedy
                 0,  # departure_pending: an absent slot cannot post an mlp_sync.
             ],
             device=device,
@@ -254,6 +259,7 @@ class MLPSyncBatchInfo:
         self.global_num_tokens_for_logprob = [self.num_tokens_for_logprob]
         self.global_attention_pairs = [self.attention_pairs]
         self.global_decode_graph_max_seq_len = self.decode_graph_max_seq_len
+        self.global_draft_all_greedy = bool(self.draft_all_greedy)
         self.any_health_check = self.is_health_check
         self.any_shutting_down = self.is_shutting_down
         if _ENABLE_METRICS_DP_ATTENTION:
@@ -346,6 +352,7 @@ class MLPSyncBatchInfo:
         self.global_attention_pairs = tp0_info_cpu[:, 10].tolist()
         self.any_shutting_down = bool(tp0_info_cpu[:, 11].max())
         self.global_decode_graph_max_seq_len = int(tp0_info_cpu[:, 13].max())
+        self.global_draft_all_greedy = bool(tp0_info_cpu[:, 14].min())
         self.sync_wait_seconds = time.perf_counter() - sync_start
         if _ENABLE_METRICS_DP_ATTENTION:
             self.dp_cooperation_info = DPCooperationInfo.create(
@@ -396,6 +403,9 @@ def _update_gather_batch(
         batch.global_forward_mode = mlp_sync_info.global_forward_mode
     batch.dp_decode_graph_max_seq_len = (
         None if skip_global_metadata else mlp_sync_info.global_decode_graph_max_seq_len
+    )
+    batch.dp_draft_all_greedy = (
+        None if skip_global_metadata else mlp_sync_info.global_draft_all_greedy
     )
 
     # Check forward mode for cuda graph
@@ -573,6 +583,16 @@ def _local_decode_graph_max_seq_len(
         else max(max_speculative_num_draft_tokens() or 0, 1)
     )
     return max(req.seqlen for req in local_batch.reqs) + 2 * step_width
+
+
+def _local_draft_all_greedy(local_batch: Optional[ScheduleBatch]) -> int:
+    """Whether every request of this rank's batch is greedy; a rank without requests does
+    not vote, so the gathered minimum is the busy ranks' agreement. Read from the
+    requests: `sampling_info.facts` is only refreshed at launch, after this sync."""
+    if local_batch is None:
+        return 1
+    # top_k 1 is greedy (SamplingParams maps temperature 0 to it), as SamplingFacts.
+    return int(all(req.sampling_params.top_k <= 1 for req in local_batch.reqs))
 
 
 class DPSyncWaitCarry:
@@ -786,6 +806,7 @@ def prepare_mlp_sync_batch_raw(
         decode_graph_max_seq_len=_local_decode_graph_max_seq_len(
             local_batch, model_runner.spec_algorithm
         ),
+        draft_all_greedy=_local_draft_all_greedy(local_batch),
     )
 
     if num_dp_ranks == 1:

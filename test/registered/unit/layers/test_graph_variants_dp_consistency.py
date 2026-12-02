@@ -106,21 +106,40 @@ class TestDsaGraphVariantsUnderDP(CustomTestCase):
             )
 
 
-class TestLengthKeyedVariantsUnderDP(CustomTestCase):
-    def test_seq_len_buckets_follow_the_bound(self):
-        variants = gv.SeqLenBucketGraphVariants(
-            graph_limits=(("p1", 4096), ("p4", 16384)), fallback_label="pmax"
+class TestDraftSamplingVariantUnderDP(CustomTestCase):
+    """Under rejection sampling the draft graphs come in a greedy and a sampling
+    variant; under attention DP every rank replays the one the MLP sync agreed on,
+    so a greedy or idle rank next to a sampling peer takes the sampling graph."""
+
+    def _variant(self, *, dp_all_greedy, local_all_greedy):
+        from sglang.srt.speculative import eagle_draft_cuda_graph_runner as runner
+
+        sampling_info = (
+            None
+            if local_all_greedy is None
+            else SimpleNamespace(facts=SimpleNamespace(all_greedy=local_all_greedy))
         )
-        decode = ForwardMode.DECODE
+        batch = SimpleNamespace(
+            dp_draft_all_greedy=dp_all_greedy, sampling_info=sampling_info
+        )
+        spec = SimpleNamespace(speculative_use_rejection_sampling=True)
+        with patch.object(runner, "get_spec", return_value=spec):
+            return runner.EAGLEDraftCudaGraphRunner._sampling_variant(None, batch)
+
+    def test_greedy_and_idle_ranks_follow_a_sampling_peer(self):
+        self.assertIsNone(self._variant(dp_all_greedy=False, local_all_greedy=True))
+        self.assertIsNone(self._variant(dp_all_greedy=False, local_all_greedy=None))
+
+    def test_idle_rank_follows_all_greedy_peers(self):
         self.assertEqual(
-            variants.select(_batch(decode, 4096, torch.tensor([20000]))), "p1"
+            self._variant(dp_all_greedy=True, local_all_greedy=None), "greedy"
         )
-        self.assertEqual(variants.select(_batch(decode, 5000, torch.tensor([7]))), "p4")
+
+    def test_without_the_sync_the_local_batch_decides(self):
         self.assertEqual(
-            variants.select(_batch(decode, 99999, torch.tensor([7]))), "pmax"
+            self._variant(dp_all_greedy=None, local_all_greedy=True), "greedy"
         )
-        self.assertEqual(variants.select(_batch(ForwardMode.IDLE, 0)), "p1")
-        self.assertEqual(variants.select(_batch(decode, None, torch.tensor([7]))), "p1")
+        self.assertIsNone(self._variant(dp_all_greedy=None, local_all_greedy=None))
 
 
 class TestMLPSyncDecodeBound(CustomTestCase):
@@ -215,16 +234,60 @@ class TestMLPSyncDecodeBound(CustomTestCase):
         )
         self.assertEqual(local(extend, eagle), 0)
 
+    def test_gathered_draft_all_greedy_is_the_minimum_over_ranks(self):
+        for votes, expected in (((1, 0, 1, 1), False), ((1, 1, 1, 1), True)):
+            infos = [
+                dataclasses.replace(self._info(0), draft_all_greedy=v) for v in votes
+            ]
+            rows = torch.cat([i._get_local_tensor("cpu") for i in infos])
+            info = dataclasses.replace(infos[0], num_dp_ranks=len(votes))
+
+            def exchange(flat, local, group, rows=rows):
+                flat.copy_(rows)
+
+            parallel = SimpleNamespace(
+                tp_group=SimpleNamespace(
+                    active_ranks_cpu=torch.ones(len(votes), dtype=torch.int32)
+                )
+            )
+            with (
+                patch.object(dp_attn, "exchange_sync_rows", side_effect=exchange),
+                patch.object(dp_attn, "get_parallel", return_value=parallel),
+            ):
+                info.all_gather(device="cpu", group=None)
+            self.assertIs(info.global_draft_all_greedy, expected)
+
+    def test_local_draft_all_greedy(self):
+        local = dp_attn._local_draft_all_greedy
+
+        def batch(*top_ks):
+            # Stale launch facts must not matter: the vote reads the requests.
+            return SimpleNamespace(
+                reqs=[
+                    SimpleNamespace(sampling_params=SimpleNamespace(top_k=k))
+                    for k in top_ks
+                ],
+                sampling_info=SimpleNamespace(facts=SimpleNamespace(all_greedy=True)),
+            )
+
+        self.assertEqual(local(batch(1, 1)), 1)
+        self.assertEqual(local(batch(1, 1 << 30)), 0)
+        # A rank without requests does not vote.
+        self.assertEqual(local(batch()), 1)
+        self.assertEqual(local(None), 1)
+
     def test_update_gather_batch_puts_the_bound_on_the_batch(self):
         info = self._info(1234)
         info.finalize_local()
         batch = SimpleNamespace()
         dp_attn._update_gather_batch(batch, info, require_mlp_tp_gather=True)
         self.assertEqual(batch.dp_decode_graph_max_seq_len, 1234)
+        self.assertIs(batch.dp_draft_all_greedy, True)
         dp_attn._update_gather_batch(
             batch, info, require_mlp_tp_gather=True, skip_global_metadata=True
         )
         self.assertIsNone(batch.dp_decode_graph_max_seq_len)
+        self.assertIsNone(batch.dp_draft_all_greedy)
 
 
 class TestBoundReachesTheRunner(CustomTestCase):
@@ -241,8 +304,10 @@ class TestBoundReachesTheRunner(CustomTestCase):
             req_pool_indices=torch.zeros(0, dtype=torch.int64),
             req_pool_indices_cpu=torch.zeros(0, dtype=torch.int64),
             dp_decode_graph_max_seq_len=3000,
+            dp_draft_all_greedy=False,
         )
         self.assertEqual(batch.copy().dp_decode_graph_max_seq_len, 3000)
+        self.assertIs(batch.copy().dp_draft_all_greedy, False)
 
     def test_forward_batch_takes_the_bound(self):
         runner = SimpleNamespace(
@@ -274,6 +339,7 @@ class TestBoundReachesTheRunner(CustomTestCase):
             orig_seq_lens=seq_lens,
             out_cache_loc=torch.arange(2),
             dp_decode_graph_max_seq_len=3000,
+            dp_draft_all_greedy=False,
         )
         # Decode positions come from a fused op whose JIT path wants GPU tensors.
         with (
@@ -291,6 +357,7 @@ class TestBoundReachesTheRunner(CustomTestCase):
                 return_hidden_states_before_norm=False,
             )
         self.assertEqual(forward.dp_decode_graph_max_seq_len, 3000)
+        self.assertIs(forward.dp_draft_all_greedy, False)
 
     def test_tbo_children_keep_the_bound(self):
         parent = ForwardBatch(
@@ -305,6 +372,7 @@ class TestBoundReachesTheRunner(CustomTestCase):
             seq_lens_sum=12000,
             spec_info=None,
             dp_decode_graph_max_seq_len=3000,
+            dp_draft_all_greedy=False,
         )
         with (
             get_context().override_server_args(
@@ -322,6 +390,7 @@ class TestBoundReachesTheRunner(CustomTestCase):
                     out_num_token_non_padded=torch.tensor(hi - lo),
                 )
                 self.assertEqual(child.dp_decode_graph_max_seq_len, 3000)
+                self.assertIs(child.dp_draft_all_greedy, False)
 
 
 class TestDsaDirectRegistrationPolicy(CustomTestCase):

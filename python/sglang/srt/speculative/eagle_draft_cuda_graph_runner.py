@@ -363,13 +363,17 @@ class EAGLEDraftCudaGraphRunner(DecodeCudaGraphRunner):
     def _sampling_variant(self, forward_batch: ForwardBatch) -> Optional[str]:
         # Under rejection sampling an all-greedy batch replays the graph that
         # skips the draft proposal distribution (see draft_forward).
-        if (
-            get_spec().speculative_use_rejection_sampling
-            and forward_batch.sampling_info is not None
-            and forward_batch.sampling_info.facts.all_greedy
-        ):
-            return _GREEDY_VARIANT
-        return None
+        if not get_spec().speculative_use_rejection_sampling:
+            return None
+        # Under attention DP every rank replays the variant the MLP sync agreed on:
+        # the graphs' collectives pair up across ranks.
+        all_greedy = forward_batch.dp_draft_all_greedy
+        if all_greedy is None:
+            all_greedy = (
+                forward_batch.sampling_info is not None
+                and forward_batch.sampling_info.facts.all_greedy
+            )
+        return _GREEDY_VARIANT if all_greedy else None
 
     # -----------------------------------------------------------------
     # can_run_graph

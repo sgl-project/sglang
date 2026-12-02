@@ -35,7 +35,7 @@ def dp_decode_max_seq_len(forward_batch: ForwardBatch) -> Optional[int]:
     none). The scheduler's MLP sync gathers an upper bound per rank and stores the
     maximum on the batch; None without the sync (no DP attention) or outside decode.
     """
-    max_seq_len = getattr(forward_batch, "dp_decode_graph_max_seq_len", None)
+    max_seq_len = forward_batch.dp_decode_graph_max_seq_len
     if max_seq_len is None or not forward_batch.forward_mode.is_decode_or_idle():
         return None
     return max_seq_len
@@ -77,17 +77,10 @@ class SeqLenBucketGraphVariants(msgspec.Struct, frozen=True):
         return tuple(label for label, _ in self.graph_limits) + (self.fallback_label,)
 
     def select(self, forward_batch: ForwardBatch) -> str:
-        max_seq_len = dp_decode_max_seq_len(forward_batch)
         # Only the host mirror is read: a device max would sync every replay.
         lengths = forward_batch.seq_lens_cpu
-        if (
-            max_seq_len is None
-            and lengths is not None
-            and lengths.device.type == "cpu"
-            and lengths.numel() > 0
-        ):
+        if lengths is not None and lengths.device.type == "cpu" and lengths.numel() > 0:
             max_seq_len = int(lengths.max())
-        if max_seq_len is not None:
             for label, limit in self.graph_limits:
                 if max_seq_len <= limit:
                     return label

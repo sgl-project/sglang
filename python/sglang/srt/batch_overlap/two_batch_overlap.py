@@ -772,6 +772,7 @@ class TboForwardBatchPreparer:
             "can_run_dp_prefill_cuda_graph",
             "dp_prefill_cuda_graph_max_prefix_len",
             "dp_decode_graph_max_seq_len",
+            "dp_draft_all_greedy",
             "dp_padding_mode",
             "global_forward_mode",
             "is_prefill_only",
