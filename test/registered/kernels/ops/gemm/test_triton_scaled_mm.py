@@ -1,3 +1,4 @@
+import itertools
 import unittest
 from typing import Optional
 
@@ -5,6 +6,7 @@ import torch
 import torch.testing
 
 from sglang.kernels.ops.gemm.fp8_kernel import triton_scaled_mm
+from sglang.kernels.ops.gemm.int8_kernel import cuda_int8_scaled_mm
 from sglang.srt.utils.device import get_device
 from sglang.test.ci.ci_register import register_amd_ci, register_cuda_ci
 from sglang.test.test_utils import CustomTestCase
@@ -106,6 +108,46 @@ class TestScaledMM(CustomTestCase):
                 )
                 torch.testing.assert_close(
                     triton_out_row_scale, ref_out, rtol=rtol, atol=atol
+                )
+
+
+@unittest.skipUnless(torch.cuda.is_available(), "requires a CUDA device")
+class TestCudaInt8ScaledMM(CustomTestCase):
+    """The W8A8 int8 GEMM must run on every CUDA arch: sgl_kernel's CUTLASS kernel
+    dispatches SM75-SM90 only and raised NotImplementedError on SM100/SM120."""
+
+    def test_matches_exact_reference(self):
+        torch.manual_seed(0)
+        k = 512  # |acc| <= 512 * 127 * 127 < 2**24: exact in the int32 accumulator
+        for m, n, with_bias, out_dtype in itertools.product(
+            (1, 7, 300), (1280, 1344), (False, True), (torch.bfloat16, torch.float16)
+        ):
+            with self.subTest(m=m, n=n, bias=with_bias, out_dtype=out_dtype):
+                a = torch.randint(-127, 128, (m, k), dtype=torch.int8, device="cuda")
+                w = torch.randint(-127, 128, (n, k), dtype=torch.int8, device="cuda")
+                sa = torch.rand(m, 1, device="cuda") * 1e-2 + 1e-3
+                sb = torch.rand(n, 1, device="cuda") * 1e-2 + 1e-3
+                bias = (
+                    torch.randn(n, device="cuda").to(out_dtype) if with_bias else None
+                )
+                out = cuda_int8_scaled_mm(
+                    mat_a=a,
+                    mat_b=w.t(),
+                    scales_a=sa,
+                    scales_b=sb,
+                    out_dtype=out_dtype,
+                    bias=bias,
+                )
+                ref = (
+                    (a.cpu().long() @ w.t().cpu().long()).double()
+                    * sa.cpu().double()
+                    * sb.cpu().double().reshape(1, -1)
+                )
+                if bias is not None:
+                    ref = ref + bias.cpu().double()
+                self.assertEqual(out.dtype, out_dtype)
+                torch.testing.assert_close(
+                    out.float().cpu(), ref.to(out_dtype).float(), rtol=1e-2, atol=1e-2
                 )
 
 

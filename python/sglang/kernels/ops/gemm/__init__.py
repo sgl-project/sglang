@@ -735,6 +735,15 @@ register_kernel(
         target="sglang.kernels.ops.gemm.int8_kernel:w8a8_block_int8_matmul",
     )
 )
+# sgl_kernel's CUTLASS int8_scaled_mm on SM75-SM90, triton_scaled_mm elsewhere.
+register_kernel(
+    KernelSpec(
+        op="gemm.cuda_int8_scaled_mm",
+        backend=KernelBackend.AOT,
+        target="sglang.kernels.ops.gemm.int8_kernel:cuda_int8_scaled_mm",
+        capabilities=frozenset({CapabilityRequirement.CUDA}),
+    )
+)
 register_kernel(
     KernelSpec(
         op="gemm.int8_scaled_mm_via_int_mm",

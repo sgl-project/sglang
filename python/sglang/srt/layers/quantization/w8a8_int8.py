@@ -41,7 +41,9 @@ _is_cpu = is_cpu()
 _is_cpu_arm64 = is_host_cpu_arm64()
 
 if _is_cuda:
-    from sgl_kernel import int8_scaled_mm
+    from sglang.kernels.ops.gemm.int8_kernel import (
+        cuda_int8_scaled_mm as int8_scaled_mm,
+    )
 
     @register_fake_if_exists("sgl_kernel::int8_scaled_mm")
     def _int8_scaled_mm_abstract(
