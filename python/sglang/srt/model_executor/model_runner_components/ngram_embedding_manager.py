@@ -24,14 +24,15 @@ from sglang.srt.utils.device import async_h2d, is_npu
 _is_npu = is_npu()
 
 if _is_npu:
-    import sgl_kernel_npu  # noqa: F401  Registers torch.ops.npu OE operators.
+    from sgl_kernel_npu.operators.embedding import update_oe_token_table
 else:
     from sglang.kernels.ops.embeddings.ngram_embedding import update_token_table
 
 if TYPE_CHECKING:
     from sglang.srt.layers.engram import EngramHasher
     from sglang.srt.layers.engram_staging import EngramRowStager
-    from sglang.srt.managers.schedule_batch import Req, ScheduleBatch
+    from sglang.srt.managers.req import Req
+    from sglang.srt.managers.schedule_batch import ScheduleBatch
     from sglang.srt.model_executor.forward_batch_info import ForwardBatch
 
 
@@ -39,7 +40,7 @@ def _update_token_table(tokens, ne_token_table, row_indices, column_starts, req_
     if _is_npu:
         if row_indices.numel() == 0 or tokens.numel() == 0:
             return
-        torch.ops.npu.update_oe_token_table(
+        update_oe_token_table(
             tokens.contiguous(),
             req_lens.contiguous(),
             row_indices.contiguous(),
@@ -93,11 +94,7 @@ class NgramEmbeddingManager:
             # Sized to mirror req_to_token (indexed by req_pool_idx).
             token_table = torch.empty(
                 req_to_token_pool.req_to_token.shape[0],
-                (
-                    req_to_token_pool.req_to_token.shape[1]
-                    if _is_npu
-                    else model_config.context_len
-                ),
+                req_to_token_pool.row_width,
                 dtype=torch.int32,
                 device=device,
             )
@@ -175,12 +172,12 @@ class NgramEmbeddingManager:
         *,
         verify_ids_2d: torch.Tensor,
         req_pool_indices: torch.Tensor,
-        commit_lens: torch.Tensor,
+        accept_lens: torch.Tensor,
     ) -> None:
         if self.engram_hasher is None:
             return
         self.engram_hasher.commit_after_verify(
-            verify_ids_2d, req_pool_indices, commit_lens
+            verify_ids_2d, req_pool_indices, accept_lens
         )
 
     def prepare_for_forward(

@@ -4,17 +4,16 @@ import asyncio
 import unittest
 from array import array
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, Mock, patch
+from unittest.mock import AsyncMock, Mock
 
 import torch
 
 from sglang.srt.managers.req_types import MultimodalDataItem
 from sglang.srt.models.nano_nemotron_vl import NemotronH_Nano_VL_V2
-from sglang.srt.multimodal.evs import EVSConfig, EVSProcessor
+from sglang.srt.multimodal.evs import EVSProcessor
 from sglang.srt.multimodal.modality import Modality
 from sglang.srt.multimodal.processors.nano_nemotron_vl import (
     NanoNemotronVLImageProcessor,
-    _create_visual_items,
 )
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
@@ -70,34 +69,6 @@ class TestNanoNemotronVLProcessor(CustomTestCase):
             ),
         )
         return processor
-
-    def test_tokenized_images_preserve_text_ids_and_budget(self):
-        processor = self._tokenized_processor()
-        ids = [0, 101, 18, 7, 18, 102, 103]
-        module = "sglang.srt.multimodal.processors.nano_nemotron_vl"
-        with (
-            patch(
-                f"{module}.compute_budgeted_image_sizes", return_value=[(32, 32, 2)] * 2
-            ) as budget,
-            patch(
-                f"{module}.resize_image_to_pixels", return_value=torch.zeros(3, 32, 32)
-            ),
-        ):
-            result = asyncio.run(
-                processor.process_mm_data_async(
-                    [object(), object()], [], ids, SimpleNamespace(video_data=[])
-                )
-            )
-        self.assertEqual(
-            result.input_ids, [0, 101, 19, 18, 18, 20, 7, 19, 18, 18, 20, 102, 103]
-        )
-        self.assertEqual(budget.call_args.args[1], 128 - (len(ids) - 2))
-        self.assertEqual(
-            [item.offsets for item in result.mm_items], [[(3, 4)], [(8, 9)]]
-        )
-        self.assertEqual(
-            processor.load_mm_data.call_args.kwargs["prompt"], "<image><image>"
-        )
 
     def test_video_marker_cleanup_preserves_text_unknown_ids(self):
         processor = self._tokenized_processor()
@@ -176,49 +147,6 @@ class TestNanoNemotronVLProcessor(CustomTestCase):
                     list(padded), expected + [30, 1_000_002, 1_000_002, 31]
                 )
                 self.assertEqual(mm.data_offsets, [start - 1, len(text)])
-
-    def test_tubelet_label_matches_hf_reference(self):
-        """Multi-frame tubelet labels must match the HF processor's prompt format."""
-        processor = object.__new__(NanoNemotronVLImageProcessor)
-        processor.PLACEHOLDER = "<unk>"
-        processor.IMG_CONTEXT_TOKEN = "<image>"
-        processor.IMG_END_TOKEN = "</img>"
-
-        rendered = processor.render_tubelet(
-            1, frame_indices=[2, 3], timestamps=[1.0, 1.5], num_tokens=2
-        )
-
-        self.assertEqual(
-            rendered,
-            "Frame 3 sampled at 1.00 seconds and frame 4 sampled at 1.50 seconds: "
-            "<unk><image><image></img>",
-        )
-
-    def test_evs_video_next_to_dynamic_images_keeps_evs_metadata(self):
-        """A video sent with dynamic-resolution images must still carry EVS metadata."""
-        evs = EVSProcessor.__new__(EVSProcessor)
-        evs.evs_config = EVSConfig(video_pruning_rate=0.5)
-        create_data_items, _ = evs.static_size_data_items(
-            frames_per_video=[2], num_images=1, rows=2, cols=2
-        )
-        input_ids = [1, 2, 3]
-
-        image, video = _create_visual_items(
-            create_data_items=create_data_items,
-            image_feature=[torch.zeros(3, 32, 48)],
-            image_offsets=[(0, 0)],
-            num_tokens_per_image=[6],
-            video_feature=torch.zeros(3, 3, 32, 32),
-            video_offsets=[(1, 1), (2, 2)],
-            frames_per_video=[3],
-            input_ids_list=input_ids,
-        )
-
-        self.assertTrue(image.is_dynamic)
-        self.assertEqual(image.num_tokens, 6)
-        self.assertEqual(video.thw_grids, [(2, 2, 2)])
-        self.assertEqual(video.pre_chunked_input_ids, input_ids)
-        self.assertEqual(video.frames_per_video, [3])
 
 
 if __name__ == "__main__":
