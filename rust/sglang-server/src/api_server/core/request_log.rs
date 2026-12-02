@@ -37,6 +37,7 @@ use serde::ser::{SerializeMap, SerializeSeq}; // codespell:ignore ser
 use serde_json::ser::Formatter; // codespell:ignore ser
 use serde_json::{Map, Value};
 
+use super::flat_top_logprobs::TopLogprobKeys;
 use super::frame::CoreOutput;
 use super::metrics::ExtensionCounter;
 use crate::message::config::{RequestLogConfig, ServerArgs};
@@ -344,6 +345,11 @@ impl RequestLog {
                     incremental: request.stream && self.incremental_streaming_output,
                     output,
                     prompt_token_ids: request.prompt_token_ids.clone(),
+                    top_logprobs: TopLogprobKeys::new(
+                        request.return_logprob,
+                        request.top_logprobs_num,
+                        request.flat_top_logprobs,
+                    ),
                     in_flight,
                     log_metrics,
                     admitted: false,
@@ -887,6 +893,10 @@ pub(crate) struct RequestRecord {
     output: Arc<Mutex<CoreOutput>>,
     /// The prompt ids its `out` reports, when the request asked for them.
     prompt_token_ids: Option<PromptTokenIdsSlot>,
+    /// Its native `/generate` top-logprob keys past the schema's (the flat
+    /// layouts, a selector's weights), which `out` reports as the response
+    /// does.
+    top_logprobs: Option<TopLogprobKeys>,
     /// Its in-flight entry, until it finishes or is dropped.
     in_flight: Option<u64>,
     /// Python's `log_metrics`: false for the health probe, which a crash dump
@@ -961,7 +971,19 @@ impl RequestRecord {
             .prompt_token_ids
             .as_ref()
             .and_then(|slot| slot.get().cloned());
-        python_out(output, &self.rid, e2e_latency)
+        let finished = output.finish_reason.is_some();
+        let keys = self.top_logprobs.clone().and_then(|mut keys| {
+            keys.observe(&output);
+            keys.frame(&mut output, finished)
+        });
+        let mut out = python_out(output, &self.rid, e2e_latency);
+        if let Some(keys) = keys
+            && let Some(Value::Object(meta_info)) = out.get_mut("meta_info")
+            && let Ok(Value::Object(keys)) = serde_json::to_value(&keys)
+        {
+            meta_info.extend(keys);
+        }
+        out
     }
 
     fn unregister(&mut self) {
