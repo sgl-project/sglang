@@ -2,6 +2,7 @@
 title: Chroma-1.0
 metatags:
     description: "Deploy Chroma-1.0 end-to-end speech conversation model with SGLang - real-time speech generation, voice cloning, and speech reasoning."
+modalities: [text, audio]
 ---
 
 ## 1. Model Introduction
