@@ -331,6 +331,10 @@ class AscendSparseAttentionImpl(AttentionImpl):
                 self._dense_backend.__name__,
                 config["precision"],
             )
+        if self._dense_uses_laser:
+            return self._dense_impl.forward(
+                query, key, value, self._dense_metadata, preserve_bf16_range=True
+            )
         return self._dense_impl.forward(query, key, value, self._dense_metadata)
 
     def _sparse_attention(self, query, key, value, metadata):
