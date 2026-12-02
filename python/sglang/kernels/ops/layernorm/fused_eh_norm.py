@@ -60,6 +60,23 @@ def fused_eh_norm(
     )
     if inputs_embeds.shape[0] == 0:
         return output
+    from sglang.kernels.ops.layernorm.eh_norm_sm103 import (
+        eh_norm_sm103_supported,
+        fused_eh_norm_sm103,
+        is_eh_norm_sm103_enabled,
+    )
+
+    if is_eh_norm_sm103_enabled() and eh_norm_sm103_supported(
+        inputs_embeds, previous_hidden, enorm_weight, hnorm_weight
+    ):
+        return fused_eh_norm_sm103(
+            inputs_embeds,
+            previous_hidden,
+            enorm_weight,
+            hnorm_weight,
+            eps,
+            output=output,
+        )
     module = _jit_fused_eh_norm_module(hidden_size, inputs_embeds.dtype)
     module.fused_eh_norm(
         inputs_embeds, previous_hidden, enorm_weight, hnorm_weight, output, eps
