@@ -119,8 +119,11 @@ from sglang.srt.models.ergo_megamoe import (
     forward_ergo_megamoe,
 )
 from sglang.srt.runtime_context import get_parallel
+from sglang.srt.utils import is_hip
 
 logger = logging.getLogger(__name__)
+
+_is_hip = is_hip()
 
 _ROUTER_GEMV = envs.SGLANG_OPT_ERGO_ROUTER_GEMV.get()
 # The MoE output norm and the post-FFN norm-blend-norm in one launch (bit-identical).
@@ -133,7 +136,10 @@ def _router_logits(
     """fp32 router logits of bf16 [num_tokens, hidden] rows and the bf16 gate:
     bf16 x bf16 products are exact in fp32, so both paths match the trainer's fp32
     routing up to summation order. Small batches take the clustered GEMV
-    (SGLANG_OPT_ERGO_ROUTER_GEMV), the rest a bf16 GEMM with fp32 output."""
+    (SGLANG_OPT_ERGO_ROUTER_GEMV), the rest a bf16 GEMM with fp32 output. On ROCm
+    an fp32 GEMM of the exactly upcast operands."""
+    if _is_hip:
+        return torch.mm(hidden_states.float(), gate_kernel.float().t())
     if (
         _ROUTER_GEMV
         and hidden_states.is_cuda
