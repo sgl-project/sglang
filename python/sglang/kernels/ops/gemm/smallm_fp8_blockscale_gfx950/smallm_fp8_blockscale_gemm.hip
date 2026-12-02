@@ -5,9 +5,11 @@
 // l % 16, k chunk l / 16 of each 64-wide step, in both operands, so the k permutation cancels in the MFMA. One
 // 16x16x128 MFMA covers one quant group / weight scale block: its 4 row lanes hold the group over two steps, so the
 // group amax is two lane shuffles. Block = NT n-tiles x K / KS (== WAVES * STEPS * 64); waves reduce through LDS.
-// Split-K (KS > 1, grid.y = KS) for narrow N (few n-tile blocks) or deep K: each block writes its fp32 partial to a workspace,
-// the last block of an n-tile column (counter cnt[blockIdx.x], agent-scope acq_rel) sums the KS partials in a fixed
-// order (deterministic), writes bf16 and resets the counter, so the launch is graph-replayable with no memset.
+// Split-K (KS > 1, grid.y = KS) for narrow N (few n-tile blocks) or deep K: each block writes its fp32 partial to a
+// workspace and smallm_fp8_bs_reduce, launched next on the same stream, sums the KS partials in a fixed order and
+// writes bf16. Stream order publishes the partials (the first kernel's writes are visible to the next kernel), so
+// no block waits for another and nothing needs a cross-block fence: an agent-scope release on gfx950 is a full
+// L2 writeback (buffer_wbl2 sc1) per block, which costs more than the second launch.
 #include <hip/hip_runtime.h>
 #include <stdint.h>
 
@@ -18,7 +20,7 @@ typedef int i32x8 __attribute__((ext_vector_type(8)));
 struct Args {
     const uint16_t* x; const uint8_t* w; const float* ws; uint16_t* out;
     int32_t M, N, lda;
-    float* part; int32_t* cnt;  // split-K only: [KS][M][N] fp32 partials, one counter per blockIdx.x (zeroed once)
+    float* part;  // split-K only: [KS][M][N] fp32 partials
 };
 
 __device__ __forceinline__ uint16_t f2bf(float f) {
@@ -104,36 +106,28 @@ __device__ __forceinline__ void gemm_body(const Args& a) {
             a.out[(size_t)m * a.N + (nb + e / TILE) * 16 + (e & 15)] = f2bf(v);
         }
     } else {
-        __shared__ int s_last;
         const size_t slab = (size_t)a.M * a.N;
         for (int e = threadIdx.x; e < OUT; e += WAVES * 64) {
             const int m = ((e % TILE) >> 8) * 16 + ((e & 63) >> 4) * 4 + ((e >> 6) & 3);
             if (m >= a.M) continue;
             float v = 0.f;
             for (int w = 0; w < WAVES; ++w) v += s_red[w][e];
-            __hip_atomic_store(a.part + blockIdx.y * slab + (size_t)m * a.N + (nb + e / TILE) * 16 + (e & 15), v,
-                               __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+            a.part[blockIdx.y * slab + (size_t)m * a.N + (nb + e / TILE) * 16 + (e & 15)] = v;
         }
-        // The partials are agent-scope atomic stores (device-coherent, sc1: they bypass the per-XCD L2's
-        // non-coherent state), so publishing them needs only their completion, not an L2 writeback (buffer_wbl2,
-        // which a release fence adds for plain stores and which costs ~2-3 us here). Each wave drains its own.
-        asm volatile("s_waitcnt vmcnt(0)" ::: "memory");
-        __syncthreads();
-        if (threadIdx.x == 0)
-            s_last = __hip_atomic_fetch_add(a.cnt + blockIdx.x, 1, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT) == KS - 1;
-        __syncthreads();
-        if (!s_last) return;
-        for (int e = threadIdx.x; e < OUT; e += WAVES * 64) {
-            const int m = ((e % TILE) >> 8) * 16 + ((e & 63) >> 4) * 4 + ((e >> 6) & 3);
-            if (m >= a.M) continue;
-            const size_t o = (size_t)m * a.N + (nb + e / TILE) * 16 + (e & 15);
-            float v = 0.f;
-            for (int ks = 0; ks < KS; ++ks)  // agent-scope (sc1) loads: read past this XCD's L2, see every split
-                v += __hip_atomic_load(a.part + ks * slab + o, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
-            a.out[o] = f2bf(v);
-        }
-        if (threadIdx.x == 0) __hip_atomic_store(a.cnt + blockIdx.x, 0, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
     }
+}
+
+// out[i] = bf16(sum_{ks < KS} part[ks][i]) over i < MN (MN % 4 == 0), summed in ks order from 0: deterministic.
+struct ReduceArgs {
+    const float* part; uint16_t* out;
+    int32_t MN, KS;
+};
+extern "C" __global__ void __launch_bounds__(256) smallm_fp8_bs_reduce(ReduceArgs a) {
+    const int i = (blockIdx.x * 256 + threadIdx.x) * 4;
+    if (i >= a.MN) return;
+    f32x4 v = {0.f, 0.f, 0.f, 0.f};
+    for (int ks = 0; ks < a.KS; ++ks) v += *(const f32x4*)(a.part + (size_t)ks * a.MN + i);
+    *(uint2*)(a.out + i) = make_uint2(f2bf(v[0]) | ((unsigned)f2bf(v[1]) << 16), f2bf(v[2]) | ((unsigned)f2bf(v[3]) << 16));
 }
 
 // Exactly the instances SHAPES in __init__.py dispatches.

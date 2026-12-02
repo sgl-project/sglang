@@ -1,4 +1,19 @@
-"""gfx950 small-M FP8 block-scale GEMM with fused activation quant."""
+"""gfx950 small-M FP8 block-scale GEMM with fused activation quant.
+
+Split-K bands (SHAPES entries with a fifth field) write fp32 partials to a
+workspace; a second kernel on the same stream sums them in a fixed order, so
+stream order, not a cross-block fence, publishes them. The output is stable
+run to run for a fixed batch, but not batch-invariant: the split, and so the
+summation order, depends on the M band a batch falls in. Under SGLang's
+deterministic inference (--enable-deterministic-inference, which sets
+SGLANG_ENABLE_DETERMINISTIC_INFERENCE) split-K bands go to the fallback GEMM.
+
+Workspaces are keyed by (device, stream, N, K), so calls on two streams never
+share one; calls on one stream run in order. A captured call uses the workspace
+of the stream it was captured on, so graphs captured on one stream must not be
+replayed concurrently on two streams. The workspace needs no initialization, so
+the first call on a stream may be eager or captured.
+"""
 
 import ctypes
 import logging
@@ -47,8 +62,14 @@ class Args(ctypes.Structure):
     _fields_ = (
         [(n, ctypes.c_void_p) for n in ("x", "w", "ws", "out")]
         + [(n, ctypes.c_int32) for n in ("M", "N", "lda")]
-        + [(n, ctypes.c_void_p) for n in ("part", "cnt")]
+        + [("part", ctypes.c_void_p)]
     )
+
+
+class ReduceArgs(ctypes.Structure):
+    _fields_ = [(n, ctypes.c_void_p) for n in ("part", "out")] + [
+        (n, ctypes.c_int32) for n in ("MN", "KS")
+    ]
 
 
 # (N, K) -> max M at which this kernel on a bf16 input beats the bpreshuffle GEMM
@@ -61,14 +82,42 @@ _BEATS_PREQUANTIZED_MAX_M = {
     (2560, 4096): 12,
     (4096, 1024): 16,
 }
-# split-K workspaces, (device, N, K) -> (fp32 partials [splits * max M * N], int32 counters [N / 16 / NT]); the
-# counters are reset by the kernel itself. One per shape: calls of one shape never overlap (one per layer, in order).
+# split-K workspaces, (device, stream, N, K) -> fp32 partials [splits * max M * N]. Calls on one stream are
+# ordered, so one workspace per stream serves every layer.
 _split_ws = {}
+_reduce_fn = None
+# (M, N, K) -> (kernel, grid.x, block, K splits, workspace size or None): the per-call setup, built once.
+_plans = {}
 
 
 def _config(M, N, K):
     cfg = next((cfg for max_m, *cfg in SHAPES.get((N, K), ()) if M <= max_m), None)
     return None if not cfg else (tuple(cfg) + (1,))[:4]
+
+
+def _plan(M, N, K, cfg):
+    key = ((M + 15) // 16, *cfg)
+    name = "smallm_fp8_bs_m{}_n{}_s{}_w{}".format(*key[:4])
+    splits = cfg[3]
+    fn = _fns.get(key)
+    if fn is None:
+        fn = _fns[key] = HipKernel(
+            _mod, name + (f"_k{splits}" if splits > 1 else "")
+        ).fn
+    entries = [c for c in SHAPES[(N, K)] if len(c) > 1]
+    max_s = max((tuple(c) + (1,))[4] for c in entries)
+    size = max_s * max(c[0] for c in entries) * N if max_s > 1 else None
+    return fn, N // (16 * cfg[0]), 64 * cfg[2], splits, size
+
+
+def _workspace(device, stream, N, K, size):
+    """This stream's split-K partials (see the module docstring)."""
+    ws = _split_ws.get((device, stream, N, K))
+    if ws is None:
+        ws = _split_ws[(device, stream, N, K)] = torch.empty(
+            size, dtype=torch.float32, device=device
+        )
+    return ws
 
 
 def prefers_bf16_input(M, N, K) -> bool:
@@ -85,7 +134,7 @@ def prefers_bf16_input(M, N, K) -> bool:
 
 def try_smallm_fp8_bs_linear(x, WQ, w_scale):
     """Run the fused kernel, or return None for fallback."""
-    global _mod
+    global _mod, _reduce_fn
     (M, K), N = x.shape, WQ.shape[0]
     cfg = _config(M, N, K)
     if not (
@@ -114,39 +163,31 @@ def try_smallm_fp8_bs_linear(x, WQ, w_scale):
             _mod = False
             logger.warning("smallm_fp8_bs disabled: %s", e)
             return None
-    key = ((M + 15) // 16, *cfg)
-    grid, block, splits = N // (16 * key[1]), 64 * key[3], key[4]
-    part = cnt = None
-    entries = [c for c in SHAPES[(N, K)] if len(c) > 1]
-    max_s = max((tuple(c) + (1,))[4] for c in entries)
-    if max_s > 1:
-        # Allocated on the first eager call of the shape at any M (warmup runs eager before capture), so a later
-        # capture of a split-K band finds it; never allocated in a graph pool.
-        ws = _split_ws.get((x.device, N, K))
-        if ws is None and not torch.cuda.is_current_stream_capturing():
-            max_m = max(c[0] for c in entries)
-            ws = _split_ws[(x.device, N, K)] = (
-                torch.empty(max_s * max_m * N, dtype=torch.float32, device=x.device),
-                torch.zeros(N // 16, dtype=torch.int32, device=x.device),
-            )
-        if ws is None and splits > 1:
-            return None
-        if ws is not None:
-            part, cnt = ws
-    hip, fn = hip_lib(), _fns.get(key)
-    if fn is None:
-        name = "smallm_fp8_bs_m{}_n{}_s{}_w{}".format(*key[:4])
-        fn = _fns[key] = HipKernel(
-            _mod, name + (f"_k{splits}" if splits > 1 else "")
-        ).fn
-    out = torch.empty(M, N, dtype=torch.bfloat16, device=x.device)
-    ptrs = [t.data_ptr() for t in (x, WQ, w_scale, out)]
-    extra = [part.data_ptr(), cnt.data_ptr()] if splits > 1 else [None, None]
-    args = Args(*ptrs, M, N, x.stride(0), *extra)
-    params = (ctypes.c_void_p * 1)(ctypes.addressof(args))
+    plan = _plans.get((M, N, K))
+    if plan is None:
+        plan = _plans[(M, N, K)] = _plan(M, N, K, cfg)
+    fn, grid, block, splits, size = plan
+    if splits > 1 and envs.SGLANG_ENABLE_DETERMINISTIC_INFERENCE.get():
+        return None
     stream = torch.cuda.current_stream().cuda_stream
+    out = torch.empty(M, N, dtype=torch.bfloat16, device=x.device)
+    part = _workspace(x.device, stream, N, K, size) if splits > 1 else None
+    ptrs = [t.data_ptr() for t in (x, WQ, w_scale, out)]
+    args = Args(*ptrs, M, N, x.stride(0), part.data_ptr() if splits > 1 else None)
+    params = (ctypes.c_void_p * 1)(ctypes.addressof(args))
+    hip = hip_lib()
     rc = hip.hipModuleLaunchKernel(
         fn, grid, splits, 1, block, 1, 1, 0, stream, params, None
     )
+    check_hip(rc, "launch")
+    if splits > 1:
+        if _reduce_fn is None:
+            _reduce_fn = HipKernel(_mod, "smallm_fp8_bs_reduce").fn
+        rargs = ReduceArgs(part.data_ptr(), out.data_ptr(), M * N, splits)
+        rparams = (ctypes.c_void_p * 1)(ctypes.addressof(rargs))
+        rgrid = (M * N // 4 + 255) // 256
+        rc = hip.hipModuleLaunchKernel(
+            _reduce_fn, rgrid, 1, 1, 256, 1, 1, 0, stream, rparams, None
+        )
     check_hip(rc, "launch")
     return out
