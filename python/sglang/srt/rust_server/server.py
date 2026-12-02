@@ -78,6 +78,7 @@ from sglang.srt.sampling.sampling_params import SamplingParams
 from sglang.srt.utils.flatten import (
     FlatPairColumns,
     NestedRowColumns,
+    OptionalArrayColumn,
     RaggedPairColumns,
 )
 from sglang.srt.utils.json_response import ORJSON_RESPONSE_OPTIONS
@@ -1089,9 +1090,11 @@ class RustServer:
             ``cached_tokens_split`` (by row: the request's cached tokens per
             cache tier, ``(device, host, storage)``, when the cache has more
             tiers than the device), for the whole frame, the attached
-            ``storage_backend``, and ``request_stats`` (by row: a finished
+            ``storage_backend``, ``request_stats`` (by row: a finished
             request's ``meta_info`` keys from scheduler state, which the
-            frontend reports as they are).
+            frontend reports as they are), and the element counts of the
+            requests' input candidate weights (``None`` for a request without
+            a selector).
           - ``data``: the raw little-endian numeric buffer: the token ids
             first, as the 8-byte ``array("q")`` bytes the scheduler already
             holds, then every logprob / hidden column as 4-byte elements
@@ -1117,6 +1120,8 @@ class RustServer:
             or payload.output_token_ids_logprobs_val
             or payload.input_token_ids_logprobs_val
             or payload.output_hidden_states
+            or payload.input_top_logprobs_val_flat
+            or payload.input_top_logprobs_weights
         )
 
         # Runs on the scheduler's CUDA-launch thread every decode step, so each
@@ -1178,6 +1183,17 @@ class RustServer:
                     "input_top_logprobs",
                     payload.input_top_logprobs_val or [],
                     payload.input_top_logprobs_idx or [],
+                    # Rows the scheduler assembled as arrays
+                    # (return_flat_raw_top_logprobs) go out as their bytes.
+                    flat=(
+                        None
+                        if payload.input_top_logprobs_val_flat is None
+                        else (
+                            payload.input_top_logprobs_val_flat,
+                            payload.input_top_logprobs_idx_flat,
+                            payload.input_top_logprobs_flat_null_prefix,
+                        )
+                    ),
                 ),
                 RaggedPairColumns(
                     "output_token_ids_logprobs",
@@ -1221,6 +1237,16 @@ class RustServer:
             assert len(header_cols) - extras_start == _EXTRAS_HEADER_COLS, (
                 "_EXTRAS_HEADER_COLS no longer matches the extras families"
             )
+            # An input candidate selector's weights: their header column comes
+            # last (below), their bytes after the extras'.
+            weights = OptionalArrayColumn(
+                "input_top_logprobs_weights", payload.input_top_logprobs_weights
+            )
+            weights.fill(batch_size)
+            weights_lens = weights.lens
+            data_cols += weights.data_cols()
+        else:
+            weights_lens = []
 
         # After the extras: the finished requests' weight-version spans (None
         # for the others), a multimodal model's media token counts, the
@@ -1251,6 +1277,7 @@ class RustServer:
             cached_tokens_split or [],
             storage_backend,
             stats,
+            weights_lens,
         ]
         while trailing and not trailing[-1]:
             trailing.pop()
@@ -1260,8 +1287,8 @@ class RustServer:
             header_cols += trailing
 
         header = msgspec.msgpack.encode(header_cols)
-        # Pass the raw column list; the Rust side concatenates it into the frame
-        # with the GIL released.
+        # Pass the raw column list; the Rust side concatenates it into the frame,
+        # with the GIL released for a large one.
         if not self.server.push_decode_result_batch(header, data_cols):
             logger.warning(
                 "Rust egress closed; dropped batch of %d requests during shutdown",

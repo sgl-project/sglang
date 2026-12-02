@@ -24,7 +24,9 @@ from sglang.srt.mem_cache.deepseek_v4_memory_pool import DeepSeekV4TokenToKVPool
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch, PPProxyTensors
 from sglang.srt.model_executor.forward_mode import CaptureHiddenMode, ForwardMode
 from sglang.srt.runtime_context import mamba_track_grid
+from sglang.srt.sampling.host_verify_tree import HostVerifyTree
 from sglang.srt.sampling.verify_accept import TreeAccept
+from sglang.srt.sampling.verify_rows import VerifyRows
 from sglang.srt.speculative.eagle_info import EagleDraftInput, EagleVerifyInput
 from sglang.srt.speculative.eagle_post_verify_graphs import EaglePostVerifyGraphs
 from sglang.srt.speculative.eagle_utils import (
@@ -32,7 +34,6 @@ from sglang.srt.speculative.eagle_utils import (
     eagle_prepare_for_verify,
     eagle_sample,
 )
-from sglang.srt.speculative.host_verify_tree import HostVerifyTree
 from sglang.srt.speculative.spec_utils import (
     commit_mamba_states_after_verify,
     move_accept_tokens_to_target_kvcache,
@@ -685,10 +686,14 @@ def run_eagle_verify(
     bs = len(batch.seq_lens)
 
     attn_verify_mask = target_worker.model_runner.attn_backend.verify_mask
-    verify = target_worker.model_runner.sampling_pipeline.plan_verify(
+    verify = target_worker.model_runner.sampling_pipeline.bind_verify(
         batch,
-        watermark_full_mask=(
-            attn_verify_mask is None or attn_verify_mask.mode == TreeMaskMode.FULL_MASK
+        VerifyRows.tree(
+            verify_input,
+            full_mask=(
+                attn_verify_mask is None
+                or attn_verify_mask.mode == TreeMaskMode.FULL_MASK
+            ),
         ),
     )
 
@@ -765,11 +770,7 @@ def run_eagle_verify(
     clears_c128 = isinstance(kvcache, DeepSeekV4TokenToKVPool)
 
     logits, sampling_info = verify.adjust(
-        logits_output,
-        draft_tokens=verify_input.draft_token.reshape(bs, verify_input.draft_token_num),
-        verify_input=verify_input,
-        host_tree=host_tree,
-        barrier=grammar_barrier,
+        logits_output, host_tree=host_tree, barrier=grammar_barrier
     )
     # The post-verify graphs skip the c128 cleanup below. They replay only rounds
     # no stage edits, so commit never cuts their accept.
@@ -784,7 +785,7 @@ def run_eagle_verify(
         )
     if post is not None:
         predict, accept_lens, accept_index, new_seq_lens, bonus_tokens, extend = post
-        assert not verify.facts.edits_logits
+        assert not batch.sampling_info.facts.edits_logits
         accept = verify.commit(
             TreeAccept(
                 tokens=predict, accept_lens=accept_lens, accept_index=accept_index
