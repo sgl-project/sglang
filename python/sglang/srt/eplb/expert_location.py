@@ -623,6 +623,8 @@ def broadcast_global_expert_location_metadata(
     moe_ep_rank: int,
     src_rank: int = 0,
     group: Optional[torch.distributed.ProcessGroup] = None,
+    *,
+    preserve_dispatch_buffers: bool = False,
 ) -> ExpertLocationMetadata:
     metadata = get_global_expert_location_metadata()
     assert metadata is not None
@@ -647,13 +649,18 @@ def broadcast_global_expert_location_metadata(
     if rank_in_group == src_rank:
         return metadata
 
-    metadata = ExpertLocationMetadata.init_by_mapping(
+    rebuilt = ExpertLocationMetadata.init_by_mapping(
         model_config,
         metadata.physical_to_logical_map,
         moe_ep_rank=moe_ep_rank,
     )
-    set_global_expert_location_metadata(metadata, allow_overwrite=True)
-    return metadata
+    if preserve_dispatch_buffers:
+        # Fixed-width rejoin runs after capture. Replay still reads these addresses.
+        metadata.adopt_scaled_in_place(rebuilt)
+        return metadata
+
+    set_global_expert_location_metadata(rebuilt, allow_overwrite=True)
+    return rebuilt
 
 
 def _compute_logical_to_all_physical_map(

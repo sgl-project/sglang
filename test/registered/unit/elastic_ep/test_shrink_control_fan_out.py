@@ -27,6 +27,7 @@ class _Tokenizer:
     )
 
     def __init__(self):
+        self.fault_tolerance = None
         self.elastic_worker_count = LAUNCH_WORKERS
         self._elastic_shrink_retiring = set()
         self._elastic_shrink_pause_event = asyncio.Event()
