@@ -33,6 +33,7 @@ from sglang.srt.model_executor.forward_batch_info import ForwardBatch
 from sglang.srt.model_executor.forward_context import get_attn_backend
 from sglang.srt.model_loader.weight_utils import default_weight_loader
 from sglang.srt.models.qwen2 import Qwen2MLP, Qwen2Model
+from sglang.srt.utils.device import is_npu
 
 
 class DynamicShortConvolutionKernelGenerator(nn.Module):
@@ -260,6 +261,9 @@ class JetBlock(nn.Module):
         hidden_states: torch.Tensor,
         forward_batch: ForwardBatch,
     ) -> torch.Tensor:
+        if is_npu():
+            return self.forward_npu(positions, hidden_states, forward_batch)
+
         assert isinstance(get_attn_backend(), HybridLinearAttnBackend)
         assert isinstance(get_attn_backend().linear_attn_backend, MambaAttnBackendBase)
         linear_attn_backend = get_attn_backend().linear_attn_backend
@@ -326,6 +330,46 @@ class JetBlock(nn.Module):
         z = einops.rearrange(z, "l (h d) -> l h d", h=self.num_heads)
 
         o = self.o_norm(o, z)
+
+        o = einops.rearrange(o, "l h d -> l (h d)")
+
+        o, _ = self.o_proj(o)
+
+        return o
+
+    @property
+    def num_v_heads(self) -> int:
+        return self.num_heads
+
+    def forward_npu(
+        self,
+        positions: torch.Tensor,
+        hidden_states: torch.Tensor,
+        forward_batch: ForwardBatch,
+    ) -> torch.Tensor:
+        attn_backend = get_attn_backend()
+        assert isinstance(attn_backend, HybridLinearAttnBackend)
+
+        qkvabz, _ = self.qkvabz_proj(hidden_states)
+        mixed_qkv, a, b, z = qkvabz.split(
+            [
+                2 * self.total_k_dim + self.total_v_dim,
+                self.num_heads,
+                self.num_heads,
+                self.total_v_dim,
+            ],
+            dim=-1,
+        )
+
+        o = attn_backend.forward(
+            layer=self,
+            forward_batch=forward_batch,
+            mixed_qkv=mixed_qkv,
+            a=a,
+            b=b,
+            hidden_states=hidden_states,
+            z=z,
+        )
 
         o = einops.rearrange(o, "l h d -> l (h d)")
 
