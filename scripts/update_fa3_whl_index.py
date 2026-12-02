@@ -7,7 +7,7 @@ import hashlib
 import pathlib
 import re
 
-SUPPORTED_CUDA_VERSIONS = ["130", "134"]
+SUPPORTED_CUDA_VERSIONS = ["134"]
 
 
 def update_wheel_index(cuda_version, wheel_dir):
