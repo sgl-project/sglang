@@ -11,6 +11,7 @@ maybe_stub_sgl_kernel()
 
 from sglang.srt.disaggregation.mode import DisaggregationMode
 from sglang.srt.managers.scheduler import Scheduler
+from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
 
 register_cpu_ci(est_time=10, suite="base-a-test-cpu")
 
@@ -23,8 +24,7 @@ def _scheduler():
     scheduler.enable_session_radix_cache = False
     scheduler.disaggregation_mode = DisaggregationMode.NULL
     scheduler.validate_dllm_request.return_value = None
-    scheduler.spec_algorithm.is_dflash_family.return_value = False
-    scheduler.spec_algorithm.is_uno.return_value = False
+    scheduler.spec_algorithm = SpeculativeAlgorithm.NONE
     scheduler._try_apply_padded_mm_input_ids.return_value = False
     scheduler._lacks_decode_peer.return_value = False
     scheduler.uocr_runtime = None
