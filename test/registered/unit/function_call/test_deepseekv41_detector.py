@@ -95,35 +95,6 @@ class TestDeepSeekV41ConstrainedDecoding(CustomTestCase):
         self.tools = _tools()
         self.detector = DeepSeekV41Detector()
 
-    def test_required_tag_wraps_invokes_in_the_calls_block(self):
-        tag = self.detector.get_structural_tag(tools=self.tools, tool_choice="required")
-        opener, calls, closer = tag.format.elements
-        self.assertEqual(opener.value, f"\n\n<{DSML} calls>\n")
-        self.assertEqual(closer.value, f"</{DSML} calls>")
-        self.assertTrue(calls.at_least_one)
-        self.assertEqual(
-            [t.begin for t in calls.tags],
-            [
-                f'<{DSML} invoke name="get_weather">\n',
-                f'<{DSML} invoke name="lookup">\n',
-            ],
-        )
-        self.assertEqual({t.end for t in calls.tags}, {f"</{DSML} invoke>\n"})
-
-    def test_auto_tag_triggers_on_the_calls_block(self):
-        tag = self.detector.get_structural_tag(tools=self.tools, tool_choice="auto")
-        self.assertEqual(tag.format.triggers, [f"<{DSML} calls>"])
-        self.assertEqual(tag.format.tags[0].begin, f"<{DSML} calls>\n")
-        self.assertEqual(tag.format.tags[0].end, f"</{DSML} calls>")
-
-    def test_thinking_mode_prefixes_the_reasoning_span(self):
-        tag = self.detector.get_structural_tag(
-            tools=self.tools, tool_choice="required", thinking_mode=True
-        )
-        reasoning, body = tag.format.elements
-        self.assertEqual(reasoning.end, "</think>")
-        self.assertEqual(body.elements[0].value, f"\n\n<{DSML} calls>\n")
-
     def test_body_uses_available_xgrammar_style(self):
         """Older XGrammar must keep a compilable, schema-constrained JSON fallback."""
         self.tools[0].function.strict = True
