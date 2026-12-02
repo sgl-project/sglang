@@ -850,7 +850,7 @@ class TestDisaggregationWire(unittest.TestCase):
         ):
             for prefill_width, decode_width, accepted in (
                 (default, default, True),
-                (default, 2 * default, True),
+                (default, 2 * default, False),
                 (2 * default, 2 * default, True),
                 (2 * default, default, False),
                 (4 * default, 2 * default, False),
