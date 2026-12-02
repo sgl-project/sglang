@@ -236,6 +236,23 @@ def normalize_assistant_tool_call_arguments(
                     raise
 
 
+def _with_empty_tool_descriptions(
+    tools: Optional[list[dict[str, Any]]],
+) -> Optional[list[dict[str, Any]]]:
+    """``tools`` with each missing function description set to "", or None if none
+    is missing. Some chat templates (gpt-oss) concatenate the description, which
+    the OpenAI API leaves optional."""
+    if not tools:
+        return None
+    filled = []
+    for tool in tools:
+        function = tool.get("function") if isinstance(tool, dict) else None
+        if isinstance(function, dict) and function.get("description") is None:
+            tool = {**tool, "function": {**function, "description": ""}}
+        filled.append(tool)
+    return None if filled == tools else filled
+
+
 def _extract_max_dynamic_patch(request: ChatCompletionRequest):
     img_vals = []
     vid_vals = []
@@ -2205,8 +2222,9 @@ class OpenAIServingChat(OpenAIServingBase):
                 if self._tokenizer_auto_adds_specials or add_special_tokens
                 else {}
             )
-            try:
-                prompt_ids, decoded_prompt = self._render_and_encode_chat_template(
+
+            def render(tools):
+                return self._render_and_encode_chat_template(
                     openai_compatible_messages,
                     tools=tools,
                     template_kwargs=extra_template_kwargs,
@@ -2214,7 +2232,21 @@ class OpenAIServingChat(OpenAIServingBase):
                     use_cache=is_multimodal,
                     add_generation_prompt=add_generation_prompt is not False,
                 )
+
+            try:
+                prompt_ids, decoded_prompt = render(tools)
             except Exception:
+                prompt_ids = None
+                # Retry with "" for missing descriptions; templates that render
+                # without the retry keep their prompt unchanged.
+                described_tools = _with_empty_tool_descriptions(tools)
+                if described_tools is not None:
+                    tools = described_tools
+                    try:
+                        prompt_ids, decoded_prompt = render(tools)
+                    except Exception:
+                        pass
+            if prompt_ids is None:
                 # If the first attempt fails, try with flat function-only format.
                 # Some templates (e.g. Mistral) expect tools without the OpenAI wrapper.
                 tools = (
@@ -2223,14 +2255,7 @@ class OpenAIServingChat(OpenAIServingBase):
                     else None
                 )
                 try:
-                    prompt_ids, decoded_prompt = self._render_and_encode_chat_template(
-                        openai_compatible_messages,
-                        tools=tools,
-                        template_kwargs=extra_template_kwargs,
-                        encode_kwargs=encode_kwargs,
-                        use_cache=is_multimodal,
-                        add_generation_prompt=add_generation_prompt is not False,
-                    )
+                    prompt_ids, decoded_prompt = render(tools)
                 except _CHAT_TEMPLATE_CLIENT_ERRORS as template_error:
                     # Template errors (e.g., from raise_exception in Jinja templates)
                     # and TypeError (e.g., tojson filter on Jinja2 Undefined variables)

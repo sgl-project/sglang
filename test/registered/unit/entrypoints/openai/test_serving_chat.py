@@ -2016,6 +2016,46 @@ class ServingChatTestCase(CustomTestCase):
             second_tools, [tool.function.model_dump() for tool in req.tools]
         )
 
+    def test_jinja_tool_without_description_retries_with_empty_description(self):
+        """Bug regression: a template that concatenates the tool description
+        (gpt-oss) failed with HTTP 400 for a tool without one, which the OpenAI
+        API allows; the retry keeps the OpenAI wrapper the template expects."""
+        self.template_manager.chat_template_name = None
+        self.template_manager.jinja_template_content_format = "string"
+
+        req = ChatCompletionRequest(
+            model="x",
+            messages=[{"role": "user", "content": "What is 2+2?"}],
+            tools=[
+                {
+                    "type": "function",
+                    "function": {
+                        "name": "add",
+                        "parameters": {
+                            "type": "object",
+                            "properties": {"a": {"type": "integer"}},
+                        },
+                    },
+                }
+            ],
+        )
+
+        def gpt_oss_like_template(*args, tools=None, **kwargs):
+            for tool in tools:
+                "// " + tool["function"]["description"]
+            return [1, 2, 3]
+
+        self.tm.tokenizer.apply_chat_template.side_effect = gpt_oss_like_template
+
+        self.chat._process_messages(req, is_multimodal=False)
+
+        calls = self.tm.tokenizer.apply_chat_template.call_args_list
+        self.assertEqual(len(calls), 2)
+        self.assertEqual(calls[0].kwargs["tools"], [t.model_dump() for t in req.tools])
+        retried = calls[1].kwargs["tools"]
+        self.assertEqual(retried[0]["type"], "function")
+        self.assertEqual(retried[0]["function"]["description"], "")
+
     def test_xgrammar_tag_omits_reasoning_when_parser_owns_it(self):
         """ReasonerGrammarBackend owns the thinking prefix when a parser is set."""
         self.template_manager.chat_template_name = None
