@@ -122,6 +122,7 @@ class NonCudaDecoderMixin:
         self.local_boundary = None
         self.next_boundary = None
         self.__dict__.pop("_mega_closed_seam", None)
+        self.__dict__.pop("_mega_draft", None)
 
     @cached_property
     def _mega_closed_seam(self) -> bool:
