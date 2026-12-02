@@ -16,6 +16,7 @@ from sglang.kernels.ops.layernorm.ergo_norm_residual import ergo_norm_residual_n
 from sglang.kernels.ops.layernorm.fused_rmsnorm import fused_rmsnorm
 from sglang.kernels.ops.moe import ep_moe_kernels as _ep
 from sglang.kernels.ops.moe.ergo import finalize_local_routes, pack_shared_routed
+from sglang.kernels.ops.moe.prims_ts_routes import expert_rmsnorm_permuted_routes
 from sglang.srt.configs.ergo import ErgoConfig
 from sglang.srt.distributed.device_communicators.pynccl_allocator import (
     use_symmetric_memory,
@@ -40,6 +41,7 @@ from sglang.srt.layers.moe.mega_moe import MEGA_MOE_ONLINE_UPDATE_ERROR_DEEPEP_V
 from sglang.srt.layers.moe.token_dispatcher.base import (
     CombineInput,
     DispatchOutput,
+    PermutedRoutes,
     RoutewiseLayout,
 )
 from sglang.srt.layers.moe.token_dispatcher.deepep_v2 import DeepEPv2CombineInput
@@ -347,11 +349,16 @@ class ErgoMoEFeedForward(nn.Module):
         tk |= {"apply_routed_scaling_factor_on_output": True}
         self.topk_router = TopK(**tk, output_format=TopKOutputFormat.STANDARD)
         is_mxfp8 = isinstance(qcfg, Fp8Config) and qcfg.use_mxfp8
-        dg = get_moe_runner_backend().is_deep_gemm()
-        q_on_load = is_mxfp8 and not qcfg.is_checkpoint_fp8_serialized and dg
-        self.quantize_experts_on_load = q_on_load
-        ex_qcfg = copy.copy(qcfg) if q_on_load else qcfg
-        if q_on_load:
+        runner_backend = get_moe_runner_backend()
+        self.quantize_experts_on_load = (
+            is_mxfp8
+            and not qcfg.is_checkpoint_fp8_serialized
+            and (
+                runner_backend.is_deep_gemm() or runner_backend.is_flashinfer_prims_ts()
+            )
+        )
+        ex_qcfg = copy.copy(qcfg) if self.quantize_experts_on_load else qcfg
+        if self.quantize_experts_on_load:
             ex_qcfg.is_checkpoint_fp8_serialized = True
         pf = lambda n: add_prefix(n, prefix)
         ex = {"num_experts": ne, "top_k": c.num_experts_per_tok, "hidden_size": h}
@@ -565,11 +572,23 @@ class ErgoMoEFeedForward(nn.Module):
         return ids - self.first_local_expert_id if self.keeps_global_expert_ids else ids
 
     def _finalize_routes(
-        self, d_out: DispatchOutput, routes: CombineInput
+        self, d_out: DispatchOutput, routes: CombineInput | PermutedRoutes
     ) -> CombineInput:
         scales = self.expert_output_norm.scale[
             self.first_local_expert_id : self.end_local_expert_id
         ]
+        if isinstance(routes, PermutedRoutes):
+            finalized = expert_rmsnorm_permuted_routes(
+                routes.hidden_states,
+                routes.route_rows,
+                routes.route_experts,
+                routes.route_weights,
+                scales,
+                self.rms_norm_eps,
+                top_k=routes.top_k,
+                num_out_rows=routes.num_out_rows,
+            )
+            return StandardCombineInput(hidden_states=finalized)
         if isinstance(routes, StandardCombineInput):
             local_topk = d_out.topk_output
             rows = routes.hidden_states
