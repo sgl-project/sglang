@@ -1148,6 +1148,8 @@ class PrefillAdder:
         self.rem_input_tokens = rem_input_tokens - num_mixed_decode_tokens
         self.rem_chunk_tokens = rem_chunk_tokens
         self.chunked_req_limit: Optional[int] = None
+        self._chunked_req_uncapped_limit: Optional[int] = None
+        self._chunked_req_can_reclaim: bool = False
         self.dllm_config = dllm_config
         # Mamba checkpoints only land on page-aligned chunk ends.
         # Exact fill ends a chunk off the page grid; deterministic mode keeps chunk
@@ -1808,6 +1810,8 @@ class PrefillAdder:
                 waiting_queue_len=self.waiting_queue_len,
             )
 
+        cand_extend_input_len = len(req.full_untruncated_fill_ids) - req.prefix_len
+        uncapped_rem_tokens = _rem_tokens
         if self.chunked_req_limit is not None:
             assert self.chunked_req_limit > 0
             limit = self.chunked_req_limit
@@ -1817,12 +1821,25 @@ class PrefillAdder:
                 limit = max(limit, self.mamba_chunk_grid)
             _rem_tokens = min(_rem_tokens, limit)
 
-        cand_extend_input_len = len(req.full_untruncated_fill_ids) - req.prefix_len
         _rem_tokens = self.grid_continuation_limit(_rem_tokens, cand_extend_input_len)
         prefix_tokens = 0
         if is_cp_sharded_padded():
             # Existing prefix padding can supply part of this chunk's KV rows.
             prefix_tokens = req.prefix_len
+        uncapped_fit: Optional[int] = None
+        if self.chunked_req_limit is not None and _rem_tokens < uncapped_rem_tokens:
+            uncapped_fit = self.memory_budget.fit_chunk(
+                req,
+                state_slots=self._state_slots_for_req(req),
+                extend_input_len=cand_extend_input_len,
+                max_new_tokens=self._swa_new_tokens(req),
+                chunk_limit=self.grid_continuation_limit(
+                    uncapped_rem_tokens, cand_extend_input_len
+                ),
+                chunk_align=self.mamba_chunk_grid
+                if self.mamba_chunk_grid > 1
+                else None,
+            )
         _rem_tokens = self.memory_budget.fit_chunk(
             req,
             state_slots=self._state_slots_for_req(req),
@@ -1900,9 +1917,66 @@ class PrefillAdder:
             # holding its rest and decode keeps them off the KV later passes need.
             commit_unfinished=truncated and self.chunked_req_limit is not None,
         )
+        self._chunked_req_uncapped_limit = uncapped_fit
+        self._chunked_req_can_reclaim = (
+            truncated
+            and self.chunked_req_limit is not None
+            and uncapped_fit is not None
+            and self.dllm_config is None
+            and not self.kv_shard_granule
+            and not is_cp_sharded_padded()
+            and request_slot_reserve == 0
+        )
 
         # Return if chunked prefill not finished
         return req if truncated else None
+
+    def reclaim_chunked_req(self, req: Req) -> bool:
+        """Return unused reserved chunk tokens to a continuing chunked request.
+
+        When ``shortest_prefill_chunk_limit`` caps ``req`` to reserve tokens for
+        shorter waiting requests that fail admission in this pass, expand
+        ``req``'s chunk up to its uncapped limit using the leftover chunk budget.
+        KV pages for the unfinished tail were already reserved via
+        ``commit_unfinished=True``. Returns True iff ``req`` now finishes its
+        prompt in this pass.
+        """
+        if (
+            not self._chunked_req_can_reclaim
+            or self._chunked_req_uncapped_limit is None
+            or self.rem_chunk_tokens is None
+            or self.rem_chunk_tokens <= 0
+            or self.rem_input_tokens <= 0
+        ):
+            return False
+        old_len = req.extend_len
+        cand_remaining = len(req.full_untruncated_fill_ids) - req.prefix_len
+        if old_len >= cand_remaining:
+            return False
+        unused = min(self.rem_chunk_tokens, self.rem_input_tokens)
+        cap = min(cand_remaining, self._chunked_req_uncapped_limit, old_len + unused)
+        target_len = self.floor_chunked_tokens(cap, cand_remaining)
+        if target_len < cand_remaining:
+            target_len = target_len // self.page_size * self.page_size
+            if self.mamba_chunk_grid > 1:
+                target_len = target_len // self.mamba_chunk_grid * self.mamba_chunk_grid
+        if target_len <= old_len:
+            return False
+        extra = target_len - old_len
+        delta_charge = (
+            extra
+            if self.exact_chunk_fill
+            else self.ceil_paged_tokens(target_len) - self.ceil_paged_tokens(old_len)
+        )
+        if delta_charge > unused:
+            return False
+        req.extend_end = req.prefix_len + target_len
+        self.rem_input_tokens -= delta_charge
+        self.rem_chunk_tokens -= delta_charge
+        self.log_input_tokens += extra
+        if req.retracted_stain:
+            self.reprocessed_log_input_tokens += extra
+        return target_len == cand_remaining
 
     @contextmanager
     def _lock_node(self, last_node: TreeNode, *, lock_host: bool = False):

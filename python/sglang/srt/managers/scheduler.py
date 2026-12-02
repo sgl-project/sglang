@@ -5037,6 +5037,14 @@ class Scheduler(
         if mamba_allocator is not None:
             mamba_allocator.alloc_group_end()
 
+        if (
+            resumed_req is not None
+            and resumed_req is self.chunked_req
+            and adder.reclaim_chunked_req(resumed_req)
+        ):
+            # Reclaimed chunk budget finished the prompt in this pass.
+            move([resumed_req], self.prefill_launched_reqs)
+
         # Update waiting queue
         can_run_list: List[Req] = adder.can_run_list
         if len(can_run_list) == 0:
