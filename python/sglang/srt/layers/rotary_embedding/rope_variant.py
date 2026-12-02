@@ -1,5 +1,5 @@
 """RoPE scaling variants: Phi3LongRoPE, FourierRoPE, DeepseekScaling, Llama3,
-Llama4Vision, DynamicNTK, DynamicNTKAlpha."""
+DynamicNTK, DynamicNTKAlpha."""
 
 from __future__ import annotations
 
@@ -38,11 +38,11 @@ _is_npu = is_npu()
 _use_aiter_rope_gfx1250 = _use_aiter and is_gfx1250_supported()
 _is_cpu_amx_available = cpu_has_amx_support()
 
+if _is_npu:
+    from sgl_kernel_npu.operators import rope as npu_rope_ops
+
 if _use_aiter_rope_gfx1250:
     import aiter
-
-if _is_npu:
-    import torch_npu
 
 
 class Phi3LongRoPEScaledRotaryEmbedding(nn.Module):
@@ -579,12 +579,13 @@ class DeepseekScalingRotaryEmbedding(RotaryEmbedding):
         if self.rotary_dim < self.head_size:
             query_pass = query[..., self.rotary_dim :]
             key_pass = key[..., self.rotary_dim :]
-        query_rot = torch_npu.npu_interleave_rope(
+        query_rot = npu_rope_ops.interleave_rope(
             query_rot.reshape(num_tokens, num_q_heads, 1, self.rotary_dim),
             cos,
             sin,
         )
-        key_rot = torch_npu.npu_interleave_rope(
+
+        key_rot = npu_rope_ops.interleave_rope(
             key_rot.reshape(num_tokens, num_k_heads, 1, self.rotary_dim),
             cos,
             sin,
@@ -658,65 +659,6 @@ class Llama3RotaryEmbedding(RotaryEmbedding):
             ),
         )
         return new_freqs
-
-
-class Llama4VisionRotaryEmbedding(RotaryEmbedding):
-    def __init__(
-        self,
-        head_size: int,
-        rotary_dim: int,
-        max_position_embeddings: int,
-        base: int,
-        is_neox_style: bool,
-        dtype: torch.dtype,
-    ):
-        super().__init__(
-            head_size, rotary_dim, max_position_embeddings, base, is_neox_style, dtype
-        )
-
-    def _compute_inv_freq(self, base: Union[int, float]) -> torch.Tensor:
-        inv_freqs = super()._compute_inv_freq(base)
-        inv_freqs = inv_freqs[: (self.rotary_dim // 2)]
-        return inv_freqs
-
-    def _compute_cos_sin_cache(self) -> torch.Tensor:
-        inv_freq = self._compute_inv_freq(self.base)
-        num_patches = self.max_position_embeddings
-        img_idx = torch.arange(num_patches, dtype=torch.int32).reshape(num_patches, 1)
-        img_idx = torch.cat([img_idx, img_idx[:1]], dim=0)
-        img_idx[-1, -1] = -2  # set to ID_CLS_TOKEN
-        num_patches_single_dim = int(math.sqrt(num_patches))
-        frequencies_x = img_idx % num_patches_single_dim
-        frequencies_y = img_idx // num_patches_single_dim
-        freqs_x = (
-            (frequencies_x + 1)[..., None] * inv_freq[None, None, :]
-        ).repeat_interleave(2, dim=-1)
-        freqs_y = (
-            (frequencies_y + 1)[..., None] * inv_freq[None, None, :]
-        ).repeat_interleave(2, dim=-1)
-        freqs = torch.cat([freqs_x, freqs_y], dim=-1).float().contiguous()[..., ::2]
-        freqs = freqs.masked_fill(img_idx.reshape(-1, 1, 1) < 0, 0)
-        cache = torch.view_as_complex(
-            torch.stack([torch.cos(freqs), torch.sin(freqs)], dim=-1)
-        )
-        return cache
-
-    def forward(
-        self,
-        query: torch.Tensor,
-        key: torch.Tensor,
-    ) -> Tuple[torch.Tensor, torch.Tensor]:
-        self.cos_sin_cache: torch.Tensor = self.cos_sin_cache.to(query.device)
-        query_ = torch.view_as_complex(query.float().reshape(*query.shape[:-1], -1, 2))
-        key_ = torch.view_as_complex(key.float().reshape(*key.shape[:-1], -1, 2))
-        broadcast_shape = [
-            d if i == 1 or i == (query_.ndim - 1) else 1
-            for i, d in enumerate(query_.shape)
-        ]
-        freqs_ci = self.cos_sin_cache.view(*broadcast_shape)
-        query_out = torch.view_as_real(query_ * freqs_ci).flatten(3)
-        key_out = torch.view_as_real(key_ * freqs_ci).flatten(3)
-        return query_out.type_as(query), key_out.type_as(key)
 
 
 class DynamicNTKAlphaRotaryEmbedding(RotaryEmbedding):
