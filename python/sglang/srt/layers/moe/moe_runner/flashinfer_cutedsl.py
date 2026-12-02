@@ -613,8 +613,13 @@ def fused_experts_flashinfer_to_flashinfer_cutedsl_fp4(
 
     # Note: output contains routed expert results; shared_expert is handled separately
 
-    # Write into pre-allocated workspace buffer if available
-    if dispatch_output.moe_output is not None:
+    # Write into pre-allocated workspace buffer if available (skip copy when K1 stashed unfinalized output)
+    from sglang.srt.layers.moe import k1_moe_a2a as _k1_a2a
+
+    _k1_disp = _k1_a2a._ACTIVE_DISPATCHER[0]
+    if dispatch_output.moe_output is not None and not (
+        _k1_disp is not None and _k1_a2a.has_stashed_unfinalized(_k1_disp)
+    ):
         dispatch_output.moe_output.copy_(output)
         output = dispatch_output.moe_output
 
