@@ -117,6 +117,7 @@ from sglang.srt.layers.cp.utils import (
     is_cp_active,
     is_mla_cp_enabled,
 )
+from sglang.srt.layers.dcp.prefill_route import init_dcp_prefill_crossover
 from sglang.srt.layers.dp_attention import get_dp_tp_group, require_gathered_buffer
 from sglang.srt.layers.logits_processor import LogitsProcessorOutput
 from sglang.srt.layers.moe.mega_moe import allocate_mega_moe_buffers
@@ -148,6 +149,7 @@ from sglang.srt.model_executor.cuda_graph_config import (
 from sglang.srt.model_executor.forward_batch_info import (
     ForwardBatch,
     PPProxyTensors,
+    resolve_moe_skips_dp_pad_rows,
 )
 from sglang.srt.model_executor.forward_context import (
     ForwardContext,
@@ -1294,6 +1296,13 @@ class ModelRunner:
 
         if get_parallel().dcp_enabled and get_parallel().dcp_replicate_q_proj:
             self._prepare_replicated_q_proj()
+        if get_parallel().dcp_enabled:
+            # The owned route reads the replicated buffers prepared above.
+            init_dcp_prefill_crossover(
+                model=self.model,
+                attn_backend=self.attn_backend,
+                partial_dtype=self.dtype,
+            )
 
     def _prepare_replicated_q_proj(self) -> None:
         # --dcp-replicate-q-proj: gather each rank's attn_tp head-shard of
@@ -1543,6 +1552,7 @@ class ModelRunner:
         self.loader = loaded.loader
         self.model = loaded.model
         current_platform.post_load_model(self.model)
+        self.moe_skips_dp_pad_rows = resolve_moe_skips_dp_pad_rows(self.model)
         self.startup_weight_load = loaded.startup_weight_load
         if loaded.remote_instance_weight_info is not None:
             self.remote_instance_weight_transporter.weight_info = (
@@ -2012,7 +2022,7 @@ class ModelRunner:
         prefill cuda-graph path and the EagerRunner's eager extend path."""
         kwargs = self._pp_kwargs(pp_proxy_tensors)
         if forward_batch.input_embeds is not None:
-            kwargs["input_embeds"] = forward_batch.input_embeds.bfloat16()
+            kwargs["input_embeds"] = forward_batch.input_embeds.to(self.dtype)
         if (
             forward_batch.replace_embeds is not None
             and forward_batch.replace_positions is not None
@@ -2855,6 +2865,7 @@ class ModelRunner:
         load_config: LoadConfig,
     ) -> None:
         self.model = new_model
+        self.moe_skips_dp_pad_rows = resolve_moe_skips_dp_pad_rows(new_model)
         # The record says what model this PROCESS serves; a draft's weight
         # update is not that (its own state is on the runner).
         if not self.is_draft_worker:
