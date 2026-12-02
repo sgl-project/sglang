@@ -3114,12 +3114,16 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                         )
 
                         def _release_abort_mark(_):
-                            self._cancel_retirement_abort_marks.pop(
+                            marked_state = self._cancel_retirement_abort_marks.pop(
                                 cancellation_id, None
                             )
                             self._cancel_retirement_abort_mark_ids.pop(
                                 cancellation_id, None
                             )
+                            if marked_state is state:
+                                self._cancel_retirement_deferred_aborts.pop(
+                                    instance_id, None
+                                )
 
                         # Bound marker ownership to the same five-minute receipt,
                         # including local expiry if a scheduler reply is lost.
@@ -3163,20 +3167,23 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
             )
 
     def _handle_cancel_retirement_output(self, recv_obj: CancellationRetirementOutput):
-        marks = getattr(self, "_cancel_retirement_abort_marks", None)
-        marked_state = (
-            marks.pop(recv_obj.cancellation_id, None) if marks is not None else None
-        )
         replay = False
-        if (
-            recv_obj.status == "unsupported"
-            or recv_obj.reason in ("receipt_capacity", "dispatch_failed")
-        ) and marked_state is not None:
-            # The scheduler rejected the operation before aborting. Restore
-            # ordinary cancellation only for the instance marked by this wait.
-            replay = self._restore_rejected_abort(
-                recv_obj.rid, recv_obj.request_instance_id, marked_state
+        if recv_obj.status == "unsupported" or recv_obj.reason in (
+            "receipt_capacity",
+            "dispatch_failed",
+        ):
+            marks = getattr(self, "_cancel_retirement_abort_marks", None)
+            marked_state = (
+                marks.pop(recv_obj.cancellation_id, None) if marks is not None else None
             )
+            if marked_state is not None:
+                self._cancel_retirement_abort_mark_ids.pop(
+                    recv_obj.cancellation_id, None
+                )
+                # Restore ordinary cancellation for the instance marked by this wait.
+                replay = self._restore_rejected_abort(
+                    recv_obj.rid, recv_obj.request_instance_id, marked_state
+                )
         registry = getattr(self, "_cancel_retirement_registry", None)
         if registry is not None:
             registry.resolve(recv_obj)

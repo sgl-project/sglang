@@ -356,6 +356,17 @@ class TestCancelRetirementFrontend(unittest.IsolatedAsyncioTestCase, CustomTestC
         self.tm.metrics_collector.observe_one_aborted_request.assert_called_once()
         await self._no_request()
 
+        self.assertIs(
+            self.tm._cancel_retirement_deferred_aborts[state.request_instance_id],
+            state,
+        )
+        self._receipt(control)
+        await asyncio.sleep(0)
+        self.assertNotIn(
+            state.request_instance_id, self.tm._cancel_retirement_deferred_aborts
+        )
+        await self._no_request()
+
     async def test_unknown_capacity_restores_plain_abort_for_same_instance(self):
         """A full scheduler table must not leave an aborted client running."""
         state = self._state()
