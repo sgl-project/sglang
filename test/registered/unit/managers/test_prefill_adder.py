@@ -1021,48 +1021,61 @@ class TestPrefillAdder(CustomTestCase):
         req.full_untruncated_fill_ids = list(range(prefix_len + extend_len))
         return req
 
-    def test_paged_clip_refuses_exactly_the_prompts_admission_never_runs(self):
-        """Bug regression (#39271): the paged clip turned a prompt within a page
-        of the pool into max_new_tokens=0 instead of None, so the scheduler queued
-        a request an empty pool never admits, and it blocked every request behind it."""
+    def _paged_pool(self, size, page_size):
+        return PagedTokenToKVPoolAllocator(
+            size=size,
+            page_size=page_size,
+            dtype=torch.int64,
+            device="cpu",
+            kvcache=None,
+            need_sort=False,
+        )
+
+    def _runs_alone_on_paged_pool(self, size, page_size, prompt, max_new_tokens):
+        req = self.create_mock_req("lone", priority=0, max_new_tokens=max_new_tokens)
+        req.window_host_hit_lengths = {}
+        req.last_node = MagicMock()
+        req.full_untruncated_fill_ids = list(range(prompt))
+        adder = self.create_adder(
+            self.create_running_batch(),
+            page_size=page_size,
+            token_to_kv_pool_allocator=self._paged_pool(size, page_size),
+        )
+        adder.add_one_req(req, has_chunked_req=False, truncation_align_size=None)
+        return adder.can_run_list == [req]
+
+    def test_paged_clip_is_the_largest_decode_an_empty_pool_admits(self):
+        """Bug regressions: a prompt within a page of the pool was clipped to 0 and
+        queued forever, blocking every request behind it (#39271); a prompt in the
+        pool's last page was clipped to 0 though admission runs it with decode."""
         self.mock_tree_cache.supports_mamba.return_value = False
         self.mock_tree_cache.supports_prefix_sharing.return_value = False
         self.mock_tree_cache.transfers_in_flight.return_value = False
         size, page_size = 256, 16
         accepted = refused = 0
         for prompt in range(size - 3 * page_size, size + 2):
-            allocator = PagedTokenToKVPoolAllocator(
-                size=size,
-                page_size=page_size,
-                dtype=torch.int64,
-                device="cpu",
-                kvcache=None,
-                need_sort=False,
-            )
-            limit = allocator.max_new_tokens_for_memory(
+            limit = self._paged_pool(size, page_size).max_new_tokens_for_memory(
                 prompt,
-                8,
+                size,
                 token_capacity=size,
                 sliding_window_size=None,
                 chunk_size=None,
                 **RETIRE_AT_ONCE,
             )
-            req = self.create_mock_req("lone", priority=0, max_new_tokens=limit or 0)
-            req.window_host_hit_lengths = {}
-            req.last_node = MagicMock()
-            req.full_untruncated_fill_ids = list(range(prompt))
-            adder = self.create_adder(
-                self.create_running_batch(),
-                page_size=page_size,
-                token_to_kv_pool_allocator=allocator,
-            )
-            adder.add_one_req(req, has_chunked_req=False, truncation_align_size=None)
             with self.subTest(prompt=prompt, limit=limit):
-                self.assertEqual(limit is not None, adder.can_run_list == [req])
-            if limit is None:
-                refused += 1
-            else:
+                if limit is None:
+                    refused += 1
+                    self.assertFalse(
+                        self._runs_alone_on_paged_pool(size, page_size, prompt, 0)
+                    )
+                    continue
                 accepted += 1
+                self.assertTrue(
+                    self._runs_alone_on_paged_pool(size, page_size, prompt, limit)
+                )
+                self.assertFalse(
+                    self._runs_alone_on_paged_pool(size, page_size, prompt, limit + 1)
+                )
         self.assertGreater(accepted, 0)
         self.assertGreater(refused, 0)
 

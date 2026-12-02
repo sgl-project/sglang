@@ -3212,13 +3212,12 @@ class Scheduler(
         if is_cp_sharded_padded():
             token_capacity = from_cp_sharded(token_capacity)
             # (-input_len) % size is padding to the next multiple of size.
-            # Replace physical-page padding and decode headroom with a CP group.
+            # CP admission reserves the group-padded prompt and a CP group of
+            # headroom; the allocator's clip charges the raw prompt and one page.
             group_size = self.logical_page_size
             group_padding = (-input_len) % group_size
-            page_padding = (-input_len) % self.page_size
-            extra_padding = group_padding - page_padding
             extra_headroom = group_size - self.page_size
-            token_capacity -= extra_padding + extra_headroom
+            token_capacity -= group_padding + extra_headroom
         retirement = window_retirement(
             shares_prefixes=self.tree_cache.supports_prefix_sharing()
         )
