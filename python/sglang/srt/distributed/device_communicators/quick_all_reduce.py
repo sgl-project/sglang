@@ -250,11 +250,19 @@ class QuickAllReduce:
         self._flydsl_int4 = dispatcher
         self.qr_max_size = dispatcher.qr_max_size
         self.disabled = False
-        logger.info(
-            "QuickReduce INT4 uses aiter's QuickAllReduce dispatcher: FlyDSL where "
-            "its policy serves the payload, its HIP INT4 kernel otherwise (max %d MiB)",
-            self.qr_max_size // MB,
-        )
+        # aiter has no public flag for this; an aiter without the FlyDSL backend has no _fly_policy.
+        if getattr(dispatcher, "_fly_policy", None) is not None:
+            logger.info(
+                "QuickReduce INT4 uses aiter's FlyDSL kernels through its "
+                "QuickAllReduce dispatcher (max %d MiB)",
+                self.qr_max_size // MB,
+            )
+        else:
+            logger.warning(
+                "SGLANG_USE_AITER_FLYDSL_QUICK_REDUCE is set, but aiter built no FlyDSL "
+                "kernels; QuickReduce INT4 uses aiter's HIP INT4 kernel (max %d MiB)",
+                self.qr_max_size // MB,
+            )
         return True
 
     def create_shared_buffer(self):

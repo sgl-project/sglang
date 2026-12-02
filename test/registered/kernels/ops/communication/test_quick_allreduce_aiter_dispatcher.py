@@ -12,7 +12,9 @@ from sglang.test.test_utils import CustomTestCase, run_distributed_test
 register_amd_ci(est_time=120, suite="base-c-test-large-8-gpu-amd-mi35x")
 
 
-def _check_dispatcher(group: dist.ProcessGroup, device: torch.device) -> None:
+def _check_dispatcher(
+    group: dist.ProcessGroup, device: torch.device, *, expect_flydsl: bool
+) -> None:
     quick_reduce = QuickAllReduce(group=group, device=device)
     try:
         # aiter reads its env at import, so import it only after SGLang built the dispatcher.
@@ -22,6 +24,9 @@ def _check_dispatcher(group: dist.ProcessGroup, device: torch.device) -> None:
 
         assert isinstance(quick_reduce._flydsl_int4, AiterQuickAllReduce)
         assert not quick_reduce.disabled
+        # SGLang reads this private field to log the kernel; a rename in aiter must fail here.
+        if expect_flydsl:
+            assert quick_reduce._flydsl_int4._fly_policy is not None
 
         rank = dist.get_rank(group=group)
         world_size = dist.get_world_size(group=group)
@@ -43,10 +48,10 @@ def _run_dispatcher_test(rank: int) -> None:
     device = torch.device(f"cuda:{rank}")
     torch.cuda.set_device(device)
 
-    _check_dispatcher(dist.group.WORLD, device)
+    _check_dispatcher(dist.group.WORLD, device, expect_flydsl=True)
     # A second group in the same process, as attention TP next to TP: aiter is already imported.
     pairs = [dist.new_group([0, 1]), dist.new_group([2, 3])]
-    _check_dispatcher(pairs[rank // 2], device)
+    _check_dispatcher(pairs[rank // 2], device, expect_flydsl=False)
 
 
 class TestQuickAllReduceAiterDispatcher(CustomTestCase):

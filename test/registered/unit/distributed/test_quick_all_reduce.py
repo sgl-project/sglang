@@ -36,6 +36,7 @@ class _FakeAiterQuickAllReduce:
     """Stands in for aiter's QuickAllReduce dispatcher."""
 
     disabled = False
+    _fly_policy = object()
 
     def __init__(self, group=None, device=None):
         self.env_at_init = {key: os.environ.get(key) for key in _AITER_ENV}
@@ -174,6 +175,29 @@ class TestQuickAllReduceAiterDispatcher(CustomTestCase):
         self.assertEqual(quick_reduce.qr_max_size, 1024 * MB)
         self.assertFalse(quick_reduce.disabled)
         self.assertIn("QuickAllReduce dispatcher", "\n".join(logs.output))
+
+    def test_init_logs_whether_flydsl_or_hip_serves(self):
+        """The switch alone does not mean FlyDSL runs: aiter can build its HIP kernel only."""
+        for fly_policy, level, text in (
+            (object(), "INFO", "uses aiter's FlyDSL kernels"),
+            (None, "WARNING", "uses aiter's HIP INT4 kernel"),
+        ):
+            with self.subTest(flydsl=fly_policy is not None):
+                dispatcher_cls = type(
+                    "Dispatcher",
+                    (_FakeAiterQuickAllReduce,),
+                    {"_fly_policy": fly_policy},
+                )
+                quick_reduce = _make_uninitialized_quick_reduce()
+                with (
+                    patch.dict(
+                        sys.modules, {_AITER_QR_MODULE: _aiter_module(dispatcher_cls)}
+                    ),
+                    self.assertLogs(level="INFO") as logs,
+                ):
+                    self.assertTrue(quick_reduce._init_flydsl_int4(0))
+                lines = [r.getMessage() for r in logs.records if r.levelname == level]
+                self.assertTrue(any(text in line for line in lines), logs.output)
 
     def test_missing_dispatcher_fails_at_init(self):
         """Opting in with an aiter that has no dispatcher fails loudly instead of using the HIP kernel."""
