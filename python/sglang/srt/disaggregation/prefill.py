@@ -1992,8 +1992,13 @@ class SchedulerDisaggregationPrefillMixin:
                 tail,
                 is_rebootstrap=req.disagg_rebootstrap,
             )
-            last = end_idx == transfer_input_len and (
-                req.disagg_rebootstrap or req.extend_end >= len(req.origin_input_ids)
+            last = (
+                bool(req.output_ids)
+                and end_idx == len(req.origin_input_ids)
+                and (
+                    req.disagg_rebootstrap
+                    or req.extend_end >= len(req.origin_input_ids)
+                )
             )
             end_idx = min(end_idx, transfer_input_len)
         else:
@@ -2032,7 +2037,13 @@ class SchedulerDisaggregationPrefillMixin:
                 transfer_input_len, tail, is_rebootstrap=req.disagg_rebootstrap
             )
             end_idx = min(end_idx, transfer_input_len)
-            last = end_idx == transfer_input_len
+            # Metadata and state wait for the first handoff token, including
+            # when the transferred boundary is empty or a complete cached prefix.
+            last = (
+                bool(req.output_ids)
+                and end_idx == transfer_input_len
+                and (req.disagg_rebootstrap or req.extend_end >= transfer_input_len)
+            )
 
         if not last:
             # Keep the last tail-prefix page until the final forward publishes metadata.

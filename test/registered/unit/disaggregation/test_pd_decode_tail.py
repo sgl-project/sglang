@@ -710,6 +710,63 @@ class StagingPrefetchTailBoundaryTest(CustomTestCase):
         self.assertEqual(self._prefetch(10, 0), [(7, None)])
 
 
+class TailTerminalHandoffTest(CustomTestCase):
+    def _scheduler(self, req):
+        scheduler = prefill_module.SchedulerDisaggregationPrefillMixin()
+        scheduler.tree_cache = SimpleNamespace(supports_prefix_sharing=lambda: True)
+        scheduler.token_to_kv_pool_allocator = SimpleNamespace(
+            page_size=1,
+            translate_kv_indices_for_transfer=lambda ids: ids,
+            storage=SimpleNamespace(
+                record_network_transfer=lambda *args, **kwargs: None
+            ),
+        )
+        scheduler.req_to_token_pool = SimpleNamespace(
+            req_to_token=torch.arange(16).reshape(1, -1)
+        )
+        scheduler.enable_overlap = False
+        scheduler.enable_staging = False
+        scheduler.kv_checksum_computer = None
+        scheduler.disagg_metadata_buffers = SimpleNamespace(
+            set_buf=lambda req: setattr(req, "published_handoff", req.output_ids[0])
+        )
+        scheduler.disagg_prefill_bootstrap_queue = SimpleNamespace(
+            kv_manager=SimpleNamespace(
+                kv_args=SimpleNamespace(state_types=[], state_sub_pools=[])
+            )
+        )
+        return scheduler
+
+    def test_cached_prefix_waits_for_handoff_token(self):
+        """A near-full cache hit must not publish metadata before its first sample."""
+        req = Req("cached", None, array("q", range(10)), SamplingParams())
+        req.kv.req_pool_idx = 0
+        req.kv.protect_prefix(9)
+        req.skip_radix_cache_insert = True
+        req.prefix_len = 9
+        req.extend_end = 10
+        req.disagg_kv_sender = sender = Mock()
+        sender.get_max_transfer_tokens.return_value = None
+        sender.kv_mgr.kv_shard_size = 0
+        scheduler = self._scheduler(req)
+        with (
+            get_context().override_server_args(page_size=1),
+            patch.object(
+                prefill_module,
+                "get_disagg",
+                return_value=SimpleNamespace(disaggregation_decode_tail_tokens=4),
+            ),
+        ):
+            scheduler.maybe_send_cached_prefix(req)
+            self.assertEqual(req.start_send_idx, 5)
+            self.assertFalse(hasattr(req, "published_handoff"))
+            self.assertEqual(sender.send.call_args.kwargs["num_kv_tokens"], 5)
+            req.output_ids.append(42)
+            scheduler.send_kv(req)
+        self.assertEqual(req.start_send_idx, 6)
+        self.assertEqual(req.published_handoff, 42)
+
+
 class TailBoundaryRestoreTest(CustomTestCase):
     """A retracted tail request resumes with the transferred prefix only."""
 
