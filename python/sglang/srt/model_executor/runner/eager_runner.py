@@ -51,6 +51,7 @@ from sglang.srt.model_executor.runner_utils.shared_read_event import (
     maybe_publish_prefill_shared_read_done,
 )
 from sglang.srt.runtime_context import (
+    attention_backends,
     get_exec,
     get_parallel,
     get_spec,
@@ -101,11 +102,12 @@ class EagerRunner(BaseRunner):
         max_bs = mr.max_running_requests
         if (
             mr.is_draft_worker
-            and mr.spec_algorithm.is_frozen_kv_mtp()
-            and get_spec().speculative_eagle_topk > 1
+            and (get_spec().speculative_eagle_topk or 1) > 1
+            and (mr.spec_algorithm.is_frozen_kv_mtp() or "dsa" in attention_backends())
         ):
             # Frozen-KV MTP expands the draft batch by topk on the bs axis
-            # (expand_for_topk_draft) before the eager fallback.
+            # (expand_for_topk_draft) before the eager fallback; a DSA tree draft
+            # step lists every tree row as a decode row (TreeRowsAsRequests).
             max_bs *= get_spec().speculative_eagle_topk
         # Mirror prepare_mlp_sync_batch padding so the registry holds what load_batch copies.
         max_bs = get_eager_max_batch_size(max_bs)

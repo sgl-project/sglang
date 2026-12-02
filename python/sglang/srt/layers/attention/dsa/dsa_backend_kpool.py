@@ -34,6 +34,10 @@ class _KPoolForwardInputs:
 class DeepseekSparseAttnBackendKPoolMixin:
     """KPool-specific metadata and tail handling for the DSA backend."""
 
+    # Target verify rows are the nodes of a draft tree (EAGLE topk > 1); set by
+    # the backend, see dsa/tree_verify.py.
+    tree_verify: bool = False
+
     def _check_kpool_tail_backend(
         self,
         topk_indices: Optional[torch.Tensor],
@@ -140,6 +144,7 @@ class DeepseekSparseAttnBackendKPoolMixin:
                 write_start=(forward_batch.seq_lens - 1).to(torch.int32),
                 index_page_size=index_page_size,
                 build_schedule_metadata=build_schedule_metadata,
+                tree_verify=self.tree_verify,
             )
 
         if forward_mode.is_target_verify():
@@ -153,6 +158,7 @@ class DeepseekSparseAttnBackendKPoolMixin:
                 write_start=forward_batch.seq_lens.to(torch.int32),
                 index_page_size=index_page_size,
                 build_schedule_metadata=build_schedule_metadata,
+                tree_verify=self.tree_verify,
             )
 
         if forward_mode.is_draft_extend_v2():
@@ -176,6 +182,7 @@ class DeepseekSparseAttnBackendKPoolMixin:
                 index_page_size=index_page_size,
                 effective_n_per_batch=effective_n_per_batch,
                 build_schedule_metadata=build_schedule_metadata,
+                tree_verify=self.tree_verify,
             )
 
         return metadata
@@ -273,6 +280,7 @@ class DeepseekSparseAttnBackendKPoolMixin:
             forward_mode=forward_mode,
             index_page_size=index_page_size,
             effective_n_per_batch=effective_n_per_batch,
+            tree_verify=self.tree_verify,
         )
 
     def _update_kpool_metadata_from_precomputed(
@@ -316,4 +324,5 @@ class DeepseekSparseAttnBackendKPoolMixin:
             num_draft_tokens=self.speculative_num_draft_tokens if is_verify else 1,
             forward_mode=forward_mode,
             index_page_size=index_page_size,
+            tree_verify=self.tree_verify,
         )

@@ -109,6 +109,52 @@ if TYPE_CHECKING:
     from sglang.srt.speculative.eagle_info import EagleDraftExtendInput
 
 
+class TreeRowsAsRequests:
+    """A tree draft step (topk > 1) on a backend whose draft rows each attend their
+    request's committed prefix only: while entered, the forward batch lists every
+    tree row as its own decode row (request-major, topk rows per request)."""
+
+    _FIELDS = (
+        "batch_size",
+        "req_pool_indices",
+        "seq_lens",
+        "seq_lens_cpu",
+        "seq_lens_sum",
+    )
+
+    def __init__(self, forward_batch, topk: int, enabled: bool):
+        self.forward_batch = forward_batch
+        self.enabled = enabled and topk > 1
+        if not self.enabled:
+            return
+        fb = forward_batch
+        self._requests = tuple(getattr(fb, f) for f in self._FIELDS)
+        seq_lens_cpu = fb.seq_lens_cpu
+        self._rows = (
+            fb.batch_size * topk,
+            fb.req_pool_indices.repeat_interleave(topk, dim=0),
+            fb.seq_lens.repeat_interleave(topk, dim=0),
+            None
+            if seq_lens_cpu is None
+            else seq_lens_cpu.repeat_interleave(topk, dim=0),
+            None if fb.seq_lens_sum is None else fb.seq_lens_sum * topk,
+        )
+
+    def _set(self, values) -> None:
+        for field, value in zip(self._FIELDS, values):
+            setattr(self.forward_batch, field, value)
+
+    def __enter__(self):
+        if self.enabled:
+            self._set(self._rows)
+        return self
+
+    def __exit__(self, *exc):
+        if self.enabled:
+            self._set(self._requests)
+        return False
+
+
 def check_draft_branch_tail_copy(token_to_kv_pool, topk: int, page_size: int) -> None:
     # duplicate_prefix_tail_to_draft_branches addresses slots raw, but DCP-collapsed
     # rows live at loc // dcp_size: the tail page would land in rows the draft never reads.
@@ -393,15 +439,16 @@ def prepare_for_draft(
             # Each branch's page-aligned region starts with `last_page` hole slots
             # overlapping the prefix tail page; duplicate the real prefix-tail KV
             # into them so whole-page reads stay coherent (see helper docstring).
-            duplicate_prefix_tail_to_draft_branches(
-                draft_model_runner.token_to_kv_pool,
-                rows,
-                prefix_base,
-                last_page,
-                num_new_pages,
-                topk,
-                page_size,
-            )
+            if draft_model_runner.token_to_kv_pool.draft_branches_read_own_pages:
+                duplicate_prefix_tail_to_draft_branches(
+                    draft_model_runner.token_to_kv_pool,
+                    rows,
+                    prefix_base,
+                    last_page,
+                    num_new_pages,
+                    topk,
+                    page_size,
+                )
 
     # Get a forward batch
     # Actual width of the next draft-decode forward: topk tokens per req.
@@ -566,6 +613,11 @@ def _finalize_accept_tree_path(
     move_accept_tokens_to_target_kvcache(
         batch, accept_index, accept_lens - 1, token_to_kv_pool_allocator
     )
+    # DSA k-pool: pooled index keys cannot be moved token by token; the accepted
+    # path's keys are written from the verify's stash instead.
+    from sglang.srt.layers.attention.dsa.tree_verify import commit_kpool_tree_verify
+
+    commit_kpool_tree_verify(accept_index, accept_lens, batch.out_cache_loc)
     predict = _compact_accept_to_front(
         predict, accept_index, bs, num_draft_tokens=num_draft_tokens
     )

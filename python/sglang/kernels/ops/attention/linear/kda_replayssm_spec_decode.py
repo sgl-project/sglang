@@ -27,7 +27,8 @@ is bit-identical to the recurrent baseline's committed state (the delta-rule
 recurrence is contractive, so no length-dependent error). Do NOT reorder into
 tl.dot / reciprocal-multiply; keep num_warps=1 so the reduction trees match.
 
-Linear chain only (dspark γ chain, topk<=1).
+A draft tree (EAGLE topk > 1) keeps node ``i`` at ring step ``i``; the fold then
+follows the accepted path (``accept_index``) instead of steps ``0..accept_len``.
 """
 
 from __future__ import annotations
@@ -78,6 +79,10 @@ def kda_replayssm_exact_fold_kernel(
     ring_indices,
     stride_ring: tl.constexpr,
     SEPARATE_RING_INDEX: tl.constexpr,
+    accept_path=None,  # [B, >= accept_len] int  accepted rows of a draft tree
+    stride_path: tl.constexpr = 0,
+    DRAFT_TOKENS: tl.constexpr = 0,
+    HAS_PATH: tl.constexpr = False,
 ):
     i_v = tl.program_id(0)
     i_n = tl.program_id(1)
@@ -140,20 +145,34 @@ def kda_replayssm_exact_fold_kernel(
     p_v = rawv_cache + ring_idx * stride_rawv_slot + i_hv * MAX_CACHE_LEN * V + o_v
     p_g = gk_cache + ring_idx * stride_gk_slot + i_hv * MAX_CACHE_LEN * K + o_k
     p_b = beta_cache + ring_idx * stride_beta_slot + i_hv * MAX_CACHE_LEN
-    nxt_k = tl.load(p_k, mask=mask_k, other=0.0)
-    nxt_v = tl.load(p_v, mask=mask_v, other=0.0)
-    nxt_g = tl.load(p_g, mask=mask_k, other=0.0)
-    nxt_b = tl.load(p_b)
+    # Ring step of the next token to fold. A chain's accepted tokens are steps
+    # 0..n_commit-1; a draft tree keeps node i at step i and the accepted tokens
+    # are a path through it, row ``b * DRAFT_TOKENS + node`` of the verify batch.
+    if HAS_PATH:
+        p_path = accept_path + i_n * stride_path
+        pos = (tl.load(p_path) - i_n * DRAFT_TOKENS).to(tl.int32)
+    else:
+        pos = n_commit * 0
+    nxt_k = tl.load(p_k + pos * K, mask=mask_k, other=0.0)
+    nxt_v = tl.load(p_v + pos * V, mask=mask_v, other=0.0)
+    nxt_g = tl.load(p_g + pos * K, mask=mask_k, other=0.0)
+    nxt_b = tl.load(p_b + pos)
     for t in range(0, n_commit):
+        step = pos
         b_k = nxt_k.to(tl.float32)
         b_v = nxt_v.to(tl.float32)
         b_gk = nxt_g.to(tl.float32)
         b_beta = nxt_b.to(tl.float32)
         has_next = t + 1 < n_commit
-        nxt_k = tl.load(p_k + (t + 1) * K, mask=mask_k & has_next, other=0.0)
-        nxt_v = tl.load(p_v + (t + 1) * V, mask=mask_v & has_next, other=0.0)
-        nxt_g = tl.load(p_g + (t + 1) * K, mask=mask_k & has_next, other=0.0)
-        nxt_b = tl.load(p_b + (t + 1), mask=has_next, other=0.0)
+        if HAS_PATH:
+            row = tl.load(p_path + t + 1, mask=has_next, other=0)
+            pos = tl.where(has_next, row - i_n * DRAFT_TOKENS, 0).to(tl.int32)
+        else:
+            pos = step + 1
+        nxt_k = tl.load(p_k + pos * K, mask=mask_k & has_next, other=0.0)
+        nxt_v = tl.load(p_v + pos * V, mask=mask_v & has_next, other=0.0)
+        nxt_g = tl.load(p_g + pos * K, mask=mask_k & has_next, other=0.0)
+        nxt_b = tl.load(p_b + pos, mask=has_next, other=0.0)
 
         # --- verbatim recurrent update, IS_KDA branch (see module docstring) ---
         if USE_QK_L2NORM_IN_KERNEL:
@@ -165,7 +184,7 @@ def kda_replayssm_exact_fold_kernel(
 
         # Interval-crossing snapshot -> track slot (state AFTER step `track_step`).
         if HAS_TRACK:
-            if (t == track_step) and (track_idx > NULL_BLOCK_ID):
+            if (step == track_step) and (track_idx > NULL_BLOCK_ID):
                 tl.store(
                     h0
                     + track_idx * stride_state_slot
@@ -276,8 +295,14 @@ def commit_kda_replayssm_spec_all_layers(
     use_qk_l2norm_in_kernel: bool = True,
     null_block_id: int = 0,
     ring_indices: torch.Tensor | None = None,
+    accept_index: torch.Tensor | None = None,
+    draft_token_num: int = 0,
 ) -> None:
     """Fold every layer's accepted window in a single launch.
+
+    ``accept_index`` ([B, >= accept_len] rows of the ``B * draft_token_num`` verify
+    batch) is given for a draft tree: the accepted tokens are then a path through
+    the tree, and the ring keeps node ``i`` at step ``i``.
 
     Replaces the per-layer Python loop over commit_kda_replayssm_spec (one launch
     per KDA layer -> ~69 tiny eager launches at bs=1, dispatch-bound). The layer
@@ -291,6 +316,9 @@ def commit_kda_replayssm_spec_all_layers(
     BK = triton.next_power_of_2(K)
     BV = min(triton.next_power_of_2(V), KDA_FOLD_BLOCK_V)
     grid = (triton.cdiv(V, BV), B, HV * num_layers)
+    if accept_index is not None:
+        accept_index = accept_index.contiguous()
+        assert accept_index.shape[0] >= B and draft_token_num > 0
     has_track = mamba_track_indices is not None and mamba_steps_to_track is not None
     if has_track:
         track_idx_t = mamba_track_indices
@@ -339,6 +367,10 @@ def commit_kda_replayssm_spec_all_layers(
         ring_indices=ssm_state_indices if ring_indices is None else ring_indices,
         stride_ring=0 if ring_indices is None else ring_indices.stride(0),
         SEPARATE_RING_INDEX=ring_indices is not None,
+        accept_path=accept_lens if accept_index is None else accept_index,
+        stride_path=0 if accept_index is None else accept_index.stride(0),
+        DRAFT_TOKENS=draft_token_num,
+        HAS_PATH=accept_index is not None,
         num_warps=1,
         num_stages=3,
     )
@@ -355,8 +387,13 @@ def commit_kda_replayssm_after_verify(
     src_indices_raw: torch.Tensor | None = None,
     null_block_id: int = -1,
     ring_indices: torch.Tensor | None = None,
+    accept_index: torch.Tensor | None = None,
+    draft_token_num: int = 0,
 ) -> None:
     """Fold each layer's accepted window into `temporal` and roll back conv.
+
+    ``accept_index`` / ``draft_token_num``: the accepted path of a draft tree, see
+    :func:`commit_kda_replayssm_spec_all_layers`.
 
     Single commit entry point shared by the generic spec_utils commit and the
     dspark/dflash direct `update_mamba_state_after_mtp_verify` path. The SSM state
@@ -384,6 +421,8 @@ def commit_kda_replayssm_after_verify(
         mamba_steps_to_track=mamba_steps_to_track,
         null_block_id=null_block_id,
         ring_indices=ring_indices,
+        accept_index=accept_index,
+        draft_token_num=draft_token_num,
     )
     # Conv rollback + track-slot conv snapshot, per conv group (fold already did
     # the ssm side via HAS_TRACK). Loop mirrors the recurrent commit's zip; track

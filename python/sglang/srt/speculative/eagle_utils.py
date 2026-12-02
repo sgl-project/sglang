@@ -651,15 +651,23 @@ def _verify_uses_greedy(
     is_hip: bool,
     is_xpu: bool,
     use_rejection_sampling: bool,
+    tree_sampling: bool = False,
 ) -> bool:
     """Whether EAGLE verify must commit argmax instead of taking the sampling path.
 
     HIP has no CUDA/MUSA sampling-verify kernels, so it used to be listed here
-    unconditionally. Rejection sampling routes it through the pure-Triton chain
-    sampler instead, so only a HIP run without that still has to go greedy. Every
-    other platform reduces to the original predicate.
+    unconditionally. Rejection sampling routes a chain through the pure-Triton
+    chain sampler instead. A draft tree (topk > 1), which rejection sampling does
+    not take, samples through the Triton target-only tree sampler where the
+    platform has one (``tree_sampling``). Only a HIP run with neither still has to
+    go greedy. Every other platform reduces to the original predicate.
     """
-    return is_all_greedy or is_cpu or is_xpu or (is_hip and not use_rejection_sampling)
+    return (
+        is_all_greedy
+        or is_cpu
+        or is_xpu
+        or (is_hip and not use_rejection_sampling and not tree_sampling)
+    )
 
 
 def _can_use_sparse_uno_tree_target_sampling(
@@ -890,6 +898,9 @@ def _tree_accept(
         is_hip=_is_hip,
         is_xpu=_is_xpu,
         use_rejection_sampling=use_rejection_sampling,
+        # a tree would otherwise ignore the requests' temperature on ROCm
+        tree_sampling=getattr(verify_input, "topk", 1) > 1
+        and tree_speculative_sampling_target_only is not None,
     )
     sparse = not greedy and _can_use_sparse_uno_tree_target_sampling(
         uno_target_max_top_k,

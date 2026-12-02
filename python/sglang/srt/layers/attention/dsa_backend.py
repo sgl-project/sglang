@@ -98,10 +98,15 @@ from sglang.srt.layers.attention.dsa.dsa_topk_backend import (
 from sglang.srt.layers.attention.dsa.kpool_plan import (
     KPoolExtendPlan,
     KPoolWritePlan,
+    refresh_tree_verify_plan,
 )
 from sglang.srt.layers.attention.dsa.prims_ts import (
     PrimsTSSparseMLA,
     check_prims_ts_sparse_mla_support,
+)
+from sglang.srt.layers.attention.dsa.tree_verify import (
+    dsa_tree_verify,
+    prepare_tree_verify,
 )
 from sglang.srt.layers.attention.dsa.utils import (
     can_dsa_prefill_cp_interleave,
@@ -1130,6 +1135,8 @@ class DeepseekSparseAttnBackend(
                 )
 
         # Speculative decoding
+        # Target verify of a draft tree: see dsa/tree_verify.py
+        self.tree_verify = dsa_tree_verify()
         self.topk = get_spec().speculative_eagle_topk or 0
         self.speculative_num_steps = speculative_num_steps
         self.speculative_num_draft_tokens = get_spec().speculative_num_draft_tokens
@@ -1725,6 +1732,15 @@ class DeepseekSparseAttnBackend(
             out_cache_loc=getattr(forward_batch, "out_cache_loc", None),
             actual_forward_mode=getattr(forward_batch, "actual_forward_mode", None),
         )
+        if forward_batch.forward_mode.is_target_verify() and self.tree_verify:
+            self._prepare_tree_verify(
+                self.forward_metadata,
+                forward_batch.spec_info,
+                getattr(forward_batch, "out_cache_loc", None),
+                forward_batch.req_pool_indices,
+                forward_batch.seq_lens,
+                forward_batch.batch_size,
+            )
 
         self.init_kernel_metadata(forward_batch)
 
@@ -2115,6 +2131,15 @@ class DeepseekSparseAttnBackend(
             kpool_inputs=kpool_inputs,
         )
         self.forward_metadata = metadata
+        if forward_batch.forward_mode.is_target_verify() and self.tree_verify:
+            self._prepare_tree_verify(
+                metadata,
+                forward_batch.spec_info,
+                forward_batch.out_cache_loc,
+                forward_batch.req_pool_indices,
+                forward_batch.seq_lens,
+                batch_size,
+            )
         self.init_kernel_metadata(forward_batch)
 
     def init_dcp_prefill_crossover(
@@ -2956,6 +2981,44 @@ class DeepseekSparseAttnBackend(
         )
 
         self.forward_metadata = metadata
+
+    def _prepare_tree_verify(
+        self, metadata, spec_info, out_cache_loc, req_pool_indices, seq_lens, bs: int
+    ) -> None:
+        """Target verify of a draft tree, outside any graph and after the chain's
+        metadata is built: give every row its node's context (dsa/tree_verify.py)."""
+        assert self.dsa_index_kpool > 1 and metadata.page_table_1 is not None, (
+            "DSA tree verify is implemented for the k-pool indexer"
+        )
+        n = self.speculative_num_draft_tokens
+        rows = bs * n
+        plan = metadata.kpool_write_plan
+        prepare_tree_verify(
+            spec_info=spec_info,
+            out_cache_loc=out_cache_loc,
+            req_pool_indices=req_pool_indices,
+            seq_lens=seq_lens,
+            page_table=metadata.page_table_1,
+            row_lens=metadata.dsa_seqlens_expanded,
+            dsa_lens=metadata.dsa_cache_seqlens_int32,
+            plan_lens=plan.seqlens_per_q,
+            plan_pool_lens=plan.pool_seqlens_per_q,
+            bs=bs,
+            num_draft_tokens=n,
+            topk=max(self.topk, 1),
+            max_requests=self.req_to_token.shape[0],
+            kpool=self.dsa_index_kpool,
+            tail_size=self.dsa_index_kpool + n,
+            index_topk=self.dsa_index_topk,
+        )
+        metadata.dsa_cu_seqlens_k[1 : 1 + rows].copy_(
+            torch.cumsum(
+                metadata.dsa_cache_seqlens_int32[:rows], dim=0, dtype=torch.int32
+            )
+        )
+        refresh_tree_verify_plan(
+            metadata, index_page_size=self._kpool_index_page_size()
+        )
 
     def forward_extend(
         self,
@@ -5583,6 +5646,9 @@ class DeepseekSparseAttnMultiStepBackend:
     # Per-step draft decode replays from precomputed GPU metadata; opt out so
     # decide_needs_cpu_seq_lens' OR over the backends stays False.
     needs_cpu_seq_lens: bool = False
+    # A draft step's KV length is seq_lens, the committed prefix: with topk > 1 every
+    # tree row is a decode row of its own over its request's prefix.
+    tree_rows_are_requests: bool = True
     # The runner's RunnerIds, as its per-step backends carry it.
     runner_ids = None
 
@@ -5608,11 +5674,38 @@ class DeepseekSparseAttnMultiStepBackend:
                 )
             )
 
+    def _tree_rows(self, forward_batch):
+        """The batch as the per-step backends see it: with topk > 1, one decode row
+        per tree row (request-major) over its request's committed prefix."""
+        topk = self.topk
+        if topk <= 1:
+            return forward_batch
+        from types import SimpleNamespace
+
+        rows = SimpleNamespace(**vars(forward_batch))
+        rows.batch_size = forward_batch.batch_size * topk
+        rows.req_pool_indices = forward_batch.req_pool_indices.repeat_interleave(
+            topk, dim=0
+        )
+        rows.seq_lens = forward_batch.seq_lens.repeat_interleave(topk, dim=0)
+        seq_lens_cpu = getattr(forward_batch, "seq_lens_cpu", None)
+        if seq_lens_cpu is not None:
+            rows.seq_lens_cpu = seq_lens_cpu.repeat_interleave(topk, dim=0)
+        seq_lens_sum = getattr(forward_batch, "seq_lens_sum", None)
+        if seq_lens_sum is not None:
+            rows.seq_lens_sum = seq_lens_sum * topk
+        num_padding = getattr(forward_batch, "num_padding", None)
+        if num_padding is not None:
+            rows.num_padding = num_padding * topk
+        return rows
+
     def init_forward_metadata(self, forward_batch: ForwardBatch):
+        forward_batch = self._tree_rows(forward_batch)
         for i in range(self.speculative_num_steps - 1):
             self.attn_backends[i].init_forward_metadata(forward_batch)
 
     def init_cuda_graph_state(self, max_bs: int, max_num_tokens: int):
+        max_bs *= max(self.topk, 1)
         for i in range(self.speculative_num_steps - 1):
             self.attn_backends[i].init_cuda_graph_state(max_bs, max_num_tokens)
 
@@ -5623,6 +5716,7 @@ class DeepseekSparseAttnMultiStepBackend:
     ):
         from sglang.srt.model_executor.forward_batch_info import build_inner_fb_view
 
+        forward_batch = self._tree_rows(forward_batch)
         inner_fb = None
         if in_capture or any(
             backend.requires_eager_metadata for backend in self.attn_backends
@@ -5836,5 +5930,6 @@ class DeepseekSparseAttnMultiStepBackend:
                 )
 
     def init_forward_metadata_in_graph(self, forward_batch: ForwardBatch) -> None:
+        forward_batch = self._tree_rows(forward_batch)
         for i in range(self.speculative_num_steps - 1):
             self.attn_backends[i].init_forward_metadata_in_graph(forward_batch)

@@ -46,6 +46,7 @@ from sglang.srt.runtime_context import get_platform
 from sglang.srt.utils.common import (
     parse_connector_type,
 )
+from sglang.srt.utils.device import is_gfx95_supported
 
 logger = logging.getLogger(__name__)
 
@@ -468,12 +469,20 @@ def handle_linear_attn_backend(server_args: Any):
     # same length and folds via its own fused verify ring-write +
     # commit_kda_replayssm_after_verify.
     if cfg.enable_linear_replayssm_spec:
-        if cfg.speculative_eagle_topk not in (None, 1):
+        # A draft tree (topk > 1) has one ReplaySSM verify: the gfx950 KDA kernel,
+        # which keeps node i at ring step i and folds the accepted path on commit.
+        if cfg.speculative_eagle_topk not in (None, 1) and not (
+            get_platform().is_hip
+            and is_gfx95_supported()
+            and cfg.speculative_num_draft_tokens in (6, 8)
+            and uses_kda_attention(model_config_of(server_args).hf_config)
+        ):
             raise ValueError(
                 "--enable-linear-replayssm-spec requires a linear draft chain "
                 "(--speculative-eagle-topk in {None, 1}); the chunked verify "
                 "kernel uses a strictly-lower causal mask and is invalid for "
-                "EAGLE tree verify. Got "
+                "EAGLE tree verify. A KDA model on gfx950 with 6 or 8 draft "
+                "tokens verifies a tree with its own kernel. Got "
                 f"--speculative-eagle-topk={cfg.speculative_eagle_topk!r}."
             )
         if verify == "aiter":
