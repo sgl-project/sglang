@@ -233,7 +233,7 @@ def host_memory_budget_plain_hugetlb(
     if is_hip():
         from sglang.srt.mem_cache.pool_host.rocm_budget import clamp_plain_budget
 
-        return clamp_plain_budget(plain // ranks), pool // ranks
+        return clamp_plain_budget(plain // ranks, allocator), pool // ranks
     return plain // ranks, pool // ranks
 
 

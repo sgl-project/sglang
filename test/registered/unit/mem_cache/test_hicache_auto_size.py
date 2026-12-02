@@ -1,6 +1,7 @@
 import os
 import tempfile
 import unittest
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
@@ -231,40 +232,40 @@ class TestRocmPinnableShare(CustomTestCase):
     def test_hipHostMalloc_pools_fit_the_free_gtt(self):
         """hipHostMalloc host pools draw on GTT shared with every process on the node,
         so a share sized from the TTM limit or the GTT total overflows hipHostMalloc
-        when GTT is the smaller or another engine holds some, on any ROCm GPU."""
+        when GTT is the smaller or another engine holds some, on any ROCm GPU.
+        hipHostRegister'd storage pools are not GTT and keep the TTM share."""
         gib = 1024**3
         with tempfile.TemporaryDirectory() as root:
-            ttm = os.path.join(root, "pages_limit")
-            with open(ttm, "w") as f:
-                f.write(str(1536 * gib // 4096))
             device = os.path.join(root, "card0", "device")
             os.makedirs(device)
             for name, gtt in (("total", 1376), ("used", 300)):
                 with open(os.path.join(device, f"mem_info_gtt_{name}"), "w") as f:
                     f.write(str(gtt * gib))
-            free_share = (1076 * gib - rocm_budget.ROCM_PINNED_RESERVE_BYTES * 8) // 8
-            for gfx950 in (True, False):
-                with (
-                    self.subTest(gfx950=gfx950),
-                    patch.object(common, "_is_hip", True),
-                    patch.dict(os.environ, {"HSA_USERPTR_FOR_PAGED_MEM": "0"}),
-                    patch.object(
-                        rocm_budget, "is_gfx95_supported", return_value=gfx950
-                    ),
-                    patch.object(
-                        rocm_budget.resource, "getpagesize", return_value=4096
-                    ),
-                    patch.object(rocm_budget.base, "ranks_per_host", return_value=8),
-                    patch.object(rocm_budget, "_TTM_PAGES_LIMIT_PATH", ttm),
-                    patch.object(
-                        rocm_budget,
-                        "_GTT_INFO_GLOB",
-                        os.path.join(root, "card*", "device", "mem_info_gtt_total"),
-                    ),
-                ):
-                    self.assertEqual(
-                        rocm_budget.rocm_pinnable_share_bytes(), free_share
-                    )
+            gtt_free = rocm_budget._gtt_free_bytes(Path(root))
+        self.assertEqual(gtt_free, 1076 * gib)
+
+        def share(limit_gib):
+            return (limit_gib * gib - rocm_budget.ROCM_PINNED_RESERVE_BYTES * 8) // 8
+
+        # (gfx950, allocator) -> GiB the 8 ranks' shares are cut from
+        cases = (
+            (True, common.HostTensorAllocator, 1076),
+            (False, common.HostTensorAllocator, 1076),
+            (True, common.ShmHostTensorAllocator, 1536),
+        )
+        for gfx950, allocator, limit_gib in cases:
+            with (
+                self.subTest(gfx950=gfx950, allocator=allocator.__name__),
+                patch.object(common, "_is_hip", True),
+                patch.dict(os.environ, {"HSA_USERPTR_FOR_PAGED_MEM": "0"}),
+                patch.object(rocm_budget, "is_gfx95_supported", return_value=gfx950),
+                patch.object(rocm_budget.base, "ranks_per_host", return_value=8),
+                patch.object(rocm_budget, "_ttm_limit_bytes", return_value=1536 * gib),
+                patch.object(rocm_budget, "_gtt_free_bytes", return_value=gtt_free),
+            ):
+                self.assertEqual(
+                    rocm_budget.rocm_pinnable_share_bytes(allocator), share(limit_gib)
+                )
 
 
 if __name__ == "__main__":

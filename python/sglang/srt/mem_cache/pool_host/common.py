@@ -487,10 +487,20 @@ def _log_hip_owned_host_pool() -> None:
         )
 
 
-def hip_owned_host_memory_enabled() -> bool:
-    """Whether pinned HiCache host pools are hipHostMalloc'd GTT memory on this ROCm
-    process (HSA_USERPTR_FOR_PAGED_MEM=0) rather than hipHostRegister'd USERPTR."""
-    return _is_hip and os.environ.get("HSA_USERPTR_FOR_PAGED_MEM") == "0"
+def hip_host_memory_is_gtt(
+    allocator: Union[HostTensorAllocator, type[HostTensorAllocator], None],
+) -> bool:
+    """Whether host memory pinned through ``allocator`` (an instance or its class;
+    None is torch's pinned allocator) is hipHostMalloc'd GTT memory, which
+    HSA_USERPTR_FOR_PAGED_MEM=0 selects on ROCm."""
+    # Storage allocators own their backing (shm fds, registered transfer buffers),
+    # which hipHostRegister pins as USERPTR whatever the variable says.
+    allocator_cls = allocator if isinstance(allocator, type) else type(allocator)
+    return (
+        _is_hip
+        and os.environ.get("HSA_USERPTR_FOR_PAGED_MEM") == "0"
+        and (allocator is None or allocator_cls is HostTensorAllocator)
+    )
 
 
 def _uses_hip_owned_host_memory(
@@ -498,12 +508,7 @@ def _uses_hip_owned_host_memory(
 ) -> bool:
     # hipHostRegister memory is USERPTR even with HSA_USERPTR_FOR_PAGED_MEM=0; any page
     # migration in it stalls every GPU queue while KFD revalidates. GTT never migrates.
-    return (
-        hip_owned_host_memory_enabled()
-        and pin_memory
-        # Storage allocators own their backing (shm fds, registered transfer buffers).
-        and type(allocator) is HostTensorAllocator
-    )
+    return pin_memory and hip_host_memory_is_gtt(allocator)
 
 
 def alloc_owned_host_tensor(
