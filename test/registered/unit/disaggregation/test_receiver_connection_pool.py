@@ -18,9 +18,11 @@ import numpy as np
 import zmq
 
 from sglang.srt.disaggregation.base.conn import KVPoll
+from sglang.srt.disaggregation.common.bootstrap import DeferredBootstrap
 from sglang.srt.disaggregation.common.conn import (
     CommonKVManager,
     CommonKVReceiver,
+    KVTransferError,
 )
 from sglang.srt.disaggregation.common.staging_handler import DecodeStagingHandler
 from sglang.srt.disaggregation.mooncake.conn import (
@@ -51,6 +53,8 @@ def _manager(manager_class=CommonKVManager):
     """Construct control-plane state without creating an engine or worker threads."""
     manager = manager_class.__new__(manager_class)
     manager.request_status = {}
+    manager.failure_lock = threading.Lock()
+    manager.failure_records = {}
     manager.prefill_response_tracker = {}
     manager.required_prefill_response_num_table = {}
     manager.addr_to_rooms_tracker = defaultdict(set)
@@ -155,6 +159,38 @@ class TestReceiverControlMessages(CustomTestCase):
             "nixl": NixlKVManager,
             "mori": MoriKVManager,
         }
+
+    def test_first_deferred_failure_frame_reports_known_transport_error(self):
+        target = ("127.0.0.1", 6000)
+        reason = "state transfer to decode failed"
+        for backend in ("nixl", "mori"):
+            with self.subTest(backend=backend):
+                prefill = _manager(self.backends[backend])
+                decode = _manager(self.backends[backend])
+                prefill._prefill_unique_rank = Mock(return_value=0)
+                prefill._send_multipart_locked = Mock()
+                prefill.deferred_bootstrap = DeferredBootstrap(8)
+                prefill.deferred_bootstrap.open(17, object())
+                prefill.deferred_bootstrap.register(17, target)
+                prefill.request_status[17] = KVPoll.WaitingForInput
+                decode.defer_decode_allocation = True
+                receiver = CommonKVReceiver(decode, "prefill:8998", 17)
+
+                prefill.conclude_failure(
+                    bootstrap_room=17, failure_reason=reason, targets=[target]
+                )
+                # The scheduler can poll and retire the receiver after just
+                # the bootstrap notification, before the final transfer status.
+                first = prefill._send_multipart_locked.call_args_list[0].args[1]
+                room, status, rank, reported = decode.parse_kv_status_message(first)
+                decode.apply_prefill_status(
+                    bootstrap_room=room,
+                    status=status,
+                    prefill_rank=rank,
+                    failure_reason=reported,
+                )
+                with self.assertRaisesRegex(KVTransferError, reason):
+                    receiver.failure_exception()
 
     def _make_receiver(self, backend):
         manager = _manager(self.backends[backend])

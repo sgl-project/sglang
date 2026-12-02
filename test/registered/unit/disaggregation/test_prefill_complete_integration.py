@@ -1393,7 +1393,16 @@ class TestAllocationIntegration(CustomTestCase):
         self.assertNotIn(1, self.decode.failure_records)
 
     def test_receiver_retirement_waits_for_recompute_error_callback(self):
-        receiver = self.receiver()
+        self._check_retirement_waits_for_recompute(self.receiver())
+
+    def test_early_retirement_waits_for_recompute_error_callback(self):
+        self.decode.defer_decode_allocation = False
+        with get_context().override_server_args(
+            disaggregation_decode_allocation_policy="early"
+        ):
+            self._check_retirement_waits_for_recompute(self.receiver(policy="early"))
+
+    def _check_retirement_waits_for_recompute(self, receiver):
         error_started = threading.Event()
         finish_error = threading.Event()
         retirement_started = threading.Event()
@@ -1425,7 +1434,9 @@ class TestAllocationIntegration(CustomTestCase):
             error.result(timeout=5)
             retirement.result(timeout=5)
         self.assertFalse(receiver._owns_bootstrap_room)
-        self.assertEqual(self.decode.failure_records[1], "HTTP error")
+        self.assertNotIn(1, self.decode.failure_records)
+        with self.assertRaisesRegex(KVTransferError, "HTTP error"):
+            receiver.failure_exception()
 
     def test_rebootstrap_dispatch_precedes_ready_without_allocating(self):
         receiver = self.receiver()
