@@ -8,6 +8,7 @@ from sglang.srt.mem_cache.allocation import alloc_for_spec_decode
 from sglang.srt.mem_cache.allocation_sizing import decode_alloc_targets
 from sglang.srt.model_executor.forward_mode import CaptureHiddenMode
 from sglang.srt.speculative.spec_info import SpecInput, SpecInputType
+from sglang.srt.utils.device import is_pin_memory_available
 
 
 @dataclass
@@ -130,23 +131,28 @@ class UnoDraftInput(SpecInput):
             batch.reqs, page_size=batch.token_to_kv_pool_allocator.page_size
         )
 
+        # Pinned so the non_blocking copies below are stream-ordered; a pageable
+        # source is copied synchronously on CUDA but races on XPU.
+        pin_memory = is_pin_memory_available(batch.device)
         current_cpu = torch.tensor(
             allocated_lens,
             dtype=torch.int32,
             device="cpu",
+            pin_memory=pin_memory,
         )
         next_cpu = torch.tensor(
             target_lens,
             dtype=torch.int32,
             device="cpu",
+            pin_memory=pin_memory,
         )
         current_device = current_cpu.to(
             batch.device,
-            non_blocking=True,
+            non_blocking=pin_memory,
         )
         next_device = next_cpu.to(
             batch.device,
-            non_blocking=True,
+            non_blocking=pin_memory,
         )
 
         alloc_for_spec_decode(
