@@ -1556,6 +1556,10 @@ class Envs:
     SGLANG_FLASHINFER_PREFILL_SPLIT_TILE_SIZE = EnvInt(4096)
     SGLANG_FLASHINFER_DECODE_SPLIT_TILE_SIZE = EnvInt(2048)
     SGLANG_FLASHINFER_AUTOTUNE_CACHE = EnvBool(True)
+    # Use CUDA-graph capture for FlashInfer CuteDSL MoE SwapAB cold-L2
+    # autotuning so eager host-enqueue stalls cannot outrun delay_kernel and
+    # flatten per-tile timings. Set to 0 to keep FlashInfer's eager default.
+    SGLANG_FLASHINFER_SWAPAB_AUTOTUNE_CUDA_GRAPH = EnvBool(True)
     # Also autotune one EXTEND-shaped dummy at max_prefill_tokens during
     # warmup. Opt-in: the extra forward needs transient activation headroom
     # that small-VRAM or tightly-packed configs may not have.
