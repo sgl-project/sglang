@@ -353,13 +353,16 @@ def fa4_sm100_serves_head_dims(model_config) -> bool:
     )
 
 
-def _sm100_mha_backend(model_config) -> str:
+def _sm100_mha_backend(model_config, kv_cache_dtype: str = "auto") -> str:
+    # FA4 prefill on SM100 has no FP8 KV cache path (BF16 Q vs FP8 K); triton
+    # serves FP8 KV and asymmetric head dims.
+    fa4_ok = kv_cache_dtype not in ("fp8_e4m3", "fp8_e5m2")
     # trtllm_mha requires equal K/V row widths; fa4 carries v_head_dim through.
     if model_config.has_asymmetric_kv:
-        return "fa4"
+        return "fa4" if fa4_ok else "triton"
     if trtllm_gen_mha_serves_head_dims(model_config):
         return "trtllm_mha"
-    backend = "fa4" if fa4_sm100_serves_head_dims(model_config) else "triton"
+    backend = "fa4" if fa4_ok and fa4_sm100_serves_head_dims(model_config) else "triton"
     missing = sorted(
         {
             (qk, vo)
@@ -438,7 +441,7 @@ def get_default_attn_backend(server_args: Any, use_mla_backend: bool, model_conf
                 or _forces_eagle_topk_one(cfg.speculative_algorithm)
             )
         ):
-            return _sm100_mha_backend(model_config)
+            return _sm100_mha_backend(model_config, cfg.kv_cache_dtype)
         elif get_platform().is_hip:
             return "aiter"
         elif is_mps():

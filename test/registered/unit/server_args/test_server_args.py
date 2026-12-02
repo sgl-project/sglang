@@ -2441,6 +2441,47 @@ class TestFa4PageSizeAutoForce(CustomTestCase):
         self.assertEqual(resolved_view(args).page_size, 128)
 
 
+class TestFa4PrefillFp8KvCache(CustomTestCase):
+    """FA4 prefill on SM100 has no FP8 KV cache path; reject it at startup."""
+
+    def _args(self, kv_cache_dtype, **backends):
+        args = ServerArgs(model_path="dummy", kv_cache_dtype=kv_cache_dtype, **backends)
+        args._model_config = MagicMock()
+        return args
+
+    @override_platform(is_sm100=True)
+    def test_sm100_rejects_fa4_prefill_with_fp8_kv(self):
+        cases = (
+            {"attention_backend": "fa4"},
+            {
+                "prefill_attention_backend": "fa4",
+                "decode_attention_backend": "trtllm_mha",
+            },
+        )
+        for kv in ("fp8_e4m3", "fp8_e5m2"):
+            for backends in cases:
+                with self.subTest(kv=kv, **backends):
+                    with (
+                        patch(
+                            "sglang.srt.arg_groups.attention_hook.use_mla_backend",
+                            return_value=False,
+                        ),
+                        self.assertRaisesRegex(ValueError, "FA4 prefill"),
+                    ):
+                        handle_attention_backend_compatibility(
+                            self._args(kv, **backends)
+                        )
+
+    @override_platform(is_sm100=True)
+    def test_sm100_fa4_with_bf16_kv_still_accepted(self):
+        with patch(
+            "sglang.srt.arg_groups.attention_hook.use_mla_backend", return_value=False
+        ):
+            handle_attention_backend_compatibility(
+                self._args("auto", attention_backend="fa4")
+            )
+
+
 class TestContextParallelServerArgs(CustomTestCase):
     def setUp(self):
         self.parser = server_args_module.argparse.ArgumentParser()

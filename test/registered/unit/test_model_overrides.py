@@ -1008,9 +1008,11 @@ def _sm100_head_dim_model_config(head_dim, v_head_dim=None, *, swa_head_dim=None
 class TestSm100DefaultAttnBackendHeadDims(CustomTestCase):
     """SM100 default MHA backend leaves trtllm_mha when trtllm-gen has no kernel for the head dims."""
 
-    def _default(self, model_config):
+    def _default(self, model_config, kv_cache_dtype="auto"):
         server_args = SimpleNamespace(
-            speculative_algorithm=None, speculative_eagle_topk=None
+            speculative_algorithm=None,
+            speculative_eagle_topk=None,
+            kv_cache_dtype=kv_cache_dtype,
         )
         with override_platform(
             is_sail=False,
@@ -1060,6 +1062,21 @@ class TestSm100DefaultAttnBackendHeadDims(CustomTestCase):
 
     def test_asymmetric_kv_still_uses_fa4(self):
         self.assertEqual(self._default(_sm100_head_dim_model_config(192, 128)), "fa4")
+
+    def test_fp8_kv_cache_keeps_fa4_out_of_the_default(self):
+        # FA4 prefill on SM100 reads the FP8 cache with BF16 Q and asserts.
+        for kv in ("fp8_e4m3", "fp8_e5m2"):
+            with self.subTest(kv=kv):
+                self.assertEqual(
+                    self._default(_sm100_head_dim_model_config(96), kv), "triton"
+                )
+                self.assertEqual(
+                    self._default(_sm100_head_dim_model_config(192, 128), kv),
+                    "triton",
+                )
+        self.assertEqual(
+            self._default(_sm100_head_dim_model_config(128), "fp8_e4m3"), "trtllm_mha"
+        )
 
 
 if __name__ == "__main__":

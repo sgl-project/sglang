@@ -203,6 +203,19 @@ def handle_attention_backend_compatibility(server_args: Any):
     run_post_process_pass(server_args, _cutedsl_prefill_backend_fill)
 
     prefill_backend, decode_backend = attention_backends_of(resolved_view(server_args))
+    if (
+        prefill_backend == "fa4"
+        and get_platform().is_sm100
+        and cfg.kv_cache_dtype in ("fp8_e4m3", "fp8_e5m2")
+        and not use_mla_backend(server_args)
+    ):
+        # FA4 prefill keeps Q in BF16 but reads the paged FP8 cache, and the
+        # SM100 kernel asserts q.dtype == k.dtype at the first extend.
+        raise ValueError(
+            f"FA4 prefill on SM100 does not support --kv-cache-dtype "
+            f"{cfg.kv_cache_dtype}; use a BF16 KV cache or another "
+            "prefill attention backend (e.g. trtllm_mha or flashinfer)."
+        )
     if "trtllm_mha" in (prefill_backend, decode_backend):
         if prefill_backend == "trtllm_mha" and not (
             get_platform().is_sm90 or get_platform().is_sm100 or get_platform().is_sm120
