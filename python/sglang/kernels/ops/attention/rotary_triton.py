@@ -48,15 +48,24 @@ def _triton_mrope_forward_fused(
     w_sin = w_cos + half_rd
     cos_offsets = tl.arange(0, pad_hd // 2)
     if is_interleaved:
+        in_rotary = cos_offsets < half_rd
         if is_interleaved_glm:
-            axes = tl.load(axis_map_ptr + cos_offsets, mask=cos_offsets < (pad_hd // 2))
+            axes = tl.load(axis_map_ptr + cos_offsets, mask=in_rotary, other=-1)
             t_mask = axes == 0
             h_mask = axes == 1
             w_mask = axes == 2
         else:
-            h_mask = ((cos_offsets % 3) == 1) & (cos_offsets <= 3 * mrope_section_h)
-            w_mask = ((cos_offsets % 3) == 2) & (cos_offsets <= 3 * mrope_section_w)
-            t_mask = ~(h_mask | w_mask)
+            h_mask = (
+                ((cos_offsets % 3) == 1)
+                & (cos_offsets <= 3 * mrope_section_h)
+                & in_rotary
+            )
+            w_mask = (
+                ((cos_offsets % 3) == 2)
+                & (cos_offsets <= 3 * mrope_section_w)
+                & in_rotary
+            )
+            t_mask = ~(h_mask | w_mask) & in_rotary
     else:
         t_end = mrope_section_t
         h_end = t_end + mrope_section_h
