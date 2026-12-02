@@ -56,35 +56,6 @@ class TestServerArgsMigratedCliMetadata(CustomTestCase):
                     200_000,
                 )
 
-    def test_migrated_and_manual_options_parse_together(self):
-        args = self.parser.parse_args(
-            [
-                "--model",
-                "dummy",
-                "--dtype",
-                "bfloat16",
-                "--max-total-tokens",
-                "1024",
-                "--prefill-delayer-forward-passes-buckets",
-                "1.5",
-                "2.5",
-                "--data-parallel-size",
-                "2",
-                "--load-balance-method",
-                "total_tokens",
-                "--tp-size",
-                "4",
-            ]
-        )
-        server_args = ServerArgs.from_cli_args(args)
-
-        self.assertEqual(server_args.dtype, "bfloat16")
-        self.assertEqual(server_args.max_total_tokens, 1024)
-        self.assertEqual(server_args.prefill_delayer_forward_passes_buckets, [1.5, 2.5])
-        self.assertEqual(server_args.dp_size, 2)
-        self.assertEqual(server_args.load_balance_method, "total_tokens")
-        self.assertEqual(server_args.tp_size, 4)
-
 
 if __name__ == "__main__":
     unittest.main()

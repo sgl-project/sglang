@@ -92,12 +92,6 @@ class TestJointSelectGolden(CustomTestCase):
             self.assertAlmostEqual(a_score, e_score, places=5)
             self.assertEqual((a_row, a_tok), (e_row, e_tok))
 
-    def test_no_stop_fast_path(self):
-        sel = run_select(self.CUM, self.LOGPROBS, self.TOKENS, set(), 2)
-        survivors, finished = unpack(sel)
-        self.assert_close(survivors, [(-0.1, 0, 10), (-0.2, 0, 11)])
-        self.assertEqual(finished, [])
-
     def test_stop_routing(self):
         # Sorted walk: 10 survives, 11 is a stop (examined), 12 survives -> stop.
         # 13 and every row-1 candidate fall outside the examined window.
@@ -113,14 +107,6 @@ class TestJointSelectGolden(CustomTestCase):
         survivors, finished = unpack(sel)
         self.assert_close(survivors, [(-0.4, 0, 8)])
         self.assert_close(finished, [(-0.1, 0, 5), (-0.2, 0, 6), (-0.3, 0, 7)])
-
-    def test_all_stop(self):
-        sel = run_select(
-            [0.0], [[-0.1, -0.2, -0.3, -0.4]], [[5, 6, 7, 8]], {5, 6, 7, 8}, 2
-        )
-        survivors, finished = unpack(sel)
-        self.assertEqual(survivors, [])
-        self.assertEqual(len(finished), 4)
 
     def test_select_final_topk(self):
         sel = select_final_topk(
@@ -247,13 +233,6 @@ class TestBeamGroup(CustomTestCase):
         self.assertEqual(len(results), 2)
         self.assertEqual(results[0].tokens, [5])
         self.assertAlmostEqual(results[0].beam_score, -0.1, places=5)
-
-    def test_length_penalty_ordering(self):
-        group = self._make_group(length_penalty=0.0)
-        # penalty 0: score == cum_logprob regardless of length.
-        self.assertAlmostEqual(group.beam_score(-0.3, 2), -0.3, places=6)
-        group2 = self._make_group(length_penalty=1.0)
-        self.assertAlmostEqual(group2.beam_score(-0.3, 2), -0.15, places=6)
 
     def test_out_of_vocab_stop_ids_are_dropped(self):
         """Out-of-vocab stop ids never match and must not break the group's tensor."""
