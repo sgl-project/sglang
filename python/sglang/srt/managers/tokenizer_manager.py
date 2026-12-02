@@ -62,7 +62,10 @@ from sglang.srt.beam_search.output import (
     build_beam_search_out,
     try_build_beam_search_out_dict,
 )
-from sglang.srt.configs.model_config import ModelConfig
+from sglang.srt.configs.model_config import (
+    ModelConfig,
+    is_encoderless_language_only_model,
+)
 from sglang.srt.constants import HEALTH_CHECK_RID_PREFIX
 from sglang.srt.disaggregation.encoder.receiver import create_mm_receiver
 from sglang.srt.disaggregation.mode import DisaggregationMode
@@ -284,6 +287,18 @@ def _reject_missing_dispatched_encoder_embedding(request_obj, mm_inputs):
             detail=(
                 "The encoder did not return multimodal embeddings. "
                 "The request was not run locally in language-only mode."
+            ),
+        )
+
+
+def _reject_local_mm_without_encoder(model_architectures):
+    """Refuse local multimodal work on a language-only server that built no encoder."""
+    if is_encoderless_language_only_model(model_architectures):
+        raise fastapi.HTTPException(
+            status_code=HTTPStatus.SERVICE_UNAVAILABLE,
+            detail=(
+                "No encoder is registered with this language-only server, "
+                "which does not load the encoder locally."
             ),
         )
 
@@ -1447,6 +1462,9 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                 ):
                     # In language_only mode with zmq_to_scheduler/mooncake, if we didn't dispatch
                     # to encoder (e.g., only one image), process locally like non-language_only mode
+                    _reject_local_mm_without_encoder(
+                        self.model_config.hf_config.architectures
+                    )
                     mm_inputs = await self.mm_processor.process_mm_data_async(
                         image_data=obj.image_data,
                         audio_data=obj.audio_data,

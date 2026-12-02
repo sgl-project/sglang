@@ -4566,8 +4566,7 @@ class KimiK3ForConditionalGeneration(nn.Module):
             if self.config.language_only:
                 raise ValueError(
                     "Kimi-K3 --language-only servers have no vision tower; "
-                    "image inputs need a reachable --encoder-urls encoder "
-                    "(and --enable-adaptive-dispatch-to-encoder is unsupported)"
+                    "image inputs need a reachable --encoder-urls encoder"
                 )
             raise ValueError(
                 "Kimi-K3 --language-model-only servers have no vision tower "

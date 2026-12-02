@@ -2936,6 +2936,20 @@ def is_cross_encoding_pooler_model(model_architectures: List[str]) -> bool:
     return any(arch in _cross_encoding_pooler_archs for arch in model_architectures)
 
 
+# Their --language-only instances build no encoder, so every image must reach an
+# encoder instance; local multimodal processing would fail in the scheduler.
+_encoderless_language_only_archs = [
+    "KimiK3ForConditionalGeneration",
+    "KimiK31ForConditionalGeneration",
+    "MuseSparkForConditionalGeneration",
+    *INKLING2_ARCHS,
+]
+
+
+def is_encoderless_language_only_model(model_architectures: List[str]) -> bool:
+    return any(arch in _encoderless_language_only_archs for arch in model_architectures)
+
+
 # SequenceClassification models whose forward routes the head through
 # score_and_pool (per-position pooling); only these support setwise readout
 # (token_indices_to_pool). Keep in sync with callers of layers.pooler.score_and_pool.

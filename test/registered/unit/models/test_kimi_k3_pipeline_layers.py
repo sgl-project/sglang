@@ -225,6 +225,25 @@ class TestKimiK3LanguageModelOnly(CustomTestCase):
                 with self.assertRaisesRegex(ValueError, expected_msg):
                     model.get_image_feature([])
 
+    def test_language_only_refuses_images_it_would_process_locally(self):
+        """A --language-only Kimi server has no encoder, so an image left for local
+        processing (no encoder registered) is refused instead of failing prefill."""
+        from fastapi import HTTPException
+
+        from sglang.srt.managers.tokenizer_manager import (
+            _reject_local_mm_without_encoder,
+        )
+
+        for arch in (
+            "KimiK3ForConditionalGeneration",
+            "KimiK31ForConditionalGeneration",
+        ):
+            with self.subTest(arch=arch), self.assertRaises(HTTPException) as ctx:
+                _reject_local_mm_without_encoder([arch])
+            self.assertEqual(ctx.exception.status_code, 503)
+        # Models that keep their encoder under --language-only still fall back locally.
+        _reject_local_mm_without_encoder(["Qwen2VLForConditionalGeneration"])
+
     def test_multimodal_serving_still_builds_vision_modules(self):
         model, tower, projector = self._build(
             language_only=False, language_model_only=False
