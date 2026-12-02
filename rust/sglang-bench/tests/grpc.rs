@@ -58,6 +58,7 @@ impl SglangService for Mock {
                             finish_reason: done.then_some(api::FinishReason {
                                 kind: Some(api::finish_reason::Kind::Length(api::FinishLength {
                                     length: Some(want as u64),
+                                    ignored_stop: None,
                                 })),
                             }),
                             ..Default::default()
@@ -365,6 +366,13 @@ impl SglangService for Mock {
         &self,
         _: Request<api::OpenAiDetokenizeRequest>,
     ) -> Result<Response<api::OpenAiDetokenizeResponse>, Status> {
+        unimplemented!()
+    }
+
+    async fn open_ai_responses(
+        &self,
+        _: Request<api::OpenAiResponsesRequest>,
+    ) -> Result<Response<api::OpenAiResponsesResponse>, Status> {
         unimplemented!()
     }
 
