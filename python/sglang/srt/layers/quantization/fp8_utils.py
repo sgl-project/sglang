@@ -37,6 +37,7 @@ from sglang.srt.hardware_backend.npu.utils import is_npu_arch35
 from sglang.srt.layers import deep_gemm_wrapper, offloader
 from sglang.srt.layers.quantization.mxfp4_tensor import MXFP4QuantizeUtil
 from sglang.srt.runtime_context import (
+    get_context,
     get_exec,
     get_platform,
 )
@@ -65,6 +66,7 @@ from sglang.srt.utils.log_utils import print_warning_once
 
 if TYPE_CHECKING:
     from sglang.srt.layers.linear import LinearBase
+    from sglang.srt.layers.moe.moe_runner.base import MoeRunnerConfig
 
 logger = logging.getLogger(__name__)
 
@@ -825,6 +827,9 @@ def dispatch_w8a8_block_fp8_linear(
 
     # Handle explicit backend selection via --fp8-gemm-backend
     if not backend.is_auto():
+        # Per-tensor layers also ask for a block GEMM at construction but never run it.
+        if weight_block_size is not None:
+            check_deterministic_block_fp8_backend()
         linear = _dispatch_explicit_backend(backend)
     else:
         # Auto mode: Select based purely on hardware/backend availability
@@ -885,6 +890,38 @@ def torch_w8a8_block_fp8_linear(
         output_dtype=torch.bfloat16 if input_scale is not None else input.dtype,
     )
     return output.view(*input.shape[:-1], weight.shape[0])
+
+
+def can_use_xpu_fp8_moe(
+    config: MoeRunnerConfig,
+    weight_block_size: Optional[List[int]],
+    *,
+    use_mxfp8: bool = False,
+) -> bool:
+    """Check FP8 layouts and runner options supported by native XPU MoE."""
+    valid_block = (
+        weight_block_size in (None, [1, 32])
+        if use_mxfp8
+        else weight_block_size in (None, [128, 128])
+    )
+    supported_act = (config.activation, config.is_gated) in (
+        ("silu", True),
+        ("gelu_tanh", True),
+        ("relu2", False),
+    )
+    is_ep = (
+        config.num_experts is not None
+        and config.num_local_experts is not None
+        and config.num_experts != config.num_local_experts
+    )
+    return (
+        config.params_dtype == torch.bfloat16
+        and valid_block
+        and supported_act
+        and not config.apply_router_weight_on_input
+        and not config.no_combine
+        and not is_ep
+    )
 
 
 def prepare_xpu_block_scale_for_scaled_mm(
@@ -1383,6 +1420,27 @@ def _dispatch_explicit_backend(backend: Fp8GemmRunnerBackend) -> Callable:
         raise ValueError(f"Unknown FP8 GEMM backend: {backend}")
 
 
+def check_deterministic_block_fp8_backend() -> None:
+    """Refuse a block-FP8 GEMM backend that is not batch-invariant in deterministic
+    mode; called by every layer that runs block-FP8 weights."""
+    if get_fp8_gemm_runner_backend().is_aiter() and _deterministic_inference_enabled():
+        # Measured on MI350X: Qwen3.8-27B-FP8 matched its logprobs in only 289 of
+        # 1,275 responses with the AITER block-FP8 GEMM.
+        raise ValueError(
+            "--fp8-gemm-backend aiter is not batch-invariant for block-FP8 "
+            "linears, so it cannot be used with --enable-deterministic-inference. "
+            "Use --fp8-gemm-backend auto or triton."
+        )
+
+
+def _deterministic_inference_enabled() -> bool:
+    # Standalone layers (diffusion) are built without a published exec config.
+    return (
+        get_context().is_config_namespace_published("exec")
+        and get_exec().deterministic.enable_deterministic_inference
+    )
+
+
 def _dispatch_auto_backend(act_scale_ue8m0: bool = False) -> Callable:
     """Auto-select the best backend based on hardware capabilities."""
     # Priority order for auto selection:
@@ -1428,6 +1486,12 @@ def _dispatch_auto_backend(act_scale_ue8m0: bool = False) -> Callable:
         return flashinfer_gemm_w8a8_block_fp8_linear_with_fallback
     elif get_platform().is_sm120:
         return cutlass_w8a8_block_fp8_linear_with_fallback
+    elif _use_aiter and _deterministic_inference_enabled():
+        # AITER switches kernels and split-K settings with the number of tokens and
+        # can differ run to run; the Triton GEMM uses one tile configuration per
+        # weight shape and no split-K. Other layouts (32x32 UE8M0 on the MXFP8
+        # routes) keep their own dispatch.
+        return triton_w8a8_block_fp8_linear
     elif _use_aiter:
         return aiter_w8a8_block_fp8_linear
     elif _use_aiter_mxfp8_gfx1250:
@@ -2382,6 +2446,26 @@ def mxfp8_group_quantize(x: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
         )
 
         return mxfp8_e4m3_quantize(x)
+    if _is_xpu:
+        from sgl_kernel import sgl_per_token_group_quant_8bit
+
+        fp8_info = torch.finfo(torch.float8_e4m3fn)
+        q_input = torch.empty_like(x, dtype=torch.float8_e4m3fn)
+        scale_u8 = torch.empty(
+            (x.shape[0], k // 32), device=x.device, dtype=torch.uint8
+        )
+        if x.shape[0] > 0:
+            sgl_per_token_group_quant_8bit(
+                input=x,
+                output_q=q_input,
+                output_s=scale_u8,
+                group_size=32,
+                eps=1e-10,
+                fp8_min=fp8_info.min,
+                fp8_max=fp8_info.max,
+                scale_ue8m0=True,
+            )
+        return q_input, scale_u8
     if _is_cuda:
         from sglang.kernels.ops.quantization.mxfp8_group_quant import (
             mxfp8_group_quant,

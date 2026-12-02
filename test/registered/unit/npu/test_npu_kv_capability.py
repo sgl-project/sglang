@@ -170,6 +170,7 @@ def _build_pool(
         # The INT8 indexer recipe checks the memory config for HiCache.
         get_context().override_server_args(enable_hierarchical_cache=False),
         patch.object(memory_pool_npu, "get_parallel", return_value=parallel),
+        patch.object(memory_pool_npu, "is_npu_arch35", return_value=arch35),
     ):
         return NPUMLATokenToKVPool(
             16,
@@ -316,7 +317,12 @@ class TestNpuMlaPoolLayout(CustomTestCase):
                 self.assertEqual(pool.index_k_buffer.dtype, stored_dtype)
                 self.assertEqual(pool.get_index_k_buffer(0).dtype, read_dtype)
                 torch_npu = MagicMock(name="torch_npu")
-                with patch.object(memory_pool_npu, "torch_npu", torch_npu, create=True):
+                with patch.object(
+                    memory_pool_npu,
+                    "scatter_nd_update_",
+                    torch_npu.npu_scatter_nd_update_,
+                    create=True,
+                ):
                     pool.set_index_k_buffer(
                         0,
                         torch.tensor([1, 2]),
@@ -324,8 +330,9 @@ class TestNpuMlaPoolLayout(CustomTestCase):
                             2, INDEX_HEAD_DIM, dtype=bf16 if recipe is None else INT8
                         ),
                     )
-                written = torch_npu.npu_scatter_nd_update_.call_args.args[2]
-                self.assertEqual(written.dtype, stored_dtype)
+                write = torch_npu.npu_scatter_nd_update_.call_args
+                self.assertEqual(write.kwargs["impl"], "auto" if arch35 else "ascendc")
+                self.assertEqual(write.args[2].dtype, stored_dtype)
 
     def test_dsa_pool_rejects_fp8_on_a2(self):
         """A pool built without the configurator's check still refuses the
@@ -781,6 +788,23 @@ class _MockedNpuOpsTestCase(CustomTestCase):
             p = patch.object(module, "torch_npu", self.torch_npu, create=True)
             p.start()
             self.addCleanup(p.stop)
+        self.enterContext(
+            patch.multiple(
+                memory_pool_npu,
+                scatter_nd_update_=self.torch_npu.npu_scatter_nd_update_,
+                dynamic_quant=self.torch_npu.npu_dynamic_quant,
+                create=True,
+            )
+        )
+        self.enterContext(
+            patch.multiple(
+                dsa_npu_indexer,
+                dynamic_quant=self.torch_npu.npu_dynamic_quant,
+                rotary_mul=self.torch_npu.npu_rotary_mul,
+                lightning_indexer=self.torch_npu.npu_lightning_indexer,
+                create=True,
+            )
+        )
         self.pool = _build_pool(INT8, arch35=False)
         self.out_cache_loc = torch.tensor([5, 6])
 
@@ -914,8 +938,12 @@ class TestPackedKvWriteAndSparseRead(_MockedNpuOpsTestCase):
         with (
             patch.multiple(
                 "sglang.srt.hardware_backend.npu.attention.ascend_backend.torch_npu",
-                npu_kv_quant_sparse_flash_attention=quant_attn,
                 npu_sparse_flash_attention=bf16_attn,
+            ),
+            patch(
+                "sglang.srt.hardware_backend.npu.attention.ascend_backend.kv_quant_sparse_flash_attention_torch_npu",
+                quant_attn,
+                create=True,
             ),
             # Decode never takes a token-shard plan.
             patch(
