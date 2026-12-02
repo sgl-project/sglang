@@ -2,6 +2,7 @@
 title: DeepSeek-V3.1
 metatags:
     description: "Deploy DeepSeek-V3.1 MoE model with SGLang - hybrid reasoning, improved tool calling, and agentic behavior for complex multi-step tasks."
+modalities: [text]
 ---
 
 ## 1. Model Introduction
