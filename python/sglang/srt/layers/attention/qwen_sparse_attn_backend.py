@@ -1724,6 +1724,11 @@ class QwenSparseAttnBackend(AttentionBackend):
                 f"block_topk={self.qsa_profile.block_topk}, "
                 f"head_dim={layer.head_dim}, page_size={page_size}"
             )
+        if k_buffer.shape[0] % page_size:
+            return (
+                f"the KV pool has {k_buffer.shape[0]} slots, not a multiple of its "
+                f"page size {page_size}"
+            )
         return None
 
     def _resolve_flashinfer_sparse(
@@ -1828,11 +1833,11 @@ class QwenSparseAttnBackend(AttentionBackend):
             layer, forward_batch.out_cache_loc, k, v
         )
         return sparse.forward(
-            q=q.reshape(rows, layer.tp_q_head_num, layer.head_dim),
+            q=q.reshape(rows, layer.tp_q_head_num, layer.head_dim).contiguous(),
             k_buffer=kc,
             v_buffer=vc,
             page_table=page_table,
-            block_ids=indices.to(torch.int32),
+            block_ids=indices.to(torch.int32).contiguous(),
             seq_lens=metadata.sequence_lengths,
             sm_scale=layer.scaling,
             layer_id=layer.layer_id,

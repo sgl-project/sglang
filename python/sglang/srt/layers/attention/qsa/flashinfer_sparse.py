@@ -168,13 +168,8 @@ class FlashInferSparseDecode:
 
     def _hnd_view(self, buffer: torch.Tensor) -> torch.Tensor:
         """``[slots, Hkv, D]`` pool -> HND ``[pages, Hkv, page_size, D]`` view."""
-        slots = buffer.shape[0]
-        if slots % self.page_size:
-            raise ValueError(
-                f"KV pool has {slots} slots, not a multiple of page_size {self.page_size}"
-            )
         return buffer.view(
-            slots // self.page_size, self.page_size, self.num_kv_heads, self.head_dim
+            -1, self.page_size, self.num_kv_heads, self.head_dim
         ).permute(0, 2, 1, 3)
 
     def _block_table(self, *, page_table: torch.Tensor, rows: int) -> torch.Tensor:
