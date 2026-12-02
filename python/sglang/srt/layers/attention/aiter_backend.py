@@ -207,9 +207,9 @@ def _check_deterministic_mla_decode(
         # at 16 heads; at 32 and 128 heads rows still change with the batch.
         raise ValueError(
             "Deterministic inference runs aiter MLA decode only with 16 attention "
-            f"heads per GPU (after padding), but this model has {num_head}. Use "
-            "--decode-attention-backend triton or a TP size that gives 16 or fewer "
-            "heads per GPU."
+            f"heads per GPU (after padding), but there are {num_head} per GPU. Use "
+            "--decode-attention-backend triton, or a TP size without DP attention "
+            "that gives 16 or fewer heads per GPU."
         )
     if kv_cache_dtype != torch.bfloat16 or input_dtype != torch.bfloat16:
         # The resolved dtypes: --kv-cache-dtype auto takes an FP8-KV checkpoint's or
