@@ -8,20 +8,28 @@ full/linear KV pool.
 from __future__ import annotations
 
 import logging
+from collections.abc import Callable, Mapping, Sequence
 from contextlib import nullcontext
-from typing import List, Optional
+from typing import TYPE_CHECKING, List, Optional
 
+import msgspec
 import torch
 
 from sglang.srt.constants import GPU_MEMORY_TYPE_KV_CACHE
+from sglang.srt.layers.attention.qsa.config import QSAProfile
 from sglang.srt.mem_cache.device_pool_info import (
     DevicePoolInfo,
     IndexKeyBufferInfo,
     IndexKeyLayout,
 )
 from sglang.srt.mem_cache.hicache_storage import PoolName
+from sglang.srt.mem_cache.kv.decl import DerivedPartDecl, ScratchDecl, TensorPartDecl
+from sglang.srt.mem_cache.kv.routed_cache import RoutedKVCache
 from sglang.srt.mem_cache.memory_pool import GB, HybridLinearKVPool, MambaPool
 from sglang.srt.mem_cache.page_interleave_pool import PageInterleaveKVPoolMixin
+
+if TYPE_CHECKING:
+    from sglang.srt.mem_cache.kv.plan import KVStoragePlan
 
 logger = logging.getLogger(__name__)
 
@@ -51,7 +59,53 @@ def resolve_qsa_indexer_dtype(name: str) -> torch.dtype:
     )
 
 
-class QSATokenToKVPool(HybridLinearKVPool):
+class QSAIndexAccess:
+    """Indexer buffer access common to static and unified QSA storage."""
+
+    # Pending-ring dtype: the raw keys are averaged from here, so it stays bf16.
+    index_state_dtype = torch.bfloat16
+
+    def get_qsa_key_state_buffer(self, layer_id: int) -> torch.Tensor:
+        return self.qsa_key_state_buffer_pool[
+            self._transfer_full_attention_id(layer_id)
+        ]
+
+    def set_qsa_key_state_buffer(
+        self, layer_id: int, loc: torch.Tensor, token_k: torch.Tensor
+    ) -> None:
+        buffer = self.get_qsa_key_state_buffer(layer_id)
+        buffer[loc.long()] = token_k.to(buffer.dtype)
+
+    def set_qsa_rope_position_buffer(
+        self, loc: torch.Tensor, positions: torch.Tensor
+    ) -> None:
+        positions = positions.long()
+        if positions.ndim == 1:
+            positions = positions.unsqueeze(0).expand(3, -1)
+        if positions.ndim != 2 or positions.shape[0] != 3:
+            raise ValueError(
+                f"QSA RoPE positions must be [tokens] or [3, tokens], got {positions.shape}"
+            )
+        self.qsa_rope_position_buffer[loc.long()] = positions.transpose(0, 1)
+
+    def get_qsa_rope_position_buffer(self, loc: torch.Tensor) -> torch.Tensor:
+        return self.qsa_rope_position_buffer[loc.long()]
+
+    def get_qsa_compressed_k_buffer(self, layer_id: int) -> torch.Tensor:
+        # The indexer reads compressed keys before attention reads the full KV.
+        self._wait_for_layer(layer_id)
+        return self.qsa_compressed_k_buffer_pool[
+            self._transfer_full_attention_id(layer_id)
+        ]
+
+    def set_qsa_compressed_k_buffer(
+        self, layer_id: int, loc: torch.Tensor, compressed_k: torch.Tensor
+    ) -> None:
+        buffer = self.get_qsa_compressed_k_buffer(layer_id)
+        buffer[loc.long()] = compressed_k.to(buffer.dtype)
+
+
+class QSATokenToKVPool(QSAIndexAccess, HybridLinearKVPool):
     """Hybrid KV pool with the minimal BF16 state required by simple QSA."""
 
     def get_device_pool_infos(self) -> tuple[DevicePoolInfo, ...]:
@@ -74,8 +128,6 @@ class QSATokenToKVPool(HybridLinearKVPool):
     # ``compressed_slot = full_slot // ratio`` needs no ownership bookkeeping;
     # lifecycle rides the full-KV allocator and radix tree.
     # Full slot 0 is the reserved padding slot; compressed slot 0 is the inert dump.
-    # Pending-ring dtype: the raw keys are averaged from here, so it stays bf16.
-    index_state_dtype = torch.bfloat16
 
     @classmethod
     def qsa_bytes_per_token(
@@ -254,45 +306,6 @@ class QSATokenToKVPool(HybridLinearKVPool):
         k_size, v_size = self.get_kv_size_bytes()
         self.mem_usage = (k_size + v_size) / GB
 
-    def get_qsa_key_state_buffer(self, layer_id: int) -> torch.Tensor:
-        return self.qsa_key_state_buffer_pool[
-            self._transfer_full_attention_id(layer_id)
-        ]
-
-    def set_qsa_key_state_buffer(
-        self, layer_id: int, loc: torch.Tensor, token_k: torch.Tensor
-    ) -> None:
-        buffer = self.get_qsa_key_state_buffer(layer_id)
-        buffer[loc.long()] = token_k.to(buffer.dtype)
-
-    def set_qsa_rope_position_buffer(
-        self, loc: torch.Tensor, positions: torch.Tensor
-    ) -> None:
-        positions = positions.long()
-        if positions.ndim == 1:
-            positions = positions.unsqueeze(0).expand(3, -1)
-        if positions.ndim != 2 or positions.shape[0] != 3:
-            raise ValueError(
-                f"QSA RoPE positions must be [tokens] or [3, tokens], got {positions.shape}"
-            )
-        self.qsa_rope_position_buffer[loc.long()] = positions.transpose(0, 1)
-
-    def get_qsa_rope_position_buffer(self, loc: torch.Tensor) -> torch.Tensor:
-        return self.qsa_rope_position_buffer[loc.long()]
-
-    def get_qsa_compressed_k_buffer(self, layer_id: int) -> torch.Tensor:
-        # The indexer reads compressed keys before attention reads the full KV.
-        self._wait_for_layer(layer_id)
-        return self.qsa_compressed_k_buffer_pool[
-            self._transfer_full_attention_id(layer_id)
-        ]
-
-    def set_qsa_compressed_k_buffer(
-        self, layer_id: int, loc: torch.Tensor, compressed_k: torch.Tensor
-    ) -> None:
-        buffer = self.get_qsa_compressed_k_buffer(layer_id)
-        buffer[loc.long()] = compressed_k.to(buffer.dtype)
-
     @staticmethod
     def _get_paged_state_buf_infos(tensors, page_size: int):
         return (
@@ -353,3 +366,169 @@ class QSATokenToKVPool(HybridLinearKVPool):
             + self.qsa_rope_position_buffer.numel() * 8
         )
         return k_size + qsa_k_size, v_size
+
+
+def _part_prefix(draft_runner: int | None) -> str:
+    return "qsa" if draft_runner is None else f"qsa_draft_{draft_runner}"
+
+
+def qsa_storage_parts(
+    layer_ids: Sequence[int],
+    profile: QSAProfile,
+    page_size: int,
+    compressed_dtype: torch.dtype,
+    *,
+    sub_pool: str = "full",
+    draft_runner: int | None = None,
+    pending_groups: int = 1,
+) -> tuple[DerivedPartDecl, tuple[ScratchDecl, ...]]:
+    """Declare page-indexed compressed keys and request-row pending ring scratch."""
+    ratio = profile.compress_ratio
+    if page_size < ratio or page_size % ratio:
+        raise ValueError(
+            f"QSA page size {page_size} must be a multiple of ratio {ratio}"
+        )
+    layers = tuple(layer_ids)
+    if not layers:
+        raise ValueError("QSA storage needs at least one attention layer")
+    prefix = _part_prefix(draft_runner)
+    pending_size = ratio * pending_groups
+    index_shape = (profile.kv_heads, profile.head_dim)
+    compressed = TensorPartDecl(
+        name=f"{prefix}_compressed_k",
+        shape=(page_size // ratio, *index_shape),
+        dtype=compressed_dtype,
+        layer_ids=layers,
+    )
+    # Dense request-row scratch preserves req_pool_idx * ring_size indexing.
+    pending = TensorPartDecl(
+        name=f"{prefix}_pending_k",
+        shape=(pending_size, *index_shape),
+        dtype=QSAIndexAccess.index_state_dtype,
+        layer_ids=layers,
+    )
+    rope = TensorPartDecl(
+        name=f"{prefix}_pending_rope", shape=(pending_size, 3), dtype=torch.int64
+    )
+    return (
+        DerivedPartDecl(sub_pool=sub_pool, part=compressed),
+        (ScratchDecl(part=pending), ScratchDecl(part=rope)),
+    )
+
+
+def with_qsa_storage(
+    plan: KVStoragePlan,
+    profile: QSAProfile,
+    compressed_dtype: torch.dtype,
+    *,
+    draft_profile: QSAProfile | None,
+    max_verify_tokens: int | None,
+) -> KVStoragePlan:
+    ratio = min(profile.compress_ratio, (draft_profile or profile).compress_ratio)
+    if max_verify_tokens is not None and max_verify_tokens > ratio:
+        raise ValueError(
+            "QSA unified memory requires the maximum speculative verify width "
+            f"({max_verify_tokens}) to fit within the QSA compression ratio ({ratio})."
+        )
+    owner = plan.owner()
+    placement = plan.fused_draft
+    # Keep two groups when speculative verify can write into the next group
+    # before the previous group compresses or its proposals are accepted.
+    pending_groups = 2 if (placement is not None or (max_verify_tokens or 0) > 1) else 1
+    index, pending = qsa_storage_parts(
+        owner.layer_ids,
+        profile,
+        plan.page_size,
+        compressed_dtype,
+        sub_pool=owner.name,
+        pending_groups=pending_groups,
+    )
+    derived = [*plan.derived_parts, index]
+    scratch = [*plan.scratch, *pending]
+    if draft_profile is not None:
+        if placement is None:
+            raise ValueError("QSA draft storage requires a fused draft placement")
+        for runner in range(len(placement.runners)):
+            lanes = placement.lanes_for(runner, owner.name)
+            index, pending = qsa_storage_parts(
+                range(len(lanes)),
+                draft_profile,
+                plan.page_size,
+                compressed_dtype,
+                sub_pool=owner.name,
+                draft_runner=runner,
+                pending_groups=pending_groups,
+            )
+            derived.append(index)
+            scratch.extend(pending)
+    return msgspec.structs.replace(
+        plan, derived_parts=tuple(derived), scratch=tuple(scratch)
+    )
+
+
+class QSAUnifiedKVCache(QSAIndexAccess, RoutedKVCache):
+    """Unified KV cache exposing QSA compressed-key and pending-ring buffers."""
+
+    def __init__(
+        self,
+        *,
+        profile: QSAProfile,
+        request_parts: Mapping[str, torch.Tensor],
+        draft_runner: int | None = None,
+        **kwargs,
+    ):
+        if draft_runner is not None and tuple(
+            name for name, _, _ in kwargs["layer_maps"]
+        ) != (kwargs["owner"],):
+            raise ValueError("A unified QSA draft requires FULL lanes")
+        super().__init__(**kwargs)
+        self.qsa_compress_ratio = profile.compress_ratio
+        self.qsa_block_topk = profile.block_topk
+        self.qsa_token_topk = profile.budget
+        self.qsa_index_kv_heads = profile.kv_heads
+        self.qsa_index_head_dim = profile.head_dim
+        self.qsa_compressed_page_size = self.page_size // profile.compress_ratio
+        prefix = _part_prefix(draft_runner)
+        page_parts = self._arena.page_parts[self._owner].tensors
+        compressed = page_parts[f"{prefix}_compressed_k"].flatten(1, 2)
+        self.qsa_compressed_k_buffer_pool = compressed.unbind(0)
+        self.qsa_compressed_dtype = compressed.dtype
+        pending = request_parts[f"{prefix}_pending_k"]
+        self.qsa_pending_ring_size = pending.shape[2]
+        self.qsa_key_state_buffer_pool = pending.flatten(1, 2).unbind(0)
+        self.qsa_rope_position_buffer = request_parts[f"{prefix}_pending_rope"].flatten(
+            0, 1
+        )
+
+    def _transfer_full_attention_id(self, layer_id: int) -> int:
+        return self.layer_router.route(layer_id).index
+
+    def _wait_for_layer(self, layer_id: int) -> None:
+        self.layer_router.read(layer_id)
+
+
+def qsa_cache_factory(
+    profile: QSAProfile,
+    *,
+    draft_runner: int | None = None,
+    request_parts: Mapping[str, torch.Tensor] | None = None,
+) -> Callable[..., QSAUnifiedKVCache]:
+    """Return a cache constructor for ``UnifiedBuildContext`` or ``bind_fused_draft``."""
+
+    def _build(
+        *,
+        request_parts: Mapping[str, torch.Tensor] | None = request_parts,
+        **kwargs,
+    ) -> QSAUnifiedKVCache:
+        if request_parts is None:
+            raise ValueError(
+                "Unified QSA storage requires request scratch for pending-ring buffers"
+            )
+        return QSAUnifiedKVCache(
+            profile=profile,
+            request_parts=request_parts,
+            draft_runner=draft_runner,
+            **kwargs,
+        )
+
+    return _build

@@ -43,6 +43,7 @@ from sglang.srt.configs.model_config import (
 from sglang.srt.configs.model_execution import ModelRole, model_execution_config
 from sglang.srt.distributed.utils import get_pp_indices
 from sglang.srt.environ import envs
+from sglang.srt.layers.attention.qsa.config import parse_qsa_profile
 from sglang.srt.layers.quantization.fp4_kv_cache_quant_method import (
     get_kv_cache_quant_method,
     resolve_kv_cache_quant,
@@ -821,6 +822,10 @@ class KVCacheConfigurator:
                         model_config=self.model_config,
                         req_to_token_pool=req_to_token_pool,
                         page_size=self.page_size,
+                        cache_factory=self._unified_qsa_cache_factory(
+                            draft_runner=runner,
+                            scratch=getattr(alloc.storage, "scratch", None),
+                        ),
                     )
                     return _InitializedPools(
                         req_to_token_pool=binding.req_to_token_pool,
@@ -1250,6 +1255,38 @@ class KVCacheConfigurator:
             **state,
         )
 
+    def _maybe_add_qsa_storage(self, plan):
+        profile = parse_qsa_profile(getattr(self.model_config, "hf_config", None))
+        if profile is None:
+            return plan
+
+        from sglang.srt.mem_cache.qsa_kv_pool import (
+            resolve_qsa_indexer_dtype,
+            with_qsa_storage,
+        )
+
+        draft = self.spec_aux_config.draft_model_config
+        return with_qsa_storage(
+            plan,
+            profile,
+            resolve_qsa_indexer_dtype(get_model().qsa_indexer_dtype),
+            draft_profile=parse_qsa_profile(draft.hf_config) if draft else None,
+            max_verify_tokens=max_speculative_num_draft_tokens(),
+        )
+
+    def _unified_qsa_cache_factory(self, *, draft_runner=None, scratch=None):
+        profile = parse_qsa_profile(getattr(self.model_config, "hf_config", None))
+        if profile is None:
+            return None
+
+        from sglang.srt.mem_cache.qsa_kv_pool import qsa_cache_factory
+
+        return qsa_cache_factory(
+            profile,
+            draft_runner=draft_runner,
+            request_parts=None if scratch is None else scratch.tensors,
+        )
+
     def _init_unified_pools(self, *, sizes: _PoolSizes) -> KVStorage:
         """Build the unified pool stack: one byte buffer shared by every sub-pool
         this runner's layers declare, with virtual ids above the allocator."""
@@ -1282,6 +1319,7 @@ class KVCacheConfigurator:
                     get_parallel().attn_tp_size, get_parallel().attn_dcp_size
                 ),
                 head_dim=self.model_config.head_dim,
+                cache_factory=self._unified_qsa_cache_factory(),
                 max_num_reqs=sizes.max_running_requests,
                 state_cache_params=(
                     self.mambaish_config.mamba2_cache_params if has_state else None
@@ -2941,9 +2979,6 @@ class KVCacheConfigurator:
             extra_args["host_to_device_ratio"] = (
                 parse_hisparse_config().host_to_device_ratio
             )
-        from sglang.srt.layers.attention.qsa.config import (
-            parse_qsa_profile,
-        )
         from sglang.srt.mem_cache.qsa_kv_pool import (
             QSATokenToKVPool,
             resolve_qsa_indexer_dtype,
@@ -3704,7 +3739,7 @@ class KVCacheConfigurator:
                     "Unified KV sizing requires the draft payload in the storage "
                     "plan; a separate private draft pool is not budgeted."
                 )
-            self._unified_plan = plan_kv_storage(
+            plan = plan_kv_storage(
                 self._kv_layer_decls(),
                 page_size=self.page_size,
                 fused_draft=placement,
@@ -3712,6 +3747,7 @@ class KVCacheConfigurator:
                 if _pd_prefill_skips_mamba_spec_state()
                 else max_speculative_num_draft_tokens(),
             )
+            self._unified_plan = self._maybe_add_qsa_storage(plan)
         from sglang.srt.mem_cache.kv.decl import StateLifetime, WindowLifetime
 
         has_state = StateLifetime in self._unified_plan.lifetime_types()

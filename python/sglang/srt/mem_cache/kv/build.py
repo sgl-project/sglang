@@ -6,7 +6,7 @@ token views and one `ChainAllocator` over all of them.
 """
 
 import logging
-from typing import Any, Optional, Sequence
+from typing import Any, Callable, Optional, Sequence
 
 import msgspec
 import torch
@@ -75,6 +75,9 @@ class UnifiedBuildContext(msgspec.Struct, frozen=True, kw_only=True):
     # Per-rank model KV geometry, including when the owner stores MLA latents.
     head_num: Optional[int] = None
     head_dim: Optional[int] = None
+    # Optional constructor override for models whose routed cache binds extra
+    # arena page_parts / request scratch.
+    cache_factory: Optional[Callable[..., RoutedKVCache]] = None
     # The request table (every plan) and the state storage (a plan with state).
     max_num_reqs: int = 0
     state_cache_params: Optional[Any] = None
@@ -308,7 +311,7 @@ def build_kv_storage(
     kv_size = sized.full_tokens if window is None else arena.num_entries(owner.name) - 1
     owner_spec = owner.spec
     owner_is_mha = isinstance(owner_spec, MHASubPoolSpec)
-    token_to_kv_pool = RoutedKVCache(
+    cache_args = dict(
         arena=arena,
         owner=owner.name,
         layer_maps=[
@@ -337,6 +340,12 @@ def build_kv_storage(
             if isinstance(s.lifetime, WindowLifetime)
         },
     )
+    if ctx.cache_factory is None:
+        token_to_kv_pool = RoutedKVCache(**cache_args)
+    else:
+        token_to_kv_pool = ctx.cache_factory(
+            request_parts=scratch.tensors, **cache_args
+        )
     _bind_unit_parts(token_to_kv_pool.layer_router, plan, arena)
     req_to_token_pool = _build_request_table(plan, ctx, sized)
     state_storage = None

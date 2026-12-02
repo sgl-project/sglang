@@ -92,14 +92,19 @@ def test_strided_gather_zero_fills_tail(dtype, packed_dtype):
         assert (pk[b, n:] == 0).all() and (pv[b, n:] == 0).all()
 
 
-def test_compact_gather_unchanged():
+@pytest.mark.parametrize("k_stride,v_stride", [(1, 1), (3, 5)])
+def test_compact_gather_unchanged(k_stride, v_stride):
     if not torch.cuda.is_available():
         pytest.skip("CUDA required")
     torch.manual_seed(0)
     device = torch.device("cuda")
     batch, topk, heads, dim = 2, 2051, 2, 256
-    k_pool = torch.randn(4096, heads, dim, device=device, dtype=torch.bfloat16)
-    v_pool = torch.randn(4096, heads, dim, device=device, dtype=torch.bfloat16)
+    k_pool = torch.randn(
+        4096 * k_stride, heads, dim, device=device, dtype=torch.bfloat16
+    )[::k_stride]
+    v_pool = torch.randn(
+        4096 * v_stride, heads, dim, device=device, dtype=torch.bfloat16
+    )[::v_stride]
     seq_lens = torch.tensor([300, 50], device=device, dtype=torch.int32)
     req_to_token = torch.arange(batch * 512, device=device, dtype=torch.int32).reshape(
         batch, 512
@@ -133,6 +138,8 @@ def test_compact_gather_unchanged():
     )
     torch.testing.assert_close(packed_k[:300], k_pool[req_to_token[0, :300].long()])
     torch.testing.assert_close(packed_k[300:350], k_pool[req_to_token[1, :50].long()])
+    torch.testing.assert_close(packed_v[:300], v_pool[req_to_token[0, :300].long()])
+    torch.testing.assert_close(packed_v[300:350], v_pool[req_to_token[1, :50].long()])
     # compact layout leaves the region past the packed rows untouched (still NaN)
     assert torch.isnan(packed_k[350:]).all()
 

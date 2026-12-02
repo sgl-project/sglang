@@ -80,6 +80,7 @@ class BindContext(msgspec.Struct, frozen=True, kw_only=True):
     model: Any
     model_config: Any
     page_size: int
+    cache_factory: Optional[Callable[..., RoutedKVCache]] = None
 
     def hosts_of(self, family: str) -> Tuple[str, ...]:
         """This runner's hosts of ``family`` that hold lanes for it."""
@@ -116,6 +117,7 @@ def bind_fused_draft(
     model_config,
     req_to_token_pool,
     page_size: int,
+    cache_factory: Optional[Callable[..., RoutedKVCache]] = None,
 ) -> FusedDraftBinding:
     """Bind draft runner ``runner`` to its fused lanes: one binder per host
     family that holds lanes for it, in registry order, each refining the
@@ -130,6 +132,7 @@ def bind_fused_draft(
         model=model,
         model_config=model_config,
         page_size=page_size,
+        cache_factory=cache_factory,
     )
     families: List[str] = []
     for host in placement.hosts():
@@ -181,8 +184,10 @@ def _bind_dense(ctx: BindContext, binding: FusedDraftBinding) -> FusedDraftBindi
         f"draft runner {ctx.runner}: layers {layers_by_host} vs placed lanes "
         f"{ {host: list(lanes) for host, lanes in lanes_by_host.items()} }"
     )
-    if hosts == (ctx.owner,) and not isinstance(
-        ctx.placement.region(ctx.owner), MLADraftRegion
+    if (
+        ctx.cache_factory is None
+        and hosts == (ctx.owner,)
+        and not isinstance(ctx.placement.region(ctx.owner), MLADraftRegion)
     ):
         pool = DraftMHAView(
             arena=ctx.arena,
@@ -199,6 +204,7 @@ def _bind_dense(ctx: BindContext, binding: FusedDraftBinding) -> FusedDraftBindi
         lanes_by_host={
             host: dict(zip(layers_by_host[host], lanes_by_host[host])) for host in hosts
         },
+        cache_factory=ctx.cache_factory or RoutedKVCache,
     )
     return msgspec.structs.replace(binding, token_to_kv_pool=pool)
 
@@ -210,6 +216,7 @@ def routed_draft_pool(
     owner: str,
     page_size: int,
     lanes_by_host: Mapping[str, Mapping[int, int]],
+    cache_factory: Callable[..., RoutedKVCache] = RoutedKVCache,
 ) -> RoutedKVCache:
     """A draft runner's pool over several host sub-pools (or one other than
     the owner): each host's draft view holds the runner's layers there, and
@@ -250,7 +257,7 @@ def routed_draft_pool(
         )
     layer_ids = [layer_id for _, _, indices in layer_maps for layer_id in indices]
     lead = layer_maps[0][1]
-    return RoutedKVCache(
+    return cache_factory(
         arena=arena,
         owner=owner,
         roles=roles,

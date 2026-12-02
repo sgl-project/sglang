@@ -12,6 +12,7 @@ from sglang.srt.arg_groups.model_override_base import (
     resolving_view,
     use_mla_backend,
 )
+from sglang.srt.model_executor.cuda_graph_config import Backend
 from sglang.srt.runtime_context import get_platform
 
 logger = logging.getLogger(__name__)
@@ -35,8 +36,6 @@ def _qwen4_exp_overrides(server_args: Any, hf_config: Any) -> dict:
             "exchange the global QSA layer metadata needed to pair compact "
             "state descriptors across pipeline stages."
         )
-    if cfg.enable_unified_memory:
-        raise ValueError("Qwen4-Exp does not support --enable-unified-memory yet")
     overrides: Dict[str, Any] = {}
 
     if cfg.ple_offload_embedding is None:
@@ -75,6 +74,32 @@ def _qwen4_exp_overrides(server_args: Any, hf_config: Any) -> dict:
     )
 
     profile = parse_qsa_profile(hf_config)
+    if cfg.enable_unified_memory:
+        spec_algo = (
+            cfg.speculative_algorithm.upper()
+            if cfg.speculative_algorithm is not None
+            else None
+        )
+        if (
+            profile is None
+            or cfg.disaggregation_mode != "null"
+            or cfg.dcp_size > 1
+            or cfg.enable_hierarchical_cache
+            or spec_algo not in (None, "NEXTN", "EAGLE")
+        ):
+            raise ValueError(
+                "Qwen4-Exp --enable-unified-memory requires compressed QSA and colocated "
+                "inference, with optional NEXTN/EAGLE and without DCP or HiCache."
+            )
+        if cfg.speculative_algorithm is not None and cfg.enable_multi_layer_eagle:
+            raise ValueError(
+                "Qwen4-Exp unified memory does not support --enable-multi-layer-eagle."
+            )
+        if (
+            cfg.cuda_graph_config.decode.backend != Backend.DISABLED
+            or cfg.cuda_graph_config.prefill.backend != Backend.DISABLED
+        ):
+            raise ValueError("Qwen4-Exp unified memory requires eager inference.")
     if cfg.qsa_indexer_dtype == "fp8_e4m3":
         # fp8 scoring runs on TileLang fp8 GEMMs, validated on Hopper and Blackwell.
         platform = get_platform()
