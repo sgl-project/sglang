@@ -233,6 +233,247 @@ python -m sglang.launch_server \
 </Tab>
 </Tabs>
 
+### GB300 NVFP4 aggregated and disaggregated deployment
+
+On NVIDIA GB300 (SM103) NVLink systems, `nvidia/GLM-5.3-Flash-NVFP4` pairs `--quantization modelopt_fp4` with a Pure FP8 E4M3 KV cache (`--kv-cache-dtype fp8_e4m3`) and TensorRT-LLM sparse attention (`--dsa-prefill-backend trtllm --dsa-decode-backend trtllm`). Use aggregated TP serving for compact low-latency deployments, or Mooncake NVLink prefill/decode (PD) disaggregation fronted by the Dynamo KV-aware router to isolate long-context prefill from decode and scale decode throughput across MNNVL trays.
+
+- **Aggregated TP2 / TP4 / TP8.** Run EAGLE MTP (`--speculative-algorithm EAGLE --speculative-num-steps 5 --speculative-eagle-topk 1 --speculative-num-draft-tokens 6`) with `--enable-linear-replayssm-spec` and `--moe-runner-backend flashinfer_trtllm`. TP2 and TP4 fit inside a single 4-GPU GB300 tray; TP8 spans two 4-GPU trays over MNNVL (`NCCL_MNNVL_ENABLE=1 NCCL_CUMEM_ENABLE=1`).
+- **Disaggregated (PD) over Mooncake NVLink.** Set `MC_FORCE_MNNVL=1`, `MC_USE_TENT=0`, `MC_USE_TEV1=0`, `MC_ENABLE_PARALLEL_REG_MR=0`, `SGLANG_MOONCAKE_CUSTOM_MEM_POOL=NVLINK`, and `SGLANG_MOONCAKE_NVLINK_LAYER_BATCHES=3` on both roles. Prefill workers (`TP2` or `TP4`) run without speculative flags (`--enable-linear-replayssm-spec` is decode-only because prefill never runs spec verify) and can enable host HiCache L2 (`--enable-hierarchical-cache --hicache-write-policy write_back --hicache-io-backend direct --hicache-mem-layout page_first_direct`) to extend reusable prefix capacity.
+- **Decode topologies (`TP2` / `TP4` / `TP8` and `DEP8`).** Low-latency decode uses `TP2`, `TP4`, or `TP8` with `--moe-runner-backend flashinfer_trtllm` and EAGLE 5/1/6. High-throughput decode uses 8-GPU attention-DP + expert-parallel (`DEP8`: `--tensor-parallel-size 8 --attn-dp-size 8 --expert-parallel-size 8 --enable-dp-lm-head`) with `--moe-runner-backend flashinfer_cutedsl`, `--moe-a2a-backend flashinfer_nvlink_one_sided`, `--speculative-moe-runner-backend flashinfer_trtllm`, `--flashinfer-autotune-skip-ops CuteDslMoEWrapper::run::w4a4::Swiglu`, and EAGLE 3/1/4.
+- **Dynamo KV-aware router.** Run `etcd` and `nats-server` with `max_payload: 64MB` (for large KV-event payloads at high concurrency) alongside `dynamo.frontend` (`--router-mode kv --router-replica-sync --router-session-affinity-ttl-secs 14400`), using least-active decode selection (`decode-least-active`) when routing across multiple decode replicas. Use an `ai-dynamo` build that includes [`ai-dynamo/dynamo#19712`](https://github.com/ai-dynamo/dynamo/pull/19712).
+
+<Tabs>
+<Tab title="Aggregated (TP4 / TP2 / TP8)">
+
+```bash GB300 NVFP4 Aggregated (set TP_SIZE to 2, 4, or 8)
+TP_SIZE=4 \
+NCCL_MNNVL_ENABLE=1 \
+NCCL_CUMEM_ENABLE=1 \
+CUTE_DSL_ARCH=sm_103a \
+SGLANG_TIMEOUT_KEEP_ALIVE=900 \
+python -m sglang.launch_server \
+  --model-path nvidia/GLM-5.3-Flash-NVFP4 \
+  --served-model-name nvidia/GLM-5.3-Flash-NVFP4 \
+  --trust-remote-code \
+  --tensor-parallel-size "${TP_SIZE}" \
+  --expert-parallel-size 1 \
+  --quantization modelopt_fp4 \
+  --kv-cache-dtype fp8_e4m3 \
+  --context-length 1048576 \
+  --dsa-prefill-backend trtllm \
+  --dsa-decode-backend trtllm \
+  --moe-runner-backend flashinfer_trtllm \
+  --speculative-algorithm EAGLE \
+  --speculative-num-steps 5 \
+  --speculative-eagle-topk 1 \
+  --speculative-num-draft-tokens 6 \
+  --enable-linear-replayssm-spec \
+  --mamba-full-memory-ratio 0.25 \
+  --mamba-radix-cache-strategy extra_buffer_lazy \
+  --mem-fraction-static 0.90 \
+  --max-running-requests 64 \
+  --cuda-graph-max-bs-decode 32 \
+  --chunked-prefill-size 8192 \
+  --max-prefill-tokens 8192 \
+  --weight-loader-prefetch-checkpoints \
+  --reasoning-parser glm45 \
+  --tool-call-parser glm47 \
+  --enable-metrics \
+  --enable-cache-report \
+  --host 0.0.0.0 \
+  --port 30000
+```
+
+For multi-node TP8 across two 4-GPU GB300 nodes, pass `--nnodes 2 --node-rank <0|1> --dist-init-addr <head-ip>:<port>`.
+
+</Tab>
+<Tab title="PD Prefill (TP4 / TP2 + HiCache)">
+
+```bash GB300 NVFP4 Disaggregated Prefill (set PREFILL_TP to 4 or 2)
+PREFILL_TP=4 \
+MC_FORCE_MNNVL=1 \
+MC_USE_TENT=0 \
+MC_USE_TEV1=0 \
+MC_ENABLE_PARALLEL_REG_MR=0 \
+NCCL_MNNVL_ENABLE=1 \
+NCCL_CUMEM_ENABLE=1 \
+SGLANG_MOONCAKE_CUSTOM_MEM_POOL=NVLINK \
+SGLANG_MOONCAKE_NVLINK_LAYER_BATCHES=3 \
+CUTE_DSL_ARCH=sm_103a \
+SGLANG_TIMEOUT_KEEP_ALIVE=900 \
+python -m sglang.launch_server \
+  --model-path nvidia/GLM-5.3-Flash-NVFP4 \
+  --served-model-name nvidia/GLM-5.3-Flash-NVFP4 \
+  --trust-remote-code \
+  --disaggregation-mode prefill \
+  --disaggregation-transfer-backend mooncake \
+  --disaggregation-bootstrap-port 8998 \
+  --tensor-parallel-size "${PREFILL_TP}" \
+  --expert-parallel-size 1 \
+  --quantization modelopt_fp4 \
+  --kv-cache-dtype fp8_e4m3 \
+  --context-length 1048576 \
+  --dsa-prefill-backend trtllm \
+  --dsa-decode-backend trtllm \
+  --moe-runner-backend flashinfer_trtllm \
+  --disable-decode-cuda-graph \
+  --disable-prefill-cuda-graph \
+  --mamba-full-memory-ratio 0.25 \
+  --mamba-radix-cache-strategy extra_buffer_lazy \
+  --chunked-prefill-size 16384 \
+  --max-prefill-tokens 16384 \
+  --max-running-requests 64 \
+  --mem-fraction-static 0.88 \
+  --enable-hierarchical-cache \
+  --hicache-size 120 \
+  --hicache-write-policy write_back \
+  --hicache-io-backend direct \
+  --hicache-mem-layout page_first_direct \
+  --kv-events-config '{"publisher": "zmq", "topic": "kv-events", "endpoint": "tcp://*:5557"}' \
+  --weight-loader-prefetch-checkpoints \
+  --enable-metrics \
+  --enable-cache-report \
+  --host 0.0.0.0 \
+  --port 31000
+```
+
+When running two `TP2` prefill workers on one 4-GPU GB300 node, give each worker distinct `CUDA_VISIBLE_DEVICES` (`0,1` vs `2,3`), `--port`, `--disaggregation-bootstrap-port`, and ZMQ KV-event port, and raise `--hicache-size` up to `180` if host RAM permits.
+
+</Tab>
+<Tab title="PD Decode (TP4 / TP2 / TP8)">
+
+```bash GB300 NVFP4 Disaggregated Decode TP (set DECODE_TP to 2, 4, or 8)
+DECODE_TP=4 \
+MC_FORCE_MNNVL=1 \
+MC_USE_TENT=0 \
+MC_USE_TEV1=0 \
+MC_ENABLE_PARALLEL_REG_MR=0 \
+NCCL_MNNVL_ENABLE=1 \
+NCCL_CUMEM_ENABLE=1 \
+SGLANG_MOONCAKE_CUSTOM_MEM_POOL=NVLINK \
+SGLANG_MOONCAKE_NVLINK_LAYER_BATCHES=3 \
+SGLANG_FLASHINFER_NUM_MAX_DISPATCH_TOKENS_PER_RANK=512 \
+SGLANG_CLIP_MAX_NEW_TOKENS_ESTIMATION=8 \
+CUTE_DSL_ARCH=sm_103a \
+SGLANG_TIMEOUT_KEEP_ALIVE=900 \
+python -m sglang.launch_server \
+  --model-path nvidia/GLM-5.3-Flash-NVFP4 \
+  --served-model-name nvidia/GLM-5.3-Flash-NVFP4 \
+  --trust-remote-code \
+  --disaggregation-mode decode \
+  --disaggregation-transfer-backend mooncake \
+  --tensor-parallel-size "${DECODE_TP}" \
+  --expert-parallel-size 1 \
+  --quantization modelopt_fp4 \
+  --kv-cache-dtype fp8_e4m3 \
+  --context-length 1048576 \
+  --dsa-prefill-backend trtllm \
+  --dsa-decode-backend trtllm \
+  --moe-runner-backend flashinfer_trtllm \
+  --speculative-algorithm EAGLE \
+  --speculative-num-steps 5 \
+  --speculative-eagle-topk 1 \
+  --speculative-num-draft-tokens 6 \
+  --enable-linear-replayssm-spec \
+  --mamba-full-memory-ratio 0.25 \
+  --disaggregation-decode-extra-slots 8 \
+  --mem-fraction-static 0.85 \
+  --max-running-requests 64 \
+  --cuda-graph-max-bs-decode 32 \
+  --chunked-prefill-size 8192 \
+  --stream-interval 60 \
+  --skip-tokenizer-init \
+  --weight-loader-prefetch-checkpoints \
+  --enable-metrics \
+  --enable-cache-report \
+  --host 0.0.0.0 \
+  --port 32000
+```
+
+</Tab>
+<Tab title="PD Decode (DEP8, 8x GB300)">
+
+```bash GB300 NVFP4 Disaggregated Decode DEP8 (2 nodes x 4 GB300 MNNVL)
+MC_FORCE_MNNVL=1 \
+MC_USE_TENT=0 \
+MC_USE_TEV1=0 \
+MC_ENABLE_PARALLEL_REG_MR=0 \
+NCCL_MNNVL_ENABLE=1 \
+NCCL_CUMEM_ENABLE=1 \
+SGLANG_MOONCAKE_CUSTOM_MEM_POOL=NVLINK \
+SGLANG_MOONCAKE_NVLINK_LAYER_BATCHES=3 \
+SGLANG_FLASHINFER_NUM_MAX_DISPATCH_TOKENS_PER_RANK=512 \
+SGLANG_FLASHINFER_WORKSPACE_SIZE=402653184 \
+SGLANG_CLIP_MAX_NEW_TOKENS_ESTIMATION=8 \
+CUTE_DSL_ARCH=sm_103a \
+SGLANG_TIMEOUT_KEEP_ALIVE=900 \
+python -m sglang.launch_server \
+  --model-path nvidia/GLM-5.3-Flash-NVFP4 \
+  --served-model-name nvidia/GLM-5.3-Flash-NVFP4 \
+  --trust-remote-code \
+  --disaggregation-mode decode \
+  --disaggregation-transfer-backend mooncake \
+  --nnodes 2 \
+  --node-rank <0|1> \
+  --dist-init-addr <decode-head-ip>:29500 \
+  --tensor-parallel-size 8 \
+  --attn-dp-size 8 \
+  --expert-parallel-size 8 \
+  --enable-dp-lm-head \
+  --quantization modelopt_fp4 \
+  --kv-cache-dtype fp8_e4m3 \
+  --context-length 1048576 \
+  --dsa-prefill-backend trtllm \
+  --dsa-decode-backend trtllm \
+  --moe-runner-backend flashinfer_cutedsl \
+  --moe-a2a-backend flashinfer_nvlink_one_sided \
+  --speculative-moe-runner-backend flashinfer_trtllm \
+  --flashinfer-autotune-skip-ops CuteDslMoEWrapper::run::w4a4::Swiglu \
+  --speculative-algorithm EAGLE \
+  --speculative-num-steps 3 \
+  --speculative-eagle-topk 1 \
+  --speculative-num-draft-tokens 4 \
+  --enable-linear-replayssm-spec \
+  --mamba-full-memory-ratio 0.25 \
+  --disaggregation-decode-extra-slots 32 \
+  --mem-fraction-static 0.86 \
+  --max-running-requests 384 \
+  --cuda-graph-max-bs-decode 48 \
+  --chunked-prefill-size 8192 \
+  --stream-interval 60 \
+  --skip-tokenizer-init \
+  --weight-loader-prefetch-checkpoints \
+  --enable-metrics \
+  --enable-cache-report \
+  --host 0.0.0.0 \
+  --port 32000
+```
+
+For 16-GPU `DEP16` decode across four GB300 nodes, additionally pass `CuteDslMoEWrapper::run::w4a4::Swiglu::SwapAB` to `--flashinfer-autotune-skip-ops`.
+
+</Tab>
+<Tab title="Dynamo KV Router">
+
+```bash Control plane (etcd + NATS) and Dynamo KV-aware frontend
+# 1. Start etcd (default client port 2379) and NATS with 64 MB max payload for high-concurrency KV events
+etcd &
+nats-server -js -m 8222 --max_payload 67108864 &
+
+# 2. Launch the Dynamo KV-aware frontend (export ETCD_ENDPOINTS and NATS_SERVER for multi-node)
+DYN_ROUTER_ACTIVE_REQUEST_EXPIRY_SECS=3600 \
+DYN_ROUTER_TEMPERATURE=0 \
+python -m dynamo.frontend \
+  --http-port 30000 \
+  --router-mode kv \
+  --router-replica-sync \
+  --router-session-affinity-ttl-secs 14400
+```
+
+When fronting multiple decode replicas (for example, `1P(TP4) + 4D(TP4)` or `1P(TP4) + 4D(TP2)`), configure Dynamo's `decode-least-active` worker-selection policy so concurrent turns spread evenly across decode pools while prefill stays prefix-affine.
+
+</Tab>
+</Tabs>
+
 ## 1. Model introduction
 
 GLM-5.3-Flash is a natively multimodal Mixture-of-Experts model built around a hybrid attention architecture — 320B total parameters with 18B active. Its 45 text layers combine MLA attention, DSA sparse attention, and KDA linear attention, and a 24-layer vision encoder handles image and video input. The checkpoint uses 288 routed experts with 8 active experts per token and includes a native MTP draft layer for speculative decoding. See the [GLM-5.3-Flash blog](https://z.ai/blog/glm-5.3-flash) and the [GLM-5 technical report](https://arxiv.org/abs/2602.15763) for training details.
@@ -519,6 +760,8 @@ sglang serve \
 PD splits prefill and decode into separate server groups behind a router. For this hybrid model, the transfer moves both the paged DSA KV and the KDA recurrent state.
 
 The Playground's **PD Disagg** card defaults to **Off**, with **Mooncake** as its only transfer backend. Select **Prefill** or **Decode** to add `--disaggregation-mode prefill` or `--disaggregation-mode decode`, respectively, together with `--disaggregation-transfer-backend mooncake`. Selecting either role disables prefill CP. The generated prefill and decode commands use ports 30000 and 30100, respectively.
+
+For multi-node GB300 NVFP4 PD deployment with Mooncake NVLink, EAGLE MTP on decode (`TP2`/`TP4`/`TP8`/`DEP8`), and the Dynamo KV-aware router, see [GB300 NVFP4 aggregated and disaggregated deployment](#gb300-nvfp4-aggregated-and-disaggregated-deployment).
 
 <Warning>
 PD serving is mechanically validated with dummy weights only — startup, bootstrap, state transfer, and request flow all work on 4x GB300. It has not been load- or accuracy-tested. Treat it as a preview until the real-weight gate completes.
