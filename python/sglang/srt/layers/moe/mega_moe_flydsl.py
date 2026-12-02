@@ -24,7 +24,11 @@ from sglang.srt.layers.dp_attention import (
 from sglang.srt.layers.moe.topk import megamoe_routing, megamoe_topk_masks_padded_rows
 from sglang.srt.layers.moe.utils import get_moe_a2a_backend
 from sglang.srt.model_executor.runner import get_is_capture_mode
-from sglang.srt.models.deepseek_common.amd.deepseek_v2_hip_moe import forward_gate
+from sglang.srt.models.deepseek_common.amd.deepseek_v2_hip_moe import (
+    batch_has_images,
+    forward_gate,
+)
+from sglang.srt.multimodal.dsv41.vl_routing import vision_topk
 from sglang.srt.runtime_context import get_flags, get_parallel
 from sglang.srt.utils import is_gfx1250_supported
 
@@ -538,18 +542,27 @@ def _run_mega_routed(
     topk = moe.config.num_experts_per_tok + moe.num_fused_shared_experts
     experts = moe.experts.num_experts
     if num_tokens:
-        router_logits, router_logits_partials = forward_gate(
-            moe, hidden_states, None, fused_gate=True
+        use_vision_topk = (
+            not moe.is_hash
+            and getattr(moe.gate, "e_score_correction_bias_vl", None) is not None
+            and batch_has_images(forward_batch)
         )
-        topk_kwargs = {"input_ids": input_ids_global} if moe.is_hash else {}
-        if router_logits_partials is not None:
-            topk_kwargs["router_logits_partials"] = router_logits_partials
-        with megamoe_routing():
-            topk_output = moe.topk(hidden_states, router_logits, **topk_kwargs)
-            topk_masked_padded_rows = (
-                not moe.is_hash
-                and megamoe_topk_masks_padded_rows(moe.topk.topk_config)
-            )
+        router_logits, router_logits_partials = forward_gate(
+            moe, hidden_states, None, fused_gate=not use_vision_topk
+        )
+        if use_vision_topk:
+            topk_output = vision_topk(moe, router_logits, input_ids_global)
+            topk_masked_padded_rows = False
+        else:
+            topk_kwargs = {"input_ids": input_ids_global} if moe.is_hash else {}
+            if router_logits_partials is not None:
+                topk_kwargs["router_logits_partials"] = router_logits_partials
+            with megamoe_routing():
+                topk_output = moe.topk(hidden_states, router_logits, **topk_kwargs)
+                topk_masked_padded_rows = (
+                    not moe.is_hash
+                    and megamoe_topk_masks_padded_rows(moe.topk.topk_config)
+                )
         x_in = hidden_states
         topk_ids = topk_output.topk_ids.to(torch.int32)
         topk_weights = topk_output.topk_weights.to(torch.float32)

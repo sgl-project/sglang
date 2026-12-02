@@ -4845,7 +4845,15 @@ def _is_quark_checkpoint(config: DeepSeekV4Config) -> bool:
 
 def _v41_vision_a2a_supported() -> bool:
     backend = get_moe_a2a_backend()
-    return backend.is_none() or (_is_cuda and backend.is_megamoe())
+    if backend.is_none():
+        return True
+    if not backend.is_megamoe():
+        return False
+    # aiter MegaMoEv2 routes vision tokens on ROCm, but not under prefill CP;
+    # MegaMoEGfx1250 does not route them.
+    return _is_cuda or (
+        _is_hip and not _is_gfx1250_supported and get_parallel().attn_cp_size == 1
+    )
 
 
 class DeepseekV4ForCausalLM(
@@ -4907,7 +4915,8 @@ class DeepseekV4ForCausalLM(
             ):
                 raise ValueError(
                     "V4.1 vision supports TP/EP/DP and prefill CP without PP; "
-                    "MoE A2A requires CUDA MegaMoE"
+                    "MoE A2A requires MegaMoE (CUDA, or aiter MegaMoEv2 on ROCm "
+                    "without CP)"
                 )
 
             args = SimpleNamespace(**vars(config), dim=config.hidden_size)
