@@ -1,6 +1,7 @@
 ---
 title: LongLive 2.0
 description: "Serve LongLive 2.0 distilled text-to-video and image-to-video models with SGLang-diffusion."
+modalities: [video]
 ---
 
 import { DiffusionModelTags } from '/src/snippets/diffusion/model-tags.jsx';

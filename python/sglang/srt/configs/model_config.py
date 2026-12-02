@@ -1169,6 +1169,7 @@ class ModelConfig:
         self.hf_eos_token_id = self._get_hf_eos_token_id()
         # Set by scheduler when reasoning_parser is enabled
         self.think_end_ids: Optional[List[int]] = None
+        self.think_end_lookahead_id: Optional[int] = None
         self.self_opened_think_start_ids: Optional[List[int]] = None
         self.request_selectable_think_end_id_sequences: Optional[List[List[int]]] = None
 
@@ -2939,6 +2940,8 @@ multimodal_breakable_cuda_graph_supported_model_archs = [
     "Qwen3_5MoeForConditionalGeneration",
     "Qwen4ExpForConditionalGeneration",
     "MuseGlimmerForConditionalGeneration",
+    "Qwen3VLForConditionalGeneration",
+    "Qwen3VLMoeForConditionalGeneration",
     "MuseSparkForConditionalGeneration",
     "KimiK3ForConditionalGeneration",
     "KimiK31ForConditionalGeneration",
@@ -3030,6 +3033,19 @@ _cross_encoding_pooler_archs = [
 
 def is_cross_encoding_pooler_model(model_architectures: List[str]) -> bool:
     return any(arch in _cross_encoding_pooler_archs for arch in model_architectures)
+
+
+# --language-only builds no encoder for these, so images cannot fall back to local work
+_encoderless_language_only_archs = [
+    "KimiK3ForConditionalGeneration",
+    "KimiK31ForConditionalGeneration",
+    "MuseSparkForConditionalGeneration",
+    *INKLING2_ARCHS,
+]
+
+
+def is_encoderless_language_only_model(model_architectures: List[str]) -> bool:
+    return any(arch in _encoderless_language_only_archs for arch in model_architectures)
 
 
 # SequenceClassification models whose forward routes the head through
