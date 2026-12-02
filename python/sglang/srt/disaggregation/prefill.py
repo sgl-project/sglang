@@ -31,6 +31,7 @@ from typing import TYPE_CHECKING, Callable, List, Mapping, Optional
 import numpy as np
 import torch
 
+from sglang.srt.disaggregation import late_bind
 from sglang.srt.disaggregation.base import KVPoll
 from sglang.srt.disaggregation.base.conn import StateType
 from sglang.srt.disaggregation.checksum import (
@@ -456,6 +457,19 @@ class PrefillBootstrapQueue:
             )
         else:
             self.scheduler.kv_checksum_computer = None
+        self.late_bind_send_stream = self._init_late_bind_send_stream()
+
+    def _init_late_bind_send_stream(self):
+        """The stream parked KV is sent from under late binding (see late_bind.py)."""
+        if not late_bind.scheduler_late_binds():
+            if envs.SGLANG_PD_LATE_BIND.get():
+                logger.warning(
+                    "SGLANG_PD_LATE_BIND needs a PD prefill server with "
+                    "--optimistic-prefill-attempts >= 1; late binding stays off"
+                )
+            return None
+        logger.info("PD prefill late binding of the decode engine is on")
+        return torch.cuda.Stream() if torch.cuda.is_available() else None
 
     def _init_kv_manager(self) -> CommonKVManager:
         kv_args_class = get_kv_class(self.transfer_backend, KVClassType.KVARGS)
@@ -824,6 +838,8 @@ class PrefillBootstrapQueue:
                 self.scheduler.attn_tp_cpu_group,
             )
 
+        # Requests that may not run before bootstrap.
+        blocked_reqs = []
         for req, poll in zip(queue, polls):
             if poll == KVPoll.Failed:
                 self.scheduler.handle_bootstrap_failure(req)
@@ -837,6 +853,8 @@ class PrefillBootstrapQueue:
                     req.arrival_processed_tokens = (
                         self.scheduler.processed_tokens_counter
                     )
+                else:
+                    blocked_reqs.append(req)
             elif poll == KVPoll.WaitingForInput:
                 if should_force_retry(req):  # skip checking for testing
                     if not self.ensure_metadata_buffer(req):
@@ -857,6 +875,9 @@ class PrefillBootstrapQueue:
                 self.scheduler.handle_bootstrap_failure(req)
 
         move(bootstrapped_reqs, dst)
+        if blocked_reqs and late_bind.scheduler_late_binds():
+            # Their decode peer is chosen only after their bind chunk.
+            self.scheduler.late_bind_signal(blocked_reqs)
 
         return bootstrapped_reqs
 
@@ -890,6 +911,47 @@ class SchedulerDisaggregationPrefillMixin:
     # the transfer queue; they share one timeout, so transfers that never drain
     # stall a pass once.
     disagg_prefill_release_waited: float = 0.0
+
+    def late_bind_signal(self: Scheduler, reqs: List[Req]) -> None:
+        """Stream the bind chunk of requests that wait for their decode peer.
+
+        The chunk ends the engine's hold on the request's stream, which lets the
+        router choose the decode engine. Sent once per request, only while its
+        bootstrap is pending; every rank calls this with the same requests.
+        """
+        bind_reqs = [
+            req
+            for req in reqs
+            if req.pending_bootstrap
+            and req.stream
+            and not req.late_bind_signaled
+            and not req.finished()
+            and not is_aborted(req)
+        ]
+        if not bind_reqs:
+            return
+        for req in bind_reqs:
+            req.late_bind_signaled = True
+        self.output_streamer.stream_output(bind_reqs, False, None)
+
+    def _send_parked_kv(self: Scheduler, req: Req) -> None:
+        """Send the KV of a parked request whose bootstrap just finished.
+
+        Under late binding the decode peer usually arrives while a later forward
+        runs, so the send's index reads go to a side stream instead of queueing
+        behind that forward. The parked request's forward was synchronized when
+        its result was processed, and no forward writes its rows.
+        """
+        stream = (
+            self.disagg_prefill_bootstrap_queue.late_bind_send_stream
+            if late_bind.scheduler_late_binds()
+            else None
+        )
+        if stream is None:
+            self.send_kv(req)
+            return
+        with self.device_module.stream(stream):
+            self.send_kv(req)
 
     def maybe_prefetch_staging_for_batch(self: Scheduler, batch: ScheduleBatch) -> None:
         """Pre-send STAGING_REQ so decode allocates staging during GPU forward."""
@@ -1442,6 +1504,8 @@ class SchedulerDisaggregationPrefillMixin:
         # row decode reads. The consumer of the step's auxiliary output may add
         # to it, so with such an output these sends wait until it is consumed.
         held_final_sends: List[Req] = []
+        # Prefill done, decode peer not bootstrapped yet.
+        parked_reqs: List[Req] = []
         assert batch.spec_info is result.next_draft_input
         draft_input = result.next_draft_input
         draft_hidden_states_cpu = None
@@ -1607,6 +1671,8 @@ class SchedulerDisaggregationPrefillMixin:
                         self.send_kv(req)
                     else:
                         held_final_sends.append(req)
+                else:
+                    parked_reqs.append(req)
                 req.time_stats.set_prefill_transfer_queue_entry_time()
 
             else:
@@ -1670,6 +1736,8 @@ class SchedulerDisaggregationPrefillMixin:
                 aborted_reqs,
                 any(req.return_logprob for req in aborted_reqs),
             )
+        if parked_reqs and late_bind.scheduler_late_binds():
+            self.late_bind_signal(parked_reqs)
 
         can_run_cuda_graph = result.can_run_cuda_graph
         self.metrics_reporter.report_prefill_stats(
@@ -1754,7 +1822,7 @@ class SchedulerDisaggregationPrefillMixin:
             if req.pending_bootstrap:
                 # Parked: prefill finished before bootstrap completed.
                 if self.handle_pending_bootstrap(req, poll):
-                    self.send_kv(req)
+                    self._send_parked_kv(req)
                 elif (
                     poll == KVPoll.Bootstrapping
                     and get_disagg().disaggregation_decode_allocation_policy

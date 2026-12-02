@@ -778,6 +778,9 @@ class Req(ReqDllmMixin):
         # Its last KV send is with the KV manager, queued when decode's transfer
         # info arrives.
         self.kv_sent_on_transfer_info = False
+        # PD prefill late binding: the bind chunk that lets the router choose
+        # the decode engine went out.
+        self.late_bind_signaled = False
         # Number of optimistic prefill forward passes started. preserved across retracts.
         self.prefill_attempt_count = 0
 
