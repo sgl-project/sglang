@@ -113,25 +113,31 @@ def destroy_mega_moe_buffers() -> None:
 
 
 class _Arch22ExpertWeights(NamedTuple):
+    # The independent expert descriptors borrow this tensor's allocation.
     stacked: torch.Tensor
     experts: list[torch.Tensor]
 
 
-def _arch22_expert_views(stacked: torch.Tensor) -> list[torch.Tensor]:
+def _arch22_expert_views(
+    stacked: torch.Tensor, *, packed_int4: bool
+) -> list[torch.Tensor]:
     """Give each expert its own NZ descriptor over the batched allocation."""
     import torch_npu
 
     num_experts, k, n = stacked.shape
     storage_bytes = torch_npu.get_storage_size(stacked) * stacked.element_size()
     if (
-        not num_experts
+        not stacked.numel()
+        or not stacked.is_contiguous()
         or stacked.storage_offset()
         or storage_bytes < stacked.nbytes
         or storage_bytes > stacked.untyped_storage().nbytes()
         or storage_bytes % num_experts
     ):
-        raise ValueError("Invalid arch22 MegaMoE NZ expert storage size")
+        raise ValueError("arch22 MegaMoE requires a contiguous batched NZ allocation")
     expert_bytes = storage_bytes // num_experts
+    base_ptr = stacked.data_ptr()
+    device = stacked.device
     metadata = {
         "dtype": stacked.dtype,
         "size": (k, n),
@@ -143,24 +149,31 @@ def _arch22_expert_views(stacked: torch.Tensor) -> list[torch.Tensor]:
     # The logical stride excludes NZ padding. Offset each view by its full
     # physical size, using a borrowed storage so CANN sees a standalone matrix.
     experts = []
-    for index in range(num_experts):
+    for offset in range(0, storage_bytes, expert_bytes):
         storage = torch_npu._C._construct_storage_from_data_pointer(
-            stacked.data_ptr() + index * expert_bytes, stacked.device, expert_bytes
+            base_ptr + offset, device, expert_bytes
         )
-        experts.append(
-            torch_npu._C._construct_NPU_Tensor_From_Storage_And_Metadata(
-                metadata, storage
+        expert = torch_npu._C._construct_NPU_Tensor_From_Storage_And_Metadata(
+            metadata, storage
+        )
+        if offset == 0 and (
+            torch_npu.get_storage_size(expert) * expert.element_size() != expert_bytes
+        ):
+            raise ValueError(
+                "Batched and per-expert arch22 MegaMoE NZ capacities differ"
             )
-        )
-    if torch_npu.get_storage_size(experts[0]) * stacked.element_size() != expert_bytes:
-        raise ValueError("Batched and per-expert arch22 MegaMoE NZ capacities differ")
+        experts.append(expert.view(torch.int32) if packed_int4 else expert)
     return experts
 
 
 def prepare_mega_moe_arch22_weights(
-    layer, prefix, *, transposed=True, packed_int4=False
+    layer: torch.nn.Module,
+    prefix: str,
+    *,
+    transposed: bool = True,
+    packed_int4: bool = False,
 ) -> bool:
-    """Prepare one NZ allocation for MegaMoE, grouped matmul, and EPLB."""
+    """Prepare shared NZ weights and return whether the caller can skip GMM packing."""
     config = getattr(getattr(layer, "dispatcher", None), "moe_ascend_ops_config", None)
     if config is None or not config.uses_fused_op:
         return False
@@ -178,13 +191,13 @@ def prepare_mega_moe_arch22_weights(
     name = f"_mega_moe_{prefix}_weights"
     prepared = getattr(layer, name, None)
     if prepared is None:
-        experts = _arch22_expert_views(stacked)
-        if packed_int4:
-            experts = [expert.view(torch.int32) for expert in experts]
-        prepared = _Arch22ExpertWeights(stacked, experts)
+        prepared = _Arch22ExpertWeights(
+            stacked, _arch22_expert_views(stacked, packed_int4=packed_int4)
+        )
         setattr(layer, name, prepared)
     else:
-        # Preserve the pointer held by captured graphs when weights are reloaded.
+        # Repacking can allocate a temporary; captured graphs still read the
+        # existing expert views, so copy into their backing storage in place.
         if (
             prepared.stacked.shape != stacked.shape
             or prepared.stacked.dtype != stacked.dtype
