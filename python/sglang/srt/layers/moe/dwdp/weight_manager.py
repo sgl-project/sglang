@@ -16,6 +16,8 @@ from sglang.srt.layers.moe.dwdp.weight_buffer import WeightBuffer
 logger = logging.getLogger(__name__)
 
 _MAX_GATHER_OPS = 128
+# Matches kDwdpTmaStages (4) * kDwdpTmaTileBytes (48 KiB) in dwdp_fabric_gather.cuh.
+_TMA_SMEM_BYTES = 4 * 48 * 1024
 
 
 def _resolve_gather_config(num_ops: int, all_16b_aligned: bool):
@@ -28,7 +30,12 @@ def _resolve_gather_config(num_ops: int, all_16b_aligned: bool):
         from sglang.kernels.arch import current_arch
         from sglang.kernels.ops.communication.dwdp_fabric_gather import DwdpGatherMode
 
-        if req == "tma" and current_arch().is_sm_at_least(9):
+        arch = current_arch()
+        if (
+            req == "tma"
+            and arch.is_sm_at_least(9)
+            and arch.smem_per_block_optin >= _TMA_SMEM_BYTES
+        ):
             return DwdpGatherMode.TMA, ctas
         if req in ("vector", "tma"):
             return DwdpGatherMode.VECTOR, ctas
