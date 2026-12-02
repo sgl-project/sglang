@@ -42,9 +42,10 @@ removes overlap between chunked prefill and KV transfer. Compare both policies
 for your workload; this option is not a general throughput improvement.
 
 This initial implementation requires Mooncake (RDMA or `mooncake_tcp`), the Python
-bootstrap registry, attention TP/CP sizes of one, and a decode pipeline size of one;
-prefill may use pipeline parallelism. Attention DP
-is allowed when each DP rank has attention TP size one. Prefill automatically
+bootstrap registry, an attention CP size of one, and a decode pipeline size of one;
+prefill may use pipeline parallelism. Attention TP, attention DP, and decode context
+parallelism (`--dcp-size`) are supported; for MLA models, decode attention TP must be at
+least prefill attention TP. Prefill automatically
 resolves `--optimistic-prefill-attempts` from zero to one; configurations that
 disable optimistic prefill after model validation are rejected.
 Chunked prefill does not yield just because decode has not admitted the request.
@@ -395,11 +396,9 @@ If a greater mean TTFT is acceptable, you can `export SGLANG_DISAGGREGATION_WAIT
 
 ## Heterogeneous TP with GPU Staging Buffer
 
-When prefill and decode use different attention tensor parallelism (TP) sizes (e.g., prefill TP=4, decode DP attention with TP=1), the KV cache memory layout differs between the two sides. The **GPU staging buffer** gathers KV head slices into a contiguous buffer on the prefill side, transfers them in bulk, then scatters them into the correct KV cache pages on the decode side. With Mooncake, staging provided **2–5x throughput improvement** over the default per-token slice approach at high concurrency and matched homogeneous TP baselines within ~5%.
+When prefill and decode use different tensor parallelism (TP) sizes (e.g., prefill TP=4, decode DP attention with TP=1), the KV cache memory layout differs between the two sides. The **GPU staging buffer** solves this by gathering KV head slices into a contiguous buffer on the prefill side, performing bulk RDMA transfer, then scattering into the correct KV cache pages on the decode side. This provides **2–5x throughput improvement** over the default per-token slice approach at high concurrency and matches homogeneous TP baselines within ~5%.
 
-To enable staging with Mooncake or NIXL, set `SGLANG_DISAGG_STAGING_BUFFER=1` on both the prefill and decode servers. For NIXL on CUDA, pass `--disaggregation-transfer-backend nixl` to both servers (for example, `--tp 1` on prefill and `--tp 2` on decode). Both backends bypass staging when the attention TP sizes match.
-
-When sending a chunk to multiple decode peers, the NIXL prefill worker can reuse its registered source buffer as soon as the preceding write completes. If the write is still in flight and the peers' slices fit in separate regions of that buffer, the worker can prepare the next peer's slice while the write is pending. Otherwise it waits for completion before reusing the source region. If NIXL cannot confirm completion after an error, the worker keeps the source allocation and can use one replacement. If both allocations have a failed transfer with unknown completion, restart the affected prefill process to restore staged transfers on that worker.
+Enable the staging buffer when prefill and decode use **different TP sizes** with the **Mooncake** transfer backend. When both sides use the same TP size, staging is automatically bypassed even if enabled.
 
 > **Note:** The staging buffer is designed for non-MLA models (e.g. GQA, MHA). MLA models (e.g. DeepSeek-V2/V3) should not enable this flag.
 

@@ -150,6 +150,24 @@ class TestDisaggregationWire(unittest.TestCase):
             strategy.check_ready(peer, 2, 1, "peer"), (True, 2, 128, 1, 160)
         )
 
+    def test_mooncake_staged_write_uses_the_chunk_reservation(self):
+        manager = object.__new__(MooncakeKVManager)
+        req = SimpleNamespace(mooncake_session_id="peer")
+        dst = SimpleNamespace(staging_base_ptr=4096, staging_total_size=512)
+        chunk = SimpleNamespace(index_slice=slice(0, 1), prefill_kv_indices=[0])
+        strategy = Mock()
+        # A nonzero transfer result avoids sending CHUNK_READY in this bounds test.
+        strategy.transfer.return_value = -1
+        for end in (128, 513, 160):
+            strategy.check_ready.return_value = (True, 0, 128, 0, end)
+            self.assertEqual(
+                manager._do_staging_transfer(
+                    strategy, chunk, req, dst, None, None, None
+                ),
+                (-1, False),
+            )
+        strategy.transfer.assert_called_once_with("peer", [0], 4224, 32, dst)
+
     def test_mooncake_stride_mismatch_only_fails_affected_request(self):
         for layer_ids in ([], [7]):
             for outcome in ("mismatch", "cleared", "transport_failure"):

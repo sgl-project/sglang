@@ -31,15 +31,14 @@ class TransferKVChunk:
     # Set when the staging worker first counts this chunk toward the per-room
     # outstanding count; stays set across re-enqueue on a watermark defer.
     staging_counted: bool = False
-    # Early-send: GPU event to synchronize before reading KV (optional).
+    # GPU event to synchronize before reading KV a forward may still write (optional).
     wait_event: Optional[object] = None
     # Must complete before reading asynchronously copied host indices.
     indices_event: Optional[object] = None
     # The room's send record this chunk was counted in when queued (a
     # `SendRecord`); the worker reports the chunk finished to it only.
     send_record: Optional[object] = None
-    # After a partial staged fan-out, only these peers still need KV and aux.
-    pending_staging_peers: Optional[set[str]] = None
+    staging_payload_sent: bool = False
 
 
 def bind_thread_to_device(gpu_id: int) -> None:

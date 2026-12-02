@@ -723,7 +723,7 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
         falling back to the slice path, which would leak the decode-side
         allocation. deferred=True means caller should re-enqueue and break.
         """
-        ready, chunk_idx, c_offset, _, _ = staging_strategy.check_ready(
+        ready, chunk_idx, c_offset, _, c_end = staging_strategy.check_ready(
             req,
             kv_chunk.index_slice.start,
             len(kv_chunk.prefill_kv_indices),
@@ -748,11 +748,16 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
             queue.put(kv_chunk)
             return (-1, True)
 
+        if not 0 <= c_offset < c_end <= target_info.staging_total_size:
+            logger.warning(
+                "Invalid decode staging reservation [%d, %d)", c_offset, c_end
+            )
+            return (-1, False)
         ret = staging_strategy.transfer(
             req.mooncake_session_id,
             kv_chunk.prefill_kv_indices,
             target_info.staging_base_ptr + c_offset,
-            target_info.staging_total_size - c_offset,
+            c_end - c_offset,
             target_info,
         )
         if ret == -1:
@@ -3369,9 +3374,11 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                     self._add_staging_outstanding(kv_chunk.room, 1)
                     kv_chunk.staging_counted = True
 
-                # Under overlap scheduling an early cached-prefix send can
-                # precede completion of the previous prefill forward. Wait on
-                # the worker, not the scheduler, before reading source KV.
+                # Under overlap scheduling or PP a send can precede completion
+                # of the prefill forward that writes its source KV (an early
+                # cached-prefix send under overlap, or an intermediate chunk
+                # under PP). Wait on the worker, not the scheduler, before
+                # reading source KV.
                 # A room that already failed skips the wait; the status check
                 # below then drops the chunk, including on an abort during it.
                 if kv_chunk.wait_event is not None:
@@ -3818,7 +3825,7 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
     ) -> None:
         room = notification.room
         if room_active:
-            self.update_status(room, KVPoll.Failed)
+            self._mark_aborted_by_decode(room)
 
         ack_target = notification.deferred_ack_target()
         if ack_target is None:
@@ -3837,7 +3844,7 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
     ) -> None:
         room = notification.room
         if room_active:
-            self.update_status(room, KVPoll.Failed)
+            self._mark_aborted_by_decode(room)
             logger.debug(
                 "Received abort notification for room %s, marked as Failed", room
             )
@@ -3938,16 +3945,7 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                     )
                     # NOTE: after bootstrapping we can mark the req as waiting for input
                     if len(self.transfer_infos[room]) == required_dst_info_num:
-                        self.resolve_kv_replica_factor(self.transfer_infos[room])
-                        self.req_to_decode_prefix_len[room] = next(
-                            (
-                                info.decode_prefix_len
-                                for info in self.transfer_infos[room].values()
-                                if info.decode_prefix_len is not None
-                            ),
-                            0,
-                        )
-                        self.update_status(room, KVPoll.WaitingForInput)
+                        self._on_transfer_info_ready(room)
 
         t = threading.Thread(target=bootstrap_thread, daemon=True)
         t.start()
@@ -4026,17 +4024,10 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
             # add further chunks into the transfer queue.
             return
 
-        # NOTE(shangming): sharding according to the dst_infos to make sure
-        # requests with the same dst_sessions will be added into the same
-        # queue, which enables early abort with failed sessions.
-        dst_infos = self.transfer_infos[bootstrap_room].keys()
-        session_port_sum = sum(int(session.rsplit(":", 1)[1]) for session in dst_infos)
-        shard_idx = session_port_sum % len(self.transfer_queues)
-
         if trace_ctx is None:
             trace_ctx = TraceNullContext()
 
-        self.transfer_queues[shard_idx].put(
+        self._queue_transfer_chunk(
             TransferKVChunk(
                 room=bootstrap_room,
                 prefill_kv_indices=kv_indices,
@@ -4052,6 +4043,15 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
             )
         )
         self.note_send_enqueued(bootstrap_room)
+
+    def _queue_transfer_chunk(self, kv_chunk: TransferKVChunk) -> None:
+        # NOTE(shangming): sharding according to the dst_infos to make sure
+        # requests with the same dst_sessions will be added into the same
+        # queue, which enables early abort with failed sessions.
+        dst_infos = self.transfer_infos[kv_chunk.room].keys()
+        session_port_sum = sum(int(session.rsplit(":", 1)[1]) for session in dst_infos)
+        shard_idx = session_port_sum % len(self.transfer_queues)
+        self.transfer_queues[shard_idx].put(kv_chunk)
 
     def get_session_id(self):
         return self.transport.session_id

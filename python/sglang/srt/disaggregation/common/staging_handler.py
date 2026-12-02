@@ -14,7 +14,7 @@ import struct
 import threading
 import time
 from collections import deque
-from typing import TYPE_CHECKING, List, Optional, Tuple
+from typing import TYPE_CHECKING, List, NamedTuple, Optional, Tuple
 
 import torch
 
@@ -669,7 +669,9 @@ def handle_staging_rsp(msg_parts, transfer_infos: dict) -> None:
     if tinfo is not None:
         if tinfo.staging is None:
             tinfo.staging = {}
-        tinfo.staging[stg_chunk_idx] = (stg_offset, stg_round, stg_end)
+        tinfo.staging[stg_chunk_idx] = StagingReservation(
+            stg_offset, stg_round, stg_end
+        )
     else:
         logger.warning(
             "STAGING_RSP RECV but tinfo=None room=%s chunk=%d session=%s",
@@ -686,7 +688,13 @@ def handle_staging_rsp(msg_parts, transfer_infos: dict) -> None:
 
 # The bootstrap thread publishes (offset, round, end) together so the worker
 # always checks the watermark against the reservation it actually writes.
-StagingTransferInfo = dict[int, tuple[int, int, int]]
+class StagingReservation(NamedTuple):
+    offset: int
+    round: int
+    end: int
+
+
+StagingTransferInfo = dict[int, StagingReservation]
 
 
 @dataclasses.dataclass

@@ -12,7 +12,6 @@ Usage:
 
 from __future__ import annotations
 
-import copy
 import logging
 import threading
 from typing import List, Optional, Tuple
@@ -466,10 +465,11 @@ class StagingBuffer:
 
         Resolved per call: the current stream is thread-local and the transfer
         workers run on their own threads. This edge does not order the gather
-        after the prefill forward that wrote the KV rows. Under overlap, the
-        early-send path queues a chunk while that forward may still be running,
-        and TransferKVChunk.wait_event, synchronized before the gather, provides
-        the ordering; every other send runs after the forward has resolved.
+        after the prefill forward that wrote the KV rows. An early cached-prefix
+        send under overlap and an intermediate chunk send under PP queue
+        a chunk while that forward may still be running, and
+        TransferKVChunk.wait_event, synchronized before the gather, provides the
+        ordering; every other send runs after the forward has resolved.
         """
         return self.device_module.current_stream(self.device)
 
@@ -478,15 +478,6 @@ class StagingBuffer:
 
     def get_size(self) -> int:
         return self.size_bytes
-
-    def view(self, offset: int, size: int) -> StagingBuffer:
-        """A byte range of the same registered allocation and gather stream."""
-        view = copy.copy(self)
-        view.buffer = self.buffer.narrow(0, offset, size)
-        view.size_bytes = size
-        view.data_ptr = view.buffer.data_ptr()
-        view._gather_stream = self.get_gather_stream()
-        return view
 
     def fits(self, required_bytes: int) -> bool:
         return required_bytes <= self.size_bytes
