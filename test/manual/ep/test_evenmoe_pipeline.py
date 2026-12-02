@@ -33,7 +33,11 @@ class _EPGroup:
     def rank_in_group(self):
         return dist.get_rank()
 
+    def __init__(self):
+        self.all_reduce_calls = 0
+
     def all_reduce(self, value):
+        self.all_reduce_calls += 1
         dist.all_reduce(value)
         return value
 
@@ -145,18 +149,20 @@ def main():
     )
 
     _run_l1_eplb(MoELoadBalancer(), device)
+    # mode -> (algorithm, WATERFILL_LOAD_VIEW). EvenMoE Waterfill defaults to the
+    # global view (one EP all-reduce per layer); ``local`` uses no collective.
     modes = {
-        "lplb": "lplb",
-        "waterfill": "waterfill",
-        "waterfill_dynamic": "waterfill",
-        "combined": "lplb+waterfill",
-        "combined_idle": "lplb+waterfill",
+        "lplb": ("lplb", None),
+        "waterfill_global": ("waterfill", "global"),
+        "waterfill_local": ("waterfill", "local"),
+        "combined": ("lplb+waterfill", None),
+        "combined_idle": ("lplb+waterfill", None),
     }
-    for mode, algorithm in modes.items():
-        with patch.dict(
-            os.environ,
-            {"WATERFILL_USE_GLOBAL_LOAD": "1" if mode == "waterfill_dynamic" else "0"},
-        ):
+    for mode, (algorithm, load_view) in modes.items():
+        with patch.dict(os.environ):
+            os.environ.pop("WATERFILL_LOAD_VIEW", None)
+            if load_view is not None:
+                os.environ["WATERFILL_LOAD_VIEW"] = load_view
             context.config_bag = lambda name: SimpleNamespace(
                 moe=SimpleNamespace(
                     moe_load_balancer_algorithm=algorithm, ep_num_redundant_experts=2
@@ -164,6 +170,7 @@ def main():
             )
             mlb = MoELoadBalancer.from_algorithm(**to_load_balancer_kwargs(context))
             commit_placement(mlb, context, [0])
+            ep_group.all_reduce_calls = 0
             _run_l2_mode(mlb, metadata, recorder, rank, mode, device, context)
             replacement = _Metadata(device, rank)
             replacement.physical_to_logical_map = (
@@ -179,6 +186,12 @@ def main():
             commit_placement(mlb, context, [0])
             _run_l2_mode(mlb, replacement, recorder, rank, mode, device, context)
             context.resources.expert_location_metadata = metadata
+            # Pin the load view: the global view gathers load with an EP
+            # all-reduce on every routing call, the local view has none.
+            if mode == "waterfill_global":
+                assert ep_group.all_reduce_calls >= 2, ep_group.all_reduce_calls
+            elif mode == "waterfill_local":
+                assert ep_group.all_reduce_calls == 0, ep_group.all_reduce_calls
             dist.barrier()
 
     if rank == 0:
