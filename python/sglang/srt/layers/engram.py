@@ -1215,6 +1215,22 @@ def resolve_engram_config(columns: int) -> EngramConfig:
     return config
 
 
+# Checkpoint names of a layer's table rows and their block scales.
+ENGRAM_TABLE_TENSOR_PATTERN = (
+    r"(?:model\.)?layers\.\d+\.engram\.embed\.(?:weight|scale)"
+)
+
+
+def engram_host_tensor_pattern(config) -> Optional[str]:
+    """The tables, when --engram-config places them in host memory: a loader that
+    stages tensors on the device reads them from the mapped checkpoint instead.
+    The same on every rank, whichever layers it holds."""
+    placement = (get_exec().offload.engram_config or EngramConfig()).placement
+    if config.engram_layer_ids and placement == EngramPlacement.CPU:
+        return ENGRAM_TABLE_TENSOR_PATTERN
+    return None
+
+
 def _tp_in_one_nvlink_domain() -> bool:
     """Collective over the TP group."""
     from sglang.srt.distributed.device_communicators.custom_all_reduce_utils import (

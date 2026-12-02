@@ -1,12 +1,21 @@
-"""Engram group_shards config checks and group-store slot claiming. CPU only."""
+"""Engram group_shards config checks, group-store slot claiming, and which
+placements a loader reads on the host. CPU only."""
 
 import os
 import tempfile
 import unittest
 from concurrent.futures import ThreadPoolExecutor
+from types import SimpleNamespace
+from unittest.mock import patch
 
+import sglang.srt.layers.engram as engram
 from sglang.srt.arg_groups.engram_config import EngramConfig
-from sglang.srt.layers.engram import _check_group_layout, _claim_group_slot
+from sglang.srt.layers.engram import (
+    ENGRAM_TABLE_TENSOR_PATTERN,
+    _check_group_layout,
+    _claim_group_slot,
+    engram_host_tensor_pattern,
+)
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
@@ -28,6 +37,37 @@ class TestEngramGroupShardsConfig(CustomTestCase):
         for raw in bad:
             with self.subTest(raw=raw), self.assertRaises(ValueError):
                 EngramConfig.from_dict(raw)
+
+
+class TestEngramHostTensorPattern(CustomTestCase):
+    def test_only_host_placed_tables_are_declared(self):
+        """Tables in GPU memory, and checkpoints without Engram layers, stay
+        with the device loader."""
+        layers, none = (1, 14), ()
+        cases = [
+            ({"placement": "cpu"}, layers, ENGRAM_TABLE_TENSOR_PATTERN),
+            (
+                {"placement": "cpu", "replication": "per_node"},
+                layers,
+                ENGRAM_TABLE_TENSOR_PATTERN,
+            ),
+            ({"placement": "gpu"}, layers, None),
+            (None, layers, None),
+            ({"placement": "cpu"}, none, None),
+        ]
+        for raw, layer_ids, expected in cases:
+            config = None if raw is None else EngramConfig.from_dict(raw)
+            exec_config = SimpleNamespace(offload=SimpleNamespace(engram_config=config))
+            with (
+                self.subTest(raw=raw, layer_ids=layer_ids),
+                patch.object(engram, "get_exec", return_value=exec_config),
+            ):
+                self.assertEqual(
+                    engram_host_tensor_pattern(
+                        SimpleNamespace(engram_layer_ids=layer_ids)
+                    ),
+                    expected,
+                )
 
 
 class TestEngramGroupStore(CustomTestCase):

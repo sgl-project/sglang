@@ -1,22 +1,30 @@
 """Unit tests for srt/model_loader/weight_utils.py shard-index consistency."""
 
+import fnmatch
 import io
 import json
 import os
 import pickle
+import re
+import sys
 import tarfile
 import tempfile
 import unittest
+from types import SimpleNamespace
 from unittest.mock import patch
 
 import httpx
+import safetensors.torch
+import torch
 from huggingface_hub.errors import GatedRepoError
 
 import sglang.srt.model_loader.weight_utils as weight_utils
+from sglang.srt.layers.engram import ENGRAM_TABLE_TENSOR_PATTERN
 from sglang.srt.model_loader.weight_utils import (
     _load_pt_file,
     download_safetensors_index_file_from_hf,
     filter_duplicate_safetensors_files,
+    instanttensor_weights_iterator,
 )
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
@@ -175,6 +183,146 @@ class TestDownloadSafetensorsIndexFile(CustomTestCase):
                 download_safetensors_index_file_from_hf(
                     "meta-llama/Llama-3.2-1B", INDEX_NAME, cache_dir
                 )
+
+
+class _FakeInstantTensor:
+    """instanttensor's module surface: safe_open yields the tensors its filter
+    selects, whole names only, and records how it was opened."""
+
+    Backend = SimpleNamespace(__members__={})
+    BackendPolicy = SimpleNamespace(__members__={})
+
+    def __init__(self):
+        self.opens = []
+        self.staged = []
+
+    def safe_open(self, files, **kwargs):
+        self.opens.append(kwargs)
+        return _FakeInstantTensorFile(self, files, kwargs)
+
+
+class _FakeInstantTensorFile:
+    def __init__(self, module, files, kwargs):
+        patterns = kwargs.get("tensor_filter")
+        mode = kwargs.get("tensor_name_match_mode", "glob")
+        tensors = {}
+        for path in files:
+            tensors.update(safetensors.torch.load_file(path))
+        self._module = module
+        self._tensors = {
+            name: tensor
+            for name, tensor in tensors.items()
+            if patterns is None
+            or any(
+                re.fullmatch(
+                    pattern if mode == "regex" else fnmatch.translate(pattern), name
+                )
+                for pattern in patterns
+            )
+        }
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        return False
+
+    def keys(self):
+        return list(self._tensors)
+
+    def tensors(self):
+        for name, tensor in self._tensors.items():
+            self._module.staged.append(name)
+            yield name, tensor
+
+
+class TestInstantTensorHostTensors(CustomTestCase):
+    # Names as a DeepSeek-V4.1 checkpoint has them: two Engram tables with their
+    # scales, and neighbours the table pattern must not take.
+    SHARDS = {
+        "model-00001-of-00002.safetensors": (
+            "embed.weight",
+            "layers.1.attn.wq_a.weight",
+            "layers.1.engram.wkv.weight",
+            "layers.1.engram.embed.scale",
+            "layers.1.engram.embed.weight",
+        ),
+        "model-00002-of-00002.safetensors": (
+            "layers.14.engram.k_weight",
+            "layers.14.engram.embed.scale",
+            "layers.14.engram.embed.weight",
+        ),
+    }
+    TABLES = {
+        "layers.1.engram.embed.scale",
+        "layers.1.engram.embed.weight",
+        "layers.14.engram.embed.scale",
+        "layers.14.engram.embed.weight",
+    }
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.files, self.values = [], {}
+        for index, (shard, names) in enumerate(self.SHARDS.items()):
+            tensors = {
+                name: torch.full((2, 3), float(10 * index + position))
+                for position, name in enumerate(names)
+            }
+            path = os.path.join(self._tmp.name, shard)
+            safetensors.torch.save_file(tensors, path)
+            self.files.append(path)
+            self.values.update(tensors)
+        self.instanttensor = _FakeInstantTensor()
+
+    def _load(self, *, installed="0.2.3", **kwargs):
+        platform = SimpleNamespace(
+            device_type="cuda", get_device=lambda index: torch.device("cpu")
+        )
+        with (
+            patch.dict(sys.modules, {"instanttensor": self.instanttensor}),
+            patch.object(weight_utils, "current_platform", platform),
+            patch.object(torch.cuda, "current_device", return_value=0),
+            patch.object(torch.cuda, "is_available", return_value=False),
+            patch.object(
+                weight_utils.importlib.metadata, "version", return_value=installed
+            ),
+        ):
+            return list(instanttensor_weights_iterator(self.files, **kwargs))
+
+    def test_host_tensors_are_read_from_the_mapped_files(self):
+        """A host tensor is never staged on the device, and every tensor of the
+        checkpoint still arrives exactly once."""
+        loaded = self._load(host_tensor_pattern=ENGRAM_TABLE_TENSOR_PATTERN)
+
+        self.assertEqual(
+            sorted(self.instanttensor.staged), sorted(self.values.keys() - self.TABLES)
+        )
+        self.assertEqual(sorted(name for name, _ in loaded), sorted(self.values))
+        for name, tensor in loaded:
+            self.assertTrue(torch.equal(tensor, self.values[name]), name)
+
+    def test_explicit_tensor_filter_is_left_alone(self):
+        """A caller's own tensor_filter stays the whole selection: nothing is
+        added to it and nothing is read beside it."""
+        loaded = self._load(
+            extra_config={"tensor_filter": ["layers.1.*"]},
+            host_tensor_pattern=ENGRAM_TABLE_TENSOR_PATTERN,
+        )
+
+        self.assertEqual(self.instanttensor.opens[0]["tensor_filter"], ["layers.1.*"])
+        self.assertNotIn("tensor_name_match_mode", self.instanttensor.opens[0])
+        self.assertEqual(
+            sorted(name for name, _ in loaded),
+            sorted(name for name in self.values if name.startswith("layers.1.")),
+        )
+
+    def test_host_tensors_need_collective_filtering(self):
+        """InstantTensor before 0.2.3 cannot filter with a process group: refuse
+        before anything is staged."""
+        with self.assertRaisesRegex(ImportError, "instanttensor>=0.2.3"):
+            self._load(installed="0.2.2", host_tensor_pattern="unused")
+        self.assertEqual(self.instanttensor.opens, [])
 
 
 class _OpenOnUnpickle:

@@ -92,7 +92,11 @@ all-reduce.
 
 - **`placement` `cpu`**: host RAM for the whole table across the node's ranks, and a longer load.
   With `replication` `none`, each rank maps its shard with 2 MiB transparent huge pages and logs
-  the coverage it got; without them, lookups are several times slower.
+  the coverage it got; without them, lookups are several times slower. With
+  `--load-format instanttensor` the tables are not staged on the GPU: each rank reads its rows
+  from the mapped checkpoint files, after InstantTensor has loaded the other weights. This needs
+  `instanttensor>=0.2.3`; a `tensor_filter` of your own in `--model-loader-extra-config` turns it
+  off.
 - **`replication` `per_node`**: one shared memory file per TP group, which the other ranks open
   through `/proc`. The TP group must sit on one node (`--nnodes 1`) and the ranks must share a PID
   namespace. This mapping usually gets no huge pages unless shmem transparent huge pages are on.

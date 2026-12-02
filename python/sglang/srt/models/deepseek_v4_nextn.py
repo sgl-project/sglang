@@ -22,6 +22,7 @@ from sglang.srt.layers.dp_attention import (
     get_global_dp_buffer_len,
     is_dp_attention_enabled,
 )
+from sglang.srt.layers.engram import engram_host_tensor_pattern
 from sglang.srt.layers.layer_boundary import layer_stack
 from sglang.srt.layers.layer_boundary.residual import batch as residual_batch
 from sglang.srt.layers.layernorm import RMSNorm
@@ -275,6 +276,8 @@ class DeepseekV4ForCausalLMNextN(DeepseekV4ForCausalLM):
         self.model = DeepseekV4ModelNextN(
             config, quant_config, prefix=add_prefix("model", prefix)
         )
+        # The draft reads the target's checkpoint, tables included.
+        self.host_tensor_pattern = engram_host_tensor_pattern(config)
         self.lm_head = ParallelLMHead(
             config.vocab_size,
             config.hidden_size,

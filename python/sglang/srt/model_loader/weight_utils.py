@@ -10,6 +10,7 @@ import contextlib
 import fnmatch
 import glob
 import hashlib
+import importlib.metadata
 import itertools
 import json
 import logging
@@ -44,6 +45,7 @@ from huggingface_hub import (
     try_to_load_from_cache,
 )
 from huggingface_hub.errors import HfHubHTTPError
+from packaging.version import Version
 from pydantic import BaseModel, ConfigDict, ValidationInfo, model_validator
 from tqdm.auto import tqdm
 
@@ -1379,8 +1381,13 @@ def instanttensor_weights_iterator(
     hf_weights_files: List[str],
     extra_config: Optional[dict] = None,
     load_group: LoadGroup = _DEFAULT_LOAD_GROUP,
+    host_tensor_pattern: Optional[str] = None,
 ) -> Generator[Tuple[str, torch.Tensor], None, None]:
-    """Iterate over Safetensors weights with InstantTensor."""
+    """Iterate over Safetensors weights with InstantTensor.
+
+    Tensors whose whole name matches `host_tensor_pattern` are not staged on the
+    device: they follow the others as views of the mapped files.
+    """
     if current_platform.device_type != "cuda":
         raise ValueError(
             "InstantTensor requires a CUDA-compatible device (including CUDA and ROCm); "
@@ -1419,6 +1426,15 @@ def instanttensor_weights_iterator(
             )
         kwargs["backend"] = [available[name] for name in names]
 
+    # An explicit tensor_filter is the caller's own selection and is left alone.
+    read_on_host = host_tensor_pattern is not None and "tensor_filter" not in kwargs
+    if read_on_host:
+        _check_instanttensor_filters_collectively()
+        kwargs.update(
+            tensor_filter=[rf"(?!(?:{host_tensor_pattern})\Z).*"],
+            tensor_name_match_mode="regex",
+        )
+
     distributed = torch.distributed.is_initialized()
     if load_group is _DEFAULT_LOAD_GROUP:
         load_group = get_parallel().world_group if distributed else None
@@ -1446,6 +1462,31 @@ def instanttensor_weights_iterator(
         if load_comm_group is not None:
             torch.cuda.current_stream().synchronize()
             torch.distributed.destroy_process_group(load_comm_group)
+
+    if read_on_host:
+        yield from _mapped_safetensors_tensors(hf_weights_files, host_tensor_pattern)
+
+
+def _check_instanttensor_filters_collectively() -> None:
+    installed = importlib.metadata.version("instanttensor")
+    # 0.2.2 added tensor_filter; 0.2.3 made it work with a process group.
+    if Version(installed) < Version("0.2.3"):
+        raise ImportError(
+            "Reading host-memory tensors beside InstantTensor needs "
+            f'`pip install "instanttensor>=0.2.3"`; found {installed}.'
+        )
+
+
+def _mapped_safetensors_tensors(
+    hf_weights_files: List[str], name_pattern: str
+) -> Generator[Tuple[str, torch.Tensor], None, None]:
+    """The tensors whose whole name matches, as views of the mapped files."""
+    matches = re.compile(name_pattern).fullmatch
+    for st_file in hf_weights_files:
+        with safetensors.safe_open(st_file, framework="pt", device="cpu") as f:
+            for name in f.keys():
+                if matches(name):
+                    yield name, f.get_tensor(name)
 
 
 def _instanttensor_tensors(
