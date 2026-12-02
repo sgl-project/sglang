@@ -371,8 +371,13 @@ jobs:
       artifact_name: sgl-router-aarch64-npu
     secrets: inherit
 
+  # B runs in parallel with the CPU pre-flight (extra-a) instead of after it.
+  # Its in-job health check only fails on completed failures (a completed lint
+  # failure, or a sibling job that already failed), so an in-progress extra-a
+  # or lint check does not block it. A late extra-a failure costs NPU runner
+  # time but still fails the run in pr-test-npu-finish.
   extra-b-test-1-npu-a3:
-    needs: [check-changes, pr-gate, pr-gate-extra, set-image-config, extra-a-test-npu, extra-a-test-npu-cov, recommend-tests-from-coverage]
+    needs: [check-changes, pr-gate, pr-gate-extra, set-image-config, recommend-tests-from-coverage]
     if: >-
       ${{ !failure() && !cancelled() &&
       (inputs.coverage_mode == true || needs.check-changes.outputs.main_package == 'true') &&
@@ -393,7 +398,7 @@ jobs:
     secrets: inherit
 
   extra-b-test-2-npu-a3:
-    needs: [check-changes, pr-gate, pr-gate-extra, set-image-config, extra-a-test-npu, extra-a-test-npu-cov, recommend-tests-from-coverage]
+    needs: [check-changes, pr-gate, pr-gate-extra, set-image-config, recommend-tests-from-coverage]
     if: >-
       ${{ !failure() && !cancelled() &&
       (inputs.coverage_mode == true || needs.check-changes.outputs.main_package == 'true') &&
@@ -414,7 +419,7 @@ jobs:
     secrets: inherit
 
   extra-b-test-4-npu-a3:
-    needs: [check-changes, pr-gate, pr-gate-extra, set-image-config, extra-a-test-npu, extra-a-test-npu-cov, recommend-tests-from-coverage, sgl-router-build-aarch64]
+    needs: [check-changes, pr-gate, pr-gate-extra, set-image-config, recommend-tests-from-coverage, sgl-router-build-aarch64]
     if: >-
       ${{ !failure() && !cancelled() &&
       (inputs.coverage_mode == true || needs.check-changes.outputs.main_package == 'true') &&
@@ -437,7 +442,7 @@ jobs:
     secrets: inherit
 
   extra-b-test-8-npu-a3:
-    needs: [check-changes, pr-gate, pr-gate-extra, set-image-config, extra-a-test-npu, extra-a-test-npu-cov, recommend-tests-from-coverage]
+    needs: [check-changes, pr-gate, pr-gate-extra, set-image-config, recommend-tests-from-coverage]
     if: >-
       ${{ !failure() && !cancelled() &&
       (inputs.coverage_mode == true || needs.check-changes.outputs.main_package == 'true') &&
@@ -457,7 +462,7 @@ jobs:
     secrets: inherit
 
   extra-b-test-16-npu-a3:
-    needs: [check-changes, pr-gate, pr-gate-extra, set-image-config, extra-a-test-npu, extra-a-test-npu-cov, recommend-tests-from-coverage]
+    needs: [check-changes, pr-gate, pr-gate-extra, set-image-config, recommend-tests-from-coverage]
     if: >-
       ${{ !failure() && !cancelled() &&
       (inputs.coverage_mode == true || needs.check-changes.outputs.main_package == 'true') &&
