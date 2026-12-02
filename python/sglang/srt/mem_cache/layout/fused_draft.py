@@ -679,6 +679,62 @@ class FusedDraftDecision(msgspec.Struct, frozen=True, kw_only=True):
     note: Optional[str] = None
 
 
+class WindowMiss(msgspec.Struct, frozen=True, kw_only=True):
+    reason: str
+    fixable_by_draft: bool = False
+
+
+def window_sharing_refusal(
+    *,
+    placement: FusedDraftPlacement,
+    profile: DraftKVProfile,
+    ctx: PlacementContext,
+    window_miss: Optional[WindowMiss],
+) -> Optional[str]:
+    hosts = placement.hosts()
+    if not placement.new_bands and all(
+        placement.host_kind(h) is WINDOW_HOST for h in hosts
+    ):
+        return None
+    reasons = []
+    fixable_by_draft = False
+    full = profile.kinds.get(LAYER_FULL)
+    if full is not None:
+        what = f"{len(full.layer_ids)} draft layer(s)"
+        if window_miss is None:
+            reasons.append(f"{what} are full-attention layers")
+            fixable_by_draft = True
+        else:
+            reasons.append(f"{what} use full-attention storage: {window_miss.reason}")
+            fixable_by_draft = window_miss.fixable_by_draft
+    for kind, layers in profile.kinds.items():
+        why = host_for(kind).admits(layers=layers, ctx=ctx)
+        if why is not None:
+            reasons.append(
+                f"{len(layers.layer_ids)} {_LAYER_KIND_NOUN[kind]} draft layer(s) "
+                f"need a band of their own: {why}"
+            )
+            fixable_by_draft |= kind == LAYER_WINDOW and (
+                layers.window not in ctx.target_windows
+            )
+    if LAYER_STATE in profile.kinds:
+        reasons.append("the draft carries recurrent state")
+    target_has_window = any(
+        window_sub_pool_name(w) in ctx.host_names
+        for w in ctx.target_windows
+        if w is not None and w > 0
+    )
+    bands = (
+        f" (draft-only: {sorted(placement.new_bands)})" if placement.new_bands else ""
+    )
+    text = f"this draft would use {list(hosts)}{bands} because {'; '.join(reasons)}."
+    if fixable_by_draft and target_has_window:
+        text += (
+            " Use an all-sliding-window DFLASH draft whose window matches the target's."
+        )
+    return text
+
+
 def _runner_layer_counts(
     profile: DraftKVProfile, num_runners: int
 ) -> Tuple[Optional[Dict[str, List[int]]], Optional[str]]:
