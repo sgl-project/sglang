@@ -24,6 +24,7 @@ from sglang.srt.layers.dp_attention import (
 from sglang.srt.layers.moe.topk import megamoe_routing, megamoe_topk_masks_padded_rows
 from sglang.srt.layers.moe.utils import get_moe_a2a_backend
 from sglang.srt.model_executor.runner import get_is_capture_mode
+from sglang.srt.models.deepseek_common.amd.deepseek_v2_hip_moe import forward_gate
 from sglang.srt.runtime_context import get_flags, get_parallel
 from sglang.srt.utils import is_gfx1250_supported
 
@@ -537,8 +538,12 @@ def _run_mega_routed(
     topk = moe.config.num_experts_per_tok + moe.num_fused_shared_experts
     experts = moe.experts.num_experts
     if num_tokens:
-        router_logits = moe.gate(hidden_states, forward_batch=forward_batch)
+        router_logits, router_logits_partials = forward_gate(
+            moe, hidden_states, None, fused_gate=True
+        )
         topk_kwargs = {"input_ids": input_ids_global} if moe.is_hash else {}
+        if router_logits_partials is not None:
+            topk_kwargs["router_logits_partials"] = router_logits_partials
         with megamoe_routing():
             topk_output = moe.topk(hidden_states, router_logits, **topk_kwargs)
             topk_masked_padded_rows = (

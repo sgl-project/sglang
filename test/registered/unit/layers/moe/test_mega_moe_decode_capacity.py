@@ -69,6 +69,15 @@ def runtime(monkeypatch):
         mega, "dp_gather_width", lambda: len(state.global_tokens or [0])
     )
     monkeypatch.setattr(mega, "is_dsa_enable_prefill_cp", lambda: False)
+    # The ROCm split-K router reads a real MoEGate; the gate here is a stand-in.
+    monkeypatch.setattr(
+        mega,
+        "forward_gate",
+        lambda moe, hidden_states, allocator, *, fused_gate: (
+            moe.gate(hidden_states),
+            None,
+        ),
+    )
     utils = ModuleType("sglang.srt.models.deepseek_common.utils")
     utils._use_aiter = True
     monkeypatch.setitem(sys.modules, utils.__name__, utils)
@@ -137,7 +146,7 @@ def runtime(monkeypatch):
             ),
             num_fused_shared_experts=0,
             experts=state.layer if layer is None else layer,
-            gate=lambda h, forward_batch=None: torch.zeros(h.shape[0], EXPERTS),
+            gate=lambda h: torch.zeros(h.shape[0], EXPERTS),
             topk=topk,
             is_hash=False,
             # The last layer: its large-input slot exists only if the build sized them.

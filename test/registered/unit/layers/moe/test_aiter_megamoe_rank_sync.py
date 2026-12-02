@@ -315,20 +315,21 @@ def test_overlap_follows_the_route_of_the_plan_the_call_runs(
 
 
 @pytest.mark.parametrize(
-    "a2a_backend, in_mega, recorder_mode, remap, padded",
+    "a2a_backend, in_mega, recorder_mode, remap, gate_masked, padded",
     [
-        # MegaMoE drops the out-of-range id 8.
-        (MoeA2ABackend.MEGAMOE, True, None, False, "dropped"),
+        # MegaMoE drops the out-of-range id 8; a gate that wrote it leaves nothing.
+        (MoeA2ABackend.MEGAMOE, True, None, False, False, "dropped"),
+        (MoeA2ABackend.MEGAMOE, True, None, False, True, "kept"),
         # A remap table, the recorder or another consumer needs in-range ids.
-        (MoeA2ABackend.MEGAMOE, True, "stat", False, "zeroed"),
-        (MoeA2ABackend.MEGAMOE, True, None, True, "zeroed"),
-        (MoeA2ABackend.NONE, True, None, False, "zeroed"),
+        (MoeA2ABackend.MEGAMOE, True, "stat", False, False, "zeroed"),
+        (MoeA2ABackend.MEGAMOE, True, None, True, False, "zeroed"),
+        (MoeA2ABackend.NONE, True, None, False, False, "zeroed"),
         # A megamoe-backend layer falling back to the fused MoE.
-        (MoeA2ABackend.MEGAMOE, False, None, False, "zeroed"),
+        (MoeA2ABackend.MEGAMOE, False, None, False, False, "zeroed"),
     ],
 )
 def test_hip_megamoe_padded_rows_leave_topk_with_a_dropped_id(
-    monkeypatch, a2a_backend, in_mega, recorder_mode, remap, padded
+    monkeypatch, a2a_backend, in_mega, recorder_mode, remap, gate_masked, padded
 ):
     monkeypatch.setattr(topk_module, "_is_cuda", False)
     monkeypatch.setattr(topk_module, "_is_hip", True)
@@ -354,6 +355,7 @@ def test_hip_megamoe_padded_rows_leave_topk_with_a_dropped_id(
                 router_logits=torch.zeros(3, 8),
                 layer_id=0,
                 num_token_non_padded=torch.tensor(1),
+                padded_rows_masked=gate_masked,
             )
     finally:
         config.restore()
@@ -363,7 +365,8 @@ def test_hip_megamoe_padded_rows_leave_topk_with_a_dropped_id(
         assert out_ids[1:].tolist() == [[0, 0], [0, 0]]
         assert not out_weights[1:].any()
         return
-    assert out_ids[1:].tolist() == [[8, 8], [8, 8]]
+    expected_ids = [[8, 8], [8, 8]] if padded == "dropped" else ids[1:].tolist()
+    assert out_ids[1:].tolist() == expected_ids
     torch.testing.assert_close(out_weights[1:], weights[1:])
 
 
@@ -382,17 +385,23 @@ def test_gfx1250_megamoe_keeps_in_range_padded_ids(monkeypatch):
     "is_hash, topk_masks, filled",
     [(False, True, False), (False, False, True), (True, True, True)],
 )
-def test_mega_routed_fills_only_the_rows_topk_left_unmasked(
+def test_mega_routed_takes_the_decode_router_and_fills_only_unmasked_rows(
     monkeypatch, no_prefill_cp, is_hash, topk_masks, filled
 ):
     import sglang.srt.layers.moe.mega_moe_flydsl as mega
 
+    partials = torch.zeros(2, 4, _FLASH[2])
     seen = {"fill": None}
+
+    def forward_gate(moe, hidden_states, allocator, *, fused_gate):
+        seen["fused_gate"] = fused_gate
+        return torch.zeros(hidden_states.shape[0], _FLASH[2]), partials
 
     class Router:
         topk_config = TopKConfig(top_k=6)
 
         def __call__(self, hidden_states, router_logits, **kwargs):
+            seen["topk_kwargs"] = kwargs
             seen["in_mega"] = topk_module._megamoe_routing_active.get()
             return SimpleNamespace(
                 topk_ids=torch.zeros(4, 6, dtype=torch.int32),
@@ -409,6 +418,7 @@ def test_mega_routed_fills_only_the_rows_topk_left_unmasked(
         def forward(self, x, wts, ids, *, slice_output=True, max_tokens=None):
             return x
 
+    monkeypatch.setattr(mega, "forward_gate", forward_gate)
     monkeypatch.setattr(mega, "megamoe_topk_masks_padded_rows", lambda c: topk_masks)
     monkeypatch.setattr(
         mega, "_fill_padded_rows", lambda ids, n, value: seen.update(fill=value)
@@ -432,12 +442,14 @@ def test_mega_routed_fills_only_the_rows_topk_left_unmasked(
         layer_id=0,
         is_nextn=False,
         is_hash=is_hash,
-        gate=lambda h, forward_batch=None: torch.zeros(h.shape[0], _FLASH[2]),
+        gate=SimpleNamespace(),
         topk=Router(),
     )
     mega._run_mega_routed(moe, torch.zeros(4, _FLASH[0]), None, "ids")
+    assert seen["fused_gate"]
     # The mark covers the routing call alone.
     assert seen["in_mega"] and not topk_module._megamoe_routing_active.get()
+    assert seen["topk_kwargs"]["router_logits_partials"] is partials
     assert seen["fill"] == (_FLASH[2] if filled else None)
 
 
