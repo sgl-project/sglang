@@ -460,11 +460,11 @@ def _hip_host_malloc(nbytes: int) -> int:
     rc = lib.hipHostMalloc(ctypes.byref(ptr), nbytes, 0)
     if rc != 0:
         raise RuntimeError(
-            f"hipHostMalloc of {nbytes / 1e9:.2f} GB for a HiCache host pool failed "
+            f"hipHostMalloc of {nbytes / 1e9:.2f} GB for a host pool failed "
             f"(rc={rc}, {lib.hipGetErrorString(rc).decode()}). With "
             "HSA_USERPTR_FOR_PAGED_MEM=0 host pools are GTT memory, which all ranks "
             "on a node share up to /sys/class/drm/card*/device/mem_info_gtt_total. "
-            "Reduce --hicache-size or unset HSA_USERPTR_FOR_PAGED_MEM."
+            "Reduce the configured host allocation or unset HSA_USERPTR_FOR_PAGED_MEM."
         )
     return ptr.value
 
@@ -526,7 +526,7 @@ def alloc_owned_host_tensor(
     return buffer
 
 
-def _alloc_hip_host_tensor(dims: tuple, dtype: torch.dtype) -> torch.Tensor:
+def alloc_hip_host_tensor(dims: tuple, dtype: torch.dtype) -> torch.Tensor:
     # Not torch pin_memory: a 180 GB pool would pin 256 GiB of GTT.
     buffer = alloc_owned_host_tensor(
         dims=dims, dtype=dtype, alloc=_hip_host_malloc, free=_hip_host_free
@@ -552,7 +552,7 @@ def alloc_with_host_register(
     if _uses_hip_owned_host_memory(pin_memory=pin_memory, allocator=allocator):
         assert device == "cpu", f"HiCache host pools are CPU memory; got {device!r}"
         _log_hip_owned_host_pool()
-        return _alloc_hip_host_tensor(dims=dims, dtype=dtype)
+        return alloc_hip_host_tensor(dims=dims, dtype=dtype)
     buffer = allocator.allocate(dims, dtype=dtype, device=device)
     if pin_memory:
         _cuda_host_register(buffer, registration_granularity_bytes)

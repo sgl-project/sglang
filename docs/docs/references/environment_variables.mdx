@@ -1930,6 +1930,8 @@ SGLang supports various environment variables that can be used to configure its 
 
 ## AMD & ROCm
 
+For DeepSeek-V4.1, set `SGLANG_ENGRAM_HOST_GTT=1` to allocate rank-local CPU Engram shards with `hipHostMalloc`. This option defaults to off and requires `HSA_USERPTR_FOR_PAGED_MEM=0` and `--engram-config '{"placement":"cpu"}'` with the default replication mode, `none`. The shards count against the node's GTT memory budget.
+
 <table style={{width: "100%", borderCollapse: "collapse", tableLayout: "fixed"}}>
   <colgroup>
     <col style={{width: "33.3%"}} />

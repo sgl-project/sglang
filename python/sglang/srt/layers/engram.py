@@ -741,6 +741,7 @@ class _HostTable:
 
     Lives for the whole process: the mapping, the memfd and the cudaHostRegister
     pin are never released because the table is read by every forward.
+    ROCm can also allocate rank-local shards in HIP-owned host memory.
     """
 
     def __init__(self, replication: str, nbytes: int, name: str, group):
@@ -749,6 +750,18 @@ class _HostTable:
         self.group = group
         self.dirty = False
         per_node = replication == EngramReplication.PER_NODE
+        if _is_hip and envs.SGLANG_ENGRAM_HOST_GTT.get():
+            if replication != EngramReplication.NONE:
+                raise ValueError("SGLANG_ENGRAM_HOST_GTT requires Engram replication 'none'")
+            if os.environ.get("HSA_USERPTR_FOR_PAGED_MEM") != "0":
+                raise ValueError("SGLANG_ENGRAM_HOST_GTT requires HSA_USERPTR_FOR_PAGED_MEM=0")
+            from sglang.srt.mem_cache.pool_host.common import alloc_hip_host_tensor
+
+            self.fd = None
+            self.mm = None
+            self.bytes = alloc_hip_host_tensor((nbytes,), torch.uint8)
+            self.device_ptr = _registered_device_ptr(self.bytes.data_ptr())
+            return
         if per_node:
             self.fd = self._open_shared_fd(nbytes, name)
             self.mm = mmap.mmap(
@@ -825,6 +838,9 @@ class _HostTable:
         if not self.dirty:
             return
         self.dirty = False
+        if self.mm is None:
+            logger.info("engram host table %s: %.0f MiB in HIP GTT", label, self.nbytes / 2**20)
+            return
         per_node = self.replication == EngramReplication.PER_NODE
         if per_node:
             self.group.barrier()
