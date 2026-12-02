@@ -246,6 +246,7 @@ from sglang.srt.utils.cudacore_pyspy_dump_utils import (
     trigger_cuda_user_coredump,
 )
 from sglang.srt.utils.network import await_zmq_send, get_zmq_socket
+from sglang.srt.utils.tokenizer_shm import configure_tokenizer_shm, tokenizer_shm_kind
 from sglang.srt.utils.watchdog import Watchdog
 from sglang.srt.utils.weight_versions import (
     add_weight_versions_to_meta_info,
@@ -894,6 +895,13 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                 context, zmq.PUSH, port_args.tokenizer_worker_ipc_name, False
             )
             self.tokenizer_ipc_name = port_args.tokenizer_ipc_name
+            if (
+                sys.platform == "linux"
+                and self.model_config.is_multimodal
+                and not self.skip_tokenizer_init
+                and determine_tensor_transport_mode() != "default"
+            ):
+                configure_tokenizer_shm(port_args.tokenizer_worker_ipc_name)
 
         self.load_snapshot_reader = create_load_snapshot_reader(
             port_args,
@@ -1097,7 +1105,10 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
         if self.tokenizer_ipc_name is None:
             return
         # Register this worker with the router for pause/continue broadcasting
-        reg = TokenizerWorkerRegistrationReq(worker_ipc_name=self.tokenizer_ipc_name)
+        reg = TokenizerWorkerRegistrationReq(
+            worker_ipc_name=self.tokenizer_ipc_name,
+            uses_mm_shm=tokenizer_shm_kind() != "mm",
+        )
         self._dispatch_to_scheduler(reg)
 
     def init_request_dispatcher(self):
@@ -2407,6 +2418,14 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
             )
             time_stats = tokenized_obj.time_stats
             tokenized_obj.wrap_pickle_fields()
+            if (
+                pending_handles
+                and self.tokenizer_ipc_name is not None
+                and tokenizer_shm_kind() != "mm"
+            ):
+                tokenized_obj.mm_inputs.tokenizer_shm_names = [
+                    p.shm_name for p in pending_handles
+                ]
             send_future = self._dispatch_to_scheduler(tokenized_obj)
             try:
                 tokenized_obj.time_stats = time_stats

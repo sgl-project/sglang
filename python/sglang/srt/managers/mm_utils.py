@@ -54,6 +54,7 @@ from sglang.srt.utils import (
     print_warning_once,
 )
 from sglang.srt.utils.stale_shm_cleanup import make_shm_name
+from sglang.srt.utils.tokenizer_shm import tokenizer_shm_kind
 
 logger = logging.getLogger(__name__)
 
@@ -1314,7 +1315,7 @@ class ShmPointerMMData:
     def _create_posix_segment(self, tensor: torch.Tensor, nbytes: int) -> None:
         if nbytes <= 0:
             raise ValueError("Shared memory features must not be empty")
-        self.shm_name = make_shm_name("mm")
+        self.shm_name = make_shm_name(tokenizer_shm_kind())
         name = f"/{self.shm_name}"
         resource_tracker.ensure_running()
         fd = shared_memory._posixshmem.shm_open(

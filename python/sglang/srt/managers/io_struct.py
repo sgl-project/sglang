@@ -2211,6 +2211,7 @@ class TokenizerWorkerRegistrationReq(BaseReq, kw_only=True):
     """Sent by each tokenizer worker on startup to register its IPC name with the router."""
 
     worker_ipc_name: str
+    uses_mm_shm: bool = False
 
 
 class PauseContinueBroadcastReq(BaseReq, kw_only=True):

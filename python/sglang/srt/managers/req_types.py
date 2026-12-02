@@ -412,6 +412,10 @@ class MultimodalProcessorOutput(
     # for transformers-compatibility
     token_type_ids: Optional[torch.Tensor] = None
 
+    # The multi-tokenizer router adopts these names before scheduler dispatch.
+    # Keep the request itself top-level so its registered IPC type is preserved.
+    tokenizer_shm_names: Optional[List[str]] = None
+
     # A ClassVar, so it never goes on the wire. A processor's subclass sets it to
     # have wrap_shm_features also move large model_specific_data tensors to SHM.
     shm_model_specific_data: ClassVar[bool] = False
