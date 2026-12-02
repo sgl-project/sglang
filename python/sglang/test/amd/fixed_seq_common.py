@@ -355,6 +355,14 @@ def _measure(
     _write_artifacts(record)
     if not record["gsm8k"]["passed"]:
         return
+    # Every point goes into the record as not run before the sweep starts, and
+    # each is replaced once it finishes: a cell killed by its time limit then
+    # leaves failed rows for the points it never reached, not a shorter table.
+    for workload, conc in cell.points:
+        pending = _new_point(workload, conc)
+        pending["error"] = "not run: the cell stopped before this point"
+        record["points"].append(pending)
+    _write_artifacts(record)
     for i, (workload, conc) in enumerate(cell.points):
         point = _bench_point(
             base_url=base_url,
@@ -363,16 +371,14 @@ def _measure(
             workload=workload,
             conc=conc,
         )
-        record["points"].append(point)
+        record["points"][i] = point
         _write_artifacts(record)
         # A hung or dead server would make every later point wait out its
         # POINT_TIMEOUT too; mark them skipped instead.
         if point["error"] and not _server_healthy(base_url, server):
             print("[fixed-seq] server unhealthy; skipping the rest", flush=True)
-            for later_workload, later_conc in cell.points[i + 1 :]:
-                skipped = _new_point(later_workload, later_conc)
-                skipped["error"] = "skipped: server unhealthy after an earlier point"
-                record["points"].append(skipped)
+            for later in record["points"][i + 1 :]:
+                later["error"] = "skipped: server unhealthy after an earlier point"
             _write_artifacts(record)
             return
 

@@ -697,8 +697,11 @@ jobs:
   # test does not know fails the job). Every cell gates on GSM8K
   # before it measures. 14 node-jobs of 8-55 min (about 4.5 node-hours on
   # 11-27); the schedule runs it every third day (UTC day number divisible by
-  # 3), dispatch any day. The servers run the owners' recipes as given, so unlike the curves
-  # above no loading env is added.
+  # 3), dispatch any day. At most 2 cells run at a time
+  # (max-parallel below), so on those days they leave the rest of the partition
+  # to the AgentX curves, which start in the same run; a waiting cell waits in
+  # the GitHub queue, which its step timeout does not count. The servers run the
+  # owners' recipes as given, so unlike the curves above no loading env is added.
   # ============================================================================
   fixed-seq-plan:
     if: github.repository == 'sgl-project/sglang' && (github.event_name == 'schedule' || inputs.fixed_seq_recipe != 'none')
@@ -738,6 +741,7 @@ jobs:
     if: needs.fixed-seq-plan.outputs.cells != '[]'
     strategy:
       fail-fast: false
+      max-parallel: 2
       matrix:
         include: ${{ fromJson(needs.fixed-seq-plan.outputs.cells) }}
     runs-on: linux-sglang-mi35x-perf-bench
