@@ -17,7 +17,7 @@ register_npu_ci(est_time=5, suite="extra-a-test-npu")
 
 maybe_stub_npu()  # must precede any import that pulls in torch_npu
 
-from sglang.srt.hardware_backend.npu.attention import ascend_dsa_backend
+from sglang.srt.hardware_backend.npu.attention import ascend_backend, ascend_dsa_backend
 from sglang.srt.hardware_backend.npu.attention.ascend_backend import (
     AscendAttnBackend,
     AscendAttnMaskBuilder,
@@ -25,9 +25,13 @@ from sglang.srt.hardware_backend.npu.attention.ascend_backend import (
     _expand_dsa_sparse_indices,
     _reshape_kv_for_fia_nz,
 )
+from sglang.srt.hardware_backend.npu.attention.ascend_torch_native_backend import (
+    AscendTorchNativeAttnBackend,
+)
 from sglang.srt.layers.cp import base as cp_base
 from sglang.srt.layers.cp.interleave import InterleaveCPStrategy
 from sglang.srt.layers.cp.padding import pad_logical_token_to_physical
+from sglang.srt.layers.radix_attention import AttentionType, RadixAttention
 from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.runtime_context import get_parallel
 
@@ -558,6 +562,144 @@ class TestGenerateAlibiBias(CustomTestCase):
             device=torch.device("cpu"),
         )
         self.assertEqual(result.dtype, torch.bfloat16)
+
+
+class TestDensePrefillAttention(CustomTestCase):
+    """Bidirectional requests can see their last token, but never another request."""
+
+    def setUp(self):
+        self.backend = AscendAttnBackend.__new__(AscendAttnBackend)
+        self.backend.use_mla = self.backend.is_dllm_model = False
+        self.backend.is_hybrid_swa = self.backend.use_quant_flash_attn = False
+        self.backend.use_fia = self.backend.use_fa = self.backend.use_alibi = False
+        self.backend.page_size = 1
+        self.backend.fia_mask = torch.ones(3, 3, dtype=torch.bool).triu(1)
+        self.backend.mask = torch.zeros(3, 3)
+        lens = torch.tensor([2, 3], dtype=torch.int32)
+        # Page size one: the native token map is also the fused kernels' page table.
+        self.table = torch.tensor([[3, 1, 0], [4, 0, 2]], dtype=torch.int32)
+        self.backend.req_to_token_pool = SimpleNamespace(req_to_token=self.table)
+        self.backend.forward_metadata = ForwardMetadata(
+            block_tables=self.table,
+            seq_lens=lens,
+            seq_lens_cpu_int=lens,
+            extend_seq_lens_cpu_int=lens,
+            seq_lens_list_cumsum=[2, 5],
+        )
+        self.batch = SimpleNamespace(
+            forward_mode=ForwardMode.EXTEND,
+            attn_cp_metadata=None,
+            seq_lens=lens,
+            extend_seq_lens=lens,
+            extend_seq_lens_cpu=lens.tolist(),
+            extend_prefix_lens=torch.zeros_like(lens),
+            req_pool_indices=torch.arange(2),
+            encoder_lens=None,
+            global_num_token_non_padded_cpu=5,
+        )
+
+    def _forward(self, attn_type, head_dim=128):
+        layer = RadixAttention(
+            num_heads=1,
+            head_dim=head_dim,
+            scaling=head_dim**-0.5,
+            num_kv_heads=1,
+            layer_id=0,
+            attn_type=attn_type,
+        )
+        query = torch.zeros(5, head_dim)
+        values = torch.tensor([4.0, 2.0, 8.0, 0.0, 6.0])[:, None].repeat(1, head_dim)
+        self.backend.token_to_kv_pool = SimpleNamespace(
+            get_key_buffer=lambda _: query, get_value_buffer=lambda _: values
+        )
+        return self.backend.forward_extend(
+            query, query, values, layer, self.batch, save_kv_cache=False
+        )
+
+    def test_fia_mask_and_request_boundaries(self):
+        self.backend.use_fia = True
+        for head_dim, layout, operator in (
+            (128, "TND", "fused_infer_attention_score"),
+            (64, "BSND", "fused_infer_attention_score_v2"),
+        ):
+            for attn_type in (AttentionType.ENCODER_ONLY, AttentionType.DECODER):
+                with (
+                    self.subTest(layout=layout, attn_type=attn_type),
+                    patch.object(
+                        ascend_backend,
+                        operator,
+                        side_effect=lambda **kw: (kw["query"], None),
+                    ) as fia,
+                ):
+                    self._forward(attn_type, head_dim)
+                    self.assertEqual(fia.call_count, 1 if layout == "TND" else 2)
+                    for index, call in enumerate(fia.call_args_list):
+                        args = call.kwargs
+                        self.assertEqual(args["input_layout"], layout)
+                        if layout == "TND":
+                            self.assertEqual(list(args["actual_seq_lengths"]), [2, 5])
+                            self.assertEqual(
+                                args["actual_seq_lengths_kv"].tolist(), [2, 3]
+                            )
+                            table = self.table
+                        else:
+                            lens = [self.batch.extend_seq_lens_cpu[index]]
+                            self.assertEqual(args["actual_seq_qlen"], lens)
+                            self.assertEqual(args["actual_seq_kvlen"], lens)
+                            self.assertEqual(args["query"].shape[1], lens[0])
+                            table = self.table[index : index + 1]
+                        torch.testing.assert_close(args["block_table"], table)
+                        if attn_type == AttentionType.ENCODER_ONLY:
+                            self.assertIsNone(args["atten_mask"])
+                            self.assertEqual(args["sparse_mode"], 0)
+                        else:
+                            mask = self.backend.fia_mask
+                            torch.testing.assert_close(
+                                args["atten_mask"],
+                                mask if layout == "TND" else mask.unsqueeze(0),
+                            )
+                            self.assertEqual(args["sparse_mode"], 3)
+
+    def test_flash_attention_causality(self):
+        self.backend.use_fa = True
+        flash = MagicMock(side_effect=lambda q, *args, **kwargs: q)
+        with (
+            patch.dict(
+                sys.modules,
+                {"flash_attn_npu_v3": SimpleNamespace(flash_attn_with_kvcache=flash)},
+            ),
+            patch.object(torch.Tensor, "npu", lambda tensor: tensor, create=True),
+        ):
+            for attn_type, causal in (
+                (AttentionType.ENCODER_ONLY, False),
+                (AttentionType.DECODER, True),
+            ):
+                with self.subTest(attn_type=attn_type):
+                    self._forward(attn_type)
+                    args = flash.call_args.kwargs
+                    self.assertIs(args["causal"], causal)
+                    self.assertEqual(args["cu_seqlens_q"].tolist(), [0, 2, 5])
+                    self.assertEqual(args["cache_seqlens"].tolist(), [2, 3])
+                    torch.testing.assert_close(args["page_table"], self.table)
+
+    def test_native_sdpa_packed_visibility(self):
+        # Zero queries give uniform attention. The two requests read [0, 2]
+        # and [6, 4, 8] from noncontiguous KV slots.
+        self.backend.native_attn = AscendTorchNativeAttnBackend()
+        for attn_type, expected in (
+            (AttentionType.ENCODER_ONLY, [1, 1, 6, 6, 6]),
+            (AttentionType.DECODER, [0, 1, 6, 5, 6]),
+        ):
+            with self.subTest(attn_type=attn_type):
+                self.backend.use_native_sdpa = attn_type == AttentionType.DECODER
+                output = self._forward(attn_type)
+                torch.testing.assert_close(output[:, 0], output.new_tensor(expected))
+
+    def test_decoder_uses_qlens_by_default(self):
+        with patch.object(ascend_backend, "flash_attention_qlens") as qlens:
+            self._forward(AttentionType.DECODER)
+        qlens.assert_called_once()
+        self.assertIs(qlens.call_args.kwargs["mask"], self.backend.mask)
 
 
 class TestMlaPrefixCacheDcp(CustomTestCase):
