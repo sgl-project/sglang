@@ -12,7 +12,6 @@ from sglang.srt.multimodal.processors.base_processor import (
     MultimodalSpecialTokens,
 )
 
-
 UNLIMITED_SVG_GEOMETRY = {"base_size": 2048, "image_size": 2048, "crop_mode": False}
 
 

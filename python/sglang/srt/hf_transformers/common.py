@@ -658,10 +658,10 @@ def _is_deepseek_ocr_model(config: PretrainedConfig) -> bool:
     # TODO: Remove this workaround once AutoConfig correctly identifies deepseek-ocr.
     # Hugging Face's AutoConfig currently misidentifies it as deepseekvl2.
     auto_map = getattr(config, "auto_map", None) or {}
-    return (
+    is_deepseek_ocr = (
         auto_map.get("AutoModel") == "modeling_deepseekocr.DeepseekOCRForCausalLM"
-        or is_unlimited_svg_config(config)
     )
+    return is_deepseek_ocr or is_unlimited_svg_config(config)
 
 
 def _is_deepseek_ocr2_model(config: PretrainedConfig) -> bool:
