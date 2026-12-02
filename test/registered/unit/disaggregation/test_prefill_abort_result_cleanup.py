@@ -416,12 +416,16 @@ class TestEarlySentLastChunkResult(CustomTestCase):
         self.assertEqual(ends[False], (4, 0, [40]))
 
     def test_inflight_release_applies_held_frees_first(self):
-        for poll in (KVPoll.Success, KVPoll.Failed):
+        for poll, requested_abort in (
+            (KVPoll.Success, False),
+            (KVPoll.Failed, False),
+            (KVPoll.Failed, True),
+        ):
             with (
-                self.subTest(poll=poll),
+                self.subTest(poll=poll, requested_abort=requested_abort),
                 patch(
-                    "sglang.srt.disaggregation.prefill.poll_and_all_reduce_attn_cp_tp_group",
-                    return_value=[poll],
+                    "sglang.srt.disaggregation.prefill.poll_and_all_reduce_transfer_release",
+                    return_value=([poll], {0} if requested_abort else set()),
                 ),
             ):
                 calls = Mock()
@@ -451,6 +455,10 @@ class TestEarlySentLastChunkResult(CustomTestCase):
                     "retirer.release" if poll == KVPoll.Success else "failure",
                     names[1:],
                 )
+                if poll == KVPoll.Failed:
+                    calls.failure.assert_called_once_with(
+                        req, requested_abort=requested_abort
+                    )
 
     def test_eviction_runs_outside_a_deferral(self):
         # Eviction frees only unlocked nodes, so it must not join the held frees.
@@ -485,6 +493,7 @@ class _RadixReq(FakeReq):
             lock=cache.lock(last_node),
             extra_key=None,
             cache_salt=None,
+            _user_cache_salt=None,
             prefix_len=0,
             priority=0,
             pending_bootstrap=False,

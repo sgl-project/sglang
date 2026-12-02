@@ -14,7 +14,9 @@ from sglang.srt.managers.utils import GenerationBatchResult
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch
 from sglang.srt.model_executor.forward_mode import CaptureHiddenMode
 from sglang.srt.runtime_context import get_exec, get_schedule, get_spec
+from sglang.srt.sampling.host_verify_tree import HostVerifyTree
 from sglang.srt.sampling.verify_accept import BlockAccept
+from sglang.srt.sampling.verify_rows import VerifyRows
 from sglang.srt.server_args import ServerArgs
 from sglang.srt.speculative.base_spec_worker import BaseSpecWorker
 from sglang.srt.speculative.dflash_info import DFlashVerifyInput
@@ -201,18 +203,21 @@ class DFlyWorkerV2(BaseSpecWorker):
         bs = len(batch.seq_lens)
         width = self.block_size
         prefix_lens = batch.seq_lens
-        verify = self.model_runner.sampling_pipeline.plan_verify(
-            batch, watermark_full_mask=False
+        # Filled by the target forward, which drafts the candidates.
+        candidates = self.dfly.candidates_out[: bs * width].view(bs, width)
+        verify = self.model_runner.sampling_pipeline.bind_verify(
+            batch, VerifyRows.block(candidates)
         )
         verify_forward_batch = self._prepare_verify(batch, draft_input)
         target_out = self.target_worker.forward_batch_generation(
             batch=None, forward_batch=verify_forward_batch, is_verify=True
         )
         logits_output = target_out.logits_output
-        candidates = self.dfly.candidates_out[: bs * width].view(bs, width)
-        logits, info = verify.adjust(
-            logits_output, draft_tokens=candidates, host_tree=None, barrier=None
+        # The target forward drafts the candidates, so their copy follows its launch.
+        host_tree = (
+            HostVerifyTree.from_block(candidates) if verify.needs_host_tree else None
         )
+        logits, info = verify.adjust(logits_output, host_tree=host_tree, barrier=None)
         num_correct_drafts, bonus_tokens, target_predict = self._accept(
             candidates=candidates,
             next_token_logits=logits,
@@ -252,8 +257,10 @@ class DFlyWorkerV2(BaseSpecWorker):
         new_seq_lens = accept.new_seq_lens
         if on_publish is not None:
             on_publish(new_seq_lens)
+        # Last committed row per request, b * width + accept_lens - 1.
         source_rows = (
-            torch.arange(bs, device=self.device) * width + accept.num_correct_drafts
+            torch.arange(-1, bs * width - 1, width, device=self.device)
+            + accept.accept_lens
         )
         self._commit_state(batch, logits_output.hidden_states, source_rows)
         logits_output.hidden_states = None
