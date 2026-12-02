@@ -1298,6 +1298,12 @@ class OpenAIServingChat(OpenAIServingBase):
 
         # Extract custom labels from raw request headers
         custom_labels = self.extract_custom_labels(raw_request)
+        if raw_request is not None:
+            peer_hint = raw_request.headers.get("x-sgl-supernode-peer")
+            if peer_hint and len(peer_hint) <= 256:
+                custom_params = dict(sampling_params.get("custom_params") or {})
+                custom_params["supernode_peer"] = peer_hint
+                sampling_params["custom_params"] = custom_params
 
         # Extract routed_dp_rank from header (has higher priority than body)
         effective_routed_dp_rank = self.extract_routed_dp_rank_from_header(
