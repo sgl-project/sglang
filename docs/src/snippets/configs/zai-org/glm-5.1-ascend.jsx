@@ -7,14 +7,14 @@
 // GLM-5.1 page as-is. Recipes are transcribed from the Ascend GLM-5.1 best
 // practice (/docs/hardware-platforms/ascend-npus/model-deployment/best-practices/glm_5_1):
 //   PD Mixed          -> "W4A8 16P IN3K5 OUT1K5 50ms" (2 A3 nodes, 32 dies).
-//   Prefill / Decode  -> "W4A8 1P1D 32P IN16K OUT1K 50ms" (4 A3 nodes, 2 per role).
-// Transcribed from the 2026-10-15 revision of that page (CANN 9.1.0 update, #44432).
-// Deviations from the best-practice scripts, all forced by current main:
+//   Prefill / Decode  -> "W4A8 1P1D 32P IN65K OUT1K5 PREFIX90 25ms" (4 A3 nodes, 2 per role).
+// Transcribed from the 2026-10-15 revision of that page (CANN 9.1.0 update, #44432);
+// mapping and deviation list updated for the current revision (#54615), where the
+// prefill flag is now --moe-dense-tp-size and the scripts no longer set
+// SGLANG_ENABLE_SPEC_V2 or SGLANG_SPEC_ENABLE_OVERLAP_REFLOW.
+// Deviations from the best-practice scripts:
 //   - --disable-decode-cuda-graph --disable-prefill-cuda-graph ->
-//     --cuda-graph-backend-{decode,prefill} disabled, and the abbreviated
-//     --moe-dense-tp -> --moe-dense-tp-size.
-//   - SGLANG_ENABLE_SPEC_V2 and SGLANG_SPEC_ENABLE_OVERLAP_REFLOW are dropped:
-//     main no longer reads either (spec decoding always runs the V2 worker).
+//     --cuda-graph-backend-{decode,prefill} disabled.
 //   - --served-model-name glm-5 is dropped so requests use the checkpoint name.
 
 export const config = {
@@ -184,7 +184,7 @@ export const config = {
         "--disaggregation-transfer-backend ascend",
         "--disaggregation-bootstrap-port 8998",
         "--mem-fraction-static 0.75",
-        "--chunked-prefill-size 524288",
+        "--chunked-prefill-size 53248",
         "--max-prefill-tokens 180000",
         "--max-running-requests 64",
         "--load-balance-method round_robin",
