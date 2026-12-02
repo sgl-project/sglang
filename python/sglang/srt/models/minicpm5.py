@@ -45,7 +45,6 @@ from sglang.srt.layers.moe import (
 )
 from sglang.srt.layers.moe.ep_moe.layer import get_moe_impl_class
 from sglang.srt.layers.moe.fused_moe_triton.layer import FusedMoE
-from sglang.srt.layers.moe.kt_ep_wrapper import KTEPWrapperMethod
 from sglang.srt.layers.moe.topk import TopK, is_routed_scaling_factor_fused_in_topk
 from sglang.srt.layers.moe.utils import (
     RoutingMethodType,
@@ -315,8 +314,6 @@ class MiniCPM5Moe(nn.Module):
             with torch.cuda.stream(self.alt_stream):
                 routed_output = self._forward_routed(hidden_states)
             current_stream.wait_stream(self.alt_stream)
-            if isinstance(self.experts.quant_method, KTEPWrapperMethod):
-                routed_output.mul_(self.routed_scaling_factor)
         elif (
             _is_npu
             and self._enable_a2a_moe

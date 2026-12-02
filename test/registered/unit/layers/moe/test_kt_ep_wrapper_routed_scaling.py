@@ -2,12 +2,15 @@
 
 KTEPWrapperMethod runs the wrapped method on the GPU experts and adds the
 kt_kernel CPU experts' sum. On CUDA the GPU runner already applies the factor
-(or top-k folds it into the weights), while the CPU experts never do. DeepSeek
-and GLM then multiplied the combined output by the factor again under KT, so the
-GPU experts carried it twice. The wrapper now scales its CPU part to match the
-GPU runner, and top-k fusion follows the wrapped method.
+(or top-k folds it into the weights), while the CPU experts never do. DeepSeek,
+GLM and MiniCPM5 then multiplied the combined output by the factor again under
+KT, so the GPU experts carried it twice. The wrapper now scales its CPU part to
+match the GPU runner, and top-k fusion follows the wrapped method. The
+compressed-tensors NVFP4 CUTLASS path, which never applied the factor, now
+applies it through the same runner hook.
 """
 
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
@@ -98,6 +101,57 @@ def test_topk_fusion_follows_the_wrapped_method(tp1_rank0):
         ) == _fuses_routed_scaling_factor_in_topk(gpu, backend)
     # Fp8 + CUTLASS folds the factor into top-k; it must under KT too.
     assert _fuses_routed_scaling_factor_in_topk(_wrap(gpu), MoeRunnerBackend.CUTLASS)
+
+
+@pytest.mark.parametrize("fused_in_topk", [False, True])
+def test_ct_nvfp4_cutlass_applies_the_scale_unless_topk_fused(fused_in_topk):
+    """The wrapper assumes the GPU runner scales; this CUTLASS path never did."""
+    from sglang.srt.layers.quantization.compressed_tensors.schemes.compressed_tensors_w4a4_nvfp4_moe import (
+        CompressedTensorsW4A4Nvfp4MoE,
+    )
+
+    # Skip __init__: it requires a Blackwell GPU.
+    scheme = object.__new__(CompressedTensorsW4A4Nvfp4MoE)
+    scheme.use_flashinfer_trtllm = False
+    scheme.moe_runner_config = MoeRunnerConfig()
+    scheme.runner = SimpleNamespace(run=lambda dispatch_output, quant_info: quant_info)
+    tensor = torch.zeros(1)
+    layer = SimpleNamespace(
+        _cutlass_swiglu_params=(None, None, None),
+        should_fuse_routed_scaling_factor_in_topk=fused_in_topk,
+        **{
+            name: tensor
+            for name in (
+                "w13_weight",
+                "w2_weight",
+                "w13_input_scale_quant",
+                "w13_weight_scale",
+                "g1_alphas",
+                "w2_input_scale_quant",
+                "w2_weight_scale",
+                "g2_alphas",
+            )
+        },
+    )
+
+    quant_info = scheme.apply_weights(
+        layer, SimpleNamespace(hidden_states=torch.zeros(2, 4))
+    )
+
+    assert quant_info.apply_routed_scaling_factor is (not fused_in_topk)
+
+
+def test_models_leave_kt_scaling_to_the_wrapper():
+    """A model-side KT multiply scales the GPU experts a second time."""
+    import sglang.srt.models
+
+    offenders = [
+        path.name
+        for models_dir in map(Path, sglang.srt.models.__path__)
+        for path in sorted(models_dir.rglob("*.py"))
+        if "KTEPWrapperMethod" in path.read_text()
+    ]
+    assert offenders == []
 
 
 if __name__ == "__main__":
