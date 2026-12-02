@@ -163,6 +163,14 @@ class TestMaybeCreate(CustomTestCase):
         self.assertEqual(tail._layer_ids, range(20, 40))
         self.assertEqual(tail.runner.max_rows, 2048)
 
+    def test_hip_start_up_line_names_the_tail_graph_memory(self):
+        with self.assertLogs(replay_tail.logger, level="INFO") as logs:
+            self._create(cuda=False, hip_opt_in=True)
+        (line,) = logs.output
+        self.assertIn("Enabled HIP breakable prefill exact decoder SWA tail", line)
+        self.assertIn("first live break", line)
+        self.assertIn("--mem-fraction-static", line)
+
     def test_cuda_ignores_the_hip_opt_in(self):
         for hip_opt_in in (False, True):
             with self.subTest(hip_opt_in=hip_opt_in):

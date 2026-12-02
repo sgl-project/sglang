@@ -211,7 +211,9 @@ class DecoderReplayTail:
         if hip_graph:
             logger.info(
                 "Enabled HIP breakable prefill exact decoder SWA tail: threshold=%d "
-                "tokens, row buckets=%d..%d.",
+                "tokens, row buckets=%d..%d. The tail graphs are captured at the "
+                "first live break after a full prefill chunk and take GPU memory "
+                "outside --mem-fraction-static; the capture logs their size.",
                 envs.SGLANG_DSV4_DECODER_TAIL_GRAPH_MIN_PREFILL_TOKENS.get(),
                 tail.runner.row_step,
                 max_rows,

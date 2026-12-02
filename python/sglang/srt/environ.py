@@ -2121,6 +2121,8 @@ class Envs:
     # ROCm breakable prefill graphs keep the decoder SWA tail as on CUDA: captured as
     # the tail block below the threshold above, and at or above it run in a break over
     # each request's exact tail rows from the tail graphs. Off: they keep no tail.
+    # The tail graphs take up to 1.7 GiB per GPU at the first live break (MI355X
+    # TP4, max rows 2048), outside --mem-fraction-static: 0.83 leaves room, 0.87 did not.
     SGLANG_OPT_HIP_PREFILL_GRAPH_EXACT_TAIL = EnvBool(True)
     # Paged KV layout of the DeepSeek-V4 family pools: "v4" (584 B/token, every
     # GPU), "v41" (the SM100 FlashMLA V4.1 formats: 528 B fp8 SWA cache, fp8 or
