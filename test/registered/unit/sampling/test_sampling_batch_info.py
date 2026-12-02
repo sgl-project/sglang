@@ -355,7 +355,7 @@ class TestSamplingPipelineOrder(CustomTestCase):
 # build_grammar_mask
 class TestBuildGrammarMask(CustomTestCase):
     def test_no_grammars_builds_no_mask(self):
-        for grammars in (None, []):
+        for grammars in (None, [], [None, None]):
             self.assertIsNone(
                 build_grammar_mask(grammars, vocab_size=VOCAB_SIZE, device=DEVICE)
             )
