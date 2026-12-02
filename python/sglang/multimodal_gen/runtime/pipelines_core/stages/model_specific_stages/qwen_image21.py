@@ -1,5 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 import math
+import os
+from concurrent.futures import ThreadPoolExecutor
 
 import torch
 from PIL import Image
@@ -62,6 +64,15 @@ def reference_size(width, height, area=1024 * 1024):
 
 
 class QwenImage21InputValidationStage(InputValidationStage):
+    def _load_condition_images(self, paths):
+        if len(paths) < 2 or not all(
+            not path.endswith(".mp4") and os.path.isfile(path) for path in paths
+        ):
+            return super()._load_condition_images(paths)
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            return list(pool.map(self.load_condition_image, paths))
+
     def load_condition_image(self, image):
         return load_image(image, convert_method=lambda image: image.convert("RGBA"))
 
