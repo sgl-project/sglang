@@ -44,7 +44,7 @@ def _quantize(stack):
 
 
 def _load(layer, name, shard_id, stack):
-    param = getattr(layer, name)
+    param = layer.get_parameter(name)
     for expert_id in range(E):
         param.weight_loader(
             param, stack[expert_id], name, shard_id=shard_id, expert_id=expert_id
@@ -98,6 +98,14 @@ class TestMxfp8MoEPrequantizedUpdate(CustomTestCase):
         DefaultModelLoader.postprocess_weights(model, DEVICE)
         return model
 
+    def test_rejects_high_precision_update(self):
+        """A high-precision update of quantized experts must fail, not cast silently."""
+        with self._runtime():
+            model = self._cold_load(_checkpoint(seed=0))
+            (name, shard_id), stack = next(iter(_checkpoint(seed=1).items()))
+            with self.assertRaises(ValueError):
+                _load(model.experts, name, shard_id, stack.to(torch.bfloat16))
+
     def test_prequantized_update_matches_cold_load(self):
         """Updating with MXFP8 weights and scales must leave the layer as a cold
         load of the same high-precision weights does; the update used to fail."""
@@ -112,8 +120,8 @@ class TestMxfp8MoEPrequantizedUpdate(CustomTestCase):
             DefaultModelLoader.postprocess_weights(model, DEVICE)
 
             for name in PARAMS:
-                actual = getattr(model.experts, name).data
-                expected = getattr(reference.experts, name).data
+                actual = model.experts.get_parameter(name).data
+                expected = reference.experts.get_parameter(name).data
                 self.assertEqual(actual.dtype, expected.dtype, name)
                 self.assertTrue(
                     torch.equal(

@@ -1585,6 +1585,20 @@ class FusedMoE(torch.nn.Module):
 
         # Case model weights
         if "weight" in weight_name:
+            fp8_dtypes = (torch.float8_e4m3fn, torch.float8_e4m3fnuz)
+            if (
+                isinstance(method, Fp8MoEMethod)
+                and method.use_mxfp8
+                and expert_data.dtype in fp8_dtypes
+                and loaded_weight.dtype not in fp8_dtypes
+            ):
+                # Once the experts are quantized in place, a plain copy would
+                # cast silently and leave the scales describing the old weights.
+                raise ValueError(
+                    f"{weight_name} is {loaded_weight.dtype}, but the MXFP8 "
+                    f"experts hold {expert_data.dtype}; an update of a quantized "
+                    "layer has to deliver the experts already quantized."
+                )
             self._load_model_weight_or_group_weight_scale(
                 shard_id=shard_id,
                 shard_dim=shard_dim,
