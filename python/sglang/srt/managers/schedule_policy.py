@@ -1988,11 +1988,7 @@ class PrefillAdder:
             target_len = target_len // align * align
         if _IS_HIP and PREFILL_TILE_BUDGET > 0 and len(self.can_run_list) > 1:
             # Cap replacement length so the combined batch stays within the HIP tile budget.
-            other_lens = [
-                len(r.fill_ids) - r.prefix_len
-                for r in self.can_run_list
-                if r is not req
-            ]
+            other_lens = [r.extend_len for r in self.can_run_list if r is not req]
             metric_key = self._tile_admission_metric_key()
             align = (
                 math.lcm(self.page_size, self.mamba_chunk_grid)
