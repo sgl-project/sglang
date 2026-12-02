@@ -798,6 +798,39 @@ class TestExtraMambaCacheSizing(CustomTestCase):
                     expected,
                 )
 
+        # Fixed state slots cap running requests before either verify padding
+        # or transfer rows are charged. With 16 slots and 6 transfers, DP=1
+        # runs 10 requests and allocates 17 ring rows, not 23.
+        for dp_size, alignment, remaining_mib in (
+            (1, 1, 35),
+            (1, 12, 35),
+            (1, 32, 19),
+            (2, 1, 75),
+            (2, 32, 51),
+        ):
+            with (
+                self.subTest(replay_ring_dp=dp_size, alignment=alignment),
+                patch(
+                    "sglang.srt.layers.attention.linear.utils.max_verify_batch_size",
+                    side_effect=lambda running: (
+                        (running + alignment - 1) // alignment * alignment
+                    ),
+                ),
+            ):
+                self.assertEqual(
+                    self._size(
+                        0,
+                        state_free=True,
+                        pre_alloc_size=6,
+                        dp_size=dp_size,
+                        draft_tokens=2,
+                        replay_ring_bytes_per_req=mib,
+                        max_running_requests=16,
+                        max_mamba_cache_size=16,
+                    ),
+                    (16 // dp_size, remaining_mib * mib),
+                )
+
     def test_fixed_capacity_charges_padding_and_partitioned_state(self):
         for pp_size in (1, 2):
             for dp_size in (1, 2):

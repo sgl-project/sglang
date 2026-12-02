@@ -3939,17 +3939,31 @@ class KVCacheConfigurator:
         request_scoped = replayssm_active and (
             self.hybrid_kda_config is None or host_only_mamba_checkpoint()
         )
+        ring_running_requests = get_schedule().max_running_requests
         ring_verify_rows = 0
         if request_scoped and get_disagg().disaggregation_mode == "decode":
             from sglang.srt.layers.attention.linear.utils import max_verify_batch_size
 
-            ring_verify_rows = max_verify_batch_size(
-                max(1, get_schedule().max_running_requests // self.attn_dp_size)
-            )
+            running = max(1, ring_running_requests // self.attn_dp_size)
+            if (
+                get_exec().mamba.decode_state_free_radix
+                and get_schedule().max_mamba_cache_size is not None
+            ):
+                # The fixed budget is still global here; the pool below shards
+                # it by DP and reserves persistent slots for transfer requests.
+                slots = get_schedule().max_mamba_cache_size // self.attn_dp_size
+                capacity = max(
+                    0,
+                    slots // self._calculate_mamba_ratio()
+                    - self._req_pool_pre_alloc_size(),
+                )
+                running = min(running, capacity)
+            ring_running_requests = running * self.attn_dp_size
+            ring_verify_rows = max_verify_batch_size(running)
         replayssm_fixed_bytes, replayssm_ring_per_slot = replayssm_ring_memory_charge(
             replayssm_ring_per_req,
             request_scoped=request_scoped,
-            max_running_requests=get_schedule().max_running_requests,
+            max_running_requests=ring_running_requests,
             attn_dp_size=self.attn_dp_size,
             pre_alloc_size=self._req_pool_pre_alloc_size() if request_scoped else 0,
             verify_batch_size=ring_verify_rows,
