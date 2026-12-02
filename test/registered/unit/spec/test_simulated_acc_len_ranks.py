@@ -50,7 +50,7 @@ def _dflash_draw(monkeypatch):
             draft_input=object(),
             prefix_lens=torch.tensor([3]),
             bs=1,
-        ).commit_lens.item()
+        ).accept_lens.item()
 
     return draw
 

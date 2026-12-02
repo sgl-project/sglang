@@ -1,7 +1,7 @@
 """The grammar mask stage: masks each grammar request's logits row to the
 tokens its grammar allows.
 
-Its step state is `SamplingBatchInfo.grammars`, set at each launch from the
+Its launch state is `SamplingBatchInfo.grammars`, set at each launch from the
 step's requests. The mask is built when the stage runs, from the grammar
 objects' state at that point. The scheduler owns everything around it:
 
@@ -12,7 +12,7 @@ objects' state at that point. The scheduler owns everything around it:
 - `Sampler` syncs the sampled tokens across TP ranks when `grammars` is set.
 
 Speculative verify builds its own mask over the draft tree:
-`build_grammar_vocab_mask`.
+`build_verify_grammar_mask`.
 """
 
 from __future__ import annotations
@@ -30,7 +30,6 @@ from sglang.srt.constrained.base_grammar_backend import (
 )
 
 if TYPE_CHECKING:
-    from sglang.srt.managers.req import Req
     from sglang.srt.sampling.sampling_batch_info import SamplingBatchInfo
     from sglang.srt.speculative.host_verify_tree import HostVerifyTree
 
@@ -150,8 +149,8 @@ def traverse_tree(
     dfs(0, retrieve_next_token, retrieve_next_sibling, -1)
 
 
-def generate_token_bitmask(
-    reqs: List[Req],
+def _generate_token_bitmask(
+    grammars: List[Optional[BaseGrammarObject]],
     retrieve_next_token_cpu: torch.Tensor,
     retrieve_next_sibling_cpu: torch.Tensor,
     draft_tokens_cpu: torch.Tensor,
@@ -160,23 +159,23 @@ def generate_token_bitmask(
     num_draft_tokens = draft_tokens_cpu.shape[-1]
 
     allocate_token_bitmask = None
-    assert len(reqs) == retrieve_next_token_cpu.shape[0]
+    assert len(grammars) == retrieve_next_token_cpu.shape[0]
     grammar = None
-    for i, req in enumerate(reqs):
-        if req.grammar is not None:
+    for i, req_grammar in enumerate(grammars):
+        if req_grammar is not None:
             if allocate_token_bitmask is None:
-                allocate_token_bitmask = req.grammar.allocate_vocab_mask(
+                allocate_token_bitmask = req_grammar.allocate_vocab_mask(
                     vocab_size=vocab_size,
                     batch_size=draft_tokens_cpu.numel(),
                     device="cpu",
                 )
-            grammar = req.grammar
+            grammar = req_grammar
             s = time.perf_counter()
             traverse_tree(
                 retrieve_next_token_cpu[i],
                 retrieve_next_sibling_cpu[i],
                 draft_tokens_cpu[i],
-                req.grammar,
+                req_grammar,
                 allocate_token_bitmask[
                     i * num_draft_tokens : (i + 1) * num_draft_tokens
                 ],
@@ -186,17 +185,17 @@ def generate_token_bitmask(
             if tree_traverse_time > TREE_TRAVERSE_TIME_THRESHOLD:
                 logger.warning(
                     f"Bit mask generation took {tree_traverse_time} seconds with "
-                    f"grammar: {req.grammar}"
+                    f"grammar: {req_grammar}"
                 )
 
     return allocate_token_bitmask, grammar
 
 
-def build_grammar_vocab_mask(
+def build_verify_grammar_mask(
     *,
-    reqs: List[Req],
+    grammars: List[Optional[BaseGrammarObject]],
     tree: HostVerifyTree,
-    sampling_info: SamplingBatchInfo,
+    vocab_size: int,
     device,
     barrier: Optional[Callable[[], None]],
 ) -> Optional[GrammarMask]:
@@ -207,10 +206,10 @@ def build_grammar_vocab_mask(
     """
     if barrier is not None:
         barrier()
-    vocab_mask, grammar = generate_token_bitmask(
-        reqs,
+    vocab_mask, grammar = _generate_token_bitmask(
+        grammars,
         *tree.resolve(),
-        sampling_info.vocab_size,
+        vocab_size,
     )
     if vocab_mask is None:
         return None
