@@ -61,6 +61,9 @@ from sglang.multimodal_gen.runtime.managers.request_watchdog import (
     start_request_watchdog,
 )
 from sglang.multimodal_gen.runtime.observability.metrics import configure_metrics
+from sglang.multimodal_gen.runtime.observability.transport import (
+    start_transport_tracking,
+)
 from sglang.multimodal_gen.runtime.scheduler_client import (
     async_scheduler_client,
     run_zeromq_broker,
@@ -181,6 +184,7 @@ async def lifespan(app: FastAPI):
     server_args = app.state.server_args
     build_route_request_models(app)
     async_scheduler_client.initialize(server_args)
+    transport_tracking = start_transport_tracking(server_args, async_scheduler_client)
     warmup_done = asyncio.Event()
     app.state.server_warmup_done = warmup_done
 
@@ -243,6 +247,8 @@ async def lifespan(app: FastAPI):
             with suppress(asyncio.CancelledError):
                 await progress_task
         stop_cancel_publisher()
+        if transport_tracking is not None:
+            await transport_tracking.close()
         async_scheduler_client.close()
 
 

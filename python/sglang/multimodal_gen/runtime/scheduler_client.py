@@ -4,6 +4,7 @@ import math
 import pickle
 import time
 import zlib
+from contextlib import nullcontext
 from typing import Any, Callable, Optional
 
 import zmq
@@ -37,12 +38,17 @@ from sglang.multimodal_gen.runtime.ipc_array import (
     is_local_endpoint,
     materialize_file_refs,
 )
+from sglang.multimodal_gen.runtime.observability.transport import (
+    TransportTracker,
+    make_transport_routing_id,
+)
 from sglang.multimodal_gen.runtime.pipelines_core import Req
 from sglang.multimodal_gen.runtime.pipelines_core.schedule_batch import OutputBatch
 from sglang.multimodal_gen.runtime.server_args import (
     MAX_SCHEDULER_RPC_TIMEOUT_S,
     ServerArgs,
 )
+from sglang.multimodal_gen.runtime.server_warmup import get_first_generation_req
 from sglang.multimodal_gen.runtime.utils.device_errors import (
     is_unrecoverable_device_error,
 )
@@ -330,6 +336,10 @@ class AsyncSchedulerClient:
         self._replica_counter = itertools.count()
         self.failure_reason: str | None = None
         self._pending_requests: set[asyncio.Task] = set()
+        self._transport_tracker: TransportTracker | None = None
+
+    def set_transport_tracker(self, tracker: TransportTracker | None) -> None:
+        self._transport_tracker = tracker
 
     def initialize(self, server_args: ServerArgs):
         if self.context is not None and not self.context.closed:
@@ -400,12 +410,28 @@ class AsyncSchedulerClient:
             socket.setsockopt(zmq.LINGER, 0)
             effective_timeout = _resolve_timeout_ms(self.server_args, timeout_ms)
             _configure_recv_timeout(socket, effective_timeout)
+            tracker = self._transport_tracker
+            should_track = (
+                tracker is not None
+                and is_local_endpoint(endpoint)
+                and get_first_generation_req(batch) is not None
+            )
             with array_ipc_request(endpoint) as identity:
-                if identity is not None:
-                    socket.setsockopt(zmq.IDENTITY, identity)
+                routing_id = identity
+                if should_track and routing_id is None:
+                    routing_id = make_transport_routing_id()
+                if routing_id is not None:
+                    socket.setsockopt(zmq.IDENTITY, routing_id)
                 socket.connect(endpoint)
-                await socket.send(pickle.dumps(_prepare_local_payload(endpoint, batch)))
-                payload = await socket.recv()
+                serialized = pickle.dumps(_prepare_local_payload(endpoint, batch))
+                track_ctx = (
+                    tracker.track(endpoint, routing_id)
+                    if should_track
+                    else nullcontext()
+                )
+                with track_ctx:
+                    await socket.send(serialized)
+                    payload = await socket.recv()
                 output_batch = pickle.loads(payload)
                 _materialize_output_batch_file_refs(output_batch)
                 _materialize_local_cuda_refs(endpoint, output_batch)
@@ -445,6 +471,7 @@ class AsyncSchedulerClient:
 
     def close(self):
         """Closes the socket and terminates the context."""
+        self._transport_tracker = None
         if self.context:
             self.context.term()
             self.context = None
