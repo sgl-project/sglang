@@ -391,6 +391,32 @@ class TestCancelRetirementFrontend(unittest.IsolatedAsyncioTestCase, CustomTestC
         )
         await self._no_request()
 
+    async def test_ordinary_prefix_abort_is_not_absorbed_by_exact_wait(self):
+        """An exact retirement must not swallow an ordinary RID-prefix fan-out."""
+        state = self._state(rid="job")
+        self._state(rid="job-child", instance="instance-child")
+        pending = await self._cancel(rid="job")
+        self.assertEqual(pending.status_code, 202)
+        control = await self._next_request()
+
+        self.tm.abort_request("job")
+        ordinary = await self._next_request()
+        self.assertIsInstance(ordinary, AbortReq)
+        self.assertTrue(ordinary.matches("job"))
+        self.assertTrue(ordinary.matches("job-child"))
+        self.assertNotIn(
+            state.request_instance_id,
+            self.tm._cancel_retirement_deferred_aborts,
+        )
+
+        # A successful exact wait must neither clear nor replay this fan-out.
+        self._receipt(control)
+        await asyncio.sleep(0)
+        self.assertTrue(state.abort_sent)
+        await self._no_request()
+        self.tm.abort_request("job")
+        await self._no_request()
+
     async def test_unknown_capacity_restores_plain_abort_for_same_instance(self):
         """A full scheduler table must not leave an aborted client running."""
         state = self._state()
