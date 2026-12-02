@@ -52,23 +52,24 @@ def _unsupported_derived_weight_cache_error(
     including references retained by captured CUDA graphs. These constraints
     must be startup-determined and rank-uniform so all workers reject together.
     """
-    if isinstance(model, torch.nn.Module):
+    if model is not None and any(
+        getattr(module, "_hc_attn_tf32_parts", None) is not None
+        or getattr(module, "_hc_ffn_tf32_parts", None) is not None
+        or getattr(module, "_hc_attn_bf16_parts", None) is not None
+        or getattr(module, "_hc_ffn_bf16_parts", None) is not None
+        for module in model.modules()
+    ):
+        return (
+            "Online weight updates are not supported while compensated mHC "
+            "weight splits are active: captured CUDA graphs retain these derived "
+            "weights. Restart with SGLANG_OPT_DEEPGEMM_HC_PRENORM=0 to use "
+            "online weight updates."
+        )
+
+    if model is not None:
+        # Model-owned caches can publish the same rank-uniform constraint
+        # without importing individual model implementations in the updater.
         for module in model.modules():
-            if any(
-                getattr(module, attr, None) is not None
-                for attr in (
-                    "_hc_attn_tf32_parts",
-                    "_hc_ffn_tf32_parts",
-                    "_hc_attn_bf16_parts",
-                    "_hc_ffn_bf16_parts",
-                )
-            ):
-                return (
-                    "Online weight updates are not supported while compensated mHC "
-                    "weight splits are active: captured CUDA graphs retain these derived "
-                    "weights. Restart with SGLANG_OPT_DEEPGEMM_HC_PRENORM=0 to use "
-                    "online weight updates."
-                )
             reason = getattr(module, "_derived_weight_cache_error", None)
             if reason is not None:
                 return reason

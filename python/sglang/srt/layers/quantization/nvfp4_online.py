@@ -65,13 +65,6 @@ def _nvfp4_weight_quantization_scope():
 
 NVFP4_MAX = float(torch.finfo(torch.float8_e4m3fn).max) * 6.0
 
-_DENSE_LINEAR_WEIGHT_UPDATE_ERROR = (
-    "Online weight updates are not supported while --quantization nvfp4_online "
-    "converts dense linear layers: their weights are packed to NVFP4 at load "
-    "time and cannot take checkpoint-format tensors. Restart the server to load "
-    "new weights."
-)
-
 
 class NvFp4OnlineConfig(ModelOptQuantConfig):
     """Load-time NVFP4 expert weights with online activation handling.
@@ -270,24 +263,39 @@ class NvFp4OnlineLinearMethod(LinearMethodBase):
                 **extra_weight_attrs,
             )
             return
-        layer._derived_weight_cache_error = _DENSE_LINEAR_WEIGHT_UPDATE_ERROR
+        weight_shape = (sum(output_partition_sizes), input_size_per_partition)
+        layer._orig_weight_shape = weight_shape
+        layer._orig_weight_dtype = params_dtype
         layer.register_parameter(
             "weight",
             ModelWeightParameter(
-                data=torch.empty(
-                    sum(output_partition_sizes),
-                    input_size_per_partition,
-                    dtype=params_dtype,
-                ),
+                data=torch.empty(*weight_shape, dtype=params_dtype),
                 input_dim=1,
                 output_dim=0,
                 weight_loader=extra_weight_attrs.get("weight_loader"),
             ),
         )
 
+    def restore_weights_before_loading(self, layer: torch.nn.Module) -> None:
+        if not layer.nvfp4_online_quantized:
+            return
+        if (
+            layer.weight.data.shape == layer._orig_weight_shape
+            and layer.weight.data.dtype == layer._orig_weight_dtype
+        ):
+            return
+        layer._packed_weight_buf = layer.weight.data
+        layer.weight.data = torch.empty(
+            *layer._orig_weight_shape,
+            dtype=layer._orig_weight_dtype,
+            device=layer.weight.device,
+        )
+
     def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
         if not layer.nvfp4_online_quantized:
             self.fallback.process_weights_after_loading(layer)
+            return
+        if layer.weight.data.dtype == torch.uint8:
             return
 
         from flashinfer import NVFP44Over6Config, SfLayout, nvfp4_quantize
@@ -309,7 +317,18 @@ class NvFp4OnlineLinearMethod(LinearMethodBase):
                 nvfp4_4over6=nvfp4_4over6_config,
             )
 
-        copy_or_rebind_param(layer, "weight", weight_fp4)
+        packed_buf = getattr(layer, "_packed_weight_buf", None)
+        if (
+            packed_buf is not None
+            and packed_buf.shape == weight_fp4.shape
+            and packed_buf.dtype == weight_fp4.dtype
+            and packed_buf.device == weight_fp4.device
+        ):
+            packed_buf.copy_(weight_fp4)
+            layer.weight.data = packed_buf
+            layer._packed_weight_buf = None
+        else:
+            copy_or_rebind_param(layer, "weight", weight_fp4)
         copy_or_rebind_param(layer, "weight_scale", weight_scale)
         copy_or_rebind_param(layer, "weight_scale_2", weight_scale_2.reshape(1))
         copy_or_rebind_param(
