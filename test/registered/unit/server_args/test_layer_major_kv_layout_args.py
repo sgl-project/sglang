@@ -18,6 +18,7 @@ from sglang.srt.arg_groups.overrides import (
     _page_size_default,
 )
 from sglang.srt.configs.model_config import AttentionArch
+from sglang.srt.runtime_context import override_platform
 from sglang.srt.server_args import ServerArgs
 from sglang.test.ci.ci_register import register_cpu_ci
 
@@ -103,7 +104,9 @@ class TestLayerMajorKVLayoutArgs(unittest.TestCase):
             msgspec.Struct.__setattr__(sa, name, value)
         hf_config = SimpleNamespace(architectures=["Qwen3_5ForCausalLM"])
         setattr(sa, "_model_config", SimpleNamespace(hf_config=hf_config))
-        handle_mamba_radix_cache(sa, hf_config)
+        # extra_buffer needs a platform with Mamba state snapshots; CPU runners have none.
+        with override_platform(is_cuda=True):
+            handle_mamba_radix_cache(sa, hf_config)
         view = resolved_view(sa)
         self.assertEqual(view.page_size, 64)
         self.assertEqual(view.mamba_radix_cache_strategy, "extra_buffer")
