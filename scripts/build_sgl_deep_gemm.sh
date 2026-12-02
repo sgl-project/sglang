@@ -13,7 +13,7 @@
 #
 # Writes:
 #   <DEEPGEMM_SRC>/dist/      — wheel(s) tagged +cu130/+cu134 and manylinux
-#   <DEEPGEMM_SRC>/dist-pypi/ — cu130 only: same wheel(s) with +cu130 stripped
+#   <DEEPGEMM_SRC>/dist-pypi/ — same wheel(s) with the +cu<ver> local version stripped
 #                              (PyPI rejects local-version segments)
 set -ex
 
@@ -93,14 +93,13 @@ docker run --rm \
   "${DEPS_TAG}" \
   bash /rename_sgl_deep_gemm_whl.sh dist "${CU_TAG}" "${ARCH}"
 
-# 3) cu130 only: produce a sibling dist-pypi/ with the +cu130 local-version
-#    stripped (PyPI rejects local versions).
-if [ "${CU_TAG}" = "cu130" ]; then
-  docker run --rm \
-    -v "${DEEPGEMM_SRC}:/deepgemm" \
-    -w /deepgemm \
-    "${DEPS_TAG}" \
-    bash -c '
+# 3) Produce a sibling dist-pypi/ with the +cu<ver> local version stripped
+#    (PyPI rejects local versions).
+docker run --rm \
+  -v "${DEEPGEMM_SRC}:/deepgemm" \
+  -w /deepgemm \
+  "${DEPS_TAG}" \
+  bash -c '
 set -eux
 mkdir -p dist-pypi
 for w in dist/*.whl; do
@@ -122,11 +121,8 @@ for w in dist/*.whl; do
 done
 ls -lh dist-pypi/
 '
-fi
 
 echo "Wheels in ${DEEPGEMM_SRC}/dist:"
 ls -lh "${DEEPGEMM_SRC}/dist"/*.whl 2>/dev/null || true
-if [ "${CU_TAG}" = "cu130" ]; then
-  echo "PyPI-ready wheels in ${DEEPGEMM_SRC}/dist-pypi:"
-  ls -lh "${DEEPGEMM_SRC}/dist-pypi"/*.whl 2>/dev/null || true
-fi
+echo "PyPI-ready wheels in ${DEEPGEMM_SRC}/dist-pypi:"
+ls -lh "${DEEPGEMM_SRC}/dist-pypi"/*.whl 2>/dev/null || true
