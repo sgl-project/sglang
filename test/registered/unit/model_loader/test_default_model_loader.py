@@ -2,11 +2,13 @@ import json
 import os
 import tempfile
 import unittest
-from contextlib import nullcontext
+from contextlib import contextmanager, nullcontext
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
+import safetensors
 import torch
+from safetensors.torch import save_file
 
 import sglang.srt.model_loader.loader as loader_mod
 from sglang.srt.configs.load_config import LoadConfig, LoadFormat
@@ -18,6 +20,102 @@ register_cpu_ci(est_time=11, suite="base-a-test-cpu")
 
 
 class TestDefaultModelLoader(CustomTestCase):
+    def test_external_weights_are_skipped_before_tensor_access(self):
+        """Mixed shards must load local tensors without accessing external rows."""
+        table = "model.language_model.layers.1.ple.ple_embedding.ngram_embedding"
+        external_name = f"{table}.shard_0.weight"
+        expected = {
+            f"{table}.weight_scale": torch.tensor([0.5]),
+            "model.layers.1.attn.q_proj.weight": torch.tensor([[1.0, 2.0]]),
+        }
+        checkpoint = {external_name: torch.ones(2, 3), **expected}
+        model = SimpleNamespace(
+            externally_supplied_checkpoint_weights=(external_name,),
+        )
+        runtime = SimpleNamespace(
+            weight_loader_disable_mmap=False,
+            weight_loader_prefetch_checkpoints=False,
+            weight_loader_prefetch_num_threads=1,
+            weight_loader_drop_cache_after_load=False,
+        )
+        safe_open = safetensors.safe_open
+
+        @contextmanager
+        def guard_safe_open(*args, **kwargs):
+            with safe_open(*args, **kwargs) as reader:
+
+                def get_tensor(name):
+                    self.assertNotEqual(name, external_name)
+                    return reader.get_tensor(name)
+
+                yield SimpleNamespace(keys=reader.keys, get_tensor=get_tensor)
+
+        with (
+            tempfile.TemporaryDirectory() as model_path,
+            patch.object(loader_mod, "get_server_args", return_value=None),
+            patch.object(loader_mod, "get_model", return_value=runtime),
+            patch.object(loader_mod, "_checkpoint_files", {}),
+            patch.object(safetensors, "safe_open", guard_safe_open),
+        ):
+            save_file(checkpoint, os.path.join(model_path, "model.safetensors"))
+            model_config = SimpleNamespace(
+                model_path=model_path,
+                revision=None,
+                hf_config=SimpleNamespace(),
+            )
+            for extra_config in ({}, {"enable_multithread_load": False}):
+                with self.subTest(loader_extra_config=extra_config):
+                    loader = DefaultModelLoader(
+                        LoadConfig(model_loader_extra_config=extra_config)
+                    )
+                    loaded = {
+                        name: tensor.clone()
+                        for name, tensor in loader._get_all_weights(model_config, model)
+                    }
+                    self.assertEqual(loaded.keys(), expected.keys())
+                    for name, tensor in expected.items():
+                        torch.testing.assert_close(loaded[name], tensor)
+
+    def test_external_weights_require_mmap_without_checkpoint_prefetch(self):
+        source = DefaultModelLoader.Source(
+            model_or_path="model",
+            revision=None,
+            skip_weight_names=frozenset({"external.weight"}),
+        )
+        resolved_source = DefaultModelLoader.ResolvedSource(
+            source=source, hf_folder="model", weight_files=(), use_safetensors=True
+        )
+        for load_format, disable_mmap, prefetch in (
+            (LoadFormat.FASTSAFETENSORS, False, False),
+            (LoadFormat.SAFETENSORS, True, False),
+            (LoadFormat.SAFETENSORS, False, True),
+        ):
+            runtime = SimpleNamespace(
+                weight_loader_disable_mmap=disable_mmap,
+                weight_loader_prefetch_checkpoints=prefetch,
+                weight_loader_prefetch_num_threads=1,
+                weight_loader_drop_cache_after_load=False,
+            )
+            with (
+                self.subTest(
+                    load_format=load_format, mmap=not disable_mmap, prefetch=prefetch
+                ),
+                patch.object(loader_mod, "get_model", return_value=runtime),
+                patch.object(loader_mod, "_checkpoint_files", {}),
+                self.assertRaisesRegex(ValueError, r"mmap|prefetch|safetensors"),
+            ):
+                loader = DefaultModelLoader(LoadConfig(load_format=load_format))
+                list(
+                    loader._get_weights_iterator(
+                        source, resolved_source=resolved_source
+                    )
+                )
+
+        with self.assertRaisesRegex(ValueError, "prefetch"):
+            DefaultModelLoader.start_checkpoint_prefetch(
+                (resolved_source,), num_threads=1
+            )
+
     def test_mistral_honors_index_opt_out(self):
         """safetensors_index_file=None must skip the consolidated index too."""
         with tempfile.TemporaryDirectory() as model_path:

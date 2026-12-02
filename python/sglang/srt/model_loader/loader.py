@@ -464,6 +464,8 @@ class DefaultModelLoader(BaseModelLoader):
         """The model configuration (for checking architecture, etc)."""
 
         safetensors_index_file: Optional[str] = SAFE_WEIGHTS_INDEX_NAME
+        skip_weight_names: frozenset[str] = frozenset()
+        """Raw checkpoint keys already supplied by an external weight source."""
 
         @classmethod
         def init_new(cls, model_config: ModelConfig, model):
@@ -478,6 +480,10 @@ class DefaultModelLoader(BaseModelLoader):
                 model_config=model_config,
                 safetensors_index_file=getattr(
                     model, "safetensors_index_file", SAFE_WEIGHTS_INDEX_NAME
+                ),
+                # The model publishes these names after validating its binding.
+                skip_weight_names=frozenset(
+                    getattr(model, "externally_supplied_checkpoint_weights", ())
                 ),
             )
 
@@ -679,6 +685,19 @@ class DefaultModelLoader(BaseModelLoader):
             hf_folder = resolved_source.hf_folder
             hf_weights_files = list(resolved_source.weight_files)
             use_safetensors = resolved_source.use_safetensors
+        if source.skip_weight_names and (
+            not use_safetensors
+            or self.load_config.load_format
+            in (
+                LoadFormat.NPCACHE,
+                LoadFormat.INSTANTTENSOR,
+                LoadFormat.FASTSAFETENSORS,
+            )
+        ):
+            raise ValueError(
+                "Externally supplied checkpoint weights require the mmap safetensors loader"
+            )
+
         _checkpoint_files[(source.model_or_path, source.revision)] = (
             hf_folder,
             tuple(hf_weights_files),
@@ -759,6 +778,7 @@ class DefaultModelLoader(BaseModelLoader):
                     prefetch_num_threads=prefetch_num_threads,
                     drop_cache_after_load=weight_loader_drop_cache_after_load,
                     max_inflight_bytes=extra_config.get("max_inflight_bytes"),
+                    skip_weight_names=source.skip_weight_names,
                 )
             else:
                 if "max_inflight_bytes" in extra_config:
@@ -772,6 +792,7 @@ class DefaultModelLoader(BaseModelLoader):
                     prefetch=start_iterator_prefetch,
                     prefetch_num_threads=prefetch_num_threads,
                     drop_cache_after_load=weight_loader_drop_cache_after_load,
+                    skip_weight_names=source.skip_weight_names,
                 )
 
         else:
@@ -880,6 +901,10 @@ class DefaultModelLoader(BaseModelLoader):
         num_threads: int,
     ) -> CheckpointFilePrefetchHandle:
         """Start CPU-only page-cache staging for already-resolved sources."""
+        if any(source.source.skip_weight_names for source in resolved_sources):
+            raise ValueError(
+                "Externally supplied checkpoint weights cannot use whole-file prefetch"
+            )
         if not all(source.use_safetensors for source in resolved_sources):
             raise ValueError(
                 "Startup weight-loading overlap requires safetensors checkpoints"

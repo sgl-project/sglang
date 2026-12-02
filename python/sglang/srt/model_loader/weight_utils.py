@@ -1332,8 +1332,15 @@ def safetensors_weights_iterator(
     prefetch: bool = False,
     prefetch_num_threads: int = 4,
     drop_cache_after_load: bool = False,
+    *,
+    skip_weight_names: frozenset[str] = frozenset(),
 ) -> Generator[Tuple[str, torch.Tensor], None, None]:
     """Iterate over the weights in the model safetensor files."""
+    if skip_weight_names and (disable_mmap or prefetch):
+        raise ValueError(
+            "Externally supplied checkpoint weights require mmap without whole-file prefetch"
+        )
+
     enable_tqdm = (
         not torch.distributed.is_initialized() or torch.distributed.get_rank() == 0
     )
@@ -1359,7 +1366,8 @@ def safetensors_weights_iterator(
         else:
             with safetensors.safe_open(st_file, framework="pt", device="cpu") as f:
                 for name in f.keys():
-                    yield name, f.get_tensor(name)
+                    if name not in skip_weight_names:
+                        yield name, f.get_tensor(name)
         if drop_cache_after_load:
             _drop_file_cache_after_load(st_file)
     if prefetch_handle is not None:
@@ -1563,6 +1571,8 @@ def buffered_multi_thread_safetensors_weights_iterator(
     prefetch_num_threads: int = 4,
     drop_cache_after_load: bool = False,
     max_inflight_bytes: Optional[int] = None,
+    *,
+    skip_weight_names: frozenset[str] = frozenset(),
 ) -> Generator[Tuple[str, torch.Tensor], None, None]:
     """Multi-threaded safetensor loader with bounded memory via a sliding window.
 
@@ -1575,6 +1585,11 @@ def buffered_multi_thread_safetensors_weights_iterator(
     yielded is not counted, and with ``disable_mmap`` a shard is held as
     bytes and then as tensors (measured 2-3x with ``disable_mmap``).
     """
+    if skip_weight_names and (disable_mmap or prefetch):
+        raise ValueError(
+            "Externally supplied checkpoint weights require mmap without whole-file prefetch"
+        )
+
     prefetch_handle = None
     if prefetch and not disable_mmap:
         prefetch_handle = _prefetch_all_checkpoints(
@@ -1590,7 +1605,11 @@ def buffered_multi_thread_safetensors_weights_iterator(
                 result = safetensors.torch.load(f.read())
         else:
             with safetensors.safe_open(st_file, framework="pt", device="cpu") as f:
-                result = {k: f.get_tensor(k) for k in f.keys()}
+                result = {
+                    name: f.get_tensor(name)
+                    for name in f.keys()
+                    if name not in skip_weight_names
+                }
         return result
 
     # Sliding window: max_workers loading + 1 prefetched.
