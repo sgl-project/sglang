@@ -17,6 +17,7 @@ from sglang.srt.layers.radix_attention import RadixAttention
 from sglang.srt.mem_cache.base_hisparse_memory_pool import (
     HiSparseDevicePoolMappingMixin,
 )
+from sglang.srt.mem_cache.hisparse_paged_layout import HiSparsePagedGeometry
 from sglang.srt.mem_cache.index_key_cache import IndexKeyCache
 from sglang.srt.mem_cache.memory_pool import (
     DSATokenToKVPool,
@@ -260,6 +261,28 @@ class HiSparseDSATokenToKVPool(HiSparseDevicePoolMappingMixin, DSATokenToKVPool)
             .view(dtype)
             .view(self.layer_num, host_rows, 1, dim)
         )
+
+    def hs_paged_geometry(self) -> HiSparsePagedGeometry:
+        """Paging's view of the rows: one token per row of bytes_per_token bytes."""
+        return HiSparsePagedGeometry(
+            page_rows=self.page_size,
+            row_stride=int(self.bytes_per_token),
+            compress_ratio=1,
+            row_copy="linear",
+        )
+
+    def hs_layer_ptrs(self) -> list:
+        """Per pool layer, the base address of its rows."""
+        return [[int(p)] for p in self.data_ptrs.cpu().numpy()]
+
+    def hs_paged_warmup(self) -> None:
+        """Load every variant of the device-to-device copy kernel while device memory
+        has room (num_locs_upper is a constexpr: one variant per power of two up to
+        256); a variant first needed with the pool full fails to load. Identity
+        copies of the padding slot 0, which no request owns."""
+        for n in (1, 2, 3, 5, 9, 16, 17, 32, 33, 48, 65, 80, 129, 144):
+            z = torch.zeros(n, dtype=torch.int64, device=self.device)
+            self.transfer_values_on_device(z, z)
 
     def get_key_buffer(self, layer_id: int):
         if self._hs_va is None:

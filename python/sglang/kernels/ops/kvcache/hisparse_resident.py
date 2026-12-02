@@ -76,6 +76,7 @@ def _translate_resident_rows(
     output_stride,
     num_top_k,
     NUM_STEPS: tl.constexpr,
+    RATIO: tl.constexpr,
     BLOCK: tl.constexpr,
 ):
     query = tl.program_id(0)
@@ -91,9 +92,13 @@ def _translate_resident_rows(
         tl.int64
     )
     selected = in_row & (position >= 0) & (position < tl.load(seq_lens + query))
+    # A position is a row of RATIO tokens: every token of it maps to the row's logical
+    # slot (token loc // RATIO); the first token's is read.
     logical = tl.load(
-        req_to_token + rid * req_to_token_stride + position, selected, other=0
+        req_to_token + rid * req_to_token_stride + position * RATIO, selected, other=0
     ).to(tl.int64)
+    if RATIO > 1:
+        logical = logical // RATIO
     slot = tl.load(mapping + logical, selected, other=-1)
     tl.store(
         output + query * output_stride + column,
@@ -112,6 +117,7 @@ def translate_resident_rows(
     mapping: torch.Tensor,
     num_real_reqs: torch.Tensor,
     output: torch.Tensor,
+    compress_ratio: int = 1,
 ) -> None:
     """Write the rows attention reads for resident requests' selected positions.
 
@@ -130,6 +136,9 @@ def translate_resident_rows(
       output: int32, the shape of top_k. Queries of resident requests get
         mapping[req_to_token[request, position]], and -1 where nothing is selected; every
         other query is left as it is.
+      compress_ratio: tokens per row (DeepSeek-V4 ratio-4 layers: 4). Positions and
+        seq_lens are then in rows, and position p reads
+        mapping[req_to_token[request, p * compress_ratio] // compress_ratio].
     """
     num_reqs = req_pool_indices.shape[0]
     if num_reqs == 0:
@@ -164,6 +173,7 @@ def translate_resident_rows(
         output.stride(-2),
         num_top_k,
         NUM_STEPS=num_steps,
+        RATIO=compress_ratio,
         BLOCK=block,
     )
 

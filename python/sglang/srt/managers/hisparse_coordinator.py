@@ -74,6 +74,7 @@ from sglang.srt.mem_cache.allocator.hisparse import (
     HiSparseTokenToKVPoolAllocator,
 )
 from sglang.srt.mem_cache.hisparse_memory_pool import HiSparseDSATokenToKVPool
+from sglang.srt.mem_cache.hisparse_paged_layout import logical_rows
 from sglang.srt.mem_cache.memory_pool import (
     HybridLinearKVPool,
     KVCache,
@@ -758,6 +759,8 @@ class HiSparseCoordinator:
     hs_spec_res = False  # (class default for coordinators built without __init__)
     _recv_buffer_hold = None  # (class default) req slot -> buffer slots kept for a PD transfer
     hs_el = None  # (class default)
+    hs_band = False  # (class default) the ranges lend a band of the index-key reservation
+    hs_geo = None  # (class default) the pool's row geometry under paged residency
     _hs_verify_sel = None  # (class default)
     enable_resident = False
     hs_exclusive = False
@@ -808,9 +811,10 @@ class HiSparseCoordinator:
         self.is_m3_hisparse = isinstance(kvcache, MiniMaxSparseKVPool)
         self.mem_pool_device = self.token_to_kv_pool_allocator.get_hisparse_kvcache()
         # Paged residency: the host pool lives in the device pool's address range.
-        self._hs_unified = (
-            isinstance(self.mem_pool_device, HiSparseDSATokenToKVPool)
-            and self.mem_pool_device._hs_va is not None
+        self._hs_unified = getattr(self.mem_pool_device, "_hs_va", None) is not None
+        # Rows, pages and tokens per row of that pool, as paging sees them.
+        self.hs_geo = (
+            self.mem_pool_device.hs_paged_geometry() if self._hs_unified else None
         )
         if self.is_dsv4_hisparse:
             page_size = self.mem_pool_device.page_size
@@ -1033,11 +1037,10 @@ class HiSparseCoordinator:
         ]  # reclaims before a scratch / a buffer allocation
         # The pool's mapped ranges and their limits; None for a pool without them.
         allocator = self.token_to_kv_pool_allocator
-        self.hs_el = (
-            allocator._hs_el
-            if isinstance(allocator, HiSparseTokenToKVPoolAllocator)
-            else None
-        )
+        self.hs_el = getattr(allocator, "_hs_el", None)
+        # A band lent from the index-key reservation (DSA); a pool without one maps
+        # its device rows once and has nothing to grow or take back.
+        self.hs_band = self.hs_el is not None and self.hs_el.get("ik") is not None
         if self.enable_resident and self.hs_el is None:
             # A wrapper pool (hybrid-linear) hides the inner pool's ranges from the
             # allocator, which would then never grow them.
@@ -1053,7 +1056,7 @@ class HiSparseCoordinator:
             0,
             0,
         ]  # band grows, band shrinks, pages relocated, buffer pages moved, evictions for room, rounds
-        if self.hs_el is not None:
+        if self.hs_band:
             self.hs_el_grow_band(log=True)
             # Every physical chunk the band and the index keys can ever map is created
             # now and pooled: a cuMemCreate at run time competes with PyTorch's caching
@@ -1084,9 +1087,7 @@ class HiSparseCoordinator:
         # 256); a variant first needed with the pool full fails to load. Identity
         # copies of the padding slot 0, which no request owns.
         if self.enable_resident:
-            for n in (1, 2, 3, 5, 9, 16, 17, 32, 33, 48, 65, 80, 129, 144):
-                z = torch.zeros(n, dtype=torch.int64, device=device)
-                self.mem_pool_device.transfer_values_on_device(z, z)
+            self.mem_pool_device.hs_paged_warmup()
         self.req_resident = torch.zeros(
             max_num_req_slots, dtype=torch.int8, device=device
         )
@@ -1414,6 +1415,20 @@ class HiSparseCoordinator:
         self._skip_first_backup[req.kv.req_pool_idx] = True
         logger.debug("HiSparse: admitting request %s directly", req.rid)
 
+    def hs_req_rows(
+        self, rid: int, start: int, end: int, step: int = 1
+    ) -> torch.Tensor:
+        """Logical row locations of request slot `rid`'s row positions [start, end) with stride `step`
+        (a row holds compress_ratio tokens)."""
+        return logical_rows(
+            self.req_to_token_pool.req_to_token,
+            rid,
+            start,
+            end,
+            step,
+            self.hs_geo.compress_ratio if self.hs_geo is not None else 1,
+        )
+
     def host_token_len(self, kv_allocated_len: int) -> int:
         if self.is_dsv4_hisparse:
             return kv_allocated_len // self.compress_ratio
@@ -1537,9 +1552,7 @@ class HiSparseCoordinator:
             if total_grow > 0:
                 if self._resident:  # move resident pages to host to make room
                     self.reclaim_device(total_grow)
-                if (
-                    self.hs_el is not None
-                ):  # buffers live below the band, their growth too
+                if self.hs_band:  # buffers live below the band, their growth too
                     all_new_indices = (
                         self.token_to_kv_pool_allocator._hs_el_alloc_below_or_evict(
                             total_grow
@@ -1838,6 +1851,8 @@ class HiSparseCoordinator:
 
     # ---- elastic range ------------------------------------------------------------------------------------------------
     def _hs_el_budget(self):
+        if not self.hs_band:
+            return 0
         el = self.hs_el
         kv, ik = el["kv"], el["ik"]
         band = (kv.mapped - kv.perm) * kv.layers
@@ -1854,6 +1869,8 @@ class HiSparseCoordinator:
 
     def hs_el_evict_below_band(self) -> bool:
         """Make room below the band: cold pages there leave the device pool."""
+        if not self.hs_band:
+            return False
         self.run_deferred_releases(block=True)
         if self.spec_swap.free_spare_scratch():  # kept scratch sits below the band
             return True
@@ -1895,6 +1912,8 @@ class HiSparseCoordinator:
     def hs_el_grow_band(self, log: bool = False, keep_extra: int = 0) -> None:
         """Lend index-K mapped above the logical high-water + headroom (+ keep_extra pages a pending logical
         allocation will take) to the band."""
+        if not self.hs_band:
+            return
         el = self.hs_el
         alloc = self.token_to_kv_pool_allocator
         kv, ik, pb, row, P = (
@@ -1945,6 +1964,8 @@ class HiSparseCoordinator:
 
     def hs_el_ensure_logical(self, n_pages: int) -> None:
         """Index-K for n_pages more logical pages (+ headroom); takes the band back when the budget is short."""
+        if not self.hs_band:
+            return
         el = self.hs_el
         alloc = self.token_to_kv_pool_allocator
         la = alloc.logical_attn_allocator
@@ -1971,6 +1992,8 @@ class HiSparseCoordinator:
     def _hs_el_shrink_band(self, new_bytes: int) -> None:
         """Take band rows at and above new_bytes back: mapped pages there move below (fresh pages), evicting cold
         pages when there is no room; then the chunks are unmapped."""
+        if not self.hs_band:
+            return
         el = self.hs_el
         alloc = self.token_to_kv_pool_allocator
         dev = alloc.hisparse_attn_allocator
@@ -2064,7 +2087,7 @@ class HiSparseCoordinator:
         P = self.page_size
         if self.enable_resident:
             self.paging.step()
-        if self.hs_el is not None:  # lend index-K slack to the band now and then
+        if self.hs_band:  # lend index-K slack to the band now and then
             self.hs_el_stats[5] += 1
             if self.hs_el_stats[5] % 200 == 0:
                 self.hs_el_grow_band()

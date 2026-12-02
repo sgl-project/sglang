@@ -10,6 +10,7 @@ import torch
 from sglang.kernels.ops.kvcache import hisparse_paging as paging_kernels
 from sglang.srt.environ import envs
 from sglang.srt.layers.attention.graph_variants import HISPARSE_RESIDENT
+from sglang.srt.mem_cache.hisparse_paged_layout import logical_rows
 from sglang.srt.mem_cache.stream_handoff import handed_over, staged
 from sglang.srt.model_executor.runner_utils.capture_mode import (
     get_capture_attention_variant,
@@ -129,6 +130,15 @@ class HiSparsePagingManager:
         self._guard_serial = 0
         self.guard_breaches: dict = {}
         P = coordinator.page_size
+        # The pool's rows: paging reads its layout from here only (rows of row_stride
+        # bytes, pages of P rows, compress_ratio tokens per row).
+        self._geo = coordinator.hs_geo
+        if self._geo.page_rows != P:
+            raise ValueError(
+                f"HiSparse paged: the pool's page of {self._geo.page_rows} rows is not "
+                f"the coordinator's {P}"
+            )
+        self._row = int(self._geo.row_stride)
         va = coordinator.mem_pool_device._hs_va
         self.host_row0 = int(va.host_row0(0))
         if self.host_row0 % P or any(
@@ -143,7 +153,8 @@ class HiSparsePagingManager:
         self._host_pages = va.host_rows // P
         if (self.host_row0 + va.host_rows) >= 2**31:
             raise RuntimeError("HiSparse paged: row indices past int32")
-        log_pages = (coordinator.token_to_kv_pool_allocator.size_full + P) // P + 1
+        # one entry per logical page of rows (the allocator's map, its padding page included)
+        log_pages = coordinator.token_to_kv_pool_allocator.hs_logical_rows() // P + 1
         self.frame_lp = torch.full(
             (self.num_device_pages,), -1, dtype=torch.int64, device=device
         )  # frame -> logical page
@@ -243,13 +254,20 @@ class HiSparsePagingManager:
             self._layer_group.append(g)
         G = g + 1
         D, H = self.num_device_pages, self._host_pages
-        self._lmax = max(self._layer_group.count(x) for x in range(G))
-        base = [int(x) for x in coordinator.mem_pool_device.data_ptrs.cpu().numpy()]
+        # A group's columns: the base address of every tensor of its layers, which a page move copies alike.
+        base = coordinator.mem_pool_device.hs_layer_ptrs()
+        tpl = self._geo.tensors_per_layer
+        if len(base) != len(self._layer_group) or any(len(b) != tpl for b in base):
+            raise ValueError(
+                "HiSparse paged: the pool's layer pointers do not match its layers"
+            )
+        self._lmax = tpl * max(self._layer_group.count(x) for x in range(G))
         ptrs = np.zeros((G, self._lmax), dtype=np.uint64)
         fill = [0] * G
         for layer, gg in enumerate(self._layer_group):
-            ptrs[gg, fill[gg]] = base[layer]
-            fill[gg] += 1
+            for ptr in base[layer]:
+                ptrs[gg, fill[gg]] = int(ptr)
+                fill[gg] += 1
         self.gptrs = torch.from_numpy(ptrs).to(device)
         self.gredir = torch.full((G, D + H + 1), -1, dtype=torch.int32, device=device)
         self.gcnt = torch.zeros((G, D + H), dtype=torch.int32, device=device)
@@ -280,14 +298,18 @@ class HiSparsePagingManager:
         self._rc_premarked = None
         self.rc_plans = [0, 0]  # plans whose hits the redirect's kernel marked, plans that marked themselves
         rc = max(0, int(envs.SGLANG_HISPARSE_PAGED_ROWCACHE_ROWS.get()))
-        if rc and coordinator.enable_prefetch:
+        if rc and (coordinator.enable_prefetch or not self._geo.rowcache_needs_prefetch):
             if rc & (rc - 1) or rc < 1024:
                 raise RuntimeError(
                     "HiSparse paged: SGLANG_HISPARSE_PAGED_ROWCACHE_ROWS must be a power of two >= 1024"
                 )
-            if int(coordinator.mem_pool_device.bytes_per_token) % 8:
+            if self._geo.row_copy == "linear" and self._row % 8:
                 raise RuntimeError(
                     "HiSparse paged: the row cache copies 8-byte words; the KV row size is not a multiple of 8"
+                )
+            if tpl != 1:
+                raise RuntimeError(
+                    "HiSparse paged: the row cache copies one tensor per layer"
                 )
             alloc_ = coordinator.token_to_kv_pool_allocator
             # like a buffer, the scratch rows are not reachable through the logical map: below the band
@@ -379,7 +401,7 @@ class HiSparsePagingManager:
         z = torch.full((1,), -1, dtype=torch.int32, device=device)
         self._redirect_raw(z, 0, torch.empty_like(z))
         z64 = torch.zeros(1, dtype=torch.int64, device=device)
-        row = int(coordinator.mem_pool_device.bytes_per_token)
+        row = self._row
         paging_kernels.copy_group_pages[
             (1, self._lmax, (coordinator.page_size * row + 4095) // 4096)
         ](
@@ -461,9 +483,25 @@ class HiSparsePagingManager:
         """Positions [0, end) are whole pages below the page the request is writing."""
         coordinator = self._coordinator
         P = coordinator.page_size
+        r = self._ratio()  # positions are rows of r tokens
         if coordinator.hs_spec_res:  # MTP: positions at or above the committed length may still be rewritten by a verify
-            return int(req.kv.kv_committed_len) // P * P
-        return (int(req.kv.kv_allocated_len) - 1) // P * P
+            return int(req.kv.kv_committed_len) // r // P * P
+        return (int(req.kv.kv_allocated_len) // r - 1) // P * P
+
+    def _ratio(self) -> int:
+        geo = getattr(self._coordinator, "hs_geo", None)
+        return 1 if geo is None else geo.compress_ratio
+
+    def _req_rows(self, rid: int, start: int, end: int, step: int = 1) -> torch.Tensor:
+        """Logical row locations of request slot `rid`'s row positions [start, end) with stride `step`."""
+        return logical_rows(
+            self._coordinator.req_to_token_pool.req_to_token,
+            rid,
+            start,
+            end,
+            step,
+            self._ratio(),
+        )
 
     def register(self, rid: int, req: Req) -> None:
         """Make the sealed full pages [registered, end) of resident request `rid` evictable. They are in HBM: a page
@@ -480,15 +518,11 @@ class HiSparsePagingManager:
         mapping = (
             coordinator.token_to_kv_pool_allocator.full_to_hisparse_device_index_mapping
         )
-        first = coordinator.req_to_token_pool.req_to_token[rid, start:end:P].to(
-            torch.int64
-        )
+        first = self._req_rows(rid, start, end, P).to(torch.int64)
         dev_first = mapping[first]
         host_first = coordinator.req_to_host_pool[rid, start:end:P]
         if self._check:
-            last = coordinator.req_to_token_pool.req_to_token[
-                rid, start + P - 1 : end : P
-            ].to(torch.int64)
+            last = self._req_rows(rid, start + P - 1, end, P).to(torch.int64)
             ok = (
                 bool((first % P == 0).all())
                 and bool((last - first == P - 1).all())
@@ -560,18 +594,14 @@ class HiSparsePagingManager:
         mapping = (
             coordinator.token_to_kv_pool_allocator.full_to_hisparse_device_index_mapping
         )
-        first = coordinator.req_to_token_pool.req_to_token[rid, start:end:P].to(
-            torch.int64
-        )
+        first = self._req_rows(rid, start, end, P).to(torch.int64)
         dev_first = mapping[first]
         # Positions below host_len were staged; nothing else of an unregistered page has a host slot.
         num_staged = max(0, min(end, self.host_len.get(rid, 0)) - start) // P
         num_pages = (end - start) // P
         host_first = coordinator.req_to_host_pool[rid, start:end:P]
         if self._check:
-            last = coordinator.req_to_token_pool.req_to_token[
-                rid, start + P - 1 : end : P
-            ].to(torch.int64)
+            last = self._req_rows(rid, start + P - 1, end, P).to(torch.int64)
             staged = host_first[:num_staged]
             ok = (
                 bool((first % P == 0).all())
@@ -684,7 +714,7 @@ class HiSparsePagingManager:
         src = src_first.to(torch.int64).repeat(G).contiguous()
         dst = dst_first.to(torch.int64).repeat(G).contiguous()
         ok = torch.ones(G * k, dtype=torch.int32, device=src_first.device)
-        row = int(coordinator.mem_pool_device.bytes_per_token)
+        row = self._row
         tile = 4096
         paging_kernels.copy_group_pages[
             (G * k, self._lmax, (P * row + tile - 1) // tile)
@@ -902,7 +932,7 @@ class HiSparsePagingManager:
         end = self.registered_len.get(rid, 0)
         if end > 0:
             P = self._coordinator.page_size
-            first = self._coordinator.req_to_token_pool.req_to_token[rid, 0:end:P]
+            first = self._req_rows(rid, 0, end, P)
             self.lp_prompt[first.to(torch.int64) // P] = False
         self._seal_unlisted[rid] = self._seal_serial
 
@@ -961,7 +991,7 @@ class HiSparsePagingManager:
         # the home page's rows of those groups: host -> frame
         g_idx, f_idx = torch.nonzero(away, as_tuple=True)
         n = int(g_idx.numel())
-        row = int(coordinator.mem_pool_device.bytes_per_token)
+        row = self._row
         tile = 4096
         paging_kernels.copy_group_pages[(n, self._lmax, (P * row + tile - 1) // tile)](
             self.gptrs,
@@ -1166,9 +1196,7 @@ class HiSparsePagingManager:
                     rid, req
                 )  # staged pages that became whole pages below the writing position
                 continue
-            logical = coordinator.req_to_token_pool.req_to_token[rid, staged:end].to(
-                torch.int64
-            )
+            logical = self._req_rows(rid, staged, end).to(torch.int64)
             device_locs = mapping[logical]
             host_locs = coordinator.mem_pool_host.alloc_paged_token_slots(
                 coordinator.req_to_host_pool,
@@ -1321,7 +1349,7 @@ class HiSparsePagingManager:
         """Install group g's planned rows in `layer_id`. On the stream that is current. inline: the indexer layer's
         own copy, which nothing overlaps: four times the programs of the side-stream copies."""
         coordinator = self._coordinator
-        row = int(coordinator.mem_pool_device.bytes_per_token)
+        row = self._row
         nb = self._rc_blocks * (4 if inline else 1)
         paging_kernels.row_cache_copy[(nb,)](
             self.gptrs,
@@ -1652,7 +1680,7 @@ class HiSparsePagingManager:
                 .contiguous()
             )
         cur = device_module.current_stream()
-        row = int(coordinator.mem_pool_device.bytes_per_token)
+        row = self._row
         tile = 4096
         with device_module.stream(self._stream):
             if coordinator.decode_producer_stream is not None:
@@ -1878,7 +1906,7 @@ class HiSparsePagingManager:
         mapping = (
             coordinator.token_to_kv_pool_allocator.full_to_hisparse_device_index_mapping
         )
-        first = coordinator.req_to_token_pool.req_to_token[rid, 0:end:P].to(torch.int64)
+        first = self._req_rows(rid, 0, end, P).to(torch.int64)
         dev_first = mapping[first]
         # Read back on this stream (it never waits for the batch in flight), before the frame tables are
         # indexed with what the map says: a page that is not in its own frame was read from another's rows.

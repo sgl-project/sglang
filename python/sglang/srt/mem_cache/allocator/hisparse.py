@@ -250,7 +250,123 @@ class HiSparseAllocatorBase(BaseTokenToKVPoolAllocator):
             self.free_full(torch.cat(full_free_group))
 
 
-class HiSparseTokenToKVPoolAllocator(HiSparseAllocatorBase):
+class HiSparsePagedAllocatorMixin:
+    """What paged residency (SGLANG_HISPARSE_PAGED) needs of a HiSparse allocator,
+    whatever pool it pairs with: the coordinator as reclaimer, page allocation below
+    or above a row, reserved pages, frees of whole pages, and host rows in the map.
+    Device rows and pages here are the HiSparse pool's (hisparse_page_size)."""
+
+    _reclaimer = None  # (class default for allocators built without __init__)
+    _hs_el = None  # (class default) the pool's mapped ranges and their limits
+    host_row0 = None  # map entries at or above this row index name host rows
+
+    def set_reclaimer(self, reclaimer) -> None:
+        self._reclaimer = reclaimer
+
+    def hs_logical_rows(self) -> int:
+        """Logical rows the map covers (its padding page included, its trailing -1 not)."""
+        return int(self.full_to_hisparse_device_index_mapping.numel()) - 1
+
+    def _hs_device_rows(self, rows: torch.Tensor) -> torch.Tensor:
+        """`rows` without the host rows: pages on host hold no device slot."""
+        if self.host_row0 is not None:
+            rows = rows[rows < self.host_row0]
+        return rows
+
+    def check_decode_capacity(
+        self, *, num_tokens: int, tree_cache, requests=None, spec_algorithm=None
+    ) -> bool:
+        if self._decode_step_fits(num_tokens, tree_cache, requests, spec_algorithm):
+            return True
+        if self._reclaimer is None:
+            return False
+        # Ended requests may still hold their pages: take them before a retraction.
+        self._reclaimer.run_deferred_releases(block=True)
+        return self._decode_step_fits(num_tokens, tree_cache, requests, spec_algorithm)
+
+    def _decode_step_fits(
+        self, num_tokens: int, tree_cache, requests, spec_algorithm
+    ) -> bool:
+        return super().check_decode_capacity(
+            num_tokens=num_tokens,
+            tree_cache=tree_cache,
+            requests=requests,
+            spec_algorithm=spec_algorithm,
+        )
+
+    def hs_alloc_below(self, need_size: int, max_slot: int):
+        """need_size slots from pages entirely below max_slot (None if there are not enough)."""
+        alloc = self.hisparse_attn_allocator
+        P = self.hisparse_page_size
+        n = need_size // P
+        alloc.merge_and_sort_free()
+        el = self._hs_el
+        if el is not None and el["pinned"] and max_slot // P > el["dev_max_page"]:
+            # No band: every free page lies below; the mask would read back,
+            # which waits for the batch in flight.
+            if len(alloc.free_pages) < n:
+                return None
+            take = alloc.free_pages[:n]
+            alloc.free_pages = alloc.free_pages[n:]
+            return (take[:, None] * P + torch.arange(P, device=self.device)).reshape(-1)
+        ok = alloc.free_pages < (max_slot // P)
+        cand = alloc.free_pages[ok]
+        if len(cand) < n:
+            return None
+        take = cand[:n]
+        alloc.free_pages = torch.cat((cand[n:], alloc.free_pages[~ok]))
+        alloc.free_pages, _ = torch.sort(alloc.free_pages)
+        return (take[:, None] * P + torch.arange(P, device=self.device)).reshape(-1)
+
+    def hs_alloc_above(self, need_size: int, min_slot: int):
+        """need_size slots from pages entirely at or above min_slot (None if there are not enough)."""
+        alloc = self.hisparse_attn_allocator
+        P = self.hisparse_page_size
+        n = need_size // P
+        alloc.merge_and_sort_free()
+        ok = alloc.free_pages >= -(-min_slot // P)
+        cand = alloc.free_pages[ok]
+        if len(cand) < n:
+            return None
+        take = cand[:n]
+        alloc.free_pages, _ = torch.sort(torch.cat((alloc.free_pages[~ok], cand[n:])))
+        return (take[:, None] * P + torch.arange(P, device=self.device)).reshape(-1)
+
+    def hs_keep_reserved(self, slots: torch.Tensor) -> None:
+        """Device slots taken for the server's lifetime (row-cache scratch rows): clear() must not hand them out."""
+        pages = torch.unique(slots.to(torch.int64) // self.hisparse_page_size)
+        prev = getattr(self, "_hs_reserved_pages", None)
+        self._hs_reserved_pages = (
+            pages if prev is None else torch.unique(torch.cat((prev, pages)))
+        )
+
+    def _hs_drop_reserved_pages(self) -> None:
+        """After the device allocator was rebuilt: the reserved pages are not free."""
+        res = getattr(self, "_hs_reserved_pages", None)
+        if res is not None:  # row-cache scratch rows stay reserved across a cache flush
+            dev = self.hisparse_attn_allocator
+            dev.free_pages = dev.free_pages[
+                ~torch.isin(dev.free_pages, res.to(dev.free_pages.device))
+            ]
+
+    def free_device_pages(self, page_ids: torch.Tensor) -> None:
+        """Whole device pages, each once and none the padding sink: no mask and
+        no dedup, so nothing here reads back. In ascending order, as
+        free_hisparse_indices returns them: the order frames come back in
+        decides which frame a later page lands in."""
+        self.hisparse_attn_allocator.free_page_ids(torch.sort(page_ids).values)
+
+    def reuse_fences(self) -> list:
+        if self._reclaimer is None:
+            return []
+        return self._reclaimer.frame_reuse_fences()
+
+    def release_ended_requests(self) -> None:
+        if self._reclaimer is not None:
+            self._reclaimer.run_deferred_releases(block=True)
+
+
+class HiSparseTokenToKVPoolAllocator(HiSparsePagedAllocatorMixin, HiSparseAllocatorBase):
     _reclaimer = None  # (class default for allocators built without __init__)
     _buffered_prompt_tokens = 0  # (class default)
 
@@ -351,25 +467,11 @@ class HiSparseTokenToKVPoolAllocator(HiSparseAllocatorBase):
             )
         return reserve
 
-    def check_decode_capacity(
-        self, *, num_tokens: int, tree_cache, requests=None, spec_algorithm=None
-    ) -> bool:
-        if self._decode_step_fits(num_tokens, tree_cache, requests, spec_algorithm):
-            return True
-        if self._reclaimer is None:
-            return False
-        # Ended requests may still hold their pages: take them before a retraction.
-        self._reclaimer.run_deferred_releases(block=True)
-        return self._decode_step_fits(num_tokens, tree_cache, requests, spec_algorithm)
-
     def _decode_step_fits(
         self, num_tokens: int, tree_cache, requests, spec_algorithm
     ) -> bool:
-        fits = super().check_decode_capacity(
-            num_tokens=num_tokens,
-            tree_cache=tree_cache,
-            requests=requests,
-            spec_algorithm=spec_algorithm,
+        fits = super()._decode_step_fits(
+            num_tokens, tree_cache, requests, spec_algorithm
         )
         # Exclusive placement: the buffered requests' host pages are not in that count.
         if fits and self._buffered_prompt_tokens and requests is not None:
@@ -381,9 +483,6 @@ class HiSparseTokenToKVPoolAllocator(HiSparseAllocatorBase):
     @property
     def size(self) -> int:
         return self._size_full
-
-    def set_reclaimer(self, reclaimer) -> None:
-        self._reclaimer = reclaimer
 
     def device_free_slots(self) -> int:
         return self._device_free()
@@ -539,44 +638,6 @@ class HiSparseTokenToKVPoolAllocator(HiSparseAllocatorBase):
         elif new_max < old:
             el[key] = new_max
             self._hs_el_filter(alloc, new_max)
-
-    def hs_alloc_below(self, need_size: int, max_slot: int):
-        """need_size slots from pages entirely below max_slot (None if there are not enough)."""
-        alloc = self.hisparse_attn_allocator
-        P = self.page_size
-        n = need_size // P
-        alloc.merge_and_sort_free()
-        el = self._hs_el
-        if el is not None and el["pinned"] and max_slot // P > el["dev_max_page"]:
-            # No band: every free page lies below; the mask would read back,
-            # which waits for the batch in flight.
-            if len(alloc.free_pages) < n:
-                return None
-            take = alloc.free_pages[:n]
-            alloc.free_pages = alloc.free_pages[n:]
-            return (take[:, None] * P + torch.arange(P, device=self.device)).reshape(-1)
-        ok = alloc.free_pages < (max_slot // P)
-        cand = alloc.free_pages[ok]
-        if len(cand) < n:
-            return None
-        take = cand[:n]
-        alloc.free_pages = torch.cat((cand[n:], alloc.free_pages[~ok]))
-        alloc.free_pages, _ = torch.sort(alloc.free_pages)
-        return (take[:, None] * P + torch.arange(P, device=self.device)).reshape(-1)
-
-    def hs_alloc_above(self, need_size: int, min_slot: int):
-        """need_size slots from pages entirely at or above min_slot (None if there are not enough)."""
-        alloc = self.hisparse_attn_allocator
-        P = self.page_size
-        n = need_size // P
-        alloc.merge_and_sort_free()
-        ok = alloc.free_pages >= -(-min_slot // P)
-        cand = alloc.free_pages[ok]
-        if len(cand) < n:
-            return None
-        take = cand[:n]
-        alloc.free_pages, _ = torch.sort(torch.cat((alloc.free_pages[~ok], cand[n:])))
-        return (take[:, None] * P + torch.arange(P, device=self.device)).reshape(-1)
 
     def hs_copy_rows(self, src: torch.Tensor, dst: torch.Tensor) -> None:
         """copy device rows src -> dst in every layer."""
@@ -766,13 +827,6 @@ class HiSparseTokenToKVPoolAllocator(HiSparseAllocatorBase):
         else:
             self._hs_el["dev_release_unfiltered"](pages)
 
-    def free_device_pages(self, page_ids: torch.Tensor) -> None:
-        """Whole device pages, each once and none the padding sink: no mask and
-        no dedup, so nothing here reads back. In ascending order, as
-        free_hisparse_indices returns them: the order frames come back in
-        decides which frame a later page lands in."""
-        self.hisparse_attn_allocator.free_page_ids(torch.sort(page_ids).values)
-
     def alloc_extend(
         self,
         prefix_lens: torch.Tensor,
@@ -825,44 +879,17 @@ class HiSparseTokenToKVPoolAllocator(HiSparseAllocatorBase):
             self._reclaimer.hs_el_ensure_logical(len(seq_lens_cpu) + 1)
         return super().alloc_decode(seq_lens, seq_lens_cpu, last_loc)
 
-    host_row0 = None  # map entries at or above this row index name host rows
-
     def free_hisparse(self, free_indices: torch.Tensor):
-        if self.host_row0 is None:
-            return super().free_hisparse(free_indices)
         hisparse_indices = self.full_to_hisparse_device_index_mapping[free_indices]
-        # pages on host hold no device slot
-        self.free_hisparse_indices(hisparse_indices[hisparse_indices < self.host_row0])
+        self.free_hisparse_indices(self._hs_device_rows(hisparse_indices))
         self.full_to_hisparse_device_index_mapping[free_indices] = 0
-
-    def hs_keep_reserved(self, slots: torch.Tensor) -> None:
-        """Device slots taken for the server's lifetime (row-cache scratch rows): clear() must not hand them out."""
-        pages = torch.unique(slots.to(torch.int64) // self.page_size)
-        prev = getattr(self, "_hs_reserved_pages", None)
-        self._hs_reserved_pages = (
-            pages if prev is None else torch.unique(torch.cat((prev, pages)))
-        )
-
-    def reuse_fences(self) -> list:
-        if self._reclaimer is None:
-            return []
-        return self._reclaimer.frame_reuse_fences()
-
-    def release_ended_requests(self) -> None:
-        if self._reclaimer is not None:
-            self._reclaimer.run_deferred_releases(block=True)
 
     def clear(self):
         self.release_ended_requests()
         if self._reclaimer is not None:  # their slots are in the rebuilt free list
             self._reclaimer.forget_spare_scratch()
         super().clear()
-        res = getattr(self, "_hs_reserved_pages", None)
-        if res is not None:  # row-cache scratch rows stay reserved across a cache flush
-            dev = self.hisparse_attn_allocator
-            dev.free_pages = dev.free_pages[
-                ~torch.isin(dev.free_pages, res.to(dev.free_pages.device))
-            ]
+        self._hs_drop_reserved_pages()
         if self._hs_el is not None:  # only mapped pages are free
             self._hs_el_filter(
                 self.hisparse_attn_allocator, self._hs_el["dev_max_page"]
