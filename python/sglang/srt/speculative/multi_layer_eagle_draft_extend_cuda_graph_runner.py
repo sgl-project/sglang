@@ -126,7 +126,7 @@ class MultiLayerEagleDraftExtendInputBuffers(ForwardInputBuffers):
     global_num_tokens_for_logprob_gpu: Optional[torch.Tensor]
     # Set when the graphs sample the rejection-sampling proposal (see
     # samples_in_graph), else None; draft_probs selects that branch in
-    # _run_step_body. sampling_seed is also None without deterministic inference.
+    # _run_step_body. sampling_seeds is also None without deterministic inference.
     temperatures: Optional[torch.Tensor]
     draft_probs: Optional[torch.Tensor]
     sampling_seeds: Optional[torch.Tensor]

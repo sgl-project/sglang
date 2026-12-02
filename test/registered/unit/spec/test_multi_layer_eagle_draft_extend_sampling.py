@@ -250,7 +250,7 @@ def _make_worker(runner_cls, *, rejection_sampling, deterministic=False, fused=F
 
 
 def _decode_round(
-    worker, *, tokens, accept_lens, temperatures, sampling_seed=None, top_ks=None
+    worker, *, tokens, accept_lens, temperatures, sampling_seeds=None, top_ks=None
 ):
     """One _draft_extend_for_decode call; returns the next draft input."""
     raw_bs = accept_lens.shape[0]
@@ -276,7 +276,7 @@ def _decode_round(
             num_tokens_per_req=WIDTH,
         ),
         sampling_info=SimpleNamespace(
-            temperatures=temperatures, sampling_seed=sampling_seed, top_ks=top_ks
+            temperatures=temperatures, sampling_seeds=sampling_seeds, top_ks=top_ks
         ),
     )
     batch_result = SimpleNamespace(
@@ -327,7 +327,9 @@ class TestDraftExtendProposalOwnership(CustomTestCase):
             self.addCleanup(patcher.stop)
         torch.manual_seed(0)
 
-    def _round(self, worker, raw_bs=3, sampling_seed=None, generator=None, top_ks=None):
+    def _round(
+        self, worker, raw_bs=3, sampling_seeds=None, generator=None, top_ks=None
+    ):
         tokens = torch.randint(0, VOCAB, (raw_bs * WIDTH,), generator=generator)
         accept_lens = torch.tensor([2, 1, 4, 3][:raw_bs], dtype=torch.int32)
         temperatures = torch.tensor([[0.7], [1.0], [1.3], [0.9]][:raw_bs])
@@ -337,7 +339,7 @@ class TestDraftExtendProposalOwnership(CustomTestCase):
             tokens=tokens,
             accept_lens=accept_lens,
             temperatures=temperatures,
-            sampling_seed=sampling_seed,
+            sampling_seeds=sampling_seeds,
             top_ks=top_ks,
         )
         return out, temperatures, list(worker.calls)
@@ -427,7 +429,7 @@ class TestDraftExtendProposalOwnership(CustomTestCase):
                 )
                 cgr = worker.cuda_graph_runner_for_draft_extend
                 self.assertEqual(
-                    cgr.buffers.sampling_seed is not None, cgr.samples_in_graph
+                    cgr.buffers.sampling_seeds is not None, cgr.samples_in_graph
                 )
                 rounds = []
                 for rng_seed in (1, 2):
@@ -435,7 +437,7 @@ class TestDraftExtendProposalOwnership(CustomTestCase):
                     hashed.reset_mock()
                     out, temperatures, calls = self._round(
                         worker,
-                        sampling_seed=seeds,
+                        sampling_seeds=seeds,
                         generator=torch.Generator().manual_seed(0),
                     )
                     self._check_chain(out, calls)

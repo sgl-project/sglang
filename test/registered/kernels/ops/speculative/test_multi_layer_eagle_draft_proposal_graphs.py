@@ -57,7 +57,7 @@ class _PerStepProposalGraphs:
                 device=device,
             ),
             seq_lens=torch.ones((MAX_BS,), dtype=torch.int32, device=device),
-            sampling_seed=(
+            sampling_seeds=(
                 torch.zeros((MAX_BS,), dtype=torch.int64, device=device)
                 if seeded
                 else None
@@ -208,7 +208,7 @@ class TestPerStepDraftProposalGraphs(CustomTestCase):
             torch.zeros((MAX_BS,), dtype=torch.int64, device="cuda"),
         )
         seeds = torch.tensor([11, 22, 33, 44], device="cuda")
-        graphs.buffers.sampling_seed[:bs].copy_(seeds[:bs])
+        graphs.buffers.sampling_seeds[:bs].copy_(seeds[:bs])
         graphs.buffers.seq_lens[:bs].copy_(torch.tensor([100, 200, 300, 1])[:bs])
         logits = [
             3 * torch.randn((bs, vocab), generator=gen, device="cuda")
@@ -224,7 +224,7 @@ class TestPerStepDraftProposalGraphs(CustomTestCase):
                 _, eager = fast_sample(
                     graphs.buffers.draft_probs[:bs, step].clone(),
                     num_samples=1,
-                    sampling_seed=graphs.buffers.sampling_seed[:bs],
+                    sampling_seeds=graphs.buffers.sampling_seeds[:bs],
                     positions=graphs.buffers.seq_lens[:bs],
                     draft_step=step,
                 )
