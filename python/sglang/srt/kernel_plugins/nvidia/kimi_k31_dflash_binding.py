@@ -44,6 +44,8 @@ from sglang.srt.runtime_context import (
     get_schedule,
     get_spec,
 )
+from sglang.srt.speculative.dflash_draft_ring import DFlashDraftKVRing
+from sglang.srt.speculative.dflash_draft_window_ring import DFlashDraftWindowRing
 from sglang.srt.speculative.dspark_components.dspark_observability import (
     resolve_enabled_components,
 )
@@ -83,6 +85,35 @@ class DFlashRuntime(Protocol):
         pending append before its draft forward, and returns ``aux_done`` as the
         result's ``side_stream_done`` after appending there itself."""
 
+    # Optional, a fourth phase: a runtime that defines it is called once at the end of
+    # the worker's prewarm_after_kv_sizing (the KV pools sized, every graph captured,
+    # before the server reports ready), under the worker's forked RNG:
+    #
+    #   def prewarm(self, *, max_bs, sampling_info, target_hidden, draft_input)
+    #       -> Optional[str]
+    #
+    # It runs the first-use work of its own round (graph captures, compiles, first
+    # launches) for every batch size up to ``max_bs``, changing no request state, and
+    # returns a summary for the pre-warm log line (None: nothing ran). The worker hands
+    # it ``sampling_info(bs)``, a sampled batch (temperature 1, top-p 0.95);
+    # ``target_hidden(rows)``, a zero verify hidden-state block in the verify's layout;
+    # and an idle ``draft_input``. Collective: every rank, the same sizes in order.
+    #
+    # Optional: a runtime that defines ``build_aux_store(**layout)`` gives the split aux
+    # append's store graphs one kernel; it returns ``(store, None)`` with ``store.launch``
+    # and ``store.describe``, or ``(None, reason)`` to keep SGLang's writers. The worker
+    # calls it when it captures a store graph, with the keywords of
+    # ``DFlashWorkerV2._aux_store_kernel``.
+
+
+def runtime_plans_verify_beside_draft(runtime: Optional[DFlashRuntime]) -> bool:
+    """Whether a bound runtime fills the target verify graph's inputs while the draft
+    graph replays (its optional ``plans_verify_beside_draft``); read before the draft
+    graph captures, so the draft runner keeps its graph inputs private."""
+    return runtime is not None and bool(
+        getattr(runtime, "plans_verify_beside_draft", False)
+    )
+
 
 # ---- Binding: the worker state a runtime may read.
 
@@ -109,6 +140,16 @@ BINDINGS: dict[str, WorkerMember] = {
     ),
     "sim_acc_rng": WorkerMember(
         "_simulated_acc_len_rng", (torch.Generator, type(None))
+    ),
+    # the draft KV ring (set by alloc_memory_pool): a round that binds it writes the
+    # draft forward's and the aux's block rows at its locations
+    "draft_kv_ring": WorkerMember("draft_kv_ring", (DFlashDraftKVRing, type(None))),
+    # the rank-local draft window ring (set by alloc_memory_pool): a round that binds it
+    # fills each new request slot's window (fill_new_requests, a DCP collective) and
+    # writes the draft forward's block rows at its block_locs, which the aux also
+    # writes beside the draft pool's (append_target_hidden_decode's ring_cache_loc)
+    "draft_window_ring": WorkerMember(
+        "draft_window_ring", (DFlashDraftWindowRing, type(None))
     ),
     # set by init_attention_backends
     "need_mamba_verify_commit": WorkerMember("_need_mamba_verify_commit", bool),
@@ -137,7 +178,17 @@ BINDINGS: dict[str, WorkerMember] = {
     "update_target_mamba_state_after_verify": WorkerMember(
         "_update_target_mamba_state_after_verify", Callable
     ),
+    # the aux append split around the accept: the projection on the aux side stream
+    # right after the verify (False: not served, append in one piece), and the
+    # committed rows' write after the accept (aux_done as for the one-piece append)
+    "aux_project": WorkerMember("_aux_project_decode", Callable),
+    "aux_store": WorkerMember("_aux_store_decode", Callable),
 }
+
+# A runtime that binds it serves a draft that attends rank-local over the window ring
+# (dflash_draft_attends_rank_local): it fills the ring and writes the draft block's
+# and the aux's rows there.
+WINDOW_RING_BINDINGS = frozenset({"draft_window_ring"})
 
 
 class DFlashBinding:
@@ -150,6 +201,10 @@ class DFlashBinding:
             raise RuntimeError(f"{FLAG}: the DFLASH binding has no name {unknown}")
         self._worker = worker
         self._names = names
+
+    @property
+    def names(self) -> frozenset[str]:
+        return self._names
 
     def pull(self, name: str) -> Any:
         if name not in self._names:
@@ -185,6 +240,10 @@ GUARDS: dict[str, Callable[[DFlashWorkerV2], Any]] = {
     "block_size": lambda w: int(w.block_size),
     "compact_draft_cache": lambda w: w.use_compact_draft_cache,
     "draft_kv_ring": lambda w: w.draft_kv_ring is not None,
+    # decided from the setup, before alloc_memory_pool allocates the ring
+    "draft_window_ring": lambda w: (
+        w.draft_model_runner is not None and w._draft_attends_rank_local()
+    ),
     "selector_draft": lambda w: w.selector is not None,
     "selector_sampling": lambda w: w._selector_sampling_enabled,
     "lilicorr": lambda w: w.lilicorr is not None,
@@ -257,7 +316,12 @@ def bind_dflash_runtime(
 
     runtime_cls = pkgutil.resolve_name(path)
     binding = DFlashBinding(worker, frozenset(runtime_cls.bindings))
-    unmet = DFlashGuard(runtime_cls.guards).unmet(worker)
+    # A runtime that does not bind the window ring writes none of its rows, so it
+    # serves no draft that attends rank-local over it.
+    defaults = {}
+    if not WINDOW_RING_BINDINGS <= binding.names:
+        defaults["draft_window_ring"] = False
+    unmet = DFlashGuard({**defaults, **runtime_cls.guards}).unmet(worker)
     if unmet:
         if tp0:
             logger.warning(

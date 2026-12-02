@@ -26,6 +26,7 @@ from sglang.srt.configs.hybrid_arch import mambaish_config
 from sglang.srt.environ import envs
 from sglang.srt.kernel_plugins.nvidia.kimi_k31_dflash_binding import (
     bind_dflash_runtime,
+    runtime_plans_verify_beside_draft,
 )
 from sglang.srt.layers.dp_attention import get_dp_tp_group
 from sglang.srt.layers.layernorm_sp import is_muse_spark_architecture
@@ -86,8 +87,10 @@ from sglang.srt.speculative.dflash_draft_ring import (
     draft_kv_ring_is_paged,
     draft_kv_ring_rows_per_req_from_config,
 )
+from sglang.srt.speculative.dflash_draft_window_ring import DFlashDraftWindowRing
 from sglang.srt.speculative.dflash_info import DFlashVerifyInput
 from sglang.srt.speculative.dflash_info_v2 import DFlashDraftInputV2
+from sglang.srt.speculative.dflash_round_graphs import DFlashRoundGraphs
 from sglang.srt.speculative.dflash_utils import (
     _get_or_create_chain_verify_buffers,
     apply_dflash_simulated_acceptance,
@@ -535,8 +538,17 @@ class DFlashWorkerV2(BaseSpecWorker):
 
     _hosts_draft: bool = True
     _runtime = None  # see kernel_plugins/nvidia/kimi_k31_dflash_binding.py
+    # The rank-local window ring of a rank-local DFLASH window draft under DCP.
+    draft_window_ring: Optional[DFlashDraftWindowRing] = None
     _verify_planner: Optional[DSparkVerifyPlanner] = None
     _aux_pending: bool = False
+    # The split aux append (_aux_project_decode / _aux_store_decode): its static
+    # input buffers, this round's projection, and the runtime's fused store per key.
+    _aux_split_bufs: Optional[dict] = None
+    _aux_projected: Optional[tuple] = None
+    _aux_store_kernels: Optional[dict] = None
+    _use_round_graph: bool = False
+    _round_graphs: Optional[DFlashRoundGraphs] = None
 
     @property
     def has_bound_runtime(self) -> bool:
@@ -565,6 +577,7 @@ class DFlashWorkerV2(BaseSpecWorker):
         self.use_compact_draft_cache = self.draft_window_size is not None
         self.device = target_worker.device
         self.draft_kv_ring: Optional[DFlashDraftKVRing] = None
+        self.draft_window_ring = None
 
         self._warned_sampling_fallback = False
         self._warned_lilicorr_eager = False
@@ -830,7 +843,64 @@ class DFlashWorkerV2(BaseSpecWorker):
         self._aux_done: Optional[torch.cuda.Event] = None
         if self._aux_overlap:
             logger.info("DFLASH aux graph runs on a side stream beside the draft prep")
+        # The stock round's accept and KDA commit replay from per-batch-size graphs
+        # (dflash_round_graphs.py); built on the first decode round, once the
+        # target's decode graph batch sizes are known.
+        self._use_round_graph = (
+            is_cuda()
+            and get_exec().graph.cuda_graph_config.decode.backend != Backend.DISABLED
+            and self.lilicorr is None
+            and envs.SGLANG_OPT_DFLASH_ROUND_GRAPH.get()
+        )
+        self._round_graphs: Optional[DFlashRoundGraphs] = None
         self._init_verify_planner()
+
+    def _round_graphs_for(self, bs: int) -> Optional[DFlashRoundGraphs]:
+        """The round graphs if they serve a batch of ``bs``, else None (eager)."""
+        if not self._use_round_graph:
+            return None
+        graphs = self._round_graphs
+        if graphs is None:
+            capture_bs = self.model_runner.decode_cuda_graph_capture_bs
+            if not capture_bs:
+                return None
+            max_bs = min(
+                max(capture_bs), self._prewarm_batch_size(int(self.block_size))
+            )
+            # Every accept input and output keeps its address across replays: size
+            # the buffers the accept reuses for the largest batch before any capture.
+            self._ensure_accept_bonus_buffers(max_bs)
+            self._ensure_draft_block_buffers(max_bs)
+            _get_or_create_chain_verify_buffers(
+                bs=max_bs,
+                draft_token_num=int(self.block_size),
+                device=torch.device(self.device),
+            )
+            graphs = self._round_graphs = DFlashRoundGraphs(self, max_bs=max_bs)
+            if get_parallel().tp_rank == 0:
+                logger.info(
+                    "DFLASH round graphs: accept and KDA commit replay from CUDA "
+                    "graphs for bs 1..%d (aux graphs=%s, aux overlap=%s)",
+                    max_bs,
+                    self._use_aux_graph,
+                    self._aux_overlap,
+                )
+        if not graphs.enabled or bs > graphs.max_bs:
+            return None
+        return graphs
+
+    @property
+    def _accept_graphable(self) -> bool:
+        """Whether the accept may replay from a graph: no rank-0 broadcast of its
+        decision (a collective the graph would capture) and the Triton commit."""
+        return self._use_triton_accept_bonus and not any(
+            self._tp_sync.enabled(site)
+            for site in (
+                SpecTpSyncSite.DFLASH_SELECTOR,
+                SpecTpSyncSite.DFLASH_ACCEPT_SAMPLE,
+                SpecTpSyncSite.DFLASH_ACCEPT_GREEDY,
+            )
+        )
 
     def _init_verify_planner(self) -> None:
         """Confidence-scheduled verify (SGLANG_RAGGED_VERIFY_MODE cap-accept or
@@ -991,6 +1061,8 @@ class DFlashWorkerV2(BaseSpecWorker):
             )
         if get_spec().speculative_dflash_draft_kv_ring:
             self._init_draft_kv_ring()
+        if self._draft_attends_rank_local():
+            self._init_draft_window_ring()
 
     def _init_draft_kv_ring(self) -> None:
         parallel = get_parallel()
@@ -1021,6 +1093,50 @@ class DFlashWorkerV2(BaseSpecWorker):
                 pool.size,
             )
 
+    def _draft_attends_rank_local(self) -> bool:
+        from sglang.srt.configs.model_config import dflash_draft_attends_rank_local
+
+        return dflash_draft_attends_rank_local(
+            self.draft_model_runner.model_config.hf_config,
+            get_parallel().attn_dcp_size,
+        )
+
+    def _init_draft_window_ring(self) -> None:
+        from sglang.srt.distributed.parallel_state import get_dcp_group
+
+        parallel = get_parallel()
+        pool = self.draft_model_runner.token_to_kv_pool
+        draft_hf_config = self.draft_model_runner.model_config.hf_config
+        req_to_token_pool = self.draft_model_runner.req_to_token_pool
+        req_to_token_rows = self.model_runner.req_to_token_pool.req_to_token.shape[0]
+        self.draft_window_ring = DFlashDraftWindowRing(
+            source_pool=pool,
+            req_to_token=req_to_token_pool.req_to_token,
+            req_to_token_rows=req_to_token_rows,
+            window_left=get_dflash_attention_sliding_window_size(draft_hf_config),
+            block_size=int(self.block_size),
+            page_size=int(pool.page_size),
+            dcp_size=parallel.attn_dcp_size,
+            dcp_rank=parallel.attn_dcp_rank,
+            dcp_group=get_dcp_group(),
+            device=self.device,
+        )
+        self.draft_window_ring.ring.warm_block_locs(req_to_token_rows, self.block_size)
+        if parallel.tp_rank == 0:
+            logger.info(
+                "DFLASH rank-local draft attention: window ring of %d rows per "
+                "request (window %d + block %d), %d req_to_token rows, %d rows, "
+                "%.3f GB per rank; draft pool %d rows (DCP %d, sharded).",
+                self.draft_window_ring.rows_per_req,
+                self.draft_window_ring.window_left + 1,
+                int(self.block_size),
+                req_to_token_rows,
+                self.draft_window_ring.rows,
+                self.draft_window_ring.nbytes() / (1 << 30),
+                pool.size,
+                parallel.attn_dcp_size,
+            )
+
     def _build_hicache_draft_plan(self) -> HiCacheDraftPlan:
         # A ring holds no prefix: a cached prefix brings no draft KV back.
         if self.draft_kv_ring is not None:
@@ -1037,6 +1153,19 @@ class DFlashWorkerV2(BaseSpecWorker):
             self._draft_worker.init_attention_backends()
         if self.draft_kv_ring is not None:
             self.draft_model_runner.attn_backend.set_draft_kv_ring(self.draft_kv_ring)
+        if self._draft_attends_rank_local():
+            backend = self.draft_model_runner.attn_backend
+            if self.draft_window_ring is None or not hasattr(
+                backend, "set_draft_kv_ring"
+            ):
+                raise RuntimeError(
+                    "DFLASH rank-local draft attention needs its window ring on a "
+                    f"trtllm / cute-dsl MLA draft backend, got {type(backend).__name__}."
+                )
+            # The draft's attention reads and writes the ring: its window indices
+            # come from the ring layout, its KV from the ring pool.
+            backend.set_draft_kv_ring(self.draft_window_ring.ring)
+            backend.token_to_kv_pool = self.draft_window_ring.pool
         self._need_mamba_verify_commit = mambaish_config(
             self.model_runner.model_config
         ) is not None and hasattr(
@@ -1095,6 +1224,10 @@ class DFlashWorkerV2(BaseSpecWorker):
             if capture_decode_cuda_graph:
                 # Must run before capture so the draft graph folds it in.
                 self._draft_sampler = self._maybe_build_draft_sampler()
+                # Its same-width inputs would otherwise share storage with the
+                # target's verify graph, which the runtime fills during the replay.
+                if runtime_plans_verify_beside_draft(self._runtime):
+                    self.draft_model_runner.private_graph_inputs = True
                 if self._draft_sampler is not None:
                     self.draft_model_runner.capture_tail_hooks.append(
                         make_draft_sampler_capture_hook(self._draft_sampler)
@@ -2268,8 +2401,12 @@ class DFlashWorkerV2(BaseSpecWorker):
         extend_lens: Optional[torch.Tensor] = None,
         swa_cache_loc: Optional[torch.Tensor] = None,
         projected: bool = False,
+        ring_cache_loc_2d: Optional[torch.Tensor] = None,
     ) -> None:
         """Materialize target context features into the draft KV cache at explicit slots.
+
+        ``ring_cache_loc_2d``: the same rows also go to the rank-local draft window
+        ring (`draft_window_ring`) at these locs; with ``cache_loc_2d`` only.
 
         `projected=True`: `target_hidden` already went through `project_target_hidden`.
 
@@ -2343,6 +2480,12 @@ class DFlashWorkerV2(BaseSpecWorker):
             raise ValueError(
                 "DFLASH full and window cache locations must have matching shapes."
             )
+        if ring_cache_loc_2d is not None and (
+            cache_loc_2d is None or ring_cache_loc_2d.shape != cache_loc_2d.shape
+        ):
+            raise ValueError(
+                "DFLASH draft window ring locations take the shape of cache_loc_2d."
+            )
 
         device = self.model_runner.device
         if cache_loc.device != device:
@@ -2399,6 +2542,18 @@ class DFlashWorkerV2(BaseSpecWorker):
                         f"cache_loc_2d={tuple(cache_loc_2d.shape)}, commit_lens={tuple(commit_lens.shape)}."
                     )
                 if bs == 0:
+                    return
+                if ring_cache_loc_2d is not None:
+                    # The rank-local window ring serves MLA drafts only.
+                    self._append_mla_context_kv_with_ring(
+                        ctx_hidden=ctx_hidden,
+                        positions=positions,
+                        cache_loc=cache_loc,
+                        cache_loc_2d=cache_loc_2d,
+                        commit_lens=commit_lens,
+                        swa_cache_loc=swa_cache_loc,
+                        ring_cache_loc_2d=ring_cache_loc_2d,
+                    )
                     return
                 if self._use_fused_kv_materialize and self._fused_kv_helper is not None:
                     try:
@@ -2494,6 +2649,41 @@ class DFlashWorkerV2(BaseSpecWorker):
                 ctx_swa_cache_loc=swa_cache_loc,
             )
 
+    def _append_mla_context_kv_with_ring(
+        self,
+        *,
+        ctx_hidden: torch.Tensor,
+        positions: torch.Tensor,
+        cache_loc: torch.Tensor,
+        cache_loc_2d: torch.Tensor,
+        commit_lens: torch.Tensor,
+        swa_cache_loc: Optional[torch.Tensor],
+        ring_cache_loc_2d: torch.Tensor,
+    ) -> None:
+        """A verify block's committed rows into the draft pool (its DCP owner rule)
+        and into the rank-local window ring (every row), one projection per layer."""
+        ring_pool = self.draft_window_ring.pool
+        for layer in self.draft_model.layers:
+            attn = layer.self_attn
+            if not isinstance(attn, DFlashMLAAttention):
+                raise RuntimeError(
+                    "DFLASH draft window ring serves MLA draft layers only, got "
+                    f"{type(attn).__name__}."
+                )
+            attn.write_context_kv(
+                pool=self.draft_model_runner.token_to_kv_pool,
+                positions=positions,
+                hidden_states=self.draft_model.prepare_context_hidden_for_kv(
+                    layer, ctx_hidden
+                ),
+                cache_loc=cache_loc,
+                swa_cache_loc=swa_cache_loc,
+                cache_loc_2d=cache_loc_2d,
+                commit_lens=commit_lens,
+                ring_pool=ring_pool,
+                ring_cache_loc_2d=ring_cache_loc_2d,
+            )
+
     def _append_target_hidden_decode(
         self,
         *,
@@ -2503,7 +2693,10 @@ class DFlashWorkerV2(BaseSpecWorker):
         cache_loc_2d: torch.Tensor,
         commit_lens: torch.Tensor,
         swa_cache_loc: Optional[torch.Tensor] = None,
+        ring_cache_loc: Optional[torch.Tensor] = None,
     ) -> None:
+        """Append a verify block's target features to the draft KV and, with
+        ``ring_cache_loc``, to the rank-local draft window ring at those locs."""
         # The aux graphs hold no sliding-window locations: such drafts append eagerly.
         if not self._use_aux_graph or swa_cache_loc is not None:
             self._append_target_hidden_to_draft_kv_by_loc(
@@ -2513,6 +2706,11 @@ class DFlashWorkerV2(BaseSpecWorker):
                 cache_loc_2d=cache_loc_2d,
                 commit_lens=commit_lens,
                 swa_cache_loc=swa_cache_loc,
+                ring_cache_loc_2d=(
+                    None
+                    if ring_cache_loc is None
+                    else ring_cache_loc.view(cache_loc_2d.shape)
+                ),
             )
             return
         # A TP-split fc all-reduces, so project on the main stream in program order;
@@ -2522,14 +2720,19 @@ class DFlashWorkerV2(BaseSpecWorker):
             with torch.inference_mode(), draft_tp_context(self.draft_parallel_layout):
                 target_hidden = self.draft_model.project_target_hidden(target_hidden)
 
-        key = (tuple(target_hidden.shape), tuple(cache_loc_2d.shape))
+        # The window ring's locs ride as a static input of their own.
+        has_ring = ring_cache_loc is not None
+        key = (tuple(target_hidden.shape), tuple(cache_loc_2d.shape), has_ring)
         entry = self._aux_graphs.get(key)
         inputs = (target_hidden, cache_loc, positions, commit_lens)
+        if has_ring:
+            inputs += (ring_cache_loc,)
         if entry is None:
             static = tuple(torch.empty_like(t) for t in inputs)
             for dst, src in zip(static, inputs):
                 dst.copy_(src)
-            hidden_buf, loc_buf, pos_buf, commit_buf = static
+            hidden_buf, loc_buf, pos_buf, commit_buf, *ring_bufs = static
+            ring_buf = ring_bufs[0] if ring_bufs else None
 
             def append():
                 self._append_target_hidden_to_draft_kv_by_loc(
@@ -2539,6 +2742,9 @@ class DFlashWorkerV2(BaseSpecWorker):
                     cache_loc_2d=loc_buf.view(cache_loc_2d.shape),
                     commit_lens=commit_buf,
                     projected=projected,
+                    ring_cache_loc_2d=(
+                        None if ring_buf is None else ring_buf.view(cache_loc_2d.shape)
+                    ),
                 )
 
             stream = torch.cuda.Stream(device=target_hidden.device)
@@ -2555,7 +2761,9 @@ class DFlashWorkerV2(BaseSpecWorker):
             entry = (static, graph)
             self._aux_graphs[key] = entry
             logger.info(
-                "DFLASH aux CUDA graph captured rows=%d", target_hidden.shape[0]
+                "DFLASH aux CUDA graph captured rows=%d window_ring=%s",
+                target_hidden.shape[0],
+                has_ring,
             )
         elif self._batched_small_copy and try_small_copy(
             list(entry[0][1:]), list(inputs[1:])
@@ -2584,6 +2792,280 @@ class DFlashWorkerV2(BaseSpecWorker):
         if self._aux_pending:
             torch.cuda.current_stream(self.device).wait_event(self._aux_done)
             self._aux_pending = False
+
+    # ---- The aux append split around the accept, for a bound runtime's round.
+    #
+    # The aux graph projects the whole verify block and then writes only the
+    # committed rows, so all of it waits for the accept. Split in two, the
+    # projection (the context fc and each MLA draft layer's normalized latent and
+    # rotated k_pe) replays on the aux side stream right after the verify, beside
+    # the accept; after the accept, a second graph writes the committed rows. Same
+    # kernels on the same inputs as the one-graph append, so the draft KV holds
+    # the same bytes.
+
+    def _aux_split_available(self, *, bs: int) -> bool:
+        """Whether the split aux append serves a decode block of ``bs`` requests:
+        the aux graph on its side stream, MLA draft layers written per layer (no
+        fused writer, as with a draft window ring; no ROCm context writer), no
+        lilicorr anchor."""
+        capture_bs = self.model_runner.decode_cuda_graph_capture_bs
+        return (
+            self._aux_overlap
+            and self.lilicorr is None
+            and (
+                self.draft_window_ring is not None
+                or not (
+                    self._use_fused_kv_materialize and self._fused_kv_helper is not None
+                )
+            )
+            and not is_gfx95_supported()
+            and 0 < bs <= max(capture_bs, default=0)
+            and all(
+                isinstance(layer.self_attn, DFlashMLAAttention)
+                for layer in self.draft_model.layers
+            )
+        )
+
+    def _aux_side_stream(self) -> torch.cuda.Stream:
+        if self._aux_stream is None:
+            self._aux_stream = torch.cuda.Stream(device=self.device)
+            self._aux_done = torch.cuda.Event()
+        return self._aux_stream
+
+    def _aux_split_buffer(self, name: str, shape, dtype) -> torch.Tensor:
+        if self._aux_split_bufs is None:
+            self._aux_split_bufs = {}
+        key = (name, tuple(shape), dtype)
+        buf = self._aux_split_bufs.get(key)
+        if buf is None:
+            buf = torch.zeros(shape, dtype=dtype, device=self.device)
+            self._aux_split_bufs[key] = buf
+        return buf
+
+    def _aux_project_decode(
+        self, *, target_hidden: torch.Tensor, positions: torch.Tensor, bs: int
+    ) -> bool:
+        """The commit-independent part of a decode block's aux append, replayed on
+        the aux side stream behind the current stream (the verify). False, with
+        nothing launched: not served (``_aux_split_available``); append with
+        ``_append_target_hidden_decode`` instead. ``_aux_store_decode`` must follow
+        in the same round."""
+        if not self._aux_split_available(bs=bs):
+            return False
+        rows = int(positions.numel())
+        if rows % bs:
+            return False
+        # Trailing alignment-padding rows are not the block's.
+        target_hidden = target_hidden[:rows]
+        stream = self._aux_side_stream()
+        current = torch.cuda.current_stream(self.device)
+        # A TP-split fc all-reduces: project in program order, on this stream.
+        projected = self.draft_model.fc_tp_columns is not None
+        if projected:
+            with torch.inference_mode(), draft_tp_context(self.draft_parallel_layout):
+                target_hidden = self.draft_model.project_target_hidden(target_hidden)
+            target_hidden.record_stream(stream)
+        max_rows = max(self.model_runner.decode_cuda_graph_capture_bs) * (rows // bs)
+        width = int(target_hidden.shape[-1])
+        hidden_buf = self._aux_split_buffer(
+            "hidden", (max_rows, width), target_hidden.dtype
+        )[:rows]
+        pos_buf = self._aux_split_buffer("positions", (max_rows,), torch.int64)[:rows]
+        key = ("project", rows, width, target_hidden.dtype, projected)
+        entry = self._aux_graphs.get(key)
+        if entry is None:
+            hidden_buf.copy_(target_hidden)
+            pos_buf.copy_(positions)
+            entry = self._capture_aux_projection(
+                hidden_buf=hidden_buf, pos_buf=pos_buf, projected=projected
+            )
+            self._aux_graphs[key] = entry
+            logger.info("DFLASH aux projection CUDA graph captured rows=%d", rows)
+        stream.wait_stream(current)
+        with torch.cuda.stream(stream):
+            hidden_buf.copy_(target_hidden)
+            pos_buf.copy_(positions)
+            entry[0].replay()
+        self._aux_projected = (rows, bs, entry[1], pos_buf)
+        return True
+
+    def _capture_aux_projection(
+        self, *, hidden_buf: torch.Tensor, pos_buf: torch.Tensor, projected: bool
+    ) -> tuple:
+        def project():
+            with torch.inference_mode(), draft_tp_context(self.draft_parallel_layout):
+                ctx_hidden = (
+                    hidden_buf
+                    if projected
+                    else self.draft_model.project_target_hidden(hidden_buf)
+                )
+                return [
+                    layer.self_attn.project_context_kv(
+                        pos_buf,
+                        self.draft_model.prepare_context_hidden_for_kv(
+                            layer, ctx_hidden
+                        ),
+                    )
+                    for layer in self.draft_model.layers
+                ]
+
+        current = torch.cuda.current_stream(self.device)
+        capture = torch.cuda.Stream(device=self.device)
+        capture.wait_stream(current)
+        with torch.cuda.stream(capture):
+            project()
+        current.wait_stream(capture)
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph, stream=capture):
+            kv = project()
+        current.wait_stream(capture)
+        return graph, kv
+
+    def _aux_store_decode(
+        self,
+        *,
+        cache_loc: torch.Tensor,
+        cache_loc_2d: torch.Tensor,
+        commit_lens: torch.Tensor,
+        ring_cache_loc: Optional[torch.Tensor] = None,
+    ) -> None:
+        """After the accept: the committed rows of this round's projection
+        (``_aux_project_decode``) into the draft KV at ``cache_loc`` and, given
+        ``ring_cache_loc``, into the draft window ring at those locations, as
+        ``_append_target_hidden_decode``. On the aux side stream: the round returns
+        ``_aux_done`` and the next draft joins it."""
+        projected = self._aux_projected
+        self._aux_projected = None
+        if projected is None:
+            raise RuntimeError("DFLASH aux store without this round's projection")
+        rows, bs, kv, pos_buf = projected
+        if tuple(cache_loc_2d.shape) != (bs, rows // bs):
+            raise ValueError(
+                f"DFLASH aux store: {tuple(cache_loc_2d.shape)=} for {rows} rows"
+            )
+        max_bs = max(self.model_runner.decode_cuda_graph_capture_bs)
+        block = rows // bs
+        loc_buf = self._aux_split_buffer("loc", (max_bs * block,), torch.int64)[:rows]
+        commit_buf = self._aux_split_buffer("commit", (max_bs,), torch.int32)[:bs]
+        inputs = [cache_loc, commit_lens]
+        static_bufs = [loc_buf, commit_buf]
+        ring_buf = None
+        if ring_cache_loc is not None:
+            if self.draft_window_ring is None:
+                raise ValueError(
+                    "DFLASH aux store: ring locations without a window ring"
+                )
+            ring_buf = self._aux_split_buffer(
+                "ring_loc", (max_bs * block,), ring_cache_loc.dtype
+            )[:rows]
+            inputs.append(ring_cache_loc.reshape(-1))
+            static_bufs.append(ring_buf)
+        store_key = (rows, bs, ring_buf is not None, id(kv))
+        fused = self._aux_store_kernel(store_key=store_key, kv=kv, rows=rows, bs=bs)
+        key = ("store", fused is not None) + store_key
+        graph = self._aux_graphs.get(key)
+        if graph is None or not (
+            self._batched_small_copy and try_small_copy(static_bufs, inputs)
+        ):
+            for dst, src in zip(static_bufs, inputs):
+                dst.copy_(src)
+        if graph is None:
+            graph = self._capture_aux_store(
+                fused=fused,
+                kv=kv,
+                loc_buf=loc_buf,
+                commit_buf=commit_buf,
+                ring_buf=ring_buf,
+                pos_buf=pos_buf,
+                bs=bs,
+                block=block,
+            )
+            self._aux_graphs[key] = graph
+            logger.info(
+                "DFLASH aux store CUDA graph captured rows=%d window_ring=%s fused=%s",
+                rows,
+                ring_buf is not None,
+                fused is not None,
+            )
+        self._replay_aux_overlapped(graph)
+
+    def _aux_store_kernel(self, *, store_key: tuple, kv, rows: int, bs: int):
+        """The bound runtime's one-kernel store for a store graph (its optional
+        ``build_aux_store``), or None: SGLang's per-layer writers."""
+        if self._aux_store_kernels is None:
+            self._aux_store_kernels = {}
+        if store_key in self._aux_store_kernels:
+            return self._aux_store_kernels[store_key]
+        build = getattr(self._runtime, "build_aux_store", None)
+        fused, why = (
+            (None, "no runtime store")
+            if build is None
+            else build(
+                attns=[layer.self_attn.attn_mqa for layer in self.draft_model.layers],
+                kv=kv,
+                pool=self.draft_model_runner.token_to_kv_pool,
+                ring_pool=(self.draft_window_ring.pool if store_key[2] else None),
+                corrector_context=None,
+                context=None,
+                rows=rows,
+                bs=bs,
+            )
+        )
+        self._aux_store_kernels[store_key] = fused
+        if build is not None and get_parallel().tp_rank == 0:
+            if fused is None:
+                logger.info("DFLASH aux store keeps SGLang's writers: %s", why)
+            else:
+                logger.info("DFLASH aux store on one kernel: %s", fused.describe())
+        return fused
+
+    def _capture_aux_store(
+        self, *, fused, kv, loc_buf, commit_buf, ring_buf, pos_buf, bs, block
+    ) -> torch.cuda.CUDAGraph:
+        """One store graph over the static inputs: SGLang's per-layer writers, or
+        the runtime's one-kernel store."""
+        pool = self.draft_model_runner.token_to_kv_pool
+        ring_pool = None if ring_buf is None else self.draft_window_ring.pool
+
+        def store():
+            if fused is not None:
+                fused.launch(
+                    loc=loc_buf,
+                    commit_lens=commit_buf,
+                    ring_loc=ring_buf,
+                    corrector_rpi=None,
+                    positions=pos_buf,
+                )
+                return
+            with torch.inference_mode(), draft_tp_context(self.draft_parallel_layout):
+                for layer, (k_nope, k_pe) in zip(self.draft_model.layers, kv):
+                    layer.self_attn.store_context_kv(
+                        pool=pool,
+                        k_nope=k_nope,
+                        k_pe=k_pe,
+                        cache_loc=loc_buf,
+                        cache_loc_2d=loc_buf.view(bs, block),
+                        commit_lens=commit_buf,
+                        ring_pool=ring_pool,
+                        ring_cache_loc_2d=(
+                            None if ring_buf is None else ring_buf.view(bs, block)
+                        ),
+                    )
+
+        # Behind this round's projection (on the aux stream) and the accept.
+        current = torch.cuda.current_stream(self.device)
+        capture = torch.cuda.Stream(device=self.device)
+        capture.wait_stream(current)
+        capture.wait_stream(self._aux_side_stream())
+        # Warm-up before capture: rewriting only the committed rows is idempotent.
+        with torch.cuda.stream(capture):
+            store()
+        current.wait_stream(capture)
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph, stream=capture):
+            store()
+        current.wait_stream(capture)
+        return graph
 
     def _append_target_hidden_sequential(
         self,
@@ -2841,6 +3323,92 @@ class DFlashWorkerV2(BaseSpecWorker):
         """With cutoff_verify_lens, request i accepts at most
         cutoff_verify_lens[i] - 1 drafts and takes its bonus from the last row
         it verified; cap_trim_lens counts the accepted drafts the cutoff cut."""
+        # Through the class: callers and tests pass duck-typed workers.
+        return DFlashWorkerV2._finish_accept(
+            self,
+            DFlashWorkerV2._accept_block_core(
+                self,
+                candidates=candidates,
+                next_token_logits=next_token_logits,
+                sampling_info=sampling_info,
+                draft_input=draft_input,
+                prefix_lens=prefix_lens,
+                bs=bs,
+                target_predict=target_predict,
+                cutoff_verify_lens=cutoff_verify_lens,
+            ),
+            candidates=candidates,
+            next_token_logits=next_token_logits,
+            prefix_lens=prefix_lens,
+        )
+
+    def _finish_accept(
+        self,
+        accepted: tuple,
+        *,
+        candidates: torch.Tensor,
+        next_token_logits: Optional[torch.Tensor],
+        prefix_lens: torch.Tensor,
+    ) -> BlockAccept:
+        """The host side of the accept: SGLANG_SIMULATE_ACC_LEN overwrites it with
+        a length drawn on the host (so it stays out of the accept graph)."""
+        (
+            num_correct_drafts,
+            accept_lens,
+            bonus_tokens,
+            accept_tokens,
+            new_seq_lens,
+            cap_trim_lens,
+            target_predict,
+        ) = accepted
+        if SIMULATE_ACC_LEN > 0:
+            # new_seq_lens, if a Triton kernel wrote it, holds the real
+            # accept; it comes back rewritten from the forced lengths, or None.
+            new_seq_lens = apply_dflash_simulated_acceptance(
+                candidates=candidates,
+                target_predict=target_predict,
+                num_correct_drafts=num_correct_drafts,
+                accept_lens=accept_lens,
+                bonus_tokens=bonus_tokens,
+                accept_tokens=accept_tokens,
+                simulate_acc_len=SIMULATE_ACC_LEN,
+                simulate_acc_method=SIMULATE_ACC_METHOD,
+                simulate_acc_token_mode=SIMULATE_ACC_TOKEN_MODE,
+                next_token_logits=next_token_logits,
+                generator=self._simulated_acc_len_rng,
+                prefix_lens=prefix_lens,
+                new_seq_lens=new_seq_lens,
+            )
+            cap_trim_lens = None
+        if new_seq_lens is None:
+            new_seq_lens = prefix_lens + accept_lens.to(prefix_lens.dtype)
+
+        return BlockAccept(
+            num_correct_drafts=num_correct_drafts,
+            bonus_tokens=bonus_tokens,
+            accept_lens=accept_lens,
+            tokens=accept_tokens,
+            cap_trim_lens=cap_trim_lens,
+            new_seq_lens=new_seq_lens,
+        )
+
+    def _accept_block_core(
+        self,
+        *,
+        candidates: torch.Tensor,
+        next_token_logits: Optional[torch.Tensor],
+        sampling_info,
+        draft_input,
+        prefix_lens: torch.Tensor,
+        bs: int,
+        target_predict: Optional[torch.Tensor] = None,
+        cutoff_verify_lens: Optional[torch.Tensor] = None,
+    ) -> tuple:
+        """The accept and commit block without the simulated acceptance: device
+        work only, which the round's accept graph captures. Returns
+        (num_correct_drafts, accept_lens, bonus_tokens, accept_tokens,
+        new_seq_lens, cap_trim_lens, target_predict); target_predict is the
+        greedy branch's [bs, block] argmax, for the simulated acceptance."""
         accept_tokens = None
         new_seq_lens = None
         cap_trim_lens = None
@@ -2949,35 +3517,14 @@ class DFlashWorkerV2(BaseSpecWorker):
                 accept_tokens, accept_lens = block_accept_tokens(
                     candidates, num_correct_drafts, bonus_tokens
                 )
-        if SIMULATE_ACC_LEN > 0:
-            # new_seq_lens, if a Triton kernel wrote it, holds the real
-            # accept; it comes back rewritten from the forced lengths, or None.
-            new_seq_lens = apply_dflash_simulated_acceptance(
-                candidates=candidates,
-                target_predict=target_predict,
-                num_correct_drafts=num_correct_drafts,
-                accept_lens=accept_lens,
-                bonus_tokens=bonus_tokens,
-                accept_tokens=accept_tokens,
-                simulate_acc_len=SIMULATE_ACC_LEN,
-                simulate_acc_method=SIMULATE_ACC_METHOD,
-                simulate_acc_token_mode=SIMULATE_ACC_TOKEN_MODE,
-                next_token_logits=next_token_logits,
-                generator=self._simulated_acc_len_rng,
-                prefix_lens=prefix_lens,
-                new_seq_lens=new_seq_lens,
-            )
-            cap_trim_lens = None
-        if new_seq_lens is None:
-            new_seq_lens = prefix_lens + accept_lens.to(prefix_lens.dtype)
-
-        return BlockAccept(
-            num_correct_drafts=num_correct_drafts,
-            bonus_tokens=bonus_tokens,
-            accept_lens=accept_lens,
-            tokens=accept_tokens,
-            cap_trim_lens=cap_trim_lens,
-            new_seq_lens=new_seq_lens,
+        return (
+            num_correct_drafts,
+            accept_lens,
+            bonus_tokens,
+            accept_tokens,
+            new_seq_lens,
+            cap_trim_lens,
+            target_predict,
         )
 
     def _validate_phase1_sampling_support(self, batch: ScheduleBatch) -> None:
@@ -3251,6 +3798,8 @@ class DFlashWorkerV2(BaseSpecWorker):
             )
 
         block_size = int(self.block_size)
+        # Before the block buffers: the graphs' first use sizes them for their batch.
+        round_graphs = self._round_graphs_for(bs)
         self._ensure_draft_block_buffers(bs)
         assert self._draft_block_ids_buf is not None
         assert self._draft_block_positions_buf is not None
@@ -3425,6 +3974,23 @@ class DFlashWorkerV2(BaseSpecWorker):
         ring_block_locs = None
         if self.draft_kv_ring is not None:
             ring_block_locs = self.draft_kv_ring.block_locs(
+                batch.req_pool_indices, positions, block_size
+            )
+            forward_batch.out_cache_loc = ring_block_locs
+            forward_batch.out_cache_loc_virtual = None
+        elif self.draft_window_ring is not None:
+            # A request slot's first round brings its window into the ring. Join
+            # the last aux append first: it may still write a freed slot's rows.
+            self.draft_window_ring.fill_new_requests(
+                batch.reqs,
+                batch.req_pool_indices,
+                prefix_lens,
+                self.model_runner.req_to_token_pool.req_generation,
+                before_fill=self._join_aux,
+            )
+            # The draft block writes its rows into the ring; the verify's committed
+            # rows go to the pool and, at the same ring locs, to the ring.
+            ring_block_locs = self.draft_window_ring.block_locs(
                 batch.req_pool_indices, positions, block_size
             )
             forward_batch.out_cache_loc = ring_block_locs
@@ -3605,9 +4171,13 @@ class DFlashWorkerV2(BaseSpecWorker):
             batch.hisparse_coordinator.prepare_spec_verify(batch)
         sampling_info = batch.sampling_info
 
-        seq_lens_pre_verify = (
-            batch.seq_lens.clone() if self._need_mamba_verify_commit else None
-        )
+        seq_lens_pre_verify = None
+        if self._need_mamba_verify_commit:
+            seq_lens_pre_verify = (
+                batch.seq_lens.clone()
+                if round_graphs is None
+                else round_graphs.stash_pre_verify(batch.seq_lens)
+            )
         confidence, verify_token_budget, layout = self._plan_verify(
             batch=batch, draft_input=draft_input, prefix_lens=prefix_lens
         )
@@ -3667,32 +4237,73 @@ class DFlashWorkerV2(BaseSpecWorker):
         logits_output = target_out.logits_output
         can_run_cuda_graph = target_out.can_run_cuda_graph
         target_lp = self._target_logits_processor
+        # The accept graph serves a full verify; a planned (ragged) one runs eagerly.
+        accept_graphs = (
+            round_graphs
+            if round_graphs is not None and layout is None and self._accept_graphable
+            else None
+        )
         # Deferred vocab shard: the accept reads its argmax only, or the gather finishes.
         argmax_on_shard = False
         if target_lp is not None and target_lp.is_deferred_shard(
             logits_output.next_token_logits
         ):
             argmax_on_shard = self._can_skip_verify_logits(verify)
-            if not argmax_on_shard:
+            if not argmax_on_shard and accept_graphs is not None:
+                # Gathered straight into the accept graph's static logits.
+                logits_output.next_token_logits = accept_graphs.gather_verify_logits(
+                    target_lp, logits_output.next_token_logits
+                )
+            elif not argmax_on_shard:
                 logits_output.next_token_logits = target_lp.finish_deferred_gather(
                     logits_output.next_token_logits
                 )
+        elif (
+            accept_graphs is not None
+            and logits_output.next_token_logits is not None
+            and logits_output.next_token_logits.dtype == torch.float32
+            and logits_output.next_token_logits.ndim == 2
+        ):
+            logits = logits_output.next_token_logits
+            static = accept_graphs.static_logits(*logits.shape)
+            if static.data_ptr() != logits.data_ptr():
+                static.copy_(logits)
+            logits_output.next_token_logits = static
 
         logits, info = verify.adjust(
             logits_output, host_tree=host_tree, barrier=grammar_barrier
         )
-        accept = self._accept_block(
-            candidates=draft_tokens,
-            next_token_logits=None if argmax_on_shard else logits,
-            sampling_info=info,
-            draft_input=draft_input,
-            prefix_lens=prefix_lens,
-            bs=bs,
-            target_predict=(
-                target_lp.deferred_argmax(logits) if argmax_on_shard else None
-            ),
-            cutoff_verify_lens=None if layout is None else layout.verify_lens,
-        )
+        next_token_logits = None if argmax_on_shard else logits
+        target_predict = target_lp.deferred_argmax(logits) if argmax_on_shard else None
+        accepted = None
+        if accept_graphs is not None:
+            accepted = accept_graphs.accept(
+                candidates=draft_tokens,
+                next_token_logits=next_token_logits,
+                sampling_info=info,
+                draft_input=draft_input,
+                prefix_lens=prefix_lens,
+                bs=bs,
+                target_predict=target_predict,
+            )
+        if accepted is not None:
+            accept = self._finish_accept(
+                accepted,
+                candidates=draft_tokens,
+                next_token_logits=next_token_logits,
+                prefix_lens=prefix_lens,
+            )
+        else:
+            accept = self._accept_block(
+                candidates=draft_tokens,
+                next_token_logits=next_token_logits,
+                sampling_info=info,
+                draft_input=draft_input,
+                prefix_lens=prefix_lens,
+                bs=bs,
+                target_predict=target_predict,
+                cutoff_verify_lens=None if layout is None else layout.verify_lens,
+            )
         accept = verify.commit(accept, logits_output=logits_output)
         if argmax_on_shard:
             # Nothing after the accept reads the shard (`_can_skip_verify_logits`).
@@ -3724,12 +4335,17 @@ class DFlashWorkerV2(BaseSpecWorker):
 
         if self._need_mamba_verify_commit:
             assert seq_lens_pre_verify is not None
-            self._update_target_mamba_state_after_verify(
+            if round_graphs is None or not round_graphs.kda_commit(
                 batch=batch,
                 seq_lens_pre_verify=seq_lens_pre_verify,
-                seq_lens_post_verify=accept.new_seq_lens,
                 commit_lens=accept.accept_lens,
-            )
+            ):
+                self._update_target_mamba_state_after_verify(
+                    batch=batch,
+                    seq_lens_pre_verify=seq_lens_pre_verify,
+                    seq_lens_post_verify=accept.new_seq_lens,
+                    commit_lens=accept.accept_lens,
+                )
 
         if on_publish is not None:
             if confidence is not None:
@@ -3762,7 +4378,7 @@ class DFlashWorkerV2(BaseSpecWorker):
         # which the next target forward overwrites (resolve_aux_hidden_states_width).
         cache_loc = (
             ring_block_locs
-            if ring_block_locs is not None
+            if self.draft_kv_ring is not None
             else self._draft_write_ids(iteration_ids)
         )
         self._append_target_hidden_decode(
@@ -3773,8 +4389,11 @@ class DFlashWorkerV2(BaseSpecWorker):
             commit_lens=accept.accept_lens,
             swa_cache_loc=(
                 None
-                if ring_block_locs is not None
+                if self.draft_kv_ring is not None
                 else self._draft_write_ids(iteration_ids, IdSpaceKind.SLIDING_WINDOW)
+            ),
+            ring_cache_loc=(
+                ring_block_locs if self.draft_window_ring is not None else None
             ),
         )
 

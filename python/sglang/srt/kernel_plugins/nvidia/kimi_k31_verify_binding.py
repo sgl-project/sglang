@@ -32,7 +32,28 @@ def covers_short_verify(forward_batch, query_width):
     return int(lengths.max()) + query_width <= 2048
 
 
+def _enable_peer_embedding(embed_tokens) -> None:
+    """Collective over the TP group: the embedding reads each id's row from its owner
+    rank over NVLink instead of an all-reduce, where the installed megakernel offers it."""
+    parallel = get_parallel()
+    if int(parallel.tp_size) < 2:
+        return
+    try:
+        from sgl_nvidia_mega.kimi_k31.peer_embedding import enable_peer_gather
+    except ImportError:
+        return
+    enable_peer_gather(
+        embed_tokens,
+        group=parallel.tp_group.device_group,
+        rank=int(parallel.tp_rank),
+        world=int(parallel.tp_size),
+    )
+
+
 class K31VerifyHostBinding:
+    # Pack each MLA layer's indexer wk and weights_proj after [qkv-a | gate] (the sparse binding asks the plugin).
+    fold_index_projection = False
+
     def __init__(self, binding: MegakernelBinding):
         self.model = binding.model
         self.aux = None
@@ -73,6 +94,23 @@ class K31VerifyHostBinding:
                     )
                 parts = (m.fused_qkv_a_proj_with_mqa.weight, m.g_proj.weight)
                 padding = 0
+                if self.fold_index_projection:
+                    # One GEMM then yields the index key and head gate; the rows pad to the plugin's alignment.
+                    from sgl_nvidia_mega.kimi_k31.verify_binding import (
+                        folded_index_layout,
+                    )
+
+                    base = sum(p.shape[0] for p in parts)
+                    index = (m.indexer.wk.weight, m.indexer.weights_proj.weight)
+                    if tuple(tuple(p.shape) for p in index) != (
+                        (128, 7168),
+                        (32, 7168),
+                    ) or any(p.dtype != parts[0].dtype for p in index):
+                        raise ValueError(
+                            "K31 verify folds BF16 indexer wk [128, 7168] and weights_proj [32, 7168]"
+                        )
+                    parts += index
+                    padding = folded_index_layout(base)[2] - base - 160
             else:
                 parts = (m.fused_qkvg_proj.weight, m.f_a_proj.weight, m.b_proj.weight)
                 # Pad rows to a multiple of 8, matching the stock layout.
@@ -89,6 +127,11 @@ class K31VerifyHostBinding:
                 param.data = packed[offset : offset + rows]
                 offset += rows
             m.__dict__["_k31_verify_projection_storage"] = packed
+            if is_mla and len(parts) == 4 and m.indexer._wk_gate_weight is not None:
+                # The indexer's merged [wk | weights_proj] alias now lives in packed (same row order), so stock's
+                # merged-GEMM decode reads the same storage and the old allocation is freed.
+                first = parts[0].shape[0] + parts[1].shape[0]
+                m.indexer._wk_gate_weight = packed[first : first + 160]
             if is_mla:
                 full_ids.append(idx)
                 indexer = m.indexer
@@ -196,6 +239,9 @@ class K31VerifyHostBinding:
             )
         if (len(full_ids), len(linear_ids)) != (24, 69):
             raise ValueError("K31 verify requires 24 MLA and 69 KDA layers")
+        # The verify's and the DFlash draft block's embedding (the same module); before
+        # the table's address is taken below.
+        _enable_peer_embedding(backbone.embed_tokens)
         return VerifyWeights(
             tuple(records),
             backbone.embed_tokens.weight,

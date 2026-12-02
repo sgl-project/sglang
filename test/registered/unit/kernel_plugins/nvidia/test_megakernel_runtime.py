@@ -304,6 +304,10 @@ class _DFlashWorker:
 
     block_size = 8
     _selector_sampling_enabled = True
+    _rank_local = False
+
+    def _draft_attends_rank_local(self):
+        return self._rank_local
 
     def __getattr__(self, name):
         return f"target worker's {name}"
@@ -378,6 +382,31 @@ class TestDFlashBinding(CustomTestCase):
             self.assertNoLogs(kimi_k31_dflash_binding.logger, "WARNING"),
         ):
             self.assertIsNone(self._bind(names, _selector_sampling_enabled=False))
+
+    def test_a_rank_local_window_draft_binds_only_a_runtime_that_binds_its_ring(self):
+        """A draft that attends rank-local over the window ring reads rows only the
+        ring's fill, the draft block and the aux write there; a runtime that does not
+        bind the ring writes none of them, so SGLang's round runs. One that binds it
+        serves drafts with or without the ring."""
+        names = SimpleNamespace(dflash_runtime="_fakes:FakeDFlashRuntime")
+        with self.assertLogs(kimi_k31_dflash_binding.logger, "WARNING") as logs:
+            self.assertIsNone(self._bind(names, _rank_local=True))
+        self.assertIn("draft_window_ring is True, expected False", "".join(logs.output))
+        binds = type(
+            "Runtime",
+            (FakeDFlashRuntime,),
+            {"bindings": kimi_k31_dflash_binding.WINDOW_RING_BINDINGS},
+        )
+        for rank_local in (True, False):
+            with self.subTest(rank_local=rank_local):
+                runtime = self._bind(
+                    names, runtime=binds, _rank_local=rank_local, draft_window_ring=None
+                )
+                self.assertIsInstance(runtime, binds)
+                self.assertIsNone(runtime.binding.pull("draft_window_ring"))
+        runtime = self._bind(names, runtime=binds, draft_window_ring="not a ring")
+        with self.assertRaisesRegex(TypeError, "'draft_window_ring' is str"):
+            runtime.binding.pull("draft_window_ring")
 
     def test_names_sglang_lacks_and_disagreeing_ranks_raise(self):
         names = SimpleNamespace(dflash_runtime="_fakes:FakeDFlashRuntime")
