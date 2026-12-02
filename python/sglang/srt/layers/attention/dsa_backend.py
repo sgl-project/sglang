@@ -63,7 +63,10 @@ from sglang.srt.configs.model_config import (
     get_dsa_index_kpool,
 )
 from sglang.srt.environ import envs
-from sglang.srt.layers.attention.base_attn_backend import AttentionBackend
+from sglang.srt.layers.attention.base_attn_backend import (
+    AttentionBackend,
+    SharedReadEnds,
+)
 from sglang.srt.layers.attention.dsa.dsa_backend_kpool import (
     DeepseekSparseAttnBackendKPoolMixin,
     _KPoolForwardInputs,
@@ -2765,6 +2768,15 @@ class DeepseekSparseAttnBackend(
         )
 
         self.forward_metadata = metadata
+
+    def shared_read_ends(self, fm: ForwardMode) -> SharedReadEnds:
+        if getattr(self.token_to_kv_pool, "layers_mapping", None) is not None and (
+            fm.is_decode() or fm.is_target_verify()
+        ):
+            # SWA layers read SWAKVPool's full->SWA slot mapping table during
+            # layer forward; keep the scheduler WAR fence after replay finishes.
+            return SharedReadEnds.POST_REPLAY
+        return super().shared_read_ends(fm)
 
     def init_forward_metadata_in_graph(self, forward_batch: ForwardBatch) -> None:
         # Invalidate any cached warmup translation so the first DSA window
