@@ -2070,9 +2070,7 @@ class TritonAttnBackend(AttentionBackend):
 
         # Deterministic mode: use a unified prefix/extend reduction order.
         if self.enable_deterministic:
-            if return_lse:
-                raise NotImplementedError("Deterministic Triton extend has no LSE")
-            return self._forward_extend_unified(
+            self._forward_extend_unified(
                 q,
                 o,
                 layer,
@@ -2082,7 +2080,9 @@ class TritonAttnBackend(AttentionBackend):
                 sinks,
                 score_mod=score_mod,
                 aux_tensors=aux_tensors,
+                lse=lse,
             )
+            return (o, lse) if return_lse else o
 
         custom_mask, mask_indptr = self._custom_mask_for_layer(layer)
 
@@ -2495,10 +2495,12 @@ class TritonAttnBackend(AttentionBackend):
         sinks: Optional[torch.Tensor],
         score_mod=None,
         aux_tensors=None,
+        lse=None,
     ):
         """
-        Unified prefix/extend attention for deterministic inference.
-        Both prefix and extend KV are accessed through unified kv_indices.
+        Unified 1-stage extend attention for deterministic inference.
+        Both prefix and extend KV are accessed through unified kv_indices;
+        lse, when given, receives each query row's log-sum-exp.
         """
         bs = forward_batch.batch_size
 
@@ -2610,6 +2612,8 @@ class TritonAttnBackend(AttentionBackend):
             v_descale = 1.0
 
         custom_mask, mask_indptr = self._custom_mask_for_layer(layer)
+        if _is_hip:
+            aux_tensors = _hip.unified_window_aux(aux_tensors, sliding_window_size)
 
         # Call unified kernel
         self.extend_attention_fwd_unified(
@@ -2636,6 +2640,7 @@ class TritonAttnBackend(AttentionBackend):
             page_size=self.page_size,
             score_mod=score_mod,
             aux_tensors=aux_tensors,
+            lse=lse,
             tree_indices=self.forward_metadata.tree_indices,
             tree_lengths=self.forward_metadata.tree_lengths,
             tree_positions=(
@@ -2735,6 +2740,22 @@ class TritonAttnBackend(AttentionBackend):
         else:
             kv_indptr = self.forward_metadata.kv_indptr
             kv_indices = self.forward_metadata.kv_indices
+
+        if _is_hip and self.enable_deterministic and rel_bias is not None:
+            return _hip.forward_decode_unified(
+                self,
+                q,
+                o,
+                layer,
+                forward_batch,
+                kv_indptr,
+                kv_indices,
+                logits_soft_cap,
+                sinks,
+                score_mod,
+                aux_tensors,
+                return_lse,
+            )
 
         if layer.k_scale is not None and layer.v_scale is not None:
             k_descale = layer.k_scale_float

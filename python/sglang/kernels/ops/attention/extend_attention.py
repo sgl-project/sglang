@@ -1328,6 +1328,10 @@ def _fwd_kernel_unified(
     aux0_stride_t=0,
     aux0_stride_h=0,
     aux0_len=0,
+    LSE=None,
+    stride_lse_bs=0,
+    stride_lse_h=0,
+    STORE_LSE: tl.constexpr = False,
 ):
     """
     Unified KV traversal for deterministic extend attention.
@@ -1703,6 +1707,13 @@ def _fwd_kernel_unified(
         cur_sink = tl.load(sink_ptr + q_head, mask=mask_m, other=0.0)
         deno += tl.exp(cur_sink - e_max)
 
+    if STORE_LSE:
+        offs_lse = (
+            (cur_seq_q_start_idx + q_row) * stride_lse_bs + q_head * stride_lse_h
+        )
+        lse = tl.where(deno == 0.0, float("-inf"), tl.log(deno) + e_max)
+        tl.store(LSE + offs_lse, lse, mask=mask_m)
+
     # Store output
     offs_o = (
         (cur_seq_q_start_idx + q_row[:, None]) * stride_obs
@@ -1740,6 +1751,7 @@ def extend_attention_fwd_unified(
     page_size: int = 1,
     score_mod=None,
     aux_tensors=None,
+    lse=None,
     tree_indices=None,
     tree_lengths=None,
     tree_positions=None,
@@ -1886,6 +1898,10 @@ def extend_attention_fwd_unified(
         aux0_stride_t=aux0_stride_t,
         aux0_stride_h=aux0_stride_h,
         aux0_len=aux0_len,
+        LSE=lse,
+        stride_lse_bs=lse.stride(0) if lse is not None else 0,
+        stride_lse_h=lse.stride(1) if lse is not None else 0,
+        STORE_LSE=lse is not None,
         num_stages=num_stages,
         **extra_kargs,
     )

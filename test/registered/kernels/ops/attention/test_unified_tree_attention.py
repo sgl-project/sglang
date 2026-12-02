@@ -118,6 +118,23 @@ class TestUnifiedTreeAttention(CustomTestCase):
             tree_positions=prefix_len + tree_lengths.to(torch.int64) - 1,
         )
 
+    def test_tree_lse(self):
+        torch.manual_seed(7)
+        path = [0, 2, 5]
+        prefix_len, heads, dim = 5, 4, 128
+        k = torch.randn(
+            prefix_len + len(path), 1, dim, device=self.device, dtype=torch.float16
+        )
+        q = torch.randn(1, heads, dim, device=self.device, dtype=k.dtype)
+        inputs = self._tree_inputs(prefix_len, path, k, k, q)
+        rows = inputs["q"].shape[0]
+        lse = torch.full((heads, rows), torch.nan, device=self.device).T
+        extend_attention_fwd_unified(**inputs, lse=lse)
+        scores = q[0].float() @ inputs["k_buffer"][:, 0].float().T / dim**0.5
+        mask = inputs["custom_mask"].reshape(rows, -1)
+        expected = scores.unsqueeze(0).masked_fill(~mask[:, None, :], -torch.inf)
+        torch.testing.assert_close(lse, expected.logsumexp(-1), atol=0.002, rtol=0.002)
+
     def test_masked_sibling_layout_invariance(self):
         """The same ancestor path must not change when masked siblings move
         its keys across an attention tile boundary."""
