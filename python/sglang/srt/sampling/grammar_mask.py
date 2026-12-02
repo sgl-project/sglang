@@ -19,7 +19,7 @@ from __future__ import annotations
 
 import logging
 import time
-from typing import TYPE_CHECKING, Callable, List, Optional, Tuple
+from typing import TYPE_CHECKING, List, Optional, Tuple
 
 import torch
 
@@ -197,15 +197,11 @@ def build_verify_grammar_mask(
     tree: HostVerifyTree,
     vocab_size: int,
     device,
-    barrier: Optional[Callable[[], None]],
 ) -> Optional[GrammarMask]:
     """Call after the target verify launch: the host work overlaps that forward.
-
-    ``barrier`` advances the previous batch's FSM over its committed tokens, which the
-    traversal reads, so it runs first.
+    Under overlap, call it after the verify barrier: the traversal reads the
+    FSM the barrier advances over the previous batch's committed tokens.
     """
-    if barrier is not None:
-        barrier()
     vocab_mask, grammar = _generate_token_bitmask(
         grammars,
         *tree.resolve(),

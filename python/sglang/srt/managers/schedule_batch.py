@@ -683,11 +683,19 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
 
     def custom_logit_processor_needs_sync(self) -> bool:
         """Custom logit processors at verify read req.output_ids, which only
-        result processing extends."""
-        return (
-            self.sampling_info is not None
-            and self.sampling_info.facts.custom_logit_processor
-            and not self.spec_algorithm.is_none()
+        result processing extends. With the verify barrier, the tokens it lacks
+        lead each row prefix instead, which only a processor that declares
+        `supports_row_prefix` reads."""
+        info = self.sampling_info
+        if (
+            info is None
+            or not info.facts.custom_logit_processor
+            or self.spec_algorithm.is_none()
+        ):
+            return False
+        return not self.spec_algorithm.supports_verify_barrier() or any(
+            not entry.processor.supports_row_prefix
+            for entry in info.custom_logit_processors
         )
 
     def prepare_encoder_info_extend(

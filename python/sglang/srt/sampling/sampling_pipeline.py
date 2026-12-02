@@ -18,7 +18,7 @@ Each stage reads its launch state from `SamplingBatchInfo`, which the scheduler
 builds at each launch (`set_launch_state`). A verify differs only in what each
 stage gets: several rows per request, the penalty along the draft tree or
 block, a grammar mask built over the draft tree, and custom logit processors
-that read each row's draft prefix. Penalty and watermark keep
+that read each row's prefix. Penalty and watermark keep
 per-request state, so each commits the sampled tokens or the verify's
 `VerifyAccept`. A `SamplingObserver` sees the decode logits between the penalty
 and the grammar mask.
@@ -33,7 +33,7 @@ from __future__ import annotations
 
 import dataclasses
 from functools import partial
-from typing import TYPE_CHECKING, Any, Callable, List, Optional, Tuple, TypeVar
+from typing import TYPE_CHECKING, Any, Callable, Dict, List, Optional, Tuple, TypeVar
 
 import msgspec
 import torch
@@ -58,6 +58,7 @@ if TYPE_CHECKING:
     from sglang.srt.constrained.base_grammar_backend import GrammarMask
     from sglang.srt.layers.logits_processor import LogitsProcessorOutput
     from sglang.srt.layers.sampler import Sampler
+    from sglang.srt.managers.req import Req
     from sglang.srt.managers.schedule_batch import ScheduleBatch
     from sglang.srt.model_executor.forward_batch_info import ForwardBatch
     from sglang.srt.sampling.host_verify_tree import HostVerifyTree
@@ -203,28 +204,34 @@ class VerifyStep(msgspec.Struct, frozen=True):
         logits_output: LogitsProcessorOutput,
         *,
         host_tree: Optional[HostVerifyTree],
-        barrier: Optional[Callable[[], None]],
+        barrier: Optional[Callable[[], Dict[Req, List[int]]]],
     ) -> Tuple[torch.Tensor, SamplingBatchInfo]:
         """The logits and sampling info for the worker's accept: the stages'
         output when a stage edits the logits, else the model's logits (possibly
         a vocab shard) and the batch's info. Call after the target forward
-        launches, so the host work on `host_tree` overlaps it."""
+        launches, so the host work on `host_tree` overlaps it.
+
+        Under overlap the previous step's result is still queued: `barrier`
+        advances the grammar FSM over its tokens and returns them per request,
+        as result processing will append them to req.output_ids."""
         maybe_detect_nan(logits_output.next_token_logits, "verify: model logits")
         maybe_detect_inf(logits_output.next_token_logits, "verify: model logits")
         batch = self.batch
         facts = batch.sampling_info.facts
         grammar_mask = row_prefixes = None
         if host_tree is not None:
+            pending = barrier() if barrier is not None else {}
             if facts.grammar:
                 grammar_mask = build_verify_grammar_mask(
                     grammars=batch.sampling_info.grammars,
                     tree=host_tree,
                     vocab_size=batch.sampling_info.vocab_size,
                     device=logits_output.next_token_logits.device,
-                    barrier=barrier,
                 )
             if facts.custom_logit_processor:
-                row_prefixes = host_tree.row_prefixes()
+                row_prefixes = host_tree.row_prefixes(
+                    [pending.get(req, []) for req in batch.reqs]
+                )
         logits, sampling_info = logits_output.next_token_logits, batch.sampling_info
         if facts.edits_logits and not batch.forward_mode.is_idle():
             logits, sampling_info = self._run_stages(
@@ -341,7 +348,7 @@ def _adjust_after_watermark(
     row_prefixes: Optional[List[List[int]]] = None,
 ) -> torch.Tensor:
     """Custom logit processor, then sanitize, in place. A verify passes its
-    width as ``rows_per_request`` and each row's draft prefix."""
+    width as ``rows_per_request`` and each row's prefix."""
     _custom_logit_processor_stage(
         logits,
         sampling_info,

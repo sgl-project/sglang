@@ -34,6 +34,13 @@ VOCAB = 32
 ROOT = 1
 
 
+class _Req:
+    """A request stub, hashable like Req: the barrier's tokens key on it."""
+
+    def __init__(self, **fields):
+        self.__dict__.update(fields)
+
+
 class _CountUp(CustomLogitProcessor):
     """Forces the token after the last one the row sees, its draft prefix included."""
 
@@ -82,7 +89,7 @@ def _host_tree(layout, bs):
 
 def _sampling_info(processor, *, greedy, device):
     # Request 0 runs the processor after its committed output; request 1 has none.
-    req = SimpleNamespace(output_ids=[5, ROOT])
+    req = _Req(output_ids=[5, ROOT])
     return SamplingBatchInfo(
         temperatures=torch.ones((2, 1), device=device),
         top_ps=torch.ones(2, device=device),
@@ -105,11 +112,13 @@ def _sampling_info(processor, *, greedy, device):
 
 
 def _batch(processor, *, greedy, device):
+    info = _sampling_info(processor, greedy=greedy, device=device)
     return SimpleNamespace(
+        reqs=[info.custom_params[0]["__req__"], _Req()],
         device=device,
         forward_mode=SimpleNamespace(is_idle=lambda: False),
         seq_lens=torch.tensor([7, 11], device=device),
-        sampling_info=_sampling_info(processor, greedy=greedy, device=device),
+        sampling_info=info,
         req_pool_indices=torch.tensor([3, 5], device=device),
         return_logprob=False,
     )
