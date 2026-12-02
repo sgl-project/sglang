@@ -14,6 +14,7 @@
 from __future__ import annotations
 
 import contextlib
+import dataclasses
 import datetime
 import functools
 import hashlib
@@ -424,7 +425,7 @@ def capture_with_flashinfer_replay(
     logger.info("FlashInfer autotune: %s; tuning this decode shape.", miss)
     # The miss raised in an eager warmup or in capture, neither of which kept a graph.
     try:
-        with autotune_v2(mode="tune", **store):
+        with _swapab_cudagraph_autotune(), autotune_v2(mode="tune", **store):
             forward_fn()
     finally:
         if post_warmup_hook is not None:
@@ -489,6 +490,54 @@ def _autotune_process_group(group: Optional[torch.distributed.ProcessGroup]):
 
 
 @contextlib.contextmanager
+def _swapab_cudagraph_autotune():
+    """Upgrade FlashInfer SwapAB cold-L2 autotuning to CUDA-graph replay.
+
+    On FlashInfer releases prior to flashinfer-ai/flashinfer#10304, the CuteDSL
+    MoE SwapAB runner defaults to ``use_cold_l2_cache=True`` with
+    ``use_cuda_graph=False``, where eager host enqueue can outrun the fixed
+    5 ms ``delay_kernel`` and flatten per-tile timings. Replacing
+    ``TuningConfig.use_cuda_graph`` inside ``choose_one`` restores accurate
+    timing without mutating the runner or cache keys, and is a no-op once
+    FlashInfer defaults ``use_cuda_graph=True``.
+    """
+    if not envs.SGLANG_FLASHINFER_SWAPAB_AUTOTUNE_CUDA_GRAPH.get():
+        yield
+        return
+
+    from flashinfer.autotuner import AutoTuner
+
+    orig_choose_one = AutoTuner.choose_one
+    if getattr(orig_choose_one, "_sglang_swapab_cg_patched", False):
+        yield
+        return
+
+    @functools.wraps(orig_choose_one)
+    def _choose_one_with_swapab_cg(
+        self, custom_op, runners, tuning_config, *args, **kwargs
+    ):
+        if (
+            self.is_tuning_mode
+            and "SwapAB" in str(custom_op)
+            and getattr(tuning_config, "use_cold_l2_cache", False)
+            and getattr(tuning_config, "use_cuda_graph", None) is False
+        ):
+            tuning_config = dataclasses.replace(tuning_config, use_cuda_graph=True)
+        return orig_choose_one(self, custom_op, runners, tuning_config, *args, **kwargs)
+
+    _choose_one_with_swapab_cg._sglang_swapab_cg_patched = True
+    AutoTuner.choose_one = _choose_one_with_swapab_cg
+    log_info_on_rank0(
+        logger,
+        "FlashInfer SwapAB autotune: enabled CUDA-graph cold-L2 timing.",
+    )
+    try:
+        yield
+    finally:
+        AutoTuner.choose_one = orig_choose_one
+
+
+@contextlib.contextmanager
 def flashinfer_autotune_context(model_runner: ModelRunner, *, run_lm_head: bool):
     from sglang.srt.layers.logits_processor import autotune_dummy_run_mode
 
@@ -503,7 +552,11 @@ def flashinfer_autotune_context(model_runner: ModelRunner, *, run_lm_head: bool)
     # calls on default stream (unsupported by CUDA) when --enable-symm-mem is used.
     mr.forward_stream.wait_stream(torch.cuda.current_stream())
     with torch.get_device_module(mr.device).stream(mr.forward_stream):
-        with tuning, autotune_dummy_run_mode(run_lm_head=run_lm_head):
+        with (
+            _swapab_cudagraph_autotune(),
+            tuning,
+            autotune_dummy_run_mode(run_lm_head=run_lm_head),
+        ):
             yield
     torch.cuda.current_stream().wait_stream(mr.forward_stream)
     logger.info("FlashInfer autotune completed.")
