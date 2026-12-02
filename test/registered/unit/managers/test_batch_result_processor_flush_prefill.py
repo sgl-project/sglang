@@ -30,6 +30,7 @@ from sglang.srt.mem_cache.radix_cache import RadixKey
 from sglang.srt.mem_cache.static_kv_storage import acquire_rows
 from sglang.srt.mem_cache.unified_cache.components import ComponentType
 from sglang.srt.mem_cache.unified_radix_cache import UnifiedRadixCache
+from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.runtime_context import get_context
 from sglang.srt.sampling.sampling_params import SamplingParams
 from sglang.srt.session.streaming_session import SessionSlot
@@ -159,7 +160,9 @@ def _run(cls, *, hisparse=False, decode_reqs=None, auxiliary=False):
         batch = _batch()
     else:
         batch = ScheduleBatch(
-            reqs=decode_reqs, spec_algorithm=SpeculativeAlgorithm.NONE
+            reqs=decode_reqs,
+            forward_mode=ForwardMode.DECODE,
+            spec_algorithm=SpeculativeAlgorithm.NONE,
         )
     result = _result(batch)
     if auxiliary:
