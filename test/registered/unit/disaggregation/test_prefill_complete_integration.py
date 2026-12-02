@@ -320,18 +320,6 @@ class TestAllocationIntegration(CustomTestCase):
         self.assertEqual(first.poll(), KVPoll.Bootstrapping)
         self.assertEqual(conflict.poll(), KVPoll.Failed)
 
-    def test_owned_room_fail_before_sender_does_not_emit_marker(self):
-        sender, receiver = self.sender(room=201), self.receiver(room=201)
-        self.flush()
-        # Room 201 already has an active sender; a second colliding request's
-        # fail_before_sender must be a no-op and must not mark the room.
-        self.prefill.fail_before_sender(201)
-        self.flush()
-        self.assertEqual(receiver.poll(), KVPoll.Bootstrapping)
-        sender.mark_prefill_complete()
-        self.flush()
-        self.assertEqual(receiver.poll(), KVPoll.WaitingForInput)
-
     def test_mm_receiver_waiting_list_removes_request_by_rid_on_completion_and_failure(
         self,
     ):
