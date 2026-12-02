@@ -15,7 +15,7 @@ Code is named as `path::Symbol`. Modules of the KV package are given relative to
 | `plan.py` | `plan_kv_storage`: groups parts into sub-pools and orders them into a chain (`KVStoragePlan`) |
 | `sizing.py` | `size_plan`: solves the byte budget into token, window and state targets, concurrency and fixed allocations |
 | `memory/arena.py` | `KVArena`: the one `uint8` device region that holds every band |
-| `layout/` | Per-layout entry geometry, the typed views kernels read and write, and host layouts |
+| `layout/` | Per-layout entry geometry, the typed views kernels read and write, and host layouts. `layout/composite.py` holds the parts of a page that is not a run of token entries, such as layer-major rows (`LayerMajorRows`, `LayerMajorKVRows`) |
 | `alloc/band.py` | `Band` (an end of the chain) and `FloatBand` (a band between the ends): pages, frontiers, frees, takes, compaction |
 | `alloc/chain.py` | `ChainAllocator`: one allocator over all bands; every capacity question and every chain allocation |
 | `alloc/stage_capacity.py` | Capacity under pipeline parallelism: each stage's geometry (`StageGeometry`), its simulated snapshot (`simulated_snapshot`) and the decision digest (`StageCapacity`) |
@@ -51,6 +51,10 @@ flowchart LR
 A token slot has a **virtual id**, which the scheduler allocates and `req_to_token` stores, and in each sub-pool a **physical id**, which that sub-pool's kernels index. The full-attention band mints the virtual pages; a window band binds physical pages to the owner's virtual pages, and a virtual page it leaves unbound reads as the sink. The state band has its own slot id space. Each band keeps its mapping in `alloc/id_space.py::UnitIds`.
 
 Because requests hold virtual ids, a page can move without rewriting any request row. Writes are translated once per sub-pool per iteration (`alloc/iteration_ids.py::IterationIds`), reads once by `alloc/runner_ids.py::RunnerIds`; a kernel never translates.
+
+### Layer-major MHA pages
+
+`decl.py::MHAGeometry.layer_major` (set by `--enable-layer-major-kv-layout`) plans an MHA sub-pool as a composite unit whose one part is `layout/composite.py::LayerMajorKVRows`: per layer, the page's K rows, then its V rows. `layout/mha.py::LayerMajorMHAView` exposes each layer's K and V as a paged `(pages, page_size, head_num, head_dim)` view whose page stride is the unit and whose token stride is one row. Ids stay ordinary physical token ids. The Triton attention kernels take both strides from the view (`kernels/ops/attention/decode_attention.py::_extract_kv_strides`) and the write goes through `kernels/ops/kvcache/paged_kv_store.py::store_kv_rows_paged`; whole-unit paths (zeroing, moves, transfers) do not look inside the page.
 
 ## Capacity and admission
 

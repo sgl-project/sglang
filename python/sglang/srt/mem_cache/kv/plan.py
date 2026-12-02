@@ -38,6 +38,7 @@ from sglang.srt.mem_cache.kv.decl import (
 from sglang.srt.mem_cache.kv.layout.base import SubPoolSpec, _store_dtype_for
 from sglang.srt.mem_cache.kv.layout.composite import (
     CompositeSubPoolSpec,
+    LayerMajorKVRows,
     LayerMajorRows,
     PageBlobs,
     UnitPart,
@@ -484,7 +485,7 @@ def _needs_unit_layout(geometry: PartGeometry) -> bool:
     if isinstance(geometry, UnitPartGeometry):
         return geometry.requires_unit_layout()
     return isinstance(geometry, IndexKeyGeometry) or (
-        isinstance(geometry, MLAGeometry) and geometry.layer_major
+        isinstance(geometry, (MLAGeometry, MHAGeometry)) and geometry.layer_major
     )
 
 
@@ -498,6 +499,8 @@ def _part_name(geometry: PartGeometry) -> str:
 def _has_unit_view(geometry: PartGeometry) -> bool:
     """Whether a view reads the geometry's part from a composite unit: what
     `build._unit_view` builds. Token-major MHA and MLA rows have none yet."""
+    if isinstance(geometry, MHAGeometry):
+        return geometry.layer_major and not geometry.is_mxfp8
     return isinstance(geometry, (UnitPartGeometry, IndexKeyGeometry)) or (
         isinstance(geometry, MLAGeometry)
         and geometry.layer_major
@@ -516,6 +519,14 @@ def _unit_part(geometry: PartGeometry, *, name: str, layer_num: int) -> UnitPart
     if isinstance(geometry, MLAGeometry):
         return LayerMajorRows(
             name=name, layer_num=layer_num, row_bytes=geometry.row_bytes()
+        )
+    if isinstance(geometry, MHAGeometry):
+        itemsize = _store_dtype_for(geometry.kv_cache_dtype).itemsize
+        return LayerMajorKVRows(
+            name=name,
+            layer_num=layer_num,
+            k_row_bytes=geometry.head_num * geometry.head_dim * itemsize,
+            v_row_bytes=geometry.head_num * geometry.v_head_dim * itemsize,
         )
     return geometry.unit_part(name=name, layer_num=layer_num)
 

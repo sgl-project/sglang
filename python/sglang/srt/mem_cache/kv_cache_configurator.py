@@ -1137,6 +1137,7 @@ class KVCacheConfigurator:
                 "--enable-unified-memory for this model."
             )
         start, end = self.layer_info.start_layer, self.layer_info.end_layer
+        layer_major = get_memory().enable_layer_major_kv_layout
         if has_window:
             assert not self.use_mla_backend, (
                 "the unified memory pool does not support an MLA full side with "
@@ -1177,6 +1178,7 @@ class KVCacheConfigurator:
                 v_head_dim=geometry.v_head_dim,
                 kv_cache_dtype=self.kv_cache_dtype,
                 is_mxfp8=self.kv_cache_dtype_str == "mxfp8",
+                layer_major=layer_major,
             )
         else:
             full_geometry = MHAGeometry(
@@ -1187,6 +1189,7 @@ class KVCacheConfigurator:
                 v_head_dim=self.model_config.v_head_dim,
                 kv_cache_dtype=self.kv_cache_dtype,
                 is_mxfp8=self.kv_cache_dtype_str == "mxfp8",
+                layer_major=layer_major,
             )
         window = {}
         if has_window:
@@ -1199,6 +1202,7 @@ class KVCacheConfigurator:
                     v_head_dim=geometry.swa_v_head_dim,
                     kv_cache_dtype=self.kv_cache_dtype,
                     is_mxfp8=self.kv_cache_dtype_str == "mxfp8",
+                    layer_major=layer_major,
                 ),
                 # The window the layers attend over, as the runner resolved it.
                 window=self.sliding_window_size,

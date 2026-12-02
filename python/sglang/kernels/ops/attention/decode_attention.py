@@ -230,11 +230,20 @@ def _mla_launch_plan(
 
 def _extract_kv_strides(buf, page_size: int):
     """Extract (slot_stride, head_stride, page_stride, tok_stride) for a 3-D
-    ``[max_slots, head_num, head_dim]`` KV buffer.
+    ``[max_slots, head_num, head_dim]`` KV buffer, or for a paged 4-D
+    ``[pages, page_size, head_num, head_dim]`` one, whose pages and rows keep
+    their own strides.
 
     Returns a 4-tuple of ints suitable for passing as ``stride_buf_*bs``,
     ``stride_buf_*h``, ``stride_buf_*page``, ``stride_buf_*tok``.
     """
+    if buf.ndim == 4:
+        # Only the PAGE_SIZE > 1 address math reads a page stride.
+        assert page_size > 1 and buf.shape[1] == page_size, (
+            f"a paged KV buffer of shape {tuple(buf.shape)} needs its page "
+            f"size; got page_size={page_size}"
+        )
+        return buf.stride(1), buf.stride(2), buf.stride(0), buf.stride(1)
     if buf.ndim != 3:
         raise ValueError(f"unexpected KV buffer ndim={buf.ndim}, shape={buf.shape}")
     slot_stride = buf.stride(0)
@@ -242,6 +251,38 @@ def _extract_kv_strides(buf, page_size: int):
     page_stride = slot_stride * page_size
     tok_stride = slot_stride
     return slot_stride, head_stride, page_stride, tok_stride
+
+
+def _kv_page_rows(buf, page_size: int) -> int:
+    """A KV buffer's page stride in token strides, for `_paged_kv_row_offset`,
+    or 0 when it is not a whole number of them or a row index would not fit
+    int32."""
+    if page_size == 1:
+        return 0
+    _, _, page_stride, tok_stride = _extract_kv_strides(buf, page_size)
+    pages = buf.shape[0] if buf.ndim == 4 else buf.shape[0] // page_size
+    rows, rest = divmod(page_stride, tok_stride)
+    if rest or (pages + 1) * rows >= 2**31:
+        return 0
+    return rows
+
+
+@triton.jit
+def _paged_kv_row_offset(
+    loc, stride_page, stride_tok, PAGE_SIZE: tl.constexpr, PAGE_ROWS: tl.constexpr
+):
+    """Element offset of token ``loc``'s row in a paged KV buffer. With
+    ``PAGE_ROWS`` (the page stride in token strides) the row index is built in
+    int32 and scaled once; the general form takes two 64-bit multiplies."""
+    if PAGE_ROWS == PAGE_SIZE:
+        return loc.to(tl.int64) * stride_tok
+    if PAGE_ROWS > 0:
+        # Ids are non-negative: unsigned keeps a power-of-two page a shift and a mask.
+        loc32 = loc.to(tl.uint32)
+        row = (loc32 // PAGE_SIZE) * PAGE_ROWS + loc32 % PAGE_SIZE
+        return row.to(tl.int64) * stride_tok
+    loc64 = loc.to(tl.int64)
+    return (loc64 // PAGE_SIZE) * stride_page + (loc64 % PAGE_SIZE) * stride_tok
 
 
 @triton.jit
@@ -287,6 +328,8 @@ def _fwd_kernel_stage1(
     Lv: tl.constexpr,
     xai_temperature_len: tl.constexpr,
     PAGE_SIZE: tl.constexpr,
+    K_PAGE_ROWS: tl.constexpr,
+    V_PAGE_ROWS: tl.constexpr,
     SCORE_MOD: tl.constexpr = None,
     Aux0=None,
     aux0_stride_t=0,
@@ -353,13 +396,11 @@ def _fwd_kernel_stage1(
                     + offs_d[None, :]
                 )
             else:
-                page_id = kv_loc // PAGE_SIZE
-                tok_in_p = kv_loc % PAGE_SIZE
+                k_row_off = _paged_kv_row_offset(
+                    kv_loc, stride_buf_kpage, stride_buf_ktok, PAGE_SIZE, K_PAGE_ROWS
+                )
                 offs_buf_k = (
-                    page_id[:, None] * stride_buf_kpage
-                    + tok_in_p[:, None] * stride_buf_ktok
-                    + cur_kv_head * stride_buf_kh
-                    + offs_d[None, :]
+                    k_row_off[:, None] + cur_kv_head * stride_buf_kh + offs_d[None, :]
                 )
             k = tl.load(
                 K_Buffer + offs_buf_k,
@@ -401,8 +442,13 @@ def _fwd_kernel_stage1(
                 )
             else:
                 offs_buf_v = (
-                    page_id[:, None] * stride_buf_vpage
-                    + tok_in_p[:, None] * stride_buf_vtok
+                    _paged_kv_row_offset(
+                        kv_loc,
+                        stride_buf_vpage,
+                        stride_buf_vtok,
+                        PAGE_SIZE,
+                        V_PAGE_ROWS,
+                    )[:, None]
                     + cur_kv_head * stride_buf_vh
                     + offs_dv[None, :]
                 )
@@ -535,6 +581,8 @@ def _decode_att_m_fwd(
         Lk=Lk,
         Lv=Lv,
         PAGE_SIZE=page_size,
+        K_PAGE_ROWS=_kv_page_rows(k_buffer, page_size),
+        V_PAGE_ROWS=_kv_page_rows(v_buffer, page_size),
         SCORE_MOD=score_mod,
         Aux0=aux0,
         aux0_stride_t=aux0_stride_t,
@@ -597,6 +645,8 @@ def _fwd_grouped_kernel_stage1(
     uneven_batch=None,
     ROTATE_BATCH: tl.constexpr = False,
     SPLIT_STRIDE: tl.constexpr = 0,
+    K_PAGE_ROWS: tl.constexpr = 0,
+    V_PAGE_ROWS: tl.constexpr = 0,
 ):
     cur_batch = tl.program_id(0)
     cur_head_id = tl.program_id(1)
@@ -717,13 +767,14 @@ def _fwd_grouped_kernel_stage1(
                 if PAGE_SIZE == 1:
                     offs_buf_k = kv_loc[None, :] * stride_buf_kbs + base_offs_k
                 else:
-                    page_id = kv_loc // PAGE_SIZE
-                    tok_in_p = kv_loc % PAGE_SIZE
-                    offs_buf_k = (
-                        page_id[None, :] * stride_buf_kpage
-                        + tok_in_p[None, :] * stride_buf_ktok
-                        + base_offs_k
+                    k_row_off = _paged_kv_row_offset(
+                        kv_loc,
+                        stride_buf_kpage,
+                        stride_buf_ktok,
+                        PAGE_SIZE,
+                        K_PAGE_ROWS,
                     )
+                    offs_buf_k = k_row_off[None, :] + base_offs_k
                 k = tl.load(
                     K_Buffer + offs_buf_k,
                     mask=(offs_n[None, :] < split_kv_end) & (mask_d[:, None]),
@@ -737,11 +788,7 @@ def _fwd_grouped_kernel_stage1(
                     if PAGE_SIZE == 1:
                         offs_buf_kpe = kv_loc[None, :] * stride_buf_kbs + base_offs_kpe
                     else:
-                        offs_buf_kpe = (
-                            page_id[None, :] * stride_buf_kpage
-                            + tok_in_p[None, :] * stride_buf_ktok
-                            + base_offs_kpe
-                        )
+                        offs_buf_kpe = k_row_off[None, :] + base_offs_kpe
                     kpe = tl.load(
                         K_Buffer + offs_buf_kpe,
                         mask=(offs_n[None, :] < split_kv_end) & (mask_dpe[:, None]),
@@ -785,11 +832,14 @@ def _fwd_grouped_kernel_stage1(
                     if PAGE_SIZE == 1:
                         offs_buf_v = kv_loc[:, None] * stride_buf_vbs + base_offs_v
                     else:
-                        offs_buf_v = (
-                            page_id[:, None] * stride_buf_vpage
-                            + tok_in_p[:, None] * stride_buf_vtok
-                            + base_offs_v
+                        v_row_off = _paged_kv_row_offset(
+                            kv_loc,
+                            stride_buf_vpage,
+                            stride_buf_vtok,
+                            PAGE_SIZE,
+                            V_PAGE_ROWS,
                         )
+                        offs_buf_v = v_row_off[:, None] + base_offs_v
                     v = tl.load(
                         V_Buffer + offs_buf_v,
                         mask=(offs_n[:, None] < split_kv_end) & (mask_dv[None, :]),
@@ -986,6 +1036,8 @@ def _decode_grouped_att_m_fwd(
         uneven_batch=uneven_batch,
         ROTATE_BATCH=_rotate_batch(batch, uneven_batch),
         SPLIT_STRIDE=split_stride,
+        K_PAGE_ROWS=_kv_page_rows(k_buffer, page_size),
+        V_PAGE_ROWS=_kv_page_rows(v_buffer, page_size),
         **extra_kargs,
     )
 
@@ -1624,6 +1676,8 @@ def _lean_attention_decode_kernel(
     BLOCK_M: tl.constexpr,
     BLOCK_N: tl.constexpr,
     PAGE_SIZE: tl.constexpr,
+    K_PAGE_ROWS: tl.constexpr,
+    V_PAGE_ROWS: tl.constexpr,
     XCD_REMAP: tl.constexpr,
     NUM_XCDS: tl.constexpr,
     batch_size: tl.constexpr,
@@ -1788,13 +1842,11 @@ def _lean_attention_decode_kernel(
                     + offs_d[:, None]
                 )
             else:
-                page_id = kv_loc // PAGE_SIZE
-                tok_in_p = kv_loc % PAGE_SIZE
+                k_row_off = _paged_kv_row_offset(
+                    kv_loc, stride_buf_kpage, stride_buf_ktok, PAGE_SIZE, K_PAGE_ROWS
+                )
                 offs_buf_k = (
-                    page_id[None, :] * stride_buf_kpage
-                    + tok_in_p[None, :] * stride_buf_ktok
-                    + cur_kv_head * stride_buf_kh
-                    + offs_d[:, None]
+                    k_row_off[None, :] + cur_kv_head * stride_buf_kh + offs_d[:, None]
                 )
             k = tl.load(
                 K_Buffer + offs_buf_k,
@@ -1812,8 +1864,7 @@ def _lean_attention_decode_kernel(
                     )
                 else:
                     offs_buf_kpe = (
-                        page_id[None, :] * stride_buf_kpage
-                        + tok_in_p[None, :] * stride_buf_ktok
+                        k_row_off[None, :]
                         + cur_kv_head * stride_buf_kh
                         + offs_dpe[:, None]
                     )
@@ -1843,8 +1894,13 @@ def _lean_attention_decode_kernel(
                 )
             else:
                 offs_buf_v = (
-                    page_id[:, None] * stride_buf_vpage
-                    + tok_in_p[:, None] * stride_buf_vtok
+                    _paged_kv_row_offset(
+                        kv_loc,
+                        stride_buf_vpage,
+                        stride_buf_vtok,
+                        PAGE_SIZE,
+                        V_PAGE_ROWS,
+                    )[:, None]
                     + cur_kv_head * stride_buf_vh
                     + offs_dv[None, :]
                 )
@@ -2243,6 +2299,8 @@ def _decode_lean_attention_fwd(
         BLOCK_M=BLOCK_M,
         BLOCK_N=BLOCK_N,
         PAGE_SIZE=page_size,
+        K_PAGE_ROWS=_kv_page_rows(k_buffer, page_size),
+        V_PAGE_ROWS=_kv_page_rows(v_buffer, page_size),
         XCD_REMAP=XCD_REMAP,
         NUM_XCDS=NUM_XCDS,
         batch_size=batch,

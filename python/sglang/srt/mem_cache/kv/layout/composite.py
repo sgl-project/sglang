@@ -107,6 +107,52 @@ class LayerMajorRows(UnitPart):
 
 
 @dataclass(frozen=True, kw_only=True)
+class LayerMajorKVRows(UnitPart):
+    """A K row of ``k_row_bytes`` and a V row of ``v_row_bytes`` per token per
+    layer; each layer keeps its K rows of the page contiguous, then its V rows.
+    Layer ``l``'s K view is ``(pages, page_size, 1, k_row_bytes)`` and its V
+    view ``(pages, page_size, 1, v_row_bytes)``, a row apart inside a page."""
+
+    placement: ClassVar[str] = PER_PAGE
+    zero_on_handout: ClassVar[bool] = True
+
+    k_row_bytes: int
+    v_row_bytes: int
+
+    @property
+    def page_addressable(self) -> bool:
+        return True
+
+    def nbytes(self, page_size: int) -> int:
+        return self.layer_num * page_size * (self.k_row_bytes + self.v_row_bytes)
+
+    def grid(self) -> int:
+        # Readers take the page stride as a whole number of K rows and V rows.
+        return math.lcm(ROW_ALIGN_BYTES, self.k_row_bytes, self.v_row_bytes)
+
+    def views(self, raw, *, offset, spec, pages):
+        return self._rows(raw, offset=offset, spec=spec, pages=pages, value=False)
+
+    def value_views(self, raw, *, offset, spec, pages):
+        return self._rows(raw, offset=offset, spec=spec, pages=pages, value=True)
+
+    def _rows(self, raw, *, offset, spec, pages, value: bool):
+        p = spec.page_size
+        layer_bytes = p * (self.k_row_bytes + self.v_row_bytes)
+        row = self.v_row_bytes if value else self.k_row_bytes
+        first = p * self.k_row_bytes if value else 0
+        return [
+            torch.as_strided(
+                raw,
+                (pages, p, 1, row),
+                (spec.page_bytes(), row, row, 1),
+                offset + l * layer_bytes + first,
+            )
+            for l in range(self.layer_num)
+        ]
+
+
+@dataclass(frozen=True, kw_only=True)
 class PageBlobs(UnitPart):
     """One blob per page per layer, ``bytes_per_token`` per token of the page:
     layer ``l``'s view is ``(pages, page_size * bytes_per_token)``."""

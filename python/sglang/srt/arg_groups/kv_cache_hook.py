@@ -973,6 +973,11 @@ def handle_page_major_kv_layout(server_args: Any):
     # unified pool goes through this one gate (declared before the guard).
 
     cfg = resolving_view(server_args)
+    if cfg.enable_layer_major_kv_layout and not cfg.enable_unified_memory:
+        raise ValueError(
+            "--enable-layer-major-kv-layout lays out unified memory's pages; "
+            "pass --enable-unified-memory with it."
+        )
     if cfg.enable_unified_memory:
         # Unified memory relies on the scheduler's write-after-read barrier, a device
         # stream wait; on MPS (MLX included) the scheduler has no device streams.
@@ -1075,6 +1080,48 @@ def handle_page_major_kv_layout(server_args: Any):
         f"the strided conv/SSM state; got {cfg.mamba_backend!r}. Pass "
         "--mamba-backend triton."
     )
+    if cfg.enable_layer_major_kv_layout:
+        _validate_layer_major_kv_layout(server_args, backends)
+
+
+def _validate_layer_major_kv_layout(server_args: Any, backends: set) -> None:
+    """Refuse what does not read or write layer-major K/V pages: only the
+    Triton attention kernels take a page stride and a row stride from the
+    per-layer views."""
+    cfg = resolving_view(server_args)
+    flag = "--enable-layer-major-kv-layout"
+    if use_mla_backend(server_args):
+        raise ValueError(f"{flag} lays out multi-head K/V rows; MLA is not supported.")
+    tokens = cfg.layer_major_kv_page_tokens
+    if tokens <= 1:
+        raise ValueError(
+            f"{flag} groups the rows of one page by layer; "
+            f"--layer-major-kv-page-tokens must be above 1 (got {tokens})."
+        )
+    if cfg.page_size != tokens:
+        raise ValueError(
+            f"{flag} sets the page size to --layer-major-kv-page-tokens "
+            f"({tokens}); got --page-size {cfg.page_size}. Drop --page-size, or "
+            "pass the same value to both."
+        )
+    if not backends <= {"triton"}:
+        raise ValueError(
+            f"{flag} supports the Triton attention backend only; the resolved "
+            f"backends are {sorted(backends)}. Pass --attention-backend triton."
+        )
+    refused = [
+        name
+        for name, on in (
+            ("--kv-cache-dtype mxfp8", cfg.kv_cache_dtype == "mxfp8"),
+            ("speculative decoding", cfg.speculative_algorithm is not None),
+            ("PD disaggregation", cfg.disaggregation_mode != "null"),
+            ("--enable-hierarchical-cache", cfg.enable_hierarchical_cache),
+            ("--dcp-size above 1", (cfg.dcp_size or 1) > 1),
+        )
+        if on
+    ]
+    if refused:
+        raise ValueError(f"{flag} does not support: {', '.join(refused)}.")
 
 
 def validate_prefill_only_disable_kv_cache_args(server_args: Any):

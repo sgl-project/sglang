@@ -330,7 +330,7 @@ class MHAView(MHAKVView):
         self.k_buffer, self.v_buffer = k_buffer, v_buffer
         # The pages the view spans, and one page envelope's bytes (all layers).
         self.num_pages = (
-            k_buffer[0].shape[0] if k_buffer else arena.extent_entries(sub_pool)
+            dense_rows(arena, sub_pool) if k_buffer else arena.extent_entries(sub_pool)
         ) // page_size
         self.page_bytes = page_size * entry_bytes
         # Rows 0..page_size-1 are the padding sink; physical ids run to the rows.
@@ -752,6 +752,172 @@ class MHAView(MHAKVView):
                     assert cpu.shape[0] == len(chunk)
                     dst[chunk] = cpu.to(dst.device, non_blocking=True)
         current_platform.synchronize()
+
+
+class LayerMajorMHAView(MHAView):
+    """Per layer, paged ``(pages, page_size, head_num, head_dim)`` K and V
+    views of a composite sub-pool's layer-major rows: pages a unit apart, a
+    page's rows a row apart. Ids are physical token ids; readers and writers
+    take the page stride and the row stride from the views. Transfers and
+    retraction move whole units."""
+
+    def __init__(
+        self,
+        *,
+        arena: "KVArena",
+        spec,
+        geometry,
+        page_size: int,
+        model_layer_ids: Tuple[int, ...],
+        enable_alt_stream: bool = True,
+    ):
+        from sglang.srt.mem_cache.kv.decl import KV_PART
+
+        assert spec.page_size == page_size
+        assert page_size > 1, (
+            "layer-major K/V rows need a page of more than one token; the "
+            "attention kernels read a page stride only above page size 1"
+        )
+        if geometry.is_mxfp8:
+            raise ValueError("layer-major K/V rows do not store MXFP8 scales")
+        store_dtype = _store_dtype_for(geometry.kv_cache_dtype)
+        part = spec.part(KV_PART)
+        pages = dense_rows(arena, spec.name) // page_size
+        check_physical_id_bound(sub_pool=spec.name, n_rows=pages * page_size)
+        offset = spec.offsets()[KV_PART]
+        k_buffer = [
+            _head_rows(
+                rows,
+                head_num=geometry.head_num,
+                head_dim=geometry.head_dim,
+                dtype=store_dtype,
+            )
+            for rows in part.views(arena.raw, offset=offset, spec=spec, pages=pages)
+        ]
+        v_buffer = [
+            _head_rows(
+                rows,
+                head_num=geometry.head_num,
+                head_dim=geometry.v_head_dim,
+                dtype=store_dtype,
+            )
+            for rows in part.value_views(
+                arena.raw, offset=offset, spec=spec, pages=pages
+            )
+        ]
+        self._has_draft_parts = False
+        self._bind(
+            arena=arena,
+            sub_pool=spec.name,
+            k_buffer=k_buffer,
+            v_buffer=v_buffer,
+            head_num=geometry.head_num,
+            head_dim=geometry.head_dim,
+            v_head_dim=geometry.v_head_dim,
+            dtype=geometry.kv_cache_dtype,
+            page_size=page_size,
+            entry_bytes=spec.entry_bytes(),
+            model_layer_ids=tuple(model_layer_ids),
+            start_layer=0,
+            end_layer=len(model_layer_ids) - 1,
+            enable_alt_stream=enable_alt_stream,
+        )
+
+    def set_kv_buffer(
+        self,
+        layer,
+        loc_info,
+        cache_k: torch.Tensor,
+        cache_v: torch.Tensor,
+        k_scale: Optional[float] = None,
+        v_scale: Optional[float] = None,
+        layer_id_override: Optional[int] = None,
+        dcp_kv_mask: Optional[torch.Tensor] = None,
+    ) -> None:
+        """Stores one layer's K and V rows at physical ids ``loc_info``."""
+        from sglang.kernels.ops.kvcache.paged_kv_store import store_kv_rows_paged
+
+        loc, _, _ = unwrap_write_loc(loc_info)
+        if not write_loc_is_physical(loc_info):
+            raise ValueError(
+                "set_kv_buffer (layer-major MHA view): write loc is not marked "
+                "physical. Hand the view KVWriteLoc(loc, physical=True) with ids "
+                "in its sub-pool's space."
+            )
+        if dcp_kv_mask is not None:
+            raise NotImplementedError("layer-major K/V rows do not take DCP KV masks")
+        maybe_detect_oob(
+            loc, 0, self.size + self.page_size, "set_kv_buffer (layer-major MHA view)"
+        )
+        layer_id = (
+            layer_id_override if layer_id_override is not None else layer.layer_id
+        )
+        if cache_k.dtype != self.dtype:
+            if k_scale is not None:
+                cache_k.div_(k_scale)
+            if v_scale is not None:
+                cache_v.div_(v_scale)
+            cache_k = cache_k.to(self.dtype)
+            cache_v = cache_v.to(self.dtype)
+        if self.store_dtype != self.dtype:
+            cache_k = cache_k.view(self.store_dtype)
+            cache_v = cache_v.view(self.store_dtype)
+        store_kv_rows_paged(
+            k=cache_k,
+            v=cache_v,
+            k_buffer=self.k_buffer[layer_id - self.start_layer],
+            v_buffer=self.v_buffer[layer_id - self.start_layer],
+            loc=loc,
+        )
+
+    def set_kv_buffer_prefix_valid(self, *args, **kwargs):
+        raise NotImplementedError(
+            "layer-major K/V rows have no prefix-commit write; write them "
+            "through set_kv_buffer"
+        )
+
+    # -- whole units --
+
+    def host_layout(self):
+        from sglang.srt.mem_cache.kv.layout.page import page_envelope_host_layout
+
+        return page_envelope_host_layout(
+            self._arena,
+            self._sub_pool_name,
+            self.size
+            if self.host_capacity_tokens is None
+            else self.host_capacity_tokens,
+            self.page_size,
+        )
+
+    def get_device_pool_infos(self):
+        raise NotImplementedError(
+            "a composite unit is moved whole: use its page envelope"
+        )
+
+    def get_cpu_copy(self, indices, mamba_indices=None, req_pool_index=None):
+        raise NotImplementedError(
+            "retraction backs a unified pool up by whole units in its arena"
+        )
+
+    def load_cpu_copy(self, *args, **kwargs):
+        raise NotImplementedError(
+            "retraction backs a unified pool up by whole units in its arena"
+        )
+
+
+def _head_rows(
+    rows: torch.Tensor, *, head_num: int, head_dim: int, dtype: torch.dtype
+) -> torch.Tensor:
+    """``(pages, page_size, 1, row_bytes)`` bytes as ``(pages, page_size,
+    head_num, head_dim)`` of ``dtype``, on the same page and row strides."""
+    typed = rows.view(dtype)
+    assert typed.shape[-1] == head_num * head_dim, (typed.shape, head_num, head_dim)
+    return typed.as_strided(
+        (typed.shape[0], typed.shape[1], head_num, head_dim),
+        (typed.stride(0), typed.stride(1), head_dim, 1),
+        typed.storage_offset(),
+    )
 
 
 class DraftMHAView(MHAView):

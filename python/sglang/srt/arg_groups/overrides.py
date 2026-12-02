@@ -1717,6 +1717,8 @@ def _deterministic_aiter_prefill_page_size(view: Any) -> dict:
 def _page_size_default(view: Any) -> dict:
     if view.page_size is not None:
         return {}
+    if view.enable_layer_major_kv_layout:
+        return {"page_size": view.layer_major_kv_page_tokens}
 
     # SHUFFLE 5D vectorized KV layout (aiter backend + pa_decode_gluon)
     # is tuned for and prefers page_size=64 — making it the default

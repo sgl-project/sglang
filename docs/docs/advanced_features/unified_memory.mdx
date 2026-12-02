@@ -99,6 +99,8 @@ python3 -m sglang.launch_server \
 | `--swa-full-tokens-ratio` | Sets the window sub-pools' sizing target relative to full attention. It is a boot target, not a partition. |
 | `--mamba-full-memory-ratio`, `--max-mamba-cache-size` | Set the state sub-pool's boot target: a share of the arena, or an explicit slot count. The arena may give state more slots at run time. |
 | `--radix-eviction-policy joint_lru` | On full/SWA hybrids with exactly one window sub-pool and no state sub-pool, evicts full-attention and window KV in one shared least-recently-used order; elsewhere, several windows included, each component is evicted in its own least-recently-used order. See [radix eviction policies](/docs/advanced_features/radix_eviction_policy). |
+| `--enable-layer-major-kv-layout` | Groups the rows inside each KV page by layer instead of by token. See [Layer-major KV pages](#layer-major-kv-pages). |
+| `--layer-major-kv-page-tokens` | Tokens per page under `--enable-layer-major-kv-layout` (default 64). It sets `--page-size`. |
 | `SGLANG_DISABLE_LAZY_COMPACTION` | Must stay unset: unified memory requires lazy compaction and refuses to start with it set. |
 | `SGLANG_LAZY_COMPACTION_MAX_MOVES_PER_CALL` | Caps the page moves of one opportunistic compaction pass per band, so a large backlog does not stall the scheduler loop. Urgent compaction is uncapped. |
 | `SGLANG_LOG_LAZY_COMPACTION_STATS`, `SGLANG_LOG_LAZY_COMPACTION_STATS_INTERVAL_SEC` | Log per-sub-pool compaction statistics periodically. |
@@ -106,6 +108,32 @@ python3 -m sglang.launch_server \
 | `SGLANG_ENABLE_POST_CAPTURE_KV_SIZING` | Sizes the arena after CUDA-graph capture and grows its backing in place (CUDA only). |
 
 A prompt that cannot fit even an otherwise empty arena is aborted at admission with `Request prompt exceeds the KV memory budget`. The memory clip and admission price a request with the same demand model (`ChainAllocator.max_new_tokens_for_memory`). On a model with sliding-window and Mamba layers whose cache keeps state checkpoints, its window bound assumes the checkpoints advance; when no tracking or replacement state slot is free, a request can hold more window rows than it was priced for, so passing the clip does not guarantee that its chunks finish (see [Known limitations](#known-limitations)).
+
+## Layer-major KV pages
+
+By default a KV page is `--page-size` token entries back to back, and each entry holds every layer's K and V rows for one token. One layer's rows for consecutive tokens are therefore a whole entry apart.
+
+`--enable-layer-major-kv-layout` keeps the page as the unit the arena allocates, moves and transfers, and changes only the order of rows inside it: each layer keeps its K rows for the page's tokens together, then its V rows.
+
+```text
+default page:      [ token 0: K0 V0 K1 V1 ... ][ token 1: K0 V0 K1 V1 ... ] ...
+layer-major page:  [ layer 0: K x page | V x page ][ layer 1: K x page | V x page ] ...
+```
+
+Requirements and limits:
+
+- A page of `--layer-major-kv-page-tokens` tokens (default 64, above 1). The flag sets `--page-size`; passing `--page-size` with another value is refused. A request's last page is allocated whole, so up to one page less a token of it stays unused per sub-pool, and the prefix cache shares whole pages.
+- Multi-head attention models with the Triton attention backend (full-attention and sliding-window sub-pools). MLA models keep their own layouts.
+- Refused at startup: MXFP8 KV cache, speculative decoding, PD disaggregation, hierarchical cache and `--dcp-size` above 1.
+
+```bash
+python3 -m sglang.launch_server \
+  --model-path MODEL_PATH \
+  --attention-backend triton \
+  --enable-unified-memory \
+  --enable-layer-major-kv-layout \
+  --layer-major-kv-page-tokens 64
+```
 
 ## Interaction with other features
 

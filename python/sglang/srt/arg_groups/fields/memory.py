@@ -86,6 +86,22 @@ class Memory(msgspec.Struct):
         "instead of one buffer per layer. Implied by --enable-unified-memory, "
         "and currently supported only with it.",
     ] = False
+    enable_layer_major_kv_layout: A[
+        bool,
+        "Under --enable-unified-memory, lay each KV page of a multi-head "
+        "attention model out layer by layer (a layer's K rows of the page, "
+        "then its V rows) instead of token by token, so one layer's rows of "
+        "consecutive tokens are adjacent. The page holds "
+        "--layer-major-kv-page-tokens tokens. Needs the Triton attention "
+        "backend; the unsupported features are refused at startup.",
+    ] = False
+    layer_major_kv_page_tokens: A[
+        int,
+        "Tokens per KV page under --enable-layer-major-kv-layout: it sets "
+        "--page-size, which must not be passed with another value. Memory is "
+        "handed out in whole pages, so a request leaves up to one page less a "
+        "token unused per sub-pool.",
+    ] = 64
     enable_unified_memory: A[
         bool,
         "Replace the statically-partitioned hybrid-model pools (full-attn KV + "
