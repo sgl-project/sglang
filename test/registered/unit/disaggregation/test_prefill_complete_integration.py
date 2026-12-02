@@ -311,7 +311,7 @@ class TestAllocationIntegration(CustomTestCase):
             self.assertEqual(receiver.poll(), KVPoll.Failed)
         self.prefill.close_bootstrap_notify_worker()
 
-    def test_room_registration_conflict_does_not_emit_pre_sender_marker(self):
+    def test_room_registration_conflict_rejects_second_receiver_only(self):
         first = self.receiver(room=200)
         second_mgr = self.manager("decode", 4)
         self.endpoints[("decode", 4)] = second_mgr
@@ -319,9 +319,6 @@ class TestAllocationIntegration(CustomTestCase):
         self.flush()
         self.assertEqual(first.poll(), KVPoll.Bootstrapping)
         self.assertEqual(conflict.poll(), KVPoll.Failed)
-        with self.assertRaises(Exception) as ctx:
-            conflict.failure_exception()
-        self.assertNotIn("PD_PREFILL_BOOTSTRAP_FAILED:", str(ctx.exception))
 
     def test_owned_room_fail_before_sender_does_not_emit_marker(self):
         sender, receiver = self.sender(room=201), self.receiver(room=201)

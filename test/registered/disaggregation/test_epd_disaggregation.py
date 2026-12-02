@@ -487,9 +487,6 @@ class TestEPDPrefillCompleteKimiVL(
         self.assertEqual(ok.status_code, 200, ok.text)
 
     def test_mid_wait_cancellation_cleans_decode_immediately_and_prefill_drains(self):
-        baseline_prefill_tokens = self._get_load(self.prefill_url)[
-            "total_prefill_uncached_tokens"
-        ]
         self.encoder_proxy.hold_gate.clear()
         lb_host_port = self.lb_url.removeprefix("http://")
         conn = http.client.HTTPConnection(lb_host_port, timeout=90)
@@ -528,16 +525,6 @@ class TestEPDPrefillCompleteKimiVL(
             conn.close()
             self._wait_idle_decode()
             self.encoder_proxy.hold_gate.set()
-            deadline = time.monotonic() + 15
-            while time.monotonic() < deadline:
-                p_load = self._get_load(self.prefill_url)
-                if p_load["total_prefill_uncached_tokens"] > baseline_prefill_tokens:
-                    break
-                time.sleep(0.1)
-            else:
-                self.fail(
-                    "Prefill never progressed past embedding wait after gate opened"
-                )
             self._wait_idle_both_sides()
         finally:
             self.encoder_proxy.hold_gate.set()

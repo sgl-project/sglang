@@ -341,16 +341,14 @@ async fn dispatch<T: Transport>(
         response_load_guards,
         &metrics,
         expiration_token.clone(),
-        stream_abort.clone(),
+        stream_abort,
         decode_slot,
     );
     // A logprob merge needs prefill's body, so it waits for prefill too.
     let wait_for_prefill = ctx.config.proxy.stream_after_prefill || request.merges_input_logprobs;
     let dispatch = async {
         match prefill_task {
-            Some((task, prefill)) => {
-                forward_pd::<T>(task, prefill, response, wait_for_prefill, stream_abort).await
-            }
+            Some((task, prefill)) => forward_pd(task, prefill, response, wait_for_prefill).await,
             None => (response.await, None, None),
         }
     };
@@ -489,54 +487,6 @@ trait Transport: Clone + Send + Sync + 'static {
         path: &'static str,
         leg: Leg,
     ) -> impl Future<Output = PrefillOutcome<Self::Response>> + Send;
-
-    /// Returns `(response, true)` only when decode failed specifically due to a
-    /// propagated pre-sender prefill bootstrap failure (JSON 500 or first SSE
-    /// error frame carrying `PD_PREFILL_BOOTSTRAP_FAILED:`), replaying any
-    /// peeked bytes without buffering the rest of a healthy stream.
-    fn inspect_prefill_bootstrap_failure(
-        response: Self::Response,
-    ) -> impl Future<Output = (Self::Response, bool)> + Send;
-}
-
-const PREFILL_BOOTSTRAP_FAILURE_MARKER: &str = "PD_PREFILL_BOOTSTRAP_FAILED:";
-
-fn json_error_has_bootstrap_marker(bytes: &[u8]) -> bool {
-    let Ok(val) = serde_json::from_slice::<serde_json::Value>(bytes) else {
-        return false;
-    };
-    let native_abort_msg = val.pointer("/meta_info/finish_reason").and_then(|fr| {
-        let is_abort = fr.get("type").and_then(|v| v.as_str()) == Some("abort");
-        let is_500 = fr.get("status_code").and_then(|v| v.as_u64()) == Some(500);
-        if is_abort && is_500 {
-            fr.get("message").and_then(|v| v.as_str())
-        } else {
-            None
-        }
-    });
-    let msg = val
-        .pointer("/error/message")
-        .and_then(|v| v.as_str())
-        .or_else(|| val.get("message").and_then(|v| v.as_str()))
-        .or_else(|| val.get("detail").and_then(|v| v.as_str()))
-        .or(native_abort_msg);
-    msg.is_some_and(|m| m.contains(PREFILL_BOOTSTRAP_FAILURE_MARKER))
-}
-
-fn first_sse_event_has_bootstrap_marker(buf: &[u8]) -> bool {
-    if !sse::has_error_event(buf) {
-        return false;
-    }
-    let text = String::from_utf8_lossy(buf);
-    for line in text.lines() {
-        let Some(data) = line.strip_prefix("data:") else {
-            continue;
-        };
-        if json_error_has_bootstrap_marker(data.trim().as_bytes()) {
-            return true;
-        }
-    }
-    false
 }
 
 /// One worker's request: the HTTP body, and the same additions as typed fields.
@@ -643,96 +593,6 @@ impl Transport for Http {
             )
             .await;
         prefill_outcome(result).await
-    }
-
-    async fn inspect_prefill_bootstrap_failure(response: Self::Response) -> (Self::Response, bool) {
-        if response.status() == StatusCode::INTERNAL_SERVER_ERROR {
-            let (parts, body) = response.into_parts();
-            let mut stream = body.into_data_stream();
-            let mut peeked: Vec<Bytes> = Vec::new();
-            let mut buf: Vec<u8> = Vec::new();
-            let mut exceeded = false;
-
-            while let Some(next) = stream.next().await {
-                match next {
-                    Ok(chunk) => {
-                        if buf.len().saturating_add(chunk.len()) > 64 * 1024 {
-                            peeked.push(chunk);
-                            exceeded = true;
-                            break;
-                        }
-                        buf.extend_from_slice(&chunk);
-                        peeked.push(chunk);
-                    }
-                    Err(err) => {
-                        let prefix = futures::stream::iter(peeked.into_iter().map(Ok));
-                        let tail = futures::stream::once(async move { Err(err) }).chain(stream);
-                        return (
-                            Response::from_parts(parts, Body::from_stream(prefix.chain(tail))),
-                            false,
-                        );
-                    }
-                }
-            }
-            if exceeded {
-                let replayed = futures::stream::iter(peeked.into_iter().map(Ok)).chain(stream);
-                return (
-                    Response::from_parts(parts, Body::from_stream(replayed)),
-                    false,
-                );
-            }
-            let matched = json_error_has_bootstrap_marker(&buf);
-            return (Response::from_parts(parts, Body::from(buf)), matched);
-        }
-
-        let is_sse = response.status().is_success()
-            && response
-                .headers()
-                .get(CONTENT_TYPE)
-                .and_then(|v| v.to_str().ok())
-                .is_some_and(|ct| ct.to_ascii_lowercase().starts_with("text/event-stream"));
-        if !is_sse {
-            return (response, false);
-        }
-
-        let (parts, body) = response.into_parts();
-        let mut stream = body.into_data_stream();
-        let mut peeked: Vec<Bytes> = Vec::new();
-        let mut buf: Vec<u8> = Vec::new();
-        let mut matched = false;
-
-        while let Some(next) = stream.next().await {
-            match next {
-                Ok(chunk) => {
-                    buf.extend_from_slice(&chunk);
-                    peeked.push(chunk);
-                    if buf.windows(2).any(|w| w == b"\n\n")
-                        || buf.windows(4).any(|w| w == b"\r\n\r\n")
-                        || buf.len() >= 64 * 1024
-                    {
-                        matched = first_sse_event_has_bootstrap_marker(&buf);
-                        break;
-                    }
-                }
-                Err(err) => {
-                    let prefix = futures::stream::iter(peeked.into_iter().map(Ok));
-                    let tail = futures::stream::once(async move { Err(err) }).chain(stream);
-                    return (
-                        Response::from_parts(parts, Body::from_stream(prefix.chain(tail))),
-                        false,
-                    );
-                }
-            }
-        }
-        if !matched && !buf.is_empty() && buf.len() < 64 * 1024 {
-            matched = first_sse_event_has_bootstrap_marker(&buf);
-        }
-
-        let replayed = futures::stream::iter(peeked.into_iter().map(Ok)).chain(stream);
-        (
-            Response::from_parts(parts, Body::from_stream(replayed)),
-            matched,
-        )
     }
 }
 
@@ -866,10 +726,6 @@ impl Transport for Grpc {
         PrefillOutcome::Failed(Err(ApiError::PrefillFailed {
             status: Some(status),
         }))
-    }
-
-    async fn inspect_prefill_bootstrap_failure(response: Self::Response) -> (Self::Response, bool) {
-        (response, false)
     }
 }
 
@@ -1088,29 +944,20 @@ struct Blame {
 /// Returns decode's response as soon as decode answers, or with
 /// `wait_for_prefill` once prefill also completes, unless prefill fails
 /// first; then prefill's failure is returned along with the blamed prefill.
-/// If decode fails first while prefill is still running, holds decode's failure
-/// until prefill resolves so a prefill client error (e.g. encoder 400) is not
-/// masked as a retryable decode 500.
-async fn forward_pd<T: Transport>(
-    mut task: tokio::task::JoinHandle<PrefillOutcome<T::Response>>,
+/// Prefill's body comes along when prefill completed before the return.
+async fn forward_pd<R>(
+    mut task: tokio::task::JoinHandle<PrefillOutcome<R>>,
     prefill: Arc<Worker>,
-    decode: impl Future<Output = Result<T::Response, ApiError>>,
+    decode: impl Future<Output = Result<R, ApiError>>,
     wait_for_prefill: bool,
-    stream_abort: CancellationToken,
-) -> (Result<T::Response, ApiError>, Option<Blame>, Option<Bytes>) {
+) -> (Result<R, ApiError>, Option<Blame>, Option<Bytes>) {
     // Set on decode's first poll, which is where `forward_to_response_worker`
     // begins and the request reaches the worker. Read from the same task, so
     // `Relaxed` needs no ordering beyond what the select already gives.
     let dispatched = AtomicBool::new(false);
     let decode = async {
         dispatched.store(true, Ordering::Relaxed);
-        match decode.await {
-            Ok(resp) => {
-                let (resp, matched) = T::inspect_prefill_bootstrap_failure(resp).await;
-                (Ok(resp), matched)
-            }
-            Err(err) => (Err(err), false),
-        }
+        decode.await
     };
     let mut decode = std::pin::pin!(decode);
     let blame = |prefill| {
@@ -1126,25 +973,14 @@ async fn forward_pd<T: Transport>(
             outcome = &mut task => return match outcome {
                 Ok(PrefillOutcome::Completed(body)) => match held {
                     Some(response) => (response, None, body),
-                    None => (decode.await.0, None, body),
+                    None => (decode.await, None, body),
                 },
                 Ok(PrefillOutcome::Failed(failure)) => (failure, blame(prefill), None),
-                Err(_) => match held {
-                    Some(response) => (response, None, None),
-                    None => (Err(ApiError::PrefillFailed { status: None }), blame(prefill), None),
-                },
+                Err(_) => (Err(ApiError::PrefillFailed { status: None }), blame(prefill), None),
             },
             // Dropping the handle leaves prefill running.
-            (response, is_bootstrap_fail) = &mut decode, if held.is_none() => {
-                if is_bootstrap_fail || stream_abort.is_cancelled() {
-                    held = Some(response);
-                    continue;
-                }
-                let decode_fast_fail = matches!(
-                    dispatch_outcome::<T>(&response),
-                    RequestOutcome::Error | RequestOutcome::Backpressure
-                );
-                if decode_fast_fail || !wait_for_prefill {
+            response = &mut decode, if held.is_none() => {
+                if !wait_for_prefill {
                     return (response, None, None);
                 }
                 held = Some(response);
@@ -1420,125 +1256,12 @@ mod tests {
                 PrefillOutcome::Completed(Some(Bytes::from_static(b"p")))
             });
             let decode = async { Ok(Response::new(Body::empty())) };
-            let (response, blame, body) = forward_pd::<Http>(
-                task,
-                Arc::clone(&prefill),
-                decode,
-                wait,
-                CancellationToken::new(),
-            )
-            .await;
+            let (response, blame, body) =
+                forward_pd(task, Arc::clone(&prefill), decode, wait).await;
             assert!(response.is_ok() && blame.is_none());
             assert_eq!(done.load(Ordering::SeqCst), wait);
             assert_eq!(body, wait.then(|| Bytes::from_static(b"p")));
         }
-    }
-
-    #[tokio::test]
-    async fn decode_500_first_waits_for_prefill_400_client_error() {
-        let prefill = Arc::new(Worker::new(WorkerSpec {
-            mode: WorkerMode::Prefill,
-            ..Default::default()
-        }));
-        let task = tokio::spawn(async move {
-            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-            let mut bad = Response::new(Body::from("bad image"));
-            *bad.status_mut() = axum::http::StatusCode::BAD_REQUEST;
-            PrefillOutcome::Failed(Ok(bad))
-        });
-        let decode = async {
-            let body = serde_json::json!({
-                "error": {
-                    "message": "Decode handshake failed with PD_PREFILL_BOOTSTRAP_FAILED: Prefill bootstrap failed",
-                    "type": "server_error",
-                    "code": 500
-                }
-            })
-            .to_string();
-            let mut err = Response::new(Body::from(body));
-            *err.status_mut() = axum::http::StatusCode::INTERNAL_SERVER_ERROR;
-            Ok(err)
-        };
-        let (response, blame, _body) = forward_pd::<Http>(
-            task,
-            Arc::clone(&prefill),
-            decode,
-            false,
-            CancellationToken::new(),
-        )
-        .await;
-        let resp = response.unwrap();
-        assert_eq!(resp.status(), axum::http::StatusCode::BAD_REQUEST);
-        assert!(blame.is_some());
-        assert!(matches!(
-            dispatch_outcome::<Http>(&Ok(resp)),
-            RequestOutcome::ClientError
-        ));
-    }
-
-    #[tokio::test]
-    async fn decode_stream_sse_bootstrap_error_first_waits_for_prefill_400() {
-        let prefill = Arc::new(Worker::new(WorkerSpec {
-            mode: WorkerMode::Prefill,
-            ..Default::default()
-        }));
-        let task = tokio::spawn(async move {
-            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-            let mut bad = Response::new(Body::from("bad image"));
-            *bad.status_mut() = axum::http::StatusCode::BAD_REQUEST;
-            PrefillOutcome::Failed(Ok(bad))
-        });
-        let decode = async {
-            let sse_err = "data: {\"error\":{\"message\":\"Decode handshake failed with PD_PREFILL_BOOTSTRAP_FAILED: Prefill bootstrap failed\",\"type\":\"server_error\",\"code\":500}}\n\n";
-            let mut resp = Response::new(Body::from(sse_err));
-            *resp.status_mut() = axum::http::StatusCode::OK;
-            resp.headers_mut()
-                .insert(CONTENT_TYPE, HeaderValue::from_static("text/event-stream"));
-            Ok(resp)
-        };
-        let (response, blame, _body) = forward_pd::<Http>(
-            task,
-            Arc::clone(&prefill),
-            decode,
-            false,
-            CancellationToken::new(),
-        )
-        .await;
-        let resp = response.unwrap();
-        assert_eq!(resp.status(), axum::http::StatusCode::BAD_REQUEST);
-        assert!(blame.is_some());
-    }
-
-    #[tokio::test]
-    async fn decode_503_returns_immediately_without_waiting_for_prefill() {
-        let prefill = Arc::new(Worker::new(WorkerSpec {
-            mode: WorkerMode::Prefill,
-            ..Default::default()
-        }));
-        let finished = Arc::new(AtomicBool::new(false));
-        let finished_flag = Arc::clone(&finished);
-        let task = tokio::spawn(async move {
-            tokio::time::sleep(std::time::Duration::from_millis(500)).await;
-            finished_flag.store(true, Ordering::SeqCst);
-            PrefillOutcome::Completed(None)
-        });
-        let decode = async {
-            let mut err = Response::new(Body::from("overloaded"));
-            *err.status_mut() = axum::http::StatusCode::SERVICE_UNAVAILABLE;
-            Ok(err)
-        };
-        let (response, blame, _body) = forward_pd::<Http>(
-            task,
-            Arc::clone(&prefill),
-            decode,
-            true,
-            CancellationToken::new(),
-        )
-        .await;
-        let resp = response.unwrap();
-        assert_eq!(resp.status(), axum::http::StatusCode::SERVICE_UNAVAILABLE);
-        assert!(blame.is_none());
-        assert!(!finished.load(Ordering::SeqCst));
     }
 
     fn sse(events: &[&str]) -> Result<Response<Body>, ApiError> {

@@ -942,35 +942,21 @@ class CommonKVManager(BaseKVManager):
         if self._send_records is not None:
             self._send_records.pop(bootstrap_room, None)
 
-    _PRE_SENDER_FAILURE_REASON = "PD_PREFILL_BOOTSTRAP_FAILED: Prefill bootstrap failed"
-
-    def _notify_bootstrap(
-        self,
-        room: int,
-        notification: BootstrapNotification,
-        failure_reason: Optional[str] = None,
-    ) -> None:
+    def _notify_bootstrap(self, room: int, notification: BootstrapNotification) -> None:
         if notification is None:
             return
         endpoints, failed = notification
-        if failed and failure_reason is None and self.deferred_bootstrap is not None:
-            failure_reason = self.deferred_bootstrap.failure_reason_for(room, endpoints)
         # Use the normal status channel; readiness does not authorize writes.
         # No room-table lock is held while sending to a potentially dead peer.
         self.send_kv_status_message(
             targets=endpoints,
             bootstrap_room=room,
             status=KVPoll.Failed if failed else KVPoll.WaitingForInput,
-            failure_reason=(failure_reason or "Prefill bootstrap failed")
-            if failed
-            else None,
+            failure_reason="Prefill bootstrap failed" if failed else None,
         )
 
     def _enqueue_bootstrap_notification(
-        self,
-        room: int,
-        notification: BootstrapNotification,
-        failure_reason: Optional[str] = None,
+        self, room: int, notification: BootstrapNotification
     ) -> None:
         if notification is None:
             return
@@ -992,10 +978,8 @@ class CommonKVManager(BaseKVManager):
                             try:
                                 if item is None:
                                     return
-                                r_id, notif, reason = item
-                                self._notify_bootstrap(
-                                    r_id, notif, failure_reason=reason
-                                )
+                                r_id, notif = item
+                                self._notify_bootstrap(r_id, notif)
                             except Exception as e:
                                 logger.warning(
                                     f"Failed to send async bootstrap notification: {e}"
@@ -1010,7 +994,7 @@ class CommonKVManager(BaseKVManager):
                     )
                     t.start()
                     self._bootstrap_notify_thread = t
-        q.put((room, notification, failure_reason))
+        q.put((room, notification))
 
     def close_bootstrap_notify_worker(self, timeout: float = 2.0) -> None:
         """Stop the async bootstrap notification worker if started."""
@@ -1025,16 +1009,8 @@ class CommonKVManager(BaseKVManager):
     def fail_before_sender(self, room: int) -> None:
         """Wake decode even if encoder failure precedes its subscription."""
         assert self.deferred_bootstrap is not None
-        notification = self.deferred_bootstrap.fail(
-            room,
-            unowned_only=True,
-            failure_reason=self._PRE_SENDER_FAILURE_REASON,
-        )
-        self._enqueue_bootstrap_notification(
-            room,
-            notification,
-            failure_reason=self._PRE_SENDER_FAILURE_REASON,
-        )
+        notification = self.deferred_bootstrap.fail(room, unowned_only=True)
+        self._enqueue_bootstrap_notification(room, notification)
 
     def _handle_bootstrap_message(self, msg: List[bytes]) -> bool:
         if self.deferred_bootstrap is None or not msg:
