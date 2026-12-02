@@ -415,6 +415,29 @@ class TestAdmissionRetryAsRatioDecays(CustomTestCase):
         self.assertEqual(s.new_token_ratio_tracker.current, 0.1)
         self.assertFalse(batch.batch_is_full)
 
+    def test_ratio_raised_to_its_floor_keeps_the_batch_closed(self):
+        s = self._scheduler(waiting=1, current=0.02)
+        batch = SimpleNamespace(batch_is_full=True)
+        self._decay(s, batch, 1)
+        self.assertEqual(s.new_token_ratio_tracker.current, 0.1)
+        self.assertTrue(batch.batch_is_full)
+
+    def test_decay_reopens_each_pipeline_microbatch(self):
+        # The last ratio decrease may happen on a batch already open.
+        for current, steps, first_full in (
+            (0.7, ADMISSION_RETRY_DECAY_STEPS, True),
+            (0.1005, 1, False),
+        ):
+            with self.subTest(current=current):
+                s = self._scheduler(waiting=1, current=current)
+                s.running_mbs = [
+                    ScheduleBatch(reqs=[_Req(holds_row=True)], batch_is_full=full)
+                    for full in (first_full, True)
+                ]
+                for step in range(steps):
+                    self._decay(s, s.running_mbs[step % 2], 1)
+                self.assertFalse(any(batch.batch_is_full for batch in s.running_mbs))
+
 
 if __name__ == "__main__":
     unittest.main()

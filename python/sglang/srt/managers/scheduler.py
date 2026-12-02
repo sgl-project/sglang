@@ -471,8 +471,7 @@ TEST_RETRACT_NO_PREFILL_BS = envs.SGLANG_TEST_RETRACT_NO_PREFILL_BS.get()
 
 STEP_MAX_US = 2_000_000
 
-# Decode steps between admission retries while a batch closed by NO_TOKEN has
-# requests waiting and the new token ratio is still decaying.
+# Ratio decreases between admission retries while requests are waiting.
 ADMISSION_RETRY_DECAY_STEPS = 16
 # Min wall-clock between load publishes on the stalled no-batch path, which
 # spins on_idle without sleeping. Bounds the O(queue) get_loads for both the
@@ -5239,7 +5238,7 @@ class Scheduler(
         ]
 
     def _decay_new_token_ratio(self, batch: ScheduleBatch) -> None:
-        """Decay the ratio and let a batch closed by NO_TOKEN retry admission.
+        """Decay the ratio and let closed batches retry admission.
 
         The reservation for running requests shrinks with the ratio, so the
         budget that refused a waiting request grows while no request leaves.
@@ -5247,11 +5246,8 @@ class Scheduler(
         tracker = self.new_token_ratio_tracker
         before = tracker.current
         tracker.decay_step()
-        if (
-            not batch.batch_is_full
-            or len(self.waiting_queue) == 0
-            or tracker.current == before
-        ):
+        # After a retraction the step can raise the ratio to its floor.
+        if len(self.waiting_queue) == 0 or tracker.current >= before:
             self.decays_since_admission_retry = 0
             return
         self.decays_since_admission_retry += 1
@@ -5261,6 +5257,9 @@ class Scheduler(
         ):
             self.decays_since_admission_retry = 0
             batch.batch_is_full = False
+            # PP microbatches share the ratio but have separate admission gates.
+            for microbatch in getattr(self, "running_mbs", ()):
+                microbatch.batch_is_full = False
 
     def update_running_batch(self, batch: ScheduleBatch) -> Optional[ScheduleBatch]:
         """Update the running decoding batch in place; None skips decode this step."""
