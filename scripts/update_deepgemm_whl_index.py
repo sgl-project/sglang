@@ -11,23 +11,9 @@ import re
 SUPPORTED_CUDA_VERSIONS = ["134"]
 
 
-def ensure_root_link(cuda_root):
-    # The cu<version>/index.html root must list the package for pip to find it.
-    root_index = cuda_root / "index.html"
-    link = '<a href="sgl-deep-gemm/">sgl-deep-gemm</a>'
-    lines = root_index.read_text().splitlines() if root_index.exists() else []
-    if link in lines:
-        return
-    doctype = [line for line in lines if line.startswith("<!DOCTYPE")]
-    anchors = [line for line in lines if line.startswith("<a ")]
-    content = [*(doctype or ["<!DOCTYPE html>"]), *sorted({*anchors, link})]
-    root_index.write_text("\n".join(content) + "\n")
-
-
 def update_wheel_index(cuda_version, wheel_dir):
     index_dir = pathlib.Path(f"sgl-whl/cu{cuda_version}/sgl-deep-gemm")
     index_dir.mkdir(exist_ok=True, parents=True)
-    ensure_root_link(index_dir.parent)
     base_url = "https://github.com/sgl-project/whl/releases/download"
 
     suffix = f"+cu{cuda_version}"
