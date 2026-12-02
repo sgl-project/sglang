@@ -21,6 +21,7 @@ from sglang.srt.layers.dp_attention import (
     get_dp_global_num_tokens,
     get_is_extend_in_batch,
 )
+from sglang.srt.layers.moe.topk import megamoe_routing, megamoe_topk_masks_padded_rows
 from sglang.srt.layers.moe.utils import get_moe_a2a_backend
 from sglang.srt.model_executor.runner import get_is_capture_mode
 from sglang.srt.runtime_context import get_flags, get_parallel
@@ -538,17 +539,22 @@ def _run_mega_routed(
     if num_tokens:
         router_logits = moe.gate(hidden_states, forward_batch=forward_batch)
         topk_kwargs = {"input_ids": input_ids_global} if moe.is_hash else {}
-        topk_output = moe.topk(
-            hidden_states,
-            router_logits,
-            **topk_kwargs,
-        )
+        with megamoe_routing():
+            topk_output = moe.topk(hidden_states, router_logits, **topk_kwargs)
+            topk_masked_padded_rows = (
+                not moe.is_hash
+                and megamoe_topk_masks_padded_rows(moe.topk.topk_config)
+            )
         x_in = hidden_states
         topk_ids = topk_output.topk_ids.to(torch.int32)
         topk_weights = topk_output.topk_weights.to(torch.float32)
         num_token_non_padded, _ = moe.topk.routing_inputs()
         # gfx1250 dispatch sends each id to its owner rank and has no sentinel.
-        if not _is_gfx1250 and num_token_non_padded is not None:
+        if (
+            not _is_gfx1250
+            and num_token_non_padded is not None
+            and not topk_masked_padded_rows
+        ):
             _fill_padded_rows(
                 topk_ids,
                 num_token_non_padded,

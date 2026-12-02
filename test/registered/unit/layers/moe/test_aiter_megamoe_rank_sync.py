@@ -1,11 +1,15 @@
 import sys
+from contextlib import nullcontext
 from types import SimpleNamespace
 
 import pytest
 import torch
 
+from sglang.srt.layers.moe import topk as topk_module
 from sglang.srt.layers.moe.mega_moe_flydsl import _row_bound_kwargs
+from sglang.srt.layers.moe.topk import TopKConfig
 from sglang.srt.layers.moe.utils import MoeA2ABackend
+from sglang.srt.runtime_context import get_context, get_flags
 from sglang.test.ci.ci_register import register_cpu_ci
 
 register_cpu_ci(est_time=11, suite="base-a-test-cpu")
@@ -308,6 +312,133 @@ def test_overlap_follows_the_route_of_the_plan_the_call_runs(
     mega.forward_mega_moe(moe, torch.zeros(4, _FLASH[0]))
     assert seen["fused_route"] is fused
     assert seen["plan"] == (op, 8192, {"max_tokens": counts[0]})
+
+
+@pytest.mark.parametrize(
+    "a2a_backend, in_mega, recorder_mode, remap, padded",
+    [
+        # MegaMoE drops the out-of-range id 8.
+        (MoeA2ABackend.MEGAMOE, True, None, False, "dropped"),
+        # A remap table, the recorder or another consumer needs in-range ids.
+        (MoeA2ABackend.MEGAMOE, True, "stat", False, "zeroed"),
+        (MoeA2ABackend.MEGAMOE, True, None, True, "zeroed"),
+        (MoeA2ABackend.NONE, True, None, False, "zeroed"),
+        # A megamoe-backend layer falling back to the fused MoE.
+        (MoeA2ABackend.MEGAMOE, False, None, False, "zeroed"),
+    ],
+)
+def test_hip_megamoe_padded_rows_leave_topk_with_a_dropped_id(
+    monkeypatch, a2a_backend, in_mega, recorder_mode, remap, padded
+):
+    monkeypatch.setattr(topk_module, "_is_cuda", False)
+    monkeypatch.setattr(topk_module, "_is_hip", True)
+    monkeypatch.setattr(topk_module, "_is_gfx1250", False)
+    monkeypatch.setattr(topk_module, "_skip_hip_pad_mask", False)
+    monkeypatch.setattr(topk_module, "is_expert_remapping_enabled", lambda: remap)
+    monkeypatch.setattr(topk_module, "topk_ids_logical_to_physical", lambda ids, _: ids)
+    config = get_context().override_server_args(
+        expert_distribution_recorder_mode=recorder_mode
+    )
+    config.install()
+    ids = torch.tensor([[3, 1], [2, 5], [7, 6]], dtype=torch.int32)
+    weights = torch.tensor([[0.6, 0.4], [0.7, 0.3], [0.9, 0.1]])
+    try:
+        with (
+            get_flags().moe.override(a2a_backend=a2a_backend),
+            topk_module.megamoe_routing() if in_mega else nullcontext(),
+        ):
+            out_ids, out_weights, _ = topk_module._post_process_topk_ids(
+                ids.clone(),
+                weights.clone(),
+                topk_config=TopKConfig(top_k=2),
+                router_logits=torch.zeros(3, 8),
+                layer_id=0,
+                num_token_non_padded=torch.tensor(1),
+            )
+    finally:
+        config.restore()
+    assert out_ids[:1].tolist() == ids[:1].tolist()
+    torch.testing.assert_close(out_weights[:1], weights[:1])
+    if padded == "zeroed":
+        assert out_ids[1:].tolist() == [[0, 0], [0, 0]]
+        assert not out_weights[1:].any()
+        return
+    assert out_ids[1:].tolist() == [[8, 8], [8, 8]]
+    torch.testing.assert_close(out_weights[1:], weights[1:])
+
+
+def test_gfx1250_megamoe_keeps_in_range_padded_ids(monkeypatch):
+    # MegaMoEGfx1250's dispatch has no dropped id.
+    monkeypatch.setattr(topk_module, "_is_hip", True)
+    monkeypatch.setattr(topk_module, "_is_gfx1250", True)
+    with (
+        get_flags().moe.override(a2a_backend=MoeA2ABackend.MEGAMOE),
+        topk_module.megamoe_routing(),
+    ):
+        assert not topk_module.megamoe_topk_masks_padded_rows(TopKConfig(top_k=2))
+
+
+@pytest.mark.parametrize(
+    "is_hash, topk_masks, filled",
+    [(False, True, False), (False, False, True), (True, True, True)],
+)
+def test_mega_routed_fills_only_the_rows_topk_left_unmasked(
+    monkeypatch, no_prefill_cp, is_hash, topk_masks, filled
+):
+    import sglang.srt.layers.moe.mega_moe_flydsl as mega
+
+    seen = {"fill": None}
+
+    class Router:
+        topk_config = TopKConfig(top_k=6)
+
+        def __call__(self, hidden_states, router_logits, **kwargs):
+            seen["in_mega"] = topk_module._megamoe_routing_active.get()
+            return SimpleNamespace(
+                topk_ids=torch.zeros(4, 6, dtype=torch.int32),
+                topk_weights=torch.ones(4, 6),
+            )
+
+        def routing_inputs(self):
+            return torch.tensor(2), None
+
+    class Op:
+        small_m_mtpr = 512
+        large_m_available = False
+
+        def forward(self, x, wts, ids, *, slice_output=True, max_tokens=None):
+            return x
+
+    monkeypatch.setattr(mega, "megamoe_topk_masks_padded_rows", lambda c: topk_masks)
+    monkeypatch.setattr(
+        mega, "_fill_padded_rows", lambda ids, n, value: seen.update(fill=value)
+    )
+    monkeypatch.setattr(mega, "get_dp_global_num_tokens", lambda: [4, 0])
+    monkeypatch.setattr(mega, "_select_mtpr", lambda forward_batch: 512)
+    monkeypatch.setattr(mega, "_get_or_build_mega_moe", lambda *a, **k: Op())
+    monkeypatch.setattr(mega, "_swap_layer_weights", lambda op, layer: None)
+    moe = SimpleNamespace(
+        config=SimpleNamespace(
+            hidden_size=_FLASH[0],
+            num_experts_per_tok=6,
+            moe_intermediate_size=_FLASH[1],
+            swiglu_limit=0.0,
+            num_hidden_layers=43,
+        ),
+        num_fused_shared_experts=0,
+        experts=SimpleNamespace(num_experts=_FLASH[2]),
+        routed_scaling_factor=1.0,
+        routed_scaling_factor_fused_in_topk=True,
+        layer_id=0,
+        is_nextn=False,
+        is_hash=is_hash,
+        gate=lambda h, forward_batch=None: torch.zeros(h.shape[0], _FLASH[2]),
+        topk=Router(),
+    )
+    mega._run_mega_routed(moe, torch.zeros(4, _FLASH[0]), None, "ids")
+    # The mark covers the routing call alone.
+    assert seen["in_mega"] and not topk_module._megamoe_routing_active.get()
+    assert seen["fill"] == (_FLASH[2] if filled else None)
 
 
 @pytest.mark.parametrize(
