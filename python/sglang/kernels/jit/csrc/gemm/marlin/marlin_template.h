@@ -353,6 +353,9 @@ __global__ void Marlin(
   }
 
   constexpr bool has_act_order = group_blocks == 0;
+  // When two K tiles share an AWQ group, the second tile can reuse the first
+  // tile's metadata. Reloading it can race with prefetch into the same slot.
+  constexpr bool reuse_awq_group_metadata = w_type == host::kU4 && group_blocks == 2 * thread_k_blocks;
   constexpr int m_block_size = m_block_size_8 ? 8 : (16 * thread_m_blocks);
 
   constexpr int pack_factor = 32 / w_type.size_bits();
@@ -869,6 +872,9 @@ __global__ void Marlin(
       } else if constexpr (group_blocks != -1) {
         if constexpr (group_blocks >= thread_k_blocks) {
           if (k % b_sh_wr_iters == 0) {
+            if constexpr (reuse_awq_group_metadata) {
+              if (pipe % 2 == 1) return;
+            }
             int4* sh_s_stage =
                 sh_s + s_sh_stage * ((group_blocks / thread_k_blocks) * (pipe / (group_blocks / thread_k_blocks)));
             reinterpret_cast<int4*>(&frag_s[k % 2])[0] = sh_s_stage[s_sh_rd];
@@ -985,6 +991,9 @@ __global__ void Marlin(
 
       } else if constexpr (group_blocks >= thread_k_blocks) {
         if (k % b_sh_wr_iters == 0) {
+          if constexpr (reuse_awq_group_metadata) {
+            if (pipe % 2 == 1) return;
+          }
           int4* sh_zp_stage =
               sh_zp + zp_sh_stage * ((group_blocks / thread_k_blocks) * (pipe / (group_blocks / thread_k_blocks)));
 #pragma unroll

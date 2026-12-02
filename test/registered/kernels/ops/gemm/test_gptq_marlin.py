@@ -105,5 +105,46 @@ def test_gptq_marlin_gemm(
     assert max_diff < 0.04
 
 
+def test_awq_marlin_metadata_across_k_tiles():
+    """Both K tiles in each AWQ group must use that group's scale and zero point."""
+    size_m, size_n, size_k = 32, 2560, 4096
+    group_size = 128
+    rows = torch.arange(size_m, device="cuda")
+    k = torch.arange(size_k, device="cuda")[:, None]
+    n = torch.arange(size_n, device="cuda")[None, :]
+    group = k // group_size
+
+    # Give adjacent groups different scales and zero points. Each output row
+    # selects a weight row from either the first or second 64-wide K tile.
+    weights = (((k + n) % 16 - ((group + n) % 12 + 2)) * (1 + group % 5)).half()
+    weights /= 16
+    weight_rows = (rows // 2) * group_size + (rows % 2) * (group_size // 2)
+    inputs = torch.zeros((size_m, size_k), dtype=torch.float16, device="cuda")
+    inputs[rows, weight_rows] = 1
+
+    quant_type = scalar_types.uint4
+    reference, packed_weight, scales, zero_points = awq_marlin_quantize(
+        weights, quant_type, group_size
+    )
+    output = gptq_marlin_gemm(
+        inputs,
+        None,
+        packed_weight,
+        scales,
+        None,
+        zero_points,
+        None,
+        None,
+        marlin_make_workspace(inputs.device),
+        quant_type,
+        size_m,
+        size_n,
+        size_k,
+        use_fp32_reduce=True,
+    )
+
+    torch.testing.assert_close(output, reference[weight_rows], atol=0.001, rtol=0)
+
+
 if __name__ == "__main__":
     sys.exit(pytest.main([__file__, "-v", "-s"]))
