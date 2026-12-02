@@ -583,6 +583,14 @@ class ErgoForCausalLM(nn.Module):
         return self.model.tok_embeddings.weight, self.output.weight
 
     def get_attention_sliding_window_size(self) -> int:
+        """The runner's window: what the window pool keeps per request and what
+        decode reads. A local layer attends to its token and the
+        `local_attention_window - 1` before it (its RadixAttention window). ROCm's
+        Triton backend decodes over the last `window` keys rather than
+        `window + 1`, so there the runner's window is the whole
+        `local_attention_window`; extend still masks by the layer's window."""
+        if _is_hip:
+            return self.config.local_attention_window
         return self.config.local_attention_window - 1
 
     @property
