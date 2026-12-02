@@ -438,9 +438,7 @@ def decode_partials(
         num_stages=2 if prefetch else num_stages,
         # 16-bit 64-row launches: 203-204 registers (212-217 uncapped), and up to 2.8%
         # faster at 1 sequence x KV head, 4.9% slower at 16 (H200); 32 rows were timed
-        # capped. MXFP8 64-row launches spill 6-10 registers here; uncapped ran 3-4%
-        # faster at 16-64 sequences x 1 KV head from 32K keys, 1-4% slower at 2 KV
-        # heads or 1 sequence below 32K keys.
+        # capped. MXFP8 64-row launches spill 6-10 registers under the cap.
         maxnreg=232 if prefetch else None,
         launch_pdl=True,
     )
