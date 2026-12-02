@@ -263,7 +263,8 @@ class FunctionCallParser:
         return not self._starts_with_call(text)
 
     def _implicit_end_in_thinking(self, text: str) -> Tuple[int, bool]:
-        # Earliest call or response marker before thinking_end, and whether it is a call.
+        # Earliest call or response marker before thinking_end, and whether the
+        # turn calls tools from there.
         if not self._calls_end_thinking:
             return -1, False
         end = text.find(self._thinking_end)
@@ -276,16 +277,28 @@ class FunctionCallParser:
                 if best_idx == -1 or idx < best_idx:
                     best_idx = idx
                     best_is_call = is_call
+        if resp != -1 and best_idx == resp:
+            # An empty response may still close before the calls.
+            best_is_call = self._opens_calls(text[resp:]) is True
         return best_idx, best_is_call
 
+    def _opens_calls(self, text: str) -> Optional[bool]:
+        """Whether `text`, the output after any thinking, is a turn that calls
+        tools, or None while its start can still go either way."""
+        if isinstance(self.detector, KimiK3JsonAnswerDetector):
+            return self.detector.opens_tool_calls(text)
+        head = text.lstrip()
+        bot_token = self.detector.bot_token
+        if head.startswith(bot_token):
+            return True
+        return None if bot_token.startswith(head) else False
+
     def _starts_with_call(self, text: str) -> bool:
-        return text.lstrip().startswith(self.detector.bot_token)
+        return self._opens_calls(text) is True
 
     def _starts_answer(self, text: str) -> bool:
         # Neither a tool call nor text that could still open one.
-        head = text.lstrip()
-        bot_token = self.detector.bot_token
-        return not (head.startswith(bot_token) or bot_token.startswith(head))
+        return self._opens_calls(text) is False
 
     def has_tool_call(self, text: str) -> bool:
         """
@@ -400,20 +413,32 @@ class FunctionCallParser:
         if self._stream_phase == "answer":
             return chunk_text, None
         if self._stream_phase == "thinking":
-            text = self._thinking_tail + chunk_text
-            idx, is_call = self._implicit_end_in_thinking(text)
-            if idx != -1:
-                self._thinking_tail = ""
-                self._stream_phase = None
-                if is_call:
-                    thinking = "".join(self._held_thinking) + text[:idx]
-                    self._held_thinking = []
-                    return (
-                        thinking if self._keep_thinking_before_calls else "",
-                        text[idx:],
-                    )
-                self._held_thinking = []
-                return "", text[idx:]
+            chunk_text = self._end_streamed_thinking(chunk_text)
+            if chunk_text is None:
+                return "", None
+        text = self._undecided_text + chunk_text
+        opens_calls = self._opens_calls(text)
+        if opens_calls is None:
+            self._undecided_text = text
+            return "", None
+        self._undecided_text = ""
+        thinking = "".join(self._held_thinking)
+        self._held_thinking = []
+        if opens_calls:
+            self._stream_phase = None
+            return thinking, text
+        if self._json_answer_channel:
+            self._stream_phase = None
+            return "", text
+        self._stream_phase = "answer"
+        return text, None
+
+    def _end_streamed_thinking(self, chunk_text: str) -> Optional[str]:
+        # The text after the thinking block once the block ends, else None; a
+        # marker that ends it implicitly belongs to the turn after it.
+        text = self._thinking_tail + chunk_text
+        end, _ = self._implicit_end_in_thinking(text)
+        if end == -1:
             end = text.find(self._thinking_end)
             if end == -1:
                 # Keep what may be the start of a marker split across chunks.
@@ -428,30 +453,13 @@ class FunctionCallParser:
                     self._held_thinking.append(
                         text[: len(text) - len(self._thinking_tail)]
                     )
-                return "", None
-            self._thinking_tail = ""
+                return None
             end += len(self._thinking_end)
-            if self._keep_thinking_before_calls:
-                self._held_thinking.append(text[:end])
-            self._stream_phase = "undecided"
-            chunk_text = text[end:]
-        text = self._undecided_text + chunk_text
-        head = text.lstrip()
-        bot_token = self.detector.bot_token
-        if len(head) < len(bot_token) and bot_token.startswith(head):
-            self._undecided_text = text
-            return "", None
-        self._undecided_text = ""
-        thinking = "".join(self._held_thinking)
-        self._held_thinking = []
-        if head.startswith(bot_token):
-            self._stream_phase = None
-            return thinking, text
-        if self._json_answer_channel:
-            self._stream_phase = None
-            return "", text
-        self._stream_phase = "answer"
-        return text, None
+        self._thinking_tail = ""
+        if self._keep_thinking_before_calls:
+            self._held_thinking.append(text[:end])
+        self._stream_phase = "undecided"
+        return text[end:]
 
     def parse_stream_end(self) -> Tuple[str, list[ToolCallItem]]:
         """Flush detector state once the stream ends.
@@ -462,16 +470,26 @@ class FunctionCallParser:
         # A kept thinking block stays when the stream ends before the answer
         # starts, the same as a turn that calls a tool.
         normal_text = ""
+        undecided_text = ""
         if self._stream_phase == "thinking" and self._keep_thinking_before_calls:
             normal_text = "".join(self._held_thinking) + self._thinking_tail
         elif self._stream_phase == "undecided":
-            normal_text = "".join(self._held_thinking) + self._undecided_text
+            normal_text = "".join(self._held_thinking)
+            undecided_text = self._undecided_text
         self._stream_phase = None
         self._thinking_tail = ""
         self._held_thinking = []
         self._undecided_text = ""
         if not self.tools and not self.detector.parses_without_tools():
-            return normal_text, []
+            return normal_text + undecided_text, []
+        if not self._json_answer_channel:
+            normal_text += undecided_text
+        elif undecided_text:
+            # That detector drops the response markers the held text may hold.
+            for result in self.detector.parse_streaming_segments(
+                undecided_text, self.tools
+            ):
+                normal_text += result.normal_text
         sp_result = self.detector.finish(self.tools)
         return normal_text + sp_result.normal_text, sp_result.calls
 
@@ -686,20 +704,24 @@ class FunctionCallParser:
                 # grammar backend rejects the request with a 400.
                 return None
             return ("full_assistant_ebnf", grammar)
-        if not any_whitespace or (
-            max_whitespace_cnt is not None and max_whitespace_cnt <= 0
-        ):
-            # Structural-tag JSONSchemaFormat cannot disable arbitrary whitespace.
+        if max_whitespace_cnt is not None and max_whitespace_cnt <= 0:
+            # xgrammar rejects it, as it does for the plain json path.
             return None
         strict_arguments = self._constrains_auto_arguments()
-        structural_tag = self.detector.get_answer_structural_tag(
-            tools=self.structural_tag_tools() if strict_arguments else self.tools,
-            answer_json_schema=json.loads(answer_json_schema),
-            thinking_mode=thinking_mode,
-            parallel_tool_calls=parallel_tool_calls,
-            strict_arguments=strict_arguments,
-            max_whitespace_cnt=max_whitespace_cnt,
-        )
+        try:
+            structural_tag = self.detector.get_answer_structural_tag(
+                tools=self.structural_tag_tools() if strict_arguments else self.tools,
+                answer_json_schema=json.loads(answer_json_schema),
+                thinking_mode=thinking_mode,
+                parallel_tool_calls=parallel_tool_calls,
+                strict_arguments=strict_arguments,
+                any_whitespace=any_whitespace,
+                max_whitespace_cnt=max_whitespace_cnt,
+            )
+        except RuntimeError:
+            # An invalid schema keeps the plain json path, where the grammar
+            # backend rejects the request with a 400.
+            return None
         if structural_tag is None:
             return None
         return ("structural_tag", structural_tag)

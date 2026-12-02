@@ -1,12 +1,13 @@
 from typing import Any, Dict, List, Literal, Optional, Set, Tuple, Union
 
-from xgrammar import StructuralTag
+from xgrammar import Grammar, StructuralTag
 from xgrammar.structural_tag import (
     AnyTextFormat,
     AnyTokensFormat,
     ConstStringFormat,
     ExcludeTokenFormat,
     Format,
+    GrammarFormat,
     JSONSchemaFormat,
     OptionalFormat,
     OrFormat,
@@ -683,6 +684,7 @@ def get_kimik3_answer_structural_tag(
     thinking_mode: bool = False,
     parallel_tool_calls: bool = True,
     strict_arguments: bool = False,
+    any_whitespace: bool = True,
     max_whitespace_cnt: Optional[int] = None,
 ) -> Optional[StructuralTag]:
     """Automatic tool choice whose final answer, when no tool is called, is
@@ -697,11 +699,23 @@ def get_kimik3_answer_structural_tag(
         for tool in tools
     ]
     tools_tag = _tool_calls_tag(call_tags, parallel_tool_calls)
-    answer = _response(
-        JSONSchemaFormat(
+    if any_whitespace:
+        answer_format = JSONSchemaFormat(
             json_schema=answer_json_schema, max_whitespace_cnt=max_whitespace_cnt
         )
-    )
+    else:
+        # JSONSchemaFormat cannot forbid the whitespace, so the answer takes the
+        # grammar a plain json_schema request compiles.
+        answer_format = GrammarFormat(
+            grammar=str(
+                Grammar.from_json_schema(
+                    answer_json_schema,
+                    any_whitespace=False,
+                    max_whitespace_cnt=max_whitespace_cnt,
+                )
+            )
+        )
+    answer = _response(answer_format)
     suffix = OrFormat(
         elements=[
             SequenceFormat(

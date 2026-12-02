@@ -2305,8 +2305,9 @@ class ServingChatTestCase(CustomTestCase):
         )
 
     def test_auto_tools_with_json_answer_disable_any_whitespace(self):
-        """With --constrained-json-disable-any-whitespace, Kimi falls back to
-        plain json_schema because structural tags cannot forbid newlines."""
+        """With --constrained-json-disable-any-whitespace the answer branch
+        takes the whitespace rules of a plain json_schema request, and the
+        calls stay callable."""
         with get_context().override_server_args(
             constrained_json_disable_any_whitespace=True
         ):
@@ -2317,10 +2318,18 @@ class ServingChatTestCase(CustomTestCase):
                 "glm47", strict=False
             )
 
-        self.assertEqual(
-            json.loads(kimi_params["json_schema"]), self._WORD_ANSWER_SCHEMA
-        )
-        self.assertIsNone(kimi_params.get("structural_tag"))
+        self.assertIsNone(kimi_params.get("json_schema"))
+        kimi_grammar = Grammar.from_structural_tag(kimi_params["structural_tag"])
+        opener, closer = "<|open|>response<|sep|>", "<|close|>response<|sep|>"
+        for output, allowed in (
+            (opener + '{"word": "hi"}' + closer, True),
+            (opener + '{\n"word": "hi"\n}' + closer, False),
+            (self._KIMI_READ_NOTE, True),
+        ):
+            with self.subTest(output=output):
+                self.assertEqual(
+                    _is_grammar_accept_string(kimi_grammar, output), allowed
+                )
         glm_grammar = Grammar.from_ebnf(glm_params["ebnf"])
         self.assertTrue(_is_grammar_accept_string(glm_grammar, '{"word": "hi"}'))
         self.assertFalse(_is_grammar_accept_string(glm_grammar, '{\n"word": "hi"\n}'))
@@ -2935,6 +2944,95 @@ class ServingChatTestCase(CustomTestCase):
                 text += normal
                 names += [call.name for call in calls if call.name]
                 self.assertEqual((text, names), ("", ["read_file"]))
+
+    _KIMI_READ_NOTE = (
+        TOOLS_OPEN + '<|open|>call tool="read_file" index="1"<|sep|>'
+        '<|open|>argument key="path" type="string"<|sep|>note.txt'
+        "<|close|>argument<|sep|><|close|>call<|sep|>" + TOOLS_CLOSE
+    )
+
+    def test_kimi_k3_json_answer_empty_response_before_calls(self):
+        """The answer grammar lets an empty response close before the calls, so
+        that turn calls tools, streamed or not, including when the prompt opened
+        the response; unseparated thinking stays as on any call turn."""
+        opener, closer = "<|open|>response<|sep|>", "<|close|>response<|sep|>"
+        think_close = "<|close|>think<|sep|>"
+        call = self._KIMI_READ_NOTE
+        note = [("read_file", {"path": "note.txt"})]
+        cases = (
+            (None, True, opener + closer + call, ("", "", note)),
+            (None, True, closer + call, ("", "", note)),
+            (
+                "kimi_k3",
+                False,
+                "Plan." + think_close + opener + closer + call,
+                ("", "Plan." + think_close, note),
+            ),
+            ("kimi_k3", False, "Plan." + opener + closer + call, ("", "Plan.", note)),
+            (
+                "kimi_k3",
+                True,
+                "Plan." + think_close + opener + closer + call,
+                ("Plan.", "", note),
+            ),
+            ("kimi_k3", True, "Plan." + opener + closer + call, ("Plan.", "", note)),
+        )
+        self.chat.tool_call_parser = "kimi_k3"
+        for reasoning_parser, separate, raw, expected in cases:
+            self.chat.reasoning_parser = reasoning_parser
+            self.template_manager.force_reasoning = reasoning_parser is not None
+            self.template_manager.reasoning_config = (
+                ReasoningToggleConfig(special_case="always")
+                if reasoning_parser
+                else None
+            )
+            for stream, incremental in ((False, False), (True, False), (True, True)):
+                with self.subTest(
+                    raw=raw, separate=separate, stream=stream, incremental=incremental
+                ):
+                    served = self._served(
+                        self._stopped_on_token(raw, 1),
+                        stream,
+                        incremental=incremental,
+                        separate_reasoning=separate,
+                        **self._json_answer_fields(),
+                    )
+                    self.assertEqual(served, expected)
+
+    def test_kimi_k3_json_answer_thinking_ends_at_the_reasoning_parser_closer(self):
+        """Unseparated thinking from another reasoning parser ends only at that
+        parser's closer, so Kimi markers quoted in it are thinking text."""
+        self.chat.tool_call_parser = "kimi_k3"
+        self.chat.reasoning_parser = "qwen3"
+        self.chat._reasoning_detector = ReasoningParser.DetectorMap["qwen3"]()
+        self.template_manager.reasoning_config = ReasoningToggleConfig(
+            toggle_param="enable_thinking", default_enabled=True
+        )
+        opener, closer = "<|open|>response<|sep|>", "<|close|>response<|sep|>"
+        answer = '{"word": "hi"}'
+        ending = closer + "<|close|>message<|sep|>"
+        call = self._KIMI_READ_NOTE
+        note = [("read_file", {"path": "note.txt"})]
+        cases = []
+        for thinking in (
+            "Plan.",
+            "Say " + opener + " then.",
+            "Use " + TOOLS_OPEN + " maybe.",
+            "Close <|close|>think<|sep|> here.",
+        ):
+            cases.append((thinking + "</think>" + opener + answer + ending, answer, []))
+            cases.append((thinking + "</think>" + call, thinking + "</think>", note))
+        for raw, content, calls in cases:
+            for stream, incremental in ((False, False), (True, False), (True, True)):
+                with self.subTest(raw=raw, stream=stream, incremental=incremental):
+                    served = self._served(
+                        self._stopped_on_token(raw, 1),
+                        stream,
+                        incremental=incremental,
+                        separate_reasoning=False,
+                        **self._json_answer_fields(),
+                    )
+                    self.assertEqual(served, ("", content, calls))
 
     def test_validate_request_accepts_draft07_schema_identifiers(self):
         """A plain-name ``$id`` fragment is valid draft-07 but fails the 2020-12

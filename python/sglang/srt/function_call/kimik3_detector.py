@@ -122,6 +122,7 @@ class KimiK3Detector(BaseFormatDetector):
         thinking_mode: bool = False,
         parallel_tool_calls: bool = True,
         strict_arguments: bool = False,
+        any_whitespace: bool = True,
         max_whitespace_cnt: Optional[int] = None,
     ) -> Optional[StructuralTag]:
         return get_kimik3_answer_structural_tag(
@@ -130,6 +131,7 @@ class KimiK3Detector(BaseFormatDetector):
             thinking_mode=thinking_mode,
             parallel_tool_calls=parallel_tool_calls,
             strict_arguments=strict_arguments,
+            any_whitespace=any_whitespace,
             max_whitespace_cnt=max_whitespace_cnt,
         )
 
@@ -406,22 +408,25 @@ class KimiK3JsonAnswerDetector(KimiK3Detector):
             else:
                 return -1, False
 
-        while pos < len(text) and text[pos].isspace():
-            pos += 1
-        if text.startswith(RESPONSE_OPEN, pos):
-            pos += len(RESPONSE_OPEN)
+        def skip_space(pos: int) -> int:
             while pos < len(text) and text[pos].isspace():
                 pos += 1
-            if text.startswith(RESPONSE_CLOSE, pos):
-                pos += len(RESPONSE_CLOSE)
-                while pos < len(text) and text[pos].isspace():
-                    pos += 1
-                if text.startswith(self.bot_token, pos):
-                    return pos, False
-                if pos < len(text) and not self.bot_token.startswith(text[pos:]):
+            return pos
+
+        pos = skip_space(pos)
+        if text.startswith(RESPONSE_OPEN, pos):
+            pos = skip_space(pos + len(RESPONSE_OPEN))
+            if not text.startswith(RESPONSE_CLOSE, pos):
+                if pos < len(text) and not RESPONSE_CLOSE.startswith(text[pos:]):
                     return -1, True
                 return -1, False
-            if pos < len(text) and not RESPONSE_CLOSE.startswith(text[pos:]):
+        if text.startswith(RESPONSE_CLOSE, pos):
+            # An empty response, opened above or by the prompt, may precede the
+            # calls; a JSON answer cannot start with a marker.
+            pos = skip_space(pos + len(RESPONSE_CLOSE))
+            if text.startswith(self.bot_token, pos):
+                return pos, False
+            if pos < len(text) and not self.bot_token.startswith(text[pos:]):
                 return -1, True
             return -1, False
         if text.startswith(self.bot_token, pos):
@@ -429,9 +434,18 @@ class KimiK3JsonAnswerDetector(KimiK3Detector):
         if pos < len(text) and not (
             self.bot_token.startswith(text[pos:])
             or RESPONSE_OPEN.startswith(text[pos:])
+            or RESPONSE_CLOSE.startswith(text[pos:])
         ):
             return -1, True
         return -1, False
+
+    def opens_tool_calls(self, text: str) -> Optional[bool]:
+        """Whether output `text` is a turn that calls tools rather than
+        answers, or None while its start can still go either way."""
+        idx, json_answer_started = self._scan_for_tools_open(text)
+        if idx != -1:
+            return True
+        return False if json_answer_started else None
 
     def _find_tools_open(self, text: str) -> int:
         if text is self._buffer:

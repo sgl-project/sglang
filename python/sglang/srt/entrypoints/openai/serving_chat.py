@@ -1957,15 +1957,26 @@ class OpenAIServingChat(OpenAIServingBase):
                     )
                 )
                 # Unseparated reasoning reaches the tool parser as it does without a
-                # reasoning parser, so the same marker drops it on answer turns.
+                # reasoning parser, so its closer drops it on answer turns; only the
+                # kimi_k3 reasoning parser also ends it at a Kimi channel marker.
+                kimi_reasoning = self.reasoning_parser in (None, "", "kimi_k3")
+                if kimi_reasoning:
+                    thinking_end = THINK_CLOSE
+                elif self._reasoning_detector is not None:
+                    thinking_end = self._reasoning_detector.think_end_token
+                else:
+                    thinking_end = ""
                 request._response_parser_thinking_end = (
-                    THINK_CLOSE
-                    if is_kimi_json_answer
+                    thinking_end
+                    if thinking_end
+                    and is_kimi_json_answer
                     and thinking_mode
                     and (not self.reasoning_parser or not request.separate_reasoning)
-                    and not _continues_closed_thinking(request, THINK_CLOSE)
+                    and not _continues_closed_thinking(request, thinking_end)
                     else ""
                 )
+                if is_kimi_json_answer and not kimi_reasoning:
+                    request._response_parser_unconstrained_thinking = False
                 # A separating reasoning parser or thinking_end hands over the text
                 # after the thinking, where the answer grammar starts.
                 request._response_parser_answer_after_thinking = (
