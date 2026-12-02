@@ -543,12 +543,11 @@ class EncoderPreprocessor:
         try:
             video_processor_kwargs = {}
             if "qwen" in self.model_type:
-                video_processed = [
-                    await preprocess_video(
-                        video, video_config=self.vision_config.get("video", {})
-                    )
-                    for video in video_items
-                ]
+                video_processed = await preprocess_video(
+                    video_items,
+                    self.io_executor,
+                    video_config=self.vision_config.get("video", {}),
+                )
                 videos, video_metadata = map(list, zip(*video_processed))
                 video_processor_kwargs["do_sample_frames"] = False
                 if video_metadata:

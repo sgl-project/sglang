@@ -3,7 +3,7 @@ import re
 import time
 from copy import deepcopy
 from dataclasses import dataclass, replace
-from functools import lru_cache
+from functools import lru_cache, partial
 from typing import Any, List, Optional, Union
 
 import torch
@@ -41,8 +41,8 @@ from sglang.srt.multimodal.processors.base_processor import (
 from sglang.srt.multimodal.processors.base_processor import (
     MultimodalSpecialTokens,
 )
+from sglang.srt.multimodal.processors.executor import run_media_batch
 from sglang.srt.multimodal.qwen_vl_media_processing import (
-    IMAGE_FACTOR,
     MAX_PIXELS,
     MIN_PIXELS,
     _get_processor_video_config,
@@ -188,13 +188,10 @@ def _chunk_by_byte_budget(
 # process video, qwen-specific
 
 
-async def preprocess_video(
-    vr,
-    image_factor: int = IMAGE_FACTOR,
-    video_config: dict = {},
-):
-    return preprocess_video_sync(
-        vr, image_factor=image_factor, video_config=video_config
+async def preprocess_video(videos, io_executor, *, video_config):
+    preprocess = partial(preprocess_video_sync, video_config=video_config)
+    return await run_media_batch(
+        io_executor, preprocess, ((video,) for video in videos)
     )
 
 
@@ -1005,10 +1002,9 @@ class QwenVLImageProcessor(MediaArtifactCacheMixin, SGLangBaseProcessor):
 
         video_metadata = None
         if base_output.videos and not isinstance(base_output.videos[0], dict):
-            videos_processed = [
-                await preprocess_video(video, video_config=self.video_config)
-                for video in base_output.videos
-            ]
+            videos_processed = await preprocess_video(
+                base_output.videos, self.io_executor, video_config=self.video_config
+            )
             base_output.videos, video_metadata = map(list, zip(*videos_processed))
 
         preprocess_time = time.perf_counter()
