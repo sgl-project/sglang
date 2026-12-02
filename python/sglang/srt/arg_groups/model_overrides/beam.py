@@ -32,9 +32,14 @@ def _beam_overrides(server_args: Any, hf_config: Any) -> dict:
     # on Blackwell) rather than the generic Hopper default (fa3). Other
     # platforms keep the generic selection, and deterministic inference picks
     # its own batch-invariant backend, which excludes trtllm_mha.
+    # --rl-on-policy-target turns deterministic inference on only after model
+    # overrides run, so it counts here too.
+    deterministic = (
+        cfg.enable_deterministic_inference or cfg.rl_on_policy_target is not None
+    )
     if (
         is_attention_backend_not_set(cfg)
-        and not cfg.enable_deterministic_inference
+        and not deterministic
         and (
             get_platform().is_sm90 or get_platform().is_sm100 or get_platform().is_sm120
         )

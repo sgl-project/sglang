@@ -1071,6 +1071,7 @@ class TestBeamMoeRunnerDefaults(CustomTestCase):
         moe_a2a_backend="none",
         kv_cache_dtype="auto",
         enable_deterministic_inference=False,
+        rl_on_policy_target=None,
         **platform,
     ):
         args = SimpleNamespace(
@@ -1079,6 +1080,7 @@ class TestBeamMoeRunnerDefaults(CustomTestCase):
             decode_attention_backend=None,
             kv_cache_dtype=kv_cache_dtype,
             enable_deterministic_inference=enable_deterministic_inference,
+            rl_on_policy_target=rl_on_policy_target,
             quantization=None,
             moe_runner_backend=moe_runner_backend,
             moe_a2a_backend=moe_a2a_backend,
@@ -1126,19 +1128,23 @@ class TestBeamMoeRunnerDefaults(CustomTestCase):
         self.assertEqual(overrides["attention_backend"], "trtllm_mha")
 
     def test_deterministic_inference_leaves_attention_to_its_resolver(self):
+        # --rl-on-policy-target enables deterministic inference after model
+        # overrides run, so Beam must treat it the same way.
         for platform in ({"is_sm90": True}, {"is_sm100": True}, {"is_sm120": True}):
-            with self.subTest(platform=platform):
-                overrides = self._overrides(
-                    kv_cache_dtype="fp8_e4m3",
-                    enable_deterministic_inference=True,
-                    **platform,
-                )
-                for field in (
-                    "attention_backend",
-                    "prefill_attention_backend",
-                    "decode_attention_backend",
-                ):
-                    self.assertNotIn(field, overrides)
+            for flag in (
+                {"enable_deterministic_inference": True},
+                {"rl_on_policy_target": "fsdp"},
+            ):
+                with self.subTest(platform=platform, flag=flag):
+                    overrides = self._overrides(
+                        kv_cache_dtype="fp8_e4m3", **flag, **platform
+                    )
+                    for field in (
+                        "attention_backend",
+                        "prefill_attention_backend",
+                        "decode_attention_backend",
+                    ):
+                        self.assertNotIn(field, overrides)
 
     def test_sm120_nvfp4_kv_cache_points_to_fp8(self):
         with self.assertRaisesRegex(ValueError, "--kv-cache-dtype fp8_e4m3"):

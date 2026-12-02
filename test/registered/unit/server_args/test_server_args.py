@@ -1711,6 +1711,16 @@ class TestKV4Compatibility(unittest.TestCase):
             handle_nvfp4_prefill_kv_dequant_dtype(args)
 
     @override_platform(is_cuda=True, is_sm100=True, is_sm120=False)
+    def test_prefill_kv_dequant_dtype_rejects_deterministic_inference(self):
+        """NVFP4 decode is trtllm_mha only; this resolver runs after the
+        deterministic backend check, so it must not switch decode silently."""
+        args = self._make_unrouted_nvfp4_args(
+            enable_deterministic_inference=True, attention_backend="flashinfer"
+        )
+        with self.assertRaisesRegex(ValueError, "deterministic inference"):
+            handle_nvfp4_prefill_kv_dequant_dtype(args)
+
+    @override_platform(is_cuda=True, is_sm100=True, is_sm120=False)
     def test_prefill_kv_dequant_dtype_rejects_non_nvfp4_storage(self):
         args = ServerArgs(
             model_path="dummy",
