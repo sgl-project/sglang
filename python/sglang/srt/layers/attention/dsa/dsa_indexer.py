@@ -494,6 +494,11 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
         self.tp_split_min_rows: Optional[int] = (
             envs.SGLANG_DSA_INDEXER_TP_SPLIT_MIN_ROWS.get()
         )
+        if self.tp_split_min_rows is not None and self.tp_split_min_rows < 1:
+            raise ValueError(
+                "SGLANG_DSA_INDEXER_TP_SPLIT_MIN_ROWS must be at least 1, got "
+                f"{self.tp_split_min_rows}; unset it to keep the model's own choice"
+            )
         if config is not None:
             self.num_init_tokens = getattr(config, "index_init_tokens", 0)
             self.num_local_tokens = getattr(config, "index_local_tokens", 0)

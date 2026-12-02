@@ -1,6 +1,6 @@
 """SGLANG_DSA_INDEXER_TP_SPLIT_MIN_ROWS sets the DSA indexer's prefill TP row split
-(Indexer.tp_split_min_rows) for any model: unset keeps it off, an integer enables it
-for extends of at least that many rows."""
+(Indexer.tp_split_min_rows) for any model: unset keeps it off, an integer of at least
+1 enables it for extends of at least that many rows, and 0 or less is rejected."""
 
 import unittest
 
@@ -43,6 +43,12 @@ class TestDSAIndexerTpSplitEnv(CustomTestCase):
     def test_a_value_enables_the_split(self):
         with envs.SGLANG_DSA_INDEXER_TP_SPLIT_MIN_ROWS.override(64):
             self.assertEqual(_indexer().tp_split_min_rows, 64)
+
+    def test_zero_and_negative_values_raise(self):
+        for value in (0, -1):
+            with envs.SGLANG_DSA_INDEXER_TP_SPLIT_MIN_ROWS.override(value):
+                with self.assertRaisesRegex(ValueError, "must be at least 1"):
+                    _indexer()
 
     def test_a_non_integer_value_raises(self):
         with envs.SGLANG_DSA_INDEXER_TP_SPLIT_MIN_ROWS.override("many"):
