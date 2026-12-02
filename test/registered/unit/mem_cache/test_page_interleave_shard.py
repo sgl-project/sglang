@@ -880,6 +880,7 @@ class _GraftReq:
         self.extra_key = None
         self.cache_salt = None
         self.media_prefix_identity = None
+        self._user_cache_salt = None
         self.prefix_len = 0
         self.last_node = None
         self.priority = 0

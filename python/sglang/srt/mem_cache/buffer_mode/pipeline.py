@@ -148,6 +148,7 @@ class _StagedPrefetch(msgspec.Struct):
     hash_values: list[str]
     operation_id: int
     media_identity: MediaPrefixIdentity = MediaPrefixIdentity()
+    request_cache_salt: str | None | msgspec.UnsetType = msgspec.UNSET
 
 
 class _OngoingBufferLoadBack(msgspec.Struct):
@@ -1590,6 +1591,7 @@ class BufferModePipeline:
             is_bigram=self._cache.tree_core.is_eagle,
             cache_salt=f.cache_salt,
             media_identity=f.media_identity,
+            request_cache_salt=f.request_cache_salt,
         )
         matched_len, node_id = self._match_full_device_anchor(key)
         if matched_len < f.matched_len:
@@ -1854,6 +1856,7 @@ class BufferModePipeline:
             ),
             extra_key=key.extra_key,
             cache_salt=key.cache_salt,
+            request_cache_salt=key.request_cache_salt,
             matched_len=len(prefix_tokens),
             num_tokens=num_tokens,
             occupied_tokens=occupied_tokens,

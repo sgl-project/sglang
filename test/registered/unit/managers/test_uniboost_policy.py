@@ -62,6 +62,7 @@ class FakeReq:
         self.extra_key = None
         self.cache_salt = None
         self.media_prefix_identity = EMPTY_MEDIA_PREFIX
+        self._user_cache_salt = None
         self.priority = 0
 
 
