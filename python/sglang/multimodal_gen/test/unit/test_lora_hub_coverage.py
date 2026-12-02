@@ -10,7 +10,6 @@ weight of the base DiT.
 When a fix makes a new LoRA format load, add its most downloaded files here.
 """
 
-import fnmatch
 from functools import lru_cache
 
 import pytest
@@ -49,17 +48,17 @@ from sglang.multimodal_gen.runtime.pipelines_core.lora.pipeline import (
 # Base model -> (its pipeline config as registered, transformer weight files).
 # Gated repos are left out because CI has no Hub token.
 BASES = {
-    "Wan-AI/Wan2.1-T2V-14B-Diffusers": (WanT2V720PConfig, "transformer/*"),
-    "Wan-AI/Wan2.2-TI2V-5B-Diffusers": (Wan2_2_TI2V_5B_Config, "transformer/*"),
-    "Wan-AI/Wan2.2-T2V-A14B-Diffusers": (Wan2_2_T2V_A14B_Config, "transformer/*"),
-    "Wan-AI/Wan2.2-I2V-A14B-Diffusers": (Wan2_2_I2V_A14B_Config, "transformer/*"),
-    "Qwen/Qwen-Image": (QwenImagePipelineConfig, "transformer/*"),
+    "Wan-AI/Wan2.1-T2V-14B-Diffusers": (WanT2V720PConfig, "transformer/"),
+    "Wan-AI/Wan2.2-TI2V-5B-Diffusers": (Wan2_2_TI2V_5B_Config, "transformer/"),
+    "Wan-AI/Wan2.2-T2V-A14B-Diffusers": (Wan2_2_T2V_A14B_Config, "transformer/"),
+    "Wan-AI/Wan2.2-I2V-A14B-Diffusers": (Wan2_2_I2V_A14B_Config, "transformer/"),
+    "Qwen/Qwen-Image": (QwenImagePipelineConfig, "transformer/"),
     "Qwen/Qwen-Image-Edit-2511": (
         QwenImageEditPlus_2511_PipelineConfig,
-        "transformer/*",
+        "transformer/",
     ),
-    "black-forest-labs/FLUX.2-klein-4B": (Flux2KleinPipelineConfig, "transformer/*"),
-    "Tongyi-MAI/Z-Image-Turbo": (ZImagePipelineConfig, "transformer/*"),
+    "black-forest-labs/FLUX.2-klein-4B": (Flux2KleinPipelineConfig, "transformer/"),
+    "Tongyi-MAI/Z-Image-Turbo": (ZImagePipelineConfig, "transformer/"),
     "Lightricks/LTX-2": (LTX2PipelineConfig, "ltx-2-19b-dev.safetensors"),
     "Lightricks/LTX-2.3": (LTX23PipelineConfig, "ltx-2.3-22b-dev.safetensors"),
 }
@@ -187,12 +186,14 @@ def _base_layers(base_model: str) -> frozenset[str]:
     arch = _arch_config(base_model)
     param_names_mapping_fn = get_param_names_mapping(arch.param_names_mapping)
     api = HfApi()
-    _, pattern = BASES[base_model]
-    files = [
-        name
-        for name in fnmatch.filter(api.list_repo_files(base_model), pattern)
-        if name.endswith(".safetensors")
-    ]
+    _, path = BASES[base_model]
+    if path.endswith("/"):
+        entries = api.list_repo_tree(
+            base_model, path_in_repo=path.rstrip("/"), recursive=True
+        )
+        files = [entry.path for entry in entries if entry.path.endswith(".safetensors")]
+    else:
+        files = [path]
     assert files, f"no transformer weights in {base_model}"
     layers = set()
     for filename in files:
