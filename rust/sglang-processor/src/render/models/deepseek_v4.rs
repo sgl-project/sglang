@@ -67,7 +67,7 @@ impl DeepSeekTokenizer {
     }
 
     #[cfg(feature = "tokenizer")]
-    pub(super) fn enable_fastokens(&mut self) -> Result<(), String> {
+    pub(in crate::render) fn enable_fastokens(&mut self) -> Result<(), String> {
         // Serialize the recipe's plain tokenizer so the fast encoder sees the
         // same BPE model and no added vocabulary.
         let plain = self.plain.to_string(false).map_err(|e| e.to_string())?;
