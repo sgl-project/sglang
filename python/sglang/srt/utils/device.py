@@ -16,6 +16,7 @@
 from __future__ import annotations
 
 import logging
+import math
 import os
 import platform
 import re
@@ -25,8 +26,9 @@ from contextlib import contextmanager
 from ctypes import byref
 from functools import lru_cache
 from importlib.util import find_spec
-from typing import Any, Iterator, List, Optional, Tuple
+from typing import Any, Iterator, List, Optional, Sequence, Tuple
 
+import msgspec
 import psutil
 import torch
 
@@ -80,6 +82,8 @@ __all__ = [
     "async_h2d_stack",
     "async_h2d_tensor",
     "async_d2h",
+    "MappedHostTensor",
+    "allocate_mapped_host_tensor",
     "get_dispatch_device_backend",
     "get_device_module",
     "create_device_stream",
@@ -684,6 +688,74 @@ def async_d2h(tensor: torch.Tensor) -> torch.Tensor:
     host.copy_(tensor, non_blocking=True)
     tensor.record_stream(torch.get_device_module(tensor.device).current_stream())
     return host
+
+
+class _MappedHostOwner:
+    def __init__(self, host: torch.Tensor):
+        # PyTorch retains this owner, keeping the host allocation pinned for all views.
+        self.host = host
+        self.__cuda_array_interface__ = {
+            "shape": (host.numel() * host.element_size(),),
+            "typestr": "|u1",
+            "data": (host.data_ptr(), False),
+            "version": 3,
+        }
+
+
+class MappedHostTensor(msgspec.Struct, frozen=True):
+    """Aliased CPU (``host``) and CUDA (``device``) views over one pinned host buffer.
+
+    Writes should go through ``host`` to avoid device-to-device copies on ``device``.
+    """
+
+    host: torch.Tensor
+    device: torch.Tensor
+
+
+def allocate_mapped_host_tensor(
+    shape: Sequence[int],
+    *,
+    dtype: torch.dtype,
+    device: torch.device | str | None = None,
+    zero: bool = False,
+    context: str = "",
+) -> MappedHostTensor:
+    """Allocate pinned host memory and return aliased CPU and CUDA views."""
+    shape_tuple = tuple(shape)
+    if any(dim < 0 for dim in shape_tuple):
+        raise ValueError(
+            f"Mapped host tensor shape must be non-negative, got {shape_tuple!r}."
+        )
+    target_device = (
+        torch.get_default_device() if device is None else torch.device(device)
+    )
+    num_bytes = math.prod(shape_tuple) * dtype.itemsize
+    prefix = f" ({context})" if context else ""
+    location = (
+        f"Mapped host tensor{prefix} "
+        f"(device={target_device}, "
+        f"requested={num_bytes / 2**30:.2f} GiB / {num_bytes} bytes)"
+    )
+    if target_device.type != "cuda":
+        raise ValueError(f"{location}: requires a CUDA device, got {target_device}.")
+    try:
+        # Allocation may run under a default CUDA device (e.g. model init).
+        raw_host = torch.empty(
+            num_bytes, dtype=torch.uint8, device="cpu", pin_memory=True
+        )
+        if zero:
+            raw_host.zero_()
+        host = raw_host.view(dtype).view(shape_tuple)
+        with torch.cuda.device(target_device):
+            raw_device = torch.as_tensor(_MappedHostOwner(host), device=target_device)
+    except RuntimeError as exc:
+        raise RuntimeError(
+            f"{location}: allocation or CUDA mapping failed: {exc}"
+        ) from exc
+    device_view = raw_device.view(dtype).view(shape_tuple)
+    if device_view.data_ptr() != host.data_ptr() or not device_view.is_cuda:
+        raise RuntimeError(f"{location}: device view did not alias the host memory")
+    return MappedHostTensor(host=host, device=device_view)
 
 
 def get_dispatch_device_backend():

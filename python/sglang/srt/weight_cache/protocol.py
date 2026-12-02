@@ -152,8 +152,99 @@ def is_ipc_quant_supported(quant_method: str, quant_config: Any) -> bool:
     return bool(predicate(quant_config))
 
 
+def _check_ergo_host_backed_ipc(
+    quant_method: str,
+    quant_config: Any,
+    *,
+    where: str,
+    model_config: Optional[ModelConfig],
+    device: Any = None,
+) -> None:
+    if model_config is None:
+        return
+    hf_config = getattr(model_config, "hf_config", None)
+    if hf_config is None:
+        return
+    architectures = getattr(hf_config, "architectures", None) or ()
+    if (
+        getattr(hf_config, "model_type", None) != "ergo"
+        and "ErgoForCausalLM" not in architectures
+    ):
+        return
+
+    # lazy: keep protocol.py torch-free at import time
+    import torch
+
+    from sglang.srt.layers.moe.host_backed_experts import (
+        ergo_routed_layer_count,
+        resolve_ergo_host_backed_plan,
+    )
+
+    try:
+        num_routed = ergo_routed_layer_count(hf_config)
+    except ValueError as exc:
+        raise UnsupportedQuantForIPCError(
+            f"[weight_cache:{where}] Cannot verify Ergo host-backed expert "
+            f"placement for CUDA IPC weight sharing: {exc}. Disable the weight "
+            f"cache (--weight-cache-mode off)."
+        ) from exc
+    if num_routed == 0:
+        return
+
+    if torch.get_default_device().type == "meta":
+        return
+
+    if device is not None:
+        target_device = torch.device(device)
+    elif torch.get_default_device().type == "cuda":
+        target_device = torch.get_default_device()
+    elif torch.cuda.is_available():
+        target_device = torch.device("cuda", torch.cuda.current_device())
+    else:
+        return
+
+    if target_device.type != "cuda":
+        return
+
+    raw_dtype = getattr(model_config, "dtype", None)
+    compute_dtype = raw_dtype if isinstance(raw_dtype, torch.dtype) else torch.bfloat16
+    try:
+        plan = resolve_ergo_host_backed_plan(
+            hf_config,
+            quant_config,
+            quant_method=quant_method,
+            compute_dtype=compute_dtype,
+            device=target_device,
+            sync_ranks=False,
+            add_model_bytes_to_free=(where == "client"),
+        )
+    except ValueError as exc:
+        raise UnsupportedQuantForIPCError(
+            f"[weight_cache:{where}] Cannot verify Ergo host-backed expert "
+            f"placement for CUDA IPC weight sharing: {exc}. Disable the weight "
+            f"cache (--weight-cache-mode off)."
+        ) from exc
+
+    if plan.host_expert_layers > 0:
+        raise UnsupportedQuantForIPCError(
+            f"[weight_cache:{where}] Free GPU memory "
+            f"({plan.min_free_gpu_bytes / 2**30:.2f} GiB) places "
+            f"{plan.host_expert_layers}/{plan.num_routed_layers} Ergo routed "
+            f"expert layers in pinned host memory "
+            f"({plan.gpu_expert_layers}/{plan.num_routed_layers} on GPU), "
+            f"which CUDA IPC weight sharing does not support. Use more GPUs "
+            f"so all routed experts fit in GPU memory, or disable the weight "
+            f"cache (--weight-cache-mode off)."
+        )
+
+
 def check_ipc_quant_support(
-    quant_method: str, quant_config: Any, *, where: str
+    quant_method: str,
+    quant_config: Any,
+    *,
+    where: str,
+    model_config: Optional[ModelConfig] = None,
+    device: Any = None,
 ) -> None:
     """Hard-error unless `quant_method` is verified safe for IPC zero-copy sharing.
 
@@ -168,6 +259,13 @@ def check_ipc_quant_support(
             f"BF16 KDA projections at load, which CUDA IPC weight sharing does not "
             f"support. Unset it or disable the weight cache (--weight-cache-mode off)."
         )
+    _check_ergo_host_backed_ipc(
+        quant_method,
+        quant_config,
+        where=where,
+        model_config=model_config,
+        device=device,
+    )
     if is_ipc_quant_supported(quant_method, quant_config):
         return
     verified = ", ".join(
