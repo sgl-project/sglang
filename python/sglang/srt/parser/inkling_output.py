@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import codecs
 import functools
 import json
 import logging
@@ -8,7 +9,7 @@ from typing import Any
 
 import msgspec
 
-from sglang.srt.parser.inkling_renderer import load_tml_renderers
+from sglang.srt.parser.inkling_renderer import InklingToolPrefill, load_tml_renderers
 
 logger = logging.getLogger(__name__)
 
@@ -26,7 +27,7 @@ _CONTENT_KIND_NAMES = (
 
 class InklingToolCall(msgspec.Struct, frozen=True):
     index: int
-    name: str
+    name: str | None
     arguments: str
 
 
@@ -53,6 +54,8 @@ class InklingOutputParser:
         parse_tool_calls: bool,
         stream_reasoning: bool = True,
         continues_text_block: bool = False,
+        tool_prefill: InklingToolPrefill | None = None,
+        stream_prefill: bool = False,
         spec: str = "inkling",
     ):
         self._tml = load_tml_renderers(spec)
@@ -82,7 +85,20 @@ class InklingOutputParser:
         self._num_tool_calls = 0
         self._finished = False
         self.num_consumed_tokens = 0
-        if continues_text_block:
+        self._prefill = tool_prefill if stream_prefill else None
+        self._prefill_started = False
+        self._value_ended = False
+        self._escaped = False
+        self._sent_chars = 0
+        self._decoder = (
+            codecs.getincrementaldecoder("utf-8")(errors="replace")
+            if self._prefill
+            else None
+        )
+        if tool_prefill is not None:
+            for token_id in tool_prefill.ids:
+                self._parse(token_id, _DeltaBuilder())
+        elif continues_text_block:
             # The prompt ended inside an open model text block, so the sampled
             # tokens carry no header; replay the opener so they parse as text.
             for token_id in self._text_opener_ids:
@@ -217,6 +233,35 @@ class InklingOutputParser:
                 self._parse(opener_id, delta)
             self._in_unframed_text = True
         self._parse(token_id, delta)
+        if self._prefill is not None and not self._value_ended:
+            self._release_prefill(token_id, delta)
+
+    def _release_prefill(self, token_id: int, delta: _DeltaBuilder) -> None:
+        if not self._prefill_started:
+            self._prefill_started = True
+            arguments = self._prefill.arguments
+            delta.tool_calls.append(
+                InklingToolCall(self._num_tool_calls, self._prefill.name, arguments)
+            )
+            self._sent_chars = len(arguments)
+        piece = self._decoder.decode(self._tml.tokenizer.decode_bytes([token_id]))
+        # Never emit an executable JSON object until TML has validated the entire
+        # invocation. The first string's content is safe to release without its quote.
+        end = len(piece)
+        for index, char in enumerate(piece):
+            if self._escaped:
+                self._escaped = False
+            elif char == "\\":
+                self._escaped = True
+            elif char == '"':
+                self._value_ended = True
+                end = index
+                break
+        if end:
+            self._sent_chars += end
+            delta.tool_calls.append(
+                InklingToolCall(self._num_tool_calls, None, piece[:end])
+            )
 
     def _parse(self, token_id: int, delta: _DeltaBuilder) -> None:
         self._at_message_boundary = False
@@ -294,7 +339,16 @@ class InklingOutputParser:
         function = oss[0]["tool_calls"][0]["function"]
         # The bridge re-serializes args with sorted keys, ASCII escapes and big ints
         # as floats; build them from the sampled payload instead.
-        args = json.loads(self._payload_json())["args"]
+        payload = self._payload_json()
+        if self._prefill is not None:
+            prefill, self._prefill = self._prefill, None
+            if self._prefill_started:
+                start = prefill.arguments_offset
+                _, end = json.JSONDecoder().raw_decode(payload, start)
+                return InklingToolCall(
+                    self._num_tool_calls, None, payload[start + self._sent_chars : end]
+                )
+        args = json.loads(payload)["args"]
         return InklingToolCall(
             index=self._num_tool_calls,
             name=function["name"],
@@ -307,6 +361,10 @@ class InklingOutputParser:
         logger.warning(
             "Inkling output failed TMLv0 parsing; surfacing as text: %s", exc
         )
+        if self._prefill and self._prefill_started:
+            # An unfinished, non-executable call owns its index even on recovery.
+            self._num_tool_calls += 1
+        self._prefill = None
         text = self._payload_text()
         kind_id = self._content_kind_id()
         reopen = (

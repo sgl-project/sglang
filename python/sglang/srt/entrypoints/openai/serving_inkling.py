@@ -26,9 +26,11 @@ from sglang.srt.parser.inkling_output import (
     InklingToolCall,
 )
 from sglang.srt.parser.inkling_renderer import (
+    InklingToolPrefill,
     check_served_tokenizer,
     check_tool_call_author_name_mode,
     load_tml_renderers,
+    parse_inkling_tool_prefill,
     render_inkling_assistant_prefix,
     render_inkling_messages,
 )
@@ -126,10 +128,36 @@ class InklingChatEncodingAdapter:
             tool_call_author_name_mode=self._tool_call_author_name_mode,
         )
         if assistant_prefix is not None:
-            prompt_ids += render_inkling_assistant_prefix(
-                assistant_prefix, spec=self._spec
-            )
+            prefill = self._tool_prefill(request)
+            if prefill is None:
+                prompt_ids += render_inkling_assistant_prefix(
+                    assistant_prefix, spec=self._spec
+                )
+            else:
+                prompt_ids += prefill.ids
+                end = load_tml_renderers(self._spec).tokenizer.encode_special(
+                    "end_message"
+                )
+                if end not in (request.stop_token_ids or []):
+                    request.stop_token_ids = [*(request.stop_token_ids or []), end]
         return prompt_ids
+
+    def _tool_prefill(
+        self, request: ChatCompletionRequest
+    ) -> InklingToolPrefill | None:
+        if not (
+            request.continue_final_message
+            and request.messages
+            and request.tools
+            and self._token_output
+            and self._hooks.tool_call_parsing_active(request)
+        ):
+            return None
+        message = request.messages[-1].model_dump()
+        if not _is_continuable_message(message):
+            return None
+        names = {tool.function.name for tool in request.tools}
+        return parse_inkling_tool_prefill(message["content"], names, spec=self._spec)
 
     def parse_chat_response(
         self,
@@ -247,6 +275,8 @@ class InklingChatEncodingAdapter:
             separate_reasoning=self._separate_reasoning and request.separate_reasoning,
             parse_tool_calls=self._hooks.tool_call_parsing_active(request),
             stream_reasoning=request.stream_reasoning,
+            tool_prefill=self._tool_prefill(request),
+            stream_prefill=request.stream,
             continues_text_block=bool(
                 request.continue_final_message
                 and request.messages
@@ -258,6 +288,10 @@ class InklingChatEncodingAdapter:
     def _tool_call(
         self, call: InklingToolCall, history_tool_calls_cnt: int
     ) -> ToolCall:
+        if call.name is None:
+            return ToolCall(
+                index=call.index, function=FunctionResponse(arguments=call.arguments)
+            )
         call_item = ToolCallItem(
             tool_index=call.index, name=call.name, parameters=call.arguments
         )
