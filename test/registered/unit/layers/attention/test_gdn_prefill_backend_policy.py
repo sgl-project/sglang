@@ -22,6 +22,7 @@ from sglang.srt.layers.attention.linear.kernels.gdn_flydsl import (
     FlyDSLGDNKernel,
     create_flydsl_gdn_kernel,
 )
+from sglang.srt.layers.attention.linear.kernels.gdn_triton import TritonGDNKernel
 from sglang.srt.layers.attention.linear.utils import (
     LinearAttnKernelBackend,
     resolve_linear_attn_backends,
@@ -546,6 +547,38 @@ class TestFlashInferGDNPrefillBackendPolicy(CustomTestCase):
 
         self.assertEqual(result, (sentinel.output, None, sentinel.h))
         kernel._fused_fn.assert_not_called()
+
+    def test_flydsl_fused_sends_a_mixed_batch_to_triton(self):
+        """Mixed prefill/decode batches carry no prefill metadata. They must take
+        the Triton fallback of #39595 even when AITER accepts the fused kernel
+        (it cannot apply its max_seqlen heuristic without the metadata)."""
+        kernel = object.__new__(FlyDSLFusedGDNKernel)
+        kernel._fused_supported = MagicMock(return_value=True)
+        kernel._fused_fn = MagicMock()
+        kernel._prefill_fn = MagicMock()
+        q = torch.empty(1, 3, 1, 128, dtype=torch.bfloat16)
+
+        with patch.object(
+            TritonGDNKernel,
+            "extend",
+            return_value=(sentinel.output, None, sentinel.h),
+        ) as triton_extend:
+            result = kernel.extend(
+                q,
+                q,
+                q,
+                torch.empty(1, 3, 1),
+                torch.empty(1, 3, 1),
+                ssm_states=torch.empty(2, 1, 128, 128, dtype=torch.bfloat16),
+                cache_indices=torch.tensor([1, 0], dtype=torch.int32),
+                query_start_loc=torch.tensor([0, 2, 3], dtype=torch.int32),
+                prefill_metadata=None,
+            )
+
+        self.assertEqual(result, (sentinel.output, None, sentinel.h))
+        triton_extend.assert_called_once()
+        kernel._fused_fn.assert_not_called()
+        kernel._prefill_fn.assert_not_called()
 
 
 if __name__ == "__main__":

@@ -263,12 +263,16 @@ class FlyDSLFusedGDNKernel(FlyDSLGDNKernel):
     ) -> tuple:
         track_state = kwargs.get("track_state")
         track_chunk_idx = kwargs.get("track_chunk_idx")
-        max_seqlen = self._batch_max_seqlen(kwargs.get("prefill_metadata"))
+        prefill_metadata = kwargs.get("prefill_metadata")
+        max_seqlen = self._batch_max_seqlen(prefill_metadata)
         # The fused kernel returns no h, so tracking without a snapshot buffer
         # (batch-invariant mode off) needs the staged path.
         needs_h = track_state is None and kwargs.get("needs_track_state", False)
+        # Mixed prefill/decode batches (--enable-mixed-chunk) carry no prefill
+        # metadata; the staged path sends them to Triton.
         if (
-            inplace_update
+            prefill_metadata is not None
+            and inplace_update
             and not needs_h
             and self._fused_supported(
                 q, k, v, g, beta, ssm_states, max_seqlen=max_seqlen
