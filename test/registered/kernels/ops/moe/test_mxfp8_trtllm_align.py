@@ -139,7 +139,7 @@ class TestMxfp8MoeTrtllmAlign(CustomTestCase):
                 expected = _reference(layer, is_gated)
                 align_mxfp8_moe_weights_for_flashinfer_trtllm(layer)
                 for name, value in expected.items():
-                    actual = getattr(layer, name).data
+                    actual = layer.get_parameter(name).data
                     self.assertEqual(actual.shape, value.shape, name)
                     self.assertTrue(
                         torch.equal(actual.view(torch.uint8), value.view(torch.uint8)),
