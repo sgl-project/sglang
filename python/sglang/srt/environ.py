@@ -1173,8 +1173,13 @@ class Envs:
     # (A8W4 unset), else MXFP8. TpAsmContext is built post-load, outside graph capture.
     # Tested with prefill graphs disabled or breakable.
     SGLANG_ROCM_K3_SDMA_MOE = EnvBool(False)
-    # GiB of gfx950 memory kept out of torch's allocator for HSA queue scratch (0: none)
+    # GiB of gfx950 memory kept out of torch's allocator for HSA queue scratch (0: none). Explicit values win over measured mode.
     SGLANG_ROCM_RUNTIME_RESERVE_GB = EnvFloat(0.0)
+    # With SGLANG_ROCM_K3_SDMA_MOE and no explicit reserve: cap torch from measured non-torch memory (0 turns it off)
+    SGLANG_ROCM_MEASURED_RESERVE = EnvBool(True)
+    # Measured mode keeps max(floor, fraction * total) free of torch
+    SGLANG_ROCM_MEASURED_RESERVE_HEADROOM = EnvFloat(0.02)
+    SGLANG_ROCM_MEASURED_RESERVE_FLOOR_GB = EnvFloat(2.0)
     # Run the gfx950 TP4 quick all-reduce on the JIT build (quick_all_reduce_hip) instead of
     # sgl-kernel's; off by default, MiniMax-M3.1 turns it on at TP4 under INT4 or INT8.
     SGLANG_ROCM_QUICK_ALL_REDUCE_JIT = EnvBool(False)

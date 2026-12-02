@@ -514,6 +514,7 @@ v1_loads_router.route_class = ORJSONRoute
 app.include_router(v1_loads_router)
 
 from sglang.srt.arg_groups.serving_hook import ssl_verify_of
+from sglang.srt.distributed.measured_reserve import warmup_prefill_len
 from sglang.srt.entrypoints.elastic_ep import router as elastic_ep_router
 from sglang.srt.runtime_context import (
     get_disagg,
@@ -2517,6 +2518,13 @@ def _execute_server_warmup(server_args: ServerArgs):
             json_data["input_ids"] = json_data["input_ids"][0]
     elif vlm_warmup is not None and get_disagg().disaggregation_mode == "null":
         json_data = vlm_warmup
+    elif (
+        model_info["is_generation"]
+        and get_disagg().disaggregation_mode == "null"
+        and (prefill_len := warmup_prefill_len()) is not None
+    ):
+        # Measured HSA reserve: a chunk-sized prefill, so the cap covers the largest extend forward
+        json_data["input_ids"] = [10] * prefill_len
     else:
         json_data["text"] = [
             "The capital city of France is"

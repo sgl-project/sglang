@@ -11,10 +11,9 @@ K31_BF16_TUNED_GEMM = os.path.join(
     os.path.dirname(os.path.abspath(__file__)), "kimi_k31_bf16_tuned_gemm.csv"
 )
 
-# With the op, torch's cache starves HSA queue scratch at 128K
-# (HSA_STATUS_ERROR_OUT_OF_RESOURCES). Cookbook cells set 6 or 10, which is
-# not enough at the default mem-fraction.
-_SDMA_RUNTIME_RESERVE_GB = 22.0
+# A static reserve below this is measured too small for HSA queue scratch at
+# 128K (HSA_STATUS_ERROR_OUT_OF_RESOURCES) with the SDMA op. Measured at chunk 16384.
+_SDMA_STATIC_RESERVE_MIN_GB = 22.0
 
 
 def apply_kimi_k31_rocm_env_defaults() -> None:
@@ -25,19 +24,14 @@ def apply_kimi_k31_rocm_env_defaults() -> None:
     # the same experts as AITER's biased top-k, in under half its time
     os.environ.setdefault("SGLANG_K3_RADIX4_TOPK", "1")
     if envs.SGLANG_ROCM_K3_SDMA_MOE.get():
-        if not envs.SGLANG_ROCM_RUNTIME_RESERVE_GB.is_set():
-            envs.SGLANG_ROCM_RUNTIME_RESERVE_GB.set(_SDMA_RUNTIME_RESERVE_GB)
-        else:
-            current = envs.SGLANG_ROCM_RUNTIME_RESERVE_GB.get()
-            # 0 is an explicit opt-out; values below 22 are treated as too small
-            if 0 < current < _SDMA_RUNTIME_RESERVE_GB:
-                logger.warning(
-                    "SGLANG_ROCM_K3_SDMA_MOE raises SGLANG_ROCM_RUNTIME_RESERVE_GB "
-                    "from %s to %s (HSA queue scratch at 128K). Set 0 to reserve nothing.",
-                    current,
-                    int(_SDMA_RUNTIME_RESERVE_GB),
-                )
-                envs.SGLANG_ROCM_RUNTIME_RESERVE_GB.set(_SDMA_RUNTIME_RESERVE_GB)
+        reserve = envs.SGLANG_ROCM_RUNTIME_RESERVE_GB.get()
+        if 0 < reserve < _SDMA_STATIC_RESERVE_MIN_GB:
+            logger.warning(
+                "SGLANG_ROCM_RUNTIME_RESERVE_GB=%s is below %s GiB, which may starve "
+                "HSA queue scratch at 128K with SGLANG_ROCM_K3_SDMA_MOE.",
+                reserve,
+                int(_SDMA_STATIC_RESERVE_MIN_GB),
+            )
     if "AITER_CONFIG_GEMM_BF16" not in os.environ:
         from sglang.srt.utils.aiter_tuned_tables import GEMM_BF16, install_intree_table
 
