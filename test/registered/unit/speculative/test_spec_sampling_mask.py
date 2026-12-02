@@ -82,7 +82,7 @@ def test_mixed_output_survives_source_buffer_reuse(device):
     target_probs.zero_()
 
     expected_tokens = torch.tensor(
-        [[[3, 3], [0, 0]], [[0, 1], [1, 0]]], device=device, dtype=torch.int32
+        [[[3, 3], [0, 0]], [[0, 1], [1, 0]]], device=device, dtype=torch.int64
     )
     torch.testing.assert_close(output.token_ids, expected_tokens, rtol=0, atol=0)
     torch.testing.assert_close(
