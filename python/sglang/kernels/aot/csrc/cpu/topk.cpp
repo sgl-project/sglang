@@ -441,13 +441,12 @@ void biased_grouped_topk_kernel_impl(
       }
 
       // find group topk
-      std::partial_sort(
-          queue, queue + topk_group, queue + num_groups, [](const elem_t& x, const elem_t& y) -> bool {
-            if (x.first != y.first) {
-              return x.first > y.first;
-            }
-            return x.second < y.second;
-          });
+      std::partial_sort(queue, queue + topk_group, queue + num_groups, [](const elem_t& x, const elem_t& y) -> bool {
+        if (x.first != y.first) {
+          return x.first > y.first;
+        }
+        return x.second < y.second;
+      });
 
       for (int64_t g = 0; g < topk_group; ++g) {
         int32_t group_idx = queue[g].second;
