@@ -1936,8 +1936,12 @@ class TritonAttnBackend(AttentionBackend):
             k_buffer, v_buffer = self.kv_layers.read(layer.layer_id).kv()
             # Stage 2 consumes unscaled K/V in q.dtype. Advanced indexing
             # gives the shared reader its own rows before any in-place descale.
-            k = k_buffer[cache_loc].to(q.dtype)
-            v = v_buffer[cache_loc].to(q.dtype)
+            k = k_buffer[cache_loc]
+            v = v_buffer[cache_loc]
+            if k.dtype != q.dtype:
+                k = k.to(q.dtype)
+            if v.dtype != q.dtype:
+                v = v.to(q.dtype)
             if k_descale != 1.0:
                 k.mul_(k_descale)
             if v_descale != 1.0:
