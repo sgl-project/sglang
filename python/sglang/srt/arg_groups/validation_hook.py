@@ -688,6 +688,7 @@ def check_load_publish_args(server_args: Any):
     _, reason = resolve_load_pub_range(
         kv_endpoint=cfg.endpoint,
         replay_endpoint=cfg.replay_endpoint,
+        snapshot_endpoint=cfg.snapshot_endpoint,
         dp_size=num_dp_ranks_of(server_cfg),
         load_publish_endpoint=mode,
     )

@@ -96,6 +96,26 @@ class TestLoadPublisherGating(CustomTestCase):
         self.assertTrue(pub.enable)
         open_sock.assert_called_once_with("tcp://*:5559")
 
+    def test_snapshot_port_collision_skips_past_the_snapshot_range(self):
+        # With a snapshot ROUTER on 5559, packing after the replay range
+        # would land on it; the load range moves past it too.
+        pub, open_sock = self._build(
+            config='{"publisher": "zmq", "endpoint": "tcp://*:5557", '
+            '"replay_endpoint": "tcp://*:5558", '
+            '"snapshot_endpoint": "tcp://*:5559"}'
+        )
+        self.assertTrue(pub.enable)
+        open_sock.assert_called_once_with("tcp://*:5560")
+
+    def test_explicit_port_on_the_snapshot_range_declines(self):
+        pub, open_sock = self._build(
+            config='{"publisher": "zmq", "endpoint": "tcp://*:5557", '
+            '"snapshot_endpoint": "tcp://*:5559"}',
+            explicit="tcp://*:5559",
+        )
+        self.assertFalse(pub.enable)
+        open_sock.assert_not_called()
+
     def test_port_overflow_declines_instead_of_crashing(self):
         # kv base 65535 + dp_size pushes the load range past u16;
         # /server_info omits the key for the same reason.

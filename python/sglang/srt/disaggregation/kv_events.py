@@ -143,6 +143,7 @@ def resolve_load_pub_range(
     replay_endpoint: Optional[str],
     dp_size: int,
     load_publish_endpoint: Optional[str] = None,
+    snapshot_endpoint: Optional[str] = None,
 ) -> tuple[Optional[tuple[str, int]], Optional[str]]:
     """``((host, base), reason)`` for the load PUB range — exactly one is None.
 
@@ -153,8 +154,8 @@ def resolve_load_pub_range(
     Opt-in via ``--load-publish-endpoint``: unset (or ``off``) disables it, so
     an upgrade never reserves a port a co-hosted neighbor's KV publisher would
     bind. ``auto`` packs the range after the KV-event range, bumping past an
-    overlapping replay ROUTER range (with the conventional replay = kv + 1,
-    always); an explicit ``tcp://`` address sets it outright.
+    overlapping replay or snapshot ROUTER range (with the conventional
+    replay = kv + 1, always); an explicit ``tcp://`` address sets it outright.
 
     ``reason`` is set when an operator would want to know why publishing is
     off (unusable endpoint, collision, u16 overflow) and None when the decline
@@ -188,15 +189,17 @@ def resolve_load_pub_range(
             )
         host, kv_base = resolved
         base = kv_base + dp_size
-        replay_base = parse_tcp_port(replay_endpoint)
-        if (
-            replay_base is not None
-            and base < replay_base + dp_size
-            and replay_base < base + dp_size
-        ):
-            # Overlap implies kv < replay < kv + 2*dp_size, so packing after
-            # the replay range also clears the KV range.
-            base = replay_base + dp_size
+        # Pack after any replay or snapshot range the load range overlaps.
+        # The base only moves up from past the KV range, so it never lands
+        # back on it.
+        others = [parse_tcp_port(replay_endpoint), parse_tcp_port(snapshot_endpoint)]
+        moved = True
+        while moved:
+            moved = False
+            for port in others:
+                if port is not None and base < port + dp_size and port < base + dp_size:
+                    base = port + dp_size
+                    moved = True
     else:
         # Explicit address. Discovery still needs the kv_events block, absent
         # for a non-tcp KV endpoint — so the range would bind but never
@@ -220,7 +223,11 @@ def resolve_load_pub_range(
                 f"address (a concrete host would be connected to, not bound)"
             )
         host, base = resolved
-        for port in (parse_tcp_port(kv_endpoint), parse_tcp_port(replay_endpoint)):
+        for port in (
+            parse_tcp_port(kv_endpoint),
+            parse_tcp_port(replay_endpoint),
+            parse_tcp_port(snapshot_endpoint),
+        ):
             if port is not None and base < port + dp_size and port < base + dp_size:
                 return None, (
                     f"--load-publish-endpoint range [{base}, {base + dp_size}) "
@@ -400,6 +407,253 @@ class _ReplayState(msgspec.Struct):
     last_progress: float
 
 
+SNAPSHOT_REQUEST = b"snapshot"
+# Version of the snapshot reply. Bump on any incompatible change.
+SNAPSHOT_FORMAT = 1
+
+
+class KVSnapshotHeader(
+    msgspec.Struct,
+    array_like=True,  # type: ignore[call-arg]
+    gc=False,  # type: ignore[call-arg]
+):
+    """First frame of every snapshot chunk; the second is a ``KVEventBatch``.
+
+    A snapshot is the cache state right after live batch ``cursor``: the
+    stores of its chunks rebuild that state, and the live stream resumes at
+    ``cursor + 1`` (-1 before the first batch). It arrives as ``total``
+    chunks numbered from 0, and is usable only once all of them are in.
+    """
+
+    format: int
+    # False when the publisher cannot serve a snapshot; the chunk is empty.
+    available: bool
+    cursor: int
+    index: int
+    total: int
+
+
+class _SnapshotState(msgspec.Struct):
+    # Unsent chunks, each the (header, batch) frames of one message.
+    batches: deque[tuple[bytes, bytes]]
+    last_progress: float
+
+
+def _pack_batch_frame(ts: bytes, pieces: list[bytes], rank: bytes) -> bytes:
+    """msgpack bytes of ``[ts, [events...], attn_dp_rank]`` from encoded parts.
+
+    Equal to encoding the ``EventBatch`` in one call. Events are encoded one
+    by one so the same bytes serve the live frame and the snapshot.
+    """
+    n = len(pieces)
+    if n < 16:
+        header = bytes((0x90 | n,))
+    elif n < 1 << 16:
+        header = b"\xdc" + n.to_bytes(2, "big")
+    else:
+        header = b"\xdd" + n.to_bytes(4, "big")
+    return b"".join((b"\x93", ts, header, *pieces, rank))
+
+
+class KVCacheShadow:
+    """The cache state a subscriber that missed no event would hold, kept as
+    the published stores themselves.
+
+    Each ``BlockStored`` stays one run: its block hashes, parent, attributes
+    and the encoded bytes that were published. A removal trims the run (or,
+    when it falls inside, splits it); only then are the run's tokens decoded,
+    and they are encoded again at the next export. ``AllBlocksCleared`` drops
+    everything. A removal without a medium applies to every medium. These are
+    the rules sgl-router applies to the live stream, so exporting the runs,
+    each after the run that holds its parent, rebuilds the state the stream
+    would have built.
+    """
+
+    # Runs per snapshot chunk; a run holds one published store.
+    EVENTS_PER_CHUNK = 64
+
+    def __init__(self) -> None:
+        # run id -> [hashes, parent, encoded or None, attrs, tokens or None, spans]
+        # attrs: (block_size, lora_id, medium as published, cache_salt,
+        #         lora_name, medium key, request_cache_salt)
+        self._runs: dict[int, list] = {}
+        # medium key -> block hash -> run id
+        self._where: dict[str, dict[int, int]] = {}
+        self._next = 0
+        self._pack = msgspec.msgpack.Encoder()
+        # Untyped: a bigram (EAGLE) page carries token pairs, not ints.
+        self._dec = msgspec.msgpack.Decoder()
+
+    def __len__(self) -> int:
+        return sum(len(where) for where in self._where.values())
+
+    @staticmethod
+    def _medium(medium: Optional[str]) -> str:
+        # A store without a medium is a device store. An enum member hashes by
+        # its name, not its value, so use the plain string as the key.
+        if medium is None:
+            return StorageMedium.GPU.value
+        return medium.value if isinstance(medium, enum.Enum) else medium
+
+    def apply(self, event: Any, encoded: bytes) -> None:
+        """Fold one published event; ``encoded`` is its msgpack encoding."""
+        if isinstance(event, BlockStored):
+            n = len(event.block_hashes)
+            if n > 1 and len(event.token_ids) != event.block_size * n:
+                raise ValueError("BlockStored tokens do not align with its hashes")
+            key = self._medium(event.medium)
+            where = self._where.setdefault(key, {})
+            spans = event.mm_routing_spans
+            if event.session_id is not None:
+                # session_id is attribution for the request, not block state.
+                encoded = self._pack.encode(
+                    BlockStored(
+                        block_hashes=event.block_hashes,
+                        parent_block_hash=event.parent_block_hash,
+                        token_ids=event.token_ids,
+                        block_size=event.block_size,
+                        lora_id=event.lora_id,
+                        medium=event.medium,
+                        cache_salt=event.cache_salt,
+                        lora_name=event.lora_name,
+                        mm_routing_spans=spans,
+                        request_cache_salt=event.request_cache_salt,
+                    )
+                )
+            attrs = (
+                event.block_size,
+                event.lora_id,
+                event.medium,
+                event.cache_salt,
+                event.lora_name,
+                key,
+                event.request_cache_salt,
+            )
+            rid = self._next
+            self._next += 1
+            self._runs[rid] = [
+                list(event.block_hashes),
+                event.parent_block_hash,
+                encoded,
+                attrs,
+                None,
+                None if spans is None else list(spans),
+            ]
+            for block_hash in event.block_hashes:
+                old = where.get(block_hash)
+                if old is not None:
+                    self._drop(old, block_hash, where)
+                where[block_hash] = rid
+        elif isinstance(event, BlockRemoved):
+            keys = (
+                list(self._where)
+                if event.medium is None
+                else [self._medium(event.medium)]
+            )
+            # Back to front: the engine evicts from the tail, which trims a run.
+            for block_hash in reversed(event.block_hashes):
+                for key in keys:
+                    where = self._where.get(key)
+                    rid = None if where is None else where.pop(block_hash, None)
+                    if rid is not None:
+                        self._drop(rid, block_hash, where)
+        elif isinstance(event, AllBlocksCleared):
+            self._runs.clear()
+            self._where.clear()
+        else:
+            raise ValueError(f"Unsupported KV event: {type(event).__name__}")
+
+    def _drop(self, rid: int, block_hash: int, where: dict[int, int]) -> None:
+        """Remove one block from its run; blocks after it become a new run."""
+        run = self._runs[rid]
+        hashes, size = run[0], run[3][0]
+        i = len(hashes) - 1 if hashes[-1] == block_hash else hashes.index(block_hash)
+        if run[4] is None:
+            run[4] = self._dec.decode(run[2])["token_ids"]
+        tokens = run[4]
+        if i < len(hashes) - 1:
+            rest = self._next
+            self._next += 1
+            self._runs[rest] = [
+                hashes[i + 1 :],
+                block_hash,
+                None,
+                run[3],
+                tokens[(i + 1) * size :],
+                None if run[5] is None else run[5][i + 1 :],
+            ]
+            for later in hashes[i + 1 :]:
+                where[later] = rest
+        del hashes[i:]
+        del tokens[i * size :]
+        if run[5] is not None:
+            del run[5][i:]
+        run[2] = None
+        if not hashes:
+            del self._runs[rid]
+
+    def _encode(self, run: list) -> bytes:
+        if run[2] is None:
+            size, lora_id, medium, salt, lora_name, _, request_salt = run[3]
+            run[2] = self._pack.encode(
+                BlockStored(
+                    block_hashes=run[0],
+                    parent_block_hash=run[1],
+                    token_ids=run[4],
+                    block_size=size,
+                    lora_id=lora_id,
+                    medium=medium,
+                    cache_salt=salt,
+                    lora_name=lora_name,
+                    mm_routing_spans=run[5],
+                    request_cache_salt=request_salt,
+                )
+            )
+            run[4] = None
+        return run[2]
+
+    def _parent_run(self, parent: Optional[int], key: str) -> Optional[int]:
+        if parent is None:
+            return None
+        where = self._where.get(key)
+        prid = None if where is None else where.get(parent)
+        if prid is None:
+            # The parent may be held in another medium only; it still comes first.
+            for other in self._where.values():
+                prid = other.get(parent)
+                if prid is not None:
+                    break
+        return prid
+
+    def export(self) -> list[bytes]:
+        """Encoded stores of every run, each after the run holding its parent."""
+        emitted: set[int] = set()
+        waiting: dict[int, list[int]] = {}
+        out: list[bytes] = []
+        for rid, run in self._runs.items():
+            prid = self._parent_run(run[1], run[3][5])
+            if prid is not None and prid != rid and prid not in emitted:
+                waiting.setdefault(prid, []).append(rid)
+                continue
+            out.append(self._encode(run))
+            emitted.add(rid)
+            if waiting:
+                stack = [rid]
+                while stack:
+                    for child in waiting.pop(stack.pop(), ()):
+                        out.append(self._encode(self._runs[child]))
+                        emitted.add(child)
+                        stack.append(child)
+        if len(emitted) != len(self._runs):
+            # Runs whose parents form a cycle are never emitted.
+            logger.warning(
+                "KV snapshot left out runs: exported %d of %d",
+                len(emitted),
+                len(self._runs),
+            )
+        return out
+
+
 class ZmqEventPublisher(EventPublisher):
     """Reliable PUB/ROUTER publisher with an in-memory replay buffer.
 
@@ -417,6 +671,14 @@ class ZmqEventPublisher(EventPublisher):
         Optional ROUTER address for replay requests. When given, subscribers can
         request missed batches by sending the starting sequence number as an
         8-byte big-endian integer.
+    snapshot_endpoint:
+        Optional ROUTER address that serves the current cache state. A
+        DEALER asks as it does for a replay, with the single frame
+        ``snapshot``. The reply is one or more ``[header, batch]`` messages:
+        a ``KVSnapshotHeader`` and a ``KVEventBatch`` of stores, parents
+        before children. Like a replay it is sent a bounded number of
+        messages per publishing step, so a large cache does not stall live
+        publication.
     buffer_steps:
         Number of past batches to keep for replay.
     hwm:
@@ -433,14 +695,25 @@ class ZmqEventPublisher(EventPublisher):
     SHUTDOWN_TIMEOUT: float = 1.0
     END_SEQ = (-1).to_bytes(8, "big", signed=True)
     MAX_PENDING_REPLAYS = 16
+    # The send budget and idle timeout apply to snapshot replies as well.
     REPLAY_SEND_BUDGET = 256
     REPLAY_IDLE_TIMEOUT = 30.0
+    MAX_PENDING_SNAPSHOTS = 4
+    SNAPSHOT_SEND_HWM = 16
+
+    # Snapshots are off unless __init__ is given a snapshot_endpoint.
+    _snapshot: Optional[zmq.Socket] = None
+    _snapshot_endpoint: Optional[str] = None
+    _local_snapshot_endpoint: Optional[str] = None
+    _shadow: Optional[KVCacheShadow] = None
+    _last_seq: int = -1
 
     def __init__(
         self,
         attn_dp_rank: int,
         endpoint: str = "tcp://*:5557",
         replay_endpoint: Optional[str] = None,
+        snapshot_endpoint: Optional[str] = None,
         buffer_steps: int = 10_000,
         hwm: int = 100_000,
         max_queue_size: int = 100_000,
@@ -464,8 +737,20 @@ class ZmqEventPublisher(EventPublisher):
         self._replay_endpoint = self.offset_endpoint_port(
             replay_endpoint, self._dp_rank
         )
+        self._snapshot_endpoint = self.offset_endpoint_port(
+            snapshot_endpoint, self._dp_rank
+        )
+        self._snapshot: Optional[zmq.Socket] = None
+        self._local_snapshot_endpoint: Optional[str] = None
+        # None when snapshots are off, or after the shadow failed.
+        self._shadow: Optional[KVCacheShadow] = (
+            KVCacheShadow() if snapshot_endpoint is not None else None
+        )
+        self._pending_snapshots: OrderedDict[bytes, _SnapshotState] = OrderedDict()
+        self._last_seq = -1
         self._hwm = hwm
         self._socket_setup()
+        self._snapshot_socket_setup()
 
         # Payload
         self._seq_gen = count()
@@ -524,6 +809,9 @@ class ZmqEventPublisher(EventPublisher):
         replay_endpoint = local_endpoint(self._local_replay_endpoint)
         if replay_endpoint is not None:
             source["replay_endpoint"] = replay_endpoint
+        snapshot_endpoint = local_endpoint(self._local_snapshot_endpoint)
+        if snapshot_endpoint is not None:
+            source["snapshot_endpoint"] = snapshot_endpoint
         return source
 
     def shutdown(self) -> None:
@@ -557,6 +845,8 @@ class ZmqEventPublisher(EventPublisher):
                 self._pub.close(linger=0)
             if self._replay is not None:
                 self._replay.close(linger=0)
+            if self._snapshot is not None:
+                self._snapshot.close(linger=0)
         finally:
             pass  # Do not terminate context; other sockets may use it
 
@@ -605,6 +895,18 @@ class ZmqEventPublisher(EventPublisher):
             self._replay.bind(self._replay_endpoint)
             self._local_replay_endpoint = self._bound_endpoint(self._replay)
 
+    def _snapshot_socket_setup(self) -> None:
+        if self._snapshot_endpoint is None:
+            return
+        self._snapshot = self._ctx.socket(zmq.ROUTER)
+        self._snapshot.setsockopt(zmq.ROUTER_MANDATORY, 1)
+        # Few chunks wait in the socket per client: a client that does not
+        # read keeps its snapshot pending (at most MAX_PENDING_SNAPSHOTS) until
+        # the idle timeout, instead of parking all of it in zmq.
+        self._snapshot.setsockopt(zmq.SNDHWM, self.SNAPSHOT_SEND_HWM)
+        self._snapshot.bind(self._snapshot_endpoint)
+        self._local_snapshot_endpoint = self._bound_endpoint(self._snapshot)
+
     @staticmethod
     def _bound_endpoint(socket: zmq.Socket) -> str:
         endpoint = socket.getsockopt_string(zmq.LAST_ENDPOINT)
@@ -631,9 +933,19 @@ class ZmqEventPublisher(EventPublisher):
                 except Exception as e:
                     logger.exception("Error in replay: %s", e)
 
+            # --- snapshot (non-critical) -------------------------------
+            if self._snapshot is not None:
+                try:
+                    self._service_snapshot()
+                except Exception as e:
+                    logger.exception("Error in snapshot: %s", e)
+
             # --- main queue (critical) ---------------------------------
+            # A snapshot larger than one send budget goes out over several
+            # rounds; do not idle between them.
+            unsent_snapshot = self._snapshot is not None and self._pending_snapshots
             try:
-                event = self._event_queue.get(timeout=0.1)
+                event = self._event_queue.get(timeout=0.001 if unsent_snapshot else 0.1)
                 if event is None:
                     break  # Sentinel received, exit thread
             except queue.Empty:
@@ -642,17 +954,113 @@ class ZmqEventPublisher(EventPublisher):
             try:
                 seq = next(self._seq_gen)
 
-                payload = self._pack.encode(event)
+                if self._snapshot is None:
+                    payload = self._pack.encode(event)
+                else:
+                    payload = self._encode_and_record(event)
                 seq_bytes = seq.to_bytes(8, "big")
                 self._pub.send_multipart((self._topic_bytes, seq_bytes, payload))
 
                 self._buffer.append((seq, payload))
+                self._last_seq = seq
                 self._event_queue.task_done()
 
             except Exception as e:
                 # Publishing failed;  back-off a bit to avoid a tight error loop
                 logger.exception("Error in publisher thread: %s", e)
                 time.sleep(0.1)
+
+    def _encode_and_record(self, batch: EventBatch) -> bytes:
+        """Encode a batch event by event and fold the events into the shadow.
+
+        The fold happens before the batch is sent, on the publishing thread,
+        so a snapshot always covers exactly the batches up to its sequence.
+        """
+        pieces = [self._pack.encode(event) for event in batch.events]
+        if self._shadow is not None:
+            try:
+                for event, piece in zip(batch.events, pieces):
+                    self._shadow.apply(event, piece)
+            except Exception:
+                logger.exception(
+                    "KV snapshot fold failed; snapshots are unavailable until "
+                    "the engine restarts"
+                )
+                self._shadow = None
+        return _pack_batch_frame(
+            self._pack.encode(batch.ts), pieces, self._pack.encode(batch.attn_dp_rank)
+        )
+
+    def _service_snapshot(self) -> None:
+        """Advance bounded snapshot work without blocking live publication."""
+        assert self._snapshot is not None
+
+        if len(
+            self._pending_snapshots
+        ) < self.MAX_PENDING_SNAPSHOTS and self._snapshot.poll(0, zmq.POLLIN):
+            self._receive_snapshot_request()
+        self._send_pending(
+            self._snapshot,
+            self._pending_snapshots,
+            "Snapshot",
+            self._snapshot_frames,
+        )
+
+    def _receive_snapshot_request(self) -> None:
+        assert self._snapshot is not None
+
+        frames = self._snapshot.recv_multipart()
+        if len(frames) != 3 or frames[2] != SNAPSHOT_REQUEST:
+            logger.warning("Invalid snapshot request: %s", frames[1:])
+            return
+        # Taken on the publishing thread, between two batches, so the state
+        # is exactly the one after batch `_last_seq`.
+        cursor = self._last_seq
+        try:
+            chunks = self._snapshot_chunks(cursor, self._shadow)
+        except Exception:
+            logger.exception(
+                "KV snapshot export failed; snapshots are unavailable until "
+                "the engine restarts"
+            )
+            self._shadow = None
+            chunks = self._snapshot_chunks(cursor, None)
+        self._pending_snapshots[frames[0]] = _SnapshotState(
+            batches=chunks, last_progress=time.monotonic()
+        )
+
+    def _snapshot_chunks(
+        self, cursor: int, shadow: Optional[KVCacheShadow]
+    ) -> deque[tuple[bytes, bytes]]:
+        """The (header, batch) frames of each chunk of a snapshot.
+
+        Without a shadow the reply is one empty chunk marked unavailable.
+        """
+        ts = self._pack.encode(time.time())
+        rank = self._pack.encode(self._dp_rank)
+        pieces = shadow.export() if shadow is not None else []
+        step = KVCacheShadow.EVENTS_PER_CHUNK
+        # An empty cache still answers with one (empty) chunk.
+        starts = range(0, max(len(pieces), 1), step)
+        return deque(
+            (
+                self._pack.encode(
+                    KVSnapshotHeader(
+                        format=SNAPSHOT_FORMAT,
+                        available=shadow is not None,
+                        cursor=cursor,
+                        index=index,
+                        total=len(starts),
+                    )
+                ),
+                _pack_batch_frame(ts, pieces[start : start + step], rank),
+            )
+            for index, start in enumerate(starts)
+        )
+
+    @staticmethod
+    def _snapshot_frames(state: _SnapshotState) -> tuple[tuple[bytes, ...], bool]:
+        return state.batches[0], len(state.batches) == 1
 
     def _service_replay(self) -> None:
         """Advance bounded replay work without blocking live publication."""
@@ -662,48 +1070,54 @@ class ZmqEventPublisher(EventPublisher):
             0, zmq.POLLIN
         ):
             self._receive_replay_request()
+        self._send_pending(
+            self._replay, self._pending_replays, "Replay", self._replay_frames
+        )
 
+    def _replay_frames(self, state: _ReplayState) -> tuple[tuple[bytes, ...], bool]:
+        if state.batches:
+            seq, payload = state.batches[0]
+            return (self._topic_bytes, seq.to_bytes(8, "big"), payload), False
+        return (b"", self.END_SEQ, b""), True
+
+    def _send_pending(self, socket: zmq.Socket, pending, what: str, frames_of) -> None:
+        """Send queued messages to their requesters, up to the send budget.
+
+        ``frames_of(state)`` gives the next message of a request and whether
+        it is the last one.
+        """
         budget = self.REPLAY_SEND_BUDGET
-        for _ in range(len(self._pending_replays)):
+        for _ in range(len(pending)):
             if budget == 0:
                 break
-            client_id, state = self._pending_replays.popitem(last=False)
+            client_id, state = pending.popitem(last=False)
             if time.monotonic() - state.last_progress >= self.REPLAY_IDLE_TIMEOUT:
-                logger.warning("Replay expired without send progress for %r", client_id)
+                logger.warning(
+                    "%s expired without send progress for %r", what, client_id
+                )
                 continue
 
             while budget > 0:
                 budget -= 1
-                if state.batches:
-                    seq, payload = state.batches[0]
-                    seq_bytes = seq.to_bytes(8, "big")
-                else:
-                    seq_bytes, payload = self.END_SEQ, b""
+                frames, last = frames_of(state)
                 try:
-                    self._replay.send_multipart(
-                        (
-                            client_id,
-                            b"",
-                            self._topic_bytes if state.batches else b"",
-                            seq_bytes,
-                            payload,
-                        ),
-                        flags=zmq.DONTWAIT,
-                    )
+                    socket.send_multipart((client_id, b"", *frames), flags=zmq.DONTWAIT)
                 except zmq.Again:
-                    # Keep the unsent batch (including the terminal marker).
-                    self._pending_replays[client_id] = state
+                    # Keep the unsent message (including the terminal marker).
+                    pending[client_id] = state
                     break
                 except zmq.ZMQError as error:
-                    logger.warning("Abandoning replay for %r: %s", client_id, error)
+                    logger.warning(
+                        "Abandoning %s for %r: %s", what.lower(), client_id, error
+                    )
                     break
 
                 state.last_progress = time.monotonic()
-                if not state.batches:
-                    break  # The terminal marker was accepted by the socket.
+                if last:
+                    break  # The final message was accepted by the socket.
                 state.batches.popleft()
             else:
-                self._pending_replays[client_id] = state
+                pending[client_id] = state
 
     def _receive_replay_request(self) -> None:
         assert self._replay is not None  # narrows type for mypy
@@ -775,6 +1189,9 @@ class KVEventsConfig(BaseModel):
     replay_endpoint: Optional[str] = None
     """The zmq endpoint to use for replaying kv events.
     """
+
+    snapshot_endpoint: Optional[str] = None
+    """The zmq endpoint that serves a snapshot of the current cache state."""
 
     buffer_steps: int = 10_000
     """The number of steps to cache for replay endpoint. Will only save
