@@ -3727,7 +3727,7 @@ class Scheduler(
         ):
             self._reject_bad_request(
                 req,
-                "A prefill request without a bootstrap host has no decode to "
+                "A prefill request without a bootstrap host or room has no decode to "
                 "continue it, so max_new_tokens must be 0 or 1; got "
                 f"max_new_tokens={req.sampling_params.max_new_tokens}.",
             )

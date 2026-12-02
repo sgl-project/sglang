@@ -1947,14 +1947,14 @@ class CommonKVManager(BaseKVManager):
             )
         return synced_port
 
-    def register_to_bootstrap(self):
-        """Register prefill server info to bootstrap server via HTTP PUT."""
+    def _resolve_bootstrap_server_address(self) -> NetworkAddress:
+        """Address used by prefill ranks to reach their own bootstrap server."""
         if self.dist_init_addr:
             # Multi-node case: bootstrap server's host is dist_init_addr
             host = NetworkAddress.parse(self.dist_init_addr).resolved().host
         else:
             # Single-node case: bootstrap server's host is the same as http server's host
-            host = self.bootstrap_host
+            host = NetworkAddress(self.bootstrap_host, self.bootstrap_port).host
             # A wildcard bind address (0.0.0.0 / ::) is not a valid HTTP Host
             # and can't be connected to; rewrite it to the same-family loopback,
             # which the wildcard listener also binds.  (self.local_ip is wrong
@@ -1962,8 +1962,12 @@ class CommonKVManager(BaseKVManager):
             # e.g. IPv6 while the server is bound to 0.0.0.0.)
             host = {"0.0.0.0": "127.0.0.1", "::": "::1"}.get(host, host)
 
-        bootstrap_na = NetworkAddress(host, self.bootstrap_port)
-        url = f"{bootstrap_na.to_url()}/route"
+        return NetworkAddress(host, self.bootstrap_port)
+
+    def register_to_bootstrap(self):
+        """Register prefill server info to bootstrap server via HTTP PUT."""
+        self.bootstrap_server_address = self._resolve_bootstrap_server_address()
+        url = f"{self.bootstrap_server_address.to_url()}/route"
         attn_tp = (self.attn_tp_size, self.attn_tp_rank)
         attn_cp = (self.attn_cp_size, self.attn_cp_rank)
         if get_parallel().enable_cp_tp_group_sharing:

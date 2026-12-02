@@ -149,6 +149,11 @@ class TestRegisterToBootstrap(CustomTestCase):
         mgr.register_to_bootstrap = CommonKVManager.register_to_bootstrap.__get__(
             mgr, CommonKVManager
         )
+        mgr._resolve_bootstrap_server_address = (
+            CommonKVManager._resolve_bootstrap_server_address.__get__(
+                mgr, CommonKVManager
+            )
+        )
         mgr._register_topology_row = CommonKVManager._register_topology_row.__get__(
             mgr, CommonKVManager
         )

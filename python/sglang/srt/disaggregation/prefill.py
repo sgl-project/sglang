@@ -123,6 +123,7 @@ from sglang.srt.runtime_context import (
 )
 from sglang.srt.utils import is_npu
 from sglang.srt.utils.device import async_d2h
+from sglang.srt.utils.network import NetworkAddress
 from sglang.srt.utils.rank_consensus_checker import rank_consensus
 
 if TYPE_CHECKING:
@@ -561,10 +562,25 @@ class PrefillBootstrapQueue:
             else self.transfer_backend
         )
         kv_sender_class = get_kv_class(backend, KVClassType.SENDER)
+        if backend != TransferBackend.FAKE and req.bootstrap_host is None:
+            bootstrap_addr = self.kv_manager.bootstrap_server_address
+            if self.kv_manager.attn_dp_size > 1:
+                # Each Rust attention-DP listener owns its registry. Decode
+                # queries the listener that accepted this prefill request.
+                for listener in self.scheduler.rust_server_endpoints:
+                    if listener["dp_rank"] == self.kv_manager.attn_dp_rank:
+                        bootstrap_addr = NetworkAddress.parse(
+                            listener["endpoint"].removeprefix("http://")
+                        )
+                        break
+        else:
+            bootstrap_addr = NetworkAddress(
+                req.bootstrap_host or FAKE_BOOTSTRAP_HOST, self.bootstrap_port
+            )
 
         req.disagg_kv_sender = kv_sender_class(
             mgr=self.kv_manager,
-            bootstrap_addr=f"{req.bootstrap_host}:{self.bootstrap_port}",
+            bootstrap_addr=bootstrap_addr.to_host_port_str(),
             bootstrap_room=req.bootstrap_room,
             req_has_disagg_prefill_dp_rank=req.disagg_prefill_dp_rank is not None,
         )
