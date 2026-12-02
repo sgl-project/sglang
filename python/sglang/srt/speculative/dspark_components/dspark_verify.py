@@ -46,6 +46,7 @@ from sglang.srt.managers.schedule_batch import ScheduleBatch
 from sglang.srt.mem_cache.kv.alloc.id_space import IdSpaceKind
 from sglang.srt.model_executor.forward_mode import CaptureHiddenMode, ForwardMode
 from sglang.srt.sampling.sampling_batch_info import SamplingFacts
+from sglang.srt.sampling.verify_accept import BlockAccept
 from sglang.srt.speculative.dflash_info import DFlashVerifyInput
 from sglang.srt.speculative.dflash_info_v2 import DFlashDraftInputV2
 from sglang.srt.speculative.dflash_utils import build_speculative_verify_target_probs
@@ -188,7 +189,7 @@ class TargetVerifyExecutor:
         prefix_lens: torch.Tensor,
         draft_tokens: torch.Tensor,
         simulate_bonus_sampling_info=None,
-    ) -> AcceptOuts:
+    ) -> BlockAccept:
         """Produce the per-request accept outcome after target verify.
 
         Folded path: the accept/finalize/out-token kernels already ran inside
@@ -219,7 +220,7 @@ class TargetVerifyExecutor:
             if greedy_bonus
             else SpecTpSyncSite.DSPARK_ACCEPT_SAMPLE
         )
-        return build_accept_outs(
+        return build_block_accept(
             correct_len=correct_len,
             bonus=bonus,
             cap_trim_lens=cap_trim_lens,
@@ -562,15 +563,6 @@ class CommitInjectCtx(msgspec.Struct):
     # SGLANG_OPT_DSV41_POST_FORWARD_CUDA_GRAPH: returns the target's engram hasher
     # (or None), whose history commit the static epilogue then records in-graph.
     resolve_engram_hasher: Optional[object] = None
-
-
-class AcceptOuts(msgspec.Struct):
-    correct_len: torch.Tensor
-    bonus: torch.Tensor
-    cap_trim_lens: torch.Tensor
-    commit_lens: torch.Tensor
-    new_seq_lens: torch.Tensor
-    out_tokens: torch.Tensor
 
 
 class StaticVerifyIO(msgspec.Struct, frozen=True):
@@ -987,18 +979,18 @@ class DsparkVerifyEpilogue:
         self.future_relay.new_seq_lens[rows] = self.new_seq_lens_buf[:bs]
         self.future_relay.output_tokens[rows] = self.bonus_buf[:bs]
 
-    def read_accept(self, bs: int) -> AcceptOuts:
-        return AcceptOuts(
-            correct_len=self.correct_len_buf[:bs],
-            bonus=self.bonus_buf[:bs],
+    def read_accept(self, bs: int) -> BlockAccept:
+        return BlockAccept(
+            num_correct_drafts=self.correct_len_buf[:bs],
+            bonus_tokens=self.bonus_buf[:bs],
             cap_trim_lens=self.cap_trim_lens_buf[:bs],
-            commit_lens=self.commit_lens_buf[:bs],
+            accept_lens=self.commit_lens_buf[:bs],
             new_seq_lens=self.new_seq_lens_buf[:bs],
-            out_tokens=self.out_tokens_buf[:bs],
+            tokens=self.out_tokens_buf[:bs],
         )
 
     def read_block_accept_lens(self, bs: int) -> Optional[torch.Tensor]:
-        """commit_lens + cap_trim_lens from the in-graph accept, or None."""
+        """accept_lens + cap_trim_lens from the in-graph accept, or None."""
         if self.block_accept_lens_buf is None:
             return None
         return self.block_accept_lens_buf[:bs]
@@ -1116,9 +1108,9 @@ class DsparkVerifyEpilogue:
             cutoff_verify_lens=cutoff_verify_lens,
         )
         if self.simulate_fold:
-            # Before the TP broadcast in build_accept_outs: every rank commits rank 0's draw.
+            # Before the TP broadcast in build_block_accept: every rank commits rank 0's draw.
             bonus = self.sim_bonus(logits, bs).to(bonus.dtype).view_as(bonus)
-        accept = build_accept_outs(
+        accept = build_block_accept(
             correct_len=correct_len,
             bonus=bonus,
             cap_trim_lens=cap_trim_lens,
@@ -1133,7 +1125,7 @@ class DsparkVerifyEpilogue:
             out=self.read_accept(bs),
             block_accept_lens_out=self.read_block_accept_lens(bs),
         )
-        return accept.commit_lens
+        return accept.accept_lens
 
     def _commit_inject(
         self, commit_lens, verify_lens, seq_lens, req_pool_indices, bs: int
@@ -1172,7 +1164,7 @@ class DsparkVerifyEpilogue:
             )
 
 
-def build_accept_outs(
+def build_block_accept(
     *,
     correct_len: torch.Tensor,
     bonus: torch.Tensor,
@@ -1187,11 +1179,11 @@ def build_accept_outs(
     target_logits: Optional[torch.Tensor] = None,
     simulate_bonus_sampling_info=None,
     simulated_bonus_seed: Optional[int] = None,
-    out: Optional[AcceptOuts] = None,
+    out: Optional[BlockAccept] = None,
     block_accept_lens_out: Optional[torch.Tensor] = None,
-) -> AcceptOuts:
+) -> BlockAccept:
     """``out``: static buffers (the in-graph accept's) to copy the results into;
-    ``block_accept_lens_out`` (with ``out``) gets commit_lens + cap_trim_lens.
+    ``block_accept_lens_out`` (with ``out``) gets accept_lens + cap_trim_lens.
     ``simulated_bonus_seed`` (with ``simulate_bonus_sampling_info``) seeds the bonus."""
     bs = correct_len.shape[0]
     if simulated_correct_len is not None:
@@ -1234,24 +1226,24 @@ def build_accept_outs(
         verify_num_draft_tokens=verify_num_draft_tokens,
         gamma=gamma,
     )
-    accept = AcceptOuts(
-        correct_len=correct_len,
-        bonus=bonus,
+    accept = BlockAccept(
+        num_correct_drafts=correct_len,
+        bonus_tokens=bonus,
         cap_trim_lens=finalized.cap_trim_lens,
-        commit_lens=finalized.commit_lens,
+        accept_lens=finalized.commit_lens,
         new_seq_lens=finalized.new_seq_lens,
-        out_tokens=out_tokens,
+        tokens=out_tokens,
     )
     if out is not None:
-        out.correct_len.copy_(accept.correct_len)
-        out.bonus.copy_(accept.bonus)
+        out.num_correct_drafts.copy_(accept.num_correct_drafts)
+        out.bonus_tokens.copy_(accept.bonus_tokens)
         out.cap_trim_lens.copy_(accept.cap_trim_lens)
-        out.commit_lens.copy_(accept.commit_lens)
+        out.accept_lens.copy_(accept.accept_lens)
         out.new_seq_lens.copy_(accept.new_seq_lens)
-        out.out_tokens.copy_(accept.out_tokens)
+        out.tokens.copy_(accept.tokens)
         if block_accept_lens_out is not None:
             torch.add(
-                accept.commit_lens, accept.cap_trim_lens, out=block_accept_lens_out
+                accept.accept_lens, accept.cap_trim_lens, out=block_accept_lens_out
             )
         return out
     return accept
