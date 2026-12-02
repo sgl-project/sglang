@@ -246,3 +246,13 @@ def test_unsupported_paths_are_rejected(monkeypatch):
     policy.sp = True
     with pytest.raises(ValueError, match="sequence parallelism"):
         sample(policy, torch.zeros(1, H, A), rtc_guidance=single)
+
+
+def test_noise_and_guidance_inputs_are_not_mutated():
+    gen = torch.Generator().manual_seed(7)
+    noise = torch.randn(1, H, A, generator=gen)
+    guide = Pi05RTCGuidance(torch.randn(1, 5, A, generator=gen), 2)
+    noise_before, guide_before = noise.clone(), guide.actions.clone()
+    sample(FakePolicy(), noise, rtc_guidance=guide)
+    assert torch.equal(noise, noise_before)
+    assert torch.equal(guide.actions, guide_before)
