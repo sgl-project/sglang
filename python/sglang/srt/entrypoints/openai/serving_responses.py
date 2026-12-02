@@ -567,7 +567,8 @@ class OpenAIServingResponses(OpenAIServingChat):
             return self.create_error_response(str(e), param="tool_choice")
         except (ValueError, TypeError, RuntimeError, jinja2.TemplateError) as e:
             logger.exception("Error in preprocessing prompt inputs")
-            return self.create_error_response(f"{e} {e.__cause__}")
+            message = str(e) if e.__cause__ is None else f"{e} {e.__cause__}"
+            return self.create_error_response(message)
 
         request_metadata = RequestResponseMetadata(request_id=request.request_id)
         if raw_request:

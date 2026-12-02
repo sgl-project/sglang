@@ -201,6 +201,22 @@ class InputMessageConstructionTestCase(CustomTestCase):
                     ["reasoning", "function_call"],
                 )
 
+    def test_preprocessing_error_message_has_no_trailing_none(self):
+        """Bug regression: a preprocessing error without a __cause__ reached the
+        client as "<message> None"."""
+        serving = make_serving()
+        serving.use_harmony = True
+        request = ResponsesRequest(
+            model="x",
+            input="hi",
+            tools=[{"type": "function", "name": "f", "parameters": {}}],
+            tool_choice="none",
+        )
+        response = asyncio.run(serving.create_responses(request))
+        self.assertEqual(response.status_code, 400)
+        message = orjson.loads(response.body)["error"]["message"]
+        self.assertTrue(message.endswith("use tool_choice='auto'."), message)
+
     def test_harmony_instructions_are_rebuilt_for_each_request(self):
         serving = make_serving()
         serving.use_harmony = True
