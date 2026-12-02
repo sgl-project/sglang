@@ -2097,7 +2097,13 @@ class TRTLLMHAAttnBackend(FlashInferAttnBackend):
                 )
 
         num_requests = seq_lens.shape[0]
-        num_splits = min(self.forward_metadata.decode_seq_len_splits, num_requests)
+        # A sliding-window layer reads at most window_left + 1 tokens per request, so
+        # its requests are already balanced and length groups only add launches.
+        num_splits = (
+            1
+            if window_left >= 0
+            else min(self.forward_metadata.decode_seq_len_splits, num_requests)
+        )
         reorder_requests = self.forward_metadata.decode_reorder_requests
         if num_splits == 1 and not reorder_requests:
             return run_group(query, block_tables, seq_lens, out)
