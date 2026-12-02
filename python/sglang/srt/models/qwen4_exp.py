@@ -16,6 +16,7 @@ import triton.language as tl
 from torch import nn
 
 from sglang.kernels.ops.elementwise.elementwise import fused_sigmoid_mul
+from sglang.kernels.ops.quantization.fp8_utils import fp8_dtype_to_triton
 from sglang.srt.configs.qwen4_exp import Qwen4ExpConfig, Qwen4ExpTextConfig
 from sglang.srt.distributed import tensor_model_parallel_all_reduce
 from sglang.srt.distributed.device_communicators.pynccl_allocator import (
@@ -948,7 +949,7 @@ def _gather_ple_embedding_from_pinned_kernel(
     embedding_dim,
     tp_vocab_start,
     tp_vocab_end,
-    is_fp8: tl.constexpr,
+    WEIGHT_DTYPE: tl.constexpr,
     BLOCK_D: tl.constexpr,
 ):
     row_id = tl.program_id(0)
@@ -957,15 +958,17 @@ def _gather_ple_embedding_from_pinned_kernel(
     local_idx = tl.where(in_range, global_idx - tp_vocab_start, 0)
     offsets = tl.arange(0, BLOCK_D)
     mask = offsets < embedding_dim
-    if is_fp8:
-        weight_ptr = weight_ptr.to(tl.int64).to(tl.pointer_type(tl.float8e4nv))
-    else:
-        weight_ptr = weight_ptr.to(tl.int64).to(tl.pointer_type(tl.bfloat16))
+    weight_ptr = weight_ptr.to(tl.int64).to(tl.pointer_type(WEIGHT_DTYPE))
     values = tl.load(
         weight_ptr + local_idx * embedding_dim + offsets,
         mask=mask,
         other=0.0,
-    ).to(tl.bfloat16)
+    )
+    if WEIGHT_DTYPE == tl.float8e4b15:
+        # E4M3FN storage has bias 7; SM < 89 uses Triton's bias-15 type.
+        values = values.to(tl.float32) * 256.0
+        values = tl.where(tl.abs(values) == 480.0, float("nan"), values)
+    values = values.to(tl.bfloat16)
     tl.store(
         output_ptr + row_id * embedding_dim + offsets,
         tl.where(in_range, values, 0.0),
@@ -1128,7 +1131,11 @@ class Qwen4ExpPinnedHostEmbedding(VocabParallelEmbedding):
                 embedding_dim=self.embedding_dim,
                 tp_vocab_start=vocab_start,
                 tp_vocab_end=vocab_end,
-                is_fp8=self.weight.dtype == torch.float8_e4m3fn,
+                WEIGHT_DTYPE=(
+                    fp8_dtype_to_triton(self.weight.dtype)
+                    if self.weight.dtype == torch.float8_e4m3fn
+                    else tl.bfloat16
+                ),
                 BLOCK_D=self._block_d,
             )
         return output

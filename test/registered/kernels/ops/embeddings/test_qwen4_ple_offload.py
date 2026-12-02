@@ -122,7 +122,8 @@ def test_qwen4_ple_pinned_gather_tp1(input_dtype, embedding_dim):
     torch.testing.assert_close(actual, expected, rtol=0, atol=0)
 
 
-def test_qwen4_ple_pinned_gather_shard_boundaries_and_out_buffer():
+@pytest.mark.parametrize("weight_dtype", [torch.bfloat16, torch.float8_e4m3fn])
+def test_qwen4_ple_pinned_gather_shard_boundaries_and_out_buffer(weight_dtype):
     embedding_dim = 13
     source = _make_source_embedding(
         embedding_dim=embedding_dim,
@@ -130,11 +131,15 @@ def test_qwen4_ple_pinned_gather_shard_boundaries_and_out_buffer():
         vocab_end=8,
         org_vocab_size=8,
         tp_size=2,
+        dtype=weight_dtype,
     )
     offloaded = Qwen4ExpPinnedHostEmbedding(source)
-    rows = torch.arange(8 * embedding_dim, dtype=torch.bfloat16, device=DEVICE).reshape(
-        8, embedding_dim
+    values = torch.tensor(
+        [-448, -256, -1, -0.5, -(2**-9), -0.0, 0, 2**-9, 0.5, 1, 128, 256, 448],
+        dtype=torch.float32,
+        device=DEVICE,
     )
+    rows = torch.stack([values.roll(index) for index in range(8)]).to(weight_dtype)
     _load_rows(offloaded, rows)
 
     ids = torch.tensor([[-1, 3, 4], [7, 8, 100]], device=DEVICE)
@@ -146,11 +151,32 @@ def test_qwen4_ple_pinned_gather_shard_boundaries_and_out_buffer():
     )
     actual = offloaded.gather(ids, out=output)
     expected = torch.zeros_like(output)
-    expected[0, 2] = rows[4]
-    expected[1, 0] = rows[7]
+    expected[0, 2] = rows[4].to(torch.bfloat16)
+    expected[1, 0] = rows[7].to(torch.bfloat16)
 
     assert actual.data_ptr() == output.data_ptr()
     torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+
+
+def test_qwen4_ple_pinned_gather_all_fp8_encodings():
+    rows = (
+        torch.arange(256, dtype=torch.int16, device=DEVICE)
+        .to(torch.uint8)
+        .view(torch.float8_e4m3fn)
+        .reshape(8, 32)
+    )
+    offloaded = Qwen4ExpPinnedHostEmbedding(
+        _make_source_embedding(embedding_dim=32, dtype=torch.float8_e4m3fn)
+    )
+    _load_rows(offloaded, rows)
+    ids = torch.arange(8, device=DEVICE)
+    actual = offloaded.gather(ids)
+    expected = rows.to(torch.bfloat16)
+    torch.testing.assert_close(actual, expected, rtol=0, atol=0, equal_nan=True)
+    zero_mask = expected == 0
+    torch.testing.assert_close(
+        actual.signbit()[zero_mask], expected.signbit()[zero_mask]
+    )
 
 
 def test_qwen4_ple_pinned_gather_empty_input():
@@ -296,14 +322,14 @@ def test_qwen4_ple_file_backend_matches_pinned(embedding_dim):
         (name,) = os.listdir(table_dir)
         assert "rows0-8" in name  # this rank's vocabulary shard
         rows = torch.arange(
-            8 * embedding_dim, dtype=torch.bfloat16, device="cuda"
+            8 * embedding_dim, dtype=torch.bfloat16, device=DEVICE
         ).reshape(8, embedding_dim)
         _load_rows(pinned, rows)
         _load_rows(filed, rows, pinned=False)
-        ids = torch.tensor([[0, 7, 3], [4, 1, 6]], dtype=torch.int64, device="cuda")
+        ids = torch.tensor([[0, 7, 3], [4, 1, 6]], dtype=torch.int64, device=DEVICE)
         torch.testing.assert_close(filed(ids), pinned(ids), rtol=0, atol=0)
         # A prefill-sized gather goes through the page-cache hint path.
-        big = torch.randint(0, 8, (4096,), device="cuda")
+        big = torch.randint(0, 8, (4096,), device=DEVICE)
         torch.testing.assert_close(
             filed(big), rows.index_select(0, big), rtol=0, atol=0
         )
@@ -325,13 +351,13 @@ def test_qwen4_ple_file_backend_fp8_table():
         )
         assert filed.weight.dtype == torch.float8_e4m3fn
         rows = (
-            torch.arange(8 * embedding_dim, dtype=torch.float32, device="cuda").reshape(
+            torch.arange(8 * embedding_dim, dtype=torch.float32, device=DEVICE).reshape(
                 8, embedding_dim
             )
             / 64
         ).to(torch.float8_e4m3fn)
         _load_rows(filed, rows, pinned=False)
-        ids = torch.tensor([[0, 7, 3]], dtype=torch.int64, device="cuda")
+        ids = torch.tensor([[0, 7, 3]], dtype=torch.int64, device=DEVICE)
         expected = (
             rows.index_select(0, ids.flatten())
             .to(torch.bfloat16)
@@ -387,7 +413,7 @@ def test_qwen4_ple_file_backend_gathers_prefill_rows_on_the_host(monkeypatch, dt
             backend="file",
             table_dir=table_dir,
         )
-        full = torch.randn(8, embedding_dim, dtype=torch.float32, device="cuda").to(
+        full = torch.randn(8, embedding_dim, dtype=torch.float32, device=DEVICE).to(
             dtype
         )
         _load_rows(filed, full, pinned=False)  # the loader keeps this rank's rows 4-7
@@ -397,7 +423,7 @@ def test_qwen4_ple_file_backend_gathers_prefill_rows_on_the_host(monkeypatch, dt
             # A sharded table: the output is preallocated (as the model does), since
             # allocating one goes through the TP group, which this test has none of.
             out = torch.empty(
-                (*ids.shape, embedding_dim), dtype=torch.bfloat16, device="cuda"
+                (*ids.shape, embedding_dim), dtype=torch.bfloat16, device=DEVICE
             )
             return filed.gather(ids, out=out)
 
@@ -406,22 +432,22 @@ def test_qwen4_ple_file_backend_gathers_prefill_rows_on_the_host(monkeypatch, dt
             rows = expected_row.index_select(0, ids.clamp(0, 7).flatten())
             return (rows * inside.flatten()[:, None]).reshape(*ids.shape, -1)
 
-        big = torch.randint(-2, 12, (4096,), device="cuda")
-        big[:4] = torch.tensor([4, 7, 3, 8], device="cuda")
+        big = torch.randint(-2, 12, (4096,), device=DEVICE)
+        big[:4] = torch.tensor([4, 7, 3, 8], device=DEVICE)
         torch.testing.assert_close(gather(big), expected(big), rtol=0, atol=0)
         assert staged == [4096]
         in_shard = big[(big >= 4) & (big < 8)].unique().cpu() - 4
         assert advised == [(in_shard.tolist(), 1)]  # rows 0-3 share page 0
-        outside = torch.full((2048,), 2, device="cuda")
+        outside = torch.full((2048,), 2, device=DEVICE)
         torch.testing.assert_close(
             gather(outside),
-            torch.zeros(2048, embedding_dim, dtype=torch.bfloat16, device="cuda"),
+            torch.zeros(2048, embedding_dim, dtype=torch.bfloat16, device=DEVICE),
             rtol=0,
             atol=0,
         )
         assert staged == [4096, 2048]
         assert advised[1:] == [([0], 1)]  # the row the kernel reads before zeroing
-        small = torch.tensor([[4, 7, 3]], device="cuda")
+        small = torch.tensor([[4, 7, 3]], device=DEVICE)
         torch.testing.assert_close(gather(small), expected(small), rtol=0, atol=0)
         assert staged == [4096, 2048]  # decode-sized: the kernel reads the table
         assert len(advised) == 2
@@ -455,9 +481,9 @@ def test_qwen4_ple_file_backend_keeps_gathers_in_kernel_with_host_page_tables(
             table_dir=table_dir,
         )
         rows = filed.weight.shape[0]
-        full = torch.randn(rows, embedding_dim, device="cuda").to(torch.bfloat16)
+        full = torch.randn(rows, embedding_dim, device=DEVICE).to(torch.bfloat16)
         _load_rows(filed, full, pinned=False)
-        big = torch.randint(0, rows, (4096,), device="cuda")
+        big = torch.randint(0, rows, (4096,), device=DEVICE)
         torch.testing.assert_close(
             filed.gather(big), full.index_select(0, big), rtol=0, atol=0
         )
