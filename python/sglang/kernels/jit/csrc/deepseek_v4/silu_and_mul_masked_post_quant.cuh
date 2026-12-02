@@ -498,9 +498,7 @@ __global__ __launch_bounds__(1024, 2) void  // maximize occupancy
     const float raw_scale = absmax * (1.0f / math::FP8_E4M3_MAX);
     ue8m0_exp = cast_to_ue8m0(raw_scale);
     scale = __uint_as_float(ue8m0_exp << 23);
-    // The exponent-bit reciprocal is only valid for finite scales; exp=255
-    // would construct -Inf instead of the required 1 / +Inf = 0.
-    inv_scale = ue8m0_exp == 255 ? 0.0f : deepseek_v4::fp8::inv_scale_ue8m0(ue8m0_exp);
+    inv_scale = deepseek_v4::fp8::inv_scale_ue8m0(ue8m0_exp);
   } else {
     scale = absmax * (1.0f / math::FP8_E4M3_MAX);
     inv_scale = kRoundBf16 ? (math::FP8_E4M3_MAX / absmax) : (1.0f / scale);

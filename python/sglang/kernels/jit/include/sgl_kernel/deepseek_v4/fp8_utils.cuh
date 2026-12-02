@@ -37,6 +37,8 @@ SGL_DEVICE int32_t cast_to_ue8m0(float x) {
 
 // 1 / 2^(exp - 127) as fp32. Equivalent to `1.0f / __uint_as_float(exp << 23)`.
 SGL_DEVICE float inv_scale_ue8m0(int32_t exp) {
+  // exp=255 represents +Inf; the exponent-bit reciprocal would construct -Inf.
+  if (exp == 255) return 0.0f;
   return __uint_as_float((127 + 127 - exp) << 23);
 }
 

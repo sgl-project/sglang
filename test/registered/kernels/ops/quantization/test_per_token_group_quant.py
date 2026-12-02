@@ -771,6 +771,22 @@ def test_contig_post_quant_infinite_scale(round_bf16, scale_ue8m0, transposed):
     with torch.cuda.graph(graph):
         run()
     graph.replay()
+    if round_bf16 and (not scale_ue8m0 or s.dtype == torch.int32):
+        ref_act = (
+            torch.nn.functional.silu(x[:, :hidden].float()) * x[:, hidden:].float()
+        ).bfloat16()
+        ref_q, ref_s = sglang_per_token_group_quant_fp8(
+            ref_act,
+            128,
+            column_major_scales=transposed,
+            scale_tma_aligned=transposed,
+            scale_ue8m0=scale_ue8m0,
+        )
+        # Compare bytes to include NaNs and signed zeros in the infinite-scale group.
+        assert torch.equal(
+            q.view(torch.uint8)[:, :128], ref_q.view(torch.uint8)[:, :128]
+        )
+        torch.testing.assert_close(s, ref_s)
     actual = q.float()
     finite_columns = torch.arange(128, device="cuda") != 17
     assert (actual[:, :128][:, finite_columns] == 0).all()
