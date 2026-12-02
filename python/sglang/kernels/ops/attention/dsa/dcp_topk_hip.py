@@ -19,11 +19,12 @@ if TYPE_CHECKING:
     from tvm_ffi.module import Module
 
 TOPK = 2048
-# Scores per thread held in registers (1024 threads); longer rows re-read the excess
-# per pass. 16 covers a DCP8 rank's share of a 131K context; 32 spills on gfx950.
+# Scores per thread of one chunk (1024 threads): a chunk is 16384 scores. A block keeps
+# three chunks' worth of a row resident, half in registers and half in LDS (more
+# registers spill on gfx950), and re-reads only what lies past that.
 _LOCAL_PER_THREAD = 16
-# A row needing fewer chunks stays in one block: below 3 chunks the merge costs more than
-# the shorter re-reads save on MI355X.
+# A row needing fewer chunks stays in one block; a row of 3 or more is split into chunks
+# and merged.
 _LOCAL_MIN_CHUNKS = 3
 
 
