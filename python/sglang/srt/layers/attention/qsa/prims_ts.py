@@ -13,8 +13,9 @@ produces (``count_current_block_in_topk=True``).
 Scope: CUDA compute capability 10.x (SM100/SM103/SM107), an unquantized BF16
 ``MHATokenToKVPool`` storage (flat ``[slots, Hkv, D]`` with ``page_size`` slots
 per physical page), decode with one query row per request, a power-of-two
-compress ratio in [4, 128] and ``block_topk <= 512``. Everything else keeps the
-default path. Opt in with ``--qsa-decode-backend prims_ts``.
+compress ratio in [4, 128] and ``block_topk <= 512``. Everything else,
+speculative draft workers included, keeps the default path. Opt in with
+``--qsa-decode-backend prims_ts``.
 FP8 pools are left to a follow-up that needs FlashInfer's BF16-query / FP8-KV
 route; an FP8 query would change the numerics of the default path.
 

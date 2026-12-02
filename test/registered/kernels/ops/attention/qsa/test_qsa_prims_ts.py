@@ -292,6 +292,7 @@ def backend_step(seed, graph_metadata=False, pool_kwargs=None, **server_args):
         pool.get_key_buffer(0).copy_(k)
         pool.get_value_buffer(0).copy_(v)
     runner = SimpleNamespace(
+        is_draft_worker=False,
         token_to_kv_pool=pool,
         req_to_token_pool=SimpleNamespace(req_to_token=req_to_token, row_width=LENGTH),
         model_config=SimpleNamespace(
@@ -354,14 +355,20 @@ def test_backend_decode_matches_reference(graph_metadata):
 
 @needs_sparse
 @pytest.mark.parametrize(
-    "server_args,width",
-    [({}, BLOCK_TOPK), (OPT_IN, BUDGET + RATIO - 1)],
-    ids=["flag-unset", "expanded-token-ids"],
+    "server_args,width,draft_worker",
+    [
+        ({}, BLOCK_TOPK, False),
+        (OPT_IN, BUDGET + RATIO - 1, False),
+        (OPT_IN, BLOCK_TOPK, True),
+    ],
+    ids=["flag-unset", "expanded-token-ids", "draft-worker"],
 )
-def test_backend_keeps_default_path(server_args, width):
-    """Without the flag, and for token ids the indexer already expanded, the hook
-    returns None before it writes to the pool, so the default dispatch runs."""
+def test_backend_keeps_default_path(server_args, width, draft_worker):
+    """Without the flag, for token ids the indexer already expanded and on a
+    speculative draft worker, the hook returns None before it writes to the pool,
+    so the default dispatch runs."""
     backend, pool, step, _, _ = backend_step(6, **server_args)
+    backend.runner.is_draft_worker = draft_worker
     stored = pool.get_key_buffer(0).clone()
     indices = torch.full((len(LENS), width), -1, device="cuda", dtype=torch.int32)
     assert backend._try_prims_ts_decode(**step, indices=indices) is None

@@ -1686,6 +1686,10 @@ class QwenSparseAttnBackend(AttentionBackend):
         )
 
     def _prims_ts_decline_reason(self, *, layer, k_buffer) -> Optional[str]:
+        if self.runner is not None and self.runner.is_draft_worker:
+            # Draft decode steps reuse the draft-extend selection as token ids;
+            # without index sharing they carry block ids, which is untested.
+            return "speculative draft workers are not supported yet"
         if not self._fused_kv_pool_eligible:
             return "the KV pool is not an unquantized BF16/FP8 MHATokenToKVPool"
         if self._kv_shard_pool is not None:
