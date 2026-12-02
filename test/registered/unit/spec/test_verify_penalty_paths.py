@@ -18,6 +18,7 @@ from sglang.srt.sampling.sampling_batch_info import (
 )
 from sglang.srt.sampling.sampling_params import SamplingParams
 from sglang.srt.sampling.sampling_pipeline import VerifyStep
+from sglang.srt.sampling.verify_rows import VerifyRows
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.sampling_test_utils import (
     build_penalty_rows,
@@ -62,28 +63,31 @@ def _row_counts(logits, tokens):
     return (-logits[:, tokens]).round().long().tolist()
 
 
-def _verify(batch):
-    return VerifyStep(batch=batch, watermark=None)
+def _tree_input(draft_tokens, next_child, next_sibling):
+    return SimpleNamespace(
+        draft_token_num=draft_tokens.shape[1],
+        draft_token=draft_tokens.reshape(-1),
+        positions=None,
+        retrieve_next_token=next_child,
+        retrieve_next_sibling=next_sibling,
+        custom_mask=None,
+    )
 
 
-def _adjust(verify, verify_input, logits_output, host_tree=None):
-    verify.adjust(
-        logits_output,
-        draft_tokens=verify_input.draft_token.reshape(-1, verify_input.draft_token_num),
-        verify_input=verify_input,
-        host_tree=host_tree,
-        barrier=None,
+def _adjust(batch, verify_input, logits_output, host_tree=None):
+    rows = VerifyRows.tree(verify_input, full_mask=False)
+    VerifyStep(batch=batch, rows=rows, watermark=None).adjust(
+        logits_output, host_tree=host_tree, barrier=None
     )
 
 
 class TestVerifyPenaltyPaths(CustomTestCase):
     def test_adjust_feeds_the_draft_tree(self):
         # Root 0 has children 1 and 2; node 3 is a child of 1.
-        verify_input = SimpleNamespace(
-            draft_token_num=4,
-            draft_token=torch.tensor([9, 5, 6, 5]),
-            retrieve_next_token=torch.tensor([[1, 3, -1, -1]]),
-            retrieve_next_sibling=torch.tensor([[-1, 2, -1, -1]]),
+        verify_input = _tree_input(
+            torch.tensor([[9, 5, 6, 5]]),
+            next_child=torch.tensor([[1, 3, -1, -1]]),
+            next_sibling=torch.tensor([[-1, 2, -1, -1]]),
         )
         step = _step(1)
         batch = SimpleNamespace(
@@ -98,7 +102,7 @@ class TestVerifyPenaltyPaths(CustomTestCase):
         logits_output = LogitsProcessorOutput(
             next_token_logits=torch.zeros(4, VOCAB_SIZE)
         )
-        _adjust(_verify(batch), verify_input, logits_output)
+        _adjust(batch, verify_input, logits_output)
 
         self.assertEqual(
             _row_counts(logits_output.next_token_logits, [5, 6, 9]),
@@ -124,9 +128,10 @@ class TestVerifyPenaltyPaths(CustomTestCase):
             torch.bfloat16
         )
 
+        verify_input = _tree_input(verify_tokens, next_child, next_sibling)
         expected = logits.clone()
         info.penalties.apply_verify(
-            expected, verify_tokens, next_child=next_child, next_sibling=next_sibling
+            expected, VerifyRows.tree(verify_input, full_mask=False)
         )
         expected.masked_fill_(banned, float("-inf"))
         expected.view(bs, width, VOCAB_SIZE).add_(logit_bias[:, None, :])
@@ -146,12 +151,6 @@ class TestVerifyPenaltyPaths(CustomTestCase):
         info.custom_logit_processors = [
             ProcessorRows(processor=_Record(), rows_host=[1], rows=torch.tensor([1]))
         ]
-        verify_input = SimpleNamespace(
-            draft_token_num=width,
-            draft_token=verify_tokens.reshape(-1),
-            retrieve_next_token=next_child,
-            retrieve_next_sibling=next_sibling,
-        )
         batch = SimpleNamespace(
             device="cpu",
             reqs=None,
@@ -164,7 +163,7 @@ class TestVerifyPenaltyPaths(CustomTestCase):
             "sglang.srt.sampling.sampling_pipeline.build_verify_grammar_mask",
             return_value=grammar_mask,
         ):
-            _adjust(_verify(batch), verify_input, logits_output, host_tree=host_tree)
+            _adjust(batch, verify_input, logits_output, host_tree=host_tree)
         self.assertEqual(len(seen), 1)
         self.assertTrue(torch.equal(seen[0][0], expected[width:]))
         self.assertEqual(
