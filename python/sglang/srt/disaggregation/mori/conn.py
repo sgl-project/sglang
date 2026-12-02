@@ -1863,6 +1863,15 @@ class MoriKVManager(CommonKVManager):
             )
             src_state_indices = src_state_indices[:common_len]
             dst_state_indices = dst_state_indices[:common_len]
+        if (
+            state_type in ("draft_ring", "request_row")
+            # PP stages without the draft register empty components.
+            and src_keys
+            and dst_keys
+            and list(src_state_item_lens) != list(dst_state_item_lens)
+        ):
+            # Offsets on both sides use the prefill's item length.
+            raise RuntimeError(f"{state_type} draft ring buffer layout mismatch")
         if state_type == "draft_ring":
             # Registration admits a peer only at the same DCP size and rank, or
             # from a DCP-1 prefill, so the prefill owns every row the decode owns.

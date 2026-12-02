@@ -93,9 +93,6 @@ class TestResolveDraftKVRing(CustomTestCase):
 
     def test_rejected_by_launch_flags_without_loading_the_draft(self):
         cases = {
-            "prefill over mori": _args(
-                disaggregation_mode="prefill", disaggregation_transfer_backend="mori"
-            ),
             "decode host receive": _args(
                 disaggregation_mode="decode",
                 disaggregation_decode_host_receive_threshold=0.5,
