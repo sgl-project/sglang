@@ -5,7 +5,7 @@ import pytest
 import torch
 
 from sglang.srt.sampling.sampling_batch_info import SamplingFacts
-from sglang.srt.sampling.verify_accept import VerifyAccept
+from sglang.srt.sampling.verify_accept import BlockAccept, TreeAccept
 from sglang.srt.sampling.watermarking.config import (
     normalize_watermark_request,
     parse_watermark_key,
@@ -438,7 +438,7 @@ def test_speculative_tree_paths_match_tensor_reference():
     )
     accept_lens = torch.tensor([3, 2], dtype=torch.int32, device="cuda")
     verify.commit(
-        VerifyAccept(
+        TreeAccept(
             tokens=draft_tokens, accept_lens=accept_lens, accept_index=accept_index
         )
     )
@@ -541,11 +541,14 @@ def test_dspark_chain_commits_non_speculative_contexts(block_verification):
 
     accept_lens = torch.tensor([2], dtype=torch.int32, device="cuda")
     verify.commit(
-        VerifyAccept(
+        BlockAccept(
+            num_correct_drafts=correct_len,
+            bonus_tokens=bonus,
+            accept_lens=accept_lens,
             tokens=torch.tensor(
                 [[forced[0], forced[1], 0, 0]], dtype=torch.int64, device="cuda"
             ),
-            accept_lens=accept_lens,
+            new_seq_lens=2 + accept_lens,
         )
     )
     assert torch.equal(
@@ -600,13 +603,22 @@ def test_chain_commit_matches_explicit_accept_index():
             custom_mask=None,
             keep_logits=False,
         )
-        verify.commit(
-            VerifyAccept(
-                tokens=draft_tokens if accept_index is None else draft_tokens.view(-1),
-                accept_lens=torch.tensor([3, 2], dtype=torch.int32, device="cuda"),
+        accept_lens = torch.tensor([3, 2], dtype=torch.int32, device="cuda")
+        if accept_index is None:
+            accept = BlockAccept(
+                num_correct_drafts=accept_lens - 1,
+                bonus_tokens=torch.tensor([32, 41], device="cuda"),
+                accept_lens=accept_lens,
+                tokens=draft_tokens,
+                new_seq_lens=2 + accept_lens,
+            )
+        else:
+            accept = TreeAccept(
+                tokens=draft_tokens.view(-1),
+                accept_lens=accept_lens,
                 accept_index=accept_index,
             )
-        )
+        verify.commit(accept)
         states.append(state)
 
     for chain, indexed in zip(
