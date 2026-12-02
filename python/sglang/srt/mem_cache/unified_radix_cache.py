@@ -4598,6 +4598,9 @@ class UnifiedRadixCache(BasePrefixCache):
                 "write_back duplicate-reclaim victims diverged across TP ranks"
             )
 
+        if finish_count > 0:
+            # PP1+ acks on PP0's count, so its own finish events may be unrecorded.
+            cc.finish_load_submissions()
         while finish_count > 0:
             ack = cc.ack_load_queue.pop(0)
             ack.finish_event.synchronize()
