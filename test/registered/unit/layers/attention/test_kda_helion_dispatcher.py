@@ -290,5 +290,41 @@ class TestKDACuteDslVerifySelection(unittest.TestCase):
                 )
 
 
+class TestKimiSpecVerifyDefaultInDeterministicMode(unittest.TestCase):
+    """With speculative decoding on SM100 the Kimi hook pins an unset verify backend
+    to nv_cutedsl, which deterministic KDA refuses at startup; deterministic mode
+    must get Triton instead, while normal mode keeps nv_cutedsl."""
+
+    def _resolved_verify_backend(self, deterministic):
+        from sglang.srt.arg_groups import kimi_k3_hook
+
+        cfg = SimpleNamespace(
+            speculative_algorithm="DSPARK",
+            linear_attn_verify_backend=None,
+            enable_deterministic_inference=deterministic,
+            speculative_draft_attention_backend="trtllm_mha",
+        )
+        with (
+            patch.object(kimi_k3_hook, "resolving_view", return_value=cfg),
+            patch.object(
+                kimi_k3_hook,
+                "get_platform",
+                return_value=SimpleNamespace(is_gfx95=False, is_sm100=True),
+            ),
+            patch.object(kimi_k3_hook, "declare_resolution") as declare,
+        ):
+            kimi_k3_hook.apply_kimi_k3_spec_backend_defaults(MagicMock())
+        (call,) = declare.call_args_list
+        return call.kwargs["linear_attn_verify_backend"]
+
+    def test_deterministic_mode_defaults_verify_to_triton(self):
+        self.assertEqual(self._resolved_verify_backend(deterministic=True), "triton")
+
+    def test_normal_mode_keeps_nv_cutedsl(self):
+        self.assertEqual(
+            self._resolved_verify_backend(deterministic=False), "nv_cutedsl"
+        )
+
+
 if __name__ == "__main__":
     unittest.main()
