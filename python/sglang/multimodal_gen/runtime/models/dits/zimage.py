@@ -68,6 +68,102 @@ _is_xpu = current_platform.is_xpu()
 ADALN_EMBED_DIM = 256
 SEQ_MULTI_OF = 32
 
+# The BF16-native RMSNorm fusions ship with newer sgl-kernel-xpu wheels; older ones keep the eager chain.
+_has_xpu_rmsnorm_fusions = _is_xpu and all(
+    hasattr(torch.ops.sgl_kernel, name)
+    for name in (
+        "rmsnorm_scale",
+        "rmsnorm_tanh_gate_residual",
+        "rmsnorm_tanh_gate_residual_rmsnorm_scale",
+    )
+)
+if _has_xpu_rmsnorm_fusions:
+    from sgl_kernel import rmsnorm_scale as xpu_rmsnorm_scale
+    from sgl_kernel import rmsnorm_tanh_gate_residual as xpu_rmsnorm_tanh_gate_residual
+    from sgl_kernel import (
+        rmsnorm_tanh_gate_residual_rmsnorm_scale as xpu_rmsnorm_tanh_gate_residual_rmsnorm_scale,
+    )
+
+
+def _xpu_fusion_operands(
+    x: torch.Tensor,
+    modulation: torch.Tensor,
+    residual: torch.Tensor | None,
+    *norms: "ZImageRMSNorm",
+):
+    """The kernel operands (RMSNorm weights, then contiguous modulation) or ``None`` when
+    the sgl-kernel-xpu fusions do not take these tensors."""
+    if not (
+        _has_xpu_rmsnorm_fusions
+        and x.device.type == "xpu"
+        and x.dtype == torch.bfloat16
+        and x.is_contiguous()
+        and x.dim() >= 2
+        and 0 < x.shape[-1] <= 8192
+        and modulation.dtype == torch.bfloat16
+        and modulation.device == x.device
+        and modulation.shape[-1] == x.shape[-1]
+        and modulation.numel() > 0
+        and (x.numel() // x.shape[-1]) % (modulation.numel() // x.shape[-1]) == 0
+        and (
+            residual is None
+            or (
+                residual.shape == x.shape
+                and residual.dtype == x.dtype
+                and residual.device == x.device
+                and residual.is_contiguous()
+            )
+        )
+        and len({norm.variance_epsilon for norm in norms}) == 1
+        and not torch.compiler.is_compiling()
+    ):
+        return None
+    weights = [
+        norm.weight.data.to(device=x.device, dtype=x.dtype).contiguous()
+        for norm in norms
+    ]
+    # gate / scale are chunks of one adaLN projection: strided views of a few rows
+    return weights, modulation.contiguous()
+
+
+def _xpu_rmsnorm_tanh_mul_add(
+    x: torch.Tensor,
+    gate: torch.Tensor,
+    residual: torch.Tensor,
+    norm: "ZImageRMSNorm",
+    scale: torch.Tensor | None,
+    scale_norm: "ZImageRMSNorm | None",
+):
+    """``zimage_rmsnorm_tanh_mul_add`` as one sgl-kernel-xpu launch (with ``scale``, the
+    combined chain returning ``(y, ffn_in)``), or ``None`` when the kernels do not take these
+    tensors."""
+    norms = (norm,) if scale is None else (norm, scale_norm)
+    operands = _xpu_fusion_operands(x, gate, residual, *norms)
+    if operands is None:
+        return None
+    weights, gate = operands
+    if scale is None:
+        return xpu_rmsnorm_tanh_gate_residual(
+            x, gate, residual, weights[0], norm.variance_epsilon
+        )
+    if not (
+        scale.dtype == x.dtype
+        and scale.device == x.device
+        and scale.shape[-1] == x.shape[-1]
+        and scale.numel() > 0
+        and (x.numel() // x.shape[-1]) % (scale.numel() // x.shape[-1]) == 0
+    ):
+        return None
+    return xpu_rmsnorm_tanh_gate_residual_rmsnorm_scale(
+        x,
+        gate,
+        residual,
+        weights[0],
+        weights[1],
+        scale.contiguous(),
+        norm.variance_epsilon,
+    )
+
 
 class ZImageRMSNorm(nn.Module):
     """RMSNorm that preserves Z-Image's native bf16 behavior.
@@ -123,6 +219,12 @@ def zimage_rmsnorm_tanh_mul_add(
             return y
         if y is not None:
             return y, zimage_rmsnorm_scale(y, scale, scale_norm)
+        if not peer:
+            fused = _xpu_rmsnorm_tanh_mul_add(
+                x, gate, residual, norm, scale, scale_norm
+            )
+            if fused is not None:
+                return fused
     if peer:
         # the kernel declined these operands: reduce the partials instead
         return zimage_rmsnorm_tanh_mul_add(
@@ -151,6 +253,10 @@ def zimage_rmsnorm_scale(
         )
         if y is not None:
             return y
+        operands = _xpu_fusion_operands(x, scale, None, norm)
+        if operands is not None:
+            (weight,), scale = operands
+            return xpu_rmsnorm_scale(x, weight, scale, norm.variance_epsilon)
     return norm(x) * scale
 
 
