@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import logging
 from typing import Sequence
 
 import torch
@@ -93,6 +94,9 @@ if _is_npu:
         transfer_kv_all_layer_kv_split_lf_pf,
         transfer_kv_per_layer_kv_split_pf_lf,
     )
+
+
+logger = logging.getLogger(__name__)
 
 
 def prepare_mha_write_back_staging(
@@ -1046,37 +1050,46 @@ class MHATokenToKOnlyPoolHost(HostKVCache):
         return self.kv_buffer
 
     def _allocate_host_buffer(self) -> None:
-        super()._allocate_host_buffer()
-        self._post_init_host_buffers()
-
-    def _post_init_host_buffers(self) -> None:
+        self._release_host_buffer()
+        self._destroyed = False
+        logger.info(
+            "Allocating MiniMax index-K host pool (layout=%s, tokens=%d).",
+            self.layout,
+            self.size,
+        )
         try:
-            if self.layout == "page_first":
-                transposed = self.k_buffer.transpose(0, 1)
-                self.k_data_refs = [transposed[i] for i in range(self.layer_num)]
-            elif self.layout == "layer_first":
-                self.k_data_refs = [self.k_buffer[i] for i in range(self.layer_num)]
-            else:
-                self.k_data_refs = []
-            self.k_data_ptrs = make_kernel_ptr_table(
-                self.k_data_refs,
-                self._transfer_device,
-                host_memory_registered=self.pin_memory,
-            )
+            super()._allocate_host_buffer()
+            self._post_init_host_buffers()
         except Exception:
-            # A failed pointer-table allocation must leave room to retry the pool.
-            self.k_data_refs = []
-            self.k_data_ptrs = None
-            if self.pin_memory and (_is_cuda or _is_hip):
-                _cuda_host_unregister(self.kv_buffer)
-            self.kv_buffer = None
-            self.fd = None
+            self._release_host_buffer()
             raise
 
-    def destroy(self):
+    def _post_init_host_buffers(self) -> None:
+        if self.layout == "page_first":
+            transposed = self.k_buffer.transpose(0, 1)
+            self.k_data_refs = [transposed[i] for i in range(self.layer_num)]
+        elif self.layout == "layer_first":
+            self.k_data_refs = [self.k_buffer[i] for i in range(self.layer_num)]
+        else:
+            self.k_data_refs = []
+        self.k_data_ptrs = make_kernel_ptr_table(
+            self.k_data_refs,
+            self._transfer_device,
+            host_memory_registered=self.pin_memory,
+        )
+
+    def _release_host_buffer(self) -> None:
+        buffer = getattr(self, "kv_buffer", None)
+        if buffer is not None and self.pin_memory and (_is_cuda or _is_hip):
+            _cuda_host_unregister(buffer)
         self.k_data_refs = []
         self.k_data_ptrs = None
-        super().destroy()
+        self.kv_buffer = None
+        self.fd = None
+
+    def destroy(self):
+        self._release_host_buffer()
+        self._destroyed = True
 
     def get_size_per_token(self):
         return self.head_dim * self.head_num * self.layer_num * self.dtype.itemsize

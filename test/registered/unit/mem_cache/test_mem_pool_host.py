@@ -299,8 +299,9 @@ class TestHostKVCache(CustomTestCase):
                 self.assertEqual(host.k_data_refs, [])
 
     def test_index_k_host_pool_joins_a_host_pool_group(self):
-        """Grouping a main KV pool with a K-only index pool raised AttributeError."""
+        """Grouped index-K pools must retain base-pool identity and slot bookkeeping."""
         index_pool, index_host = self._make_index_k_pools("layer_first")
+        self.addCleanup(index_host.destroy)
         group = HostPoolGroup(
             [
                 PoolEntry(
@@ -319,6 +320,78 @@ class TestHostKVCache(CustomTestCase):
             ]
         )
         self.assertFalse(group.can_use_write_back_jit)
+        self.assertEqual(index_host.pool_label, "index_k")
+        capacity = index_host.available_size()
+        indices = group.alloc(self.page_size, pool=PoolName.INDEXER)
+        self.assertIsNotNone(indices)
+        self.assertEqual(index_host.available_size(), capacity - self.page_size)
+        group.free(indices, pool=PoolName.INDEXER)
+        self.assertEqual(index_host.available_size(), capacity)
+
+    def test_index_k_registered_backing_reallocation_and_retry(self):
+        """Reallocation and recovery must release every registered backing exactly once."""
+        from sglang.srt.mem_cache.pool_host import mha
+
+        for layout in ("layer_first", "page_first", "page_first_direct"):
+            with self.subTest(layout=layout):
+                _, host = self._make_index_k_pools(layout)
+                self.addCleanup(host.destroy)
+                host.pin_memory = True
+                buffers = [host.k_buffer]
+                registered = {host.k_buffer.data_ptr()}
+
+                def allocate(shape, *, dtype, **kwargs):
+                    buffer = torch.empty(shape, dtype=dtype, device="cpu")
+                    buffers.append(buffer)
+                    registered.add(buffer.data_ptr())
+                    return buffer
+
+                def unregister(pointer):
+                    self.assertIn(pointer, registered, "backing unregistered twice")
+                    registered.remove(pointer)
+                    return 0
+
+                # Only the allocator and CUDA runtime are replaced. Pool ownership,
+                # unregister bookkeeping, layouts and pointer-table creation are real.
+                runtime = SimpleNamespace(cudaHostUnregister=unregister)
+                with (
+                    unittest.mock.patch.object(mha, "_is_cuda", True),
+                    unittest.mock.patch.dict(mha.ALLOC_MEMORY_FUNCS, {"cpu": allocate}),
+                    unittest.mock.patch.object(
+                        torch.cuda, "cudart", return_value=runtime
+                    ),
+                ):
+                    host._allocate_host_buffer()
+                    self.assertEqual(registered, {host.k_buffer.data_ptr()})
+                    self.assertNotEqual(host.k_buffer.data_ptr(), buffers[0].data_ptr())
+                    host.destroy()
+                    host.destroy()
+                    self.assertFalse(registered)
+
+                    host._allocate_host_buffer()
+                    with unittest.mock.patch.object(
+                        mha,
+                        "make_kernel_ptr_table",
+                        side_effect=RuntimeError("pointer table allocation failed"),
+                    ):
+                        with self.assertRaisesRegex(RuntimeError, "pointer table"):
+                            host._allocate_host_buffer()
+                    self.assertFalse(registered)
+                    self.assertIsNone(host.k_buffer)
+                    self.assertIsNone(host.k_data_ptrs)
+                    self.assertEqual(host.k_data_refs, [])
+                    host._allocate_host_buffer()
+                    self.assertEqual(registered, {host.k_buffer.data_ptr()})
+                    for layer, view in enumerate(host.k_data_refs):
+                        view.fill_(layer + 1)
+                        expected = (
+                            host.k_buffer[layer]
+                            if layout == "layer_first"
+                            else host.k_buffer[:, layer]
+                        )
+                        self.assertTrue(torch.all(expected == layer + 1))
+                    host.destroy()
+                    self.assertFalse(registered)
 
     def test_reject_packed_scaled_kv_before_host_allocation(self):
         """Packed target or draft KV previously lost scales and used wrong row bytes."""
