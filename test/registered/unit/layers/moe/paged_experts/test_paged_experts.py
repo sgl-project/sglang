@@ -683,9 +683,12 @@ class TestSizing(CustomTestCase):
             model_config=SimpleNamespace(context_len=4096),
         )
 
-    def _mamba_slots(self, budget, context_length=None, kv_bytes=1, **schedule):
-        """Mamba slots of 1000 B, 2 per request; ``kv_bytes`` per KV token, rounded down to
-        whole pages like the KV cache."""
+    def _mamba_slots(
+        self, budget, context_length=None, kv_bytes=1, state_free=False, **schedule
+    ):
+        """Mamba slots of 1000 B: one per state-free request, otherwise two.
+        KV tokens cost ``kv_bytes`` each and are rounded down to whole pages.
+        """
         page = schedule.get("page_size", 1)
         kvc = SimpleNamespace(
             mambaish_config=SimpleNamespace(
@@ -693,11 +696,19 @@ class TestSizing(CustomTestCase):
             ),
             extra_mamba_cache_bytes_per_req=0,
             extra_mamba_cache_bytes_per_request_row=0,
-            _calculate_mamba_ratio=lambda: 2,
+            _calculate_mamba_ratio=lambda: 1 if state_free else 2,
+            _req_pool_pre_alloc_size=lambda: 2,
             model_config=SimpleNamespace(context_len=context_length or 4096),
         )
         with (
             self._patched(context_length, **schedule) as overrides,
+            patch(
+                self._SIZING + "get_exec",
+                return_value=SimpleNamespace(
+                    mamba=SimpleNamespace(decode_state_free_radix=state_free)
+                ),
+                create=True,
+            ),
             patch(
                 self._SIZING + "_kv_tokens",
                 side_effect=lambda kvc, nbytes: (
@@ -709,6 +720,29 @@ class TestSizing(CustomTestCase):
         return [
             o["max_mamba_cache_size"] for o in overrides if "max_mamba_cache_size" in o
         ]
+
+    def test_state_free_mamba_sizing_reserves_transfer_slots(self):
+        """Auto sizing must leave running capacity after PD transfer reservations,
+        even when the memory share or KV floor reduces the requested concurrency.
+        """
+        for budget, context_length, requests, slots in (
+            (100_000, 4096, 1, 3),
+            (100_000, 4096, 8, 10),
+            (10_000, 4096, 8, 3),
+            (12_000, 9000, 8, 3),
+        ):
+            with self.subTest(budget=budget, context_length=context_length):
+                self.assertEqual(
+                    self._mamba_slots(
+                        budget,
+                        context_length=context_length,
+                        state_free=True,
+                        max_running_requests=requests,
+                    ),
+                    [slots],
+                )
+        # Ordinary radix state retains its existing per-request sizing.
+        self.assertEqual(self._mamba_slots(100_000, max_running_requests=1), [2])
 
     def _sglang_mamba(self, rest_bytes, per_slot, **schedule):
         """SGLang's own Mamba accounting (``KVCacheConfigurator._handle_max_mamba_cache``) on

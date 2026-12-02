@@ -15,6 +15,7 @@ import torch
 
 from sglang.srt.runtime_context import (
     get_context,
+    get_exec,
     get_mm,
     get_model,
     get_schedule,
@@ -94,10 +95,12 @@ def _mamba_share(budget_bytes: int, ratio: float, per_slot: int) -> int:
     return int((budget_bytes * ratio / (1 + ratio) - per_slot) // per_slot)
 
 
-def _mamba_text(slots: int, per_request: int, requests: Optional[int]) -> str:
+def _mamba_text(
+    slots: int, per_request: int, requests: Optional[int], transfer_slots: int = 0
+) -> str:
     """The log's Mamba part: how many requests run at a time (each needs its own state,
     whatever its length) and the flag that raises it."""
-    at_once = slots // per_request
+    at_once = (slots - transfer_slots) // per_request
     text = f"Mamba state for {at_once} request(s) at a time ({slots} slot(s))"
     if requests is None:
         return text + "; set --max-running-requests to run more"
@@ -202,19 +205,27 @@ class ExpertSlotSizing:
         )
         share = _mamba_share(self.budget_before_kv, ratio, per_slot)
         per_request = kvc._calculate_mamba_ratio()  # state slots one request needs
+        transfer_slots = (
+            kvc._req_pool_pre_alloc_size()
+            if get_exec().mamba.decode_state_free_radix
+            else 0
+        )
+        minimum_slots = per_request + transfer_slots
         requests = _requests_set()
-        slots = max(per_request, min((requests or 1) * per_request, share))
+        slots = max(
+            minimum_slots, min((requests or 1) * per_request + transfer_slots, share)
+        )
         # One request fewer at a time until the KV cache's minimum fits next to them, by
         # size()'s rule (the KV cache rounds down to whole pages).
         page = get_schedule().page_size
-        while slots > per_request and (
+        while slots > minimum_slots and (
             _kv_tokens(kvc, self.budget_before_kv - _mamba_charge(slots, per_slot))
             + page
             <= self.floor.minimum
         ):
-            slots = max(per_request, slots - per_request)
+            slots = max(minimum_slots, slots - per_request)
         get_context().override("paged_experts.sizing", max_mamba_cache_size=slots)
-        self.mamba_text = _mamba_text(slots, per_request, requests)
+        self.mamba_text = _mamba_text(slots, per_request, requests, transfer_slots)
         return slots
 
     def size(self, kv_tokens: int) -> List[int]:
