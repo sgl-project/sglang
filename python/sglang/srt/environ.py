@@ -2756,6 +2756,8 @@ class Envs:
     # ===================================================================
     SGLANG_PLATFORM = EnvStr("")
     SGLANG_PLUGINS = EnvStr("")
+    # Keep the legacy exact "1" check in sync with the simulator bootstrap.
+    SGLANG_USE_CPU_ENGINE = EnvStr("0")
     # Read by the NVIDIA megakernel plugin, not by SGLang: a comma-separated
     # slot list that replaces the plugin's default. Empty runs the stock paths.
     SGLANG_NVIDIA_MEGAKERNEL_SLOTS = EnvTuple(())

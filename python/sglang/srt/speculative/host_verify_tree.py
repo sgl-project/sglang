@@ -6,15 +6,15 @@ from typing import List, Tuple
 
 import torch
 
-from sglang.srt.utils.device import async_d2h as _async_d2h
+from sglang.srt.utils.device import async_d2h
 
 
 class HostVerifyTree:
     """The verify tree on the host, for the grammar bitmask and the custom logit
-    processors' row prefixes (``VerifyStep.build_row_inputs``).
+    processors' row prefixes (``VerifyStep.adjust``).
 
-    ``from_device`` starts an async copy, so build it before the target verify
-    launch; ``from_host`` is for algorithms that build the tree there (NGRAM).
+    ``from_device`` starts an async copy, so build it as soon as the ids exist;
+    ``from_host`` is for algorithms that build the tree there (NGRAM).
     """
 
     def __init__(self, host: Tuple[torch.Tensor, ...], done_event):
@@ -26,10 +26,10 @@ class HostVerifyTree:
         cls,
         retrieve_next_token: torch.Tensor,
         retrieve_next_sibling: torch.Tensor,
-        draft_token: torch.Tensor,
+        draft_tokens: torch.Tensor,
     ) -> HostVerifyTree:
-        tensors = (retrieve_next_token, retrieve_next_sibling, draft_token)
-        host = tuple(_async_d2h(t) for t in tensors)
+        tensors = (retrieve_next_token, retrieve_next_sibling, draft_tokens)
+        host = tuple(async_d2h(t) for t in tensors)
         # Sources may be mixed -- an algorithm can synthesize part of the tree on
         # the host -- so the event has to key off whichever one is on device.
         device = next((t.device for t in tensors if t.device.type != "cpu"), None)
@@ -44,23 +44,23 @@ class HostVerifyTree:
         cls,
         retrieve_next_token: torch.Tensor,
         retrieve_next_sibling: torch.Tensor,
-        draft_token: torch.Tensor,
+        draft_tokens: torch.Tensor,
     ) -> HostVerifyTree:
-        return cls((retrieve_next_token, retrieve_next_sibling, draft_token), None)
+        return cls((retrieve_next_token, retrieve_next_sibling, draft_tokens), None)
 
     @classmethod
-    def from_linear_chain(cls, verify_ids_2d: torch.Tensor) -> HostVerifyTree:
-        """Degenerate tree for chain-verify algorithms: node i's only child is i + 1.
+    def from_block(cls, draft_tokens: torch.Tensor) -> HostVerifyTree:
+        """Degenerate tree for a block verify: node i's only child is i + 1.
 
-        ``verify_ids_2d`` is (bs, chain_len) with column 0 the already-committed
+        ``draft_tokens`` is (bs, width) with column 0 the already-committed
         token, so mask rows line up with the target's logits rows one-for-one.
-        Only the ids need a copy; the links are fixed by the shape.
+        Only the tokens need a copy; the links are fixed by the shape.
         """
-        bs, chain_len = verify_ids_2d.shape
-        next_token = torch.full((bs, chain_len), -1, dtype=torch.int64)
-        next_token[:, :-1] = torch.arange(1, chain_len, dtype=torch.int64)
-        next_sibling = torch.full((bs, chain_len), -1, dtype=torch.int64)
-        return cls.from_device(next_token, next_sibling, verify_ids_2d)
+        bs, width = draft_tokens.shape
+        next_token = torch.full((bs, width), -1, dtype=torch.int64)
+        next_token[:, :-1] = torch.arange(1, width, dtype=torch.int64)
+        next_sibling = torch.full((bs, width), -1, dtype=torch.int64)
+        return cls.from_device(next_token, next_sibling, draft_tokens)
 
     def resolve(self) -> Tuple[torch.Tensor, ...]:
         if self._done is not None:

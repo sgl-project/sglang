@@ -61,7 +61,7 @@ def forward_target_only_tail(worker, batch, *, on_publish=None, grammar_barrier=
     from sglang.kernels.ops.speculative.dflash import dflash_chain_accept_indices
     from sglang.srt.managers.utils import GenerationBatchResult
     from sglang.srt.model_executor.forward_mode import CaptureHiddenMode
-    from sglang.srt.sampling.verify_accept import VerifyAccept
+    from sglang.srt.sampling.verify_accept import BlockAccept
     from sglang.srt.speculative.dflash_info import DFlashVerifyInput
     from sglang.srt.speculative.host_verify_tree import HostVerifyTree
     from sglang.srt.speculative.spec_tp_sync import SpecTpSyncSite
@@ -113,7 +113,7 @@ def forward_target_only_tail(worker, batch, *, on_publish=None, grammar_barrier=
         else None
     )
     host_tree = (
-        HostVerifyTree.from_linear_chain(tokens)
+        HostVerifyTree.from_block(tokens)
         if count and verify_step.needs_host_tree
         else None
     )
@@ -142,10 +142,6 @@ def forward_target_only_tail(worker, batch, *, on_publish=None, grammar_barrier=
     logits = result.logits_output
     commits = torch.ones((count,), dtype=torch.int32, device=device)
     if count:
-        # Probe logits and stage row histories before a deferred argmax drops them.
-        verify_step.build_row_inputs(
-            host_tree, logits_output=logits, barrier=grammar_barrier
-        )
         processor = worker._target_logits_processor
         if (
             processor is not None
@@ -158,17 +154,30 @@ def forward_target_only_tail(worker, batch, *, on_publish=None, grammar_barrier=
         deferred = processor is not None and processor.is_deferred_shard(
             logits.next_token_logits
         )
+        adjusted_logits, _ = verify_step.adjust(
+            logits,
+            draft_tokens=tokens,
+            host_tree=host_tree,
+            barrier=grammar_barrier,
+        )
         if deferred:
-            bonus = processor.deferred_argmax(logits.next_token_logits)
-            logits.next_token_logits = None
-        if not deferred:
-            verify_step.adjust(logits.next_token_logits, tokens)
-            bonus = logits.next_token_logits.argmax(dim=-1)
+            bonus = processor.deferred_argmax(adjusted_logits)
+        else:
+            bonus = adjusted_logits.argmax(dim=-1)
         worker._tp_sync.sync(SpecTpSyncSite.DFLASH_ACCEPT_GREEDY, bonus)
-        verify_step.commit(
-            VerifyAccept(tokens=bonus.reshape(count, 1), accept_lens=commits),
+        accept = verify_step.commit(
+            BlockAccept(
+                tokens=bonus.reshape(count, 1),
+                accept_lens=commits,
+                num_correct_drafts=torch.zeros_like(commits),
+                bonus_tokens=bonus,
+                new_seq_lens=prefix + commits.to(prefix.dtype),
+            ),
             logits_output=logits,
         )
+        bonus, commits = accept.bonus_tokens, accept.accept_lens
+        if deferred:
+            logits.next_token_logits = None
         if batch.hisparse_coordinator is not None:
             batch.hisparse_coordinator.commit_spec_accept_tokens(
                 batch=batch,
@@ -194,7 +203,7 @@ def forward_target_only_tail(worker, batch, *, on_publish=None, grammar_barrier=
         )
     if logits is not None:
         logits.hidden_states = None
-    new_lengths = prefix + 1 if count else prefix
+    new_lengths = accept.new_seq_lens if count else prefix
     if on_publish is not None:
         on_publish(new_lengths)
     next_input = worker._make_next_draft_input_decode(
