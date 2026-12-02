@@ -9,9 +9,9 @@ from sglang.srt.sampling.custom_logit_processor import (
     ROW_PREFIX_KEY,
     CustomLogitProcessor,
 )
-from sglang.srt.sampling.penalties import PenaltyStatusPool
+from sglang.srt.sampling.penalties import PenaltyStatePool
 from sglang.srt.sampling.sampling_batch_info import (
-    ProcessorEntry,
+    ProcessorRows,
     SamplingBatchInfo,
     SamplingFacts,
 )
@@ -20,7 +20,7 @@ from sglang.srt.sampling.sampling_pipeline import VerifyStep
 from sglang.srt.speculative.host_verify_tree import HostVerifyTree
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.sampling_test_utils import (
-    build_step_penalties,
+    build_penalty_rows,
     dense_logit_bias_rows,
 )
 from sglang.test.test_utils import CustomTestCase
@@ -28,10 +28,6 @@ from sglang.test.test_utils import CustomTestCase
 register_cpu_ci(est_time=5, suite="base-a-test-cpu")
 
 VOCAB_SIZE = 16
-
-
-class _Stop(Exception):
-    pass
 
 
 def _step(num_reqs):
@@ -43,10 +39,10 @@ def _step(num_reqs):
         )
         for _ in range(num_reqs)
     ]
-    pool = PenaltyStatusPool(VOCAB_SIZE, "cpu")
+    pool = PenaltyStatePool(VOCAB_SIZE, "cpu")
     pool.alloc(reqs)
     pool.reset_history(reqs)
-    return build_step_penalties(reqs, pool)
+    return build_penalty_rows(reqs, pool)
 
 
 def _sampling_info(bs):
@@ -66,25 +62,26 @@ def _row_counts(logits, tokens):
     return (-logits[:, tokens]).round().long().tolist()
 
 
-def _verify(batch, grammar_mask=None):
+def _verify(batch):
     return VerifyStep(
         batch=batch,
         facts=batch.sampling_info.facts,
         watermark=None,
-        watermark_full_mask=True,
-        grammar_mask=grammar_mask,
     )
 
 
-def _run(verify, verify_input, logits_output):
-    """`VerifyStep.run` up to its accept: each test stops inside the stages."""
-    verify.run(
-        logits_output, tree=verify_input, host_tree=None, barrier=None, accept_core=None
+def _adjust(verify, verify_input, logits_output, host_tree=None):
+    verify.adjust(
+        logits_output,
+        draft_tokens=verify_input.draft_token.reshape(-1, verify_input.draft_token_num),
+        verify_input=verify_input,
+        host_tree=host_tree,
+        barrier=None,
     )
 
 
 class TestVerifyPenaltyPaths(CustomTestCase):
-    def test_run_feeds_the_draft_tree(self):
+    def test_adjust_feeds_the_draft_tree(self):
         # Root 0 has children 1 and 2; node 3 is a child of 1.
         verify_input = SimpleNamespace(
             draft_token_num=4,
@@ -95,31 +92,24 @@ class TestVerifyPenaltyPaths(CustomTestCase):
         step = _step(1)
         batch = SimpleNamespace(
             device="cpu",
-            seq_lens=torch.tensor([4]),
             sampling_info=SimpleNamespace(
-                step_penalties=step, facts=SamplingFacts(penalties=True)
+                penalties=step,
+                logit_bias=None,
+                facts=SamplingFacts(penalties=True),
             ),
             forward_mode=SimpleNamespace(is_idle=lambda: False),
         )
         logits_output = LogitsProcessorOutput(
             next_token_logits=torch.zeros(4, VOCAB_SIZE)
         )
-        apply_verify = step.apply_verify
-
-        def apply_then_stop(*args, **kwargs):
-            apply_verify(*args, **kwargs)
-            raise _Stop
-
-        with patch.object(step, "apply_verify", side_effect=apply_then_stop):
-            with self.assertRaises(_Stop):
-                _run(_verify(batch), verify_input, logits_output)
+        _adjust(_verify(batch), verify_input, logits_output)
 
         self.assertEqual(
             _row_counts(logits_output.next_token_logits, [5, 6, 9]),
             [[0, 0, 0], [1, 0, 0], [0, 1, 0], [2, 0, 0]],
         )
 
-    def test_run_adjusts_in_decoding_order_per_request_tree(self):
+    def test_adjust_in_decoding_order_per_request_tree(self):
         bs, width = 2, 3
         verify_tokens = torch.tensor([[9, 5, 5], [9, 6, 5]])
         next_child = torch.tensor([[1, 2, -1]] * bs)
@@ -130,7 +120,7 @@ class TestVerifyPenaltyPaths(CustomTestCase):
             apply=lambda t: t.masked_fill_(banned, float("-inf"))
         )
         info = _sampling_info(bs)
-        info.step_penalties = _step(bs)
+        info.penalties = _step(bs)
         generator = torch.Generator().manual_seed(0)
         logit_bias = torch.randn(bs, VOCAB_SIZE, generator=generator)
         info.logit_bias = dense_logit_bias_rows(logit_bias)
@@ -139,7 +129,7 @@ class TestVerifyPenaltyPaths(CustomTestCase):
         )
 
         expected = logits.clone()
-        info.step_penalties.apply_verify(
+        info.penalties.apply_verify(
             expected, verify_tokens, next_child=next_child, next_sibling=next_sibling
         )
         expected.masked_fill_(banned, float("-inf"))
@@ -150,16 +140,16 @@ class TestVerifyPenaltyPaths(CustomTestCase):
 
             def __call__(self, logits, custom_params):
                 seen.append((logits.clone(), custom_params))
-                raise _Stop
+                return logits
 
         seen = []
         info.facts = SamplingFacts(
-            all_greedy=True, any_greedy=True, custom_logit_processor=True
+            all_greedy=True, any_greedy=True, grammar=True, custom_logit_processor=True
         )
         info.custom_params = [{"req": 0}, {"req": 1}]
-        info.custom_logit_processor = {
-            0: ProcessorEntry(processor=_Record(), rows=[1], indices=torch.tensor([1]))
-        }
+        info.custom_logit_processors = [
+            ProcessorRows(processor=_Record(), rows_host=[1], rows=torch.tensor([1]))
+        ]
         verify_input = SimpleNamespace(
             draft_token_num=width,
             draft_token=verify_tokens.reshape(-1),
@@ -168,17 +158,17 @@ class TestVerifyPenaltyPaths(CustomTestCase):
         )
         batch = SimpleNamespace(
             device="cpu",
-            seq_lens=torch.tensor([4, 4]),
+            reqs=None,
             sampling_info=info,
             forward_mode=SimpleNamespace(is_idle=lambda: False),
         )
         logits_output = LogitsProcessorOutput(next_token_logits=logits)
-        verify = _verify(batch, grammar_mask)
-        verify.row_prefixes = HostVerifyTree.from_host(
-            next_child, next_sibling, verify_tokens
-        ).row_prefixes()
-        with self.assertRaises(_Stop):
-            _run(verify, verify_input, logits_output)
+        host_tree = HostVerifyTree.from_host(next_child, next_sibling, verify_tokens)
+        with patch(
+            "sglang.srt.sampling.sampling_pipeline.build_verify_grammar_mask",
+            return_value=grammar_mask,
+        ):
+            _adjust(_verify(batch), verify_input, logits_output, host_tree=host_tree)
         self.assertEqual(len(seen), 1)
         self.assertTrue(torch.equal(seen[0][0], expected[width:]))
         self.assertEqual(
