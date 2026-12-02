@@ -249,6 +249,14 @@ static inline void CHECK_INPUT_SHAPE_DTYPE(const at::Tensor& tensor, const at::I
 // grain size for each thread
 constexpr int GRAIN_SIZE = 1024;
 
+// Below this many elements an OpenMP fork/join costs more than a serial loop (decode runs 1-4 rows).
+constexpr int64_t kMinParallelElems = 16384;
+
+// Grain size that keeps tiny at::parallel_for loops on the calling thread.
+inline int64_t parallel_grain(int64_t elems_per_iter) {
+  return std::max<int64_t>(1, kMinParallelElems / std::max<int64_t>(1, elems_per_iter));
+}
+
 template <typename T, typename std::enable_if<std::is_integral<T>::value, int>::type = 0>
 inline T div_up(T x, T y) {
   return (x + y - 1) / y;
