@@ -24,7 +24,7 @@ from sglang.srt.layers.quantization.unquant import (
 )
 from sglang.srt.layers.utils.common import set_weight_attrs
 from sglang.srt.runtime_context import get_parallel
-from sglang.srt.utils import get_device_capability
+from sglang.srt.utils import get_device_capability, is_xpu
 
 logger = logging.getLogger(__name__)
 
@@ -81,7 +81,7 @@ class MoeWNA16Config(QuantizationConfig):
                 else capability_tuple[0] * 10 + capability_tuple[1]
             )
             awq_min_capability = AWQConfig.get_min_capability()
-            if device_capability < awq_min_capability:
+            if not is_xpu() and device_capability < awq_min_capability:
                 raise ValueError(
                     "The quantization method moe_wna16 + awq is not supported "
                     "for the current GPU. "
