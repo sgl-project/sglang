@@ -42,6 +42,13 @@ from sglang.srt.layers.attention.trtllm_mha_decode_groups import (
     DecodeGroupPlans,
     run_planned_groups,
 )
+from sglang.srt.layers.attention.trtllm_mha_prims_ts import (
+    SUPPORTED_COMPUTE_CAPABILITIES as _PRIMS_TS_COMPUTE_CAPABILITIES,
+)
+from sglang.srt.layers.attention.trtllm_mha_prims_ts import (
+    PrimsTSFamily,
+    PrimsTSVerifyAttention,
+)
 from sglang.srt.layers.attention.trtllm_mla_backend import (
     make_persistent_multi_ctas_kv_counter_buffer,
 )
@@ -223,6 +230,9 @@ class TRTLLMHAAttnBackend(FlashInferAttnBackend):
     _decode_group_plans: Optional[DecodeGroupPlans] = None
     _draft_kv_ring: Optional[DFlashDraftKVRing] = None
     _ring_page_cols: Optional[torch.Tensor] = None
+    _prims_ts: Optional[PrimsTSVerifyAttention] = None
+    _encoder_verify_kv_splits: int = 0
+    _ergo_kv_split_floor: int = 0
 
     def shared_read_ends(self, fm: ForwardMode) -> SharedReadEnds:
         # Prefill metadata init snapshots all scheduler-shared inputs pre-replay.
@@ -470,7 +480,24 @@ class TRTLLMHAAttnBackend(FlashInferAttnBackend):
         self._full_attn_kv_splits = (
             0 if self.is_xqa_impl else envs.SGLANG_TRTLLM_MHA_FULL_ATTN_KV_SPLITS.get()
         )
-        if self._full_attn_kv_splits > 1:
+        self._encoder_verify_kv_splits = 0
+        self._ergo_kv_split_floor = 0
+        if (
+            getattr(getattr(config, "hf_config", None), "model_type", None) == "ergo"
+            and not torch.version.hip
+            and torch.cuda.is_available()
+            and not self.is_xqa_impl
+            and self.data_type == torch.float8_e4m3fn
+            and config.head_dim == config.v_head_dim == 128
+            and config.get_num_kv_heads(get_parallel().attn_tp_size) == 4
+        ):
+            self._ergo_kv_split_floor = {(10, 3): 32, (10, 7): 16}.get(
+                torch.cuda.get_device_capability(self.device), 0
+            )
+            if not envs.SGLANG_TRTLLM_MHA_FULL_ATTN_KV_SPLITS.is_set():
+                self._full_attn_kv_splits = self._ergo_kv_split_floor
+            self._encoder_verify_kv_splits = self._ergo_kv_split_floor
+        if self._full_attn_kv_splits > 1 or self._encoder_verify_kv_splits > 1:
             self._init_full_attn_kv_splits(v_head_dim=config.v_head_dim)
         self.decode_split_hoist = (
             self.decode_seq_len_splits > 1
@@ -492,10 +519,93 @@ class TRTLLMHAAttnBackend(FlashInferAttnBackend):
             self._xqa_spec_dec_mask = (
                 mask.unsqueeze(0).expand(max_bs, -1, -1).contiguous().to(self.device)
             )
+        self._prims_ts = self._init_prims_ts(model_runner)
+
+    def _init_prims_ts(self, model_runner: ModelRunner):
+        if (
+            model_runner is None
+            or getattr(
+                getattr(model_runner.model_config, "hf_config", None),
+                "model_type",
+                None,
+            )
+            != "ergo"
+            or torch.version.hip
+            or not torch.cuda.is_available()
+            or not self.speculative_num_draft_tokens
+            or self.is_xqa_impl
+            or torch.cuda.get_device_capability(self.device)
+            not in _PRIMS_TS_COMPUTE_CAPABILITIES
+            or self.data_type != torch.float8_e4m3fn
+            or self.is_nvfp4_kvcache
+            or self.decode_seq_len_splits != 1
+            or envs.SGLANG_SKIP_SOFTMAX_DECODE_THRESHOLD_SCALE_FACTOR.get() is not None
+            or self.expand_encoder_only_verify
+        ):
+            return None
+
+        from sglang.srt.layers.radix_attention import RadixAttention
+
+        families: dict[str, PrimsTSFamily] = {}
+        for module in model_runner.model.modules():
+            if not isinstance(module, RadixAttention):
+                continue
+            window = module.sliding_window_size
+            if module.attn_type == AttentionType.DECODER:
+                name, mask_type = ("swa" if window >= 0 else "target"), "causal"
+            else:
+                continue
+            if (
+                name in families
+                or module.head_dim != module.v_head_dim
+                or module.head_dim not in (64, 128, 256)
+                or module.tp_k_head_num < 1
+                or module.tp_q_head_num % module.tp_k_head_num
+            ):
+                continue
+            families[name] = PrimsTSFamily(
+                name=name,
+                mask_type=mask_type,
+                window_left=window,
+                num_qo_heads=module.tp_q_head_num,
+                num_kv_heads=module.tp_k_head_num,
+                head_dim=module.head_dim,
+                splits=self._ergo_kv_split_floor if name == "target" else 0,
+            )
+        if not families:
+            return None
+        try:
+            prims_ts = PrimsTSVerifyAttention(
+                list(families.values()),
+                device=torch.device(self.device),
+                page_size=self.page_size,
+                max_kv_len=self.max_num_pages * self.page_size,
+                q_dtype=torch.float8_e4m3fn,
+                kv_dtype=self.data_type,
+                out_dtype=self.q_data_type,
+                workspace_buffer=self.workspace_buffer,
+            )
+        except (ImportError, AttributeError, TypeError, ValueError):
+            return None
+        print_info_once(
+            "TRTLLM MHA verify attention on Prims-TS: "
+            + ", ".join(
+                f"{f.name} ({f.mask_type}, window_left {f.window_left}, "
+                f"splits {f.splits or 'auto'})"
+                for f in families.values()
+            )
+        )
+        return prims_ts
 
     def _init_full_attn_kv_splits(self, *, v_head_dim: int) -> None:
         self._full_attn_kv_split_min_bs = max(
-            1, envs.SGLANG_TRTLLM_MHA_FULL_ATTN_KV_SPLITS_MIN_BS.get()
+            1,
+            (
+                1
+                if self._ergo_kv_split_floor
+                and not envs.SGLANG_TRTLLM_MHA_FULL_ATTN_KV_SPLITS_MIN_BS.is_set()
+                else envs.SGLANG_TRTLLM_MHA_FULL_ATTN_KV_SPLITS_MIN_BS.get()
+            ),
         )
         self._device_sm_count = flashinfer.utils.get_device_sm_count(
             torch.device(self.device)
@@ -507,24 +617,38 @@ class TRTLLMHAAttnBackend(FlashInferAttnBackend):
             self.workspace_buffer.numel() // 2 // scratch_bytes_per_cta,  # uint8
             self._multi_ctas_kv_counter_buffer.numel() // 4 // 8 * 8,
         )
-        print_info_once(
-            f"TRTLLM MHA full-attention decode: {self._full_attn_kv_splits} KV "
-            f"splits per (request, KV head) at batch >= "
-            f"{self._full_attn_kv_split_min_bs}."
-        )
+        if self._full_attn_kv_splits > 1:
+            print_info_once(
+                f"TRTLLM MHA full-attention decode: {self._full_attn_kv_splits} KV "
+                f"splits per (request, KV head) at batch >= "
+                f"{self._full_attn_kv_split_min_bs}."
+            )
+        if self._encoder_verify_kv_splits > 1:
+            print_info_once(
+                "TRTLLM MHA ENCODER_ONLY verify (draft) decode: "
+                f"{self._encoder_verify_kv_splits} KV splits per (row, KV head)."
+            )
 
-    def _full_attn_kv_split_scope(self, *, window_left: int, batch_size: int, kv_cache):
-        """The SM-count scope of one trtllm-gen decode call under
-        SGLANG_TRTLLM_MHA_FULL_ATTN_KV_SPLITS; a no-op on sliding-window layers."""
-        if (
-            self._full_attn_kv_splits < 2
-            or window_left >= 0
-            or batch_size < self._full_attn_kv_split_min_bs
-        ):
+    def _full_attn_kv_split_scope(
+        self,
+        *,
+        window_left: int,
+        batch_size: int,
+        kv_cache,
+        splits: Optional[int] = None,
+        min_bs: Optional[int] = None,
+    ):
+        if splits is None:
+            splits = self._full_attn_kv_splits
+        if splits < 2 or window_left >= 0:
+            return contextlib.nullcontext()
+        if min_bs is None:
+            min_bs = self._full_attn_kv_split_min_bs
+        if batch_size < min_bs:
             return contextlib.nullcontext()
         k_cache = kv_cache[0] if isinstance(kv_cache, (tuple, list)) else kv_cache
         sm_count = _full_attn_kv_split_sm_count(
-            splits=self._full_attn_kv_splits,
+            splits=splits,
             batch_size=batch_size,
             num_kv_heads=k_cache.shape[-3],  # HND paged cache
             device_sm_count=self._device_sm_count,
@@ -923,6 +1047,8 @@ class TRTLLMHAAttnBackend(FlashInferAttnBackend):
                 ),
                 "swa_page_table": self._alloc_swa_page_table(max_bs, max_num_pages),
             }
+            if self._prims_ts is not None:
+                self._prims_ts.reserve_workspace(max_bs, max_num_tokens // max_bs)
         self._verify_mask = self._unread_verify_mask(max_bs)
 
     def _unread_verify_mask(self, max_bs: int) -> Optional[VerifyMask]:
@@ -1269,6 +1395,12 @@ class TRTLLMHAAttnBackend(FlashInferAttnBackend):
 
         if in_capture:
             num_tokens = forward_batch.positions.numel()
+            if (
+                self._prims_ts is not None
+                and forward_mode.is_target_verify()
+                and forward_batch.ragged_verify_layout is None
+            ):
+                self._prims_ts.prepare(bs, num_tokens // bs)
             self._build_cuda_graph_metadata(
                 bs,
                 num_tokens,
@@ -1461,6 +1593,8 @@ class TRTLLMHAAttnBackend(FlashInferAttnBackend):
                 metadata.is_ragged_verify = True
             else:
                 tokens_per_req = forward_batch.input_ids.shape[0] // batch_size
+                if self._prims_ts is not None:
+                    self._prims_ts.prepare(batch_size, tokens_per_req)
                 metadata.cache_seqlens_int32 = (seqlens_in_batch + tokens_per_req).to(
                     torch.int32
                 )
@@ -1887,6 +2021,37 @@ class TRTLLMHAAttnBackend(FlashInferAttnBackend):
 
         return o.view(-1, layer.tp_q_head_num * layer.head_dim)
 
+    def _run_prims_ts_verify(
+        self,
+        q: torch.Tensor,
+        kv_cache,
+        page_table: torch.Tensor,
+        layer: RadixAttention,
+        bmm1_scale,
+        bmm2_scale,
+    ) -> Optional[torch.Tensor]:
+        metadata = self.forward_metadata
+        if metadata.is_ragged_verify:
+            return None
+        if layer.attn_type == AttentionType.DECODER:
+            family = "swa" if layer.sliding_window_size >= 0 else "target"
+        else:
+            return None
+        return self._prims_ts.run(
+            family,
+            q,
+            kv_cache,
+            metadata.cache_seqlens_int32,
+            page_table,
+            q_len=metadata.max_seq_len_q,
+            num_qo_heads=layer.tp_q_head_num,
+            num_kv_heads=layer.tp_k_head_num,
+            head_dim=layer.head_dim,
+            window_left=layer.sliding_window_size,
+            softmax_scale=bmm1_scale,
+            output_scale=bmm2_scale,
+        )
+
     def forward_extend(
         self,
         q: torch.Tensor,
@@ -2010,7 +2175,21 @@ class TRTLLMHAAttnBackend(FlashInferAttnBackend):
         page_table = self._get_layer_page_table(layer, forward_batch)
         native_out = self._nvfp4_output_view(q) if uses_native_fp4 else None
 
-        if uses_decode_kernel:
+        o = None
+        if (
+            uses_decode_kernel
+            and self._prims_ts is not None
+            and forward_batch.forward_mode.is_target_verify()
+            and not uses_native_fp4
+            and attention_sink is None
+        ):
+            o = self._run_prims_ts_verify(
+                q, kv_cache, page_table, layer, bmm1_scale, bmm2_scale
+            )
+
+        if o is not None:
+            pass
+        elif uses_decode_kernel:
             if (
                 forward_batch.forward_mode.is_target_verify()
                 and layer.attn_type == AttentionType.ENCODER_ONLY
@@ -2052,24 +2231,31 @@ class TRTLLMHAAttnBackend(FlashInferAttnBackend):
                         .expand(-1, window, -1)
                         .reshape(-1)
                     )
-                o = flashinfer.decode.trtllm_batch_decode_with_kv_cache(
-                    query=encoder_q,
-                    kv_cache=kv_cache,
-                    workspace_buffer=self.workspace_buffer,
-                    block_tables=encoder_page_table,
-                    seq_lens=encoder_seq_lens,
-                    max_seq_len=self.max_kv_len,
-                    bmm1_scale=bmm1_scale,
-                    bmm2_scale=bmm2_scale,
+                with self._full_attn_kv_split_scope(
                     window_left=layer.sliding_window_size,
-                    sinks=encoder_sinks,
-                    skip_softmax_threshold_scale_factor=envs.SGLANG_SKIP_SOFTMAX_DECODE_THRESHOLD_SCALE_FACTOR.get(),
-                    out=native_out,
-                    out_dtype=(None if uses_native_fp4 else self.q_data_type),
-                    kv_cache_sf=kv_cache_block_scales,
-                    q_len_per_req=1,
-                    multi_ctas_kv_counter_buffer=self._multi_ctas_kv_counter_buffer,
-                )
+                    batch_size=encoder_q.shape[0],
+                    kv_cache=kv_cache,
+                    splits=self._encoder_verify_kv_splits,
+                    min_bs=1,
+                ):
+                    o = flashinfer.decode.trtllm_batch_decode_with_kv_cache(
+                        query=encoder_q,
+                        kv_cache=kv_cache,
+                        workspace_buffer=self.workspace_buffer,
+                        block_tables=encoder_page_table,
+                        seq_lens=encoder_seq_lens,
+                        max_seq_len=self.max_kv_len,
+                        bmm1_scale=bmm1_scale,
+                        bmm2_scale=bmm2_scale,
+                        window_left=layer.sliding_window_size,
+                        sinks=encoder_sinks,
+                        skip_softmax_threshold_scale_factor=envs.SGLANG_SKIP_SOFTMAX_DECODE_THRESHOLD_SCALE_FACTOR.get(),
+                        out=native_out,
+                        out_dtype=(None if uses_native_fp4 else self.q_data_type),
+                        kv_cache_sf=kv_cache_block_scales,
+                        q_len_per_req=1,
+                        multi_ctas_kv_counter_buffer=self._multi_ctas_kv_counter_buffer,
+                    )
                 if not self.expand_encoder_only_verify:
                     o = (
                         o.reshape(bs, kv_heads, window, group, layer.head_dim)

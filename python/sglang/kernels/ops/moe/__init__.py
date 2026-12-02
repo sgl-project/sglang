@@ -21,6 +21,24 @@ _SM12X = frozenset({CapabilityRequirement.cuda(min_sm=(12, 0), max_sm=(12, 9))})
 
 register_kernel(
     KernelSpec(
+        op="moe.pack_shared_routed",
+        backend=KernelBackend.TRITON,
+        target="sglang.kernels.ops.moe.ergo:pack_shared_routed",
+        capabilities=frozenset({CapabilityRequirement.CUDA, CapabilityRequirement.HIP}),
+    )
+)
+
+register_kernel(
+    KernelSpec(
+        op="moe.expert_rmsnorm_weighted_sum_indexed",
+        backend=KernelBackend.TRITON,
+        target="sglang.kernels.ops.moe.ep_moe_kernels:expert_rmsnorm_weighted_sum_indexed",
+        capabilities=frozenset({CapabilityRequirement.CUDA, CapabilityRequirement.HIP}),
+    )
+)
+
+register_kernel(
+    KernelSpec(
         op="moe.shared_expert_gate",
         backend=KernelBackend.TRITON,
         target="sglang.kernels.ops.moe.shared_expert_gate:shared_expert_gate",

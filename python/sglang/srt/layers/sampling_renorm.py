@@ -32,6 +32,13 @@ try:
 except ImportError:  # pragma: no cover - non-CUDA builds
     _flashinfer_sampling = None
 
+try:
+    from flashinfer._top_p_renorm_specialized import (
+        top_p_renorm_probs_specialized as _fi_top_p_renorm_cluster,
+    )
+except ImportError:
+    _fi_top_p_renorm_cluster = None
+
 
 def _flashinfer_has_deterministic(name: str) -> bool:
     # top-p has had is_deterministic since 0.6.7; top-k only since
@@ -81,6 +88,38 @@ def _top_p_renorm_prob(
     return _platform.top_p_renorm_prob(probs, top_p)
 
 
+def ergo_fast_probs_supported(probs: torch.Tensor) -> bool:
+    if (
+        not probs.is_cuda
+        or torch.version.hip
+        or probs.ndim != 2
+        or probs.dtype != torch.float32
+        or not probs.is_contiguous()
+        or torch.cuda.get_device_capability(probs.device)
+        not in ((10, 0), (10, 3), (10, 7))
+    ):
+        return False
+    from sglang.srt.runtime_context import process_model_config
+
+    config = process_model_config()
+    return getattr(getattr(config, "hf_config", None), "model_type", None) == "ergo"
+
+
+def top_p_renorm_prob_cluster(
+    probs: torch.Tensor, top_p: torch.Tensor
+) -> Optional[torch.Tensor]:
+    if _fi_top_p_renorm_cluster is None or not ergo_fast_probs_supported(probs):
+        return None
+    if top_p.numel() != probs.shape[0] or top_p.device != probs.device:
+        return None
+    try:
+        return _fi_top_p_renorm_cluster(
+            probs, top_p.reshape(-1).to(torch.float32).contiguous(), True
+        )
+    except (TypeError, ValueError, NotImplementedError):
+        return None
+
+
 def _top_k_renorm_prob(
     probs: torch.Tensor,
     top_k: Union[torch.Tensor, int],
@@ -114,4 +153,5 @@ __all__ = [
     "renorm_deterministic",
     "top_k_renorm_prob",
     "top_p_renorm_prob",
+    "top_p_renorm_prob_cluster",
 ]

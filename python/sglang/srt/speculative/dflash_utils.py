@@ -18,9 +18,11 @@ from sglang.srt.environ import envs
 from sglang.srt.layers.quantization.unquant import UnquantizedLinearMethod
 from sglang.srt.layers.sampler import top_p_normalize_probs_torch
 from sglang.srt.layers.sampling_renorm import (
+    ergo_fast_probs_supported,
     min_p_renorm_prob,
     top_k_renorm_prob,
     top_p_renorm_prob,
+    top_p_renorm_prob_cluster,
 )
 from sglang.srt.managers.req import Req
 from sglang.srt.model_executor.runner_utils.pool import borrow_graph_pool
@@ -39,6 +41,12 @@ if _is_cuda:
     from sglang.kernels.ops.speculative.dflash_simulated_accept import (
         dflash_simulated_accept,
     )
+
+try:
+    from flashinfer.sampling import softmax as _flashinfer_softmax
+except ImportError:
+    _flashinfer_softmax = None
+
 
 DEFAULT_DFLASH_MASK_TOKEN = "<|MASK|>"
 _DFLASH_ATTENTION_MODES = frozenset({"gqa", "mha", "mla"})
@@ -134,6 +142,9 @@ def _dflash_top_k_renorm_prob(
 def _dflash_top_p_renorm_prob(
     probs: torch.Tensor, top_ps: torch.Tensor
 ) -> torch.Tensor:
+    renormed = top_p_renorm_prob_cluster(probs, top_ps)
+    if renormed is not None:
+        return renormed
     if top_p_renorm_prob is not None:
         return top_p_renorm_prob(probs, top_ps)
     npu_probs = _dflash_npu_top_k_top_p_renorm_prob(probs, top_ps=top_ps)
@@ -1178,6 +1189,23 @@ def _adjust_top_p_for_top_k(
     return torch.clamp(top_ps * (full_sum / topk_sum), max=1.0)
 
 
+def _verify_softmax(logits: torch.Tensor, temperatures: torch.Tensor) -> torch.Tensor:
+    if (
+        _flashinfer_softmax is not None
+        and ergo_fast_probs_supported(logits)
+        and temperatures.device == logits.device
+        and temperatures.numel() == logits.shape[0]
+    ):
+        try:
+            return _flashinfer_softmax(
+                logits,
+                temperature=temperatures.reshape(-1).to(torch.float32).contiguous(),
+            )
+        except (TypeError, ValueError, NotImplementedError):
+            pass
+    return F.softmax(logits / temperatures, dim=-1)
+
+
 def build_speculative_verify_target_probs(
     *,
     next_token_logits: torch.Tensor,
@@ -1250,7 +1278,7 @@ def build_speculative_verify_target_probs(
             sparse_topk_applied = True
 
     if not sparse_topk_applied:
-        target_probs = F.softmax(next_token_logits / expanded_temperature, dim=-1)
+        target_probs = _verify_softmax(next_token_logits, expanded_temperature)
         if need_top_p:
             target_probs = _dflash_top_p_renorm_prob(
                 target_probs,
