@@ -259,6 +259,33 @@ class TestRadixKey(unittest.TestCase):
         # Full match of a long key: the gallop must reach the end.
         self._assert_match(base, base[:], 64, (2000 // 64) * 64)
 
+    def test_match_at_long_keys_with_offset_and_limit(self):
+        tokens = array("q", range(32_768))
+        offset = 3
+        query_limit = offset + 28_160
+        for mismatch_at, matched_tokens in (
+            (8_191, 8_191),  # First element of the first large window.
+            (20_480, 20_480),
+            (30_000, 28_160),
+        ):
+            query_tokens = array("q", [-1]) * offset + tokens
+            query_tokens[offset + mismatch_at] = -1
+            query_tokens[offset + mismatch_at + 1] = -1
+            for is_bigram in (False, True):
+                stored = RadixKey(tokens, is_bigram=is_bigram)
+                query = RadixKey(query_tokens, is_bigram=is_bigram, limit=query_limit)
+                matched = matched_tokens - 1 if is_bigram else matched_tokens
+                for page_size in (1, 128):
+                    with self.subTest(
+                        mismatch_at=mismatch_at,
+                        is_bigram=is_bigram,
+                        page_size=page_size,
+                    ):
+                        self.assertEqual(
+                            stored.match_at(query, offset, page_size),
+                            matched // page_size * page_size,
+                        )
+
     def test_match_bigram(self):
         """is_bigram: L matching raw tokens imply L-1 matching bigrams."""
         self._assert_match([1, 2, 3, 4, 5], [1, 2, 3, 9, 5], 1, 2, is_bigram=True)
