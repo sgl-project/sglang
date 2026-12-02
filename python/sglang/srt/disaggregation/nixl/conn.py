@@ -1702,7 +1702,7 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
         # see kv_buffer_tensors (set by ModelRunner after engine init).
         # Never cache on self -- multiple workers would race the ring.
         staging_strategy = None
-        # The early-send wait is this thread's first device call; with no device
+        # The wait_event wait is this thread's first device call; with no device
         # bound it opens a context on device 0 on every rank not on GPU 0.
         device_bound = False
 
@@ -3715,11 +3715,7 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
             and self.check_status(room_to_be_aborted) != KVPoll.Success
         )
         if room_active:
-            self.record_failure(
-                room_to_be_aborted,
-                "Aborted by decode-side abort notification.",
-            )
-            self.update_status(room_to_be_aborted, KVPoll.Failed)
+            self._mark_aborted_by_decode(room_to_be_aborted)
             logger.debug(
                 f"Received abort notification for room {room_to_be_aborted}, "
                 f"marked as Failed"
