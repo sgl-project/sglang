@@ -2473,6 +2473,25 @@ class MuseGlimmerDetector(BaseReasoningFormatDetector):
         return StreamingParseResult(normal_text=normal, reasoning_text=reasoning)
 
 
+class ErgoReasoningDetector(BaseReasoningFormatDetector):
+    def __init__(self, **kwargs):
+        super().__init__(
+            "<ctrl1>",
+            "<ctrl2>",
+            thinks_internally=True,
+            reasoning_default="explicit_thinking",
+            **kwargs,
+        )
+
+    def get_think_end_token_ids(self, tokenizer: PreTrainedTokenizerBase) -> List[int]:
+        protocol = getattr(tokenizer, "control_protocol", None)
+        return [] if protocol is None else [protocol.reasoning_close_id]
+
+    def get_think_excluded_token_ids(self, tokenizer) -> List[int]:
+        close_ids = self.get_think_end_token_ids(tokenizer)
+        return [tid for tid in tokenizer.all_special_ids if tid not in close_ids]
+
+
 class ReasoningParser:
     """
     Parser that handles both streaming and non-streaming scenarios for extracting
@@ -2527,6 +2546,7 @@ class ReasoningParser:
         "inkling": InklingDetector,
         "iquest_q1": IQuestQ1ReasoningDetector,
         "flint": _FlintDetector,
+        "ergo": ErgoReasoningDetector,
         "cohere_command4": CohereCommand4Detector,
         "response_template": ResponseTemplateReasoningDetector,
         "xing4_0": Xing4_0Detector,
