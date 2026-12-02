@@ -23,11 +23,6 @@ from sglang.srt.layers.attention.kv_shard_hooks import (
     prepare_kv_shard_forward,
 )
 from sglang.srt.layers.attention.qsa.config import is_qwen_qsa, parse_qsa_profile
-from sglang.srt.layers.attention.qsa.flashinfer_sparse import (
-    FlashInferSparseDecode,
-    flashinfer_sparse_supports,
-    resolve_flashinfer_sparse,
-)
 from sglang.srt.layers.attention.qsa.fused_kv import fused_kv_prepare
 from sglang.srt.layers.attention.qsa.kernel import (
     expand_qsa_block_indices,
@@ -39,6 +34,11 @@ from sglang.srt.layers.attention.qsa.metadata import (
     build_pending_ring_slots,
     build_rope_position_matrix,
     compressed_decode_view,
+)
+from sglang.srt.layers.attention.qsa.prims_ts import (
+    PrimsTSSparseDecode,
+    prims_ts_supports,
+    resolve_prims_ts,
 )
 from sglang.srt.layers.attention.qsa.sparse_attn import (
     pack_qsa_prefill_kv,
@@ -78,10 +78,10 @@ _is_npu = is_npu()
 _TRTLLM_SPARSE_PAGE_SIZE = 64
 
 
-def _qsa_decode_attention_backend() -> str:
-    """``--qsa-decode-attention-backend``, or 'auto' when no server config is published."""
+def _qsa_decode_backend() -> str:
+    """``--qsa-decode-backend``, or 'auto' when no server config is published."""
     try:
-        return str(get_exec().kernel.qsa_decode_attention_backend)
+        return str(get_exec().kernel.qsa_decode_backend)
     except ValueError:  # no published exec config (bare unit-test construction)
         return "auto"
 
@@ -412,9 +412,9 @@ class QwenSparseAttnBackend(AttentionBackend):
         self._trtllm_workspace = None
         self._trtllm_counters = {}
         self._flydsl_decode_workspace = None
-        self._qsa_decode_attention_backend = _qsa_decode_attention_backend()
-        self._flashinfer_sparse: Optional[FlashInferSparseDecode] = None
-        self._flashinfer_sparse_resolved = False
+        self._qsa_decode_backend = _qsa_decode_backend()
+        self._prims_ts: Optional[PrimsTSSparseDecode] = None
+        self._prims_ts_resolved = False
         self._graph_extend_lens = None
         self._graph_extend_lens_pin = None
         self._verify_mask = None
@@ -1685,7 +1685,7 @@ class QwenSparseAttnBackend(AttentionBackend):
             new_kv=(k, v, loc, width),
         )
 
-    def _flashinfer_sparse_decline_reason(self, *, layer, k_buffer) -> Optional[str]:
+    def _prims_ts_decline_reason(self, *, layer, k_buffer) -> Optional[str]:
         if not self._fused_kv_pool_eligible:
             return "the KV pool is not an unquantized BF16/FP8 MHATokenToKVPool"
         if self._kv_shard_pool is not None:
@@ -1697,7 +1697,7 @@ class QwenSparseAttnBackend(AttentionBackend):
                 f"the KV pool is {k_buffer.dtype}; only BF16 pools are supported "
                 "for now (FP8 pools follow with FlashInfer's BF16-query / FP8-KV route)"
             )
-        if resolve_flashinfer_sparse() is None:
+        if resolve_prims_ts() is None:
             return "it needs a compute-capability-10.x GPU and flashinfer.attention.prims_ts"
         storage = self._fused_kv_storage_of(self.token_to_kv_pool)
         # Unwritten open-block slots reach P@V with zero weight, so must be finite;
@@ -1713,7 +1713,7 @@ class QwenSparseAttnBackend(AttentionBackend):
                 "zero-filling it"
             )
         page_size = storage.page_size
-        if not flashinfer_sparse_supports(
+        if not prims_ts_supports(
             compress_ratio=self.compress_ratio,
             block_topk=self.qsa_profile.block_topk,
             head_dim=layer.head_dim,
@@ -1731,27 +1731,25 @@ class QwenSparseAttnBackend(AttentionBackend):
             )
         return None
 
-    def _resolve_flashinfer_sparse(
-        self, *, layer, k_buffer
-    ) -> Optional[FlashInferSparseDecode]:
+    def _resolve_prims_ts(self, *, layer, k_buffer) -> Optional[PrimsTSSparseDecode]:
         """Build the FlashInfer sparse decode state on first use.
 
-        None when ``--qsa-decode-attention-backend flashinfer_sparse`` does not
+        None when ``--qsa-decode-backend prims_ts`` does not
         apply here; the reason is logged once and the default path is kept.
         """
-        if self._flashinfer_sparse_resolved:
-            return self._flashinfer_sparse
-        self._flashinfer_sparse_resolved = True
-        reason = self._flashinfer_sparse_decline_reason(layer=layer, k_buffer=k_buffer)
+        if self._prims_ts_resolved:
+            return self._prims_ts
+        self._prims_ts_resolved = True
+        reason = self._prims_ts_decline_reason(layer=layer, k_buffer=k_buffer)
         if reason is not None:
             logger.warning(
-                "--qsa-decode-attention-backend flashinfer_sparse does not apply: "
+                "--qsa-decode-backend prims_ts does not apply: "
                 "%s; QSA decode keeps the default path",
                 reason,
             )
             return None
         page_size = self._fused_kv_storage_of(self.token_to_kv_pool).page_size
-        self._flashinfer_sparse = FlashInferSparseDecode(
+        self._prims_ts = PrimsTSSparseDecode(
             num_qo_heads=layer.tp_q_head_num,
             num_kv_heads=k_buffer.shape[1],
             head_dim=layer.head_dim,
@@ -1770,9 +1768,9 @@ class QwenSparseAttnBackend(AttentionBackend):
             k_buffer.dtype,
             page_size,
         )
-        return self._flashinfer_sparse
+        return self._prims_ts
 
-    def _try_flashinfer_sparse_decode(self, *, q, k, v, layer, forward_batch, indices):
+    def _try_prims_ts_decode(self, *, q, k, v, layer, forward_batch, indices):
         """FlashInfer prims-ts sparse attention straight over the paged pool, or None.
 
         Decode rows with deferred block ids only; the new K/V is stored to the
@@ -1780,7 +1778,7 @@ class QwenSparseAttnBackend(AttentionBackend):
         unchanged.
         """
         if (
-            self._qsa_decode_attention_backend != "flashinfer_sparse"
+            self._qsa_decode_backend != "prims_ts"
             or not forward_batch.forward_mode.is_decode()
             or not q.is_cuda
             or k is None
@@ -1801,7 +1799,7 @@ class QwenSparseAttnBackend(AttentionBackend):
             return None
         # Resolve before the per-call gates so an ineligible pool logs its
         # reason once even when the indexer never defers block ids for it.
-        sparse = self._resolve_flashinfer_sparse(layer=layer, k_buffer=kc)
+        sparse = self._resolve_prims_ts(layer=layer, k_buffer=kc)
         if (
             sparse is None
             or q.dtype != torch.bfloat16
@@ -2417,7 +2415,7 @@ class QwenSparseAttnBackend(AttentionBackend):
         if topk_indices is None:
             raise ValueError("QSA sparse attention requires topk_indices")
         if save_kv_cache:
-            sparse_output = self._try_flashinfer_sparse_decode(
+            sparse_output = self._try_prims_ts_decode(
                 q=q,
                 k=k,
                 v=v,

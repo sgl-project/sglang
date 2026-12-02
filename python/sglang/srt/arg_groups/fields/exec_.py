@@ -469,19 +469,19 @@ class ExecKernel(msgspec.Struct):
             resolvable=True,
         ),
     ] = "sgl-kernel"
-    qsa_decode_attention_backend: A[
+    qsa_decode_backend: A[
         str,
         Arg(
-            help="QSA (Qwen sparse attention, Qwen4-Exp) decode attention backend. "
+            help="QSA (Qwen sparse attention, Qwen4-Exp) decode backend. "
             "'auto' (default) keeps the existing QSA decode dispatch: on "
             "SM100/SM120-class GPUs with an eligible BF16/FP8 pool it gathers the "
             "selected K/V into a scratch and runs FlashInfer's dense trtllm-gen "
             "paged decode over it; other platforms keep their existing fallbacks. "
-            "'flashinfer_sparse' runs FlashInfer's prims-ts "
+            "'prims_ts' runs FlashInfer's Prims-TS "
             "QToken-KvBlock-Sparse-Attention in place over the paged BF16 KV "
             "pool (one kernel, no gather; SM100/SM103/SM107, decode only) and "
             "keeps the default path where it does not apply.",
-            choices=["auto", "flashinfer_sparse"],
+            choices=["auto", "prims_ts"],
         ),
     ] = "auto"
     disable_flashinfer_autotune: A[

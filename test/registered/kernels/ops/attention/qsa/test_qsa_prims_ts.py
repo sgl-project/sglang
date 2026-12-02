@@ -1,6 +1,6 @@
 """FlashInfer prims-ts QToken sparse decode for QSA (Qwen4-Exp).
 
-``--qsa-decode-attention-backend flashinfer_sparse`` against the QSA Torch
+``--qsa-decode-backend prims_ts`` against the QSA Torch
 reference: the adapter eagerly and under CUDA-graph replay, and one decode step
 through the backend.
 """
@@ -11,11 +11,11 @@ from types import SimpleNamespace
 import pytest
 import torch
 
-from sglang.srt.layers.attention.qsa.flashinfer_sparse import FlashInferSparseDecode
 from sglang.srt.layers.attention.qsa.kernel import (
     expand_qsa_block_indices,
     qsa_sparse_attention_reference,
 )
+from sglang.srt.layers.attention.qsa.prims_ts import PrimsTSSparseDecode
 from sglang.srt.utils import is_cuda, is_sm100_supported
 from sglang.test.ci.ci_register import register_cuda_ci
 
@@ -25,7 +25,7 @@ HEADS, KV_HEADS, DIM, RATIO, PAGE, BLOCK_TOPK, BUDGET = 3, 1, 256, 4, 64, 512, 2
 SCALE = DIM**-0.5
 LENGTH = 8192
 LENS = [1, 2, 3, 4, 5, 63, 64, 65, 127, 128, 2047, 2048, 2049, 2052, 4096, 8191]
-OPT_IN = dict(qsa_decode_attention_backend="flashinfer_sparse")
+OPT_IN = dict(qsa_decode_backend="prims_ts")
 
 # Hardware only: on a compute-capability-10.x GPU a missing prims-ts import fails
 # these tests instead of skipping them.
@@ -68,7 +68,7 @@ def reference(q, k_cache, v_cache, req_to_token, seq_lens, blocks):
 
 
 def make_sparse(max_context_len, heads=HEADS, kv_heads=KV_HEADS):
-    return FlashInferSparseDecode(
+    return PrimsTSSparseDecode(
         num_qo_heads=heads,
         num_kv_heads=kv_heads,
         head_dim=DIM,
@@ -347,7 +347,7 @@ def test_backend_decode_matches_reference(graph_metadata):
     prims-ts ran."""
     backend, _, step, blocks, expected = backend_step(5, graph_metadata, **OPT_IN)
     out = backend.forward_decode(**step, topk_indices=blocks)
-    sparse = backend._flashinfer_sparse
+    sparse = backend._prims_ts
     assert sparse is not None and sparse._plans, "prims-ts did not run"
     assert_matches(out.view(len(LENS), HEADS, DIM), expected)
 
@@ -364,7 +364,7 @@ def test_backend_keeps_default_path(server_args, width):
     backend, pool, step, _, _ = backend_step(6, **server_args)
     stored = pool.get_key_buffer(0).clone()
     indices = torch.full((len(LENS), width), -1, device="cuda", dtype=torch.int32)
-    assert backend._try_flashinfer_sparse_decode(**step, indices=indices) is None
+    assert backend._try_prims_ts_decode(**step, indices=indices) is None
     assert torch.equal(pool.get_key_buffer(0), stored)
 
 
@@ -375,8 +375,8 @@ def test_backend_declines_pool_backed_without_zero_fill():
     backend, _, step, blocks, _ = backend_step(
         7, pool_kwargs=dict(post_capture_active=True), **OPT_IN
     )
-    assert backend._try_flashinfer_sparse_decode(**step, indices=blocks) is None
-    assert backend._flashinfer_sparse is None
+    assert backend._try_prims_ts_decode(**step, indices=blocks) is None
+    assert backend._prims_ts is None
 
 
 if __name__ == "__main__":

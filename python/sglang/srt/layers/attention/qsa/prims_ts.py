@@ -14,7 +14,7 @@ Scope: CUDA compute capability 10.x (SM100/SM103/SM107), an unquantized BF16
 ``MHATokenToKVPool`` storage (flat ``[slots, Hkv, D]`` with ``page_size`` slots
 per physical page), decode with one query row per request, a power-of-two
 compress ratio in [4, 128] and ``block_topk <= 512``. Everything else keeps the
-default path. Opt in with ``--qsa-decode-attention-backend flashinfer_sparse``.
+default path. Opt in with ``--qsa-decode-backend prims_ts``.
 FP8 pools are left to a follow-up that needs FlashInfer's BF16-query / FP8-KV
 route; an FP8 query would change the numerics of the default path.
 
@@ -54,7 +54,7 @@ _SPARSE_BLOCK_SIZES = (4, 8, 16, 32, 64, 128)
 
 
 @lru_cache(maxsize=1)
-def resolve_flashinfer_sparse():
+def resolve_prims_ts():
     """The prims-ts wrapper class and workspace sizer, or None when unavailable.
 
     prims-ts compiles for compute capability 10.0, 10.3 and 10.7, the set
@@ -72,7 +72,7 @@ def resolve_flashinfer_sparse():
     return QTokenKvBlockSparsePagedTSWrapper, get_q_token_kv_block_sparse_workspace_size
 
 
-def flashinfer_sparse_supports(
+def prims_ts_supports(
     *, compress_ratio: int, block_topk: int, head_dim: int, page_size: int
 ) -> bool:
     """Whether the prims-ts kernel covers this QSA geometry."""
@@ -108,7 +108,7 @@ class _Padded(msgspec.Struct, frozen=True):
     block_ids: torch.Tensor
 
 
-class FlashInferSparseDecode:
+class PrimsTSSparseDecode:
     """Planned prims-ts wrappers, one per (batch size, layer), over the paged pool."""
 
     def __init__(
@@ -124,12 +124,12 @@ class FlashInferSparseDecode:
         device: torch.device,
         dtype: torch.dtype = torch.bfloat16,
     ) -> None:
-        resolved = resolve_flashinfer_sparse()
+        resolved = resolve_prims_ts()
         if resolved is None:
             raise RuntimeError(
                 "FlashInfer prims-ts QToken sparse attention is unavailable on this device"
             )
-        if not flashinfer_sparse_supports(
+        if not prims_ts_supports(
             compress_ratio=compress_ratio,
             block_topk=block_topk,
             head_dim=head_dim,
@@ -352,8 +352,8 @@ class FlashInferSparseDecode:
 
 
 __all__ = [
-    "FlashInferSparseDecode",
-    "flashinfer_sparse_supports",
+    "PrimsTSSparseDecode",
+    "prims_ts_supports",
     "plan_rows",
-    "resolve_flashinfer_sparse",
+    "resolve_prims_ts",
 ]
