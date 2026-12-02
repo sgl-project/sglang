@@ -29,6 +29,7 @@ from sglang.srt.layers.dp_attention import (
     initialize_dp_attention,
 )
 from sglang.srt.layers.layernorm_sp import initialize_layernorm_sp
+from sglang.srt.model_executor.cuda_graph_config import Backend
 from sglang.srt.platforms import current_platform
 from sglang.srt.runtime_context import (
     get_device,
@@ -281,9 +282,23 @@ def _set_all_reduce_flags() -> None:
 
 
 def _set_xpu_ccl_defaults() -> None:
-    # oneCCL reads this when the first communicator is created. On Arc Pro B70 (TP4,
-    # PCIe) it cuts graph-mode decode-size all-reduces from 17-26 us to 15-16 us
-    # and leaves prefill-size ones unchanged; a user-set value wins.
+    # oneCCL reads the environment when its first communicator is created.
+    exec_config = get_exec()
+    if exec_config.kernel.enable_xpu_monokernel:
+        arc = os.environ.setdefault("CCL_SYCL_ALLREDUCE_ARC", "0")
+        # ARC captures a host-selected IPC flag pattern. Replaying a graph
+        # with one all-reduce can reuse a stale peer signal and payload.
+        if (
+            arc == "1"
+            and exec_config.graph.cuda_graph_config.decode.backend != Backend.DISABLED
+        ):
+            raise ValueError(
+                "CCL_SYCL_ALLREDUCE_ARC=1 is incompatible with XPU monokernel "
+                "decode graphs because oneCCL can read stale peer data during "
+                "replay. Set CCL_SYCL_ALLREDUCE_ARC=0 or disable decode graphs."
+            )
+        logger.info("Using CCL_SYCL_ALLREDUCE_ARC=%s with XPU monokernel", arc)
+        return
     if "Arc" in torch.xpu.get_device_name():
         os.environ.setdefault("CCL_SYCL_ALLREDUCE_ARC", "1")
 
