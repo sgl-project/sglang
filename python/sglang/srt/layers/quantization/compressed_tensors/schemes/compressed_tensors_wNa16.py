@@ -288,9 +288,44 @@ class CompressedTensorsWNA16(CompressedTensorsLinearScheme):
         weight = (codes - (1 << (num_bits - 1))).to(scale.dtype)
         return weight * scale.repeat_interleave(group_size, dim=1)
 
+    def restore_weights_before_loading(self, layer: torch.nn.Module) -> None:
+        """Undo the Marlin repack so checkpoint-format weights can be reloaded."""
+        shapes = getattr(layer, "_compressed_tensors_original_shapes", None)
+        params = getattr(layer, "_compressed_tensors_original_params", None)
+        if shapes and params:
+            for name, param in params.items():
+                param.data = torch.empty(
+                    shapes[name], dtype=param.dtype, device=param.device
+                )
+                # process_weights_after_loading replaced the original loader-
+                # aware subclasses with plain Parameters; restore them so the
+                # next postprocess still sees BasevLLMParameter.
+                layer.register_parameter(name, param)
+            for name in ("weight_zero_point", "weight_g_idx"):
+                if name not in params and hasattr(layer, name):
+                    delattr(layer, name)
+        layer.wna16_repacked = False
+        for attr in ("marlin_size_n_padded", "g_idx_sort_indices", "workspace"):
+            if hasattr(layer, attr):
+                delattr(layer, attr)
+
     # Checkpoints are serialized in compressed-tensors format, which is
     # different from the format the kernel may want. Handle repacking here.
     def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
+        layer._compressed_tensors_original_params = {
+            name: getattr(layer, name)
+            for name in (
+                "weight_packed",
+                "weight_scale",
+                "weight_zero_point",
+                "weight_g_idx",
+            )
+            if getattr(layer, name, None) is not None
+        }
+        layer._compressed_tensors_original_shapes = {
+            name: tuple(param.shape)
+            for name, param in layer._compressed_tensors_original_params.items()
+        }
         layer.wna16_repacked = True
         # Default names since marlin requires empty parameters for these,
         # TODO: remove this requirement from marlin (allow optional tensors)

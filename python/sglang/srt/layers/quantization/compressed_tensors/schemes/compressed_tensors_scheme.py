@@ -61,6 +61,15 @@ class CompressedTensorsLinearScheme(BaseLinearScheme):
         """
         raise NotImplementedError
 
+    def restore_weights_before_loading(self, layer: torch.nn.Module) -> None:
+        """Undo a scheme's in-place repack before reloading.
+
+        Most linear schemes load checkpoint-format weights directly; only
+        schemes that change parameter shapes in
+        ``process_weights_after_loading`` need to override this.
+        """
+        return
+
 
 class CompressedTensorsMoEScheme(BaseMoEScheme):
     """
