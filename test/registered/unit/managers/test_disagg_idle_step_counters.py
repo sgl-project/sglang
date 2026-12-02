@@ -722,7 +722,6 @@ class TestSchedulerIdleStepCounters(CustomTestCase):
         scheduler.forward_ct = 0
         scheduler.processed_tokens_counter = 0
         scheduler.spec_algorithm = SpeculativeAlgorithm.NONE
-        scheduler.loop_steps = scheduler._normal_loop_steps()
         scheduler.enable_continuous_input_polling = False
         scheduler.is_generation = True
         scheduler.dllm_config = None

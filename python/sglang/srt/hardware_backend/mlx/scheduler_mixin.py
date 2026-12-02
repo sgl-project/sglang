@@ -151,10 +151,6 @@ class SchedulerMlxOverlapMixin:
         are the source of truth and are never merged into a shared
         batched buffer.
         """
-        self.loop_steps = replace(
-            self._normal_loop_steps(),
-            drain_before_pause_retract=self._drain_mlx_pending_jobs,
-        )
 
         def _launch_fresh(batch: ScheduleBatch) -> MlxPendingJob:
             self._prepare_mlx_launch(batch)

@@ -3,6 +3,7 @@ import unittest
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock, patch
 
+from sglang.srt.runtime_context import get_context
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase, maybe_stub_sgl_kernel
 
@@ -157,7 +158,9 @@ class TestSchedulerInputBlockerPending(CustomTestCase):
         scheduler.running_batch = SimpleNamespace(is_empty=lambda: True)
         scheduler.dllm_manager = SimpleNamespace(any_staging_reqs=lambda: False)
         scheduler.last_batch = None
-        scheduler.loop_steps = scheduler._normal_loop_steps()
+        self.enterContext(
+            get_context().override_server_args(disable_overlap_schedule=True)
+        )
         scheduler._pp_microbatches_drained = lambda: True
         scheduler.request_lists = lambda: {}
         scheduler.request_receiver = receiver

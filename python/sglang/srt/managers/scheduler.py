@@ -278,7 +278,6 @@ from sglang.srt.managers.scheduler_components.dp_attn import (
 from sglang.srt.managers.scheduler_components.dynamic_chunk_sizer import (
     DynamicChunkSizer,
 )
-from sglang.srt.managers.scheduler_components.event_loop_steps import EventLoopSteps
 from sglang.srt.managers.scheduler_components.exit_ledger import record_send
 from sglang.srt.managers.scheduler_components.flush_wrapper import SchedulerFlushWrapper
 from sglang.srt.managers.scheduler_components.gc_freezer import GCFreezer
@@ -1460,7 +1459,6 @@ class Scheduler(
         ] = deque()
         self.enable_continuous_input_polling = False
         self.enable_skip_finishing_decode = False
-        self.loop_steps = self._normal_loop_steps()
         self.forward_ct = 0
         self.return_health_check_ipcs: Deque[Optional[str]] = deque()
         self.flush_wrapper = SchedulerFlushWrapper(
@@ -1964,18 +1962,6 @@ class Scheduler(
         self.batch_record_buf = [None] * 2
         self.batch_record_ct = 0
 
-    def _normal_loop_steps(self) -> EventLoopSteps:
-        return EventLoopSteps(
-            drain_before_pause_retract=lambda: None,
-            count_unprocessed_results=lambda ignore_idle_batches: 0,
-        )
-
-    def _overlap_loop_steps(self) -> EventLoopSteps:
-        return EventLoopSteps(
-            drain_before_pause_retract=self._drain_overlap_result_before_pause_retract,
-            count_unprocessed_results=self._pending_results,
-        )
-
     def maybe_init_ngram_embedding(self):
         self.ngram_embedding_manager = (
             self.tp_worker.model_runner.ngram_embedding_manager
@@ -2330,7 +2316,6 @@ class Scheduler(
     @DynamicGradMode()
     def event_loop_overlap(self):
         """A scheduler loop that overlaps the CPU processing and GPU computation."""
-        self.loop_steps = self._overlap_loop_steps()
         self.enable_skip_finishing_decode = True
         self.result_queue: Deque[
             Tuple[ScheduleBatch, Union[GenerationBatchResult, EmbeddingBatchResult]]
@@ -6460,18 +6445,6 @@ class Scheduler(
             return len(self.result_queue)
         return sum(1 for batch, _ in self.result_queue if not batch.is_empty())
 
-    def _drain_overlap_result_before_pause_retract(self) -> None:
-        """Process the overlap loop's unprocessed result of the last batch."""
-        if self.last_batch:
-            if (
-                self.disaggregation_mode == DisaggregationMode.PREFILL
-                and (req := self.chunked_req) is not None
-            ):
-                # Retract skips the chunk step that sets this result's KV send boundary.
-                req.end_send_idx = min(req.extend_end, len(req.origin_input_ids))
-            tmp_batch, tmp_result = self.result_queue.popleft()
-            self.process_batch_result(tmp_batch, tmp_result)
-
     def is_fully_idle(
         self, for_health_check=False, ignore_waiting=False, ignore_idle_batches=False
     ) -> bool:
@@ -6484,7 +6457,10 @@ class Scheduler(
         idle = (
             self.running_batch.is_empty()
             and (self.last_batch is None or self.last_batch.is_empty())
-            and self.loop_steps.count_unprocessed_results(ignore_idle_batches) == 0
+            and (
+                not get_schedule().launches_before_result
+                or self._pending_results(ignore_idle_batches) == 0
+            )
             and self._pp_microbatches_drained()
         )
 
@@ -6987,7 +6963,17 @@ class Scheduler(
             self._publish_paused_state()
             return
 
-        self.loop_steps.drain_before_pause_retract()
+        if get_schedule().launches_before_result and self.last_batch:
+            if (
+                self.disaggregation_mode == DisaggregationMode.PREFILL
+                and (req := self.chunked_req) is not None
+            ):
+                # Retract skips the chunk step that sets this result's KV send boundary.
+                req.end_send_idx = min(req.extend_end, len(req.origin_input_ids))
+            tmp_batch, tmp_result = self.result_queue.popleft()
+            self.process_batch_result(tmp_batch, tmp_result)
+        elif self.enable_overlap_mlx:
+            self._drain_mlx_pending_jobs()
         # The pause starts once the in-flight result has drained.
         self._start_pause_window()
         self._retract_batches([(self.running_batch, self.last_batch)])
@@ -7506,7 +7492,6 @@ def _dispatch_event_loop_once(scheduler: Scheduler):
     # A PD role switch can select a different loop on the same scheduler.
     scheduler.enable_continuous_input_polling = False
     scheduler.enable_skip_finishing_decode = False
-    scheduler.loop_steps = scheduler._normal_loop_steps()
     # The overlap loops are the ones that launch a step before the last result.
     overlap = get_schedule().launches_before_result
     disaggregation_mode: DisaggregationMode = scheduler.disaggregation_mode

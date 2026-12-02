@@ -4,6 +4,7 @@ from unittest.mock import MagicMock, patch
 
 import torch
 
+from sglang.srt.runtime_context import get_context
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import maybe_stub_sgl_kernel
 
@@ -54,7 +55,9 @@ class TestSchedulerFlushCacheAfterRetract(unittest.TestCase):
         object.__setattr__(scheduler.request_receiver, "input_blocker", None)
         scheduler.pause_state = PauseState()
         scheduler.pause_state.pause()
-        scheduler.loop_steps = scheduler._normal_loop_steps()
+        self.enterContext(
+            get_context().override_server_args(disable_overlap_schedule=True)
+        )
         scheduler.last_batch = None
         scheduler.cur_batch = None
         scheduler.chunked_reqs = IndexedReqList(ListKind.CHUNKED)

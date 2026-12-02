@@ -480,7 +480,9 @@ class TestOptimisticPrefillCacheOwnership(unittest.TestCase):
         )
         scheduler.running_batch = ScheduleBatch(reqs=[])
         scheduler.last_batch = None
-        scheduler.loop_steps = scheduler._normal_loop_steps()
+        self.enterContext(
+            get_context().override_server_args(disable_overlap_schedule=True)
+        )
         scheduler._pp_microbatches_drained = MagicMock(return_value=True)
         scheduler.pause_state = PauseState()
         scheduler.request_receiver = MagicMock()

@@ -109,7 +109,9 @@ class TestSchedulerPauseGeneration(CustomTestCase):
         scheduler = Scheduler.__new__(Scheduler)
         scheduler.pause_state = PauseState()
         scheduler.enable_skip_finishing_decode = False
-        scheduler.loop_steps = scheduler._normal_loop_steps()
+        self.enterContext(
+            get_context().override_server_args(disable_overlap_schedule=True)
+        )
         scheduler.enable_overlap_mlx = False
         scheduler.last_batch = None
         scheduler.cur_batch_for_debug = None
@@ -308,7 +310,9 @@ class TestSchedulerPauseGeneration(CustomTestCase):
         # Records the pause time busy accounting sees, up to `now`, while the held
         # result drains.
         seen = []
-        scheduler.loop_steps = scheduler._overlap_loop_steps()
+        self.enterContext(
+            get_context().override_server_args(disable_overlap_schedule=False)
+        )
         scheduler.last_batch = MagicMock()
         scheduler.result_queue = deque([(MagicMock(), MagicMock())])
         scheduler.process_batch_result = lambda batch, result: seen.append(
@@ -354,7 +358,9 @@ class TestSchedulerPauseGeneration(CustomTestCase):
         original_cur_batch = scheduler.cur_batch_for_debug
         original_chunked_req = scheduler.chunked_req
 
-        scheduler.loop_steps = scheduler._overlap_loop_steps()
+        self.enterContext(
+            get_context().override_server_args(disable_overlap_schedule=False)
+        )
         scheduler.last_batch.forward_mode.is_extend.return_value = True
         scheduler.result_queue = deque([(MagicMock(), MagicMock())])
 
@@ -628,7 +634,9 @@ class TestSchedulerPauseGeneration(CustomTestCase):
     def test_retract_drain_happens_once_before_release(self):
         """retract with overlap drains the result_queue once before releasing reqs."""
         scheduler = self._new_scheduler()
-        scheduler.loop_steps = scheduler._overlap_loop_steps()
+        self.enterContext(
+            get_context().override_server_args(disable_overlap_schedule=False)
+        )
         last_req = self._make_req("last")
         scheduler.running_batch = ScheduleBatch(reqs=[])
         scheduler.last_batch = self._make_batch(
@@ -684,7 +692,9 @@ class TestSchedulerPauseGeneration(CustomTestCase):
         ):
             with self.subTest(mode=mode):
                 scheduler = self._new_scheduler()
-                scheduler.loop_steps = scheduler._overlap_loop_steps()
+                self.enterContext(
+                    get_context().override_server_args(disable_overlap_schedule=False)
+                )
                 scheduler.disaggregation_mode = mode
                 batch = ScheduleBatch(reqs=[], forward_mode=ForwardMode.EXTEND)
                 result = SimpleNamespace(delay_sample_func=None)

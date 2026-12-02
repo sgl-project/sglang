@@ -1073,7 +1073,6 @@ class SchedulerDisaggregationPrefillMixin:
         After a failed preparation, only new input or bootstrap arrivals retry
         during the wait; other readiness is checked after a result finishes.
         """
-        self.loop_steps = self._overlap_loop_steps()
         self.enable_continuous_input_polling = (
             self._is_continuous_input_polling_enabled()
         )

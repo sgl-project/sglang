@@ -18,6 +18,7 @@ import unittest
 from unittest.mock import MagicMock, patch
 
 from sglang.srt.managers.scheduler_components.pause_state import PauseState
+from sglang.srt.runtime_context import get_context
 from sglang.test.ci.ci_register import register_mlx_ci
 
 register_mlx_ci(est_time=5, suite="extra-unit-test-mlx")
@@ -31,14 +32,6 @@ def _use_real_launch_hook(scheduler):
     from sglang.srt.managers.scheduler import Scheduler
 
     scheduler._on_step_launch.side_effect = Scheduler._on_step_launch.__get__(scheduler)
-
-
-def _use_real_loop_steps(scheduler):
-    from sglang.srt.managers.scheduler import Scheduler
-
-    scheduler._normal_loop_steps.side_effect = Scheduler._normal_loop_steps.__get__(
-        scheduler
-    )
 
 
 @unittest.skipUnless(_IS_APPLE_SILICON and _HAS_MLX, _SKIP_REASON)
@@ -134,7 +127,6 @@ class TestOverlapLoopStampsLaunchTs(unittest.TestCase):
             SchedulerMlxOverlapMixin._prepare_mlx_launch(scheduler, batch)
         )
         _use_real_launch_hook(scheduler)
-        _use_real_loop_steps(scheduler)
         scheduler.gracefully_exit = False
         scheduler.pause_state = PauseState()
         scheduler.waiting_queue = []
@@ -297,7 +289,6 @@ class TestOverlapLoopGracefulExit(unittest.TestCase):
 
         scheduler = MagicMock()
         scheduler.forward_ct = 0
-        _use_real_loop_steps(scheduler)
         scheduler.gracefully_exit = False
         scheduler.pause_state = PauseState()
         scheduler.waiting_queue = []
@@ -384,7 +375,6 @@ class TestRetractPauseDrainsInflightJob(unittest.TestCase):
         scheduler._sched_idled = False
         scheduler.gracefully_exit = False
         scheduler.pause_state = PauseState()
-        _use_real_loop_steps(scheduler)
         scheduler.enable_overlap_mlx = True
         scheduler.disaggregation_mode = DisaggregationMode.NULL
         scheduler.chunked_req = None
@@ -509,7 +499,12 @@ class TestRetractPauseDrainsInflightJob(unittest.TestCase):
             events=events,
         )
 
-        self._run_loop(scheduler, events)
+        # Publish MLX's overlap loop: the torch overlap drain stays off.
+        with (
+            patch("sglang.srt.hardware_backend.mlx.runtime.use_mlx", return_value=True),
+            get_context().override_server_args(disable_overlap_schedule=False),
+        ):
+            self._run_loop(scheduler, events)
 
         self.assertEqual(
             events,
