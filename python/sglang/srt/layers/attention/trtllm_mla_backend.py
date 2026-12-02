@@ -207,8 +207,43 @@ class TRTLLMMLADecodeMetadata:
     global_seq_lens_k: Optional[torch.Tensor] = None
 
 
+class _RankLocalDcp:
+    """The DCP view of a runner whose MLA attention runs rank-local while the server
+    runs DCP: a DFLASH window draft over its rank-local window ring
+    (``dflash_draft_attends_rank_local``)."""
+
+    dcp_enabled = False
+    dcp_size = 1
+    dcp_rank = 0
+    attn_dcp_size = 1
+    attn_dcp_rank = 0
+
+
+def runner_dcp(model_runner):
+    """The DCP view this runner's MLA attention executes under: the server's, or a
+    rank-local one for a draft whose MLA execution width is 1."""
+    parallel = get_parallel()
+    if not parallel.dcp_enabled or not getattr(model_runner, "is_draft_worker", False):
+        return parallel
+    from sglang.srt.configs.model_config import dflash_draft_attends_rank_local
+
+    hf_config = model_runner.model_config.hf_config
+    if dflash_draft_attends_rank_local(hf_config, parallel.attn_dcp_size):
+        return _RankLocalDcp()
+    return parallel
+
+
 class TRTLLMMLABackend(FlashInferMLAAttnBackend):
     """TRTLLM MLA attention kernel from flashinfer."""
+
+    # A rank-local DCP view (``runner_dcp``); None, as on a backend built without
+    # __init__, reads the server's.
+    _local_dcp: Optional[_RankLocalDcp] = None
+
+    @property
+    def _dcp(self):
+        """The DCP view every DCP decision of this runner's attention reads."""
+        return get_parallel() if self._local_dcp is None else self._local_dcp
 
     # trtllm-gen kernels rebuild metadata from preallocated buffers and never
     # read seq_lens_cpu / seq_lens_sum; opt out of the D2H sync.
@@ -229,6 +264,9 @@ class TRTLLMMLABackend(FlashInferMLAAttnBackend):
         q_indptr_decode_buf: Optional[torch.Tensor] = None,
         backend: str = "trtllm-gen",
     ):
+        view = runner_dcp(model_runner)
+        if isinstance(view, _RankLocalDcp):
+            self._local_dcp = view
         super().__init__(
             model_runner,
             skip_prefill,
@@ -245,7 +283,7 @@ class TRTLLMMLABackend(FlashInferMLAAttnBackend):
         # A DCP decode attends with the query all-gathered across the DCP
         # group, so the kernel sees attn_dcp_size x this rank's heads. Anything
         # sized per decode head must use this, not num_q_heads.
-        self.num_decode_q_heads = self.num_q_heads * get_parallel().attn_dcp_size
+        self.num_decode_q_heads = self.num_q_heads * self._dcp.attn_dcp_size
 
         # MLA-specific dimensions
         self.kv_lora_rank = config.kv_lora_rank
@@ -323,12 +361,11 @@ class TRTLLMMLABackend(FlashInferMLAAttnBackend):
         # A compact draft req_to_token holds the committed suffix at [0, seq_len)
         # followed by the draft block.
         draft_window = get_spec().speculative_draft_window_size
-        parallel = get_parallel()
         self._compact_draft_window = (
             draft_window
             if draft_window is not None
             and mla_draft_compact_window_narrows(
-                dcp_size=parallel.dcp_size if parallel.dcp_enabled else 1,
+                dcp_size=self._dcp.dcp_size if self._dcp.dcp_enabled else 1,
                 page_size=self.page_size,
                 megakernel=self._megakernel,
             )
@@ -369,7 +406,7 @@ class TRTLLMMLABackend(FlashInferMLAAttnBackend):
         self._fused_set_kv_concat_q = (
             self.data_type == torch.bfloat16
             and not envs.SGLANG_ENABLE_ASYNC_ASSERT.get()
-            and not get_parallel().dcp_enabled
+            and not self._dcp.dcp_enabled
             and can_use_set_mla_kv_concat_q(
                 self.kv_lora_rank * 2, self.qk_rope_head_dim * 2
             )
@@ -413,19 +450,17 @@ class TRTLLMMLABackend(FlashInferMLAAttnBackend):
     # the whole trtllm_mla family shares it. A no-op when DCP is off.
     # ------------------------------------------------------------------
     def _get_dcp_local_seq_lens(self, seq_lens: torch.Tensor) -> torch.Tensor:
-        parallel = get_parallel()
-        if not parallel.dcp_enabled:
+        if not self._dcp.dcp_enabled:
             return seq_lens
-        return get_dcp_lens(seq_lens, parallel.dcp_size, parallel.dcp_rank).to(
+        return get_dcp_lens(seq_lens, self._dcp.dcp_size, self._dcp.dcp_rank).to(
             torch.int32
         )
 
     def _get_dcp_local_max_seq_len(self, max_seq_len: int) -> int:
-        parallel = get_parallel()
-        if not parallel.dcp_enabled:
+        if not self._dcp.dcp_enabled:
             return max_seq_len
-        local_max = max_seq_len // parallel.dcp_size + int(
-            parallel.dcp_rank < max_seq_len % parallel.dcp_size
+        local_max = max_seq_len // self._dcp.dcp_size + int(
+            self._dcp.dcp_rank < max_seq_len % self._dcp.dcp_size
         )
         # A positive scheduling bound is required even when every sequence in a
         # padded graph row is empty on this rank.
@@ -437,7 +472,6 @@ class TRTLLMMLABackend(FlashInferMLAAttnBackend):
         req_pool_indices: torch.Tensor,
         local_seq_lens: torch.Tensor,
     ) -> None:
-        parallel = get_parallel()
         pages_per_block = get_num_page_per_block_flashmla(self.page_size)
         # None on a static pool, whose collapsed page is already physical.
         v2p = self.runner_ids.full_v2p_table
@@ -457,8 +491,8 @@ class TRTLLMMLABackend(FlashInferMLAAttnBackend):
             self.req_to_token.stride(0),
             block_kv_indices.stride(0),
             PHYSICAL_PAGE_SIZE=self.page_size,
-            DCP_SIZE=parallel.dcp_size,
-            DCP_RANK=parallel.dcp_rank,
+            DCP_SIZE=self._dcp.dcp_size,
+            DCP_RANK=self._dcp.dcp_rank,
             PAGES_PER_BLOCK=pages_per_block,
             HAS_V2P=v2p is not None,
         )
@@ -485,7 +519,7 @@ class TRTLLMMLABackend(FlashInferMLAAttnBackend):
         Returns:
             Block KV indices tensor
         """
-        dcp_enabled = get_parallel().dcp_enabled
+        dcp_enabled = self._dcp.dcp_enabled
         translated = self.runner_ids.is_translating and not dcp_enabled
         # A translated table holds the plan's page ids and reads the sink past
         # them: a draft extend pads every row's key length to its widest row,
@@ -642,7 +676,7 @@ class TRTLLMMLABackend(FlashInferMLAAttnBackend):
         metadata.block_kv_indices = block_kv_indices
         metadata.max_seq_len_k = self.max_kv_len
 
-        if get_parallel().dcp_enabled:
+        if self._dcp.dcp_enabled:
             if metadata.global_seq_lens_k is None:
                 # A DCP decode consumes both the rank-local and the global
                 # lens, and the branches above allocate this only for verify.
@@ -674,7 +708,7 @@ class TRTLLMMLABackend(FlashInferMLAAttnBackend):
             self._graph_metadata_key(bs, forward_mode)
         ]
 
-        if get_parallel().dcp_enabled:
+        if self._dcp.dcp_enabled:
             return self._apply_dcp_cuda_graph_metadata(
                 bs, req_pool_indices, seq_lens, forward_mode, metadata
             )
@@ -935,7 +969,7 @@ class TRTLLMMLABackend(FlashInferMLAAttnBackend):
             self.forward_decode_metadata.max_seq_len_k = int(max_seq)
             self.forward_decode_metadata.batch_size = bs
 
-            if get_parallel().dcp_enabled:
+            if self._dcp.dcp_enabled:
                 metadata = self.forward_decode_metadata
                 if (
                     forward_batch.forward_mode.is_target_verify()
@@ -1065,7 +1099,7 @@ class TRTLLMMLABackend(FlashInferMLAAttnBackend):
         (only plain decode requests the LSE the cross-rank merge needs).
         """
         q_len = query.shape[1] if query.dim() == 4 else 1
-        if get_parallel().dcp_enabled and (
+        if self._dcp.dcp_enabled and (
             q_len > 1 or causal_seqs is not None or not return_lse
         ):
             raise NotImplementedError(
@@ -1234,11 +1268,10 @@ class TRTLLMMLABackend(FlashInferMLAAttnBackend):
             q_rope=q_rope_3d,
         ):
             return None
-        parallel = get_parallel()
         # `loc` is WIDENED: the kernel resolves the owner rule itself, and that
         # is also its only skip. A DCP-resolved loc never reaches here -- see
         # the `_fused_set_kv_concat_q_fp8` gate.
-        assert not (parallel.dcp_enabled and self.runner_ids.is_translating), (
+        assert not (self._dcp.dcp_enabled and self.runner_ids.is_translating), (
             "fused fp8 KV write reached with a DCP-resolved loc"
         )
         return set_mla_kv_concat_q_fp8(
@@ -1248,8 +1281,8 @@ class TRTLLMMLABackend(FlashInferMLAAttnBackend):
             cache_k_rope=k_rope_2d,
             q_nope=q_nope,
             q_rope=q_rope_3d,
-            dcp_world_size=parallel.attn_dcp_size,
-            dcp_rank=parallel.attn_dcp_rank,
+            dcp_world_size=self._dcp.attn_dcp_size,
+            dcp_rank=self._dcp.attn_dcp_rank,
         )
 
     def _dummy_dcp_decode_for_autotune(
@@ -1291,7 +1324,7 @@ class TRTLLMMLABackend(FlashInferMLAAttnBackend):
         llama_4_scaling: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
         """Run forward for decode using TRTLLM MLA kernel."""
-        if get_parallel().dcp_enabled and get_in_autotune_dummy_run():
+        if self._dcp.dcp_enabled and get_in_autotune_dummy_run():
             return self._dummy_dcp_decode_for_autotune(q, layer)
         if layer.sliding_window_size >= 0:
             raise NotImplementedError(
@@ -1400,7 +1433,7 @@ class TRTLLMMLABackend(FlashInferMLAAttnBackend):
             self.init_forward_metadata(forward_batch)
             metadata = forward_batch.decode_trtllm_mla_metadata
 
-        if get_parallel().dcp_enabled:
+        if self._dcp.dcp_enabled:
             return self._forward_decode_dcp(
                 query, kv_cache, metadata, layer, forward_batch
             )
@@ -1480,7 +1513,6 @@ class TRTLLMMLABackend(FlashInferMLAAttnBackend):
         ):
             self._window_index_cache = (cache[0], layer.layer_id, *cache[2:])
             return cache[2], cache[3]
-        parallel = get_parallel()
         ring = self._draft_kv_ring
         positions, window_left = self._window_key_positions(layer, forward_batch)
         indices, counts = mla_window_sparse_indices(
@@ -1488,8 +1520,8 @@ class TRTLLMMLABackend(FlashInferMLAAttnBackend):
             req_pool_indices=forward_batch.req_pool_indices,
             positions=positions,
             window_left=window_left,
-            dcp_size=parallel.attn_dcp_size,
-            dcp_rank=parallel.attn_dcp_rank,
+            dcp_size=self._dcp.attn_dcp_size,
+            dcp_rank=self._dcp.attn_dcp_rank,
             page_size=self.page_size,
             v2p=None if ring is not None else self.runner_ids.full_v2p_table,
             ring_rows_per_req=ring.rows_per_req if ring is not None else 0,
@@ -1532,7 +1564,7 @@ class TRTLLMMLABackend(FlashInferMLAAttnBackend):
             out, lse = self._dummy_dcp_decode_for_autotune(
                 q.reshape(rows, heads, head_dim), layer
             )
-            return (out, lse) if get_parallel().dcp_enabled else out
+            return (out, lse) if self._dcp.dcp_enabled else out
         indices, counts = self._window_sparse_indices(layer, forward_batch)
         kernel_heads = trtllm_padded_heads(heads)
         query = q.reshape(rows, 1, heads, head_dim)
@@ -1558,7 +1590,7 @@ class TRTLLMMLABackend(FlashInferMLAAttnBackend):
             multi_ctas_kv_counter_buffer=self._window_counter_buffer,
         )
         out = out.view(rows, kernel_heads, -1)[:, :heads]
-        if not get_parallel().dcp_enabled:
+        if not self._dcp.dcp_enabled:
             return out.reshape(rows, -1)
         lse = lse[:, :heads]
         # trtllm-gen returns a base-2 LSE; -inf rows (no owned key) stay -inf.
@@ -1584,7 +1616,7 @@ class TRTLLMMLABackend(FlashInferMLAAttnBackend):
         # so it never reaches forward_decode's guard.
         if (
             forward_batch.forward_mode.is_target_verify()
-            and get_parallel().dcp_enabled
+            and self._dcp.dcp_enabled
             and get_in_autotune_dummy_run()
         ):
             return self._dummy_dcp_decode_for_autotune(q, layer)
@@ -1719,7 +1751,7 @@ class TRTLLMMLABackend(FlashInferMLAAttnBackend):
 
             if forward_batch.forward_mode.is_target_verify():
                 draft_token_num = forward_batch.spec_info.draft_token_num
-                dcp_enabled = get_parallel().dcp_enabled
+                dcp_enabled = self._dcp.dcp_enabled
                 max_seq_len = metadata.max_seq_len_k + (
                     0 if dcp_enabled else draft_token_num
                 )
@@ -1764,7 +1796,7 @@ class TRTLLMMLABackend(FlashInferMLAAttnBackend):
 
                 if can_direct_view:
                     max_seq_len = metadata.max_seq_len_k + (
-                        0 if get_parallel().dcp_enabled else tokens_per_seq
+                        0 if self._dcp.dcp_enabled else tokens_per_seq
                     )
                     q = q.view(bs, tokens_per_seq, layer.tp_q_head_num, layer.head_dim)
                     needs_unpad = False
@@ -1816,7 +1848,7 @@ class TRTLLMMLABackend(FlashInferMLAAttnBackend):
                     q, kv_cache, layer, forward_batch, metadata
                 )
 
-            if get_parallel().dcp_enabled:
+            if self._dcp.dcp_enabled:
                 if needs_unpad:
                     raise NotImplementedError("DCP MLA requires a dense draft window")
                 query_tokens_per_req = q.shape[1]
@@ -1828,8 +1860,8 @@ class TRTLLMMLABackend(FlashInferMLAAttnBackend):
                     max_seq_len=max_seq_len,
                     layer=layer,
                     causal_seqs=metadata.global_seq_lens_k,
-                    cp_world=get_parallel().dcp_size,
-                    cp_rank=get_parallel().dcp_rank,
+                    cp_world=self._dcp.dcp_size,
+                    cp_rank=self._dcp.dcp_rank,
                     return_lse=True,
                 )
                 output = raw_out.view(
