@@ -1733,7 +1733,6 @@ class EAGLEWorkerV2(BaseSpecWorker):
         self,
         batch: ScheduleBatch,
         on_publish=None,
-        grammar_barrier=None,
         pp_proxy_tensors: Optional[PPProxyTensors] = None,
     ):
         self._wait_for_fused_hicache_load(batch)
@@ -1756,7 +1755,7 @@ class EAGLEWorkerV2(BaseSpecWorker):
                     )
                 else:
                     return self._forward_dp_spec_prefill_coordination(
-                        batch, plan, on_publish, grammar_barrier, pp_proxy_tensors
+                        batch, plan, on_publish, pp_proxy_tensors
                     )
         else:
             self.activate_step_by_batch(batch.seq_lens.shape[0])
@@ -1797,11 +1796,7 @@ class EAGLEWorkerV2(BaseSpecWorker):
                     verify_input: EagleVerifyInput = self.draft_worker.draft(batch)
             assert verify_input.is_verify_input()
             batch.spec_info = verify_input
-            batch_output = self.verify(
-                batch,
-                pp_proxy_tensors=pp_proxy_tensors,
-                grammar_barrier=grammar_barrier,
-            )
+            batch_output = self.verify(batch, pp_proxy_tensors=pp_proxy_tensors)
             # Publish before draft_extend so the fence is at verify-end.
             if on_publish is not None:
                 on_publish(batch_output.new_seq_lens)
@@ -1922,7 +1917,7 @@ class EAGLEWorkerV2(BaseSpecWorker):
             return batch_output
 
     def _forward_dp_spec_prefill_coordination(
-        self, batch, plan, on_publish, grammar_barrier, pp_proxy_tensors
+        self, batch, plan, on_publish, pp_proxy_tensors
     ):
         """Run draft, target, and draft-extend with each rank's local mode."""
         rank = get_parallel().attn_dp_rank
@@ -1981,7 +1976,7 @@ class EAGLEWorkerV2(BaseSpecWorker):
             return result
 
         batch.spec_info = verify_input
-        result = self.verify(batch, grammar_barrier=grammar_barrier)
+        result = self.verify(batch)
         if on_publish is not None:
             on_publish(result.new_seq_lens)
         plan.apply(batch, "draft_extend", rank, local_only=draft_local_only)
@@ -2303,7 +2298,7 @@ class EAGLEWorkerV2(BaseSpecWorker):
             )
             dw._rebuild_topk1_chain_buffers()
 
-    def verify(self, batch: ScheduleBatch, pp_proxy_tensors=None, grammar_barrier=None):
+    def verify(self, batch: ScheduleBatch, pp_proxy_tensors=None):
         # SGLANG_OPT_SPEC_COMPACT_VERIFY_SAMPLING: the compact top-k branch, when
         # every request allows it, in the post-verify graphs and the eager verify
         max_top_k = compact_verify_max_top_k(batch)
@@ -2320,7 +2315,7 @@ class EAGLEWorkerV2(BaseSpecWorker):
             num_draft_tokens=self.speculative_num_draft_tokens,
             device=self.device,
             finalize_tree_path=True,
-            grammar_barrier=grammar_barrier,
+            sampling_barrier=self.target_worker.sampling_barrier,
             uno_target_max_top_k=max_top_k,
             post_verify_graphs=self._post_verify_graphs,
             simulated_acc_len_rng=self._simulated_acc_len_rng,

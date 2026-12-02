@@ -1127,6 +1127,12 @@ class Scheduler(
             server_args=self.server_args,
             gpu_id=get_device().gpu_id,
             nccl_port=self.nccl_port,
+            sampling_barrier=(
+                self._sampling_barrier
+                if self.enable_overlap
+                and self.spec_algorithm.supports_sampling_barrier()
+                else None
+            ),
         )
 
         # FIXME: move tp worker's init logic outside of the scheduler.
@@ -2415,21 +2421,38 @@ class Scheduler(
             if last_batch_is_extend:
                 return True
 
-        # The next batch's grammar bitmask needs this result's FSM advance.
+        # No sampling barrier hands the next verify this result's FSM or tokens.
         return (
             last_batch.grammar_needs_sync()
-            or last_batch.custom_logit_processor_needs_sync()
+            or last_batch.custom_logit_processor_needs_sync(
+                mixed_chunk=self.is_mixed_chunk
+            )
         )
 
-    def _advance_pending_grammar(self):
-        """Grammar barrier (spec-v2 overlap): advance the FSM over any not-yet
-        -processed decode result still in the queue, so a following verify()'s
-        bitmask sees the previous batch's committed tokens. Invoked mid-worker
-        (before build_verify_grammar_mask) so the CPU advance overlaps the target
-        verify forward. Idempotent; no-op when the queue is empty or has no grammar.
-        """
+    def _sampling_barrier(self) -> Dict[Req, List[int]]:
+        """Advance the grammar FSM over the queued results and return each custom
+        logit processor request's pending output ids. Idempotent."""
+        pending_output_ids: Dict[Req, List[int]] = {}
         for prev_batch, prev_result in self.result_queue:
-            self.batch_result_processor.advance_grammar_fsm(prev_result, prev_batch)
+            mode = prev_batch.forward_mode
+            if not (mode.is_decode() or mode.is_extend()):
+                continue
+            processor_rows = [
+                i
+                for i, req in enumerate(prev_batch.reqs)
+                if req.custom_logit_processor is not None and self.still_in_batch(req)
+            ]
+            # Nothing for this verify: do not wait on its copy.
+            if not processor_rows and not prev_batch.has_grammar:
+                continue
+            output_ids = self.batch_result_processor.resolve_output_ids(
+                prev_result, prev_batch
+            )
+            for i in processor_rows:
+                pending_output_ids.setdefault(prev_batch.reqs[i], []).extend(
+                    output_ids[i]
+                )
+        return pending_output_ids
 
     def ingest_requests(self, stop_at_pause: bool = False) -> List:
         """Receive and broadcast input, then dispatch queued requests in order.
@@ -5688,14 +5711,6 @@ class Scheduler(
                             fwd_kwargs["on_publish"] = partial(
                                 self.future_map.publish, future_indices
                             )
-                            # Grammar-overlap-capable workers advance the grammar FSM
-                            # inside verify() before building the bitmask; hand them the
-                            # barrier that resolves the previous batch's committed
-                            # tokens (overlapping the target forward).
-                            if batch.spec_algorithm.supports_grammar_overlap():
-                                fwd_kwargs["grammar_barrier"] = (
-                                    self._advance_pending_grammar
-                                )
 
                         if input_ids_from_graph:
                             fwd_kwargs["input_ids_from_graph"] = True

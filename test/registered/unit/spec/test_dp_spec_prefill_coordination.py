@@ -269,7 +269,6 @@ class TestDPSpecPrefillCoordinationWorker(CustomTestCase):
                     record("target", current)
                     if not is_prefill:
                         self.assertIs(current.spec_info, verify_input)
-                        self.assertEqual(kwargs["grammar_barrier"], "grammar")
                     return result
 
                 def extend(current, *args, **kwargs):
@@ -338,7 +337,6 @@ class TestDPSpecPrefillCoordinationWorker(CustomTestCase):
                         batch,
                         plan,
                         lambda value: events.append("publish"),
-                        "grammar",
                         None,
                     )
                 self.assertIs(actual, result)

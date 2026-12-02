@@ -17,7 +17,7 @@ from __future__ import annotations
 
 import logging
 from abc import ABC, abstractmethod
-from typing import TYPE_CHECKING, List, Optional, Tuple
+from typing import TYPE_CHECKING, Callable, Dict, List, Optional, Tuple
 
 import torch
 
@@ -79,6 +79,7 @@ from sglang.srt.weight_sync.tensor_bucket import FlattenedTensorBucket
 
 if TYPE_CHECKING:
     from sglang.srt.managers.cache_controller import LayerDoneCounter
+    from sglang.srt.managers.req import Req
     from sglang.srt.model_executor.model_runner import ModelRunner
     from sglang.srt.model_executor.pool_configurator import MemoryPoolConfig
     from sglang.srt.sampling.sampling_params_pool import SamplingParamsPool
@@ -309,6 +310,7 @@ class TpModelWorker(BaseTpWorker):
         draft_attention_backend: Optional[str] = None,
         random_seed: Optional[int] = None,
         load_group: LoadGroup = _DEFAULT_LOAD_GROUP,
+        sampling_barrier: Optional[Callable[[], Dict[Req, List[int]]]] = None,
     ):
         # Parse args
         self.server_args = server_args
@@ -326,6 +328,8 @@ class TpModelWorker(BaseTpWorker):
         self.context_length = context_length
         # Draft worker: the attention backend the algorithm resolved for it.
         self.draft_attention_backend = draft_attention_backend
+        # The target worker's, under overlap, for algorithms whose verify calls it.
+        self.sampling_barrier = sampling_barrier
 
         # MTP model runners
         self.model_runner_list: List[ModelRunner] = []

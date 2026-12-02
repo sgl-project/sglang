@@ -675,16 +675,24 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
         return (
             self.has_grammar
             and not self.spec_algorithm.is_none()
-            and not self.spec_algorithm.supports_grammar_overlap()
+            and not self.spec_algorithm.supports_sampling_barrier()
         )
 
-    def custom_logit_processor_needs_sync(self) -> bool:
+    def custom_logit_processor_needs_sync(self, *, mixed_chunk: bool) -> bool:
         """Custom logit processors at verify read req.output_ids, which only
-        result processing extends."""
-        return (
-            self.sampling_info is not None
-            and self.sampling_info.facts.custom_logit_processor
-            and not self.spec_algorithm.is_none()
+        result processing extends. A mixed step samples without the barrier."""
+        info = self.sampling_info
+        if (
+            info is None
+            or not info.facts.custom_logit_processor
+            or self.spec_algorithm.is_none()
+        ):
+            return False
+        if mixed_chunk or not self.spec_algorithm.supports_sampling_barrier():
+            return True
+        return any(
+            not entry.processor.supports_row_prefix
+            for entry in info.custom_logit_processors
         )
 
     def prepare_encoder_info_extend(

@@ -311,6 +311,7 @@ class TestRunningReqsHooks(CustomTestCase):
         s._process_hicache_events = Mock()
         s.require_mlp_sync = False
         s.spec_algorithm = SpeculativeAlgorithm.NGRAM
+        s.is_mixed_chunk = False
         s._should_defer_prefill = Mock(return_value=False)
         s.get_new_batch_prefill = lambda b: NextBatchPlan(None, b)
         s.update_running_batch = lambda b: b
