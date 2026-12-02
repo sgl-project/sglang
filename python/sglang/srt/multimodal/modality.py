@@ -6,6 +6,11 @@ class Modality(Enum):
     VIDEO = auto()
     AUDIO = auto()
 
+    def __reduce_ex__(self, protocol):
+        # Python 3.11+ protocol >= 4 defaults to getattr(Modality, name), which
+        # SafeUnpickler blocks (builtins.getattr); reconstruct by value instead.
+        return type(self), (self.value,)
+
     @staticmethod
     def from_str(modality_str: str):
         try:

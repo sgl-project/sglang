@@ -109,6 +109,15 @@ class TestSafeUnpickler(CustomTestCase):
             with self.subTest(payload=payload):
                 self.assertIs(safe_pickle_loads(payload), Modality.IMAGE)
 
+    def test_modality_round_trips_under_default_and_highest_protocols(self):
+        from sglang.srt.multimodal.modality import Modality
+
+        for modality in Modality.all():
+            for protocol in (pickle.DEFAULT_PROTOCOL, pickle.HIGHEST_PROTOCOL):
+                with self.subTest(modality=modality, protocol=protocol):
+                    payload = pickle.dumps(modality, protocol=protocol)
+                    self.assertIs(safe_pickle_loads(payload), modality)
+
 
 if __name__ == "__main__":
     unittest.main()
