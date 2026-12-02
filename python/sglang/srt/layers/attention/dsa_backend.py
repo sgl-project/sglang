@@ -75,7 +75,10 @@ from sglang.srt.layers.attention.dsa.dsa_backend_mtp_precompute import (
 )
 from sglang.srt.layers.attention.dsa.dsa_dcp import (
     DcpPageTableCache,
+    dcp_gathered_page_table,
+    dcp_gathered_prefill_crossover,
     dcp_trtllm_sparse_attention,
+    dcp_use_gathered_prefill,
     localize_dcp_page_table,
 )
 from sglang.srt.layers.attention.dsa.dsa_dcp_sharded import (
@@ -126,11 +129,13 @@ from sglang.srt.layers.cp.utils import (
     cp_local_rope_positions,
     is_cp_active,
 )
+from sglang.srt.layers.dcp import is_dsa_dcp_gathered_prefill
 from sglang.srt.layers.dcp.layout import (
     dsa_shards_index_k,
     filter_dcp_local_chunk_kv_indices,
     get_dcp_lens,
 )
+from sglang.srt.layers.dcp.prefill_route import DcpOwnedRoute
 from sglang.srt.layers.logits_processor import get_in_autotune_dummy_run
 from sglang.srt.mem_cache.kv.alloc.id_space import IdSpaceKind
 from sglang.srt.mem_cache.memory_pool import KVWriteLoc
@@ -234,6 +239,34 @@ def _to_2d_context_lens(seqlens_32: torch.Tensor, batch_size: int) -> torch.Tens
         # view — we want (N_total, 1) regardless.
         seqlens_32 = seqlens_32.reshape(-1)
     return seqlens_32.contiguous().view(-1, 1)
+
+
+def _supports_dsa_mha_one_shot(device_sm: int) -> bool:
+    """Whether the device has a dense prefill kernel for DSA MHA_ONE_SHOT."""
+    if _IS_GFX95:
+        return True
+    if not _is_cuda:
+        return False
+    return device_sm == 90 or 100 <= device_sm < 110 or device_sm == 120
+
+
+def _dsa_mha_one_shot_runtime_options_supported(
+    *,
+    device_sm: int,
+    return_indexer_topk: bool,
+    skip_softmax_prefill_threshold_scale_factor: Optional[float],
+) -> bool:
+    """Whether dense prefill preserves the requested sparse-path semantics."""
+    if device_sm != 120:
+        return True
+
+    # Dense MHA does not run the indexer, so it cannot populate the capture
+    # buffer used by --enable-return-indexer-topk. It also does not consume the
+    # sparse FlashInfer skip-softmax threshold scale factor. Keep those SM120
+    # batches on the existing sparse path instead.
+    return (
+        not return_indexer_topk and skip_softmax_prefill_threshold_scale_factor is None
+    )
 
 
 @dataclass(frozen=True)
@@ -437,9 +470,14 @@ class DSAMetadata:
     # DCP decode: [rows] valid local KV slots of each top-k row, written in
     # place by the indexer; layers that reuse the top-k reuse it too
     dcp_topk_length: Optional[torch.Tensor] = None
+    # ROCm DCP prefill: this batch attends the all-gathered prefix in
+    # attn_dcp_metadata.dcp_kv_buffer; resolved once in init_forward_metadata.
+    dcp_gathered_prefill: bool = False
 
     # k_start and k_end in kv cache for each token.
     indexer_k_start_end: Optional[Tuple[torch.Tensor, torch.Tensor]] = None
+    # k_start on the host for the FP4 indexer; None otherwise or under the prefill CP split.
+    indexer_k_start_cpu: Optional[torch.Tensor] = None
     # Pool-managed index reads take logical page IDs and translate them once.
     # Raw attention/indexer kernels instead use the scratch-addressed tables.
     indexer_logical_page_table: Optional[torch.Tensor] = None
@@ -772,6 +810,8 @@ class DeepseekSparseAttnBackend(
     # kv_indptr/qo_indptr are preallocated at (req pool + 1); an extend batch
     # can never carry more seqs than the pool.
     extend_dummy_seqs_capped_by_req_pool: bool = True
+    # Only the gfx950 FP4 prefill logits read the host copy of the indexer ks
+    dsa_fp4_index_k: bool = False
     # Decode/verify/draft graph replay rebuilds metadata from static buffers
     # (page-table width) and never reads seq_lens_cpu / seq_lens_sum; opt out of
     # the D2H sync. The eager fallback derives lengths from GPU seq_lens, and the
@@ -841,6 +881,7 @@ class DeepseekSparseAttnBackend(
         # Every model's PAGED extend takes the packed v2 top-k for an unsharded
         # batch; this flag also sends prefill-CP shards to it (DSATopKBackend).
         self.dsa_packed_extend_topk = _is_hip or kimi_k31
+        self.dsa_fp4_index_k = get_exec().kernel.enable_dsa_fp4_indexer
         self.dsa_index_kpool = get_dsa_index_kpool(hf_config)
         self.physical_page_size = model_runner.page_size // self.dsa_index_kpool
         self.dsa_shards_index_k = dsa_shards_index_k()
@@ -881,6 +922,9 @@ class DeepseekSparseAttnBackend(
         self._kv_shard_pool = get_kv_shard_pool(self.token_to_kv_pool)
         self.hisparse_coordinator = model_runner.hisparse_coordinator
         self.req_to_token = model_runner.req_to_token_pool.req_to_token
+        # Zero never gathers; init_dcp_prefill_crossover prices the route once
+        # the model runner knows which owned route the model takes.
+        self.dcp_gathered_prefill_crossover = 0.0
         self.max_kv_len = self.req_to_token_pool.row_width
         # Translates the ids `req_to_token` holds into the physical ids the
         # page tables carry (`_read_v2p`); identity on a static pool.
@@ -1879,8 +1923,8 @@ class DeepseekSparseAttnBackend(
         else:
             assert False, f"Unsupported {forward_batch.forward_mode = }"
 
-        indexer_k_start_end, token_to_batch_idx = self._cal_indexer_k_start_end(
-            forward_batch, bs_idx_cpu
+        indexer_k_start_end, token_to_batch_idx, indexer_k_start_cpu = (
+            self._cal_indexer_k_start_end(forward_batch, bs_idx_cpu)
         )
         # 1D, expanded seqlens (1D means cheap to compute, so always compute it)
         dsa_cache_seqlens_int32 = compute_dsa_seqlens(
@@ -1921,6 +1965,28 @@ class DeepseekSparseAttnBackend(
                 seqlens_expanded,
                 forward_batch.batch_size,
             )
+
+        # Re-plan only over this backend's own plan: another planner's metadata
+        # (prepare_context_parallel_metadata_for_dcp) is not ours to replace.
+        dcp_gathered_prefill = False
+        if (
+            _is_hip
+            # The only mode the gathered route plans; a decode or draft batch
+            # never reaches for the DCP width.
+            and forward_batch.forward_mode.is_extend_without_speculative()
+            and self.attn_dcp_size > 1
+            # A sharded index-K gathers its own KV and breaks the
+            # replicated-index assumption this route is planned against.
+            and not self.dsa_shards_index_k
+            and (
+                forward_batch.attn_dcp_metadata is None
+                or is_dsa_dcp_gathered_prefill(forward_batch.attn_dcp_metadata)
+            )
+        ):
+            forward_batch.attn_dcp_metadata = self._plan_dcp_gathered_prefill(
+                forward_batch, page_table.shape[1]
+            )
+            dcp_gathered_prefill = forward_batch.attn_dcp_metadata is not None
 
         metadata = DSAMetadata(
             page_size=self.physical_page_size,
@@ -1966,6 +2032,7 @@ class DeepseekSparseAttnBackend(
                 else None
             ),
             indexer_k_start_end=indexer_k_start_end,
+            indexer_k_start_cpu=indexer_k_start_cpu,
             indexer_logical_page_table=indexer_logical_page_table,
             indexer_seq_lens_cpu=indexer_seq_lens_cpu,
             indexer_seq_lens=indexer_seq_lens,
@@ -1975,6 +2042,7 @@ class DeepseekSparseAttnBackend(
             dcp_topk_length=self._dcp_topk_length_buffer(
                 forward_batch.forward_mode, seqlens_expanded
             ),
+            dcp_gathered_prefill=dcp_gathered_prefill,
         )
         metadata = self._init_kpool_metadata(
             metadata,
@@ -1985,16 +2053,96 @@ class DeepseekSparseAttnBackend(
         self.forward_metadata = metadata
         self.init_kernel_metadata(forward_batch)
 
+    def init_dcp_prefill_crossover(
+        self, *, route: DcpOwnedRoute, partial_dtype: torch.dtype
+    ) -> None:
+        """Price the gathered DCP prefill against the owned route the model
+        takes; ``partial_dtype`` is the dtype its a2a carries the partials in."""
+        # Only ROCm plans the gathered route, and without DCP there is no
+        # owned route to weigh it against.
+        if not _is_hip or self.attn_dcp_size == 1:
+            return
+        self.dcp_gathered_prefill_crossover = dcp_gathered_prefill_crossover(
+            v_head_dim=route.v_head_dim,
+            kv_lora_rank=self.kv_lora_rank,
+            qk_rope_head_dim=self.qk_rope_head_dim,
+            partial_dtype=partial_dtype,
+            kv_dtype=self.token_to_kv_pool.dtype,
+            project_before_merge=route.project_before_merge,
+            q_all_gather=route.q_all_gather,
+            ag_rs_merge=route.ag_rs_merge,
+            dcp_size=self.attn_dcp_size,
+        )
+        logger.info(
+            "dsa dcp gathered prefill: crossover %.3f prefix tokens per "
+            "extend token and gathered head (project_before_merge=%s, "
+            "q_all_gather=%s, ag_rs_merge=%s)",
+            self.dcp_gathered_prefill_crossover,
+            route.project_before_merge,
+            route.q_all_gather,
+            route.ag_rs_merge,
+        )
+
+    def _plan_dcp_gathered_prefill(
+        self, forward_batch: ForwardBatch, page_table_width: int
+    ):
+        """Gathered-prefix DCP prefill plan, or None to attend owned slots."""
+        if not (
+            _is_hip
+            and self.dsa_prefill_impl == "triton"
+            and not self.use_mha
+            and forward_batch.forward_mode.is_extend_without_speculative()
+            and not self._is_in_tc_piecewise_cuda_graph()
+            and not self._is_in_breakable_cuda_graph()
+            and forward_batch.extend_prefix_lens is not None
+            and dcp_use_gathered_prefill(
+                forward_batch.extend_prefix_lens_cpu,
+                forward_batch.extend_num_tokens,
+                self.num_dcp_q_heads,
+                self.dcp_gathered_prefill_crossover,
+                self.attn_dcp_size,
+            )
+        ):
+            return None
+        from sglang.kernels.ops.attention.kv_indices import (
+            create_chunked_prefix_cache_kv_indices,
+        )
+        from sglang.srt.layers.dcp.planner import (
+            prepare_decode_context_parallel_metadata,
+        )
+
+        dcp_meta = prepare_decode_context_parallel_metadata(
+            seq_lens=forward_batch.seq_lens,
+            extend_prefix_lens=forward_batch.extend_prefix_lens,
+            extend_prefix_lens_cpu=forward_batch.extend_prefix_lens_cpu,
+            extend_seq_lens=forward_batch.extend_seq_lens,
+            req_pool_indices=forward_batch.req_pool_indices,
+            req_to_token=self.req_to_token,
+            seq_lens_sum=forward_batch.seq_lens_sum,
+            kv_buffer_shape=self.token_to_kv_pool.get_kv_buffer_shape()[0],
+            kv_cache_dtype=self.token_to_kv_pool.dtype,
+            kv_cache_device=forward_batch.seq_lens.device,
+            create_chunked_prefix_cache_kv_indices_fn=create_chunked_prefix_cache_kv_indices,
+        )
+        dcp_meta.dsa_page_table_1 = dcp_gathered_page_table(
+            dcp_meta.dcp_kv_indptr,
+            dcp_meta.dcp_kv_indices,
+            forward_batch.seq_lens,
+            page_table_width,
+        )
+        dcp_meta.dsa_gathered_prefill = True
+        return dcp_meta
+
     def _cal_indexer_k_start_end(
         self,
         forward_batch: ForwardBatch,
         bs_idx: Optional[List[int]] = None,
     ):
         if not forward_batch.forward_mode.is_extend_without_speculative():
-            return None, None
+            return None, None, None
         if forward_batch.batch_size == 0 or (bs_idx is not None and len(bs_idx) == 0):
             empty_t = torch.empty(0, dtype=torch.int32, device=self.device)
-            return (empty_t, empty_t), empty_t
+            return (empty_t, empty_t), empty_t, None
 
         # Suppose there are two requests, with extend_seq_len = [3, 2]
         # and seq_lens = [10, 4]
@@ -2010,6 +2158,8 @@ class DeepseekSparseAttnBackend(
         # ks = [0, 0, 0, 10, 10]
         # ke = [8, 9, 10, 13, 14]
         ks_list = []
+        # The prefill CP split shards only the device ks
+        ks_cpu_list = [] if self.dsa_fp4_index_k and bs_idx is None else None
         ke_list = []
         token_to_batch_idx = []
 
@@ -2027,6 +2177,10 @@ class DeepseekSparseAttnBackend(
             ks = torch.full(
                 (extend_seq_len,), k_offset, dtype=torch.int32, device=self.device
             )
+            if ks_cpu_list is not None:
+                ks_cpu_list.append(
+                    torch.full((extend_seq_len,), k_offset, dtype=torch.int32)
+                )
             kv_len = seq_len
             if forward_batch.forward_mode.is_target_verify():
                 kv_len += self.speculative_num_draft_tokens
@@ -2052,6 +2206,7 @@ class DeepseekSparseAttnBackend(
                 k_offset += seq_len
 
         ks = torch.cat(ks_list, dim=0)
+        ks_cpu = None if ks_cpu_list is None else torch.cat(ks_cpu_list)
         ke = torch.cat(ke_list, dim=0)
         token_to_batch_idx = torch.cat(token_to_batch_idx, dim=0)
         if bs_idx is not None:
@@ -2060,7 +2215,7 @@ class DeepseekSparseAttnBackend(
             ks = split_per_token(ks)
             ke = split_per_token(ke)
             token_to_batch_idx = split_per_token(token_to_batch_idx)
-        return (ks, ke), token_to_batch_idx
+        return (ks, ke), token_to_batch_idx, ks_cpu
 
     def init_cuda_graph_state(self, max_bs: int, max_num_tokens: int):
         """Initialize CUDA graph state for the attention backend.
@@ -2755,7 +2910,6 @@ class DeepseekSparseAttnBackend(
         llama_4_scaling: Optional[torch.Tensor] = None,
         attn_sink: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
-
         causal = not layer.is_cross_attention
         metadata = self.forward_metadata
         assert causal, "DSA is causal only"
@@ -2831,6 +2985,10 @@ class DeepseekSparseAttnBackend(
 
         # Do absorbed multi-latent attention (MLA path)
         kv_cache = self.kv_layers.read(layer.layer_id).key()
+        dcp_gathered = metadata.dcp_gathered_prefill
+        if dcp_gathered:
+            # The caller all-gathered the prefix and appended this extend's KV.
+            kv_cache = forward_batch.attn_dcp_metadata.dcp_kv_buffer
         if (
             self.dsa_shards_index_k
             and not forward_batch.forward_mode.is_target_verify()
@@ -2867,7 +3025,7 @@ class DeepseekSparseAttnBackend(
                 "(DLLM_EXTEND under --dllm-algorithm)."
             )
 
-        if self.use_fused_topk:
+        if self.use_fused_topk and not dcp_gathered:
             if topk_indices is not None:
                 topk_indices = self._pad_topk_indices(topk_indices, q_nope.shape[0])
 
@@ -2890,7 +3048,11 @@ class DeepseekSparseAttnBackend(
             elif topk_transform_method == TopkTransformMethod.PAGED:
                 assert metadata.dsa_extend_seq_lens_list is not None
                 page_table_1 = transform_index_page_table_prefill(
-                    page_table=metadata.page_table_1,
+                    page_table=(
+                        forward_batch.attn_dcp_metadata.dsa_page_table_1
+                        if dcp_gathered
+                        else metadata.page_table_1
+                    ),
                     topk_indices=topk_indices,
                     extend_lens_cpu=metadata.dsa_extend_seq_lens_list,
                     page_size=1,
@@ -2937,7 +3099,12 @@ class DeepseekSparseAttnBackend(
                 v_head_dim=layer.v_head_dim,
             )
         elif dsa_impl == "triton":
-            if _is_hip and self.attn_dcp_size > 1 and not self.dsa_shards_index_k:
+            if (
+                _is_hip
+                and self.attn_dcp_size > 1
+                and not self.dsa_shards_index_k
+                and not dcp_gathered
+            ):
                 assert topk_transform_method == TopkTransformMethod.PAGED
                 return self._forward_triton_dcp(
                     q_nope=q_nope,
@@ -3183,7 +3350,6 @@ class DeepseekSparseAttnBackend(
         llama_4_scaling: Optional[torch.Tensor] = None,
         attn_sink: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
-
         causal = not layer.is_cross_attention
         metadata = self.forward_metadata
         assert causal, "DSA is causal only"
@@ -4155,6 +4321,19 @@ class DeepseekSparseAttnBackend(
         )
         return sched_meta
 
+    def _zero_padded_extend_rows(
+        self, out: torch.Tensor, forward_batch: ForwardBatch
+    ) -> torch.Tensor:
+        """Zero planned extend rows that are outside the attention metadata."""
+        real = forward_batch.global_num_token_non_padded_cpu
+        if (
+            self.plans_padded_extend_rows
+            and real is not None
+            and 0 < real < out.shape[0]
+        ):
+            out[real:].zero_()
+        return out
+
     def _forward_standard_mha(
         self,
         q: torch.Tensor,
@@ -4181,7 +4360,28 @@ class DeepseekSparseAttnBackend(
             f"cu_seqlens_k has {len(cu_seqlens_k) - 1} requests"
         )
 
-        # Use TRTLLm ragged attention for SM100 (Blackwell/B200) to avoid FA4 accuracy issues.
+        # SM120 has an architecture-owned FA4 kernel for ragged BF16 attention,
+        # including DSA's asymmetric QK192/V128 shape. The FlashInfer TRT-LLM
+        # runner below only supports the SM100 family and rejects SM120.
+        if _is_cuda and self.device_sm_major == 12:
+            from sglang.kernels.ops.attention.flash_attention_v4_sm120 import (
+                flash_attn_varlen_func as flash_attn_varlen_func_sm120,
+            )
+
+            out = flash_attn_varlen_func_sm120(
+                q=q,
+                k=k,
+                v=v,
+                cu_seqlens_q=cu_seqlens_q,
+                cu_seqlens_k=cu_seqlens_k,
+                max_seqlen_q=metadata.max_seq_len_q,
+                max_seqlen_k=max_seqlen_k,
+                softmax_scale=layer.scaling,
+                causal=causal,
+            )
+            return self._zero_padded_extend_rows(out, forward_batch)
+
+        # Use TRTLLM ragged attention for SM100 (Blackwell/B200) to avoid FA4 accuracy issues.
         # ROCm devices fall through to the aiter flash_attn_varlen_func path below:
         # flashinfer is CUDA-only and gfx1250 also reports a major of 12 here.
         if _is_cuda and self.device_sm_major >= 10:
@@ -4208,16 +4408,7 @@ class DeepseekSparseAttnBackend(
                 return_lse=False,
                 skip_softmax_threshold_scale_factor=envs.SGLANG_SKIP_SOFTMAX_PREFILL_THRESHOLD_SCALE_FACTOR.get(),
             )
-            # Planned padded extend rows: the one-shot MHA metadata covers only
-            # the real rows, so zero the MLP-sync padding for the layers after.
-            real = forward_batch.global_num_token_non_padded_cpu
-            if (
-                self.plans_padded_extend_rows
-                and real is not None
-                and 0 < real < out.shape[0]
-            ):
-                out[real:].zero_()
-            return out
+            return self._zero_padded_extend_rows(out, forward_batch)
 
         # Use FA3 for SM90 (Hopper/H200)
         return flash_attn_varlen_func(
@@ -5121,14 +5312,18 @@ class DeepseekSparseAttnBackend(
             sum_seq_lens = sum(forward_batch.seq_lens_cpu)
             device_sm = get_device_sm()
 
-            # Requirements: H200/B200/MI355X, short sequences, supported dtype, fits in chunk
+            # Requirements: a supported dense-attention device, short sequences,
+            # supported dtype, and enough chunk capacity.
             self.use_mha = (
                 self.supports_mha_one_shot
-                and (
-                    device_sm == 90
-                    or (device_sm >= 100 and device_sm < 110)
-                    or _IS_GFX95
-                )  # SM90/SM100 (NVIDIA) or gfx95x (MI355X)
+                and _supports_dsa_mha_one_shot(device_sm)
+                and _dsa_mha_one_shot_runtime_options_supported(
+                    device_sm=device_sm,
+                    return_indexer_topk=get_exec().features.enable_return_indexer_topk,
+                    skip_softmax_prefill_threshold_scale_factor=(
+                        envs.SGLANG_SKIP_SOFTMAX_PREFILL_THRESHOLD_SCALE_FACTOR.get()
+                    ),
+                )
                 and batch_max_kv_len
                 <= envs.SGLANG_DSA_PREFILL_DENSE_ATTN_KV_LEN_THRESHOLD.get()  # Short enough for MHA
                 and self.token_to_kv_pool.dtype in [torch.bfloat16, torch.float8_e4m3fn]
@@ -5192,12 +5387,17 @@ class DeepseekSparseAttnBackend(
     def get_indexer_metadata(
         self, layer_id: int, forward_batch: ForwardBatch
     ) -> DSAIndexerMetadata:
-        force_unfused = not self.use_fused_topk or (
-            self.hisparse_coordinator is not None
-            and (
-                forward_batch.forward_mode.is_decode_or_idle()
-                or forward_batch.forward_mode.is_target_verify()
+        force_unfused = (
+            not self.use_fused_topk
+            or (
+                self.hisparse_coordinator is not None
+                and (
+                    forward_batch.forward_mode.is_decode_or_idle()
+                    or forward_batch.forward_mode.is_target_verify()
+                )
             )
+            # The gathered prefix is addressed by position, not by slot.
+            or self.forward_metadata.dcp_gathered_prefill
         )
         return DSAIndexerMetadata(
             indexer_page_table=self.forward_metadata.indexer_page_table,
