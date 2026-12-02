@@ -31,3 +31,6 @@ python3 -m sglang.launch_server \
 - Qwen3-VL (&lt;https://github.com/sgl-project/sglang/pull/13724&gt;)
 - InternVL (&lt;https://github.com/sgl-project/sglang/pull/13925&gt;)
 - GLM-4.5V & GLM-4.6V (&lt;https://github.com/sgl-project/sglang/pull/14097&gt;)
+- Pixtral, Mistral-format checkpoints (&lt;https://github.com/sgl-project/sglang/pull/55339&gt;)
+
+Note: Pixtral image items have several placeholder runs (one per patch row), so its encoder sees one request's images per call and data parallelism has only those to shard. To batch the images of a whole prefill into one call, also set `SGLANG_ENABLE_PIXTRAL_GROUPED_VIT=1` and `SGLANG_ENABLE_CROSS_REQUEST_IMAGE_VIT_BATCH=1`.
