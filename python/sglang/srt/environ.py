@@ -1183,6 +1183,21 @@ class Envs:
     # DeepSeek-V4.1 DP attention + TP MoE decode on MI355X). Off by default; the
     # DeepSeek-V4.1 MI355X DP-attention recipe sets it.
     SGLANG_AITER_CAPTURE_COPY_IN = EnvBool(False)
+    # MAX_LEN DP gather of the MoE input on HIP: write the local rows straight into the
+    # aiter all-gather's registered input pool with the pad rows zeroed (one kernel),
+    # in place of masked_fill on the rows plus the all-gather's own copy-in.
+    SGLANG_HIP_DP_FUSED_PAD_GATHER = EnvBool(False)
+    # MAX_LEN DP gather + aiter MoE runner on HIP: route the gathered pad rows (zero-filled
+    # before the gather) to an expert this rank masks off, so the MoE sort drops them
+    # instead of piling them (bias-only router logits) onto the same few local experts.
+    SGLANG_HIP_DP_MASK_PAD_TOPK = EnvBool(False)
+    # MAX_LEN DP decode on HIP with SGLANG_DP_SHARED_EXPERT_LOCAL: route and MXFP8-quantize
+    # the local rows before the gather, which then carries [fp8 | e8m0 | topk ids | topk
+    # weights] instead of bf16; aiter fused_moe takes the pre-quantized activations.
+    SGLANG_HIP_DP_ROUTED_MXFP8_GATHER = EnvBool(False)
+    # The same routed MXFP8 gather for SUM_LEN (prefill / extend) steps on the variable-length
+    # gatherv path (SGLANG_DP_USE_GATHERV); replaces SGLANG_ENABLE_DP_GATHER_FP8 for routed MoE layers.
+    SGLANG_HIP_DP_ROUTED_MXFP8_GATHER_PREFILL = EnvBool(False)
     # The gfx950 TP4 JIT quick all-reduce (quick_all_reduce_hip) runs an INT4 request below this
     # many MiB in INT8, which is as fast at decode sizes with about 1/16 of INT4's error; 0 runs
     # INT4 at every size.
@@ -1519,7 +1534,8 @@ class Envs:
     SGLANG_SKIP_SOFTMAX_DECODE_THRESHOLD_SCALE_FACTOR = EnvFloat(None)
     # Split TRTLLM-GEN decode attention into sorted, equal-size request groups.
     # One preserves the default single-call path; values above one are useful
-    # for batches whose KV sequence lengths have a large spread.
+    # for batches whose KV sequence lengths have a large spread. Sliding-window
+    # layers always run as one call.
     SGLANG_TRTLLM_MHA_DECODE_SEQ_LEN_SPLITS = EnvInt(1)
     # Split the KV of each (request, KV head) of a full-attention layer across at
     # least this many CTAs in TRTLLM-GEN fixed-q-len decode/verify (not ragged
@@ -1841,6 +1857,10 @@ class Envs:
     # same way whatever else shares its batch. Raise it to buy back bandwidth
     # on links that can drive more channels.
     SGLANG_DETERMINISTIC_NCCL_NCHANNELS = EnvInt(8)
+    # FlashInfer's batch-invariant kernels under the deterministic and
+    # batch-invariant modes on SM100/SM103/SM107 (the BF16 GEMM today); False
+    # returns to the previous DeepGEMM/Triton kernels.
+    SGLANG_ENABLE_DETERMINISTIC_FLASHINFER_BI_KERNELS = EnvBool(True)
     SGLANG_OPT_USE_CUSTOM_ALL_REDUCE_V2 = EnvBool(True)
     # ROCm CustomAllReduceV2 workspace sharing: auto, fabric or posix_fd
     SGLANG_HIP_VMM_HANDLE_TYPE = EnvStr("auto")
@@ -2306,9 +2326,22 @@ class Envs:
     # V4.1 low-ratio decode / target-verify indexer: score with aiter's schedule-free row-group
     # FP4 MQA logits kernel, a request's verify rows sharing each key load.
     SGLANG_HIP_FP4_INDEXER_ROWGROUP = EnvBool(_default_hip)
+    # V4.1 low-ratio prefill indexer (64-slot pages): score with aiter's OPUS MXFP4 MQA logits
+    # kernel (a wave scores several rows of a request on each key tile) instead of the FlyDSL
+    # prefill kernel and its schedule; the scale pools are permuted to its layout per layer.
+    SGLANG_HIP_FP4_INDEXER_OPUS_PREFILL = EnvBool(False)
+    # Debug: also score each OPUS prefill chunk with the FlyDSL kernel and log the max difference
+    # (of the row max) and NaN count inside the rows' windows; the top-k still takes OPUS's logits.
+    SGLANG_DEBUG_FP4_INDEXER_OPUS = EnvBool(False)
     # V4.1 ratio-1 index-K pool in aiter's row-group page-8 layout (8 consecutive 8-slot pages per
     # 64-slot page), so a candidate consumer layer scores only its published blocks.
     SGLANG_HIP_DSV41_INDEX_K_PAGE8 = EnvBool(False)
+    # Encoder SWA replay on HIP: fold each hit's replay rows into its extend
+    # instead of running a separate replay forward first.
+    SGLANG_HIP_FOLD_ENCODER_SWA_REPLAY = EnvBool(True)
+    # Encoder SWA replay on HIP: decode and target-verify read and write the
+    # per-request SWA ring in place; only prefill/extend stage it in the workspace.
+    SGLANG_HIP_REQUEST_WINDOW_DIRECT = EnvBool(True)
 
     # cache, GEMM, and distributed
     SGLANG_OPT_FP8_WO_A_GEMM = EnvBool(True)
@@ -2760,6 +2793,8 @@ class Envs:
     # ===================================================================
     SGLANG_PLATFORM = EnvStr("")
     SGLANG_PLUGINS = EnvStr("")
+    # Keep the legacy exact "1" check in sync with the simulator bootstrap.
+    SGLANG_USE_CPU_ENGINE = EnvStr("0")
     # Read by the NVIDIA megakernel plugin, not by SGLang: a comma-separated
     # slot list that replaces the plugin's default. Empty runs the stock paths.
     SGLANG_NVIDIA_MEGAKERNEL_SLOTS = EnvTuple(())

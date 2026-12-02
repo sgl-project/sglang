@@ -18,6 +18,7 @@ import torch
 from sglang.kernels.ops.speculative.dspark import sharded_accept_hip
 from sglang.srt.layers.logits_processor import LogitsProcessorOutput
 from sglang.srt.sampling.sampling_batch_info import SamplingFacts
+from sglang.srt.sampling.sampling_pipeline import VerifyStep
 from sglang.srt.speculative import sharded_verify
 from sglang.srt.speculative.dspark_components import dspark_verify, dspark_worker_v2
 from sglang.srt.speculative.dspark_components.dspark_draft import DraftBlockResult
@@ -373,14 +374,16 @@ class TestPerStepKeep(CustomTestCase):
             greedy_draft=False,
             vocab_shard=SimpleNamespace(start=0, width=WIDTH),
         )
-        verify = SimpleNamespace(
+        verify = VerifyStep(
             batch=SimpleNamespace(
                 return_logprob=return_logprob,
                 sampling_info=SimpleNamespace(
-                    sampling_mask_batch_indices=sampling_mask
+                    facts=SamplingFacts(**facts),
+                    sampling_mask_batch_indices=sampling_mask,
                 ),
             ),
-            facts=SamplingFacts(**facts),
+            rows=None,
+            watermark=None,
         )
         with patch.object(dspark_worker_v2, "get_spec", return_value=_spec()):
             return DSparkWorkerV2._keeps_target_vocab_shards(
