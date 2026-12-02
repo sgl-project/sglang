@@ -50,7 +50,7 @@ import numpy as np
 import torch
 import zmq
 import zmq.asyncio
-from pydantic import PlainValidator
+from pydantic import Discriminator, PlainValidator, Tag
 
 from sglang.srt.beam_search.types import BeamSearchSequence
 from sglang.srt.environ import envs
@@ -70,7 +70,10 @@ from sglang.srt.multimodal.modality import Modality
 from sglang.srt.observability.req_time_stats import SchedulerOutputTimeStats
 from sglang.srt.sampling.sampling_mask import SamplingMaskChunk
 from sglang.srt.sampling.sampling_params import SamplingParams, validate_n
-from sglang.srt.utils.field_validators import validate_optional_list_i64_1d_2d
+from sglang.srt.utils.field_validators import (
+    input_embeds_union_tag,
+    validate_optional_list_i64_1d_2d,
+)
 from sglang.srt.utils.msgpack_utils import (
     dec_hook,
     enc_hook,
@@ -233,7 +236,15 @@ class GenerateReqInput:
         PlainValidator(validate_optional_list_i64_1d_2d),
     ] = None
     # The embeddings for input_ids; one can specify either text or input_ids or input_embeds.
-    input_embeds: Optional[Union[List[List[List[float]]], List[List[float]]]] = None
+    input_embeds: Optional[
+        Annotated[
+            Union[
+                Annotated[List[List[float]], Tag("single")],
+                Annotated[List[List[List[float]]], Tag("batch")],
+            ],
+            Discriminator(input_embeds_union_tag),
+        ]
+    ] = None
     # The image input. It can be an image instance, file name, URL, or base64 encoded string.
     # Can be formatted as:
     # - Single image for a single request
@@ -322,8 +333,9 @@ class GenerateReqInput:
     # Whether to return captured routed experts
     return_routed_experts: bool = False
     # Absolute start position for returned routings; response covers
-    # `[routed_experts_start_len, seqlen - 1)`. Must be in [0, prompt_tokens].
-    # 0 = full sequence.
+    # `[routed_experts_start_len, seqlen - 1)`. Must be in [0, prompt_tokens]
+    # or -1. 0 = full sequence. -1 = prompt_tokens - 1, i.e. one row per
+    # generated token, with prompt_tokens counted after multimodal expansion.
     routed_experts_start_len: int = 0
     return_indexer_topk: bool = False
 
@@ -2143,6 +2155,15 @@ class DetachHiCacheStorageReqOutput(BaseReq, kw_only=True):
     message: str = ""
 
 
+class UpdateCacheLinkerReqInput(BaseReq, kw_only=True):
+    attach: bool
+
+
+class UpdateCacheLinkerReqOutput(BaseReq, kw_only=True):
+    success: bool
+    message: str = ""
+
+
 class PauseGenerationReqInput(BaseReq, kw_only=True):
     """
     Note that the PauseGenerationRequests is only supported in SGLang Server.
@@ -2246,7 +2267,8 @@ class UpdateWeightsFromDistributedReqOutput(BaseReq, kw_only=True):
 class UpdateWeightsFromTensorReqInput(BaseReq, kw_only=True):
     """Internal IPC request for updating model weights from serialized tensors."""
 
-    # Serialized named tensors, normalized to raw MultiprocessingSerializer
+    # Serialized named tensors, one per engine rank in world-rank order
+    # (tp_size * pp_rank + tp_rank), normalized to raw MultiprocessingSerializer
     # bytes before scheduler IPC. Python Engine callers construct this field
     # with bytes directly. FastAPI HTTP callers send base64 strings because JSON
     # has no bytes type; the Annotated Base64Bytes marker is used only by the
@@ -2848,9 +2870,9 @@ class LoadLoRAAdapterFromTensorsReqInput(BaseReq, kw_only=True):
     # The PEFT adapter_config.json, already JSON — a tighter type would only add
     # decode strictness with no benefit.
     config_dict: Dict[str, Any]
-    # One serialized copy of the adapter tensors per TP rank; each rank
-    # deserializes only its own copy. Same normalization conventions as
-    # UpdateWeightsFromTensorReqInput.serialized_named_tensors.
+    # One serialized copy of the adapter tensors per engine rank; each rank
+    # deserializes only its own copy. Same order and normalization conventions
+    # as UpdateWeightsFromTensorReqInput.serialized_named_tensors.
     serialized_named_tensors: Annotated[List[bytes], Base64Bytes()]
     pinned: bool = False
     added_tokens_config: Optional[Dict[str, int]] = None

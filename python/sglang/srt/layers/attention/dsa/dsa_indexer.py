@@ -252,6 +252,18 @@ def _broadcast_indexer_topk_from_rank0(
     return topk_indices
 
 
+def _skips_eager_idle(forward_batch: ForwardBatch) -> bool:
+    """Whether the indexer returns all-invalid rows without running: an eager
+    IDLE forward (a DP-attention rank padded with no requests) has no valid
+    page-table rows or lengths to score. On ROCm the paged top-k v2 kernel
+    faulted on them in the idle NextN draft forward under DP2 x DCP2."""
+    return (
+        (_is_cuda or _is_hip)
+        and forward_batch.forward_mode.is_idle()
+        and not get_is_capture_mode()
+    )
+
+
 def _make_eager_idle_topk_result(
     x: torch.Tensor, index_topk: int, return_indices: bool
 ) -> Optional[torch.Tensor]:
@@ -1020,12 +1032,12 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
             if not _is_hip:
                 return False
             if fb.seq_lens_cpu is not None and fb.seq_lens_cpu.numel() > 0:
-                max_kv_len = int(fb.seq_lens_cpu.max().item())
+                batch_max_kv_len = int(fb.seq_lens_cpu.max().item())
             elif fb.seq_lens is not None and fb.seq_lens.numel() > 0:
-                max_kv_len = int(fb.seq_lens.max().item())
+                batch_max_kv_len = int(fb.seq_lens.max().item())
             else:
                 return False
-            return max_kv_len <= self.index_topk
+            return batch_max_kv_len <= self.index_topk
 
         return False
 
@@ -1831,6 +1843,7 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
             return topk_result
 
         ks, ke = metadata.get_indexer_kvcache_range()
+        ks_cpu = metadata.get_indexer_kvcache_start_cpu()
 
         indexer_seq_lens_cpu = metadata.get_indexer_seq_len_cpu()
         seq_len_sum = torch.sum(indexer_seq_lens_cpu).item()
@@ -1924,8 +1937,9 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
             with self._with_real_sm_count():
                 if _is_gfx95_supported:
                     logits = dsa_indexer_hip.ragged_mqa_logits(
-                        self, q_fp8[:q_offset], weights[:q_offset], kv_fp8, ks, ke
-                    )
+                        self, q_fp8[:q_offset], weights[:q_offset], kv_fp8, ks, ke,
+                        ks_cpu=ks_cpu,
+                    )  # fmt: skip
                 elif _is_hip:
                     from aiter.ops.triton.fp8_mqa_logits import fp8_mqa_logits
 
@@ -2004,6 +2018,7 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
                     logits_chunk = dsa_indexer_hip.ragged_mqa_logits(
                         self, q_fp8[start:end], weights[start:end], kv_fp8,
                         ks[start:end], ke[start:end], metadata,
+                        ks_cpu=None if ks_cpu is None else ks_cpu[start:end],
                     )  # fmt: skip
                 elif _is_hip:
                     from aiter.ops.triton.fp8_mqa_logits import fp8_mqa_logits
@@ -2489,11 +2504,7 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
         # DSA page-table rows to index. Return invalid rows with the physical DP
         # shape so later MLP/EP collectives still agree across ranks.
         x_meta = x[0] if isinstance(x, tuple) else x
-        if (
-            _is_cuda
-            and forward_batch.forward_mode.is_idle()
-            and not get_is_capture_mode()
-        ):
+        if _skips_eager_idle(forward_batch):
             topk_result = _make_eager_idle_topk_result(
                 x_meta, self.index_topk, return_indices
             )

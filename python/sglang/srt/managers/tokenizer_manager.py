@@ -62,7 +62,10 @@ from sglang.srt.beam_search.output import (
     build_beam_search_out,
     try_build_beam_search_out_dict,
 )
-from sglang.srt.configs.model_config import ModelConfig
+from sglang.srt.configs.model_config import (
+    ModelConfig,
+    is_encoderless_language_only_model,
+)
 from sglang.srt.constants import HEALTH_CHECK_RID_PREFIX
 from sglang.srt.disaggregation.encoder.receiver import create_mm_receiver
 from sglang.srt.disaggregation.mode import DisaggregationMode
@@ -146,6 +149,8 @@ from sglang.srt.managers.tokenizer_control_mixin import TokenizerControlMixin
 from sglang.srt.managers.tokenizer_manager_score_mixin import TokenizerManagerScoreMixin
 from sglang.srt.managers.utils import (
     compute_num_reserved_tokens,
+    get_context_length_sentence,
+    get_input_length_error,
     get_preserve_last_token_id,
     is_health_check_generate_req,
     truncate_input_ids,
@@ -154,6 +159,7 @@ from sglang.srt.mem_cache.events import attach_mm_routing_labels
 from sglang.srt.model_executor.forward_batch_info import (
     get_server_return_hidden_states_mode,
 )
+from sglang.srt.multimodal.media_budget import media_budget
 from sglang.srt.multimodal.mm_utils import has_valid_data
 from sglang.srt.multimodal.token_space_mm_process.registry import (
     register_token_space_models,
@@ -281,6 +287,18 @@ def _reject_missing_dispatched_encoder_embedding(request_obj, mm_inputs):
             detail=(
                 "The encoder did not return multimodal embeddings. "
                 "The request was not run locally in language-only mode."
+            ),
+        )
+
+
+def _reject_local_mm_without_encoder(*, mm_needs_remote_encoder: bool):
+    """Refuse local multimodal work on a language-only server that built no encoder."""
+    if mm_needs_remote_encoder:
+        raise fastapi.HTTPException(
+            status_code=HTTPStatus.SERVICE_UNAVAILABLE,
+            detail=(
+                "No encoder is registered with this language-only server, "
+                "which does not load the encoder locally."
             ),
         )
 
@@ -774,8 +792,8 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
         self.served_model_name = get_serving().served_model_name
         self.model_config = model_config_class.from_server_args(server_args)
         self.is_generation = self.model_config.is_generation
-        self.context_len = self.model_config.context_len
-        self.max_req_input_len = None  # Will be set later in engine.py
+        self.max_req_len = None
+        self.max_req_input_len = None
         self.enable_priority_scheduling = get_schedule().enable_priority_scheduling
         self.default_priority_value = get_schedule().default_priority_value
         self.num_reserved_tokens = compute_num_reserved_tokens()
@@ -1002,6 +1020,12 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
 
         # Encoder Disaggregation
         self.encoder_bootstrap_server = None
+        self.mm_needs_remote_encoder = (
+            get_disagg().language_only
+            and is_encoderless_language_only_model(
+                self.model_config.hf_config.architectures
+            )
+        )
         if get_disagg().language_only:
             from sglang.srt.disaggregation.encoder.receiver import (
                 EncoderBootstrapServer,
@@ -1396,90 +1420,98 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                 obj.video_data = [obj.video_data]
             if obj.audio_data is not None and not isinstance(obj.audio_data, list):
                 obj.audio_data = [obj.audio_data]
-            if contains_mm_input:
-                self._validate_mm_limits(obj)
-                # mm_content_hashes is a GenerateReqInput field; EmbeddingReqInput
-                # has no such attribute.
-                if isinstance(obj, GenerateReqInput):
-                    self._normalize_mm_content_hashes(obj)
+            with media_budget():
+                if contains_mm_input:
+                    self._validate_mm_limits(obj)
+                    # mm_content_hashes is a GenerateReqInput field; EmbeddingReqInput
+                    # has no such attribute.
+                    if isinstance(obj, GenerateReqInput):
+                        self._normalize_mm_content_hashes(obj)
 
-            mm_inputs = None
-            mm_processor_input = (
-                input_ids
-                if self.mm_processor.prefer_tokenized_input and input_ids is not None
-                else (input_text or input_ids)
-            )
+                mm_inputs = None
+                mm_processor_input = (
+                    input_ids
+                    if self.mm_processor.prefer_tokenized_input
+                    and input_ids is not None
+                    else (input_text or input_ids)
+                )
 
-            if (
-                not get_disagg().language_only
-                or get_disagg().encoder_transfer_backend == "zmq_to_tokenizer"
-            ):
-                if get_disagg().language_only:
-                    mm_inputs = await self.mm_receiver.recv_mm_data(
-                        request_obj=obj,
-                        mm_processor=self.mm_processor,
-                        prompt=mm_processor_input,
-                        need_wait_for_mm_inputs=obj.need_wait_for_mm_inputs,
-                    )
-                    _reject_missing_dispatched_encoder_embedding(obj, mm_inputs)
-                if mm_inputs is None:
+                if (
+                    not get_disagg().language_only
+                    or get_disagg().encoder_transfer_backend == "zmq_to_tokenizer"
+                ):
                     if get_disagg().language_only:
-                        logger.warning(
-                            "Encoder embedding not available, "
-                            "falling back to local mm processing"
+                        mm_inputs = await self.mm_receiver.recv_mm_data(
+                            request_obj=obj,
+                            mm_processor=self.mm_processor,
+                            prompt=mm_processor_input,
+                            need_wait_for_mm_inputs=obj.need_wait_for_mm_inputs,
                         )
+                        _reject_missing_dispatched_encoder_embedding(obj, mm_inputs)
+                    if mm_inputs is None:
+                        if get_disagg().language_only:
+                            logger.warning(
+                                "Encoder embedding not available, "
+                                "falling back to local mm processing"
+                            )
+                        mm_inputs = await self.mm_processor.process_mm_data_async(
+                            image_data=obj.image_data,
+                            audio_data=obj.audio_data,
+                            input_text=mm_processor_input,
+                            request_obj=obj,
+                        )
+                elif (
+                    get_disagg().language_only
+                    and get_disagg().encoder_transfer_backend
+                    in ["zmq_to_scheduler", "mooncake"]
+                    and not obj.need_wait_for_mm_inputs
+                ):
+                    # In language_only mode with zmq_to_scheduler/mooncake, if we didn't dispatch
+                    # to encoder (e.g., only one image), process locally like non-language_only mode
+                    _reject_local_mm_without_encoder(
+                        mm_needs_remote_encoder=self.mm_needs_remote_encoder
+                    )
                     mm_inputs = await self.mm_processor.process_mm_data_async(
                         image_data=obj.image_data,
                         audio_data=obj.audio_data,
                         input_text=mm_processor_input,
                         request_obj=obj,
-                        max_req_input_len=self.max_req_input_len,
                     )
-            elif (
-                get_disagg().language_only
-                and get_disagg().encoder_transfer_backend
-                in ["zmq_to_scheduler", "mooncake"]
-                and not obj.need_wait_for_mm_inputs
-            ):
-                # In language_only mode with zmq_to_scheduler/mooncake, if we didn't dispatch
-                # to encoder (e.g., only one image), process locally like non-language_only mode
-                mm_inputs = await self.mm_processor.process_mm_data_async(
-                    image_data=obj.image_data,
-                    audio_data=obj.audio_data,
-                    input_text=mm_processor_input,
-                    request_obj=obj,
-                    max_req_input_len=self.max_req_input_len,
-                )
 
-            if mm_inputs and mm_inputs.input_ids is not None:
-                input_ids = mm_inputs.input_ids
-            if mm_inputs and mm_inputs.token_type_ids is not None:
-                token_type_ids = mm_inputs.token_type_ids
-                if not isinstance(token_type_ids, list):
-                    token_type_ids = token_type_ids.flatten().tolist()
-            # Routing hints are not proof of feature identity. Actual contents
-            # remain authoritative even if a caller reuses a stale hash.
-            if isinstance(obj, GenerateReqInput) and obj.mm_hashes:
-                logger.warning(
-                    "mm_hashes no longer override multimodal cache identities; "
-                    "the server hashes actual encoder inputs."
-                )
-            if mm_inputs and mm_inputs.mm_items:
-                self.mm_processor.finalize_cache_identities(mm_inputs)
-            if mm_inputs and isinstance(obj, GenerateReqInput):
-                attach_mm_routing_labels(
-                    mm_inputs.mm_items, obj.mm_routing_labels_by_modality()
-                )
-            if (
-                envs.SGLANG_MM_PRECOMPUTE_HASH.get()
-                and mm_inputs
-                and mm_inputs.mm_items
-            ):
-                await self.mm_processor.hash_executor.set_pad_values(mm_inputs.mm_items)
+                if mm_inputs and mm_inputs.input_ids is not None:
+                    input_ids = mm_inputs.input_ids
+                if mm_inputs and mm_inputs.token_type_ids is not None:
+                    token_type_ids = mm_inputs.token_type_ids
+                    if not isinstance(token_type_ids, list):
+                        token_type_ids = token_type_ids.flatten().tolist()
+                # Routing hints are not proof of feature identity. Actual contents
+                # remain authoritative even if a caller reuses a stale hash.
+                if isinstance(obj, GenerateReqInput) and obj.mm_hashes:
+                    logger.warning(
+                        "mm_hashes no longer override multimodal cache identities; "
+                        "the server hashes actual encoder inputs."
+                    )
+                if mm_inputs and mm_inputs.mm_items:
+                    self.mm_processor.finalize_cache_identities(mm_inputs)
+                if mm_inputs and isinstance(obj, GenerateReqInput):
+                    attach_mm_routing_labels(
+                        mm_inputs.mm_items, obj.mm_routing_labels_by_modality()
+                    )
+                if (
+                    envs.SGLANG_MM_PRECOMPUTE_HASH.get()
+                    and mm_inputs
+                    and mm_inputs.mm_items
+                ):
+                    await self.mm_processor.hash_executor.set_pad_values(
+                        mm_inputs.mm_items
+                    )
         else:
             mm_inputs = None
 
-        self._validate_one_request(obj, input_ids)
+        is_multimodal = mm_inputs is not None or (
+            isinstance(obj, GenerateReqInput) and bool(obj.need_wait_for_mm_inputs)
+        )
+        self._validate_one_request(obj, input_ids, is_multimodal=is_multimodal)
         return self._create_tokenized_object(
             obj, input_text, input_ids, input_embeds, mm_inputs, token_type_ids
         )
@@ -1516,10 +1548,13 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
         obj.mm_content_hashes = normalized
 
     def _validate_one_request(
-        self, obj: Union[GenerateReqInput, EmbeddingReqInput], input_ids: List[int]
+        self,
+        obj: Union[GenerateReqInput, EmbeddingReqInput],
+        input_ids: List[int],
+        *,
+        is_multimodal: bool = False,
     ) -> None:
-        """Validates that the input token count and the requested token count doesn't exceed the model's context length."""
-        # FIXME: unify the length validation logic with the one in the scheduler.
+        """Validates the input and requested token counts against the request length limits."""
         if get_exec().features.enable_encoder_swa_bounded_replay:
             if obj.image_data is not None and not get_platform().is_cuda:
                 raise ValueError(
@@ -1541,51 +1576,46 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
         # A decision layout indexes the whole prompt, so it is checked before any
         # truncation below could cut the prompt.
         self._validate_joint_schema_request(obj, input_ids)
-        _max_req_len = self.context_len
+        input_len = len(input_ids) if input_ids is not None else 0
+        error_msg = get_input_length_error(
+            input_len, self.max_req_input_len, is_multimodal=is_multimodal
+        )
+        if error_msg is not None:
+            if is_multimodal or not self.allow_auto_truncate:
+                raise ValueError(error_msg)
+            logger.warning(
+                f"The input ({input_len} tokens) is longer than the maximum "
+                f"allowed length ({self.max_req_input_len} tokens on this "
+                "server). Truncating the input."
+            )
+            input_ids[:] = truncate_input_ids(
+                input_ids,
+                max_len=self.max_req_input_len,
+                preserve_last_token_id=self._embedding_preserve_last_token_id,
+            )
+
         input_token_num = len(input_ids) if input_ids is not None else 0
         input_token_num += self.num_reserved_tokens
-
-        # Validate input length
-        if input_token_num >= self.context_len:
-            if self.allow_auto_truncate:
-                logger.warning(
-                    f"The input ({input_token_num} tokens) is longer than the "
-                    f"model's context length ({self.context_len} tokens). "
-                    "Truncating the input."
-                )
-                input_ids[:] = truncate_input_ids(
-                    input_ids,
-                    max_len=_max_req_len,
-                    preserve_last_token_id=self._embedding_preserve_last_token_id,
-                )
-                input_token_num = len(input_ids)
-            else:
-                raise ValueError(
-                    f"The input ({input_token_num} tokens) is longer than the "
-                    f"model's context length ({self.context_len} tokens)."
-                )
-
-        # Validate total tokens (input + max_new_tokens)
         max_new_tokens = obj.sampling_params.get("max_new_tokens")
+        context_max_new_tokens = self.max_req_len - input_token_num
         if (
             self.validate_total_tokens
             and max_new_tokens is not None
-            and (max_new_tokens + input_token_num) > _max_req_len
+            and max_new_tokens > context_max_new_tokens
         ):
             if self.allow_auto_truncate:
                 logger.warning(
                     f"Requested token count ({input_token_num} input + {max_new_tokens} new) "
-                    f"exceeds the model's context length ({self.context_len} tokens). "
-                    "Truncating max_new_tokens."
+                    f"exceeds the model's context length ({self.max_req_len} tokens "
+                    "on this server). Truncating max_new_tokens."
                 )
-                obj.sampling_params["max_new_tokens"] = max(
-                    0, _max_req_len - input_token_num
-                )
+                obj.sampling_params["max_new_tokens"] = max(0, context_max_new_tokens)
             else:
                 total_tokens = max_new_tokens + input_token_num
                 error_msg = (
-                    f"Requested token count exceeds the model's maximum context length "
-                    f"of {self.context_len} tokens. You requested a total of {total_tokens} "
+                    "Requested token count exceeds the model's maximum context length. "
+                    f"{get_context_length_sentence(self.max_req_len)} "
+                    f"You requested a total of {total_tokens} "
                     f"tokens: {input_token_num} tokens from the input messages and "
                     f"{max_new_tokens} tokens for the completion. Please reduce the number "
                     f"of tokens in the input messages or the completion to fit within the limit."
@@ -1681,8 +1711,6 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                 "This checkpoint answers schema decisions, send them to /v1/systemone"
             )
         limit = max_joint_prompt_tokens(
-            context_len=self.context_len,
-            num_reserved_tokens=self.num_reserved_tokens,
             max_req_input_len=self.max_req_input_len,
             max_prefill_tokens=get_schedule().max_prefill_tokens,
         )
