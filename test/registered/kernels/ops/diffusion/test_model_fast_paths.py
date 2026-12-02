@@ -1559,10 +1559,11 @@ def test_flux2_decoder_conv_keeps_hooks_and_gradients():
         gate.enabled = enabled
         reference = ResnetBlock2D.forward(block, x, None)
         assert torch.equal(block(x, None), reference)
-    with block.conv2.register_forward_hook(lambda module, args, output: output.neg()):
-        hooked = ResnetBlock2D.forward(block, x, None)
-        assert not torch.equal(hooked, reference)
-        assert torch.equal(block(x, None), hooked)
+    for conv in (block.conv2, block.conv_shortcut):
+        with conv.register_forward_hook(lambda module, args, output: output.neg()):
+            hooked = ResnetBlock2D.forward(block, x, None)
+            assert not torch.equal(hooked, reference)
+            assert torch.equal(block(x, None), hooked)
     with torch.enable_grad():
         grad_input = torch.autograd.grad(block(x.requires_grad_(), None).sum(), x)[0]
         reference_grad = torch.autograd.grad(

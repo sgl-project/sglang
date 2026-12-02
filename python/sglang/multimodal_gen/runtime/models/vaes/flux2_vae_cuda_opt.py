@@ -141,9 +141,13 @@ def _decoder_resnet_forward(self, input_tensor, temb, *args, **kwargs):
 
     x = _conv_with_bias(self.conv1, self.nonlinearity(self.norm1(input_tensor)))
     x = self.dropout(self.nonlinearity(self.norm2(x)))
-    residual = (
-        input_tensor if self.conv_shortcut is None else self.conv_shortcut(input_tensor)
-    )
+    shortcut = self.conv_shortcut
+    if shortcut is None:
+        residual = input_tensor
+    elif _plain_biased_conv(shortcut):
+        residual = _conv_with_bias(shortcut, input_tensor)
+    else:
+        residual = shortcut(input_tensor)
     return _conv_with_bias(self.conv2, x, residual)
 
 
