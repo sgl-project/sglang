@@ -19,6 +19,8 @@ use crate::components::{ComponentType, FULL, NUM_COMPONENT_TYPES};
 struct KeyNamespaceData {
     extra_key: Option<Arc<str>>,
     cache_salt: Option<Arc<str>>,
+    // Event metadata, excluded from namespace equality and hashing.
+    request_cache_salt: Option<Arc<str>>,
     hash: u64,
 }
 
@@ -30,10 +32,11 @@ struct KeyNamespaceData {
 pub struct KeyNamespace(Option<Arc<KeyNamespaceData>>);
 
 /// Borrowed namespace used by match/insert lookups without allocating.
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Copy, Debug)]
 pub struct KeyNamespaceRef<'a> {
     pub extra_key: Option<&'a str>,
     pub cache_salt: Option<&'a str>,
+    request_cache_salt: Option<&'a str>,
     hash: u64,
 }
 
@@ -53,19 +56,46 @@ impl<'a> KeyNamespaceRef<'a> {
         Self {
             extra_key,
             cache_salt,
+            request_cache_salt: cache_salt,
             hash: key_namespace_hash(extra_key, cache_salt),
         }
     }
 
+    // Metadata-only annotations never create a distinct cache namespace.
+    pub fn with_request_cache_salt(mut self, value: Option<&'a str>) -> Self {
+        self.request_cache_salt = value.filter(|salt| !salt.is_empty());
+        self
+    }
+
+    pub fn request_cache_salt(self) -> Option<&'a str> {
+        self.request_cache_salt
+    }
+
     pub fn to_owned(self) -> KeyNamespace {
-        if self.extra_key.is_none() && self.cache_salt.is_none() {
+        if self.extra_key.is_none()
+            && self.cache_salt.is_none()
+            && self.request_cache_salt.is_none()
+        {
             return KeyNamespace::default();
         }
+        let cache_salt: Option<Arc<str>> = self.cache_salt.map(Into::into);
+        let request_cache_salt = if self.request_cache_salt == self.cache_salt {
+            cache_salt.clone()
+        } else {
+            self.request_cache_salt.map(Into::into)
+        };
         KeyNamespace(Some(Arc::new(KeyNamespaceData {
             extra_key: self.extra_key.map(Into::into),
-            cache_salt: self.cache_salt.map(Into::into),
+            cache_salt,
+            request_cache_salt,
             hash: self.hash,
         })))
+    }
+}
+
+impl Default for KeyNamespaceRef<'_> {
+    fn default() -> Self {
+        Self::new(None, None)
     }
 }
 
@@ -93,9 +123,18 @@ impl KeyNamespace {
             Some(namespace) => KeyNamespaceRef {
                 extra_key: namespace.extra_key.as_deref(),
                 cache_salt: namespace.cache_salt.as_deref(),
+                request_cache_salt: namespace.request_cache_salt.as_deref(),
                 hash: namespace.hash,
             },
             None => KeyNamespaceRef::default(),
+        }
+    }
+
+    pub fn ptr_eq(&self, other: &Self) -> bool {
+        match (&self.0, &other.0) {
+            (Some(left), Some(right)) => Arc::ptr_eq(left, right),
+            (None, None) => true,
+            _ => false,
         }
     }
 
@@ -113,6 +152,31 @@ impl KeyNamespace {
             .and_then(|namespace| namespace.cache_salt.clone())
     }
 
+    pub fn request_cache_salt(&self) -> Option<Arc<str>> {
+        self.0
+            .as_deref()
+            .and_then(|namespace| namespace.request_cache_salt.clone())
+    }
+
+    pub fn with_request_cache_salt(&self, value: Option<&str>) -> Self {
+        let value = value.filter(|salt| !salt.is_empty());
+        if self.as_ref().request_cache_salt() == value {
+            return self.clone();
+        }
+        let cache_salt = self.cache_salt_arc();
+        let request_cache_salt = if cache_salt.as_deref() == value {
+            cache_salt.clone()
+        } else {
+            value.map(Arc::from)
+        };
+        Self(Some(Arc::new(KeyNamespaceData {
+            extra_key: self.extra_key_arc(),
+            cache_salt,
+            request_cache_salt,
+            hash: self.as_ref().hash,
+        })))
+    }
+
     pub fn extra_key_arc(&self) -> Option<Arc<str>> {
         self.0
             .as_ref()
@@ -122,7 +186,7 @@ impl KeyNamespace {
 
 impl PartialEq for KeyNamespace {
     fn eq(&self, other: &Self) -> bool {
-        self.as_ref() == other.as_ref()
+        self.ptr_eq(other) || self.as_ref() == other.as_ref()
     }
 }
 
@@ -189,11 +253,17 @@ pub struct Node<K: ChildKeyType> {
     pub rotation_base: Option<i64>,
     /// The in-flight write-through backup's ack id.
     pub write_through_pending_id: Option<usize>,
+    /// Queued for its demote by the running write-back eviction walk.
+    pub write_back_queued: bool,
     /// Load-back anchor currently reading this node's Full host slots.
     /// Auxiliary transfers are protected by their component locks.
     pub load_back_pending_id: Option<NodeId>,
     /// Monotonic access tick for LRU ordering (exact; not wall-clock).
     pub last_access_counter: i64,
+    /// state_cost eviction watermark at this state's last use; NaN before its first.
+    pub cost_stamp: f64,
+    /// Last computed prefill to rebuild this state from a shallower one.
+    pub cost_gain: f64,
     /// Tick stamped at construction.
     pub creation_counter: i64,
     /// Match hits accumulated for write-through and LFU decisions.
@@ -264,9 +334,18 @@ impl<K: ChildKeyType> Node<K> {
         self.has_value_(ValueSlotIdx::device(component_type))
     }
 
-    /// The component's device value length, or 0 when value-less.
+    /// Logical length of the stored device-index tensor, or 0 when absent.
     pub fn device_value_len(&self, component_type: ComponentType) -> usize {
         self.value_len_(ValueSlotIdx::device(component_type))
+    }
+
+    /// Allocator slots reclaimed on eviction; roots and absent device values contribute zero.
+    /// Ordinary backing uses logical length; released/shared backing needs its own accounting.
+    pub fn device_reclaimable_value_len(&self, component_type: ComponentType) -> usize {
+        if self.is_root() {
+            return 0;
+        }
+        self.device_value_len(component_type)
     }
 
     /// Set the component's device value; panics if already set.
@@ -417,8 +496,11 @@ impl<K: ChildKeyType> Node<K> {
             external_cache_stored: false,
             rotation_base: None,
             write_through_pending_id: None,
+            write_back_queued: false,
             load_back_pending_id: None,
             last_access_counter: 0,
+            cost_stamp: f64::NAN,
+            cost_gain: 0.0,
             creation_counter: 0,
             hit_count: 0,
             tlru_cached_prefix_len: 0,
@@ -444,8 +526,11 @@ impl<K: ChildKeyType> Node<K> {
             external_cache_stored: false,
             rotation_base: None,
             write_through_pending_id: None,
+            write_back_queued: false,
             load_back_pending_id: None,
             last_access_counter: 0,
+            cost_stamp: f64::NAN,
+            cost_gain: 0.0,
             creation_counter: 0,
             hit_count: 0,
             tlru_cached_prefix_len: 0,
@@ -756,6 +841,9 @@ pub enum TreeCoreRuntimeError {
     /// `resume_insert` called without a suspended insert.
     #[error("no in-flight insert")]
     NoInFlightInsert,
+    /// Overlap preparation must complete before incoming values can be consumed.
+    #[error("invalid insert overlap: {0}")]
+    InvalidInsertOverlap(&'static str),
     /// A `NodeIdx_` beyond the arena's bounds — never allocated. `size` is the
     /// arena's current slot count, so valid ids are `0..size`.
     #[error("node access out of bounds: id {id} not in [0, {size})")]
@@ -794,9 +882,6 @@ pub enum TreeCoreRuntimeError {
     #[cfg(any(test, feature = "inspection"))]
     #[error("{0}")]
     InspectionAssertion(String),
-    /// Direct external-cache linking does not support this tree component.
-    #[error("external cache linker does not support component {component_type:?}")]
-    ExternalCacheLinkerUnsupportedComponent { component_type: ComponentType },
     /// The existing device anchor must be on the restored endpoint's root path.
     #[error("node {until_node_id} is not an ancestor of node {from_node_id}")]
     ExternalCachePathNotAncestor {
@@ -839,8 +924,8 @@ pub trait ChildKeyType:
     /// through, so the unigram key never copies.
     fn key_from(token_ids: Cow<'_, Vec<i64>>) -> Cow<'_, Self>;
 
-    /// The atom's token ids as u32 storage-hash words.
-    fn hash_words(atom: &Self::Atom) -> impl Iterator<Item = u32>;
+    /// The atom's token ids as non-negative storage-hash words.
+    fn hash_words(atom: &Self::Atom) -> impl Iterator<Item = u64>;
 
     /// The raw token ids spanned by `atoms`; the unigram view borrows, bigram
     /// atoms (overlapping by one) materialize.
@@ -918,9 +1003,9 @@ pub trait ChildKeyType:
     }
 }
 
-/// A token id as a u32 storage-hash word; token ids beyond u32 are rejected.
-fn hash_word(token_id: i64) -> u32 {
-    u32::try_from(token_id).expect("token id does not fit in uint32")
+/// Wide multimodal sentinels use the same non-negative int64 domain as tree keys.
+fn hash_word(token_id: i64) -> u64 {
+    u64::try_from(token_id).expect("token id must be a non-negative int64")
 }
 
 impl ChildKeyType for Vec<i64> {
@@ -931,7 +1016,7 @@ impl ChildKeyType for Vec<i64> {
         token_ids
     }
 
-    fn hash_words(atom: &i64) -> impl Iterator<Item = u32> {
+    fn hash_words(atom: &i64) -> impl Iterator<Item = u64> {
         std::iter::once(hash_word(*atom))
     }
 
@@ -949,7 +1034,7 @@ impl ChildKeyType for Vec<(i64, i64)> {
         Cow::Owned(token_ids.windows(2).map(|w| (w[0], w[1])).collect())
     }
 
-    fn hash_words(atom: &(i64, i64)) -> impl Iterator<Item = u32> {
+    fn hash_words(atom: &(i64, i64)) -> impl Iterator<Item = u64> {
         [hash_word(atom.0), hash_word(atom.1)].into_iter()
     }
 
@@ -970,7 +1055,7 @@ impl ChildKeyType for Vec<(i64, i64)> {
 pub(crate) const DIGEST_LEN: usize = 32;
 pub(crate) type HashDigest = [u8; DIGEST_LEN];
 
-/// SHA256(prior_digest || page atom words as little-endian u32 bytes).
+/// Preserve u32 page hashes; wide pages use a 0xff tag and little-endian u64 words.
 pub(crate) fn hash_page<K: ChildKeyType>(
     page: &[K::Atom],
     prior: Option<&HashDigest>,
@@ -979,9 +1064,21 @@ pub(crate) fn hash_page<K: ChildKeyType>(
     if let Some(prior) = prior {
         hasher.update(prior);
     }
+    let wide = page
+        .iter()
+        .flat_map(K::hash_words)
+        .any(|word| word > u32::MAX as u64);
+    if wide {
+        // match hash_binding.cpp; the tag makes the encoding length odd
+        hasher.update([0xff]);
+    }
     for atom in page {
         for word in K::hash_words(atom) {
-            hasher.update(word.to_le_bytes());
+            if wide {
+                hasher.update(word.to_le_bytes());
+            } else {
+                hasher.update((word as u32).to_le_bytes());
+            }
         }
     }
     hasher.finalize().into()
@@ -1164,6 +1261,11 @@ impl<K: ChildKeyType> NodeArena<K> {
             node.values[ct.idx()].lock_ref = 1;
         }
         idx
+    }
+
+    /// Whether the slot holds a live node.
+    pub fn is_allocated(&self, id: NodeIdx_) -> bool {
+        self.nodes.get(id.0).is_some_and(Option::is_some)
     }
 
     /// Every live node id, in slot order.
@@ -1480,7 +1582,7 @@ impl<K: ChildKeyType> NodeArena<K> {
         self.node(id).has_device_value(component_type)
     }
 
-    /// The node's device value length for the component, or 0 when value-less.
+    /// Logical length of the node's stored device-index tensor, or 0 when absent.
     pub fn device_value_len(&self, id: NodeIdx_, component_type: ComponentType) -> usize {
         self.node(id).device_value_len(component_type)
     }
