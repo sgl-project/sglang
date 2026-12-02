@@ -102,7 +102,7 @@ across models and frameworks:
 | `pd_prefill` + `pd_decode` | `pd_disagg` (paired roles `prefill` + `decode`) | Disaggregated prefill/decode server pair behind `sglang_router.launch_router --pd-disaggregation` | Must be declared as a pair resolving to identical `(variant, hardware)` targets, compatible rank-mapping geometry (`pd_decode` `--attn-cp-size == 1`, `pd_decode` `--pp-size` equal to `pd_prefill` `--pp-size` or `1`, integer-multiple attention TP sizes with exact equality under `--enable-kv-cache-sharding`, and per-role `prefill_complete` eligibility when enabled), and matching wire settings (`--disaggregation-transfer-backend`, `--disaggregation-decode-allocation-policy`, `MOONCAKE_PROTOCOL`, effective model-normalized `--page-size`, `--kv-cache-dtype`, and `--dsv4-attn-backend` / `SGLANG_DSV4_KV_LAYOUT`) with `--disaggregation-mode prefill` / `decode` (`fake` transfer backend is decode-only); for `mooncake` (default), wire `{kv_ip}` via `SGLANG_HOST_IP`, `{ib_devices}` via `--disaggregation-ib-device` (either `"{ib_devices}"` or a per-GPU JSON map covering the launched visible GPU IDs), and `{kv_port}` via `--disaggregation-bootstrap-port` on `pd_prefill` (`pd_decode` receives prefill bootstrap endpoints per request from `sglang_router` and must not set `{kv_port}`). Sub-node splits (such as 4P + 4D on an 8-card node) set `devices_per_node: 4` on each role |
 
 Specialized single-node slots already in use by existing recipes (`dp_ep_low_latency`,
-`prefill_long`, `eval_longctx`, `decode_nographs`, `model_sanity`, `tp8`) remain accepted
+`prefill_long`, `eval_longctx`, `decode_nographs`, `tp8`) remain accepted
 for compatibility; prefer the canonical four-scenario vocabulary above for new models
 and migrations.
 

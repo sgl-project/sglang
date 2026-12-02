@@ -42,7 +42,7 @@ model:
 variants:
   default: {precision: mxfp4}
 presets:
-  model_sanity:
+  prefill:
     remove_args:
       - --speculative-algorithm
       - --speculative-num-steps
