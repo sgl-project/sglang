@@ -58,7 +58,7 @@ from sglang.srt.session.streaming_session import is_virtual_node
 from sglang.srt.utils import get_device_module
 
 if TYPE_CHECKING:
-    from sglang.srt.managers.schedule_batch import Req
+    from sglang.srt.managers.req import Req
     from sglang.srt.mem_cache.unified_cache.unified_tree_core_interface import NodeId
     from sglang.srt.mem_cache.unified_radix_cache import UnifiedRadixCache
 
@@ -381,6 +381,7 @@ class UnifiedCacheLinkerWrapper:
         self.offload_skip_prefix_len = 0
 
         cache.tree_core.enable_external_cache_linker = True
+        self.saved_write_through_threshold = cache.write_through_threshold
         cache.write_through_threshold = 1
         self.metrics = cache.metrics_collector
         if self.metrics is not None:
@@ -467,10 +468,9 @@ class UnifiedCacheLinkerWrapper:
         if is_virtual_node(req.last_node) or req.positional_embed_overrides is not None:
             return
         page = self.cache.page_size
-        key = RadixKey(
+        key = RadixKey.from_req(
+            req,
             req.full_untruncated_fill_ids,
-            extra_key=req.extra_key,
-            cache_salt=req.cache_salt,
             is_bigram=self.cache.tree_core.is_eagle,
             limit=req._compute_max_prefix_len(len(req.full_untruncated_fill_ids)),
         ).page_aligned(page)
@@ -1031,3 +1031,5 @@ class UnifiedCacheLinkerWrapper:
     def close(self) -> None:
         self.cache_linker.close()
         self._clear_state()
+        self.cache.tree_core.enable_external_cache_linker = False
+        self.cache.write_through_threshold = self.saved_write_through_threshold

@@ -64,6 +64,7 @@ _TRITON_KERNELS = [
     ("fused_qk_rope_reshape_and_cache", "fused_qk_rope_reshape_and_cache"),
     ("mla_qk_prep", "concat_and_cast_mha_k_triton"),
     ("beam_shared_context", "shared_context_attention"),
+    ("beam_shared_context_split_kv", "shared_context_attention_split_kv"),
 ]
 for _mod, _fn in _TRITON_KERNELS:
     register_kernel(
@@ -362,6 +363,41 @@ register_kernel(
 )
 register_kernel(
     KernelSpec(
+        op="attention.step5_dsa_sparse_attention",
+        backend=KernelBackend.TRITON,
+        target="sglang.kernels.ops.attention.step5_dsa_sparse_attention:step5_dsa_sparse_attention",
+        capabilities=CUDA_ONLY,
+    )
+)
+register_kernel(
+    KernelSpec(
+        op="attention.step5_dsa_indexer_norm_rope",
+        backend=KernelBackend.TRITON,
+        target="sglang.kernels.ops.attention.step5_dsa_indexer:step5_dsa_indexer_norm_rope",
+        capabilities=CUDA_ONLY,
+    )
+)
+register_kernel(
+    KernelSpec(
+        op="attention.step5_dsa_append_ring",
+        backend=KernelBackend.TRITON,
+        target="sglang.kernels.ops.attention.step5_dsa_indexer:step5_dsa_append_ring",
+        capabilities=frozenset({CapabilityRequirement.cuda(min_sm=(8, 9))}),
+    )
+)
+register_kernel(
+    KernelSpec(
+        op="attention.step5_dsa_select_blocks",
+        backend=KernelBackend.TRITON,
+        target="sglang.kernels.ops.attention.step5_dsa_indexer:step5_dsa_select_blocks",
+        capabilities=frozenset(
+            CapabilityRequirement.cuda(min_sm=sm, max_sm=sm)
+            for sm in ((9, 0), (10, 0), (10, 3), (10, 7))
+        ),
+    )
+)
+register_kernel(
+    KernelSpec(
         op="attention.fast_topk",
         backend=KernelBackend.JIT,
         target="sglang.kernels.ops.attention.fast_topk:fast_topk",
@@ -473,6 +509,15 @@ for _bk in ("torch", "triton", "helion"):
         )
     )
 del _bk
+# gfx950 TLX kernels; see "TLX kernel backend" in kernels/README.md.
+register_kernel(
+    KernelSpec(
+        op="attention.tlx_qk_norm_rope_kv_cache",
+        backend=KernelBackend.TLX,
+        target="sglang.kernels.ops.attention.tlx_qk_norm_rope_kv_cache:qk_norm_rope_kv_cache",
+        capabilities=frozenset({CapabilityRequirement.HIP}),
+    )
+)
 for _mod, _fn in [
     ("mla_qk_prep", "concat_and_cast_q_fp8_pad"),
     ("mla_qk_prep", "absorbed_bmm_concat_cast_q_fp8"),
