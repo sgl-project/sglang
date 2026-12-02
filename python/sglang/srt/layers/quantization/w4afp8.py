@@ -31,6 +31,22 @@ ACTIVATION_SCHEMES = ["static", "dynamic"]
 
 logger = logging.getLogger(__name__)
 
+_FLASHINFER_WEIGHT_UPDATE_ERROR = (
+    "Online weight updates are not supported with FlashInfer W4AFP8 MoE: "
+    "its expert weights are reordered and interleaved after loading. "
+    "Restart with --moe-runner-backend cutlass to use online weight updates."
+)
+_flashinfer_moe_enabled = False
+
+
+def flashinfer_w4afp8_weight_update_error() -> Optional[str]:
+    """Why online weight updates must be refused, or None.
+
+    Set while building the model on every rank, including pipeline stages that
+    hold no MoE layer, so all ranks reject an update before any weight is written.
+    """
+    return _FLASHINFER_WEIGHT_UPDATE_ERROR if _flashinfer_moe_enabled else None
+
 
 class W4AFp8Config(QuantizationConfig):
     """Config class for MIXED_PRECISION W4AFp8."""
@@ -82,10 +98,7 @@ class W4AFp8Config(QuantizationConfig):
         linear_activation_scheme = "dynamic"
         moe_activation_scheme = "static"
         weight_block_size = [128, 128]
-        # Both the native and FlashInfer kernels use group-128 weight scales.
         group_size = cls.get_from_keys_or(config, ["group_size"], 128)
-        if group_size != 128:
-            raise ValueError(f"W4AFP8 supports group_size 128 only, got {group_size}.")
         return cls(
             is_checkpoint_fp8_serialized=is_checkpoint_fp8_serialized,
             is_checkpoint_w4afp8_serialized=is_checkpoint_w4afp8_serialized,
@@ -100,6 +113,11 @@ class W4AFp8Config(QuantizationConfig):
     ) -> Optional[QuantizeMethodBase]:
         from sglang.srt.layers.linear import LinearBase
         from sglang.srt.layers.moe.fused_moe_triton import FusedMoE
+        from sglang.srt.layers.moe.utils import get_moe_runner_backend
+
+        if get_moe_runner_backend().is_flashinfer_cutlass():
+            global _flashinfer_moe_enabled
+            _flashinfer_moe_enabled = True
 
         if isinstance(layer, LinearBase):
             if is_layer_skipped(prefix, self.ignored_layers):
@@ -147,6 +165,12 @@ class W4AFp8MoEMethod(FusedMoEMethodBase):
         from sglang.srt.layers.moe.fused_moe_triton import FusedMoeWeightScaleSupported
 
         assert "weight_loader" in extra_weight_attrs
+        # Both the native and FlashInfer kernels use group-128 weight scales.
+        if self.quant_config.group_size != 128:
+            raise ValueError(
+                "W4AFP8 MoE supports group_size 128 only, "
+                f"got {self.quant_config.group_size}."
+            )
 
         from sglang.srt.layers.moe.utils import get_moe_runner_backend
 
@@ -454,7 +478,8 @@ class W4AFp8MoEMethod(FusedMoEMethodBase):
                 )
             setattr(layer, name, Parameter(scale, requires_grad=False))
         # Derived scales are registered parameters so presharded loads restore
-        # them in place and CPU offload stages them with the weights.
+        # them in place and CPU offload stages them with the weights. They are
+        # rank-wide, not per local expert, so EPLB must not migrate them.
         a1, a2 = layer.w13_input_scale, layer.w2_input_scale
         for name, value in (
             ("w13_act_scale_inv", a1.reciprocal().to(torch.bfloat16).expand(hidden)),
@@ -465,16 +490,11 @@ class W4AFp8MoEMethod(FusedMoEMethodBase):
             ("w13_alpha", a1.expand(experts)),
             ("w2_alpha", a2.expand(experts)),
         ):
-            layer.register_parameter(
-                name, Parameter(value.contiguous(), requires_grad=False)
-            )
+            param = Parameter(value.contiguous(), requires_grad=False)
+            param._sglang_require_global_experts = True
+            layer.register_parameter(name, param)
         self._flashinfer_no_zeros = torch.empty(
             0, dtype=torch.bfloat16, device=a1.device
-        )
-        layer._derived_weight_cache_error = (
-            "Online weight updates are not supported with FlashInfer W4AFP8 MoE: "
-            "its expert weights are reordered and interleaved after loading. "
-            "Restart with --moe-runner-backend cutlass to use online weight updates."
         )
         layer._flashinfer_w4afp8_prepared = True
 
