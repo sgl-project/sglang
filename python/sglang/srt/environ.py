@@ -2313,6 +2313,12 @@ class Envs:
     # V4.1 ratio-1 index-K pool in aiter's row-group page-8 layout (8 consecutive 8-slot pages per
     # 64-slot page), so a candidate consumer layer scores only its published blocks.
     SGLANG_HIP_DSV41_INDEX_K_PAGE8 = EnvBool(False)
+    # Encoder SWA replay on HIP: fold each hit's replay rows into its extend
+    # instead of running a separate replay forward first.
+    SGLANG_HIP_FOLD_ENCODER_SWA_REPLAY = EnvBool(True)
+    # Encoder SWA replay on HIP: decode and target-verify read and write the
+    # per-request SWA ring in place; only prefill/extend stage it in the workspace.
+    SGLANG_HIP_REQUEST_WINDOW_DIRECT = EnvBool(True)
 
     # cache, GEMM, and distributed
     SGLANG_OPT_FP8_WO_A_GEMM = EnvBool(True)
