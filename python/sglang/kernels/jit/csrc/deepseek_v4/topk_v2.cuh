@@ -18,6 +18,8 @@
 #include <sgl_kernel/deepseek_v4/topk_impl.cuh>
 
 #if SUPPORT_CLUSTER
+#include <sgl_kernel/ptx/async.cuh>
+
 #include <cooperative_groups.h>
 #endif
 
@@ -765,11 +767,6 @@ CLUSTER_TOPK_KERNEL void topk_small_batch_cluster_kernel(const __grid_constant__
 // Page-table entries a CTA stages in dynamic smem (16 KB); longer rows read the table in the epilogue.
 constexpr uint32_t kPtCap = 4096;
 
-SGL_DEVICE void cp_async_b32(int32_t* dst, const int32_t* src) {
-  const auto dst_smem = static_cast<uint32_t>(__cvta_generic_to_shared(dst));
-  asm volatile("cp.async.ca.shared.global [%0], [%1], 4;" ::"r"(dst_smem), "l"(src) : "memory");
-}
-
 SGL_DEVICE void cp_async_wait_all() {
   asm volatile("cp.async.wait_all;" ::: "memory");
 }
@@ -779,7 +776,7 @@ SGL_DEVICE bool stage_pages(const PageTransform& t, uint32_t seq_len, int32_t* s
   const uint32_t num_pages = (seq_len + (1u << t.page_bits) - 1) >> t.page_bits;
   if (num_pages > kPtCap) return false;
   for (uint32_t j = threadIdx.x; j < num_pages; j += kBlockSize) {
-    cp_async_b32(s_pages + j, t.page_table + j);
+    device::ptx::cp_async_ca_4B(device::ptx::to_shared(s_pages + j), t.page_table + j);
   }
   return true;
 }
