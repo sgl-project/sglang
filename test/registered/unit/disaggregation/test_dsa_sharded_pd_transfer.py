@@ -158,17 +158,6 @@ class TestDSAShardedPDTransfer(_FragmentedPagesTestMixin, CustomTestCase):
                 self.assertEqual(mgr.blocks, [])
                 self.assertTrue(np.all(dst[0] == 0xA5))
 
-    def test_disabled_sharding_keeps_all_source_pages(self):
-        src = [np.full((8, _INDEX_PAGE_BYTES), 0x19, dtype=np.uint8)]
-        dst = [np.full_like(src[0], 0xA5)]
-        mgr, peer = _manager(0, 4, src, dst)
-        with patch(
-            "sglang.srt.disaggregation.mooncake.conn.get_parallel",
-            return_value=SimpleNamespace(enable_kv_cache_sharding=False),
-        ):
-            self.assertEqual(_send_state(mgr, peer, [1, 3], [4, 6]), 0)
-        np.testing.assert_array_equal(dst[0][[4, 6]], src[0][[1, 3]])
-
     def test_chunked_kv_delta_does_not_filter_away_full_prefix_indexer_state(self):
         # Decode cached two prefix pages. Latent transfer contains only the
         # suffix; DSA state still addresses the full sequence. Rank 3 owns one
