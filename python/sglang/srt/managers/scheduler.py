@@ -378,6 +378,7 @@ from sglang.srt.models.unlimited_ocr_v2_support.decode_graph_io import (
 from sglang.srt.models.unlimited_ocr_v2_support.scheduler_runtime import (
     UocrSchedulerRuntime,
 )
+from sglang.srt.multimodal.mm_input_validation import resolve_mm_input_validator
 from sglang.srt.multimodal.token_space_mm_process.registry import (
     register_token_space_models,
 )
@@ -2848,6 +2849,7 @@ class Scheduler(
             rust_server_mode=envs.SGLANG_RUST_SERVER.get(),
             scripted_scheduler_hook=self.scripted_scheduler_hook,
             scheduler_stage_metrics=self.scheduler_stage_metrics,
+            mm_input_validator=resolve_mm_input_validator(self.model_config),
         )
 
     def init_dp_attn_adapter(self) -> None:
@@ -3866,10 +3868,12 @@ class Scheduler(
 
         if recv_req.return_routed_experts:
             error_msg = None
-            if recv_req.routed_experts_start_len < 0:
+            if recv_req.routed_experts_start_len == -1:
+                req.routed_experts_start_len = max(len(req.origin_input_ids) - 1, 0)
+            elif recv_req.routed_experts_start_len < 0:
                 error_msg = (
-                    f"{recv_req.routed_experts_start_len=} is lower than 0. "
-                    "Please use a non-negative routed_experts_start_len."
+                    f"{recv_req.routed_experts_start_len=} is lower than -1. "
+                    "Please use -1 or a non-negative routed_experts_start_len."
                 )
 
             if recv_req.routed_experts_start_len > len(req.origin_input_ids):
@@ -3975,6 +3979,7 @@ class Scheduler(
                     cache_salt=req.cache_salt,
                     storage_hit_end=storage_hit_end,
                     kv_hints=req.kv_hints,
+                    request_cache_salt=req._user_cache_salt,
                 )
 
     def _process_storage_prefetch_retries(self):

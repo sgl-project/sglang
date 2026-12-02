@@ -3,6 +3,8 @@ title: FLUX 3 Action
 metatags:
     description: "Deploy Black Forest Labs FLUX 3 Action robot policies (joint video + action flow matching) with SGLang's native multimodal_gen runtime."
 tag: WAM
+modalities: [action]
+use_cases: [robotics]
 ---
 
 ## 1. Model Introduction
@@ -167,7 +169,7 @@ PNG is lossless. Pixel lists (`image.tolist()`) are accepted too, but three 360x
 `wrist_image_left`, `exterior_image_1_left`, `exterior_image_2_left`), the state
 as `observation.state` and the instruction as `task` or `prompt`. The response
 carries the `[32, 8]` chunk as `actions`. Use the msgpack helpers from the
-[Pi0.5 page](/cookbook/vla/OpenPI/Pi0.5) to pack numpy arrays.
+[Pi0.5 page](/cookbook/diffusion/OpenPI/Pi0.5) to pack numpy arrays.
 
 ## 5. Accuracy
 

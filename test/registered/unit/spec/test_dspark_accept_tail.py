@@ -50,7 +50,7 @@ def _greedy_inputs():
 
 
 class TestAcceptTailParity(CustomTestCase):
-    def _run(self, simulated_correct_len, verify_lens):
+    def _run(self, simulated_num_correct_drafts, verify_lens):
         candidates, logits, prefix_lens = _greedy_inputs()
         draft_tokens = candidates[:, 1:].contiguous()
 
@@ -60,7 +60,7 @@ class TestAcceptTailParity(CustomTestCase):
             verify_num_draft_tokens=STRIDE,
             device="cpu",
             tp_sync=graph_sync,
-            simulated_correct_len=simulated_correct_len,
+            simulated_num_correct_drafts=simulated_num_correct_drafts,
         )
         epilogue._accept(
             candidates=candidates,
@@ -87,7 +87,7 @@ class TestAcceptTailParity(CustomTestCase):
             model_runner=None,
             kv_injector=None,
             tp_sync=eager_sync,
-            simulated_correct_len=simulated_correct_len,
+            simulated_num_correct_drafts=simulated_num_correct_drafts,
         )
         eager = executor.accept_and_finalize(
             folded_accept=False,
@@ -134,10 +134,10 @@ class TestAcceptTailParity(CustomTestCase):
         for simulated in (None, 1):
             for verify_lens in (None, ragged):
                 with self.subTest(simulated=simulated, ragged=verify_lens is not None):
-                    simulated_correct_len = (
+                    simulated_num_correct_drafts = (
                         None if simulated is None else torch.tensor([simulated])
                     )
-                    self._run(simulated_correct_len, verify_lens)
+                    self._run(simulated_num_correct_drafts, verify_lens)
 
 
 class TestNativeStaticCommit(CustomTestCase):

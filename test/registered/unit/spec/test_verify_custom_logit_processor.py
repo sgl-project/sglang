@@ -3,7 +3,7 @@
 import itertools
 import unittest
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import torch
 
@@ -12,6 +12,7 @@ from sglang.srt.sampling.custom_logit_processor import (
     ROW_PREFIX_KEY,
     CustomLogitProcessor,
 )
+from sglang.srt.sampling.host_verify_tree import HostVerifyTree
 from sglang.srt.sampling.sampling_batch_info import (
     ProcessorRows,
     SamplingBatchInfo,
@@ -19,10 +20,10 @@ from sglang.srt.sampling.sampling_batch_info import (
 )
 from sglang.srt.sampling.sampling_pipeline import VerifyStep
 from sglang.srt.sampling.verify_accept import BlockAccept, TreeAccept
+from sglang.srt.sampling.verify_rows import VerifyRows
 from sglang.srt.speculative import eagle_utils
 from sglang.srt.speculative.dspark_components.dspark_worker_v2 import DSparkWorkerV2
 from sglang.srt.speculative.eagle_worker_common import accept_draft_tree
-from sglang.srt.speculative.host_verify_tree import HostVerifyTree
 from sglang.srt.speculative.ngram_info import NgramVerifyInput
 from sglang.test.ci.ci_register import register_cuda_ci
 from sglang.test.test_utils import CustomTestCase
@@ -114,10 +115,10 @@ def _batch(processor, *, greedy, device):
     )
 
 
-def _verify(batch):
+def _verify(batch, verify_input):
     return VerifyStep(
         batch=batch,
-        facts=batch.sampling_info.facts,
+        rows=VerifyRows.tree(verify_input, full_mask=False),
         watermark=None,
     )
 
@@ -142,13 +143,21 @@ class TestFirstRowOnlyAccept(CustomTestCase):
         self.assertEqual(accept.accept_lens.tolist(), [3, 1, 3])
         self.assertEqual(accept.bonus_tokens.tolist(), [23, 31, 43])
         self.assertEqual(accept.new_seq_lens.tolist(), [13, 21, 33])
-        block_accept_lens = DSparkWorkerV2._block_accept_lens(
-            SimpleNamespace(_verify_epilogue=None),
+        self.assertEqual(cut.num_correct_drafts.tolist(), [2, 0, 2])
+        self.assertEqual(cut.cap_trim_lens.tolist(), [1, 0, 0])
+        estimator = Mock()
+        features = torch.zeros(3, 1)
+        DSparkWorkerV2._observe_acceptance(
+            SimpleNamespace(_acceptance_estimator=estimator, gamma=3),
+            features=features,
             accept=cut,
-            folded_accept=False,
-            bs=3,
+            layout=None,
         )
-        self.assertEqual(block_accept_lens.tolist(), [4, 1, 3])
+        estimator.observe.assert_called_once()
+        observed = estimator.observe.call_args.kwargs
+        self.assertIs(observed["features"], features)
+        self.assertEqual(observed["num_correct_drafts"].tolist(), [3, 0, 2])
+        self.assertEqual(observed["num_graded_drafts"].tolist(), [3, 3, 3])
 
     def test_first_row_only_tree_returns_a_new_accept_and_leaves_the_input(self):
         accept = TreeAccept(
@@ -232,16 +241,10 @@ class TestTreeVerifyCustomLogitProcessor(CustomTestCase):
                 logits_output = LogitsProcessorOutput(
                     next_token_logits=_logits(layout, 2, peak=50.0)
                 )
-                verify = _verify(batch)
                 verify_input = _verify_input(layout, kind=kind, bs=2)
+                verify = _verify(batch, verify_input)
                 logits, info = verify.adjust(
-                    logits_output,
-                    draft_tokens=verify_input.draft_token.reshape(
-                        -1, verify_input.draft_token_num
-                    ),
-                    verify_input=verify_input,
-                    host_tree=_host_tree(layout, 2),
-                    barrier=None,
+                    logits_output, host_tree=_host_tree(layout, 2), barrier=None
                 )
                 result = verify.commit(
                     accept_draft_tree(
