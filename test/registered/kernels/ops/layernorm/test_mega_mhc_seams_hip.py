@@ -81,6 +81,25 @@ class TestMegaMhcSeams(CustomTestCase):
                     )
                     _assert_seam_close((out.input.rows, out.stats), expected)
 
+    def _assert_passes_through(self, hc, state, extend=True):
+        streams = state.streams
+        out = mhc.mega_closed_seam(hc=hc, state=state, extend=extend)
+        self.assertIs(out, state)
+        self.assertIs(out.streams, streams)
+
+    def test_closed_seam_passes_a_pending_post_through(self):
+        """A post the fused HIP boundary left outstanding is not a residual to open."""
+        residual = torch.zeros(7, HC, H, device="cuda", dtype=torch.bfloat16)
+        pending = mhc.HcPending(
+            rows=residual[:, 0],
+            residual=residual,
+            post=torch.zeros(7, HC, device="cuda"),
+            comb=torch.zeros(7, HC, HC, device="cuda"),
+        )
+        self._assert_passes_through(
+            hc=_sublayer(seed=0), state=mhc.HcState(streams=pending)
+        )
+
 
 if __name__ == "__main__":
     unittest.main()
