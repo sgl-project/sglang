@@ -411,6 +411,7 @@ class OpenAIServingDecisions(OpenAIServingBase):
             temperature=temperature,
             return_token_logprobs=True,
             image_data=image_data if any(image_data) else None,
+            custom_labels=self.extract_custom_labels(raw_request),
         )
         return prompts, label_token_ids, result
 

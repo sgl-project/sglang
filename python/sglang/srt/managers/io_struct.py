@@ -1428,6 +1428,8 @@ class EmbeddingReqInput:
 
     # Priority for the request
     priority: Optional[int] = None
+    # For custom metric labels
+    custom_labels: Optional[Dict[str, str]] = None
 
     # The number of dimensions the resulting output embeddings should have. It is applicable for Matryoshka Embeddings.
     dimensions: Optional[int] = None
@@ -1645,6 +1647,7 @@ class EmbeddingReqInput:
                 positional_embed_overrides=self._get_positional_embed_overrides_item(i),
                 http_worker_ipc=self.http_worker_ipc,
                 priority=self.priority,
+                custom_labels=self.custom_labels,
                 embedding_truncate=self.embedding_truncate,
                 embedding_max_tokens=self.embedding_max_tokens,
                 embedding_add_special_tokens=self.embedding_add_special_tokens,
@@ -1682,6 +1685,7 @@ class EmbeddingReqInput:
                 positional_embed_overrides=self._get_positional_embed_overrides_item(i),
                 http_worker_ipc=self.http_worker_ipc,
                 priority=self.priority,
+                custom_labels=self.custom_labels,
                 embedding_truncate=self.embedding_truncate,
                 embedding_max_tokens=self.embedding_max_tokens,
                 embedding_add_special_tokens=self.embedding_add_special_tokens,
