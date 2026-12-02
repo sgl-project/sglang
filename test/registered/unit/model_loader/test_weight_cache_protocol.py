@@ -1044,6 +1044,42 @@ class TestOwnerPreparesTheConfigLikeTheEngine(CustomTestCase):
         External.__name__ = qwen4_exp.__name__
         self.assertFalse(builds(External, offload=True, layers=[1]))
 
+    def test_an_engram_model_is_identified_with_its_tokenizer(self):
+        from sglang.srt.model_executor.model_runner_components import load_model_utils
+
+        def prepare(tokenizer_path, layer_ids=(1,)):
+            model_config = SimpleNamespace(
+                hf_config=SimpleNamespace(architectures=["DeepseekV4ForCausalLM"]),
+                hf_text_config=SimpleNamespace(engram_layer_ids=list(layer_ids)),
+            )
+            offload = SimpleNamespace(ple_offload_embedding=False)
+            serving = SimpleNamespace(
+                tokenizer_path=tokenizer_path, tokenizer_mode="auto"
+            )
+            with (
+                mock.patch.object(
+                    load_model_utils,
+                    "get_exec",
+                    return_value=SimpleNamespace(offload=offload),
+                ),
+                mock.patch.object(
+                    load_model_utils, "get_serving", return_value=serving
+                ),
+                mock.patch.object(
+                    load_model_utils,
+                    "get_model",
+                    return_value=SimpleNamespace(revision="r1"),
+                ),
+            ):
+                load_model_utils.prepare_model_config_for_construction(
+                    model_config, is_draft_worker=False, device="cpu"
+                )
+            return getattr(model_config.hf_text_config, "engram_tokenizer", None)
+
+        self.assertEqual(prepare("/tokenizers/a"), ["/tokenizers/a", "r1", "auto"])
+        self.assertNotEqual(prepare("/tokenizers/a"), prepare("/tokenizers/b"))
+        self.assertIsNone(prepare("/tokenizers/a", layer_ids=()))
+
     def test_the_engine_and_the_daemon_prepare_before_identifying(self):
         from sglang.srt.model_executor.model_runner_components import load_model_utils
 
