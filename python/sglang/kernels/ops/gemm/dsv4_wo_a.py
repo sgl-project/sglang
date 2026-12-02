@@ -8,6 +8,87 @@ from sglang.kernels.ops.quantization.mxfp8_epilogue import ue8m0_scale
 
 
 @triton.jit
+def _wo_a_bf16_prefill_kernel(
+    X,
+    W,
+    Y,
+    M: tl.constexpr,
+    G: tl.constexpr,
+    R: tl.constexpr,
+    D: tl.constexpr,
+    XM: tl.constexpr,
+    XG: tl.constexpr,
+    BM: tl.constexpr,
+    BN: tl.constexpr,
+    BK: tl.constexpr,
+):
+    tile = tl.program_id(0)
+    group = tl.program_id(1)
+    tiles_n = tl.cdiv(R, BN)
+    rows = (tile // tiles_n) * BM + tl.arange(0, BM)
+    cols = (tile % tiles_n) * BN + tl.arange(0, BN)
+    kk = tl.arange(0, BK)
+    acc = tl.zeros((BM, BN), tl.float32)
+    for start in range(tl.cdiv(D, BK)):
+        k = start * BK + kk
+        x = tl.load(
+            X + rows[:, None] * XM + group * XG + k[None, :],
+            (rows[:, None] < M) & (k[None, :] < D),
+            0,
+        )
+        w = tl.load(
+            W + (group * R + cols[None, :]) * D + k[:, None],
+            (cols[None, :] < R) & (k[:, None] < D),
+            0,
+        )
+        acc = tl.dot(x, w, acc)
+    tl.store(
+        Y + (rows[:, None] * G + group) * R + cols[None, :],
+        acc.to(tl.bfloat16),
+        (rows[:, None] < M) & (cols[None, :] < R),
+    )
+
+
+def wo_a_bf16_prefill(x: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
+    """Hopper BF16 ``einsum('tgd,grd->tgr', x, weight)`` for one or two groups.
+
+    Each group uses the same GEMM tiles and accumulation order. The input may
+    have strided token/group axes; its K axis and the weights must be contiguous.
+    The output is contiguous token-major BF16.
+    """
+    assert x.ndim == weight.ndim == 3
+    m, groups, dim = x.shape
+    assert groups in (1, 2) and weight.shape[0] == groups
+    assert weight.shape[2] == dim and dim > 0 and weight.shape[1] > 0
+    assert x.dtype == weight.dtype == torch.bfloat16
+    assert x.is_cuda and x.device == weight.device
+    assert x.stride(2) == 1 and weight.is_contiguous()
+    rows = weight.shape[1]
+    result = torch.empty((m, groups, rows), dtype=x.dtype, device=x.device)
+    if m == 0:
+        return result
+    # Fixed tiling keeps arithmetic independent of the local group count.
+    bm = bn = bk = 64
+    _wo_a_bf16_prefill_kernel[(triton.cdiv(m, bm) * triton.cdiv(rows, bn), groups)](
+        x,
+        weight,
+        result,
+        m,
+        groups,
+        rows,
+        dim,
+        x.stride(0),
+        x.stride(1),
+        bm,
+        bn,
+        bk,
+        num_warps=4,
+        num_stages=3,
+    )
+    return result
+
+
+@triton.jit
 def _wo_a_bf16_gemv_kernel(X, W, Y, R: tl.constexpr, D: tl.constexpr, BN: tl.constexpr):
     group = tl.program_id(1)
     rows = tl.program_id(0) * BN + tl.arange(0, BN)

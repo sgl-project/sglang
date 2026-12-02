@@ -38,6 +38,7 @@ from sglang.kernels.ops.attention.dsv4.wo_a import (
 from sglang.kernels.ops.attention.flash_mla_sm120 import SM120_DECODE_MAX_TOKENS
 from sglang.kernels.ops.gemm.dsv4_wo_a import (
     wo_a_bf16_gemv,
+    wo_a_bf16_prefill,
     wo_a_bf16_small_batch,
     wo_a_bf16_small_batch_mxfp8,
 )
@@ -620,22 +621,17 @@ def _apply_wo_a_bf16_matmul(
         fast_path
         and _is_cuda
         and is_prefill
+        and envs.SGLANG_ENABLE_DSV41_WOA_TP_ALIGNMENT.get()
         and get_platform().is_sm90
-        and o.shape[1:] == (2, 4096)
-        and wo_a.shape == (2, 1024, 4096)
+        and o.shape[1] in (1, 2)
+        and o.shape[2] == 4096
+        and wo_a.shape == (o.shape[1], 1024, 4096)
         and o.dtype == wo_a.dtype == torch.bfloat16
+        and o.stride(2) == 1
+        and wo_a.is_contiguous()
     ):
-        # Match TP8's single-group contraction: a two-group cuBLAS GEMM
-        # can use a different accumulation path on Hopper.
-        return torch.cat(
-            [
-                torch.einsum(
-                    "tgd,grd->tgr", o[:, g : g + 1].contiguous(), wo_a[g : g + 1]
-                )
-                for g in range(2)
-            ],
-            dim=1,
-        )
+        # Both TP4 and TP8 use the same independent per-group computation.
+        return wo_a_bf16_prefill(o, wo_a)
     return torch.einsum("tgd,grd->tgr", o, wo_a)
 
 

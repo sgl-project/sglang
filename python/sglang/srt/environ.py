@@ -2181,6 +2181,8 @@ class Envs:
     SGLANG_DSV4_FP4_EXPERTS = EnvBool(True)
     # Set True to dequantize the FP4 experts to FP8 at runtime
     SGLANG_DSV4_FP4_DEQUANT = EnvBool(False)
+    # Use a shared Hopper prefill WoA GEMM to align TP4 and TP8 arithmetic.
+    SGLANG_ENABLE_DSV41_WOA_TP_ALIGNMENT = EnvBool(False)
     # DeepSeek-V4 default when a request carries no reasoning_effort: a
     # deepseek-recipe tier name; unset -> deepseek-recipe's default.
     SGLANG_DSV4_REASONING_EFFORT = EnvStr("")

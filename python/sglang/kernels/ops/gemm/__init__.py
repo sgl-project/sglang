@@ -518,6 +518,14 @@ register_kernel(
 )
 register_kernel(
     KernelSpec(
+        op="gemm.wo_a_bf16_prefill",
+        backend=KernelBackend.TRITON,
+        target="sglang.kernels.ops.gemm.dsv4_wo_a:wo_a_bf16_prefill",
+        capabilities=_SM90,
+    )
+)
+register_kernel(
+    KernelSpec(
         op="gemm.wo_a_bf16_gemv",
         backend=KernelBackend.TRITON,
         target="sglang.kernels.ops.gemm.dsv4_wo_a:wo_a_bf16_gemv",
