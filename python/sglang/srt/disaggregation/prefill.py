@@ -1868,11 +1868,11 @@ class SchedulerDisaggregationPrefillMixin:
                     len(req.origin_input_ids),
                 )
             elif computed:
-                # Under PP this chunk's own microbatch forward may still be
-                # writing it: the loop processes that result later, and this
-                # send reads its indices on schedule_stream.
-                if get_schedule().runs_ahead_of_forwards:
-                    self.fence_next_send_on_launched_forwards(req)
+                if get_parallel().pp_size > 1:
+                    # The loop processes this chunk's microbatch result later,
+                    # so its forward may still be writing the KV: the transfer
+                    # worker waits on the loop's event for its newest launch.
+                    req.disagg_kv_sender._next_send_wait_event = self.launch_event
                 self.send_kv(req)
 
             if self.chunked_req is not None:
@@ -1921,20 +1921,15 @@ class SchedulerDisaggregationPrefillMixin:
             return
         # Early-send issues the KV read before this step's forward is enqueued,
         # but under overlap scheduling the PRIOR step's prefill forward may still
-        # be writing these prefix pages on forward_stream. (Under PP this runs
-        # inside forward_stream_ctx, so the send's own index copy already
-        # follows every earlier forward.)
+        # be writing these prefix pages on forward_stream: the transfer worker
+        # waits on an event recorded behind it. (Under PP this runs inside
+        # forward_stream_ctx, so the send's own index copy already follows
+        # every earlier forward.)
         if get_schedule().launches_before_result:
-            self.fence_next_send_on_launched_forwards(req)
+            ev = self.device_module.Event()
+            ev.record(self.forward_stream)
+            req.disagg_kv_sender._next_send_wait_event = ev
         self.send_kv(req, end_idx=cached_end)
-
-    def fence_next_send_on_launched_forwards(self: Scheduler, req: Req) -> None:
-        """Make the transfer worker wait, before it reads the source KV of
-        `req`'s next send, until every forward launched so far on this rank
-        has finished writing."""
-        ev = self.device_module.Event()
-        ev.record(self.forward_stream)
-        req.disagg_kv_sender._next_send_wait_event = ev
 
     def send_kv(self, req: Req, end_idx: Optional[int] = None) -> None:
         """Send the request's KV computed so far, or up to end_idx. The send that
