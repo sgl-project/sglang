@@ -254,6 +254,7 @@ def joint_top_k_top_p_case(request):
         facts=SamplingFacts(need_top_k=True, need_top_p=True),
         top_ks=torch.tensor([4], dtype=torch.int32, device="cuda"),
         top_ps=torch.tensor([0.82], device="cuda"),
+        sampling_seeds=None,
     )
     expected_probs = torch.zeros_like(original_probs)
     expected_probs[0, :4] = original_probs[0, :4] / original_probs[0, :4].sum()
