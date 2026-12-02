@@ -221,10 +221,10 @@ def _validate_prefill_complete(server_args: ServerArgs) -> None:
         unsupported.append("aggregated serving")
     if cfg.disaggregation_transfer_backend != "mooncake":
         unsupported.append("transfer backends other than Mooncake")
-    if cfg.pp_size != 1 or cfg.attn_cp_size != 1 or cfg.dcp_size != 1:
-        unsupported.append("pipeline or attention context parallelism")
-    if cfg.tp_size != cfg.attn_dp_size:
-        unsupported.append("attention tensor parallelism greater than one")
+    if cfg.attn_cp_size != 1:
+        unsupported.append("attention context parallelism")
+    if cfg.disaggregation_mode == "decode" and cfg.pp_size != 1:
+        unsupported.append("decode pipeline parallelism")
     if cfg.decoupled_spec_role != "null":
         unsupported.append("decoupled speculation")
     if cfg.enable_pd_role_switch:
