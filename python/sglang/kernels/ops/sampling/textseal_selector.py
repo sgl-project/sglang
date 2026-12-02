@@ -842,7 +842,9 @@ def _watermark_pivot_stats_kernel(
         cfg_row = row // ROWS_PER_CONFIG
         temp = tl.load(temperatures + cfg_row).to(tl.float32)
         inv_t = tl.where(temp > 0.0, 1.0 / temp, 1.0)
-        _, ok, sc, _ = _load_scaled_u(logits, row, split, inv_t, vocab_size, BLOCK_SIZE)
+        offs_s, ok, sc, _uv_s = _load_scaled_u(
+            logits, row, split, inv_t, vocab_size, BLOCK_SIZE
+        )
         smax = tl.max(sc, axis=0)
         smax_safe = tl.where(smax > -float("inf"), smax, 0.0)
         smax_u = tl.where(smax > -float("inf"), _f2u(smax), tl.full((), 0, tl.uint32))
@@ -959,7 +961,7 @@ def _watermark_pivot_search_kernel(
                         .to(tl.int64)
                     )
                     if smax_u_i > lo:
-                        _, ok, sc, uv = _load_scaled_u(
+                        offs_lo, ok, sc, uv = _load_scaled_u(
                             logits, row, s_idx, inv_t, vocab_size, BLOCK_SIZE
                         )
                         ab = ok & (uv > lo)
@@ -967,7 +969,7 @@ def _watermark_pivot_search_kernel(
                         m_lo += tl.sum(tl.where(ab, tl.exp(sc - row_max), 0.0), axis=0)
                 if not ((c_lo < eff_k) & (m_lo <= p_lim)):
                     # 4-way (3-pivot) search: invariant too_high(hi)=True, too_high(lo)=False.
-                    for _ in range(16):
+                    for _iter in range(16):
                         if hi - lo > 1:
                             span = hi - lo
                             p1 = lo + span // 4
@@ -986,7 +988,7 @@ def _watermark_pivot_search_kernel(
                                     .to(tl.int64)
                                 )
                                 if smax_u_i > lo:
-                                    _, ok, sc, uv = _load_scaled_u(
+                                    offs_p, ok, sc, uv = _load_scaled_u(
                                         logits,
                                         row,
                                         s_idx,
@@ -1029,7 +1031,7 @@ def _watermark_pivot_search_kernel(
                                 .to(tl.int64)
                             )
                             if smax_u_i >= hi:
-                                _, ok, sc, uv = _load_scaled_u(
+                                offs_f, ok, sc, uv = _load_scaled_u(
                                     logits, row, s_idx, inv_t, vocab_size, BLOCK_SIZE
                                 )
                                 st, eq = ok & (uv > hi), ok & (uv == hi)
@@ -1060,7 +1062,7 @@ def _watermark_pivot_search_kernel(
                                     .to(tl.int64)
                                 )
                                 if (smax_u_i >= hi) & (seen < rem):
-                                    offs, ok, _, uv = _load_scaled_u(
+                                    offs_t, ok, sc_t, uv = _load_scaled_u(
                                         logits,
                                         row,
                                         s_idx,
@@ -1075,7 +1077,7 @@ def _watermark_pivot_search_kernel(
                                         found = tl.min(
                                             tl.where(
                                                 eq & (cs == (rem - seen)),
-                                                offs.to(tl.int32),
+                                                offs_t.to(tl.int32),
                                                 vocab_size,
                                             ),
                                             axis=0,
