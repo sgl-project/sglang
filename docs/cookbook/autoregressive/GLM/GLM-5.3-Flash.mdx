@@ -2,6 +2,7 @@
 title: GLM-5.3-Flash
 description: "Deploy GLM-5.3-Flash with SGLang using recipes for H100, H200, B200, B300, GB200, GB300, MI300X, MI325X, MI355X, and TPU7x, with MTP and multimodal serving, plus Ascend A3 and 950PR/DT series NPU recipes."
 tag: NEW
+modalities: [text]
 ---
 
 ## Deployment

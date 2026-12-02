@@ -232,6 +232,7 @@ class TestOptimisticPrefillCacheOwnership(unittest.TestCase):
             priority=3,
             extra_key=None,
             cache_salt=None,
+            _user_cache_salt=None,
             kv_rotation_base=None,
             last_node=object(),
             swa_branching_seqlen=None,
@@ -857,6 +858,7 @@ class TestCommonKVManagerPrefillRecompute(unittest.TestCase):
         mgr.waiting_timeout = 300
         mgr.failure_records = {}
         mgr.failure_lock = threading.Lock()
+        mgr.request_status = {}
         # Only the attn-tp/attn-cp group leader on the first PP stage issues the
         # single rebootstrap /generate; default the mock manager to that leader.
         mgr.attn_tp_rank = 0
