@@ -145,9 +145,16 @@ class ShardStore:
 
     def enable_sm_gather(self, mode, num_ctas: int) -> bool:
         """Use SM fabric gather (TMA/vector) for 1D-only stores on a shared DWDP stream."""
+        from sglang.kernels.ops.communication.dwdp_fabric_gather import (
+            can_use_dwdp_fabric_gather,
+        )
+
         if mode is None or not self._all_1d:
             return False
-        if any(gt is None or gt[0].numel() > 128 for gt in self._gather_tensors):
+        if any(
+            gt is None or not can_use_dwdp_fabric_gather(mode, gt[0].numel(), True)
+            for gt in self._gather_tensors
+        ):
             return False
         self._gather_mode = mode
         self._gather_ctas = num_ctas

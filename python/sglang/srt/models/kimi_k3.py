@@ -853,21 +853,6 @@ class KimiK3MoE(nn.Module):
             self.routed_expert_up_proj = None
 
         self._latent_dwdp = False
-        if (
-            self.use_latent_moe
-            and kda_dwdp is not None
-            and kda_dwdp.latent is not None
-            and kda_dwdp.latent.can_bind_replicated(
-                self.routed_expert_down_proj, self.routed_expert_up_proj
-            )
-        ):
-            kda_dwdp.latent.bind_replicated_pair(
-                layer_idx,
-                owner=self,
-                proj_a=self.routed_expert_down_proj,
-                proj_b=self.routed_expert_up_proj,
-            )
-            self._latent_dwdp = True
 
         # Static eligibility for fusing the latent all-reduce with the RMSNorm
         # epilogue (SGLANG_K3_AR_FUSION): kernel needs latent == NORM_DIM and
@@ -916,11 +901,9 @@ class KimiK3MoE(nn.Module):
         cuda graph capture); only plain bf16/fp16 dense weights are merged —
         quantized or mixed-dtype checkpoints keep the unfused path.
         """
-        if (
-            not self.use_latent_moe
-            or getattr(self, "_latent_dwdp", False)
-            or get_parallel().dwdp_size > 1
-        ):
+        # Skip merging when latent down_proj lives in rotating DWDP gather slots
+        # (prefill-only path where weights cannot be frozen into a static _front_w).
+        if not self.use_latent_moe or self._latent_dwdp or get_parallel().dwdp_size > 1:
             return
         # These merged layouts feed CUDA and ROCm fused front kernels. Keeping the
         # regular parameters on other devices avoids a large transient copy
@@ -2951,17 +2934,6 @@ class KimiK3MLAAttention(DeepseekV2AttentionMLA):
                 parallel_group="attn_tp",
                 prefix=f"{prefix}.g_proj",
             )
-        if (
-            kda_dwdp is not None
-            and kda_dwdp.mla is not None
-            and kda_dwdp.mla.can_bind_pair(getattr(self, "q_b_proj", None), self.o_proj)
-        ):
-            kda_dwdp.mla.bind_pair(
-                layer_idx,
-                owner=self,
-                in_proj=self.q_b_proj,
-                out_proj=self.o_proj,
-            )
         if self.use_output_gate:
             # Output gate multiplies the TP-local attention output right
             # before o_proj; o_proj is invoked deep inside
@@ -3368,9 +3340,7 @@ class KimiK3DecoderLayer(nn.Module):
         # Only drain in-flight DWDP gathers before MLP when the layer actually runs
         # NVLink EP all-to-all; dense MLP layers (layer 0) and non-a2a configs let
         # gathers overlap through MLP.
-        self._kda_dwdp_drain_before_mlp = self._is_moe_layer and getattr(
-            self.mlp, "_ep_a2a", False
-        )
+        self._kda_dwdp_drain_before_mlp = self._is_moe_layer and _uses_ep_a2a()
         self._declare_stages(config, layer_idx, attn_bank)
 
     def _declare_stages(self, config, layer_idx, attn_bank):
@@ -3662,6 +3632,44 @@ class KimiK3LinearModel(nn.Module):
             first_layer = self.layers[self.start_layer]
             first_layer.next_full_attention_layer_id = local_full_layers[0]
         if self.kda_dwdp is not None:
+            # Decide optional family eligibility once across all layers of the family
+            # so mixed-quantization checkpoints skip the family cleanly rather than
+            # binding a subset of layers and failing map_shards.
+            if self.kda_dwdp.latent is not None and all(
+                self.kda_dwdp.latent.can_bind_replicated(
+                    self.layers[li].mlp.routed_expert_down_proj,
+                    self.layers[li].mlp.routed_expert_up_proj,
+                )
+                for li in self.kda_dwdp.latent.layers
+            ):
+                for li in self.kda_dwdp.latent.layers:
+                    mlp = self.layers[li].mlp
+                    self.kda_dwdp.latent.bind_replicated_pair(
+                        li,
+                        owner=mlp,
+                        proj_a=mlp.routed_expert_down_proj,
+                        proj_b=mlp.routed_expert_up_proj,
+                    )
+                    mlp._latent_dwdp = True
+            if (
+                self.kda_dwdp.mla is not None
+                and config.q_lora_rank is not None
+                and all(
+                    self.kda_dwdp.mla.can_bind_pair(
+                        self.layers[li].self_attn.q_b_proj,
+                        self.layers[li].self_attn.o_proj,
+                    )
+                    for li in self.kda_dwdp.mla.layers
+                )
+            ):
+                for li in self.kda_dwdp.mla.layers:
+                    attn = self.layers[li].self_attn
+                    self.kda_dwdp.mla.bind_pair(
+                        li,
+                        owner=attn,
+                        in_proj=attn.q_b_proj,
+                        out_proj=attn.o_proj,
+                    )
             self.kda_dwdp.build()
         if _is_gfx95:
             link_hip_paths(self)

@@ -1,8 +1,9 @@
 """DWDP for Kimi-K3 dense weights (KDA, MLA, shared experts, latent projections; ``--kda-dwdp-size N``).
 
-Each group rank keeps 1/N of every sharded layer's weights; a layer's full weights are
-gathered into a rotating slot by copy-engine peer pulls on a shared multi-stream CE pool
-before it runs.
+Each group rank keeps 1/N of every sharded layer's weights; before a layer runs, its full
+weights are gathered into a rotating slot via copy-engine peer pulls on a shared
+multi-stream CE pool in standalone mode, or via Expert DWDP's FIFO stream and SM fabric
+gather kernel in attached Full DWDP mode (``--dwdp-size > 1``).
 """
 
 from __future__ import annotations
@@ -20,6 +21,7 @@ from sglang.srt.layers.communication.kda_dwdp.layout import (
 )
 from sglang.srt.layers.communication.kda_dwdp.prefetch import SlotPrefetcher
 from sglang.srt.layers.communication.kda_dwdp.store import ShardStore
+from sglang.srt.layers.linear import MergedColumnParallelLinear
 from sglang.srt.layers.quantization.unquant import UnquantizedLinearMethod
 from sglang.srt.model_executor.runner_backend_utils.breakable_cuda_graph.breakable_cuda_graph import (
     eager_on_graph,
@@ -112,7 +114,11 @@ class DwdpWeights:
                 proj.quant_method, UnquantizedLinearMethod
             ):
                 return False
-        in_blocks = len(in_proj.output_sizes) if hasattr(in_proj, "output_sizes") else 1
+        in_blocks = (
+            len(in_proj.output_sizes)
+            if isinstance(in_proj, MergedColumnParallelLinear)
+            else 1
+        )
         if in_proj.weight.shape[0] % (in_blocks * self._group_size) != 0:
             return False
         if (
@@ -131,7 +137,7 @@ class DwdpWeights:
                 )
         u = self._unit_index[layer_idx]
         in_w, out_w = in_proj.weight, out_proj.weight
-        is_merged = hasattr(in_proj, "output_sizes")
+        is_merged = isinstance(in_proj, MergedColumnParallelLinear)
         in_blocks = len(in_proj.output_sizes) if is_merged else 1
         # Row-shard out_proj when rows divide group_size so every gather op is 1D
         # contiguous (zero cuMemcpy2DAsync, and compatible with 1D SM TMA gather).
@@ -329,10 +335,9 @@ class KdaDwdp:
         group_size: int,
         kda_layers: Sequence[int],
         shared_expert_layers: Sequence[int],
+        num_model_layers: int,
         mla_layers: Sequence[int] = (),
         latent_layers: Sequence[int] = (),
-        num_model_layers: Optional[int] = None,
-        num_copy_streams: int = DEFAULT_NUM_COPY_STREAMS,
         dummy_load: bool,
     ):
         par = get_parallel()
@@ -346,21 +351,11 @@ class KdaDwdp:
         # Shared multi-stream CE pool across all families so both copy engines stay busy
         # through the entire per-layer gather without adding extra HBM contention.
         self._streams = [
-            torch.cuda.Stream(device=device) for _ in range(max(1, num_copy_streams))
+            torch.cuda.Stream(device=device) for _ in range(DEFAULT_NUM_COPY_STREAMS)
         ]
-        all_layers = [
-            *kda_layers,
-            *shared_expert_layers,
-            *mla_layers,
-            *latent_layers,
-        ]
-        total_layers = (
-            num_model_layers
-            if num_model_layers is not None
-            else (max(all_layers) + 1 if all_layers else 0)
-        )
+        self._attached_expert_dwdp = False
         common = dict(
-            num_model_layers=total_layers,
+            num_model_layers=num_model_layers,
             group=groups[my_group],
             group_rank=group_rank,
             group_size=group_size,
@@ -429,9 +424,27 @@ class KdaDwdp:
     def needs_layer_hook(self, layer_idx: int) -> bool:
         return any(w.needs_layer_hook(layer_idx) for w in self._families)
 
+    def _maybe_attach_expert_dwdp(self) -> None:
+        if self._attached_expert_dwdp:
+            return
+        self._attached_expert_dwdp = True
+        if get_parallel().dwdp_size <= 1:
+            return
+        from sglang.srt.layers.moe.dwdp import get_global_dwdp_manager
+
+        dwdp_mgr = get_global_dwdp_manager()
+        if dwdp_mgr is not None and dwdp_mgr.copy_stream is not None:
+            self.attach_to_expert_dwdp(
+                dwdp_mgr.copy_stream,
+                dwdp_mgr.gather_mode,
+                dwdp_mgr.gather_ctas,
+            )
+
     # Eager breaks, so a gather may stay in flight across captured prefill graph segments.
     @eager_on_graph
     def on_layer_start(self, layer_idx: int) -> None:
+        if not self._attached_expert_dwdp:
+            self._maybe_attach_expert_dwdp()
         for w in self._families:
             if w.needs_layer_hook(layer_idx):
                 w.on_layer_start(layer_idx)
@@ -448,9 +461,3 @@ class KdaDwdp:
         else:
             for w in self._families:
                 w.clear_issued()
-
-    # Backward-compatible alias for draining in-flight gathers.
-    @eager_on_graph
-    def wait_issued(self) -> None:
-        for w in self._families:
-            w.wait_issued()

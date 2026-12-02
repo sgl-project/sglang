@@ -12,6 +12,11 @@ if TYPE_CHECKING:
     from tvm_ffi.module import Module
 
 
+# Mirrors kDwdpMaxOps and kDwdpTmaStages * kDwdpTmaTileBytes in dwdp_fabric_gather.cuh.
+MAX_GATHER_OPS = 128
+TMA_SMEM_BYTES = 4 * 48 * 1024
+
+
 class DwdpGatherMode(Enum):
     """Mirrors ``sglang::DwdpGatherMode`` in ``communication/dwdp_fabric_gather.cuh``."""
 
@@ -19,12 +24,30 @@ class DwdpGatherMode(Enum):
     VECTOR = "VECTOR"
 
 
+def can_use_dwdp_fabric_gather(
+    mode: DwdpGatherMode,
+    num_ops: int,
+    all_16b_aligned: bool = True,
+) -> bool:
+    """Return whether ``dwdp_fabric_gather`` admits ``mode`` on the current device."""
+    if not all_16b_aligned or num_ops <= 0 or num_ops > MAX_GATHER_OPS:
+        return False
+    if mode is DwdpGatherMode.TMA:
+        arch = current_arch()
+        return arch.is_sm_at_least(9) and arch.smem_per_block_optin >= TMA_SMEM_BYTES
+    return True
+
+
 @cache_once
 def _jit_dwdp_fabric_gather_module(mode: DwdpGatherMode) -> Module:
-    if mode is DwdpGatherMode.TMA and not current_arch().is_sm_at_least(9):
-        raise RuntimeError(
-            "dwdp_fabric_gather TMA mode requires SM90 (Hopper) or later"
-        )
+    if mode is DwdpGatherMode.TMA:
+        arch = current_arch()
+        if not arch.is_sm_at_least(9) or arch.smem_per_block_optin < TMA_SMEM_BYTES:
+            raise RuntimeError(
+                "dwdp_fabric_gather TMA mode requires SM90+ with at least "
+                f"{TMA_SMEM_BYTES} B opt-in shared memory per block "
+                f"(got {arch.smem_per_block_optin} B)"
+            )
     args = make_cpp_args(mode.name)
     return load_jit(
         "dwdp_fabric_gather",

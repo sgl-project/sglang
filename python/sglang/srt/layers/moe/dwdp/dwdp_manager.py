@@ -29,13 +29,13 @@ _EXPERT_WEIGHT_NAMES = (
     "w13_weight",
     "w2_weight",
 )
-# Per-expert scale tensors (e.g. MXFP4 / FP4 block scales) can be tens of GBs
-# across all MoE layers; prefetch them via VMM alongside weights when present.
+# Blockwise per-expert scale tensors (3D+, e.g. MXFP4/FP4 [E, N, K/32]) can be
+# tens of GBs across all MoE layers; prefetch them via VMM alongside weights,
+# while keeping 1D/2D per-expert or per-channel scales all-gathered once.
 _EXPERT_SCALE_NAMES = (
     "w13_weight_scale",
     "w2_weight_scale",
 )
-_PREFETCH_SCALE_MIN_BYTES = 8 * 1024 * 1024  # 8 MB total/layer across all experts
 
 
 class DwdpManager:
@@ -86,20 +86,19 @@ class DwdpManager:
         local_params = {}
         prefetched_names: List[str] = list(_EXPERT_WEIGHT_NAMES)
         _, first_experts = moe_layers[0]
+        first_params = first_experts._parameters
         for sname in _EXPERT_SCALE_NAMES:
-            sparam = getattr(first_experts, sname, None)
+            sparam = first_params.get(sname)
             if (
-                isinstance(sparam, torch.Tensor)
-                and sparam.ndim > 0
+                sparam is not None
+                and sparam.ndim >= 3
                 and sparam.shape[0] == self.layout.num_experts_per_worker
-                and sparam.numel() * sparam.element_size() * self.dwdp_size
-                >= _PREFETCH_SCALE_MIN_BYTES
             ):
                 prefetched_names.append(sname)
 
         for li, experts in moe_layers:
             for wname in prefetched_names:
-                local_params[(li, wname)] = getattr(experts, wname).data
+                local_params[(li, wname)] = experts._parameters[wname].data
         layer_weight_specs = build_layer_weight_specs(
             local_params, self.layout.num_routed_experts
         )
@@ -147,8 +146,10 @@ class DwdpManager:
         # Now that layer.num_local_experts == num_routed and weights point to full
         # composite tensors, ensure any pre-reserved trtllm-gen MXFP4 workspace is
         # large enough for the expanded local expert count.
-        qm = getattr(first_experts, "quant_method", None)
-        if qm is not None and hasattr(qm, "flashinfer_mxfp4_moe_precision"):
+        from sglang.srt.layers.quantization.mxfp4 import Mxfp4MoEMethod
+
+        qm = first_experts.quant_method
+        if isinstance(qm, Mxfp4MoEMethod):
             from sglang.srt.layers.moe.moe_runner.flashinfer_trtllm import (
                 _MXFP4_MOE_WORKSPACE,
                 reserve_trtllm_mxfp4_moe_workspace,
@@ -163,25 +164,29 @@ class DwdpManager:
                     precision=qm.flashinfer_mxfp4_moe_precision,
                 )
 
-        # In attached Full DWDP mode (both --dwdp-size and --kda-dwdp-size active),
-        # share the expert prefetch FIFO copy stream & SM TMA gather with KdaDwdp
-        # so dense gathers execute in deadline order without competing asynchronously
-        # on NVLink against expert prefetches.
-        inner = (
-            model.language_model
-            if hasattr(model, "language_model") and model.language_model is not None
-            else model
-        )
-        decoder = inner.model if hasattr(inner, "model") else inner
-        kda_dwdp = getattr(decoder, "kda_dwdp", None)
-        if kda_dwdp is not None and hasattr(kda_dwdp, "attach_to_expert_dwdp"):
-            kda_dwdp.attach_to_expert_dwdp(
-                self._weight_manager.copy_stream,
-                self._weight_manager.gather_mode,
-                self._weight_manager.gather_ctas,
-            )
-
         logger.info("DWDP setup complete.")
+
+    @property
+    def copy_stream(self) -> Optional[torch.cuda.Stream]:
+        return (
+            self._weight_manager.copy_stream
+            if self._weight_manager is not None
+            else None
+        )
+
+    @property
+    def gather_mode(self):
+        return (
+            self._weight_manager.gather_mode
+            if self._weight_manager is not None
+            else None
+        )
+
+    @property
+    def gather_ctas(self) -> int:
+        return (
+            self._weight_manager.gather_ctas if self._weight_manager is not None else 0
+        )
 
     def prefetch_first_layers(self) -> None:
         if self._weight_manager is not None:
@@ -202,9 +207,10 @@ class DwdpManager:
 
     @staticmethod
     def _collect_moe_layers(model: nn.Module) -> List[Tuple[int, FusedMoE]]:
-        if hasattr(model, "language_model") and model.language_model is not None:
-            model = model.language_model
-        decoder = model.model if hasattr(model, "model") else model
+        lang_model = model._modules.get("language_model")
+        if lang_model is not None:
+            model = lang_model
+        decoder = model._modules.get("model") or model
         moe_layers = []
         for layer_idx, layer in enumerate(decoder.layers):
             experts = next(

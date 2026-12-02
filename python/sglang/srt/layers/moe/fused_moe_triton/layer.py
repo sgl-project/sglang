@@ -744,7 +744,9 @@ class FusedMoE(torch.nn.Module):
         """Expert-sharded side tensors (dim0 == num_local_experts): quant
         scales, alphas, biases. Excludes the main w13/w2 expert weights (and any
         explicitly excluded tensors already handled via VMM prefetch)."""
-        excluded = set(exclude) if exclude is not None else {"w13_weight", "w2_weight"}
+        excluded = {"w13_weight", "w2_weight"}
+        if exclude is not None:
+            excluded |= set(exclude)
         found: Dict[str, torch.Tensor] = {}
         for name, param in self._parameters.items():
             if param is not None:

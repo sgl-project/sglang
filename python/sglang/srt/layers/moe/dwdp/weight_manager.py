@@ -9,40 +9,37 @@ from typing import Dict, List, Optional, Tuple
 
 import torch
 
+from sglang.kernels.ops.communication.dwdp_fabric_gather import (
+    DwdpGatherMode,
+    can_use_dwdp_fabric_gather,
+)
 from sglang.srt.environ import envs
 from sglang.srt.layers.moe.dwdp.layout import PeerRanges
 from sglang.srt.layers.moe.dwdp.weight_buffer import WeightBuffer
 
 logger = logging.getLogger(__name__)
 
-_MAX_GATHER_OPS = 128
-# Matches kDwdpTmaStages (4) * kDwdpTmaTileBytes (48 KiB) in dwdp_fabric_gather.cuh.
-_TMA_SMEM_BYTES = 4 * 48 * 1024
+_VALID_COPY_MODES = ("ce", "tma", "vector")
 
 
 def _resolve_gather_config(num_ops: int, all_16b_aligned: bool):
-    """Pick DWDP transfer backend: SM TMA gather (default on SM90+), vector, or CE."""
+    """Pick DWDP transfer backend: copy engines ("ce", default), SM TMA, or vector."""
     req = envs.SGLANG_DWDP_COPY_MODE.get().strip().lower()
-    ctas = envs.SGLANG_DWDP_GATHER_CTAS.get()
-    if req == "ce" or num_ops == 0 or num_ops > _MAX_GATHER_OPS or not all_16b_aligned:
-        return None, ctas
-    try:
-        from sglang.kernels.arch import current_arch
-        from sglang.kernels.ops.communication.dwdp_fabric_gather import DwdpGatherMode
-
-        arch = current_arch()
-        if (
-            req == "tma"
-            and arch.is_sm_at_least(9)
-            and arch.smem_per_block_optin >= _TMA_SMEM_BYTES
-        ):
-            return DwdpGatherMode.TMA, ctas
-        if req in ("vector", "tma"):
-            return DwdpGatherMode.VECTOR, ctas
-    except Exception as exc:
-        logger.warning(
-            "DWDP SM fabric gather unavailable (%s); falling back to CE", exc
+    if req not in _VALID_COPY_MODES:
+        raise ValueError(
+            f"Invalid SGLANG_DWDP_COPY_MODE={req!r}; expected one of {_VALID_COPY_MODES}"
         )
+    ctas = envs.SGLANG_DWDP_GATHER_CTAS.get()
+    if req == "ce":
+        return None, ctas
+    if req == "tma":
+        if can_use_dwdp_fabric_gather(DwdpGatherMode.TMA, num_ops, all_16b_aligned):
+            return DwdpGatherMode.TMA, ctas
+        if can_use_dwdp_fabric_gather(DwdpGatherMode.VECTOR, num_ops, all_16b_aligned):
+            return DwdpGatherMode.VECTOR, ctas
+        return None, ctas
+    if can_use_dwdp_fabric_gather(DwdpGatherMode.VECTOR, num_ops, all_16b_aligned):
+        return DwdpGatherMode.VECTOR, ctas
     return None, ctas
 
 
