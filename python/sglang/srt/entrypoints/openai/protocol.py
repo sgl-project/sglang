@@ -1806,6 +1806,9 @@ class DecisionRequest(BaseModel):
     # Pins the server-owned prompt wording. A different served version is refused.
     prompt_format_version: Optional[int] = None
     return_prompt_token_ids: bool = False
+    read_kwargs: Optional[Dict[str, Any]] = Field(
+        default=None, description="Model-specific options for decision reads."
+    )
     model: str = DEFAULT_MODEL_NAME
 
     @field_validator("questions")

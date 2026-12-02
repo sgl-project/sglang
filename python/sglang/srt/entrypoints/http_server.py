@@ -18,6 +18,7 @@ This file implements HTTP APIs for the inference engine via fastapi.
 """
 
 import asyncio
+import copy
 import dataclasses
 import errno
 import inspect
@@ -32,6 +33,7 @@ import threading
 import time
 import traceback
 import uuid
+import weakref
 from contextlib import asynccontextmanager
 from functools import partial
 from http import HTTPStatus
@@ -85,6 +87,15 @@ from sglang.srt.entrypoints.anthropic.protocol import (
 )
 from sglang.srt.entrypoints.anthropic.serving import AnthropicServing
 from sglang.srt.entrypoints.api_contract import generate_contract_error
+from sglang.srt.entrypoints.cohere.protocol import (
+    CohereEmbedRequest,
+    CohereEmbedResponse,
+    CohereErrorResponse,
+)
+from sglang.srt.entrypoints.cohere.serving_embedding import (
+    CohereServingEmbedding,
+    render_request_errors,
+)
 from sglang.srt.entrypoints.engine import (
     Engine,
     init_tokenizer_manager,
@@ -361,6 +372,9 @@ async def lifespan(fast_api_app: FastAPI):
     fast_api_app.state.openai_serving_embedding = OpenAIServingEmbedding(
         _global_state.tokenizer_manager, _global_state.template_manager
     )
+    fast_api_app.state.cohere_serving_embedding = CohereServingEmbedding(
+        _global_state.tokenizer_manager, _global_state.template_manager
+    )
     fast_api_app.state.openai_serving_classify = OpenAIServingClassify(
         _global_state.tokenizer_manager, _global_state.template_manager
     )
@@ -393,7 +407,12 @@ async def lifespan(fast_api_app: FastAPI):
 
     # Initialize System One compatible decision handler
     fast_api_app.state.systemone_serving = SystemOneServing(
-        fast_api_app.state.openai_serving_chat
+        fast_api_app.state.openai_serving_chat,
+        question_encoder=fast_api_app.state.openai_serving_decisions.question_encoder,
+    )
+    configure_decision_openapi_schemas(
+        fast_api_app,
+        fast_api_app.state.systemone_serving.question_encoder is not None,
     )
 
     # Launch tool server
@@ -1917,6 +1936,37 @@ async def openai_v1_embeddings(request: EmbeddingRequest, raw_request: Request):
     )
 
 
+class CohereRoute(ORJSONRoute):
+    """Keeps /v2/embed failures in the Cohere error envelope at the route itself,
+    so the app-wide exception handlers need no knowledge of this endpoint."""
+
+    def get_route_handler(self):
+        return render_request_errors(super().get_route_handler())
+
+
+async def cohere_v2_embed(request: CohereEmbedRequest, raw_request: Request):
+    """Cohere-compatible embeddings endpoint."""
+    return await raw_request.app.state.cohere_serving_embedding.handle_request(
+        request, raw_request
+    )
+
+
+app.router.add_api_route(
+    "/v2/embed",
+    cohere_v2_embed,
+    methods=["POST"],
+    route_class_override=CohereRoute,
+    dependencies=[Depends(validate_json_request)],
+    response_model=CohereEmbedResponse,
+    response_model_exclude_none=True,
+    responses={
+        400: {"model": CohereErrorResponse},
+        404: {"model": CohereErrorResponse},
+        500: {"model": CohereErrorResponse},
+    },
+)
+
+
 @app.post(
     "/v1/classify",
     response_class=ORJSONResponse,
@@ -2209,6 +2259,45 @@ async def anthropic_v1_count_tokens(
     return await raw_request.app.state.anthropic_serving.handle_count_tokens(
         request, raw_request
     )
+
+
+_BASE_DECISION_OPENAPI: weakref.WeakKeyDictionary[FastAPI, Any] = (
+    weakref.WeakKeyDictionary()
+)
+
+
+def configure_decision_openapi_schemas(fast_api_app: FastAPI, native: bool) -> None:
+    base_openapi = _BASE_DECISION_OPENAPI.setdefault(fast_api_app, fast_api_app.openapi)
+    fast_api_app.openapi_schema = None
+    if not native:
+        fast_api_app.openapi = base_openapi
+        return
+
+    def _nemotron_decision_openapi():
+        if fast_api_app.openapi_schema is not None:
+            return fast_api_app.openapi_schema
+        schema = copy.deepcopy(base_openapi())
+        components = schema.setdefault("components", {}).setdefault("schemas", {})
+        paths = schema.get("paths", {})
+        for route_path, model_cls in (
+            ("/v1/systemone", NemotronDecisionRequest),
+            ("/v1/decisions", NemotronDecisionsRequest),
+        ):
+            post = paths.get(route_path, {}).get("post")
+            if not post or "requestBody" not in post:
+                continue
+            model_schema = model_cls.model_json_schema(
+                ref_template="#/components/schemas/{model}"
+            )
+            components.update(model_schema.pop("$defs", {}))
+            components[model_cls.__name__] = model_schema
+            post["requestBody"]["content"]["application/json"]["schema"] = {
+                "$ref": f"#/components/schemas/{model_cls.__name__}"
+            }
+        fast_api_app.openapi_schema = schema
+        return schema
+
+    fast_api_app.openapi = _nemotron_decision_openapi
 
 
 def _validate_decision_body(body, request_type):

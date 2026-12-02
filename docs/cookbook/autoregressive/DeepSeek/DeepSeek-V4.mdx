@@ -1,6 +1,7 @@
 ---
 title: DeepSeek-V4
 description: "Deploy DeepSeek-V4 with SGLang — verified launch commands, benchmarks, and tuning for Flash Official (0731), Flash, Flash Vision (Exp), Pro, and Pro Official (0813)."
+modalities: [text]
 ---
 
 ## Deployment

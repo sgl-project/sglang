@@ -23,6 +23,7 @@ from sglang.srt.configs.nemotron_decision import (
     nemotron_decision_attention_layout,
 )
 from sglang.srt.entrypoints.systemone.nemotron_decision import NemotronDecisionEncoder
+from sglang.srt.runtime_context import get_context, override_platform
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
@@ -350,6 +351,235 @@ class TestNemotronDecisionEncoding(CustomTestCase):
         with self.assertRaisesRegex(ValueError, "must not be empty"):
             pack_decision_prompts([[]], 8, [1])
 
+    def test_read_kwargs_are_validated_on_both_apis(self):
+        from sglang.srt.entrypoints.openai.serving_decisions import (
+            OpenAIServingDecisions,
+        )
+        from sglang.srt.entrypoints.systemone.protocol import (
+            NemotronDecisionRequest,
+            NemotronDecisionsRequest,
+        )
+        from sglang.srt.entrypoints.systemone.serving import SystemOneServing
+
+        for cls, request in (
+            (
+                SystemOneServing,
+                NemotronDecisionRequest(
+                    model="test",
+                    state="Paris",
+                    questions={"q": {"type": "noul", "instructions": "In France?"}},
+                ),
+            ),
+            (
+                OpenAIServingDecisions,
+                NemotronDecisionsRequest(
+                    model="test",
+                    input="Paris",
+                    questions=[{"id": "q", "type": "yes_no", "question": "In France?"}],
+                ),
+            ),
+        ):
+            handler = object.__new__(cls)
+            handler.question_encoder = self.encoder
+            handler.joint_head_config = handler.pointer_head = (
+                handler.decision_config
+            ) = None
+            handler.prompt_format_version = self.encoder.prompt_format_version
+            handler._validate_server = lambda model: None
+            handler._validate_images = lambda images: None
+            for options in (
+                None,
+                {},
+                {"decision_attention_layout": "state_sees_own_question"},
+            ):
+                with self.subTest(api=cls.route, options=options):
+                    request.read_kwargs = options
+                    self.assertIsNone(handler._validate_request(request))
+            for options, message in (
+                ({"layout": "state_sees_own_question"}, "unsupported read_kwargs"),
+                (
+                    {
+                        "decision_attention_layout": "state_sees_own_question",
+                        "unexpected": True,
+                    },
+                    "unsupported read_kwargs",
+                ),
+                (
+                    {"decision_attention_layout": "state_sees_own_questions"},
+                    "decision_attention_layout",
+                ),
+                ({"decision_attention_layout": True}, "decision_attention_layout"),
+                (
+                    {"decision_attention_layout": ["state_sees_no_questions"]},
+                    "decision_attention_layout",
+                ),
+                (
+                    {"decision_attention_layout": "state_sees_no_questions"},
+                    "require state_end_token_id",
+                ),
+            ):
+                with self.subTest(api=cls.route, options=options):
+                    request.read_kwargs = options
+                    self.assertIn(message, handler._validate_request(request))
+            handler.question_encoder = None
+            handler.template_manager = SimpleNamespace(reasoning_config=None)
+            handler.reasoning_toggle = None
+            for options in (None, {}):
+                with self.subTest(api=cls.route, generic=True, options=options):
+                    request.read_kwargs = options
+                    self.assertIsNone(handler._validate_request(request))
+            request.read_kwargs = {
+                "decision_attention_layout": "state_sees_own_question"
+            }
+            self.assertIn(
+                "does not support read_kwargs", handler._validate_request(request)
+            )
+
+    def test_packing_capability_uses_activation_dtype_and_separator_not_default_layout(
+        self,
+    ):
+        import torch
+
+        from sglang.srt.entrypoints.systemone.nemotron_decision import (
+            create_decision_encoder,
+        )
+
+        self.enterContext(override_platform(is_cuda=True))
+        self.enterContext(get_context().override_server_args(device="cuda"))
+        self._separator_encoder()
+        model_config = SimpleNamespace(
+            hf_config=self.config,
+            nemotron_decision_config=self.metadata,
+            dtype=torch.bfloat16,
+        )
+        for dtype in (torch.float16, torch.bfloat16, torch.float32):
+            model_config.dtype = dtype
+            encoder = create_decision_encoder(model_config, self.tokenizer, 4096)
+            self.assertEqual(
+                encoder.resolve_attention_layout(None), "state_sees_own_question"
+            )
+            if dtype == torch.float32:
+                with self.assertRaisesRegex(ValueError, "activations"):
+                    encoder.resolve_attention_layout(
+                        {"decision_attention_layout": "state_sees_no_questions"}
+                    )
+            else:
+                self.assertEqual(
+                    encoder.resolve_attention_layout(
+                        {"decision_attention_layout": "state_sees_no_questions"}
+                    ),
+                    "state_sees_no_questions",
+                )
+        self.config.decision_attention_layout = "state_sees_no_questions"
+        with self.assertRaisesRegex(ValueError, "activations"):
+            create_decision_encoder(model_config, self.tokenizer, 4096)
+
+    def test_separate_default_rejects_packed_request_on_non_cuda(self):
+        import torch
+
+        from sglang.srt.entrypoints.systemone.nemotron_decision import (
+            create_decision_encoder,
+        )
+
+        self._separator_encoder()
+        model_config = SimpleNamespace(
+            hf_config=self.config,
+            nemotron_decision_config=self.metadata,
+            dtype=torch.bfloat16,
+        )
+        with (
+            override_platform(is_cuda=False),
+            get_context().override_server_args(device="xpu"),
+        ):
+            encoder = create_decision_encoder(model_config, self.tokenizer, 4096)
+        self.assertEqual(
+            encoder.resolve_attention_layout(None), "state_sees_own_question"
+        )
+        with self.assertRaisesRegex(ValueError, "require CUDA"):
+            encoder.resolve_attention_layout(
+                {"decision_attention_layout": "state_sees_no_questions"}
+            )
+
+    def test_layout_selection_stays_with_each_concurrent_request(self):
+        from sglang.srt.entrypoints.openai.serving_decisions import (
+            OpenAIServingDecisions,
+        )
+        from sglang.srt.entrypoints.systemone.protocol import NemotronDecisionRequest
+        from sglang.srt.entrypoints.systemone.serving import SystemOneServing
+
+        request = NemotronDecisionRequest(
+            model="test",
+            state="Paris",
+            questions={"q": {"type": "noul", "instructions": "In France?"}},
+        )
+        packed_path = (
+            "sglang.srt.entrypoints.systemone.nemotron_decision.score_packed_decisions"
+        )
+        for default in ("state_sees_own_question", "state_sees_no_questions"):
+            self.config.decision_attention_layout = default
+            encoder = self._separator_encoder()
+            handler = object.__new__(SystemOneServing)
+            handler.question_encoder = encoder
+            handler.decision_config = handler.joint_head_config = (
+                handler.pointer_head
+            ) = None
+            handler.default_chat_template_kwargs = {}
+            handler.tokenizer_manager = SimpleNamespace(
+                score_prompts=AsyncMock(return_value="separate")
+            )
+            options = [
+                None,
+                {"decision_attention_layout": "state_sees_no_questions"},
+                {"decision_attention_layout": "state_sees_own_question"},
+                {},
+            ]
+
+            async def score(option):
+                adapted, _ = handler._convert_to_internal_request(request)
+                return (await handler._score(adapted, None, read_kwargs=option))[2]
+
+            async def score_all():
+                return await asyncio.gather(*(score(option) for option in options))
+
+            with patch(
+                packed_path, new_callable=AsyncMock, return_value="packed"
+            ) as packed:
+                result = asyncio.run(score_all())
+                expected = [
+                    "packed"
+                    if (option or {}).get("decision_attention_layout", default)
+                    == "state_sees_no_questions"
+                    else "separate"
+                    for option in options
+                ]
+                self.assertEqual(result, expected)
+                self.assertEqual(packed.await_count, expected.count("packed"))
+                self.assertEqual(
+                    handler.tokenizer_manager.score_prompts.await_count,
+                    expected.count("separate"),
+                )
+                self.assertEqual(encoder.default_attention_layout, default)
+                # Prompt replay is refused only for the layout selected by this request.
+                replay = SimpleNamespace(
+                    model="test",
+                    images=[],
+                    return_prompt_token_ids=True,
+                    prompt_format_version=None,
+                    chat_template_kwargs={},
+                    read_kwargs=options[1],
+                )
+                handler.prompt_format_version = encoder.prompt_format_version
+                handler._validate_server = lambda model: None
+                handler._validate_images = lambda images: None
+                self.assertIn(
+                    "cannot replay shared attention",
+                    OpenAIServingDecisions._validate_request(handler, replay),
+                )
+                replay.read_kwargs = options[2]
+                self.assertIsNone(
+                    OpenAIServingDecisions._validate_request(handler, replay)
+                )
+
     def test_checkpoint_label_order_and_template_override_the_generic_chat_template(
         self,
     ):
@@ -395,6 +625,34 @@ class TestNemotronDecisionEncoding(CustomTestCase):
         self.assertEqual(ids[-1], self.config.mask_token_id)
         self.assertNotIn(self.tokenizer.convert_tokens_to_ids("<|im_end|>"), ids[:-1])
         self.assertEqual(json.loads(self.tokenizer.decode(ids[:-1]))["state"], value)
+
+        self.tokenizer.add_special_tokens(
+            {"additional_special_tokens": ["\U0001f600TOKEN"]}
+        )
+        orig_added = self.tokenizer.get_added_vocab
+        self.tokenizer.get_added_vocab = lambda: {"": 999999, **orig_added()}
+        try:
+            surrogate_encoder = NemotronDecisionEncoder(
+                config=self.config,
+                metadata=self.metadata,
+                tokenizer=self.tokenizer,
+                max_prompt_tokens=4096,
+            )
+            surrogate_ids, _, _ = surrogate_encoder.encode(
+                {"emoji": "\U0001f600TOKEN"},
+                SimpleNamespace(type="noul", instructions="Check?", criteria=None),
+                {},
+            )
+            self.assertNotIn(
+                self.tokenizer.convert_tokens_to_ids("\U0001f600TOKEN"),
+                surrogate_ids[:-1],
+            )
+            self.assertEqual(
+                json.loads(self.tokenizer.decode(surrogate_ids[:-1]))["state"],
+                {"emoji": "\U0001f600TOKEN"},
+            )
+        finally:
+            self.tokenizer.get_added_vocab = orig_added
 
     def test_explicit_null_boolean_descriptions_differ_from_omitted_descriptions(self):
         from sglang.srt.entrypoints.systemone.protocol import (
@@ -468,6 +726,32 @@ class TestNemotronDecisionEncoding(CustomTestCase):
         self.assertEqual(next(encoded), first)
         with self.assertRaisesRegex(ValueError, "question 'long'.*cannot be chunked"):
             next(encoded)
+
+        from sglang.srt.entrypoints.systemone.serving import SystemOneServing
+
+        chat_serving = SimpleNamespace(
+            tokenizer_manager=SimpleNamespace(
+                server_args=None,
+                model_config=SimpleNamespace(
+                    decision_config=None, joint_head_config=None, pointer_head=None
+                ),
+                tokenizer=self.tokenizer,
+                max_req_input_len=4096,
+            ),
+            template_manager=SimpleNamespace(
+                reasoning_config=None, suggested_reasoning_parser=None
+            ),
+            default_chat_template_kwargs={},
+            chat_encoding_spec=None,
+            _prompt_text_round_trip_is_lossy=False,
+            reasoning_parser=None,
+        )
+        with patch(
+            "sglang.srt.entrypoints.openai.serving_decisions.create_decision_encoder",
+            side_effect=AssertionError("should reuse shared question_encoder"),
+        ):
+            reused = SystemOneServing(chat_serving, question_encoder=self.encoder)
+        self.assertIs(reused.question_encoder, self.encoder)
 
     def test_serving_applies_each_question_temperature_without_changing_label_mass(
         self,
@@ -654,6 +938,13 @@ class TestNemotronDecisionEncoding(CustomTestCase):
         self.assertTrue(
             is_nemotron_decision(
                 Ministral3Config(
+                    architectures=["UnregisteredDecisionWrapper", "NemotronForDecision"]
+                )
+            )
+        )
+        self.assertFalse(
+            is_nemotron_decision(
+                Ministral3Config(
                     architectures=["Ministral3ForCausalLM", "NemotronForDecision"]
                 )
             )
@@ -683,6 +974,11 @@ class TestNemotronDecisionEncoding(CustomTestCase):
             (root / "decision.json").write_text(json.dumps(data))
             with self.assertRaisesRegex(ValueError, "max_questions"):
                 load_nemotron_decision_config(path, None)
+            data["max_questions"] = 2
+            data["max_candidates_per_read"] = 1
+            (root / "decision.json").write_text(json.dumps(data))
+            with self.assertRaisesRegex(ValueError, "max_candidates_per_read"):
+                load_nemotron_decision_config(path, None)
 
     def test_http_schema_selection_preserves_errors_and_extra_field_policy(self):
         from fastapi import FastAPI
@@ -690,6 +986,7 @@ class TestNemotronDecisionEncoding(CustomTestCase):
         from fastapi.testclient import TestClient
 
         from sglang.srt.entrypoints.http_server import (
+            configure_decision_openapi_schemas,
             systemone_decisions,
             v1_decisions_request,
             validation_exception_handler,
@@ -697,6 +994,10 @@ class TestNemotronDecisionEncoding(CustomTestCase):
         from sglang.srt.entrypoints.openai.chat_encoding_adapters import (
             OPENAI_CHAT_WIRE,
         )
+        from sglang.srt.entrypoints.systemone.protocol import SystemOneRequest
+
+        self.assertNotIn("packing", SystemOneRequest.model_fields)
+        self.assertNotIn("long_mode", SystemOneRequest.model_fields)
 
         async def handle(request, raw_request):
             return request.model_dump()
@@ -714,6 +1015,7 @@ class TestNemotronDecisionEncoding(CustomTestCase):
             app.state.openai_serving_chat = SimpleNamespace(chat_wire=OPENAI_CHAT_WIRE)
             app.add_api_route("/v1/systemone", systemone_decisions, methods=["POST"])
             app.add_api_route("/v1/decisions", v1_decisions_request, methods=["POST"])
+            configure_decision_openapi_schemas(app, native)
             with TestClient(app) as client:
                 response = client.post(
                     "/v1/systemone", json={"model": "test", "state": "s"}
@@ -793,12 +1095,75 @@ class TestNemotronDecisionEncoding(CustomTestCase):
                     self.assertEqual(
                         response.status_code, 200 if native or count == 26 else 400
                     )
+                if native:
+                    base = {
+                        "model": "test",
+                        "state": "s",
+                        "questions": {
+                            "q": {
+                                "type": "noul",
+                                "instructions": "Ready?",
+                            }
+                        },
+                    }
+                    self.assertEqual(
+                        client.post(
+                            "/v1/systemone", json={**base, "assets": {}}
+                        ).status_code,
+                        200,
+                    )
+                    self.assertEqual(
+                        client.post(
+                            "/v1/systemone", json={**base, "assets": {"k": "v"}}
+                        ).status_code,
+                        422,
+                    )
                 schema = client.get("/openapi.json").json()
-                for route in ("/v1/systemone", "/v1/decisions"):
+                for route, native_name, key_field in (
+                    ("/v1/systemone", "NemotronDecisionRequest", "state"),
+                    ("/v1/decisions", "NemotronDecisionsRequest", "input"),
+                ):
                     body = schema["paths"][route]["post"]["requestBody"]["content"][
                         "application/json"
                     ]["schema"]
                     self.assertNotIn("anyOf", body)
+                    if native:
+                        self.assertEqual(
+                            body, {"$ref": f"#/components/schemas/{native_name}"}
+                        )
+                    else:
+                        self.assertNotEqual(
+                            body, {"$ref": f"#/components/schemas/{native_name}"}
+                        )
+                        resolved = (
+                            schema["components"]["schemas"][
+                                body["$ref"].rsplit("/", 1)[-1]
+                            ]
+                            if "$ref" in body
+                            else body
+                        )
+                        self.assertIn(key_field, resolved["properties"])
+                if native:
+                    req_schema = schema["components"]["schemas"][
+                        "NemotronDecisionRequest"
+                    ]
+                    self.assertIs(req_schema["additionalProperties"], False)
+                    req_props = req_schema["properties"]
+                    self.assertNotIn("packing", req_props)
+                    self.assertIn("long_mode", req_props)
+                    self.assertIn("assets", req_props)
+                    configure_decision_openapi_schemas(app, False)
+                    restored = client.get("/openapi.json").json()
+                    self.assertNotIn(
+                        "NemotronDecisionRequest",
+                        restored.get("components", {}).get("schemas", {}),
+                    )
+                    self.assertNotEqual(
+                        restored["paths"]["/v1/systemone"]["post"]["requestBody"][
+                            "content"
+                        ]["application/json"]["schema"],
+                        {"$ref": "#/components/schemas/NemotronDecisionRequest"},
+                    )
 
 
 if __name__ == "__main__":
