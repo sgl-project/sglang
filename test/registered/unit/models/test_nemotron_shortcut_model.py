@@ -153,6 +153,12 @@ class TestSdsaGating(CustomTestCase):
         other.text_config = PretrainedConfig(index_topk=2048, index_head_dim=128)
         self.assertIsNone(sdsa_index_head_dim(other))
 
+    def test_mtp_draft_has_no_index_cache(self):
+        # The draft's attention is dense; its KV pool and memory budget must agree.
+        draft = _config(arch="NemotronShortcutForCausalLMMTP")
+        self.assertIsNone(sdsa_index_head_dim(draft))
+        self.assertIsInstance(get_linear_attn_config(draft)[1], NemotronShortcutLayout)
+
 
 def _list(t):
     return None if t is None else t.tolist()

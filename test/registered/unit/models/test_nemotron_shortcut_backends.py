@@ -57,6 +57,9 @@ class TestExpertActivation(CustomTestCase):
             with self.assertRaises(ValueError):
                 _check_backend(backend)
 
+    def test_triton_serves_the_bf16_mtp_experts(self):
+        _check_backend(MoeRunnerBackend.TRITON)
+
 
 _MODULE = "sglang.srt.layers.attention.sdsa_backend"
 
