@@ -6,7 +6,7 @@ from unittest.mock import MagicMock
 import torch
 
 from sglang.srt.sampling.grammar_mask import traverse_tree
-from sglang.srt.speculative.host_verify_tree import HostVerifyTree
+from sglang.srt.sampling.host_verify_tree import HostVerifyTree
 from sglang.test.ci.ci_register import register_cpu_ci
 
 register_cpu_ci(est_time=10, suite="base-a-test-cpu")
@@ -34,9 +34,9 @@ class TestTraverseTreePassesIntsToGrammar(unittest.TestCase):
         grammar.rollback.return_value = None
         return grammar, accept_calls, fill_calls
 
-    def _chain(self, verify_ids_2d):
-        """Row 0 of the links chain-verify algorithms actually feed traverse_tree."""
-        links = HostVerifyTree.from_linear_chain(verify_ids_2d).resolve()
+    def _block(self, draft_tokens):
+        """Row 0 of the links block-verify algorithms actually feed traverse_tree."""
+        links = HostVerifyTree.from_block(draft_tokens).resolve()
         return tuple(t[0] for t in links)
 
     def test_branching_tree_passes_ints(self):
@@ -61,8 +61,8 @@ class TestTraverseTreePassesIntsToGrammar(unittest.TestCase):
         for idx in fill_calls:
             self.assertIsInstance(idx, int)
 
-    def test_linear_chain_stops_at_grammar_reject(self):
-        rnt, rns, draft_tokens = self._chain(torch.tensor([[100, 5, 7, 9]]))
+    def test_block_stops_at_grammar_reject(self):
+        rnt, rns, draft_tokens = self._block(torch.tensor([[100, 5, 7, 9]]))
         bitmask = torch.full((4, 4), -1, dtype=torch.int32)
         # Disallow token 7 (node 2) in its parent's row.
         bitmask[1, 7 // 32] &= ~(1 << (7 % 32))

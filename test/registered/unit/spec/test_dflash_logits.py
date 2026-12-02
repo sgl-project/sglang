@@ -13,7 +13,7 @@ from sglang.srt.models.dflash import (
 )
 from sglang.srt.sampling.sampling_batch_info import SamplingBatchInfo, SamplingFacts
 from sglang.srt.speculative.dflash_utils import (
-    commit_accept,
+    block_accept_tokens,
     parse_dflash_draft_config,
 )
 from sglang.test.ci.ci_register import register_cpu_ci
@@ -474,10 +474,10 @@ def test_selector_accept_uses_greedy_fallback_without_staged_sample(monkeypatch)
         bs=1,
     )
 
-    assert accept.correct_len.tolist() == [0]
-    assert accept.commit_lens.tolist() == [1]
-    assert accept.bonus.tolist() == [7]
-    assert accept.out_tokens.tolist() == [[7, 0]]
+    assert accept.num_correct_drafts.tolist() == [0]
+    assert accept.accept_lens.tolist() == [1]
+    assert accept.bonus_tokens.tolist() == [7]
+    assert accept.tokens.tolist() == [[7, 0]]
     assert accept.cap_trim_lens is None
     assert observed["target_predict"].tolist() == [[1, 0]]
     assert sync_sites == [worker_mod.SpecTpSyncSite.DFLASH_ACCEPT_GREEDY]
@@ -501,7 +501,7 @@ def test_accept_commits_the_block_in_one_launch_into_the_accept_ring(
 
     def commit_block(**kwargs):
         launches.append(kwargs)
-        tokens, num_accept = commit_accept(
+        tokens, num_accept = block_accept_tokens(
             kwargs["candidates"], kwargs["num_correct_drafts"], kwargs["bonus_tokens"]
         )
         kwargs["out_tokens"].copy_(tokens)
@@ -515,7 +515,7 @@ def test_accept_commits_the_block_in_one_launch_into_the_accept_ring(
         _use_triton_accept_bonus=True,
         _accept_bonus_buffer_cap=0,
         _accept_bonus_buffer_slot=0,
-        _accept_len_buf=None,
+        _num_correct_drafts_buf=None,
         _selector_sample=None,
         _tp_sync=SimpleNamespace(sync=lambda site, tensor: None),
     )
@@ -562,19 +562,19 @@ def test_accept_commits_the_block_in_one_launch_into_the_accept_ring(
     rounds = [worker_mod.DFlashWorkerV2._accept_block(worker, **inputs) for _ in "ab"]
 
     for slot, accept in enumerate(rounds):
-        assert accept.out_tokens.tolist() == [
+        assert accept.tokens.tolist() == [
             [11, 2, 3, 0],
             [4, 5, 6, 12],
             [7, 13, 0, 0],
         ]
-        assert accept.commit_lens.dtype == torch.int32
-        assert accept.commit_lens.tolist() == [1, 4, 2]
+        assert accept.accept_lens.dtype == torch.int32
+        assert accept.accept_lens.tolist() == [1, 4, 2]
         assert accept.new_seq_lens.tolist() == [101, 204, 302]
         if branch == "triton_failed":
             continue
-        assert accept.out_tokens.data_ptr() == worker._out_tokens_bufs[slot].data_ptr()
+        assert accept.tokens.data_ptr() == worker._accept_tokens_bufs[slot].data_ptr()
         assert (
-            accept.commit_lens.data_ptr() == worker._commit_lens_bufs[slot].data_ptr()
+            accept.accept_lens.data_ptr() == worker._accept_lens_bufs[slot].data_ptr()
         )
         assert (
             accept.new_seq_lens.data_ptr() == worker._new_seq_lens_bufs[slot].data_ptr()
