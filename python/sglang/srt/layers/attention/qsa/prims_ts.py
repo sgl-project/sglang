@@ -10,11 +10,11 @@ block ids ``[rows, block_topk]`` directly and derives the causal tail of the
 open block from the sequence lengths, which is what ``expand_qsa_block_indices``
 produces (``count_current_block_in_topk=True``).
 
-Scope: CUDA compute capability 10.x (SM100/SM103/SM107), an unquantized BF16
-``MHATokenToKVPool`` storage (flat ``[slots, Hkv, D]`` with ``page_size`` slots
-per physical page), decode with one query row per request, a power-of-two
-compress ratio in [4, 128] and ``block_topk <= 512``. Everything else,
-speculative draft workers included, keeps the default path. Opt in with
+Scope: CUDA compute capability 10.0, 10.3 or 10.7 (SM100/SM103/SM107), an
+unquantized BF16 ``MHATokenToKVPool`` storage (flat ``[slots, Hkv, D]`` with
+``page_size`` slots per physical page), decode with one query row per request,
+a power-of-two compress ratio in [4, 128] and ``block_topk <= 512``. Everything
+else, speculative draft workers included, keeps the default path. Opt in with
 ``--qsa-decode-backend prims_ts``.
 FP8 pools are left to a follow-up that needs FlashInfer's BF16-query / FP8-KV
 route; an FP8 query would change the numerics of the default path.
@@ -52,16 +52,21 @@ logger = logging.getLogger(__name__)
 
 _MAX_BLOCK_TOPK = 512
 _SPARSE_BLOCK_SIZES = (4, 8, 16, 32, 64, 128)
+# SM100, SM103 and SM107: the compute capabilities prims-ts compiles for.
+PRIMS_TS_DEVICE_CAPABILITIES = ((10, 0), (10, 3), (10, 7))
 
 
 @lru_cache(maxsize=1)
 def resolve_prims_ts():
     """The prims-ts wrapper class and workspace sizer, or None when unavailable.
 
-    prims-ts compiles for compute capability 10.0, 10.3 and 10.7, the set
-    ``is_sm100_supported`` admits (major 10, CUDA >= 12.8).
+    ``is_sm100_supported`` admits every major-10 compute capability with
+    CUDA >= 12.8; FlashInfer raises on any but 10.0, 10.3 and 10.7 when it
+    plans, which would be after the step's K/V store.
     """
     if not is_cuda() or not is_sm100_supported():
+        return None
+    if torch.cuda.get_device_capability() not in PRIMS_TS_DEVICE_CAPABILITIES:
         return None
     try:
         from flashinfer.attention.prims_ts import (
@@ -353,6 +358,7 @@ class PrimsTSSparseDecode:
 
 
 __all__ = [
+    "PRIMS_TS_DEVICE_CAPABILITIES",
     "PrimsTSSparseDecode",
     "prims_ts_supports",
     "plan_rows",

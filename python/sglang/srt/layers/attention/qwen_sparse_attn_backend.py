@@ -1702,7 +1702,7 @@ class QwenSparseAttnBackend(AttentionBackend):
                 "for now (FP8 pools follow with FlashInfer's BF16-query / FP8-KV route)"
             )
         if resolve_prims_ts() is None:
-            return "it needs a compute-capability-10.x GPU and flashinfer.attention.prims_ts"
+            return "it needs an SM100, SM103 or SM107 GPU and flashinfer.attention.prims_ts"
         storage = self._fused_kv_storage_of(self.token_to_kv_pool)
         # Unwritten open-block slots reach P@V with zero weight, so must be finite;
         # these two modes back pool memory without filling it.

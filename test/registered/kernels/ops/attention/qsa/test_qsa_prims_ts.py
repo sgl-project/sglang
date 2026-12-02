@@ -15,7 +15,11 @@ from sglang.srt.layers.attention.qsa.kernel import (
     expand_qsa_block_indices,
     qsa_sparse_attention_reference,
 )
-from sglang.srt.layers.attention.qsa.prims_ts import PrimsTSSparseDecode
+from sglang.srt.layers.attention.qsa.prims_ts import (
+    PRIMS_TS_DEVICE_CAPABILITIES,
+    PrimsTSSparseDecode,
+    resolve_prims_ts,
+)
 from sglang.srt.utils import is_cuda, is_sm100_supported
 from sglang.test.ci.ci_register import register_cuda_ci
 
@@ -27,11 +31,15 @@ LENGTH = 8192
 LENS = [1, 2, 3, 4, 5, 63, 64, 65, 127, 128, 2047, 2048, 2049, 2052, 4096, 8191]
 OPT_IN = dict(qsa_decode_backend="prims_ts")
 
-# Hardware only: on a compute-capability-10.x GPU a missing prims-ts import fails
+# Hardware only: on an SM100, SM103 or SM107 GPU a missing prims-ts import fails
 # these tests instead of skipping them.
 needs_sparse = pytest.mark.skipif(
-    not (is_cuda() and is_sm100_supported()),
-    reason="needs a compute-capability-10.x GPU",
+    not (
+        is_cuda()
+        and is_sm100_supported()
+        and torch.cuda.get_device_capability() in PRIMS_TS_DEVICE_CAPABILITIES
+    ),
+    reason="needs an SM100, SM103 or SM107 GPU",
 )
 
 
@@ -384,6 +392,23 @@ def test_backend_declines_pool_backed_without_zero_fill():
     )
     assert backend._try_prims_ts_decode(**step, indices=blocks) is None
     assert backend._prims_ts is None
+
+
+@needs_sparse
+def test_backend_declines_other_compute_capability(monkeypatch):
+    """prims-ts compiles for compute capability 10.0, 10.3 and 10.7 only, so any
+    other major-10 device keeps the default path before the step writes to the
+    pool, instead of raising while FlashInfer plans."""
+    backend, pool, step, blocks, _ = backend_step(8, **OPT_IN)
+    stored = pool.get_key_buffer(0).clone()
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda *args: (10, 1))
+    resolve_prims_ts.cache_clear()
+    try:
+        assert backend._try_prims_ts_decode(**step, indices=blocks) is None
+    finally:
+        resolve_prims_ts.cache_clear()
+    assert backend._prims_ts is None
+    assert torch.equal(pool.get_key_buffer(0), stored)
 
 
 if __name__ == "__main__":
