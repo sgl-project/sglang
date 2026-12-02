@@ -3733,13 +3733,6 @@ class Scheduler(
             )
             return
 
-        if (
-            self.disaggregation_mode == DisaggregationMode.NULL
-            and req.sampling_params.max_new_tokens == 0
-        ):
-            # The tokenizer returns empty rows when no output token is sampled.
-            req.return_sampling_mask = False
-
         if req.return_sampling_mask:
             if self.disaggregation_mode == DisaggregationMode.DECODE and (
                 _is_fake_transfer(req)
