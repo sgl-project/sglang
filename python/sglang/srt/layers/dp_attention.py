@@ -1617,9 +1617,12 @@ def lm_head_vp_spans_replicas() -> bool:
     return parallel.attn_dp_size > 1 and parallel.lm_head_vp_size > replica_size
 
 
-def require_mlp_tp_gather(*, moe_a2a_backend=None):
+def require_mlp_tp_gather(*, moe_a2a_backend=None, speculative_draft=None):
     """
     Check if the input of MLP is obtained by all-gather rather than all-reduce. This only happens when each MLP TP group contains multiple attention DP groups.
+
+    speculative_draft: whether the answer is for the speculative draft; None reads it
+    from speculative_moe_a2a_backend_context.
     """
     from sglang.srt.layers.moe.utils import MoeA2ABackend, get_moe_a2a_backend
 
@@ -1664,12 +1667,34 @@ def require_mlp_tp_gather(*, moe_a2a_backend=None):
             or lm_head_vp_spans_replicas()
         ):
             return True
+        if _is_speculative_draft(
+            speculative_draft
+        ) and _draft_lm_head_dp_shard_needs_dp_synced_rows():
+            # Same DP-sync bookkeeping, for the draft only: the DP-sharded draft LM
+            # head all-gathers rows, so every rank must replay the same bucket.
+            return True
         return (
             get_parallel().moe_dense_tp_size
             > get_parallel().tp_size // get_parallel().num_dp_ranks
         )
     else:
         return False
+
+
+def _is_speculative_draft(speculative_draft: Optional[bool]) -> bool:
+    if speculative_draft is None:
+        from sglang.srt.layers.moe.utils import is_draft_moe_model
+
+        return is_draft_moe_model()
+    return speculative_draft
+
+
+def _draft_lm_head_dp_shard_needs_dp_synced_rows() -> bool:
+    from sglang.srt.layers.logits_processor import (
+        draft_lm_head_dp_shard_needs_dp_synced_rows,
+    )
+
+    return draft_lm_head_dp_shard_needs_dp_synced_rows()
 
 
 def require_attn_tp_gather():
