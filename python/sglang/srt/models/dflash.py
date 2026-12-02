@@ -51,6 +51,7 @@ from sglang.srt.layers.utils.common import set_weight_attrs
 from sglang.srt.layers.vocab_parallel_embedding import VocabParallelEmbedding
 from sglang.srt.mem_cache.memory_pool import KVWriteLoc, layer_window_locs
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch
+from sglang.srt.model_executor.forward_context import get_attn_backend
 from sglang.srt.model_loader.weight_utils import (
     default_weight_loader,
     sharded_weight_loader,
@@ -553,6 +554,19 @@ class DFlashAttention(nn.Module):
             q, k, v = self.forward_prepare_npu(positions, hidden_states)
         else:
             qkv, _ = self.qkv_proj(hidden_states)
+            q_fp8 = (
+                self._norm_rope_store_kv(qkv, positions, forward_batch)
+                if self.use_table_qk_norm_rope and qkv.dtype == torch.bfloat16
+                else None
+            )
+            if q_fp8 is not None:
+                kwargs = {"save_kv_cache": False}
+                if self.attention_sink_bias is not None:
+                    kwargs["sinks"] = self.attention_sink_bias
+                attn_output = self.attn(q_fp8, None, None, forward_batch, **kwargs)
+                attn_output = self.apply_attention_output(attn_output, hidden_states)
+                output, _ = self.o_proj(attn_output)
+                return output
             if self.use_table_qk_norm_rope and qkv.dtype == torch.bfloat16:
                 from sglang.kernels.ops.attention.table_qk_norm_rope import (
                     table_qk_norm_rope_,
@@ -615,6 +629,92 @@ class DFlashAttention(nn.Module):
         self, attn_output: torch.Tensor, hidden_states: torch.Tensor
     ) -> torch.Tensor:
         return attn_output
+
+    def _norm_rope_store_kv(
+        self, qkv: torch.Tensor, positions: torch.Tensor, forward_batch: ForwardBatch
+    ) -> Optional[torch.Tensor]:
+        from sglang.srt.runtime_context import process_model_config
+
+        if not qkv.is_cuda or is_hip():
+            return None
+        config = process_model_config()
+        if getattr(getattr(config, "hf_config", None), "model_type", None) != "ergo":
+            return None
+        rope = self.rotary_emb
+        if (
+            _muse_gfx95_like
+            or torch.cuda.get_device_capability(qkv.device)[0] < 9
+            or qkv.ndim != 2
+            or qkv.stride(1) != 1
+            or qkv.dtype != torch.bfloat16
+            or self.head_dim not in (64, 128, 256)
+            or qkv.shape[1] != (self.num_heads + 2 * self.num_kv_heads) * self.head_dim
+            or self.q_norm.weight.shape != (self.head_dim,)
+            or self.k_norm.weight.shape != (self.head_dim,)
+            or not self.q_norm.weight.is_contiguous()
+            or not self.k_norm.weight.is_contiguous()
+            or rope.cos_sin_cache.shape[1:] != (self.head_dim,)
+            or positions.shape != (qkv.shape[0],)
+            or not positions.is_contiguous()
+            or positions.dtype not in (torch.int32, torch.int64)
+            or positions.device != qkv.device
+            or not rope.cos_sin_cache.is_contiguous()
+            or not self.save_kv_cache
+            or self.v_scale is not None
+            or rope.cos_sin_cache.dtype != torch.float32
+        ):
+            return None
+        fused_kv_write_target = getattr(
+            get_attn_backend(), "fused_kv_write_target", None
+        )
+        target = (
+            fused_kv_write_target(self.attn, forward_batch)
+            if fused_kv_write_target is not None
+            else None
+        )
+        if (
+            target is None
+            or not target.quantize_q
+            or not (
+                target.cache_loc.shape == (qkv.shape[0],)
+                and target.cache_loc.is_contiguous()
+                and target.cache_loc.dtype in (torch.int32, torch.int64)
+                and all(
+                    t.device == qkv.device
+                    for t in (
+                        target.k_cache,
+                        target.v_cache,
+                        target.cache_loc,
+                        target.k_scale,
+                        target.v_scale,
+                        self.q_norm.weight,
+                        self.k_norm.weight,
+                        rope.cos_sin_cache,
+                    )
+                )
+            )
+        ):
+            return None
+        from sglang.kernels.ops.attention.table_qk_norm_rope import (
+            table_qk_norm_rope_fp8_kv,
+        )
+
+        return table_qk_norm_rope_fp8_kv(
+            qkv,
+            positions,
+            self.q_norm.weight,
+            self.k_norm.weight,
+            rope.cos_sin_cache,
+            self.num_heads,
+            self.num_kv_heads,
+            self.head_dim,
+            self.q_norm.variance_epsilon,
+            k_cache=target.k_cache,
+            v_cache=target.v_cache,
+            cache_loc=target.cache_loc,
+            k_scale=target.k_scale,
+            v_scale=target.v_scale,
+        )
 
     def kv_proj_only(
         self, hidden_states: torch.Tensor

@@ -4,6 +4,10 @@ encoding and token-level output parsing."""
 from __future__ import annotations
 
 import json
+import sys
+import threading
+import weakref
+from collections import OrderedDict
 from collections.abc import Mapping, Sequence
 from http import HTTPStatus
 from typing import TYPE_CHECKING, Any, Optional
@@ -29,6 +33,62 @@ if TYPE_CHECKING:
         Tool,
     )
     from sglang.srt.tokenizer.ergo_tokenizer import ErgoTokenizer
+
+_TOKEN_CACHE_MAX_TOKENS = 1 << 18
+_TOKEN_CACHE_MIN_CHARS = 512
+_TOKEN_CACHE_MAX_TEXT_BYTES = 16 << 20
+_TOKEN_CACHE_MAX_ENTRY_BYTES = 1 << 20
+
+
+class _TokenCache(msgspec.Struct):
+    entries: OrderedDict[bytes, tuple[int, ...]] = msgspec.field(
+        default_factory=OrderedDict
+    )
+    tokens: int = 0
+    text_bytes: int = 0
+
+
+_TOKEN_CACHES: weakref.WeakKeyDictionary[ErgoTokenizer, _TokenCache] = (
+    weakref.WeakKeyDictionary()
+)
+_TOKEN_CACHE_LOCK = threading.Lock()
+
+
+def _encode_text(tokenizer: ErgoTokenizer, text: str) -> list[int]:
+    max_tokens = _TOKEN_CACHE_MAX_TOKENS
+    if max_tokens <= 0 or len(text) < _TOKEN_CACHE_MIN_CHARS:
+        return tokenizer.encode(text)
+    if len(text) > _TOKEN_CACHE_MAX_ENTRY_BYTES:
+        return tokenizer.encode(text)
+    key = text.encode("utf-8")
+    text_bytes = sys.getsizeof(key)
+    if text_bytes > _TOKEN_CACHE_MAX_ENTRY_BYTES:
+        return tokenizer.encode(text)
+    with _TOKEN_CACHE_LOCK:
+        cache = _TOKEN_CACHES.setdefault(tokenizer, _TokenCache())
+        while cache.tokens > max_tokens:
+            evicted_text, evicted = cache.entries.popitem(last=False)
+            cache.tokens -= len(evicted)
+            cache.text_bytes -= sys.getsizeof(evicted_text)
+        if key in cache.entries:
+            cache.entries.move_to_end(key)
+            return list(cache.entries[key])
+    ids = tokenizer.encode(text)
+    if 0 < len(ids) <= max_tokens:
+        with _TOKEN_CACHE_LOCK:
+            if key not in cache.entries:
+                cache.entries[key] = tuple(ids)
+                cache.tokens += len(ids)
+                cache.text_bytes += text_bytes
+            while (
+                cache.tokens > max_tokens
+                or cache.text_bytes > _TOKEN_CACHE_MAX_TEXT_BYTES
+            ):
+                evicted_text, evicted = cache.entries.popitem(last=False)
+                cache.tokens -= len(evicted)
+                cache.text_bytes -= sys.getsizeof(evicted_text)
+    return ids
+
 
 _TEXT_PARSING_ERROR = (
     "Ergo reasoning and tool calls are framed by CONTROL token ids, which decoded "
@@ -311,8 +371,8 @@ def encode_messages(
         if role not in _SPEAKER_LABELS:
             raise ValueError(f"Unsupported Ergo chat role: {role!r}")
         if encoded:
-            encoded += tokenizer.encode("\n")
-        encoded += tokenizer.encode(_SPEAKER_LABELS[role])
+            encoded += _encode_text(tokenizer, "\n")
+        encoded += _encode_text(tokenizer, _SPEAKER_LABELS[role])
         encoded.append(protocol.open_id)
         if role == "assistant":
             encoded += _encode_assistant_body(message, tokenizer)
@@ -323,12 +383,12 @@ def encode_messages(
                 # block's leading "\n" into one token, as in the training data.
                 text += _format_tool_definitions(pending_tools)
                 pending_tools = []
-            encoded += tokenizer.encode(text)
+            encoded += _encode_text(tokenizer, text)
         if not (continues_last and index == len(ordered_messages) - 1):
             encoded.append(protocol.close_id)
 
     if not continues_last:
-        encoded += tokenizer.encode("\n" + _ASSISTANT_LABEL)
+        encoded += _encode_text(tokenizer, "\n" + _ASSISTANT_LABEL)
         encoded.append(protocol.open_id)
         encoded.append(protocol.reasoning_open_id)
         if not thinking:
@@ -375,16 +435,18 @@ def _encode_assistant_body(
     protocol = tokenizer.control_protocol
     encoded: list[int] = []
     encoded.append(protocol.reasoning_open_id)
-    encoded += tokenizer.encode(
+    encoded += _encode_text(
+        tokenizer,
         _content_to_text(message.get("reasoning_content"), role="assistant reasoning"),
     )
     encoded.append(protocol.reasoning_close_id)
-    encoded += tokenizer.encode(
-        _content_to_text(message.get("content"), role="assistant")
+    encoded += _encode_text(
+        tokenizer, _content_to_text(message.get("content"), role="assistant")
     )
     for call in message.get("tool_calls") or []:
         encoded.append(protocol.function_open_id)
-        encoded += tokenizer.encode(
+        encoded += _encode_text(
+            tokenizer,
             json.dumps(
                 _tool_call_payload(call), ensure_ascii=False, separators=(",", ":")
             ),
