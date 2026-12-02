@@ -600,7 +600,13 @@ POSITIONAL_FIELD_ORDER = (
     "_moe_runner_backend_explicitly_set",
     "_speculative_moe_runner_backend_explicitly_set",
     "speculative_dfly_block_size",
+    "prefill_delayer_mode",
+    "prefill_delayer_fill_ratio",
+    "prefill_delayer_stall_ticks",
+    "prefill_delayer_ttft_ticks",
+    "prefill_delayer_kv_high_watermark",
     "disable_mamba_decode_tracking",
+    "allowed_local_media_paths",
     "enable_mla_hicache_host_dedup",
 )
 # fmt: on

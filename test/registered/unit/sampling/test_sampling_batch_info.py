@@ -28,6 +28,7 @@ from sglang.srt.sampling.sampling_pipeline import (
     VerifyStep,
     _adjust_before_watermark,
 )
+from sglang.srt.sampling.verify_rows import VerifyRows
 from sglang.test.sampling_test_utils import dense_logit_bias_rows
 from sglang.test.test_utils import CustomTestCase
 
@@ -186,11 +187,12 @@ class TestSamplingPipelineOrder(CustomTestCase):
                 sampling_info=_make_info(
                     facts=SamplingFacts(custom_logit_processor=True)
                 ),
+                reqs=[],
                 req_pool_indices=None,
                 return_logprob=False,
                 forward_mode=SimpleNamespace(is_idle=lambda: False),
             ),
-            facts=SamplingFacts(custom_logit_processor=True),
+            rows=VerifyRows.block(torch.zeros(1, 2, dtype=torch.long)),
             watermark=SimpleNamespace(
                 apply=apply_watermark, request_filtered_rows=None
             ),
@@ -227,9 +229,8 @@ class TestSamplingPipelineOrder(CustomTestCase):
                 SimpleNamespace(
                     next_token_logits=logits, gather_vocab_shard=lambda: logits
                 ),
-                host_tree=SimpleNamespace(row_prefixes=lambda: row_prefixes),
+                host_tree=SimpleNamespace(row_prefixes=lambda pending: row_prefixes),
                 barrier=None,
-                draft_tokens=torch.zeros(1, 2, dtype=torch.long),
             )
 
         self.assertIs(verify_logits, watermarked)

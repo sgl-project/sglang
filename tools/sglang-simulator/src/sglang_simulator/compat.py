@@ -1,6 +1,7 @@
 """Early compatibility checks for the SGLang surfaces used by the simulator."""
 
 import inspect
+import os
 from importlib import metadata
 
 SIMULATOR_SERVER_ARG_OVERRIDES = {
@@ -26,10 +27,26 @@ class SGLangCompatibilityError(RuntimeError):
 
 
 def _sglang_version() -> str:
+    for dist_name in ("sglang", "sglang-cpu"):
+        try:
+            return metadata.version(dist_name)
+        except metadata.PackageNotFoundError:
+            continue
+    return "source-checkout"
+
+
+def is_cpu_engine_enabled() -> bool:
+    """Return whether CPU simulation mode is active via env var or sglang-cpu."""
+    if os.getenv("SGLANG_USE_CPU_ENGINE") == "1":
+        return True
+    if os.getenv("SGLANG_PLATFORM"):
+        return False
     try:
-        return metadata.version("sglang")
+        # Must match [project].name in python/pyproject_cpu.toml.
+        metadata.distribution("sglang-cpu")
     except metadata.PackageNotFoundError:
-        return "source-checkout"
+        return False
+    return True
 
 
 def _require_parameters(function, required: set[str], surface: str) -> None:

@@ -190,12 +190,18 @@ least one real deployment or capability boundary. Put orthogonal runtime feature
    (`python/sglang/multimodal_gen/apps/ComfyUI_SGLDiffusion/core/generator.py`) or a
    dedicated node. Adding a key without the matching plugin support makes the page lie.
 
-### Site-wiring (do all three)
+### Site-wiring (do all four)
 
 - **`docs/docs.json`** — add the page under Cookbook → `<category>` → `<Vendor>`, at
   the **top** of that vendor's `pages` (root-relative, no `.mdx`:
   `cookbook/<category>/<Vendor>/<Model>`). New vendor group → insert in the section's
   local ordering.
+- **Browse tags** — set `modalities` in the page frontmatter to what the model outputs
+  (`text`, `image`, `video`, `action`, `audio`, `3d`; vocabulary in
+  `docs/scripts/gen_cookbook_model_index.mjs`), plus `use_cases: [robotics]` where it
+  applies. The By Modality / By Use Case pages list the model from these tags; the
+  `generate-cookbook-model-index` pre-commit hook rebuilds the index and rejects a page
+  without a modality.
 - **NEW-tag hygiene** — the new page keeps `tag: NEW` (from the template). Scan the
   vendor dir for existing NEW and strip it from siblings; verify ≤1:
   `grep -rn 'tag: NEW' docs/cookbook/<category>/<Vendor>/` → at most one result. (Scan
