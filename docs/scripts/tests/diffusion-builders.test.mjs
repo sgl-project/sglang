@@ -358,6 +358,29 @@ test("H3-Image file URLs couple persistent output with a separate image download
   assert.equal(JSON.parse(curl(config).match(/-d '([\s\S]+)' \|/)[1]).response_format, "b64_json");
 });
 
+test("H3-Image FP8 attention is explicit and scoped to measured Spark workloads", () => {
+  const config = get("/MiniMax/MiniMax-H3-Image.mdx");
+  const dim = config.overlayDims.find((item) => item.id === "attention");
+  assert.equal(dim.default, "native");
+  const fp8 = dim.options.find((option) => option.id === "fp8");
+  assert.deepEqual(fp8.flags, ["--component-attention-backends.transformer fp8_fa_sm120"]);
+  const server = { hw: "dgx-spark", quantization: "mxfp8-all", attention: "fp8" };
+  for (const task of [
+    { size: "2048x2048" }, { size: "4736x3552" },
+    { mode: "edit", size: "4096x4096" },
+  ]) assert.equal(resolve(config, { ...server, ...task }).verified, true);
+  for (const task of [
+    { size: "6272x2688" }, { quality: "exact" }, { mode: "edit", size: "2048x2048" },
+    { mode: "edit", size: "4096x4096", references: "two" },
+  ]) assert.deepEqual(resolve(config, { ...server, ...task }).builder.verification,
+    { serve: "verified", request: "unverified" });
+  assert.equal(resolve(config, { ...server, quantization: "native" }).verified, false);
+  assert.equal(resolve(config, { ...server, hw: "rtxpro6000", placement: "resident" }).verified, false);
+  assert.match(resolve(config, { ...server, hw: "h200" }).builder.errors.join(" "), /SM120\/SM121/);
+  assert.match(resolve(config, { ...server, topology_mode: "manual", ring_degree: 2 }).builder.errors.join(" "), /Ring parallelism/);
+  assert.doesNotMatch(curl(config, server), /attention-backends/);
+});
+
 test("H3-Image request coverage does not change measured server coverage", () => {
   const config = get("/MiniMax/MiniMax-H3-Image.mdx");
   const server = { hw: "h200", gpus_per_node: 2, encoder: "fold" };
@@ -567,3 +590,30 @@ test("structured prompts and realtime protocols remain model-specific", () => {
   assert.equal(body(sana).diffusers_kwargs.action, "w-80,wl-80,l-80,wj-80");
   assert.ok(resolve(sana, { checkpoint: "dense", mode: "realtime" }).builder.errors.length);
 });
+
+test("Motubrain 2.0 VLA builder preserves locked single-GPU limits, MXFP8 gating, and quoted paths", async () => {
+  const page = readFileSync(join(docs, "cookbook/vla/GensPI/Motubrain-2.0.mdx"), "utf8")
+  assert.match(page, /<DiffusionModelTags\s+tags=\{\[/)
+  assert.ok(page.indexOf("## 1. Quick start") < page.indexOf("<Deployment config={config} />"))
+  assert.ok(page.indexOf("<Deployment config={config} />") < page.indexOf("## 2. Model capabilities"))
+  const src = readFileSync(join(docs, "src/snippets/configs/GensPI/motubrain2.jsx"), "utf8")
+  const { config: mb } = await import("data:text/javascript," + encodeURIComponent(src))
+  for (const [key, bounds] of Object.entries(mb.commandBuilder.resource.limits)) {
+    if (bounds.disabledWhen?.(selection(mb, { weights: "base" }))) {
+      assert.equal(bounds.disabledValue, 1, `missing disabledValue on ${key}`)
+    }
+  }
+  const bf16 = resolve(mb, { weights: "base", precision: "native", source: "hub" })
+  assert.deepEqual(bf16.builder.errors, [])
+  assert.equal(bf16.verified, false)
+  assert.ok(!bf16.flags.includes("--mxfp8"))
+  assert.ok(bf16.flags.includes("--pipeline-config-path '{{PIPELINE_CONFIG}}'"))
+  const localMxfp8 = resolve(mb, { weights: "piper", precision: "mxfp8", source: "local" })
+  assert.deepEqual(localMxfp8.builder.errors, [])
+  assert.ok(localMxfp8.flags.includes("--model-path '{{LOCAL_MODEL_PATH}}'"))
+  assert.ok(localMxfp8.flags.includes("--mxfp8"))
+  assert.ok(resolve(mb, { precision: "mxfp8", source: "hub" }).builder.errors.length > 0)
+  const precisionOpt = mb.overlayDims.find((d) => d.id === "precision").options.find((o) => o.id === "mxfp8")
+  assert.equal(precisionOpt.disabled(selection(mb, { source: "hub" })), true)
+  assert.equal(precisionOpt.disabled(selection(mb, { source: "local" })), false)
+})
