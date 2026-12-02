@@ -50,19 +50,17 @@ docker pull lmsysorg/sglang-rocm:v0.5.22-rocm720-mi30x-20261028
 
 For how to launch either image, see [Install → Method 3: Using Docker](../../../docs/get-started/install#method-3-using-docker). Substitute the inner `sglang serve ...` with whatever the command generator below produces.
 
-</Tab>
-
-<Tab title="NPU">
+**Ascend NPUs** (Atlas 800I A3):
 
 ```bash Command
-docker pull quay.io/ascend/sglang:main-cann9.1.0-a3
+docker pull swr.cn-southwest-2.myhuaweicloud.com/base_image/dockerhub/lmsysorg/sglang:cann9.2.0-a3-B050
 ```
 
 For host and platform setup, see the
 [NPU installation guide](../../../docs/hardware-platforms/ascend-npus/getting-started/installation) and the
 [quick start guide](../../../docs/hardware-platforms/ascend-npus/getting-started/quick_start).
 
-**Weights (NPU):** Download the pre-quantized [Eco-Tech/Qwen3.8-2.4T-A95B-w4a8](https://www.modelscope.cn/models/Eco-Tech/Qwen3.8-2.4T-A95B-w4a8) checkpoint, or use [msmodelslim](https://gitcode.com/Ascend/msmodelslim) to quantize from the [BF16 checkpoint](https://www.modelscope.cn/models/Qwen/Qwen3.8-2.4T-A95B). For detailed deployment instructions on Atlas 800I A3, see the [Qwen3.8-Max Ascend NPU deployment tutorial](../../../docs/hardware-platforms/ascend-npus/model-deployment/tutorials/qwen3_8_max).
+**Weights (NPU):** Download the pre-quantized [Eco-Tech/Qwen3.8-2.4T-A95B-w4a8](https://www.modelscope.cn/models/Eco-Tech/Qwen3.8-2.4T-A95B-w4a8) checkpoint (fetched automatically via `SGLANG_USE_MODELSCOPE=1`, or download locally to shared storage and point `--model-path` at that directory), or use [msmodelslim](https://gitcode.com/Ascend/msmodelslim) to quantize from the [BF16 checkpoint](https://www.modelscope.cn/models/Qwen/Qwen3.8-2.4T-A95B). For detailed deployment instructions on Atlas 800I A3, see the [Qwen3.8-Max Ascend NPU deployment tutorial](../../../docs/hardware-platforms/ascend-npus/model-deployment/tutorials/qwen3_8_max).
 
 </Tab>
 

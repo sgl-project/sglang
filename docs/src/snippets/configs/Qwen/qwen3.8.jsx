@@ -83,7 +83,6 @@ export const config = {
     "default|nvfp4":     "RadixArk/Qwen3.8-2.4T-A95B-NVFP4",
     "default|mxfp4":     "Qwen/Qwen3.8-2.4T-A95B-FP8-MXFP4",
     "default|modelslim": "Eco-Tech/Qwen3.8-2.4T-A95B-w4a8",
-    a3:                  "Eco-Tech/Qwen3.8-2.4T-A95B-w4a8",
   },
 
   placeholders: {
@@ -130,7 +129,7 @@ export const config = {
     mi300x: "lmsysorg/sglang-rocm:v0.5.22-rocm720-mi30x-20261028",
     mi350x: "lmsysorg/sglang-rocm:v0.5.23-rocm720-mi35x-20261113",
     mi355x: "lmsysorg/sglang-rocm:v0.5.23-rocm720-mi35x-20261113",
-    a3:     "quay.io/ascend/sglang:main-cann9.1.0-a3",
+    a3:     "swr.cn-southwest-2.myhuaweicloud.com/base_image/dockerhub/lmsysorg/sglang:cann9.2.0-a3-B050",
   },
 
   // Per-hardware notes shown above a multi-node command. Every multi-node recipe
@@ -977,6 +976,7 @@ export const config = {
       match: { hw: "a3", variant: "default", quant: "modelslim", strategy: "balanced", nodes: "multi-4" },
       verified: true,
       env: [
+        "SGLANG_USE_MODELSCOPE=1",
         "SGLANG_SET_CPU_AFFINITY=1",
         "SGLANG_ONE_VISIBLE_DEVICE_PER_PROCESS=1",
         "PYTORCH_NPU_ALLOC_CONF=expandable_segments:True",
