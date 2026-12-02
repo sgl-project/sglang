@@ -12,7 +12,7 @@ from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.models import qwen4_exp as model
 from sglang.test.ci.ci_register import register_npu_ci
 
-register_npu_ci(est_time=30, suite="base-b-test-1-npu-a3")
+register_npu_ci(est_time=30, suite="extra-b-test-1-npu-a3")
 pytestmark = pytest.mark.skipif(not model._is_npu, reason="NPU is required")
 
 
@@ -65,7 +65,8 @@ def _make_case(mode, fast, monkeypatch):
         physical_tokens=x.shape[0],
         processed_tokens=x.shape[0],
         lengths=torch.tensor(lengths, device="npu"),
-        row_width=width,
+        valid_rows=torch.tensor(lengths, device="npu").ne(0),
+        tokens_per_seq=width,
         req_indices=req.to("npu"),
         token_offsets=offsets.to("npu"),
         valid_tokens=(req == 0).to("npu")
@@ -90,7 +91,7 @@ def _make_case(mode, fast, monkeypatch):
 def _reference(layer, x, state, batch):
     x, state = x.cpu(), state.cpu()
     expected, next_state = torch.empty_like(x), state.clone()
-    scratch = torch.zeros(3, batch.row_width, 10240, 9, dtype=x.dtype)
+    scratch = torch.zeros(3, batch.tokens_per_seq, 10240, 9, dtype=x.dtype)
     weight = layer.conv1d.weight.detach().cpu().to(x.dtype).float()
     for req, slot in enumerate([2, 1]):
         rows = batch.req_indices.cpu() == req
