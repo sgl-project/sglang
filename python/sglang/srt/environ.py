@@ -374,6 +374,8 @@ class Envs:
     # Copy rank-local MoE slices into independent CPU storage before H2D when
     # they reference a larger mmap-backed checkpoint storage.
     SGLANG_MOE_COPY_WEIGHT_VIEWS_BEFORE_H2D = EnvBool(False)
+    # Later routed layers use pinned host memory; None keeps every layer on GPU.
+    SGLANG_ERGO_GPU_EXPERT_LAYERS = EnvInt(None)
     # Fallback for the expert_pack load format when --model-loader-extra-config
     # carries no pack_path.
     SGLANG_EXPERT_PACK_PATH = EnvStr(None)

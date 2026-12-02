@@ -2843,7 +2843,19 @@ class Fp8MoEMethod(FusedMoEMethodBase):
 
         # Keep parameter objects to preserve weight_loader attrs for hot reload.
         # Prefer in-place copy; rebind only when shape/dtype changes (online quantize).
+        has_host_backed_weights = getattr(layer, "_has_host_backed_weights", False)
+
         def _copy_or_rebind(param: Parameter, new_value: torch.Tensor) -> None:
+            # A host-backed device view cannot be the destination of a D2D copy.
+            if (
+                has_host_backed_weights
+                and param.data.data_ptr() == new_value.data_ptr()
+                and param.data.shape == new_value.shape
+                and param.data.dtype == new_value.dtype
+                and param.data.stride() == new_value.stride()
+                and param.data.device == new_value.device
+            ):
+                return
             if (
                 param.data.shape == new_value.shape
                 and param.data.dtype == new_value.dtype
@@ -2864,6 +2876,9 @@ class Fp8MoEMethod(FusedMoEMethodBase):
         layer.w2_weight_scale_inv.format_ue8m0 = True
         layer.w13_input_scale = None
         layer.w2_input_scale = None
+
+        if has_host_backed_weights:
+            torch.cuda.empty_cache()
 
         if (
             get_moe_runner_backend().is_flashinfer_trtllm()
