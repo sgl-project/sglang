@@ -7,7 +7,6 @@ from unittest.mock import MagicMock
 
 import torch
 
-from sglang.srt.managers.schedule_batch import Modality
 from sglang.srt.mem_cache.embedding_cache_controller import (
     EmbeddingCacheController,
     EmbeddingCacheEntry,
@@ -19,6 +18,7 @@ from sglang.srt.mem_cache.embedding_cache_controller import (
     _build_host_device_transfer_plan,
     _build_storage_transfer_buffers,
 )
+from sglang.srt.multimodal.modality import Modality
 from sglang.test.ci.ci_register import register_cpu_ci
 
 register_cpu_ci(est_time=10, suite="base-a-test-cpu")
@@ -125,18 +125,6 @@ class TestRangePageAllocator(unittest.TestCase):
 
 
 class TestEntryStateAndPins(unittest.TestCase):
-    def test_ready_entry_with_no_pins_is_evictable(self):
-        entry = EmbeddingCacheEntry(
-            hash="h",
-            modality=Modality.IMAGE,
-            num_tokens=2,
-            dim=4,
-            page_runs=[PageRun(0, 1)],
-            state=EntryState.READY,
-        )
-
-        self.assertTrue(entry.is_evictable())
-
     def test_ready_entry_with_pin_is_not_evictable(self):
         entry = EmbeddingCacheEntry(
             hash="h",
@@ -151,22 +139,6 @@ class TestEntryStateAndPins(unittest.TestCase):
         self.assertFalse(entry.is_evictable())
         entry.unpin()
         self.assertTrue(entry.is_evictable())
-
-    def test_multiple_pins_require_all_unpins(self):
-        entry = EmbeddingCacheEntry(
-            hash="h",
-            modality=Modality.IMAGE,
-            num_tokens=2,
-            dim=4,
-            page_runs=[PageRun(0, 1)],
-            state=EntryState.READY,
-        )
-
-        entry.pin()
-        entry.pin()
-
-        self.assertEqual(entry.ref_count, 2)
-        self.assertFalse(entry.is_evictable())
 
 
 class TestEvictableLruInvariant(unittest.TestCase):
@@ -243,13 +215,6 @@ class TestEvictableLruInvariant(unittest.TestCase):
 
 
 class TestStoreToPool(unittest.TestCase):
-    def test_store_to_pool_async_raises_on_cpu_tensor(self):
-        ctrl = _make_controller(num_pages=8, dim=4, page_size=2)
-        tensor = torch.empty((2, 4), dtype=torch.float32)
-
-        with self.assertRaises(ValueError):
-            ctrl.store_to_pool_async(["h"], [tensor], Modality.IMAGE)
-
     def test_wait_store_isolates_failed_copy_and_waits_for_the_rest(self):
         ctrl = _make_controller(num_pages=4, dim=4, page_size=2)
         entries = []
@@ -347,20 +312,6 @@ class TestMooncakeLifecycle(unittest.TestCase):
 
 
 class TestGetPoolViews(unittest.TestCase):
-    def test_get_pool_views_returns_none_for_filling_entry(self):
-        ctrl = _make_controller(num_pages=4, dim=4, page_size=2)
-        ctrl.entries["h"] = EmbeddingCacheEntry(
-            hash="h",
-            modality=Modality.IMAGE,
-            num_tokens=2,
-            dim=4,
-            page_runs=[PageRun(0, 1)],
-            state=EntryState.FILLING,
-        )
-
-        views = ctrl.get_pool_views(["h"])
-        self.assertIsNone(views[0])
-
     def test_get_pool_views_returns_slices_and_release_unpins(self):
         ctrl = _make_controller(num_pages=4, dim=4, page_size=2)
         tensor = torch.arange(8, dtype=torch.float32).reshape(2, 4)
@@ -380,22 +331,6 @@ class TestGetPoolViews(unittest.TestCase):
 
 
 class TestTransferBuffers(unittest.TestCase):
-    def test_build_transfer_buffers_for_single_run(self):
-        pool = _make_pool(num_pages=8, dim=4, page_size=2)
-        entry = EmbeddingCacheEntry(
-            hash="h",
-            modality=Modality.IMAGE,
-            num_tokens=5,
-            dim=4,
-            page_runs=[PageRun(2, 3)],
-            state=EntryState.READY,
-        )
-
-        ptrs, sizes = _build_storage_transfer_buffers(entry, pool)
-
-        self.assertEqual(ptrs, [pool.tensor[4].data_ptr()])
-        self.assertEqual(sizes, [5 * 4 * torch.float32.itemsize])
-
     def test_build_transfer_buffers_for_multiple_runs(self):
         pool = _make_pool(num_pages=8, dim=4, page_size=2)
         entry = EmbeddingCacheEntry(

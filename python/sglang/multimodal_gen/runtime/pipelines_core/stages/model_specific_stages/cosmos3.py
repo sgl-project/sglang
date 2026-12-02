@@ -14,7 +14,7 @@ import json
 import math
 from collections import deque
 from collections.abc import Iterator
-from contextlib import closing
+from contextlib import closing, contextmanager
 from fractions import Fraction
 from itertools import islice
 from typing import Any
@@ -26,13 +26,20 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 from sglang.kernels import get_kernel
-from sglang.multimodal_gen.configs.sample.sampling_params import (
-    DataType,
-    quality_allows,
+from sglang.multimodal_gen import envs as diffusion_envs
+from sglang.multimodal_gen.configs.sample.sampling_params import quality_allows
+from sglang.multimodal_gen.configs.task_type import DataType
+from sglang.multimodal_gen.runtime.cache.conditioning import (
+    _inference_cache,
+    use_gpu_conditioning_hash,
 )
-from sglang.multimodal_gen.runtime.distributed import get_local_torch_device
+from sglang.multimodal_gen.runtime.distributed import (
+    get_local_torch_device,
+    get_world_size,
+    model_parallel_is_initialized,
+)
 from sglang.multimodal_gen.runtime.distributed.communication_op import (
-    cfg_model_parallel_all_reduce,
+    cfg_model_parallel_all_gather,
 )
 from sglang.multimodal_gen.runtime.distributed.parallel_state import (
     get_classifier_free_guidance_rank,
@@ -47,10 +54,16 @@ from sglang.multimodal_gen.runtime.managers.memory_managers.component_manager im
 from sglang.multimodal_gen.runtime.models.vaes.fast_path_gate import (
     use_vae_fast_path,
 )
+from sglang.multimodal_gen.runtime.pipelines_core.request_utils import (
+    expand_request_outputs,
+)
 from sglang.multimodal_gen.runtime.pipelines_core.schedule_batch import Req
 from sglang.multimodal_gen.runtime.pipelines_core.stages.base import (
     PipelineStage,
     StageParallelismType,
+)
+from sglang.multimodal_gen.runtime.pipelines_core.stages.decoding import (
+    decode_parallelism_type,
 )
 from sglang.multimodal_gen.runtime.pipelines_core.stages.encode_while_decoding import (
     EncodeWhileDecoding,
@@ -90,10 +103,11 @@ from sglang.multimodal_gen.runtime.utils.profiler import SGLDiffusionProfiler
 from sglang.multimodal_gen.runtime.utils.vision import (
     load_image,
     load_video,
+    open_video_source,
     preprocess_image,
 )
 from sglang.srt.environ import envs
-from sglang.srt.utils.common import get_compiler_backend
+from sglang.srt.utils.device import get_compiler_backend
 
 logger = init_logger(__name__)
 
@@ -117,6 +131,18 @@ COSMOS3_V2V_FLOW_SHIFT = 10.0
 COSMOS3_ACTION_FLOW_SHIFT = 10.0
 # Edge uses a single low flow-shift for every video mode (t2v/i2v/v2v).
 COSMOS3_EDGE_VIDEO_FLOW_SHIFT = 3.0
+
+
+def _cosmos3_video_hash(video: torch.Tensor) -> tuple:
+    from sglang.kernels.ops.memory.gpu_tensor_hash_blake3 import gpu_tensor_blake3
+
+    return (
+        str(video.dtype),
+        str(video.device),
+        tuple(video.shape),
+        tuple(video.stride()),
+        gpu_tensor_blake3(video),
+    )
 
 
 def _inject_caption_metadata(
@@ -232,9 +258,12 @@ def _iter_video_frames_pyav(
     if keep not in ("first", "last"):
         raise ValueError("keep must be 'first' or 'last'")
 
-    with av.open(video_path) as container:
+    with (
+        open_video_source(video_path) as source,
+        av.open(source, options={"protocol_whitelist": "data"}) as container,
+    ):
         if not container.streams.video:
-            raise ValueError(f"No video stream in {video_path!r}")
+            raise ValueError("Input media has no video stream.")
         stream = container.streams.video[0]
         stream.codec_context.thread_type = "SLICE"
         stream.codec_context.thread_count = 1
@@ -317,7 +346,7 @@ class Cosmos3ImagePreprocessStage(PipelineStage):
         """Load transfer media as CPU ``uint8 [1, 3, T, H, W]``."""
         frames = load_video(control_path, max_frames=max_frames)
         if not frames:
-            raise ValueError(f"No frames decoded from transfer video: {control_path!r}")
+            raise ValueError("No frames decoded from transfer video.")
         frames = frames[:max_frames]
         frames_cthw = torch.stack(
             [_pil_to_uint8_tensor(frame.convert("RGB")) for frame in frames],
@@ -436,6 +465,15 @@ class Cosmos3ImagePreprocessStage(PipelineStage):
             f"{type(control_path).__name__}"
         )
 
+    def iter_sequential_requests(
+        self, batch: Req, server_args: ServerArgs
+    ) -> Iterator[Req]:
+        return iter(
+            expand_request_outputs(
+                batch, reuse_parent_trace_ctx=True, preserve_parent_metrics=True
+            )
+        )
+
     def forward(self, batch: Req, server_args: ServerArgs) -> Req:
         image_path = batch.image_path
         video_path = batch.video_path
@@ -538,7 +576,7 @@ class Cosmos3ImagePreprocessStage(PipelineStage):
                 else:
                     processed = _preprocess_video_frames_gpu(frames, target_h, target_w)
             if not processed:
-                raise ValueError(f"No frames decoded from video: {video_path!r}")
+                raise ValueError("No frames decoded from input video.")
             # Pad CUDA frames after conversion to the VAE dtype instead.
             if force_cpu:
                 if len(processed) < num_source_frames:
@@ -802,7 +840,40 @@ class Cosmos3LatentPreparationStage(PipelineStage):
         WanVAE returns a ``DiagonalGaussianDistribution``; ``mode()`` keeps
         the encoding deterministic for I2V conditioning.
         """
-        latent = self.vae.encode(video).mode()
+        cache = _inference_cache(self.vae)
+        if (
+            cache is not None
+            and cache.max_bytes > 0
+            and video.is_cuda
+            and (not model_parallel_is_initialized() or get_world_size() == 1)
+        ):
+            settings = {
+                name: value
+                for name, value in vars(self.vae).items()
+                if name.startswith(
+                    (
+                        "use_",
+                        "tile_",
+                        "blend_",
+                        "parallel_",
+                        "spatial_compression",
+                        "temporal_compression",
+                    )
+                )
+                and type(value) in (int, float, bool, str, type(None))
+            }
+            # Pass only the GPU content hash and metadata to the shared cache.
+            # Its compute scope disables the VAE's nested pixel fingerprint.
+            posterior = cache.run(
+                self.vae,
+                "cosmos3_encode",
+                (_cosmos3_video_hash(video), settings),
+                {},
+                lambda: self.vae.encode(video),
+            )
+        else:
+            posterior = self.vae.encode(video)
+        latent = posterior.mode()
         mean = (
             torch.as_tensor(self.vae.config.latents_mean)
             .view(1, -1, 1, 1, 1)
@@ -1236,6 +1307,9 @@ class Cosmos3DenoisingStage(PipelineStage):
         # ``batch.extra["transformer_extra_kwargs"]`` (e.g. the Cosmos3
         # multiview attention layout and temporal wrap period).
         self._extra_transformer_kwargs: dict[str, Any] = {}
+        # The request being denoised; bound only for one denoising loop so the
+        # stage never keeps a finished request (and its tensors) alive.
+        self._request_batch: Req | None = None
 
         # Apply torch.compile if enabled
         if server_args is not None:
@@ -1349,7 +1423,11 @@ class Cosmos3DenoisingStage(PipelineStage):
         """
         if current_timestep is None:
             current_timestep = int(timestep.flatten()[0].item())
-        with set_forward_context(current_timestep=current_timestep, attn_metadata=None):
+        with set_forward_context(
+            current_timestep=current_timestep,
+            attn_metadata=None,
+            forward_batch=self._request_batch,
+        ):
             return self.transformer(
                 hidden_states=latents,
                 encoder_hidden_states=None,  # Not used by Cosmos3
@@ -1488,10 +1566,11 @@ class Cosmos3DenoisingStage(PipelineStage):
                 :, :, current_conditional_frames - 1 : current_conditional_frames
             ].expand(-1, -1, chunk_frames - current_conditional_frames, -1, -1)
 
-        control_latents = [
-            self._encode_transfer_video(control, latent_dtype)
-            for control in control_norms
-        ]
+        with use_gpu_conditioning_hash():
+            control_latents = [
+                self._encode_transfer_video(control, latent_dtype)
+                for control in control_norms
+            ]
         condition_latents = self._encode_transfer_video(target_norm, latent_dtype)
         noise = torch.randn(
             condition_latents.shape,
@@ -1549,10 +1628,13 @@ class Cosmos3DenoisingStage(PipelineStage):
                 batch.num_inference_steps, device=batch.latents.device
             )
             batch.timesteps = self.scheduler.timesteps
-            with self.use_declared_component(
-                component_name="transformer",
-                module=self.transformer,
-                phase="denoise",
+            with (
+                self.use_declared_component(
+                    component_name="transformer",
+                    module=self.transformer,
+                    phase="denoise",
+                ),
+                self._bind_request(batch),
             ):
                 self._denoise_once(batch, server_args, generator=generator)
             with self.use_declared_component(
@@ -1687,6 +1769,9 @@ class Cosmos3DenoisingStage(PipelineStage):
         cfg_world_size = (
             get_classifier_free_guidance_world_size() if enable_cfg_parallel else 1
         )
+        # FSDP shards span the CFG ranks, so every CFG rank must issue the same
+        # all-gathers: the same number of forwards and the same UND cache misses.
+        cfg_lockstep = enable_cfg_parallel and bool(server_args.use_fsdp_inference)
 
         sp_size = get_sp_world_size()
         sp_rank = get_sp_parallel_rank() if sp_size > 1 else 0
@@ -1723,6 +1808,8 @@ class Cosmos3DenoisingStage(PipelineStage):
         # host copy for the per-step CFG window checks: a device read per step
         # would stall the host on every step's kernels
         timestep_values = timesteps.tolist()
+        # UND cache keys of the branches the previous step split across CFG ranks.
+        prev_step_cfg_split: tuple[str, ...] | None = None
 
         for i, t in progress_bar:
             # Precision is chosen once per step, before any transformer call,
@@ -1746,12 +1833,11 @@ class Cosmos3DenoisingStage(PipelineStage):
                 and control_guidance != 1.0
                 and self._cfg_active_at(timestep_values[i], control_guidance_interval)
             )
-
-            if control_cfg_active:
-                # Control-CFG owns the step: 2 branches (text guidance off) or 3
-                # (text guidance on), distributed across CFG ranks and reduced by
-                # ``_predict_noise_cfg`` (sequential per rank, no batching).
-                branches = self._control_cfg_branches(
+            # Control-CFG owns the step: 2 branches (text guidance off) or 3
+            # (text guidance on), distributed across CFG ranks and reduced by
+            # ``_predict_noise_cfg`` (sequential per rank, no batching).
+            control_branches = (
+                self._control_cfg_branches(
                     cond_text_ids,
                     cond_text_mask,
                     uncond_text_ids,
@@ -1762,14 +1848,33 @@ class Cosmos3DenoisingStage(PipelineStage):
                     text_guidance_scale=effective_scale,
                     control_guidance_scale=control_guidance,
                 )
+                if control_cfg_active
+                else None
+            )
+            if not cfg_lockstep:
+                step_cfg_split = None
+            elif control_branches is not None:
+                step_cfg_split = tuple(b["cache_key"] for b in control_branches)
+            elif do_cfg and effective_scale != 1.0:
+                step_cfg_split = ("cond", "uncond")
+            else:
+                step_cfg_split = None
+            if i > 0 and step_cfg_split != prev_step_cfg_split:
+                # Each rank caches only its share of the split branches; once that
+                # changes, a miss on one rank alone would issue unmatched all-gathers.
+                self.transformer.reset_cache()
+            prev_step_cfg_split = step_cfg_split
+
+            if control_branches is not None:
                 noise_pred = self._predict_noise_cfg(
-                    branches,
+                    control_branches,
                     latents=latents,
                     timestep=timestep,
                     video_shape=video_shape,
                     fps=fps,
                     cfg_rank=cfg_rank,
                     cfg_world_size=cfg_world_size,
+                    cfg_lockstep=cfg_lockstep,
                     noisy_frame_mask=velocity_mask,
                     current_timestep=i,
                     sound_latents=sound_latents,
@@ -1872,6 +1977,7 @@ class Cosmos3DenoisingStage(PipelineStage):
                         fps=fps,
                         cfg_rank=cfg_rank,
                         cfg_world_size=cfg_world_size,
+                        cfg_lockstep=cfg_lockstep,
                         noisy_frame_mask=velocity_mask,
                         current_timestep=i,
                         sound_latents=sound_latents,
@@ -1880,6 +1986,7 @@ class Cosmos3DenoisingStage(PipelineStage):
                         action_noisy_mask=action_velocity_mask,
                         action_fps=action_fps,
                         action_start_frame_offset=action_start_frame_offset,
+                        combine_as_text_cfg=control_latents is None,
                     )
             else:
                 # No CFG this step (guidance off or outside the CFG window): a
@@ -1971,6 +2078,7 @@ class Cosmos3DenoisingStage(PipelineStage):
                     velocity_mask * latents + (1.0 - velocity_mask) * condition_latents
                 )
 
+            self.check_cancelled(batch)
             if batch.profile and not batch.is_warmup:
                 self.step_profile()
 
@@ -1998,12 +2106,23 @@ class Cosmos3DenoisingStage(PipelineStage):
     def forward(self, batch: Req, server_args: ServerArgs) -> Req:
         if batch.extra.get("transfer_plan") is not None:
             return self._forward_transfer(batch, server_args)
-        with self.use_declared_component(
-            component_name="transformer",
-            module=self.transformer,
-            phase="denoise",
+        with (
+            self.use_declared_component(
+                component_name="transformer",
+                module=self.transformer,
+                phase="denoise",
+            ),
+            self._bind_request(batch),
         ):
             return self._denoise_once(batch, server_args)
+
+    @contextmanager
+    def _bind_request(self, batch: Req):
+        self._request_batch = batch
+        try:
+            yield
+        finally:
+            self._request_batch = None
 
     def _predict_noise_cfg(
         self,
@@ -2015,6 +2134,7 @@ class Cosmos3DenoisingStage(PipelineStage):
         fps: float,
         cfg_rank: int,
         cfg_world_size: int,
+        cfg_lockstep: bool = False,
         noisy_frame_mask: torch.Tensor | None = None,
         current_timestep: int | None = None,
         sound_latents: torch.Tensor | None = None,
@@ -2023,6 +2143,7 @@ class Cosmos3DenoisingStage(PipelineStage):
         action_noisy_mask: torch.Tensor | None = None,
         action_fps: float | None = None,
         action_start_frame_offset: int = 1,
+        combine_as_text_cfg: bool = False,
     ) -> torch.Tensor | tuple[torch.Tensor, ...]:
         """Combine CFG branches as the weighted sum ``sum_b coeff_b * f(branch_b)``.
 
@@ -2032,14 +2153,26 @@ class Cosmos3DenoisingStage(PipelineStage):
         identical on every CFG rank.
 
         Branches are distributed round-robin across the ``cfg_world_size`` CFG
-        ranks. A rank runs its branches sequentially and a final sum all-reduce
-        combines ranks. Forwards are never batched, which preserves each text
-        branch's native length and bounds activation memory with control inputs.
+        ranks. A rank runs its branches sequentially. Forwards are never batched,
+        which preserves each text branch's native length and bounds activation
+        memory with control inputs.
+
+        Under CFG parallel the raw branch predictions are all-gathered and every
+        rank combines them in branch order, so the BF16 result is the one a
+        single rank computes; a sum all-reduce of per-rank partials adds the
+        branches in a different order. ``combine_as_text_cfg`` combines the
+        ``[cond, uncond]`` pair as ``uncond + g * (cond - uncond)``, the order
+        of the single-GPU control-free text CFG paths.
         """
-        acc = None
-        for i, branch in enumerate(branches):
-            if i % cfg_world_size != cfg_rank:
-                continue
+        local_preds: dict[int, tuple[torch.Tensor, ...]] = {}
+        for round_start in range(0, len(branches), cfg_world_size):
+            i = round_start + cfg_rank
+            # Under lockstep a rank with no branch left reruns the round's first one
+            # and discards it, so every rank runs the same number of forwards.
+            is_pad = i >= len(branches)
+            if is_pad and not cfg_lockstep:
+                break
+            branch = branches[round_start] if is_pad else branches[i]
             out = self._run_transformer(
                 latents=latents,
                 timestep=timestep,
@@ -2059,32 +2192,72 @@ class Cosmos3DenoisingStage(PipelineStage):
                 action_start_frame_offset=action_start_frame_offset,
                 control_latents=branch["control_latents"],
             )
-            coeff = branch["coeff"]
-            if isinstance(out, tuple):
-                scaled = tuple(coeff * prediction for prediction in out)
-                acc = (
-                    scaled
-                    if acc is None
-                    else tuple(
-                        total + contribution
-                        for total, contribution in zip(acc, scaled, strict=True)
-                    )
-                )
-            else:
-                scaled = coeff * out
-                acc = scaled if acc is None else acc + scaled
-
-        if acc is None:
-            # More ranks than branches: contribute zeros to the all-reduce.
-            acc = self._zero_like_output(latents, action_latents, sound_latents)
+            if is_pad:
+                continue
+            local_preds[i] = out if isinstance(out, tuple) else (out,)
 
         if cfg_world_size > 1:
-            if isinstance(acc, tuple):
-                return tuple(
-                    cfg_model_parallel_all_reduce(prediction) for prediction in acc
+            zeros = self._zero_like_output(latents, action_latents, sound_latents)
+            preds = self._all_gather_cfg_branches(
+                local_preds,
+                num_branches=len(branches),
+                cfg_rank=cfg_rank,
+                cfg_world_size=cfg_world_size,
+                zeros=zeros if isinstance(zeros, tuple) else (zeros,),
+            )
+        else:
+            preds = [local_preds[i] for i in range(len(branches))]
+
+        if combine_as_text_cfg:
+            g = branches[0]["coeff"]
+            combined = tuple(
+                u + g * (c - u) for c, u in zip(preds[0], preds[1], strict=True)
+            )
+        else:
+            combined = None
+            for branch, pred in zip(branches, preds, strict=True):
+                scaled = tuple(branch["coeff"] * p for p in pred)
+                combined = (
+                    scaled
+                    if combined is None
+                    else tuple(
+                        total + contribution
+                        for total, contribution in zip(combined, scaled, strict=True)
+                    )
                 )
-            return cfg_model_parallel_all_reduce(acc)
-        return acc
+        return combined if len(combined) > 1 else combined[0]
+
+    @staticmethod
+    def _all_gather_cfg_branches(
+        local_preds: dict[int, tuple[torch.Tensor, ...]],
+        *,
+        num_branches: int,
+        cfg_rank: int,
+        cfg_world_size: int,
+        zeros: tuple[torch.Tensor, ...],
+    ) -> list[tuple[torch.Tensor, ...]]:
+        """All-gather round-robin branch predictions back into branch order.
+
+        Slot ``s`` of rank ``r`` holds branch ``s * cfg_world_size + r``; ranks
+        with fewer branches send zeros for the empty slots.
+        """
+        num_slots = -(-num_branches // cfg_world_size)
+        gathered = []
+        for slot in range(num_slots):
+            pred = local_preds.get(slot * cfg_world_size + cfg_rank, zeros)
+            gathered.append(
+                [
+                    cfg_model_parallel_all_gather(p, dim=0, separate_tensors=True)
+                    for p in pred
+                ]
+            )
+        return [
+            tuple(
+                per_rank[bid % cfg_world_size]
+                for per_rank in gathered[bid // cfg_world_size]
+            )
+            for bid in range(num_branches)
+        ]
 
     def _predict_noise_text_cfg_serial(
         self,
@@ -2414,8 +2587,6 @@ class Cosmos3DecodingStage(PipelineStage):
     Returns OutputBatch instead of Req to signal pipeline completion.
     """
 
-    parallelism_type = StageParallelismType.REPLICATED
-
     def __init__(self, vae, guardrails: bool = False, sound_tokenizer=None):
         super().__init__()
         self.vae = vae
@@ -2429,6 +2600,10 @@ class Cosmos3DecodingStage(PipelineStage):
             )
 
             _init_guardrails()
+
+    @property
+    def parallelism_type(self) -> StageParallelismType:
+        return decode_parallelism_type(self.vae)
 
     def verify_input(self, batch: Req, server_args: ServerArgs) -> VerificationResult:
         result = VerificationResult()
@@ -2486,7 +2661,6 @@ class Cosmos3DecodingStage(PipelineStage):
         if (
             not self.vae.supports_decode_on_frames
             or (self._guardrails and batch.use_guardrails is not False)
-            or (self.sound_tokenizer is not None and batch.audio_latents is not None)
             or batch.action_latents is not None
             or batch.extra.get("transfer_plan") is not None
         ):
@@ -2496,9 +2670,41 @@ class Cosmos3DecodingStage(PipelineStage):
         )
         if save_file_path is None:
             return None
+        has_audio = self.sound_tokenizer is not None and batch.audio_latents is not None
+        if has_audio:
+            if not diffusion_envs.SGLANG_USE_NVENC:
+                return None
+            from sglang.multimodal_gen.runtime.postprocess.nvenc_video_encoder import (
+                supports_nvenc,
+            )
+
+            if not supports_nvenc(batch.latents.device):
+                return None
         return EncodeWhileDecoding(
-            save_file_path, batch, finish_frames=self._postprocess_tensor
+            save_file_path,
+            batch,
+            # Keep the VAE's returned frames intact if encoding needs to fall back.
+            finish_frames=lambda frames: frames.mul(0.5).add_(0.5).clamp_(0, 1).float(),
+            use_nvenc=diffusion_envs.SGLANG_USE_NVENC,
         )
+
+    def _decode_audio(self, batch: Req, device: torch.device):
+        if self.sound_tokenizer is None or batch.audio_latents is None:
+            return None, None
+        with self.use_declared_component(
+            component_name="sound_tokenizer", module=self.sound_tokenizer
+        ) as sound_tokenizer:
+            assert sound_tokenizer is not None
+            with torch.no_grad():
+                decoded_audio = sound_tokenizer.decode(batch.audio_latents.to(device))
+        audio = decoded_audio.float().cpu()
+        audio_sample_rate = sound_tokenizer.sample_rate
+        self.log_debug(
+            "Decoded audio tensor shape: %s @ %s Hz",
+            tuple(audio.shape),
+            audio_sample_rate,
+        )
+        return audio, audio_sample_rate
 
     @staticmethod
     def _postprocess_video_np(video: torch.Tensor, is_image_gen: bool) -> np.ndarray:
@@ -2591,6 +2797,17 @@ class Cosmos3DecodingStage(PipelineStage):
                 **action_metadata,
             )
 
+        pre_encoded_paths = batch.extra.pop("streamed_video_output_file_paths", None)
+        if pre_encoded_paths is not None:
+            return OutputBatch(
+                output=None,
+                output_file_paths=pre_encoded_paths,
+                action_pred=action_pred,
+                metrics=batch.metrics,
+                rollout_trajectory_data=batch.rollout_trajectory_data,
+                **action_metadata,
+            )
+
         is_image_gen = batch.data_type == DataType.IMAGE
         self.log_info(
             "Decoding latents to image..."
@@ -2620,9 +2837,24 @@ class Cosmos3DecodingStage(PipelineStage):
                             stream.abort()
                         raise
             if output_file_paths is not None:
+                audio, audio_sample_rate = self._decode_audio(batch, device)
+                if audio is not None:
+                    from sglang.multimodal_gen.runtime.entrypoints.utils import (
+                        _maybe_mux_audio_into_mp4,
+                    )
+
+                    _maybe_mux_audio_into_mp4(
+                        save_file_path=output_file_paths[0],
+                        audio=audio,
+                        frames=range(int(decoded.shape[2])),
+                        fps=batch.fps,
+                        audio_sample_rate=audio_sample_rate,
+                    )
                 return OutputBatch(
                     output=None,
                     output_file_paths=output_file_paths,
+                    audio=audio,
+                    audio_sample_rate=audio_sample_rate,
                     metrics=batch.metrics,
                     rollout_trajectory_data=batch.rollout_trajectory_data,
                     **action_metadata,
@@ -2646,24 +2878,7 @@ class Cosmos3DecodingStage(PipelineStage):
         elif not is_image_gen:
             self.log_debug("Postprocessed video tensor shape: %s", output.shape)
 
-        audio = None
-        audio_sample_rate = None
-        if self.sound_tokenizer is not None and batch.audio_latents is not None:
-            with self.use_declared_component(
-                component_name="sound_tokenizer", module=self.sound_tokenizer
-            ) as sound_tokenizer:
-                assert sound_tokenizer is not None
-                with torch.no_grad():
-                    decoded_audio = sound_tokenizer.decode(
-                        batch.audio_latents.to(device)
-                    )
-            audio = decoded_audio.float().cpu()
-            audio_sample_rate = sound_tokenizer.sample_rate
-            self.log_debug(
-                "Decoded audio tensor shape: %s @ %s Hz",
-                tuple(audio.shape),
-                audio_sample_rate,
-            )
+        audio, audio_sample_rate = self._decode_audio(batch, device)
 
         return OutputBatch(
             output=output,

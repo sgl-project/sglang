@@ -2,7 +2,8 @@
 
 trtllm_mha's fmha_v2 prefill reaches V from k_cache's base pointer via int32
 block offsets and falls back to a full-pool copy (with only a warning) when
-the layout breaks. This pins the invariant that path relies on.
+the layout breaks. This pins the invariant that path relies on. ROCm keeps K
+and V in separate allocations.
 
     python -m pytest test/registered/unit/mem_cache/test_mha_pool_fused_kv_layout.py -v
 """
@@ -13,6 +14,7 @@ import torch
 
 from sglang.srt.mem_cache.memory_pool import MHATokenToKVPool
 from sglang.test.ci.ci_register import register_cpu_ci
+from sglang.test.test_utils import CustomTestCase
 
 register_cpu_ci(est_time=5, suite="base-a-test-cpu")
 
@@ -21,21 +23,26 @@ HEAD_DIM = 128
 LAYER_NUM = 2
 
 
-class TestMHAPoolFusedKVLayout(unittest.TestCase):
+def _make_pool(page_size, kv_cache_layout=None):
+    return MHATokenToKVPool(
+        size=page_size * 7,
+        page_size=page_size,
+        dtype=torch.bfloat16,
+        head_num=HEAD_NUM,
+        head_dim=HEAD_DIM,
+        layer_num=LAYER_NUM,
+        device="cpu",
+        enable_memory_saver=False,
+        enable_alt_stream=False,
+        kv_cache_layout=kv_cache_layout,
+    )
+
+
+class TestMHAPoolFusedKVLayout(CustomTestCase):
     def test_v_is_block_aligned_offset_from_k(self):
         for page_size in (16, 32, 64):
             with self.subTest(page_size=page_size):
-                pool = MHATokenToKVPool(
-                    size=page_size * 7,
-                    page_size=page_size,
-                    dtype=torch.bfloat16,
-                    head_num=HEAD_NUM,
-                    head_dim=HEAD_DIM,
-                    layer_num=LAYER_NUM,
-                    device="cpu",
-                    enable_memory_saver=False,
-                    enable_alt_stream=False,
-                )
+                pool = _make_pool(page_size)
                 for layer_id in range(LAYER_NUM):
                     k_buf, v_buf = pool.get_kv_buffer(layer_id)
                     # Same paged view and block size the fmha_v2 path computes.

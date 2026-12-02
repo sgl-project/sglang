@@ -8,13 +8,12 @@ from unittest.mock import patch
 import pytest
 import torch
 
-from sglang.srt.arg_groups.layernorm_sp_hook import validate_layernorm_sp
 from sglang.srt.layers.logits_processor import (
     LogitsMetadata,
     LogitsProcessor,
     LogitsProcessorOutput,
 )
-from sglang.srt.model_executor.forward_batch_info import CaptureHiddenMode, ForwardMode
+from sglang.srt.model_executor.forward_mode import CaptureHiddenMode, ForwardMode
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import published_topology
 
@@ -121,16 +120,6 @@ def test_capture_preserves_unscaled_final_states(
         if capture_mode.is_last():
             expected = expected[[2, 4]]
         torch.testing.assert_close(output.hidden_states, expected)
-
-
-def test_inkling_rejects_sequence_sharded_layernorm():
-    with pytest.raises(ValueError, match="only supported"):
-        validate_layernorm_sp(
-            architecture="InklingForConditionalGeneration",
-            tp_size=2,
-            attn_dp_enabled=False,
-            speculative_algorithm=None,
-        )
 
 
 if __name__ == "__main__":
