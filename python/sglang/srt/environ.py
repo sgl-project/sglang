@@ -1531,8 +1531,6 @@ class Envs:
     SGLANG_OPT_SM120_DIRECT_SWA_KV = EnvBool(False)
     SGLANG_FLASHINFER_PREFILL_SPLIT_TILE_SIZE = EnvInt(4096)
     SGLANG_FLASHINFER_DECODE_SPLIT_TILE_SIZE = EnvInt(2048)
-    # Deterministic inference on the flashinfer backend: FlashInfer's
-    # batch-invariant attention instead of fixed-split FA2; keeps the radix cache.
     SGLANG_ENABLE_FLASHINFER_BATCH_INVARIANT_ATTENTION = EnvBool(False)
     SGLANG_FLASHINFER_AUTOTUNE_CACHE = EnvBool(True)
     # Also autotune one EXTEND-shaped dummy at max_prefill_tokens during

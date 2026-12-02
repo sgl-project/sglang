@@ -54,9 +54,6 @@ class TestFlashinferDeterministic(TestDeterministicBase):
 @unittest.skipIf(_is_xpu, "CUDA runner only")
 @unittest.skipIf(is_in_amd_ci(), "Skip for AMD CI.")
 class TestFlashinferBatchInvariantDeterministic(TestDeterministicBase):
-    """FlashInfer batch-invariant attention keeps the radix cache, and gives
-    prefill and decode the same logprobs."""
-
     @classmethod
     def setUpClass(cls):
         reason = flashinfer_unsupported_reason()

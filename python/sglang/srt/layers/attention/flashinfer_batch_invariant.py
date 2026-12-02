@@ -1,10 +1,6 @@
 """Gate for FlashInfer's batch-invariant attention under deterministic inference.
 
-The batch-invariant wrappers give a token the same attention output bits
-whatever the batch, the cached prefix, the prefill chunking, prefill or decode,
-and CUDA graph or eager, so the flashinfer backend keeps the radix cache and
-unaligned prefill chunks in deterministic mode. Everything the wrappers do not
-cover is excluded here, at startup; nothing falls back per request.
+Decided once at startup; nothing falls back per request.
 """
 
 from __future__ import annotations
@@ -26,10 +22,8 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 SUPPORTED_HEAD_DIMS = (64, 128, 256)
-# FlashInfer's batch-invariant attention takes power-of-two page sizes up to this.
 MAX_KV_PAGE_SIZE = 128
 
-# Decode and paged prefill replan the wrappers of a captured CUDA graph.
 _CUDA_GRAPH_WRAPPERS = (
     "BatchDecodeWithPagedKVCacheWrapper",
     "BatchPrefillWithPagedKVCacheWrapper",
@@ -43,8 +37,7 @@ _OPT_OUT_HINT = (
 
 @lru_cache(maxsize=1)
 def flashinfer_unsupported_reason() -> Optional[str]:
-    """Why the installed FlashInfer cannot run batch-invariant attention the way
-    this backend drives it, or None if it can."""
+    """Why the installed FlashInfer cannot be used, or None if it can."""
     if not is_flashinfer_available():
         return "FlashInfer is not available"
     import flashinfer
@@ -71,8 +64,6 @@ def flashinfer_unsupported_reason() -> Optional[str]:
 
 
 def _static_unsupported_reason(cfg: Any, model_config: ModelConfig) -> Optional[str]:
-    """What the launch configuration alone rules out. ``cfg`` is server-args
-    shaped; the same answer is needed before and after the model is built."""
     reason = flashinfer_unsupported_reason()
     if reason is not None:
         return reason
@@ -117,8 +108,6 @@ def _static_unsupported_reason(cfg: Any, model_config: ModelConfig) -> Optional[
 def use_flashinfer_batch_invariant_attention(
     cfg: Any, model_config: ModelConfig, *, warn: bool = False
 ) -> bool:
-    """Whether deterministic inference runs FlashInfer's batch-invariant
-    attention instead of the fixed-split FA2 configuration."""
     if not cfg.enable_deterministic_inference:
         return False
     if not envs.SGLANG_ENABLE_FLASHINFER_BATCH_INVARIANT_ATTENTION.get():
@@ -138,9 +127,7 @@ def use_flashinfer_batch_invariant_attention(
 def check_radix_cache_for_fixed_split_attention(
     cfg: Any, *, radix_cache_enabled: bool
 ) -> None:
-    """Fail startup when argument resolution kept the radix cache for the
-    batch-invariant wrappers and the final configuration no longer allows them:
-    fixed-split FA2 is not invariant to the cached prefix."""
+    """Fixed-split FA2 is not invariant to the cached prefix."""
     if (
         radix_cache_enabled
         and cfg.attention_backend == "flashinfer"
@@ -153,9 +140,7 @@ def check_radix_cache_for_fixed_split_attention(
 
 
 def check_model_for_batch_invariant_attention(model_runner: ModelRunner) -> None:
-    """Fail startup when the built model has attention the wrappers do not
-    cover. The radix cache and the chunk alignment were already resolved for
-    them, so the fixed-split path is no longer a valid fallback here."""
+    """Fail startup when the built model has attention the wrappers do not cover."""
     from sglang.srt.layers.radix_attention import AttentionType, RadixAttention
 
     reason = None
@@ -187,14 +172,8 @@ def check_model_for_batch_invariant_attention(model_runner: ModelRunner) -> None
 
 
 def kv_page_size_for_batch_invariant_attention(model_runner: ModelRunner) -> int:
-    """Page size FlashInfer plans with under the gate.
-
-    With --page-size P > 1 the paged allocator gives a request whole pages that
-    it fills in order, and the radix cache shares whole pages only, so position
-    t of a request sits at offset t % P of its page t // P. FlashInfer then
-    reads the pool as pages of P keys, which its kernels load faster than one
-    index per token. Any pool without that layout keeps one index per token.
-    """
+    """Page size FlashInfer plans with: --page-size on a plain paged pool, where
+    position t of a request sits at offset t % P of its page t // P; otherwise 1."""
     from sglang.srt.mem_cache.allocator import PagedTokenToKVPoolAllocator
     from sglang.srt.mem_cache.memory_pool import MHATokenToKVPool
 
@@ -241,11 +220,7 @@ def pack_kv_pages(
     kv_indptr: torch.Tensor,
     kv_indices: Optional[torch.Tensor] = None,
 ):
-    """Page table of a batch for FlashInfer: the page of every page_size-th
-    position of each request. Fills kv_indptr (and kv_indices when given) and
-    returns (kv_indptr, kv_indices, host kv_indptr, host last-page lengths), so
-    a plan needs no device readback.
-    """
+    """Returns (kv_indptr, kv_indices, host kv_indptr, host last-page lengths)."""
     bs = seq_lens.numel()
     if seq_lens_cpu is None:
         seq_lens_cpu = seq_lens.cpu()

@@ -1963,7 +1963,6 @@ class Scheduler(
                 use_flashinfer_batch_invariant_attention,
             )
 
-            # Batch-invariant attention needs no aligned prefill chunk ends.
             if use_flashinfer_batch_invariant_attention(
                 self.server_args, self.model_config
             ):

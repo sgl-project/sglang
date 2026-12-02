@@ -130,9 +130,6 @@ class TestFlashInferBatchInvariantGate(CustomTestCase):
 
 
 class TestFlashInferCapability(CustomTestCase):
-    """The gate reads FlashInfer's public capability lists only, so a
-    FlashInfer without them keeps the fixed-split path."""
-
     def reason(self, capabilities):
         flashinfer = ModuleType("flashinfer")
         flashinfer.__version__ = "0.0.0"

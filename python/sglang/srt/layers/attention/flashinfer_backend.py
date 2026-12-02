@@ -487,8 +487,6 @@ class FlashInferAttnBackend(AttentionBackend):
         self.prefill_split_tile_size = None
         self.decode_split_tile_size = None
         self.disable_cuda_graph_kv_split = False
-        # FlashInfer's batch-invariant wrappers replace the fixed-split FA2
-        # configuration below.
         self.batch_invariant = (
             self.__class__ is FlashInferAttnBackend
             and use_flashinfer_batch_invariant_attention(
@@ -497,7 +495,6 @@ class FlashInferAttnBackend(AttentionBackend):
         )
         self.wrapper_kwargs = {}
         self.prefill_plan_kwargs = {}
-        # Page size of the KV indices FlashInfer plans over; 1 is one index per token.
         self.kv_page_size = 1
         if self.batch_invariant:
             check_model_for_batch_invariant_attention(model_runner)
@@ -2166,7 +2163,6 @@ class FlashInferIndicesUpdaterDecode:
         plan: IterationIds,
         req_pool_indices: torch.Tensor,
     ):
-        """Plan over the pool's pages; the lengths are handed over on the host."""
         assert spec_info is None
         wrapper = decode_wrappers[0]
         kv_indptr, kv_indices, kv_indptr_cpu, kv_last_page_len = pack_kv_pages(
@@ -2176,7 +2172,6 @@ class FlashInferIndicesUpdaterDecode:
             seq_lens_cpu,
             self.attn_backend.kv_page_size,
             self.kv_indptr[0],
-            # Directly write to the cuda graph input buffer
             wrapper._paged_kv_indices_buf if wrapper.is_cuda_graph_enabled else None,
         )
         plan_kwargs = {}
@@ -2205,7 +2200,6 @@ class FlashInferIndicesUpdaterDecode:
 
 
 class FlashInferIndicesUpdaterPrefill:
-    # Extra plan arguments of the paged wrapper.
     paged_plan_kwargs: dict = {}
 
     def __init__(self, model_runner: ModelRunner, attn_backend: FlashInferAttnBackend):
@@ -2337,7 +2331,6 @@ class FlashInferIndicesUpdaterPrefill:
         *,
         plan: IterationIds,
     ):
-        """Plan the paged wrapper over the pool's pages."""
         assert spec_info is None and prefix_lens is not None
         assert not use_ragged and custom_kv_indices is None
         bs = len(seq_lens)
