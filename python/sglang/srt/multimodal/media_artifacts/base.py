@@ -41,8 +41,17 @@ from sglang.srt.multimodal.cache import (
     parse_content_hash,
     snapshot_media,
 )
-from sglang.srt.multimodal.media_budget import decoding_admitted_media
-from sglang.srt.multimodal.media_io import CLIENT_MEDIA_EXCEPTIONS, load_image
+from sglang.srt.multimodal.media_budget import (
+    decoding_admitted_image_pixels,
+    decoding_admitted_media,
+    get_image_pixel_budget,
+)
+from sglang.srt.multimodal.media_errors import media_load_error
+from sglang.srt.multimodal.media_io import (
+    CLIENT_MEDIA_EXCEPTIONS,
+    image_size_from_header,
+    load_image,
+)
 from sglang.srt.multimodal.modality import Modality
 
 
@@ -179,6 +188,22 @@ class MediaArtifactCacheMixin:
                 f"{modality.name.lower()} artifact identity requires a model adapter"
             )
         return snapshot_media(source)
+
+    def _snapshot_media_with_image_size(
+        self, source: Any, modality: Modality
+    ) -> tuple[MediaSnapshot, Optional[tuple[int, int]]]:
+        snapshot = self.snapshot_media_source(source, modality)
+        if not isinstance(snapshot.data, bytes):
+            return snapshot, None
+        try:
+            return snapshot, image_size_from_header(snapshot.data)
+        except CLIENT_MEDIA_EXCEPTIONS as e:
+            error, cause = media_load_error(ValueError, modality, source, e)
+            raise error from cause
+
+    def _decode_admitted_image_snapshot(self, snapshot, modality):
+        with decoding_admitted_image_pixels(snapshot.data):
+            return self.decode_media_snapshot(snapshot, modality)
 
     def prepare_artifact_batch(
         self, entries: Sequence[MediaArtifactInput]
@@ -330,14 +355,23 @@ class MediaArtifactCacheMixin:
             load_indices.append(index)
 
         # 2. read cache: build artifact key from media snapshot then try reading cache
+        pixel_budget = get_image_pixel_budget() if modality == Modality.IMAGE else None
+        snapshot_source = (
+            self._snapshot_media_with_image_size
+            if pixel_budget is not None
+            else self.snapshot_media_source
+        )
+        image_sizes: dict[int, tuple[int, int]] = {}
         snapshot_futures = {
-            index: self.io_executor.submit(
-                self.snapshot_media_source, media_data[index], modality
-            )
+            index: self.io_executor.submit(snapshot_source, media_data[index], modality)
             for index in load_indices
         }
         for index, future in snapshot_futures.items():
             snapshot = await asyncio.wrap_future(future)
+            if pixel_budget is not None:
+                snapshot, image_size = snapshot
+                if image_size is not None:
+                    image_sizes[index] = image_size
             caller_hash = content_hashes[index]
             if caller_hash is not None and caller_hash != snapshot.content_digest:
                 raise ValueError(
@@ -358,17 +392,27 @@ class MediaArtifactCacheMixin:
 
         # 3. deduplicate misses before decode
         first_index_by_key: dict[str, int] = {}
-        previous_metadata: dict[str, MediaArtifact] = {}
         for index in load_indices:
             if artifacts[index] is not None:
                 continue
             key = keys[index]
             assert key is not None
-            if key not in first_index_by_key:
-                first_index_by_key[key] = index
-                previous = self.mm_preprocess_cache.pop(key)
-                if previous is not None:
-                    previous_metadata[key] = previous
+            first_index_by_key.setdefault(key, index)
+
+        # Each request pays before its misses can be shared with other requests.
+        admitted_image_indices: set[int] = set()
+        if pixel_budget is not None:
+            for index in first_index_by_key.values():
+                image_size = image_sizes.get(index)
+                if image_size is not None:
+                    pixel_budget.charge(image_size)
+                    admitted_image_indices.add(index)
+
+        previous_metadata: dict[str, MediaArtifact] = {}
+        for key in first_index_by_key:
+            previous = self.mm_preprocess_cache.pop(key)
+            if previous is not None:
+                previous_metadata[key] = previous
 
         unique_keys = list(first_index_by_key)
 
@@ -397,6 +441,7 @@ class MediaArtifactCacheMixin:
                     previous_metadata,
                     resolved_by_key,
                     modality,
+                    admitted_image_indices,
                 )
             )
             # shared work outlives cancellation of this request
@@ -487,6 +532,7 @@ class MediaArtifactCacheMixin:
         previous_metadata: Mapping[str, MediaArtifact],
         resolved_by_key: dict[str, MediaArtifact],
         modality: Modality,
+        admitted_image_indices: set[int],
     ) -> None:
         """Decode and preprocess claimed misses, then wake concurrent waiters.
 
@@ -501,10 +547,13 @@ class MediaArtifactCacheMixin:
                 index = first_index_by_key[missed.key]
                 snapshot = snapshots[index]
                 assert snapshot is not None
+                decode = (
+                    self._decode_admitted_image_snapshot
+                    if index in admitted_image_indices
+                    else self.decode_media_snapshot
+                )
                 media = await asyncio.wrap_future(
-                    self.io_executor.submit(
-                        self.decode_media_snapshot, snapshot, modality
-                    )
+                    self.io_executor.submit(decode, snapshot, modality)
                 )
                 missed_media.append(
                     MediaArtifactInput(

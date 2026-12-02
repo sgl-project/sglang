@@ -5,14 +5,17 @@ import unittest
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, replace
 from typing import Optional
+from unittest.mock import patch
 
 from PIL import Image
 
+from sglang.srt.environ import envs
 from sglang.srt.multimodal.cache import MultimodalPreprocessCache, snapshot_media
 from sglang.srt.multimodal.media_artifacts import (
     MediaArtifactCacheMixin,
     MediaArtifactInput,
 )
+from sglang.srt.multimodal.media_budget import MediaThreadPool, media_budget
 from sglang.srt.multimodal.modality import Modality
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
@@ -90,6 +93,45 @@ class _Processor(MediaArtifactCacheMixin):
 
 
 class TestMediaArtifactProcessor(CustomTestCase):
+    def test_pixel_limit_rejects_before_claiming_shared_cache_misses(self):
+        class Decoder(_Processor):
+            gpu_image_decode = False
+            decode_media_snapshot = MediaArtifactCacheMixin.decode_media_snapshot
+
+        def png(color):
+            buffer = io.BytesIO()
+            Image.new("RGB", (8, 8), color).save(buffer, format="PNG")
+            return buffer.getvalue()
+
+        processor = Decoder()
+        processor.io_executor.shutdown()
+        processor.io_executor = MediaThreadPool(2)
+        first, second = png("navy"), png("olive")
+
+        async def exercise():
+            with envs.SGLANG_IMAGE_DECODE_MAX_REQUEST_PIXELS.override(64):
+                with (
+                    media_budget(),
+                    patch.object(
+                        processor.mm_preprocess_cache,
+                        "lookup_or_claim_many",
+                        side_effect=AssertionError(
+                            "claimed work before pixel admission"
+                        ),
+                    ),
+                    self.assertRaisesRegex(ValueError, "request pixel budget"),
+                ):
+                    await processor.prepare_media_artifacts([first, second])
+
+                with media_budget():
+                    artifacts = await processor.prepare_media_artifacts([first])
+                    self.assertEqual(artifacts[0].feature.size, (8, 8))
+
+        try:
+            asyncio.run(exercise())
+        finally:
+            processor.close()
+
     def test_default_image_decoder_rejects_lazy_pil_failure(self):
         malformed_png = base64.b64decode(
             "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVQIHWP4z8DwHwAFgAI/ScLJSwAAAABJRU5ErkJggg=="
