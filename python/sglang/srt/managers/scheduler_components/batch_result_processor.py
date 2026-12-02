@@ -675,17 +675,6 @@ class SchedulerBatchResultProcessor:
                 skip_stream_req,
             )
 
-        can_run_cuda_graph = result.can_run_cuda_graph
-        # None on decode->extend converted batches; they are decode work and
-        # have no prefill stats to report.
-        if batch.prefill_stats is not None:
-            self.metrics_reporter.report_prefill_stats(
-                batch=batch,
-                prefill_stats=batch.prefill_stats,
-                can_run_cuda_graph=can_run_cuda_graph,
-                dp_cooperation_info=batch.dp_cooperation_info,
-            )
-
     def _convert_embeddings(
         self,
         *,

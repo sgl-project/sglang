@@ -9,6 +9,7 @@ recorded instead of issued, so these run on the CPU.
 
 import contextlib
 import unittest
+from functools import partial
 from types import SimpleNamespace
 from unittest import mock
 
@@ -22,13 +23,77 @@ maybe_stub_sgl_kernel()
 from test_unified_page_writability import _Bands, _chain  # noqa: E402
 
 from sglang.srt.disaggregation.mode import DisaggregationMode
+from sglang.srt.managers.schedule_batch import ScheduleBatch
 from sglang.srt.managers.scheduler import Scheduler
+from sglang.srt.managers.scheduler_components.metrics_reporter import (
+    SchedulerMetricsReporter,
+)
 from sglang.srt.managers.scheduler_components.pause_state import PauseState
 from sglang.srt.managers.utils import EmbeddingBatchResult
 from sglang.srt.mem_cache.kv.storage import KVStorage
+from sglang.srt.mem_cache.unified_radix_cache import UnifiedRadixCache
+from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
 
 register_cpu_ci(est_time=5, suite="base-a-test-cpu")
+
+
+class TestPrefillCompletion(CustomTestCase):
+    def test_prefill_samples_on_a_rank_without_metrics(self):
+        stats = SimpleNamespace(log_input_tokens=1536, log_replay_tokens=512)
+        cases = (
+            (ForwardMode.EXTEND, DisaggregationMode.NULL, False, stats),
+            (ForwardMode.EXTEND, DisaggregationMode.PREFILL, False, stats),
+            (ForwardMode.EXTEND, DisaggregationMode.NULL, True, stats),
+            (ForwardMode.DLLM_EXTEND, DisaggregationMode.NULL, True, stats),
+            # A decode batch converted to extend carries no prefill stats.
+            (ForwardMode.EXTEND, DisaggregationMode.NULL, False, None),
+            (ForwardMode.DECODE, DisaggregationMode.NULL, False, stats),
+        )
+        for mode, disaggregation, dllm, prefill_stats in cases:
+            with self.subTest(
+                mode=mode, disaggregation=disaggregation, dllm=dllm, stats=prefill_stats
+            ):
+                scheduler = mock.Mock(
+                    disaggregation_mode=disaggregation,
+                    enable_fpm=False,
+                    scheduler_stage_metrics=None,
+                )
+                reporter = scheduler.metrics_reporter
+                reporter.scheduler = scheduler
+                reporter.is_stats_logging_rank = False
+                reporter.current_scheduler_metrics_enabled = False
+                reporter.report_prefill_stats.side_effect = partial(
+                    SchedulerMetricsReporter.report_prefill_stats, reporter
+                )
+                cache = UnifiedRadixCache.__new__(UnifiedRadixCache)
+                cache._prefill_observed_at = 1.0
+                observe = mock.Mock(wraps=cache.observe_prefill_tokens)
+                scheduler.tree_cache.observe_prefill_tokens = observe
+                batch = ScheduleBatch(
+                    reqs=[],
+                    forward_mode=mode,
+                    dllm_config=mock.Mock() if dllm else None,
+                    prefill_stats=prefill_stats,
+                )
+                result = SimpleNamespace(can_run_cuda_graph=False)
+                with mock.patch("time.monotonic", return_value=1.5):
+                    Scheduler.process_batch_result(scheduler, batch, result)
+
+                report = scheduler.metrics_reporter.report_prefill_stats
+                if prefill_stats is not None and mode.is_extend():
+                    observe.assert_called_once_with(2048)
+                    self.assertEqual(cache._prefill_tokens_per_s, 4096)
+                    report.assert_called_once_with(
+                        batch=batch,
+                        prefill_stats=stats,
+                        can_run_cuda_graph=False,
+                        dp_cooperation_info=batch.dp_cooperation_info,
+                    )
+                else:
+                    observe.assert_not_called()
+                    self.assertIsNone(cache._prefill_tokens_per_s)
+                    report.assert_not_called()
 
 
 class _Event:

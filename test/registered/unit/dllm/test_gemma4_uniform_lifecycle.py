@@ -95,10 +95,7 @@ class _Scheduler(SchedulerDllmMixin):
             first_done_first_out_mode=fdfo,
             requires_separate_context_encoding=True,
         )
-        self.metrics_reporter = SimpleNamespace(
-            num_generated_tokens=0,
-            report_prefill_stats=Mock(),
-        )
+        self.metrics_reporter = SimpleNamespace(num_generated_tokens=0)
         self.token_to_kv_pool_allocator = SimpleNamespace(
             free_group_begin=Mock(),
             free_group_end=Mock(),
@@ -158,7 +155,6 @@ class TestGemma4ContextLifecycle(unittest.TestCase):
 
         scheduler.token_to_kv_pool_allocator.free_group_begin.assert_not_called()
         scheduler.output_streamer.stream_output.assert_not_called()
-        scheduler.metrics_reporter.report_prefill_stats.assert_called_once()
 
     def test_context_admission_obeys_live_swa_budget(self):
         allocator = SimpleNamespace(
