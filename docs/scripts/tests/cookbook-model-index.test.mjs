@@ -20,8 +20,11 @@ test("frontmatter lists parse in flow and block form", () => {
     "description: >-",
     "  First line",
     "  second line",
+    "    indented line",
     "summary: Wrapped",
-    "  plain text",
+    '  "quoted"',
+    'quoted_wrap: "Line one',
+    '  line two"',
     "metatags:",
     "    description: 'It''s nested'",
     "modalities: [video, \"audio\",]   # required: what the model outputs",
@@ -31,8 +34,9 @@ test("frontmatter lists parse in flow and block form", () => {
     "body",
   ].join("\n"));
   assert.equal(data.title, "Model: X");
-  assert.equal(data.description, "First line second line");
-  assert.equal(data.summary, "Wrapped plain text");
+  assert.equal(data.description, "First line second line\n  indented line");
+  assert.equal(data.summary, 'Wrapped "quoted"');
+  assert.equal(data.quoted_wrap, "Line one line two");
   assert.equal(data.metatags.description, "It's nested");
   assert.deepEqual(data.modalities, ["video", "audio"]);
   assert.deepEqual(data.use_cases, ["robotics"]);
@@ -102,9 +106,9 @@ test("unknown, missing and stray tags fail", () => {
 test("filters must name known tags, match a page, and cover every tagged page", () => {
   const { failures } = fixture(
     { policy: "modalities: [action, image]\nuse_cases: [robotics]\n", world: "modalities: [video]\n" },
-    "<ModelsByTag modality=\"action\" />\n<ModelsByTag modality=\"video\" />\n<ModelsByTag modality='image' />\n"
+    "<ModelsByTag modality=\"action\" />\n<ModelsByTag modality=\"video\" />\n<ModelsByTag modality = 'image' />\n"
       + '<ModelsByTag modality="vidoe" />\n<ModelsByTag useCase="robotics" modality="video" />\n'
-      + '{/* <ModelsByTag modality="3d" /> */}\n```mdx\n<ModelsByTag modality="3d" />\n```',
+      + '{/* <ModelsByTag modality="3d" /> */}\n```mdx\n<ModelsByTag modality="3d" />\n````',
   );
   const has = (pattern) => assert.ok(failures.some((f) => pattern.test(f)), `${pattern} not in\n${failures.join("\n")}`);
   has(/<ModelsByTag modality="vidoe"> is not a modalities tag/);
@@ -112,6 +116,6 @@ test("filters must name known tags, match a page, and cover every tagged page", 
   has(/Policy\.mdx: tagged use_cases "robotics", but no <ModelsByTag> for that tag lists the page/);
   has(/no <ModelsByTag> lists modalities tag "3d"/);
   assert.equal(failures.some((f) => /modalities tag "image"/.test(f)), false);
-  const masked = fixture(ok, '<ModelsByTag modality="video" />\n<ModelsByTag useCase="robotics" modality="action" />');
+  const masked = fixture(ok, '<ModelsByTag modality="video" />\n<ModelsByTag useCase = "robotics" modality="action" />');
   assert.ok(masked.failures.some((f) => /no <ModelsByTag> lists modalities tag "action"/.test(f)));
 });

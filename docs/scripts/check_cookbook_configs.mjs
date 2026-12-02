@@ -567,8 +567,14 @@ for (const path of walkMdx(DIFFUSION_COOKBOOK)) {
 
   const introStart = capabilityHeading.index + capabilityHeading[0].length;
   const rest = src.slice(introStart);
-  const boundaries = ["\n|", "\n<table", "\n<Warning", "\n<Note", quickStart ? "\n## 3" : "\n## 2"]
-    .map((marker) => rest.indexOf(marker))
+  const boundaries = [
+    /\n[ \t]*\|/,
+    /\n[ \t]*<table\b/i,
+    /\n[ \t]*<Warning\b/,
+    /\n[ \t]*<Note\b/,
+    quickStart ? /\n[ \t]*## 3\b/ : /\n[ \t]*## 2\b/,
+  ]
+    .map((pattern) => rest.search(pattern))
     .filter((i) => i >= 0);
   const lead = rest.slice(0, boundaries.length ? Math.min(...boundaries) : rest.length).trim();
   const paragraphs = lead.split(/\n\s*\n/).map((p) => p.trim()).filter(Boolean);

@@ -87,6 +87,23 @@ const flowList = (raw) => {
   return parts.map(scalar);
 };
 
+const stripQuotedComment = (raw) => {
+  const quote = raw[0];
+  for (let i = 1; i < raw.length; i += 1) {
+    const ch = raw[i];
+    if (quote === '"' && ch === "\\") {
+      i += 1;
+    } else if (quote === "'" && ch === "'" && raw[i + 1] === "'") {
+      i += 1;
+    } else if (ch === quote) {
+      const rest = raw.slice(i + 1);
+      if (/^(?:\s+#.*|\s*)$/.test(rest)) return raw.slice(0, i + 1);
+      return null;
+    }
+  }
+  return null;
+};
+
 const finishBlock = (block) => {
   const { target, key, style, chomp, lines } = block;
   let end = lines.length;
@@ -97,15 +114,25 @@ const finishBlock = (block) => {
     text = trimmed.join("\n");
   } else {
     let blanks = 0;
+    let prevIndented = false;
     for (const line of trimmed) {
       if (!line) {
         blanks += 1;
       } else {
-        if (text) text += blanks ? "\n".repeat(blanks) : " ";
-        text += style === "plain" ? line.trim() : line;
+        const indented = style === ">" && (line.startsWith(" ") || line.startsWith("\t"));
+        if (text) {
+          if (blanks) text += "\n".repeat(blanks + (indented || prevIndented ? 1 : 0));
+          else text += indented || prevIndented ? "\n" : " ";
+        }
+        text += style === "plain" || style === "quoted" ? line.trim() : line;
         blanks = 0;
+        prevIndented = indented;
       }
     }
+  }
+  if (style === "quoted") {
+    target[key] = scalar(stripQuotedComment(text) || text);
+    return;
   }
   if (style !== "plain") {
     if (chomp === "+") text += "\n".repeat(lines.length - end + (trimmed.length ? 1 : 0));
@@ -127,6 +154,15 @@ export const parseFrontmatter = (source) => {
         continue;
       }
       const indent = line.length - line.trimStart().length;
+      if (block.style === "quoted") {
+        block.lines.push(line.trim());
+        const joined = block.lines.filter(Boolean).join(" ");
+        if (stripQuotedComment(joined) !== null) {
+          finishBlock(block);
+          block = null;
+        }
+        continue;
+      }
       if (indent > block.parentIndent) {
         if (block.style === "plain") {
           if (line.trim().startsWith("#")) {
@@ -134,7 +170,7 @@ export const parseFrontmatter = (source) => {
             block = null;
             continue;
           }
-          block.lines.push(scalar(line));
+          block.lines.push(line.trim().replace(/\s+#.*$/, ""));
         } else {
           if (block.indent === null) block.indent = indent;
           block.lines.push(line.slice(Math.min(indent, block.indent)));
@@ -163,12 +199,17 @@ export const parseFrontmatter = (source) => {
         block = { target: data, key, style: blockMatch[1], chomp: blockMatch[2], parentIndent: 0, indent: null, lines: [] };
       } else if (value.startsWith("[")) {
         data[key] = flowList(value);
+      } else if (value.startsWith('"') || value.startsWith("'")) {
+        const closed = stripQuotedComment(value);
+        if (closed !== null) {
+          data[key] = scalar(closed);
+        } else {
+          block = { target: data, key, style: "quoted", chomp: "-", parentIndent: 0, indent: null, lines: [value] };
+        }
       } else {
         const parsed = scalar(value);
         data[key] = parsed;
-        if (!value.startsWith('"') && !value.startsWith("'")) {
-          block = { target: data, key, style: "plain", chomp: "-", parentIndent: 0, indent: null, lines: [parsed] };
-        }
+        block = { target: data, key, style: "plain", chomp: "-", parentIndent: 0, indent: null, lines: [parsed] };
       }
     } else if (pair && open) {
       if (data[open] === null || Array.isArray(data[open])) data[open] = {};
@@ -186,10 +227,25 @@ export const parseFrontmatter = (source) => {
           indent: null,
           lines: [],
         };
+      } else if (value.startsWith('"') || value.startsWith("'")) {
+        const closed = stripQuotedComment(value);
+        if (closed !== null) {
+          data[open][key] = scalar(closed);
+        } else {
+          block = {
+            target: data[open],
+            key,
+            style: "quoted",
+            chomp: "-",
+            parentIndent: pair[1].length,
+            indent: null,
+            lines: [value],
+          };
+        }
       } else {
         const parsed = scalar(value);
         data[open][key] = parsed;
-        if (value && !value.startsWith('"') && !value.startsWith("'")) {
+        if (value) {
           block = {
             target: data[open],
             key,
@@ -242,12 +298,33 @@ const walkMdx = (dir) =>
         : [],
   );
 
-const stripNonRenderedMdx = (source) =>
-  source
-    .replace(/^---\r?\n[\s\S]*?\r?\n---(?:\r?\n|$)/, "")
-    .replace(/^([ \t]*)(\x60{3,}|~{3,})[^\r\n]*\r?\n[\s\S]*?^\1\2[ \t]*$/gm, "")
+const stripNonRenderedMdx = (source) => {
+  const body = source.replace(/^---\r?\n[\s\S]*?\r?\n---(?:\r?\n|$)/, "");
+  const kept = [];
+  let fenceChar = null;
+  let fenceLen = 0;
+  for (const line of body.split(/\r?\n/)) {
+    if (!fenceChar) {
+      const open = /^[ ]{0,3}(\x60{3,}|~{3,})/.exec(line);
+      if (open) {
+        fenceChar = open[1][0];
+        fenceLen = open[1].length;
+        continue;
+      }
+      kept.push(line);
+    } else {
+      const close = /^[ ]{0,3}(\x60{3,}|~{3,})[ \t]*$/.exec(line);
+      if (close && close[1][0] === fenceChar && close[1].length >= fenceLen) {
+        fenceChar = null;
+        fenceLen = 0;
+      }
+    }
+  }
+  return kept
+    .join("\n")
     .replace(/\{\x2f\*[\s\S]*?\*\x2f\}/g, "")
     .replace(/\x60[^\x60\r\n]*\x60/g, "");
+};
 
 // ------------------------------------------------------------------------ build
 export const buildIndex = (docsDir = DOCS) => {
@@ -318,7 +395,11 @@ export const buildIndex = (docsDir = DOCS) => {
     }
     for (const tag of stripNonRenderedMdx(source).matchAll(/<ModelsByTag\b([^>]*?)\/?>/g)) {
       const props = Object.fromEntries(
-        [...tag[1].matchAll(/(\w+)=(?:\x22([^\x22]*)\x22|\x27([^\x27]*)\x27)/g)].map((m) => [m[1], m[2] ?? m[3]]),
+        [
+          ...tag[1].matchAll(
+            /(\w+)\s*=\s*(?:\{\s*(?:\x22([^\x22]*)\x22|\x27([^\x27]*)\x27)\s*\}|\x22([^\x22]*)\x22|\x27([^\x27]*)\x27)/g,
+          ),
+        ].map((m) => [m[1], m[2] ?? m[3] ?? m[4] ?? m[5]]),
       );
       usages.push({ where, props });
     }
@@ -338,12 +419,21 @@ export const buildIndex = (docsDir = DOCS) => {
       if (!(tag in VOCABULARY[field])) fail(where, `<ModelsByTag ${prop}="${tag}"> is not a ${field} tag`);
     }
     if (active.length && !models.some(matches)) fail(where, `<ModelsByTag ${label}> matches no model page`);
-    return { active, matches };
+    return { where, active, matches };
   });
+  const byModality = existsSync(join(docsDir, "cookbook", "browse", "by-modality.mdx"))
+    ? "cookbook/browse/by-modality.mdx"
+    : null;
   const listedAny = (field, tag) => filters.filter(({ active }) => active.some((f) => f.field === field && f.tag === tag));
   const listedBy = (field, tag) =>
     field === "modalities"
-      ? filters.filter(({ active }) => active.length === 1 && active[0].field === field && active[0].tag === tag)
+      ? filters.filter(
+          ({ where, active }) =>
+            active.length === 1 &&
+            active[0].field === field &&
+            active[0].tag === tag &&
+            (byModality ? where === byModality : where.startsWith("cookbook/browse/")),
+        )
       : listedAny(field, tag);
   for (const [field, vocabulary] of Object.entries(VOCABULARY)) {
     for (const tag of Object.keys(vocabulary)) {
