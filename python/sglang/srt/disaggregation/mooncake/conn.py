@@ -4050,49 +4050,6 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
         shard_idx = session_port_sum % len(self.transfer_queues)
         self.transfer_queues[shard_idx].put(kv_chunk)
 
-    def _hold_until_transfer_info(self, kv_chunk: TransferKVChunk) -> bool:
-        """Hold a send that arrives while its room is Bootstrapping, or while
-        the room still holds earlier ones: only a parked request's last send
-        does. A held send counts as queued."""
-        room = kv_chunk.room
-        record = (self._send_records or {}).get(room)
-        holding = record is not None and record.held is not None
-        if not holding and self.request_status.get(room) != KVPoll.Bootstrapping:
-            return False
-        with self._status_lock:
-            record = self.send_record(room)
-            if record.held is None:
-                record.held = []
-            kv_chunk.send_record = record
-            record.held.append(kv_chunk)
-            # Counted before the bootstrap thread can queue it.
-            record.queued += 1
-        # The room may have left Bootstrapping since the check above.
-        self._queue_held_sends(room)
-        return True
-
-    def _on_transfer_info_ready(self, bootstrap_room: int) -> int:
-        decode_prefix_len = super()._on_transfer_info_ready(bootstrap_room)
-        self._queue_held_sends(bootstrap_room)
-        return decode_prefix_len
-
-    def _queue_held_sends(self, room: int) -> None:
-        """Queue the room's held sends once it leaves Bootstrapping; a failed or
-        cleared room drops them."""
-        with self._status_lock:
-            record = (self._send_records or {}).get(room)
-            if record is None or not record.held:
-                return
-            status = self.request_status.get(room, KVPoll.Failed)
-            if status == KVPoll.Bootstrapping:
-                return
-            held, record.held = record.held, None
-            # A dummy rank concludes without transfer info.
-            if status == KVPoll.Failed or room not in self.transfer_infos:
-                return
-            for kv_chunk in held:
-                self._queue_transfer_chunk(kv_chunk)
-
     def get_session_id(self):
         return self.transport.session_id
 
