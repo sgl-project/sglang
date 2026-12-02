@@ -34,6 +34,14 @@ Suite keys replace '-' with '_' because GitHub Actions output names must be
 valid shell identifiers. Any failure path yields empty/missing outputs, which
 callers treat as "run the full suite".
 
+Changed test files
+------------------
+Every changed file that is registered in a block's pool is added to that
+block's bucket, even when the selector recommends nothing. A test-only PR
+therefore runs the tests it edits, and a newly added test runs without waiting
+for the coverage baseline. An empty recommendation with changed test files is
+precision for those files, not skip_all.
+
 Decision model (precision vs full)
 ----------------------------------
 Precision mode has the highest priority: when --precision-mode is not 'true',
@@ -424,6 +432,7 @@ def write_github_summary(
     decision_reason: str = "",
     full_run_paths: list | None = None,
     unknown_recommended: list | None = None,
+    changed_tests: list | None = None,
 ) -> None:
     """Append one markdown section covering both blocks to every target file:
 
@@ -433,6 +442,7 @@ def write_github_summary(
     """
     full_run_paths = full_run_paths or []
     unknown_recommended = unknown_recommended or []
+    changed_tests = changed_tests or []
     lines = []
     lines.append("### NPU coverage recommendation")
     lines.append("")
@@ -471,6 +481,11 @@ def write_github_summary(
         f"({len(recommended)} unique files); "
         f"not run by this workflow: {len(unknown_recommended)}."
     )
+    if changed_tests:
+        lines.append("")
+        lines.append(
+            f"Changed test files added to their block's bucket: **{len(changed_tests)}**."
+        )
     lines.append("")
     lines.append("| Suite | Block | Registered | Bucketed | Action |")
     lines.append("|---|---|---|---|---|")
@@ -505,6 +520,16 @@ def write_github_summary(
         lines.append("")
         lines.append("```")
         lines.extend(raw_entries)
+        lines.append("```")
+        lines.append("</details>")
+    if changed_tests:
+        lines.append("")
+        lines.append(
+            f"<details><summary>Changed test files ({len(changed_tests)})</summary>"
+        )
+        lines.append("")
+        lines.append("```")
+        lines.extend(changed_tests)
         lines.append("```")
         lines.append("</details>")
     if unknown_recommended:
@@ -616,8 +641,9 @@ def main():
         help="pr_changed_files.txt exported by the workflow (gh api). A path listed "
         "in _FULL_RUN_PATHS (pr-test-npu.yml, pyproject_npu.toml, "
         "npu_ci_install_dependency.sh) forces a full run; a missing or empty "
-        "file forces it too, and everything else is decided by the "
-        "recommendation",
+        "file forces it too. Changed test files registered in a block are "
+        "always added to that block's bucket, and everything else is decided "
+        "by the recommendation",
     )
     parser.add_argument(
         "--github-output",
@@ -688,6 +714,11 @@ def main():
             parser.error(f"--diffusion-suites entry must be job:suite, got {item!r}")
         diffusion_suites[job] = suite
     pools = collect_npu_suite_pools(set(suites))
+    # A PR that edits a registered test must run it even when the coverage
+    # selector does not recommend it (a test-only change, or a newly added test
+    # the baseline cannot map yet). Add every changed test file to its block's
+    # bucket.
+    changed_test_files = {normalize_rel(p) for p in changed_files}
 
     def bucket_block(block_suites, nightly):
         buckets = {}
@@ -696,7 +727,8 @@ def main():
         for suite in block_suites:
             pool = pools[(suite, nightly)]
             pool_sizes[suite] = len(pool)
-            intersection = sorted(pool & recommended)
+            changed_here = pool & changed_test_files
+            intersection = sorted((pool & recommended) | changed_here)
             buckets[suite] = intersection
             if not pool:
                 print(
@@ -706,12 +738,18 @@ def main():
                 )
             print(
                 f"Suite {suite} ({kind}): {len(pool)} files, "
-                f"{len(intersection)} recommended"
+                f"{len(intersection)} selected"
+                + (f" (+{len(changed_here)} changed)" if changed_here else "")
             )
         return buckets, pool_sizes
 
     key_buckets, key_pool_sizes = bucket_block(key_path_suites, nightly=False)
     extra_buckets, extra_pool_sizes = bucket_block(suites, nightly=True)
+
+    # Every changed test file that is registered in one of the selected pools.
+    changed_in_pools = sorted(
+        {f for pool in pools.values() for f in (pool & changed_test_files)}
+    )
 
     # The shared only_tests union is exact only while the two pools of a suite
     # are disjoint. A file registered in both kinds would run in both passes;
@@ -819,16 +857,21 @@ def main():
     elif full_run_paths:
         decision = "full"
         decision_reason = "pipeline configuration changed: " + ", ".join(full_run_paths)
-    elif not raw_entries:
+    elif not raw_entries and not changed_in_pools:
         decision = "skip_all"
         decision_reason = "no test recommended"
+    elif not raw_entries:
+        decision = "precision"
+        decision_reason = f"{len(changed_in_pools)} changed test file(s)"
     else:
         decision = "precision"
         decision_reason = f"{len(raw_entries)} recommended test(s)"
     skip_all_suites = decision == "skip_all"
     print(
         f"Decision: {decision} ({decision_reason}); "
-        f"{len(changed_files)} changed path(s), {len(full_run_paths)} full-run path(s)"
+        f"{len(changed_files)} changed path(s), "
+        f"{len(changed_in_pools)} changed test(s), "
+        f"{len(full_run_paths)} full-run path(s)"
     )
 
     total_count = sum(len(b) for b in key_buckets.values()) + sum(
@@ -930,6 +973,7 @@ def main():
             decision_reason=decision_reason,
             full_run_paths=full_run_paths,
             unknown_recommended=unknown_recommended,
+            changed_tests=changed_in_pools,
         )
 
 
