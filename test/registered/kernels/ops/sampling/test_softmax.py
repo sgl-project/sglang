@@ -3,7 +3,7 @@ from sglang.test.ci.ci_register import register_amd_ci, register_cuda_ci
 # SM100 runs exercise the JIT softmax kernel for eligible shapes.
 register_cuda_ci(est_time=10, stage="base-b-kernel-unit", runner_config="4-gpu-b200")
 # backend-specific: ROCm uses the temperature_softmax kernel for per-row scaling.
-register_amd_ci(est_time=10, stage="stage-b", runner_config="1-gpu-small-amd")
+register_amd_ci(est_time=10, stage="base-b", runner_config="1-gpu-small-amd")
 
 import unittest
 from itertools import product
@@ -45,6 +45,8 @@ class TestTemperatureSoftmax(CustomTestCase):
             (7, 65537),
             (32, 128257),
             (33, 4096),
+            (48, 154880),
+            (384, 154880),
         ):
             with self.subTest(rows=rows, vocab_size=vocab_size):
                 logits = torch.randn(
@@ -77,7 +79,7 @@ class TestTemperatureSoftmax(CustomTestCase):
         self.assert_matches_torch(logits, self.temperatures(4))
 
     def test_sparse_grammar_mask_with_fully_masked_splits(self):
-        for vocab_size, rows in product((65537, 131072), (1, 3, 16, 32)):
+        for vocab_size, rows in product((65537, 131072), (1, 3, 16, 32, 384)):
             with self.subTest(vocab_size=vocab_size, rows=rows):
                 allowed = torch.tensor(
                     [0, vocab_size // 2, vocab_size - 1],
