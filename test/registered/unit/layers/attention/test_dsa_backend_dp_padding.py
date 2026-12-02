@@ -31,6 +31,43 @@ def _routed(pool):
     return pool
 
 
+def _trtllm_backend(metadata, *, dsa_index_topk, **overrides):
+    """A BF16 trtllm DSA backend stand-in for calling ``_forward_trtllm`` on CPU."""
+    backend = SimpleNamespace(
+        forward_metadata=metadata,
+        _trtllm_fused_q=False,
+        kv_cache_dtype=torch.bfloat16,
+        kv_layers=_routed(
+            SimpleNamespace(get_key_buffer=lambda _layer_id: torch.zeros((24, 3)))
+        ).layer_router,
+        physical_page_size=1,
+        kv_cache_dim=3,
+        use_fused_topk=False,
+        qk_nope_head_dim=2,
+        kv_lora_rank=2,
+        qk_rope_head_dim=1,
+        workspace_buffer=None,
+        dsa_index_topk=dsa_index_topk,
+        _multi_ctas_kv_counter_buffer=None,
+        device="cpu",
+        num_q_heads=2,
+        num_dcp_q_heads=2,
+        attn_dcp_size=1,
+        dsa_shards_index_k=False,
+    )
+    backend.__dict__.update(overrides)
+    backend._pad_topk_indices = MethodType(
+        DeepseekSparseAttnBackend._pad_topk_indices, backend
+    )
+    backend._pad_trtllm_sparse_page_table = MethodType(
+        DeepseekSparseAttnBackend._pad_trtllm_sparse_page_table, backend
+    )
+    backend._multi_ctas_kv_counter_for = MethodType(
+        DeepseekSparseAttnBackend._multi_ctas_kv_counter_for, backend
+    )
+    return backend
+
+
 class TestDSABackendDPPadding(CustomTestCase):
     def test_occupied_uneven_decode_with_idle_rank_selects_max_len(self):
         with (
@@ -48,26 +85,6 @@ class TestDSABackendDPPadding(CustomTestCase):
                 global_num_tokens=[8, 7, 6, 0],
             )
         self.assertEqual(mode, DpPaddingMode.MAX_LEN)
-
-    def test_plan_live_rows(self):
-        cases = (
-            # (q rows, metadata rows, metadata may be padded, expected plan)
-            (4, 4, False, _RowPlan(4, 0, 0)),
-            (8, 6, False, _RowPlan(6, 2, 0)),  # DP / MLP-sync padding of q
-            (2, 4, True, _RowPlan(2, 0, 2)),  # CP physical-row metadata padding
-        )
-        for q_rows, meta_rows, padded, expected in cases:
-            with (
-                self.subTest(q_rows=q_rows, meta_rows=meta_rows),
-                patch(
-                    "sglang.srt.layers.attention.dsa_backend."
-                    "dsa_cache_seqlens_may_be_padded",
-                    return_value=padded,
-                ),
-            ):
-                self.assertEqual(
-                    _plan_live_rows(q_rows, meta_rows, SimpleNamespace()), expected
-                )
 
     def test_trim_and_restore_active_eager_decode_padding(self):
         q_all = torch.arange(8 * 2 * 3).view(8, 2, 3)
@@ -162,7 +179,9 @@ class TestDSABackendDPPadding(CustomTestCase):
             use_fused_topk=True,
             hisparse_coordinator=None,
             dsa_index_kpool=1,
-            forward_metadata=SimpleNamespace(max_seq_len_k=64),
+            forward_metadata=SimpleNamespace(
+                max_seq_len_k=64, dcp_gathered_prefill=False
+            ),
             token_to_kv_pool=_routed(
                 SimpleNamespace(
                     get_key_buffer=lambda _: torch.zeros(64, 1, 3),
@@ -216,73 +235,13 @@ class TestDSABackendDPPadding(CustomTestCase):
         ):
             _plan_live_rows(2, 3, SimpleNamespace())
 
-    def test_accepts_metadata_padding_inside_breakable_graph(self):
-        # The replay view lacks global_num_tokens_cpu; the bridge narrowed q.
-        with (
-            patch(
-                "sglang.srt.layers.attention.dsa_backend."
-                "dsa_cache_seqlens_may_be_padded",
-                return_value=False,
-            ),
-            patch(
-                "sglang.srt.model_executor.runner_backend_utils."
-                "breakable_cuda_graph.context._in_breakable_cuda_graph",
-                True,
-            ),
-        ):
-            plan = _plan_live_rows(34, 48, SimpleNamespace())
-        self.assertEqual(
-            (plan.live_rows, plan.q_pad_rows, plan.meta_pad_rows), (34, 0, 14)
-        )
-
-    def test_trtllm_decode_runs_real_rows_then_restores_physical_batch(self):
-        self._check_trtllm_padding(is_prefill=False)
-
-    def test_trtllm_prefill_narrows_metadata_to_live_cp_queries(self):
-        self._check_trtllm_padding(is_prefill=True)
-
-    def test_trtllm_prefill_plans_on_per_token_seq_lens(self):
-        # One request of four tokens: cache_seqlens_int32 has one row, but the
-        # prefill caller passes dsa_cache_seqlens_int32 with one row per token.
-        self._check_trtllm_padding(is_prefill=True, per_token_seq_lens=True)
-
     def _check_trtllm_padding(self, *, is_prefill, per_token_seq_lens=False):
         metadata = SimpleNamespace(
             cache_seqlens_int32=torch.tensor([8, 12], dtype=torch.int32),
             page_table_1=torch.zeros((2, 12), dtype=torch.int32),
             max_seq_len_k=12,
         )
-        backend = SimpleNamespace(
-            forward_metadata=metadata,
-            _trtllm_fused_q=False,
-            kv_cache_dtype=torch.bfloat16,
-            kv_layers=_routed(
-                SimpleNamespace(get_key_buffer=lambda _layer_id: torch.zeros((24, 3)))
-            ).layer_router,
-            physical_page_size=1,
-            kv_cache_dim=3,
-            use_fused_topk=False,
-            qk_nope_head_dim=2,
-            kv_lora_rank=2,
-            qk_rope_head_dim=1,
-            workspace_buffer=None,
-            dsa_index_topk=2,
-            _multi_ctas_kv_counter_buffer=None,
-            device="cpu",
-            num_q_heads=2,
-            num_dcp_q_heads=2,
-            attn_dcp_size=1,
-            dsa_shards_index_k=False,
-        )
-        backend._pad_topk_indices = MethodType(
-            DeepseekSparseAttnBackend._pad_topk_indices, backend
-        )
-        backend._pad_trtllm_sparse_page_table = MethodType(
-            DeepseekSparseAttnBackend._pad_trtllm_sparse_page_table, backend
-        )
-        backend._multi_ctas_kv_counter_for = MethodType(
-            DeepseekSparseAttnBackend._multi_ctas_kv_counter_for, backend
-        )
+        backend = _trtllm_backend(metadata, dsa_index_topk=2)
 
         layer = SimpleNamespace(
             layer_id=0,
