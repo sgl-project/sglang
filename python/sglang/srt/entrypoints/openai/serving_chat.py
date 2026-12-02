@@ -1960,6 +1960,15 @@ class OpenAIServingChat(OpenAIServingBase):
             # Settle the request's own thinking and effort first; server defaults
             # only fill what it left unset.
             _normalize_minimax_m3_request(request)
+        if self.chat_encoding_spec in chat_encoding_adapters.ADAPTER_OUTPUT_PARSERS:
+            from sglang.srt.entrypoints.openai.serving_deepseek_recipe import (
+                thinking_kwargs_as_thinking,
+            )
+
+            # Before the server defaults, so a request alias outranks them.
+            request.chat_template_kwargs = thinking_kwargs_as_thinking(
+                request.chat_template_kwargs
+            )
         if self.default_chat_template_kwargs:
             ctk = dict(request.chat_template_kwargs or {})
             for k, v in self.default_chat_template_kwargs.items():
