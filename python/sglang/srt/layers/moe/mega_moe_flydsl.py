@@ -423,35 +423,34 @@ def _run_mega_routed(
                 num_token_non_padded,
                 experts,
             )
-    else:
+    elif _is_gfx1250:
+        # MegaMoEGfx1250 has no zero-row entry: an idle rank still dispatches
+        # one dummy row on its own experts.
         rank_sync = envs.SGLANG_AITER_MEGA_RANK_SYNC.get()
         x_in = (
             hidden_states.new_ones((1, hidden_size))
             if rank_sync
             else hidden_states.new_zeros((1, hidden_size))
         )
-        if rank_sync or _is_gfx1250:
-            ep_rank, ep_world = _ep_rank_world()
-            local_experts = experts // ep_world
-            # Keep the dummy ids on this rank even when topk > local_experts.
-            topk_ids = (
-                ep_rank * local_experts
-                + torch.arange(topk, device=hidden_states.device, dtype=torch.int32)
-                % local_experts
-            ).unsqueeze(0)
-            topk_weights = (
-                hidden_states.new_full((1, topk), 1.0 / topk, dtype=torch.float32)
-                if rank_sync
-                else hidden_states.new_zeros((1, topk), dtype=torch.float32)
-            )
-        else:
-            topk_ids = torch.full(
-                (1, topk),
-                experts,
-                device=hidden_states.device,
-                dtype=torch.int32,
-            )
-            topk_weights = hidden_states.new_zeros((1, topk), dtype=torch.float32)
+        ep_rank, ep_world = _ep_rank_world()
+        local_experts = experts // ep_world
+        # Keep the dummy ids on this rank even when topk > local_experts.
+        topk_ids = (
+            ep_rank * local_experts
+            + torch.arange(topk, device=hidden_states.device, dtype=torch.int32)
+            % local_experts
+        ).unsqueeze(0)
+        topk_weights = (
+            hidden_states.new_full((1, topk), 1.0 / topk, dtype=torch.float32)
+            if rank_sync
+            else hidden_states.new_zeros((1, topk), dtype=torch.float32)
+        )
+    else:
+        # An idle rank still enters the collective dispatch; MegaMoEv2 takes
+        # zero source rows.
+        x_in = hidden_states
+        topk_ids = hidden_states.new_empty((0, topk), dtype=torch.int32)
+        topk_weights = hidden_states.new_empty((0, topk), dtype=torch.float32)
 
     selected_mtpr = _select_mtpr(forward_batch)
     x_in = x_in.contiguous()
