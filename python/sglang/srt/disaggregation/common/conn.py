@@ -1664,22 +1664,33 @@ class CommonKVManager(BaseKVManager):
             return False
 
         # Sanity checks
+        # A mismatched prefill fails only the requests routed to it: in a
+        # router pool, raising here would take down this whole decode.
         if (
             info.transfer_backend is not None
             and info.transfer_backend != self.transfer_backend
         ):
-            raise RuntimeError(
-                f"Transfer backend mismatch: prefill server uses "
+            logger.error(
+                f"Transfer backend mismatch: prefill server {bootstrap_addr} uses "
                 f"{info.transfer_backend}, but decode server uses "
                 f"{self.transfer_backend}. Both servers must use the same "
                 f"--disaggregation-transfer-backend value."
             )
-        info.header_ver, info.transport_ver = negotiate_versions(
-            local=self.supported_versions,
-            remote=decode_route_versions(
-                header_vers=info.header_vers, transport_vers=info.transport_vers
-            ),
+            return False
+        remote_versions = decode_route_versions(
+            header_vers=info.header_vers, transport_vers=info.transport_vers
         )
+        versions = negotiate_versions(
+            local=self.supported_versions, remote=remote_versions
+        )
+        if versions is None:
+            logger.error(
+                f"No common PD wire version: prefill server {bootstrap_addr} speaks "
+                f"{remote_versions}, decode speaks {self.supported_versions} "
+                f"(Header Ver -> Transport Ver range). Upgrade the older server."
+            )
+            return False
+        info.header_ver, info.transport_ver = versions
 
         if info.page_size is not None and info.page_size != self.kv_args.page_size:
             raise RuntimeError(

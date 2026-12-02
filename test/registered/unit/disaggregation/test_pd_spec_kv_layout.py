@@ -231,15 +231,9 @@ class TestVersionNegotiation(CustomTestCase):
         }
         for name, (local, remote, expected) in cases.items():
             with self.subTest(name):
-                if expected is None:
-                    with self.assertRaisesRegex(
-                        RuntimeError, "No common PD wire version"
-                    ):
-                        negotiate_versions(local=local, remote=remote)
-                else:
-                    self.assertEqual(
-                        negotiate_versions(local=local, remote=remote), expected
-                    )
+                self.assertEqual(
+                    negotiate_versions(local=local, remote=remote), expected
+                )
 
 
 if __name__ == "__main__":

@@ -45,8 +45,9 @@ def decode_route_versions(
 
 def negotiate_versions(
     *, local: SupportedVersions, remote: Optional[SupportedVersions]
-) -> Tuple[int, int]:
-    """The ``(Header Ver, Transport Ver)`` pair to speak with the remote."""
+) -> Optional[Tuple[int, int]]:
+    """The ``(Header Ver, Transport Ver)`` pair to speak with the remote, or
+    None when the two sides share none."""
     if remote is None:
         remote = LEGACY_VERSIONS
     for header_ver in sorted(local.keys() & remote.keys(), reverse=True):
@@ -54,7 +55,4 @@ def negotiate_versions(
         highest = min(local[header_ver][1], remote[header_ver][1])
         if lowest <= highest:
             return header_ver, highest
-    raise RuntimeError(
-        f"No common PD wire version: prefill speaks {remote}, decode speaks "
-        f"{local} (Header Ver -> Transport Ver range). Upgrade the older server."
-    )
+    return None
