@@ -141,9 +141,11 @@ python3 -m sglang.launch_server \
 
 SGLang supports deterministic inference even with non-greedy sampling by using sampling seeds. This is particularly useful for reinforcement learning scenarios like GRPO (Group Relative Policy Optimization) where you need multiple diverse but reproducible responses.
 
+A `sampling_seed` in a request takes effect even without `--enable-deterministic-inference`. The flag adds the default seed described below and the batch-invariant operators, and it is still required for a seed to apply under speculative decoding.
+
 #### Default Behavior
 
-By default, SGLang uses a sampling seed of `42` for reproducible sampling:
+With `--enable-deterministic-inference`, SGLang uses a sampling seed of `42` for reproducible sampling:
 
 ```python Example
 import requests

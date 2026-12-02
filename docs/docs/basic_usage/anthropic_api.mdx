@@ -67,7 +67,9 @@ from anthropic import Anthropic
 
 client = Anthropic(
     base_url="http://127.0.0.1:30000",
-    api_key="EMPTY",  # SGLang does not require a real key by default
+    # No key is needed by default. If the server runs with --api-key, pass
+    # auth_token="<key>" instead: SGLang reads Authorization: Bearer, not x-api-key.
+    api_key="EMPTY",
 )
 
 message = client.messages.create(
@@ -201,7 +203,8 @@ Each var matters:
 
 - **`ANTHROPIC_BASE_URL`** — points Claude Code at your SGLang server instead of the Anthropic API.
 - **`ANTHROPIC_AUTH_TOKEN`** — Claude Code requires a non-empty auth token; SGLang accepts any value
-  when launched without `--api-key`.
+  when launched without `--api-key`. With `--api-key`, set it to that key: it is sent as
+  `Authorization: Bearer`, which is the header SGLang checks.
 - **`API_TIMEOUT_MS`** — raise it; reasoning models with long outputs and 1M-context turns routinely
   exceed the default timeout.
 - **`ANTHROPIC_DEFAULT_{HAIKU,SONNET,OPUS}_MODEL`** — the model name Claude Code sends for each tier.

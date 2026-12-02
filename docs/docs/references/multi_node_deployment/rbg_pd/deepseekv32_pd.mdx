@@ -147,8 +147,6 @@ spec:
                   value: "16"
                 - name: NVSHMEM_DISABLE_P2P
                   value: "0"
-                - name: ENABLE_METRICS
-                  value: "true"
                 - name: NVSHMEM_IB_GID_INDEX
                   value: "3"
                 - name: NVSHMEM_IB_SL
@@ -413,8 +411,6 @@ spec:
                   value: "16"
                 - name: NVSHMEM_IB_SL
                   value: "5"
-                - name: ENABLE_METRICS
-                  value: "true"
                 - name: CUDA_LAUNCH_BLOCKING
                   value: "0"
                 - name: NVSHMEM_IB_GID_INDEX

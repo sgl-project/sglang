@@ -111,7 +111,7 @@ print_highlight(response.text)
 ```
 
 ## Health Check
-- `/health`: Check the health of the server.
+- `/health`: Check the health of the server. By default it also generates one token, like `/health_generate`; set `SGLANG_ENABLE_HEALTH_ENDPOINT_GENERATION=false` to make it return 200 without running a generation.
 - `/health_generate`: Check the health of the server by generating one token.
 - `/ready`: Returns 200 when the server accepts new requests; 503 while starting, paused, unhealthy, or shutting down.
 - `/ping`: SageMaker health check. Returns 200 once the server is up; 503 while starting, unhealthy, or shutting down. Stays 200 while generation is paused. A failed `/health` or `/health_generate` probe marks the server unhealthy until a later probe succeeds.

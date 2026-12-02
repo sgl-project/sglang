@@ -472,10 +472,10 @@ sgl-router \
 ## NIXL
 ### Requirements
 
-Install via pip.
+Install via pip. The `nixl` package pulls the CUDA 12 binaries, so on a CUDA 13 environment install it without dependencies together with `nixl-cu13`:
 
 ```bash
-pip install nixl
+pip install nixl nixl-cu13 --no-deps
 ```
 
 Or build from source - may be required if you already have UCX installed.
