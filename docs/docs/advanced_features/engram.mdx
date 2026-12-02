@@ -64,9 +64,9 @@ On ROCm, `all_gather` is an explicit option; `auto` never picks it. Each rank se
 rows and scales of the hash columns it holds, and every rank dequantizes all of them: the same bits
 as the all-reduce. It applies to eager prefill; decode, CUDA graphs and MXFP4 tables keep the
 all-reduce. For one 16K-token chunk at TP4 it moves 26 MB per Engram layer instead of 201 MB. On
-MI355X at TP4 it lowered mean TTFT by about 5-7 % at 60K-128K input tokens with 16 users. Decode
-with 4 users was measured twice with opposite signs (TPOT moves between runs of the same setting),
-so no default is proposed until a repeat with at least two runs per arm.
+MI355X at TP4 with 16 users and 60K-128K input tokens it lowered mean TTFT by 2-10 % and raised
+throughput by 1-5 % (two runs per arm, both orders). With 4 users there was no repeatable change
+(TPOT moves 10-20 % between runs of the same setting), so `auto` does not pick it.
 
 Under DP attention, every rank needs rows for its own tokens, but each table is split across the
 TP group. The lookup gathers every rank's hash ids, looks up rows, and exchanges them:
