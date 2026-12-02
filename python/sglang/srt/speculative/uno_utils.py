@@ -30,12 +30,18 @@ def _normalize_sparse_topk_probs(
     scaled = topk_logits.float() / temperatures
     scaled = scaled.masked_fill(~valid, float("-inf"))
     probs = torch.softmax(scaled, dim=-1)
-    if top_ps is not None:
+    if top_ps is not None and probs.shape[-1] > 1:
         adjusted_top_ps = _adjust_top_p_for_top_k(
             scaled, full_logits, top_ps, temperatures
         )
         cdf = torch.cumsum(probs, dim=-1)
-        probs = probs.masked_fill((cdf - probs) > adjusted_top_ps, 0.0)
+        top_p_mask = torch.zeros_like(probs, dtype=torch.bool)
+        top_p_mask[:, 1:] = (
+            (cdf[:, :-1] >= adjusted_top_ps)
+            & (adjusted_top_ps < 1.0)
+            & (top_ps < 1.0)
+        )
+        probs = probs.masked_fill(top_p_mask, 0.0)
     return probs / probs.sum(dim=-1, keepdim=True).clamp_min(1e-12)
 
 
