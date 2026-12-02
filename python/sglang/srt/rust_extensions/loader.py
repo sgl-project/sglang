@@ -335,7 +335,7 @@ def query_rust_toolchain(
     """The cargo and rustc versions that key cached builds of ``workspace``.
 
     Queried under a cache lock: rustup may install the pinned toolchain on first
-    use, and concurrent installs fail. A ``timeout`` bounds the lock wait and both queries.
+    use, and concurrent installs fail.
     """
     deadline = None if timeout is None else time.monotonic() + timeout
     lock_path = _cache_root(cache_dir) / "locks" / "rust-toolchain.lock"
