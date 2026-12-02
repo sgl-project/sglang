@@ -47,6 +47,15 @@ from sgl_kernel import (
 )
 from sgl_kernel.flash_attn import flash_attn_varlen_func, flash_attn_with_kvcache
 
+try:
+    from sgl_kernel.flash_attn import (
+        get_decode_context_tier_limits as _kernel_get_decode_context_tier_limits,
+    )
+except ImportError:
+    _kernel_get_decode_context_tier_limits = None
+
+_DECODE_SINK_ATTRS = ("sinks", "attention_sink_bias", "softmax_offset")
+
 
 class XPUDCPMetadata(msgspec.Struct):
     page_table: Optional[torch.Tensor] = None
@@ -146,20 +155,38 @@ def _check_page_size_1_graph_compat(*, use_mla: bool, graphs_disabled: bool) -> 
         )
 
 
-def _decode_layer_shapes(model_runner: ModelRunner) -> tuple[tuple[int, int], ...]:
-    """Return unique (v_head_dim, sliding_window_size) pairs across decoder layers."""
+def _decode_layer_shapes(
+    model_runner: ModelRunner,
+) -> tuple[tuple[int, int] | tuple[int, int, bool], ...]:
+    """Return unique decoder layer shape descriptors across the model.
+
+    Emits ``(v_head_dim, sliding_window_size)`` for standard layers and
+    ``(v_head_dim, sliding_window_size, True)`` when the owning attention module
+    configures attention sinks.
+    """
     model = getattr(model_runner, "model", None)
     if isinstance(model, torch.nn.Module):
-        shapes = {
-            (
-                m.v_head_dim,
-                -1 if m.sliding_window_size is None else m.sliding_window_size,
+        sink_layer_ids = {
+            id(child)
+            for parent in model.modules()
+            if any(
+                getattr(parent, attr, None) is not None for attr in _DECODE_SINK_ATTRS
             )
-            for m in model.modules()
-            if isinstance(m, RadixAttention)
-            and not m.is_cross_attention
-            and m.attn_type == AttentionType.DECODER
+            for child in parent.children()
+            if isinstance(child, RadixAttention)
         }
+        shapes: set[tuple[int, int] | tuple[int, int, bool]] = set()
+        for m in model.modules():
+            if (
+                isinstance(m, RadixAttention)
+                and not m.is_cross_attention
+                and m.attn_type == AttentionType.DECODER
+            ):
+                sw_val = -1 if m.sliding_window_size is None else m.sliding_window_size
+                if id(m) in sink_layer_ids:
+                    shapes.add((m.v_head_dim, sw_val, True))
+                else:
+                    shapes.add((m.v_head_dim, sw_val))
         if shapes:
             return tuple(sorted(shapes))
 
@@ -180,31 +207,27 @@ def _decode_layer_shapes(model_runner: ModelRunner) -> tuple[tuple[int, int], ..
 def _decode_context_tier_limits(
     max_context_len: int,
     page_size: int,
-    layer_shapes: tuple[tuple[int, int], ...] = ((0, -1),),
+    layer_shapes: tuple[tuple[int, int] | tuple[int, int, bool], ...] = ((0, -1),),
 ) -> tuple[tuple[str, int], ...]:
     """Return ascending (label, max_seq_len_k) tiers before the 'long' fallback.
 
-    Mirrors the XPU FlashAttention decode split heuristic (flash_attentionXe20.cpp):
-    - effective_blocks <= 32 and head_size_v < 512: single-stage FmhaDecodeRunner
-      (num_splits = 1).
-    - effective_blocks > 32: two-stage FmhaSplitDecodeRunner + ReduceSplitK
-      (num_splits = min(num_splits, parallel_), already saturated past 32 blocks).
-
-    Captures a 'short' tier at 32 * page_size iff at least one decoder layer with
-    v_head_dim < 512 has an effective context bound exceeding 32 * page_size.
-
-    TODO(XPU): Sink per-architecture split heuristics into sgl-kernel-xpu and
-    query tier limits via a kernel API instead of duplicating rules here.
+    Queries ``sgl_kernel.flash_attn.get_decode_context_tier_limits`` so per-arch
+    non-split vs split-KV transition rules (Xe20 vs Xe35) live in ``sgl-kernel-xpu``.
+    Falls back to the Xe20 32-page rule when running against older wheels.
     """
-    min_blocks_to_split = 32
-    always_split_head_size_v = 512
-    split_threshold = min_blocks_to_split * page_size
+    if _kernel_get_decode_context_tier_limits is not None:
+        return _kernel_get_decode_context_tier_limits(
+            max_context_len, page_size, layer_shapes
+        )
 
+    if page_size <= 0:
+        return ()
+    split_threshold = 32 * page_size
     has_splittable_layer = any(
-        v_head_dim < always_split_head_size_v
-        and (min(max_context_len, sw + 1) if sw >= 0 else max_context_len)
+        shape[0] < 512
+        and (min(max_context_len, shape[1] + 1) if shape[1] >= 0 else max_context_len)
         > split_threshold
-        for v_head_dim, sw in layer_shapes
+        for shape in layer_shapes
     )
     return (("short", split_threshold),) if has_splittable_layer else ()
 

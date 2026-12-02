@@ -213,7 +213,7 @@ def _weak_ref_if_tensor(x):
             weak_ref_tensors,
         )
 
-        return weak_ref_tensors(x)
+        return weak_ref_tensors(x.detach() if x.requires_grad else x)
     if isinstance(x, tuple):
         return tuple(_weak_ref_if_tensor(e) for e in x)
     if isinstance(x, list):

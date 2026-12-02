@@ -1312,6 +1312,210 @@ class TestXPUGraphMetadata(CustomTestCase):
         bcg_backend.cleanup()
         self.assertNotIn(id(bcg_backend), _ACTIVE_GRAPH_FINALIZERS)
 
+    def test_decode_context_tier_limits_kernel_delegation_and_fallback(self):
+        import sglang.srt.layers.attention.xpu_backend as xpu_backend_mod
+        from sglang.srt.layers.attention.xpu_backend import (
+            _decode_context_tier_limits,
+            _decode_layer_shapes,
+        )
+
+        # 1. _decode_layer_shapes detects attention sink modules as 3-tuples
+        class SinkAttentionBlock(torch.nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.sinks = torch.nn.Parameter(torch.zeros(8))
+                self.attn = RadixAttention(
+                    num_heads=8,
+                    head_dim=64,
+                    scaling=1.0,
+                    num_kv_heads=2,
+                    layer_id=0,
+                )
+
+        sink_shapes = _decode_layer_shapes(SimpleNamespace(model=SinkAttentionBlock()))
+        self.assertEqual(sink_shapes, ((64, -1, True),))
+
+        # 2. Live sgl_kernel query path (when present) and older-wheel fallback
+        if xpu_backend_mod._kernel_get_decode_context_tier_limits is not None:
+            self.assertEqual(
+                _decode_context_tier_limits(32768, 128, ((128, -1),)),
+                (("short", 4096),),
+            )
+            self.assertEqual(
+                _decode_context_tier_limits(32768, 64, sink_shapes),
+                (("short", 2048),),
+            )
+
+        with patch.object(
+            xpu_backend_mod, "_kernel_get_decode_context_tier_limits", None
+        ):
+            self.assertEqual(
+                _decode_context_tier_limits(32768, 128, ((128, -1),)),
+                (("short", 4096),),
+            )
+            self.assertEqual(
+                _decode_context_tier_limits(32768, 128, ((512, -1),)),
+                (),
+            )
+            self.assertEqual(
+                _decode_context_tier_limits(32768, 64, sink_shapes),
+                (("short", 2048),),
+            )
+
+        # 3. Simulated Xe35 kernel response (1023 for non-sink, () for sink)
+        def fake_xe35_tier_limits(max_ctx, page_size, layer_shapes):
+            has_splittable = any(
+                not (len(s) > 2 and s[2])
+                and (min(max_ctx, s[1] + 1) if s[1] >= 0 else max_ctx) > 1023
+                for s in layer_shapes
+            )
+            return (("short", 1023),) if has_splittable else ()
+
+        with patch.object(
+            xpu_backend_mod,
+            "_kernel_get_decode_context_tier_limits",
+            side_effect=fake_xe35_tier_limits,
+        ):
+            self.assertEqual(
+                _decode_context_tier_limits(32768, 128, ((128, -1),)),
+                (("short", 1023),),
+            )
+            self.assertEqual(
+                _decode_context_tier_limits(32768, 64, sink_shapes),
+                (),
+            )
+
+    def test_full_xpu_graph_backend_dataclass_buffer_and_pool_cleanup(self):
+        import dataclasses
+        from contextlib import nullcontext
+
+        from sglang.srt.model_executor.runner_utils.pool import (
+            get_global_graph_memory_pool,
+            set_global_graph_memory_pool,
+        )
+
+        @dataclasses.dataclass
+        class DummyModelOutput:
+            logits: torch.Tensor
+            aux: torch.Tensor | None = None
+
+        out = DummyModelOutput(logits=torch.ones(2, 4), aux=None)
+        buf = _allocate_output_buffer(out)
+        self.assertIsInstance(buf, DummyModelOutput)
+        self.assertIsNone(buf.aux)
+        shared = _copy_output_to_buffer(
+            DummyModelOutput(logits=torch.full((1, 4), 3.0), aux=None), buf
+        )
+        self.assertIsInstance(shared, DummyModelOutput)
+        self.assertEqual(shared.logits.shape, (1, 4))
+        self.assertTrue(torch.all(shared.logits == 3.0).item())
+
+        saved_pool = get_global_graph_memory_pool()
+        set_global_graph_memory_pool(None)
+        self.addCleanup(lambda: set_global_graph_memory_pool(saved_pool))
+
+        fake_pool = ("xpu_global_pool", 7)
+        dm = SimpleNamespace(
+            synchronize=lambda: None,
+            graph=lambda **kw: nullcontext(),
+            graph_pool_handle=lambda: fake_pool,
+        )
+
+        def make_backend():
+            b = FullXPUGraphBackend.__new__(FullXPUGraphBackend)
+            b._graphs = {}
+            b._outputs = {}
+            b._capture_inputs = {}
+            b._output_buffer = None
+            b._pool = None
+            b._reuse_output_buffer = False
+            b._cuda_graph_runner = SimpleNamespace(enable_profile_cuda_graph=False)
+            b._device_module = dm
+            b._tp_group = SimpleNamespace(barrier=lambda: None)
+            b._capture_stream = None
+            return b
+
+        b1 = make_backend()
+        b2 = make_backend()
+        with b1.capture_session(stream=None):
+            self.assertEqual(get_global_graph_memory_pool(), fake_pool)
+        with b2.capture_session(stream=None):
+            self.assertEqual(get_global_graph_memory_pool(), fake_pool)
+
+        b1.cleanup()
+        self.assertEqual(get_global_graph_memory_pool(), fake_pool)
+        b2.cleanup()
+        self.assertIsNone(get_global_graph_memory_pool())
+
+    def test_register_fake_ops_traces_fwd_and_mla_decode(self):
+        if not torch.xpu.is_available():
+            self.skipTest("torch.xpu not available")
+
+        from torch._subclasses.fake_tensor import FakeTensorMode
+
+        from sglang.srt.hardware_backend.xpu.graph_runner.xpu_graph_runner import (
+            register_fake_ops,
+        )
+
+        register_fake_ops()
+        device = torch.device("xpu:0")
+
+        with FakeTensorMode():
+            q = torch.empty((2, 8, 128), dtype=torch.bfloat16, device=device)
+            k_cache = torch.empty((4, 64, 2, 128), dtype=torch.bfloat16, device=device)
+            v_cache = torch.empty_like(k_cache)
+            cu_q = torch.tensor([0, 1, 2], dtype=torch.int32, device=device)
+            sk = torch.tensor([32, 48], dtype=torch.int32, device=device)
+            pt = torch.zeros((2, 1), dtype=torch.int32, device=device)
+            out, lse = torch.ops.sgl_kernel.fwd.default(
+                q,
+                k_cache,
+                v_cache,
+                None,
+                cu_q,
+                sk,
+                1,
+                64,
+                pt,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                0.1,
+                None,
+                True,
+                -1,
+                -1,
+                0.0,
+                False,
+                None,
+                0,
+                None,
+                0,
+                None,
+                True,
+                None,
+                False,
+                None,
+                None,
+            )
+            self.assertEqual(out.shape, (2, 8, 128))
+            self.assertEqual(lse.shape, (8, 2))
+
+            if hasattr(torch.ops.sgl_kernel, "flash_mla_decode"):
+                mla_out = torch.empty((2, 16, 512), dtype=torch.bfloat16, device=device)
+                q_nope = torch.empty((2, 16, 512), dtype=torch.bfloat16, device=device)
+                q_pe = torch.empty((2, 16, 64), dtype=torch.bfloat16, device=device)
+                kv = torch.empty((4, 64, 576), dtype=torch.bfloat16, device=device)
+                ws = torch.empty((1024,), dtype=torch.uint8, device=device)
+                torch.ops.sgl_kernel.flash_mla_decode.default(
+                    mla_out, None, q_nope, q_pe, kv, sk, pt, ws, 0.1, 1
+                )
+
 
 if __name__ == "__main__":
     unittest.main()
