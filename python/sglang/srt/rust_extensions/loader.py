@@ -44,7 +44,6 @@ _BUILD_ENVIRONMENT_VARIABLES = (
 )
 
 _RUST_WORKSPACE = Path(__file__).resolve().parents[4] / "rust"
-_TOOLCHAIN_QUERY_TIMEOUT_S = 300.0
 
 
 @dataclass(frozen=True)
@@ -331,14 +330,14 @@ def _source_files(workspace: Path) -> Iterator[Path]:
 def query_rust_toolchain(
     workspace: Path,
     cache_dir: Path | None = None,
-    timeout: float = _TOOLCHAIN_QUERY_TIMEOUT_S,
+    timeout: float | None = None,
 ) -> dict[str, str]:
     """The cargo and rustc versions that key cached builds of ``workspace``.
 
     Queried under a cache lock: rustup may install the pinned toolchain on first
-    use, and concurrent installs fail. ``timeout`` bounds the lock wait and both queries.
+    use, and concurrent installs fail. A ``timeout`` bounds the lock wait and both queries.
     """
-    deadline = time.monotonic() + timeout
+    deadline = None if timeout is None else time.monotonic() + timeout
     lock_path = _cache_root(cache_dir) / "locks" / "rust-toolchain.lock"
     with _filesystem_lock(path=lock_path, deadline=deadline):
         return {
@@ -349,7 +348,9 @@ def query_rust_toolchain(
         }
 
 
-def _command_version(command: str, *arguments: str, cwd: Path, deadline: float) -> str:
+def _command_version(
+    command: str, *arguments: str, cwd: Path, deadline: float | None
+) -> str:
     command_line = f"{command} {' '.join(arguments)}"
     try:
         result = subprocess.run(
@@ -358,7 +359,7 @@ def _command_version(command: str, *arguments: str, cwd: Path, deadline: float) 
             capture_output=True,
             text=True,
             cwd=cwd,
-            timeout=max(0.0, deadline - time.monotonic()),
+            timeout=None if deadline is None else max(0.0, deadline - time.monotonic()),
         )
     except subprocess.TimeoutExpired as exc:
         raise RuntimeError(
