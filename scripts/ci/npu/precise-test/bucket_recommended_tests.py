@@ -457,8 +457,7 @@ def write_github_summary(
         lines.append("**All suites skipped**: the changes recommend no test.")
     elif skip_all_suites:
         lines.append(
-            "**All regular suites skipped**; safety-gated diffusion suites run "
-            "in full."
+            "**All regular suites skipped**; safety-gated diffusion suites run in full."
         )
     else:
         lines.append("Precision mode **off** — both blocks run in full.")
@@ -555,9 +554,7 @@ def write_github_summary(
         lines.append("")
         for block in blocks:
             nonempty = {
-                suite: files
-                for suite, files in block["buckets"].items()
-                if files
+                suite: files for suite, files in block["buckets"].items() if files
             }
             if not nonempty:
                 continue
@@ -917,17 +914,14 @@ def main():
             for suite in suites:
                 key = suite.replace("-", "_")
                 combined = sorted(
-                    set(key_buckets.get(suite, []))
-                    | set(extra_buckets.get(suite, []))
+                    set(key_buckets.get(suite, [])) | set(extra_buckets.get(suite, []))
                 )
                 out.write(f"only_tests_{key}<<EOF\n")
-                for line in (combined if precision_mode else []):
+                for line in combined if precision_mode else []:
                     out.write(line + "\n")
                 out.write("EOF\n")
                 base_run = should_run_bool(key_buckets.get(suite, []), suite, set())
-                extra_run = should_run_bool(
-                    extra_buckets.get(suite, []), suite, set()
-                )
+                extra_run = should_run_bool(extra_buckets.get(suite, []), suite, set())
                 run_job = base_run or (extra_enabled and extra_run)
                 out.write(f"should_run_{key}={'true' if run_job else 'false'}\n")
             # Diffusion jobs are extra-only and keep their own -k token list and
@@ -938,7 +932,7 @@ def main():
                     continue
                 key = job.replace("-", "_")
                 out.write(f"extra_only_tests_{key}<<EOF\n")
-                for line in (files if precision_mode else []):
+                for line in files if precision_mode else []:
                     out.write(line + "\n")
                 out.write("EOF\n")
                 run_extra = should_run_bool(files, job, force_full_extra)
