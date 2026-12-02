@@ -210,7 +210,7 @@ The native launch requires the supported Whisper extractor and tokenizer
 markers, with no `--mm-process-config` or processor override. Provide a prompt
 with exactly one audio start/pad/end span. The native profile does not fill in
 an empty transcription prompt or accept already-expanded pad spans.
-The shared Qwen3-ASR family in [`dynamo-multimodal` 0.2.16](https://docs.rs/crate/dynamo-multimodal/0.2.16)
+The shared Qwen3-ASR family in [`dynamo-multimodal` 0.2.27](https://docs.rs/crate/dynamo-multimodal/0.2.27)
 owns feature extraction, token expansion and positions. SGLang uses its
 `audio-decode` feature and the PCM16 WAV entry point. The accepted input
 formats stay the same even though the dependency builds other codecs.
