@@ -487,6 +487,7 @@ class _RadixReq(FakeReq):
             lock=cache.lock(last_node),
             extra_key=None,
             cache_salt=None,
+            _user_cache_salt=None,
             prefix_len=0,
             priority=0,
             pending_bootstrap=False,
