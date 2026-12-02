@@ -1210,11 +1210,20 @@ class TestGoldenModelOverrides(_IsolatedPublish):
             create_flashattention_v4_backend,
         )
 
+        # Stub the whole module; importing the real one loads sgl_kernel,
+        # which fails on CPU-only runners.
+        fake_fa_module = types.ModuleType(
+            "sglang.srt.layers.attention.flashattention_backend"
+        )
+        fake_fa_module.FlashAttentionBackend = lambda runner, fa_impl_ver=None: (
+            "fa",
+            fa_impl_ver,
+        )
         with (
             self.subTest(fa4_null_architectures=True),
-            patch(
-                "sglang.srt.layers.attention.flashattention_backend.FlashAttentionBackend",
-                side_effect=lambda runner, fa_impl_ver=None: ("fa", fa_impl_ver),
+            patch.dict(
+                sys.modules,
+                {"sglang.srt.layers.attention.flashattention_backend": fake_fa_module},
             ),
         ):
             runner = SimpleNamespace(
