@@ -30,19 +30,29 @@ PHASES = {
 
 
 def _read_phase(path):
-    if path.is_file() and not path.is_symlink() and path.stat().st_size < 64:
-        phase = path.read_text(encoding="ascii", errors="replace").strip()
-        if phase in PHASES:
-            return phase
+    try:
+        if path.is_file() and not path.is_symlink() and path.stat().st_size < 64:
+            phase = path.read_text(encoding="ascii", errors="replace").strip()
+            if phase in PHASES:
+                return phase
+    except OSError:
+        return None
     return None
 
 
 def _worker_rank_phase(source):
     ranks_dir = source / "ranks"
-    if not ranks_dir.is_dir() or ranks_dir.is_symlink():
+    try:
+        if not ranks_dir.is_dir() or ranks_dir.is_symlink():
+            return None
+        rank_dirs = sorted(ranks_dir.glob("rank-*"))
+    except OSError:
         return None
-    for rank_dir in sorted(ranks_dir.glob("rank-*")):
-        if not rank_dir.is_dir() or rank_dir.is_symlink():
+    for rank_dir in rank_dirs:
+        try:
+            if not rank_dir.is_dir() or rank_dir.is_symlink():
+                continue
+        except OSError:
             continue
         found = _read_phase(rank_dir / "worker-phase.txt")
         if found:
@@ -65,39 +75,56 @@ _IN_PROGRESS_PHASES = {
 
 
 def _read_status(path):
-    if path.is_file() and not path.is_symlink() and path.stat().st_size < 32:
-        return path.read_text(encoding="ascii", errors="replace").strip()
+    try:
+        if path.is_file() and not path.is_symlink() and path.stat().st_size < 32:
+            return path.read_text(encoding="ascii", errors="replace").strip()
+    except OSError:
+        return None
     return None
 
 
 def _read_small_json(path):
-    if path.is_file() and not path.is_symlink() and path.stat().st_size < 4096:
-        try:
+    try:
+        if path.is_file() and not path.is_symlink() and path.stat().st_size < 4096:
             doc = json.loads(path.read_text(encoding="utf-8", errors="replace"))
-        except (OSError, ValueError):
-            return None
-        if isinstance(doc, dict):
-            return doc
+            if isinstance(doc, dict):
+                return doc
+    except (OSError, ValueError):
+        return None
     return None
 
 
 def _failed_worker_rank_phase(source):
     ranks_dir = source / "ranks"
-    if not ranks_dir.is_dir() or ranks_dir.is_symlink():
+    try:
+        if not ranks_dir.is_dir() or ranks_dir.is_symlink():
+            return None
+    except OSError:
         return None
     barrier_dir = ranks_dir / "barrier"
     explicit_fail_ranks = set()
     propagated_ranks = set()
     rank0_failed_first = False
-    if barrier_dir.is_dir() and not barrier_dir.is_symlink():
-        if (barrier_dir / "fail-rank-0.json").is_file() and not (
-            barrier_dir / "fail-rank-0.json"
-        ).is_symlink():
-            rank0_failed_first = True
+    try:
+        barrier_ok = barrier_dir.is_dir() and not barrier_dir.is_symlink()
+    except OSError:
+        barrier_ok = False
+    if barrier_ok:
+        try:
+            if (barrier_dir / "fail-rank-0.json").is_file() and not (
+                barrier_dir / "fail-rank-0.json"
+            ).is_symlink():
+                rank0_failed_first = True
+        except OSError:
+            pass
         done_doc = _read_small_json(barrier_dir / "rank0.done")
         if done_doc is not None and done_doc.get("status") != "ok":
             rank0_failed_first = True
-        for marker in sorted(barrier_dir.glob("exit-rank-*.json")):
+        try:
+            exit_markers = sorted(barrier_dir.glob("exit-rank-*.json"))
+        except OSError:
+            exit_markers = []
+        for marker in exit_markers:
             rank_str = marker.stem.removeprefix("exit-rank-")
             if not rank_str.isdigit() or int(rank_str) <= 0:
                 continue
@@ -107,8 +134,15 @@ def _failed_worker_rank_phase(source):
                 or doc.get("propagated") is True
             ):
                 propagated_ranks.add(int(rank_str))
-        for marker in sorted(barrier_dir.glob("fail-rank-*.json")):
-            if not marker.is_file() or marker.is_symlink():
+        try:
+            fail_markers = sorted(barrier_dir.glob("fail-rank-*.json"))
+        except OSError:
+            fail_markers = []
+        for marker in fail_markers:
+            try:
+                if not marker.is_file() or marker.is_symlink():
+                    continue
+            except OSError:
                 continue
             rank_str = marker.stem.removeprefix("fail-rank-")
             if rank_str.isdigit() and int(rank_str) > 0:
@@ -117,7 +151,11 @@ def _failed_worker_rank_phase(source):
                     explicit_fail_ranks.add(rank_num)
     failed_ranks = set(explicit_fail_ranks)
     if not rank0_failed_first:
-        for status_file in sorted(ranks_dir.glob("rank-*.status")):
+        try:
+            status_files = sorted(ranks_dir.glob("rank-*.status"))
+        except OSError:
+            status_files = []
+        for status_file in status_files:
             rank_str = status_file.stem.removeprefix("rank-")
             if not rank_str.isdigit() or int(rank_str) <= 0:
                 continue
@@ -129,7 +167,10 @@ def _failed_worker_rank_phase(source):
                 failed_ranks.add(rank_num)
     for rank in sorted(failed_ranks):
         rank_dir = ranks_dir / f"rank-{rank}"
-        if not rank_dir.is_dir() or rank_dir.is_symlink():
+        try:
+            if not rank_dir.is_dir() or rank_dir.is_symlink():
+                continue
+        except OSError:
             continue
         found = _read_phase(rank_dir / "worker-phase.txt")
         if found:
