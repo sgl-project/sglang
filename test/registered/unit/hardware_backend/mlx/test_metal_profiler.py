@@ -23,6 +23,7 @@ from unittest.mock import patch
 
 from sglang.srt.runtime_context import get_parallel
 from sglang.test.ci.ci_register import register_mlx_ci
+from sglang.test.test_utils import CustomTestCase
 
 register_mlx_ci(est_time=5, suite="extra-unit-test-mlx")
 
@@ -32,7 +33,7 @@ _SKIP_REASON = "requires Apple Silicon and mlx"
 
 
 @unittest.skipUnless(_IS_APPLE_SILICON and _HAS_MLX, _SKIP_REASON)
-class TestApplyMetalProfilerPatches(unittest.TestCase):
+class TestApplyMetalProfilerPatches(CustomTestCase):
     """apply_metal_profiler_patches() replaces torch.profiler.profile."""
 
     def setUp(self):
@@ -79,7 +80,7 @@ class TestApplyMetalProfilerPatches(unittest.TestCase):
 
 
 @unittest.skipUnless(_IS_APPLE_SILICON and _HAS_MLX, _SKIP_REASON)
-class TestMetalCaptureProfilerMLX(unittest.TestCase):
+class TestMetalCaptureProfilerMLX(CustomTestCase):
     """MLX path: start_mlx produces a .gputrace and stop_capture is called."""
 
     def test_start_mlx_success(self):
@@ -135,7 +136,7 @@ class TestMetalCaptureProfilerMLX(unittest.TestCase):
 
 
 @unittest.skipUnless(_IS_APPLE_SILICON and _HAS_MLX, _SKIP_REASON)
-class TestSchedulerProfilerManagerMPS(unittest.TestCase):
+class TestSchedulerProfilerManagerMPS(CustomTestCase):
     """SchedulerProfilerManager._start_profile handles Metal capture failures.
 
     apply_metal_profiler_patches() dispatches on use_mlx(), which reads
