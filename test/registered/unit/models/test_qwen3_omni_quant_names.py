@@ -10,8 +10,6 @@ from sglang.test.ci.ci_register import register_cpu_ci
 
 register_cpu_ci(est_time=10, suite="base-a-test-cpu")
 
-import fnmatch
-import re
 import unittest
 from types import SimpleNamespace
 from unittest import mock
@@ -173,68 +171,35 @@ class TestQwen3OmniQuantNames(CustomTestCase):
             with self.subTest(name=orig):
                 self.assertEqual(mapper.apply_list([orig]), [expected])
 
-    def test_regex_entries_gain_only_the_fused_vision_qkv(self):
-        """A mapped regex keeps every match it had and adds only vision `qkv_proj`.
+    def test_regex_entries_pass_through_unchanged(self):
+        """`re:` entries reach the matcher exactly as written, as without a mapper.
 
-        Text and audio QKV fuse split `q/k/v_proj` checkpoint layers, so a pattern
-        written against `attn.qkv` must not start matching them.
+        Rewriting a pattern breaks lookarounds, named groups and exclusions, so a
+        regex must already be spelled against SGLang's module names.
         """
         mapper = _omni_mapper()
-        layers = [
-            "visual.blocks.0.attn.qkv_proj",
-            "visual.blocks.26.attn.qkv_proj",
-            "visual.blocks.0.attn.proj",
-            "visual.blocks.0.mlp.linear_fc1",
-            "model.language_model.layers.0.self_attn.qkv_proj",
-            "model.language_model.layers.0.mlp.gate_up_proj",
-            "audio_tower.layers.0.attn.qkv_proj",
-            "audio_tower.layers.12.attn.qkv_proj",
+        entries = [
+            "re:visual.*attn.qkv$",
+            r"re:.*(?:attn\.qkv|mlp\.gate_up)_proj$",
+            r"re:visual\..*(?<=attn\.qkv)$",
+            r"re:visual\.blocks\.(?P<block>\d+)\.attn\.qkv$",
+            r"re:visual\.(?!.*attn\.qkv$).*",
+            r"re:(?i)visual.*attn\.qkv$",
+            r"re:thinker\.visual\..*",
+            r"re:audio_tower\.layers\.0\.self_attn\.q_proj",
         ]
-        vision_qkv = {"visual.blocks.0.attn.qkv_proj", "visual.blocks.26.attn.qkv_proj"}
-        text_qkv = "model.language_model.layers.0.self_attn.qkv_proj"
-        text_gate_up = "model.language_model.layers.0.mlp.gate_up_proj"
-        cases = {
-            "re:visual.*attn.qkv$": vision_qkv,
-            r"re:.*attn\.qkv$": vision_qkv,
-            r"re:.*blocks\.\d+\.attn\.qkv$": vision_qkv,
-            # matches every fused QKV even unmapped; mapping never narrows a regex
-            r"re:.*attn\.qkv.*": vision_qkv
-            | {text_qkv, *(n for n in layers if "audio" in n)},
-            "re:" + fnmatch.translate("*attn.qkv"): vision_qkv,
-            # `attn.qkv` inside a lookbehind, which must stay fixed-width
-            r"re:visual\..*(?<=attn\.qkv)$": vision_qkv,
-            # global inline flags stay at the start of the widened pattern
-            r"re:(?i)visual.*attn\.qkv$": vision_qkv,
-            # already written against fused names: matches stay exactly as they were
-            r"re:.*(?:attn\.qkv|mlp\.gate_up)_proj$": vision_qkv
-            | {text_qkv, text_gate_up, *(n for n in layers if "audio" in n)},
-            r"re:.*attn\.qkv_proj$": vision_qkv
-            | {text_qkv, *(n for n in layers if "audio" in n)},
-            r"re:visual\..*\.attn\.qkv_proj$": vision_qkv,
-            "re:.*self_attn.*": {text_qkv},
-        }
-        for entry, expected in cases.items():
-            with self.subTest(entry=entry):
-                (mapped,) = mapper.apply_list([entry])
-                self.assertEqual(mapper.apply_list([mapped]), [mapped])
-                before = {n for n in layers if re.match(entry[3:], n)}
-                after = {n for n in layers if re.match(mapped[3:], n)}
-                self.assertEqual(after, expected)
-                self.assertLessEqual(before, after)
+        self.assertEqual(mapper.apply_list(entries), entries)
 
-    def test_regex_ignore_keeps_every_vision_qkv_bf16(self):
-        scheme = _omni_scheme(
-            ignore=["re:visual.*attn.qkv$", r"re:.*(?:attn\.qkv|mlp\.linear_fc1)$"]
-        )
-        for name in ("visual.blocks.0.attn.qkv_proj", "visual.blocks.7.attn.qkv_proj"):
-            with self.subTest(name=name):
-                self.assertIsNone(scheme(name))
+    def test_regex_ignore_on_sglang_names_keeps_vision_bf16(self):
+        scheme = _omni_scheme(ignore=[r"re:visual\..*", r"re:audio_tower\..*"])
         for name in (
-            "model.language_model.layers.0.self_attn.qkv_proj",
-            "audio_tower.layers.0.attn.qkv_proj",
+            "visual.blocks.0.attn.qkv_proj",
+            "visual.merger_list.0.mlp.0",
+            "audio_tower.proj1",
         ):
             with self.subTest(name=name):
-                self.assertIsNotNone(scheme(name))
+                self.assertIsNone(scheme(name))
+        self.assertIsNotNone(scheme("model.language_model.layers.0.self_attn.qkv_proj"))
 
     def test_gptq_manifest_sees_dense_vision_qkv(self):
         """A GPTQ checkpoint storing BF16 vision QKV is classified dense after mapping."""
