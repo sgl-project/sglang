@@ -427,7 +427,7 @@ class Req(ReqDllmMixin):
         self.sampling_params = sampling_params
         # Seed this row samples with in a seeded batch when it has no sampling_seed.
         self.filler_seed = filler_seed
-        # Index in the sampling params pool's PenaltyStatusPool, held while the
+        # Index in the sampling params pool's PenaltyStatePool, held while the
         # request uses a penalty; a retraction keeps it.
         self.penalty_index: Optional[int] = None
         self.custom_logit_processor = custom_logit_processor
@@ -718,6 +718,9 @@ class Req(ReqDllmMixin):
         # Used in overlap sequence to signal that an optimistic request should
         # abort chunking. Set in create_sender, consumed in process_batch_result.
         self.pending_bootstrap = False
+        # Its last KV send is with the KV manager, queued when decode's transfer
+        # info arrives.
+        self.kv_sent_on_transfer_info = False
         # Number of optimistic prefill forward passes started. preserved across retracts.
         self.prefill_attempt_count = 0
 
@@ -1009,6 +1012,12 @@ class Req(ReqDllmMixin):
 
     def get_fill_ids(self) -> array:
         return self.full_untruncated_fill_ids[: self.extend_end]
+
+    def get_extend_ids(self) -> array:
+        """``get_fill_ids()[prefix_len:]`` without first copying the prefix.
+        ``extend_end`` can run past the array (mix_with_running,
+        convert_decode_to_extend); the slice clamps as ``get_fill_ids`` does."""
+        return self.full_untruncated_fill_ids[self.prefix_len : self.extend_end]
 
     def refresh_fill_ids(self) -> None:
         """Keep full_untruncated_fill_ids == origin_input_ids + output_ids by
