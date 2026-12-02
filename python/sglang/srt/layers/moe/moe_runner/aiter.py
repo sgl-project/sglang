@@ -335,7 +335,6 @@ class AiterRunnerCore(MoeRunnerCore):
             if extra.get("gate_mode") == GateMode.INTERLEAVE.value:
                 extra.setdefault("quant_dtype_a", dtypes.fp8)
         if runner_input.dsv4_tp_mxfp8_input:
-            from aiter import dtypes as aiter_dtypes
             from aiter.ops.flydsl.moe_common import GateMode as AiterGateMode
 
             if not (
@@ -346,7 +345,6 @@ class AiterRunnerCore(MoeRunnerCore):
                 raise RuntimeError(
                     "token-parallel MXFP8 MoE input needs AITER's A8W4 interleaved-gate path"
                 )
-            extra.setdefault("quant_dtype_a", aiter_dtypes.fp8)
 
         activation = extra.pop("activation", None) if is_gfx95 else None
         if activation is None:
