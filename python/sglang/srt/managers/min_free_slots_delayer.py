@@ -31,8 +31,30 @@ class MinFreeSlotsDelayer:
     with free slots does not wait for a congested peer.
     """
 
-    def __init__(self, min_free_slots: int):
+    def __init__(self, min_free_slots: int, *, bound_fitting_wait: bool = False):
         self._min_free_slots = min_free_slots
+        self._bound_fitting_wait = bound_fitting_wait
+        self.reset()
 
-    def should_delay(self, *, running_bs: int, num_allocatable_reqs: int) -> bool:
-        return running_bs > 0 and num_allocatable_reqs < self._min_free_slots
+    # Speculative replacement prefills are still coalesced. Count attempts
+    # instead of wall time so that TP peers make the same admission decision.
+    _MAX_FITTING_WAIT_ROUNDS = 32
+
+    def reset(self) -> None:
+        self._fitting_wait_rounds = 0
+
+    def should_delay(
+        self, *, running_bs: int, num_allocatable_reqs: int, num_waiting_reqs: int = 0
+    ) -> bool:
+        delay = running_bs > 0 and num_allocatable_reqs < self._min_free_slots
+        if not self._bound_fitting_wait:
+            return delay
+        if not delay or not 0 < num_waiting_reqs <= num_allocatable_reqs:
+            self.reset()
+            return delay
+        if self._fitting_wait_rounds >= self._MAX_FITTING_WAIT_ROUNDS:
+            # If KV capacity prevents admission this round, keep trying without
+            # starting another coalescing window for the same waiting work.
+            return False
+        self._fitting_wait_rounds += 1
+        return True

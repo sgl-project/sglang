@@ -1337,7 +1337,8 @@ class Scheduler(
         )
         if min_free_slots is not None:
             self.min_free_slots_delayer = MinFreeSlotsDelayer(
-                min_free_slots=min_free_slots
+                min_free_slots=min_free_slots,
+                bound_fitting_wait=self.spec_algorithm.is_dspark(),
             )
         if not get_parallel().pp_max_micro_batch_size:
             get_context().override(
@@ -4741,24 +4742,27 @@ class Scheduler(
             # request clears the flag elsewhere, so admission would stay shut.
             running_batch.batch_is_full = False
 
+        slot_delayer = self.min_free_slots_delayer
         if (
             running_batch.batch_is_full or len(self.waiting_queue) == 0
         ) and self.chunked_req is None:
+            if slot_delayer is not None:
+                slot_delayer.reset()
             return None, running_batch
 
         running_bs = len(running_batch.reqs)
-        # Skipped during a chunked prefill: that pass must proceed regardless.
-        if (
-            self.min_free_slots_delayer is not None
-            and self.chunked_req is None
-            and self.min_free_slots_delayer.should_delay(
+        if slot_delayer is not None:
+            if self.chunked_req is not None:
+                # A continuation already owns a slot and must be allowed to run.
+                slot_delayer.reset()
+            elif slot_delayer.should_delay(
                 running_bs=running_bs,
                 num_allocatable_reqs=self.get_num_allocatable_reqs(
                     running_bs, running_batch=running_batch
                 ),
-            )
-        ):
-            return None, running_batch
+                num_waiting_reqs=len(self.waiting_queue),
+            ):
+                return None, running_batch
 
         num_allocatable_reqs = self.get_num_allocatable_reqs(
             running_bs, running_batch=running_batch
