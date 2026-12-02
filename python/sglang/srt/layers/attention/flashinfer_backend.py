@@ -5,6 +5,8 @@ from sglang.srt.runtime_context import (
     get_exec,
     get_parallel,
     get_platform,
+    get_schedule,
+    max_prefill_buffer_tokens,
 )
 
 """
@@ -15,6 +17,7 @@ Each backend supports two operators: extend (i.e. prefill with cached prefix) an
 """
 
 import logging
+import math
 from dataclasses import dataclass
 from enum import Enum, auto
 from functools import partial
@@ -75,6 +78,7 @@ from sglang.srt.speculative.spec_utils import (
 from sglang.srt.utils import is_flashinfer_available, next_power_of_2
 
 if TYPE_CHECKING:
+    from sglang.srt.configs.model_config import ModelConfig
     from sglang.srt.layers.radix_attention import RadixAttention
     from sglang.srt.mem_cache.kv.alloc.iteration_ids import IterationIds
     from sglang.srt.model_executor.model_runner import ModelRunner
@@ -205,6 +209,130 @@ def _verify_plan_uniform_q_len(spec_info) -> Optional[int]:
     if spec_info.num_tokens_per_req <= 0:
         return None
     return int(spec_info.num_tokens_per_req)
+
+
+# Decode and verify plans share the deterministic workspace and are not in the
+# prefill bound; this keeps their size.
+_DETERMINISTIC_MIN_WORKSPACE_SIZE = 2048 * 1024 * 1024
+
+
+def deterministic_prefill_workspace_size(
+    *,
+    num_qo_heads: int,
+    num_kv_heads: int,
+    head_dim: int,
+    max_extend_tokens: int,
+    max_kv_len: int,
+    split_tile_size: int,
+) -> int:
+    """Float workspace bytes FlashInfer's fixed-split prefill plan can claim.
+
+    The plan keeps an fp32 partial output (head_dim values plus one LSE) per query
+    head for every (query row, KV split) pair, with each request's rows rounded up
+    to whole query tiles of at most 128 packed (row, head) entries (PrefillPlan in
+    include/flashinfer/attention/scheduler.cuh). The bound covers batches of at
+    most max_extend_tokens new tokens and KV lengths up to max_kv_len in which at
+    most one request has a prefix, as with the radix cache off (deterministic
+    flashinfer turns it off) and mixed chunks disabled.
+    """
+    gqa = num_qo_heads // num_kv_heads
+    splits = math.ceil(max_kv_len / split_tile_size)
+    if splits == 1:
+        # No request spans two splits, so the plan allocates no partials.
+        return 0
+    # Every new token on the most splits, plus one tile per split of the request
+    # with a prefix and of the prompts longer than one split.
+    rows = max_extend_tokens * splits + 128 / gqa * (
+        splits + 2 * math.ceil(max_extend_tokens / split_tile_size)
+    )
+    # A prompt shorter than a tile has one split but fills a whole tile. FlashInfer
+    # picks the tile from the batch's mean packed query length (128 entries above
+    # 64, 64 above 16, else 16), which caps how many such prompts a batch holds.
+    rows += max(
+        max(0.0, 128 / gqa - splits) * gqa * max_extend_tokens / 65,
+        max(0.0, 64 / gqa - splits) * gqa * max_extend_tokens / 17,
+        max(0.0, 16 / gqa - splits) * max_extend_tokens,
+    )
+    # tmp_v and tmp_s, each 16-byte aligned.
+    return num_qo_heads * math.ceil(rows) * (head_dim + 1) * 4 + 32
+
+
+def deterministic_workspace_size(
+    *,
+    model_config: ModelConfig,
+    attn_tp_size: int,
+    attn_dcp_size: int,
+    prefill_buffer_tokens: int,
+    max_prefill_tokens: int,
+    split_tile_size: int,
+    reserve_bytes: Optional[int],
+) -> int:
+    """Workspace bytes for deterministic inference: the prefill bound at the model
+    context, capped at a third of reserve_bytes, the memory reserved outside the
+    weights and the KV pool. None means the KV pool is sized after this buffer is
+    allocated, so no cap is needed."""
+    context_len = model_config.context_len
+    # Without chunked prefill one batch can hold a whole prompt.
+    chunk = prefill_buffer_tokens
+    if chunk <= 0:
+        chunk = max(context_len, max_prefill_tokens)
+
+    def prefill_need(max_extend_tokens: int, max_kv_len: int) -> int:
+        return deterministic_prefill_workspace_size(
+            num_qo_heads=model_config.get_max_num_attention_heads() // attn_tp_size,
+            num_kv_heads=model_config.get_num_kv_heads(attn_tp_size, attn_dcp_size),
+            head_dim=model_config.head_dim,
+            max_extend_tokens=max_extend_tokens,
+            max_kv_len=max_kv_len,
+            split_tile_size=split_tile_size,
+        )
+
+    size = prefill_need(chunk, context_len)
+    # A third of the reserve, an arbitrary split: activations and CUDA graphs keep
+    # the rest.
+    cap = (
+        None
+        if reserve_bytes is None
+        else max(_DETERMINISTIC_MIN_WORKSPACE_SIZE, reserve_bytes // 3)
+    )
+    if cap is not None and size > cap:
+        splits = range(1, math.ceil(context_len / split_tile_size) + 1)
+        covered = max(
+            (
+                n * split_tile_size
+                for n in splits
+                if prefill_need(chunk, n * split_tile_size) <= cap
+            ),
+            default=0,
+        )
+        fitting_chunk = max(
+            (
+                n * split_tile_size
+                for n in range(1, chunk // split_tile_size + 1)
+                if prefill_need(n * split_tile_size, context_len) <= cap
+            ),
+            default=0,
+        )
+        hint = (
+            f"--chunked-prefill-size {fitting_chunk} covers the full context."
+            if fitting_chunk
+            else f"Lower --context-length to {covered} to avoid it."
+        )
+        logger.warning(
+            "Deterministic FlashInfer prefill needs %.2f GiB of workspace for "
+            "%d-token chunks at context %d; capping it at %.2f GiB, so a sequence "
+            "longer than %d tokens can crash the scheduler. %s",
+            size / (1 << 30),
+            chunk,
+            context_len,
+            cap / (1 << 30),
+            covered,
+            hint,
+        )
+        size = cap
+    size = max(_DETERMINISTIC_MIN_WORKSPACE_SIZE, size)
+    logger.info("Deterministic FlashInfer workspace: %.2f GiB", size / (1 << 30))
+    return size
 
 
 def fast_prefill_plan(
@@ -488,7 +616,29 @@ class FlashInferAttnBackend(AttentionBackend):
                 envs.SGLANG_FLASHINFER_DECODE_SPLIT_TILE_SIZE.get()
             )
             self.disable_cuda_graph_kv_split = True
-            envs.SGLANG_FLASHINFER_WORKSPACE_SIZE.set(2048 * 1024 * 1024)
+            workspace_size = _DETERMINISTIC_MIN_WORKSPACE_SIZE
+            # Private workspaces (EAGLE v2 adaptive steps, UNO drafts) keep the
+            # floor: each would otherwise take the full size again.
+            if not skip_prefill and not init_new_workspace:
+                # Post-capture KV sizing measures free memory after this buffer.
+                reserve_bytes = None
+                if not model_runner.kv_cache_configurator.post_capture_kv_active:
+                    total_memory = torch.cuda.get_device_properties(
+                        model_runner.device
+                    ).total_memory
+                    reserve_bytes = int(
+                        total_memory * (1 - model_runner.mem_fraction_static)
+                    )
+                workspace_size = deterministic_workspace_size(
+                    model_config=model_runner.model_config,
+                    attn_tp_size=get_parallel().attn_tp_size,
+                    attn_dcp_size=get_parallel().attn_dcp_size,
+                    prefill_buffer_tokens=max_prefill_buffer_tokens(),
+                    max_prefill_tokens=get_schedule().max_prefill_tokens or 0,
+                    split_tile_size=self.prefill_split_tile_size,
+                    reserve_bytes=reserve_bytes,
+                )
+            envs.SGLANG_FLASHINFER_WORKSPACE_SIZE.set(workspace_size)
 
         self.use_paged = envs.SGLANG_FLASHINFER_USE_PAGED.get()
         # Read by prefill_cp_unsupported_reason; the CP strategy owns the check.
