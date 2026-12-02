@@ -1028,7 +1028,8 @@ class _ForwardLaunched(Exception):
 
 
 class _EarlySendScheduler(SchedulerDisaggregationPrefillMixin):
-    """Just enough Scheduler state for run_batch to reach the forward launch."""
+    """Just enough Scheduler state for run_batch to reach the forward launch,
+    and for process_prefill_chunk to send a chunk."""
 
     _on_step_launch = Scheduler._on_step_launch
 
@@ -1047,7 +1048,17 @@ class _EarlySendScheduler(SchedulerDisaggregationPrefillMixin):
         self.enable_staging = False
         self.enable_overlap = False
         self.token_to_kv_pool_allocator = SimpleNamespace(page_size=64)
-        self.send_kv = Mock()
+        # The wait event each send saw on its sender when it was issued.
+        self.send_wait_events = []
+        self.send_kv = Mock(
+            side_effect=lambda req, **kwargs: self.send_wait_events.append(
+                getattr(
+                    getattr(req, "disagg_kv_sender", None),
+                    "_next_send_wait_event",
+                    None,
+                )
+            )
+        )
 
     @property
     def is_generation(self):
@@ -1126,8 +1137,8 @@ class _PPEarlySendScheduler(SchedulerDisaggregationPrefillMixin):
             # The forward's event rides on the sender to the transfer worker,
             # which consumes it with the first chunk.
             sender = req.disagg_kv_sender
-            wait_event = sender._early_send_wait_event
-            sender._early_send_wait_event = None
+            wait_event = sender._next_send_wait_event
+            sender._next_send_wait_event = None
             self.sent.append(
                 (req.rid, end_idx == len(req.origin_input_ids), kwargs, wait_event)
             )
@@ -1162,7 +1173,7 @@ def _early_req(
             kv_mgr=kv_mgr,
             bootstrap_room=room,
             supports_host_tensor_indices=True,
-            _early_send_wait_event=None,
+            _next_send_wait_event=None,
         ),
     )
     fields.update(overrides)
@@ -1388,7 +1399,7 @@ class TestPPPrefillEarlySend(CustomTestCase):
                 sender.bootstrap_room = 7
                 sender.aux_index = 9
                 sender._transfer_start_time = None
-                sender._early_send_wait_event = None
+                sender._next_send_wait_event = None
                 sender.trace_ctx = Mock()
                 sender._record_transfer_indices = Mock()
                 sender._prepare_send_indices = Mock(
@@ -1399,6 +1410,34 @@ class TestPPPrefillEarlySend(CustomTestCase):
                 CommonKVSender.send(sender, [1], send_aux=send_aux)
                 kwargs = sender.kv_mgr.add_transfer_request.call_args.kwargs
                 self.assertEqual(kwargs["aux_index"], aux_index)
+
+
+class TestIntermediateChunkSend(CustomTestCase):
+    def test_pp_chunk_send_waits_on_its_own_microbatch_forward(self):
+        """Under PP the loop sends a chunk before it processes the result of
+        the microbatch that computed it, so that forward may still be writing
+        the KV; overlap defers the send to result processing instead."""
+        for pp_size, waits in ((1, False), (2, True)):
+            scheduler = _EarlySendScheduler()
+            scheduler.launch_event = object()
+            req = _Request(
+                prefix_len=0, extend_end=128, disagg_kv_sender=SimpleNamespace()
+            )
+            scheduler.chunked_req = req
+            scheduler.checkpoint_disagg_prefill = Mock()
+            scheduler.check_bootstrap = lambda req: True
+            with self.subTest(pp_size=pp_size), published_topology(pp_size=pp_size):
+                scheduler.process_prefill_chunk(
+                    last_batch=None,
+                    running_batch=SimpleNamespace(batch_is_full=True),
+                )
+                scheduler.send_kv.assert_called_once_with(req)
+                (wait_event,) = scheduler.send_wait_events
+                if waits:
+                    # The loop's event for its newest launch, at or after this chunk's.
+                    self.assertIs(wait_event, scheduler.launch_event)
+                else:
+                    self.assertIsNone(wait_event)
 
 
 if __name__ == "__main__":

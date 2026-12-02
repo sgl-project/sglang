@@ -378,6 +378,7 @@ from sglang.srt.models.unlimited_ocr_v2_support.decode_graph_io import (
 from sglang.srt.models.unlimited_ocr_v2_support.scheduler_runtime import (
     UocrSchedulerRuntime,
 )
+from sglang.srt.multimodal.mm_input_validation import resolve_mm_input_validator
 from sglang.srt.multimodal.token_space_mm_process.registry import (
     register_token_space_models,
 )
@@ -2394,7 +2395,7 @@ class Scheduler(
         """Grammar barrier (spec-v2 overlap): advance the FSM over any not-yet
         -processed decode result still in the queue, so a following verify()'s
         bitmask sees the previous batch's committed tokens. Invoked mid-worker
-        (before generate_token_bitmask) so the CPU advance overlaps the target
+        (before build_verify_grammar_mask) so the CPU advance overlaps the target
         verify forward. Idempotent; no-op when the queue is empty or has no grammar.
         """
         for prev_batch, prev_result in self.result_queue:
@@ -2845,6 +2846,7 @@ class Scheduler(
             rust_server_mode=envs.SGLANG_RUST_SERVER.get(),
             scripted_scheduler_hook=self.scripted_scheduler_hook,
             scheduler_stage_metrics=self.scheduler_stage_metrics,
+            mm_input_validator=resolve_mm_input_validator(self.model_config),
         )
 
     def init_dp_attn_adapter(self) -> None:
@@ -3663,7 +3665,6 @@ class Scheduler(
                 self.enable_overlap,
                 bound_runtime=isinstance(self.draft_worker, BaseSpecWorker)
                 and self.draft_worker.has_bound_runtime,
-                supports_grammar=not self.spec_algorithm.is_dfly(),
             )
             if error_msg is not None:
                 req.set_finish_with_abort(error_msg)
@@ -3861,10 +3862,12 @@ class Scheduler(
 
         if recv_req.return_routed_experts:
             error_msg = None
-            if recv_req.routed_experts_start_len < 0:
+            if recv_req.routed_experts_start_len == -1:
+                req.routed_experts_start_len = max(len(req.origin_input_ids) - 1, 0)
+            elif recv_req.routed_experts_start_len < 0:
                 error_msg = (
-                    f"{recv_req.routed_experts_start_len=} is lower than 0. "
-                    "Please use a non-negative routed_experts_start_len."
+                    f"{recv_req.routed_experts_start_len=} is lower than -1. "
+                    "Please use -1 or a non-negative routed_experts_start_len."
                 )
 
             if recv_req.routed_experts_start_len > len(req.origin_input_ids):
@@ -3970,6 +3973,7 @@ class Scheduler(
                     cache_salt=req.cache_salt,
                     storage_hit_end=storage_hit_end,
                     kv_hints=req.kv_hints,
+                    request_cache_salt=req._user_cache_salt,
                 )
 
     def _process_storage_prefetch_retries(self):
@@ -5542,7 +5546,7 @@ class Scheduler(
         self._on_step_forward_recorded(forward_done)
         return forward_done
 
-    def _set_sampling_step_state(self, batch: ScheduleBatch) -> None:
+    def _set_sampling_launch_state(self, batch: ScheduleBatch) -> None:
         if batch.forward_mode.is_decode():
             if batch.decode_rows is None or not batch.decode_rows.matches(batch):
                 batch.decode_rows = DecodeRows.build(batch, self.sampling_params_pool)
@@ -5554,7 +5558,7 @@ class Scheduler(
                 batch.req_pool_indices[:num_reqs],
                 batch.req_pool_indices_cpu[:num_reqs],
             )
-        batch.sampling_info.set_step_state(
+        batch.sampling_info.set_launch_state(
             batch.reqs, rows, num_prefill_rows=batch.num_prefill_rows()
         )
 
@@ -5590,7 +5594,7 @@ class Scheduler(
 
         # Run forward
         if self.is_generation:
-            self._set_sampling_step_state(batch)
+            self._set_sampling_launch_state(batch)
             if self.enable_overlap:
                 # Self-gates on batch.spec_info.future_indices; non-spec_v2
                 # no-ops (ForwardBatch.init_new lazily computes the sum).
