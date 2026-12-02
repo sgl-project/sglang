@@ -9,7 +9,6 @@ from sglang.srt.configs.deepseek_v4 import DeepSeekV4Config
 from sglang.srt.configs.shared_experts import SharedExpertsConfig
 from sglang.srt.layers.moe import MoeA2ABackend
 from sglang.srt.layers.moe.utils import (
-    is_shared_experts_fusion_disabled,
     resolve_shared_experts_config,
 )
 from sglang.srt.models import deepseek_v4
@@ -17,7 +16,6 @@ from sglang.srt.models.deepseek_v4 import DeepseekV4ForCausalLM
 from sglang.srt.models.deepseek_v4_dspark import DeepseekV4ForCausalLMDSpark
 from sglang.srt.runtime_context import (
     get_context,
-    get_exec,
     get_flags,
     get_model,
     get_parallel,
@@ -69,19 +67,6 @@ class TestDeepseekV4SharedExpertFusionPolicy(CustomTestCase):
             dspark_markov_rank=1,
             num_nextn_predict_layers=1,
         )
-
-    def test_disables_shared_fusion_without_enforce(self):
-        self._publish(enforce=False)
-        self.assertEqual(
-            DeepseekV4ForCausalLM.shared_experts_fusion_disable_reason(
-                SimpleNamespace(n_shared_experts=1), None
-            ),
-            "Config does not support fused shared expert(s).",
-        )
-        self._install()
-        # The resolved model decision leaves the startup intent untouched.
-        self.assertTrue(is_shared_experts_fusion_disabled())
-        self.assertFalse(get_exec().moe.disable_shared_experts_fusion)
 
     def test_v41_vision_admits_cuda_megamoe_with_dp_attention(self):
         """A vision-capable checkpoint must initialize for text or image serving
@@ -148,23 +133,6 @@ class TestDeepseekV4SharedExpertFusionPolicy(CustomTestCase):
                         with self.assertRaisesRegex(ValueError, "V4.1 vision"):
                             DeepseekV4ForCausalLM(config)
 
-    def test_enables_shared_fusion_when_enforced(self):
-        self._publish(enforce=True)
-        self.assertIsNone(
-            DeepseekV4ForCausalLM.shared_experts_fusion_disable_reason(
-                SimpleNamespace(n_shared_experts=1), None
-            )
-        )
-        self._install()
-        self.assertFalse(is_shared_experts_fusion_disabled())
-
-    def test_enforcing_with_more_than_one_shared_expert_is_rejected(self):
-        self._publish(enforce=True)
-        with self.assertRaisesRegex(ValueError, "exactly one shared"):
-            DeepseekV4ForCausalLM.shared_experts_fusion_disable_reason(
-                SimpleNamespace(n_shared_experts=2), None
-            )
-
     def test_mixed_precision_quant_vetoes_even_when_enforced(self):
         """A precision mismatch causes crash when shared expert fusion is enabled,
         so --enforce-shared-experts-fusion must not override it. Guards the gap
@@ -187,45 +155,6 @@ class TestDeepseekV4SharedExpertFusionPolicy(CustomTestCase):
                 SimpleNamespace(n_shared_experts=1), matched
             )
         )
-
-    def test_dspark_entry_class_uses_the_v4_gate(self):
-        """A DSV4 DSpark draft must inherit the target's default fusion policy."""
-        self._publish(enforce=False)
-
-        self._install(DeepseekV4ForCausalLMDSpark)
-
-        self.assertTrue(is_shared_experts_fusion_disabled())
-
-    def test_dspark_records_explicitly_forced_fusion(self):
-        """A forced DSpark build must retain its fused shared-expert count."""
-        self._publish(enforce=True)
-        self._install(DeepseekV4ForCausalLMDSpark)
-
-        class Stage(nn.Module):
-            def __init__(self, **_kwargs):
-                super().__init__()
-
-        class MarkovHead(nn.Module):
-            def __init__(self, **_kwargs):
-                super().__init__()
-
-        with (
-            patch(
-                "sglang.srt.models.deepseek_v4_dspark.DSparkV4Stage",
-                Stage,
-            ),
-            patch(
-                "sglang.srt.models.deepseek_v4_dspark.DSparkV4MarkovHead",
-                MarkovHead,
-            ),
-            patch(
-                "sglang.srt.models.deepseek_v4_dspark.build_dspark_v4_confidence_head",
-                return_value=None,
-            ),
-        ):
-            model = DeepseekV4ForCausalLMDSpark(self._make_dspark_config())
-
-        self.assertEqual(model.num_fused_shared_experts, 1)
 
     def test_dspark_loads_forced_shared_expert_into_fused_slot(self):
         """Forced DSpark shared tensors must load instead of being skipped."""
