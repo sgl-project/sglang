@@ -2,6 +2,7 @@
 title: Jina-reranker-m0
 metatags:
     description: "Deploy Jina-reranker-m0 with SGLang - community contribution guide for Jina AI's reranker model deployment."
+modalities: [text]
 ---
 
 ## 📝 Community Contribution Welcome
