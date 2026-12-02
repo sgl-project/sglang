@@ -6,6 +6,7 @@ from unittest import mock
 
 import torch
 
+from sglang.srt.layers.moe.moe_runner.base import MoeRunnerConfig
 from sglang.srt.layers.quantization.mxfp4 import Mxfp4MoEMethod
 from sglang.srt.models.gpt_oss import GptOssForCausalLM
 from sglang.srt.runtime_context import override_platform
@@ -45,6 +46,7 @@ class TestMxfp4CutlassTpShard(CustomTestCase):
         method._fi_kernel = fi_kernel
         self.method = method
         layer = torch.nn.Module()
+        layer.moe_runner_config = MoeRunnerConfig()
         layer.num_local_experts = 2
         layer.moe_tp_size = tp_size
         layer.moe_tp_rank = tp_rank

@@ -25,6 +25,7 @@ from transformers import (
     PreTrainedTokenizer,
     PreTrainedTokenizerFast,
 )
+from transformers.utils import cached_file
 
 from sglang.srt.connector import create_remote_connector
 from sglang.srt.utils import is_remote_url, logger
@@ -524,6 +525,44 @@ def _load_fastokens_over_repaired_backend(tokenizer_name, *args, **kwargs):
     return _shim_fastokens_backend(tokenizer)
 
 
+_HUB_DOWNLOAD_KEYS = (
+    "cache_dir",
+    "force_download",
+    "local_files_only",
+    "proxies",
+    "repo_type",
+    "resume_download",
+    "revision",
+    "subfolder",
+    "token",
+    "user_agent",
+)
+
+
+def _declares_ergo_tokenizer(
+    tokenizer_name: str, revision: Optional[str] = None, **hub_kwargs
+) -> bool:
+    """Ergo ships a SentencePiece model whose CONTROL pieces no transformers
+    tokenizer class keeps apart from their literal text."""
+    from sglang.srt.tokenizer.ergo_tokenizer import ErgoTokenizer
+
+    try:
+        config_file = cached_file(
+            tokenizer_name,
+            "tokenizer_config.json",
+            revision=revision,
+            _raise_exceptions_for_missing_entries=False,
+            **hub_kwargs,
+        )
+        if config_file is None:
+            return False
+        with open(config_file) as f:
+            return ErgoTokenizer.declared_by(json.load(f))
+    except Exception as e:
+        logger.debug("Ergo tokenizer probe skipped for %s: %s", tokenizer_name, e)
+        return False
+
+
 def get_tokenizer(
     tokenizer_name: str,
     *args,
@@ -570,6 +609,12 @@ def get_tokenizer(
     # Callers spell the revision either way; the HF loaders only read `revision`.
     revision = kwargs.get("revision") or tokenizer_revision
     kwargs["revision"] = revision
+
+    hub_kwargs = {k: kwargs[k] for k in _HUB_DOWNLOAD_KEYS if k in kwargs}
+    if _declares_ergo_tokenizer(tokenizer_name, **hub_kwargs):
+        from sglang.srt.tokenizer.ergo_tokenizer import ErgoTokenizer
+
+        return ErgoTokenizer.from_pretrained(tokenizer_name, **hub_kwargs)
 
     common_kwargs = dict(
         trust_remote_code=trust_remote_code,
