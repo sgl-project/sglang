@@ -495,8 +495,8 @@ class ErgoMoEFeedForward(nn.Module):
         self.end_local_expert_id = self.first_local_expert_id + num_local_experts
         self.global_topk_ids = (
             get_moe_runner_backend().is_flashinfer_mxfp4()
-            and get_parallel().moe_ep_size > 1
-        )
+            or get_moe_runner_backend().is_aiter()
+        ) and get_parallel().moe_ep_size > 1
 
         # Held in bf16 (lossless for bf16-rounded router weights); routed in fp32.
         self.gate_kernel = nn.Parameter(

@@ -50,14 +50,27 @@ def _ergo_overrides(server_args: Any, hf_config: Any) -> dict:
     # Ergo's experts are non-gated and normalized per route before a token's
     # routes are summed: the DeepGEMM runner returns those routes, and with
     # expert parallelism DeepEP v2 carries them between ranks.
+    on_hip = get_platform().is_hip
     if cfg.moe_runner_backend == "auto":
-        overrides["moe_runner_backend"] = "deep_gemm"
+        overrides["moe_runner_backend"] = "aiter" if on_hip else "deep_gemm"
     # DeepGEMM's packed-FP4 GEMM exists for Blackwell only.
-    if quantization == "mxfp4" and not get_platform().is_sm100:
+    if quantization == "mxfp4" and not (get_platform().is_sm100 or on_hip):
         raise ValueError("Ergo with --quantization mxfp4 requires a Blackwell GPU.")
+    if on_hip:
+        runner = overrides.get("moe_runner_backend", cfg.moe_runner_backend)
+        if quantization != "mxfp4" or runner != "aiter":
+            raise ValueError(
+                "Ergo on ROCm requires MXFP4 experts on --moe-runner-backend "
+                f"aiter; got quantization={quantization!r}, runner={runner!r}."
+            )
+        if cfg.moe_a2a_backend != "none":
+            raise ValueError(
+                "Ergo on ROCm requires --moe-a2a-backend none "
+                f"(all-reduce EP); got {cfg.moe_a2a_backend!r}."
+            )
     if cfg.ep_size > 1:
         if cfg.moe_a2a_backend == "none":
-            if not cfg._moe_a2a_backend_explicitly_set:
+            if not cfg._moe_a2a_backend_explicitly_set and not on_hip:
                 overrides["moe_a2a_backend"] = "deepep_v2"
         elif cfg.moe_a2a_backend != "deepep_v2":
             raise ValueError(
