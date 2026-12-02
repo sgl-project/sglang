@@ -501,16 +501,17 @@ class TestPrefillAdder(CustomTestCase):
                 else:
                     self.assertEqual(req.extend_len, expected)
 
-    def test_deterministic_ignore_eos_chunk_ends_on_the_chunk_grid(self):
+    def test_ignore_eos_chunk_ends_on_the_truncation_alignment(self):
         """With the radix cache off, ignore-EOS requests take their own admission
-        path; its cut also lands on the grid, so the chunk end does not follow the
-        chunk budget a batchmate left, or the request waits."""
+        path; its cut also lands on the truncation alignment (the deterministic DSA
+        grid here), so the chunk end does not follow the chunk budget a batchmate
+        left, or the request waits."""
         self.mock_tree_cache.supports_mamba.return_value = False
         self.mock_tree_cache.supports_prefix_sharing.return_value = False
         self.mock_tree_cache.disable = True
         self.mock_token_allocator.available_size.return_value = 100_000
         cases = [
-            # (chunk budget left, grid, expected extend_len; None waits)
+            # (chunk budget left, alignment, expected extend_len; None waits)
             (3192, 1024, 3072),
             (700, 1024, None),
             (3192, None, 3192),
@@ -521,7 +522,6 @@ class TestPrefillAdder(CustomTestCase):
                     self.create_running_batch(),
                     page_size=64,
                     rem_chunk_tokens=budget,
-                    deterministic_chunk_grid=grid,
                 )
                 req = self.create_shared_req("long", max_new_tokens=16)
                 req.sampling_params.ignore_eos = True

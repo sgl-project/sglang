@@ -1127,9 +1127,9 @@ class PrefillAdder:
     ):
         self.page_size = page_size
         self.mamba_chunk_grid = mamba_prefill_chunk_grid(tree_cache)
-        # Deterministic DSA k-pool models: a chunk cut short of the prompt, first or
-        # continuing, ends on this grid or waits, so where a prompt is split does
-        # not follow the batch, memory or load.
+        # Deterministic DSA k-pool models: a continuing chunk cut short of the prompt
+        # ends on this grid or waits, so where a prompt is split does not follow
+        # memory or load.
         self.deterministic_chunk_grid = deterministic_chunk_grid
         self.windows_retire_behind_checkpoints = windows_retire_behind_checkpoints(
             tree_cache
@@ -2085,9 +2085,13 @@ class PrefillAdder:
 
             # Chunked prefill
             trunc_len = self.floor_chunked_tokens(chunk_limit, cand_extend_input_len)
-            grid = self.deterministic_chunk_grid
-            if grid is not None:
-                trunc_len = trunc_len // grid * grid
+            if truncation_align_size is not None:
+                trunc_len = trunc_len // truncation_align_size * truncation_align_size
+                if trunc_len <= 0:
+                    # Wait rather than cut off the grid, which the next chunk's
+                    # prefix would inherit: the full chunk budget holds at least
+                    # one grid unit (check_truncation_align_fits_chunk).
+                    return AddReqResult.OTHER
             if trunc_len <= 0:
                 return AddReqResult.OTHER
 
