@@ -2,6 +2,7 @@
 title: Granite 4.2
 description: "Deploy Granite 4.2 3B, 8B, and 30B dense models with SGLang on NVIDIA H200 and B200, including thinking modes and structured tool calling."
 tag: NEW
+modalities: [text]
 ---
 
 ## Deployment
