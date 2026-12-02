@@ -85,12 +85,6 @@ def _unsupported_derived_weight_cache_error(
             if reason is not None:
                 return reason
     from sglang.kernels.ops.gemm.bf16_fp32 import hpc_bf16xfp32_gemm_enabled
-    from sglang.srt.layers.quantization.w4afp8 import (
-        flashinfer_w4afp8_weight_update_error,
-    )
-
-    if (reason := flashinfer_w4afp8_weight_update_error()) is not None:
-        return reason
 
     if hpc_bf16xfp32_gemm_enabled():
         return (

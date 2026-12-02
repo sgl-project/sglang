@@ -28,7 +28,6 @@ from sglang.srt.layers.moe.utils import (
     filter_moe_weight_param_global_expert,
 )
 from sglang.srt.layers.offloader import OffloaderV1
-from sglang.srt.layers.quantization import w4afp8
 from sglang.srt.layers.quantization.w4afp8 import W4AFp8Config, W4AFp8MoEMethod
 from sglang.srt.model_executor.model_runner_components.weight_updater import (
     _unsupported_derived_weight_cache_error,
@@ -399,23 +398,42 @@ def test_routed_scaling_opt_out():
     )
 
 
-def test_weight_updates_rejected_on_every_rank(monkeypatch):
-    # Set while building any layer, so a pipeline stage without MoE layers
-    # rejects the update too.
-    monkeypatch.setattr(w4afp8, "_flashinfer_moe_enabled", False)
-    assert _unsupported_derived_weight_cache_error(None) is None
-    with patch(
-        "sglang.srt.layers.moe.utils.get_moe_runner_backend",
-        return_value=MoeRunnerBackend.CUTLASS,
+def test_weight_updates_rejected_per_model():
+    # Every layer the config builds is marked, so a pipeline stage holding only
+    # dense layers rejects too; a draft built from another config does not.
+    def build(backend):
+        model = torch.nn.Sequential(torch.nn.Module())
+        with patch(
+            "sglang.srt.layers.moe.utils.get_moe_runner_backend",
+            return_value=backend,
+        ):
+            W4AFp8Config().get_quant_method(model[0], "model.layers.0.mlp.down_proj")
+        return model
+
+    assert (
+        _unsupported_derived_weight_cache_error(build(MoeRunnerBackend.CUTLASS)) is None
+    )
+    assert "FlashInfer W4AFP8" in _unsupported_derived_weight_cache_error(
+        build(MoeRunnerBackend.FLASHINFER_CUTLASS)
+    )
+    draft = torch.nn.Sequential(torch.nn.Linear(4, 4))
+    assert _unsupported_derived_weight_cache_error(draft) is None
+
+
+def test_single_local_expert_scales_stay_put():
+    # With one local expert, (1,) scales match EPLB's per-expert filter.
+    methods, _, _ = make_layer(8, 3, experts=8)
+    _, layer = methods[1]
+    assert {
+        name
+        for name, param in layer.named_parameters()
+        if filter_moe_weight_param_global_expert(name, param, 1)
+    } == {"w13_weight", "w2_weight", "w13_weight_scale_inv", "w2_weight_scale_inv"}
+    for alpha, scale in (
+        ("w13_alpha", "w13_input_scale"),
+        ("w2_alpha", "w2_input_scale"),
     ):
-        W4AFp8Config().get_quant_method(torch.nn.Module(), "model.norm")
-    assert _unsupported_derived_weight_cache_error(None) is None
-    with patch(
-        "sglang.srt.layers.moe.utils.get_moe_runner_backend",
-        return_value=MoeRunnerBackend.FLASHINFER_CUTLASS,
-    ):
-        W4AFp8Config().get_quant_method(torch.nn.Module(), "model.norm")
-    assert "FlashInfer W4AFP8" in _unsupported_derived_weight_cache_error(None)
+        assert getattr(layer, alpha).data_ptr() != getattr(layer, scale).data_ptr()
 
 
 def test_config_and_kt_fail_fast():
