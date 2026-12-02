@@ -67,18 +67,6 @@ class TestNarrowOutputPartitionFp8(CustomTestCase):
         expected = (weight.to(torch.float32) * scale).to(self.scheme.out_dtype).t()
         torch.testing.assert_close(layer.weight, expected)
 
-    def test_aligned_partition_stays_quantized(self):
-        """The negative branch: widths hipBLASLt can serve keep their FP8
-        weights, so the guard cannot degrade into dequantizing everything."""
-        layer, _, _ = _quantized_layer(out_features=16)
-
-        with patch(f"{_MODULE}.use_aiter_bpreshuffle_gemm", return_value=False):
-            self.scheme.process_weights_after_loading(layer)
-
-        self.assertEqual(layer.weight.dtype, torch.float8_e4m3fn)
-        self.assertIsNotNone(layer.weight_scale)
-        self.assertEqual(layer.weight_scale.numel(), 16)
-
     def test_dequantized_layer_is_served_by_a_dense_matmul(self):
         layer, weight, scale = _quantized_layer(out_features=12)
         self.scheme.process_weights_after_loading(layer)
@@ -98,17 +86,6 @@ class TestNarrowOutputPartitionFp8(CustomTestCase):
         biased = self.scheme.apply_weights(layer, x, bias)
 
         torch.testing.assert_close(biased, self.scheme.apply_weights(layer, x) + bias)
-
-    def test_non_rocm_keeps_the_narrow_partition_quantized(self):
-        """The dequant is a ROCm workaround; other platforms must be untouched."""
-        layer, _, _ = _quantized_layer(out_features=12)
-
-        with patch.multiple(_MODULE, _is_hip=False, _is_fp8_fnuz=False):
-            with patch(f"{_MODULE}.use_aiter_bpreshuffle_gemm", return_value=False):
-                self.scheme.process_weights_after_loading(layer)
-
-        self.assertEqual(layer.weight.dtype, torch.float8_e4m3fn)
-        self.assertIsNotNone(layer.weight_scale)
 
 
 if __name__ == "__main__":

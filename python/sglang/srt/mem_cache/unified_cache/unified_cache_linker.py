@@ -36,6 +36,7 @@ from typing import TYPE_CHECKING, NamedTuple, Optional
 
 import torch
 
+from sglang.srt.mem_cache.allocator.page_interleave import page_interleave_shard_size
 from sglang.srt.mem_cache.base_prefix_cache import (
     CacheRequestHandle,
     DecLockRefParams,
@@ -46,6 +47,7 @@ from sglang.srt.mem_cache.hicache_storage import (
     PoolName,
     PoolTransfer,
 )
+from sglang.srt.mem_cache.kv.alloc.demand import KVDemand
 from sglang.srt.mem_cache.radix_cache import RadixKey
 from sglang.srt.mem_cache.unified_cache.components import (
     ComponentType,
@@ -58,7 +60,7 @@ from sglang.srt.session.streaming_session import is_virtual_node
 from sglang.srt.utils import get_device_module
 
 if TYPE_CHECKING:
-    from sglang.srt.managers.schedule_batch import Req
+    from sglang.srt.managers.req import Req
     from sglang.srt.mem_cache.unified_cache.unified_tree_core_interface import NodeId
     from sglang.srt.mem_cache.unified_radix_cache import UnifiedRadixCache
 
@@ -155,6 +157,17 @@ class LayerWiseLoadCounter:
         self.blocked_seconds.clear()
 
 
+class OffsetLayerCounter:
+    """Layer wait hook for a pool whose layer ``i`` rides transfer layer ``offset + i``."""
+
+    def __init__(self, counter: object, offset: int):
+        self.counter = counter
+        self.offset = offset
+
+    def wait_until(self, threshold: int) -> None:
+        self.counter.wait_until(self.offset + threshold)
+
+
 class TransferReady(NamedTuple):
     """What a transfer waits on: the page indices, then the forward using the pages."""
 
@@ -207,6 +220,16 @@ class UnifiedCacheLinker(ABC):
         forward_done = device_module.Event()
         forward_done.record(self.forward_stream)
         return TransferReady(indices_ready, forward_done)
+
+    def draft_layer_counter(self) -> OffsetLayerCounter:
+        """Layer wait hook for the sidecar draft pool.
+
+        The offset comes from the DRAFT entry's transfer layers, so the wait
+        follows wherever the pool assembler placed the draft bytes.
+        """
+        return OffsetLayerCounter(
+            self.layer_done_counter, min(self.pools[PoolName.DRAFT].layer_mapping)
+        )
 
     def prefetch(self, transfers: list[PoolTransfer]) -> Future[bool] | None:
         """Read all layers; the future completes after all device writes stop."""
@@ -331,8 +354,13 @@ class UnifiedCacheLinkerWrapper:
         self.cache = cache
         self.cache_linker = cache_linker
         self.load_mode = cache_linker.load_mode
+        self.kv_sharded = (
+            page_interleave_shard_size(cache.token_to_kv_pool_allocator) > 1
+        )
         if self.load_mode == "prefetch" and cache.pp_size > 1:
             raise ValueError("External linker prefetch currently requires PP=1.")
+        if self.load_mode == "prefetch" and self.kv_sharded:
+            raise ValueError("External linker prefetch does not support KV sharding.")
         self._windows = tuple(cache.components[slot] for slot in windows)
         # A window whose pages the store lacks tombstones restored tails instead.
         self._skipped_windows = tuple(
@@ -360,6 +388,7 @@ class UnifiedCacheLinkerWrapper:
         self.offload_skip_prefix_len = 0
 
         cache.tree_core.enable_external_cache_linker = True
+        self.saved_write_through_threshold = cache.write_through_threshold
         cache.write_through_threshold = 1
         self.metrics = cache.metrics_collector
         if self.metrics is not None:
@@ -446,10 +475,9 @@ class UnifiedCacheLinkerWrapper:
         if is_virtual_node(req.last_node) or req.positional_embed_overrides is not None:
             return
         page = self.cache.page_size
-        key = RadixKey(
+        key = RadixKey.from_req(
+            req,
             req.full_untruncated_fill_ids,
-            extra_key=req.extra_key,
-            cache_salt=req.cache_salt,
             is_bigram=self.cache.tree_core.is_eagle,
             limit=req._compute_max_prefix_len(len(req.full_untruncated_fill_ids)),
         ).page_aligned(page)
@@ -661,9 +689,11 @@ class UnifiedCacheLinkerWrapper:
         makes the reduction an intersection.
         """
         mask = torch.zeros(num_pages + 1, dtype=torch.int)
-        for pages in restorable:
-            if device_hit_pages < pages <= num_pages:
-                mask[pages] = 1
+        # A lookup reports up to one candidate per page; a per-element tensor
+        # store costs microseconds each on the scheduler's critical path.
+        valid = [pages for pages in restorable if device_hit_pages < pages <= num_pages]
+        if valid:
+            mask[torch.tensor(valid, dtype=torch.long)] = 1
         self.cache._all_reduce_attn_groups(mask, torch.distributed.ReduceOp.MIN)
         common = mask.nonzero()
         if common.numel() == 0:
@@ -712,10 +742,14 @@ class UnifiedCacheLinkerWrapper:
 
         # Build per-component linker transfers.
         component_transfers: list[tuple[TreeComponent, PoolTransfer]] = []
+        rotation_base = None
         for component in self._components:
-            transfer = component.build_external_linker_transfer(
-                LinkerTransferPhase.LOAD, None, tail_hashes
-            )
+            if self.kv_sharded and component.component_type == ComponentType.FULL:
+                rotation_base, transfer = self._take_sharded_load_slots(req, hit)
+            else:
+                transfer = component.build_external_linker_transfer(
+                    LinkerTransferPhase.LOAD, None, tail_hashes
+                )
             if transfer is None:
                 self._update_load(
                     ExternalLinkerLoadPhase.ABORT,
@@ -768,11 +802,43 @@ class UnifiedCacheLinkerWrapper:
             and req.swa_branching_seqlen <= prefix_len
         ):
             req.swa_branching_seqlen = None
+        if rotation_base is not None:
+            req.kv_rotation_base = rotation_base
         self.private_load_indices[req.rid] = full_transfer.device_indices
         self.inflight_load_rids.append(req.rid)
         # The tail comes from the external store, not a host tier.
         req.host_hit_is_storage = True
         return len(full_transfer.device_indices), req.last_node
+
+    def _take_sharded_load_slots(
+        self, req: Req, hit: ExternalCacheHitMarker
+    ) -> tuple[Optional[int], Optional[PoolTransfer]]:
+        """Slots for the loaded tail that continue its chain's owner rotation,
+        and the chain's rotation base."""
+        cache = self.cache
+        allocator = cache.token_to_kv_pool_allocator
+        page = cache.page_size
+        num_tokens = len(hit.tail_hashes) * page
+        # available_size is set by the tightest class, so every rotation fits.
+        if allocator.available_size() < num_tokens:
+            cache.evict_for_alloc(KVDemand(full_tokens=num_tokens))
+        if hit.device_hit_len:
+            rotation_base = cache.rotation_base_of(req.last_node)
+            if rotation_base is None:
+                rotation_base = req.kv_rotation_base
+            assert rotation_base is not None
+            start_class = rotation_base + hit.device_hit_len // page
+        else:
+            rotation_base = start_class = allocator.least_full_class()
+        slots = allocator.alloc_cyclic(start_class=start_class, need_size=num_tokens)
+        if slots is None:
+            return None, None
+        return rotation_base, PoolTransfer(
+            name=PoolName.KV,
+            device_indices=slots.to(torch.int64),
+            keys=list(hit.tail_hashes),
+            start_owner=start_class,
+        )
 
     def _update_load(
         self,
@@ -808,6 +874,16 @@ class UnifiedCacheLinkerWrapper:
             )
             if transfers is None:
                 continue
+            if self.kv_sharded:
+                start_owner = self.cache.tree_core.rotation_phase_of(node_id)
+                transfers = [
+                    (
+                        replace(t, start_owner=start_owner)
+                        if t.name == PoolName.KV
+                        else t
+                    )
+                    for t in transfers
+                ]
             if self._skipped_windows:
                 skipped = {window.pool_name for window in self._skipped_windows}
                 transfers = [t for t in transfers if t.name not in skipped]
@@ -852,6 +928,11 @@ class UnifiedCacheLinkerWrapper:
                     transfer,
                     keys=transfer.keys[drop:],
                     device_indices=transfer.device_indices[drop * page :],
+                    start_owner=(
+                        None
+                        if transfer.start_owner is None
+                        else transfer.start_owner + drop
+                    ),
                 )
             kept.append(transfer)
         return kept
@@ -1008,3 +1089,5 @@ class UnifiedCacheLinkerWrapper:
     def close(self) -> None:
         self.cache_linker.close()
         self._clear_state()
+        self.cache.tree_core.enable_external_cache_linker = False
+        self.cache.write_through_threshold = self.saved_write_through_threshold

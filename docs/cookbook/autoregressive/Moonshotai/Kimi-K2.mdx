@@ -2,6 +2,7 @@
 title: Kimi-K2
 metatags:
     description: "Deploy Kimi-K2 MoE model with SGLang - 1T total parameters, 32B active, step-by-step reasoning and tool calling capabilities."
+modalities: [text]
 ---
 
 import { KimiK2Deployment } from '/src/snippets/autoregressive/kimi-k2-deployment.jsx';
