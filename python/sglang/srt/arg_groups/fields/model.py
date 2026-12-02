@@ -41,9 +41,10 @@ class Model(msgspec.Struct):
 
     # Runtime-only binding: a runner's model scope selects its role's resolved
     # layout; a caller that builds a model without a runner binds it itself.
+    # None outside a model scope.
     shared_experts = Derived(
-        fn="sglang.srt.configs.shared_experts.default_shared_experts_config",
-        doc="Shared-expert layout of the model being constructed or executed.",
+        doc="Shared-expert layout (SharedExpertsConfig) of the model being constructed or executed.",
+        default=None,
     )
 
     # Runtime-only: every model's resolved execution choices, by role. The
@@ -54,8 +55,7 @@ class Model(msgspec.Struct):
         default=MappingProxyType({}),
     )
     # Runtime-only: the MoE choices (MoeBackends) of the model being built or
-    # executed. Installed with the served model's; a draft scope selects the
-    # draft's. None until installed.
+    # executed, selected by a model scope. None outside one.
     moe_backends = Derived(
         doc="MoE runner and all-to-all choices (MoeBackends) of the current model.",
         default=None,

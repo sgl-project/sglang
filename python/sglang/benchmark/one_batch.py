@@ -48,6 +48,7 @@ I'm going to the park
 """
 
 import argparse
+import contextlib
 import copy
 import dataclasses
 import itertools
@@ -70,6 +71,7 @@ from sglang.srt.configs.hybrid_arch import mambaish_config
 from sglang.srt.configs.model_config import ModelConfig
 from sglang.srt.configs.model_execution import (
     ModelRole,
+    model_role_scope,
     resolve_model_execution_configs,
 )
 from sglang.srt.distributed import bootstrap
@@ -117,6 +119,9 @@ from sglang.srt.utils import (
     set_gpu_proc_affinity,
     suppress_other_loggers,
 )
+
+# Selects the benchmarked model for the rest of the process, once loaded.
+_SERVED_MODEL_SCOPE = contextlib.ExitStack()
 
 
 def _init_process_global_configs() -> None:
@@ -351,6 +356,8 @@ def load_model(server_args, port_args, gpu_id, tp_rank):
     install_model_execution_configs(
         resolve_model_execution_configs({ModelRole.TARGET: model_config})
     )
+    # Its batch preparation around the runner's forwards describes this model.
+    _SERVED_MODEL_SCOPE.enter_context(model_role_scope(ModelRole.TARGET))
 
     _use_mlx = use_mlx()
     if _use_mlx:

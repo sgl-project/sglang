@@ -25,10 +25,10 @@ from sglang.srt.layers.moe.topk import (
     resolve_routing_inputs,
 )
 from sglang.srt.layers.moe.utils import (
+    current_shared_experts,
     has_per_rank_fused_shared_slots,
     is_draft_moe_model,
 )
-from sglang.srt.runtime_context import get_model
 from sglang.srt.utils import is_hip, is_npu, is_sail, is_xpu
 
 _is_hip = is_hip()
@@ -53,7 +53,7 @@ class HashTopK(nn.Module):
         self.layer_id = layer_id
         self.is_draft = is_draft_moe_model() if is_draft is None else is_draft
 
-        self.shared_experts = get_model().shared_experts
+        self.shared_experts = current_shared_experts()
         self.enable_waterfill = self.shared_experts.use_waterfill
         self.waterfill_balancer = None
 

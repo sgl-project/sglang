@@ -14,6 +14,7 @@ from sglang.srt.layers.dp_attention import (
     is_dp_attention_enabled,
 )
 from sglang.srt.layers.moe import get_moe_a2a_backend
+from sglang.srt.layers.moe.utils import get_num_fused_shared_experts
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch
 from sglang.srt.model_executor.forward_context import (
     get_forward_context,
@@ -21,7 +22,6 @@ from sglang.srt.model_executor.forward_context import (
 )
 from sglang.srt.runtime_context import (
     get_exec,
-    get_model,
     get_parallel,
     get_resources,
     get_schedule,
@@ -67,7 +67,7 @@ class RoutedExpertsCapturer(BaseTopkCapturer):
         if not get_exec().features.enable_return_routed_experts:
             return None
         # Created inside the served model's scope: its own layout.
-        num_fused_shared_experts = get_model().shared_experts.num_fused_shared_experts
+        num_fused_shared_experts = get_num_fused_shared_experts()
         return RoutedExpertsCapturer(
             model_config,
             num_tokens=num_tokens,

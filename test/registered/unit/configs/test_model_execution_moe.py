@@ -10,6 +10,7 @@ from sglang.srt.configs.model_execution import (
     ModelRole,
     build_moe_backends,
     draft_model_scope,
+    model_role_scope,
     resolve_role_shared_experts,
 )
 from sglang.srt.layers.moe.utils import (
@@ -99,16 +100,18 @@ class TestDraftMoeBackends(CustomTestCase):
 
     def test_draft_scope_selects_the_entry_and_restores(self):
         self._seed("EAGLE", False)
-        ambient = current_moe_backends()
-        with draft_model_scope():
-            self.assertEqual(
-                current_moe_backends(), build_moe_backends(ModelRole.DRAFT)
-            )
-        self.assertEqual(current_moe_backends(), ambient)
-        with self.assertRaisesRegex(RuntimeError, "draft build failed"):
+        with model_role_scope(ModelRole.TARGET):
+            target = current_moe_backends()
+            self.assertEqual(target, build_moe_backends(ModelRole.TARGET))
             with draft_model_scope():
-                raise RuntimeError("draft build failed")
-        self.assertEqual(current_moe_backends(), ambient)
+                self.assertEqual(
+                    current_moe_backends(), build_moe_backends(ModelRole.DRAFT)
+                )
+            self.assertEqual(current_moe_backends(), target)
+            with self.assertRaisesRegex(RuntimeError, "draft build failed"):
+                with draft_model_scope():
+                    raise RuntimeError("draft build failed")
+            self.assertEqual(current_moe_backends(), target)
 
     def test_layout_is_decided_under_the_choices_the_draft_is_built_with(self):
         decided = {}

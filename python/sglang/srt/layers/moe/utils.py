@@ -9,7 +9,10 @@ from typing import NamedTuple, Optional
 import msgspec
 import torch
 
-from sglang.srt.configs.shared_experts import SharedExpertsConfig
+from sglang.srt.configs.shared_experts import (
+    SharedExpertsConfig,
+    default_shared_experts_config,
+)
 from sglang.srt.environ import envs
 from sglang.srt.layers.dp_attention import (
     is_dp_attention_enabled,
@@ -24,6 +27,7 @@ from sglang.srt.runtime_context import (
     get_parallel,
     get_server_args,
     get_spec,
+    model_execution_configs_installed,
 )
 from sglang.srt.utils import is_cuda, is_npu
 
@@ -680,12 +684,23 @@ def draft_build_moe_backends(base: MoeBackends) -> MoeBackends:
     )
 
 
+def _unscoped_model_value(name: str) -> RuntimeError:
+    return RuntimeError(
+        f"{name} is read outside any model scope. This process installed its "
+        "models' execution configs, so code that works on a model runs in "
+        "ModelRunner.model_context(), model_role_scope() or draft_model_scope()."
+    )
+
+
 def bound_moe_backends() -> Optional[MoeBackends]:
-    """The current model's MoE choices; None when none is selected (no
-    resolved table: tests and tools), where the process-wide values apply."""
+    """The current model's MoE choices; None in a process that resolved no
+    execution configs (tests and tools), where the process-wide values apply."""
     if not get_context().is_config_namespace_published("model"):
         return None
-    return get_model().moe_backends
+    bound = get_model().moe_backends
+    if bound is None and model_execution_configs_installed():
+        raise _unscoped_model_value("The MoE runner and all-to-all choice")
+    return bound
 
 
 def current_moe_backends() -> MoeBackends:
@@ -754,12 +769,24 @@ def is_moe_runner_backend_explicit(backend: MoeRunnerBackendLike) -> bool:
     )
 
 
+def current_shared_experts() -> SharedExpertsConfig:
+    """The shared-expert layout of the model being built or executed. A process
+    that resolved no execution configs (tests and tools) sees only the startup
+    intent."""
+    bound = get_model().shared_experts
+    if bound is not None:
+        return bound
+    if model_execution_configs_installed():
+        raise _unscoped_model_value("The shared-expert layout")
+    return default_shared_experts_config(get_exec().moe)
+
+
 def is_shared_experts_fusion_disabled() -> bool:
-    return get_model().shared_experts.fusion_disabled
+    return current_shared_experts().fusion_disabled
 
 
 def get_num_fused_shared_experts() -> int:
-    return get_model().shared_experts.num_fused_shared_experts
+    return current_shared_experts().num_fused_shared_experts
 
 
 def shared_experts_fusion_reads_quant_config(model_class) -> bool:

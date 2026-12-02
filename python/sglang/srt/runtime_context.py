@@ -1705,16 +1705,14 @@ def install_model_execution_configs(
             "model execution configs are already installed for this publish"
         )
     bag._set("execution_configs", MappingProxyType(dict(table)))
-    # Outside any model scope, MoE code sees the served model's choices.
-    target = table.get(_target_role())
-    if target is not None and target.moe_backends is not None:
-        bag._set("moe_backends", target.moe_backends)
 
 
-def _target_role() -> Any:
-    from sglang.srt.configs.model_execution import ModelRole
-
-    return ModelRole.TARGET
+def model_execution_configs_installed() -> bool:
+    """Whether this process installed its models' execution configs. Once it
+    has, a per-model value is read only inside a model scope."""
+    if not _CONTEXT.is_config_namespace_published("model"):
+        return False
+    return bool(_CONTEXT.config_bag("model").execution_configs)
 
 
 def get_stream(name: str) -> Any:

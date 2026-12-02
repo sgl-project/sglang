@@ -13,6 +13,7 @@ from sglang.srt.configs.model_execution import (
     ModelRole,
     build_moe_backends,
     in_draft_model_scope,
+    model_role_scope,
 )
 from sglang.srt.layers.moe.utils import current_moe_backends, initialize_moe_config
 from sglang.srt.runtime_context import get_context, install_model_execution_configs
@@ -141,6 +142,8 @@ class TestInDraftModelScope(CustomTestCase):
                 for role in (ModelRole.TARGET, ModelRole.DRAFT)
             }
         )
+        # As the scheduler does: its own work describes the served model.
+        self.enterContext(model_role_scope(ModelRole.TARGET))
 
     def test_selects_the_draft_entry_and_restores_including_on_error(self):
         outside = current_moe_backends()

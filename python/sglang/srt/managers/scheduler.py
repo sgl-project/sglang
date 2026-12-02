@@ -93,6 +93,7 @@ from sglang.srt.configs.model_config import (
 )
 from sglang.srt.configs.model_execution import (
     ModelRole,
+    model_role_scope,
     resolve_model_execution_configs,
     roles_with_models,
 )
@@ -1259,6 +1260,11 @@ class Scheduler(
                 is_draft_model=True,
             )
         install_model_execution_configs(resolve_model_execution_configs(model_configs))
+        # The scheduler's own per-batch work (DP padding and votes, batch and
+        # two-batch-overlap preparation) describes the served model; runners
+        # and speculative draft work select their own model inside it.
+        self._served_model_scope = ExitStack()
+        self._served_model_scope.enter_context(model_role_scope(ModelRole.TARGET))
 
     def init_model_worker(self):
         # Load model weights.

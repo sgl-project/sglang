@@ -982,6 +982,7 @@ class TestMoeFlagsGroup(_IsolatedServerArgs):
             ModelExecutionConfig,
             ModelRole,
             build_moe_backends,
+            model_role_scope,
         )
         from sglang.srt.runtime_context import install_model_execution_configs
 
@@ -991,6 +992,8 @@ class TestMoeFlagsGroup(_IsolatedServerArgs):
                 for role in (ModelRole.TARGET, ModelRole.DRAFT)
             }
         )
+        # As the scheduler does: its own work describes the served model.
+        self.enterContext(model_role_scope(ModelRole.TARGET))
 
     def test_draft_scope_selects_and_restores(self):
         from sglang.srt.configs.model_execution import draft_model_scope
@@ -1041,6 +1044,55 @@ class TestMoeFlagsGroup(_IsolatedServerArgs):
         with draft_model_scope():
             self.assertFalse(is_moe_runner_backend_explicit(backend=cutlass))
         self.assertTrue(is_moe_runner_backend_explicit(backend=cutlass))
+
+    def test_unscoped_read_raises_once_configs_are_installed(self):
+        from sglang.srt.configs.model_execution import (
+            ModelExecutionConfig,
+            ModelRole,
+            build_moe_backends,
+            draft_model_scope,
+            model_role_scope,
+        )
+        from sglang.srt.layers.moe.utils import (
+            current_shared_experts,
+            get_moe_a2a_backend,
+            get_moe_runner_backend,
+        )
+        from sglang.srt.runtime_context import install_model_execution_configs
+
+        self._init(
+            moe_a2a_backend="deepep",
+            moe_runner_backend="triton",
+            speculative_algorithm="EAGLE",
+            speculative_moe_runner_backend="auto",
+            speculative_moe_a2a_backend="none",
+        )
+        # A process that resolved no configs keeps its startup values.
+        self.assertEqual(get_moe_runner_backend().name, "TRITON")
+        self.assertFalse(current_shared_experts().fusion_disabled)
+        install_model_execution_configs(
+            {
+                role: ModelExecutionConfig(moe_backends=build_moe_backends(role))
+                for role in (ModelRole.TARGET, ModelRole.DRAFT)
+            }
+        )
+        with self.assertRaisesRegex(RuntimeError, "outside any model scope"):
+            get_moe_runner_backend()
+        with self.assertRaisesRegex(RuntimeError, "outside any model scope"):
+            current_shared_experts()
+        # Nested scopes each restore what they replaced, also on error.
+        with model_role_scope(ModelRole.TARGET):
+            self.assertTrue(get_moe_a2a_backend().is_deepep())
+            with self.assertRaises(KeyError):
+                with draft_model_scope():
+                    self.assertTrue(get_moe_a2a_backend().is_none())
+                    with model_role_scope(ModelRole.TARGET):
+                        self.assertTrue(get_moe_a2a_backend().is_deepep())
+                    self.assertTrue(get_moe_a2a_backend().is_none())
+                    raise KeyError("draft step failed")
+            self.assertTrue(get_moe_a2a_backend().is_deepep())
+        with self.assertRaisesRegex(RuntimeError, "outside any model scope"):
+            get_moe_a2a_backend()
 
     def test_draft_scope_restores_on_exception(self):
         from sglang.srt.configs.model_execution import draft_model_scope
