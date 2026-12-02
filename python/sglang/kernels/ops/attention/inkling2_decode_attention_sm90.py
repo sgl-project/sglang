@@ -203,8 +203,8 @@ def _decode_partials(
         inner = tl.maximum(seqlen - QLEN - EXTENT + 1, 0)
         if WIDE > 0:
             tl.static_assert(WIDE % BLOCK_N == 0)
-            # WIDE-key tiles where each split gets two or more: a split with one and
-            # little else ran up to 10% slower than main at 1536 keys (H200).
+            # WIDE-key tiles only when a sequence has 2 * splits or more of them; with
+            # fewer, 1536 keys ran up to 10% slower than main (H200).
             wide = inner // WIDE >= 2 * splits
             big = tl.where(wide, inner // WIDE, inner // INTERIOR)
             small_lo = big * tl.where(wide, WIDE // BLOCK_N, INTERIOR // BLOCK_N)
@@ -438,9 +438,9 @@ def decode_partials(
         num_stages=2 if prefetch else num_stages,
         # 16-bit 64-row launches: 203-204 registers (212-217 uncapped), and up to 2.8%
         # faster at 1 sequence x KV head, 4.9% slower at 16 (H200); 32 rows were timed
-        # capped. MXFP8 64-row launches: 232 with 6-10 spills (255 with 4 uncapped);
-        # from 32K keys, 3-4% slower at 16-64 sequences x 1 KV head and 1-2% faster at
-        # 2 KV heads; up to 4% faster at 1 sequence below 32K keys.
+        # capped. MXFP8 64-row launches spill 6-10 registers here; uncapped ran 3-4%
+        # faster at 16-64 sequences x 1 KV head from 32K keys, 1-4% slower at 2 KV
+        # heads or 1 sequence below 32K keys.
         maxnreg=232 if prefetch else None,
         launch_pdl=True,
     )
@@ -454,8 +454,7 @@ def _verify_path(qlen, group, window_size_left, mxfp8):
     but ran up to 1.4% slower than main at 32 rows (3 to 5 tokens) on 1536 keys, and
     16-bit 128-key ones spilled at 128 rows; at 16 rows (2 tokens) the bias prefetch
     alone ran up to 4% slower than main. On an MXFP8 cache, 128-key interior tiles ran
-    1.1-1.3x faster than 64-key ones at 32K to 128K keys; that 64-row launch spills at
-    its register cap (see maxnreg in decode_partials)."""
+    1.1-1.3x faster than 64-key ones at 32K to 128K keys."""
     if qlen == 1 or window_size_left is not None or not 16 < qlen * group <= 64:
         return 0, 0, False
     # SM120 was not timed.
