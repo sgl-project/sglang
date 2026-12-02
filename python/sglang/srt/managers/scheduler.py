@@ -2000,7 +2000,8 @@ class Scheduler(
         """Deterministic inference on a DSA k-pool model: a prompt's prefill depends
         on where it is split, so chunk ends go on the chunked-prefill grid. Runs after
         every other alignment, so the grid is a multiple of all of them and of the
-        page."""
+        page. The chunk size becomes the grid too, so continuing chunks, which are
+        cut at the chunk size, also end on it."""
         from sglang.srt.configs.model_config import (
             get_dsa_index_kpool,
             is_deepseek_dsa,
@@ -2017,6 +2018,15 @@ class Scheduler(
             page_size=self.page_size,
             align=self.truncation_align_size,
         )
+        chunk = self.chunked_prefill_size
+        if chunk is not None and self.truncation_align_size < chunk:
+            logger.info(
+                "Deterministic inference: chunked prefill size %d rounded down to %d, "
+                "a multiple of the page and of the prefill alignment.",
+                chunk,
+                self.truncation_align_size,
+            )
+            self.chunked_prefill_size = self.truncation_align_size
 
     def check_truncation_align_fits_chunk(self):
         """A chunk shorter than the alignment truncates to zero tokens, so a prompt

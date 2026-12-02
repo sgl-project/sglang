@@ -30,6 +30,18 @@ def _check(align, chunk, attn_dp_size=1, mode=DisaggregationMode.NULL):
 
 def _kpool_align(deterministic, chunk, kpool=4, page=1, mamba_grid=1, align=None):
     """The alignment after every startup step, in the scheduler's order."""
+    return _kpool_aligned(
+        deterministic=deterministic,
+        chunk=chunk,
+        kpool=kpool,
+        page=page,
+        mamba_grid=mamba_grid,
+        align=align,
+    ).truncation_align_size
+
+
+def _kpool_aligned(deterministic, chunk, kpool=4, page=1, mamba_grid=1, align=None):
+    """The scheduler after every alignment startup step, in the scheduler's order."""
     scheduler = Scheduler.__new__(Scheduler)
     scheduler.model_config = SimpleNamespace(hf_config=object())
     scheduler.truncation_align_size = align
@@ -49,7 +61,7 @@ def _kpool_align(deterministic, chunk, kpool=4, page=1, mamba_grid=1, align=None
         scheduler.init_dsa_kpool_truncation_align()
         scheduler.init_mamba_truncation_align()
         scheduler.init_dsa_deterministic_chunk_grid()
-    return scheduler.truncation_align_size
+    return scheduler
 
 
 class TestDeterministicChunkAlign(CustomTestCase):
@@ -73,9 +85,11 @@ class TestDeterministicChunkAlign(CustomTestCase):
         # 64 x k-pool (256 at k-pool 4); 5461 is a per-rank 16384 at three DP ranks.
         for chunk, grid in ((10000, 9984), (5461, 5376)):
             with self.subTest(chunk=chunk):
-                align = _kpool_align(True, chunk=chunk, page=256)
-                self.assertEqual(align, grid)
-                self.assertEqual(chunk_granule(256, align), align)
+                scheduler = _kpool_aligned(deterministic=True, chunk=chunk, page=256)
+                self.assertEqual(scheduler.truncation_align_size, grid)
+                self.assertEqual(chunk_granule(256, grid), grid)
+                # Continuing chunks are cut at the chunk size: it is the grid too.
+                self.assertEqual(scheduler.chunked_prefill_size, grid)
 
     def test_dsa_chunk_grid_includes_the_mamba_grid(self):
         # GLM-5.3: DSA k-pool and KDA layers. A grid built before the 64-token
