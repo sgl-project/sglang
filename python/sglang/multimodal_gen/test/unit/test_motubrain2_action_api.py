@@ -44,6 +44,32 @@ class NativeOutputValidityTest(unittest.TestCase):
                 endpoints = [ep for path, ep in leaf_routes if path == route.path]
                 self.assertEqual(endpoints, [route.endpoint])
 
+    def test_encoder_offload_options(self):
+        import argparse
+        import os
+
+        from sglang.multimodal_gen.configs.pipeline_configs.motubrain2 import (
+            Motubrain2PipelineConfig,
+        )
+
+        parser = argparse.ArgumentParser()
+        Motubrain2PipelineConfig.add_pipeline_cli_args(parser)
+        for env, cli, expected in (
+            ("0", [], False),
+            ("1", [], True),
+            ("0", ["--encoder-offload"], True),
+            ("1", ["--encoder-offload", "false"], False),
+        ):
+            with (
+                self.subTest(env=env, cli=cli),
+                patch.dict(os.environ, {"MOTUBRAIN_ENCODER_OFFLOAD": env}),
+            ):
+                cfg = Motubrain2PipelineConfig()
+                cfg.update_config_from_dict(vars(parser.parse_args(cli)))
+                self.assertIs(cfg.encoder_offload, expected)
+                meta = cfg.action_metadata(SimpleNamespace(served_model_name="m"))
+                self.assertIs(meta["runtime"]["encoder_offload"], expected)
+
     def test_dit_cache_options_reach_native_policy_loader(self):
         from sglang.multimodal_gen.configs.pipeline_configs.motubrain2 import (
             Motubrain2PipelineConfig,
@@ -53,6 +79,7 @@ class NativeOutputValidityTest(unittest.TestCase):
         )
 
         options = dict(
+            encoder_offload=True,
             dit_cache_enabled=True,
             dit_cache_threshold=0.9,
             dit_cache_threshold_2=0.8,
@@ -64,11 +91,12 @@ class NativeOutputValidityTest(unittest.TestCase):
         module = SimpleNamespace(DiTCacheConfig=SimpleNamespace(for_recipe=object()))
         load = Mock(side_effect=StopIteration)
         policy_module = SimpleNamespace(RawPolicy=SimpleNamespace(from_options=load))
-        native_cli = SimpleNamespace(
-            add_policy_options=lambda parser: parser.add_argument(
-                "--mxfp8", action="store_true"
-            )
-        )
+
+        def add_policy_options(parser):
+            parser.add_argument("--mxfp8", action="store_true")
+            parser.add_argument("--encoder-offload", action="store_true")
+
+        native_cli = SimpleNamespace(add_policy_options=add_policy_options)
         with tempfile.TemporaryDirectory() as bundle:
             root = Path(bundle)
             for name in ("config.json", "profile.json"):
@@ -122,6 +150,18 @@ class NativeOutputValidityTest(unittest.TestCase):
                         {"motubrain2.inference.__main__": SimpleNamespace()},
                     ),
                     self.assertRaisesRegex(ImportError, "Upgrade Motubrain2"),
+                ):
+                    Motubrain2PolicyModel.from_pretrained(bundle, config)
+                config.mxfp8 = False
+                with (
+                    patch.object(
+                        native_cli,
+                        "add_policy_options",
+                        lambda parser: parser.add_argument(
+                            "--mxfp8", action="store_true"
+                        ),
+                    ),
+                    self.assertRaisesRegex(ImportError, "--encoder-offload"),
                 ):
                     Motubrain2PolicyModel.from_pretrained(bundle, config)
                 for bad_direct, msg in (
@@ -1040,6 +1080,7 @@ class NativeOutputValidityTest(unittest.TestCase):
             {"prefix_cache_max_entries": -1},
             {"dit_cache_enabled": "yes"},
             {"inference_seed": 1 << 64},
+            {"encoder_offload": "true"},
             {"mxfp8": "true"},
             {"mxfp8": True, "compile": True},
             {"mxfp8": True, "materialize_dtype": "fp32"},
@@ -1071,6 +1112,10 @@ class NativeOutputValidityTest(unittest.TestCase):
 
         from sglang.multimodal_gen.registry import get_non_diffusers_pipeline_name
 
+        self.assertEqual(
+            get_non_diffusers_pipeline_name("GensPI/Motubrain2.0-Nano-Base"),
+            "Motubrain2Pipeline",
+        )
         self.assertEqual(
             get_non_diffusers_pipeline_name("GensPI/Motubrain2.0-Base-AgileX-Piper"),
             "Motubrain2Pipeline",

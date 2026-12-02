@@ -26,9 +26,13 @@ cd sglang
 pip install -e "python[diffusion]"
 ```
 
-Install `motubrain2` from [`shengshu-ai/Motubrain-2.0`](https://github.com/shengshu-ai/Motubrain-2.0) into the same environment once you have repository read access (`motubrain2` is unpublished on PyPI). Include the `geometry` extra for checkpoints whose `config.json` declares `feature_layers` (all three published checkpoints), and arrange access for T5Gemma as noted on the [Distill model card](https://huggingface.co/GensPI/Motubrain2.0-Distill/tree/main).
+Install the native runtime with Nano and CUDA encoder offload support. Use the `geometry` extra for DA3. Follow the [model card](https://huggingface.co/GensPI/Motubrain2.0-Nano-Base) for T5Gemma access.
 
-The three BF16 checkpoints are public on Hugging Face (`config.json`, `model.safetensors`, and `sampling.json`). Robot profiles (`profile.json`), PT3 normalization stats, and standalone MXFP8 bundles are pending upload to each `GensPI` repository.
+```bash Command
+pip install 'motubrain2[geometry] @ git+https://github.com/shengshu-ai/Motubrain-2.0.git@9d2ff20cdd3802312c7a54965c7834bee4976820'
+```
+
+Download the matching robot profile and normalization statistics together from your checkpoint repository. For Nano-Base these are `astribot_s1_profile.json` and `astribot_s1_action_stats.json`.
 
 To add an optional explicit `--model-type motubrain2` CLI alias alongside default `sglang serve` auto-detection:
 
@@ -38,16 +42,35 @@ pip install -e examples/runtime/multimodal/motubrain2_backend
 
 </Accordion>
 
-Create `sglang.json` pointing at your frozen encoders and robot profile (add `"action_stats"` when normalization stats sit outside the profile directory, and `"wan_config"` / `"da3_config"` for standalone `.pth` files):
+Create `sglang.json` with your encoder locations and the robot profile from the target checkpoint. The example uses the Nano-Base Astribot S1 profile. Supply `action_stats` if the statistics are outside the profile directory. Standalone encoder `.pth` files also need `wan_config` or `da3_config`.
 
 ```json Config
 {
   "wan": "Wan-AI/Wan2.2-TI2V-5B-Diffusers",
   "text_encoder": "/path/to/t5gemma",
   "da3": "/path/to/da3",
-  "profile": "/path/to/profile.json"
+  "profile": "/path/to/checkpoint/astribot_s1_profile.json"
 }
 ```
+
+Add `--encoder-offload` to the serve command to run Wan, DA3 and T5Gemma on the GPU while holding inactive encoder weights on the CPU. T5Gemma transfers one block at a time. This mode requires a CUDA encoder device and applies to BF16 and standalone MXFP8. The pipeline JSON accepts `"encoder_offload": true` as well. For example, start a downloaded Nano-Base checkpoint using the explicit backend:
+
+```bash Command
+sglang serve /path/to/Motubrain2.0-Nano-Base --model-type motubrain2 \
+  --pipeline-config-path /path/to/sglang.json --encoder-offload
+```
+
+For MXFP8, SGLang and the native `mxfp8` extra pin different FlashInfer builds. The tested worker uses PyTorch 2.14.0 with CUDA 13.0, loading FlashInfer 0.7.5 and portalocker 4.4.2 from a separate Python package directory. Install that pair there and scope the override to the Motubrain server process:
+
+```bash Command
+MXFP8_SITE=$(mktemp -d)
+python -m pip install --no-deps --target "$MXFP8_SITE" flashinfer-python==0.7.5 portalocker==4.4.2
+PYTHONPATH="$MXFP8_SITE${PYTHONPATH:+:$PYTHONPATH}" python -c 'from flashinfer.gemm import mm_mxfp8'
+PYTHONPATH="$MXFP8_SITE${PYTHONPATH:+:$PYTHONPATH}" sglang serve /path/to/Motubrain2.0-Nano-Base \
+  --model-type motubrain2 --pipeline-config-path /path/to/sglang.json --encoder-offload --mxfp8
+```
+
+Check `runtime.encoder_offload` and `runtime.weight_precision` at `GET /v1/actions/metadata`.
 
 <Deployment config={config} />
 
@@ -55,7 +78,7 @@ Create `sglang.json` pointing at your frozen encoders and robot profile (add `"a
 
 [Motubrain 2.0](https://github.com/shengshu-ai/Motubrain-2.0) is a world action model from GensPI that jointly denoises future video latents and continuous robot actions from camera clips, proprioceptive state, and a language instruction. SGLang serves the V2A action-only path through the native `motubrain2` package with Wan 2.2 VAE, T5Gemma text encoding, and optional DA3 geometry features, returning controller-space action chunks without video decoding.
 
-Pick `Motubrain2.0-Distill` for lower-step Astribot control (`24x25`), `Motubrain2.0-Base` for the base Astribot policy, or `Motubrain2.0-Base-AgileX-Piper` for AgileX PiPER (`24x14` on the published model card, with active wire width loaded from `profile.json`). Serving runs on a single GPU (`TP=SP=DP=1`) with monolithic execution and no multi-GPU parallelism, classifier-free guidance, `--webui`, or CUDA graphs.
+Pick `Motubrain2.0-Distill` for lower-step Astribot control (`24x25`), `Motubrain2.0-Base` for the base Astribot policy, `Motubrain2.0-Nano-Base` for the smaller 8.33B Astribot S1 policy, or `Motubrain2.0-Base-AgileX-Piper` for AgileX PiPER (`24x14` on the published model card, with active wire width loaded from `profile.json`). Serving runs on a single GPU (`TP=SP=DP=1`) with monolithic execution and no multi-GPU parallelism, classifier-free guidance, `--webui`, or CUDA graphs.
 
 <table style={{width: "100%", borderCollapse: "collapse", tableLayout: "fixed"}}>
   <thead>
@@ -104,6 +127,11 @@ Pick `Motubrain2.0-Distill` for lower-step Astribot control (`24x25`), `Motubrai
       <td style={{padding: "9px 12px"}}><code>24 x 25</code></td>
     </tr>
     <tr>
+      <td style={{padding: "9px 12px"}}><a href="https://huggingface.co/GensPI/Motubrain2.0-Nano-Base/tree/main"><code>GensPI/Motubrain2.0-Nano-Base</code></a></td>
+      <td style={{padding: "9px 12px"}}>Astribot S1 (Nano)</td>
+      <td style={{padding: "9px 12px"}}><code>24 x 25</code></td>
+    </tr>
+    <tr>
       <td style={{padding: "9px 12px"}}><a href="https://huggingface.co/GensPI/Motubrain2.0-Base-AgileX-Piper/tree/main"><code>GensPI/Motubrain2.0-Base-AgileX-Piper</code></a></td>
       <td style={{padding: "9px 12px"}}>AgileX PiPER</td>
       <td style={{padding: "9px 12px"}}><code>24 x 14</code> (14-dim state, profile-driven)</td>
@@ -111,7 +139,7 @@ Pick `Motubrain2.0-Distill` for lower-step Astribot control (`24x25`), `Motubrai
   </tbody>
 </table>
 
-The matching `-serving` IDs and `GensPI/motubrain2-serving` are also registered. Active camera keys, observation frame counts, state width, and action shape always load from `profile.json` and `config.json` at startup and are exposed at `GET /v1/actions/metadata`.
+The original Base, Distill, and PiPER `-serving` IDs and `GensPI/motubrain2-serving` are also registered. Active camera keys, observation frame counts, state width, and action shape always load from `profile.json` and `config.json` at startup and are exposed at `GET /v1/actions/metadata`.
 
 References: [Motubrain 2.0 repo](https://github.com/shengshu-ai/Motubrain-2.0), [Action Models](/cookbook/browse/by-modality#action), [Robotics & Physical AI](/cookbook/browse/by-use-case#robotics), and [Action generation API](/docs/sglang-diffusion/api/openai_api#action-generation-sglang-extension).
 
@@ -277,7 +305,7 @@ decoded_action, decoded_valid = tensors["decoded_action"], tensors["decoded_vali
   <tbody>
     <tr>
       <td style={{padding: "9px 12px"}}>Single-GPU serving (BF16 / MXFP8)</td>
-      <td style={{padding: "9px 12px"}}>Supported on 1 GPU (<code>TP=SP=DP=1</code>). BF16 is the default. Standalone MXFP8 (<code>--mxfp8</code> or <code>"mxfp8": true</code> in <code>sglang.json</code>, overridden by <code>--mxfp8 false</code>) requires Blackwell (B200), <code>motubrain2[mxfp8]</code>, a complete local bundle (<code>manifest.json</code>, <code>config.json</code>, <code>sampling.json</code>, <code>model-mxfp8.safetensors</code>), <code>materialize_dtype: "bf16"</code>, and <code>compile: false</code>.</td>
+      <td style={{padding: "9px 12px"}}>Supported on 1 GPU (<code>TP=SP=DP=1</code>). BF16 is the default. Standalone MXFP8 (<code>--mxfp8</code> or <code>"mxfp8": true</code> in <code>sglang.json</code>, overridden by <code>--mxfp8 false</code>) requires a compatible Blackwell GPU, the FlashInfer setup above, a complete local bundle (<code>manifest.json</code>, <code>config.json</code>, <code>sampling.json</code>, <code>model-mxfp8.safetensors</code>), <code>materialize_dtype: "bf16"</code>, and <code>compile: false</code>.</td>
     </tr>
     <tr>
       <td style={{padding: "9px 12px"}}>Multi-GPU, CFG parallel, disaggregation</td>
@@ -312,4 +340,6 @@ decoded_action, decoded_valid = tensors["decoded_action"], tensors["decoded_vali
 
 ### Validation boundaries
 
-In the initial integration PR, author-reported single-GPU NVIDIA B200 live HTTP parity replays matched native `motubrain2` inference byte for byte (regular actions and all four native outputs at seed 42) across local bundles of Distill (`24x25`), Base (`24x25`), and Base-AgileX-Piper (tested with a `24x16` robot profile) in both BF16 and standalone MXFP8 (`motubrain2[mxfp8]`), including Base-AgileX-Piper BF16 with `dit_cache_enabled` both `false` and `true`. Generated picker commands stay marked unverified pending public release of `motubrain2`, robot profiles, and PT3 stats, and H200/H100 serving, BF16 `torch.compile`, steady-state latency, and peak VRAM remain unmeasured.
+In the initial integration PR, author-reported single-GPU NVIDIA B200 live HTTP parity replays matched native `motubrain2` inference byte for byte (regular actions and all four native outputs at seed 42) across local bundles of Distill (`24x25`), Base (`24x25`), and Base-AgileX-Piper (tested with a `24x16` robot profile) in both BF16 and standalone MXFP8, including Base-AgileX-Piper BF16 with `dit_cache_enabled` both `false` and `true`. H200/H100 serving, BF16 `torch.compile`, steady-state latency, and peak VRAM remain unmeasured.
+
+On one RTX 5090, Nano-Base matched native Motubrain inference byte for byte on two recorded Astribot S1 observations in both BF16 and standalone MXFP8. Each replay compared the ordinary `24 x 25` action and the four tensors returned by `return_native_outputs`. Both runtimes used encoder offload, seed 42 and an explicitly enabled DiT cache.

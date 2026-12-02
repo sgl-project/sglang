@@ -28,6 +28,11 @@ export const config = {
           subtitle: "Astribot 24x25",
         },
         {
+          id: "nano",
+          label: "Nano-Base",
+          subtitle: "Astribot S1 24x25",
+        },
+        {
           id: "piper",
           label: "Base-AgileX-Piper",
           subtitle: "PiPER 24x14 (profile)",
@@ -40,7 +45,7 @@ export const config = {
       scope: "serve",
       default: "native",
       description:
-        "BF16 is the runtime default. Standalone MXFP8 requires Blackwell (B200), a local bundle, eager mode, and motubrain2[mxfp8].",
+        "BF16 is the runtime default. Standalone MXFP8 requires Blackwell, a local standalone bundle, eager mode, and the FlashInfer setup in Section 1.",
       learnMore: "#4-limitations",
       options: [
         {
@@ -55,10 +60,10 @@ export const config = {
           disabled: (s) => s.hw !== "b200" || s.source !== "local",
           disableReason: (s) =>
             s.hw !== "b200"
-              ? "Standalone MXFP8 parity was reported on Blackwell (B200) with motubrain2[mxfp8]."
-              : "Standalone MXFP8 weights and manifest are pending Hugging Face upload. Select Local directory under Model source first.",
+              ? "Select a compatible Blackwell GPU for standalone MXFP8."
+              : "Download the standalone checkpoint and select Local directory.",
           description:
-            "Loads a complete local standalone MXFP8 bundle with materialize_dtype bf16 and compile false.",
+            "Loads a complete standalone MXFP8 bundle with materialize_dtype bf16 and compile false.",
         },
       ],
     },
@@ -195,13 +200,11 @@ export const config = {
         }
         if (s.precision === "mxfp8" && s.hw !== "b200") {
           errors.push(
-            "Standalone MXFP8 requires Blackwell (B200) and motubrain2[mxfp8].",
+            "Select a compatible Blackwell GPU and follow the FlashInfer setup in Section 1.",
           );
         }
         if (s.precision === "mxfp8" && s.source !== "local") {
-          errors.push(
-            "Standalone MXFP8 requires a complete local bundle (Hugging Face MXFP8 files are pending upload).",
-          );
+          errors.push("Select the downloaded standalone MXFP8 bundle.");
         }
         return errors;
       },
@@ -221,6 +224,7 @@ export const config = {
         {
           distill: "GensPI/Motubrain2.0-Distill",
           base: "GensPI/Motubrain2.0-Base",
+          nano: "GensPI/Motubrain2.0-Nano-Base",
           piper: "GensPI/Motubrain2.0-Base-AgileX-Piper",
         }[s.weights] || "GensPI/Motubrain2.0-Distill";
       const modelArg =
@@ -239,11 +243,11 @@ export const config = {
       const warnings = [];
       if (s.hw !== "b200") {
         warnings.push(
-          "Historical author-reported HTTP parity covered 1x B200 only. Other NVIDIA GPUs are unverified.",
+          "Historical B200 HTTP parity results do not cover H100 or H200.",
         );
       } else {
         warnings.push(
-          "Historical author-reported 1x B200 parity covered local bundles. Generated picker commands stay unverified until motubrain2, profile.json, and PT3 stats are publicly released.",
+          "Historical 1x B200 parity covered local bundles. Generated picker commands have not been independently verified.",
         );
       }
       if (s.conditioning_cache === "off") {

@@ -449,17 +449,24 @@ class Motubrain2PolicyModel(nn.Module):
                 raise ValueError("mxfp8 requires materialize_dtype=bf16")
             if config.compile:
                 raise ValueError("mxfp8 requires eager execution with compile=False")
+        if config.mxfp8 or config.encoder_offload:
             try:
                 from motubrain2.inference.__main__ import add_policy_options
             except ImportError as exc:
                 raise ImportError(
-                    "Upgrade Motubrain2 to load standalone MXFP8 weights"
+                    "Upgrade Motubrain2 for MXFP8 or encoder offload support"
                 ) from exc
 
             native_options = argparse.ArgumentParser(add_help=False)
             add_policy_options(native_options)
-            if native_options.get_default("mxfp8") is None:
-                raise ImportError("Upgrade Motubrain2 to load standalone MXFP8 weights")
+            for option in ("mxfp8", "encoder_offload"):
+                if (
+                    getattr(config, option)
+                    and native_options.get_default(option) is None
+                ):
+                    raise ImportError(
+                        f"Upgrade Motubrain2 to use --{option.replace('_', '-')}"
+                    )
         wan_subfolder = (
             config.resolved_wan_subfolder
             if config.resolved_wan_subfolder is not None
@@ -476,6 +483,7 @@ class Motubrain2PolicyModel(nn.Module):
             da3_config=config.da3_config,
             action_stats=config.action_stats,
             encoder_device=config.encoder_device,
+            encoder_offload=config.encoder_offload,
             device=str(device),
             bf16=bf16,
             seed=int(config.inference_seed),
