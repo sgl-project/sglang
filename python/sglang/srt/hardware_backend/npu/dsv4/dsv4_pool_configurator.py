@@ -1,24 +1,35 @@
 from __future__ import annotations
 
+from typing import TYPE_CHECKING
+
 from sglang.srt.hardware_backend.npu.dsv4.dsv4_kv_layout import (
     NPUDSV4KVLayout,
 )
 from sglang.srt.model_executor.pool_configurator import DSV4PoolConfigurator
 
 
+if TYPE_CHECKING:
+    from sglang.srt.mem_cache.kv_cache_configurator import KVCacheConfigurator
+
+
 class DSV4NPUPoolConfigurator(DSV4PoolConfigurator):
     """Budget the Ascend KV layouts and reserved pages."""
 
-    def _init_row_bytes(self, model_ratios: list[int]) -> None:
+    def __init__(self, kvc: KVCacheConfigurator):
         from sglang.srt.hardware_backend.npu.utils import is_npu_arch35
 
+        cfg = kvc.model_config
+        model_ratios = cfg.compress_ratios
+        stage_ratios = model_ratios[
+            kvc.layer_info.start_layer : kvc.layer_info.end_layer
+        ]
         arch35 = is_npu_arch35()
         self._is_v41 = any(
             ratio in NPUDSV4KVLayout.COMPRESSED_RATIOS for ratio in model_ratios
         )
         v4_layout = NPUDSV4KVLayout.V4_FP8 if arch35 else NPUDSV4KVLayout.V4_BF16
         self._npu_kv_row_bytes: dict[int, int] = {}
-        for ratio in (0, *self.stage_owner_layers):
+        for ratio in dict.fromkeys((0, *stage_ratios)):
             layout = v4_layout
             if self._is_v41:
                 if ratio == 0:
@@ -33,15 +44,13 @@ class DSV4NPUPoolConfigurator(DSV4PoolConfigurator):
                         if arch35
                         else NPUDSV4KVLayout.V41_BF16
                     )
-            dim, dtype = layout.kv_info(self.qk_nope_head_dim, self.qk_rope_head_dim)
+            dim, dtype = layout.kv_info(cfg.qk_nope_head_dim, cfg.qk_rope_head_dim)
             self._npu_kv_row_bytes[ratio] = dim * dtype.itemsize
-        self.kv_bytes = self._npu_kv_row_bytes[0]
-        k, scale, k_dtype, scale_dtype = v4_layout.indexer_kv_info(
-            self.indexer_head_dim
-        )
-        self.indexer_bytes_per_token = (
-            k * k_dtype.itemsize + scale * scale_dtype.itemsize
-        )
+        swa_kv_bytes = self._npu_kv_row_bytes[0]
+        k, scale, k_dtype, scale_dtype = v4_layout.indexer_kv_info(cfg.index_head_dim)
+        c4_indexer_bytes = k * k_dtype.itemsize + scale * scale_dtype.itemsize
+
+        super().__init__(kvc, row_bytes=(swa_kv_bytes, c4_indexer_bytes))
 
     def _get_paged_kv_bytes_per_token(self, compress_ratio: int = 0) -> float:
         return self._npu_kv_row_bytes[compress_ratio]

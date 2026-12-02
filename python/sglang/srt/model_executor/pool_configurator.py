@@ -1300,7 +1300,9 @@ class DSV4PoolConfigurator(MemoryPoolConfigurator):
     _draft_kv_priced_exactly = False
     _npu_dspark_draft_layers = 0
 
-    def __init__(self, kvc: KVCacheConfigurator):
+    def __init__(
+        self, kvc: KVCacheConfigurator, *, row_bytes: tuple[int, int] | None = None
+    ):
         self.kv_cache_dtype_str = kvc.kv_cache_dtype_str
         cfg = kvc.model_config
         self.qk_nope_head_dim = cfg.qk_nope_head_dim
@@ -1407,9 +1409,8 @@ class DSV4PoolConfigurator(MemoryPoolConfigurator):
             use_bf16_indexer=self._npu_low_ratio_bf16,
         )
 
-        # Resolve Ascend KV row widths from the allocation layouts once this
-        # stage's compressed KV owners are known.
-        self._init_row_bytes(cfg.compress_ratios)
+        if row_bytes is not None:
+            self.kv_bytes, self.indexer_bytes_per_token = row_bytes
 
         # kvc.sliding_window_size is None on a runner without SWA layers.
         self._swa_ring_size = get_swa_ring_size(cfg.window_size, self.is_speculative)
@@ -1577,13 +1578,6 @@ class DSV4PoolConfigurator(MemoryPoolConfigurator):
                 logger.info(
                     "DSV4 compressed attention: online c128 enabled (ring_size=1)"
                 )
-
-    def _init_row_bytes(self, model_ratios: list[int]) -> None:
-        """Keep the default KV and C4 indexer row widths.
-
-        The Ascend NPU configurator overrides this method to use the widths
-        of its allocation layouts before calculating the pool budget.
-        """
 
     def num_layers(self, ratio: int) -> int:
         """Layers of this stage owning ratio's compressed storage."""
