@@ -323,6 +323,12 @@ def _validate_deepep_v2_quant_method(quant_method) -> None:
     if isinstance(quant_method, UnquantizedFusedMoEMethod):
         return
 
+    from sglang.srt.layers.quantization.mxfp4 import Mxfp4MoEMethod
+
+    # DeepGEMM multiplies FP8 activations with packed MXFP4 expert weights.
+    if isinstance(quant_method, Mxfp4MoEMethod) and quant_method.use_deep_gemm:
+        return
+
     config = (
         quant_method.quant_config if isinstance(quant_method, Fp8MoEMethod) else None
     )
@@ -342,8 +348,8 @@ def _validate_deepep_v2_quant_method(quant_method) -> None:
     if reason is not None:
         raise ValueError(
             "--moe-a2a-backend deepep_v2 requires 128x128 blockwise FP8 or 1x32 MXFP8 "
-            "experts with dynamic activation scaling or unquantized BF16 "
-            f"experts, but this layer {reason}. Use a compatible checkpoint or "
+            "experts with dynamic activation scaling, MXFP4 experts on the DeepGEMM "
+            f"runner, or unquantized BF16 experts, but this layer {reason}. Use a compatible checkpoint or "
             "--moe-a2a-backend deepep."
         )
 
@@ -399,6 +405,7 @@ class FusedMoE(torch.nn.Module):
         use_presharded_weights: bool = False,
         inplace: bool = True,
         no_combine: bool = False,
+        no_combine_rows: bool = False,
         routed_scaling_factor: Optional[float] = None,
         gemm1_alpha: Optional[float] = None,
         gemm1_beta: Optional[float] = None,
@@ -519,6 +526,7 @@ class FusedMoE(torch.nn.Module):
             apply_router_weight_on_input=apply_router_weight_on_input,
             inplace=inplace,
             no_combine=no_combine,
+            no_combine_rows=no_combine_rows,
             routed_scaling_factor=routed_scaling_factor,
             gemm1_alpha=gemm1_alpha,
             gemm1_beta=gemm1_beta,
