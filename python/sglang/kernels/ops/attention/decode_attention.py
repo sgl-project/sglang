@@ -597,6 +597,7 @@ def _fwd_grouped_kernel_stage1(
     uneven_batch=None,
     ROTATE_BATCH: tl.constexpr = False,
     SPLIT_STRIDE: tl.constexpr = 0,
+    V_TOKENS_LAST: tl.constexpr = False,
 ):
     cur_batch = tl.program_id(0)
     cur_head_id = tl.program_id(1)
@@ -666,7 +667,12 @@ def _fwd_grouped_kernel_stage1(
     if BLOCK_DPE > 0:
         base_offs_kpe = cur_kv_head * stride_buf_kh + offs_dpe[:, None]
     if not HAS_MLA:
-        base_offs_v = cur_kv_head * stride_buf_vh + offs_dv[None, :]
+        # V_TOKENS_LAST addresses V as [BLOCK_DV, BLOCK_N] like K: kv_indices is then
+        # loaded once per tile and Q.K waits for K only, at the cost of more registers.
+        if V_TOKENS_LAST:
+            base_offs_v = cur_kv_head * stride_buf_vh + offs_dv[:, None]
+        else:
+            base_offs_v = cur_kv_head * stride_buf_vh + offs_dv[None, :]
 
     # With SPLIT_STRIDE > 0 the grid has SPLIT_STRIDE programs per (request, head
     # tile) instead of one per split, and each takes the splits split_kv_id,
@@ -781,6 +787,22 @@ def _fwd_grouped_kernel_stage1(
                 )
                 if HAS_MLA:
                     v = tl.trans(k)
+                elif V_TOKENS_LAST:
+                    if PAGE_SIZE == 1:
+                        offs_buf_v = kv_loc[None, :] * stride_buf_vbs + base_offs_v
+                    else:
+                        offs_buf_v = (
+                            page_id[None, :] * stride_buf_vpage
+                            + tok_in_p[None, :] * stride_buf_vtok
+                            + base_offs_v
+                        )
+                    v = tl.trans(
+                        tl.load(
+                            V_Buffer + offs_buf_v,
+                            mask=(offs_n[None, :] < split_kv_end) & (mask_dv[:, None]),
+                            other=0.0,
+                        )
+                    )
                 else:
                     if PAGE_SIZE == 1:
                         offs_buf_v = kv_loc[:, None] * stride_buf_vbs + base_offs_v
@@ -986,6 +1008,8 @@ def _decode_grouped_att_m_fwd(
         uneven_batch=uneven_batch,
         ROTATE_BATCH=_rotate_batch(batch, uneven_batch),
         SPLIT_STRIDE=split_stride,
+        # Measured on H200, B200 and B300: faster for one request, slower for batches.
+        V_TOKENS_LAST=batch == 1 and not _is_hip,
         **extra_kargs,
     )
 
