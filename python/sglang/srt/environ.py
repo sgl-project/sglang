@@ -1572,6 +1572,9 @@ class Envs:
     # Opt-in SM103 dual-half parallel fused EH RMSNorm (H=4096 BF16, PDL off).
     SGLANG_OPT_EH_NORM_SM103 = EnvBool(False)
     SGLANG_OPT_EH_NORM_SM103_HALF_WARPS = EnvInt(4)
+    # Opt-in bit-exact post-attention row pruning in NextN draft_extend before
+    # the token-independent FFN/MoE block (preserves BF16 draft precision).
+    SGLANG_OPT_DRAFT_EXTEND_ROW_SELECT = EnvBool(False)
     SGLANG_ENABLE_FLUX3_PRIMS_TS_AUTOTUNE = EnvBool(False)
     SGLANG_OPT_FLUX3_PRIMS_TS_TUNING_BUCKETS = EnvTuple(tuple())
     SGLANG_USE_SAGE_ATTENTION_IMPL = EnvStr("")

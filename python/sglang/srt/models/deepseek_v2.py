@@ -174,7 +174,12 @@ from sglang.srt.model_executor.cuda_graph_config import (
     Phase,
     check_cuda_graph_backend,
 )
-from sglang.srt.model_executor.forward_batch_info import ForwardBatch, PPProxyTensors
+from sglang.srt.layers.dp_attention import is_dp_attention_enabled
+from sglang.srt.model_executor.forward_batch_info import (
+    CaptureHiddenMode,
+    ForwardBatch,
+    PPProxyTensors,
+)
 from sglang.srt.model_executor.forward_context import get_attn_backend
 from sglang.srt.model_executor.runner import get_is_capture_mode
 from sglang.srt.model_executor.runner_backend_utils.breakable_cuda_graph.context import (
@@ -2738,6 +2743,38 @@ def _use_mnnvl_cutedsl_fusion() -> bool:
     return _is_cuda and uses_cutedsl_ar_fusion()
 
 
+def _compute_draft_extend_select_index(
+    forward_batch: ForwardBatch,
+) -> Optional[torch.Tensor]:
+    """Return per-sequence last-token row indices for NextN draft_extend pruning.
+
+    In single-layer EAGLE/NextN draft_extend, self-attention reads all K
+    accepted tokens per sequence to write KV cache, while the subsequent
+    MoE/FFN + LM-head block is token-independent and logits_processor only
+    consumes the last accepted token of each sequence. Pruning rows right
+    after self_attn is bit-exact and avoids running MoE/FFN on discarded
+    positions.
+    """
+    if is_dp_attention_enabled() or get_forward().sp_active:
+        return None
+    if get_attn_tp_context().input_scattered:
+        return None
+    if forward_batch.capture_hidden_mode != CaptureHiddenMode.LAST:
+        return None
+    if getattr(forward_batch, "return_logprob", False):
+        return None
+
+    fm = forward_batch.forward_mode
+    if not (fm.is_draft_extend() or fm.is_draft_extend_v2()):
+        return None
+
+    spec_info = forward_batch.spec_info
+    sel = getattr(spec_info, "select_index", None) if spec_info is not None else None
+    if sel is None and forward_batch.extend_seq_lens is not None:
+        sel = torch.cumsum(forward_batch.extend_seq_lens, dim=0) - 1
+    return sel
+
+
 class DeepseekV2DecoderLayer(nn.Module):
     def __init__(
         self,
@@ -3004,6 +3041,36 @@ class DeepseekV2DecoderLayer(nn.Module):
             forward_batch, next_full_attention_layer_id
         )
 
+        if self.is_nextn and envs.SGLANG_OPT_DRAFT_EXTEND_ROW_SELECT.get():
+            sel = _compute_draft_extend_select_index(forward_batch)
+            if sel is not None and sel.numel() > 0:
+                did_prune = False
+                if (
+                    isinstance(hidden_states, torch.Tensor)
+                    and sel.numel() < hidden_states.shape[0]
+                ):
+                    hidden_states = hidden_states[sel]
+                    did_prune = True
+                elif (
+                    hasattr(hidden_states, "partial")
+                    and isinstance(hidden_states.partial, torch.Tensor)
+                    and sel.numel() < hidden_states.partial.shape[0]
+                ):
+                    import dataclasses
+
+                    hidden_states = dataclasses.replace(
+                        hidden_states, partial=hidden_states.partial[sel]
+                    )
+                    did_prune = True
+                if did_prune:
+                    rs = forward_batch.residual_stream
+                    if (
+                        rs is not None
+                        and rs.residual is not None
+                        and rs.residual.shape[0] > sel.numel()
+                    ):
+                        rs.residual = rs.residual[sel]
+
         hidden_states = self.attn_boundary.finish(hidden_states, forward_batch)
         hidden_states = self.ffn_boundary.prepare(hidden_states, forward_batch)
 
@@ -3016,6 +3083,7 @@ class DeepseekV2DecoderLayer(nn.Module):
             and not torch.compiler.is_compiling()
             # A deferred MoE finalize handoff from the previous layer is no buffer.
             and isinstance(hidden_states_orig, torch.Tensor)
+            and hidden_states_orig.shape[0] == hidden_states.shape[0]
         ):
             from sglang.srt.layers.moe.moe_runner.base import moe_output_buffer_ctx
 
