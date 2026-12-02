@@ -9,6 +9,17 @@ _is_cuda = is_cuda()
 _is_hip = is_hip()
 
 
+def _match_head_gate_q_scale(
+    weights: torch.Tensor, q_scale: torch.Tensor
+) -> torch.Tensor:
+    if weights.shape[1] < q_scale.shape[1]:
+        assert q_scale.shape[1] % weights.shape[1] == 0
+        weights = weights.repeat_interleave(
+            q_scale.shape[1] // weights.shape[1], dim=1
+        )
+    return weights
+
+
 if _is_cuda or _is_hip:
 
     def _scale_head_gate_graph_fake_impl(
@@ -18,7 +29,7 @@ if _is_cuda or _is_hip:
         q_scale: torch.Tensor,
     ) -> torch.Tensor:
         return torch.empty(
-            (weights_raw.shape[0], weights_raw.shape[1], q_scale.shape[-1]),
+            (weights_raw.shape[0], q_scale.shape[1], q_scale.shape[-1]),
             dtype=torch.float32,
             device=weights_raw.device,
         )
@@ -33,6 +44,7 @@ if _is_cuda or _is_hip:
         q_scale: torch.Tensor,
     ) -> torch.Tensor:
         weights = weights_raw * n_heads_inv_sqrt
+        weights = _match_head_gate_q_scale(weights, q_scale)
         return weights.unsqueeze(-1) * q_scale * softmax_scale
 
     def _logits_head_gate_graph_fake_impl(
@@ -43,7 +55,7 @@ if _is_cuda or _is_hip:
         q_scale: torch.Tensor,
     ) -> torch.Tensor:
         return torch.empty(
-            (x.shape[0], weight.shape[0], q_scale.shape[-1]),
+            (x.shape[0], q_scale.shape[1], q_scale.shape[-1]),
             dtype=torch.float32,
             device=x.device,
         )
@@ -59,5 +71,6 @@ if _is_cuda or _is_hip:
     ) -> torch.Tensor:
         out = torch.mm(x, weight.t(), out_dtype=torch.float32)
         weights = out * n_heads_inv_sqrt
+        weights = _match_head_gate_q_scale(weights, q_scale)
         weights = weights.unsqueeze(-1) * q_scale * softmax_scale
         return weights
