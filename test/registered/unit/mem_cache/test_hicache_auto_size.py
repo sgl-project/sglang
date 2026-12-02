@@ -252,10 +252,12 @@ class TestRocmPinnableShare(CustomTestCase):
             (True, common.HostTensorAllocator, 1076),
             (False, common.HostTensorAllocator, 1076),
             (True, common.ShmHostTensorAllocator, 1536),
+            # registered shared memory, as the paged-experts rows are
+            (True, None, 1536),
         )
         for gfx950, allocator, limit_gib in cases:
             with (
-                self.subTest(gfx950=gfx950, allocator=allocator.__name__),
+                self.subTest(gfx950=gfx950, allocator=allocator),
                 patch.object(common, "_is_hip", True),
                 patch.dict(os.environ, {"HSA_USERPTR_FOR_PAGED_MEM": "0"}),
                 patch.object(rocm_budget, "is_gfx95_supported", return_value=gfx950),
@@ -266,6 +268,20 @@ class TestRocmPinnableShare(CustomTestCase):
                 self.assertEqual(
                     rocm_budget.rocm_pinnable_share_bytes(allocator), share(limit_gib)
                 )
+
+    def test_hipHostMalloc_pools_get_no_hugetlb_credit(self):
+        """hipHostMalloc ignores the hugepage policy, so free hugepages must not let
+        a pool larger than the free GTT pass preflight."""
+        with (
+            patch.object(common, "_is_hip", True),
+            patch.dict(
+                os.environ,
+                {"HSA_USERPTR_FOR_PAGED_MEM": "0", "SGLANG_HUGEPAGE_SIZE": "2MB"},
+            ),
+        ):
+            self.assertFalse(base._hugetlb_supported(common.HostTensorAllocator, "cpu"))
+        with patch.dict(os.environ, {"SGLANG_HUGEPAGE_SIZE": "2MB"}):
+            self.assertTrue(base._hugetlb_supported(common.HostTensorAllocator, "cpu"))
 
 
 if __name__ == "__main__":

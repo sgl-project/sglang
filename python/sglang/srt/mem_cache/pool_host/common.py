@@ -490,16 +490,15 @@ def _log_hip_owned_host_pool() -> None:
 def hip_host_memory_is_gtt(
     allocator: Union[HostTensorAllocator, type[HostTensorAllocator], None],
 ) -> bool:
-    """Whether host memory pinned through ``allocator`` (an instance or its class;
-    None is torch's pinned allocator) is hipHostMalloc'd GTT memory, which
-    HSA_USERPTR_FOR_PAGED_MEM=0 selects on ROCm."""
-    # Storage allocators own their backing (shm fds, registered transfer buffers),
-    # which hipHostRegister pins as USERPTR whatever the variable says.
+    """Whether host memory pinned through ``allocator`` (an instance or its class)
+    is hipHostMalloc'd GTT memory, which HSA_USERPTR_FOR_PAGED_MEM=0 selects on ROCm."""
+    # Storage allocators and allocator-less callers own their backing (shm fds,
+    # registered buffers), which hipHostRegister pins as USERPTR whatever the variable.
     allocator_cls = allocator if isinstance(allocator, type) else type(allocator)
     return (
         _is_hip
         and os.environ.get("HSA_USERPTR_FOR_PAGED_MEM") == "0"
-        and (allocator is None or allocator_cls is HostTensorAllocator)
+        and allocator_cls is HostTensorAllocator
     )
 
 

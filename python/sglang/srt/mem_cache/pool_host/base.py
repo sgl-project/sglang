@@ -21,6 +21,7 @@ from sglang.srt.mem_cache.pool_host.common import (
     _cuda_host_unregister,
     device_uses_allocator,
     get_allocator_from_storage,
+    hip_host_memory_is_gtt,
 )
 from sglang.srt.mem_cache.pool_host.page_unified import PageUnifiedLayout
 from sglang.srt.mem_cache.storage.mmap.mmap_allocator import (
@@ -149,6 +150,8 @@ def _hugetlb_supported(
         and device is not None
         and device_uses_allocator(device)
         and allocator.supports_hugetlb()
+        # hipHostMalloc takes no hugepages, so its pools get no hugetlb credit
+        and not hip_host_memory_is_gtt(allocator)
     )
 
 
