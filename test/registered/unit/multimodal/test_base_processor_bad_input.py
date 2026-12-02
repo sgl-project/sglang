@@ -15,7 +15,8 @@ import io
 import traceback
 import unittest
 from concurrent.futures import ThreadPoolExecutor
-from unittest.mock import MagicMock, patch
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import requests
 from PIL import Image
@@ -207,6 +208,43 @@ class TestPlaceholderMismatchIsClientError(CustomTestCase):
                         image_data=[Image.new("RGB", (8, 8))],
                     )
                 )
+
+    def test_glm5_next_rejects_images_dropped_by_the_prompt(self):
+        """A legacy or custom template must not turn an image request into text."""
+        import torch
+
+        from sglang.srt.multimodal.processors.glm4v import Glm4vImageProcessor
+
+        processor = object.__new__(Glm4vImageProcessor)
+        processor.hf_config = SimpleNamespace(model_type="glm5_next")
+        processor._processor = SimpleNamespace()
+        processor.video_config = {}
+        processor.skip_tokenizer_init = False
+        processor.mm_tokens = MultimodalSpecialTokens(
+            image_token="<|image|>", image_token_id=99
+        ).build(None)
+        image = Image.new("RGB", (8, 8))
+
+        with (
+            ThreadPoolExecutor(max_workers=1) as processor.io_executor,
+            patch.object(
+                processor,
+                "process_and_combine_mm_data_async",
+                new=AsyncMock(return_value=([], torch.tensor([1]), SimpleNamespace())),
+            ),
+            patch(
+                "sglang.srt.multimodal.processors.glm4v.MRotaryEmbedding.get_rope_index_glm4v",
+                return_value=(torch.zeros(3, 1, 1), torch.zeros(1)),
+            ),
+            self.assertRaisesRegex(ValueError, "GLM-5.3-Flash.*image placeholder"),
+        ):
+            asyncio.run(
+                processor.process_mm_data_async(
+                    image_data=[image],
+                    input_text="Describe this image.",
+                    request_obj=SimpleNamespace(video_data=None),
+                )
+            )
 
 
 if __name__ == "__main__":

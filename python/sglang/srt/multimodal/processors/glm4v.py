@@ -618,6 +618,15 @@ class Glm4vImageProcessor(SGLangBaseProcessor):
             video_data=video_urls,
             multimodal_tokens=self.mm_tokens,
         )
+        if (
+            getattr(self.hf_config, "model_type", None) == "glm5_next"
+            and image_data
+            and not base_output.images
+        ):
+            raise ValueError(
+                "GLM-5.3-Flash received images but found no image placeholder "
+                "in the prompt. Check the chat template or input token IDs."
+            )
 
         video_metadata = None
         videos_kwargs = None
