@@ -1910,6 +1910,14 @@ class Envs:
     # Speculative decoding
     # ===================================================================
     SGLANG_ENABLE_OVERLAP_PLAN_STREAM = EnvBool(False)
+    # Opt-in speculative and MNNVL runtime flags (all default off):
+    SGLANG_OPT_SPEC_CHAIN_TOPP_SAMPLING = EnvBool(False)
+    SGLANG_OPT_SPEC_CHAIN_TOPP_SAMPLING_CHECK = EnvBool(False)
+    SGLANG_SPEC_DRAFT_ARGMAX_EXCHANGE = EnvBool(False)
+    SGLANG_OPT_SPEC_DRAFT_TP_LM_HEAD = EnvBool(False)
+    SGLANG_SPEC_DRAFT_TOPK1_SINK = EnvBool(False)
+    SGLANG_SPEC_DRAFT_INPUT_NO_COPY = EnvBool(False)
+    SGLANG_OPT_MULTIMEM_AG_MNNVL = EnvBool(False)
     # Experimental: allow pipeline parallelism x speculative decoding
     # (EAGLE/MTP). Off by default; see the PP+spec RFC for constraints
     # (non-overlap schedule, no DP attention).
