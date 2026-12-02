@@ -23,6 +23,7 @@ from sglang.srt.configs.linear_attn_model_registry import (  # noqa: E402
 from sglang.srt.configs.nemotron_shortcut import (  # noqa: E402
     NemotronShortcutLayout,
     gdp_conv_dim,
+    sdsa_index_head_dim,
 )
 from sglang.srt.layers.attention.linear.gdp_backend import (  # noqa: E402
     build_gdp_track_plan,
@@ -143,6 +144,14 @@ class TestLayout(CustomTestCase):
             with self.subTest(**{k: str(v) for k, v in overrides.items()}):
                 with self.assertRaises(ValueError):
                     NemotronShortcutLayout(_text_config(**overrides))
+
+
+class TestSdsaGating(CustomTestCase):
+    def test_index_cache_only_for_this_model(self):
+        self.assertEqual(sdsa_index_head_dim(_config()), 128)
+        other = _Config(architectures=["SomeOtherModel"])
+        other.text_config = PretrainedConfig(index_topk=2048, index_head_dim=128)
+        self.assertIsNone(sdsa_index_head_dim(other))
 
 
 def _list(t):
