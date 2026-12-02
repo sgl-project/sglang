@@ -5,24 +5,30 @@ Bucket coverage-recommended tests per CI suite.
 Runs after the precision selector has produced recommended_pytest_paths.txt
 (one pytest path per line, repo-relative, optional ::case suffix). In CI that
 selector is the lb-actions/precision-test step (build-map + PR selection
-share the same Python package). For each
-requested suite, enumerate the suite's registered test files via list_tests.py
-and intersect with the recommended files, then write per-suite GitHub Actions
-step outputs:
+share the same Python package). The registry is parsed once, split into the
+per-commit (key path) and nightly=True (extra block) pools, and each pool is
+intersected with the recommendation. Per-suite GitHub Actions outputs:
 
-    only_tests_<key>   multi-line list of intersected files (repo-relative);
-                       exported non-empty ONLY in precision mode, so callers
-                       can reference it without any extra guard expression
-    should_run_<key>   'false' when precision mode is active and this suite's
-                       bucket is empty -> the caller skips the whole job;
-                       also 'false' for ALL suites when nothing was
-                       recommended and the changed-file list is available;
-                       'true' otherwise (incl. full suites). A suite forced
-                       full by the multimodal safety gate stays 'true'
-                       regardless of both skip paths. A suite that enumerates
-                       no registered test takes the precision skip path too:
-                       run_suite.py reads the same registry, so the job would
-                       execute zero tests.
+    only_tests_<key>         recommended files for the suite, union of both
+                             blocks. Each pass first selects its own registry
+                             pool (per-commit or nightly=True) and then applies
+                             this filter, so the key path and extra block each
+                             run only their own recommended subset.
+    should_run_<key>         job gate: the key path has tests, or the extra
+                             block is enabled (--extra-enabled) and has tests
+    extra_only_tests_<key>   diffusion jobs only (-k tokens); they have no
+                             key-path counterpart
+    extra_should_run_<key>   diffusion job gate (the safety gate can force a
+                             full run in precision mode)
+
+    should_run_<key> / extra_should_run_<key> are 'false' when precision mode
+    is active and the relevant pool is empty -> the caller skips the job; also
+    'false' for ALL suites when nothing was recommended and the changed-file
+    list is available; 'true' otherwise (incl. full suites). A suite forced
+    full by the multimodal safety gate stays 'true' regardless of both skip
+    paths. A pool that enumerates no registered test takes the precision skip
+    path too: run_suite.py reads the same registry, so the job would execute
+    zero tests.
 
 Suite keys replace '-' with '_' because GitHub Actions output names must be
 valid shell identifiers. Any failure path yields empty/missing outputs, which
@@ -37,7 +43,7 @@ is triggered by only three signals:
   - a changed path in _FULL_RUN_PATHS (the pipeline configuration files),
   - a missing changed-file list (precision selector did not run to completion),
   - no suite enumerating a single registered file (the enumeration itself is
-    broken: unreadable test tree or list_tests/run_suite drift),
+    broken: unreadable test tree or registry/run_suite drift),
 
 plus the multimodal baseline safety gate described below.
 
@@ -81,30 +87,40 @@ Usage:
     python3 bucket_recommended_tests.py \
         --recommended recommended_pytest_paths.txt \
         --changed-files pr_changed_files.txt \
-        --suites extra-a-test-npu,extra-b-test-1-npu-a3 \
+        --suites extra-b-test-1-npu-a3,extra-c-acc-test-2-npu-a3 \
+        --key-path-suites extra-b-test-1-npu-a3 \
         --diffusion-suites multimodal-gen-test-1-npu-a3:1-npu,multimodal-gen-test-4-npu-a3:2-npu \
         --case-map test_case_map.json \
         --precision-mode true \
         --github-output "$GITHUB_OUTPUT" \
         --github-summary "$GITHUB_STEP_SUMMARY" \
         --report-file recommended-tests-report.md
+
+Two blocks from one invocation and one registry parse:
+
+* ``only_tests_<suite>`` holds the union of both blocks' recommended files. It
+  is shared by the per-commit pass and the ``--nightly`` pass; each selects
+  its own registry pool first, so the union narrows both correctly.
+* ``should_run_<suite>`` folds the ``--extra-enabled`` gate in, so the caller
+  gates the job on one output. Diffusion jobs keep ``extra_should_run_<job>``:
+  the safety gate can force them full while precision mode is on.
+* Diffusion jobs have no key-path counterpart: ``extra_only_tests_<job>``
+  carries their ``-k`` tokens.
 """
 
 import argparse
 import ast
+import glob
 import json
 import os
 import posixpath
 import re
-import subprocess
 import sys
-import tempfile
 from dataclasses import dataclass
 from pathlib import Path
 
 # Repo layout: this script lives at <repo>/scripts/ci/npu/precise-test/.
 SCRIPT_DIR = Path(__file__).resolve().parent
-LIST_TESTS = SCRIPT_DIR / "list_tests.py"
 REPO_ROOT = SCRIPT_DIR.parents[3]
 
 DIFFUSION_UTILS_DIR = REPO_ROOT / "scripts" / "ci" / "utils" / "diffusion"
@@ -160,24 +176,34 @@ def needs_full_run(path: str) -> bool:
     return path.strip().replace("\\", "/").removeprefix("./") in _FULL_RUN_PATHS
 
 
-def enumerate_suite_files(suite: str, work_dir: Path) -> list:
-    """List the suite's registered NPU PR-mode test files via list_tests.py."""
-    out_file = work_dir / (suite.replace("-", "_") + ".txt")
-    subprocess.run(
-        [
-            sys.executable,
-            str(LIST_TESTS),
-            "--hw",
-            "npu",
-            "--suite",
-            suite,
-            "-o",
-            str(out_file),
-        ],
-        check=True,
-    )
-    with open(out_file) as f:
-        return [line.strip() for line in f if line.strip()]
+def collect_npu_suite_pools(suites: set) -> dict:
+    """Enumerate both blocks' registered NPU tests with one registry parse.
+
+    Returns ``{(suite, nightly): set(repo-relative file)}``. Parsing the
+    registry once here (instead of one ``list_tests.py`` subprocess per suite
+    per block) is what lets the key-path and extra blocks be bucketed in a
+    single invocation.
+    """
+    sys.path.insert(0, str(REPO_ROOT / "python" / "sglang" / "test" / "ci"))
+    from ci_register import HWBackend, collect_tests  # noqa: E402
+
+    files = [
+        f
+        for f in glob.glob(
+            str(REPO_ROOT / "test" / "registered" / "**" / "*.py"), recursive=True
+        )
+        # conftest.py / __init__.py are pytest+package structure, never
+        # registered tests.
+        if os.path.basename(f) not in ("conftest.py", "__init__.py")
+    ]
+    pools = {(suite, nightly): set() for suite in suites for nightly in (False, True)}
+    for test in collect_tests(files):
+        if test.backend != HWBackend.NPU or test.disabled is not None:
+            continue
+        suite = test.effective_suite
+        if suite in suites:
+            pools[(suite, test.nightly)].add(normalize_rel(test.filename))
+    return pools
 
 
 @dataclass
@@ -400,39 +426,42 @@ def write_github_summary(
     decision_reason: str = "",
     full_run_paths: list | None = None,
     unknown_recommended: list | None = None,
+    section_title: str = "Recommended tests from coverage",
+    show_decision: bool = True,
 ) -> None:
     """Append a markdown section with the recommendation results to every
     target file: $GITHUB_STEP_SUMMARY and/or a plain report file."""
     full_run_paths = full_run_paths or []
     unknown_recommended = unknown_recommended or []
     lines = []
-    lines.append("### Recommended tests from coverage")
+    lines.append(f"### {section_title}")
     lines.append("")
-    if decision:
-        lines.append(f"**Decision**: `{decision}` — {decision_reason}")
+    if show_decision:
+        if decision:
+            lines.append(f"**Decision**: `{decision}` — {decision_reason}")
+            lines.append("")
+        if precision_mode:
+            lines.append(
+                "Precision mode **on** — a3 suites run only the bucketed subset below."
+            )
+        elif skip_all_suites and not force_full:
+            lines.append("**All suites skipped**: the changes recommend no test.")
+        else:
+            lines.append("Precision mode **off** — suites run in full.")
+        if full_run_paths:
+            lines.append("")
+            lines.append(
+                "**Full run forced — pipeline configuration changed** "
+                "(not judgeable from coverage):"
+            )
+            lines.append("")
+            lines.extend(f"- `{p}`" for p in full_run_paths)
         lines.append("")
-    if precision_mode:
         lines.append(
-            "Precision mode **on** — a3 suites run only the bucketed subset below."
+            f"Recommended **{len(raw_entries)}** test cases "
+            f"({len(recommended)} unique files); "
+            f"{len(unknown_recommended)} are not run by this workflow."
         )
-    elif skip_all_suites and not force_full:
-        lines.append("**All suites skipped**: the changes recommend no test.")
-    else:
-        lines.append("Precision mode **off** — suites run in full.")
-    if full_run_paths:
-        lines.append("")
-        lines.append(
-            "**Full run forced — pipeline configuration changed** "
-            "(not judgeable from coverage):"
-        )
-        lines.append("")
-        lines.extend(f"- `{p}`" for p in full_run_paths)
-    lines.append("")
-    lines.append(
-        f"Recommended **{len(raw_entries)}** test cases "
-        f"({len(recommended)} unique files); "
-        f"{len(unknown_recommended)} are not run by this workflow."
-    )
     lines.append("")
     lines.append("| Suite | Registered | Bucketed | Action |")
     lines.append("|---|---|---|---|")
@@ -478,10 +507,10 @@ def write_github_summary(
         lines.append("```")
         lines.append("")
         lines.append(
-            "Recommended but not registered in any suite this workflow runs "
-            "(extra-a / CPU / nightly suites belong to other pipelines, or the "
-            "file was deleted). Running the full suites would not run them "
-            "either."
+            "Recommended but not registered in any suite this block runs "
+            "(it may belong to the other block, another pipeline, or be a "
+            "deleted file). Running this block's full suites would not run "
+            "it either."
         )
         lines.append("</details>")
     if any(buckets.values()):
@@ -509,6 +538,28 @@ def main():
         type=str,
         default=str(SCRIPT_DIR / "recommended_pytest_paths.txt"),
         help="recommended_pytest_paths.txt written by lb-actions/precision-test",
+    )
+    parser.add_argument(
+        "--key-path-suites",
+        type=str,
+        default="",
+        help=(
+            "Comma-separated subset of --suites whose per-commit "
+            "(nightly=False) registrations form the key path. Defaults to all "
+            "of --suites. The extra block always uses every --suites entry's "
+            "nightly=True registrations."
+        ),
+    )
+    parser.add_argument(
+        "--extra-enabled",
+        type=str,
+        default="false",
+        help=(
+            "'true' when the extra block is enabled for this run (coverage or "
+            "run-ci-npu-extra). Folded into should_run_<suite> so the job gate "
+            "is one output: P0 has tests, or the extra block is both enabled "
+            "and has tests."
+        ),
     )
     parser.add_argument(
         "--suites",
@@ -597,6 +648,15 @@ def main():
     full_run_paths = sorted(p for p in changed_files if needs_full_run(p))
 
     suites = [s.strip() for s in args.suites.split(",") if s.strip()]
+    key_path_suites = [
+        s.strip() for s in args.key_path_suites.split(",") if s.strip()
+    ] or list(suites)
+    unknown_key_path = sorted(set(key_path_suites) - set(suites))
+    if unknown_key_path:
+        parser.error(
+            "--key-path-suites must be a subset of --suites; not in --suites: "
+            f"{unknown_key_path}"
+        )
     diffusion_suites = {}
     for item in args.diffusion_suites.split(","):
         item = item.strip()
@@ -606,63 +666,76 @@ def main():
         if not sep or not job or not suite:
             parser.error(f"--diffusion-suites entry must be job:suite, got {item!r}")
         diffusion_suites[job] = suite
-    work_dir = Path(tempfile.mkdtemp(prefix="bucket_tests_"))
+    pools = collect_npu_suite_pools(set(suites))
 
-    buckets = {}
-    # Registered-pool size per suite. A 0-file ENUMERATION means the suite has
-    # no registered PR test at this commit: run_suite.py applies the same
-    # registry + filter, so a full-suite run would select nothing and the job
-    # would burn a runner to execute zero tests and report success. Precision
-    # mode therefore skips it (with a warning) like any other empty bucket.
-    suite_pool_sizes = {}
-    # Suites that must run in full even when precision mode is on (safety-gate
-    # failures, unreadable configs). A forced suite also opts out of the
-    # skip-all rule: an incomplete baseline cannot prove it is unaffected.
-    force_full = set()
-    # job -> tests absent from the coverage baseline (reported in the summary).
-    baseline_gaps = {}
-    all_pool = set()
-    for suite in suites:
-        suite_files = {normalize_rel(f) for f in enumerate_suite_files(suite, work_dir)}
-        suite_pool_sizes[suite] = len(suite_files)
-        all_pool |= suite_files
-        if not suite_files:
+    def bucket_block(block_suites, nightly):
+        buckets = {}
+        pool_sizes = {}
+        kind = "nightly" if nightly else "per-commit"
+        for suite in block_suites:
+            pool = pools[(suite, nightly)]
+            pool_sizes[suite] = len(pool)
+            intersection = sorted(pool & recommended)
+            buckets[suite] = intersection
+            if not pool:
+                print(
+                    f"::warning::Suite {suite} ({kind}): enumerated 0 registered "
+                    "test files — run_suite.py reads the same registry, so this "
+                    "block skips the suite instead of running an empty job"
+                )
             print(
-                f"::warning::Suite {suite}: enumerated 0 registered test files — "
-                "no PR test is registered for this suite at this commit, so it is "
-                "skipped in precision mode instead of running an empty suite"
+                f"Suite {suite} ({kind}): {len(pool)} files, "
+                f"{len(intersection)} recommended"
             )
-        intersection = sorted(suite_files & recommended)
-        buckets[suite] = intersection
-        print(
-            f"Suite {suite}: {len(suite_files)} files, {len(intersection)} recommended"
-        )
+        return buckets, pool_sizes
 
-    # One 0-file suite is a real registry state (that suite registers no PR
-    # test). EVERY suite enumerating 0 files is not: it means test/registered
-    # was unreadable or list_tests.py drifted from run_suite.py, so the
-    # enumeration cannot be trusted and no suite may be skipped.
-    enumeration_empty = bool(suites) and not any(
-        suite_pool_sizes[suite] for suite in suites
-    )
+    key_buckets, key_pool_sizes = bucket_block(key_path_suites, nightly=False)
+    extra_buckets, extra_pool_sizes = bucket_block(suites, nightly=True)
+
+    # The shared only_tests union is exact only while the two pools of a suite
+    # are disjoint. A file registered in both kinds would run in both passes;
+    # flag it rather than silently over-running the key path.
+    for suite in suites:
+        overlap = pools[(suite, False)] & pools[(suite, True)]
+        if overlap:
+            print(
+                f"::warning::Suite {suite}: {len(overlap)} file(s) are "
+                "registered in both the per-commit and nightly pools; the "
+                "shared only_tests union runs them in both passes"
+            )
+
+    # One 0-file pool is a real registry state (that suite registers no test of
+    # that kind). EVERY pool of both blocks enumerating 0 files is not: it
+    # means test/registered was unreadable or the registry drifted, so no
+    # suite may be skipped.
+    enumeration_empty = bool(suites) and not any(pools.values())
     if enumeration_empty:
         print(
             "::warning::No suite enumerated any registered test file; the "
             "enumeration cannot be trusted, so every suite runs in full"
         )
 
+    # Suites that must run in full even when precision mode is on (safety-gate
+    # failures, unreadable configs). A forced suite also opts out of the
+    # skip-all rule: an incomplete baseline cannot prove it is unaffected.
+    # Only the extra block can be forced (diffusion safety gate).
+    force_full_extra = set()
+    # job -> tests absent from the coverage baseline (reported in the summary).
+    baseline_gaps = {}
+    all_pool = set().union(*pools.values()) if pools else set()
+
     if diffusion_suites:
         map_keys = (
             load_multimodal_map_keys(Path(args.case_map)) if args.case_map else None
         )
         if map_keys is None:
-            force_full |= set(diffusion_suites)
+            force_full_extra |= set(diffusion_suites)
         try:
             diffusion_pools = collect_diffusion_pools()
         except Exception as exc:
             print(f"::warning::Cannot enumerate diffusion suites: {exc!r}")
             diffusion_pools = {}
-            force_full |= set(diffusion_suites)
+            force_full_extra |= set(diffusion_suites)
         for job, suite in diffusion_suites.items():
             pool = diffusion_pools.get(suite)
             if pool is None:
@@ -670,14 +743,14 @@ def main():
                     f"::warning::Diffusion suite {suite} ({job}) not found in "
                     f"{DIFFUSION_CASE_CONFIG.name}"
                 )
-                buckets[job] = []
-                suite_pool_sizes[job] = 0
-                force_full.add(job)
+                extra_buckets[job] = []
+                extra_pool_sizes[job] = 0
+                force_full_extra.add(job)
                 continue
-            suite_pool_sizes[job] = pool.size
+            extra_pool_sizes[job] = pool.size
             all_pool |= pool.files()
             if map_keys is None:
-                buckets[job] = []
+                extra_buckets[job] = []
                 print(
                     f"Suite {job} (diffusion {suite}): {pool.size} cases, "
                     "forced full suite by the safety gate"
@@ -685,8 +758,8 @@ def main():
                 continue
             missing = missing_from_baseline(pool, map_keys)
             if missing:
-                buckets[job] = []
-                force_full.add(job)
+                extra_buckets[job] = []
+                force_full_extra.add(job)
                 baseline_gaps[job] = missing
                 print(
                     f"::warning::Diffusion suite {suite} ({job}): {len(missing)} "
@@ -699,7 +772,7 @@ def main():
                 pool, raw_entries
             )
             tokens = diffusion_tokens(selected_cases, selected_standalones)
-            buckets[job] = tokens
+            extra_buckets[job] = tokens
             print(
                 f"Suite {job} (diffusion {suite}): {pool.size} cases, "
                 f"{len(tokens)} recommended"
@@ -737,7 +810,9 @@ def main():
         f"{len(changed_files)} changed path(s), {len(full_run_paths)} full-run path(s)"
     )
 
-    total_count = sum(len(b) for b in buckets.values())
+    total_count = sum(len(b) for b in key_buckets.values()) + sum(
+        len(b) for b in extra_buckets.values()
+    )
     # Recommendations no suite here contains: extra-a / CPU / nightly tests run
     # by other pipelines, or a deleted file. None of them can be run by this
     # workflow, and a full run would not run them either, so this is reported
@@ -749,7 +824,7 @@ def main():
             f"workflow: {', '.join(unknown_recommended)}"
         )
 
-    if skip_all_suites and not force_full:
+    if skip_all_suites and not force_full_extra:
         print("::notice::No test recommended — skipping all suites.")
     precision_mode = decision == "precision"
     print(
@@ -758,48 +833,80 @@ def main():
 
     # Outputs first, summary last: a summary failure must never cost the
     # downstream jobs their bucket outputs (they'd fall back to full suites).
+    def should_run_bool(files, suite, force_full):
+        return not (
+            not files
+            and suite not in force_full
+            and (skip_all_suites or precision_mode)
+        )
+
+    extra_enabled = args.extra_enabled == "true"
+
     if args.github_output:
         with open(args.github_output, "a") as out:
-            for suite, files in buckets.items():
+            # Registered suites: one union file list shared by both passes. The
+            # per-commit and nightly pools are disjoint, so run_suite.py's
+            # --nightly filter makes each pass run only its own recommended
+            # subset. should_run_<suite> folds the extra gate in, so the caller
+            # gates the job on one output: run when the key path has tests, or
+            # when the extra block is enabled and has tests.
+            for suite in suites:
                 key = suite.replace("-", "_")
-                # Gate bucket contents on precision_mode: a run without precision
-                # mode enabled never exports a non-empty bucket, so downstream
-                # jobs can reference only_tests_<key> without any extra guard
-                # expression.
-                bucket_files = files if precision_mode else []
+                combined = sorted(
+                    set(key_buckets.get(suite, []))
+                    | set(extra_buckets.get(suite, []))
+                )
                 out.write(f"only_tests_{key}<<EOF\n")
-                for line in bucket_files:
+                for line in (combined if precision_mode else []):
                     out.write(line + "\n")
                 out.write("EOF\n")
-                # 'false' when precision mode is on and this bucket is empty ->
-                # the caller skips the whole suite job; or for ALL suites when
-                # nothing was recommended and the changed-file list was
-                # available (decision 'skip_all'). A 0-file enumeration takes
-                # the same path: run_suite.py selects from the same registry, so
-                # running the job would execute zero tests. Anything else
-                # ('true', or a missing output from a failed step) means a
-                # full-suite run.
-                # A force_full suite never takes either skip path: its baseline
-                # is incomplete, so "nothing recommended" proves nothing.
-                should_run = (
-                    "false"
-                    if (
-                        not files
-                        and suite not in force_full
-                        and (skip_all_suites or precision_mode)
-                    )
-                    else "true"
+                base_run = should_run_bool(key_buckets.get(suite, []), suite, set())
+                extra_run = should_run_bool(
+                    extra_buckets.get(suite, []), suite, set()
                 )
-                out.write(f"should_run_{key}={should_run}\n")
+                run_job = base_run or (extra_enabled and extra_run)
+                out.write(f"should_run_{key}={'true' if run_job else 'false'}\n")
+            # Diffusion jobs are extra-only and keep their own -k token list and
+            # gate (the multimodal safety gate can force a full run in precision
+            # mode, which the union-list logic cannot express).
+            for job, files in extra_buckets.items():
+                if job in suites:
+                    continue
+                key = job.replace("-", "_")
+                out.write(f"extra_only_tests_{key}<<EOF\n")
+                for line in (files if precision_mode else []):
+                    out.write(line + "\n")
+                out.write("EOF\n")
+                run_extra = should_run_bool(files, job, force_full_extra)
+                out.write(
+                    f"extra_should_run_{key}={'true' if run_extra else 'false'}\n"
+                )
 
-    if args.github_summary or args.report_file:
+    targets = [p for p in (args.github_summary, args.report_file) if p]
+    if targets:
         write_github_summary(
-            [p for p in (args.github_summary, args.report_file) if p],
+            targets,
             raw_entries,
             recommended,
-            buckets,
-            suite_pool_sizes,
-            force_full,
+            key_buckets,
+            key_pool_sizes,
+            set(),
+            {},
+            precision_mode,
+            skip_all_suites,
+            decision=decision,
+            decision_reason=decision_reason,
+            full_run_paths=full_run_paths,
+            unknown_recommended=unknown_recommended,
+            section_title="Recommended tests from coverage (key-path block)",
+        )
+        write_github_summary(
+            targets,
+            raw_entries,
+            recommended,
+            extra_buckets,
+            extra_pool_sizes,
+            force_full_extra,
             baseline_gaps,
             precision_mode,
             skip_all_suites,
@@ -807,6 +914,8 @@ def main():
             decision_reason=decision_reason,
             full_run_paths=full_run_paths,
             unknown_recommended=unknown_recommended,
+            section_title="Recommended tests from coverage (extra block)",
+            show_decision=False,
         )
 
 
