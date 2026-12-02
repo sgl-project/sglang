@@ -1742,10 +1742,11 @@ class HybridCacheController(BaseHiCacheController):
         own boundary, named windows included (`_host_pool_schema`), so
         per-pool beliefs stay rank-identical. A pool omitted by any rank
         heals from the folded cut without learning presence."""
-        if any(
+        has_trailing_pages = any(
             transfer.hit_policy == PoolHitPolicy.TRAILING_PAGES
             for transfer in operation.pool_transfers or []
-        ):
+        )
+        if has_trailing_pages:
             # A trailing state can exist at 512 and 1024 but not at 768. Taking
             # MIN of each rank's longest hit would choose a missing checkpoint,
             # so reduce one restorable flag per prefix length instead. Use the
@@ -1778,7 +1779,13 @@ class HybridCacheController(BaseHiCacheController):
             self.prefetch_hits_sync_groups,
         )
         reduced = packed.tolist()
-        storage_hit_count = int(reduced[0])
+        if has_trailing_pages:
+            restorable = reduced[: len(hits)]
+            storage_hit_count = (
+                max(i for i, ok in enumerate(restorable) if ok) * self.page_size
+            )
+        else:
+            storage_hit_count = int(reduced[0])
         if storage_hit_count == 0:
             # A miss is never sent to the transfer worker, so finish its span here.
             _finish_op_trace(operation)
@@ -1787,10 +1794,7 @@ class HybridCacheController(BaseHiCacheController):
             for pool, pages in zip(pools, reduced[len(hits) :], strict=True)
             if pages != _NO_POOL_VERDICT
         }
-        if len(hits) == 1:
-            return storage_hit_count
-        restorable = reduced[: len(hits)]
-        return max(i for i, ok in enumerate(restorable) if ok) * self.page_size
+        return storage_hit_count
 
     def _move_pool_indices(
         self, host_pool, host_indices, device_indices, *, write_back_jit: bool

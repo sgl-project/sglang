@@ -383,6 +383,109 @@ class TestBufferModeSidecar(unittest.TestCase):
         self.assertTrue(cache.storage_existence_cache.pool(stored).contains_all(chain))
         self.assertEqual(pipeline._write_intents(snapshot), [(short, chain[-1:])])
 
+    def test_trailing_pages_miss_finishes_op_trace_span(self):
+        """BUG REGRESSION. A TRAILING_PAGES storage miss must finish the
+        operation's trace span instead of reading the hits[0]=1 sentinel."""
+        token_ids = [1, 2, 3, 4]
+        transfers = [
+            PoolTransfer(
+                name=PoolName.SWA,
+                keys=["page-1"],
+                hit_policy=PoolHitPolicy.TRAILING_PAGES,
+            )
+        ]
+        operation = PrefetchOperation(
+            CacheRequestHandle("miss-span", 0), token_ids, pool_transfers=transfers
+        )
+        operation.pool_storage_result = SimpleNamespace(restorable_prefix_pages=[])
+        operation.query_pool_hit_pages = {PoolName.KV: 0, PoolName.SWA: 0}
+        controller = _hit_query_controller(
+            page_size=2,
+            entry_map=(PoolName.KV, PoolName.SWA),
+            _all_reduce=lambda values, *_: None,
+        )
+        with patch(
+            "sglang.srt.mem_cache.hybrid_cache.hybrid_cache_controller._finish_op_trace"
+        ) as finish_trace:
+            hit_count = HybridCacheController._sync_prefetch_hit_query(
+                controller, operation, 0
+            )
+        self.assertEqual(hit_count, 0)
+        finish_trace.assert_called_once_with(operation)
+
+        # Conversely, a TRAILING_PAGES hit must NOT finish the trace span early.
+        hit_op = PrefetchOperation(
+            CacheRequestHandle("hit-span", 0), token_ids, pool_transfers=transfers
+        )
+        hit_op.pool_storage_result = SimpleNamespace(restorable_prefix_pages=[1])
+        hit_op.query_pool_hit_pages = {PoolName.KV: 2, PoolName.SWA: 1}
+        with patch(
+            "sglang.srt.mem_cache.hybrid_cache.hybrid_cache_controller._finish_op_trace"
+        ) as finish_trace_hit:
+            hit_tokens = HybridCacheController._sync_prefetch_hit_query(
+                controller, hit_op, 2
+            )
+        self.assertEqual(hit_tokens, 2)
+        finish_trace_hit.assert_not_called()
+
+        # A local hit reduced to 0 by a peer rank (disjoint checkpoints) must
+        # also finish the trace span.
+        reduced_miss_op = PrefetchOperation(
+            CacheRequestHandle("reduced-miss-span", 0),
+            token_ids,
+            pool_transfers=transfers,
+        )
+        reduced_miss_op.pool_storage_result = SimpleNamespace(
+            restorable_prefix_pages=[1]
+        )
+        reduced_miss_op.query_pool_hit_pages = {PoolName.KV: 2, PoolName.SWA: 1}
+
+        def _drop_page_one(values, *_):
+            values[1] = 0
+
+        reduced_miss_controller = _hit_query_controller(
+            page_size=2,
+            entry_map=(PoolName.KV, PoolName.SWA),
+            _all_reduce=_drop_page_one,
+        )
+        with patch(
+            "sglang.srt.mem_cache.hybrid_cache.hybrid_cache_controller._finish_op_trace"
+        ) as finish_trace_reduced:
+            reduced_tokens = HybridCacheController._sync_prefetch_hit_query(
+                reduced_miss_controller, reduced_miss_op, 2
+            )
+        self.assertEqual(reduced_tokens, 0)
+        finish_trace_reduced.assert_called_once_with(reduced_miss_op)
+
+    def test_trailing_pages_subpage_request_returns_zero_not_sentinel_one(self):
+        """BUG REGRESSION. With TRAILING_PAGES and len(token_ids) < page_size,
+        hits=[1] must decode to 0 hit tokens instead of returning the sentinel 1."""
+        transfers = [
+            PoolTransfer(
+                name=PoolName.MAMBA,
+                keys=[],
+                hit_policy=PoolHitPolicy.TRAILING_PAGES,
+            )
+        ]
+        operation = PrefetchOperation(
+            CacheRequestHandle("subpage", 0), [42], pool_transfers=transfers
+        )
+        operation.pool_storage_result = SimpleNamespace(restorable_prefix_pages=[])
+        operation.query_pool_hit_pages = {PoolName.KV: 0, PoolName.MAMBA: 0}
+        controller = _hit_query_controller(
+            page_size=4,
+            entry_map=(PoolName.KV, PoolName.MAMBA),
+            _all_reduce=lambda values, *_: None,
+        )
+        with patch(
+            "sglang.srt.mem_cache.hybrid_cache.hybrid_cache_controller._finish_op_trace"
+        ) as finish_trace:
+            hit_count = HybridCacheController._sync_prefetch_hit_query(
+                controller, operation, 0
+            )
+        self.assertEqual(hit_count, 0)
+        finish_trace.assert_called_once_with(operation)
+
     def test_stack_accepts_dsv4_full_and_swa_sidecars(self):
         validate_buffer_only_stack(
             sidecar_pool_specs=self._dsv4_specs(),
