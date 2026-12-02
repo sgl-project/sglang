@@ -452,7 +452,8 @@ class TestStepBuilds(CustomTestCase):
         min_tokens=0,
         stop_ids=None,
         eos_id=2,
-        mask_mode=None,
+        sampling_logprobs=False,
+        sampling_mask=False,
     ):
         req = MagicMock()
         req.sampling_params.top_k = top_k
@@ -464,19 +465,19 @@ class TestStepBuilds(CustomTestCase):
         req.sampling_params.custom_params = None
         req.custom_logit_processor = None
         req.grammar = None
-        req.return_sampling_mask = mask_mode is not None
-        req.sampling_logprobs_mode = mask_mode
+        req.return_sampling_logprobs = sampling_logprobs
+        req.return_sampling_mask = sampling_mask
+        req.captures_sampling = sampling_logprobs or sampling_mask
         req.tokenizer.additional_stop_token_ids = None
         req.tokenizer.eos_token_id = eos_id
         return req
 
     def test_mask_rows(self):
-        """Mask rows index the batch; support rows index the mask rows."""
         reqs = [
             self._make_req(top_k=5),
-            self._make_req(top_k=7, mask_mode="full"),
-            self._make_req(top_k=50, mask_mode="support"),
-            self._make_req(top_k=3, mask_mode="support"),
+            self._make_req(top_k=7, sampling_logprobs=True),
+            self._make_req(top_k=50, sampling_mask=True),
+            self._make_req(top_k=3, sampling_logprobs=True, sampling_mask=True),
         ]
         info = _make_info()
         info.set_launch_state(reqs, _rows(), num_prefill_rows=0)
@@ -484,7 +485,7 @@ class TestStepBuilds(CustomTestCase):
         self.assertEqual(
             info.sampling_support_logprobs_capture_indices.tolist(), [1, 2]
         )
-        self.assertEqual(info.sampling_mask_top_ks, [1, 7, 50, 3])
+        self.assertEqual(info.sampling_mask_top_ks, [1, 1, 50, 3])
 
         info.set_launch_state(reqs[:2], _rows(), num_prefill_rows=0)
         self.assertEqual(info.sampling_mask_batch_indices.tolist(), [1])

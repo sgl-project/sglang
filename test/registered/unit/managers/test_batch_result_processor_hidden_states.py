@@ -136,7 +136,7 @@ class TestPrefillEmbeddingResults(CustomTestCase):
 
 
 class TestSamplingMaskMaterialization(CustomTestCase):
-    def test_selected_and_support_modes_share_one_batch(self):
+    def test_logprob_only_and_support_rows_share_one_batch(self):
         output = LogitsProcessorOutput(
             next_token_logits=None,
             sampling_mask_output=SamplingMaskOutput(
@@ -144,29 +144,30 @@ class TestSamplingMaskMaterialization(CustomTestCase):
                 lengths=torch.tensor([2, 2]),
                 selected_logprobs=torch.tensor([-0.5, -0.25]),
                 support_logprobs=torch.tensor([[-0.25, -1.5]]),
-                statuses=torch.tensor([SamplingMaskStatus.OK, SamplingMaskStatus.OK]),
+                statuses=torch.tensor(
+                    [SamplingMaskStatus.OVERFLOW, SamplingMaskStatus.OK]
+                ),
             ),
         )
         SchedulerBatchResultProcessor.materialize_sampling_mask_output(
             reqs=[
-                SimpleNamespace(
-                    return_sampling_mask=True,
-                    sampling_logprobs_mode="selected",
-                ),
-                SimpleNamespace(
-                    return_sampling_mask=True,
-                    sampling_logprobs_mode="support",
-                ),
+                SimpleNamespace(captures_sampling=True, return_sampling_mask=x)
+                for x in (False, True)
             ],
             output=output,
         )
         self.assertEqual(
+            output.next_token_sampling_mask_status,
+            [SamplingMaskStatus.OK, SamplingMaskStatus.OK],
+        )
+        self.assertEqual(output.next_token_sampling_logprobs, [-0.5, -0.25])
+        self.assertEqual(
             [row.tolist() for row in output.next_token_sampling_mask_idx],
-            [[7, 8], [9, 10]],
+            [[], [9, 10]],
         )
         self.assertEqual(
-            [row.tolist() for row in output.next_token_sampling_logprobs],
-            [[-0.5], [-0.25, -1.5]],
+            [row.tolist() for row in output.next_token_sampling_support_logprobs],
+            [[], [-0.25, -1.5]],
         )
 
 
@@ -179,7 +180,8 @@ class _PrefillReq(FakeReq):
         self.output_ids = []
         self.time_stats = Mock()
         self.return_logprob = False
-        self.return_sampling_mask = False
+        self.captures_sampling = False
+        self.is_prefill_only = False
         self.grammar = None
         self.require_reasoning = False
         self.customized_info = None
@@ -205,7 +207,7 @@ class _DecodeReq(FakeReq):
         self.finished_reason = None
         self.is_retracted = False
         self.return_logprob = False
-        self.return_sampling_mask = False
+        self.captures_sampling = False
         self.grammar = None
         self.beam_group = None
         self.time_stats = Mock()
@@ -419,7 +421,7 @@ class TestSamplingMaskStatusErrors(CustomTestCase):
         processor = _make_processor(self)
         req = _DecodeReq()
         req.output_ids = [7]
-        req.return_sampling_mask = True
+        req.captures_sampling = True
         req.multimodal_inputs = None
         req.update_finish_state = Mock()
         batch = SimpleNamespace(

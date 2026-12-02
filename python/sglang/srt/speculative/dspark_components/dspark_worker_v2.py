@@ -1331,9 +1331,11 @@ class DSparkWorkerV2(BaseSpecWorker):
                 req_pool_indices=batch.req_pool_indices,
                 accept_lens=accept.accept_lens,
             )
+        # Capture from the logits acceptance used: an adjusting stage (watermark)
+        # writes into a copy when return_logprob keeps the raw logits.
         sampling_mask_capture = SpeculativeSamplingMaskCapture.from_logits(
             sampling_info,
-            next_token_logits=logits_output.next_token_logits,
+            next_token_logits=target_logits,
             draft_input=draft_input,
             draft_token_num=self.verify_num_draft_tokens,
             bs=bs,

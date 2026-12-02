@@ -127,11 +127,11 @@ class SamplingBatchInfo:
     # The watermark rows' seeds and unfinished prefill chunks (see
     # `WatermarkPrefill`), None when no row seeds and every row commits.
     watermark_prefill: Optional[WatermarkPrefill] = None
-    # Rows of the requests that return sampling masks, and each support-mode row's
-    # index among them; None when no row has one. They limit capture to those rows.
+    # Rows of the requests whose sampling is captured, and each mask-returning
+    # row's index among them; None when no row has one. They limit capture to those rows.
     sampling_mask_batch_indices: Optional[torch.Tensor] = None
     sampling_support_logprobs_capture_indices: Optional[torch.Tensor] = None
-    # Per-row top_k of mask requests (1 elsewhere); bounds the capture width.
+    # Per-row top_k of support captures (1 elsewhere); bounds the capture width.
     sampling_mask_top_ks: Optional[List[int]] = None
 
     # The facts over the rows and the stages' inputs, built last.
@@ -205,11 +205,9 @@ class SamplingBatchInfo:
             else None
         )
 
-        mask_rows = [i for i, r in enumerate(reqs) if r.return_sampling_mask]
+        mask_rows = [i for i, r in enumerate(reqs) if r.captures_sampling]
         capture_rows = [
-            j
-            for j, i in enumerate(mask_rows)
-            if reqs[i].sampling_logprobs_mode == "support"
+            j for j, i in enumerate(mask_rows) if reqs[i].return_sampling_mask
         ]
         if mask_rows:
             # One copy for both int64 lists.
@@ -224,7 +222,12 @@ class SamplingBatchInfo:
             self.sampling_mask_batch_indices = None
             self.sampling_support_logprobs_capture_indices = None
         self.sampling_mask_top_ks = (
-            [r.sampling_params.top_k if r.return_sampling_mask else 1 for r in reqs]
+            [
+                r.sampling_params.top_k
+                if r.captures_sampling and r.return_sampling_mask
+                else 1
+                for r in reqs
+            ]
             if mask_rows
             else None
         )

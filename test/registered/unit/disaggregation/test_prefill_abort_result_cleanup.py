@@ -46,7 +46,7 @@ class _Req(FakeReq):
         self.get_mm_token_counts = Mock()
         self.release_mm_inputs_on_abort = Mock()
         self.return_logprob = False
-        self.return_sampling_mask = False
+        self.captures_sampling = False
         self.grammar = None
         self.output_ids = []
         self.origin_input_ids = list(range(100))
@@ -253,6 +253,32 @@ class TestPrefillCompleteResult(CustomTestCase):
         self.assertEqual(req.output_ids, [])
         self.assertEqual(list(scheduler.disagg_prefill_transfer_queue), [])
         req.disagg_kv_sender.mark_prefill_complete.assert_not_called()
+
+    def test_prefill_only_captured_request_skips_sampling_status_and_rows(self):
+        req = _Req(allocated=True)
+        req.to_finish = None
+        req.pending_bootstrap = False
+        req.captures_sampling = True
+        req.is_prefill_only = True
+        req.sampling_params = SimpleNamespace(max_new_tokens=0)
+        req.time_stats.set_prefill_transfer_queue_entry_time = Mock()
+        scheduler = _Scheduler()
+        scheduler.checkpoint_disagg_prefill = Mock()
+        move([req], scheduler.prefill_launched_reqs)
+
+        logits_output = SimpleNamespace(
+            sampling_mask_output=None,
+            next_token_sampling_mask_status=None,
+        )
+        result = GenerationBatchResult(
+            logits_output=logits_output,
+            next_token_ids=torch.tensor([0]),
+        )
+        scheduler.process_batch_result_disagg_prefill(_batch(req), result)
+
+        self.assertIsNone(req.finished_reason)
+        self.assertEqual(list(scheduler.disagg_prefill_transfer_queue), [req])
+        scheduler.send_kv_chunk.assert_called_once_with(req, last_chunk=True)
 
 
 if __name__ == "__main__":
