@@ -82,6 +82,9 @@ def _make_runner(*, enable_profile, profiler, num_tokens_per_bs=1, mode_name="DE
         num_tokens_per_bs=num_tokens_per_bs,
         capture_forward_mode=SimpleNamespace(name=mode_name),
         enable_profile_cuda_graph=enable_profile,
+        model_runner=SimpleNamespace(
+            on_eplb_async_capture_start=mock.Mock(name="on_eplb_async_capture_start")
+        ),
     )
     if profiler is not _UNSET:
         runner._profiler = profiler

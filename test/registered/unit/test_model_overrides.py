@@ -199,6 +199,7 @@ class TestModelOverridableWhitelist(CustomTestCase):
                     "dp_size",
                     "attn_dp_size",
                     "enable_attn_tp_input_scattered",
+                    "disable_attn_tp_gather",
                     "enable_dp_lm_head",
                     "enable_tp_lm_head_all_to_all",
                     "moe_a2a_backend",
@@ -258,6 +259,7 @@ class TestModelOverridableWhitelist(CustomTestCase):
                     "mm_feature_transport",
                     "mm_enable_dp_encoder",
                     "enable_flashmla_prefill_token_packing",
+                    "disaggregation_decode_retraction_backup",
                 }
             ),
         )
@@ -4833,10 +4835,6 @@ class TestGlm5NextAgenticMambaPool(CustomTestCase):
                 )
 
 
-if __name__ == "__main__":
-    unittest.main()
-
-
 class TestKimiK3DcpSpeculativeAttentionMode(CustomTestCase):
     """Under DCP only cutedsl_mla (the decode backend) can serve target-verify /
     draft-extend; the default "prefill" mode would route them to trtllm_mla,
@@ -4861,7 +4859,10 @@ class TestKimiK3DcpSpeculativeAttentionMode(CustomTestCase):
         for name, value in fields.items():
             setattr(args, name, value)
         # Only the DCP provider; the MoE-runner provider reads unrelated fields.
-        with patch.object(kimi_k3_module, "_require_kimi_k3_cutedsl_dcp_support"):
+        with (
+            patch.object(kimi_k3_module, "_require_kimi_k3_cutedsl_dcp_support"),
+            override_platform(is_sail=True, is_npu=False),
+        ):
             return kimi_k3_module._kimi_k3_overrides(
                 args,
                 SimpleNamespace(architectures=["KimiK3ForConditionalGeneration"]),
@@ -4906,16 +4907,10 @@ class TestKimiK31DcpOverrides(CustomTestCase):
             envs.SGLANG_OPT_USE_TOPK_V2.override(True),
             envs.SGLANG_DSA_FUSE_TOPK.override(True),
             patch("sglang.srt.utils.device.is_sail", return_value=sail),
+            override_platform(is_sail=sail, is_gfx95=False),
+            patch.object(kimi_k3_module, "resolving_view", return_value=cfg),
         ):
-            with (
-                patch.object(kimi_k3_module, "resolving_view", return_value=cfg),
-                patch.object(
-                    kimi_k3_module,
-                    "get_platform",
-                    return_value=SimpleNamespace(is_sail=sail, is_gfx95=False),
-                ),
-            ):
-                return kimi_k3_module._kimi_k31_overrides(cfg, SimpleNamespace())
+            return kimi_k3_module._kimi_k31_overrides(cfg, SimpleNamespace())
 
     def test_dflash_defaults_to_cutedsl_mla_draft_and_decode_verify(self):
         overrides = self._overrides(speculative_algorithm="DFLASH")
@@ -5220,3 +5215,7 @@ class TestKimiK31DsaBackends(CustomTestCase):
             self._resolve(dsa_decode_backend="trtllm", dcp_size=8),
             {"dsa_prefill_backend": "trtllm"},
         )
+
+
+if __name__ == "__main__":
+    unittest.main()

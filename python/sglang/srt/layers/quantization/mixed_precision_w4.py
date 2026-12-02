@@ -7,10 +7,6 @@ import torch
 from torch.nn import Module
 from torch.nn.parameter import Parameter
 
-from sglang.srt.distributed.parallel_state import (
-    get_moe_expert_parallel_rank,
-    get_moe_expert_parallel_world_size,
-)
 from sglang.srt.environ import envs
 from sglang.srt.layers.quantization.base_config import (
     FusedMoEMethodBase,
@@ -23,6 +19,7 @@ from sglang.srt.layers.quantization.unquant import (
     UnquantizedLinearMethod,
 )
 from sglang.srt.layers.utils.common import set_weight_attrs
+from sglang.srt.runtime_context import get_parallel
 from sglang.srt.utils.device import is_sail
 
 if is_sail():
@@ -290,10 +287,11 @@ class W4AInt8MoEMethod(FusedMoEMethodBase):
             use_int8_w4a8=True,
         )
 
-        ep_size = get_moe_expert_parallel_world_size()
-        ep_rank = get_moe_expert_parallel_rank()
+        parallel = get_parallel()
+        ep_size = parallel.moe_ep_size
+        ep_rank = parallel.moe_ep_rank
         local_e = layer.w13_weight.shape[0]
-        if get_moe_expert_parallel_world_size() > 1:
+        if ep_size > 1:
             local_topk_ids = torch.where(
                 topk_ids != -1,
                 topk_ids + local_e * ep_rank,
