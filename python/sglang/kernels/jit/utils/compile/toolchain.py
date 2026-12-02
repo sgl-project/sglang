@@ -13,9 +13,11 @@ and ``tvm_ffi.load_module`` for loading the result.
 
 from __future__ import annotations
 
+import glob
 import logging
 import os
 import pathlib
+import re
 import shutil
 from typing import List, Tuple
 
@@ -54,6 +56,43 @@ def cuda_home() -> str:
     return "/usr/local/cuda"
 
 
+def cuda_lib_dir(home: str) -> str:
+    """Return the subdirectory of `home` that holds libcudart.
+
+    System CUDA toolkits use ``lib64/``; the ``nvidia-*`` pip wheels use ``lib/``.
+    Falls back to ``lib64`` when neither has libcudart, so behaviour on
+    machines without CUDA (CPU CI, tests) is unchanged.
+    """
+    for name in ("lib64", "lib"):
+        path = os.path.join(home, name)
+        if glob.glob(os.path.join(glob.escape(path), "libcudart.so*")):
+            return path
+    return os.path.join(home, "lib64")
+
+
+def cudart_link_flags(home: str) -> List[str]:
+    """Flags that link libcudart from a CUDA root.
+
+    The pip wheels ship only the versioned ``libcudart.so.<N>``, so ``-lcudart``
+    cannot resolve; name the soname explicitly in that case. The soname (not a
+    patch-versioned file) keeps the flags stable across CUDA patch upgrades.
+    """
+    lib_dir = cuda_lib_dir(home)
+    flags = [f"-L{lib_dir}"]
+    if os.path.exists(os.path.join(lib_dir, "libcudart.so")):
+        return flags + ["-lcudart"]
+    names = [
+        os.path.basename(path)
+        for path in glob.glob(os.path.join(glob.escape(lib_dir), "libcudart.so.*"))
+    ]
+    sonames = [n for n in names if re.fullmatch(r"libcudart\.so\.\d+", n)]
+    if sonames:
+        return flags + [f"-l:{max(sonames, key=lambda n: int(n.rsplit('.', 1)[1]))}"]
+    if names:
+        return flags + [f"-l:{min(names, key=len)}"]
+    return flags + ["-lcudart"]
+
+
 @cache_once
 def cuda_stubs_dir() -> str:
     """Directory holding the driver stub libraries (`libcuda.so`).
@@ -63,7 +102,7 @@ def cuda_stubs_dir() -> str:
     the stub ships with the toolkit, so this path -- not a plain `-lcuda` -- is
     what makes the link resolve.
     """
-    return os.path.join(cuda_home(), "lib64", "stubs")
+    return os.path.join(cuda_lib_dir(cuda_home()), "stubs")
 
 
 @cache_once
@@ -239,7 +278,7 @@ def base_link_flags(*, with_device: bool) -> List[str]:
         ]
     if is_hip_runtime():
         return flags + [f"-L{rocm_home()}/lib", "-lamdhip64"]
-    return flags + [f"-L{cuda_home()}/lib64", "-lcudart"]
+    return flags + cudart_link_flags(cuda_home())
 
 
 def compilers() -> Tuple[str, str]:
