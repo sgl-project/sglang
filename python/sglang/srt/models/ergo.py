@@ -330,15 +330,6 @@ class ErgoMoEFeedForward(nn.Module):
         n_loc = ne // p.moe_ep_size
         self.first_local_expert_id = p.moe_ep_rank * n_loc
         self.end_local_expert_id = self.first_local_expert_id + n_loc
-        # The AITER runner keeps global expert ids and masks the experts of other
-        # ranks, while the per-expert norm indexes this rank's scale table.
-        self.keeps_global_expert_ids = get_moe_runner_backend().is_aiter()
-        if get_moe_runner_backend().is_flashinfer_mxfp4():
-            raise ValueError(
-                "Ergo non-gated relu2 experts with per-expert RMSNorm are not "
-                "supported with --moe-runner-backend flashinfer_mxfp4; use "
-                f"--moe-runner-backend deep_gemm (layer_id={lid}, rank={p.moe_ep_rank})."
-            )
         self.gate_kernel = nn.Parameter(torch.empty(ne, h, dtype=torch.bfloat16))
         self.router_bias = nn.Parameter(torch.empty(ne, dtype=torch.float32))
         tk = {"top_k": c.num_experts_per_tok, "layer_id": lid, "renormalize": True}
@@ -373,6 +364,18 @@ class ErgoMoEFeedForward(nn.Module):
             if host_weights
             else {}
         )
+        disp = self.experts.dispatcher
+        self.keeps_global_expert_ids = p.moe_ep_size > 1 and (
+            getattr(disp, "skip_local_expert_mapping", False)
+            or getattr(disp, "use_aiter_moe_runner", False)
+        )
+        if self.experts.use_flashinfer_mxfp4_moe:
+            self._derived_weight_cache_error = (
+                "Online weight updates are not supported for Ergo MXFP4 experts "
+                "with --moe-runner-backend flashinfer_mxfp4: FlashInfer repacks "
+                "weights and converts uint8 scales to shuffled FP8 views. "
+                "Use --moe-runner-backend deep_gemm for online weight updates."
+            )
         self.expert_output_norm = ErgoNormScale((ne, h))
         sh_tp = (p.shared_experts_tp_size or 1) > 1
         self.shard_shared_expert = sh_tp
