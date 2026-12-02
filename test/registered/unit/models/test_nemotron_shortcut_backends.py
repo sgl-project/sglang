@@ -1,5 +1,5 @@
-"""Nemotron Shortcut's serving setup on CPU: expert runner selection and SDSA
-backend gates."""
+"""Nemotron Shortcut's serving setup on CPU: expert runner selection, MXFP8
+CuTe-DSL expert gates, and SDSA backend gates."""
 
 import unittest
 from types import SimpleNamespace
@@ -16,10 +16,14 @@ from sglang.srt.layers.attention import sdsa_backend  # noqa: E402
 from sglang.srt.layers.attention.trtllm_mha_backend import (  # noqa: E402
     TRTLLMHAAttnBackend,
 )
+from sglang.srt.layers.moe import MoeRunnerConfig  # noqa: E402
 from sglang.srt.layers.moe.moe_runner.flashinfer_cutedsl import (  # noqa: E402
     _cutedsl_wrapper_activation_type,
 )
-from sglang.srt.layers.moe.utils import MoeRunnerBackend  # noqa: E402
+from sglang.srt.layers.moe.utils import MoeA2ABackend, MoeRunnerBackend  # noqa: E402
+from sglang.srt.layers.quantization.mxfp8_cutedsl_moe import (  # noqa: E402
+    Mxfp8CuteDslMoEMethod,
+)
 from sglang.srt.models.nemotron_shortcut import (  # noqa: E402
     _check_clamped_relu2_backend,
 )
@@ -59,6 +63,44 @@ class TestExpertActivation(CustomTestCase):
 
     def test_triton_serves_the_bf16_mtp_experts(self):
         _check_backend(MoeRunnerBackend.TRITON)
+
+
+def _mxfp8_cutedsl_method(*, serialized: bool = True) -> Mxfp8CuteDslMoEMethod:
+    method = Mxfp8CuteDslMoEMethod.__new__(Mxfp8CuteDslMoEMethod)
+    method.quant_config = SimpleNamespace(is_checkpoint_fp8_serialized=serialized)
+    return method
+
+
+class TestMxfp8CuteDsl(CustomTestCase):
+    def test_online_quantization_is_rejected(self):
+        # --quantization mxfp8 on a BF16 checkpoint leaves the experts BF16 with
+        # zero scales; the kernel would fail at the first forward.
+        method = _mxfp8_cutedsl_method(serialized=False)
+        config = MoeRunnerConfig(activation="relu2", is_gated=False)
+        with self.assertRaisesRegex(NotImplementedError, "online"):
+            method.create_moe_runner(SimpleNamespace(), config)
+
+    def test_gated_experts_are_rejected(self):
+        # Gated experts would need w13 interleaved for the kernel; serving them
+        # as stored would silently pair the wrong rows.
+        method = _mxfp8_cutedsl_method()
+        config = MoeRunnerConfig(activation="silu", is_gated=True)
+        with self.assertRaises(NotImplementedError):
+            method.create_moe_runner(SimpleNamespace(), config)
+
+    def test_a2a_dispatch_is_rejected(self):
+        # The DeepEP and NVLink dispatch paths quantize activations to NVFP4
+        # and would run them against the E4M3 weights.
+        method = _mxfp8_cutedsl_method()
+        config = MoeRunnerConfig(activation="relu2", is_gated=False)
+        with (
+            patch(
+                "sglang.srt.layers.quantization.mxfp8_cutedsl_moe.get_moe_a2a_backend",
+                return_value=MoeA2ABackend.DEEPEP,
+            ),
+            self.assertRaises(NotImplementedError),
+        ):
+            method.create_moe_runner(SimpleNamespace(), config)
 
 
 _MODULE = "sglang.srt.layers.attention.sdsa_backend"
