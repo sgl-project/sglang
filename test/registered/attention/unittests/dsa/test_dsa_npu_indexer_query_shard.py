@@ -33,6 +33,7 @@ from sglang.srt.layers.attention.dsa.dsa_npu_indexer import (
 )
 from sglang.srt.layers.attention.dsa.dsa_token_shard_layout import plan_dsa_token_shard
 from sglang.srt.model_executor.forward_mode import ForwardMode
+from sglang.srt.model_executor.runner_utils.prefill_graph import prefill_graph_scope
 from sglang.srt.runtime_context import get_parallel
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
@@ -128,6 +129,18 @@ class TestIndexerQueryShardGate(CustomTestCase):
         # More rows than the plan covers: the gathered top-k would come back
         # shorter than the query tensor.
         self.assertIsNone(_shard_for([989184], [10828], 16, 0, 10833))
+
+    def test_prefill_graph_keeps_full_topk_rows(self):
+        """A full capture bucket must not freeze a rank-local indexer layout."""
+        batch = _fake_batch([0], [512])
+        with get_parallel().override(attn_tp_size=4, attn_tp_rank=3):
+            with prefill_graph_scope(full_graph=False):
+                self.assertIsNone(_get_indexer_query_shard(batch, 512))
+            eager_shard = _get_indexer_query_shard(batch, 512)
+            self.assertIsNotNone(eager_shard)
+            with prefill_graph_scope(full_graph=False, raw_num_tokens=512):
+                self.assertIsNone(_get_indexer_query_shard(batch, 512))
+            self.assertIs(_get_indexer_query_shard(batch, 512), eager_shard)
 
 
 class TestLocalTopkWithTokenShard(CustomTestCase):
