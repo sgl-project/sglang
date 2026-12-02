@@ -798,6 +798,15 @@ class AnthropicServing:
             request_data["top_k"] = anthropic_request.top_k
         if anthropic_request.stop_sequences is not None:
             request_data["stop"] = anthropic_request.stop_sequences
+        # A final assistant turn is a prefill that the response continues.
+        last_message = openai_messages[-1] if openai_messages else None
+        if (
+            last_message is not None
+            and last_message["role"] == "assistant"
+            and last_message.get("content")
+            and not last_message.get("tool_calls")
+        ):
+            request_data["continue_final_message"] = True
 
         # Enable usage in stream so we can report it
         if anthropic_request.stream:
