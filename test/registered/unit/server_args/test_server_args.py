@@ -854,6 +854,44 @@ class TestPrepareServerArgs(CustomTestCase):
                     resolved = overrides._deepseek_moe_quant_resolution(view)
                 self.assertEqual(resolved.get("moe_runner_backend"), expected)
 
+    def test_model_override_bf16_only_backend_defaults_skipped_for_float16(self):
+        """Bug regression: model overrides (Qwen3-MoE, GLM-4-MoE, Llama 4, ...)
+        default to the flashinfer_trtllm MoE runner on SM100, whose kernels are
+        BF16 only; a block-FP8 checkpoint served with --dtype float16 crashed
+        at the first forward ("Invalid dtype of output")."""
+        from transformers import PretrainedConfig
+
+        from sglang.srt.arg_groups import overrides
+
+        def declarations():
+            return [
+                (
+                    "_qwen3_moe_overrides",
+                    {"moe_runner_backend": "flashinfer_trtllm"},
+                ),
+                (
+                    "_other",
+                    {"attention_backend": "trtllm_mla", "enable_tf32_matmul": True},
+                ),
+            ]
+
+        hf_config = PretrainedConfig(
+            architectures=["Qwen3MoeForCausalLM"], torch_dtype="bfloat16"
+        )
+        for dtype, expected in (
+            ("auto", declarations()),
+            ("bfloat16", declarations()),
+            ("float16", [("_other", {"enable_tf32_matmul": True})]),
+            ("half", [("_other", {"enable_tf32_matmul": True})]),
+        ):
+            with self.subTest(dtype=dtype):
+                self.assertEqual(
+                    overrides._drop_bf16_only_defaults_for_float16(
+                        declarations(), SimpleNamespace(dtype=dtype), hf_config
+                    ),
+                    expected,
+                )
+
     def test_megamoe_rejects_two_batch_overlap(self):
         # The fused kernel has no dispatch/combine split for the TBO ops to call.
         with override_platform(is_cuda=True, is_sm90=False, is_sm100=True):

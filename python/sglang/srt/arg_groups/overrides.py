@@ -306,7 +306,45 @@ def collect_model_override_declarations(
             declared = _invoke_provider(fn, server_args, hf_config)
             if declared:
                 declarations.append((fn.__qualname__, dict(declared)))
-    return declarations
+    return _drop_bf16_only_defaults_for_float16(declarations, server_args, hf_config)
+
+
+# Model-declared backend defaults whose kernels are BF16 (or FP8) only.
+_BF16_ONLY_BACKEND_DEFAULTS = {
+    "moe_runner_backend": "flashinfer_trtllm",
+    "attention_backend": "trtllm_mla",
+}
+
+
+def _drop_bf16_only_defaults_for_float16(
+    declarations: List[Tuple[str, Dict[str, Any]]], server_args: Any, hf_config: Any
+) -> List[Tuple[str, Dict[str, Any]]]:
+    """Keep a float16 model off the BF16-only backends a model override defaults to.
+
+    The defaults are tuned for BF16/FP8 checkpoints; under ``--dtype float16``
+    the TensorRT-LLM MoE and MLA kernels reject float16 activations at the
+    first forward, so the model keeps the generic backend selection instead.
+    """
+    if not any(
+        decl.get(key) == value
+        for _, decl in declarations
+        for key, value in _BF16_ONLY_BACKEND_DEFAULTS.items()
+    ) or not _serves_float16(hf_config, server_args):
+        return declarations
+    kept = []
+    for source, decl in declarations:
+        for key, value in _BF16_ONLY_BACKEND_DEFAULTS.items():
+            if decl.get(key) == value:
+                logger.info(
+                    "Skip the %s=%s default from %s: its kernels do not support float16.",
+                    key,
+                    value,
+                    source,
+                )
+                del decl[key]
+        if decl:
+            kept.append((source, decl))
+    return kept
 
 
 # Importing the package is what registers the per-model declarations.
