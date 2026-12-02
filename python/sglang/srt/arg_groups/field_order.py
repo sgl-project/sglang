@@ -601,5 +601,9 @@ POSITIONAL_FIELD_ORDER = (
     "_speculative_moe_runner_backend_explicitly_set",
     "speculative_dfly_block_size",
     "disable_mamba_decode_tracking",
+    "enable_fault_tolerance",
+    "fault_tolerance_on_error_strategy",
+    "fault_tolerance_timeout",
+    "fault_tolerance_pause_timeout",
 )
 # fmt: on

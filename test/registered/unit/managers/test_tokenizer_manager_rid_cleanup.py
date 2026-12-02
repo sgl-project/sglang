@@ -229,6 +229,7 @@ def _make_tokenizer_manager(case) -> TokenizerManager:
     override.install()
     case.addCleanup(override.restore)
     tm = TokenizerManager.__new__(TokenizerManager)
+    tm.fault_tolerance = None
     tm.server_args = MagicMock()
     tm.mm_processor = None
     tm._config_updates = []

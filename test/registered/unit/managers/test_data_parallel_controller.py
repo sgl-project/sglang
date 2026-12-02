@@ -22,6 +22,7 @@ from types import ModuleType, SimpleNamespace
 from unittest.mock import MagicMock, call, patch
 
 import msgspec.structs
+import zmq
 
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase, maybe_stub_sgl_kernel
@@ -332,6 +333,36 @@ class TestLocalKvHintSources(CustomTestCase):
     def test_controller_reply_is_unchanged_without_backend_sources(self):
         info = self._run_controller_process(hint_sources=[])
         self.assertNotIn("kv_hint_sources", info)
+
+
+class TestPrimaryDpAttentionAddress(CustomTestCase):
+    def test_joiner_uses_the_same_tokenizer_port_as_primary(self):
+        from sglang.srt.environ import envs
+        from sglang.srt.managers.data_parallel_controller import (
+            _primary_dp_attention_address,
+        )
+        from sglang.srt.runtime_context import get_context
+        from sglang.srt.server_args import PortArgs, ServerArgs
+
+        for dist_init_port, tokenizer_port in ((25000, 25001), (65530, 65523)):
+            dist_init_addr = f"127.0.0.1:{dist_init_port}"
+            with (
+                self.subTest(dist_init_port=dist_init_port),
+                envs.SGLANG_RUST_SERVER.override(False),
+                patch("sglang.srt.server_args.wait_port_available"),
+                get_context().override_server_args(dist_init_addr=dist_init_addr),
+            ):
+                primary = ServerArgs(
+                    model_path="dummy",
+                    dist_init_addr=dist_init_addr,
+                    attn_dp_size=2,
+                )
+                primary_ports = PortArgs.init_new(primary)
+                joiner_address = _primary_dp_attention_address()
+                self.assertEqual(joiner_address.port, tokenizer_port)
+                self.assertEqual(
+                    joiner_address.to_tcp(), primary_ports.tokenizer_ipc_name
+                )
 
 
 class TestRayAttentionDpPortArgs(CustomTestCase):
@@ -715,6 +746,22 @@ def _receive_round(*, pulled_by_rank: list, local_control: bool) -> list:
 
 
 class TestDPAttentionAbortRoute(CustomTestCase):
+    @patch(
+        "sglang.srt.managers.data_parallel_controller.is_fault_tolerance_enabled",
+        return_value=True,
+    )
+    def test_abort_skips_disconnected_peer_with_ft(self, _ft_enabled):
+        ctl = _make_controller(num_dp_ranks=3)
+        ctl.workers[1].send_pyobj.side_effect = zmq.Again()
+        abort = AbortReq(rid="victim")
+
+        ctl.send_to_all_workers(abort)
+
+        for worker in ctl.workers:
+            worker.send_pyobj.assert_called_once()
+            self.assertEqual(worker.send_pyobj.call_args.args, (abort,))
+            self.assertEqual(worker.send_pyobj.call_args.kwargs["flags"], zmq.NOBLOCK)
+
     def test_abort_is_applied_after_its_request_on_the_owner_rank(self):
         """An accepted abort for a request on DP rank 1 must reach rank 1 after the
         request, even when rank 1 drained its socket just before the request arrived."""

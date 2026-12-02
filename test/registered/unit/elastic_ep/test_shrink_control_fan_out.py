@@ -27,6 +27,7 @@ class _Tokenizer:
     )
 
     def __init__(self):
+        self.fault_tolerance = None
         self.elastic_worker_count = LAUNCH_WORKERS
         self._elastic_shrink_retiring = set()
         self._elastic_shrink_pause_event = asyncio.Event()
@@ -81,6 +82,24 @@ class TestShrinkControlFanOut(CustomTestCase):
             return await asyncio.wait_for(call, timeout=3.0)
 
         self.assertEqual(asyncio.run(body()), ["r0", "r1"])
+
+    def test_fault_shrink_collects_replies_from_noncontiguous_survivors(self):
+        async def body():
+            tm = _Tokenizer()
+            tm.fault_tolerance = SimpleNamespace(
+                routed_dp_ranks=mock.Mock(return_value=frozenset({0, 2}))
+            )
+            tm.update_control_communicator_fan_out(3)
+            self.assertEqual(set(tm.fan_outs().values()), {2})
+            comm = tm.get_internal_state_communicator
+            call = asyncio.create_task(comm(None))
+            await asyncio.sleep(0)
+            comm.handle_recv("retired", sender=1)
+            comm.handle_recv("r0", sender=0)
+            comm.handle_recv("r2", sender=2)
+            return await asyncio.wait_for(call, timeout=1)
+
+        self.assertEqual(asyncio.run(body()), ["r0", "r2"])
 
 
 if __name__ == "__main__":
