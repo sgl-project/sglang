@@ -395,6 +395,13 @@ class _MooncakeEPDispatcherImpl:
 
     def combine_b(self, hidden_states, event, hook):
         hook() if self.return_recv_hook else event.current_stream_wait()
+        if self._elastic_ep and self._elastic_state is not None:
+            buffer = self._get_buffer()
+            buffer.query_mask_buffer(self._mask_buffer)
+            rank_bound = EPBuffer.get_dispatch_ep_size()
+            self._elastic_state.active_ranks[:rank_bound].copy_(
+                1 - self._mask_buffer[:rank_bound]
+            )
         return hidden_states
 
     def _combine_core(
@@ -413,12 +420,6 @@ class _MooncakeEPDispatcherImpl:
                 async_finish=not self.return_recv_hook,
                 return_recv_hook=self.return_recv_hook,
             )
-            if self._elastic_state is not None:
-                buffer.query_mask_buffer(self._mask_buffer)
-                rank_bound = EPBuffer.get_dispatch_ep_size()
-                self._elastic_state.active_ranks[:rank_bound].copy_(
-                    1 - self._mask_buffer[:rank_bound]
-                )
         else:
             active_ranks = self._get_active_ranks()
             combined_hidden_states, event, hook = buffer.combine(
