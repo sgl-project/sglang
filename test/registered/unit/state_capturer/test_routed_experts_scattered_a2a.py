@@ -212,6 +212,13 @@ class TestOutputRankHostCache(CustomTestCase):
                 re_mod, "get_moe_a2a_backend", return_value=MoeA2ABackend(backend)
             ),
             mock.patch.object(re_mod, "is_dp_attention_enabled", return_value=True),
+            mock.patch.object(
+                re_mod,
+                "get_exec",
+                return_value=SimpleNamespace(
+                    features=SimpleNamespace(routed_experts_encoding="base64_int32")
+                ),
+            ),
             mock.patch.dict(
                 base_mod.ALLOC_MEMORY_FUNCS,
                 {"cpu": lambda dims, dtype, **_: torch.empty(dims, dtype=dtype)},

@@ -208,6 +208,17 @@ class ExecFeatures(msgspec.Struct):
         "pipeline parallelism each hop also carries the routed experts of the "
         "layers run so far, up to num_layers * top-k int32 ids per token.",
     ] = False
+    routed_experts_encoding: A[
+        str,
+        Arg(
+            help="Wire encoding of returned routed experts. `base64_int32`: raw int32 "
+            "rows in router order. `zstd`: rows sorted ascending (replay needs only the "
+            "expert set) in the narrowest dtype, laid out [layers, tokens, topk] and "
+            "zstd-compressed behind an `SGRE` header; see "
+            "sglang.srt.state_capturer.routed_experts_codec.",
+            choices=["base64_int32", "zstd"],
+        ),
+    ] = "base64_int32"
     enable_return_indexer_topk: A[
         bool,
         "Enable returning indexer topk indices of layers with indexer with responses.",
