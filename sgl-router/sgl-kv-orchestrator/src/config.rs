@@ -1,6 +1,57 @@
 use crate::session_index::SessionLimits;
 use serde::Deserialize;
 
+#[derive(Clone, Debug, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct PolicyConfig {
+    pub fallback_host_capacity_tokens: Option<u64>,
+    pub reserve_tokens: u64,
+    pub max_hard_pin_tokens: u64,
+    pub storage_read_concurrency: usize,
+    pub lead_margin_ms: u64,
+    pub prefetch_overhead_ms: u64,
+    pub demote_overhead_ms: u64,
+    pub use_hold_floor_ms: u64,
+    pub l2_loadback_tokens_per_sec: u64,
+    pub initial_prefetch_tokens_per_sec: u64,
+    pub default_wait_ms: u64,
+    pub wait_quantile: f64,
+}
+impl Default for PolicyConfig {
+    fn default() -> Self {
+        Self {
+            fallback_host_capacity_tokens: None,
+            reserve_tokens: 0,
+            max_hard_pin_tokens: 65_536,
+            storage_read_concurrency: 1,
+            lead_margin_ms: 100,
+            prefetch_overhead_ms: 20,
+            demote_overhead_ms: 40,
+            use_hold_floor_ms: 20,
+            l2_loadback_tokens_per_sec: 524_288,
+            initial_prefetch_tokens_per_sec: 32_768,
+            default_wait_ms: 5_000,
+            wait_quantile: 0.5,
+        }
+    }
+}
+impl PolicyConfig {
+    pub fn validate(&self) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            self.fallback_host_capacity_tokens.is_none_or(|n| n > 0)
+                && (1..=64).contains(&self.storage_read_concurrency)
+                && self.l2_loadback_tokens_per_sec > 0
+                && self.initial_prefetch_tokens_per_sec > 0
+                && self.default_wait_ms > 0
+                && self.default_wait_ms <= 86_400_000
+                && self.wait_quantile > 0.0
+                && self.wait_quantile < 1.0,
+            "invalid orchestration policy configuration"
+        );
+        Ok(())
+    }
+}
+
 #[derive(Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct OrchestrationConfig {
@@ -16,6 +67,8 @@ pub struct OrchestrationConfig {
     pub poll_ms: u64,
     pub operation_ttl_ms: u64,
     pub limits: SessionLimits,
+    #[serde(default)]
+    pub policy: Option<PolicyConfig>,
 }
 impl std::fmt::Debug for OrchestrationConfig {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -51,6 +104,9 @@ impl OrchestrationConfig {
             self.limits.max_identifier_bytes >= 128 && self.limits.max_identifier_bytes <= 256,
             "orchestration identifiers require 128..256 bytes"
         );
+        if let Some(policy) = &self.policy {
+            policy.validate()?;
+        }
         Ok(())
     }
 }

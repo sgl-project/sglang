@@ -95,6 +95,14 @@ pub struct ResolvedPrefix {
     pub original_end: u64,
 }
 
+pub struct BranchSnapshot<'a> {
+    pub branch_id: &'a str,
+    pub branch_revision: u64,
+    pub compatibility: &'a Compatibility,
+    pub tokens: &'a [u32],
+    pub original_end: u64,
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct IndexUsage {
     pub sessions: usize,
@@ -208,6 +216,22 @@ impl SessionIndex {
 
     pub fn session_revision(&self, task: &SessionIdentity) -> Option<u64> {
         self.sessions.get(task).map(|session| session.revision)
+    }
+
+    pub fn branch_snapshot<'a>(
+        &'a self,
+        task: &SessionIdentity,
+        branch_id: &str,
+    ) -> Option<BranchSnapshot<'a>> {
+        let session = self.sessions.get(task)?;
+        let (id, branch) = session.branches.get_key_value(branch_id)?;
+        Some(BranchSnapshot {
+            branch_id: id.as_str(),
+            branch_revision: branch.revision,
+            compatibility: &branch.material.compatibility,
+            tokens: &branch.material.tokens,
+            original_end: branch.material.original_end,
+        })
     }
 
     pub fn advance_revision(

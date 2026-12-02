@@ -31,6 +31,8 @@ use std::{
 };
 use tokio::task::JoinHandle;
 
+type DemoteOverride = (String, Vec<(u64, u64)>, Vec<String>);
+
 #[derive(Default)]
 struct EngineState {
     operations: BTreeMap<String, Value>,
@@ -48,6 +50,10 @@ struct EngineState {
     fail_release_once: bool,
     delayed_capabilities: Option<Arc<Delay>>,
     delayed_submit: Option<Arc<Delay>>,
+    capacity_reply: Option<Value>,
+    capacity_queries: usize,
+    demote_overrides: BTreeMap<Vec<u32>, DemoteOverride>,
+    demote_reasons: BTreeMap<Vec<u32>, String>,
 }
 #[derive(Default)]
 struct Delay {
@@ -142,6 +148,13 @@ fn command_now(s: &mut EngineState, body: Value) -> EngineReply {
     if context["engine_epoch"] != s.epoch {
         return error(StatusCode::CONFLICT, "stale_epoch");
     }
+    if body["kind"] == "capacity" {
+        s.capacity_queries += 1;
+        let data = s.capacity_reply.clone().unwrap_or_else(
+            || json!({"operations":{"active":0},"storage_reads":null,"protection":null}),
+        );
+        return reply(data);
+    }
     s.commands.push(body.clone());
     match body["kind"].as_str().unwrap() {
         "claim" => {
@@ -181,6 +194,31 @@ fn command_now(s: &mut EngineState, body: Value) -> EngineReply {
             let mut result = json!({"ref":{"context":context,"message_id":id,"action_id":"transfer","operation_id":format!("op-{id}")},
                 "sequence":1,"update":{"status":status,"quiescent":status!="running"},
                 "public_result":{"ready_scope":[{"coverage":{"component":"full","start_token":0,"end_token":end}}]}});
+            if action["action_type"] == "sglang.demote" {
+                let toks: Vec<u32> = serde_json::from_value(payload["target"]["token_ids"].clone())
+                    .unwrap_or_default();
+                if let Some((ov_status, reclaimed, blocked_codes)) = s.demote_overrides.get(&toks) {
+                    let reason = s.demote_reasons.get(&toks).cloned().unwrap_or_default();
+                    result["update"] =
+                        json!({"status": ov_status, "reason": reason, "quiescent": true});
+                    let rec_items: Vec<Value> = reclaimed
+                        .iter()
+                        .map(|&(st, en)| {
+                            json!({"coverage":{"component":"full","start_token":st,"end_token":en},"status":"completed"})
+                        })
+                        .collect();
+                    let blk_items: Vec<Value> = blocked_codes
+                        .iter()
+                        .map(|code| {
+                            json!({"code":code,"coverage":{"component":"full","start_token":0,"end_token":end},"status":ov_status})
+                        })
+                        .collect();
+                    result["public_result"]["preserved_scope"] =
+                        json!([{"coverage":{"component":"full","start_token":0,"end_token":end}}]);
+                    result["public_result"]["reclaimed_scope"] = json!(rec_items);
+                    result["public_result"]["blocked_scope"] = json!(blk_items);
+                }
+            }
             if pin && !s.pin_missing {
                 let claim = json!({"owner_epoch":s.epoch,"revision":payload["revision"],"active":!release,
                     "state":if release {"released"} else {"active"},"priority":payload["priority"]});
@@ -514,8 +552,7 @@ async fn passive_association_drives_lifecycle_actions_and_request_unbinding() {
             .commands
             .iter()
             .map(action)
-            .filter(|a| a["action_type"] == action_type)
-            .last()
+            .rfind(|a| a["action_type"] == action_type)
             .unwrap();
         assert_eq!(dispatched["payload"]["source"]["tier"], source);
         assert_eq!(dispatched["payload"]["destination"]["tier"], destination);
@@ -992,4 +1029,419 @@ async fn completed_request_prefetch_makes_room_at_admission() {
     })
     .await;
     router.completed(&task, "explicit").await;
+}
+
+fn policy_orchestration(cap_tokens: u64) -> OrchestrationConfig {
+    serde_json::from_value(json!({
+        "caller_id": "trusted-router",
+        "control_bearer": "test-control",
+        "queue_capacity": 32,
+        "max_operations": 64,
+        "max_workers": 4,
+        "max_engine_bytes": 1048576,
+        "rpc_timeout_ms": 1000,
+        "poll_ms": 20,
+        "operation_ttl_ms": 10000,
+        "limits": {
+            "max_sessions": 16,
+            "max_branches": 32,
+            "max_requests": 64,
+            "max_token_material_bytes": 1048576,
+            "max_claims": 32,
+            "max_intents": 64,
+            "max_identifier_bytes": 128,
+            "max_components": 8
+        },
+        "policy": {
+            "fallback_host_capacity_tokens": cap_tokens,
+            "lead_margin_ms": 20,
+            "prefetch_overhead_ms": 10,
+            "demote_overhead_ms": 10,
+            "use_hold_floor_ms": 10,
+            "initial_prefetch_tokens_per_sec": 100,
+            "l2_loadback_tokens_per_sec": 1000,
+            "default_wait_ms": 600
+        }
+    }))
+    .unwrap()
+}
+
+fn submit_actions(engine: &Engine, action_type: &str) -> Vec<Vec<u32>> {
+    engine
+        .state()
+        .commands
+        .iter()
+        .filter(|c| c["kind"] == "submit" && action(c)["action_type"] == action_type)
+        .filter_map(|c| {
+            serde_json::from_value::<Vec<u32>>(action(c)["payload"]["target"]["token_ids"].clone())
+                .ok()
+        })
+        .collect()
+}
+
+#[tokio::test]
+async fn gpu_resident_demote_deferred() {
+    let engine = Engine::start().await;
+    let toks_a = [10, 11, 12, 13];
+    let toks_b = [20, 21, 22, 23];
+    engine.state().demote_overrides.insert(
+        toks_b.to_vec(),
+        (
+            "deferred".into(),
+            vec![],
+            vec!["source_gpu_resident".into()],
+        ),
+    );
+    // Pool holds 4 tokens; A (4) + B (4) = 8 > 4.
+    let router = router_with(&[&engine], false, policy_orchestration(4)).await;
+    let task_a = task("gpu-a");
+    let task_b = task("gpu-b");
+    router.event(&task_a, "task_started", 0).await;
+    router.event(&task_b, "task_started", 0).await;
+    inference_ok(router.generate(&task_a, 1, &toks_a)).await;
+    inference_ok(router.generate(&task_b, 1, &toks_b)).await;
+
+    router
+        .api(json!({
+            "kind": "session_event", "event": "tool_wait", "task": task_a,
+            "revision": 2, "event_id": "tw-a", "expected_wait_ms": 400
+        }))
+        .await;
+    router
+        .api(json!({
+            "kind": "session_event", "event": "tool_wait", "task": task_b,
+            "revision": 2, "event_id": "tw-b", "expected_wait_ms": 2500
+        }))
+        .await;
+
+    // Router tries DEMOTE on B first (longest wait); once B reports `source_gpu_resident` (0 reclaimed),
+    // Router must NOT spin retrying DEMOTE on B and instead demote A (or fall back cleanly).
+    poll(async || {
+        let demotes = submit_actions(&engine, "sglang.demote");
+        (demotes.contains(&toks_b.to_vec()) && demotes.contains(&toks_a.to_vec())).then_some(())
+    })
+    .await;
+
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    let b_demote_count = submit_actions(&engine, "sglang.demote")
+        .into_iter()
+        .filter(|t| t == &toks_b)
+        .count();
+    assert_eq!(
+        b_demote_count, 1,
+        "GPU-resident branch B must not be retried in a tight loop"
+    );
+}
+
+#[tokio::test]
+async fn partial_demote_reclamation() {
+    let engine = Engine::start().await;
+    let toks_1 = [1, 1, 1, 1];
+    let toks_2 = [2, 2, 2, 2];
+    let toks_3 = [3, 3, 3, 3];
+    // S3 (4 tokens) only reclaims its 2-token leaf `[2..4]` due to `structural_dependency`!
+    engine.state().demote_overrides.insert(
+        toks_3.to_vec(),
+        (
+            "partial".into(),
+            vec![(2, 4)],
+            vec!["structural_dependency".into()],
+        ),
+    );
+    // Pool capacity = 8 tokens. S1 (4) + S2 (4) + S3 (4) = 12 tokens => deficit = 4 tokens!
+    let router = router_with(&[&engine], false, policy_orchestration(8)).await;
+    let s1 = task("part-1");
+    let s2 = task("part-2");
+    let s3 = task("part-3");
+    for s in [&s1, &s2, &s3] {
+        router.event(s, "task_started", 0).await;
+    }
+    // S1 (4 tokens <= 8) and S2 (4 + 4 = 8 <= 8) fit in host without eviction.
+    inference_ok(router.generate(&s1, 1, &toks_1)).await;
+    router
+        .api(json!({"kind":"session_event","event":"tool_wait","task":s1,"revision":2,"event_id":"w1","expected_wait_ms":800}))
+        .await;
+    inference_ok(router.generate(&s2, 1, &toks_2)).await;
+    router
+        .api(json!({"kind":"session_event","event":"tool_wait","task":s2,"revision":2,"event_id":"w2","expected_wait_ms":2000}))
+        .await;
+    // Now S3 arrives (4 + 4 + 4 = 12 > 8 => deficit = 4 tokens).
+    inference_ok(router.generate(&s3, 1, &toks_3)).await;
+    router
+        .api(json!({"kind":"session_event","event":"tool_wait","task":s3,"revision":2,"event_id":"w3","expected_wait_ms":4000}))
+        .await;
+
+    // Because S3 only freed 2 of the 4 needed tokens, Router MUST continue and also demote S2,
+    // while keeping urgent S1 pinned in host!
+    poll(async || {
+        let demotes = submit_actions(&engine, "sglang.demote");
+        (demotes.contains(&toks_3.to_vec()) && demotes.contains(&toks_2.to_vec())).then_some(())
+    })
+    .await;
+    let demotes = submit_actions(&engine, "sglang.demote");
+    assert!(
+        !demotes.contains(&toks_1.to_vec()),
+        "urgent S1 must remain retained in host"
+    );
+}
+
+#[tokio::test]
+async fn stale_prefetch_after_resume() {
+    let engine = Engine::start().await;
+    let toks_fast = [5, 6, 7, 8];
+    let toks_slow = [9, 10, 11, 12];
+    let router = router_with(&[&engine], false, policy_orchestration(4)).await;
+    let fast = task("fast-s");
+    let slow = task("slow-s");
+    router.event(&fast, "task_started", 0).await;
+    router.event(&slow, "task_started", 0).await;
+    inference_ok(router.generate(&fast, 1, &toks_fast)).await;
+    inference_ok(router.generate(&slow, 1, &toks_slow)).await;
+
+    router
+        .api(json!({"kind":"session_event","event":"tool_wait","task":fast,"revision":2,"event_id":"wf","expected_wait_ms":150}))
+        .await;
+    router
+        .api(json!({"kind":"session_event","event":"tool_wait","task":slow,"revision":2,"event_id":"ws","expected_wait_ms":600}))
+        .await;
+
+    // Wait for `slow` to be demoted (which arms a deferred JIT prefetch around ~450ms).
+    poll(async || {
+        submit_actions(&engine, "sglang.demote")
+            .contains(&toks_slow.to_vec())
+            .then_some(())
+    })
+    .await;
+
+    // Before the deferred prefetch fires, `slow` resumes early with an updated branch prefix!
+    let updated_slow = [9, 10, 11, 12, 13, 14];
+    inference_ok(router.generate(&slow, 3, &updated_slow)).await;
+
+    // Wait well past the 600ms window and verify the disarmed timer never prefetched `toks_slow`!
+    tokio::time::sleep(Duration::from_millis(650)).await;
+    let prefetches = submit_actions(&engine, "sglang.prefetch");
+    assert!(
+        !prefetches.contains(&toks_slow.to_vec()),
+        "stale deferred prefetch must not fire after branch resumed and advanced revision"
+    );
+}
+
+#[tokio::test]
+async fn marginal_retention_demotes_and_jit_prefetches_with_learned_tool_waits() {
+    let engine = Engine::start().await;
+    // Live `capacity` RPC advertises 4 total host tokens.
+    engine.state().capacity_reply = Some(json!({
+        "operations": {"active": 0},
+        "storage_reads": {
+            "native_host_capacity_tokens": 4,
+            "native_host_available_tokens": 4,
+            "native_loaded_tokens": 0,
+            "native_restore_seconds": 0.0
+        },
+        "protection": {"active_claims": 0, "protected_tokens": 0}
+    }));
+
+    let router = router_with(&[&engine], false, policy_orchestration(4)).await;
+    let learner = task("learner");
+    router.event(&learner, "task_started", 0).await;
+
+    // Train `"tool_name": "web_crawl"` with two ~380ms observed tool waits (no `expected_wait_ms`!).
+    for turn in 0..2u64 {
+        let base_rev = turn * 2 + 1;
+        inference_ok(router.generate(&learner, base_rev, &[31, 32, 33, 34])).await;
+        router
+            .api(json!({
+                "kind": "session_event", "event": "tool_wait", "task": learner,
+                "revision": base_rev + 1, "event_id": format!("learn-{turn}"),
+                "tool_name": "web_crawl"
+            }))
+            .await;
+        tokio::time::sleep(Duration::from_millis(380)).await;
+    }
+    // Complete the 2nd observed interval.
+    inference_ok(router.generate(&learner, 5, &[31, 32, 33, 34])).await;
+
+    // Now introduce a competing urgent session `urgent` (`expected_wait_ms = 120ms`) and set live free=0!
+    let urgent = task("urgent");
+    router.event(&urgent, "task_started", 0).await;
+    inference_ok(router.generate(&urgent, 1, &[41, 42, 43, 44])).await;
+    engine.state().capacity_reply = Some(json!({
+        "operations": {"active": 0},
+        "storage_reads": {
+            "native_host_capacity_tokens": 4,
+            "native_host_available_tokens": 0,
+            "native_loaded_tokens": 4,
+            "native_restore_seconds": 0.04
+        },
+        "protection": {"active_claims": 0, "protected_tokens": 0}
+    }));
+
+    router
+        .api(json!({
+            "kind": "session_event", "event": "tool_wait", "task": urgent,
+            "revision": 2, "event_id": "u-wait", "expected_wait_ms": 120
+        }))
+        .await;
+    // `learner` enters `tool_wait` ONLY passing `"tool_name": "web_crawl"` (predicted ~380ms > 120ms)!
+    router
+        .api(json!({
+            "kind": "session_event", "event": "tool_wait", "task": learner,
+            "revision": 6, "event_id": "l-wait", "tool_name": "web_crawl"
+        }))
+        .await;
+
+    // 1. `learner` (predicted ~380ms) is demoted while `urgent` (120ms) is kept with PIN.
+    poll(async || {
+        submit_actions(&engine, "sglang.demote")
+            .contains(&vec![31, 32, 33, 34])
+            .then_some(())
+    })
+    .await;
+
+    // Simulate `urgent` finishing and freeing the 4 host tokens on the Engine so `learner`'s
+    // timed JIT prefetch has room before ~380ms!
+    engine.state().capacity_reply = Some(json!({
+        "operations": {"active": 0},
+        "storage_reads": {
+            "native_host_capacity_tokens": 4,
+            "native_host_available_tokens": 4,
+            "native_loaded_tokens": 4,
+            "native_restore_seconds": 0.04
+        },
+        "protection": {"active_claims": 0, "protected_tokens": 0}
+    }));
+
+    // 2. Router automatically fires timed `sglang.prefetch` for `learner` using learned wait time!
+    poll(async || {
+        submit_actions(&engine, "sglang.prefetch")
+            .contains(&vec![31, 32, 33, 34])
+            .then_some(())
+    })
+    .await;
+    assert!(engine.state().capacity_queries >= 1);
+}
+
+#[tokio::test]
+async fn gpu_unpublished_demote_backs_off_without_prefetching() {
+    let engine = Engine::start().await;
+    let toks_a = [61, 62, 63, 64];
+    let toks_b = [71, 72, 73, 74];
+    engine
+        .state()
+        .demote_overrides
+        .insert(toks_b.to_vec(), ("missing".into(), vec![], vec![]));
+    engine
+        .state()
+        .demote_reasons
+        .insert(toks_b.to_vec(), "Host source is not fully published".into());
+
+    let router = router_with(&[&engine], false, policy_orchestration(4)).await;
+    let task_a = task("unpub-a");
+    let task_b = task("unpub-b");
+    router.event(&task_a, "task_started", 0).await;
+    router.event(&task_b, "task_started", 0).await;
+    inference_ok(router.generate(&task_a, 1, &toks_a)).await;
+    inference_ok(router.generate(&task_b, 1, &toks_b)).await;
+
+    router
+        .api(json!({
+            "kind": "session_event", "event": "tool_wait", "task": task_a,
+            "revision": 2, "event_id": "tw-a", "expected_wait_ms": 400
+        }))
+        .await;
+    router
+        .api(json!({
+            "kind": "session_event", "event": "tool_wait", "task": task_b,
+            "revision": 2, "event_id": "tw-b", "expected_wait_ms": 2500
+        }))
+        .await;
+
+    // Router tries DEMOTE on B; seeing `"Host source is not fully published"`, it treats B as
+    // GPU-L1-only (backing off 400ms, keeping host residency intact so no bogus PREFETCH fires,
+    // and NOT unnecessarily evicting Host-L2 branch A which now fits within capacity = 4).
+    poll(async || {
+        submit_actions(&engine, "sglang.demote")
+            .contains(&toks_b.to_vec())
+            .then_some(())
+    })
+    .await;
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    assert!(
+        !submit_actions(&engine, "sglang.prefetch").contains(&toks_b.to_vec()),
+        "GPU-unpublished branch B must not be misclassified as cold L3 and prefetched"
+    );
+    assert!(
+        !submit_actions(&engine, "sglang.demote").contains(&toks_a.to_vec()),
+        "Host-L2 branch A fits once GPU-unpublished B is excluded from Host L2 occupancy"
+    );
+    let b_demotes = submit_actions(&engine, "sglang.demote")
+        .into_iter()
+        .filter(|t| t == &toks_b)
+        .count();
+    assert_eq!(
+        b_demotes, 1,
+        "GPU-unpublished branch B must back off instead of retrying demote in a tight loop"
+    );
+}
+
+#[tokio::test]
+async fn lazy_eviction_unpins_and_jit_prefetches_when_headroom_exists() {
+    let engine = Engine::start().await;
+    let toks_cold = [81, 82, 83, 84];
+    let toks_slow = [91, 92, 93, 94];
+    // Live capacity reports 2 free host tokens (> reserve=0 => lazy_eviction=true),
+    // which is too small for the 4-token cold branch while `slow` (4 tokens) stays kept.
+    engine.state().capacity_reply = Some(json!({
+        "operations": {"active": 0},
+        "storage_reads": {
+            "native_host_capacity_tokens": 8,
+            "native_host_available_tokens": 2,
+            "native_loaded_tokens": 4,
+            "native_restore_seconds": 0.04
+        },
+        "protection": {"active_claims": 0, "protected_tokens": 0}
+    }));
+
+    let router = router_with(&[&engine], false, policy_orchestration(8)).await;
+    let cold = task("lazy-cold");
+    let slow = task("lazy-slow");
+    router.event(&cold, "task_started", 0).await;
+    router.event(&slow, "task_started", 0).await;
+    inference_ok(router.generate(&cold, 1, &toks_cold)).await;
+    inference_ok(router.generate(&slow, 1, &toks_slow)).await;
+
+    // First, put `slow` into tool_wait so it acquires a host PIN while live headroom > reserve.
+    router
+        .api(json!({
+            "kind": "session_event", "event": "tool_wait", "task": slow,
+            "revision": 2, "event_id": "tw-slow", "expected_wait_ms": 420
+        }))
+        .await;
+    poll(async || {
+        submit_actions(&engine, "sglang.pin")
+            .contains(&toks_slow.to_vec())
+            .then_some(())
+    })
+    .await;
+
+    // Now `cold` enters tool_wait and is evicted from host (`pin_missing`), needing 4 tokens > 2 free.
+    // With `lazy_eviction = true`, `slow` is unpinned (no eager `sglang.demote`) and JIT-prefetched.
+    engine.state().pin_missing = true;
+    router
+        .api(json!({
+            "kind": "session_event", "event": "tool_wait", "task": cold,
+            "revision": 2, "event_id": "tw-cold", "expected_wait_ms": 180
+        }))
+        .await;
+
+    poll(async || {
+        let prefetches = submit_actions(&engine, "sglang.prefetch");
+        (prefetches.contains(&toks_cold.to_vec()) && prefetches.contains(&toks_slow.to_vec()))
+            .then_some(())
+    })
+    .await;
+    assert!(
+        !submit_actions(&engine, "sglang.demote").contains(&toks_slow.to_vec()),
+        "lazy_eviction must not submit eager sglang.demote when live headroom exceeds reserve"
+    );
 }

@@ -9,6 +9,46 @@ use reqwest::{header::HeaderValue, Client};
 use serde_json::{json, Value};
 use std::time::Duration;
 
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct CapacitySnapshot {
+    pub host_capacity_tokens: Option<u64>,
+    pub host_available_tokens: Option<u64>,
+    pub active_read_jobs: u64,
+    pub queued_read_jobs: u64,
+    pub inflight_read_tokens: u64,
+    pub admission_held_tokens: u64,
+    pub cumulative_loaded_tokens: Option<u64>,
+    pub cumulative_restore_seconds: Option<f64>,
+    pub cumulative_queue_seconds: Option<f64>,
+    pub cumulative_jobs_started: Option<u64>,
+    pub protected_tokens: u64,
+}
+
+impl CapacitySnapshot {
+    pub fn parse(value: &Value) -> Self {
+        let reads = &value["storage_reads"];
+        let host_pool = &value["host_pool"];
+        let protection = &value["protection"];
+        Self {
+            host_capacity_tokens: reads["native_host_capacity_tokens"]
+                .as_u64()
+                .or_else(|| host_pool["capacity_tokens"].as_u64()),
+            host_available_tokens: reads["native_host_available_tokens"]
+                .as_u64()
+                .or_else(|| host_pool["available_tokens"].as_u64()),
+            active_read_jobs: reads["native_active_jobs"].as_u64().unwrap_or(0),
+            queued_read_jobs: reads["native_queued_jobs"].as_u64().unwrap_or(0),
+            inflight_read_tokens: reads["native_inflight_tokens"].as_u64().unwrap_or(0),
+            admission_held_tokens: reads["native_admission_held_tokens"].as_u64().unwrap_or(0),
+            cumulative_loaded_tokens: reads["native_loaded_tokens"].as_u64(),
+            cumulative_restore_seconds: reads["native_restore_seconds"].as_f64(),
+            cumulative_queue_seconds: reads["native_queue_seconds"].as_f64(),
+            cumulative_jobs_started: reads["native_jobs_started"].as_u64(),
+            protected_tokens: protection["protected_tokens"].as_u64().unwrap_or(0),
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct Capabilities {
     pub engine_id: String,
@@ -16,6 +56,7 @@ pub struct Capabilities {
     pub compatibility: Compatibility,
     pub public: std::sync::Arc<Value>,
     pub generation: Option<u64>,
+    pub host_capacity_tokens: Option<u64>,
 }
 impl Capabilities {
     pub fn parse(value: Value) -> Result<Self, String> {
@@ -51,6 +92,9 @@ impl Capabilities {
                 .ok_or("epoch absent")?
                 .into(),
             generation: value["executor"]["cache_generation"].as_u64(),
+            host_capacity_tokens: public["host_capacity_tokens"]
+                .as_u64()
+                .or_else(|| value["executor"]["host_capacity_tokens"].as_u64()),
             compatibility,
             public: public.into(),
         })
@@ -160,6 +204,12 @@ impl EngineClient {
     }
     pub async fn capabilities(&self, url: &str) -> Result<Capabilities, String> {
         Capabilities::parse(self.request(url, None).await?)
+    }
+    pub async fn capacity(&self, url: &str, context: &Value) -> Result<CapacitySnapshot, String> {
+        let reply = self
+            .request(url, Some(&json!({"kind": "capacity", "context": context})))
+            .await?;
+        Ok(CapacitySnapshot::parse(&reply))
     }
     pub async fn command(&self, url: &str, body: &Value) -> Result<Value, String> {
         self.request(url, Some(body)).await

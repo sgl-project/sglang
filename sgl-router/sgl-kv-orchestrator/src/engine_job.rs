@@ -145,6 +145,10 @@ impl Job {
         self.done() || (!self.cancel_requested && self.receipt["update"]["quiescent"] == true)
     }
 
+    pub fn receipt(&self) -> &Value {
+        self.receipt.as_ref()
+    }
+
     pub async fn advance(&mut self, client: &EngineClient, caller: &str) -> Result<(), String> {
         let context = self.caps.context(caller);
         if !self.attempted

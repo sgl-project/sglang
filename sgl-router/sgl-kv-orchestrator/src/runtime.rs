@@ -1,8 +1,9 @@
 use crate::{
-    client::{Capabilities, EngineClient},
+    client::{Capabilities, CapacitySnapshot, EngineClient},
     engine_job::Job,
     ingress::{KvContext, Message},
     models::{PrefixTarget, SessionIdentity},
+    policy::Policy,
     protocol::{validate_action_payload, ACTION_VERSION, MAX_INTEGER, MAX_SCOPE_TOKENS},
     session_index::{Association, RequestIdentity, SessionIndex},
     OrchestrationConfig,
@@ -78,6 +79,23 @@ fn validate_input(value: &Value) -> Result<(), String> {
     {
         return Err("ttl_ms requires an integer in 0..86400000".into());
     }
+    if value
+        .get("expected_wait_ms")
+        .filter(|v| !v.is_null())
+        .is_some_and(|v| v.as_u64().is_none_or(|n| n > MAX_TIME_MS))
+    {
+        return Err("expected_wait_ms requires an integer in 0..86400000".into());
+    }
+    if value
+        .get("tool_name")
+        .filter(|v| !v.is_null())
+        .is_some_and(|v| {
+            v.as_str()
+                .is_none_or(|s| s.is_empty() || s.chars().count() > 256)
+        })
+    {
+        return Err("invalid tool_name".into());
+    }
     if value.get("delay_ms").is_some() {
         return Err("send prepare when the prefetch should start".into());
     }
@@ -129,22 +147,23 @@ fn validate_input(value: &Value) -> Result<(), String> {
     Ok(())
 }
 
-#[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
-struct IntentId {
-    task: SessionIdentity,
-    id: String,
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) struct IntentId {
+    pub task: SessionIdentity,
+    pub id: String,
 }
 
-struct Intent {
-    fingerprint: String,
-    snapshot_revision: u64,
-    known_scope: Vec<Value>,
-    admission_gaps: Vec<String>,
-    jobs: Vec<Job>,
-    expires: Option<Instant>,
-    released: bool,
-    request_triggered: bool,
-    token_bytes: usize,
+pub(crate) struct Intent {
+    pub(crate) fingerprint: String,
+    pub(crate) snapshot_revision: u64,
+    pub(crate) known_scope: Vec<Value>,
+    pub(crate) admission_gaps: Vec<String>,
+    pub(crate) jobs: Vec<Job>,
+    pub(crate) expires: Option<Instant>,
+    pub(crate) released: bool,
+    pub(crate) request_triggered: bool,
+    pub(crate) policy_managed: bool,
+    pub(crate) token_bytes: usize,
 }
 
 struct EventReceipt {
@@ -161,24 +180,26 @@ struct Owner {
     discovering: bool,
 }
 
-enum Poll {
+pub(crate) enum Poll {
     Discovery(String, Result<Capabilities, String>),
+    Capacity(String, String, Result<CapacitySnapshot, String>),
     Action(IntentId, Box<Job>),
 }
 
 pub(crate) struct Actor {
-    config: OrchestrationConfig,
-    client: EngineClient,
+    pub(crate) config: OrchestrationConfig,
+    pub(crate) client: EngineClient,
     workers: Box<dyn Fn() -> Vec<String> + Send>,
     dropped_routes: Arc<AtomicU64>,
-    index: SessionIndex,
-    intents: BTreeMap<IntentId, Intent>,
+    pub(crate) index: SessionIndex,
+    pub(crate) intents: BTreeMap<IntentId, Intent>,
     events: BTreeMap<IntentId, EventReceipt>,
     owners: BTreeMap<String, Owner>,
     busy: BTreeSet<String>,
-    polls: FuturesUnordered<BoxFuture<'static, Poll>>,
+    pub(crate) polls: FuturesUnordered<BoxFuture<'static, Poll>>,
     pending: Vec<(Vec<String>, Message)>,
-    last_route: BTreeMap<SessionIdentity, (String, Instant)>,
+    pub(crate) last_route: BTreeMap<SessionIdentity, (String, Instant)>,
+    pub(crate) policy: Option<Policy>,
     job_counter: u64,
     instance: String,
 }
@@ -190,6 +211,7 @@ impl Actor {
         auth: Option<HeaderValue>,
         dropped_routes: Arc<AtomicU64>,
     ) -> Self {
+        let policy = config.policy.clone().map(Policy::new);
         Self {
             client: EngineClient::new(config.rpc_timeout_ms, config.max_engine_bytes, auth),
             index: SessionIndex::new(config.limits.clone()),
@@ -203,6 +225,7 @@ impl Actor {
             polls: FuturesUnordered::new(),
             pending: Vec::new(),
             last_route: BTreeMap::new(),
+            policy,
             job_counter: 0,
             instance: format!(
                 "{:x}",
@@ -218,6 +241,7 @@ impl Actor {
         let mut tick = tokio::time::interval(Duration::from_millis(self.config.poll_ms));
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
+            let next_timer = self.next_policy_deadline();
             tokio::select! {
                 message = rx.recv() => match message {
                     Some(message) => self.receive(message),
@@ -226,6 +250,16 @@ impl Actor {
                 Some(poll) = self.polls.next(), if !self.polls.is_empty() => {
                     self.complete(poll);
                     self.resume_pending();
+                    self.reap(false);
+                    self.dispatch();
+                }
+                _ = async {
+                    match next_timer {
+                        Some(at) => tokio::time::sleep_until(at.into()).await,
+                        None => std::future::pending::<()>().await,
+                    }
+                } => {
+                    self.fire_due_policy_timers();
                     self.reap(false);
                     self.dispatch();
                 }
@@ -238,7 +272,7 @@ impl Actor {
         read_task(value.get("task").unwrap_or(value), &self.config.caller_id)
     }
 
-    fn candidates(&self, preferred: Option<&str>) -> Vec<String> {
+    pub(crate) fn candidates(&self, preferred: Option<&str>) -> Vec<String> {
         let workers = (self.workers)();
         match preferred {
             Some(url) => workers
@@ -250,7 +284,7 @@ impl Actor {
         }
     }
 
-    fn caps(&self, url: &str) -> Option<&Capabilities> {
+    pub(crate) fn caps(&self, url: &str) -> Option<&Capabilities> {
         let owner = self.owners.get(url)?;
         owner.caps.as_ref().filter(|_| owner.available)
     }
@@ -281,7 +315,8 @@ impl Actor {
                         && (matches!(
                             value["event"].as_str(),
                             Some("request_observed" | "prepare" | "resume")
-                        ) || value["event"] == "tool_wait" && value["pressure"] == true);
+                        ) || value["event"] == "tool_wait"
+                            && (value["pressure"] == true || self.policy.is_some()));
                 let new_intent = self.task(value).is_ok_and(|task| {
                     let id = value["message_id"]
                         .as_str()
@@ -370,10 +405,14 @@ impl Actor {
                     return;
                 }
                 let request = context.request();
+                let branch_id = context.branch_id.clone();
                 let associated = tokens.is_some_and(|tokens| {
                     self.record(context, original_end, tokens, salt, &worker)
                         .is_ok()
                 });
+                if associated {
+                    self.policy_on_associated(&task, &branch_id, &worker, observed_at);
+                }
                 self.changed_route(&task, &worker, observed_at);
                 if let Some(end) =
                     prefetch_end.filter(|_| associated && observed_at.elapsed() < self.ttl())
@@ -448,12 +487,18 @@ impl Actor {
                 {
                     continue;
                 }
+                let rank = |action: &str| match action {
+                    "sglang.prefetch" => 0u8,
+                    "sglang.demote" => 1,
+                    _ => 2,
+                };
                 match next.entry(job.url.clone()) {
                     std::collections::btree_map::Entry::Vacant(slot) => {
                         slot.insert((id, job));
                     }
                     std::collections::btree_map::Entry::Occupied(mut slot)
-                        if job.last_polled < slot.get().1.last_polled =>
+                        if (rank(&job.action), job.last_polled)
+                            < (rank(&slot.get().1.action), slot.get().1.last_polled) =>
                     {
                         slot.insert((id, job));
                     }
@@ -490,6 +535,9 @@ impl Actor {
                     owner.caps = Some(caps);
                 }
             }
+            Poll::Capacity(url, epoch, res) => {
+                self.policy_on_capacity(url, epoch, res);
+            }
             Poll::Action(id, job) => {
                 self.busy.remove(&job.url);
                 let Some(current) = self
@@ -522,6 +570,7 @@ impl Actor {
                             && intent.jobs.iter().all(|j| j.released_revision.is_some());
                     }
                 }
+                self.policy_on_job_updated(&id);
             }
         }
     }
@@ -541,7 +590,8 @@ impl Actor {
             }
             if intent.jobs.iter().all(Job::done) {
                 let expiry = *intent.expires.get_or_insert(now + ttl);
-                return expiry > now && !(under_pressure && intent.request_triggered);
+                return expiry > now
+                    && !(under_pressure && (intent.request_triggered || intent.policy_managed));
             }
             true
         });
@@ -551,6 +601,7 @@ impl Actor {
     }
 
     fn pump(&mut self) {
+        self.fire_due_policy_timers();
         self.reap(false);
         let workers: BTreeSet<_> = self
             .candidates(None)
@@ -566,6 +617,7 @@ impl Actor {
         for url in workers {
             self.discover(&url);
         }
+        self.reconcile_all_policy_workers();
         self.dispatch();
     }
 
@@ -691,7 +743,7 @@ impl Actor {
         }
     }
 
-    fn cancel(intent: &mut Intent) {
+    pub(crate) fn cancel(intent: &mut Intent) {
         intent.released = true;
         for job in &mut intent.jobs {
             if !job.done() {
@@ -748,6 +800,7 @@ impl Actor {
                     .index
                     .finish(task, revision, value["cascade"] == true)
                     .map_err(index_error)?;
+                self.policy_on_tasks_ended(&tasks);
                 let mut claims = BTreeSet::new();
                 let mut intents = Vec::new();
                 for ended in &tasks {
@@ -775,10 +828,11 @@ impl Actor {
             "request_observed" => {
                 let tokens: Vec<u32> = serde_json::from_value(value["input_ids"].clone())
                     .map_err(|e| e.to_string())?;
+                let branch_id: String = required_text(value, "branch_id")?.into();
                 let context = KvContext {
                     session_id: task.session_id.clone(),
                     incarnation: task.incarnation.clone(),
-                    branch_id: required_text(value, "branch_id")?.into(),
+                    branch_id: branch_id.clone(),
                     revision,
                     branch_revision: value["branch_revision"]
                         .as_u64()
@@ -794,6 +848,7 @@ impl Actor {
                     value["cache_salt"].as_str().map(str::to_owned),
                     worker,
                 )?;
+                self.policy_on_associated(task, &branch_id, worker, Instant::now());
                 self.changed_route(task, worker, Instant::now());
                 json!({"state":"associated"})
             }
@@ -801,6 +856,7 @@ impl Actor {
                 self.index
                     .forget_request(task, &read_request(value)?, revision)
                     .map_err(index_error)?;
+                self.policy_on_request_finished(task);
                 json!({"state":"request_unbound","task_state":"active"})
             }
             "tool_wait" | "prepare" | "resume" => {
@@ -812,8 +868,21 @@ impl Actor {
                     return Err("stale lifecycle revision".into());
                 }
                 let data = if event == "tool_wait" && value["pressure"] != true {
-                    json!({"state":"skipped","reason":"pressure not asserted"})
+                    if self.policy.is_some() {
+                        self.policy_handle_tool_wait(value, task)?
+                    } else {
+                        json!({"state":"skipped","reason":"pressure not asserted"})
+                    }
                 } else {
+                    self.policy_on_explicit_signal(
+                        task,
+                        &value["target"],
+                        if event == "tool_wait" {
+                            "tool_wait_pressure"
+                        } else {
+                            event
+                        },
+                    );
                     let (action, source, destination) = if event == "tool_wait" {
                         ("sglang.demote", "host", "storage")
                     } else {
@@ -860,6 +929,16 @@ impl Actor {
         value: &Value,
         key: &IntentId,
         request_end: Option<usize>,
+    ) -> Result<Value, String> {
+        self.submit_internal(value, key, request_end, false)
+    }
+
+    pub(crate) fn submit_internal(
+        &mut self,
+        value: &Value,
+        key: &IntentId,
+        request_end: Option<usize>,
+        policy_managed: bool,
     ) -> Result<Value, String> {
         let fingerprint = digest(value);
         if let Some(intent) = self.intents.get(key) {
@@ -921,6 +1000,7 @@ impl Actor {
             expires: None,
             released: false,
             request_triggered: request_end.is_some(),
+            policy_managed,
             token_bytes: 0,
         };
         let mut seen = BTreeSet::new();
