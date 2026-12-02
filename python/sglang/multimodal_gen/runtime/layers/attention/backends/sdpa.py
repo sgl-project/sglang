@@ -236,6 +236,13 @@ class SDPAImpl(AttentionImpl):
             return sdpa_kernel(_PYTORCH_DEFAULT_CUDA_SDP_BACKENDS, set_priority=True)
         return nullcontext()
 
+    def supports_graph_capture(
+        self, attn_metadata: AttentionMetadata | None = None
+    ) -> bool:
+        """Whether dense SDPA can run directly inside a device graph."""
+        del attn_metadata
+        return True
+
     def forward(
         self,
         query: torch.Tensor,

@@ -2460,11 +2460,18 @@ def _new_attention_output(q: torch.Tensor, v: torch.Tensor) -> torch.Tensor:
     return q.new_empty((*q.shape[:-1], v.shape[-1]))
 
 
+def _safe_sequence_parallel_world_size() -> int:
+    try:
+        return get_sequence_parallel_world_size()
+    except AssertionError:
+        return 1
+
+
 def _can_capture_dense_attention(attn_layer, args: tuple, kwargs: dict) -> bool:
     """Whether an attention call can execute directly inside the captured graph."""
     if (
         getattr(attn_layer, "capture_dense_attention", False)
-        and get_sequence_parallel_world_size() == 1
+        and _safe_sequence_parallel_world_size() == 1
         and kwargs.get("seq_lens") is None
         and kwargs.get("attn_mask_meta") is None
         and attn_layer.backend
@@ -2478,9 +2485,16 @@ def _can_capture_dense_attention(attn_layer, args: tuple, kwargs: dict) -> bool:
 
     if (
         current_platform.is_npu()
-        and attn_layer.backend == AttentionBackendEnum.FA
+        and attn_layer.backend
+        in (AttentionBackendEnum.FA, AttentionBackendEnum.TORCH_SDPA)
         and not isinstance(attn_layer, UlyssesAttention_VSA)
     ):
+        supports_capture = getattr(
+            getattr(attn_layer, "attn_impl", None), "supports_graph_capture", None
+        )
+        if not (callable(supports_capture) and supports_capture()):
+            return False
+
         effective_skip_sp = bool(
             getattr(attn_layer, "skip_sequence_parallel", False)
             or kwargs.get("skip_sequence_parallel_override", False)
@@ -2508,15 +2522,10 @@ def _can_capture_dense_attention(attn_layer, args: tuple, kwargs: dict) -> bool:
                 "qkv_pre_all_to_all",
             )
         )
-        supports_capture = getattr(
-            getattr(attn_layer, "attn_impl", None), "supports_graph_capture", None
-        )
         if (
-            (get_sequence_parallel_world_size() == 1 or effective_skip_sp)
+            (_safe_sequence_parallel_world_size() == 1 or effective_skip_sp)
             and not has_extra_pos_args
             and not has_dynamic_or_masked_kwargs
-            and callable(supports_capture)
-            and supports_capture()
         ):
             return True
     return False

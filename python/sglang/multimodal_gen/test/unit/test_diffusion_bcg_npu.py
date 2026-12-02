@@ -26,6 +26,9 @@ from sglang.multimodal_gen.runtime.layers.attention.backends.ascend_fa import (
     AscendFAImpl,
     AscendFAMetadata,
 )
+from sglang.multimodal_gen.runtime.layers.attention.backends.sdpa import (
+    SDPAImpl,
+)
 from sglang.multimodal_gen.runtime.layers.rotary_embedding import (
     utils as rope_utils,
 )
@@ -104,6 +107,15 @@ class TestAscendFAImplGraphCapture(unittest.TestCase):
             self.assertFalse(
                 impl.supports_graph_capture(AscendFAMetadata(precision="fp8"))
             )
+
+    def test_sdpa_impl_supports_graph_capture(self):
+        impl = SDPAImpl(
+            num_heads=4,
+            head_size=64,
+            causal=False,
+            softmax_scale=0.125,
+        )
+        self.assertTrue(impl.supports_graph_capture(None))
 
 
 class TestNPUDenseAttentionCapture(unittest.TestCase):
@@ -211,6 +223,71 @@ class TestNPUDenseAttentionCapture(unittest.TestCase):
         local = _make_attention(attn_layer.LocalAttention)
         _, local_breaks = self._run_in_bcg(local, q, q, q, mask, sp_size=1)
         self.assertEqual(local_breaks, 1)
+
+    def test_dense_sdpa_captures_on_npu_and_uninitialized_sp_is_safe(self):
+        q = torch.ones(1, 8, 2, 16)
+        sdpa_sp1 = _make_attention(
+            attn_layer.USPAttention,
+            graph_capture=True,
+            backend=AttentionBackendEnum.TORCH_SDPA,
+        )
+        out, num_breaks = self._run_in_bcg(sdpa_sp1, q, q, q, sp_size=1)
+        self.assertEqual(num_breaks, 0)
+        self.assertTrue(torch.all(out == 1))
+
+        sdpa_sp2_self = _make_attention(
+            attn_layer.USPAttention,
+            graph_capture=True,
+            skip_sp=False,
+            backend=AttentionBackendEnum.TORCH_SDPA,
+        )
+        _, sp2_self_breaks = self._run_in_bcg(sdpa_sp2_self, q, q, q, sp_size=2)
+        self.assertEqual(sp2_self_breaks, 1)
+
+        sdpa_sp2_cross = _make_attention(
+            attn_layer.USPAttention,
+            graph_capture=True,
+            skip_sp=True,
+            backend=AttentionBackendEnum.TORCH_SDPA,
+        )
+        out_cross, sp2_cross_breaks = self._run_in_bcg(
+            sdpa_sp2_cross, q, q, q, sp_size=2
+        )
+        self.assertEqual(sp2_cross_breaks, 0)
+        self.assertTrue(torch.all(out_cross == 1))
+
+        # Standalone tests without _SP initialized (e.g. test_attention_bcg_outputs)
+        # must not fail when attn_impl has no supports_graph_capture on NPU.
+        mock_attn = _make_attention(attn_layer.LocalAttention)
+        mock_attn.attn_impl = SimpleNamespace(
+            forward=lambda q, k, v, attn_metadata=None: q + 1
+        )
+        graph = bcg.BreakableCUDAGraph()
+        capture = SimpleNamespace(
+            end_current_segment=lambda: None,
+            begin_next_segment=lambda: None,
+            register_eager_call=graph._break_fns.append,
+            retain_for_replay=lambda value: value,
+        )
+        with (
+            patch.object(attn_layer, "is_in_breakable_cuda_graph", return_value=True),
+            patch.object(attn_layer.current_platform, "is_npu", return_value=True),
+            patch.object(
+                attn_layer,
+                "get_sequence_parallel_world_size",
+                side_effect=AssertionError(
+                    "sequence parallel group is not initialized"
+                ),
+            ),
+            patch.object(
+                attn_layer,
+                "get_forward_context",
+                return_value=SimpleNamespace(attn_metadata=None),
+            ),
+            bcg.use_breakable_capture_recorder(capture),
+        ):
+            mock_attn(q, q, q)
+        self.assertEqual(len(graph._break_fns), 1)
 
 
 class TestNPUBCGGatingAndDistributed(unittest.TestCase):
