@@ -1103,8 +1103,9 @@ class TestIntermediateChunkSend(CustomTestCase):
         """Under PP the loop sends a chunk before it processes the result of
         the microbatch that computed it, so that forward may still be writing
         the KV; overlap defers the send to result processing instead."""
-        for pp_size, records in ((1, False), (2, True)):
+        for pp_size, waits in ((1, False), (2, True)):
             scheduler = _EarlySendScheduler()
+            scheduler.launch_event = object()
             req = _Request(
                 prefix_len=0, extend_end=128, disagg_kv_sender=SimpleNamespace()
             )
@@ -1118,8 +1119,9 @@ class TestIntermediateChunkSend(CustomTestCase):
                 )
                 scheduler.send_kv.assert_called_once_with(req)
                 (wait_event,) = scheduler.send_wait_events
-                if records:
-                    wait_event.record.assert_called_once_with(scheduler.forward_stream)
+                if waits:
+                    # The loop's event for its newest launch: this chunk's forward.
+                    self.assertIs(wait_event, scheduler.launch_event)
                 else:
                     self.assertIsNone(wait_event)
 
