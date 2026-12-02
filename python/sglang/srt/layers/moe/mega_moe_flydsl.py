@@ -145,7 +145,9 @@ def _row_bound_kwargs(mega, run_tokens: int, mtpr: int) -> dict[str, int]:
     The route follows from the rows alone, captured or eager, and a graph bakes
     the route of its bucket's rows. So the ranks of one call must read the same
     DP counts. On a decode step the DP group replays the graph on every rank or
-    runs eagerly on every rank.
+    runs eagerly on every rank. On a prefill step the ranks replay one shared
+    bucket (prefill_graph_tolerates_sum_len), an idle rank padded to it, or all
+    run eagerly.
     A batch without a count per DP rank (a DP-local draft, a skipped MLP
     all-gather) names this rank's rows alone, so it keeps the default too.
     """

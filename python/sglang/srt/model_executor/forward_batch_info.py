@@ -56,6 +56,7 @@ from sglang.srt.kv_canary.req_to_expected_token_ids_manager import (
 )
 from sglang.srt.layers.dp_attention import (
     DpPaddingMode,
+    aiter_megamoe_routes_by_dp_rows,
     dp_slot_in,
     set_dp_buffer_len_from_batch,
     set_is_extend_in_batch,
@@ -331,12 +332,18 @@ def prefill_graph_tolerates_sum_len() -> bool:
 
     The graph body is captured with MAX_LEN geometry, so a graph that recorded
     a DP gather/scatter only replays correctly when every rank uses one bucket.
+    So does a graph of aiter MegaMoEv2: it bakes the route of its bucket's rows,
+    and ranks replaying different buckets would enter one call on different
+    routes.
     """
     from sglang.srt.layers.attention.dsa.utils import is_dsa_enable_prefill_cp
     from sglang.srt.layers.cp.utils import is_mla_cp_enabled
     from sglang.srt.layers.moe.utils import get_moe_a2a_backend
 
-    if not get_moe_a2a_backend().is_megamoe():
+    moe_a2a_backend = get_moe_a2a_backend()
+    if not moe_a2a_backend.is_megamoe():
+        return False
+    if aiter_megamoe_routes_by_dp_rows(moe_a2a_backend):
         return False
     if get_flags().dp.prefill_graph_has_dp_gather:
         return False
