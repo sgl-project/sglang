@@ -4,6 +4,7 @@ import asyncio
 import concurrent.futures
 import dataclasses
 import logging
+import queue
 import threading
 import time
 from collections import defaultdict
@@ -954,12 +955,62 @@ class CommonKVManager(BaseKVManager):
             failure_reason="Prefill bootstrap failed" if failed else None,
         )
 
+    def _enqueue_bootstrap_notification(
+        self, room: int, notification: BootstrapNotification
+    ) -> None:
+        if notification is None:
+            return
+        q = getattr(self, "_bootstrap_notify_queue", None)
+        if q is None:
+            lock = getattr(self, "_bootstrap_notify_init_lock", None)
+            if lock is None:
+                lock = threading.Lock()
+                self._bootstrap_notify_init_lock = lock
+            with lock:
+                q = getattr(self, "_bootstrap_notify_queue", None)
+                if q is None:
+                    q = queue.Queue()
+                    self._bootstrap_notify_queue = q
+
+                    def _notify_worker():
+                        while True:
+                            item = q.get()
+                            try:
+                                if item is None:
+                                    return
+                                r_id, notif = item
+                                self._notify_bootstrap(r_id, notif)
+                            except Exception as e:
+                                logger.warning(
+                                    f"Failed to send async bootstrap notification: {e}"
+                                )
+                            finally:
+                                q.task_done()
+
+                    t = threading.Thread(
+                        target=_notify_worker,
+                        name="BootstrapNotifyWorker",
+                        daemon=True,
+                    )
+                    t.start()
+                    self._bootstrap_notify_thread = t
+        q.put((room, notification))
+
+    def close_bootstrap_notify_worker(self, timeout: float = 2.0) -> None:
+        """Stop the async bootstrap notification worker if started."""
+        q = getattr(self, "_bootstrap_notify_queue", None)
+        t = getattr(self, "_bootstrap_notify_thread", None)
+        if q is not None and t is not None and t.is_alive():
+            q.put(None)
+            t.join(timeout=timeout)
+        self._bootstrap_notify_queue = None
+        self._bootstrap_notify_thread = None
+
     def fail_before_sender(self, room: int) -> None:
         """Wake decode even if encoder failure precedes its subscription."""
         assert self.deferred_bootstrap is not None
-        self._notify_bootstrap(
-            room, self.deferred_bootstrap.fail(room, unowned_only=True)
-        )
+        notification = self.deferred_bootstrap.fail(room, unowned_only=True)
+        self._enqueue_bootstrap_notification(room, notification)
 
     def _handle_bootstrap_message(self, msg: List[bytes]) -> bool:
         if self.deferred_bootstrap is None or not msg:

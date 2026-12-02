@@ -184,7 +184,7 @@ class SchedulerOutputStreamer:
     def build_request_stats(self, req: Req) -> RequestOutputStats:
         image_tokens, audio_tokens, video_tokens = req.get_mm_token_counts()
         return RequestOutputStats(
-            prompt_tokens=len(req.origin_input_ids),
+            prompt_tokens=len(req.origin_input_ids or ()),
             cached_tokens=req.cached_tokens,
             cached_tokens_details=self.get_cached_tokens_details(req),
             retraction_count=req.retraction_count,

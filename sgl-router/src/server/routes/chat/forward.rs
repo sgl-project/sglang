@@ -348,7 +348,9 @@ async fn dispatch<T: Transport>(
     let wait_for_prefill = ctx.config.proxy.stream_after_prefill || request.merges_input_logprobs;
     let dispatch = async {
         match prefill_task {
-            Some((task, prefill)) => forward_pd(task, prefill, response, wait_for_prefill).await,
+            Some((task, prefill)) => {
+                forward_pd::<T>(task, prefill, response, wait_for_prefill).await
+            }
             None => (response.await, None, None),
         }
     };
@@ -944,13 +946,15 @@ struct Blame {
 /// Returns decode's response as soon as decode answers, or with
 /// `wait_for_prefill` once prefill also completes, unless prefill fails
 /// first; then prefill's failure is returned along with the blamed prefill.
-/// Prefill's body comes along when prefill completed before the return.
-async fn forward_pd<R>(
-    mut task: tokio::task::JoinHandle<PrefillOutcome<R>>,
+/// If decode fails first while prefill is still running, holds decode's failure
+/// until prefill resolves so a prefill client error (e.g. encoder 400) is not
+/// masked as a retryable decode 500.
+async fn forward_pd<T: Transport>(
+    mut task: tokio::task::JoinHandle<PrefillOutcome<T::Response>>,
     prefill: Arc<Worker>,
-    decode: impl Future<Output = Result<R, ApiError>>,
+    decode: impl Future<Output = Result<T::Response, ApiError>>,
     wait_for_prefill: bool,
-) -> (Result<R, ApiError>, Option<Blame>, Option<Bytes>) {
+) -> (Result<T::Response, ApiError>, Option<Blame>, Option<Bytes>) {
     // Set on decode's first poll, which is where `forward_to_response_worker`
     // begins and the request reaches the worker. Read from the same task, so
     // `Relaxed` needs no ordering beyond what the select already gives.
@@ -976,11 +980,18 @@ async fn forward_pd<R>(
                     None => (decode.await, None, body),
                 },
                 Ok(PrefillOutcome::Failed(failure)) => (failure, blame(prefill), None),
-                Err(_) => (Err(ApiError::PrefillFailed { status: None }), blame(prefill), None),
+                Err(_) => match held {
+                    Some(response) => (response, None, None),
+                    None => (Err(ApiError::PrefillFailed { status: None }), blame(prefill), None),
+                },
             },
             // Dropping the handle leaves prefill running.
             response = &mut decode, if held.is_none() => {
-                if !wait_for_prefill {
+                let decode_failed = matches!(
+                    dispatch_outcome::<T>(&response),
+                    RequestOutcome::Error | RequestOutcome::Backpressure
+                );
+                if !wait_for_prefill && !decode_failed {
                     return (response, None, None);
                 }
                 held = Some(response);
@@ -1257,11 +1268,39 @@ mod tests {
             });
             let decode = async { Ok(Response::new(Body::empty())) };
             let (response, blame, body) =
-                forward_pd(task, Arc::clone(&prefill), decode, wait).await;
+                forward_pd::<Http>(task, Arc::clone(&prefill), decode, wait).await;
             assert!(response.is_ok() && blame.is_none());
             assert_eq!(done.load(Ordering::SeqCst), wait);
             assert_eq!(body, wait.then(|| Bytes::from_static(b"p")));
         }
+    }
+
+    #[tokio::test]
+    async fn decode_500_first_waits_for_prefill_400_client_error() {
+        let prefill = Arc::new(Worker::new(WorkerSpec {
+            mode: WorkerMode::Prefill,
+            ..Default::default()
+        }));
+        let task = tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            let mut bad = Response::new(Body::from("bad image"));
+            *bad.status_mut() = axum::http::StatusCode::BAD_REQUEST;
+            PrefillOutcome::Failed(Ok(bad))
+        });
+        let decode = async {
+            let mut err = Response::new(Body::from("bootstrap failed"));
+            *err.status_mut() = axum::http::StatusCode::INTERNAL_SERVER_ERROR;
+            Ok(err)
+        };
+        let (response, blame, _body) =
+            forward_pd::<Http>(task, Arc::clone(&prefill), decode, false).await;
+        let resp = response.unwrap();
+        assert_eq!(resp.status(), axum::http::StatusCode::BAD_REQUEST);
+        assert!(blame.is_some());
+        assert!(matches!(
+            dispatch_outcome::<Http>(&Ok(resp)),
+            RequestOutcome::ClientError
+        ));
     }
 
     fn sse(events: &[&str]) -> Result<Response<Body>, ApiError> {

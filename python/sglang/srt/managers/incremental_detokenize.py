@@ -88,6 +88,8 @@ def build_detokenize_header(
     req: Req, *, output_prefix_len: int = 0
 ) -> DetokenizeHeader:
     prompt_ids = req.origin_input_ids_unpadded
+    if prompt_ids is None:
+        prompt_ids = array("q")
     surr_offset = max(len(prompt_ids) - PROMPT_TAIL_LEN, 0)
     prompt_tail_ids = prompt_ids[surr_offset:]
     if output_prefix_len:

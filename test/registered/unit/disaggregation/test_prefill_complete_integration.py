@@ -142,6 +142,9 @@ class TestAllocationIntegration(CustomTestCase):
         return mgr
 
     def flush(self):
+        q = getattr(self.prefill, "_bootstrap_notify_queue", None)
+        if q is not None:
+            q.join()
         while self.wire:
             endpoint, msg = self.wire.popleft()
             ip, port = endpoint.removeprefix("tcp://").split(":")
@@ -272,6 +275,41 @@ class TestAllocationIntegration(CustomTestCase):
         sender.mark_prefill_complete()
         self.flush()
         self.assertEqual(receiver.poll(), KVPoll.WaitingForInput)
+
+    def test_batch_encoder_failures_do_not_block_under_decode_backpressure(self):
+        import threading
+        import time
+
+        receivers = [self.receiver(room=100 + i) for i in range(4)]
+        while self.wire:
+            endpoint, msg = self.wire.popleft()
+            ip, port = endpoint.removeprefix("tcp://").split(":")
+            self.endpoints[(ip, int(port))]._handle_bootstrap_message(msg)
+
+        release_send = threading.Event()
+        delivered = []
+        orig_send = self.prefill.send_kv_status_message
+
+        def blocked_send(**kwargs):
+            release_send.wait(timeout=5)
+            delivered.append(kwargs["bootstrap_room"])
+            return orig_send(**kwargs)
+
+        with patch.object(
+            self.prefill, "send_kv_status_message", side_effect=blocked_send
+        ):
+            t0 = time.monotonic()
+            for i in range(4):
+                self.prefill.fail_before_sender(100 + i)
+            elapsed = time.monotonic() - t0
+            self.assertLess(elapsed, 0.2)
+            release_send.set()
+            self.flush()
+
+        self.assertEqual(sorted(delivered), [100, 101, 102, 103])
+        for receiver in receivers:
+            self.assertEqual(receiver.poll(), KVPoll.Failed)
+        self.prefill.close_bootstrap_notify_worker()
 
     def test_decode_ranks_pulling_one_prefill_rank_all_admit(self):
         """Decode DCP ranks sharing a prefill rank all hear the room's readiness."""

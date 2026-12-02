@@ -465,3 +465,58 @@ async fn retried_completions_keep_the_openai_response_format() {
         assert!(retries(&ctx) > 0);
     }
 }
+
+/// When decode fails with 500 first (e.g. deferred-allocation handshake failed)
+/// while prefill later returns a 400 client error (e.g. encoder rejected input),
+/// the router must return 400 and must not retry.
+#[tokio::test]
+async fn pd_decode_500_first_returns_prefill_400_without_retry() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let prefill_hits = Arc::new(AtomicUsize::new(0));
+    let hits_clone = Arc::clone(&prefill_hits);
+    tokio::spawn(async move {
+        while let Ok((mut sock, _)) = listener.accept().await {
+            let hits = Arc::clone(&hits_clone);
+            tokio::spawn(async move {
+                let mut buf = [0u8; 4096];
+                let _ = sock.read(&mut buf).await;
+                hits.fetch_add(1, Ordering::SeqCst);
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                let resp = "HTTP/1.1 400 Bad Request\r\nContent-Length: 11\r\nConnection: close\r\n\r\nbad payload";
+                let _ = sock.write_all(resp.as_bytes()).await;
+            });
+        }
+    });
+
+    let decode =
+        MockWorker::start_returning_error(StatusCode::INTERNAL_SERVER_ERROR, rejected()).await;
+    let ctx = router_ctx(
+        &[
+            ("p-slow-400", &format!("http://{addr}"), WorkerMode::Prefill),
+            ("d-fast-500", &decode.url, WorkerMode::Decode),
+        ],
+        3,
+        false,
+    );
+    let app = build_router(ctx.clone());
+    let response = app
+        .oneshot(
+            Request::post("/generate")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    json!({"input_ids": [1, 2], "sampling_params": {"max_new_tokens": 1}})
+                        .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(prefill_hits.load(Ordering::SeqCst), 1);
+    assert!(hit(&decode));
+    assert_eq!(retries(&ctx), 0);
+}
