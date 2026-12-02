@@ -2962,8 +2962,6 @@ class KVCacheConfigurator:
             and not self.is_draft_worker
             and get_memory().enable_hisparse
         ):
-            if self._is_npu_k31_target and dsa_shards_index_k():
-                raise ValueError("Ascend Kimi K3.1 DCP does not support HiSparse.")
             reject_out_of_tree_path(
                 current_platform, subsystem="the HiSparse DSA KV pool"
             )
