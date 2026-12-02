@@ -1909,8 +1909,8 @@ def _moe_runner_backend_quant_constraints(view: Any) -> dict:
                 f"{moe_runner_backend}, which dispatches flashinfer's trtllm-gen "
                 "MoE kernels; its batched-GEMM runner accepts SM100/SM103 (plus "
                 f"SM107 on its Rubin build), not SM{get_platform().device_sm}, "
-                "where the launch fails mid-forward with no config matching the "
-                "device architecture. The remaining "
+                "where the first MoE call fails in that runner's constructor for "
+                "lack of a runnable cubin. The remaining "
                 "MXFP8_MOE_RUNNER_BACKEND_CHOICES are not what this pass picks on "
                 "CUDA and are not validated for mxfp8 here."
             )
