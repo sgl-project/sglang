@@ -7,6 +7,7 @@ import torch
 from sglang.srt.hardware_backend.npu.attention import dsa_index_k
 from sglang.srt.layers.dcp import layout as dcp_layout
 from sglang.srt.mem_cache import kv_cache_configurator
+from sglang.srt.runtime_context import get_parallel
 from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
 from sglang.test.ci.ci_register import register_cpu_ci
 
@@ -14,47 +15,56 @@ register_cpu_ci(est_time=2, suite="base-a-test-cpu")
 
 
 class TestNpuDcpIndexK(unittest.TestCase):
-    def test_kimi_k31_dcp_configures_sharded_index_k_pool(self):
-        parallel = SimpleNamespace(attn_dcp_size=2, enable_dsa_cache_layer_split=False)
+    def test_kimi_k31_index_k_pool_shards_only_dcp_target(self):
         configurator = kv_cache_configurator.KVCacheConfigurator
-        kvc = configurator.__new__(configurator)
         hf_config = SimpleNamespace(
             architectures=["KimiK31ForConditionalGeneration"], index_topk=2048
         )
         hf_config.get_text_config = lambda: hf_config
-        kvc.model_config = SimpleNamespace(
-            hf_config=hf_config, linear_attn_registry_result=None
-        )
-        kvc.model = kvc.spec_aux_config = None
-        kvc.use_mla_backend = True
-        kvc.is_draft_worker = False
-        kvc.spec_algorithm = SpeculativeAlgorithm.NONE
-        kvc.layer_info = SimpleNamespace(draft_owns_its_depth=False)
-
-        npu_pool = Mock()
         pool_module = "sglang.srt.hardware_backend.npu.memory_pool_npu"
         pool_types = dict(
             mha_pool_class=object, mla_pool_class=object, dsa_pool_class=object
         )
-        with (
-            patch.multiple(
-                kv_cache_configurator, _is_npu=True, get_parallel=lambda: parallel
-            ),
-            patch.multiple(
-                dcp_layout, get_parallel=lambda: parallel, _dsa_shards_index_k=False
-            ),
-            patch.object(configurator, "_resolve_kv_shard"),
-            patch.dict(
-                "sys.modules",
-                {pool_module: SimpleNamespace(NPUDSATokenToKVPool=npu_pool)},
-            ),
-        ):
-            kvc.__post_init__()
-            self.assertTrue(dcp_layout.dsa_shards_index_k())
-            kvc._hybrid_full_attention_pool_class(**pool_types)(size=256)
-            npu_pool.assert_called_once_with(size=256, shard_index_k=True)
-            kvc.is_draft_worker = True
-            self.assertIs(kvc._hybrid_full_attention_pool_class(**pool_types), npu_pool)
+        cases = (
+            (1, False, False, False),
+            (2, False, False, True),
+            (2, True, False, False),
+            (2, True, True, False),
+        )
+        for dcp_size, is_draft, target_sharded, expected_sharded in cases:
+            kvc = configurator.__new__(configurator)
+            kvc.model_config = SimpleNamespace(
+                hf_config=hf_config, linear_attn_registry_result=None
+            )
+            kvc.model = kvc.spec_aux_config = None
+            kvc.use_mla_backend = True
+            kvc.is_draft_worker = is_draft
+            kvc.spec_algorithm = SpeculativeAlgorithm.NONE
+            kvc.layer_info = SimpleNamespace(draft_owns_its_depth=False)
+            npu_pool = Mock()
+            with (
+                self.subTest(dcp_size=dcp_size, draft=is_draft, target=target_sharded),
+                get_parallel().override(
+                    attn_dcp_size=dcp_size, enable_dsa_cache_layer_split=False
+                ),
+                patch.object(kv_cache_configurator, "_is_npu", True),
+                patch.object(dcp_layout, "_dsa_shards_index_k", target_sharded),
+                patch.object(configurator, "_resolve_kv_shard"),
+                patch.dict(
+                    "sys.modules",
+                    {pool_module: SimpleNamespace(NPUDSATokenToKVPool=npu_pool)},
+                ),
+            ):
+                kvc.__post_init__()
+                self.assertEqual(
+                    dcp_layout._dsa_shards_index_k, target_sharded or expected_sharded
+                )
+                pool_class = kvc._hybrid_full_attention_pool_class(**pool_types)
+                if expected_sharded:
+                    pool_class(size=256)
+                    npu_pool.assert_called_once_with(size=256, shard_index_k=True)
+                else:
+                    self.assertIs(pool_class, npu_pool)
 
     def test_verify_preserves_fp32_scores_and_each_query_frontier(self):
         seq_lens = torch.tensor([1, 2], dtype=torch.int32)
