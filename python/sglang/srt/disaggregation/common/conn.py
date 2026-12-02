@@ -952,7 +952,11 @@ class CommonKVManager(BaseKVManager):
             targets=endpoints,
             bootstrap_room=room,
             status=KVPoll.Failed if failed else KVPoll.WaitingForInput,
-            failure_reason="Prefill bootstrap failed" if failed else None,
+            failure_reason=(
+                "PD_PREFILL_BOOTSTRAP_FAILED: Prefill bootstrap failed"
+                if failed
+                else None
+            ),
         )
 
     def _enqueue_bootstrap_notification(

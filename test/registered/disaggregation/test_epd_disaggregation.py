@@ -347,6 +347,19 @@ class _ControllableEncoderMixin:
         (load,) = resp.json()["loads"]
         return load
 
+    def _wait_idle_decode(self, timeout: float = 15.0):
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            d_load = self._get_load(self.decode_url)
+            if (
+                d_load["disaggregation"]["decode_prealloc_queue_reqs"] == 0
+                and d_load["queues"]["prealloc_ready"] == 0
+                and d_load["num_used_tokens"] == 0
+            ):
+                return
+            time.sleep(0.1)
+        self.fail(f"Decode queues/KV did not drain: {self._get_load(self.decode_url)}")
+
     def _wait_idle_both_sides(self, timeout: float = 15.0):
         deadline = time.monotonic() + timeout
         while time.monotonic() < deadline:
@@ -356,6 +369,8 @@ class _ControllableEncoderMixin:
                 d_load["disaggregation"]["decode_prealloc_queue_reqs"] == 0
                 and d_load["queues"]["prealloc_ready"] == 0
                 and d_load["num_used_tokens"] == 0
+                and p_load["disaggregation"]["prefill_bootstrap_queue_reqs"] == 0
+                and p_load["disaggregation"]["prefill_inflight_queue_reqs"] == 0
                 and p_load["num_used_tokens"] == 0
             ):
                 return
@@ -471,7 +486,7 @@ class TestEPDPrefillCompleteKimiVL(
         )
         self.assertEqual(ok.status_code, 200, ok.text)
 
-    def test_mid_wait_cancellation_cleans_both_sides(self):
+    def test_mid_wait_cancellation_cleans_decode_immediately_and_prefill_drains(self):
         self.encoder_proxy.hold_gate.clear()
         lb_host_port = self.lb_url.removeprefix("http://")
         conn = http.client.HTTPConnection(lb_host_port, timeout=90)
@@ -500,14 +515,17 @@ class TestEPDPrefillCompleteKimiVL(
                 self.fail("Decode never queued request while waiting on encoder")
 
             # Deliberately sever the client TCP socket while both sides are waiting.
+            # Router keeps Prefill running on disconnect, while Decode aborts its
+            # queued preallocation immediately even with the encoder gate still closed.
             if conn.sock is not None:
                 try:
                     conn.sock.shutdown(socket.SHUT_RDWR)
                 except OSError:
                     pass
             conn.close()
-            self._wait_idle_both_sides()
+            self._wait_idle_decode()
             self.encoder_proxy.hold_gate.set()
+            self._wait_idle_both_sides()
         finally:
             self.encoder_proxy.hold_gate.set()
             conn.close()

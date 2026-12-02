@@ -492,8 +492,15 @@ async fn pd_decode_500_first_returns_prefill_400_without_retry() {
         }
     });
 
+    let marked_500 = serde_json::json!({
+        "error": {
+            "message": "Decode handshake failed with PD_PREFILL_BOOTSTRAP_FAILED: Prefill bootstrap failed",
+            "type": "server_error",
+            "code": 500
+        }
+    });
     let decode =
-        MockWorker::start_returning_error(StatusCode::INTERNAL_SERVER_ERROR, rejected()).await;
+        MockWorker::start_returning_error(StatusCode::INTERNAL_SERVER_ERROR, marked_500).await;
     let ctx = router_ctx(
         &[
             ("p-slow-400", &format!("http://{addr}"), WorkerMode::Prefill),
@@ -519,4 +526,120 @@ async fn pd_decode_500_first_returns_prefill_400_without_retry() {
     assert_eq!(prefill_hits.load(Ordering::SeqCst), 1);
     assert!(hit(&decode));
     assert_eq!(retries(&ctx), 0);
+}
+
+/// For streaming `/v1/chat/completions` (`stream=true`), decode reports bootstrap
+/// failure as HTTP 200 with an SSE error event. Router must hold that marked
+/// stream error until prefill resolves and return prefill's 400 without retry.
+#[tokio::test]
+async fn pd_decode_stream_sse_bootstrap_error_first_returns_prefill_400_without_retry() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let prefill_hits = Arc::new(AtomicUsize::new(0));
+    let hits_clone = Arc::clone(&prefill_hits);
+    tokio::spawn(async move {
+        while let Ok((mut sock, _)) = listener.accept().await {
+            let hits = Arc::clone(&hits_clone);
+            tokio::spawn(async move {
+                let mut buf = [0u8; 4096];
+                let _ = sock.read(&mut buf).await;
+                hits.fetch_add(1, Ordering::SeqCst);
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                let body =
+                    r#"{"error":{"message":"bad image","type":"BadRequestError","code":400}}"#;
+                let resp = format!(
+                    "HTTP/1.1 400 Bad Request\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+            });
+        }
+    });
+
+    let decode_sse = MockWorker::start(vec![
+        "data: {\"error\":{\"message\":\"Decode handshake failed with PD_PREFILL_BOOTSTRAP_FAILED: Prefill bootstrap failed\",\"type\":\"server_error\",\"code\":500}}\n\n",
+        "data: [DONE]\n\n",
+    ])
+    .await;
+    let ctx = router_ctx(
+        &[
+            ("p-slow-400", &format!("http://{addr}"), WorkerMode::Prefill),
+            ("d-fast-sse", &decode_sse.url, WorkerMode::Decode),
+        ],
+        3,
+        false,
+    );
+    let app = build_router(ctx.clone());
+    let response = app
+        .oneshot(
+            Request::post("/v1/chat/completions")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    json!({
+                        "model": "tiny",
+                        "messages": [{"role": "user", "content": "hi"}],
+                        "stream": true
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(prefill_hits.load(Ordering::SeqCst), 1);
+    assert!(hit(&decode_sse));
+    assert_eq!(retries(&ctx), 0);
+}
+
+/// Ordinary PD decode overload (e.g. 503) must NOT wait for prefill to finish;
+/// router must immediately retry onto a healthy backup decode worker.
+#[tokio::test]
+async fn pd_decode_503_retries_immediately_without_waiting_for_prefill() {
+    let prefill = MockWorker::start_hanging(Duration::from_secs(5)).await;
+    let overloaded =
+        MockWorker::start_returning_error(StatusCode::SERVICE_UNAVAILABLE, rejected()).await;
+    let healthy = MockWorker::start(vec![]).await;
+    let ctx = router_ctx(
+        &[
+            ("p-slow", &prefill.url, WorkerMode::Prefill),
+            ("d-503", &overloaded.url, WorkerMode::Decode),
+            ("d-ok", &healthy.url, WorkerMode::Decode),
+        ],
+        3,
+        false,
+    );
+    let app = build_router(ctx.clone());
+    let start = std::time::Instant::now();
+    for _ in 0..8 {
+        let response = app
+            .clone()
+            .oneshot(
+                Request::post("/v1/chat/completions")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        json!({
+                            "model": "tiny",
+                            "messages": [{"role": "user", "content": "hi"}]
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+    }
+    assert!(
+        start.elapsed() < Duration::from_secs(2),
+        "503 retry waited for slow prefill: {:?}",
+        start.elapsed()
+    );
+    assert!(hit(&overloaded));
+    assert!(hit(&healthy));
+    assert!(retries(&ctx) >= 1);
 }
