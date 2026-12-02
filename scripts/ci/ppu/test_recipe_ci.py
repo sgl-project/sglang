@@ -2825,12 +2825,24 @@ exit 1
         strategy = workflow["jobs"]["recipe-sanity"]["strategy"]
         self.assertEqual(
             strategy["max-parallel"],
-            "${{ inputs.tier == 'fast_sanity' && 32 || 4 }}",
+            "${{ inputs.tier == 'fast_sanity' && 8 || 4 }}",
+        )
+        self.assertEqual(
+            workflow["jobs"]["recipe-sanity"]["timeout-minutes"],
+            "${{ inputs.tier == 'fast_sanity' && 135 || 360 }}",
         )
         strategy_810e = workflow["jobs"]["recipe-sanity-810e"]["strategy"]
         self.assertEqual(
             strategy_810e["max-parallel"],
-            "${{ inputs.tier == 'fast_sanity' && 32 || 2 }}",
+            "${{ inputs.tier == 'fast_sanity' && 4 || 2 }}",
+        )
+        self.assertEqual(
+            workflow["jobs"]["recipe-sanity-810e"]["timeout-minutes"],
+            "${{ inputs.tier == 'fast_sanity' && 135 || 360 }}",
+        )
+        self.assertEqual(
+            workflow["jobs"]["recipe-sanity-multinode"]["timeout-minutes"],
+            "${{ inputs.tier == 'fast_sanity' && 195 || 360 }}",
         )
         conc_group = workflow["concurrency"]["group"]
         self.assertIn("sglang-ppu-nightly-m890", conc_group)
@@ -2839,6 +2851,258 @@ exit 1
         self.assertNotIn(
             "recipe-sanity-810e", workflow["jobs"]["recipe-sanity-multinode"]["needs"]
         )
+
+    def test_fast_sanity_decouples_queue_timeout_from_exec_deadline(self):
+        import hashlib
+
+        result = dict(fast_result(), model="glm-5.3")
+        for label, extra_env, fin_epoch, expected_rc, exp_queue_min, exp_deadline in (
+            ("single_fast", {}, 5401, 0, "90", "5401"),
+            ("single_fast_overrun_1801s", {}, 5402, 1, "90", "5401"),
+            (
+                "multi_fast",
+                {
+                    "RECIPE_NNODES": "2",
+                    "PPU_CI_ALLOW_MULTINODE_HOST_ACCESS": "true",
+                },
+                7201,
+                0,
+                "120",
+                "7201",
+            ),
+            (
+                "model_sanity",
+                {"TIER": "model_sanity"},
+                5401,
+                0,
+                "330",
+                "19803",
+            ),
+            (
+                "bad_queue_timeout",
+                {"PPU_CI_FAST_SANITY_QUEUE_TIMEOUT_MINUTES": "0"},
+                5401,
+                1,
+                None,
+                None,
+            ),
+            (
+                "bad_exec_timeout",
+                {"PPU_CI_FAST_SANITY_EXEC_TIMEOUT_MINUTES": "abc"},
+                5401,
+                1,
+                None,
+                None,
+            ),
+        ):
+            with self.subTest(case=label), tempfile.TemporaryDirectory() as temp:
+                root = Path(temp)
+                workspace = root / "checkout"
+                staging = root / "staging"
+                retained = root / "retained"
+                tools = root / "bin"
+                backend = workspace / ".ppu-infra/cluster-run/scripts"
+                payloads = workspace / "wheels"
+                eval_wheels = workspace / "evalscope-wheels"
+                for folder in (
+                    staging,
+                    retained,
+                    tools,
+                    backend,
+                    payloads,
+                    eval_wheels,
+                ):
+                    folder.mkdir(parents=True)
+                scripts = workspace / "scripts/ci/ppu"
+                shutil.copytree(REPO_ROOT / "scripts/ci/ppu", scripts)
+                shutil.copytree(DEFAULT_POLICY_ROOT, workspace / "test/ppu/policy")
+                shutil.copytree(
+                    REPO_ROOT / "test/ppu/recipes", workspace / "test/ppu/recipes"
+                )
+                shutil.copytree(
+                    REPO_ROOT / "test/ppu/golden", workspace / "test/ppu/golden"
+                )
+                (scripts / "recipe_bundle.py").write_text("# stub\n")
+                (payloads / "recipe-manifest.json").write_text(
+                    json.dumps({"recipe_tree_sha256": result["recipe_tree_sha256"]})
+                )
+                (eval_wheels / "dummy.whl").write_text("wheel\n")
+                whl_sum = hashlib.sha256(b"wheel\n").hexdigest()
+                (eval_wheels / "SHA256SUMS").write_text(f"{whl_sum}  dummy.whl\n")
+                tier = extra_env.get("TIER", "fast_sanity")
+                nnodes = int(extra_env.get("RECIPE_NNODES", "1"))
+                summary = {
+                    "outcome": "pass",
+                    "parser_checked": True,
+                    "sse_verified": True,
+                    "cold_start_s": 3.0,
+                    "queue_s": 0,
+                    "layer_override": None,
+                    "config_digest": result["config_digest"],
+                }
+                if tier == "model_sanity":
+                    summary.pop("layer_override", None)
+                    summary.update(
+                        {
+                            "eval_s": 16,
+                            "bench_s": 1,
+                            "gsm8k_count": 1319,
+                            "gsm8k_correct": 1278,
+                            "gsm8k_score": 0.9689,
+                            "golden_score": 0.9689,
+                            "accuracy_within_band": True,
+                            "baseline_established": True,
+                            "kv_gauge_zero_verified": True,
+                            "c1_passed": True,
+                            "c16_passed": True,
+                            "cache_mode": "sanity_throughput_guard",
+                        }
+                    )
+                (workspace / "fixture.json").write_text(json.dumps(summary))
+                (tools / "git").write_text(
+                    '#!/bin/bash\ncase "$1" in -C) echo 96e25147971f5d2a04d828f8ad508cae38a4fa8a;; '
+                    f"*) echo {result['source_sha']};; esac\n"
+                )
+                pod_proto = {
+                    "status": {
+                        "conditions": [
+                            {
+                                "type": "PodScheduled",
+                                "status": "True",
+                                "lastTransitionTime": "1970-01-01T01:00:01Z",
+                            }
+                        ],
+                        "containerStatuses": [
+                            {
+                                "name": "worker",
+                                "imageID": "docker-pullable://registry.internal/team/sglang"
+                                + result["runtime_image"],
+                            }
+                        ],
+                    }
+                }
+                (root / "pod.json").write_text(json.dumps(pod_proto))
+                (tools / "kubectl").write_text(
+                    f"""#!/bin/bash
+if [[ "$*" == *" -o name"* ]]; then
+  exit 0
+fi
+if [[ "$*" == *"get pods"* && "$*" == *"-o json"* ]]; then
+  job_label=$(printf '%s\\n' "$@" | sed -n 's/^ppu-job=//p' | head -n1)
+  {sys.executable} -c '
+import copy, json, sys
+proto = json.load(open(sys.argv[1]))
+job = sys.argv[2]
+nnodes = int(sys.argv[3])
+items = []
+for i in range(nnodes):
+    p = copy.deepcopy(proto)
+    p["metadata"] = {{"name": f"{{job}}-worker-{{i}}"}}
+    p["status"]["conditions"][0]["lastTransitionTime"] = (
+        "1970-01-01T01:00:01Z" if i == 0 else "1970-01-01T01:00:05Z"
+    )
+    items.append(p)
+print(json.dumps({{"items": items}}))
+' "{root / "pod.json"}" "$job_label" "{nnodes}"
+  exit 0
+fi
+if [[ "$*" == *"get pod "* && "$*" == *"-o json"* ]]; then
+  cat "{root / "pod.json"}"
+  exit 0
+fi
+"""
+                )
+                (tools / "timeout").write_text('#!/bin/bash\nshift\nexec "$@"\n')
+                (tools / "date").write_text(
+                    '#!/bin/bash\nif [[ "${1:-}" == "+%s" ]]; then echo 3630; else /bin/date "$@"; fi\n'
+                )
+                for tool in tools.iterdir():
+                    tool.chmod(0o700)
+                captured = root / "captured.json"
+                (backend / "submit.sh").write_text(
+                    f'printf "%s" "$INPUT_TIMEOUT_MINUTES" > "{root / "submit_timeout"}"\n'
+                    'printf "job_status=scheduled\\nstart_time=3\\ndeadline=19803\\nqueue_duration_seconds=0\\n" >> "$GITHUB_OUTPUT"\n'
+                )
+                (backend / "monitor.sh").write_text(
+                    f'{sys.executable} -c \'import json, os, sys; open(sys.argv[1], "w").write(json.dumps({{"start": os.environ["JOB_START_TIME"], "deadline": os.environ["JOB_DEADLINE"]}}))\' "{captured}"\n'
+                    'printf "queue_duration_seconds=3598\\n" >> "$GITHUB_OUTPUT"\n'
+                    f"if (( {fin_epoch} > JOB_DEADLINE )); then\n"
+                    '  echo job_status=timeout >> "$GITHUB_OUTPUT"\n'
+                    "  exit 0\n"
+                    "fi\n"
+                    'mkdir -p "$PPU_CI_WORKER_ARTIFACT_DIR/results"\n'
+                    'cp fixture.json "$PPU_CI_WORKER_ARTIFACT_DIR/results/summary.json"\n'
+                    'echo job_status=succeeded >> "$GITHUB_OUTPUT"\n'
+                )
+                if nnodes > 1:
+                    (backend / "monitor.sh").write_text(
+                        (backend / "monitor.sh").read_text()
+                        + 'mkdir -p "$PPU_CI_WORKER_ARTIFACT_DIR/ranks/barrier" "$PPU_CI_WORKER_ARTIFACT_DIR/ranks/rank-1/results"\n'
+                        + 'printf \'{"status":"ok","exit_code":0}\\n\' > "$PPU_CI_WORKER_ARTIFACT_DIR/ranks/barrier/rank0.done"\n'
+                        + 'printf "0\\n" > "$PPU_CI_WORKER_ARTIFACT_DIR/ranks/rank-0.status"\n'
+                        + 'printf "0\\n" > "$PPU_CI_WORKER_ARTIFACT_DIR/ranks/rank-1.status"\n'
+                        + 'printf \'{"rank":1,"exit_code":0}\\n\' > "$PPU_CI_WORKER_ARTIFACT_DIR/ranks/barrier/exit-rank-1.json"\n'
+                    )
+                (backend / "cleanup.sh").write_text(
+                    'unlink "$SOURCE_STAGE_DIR"\nrmdir "$(dirname "$SOURCE_STAGE_DIR")"\n'
+                )
+                proc = subprocess.run(
+                    ["bash", str(scripts / "run_recipe_cluster.sh")],
+                    cwd=workspace,
+                    env={
+                        **os.environ,
+                        "PATH": os.pathsep.join(
+                            (
+                                str(tools),
+                                str(Path(sys.executable).parent),
+                                os.environ["PATH"],
+                            )
+                        ),
+                        "TIER": "fast_sanity",
+                        "MODEL_KEY": "glm-5.3",
+                        "RECIPE_PPU_COUNT": "8",
+                        "GITHUB_OUTPUT": str(root / "gha-output"),
+                        "PPU_PUBLIC_SUMMARY": str(root / "gha-summary"),
+                        "GITHUB_WORKSPACE": str(workspace),
+                        "RUNNER_TEMP": str(root / "runner-temp"),
+                        "GITHUB_RUN_ID": "12",
+                        "GITHUB_RUN_ATTEMPT": "1",
+                        "PPU_CI_K8S_CONFIG_SHA256": "",
+                        "PPU_CI_K8S_LOADED_CONFIG_SHA256": "",
+                        "PPU_CI_PRIVATE_RESULTS_ROOT": str(retained),
+                        "PPU_CI_K8S_PRIVATE_WORKER_ROOT": str(retained),
+                        "PPU_CI_K8S_STAGE_ROOT": str(staging),
+                        "PPU_CI_SOURCE_SHA": result["source_sha"],
+                        "PPU_CI_JIT_ROOT": str(root / "jit"),
+                        "PPU_CI_HF_CACHE_ROOT": str(root / "cache"),
+                        "PPU_CI_GLM53_MODEL_REVISION": "c" * 40,
+                        "PPU_CI_K8S_RUNTIME_DIGEST": "registry.internal/team/sglang"
+                        + result["runtime_image"],
+                        "PPU_CI_GSM8K_PATH": "/datasets/gsm8k",
+                        **extra_env,
+                    },
+                    capture_output=True,
+                    text=True,
+                    timeout=20,
+                )
+                if exp_queue_min is None:
+                    self.assertEqual(proc.returncode, expected_rc)
+                    self.assertFalse((root / "submit_timeout").exists())
+                else:
+                    self.assertEqual(
+                        proc.returncode, expected_rc, proc.stdout + proc.stderr
+                    )
+                    self.assertEqual(
+                        (root / "submit_timeout").read_text(), exp_queue_min
+                    )
+                    mon = json.loads(captured.read_text())
+                    self.assertEqual(mon, {"start": "3", "deadline": exp_deadline})
+                    pub = json.loads((workspace / "ppu-public/recipe.json").read_text())
+                    if expected_rc == 0:
+                        self.assertEqual(pub["outcome"], "pass")
+                        self.assertEqual(pub["queue_s"], 3598)
+                    else:
+                        self.assertEqual(pub["outcome"], "fail")
 
     def test_ppu_workflows_declare_minimal_secrets_and_fork_checkout_policy(self):
         import yaml
