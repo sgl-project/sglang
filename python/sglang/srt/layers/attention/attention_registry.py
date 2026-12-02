@@ -660,3 +660,10 @@ def create_mlu_backend(runner):
     from sglang.srt.hardware_backend.mlu.attention.mha_backend import MLUMHABackend
 
     return MLUMHABackend(runner)
+
+
+@register_attention_backend("rvv")
+def create_rvv_backend(runner):
+    from sglang.srt.layers.attention.rvv_backend import RVVAttnBackend
+
+    return RVVAttnBackend(runner)
