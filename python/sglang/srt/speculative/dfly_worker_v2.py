@@ -145,7 +145,7 @@ class DFlyWorkerV2(BaseSpecWorker):
         self,
         batch: ScheduleBatch,
         on_publish=None,
-        grammar_barrier=None,
+        verify_barrier=None,
         pp_proxy_tensors=None,
     ) -> GenerationBatchResult:
         if batch.forward_mode.is_extend() or batch.is_extend_in_batch:

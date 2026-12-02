@@ -75,7 +75,7 @@ class DFlashRuntime(Protocol):
         batch: ScheduleBatch,
         *,
         on_publish: Optional[Callable[..., None]],
-        grammar_barrier: Optional[Callable[[], Any]],
+        verify_barrier: Optional[Callable[[], Any]],
     ) -> Optional[GenerationBatchResult]:
         """The decode branch of ``forward_batch_generation``. None, decided alike on
         every TP rank before any launch, runs SGLang's round. A runtime that binds

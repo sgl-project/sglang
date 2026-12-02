@@ -678,7 +678,7 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
         return (
             self.has_grammar
             and not self.spec_algorithm.is_none()
-            and not self.spec_algorithm.supports_grammar_overlap()
+            and not self.spec_algorithm.supports_verify_barrier()
         )
 
     def custom_logit_processor_needs_sync(self) -> bool:

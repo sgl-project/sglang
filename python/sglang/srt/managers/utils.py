@@ -157,7 +157,7 @@ class GenerationBatchResult:
     num_non_draft_tokens_per_req: int = 1
 
     # Grammar FSM advance memoization (spec-v2 overlap). advance_grammar_fsm sets
-    # these once — eagerly via the scheduler's grammar barrier inside verify(), or
+    # these once — eagerly via the scheduler's verify barrier inside verify(), or
     # lazily in _resolve_spec_v2_tokens — and the latter consumes
     # grammar_retained_tokens instead of re-advancing the FSM.
     grammar_advanced: bool = False

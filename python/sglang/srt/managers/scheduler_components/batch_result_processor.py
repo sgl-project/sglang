@@ -912,7 +912,7 @@ class SchedulerBatchResultProcessor:
     def _apply_prefill_grammar(
         self, *, req: Req, next_token_id: int, already_advanced: bool = False
     ) -> None:
-        # The grammar barrier may have already advanced the FSM over this prefilled
+        # The verify barrier may have already advanced the FSM over this prefilled
         # token (spec overlap path); only advance if not, but always sync
         # grammar.finished.
         if not already_advanced:
@@ -1092,13 +1092,13 @@ class SchedulerBatchResultProcessor:
 
         This is the single place the spec-v2 FSM advances. It is idempotent
         (``result.grammar_advanced``) so it runs either eagerly — inside ``verify(N)``
-        via the scheduler's grammar barrier, so the advance overlaps the target-verify
+        via the scheduler's verify barrier, so the advance overlaps the target-verify
         forward — or lazily from the result processors on the non-overlap / non-EAGLE
         paths. It handles both decode (the accepted spec run) and extend (the single
         prefilled token) results, so the barrier can resolve whatever the previous
         batch was — e.g. the extend->decode boundary.
 
-        It checks the rows still in the batch itself: the grammar barrier calls it
+        It checks the rows still in the batch itself: the verify barrier calls it
         during ``run_batch``, before the step is processed.
         """
         if result.grammar_advanced or not batch.has_grammar:
@@ -1125,7 +1125,7 @@ class SchedulerBatchResultProcessor:
             result.grammar_advanced = True
             return
 
-        # Decode: only the spec-v2 path reaches here (the grammar barrier for
+        # Decode: only the spec-v2 path reaches here (the verify barrier for
         # spec-overlap workers and _resolve_spec_v2_tokens). Non-spec grammar decode
         # advances its FSM in process_batch_result_decode and has no accept_lens, so
         # bail out defensively.

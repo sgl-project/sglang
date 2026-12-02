@@ -3033,7 +3033,7 @@ class DFlashWorkerV2(BaseSpecWorker):
         self,
         batch: ScheduleBatch,
         on_publish=None,
-        grammar_barrier=None,
+        verify_barrier=None,
         pp_proxy_tensors=None,
     ) -> GenerationBatchResult:
         if not self._hosts_draft:
@@ -3220,7 +3220,7 @@ class DFlashWorkerV2(BaseSpecWorker):
         if self._runtime is not None:
             # The bound runtime runs the whole round, or returns None for the stock one.
             result = self._runtime.decode_round(
-                batch, on_publish=on_publish, grammar_barrier=grammar_barrier
+                batch, on_publish=on_publish, verify_barrier=verify_barrier
             )
             if result is not None:
                 return result
@@ -3679,7 +3679,7 @@ class DFlashWorkerV2(BaseSpecWorker):
                 )
 
         logits, info = verify.adjust(
-            logits_output, host_tree=host_tree, barrier=grammar_barrier
+            logits_output, host_tree=host_tree, barrier=verify_barrier
         )
         accept = self._accept_block(
             candidates=draft_tokens,

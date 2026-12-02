@@ -2391,7 +2391,7 @@ class Scheduler(
         )
 
     def _advance_pending_grammar(self):
-        """Grammar barrier (spec-v2 overlap): advance the FSM over any not-yet
+        """Verify barrier (spec-v2 overlap): advance the FSM over any not-yet
         -processed decode result still in the queue, so a following verify()'s
         bitmask sees the previous batch's committed tokens. Invoked mid-worker
         (before build_verify_grammar_mask) so the CPU advance overlaps the target
@@ -5629,12 +5629,12 @@ class Scheduler(
                             fwd_kwargs["on_publish"] = partial(
                                 self.future_map.publish, future_indices
                             )
-                            # Grammar-overlap-capable workers advance the grammar FSM
+                            # Workers with the verify barrier advance the grammar FSM
                             # inside verify() before building the bitmask; hand them the
                             # barrier that resolves the previous batch's committed
                             # tokens (overlapping the target forward).
-                            if batch.spec_algorithm.supports_grammar_overlap():
-                                fwd_kwargs["grammar_barrier"] = (
+                            if batch.spec_algorithm.supports_verify_barrier():
+                                fwd_kwargs["verify_barrier"] = (
                                     self._advance_pending_grammar
                                 )
 
