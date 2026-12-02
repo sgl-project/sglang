@@ -2405,9 +2405,7 @@ class Scheduler(
             if last_batch_is_extend:
                 return True
 
-        # The next verify's grammar bitmask needs this result's FSM advance, and
-        # its custom logit processors its tokens, when the sampling barrier cannot
-        # hand them over.
+        # No sampling barrier hands the next verify this result's FSM or tokens.
         return (
             last_batch.grammar_needs_sync()
             or last_batch.custom_logit_processor_needs_sync(
@@ -2416,13 +2414,8 @@ class Scheduler(
         )
 
     def _sampling_barrier(self) -> Dict[Req, List[int]]:
-        """Sampling barrier (spec-v2 overlap): over the results still in the queue,
-        advance the grammar FSM, so the verify's bitmask sees the previous
-        batch's committed tokens, and return the tokens each custom logit
-        processor request will append to req.output_ids, for the verify's row
-        prefixes. Invoked mid-worker, after the target verify launches, so the
-        CPU work overlaps that forward. Idempotent.
-        """
+        """Advance the grammar FSM over the queued results and return each custom
+        logit processor request's pending output ids. Idempotent."""
         pending_output_ids: Dict[Req, List[int]] = {}
         for prev_batch, prev_result in self.result_queue:
             mode = prev_batch.forward_mode
@@ -2433,9 +2426,7 @@ class Scheduler(
                 for i, req in enumerate(prev_batch.reqs)
                 if req.custom_logit_processor is not None and self.still_in_batch(req)
             ]
-            # Resolving the output ids advances the grammar FSM the verify's bitmask
-            # reads; a result with no grammar and no processor row gives this
-            # verify nothing, so its copy is not waited on.
+            # Nothing for this verify: do not wait on its copy.
             if not processor_rows and not prev_batch.has_grammar:
                 continue
             output_ids = self.batch_result_processor.resolve_output_ids(
@@ -5711,10 +5702,6 @@ class Scheduler(
                             fwd_kwargs["on_publish"] = partial(
                                 self.future_map.publish, future_indices
                             )
-                            # Workers with the sampling barrier call it inside verify(),
-                            # after the target forward launches, for the previous
-                            # batch's committed tokens: the grammar bitmask and the
-                            # custom logit processors' row prefixes read them.
                             if batch.spec_algorithm.supports_sampling_barrier():
                                 fwd_kwargs["sampling_barrier"] = self._sampling_barrier
 

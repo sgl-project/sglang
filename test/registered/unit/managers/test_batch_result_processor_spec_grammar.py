@@ -129,7 +129,6 @@ def _make_result(num_draft_tokens, accept_lens, flat_tokens):
 
 
 def _decode_output_ids(processor, result, batch):
-    """Spec decode processing's output ids, its verify settled."""
     output_ids, _ = processor._normalize_decode_outputs(
         batch=batch,
         result=result,

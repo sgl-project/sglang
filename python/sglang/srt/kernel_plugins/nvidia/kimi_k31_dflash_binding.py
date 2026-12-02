@@ -83,9 +83,7 @@ class DFlashRuntime(Protocol):
         pending append before its draft forward, and returns ``aux_done`` as the
         result's ``side_stream_done`` after appending there itself. A round that
         applies the grammar mask or custom logit processors passes
-        ``sampling_barrier`` to ``VerifyStep.adjust``: under overlap it advances the
-        grammar FSM and returns the previous step's tokens, which req.output_ids
-        lacks yet."""
+        ``sampling_barrier`` to ``VerifyStep.adjust``."""
 
 
 # ---- Binding: the worker state a runtime may read.

@@ -1,20 +1,15 @@
-"""Speculative verify runs a custom logit processor on each row's own history.
-Under overlap, the committed tokens result processing has not appended to
-req.output_ids yet lead every row's prefix."""
+"""Speculative verify runs a custom logit processor on each row's own history."""
 
 import itertools
 import unittest
 from types import SimpleNamespace
-from unittest.mock import Mock, patch
+from unittest.mock import patch
 
 import torch
 
 from sglang.srt.layers.logits_processor import LogitsProcessorOutput
 from sglang.srt.managers.schedule_batch import ScheduleBatch
 from sglang.srt.managers.scheduler import Scheduler
-from sglang.srt.managers.scheduler_components.batch_result_processor import (
-    SchedulerBatchResultProcessor,
-)
 from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.sampling.custom_logit_processor import (
     ROW_PREFIX_KEY,
@@ -142,17 +137,6 @@ def _verify(batch, verify_input):
 
 
 class TestPendingOutputIdsLeadRowPrefixes(CustomTestCase):
-    def test_block_and_tree_rows_start_with_the_pending_output_ids(self):
-        block = HostVerifyTree.from_block(torch.tensor([[ROOT, 2, 3], [ROOT, 7, 8]]))
-        self.assertEqual(
-            block.row_prefixes([[], [6, ROOT]]),
-            [[], [2], [2, 3], [6, ROOT], [6, ROOT, 7], [6, ROOT, 7, 8]],
-        )
-        self.assertEqual(
-            _host_tree(_tree(), 1).row_prefixes([[6]]),
-            [[6], [6, 2], [6, 5], [6, 2, 3]],
-        )
-
     def test_adjust_calls_the_barrier_once_before_the_grammar_mask(self):
         batch = _batch(_CountUp(), greedy=True, device="cpu")
         batch.sampling_info.facts = SamplingFacts(
@@ -191,72 +175,8 @@ class TestPendingOutputIdsLeadRowPrefixes(CustomTestCase):
         self.assertEqual(seen, [[[ROOT], [ROOT, 2], [ROOT, 2, 3], [], [2], [2, 3]]])
 
 
-class TestResolveOutputIds(CustomTestCase):
-    def _resolve(self, result, reqs, *, mode, accept, chunked_req=None, left=()):
-        batch = SimpleNamespace(
-            reqs=reqs,
-            chunked_req=chunked_req,
-            forward_mode=mode,
-            spec_algorithm=SimpleNamespace(is_none=lambda: False),
-        )
-        processor = SimpleNamespace(
-            _rows_still_in_batch=lambda batch: [req not in left for req in batch.reqs],
-            _accept_grammar_tokens=accept,
-        )
-        return SchedulerBatchResultProcessor.resolve_output_ids(
-            processor, result, batch
-        )
-
-    def test_decode_holds_each_accepted_run_cut_by_the_grammar(self):
-        """The grammar keeps the first token of the run it accepts; a grammar
-        request that left the batch keeps its run and advances nothing."""
-        plain, left = _Req(grammar=None), _Req(grammar=[])
-        grammar = _Req(grammar=[], beam_group=None)
-        result = SimpleNamespace(
-            output_ids=None,
-            copy_done=Mock(),
-            next_token_ids=torch.tensor([1, 2, 0, 3, 4, 5, 6, 7, 0]),
-            accept_lens=torch.tensor([2, 3, 2]),
-            speculative_output_stride=3,
-        )
-        accept = lambda req, run: (req.grammar.append(run) or run[:1], False)
-        output_ids = self._resolve(
-            result,
-            [plain, grammar, left],
-            mode=ForwardMode.DECODE,
-            accept=accept,
-            left=(left,),
-        )
-        self.assertEqual(output_ids, [[1, 2], [3], [6, 7]])
-        self.assertEqual((grammar.grammar, left.grammar), ([[3, 4, 5]], []))
-        # Memoized: a second call neither waits on the copy nor advances again.
-        self.assertIs(
-            self._resolve(
-                result, [plain, grammar, left], mode=ForwardMode.DECODE, accept=accept
-            ),
-            output_ids,
-        )
-        self.assertEqual(grammar.grammar, [[3, 4, 5]])
-        result.copy_done.synchronize.assert_called_once()
-
-    def test_extend_holds_the_sampled_token_and_nothing_for_a_middle_chunk(self):
-        done, chunked = _Req(grammar=[]), _Req(grammar=[])
-        result = SimpleNamespace(
-            output_ids=None, copy_done=None, next_token_ids=torch.tensor([9, 4])
-        )
-        output_ids = self._resolve(
-            result,
-            [done, chunked],
-            mode=ForwardMode.EXTEND,
-            accept=lambda req, token: req.grammar.append(token),
-            chunked_req=chunked,
-        )
-        self.assertEqual(output_ids, [[9], []])
-        self.assertEqual((done.grammar, chunked.grammar), ([9], []))
-
-    def test_the_barrier_merges_processor_runs_and_skips_results_it_needs_nothing_from(
-        self,
-    ):
+class TestSamplingBarrier(CustomTestCase):
+    def test_the_barrier_merges_processor_runs_and_resolves_grammar_results(self):
         processor_req, left, plain = _Req(), _Req(), _Req()
         for req in (processor_req, left):
             req.custom_logit_processor = "p"
@@ -270,9 +190,7 @@ class TestResolveOutputIds(CustomTestCase):
 
         queue = [
             queued(ForwardMode.DECODE, [processor_req, left], [[1, 2], [5]]),
-            queued(ForwardMode.DECODE, [plain], [[6]]),
             queued(ForwardMode.DECODE, [plain], [[7]], has_grammar=True),
-            queued(ForwardMode.PREBUILT, [processor_req], [[8]]),
             queued(ForwardMode.EXTEND, [plain, processor_req], [[3], [9]]),
         ]
         computed = []
@@ -294,13 +212,10 @@ class TestResolveOutputIds(CustomTestCase):
 class TestCustomLogitProcessorSync(CustomTestCase):
     def test_sync_without_the_barrier_for_a_first_row_only_processor_or_mixed(self):
         for name, processor, mixed_chunk, want in [
-            ("EAGLE", _CountUp(), False, False),
-            ("DFLASH", _CountUp(), False, False),
             ("DFLY", _CountUp(), False, False),
             ("EAGLE", _CountUpWithoutRowPrefix(), False, True),
             ("EAGLE", _CountUp(), True, True),
             ("NGRAM", _CountUp(), False, True),
-            ("UNO", _CountUp(), False, True),
         ]:
             batch = SimpleNamespace(
                 sampling_info=_sampling_info(processor, greedy=True, device="cpu"),

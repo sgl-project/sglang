@@ -271,13 +271,14 @@ class TestSpecDecodeLengthSnapshot(CustomTestCase):
                     next_token_ids=torch.arange(24),
                     accept_lens=torch.tensor([1, 8, 3]),
                     speculative_output_stride=8,
+                    accept_lens_cpu=[1, 8, 3],
                 )
 
                 processor = types.SimpleNamespace(
                     metrics_reporter=reporter,
                     model_worker=types.SimpleNamespace(on_verify_complete_cpu=Mock()),
                 )
-                SchedulerBatchResultProcessor._commit_spec_v2_tokens(
+                SchedulerBatchResultProcessor._settle_spec_v2_verify(
                     processor,
                     result,
                     batch,

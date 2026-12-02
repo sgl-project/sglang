@@ -68,10 +68,8 @@ class HostVerifyTree:
         return self._host
 
     def row_prefixes(self, pending_output_ids: List[List[int]]) -> List[List[int]]:
-        """Per verify row, the request's `pending_output_ids`, then the draft tokens
-        on the path from the root to the row's node, the root excluded: it is
-        the request's last committed token. `pending_output_ids` holds, per
-        request, the committed tokens not in req.output_ids yet (overlap)."""
+        """Per verify row, the request's `pending_output_ids`, then the draft path
+        from the root (excluded: the last committed token) to the row's node."""
         retrieve_next_token, retrieve_next_sibling, draft_tokens = self.resolve()
         row_prefixes = []
         for next_token, next_sibling, tokens, pending in zip(

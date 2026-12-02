@@ -211,9 +211,8 @@ class VerifyStep(msgspec.Struct, frozen=True):
         a vocab shard) and the batch's info. Call after the target forward
         launches, so the host work on `host_tree` overlaps it.
 
-        Under overlap the previous step's result is still queued: `barrier`
-        advances the grammar FSM over its tokens and returns them per request,
-        as result processing will append them to req.output_ids."""
+        Under overlap, `barrier` advances the grammar FSM over the queued results
+        and returns per request the output ids they have yet to append."""
         maybe_detect_nan(logits_output.next_token_logits, "verify: model logits")
         maybe_detect_inf(logits_output.next_token_logits, "verify: model logits")
         batch = self.batch

@@ -209,8 +209,7 @@ def build_verify_grammar_mask(
     device,
 ) -> Optional[GrammarMask]:
     """Call after the target verify launch: the host work overlaps that forward.
-    Under overlap, call it after the sampling barrier: the traversal reads the
-    FSM the barrier advances over the previous batch's committed tokens.
+    Under overlap, call it after the sampling barrier, which advances the FSM.
     """
     vocab_mask, grammar = _generate_token_bitmask(
         grammars,

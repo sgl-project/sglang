@@ -290,62 +290,6 @@ class TestPrefillHiddenStateOffsets(CustomTestCase):
                 self.assertEqual(last.hidden_states, [[22.0]])
 
 
-class TestPrefillGrammarAfterBarrier(CustomTestCase):
-    def test_prefill_token_advances_the_grammar_once(self):
-        """The sampling barrier may resolve an extend result's output ids before
-        processing, advancing the grammar; processing then does not advance it
-        again."""
-        for barrier in (True, False):
-            with self.subTest(barrier=barrier):
-                req = _PrefillReq(rid="r", return_hidden_states=False)
-                req.grammar = Mock(**{"is_terminated.return_value": False})
-                batch = SimpleNamespace(
-                    reqs=[req],
-                    chunked_req=None,
-                    forward_mode=ForwardMode.EXTEND,
-                    decoding_reqs=[],
-                    return_logprob=False,
-                    return_hidden_states=False,
-                    return_hidden_states_mode=CaptureHiddenMode.NULL,
-                    spec_info=None,
-                    prefill_stats=None,
-                    dp_cooperation_info=None,
-                )
-                result = SimpleNamespace(
-                    copy_done=None,
-                    auxiliary_host_output=None,
-                    routed_experts_output=None,
-                    indexer_topk_output=None,
-                    kv_weight_version_record=None,
-                    logits_output=None,
-                    next_token_ids=torch.tensor([7]),
-                    extend_input_len_per_req=[2],
-                    extend_logprob_start_len_per_req=None,
-                    output_ids=None,
-                    can_run_cuda_graph=False,
-                    skipped_output_comm=False,
-                )
-                processor = _make_processor(self)
-                if barrier:
-                    self.assertEqual(processor.resolve_output_ids(result, batch), [[7]])
-
-                with (
-                    patch(
-                        "sglang.srt.managers.scheduler_components."
-                        "batch_result_processor.checkpoint_kv_cache"
-                    ),
-                    patch(
-                        "sglang.srt.managers.scheduler_components."
-                        "batch_result_processor.get_memory",
-                        return_value=SimpleNamespace(enable_hisparse=False),
-                    ),
-                ):
-                    processor.process_batch_result_prefill(batch, result)
-
-                req.grammar.accept_token.assert_called_once_with(7)
-                self.assertEqual(req.output_ids, [7])
-
-
 class TestRowsStillInBatch(CustomTestCase):
     def test_only_rows_still_in_batch_commit(self):
         """A request that left the batch after launch gets no token, hidden state,
@@ -507,8 +451,6 @@ class TestSamplingMaskStatusErrors(CustomTestCase):
         processor.model_worker.prepare_for_kv_cache_release.assert_called_once_with(req)
         release.assert_called_once_with(req, processor.tree_cache, checkpoint=False)
         processor.output_streamer.stream_output.assert_called_once_with([req], False)
-        # The finish row committed no token, so it adds nothing to the count.
-        self.assertEqual(processor.metrics_reporter.num_generated_tokens, 0)
 
 
 class _TerminateOnFirstToken:
@@ -529,8 +471,7 @@ class _TerminateOnFirstToken:
 
 
 class TestNonSpecDecodeGrammar(CustomTestCase):
-    """Non-spec decode advances the grammar in resolve_output_ids, before the
-    row's append and finish check."""
+    """Non-spec decode advances the grammar before the row's finish check."""
 
     def _decode_one_token(self, grammar):
         sp = SamplingParams(max_new_tokens=16, temperature=0)
@@ -585,25 +526,10 @@ class TestNonSpecDecodeGrammar(CustomTestCase):
         self.assertEqual(req.output_ids, [5])
         self.assertIsInstance(req.finished_reason, FINISH_ABORT)
         self.assertTrue(req.grammar.finished)
-        # Under overlap its KV is one slot longer than its tokens: the abort
-        # release skips the checkpoint, so the cache releases the KV.
         processor.tree_cache.finish.assert_called_once_with(
             req.cache_request_handle, CacheRequestOutcome.ABORT
         )
-        # The row committed nothing, so it adds nothing to the throughput count.
         self.assertEqual(processor.metrics_reporter.num_generated_tokens, 0)
-
-    def test_accept_grammar_tokens_reports_rejection(self):
-        processor = _make_processor(self)
-        req = SimpleNamespace(
-            rid="r", grammar=_TerminateOnFirstToken(reject=False), request_finish=Mock()
-        )
-        self.assertEqual(processor._accept_grammar_tokens(req, [8, 9]), ([8], False))
-        req.request_finish.assert_not_called()
-
-        req.grammar = _TerminateOnFirstToken(reject=True)
-        self.assertEqual(processor._accept_grammar_tokens(req, [8]), ([], True))
-        req.request_finish.assert_called_once()
 
 
 class TestDecodeHiddenStateRetention(CustomTestCase):

@@ -170,11 +170,8 @@ class SpeculativeAlgorithm(Enum):
         return self.is_dflash_family()
 
     def supports_sampling_barrier(self) -> bool:
-        # Whether the worker calls the scheduler's sampling barrier inside verify(),
-        # for the grammar FSM advance and the custom logit processors' pending
-        # output ids, so spec decode with either keeps overlap.
-        # Needs a GPU draft phase to hide the grammar CPU work under: NGRAM drafts
-        # from a host corpus lookup, so it stays synchronous by design.
+        # Whether verify() calls the sampling barrier. Needs a GPU draft phase to
+        # hide its CPU work under: NGRAM drafts on the host, so it stays sync.
         # STANDALONE inherits the EAGLE V2 worker's verify path, barrier included.
         return (
             self.is_eagle()

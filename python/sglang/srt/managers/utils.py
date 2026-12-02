@@ -156,13 +156,11 @@ class GenerationBatchResult:
     # algorithms have one bonus token; UNO also emits its clean root.
     num_non_draft_tokens_per_req: int = 1
 
-    # Per batch row, the output ids processing this result adds to
-    # req.output_ids; set once by SchedulerBatchResultProcessor.resolve_output_ids,
-    # which advances the grammar FSM as it resolves them.
+    # Per batch row, set together by SchedulerBatchResultProcessor.resolve_output_ids:
+    # what this result adds to req.output_ids, grammar rejection, spec accept lens.
     output_ids: Optional[List[List[int]]] = None
-    # Per batch row, whether resolve_output_ids saw the grammar reject a decode
-    # row's token (always False for extend rows); set together with output_ids.
     grammar_rejected_rows: Optional[List[bool]] = None
+    accept_lens_cpu: Optional[List[int]] = None
 
     # FIXME(lsyin): maybe move to a better place?
     # sync path: forward stream -> output processor
