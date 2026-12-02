@@ -771,12 +771,25 @@ SGL_DEVICE void cp_async_wait_all() {
   asm volatile("cp.async.wait_all;" ::: "memory");
 }
 
-// Issued before the PDL wait: the page table, like seq_lens, is not the indexer's output.
+// Issued before the PDL wait: the page table, like seq_lens, is not the indexer's output. A row whose table is
+// 16-byte aligned copies four entries per cp.async; its partial last group, and unaligned rows, copy one at a time.
 SGL_DEVICE bool stage_pages(const PageTransform& t, uint32_t seq_len, int32_t* s_pages) {
   const uint32_t num_pages = (seq_len + (1u << t.page_bits) - 1) >> t.page_bits;
   if (num_pages > kPtCap) return false;
-  for (uint32_t j = threadIdx.x; j < num_pages; j += kBlockSize) {
-    device::ptx::cp_async_ca_4B(device::ptx::to_shared(s_pages + j), t.page_table + j);
+  if ((reinterpret_cast<uintptr_t>(t.page_table) & 15) == 0) {
+    for (uint32_t j = threadIdx.x * 4; j < num_pages; j += kBlockSize * 4) {
+      if (j + 4 <= num_pages) {
+        device::ptx::cp_async_ca_16B(device::ptx::to_shared(s_pages + j), t.page_table + j);
+      } else {
+        for (uint32_t e = j; e < num_pages; ++e) {
+          device::ptx::cp_async_ca_4B(device::ptx::to_shared(s_pages + e), t.page_table + e);
+        }
+      }
+    }
+  } else {
+    for (uint32_t j = threadIdx.x; j < num_pages; j += kBlockSize) {
+      device::ptx::cp_async_ca_4B(device::ptx::to_shared(s_pages + j), t.page_table + j);
+    }
   }
   return true;
 }
