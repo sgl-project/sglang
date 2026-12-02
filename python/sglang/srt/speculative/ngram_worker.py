@@ -459,7 +459,6 @@ class NGRAMWorker(BaseSpecWorker):
                 batch_result.can_run_cuda_graph,
             )
 
-            verify_input: NgramVerifyInput = batch.spec_info
             host_tree = None
             if verify.needs_host_tree:
                 # From the host tree rather than the device output: no readback to
@@ -473,24 +472,26 @@ class NGRAMWorker(BaseSpecWorker):
                     retrieve_next_sibling_cpu,
                     torch.from_numpy(req_drafts).to(torch.int64).view(bs, -1),
                 )
-            accept = verify.run(
+            logits, sampling_info = verify.adjust(
                 logits_output,
                 draft_tokens=verify_input.draft_token.reshape(
                     bs, verify_input.draft_token_num
                 ),
-                tree=verify_input,
+                verify_input=verify_input,
                 host_tree=host_tree,
                 # Host corpus lookup, so NGRAM stays synchronous: nothing pending.
                 barrier=None,
-                accept_core=lambda logits, sampling_info: accept_draft_tree(
-                    verify,
-                    logits,
-                    sampling_info,
-                    verify_input=verify_input,
-                    logits_output=logits_output,
-                    speculative_runtime_hooks=self._speculative_runtime_hooks,
-                ),
             )
+            accept = accept_draft_tree(
+                batch,
+                logits,
+                sampling_info,
+                watermark=verify.watermark is not None,
+                verify_input=verify_input,
+                logits_output=logits_output,
+                speculative_runtime_hooks=self._speculative_runtime_hooks,
+            )
+            accept = verify.commit(accept, logits_output=logits_output)
             predict, accept_lens, accept_index = (
                 accept.tokens,
                 accept.accept_lens,
