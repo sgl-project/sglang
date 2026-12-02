@@ -160,11 +160,13 @@ class TestSamplingParamsTruncation(CustomTestCase):
                 type_ids = [list(pair[1]) for pair in pairs]
                 manager._create_tokenized_object = Mock()
                 if batch_encode:
-                    manager._tokenize_texts = AsyncMock(return_value=(ids, type_ids))
+                    manager._tokenize_texts = AsyncMock(
+                        return_value=(ids, type_ids, None)
+                    )
                     asyncio.run(manager._batch_tokenize_and_process(len(pairs), req))
                 else:
                     manager._tokenize_texts = AsyncMock(
-                        side_effect=list(zip(ids, type_ids))
+                        side_effect=[(i, t, None) for i, t in zip(ids, type_ids)]
                     )
                     for i in range(len(pairs)):
                         asyncio.run(manager._tokenize_one_request(req[i]))

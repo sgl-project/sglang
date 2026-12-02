@@ -16,7 +16,7 @@ from sglang.test.test_utils import CustomTestCase, maybe_stub_sgl_kernel
 maybe_stub_sgl_kernel()
 
 from sglang.srt.managers.io_struct import flatten_output_ids  # noqa: E402
-from sglang.srt.managers.schedule_batch import Req  # noqa: E402
+from sglang.srt.managers.req import Req  # noqa: E402
 from sglang.srt.rust_server import server as server_module  # noqa: E402
 from sglang.srt.rust_server.server import RustServer  # noqa: E402
 
@@ -50,7 +50,14 @@ NO_EXTRAS = dict.fromkeys(
         )
         for part in ("val", "idx")
     ]
-    + ["output_hidden_states", "customized_info"]
+    + [
+        "input_top_logprobs_val_flat",
+        "input_top_logprobs_idx_flat",
+        "input_top_logprobs_flat_null_prefix",
+        "input_top_logprobs_weights",
+        "output_hidden_states",
+        "customized_info",
+    ]
 )
 
 
@@ -474,6 +481,7 @@ def build_rust_frame_metadata_fixture() -> dict:
     return {
         "batch": batch,
         "logprob_batch": logprob_batch,
+        "prompt_logprobs": prompt_logprob_batch(push_generation),
         "host_tier": host_tier,
         "storage_tier": storage_tier,
         "request_stats": stats_batch(),
@@ -483,6 +491,80 @@ def build_rust_frame_metadata_fixture() -> dict:
             "meta_info": meta_info(aborted, 3, abort=True),
         },
     }
+
+
+def prompt_logprob_batch(push_generation) -> dict:
+    """A frame of prompt top logprobs: a request's nested rows, a request's
+    rows the scheduler assembled as arrays (`return_flat_raw_top_logprobs`),
+    each with an input candidate selector's weights, and a request with
+    neither. With it, the `meta_info` keys Python's TokenizerManager renders
+    outside the schema for each layout a client may ask for, as its response
+    encoder writes them: the Rust frontend must write the same bytes."""
+    import numpy as np
+
+    from sglang.srt.managers.tokenizer_manager import (
+        _build_flat_top_logprobs_fields,
+        _build_flat_top_logprobs_fields_from_arrays,
+        _build_top_logprobs_weights_fields,
+    )
+    from sglang.srt.utils.json_response import dumps_json
+
+    # A JSON null (-inf), float32 values whose shortest repr is long, a
+    # subnormal weight and a zero one.
+    val = np.array([[-0.1, -2.5], [float("-inf"), -1e-7]], dtype=np.float32)
+    idx = np.array([[5, 9], [0, 151_000]], dtype=np.int32)
+    weights = np.array([[0.7, 0.3], [1.0, 1e-45]], dtype=np.float32)
+    out_val, out_idx = [[-0.5, -0.75]], [[2, 4]]
+    frame = push_generation(
+        False,
+        {},
+        rids=["nested", "flat", "plain"],
+        finished_reasons=[{"type": "length", "length": 1}] * 3,
+        prompt_tokens=[3, 3, 3],
+        output_ids_flat=array("q", [2, 2, 7]),
+        output_ids_offsets=[0, 1, 2, 3],
+        cached_tokens=[0] * 3,
+        reasoning_tokens=[0] * 3,
+        weight_versions=None,
+        output_top_logprobs_val=[out_val, out_val, []],
+        output_top_logprobs_idx=[out_idx, out_idx, []],
+        input_top_logprobs_val=[[None, *val.tolist()], [], []],
+        input_top_logprobs_idx=[[None, *idx.tolist()], [], []],
+        input_top_logprobs_val_flat=[None, val, None],
+        input_top_logprobs_idx_flat=[None, idx, None],
+        input_top_logprobs_flat_null_prefix=[None, 1, None],
+        input_top_logprobs_weights=[weights, weights, None],
+    )
+
+    def keys(*fields):
+        return dumps_json({k: v for f in fields for k, v in f.items()}).decode()
+
+    flat, b64 = (
+        _build_flat_top_logprobs_fields_from_arrays("input", val, idx, 1, return_b64)
+        for return_b64 in (False, True)
+    )
+    flat_weights, b64_weights = (
+        _build_top_logprobs_weights_fields(weights, 3, flat=True, return_b64=return_b64)
+        for return_b64 in (False, True)
+    )
+    frame["keys"] = {
+        "nested": keys(_build_top_logprobs_weights_fields(weights, 3, False, False)),
+        "flat": keys(flat, flat_weights),
+        "b64": keys(b64, b64_weights),
+        "flat_output": keys(
+            flat,
+            flat_weights,
+            _build_flat_top_logprobs_fields("output", out_val, out_idx, 2),
+        ),
+        "b64_output": keys(
+            b64,
+            b64_weights,
+            _build_flat_top_logprobs_fields(
+                "output", out_val, out_idx, 2, return_b64=True
+            ),
+        ),
+    }
+    return frame
 
 
 def generation_payload(rows: dict, **columns) -> SimpleNamespace:
@@ -1091,6 +1173,10 @@ class TestRustServerExtension(CustomTestCase):
             input_token_ids_logprobs_val=no_cells,
             input_token_ids_logprobs_idx=no_cells,
             output_hidden_states=[None, None, None, [[0.5, 1.5]]],
+            input_top_logprobs_val_flat=None,
+            input_top_logprobs_idx_flat=None,
+            input_top_logprobs_flat_null_prefix=None,
+            input_top_logprobs_weights=None,
             customized_info=None,
         )
         server = RustServer(Mock(), http_port=0)
