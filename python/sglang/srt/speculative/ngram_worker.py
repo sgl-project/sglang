@@ -21,6 +21,7 @@ from sglang.srt.runtime_context import (
     get_schedule,
     get_spec,
 )
+from sglang.srt.sampling.host_verify_tree import HostVerifyTree
 from sglang.srt.server_args import ServerArgs
 from sglang.srt.speculative.base_spec_worker import BaseSpecWorker, EagleDraftWorkerBase
 from sglang.srt.speculative.cpp_ngram.ngram_corpus import NgramCorpus
@@ -28,7 +29,6 @@ from sglang.srt.speculative.eagle_worker_common import (
     accept_draft_tree,
     bind_eagle_runtime_hooks,
 )
-from sglang.srt.speculative.host_verify_tree import HostVerifyTree
 from sglang.srt.speculative.ngram_info import NgramVerifyInput
 from sglang.srt.speculative.spec_utils import (
     commit_mamba_states_after_verify,

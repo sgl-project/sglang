@@ -12,6 +12,7 @@ from sglang.srt.sampling.custom_logit_processor import (
     ROW_PREFIX_KEY,
     CustomLogitProcessor,
 )
+from sglang.srt.sampling.host_verify_tree import HostVerifyTree
 from sglang.srt.sampling.sampling_batch_info import (
     ProcessorRows,
     SamplingBatchInfo,
@@ -22,7 +23,6 @@ from sglang.srt.sampling.verify_accept import BlockAccept, TreeAccept
 from sglang.srt.speculative import eagle_utils
 from sglang.srt.speculative.dspark_components.dspark_worker_v2 import DSparkWorkerV2
 from sglang.srt.speculative.eagle_worker_common import accept_draft_tree
-from sglang.srt.speculative.host_verify_tree import HostVerifyTree
 from sglang.srt.speculative.ngram_info import NgramVerifyInput
 from sglang.test.ci.ci_register import register_cuda_ci
 from sglang.test.test_utils import CustomTestCase
@@ -115,11 +115,7 @@ def _batch(processor, *, greedy, device):
 
 
 def _verify(batch):
-    return VerifyStep(
-        batch=batch,
-        facts=batch.sampling_info.facts,
-        watermark=None,
-    )
+    return VerifyStep(batch=batch, watermark=None)
 
 
 class TestFirstRowOnlyAccept(CustomTestCase):

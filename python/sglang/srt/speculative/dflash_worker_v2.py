@@ -68,6 +68,7 @@ from sglang.srt.runtime_context import (
     get_spec,
     mamba_track_grid,
 )
+from sglang.srt.sampling.host_verify_tree import HostVerifyTree
 from sglang.srt.sampling.sampling_batch_info import SamplingBatchInfo, SamplingFacts
 from sglang.srt.sampling.sampling_params_pool import SamplingParamsTable
 from sglang.srt.sampling.sampling_pipeline import VerifyStep
@@ -128,7 +129,6 @@ from sglang.srt.speculative.dspark_components.dspark_planner import (
 from sglang.srt.speculative.dspark_components.dspark_verify import (
     TargetVerifyExecutor,
 )
-from sglang.srt.speculative.host_verify_tree import HostVerifyTree
 from sglang.srt.speculative.lilicorr_utils import (
     build_lilicorr_draft_sampler,
     propose_lilicorr_block,
@@ -938,9 +938,9 @@ class DFlashWorkerV2(BaseSpecWorker):
 
     def _can_skip_verify_logits(self, verify: VerifyStep) -> bool:
         """The accept reads only the target argmax: the vocab shards stay ungathered."""
-        if verify.batch.return_logprob or verify.facts.edits_logits:
-            return False
         sampling_info = verify.batch.sampling_info
+        if verify.batch.return_logprob or sampling_info.facts.edits_logits:
+            return False
         # A sampling mask is captured from the full target distribution.
         if sampling_info.sampling_mask_batch_indices is not None:
             return False
@@ -3932,13 +3932,13 @@ class DFlashWorkerV2(BaseSpecWorker):
                 prefix_lens=prefix_lens,
                 draft_tokens=draft_tokens[:, 1:],
                 bonus_tokens=bonus_tokens,
-                correct_len=num_correct_drafts,
+                num_correct_drafts=num_correct_drafts,
                 cap_trim_lens=(
                     torch.zeros_like(accept_lens)
                     if cap_trim_lens is None
                     else cap_trim_lens
                 ),
-                commit_lens=accept_lens,
+                accept_lens=accept_lens,
                 rids=[req.rid for req in batch.reqs],
             )
         )
