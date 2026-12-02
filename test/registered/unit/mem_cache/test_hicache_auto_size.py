@@ -1,3 +1,5 @@
+import os
+import tempfile
 import unittest
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
@@ -11,7 +13,7 @@ from sglang.srt.mem_cache.cache_init_params import CacheInitParams
 from sglang.srt.mem_cache.kv.alloc.id_space import IdSpaceKind
 from sglang.srt.mem_cache.kv.router import KVLayerRouter, PlainPoolRouter
 from sglang.srt.mem_cache.memory_pool import MHATokenToKVPool
-from sglang.srt.mem_cache.pool_host import base
+from sglang.srt.mem_cache.pool_host import base, common, rocm_budget
 from sglang.srt.mem_cache.pool_host.mha import MHATokenToKVPoolHost
 from sglang.srt.mem_cache.swa_memory_pool import SWAKVPool
 from sglang.srt.runtime_context import get_context, get_memory
@@ -223,6 +225,46 @@ class TestHiCacheAutoSize(CustomTestCase):
         self.assertIsNone(
             resolution_result(explicit, "hicache_host_memory_fraction", 0.8)
         )
+
+
+class TestRocmPinnableShare(CustomTestCase):
+    def test_hipHostMalloc_pools_fit_the_free_gtt(self):
+        """hipHostMalloc host pools draw on GTT shared with every process on the node,
+        so a share sized from the TTM limit or the GTT total overflows hipHostMalloc
+        when GTT is the smaller or another engine holds some, on any ROCm GPU."""
+        gib = 1024**3
+        with tempfile.TemporaryDirectory() as root:
+            ttm = os.path.join(root, "pages_limit")
+            with open(ttm, "w") as f:
+                f.write(str(1536 * gib // 4096))
+            device = os.path.join(root, "card0", "device")
+            os.makedirs(device)
+            for name, gtt in (("total", 1376), ("used", 300)):
+                with open(os.path.join(device, f"mem_info_gtt_{name}"), "w") as f:
+                    f.write(str(gtt * gib))
+            free_share = (1076 * gib - rocm_budget.ROCM_PINNED_RESERVE_BYTES * 8) // 8
+            for gfx950 in (True, False):
+                with (
+                    self.subTest(gfx950=gfx950),
+                    patch.object(common, "_is_hip", True),
+                    patch.dict(os.environ, {"HSA_USERPTR_FOR_PAGED_MEM": "0"}),
+                    patch.object(
+                        rocm_budget, "is_gfx95_supported", return_value=gfx950
+                    ),
+                    patch.object(
+                        rocm_budget.resource, "getpagesize", return_value=4096
+                    ),
+                    patch.object(rocm_budget.base, "ranks_per_host", return_value=8),
+                    patch.object(rocm_budget, "_TTM_PAGES_LIMIT_PATH", ttm),
+                    patch.object(
+                        rocm_budget,
+                        "_GTT_INFO_GLOB",
+                        os.path.join(root, "card*", "device", "mem_info_gtt_total"),
+                    ),
+                ):
+                    self.assertEqual(
+                        rocm_budget.rocm_pinnable_share_bytes(), free_share
+                    )
 
 
 if __name__ == "__main__":

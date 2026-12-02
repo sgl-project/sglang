@@ -487,17 +487,22 @@ def _log_hip_owned_host_pool() -> None:
         )
 
 
+def hip_owned_host_memory_enabled() -> bool:
+    """Whether pinned HiCache host pools are hipHostMalloc'd GTT memory on this ROCm
+    process (HSA_USERPTR_FOR_PAGED_MEM=0) rather than hipHostRegister'd USERPTR."""
+    return _is_hip and os.environ.get("HSA_USERPTR_FOR_PAGED_MEM") == "0"
+
+
 def _uses_hip_owned_host_memory(
     pin_memory: bool, allocator: HostTensorAllocator
 ) -> bool:
     # hipHostRegister memory is USERPTR even with HSA_USERPTR_FOR_PAGED_MEM=0; any page
     # migration in it stalls every GPU queue while KFD revalidates. GTT never migrates.
     return (
-        _is_hip
+        hip_owned_host_memory_enabled()
         and pin_memory
         # Storage allocators own their backing (shm fds, registered transfer buffers).
         and type(allocator) is HostTensorAllocator
-        and os.environ.get("HSA_USERPTR_FOR_PAGED_MEM") == "0"
     )
 
 
