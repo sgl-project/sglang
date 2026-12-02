@@ -10,7 +10,10 @@ from sglang.srt.layers.quantization.base_config import QuantizationConfig
 logger = logging.getLogger(__name__)
 
 
-def try_detect_fp4_experts(model_path: str) -> Optional[bool]:
+def try_detect_fp4_experts(
+    model_path: str,
+    weights_path: Optional[str] = None,
+) -> Optional[bool]:
     """True = mxfp4-packed (U8/I8/F4), False = converted FP8 (F8_E4M3) or
     unquantized (BF16/F16/F32),
     None when the header isn't readable (HF slug not cached yet, etc.).
@@ -20,18 +23,28 @@ def try_detect_fp4_experts(model_path: str) -> Optional[bool]:
         probe_routed_expert_weight_dtype,
     )
     from sglang.srt.utils import find_local_repo_dir
+    from sglang.srt.utils.runai_utils import ObjectStorageModel, is_runai_obj_uri
 
-    if os.path.isdir(model_path):
+    if is_runai_obj_uri(model_path):
+        weights_path = weights_path or model_path
+        local_path = ObjectStorageModel.get_path(model_path)
+    elif os.path.isdir(model_path):
         local_path = model_path
     else:
         local_path = find_local_repo_dir(model_path)
         if not local_path or not os.path.isdir(local_path):
-            return None
+            if not (weights_path and is_runai_obj_uri(weights_path)):
+                return None
+            local_path = ""
 
     try:
-        dtype = probe_routed_expert_weight_dtype(local_path)
+        dtype = probe_routed_expert_weight_dtype(local_path, weights_path=weights_path)
     except Exception as e:
-        logger.warning("Failed to probe routed-expert dtype for %s: %s", model_path, e)
+        logger.warning(
+            "Failed to probe routed-expert dtype for %s: %s",
+            weights_path or model_path,
+            e,
+        )
         return None
     if dtype is None:
         return None

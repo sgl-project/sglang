@@ -910,7 +910,10 @@ class ModelConfig:
             ):
                 from sglang.srt.configs.deepseek_v4 import try_detect_fp4_experts
 
-                detected = try_detect_fp4_experts(self.model_path)
+                detected = try_detect_fp4_experts(
+                    self.model_path,
+                    weights_path=getattr(self, "model_weights", None),
+                )
                 if detected is not None:
                     self.is_fp4_experts = detected
                     logger.info(

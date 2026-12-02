@@ -104,42 +104,87 @@ _ROUTED_EXPERT_KEY_RE = re.compile(
 )
 
 
-def probe_routed_expert_weight_dtype(model_path: str) -> Optional[str]:
+def _read_local_safetensors_header(shard_path: str) -> dict:
+    with open(shard_path, "rb") as f:
+        raw_len = f.read(8)
+        if len(raw_len) < 8:
+            raise ValueError(f"Truncated safetensors file: {shard_path}")
+        (header_len,) = struct.unpack("<Q", raw_len)
+        return json.loads(f.read(header_len))
+
+
+def probe_routed_expert_weight_dtype(
+    model_path: str,
+    weights_path: Optional[str] = None,
+) -> Optional[str]:
     """Return the safetensors dtype string (e.g. ``F8_E4M3``, ``U8``) of one
-    routed-expert weight tensor, or ``None`` if the checkpoint is remote or has
-    no matching key. Reads only the safetensors header of the relevant shard.
+    routed-expert weight tensor, or ``None`` if no matching key or shard header
+    is accessible. Reads only the safetensors header of the relevant shard.
+
+    When ``model_path`` is a metadata-only cache directory (e.g. RunAI Model
+    Streamer's local cache where ``model.safetensors.index.json`` is present
+    but ``*.safetensors`` shards stay on object storage), ``weights_path`` can
+    provide the remote object-storage URI so the single target shard header is
+    streamed directly; if no local shard exists and ``weights_path`` is not a
+    supported remote URI, returns ``None`` cleanly.
     """
-    if not os.path.isdir(model_path):
+    from sglang.srt.utils.runai_utils import (
+        is_runai_obj_uri,
+        list_safetensors,
+        read_safetensors_header,
+    )
+
+    is_local_dir = bool(model_path) and os.path.isdir(model_path)
+    has_runai_remote = bool(weights_path) and is_runai_obj_uri(weights_path)
+    if not is_local_dir and not has_runai_remote:
         return None
 
-    index_file = os.path.join(model_path, "model.safetensors.index.json")
     target_key = None
-    target_shard_path = None
+    header = None
 
-    if os.path.exists(index_file):
+    index_file = (
+        os.path.join(model_path, "model.safetensors.index.json")
+        if is_local_dir
+        else None
+    )
+    if index_file and os.path.exists(index_file):
         with open(index_file) as f:
             index = json.load(f)
         weight_map = index.get("weight_map", {}) or {}
+        target_shard_name = None
         for k, shard in weight_map.items():
             if _ROUTED_EXPERT_KEY_RE.search(k):
                 target_key = k
-                target_shard_path = os.path.join(model_path, shard)
+                target_shard_name = shard
                 break
-        if target_key is None:
+        if target_key is None or target_shard_name is None:
+            return None
+
+        local_shard_path = os.path.join(model_path, target_shard_name)
+        if os.path.isfile(local_shard_path):
+            header = _read_local_safetensors_header(local_shard_path)
+        elif has_runai_remote:
+            remote_shard_uri = (
+                f"{weights_path.rstrip('/')}/{target_shard_name.lstrip('/')}"
+            )
+            header = read_safetensors_header(remote_shard_uri)
+        else:
             return None
     else:
-        shards = sorted(Path(model_path).glob("*.safetensors"))
-        if not shards:
+        shards = sorted(Path(model_path).glob("*.safetensors")) if is_local_dir else []
+        if shards:
+            header = _read_local_safetensors_header(str(shards[0]))
+        elif has_runai_remote:
+            remote_shards = sorted(list_safetensors(weights_path))
+            if not remote_shards:
+                return None
+            header = read_safetensors_header(remote_shards[0])
+        else:
             return None
-        target_shard_path = str(shards[0])
-
-    with open(target_shard_path, "rb") as f:
-        (header_len,) = struct.unpack("<Q", f.read(8))
-        header = json.loads(f.read(header_len))
 
     if target_key is not None:
         meta = header.get(target_key)
-        return meta.get("dtype") if meta else None
+        return meta.get("dtype") if isinstance(meta, dict) else None
 
     for k, meta in header.items():
         if k == "__metadata__" or not isinstance(meta, dict):
