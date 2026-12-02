@@ -2,6 +2,7 @@
 title: MOSS-Image
 description: "Serve MOSS-Image with native Qwen3.5 conditioning, FLUX.2 decoding, and request-level guidance."
 modalities: [image]
+use_cases: [image-generation]
 ---
 
 import { DiffusionModelTags } from '/src/snippets/diffusion/model-tags.jsx';

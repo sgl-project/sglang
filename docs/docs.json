@@ -1290,533 +1290,538 @@
         "tab": "Cookbook",
         "groups": [
           {
-            "group": "Cookbook",
-            "icon": "book",
+            "group": "Overview",
             "pages": [
-              "cookbook/intro",
+              "cookbook/intro"
+            ]
+          },
+          {
+            "group": "Browse Models",
+            "pages": [
+              "cookbook/browse/by-modality",
+              "cookbook/browse/by-use-case",
               {
-                "group": "Autoregressive Models",
+                "group": "By Provider",
+                "expanded": true,
                 "pages": [
-                  "cookbook/autoregressive/intro",
                   {
-                    "group": "Amazon",
+                    "group": "Autoregressive Models",
                     "pages": [
-                      "cookbook/autoregressive/Amazon/Ergo"
+                      "cookbook/autoregressive/intro",
+                      {
+                        "group": "Amazon",
+                        "pages": [
+                          "cookbook/autoregressive/Amazon/Ergo"
+                        ]
+                      },
+                      {
+                        "group": "Baidu",
+                        "pages": [
+                          "cookbook/autoregressive/Baidu/ERNIE-5.5-Flash",
+                          "cookbook/autoregressive/Baidu/Ernie4.5",
+                          "cookbook/autoregressive/Baidu/Ernie4.5-VL",
+                          "cookbook/autoregressive/Baidu/Unlimited-OCR-2",
+                          "cookbook/autoregressive/Baidu/PaddleOCR-VL",
+                          "cookbook/autoregressive/Baidu/Unlimited-OCR"
+                        ]
+                      },
+                      {
+                        "group": "Cloudflare",
+                        "pages": [
+                          "cookbook/autoregressive/Cloudflare/clef"
+                        ]
+                      },
+                      {
+                        "group": "DeepReinforce",
+                        "pages": [
+                          "cookbook/autoregressive/DeepReinforce/Ornith-1.5",
+                          "cookbook/autoregressive/DeepReinforce/Ornith-1.0"
+                        ]
+                      },
+                      {
+                        "group": "DeepSeek",
+                        "pages": [
+                          "cookbook/autoregressive/DeepSeek/DeepSeek-V4_1",
+                          "cookbook/autoregressive/DeepSeek/DeepSeek-V4",
+                          "cookbook/autoregressive/DeepSeek/DeepSeek-V3_2",
+                          "cookbook/autoregressive/DeepSeek/DeepSeek-V3_1",
+                          "cookbook/autoregressive/DeepSeek/DeepSeek-V3",
+                          "cookbook/autoregressive/DeepSeek/DeepSeek-R1",
+                          "cookbook/autoregressive/DeepSeek/DeepSeek-Math-V2",
+                          "cookbook/autoregressive/DeepSeek/DeepSeek-OCR",
+                          "cookbook/autoregressive/DeepSeek/DeepSeek-OCR-2"
+                        ]
+                      },
+                      {
+                        "group": "FlashLabs",
+                        "pages": [
+                          "cookbook/autoregressive/FlashLabs/Chroma1.0"
+                        ]
+                      },
+                      {
+                        "group": "GigaChat",
+                        "pages": [
+                          "cookbook/autoregressive/GigaChat/GigaChat3.5",
+                          "cookbook/autoregressive/GigaChat/GigaChat3.5-Reasoning",
+                          "cookbook/autoregressive/GigaChat/GigaChat4"
+                        ]
+                      },
+                      {
+                        "group": "GLM (ZAI)",
+                        "pages": [
+                          "cookbook/autoregressive/GLM/GLM-5.3",
+                          "cookbook/autoregressive/GLM/GLM-5.3-Flash",
+                          "cookbook/autoregressive/GLM/GLM-5.2",
+                          "cookbook/autoregressive/GLM/GLM-5.1",
+                          "cookbook/autoregressive/GLM/GLM-5",
+                          "cookbook/autoregressive/GLM/GLM-OCR",
+                          "cookbook/autoregressive/GLM/GLM-Glyph",
+                          "cookbook/autoregressive/GLM/GLM-4.7",
+                          "cookbook/autoregressive/GLM/GLM-4.7-Flash",
+                          "cookbook/autoregressive/GLM/GLM-4.6",
+                          "cookbook/autoregressive/GLM/GLM-4.6V",
+                          "cookbook/autoregressive/GLM/GLM-4.5",
+                          "cookbook/autoregressive/GLM/GLM-4.5V"
+                        ]
+                      },
+                      {
+                        "group": "Google",
+                        "pages": [
+                          "cookbook/autoregressive/Google/EmbeddingGemma",
+                          "cookbook/autoregressive/Google/EmbeddingGemma2",
+                          "cookbook/autoregressive/Google/Gemma4",
+                          "cookbook/autoregressive/Google/DiffusionGemma"
+                        ]
+                      },
+                      {
+                        "group": "IBM",
+                        "pages": [
+                          "cookbook/autoregressive/IBM/Granite-4.2"
+                        ]
+                      },
+                      {
+                        "group": "IFM",
+                        "pages": [
+                          "cookbook/autoregressive/IFM/Jais-3",
+                          "cookbook/autoregressive/IFM/K2-Horizon"
+                        ]
+                      },
+                      {
+                        "group": "InclusionAI",
+                        "pages": [
+                          "cookbook/autoregressive/InclusionAI/Ling-3.2-air",
+                          "cookbook/autoregressive/InclusionAI/Ling-3.1-flash",
+                          "cookbook/autoregressive/InclusionAI/Ling-3.0-flash-VL",
+                          "cookbook/autoregressive/InclusionAI/Ling-3.0-flash",
+                          "cookbook/autoregressive/InclusionAI/Ling-3.0-tiny",
+                          "cookbook/autoregressive/InclusionAI/Ring-2.6-1T",
+                          "cookbook/autoregressive/InclusionAI/Ling-2.6",
+                          "cookbook/autoregressive/InclusionAI/Ling-2.5-1T",
+                          "cookbook/autoregressive/InclusionAI/Ring-2.5-1T",
+                          "cookbook/autoregressive/InclusionAI/LLaDA-2.1"
+                        ]
+                      },
+                      {
+                        "group": "InternLM",
+                        "pages": [
+                          "cookbook/autoregressive/InternLM/Intern-S2-Mobius",
+                          "cookbook/autoregressive/InternLM/Intern-S2-Preview",
+                          "cookbook/autoregressive/InternLM/Intern-S1"
+                        ]
+                      },
+                      {
+                        "group": "InternVL",
+                        "pages": [
+                          "cookbook/autoregressive/InternVL/InternVL3.5"
+                        ]
+                      },
+                      {
+                        "group": "IQuestLab",
+                        "pages": [
+                          "cookbook/autoregressive/IQuestLab/IQuest-Q1"
+                        ]
+                      },
+                      {
+                        "group": "Jina AI",
+                        "pages": [
+                          "cookbook/autoregressive/Jina/Jina-reranker-m0"
+                        ]
+                      },
+                      {
+                        "group": "Kev",
+                        "pages": [
+                          "cookbook/autoregressive/Kev/kev"
+                        ]
+                      },
+                      {
+                        "group": "Kimi (Moonshot AI)",
+                        "pages": [
+                          "cookbook/autoregressive/Moonshotai/Kimi-K3.1-Pro",
+                          "cookbook/autoregressive/Moonshotai/Kimi-K3",
+                          "cookbook/autoregressive/Moonshotai/Kimi-K2.7-Code",
+                          "cookbook/autoregressive/Moonshotai/Kimi-K2.6",
+                          "cookbook/autoregressive/Moonshotai/Kimi-K2.5",
+                          "cookbook/autoregressive/Moonshotai/Kimi-K2",
+                          "cookbook/autoregressive/Moonshotai/Kimi-Linear"
+                        ]
+                      },
+                      {
+                        "group": "LiquidAI",
+                        "pages": [
+                          "cookbook/autoregressive/LiquidAI/LFM3",
+                          "cookbook/autoregressive/LiquidAI/LFM2.5"
+                        ]
+                      },
+                      {
+                        "group": "Meituan",
+                        "pages": [
+                          "cookbook/autoregressive/Meituan/LongCat-2.0"
+                        ]
+                      },
+                      {
+                        "group": "Meta",
+                        "pages": [
+                          "cookbook/autoregressive/Meta/MuseSparkOpen",
+                          "cookbook/autoregressive/Meta/MuseGlimmer",
+                          "cookbook/autoregressive/Meta/Llama4",
+                          "cookbook/autoregressive/Meta/Llama3.3-70B",
+                          "cookbook/autoregressive/Meta/Llama3.1"
+                        ]
+                      },
+                      {
+                        "group": "MiniMax",
+                        "pages": [
+                          "cookbook/autoregressive/MiniMax/MiniMax-M3.1",
+                          "cookbook/autoregressive/MiniMax/MiniMax-M3",
+                          "cookbook/autoregressive/MiniMax/MiniMax-M2.7",
+                          "cookbook/autoregressive/MiniMax/MiniMax-M2",
+                          "cookbook/autoregressive/MiniMax/MiniMax-M2.5"
+                        ]
+                      },
+                      {
+                        "group": "Mistral",
+                        "pages": [
+                          "cookbook/autoregressive/Mistral/Mistral-Large-4",
+                          "cookbook/autoregressive/Mistral/Ministral-3",
+                          "cookbook/autoregressive/Mistral/Mistral-Small-4",
+                          "cookbook/autoregressive/Mistral/Mistral-Medium-3.5",
+                          "cookbook/autoregressive/Mistral/Devstral-2"
+                        ]
+                      },
+                      {
+                        "group": "NVIDIA",
+                        "pages": [
+                          "cookbook/autoregressive/NVIDIA/Nemotron3.5-Super",
+                          "cookbook/autoregressive/NVIDIA/Nemotron3.5-Lightning",
+                          "cookbook/autoregressive/NVIDIA/Nemotron3-Ultra",
+                          "cookbook/autoregressive/NVIDIA/Nemotron3-Nano-Omni",
+                          "cookbook/autoregressive/NVIDIA/Nemotron3-Nano",
+                          "cookbook/autoregressive/NVIDIA/Nemotron3-Super"
+                        ]
+                      },
+                      {
+                        "group": "OpenAI",
+                        "pages": [
+                          "cookbook/autoregressive/OpenAI/GPT-OSS"
+                        ]
+                      },
+                      {
+                        "group": "OpenBMB",
+                        "pages": [
+                          "cookbook/autoregressive/OpenBMB/MiniCPM-V-4_7",
+                          "cookbook/autoregressive/OpenBMB/MiniCPM5-2B",
+                          "cookbook/autoregressive/OpenBMB/MiniCPM-V-4_6"
+                        ]
+                      },
+                      {
+                        "group": "Perplexity",
+                        "pages": [
+                          "cookbook/autoregressive/Perplexity/PPLX-Decider-v1.1-27B",
+                          "cookbook/autoregressive/Perplexity/PPLX-Decider-v1-27B"
+                        ]
+                      },
+                      {
+                        "group": "Poolside",
+                        "pages": [
+                          "cookbook/autoregressive/Poolside/Laguna-S-2.1",
+                          "cookbook/autoregressive/Poolside/Laguna-XS-2.1",
+                          "cookbook/autoregressive/Poolside/Laguna-M.1",
+                          "cookbook/autoregressive/Poolside/Laguna-XS.2"
+                        ]
+                      },
+                      {
+                        "group": "Qwen",
+                        "pages": [
+                          "cookbook/autoregressive/Qwen/Qwen3.8-Flash-Next",
+                          "cookbook/autoregressive/Qwen/Qwen3.8",
+                          "cookbook/autoregressive/Qwen/Qwen3.8-27B",
+                          "cookbook/autoregressive/Qwen/Qwen3.6",
+                          "cookbook/autoregressive/Qwen/Qwen3.5",
+                          "cookbook/autoregressive/Qwen/Qwen3",
+                          "cookbook/autoregressive/Qwen/Qwen3-Next",
+                          "cookbook/autoregressive/Qwen/Qwen3-Coder",
+                          "cookbook/autoregressive/Qwen/Qwen3-Coder-Next",
+                          "cookbook/autoregressive/Qwen/Qwen3-VL",
+                          "cookbook/autoregressive/Qwen/Qwen2.5-VL"
+                        ]
+                      },
+                      {
+                        "group": "RadixArk",
+                        "pages": [
+                          "cookbook/autoregressive/RadixArk/DaisyRose-27B"
+                        ]
+                      },
+                      {
+                        "group": "Recursive",
+                        "pages": [
+                          "cookbook/autoregressive/Recursive/Flint"
+                        ]
+                      },
+                      {
+                        "group": "RedNote",
+                        "pages": [
+                          "cookbook/autoregressive/RedNote/Dots3-Note"
+                        ]
+                      },
+                      {
+                        "group": "Reflection",
+                        "pages": [
+                          "cookbook/autoregressive/Reflection/Beam-1_0"
+                        ]
+                      },
+                      {
+                        "group": "StepFun",
+                        "pages": [
+                          "cookbook/autoregressive/StepFun/Step-5-Preview",
+                          "cookbook/autoregressive/StepFun/Step-3.7-Flash",
+                          "cookbook/autoregressive/StepFun/Step3.5",
+                          "cookbook/autoregressive/StepFun/Step3-VL-10B"
+                        ]
+                      },
+                      {
+                        "group": "Tencent",
+                        "pages": [
+                          "cookbook/autoregressive/Tencent/Hy4",
+                          "cookbook/autoregressive/Tencent/Hy4-flash",
+                          "cookbook/autoregressive/Tencent/Hy4-Preview",
+                          "cookbook/autoregressive/Tencent/Hy3",
+                          "cookbook/autoregressive/Tencent/Hunyuan3-Preview"
+                        ]
+                      },
+                      {
+                        "group": "Thinking Machines",
+                        "pages": [
+                          "cookbook/autoregressive/ThinkingMachines/Inkling-2-Mini",
+                          "cookbook/autoregressive/ThinkingMachines/Inkling-2-Small",
+                          "cookbook/autoregressive/ThinkingMachines/Inkling",
+                          "cookbook/autoregressive/ThinkingMachines/Inkling-Small"
+                        ]
+                      },
+                      {
+                        "group": "Xiaomi",
+                        "pages": [
+                          "cookbook/autoregressive/Xiaomi/MiMo-V2.6",
+                          "cookbook/autoregressive/Xiaomi/MiMo-V2.5",
+                          "cookbook/autoregressive/Xiaomi/MiMo-V2-Flash"
+                        ]
+                      }
                     ]
                   },
                   {
-                    "group": "Baidu",
+                    "group": "Diffusion Models",
                     "pages": [
-                      "cookbook/autoregressive/Baidu/ERNIE-5.5-Flash",
-                      "cookbook/autoregressive/Baidu/Ernie4.5",
-                      "cookbook/autoregressive/Baidu/Ernie4.5-VL",
-                      "cookbook/autoregressive/Baidu/Unlimited-OCR-2",
-                      "cookbook/autoregressive/Baidu/PaddleOCR-VL",
-                      "cookbook/autoregressive/Baidu/Unlimited-OCR"
-                    ]
-                  },
-                  {
-                    "group": "Cloudflare",
-                    "pages": [
-                      "cookbook/autoregressive/Cloudflare/clef"
-                    ]
-                  },
-                  {
-                    "group": "DeepReinforce",
-                    "pages": [
-                      "cookbook/autoregressive/DeepReinforce/Ornith-1.5",
-                      "cookbook/autoregressive/DeepReinforce/Ornith-1.0"
-                    ]
-                  },
-                  {
-                    "group": "DeepSeek",
-                    "pages": [
-                      "cookbook/autoregressive/DeepSeek/DeepSeek-V4_1",
-                      "cookbook/autoregressive/DeepSeek/DeepSeek-V4",
-                      "cookbook/autoregressive/DeepSeek/DeepSeek-V3_2",
-                      "cookbook/autoregressive/DeepSeek/DeepSeek-V3_1",
-                      "cookbook/autoregressive/DeepSeek/DeepSeek-V3",
-                      "cookbook/autoregressive/DeepSeek/DeepSeek-R1",
-                      "cookbook/autoregressive/DeepSeek/DeepSeek-Math-V2",
-                      "cookbook/autoregressive/DeepSeek/DeepSeek-OCR",
-                      "cookbook/autoregressive/DeepSeek/DeepSeek-OCR-2"
-                    ]
-                  },
-                  {
-                    "group": "FlashLabs",
-                    "pages": [
-                      "cookbook/autoregressive/FlashLabs/Chroma1.0"
-                    ]
-                  },
-                  {
-                    "group": "GigaChat",
-                    "pages": [
-                      "cookbook/autoregressive/GigaChat/GigaChat3.5",
-                      "cookbook/autoregressive/GigaChat/GigaChat3.5-Reasoning",
-                      "cookbook/autoregressive/GigaChat/GigaChat4"
-                    ]
-                  },
-                  {
-                    "group": "GLM (ZAI)",
-                    "pages": [
-                      "cookbook/autoregressive/GLM/GLM-5.3",
-                      "cookbook/autoregressive/GLM/GLM-5.3-Flash",
-                      "cookbook/autoregressive/GLM/GLM-5.2",
-                      "cookbook/autoregressive/GLM/GLM-5.1",
-                      "cookbook/autoregressive/GLM/GLM-5",
-                      "cookbook/autoregressive/GLM/GLM-OCR",
-                      "cookbook/autoregressive/GLM/GLM-Glyph",
-                      "cookbook/autoregressive/GLM/GLM-4.7",
-                      "cookbook/autoregressive/GLM/GLM-4.7-Flash",
-                      "cookbook/autoregressive/GLM/GLM-4.6",
-                      "cookbook/autoregressive/GLM/GLM-4.6V",
-                      "cookbook/autoregressive/GLM/GLM-4.5",
-                      "cookbook/autoregressive/GLM/GLM-4.5V"
-                    ]
-                  },
-                  {
-                    "group": "Google",
-                    "pages": [
-                      "cookbook/autoregressive/Google/EmbeddingGemma",
-                      "cookbook/autoregressive/Google/EmbeddingGemma2",
-                      "cookbook/autoregressive/Google/Gemma4",
-                      "cookbook/autoregressive/Google/DiffusionGemma"
-                    ]
-                  },
-                  {
-                    "group": "IBM",
-                    "pages": [
-                      "cookbook/autoregressive/IBM/Granite-4.2"
-                    ]
-                  },
-                  {
-                    "group": "IFM",
-                    "pages": [
-                      "cookbook/autoregressive/IFM/Jais-3",
-                      "cookbook/autoregressive/IFM/K2-Horizon"
-                    ]
-                  },
-                  {
-                    "group": "InclusionAI",
-                    "pages": [
-                      "cookbook/autoregressive/InclusionAI/Ling-3.2-air",
-                      "cookbook/autoregressive/InclusionAI/Ling-3.1-flash",
-                      "cookbook/autoregressive/InclusionAI/Ling-3.0-flash-VL",
-                      "cookbook/autoregressive/InclusionAI/Ling-3.0-flash",
-                      "cookbook/autoregressive/InclusionAI/Ling-3.0-tiny",
-                      "cookbook/autoregressive/InclusionAI/Ring-2.6-1T",
-                      "cookbook/autoregressive/InclusionAI/Ling-2.6",
-                      "cookbook/autoregressive/InclusionAI/Ling-2.5-1T",
-                      "cookbook/autoregressive/InclusionAI/Ring-2.5-1T",
-                      "cookbook/autoregressive/InclusionAI/LLaDA-2.1"
-                    ]
-                  },
-                  {
-                    "group": "InternLM",
-                    "pages": [
-                      "cookbook/autoregressive/InternLM/Intern-S2-Mobius",
-                      "cookbook/autoregressive/InternLM/Intern-S2-Preview",
-                      "cookbook/autoregressive/InternLM/Intern-S1"
-                    ]
-                  },
-                  {
-                    "group": "InternVL",
-                    "pages": [
-                      "cookbook/autoregressive/InternVL/InternVL3.5"
-                    ]
-                  },
-                  {
-                    "group": "IQuestLab",
-                    "pages": [
-                      "cookbook/autoregressive/IQuestLab/IQuest-Q1"
-                    ]
-                  },
-                  {
-                    "group": "Jina AI",
-                    "pages": [
-                      "cookbook/autoregressive/Jina/Jina-reranker-m0"
-                    ]
-                  },
-                  {
-                    "group": "Kev",
-                    "pages": [
-                      "cookbook/autoregressive/Kev/kev"
-                    ]
-                  },
-                  {
-                    "group": "Kimi (Moonshot AI)",
-                    "pages": [
-                      "cookbook/autoregressive/Moonshotai/Kimi-K3.1-Pro",
-                      "cookbook/autoregressive/Moonshotai/Kimi-K3",
-                      "cookbook/autoregressive/Moonshotai/Kimi-K2.7-Code",
-                      "cookbook/autoregressive/Moonshotai/Kimi-K2.6",
-                      "cookbook/autoregressive/Moonshotai/Kimi-K2.5",
-                      "cookbook/autoregressive/Moonshotai/Kimi-K2",
-                      "cookbook/autoregressive/Moonshotai/Kimi-Linear"
-                    ]
-                  },
-                  {
-                    "group": "LiquidAI",
-                    "pages": [
-                      "cookbook/autoregressive/LiquidAI/LFM3",
-                      "cookbook/autoregressive/LiquidAI/LFM2.5"
-                    ]
-                  },
-                  {
-                    "group": "Meituan",
-                    "pages": [
-                      "cookbook/autoregressive/Meituan/LongCat-2.0"
-                    ]
-                  },
-                  {
-                    "group": "Meta",
-                    "pages": [
-                      "cookbook/autoregressive/Meta/MuseSparkOpen",
-                      "cookbook/autoregressive/Meta/MuseGlimmer",
-                      "cookbook/autoregressive/Meta/Llama4",
-                      "cookbook/autoregressive/Meta/Llama3.3-70B",
-                      "cookbook/autoregressive/Meta/Llama3.1"
-                    ]
-                  },
-                  {
-                    "group": "MiniMax",
-                    "pages": [
-                      "cookbook/autoregressive/MiniMax/MiniMax-M3.1",
-                      "cookbook/autoregressive/MiniMax/MiniMax-M3",
-                      "cookbook/autoregressive/MiniMax/MiniMax-M2.7",
-                      "cookbook/autoregressive/MiniMax/MiniMax-M2",
-                      "cookbook/autoregressive/MiniMax/MiniMax-M2.5"
-                    ]
-                  },
-                  {
-                    "group": "Mistral",
-                    "pages": [
-                      "cookbook/autoregressive/Mistral/Mistral-Large-4",
-                      "cookbook/autoregressive/Mistral/Ministral-3",
-                      "cookbook/autoregressive/Mistral/Mistral-Small-4",
-                      "cookbook/autoregressive/Mistral/Mistral-Medium-3.5",
-                      "cookbook/autoregressive/Mistral/Devstral-2"
-                    ]
-                  },
-                  {
-                    "group": "NVIDIA",
-                    "pages": [
-                      "cookbook/autoregressive/NVIDIA/Nemotron3.5-Super",
-                      "cookbook/autoregressive/NVIDIA/Nemotron3.5-Lightning",
-                      "cookbook/autoregressive/NVIDIA/Nemotron3-Ultra",
-                      "cookbook/autoregressive/NVIDIA/Nemotron3-Nano-Omni",
-                      "cookbook/autoregressive/NVIDIA/Nemotron3-Nano",
-                      "cookbook/autoregressive/NVIDIA/Nemotron3-Super"
-                    ]
-                  },
-                  {
-                    "group": "OpenAI",
-                    "pages": [
-                      "cookbook/autoregressive/OpenAI/GPT-OSS"
-                    ]
-                  },
-                  {
-                    "group": "OpenBMB",
-                    "pages": [
-                      "cookbook/autoregressive/OpenBMB/MiniCPM-V-4_7",
-                      "cookbook/autoregressive/OpenBMB/MiniCPM5-2B",
-                      "cookbook/autoregressive/OpenBMB/MiniCPM-V-4_6"
-                    ]
-                  },
-                  {
-                    "group": "Perplexity",
-                    "pages": [
-                      "cookbook/autoregressive/Perplexity/PPLX-Decider-v1.1-27B",
-                      "cookbook/autoregressive/Perplexity/PPLX-Decider-v1-27B"
-                    ]
-                  },
-                  {
-                    "group": "Poolside",
-                    "pages": [
-                      "cookbook/autoregressive/Poolside/Laguna-S-2.1",
-                      "cookbook/autoregressive/Poolside/Laguna-XS-2.1",
-                      "cookbook/autoregressive/Poolside/Laguna-M.1",
-                      "cookbook/autoregressive/Poolside/Laguna-XS.2"
-                    ]
-                  },
-                  {
-                    "group": "Qwen",
-                    "pages": [
-                      "cookbook/autoregressive/Qwen/Qwen3.8-Flash-Next",
-                      "cookbook/autoregressive/Qwen/Qwen3.8",
-                      "cookbook/autoregressive/Qwen/Qwen3.8-27B",
-                      "cookbook/autoregressive/Qwen/Qwen3.6",
-                      "cookbook/autoregressive/Qwen/Qwen3.5",
-                      "cookbook/autoregressive/Qwen/Qwen3",
-                      "cookbook/autoregressive/Qwen/Qwen3-Next",
-                      "cookbook/autoregressive/Qwen/Qwen3-Coder",
-                      "cookbook/autoregressive/Qwen/Qwen3-Coder-Next",
-                      "cookbook/autoregressive/Qwen/Qwen3-VL",
-                      "cookbook/autoregressive/Qwen/Qwen2.5-VL"
-                    ]
-                  },
-                  {
-                    "group": "RadixArk",
-                    "pages": [
-                      "cookbook/autoregressive/RadixArk/DaisyRose-27B"
-                    ]
-                  },
-                  {
-                    "group": "Recursive",
-                    "pages": [
-                      "cookbook/autoregressive/Recursive/Flint"
-                    ]
-                  },
-                  {
-                    "group": "RedNote",
-                    "pages": [
-                      "cookbook/autoregressive/RedNote/Dots3-Note"
-                    ]
-                  },
-                  {
-                    "group": "Reflection",
-                    "pages": [
-                      "cookbook/autoregressive/Reflection/Beam-1_0"
-                    ]
-                  },
-                  {
-                    "group": "StepFun",
-                    "pages": [
-                      "cookbook/autoregressive/StepFun/Step-5-Preview",
-                      "cookbook/autoregressive/StepFun/Step-3.7-Flash",
-                      "cookbook/autoregressive/StepFun/Step3.5",
-                      "cookbook/autoregressive/StepFun/Step3-VL-10B"
-                    ]
-                  },
-                  {
-                    "group": "Tencent",
-                    "pages": [
-                      "cookbook/autoregressive/Tencent/Hy4",
-                      "cookbook/autoregressive/Tencent/Hy4-flash",
-                      "cookbook/autoregressive/Tencent/Hy4-Preview",
-                      "cookbook/autoregressive/Tencent/Hy3",
-                      "cookbook/autoregressive/Tencent/Hunyuan3-Preview"
-                    ]
-                  },
-                  {
-                    "group": "Thinking Machines",
-                    "pages": [
-                      "cookbook/autoregressive/ThinkingMachines/Inkling-2-Mini",
-                      "cookbook/autoregressive/ThinkingMachines/Inkling-2-Small",
-                      "cookbook/autoregressive/ThinkingMachines/Inkling",
-                      "cookbook/autoregressive/ThinkingMachines/Inkling-Small"
-                    ]
-                  },
-                  {
-                    "group": "Xiaomi",
-                    "pages": [
-                      "cookbook/autoregressive/Xiaomi/MiMo-V2.6",
-                      "cookbook/autoregressive/Xiaomi/MiMo-V2.5",
-                      "cookbook/autoregressive/Xiaomi/MiMo-V2-Flash"
+                      "cookbook/diffusion/intro",
+                      {
+                        "group": "Baidu",
+                        "pages": [
+                          "cookbook/diffusion/Ernie-Image/Ernie-Image"
+                        ]
+                      },
+                      {
+                        "group": "Black Forest Labs",
+                        "pages": [
+                          "cookbook/diffusion/FLUX/FLUX.3",
+                          "cookbook/diffusion/FLUX/FLUX",
+                          "cookbook/diffusion/FLUX/FLUX-3-Action"
+                        ]
+                      },
+                      {
+                        "group": "CircleStone",
+                        "pages": [
+                          "cookbook/diffusion/CircleStone/Anima"
+                        ]
+                      },
+                      {
+                        "group": "FireRedTeam",
+                        "pages": [
+                          "cookbook/diffusion/FireRed/FireRed-Image-Edit"
+                        ]
+                      },
+                      {
+                        "group": "GensPI",
+                        "tag": "NEW",
+                        "pages": [
+                          "cookbook/diffusion/GensPI/Motubrain-2.0"
+                        ]
+                      },
+                      {
+                        "group": "HiDream",
+                        "tag": "NEW",
+                        "pages": [
+                          "cookbook/diffusion/HiDream/HiDream-O1-Image"
+                        ]
+                      },
+                      {
+                        "group": "Ideogram",
+                        "pages": [
+                          "cookbook/diffusion/Ideogram/Ideogram4"
+                        ]
+                      },
+                      {
+                        "group": "InclusionAI",
+                        "pages": [
+                          "cookbook/diffusion/inclusionAI/Ming-Image"
+                        ]
+                      },
+                      {
+                        "group": "JD.com",
+                        "pages": [
+                          "cookbook/diffusion/JoyAI-Image/JoyAI-Image-Edit",
+                          "cookbook/diffusion/JoyEcho/JoyEcho"
+                        ]
+                      },
+                      {
+                        "group": "Kandinsky",
+                        "pages": [
+                          "cookbook/diffusion/Kandinsky/Kandinsky6",
+                          "cookbook/diffusion/Kandinsky/Kandinsky6-SR"
+                        ]
+                      },
+                      {
+                        "group": "Krea",
+                        "pages": [
+                          "cookbook/diffusion/Krea/Krea-2"
+                        ]
+                      },
+                      {
+                        "group": "Lightricks",
+                        "pages": [
+                          "cookbook/diffusion/LTX/LTX2 & LTX2.3",
+                          "cookbook/diffusion/LTX/LTX2.5"
+                        ]
+                      },
+                      {
+                        "group": "MAGI",
+                        "tag": "NEW",
+                        "pages": [
+                          "cookbook/diffusion/MAGI/MAGI-2"
+                        ]
+                      },
+                      {
+                        "group": "Meituan",
+                        "pages": [
+                          "cookbook/diffusion/LongCat/LongCat-Image"
+                        ]
+                      },
+                      {
+                        "group": "MiniMax",
+                        "tag": "NEW",
+                        "pages": [
+                          "cookbook/diffusion/MiniMax/MiniMax-H3",
+                          "cookbook/diffusion/MiniMax/MiniMax-H3-Image"
+                        ]
+                      },
+                      {
+                        "group": "NVIDIA",
+                        "pages": [
+                          "cookbook/diffusion/Cosmos/Cosmos3",
+                          "cookbook/diffusion/SANA-Video/SANA-Video",
+                          "cookbook/diffusion/SANA-WM/SANA-WM",
+                          "cookbook/diffusion/LongLive/LongLive-2.0"
+                        ]
+                      },
+                      {
+                        "group": "OpenMOSS",
+                        "pages": [
+                          "cookbook/diffusion/MOVA/MOVA",
+                          "cookbook/diffusion/OpenMOSS/MOSS-Image"
+                        ]
+                      },
+                      {
+                        "group": "OpenPI",
+                        "pages": [
+                          "cookbook/diffusion/OpenPI/Pi0.5"
+                        ]
+                      },
+                      {
+                        "group": "Qwen",
+                        "pages": [
+                          "cookbook/diffusion/Qwen-Image/Qwen-Image-2.1",
+                          "cookbook/diffusion/Qwen-Image/Qwen-Image",
+                          "cookbook/diffusion/Qwen-Image/Qwen-Image-Edit"
+                        ]
+                      },
+                      {
+                        "group": "Robbyant",
+                        "pages": [
+                          "cookbook/diffusion/LingBot-Video/LingBot-Video-MoE",
+                          "cookbook/diffusion/LingBot-World/LingBot-World",
+                          "cookbook/diffusion/LingBot-World/LingBot-World-2.0"
+                        ]
+                      },
+                      {
+                        "group": "Runway",
+                        "tag": "NEW",
+                        "pages": [
+                          "cookbook/diffusion/Runway/Praxis-1"
+                        ]
+                      },
+                      {
+                        "group": "SenseNova",
+                        "pages": [
+                          "cookbook/diffusion/SenseNova/SenseNova-U1.5-8B-MoT"
+                        ]
+                      },
+                      {
+                        "group": "Tencent",
+                        "pages": [
+                          "cookbook/diffusion/Tencent/Hunyuan3D-2",
+                          "cookbook/diffusion/Tencent/HunyuanImage3",
+                          "cookbook/diffusion/HY-Nomas/HY-Nomas"
+                        ]
+                      },
+                      {
+                        "group": "Tongyi-MAI",
+                        "pages": [
+                          "cookbook/diffusion/Z-Image/Z-Image-Turbo"
+                        ]
+                      },
+                      {
+                        "group": "Wan",
+                        "pages": [
+                          "cookbook/diffusion/Wan/Wan2.1",
+                          "cookbook/diffusion/Wan/Wan2.2",
+                          "cookbook/diffusion/Wan/Wan-Animate-2"
+                        ]
+                      }
                     ]
                   }
-                ]
-              },
-              {
-                "group": "Diffusion Models",
-                "pages": [
-                  "cookbook/diffusion/intro",
-                  {
-                    "group": "Baidu",
-                    "pages": [
-                      "cookbook/diffusion/Ernie-Image/Ernie-Image"
-                    ]
-                  },
-                  {
-                    "group": "Black Forest Labs",
-                    "pages": [
-                      "cookbook/diffusion/FLUX/FLUX.3",
-                      "cookbook/diffusion/FLUX/FLUX",
-                      "cookbook/diffusion/FLUX/FLUX-3-Action"
-                    ]
-                  },
-                  {
-                    "group": "CircleStone",
-                    "pages": [
-                      "cookbook/diffusion/CircleStone/Anima"
-                    ]
-                  },
-                  {
-                    "group": "FireRedTeam",
-                    "pages": [
-                      "cookbook/diffusion/FireRed/FireRed-Image-Edit"
-                    ]
-                  },
-                  {
-                    "group": "GensPI",
-                    "tag": "NEW",
-                    "pages": [
-                      "cookbook/diffusion/GensPI/Motubrain-2.0"
-                    ]
-                  },
-                  {
-                    "group": "HiDream",
-                    "tag": "NEW",
-                    "pages": [
-                      "cookbook/diffusion/HiDream/HiDream-O1-Image"
-                    ]
-                  },
-                  {
-                    "group": "Ideogram",
-                    "pages": [
-                      "cookbook/diffusion/Ideogram/Ideogram4"
-                    ]
-                  },
-                  {
-                    "group": "InclusionAI",
-                    "pages": [
-                      "cookbook/diffusion/inclusionAI/Ming-Image"
-                    ]
-                  },
-                  {
-                    "group": "JD.com",
-                    "pages": [
-                      "cookbook/diffusion/JoyAI-Image/JoyAI-Image-Edit",
-                      "cookbook/diffusion/JoyEcho/JoyEcho"
-                    ]
-                  },
-                  {
-                    "group": "Kandinsky",
-                    "pages": [
-                      "cookbook/diffusion/Kandinsky/Kandinsky6",
-                      "cookbook/diffusion/Kandinsky/Kandinsky6-SR"
-                    ]
-                  },
-                  {
-                    "group": "Krea",
-                    "pages": [
-                      "cookbook/diffusion/Krea/Krea-2"
-                    ]
-                  },
-                  {
-                    "group": "Lightricks",
-                    "pages": [
-                      "cookbook/diffusion/LTX/LTX2 & LTX2.3",
-                      "cookbook/diffusion/LTX/LTX2.5"
-                    ]
-                  },
-                  {
-                    "group": "MAGI",
-                    "tag": "NEW",
-                    "pages": [
-                      "cookbook/diffusion/MAGI/MAGI-2"
-                    ]
-                  },
-                  {
-                    "group": "Meituan",
-                    "pages": [
-                      "cookbook/diffusion/LongCat/LongCat-Image"
-                    ]
-                  },
-                  {
-                    "group": "MiniMax",
-                    "tag": "NEW",
-                    "pages": [
-                      "cookbook/diffusion/MiniMax/MiniMax-H3",
-                      "cookbook/diffusion/MiniMax/MiniMax-H3-Image"
-                    ]
-                  },
-                  {
-                    "group": "NVIDIA",
-                    "pages": [
-                      "cookbook/diffusion/Cosmos/Cosmos3",
-                      "cookbook/diffusion/SANA-Video/SANA-Video",
-                      "cookbook/diffusion/SANA-WM/SANA-WM",
-                      "cookbook/diffusion/LongLive/LongLive-2.0"
-                    ]
-                  },
-                  {
-                    "group": "OpenMOSS",
-                    "pages": [
-                      "cookbook/diffusion/MOVA/MOVA",
-                      "cookbook/diffusion/OpenMOSS/MOSS-Image"
-                    ]
-                  },
-                  {
-                    "group": "OpenPI",
-                    "pages": [
-                      "cookbook/diffusion/OpenPI/Pi0.5"
-                    ]
-                  },
-                  {
-                    "group": "Qwen",
-                    "pages": [
-                      "cookbook/diffusion/Qwen-Image/Qwen-Image-2.1",
-                      "cookbook/diffusion/Qwen-Image/Qwen-Image",
-                      "cookbook/diffusion/Qwen-Image/Qwen-Image-Edit"
-                    ]
-                  },
-                  {
-                    "group": "Robbyant",
-                    "pages": [
-                      "cookbook/diffusion/LingBot-Video/LingBot-Video-MoE",
-                      "cookbook/diffusion/LingBot-World/LingBot-World",
-                      "cookbook/diffusion/LingBot-World/LingBot-World-2.0"
-                    ]
-                  },
-                  {
-                    "group": "Runway",
-                    "tag": "NEW",
-                    "pages": [
-                      "cookbook/diffusion/Runway/Praxis-1"
-                    ]
-                  },
-                  {
-                    "group": "SenseNova",
-                    "pages": [
-                      "cookbook/diffusion/SenseNova/SenseNova-U1.5-8B-MoT"
-                    ]
-                  },
-                  {
-                    "group": "Tencent",
-                    "pages": [
-                      "cookbook/diffusion/Tencent/Hunyuan3D-2",
-                      "cookbook/diffusion/Tencent/HunyuanImage3",
-                      "cookbook/diffusion/HY-Nomas/HY-Nomas"
-                    ]
-                  },
-                  {
-                    "group": "Tongyi-MAI",
-                    "pages": [
-                      "cookbook/diffusion/Z-Image/Z-Image-Turbo"
-                    ]
-                  },
-                  {
-                    "group": "Wan",
-                    "pages": [
-                      "cookbook/diffusion/Wan/Wan2.1",
-                      "cookbook/diffusion/Wan/Wan2.2",
-                      "cookbook/diffusion/Wan/Wan-Animate-2"
-                    ]
-                  }
-                ]
-              },
-              {
-                "group": "Browse",
-                "pages": [
-                  "cookbook/browse/by-modality",
-                  "cookbook/browse/by-use-case"
-                ]
-              },
-              {
-                "group": "SpecBundle",
-                "pages": [
-                  "cookbook/specbundle/supported_models",
-                  "cookbook/specbundle/specbundle_usage"
-                ]
-              },
-              {
-                "group": "Benchmarks",
-                "pages": [
-                  "cookbook/base/benchmarks/autoregressive_model_benchmark",
-                  "cookbook/base/benchmarks/diffusion_model_benchmark"
                 ]
               }
+            ]
+          },
+          {
+            "group": "SpecBundle",
+            "pages": [
+              "cookbook/specbundle/supported_models",
+              "cookbook/specbundle/specbundle_usage"
+            ]
+          },
+          {
+            "group": "Benchmarks",
+            "pages": [
+              "cookbook/base/benchmarks/autoregressive_model_benchmark",
+              "cookbook/base/benchmarks/diffusion_model_benchmark"
             ]
           }
         ]

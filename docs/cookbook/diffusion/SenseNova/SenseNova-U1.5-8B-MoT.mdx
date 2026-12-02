@@ -4,6 +4,7 @@ description: "Run SenseNova-U1.5-8B-MoT text-to-image generation with SGLang's n
 metatags:
     description: "Run SenseNova-U1.5-8B-MoT text-to-image generation with SGLang's native multimodal generation runtime."
 modalities: [image]
+use_cases: [image-generation]
 ---
 
 import { DiffusionModelTags } from '/src/snippets/diffusion/model-tags.jsx';

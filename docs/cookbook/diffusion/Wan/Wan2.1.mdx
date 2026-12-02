@@ -4,6 +4,7 @@ description: "Deploy Wan2.1 video generation models with SGLang - community cont
 metatags:
     description: "Deploy Wan2.1 video generation models with SGLang - community contribution guide for Wan Video's diffusion models."
 modalities: [video]
+use_cases: [video-generation]
 ---
 
 import { DiffusionModelTags } from '/src/snippets/diffusion/model-tags.jsx';

@@ -75,17 +75,28 @@ const fixture = (pages, browse) => {
     rmSync(dir, { recursive: true, force: true });
   }
 };
-const SECTIONS = ["video", "action", "text", "image", "audio", "3d"]
-  .map((tag) => `<ModelsByTag modality="${tag}" />`)
-  .concat(['<ModelsByTag useCase="robotics" modality="action" />', '<ModelsByTag useCase="robotics" modality="video" />'])
-  .join("\n");
+const DIRECTORY = [
+  '<div id="action" />',
+  '<div id="video" />',
+  '<div id="robotics" />',
+  '<div id="action-policies" />',
+  '<div id="world-models-and-simulation" />',
+  '<ModelDirectory index={cookbookModelIndex} mode="modalities" />',
+  '<ModelDirectory index={cookbookModelIndex} mode="use-cases" />',
+].join("\n");
 const ok = { policy: "modalities: [action]\nuse_cases: [robotics]\n", world: "modalities: [video]\nuse_cases: [robotics]\n" };
-// Sections for tags no fixture page carries would fail "matches no model page".
-const sections = (tags) => SECTIONS.split("\n").filter((line) => tags.some((tag) => line.includes(`"${tag}"`))).join("\n");
 
 test("a fixture with valid tags builds in sidebar order", () => {
-  const { models, failures } = fixture(ok, sections(["action", "video", "robotics"]));
-  assert.deepEqual(failures.filter((f) => !/no <ModelsByTag> lists modalities tag/.test(f)), []);
+  const { models, failures } = fixture(ok, DIRECTORY);
+  assert.deepEqual(
+    failures.filter(
+      (f) =>
+        !/(vocabulary (?:modalities|use_cases) tag|missing static anchor id=\x22(?:text|image|audio|3d|ocr|embeddings-reranking|image-generation|video-generation)\x22)/.test(
+          f,
+        ),
+    ),
+    [],
+  );
   assert.deepEqual(models.map((m) => [m.title, m.section, m.vendor, m.modalities]), [
     ["Policy", "Diffusion Models", "Acme", ["action"]],
     ["World", "Diffusion Models", "Zed", ["video"]],
@@ -95,7 +106,7 @@ test("a fixture with valid tags builds in sidebar order", () => {
 test("unknown, missing and stray tags fail", () => {
   const { failures } = fixture(
     { policy: "modalities: [actions]\n", world: "use_cases: [robotics]\n", intro: "---\ntitle: Overview\nmodalities: [text]\n---\n" },
-    sections(["action", "video", "robotics"]),
+    DIRECTORY,
   );
   const has = (pattern) => assert.ok(failures.some((f) => pattern.test(f)), `${pattern} not in\n${failures.join("\n")}`);
   has(/Policy\.mdx: unknown modalities tag "actions"/);
@@ -103,19 +114,37 @@ test("unknown, missing and stray tags fail", () => {
   has(/intro\.mdx: declares `modalities` but is not a model page/);
 });
 
-test("filters must name known tags, match a page, and cover every tagged page", () => {
-  const { failures } = fixture(
-    { policy: "modalities: [action, image]\nuse_cases: [robotics]\n", world: "modalities: [video]\n" },
-    "<ModelsByTag modality=\"action\" />\n<ModelsByTag modality=\"video\" />\n<ModelsByTag modality = 'image' />\n"
-      + '<ModelsByTag modality="vidoe" />\n<ModelsByTag useCase="robotics" modality="video" />\n'
-      + '{/* <ModelsByTag modality="3d" /> */}\n```mdx\n<ModelsByTag modality="3d" />\n````',
+test("model directory validates index, mode, anchors, vocabulary tags, and robotics roles", () => {
+  const missingProp = fixture(ok, '<ModelDirectory data-index={cookbookModelIndex} mode="modalities" />');
+  assert.ok(missingProp.failures.some((f) => /<ModelDirectory> needs `index=\{cookbookModelIndex\}`/.test(f)));
+  const quotedIndex = fixture(ok, '<ModelDirectory index="cookbookModelIndex" mode="modalities" />');
+  assert.ok(quotedIndex.failures.some((f) => /<ModelDirectory> needs `index=\{cookbookModelIndex\}`/.test(f)));
+  const arrayIndex = fixture(ok, '<ModelDirectory index={cookbookModelIndex.models} mode="modalities" />');
+  assert.ok(arrayIndex.failures.some((f) => /<ModelDirectory> needs `index=\{cookbookModelIndex\}`/.test(f)));
+  const badMode = fixture(
+    ok,
+    '<ModelDirectory index={cookbookModelIndex} mode="bad" />\n<ModelDirectory index={cookbookModelIndex} mode="constructor" />',
   );
-  const has = (pattern) => assert.ok(failures.some((f) => pattern.test(f)), `${pattern} not in\n${failures.join("\n")}`);
-  has(/<ModelsByTag modality="vidoe"> is not a modalities tag/);
-  has(/<ModelsByTag modality="video" useCase="robotics"> matches no model page/);
-  has(/Policy\.mdx: tagged use_cases "robotics", but no <ModelsByTag> for that tag lists the page/);
-  has(/no <ModelsByTag> lists modalities tag "3d"/);
-  assert.equal(failures.some((f) => /modalities tag "image"/.test(f)), false);
-  const masked = fixture(ok, '<ModelsByTag modality="video" />\n<ModelsByTag useCase = "robotics" modality="action" />');
-  assert.ok(masked.failures.some((f) => /no <ModelsByTag> lists modalities tag "action"/.test(f)));
+  assert.ok(badMode.failures.some((f) => /<ModelDirectory mode="bad"> must be modalities or use-cases/.test(f)));
+  assert.ok(badMode.failures.some((f) => /<ModelDirectory mode="constructor"> must be modalities or use-cases/.test(f)));
+  const partialAnchors = fixture(
+    ok,
+    '<div id="action" />\n<div data-id="video" />\n<ModelDirectory index={cookbookModelIndex} mode="modalities" />\n<ModelDirectory index={cookbookModelIndex} mode="use-cases" />',
+  );
+  assert.ok(partialAnchors.failures.some((f) => /missing static anchor id="video"/.test(f)));
+  assert.ok(partialAnchors.failures.some((f) => /missing static anchor id="robotics"/.test(f)));
+  assert.ok(partialAnchors.failures.some((f) => /missing static anchor id="action-policies"/.test(f)));
+  assert.ok(partialAnchors.failures.some((f) => /vocabulary modalities tag "text" matches no model page/.test(f)));
+  assert.equal(partialAnchors.failures.some((f) => /missing static anchor id="action"/.test(f)), false);
+  const missingRoleModel = fixture(
+    { policy: "modalities: [action]\nuse_cases: [robotics]\n", world: "modalities: [video]\n" },
+    DIRECTORY,
+  );
+  assert.ok(missingRoleModel.failures.some((f) => /use_cases "robotics" role "world-models-and-simulation" matches no model page/.test(f)));
+  const commented = fixture(
+    ok,
+    '{/* <ModelDirectory index={cookbookModelIndex} mode="modalities" /> */}\n```mdx\n<ModelDirectory index={cookbookModelIndex} mode="use-cases" />\n```',
+  );
+  assert.ok(commented.failures.some((f) => /no <ModelDirectory> lists modalities/.test(f)));
+  assert.ok(commented.failures.some((f) => /no <ModelDirectory> lists use_cases/.test(f)));
 });

@@ -24,17 +24,30 @@ def sort_key(group: dict) -> str:
     return group["group"].casefold()
 
 
+def is_leaf_group(node: object) -> bool:
+    return isinstance(node, dict) and all(
+        isinstance(p, str) for p in node.get("pages", [])
+    )
+
+
 def iter_family_sections(docs: dict):
     """Yield each section under the Cookbook tab whose pages hold vendor groups."""
+
+    def walk(node: dict):
+        child_groups = [p for p in node.get("pages", []) if isinstance(p, dict)]
+        if child_groups and all(is_leaf_group(g) for g in child_groups):
+            yield node
+            return
+        for child in child_groups:
+            yield from walk(child)
+
     for tab in docs["navigation"]["tabs"]:
         if tab.get("tab") != COOKBOOK_TAB:
             continue
         for top_group in tab.get("groups", []):
             for section in top_group.get("pages", []):
-                if isinstance(section, dict) and any(
-                    isinstance(p, dict) for p in section.get("pages", [])
-                ):
-                    yield section
+                if isinstance(section, dict):
+                    yield from walk(section)
 
 
 def sort_sections(docs: dict) -> list[str]:
