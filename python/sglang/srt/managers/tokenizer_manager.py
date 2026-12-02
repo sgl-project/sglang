@@ -3493,6 +3493,10 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                     meta_info["audio_tokens"] = request_stats.audio_tokens
                 if request_stats.video_tokens:
                     meta_info["video_tokens"] = request_stats.video_tokens
+            else:
+                # Embedding and pooling requests also read the prefix cache.
+                meta_info["cached_tokens"] = request_stats.cached_tokens
+                meta_info["cached_tokens_details"] = request_stats.cached_tokens_details
 
             if getattr(recv_obj, "output_hidden_states", None):
                 hidden_states = recv_obj.output_hidden_states[i]
