@@ -133,7 +133,9 @@ class TestAutoRoundCPUW8Kernel(CustomTestCase):
         module.g_idx = torch.nn.Parameter(
             torch.arange(input_channels, dtype=torch.int32), requires_grad=False
         )
-        kernel = GPTQIntelAMXLinearKernel(SimpleNamespace(weight_bits=8, is_sym=True))
+        kernel = GPTQIntelAMXLinearKernel(
+            SimpleNamespace(weight_bits=8, is_sym=True, desc_act=False)
+        )
         kernel.process_weights_after_loading(module)
         self.assertTrue(module.use_intel_amx_backend)
         for name in ("qweight", "qzeros", "scales", "g_idx"):

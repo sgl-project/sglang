@@ -493,7 +493,7 @@ Several limitations currently affect offline quantized model loading in sglang, 
     W4A16 checkpoint example (executed as W4A8 on AMX):
 
     ```bash
-    python3 -m sglang.launch_server \
+    sglang serve \
         --model-path OPEA/Qwen2.5-0.5B-Instruct-int4-sym-inc \
         --quantization auto-round \
         --device cpu --trust-remote-code
@@ -502,7 +502,7 @@ Several limitations currently affect offline quantized model loading in sglang, 
     W8A16 checkpoint example (executed as W8A8 on AMX):
 
     ```bash
-    python3 -m sglang.launch_server \
+    sglang serve \
         --model-path INCModel4/Phi-4-multimodal-instruct-W8A16-AutoRound \
         --quantization auto-round \
         --device cpu --dtype bfloat16 --trust-remote-code
@@ -511,7 +511,7 @@ Several limitations currently affect offline quantized model loading in sglang, 
     Mixed W4A16/W8A16 checkpoint example:
 
     ```bash
-    python3 -m sglang.launch_server \
+    sglang serve \
         --model-path INCModel4/Phi-4-multimodal-instruct-W4A16-Mixed-AutoRound \
         --quantization auto-round \
         --device cpu --dtype bfloat16 --trust-remote-code

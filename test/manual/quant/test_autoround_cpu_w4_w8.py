@@ -3,13 +3,14 @@
 import unittest
 from types import SimpleNamespace
 
-from sglang.srt.utils import cpu_has_amx_support, kill_process_tree
+from sglang.srt.utils import cpu_has_amx_support
 from sglang.test.sgl_eval_utils import run_sgl_eval
 from sglang.test.test_utils import (
     DEFAULT_TIMEOUT_FOR_SERVER_LAUNCH,
     DEFAULT_URL_FOR_TEST,
     CustomTestCase,
     popen_launch_server,
+    terminate_and_kill_process_tree,
 )
 
 AUTOROUND_CPU_MIXED_MODELS = (
@@ -34,7 +35,6 @@ class TestAutoRoundCPUW4W8(CustomTestCase):
                     model,
                     self.base_url,
                     timeout=DEFAULT_TIMEOUT_FOR_SERVER_LAUNCH,
-                    env={"SGLANG_USE_CPU_ENGINE": "1"},
                     other_args=[
                         "--trust-remote-code",
                         "--quantization",
@@ -64,7 +64,7 @@ class TestAutoRoundCPUW4W8(CustomTestCase):
                     metrics = run_sgl_eval(args)
                     self.assertGreaterEqual(metrics["score"], 0.5)
                 finally:
-                    kill_process_tree(process.pid)
+                    terminate_and_kill_process_tree(process)
 
 
 if __name__ == "__main__":

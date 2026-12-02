@@ -1,15 +1,20 @@
 """Unit tests for AutoRound mixed-precision CPU loading."""
 
 import unittest
+from types import SimpleNamespace
 from unittest.mock import patch
 
 import torch
 
 from sglang.srt.hardware_backend.cpu.quantization.gptq_kernels import (
+    GPTQIntelAMXLinearKernel,
     _gptq_w8_to_channelwise_w8a8,
     _unpack_gptq_uint8,
 )
 from sglang.srt.layers.quantization.auto_round import AutoRoundConfig
+from sglang.srt.layers.quantization.gptq.schemes.gptq_cpu import (
+    _check_cpu_amx_support,
+)
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
@@ -218,6 +223,22 @@ class TestAutoRoundMixedConfig(CustomTestCase):
 
 
 class TestAutoRoundW8Conversion(CustomTestCase):
+    def test_w8_desc_act_is_rejected_by_scheme(self):
+        quant_config = SimpleNamespace(
+            desc_act=True,
+            true_sequential=True,
+            static_groups=True,
+            weight_bits=8,
+            checkpoint_format="",
+        )
+        with self.assertRaisesRegex(ValueError, "does not apply GPTQ g_idx"):
+            _check_cpu_amx_support(quant_config)
+
+    def test_w8_desc_act_is_rejected_by_kernel(self):
+        kernel = GPTQIntelAMXLinearKernel(SimpleNamespace(weight_bits=8, desc_act=True))
+        with self.assertRaisesRegex(ValueError, "requires desc_act=False"):
+            kernel.process_weights_after_loading(torch.nn.Module())
+
     def test_unpack_preserves_checkpoint_order(self):
         qweight = torch.tensor(
             [[1 | (2 << 8) | (3 << 16) | (4 << 24)]], dtype=torch.int32

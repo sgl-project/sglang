@@ -28,6 +28,12 @@ __all__ = ["GPTQIntelAMXLinearScheme", "GPTQIntelAMXMoEScheme"]
 
 
 def _check_cpu_amx_support(quant_config: GPTQConfig, *, is_moe: bool = False) -> None:
+    if quant_config.weight_bits == 8 and quant_config.desc_act:
+        raise ValueError(
+            "8-bit weights with desc_act=True are not supported on CPU with AMX. "
+            "W8 load-time requantization assumes sequential groups and does not "
+            "apply GPTQ g_idx."
+        )
     if quant_config.desc_act and not (
         quant_config.true_sequential and quant_config.static_groups
     ):

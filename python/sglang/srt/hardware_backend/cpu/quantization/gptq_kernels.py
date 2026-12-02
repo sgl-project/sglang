@@ -156,6 +156,12 @@ class GPTQIntelAMXLinearKernel:
 
     def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
         if self.quant_config.weight_bits == 8:
+            if self.quant_config.desc_act:
+                raise ValueError(
+                    "AutoRound W8 CPU AMX conversion requires desc_act=False "
+                    "because the group-wise to per-channel requantization does "
+                    "not apply GPTQ g_idx."
+                )
             weight, weight_scale = _gptq_w8_to_channelwise_w8a8(
                 layer.qweight.data,
                 layer.qzeros.data,
