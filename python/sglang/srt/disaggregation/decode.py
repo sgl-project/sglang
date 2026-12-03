@@ -4189,7 +4189,6 @@ class SchedulerDisaggregationDecodeMixin:
             else:
                 if prealloc_deferred:
                     self._preallocate_new_requests()
-                batch_result = None
                 self._sched_idled = True
 
             # Process the last batch
@@ -4198,10 +4197,6 @@ class SchedulerDisaggregationDecodeMixin:
                     pop_and_process()
             elif batch is None:
                 self.on_idle()
-
-            # Run sample of the current batch
-            # A delayed sample reads the last batch's processed result, so it runs after it.
-            self.launch_batch_sample_if_needed(batch_result, batch)
 
             # Update last_batch
             self.last_batch = batch
