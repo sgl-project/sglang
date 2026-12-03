@@ -145,6 +145,7 @@ class TestHeldRowAdmission(CustomTestCase):
         )
         s.schedule_planner.continuing_chunk_limit.return_value = None
         s.schedule_planner.fits_shared_chunk.return_value = True
+        s.schedule_planner.needs_consensus_clock = False
         s.processed_tokens_counter = 0
         s.chunked_prefill_size = 8192
         s.dynamic_chunk_sizer = None

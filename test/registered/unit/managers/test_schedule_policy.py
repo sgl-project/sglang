@@ -9,6 +9,9 @@ from sglang.srt.managers.schedule_policies.bounded_lpm import BoundedLpmAdmissio
 from sglang.srt.managers.schedule_policies.planner import SchedulePlanner
 from sglang.srt.managers.schedule_policies.policy import SchedulePolicy
 from sglang.srt.managers.scheduler_components.prefill_admission import PrefillAdder
+from sglang.srt.managers.scheduler_components.shortest_prefill_tiers import (
+    ShortestPrefillTiers,
+)
 from sglang.srt.mem_cache.base_prefix_cache import InsertParams
 from sglang.srt.mem_cache.radix_cache import RadixCache, RadixKey
 from sglang.srt.multimodal.modality import Modality
@@ -341,6 +344,115 @@ class TestSchedulePolicyMediaIdentity(CustomTestCase):
             [req.rid for req in planner.calc_priority(waiting)],
             ["first", "different-image", "other-tenant", "duplicate"],
         )
+
+
+class TestShortestPrefillTiers(_ServerArgsTestCase):
+    """Shortest-prefill-first with a 16K small class and 120 s / 240 s age caps."""
+
+    def setUp(self):
+        super().setUp()
+        self.planner = self.make_planner()
+
+    def make_planner(self, *, share_min_tokens=4096, schedule_policy=None):
+        return SchedulePlanner(
+            policy=schedule_policy or "shortest-prefill-first",
+            tree_cache=RadixCache.create_simulated(),
+            enable_hierarchical_cache=True,
+            enable_priority_scheduling=False,
+            schedule_low_priority_values_first=False,
+            prefill_chunk_share_min_tokens=share_min_tokens,
+            shortest_prefill_tiers=ShortestPrefillTiers.from_args(
+                small_tokens=16384, soft_age_s=120.0, hard_age_s=None
+            ),
+        )
+
+    def make_req(self, rid, uncached, *, entered=None, arrived=0):
+        req = _make_req(rid, "", list(range(uncached)))
+        req.full_untruncated_fill_ids = req.origin_input_ids[:]
+        req.time_stats.wait_queue_entry_time = arrived
+        req.prefill_queue_clock = entered
+        return req
+
+    def rank(self, queue, now):
+        with patch.object(self.planner, "_compute_prefix_matches", return_value=set()):
+            return [r.rid for r in self.planner.calc_priority(queue, consensus_now=now)]
+
+    def test_admission_order_across_the_classes(self):
+        """Hard-aged oldest first, then small shortest first, then soft-aged
+        oldest first, then the rest shortest first; the hard cap defaults to
+        twice the soft one."""
+        now = 1000.0
+        queue = [
+            self.make_req("rest_long", 400000, entered=now - 10),
+            self.make_req("rest_mid", 40000, entered=now - 10),
+            self.make_req("soft_newer", 300000, entered=now - 130),
+            self.make_req("soft_older", 500000, entered=now - 200),
+            self.make_req("small_big", 16384, entered=now - 1),
+            self.make_req("small", 512, entered=now - 1),
+            self.make_req("hard_newer", 20000, entered=now - 250),
+            self.make_req("hard_older", 900000, entered=now - 400),
+        ]
+        self.assertEqual(
+            self.rank(queue, now),
+            [
+                "hard_older",
+                "hard_newer",
+                "small",
+                "small_big",
+                "soft_older",
+                "soft_newer",
+                "rest_mid",
+                "rest_long",
+            ],
+        )
+
+    def test_wait_accrues_from_the_first_ranking_pass(self):
+        """A request is stamped once, by the first pass that ranks it; restamping
+        every pass would keep its wait at zero and the age caps would never fire."""
+        long = self.make_req("long", 400000, arrived=0)
+        short = self.make_req("short", 40000, arrived=1)
+        self.assertEqual(self.rank([long, short], 1000.0), ["short", "long"])
+        self.assertEqual(long.prefill_queue_clock, 1000.0)
+        later = self.make_req("later", 20000, arrived=2)
+        self.assertEqual(
+            self.rank([long, short, later], 1121.0), ["long", "short", "later"]
+        )
+
+    def test_aged_chunk_still_shares_the_pass_with_the_small_class(self):
+        """A long prompt aged past the small class keeps at least the floor of each
+        pass and leaves the rest to small requests, not to other long ones."""
+        now = 1000.0
+        self.planner.ranker.clock_now = now
+        chunk = self.make_req("chunk", 300000, entered=now - 300)
+        waiting = [
+            self.make_req("small_a", 2000, entered=now),
+            self.make_req("rest", 20000, entered=now),
+            self.make_req("small_b", 3000, entered=now),
+            self.make_req("small_c", 9000, entered=now),
+        ]
+
+        def limit(join_slots=8, kv_admits=lambda reqs: True):
+            return self.planner.continuing_chunk_limit(
+                chunk,
+                waiting,
+                16384,
+                64,
+                processed_tokens=0,
+                join_slots=join_slots,
+                kv_admits=kv_admits,
+            )
+
+        # 2048 + 3008 fit beside the 4096 floor of a 16384 pass; 9024 would not.
+        self.assertEqual(limit(), 16384 - 2048 - 3008)
+        self.assertFalse(self.planner.fits_shared_chunk(waiting[1], 5056, 64))
+        self.assertTrue(self.planner.fits_shared_chunk(waiting[2], 5056, 64))
+        # Nobody can join, or the KV refuses the first joiner: the pass stays whole.
+        self.assertIsNone(limit(join_slots=0))
+        self.assertIsNone(limit(kv_admits=lambda reqs: False))
+
+    def test_rejected_where_it_does_not_apply(self):
+        with self.assertRaises(ValueError):
+            self.make_planner(schedule_policy="fcfs")
 
 
 class TestHrrn(CustomTestCase):

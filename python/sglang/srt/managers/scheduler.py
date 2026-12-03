@@ -358,6 +358,10 @@ from sglang.srt.managers.scheduler_components.request_receiver import (
     SchedulerRequestReceiver,
 )
 from sglang.srt.managers.scheduler_components.request_retirer import RequestRetirer
+from sglang.srt.managers.scheduler_components.shortest_prefill_tiers import (
+    ShortestPrefillTiers,
+    consensus_wall_time,
+)
 from sglang.srt.managers.scheduler_components.state_check import CheckPhase
 from sglang.srt.managers.scheduler_components.weight_updater import (
     RPC_METHODS,
@@ -1712,6 +1716,11 @@ class Scheduler(
             or get_parallel().pp_size > 1,
             uniboost_step_clock=lambda: self.forward_ct,
             prefill_chunk_share_min_tokens=get_schedule().prefill_chunk_share_min_tokens,
+            shortest_prefill_tiers=ShortestPrefillTiers.from_args(
+                small_tokens=get_schedule().shortest_prefill_small_bypass_tokens,
+                soft_age_s=get_schedule().shortest_prefill_age_cap_s,
+                hard_age_s=get_schedule().shortest_prefill_hard_age_cap_s,
+            ),
         )
         self.schedule_planner.on_bounded_lpm_state_change = lambda active: (
             self.waiting_queue.set_on_leave(
@@ -5365,6 +5374,13 @@ class Scheduler(
                     self.disagg_prefill_bootstrap_queue.queue
                     if self.disagg_prefill_bootstrap_queue is not None
                     else []
+                ),
+                consensus_now=(
+                    consensus_wall_time(
+                        (self.attn_tp_cpu_group, self.attn_cp_cpu_group)
+                    )
+                    if self.schedule_planner.needs_consensus_clock
+                    else None
                 ),
             )
         )

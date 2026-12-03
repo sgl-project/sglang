@@ -6198,6 +6198,17 @@ class TestPrefillChunkShareArgs(CustomTestCase):
             with self.subTest(**kwargs), self.assertRaises(ValueError):
                 self.check(**kwargs)
         self.check(prefill_chunk_share_min_tokens=1024)
+        # With the small class or age caps it is the chunked prompt's floor.
+        for tiers in (
+            dict(shortest_prefill_small_bypass_tokens=16384),
+            dict(shortest_prefill_age_cap_s=120.0),
+        ):
+            with self.subTest(**tiers):
+                self.check(
+                    prefill_chunk_share_min_tokens=1024,
+                    schedule_policy="shortest-prefill-first",
+                    **tiers,
+                )
 
 
 class TestTpLmHeadAllToAllNcclGraphRegister(unittest.TestCase):
