@@ -11,12 +11,13 @@ from torch import nn
 from sglang.kernels.arch import current_arch
 from sglang.kernels.ops.diffusion import (
     BitExactFusionGate,
-    can_use_flux2_gated_resnorm,
-    flux2_gated_resnorm_raw,
     is_plain_layer_norm,
     modulate_scale_shift,
     residual_gate_add,
     tensors_equal,
+)
+from sglang.kernels.ops.diffusion.norm.flux2_gated_resnorm_jit import (
+    try_anima_gated_resnorm,
 )
 from sglang.multimodal_gen.configs.models.dits.anima import AnimaDiTConfig
 from sglang.multimodal_gen.configs.models.fsdp import is_module_list_entry_in
@@ -350,23 +351,23 @@ def _residual_then_norm(norm, residual, update, gate, embedded_timestep, temb, v
     ):
         return eager()
     shift, scale, next_gate = values
-    if not can_use_flux2_gated_resnorm(
-        residual, update, gate, scale, shift, hidden=2048
-    ):
+    sig = (residual.device, residual.shape, norm.norm.eps)
+    if not _ANIMA_RESNORM.can_attempt(sig):
         return eager()
-
-    def fused():
-        x, result = flux2_gated_resnorm_raw(
+    try:
+        pair = try_anima_gated_resnorm(
             residual, update, gate, scale, shift, norm.norm.eps
         )
-        return x, result, next_gate
-
-    return _ANIMA_RESNORM.run(
-        fused,
-        eager,
-        sig=(residual.device, residual.shape, norm.norm.eps),
-        equal=tensors_equal,
-        logger=logger,
+    except Exception as exc:
+        _ANIMA_RESNORM.on_exception(exc, logger=logger)
+        return eager()
+    if pair is None:
+        return eager()
+    out = (*pair, next_gate)
+    if _ANIMA_RESNORM.is_verified(sig):
+        return out
+    return _ANIMA_RESNORM.accept_or_fallback(
+        out, eager(), sig=sig, equal=tensors_equal, logger=logger
     )
 
 

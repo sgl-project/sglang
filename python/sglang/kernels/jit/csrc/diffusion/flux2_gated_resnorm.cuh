@@ -187,7 +187,7 @@ __global__ void kernel(const Params __grid_constant__ params) {
 
 template <int kHidden>
 struct Kernel {
-  static void
+  static bool
   run(tvm::ffi::TensorView output,
       tvm::ffi::TensorView residual_out,
       tvm::ffi::TensorView residual,
@@ -201,14 +201,39 @@ struct Kernel {
     auto device = SymbolicDevice{};
     device.set_options<kDLCUDA>();
 
-    TensorMatcher({rows, kHidden})
-        .with_dtype<bf16_t>()
-        .with_device(device)
-        .verify(output)
-        .verify(residual_out)
-        .verify(residual)
-        .verify(update);
-    TensorMatcher({kHidden}).with_dtype<bf16_t>().with_device(device).verify(gate).verify(scale).verify(shift);
+    if constexpr (kHidden == 2048) {
+      // Anima's cached modulation rows are singleton-dimension chunk views.
+      // Accept their original shapes and validate the vector loads before launch.
+      try {
+        TensorMatcher({1, rows, kHidden})
+            .with_dtype<bf16_t>()
+            .with_device(device)
+            .ensure_alignment(32)
+            .verify(output)
+            .verify(residual_out)
+            .verify(residual)
+            .verify(update);
+        TensorMatcher({1, 1, kHidden})
+            .with_dtype<bf16_t>()
+            .with_device(device)
+            .ensure_alignment(32)
+            .verify(gate)
+            .verify(scale)
+            .verify(shift);
+      } catch (const PanicError&) {
+        return false;
+      }
+      if (rows.unwrap() == 0) return false;
+    } else {
+      TensorMatcher({rows, kHidden})
+          .with_dtype<bf16_t>()
+          .with_device(device)
+          .verify(output)
+          .verify(residual_out)
+          .verify(residual)
+          .verify(update);
+      TensorMatcher({kHidden}).with_dtype<bf16_t>().with_device(device).verify(gate).verify(scale).verify(shift);
+    }
     RuntimeCheck(rows.unwrap() > 0, "rows must be positive");
     RuntimeCheck(rows.unwrap() <= int64_t(UINT32_MAX), "rows out of range");
 
@@ -223,6 +248,7 @@ struct Kernel {
         .eps = static_cast<float>(eps),
     };
     LaunchKernel(static_cast<uint32_t>(rows.unwrap()), kThreads, device.unwrap())(kernel<kHidden>, params);
+    return true;
   }
 };
 

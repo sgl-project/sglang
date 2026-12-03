@@ -40,7 +40,7 @@ def test_anima_gated_residual_norm_matches_eager_and_observes_hooks():
     expected, _ = norm(expected_residual, None, None, values=values)
     args = (norm, residual, update, gate, None, None, values)
     with patch.object(
-        anima, "flux2_gated_resnorm_raw", wraps=anima.flux2_gated_resnorm_raw
+        anima, "try_anima_gated_resnorm", wraps=anima.try_anima_gated_resnorm
     ) as fused:
         actual, result, returned_gate = anima._residual_then_norm(*args)
         fused.assert_called_once()
@@ -56,6 +56,28 @@ def test_anima_gated_residual_norm_matches_eager_and_observes_hooks():
             hooked, _ = norm(expected_residual, None, None, values=values)
             assert torch.equal(actual, hooked)
             fused.assert_called_once()
+
+    # A contiguous but misaligned residual must fall back for this call only.
+    storage = torch.empty(
+        residual.numel() + 1, device=residual.device, dtype=residual.dtype
+    )
+    unaligned = storage[1:].view_as(residual).copy_(residual)
+    assert (
+        anima.try_anima_gated_resnorm(
+            unaligned, update, gate, scale, shift, norm.norm.eps
+        )
+        is None
+    )
+    actual, result, _ = anima._residual_then_norm(
+        norm, unaligned, update, gate, None, None, values
+    )
+    assert torch.equal(result, expected_residual) and torch.equal(actual, expected)
+    with patch.object(
+        anima, "try_anima_gated_resnorm", wraps=anima.try_anima_gated_resnorm
+    ) as fused:
+        actual, _, _ = anima._residual_then_norm(*args)
+        fused.assert_called_once()
+        assert torch.equal(actual, expected)
 
 
 def test_flux2_token_cat_nvfp4_matches_flashinfer():
