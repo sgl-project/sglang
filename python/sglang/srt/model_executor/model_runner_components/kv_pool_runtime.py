@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import logging
+import os
 from typing import TYPE_CHECKING, Optional
 
 import msgspec
@@ -40,6 +41,15 @@ logger = logging.getLogger(__name__)
 # overlapped batches in flight and sampling variants the replays do not reach.
 # 2 GiB costs under 1% of the KV pool on a 275 GB device.
 POST_CAPTURE_FIXED_MARGIN_GB = 2.0
+
+
+def allocator_expandable_segments() -> bool:
+    """Whether the CUDA caching allocator was configured with expandable segments."""
+    conf = ",".join(
+        os.environ.get(name, "")
+        for name in ("PYTORCH_CUDA_ALLOC_CONF", "PYTORCH_ALLOC_CONF")
+    )
+    return "expandable_segments:True" in conf
 
 
 def is_post_capture_kv_active(
@@ -174,6 +184,15 @@ def compute_post_capture_kv_resize(
         base_headroom_gb,
         headroom_source,
     )
+    if not allocator_expandable_segments():
+        logger.info(
+            "Post-capture KV sizing: expandable_segments is off, so the caching "
+            "allocator may keep about one extend step of freed blocks cached "
+            "while serving. A larger headroom does not avoid that; it only "
+            "shrinks the KV pool. Consider "
+            "PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True (not compatible "
+            "with Mooncake over EFA or with CUDA IPC sharing of the weight cache)."
+        )
     mm_reservation_gb = mm_runtime_reservation_gb(
         is_multimodal=model_runner.model_config.is_multimodal,
         mm_feature_transport=get_mm().mm_feature_transport,

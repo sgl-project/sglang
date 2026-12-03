@@ -1,3 +1,4 @@
+import os
 import unittest
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
@@ -162,6 +163,44 @@ class TestPostCaptureHeadroom(CustomTestCase):
             self._budget(eager_gap=True, transient_gb=1),
             self._expected(_ACTIVATION_RESERVE_GB),
         )
+
+
+class TestExpandableSegmentsHint(CustomTestCase):
+    def test_detects_expandable_segments_in_either_variable(self):
+        for env, expected in (
+            ({}, False),
+            ({"PYTORCH_CUDA_ALLOC_CONF": "expandable_segments:False"}, False),
+            ({"PYTORCH_CUDA_ALLOC_CONF": "expandable_segments:True"}, True),
+            (
+                {
+                    "PYTORCH_ALLOC_CONF": "garbage_collection_threshold:0.8,expandable_segments:True"
+                },
+                True,
+            ),
+        ):
+            with self.subTest(env=env):
+                with patch.dict(os.environ, env, clear=True):
+                    self.assertIs(
+                        kv_pool_runtime.allocator_expandable_segments(), expected
+                    )
+
+    def test_hint_is_logged_only_without_expandable_segments(self):
+        headroom = TestPostCaptureHeadroom("test_measured_transient_plus_fixed_margin")
+        for enabled in (False, True):
+            with self.subTest(enabled=enabled):
+                with (
+                    patch.object(
+                        kv_pool_runtime,
+                        "allocator_expandable_segments",
+                        return_value=enabled,
+                    ),
+                    self.assertLogs(kv_pool_runtime.logger, "INFO") as logs,
+                ):
+                    headroom._budget(transient_gb=1)
+                hinted = any(
+                    "expandable_segments is off" in line for line in logs.output
+                )
+                self.assertIs(hinted, not enabled)
 
 
 class TestPostCaptureDecisionRecord(CustomTestCase):
