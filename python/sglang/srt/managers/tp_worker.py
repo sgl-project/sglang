@@ -330,7 +330,7 @@ class TpModelWorker(BaseTpWorker):
         self.context_length = context_length
         # Draft worker: the attention backend the algorithm resolved for it.
         self.draft_attention_backend = draft_attention_backend
-        # The target worker's under overlap, unless a speculative verify does not call it.
+        # The scheduler's, on an overlap target worker whose sample or verify calls it.
         self.sampling_barrier = sampling_barrier
 
         # MTP model runners

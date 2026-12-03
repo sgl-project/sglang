@@ -2476,7 +2476,7 @@ class Scheduler(
                 for i, req in enumerate(prev_batch.reqs)
                 if req.custom_logit_processor is not None and self.still_in_batch(req)
             ]
-            # Nothing for this sample: do not wait on its copy.
+            # Nothing this sample reads: do not wait on the batch's copy.
             if not processor_rows and not prev_batch.has_grammar:
                 continue
             if commit and processor_rows:

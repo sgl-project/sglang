@@ -23,7 +23,8 @@ logger = logging.getLogger(__name__)
 UOCR_PAGE_GUARD_PROCESSOR = "sglang:uocr-page-guard"
 
 # custom_params key on each speculative verify row and each overlap decode row: the
-# tokens after req.output_ids (committed ones not appended yet, then the drafts).
+# tokens the queued results have yet to append to req.output_ids, then a verify
+# row's draft path.
 UNCOMMITTED_OUTPUT_IDS_KEY = "__uncommitted_output_ids__"
 
 
@@ -48,9 +49,9 @@ def _cache_from_str(json_str: str):
 class CustomLogitProcessor(ABC):
     """Abstract base class for callable functions."""
 
-    # Whether the processor is right on every speculative verify row: it reads a
-    # row's tokens as req.output_ids + params[UNCOMMITTED_OUTPUT_IDS_KEY], or no
-    # history.
+    # Whether the processor reads a row's tokens as req.output_ids +
+    # params[UNCOMMITTED_OUTPUT_IDS_KEY], or no history, so it is right on every
+    # speculative verify row and on an overlap decode row.
     # Otherwise it runs on each request's first row only, after the queued
     # results are committed to req.output_ids, and verify commits one token per
     # round for that request. Each row gets its own copy of the request's params.
@@ -262,7 +263,7 @@ def _count_markers(st: PageGuardState, output_ids, page_token_id: int) -> None:
 
 def _page_guard(
     req,
-    uncommitted,
+    uncommitted_output_ids,
     *,
     page_token_id: int,
     max_page_tokens: int,
@@ -304,13 +305,14 @@ def _page_guard(
     # Scanning the whole output every step costs O(output) per token; keep a
     # running count and only read the tail that arrived since the last step.
     _count_markers(st, req.output_ids, page_token_id)
-    # A verify row's drafts are not committed, so they stay out of the state.
+    # Uncommitted output ids stay out of the state: pending ones reach
+    # req.output_ids later, and a verify row's drafts may be rejected.
     marks, last = st.marks, st.last
-    for i, token in enumerate(uncommitted, start=st.seen):
+    for i, token in enumerate(uncommitted_output_ids, start=st.seen):
         if token == page_token_id:
             marks += 1
             last = i
-    seen = st.seen + len(uncommitted)
+    seen = st.seen + len(uncommitted_output_ids)
     if marks > st.expected:
         return eos_id, None
     if stop_only:
@@ -627,6 +629,8 @@ def apply_custom_logit_processor(
 
 
 def has_first_row_only_processor(sampling_info: SamplingBatchInfo) -> bool:
+    """Whether some processor reads req.output_ids only, not the uncommitted
+    output ids."""
     return sampling_info.facts.custom_logit_processor and any(
         not entry.processor.supports_uncommitted_output_ids
         for entry in sampling_info.custom_logit_processors
