@@ -99,3 +99,37 @@ For mixed prompt lengths, such as agentic RL rollouts, `uniboost` admits request
 - `--uniboost-gamma` (default `10.0`) sets the boost decay rate. Lower values behave more like shortest-job-first; higher values behave more like `fcfs`.
 - `--enable-uniboost-gamma-ada` tunes gamma online from the observed p95/p99 latency, so you do not have to pick it per workload.
 - With `--tp-size` or `--pp-size` above 1, a request's arrival is measured in prefill tokens processed before it was queued, not wall time, so every rank admits the same batch.
+
+### Reduce decode jitter with the prefill delayer
+
+When long prefills run alongside active decode batches, admitting new prefills one at a time can interrupt decode steps, fragment prefill batches, and leave data-parallel (DP) attention ranks idle while waiting for another rank to finish prefill. Enable the prefill delayer to briefly defer prefill admission so decode batches stay uninterrupted and prefills batch together.
+
+<Note>
+The legacy environment variables `SGLANG_SCHEDULER_DECREASE_PREFILL_IDLE`, `SGLANG_PREFILL_DELAYER_MAX_DELAY_PASSES`, and `SGLANG_PREFILL_DELAYER_TOKEN_USAGE_LOW_WATERMARK` have been removed and stop server startup if set. Use the CLI flags below instead.
+</Note>
+
+**Prerequisites:** Overlap scheduling must remain enabled (do not pass `--disable-overlap-schedule`). On decode-only workers (`--disaggregation-mode decode`), `--enable-prefill-delayer` is ignored.
+
+- `--enable-prefill-delayer` (default: `False`): Enables the scheduler's prefill delayer. In the default `legacy` mode, the scheduler defers new prefill admission when only a subset of DP attention ranks have prefill work, when free running-request slots drop below the recent peak prefill batch size, or when the waiting queue has not reached the optional `--prefill-delayer-queue-min-ratio` threshold.
+- `--prefill-delayer-max-delay-passes` (default: `30`): Caps how many forward passes a prefill can be held before it is force-released. Lower values bound TTFT more tightly; higher values let decode batches run longer between prefill interruptions.
+- `--prefill-delayer-token-usage-low-watermark` (default: `None`): Optional KV-cache utilization threshold below which prefill is released immediately so the engine does not sit underutilized.
+
+```bash Command
+python3 -m sglang.launch_server \
+  --model-path MODEL_PATH \
+  --enable-prefill-delayer \
+  --prefill-delayer-max-delay-passes 20
+```
+
+**When to use it:** Mixed prefill-and-decode workloads with long prompts or shared prefixes where frequent prefill admissions degrade TPOT or tail ITL. Delaying prefill trades a bounded increase in TTFT for steadier decode latency and higher output throughput.
+
+**Reported effect ([issue #50447](https://github.com/sgl-project/sglang/issues/50447)):** On Qwen3.8-27B BF16 across 4× Ascend 910B4 NPUs with a 128K input (90% shared prefix) + 1K output workload (measured using the former environment-variable equivalents with `max_delay_passes=20`):
+
+| Concurrency | Metric | Without prefill delayer | With prefill delayer |
+| --- | --- | --- | --- |
+| 8 | Mean TPOT | 66.82 ms | 46.93 ms |
+| 8 | Output throughput | 91.57 tok/s | 122.76 tok/s |
+| 4 | Mean TPOT | 43.87 ms | 34.00 ms |
+| 4 | P99 ITL | 1233 ms | 319 ms |
+
+For queue-based delay triggers (`--prefill-delayer-queue-min-ratio`, `--prefill-delayer-max-delay-ms`) and `--prefill-delayer-mode coalesce`, see [Server arguments](/docs/advanced_features/server_arguments). To reproduce shared prefix-cache workloads with `sglang.benchmark.serving`, see [Shared prefix-cache workloads](/docs/developer_guide/bench_serving#shared-prefix-cache-workloads).
