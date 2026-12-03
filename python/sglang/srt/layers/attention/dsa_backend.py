@@ -5304,7 +5304,7 @@ class DeepseekSparseAttnBackend(
             live = (
                 metadata.shard_q_bounds[-1]
                 if metadata.shard_q_bounds is not None
-                else min(sum(metadata.dsa_extend_seq_lens_list), rows)
+                else min(metadata.dsa_seqlens_expanded.shape[0], rows)
             )
         if (
             live >= _PRIMS_TS_SHARD_Q_MIN_ROWS
