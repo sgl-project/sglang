@@ -1105,6 +1105,7 @@ class ModelRunner:
             self.memory_pool_config = memory_pool_config
 
         self.init_kv_cache_configurator(draft_parallel_layout)
+        self.paged_expert_staging_bytes = None
         expert_slots = None
         if get_exec().moe.enable_paged_experts and (
             get_exec().moe.paged_experts_num_resident in (None, "auto")
@@ -1120,6 +1121,7 @@ class ModelRunner:
         )
         if expert_slots is not None:
             expert_slots.size(result.max_total_num_tokens)
+            self.paged_expert_staging_bytes = expert_slots.staging_bytes
         self.max_total_num_tokens = result.max_total_num_tokens
         self.max_running_requests = result.max_running_requests
         self.req_to_token_pool = result.req_to_token_pool

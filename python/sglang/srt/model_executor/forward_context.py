@@ -32,6 +32,7 @@ if TYPE_CHECKING:
     import torch
 
     from sglang.srt.layers.attention.base_attn_backend import AttentionBackend
+    from sglang.srt.layers.moe.paged_experts.store import PrefillStaging
     from sglang.srt.mem_cache.kv.router import KVLayerRouter
     from sglang.srt.mem_cache.memory_pool import KVCache, ReqToTokenPool
     from sglang.srt.model_executor.forward_batch_info import ForwardBatch
@@ -53,6 +54,8 @@ class ForwardContext:
     tbo_parent_token_range: Optional[tuple[int, int]] = None
     # This DP rank's first parent row when the child's MoE sees gathered rows.
     tbo_parent_dp_offset: Optional[int] = None
+    # Eager prefill and breaks during prefill graph replay, including mixed chunks.
+    paged_expert_staging: Optional[PrefillStaging] = None
 
 
 _current: Optional[ForwardContext] = None

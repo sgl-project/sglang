@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import concurrent.futures
 import contextlib
+import copy
 import ctypes
 import functools
 import logging
@@ -27,6 +28,12 @@ from typing import (
 )
 
 import torch
+
+from sglang.srt.utils.device import (
+    create_device_event,
+    create_device_stream,
+    device_stream_context,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -185,6 +192,104 @@ class HostExpertStore:
 
     def resolve_pending(self) -> None:
         """Finish what the last ``gather`` left to the host."""
+
+
+class PrefillStaging:
+    """One scratch bank shared across the worker's eager prefill MoE waves."""
+
+    def __init__(self, device, max_bytes: Optional[int] = None):
+        self.device = torch.device(device)
+        self.max_bytes = max_bytes
+        self.stream = None
+        self.buffer = None
+        self.workspace_bytes = 0
+        self.ready = create_device_event(self.device)
+        self.consumed: list[torch.cuda.Event | None] = [None, None]
+
+    def prepare(self, layer, host, num_slots, workspace_bytes=0):
+        layout = {}
+        offset = 0
+        for name, tensor in host.items():
+            shape = (num_slots, *tensor.shape[1:])
+            if math.prod(shape) == 0:
+                continue
+            original = getattr(layer, name)
+            stride = original.stride()
+            # Keep the original runner layout, including any gaps between rows.
+            elements = 1 + sum((size - 1) * step for size, step in zip(shape, stride))
+            nbytes = elements * tensor.element_size()
+            offset = (offset + 255) // 256 * 256
+            layout[name] = (offset, nbytes, shape, stride, original)
+            offset += nbytes
+        if self.max_bytes is not None and offset > self.max_bytes:
+            return None
+        if self.stream is None:
+            self.stream = create_device_stream(self.device)
+        grow = self.buffer is None or self.buffer.numel() < offset
+        if grow or workspace_bytes > self.workspace_bytes:
+            if grow:
+                self.buffer = None
+            try:
+                # Keep the runner's working memory live while admitting the
+                # bank. This runs before any wave can overwrite A.
+                workspace = (
+                    torch.empty(workspace_bytes, device=self.device, dtype=torch.uint8)
+                    if workspace_bytes
+                    else None
+                )
+                if grow:
+                    with device_stream_context(self.stream):
+                        self.buffer = torch.empty(
+                            offset, device=self.device, dtype=torch.uint8
+                        )
+                del workspace
+            except torch.cuda.OutOfMemoryError:
+                self.buffer = None
+                self.workspace_bytes = 0
+                return None
+            self.workspace_bytes = workspace_bytes
+        # Preserve the layer interface expected by each runner while leaving the real
+        # parameters (including the addresses bound by decode) untouched.
+        view = copy.copy(layer)
+        view._parameters = layer._parameters.copy()
+        view._buffers = layer._buffers.copy()
+        for name, (start, size, shape, stride, original) in layout.items():
+            tensor = self.buffer.narrow(0, start, size).view(original.dtype)
+            tensor = tensor.as_strided(shape, stride)
+            if isinstance(original, torch.nn.Parameter):
+                tensor = torch.nn.Parameter(tensor, requires_grad=False)
+            tensor.__dict__.update(original.__dict__)
+            setattr(view, name, tensor)
+        return view
+
+    def stage(self, store, layer, loads, bank):
+        with device_stream_context(self.stream):
+            consumed = self.consumed[bank]
+            if consumed is not None:
+                self.stream.wait_event(consumed)
+            if bank == 0:
+                for name in store.host:
+                    getattr(layer, name).record_stream(self.stream)
+            store.page_in(layer, loads)
+            self.ready.record(self.stream)
+
+    @contextlib.contextmanager
+    def consume(self, bank, staged):
+        compute = torch.get_device_module(self.device).current_stream(self.device)
+        if staged:
+            compute.wait_event(self.ready)
+        if bank == 1:
+            self.buffer.record_stream(compute)
+        try:
+            yield
+        finally:
+            # The runner reads this bank directly, so its last GEMM must be queued
+            # before the copy stream can reuse the same storage.
+            consumed = self.consumed[bank]
+            if consumed is None:
+                consumed = create_device_event(self.device)
+            consumed.record(compute)
+            self.consumed[bank] = consumed
 
 
 class ExpertLoads:

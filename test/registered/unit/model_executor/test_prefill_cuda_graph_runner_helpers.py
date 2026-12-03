@@ -14,6 +14,13 @@ from sglang.srt.model_executor.cuda_graph_buffer_registry import (
     build_prefill_registry,
 )
 from sglang.srt.model_executor.forward_batch_info import PPProxyTensors
+from sglang.srt.model_executor.forward_context import (
+    ForwardContext,
+    forward_context,
+    get_forward_context,
+)
+from sglang.srt.model_executor.forward_mode import ForwardMode
+from sglang.srt.model_executor.runner.eager_runner import EagerRunner
 from sglang.srt.model_executor.runner.prefill_cuda_graph_runner import (
     PrefillCudaGraphRunner,
     get_prefill_num_tokens_to_capture,
@@ -232,15 +239,57 @@ class TestPrefillCudaGraphRunnerHelpers(CustomTestCase):
             hidden_only_proxy["hidden_states"],
         )
 
-    def _check_bcg_eager_tail(self, live_embeds):
-        live_batch = SimpleNamespace(mm_input_embeds=live_embeds)
+    def test_eager_mixed_batch_publishes_paged_expert_staging(self):
+        runner = EagerRunner.__new__(EagerRunner)
+        staging = object()
+        runner.paged_expert_staging = staging
+        runner.model_context = nullcontext
+        runner.load_batch = lambda batch, _: batch
+        runner.model_runner = SimpleNamespace(
+            _extend_forward_kwargs=lambda *_: {},
+            device_timer=None,
+            model=SimpleNamespace(
+                forward=lambda *_: get_forward_context().paged_expert_staging
+            ),
+        )
+        batch = SimpleNamespace(
+            forward_mode=ForwardMode.MIXED,
+            needs_forward_metadata_init=lambda: False,
+            input_ids=None,
+            positions=None,
+            moe_num_token_non_padded=lambda: None,
+        )
+        with (
+            forward_context(ForwardContext(attn_backend=None)),
+            patch(
+                "sglang.srt.model_executor.runner.eager_runner.is_cp_active",
+                return_value=False,
+            ),
+            patch(
+                "sglang.srt.model_executor.runner.eager_runner.get_cp_strategy",
+                return_value=None,
+            ),
+        ):
+            output = runner.execute(batch)
+        self.assertIs(output, staging)
+        self.assertTrue(batch.eager_mixed_as_extend)
+
+    def test_breakable_mixed_replay_publishes_paged_expert_staging(self):
+        staging = object()
+        live_embeds = object()
+        live_batch = SimpleNamespace(
+            mm_input_embeds=live_embeds, forward_mode=ForwardMode.MIXED
+        )
         static_batch = SimpleNamespace(
             input_ids=None,
             positions=None,
             mm_input_embeds=None,
+            forward_mode=ForwardMode.EXTEND,
+            moe_num_token_non_padded=lambda: None,
         )
 
         runner = PrefillCudaGraphRunner.__new__(PrefillCudaGraphRunner)
+        runner._paged_expert_staging = staging
         runner._is_full_backend = False
         runner.is_dsv41_model = False
         runner._qwen_bcg_hc_sidechannel = False
@@ -251,20 +300,30 @@ class TestPrefillCudaGraphRunnerHelpers(CustomTestCase):
         runner.layer_model = SimpleNamespace(forward=lambda *_args, **_kwargs: None)
         runner.model_runner = SimpleNamespace(
             model=SimpleNamespace(
-                forward=lambda _ids, _positions, batch, **_kwargs: batch.mm_input_embeds
+                forward=lambda _ids, _positions, batch, **_kwargs: (
+                    batch.mm_input_embeds,
+                    get_forward_context().paged_expert_staging,
+                )
             )
         )
-        runner._prefill_forward_context = lambda *_args, **_kwargs: nullcontext()
+        runner._prefill_forward_context = lambda batch, *, paged_expert_staging, **_: (
+            forward_context(
+                ForwardContext(
+                    attn_backend=None, paged_expert_staging=paged_expert_staging
+                ),
+                forward_batch=batch,
+            )
+        )
 
         output = runner._execute_body_capture(
             live_batch,
             static_batch,
-            static_num_tokens=1 if live_embeds is not None else 8,
+            static_num_tokens=1,
             raw_num_tokens=1,
             shape_key=object(),
         )
 
-        self.assertIs(output, live_embeds)
+        self.assertEqual(output, (live_embeds, staging))
 
 
 if __name__ == "__main__":

@@ -373,6 +373,12 @@ class PagedExpertsMoEMethod(FusedMoEMethodBase, torch.nn.Module):
             num_experts=self.num_experts,
             routed_scaling_factor=self.routed_scaling_factor,
             device_residency=residency,
+            prefill_bytes=self.prefill_bytes,
+        )
+
+    def prefill_bytes(self, tokens: int, top_k: int) -> int:
+        return self.contract.prefill_bytes(
+            self.hidden_size, self.intermediate_size, tokens, top_k, self.params_dtype
         )
 
     def apply(self, layer, dispatch_output):

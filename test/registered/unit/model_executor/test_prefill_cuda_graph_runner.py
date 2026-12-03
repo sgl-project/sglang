@@ -315,6 +315,70 @@ class TestPrefillCudaGraphRunnerChunkedPrefix(CustomTestCase):
             output.input_logprobs_copy_done, untrimmed.input_logprobs_copy_done
         )
 
+    def test_breakable_capture_shares_eager_paged_expert_staging(self):
+        eager_runner = SimpleNamespace(paged_expert_staging=object())
+        prefill_runner = object()
+        # The capture decision reads the graph configuration and the LoRA flag
+        # out of the bags.
+        override = get_context().override_server_args(
+            enable_lora=False,
+            enable_prefill_cp=False,
+            pp_size=1,
+            cuda_graph_config=SimpleNamespace(
+                prefill=SimpleNamespace(bs=[1], backend=Backend.BREAKABLE)
+            ),
+        )
+        override.install()
+        self.addCleanup(override.restore)
+        model_runner = SimpleNamespace(
+            device="cuda",
+            gpu_id=0,
+            is_draft_worker=False,
+            # A real ModelRunner always has this attribute; the prefill gate
+            # reads it rather than the process-wide LoRA config.
+            lora_manager=None,
+            spec_algorithm=SimpleNamespace(is_eagle=lambda: False),
+            server_args=SimpleNamespace(),
+            model=SimpleNamespace(),
+            model_config=SimpleNamespace(context_len=8192, num_hidden_layers=1),
+            layer_info=SimpleNamespace(start_layer=0, end_layer=1),
+            req_to_token_pool=SimpleNamespace(size=1),
+            get_cuda_graph_layers=lambda _layer_model: (
+                [object()],
+                [],
+                [],
+                [],
+                [None],
+            ),
+        )
+        language_model = SimpleNamespace(layers=[object()])
+
+        with (
+            patch.object(graph_setup, "check_cuda_graph_backend", return_value=False),
+            patch.object(
+                graph_setup, "resolve_language_model", return_value=language_model
+            ),
+            patch.object(
+                graph_setup,
+                "get_available_gpu_memory",
+                side_effect=[3.99, 3.5],
+            ),
+            patch.object(
+                graph_setup,
+                "PrefillCudaGraphRunner",
+                return_value=prefill_runner,
+            ) as create_runner,
+        ):
+            capture = capture_prefill_graph(
+                model_runner=model_runner,
+                eager_runner=eager_runner,
+            )
+
+        create_runner.assert_called_once_with(
+            model_runner, paged_expert_staging=eager_runner.paged_expert_staging
+        )
+        self.assertIs(capture.runner, prefill_runner)
+
     def test_no_fitting_capture_size_falls_back_to_eager(self):
         """When every prefill bucket exceeds what a capture batch can hold, the
         caller must get an eager capture record, not a startup AttributeError."""

@@ -73,6 +73,18 @@ class EagerRunner(BaseRunner):
         super().__init__(model_runner)
         mr = model_runner
         sa = mr.server_args
+        self.paged_expert_staging = None
+        staging_bytes = getattr(mr, "paged_expert_staging_bytes", None)
+        if (
+            staging_bytes != 0
+            and torch.device(mr.device).type == "cuda"
+            and get_exec().moe.enable_paged_experts
+        ):
+            from sglang.srt.layers.moe.paged_experts.store import PrefillStaging
+
+            self.paged_expert_staging = PrefillStaging(
+                mr.device, max_bytes=staging_bytes
+            )
         # Built first so the cg runners coalesce onto its buffers via the shared
         # input pool; size to the largest tokens/req across modes the worker hits.
         num_tokens_per_req = 1
@@ -333,9 +345,17 @@ class EagerRunner(BaseRunner):
             if forward_batch.forward_mode.is_target_verify()
             else "extend"
         )
+        forward_ctx = get_forward_context()
+        if self.paged_expert_staging is not None and forward_batch.forward_mode in (
+            ForwardMode.EXTEND,
+            ForwardMode.MIXED,
+        ):
+            forward_ctx = replace(
+                forward_ctx, paged_expert_staging=self.paged_expert_staging
+            )
         with (
             device_timer_ctx(model_runner.device_timer, category),
-            forward_context(get_forward_context(), forward_batch=forward_batch),
+            forward_context(forward_ctx, forward_batch=forward_batch),
         ):
             if cp_active and (
                 not get_parallel().enable_cp_tp_group_sharing
