@@ -1773,18 +1773,11 @@ class ModelRunner:
         """
         return get_model().override(**entry_leaf_values(self._execution_config()))
 
-    @contextlib.contextmanager
     def weight_update_scope(self):
         """The scope a weight update of this runner runs in: its model scope,
-        with the MoE choices its layers were built with, since post-processing
-        prepares the reloaded weights for them."""
-        entry = self._execution_config()
-        with self.model_context(), contextlib.ExitStack() as stack:
-            if entry is not None and entry.moe_backends is not None:
-                stack.enter_context(
-                    get_model().override(moe_backends=entry.moe_backends)
-                )
-            yield
+        which selects the MoE choices its layers were built with, since
+        post-processing prepares the reloaded weights for them."""
+        return self.model_context()
 
     # Resolved here, once, only for a runner whose process installed no table
     # (tools and tests that build a runner without a scheduler).
