@@ -5,7 +5,7 @@ from __future__ import annotations
 
 import sys
 from array import array
-from typing import TYPE_CHECKING, Callable, Mapping, Optional, Sequence
+from typing import TYPE_CHECKING, Callable, Mapping, Optional, Sequence, Union
 
 import msgspec
 import torch
@@ -116,6 +116,13 @@ def _radix_key_buffer(key: RadixKey) -> array:
     token_ids = key.raw_token_ids()
     assert_int64_array(token_ids, "tree key token ids")
     return token_ids
+
+
+def _radix_key_lookup_buffer(key: RadixKey) -> Union[array, memoryview]:
+    """As _radix_key_buffer, for a binding call that only reads the key: a key
+    capped by `limit` goes in as a view, so a lookup does not copy the prompt."""
+    assert_int64_array(key.token_ids, "tree key token ids")
+    return key.raw_token_buffer()
 
 
 def _kv_event_from_tagged(
@@ -697,7 +704,7 @@ class RustUnifiedTreeCore(UnifiedTreeCoreInterface):
             raise NotImplementedError("The Rust tree core supports one window slot")
         return self._binding.swa_tombstone_ranges(
             self._bindings.MatchParamsBinding(
-                key=_radix_key_buffer(key),
+                key=_radix_key_lookup_buffer(key),
                 extra_key=key.extra_key,
                 cache_salt=key.cache_salt,
             ),
@@ -718,7 +725,7 @@ class RustUnifiedTreeCore(UnifiedTreeCoreInterface):
         return self._cache_actions_from_tagged(
             self._binding.attach_swa_window(
                 self._bindings.MatchParamsBinding(
-                    key=_radix_key_buffer(key),
+                    key=_radix_key_lookup_buffer(key),
                     extra_key=key.extra_key,
                     cache_salt=key.cache_salt,
                 ),
@@ -936,7 +943,7 @@ class RustUnifiedTreeCore(UnifiedTreeCoreInterface):
         key = params.key
         result = self._binding.match_prefix(
             self._bindings.MatchParamsBinding(
-                key=_radix_key_buffer(key),
+                key=_radix_key_lookup_buffer(key),
                 extra_key=key.extra_key,
                 cache_salt=key.cache_salt,
             )
@@ -946,7 +953,7 @@ class RustUnifiedTreeCore(UnifiedTreeCoreInterface):
     def match_full_device_prefix(self, key: RadixKey) -> tuple[int, NodeId, int]:
         return self._binding.match_full_device_prefix(
             self._bindings.MatchParamsBinding(
-                key=_radix_key_buffer(key),
+                key=_radix_key_lookup_buffer(key),
                 extra_key=key.extra_key,
                 cache_salt=key.cache_salt,
             )

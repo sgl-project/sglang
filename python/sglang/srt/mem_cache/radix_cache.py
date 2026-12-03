@@ -131,6 +131,13 @@ class RadixKey:
         t = self.token_ids
         return t if n == len(t) else t[:n]
 
+    def raw_token_buffer(self) -> Union[array, memoryview]:
+        """token_ids honoring `limit` without the copy: a read-only view of the
+        capped tokens, for a callee that only reads the buffer."""
+        n = self._raw_len()
+        t = self.token_ids
+        return t if n == len(t) else memoryview(t).toreadonly()[:n]
+
     def __len__(self) -> int:
         n = self._raw_len()
         if self.is_bigram:
