@@ -99,13 +99,26 @@ mod tests {
         })
     }
 
-    /// Python refuses the storage-backend status, attach and detach without
-    /// an admin key: 403 from the key check, before any handler.
+    /// sglang-miles lets admin-force routes through without an admin key, so
+    /// the status read is served; attach and detach are still refused by the
+    /// manager's own check, before any rank sees them.
     #[tokio::test]
-    async fn storage_backend_needs_a_configured_admin_key() {
+    async fn storage_backend_changes_need_a_configured_admin_key() {
         let (router, intake_rx) = app_with_args(ServerArgs::default());
         let router = super::super::auth::apply(router, &ApiKeys::default());
-        for method in ["GET", "PUT", "DELETE"] {
+        let status = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri("/hicache/storage-backend")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(status.status(), StatusCode::OK);
+        for method in ["PUT", "DELETE"] {
             let response = router
                 .clone()
                 .oneshot(

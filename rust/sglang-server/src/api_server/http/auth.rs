@@ -69,10 +69,6 @@ fn template_matches(template: &str, path: &str) -> bool {
     segments.next().is_none()
 }
 
-pub(super) fn is_admin_force(path: &str) -> bool {
-    level(path) == AuthLevel::AdminForce
-}
-
 /// Whether `auth_levels.json` declares `path` as `level` looks it up.
 #[cfg(test)]
 pub(super) fn has_level(path: &str) -> bool {
@@ -180,7 +176,6 @@ async fn check_at(level: AuthLevel, keys: &ApiKeys, request: Request, next: Next
             Json(serde_json::json!({ "error": "Unauthorized" })),
         )
             .into_response(),
-        Decision::AdminKeyMissing => admin_key_missing(),
     }
 }
 
@@ -188,7 +183,6 @@ async fn check_at(level: AuthLevel, keys: &ApiKeys, request: Request, next: Next
 enum Decision {
     Allowed,
     Unauthorized,
-    AdminKeyMissing,
 }
 
 /// Python's `decide_request_auth`.
@@ -208,13 +202,12 @@ fn decide(
         return Decision::Allowed;
     }
     let required = match level {
-        AuthLevel::AdminForce => match keys.admin_api_key.as_deref() {
-            Some(key) => Some(key),
-            None => return Decision::AdminKeyMissing,
-        },
         // The admin key when configured (the API key then does not unlock
-        // these), else the API key.
-        AuthLevel::AdminOptional => keys.admin_api_key.as_deref().or(keys.api_key.as_deref()),
+        // these), else the API key. sglang-miles checks admin-force routes
+        // the same way; upstream refuses them when no admin key is set.
+        AuthLevel::AdminForce | AuthLevel::AdminOptional => {
+            keys.admin_api_key.as_deref().or(keys.api_key.as_deref())
+        }
         // The API key alone; the admin key does not unlock these.
         AuthLevel::Normal => keys.api_key.as_deref(),
     };
@@ -289,7 +282,6 @@ mod tests {
                 let expected = match status {
                     200 => Decision::Allowed,
                     401 => Decision::Unauthorized,
-                    403 => Decision::AdminKeyMissing,
                     _ => panic!("unexpected status {status}"),
                 };
                 assert_eq!(
@@ -405,20 +397,18 @@ mod tests {
             .unwrap();
         assert_eq!(accepted.status(), StatusCode::OK);
 
+        // sglang-miles: without an admin key a forced admin route takes the API key.
+        let forced = send("/start_profile", None).await.unwrap();
+        assert_eq!(forced.status(), StatusCode::UNAUTHORIZED);
         let forced = send("/start_profile", Some(format!("Bearer {API}")))
             .await
             .unwrap();
-        assert_eq!(forced.status(), StatusCode::FORBIDDEN);
-        let error: serde_json::Value = serde_json::from_slice(&body(forced).await).unwrap();
-        assert_eq!(error["error"], ADMIN_KEY_MISSING);
+        assert_eq!(forced.status(), StatusCode::OK);
 
-        // A wrong method is refused at the route's level before the 405, as in Python.
-        let wrong_method = Request::post("/start_profile")
-            .header(AUTHORIZATION, format!("Bearer {API}"))
-            .body(Body::empty())
-            .unwrap();
+        // A wrong method is checked at the route's level before the 405, as in Python.
+        let wrong_method = Request::post("/start_profile").body(Body::empty()).unwrap();
         let wrong_method = app.clone().oneshot(wrong_method).await.unwrap();
-        assert_eq!(wrong_method.status(), StatusCode::FORBIDDEN);
+        assert_eq!(wrong_method.status(), StatusCode::UNAUTHORIZED);
 
         // Python's admin route, not served here: NORMAL, so the API key gets the 404.
         let unserved = send("/pause_generation", Some(format!("Bearer {API}")))

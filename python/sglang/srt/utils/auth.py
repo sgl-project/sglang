@@ -129,8 +129,8 @@ def decide_request_auth(
     - NORMAL: legacy behavior (api_key protects all endpoints when configured)
     - ADMIN_OPTIONAL: can be accessed without any key (if no keys configured),
       or with api_key/admin_api_key depending on server config.
-    - ADMIN_FORCE: requires admin_api_key; if admin_api_key is NOT configured,
-      it must be rejected (403) even if api_key is provided.
+    - ADMIN_FORCE: requires admin_api_key when it is configured; without one
+      it is checked as ADMIN_OPTIONAL (sglang-miles departs from upstream's 403).
 
     NOTE :
     - Health/readiness/metrics endpoints are always allowed (even when
@@ -159,14 +159,16 @@ def decide_request_auth(
             return False
         return secrets.compare_digest(parts[1], expected_token)
 
-    # Force-auth endpoints: only admin_api_key can unlock them; if admin_api_key is unset,
-    # reject them unconditionally (explicitly "not allowed").
+    # Force-auth endpoints: only admin_api_key can unlock them. Without one they fall
+    # back to ADMIN_OPTIONAL: Miles' Kubernetes launch renders engine argv into Helm
+    # values before any controller runs, so it cannot hand engines a per-run key yet.
     if auth_level == AuthLevel.ADMIN_FORCE:
         if not admin_api_key:
-            return AuthDecision(allowed=False, error_status_code=403)
-        if not _check_bearer_token(authorization_header, admin_api_key):
+            auth_level = AuthLevel.ADMIN_OPTIONAL
+        elif not _check_bearer_token(authorization_header, admin_api_key):
             return AuthDecision(allowed=False)
-        return AuthDecision(allowed=True)
+        else:
+            return AuthDecision(allowed=True)
 
     # Optional-auth endpoints:
     # - no keys configured: allow

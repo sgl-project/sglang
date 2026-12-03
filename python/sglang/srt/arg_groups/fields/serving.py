@@ -158,7 +158,7 @@ class Serving(msgspec.Struct):
     ] = None
     admin_api_key: A[
         Optional[str],
-        "Set admin API key for management endpoints. Sensitive ones (e.g. weight updates, LoRA loading, profiling, /hicache/storage-backend) are refused unless it is set. When set, admin endpoints require this key and do NOT accept --api-key. Defaults to SGLANG_ADMIN_API_KEY, which the bundled clients also read.",
+        "Set admin API key for management endpoints. When set, admin endpoints, including sensitive ones (e.g. weight updates, LoRA loading, profiling, /hicache/storage-backend), require this key and do NOT accept --api-key. When unset, sglang-miles serves the sensitive ones like the lighter ones (open, or --api-key if set) instead of refusing them; set a key wherever the server is reachable by untrusted clients. Defaults to SGLANG_ADMIN_API_KEY, which the bundled clients also read.",
     ] = None
     served_model_name: A[
         Optional[str],

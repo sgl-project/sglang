@@ -168,18 +168,25 @@ class TestDecideRequestAuth(CustomTestCase):
 
     # ==================== ADMIN_FORCE Auth Level ====================
 
-    def test_admin_force_no_admin_key_configured(self):
-        """ADMIN_FORCE without admin_api_key configured returns 403."""
-        decision = decide_request_auth(
-            method="POST",
-            path="/admin/endpoint",
-            authorization_header="Bearer my-api-key",
-            api_key="my-api-key",
-            admin_api_key=None,
-            auth_level=AuthLevel.ADMIN_FORCE,
-        )
-        self.assertFalse(decision.allowed)
-        self.assertEqual(decision.error_status_code, 403)
+    def test_admin_force_without_admin_key_is_checked_as_admin_optional(self):
+        """sglang-miles: ADMIN_FORCE without an admin key falls back to ADMIN_OPTIONAL, not 403."""
+        for api_key, header, allowed in (
+            (None, None, True),
+            ("my-api-key", "Bearer my-api-key", True),
+            ("my-api-key", "Bearer wrong", False),
+            ("my-api-key", None, False),
+        ):
+            with self.subTest(api_key=api_key, header=header):
+                decision = decide_request_auth(
+                    method="POST",
+                    path="/admin/endpoint",
+                    authorization_header=header,
+                    api_key=api_key,
+                    admin_api_key=None,
+                    auth_level=AuthLevel.ADMIN_FORCE,
+                )
+                self.assertEqual(decision.allowed, allowed)
+                self.assertNotEqual(decision.error_status_code, 403)
 
     def test_admin_force_correct_admin_key(self):
         decision = decide_request_auth(
@@ -441,7 +448,7 @@ class TestApiKeyMiddleware(CustomTestCase):
         self.assertEqual(self.client.get("/generate").status_code, 200)
         self.assertEqual(self.client.post("/undeclared").status_code, 200)
         for path in ("/start_profile", "/dumper/x"):
-            self.assertEqual(self.client.post(path).status_code, 403, path)
+            self.assertEqual(self.client.post(path).status_code, 200, path)
         self.keys = ("user", "admin")
         admin = {"Authorization": "Bearer admin"}
         user = {"Authorization": "Bearer user"}
@@ -454,7 +461,7 @@ class TestApiKeyMiddleware(CustomTestCase):
             self.assertEqual(self.client.post(path, headers=admin).status_code, 200)
 
     def test_a_wrong_method_is_checked_at_the_routes_level(self):
-        self.assertEqual(self.client.get("/start_profile").status_code, 403)
+        self.assertEqual(self.client.get("/start_profile").status_code, 405)
         self.keys = ("user", "admin")
         user = {"Authorization": "Bearer user"}
         admin = {"Authorization": "Bearer admin"}

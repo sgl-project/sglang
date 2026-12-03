@@ -437,20 +437,15 @@ async fn update_weight_version(
 /// encoded output. Errors are plain text so the relaying side can carry the
 /// message into its own merged error.
 async fn forward_control_req(State(state): State<Arc<AppState>>, body: Bytes) -> Response {
-    let Some(routes) = forwarded_tag(&body).and_then(|tag| relayed_by(&tag)) else {
+    if forwarded_tag(&body)
+        .and_then(|tag| relayed_by(&tag))
+        .is_none()
+    {
         return (
             StatusCode::BAD_REQUEST,
             "not a control message a peer listener relays",
         )
             .into_response();
-    };
-    // Without an admin key the forced admin routes refuse before relaying,
-    // so only a request sent straight to this route carries their message;
-    // refuse it too, or the peer route would bypass that refusal.
-    if state.server_args.api_keys.admin_api_key.is_none()
-        && routes.iter().copied().any(super::auth::is_admin_force)
-    {
-        return super::auth::admin_key_missing();
     }
     match state.core.forward_control_req(body).await {
         Ok(reply) => (
@@ -2458,77 +2453,6 @@ mod tests {
         let last: serde_json::Value = serde_json::from_str(last).unwrap();
         assert_eq!(last["choices"][0]["finish_reason"], "abort", "{last}");
         assert_eq!(done, "[DONE]");
-    }
-
-    /// Without an admin key, the peer route refuses the operations of the
-    /// forced admin routes, as those routes do, before they reach the
-    /// scheduler; other control messages still go through.
-    #[tokio::test]
-    async fn peer_route_refuses_forced_admin_operations_without_an_admin_key() {
-        use crate::message::io_struct::{
-            AttachHiCacheStorageReqInput, CheckWeightsReqInput, ControlRequest,
-            DetachHiCacheStorageReqInput, ProfileReq,
-        };
-        let rid = || "sender-rid".to_string();
-        let forced = [
-            ControlRequest::AttachHiCacheStorageReqInput(AttachHiCacheStorageReqInput::new(
-                rid(),
-                "file".into(),
-                None,
-                None,
-                None,
-            )),
-            ControlRequest::DetachHiCacheStorageReqInput(DetachHiCacheStorageReqInput::new(rid())),
-            ControlRequest::CheckWeightsReqInput(CheckWeightsReqInput::new(
-                rid(),
-                "checksum".into(),
-                false,
-                None,
-                "target".into(),
-                None,
-            )),
-            ControlRequest::ProfileReq(ProfileReq::stop(rid())),
-        ];
-        let post = |state: Arc<AppState>, message: &ControlRequest| {
-            routes().with_state(state).oneshot(
-                HttpRequest::builder()
-                    .method("POST")
-                    .uri(FORWARD_PEER_PATH)
-                    .body(Body::from(message.encode().unwrap()))
-                    .unwrap(),
-            )
-        };
-
-        let (state, intake_rx, _abort_rx) = test_state(ServerArgs::default());
-        for message in &forced {
-            // A relayed operation would wait on the scheduler's reply forever.
-            let response = tokio::time::timeout(
-                std::time::Duration::from_secs(5),
-                post(state.clone(), message),
-            )
-            .await
-            .expect("refused without waiting on the scheduler")
-            .unwrap();
-            assert_eq!(response.status(), StatusCode::FORBIDDEN, "{message:?}");
-            let body = to_bytes(response.into_body(), 1024).await.unwrap();
-            assert!(
-                String::from_utf8_lossy(&body).contains("requires admin API key"),
-                "{body:?}"
-            );
-        }
-        assert!(intake_rx.is_empty(), "refused before the scheduler");
-
-        // With an admin key, the relayed detach reaches the scheduler.
-        let mut args = ServerArgs::default();
-        args.api_keys.admin_api_key = Some("sk-admin".into());
-        let (state, intake_rx, _abort_rx) = test_state(args);
-        let response = tokio::spawn(post(state, &forced[1]));
-        let TmEvent::Intake { request, admission } = intake_rx.recv_async().await.unwrap() else {
-            panic!("the detach must reach the scheduler");
-        };
-        assert!(admission.try_accept());
-        drop(request);
-        let _ = response.await;
     }
 
     #[test]
