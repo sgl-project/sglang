@@ -313,6 +313,14 @@ class TestPendingTreeWalkMatchesMatching(CustomTestCase):
             match_kv_cache(r, self.cache)
             self.assertEqual(hit, r.prefix_len, r.rid)
 
+    def test_second_attach_is_refused(self):
+        # A second mirror would silently replace the first, leaving it stale.
+        sp = _policy("peek-lpm", self.cache)
+        self.assertIsNotNone(sp.pending_tree)
+        other = pending_tree_mod.PendingQueueTree()
+        self.assertIsNotNone(other.attach_cache(self.cache))
+        self.assertIs(self.cache.tree_core.structure_observer, sp.pending_tree._mirror)
+
     def test_hierarchical_cache_is_out_of_scope(self):
         sp = SchedulePolicy(
             policy="peek-lpm",

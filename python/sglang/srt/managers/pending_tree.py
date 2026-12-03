@@ -29,7 +29,7 @@ from sglang.srt.environ import envs
 try:
     from peek_kv._core import CacheMirror as _CacheMirror
     from peek_kv._core import PendingTree as _PendingTree
-except ImportError:  # pragma: no cover - peek is an optional extra
+except ImportError:  # pragma: no cover - peek-kv is an optional extra
     _CacheMirror = _PendingTree = None
 
 if TYPE_CHECKING:
@@ -129,7 +129,7 @@ class PendingQueueTree:
     #     attached (it attaches at runtime), SGLANG_RADIX_FORCE_MISS is off,
     #     and no waiting request has a cache namespace (LoRA extra_key,
     #     cache_salt), positional-embedding overrides, or is a dLLM request.
-    #     Such a pass matches per request, exactly as lpm does.
+    #     Such a pass matches per request as lpm does, with lpm's cutoff.
 
     def attach_cache(
         self, tree_cache: BasePrefixCache, enable_hierarchical_cache: bool = False
@@ -168,6 +168,9 @@ class PendingQueueTree:
             return "the cache has a host tier or storage"
         if tree_cache.enable_session_radix_cache:
             return "session radix cache"
+        if core.structure_observer is not None:
+            # One observer per tree: replacing it would leave the first stale.
+            return "the cache tree already has a structure observer"
         self._tree_cache = tree_cache
         self._mirror = _CacheMirrorObserver(core)
         core.structure_observer = self._mirror
