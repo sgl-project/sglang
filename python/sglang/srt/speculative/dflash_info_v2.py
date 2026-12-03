@@ -1,6 +1,8 @@
 """DFLASH spec-v2 overlap scheduling data structures."""
 
 import contextlib
+import functools
+import logging
 from dataclasses import dataclass
 from typing import List, Optional
 
@@ -9,9 +11,15 @@ import torch
 from sglang.srt.environ import envs
 from sglang.srt.managers.schedule_batch import ScheduleBatch
 from sglang.srt.mem_cache.allocation import alloc_for_spec_decode
-from sglang.srt.runtime_context import get_server_args
+from sglang.srt.mem_cache.allocation_sizing import (
+    decode_alloc_targets,
+    get_decode_ahead,
+)
+from sglang.srt.mem_cache.capacity import tokens_fit
 from sglang.srt.speculative.spec_info import SpecInput, SpecInputType
-from sglang.srt.utils.common import is_pin_memory_available
+from sglang.srt.utils.device import is_pin_memory_available
+
+logger = logging.getLogger(__name__)
 
 _OVERLAP_PLAN_STREAMS: dict[str, torch.cuda.Stream] = {}
 
@@ -31,6 +39,57 @@ def _get_overlap_plan_stream(
     return stream, torch.get_device_module(device_str).stream(stream)
 
 
+@functools.cache
+def _prealloc_pages(hisparse: bool) -> int:
+    pages = envs.SGLANG_OPT_SPEC_DECODE_HEADROOM_PAGES.get()
+    if pages <= 0:
+        return 0
+    if hisparse:
+        if envs.SGLANG_OPT_SPEC_DECODE_HEADROOM_PAGES.is_set():
+            logger.warning(
+                "SGLANG_OPT_SPEC_DECODE_HEADROOM_PAGES is ignored under HiSparse."
+            )
+        return 0
+    return min(pages, 8)
+
+
+def _add_prealloc_pages(
+    batch: ScheduleBatch,
+    nxt_kv_lens: List[int],
+    num_needed_tokens: int,
+) -> tuple[List[int], int]:
+    """On a step that allocates anyway, extend every request to the configured
+    pages beyond its page-aligned need in the same allocation."""
+    page_size = batch.token_to_kv_pool_allocator.page_size
+    if num_needed_tokens == 0 or page_size == 1:
+        return nxt_kv_lens, num_needed_tokens
+    pages = _prealloc_pages(batch.hisparse_coordinator is not None)
+    if pages == 0:
+        return nxt_kv_lens, num_needed_tokens
+    row_cap = batch.req_to_token_pool.row_width // page_size * page_size
+    ahead = get_decode_ahead()
+    lens = list(nxt_kv_lens)
+    extra = 0
+    for i, req in enumerate(batch.reqs):
+        need = req.kv.kv_committed_len + ahead
+        target = min(
+            row_cap,
+            (need + page_size - 1) // page_size * page_size + pages * page_size,
+        )
+        if target > lens[i]:
+            extra += target - lens[i]
+            lens[i] = target
+    if extra == 0:
+        return nxt_kv_lens, num_needed_tokens
+    # Paged extend evicts up to needed + bs pages; stay clear of that demand.
+    if not tokens_fit(
+        batch.token_to_kv_pool_allocator,
+        num_needed_tokens + len(lens) * page_size + 4 * extra,
+    ):
+        return nxt_kv_lens, num_needed_tokens
+    return lens, num_needed_tokens + extra
+
+
 @dataclass
 class DFlashDraftInputV2(SpecInput):
     """Draft-side state carried across overlap iterations (spec-v2)."""
@@ -43,8 +102,8 @@ class DFlashDraftInputV2(SpecInput):
     hidden_states: torch.Tensor
     max_top_k: int = 1
     uniform_top_k_value: Optional[int] = None
-    reserved_seq_lens_cpu: Optional[torch.Tensor] = None
-    reserved_seq_lens_sum: Optional[int] = None
+    nxt_kv_lens_cpu: Optional[torch.Tensor] = None
+    nxt_kv_lens_sum: Optional[int] = None
     _prepare_batch_seq_lens_cpu_buf: Optional[torch.Tensor] = None
     _prepare_cur_kv_lens_cpu_buf: Optional[torch.Tensor] = None
     _prepare_nxt_kv_lens_cpu_buf: Optional[torch.Tensor] = None
@@ -124,6 +183,9 @@ class DFlashDraftInputV2(SpecInput):
         bs = batch.batch_size()
         if bs == 0:
             return
+
+        batch.maybe_evict_swa()
+
         self._ensure_prepare_length_buffers(bs, batch.device)
         assert self._prepare_batch_seq_lens_cpu_buf is not None
         assert self._prepare_cur_kv_lens_cpu_buf is not None
@@ -132,42 +194,31 @@ class DFlashDraftInputV2(SpecInput):
         assert self._prepare_nxt_kv_lens_gpu_buf is not None
         batch_seq_lens_cpu_t = self._prepare_batch_seq_lens_cpu_buf[:bs]
         cur_kv_lens_cpu_t = self._prepare_cur_kv_lens_cpu_buf[:bs]
-
-        # For DFLASH, each decode step needs a fixed-size verify block.
-        block_size = int(get_server_args().speculative_num_draft_tokens)
-        if block_size <= 0:
-            raise ValueError(
-                f"DFLASH invalid speculative_num_draft_tokens={block_size}."
-            )
-        page_size = batch.token_to_kv_pool_allocator.page_size
         nxt_kv_lens_cpu_t = self._prepare_nxt_kv_lens_cpu_buf[:bs]
-        committed_seq_lens_sum = 0
-        reserved_seq_lens_sum = 0
-        num_needed_tokens = 0
-        max_top_k = 1
-        uniform_top_k_value = None
-        uniform_top_k = True
-        for i, req in enumerate(batch.reqs):
-            committed_len = int(req.kv_committed_len)
-            # Read the allocation watermark from the req object like EAGLE.
-            cur_alloc_len = int(req.kv.kv_allocated_len)
-            reserved_len = max(cur_alloc_len, committed_len + 2 * block_size)
-            top_k = int(req.sampling_params.top_k)
 
-            batch_seq_lens_cpu_t[i] = committed_len
-            cur_kv_lens_cpu_t[i] = cur_alloc_len
-            nxt_kv_lens_cpu_t[i] = reserved_len
+        allocated_lens, target_lens, num_new_tokens = decode_alloc_targets(
+            batch.reqs, page_size=batch.token_to_kv_pool_allocator.page_size
+        )
+        target_lens, num_new_tokens = _add_prealloc_pages(
+            batch, target_lens, num_new_tokens
+        )
 
-            committed_seq_lens_sum += committed_len
-            reserved_seq_lens_sum += reserved_len
-            num_needed_tokens += reserved_len - cur_alloc_len
-
-            if top_k > max_top_k:
-                max_top_k = top_k
-            if i == 0:
-                uniform_top_k_value = top_k
-            elif uniform_top_k and top_k != uniform_top_k_value:
-                uniform_top_k = False
+        committed_lens = [int(req.kv.kv_committed_len) for req in batch.reqs]
+        top_ks = [int(req.sampling_params.top_k) for req in batch.reqs]
+        batch_seq_lens_cpu_t.numpy()[:] = committed_lens
+        cur_kv_lens_cpu_t.numpy()[:] = allocated_lens
+        nxt_kv_lens_cpu_t.numpy()[:] = target_lens
+        # Host upper bound of the over-allocated KV lengths (>= committed +
+        # decode-ahead): bounds the NPU backend's mirrorless replay
+        # page-table copies without a D2H sync, mirroring
+        # eagle_utils.eagle_prepare_for_decode. Backend consumers gate on
+        # seq_lens_cpu, so leaving this set in mirror mode is a no-op.
+        batch.max_seq_len_host = int(cur_kv_lens_cpu_t.max())
+        committed_seq_lens_sum = sum(committed_lens)
+        nxt_kv_lens_sum = sum(target_lens)
+        max_top_k = max(top_ks)
+        uniform_top_k = top_ks.count(top_ks[0]) == bs
+        uniform_top_k_value = top_ks[0]
 
         self.max_top_k = max(max_top_k, 1)
         self.uniform_top_k_value = uniform_top_k_value if uniform_top_k else None
@@ -185,8 +236,11 @@ class DFlashDraftInputV2(SpecInput):
 
             cur_kv_lens = self._prepare_cur_kv_lens_gpu_buf[:bs]
             nxt_kv_lens = self._prepare_nxt_kv_lens_gpu_buf[:bs]
-            cur_kv_lens.copy_(cur_kv_lens_cpu_t, non_blocking=True)
-            nxt_kv_lens.copy_(nxt_kv_lens_cpu_t, non_blocking=True)
+            # Only the allocation below reads the device copies, and only when
+            # it allocates (most steps stay inside the reserved pages).
+            if num_new_tokens > 0:
+                cur_kv_lens.copy_(cur_kv_lens_cpu_t, non_blocking=True)
+                nxt_kv_lens.copy_(nxt_kv_lens_cpu_t, non_blocking=True)
 
             alloc_for_spec_decode(
                 batch.tree_cache,
@@ -197,7 +251,7 @@ class DFlashDraftInputV2(SpecInput):
                 cur_kv_lens_cpu=cur_kv_lens_cpu_t,
                 nxt_kv_lens=nxt_kv_lens,
                 nxt_kv_lens_cpu=nxt_kv_lens_cpu_t,
-                num_needed_tokens=num_needed_tokens,
+                num_needed_tokens=num_new_tokens,
                 batch=batch,
             )
         if caller_stream is not None:
@@ -205,26 +259,25 @@ class DFlashDraftInputV2(SpecInput):
             # plan-stream context, so forward work cannot observe partially
             # prepared req_to_token / KV allocation state.
             caller_stream.wait_stream(plan_stream)
-
+        for req in batch.reqs:
+            req.decode_batch_idx += 1
         # Seed committed; overlap's resolve overwrites it with the published value.
         batch.seq_lens_cpu = batch_seq_lens_cpu_t
         batch.seq_lens_sum = committed_seq_lens_sum
-        self.reserved_seq_lens_cpu = nxt_kv_lens_cpu_t
-        self.reserved_seq_lens_sum = reserved_seq_lens_sum
+        self.nxt_kv_lens_cpu = nxt_kv_lens_cpu_t
+        self.nxt_kv_lens_sum = nxt_kv_lens_sum
 
     def filter_batch(
         self,
         new_indices: torch.Tensor,
         new_indices_cpu: Optional[List[int]] = None,
     ):
-        if self.reserved_seq_lens_cpu is not None:
+        if self.nxt_kv_lens_cpu is not None:
             if new_indices_cpu is not None:
-                self.reserved_seq_lens_cpu = self.reserved_seq_lens_cpu[new_indices_cpu]
+                self.nxt_kv_lens_cpu = self.nxt_kv_lens_cpu[new_indices_cpu]
             else:
-                self.reserved_seq_lens_cpu = self.reserved_seq_lens_cpu[
-                    new_indices.cpu()
-                ]
-            self.reserved_seq_lens_sum = int(self.reserved_seq_lens_cpu.sum().item())
+                self.nxt_kv_lens_cpu = self.nxt_kv_lens_cpu[new_indices.cpu()]
+            self.nxt_kv_lens_sum = int(self.nxt_kv_lens_cpu.sum().item())
 
         if self.future_indices is not None:
             self.future_indices = self.future_indices[new_indices]
@@ -237,15 +290,15 @@ class DFlashDraftInputV2(SpecInput):
         self.hidden_states = self.hidden_states[new_indices]
 
     def merge_batch(self, spec_info: "DFlashDraftInputV2"):
-        if self.reserved_seq_lens_cpu is not None:
-            assert spec_info.reserved_seq_lens_cpu is not None
-            self.reserved_seq_lens_cpu = torch.cat(
-                [self.reserved_seq_lens_cpu, spec_info.reserved_seq_lens_cpu]
+        if self.nxt_kv_lens_cpu is not None:
+            assert spec_info.nxt_kv_lens_cpu is not None
+            self.nxt_kv_lens_cpu = torch.cat(
+                [self.nxt_kv_lens_cpu, spec_info.nxt_kv_lens_cpu]
             )
-            self.reserved_seq_lens_sum = int(self.reserved_seq_lens_cpu.sum().item())
-        elif spec_info.reserved_seq_lens_cpu is not None:
-            self.reserved_seq_lens_cpu = spec_info.reserved_seq_lens_cpu
-            self.reserved_seq_lens_sum = spec_info.reserved_seq_lens_sum
+            self.nxt_kv_lens_sum = int(self.nxt_kv_lens_cpu.sum().item())
+        elif spec_info.nxt_kv_lens_cpu is not None:
+            self.nxt_kv_lens_cpu = spec_info.nxt_kv_lens_cpu
+            self.nxt_kv_lens_sum = spec_info.nxt_kv_lens_sum
 
         if self.future_indices is not None:
             assert spec_info.future_indices is not None

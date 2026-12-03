@@ -1,8 +1,10 @@
 import sys
 import tempfile
 import unittest
-from types import ModuleType, SimpleNamespace
+from types import ModuleType
 from unittest.mock import Mock, patch
+
+import msgspec
 
 from sglang.srt.parser.template_detection import (
     REASONING_PARSER_RULES,
@@ -13,9 +15,11 @@ from sglang.srt.parser.template_detection import (
     detect_tool_call_parser,
     resolve_auto_parsers,
 )
+from sglang.srt.server_args import ServerArgs
 from sglang.test.ci.ci_register import register_cpu_ci
+from sglang.test.test_utils import CustomTestCase
 
-register_cpu_ci(2.0, "base-a-test-cpu")
+register_cpu_ci(est_time=2.0, suite="base-a-test-cpu")
 
 
 class _DummyTokenizer:
@@ -27,16 +31,30 @@ class _DummyTokenizer:
         return {token: i for i, token in enumerate(self._vocab)}
 
 
-def _patch_hf_transformers_utils(get_tokenizer, get_config=None):
-    module = ModuleType("sglang.srt.utils.hf_transformers_utils")
+def _patch_hf_transformers(get_tokenizer, get_config=None):
+    module = ModuleType("sglang.srt.hf_transformers")
     module.get_tokenizer = get_tokenizer
     if get_config is not None:
         module.get_config = get_config
     return patch.dict(sys.modules, {module.__name__: module})
 
 
-class TestTemplateManagerReasoningDetection(unittest.TestCase):
+_GRANITE_THINKING_TOGGLES = (
+    "{% set enable_thinking = enable_thinking if enable_thinking is defined else True %}\n"
+    "{% set truncate_history_thinking = truncate_history_thinking"
+    " if truncate_history_thinking is defined else True %}\n"
+)
+_GRANITE_DEFERRED_TOOL_LOADING = "{%- if tool.defer_loading is not defined or not tool.defer_loading %}{%- endif %}\n"
+_XML_TOOL_CALL_BLOCK = (
+    "<tool_call>\n<function=example_function_name>\n"
+    "<parameter=example_parameter_1>\nvalue_1\n</parameter>\n</function>\n</tool_call>"
+)
+_GRANITE_42_TEMPLATE = (
+    _GRANITE_THINKING_TOGGLES + _GRANITE_DEFERRED_TOOL_LOADING + _XML_TOOL_CALL_BLOCK
+)
 
+
+class TestTemplateManagerReasoningDetection(CustomTestCase):
     def _detect(self, template, vocab):
         force, config = detect_reasoning_pattern(template)
         parser = detect_reasoning_parser(
@@ -77,58 +95,78 @@ class TestTemplateManagerReasoningDetection(unittest.TestCase):
         )
         self.assertEqual(parser, "glm45")
 
-    def test_interns1_detects_enable_thinking_default_true(self):
-        template = """
-        {% set default_thinking_sys %}...<think>...</think>{% endset %}
-        {% if enable_thinking is not defined or enable_thinking %}
-        """
-        _, config, parser = self._detect(template, ["<|endoftext|>"])
-
-        self.assertEqual(
-            config,
-            ReasoningToggleConfig(toggle_param="enable_thinking", default_enabled=True),
-        )
-        self.assertEqual(parser, "interns1")
-
-    def test_nemotron_detects_uppercase_true_assignment(self):
-        template = """
-        {% set enable_thinking = enable_thinking if enable_thinking is defined else True %}
-        {% set truncate_history_thinking = truncate_history_thinking if truncate_history_thinking is defined else True %}
-        """
-        _, config, parser = self._detect(template, ["<|endoftext|>"])
-
-        self.assertEqual(
-            config,
-            ReasoningToggleConfig(toggle_param="enable_thinking", default_enabled=True),
-        )
-        self.assertEqual(parser, "nemotron_3")
-
-    def test_nemotron_super_detects_low_effort_kwarg(self):
-        template = """
-        {% set enable_thinking = enable_thinking if enable_thinking is defined else True %}
-        {%- set low_effort = low_effort if low_effort is defined else False %}
-        {% set truncate_history_thinking = truncate_history_thinking if truncate_history_thinking is defined else True %}
-        """
-        _, config, parser = self._detect(template, [""])
-
-        self.assertEqual(
-            config,
-            ReasoningToggleConfig(
-                toggle_param="enable_thinking",
-                default_enabled=True,
-                effort_kwarg="low_effort",
+    def test_enable_thinking_default_filter_variants(self):
+        cases = [
+            # Jinja's documented alias for the default filter.
+            ("{%- set enable_thinking = enable_thinking | d(true) -%}", True),
+            # No whitespace around the pipe.
+            ("{% set enable_thinking = enable_thinking|default(false) %}", False),
+            # An explicit boolean=false second argument is equivalent to the
+            # one-argument form.
+            (
+                "{%- set enable_thinking = enable_thinking | default(true, false) -%}",
+                True,
             ),
+            # Boolean mode with a false default still maps False -> False and
+            # True -> True, so it is a working default-off toggle.
+            (
+                "{%- set enable_thinking = enable_thinking | default(false, true) -%}",
+                False,
+            ),
+            (
+                "{%- set enable_thinking = enable_thinking"
+                " | default(false, boolean=true) -%}",
+                False,
+            ),
+            # The filter also counts outside a set-assignment (gemma-4 style).
+            ("{%- if enable_thinking | default(false) -%}x{%- endif -%}", False),
+            # A commented-out assignment must not shadow the live one.
+            (
+                "{# {%- set enable_thinking = enable_thinking | default(false) -%} #}\n"
+                "{%- set enable_thinking = enable_thinking | default(true) -%}",
+                True,
+            ),
+            # Neither must a raw block or a string literal.
+            (
+                "{% raw %}{% set enable_thinking = enable_thinking"
+                " | default(false) %}{% endraw %}\n"
+                "{%- set enable_thinking = enable_thinking | default(true) -%}",
+                True,
+            ),
+        ]
+        for template, expected in cases:
+            with self.subTest(template=template):
+                _, config, _ = self._detect(template, [])
+                self.assertEqual(
+                    config,
+                    ReasoningToggleConfig(
+                        toggle_param="enable_thinking", default_enabled=expected
+                    ),
+                )
+
+    def test_pathological_template_does_not_raise(self):
+        # A template jinja cannot parse (RecursionError from deep nesting) must
+        # degrade to no detection, not crash template loading.
+        template = (
+            "{% if a %}" * 5000 + "x" + "{% endif %}" * 5000 + "\n"
+            "{%- set enable_thinking = enable_thinking | default(true) -%}"
         )
-        self.assertEqual(parser, "nemotron_3")
-
-    def test_minimax_uses_template_signature_without_toggle_config(self):
-        template = """
-        {%- set toolcall_begin_token = '<minimax:tool_call>' -%}
-        """
-        _, config, parser = self._detect(template, ["<minimax:tool_call>"])
-
+        _, config = detect_reasoning_pattern(template)
         self.assertIsNone(config)
-        self.assertEqual(parser, "minimax")
+
+    def test_enable_thinking_collapsing_default_not_a_toggle(self):
+        # default(true, true) / default(true, boolean=true) replace any falsy
+        # value with True, so an explicit enable_thinking=false still renders
+        # thinking on; the assignment is not a working toggle and must stay
+        # undetected.
+        for template in (
+            "{%- set enable_thinking = enable_thinking | default(true, true) -%}",
+            "{%- set enable_thinking = enable_thinking"
+            " | default(true, boolean=true) -%}",
+        ):
+            with self.subTest(template=template):
+                _, config, _ = self._detect(template, [])
+                self.assertIsNone(config)
 
     MINIMAX_M3_TEMPLATE = (
         "{%- set ns_token = ']<]minimax[>[' -%}\n"
@@ -136,20 +174,21 @@ class TestTemplateManagerReasoningDetection(unittest.TestCase):
         "<mm:think>\n"
     )
 
-    def test_minimax_m3_detected_via_mm_think_signature(self):
-        _, config, parser = self._detect(
-            self.MINIMAX_M3_TEMPLATE, ["<mm:think>", "</mm:think>"]
-        )
+    HYV4_TEMPLATE = (
+        "{%- set reasoning_mode_token = '<｜reasoning_mode:opensource｜>' %}\n"
+        "{%- if not reasoning_effort is defined %}\n"
+        "    {%- set reasoning_effort = 'high' %}\n"
+        "{%- elif reasoning_effort not in ['high', 'low', 'no_think'] %}\n"
+        "{%- endif %}\n"
+        "<tool_call:opensource>{{ name }}<arg_key:opensource>{{ k }}</arg_key:opensource>"
+    )
 
-        self.assertIsNone(config)
-        self.assertEqual(parser, "minimax-m3")
-
-    def test_minimax_m2_not_misclassified_as_m3(self):
-        template = """
-        {%- set toolcall_begin_token = '<minimax:tool_call>' -%}
-        """
-        _, _, parser = self._detect(template, ["<minimax:tool_call>"])
-        self.assertEqual(parser, "minimax")
+    HYV4_VOCAB = [
+        "<tool_calls:opensource>",
+        "<tool_call:opensource>",
+        "<arg_key:opensource>",
+        "<arg_value:opensource>",
+    ]
 
 
 class TestTemplateDetectionRuleMatrix(unittest.TestCase):
@@ -225,7 +264,7 @@ class TestTemplateDetectionRuleMatrix(unittest.TestCase):
             "</tool_call>",
             ["<tool_call>"],
             "poolside_v1",
-            None,
+            "enable_thinking",
         ),
         (
             "lfm2_not_deepseek_r1_from_history_cleanup",
@@ -298,6 +337,13 @@ class TestTemplateDetectionRuleMatrix(unittest.TestCase):
             "<|channel|>analysis<|message|>",
             [],
             "gpt-oss",
+            None,  # special_case="always"
+        ),
+        (
+            "beam_channel_with_xml_tool_calls",
+            '<|channel|>analysis <|constrain|>xml<|message|><rfl:parameter name="',
+            [],
+            "beam",
             None,  # special_case="always"
         ),
         (
@@ -395,6 +441,12 @@ class TestToolCallParserDetection(unittest.TestCase):
                 "qwen",
             ),
             ("gpt_oss", "<|channel|>analysis<|message|>", [], "gpt-oss"),
+            (
+                "beam",
+                '<|channel|>analysis <|constrain|>xml<|message|><rfl:parameter name="',
+                [],
+                "beam",
+            ),
             ("gemma4", "<|channel>content", [], "gemma4"),
             ("minimax_maps_to_m2", "<minimax:tool_call>", [], "minimax-m2"),
             (
@@ -525,6 +577,22 @@ class TestToolCallParserDetection(unittest.TestCase):
                 "glm47",
             ),
             (
+                "glm47_tilde_concat_tool_call",
+                (
+                    "[gMASK]<sop>\n"
+                    "{% set enable_thinking = enable_thinking if enable_thinking is defined else true %}\n"
+                    "{% for tc in m.tool_calls %}\n"
+                    "{{- '<tool_call>' ~ tc.name -}}\n"
+                    "{% set _args = tc.arguments %}"
+                    "{% for k, v in _args.items() %}"
+                    "<arg_key>{{ k }}</arg_key><arg_value>{{ v }}</arg_value>"
+                    "{% endfor %}</tool_call>\n"
+                    "{% endfor %}"
+                ),
+                ["<tool_call>", "<arg_key>", "<arg_value>", "<|endoftext|>"],
+                "glm47",
+            ),
+            (
                 "glm45_newline_tool_call",
                 (
                     "[gMASK]<sop>\n"
@@ -538,13 +606,13 @@ class TestToolCallParserDetection(unittest.TestCase):
                     "{% endfor %}"
                 ),
                 ["<tool_call>", "<arg_key>", "<arg_value>", "<|endoftext|>"],
-                "glm45",
+                "glm",
             ),
             (
                 "xml_kv_tool_call_via_vocab",
                 "{% set reasoning_effort = reasoning_effort | default('high', true) %}\n<think>",
                 ["<tool_call>", "<arg_key>", "<arg_value>", "<|endoftext|>"],
-                "glm45",
+                "glm",
             ),
         ]
         for name, template, vocab, expected in cases:
@@ -557,7 +625,7 @@ class TestToolCallParserDetection(unittest.TestCase):
 
     def test_glm45_rule_precedes_xml_kv_fallback(self):
         # The specific GLM-4.5 family check must run before the generic
-        # xml_kv_tool_call fallback. Both currently map to "glm45", so the
+        # xml_kv_tool_call fallback. Both currently map to "glm", so the
         # value-based test above can't catch a swap — assert positions directly.
         rule_index = {rule.name: i for i, rule in enumerate(TOOL_CALL_PARSER_RULES)}
         self.assertLess(rule_index["glm47"], rule_index["glm45"])
@@ -568,6 +636,9 @@ class TestToolCallParserDetection(unittest.TestCase):
             rule.name: i for i, rule in enumerate(REASONING_PARSER_RULES)
         }
         self.assertLess(reasoning_index["deepseek_v4"], reasoning_index["deepseek_v3"])
+        self.assertLess(
+            reasoning_index["glm45"], reasoning_index["deepseek_r1_think_tags"]
+        )
         self.assertLess(
             reasoning_index["hunyuan"], reasoning_index["deepseek_r1_think_tags"]
         )
@@ -584,6 +655,9 @@ class TestToolCallParserDetection(unittest.TestCase):
         self.assertLess(tool_index["hunyuan"], tool_index["xml_kv_tool_call"])
         self.assertLess(tool_index["poolside_v1"], tool_index["xml_kv_tool_call"])
         self.assertLess(tool_index["step3p5"], tool_index["qwen3_coder"])
+        self.assertLess(
+            tool_index["granite_toolcall_parser"], tool_index["qwen3_coder"]
+        )
         self.assertLess(tool_index["step3"], tool_index["deepseek_v3"])
         self.assertLess(tool_index["qwen3_coder"], tool_index["qwen"])
 
@@ -605,51 +679,54 @@ class TestToolCallParserDetection(unittest.TestCase):
         result = detect_tool_call_parser("Hello {{ user }}", None, config, force)
         self.assertIsNone(result)
 
-    def test_minicpm5_rule_precedes_broad_fallback_rules(self):
-        rule_names = [rule.name for rule in TOOL_CALL_PARSER_RULES]
-        minicpm5_idx = rule_names.index("minicpm5")
-        self.assertLess(minicpm5_idx, rule_names.index("mimo"))
-        self.assertLess(minicpm5_idx, rule_names.index("qwen"))
 
-    def test_minimax_m3_rule_precedes_m2_in_both_registries(self):
-        for rules in (REASONING_PARSER_RULES, TOOL_CALL_PARSER_RULES):
-            names = [rule.name for rule in rules]
-            self.assertLess(names.index("minimax_m3"), names.index("minimax"))
+def _declared(server_args, field):
+    """What late resolution decided for `field` on this record.
 
-    def test_minicpm5_not_misclassified_as_qwen(self):
-        template = (
-            "{% set enable_thinking = enable_thinking if enable_thinking is defined else true %}"
-            '\n<function name="{{ tool.name }}">'
-            '\n<param name="{{ param.name }}">{{ param.value }}</param>'
-            "\n</function>"
-        )
-        force, config = detect_reasoning_pattern(template)
-        result = detect_tool_call_parser(
-            template, _DummyTokenizer(["<function", "<param"]), config, force
-        )
-        self.assertEqual(result, "minicpm5")
+    `resolve_auto_parsers` declares; the field keeps what the operator passed,
+    so the decision is read through the resolution result -- the same surface
+    the config bags are projected from.
+    """
+    from sglang.srt.arg_groups.overrides import resolution_result
+
+    return resolution_result(server_args, field)
 
 
-class TestResolveAutoParsers(unittest.TestCase):
+class TestResolveAutoParsers(CustomTestCase):
     """Tests for resolve_auto_parsers()."""
 
     qwen3_template = "{% set enable_thinking = enable_thinking if enable_thinking is defined else true %}"
-
-    class _Args(SimpleNamespace):
-        # Write-through override, per the runtime-context testing idiom:
-        # production adjusts parsers through override(source, ...), so the
-        # stand-in needs the method (a bare SimpleNamespace would raise).
-        def override(self, source, **fields):
-            for key, value in fields.items():
-                setattr(self, key, value)
+    response_template = {
+        "start_anchor": "<assistant>",
+        "fields": {
+            "content": {"content": "text"},
+            "thinking": {
+                "open": "<think>",
+                "close": "</think>",
+            },
+            "tool_calls": {
+                "open": "<call>",
+                "close": "</call>",
+                "content": "json",
+                "transform": {
+                    "function": {
+                        "name": "tool",
+                        "arguments": "{content}",
+                    },
+                },
+            },
+        },
+    }
 
     def _make_server_args(
         self, reasoning_parser=None, tool_call_parser=None, chat_template=None
     ):
-        return self._Args(
+        # The dummy model path skips resolution; the tokenizer / HF-config
+        # loads that detection performs are patched per test.
+        return ServerArgs(
+            model_path="dummy",
             reasoning_parser=reasoning_parser,
             tool_call_parser=tool_call_parser,
-            model_path="Qwen/Qwen3-0.6B",
             trust_remote_code=False,
             chat_template=chat_template,
         )
@@ -658,98 +735,208 @@ class TestResolveAutoParsers(unittest.TestCase):
         args = self._make_server_args(reasoning_parser="auto", tool_call_parser="auto")
         tokenizer = _DummyTokenizer([], chat_template=self.qwen3_template)
 
-        with _patch_hf_transformers_utils(Mock(return_value=tokenizer)):
+        with _patch_hf_transformers(Mock(return_value=tokenizer)):
             resolve_auto_parsers(args)
 
-        self.assertEqual(args.reasoning_parser, "qwen3")
-        self.assertEqual(args.tool_call_parser, "qwen")
+        self.assertEqual(_declared(args, "reasoning_parser"), "qwen3")
+        self.assertEqual(_declared(args, "tool_call_parser"), "qwen")
+
+    def test_uses_runtime_tokenizer_configuration(self):
+        args = ServerArgs(
+            model_path="weights-path",
+            tokenizer_path="tokenizer-path",
+            tokenizer_mode="slow",
+            tokenizer_backend="fastokens",
+            revision="tokenizer-revision",
+            reasoning_parser="auto",
+            tool_call_parser="auto",
+            trust_remote_code=True,
+        )
+        tokenizer = _DummyTokenizer([], chat_template=self.qwen3_template)
+        get_tokenizer = Mock(return_value=tokenizer)
+
+        with _patch_hf_transformers(get_tokenizer):
+            resolve_auto_parsers(args)
+
+        get_tokenizer.assert_called_once_with(
+            "tokenizer-path",
+            tokenizer_mode="slow",
+            trust_remote_code=True,
+            revision="tokenizer-revision",
+            tokenizer_backend="fastokens",
+        )
+
+    def test_existing_detection_takes_precedence_over_response_template(self):
+        args = self._make_server_args(
+            reasoning_parser="auto",
+            tool_call_parser="auto",
+        )
+        tokenizer = _DummyTokenizer([], chat_template=self.qwen3_template)
+        tokenizer.response_template = self.response_template
+
+        with _patch_hf_transformers(Mock(return_value=tokenizer)):
+            resolve_auto_parsers(args)
+
+        self.assertEqual(_declared(args, "reasoning_parser"), "qwen3")
+        self.assertEqual(_declared(args, "tool_call_parser"), "qwen")
+
+    def test_tool_only_auto_selects_granite_tool_parser(self):
+        args = self._make_server_args(tool_call_parser="auto")
+        tokenizer = _DummyTokenizer([], chat_template=_GRANITE_42_TEMPLATE)
+
+        with _patch_hf_transformers(Mock(return_value=tokenizer)):
+            resolve_auto_parsers(args)
+
+        self.assertEqual(_declared(args, "tool_call_parser"), "granite_toolcall_parser")
+        self.assertIsNone(_declared(args, "reasoning_parser"))
+
+    def test_response_template_fills_undetected_parsers(self):
+        args = self._make_server_args(
+            reasoning_parser="auto",
+            tool_call_parser="auto",
+        )
+        tokenizer = _DummyTokenizer([], chat_template="unrecognized")
+        tokenizer.response_template = self.response_template
+
+        with _patch_hf_transformers(Mock(return_value=tokenizer)):
+            resolve_auto_parsers(args)
+
+        self.assertEqual(_declared(args, "reasoning_parser"), "response_template")
+        self.assertEqual(_declared(args, "tool_call_parser"), "response_template")
+
+    def test_response_template_resolves_only_supported_parser_fields(self):
+        for field_name in ("thinking", "reasoning_content"):
+            with self.subTest(field_name=field_name):
+                args = self._make_server_args(
+                    reasoning_parser="auto",
+                    tool_call_parser="auto",
+                )
+                tokenizer = _DummyTokenizer([], chat_template="unrecognized")
+                tokenizer.response_template = {
+                    "start_anchor": "<assistant>",
+                    "fields": {
+                        field_name: {"open": "<think>", "close": "</think>"},
+                    },
+                }
+
+                with _patch_hf_transformers(Mock(return_value=tokenizer)):
+                    resolve_auto_parsers(args)
+
+                self.assertEqual(
+                    _declared(args, "reasoning_parser"), "response_template"
+                )
+                self.assertIsNone(_declared(args, "tool_call_parser"))
+
+    def test_invalid_response_template_is_ignored(self):
+        unsupported_fields = {
+            "content": {"content": "text"},
+            "metadata": {
+                "open": "<metadata>",
+                "close": "</metadata>",
+                "content": "json",
+            },
+        }
+        for fields in (unsupported_fields, "reasoning_content"):
+            with self.subTest(fields=fields):
+                args = self._make_server_args(
+                    reasoning_parser="auto",
+                    tool_call_parser="auto",
+                )
+                tokenizer = _DummyTokenizer([], chat_template="unrecognized")
+                tokenizer.response_template = {
+                    "start_anchor": "<assistant>",
+                    "fields": fields,
+                }
+
+                with (
+                    _patch_hf_transformers(Mock(return_value=tokenizer)),
+                    self.assertLogs(
+                        "sglang.srt.parser.template_detection", level="WARNING"
+                    ) as logs,
+                ):
+                    resolve_auto_parsers(args)
+
+                self.assertIn("Ignoring invalid response_template", logs.output[0])
+                self.assertIsNone(_declared(args, "reasoning_parser"))
+                self.assertIsNone(_declared(args, "tool_call_parser"))
+
+    def test_response_template_with_undelimited_tool_field_is_ignored(self):
+        """A tool field without an opener leaves no text outside the calls, so
+        the tool parser could never be constructed; auto must not select it."""
+        args = self._make_server_args(
+            reasoning_parser="auto",
+            tool_call_parser="auto",
+        )
+        tokenizer = _DummyTokenizer([], chat_template="unrecognized")
+        tokenizer.response_template = {
+            "start_anchor": "<assistant>",
+            "fields": {
+                "tool_calls": {
+                    "content": "json",
+                    "transform": {"type": "function", "function": "{content}"},
+                },
+            },
+        }
+
+        with _patch_hf_transformers(Mock(return_value=tokenizer)):
+            resolve_auto_parsers(args)
+
+        self.assertIsNone(_declared(args, "reasoning_parser"))
+        self.assertIsNone(_declared(args, "tool_call_parser"))
 
     def test_resolves_reasoning_parser_only(self):
         args = self._make_server_args(reasoning_parser="auto", tool_call_parser=None)
         tokenizer = _DummyTokenizer([], chat_template=self.qwen3_template)
 
-        with _patch_hf_transformers_utils(Mock(return_value=tokenizer)):
+        with _patch_hf_transformers(Mock(return_value=tokenizer)):
             resolve_auto_parsers(args)
 
-        self.assertEqual(args.reasoning_parser, "qwen3")
-        self.assertIsNone(args.tool_call_parser)
+        self.assertEqual(_declared(args, "reasoning_parser"), "qwen3")
+        self.assertIsNone(_declared(args, "tool_call_parser"))
 
     def test_resolves_tool_call_parser_only(self):
         args = self._make_server_args(reasoning_parser="qwen3", tool_call_parser="auto")
         tokenizer = _DummyTokenizer([], chat_template=self.qwen3_template)
 
-        with _patch_hf_transformers_utils(Mock(return_value=tokenizer)):
+        with _patch_hf_transformers(Mock(return_value=tokenizer)):
             resolve_auto_parsers(args)
 
-        self.assertEqual(args.reasoning_parser, "qwen3")
-        self.assertEqual(args.tool_call_parser, "qwen")
+        self.assertEqual(_declared(args, "reasoning_parser"), "qwen3")
+        self.assertEqual(_declared(args, "tool_call_parser"), "qwen")
 
     def test_neither_auto_is_noop(self):
         args = self._make_server_args(reasoning_parser="qwen3", tool_call_parser="qwen")
         resolve_auto_parsers(args)
-        self.assertEqual(args.reasoning_parser, "qwen3")
-        self.assertEqual(args.tool_call_parser, "qwen")
+        self.assertEqual(_declared(args, "reasoning_parser"), "qwen3")
+        self.assertEqual(_declared(args, "tool_call_parser"), "qwen")
 
     def test_nonexistent_model_disables_both_parsers(self):
         args = self._make_server_args(reasoning_parser="auto", tool_call_parser="auto")
-        args.model_path = "nonexistent/model-does-not-exist-xyz"
-        with _patch_hf_transformers_utils(
+        args = self._make_server_args(
+            reasoning_parser="auto",
+            tool_call_parser="auto",
+        )
+        msgspec.Struct.__setattr__(
+            args, "model_path", "nonexistent/model-does-not-exist-xyz"
+        )
+        with _patch_hf_transformers(
             Mock(side_effect=RuntimeError("tokenizer unavailable")),
             Mock(side_effect=RuntimeError("config unavailable")),
         ):
             resolve_auto_parsers(args)
 
-        self.assertIsNone(args.reasoning_parser)
-        self.assertIsNone(args.tool_call_parser)
+        self.assertIsNone(_declared(args, "reasoning_parser"))
+        self.assertIsNone(_declared(args, "tool_call_parser"))
 
     def test_none_chat_template_disables_both_parsers(self):
         args = self._make_server_args(reasoning_parser="auto", tool_call_parser="auto")
         tokenizer = _DummyTokenizer([])
 
-        with _patch_hf_transformers_utils(Mock(return_value=tokenizer)):
+        with _patch_hf_transformers(Mock(return_value=tokenizer)):
             resolve_auto_parsers(args)
 
-        self.assertIsNone(args.reasoning_parser)
-        self.assertIsNone(args.tool_call_parser)
-
-    def test_deepseek_v32_arch_without_chat_template_uses_custom_encoder(self):
-        args = self._make_server_args(reasoning_parser="auto", tool_call_parser="auto")
-        tokenizer = _DummyTokenizer([])
-        config = SimpleNamespace(architectures=["DeepseekV32ForCausalLM"])
-
-        with _patch_hf_transformers_utils(
-            Mock(return_value=tokenizer), Mock(return_value=config)
-        ):
-            resolve_auto_parsers(args)
-
-        self.assertEqual(args.reasoning_parser, "deepseek-v3")
-        self.assertEqual(args.tool_call_parser, "deepseekv32")
-
-    def test_deepseek_v4_arch_without_chat_template_uses_custom_encoder(self):
-        args = self._make_server_args(reasoning_parser="auto", tool_call_parser="auto")
-        tokenizer = _DummyTokenizer([])
-        config = SimpleNamespace(architectures=["DeepseekV4ForCausalLM"])
-
-        with _patch_hf_transformers_utils(
-            Mock(return_value=tokenizer), Mock(return_value=config)
-        ):
-            resolve_auto_parsers(args)
-
-        self.assertEqual(args.reasoning_parser, "deepseek-v4")
-        self.assertEqual(args.tool_call_parser, "deepseekv4")
-
-    def test_deepseek_arch_fallback_runs_when_tokenizer_load_fails(self):
-        args = self._make_server_args(reasoning_parser="auto", tool_call_parser="auto")
-        config = SimpleNamespace(architectures=["DeepseekV32ForCausalLM"])
-
-        with _patch_hf_transformers_utils(
-            Mock(side_effect=RuntimeError("tokenizer unavailable")),
-            Mock(return_value=config),
-        ):
-            resolve_auto_parsers(args)
-
-        self.assertEqual(args.reasoning_parser, "deepseek-v3")
-        self.assertEqual(args.tool_call_parser, "deepseekv32")
+        self.assertIsNone(_declared(args, "reasoning_parser"))
+        self.assertIsNone(_declared(args, "tool_call_parser"))
 
     def test_explicit_non_jinja_template_skips_architecture_fallback(self):
         args = self._make_server_args(
@@ -761,15 +948,26 @@ class TestResolveAutoParsers(unittest.TestCase):
         tokenizer = _DummyTokenizer([])
         get_config = Mock()
 
-        with _patch_hf_transformers_utils(Mock(return_value=tokenizer), get_config):
+        with _patch_hf_transformers(Mock(return_value=tokenizer), get_config):
             resolve_auto_parsers(args)
 
         get_config.assert_not_called()
-        self.assertIsNone(args.reasoning_parser)
-        self.assertIsNone(args.tool_call_parser)
+        self.assertIsNone(_declared(args, "reasoning_parser"))
+        self.assertIsNone(_declared(args, "tool_call_parser"))
 
     def test_explicit_jinja_template_takes_precedence(self):
         tokenizer = _DummyTokenizer([], chat_template=None)
+        tokenizer.response_template = {
+            "start_anchor": "<assistant>",
+            "fields": {
+                "thinking": {"open": "<think>", "close": "</think>"},
+                "tool_calls": {
+                    "open": "<call>",
+                    "close": "</call>",
+                    "content": "json",
+                },
+            },
+        }
 
         with tempfile.NamedTemporaryFile("w", suffix=".jinja") as f:
             f.write(
@@ -783,11 +981,11 @@ class TestResolveAutoParsers(unittest.TestCase):
                 chat_template=f.name,
             )
 
-            with _patch_hf_transformers_utils(Mock(return_value=tokenizer)):
+            with _patch_hf_transformers(Mock(return_value=tokenizer)):
                 resolve_auto_parsers(args)
 
-        self.assertEqual(args.reasoning_parser, "deepseek-v3")
-        self.assertEqual(args.tool_call_parser, "deepseekv32")
+        self.assertEqual(_declared(args, "reasoning_parser"), "deepseek-v3")
+        self.assertEqual(_declared(args, "tool_call_parser"), "deepseekv32")
 
 
 if __name__ == "__main__":

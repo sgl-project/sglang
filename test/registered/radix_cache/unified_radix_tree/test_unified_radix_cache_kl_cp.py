@@ -1,6 +1,5 @@
 import unittest
 
-from sglang.srt.utils import kill_process_tree
 from sglang.test.ci.ci_register import register_cuda_ci
 from sglang.test.kits.unified_radix_cache_kit import UnifiedRadixTreeTestMixin
 from sglang.test.kl_multiturn_utils import get_input_ids
@@ -9,9 +8,10 @@ from sglang.test.test_utils import (
     DEFAULT_URL_FOR_TEST,
     CustomTestCase,
     popen_launch_server,
+    terminate_and_kill_process_tree,
 )
 
-register_cuda_ci(est_time=950, stage="extra-b", runner_config="4-gpu-h100")
+register_cuda_ci(est_time=224, stage="extra-b", runner_config="4-gpu-h100")
 
 QWEN3_32B_MODEL = "Qwen/Qwen3-32B"
 
@@ -22,9 +22,10 @@ class TestUnifiedQwen3HiCacheCP(UnifiedRadixTreeTestMixin, CustomTestCase):
     hicache_io_backend = "kernel"
     hicache_mem_layout = "page_first"
     max_running_requests = 32
+    # Leave room for the few-shot prompt in the deliberately small KV pool.
+    gsm8k_max_new_tokens = 9000
     kl_threshold = 0.005
     gsm8k_threshold = 0.7
-    mmlu_threshold = 0.7
 
     @classmethod
     def setUpClass(cls):
@@ -40,7 +41,9 @@ class TestUnifiedQwen3HiCacheCP(UnifiedRadixTreeTestMixin, CustomTestCase):
                 "4",
                 "--attn-cp-size",
                 "2",
-                "--enable-prefill-context-parallel",
+                "--enable-prefill-cp",
+                "--cp-strategy",
+                "zigzag",
                 "--mem-fraction-static",
                 "0.8",
                 "--cuda-graph-max-bs-decode",
@@ -49,7 +52,7 @@ class TestUnifiedQwen3HiCacheCP(UnifiedRadixTreeTestMixin, CustomTestCase):
                 str(cls.max_running_requests),
                 "--max-total-tokens",
                 "14000",  # loadback trigger
-                "--disable-piecewise-cuda-graph",
+                "--cuda-graph-backend-prefill=disabled",
                 "--model-loader-extra-config",
                 '{"enable_multithread_load": true, "num_threads": 64}',
                 "--enable-hierarchical-cache",
@@ -62,13 +65,15 @@ class TestUnifiedQwen3HiCacheCP(UnifiedRadixTreeTestMixin, CustomTestCase):
                 "--hicache-mem-layout",
                 cls.hicache_mem_layout,
             ],
-            env={"SGLANG_ENABLE_UNIFIED_RADIX_TREE": "1"},
+            env={
+                "SGLANG_ENABLE_RANK_CONSENSUS_CHECKER": "1",
+            },
         )
         cls.input_ids = get_input_ids(cls.model, num_samples=18)
 
     @classmethod
     def tearDownClass(cls):
-        kill_process_tree(cls.process.pid)
+        terminate_and_kill_process_tree(cls.process, wait_timeout=60)
 
 
 if __name__ == "__main__":

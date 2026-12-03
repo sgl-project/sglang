@@ -1,4 +1,4 @@
-"""Helpers used by mem_cache/common.py to wire DSV4-NPU per-req tables.
+"""Helpers used by mem_cache/common.py to wire DSV4-NPU KV tables.
 
 mem_cache/common.py runs platform-agnostic alloc flow. When the model is
 DSV4 on NPU, ``alloc_paged_token_slots_{extend,decode}`` already stashed the
@@ -7,29 +7,30 @@ DSV4 on NPU, ``alloc_paged_token_slots_{extend,decode}`` already stashed the
 these hooks then:
 
   1. Read the bundle from ``batch.out_cache_loc_dsv4``.
-  2. Write the per-pool slot ids into the per-req tables on the
-     :class:`DSV4NPUReqToTokenPool`.
+  2. Write newly allocated C128 page ids into the per-request sidecar.
+
+Compressor state is fixed ring storage and does not participate in this
+allocation/write path. PD reuses the public SWA/C128-state payloads and builds
+NPU-specific payloads for the independently addressed C128 KV pool. C4 state
+travels with SWA using the same page indices.
 
 Non-DSV4 paths leave ``batch.out_cache_loc_dsv4`` None, so this module is a
 no-op for them.
 
-TODO: the disagg DSV4 path bypasses these hooks — it calls
-``allocator.alloc_extend`` directly then ``req_to_token_pool.write`` without
-going through ``mem_cache/common.py`` (see ``disaggregation/decode.py``). The
-DSV4OutCacheLoc bundle is still produced but never written into the per-req
-tables, so disagg + DSV4 is unsupported here (c-pages leak). Fixing requires
-calling these hooks from disagg's per-req alloc loop, or moving the write
-into the allocator itself.
+The disagg per-req prealloc path does not build a ``ScheduleBatch`` and so
+bypasses the batch hook; it writes the same sidecar via
+``write_dsv4_prealloc_tables`` (driven by ``dsv4_unwrap_prealloc``).
 """
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, Sequence
+from typing import TYPE_CHECKING
 
 import torch
 
 if TYPE_CHECKING:
-    from sglang.srt.managers.schedule_batch import Req, ScheduleBatch
+    from sglang.srt.managers.req import Req
+    from sglang.srt.managers.schedule_batch import ScheduleBatch
 
 
 def maybe_write_dsv4_extend(
@@ -37,19 +38,13 @@ def maybe_write_dsv4_extend(
     req_pool_indices_cpu: torch.Tensor,
     prefix_lens_cpu: torch.Tensor,
     seq_lens_cpu: torch.Tensor,
-    *,
-    c4_state_alloc_offsets: Sequence[int] | torch.Tensor | None = None,
-    c128_state_alloc_offsets: Sequence[int] | torch.Tensor | None = None,
 ) -> None:
     """Post-alloc_extend hook for DSV4. No-op when allocator/pool is not DSV4.
 
-    For each compressed pool (c4 / c128), spreads the flat
-    ``out_c{4,128}_loc`` tensor across requests using per-req extend
-    counts (``seq_lens[i] // ratio - prefix_lens[i] // ratio``) and writes
-    the resulting slot ids into ``req_to_token_c{4,128}[req, prefix:seq]``.
+    Spreads the flat ``out_c128_loc`` tensor across requests and writes newly
+    allocated page ids into ``req_to_c128_sidecar``. C4 locations are derived
+    from the full-token table.
 
-    Also writes ``req_to_token_swa[req, prefix:seq]`` with the swa slots
-    derived from out_full_loc via the SWA index mapping.
     """
     # Bundle stashed on batch.out_cache_loc_dsv4 by mem_cache/common.py;
     # None on CUDA / non-V4 paths → no-op.
@@ -58,28 +53,112 @@ def maybe_write_dsv4_extend(
         return
 
     req_to_token_pool = batch.req_to_token_pool
-    if not hasattr(req_to_token_pool, "write_c4"):
+    if not hasattr(req_to_token_pool, "write_c128"):
         return  # non-DSV4 pool; skip defensively (shouldn't happen)
 
-    # SWA writes: prefix..seq token positions, one slot per raw token.
-    _write_per_req_slice(
-        req_to_token_pool.write_swa,
+    _write_dsv4_tables(
+        req_to_token_pool,
         req_pool_indices_cpu,
         prefix_lens_cpu,
         seq_lens_cpu,
-        bundle.out_swa_loc,
-        ratio=1,
+        bundle,
     )
 
-    # c4 / c128 writes: prefix//ratio .. seq//ratio compressed positions.
-    _write_per_req_slice(
-        req_to_token_pool.write_c4,
-        req_pool_indices_cpu,
-        prefix_lens_cpu,
-        seq_lens_cpu,
-        bundle.out_c4_loc,
-        ratio=4,
+
+def dsv4_state_payloads(
+    req_to_token_pool,
+    req_pool_idx: int,
+    seq_len: int,
+    page_size: int,
+    *,
+    prefix_len: int = 0,
+):
+    """Build NPU-specific DSV4 PD payloads.
+
+    Returns payloads for components that are addressed differently from the
+    cross-hardware ``StateType.SWA`` / ``StateType.DSV4_REQUEST_STATE`` defaults:
+
+    * ``DSV4_C128`` — C128 KV pages from ``req_to_c128_sidecar``.
+    """
+
+    import numpy as np
+
+    from sglang.srt.disaggregation.base.conn import StateType
+
+    seq_len = max(0, int(seq_len))
+    prefix_len = max(0, min(int(prefix_len), seq_len))
+
+    def c128_kv_pages():
+        c128_page_size = req_to_token_pool.c128_page_size
+        lo = prefix_len // (128 * c128_page_size)
+        hi = (seq_len // 128 + c128_page_size - 1) // c128_page_size
+        if hi <= lo:
+            return np.empty((0,), dtype=np.int32)
+        pages = (
+            req_to_token_pool.req_to_c128_sidecar[req_pool_idx, lo:hi]
+            .cpu()
+            .numpy()
+            .astype(np.int32)
+        )
+        return pages[pages > 0]
+
+    return {StateType.DSV4_C128: c128_kv_pages}
+
+
+def dsv4_prealloc_kwargs(allocator, req, fill_len, req_to_token_pool, *, device):
+    """Extra ``alloc_extend(_swa_tail)`` kwargs for the DSV4 allocator; ``{}`` for
+    non-DSV4 so callers can splat it unconditionally."""
+    if not hasattr(allocator, "c128_attn_allocator"):
+        return {}
+    return dict(
+        req_pool_indices=torch.tensor(
+            [req.kv.req_pool_idx], dtype=torch.int64, device=device
+        ),
+        req_to_token_pool=req_to_token_pool,
     )
+
+
+def dsv4_unwrap_prealloc(kv_loc, req_to_token_pool, req, prefix_len, fill_len):
+    """Unwrap a DSV4OutCacheLoc bundle to its full-pool loc and write the
+    per-req tables; a plain tensor (non-DSV4) passes through unchanged."""
+    if kv_loc is None or not hasattr(kv_loc, "out_full_loc"):
+        return kv_loc
+    write_dsv4_prealloc_tables(req_to_token_pool, req, prefix_len, fill_len, kv_loc)
+    return kv_loc.out_full_loc
+
+
+def write_dsv4_prealloc_tables(
+    req_to_token_pool,
+    req: Req,
+    prefix_len: int,
+    fill_len: int,
+    bundle,
+) -> None:
+    """Write the DSV4 per-req tables for one request on the disagg-decode
+    prealloc path (no ScheduleBatch); no-op without bundle / DSV4 tables."""
+    if bundle is None or not hasattr(req_to_token_pool, "write_c128"):
+        return
+    rp = torch.tensor([req.kv.req_pool_idx])
+    pl = torch.tensor([prefix_len])
+    sl = torch.tensor([fill_len])
+
+    _write_dsv4_tables(
+        req_to_token_pool,
+        rp,
+        pl,
+        sl,
+        bundle,
+    )
+
+
+def _write_dsv4_tables(
+    req_to_token_pool,
+    req_pool_indices_cpu: torch.Tensor,
+    prefix_lens_cpu: torch.Tensor,
+    seq_lens_cpu: torch.Tensor,
+    bundle,
+) -> None:
+    """Write newly allocated C128 page ids into the request sidecar."""
     _write_per_req_slice(
         req_to_token_pool.write_c128,
         req_pool_indices_cpu,
@@ -89,51 +168,20 @@ def maybe_write_dsv4_extend(
         ratio=128,
     )
 
-    # c4_state / c128_state writes: tail-only. Bundle length is
-    # sum(c{N}_state_alloc_len_i), NOT total raw extend tokens. Normal extend
-    # uses the per-Req low-water marks; reserve callers can pass explicit raw
-    # offsets for the pre-reserved interval.
-    if c4_state_alloc_offsets is None:
-        c4_state_alloc_offsets = [
-            getattr(r, "c4_state_alloc_offset", 0) for r in batch.reqs
-        ]
-    if c128_state_alloc_offsets is None:
-        c128_state_alloc_offsets = [
-            getattr(r, "c128_state_alloc_offset", 0) for r in batch.reqs
-        ]
-    if bundle.out_c4_state_loc is not None and hasattr(
-        req_to_token_pool, "write_c4_state"
-    ):
-        _write_state_tail_per_req(
-            req_to_token_pool.write_c4_state,
-            req_pool_indices_cpu,
-            c4_state_alloc_offsets,
-            seq_lens_cpu,
-            bundle.out_c4_state_loc,
-        )
-    if bundle.out_c128_state_loc is not None and hasattr(
-        req_to_token_pool, "write_c128_state"
-    ):
-        _write_state_tail_per_req(
-            req_to_token_pool.write_c128_state,
-            req_pool_indices_cpu,
-            c128_state_alloc_offsets,
-            seq_lens_cpu,
-            bundle.out_c128_state_loc,
-        )
-
 
 def maybe_write_dsv4_decode(
     batch: ScheduleBatch,
+    req_pool_indices_cpu: torch.Tensor,
     seq_lens_cpu: torch.Tensor,
     token_per_req: int,
 ) -> None:
-    """Post-alloc_decode hook for DSV4. Spreads the new token slot ids
-    (one per req for swa, gated by ratio boundary for c4/c128) into the
-    per-req tables on DSV4NPUReqToTokenPool.
+    """Post-alloc_decode hook for DSV4. Spreads new C128 KV slot ids into
+    the per-req sidecar on DSV4NPUReqToTokenPool.
 
-    ``seq_lens_cpu`` is the POST-decode seq len (already incremented by
-    ``token_per_req``); the new compressed tokens go at positions
+    ``req_pool_indices_cpu`` must be the batch's host mirror — reading the
+    device tensor here D2H-syncs with the in-flight forward. ``seq_lens_cpu``
+    is the POST-decode seq len (already incremented by ``token_per_req``);
+    the new compressed tokens go at positions
     ``[(old_seq) // ratio, (new_seq) // ratio)``.
     """
     # Bundle stashed on batch.out_cache_loc_dsv4 by mem_cache/common.py;
@@ -143,28 +191,11 @@ def maybe_write_dsv4_decode(
         return
 
     req_to_token_pool = batch.req_to_token_pool
-    if not hasattr(req_to_token_pool, "write_c4"):
+    if not hasattr(req_to_token_pool, "write_c128"):
         return
 
     prefix_lens_cpu = (seq_lens_cpu - token_per_req).clamp(min=0)
-    req_pool_indices_cpu = batch.req_pool_indices.cpu()
 
-    _write_per_req_slice(
-        req_to_token_pool.write_swa,
-        req_pool_indices_cpu,
-        prefix_lens_cpu,
-        seq_lens_cpu,
-        bundle.out_swa_loc,
-        ratio=1,
-    )
-    _write_per_req_slice(
-        req_to_token_pool.write_c4,
-        req_pool_indices_cpu,
-        prefix_lens_cpu,
-        seq_lens_cpu,
-        bundle.out_c4_loc,
-        ratio=4,
-    )
     _write_per_req_slice(
         req_to_token_pool.write_c128,
         req_pool_indices_cpu,
@@ -174,32 +205,36 @@ def maybe_write_dsv4_decode(
         ratio=128,
     )
 
-    # State table decode writes: one slot per raw decode token (ratio=1).
-    if bundle.out_c4_state_loc is not None and hasattr(
-        req_to_token_pool, "write_c4_state"
-    ):
-        _write_per_req_slice(
-            req_to_token_pool.write_c4_state,
-            req_pool_indices_cpu,
-            prefix_lens_cpu,
-            seq_lens_cpu,
-            bundle.out_c4_state_loc,
-            ratio=1,
-        )
-    if bundle.out_c128_state_loc is not None and hasattr(
-        req_to_token_pool, "write_c128_state"
-    ):
-        _write_per_req_slice(
-            req_to_token_pool.write_c128_state,
-            req_pool_indices_cpu,
-            prefix_lens_cpu,
-            seq_lens_cpu,
-            bundle.out_c128_state_loc,
-            ratio=1,
-        )
+
+def _compact_c4_loc(out_full_loc: torch.Tensor, upper: int) -> torch.Tensor:
+    """C4 slots of the group-closing full slots, compacted in order and
+    zero-padded to ``upper``.
+
+    Equivalent to
+    ``out_full_loc[(out_full_loc >= 0) & ((out_full_loc % 4) == 3)] // 4``
+    followed by the verify consumers' zero padding, but without boolean
+    indexing: ``x[mask]`` lowers to aclnnNonzeroV2, a host-synchronizing op
+    that stalls the draft->verify transition until the draft kernels drain.
+    All ops below are asynchronous device kernels.
+    """
+    if upper <= 0:
+        return out_full_loc.new_zeros((0,))
+    valid = (out_full_loc >= 0) & ((out_full_loc % 4) == 3)
+    # Compact destination per row; invalid rows dump into a trash slot at
+    # ``upper`` (their values are arbitrary — duplicate scatter into the
+    # trash slot is fine) which the slice below drops.
+    dest = valid.cumsum(0).sub_(1).masked_fill_(~valid, upper)
+    buf = out_full_loc.new_zeros((upper + 1,))
+    buf.scatter_(0, dest, out_full_loc // 4)
+    return buf[:upper]
 
 
-def maybe_build_dsv4_verify_bundle(batch: ScheduleBatch, draft_token_num: int):
+def maybe_build_dsv4_verify_bundle(
+    batch: ScheduleBatch,
+    draft_token_num: int,
+    *,
+    live_seq_lens_cpu: torch.Tensor | None = None,
+):
     """Build the DSV4 cache-location view for one target-verify pass.
 
     Spec-v2 reserves cache ahead of time, so target verify must select only the
@@ -207,32 +242,147 @@ def maybe_build_dsv4_verify_bundle(batch: ScheduleBatch, draft_token_num: int):
     the larger allocation bundle produced during decode preparation.
     """
     pool = batch.req_to_token_pool
-    if not hasattr(pool, "req_to_token_c4"):
+    if not hasattr(pool, "req_to_c128_sidecar"):
         return None
     reserve_bundle = batch.out_cache_loc_dsv4
     if reserve_bundle is None:
         return None
 
     req_indices = batch.req_pool_indices_cpu.tolist()
-    seq_lens = batch.seq_lens_cpu.tolist()
+
+    if live_seq_lens_cpu is None:
+        live_seq_lens_cpu = batch.seq_lens_cpu
+    if live_seq_lens_cpu is None:
+        # Mirrorless (SGLANG_NPU_ATTN_BACKEND_NEEDS_CPU_SEQ_LENS=0): the host
+        # seq_lens mirror does not exist, and a seq_lens.cpu() fallback here
+        # would be a pageable D2H that drains the whole async task queue (the
+        # per-step StreamSynchronize bubble). Build the whole bundle on
+        # device; every op stays asynchronous.
+        ragged_layout = getattr(
+            getattr(batch, "spec_info", None), "ragged_verify_layout", None
+        )
+        out_full_loc = batch.out_cache_loc
+        t = out_full_loc.numel()
+        bs = len(req_indices)
+        return type(reserve_bundle)(
+            out_full_loc=out_full_loc,
+            out_swa_loc=batch.token_to_kv_pool_allocator.translate_loc_from_full_to_swa(
+                out_full_loc
+            ),
+            out_c4_loc=_compact_c4_loc(out_full_loc, min(t, t // 4 + bs)),
+            out_c128_loc=_flatten_interval_device(
+                table=pool.req_to_c128_sidecar,
+                page_size=pool.c128_page_size,
+                req_pool_indices=batch.req_pool_indices[:bs],
+                live_seq_lens=batch.seq_lens[:bs],
+                verify_lens=(
+                    None if ragged_layout is None else ragged_layout.verify_lens[:bs]
+                ),
+                n_draft=int(draft_token_num),
+                upper=min(t, t // 128 + bs),
+            ),
+        )
+    live_seq_lens = live_seq_lens_cpu[: len(req_indices)].tolist()
+
+    ragged_layout = getattr(
+        getattr(batch, "spec_info", None), "ragged_verify_layout", None
+    )
+    if ragged_layout is None:
+        verify_lens = [int(draft_token_num)] * len(req_indices)
+    elif ragged_layout.verify_lens_cpu is not None:
+        verify_lens = [int(v) for v in ragged_layout.verify_lens_cpu]
+    else:
+        # This helper only runs while preparing eager NPU verify metadata. A
+        # device layout is allowed here; compact graph replay has its own
+        # static metadata buffers and must not take this host path.
+        verify_lens = [int(v) for v in ragged_layout.verify_lens.cpu().tolist()]
 
     def flatten_interval(table: torch.Tensor, ratio: int) -> torch.Tensor:
+        page_size = pool.c128_page_size
         chunks = []
-        for req_idx, seq_len in zip(req_indices, seq_lens):
-            start = int(seq_len) // ratio
-            end = (int(seq_len) + draft_token_num) // ratio
+        for req_idx, live_seq_len, verify_len in zip(
+            req_indices, live_seq_lens, verify_lens
+        ):
+            start = int(live_seq_len) // ratio
+            end = (int(live_seq_len) + int(verify_len)) // ratio
             if end > start:
-                chunks.append(table[int(req_idx), start:end])
+                positions = torch.arange(start, end, device=table.device)
+                pages = table[int(req_idx), positions // page_size]
+                chunks.append(pages * page_size + positions % page_size)
         return torch.cat(chunks) if chunks else table.new_empty((0,))
 
+    out_full_loc = batch.out_cache_loc
+    # Fixed upper bound — the padding size the verify consumers already use
+    # (ascend_dsv4_backend: ``max(1, min(t, t // ratio + bs))``), so the padded
+    # result is byte-identical to what they built from the compact tensor.
+    t = out_full_loc.numel()
+    c4_upper = min(t, t // 4 + len(req_indices))
+    out_c4_loc = _compact_c4_loc(out_full_loc, c4_upper)
     return type(reserve_bundle)(
-        out_full_loc=batch.out_cache_loc,
-        out_swa_loc=flatten_interval(pool.req_to_token_swa, 1),
-        out_c4_loc=flatten_interval(pool.req_to_token_c4, 4),
-        out_c128_loc=flatten_interval(pool.req_to_token_c128, 128),
-        out_c4_state_loc=flatten_interval(pool.req_to_token_c4_state, 1),
-        out_c128_state_loc=flatten_interval(pool.req_to_token_c128_state, 1),
+        out_full_loc=out_full_loc,
+        out_swa_loc=batch.token_to_kv_pool_allocator.translate_loc_from_full_to_swa(
+            out_full_loc
+        ),
+        out_c4_loc=out_c4_loc,
+        out_c128_loc=flatten_interval(pool.req_to_c128_sidecar, 128),
     )
+
+
+def _flatten_interval_device(
+    *,
+    table: torch.Tensor,
+    page_size: int,
+    req_pool_indices: torch.Tensor,
+    live_seq_lens: torch.Tensor,
+    verify_lens: torch.Tensor | None,
+    n_draft: int,
+    upper: int,
+) -> torch.Tensor:
+    """Device twin of the host ``flatten_interval`` loop (ratio=128): the c128
+    slots of the compressed positions ``[live // 128, (live + verify) // 128)``,
+    compacted req-major into a fixed ``upper``-wide buffer whose tail carries
+    the slot-map skip sentinel. Every op is an asynchronous device kernel and
+    the shape is host-known, so consumers' ``numel()`` never syncs. DP-padding
+    rows (live == 0) yield an empty interval, like the host ``end > start``
+    guard.
+    """
+    from sglang.srt.hardware_backend.npu.attention.ascend_dsv4_backend import (
+        _loc_pad_value,
+    )
+
+    device = live_seq_lens.device
+    bs = live_seq_lens.shape[0]
+    if verify_lens is None:
+        verify_lens = torch.full((bs,), n_draft, dtype=torch.int64, device=device)
+    live = live_seq_lens.reshape(-1)[:bs].to(torch.int64)
+    verify = verify_lens.reshape(-1)[:bs].to(torch.int64)
+    starts, ends = live // 128, (live + verify) // 128
+
+    # Per-req interval is at most n_draft // 128 + 1 compressed positions,
+    # which sizes the shared position grid without a host ``max()`` read.
+    positions = (
+        starts[:, None] + torch.arange(n_draft // 128 + 1, device=device)[None, :]
+    )
+    valid = positions < ends[:, None]
+
+    # Single flat gather; invalid lanes clamp their page index into the row
+    # and contribute garbage that the compact below drops.
+    n_cols = table.shape[1]
+    page_idx = (positions // page_size).clamp_(max=n_cols - 1)
+    flat_idx = (
+        req_pool_indices[:bs].to(torch.int64)[:, None] * n_cols + page_idx
+    ).reshape(-1)
+    locs = table.reshape(-1)[flat_idx] * page_size + positions.reshape(-1) % page_size
+
+    # Stable compact without NonZero, mirroring _compact_c4_loc: each valid
+    # lane lands on its ordinal among valid lanes; invalid lanes share the
+    # trash slot at ``upper`` (duplicate writes are fine) which the slice
+    # below drops.
+    flat_valid = valid.reshape(-1)
+    dest = flat_valid.cumsum(0).sub_(1).masked_fill_(~flat_valid, upper)
+    buf = torch.full((upper + 1,), _loc_pad_value(), dtype=locs.dtype, device=device)
+    buf.scatter_(0, dest, locs)
+    return buf[:upper]
 
 
 def _write_per_req(
@@ -263,23 +413,6 @@ def _write_per_req(
         pt += alloc_len
 
 
-def _write_state_tail_per_req(
-    write_fn,
-    req_pool_indices_cpu: torch.Tensor,
-    state_alloc_offsets: list,
-    seq_lens_cpu: torch.Tensor,
-    flat_loc: torch.Tensor,
-) -> None:
-    """Tail-only state write: req i's slots go at ``[state_alloc_offsets[i],
-    seq_lens[i])`` in ``req_to_token_c{N}_state``."""
-    _write_per_req(
-        write_fn,
-        req_pool_indices_cpu,
-        flat_loc,
-        lambda i: (int(state_alloc_offsets[i]), int(seq_lens_cpu[i].item())),
-    )
-
-
 def _write_per_req_slice(
     write_fn,
     req_pool_indices_cpu: torch.Tensor,
@@ -299,106 +432,3 @@ def _write_per_req_slice(
             int(seq_lens_cpu[i].item()) // ratio,
         ),
     )
-
-
-def maybe_evict_dsv4_state(batch: ScheduleBatch, req: Req, pre_len: int) -> None:
-    """Per-decode evict for the DSV4-NPU compress-state pools, independent of
-    SWA evict cadence. Called every decode step from ``ScheduleBatch``.
-
-    The state pool is small (~2 pages c4 / ~3 pages c128 of raw positions per
-    req) — with a large sliding_window (SWA evict fires every
-    ``eviction_interval`` and needs ``pre_len > sliding_window + page_size`` to
-    free anything) the pool exhausts before the first SWA frontier advance, so
-    we drain it here on its own cadence.
-
-    Retention windows (kernel read window + decode lookahead margin):
-    c4 = 8 + 16, c128 = 128 + 64 raw positions — intentionally smaller than one
-    SWA page so the first eviction fires before the small pool fills. Watermarks
-    are page-aligned so freed slots are whole pages reclaimable by the paged
-    allocator. ``req.c{4,128}_state_alloc_offset`` (read/written via getattr/
-    setattr) is the low-water mark. No-op on non-DSV4-NPU paths.
-    """
-    allocator = batch.token_to_kv_pool_allocator
-    pool = batch.req_to_token_pool
-    if not hasattr(allocator, "c4_state_attn_allocator") or (
-        allocator.c4_state_attn_allocator is None
-        and allocator.c128_state_attn_allocator is None
-    ):
-        return
-
-    page_size = batch.tree_cache.page_size
-    c4_watermark = ((max(0, pre_len - (8 + 16))) // page_size) * page_size
-    c128_watermark = ((max(0, pre_len - (128 + 64))) // page_size) * page_size
-
-    _free_state_range(
-        allocator.c4_state_attn_allocator,
-        pool,
-        "req_to_token_c4_state",
-        req,
-        "c4_state_alloc_offset",
-        c4_watermark,
-    )
-    _free_state_range(
-        allocator.c128_state_attn_allocator,
-        pool,
-        "req_to_token_c128_state",
-        req,
-        "c128_state_alloc_offset",
-        c128_watermark,
-    )
-
-
-def maybe_evict_dsv4_state_on_swa(
-    allocator, pool, req: Req, new_swa_evicted_seqlen: int
-) -> None:
-    """Free compress-state slots that ride along with SWA eviction.
-
-    State at raw positions < ``swa_evicted_seqlen`` is no longer readable (the
-    compressor only reads the trailing ``2*ratio`` window) and is returned to
-    its paged allocator to keep the small state pool from exhausting on long
-    generations. No-op when the DSV4-NPU state allocators are absent.
-
-    This path is needed for small-sliding-window models where
-    ``sliding_window < retention`` (e.g. c128 retention 192 > window 128):
-    in that case the watermark-based eviction alone may not free slots
-    fast enough, and the SWA-ride eviction is the primary reclaim mechanism.
-    For typical large-window models (DS-V4 with window >> 192), the
-    watermark eviction always runs first, making this path a no-op.
-    """
-    if not hasattr(allocator, "c4_state_attn_allocator"):
-        return
-    _free_state_range(
-        allocator.c4_state_attn_allocator,
-        pool,
-        "req_to_token_c4_state",
-        req,
-        "c4_state_alloc_offset",
-        new_swa_evicted_seqlen,
-    )
-    _free_state_range(
-        allocator.c128_state_attn_allocator,
-        pool,
-        "req_to_token_c128_state",
-        req,
-        "c128_state_alloc_offset",
-        new_swa_evicted_seqlen,
-    )
-
-
-def _free_state_range(
-    state_allocator,
-    pool,
-    table_attr: str,
-    req: Req,
-    offset_attr: str,
-    watermark: int,
-) -> None:
-    """Free ``[alloc_offset, watermark)`` raw-position state slots for ``req``
-    and advance its low-water mark. No-op when the allocator/table is absent or
-    the watermark hasn't advanced past the current offset."""
-    offset = getattr(req, offset_attr, 0)
-    if state_allocator is None or not hasattr(pool, table_attr) or watermark <= offset:
-        return
-    free_slots = getattr(pool, table_attr)[req.req_pool_idx, offset:watermark]
-    state_allocator.free(free_slots.to(torch.int64))
-    setattr(req, offset_attr, watermark)

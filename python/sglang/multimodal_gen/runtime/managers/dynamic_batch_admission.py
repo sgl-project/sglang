@@ -75,7 +75,6 @@ class BatchingRule:
     offload: bool | None = None
     max_batch_size: int = 1
     max_cost: float | None = None
-    source: str = "user"
 
     @classmethod
     def from_dict(cls, data: dict[str, Any], *, source: str) -> BatchingRule:
@@ -97,7 +96,6 @@ class BatchingRule:
             offload=_optional_bool(data.get("offload")),
             max_batch_size=int(data["max_batch_size"]),
             max_cost=_optional_float(data.get("max_cost")),
-            source=source,
         )
         rule.validate()
         return rule
@@ -157,10 +155,9 @@ class BatchAdmissionController:
     """Applies configured caps before adding requests to a batch."""
 
     def __init__(self, server_args: ServerArgs, gpu_id: int):
-        self._mode = getattr(server_args, "batching_mode", "dynamic")
         self._user_max_batch_size = max(1, int(server_args.batching_max_size))
         self._model_path = server_args.model_path
-        self._offload = bool(server_args.layerwise_offload_components)
+        self._offload = server_args.has_layerwise_offload_components()
         self._device_memory_gb = self._get_device_memory_gb(gpu_id)
         self._rules = load_batching_config(server_args.batching_config)
         self._pipeline_config = server_args.pipeline_config
@@ -175,7 +172,7 @@ class BatchAdmissionController:
 
     @property
     def enabled(self) -> bool:
-        return self._mode == "dynamic" and self._user_max_batch_size > 1
+        return self._user_max_batch_size > 1
 
     def reject_reason_for_candidate(
         self, current_reqs: list[Req], candidate_req: Req
@@ -185,7 +182,7 @@ class BatchAdmissionController:
         proposed = current_reqs + [candidate_req]
         limit = self.limit_for(proposed[0])
         return limit.reject_reason(
-            batch_size=len(proposed),
+            batch_size=self._effective_batch_size(proposed),
             batch_cost=self.estimate_batch_cost(proposed),
         )
 
@@ -195,7 +192,7 @@ class BatchAdmissionController:
             return len(reqs) >= self._user_max_batch_size
 
         limit = self.limit_for(reqs[0])
-        if len(reqs) >= limit.max_batch_size:
+        if self._effective_batch_size(reqs) >= limit.max_batch_size:
             return True
 
         next_cost = self.estimate_batch_cost(reqs + [reqs[0]])
@@ -206,7 +203,7 @@ class BatchAdmissionController:
             return None
 
         limit = self.limit_for(reqs[0])
-        if len(reqs) >= limit.max_batch_size:
+        if self._effective_batch_size(reqs) >= limit.max_batch_size:
             return limit.cap_reason or f"config_cap:{limit.max_batch_size}"
 
         next_cost = self.estimate_batch_cost(reqs + [reqs[0]])
@@ -239,6 +236,10 @@ class BatchAdmissionController:
         return sum(
             float(self._pipeline_config.estimate_request_cost(req)) for req in reqs
         )
+
+    @staticmethod
+    def _effective_batch_size(reqs: list[Req]) -> int:
+        return sum(max(1, int(req.num_outputs_per_prompt or 1)) for req in reqs)
 
     def _matching_rules(self, req: Req) -> list[BatchingRule]:
         return [

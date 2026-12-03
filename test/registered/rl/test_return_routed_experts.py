@@ -24,7 +24,7 @@ from sglang.test.test_utils import (
     popen_launch_server,
 )
 
-register_cuda_ci(est_time=400, stage="extra-b", runner_config="deepep-4-gpu-h100")
+register_cuda_ci(est_time=396, stage="extra-b", runner_config="4-gpu-h100")
 
 # FP8 variant of Qwen3-30B-A3B: required because DeepEP normal/LL fast paths in
 # ep_moe/layer.py only run for {Fp8Config (via deep_gemm), W4AFp8Config, aiter,
@@ -44,8 +44,8 @@ class TestReturnRoutedExperts(CustomTestCase):
     under DeepEP a2a + attn_tp_size > 1, across overlap/cuda-graph/radix
     optimisations.
 
-    Both servers run ``--tp 4 --dp 2 --enable-dp-attention --moe-a2a-backend
-    deepep`` so attn_tp_size=2 and the all-gather hot path in
+    Both servers run ``--tp 4 --attn-dp-size 2 --moe-a2a-backend deepep``
+    so attn_tp_size=2 and the all-gather hot path in
     RoutedExpertsCapturer.capture is hit on every step. Baseline disables
     overlap/cuda-graph/radix to give a deterministic ground truth; reference
     leaves them on. If the gather were skipping a rank or racing against the
@@ -59,9 +59,8 @@ class TestReturnRoutedExperts(CustomTestCase):
             "--enable-deterministic-inference",
             "--tp",
             4,
-            "--dp",
+            "--attn-dp-size",
             2,
-            "--enable-dp-attention",
             "--moe-a2a-backend",
             "deepep",
             # Force normal-mode dispatch: deepep auto routes decode through
@@ -72,7 +71,8 @@ class TestReturnRoutedExperts(CustomTestCase):
         ]
         cls.baseline_args = common + [
             "--disable-overlap-schedule",
-            "--disable-cuda-graph",
+            "--disable-decode-cuda-graph",
+            "--disable-prefill-cuda-graph",
             "--disable-radix-cache",
         ]
         cls.reference_args = common
@@ -160,14 +160,14 @@ class TestReturnRoutedExperts(CustomTestCase):
             captured_baseline_experts, captured_reference_experts
         )
         logger.info(
-            f"Total mismatches report: {num_mismatches} out of {num_baseline_topks} ({num_mismatches/num_baseline_topks:.4%})"
+            f"Total mismatches report: {num_mismatches} out of {num_baseline_topks} ({num_mismatches / num_baseline_topks:.4%})"
         )
         print(
-            f"Total mismatches report: {num_mismatches} out of {num_baseline_topks} ({num_mismatches/num_baseline_topks:.4%})"
+            f"Total mismatches report: {num_mismatches} out of {num_baseline_topks} ({num_mismatches / num_baseline_topks:.4%})"
         )
-        assert (
-            num_mismatches / num_baseline_topks < 0.10
-        ), f"Too many mismatches: {num_mismatches} out of {num_baseline_topks} ({num_mismatches/num_baseline_topks:.4%})"
+        assert num_mismatches / num_baseline_topks < 0.10, (
+            f"Too many mismatches: {num_mismatches} out of {num_baseline_topks} ({num_mismatches / num_baseline_topks:.4%})"
+        )
 
     @classmethod
     def _collect_results(
@@ -195,8 +195,9 @@ class TestReturnRoutedExperts(CustomTestCase):
                 "--tp",
                 2,
                 "--enable-return-routed-experts",
-                "--disable-cuda-graph",
-                "--disable-piecewise-cuda-graph",
+                "--disable-decode-cuda-graph",
+                "--disable-prefill-cuda-graph",
+                "--cuda-graph-backend-prefill=disabled",
                 *other_args,
             ],
         )
@@ -472,6 +473,51 @@ class TestRoutedExpertsStartLen(CustomTestCase):
             self._build_payload(routed_experts_start_len=prompt_tokens + 1)
         )
         self._assert_aborted(too_big, "is higher than the number of input tokens")
+
+    def test_start_len_minus_one_returns_generated_rows(self):
+        """`routed_experts_start_len=-1` must return one row per generated
+        token, equal to the tail of the full sequence from the last prompt
+        token on."""
+        full_resp = self._send(self._build_payload()).json()
+        full_rows = self._routed_experts(full_resp)
+        prompt_tokens = full_resp["meta_info"]["prompt_tokens"]
+
+        resp = self._send(self._build_payload(routed_experts_start_len=-1)).json()
+        rows = self._routed_experts(resp)
+
+        self.assertEqual(rows.shape[0], resp["meta_info"]["completion_tokens"])
+        self.assertTrue(
+            np.array_equal(full_rows[prompt_tokens - 1 :], rows),
+            "start_len=-1 must match the full sequence from the last prompt token",
+        )
+
+    def test_start_len_below_minus_one_aborts(self):
+        resp = self._send(self._build_payload(routed_experts_start_len=-2))
+        self._assert_aborted(resp, "is lower than -1")
+
+    def test_negative_start_len_survives_intake_abort(self):
+        """A request rejected by an intake check that runs before the
+        routed-experts check (here an out-of-range logprob_start_len) keeps its
+        negative start; it must be aborted on its own and leave the server
+        serving."""
+        aborted = self._send(
+            self._build_payload(
+                routed_experts_start_len=-5,
+                return_logprob=True,
+                logprob_start_len=1_000_000,
+            )
+        )
+        self._assert_aborted(aborted, "is higher than the number of input tokens")
+
+        resp = self._send(self._build_payload())
+        self.assertEqual(resp.status_code, 200, resp.text)
+        # -1 still resolves to the generated rows afterwards.
+        resp = self._send(self._build_payload(routed_experts_start_len=-1))
+        self.assertEqual(resp.status_code, 200, resp.text)
+        self.assertEqual(
+            self._routed_experts(resp.json()).shape[0],
+            resp.json()["meta_info"]["completion_tokens"],
+        )
 
     def test_start_len_with_cache_hit(self):
         """`start_len` must allow the radix prefix to extend past it. The

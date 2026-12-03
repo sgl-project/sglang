@@ -14,167 +14,42 @@ on:
         default: 'all'
         options:
           - 'all'
-          - 'cu129'
-          - 'cu130'
+          - 'cu134'
       branch:
         description: "DeepGEMM branch to build from (default: dev)"
         type: string
         required: false
         default: 'dev'
+      validation_only:
+        description: "Build and test without publishing wheels"
+        type: boolean
+        required: false
+        default: false
+      skip_tests:
+        description: "Skip the GPU test suite (publishes untested wheels)"
+        type: boolean
+        required: false
+        default: false
 
 concurrency:
   group: release-sgl-deepgemm-${{ github.ref }}
   cancel-in-progress: true
 
 env:
-  # Must match TORCH_VER in docker/sgl-deep-gemm.Dockerfile — the wheel's
-  # pre-compiled _C.so links against this torch ABI.
-  TORCH_VER: "2.11.0"
+  NCCL_NVLS_ENABLE: "0"
+  # The wheel's pre-compiled _C.so links against this torch ABI
+  # (https://download.pytorch.org/whl/cu134); build_sgl_deep_gemm.sh reads it.
+  TORCH_VER: "2.15.0"
 
 jobs:
-  build-cu129-matrix:
+  build-cu134-matrix:
     if: |
       github.repository == 'sgl-project/sglang' &&
-      (github.event.inputs.target == 'all' || github.event.inputs.target == 'cu129')
+      (github.event.inputs.target == 'all' || github.event.inputs.target == 'cu134')
     strategy:
       matrix:
         python-version: ["3.12"]
-        cuda-version: ["12.9"]
-        arch: [x86_64, aarch64]
-        include:
-          - arch: x86_64
-            runner: x64-kernel-build-node
-          - arch: aarch64
-            runner: arm-kernel-build-node
-    runs-on: ${{ matrix.runner }}
-    steps:
-      - name: Clean workspace (remove root-owned files from prior runs)
-        run: |
-          docker run --rm -v "${{ github.workspace }}:/workspace" alpine:3 \
-            sh -c 'rm -rf /workspace/..?* /workspace/.[!.]* /workspace/*' || true
-
-      - uses: actions/checkout@v4
-
-      - name: Checkout DeepGEMM
-        uses: actions/checkout@v4
-        with:
-          repository: sgl-project/DeepGEMM
-          ref: ${{ inputs.branch || 'dev' }}
-          path: DeepGEMM
-          submodules: recursive
-
-      - name: Set wheel version
-        run: |
-          echo -n "${{ inputs.version }}" > DeepGEMM/sgl_deep_gemm/VERSION
-          cat DeepGEMM/sgl_deep_gemm/VERSION
-
-      - name: Build wheel
-        run: |
-          chmod +x ./scripts/build_sgl_deep_gemm.sh ./scripts/rename_sgl_deep_gemm_whl.sh
-          ./scripts/build_sgl_deep_gemm.sh "${{ matrix.python-version }}" "${{ matrix.cuda-version }}" "${{ github.workspace }}/DeepGEMM" "${{ matrix.arch }}"
-
-      - name: Upload artifacts
-        uses: actions/upload-artifact@v4
-        with:
-          name: deepgemm-wheel-cuda${{ matrix.cuda-version }}-${{ matrix.arch }}
-          path: DeepGEMM/dist/*.whl
-
-  test-cu129:
-    needs: build-cu129-matrix
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - arch_label: sm90
-            runner: 8-gpu-h200
-            wheel_arch: x86_64
-          - arch_label: sm100
-            runner: 8-gpu-b200
-            wheel_arch: x86_64
-    runs-on: ${{ matrix.runner }}
-    timeout-minutes: 120
-    steps:
-      - uses: actions/checkout@v4
-
-      - name: Checkout DeepGEMM
-        uses: actions/checkout@v4
-        with:
-          repository: sgl-project/DeepGEMM
-          ref: ${{ inputs.branch || 'dev' }}
-          path: DeepGEMM
-          submodules: recursive
-
-      - name: Download wheel
-        uses: actions/download-artifact@v4
-        with:
-          path: dist/
-          merge-multiple: true
-          pattern: deepgemm-wheel-cuda12.9-${{ matrix.wheel_arch }}
-
-      - name: Install wheel and deps
-        env:
-          CU_TAG: cu129
-        run: |
-          python3 -m pip install --upgrade pip
-          # deep_gemm imports torch before loading _C.so, so torch must preload the
-          # libcudart the cu129 wheel links. Pin the CUDA-matched torch (see sgl-deep-gemm.Dockerfile).
-          python3 -m pip install "torch==${TORCH_VER}" --index-url "https://download.pytorch.org/whl/${CU_TAG}" --force-reinstall
-          python3 -m pip install numpy
-          python3 -m pip install dist/*.whl
-          python3 -c "import deep_gemm; print('deep_gemm:', deep_gemm.__file__)"
-
-      - name: Run DeepGEMM test suite
-        run: |
-          chmod +x "${{ github.workspace }}/DeepGEMM/sgl_deep_gemm/run_tests.sh"
-          "${{ github.workspace }}/DeepGEMM/sgl_deep_gemm/run_tests.sh"
-
-  release-cu129:
-    needs: [build-cu129-matrix, test-cu129]
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-
-      - name: Download artifacts
-        uses: actions/download-artifact@v4
-        with:
-          path: dist/
-          merge-multiple: true
-          pattern: deepgemm-wheel-cuda12.9-*
-
-      - name: Release
-        uses: softprops/action-gh-release@v2
-        with:
-          tag_name: v${{ inputs.version }}
-          repository: sgl-project/whl
-          token: ${{ secrets.GH_PAT_FOR_WHL_RELEASE }}
-          files: |
-            dist/*
-
-      - name: Clone wheel index
-        run: git clone https://oauth2:${WHL_TOKEN}@github.com/sgl-project/whl.git sgl-whl
-        env:
-          WHL_TOKEN: ${{ secrets.GH_PAT_FOR_WHL_RELEASE }}
-
-      - name: Update wheel index
-        run: python3 scripts/update_deepgemm_whl_index.py --cuda 129
-
-      - name: Push wheel index
-        run: |
-          cd sgl-whl
-          git config --local user.name "sglang-bot"
-          git config --local user.email "sglangbot@gmail.com"
-          git add -A
-          git commit -m "update sgl-deep-gemm whl index for v${{ inputs.version }}"
-          git push
-
-  build-cu130-matrix:
-    if: |
-      github.repository == 'sgl-project/sglang' &&
-      (github.event.inputs.target == 'all' || github.event.inputs.target == 'cu130')
-    strategy:
-      matrix:
-        python-version: ["3.12"]
-        cuda-version: ["13.0"]
+        cuda-version: ["13.4"]
         arch: [x86_64, aarch64]
         include:
           - arch: x86_64
@@ -213,7 +88,7 @@ jobs:
           chmod +x ./scripts/build_sgl_deep_gemm.sh ./scripts/rename_sgl_deep_gemm_whl.sh
           ./scripts/build_sgl_deep_gemm.sh "${{ matrix.python-version }}" "${{ matrix.cuda-version }}" "${{ github.workspace }}/DeepGEMM" "${{ matrix.arch }}"
 
-      # PyPI upload moved to release-cu130 so it is gated on test-cu130.
+      # PyPI upload happens in release-cu134 so it is gated on test-cu134.
       - name: Upload artifacts
         uses: actions/upload-artifact@v4
         with:
@@ -226,8 +101,9 @@ jobs:
           name: deepgemm-pypi-cuda${{ matrix.cuda-version }}-${{ matrix.arch }}
           path: DeepGEMM/dist-pypi/*.whl
 
-  test-cu130:
-    needs: build-cu130-matrix
+  test-cu134:
+    needs: build-cu134-matrix
+    if: ${{ !inputs.skip_tests }}
     strategy:
       fail-fast: false
       matrix:
@@ -235,19 +111,21 @@ jobs:
           - arch_label: sm90
             runner: 8-gpu-h200
             wheel_arch: x86_64
+            timeout: 60
           - arch_label: sm100
             runner: 8-gpu-b200
             wheel_arch: x86_64
+            timeout: 180
           # The sm120 tests require a runner with RTX 6000. It causes OOM on 5090 runners.
           # - arch_label: sm120
           #   runner: 1-gpu-5090
           #   wheel_arch: x86_64
-          # temporarily disabled due to runner availability
-#           - arch_label: sm100-aarch64
-#             runner: 4-gpu-gb300
-#             wheel_arch: aarch64
+          - arch_label: sm100-aarch64
+            runner: 4-gpu-gb300
+            wheel_arch: aarch64
+            timeout: 180
     runs-on: ${{ matrix.runner }}
-    timeout-minutes: 120
+    timeout-minutes: ${{ matrix.timeout }}
     steps:
       - uses: actions/checkout@v4
 
@@ -264,27 +142,96 @@ jobs:
         with:
           path: dist/
           merge-multiple: true
-          pattern: deepgemm-wheel-cuda13.0-${{ matrix.wheel_arch }}
+          pattern: deepgemm-wheel-cuda13.4-${{ matrix.wheel_arch }}
+
+      - name: Set up Python 3.12 venv
+        uses: ./.github/actions/setup-test-venv
 
       - name: Install wheel and deps
         env:
-          CU_TAG: cu130
+          CU_TAG: cu134
         run: |
           python3 -m pip install --upgrade pip
           # deep_gemm imports torch before loading _C.so, so torch must preload the
-          # libcudart the cu130 wheel links. Pin the CUDA-matched torch (see sgl-deep-gemm.Dockerfile).
+          # libcudart the cu134 wheel links. Pin the torch the wheel was built against.
           python3 -m pip install "torch==${TORCH_VER}" --index-url "https://download.pytorch.org/whl/${CU_TAG}" --force-reinstall
-          python3 -m pip install numpy
-          python3 -m pip install dist/*.whl
+          # sgl-deep-ep's own torch pin must match TORCH_VER (0.1.3.post1 pins torch==2.15.0),
+          # or pip replaces the cu134 torch above.
+          python3 -m pip install numpy "tilelang==0.1.9" "apache-tvm-ffi==0.1.11" "tile-kernels==1.0.0" "sgl-deep-ep==0.1.3.post1"
+          # --force-reinstall: a base image may already carry this exact version,
+          # in which case pip skips the wheel and the job tests a stale _C.so.
+          python3 -m pip install dist/*.whl --force-reinstall --no-deps
+          # Match the image's NCCL (SGL_NCCL_VERSION in docker/Dockerfile); reinstall
+          # it after every dependency-resolving pip command.
+          python3 -m pip install "nvidia-nccl-cu13==2.31.2" --force-reinstall --no-deps
+          nccl_lib=$(python3 -c "from importlib.metadata import distribution; print(distribution('nvidia-nccl-cu13').locate_file('nvidia/nccl/lib'))")
+          export LD_LIBRARY_PATH="${nccl_lib}${LD_LIBRARY_PATH:+:${LD_LIBRARY_PATH}}"
+          echo "LD_LIBRARY_PATH=${LD_LIBRARY_PATH}" >> "${GITHUB_ENV}"
           python3 -c "import deep_gemm; print('deep_gemm:', deep_gemm.__file__)"
+          # tvm-ffi loads _C.so lazily and a later RTLD_NOW dlopen resolves nothing,
+          # so bind eagerly to fail here on any missing symbol.
+          LD_BIND_NOW=1 python3 - <<'PY'
+          import ctypes
+          import os
+          import torch
+          import deep_ep
+          import deep_gemm
+          from tile_kernels.moe import top2_sum_gate
+
+          assert torch.__version__ == os.environ["TORCH_VER"] + "+cu134", torch.__version__
+          # torch.cuda.nccl.version() reports Torch's compiled version, not the loaded library.
+          nccl_version = ctypes.c_int()
+          assert ctypes.CDLL("libnccl.so.2").ncclGetVersion(ctypes.byref(nccl_version)) == 0
+          assert nccl_version.value == 23102, nccl_version.value
+          assert hasattr(deep_ep, "ElasticBuffer"), "DeepEP ElasticBuffer is required"
+          print("DeepGEMM test dependencies ready; torch:", torch.__version__, "NCCL:", nccl_version.value)
+          PY
+
+      - name: Install Compute Sanitizer (CUDA 13.4.1)
+        env:
+          WHEEL_ARCH: ${{ matrix.wheel_arch }}
+        run: |
+          set -euo pipefail
+          # The standalone sanitizer from the CUDA 13.4.1 redist, matching the
+          # cu134 runtime (and newer than the 13.1.1 fix for Python tensor
+          # retention in host backtraces).
+          case "${WHEEL_ARCH}" in
+            x86_64)
+              sanitizer_arch=linux-x86_64
+              sanitizer_sha256=443465d4dcb77f45a2eb2c9adf2d1e0d7b4d0966ce84acf6d89b4c555bd55f5b
+              ;;
+            aarch64)
+              sanitizer_arch=linux-sbsa
+              sanitizer_sha256=275928dee0c2c61316a61faeb7a2930de60a986e005b7d1c25e861a4ecb9fd13
+              ;;
+            *) echo "Unsupported sanitizer architecture: ${WHEEL_ARCH}" >&2; exit 1 ;;
+          esac
+          archive="cuda_sanitizer_api-${sanitizer_arch}-13.4.57-archive"
+          install_dir="${RUNNER_TEMP}/deepgemm-compute-sanitizer"
+          mkdir -p "${install_dir}"
+          curl -fsSL --retry 3 \
+            "https://developer.download.nvidia.com/compute/cuda/redist/cuda_sanitizer_api/${sanitizer_arch}/${archive}.tar.xz" \
+            -o "${install_dir}/${archive}.tar.xz"
+          echo "${sanitizer_sha256}  ${install_dir}/${archive}.tar.xz" | sha256sum -c -
+          tar -xJf "${install_dir}/${archive}.tar.xz" -C "${install_dir}"
+          sanitizer="${install_dir}/${archive}/bin/compute-sanitizer"
+          "${sanitizer}" --version
+          echo "COMPUTE_SANITIZER=${sanitizer}" >> "${GITHUB_ENV}"
 
       - name: Run DeepGEMM test suite
+        env:
+          # Each runner is a single NVLink domain; DeepEP references do not need RDMA/GIN.
+          EP_DISABLE_GIN: "1"
         run: |
           chmod +x "${{ github.workspace }}/DeepGEMM/sgl_deep_gemm/run_tests.sh"
-          "${{ github.workspace }}/DeepGEMM/sgl_deep_gemm/run_tests.sh"
+          "${{ github.workspace }}/DeepGEMM/sgl_deep_gemm/run_tests.sh" --release
 
-  release-cu130:
-    needs: [build-cu130-matrix, test-cu130]
+  release-cu134:
+    if: |
+      !cancelled() && !inputs.validation_only &&
+      needs.build-cu134-matrix.result == 'success' &&
+      (needs.test-cu134.result == 'success' || needs.test-cu134.result == 'skipped')
+    needs: [build-cu134-matrix, test-cu134]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -294,14 +241,20 @@ jobs:
         with:
           path: dist/
           merge-multiple: true
-          pattern: deepgemm-wheel-cuda13.0-*
+          pattern: deepgemm-wheel-cuda13.4-*
 
       - name: Download PyPI artifacts
         uses: actions/download-artifact@v4
         with:
           path: dist-pypi/
           merge-multiple: true
-          pattern: deepgemm-pypi-cuda13.0-*
+          pattern: deepgemm-pypi-cuda13.4-*
+
+      - name: Record that the GPU test suite was skipped
+        if: ${{ inputs.skip_tests }}
+        run: |
+          echo "Releasing v${{ inputs.version }} with the GPU test suite skipped." \
+            >> "$GITHUB_STEP_SUMMARY"
 
       - name: Upload to PyPI
         run: |
@@ -311,7 +264,7 @@ jobs:
       - name: Release
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: v${{ inputs.version }}
+          tag_name: sgl-deep-gemm-v${{ inputs.version }}
           repository: sgl-project/whl
           token: ${{ secrets.GH_PAT_FOR_WHL_RELEASE }}
           files: |
@@ -323,7 +276,7 @@ jobs:
           WHL_TOKEN: ${{ secrets.GH_PAT_FOR_WHL_RELEASE }}
 
       - name: Update wheel index
-        run: python3 scripts/update_deepgemm_whl_index.py --cuda 130
+        run: python3 scripts/update_deepgemm_whl_index.py --cuda 134
 
       - name: Push wheel index
         run: |
@@ -331,5 +284,5 @@ jobs:
           git config --local user.name "sglang-bot"
           git config --local user.email "sglangbot@gmail.com"
           git add -A
-          git commit -m "update sgl-deep-gemm whl index for v${{ inputs.version }}"
+          git commit -m "update sgl-deep-gemm whl index for v${{ inputs.version }}${{ inputs.skip_tests && ' (GPU tests skipped)' || '' }}"
           git push

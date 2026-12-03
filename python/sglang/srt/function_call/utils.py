@@ -1,12 +1,24 @@
+import ast
+import json
+import logging
+import math
+import threading
+import warnings
+from copy import deepcopy
 from json import JSONDecodeError, JSONDecoder
 from json.decoder import WHITESPACE
-from typing import Any, Dict, List, Literal, Optional, Tuple, Union
+from typing import Any, Dict, Iterable, List, Literal, Optional, Tuple, Union
+from urllib.parse import unquote
 
 import orjson
 import partial_json_parser
+from jsonschema import Draft202012Validator
 from partial_json_parser.core.options import Allow
+from referencing import Registry
 
 from sglang.srt.entrypoints.openai.protocol import Tool, ToolChoice
+
+logger = logging.getLogger(__name__)
 
 _STANDARD_JSON_SCHEMA_TYPES = {
     "null",
@@ -107,6 +119,27 @@ def _normalize_type_list(raw_items: List[Any]) -> List[Any]:
     return normalized_items
 
 
+# Identifier keywords name a schema and never constrain an instance. The draft
+# 2020-12 metaschema does constrain their form: ``$id`` may not carry a
+# non-empty fragment, which the draft-07 plain-name style (``"$id": "#foo"``)
+# does. Dropping them before ``check_schema`` accepts such schemas without
+# changing which instances validate.
+_SCHEMA_IDENTIFIER_KEYWORDS = ("$id", "$anchor", "$dynamicAnchor")
+
+
+def without_schema_identifiers(schema: Any) -> Any:
+    """Return a copy of a JSON Schema without identifier keywords, for metaschema checks."""
+    if isinstance(schema, dict):
+        return {
+            key: without_schema_identifiers(value)
+            for key, value in schema.items()
+            if key not in _SCHEMA_IDENTIFIER_KEYWORDS
+        }
+    if isinstance(schema, list):
+        return [without_schema_identifiers(item) for item in schema]
+    return schema
+
+
 def normalize_json_schema_types(schema: Any) -> None:
     """
     Walk a JSON Schema in place and rewrite non-standard ``"type"`` values
@@ -171,6 +204,126 @@ def normalize_json_schema_types(schema: Any) -> None:
             normalize_json_schema_types(schema[key])
 
 
+# Only schema-bearing keywords hold subschemas; instance data such as
+# ``default`` or ``examples`` must never be read as definitions.
+_SUBSCHEMA_MAP_KEYWORDS = ("properties", "patternProperties", "dependentSchemas")
+_SUBSCHEMA_KEYWORDS = (
+    "anyOf",
+    "oneOf",
+    "allOf",
+    "prefixItems",
+    "items",
+    "additionalProperties",
+    "not",
+    "if",
+    "then",
+    "else",
+    "contains",
+    "propertyNames",
+    "unevaluatedItems",
+    "unevaluatedProperties",
+)
+
+
+def _iter_subschemas(node: dict, *, with_definitions: bool) -> Iterable[Any]:
+    map_keywords = _SUBSCHEMA_MAP_KEYWORDS
+    if with_definitions:
+        map_keywords += ("$defs", "definitions")
+    for key in map_keywords:
+        nested = node.get(key)
+        if isinstance(nested, dict):
+            yield from nested.values()
+    for key in _SUBSCHEMA_KEYWORDS:
+        value = node.get(key)
+        if isinstance(value, list):
+            yield from value
+        elif value is not None:
+            yield value
+
+
+def _resolve_json_pointer(node: Any, parts: List[str]) -> Any:
+    for part in parts:
+        if isinstance(node, dict):
+            node = node.get(part)
+        elif isinstance(node, list) and part.isdigit() and int(part) < len(node):
+            node = node[int(part)]
+        else:
+            return None
+    return node
+
+
+def _reachable_definitions(
+    schema: dict, collected: Dict[str, Dict[str, Any]]
+) -> Dict[str, set]:
+    reached: Dict[str, set] = {key: set() for key in collected}
+    visited = set()
+    pending = [schema]
+    while pending:
+        node = pending.pop()
+        if isinstance(node, list):
+            pending.extend(node)
+            continue
+        if not isinstance(node, dict) or id(node) in visited:
+            continue
+        visited.add(id(node))
+        pending.extend(_iter_subschemas(node, with_definitions=False))
+        ref = node.get("$ref")
+        if not (isinstance(ref, str) and ref.startswith("#/")):
+            continue
+        parts = [
+            part.replace("~1", "/").replace("~0", "~")
+            for part in unquote(ref[2:]).split("/")
+        ]
+        definitions = collected.get(parts[0], {})
+        if len(parts) > 1 and parts[1] in definitions:
+            reached[parts[0]].add(parts[1])
+            pending.append(_resolve_json_pointer(definitions[parts[1]], parts[2:]))
+        else:
+            pending.append(_resolve_json_pointer(schema, parts))
+    return reached
+
+
+def hoist_json_schema_defs(schema: Any) -> None:
+    """Give root-relative ``$ref`` targets a root to resolve against when an
+    embedded sub-schema (e.g. Pydantic ``model_json_schema()``) buried them."""
+    if not isinstance(schema, dict):
+        return
+    keys = [key for key in ("$defs", "definitions") if key not in schema]
+    if not keys:
+        return
+    collected: Dict[str, Dict[str, Any]] = {key: {} for key in keys}
+
+    def collect(node: Any) -> bool:
+        if not isinstance(node, dict):
+            return True
+        if node is not schema and ("$id" in node or "id" in node):
+            return False
+        for key in keys:
+            nested = node.get(key)
+            if isinstance(nested, dict):
+                for name, definition in nested.items():
+                    if name in collected[key] and collected[key][name] != definition:
+                        return False
+                    collected[key][name] = definition
+        return all(
+            collect(child) for child in _iter_subschemas(node, with_definitions=True)
+        )
+
+    if not collect(schema):
+        return
+    # Unreached definitions stay nested: promoted, they would collide with other
+    # tools' same-named definitions in the required-choice merge.
+    reached = _reachable_definitions(schema, collected)
+    for key in keys:
+        needed = {
+            name: definition
+            for name, definition in collected[key].items()
+            if name in reached[key]
+        }
+        if needed:
+            schema[key] = deepcopy(needed)
+
+
 def _find_common_prefix(s1: str, s2: str) -> str:
     prefix = ""
     min_length = min(len(s1), len(s2))
@@ -228,24 +381,54 @@ def _is_complete_json(input_str: str) -> bool:
         return False
 
 
-def _get_tool_schema_defs(tools: List[Tool]) -> dict:
+# ``warnings.catch_warnings`` mutates the *process-global* warning filters and
+# is therefore not thread-safe (CPython docs). Tool-call parsing runs on the
+# request path and may execute concurrently, so the enter/eval/restore window
+# is serialized. These helpers are microsecond-cheap; the lock has no perf impact.
+_safe_ast_lock = threading.Lock()
+
+
+def _run_ast_quiet(fn, *args):
+    """Run an ``ast`` function with invalid-escape warnings suppressed.
+
+    CPython parses invalid escapes (e.g. ``"\\d+"``) with the backslash kept
+    and only emits a warning, so the parsed value is already correct —
+    promoting the warning to an error would drop otherwise-valid tool calls.
+
+    Holds ``_safe_ast_lock`` because ``catch_warnings`` touches global state."""
+    with _safe_ast_lock, warnings.catch_warnings():
+        warnings.filterwarnings("ignore", category=SyntaxWarning)
+        warnings.filterwarnings("ignore", category=DeprecationWarning)
+        return fn(*args)
+
+
+def safe_literal_eval(value: str) -> Any:
+    return _run_ast_quiet(ast.literal_eval, value)
+
+
+def safe_ast_parse(source: str) -> ast.Module:
+    return _run_ast_quiet(ast.parse, source)
+
+
+def _get_tool_schema_defs(tools: List[Tool], key: str = "$defs") -> dict:
     """
-    Get consolidated $defs from all tools, validating for conflicts.
+    Get consolidated definitions under ``key`` from all tools, validating for conflicts.
 
     Args:
         tools: List of tools to process
+        key: Definitions keyword, ``$defs`` or legacy ``definitions``
 
     Returns:
-        Dictionary of consolidated $defs from all tools
+        Dictionary of consolidated definitions from all tools
 
     Raises:
-        ValueError: If conflicting $defs are found
+        ValueError: If conflicting definitions are found
     """
     all_defs = {}
     for tool in tools:
-        if tool.function.parameters is None:
+        if not isinstance(tool.function.parameters, dict):
             continue
-        defs = tool.function.parameters.get("$defs", {})
+        defs = tool.function.parameters.get(key, {})
         for def_name, def_schema in defs.items():
             if def_name in all_defs and all_defs[def_name] != def_schema:
                 raise ValueError(
@@ -270,6 +453,67 @@ def _get_tool_schema(tool: Tool) -> dict:
         },
         "required": ["name", "parameters"],
     }
+
+
+def get_schema_properties(schema: Any) -> Dict[str, Any]:
+    """Top-level ``properties`` of a tool ``parameters`` schema, descending
+    into ``anyOf``/``oneOf``/``allOf`` branches when the top level declares
+    none (legal JSON Schema, e.g. discriminated-union arguments)."""
+    if not isinstance(schema, dict):
+        return {}
+    properties = schema.get("properties")
+    if isinstance(properties, dict):
+        return properties
+    merged: Dict[str, Any] = {}
+    for keyword in ("anyOf", "oneOf", "allOf"):
+        branches = schema.get(keyword)
+        if isinstance(branches, list):
+            for branch in branches:
+                for key, value in get_schema_properties(branch).items():
+                    merged.setdefault(key, value)
+    return merged
+
+
+def _enum_value_types(values: list) -> Iterable[str]:
+    for value in values:
+        if value is None:
+            yield "null"
+        elif isinstance(value, bool):
+            yield "boolean"
+        elif isinstance(value, int):
+            yield "integer"
+        elif isinstance(value, float):
+            yield "number"
+        elif isinstance(value, str):
+            yield "string"
+        elif isinstance(value, list):
+            yield "array"
+        elif isinstance(value, dict):
+            yield "object"
+
+
+def extract_types_from_schema(schema: Any) -> list[str]:
+    """Collect candidate types for tool argument coercion, defaulting to string."""
+    if not isinstance(schema, dict):
+        return ["string"]
+
+    types: set[str] = set()
+    declared = schema.get("type")
+    if isinstance(declared, str):
+        types.add(declared)
+    elif isinstance(declared, list):
+        types.update(t for t in declared if isinstance(t, str))
+
+    enum = schema.get("enum")
+    if isinstance(enum, list):
+        types.update(_enum_value_types(enum))
+
+    for keyword in ("anyOf", "oneOf", "allOf"):
+        branches = schema.get(keyword)
+        if isinstance(branches, list):
+            for branch in branches:
+                types.update(extract_types_from_schema(branch))
+    return list(types) if types else ["string"]
 
 
 def infer_type_from_json_schema(schema: Dict[str, Any]) -> Optional[str]:
@@ -330,33 +574,10 @@ def infer_type_from_json_schema(schema: Dict[str, Any]) -> Optional[str]:
                 return types[0]
 
     # Priority 3: Handle enum (infer type from enum values)
-    if "enum" in schema and isinstance(schema["enum"], list):
-        if not schema["enum"]:
-            return "string"
-
-        # Infer type from enum values
-        enum_types = set()
-        for value in schema["enum"]:
-            if value is None:
-                enum_types.add("null")
-            elif isinstance(value, bool):
-                enum_types.add("boolean")
-            elif isinstance(value, int):
-                enum_types.add("integer")
-            elif isinstance(value, float):
-                enum_types.add("number")
-            elif isinstance(value, str):
-                enum_types.add("string")
-            elif isinstance(value, list):
-                enum_types.add("array")
-            elif isinstance(value, dict):
-                enum_types.add("object")
-
-        # If type is uniform, return that type
-        if len(enum_types) == 1:
-            return enum_types.pop()
-        # Mixed types, prioritize string
-        return "string"
+    enum = schema.get("enum")
+    if isinstance(enum, list):
+        enum_types = set(_enum_value_types(enum))
+        return enum_types.pop() if len(enum_types) == 1 else "string"
 
     # Priority 4: Handle allOf (must satisfy all types)
     if "allOf" in schema and isinstance(schema["allOf"], list):
@@ -376,6 +597,43 @@ def infer_type_from_json_schema(schema: Dict[str, Any]) -> Optional[str]:
         return "array"
 
     return None
+
+
+def _parse_finite_float(value: str) -> float:
+    number = float(value)
+    if not math.isfinite(number):
+        raise ValueError("Non-finite JSON number")
+    return number
+
+
+def convert_string_union_value(
+    value: str, schema: Any, root_schema: Optional[dict] = None
+) -> Any:
+    """Decode a string-typed ``anyOf``/``oneOf`` value to its object/array when it
+    validates against ``schema``; local ``$ref``s resolve against ``root_schema``."""
+    if not (
+        isinstance(schema, dict)
+        and ("anyOf" in schema or "oneOf" in schema)
+        and value.lstrip().startswith(("{", "["))
+    ):
+        return value
+    try:
+        decoded = json.loads(
+            value,
+            parse_constant=_parse_finite_float,
+            parse_float=_parse_finite_float,
+        )
+        if isinstance(decoded, (dict, list)) and Draft202012Validator(
+            root_schema if root_schema is not None else schema,
+            registry=Registry(),
+        ).evolve(schema=schema).is_valid(decoded):
+            return decoded
+    except Exception as exc:
+        logger.debug(
+            "Structured union conversion failed (%s); preserving the original string.",
+            type(exc).__name__,
+        )
+    return value
 
 
 def get_json_schema_constraint(
@@ -406,6 +664,10 @@ def get_json_schema_constraint(
                 }
                 if not parallel_tool_calls:
                     schema["maxItems"] = 1
+                for key in ("$defs", "definitions"):
+                    tool_defs = _get_tool_schema_defs([tool], key=key)
+                    if tool_defs:
+                        schema[key] = tool_defs
                 return schema
         return None
     elif tool_choice == "required":
@@ -425,3 +687,40 @@ def get_json_schema_constraint(
         return json_schema
 
     return None
+
+
+def strip_structural_tag_excludes(structural_tag: Any, tokens: Iterable[str]) -> None:
+    """Remove ``tokens`` from every free-text ``excludes`` list in a structural
+    tag, in place.
+
+    xgrammar's builtin tags forbid the model's think tokens in free text. When
+    SGLang's reasoning parser owns the reasoning section that exclusion only
+    fights the model (e.g. an empty ``</think>`` emitted before prose).
+    """
+    tokens = set(tokens)
+    if not tokens:
+        return
+
+    def visit(node: Any) -> None:
+        if isinstance(node, list):
+            for item in node:
+                visit(item)
+            return
+        if isinstance(node, dict):
+            excludes = node.get("excludes")
+            if isinstance(excludes, list):
+                node["excludes"] = [s for s in excludes if s not in tokens]
+            for key in ("format", "content", "tags", "elements"):
+                if key in node:
+                    visit(node[key])
+            return
+        if not hasattr(node, "__dict__"):
+            return
+        excludes = getattr(node, "excludes", None)
+        if isinstance(excludes, list):
+            node.excludes = [s for s in excludes if s not in tokens]
+        for key in ("format", "content", "tags", "elements"):
+            if hasattr(node, key):
+                visit(getattr(node, key))
+
+    visit(structural_tag)

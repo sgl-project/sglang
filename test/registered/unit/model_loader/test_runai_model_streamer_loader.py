@@ -1,92 +1,42 @@
-import sys
+import concurrent.futures
+import tempfile
+import threading
 import unittest
-from types import SimpleNamespace
-from typing import cast
 from unittest.mock import patch
 
 import torch
 
 import sglang.srt.model_loader.loader as loader_mod
+import sglang.srt.model_loader.utils as model_loader_utils
 import sglang.srt.model_loader.weight_utils as weight_utils
-from sglang.srt.configs.device_config import DeviceConfig
 from sglang.srt.configs.load_config import LoadConfig, LoadFormat
-from sglang.srt.configs.model_config import ModelConfig
 from sglang.srt.models.deepseek_common import deepseek_weight_loader
+from sglang.srt.models.deepseek_v4 import (
+    _dequant_fp8_wo_a,
+    _dequant_fp8_wo_a_streaming,
+)
+from sglang.srt.utils import runai_utils
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
-register_cpu_ci(est_time=6, suite="base-a-test-cpu")
-
-
-class _FakeModel:
-    def eval(self):
-        return self
+register_cpu_ci(est_time=12, suite="base-a-test-cpu")
 
 
 class TestRunaiModelStreamerLoader(CustomTestCase):
-    def test_passes_quant_config_to_model_init(self):
-        quant_config = object()
-        fake_model = _FakeModel()
-
+    def test_local_directory_wildcard_rejected(self):
+        """A directory wildcard must fail loudly on local paths too, not match nothing."""
+        loader = loader_mod.RunaiModelStreamerLoader(
+            LoadConfig(load_format=LoadFormat.RUNAI_STREAMER)
+        )
         with (
-            patch.object(
-                loader_mod,
-                "_get_quantization_config",
-                return_value=quant_config,
-            ),
-            patch.object(loader_mod, "_initialize_model") as mock_initialize_model,
-            patch.object(
-                loader_mod.DefaultModelLoader,
-                "load_weights_and_postprocess",
-            ) as mock_load_weights,
+            tempfile.TemporaryDirectory() as model_path,
+            patch.object(loader_mod, "get_server_args", return_value=None),
+            patch.object(runai_utils, "list_safetensors", return_value=[]),
+            self.assertRaisesRegex(ValueError, "directory wildcards"),
         ):
-            mock_initialize_model.return_value = fake_model
-            runai_loader = loader_mod.RunaiModelStreamerLoader(
-                LoadConfig(
-                    load_format=LoadFormat.RUNAI_STREAMER,
-                    model_loader_extra_config={},
-                )
+            loader._prepare_weights(
+                model_path, None, allow_patterns_overrides=["*/model.safetensors"]
             )
-            model_config = cast(
-                ModelConfig,
-                SimpleNamespace(dtype=torch.float16, modelopt_quant=False),
-            )
-
-            model = runai_loader.load_model(
-                model_config=model_config,
-                device_config=DeviceConfig("cpu"),
-            )
-
-        self.assertIs(model, fake_model)
-        self.assertIs(mock_load_weights.call_args.args[0], fake_model)
-        self.assertIs(mock_initialize_model.call_args.args[2], quant_config)
-
-    def test_marks_streamer_tensors(self):
-        source_tensor = torch.tensor([1], dtype=torch.int32)
-
-        class FakeStreamer:
-            def __enter__(self):
-                return self
-
-            def __exit__(self, *_args):
-                pass
-
-            def stream_files(self, *_args, **_kwargs):
-                self.files_to_tensors_metadata = {0: [object()]}
-
-            def get_tensors(self):
-                yield "weight", source_tensor
-
-        with patch.dict(
-            sys.modules,
-            {"runai_model_streamer": SimpleNamespace(SafetensorsStreamer=FakeStreamer)},
-        ):
-            weights = list(
-                weight_utils.runai_safetensors_weights_iterator(["model.safetensors"])
-            )
-
-        self.assertEqual(weights[0][0], "weight")
-        self.assertTrue(getattr(weights[0][1], weight_utils.RUNAI_STREAMER_TENSOR_ATTR))
 
     def test_deepseek_clone_only_clones_marked_tensors(self):
         unmarked = torch.tensor([1], dtype=torch.int32)
@@ -105,41 +55,84 @@ class TestRunaiModelStreamerLoader(CustomTestCase):
         marked.fill_(2)
         self.assertEqual(cloned.item(), 1)
 
-    def test_get_model_loader_uses_runai_for_prequantized_modelopt(self):
-        load_config = LoadConfig(
-            load_format=LoadFormat.RUNAI_STREAMER,
-            model_loader_extra_config={},
+    def test_runai_streamed_tensor_is_consumed_before_buffer_reuse(self):
+        def consume_view(mark_as_runai: bool):
+            shared_buffer = torch.tensor([1], dtype=torch.int32)
+            view = shared_buffer[:]
+            if mark_as_runai:
+                setattr(view, weight_utils.RUNAI_STREAMER_TENSOR_ATTR, True)
+
+            release_worker = threading.Event()
+            observed = []
+            futures = []
+            with concurrent.futures.ThreadPoolExecutor(max_workers=1) as executor:
+                # Keep the sole worker busy so an async consumer cannot read the
+                # zero-copy view until after the simulated streamer buffer reuse.
+                blocker = executor.submit(release_worker.wait)
+                model_loader_utils.maybe_executor_submit(
+                    executor=executor,
+                    futures=futures,
+                    use_async=model_loader_utils.should_async_load(view),
+                    func=lambda tensor: observed.append(tensor.item()),
+                    func_args=(view,),
+                )
+                shared_buffer.fill_(2)
+                release_worker.set()
+                blocker.result()
+                for future in futures:
+                    future.result()
+
+            return observed, len(futures)
+
+        # The control demonstrates the race: an async consumer observes the
+        # overwritten buffer rather than the value present when it was queued.
+        self.assertEqual(consume_view(mark_as_runai=False), ([2], 1))
+        # A RunAI-tagged view is consumed inline before the buffer is reused.
+        self.assertEqual(consume_view(mark_as_runai=True), ([1], 0))
+
+    def test_deepseek_v4_streaming_dequant_fp8_wo_a_pairs_weight_and_scale(self):
+        weight = torch.eye(128, dtype=torch.float32).to(torch.float8_e4m3fn)
+        scale = torch.ones((1, 1), dtype=torch.float32)
+
+        for weights in (
+            [
+                ("layers.0.attn.wo_a.scale", scale),
+                ("layers.0.attn.wo_a.weight", weight),
+                ("layers.0.attn.wq.weight", torch.tensor([3])),
+            ],
+            [
+                ("layers.0.attn.wo_a.weight", weight),
+                ("layers.0.attn.wq.weight", torch.tensor([3])),
+                ("layers.0.attn.wo_a.scale", scale),
+            ],
+        ):
+            converted = list(_dequant_fp8_wo_a_streaming(weights))
+
+            converted_names = [name for name, _ in converted]
+            self.assertIn("layers.0.attn.wo_a.weight", converted_names)
+            self.assertNotIn("layers.0.attn.wo_a.scale", converted_names)
+            converted_weight = dict(converted)["layers.0.attn.wo_a.weight"]
+            self.assertEqual(converted_weight.dtype, torch.bfloat16)
+
+    def test_deepseek_v4_streaming_dequant_matches_legacy_by_name(self):
+        weight = torch.eye(128, dtype=torch.float32).to(torch.float8_e4m3fn)
+        scale = torch.ones((1, 1), dtype=torch.float32)
+        ordinary = torch.tensor([3])
+        weights = [
+            ("layers.0.attn.wo_a.weight", weight),
+            ("layers.0.attn.wq.weight", ordinary),
+            ("layers.0.attn.wo_a.scale", scale),
+        ]
+
+        legacy = list(_dequant_fp8_wo_a(weights))
+        streaming = list(_dequant_fp8_wo_a_streaming(weights))
+
+        self.assertNotEqual(
+            [name for name, _ in legacy], [name for name, _ in streaming]
         )
-        model_config = cast(
-            ModelConfig,
-            SimpleNamespace(
-                quantization="modelopt_fp4",
-                modelopt_quant=False,
-                _is_already_quantized=lambda: True,
-            ),
-        )
-
-        model_loader = loader_mod.get_model_loader(load_config, model_config)
-
-        self.assertIsInstance(model_loader, loader_mod.RunaiModelStreamerLoader)
-
-    def test_get_model_loader_uses_remote_instance_for_prequantized_modelopt(self):
-        load_config = LoadConfig(
-            load_format=LoadFormat.REMOTE_INSTANCE,
-            model_loader_extra_config={},
-        )
-        model_config = cast(
-            ModelConfig,
-            SimpleNamespace(
-                quantization="modelopt_fp4",
-                modelopt_quant=False,
-                _is_already_quantized=lambda: True,
-            ),
-        )
-
-        model_loader = loader_mod.get_model_loader(load_config, model_config)
-
-        self.assertIsInstance(model_loader, loader_mod.RemoteInstanceModelLoader)
+        self.assertEqual(set(dict(legacy)), set(dict(streaming)))
+        for name, legacy_tensor in dict(legacy).items():
+            torch.testing.assert_close(legacy_tensor, dict(streaming)[name])
 
 
 if __name__ == "__main__":

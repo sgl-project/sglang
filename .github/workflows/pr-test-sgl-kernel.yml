@@ -6,6 +6,10 @@ on:
       sgl_kernel:
         required: true
         type: string
+      rust_ext_artifact:
+        description: 'Artifact of prebuilt Rust extension modules, from rust-ext-build. Empty, or a download that fails, falls back to the cache; a miss there compiles during install.'
+        type: string
+        default: ''
       runner_config:
         required: true
         type: string
@@ -26,7 +30,7 @@ on:
 env:
   SGLANG_IS_IN_CI: true
   SGLANG_CUDA_COREDUMP: "1"
-  PR_TEST_BYPASS_MAINTENANCE_ON_MAIN: ${{ github.ref == 'refs/heads/main' && 'true' || 'false' }}
+  PR_TEST_BYPASS_MAINTENANCE_ON_MAIN: ${{ github.event_name != 'pull_request_target' && github.ref == 'refs/heads/main' && 'true' || 'false' }}
   SKIP_PR_TEST_HEALTH_CHECK: ${{ inputs.skip_pr_test_health_check == true && 'true' || 'false' }}
 
 jobs:
@@ -36,7 +40,11 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: ${{ inputs.git_ref || github.sha }}
+          persist-credentials: false
+          ref: ${{ inputs.git_ref || (github.event_name == 'pull_request_target' && github.event.pull_request.head.sha) || github.sha }}
+          # Fork PR code under pull_request_target: safe because pr-gate.yml approved this exact
+          # commit first and the checkout keeps no credentials (persist-credentials: false).
+          allow-unsafe-pr-checkout: ${{ github.event_name == 'pull_request_target' }}
 
       - uses: ./.github/actions/check-pr-test-health
 
@@ -44,15 +52,19 @@ jobs:
 
       - name: Cleanup
         run: |
-          ls -alh sgl-kernel/dist || true
-          rm -rf sgl-kernel/dist/* || true
+          ls -alh python/sglang/kernels/aot/dist || true
+          rm -rf python/sglang/kernels/aot/dist/* || true
 
       - name: Download artifacts
         uses: actions/download-artifact@v4
         with:
-          path: sgl-kernel/dist/
+          path: python/sglang/kernels/aot/dist/
           merge-multiple: true
-          pattern: wheel-python3.10-cuda*
+          pattern: wheel-python3.11-cuda*
+
+      - uses: ./.github/actions/download-rust-ext
+        with:
+          artifact_name: ${{ inputs.rust_ext_artifact }}
 
       - name: Install dependencies
         timeout-minutes: 20
@@ -62,7 +74,7 @@ jobs:
       - name: Run test
         timeout-minutes: 30
         run: |
-          cd sgl-kernel
+          cd python/sglang/kernels/aot
           pytest tests/
 
   sgl-kernel-benchmark-test:
@@ -71,7 +83,11 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: ${{ inputs.git_ref || github.sha }}
+          persist-credentials: false
+          ref: ${{ inputs.git_ref || (github.event_name == 'pull_request_target' && github.event.pull_request.head.sha) || github.sha }}
+          # Fork PR code under pull_request_target: safe because pr-gate.yml approved this exact
+          # commit first and the checkout keeps no credentials (persist-credentials: false).
+          allow-unsafe-pr-checkout: ${{ github.event_name == 'pull_request_target' }}
 
       - uses: ./.github/actions/check-pr-test-health
 
@@ -79,15 +95,19 @@ jobs:
 
       - name: Cleanup
         run: |
-          ls -alh sgl-kernel/dist || true
-          rm -rf sgl-kernel/dist/* || true
+          ls -alh python/sglang/kernels/aot/dist || true
+          rm -rf python/sglang/kernels/aot/dist/* || true
 
       - name: Download artifacts
         uses: actions/download-artifact@v4
         with:
-          path: sgl-kernel/dist/
+          path: python/sglang/kernels/aot/dist/
           merge-multiple: true
-          pattern: wheel-python3.10-cuda*
+          pattern: wheel-python3.11-cuda*
+
+      - uses: ./.github/actions/download-rust-ext
+        with:
+          artifact_name: ${{ inputs.rust_ext_artifact }}
 
       - name: Install dependencies
         timeout-minutes: 20
@@ -97,7 +117,7 @@ jobs:
       - name: Run benchmark tests
         timeout-minutes: 45
         run: |
-          cd sgl-kernel/benchmark
+          cd python/sglang/kernels/aot/benchmark
           echo "Running sgl-kernel benchmark tests in CI mode..."
 
           echo "CI environment variable: $CI"
@@ -118,7 +138,11 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: ${{ inputs.git_ref || github.sha }}
+          persist-credentials: false
+          ref: ${{ inputs.git_ref || (github.event_name == 'pull_request_target' && github.event.pull_request.head.sha) || github.sha }}
+          # Fork PR code under pull_request_target: safe because pr-gate.yml approved this exact
+          # commit first and the checkout keeps no credentials (persist-credentials: false).
+          allow-unsafe-pr-checkout: ${{ github.event_name == 'pull_request_target' }}
 
       - uses: ./.github/actions/check-pr-test-health
 
@@ -126,15 +150,19 @@ jobs:
 
       - name: Cleanup
         run: |
-          ls -alh sgl-kernel/dist || true
-          rm -rf sgl-kernel/dist/* || true
+          ls -alh python/sglang/kernels/aot/dist || true
+          rm -rf python/sglang/kernels/aot/dist/* || true
 
       - name: Download artifacts
         uses: actions/download-artifact@v4
         with:
-          path: sgl-kernel/dist/
+          path: python/sglang/kernels/aot/dist/
           merge-multiple: true
-          pattern: wheel-python3.10-cuda*
+          pattern: wheel-python3.11-cuda*
+
+      - uses: ./.github/actions/download-rust-ext
+        with:
+          artifact_name: ${{ inputs.rust_ext_artifact }}
 
       - name: Install dependencies
         timeout-minutes: 20
@@ -144,7 +172,7 @@ jobs:
       - name: Run sgl-kernel unit tests on B200
         timeout-minutes: 30
         run: |
-          cd sgl-kernel
+          cd python/sglang/kernels/aot
           pytest tests/
 
   # Adding a single CUDA13 build-and-run check for the kernel
@@ -157,15 +185,15 @@ jobs:
 
   #     - name: Cleanup
   #       run: |
-  #         ls -alh sgl-kernel/dist || true
-  #         rm -rf sgl-kernel/dist/* || true
+  #         ls -alh python/sglang/kernels/aot/dist || true
+  #         rm -rf python/sglang/kernels/aot/dist/* || true
 
   #     - name: Download CUDA 13.0 artifacts
   #       uses: actions/download-artifact@v4
   #       with:
-  #         path: sgl-kernel/dist/
+  #         path: python/sglang/kernels/aot/dist/
   #         merge-multiple: true
-  #         pattern: wheel-python3.10-cuda*
+  #         pattern: wheel-python3.11-cuda*
 
   #     - name: Install dependencies
   #       run: |
@@ -174,5 +202,5 @@ jobs:
   #     - name: Run kernel unit tests
   #       timeout-minutes: 30
   #       run: |
-  #         cd sgl-kernel
+  #         cd python/sglang/kernels/aot
   #         pytest tests/

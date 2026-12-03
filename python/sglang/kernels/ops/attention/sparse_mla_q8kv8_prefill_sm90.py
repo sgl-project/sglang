@@ -10,8 +10,13 @@ from typing import TYPE_CHECKING, Optional
 
 import torch
 
-from sglang.kernel_api_logging import debug_kernel_api
-from sglang.kernels.jit.utils import cache_once, load_jit, override_jit_cuda_arch
+from sglang.kernels.jit.utils import cache_once, load_jit
+from sglang.kernels.kernel_api_logging import debug_kernel_api
+from sglang.kernels.ops.attention.dsv4.dequant_k_cache import (
+    DIM_NOPE,
+    DIM_ROPE,
+    fp8_dtype,
+)
 from sglang.srt.utils.custom_op import register_custom_op
 
 if TYPE_CHECKING:
@@ -59,19 +64,19 @@ def _q8kv8_cuda_flags() -> list[str]:
 
 @cache_once
 def _jit_sparse_mla_q8kv8_prefill_module() -> Module:
-    with override_jit_cuda_arch(9, 0, "a"):
-        return load_jit(
-            "sparse_mla_q8kv8_prefill_sm90",
-            cuda_files=[
-                "sparse_mla_q8kv8_prefill_sm90/entry.cuh",
-            ],
-            cuda_wrappers=[
-                ("dispatch", "sparse_prefill_q8kv8_dispatch"),
-                ("dispatch_full", "sparse_prefill_q8kv8_dispatch_full"),
-            ],
-            extra_cuda_cflags=_q8kv8_cuda_flags(),
-            extra_dependencies=["cutlass"],
-        )
+    return load_jit(
+        "sparse_mla_q8kv8_prefill_sm90",
+        cuda_files=[
+            "sparse_mla_q8kv8_prefill_sm90/entry.cuh",
+        ],
+        cuda_wrappers=[
+            ("dispatch", "sparse_prefill_q8kv8_dispatch"),
+            ("dispatch_full", "sparse_prefill_q8kv8_dispatch_full"),
+            ("dispatch_topk_length", "sparse_prefill_q8kv8_dispatch_topk_length"),
+        ],
+        extra_cuda_cflags=_q8kv8_cuda_flags(),
+        extra_dependencies=["cutlass"],
+    )
 
 
 # Pre-resolve entry-point callables on first use to avoid per-call module
@@ -86,6 +91,7 @@ def _get_entries() -> tuple:
         _resolved_entries = (
             m["dispatch"],
             m["dispatch_full"],
+            m["dispatch_topk_length"],
         )
     return _resolved_entries
 
@@ -93,30 +99,6 @@ def _get_entries() -> tuple:
 # ---------------------------------------------------------------------------
 # Public API
 # ---------------------------------------------------------------------------
-
-# torch._C._cuda_getCurrentRawStream returns the cudaStream_t pointer expected
-# by the JIT wrapper. torch._C._cuda_getCurrentStream returns a packed stream
-# id and must not be used here.
-_get_current_stream_raw = torch._C._cuda_getCurrentRawStream
-
-
-# Module-level cache for kernel-write-only output tensors. The active s_q rows
-# are overwritten every call; buffers grow monotonically by device/head shape.
-def _check_out_buffer(
-    t: torch.Tensor,
-    name: str,
-    shape: tuple,
-    dtype: torch.dtype,
-    device: torch.device,
-) -> None:
-    if tuple(t.shape) != tuple(shape):
-        raise ValueError(f"{name} must have shape {tuple(shape)}, got {tuple(t.shape)}")
-    if t.dtype != dtype:
-        raise ValueError(f"{name} must have dtype {dtype}, got {t.dtype}")
-    if t.device != device:
-        raise ValueError(f"{name} must be on device {device}, got {t.device}")
-    if not t.is_contiguous():
-        raise ValueError(f"{name} must be contiguous")
 
 
 # Internal custom-op wrappers so the JIT kernel calls participate in
@@ -136,17 +118,9 @@ def _sparse_mla_q8kv8_prefill_op(
     out: torch.Tensor,
     max_logits: torch.Tensor,
     lse: torch.Tensor,
-    s_q: int,
-    s_kv: int,
-    h_q: int,
-    h_kv: int,
-    d_qk: int,
-    d_v: int,
-    topk: int,
     sm_scale: float,
-    cuda_stream: int,
 ) -> None:
-    dispatch_fn, _ = _get_entries()
+    dispatch_fn, _, _ = _get_entries()
     dispatch_fn(
         q,
         kv,
@@ -156,15 +130,7 @@ def _sparse_mla_q8kv8_prefill_op(
         out,
         max_logits,
         lse,
-        s_q,
-        s_kv,
-        h_q,
-        h_kv,
-        d_qk,
-        d_v,
-        topk,
         sm_scale,
-        cuda_stream,
     )
 
 
@@ -183,17 +149,9 @@ def _sparse_mla_q8kv8_prefill_full_op(
     out: torch.Tensor,
     max_logits: torch.Tensor,
     lse: torch.Tensor,
-    s_q: int,
-    s_kv: int,
-    h_q: int,
-    h_kv: int,
-    d_qk: int,
-    d_v: int,
-    topk: int,
     sm_scale: float,
-    cuda_stream: int,
 ) -> None:
-    _, dispatch_full_fn = _get_entries()
+    _, dispatch_full_fn, _ = _get_entries()
     dispatch_full_fn(
         q,
         kv,
@@ -205,15 +163,38 @@ def _sparse_mla_q8kv8_prefill_full_op(
         out,
         max_logits,
         lse,
-        s_q,
-        s_kv,
-        h_q,
-        h_kv,
-        d_qk,
-        d_v,
-        topk,
         sm_scale,
-        cuda_stream,
+    )
+
+
+@register_custom_op(
+    op_name="sparse_mla_q8kv8_prefill_topk_length",
+    mutates_args=["out", "max_logits", "lse"],
+)
+def _sparse_mla_q8kv8_prefill_topk_length_op(
+    q: torch.Tensor,
+    kv: torch.Tensor,
+    indices: torch.Tensor,
+    q_scale: torch.Tensor,
+    kv_scale: torch.Tensor,
+    topk_length: torch.Tensor,
+    out: torch.Tensor,
+    max_logits: torch.Tensor,
+    lse: torch.Tensor,
+    sm_scale: float,
+) -> None:
+    _, _, dispatch_topk_length_fn = _get_entries()
+    dispatch_topk_length_fn(
+        q,
+        kv,
+        indices,
+        q_scale,
+        kv_scale,
+        topk_length,
+        out,
+        max_logits,
+        lse,
+        sm_scale,
     )
 
 
@@ -236,42 +217,40 @@ def sparse_mla_q8kv8_prefill_fwd(
     """Run Q8KV8 (FP8) sparse prefill attention on SM90.
 
     The kernel writes into three output tensors. By default fresh tensors
-    are allocated and returned; callers that want to reuse buffers (e.g.
-    for CUDA graph capture) may pass pre-allocated ``out`` / ``max_logits``
-    / ``lse`` tensors of the expected shape/dtype/device. The three output
-    tensors must not alias each other.
+    are allocated and returned; callers that want to reuse buffers may pass
+    pre-allocated ``out`` / ``max_logits`` / ``lse`` tensors of the expected
+    shape/dtype/device. The three output tensors must not alias each other.
 
     Returns:
         out:        [s_q, h_q, d_v], bfloat16
         max_logits: [s_q, h_q], float32
         lse:        [s_q, h_q], float32
     """
-    s_q, h_q, d_qk = q.shape
-    s_kv = kv.shape[0]
-    h_kv = kv.shape[1]
-    topk = indices.shape[2]
-
+    # Shapes, dtypes, devices and contiguity are checked by the C++ launcher (entry.cuh).
+    s_q, h_q = q.shape[0], q.shape[1]
+    device = q.device
+    # d_v only sizes a freshly allocated out; the launcher checks a caller's out against 512.
     if d_v != 512:
         raise ValueError(
             f"sparse_mla_q8kv8_prefill_fwd only supports d_v=512, got {d_v}"
         )
+    if attn_sink is not None and topk_length is None:
+        raise ValueError("attn_sink requires topk_length to be provided as well")
+    if topk_length is not None:
+        topk = indices.shape[-1]
+        if torch.any(topk_length < 0).item() or torch.any(topk_length > topk).item():
+            raise ValueError(
+                f"topk_length values must satisfy 0 <= topk_length <= topk ({topk})"
+            )
 
-    if (attn_sink is None) != (topk_length is None):
-        raise ValueError("attn_sink and topk_length must be provided together")
-
-    device = q.device
     if out is None:
         out = torch.empty(s_q, h_q, d_v, dtype=torch.bfloat16, device=device)
-    else:
-        _check_out_buffer(out, "out", (s_q, h_q, d_v), torch.bfloat16, device)
+
     if max_logits is None:
         max_logits = torch.empty(s_q, h_q, dtype=torch.float32, device=device)
-    else:
-        _check_out_buffer(max_logits, "max_logits", (s_q, h_q), torch.float32, device)
+
     if lse is None:
         lse = torch.empty(s_q, h_q, dtype=torch.float32, device=device)
-    else:
-        _check_out_buffer(lse, "lse", (s_q, h_q), torch.float32, device)
 
     # The three output tensors are written independently by the kernel; any
     # aliasing among them would corrupt results, so reject it explicitly.
@@ -280,8 +259,6 @@ def sparse_mla_q8kv8_prefill_fwd(
     lse_ptr = lse.data_ptr()
     if out_ptr == ml_ptr or out_ptr == lse_ptr or ml_ptr == lse_ptr:
         raise ValueError("out, max_logits and lse must not alias each other")
-
-    cuda_stream = _get_current_stream_raw(q.device.index)
 
     if attn_sink is not None and topk_length is not None:
         _sparse_mla_q8kv8_prefill_full_op(
@@ -295,15 +272,20 @@ def sparse_mla_q8kv8_prefill_fwd(
             out,
             max_logits,
             lse,
-            s_q,
-            s_kv,
-            h_q,
-            h_kv,
-            d_qk,
-            d_v,
-            topk,
             sm_scale,
-            cuda_stream,
+        )
+    elif topk_length is not None:
+        _sparse_mla_q8kv8_prefill_topk_length_op(
+            q,
+            kv,
+            indices,
+            q_scale,
+            kv_scale,
+            topk_length,
+            out,
+            max_logits,
+            lse,
+            sm_scale,
         )
     else:
         _sparse_mla_q8kv8_prefill_op(
@@ -315,15 +297,75 @@ def sparse_mla_q8kv8_prefill_fwd(
             out,
             max_logits,
             lse,
-            s_q,
-            s_kv,
-            h_q,
-            h_kv,
-            d_qk,
-            d_v,
-            topk,
             sm_scale,
-            cuda_stream,
         )
 
     return out, max_logits, lse
+
+
+def q8kv8_padded_num_heads(num_heads: int) -> int:
+    """Return a Q-head count supported by the SM90 Q8KV8 kernel."""
+    if num_heads <= 0:
+        raise ValueError(f"num_heads must be positive, got {num_heads}")
+    if num_heads <= 64:
+        return 64
+    if num_heads <= 128:
+        return 128
+    raise ValueError(
+        "DeepSeek-V4 Q8KV8 sparse prefill supports at most 128 local "
+        f"query heads, got {num_heads}"
+    )
+
+
+def cast_q_fp8_for_q8kv8_prefill(
+    q: torch.Tensor,
+    padded_num_heads: Optional[int] = None,
+    out: Optional[torch.Tensor] = None,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Cast DeepSeek-V4 sparse-prefill Q to the Q8KV8 kernel format.
+
+    The incoming Q is the model-produced BF16/FP16 tensor already shaped as
+    ``(num_tokens, num_heads, 512)`` after removing the singleton MQA axis.
+
+    The SM90 kernel processes query heads in 64-head blocks. Tensor parallelism
+    commonly leaves fewer than 64 local heads, so the active heads are copied
+    into a zero-padded 64/128-head FP8 tensor.
+    """
+    assert q.ndim == 3
+    assert q.shape[-1] == DIM_NOPE + DIM_ROPE
+
+    num_tokens, num_heads, head_dim = q.shape
+    if padded_num_heads is None:
+        padded_num_heads = q8kv8_padded_num_heads(num_heads)
+
+    if padded_num_heads not in (64, 128) or padded_num_heads < num_heads:
+        raise ValueError(
+            f"invalid padded_num_heads={padded_num_heads} for num_heads={num_heads}"
+        )
+
+    expected_shape = (num_tokens, padded_num_heads, head_dim)
+
+    if out is None:
+        q_fp8 = torch.zeros(
+            expected_shape,
+            dtype=fp8_dtype,
+            device=q.device,
+        )
+    else:
+        if (
+            out.shape != expected_shape
+            or out.dtype != fp8_dtype
+            or out.device != q.device
+        ):
+            raise ValueError(
+                "Q8KV8 Q output must have shape/dtype/device "
+                f"{expected_shape}/{fp8_dtype}/{q.device}, got "
+                f"{tuple(out.shape)}/{out.dtype}/{out.device}"
+            )
+        q_fp8 = out
+        if padded_num_heads > num_heads:
+            q_fp8[:, num_heads:].zero_()
+
+    q_fp8[:, :num_heads].copy_(q)
+    q_scale = torch.ones((), dtype=torch.float32, device=q.device)
+    return q_fp8, q_scale

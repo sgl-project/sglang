@@ -1,14 +1,25 @@
+from __future__ import annotations
+
 from types import SimpleNamespace
-from typing import TYPE_CHECKING, Callable, List
+from typing import TYPE_CHECKING, Callable, List, Optional
 
 from sglang.srt.batch_overlap import two_batch_overlap
-from sglang.srt.layers.attention.base_attn_backend import AttentionBackend
+from sglang.srt.layers.attention.base_attn_backend import (
+    AttentionBackend,
+    SharedReadEnds,
+)
 
 if TYPE_CHECKING:
+    from sglang.srt.layers.attention.graph_variants import AttentionGraphVariants
+    from sglang.srt.layers.attention.verify_mask import VerifyMask
     from sglang.srt.model_executor.forward_batch_info import ForwardBatch
+    from sglang.srt.model_executor.forward_mode import ForwardMode
 
 
 class TboAttnBackend(AttentionBackend):
+    def window_capacity_children(self) -> list:
+        return [self.primary, *self.children]
+
     def __init__(self, primary: AttentionBackend, children: List[AttentionBackend]):
         super().__init__()
         self.primary = primary
@@ -17,6 +28,22 @@ class TboAttnBackend(AttentionBackend):
         # reads through TboAttnBackend resolve to the underlying pool.
         self.token_to_kv_pool = primary.token_to_kv_pool
         self.req_to_token_pool = primary.req_to_token_pool
+        self.runner_ids = primary.runner_ids
+        self.extend_dummy_seqs_capped_by_req_pool = getattr(
+            primary, "extend_dummy_seqs_capped_by_req_pool", False
+        )
+
+    @property
+    def supports_prefill_cuda_graph_max_context_size(self) -> bool:
+        return self.primary.supports_prefill_cuda_graph_max_context_size
+
+    @property
+    def prefill_cuda_graph_default_max_seq_len(self) -> Optional[int]:
+        return self.primary.prefill_cuda_graph_default_max_seq_len
+
+    @property
+    def dllm_attention(self):
+        return self.primary.dllm_attention
 
     @classmethod
     def init_new(cls, creator: Callable[[], AttentionBackend]):
@@ -41,7 +68,7 @@ class TboAttnBackend(AttentionBackend):
 
     def init_forward_metadata_out_graph(
         self,
-        forward_batch: "ForwardBatch",
+        forward_batch: ForwardBatch,
         in_capture: bool = False,
     ):
         self.primary.init_forward_metadata_out_graph(
@@ -111,7 +138,12 @@ class TboAttnBackend(AttentionBackend):
                 forward_batch=child_fb_view, in_capture=False
             )
 
-    def init_forward_metadata_in_graph(self, forward_batch: "ForwardBatch"):
+    def shared_read_ends(self, fm: ForwardMode) -> SharedReadEnds:
+        return SharedReadEnds.max_of(
+            b.shared_read_ends(fm) for b in (self.primary, *self.children)
+        )
+
+    def init_forward_metadata_in_graph(self, forward_batch: ForwardBatch):
         self.primary.init_forward_metadata_in_graph(forward_batch=forward_batch)
         if not self._children_use_cuda_graph():
             return
@@ -125,7 +157,7 @@ class TboAttnBackend(AttentionBackend):
                         forward_batch=forward_batch_child
                     )
 
-    def init_forward_metadata(self, forward_batch: "ForwardBatch"):
+    def init_forward_metadata(self, forward_batch: ForwardBatch):
         self.primary.init_forward_metadata(forward_batch=forward_batch)
         if forward_batch.tbo_children is not None:
             for child, forward_batch_child in zip(
@@ -133,6 +165,15 @@ class TboAttnBackend(AttentionBackend):
             ):
                 if forward_batch_child.batch_size > 0:
                     child.init_forward_metadata(forward_batch=forward_batch_child)
+
+    def get_decode_graph_variants(
+        self, capture_forward_mode: ForwardMode, captured_req_width: int
+    ) -> Optional[AttentionGraphVariants]:
+        # Children read the same capture label;
+        # init_new builds them with the primary's creator.
+        return self.primary.get_decode_graph_variants(
+            capture_forward_mode, captured_req_width
+        )
 
     def init_cuda_graph_state(self, max_bs: int, max_num_tokens: int):
         self.primary.init_cuda_graph_state(max_bs=max_bs, max_num_tokens=max_num_tokens)
@@ -148,6 +189,10 @@ class TboAttnBackend(AttentionBackend):
             return
         for child in self.children:
             child.on_after_cuda_graph_warmup()
+
+    def validate_elastic_cuda_graph_recapture(self) -> None:
+        for backend in (self.primary, *self.children):
+            backend.validate_elastic_cuda_graph_recapture()
 
     def get_cuda_graph_seq_len_fill_value(self):
         ans = self.primary.get_cuda_graph_seq_len_fill_value()
@@ -166,8 +211,24 @@ class TboAttnBackend(AttentionBackend):
     def forward_decode(self, *args, **kwargs):
         return self.primary.forward_decode(*args, **kwargs)
 
-    def get_indexer_metadata(self, layer_id: int, forward_batch: "ForwardBatch"):
+    def get_indexer_metadata(self, layer_id: int, forward_batch: ForwardBatch):
         return self.primary.get_indexer_metadata(layer_id, forward_batch)
+
+    @property
+    def forward_metadata(self) -> Optional[object]:
+        # The base class's None default bypasses __getattr__. Unsplit forwards
+        # must expose the primary's live-row metadata to the model too.
+        return self.primary.forward_metadata
+
+    @forward_metadata.setter
+    def forward_metadata(self, metadata: Optional[object]) -> None:
+        self.primary.forward_metadata = metadata
+
+    @property
+    def verify_mask(self) -> Optional[VerifyMask]:
+        # Needs an explicit override: the base declares this as a property, so
+        # normal lookup succeeds with None and __getattr__ below never runs.
+        return self.primary.verify_mask
 
     def __getattr__(self, name):
         # Delegate backend-specific attributes/methods not explicitly wrapped
@@ -199,9 +260,9 @@ def _build_tbo_child_replay_fb_view(
     capture-time buffers are sliced per child, spec_info is split, and
     seq_lens_sum is recomputed from the sliced ``seq_lens_cpu``.
     """
-    assert (
-        getattr(fb_view, "encoder_lens", None) is None
-    ), "TBO replay split does not support encoder_lens yet"
+    assert getattr(fb_view, "encoder_lens", None) is None, (
+        "TBO replay split does not support encoder_lens yet"
+    )
     spec_info = getattr(fb_view, "spec_info", None)
     if spec_info is not None:
         start_seq = seq_slice.start or 0
@@ -218,9 +279,13 @@ def _build_tbo_child_replay_fb_view(
     child_seq_lens_cpu = fb_view.seq_lens_cpu[seq_slice]
     parent_input_ids = getattr(fb_view, "input_ids", None)
     parent_out_cache_loc = getattr(fb_view, "out_cache_loc", None)
+    plan = getattr(fb_view, "iteration_ids", None)
     return SimpleNamespace(
         batch_size=child_bs,
         forward_mode=fb_view.forward_mode,
+        # TBO is mutually exclusive with ragged verify; a parent layout would
+        # describe the full batch, not this child slice.
+        ragged_verify_layout=None,
         actual_forward_mode=getattr(
             fb_view, "actual_forward_mode", fb_view.forward_mode
         ),
@@ -237,5 +302,15 @@ def _build_tbo_child_replay_fb_view(
             if parent_out_cache_loc is not None
             else None
         ),
+        # Unified memory refuses two-batch overlap, so the plan's reads stay in
+        # `req_to_token`, which each child indexes at its own rows; each child
+        # writes its own tokens of the plan's window.
+        iteration_ids=plan,
+        iteration_cols=(
+            None
+            if plan is None
+            else plan.cols_slice(getattr(fb_view, "iteration_cols", None), tok_slice)
+        ),
         spec_info=child_spec_info,
+        max_seq_len_override=fb_view.max_seq_len_override,
     )

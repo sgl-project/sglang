@@ -1,18 +1,16 @@
 import unittest
+from contextlib import contextmanager
+from itertools import accumulate
 from types import SimpleNamespace
 from unittest.mock import patch
 
 import torch
 
 from sglang.srt.layers.cp.base import (
-    ContextParallelStrategyKind,
-    get_cp_strategy,
-    get_cp_strategy_kind,
     init_cp_strategy,
-    is_cp_enabled,
-    is_interleave,
-    is_zigzag,
 )
+from sglang.srt.layers.cp.bcg.interleave_bcg import InterleaveCPBCGInput
+from sglang.srt.layers.cp.interleave import InterleaveCPStrategy
 from sglang.srt.layers.cp.padding import (
     get_cp_padding_align_size,
     pad_local_rows,
@@ -20,16 +18,19 @@ from sglang.srt.layers.cp.padding import (
 )
 from sglang.srt.layers.cp.utils import (
     cp_split_before_forward,
-    enable_cp_v2,
-    is_cp_v2_active,
 )
 from sglang.srt.layers.cp.zigzag import ZigzagCPStrategy
-from sglang.srt.mem_cache.memory_pool import KVWriteLoc
-from sglang.srt.runtime_context import get_parallel
+from sglang.srt.model_executor.cuda_graph_config import Backend
+from sglang.srt.model_executor.forward_context import ForwardContext, forward_context
+from sglang.srt.model_executor.forward_mode import CaptureHiddenMode, ForwardMode
+from sglang.srt.model_executor.runner.prefill_cuda_graph_runner import (
+    PrefillCudaGraphRunner,
+)
+from sglang.srt.runtime_context import get_context, get_parallel
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
-register_cpu_ci(est_time=5, suite="base-a-test-cpu")
+register_cpu_ci(est_time=10, suite="base-a-test-cpu")
 
 
 class _ExtendMode:
@@ -46,72 +47,89 @@ class _FakeCPGroup:
         torch.cat(self.all_rank_tensors, dim=0, out=output)
 
 
-class TestCPStrategyUnit(CustomTestCase):
+class TestPrefillCPBCGReplay(CustomTestCase):
     def tearDown(self):
-        init_cp_strategy(SimpleNamespace(enable_prefill_cp=False))
+        init_cp_strategy(enable_prefill_cp=False, cp_size=1, cp_strategy="zigzag")
 
-    def test_strategy_kind_maps_cli_values(self):
-        self.assertEqual(ContextParallelStrategyKind.NONE.value, 0)
-        self.assertEqual(
-            ContextParallelStrategyKind.from_string("zigzag"),
-            ContextParallelStrategyKind.ZIGZAG,
-        )
-        self.assertEqual(
-            ContextParallelStrategyKind.from_string("interleave"),
-            ContextParallelStrategyKind.INTERLEAVE,
-        )
-        self.assertEqual(ContextParallelStrategyKind.ZIGZAG.cli_value, "zigzag")
-        self.assertEqual(ContextParallelStrategyKind.INTERLEAVE.cli_value, "interleave")
+    def _make_runner(self):
+        runner = PrefillCudaGraphRunner.__new__(PrefillCudaGraphRunner)
+        runner.model_runner = SimpleNamespace(model=SimpleNamespace(vision=None))
+        runner._is_full_backend = False
+        runner.enable_lora = False
+        runner._capture_chunked_prefix = False
+        runner.prefill_backend_name = Backend.TC_PIECEWISE
+        runner.has_mha_companion_layers = False
+        runner.capture_hidden_mode = CaptureHiddenMode.NULL
+        runner.capture_num_tokens = [2048, 2304]
+        runner.max_context_size = None
+        runner.max_seq_len = None
+        runner.max_num_tokens = 2304
+        runner.enable_cp_bcg_capture = True
+        return runner
 
-    def test_init_cp_strategy_binds_zigzag_strategy(self):
+    def _make_forward_batch(self):
+        return SimpleNamespace(
+            batch_size=3,
+            input_embeds=None,
+            replace_embeds=None,
+            mm_inputs=None,
+            contains_mm_inputs=lambda: False,
+            forward_mode=ForwardMode.EXTEND,
+            capture_hidden_mode=CaptureHiddenMode.NULL,
+            global_num_tokens_cpu=None,
+            return_logprob=False,
+            input_ids=list(range(2048)),
+            seq_lens_cpu=[1534, 161, 353],
+            extend_seq_lens_cpu=[1534, 161, 353],
+            extend_prefix_lens_cpu=[0, 0, 0],
+        )
+
+    def _enable_zigzag(self):
         init_cp_strategy(
-            SimpleNamespace(
-                enable_prefill_cp=True,
-                cp_strategy="zigzag",
-                attn_cp_size=4,
-            )
+            enable_prefill_cp=True,
+            cp_size=4,
+            cp_strategy="zigzag",
         )
 
-        self.assertTrue(is_cp_enabled())
-        self.assertTrue(is_zigzag())
-        self.assertFalse(is_interleave())
-        self.assertEqual(get_cp_strategy_kind(), ContextParallelStrategyKind.ZIGZAG)
-
-    def test_get_cp_strategy_is_initialized_under_cp_v1_and_cp_v2(self):
-        init_cp_strategy(
-            SimpleNamespace(
-                enable_prefill_cp=True,
-                cp_strategy="interleave",
-                attn_cp_size=4,
-            )
+    def test_interleave_replay_uses_total_tokens_across_requests(self):
+        """A captured token shape remains reusable when request boundaries change."""
+        runner = self._make_runner()
+        runner.prefill_cp_bcg_input = InterleaveCPBCGInput(
+            input_embeds=torch.empty(0),
+            positions=torch.empty(0),
+            bucket_local_tokens={2048: 512, 2304: 576},
         )
-
-        with patch(
-            "sglang.srt.environ.envs.SGLANG_ENABLE_CP_V2.get", return_value=False
-        ):
-            self.assertIsNotNone(get_cp_strategy())
-            self.assertTrue(is_cp_enabled())
-            self.assertTrue(is_interleave())
-
-        with patch(
-            "sglang.srt.environ.envs.SGLANG_ENABLE_CP_V2.get", return_value=True
-        ):
-            self.assertIsNotNone(get_cp_strategy())
+        batch = self._make_forward_batch()
+        init_cp_strategy(enable_prefill_cp=True, cp_size=4, cp_strategy="interleave")
+        for rank in range(4):
+            with (
+                self.subTest(rank=rank),
+                get_parallel().override(attn_cp_rank=rank, attn_cp_size=4),
+            ):
+                # Uneven request boundaries must not round each request up
+                # independently: interleave shards their concatenation.
+                self.assertEqual(
+                    runner.prefill_cp_bcg_input.required_local_tokens(
+                        batch.extend_seq_lens_cpu
+                    ),
+                    512,
+                )
+                self.assertTrue(runner.can_run_graph(batch))
+        with get_parallel().override(attn_cp_rank=0, attn_cp_size=4):
+            batch.extend_prefix_lens_cpu = [0, 1, 0]
+            self.assertTrue(runner.can_run_graph(batch))
 
 
 class TestCPZigzagStrategy(CustomTestCase):
     def setUp(self):
         init_cp_strategy(
-            SimpleNamespace(
-                enable_prefill_cp=True,
-                cp_strategy="zigzag",
-                attn_cp_size=4,
-                attention_backend="fa3",
-            )
+            enable_prefill_cp=True,
+            cp_size=4,
+            cp_strategy="zigzag",
         )
 
     def tearDown(self):
-        init_cp_strategy(SimpleNamespace(enable_prefill_cp=False))
+        init_cp_strategy(enable_prefill_cp=False, cp_size=1, cp_strategy="zigzag")
 
     def _metadata_for_rank(self, rank, *, cp_size, seq_lens, extend_seq_lens):
         strategy = ZigzagCPStrategy(cp_size=cp_size)
@@ -129,31 +147,6 @@ class TestCPZigzagStrategy(CustomTestCase):
             extend_seq_lens_cpu=extend_seq_lens,
             attn_cp_metadata=metadata,
         )
-
-    def test_enable_cp_v2_and_is_cp_v2_active(self):
-        active_batch = SimpleNamespace(
-            input_ids=torch.arange(8),
-            forward_mode=_ExtendMode(),
-            extend_seq_lens_cpu=[8],
-        )
-        inactive_batch = SimpleNamespace(
-            input_ids=torch.arange(7),
-            forward_mode=_ExtendMode(),
-            extend_seq_lens_cpu=[7],
-        )
-
-        with patch(
-            "sglang.srt.environ.envs.SGLANG_ENABLE_CP_V2.get", return_value=False
-        ):
-            self.assertFalse(enable_cp_v2())
-            self.assertFalse(is_cp_v2_active(active_batch))
-
-        with patch(
-            "sglang.srt.environ.envs.SGLANG_ENABLE_CP_V2.get", return_value=True
-        ):
-            self.assertTrue(enable_cp_v2())
-            self.assertTrue(is_cp_v2_active(active_batch))
-            self.assertFalse(is_cp_v2_active(inactive_batch))
 
     def _expected_metadata(self, *, rank, cp_size, seq_lens, extend_seq_lens):
         bs = len(extend_seq_lens)
@@ -266,6 +259,28 @@ class TestCPZigzagStrategy(CustomTestCase):
                 torch.tensor(expected["actual_seq_q_next_list"]).cumsum(dim=0).tolist()
             ),
         )
+        q_prev = expected["actual_seq_q_prev_list"]
+        q_next = expected["actual_seq_q_next_list"]
+        kv_prev = expected["kv_len_prev_list"]
+        kv_next = expected["kv_len_next_list"]
+        expected_tensors = {
+            "kv_len_prev_tensor": kv_prev,
+            "kv_len_next_tensor": kv_next,
+            "actual_seq_q_prev_tensor": q_prev,
+            "actual_seq_q_next_tensor": q_next,
+            "actual_seq_q_combined_tensor": q_prev + q_next,
+            "kv_len_combined_tensor": kv_prev + kv_next,
+            "cu_seqlens_kv_prev_tensor": [0] + list(accumulate(kv_prev)),
+            "cu_seqlens_kv_next_tensor": [0] + list(accumulate(kv_next)),
+            "cu_seqlens_q_combined_tensor": [0] + list(accumulate(q_prev + q_next)),
+            "cu_seqlens_kv_combined_tensor": [0] + list(accumulate(kv_prev + kv_next)),
+        }
+        for name, values in expected_tensors.items():
+            tensor = getattr(metadata, name)
+            self.assertEqual(tensor.dtype, torch.int32, name)
+            self.assertEqual(tensor.cpu().tolist(), values, name)
+            # Views of the shared upload buffer keep 16-byte alignment.
+            self.assertEqual(tensor.data_ptr() % 16, 0, name)
 
     def _padded_rank_tensors(self, x, *, cp_size, seq_lens, extend_seq_lens):
         per_rank = []
@@ -344,14 +359,11 @@ class TestCPZigzagStrategy(CustomTestCase):
 
             local_x = strategy.shard_hidden_states(x, fb)
             local_positions = strategy.shard_position_ids(positions, fb)
-            with patch(
-                "sglang.srt.environ.envs.SGLANG_ENABLE_CP_V2.get", return_value=True
-            ):
-                helper_x, helper_positions = cp_split_before_forward(
-                    x,
-                    positions,
-                    fb,
-                )
+            helper_x, helper_positions = cp_split_before_forward(
+                x,
+                positions,
+                fb,
+            )
 
             self.assertTrue(torch.equal(local_x, expected_x))
             self.assertTrue(torch.equal(local_positions, expected_positions))
@@ -432,17 +444,7 @@ class TestCPZigzagStrategy(CustomTestCase):
             max_rank_len=[7, 7],
         )
 
-        with (
-            get_parallel().override(attn_cp_size=cp_size),
-            patch(
-                "sglang.srt.layers.utils.cp_utils.is_prefill_cp_in_seq_split",
-                return_value=True,
-            ),
-            patch(
-                "sglang.srt.layers.attention.dsa.utils.is_dsa_prefill_cp_in_seq_split",
-                return_value=False,
-            ),
-        ):
+        with get_parallel().override(attn_cp_size=cp_size):
             align_size = get_cp_padding_align_size()
             pad_logical_token_to_physical(metadata)
 
@@ -463,86 +465,390 @@ class TestCPZigzagStrategy(CustomTestCase):
                 )
             )
 
-    def test_zigzag_materialize_full_kv_gathers_once_and_preserves_swa_location(self):
-        key = torch.arange(6).view(3, 2)
-        value = torch.arange(9).view(3, 3) + 10
-        local_kv = torch.cat([key, value], dim=-1)
-        cache_loc = torch.arange(3)
-        swa_loc = torch.arange(5) + 16
-        forward_batch = SimpleNamespace(
-            out_cache_loc=cache_loc,
-            encoder_out_cache_loc=torch.arange(3) + 32,
-        )
-        layer = SimpleNamespace(
-            is_cross_attention=False,
-            k_scale="key-scale",
-            v_scale="value-scale",
-        )
-        writes = []
-        pool = SimpleNamespace(set_kv_buffer=lambda *args: writes.append(args))
-        strategy = ZigzagCPStrategy(cp_size=2)
-
-        with (
-            patch.object(strategy, "gather_kv_cache", return_value=local_kv) as gather,
-            patch(
-                "sglang.srt.layers.cp.zigzag.get_token_to_kv_pool",
-                return_value=pool,
-            ),
+    def test_zigzag_combined_attention_matches_two_half_reference(self):
+        def reference_attention(
+            q,
+            cu_seqlens_q,
+            cache_seqlens,
+            cu_seqlens_kv,
+            *,
+            sequence_offset,
         ):
-            strategy.materialize_full_kv(forward_batch, layer, key, value, swa_loc)
+            outputs = []
+            for seq_id in range(cache_seqlens.numel()):
+                q_start = int(cu_seqlens_q[seq_id])
+                q_end = int(cu_seqlens_q[seq_id + 1])
+                q_seq = q[q_start:q_end]
+                q_len = q_end - q_start
+                kv_len = int(cache_seqlens[seq_id])
+                self.assertEqual(
+                    int(cu_seqlens_kv[seq_id + 1] - cu_seqlens_kv[seq_id]),
+                    kv_len,
+                )
 
-        gather.assert_called_once()
-        gathered_kv, gathered_forward_batch = gather.call_args.args
-        self.assertTrue(gathered_kv.is_contiguous())
-        self.assertTrue(torch.equal(gathered_kv, local_kv))
-        self.assertIs(gathered_forward_batch, forward_batch)
-        self.assertEqual(len(writes), 1)
-        written_layer, write_loc, written_key, written_value, k_scale, v_scale = writes[
-            0
-        ]
-        self.assertIs(written_layer, layer)
-        self.assertIsInstance(write_loc, KVWriteLoc)
-        self.assertIs(write_loc.loc, cache_loc)
-        self.assertTrue(torch.equal(write_loc.swa_loc, swa_loc[:3]))
-        self.assertTrue(written_key.is_contiguous())
-        self.assertTrue(written_value.is_contiguous())
-        self.assertTrue(torch.equal(written_key, key))
-        self.assertTrue(torch.equal(written_value, value))
-        self.assertEqual((k_scale, v_scale), ("key-scale", "value-scale"))
+                absolute_seq_id = sequence_offset + seq_id + 1
+                positions = torch.arange(kv_len, dtype=q.dtype)
+                k_seq = torch.stack(
+                    (
+                        positions / (kv_len + 1),
+                        torch.sin(positions + absolute_seq_id),
+                        torch.full_like(positions, absolute_seq_id / 10),
+                    ),
+                    dim=1,
+                )
+                v_seq = torch.stack(
+                    (
+                        torch.cos(positions + absolute_seq_id),
+                        positions / (absolute_seq_id + 1),
+                        torch.full_like(positions, absolute_seq_id),
+                    ),
+                    dim=1,
+                )
+                q_positions = kv_len - q_len + torch.arange(q_len)
+                allowed = torch.arange(kv_len)[None, :] <= q_positions[:, None]
+                scores = q_seq @ k_seq.T / q.shape[-1] ** 0.5
+                outputs.append(
+                    torch.softmax(scores.masked_fill(~allowed, -torch.inf), dim=-1)
+                    @ v_seq
+                )
+            return torch.cat(outputs, dim=0)
 
-    def test_zigzag_attention_dispatch_runs_prev_then_next(self):
-        cp_size = 2
+        cp_size = 4
+        seq_lens = [19, 27]
+        extend_seq_lens = [11, 13]
+        for rank in range(cp_size):
+            with self.subTest(rank=rank):
+                metadata = self._metadata_for_rank(
+                    rank,
+                    cp_size=cp_size,
+                    seq_lens=seq_lens,
+                    extend_seq_lens=extend_seq_lens,
+                )
+                logical_tokens = (
+                    metadata.total_q_prev_tokens + metadata.total_q_next_tokens
+                )
+                q = torch.linspace(
+                    -0.75,
+                    0.75,
+                    steps=logical_tokens * 3,
+                    dtype=torch.float32,
+                ).view(logical_tokens, 3)
+                q_prev = q[: metadata.total_q_prev_tokens]
+                q_next = q[metadata.total_q_prev_tokens :]
+
+                two_half_out = torch.cat(
+                    (
+                        reference_attention(
+                            q_prev,
+                            metadata.cu_seqlens_q_prev_tensor,
+                            metadata.kv_len_prev_tensor,
+                            metadata.cu_seqlens_kv_prev_tensor,
+                            sequence_offset=0,
+                        ),
+                        reference_attention(
+                            q_next,
+                            metadata.cu_seqlens_q_next_tensor,
+                            metadata.kv_len_next_tensor,
+                            metadata.cu_seqlens_kv_next_tensor,
+                            sequence_offset=metadata.bs,
+                        ),
+                    ),
+                    dim=0,
+                )
+                combined_out = reference_attention(
+                    q,
+                    metadata.cu_seqlens_q_combined_tensor,
+                    metadata.kv_len_combined_tensor,
+                    metadata.cu_seqlens_kv_combined_tensor,
+                    sequence_offset=0,
+                )
+
+                torch.testing.assert_close(
+                    combined_out, two_half_out, atol=1e-5, rtol=1e-5
+                )
+
+    def _can_apply_with_backend(self, attention_backend, backend):
+        strategy = ZigzagCPStrategy(cp_size=2)
+        fb = SimpleNamespace(forward_mode=_ExtendMode(), extend_seq_lens_cpu=[8])
+        with (
+            get_context().override_server_args(attention_backend=attention_backend),
+            forward_context(ForwardContext(attn_backend=backend)),
+        ):
+            return strategy.can_apply(8, fb), strategy.can_apply(8, fb)
+
+
+class TestCPInterleaveStrategy(CustomTestCase):
+    def setUp(self):
+        init_cp_strategy(
+            enable_prefill_cp=True,
+            cp_size=4,
+            cp_strategy="interleave",
+        )
+
+    def tearDown(self):
+        init_cp_strategy(enable_prefill_cp=False, cp_size=1, cp_strategy="zigzag")
+
+    def _metadata_for_rank(self, rank, *, cp_size, seq_lens, extend_seq_lens):
+        strategy = InterleaveCPStrategy(cp_size=cp_size)
+        with get_parallel().override(attn_cp_rank=rank, attn_cp_size=cp_size):
+            return strategy.build_metadata(
+                num_tokens=sum(extend_seq_lens),
+                seqs_len=seq_lens,
+                extend_seqs_len=extend_seq_lens,
+            )
+
+    def _forward_batch(self, metadata, extend_seq_lens):
+        return SimpleNamespace(
+            input_ids=torch.arange(sum(extend_seq_lens)),
+            forward_mode=_ExtendMode(),
+            extend_seq_lens_cpu=extend_seq_lens,
+            attn_cp_metadata=metadata,
+        )
+
+    def _rank_tensors(self, x, *, cp_size, seq_lens, extend_seq_lens):
+        per_rank = []
+        metas = []
+        with self._patch_legacy_interleave_mode():
+            for rank in range(cp_size):
+                metadata = self._metadata_for_rank(
+                    rank,
+                    cp_size=cp_size,
+                    seq_lens=seq_lens,
+                    extend_seq_lens=extend_seq_lens,
+                )
+                metas.append(metadata)
+                fb = self._forward_batch(metadata, extend_seq_lens)
+                strategy = InterleaveCPStrategy(cp_size=cp_size)
+                with get_parallel().override(attn_cp_rank=rank, attn_cp_size=cp_size):
+                    per_rank.append(strategy.shard_hidden_states(x, fb))
+        return metas, per_rank
+
+    @contextmanager
+    def _patch_legacy_interleave_mode(self):
+        with patch(
+            "sglang.srt.layers.attention.dsa.utils.is_dsa_prefill_cp_interleave",
+            return_value=True,
+        ):
+            yield
+
+    @contextmanager
+    def _patch_interleave_all_gather(self, rank_tensors):
+        def all_gather(output, input_tensor):
+            del input_tensor
+            torch.cat(rank_tensors, dim=0, out=output)
+
+        patchers = (
+            patch(
+                "sglang.srt.layers.cp.interleave.attn_cp_all_gather_into_tensor",
+                side_effect=all_gather,
+            ),
+            patch(
+                "sglang.srt.layers.cp.interleave.is_allocation_symmetric",
+                return_value=False,
+            ),
+            patch(
+                "sglang.srt.layers.cp.interleave.use_symmetric_memory",
+                return_value=torch.no_grad(),
+            ),
+            patch(
+                "sglang.srt.layers.attention.dsa.utils.is_dsa_prefill_cp_interleave",
+                return_value=True,
+            ),
+        )
+        with (
+            patchers[0],
+            patchers[1],
+            patchers[2],
+            patchers[3],
+            get_parallel().override(attn_cp_group=object()),
+        ):
+            yield
+
+    def test_interleave_shards_hidden_states_and_position_ids(self):
+        cp_size = 4
         seq_lens = [8]
         extend_seq_lens = [8]
-        metadata = self._metadata_for_rank(
-            0,
+        x = torch.arange(sum(extend_seq_lens) * 2).view(sum(extend_seq_lens), 2)
+        positions = torch.arange(sum(extend_seq_lens))
+
+        for rank in range(cp_size):
+            metadata = self._metadata_for_rank(
+                rank,
+                cp_size=cp_size,
+                seq_lens=seq_lens,
+                extend_seq_lens=extend_seq_lens,
+            )
+            fb = self._forward_batch(metadata, extend_seq_lens)
+            strategy = InterleaveCPStrategy(cp_size=cp_size)
+            expected_x = x[rank::cp_size]
+            expected_positions = positions[rank::cp_size]
+
+            with (
+                get_parallel().override(
+                    attn_cp_rank=rank,
+                    attn_cp_size=cp_size,
+                ),
+                self._patch_legacy_interleave_mode(),
+            ):
+                local_x = strategy.shard_hidden_states(x, fb)
+                local_positions = strategy.shard_position_ids(positions, fb)
+
+                helper_x, helper_positions = cp_split_before_forward(
+                    x,
+                    positions,
+                    fb,
+                )
+
+            self.assertTrue(torch.equal(local_x, expected_x))
+            self.assertTrue(torch.equal(local_positions, expected_positions))
+            self.assertTrue(torch.equal(helper_x, expected_x))
+            self.assertTrue(torch.equal(helper_positions, expected_positions))
+
+    def test_interleave_padding_preserves_shard_and_gather(self):
+        cp_size = 4
+        total_tokens = 10
+        x = torch.arange(total_tokens * 2).view(total_tokens, 2)
+        rank_tensors = []
+        metas = []
+
+        for rank in range(cp_size):
+            metadata = self._metadata_for_rank(
+                rank,
+                cp_size=cp_size,
+                seq_lens=[total_tokens],
+                extend_seq_lens=[total_tokens],
+            )
+            with patch(
+                "sglang.srt.layers.cp.padding.get_cp_padding_align_size",
+                return_value=4,
+            ):
+                pad_logical_token_to_physical(metadata)
+            fb = self._forward_batch(metadata, [total_tokens])
+            with get_parallel().override(attn_cp_rank=rank, attn_cp_size=cp_size):
+                local_x = InterleaveCPStrategy(cp_size=cp_size).shard_hidden_states(
+                    x, fb
+                )
+
+            logical_len = metadata.per_rank_logical_token[rank]
+            self.assertEqual(local_x.shape[0], 4)
+            self.assertTrue(torch.equal(local_x[:logical_len], x[rank::cp_size]))
+            self.assertTrue(torch.count_nonzero(local_x[logical_len:]) == 0)
+            metas.append(metadata)
+            rank_tensors.append(local_x)
+
+        for rank in range(cp_size):
+            fb = self._forward_batch(metas[rank], [total_tokens])
+            with (
+                get_parallel().override(
+                    attn_cp_rank=rank,
+                    attn_cp_size=cp_size,
+                ),
+                self._patch_interleave_all_gather(rank_tensors),
+            ):
+                gathered = InterleaveCPStrategy(cp_size=cp_size).gather_hidden_states(
+                    rank_tensors[rank], fb, stream=None
+                )
+
+            self.assertTrue(torch.equal(gathered, x))
+
+    def test_interleave_gathers_hidden_states_to_original_order(self):
+        cp_size = 4
+        seq_lens = [10]
+        extend_seq_lens = [10]
+        x = torch.arange(sum(extend_seq_lens) * 2).view(sum(extend_seq_lens), 2)
+        metas, rank_tensors = self._rank_tensors(
+            x,
             cp_size=cp_size,
             seq_lens=seq_lens,
             extend_seq_lens=extend_seq_lens,
         )
-        fb = SimpleNamespace(attn_cp_metadata=metadata)
-        q = torch.arange(4 * 2).view(4, 2)
-        calls = []
+        max_rank_len = max(t.shape[0] for t in rank_tensors)
+        padded_rank_tensors = []
+        for tensor in rank_tensors:
+            if tensor.shape[0] < max_rank_len:
+                padded = tensor.new_zeros((max_rank_len, *tensor.shape[1:]))
+                padded[: tensor.shape[0]] = tensor
+                padded_rank_tensors.append(padded)
+            else:
+                padded_rank_tensors.append(tensor)
 
-        def attn_fn(q_chunk, cu_seqlens_q, cache_seqlens, max_seqlen_q):
-            calls.append(
-                (
-                    q_chunk.clone(),
-                    cu_seqlens_q.clone(),
-                    cache_seqlens.clone(),
-                    max_seqlen_q,
+        for rank in range(cp_size):
+            fb = self._forward_batch(metas[rank], extend_seq_lens)
+            with (
+                get_parallel().override(
+                    attn_cp_rank=rank,
+                    attn_cp_size=cp_size,
+                ),
+                self._patch_interleave_all_gather(padded_rank_tensors),
+            ):
+                gathered = InterleaveCPStrategy(cp_size=cp_size).gather_hidden_states(
+                    rank_tensors[rank], fb, stream=None
                 )
-            )
-            return q_chunk + 100
 
-        out = ZigzagCPStrategy(cp_size=cp_size).run_attention(
-            q, fb, device=torch.device("cpu"), attn_fn=attn_fn
+            self.assertTrue(torch.equal(gathered, x))
+
+    def test_interleave_gathers_kv_cache_to_original_order(self):
+        cp_size = 4
+        seq_lens = [8]
+        extend_seq_lens = [8]
+        kv = torch.arange(sum(extend_seq_lens) * 2 * 3).view(sum(extend_seq_lens), 2, 3)
+        metas, rank_tensors = self._rank_tensors(
+            kv,
+            cp_size=cp_size,
+            seq_lens=seq_lens,
+            extend_seq_lens=extend_seq_lens,
         )
 
-        self.assertEqual(len(calls), 2)
-        self.assertTrue(torch.equal(calls[0][0], q[:2]))
-        self.assertTrue(torch.equal(calls[1][0], q[2:]))
-        self.assertTrue(torch.equal(out, q + 100))
+        for rank in range(cp_size):
+            fb = self._forward_batch(metas[rank], extend_seq_lens)
+            with (
+                get_parallel().override(
+                    attn_cp_rank=rank,
+                    attn_cp_size=cp_size,
+                ),
+                self._patch_interleave_all_gather(rank_tensors),
+            ):
+                gathered = InterleaveCPStrategy(cp_size=cp_size).gather_kv_cache(
+                    rank_tensors[rank], fb, stream=None
+                )
+
+            self.assertTrue(torch.equal(gathered, kv))
+
+    def test_interleave_materializes_full_mla_kv(self):
+        strategy = InterleaveCPStrategy(cp_size=2)
+        forward_batch = SimpleNamespace()
+        layer = object()
+        k_nope = torch.arange(6).view(2, 1, 3)
+        k_rope = torch.arange(4).view(2, 1, 2) + 10
+        full_latent = torch.arange(20).view(4, 5)
+
+        with (
+            patch.object(
+                strategy,
+                "gather_kv_cache",
+                return_value=full_latent,
+            ) as gather,
+            patch(
+                "sglang.srt.layers.cp.interleave.torch.cuda.current_stream",
+                return_value=None,
+            ),
+        ):
+            full_k_nope, full_k_rope = strategy.materialize_full_mla_kv(
+                forward_batch,
+                layer,
+                k_nope,
+                k_rope,
+            )
+
+        gather.assert_called_once()
+        packed_kv, gathered_forward_batch, stream = gather.call_args.args
+        self.assertTrue(
+            torch.equal(packed_kv, torch.cat([k_nope, k_rope], dim=-1).squeeze(1))
+        )
+        self.assertIs(gathered_forward_batch, forward_batch)
+        self.assertIsNone(stream)
+        self.assertTrue(torch.equal(full_k_nope, full_latent[:, :3].unsqueeze(1)))
+        self.assertTrue(torch.equal(full_k_rope, full_latent[:, 3:].unsqueeze(1)))
 
 
 if __name__ == "__main__":

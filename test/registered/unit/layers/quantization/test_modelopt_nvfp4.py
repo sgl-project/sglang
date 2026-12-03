@@ -1,13 +1,19 @@
 import unittest
 
 import torch
+import torch.nn as nn
 
 from sglang.srt.layers.linear import MergedColumnParallelLinear, QKVParallelLinear
 from sglang.srt.layers.parameter import PerTensorScaleParameter
+from sglang.srt.layers.quantization.modelopt_quant import (
+    ModelOptFp4Config,
+    ModelOptFp4LinearMethod,
+)
+from sglang.srt.model_loader.weight_utils import default_weight_loader
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
-register_cpu_ci(est_time=5, suite="base-a-test-cpu")
+register_cpu_ci(est_time=10, suite="base-a-test-cpu")
 
 
 class TestModelOptNvfp4(CustomTestCase):
@@ -16,8 +22,7 @@ class TestModelOptNvfp4(CustomTestCase):
             input_size=16,
             output_sizes=[16, 16],
             bias=False,
-            tp_rank=0,
-            tp_size=1,
+            parallel_group="replicated",
         )
 
     def _make_qkv_layer(self):
@@ -27,8 +32,7 @@ class TestModelOptNvfp4(CustomTestCase):
             total_num_heads=2,
             total_num_kv_heads=2,
             bias=False,
-            tp_rank=0,
-            tp_size=1,
+            parallel_group="replicated",
         )
 
     def test_fused_scalar_scale_load_fills_all_logical_slots(self):
@@ -52,17 +56,6 @@ class TestModelOptNvfp4(CustomTestCase):
         with self.assertRaisesRegex(ValueError, "Expected scalar scale"):
             layer.weight_loader_v2(scale, torch.tensor([0.25, 0.5]))
 
-    def test_fused_qkv_scalar_scale_load_fills_all_logical_slots(self):
-        layer = self._make_qkv_layer()
-        scale = PerTensorScaleParameter(
-            data=torch.empty(3, dtype=torch.float32),
-            weight_loader=layer.weight_loader_v2,
-        )
-
-        layer.weight_loader_v2(scale, torch.tensor(0.125, dtype=torch.float32))
-
-        torch.testing.assert_close(scale, torch.tensor([0.125, 0.125, 0.125]))
-
     def test_explicit_shard_scale_loads_stay_independent(self):
         layer = self._make_layer()
         scale = PerTensorScaleParameter(
@@ -74,6 +67,49 @@ class TestModelOptNvfp4(CustomTestCase):
         layer.weight_loader_v2(scale, torch.tensor(0.5, dtype=torch.float32), 1)
 
         torch.testing.assert_close(scale, torch.tensor([0.25, 0.5]))
+
+    def test_missing_input_scale_defaults_to_one_and_checkpoint_overwrites(self):
+        config = ModelOptFp4Config(
+            is_checkpoint_nvfp4_serialized=True,
+            group_size=16,
+            use_per_token_activation=False,
+        )
+        layer = nn.Module()
+        ModelOptFp4LinearMethod(config).create_weights(
+            layer,
+            input_size_per_partition=16,
+            output_partition_sizes=[16],
+            input_size=16,
+            output_size=16,
+            params_dtype=torch.bfloat16,
+            weight_loader=default_weight_loader,
+        )
+
+        torch.testing.assert_close(layer.input_scale, torch.ones(1))
+        default_weight_loader(layer.input_scale, torch.tensor(0.25))
+        torch.testing.assert_close(layer.input_scale, torch.tensor([0.25]))
+
+    def test_shared_expert_fusion_requires_matching_fp4_precision(self):
+        quantized_shared = ModelOptFp4Config(
+            is_checkpoint_nvfp4_serialized=True,
+            group_size=16,
+        )
+        bf16_shared = ModelOptFp4Config(
+            is_checkpoint_nvfp4_serialized=True,
+            group_size=16,
+            exclude_modules=["model.layers.*.mlp.shared_experts*"],
+        )
+
+        gate_only_bf16 = ModelOptFp4Config(
+            is_checkpoint_nvfp4_serialized=True,
+            group_size=16,
+            exclude_modules=["model.layers.*.mlp.shared_expert_gate"],
+        )
+
+        self.assertTrue(quantized_shared.can_fuse_shared_expert())
+        self.assertFalse(bf16_shared.can_fuse_shared_expert())
+        # Only the gate is BF16 (Qwen3-Next NVFP4): the FP4 body still fuses.
+        self.assertTrue(gate_only_bf16.can_fuse_shared_expert())
 
 
 if __name__ == "__main__":

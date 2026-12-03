@@ -5,12 +5,9 @@ import os
 import tempfile
 import unittest
 from types import SimpleNamespace
-from unittest import mock
 
 import msgspec.msgpack
 
-from sglang.srt.entrypoints import v1_loads
-from sglang.srt.entrypoints.v1_loads import get_loads
 from sglang.srt.managers.load_snapshot import (
     HEADER_STRUCT,
     MAGIC,
@@ -31,7 +28,7 @@ from sglang.test.test_utils import CustomTestCase, maybe_stub_sgl_kernel
 maybe_stub_sgl_kernel()
 
 
-register_cpu_ci(est_time=10, suite="base-a-test-cpu")
+register_cpu_ci(est_time=11, suite="base-a-test-cpu")
 
 
 def _temp_path() -> str:
@@ -47,7 +44,6 @@ class _FakeTokenizerManager(TokenizerControlMixin):
         self.elastic_worker_count = dp_size
         self.server_args = SimpleNamespace(
             dp_size=dp_size,
-            enable_dp_attention=False,
             nnodes=1,
         )
 
@@ -55,55 +51,23 @@ class _FakeTokenizerManager(TokenizerControlMixin):
         pass
 
 
-class _FakeHttpTokenizerManager:
-    metrics_collector = None
-
-    def __init__(self, loads):
-        self.loads = loads
-
-    async def get_loads(self, include=None, dp_rank=None):
-        results = []
-        for load in self.loads:
-            if dp_rank is not None and load.dp_rank != dp_rank:
-                continue
-            results.append(load)
-        return results
-
-
-class TestLoadsResponse(CustomTestCase):
-    def test_response_omits_server_side_aggregate_and_redundant_fields(self):
-        manager = _FakeHttpTokenizerManager(
-            [
-                LoadSnapshot(
-                    dp_rank=0,
-                    num_running_reqs=3,
-                    num_waiting_reqs=2,
-                    num_total_tokens=256,
-                )
-            ]
+class TestLoadsStorageCounters(CustomTestCase):
+    def test_counters_survive_the_msgpack_slot(self):
+        snapshot = LoadSnapshot(
+            dp_rank=0,
+            total_storage_prefetch_hit_tokens=7,
+            total_storage_prefetch_unfulfilled_tokens={"storage_transfer": 1},
         )
-
-        response = asyncio.run(get_loads(tokenizer_manager=manager))
-
-        self.assertNotIn("dp_rank_count", response)
-        self.assertNotIn("aggregate", response)
-        self.assertEqual(len(response["loads"]), 1)
-        self.assertNotIn("num_total_reqs", response["loads"][0])
-        self.assertEqual(response["loads"][0]["num_running_reqs"], 3)
-        self.assertEqual(response["loads"][0]["num_waiting_reqs"], 2)
-
-
-class TestLoadsAcceleratorField(CustomTestCase):
-    def test_accelerator_reported_in_json(self):
-        """Guards the response contract: the JSON envelope carries an
-        "accelerator" field with the detected device name."""
-        manager = _FakeHttpTokenizerManager([LoadSnapshot(dp_rank=0)])
-
-        with mock.patch.object(
-            v1_loads, "_accelerator_name", return_value="NVIDIA GB300"
-        ):
-            response = asyncio.run(get_loads(tokenizer_manager=manager))
-            self.assertEqual(response["accelerator"], "NVIDIA GB300")
+        decoded = msgspec.msgpack.decode(
+            msgspec.msgpack.encode(snapshot), type=LoadSnapshot
+        )
+        self.assertEqual(decoded, snapshot)
+        self.assertEqual(
+            msgspec.msgpack.decode(
+                msgspec.msgpack.encode(LoadSnapshot()), type=LoadSnapshot
+            ).total_storage_prefetch_unfulfilled_tokens,
+            None,
+        )
 
 
 class TestGetLoads(CustomTestCase):
@@ -171,7 +135,9 @@ class TestGetLoads(CustomTestCase):
                     disaggregation=DisaggregationMetrics(
                         mode="decode", decode_transfer_queue_reqs=4
                     ),
-                    queues=QueueMetrics(waiting=2, grammar=1, paused=0, retracted=3),
+                    queues=QueueMetrics(
+                        waiting=2, grammar=1, paused=0, retracted=3, prealloc_ready=1
+                    ),
                 )
             )
 

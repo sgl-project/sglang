@@ -112,14 +112,14 @@ jobs:
           VERSION=$(echo "$BRANCH_NAME" | sed 's/release\///')
 
           # Update git clone version references in docs
-          sed -i "s/git clone -b v[0-9]\+\.[0-9]\+\.[0-9]\+\.\?post\?[0-9]*/git clone -b $VERSION/" docs_new/docs/get-started/install.mdx
-          sed -i "s/git clone -b v[0-9]\+\.[0-9]\+\.[0-9]\+\.\?post\?[0-9]*/git clone -b $VERSION/" docs_new/docs/hardware-platforms/amd_gpu.mdx
+          sed -i "s/git clone -b v[0-9]\+\.[0-9]\+\.[0-9]\+\.\?post\?[0-9]*/git clone -b $VERSION/" docs/docs/get-started/install.mdx
+          sed -i "s/git clone -b v[0-9]\+\.[0-9]\+\.[0-9]\+\.\?post\?[0-9]*/git clone -b $VERSION/" docs/docs/hardware-platforms/amd_gpu.mdx
 
           # Check if any changes were made
           if git diff --quiet; then
             echo "No version references needed updating"
           else
-            git add docs_new/docs/get-started/install.mdx docs_new/docs/hardware-platforms/amd_gpu.mdx
+            git add docs/docs/get-started/install.mdx docs/docs/hardware-platforms/amd_gpu.mdx
             git commit -m "docs: update version references to $VERSION"
             echo "Updated version references to $VERSION"
           fi
@@ -165,6 +165,13 @@ jobs:
 
   run-pr-tests-nvidia:
     needs: cut-release-branch
+    # What pr-test.yml asks for (statuses: read for its gate).
+    permissions:
+      actions: write
+      contents: read
+      issues: read
+      pull-requests: read
+      statuses: read
     uses: ./.github/workflows/pr-test.yml
     with:
       git_ref: ${{ needs.cut-release-branch.outputs.branch_name }}
@@ -177,6 +184,7 @@ jobs:
     uses: ./.github/workflows/pr-test-amd.yml
     with:
       ref: ${{ needs.cut-release-branch.outputs.branch_name }}
+      rocm_version: rocm10
       run_all_tests: true
     secrets: inherit
 
@@ -204,11 +212,35 @@ jobs:
       run_all_tests: true
     secrets: inherit
 
+  run-pr-tests-arm64:
+    needs: cut-release-branch
+    uses: ./.github/workflows/pr-test-arm64.yml
+    with:
+      ref: ${{ needs.cut-release-branch.outputs.branch_name }}
+      run_all_tests: true
+    secrets: inherit
+
+  run-pr-tests-musa:
+    needs: cut-release-branch
+    uses: ./.github/workflows/pr-test-musa.yml
+    with:
+      ref: ${{ needs.cut-release-branch.outputs.branch_name }}
+      run_all_tests: true
+    secrets: inherit
+
+  run-pr-tests-ppu:
+    needs: cut-release-branch
+    uses: ./.github/workflows/pr-test-ppu.yml
+    with:
+      ref: ${{ needs.cut-release-branch.outputs.branch_name }}
+      run_all_tests: true
+    secrets: inherit
+
   run-nightly-tests-nvidia:
     needs: cut-release-branch
     uses: ./.github/workflows/nightly-test-nvidia.yml
     with:
-      ref: ${{ needs.cut-release-branch.outputs.branch_name }}
+      git_ref: ${{ needs.cut-release-branch.outputs.branch_name }}
     secrets: inherit
 
   run-nightly-tests-amd:
@@ -216,6 +248,7 @@ jobs:
     uses: ./.github/workflows/nightly-test-amd.yml
     with:
       ref: ${{ needs.cut-release-branch.outputs.branch_name }}
+      rocm_version: rocm10
     secrets: inherit
 
   run-nightly-tests-npu:
@@ -230,4 +263,32 @@ jobs:
     uses: ./.github/workflows/nightly-test-intel.yml
     with:
       ref: ${{ needs.cut-release-branch.outputs.branch_name }}
+    secrets: inherit
+
+  run-nightly-tests-intel-wheel:
+    needs: cut-release-branch
+    uses: ./.github/workflows/nightly-test-intel-wheel.yml
+    with:
+      ref: ${{ needs.cut-release-branch.outputs.branch_name }}
+    secrets: inherit
+
+  run-nightly-tests-musa:
+    needs: cut-release-branch
+    uses: ./.github/workflows/nightly-test-musa.yml
+    with:
+      ref: ${{ needs.cut-release-branch.outputs.branch_name }}
+    secrets: inherit
+
+  run-weekly-tests-nvidia:
+    needs: cut-release-branch
+    uses: ./.github/workflows/weekly-test-nvidia.yml
+    with:
+      git_ref: ${{ needs.cut-release-branch.outputs.branch_name }}
+    secrets: inherit
+
+  run-weekly-tests-cpu:
+    needs: cut-release-branch
+    uses: ./.github/workflows/weekly-test-cpu.yml
+    with:
+      git_ref: ${{ needs.cut-release-branch.outputs.branch_name }}
     secrets: inherit

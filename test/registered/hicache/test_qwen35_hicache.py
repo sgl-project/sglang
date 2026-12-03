@@ -9,20 +9,17 @@ import zmq
 from msgspec.msgpack import Decoder
 
 from sglang.srt.disaggregation.kv_events import BlockStored, KVEventBatch
-from sglang.srt.utils import kill_process_tree
 from sglang.test.ci.ci_register import register_cuda_ci
-
-# This eval harness applies the chat_template, which is critical for qwen3.5
-# to get good accuracy on gsm8k
-from sglang.test.run_eval import run_eval
+from sglang.test.sgl_eval_utils import run_sgl_eval
 from sglang.test.test_utils import (
     DEFAULT_TIMEOUT_FOR_SERVER_LAUNCH,
     DEFAULT_URL_FOR_TEST,
     CustomTestCase,
     popen_launch_server,
+    terminate_and_kill_process_tree,
 )
 
-register_cuda_ci(est_time=540, stage="extra-b", runner_config="4-gpu-h100")
+register_cuda_ci(est_time=306, stage="extra-b", runner_config="4-gpu-h100")
 
 QWEN35_27B_MODEL = "Qwen/Qwen3.5-27B"
 ACC_THRESHOLDS = {QWEN35_27B_MODEL: {"gsm8k": 0.8}}
@@ -35,6 +32,7 @@ class TestQwen35WithHiCache(CustomTestCase):
         cls.base_url = DEFAULT_URL_FOR_TEST
         cls.storage_dir = tempfile.mkdtemp(prefix="qwen35-hicache-")
         env = {
+            "SGLANG_ENABLE_RANK_CONSENSUS_CHECKER": "1",
             "SGLANG_HICACHE_FILE_BACKEND_STORAGE_DIR": cls.storage_dir,
         }
         cls.process = popen_launch_server(
@@ -51,12 +49,23 @@ class TestQwen35WithHiCache(CustomTestCase):
                 "120000",
                 "--chunked-prefill-size",
                 "2048",
-                "--mamba-scheduler-strategy",
+                "--mamba-radix-cache-strategy",
                 "extra_buffer",
                 "--mamba-track-interval",
                 "128",
+                # Avoid a separate storage file for every KV token.
+                "--page-size",
+                "128",
                 "--mamba-ssm-dtype",
                 "bfloat16",
+                "--speculative-algorithm",
+                "NEXTN",
+                "--speculative-num-steps",
+                "3",
+                "--speculative-eagle-topk",
+                "1",
+                "--speculative-num-draft-tokens",
+                "4",
                 "--max-running-requests",
                 "128",
                 "--reasoning-parser",
@@ -85,26 +94,27 @@ class TestQwen35WithHiCache(CustomTestCase):
 
     @classmethod
     def tearDownClass(cls):
-        kill_process_tree(cls.process.pid)
+        terminate_and_kill_process_tree(cls.process)
         shutil.rmtree(cls.storage_dir, ignore_errors=True)
 
     def _run_gsm8k(self):
         args = SimpleNamespace(
             model=self.model,
             eval_name="gsm8k",
-            num_shots=5,
             num_examples=100,
             max_tokens=16000,
             num_threads=50,
             repeat=1,
-            temperature=0.6,
+            temperature=1.0,
+            presence_penalty=1.5,
             top_p=0.95,
             top_k=20,
+            chat_template_kwargs={"enable_thinking": True},
             base_url=self.base_url,
-            host="http://127.0.0.1",
+            host="127.0.0.1",
             port=int(self.base_url.split(":")[-1]),
         )
-        return run_eval(args)
+        return run_sgl_eval(args)
 
     def test_gsm8k(self):
         first_metrics = self._run_gsm8k()

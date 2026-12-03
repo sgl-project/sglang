@@ -192,6 +192,85 @@ def test_sparse_mla_q8kv8_prefill_corner_cases(
     _run_and_check(d_qk, with_sink, s_q=s_q, topk=topk, s_kv=s_kv)
 
 
+# topk_length WITHOUT attn_sink (the production early-exit path of the
+# flashmla_sparse_q8 backend): rows with a trailing -1 pad run must
+# be BITWISE identical to the full-topk dispatch that masks those pads, and
+# must match the fp32 reference on the truncated index range.
+@pytest.mark.skipif(
+    not _sm90_available(), reason="Q8KV8 sparse prefill requires SM90 CUDA"
+)
+@pytest.mark.parametrize(
+    "d_qk,s_q,topk,s_kv",
+    [
+        (576, 8, TOPK, S_KV),
+        (576, 65, 256, 592),
+        (512, 8, TOPK, S_KV),
+    ],
+)
+def test_sparse_mla_q8kv8_prefill_topk_length_only(
+    d_qk: int, s_q: int, topk: int, s_kv: int
+):
+    from sglang.kernels.ops.attention.sparse_mla_q8kv8_prefill_sm90 import (
+        sparse_mla_q8kv8_prefill_fwd,
+    )
+
+    q, kv, indices, sm_scale, q_scale, kv_scale, _, _ = _make_case(
+        d_qk, False, s_q=s_q, topk=topk, s_kv=s_kv
+    )
+    # Trailing pad runs of varying size, including a 1-valid-entry row (the
+    # production clamp(min=1) floor) and full rows.
+    lengths = [
+        topk if i % 3 == 0 else (1 if i % 3 == 1 else max(topk - 32, topk // 2))
+        for i in range(s_q)
+    ]
+    topk_length = torch.tensor(lengths, dtype=torch.int32, device="cuda")
+    for q_idx, valid_topk in enumerate(lengths):
+        if valid_topk < topk:
+            indices[q_idx, 0, valid_topk:] = -1
+
+    out, max_logits, lse = sparse_mla_q8kv8_prefill_fwd(
+        q=q,
+        kv=kv,
+        indices=indices,
+        sm_scale=sm_scale,
+        q_scale=q_scale,
+        kv_scale=kv_scale,
+        d_v=D_V,
+        attn_sink=None,
+        topk_length=topk_length,
+    )
+    out_full, max_logits_full, lse_full = sparse_mla_q8kv8_prefill_fwd(
+        q=q,
+        kv=kv,
+        indices=indices,
+        sm_scale=sm_scale,
+        q_scale=q_scale,
+        kv_scale=kv_scale,
+        d_v=D_V,
+        attn_sink=None,
+        topk_length=None,
+    )
+    torch.cuda.synchronize()
+
+    assert torch.equal(out, out_full)
+    assert torch.equal(max_logits, max_logits_full)
+    assert torch.equal(lse, lse_full)
+
+    ref, ref_max_logits, ref_lse = _torch_sparse_attention_ref(
+        q=q,
+        kv=kv,
+        indices=indices,
+        sm_scale=sm_scale,
+        q_scale=q_scale,
+        kv_scale=kv_scale,
+        attn_sink=None,
+        topk_length=topk_length,
+    )
+    torch.testing.assert_close(out.float(), ref, atol=8e-2, rtol=8e-2)
+    torch.testing.assert_close(max_logits.float(), ref_max_logits, atol=1e-2, rtol=1e-2)
+    torch.testing.assert_close(lse.float(), ref_lse, atol=2e-3, rtol=2e-3)
+
+
 # Precision / accuracy: no-sink only because these metrics are intended to
 # approximate the current DeepSeek NSA E2E path. Sink behavior is still covered
 # above as kernel feature coverage, but sink-enabled precision numbers should
@@ -372,7 +451,7 @@ def test_sparse_mla_q8kv8_prefill_caller_owned_buffers():
     not _sm90_available(), reason="Q8KV8 sparse prefill requires SM90 CUDA"
 )
 def test_sparse_mla_q8kv8_prefill_rejects_bad_buffers():
-    """Validation: wrong shape/dtype and aliasing must raise ValueError."""
+    """Aliased max_logits / lse and a d_v the kernel does not produce must raise."""
     from sglang.kernels.ops.attention.sparse_mla_q8kv8_prefill_sm90 import (
         sparse_mla_q8kv8_prefill_fwd,
     )
@@ -397,24 +476,17 @@ def test_sparse_mla_q8kv8_prefill_rejects_bad_buffers():
         kwargs.update(overrides)
         return sparse_mla_q8kv8_prefill_fwd(**kwargs)
 
-    # Wrong dtype.
-    bad_out = torch.empty((s_q, H_Q, D_V), dtype=torch.float16, device="cuda")
-    with pytest.raises(ValueError):
-        _call(out=bad_out)
-
-    # Wrong shape.
-    bad_ml = torch.empty((s_q + 1, H_Q), dtype=torch.float32, device="cuda")
-    with pytest.raises(ValueError):
-        _call(max_logits=bad_ml)
-
     # Aliased max_logits / lse.
     shared = torch.empty((s_q, H_Q), dtype=torch.float32, device="cuda")
     with pytest.raises(ValueError):
         _call(max_logits=shared, lse=shared)
 
-    # d_v != 512.
+    # d_v != 512, with and without a caller-owned out.
     with pytest.raises(ValueError):
         _call(d_v=256)
+    good_out = torch.empty((s_q, H_Q, D_V), dtype=torch.bfloat16, device="cuda")
+    with pytest.raises(ValueError):
+        _call(d_v=256, out=good_out)
 
 
 # ---------------------------------------------------------------------------
@@ -600,6 +672,146 @@ def test_sparse_mla_q8kv8_prefill_large_skv():
     ).item()
     print(f"\n  large-S_KV={s_kv}: band-0 cos={cos:.4f}")
     assert cos > 0.99, f"cos {cos:.4f} <= 0.99"
+
+
+# Backend-side topk_length derivation (backscan Triton kernel): must equal the
+# reference "last non-negative position + 1 (min 1)" on every pad pattern the
+# production topk output can produce (trailing runs), plus adversarial ones
+# (interleaved -1s, all-pad, full rows) where the trailing-run semantics still
+# define the correct consumed range.
+@pytest.mark.skipif(
+    not _sm90_available(), reason="Q8KV8 sparse prefill requires SM90 CUDA"
+)
+@pytest.mark.parametrize("s_q,topk", [(437, 2048), (7, 128), (65, 256), (4096, 2048)])
+def test_q8kv8_topk_length_backscan(s_q: int, topk: int):
+    from sglang.kernels.ops.attention.metadata import q8kv8_topk_length_from_indices
+
+    generator = torch.Generator(device="cuda")
+    generator.manual_seed(4000 + s_q + topk)
+    indices = torch.randint(
+        0, 1 << 20, (s_q, topk), dtype=torch.int32, device="cuda", generator=generator
+    )
+    # Row patterns: full, trailing pad runs of every length, all-pad,
+    # interleaved -1s inside the valid range.
+    for i in range(s_q):
+        mode = i % 5
+        if mode == 1:
+            indices[i, max(1, i % topk) :] = -1
+        elif mode == 2:
+            indices[i, :] = -1
+        elif mode == 3:
+            indices[i, i % topk :: 7] = -1  # interleaved + trailing mix
+        elif mode == 4:
+            indices[i, topk - 1 :] = -1
+
+    got = q8kv8_topk_length_from_indices(indices)
+
+    ramp = torch.arange(1, topk + 1, dtype=torch.int32, device="cuda")
+    ref = ((indices >= 0).int() * ramp).amax(dim=-1).clamp_(min=1)
+    assert torch.equal(got, ref)
+
+
+@pytest.mark.skipif(not _sm90_available(), reason="native H16 prefill requires SM90")
+@pytest.mark.parametrize("topk", [128, 8320, 16384])
+@torch.inference_mode()
+def test_native_h16_matches_bf16_sparse_prefill(topk):
+    from sglang.kernels.ops.attention.dsv4 import cute_sparse_mla_h16 as h16
+    from sglang.kernels.ops.attention.flash_mla_interface import flash_mla_sparse_fwd
+
+    q, kv, indices, scale, _, _, sink, lengths = _make_case(
+        512, True, s_q=4, topk=topk, s_kv=40009
+    )
+    q, kv = (q.float() * 2).bfloat16(), (kv.float() * 2).bfloat16()
+    lengths.copy_(
+        torch.tensor([0, 1, topk - 1, topk], dtype=torch.int32, device="cuda")
+    )
+    indices[0].fill_(-1)
+    indices[1, 0, 0] = 32768  # Production rebased workspaces exceed int16 IDs.
+    indices[3, 0, 1], indices[3, 0, 3] = -1, 40026
+    # Invalid slots read row 0, and a -1e30 sink zeroes the empty-row denominator.
+    indices[indices == 0] = 1
+    kv[0] = float("nan")
+    sink[::2] = -1e30
+    args = dict(
+        q=q[:, :16].contiguous(),
+        kv=kv.squeeze(1),
+        indices=indices.squeeze(1),
+        topk_length=lengths,
+        attn_sink=sink[:16],
+        sm_scale=scale,
+    )
+    actual = h16.cute_sparse_mla_h16_fwd(**args)
+    expected = flash_mla_sparse_fwd(
+        q=q,
+        kv=kv,
+        indices=indices,
+        sm_scale=scale,
+        d_v=512,
+        attn_sink=sink,
+        topk_length=lengths,
+    )[0][:, :16]
+    error = (actual.float() - expected.float()).abs()
+    assert error.max().item() <= 5e-4
+    assert error.mean().item() <= 5e-6
+    torch.testing.assert_close(actual, expected, atol=5e-4, rtol=1e-3)
+    assert torch.count_nonzero(actual[0]).item() == 0
+
+    repeat = h16.cute_sparse_mla_h16_fwd(**args)
+    assert repeat.data_ptr() != actual.data_ptr()
+    assert torch.equal(repeat, actual)
+    compiled = set(h16._COMPILE_CACHE)
+    shorter = h16.cute_sparse_mla_h16_fwd(
+        **dict(
+            args,
+            q=args["q"][:2],
+            kv=args["kv"][:-1],
+            indices=args["indices"][:2],
+            topk_length=lengths[:2],
+        )
+    )
+    assert set(h16._COMPILE_CACHE) == compiled
+    assert torch.equal(shorter, actual[:2])
+
+
+@pytest.mark.skipif(not _sm90_available(), reason="native H16 prefill requires SM90")
+@pytest.mark.parametrize("heads,topk", [(64, 128), (16, 8192)])
+@torch.inference_mode()
+def test_native_h16_int64_offsets(heads, topk):
+    from sglang.kernels.ops.attention.dsv4.cute_sparse_mla_h16 import (
+        cute_sparse_mla_h16_fwd,
+    )
+
+    q, kv, indices, scale, qs, ks, sink, lengths = _make_case(
+        512, True, s_q=2, topk=topk, s_kv=2
+    )
+    q, kv = q[:, :heads].bfloat16().contiguous(), kv[:2].bfloat16()
+    indices[:, :, :2] = torch.tensor([0, 1], dtype=torch.int32, device="cuda")
+    lengths.fill_(2)
+    allow_tf32 = torch.backends.cuda.matmul.allow_tf32
+    try:
+        torch.backends.cuda.matmul.allow_tf32 = False
+        expected = _torch_sparse_attention_ref(
+            q[:, :16], kv, indices, scale, qs, ks, sink[:16], lengths
+        )[0]
+    finally:
+        torch.backends.cuda.matmul.allow_tf32 = allow_tf32
+
+    # Q and KV offsets pass Int32 in both rows, index and output offsets at TOPK 8192.
+    # Only the two boundary queries attend to KV.
+    s_q, s_kv = (1 << 31) // (heads * 512) + 1, (1 << 31) // 512 + 1
+    large_q = torch.zeros((s_q, heads, 512), dtype=q.dtype, device="cuda")
+    large_kv = torch.empty((s_kv, 512), dtype=kv.dtype, device="cuda")
+    large_indices = torch.full((s_q, topk), -1, dtype=torch.int32, device="cuda")
+    large_lengths = torch.zeros(s_q, dtype=torch.int32, device="cuda")
+    large_q[-2:] = q
+    large_kv[-2:] = kv.squeeze(1)
+    large_indices[-2:, :2] = indices[:, 0, :2] + s_kv - 2
+    large_lengths[-2:] = lengths
+    actual = cute_sparse_mla_h16_fwd(
+        large_q, large_kv, large_indices, large_lengths, sink, scale
+    )
+    torch.testing.assert_close(actual[-2:].float(), expected, atol=1e-3, rtol=1e-2)
+    assert torch.count_nonzero(actual[:-2]).item() == 0
 
 
 if __name__ == "__main__":
