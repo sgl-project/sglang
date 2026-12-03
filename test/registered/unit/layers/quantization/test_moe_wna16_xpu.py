@@ -16,6 +16,13 @@ from sglang.test.test_utils import CustomTestCase
 register_xpu_ci(est_time=30, suite="extra-test-1-gpu-xpu")
 
 EXPERTS, HIDDEN, INTERMEDIATE, TOP_K = 8, 512, 256, 2
+GPTQ_CONFIG = {
+    "quant_method": "gptq",
+    "bits": 4,
+    "group_size": 128,
+    "sym": True,
+    "desc_act": False,
+}
 
 
 def _param(tensor):
@@ -23,6 +30,44 @@ def _param(tensor):
 
 
 @unittest.skipUnless(torch.xpu.is_available(), "needs an Intel GPU")
+class TestMoeWNA16XPUKernelSelection(CustomTestCase):
+    def _uses_native_kernel(self, supported=True, **runner_options):
+        method = MoeWNA16Method(MoeWNA16Config.from_config(GPTQ_CONFIG))
+        method.moe_runner_config = MoeRunnerConfig(**runner_options)
+        with (
+            mock.patch.object(
+                moe_wna16, "get_moe_runner_backend", return_value=MoeRunnerBackend.AUTO
+            ),
+            mock.patch.object(
+                moe_wna16, "_xpu_int4_moe_kernel_supported", return_value=supported
+            ),
+        ):
+            return method._use_xpu_int4_kernel()
+
+    def test_selects_native_kernel_for_gated_silu(self):
+        self.assertTrue(self._uses_native_kernel())
+
+    def test_falls_back_on_unsupported_device(self):
+        self.assertFalse(self._uses_native_kernel(supported=False))
+
+    def test_falls_back_for_unsupported_runner_options(self):
+        for options in (
+            {"is_gated": False},
+            {"apply_router_weight_on_input": True},
+            {"no_combine": True},
+            {"gemm1_alpha": 1.702},
+            {"gemm1_beta": 1.0},
+            {"gemm1_clamp_limit": 7.0},
+            {"swiglu_limit": 7.0},
+        ):
+            with self.subTest(**options):
+                self.assertFalse(self._uses_native_kernel(**options))
+
+
+@unittest.skipUnless(
+    torch.xpu.is_available() and moe_wna16._xpu_int4_moe_kernel_supported(),
+    "needs an Intel GPU supported by the sgl-kernel-xpu int4 MoE kernel",
+)
 class TestMoeWNA16XPUNativeInt4(CustomTestCase):
     def _run(self, quant_config, group_size, has_zp, drop_slots=False):
         device = torch.device("xpu")
@@ -132,18 +177,7 @@ class TestMoeWNA16XPUNativeInt4(CustomTestCase):
                 )
 
     def test_skips_dropped_expert_slots(self):
-        self._run(
-            {
-                "quant_method": "gptq",
-                "bits": 4,
-                "group_size": 128,
-                "sym": True,
-                "desc_act": False,
-            },
-            128,
-            has_zp=False,
-            drop_slots=True,
-        )
+        self._run(GPTQ_CONFIG, 128, has_zp=False, drop_slots=True)
 
 
 if __name__ == "__main__":
