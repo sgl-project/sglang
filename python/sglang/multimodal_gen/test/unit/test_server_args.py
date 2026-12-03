@@ -55,6 +55,9 @@ from sglang.multimodal_gen.configs.pipeline_configs.qwen_image import (
     QwenImageLayeredPipelineConfig,
     QwenImagePipelineConfig,
 )
+from sglang.multimodal_gen.configs.pipeline_configs.qwen_image21 import (
+    QwenImage21PipelineConfig,
+)
 from sglang.multimodal_gen.configs.pipeline_configs.sana_wm import (
     SanaWMPipelineConfig,
     SanaWMRealtimeConfig,
@@ -2873,6 +2876,22 @@ class TestOffloadDefaults(_CudaPlatformTestCase):
                         args.residency_mode("transformer"), LAYERWISE_OFFLOAD
                     )
 
+    def test_auto_qwen_image_21_streams_a_dit_that_overflows_the_card(self):
+        """Whole-DiT offload OOMed with 16 GiB free; 24 GiB still holds it."""
+        for memory_gb, mode in ((16, LAYERWISE_OFFLOAD), (24, COMPONENT_OFFLOAD)):
+            with self.subTest(memory_gb=memory_gb):
+                args = self._from_dict_with_pipeline_config(
+                    QwenImage21PipelineConfig(),
+                    memory_gb=memory_gb,
+                    dit_parameter_count=7_140_000_000,
+                    kwargs={
+                        "model_path": "Qwen/Qwen-Image-2.1",
+                        "performance_mode": "auto",
+                    },
+                )
+
+                self.assertEqual(args.residency_mode("transformer"), mode)
+
     def test_auto_sizes_the_dit_at_the_precision_it_loads_in(self):
         # 16B parameters fit a 48 GB card in BF16 but not in FP32
         for pipeline_config, kwargs in (
@@ -3100,6 +3119,23 @@ class TestOffloadDefaults(_CudaPlatformTestCase):
 
         self.assertTrue(args.dit_cpu_offload)
         self.assertFalse(args.vae_cpu_offload)
+
+    def test_auto_cosmos3_nano_streams_a_dit_that_overflows_the_card(self):
+        """With no placement flags, Cosmos3-Nano OOMed on every request with 24 GiB
+        free and on the default video request with 32 GiB free."""
+        for memory_gb in (24, 32):
+            with self.subTest(memory_gb=memory_gb):
+                args = self._from_dict_with_pipeline_config(
+                    Cosmos3Config(model_path="nvidia/Cosmos3-Nano"),
+                    memory_gb=memory_gb,
+                    dit_parameter_count=15_200_000_000,
+                    kwargs={
+                        "model_path": "nvidia/Cosmos3-Nano",
+                        "performance_mode": "auto",
+                    },
+                )
+
+                self.assertEqual(args.residency_mode("transformer"), LAYERWISE_OFFLOAD)
 
     def test_auto_cosmos3_super_keeps_dit_resident_on_high_memory_gpu(self):
         # Super is a single-DiT pipeline like Nano, so above the threshold the
@@ -4102,12 +4138,15 @@ class TestModelIdResolution(unittest.TestCase):
         self.assertIs(info.pipeline_config_cls, QwenImagePipelineConfig)
 
     def test_hf_cache_snapshot_path_resolves_registered_nvfp4_model(self):
-        path = (
-            "/root/.cache/huggingface/hub/"
-            "models--black-forest-labs--FLUX.2-dev-NVFP4/"
-            "snapshots/142b87e70bc3006937b7093d89ff287b5f59f071"
-        )
-        info = _get_config_info(path)
+        with tempfile.TemporaryDirectory() as hub:
+            path = os.path.join(
+                hub,
+                "models--black-forest-labs--FLUX.2-dev-NVFP4",
+                "snapshots",
+                "142b87e70bc3006937b7093d89ff287b5f59f071",
+            )
+            os.makedirs(path)
+            info = _get_config_info(path)
         self.assertIsNotNone(info)
 
     def test_sana_wm_model_path_resolves_registry(self):

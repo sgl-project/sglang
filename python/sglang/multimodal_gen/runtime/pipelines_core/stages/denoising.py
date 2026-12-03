@@ -10,7 +10,7 @@ import inspect
 import math
 import time
 import weakref
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass, field, fields
 from enum import Enum
@@ -219,11 +219,47 @@ _QUALITY_FUSION_HANDLERS: tuple[tuple[str, QualityGatedFusion], ...] = (
 )
 
 
+def _model_quality_fusions(
+    transformer: nn.Module,
+) -> Sequence[tuple[str, QualityGatedFusion]]:
+    """Skip ordinary families only when none of the model's modules has a marker."""
+    markers = {fusion.marker_attr for _, fusion in _QUALITY_FUSION_HANDLERS}
+    classes = set()
+    for module in transformer.modules():
+        cls = type(module)
+        if cls not in classes:
+            # A custom lookup can synthesize a marker outside these namespaces.
+            if (
+                cls.__getattribute__ is not object.__getattribute__
+                or cls.__getattr__ is not nn.Module.__getattr__
+                or any(not markers.isdisjoint(vars(base)) for base in cls.__mro__)
+            ):
+                return _QUALITY_FUSION_HANDLERS
+            classes.add(cls)
+        if any(
+            not markers.isdisjoint(namespace)
+            for namespace in (
+                vars(module),
+                module._parameters,
+                module._buffers,
+                module._modules,
+            )
+        ):
+            return _QUALITY_FUSION_HANDLERS
+
+    # Specialized handlers may invalidate cached state even without a local site.
+    return [
+        (tier, fusion)
+        for tier, fusion in _QUALITY_FUSION_HANDLERS
+        if type(fusion) is not QualityGatedFusion
+    ]
+
+
 def toggle_quality_fusions(transformers: list[nn.Module | None], quality: str) -> None:
     """Mount the fusions ``quality`` allows on each transformer, unmount the rest."""
     mounted_fusions: set[str] = set()
     for transformer in filter(None, transformers):
-        for tier, fusion in _QUALITY_FUSION_HANDLERS:
+        for tier, fusion in _model_quality_fusions(transformer):
             if quality_allows(quality, tier):
                 if fusion.mount(transformer):
                     mounted_fusions.add(fusion.name)
