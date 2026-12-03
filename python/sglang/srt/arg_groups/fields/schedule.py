@@ -91,6 +91,10 @@ class Schedule(msgspec.Struct):
         Optional[int],
         "The maximum number of requests in a prefill batch. If not specified, there is no limit.",
     ] = None
+    prefill_chunk_share_min_tokens: A[
+        int,
+        "While a prompt is prefilled in chunks, waiting requests whose uncached prefill fits share each prefill batch with it, in queue order, passing over longer ones; the chunked prompt keeps at least this many tokens of each batch. Cuts the wait of short turns behind a long cold prompt. With --schedule-policy shortest-prefill-first it only sets the chunked prompt's floor when --shortest-prefill-small-bypass-tokens is set. 0 disables.",
+    ] = 0
     schedule_policy: A[
         str,
         Arg(
@@ -113,6 +117,18 @@ class Schedule(msgspec.Struct):
         float,
         "With --schedule-policy shortest-prefill-first, each prefill token processed while a request waits lowers its rank by this many tokens, bounding its wait to about its uncached length divided by the factor, in processed tokens. 0 disables aging.",
     ] = 0.0
+    shortest_prefill_small_bypass_tokens: A[
+        int,
+        "With --schedule-policy shortest-prefill-first, requests with at most this many uncached tokens form a small class that is admitted shortest first ahead of the rest, behind only requests waiting at least the hard age cap; a prompt prefilled in chunks also leaves them room in each batch. 0 disables.",
+    ] = 0
+    shortest_prefill_age_cap_s: A[
+        float,
+        "With --schedule-policy shortest-prefill-first, requests that waited in the prefill queue at least this many seconds go oldest first, after the small class (--shortest-prefill-small-bypass-tokens) and ahead of the other requests. The wait is measured on a clock every rank of the attention group agrees on. 0 disables.",
+    ] = 0.0
+    shortest_prefill_hard_age_cap_s: A[
+        Optional[float],
+        "With --shortest-prefill-age-cap-s, requests that waited at least this many seconds go oldest first ahead of every other request, the small class included. Unset: twice --shortest-prefill-age-cap-s.",
+    ] = None
     uniboost_gamma: A[
         float,
         "Boost decay rate gamma (1/s) for --schedule-policy uniboost. Larger values behave more like fcfs, smaller values more like shortest-job-first. With --enable-uniboost-gamma-ada this is the starting value. Must be > 0.",

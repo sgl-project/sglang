@@ -344,6 +344,10 @@ from sglang.srt.managers.scheduler_components.weight_updater import (
 )
 from sglang.srt.managers.scheduler_input_blocker import SchedulerInputBlocker
 from sglang.srt.managers.scheduler_pp_mixin import SchedulerPPMixin
+from sglang.srt.managers.scheduler_components.shortest_prefill_tiers import (
+    ShortestPrefillTiers,
+    consensus_wall_time,
+)
 from sglang.srt.managers.shortest_prefill_load import ShortestPrefillLoadScaling
 from sglang.srt.mem_cache import host_checkpoint_fence as _hostckpt_fence
 from sglang.srt.managers.utils import (
@@ -1618,6 +1622,12 @@ class Scheduler(
                 decay_start_chunks=get_schedule().shortest_prefill_boundary_decay_start_chunks,
                 budget_min_ratio=get_schedule().shortest_prefill_budget_min_ratio,
                 budget_doubling_chunks=get_schedule().shortest_prefill_budget_doubling_chunks,
+            ),
+            prefill_chunk_share_min_tokens=get_schedule().prefill_chunk_share_min_tokens,
+            shortest_prefill_tiers=ShortestPrefillTiers.from_args(
+                small_tokens=get_schedule().shortest_prefill_small_bypass_tokens,
+                soft_age_s=get_schedule().shortest_prefill_age_cap_s,
+                hard_age_s=get_schedule().shortest_prefill_hard_age_cap_s,
             ),
         )
         self.policy._on_bounded_state_change = lambda active: (
@@ -4815,6 +4825,13 @@ class Scheduler(
                     else []
                 ),
                 chunked_req=self.chunked_req,
+                consensus_now=(
+                    consensus_wall_time(
+                        (self.attn_tp_cpu_group, self.attn_cp_cpu_group)
+                    )
+                    if self.policy.needs_consensus_clock
+                    else None
+                ),
             )
         )
 
@@ -4875,7 +4892,7 @@ class Scheduler(
         resumed_req = self.chunked_req
         if resumed_req is not None:
             resumed_req.init_next_round_input()
-            adder.chunked_req_limit = self.policy.shortest_prefill_chunk_limit(
+            adder.chunked_req_limit = self.policy.continuing_chunk_limit(
                 resumed_req,
                 self.waiting_queue,
                 adder.rem_chunk_tokens or 0,
@@ -4961,6 +4978,14 @@ class Scheduler(
             if adder.can_run_list and (
                 (req.token_indices_to_pool is not None)
                 != (adder.can_run_list[0].token_indices_to_pool is not None)
+            ):
+                if bounded_active:
+                    self.policy.mark_admission_skipped(req)
+                continue
+            # Chunk sharing passes over a request too long for what the continuing
+            # chunk left this pass, instead of ending admission at it.
+            if self.chunked_req is not None and not self.policy.fits_shared_chunk(
+                req, adder.rem_chunk_tokens
             ):
                 if bounded_active:
                     self.policy.mark_admission_skipped(req)
