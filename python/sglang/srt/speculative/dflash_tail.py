@@ -57,13 +57,14 @@ def needs_target_only_tail(worker, batch):
     return worker._target_only_tail_this_step
 
 
-def forward_target_only_tail(worker, batch, *, on_publish=None, grammar_barrier=None):
+def forward_target_only_tail(worker, batch, *, on_publish=None):
     from sglang.kernels.ops.speculative.dflash import dflash_chain_accept_indices
     from sglang.srt.managers.utils import GenerationBatchResult
     from sglang.srt.model_executor.forward_mode import CaptureHiddenMode
+    from sglang.srt.sampling.host_verify_tree import HostVerifyTree
     from sglang.srt.sampling.verify_accept import BlockAccept
+    from sglang.srt.sampling.verify_rows import VerifyRows
     from sglang.srt.speculative.dflash_info import DFlashVerifyInput
-    from sglang.srt.speculative.host_verify_tree import HostVerifyTree
     from sglang.srt.speculative.spec_tp_sync import SpecTpSyncSite
 
     idle = batch.forward_mode.is_idle()
@@ -106,8 +107,8 @@ def forward_target_only_tail(worker, batch, *, on_publish=None, grammar_barrier=
     if count and batch.hisparse_coordinator is not None:
         batch.hisparse_coordinator.prepare_spec_verify(batch)
     verify_step = (
-        worker.target_worker.model_runner.sampling_pipeline.plan_verify(
-            batch, watermark_full_mask=False
+        worker.target_worker.model_runner.sampling_pipeline.bind_verify(
+            batch, VerifyRows.block(tokens)
         )
         if count
         else None
@@ -156,9 +157,8 @@ def forward_target_only_tail(worker, batch, *, on_publish=None, grammar_barrier=
         )
         adjusted_logits, _ = verify_step.adjust(
             logits,
-            draft_tokens=tokens,
             host_tree=host_tree,
-            barrier=grammar_barrier,
+            barrier=worker.target_worker.sampling_barrier,
         )
         if deferred:
             bonus = processor.deferred_argmax(adjusted_logits)
