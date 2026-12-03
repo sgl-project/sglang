@@ -296,12 +296,15 @@ if _is_npu:
     )
 
 
-def _linear_accepts_fp8_tuple(linear: nn.Module) -> bool:
+def _linear_accepts_fp8_tuple(linear: nn.Module, x=None) -> bool:
     quant_method = getattr(linear, "quant_method", None)
-    return quant_method.__class__.__name__ == "Fp8LinearMethod" and (
+    if quant_method.__class__.__name__ == "Fp8LinearMethod" and (
         getattr(quant_method, "block_quant", False)
         or getattr(quant_method, "use_mxfp8", False)
-    )
+    ):
+        return True
+    accepts = getattr(getattr(linear, "scheme", None), "accepts_per_token_fp8", None)
+    return x is not None and accepts is not None and accepts(linear, x)
 
 
 def _fp8_tuple_input(linear: nn.Module, num_tokens: int) -> bool:
@@ -325,10 +328,10 @@ def _select_fused_ar_input_for_linear(hidden_states, linear: nn.Module):
         return hidden_states
     if len(hidden_states) == 3:
         hs_bf16, hs_fp8, hs_scale = hidden_states
-        if _linear_accepts_fp8_tuple(linear):
+        if _linear_accepts_fp8_tuple(linear, (hs_fp8, hs_scale)):
             return (hs_fp8, hs_scale)
         return hs_bf16
-    if len(hidden_states) == 2 and _linear_accepts_fp8_tuple(linear):
+    if len(hidden_states) == 2 and _linear_accepts_fp8_tuple(linear, hidden_states):
         return hidden_states
     raise TypeError(
         f"{linear.__class__.__name__} cannot consume fused AR quant tuple input"

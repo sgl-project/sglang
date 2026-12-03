@@ -3260,6 +3260,51 @@ def apply_fp8_linear_bmm_flashinfer(
     return output.view(*output_shape)
 
 
+Fp8LinearInput = Union[torch.Tensor, Tuple[torch.Tensor, torch.Tensor]]
+
+
+def linear_input_num_rows(x: Fp8LinearInput) -> int:
+    return (x[0] if isinstance(x, tuple) else x).shape[0]
+
+
+def narrow_linear_input(x: Fp8LinearInput, num_rows: int) -> Fp8LinearInput:
+    """Slice data and scales together, retaining views of the original storage."""
+    if not 0 <= num_rows <= linear_input_num_rows(x):
+        raise ValueError("row count is outside the activation")
+    if isinstance(x, tuple):
+        return x[0][:num_rows], x[1][:num_rows]
+    return x[:num_rows]
+
+
+def supports_per_token_fp8_linear() -> bool:
+    """Whether the linear dispatcher has a native HIP row/channel scale path."""
+    return _is_hip and (USE_ROWWISE_TORCH_SCALED_MM or _use_aiter)
+
+
+def _dynamic_per_token_quant(input_2d: torch.Tensor):
+    if _is_cuda:
+        return sglang_per_token_quant_fp8(input_2d)
+    return per_token_group_quant_fp8(input_2d, group_size=input_2d.shape[1])
+
+
+def quantize_per_token_fp8_activation(
+    x: torch.Tensor,
+) -> Tuple[torch.Tensor, torch.Tensor]:
+    """Use the linear dispatcher's per-token quantizer and existing tuple protocol.
+
+    QSA uses nonempty HIP input with channelwise weights. Empty input and CUDA
+    support keep this helper usable independently of that model-side producer.
+    The HIP scalar-weight quantizer remains separate in apply_fp8_linear.
+    """
+    input_2d = x.view(-1, x.shape[-1])
+    if input_2d.shape[0] == 0:
+        return (
+            torch.empty_like(input_2d, dtype=fp8_dtype),
+            torch.empty((0, 1), dtype=torch.float32, device=x.device),
+        )
+    return _dynamic_per_token_quant(input_2d)
+
+
 def apply_fp8_linear(
     input: torch.Tensor,
     weight: torch.Tensor,
@@ -3378,7 +3423,7 @@ def apply_fp8_linear(
         else:
             # default use per-token quantization if dynamic
             if _is_cuda:
-                qinput, x_scale = sglang_per_token_quant_fp8(input_2d)
+                qinput, x_scale = _dynamic_per_token_quant(input_2d)
             else:
                 # TODO(kkhuang): temporarily enforce per-tensor activation scaling if weight is per-tensor scaling
                 # final solution should be: 1. add support to per-tensor activation scaling.
@@ -3390,9 +3435,7 @@ def apply_fp8_linear(
                         use_per_token_if_dynamic=use_per_token_if_dynamic,
                     )
                 else:
-                    qinput, x_scale = per_token_group_quant_fp8(
-                        input_2d, group_size=input_2d.shape[1]
-                    )
+                    qinput, x_scale = _dynamic_per_token_quant(input_2d)
     # SAIL: use DeepGEMM for channelwise fp8 (no bias support)
     if (
         _is_sail

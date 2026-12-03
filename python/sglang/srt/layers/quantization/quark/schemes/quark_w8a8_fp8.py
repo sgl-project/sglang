@@ -13,9 +13,11 @@ from sglang.srt.layers.parameter import (
     PerTensorScaleParameter,
 )
 from sglang.srt.layers.quantization.fp8_utils import (
+    Fp8LinearInput,
     apply_fp8_linear,
     cutlass_fp8_supported,
     normalize_e4m3fn_to_e4m3fnuz,
+    supports_per_token_fp8_linear,
     use_aiter_bpreshuffle_gemm,
 )
 from sglang.srt.layers.quantization.quark.schemes import QuarkLinearScheme
@@ -30,8 +32,6 @@ _is_hip = is_hip()
 _use_aiter = envs.SGLANG_USE_AITER.get() and _is_hip
 if _use_aiter:
     from aiter.ops.shuffle import shuffle_weight
-
-    from sglang.kernels.ops.gemm.smallm_fp8_gfx950 import smallm_fp8_gemm_enabled
 
 
 class QuarkW8A8Fp8(QuarkLinearScheme):
@@ -57,6 +57,8 @@ class QuarkW8A8Fp8(QuarkLinearScheme):
         return 89
 
     def process_weights_after_loading(self, layer) -> None:
+        # Recompute on each load, including a reload that selects the BF16 fallback.
+        layer._quark_per_token_fp8_ok = False
         # If per tensor, when we have a fused module (e.g. QKV) with per
         # tensor scales (thus N scales being passed to the kernel),
         # requantize so we can always run per tensor
@@ -133,6 +135,39 @@ class QuarkW8A8Fp8(QuarkLinearScheme):
         else:
             layer.input_scale = None
 
+        layer._quark_per_token_fp8_ok = (
+            supports_per_token_fp8_linear()
+            and self.per_token
+            and self.weight_qscheme == "per_channel"
+            and layer.weight.dtype in (torch.float8_e4m3fn, torch.float8_e4m3fnuz)
+            and layer.weight.ndim == 2
+            and layer.weight_scale is not None
+            and layer.weight_scale.ndim == 2
+            and layer.weight_scale.shape == (layer.weight.shape[1], 1)
+            and layer.weight_scale.numel() > 1
+            and layer.input_scale is None
+            and self.out_dtype == torch.bfloat16
+        )
+
+    def accepts_per_token_fp8(self, layer: torch.nn.Module, x=None) -> bool:
+        """The loaded capability shared by FP8 producers and this consumer."""
+        if not getattr(layer, "_quark_per_token_fp8_ok", False):
+            return False
+        if x is None:
+            return True
+        if not isinstance(x, tuple) or len(x) != 2:
+            return False
+        data, scale = x
+        return (
+            isinstance(data, torch.Tensor)
+            and isinstance(scale, torch.Tensor)
+            and data.ndim == 2
+            and data.dtype == layer.weight.dtype
+            and data.shape[1] == layer.weight.shape[0]
+            and scale.dtype == torch.float32
+            and scale.shape == (data.shape[0], 1)
+        )
+
     def create_weights(
         self,
         layer: torch.nn.Module,
@@ -190,29 +225,28 @@ class QuarkW8A8Fp8(QuarkLinearScheme):
     def apply_weights(
         self,
         layer: torch.nn.Module,
-        x: torch.Tensor,
+        x: Fp8LinearInput,
         bias: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
-        # Activations must be a plain bf16 tensor: per-channel FP8 (weight_scale
-        # [N, 1]) is gated off the aiter fused RMSNorm+quant kernel upstream by
-        # _is_block_scale_fp8, so the per-token quant happens in apply_fp8_linear.
-        # The one exception is the per-token (fp8, scale [M, 1]) pair that the
-        # Qwen3.5 producers send to the gfx950 small-M FP8 GEMM (smallm_fp8_gfx950).
-        input_scale = layer.input_scale
-        if isinstance(x, tuple) and _use_aiter and smallm_fp8_gemm_enabled():
+        if isinstance(x, tuple):
+            assert self.accepts_per_token_fp8(layer, x), (
+                "Quark FP8 input requires a loaded per-token layer and "
+                "(FP8 rows, FP32 per-row scales)"
+            )
             x, input_scale = x
-            assert (
-                self.per_token
-                and layer.weight_scale is not None
-                and x.dtype == torch.float8_e4m3fn
-                and input_scale.dtype == torch.float32
-                and input_scale.numel() == x.shape[0]
-            ), "quark W8A8 FP8 only accepts a per-token (fp8, scale) tuple"
-        assert not isinstance(x, tuple), (
-            "quark W8A8 FP8 linear received a pre-quantized tuple; a fused "
-            "RMSNorm+quant producer was not gated off by _is_block_scale_fp8 "
-            "(per-channel FP8 must fall through to the plain bf16 path)."
-        )
+            return apply_fp8_linear(
+                x,
+                layer.weight,
+                layer.weight_scale,
+                input_scale=input_scale,
+                bias=bias,
+                cutlass_fp8_supported=self.cutlass_fp8_supported,
+                use_per_token_if_dynamic=True,
+                pre_quant_output_dtype=self.out_dtype,
+            )
+        # Ordinary activations are quantized in apply_fp8_linear. QSA and the
+        # Qwen3.5 small-M producers use the same (FP8 rows, per-row scale) tuple.
+        input_scale = layer.input_scale
         if _is_hip and layer.weight_scale is None:
             # Dequantized at load; weight is [in, out] like the fp8 path's.
             output = torch.matmul(x, layer.weight)

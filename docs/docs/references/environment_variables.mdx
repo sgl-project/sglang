@@ -1940,6 +1940,16 @@ SGLang supports various environment variables that can be used to configure its 
 
 ## AMD & ROCm
 
+`SGLANG_OPT_QWEN4_SHARED_ATTN_QUANT=1` enables shared dynamic FP8 input quantization
+for ordinary Qwen Sparse Attention (QSA) attention and indexer projections.
+It defaults to `false` and is read when the model layer is constructed, so set it
+before starting the server. Both projections must be loaded Quark FP8 layers
+with dynamic per-token input scales and per-channel weight scales, using a
+supported ROCm rowwise FP8 backend. The input must be contiguous BF16; unsupported
+layers and inputs use the ordinary path. LoRA adapters and Multi-Token Prediction
+(MTP) steps that reuse sparse indices also use the ordinary input. This setting
+does not change the separate AMD monokernel path.
+
 <table style={{width: "100%", borderCollapse: "collapse", tableLayout: "fixed"}}>
   <colgroup>
     <col style={{width: "33.3%"}} />

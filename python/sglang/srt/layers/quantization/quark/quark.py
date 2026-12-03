@@ -1414,6 +1414,16 @@ class QuarkLinearMethod(LinearMethodBase):
         return scheme.apply_weights(layer, x, bias=bias)
 
 
+def accepts_prequantized_per_token_input(layer: torch.nn.Module) -> bool:
+    """Check the loaded layer, including the fallback that dequantizes weights."""
+    scheme = getattr(layer, "scheme", None)
+    return (
+        isinstance(getattr(layer, "quant_method", None), QuarkLinearMethod)
+        and isinstance(scheme, QuarkW8A8Fp8)
+        and scheme.accepts_per_token_fp8(layer)
+    )
+
+
 class QuarkFusedMoEMethod(FusedMoEMethodBase):
     def __init__(self, quantization_config: QuarkConfig):
         self.quantization_config = quantization_config
