@@ -2695,8 +2695,9 @@ def test_wan_text_kv_lives_for_one_loop_of_one_request():
 @pytest.mark.parametrize("mode", ["fused", "strided", "fp32", "mismatch"])
 def test_hidream_rope_dispatch_and_fallback(monkeypatch, mode):
     """Preserve GQA and batch-specific tables, including the native fallback."""
-    from types import SimpleNamespace
-
+    from sglang.multimodal_gen.configs.models.dits.hidream_o1_image import (
+        HiDreamO1ImageArchConfig,
+    )
     from sglang.multimodal_gen.runtime.models.dits import hidream_o1_image as hidream
 
     gate = BitExactFusionGate("HiDream RoPE test")
@@ -2710,23 +2711,24 @@ def test_hidream_rope_dispatch_and_fallback(monkeypatch, mode):
     captured = []
 
     def attention(q, k, v, *, attn_mask):
+        assert attn_mask is mask
         captured.append((q, k, v))
         return q
 
     # Run the real attention forward; isolate its RoPE from projection weights
     # and SDPA so a Q/K rounding mismatch cannot disappear in a later cast.
-    layer = SimpleNamespace(
-        num_heads=8,
-        num_kv_heads=2,
-        head_dim=128,
-        q_size=8 * 128,
-        kv_size=2 * 128,
-        qkv_proj=lambda x: (x, None),
-        q_norm=norm,
-        k_norm=norm,
-        attn=attention,
-        o_proj=lambda x: (x, None),
+    def projection(**kwargs):
+        return lambda x: (x, None)
+
+    monkeypatch.setattr(hidream, "get_tp_world_size", lambda: 1)
+    monkeypatch.setattr(hidream, "QKVParallelLinear", projection)
+    monkeypatch.setattr(hidream, "RowParallelLinear", projection)
+    monkeypatch.setattr(hidream, "RMSNorm", lambda *args, **kwargs: norm)
+    monkeypatch.setattr(hidream, "LocalAttention", lambda **kwargs: attention)
+    config = HiDreamO1ImageArchConfig(
+        hidden_size=8 * 128, num_attention_heads=8, num_key_value_heads=2
     )
+    layer = hidream.HiDreamO1Attention(config, supported_attention_backends=set())
     fused = MagicMock(
         side_effect=(
             (lambda x, cos, sin: torch.zeros_like(x))
@@ -2745,7 +2747,8 @@ def test_hidream_rope_dispatch_and_fallback(monkeypatch, mode):
             cos.unsqueeze(2),
             sin.unsqueeze(2),
         )
-        hidream.HiDreamO1Attention.forward(layer, x, cos, sin, mask)
+        output = layer(x, cos, sin, mask)
+        assert torch.equal(output, expected_q.reshape(2, 17, -1))
         actual_q, actual_k, actual_v = captured[-1]
         assert torch.equal(actual_q, expected_q) and torch.equal(actual_k, expected_k)
         assert torch.equal(actual_v, v.reshape(2, 17, 2, 128))
