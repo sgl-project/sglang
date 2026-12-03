@@ -15,7 +15,7 @@ from sglang.srt.layers.moe.topk import (
     apply_routing_simulation,
     routing_simulation_enabled,
 )
-from sglang.srt.models.deepseek_common.utils import _device_sm
+from sglang.srt.models.deepseek_common.utils import _device_sm, _is_npu
 from sglang.srt.runtime_context import get_exec, get_forward, get_parallel
 from sglang.srt.state_capturer.routed_experts import get_global_experts_capturer
 
@@ -32,7 +32,7 @@ class MegaGateRouting(NamedTuple):
 
 def mega_gate_supported(moe) -> bool:
     if (
-        _device_sm // 10 != 10
+        not (_device_sm // 10 == 10 or _is_npu)
         or moe.config.model_type != "deepseek_v41"
         or moe.topk.enable_waterfill
         or moe.num_fused_shared_experts
@@ -151,7 +151,12 @@ def _gate_row_masks(moe, num_tokens, bound, image_input_ids, device, forward_bat
         id(image_input_ids) if image_input_ids is not None else None,
         # A graph captured inside a forward (decoder replay tail) builds its own
         # masks; ones from its eager warm-up runs would not be rebuilt on replay.
-        isinstance(cache, dict) and torch.cuda.is_current_stream_capturing(),
+        isinstance(cache, dict)
+        and (
+            torch.npu.is_current_stream_capturing()
+            if _is_npu
+            else torch.cuda.is_current_stream_capturing()
+        ),
     )
     if isinstance(cache, dict):
         hit = cache.get(key)
@@ -170,6 +175,27 @@ def _gate_row_masks(moe, num_tokens, bound, image_input_ids, device, forward_bat
     if isinstance(cache, dict):
         cache[key] = (bound, image_input_ids, valid, image)
     return valid, image
+
+
+def ascend_ops_mega_moe_buffer(moe):
+    """The AscendOps DeepGEMM MegaMoE SymmBuffer, if this layer will use it.
+
+    ``run_deepgemm_prefill`` copies the routing results into this buffer today.
+    When it already exists (after the first forward), the gate can write the
+    top-k ids/weights there directly and skip that copy.
+    """
+    dispatcher = getattr(getattr(moe, "experts", None), "dispatcher", None)
+    if dispatcher is None:
+        return None
+    from sglang.srt.layers.moe.token_dispatcher.ascend_ops import (
+        AscendOpsDispatcher,
+    )
+
+    if not isinstance(dispatcher, AscendOpsDispatcher):
+        return None
+    if dispatcher.moe_ascend_ops_config.fused_op_provider != "deepgemm":
+        return None
+    return getattr(dispatcher, "_mega_moe_symm_buffer", None)
 
 
 def run_mega_gate(

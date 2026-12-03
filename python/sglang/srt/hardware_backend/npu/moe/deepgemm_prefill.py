@@ -98,8 +98,11 @@ def run_deepgemm_prefill(
         sym_buffer.x[:rows].copy_(quant)
         scale_dst = sym_buffer.x_sf[:rows]
         scale_dst.copy_(scales.contiguous().view(scale_dst.dtype).view_as(scale_dst))
-        sym_buffer.topk_idx[:rows].copy_(state.topk_ids)
-        sym_buffer.topk_weights[:rows].copy_(state.topk_weights)
+        # MegaGate may already have written these rows in place.
+        if state.topk_ids.data_ptr() != sym_buffer.topk_idx.data_ptr():
+            sym_buffer.topk_idx[:rows].copy_(state.topk_ids)
+        if state.topk_weights.data_ptr() != sym_buffer.topk_weights.data_ptr():
+            sym_buffer.topk_weights[:rows].copy_(state.topk_weights)
     else:
         # A rank with no local tokens must still serve remote expert traffic.
         sym_buffer.x[:1].zero_()
