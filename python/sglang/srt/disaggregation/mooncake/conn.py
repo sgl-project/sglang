@@ -2630,34 +2630,6 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
             is_ipv6=na.is_ipv6,
         )
 
-    def _handle_aux_data(self, msg: List[bytes]):
-        """Handle AUX_DATA messages received by the decode thread."""
-        room = int(msg[1].decode("ascii"))
-        buffer_index = int(msg[2].decode("ascii"))
-        aux_index = int(msg[3].decode("ascii"))
-        data_length = struct.unpack(">I", msg[4])[0]
-        data = msg[5]
-
-        if len(data) != data_length:
-            logger.error(f"AUX_DATA length mismatch for bootstrap_room {room}")
-            return
-
-        try:
-            AuxDataCodec.deserialize_data_to_buffer(
-                self.kv_args, buffer_index, aux_index, data
-            )
-        except ValueError as exc:
-            logger.error(f"Dropped AUX_DATA for bootstrap_room {room}: {exc}")
-            # The row stays unwritten: fail the room, or the decode commits it.
-            if room in self.request_status:
-                self.record_failure(room, f"AUX_DATA rejected: {exc}")
-                self.update_status(room, KVPoll.Failed)
-            return
-
-        logger.debug(
-            f"Received AUX_DATA for bootstrap_room {room} with length:{len(data)}"
-        )
-
     def _get_dsa_cache_transfer_skip_flags(
         self, info: Optional[KVArgsRegisterInfo]
     ) -> Tuple[bool, bool]:

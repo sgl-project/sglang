@@ -25,6 +25,7 @@ from sglang.srt.disaggregation.common.conn import AckTarget, CommonKVManager
 from sglang.srt.disaggregation.common.utils import TransferKVChunk
 from sglang.srt.disaggregation.mooncake.conn import MooncakeKVManager, TransferInfo
 from sglang.srt.disaggregation.utils import is_abort_failure_reason
+from sglang.srt.runtime_context import get_context
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
@@ -278,10 +279,17 @@ class TestMooncakeAbortNotification(
 
 class TestMooncakeAuxLayout(CustomTestCase):
     def test_decode_fails_the_room_of_a_dropped_aux_item(self):
+        config = get_context().override_server_args(
+            disaggregation_enable_kv_checksum=False
+        )
+        config.install()
+        self.addCleanup(config.restore)
         rows = (ctypes.c_ubyte * 16)()
+        marker = ctypes.c_uint64()
         manager = MooncakeKVManager.__new__(MooncakeKVManager)
         manager.kv_args = SimpleNamespace(
-            aux_data_ptrs=[ctypes.addressof(rows)], aux_item_lens=[8]
+            aux_data_ptrs=[ctypes.addressof(rows), ctypes.addressof(marker)],
+            aux_item_lens=[8, 8],
         )
         succeeded = ROOM + 1
         manager.request_status = {

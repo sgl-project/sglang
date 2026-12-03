@@ -19,6 +19,7 @@ from sglang.srt.disaggregation.common.conn import (
     CommonKVBootstrapServer,
     CommonKVManager,
     CommonKVReceiver,
+    KVTransferError,
     PrefillServerInfo,
 )
 from sglang.srt.disaggregation.common.staging_buffer import (
@@ -40,6 +41,7 @@ from sglang.srt.disaggregation.mooncake.conn import (
     FailedSessionProbe,
     KVArgsRegisterInfo,
     MooncakeKVManager,
+    MooncakeKVReceiver,
     PeerBuffers,
     TransferInfo,
 )
@@ -3110,22 +3112,27 @@ class TestMetadataGateDroppedAuxRow(CustomTestCase):
         decode_reqs[2].kv_receiver.dropped_aux_row.assert_not_called()
 
 
-class TestMoriDroppedAuxRow(CustomTestCase):
-    def test_dropped_row_fails_the_room_and_late_rows_keep_to_owned_slots(self):
-        """Reject a row while its room owns the slot and ignore later writes."""
+class TestTcpDroppedAuxRow(CustomTestCase):
+    def test_mori(self):
         stub = mori_stub()
         if stub is not None:
             stub.start()
             self.addCleanup(stub.stop)
-        from sglang.srt.disaggregation.mori.conn import MoriKVManager
+        from sglang.srt.disaggregation.mori.conn import MoriKVManager, MoriKVReceiver
 
+        self.check_room_lifecycle(MoriKVManager, MoriKVReceiver)
+
+    def test_mooncake(self):
+        self.check_room_lifecycle(MooncakeKVManager, MooncakeKVReceiver)
+
+    def check_room_lifecycle(self, manager_type, receiver_type):
         config = get_context().override_server_args(
             disaggregation_enable_kv_checksum=False
         )
         config.install()
         self.addCleanup(config.restore)
         rows, markers = (ctypes.c_uint64 * 3)(), (ctypes.c_uint64 * 3)()
-        manager = MoriKVManager.__new__(MoriKVManager)
+        manager = manager_type.__new__(manager_type)
         manager.kv_args = SimpleNamespace(
             aux_data_ptrs=[ctypes.addressof(rows), ctypes.addressof(markers)],
             aux_item_lens=[8, 8],
@@ -3141,10 +3148,21 @@ class TestMoriDroppedAuxRow(CustomTestCase):
         manager._status_lock = threading.Lock()
         manager.deferred_bootstrap = None
 
+        manager.addr_to_rooms_tracker = defaultdict(set)
+        manager.required_prefill_response_num_table = {}
+        manager.prefill_response_tracker = {}
+        manager._deferred_ack_targets = {}
+        manager._deferred_ack_poisoned_rooms = set()
+        manager._staging_outstanding = {}
+        manager._staging_lock = threading.Lock()
+        receiver = receiver_type(manager, "prefill:8998", 0)
+        other = receiver_type(manager, "prefill:8998", 13)
+        self.assertFalse(other.dropped_aux_row())
+
         def receive(room, buffer_index, aux_index, data, declared_len=None):
             manager._handle_aux_data(
                 [
-                    MoriKVManager.AUX_DATA_HEADER,
+                    manager_type.AUX_DATA_HEADER,
                     str(room).encode("ascii"),
                     str(buffer_index).encode("ascii"),
                     str(aux_index).encode("ascii"),
@@ -3176,6 +3194,12 @@ class TestMoriDroppedAuxRow(CustomTestCase):
         self.assertIn("expected 8 bytes, received 0", manager.failure_records[15])
         self.assertNotIn(9, manager.failure_records)
         self.assertEqual((list(rows), list(markers)), ([0, 0, 0], [1, 11, 15]))
+        self.assertTrue(receiver.dropped_aux_row())
+        with self.assertRaisesRegex(KVTransferError, "AUX_DATA rejected"):
+            receiver.failure_exception()
+        replacement = receiver_type(manager, "prefill:8998", 0)
+        self.assertFalse(replacement.dropped_aux_row())
+        self.assertNotIn(0, manager.failure_records)
 
 
 if __name__ == "__main__":

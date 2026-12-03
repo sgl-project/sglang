@@ -1941,39 +1941,6 @@ class MoriKVManager(CommonKVManager):
 
         return statuses
 
-    def _handle_aux_data(self, msg: List[bytes]):
-        """Handle AUX_DATA messages received by the decode thread (legacy TCP path)."""
-        room = int(msg[1].decode("ascii"))
-        buffer_index = int(msg[2].decode("ascii"))
-        aux_index = int(msg[3].decode("ascii"))
-        data_length = struct.unpack(">I", msg[4])[0]
-        data = msg[5]
-
-        with self._status_lock:
-            # clear() removes the room under this lock before its slot can be reused.
-            status = self.request_status.get(room)
-            if status is None or status == KVPoll.Failed:
-                return
-            try:
-                if len(data) != data_length:
-                    raise ValueError(
-                        f"expected {data_length} bytes, received {len(data)}"
-                    )
-                AuxDataCodec.deserialize_data_to_buffer(
-                    self.kv_args, buffer_index, aux_index, data
-                )
-            except ValueError as exc:
-                logger.error(f"Dropped AUX_DATA for bootstrap_room {room}: {exc}")
-                self._fail_decode_room_locked(room, f"AUX_DATA rejected: {exc}")
-                # A nonzero marker wakes the gate, which then sees Failed.
-                # Room zero needs the same wakeup.
-                AuxDataCodec.deserialize_data_to_buffer(
-                    self.kv_args,
-                    len(self._required_aux_item_lens()) - 1,
-                    aux_index,
-                    struct.pack("Q", room or 1),
-                )
-
     def _submit_kv_transfer(
         self,
         bootstrap_room: int,
@@ -2172,8 +2139,7 @@ class MoriKVSender(CommonKVSender):
 
 
 class MoriKVReceiver(CommonKVReceiver):
-    def dropped_aux_row(self) -> bool:
-        return self.kv_mgr.request_status.get(self.bootstrap_room) == KVPoll.Failed
+    pass
 
 
 class MoriKVBootstrapServer(CommonKVBootstrapServer):

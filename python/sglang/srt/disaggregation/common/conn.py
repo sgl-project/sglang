@@ -4,6 +4,7 @@ import asyncio
 import concurrent.futures
 import dataclasses
 import logging
+import struct
 import threading
 import time
 from collections import defaultdict
@@ -42,6 +43,7 @@ from sglang.srt.disaggregation.common.bootstrap import (
     BootstrapNotification,
     DeferredBootstrap,
 )
+from sglang.srt.disaggregation.common.utils import AuxDataCodec
 from sglang.srt.disaggregation.common.wire import (
     LEGACY_VERSIONS,
     SupportedVersions,
@@ -160,8 +162,7 @@ class PrefillServerInfo:
     state_wire: Optional[List[List[Optional[str]]]] = None
     # Each pipeline stage's entries, by stage, when the stages differ.
     state_wires: Optional[List[Optional[List[List[Optional[str]]]]]] = None
-    # Non-checksum metadata buffer item sizes when prefill exchanges them;
-    # None when it does not or predates this field.
+    # All current prefill ranks register non-checksum row sizes. Older peers may omit them.
     aux_item_lens: Optional[List[int]] = None
     decode_allocation_policy: str = "early"
     # Each prefill shard-group rank owns a subset of logical KV pages.
@@ -352,6 +353,7 @@ class CommonKVManager(BaseKVManager):
     deferred_bootstrap: Optional[DeferredBootstrap] = None
     _staging_ctx = None
     _status_lock = threading.Lock()
+    _dropped_aux_rooms: Optional[set[int]] = None
 
     # Wire layout of the prefill->decode terminal status message. The legacy
     # layout (mooncake, and ascend which inherits it) is three untagged frames
@@ -1669,7 +1671,7 @@ class CommonKVManager(BaseKVManager):
         with kv_receiver._lifecycle_lock:
             if not kv_receiver._owns_bootstrap_room:
                 return
-            if self.defer_decode_allocation and (
+            if (
                 kv_receiver.conclude_state == KVPoll.Success
                 or self.request_status.get(kv_receiver.bootstrap_room) == KVPoll.Success
             ):
@@ -2566,6 +2568,41 @@ class CommonKVManager(BaseKVManager):
         t.start()
         return t
 
+    def _handle_aux_data(self, msg: List[bytes]):
+        """Handle AUX_DATA messages received by the decode thread (legacy TCP path)."""
+        room = int(msg[1].decode("ascii"))
+        buffer_index = int(msg[2].decode("ascii"))
+        aux_index = int(msg[3].decode("ascii"))
+        data_length = struct.unpack(">I", msg[4])[0]
+        data = msg[5]
+
+        with self._status_lock:
+            # clear() removes the room under this lock before its slot can be reused.
+            status = self.request_status.get(room)
+            if status is None or status == KVPoll.Failed:
+                return
+            try:
+                if len(data) != data_length:
+                    raise ValueError(
+                        f"expected {data_length} bytes, received {len(data)}"
+                    )
+                AuxDataCodec.deserialize_data_to_buffer(
+                    self.kv_args, buffer_index, aux_index, data
+                )
+            except ValueError as exc:
+                logger.error(f"Dropped AUX_DATA for bootstrap_room {room}: {exc}")
+                if self._dropped_aux_rooms is None:
+                    self._dropped_aux_rooms = set()
+                self._dropped_aux_rooms.add(room)
+                self._fail_decode_room_locked(room, f"AUX_DATA rejected: {exc}")
+                # Wake the metadata gate even if the room marker was the dropped row.
+                AuxDataCodec.deserialize_data_to_buffer(
+                    self.kv_args,
+                    len(self._required_aux_item_lens()) - 1,
+                    aux_index,
+                    struct.pack("Q", room or 1),
+                )
+
     def _fail_decode_room_locked(self, room: int, reason: str) -> None:
         """Fail a live decode room while holding the same lock as clear()."""
         self.record_failure(room, reason)
@@ -3201,6 +3238,10 @@ class CommonKVReceiver(BaseKVReceiver):
         except zmq.ZMQError:
             self.abort()
 
+    def dropped_aux_row(self) -> bool:
+        rooms = self.kv_mgr._dropped_aux_rooms
+        return rooms is not None and self.bootstrap_room in rooms
+
     def poll(self) -> KVPoll:
         with self._lifecycle_lock:
             return self._poll()
@@ -3552,6 +3593,8 @@ class CommonKVReceiver(BaseKVReceiver):
             )
         with self.kv_mgr._status_lock:
             self.kv_mgr.request_status.pop(self.bootstrap_room, None)
+            if self.kv_mgr._dropped_aux_rooms is not None:
+                self.kv_mgr._dropped_aux_rooms.discard(self.bootstrap_room)
         self.kv_mgr.required_prefill_response_num_table.pop(self.bootstrap_room, None)
         self.kv_mgr.prefill_response_tracker.pop(self.bootstrap_room, None)
         self.kv_mgr.addr_to_rooms_tracker[self.bootstrap_addr].discard(

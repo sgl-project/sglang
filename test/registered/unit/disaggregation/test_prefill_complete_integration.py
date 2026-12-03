@@ -1392,7 +1392,7 @@ class TestAllocationIntegration(CustomTestCase):
         self.assertEqual(receiver.poll(), KVPoll.Success)
         self.assertNotIn(1, self.decode.failure_records)
 
-    def test_early_recompute_failure_cannot_be_overwritten_by_a_poll(self):
+    def test_early_recompute_error_after_successful_poll_is_ignored(self):
         self.decode.defer_decode_allocation = False
         self.decode.attn_tp_rank = self.decode.attn_cp_rank = self.decode.pp_rank = 0
         receiver = MooncakeKVReceiver(self.decode, "prefill:8998", 1)
@@ -1431,8 +1431,9 @@ class TestAllocationIntegration(CustomTestCase):
                 finish_poll.set()
             self.assertEqual(poll.result(timeout=5), KVPoll.Success)
             error.result(timeout=5)
-        self.assertEqual(receiver.poll(), KVPoll.Failed)
-        self.assertEqual(self.decode.failure_records[1], "HTTP error")
+        self.assertEqual(receiver.poll(), KVPoll.Success)
+        receiver.clear()
+        self.assertNotIn(1, self.decode.failure_records)
 
     def test_early_recompute_error_after_room_reuse_is_ignored(self):
         self.decode.defer_decode_allocation = False
