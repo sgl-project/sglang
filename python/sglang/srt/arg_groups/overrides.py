@@ -2171,6 +2171,27 @@ def should_report_expert_balancedness(server_args: Any) -> bool:
     return cfg.expert_balancedness_report_mode != "off"
 
 
+def record_post_capture_kv_sizing_plan(server_args: Any, planned: bool) -> None:
+    """Store the launch's single post-capture KV sizing decision."""
+    server_args._post_capture_kv_sizing_plan = planned
+
+
+def post_capture_kv_sizing_plan(server_args: Any) -> bool:
+    """The decision mem_fraction_static was derived from.
+
+    Fails loudly when the inputs no longer give the same answer: the fraction
+    would then reserve memory for the wrong sizing path."""
+    planned = server_args._post_capture_kv_sizing_plan
+    current = post_capture_kv_sizing_planned(server_args)
+    if planned != current:
+        raise RuntimeError(
+            "Post-capture KV sizing decision changed after mem_fraction_static "
+            f"was derived from it (decided {planned}, now {current}); a hook "
+            "after handle_mem_fraction_static changed its inputs."
+        )
+    return planned
+
+
 def post_capture_kv_sizing_planned(server_args: Any) -> bool:
     """Whether the mem_fraction heuristic may skip the graph reserve; must be
     False for any config the runtime won't post-capture-size, else it gets an

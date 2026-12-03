@@ -8,7 +8,7 @@ import torch
 
 from sglang.srt.arg_groups.overrides import (
     caller_supplied,
-    post_capture_kv_sizing_planned,
+    post_capture_kv_sizing_plan,
 )
 from sglang.srt.configs.hybrid_arch import mambaish_config
 from sglang.srt.mem_cache.kv_cache_configurator import mm_runtime_reservation_gb
@@ -57,7 +57,7 @@ def is_post_capture_kv_active(
             and not get_spec().speculative_dflash_draft_kv_ring
             and token_to_kv_pool_allocator.get_kvcache().post_capture_active
         )
-    return post_capture_kv_sizing_planned(server_args) and current_platform.is_cuda()
+    return post_capture_kv_sizing_plan(server_args) and current_platform.is_cuda()
 
 
 class PostCaptureKVResize(msgspec.Struct, frozen=True, kw_only=True):

@@ -961,6 +961,13 @@ class KVCacheConfigurator:
             req_to_token_pool=req_to_token_pool,
             state=state,
         )
+        if self.post_capture_kv_active and not token_to_kv_pool.post_capture_active:
+            # The fraction was chosen for post-capture sizing; a pool that
+            # allocates its whole size now would exhaust the device before capture.
+            raise ValueError(
+                "Post-capture KV sizing is planned, but the "
+                f"{type(token_to_kv_pool).__name__} pool allocates eagerly."
+            )
 
         if self.kv_shard_rank is not None:
             # Hybrid pools stripe their inner full-attention pool.

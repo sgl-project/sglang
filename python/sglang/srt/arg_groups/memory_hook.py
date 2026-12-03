@@ -14,8 +14,10 @@ from sglang.srt.arg_groups.model_override_base import (
     use_mla_backend,
 )
 from sglang.srt.arg_groups.overrides import (
+    caller_supplied,
     declare_resolution,
     post_capture_kv_sizing_planned,
+    record_post_capture_kv_sizing_plan,
 )
 from sglang.srt.environ import envs
 from sglang.srt.model_executor.cuda_graph_config import Backend, Phase
@@ -309,10 +311,36 @@ def handle_gpu_memory_settings(server_args: Any):
         )
 
     # ------------------------------------------------------------------
-    # Static memory and runtime headroom
+    # Symmetric-memory preallocation
     # ------------------------------------------------------------------
 
-    if cfg.mem_fraction_static is None:
+    if cfg.enable_symm_mem and not envs.SGLANG_SYMM_MEM_PREALLOC_GB_SIZE.is_set():
+        envs.SGLANG_SYMM_MEM_PREALLOC_GB_SIZE.set(4)
+        logger.warning(
+            "Symmetric memory is enabled, setting symmetric memory prealloc size to 4GB as default."
+            "Use environment variable SGLANG_SYMM_MEM_PREALLOC_GB_SIZE to change the prealloc size."
+        )
+
+
+def handle_mem_fraction_static(server_args: Any):
+    """Decide post-capture KV sizing once and derive mem_fraction_static from it.
+
+    Runs after every hook that changes the decision's inputs (model attention
+    defaults, backend fallbacks, CUDA graph backends and buckets, prefill CP),
+    so the fraction and the runtime KV pool rely on the same decision.
+    """
+    cfg = resolving_view(server_args)
+    gpu_mem = get_device_memory_capacity(cfg.device)
+    decode_cuda_graph_config = cfg.cuda_graph_config.decode
+    post_capture_kv_sizing = post_capture_kv_sizing_planned(server_args)
+    record_post_capture_kv_sizing_plan(server_args, post_capture_kv_sizing)
+
+    # A model hook's default fraction is tuned for the eager-reserve path;
+    # post-capture sizing replaces it, while a fraction the caller set is kept.
+    if cfg.mem_fraction_static is None or (
+        post_capture_kv_sizing
+        and not caller_supplied(server_args, "mem_fraction_static")
+    ):
         model_config = model_config_of(server_args)
         is_vlm = (
             model_config.is_multimodal
@@ -320,7 +348,6 @@ def handle_gpu_memory_settings(server_args: Any):
             and not cfg.language_model_only
             and cfg.disaggregation_mode != "decode"
         )
-        post_capture_kv_sizing = post_capture_kv_sizing_planned(server_args)
 
         if post_capture_kv_sizing:
             # Post-capture sizing measures free memory after graph capture, so
@@ -372,20 +399,35 @@ def handle_gpu_memory_settings(server_args: Any):
 
         declare_resolution(
             server_args,
-            "_handle_gpu_memory_settings",
+            "handle_mem_fraction_static",
             mem_fraction_static=mem_fraction_static,
         )
 
-    # ------------------------------------------------------------------
-    # Symmetric-memory preallocation
-    # ------------------------------------------------------------------
-
-    if cfg.enable_symm_mem and not envs.SGLANG_SYMM_MEM_PREALLOC_GB_SIZE.is_set():
-        envs.SGLANG_SYMM_MEM_PREALLOC_GB_SIZE.set(4)
-        logger.warning(
-            "Symmetric memory is enabled, setting symmetric memory prealloc size to 4GB as default."
-            "Use environment variable SGLANG_SYMM_MEM_PREALLOC_GB_SIZE to change the prealloc size."
-        )
+    # aiter with a long context keeps attention workspace outside the static pool.
+    model_config = model_config_of(server_args)
+    if (
+        resolved_view(server_args).attention_backend == "aiter"
+        and model_config.context_len > 8192
+    ):
+        if (
+            caller_supplied(server_args, "mem_fraction_static")
+            and envs.SGLANG_AITER_HONOR_EXPLICIT_MEM_FRACTION.get()
+        ):
+            logger.warning(
+                "attention_backend=aiter with context_len=%d (>8192) normally "
+                "scales mem_fraction_static by 0.85 to reserve non-static "
+                "workspace, but SGLANG_AITER_HONOR_EXPLICIT_MEM_FRACTION is set, "
+                "so mem_fraction_static=%.3f is used as-is. Ensure enough memory "
+                "is left for attention workspace and CUDA graphs.",
+                model_config.context_len,
+                cfg.mem_fraction_static,
+            )
+        else:
+            declare_resolution(
+                server_args,
+                "handle_mem_fraction_static",
+                mem_fraction_static=cfg.mem_fraction_static * 0.85,
+            )
 
 
 def reserve_for_graph_mb(server_args: Any) -> float:
