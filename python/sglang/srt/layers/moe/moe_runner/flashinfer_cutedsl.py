@@ -312,6 +312,50 @@ def _log_cutedsl_pdl_off() -> None:
     )
 
 
+def block_swap_ab_static_2cta_gemm1(wrapper: Any) -> None:
+    """Under SGLANG_DISABLE_CUTEDSL_MOE_SWAPAB_STATIC_2CTA_GEMM1, add the swap-AB tactics
+    whose GEMM1 is a static (non-CLC) 2-CTA cluster to the FlashInfer autotuner's blocklist
+    for this wrapper's op, so its tuning neither profiles nor picks them."""
+    if not (
+        envs.SGLANG_DISABLE_CUTEDSL_MOE_SWAPAB_STATIC_2CTA_GEMM1.get()
+        and wrapper.swap_ab
+        and wrapper.quant_mode == "w4a4"
+    ):
+        return
+    from flashinfer.autotuner import AutoTuner, _tactic_to_json_hashable
+    from flashinfer.fused_moe.cute_dsl.blackwell.moe_swap_ab_tuner import (
+        ALL_SWAP_AB_MOE_TACTICS,
+    )
+
+    activation = (
+        "Situ" if wrapper.situ_beta is not None else wrapper.activation_type.name
+    )
+    # The op name CuteDslMoEWrapper.run tunes under, then the runner class.
+    key = (
+        f"CuteDslMoEWrapper::run::{wrapper.quant_mode}::{activation}::SwapAB"
+        f"::{type(wrapper._runner).__name__}"
+    )
+    # A tactic is (route_tile, gemm1, gemm2, k_steps, use_clc);
+    # a GEMM is (mma_tiler_mn, cluster_shape_mn, raster_along_m).
+    blocked = {
+        _tactic_to_json_hashable(tactic)
+        for tactic in ALL_SWAP_AB_MOE_TACTICS
+        if tuple(tactic[1][1]) == (2, 1) and not tactic[4]
+    }
+    # FlashInfer 0.7.4 loads a blocklist only from a file when the AutoTuner is created.
+    AutoTuner.get()._blocklist._invalid.setdefault(key, set()).update(blocked)
+    _log_swap_ab_static_2cta_gemm1_blocked(key=key, count=len(blocked))
+
+
+@functools.lru_cache(maxsize=None)
+def _log_swap_ab_static_2cta_gemm1_blocked(*, key: str, count: int) -> None:
+    log_info_on_rank0(
+        logger,
+        f"CuteDSL MoE: the autotuner skips {count} swap-AB tactics with a static 2-CTA "
+        f"GEMM1 for {key} (SGLANG_DISABLE_CUTEDSL_MOE_SWAPAB_STATIC_2CTA_GEMM1)",
+    )
+
+
 def ensure_cutedsl_wrapper(layer: torch.nn.Module) -> None:
     """Lazily create CuteDslMoEWrapper and resolve scales on first forward.
 
@@ -395,6 +439,7 @@ def ensure_cutedsl_wrapper(layer: torch.nn.Module) -> None:
             **(dict(swiglu_limit=swiglu_limit) if swiglu_limit is not None else {}),
             **pdl_kwargs,
         )
+        block_swap_ab_static_2cta_gemm1(layer._cutedsl_wrapper)
 
         w1_alpha, fc2_input_scale, w2_alpha, used_input_scale = (
             resolve_cutedsl_standard_scales(layer)

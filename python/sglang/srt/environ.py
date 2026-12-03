@@ -1507,6 +1507,9 @@ class Envs:
     # its tuning can leave a 2-CTA FC1 unfinished under an early-launched FC2. PDL is
     # in the tuning cache key, so such a server needs its own autotune seed.
     SGLANG_DISABLE_CUTEDSL_MOE_PDL_ON_PREFILL = EnvBool(False)
+    # Swap-AB CuteDSL MoE: keep the autotuner off every tactic whose GEMM1 runs a 2-CTA
+    # cluster on the static (non-CLC) scheduler, the FC1 that can hang under PDL on SM103.
+    SGLANG_DISABLE_CUTEDSL_MOE_SWAPAB_STATIC_2CTA_GEMM1 = EnvBool(False)
     # Experimental Nemotron small-M NVFP4 path; validated only on SM120.
     SGLANG_OPT_SM120_NVFP4_PHASE_LAYOUT = EnvBool(False)
     # Master switch for the experimental TRT-LLM LoRA fast path; when OFF (default) every
