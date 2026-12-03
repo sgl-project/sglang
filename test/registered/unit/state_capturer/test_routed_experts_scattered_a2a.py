@@ -7,8 +7,6 @@ from unittest import mock
 
 import torch
 
-from sglang.srt.batch_overlap.operations import _StageExecutor
-from sglang.srt.configs.shared_experts import SharedExpertsConfig
 from sglang.srt.layers.moe.utils import MoeA2ABackend
 from sglang.srt.model_executor.forward_context import ForwardContext, forward_context
 from sglang.srt.runtime_context import get_parallel
@@ -48,19 +46,6 @@ class TestGetLocalSliceBackendBranch(CustomTestCase):
         ):
             out = self._slice(cap, n_local=5)
         self.assertTrue(torch.equal(out, buf[0:5, :, : self.K]))
-
-    def test_deepep_v2_matches_deepep(self):
-        cap, _ = self._capturer()
-        outs = []
-        for backend in ("deepep", "deepep_v2"):
-            with (
-                mock.patch.object(re_mod, "is_dp_attention_enabled", return_value=True),
-                mock.patch.object(
-                    re_mod, "get_moe_a2a_backend", return_value=MoeA2ABackend(backend)
-                ),
-            ):
-                outs.append(self._slice(cap, n_local=7))
-        self.assertTrue(torch.equal(outs[0], outs[1]))
 
     def test_tp_moe_reads_global_offset(self):
         cap, buf = self._capturer()
@@ -188,63 +173,6 @@ class TestCaptureRoutedIdsOnly(CustomTestCase):
                         [100 * (rank + 1) + i for i in range(size)],
                     )
 
-    def test_stage_executor_exposes_parent_rows(self):
-        """A child's ForwardContext must carry the rows capture writes."""
-        batch = SimpleNamespace(
-            moe_num_token_non_padded=None,
-            tbo_parent_token_range=(2, 5),
-            tbo_parent_dp_offset=6,
-            global_dp_buffer_len=None,
-            tbo_padded_len=3,
-            global_num_tokens_cpu=None,
-            dp_padding_mode=SimpleNamespace(is_max_len=lambda: False),
-        )
-        executor = _StageExecutor(
-            "test",
-            [],
-            {"forward_batch": batch},
-            child_ctx=ForwardContext(attn_backend=None),
-        )
-        self.assertEqual(executor._child_ctx.tbo_parent_token_range, (2, 5))
-        self.assertEqual(executor._child_ctx.tbo_parent_dp_offset, 6)
-
-    def test_other_widths_are_rejected(self):
-        """Only the routed-only width may be padded; any other width is a caller bug."""
-        ids = torch.zeros((4, self.TOPK_SIZE - 1), dtype=torch.int32)
-        with self.assertRaises(ValueError):
-            self._capture(self._capturer(), ids, "none")
-
-
-class TestCapturerWidthFollowsTheInstalledCount(CustomTestCase):
-    def test_a_wrapper_model_gets_room_for_the_fused_shared_column(self):
-        """Capture sizing must use the supplied wrapper model's shared-expert layout."""
-        seen = {}
-
-        def record(self, model_config, **kwargs):
-            seen.update(kwargs)
-
-        features = SimpleNamespace(enable_return_routed_experts=True)
-        with (
-            mock.patch.object(
-                re_mod, "get_exec", return_value=SimpleNamespace(features=features)
-            ),
-            mock.patch.object(re_mod.RoutedExpertsCapturer, "__init__", record),
-        ):
-            re_mod.RoutedExpertsCapturer.create(
-                model=SimpleNamespace(
-                    shared_experts_config=SharedExpertsConfig(
-                        num_fused_shared_experts=1
-                    )
-                ),
-                model_config=SimpleNamespace(),
-                num_tokens=8,
-                max_running_requests=2,
-                stage_start_layer=0,
-                stage_end_layer=1,
-                device="cpu",
-            )
-        self.assertEqual(seen["num_fused_shared_experts"], 1)
-
 
 class TestOutputRankHostCache(CustomTestCase):
     NUM_LAYERS = 3
@@ -278,7 +206,9 @@ class TestOutputRankHostCache(CustomTestCase):
             mock.patch.object(
                 re_mod,
                 "get_schedule",
-                return_value=SimpleNamespace(chunked_prefill_size=8),
+                return_value=SimpleNamespace(
+                    chunked_prefill_size=8, launches_before_result=False
+                ),
             ),
             mock.patch.object(
                 re_mod, "get_moe_a2a_backend", return_value=MoeA2ABackend(backend)

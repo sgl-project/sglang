@@ -2,6 +2,7 @@
 title: MiniMax-M2.7
 metatags:
     description: "Deploy MiniMax-M2.7 with SGLang on NVIDIA GPUs, AMD GPUs, and Intel Xeon CPUs — model self-evolution, professional software engineering, and native agent teams."
+modalities: [text]
 ---
 
 ## 1. Model Introduction

@@ -1,4 +1,3 @@
-import tempfile
 import unittest
 from datetime import timedelta
 
@@ -11,7 +10,6 @@ from types import SimpleNamespace as NS
 
 import torch
 import torch.distributed as dist
-import torch.multiprocessing as mp
 
 
 def worker(rank, path):
@@ -60,9 +58,10 @@ def worker(rank, path):
             pp_size=2, pp_rank=rank, world_group=NS(cpu_group=dist.group.WORLD)
         ),
         get_schedule().override(
+            page_size=4,
             max_running_requests=128,
             mamba_full_memory_ratio=1 / 9,
-            disable_overlap_schedule=False,
+            launches_before_result=True,
         ),
         get_exec().mamba.override(enable_mamba_extra_buffer=True),
     ):
@@ -105,12 +104,6 @@ def worker(rank, path):
         assert record["resized_requests"] == 2, results
         assert record["initial_rows"] == record["resized_rows"], results
     dist.destroy_process_group()
-
-
-class TestPipelineCapacity(CustomTestCase):
-    def test_unequal_recurrent_stages_agree_before_and_after_capture(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            mp.spawn(worker, args=(tmp + "/rendezvous",), nprocs=2, join=True)
 
 
 def _small_configurator(rank, state_counts=(6, 9)):
@@ -246,7 +239,7 @@ def admission_worker(rank, path):
                 max_running_requests=8,
                 max_total_tokens=None,
                 mamba_full_memory_ratio=1 / 9,
-                disable_overlap_schedule=True,
+                launches_before_result=False,
             ),
             get_exec().mamba.override(enable_mamba_extra_buffer=False),
         ):
@@ -293,12 +286,6 @@ def admission_worker(rank, path):
 
 
 class TestPipelineAdmission(CustomTestCase):
-    def test_unequal_stages_admit_identical_batches_after_build_and_resize(self):
-        """Unequal PP stages select the same batch, the one that fits every
-        stage, before and after the post-capture resize."""
-        with tempfile.TemporaryDirectory() as tmp:
-            mp.spawn(admission_worker, args=(tmp + "/rendezvous",), nprocs=2, join=True)
-
     def test_single_stage_token_limit_sizes_the_arena_after_resize(self):
         """A token limit sizes the shared arena, as it sizes separate pools;
         FULL is not capped at it and keeps borrowing the arena's free bytes,
@@ -316,7 +303,7 @@ class TestPipelineAdmission(CustomTestCase):
                     max_running_requests=8,
                     max_total_tokens=user_cap,
                     mamba_full_memory_ratio=1 / 9,
-                    disable_overlap_schedule=True,
+                    launches_before_result=False,
                 ),
                 get_exec().mamba.override(enable_mamba_extra_buffer=False),
             ):

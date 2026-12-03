@@ -170,6 +170,7 @@ from sglang.srt.runtime_context import (
     get_disagg,
     get_memory,
     get_parallel,
+    get_schedule,
     get_spec,
 )
 from sglang.srt.utils import ceil_align, is_npu, rank_consensus_checker
@@ -183,7 +184,7 @@ _is_npu = is_npu()
 
 if TYPE_CHECKING:
     from sglang.srt.managers.io_struct import AbortReq
-    from sglang.srt.managers.schedule_batch import Req
+    from sglang.srt.managers.req import Req
     from sglang.srt.managers.scheduler import Scheduler
     from sglang.srt.mem_cache.kv.storage import KVStorage
     from sglang.srt.speculative.dflash_draft_ring import DFlashDraftKVRing
@@ -355,6 +356,7 @@ class HybridMambaDecodeReqToTokenPool(HybridReqToTokenPool):
         mamba_envelope_layout: bool = False,
         enable_linear_replayssm_spec: bool = False,
         allocate_intermediate_ssm: bool = True,
+        enable_linear_lossless_verify: bool = False,
         short_conv_layer_ids: Optional[List[int]] = None,
         short_conv_state_shape: Optional[Tuple[int, int]] = None,
         ngram_context_len: int = 0,
@@ -420,6 +422,7 @@ class HybridMambaDecodeReqToTokenPool(HybridReqToTokenPool):
             mamba_envelope_layout=mamba_envelope_layout,
             enable_linear_replayssm_spec=enable_linear_replayssm_spec,
             allocate_intermediate_ssm=allocate_intermediate_ssm,
+            enable_linear_lossless_verify=enable_linear_lossless_verify,
             short_conv_layer_ids=short_conv_layer_ids,
             short_conv_state_shape=short_conv_state_shape,
             replayssm_request_ring=replayssm_request_ring,
@@ -530,8 +533,7 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
         # in-flight forward, so publish on the next call, off that stream.
         self._defer_publish = (
             envs.SGLANG_ENABLE_DISAGG_DECODE_DEFERRED_PUBLISH.get()
-            and scheduler.enable_overlap
-            and parallel.pp_size == 1
+            and get_schedule().launches_before_result
             and not scheduler.enable_hisparse
             # Staging registers a room only at publish but polls every queued request.
             and not transfer_queue.enable_staging
@@ -1424,7 +1426,7 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
                     extra_reserved_reqs=len(resumed_reqs),
                 )
 
-            if self.scheduler.enable_overlap:
+            if get_schedule().launches_before_result:
                 # A request that finished last step can still have its forward in
                 # flight, writing slots this request was just given.
                 self.scheduler.schedule_stream.wait_stream(
@@ -2050,6 +2052,10 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
 
         for decode_req in failed_reqs:
             self.scheduler.request_retirer.release(decode_req.req, checkpoint=False)
+            if self.kv_manager.enable_deferred_decode_kv_release:
+                self.kv_manager.clear_deferred_abort_state(
+                    decode_req.req.bootstrap_room
+                )
 
         move(preallocated_reqs, dst)
         self.note_destinations_queued(len(preallocated_reqs))
@@ -2416,7 +2422,7 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
                 [to_host(indices) for indices in payload] for payload in state_indices
             ]
             # Fence both the D2H and the prior forward before exposing reused pages.
-            if self.scheduler.enable_overlap:
+            if get_schedule().launches_before_result:
                 forward_done = self.scheduler.device_module.Event()
                 forward_done.record(stream=self.scheduler.forward_stream)
                 torch.cuda.current_stream().wait_event(forward_done)
@@ -2430,7 +2436,7 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
         to_device = metadata_kwargs.get("destination") != KVTransferDestination.HOST
         held = (
             readback_ready is None
-            and self.scheduler.enable_overlap
+            and get_schedule().launches_before_result
             and not self._defer_publish
             and to_device
         )
@@ -4204,12 +4210,7 @@ class SchedulerDisaggregationDecodeMixin:
     def _flush_staging_scatters(self: Scheduler) -> None:
         handler = self.disagg_decode_transfer_queue.staging_handler
         if handler is not None and handler._defer_scatter:
-            stream = (
-                self.forward_stream
-                if self.enable_overlap or get_parallel().pp_size > 1
-                else self.schedule_stream
-            )
-            handler.flush_pending_scatters(stream)
+            handler.flush_pending_scatters(self.forward_stream)
 
     def _run_batch_prebuilt(
         self: Scheduler, batch: ScheduleBatch
@@ -4262,7 +4263,7 @@ class SchedulerDisaggregationDecodeMixin:
         if batch is None:
             return None
         nonblocking = self._nonblocking_admit_in_scope(batch)
-        if self.enable_overlap and not nonblocking:
+        if get_schedule().launches_before_result and not nonblocking:
             # A finished request can still have a redundant forward writing a
             # row the admitted request will seed.
             self.schedule_stream.wait_stream(self.forward_stream)
@@ -4283,6 +4284,9 @@ class SchedulerDisaggregationDecodeMixin:
             batch.seq_lens.record_stream(self.forward_stream)
         else:
             batch.process_prebuilt(self.future_map)
+        if self.spec_algorithm.is_ngram() and self.draft_worker is not None:
+            # No extend ran here, so the decode corpus has none of the prompt yet.
+            self.draft_worker.insert_prompt_tails(batch)
         return batch
 
     def _nonblocking_admit_in_scope(self: Scheduler, batch: ScheduleBatch) -> bool:
@@ -4291,7 +4295,7 @@ class SchedulerDisaggregationDecodeMixin:
         return (
             envs.SGLANG_ENABLE_NV_MEGA_RUNTIME_OPTIMIZATION.get()
             and envs.SGLANG_ENABLE_NV_MEGA_PDDEC_RUNTIME_OPTIMIZATION.get()
-            and self.enable_overlap
+            and get_schedule().launches_before_result
             and self.spec_algorithm.is_eagle()
             and not self.enable_hisparse
             # Cache checkpointing may free/rebind allocator pages on this stream;
@@ -4469,16 +4473,13 @@ class SchedulerDisaggregationDecodeMixin:
             self.token_to_kv_pool_allocator,
             self.tree_cache,
             self.model_config,
-            self.enable_overlap,
             self.spec_algorithm,
         )
 
         # construct fake completed prefill
         new_batch.prepare_for_prebuilt()
-        self.sampler_params_pool.write(new_batch.reqs)
         # Replays the prefill node's output token into the penalty history.
-        self.penalty_status_pool.alloc(new_batch.reqs)
-        self.penalty_status_pool.reset_history(new_batch.reqs)
+        self.sampling_params_pool.admit(new_batch.reqs)
         return new_batch
 
     def _start_host_restores(self: Scheduler) -> None:
@@ -4501,14 +4502,7 @@ class SchedulerDisaggregationDecodeMixin:
         # copy is recorded by are built on the schedule stream, where page moves
         # read them: on the forward stream they would not exist yet.
         on_forward = get_memory().hicache_io_backend == "kernel"
-        # As in run_batch: without overlap or PP, forwards run on the schedule
-        # stream.
-        forward_stream = (
-            self.forward_stream
-            if self.enable_overlap or get_parallel().pp_size > 1
-            else self.schedule_stream
-        )
-        if not on_forward and self.enable_overlap:
+        if not on_forward and get_schedule().launches_before_result:
             # A finished request can still have one redundant forward in flight,
             # and a copy may write a reused row: order the copies after it. Fence
             # only the copy stream, as HiCache loads do: index preparation must
@@ -4518,7 +4512,7 @@ class SchedulerDisaggregationDecodeMixin:
             start_restore_kv_cache(
                 req,
                 self.tree_cache,
-                copy_stream=forward_stream if on_forward else None,
+                copy_stream=self.forward_stream if on_forward else None,
             )
 
     def _host_restores_ready(self: Scheduler) -> set[int]:
