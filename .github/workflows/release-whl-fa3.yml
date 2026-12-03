@@ -96,6 +96,9 @@ jobs:
     runs-on: 8-gpu-h200
     timeout-minutes: 90
     steps:
+      # For .github/actions/setup-test-venv.
+      - uses: actions/checkout@v4
+
       - name: Checkout sgl-flash-attn
         uses: actions/checkout@v4
         with:
@@ -114,6 +117,9 @@ jobs:
           path: dist/
           merge-multiple: true
           pattern: fa3-wheel-x86_64
+
+      - name: Set up Python 3.12 venv
+        uses: ./.github/actions/setup-test-venv
 
       - name: Install wheel and deps
         run: |
