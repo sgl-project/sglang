@@ -416,7 +416,8 @@ def get_default_attn_backend(server_args: Any, use_mla_backend: bool, model_conf
         1.3 In other cases, we will use flashinfer if available and its FA2 prefill
             handles the model's head dims, otherwise use triton.
     2. Models with MLA Architecture and using FA3
-        2.1 We will use FA3 backend on hopper.
+        2.1 We will use FA3 backend on hopper, or Triton with an fp8_e4m3 KV
+            cache when no phase backend or prefill CP is set.
         2.2 We will use Flashinfer backend on blackwell.
         2.3 Otherwise, we will use triton backend.
     """
@@ -476,6 +477,18 @@ def get_default_attn_backend(server_args: Any, use_mla_backend: bool, model_conf
     else:
         # MLA architecture
         if get_platform().is_hopper_with_cuda_12_3:
+            # FA3 has no FP8 kernel for MLA's 512-wide value head, so with an
+            # FP8 KV cache it casts each layer's whole latent pool to BF16 on
+            # every forward. Triton reads the FP8 cache directly. Prefill CP
+            # and a backend set for only one phase keep FA3: Triton has no
+            # prefill CP path, and one explicit phase should not move the other.
+            if (
+                cfg.kv_cache_dtype == "fp8_e4m3"
+                and not cfg.enable_prefill_cp
+                and cfg.prefill_attention_backend is None
+                and cfg.decode_attention_backend is None
+            ):
+                return "triton"
             return "fa3"
         elif get_platform().is_sm100:
             return "flashinfer"
