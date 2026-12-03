@@ -5402,6 +5402,7 @@ fn fallible_node_boundaries_reject_stale_handles() {
             vec![1],
             Tensor::from_slice(&[10i64]),
             vec!["hash".to_string()],
+            None,
         ),
         Err(TreeCoreRuntimeError::NodeAccess(NodeAccessError { node_id }))
             if node_id == stale_root
