@@ -731,9 +731,8 @@ class CommonKVManager(BaseKVManager):
         self._dcp_pack_max_tokens = max_tokens
 
     def check_status(self, bootstrap_room: int) -> KVPoll:
-        # A room absent from request_status (concluded and cleaned up, or never
-        # registered under a racing n>1 fan-out) polls as Failed, so one stale
-        # room cannot raise KeyError and take down the scheduler.
+        # A room already concluded and cleaned up (or shared by a racing n>1
+        # fan-out) polls as Failed instead of raising KeyError.
         return self.request_status.get(bootstrap_room, KVPoll.Failed)
 
     def check_status_pp_consensus(self, bootstrap_room: int) -> KVPoll:

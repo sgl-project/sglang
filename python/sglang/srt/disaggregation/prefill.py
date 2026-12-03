@@ -740,9 +740,8 @@ class PrefillBootstrapQueue:
                 req.time_stats.set_wait_queue_entry_time()
                 req.arrival_processed_tokens = self.scheduler.processed_tokens_counter
             else:
-                # Sender advanced past the bootstrap handshake before the request
-                # left the queue (a racing n>1 fan-out can do this); fail just this
-                # request rather than raising and killing the scheduler.
+                # A sender past the handshake while its request still waits here
+                # (a racing n>1 fan-out) fails that request, not the scheduler.
                 logger.warning(
                     f"Unexpected poll state {poll} for req {req.rid} in "
                     "move_bootstrapped; failing the request."
@@ -1749,8 +1748,7 @@ class SchedulerDisaggregationPrefillMixin:
             self.checkpoint_disagg_prefill(req)
             return True
         else:
-            # See move_bootstrapped: an unexpected post-handshake poll fails this
-            # request rather than raising and killing the scheduler.
+            # As in move_bootstrapped: fail the request, not the scheduler.
             logger.warning(
                 f"Unexpected poll state {poll} for req {req.rid} in "
                 "handle_pending_bootstrap; failing the request."

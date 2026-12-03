@@ -1096,24 +1096,26 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
         self.sampling_params_class = SamplingParams
         self.signal_handler_class = SignalHandler
 
-    def _opens_kv_handshake(self, obj: GenerateReqInput) -> bool:
-        """Whether any item of this normalized request registers its
-        bootstrap_room with a real transfer backend. A hostless request the
-        prefill answers alone and the fake backend transfer nothing, so their
-        samples can share a room harmlessly."""
+    def _shares_kv_handshake_room(self, obj: GenerateReqInput) -> bool:
+        # The n>1 fan-out copies one bootstrap_room into every sample; only a
+        # request the prefill answers alone or the fake backend registers none.
         if self.disaggregation_mode not in (
             DisaggregationMode.PREFILL,
             DisaggregationMode.DECODE,
         ):
             return False
-        if get_disagg().disaggregation_transfer_backend == "fake":
+        if obj.parallel_sample_num == 1:
             return False
-        hosts = obj.bootstrap_host
-        if not isinstance(hosts, list):
-            hosts = [hosts]
-        return any(
-            host is not None or self.disaggregation_mode == DisaggregationMode.DECODE
-            for host in hosts
+        transfer_backend = TransferBackend(get_disagg().disaggregation_transfer_backend)
+        if transfer_backend == TransferBackend.FAKE:
+            return False
+        return not all(
+            lacks_decode_peer(
+                obj[i],
+                disaggregation_mode=self.disaggregation_mode,
+                transfer_backend=transfer_backend,
+            )
+            for i in range(obj.batch_size)
         )
 
     async def generate_request(
@@ -1136,13 +1138,7 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                 "--enable-strict-thinking"
             )
 
-        if (
-            isinstance(obj, GenerateReqInput)
-            and getattr(obj, "parallel_sample_num", 1) > 1
-            and self._opens_kv_handshake(obj)
-        ):
-            # The fan-out below gives every sample the same bootstrap_room, so
-            # n samples would share one prefill<->decode handshake room.
+        if isinstance(obj, GenerateReqInput) and self._shares_kv_handshake_room(obj):
             raise ValueError(
                 "Parallel sampling (n > 1) is not supported under PD "
                 "disaggregation; send n separate requests instead."
