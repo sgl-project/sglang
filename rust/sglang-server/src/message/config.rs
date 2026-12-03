@@ -23,7 +23,7 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
-use sglang_mm::common::fetch::MediaPolicy;
+use sglang_media_fetch::MediaPolicy;
 
 /// Python's `--grpc-response-timeout-secs` default.
 pub const DEFAULT_GRPC_RESPONSE_TIMEOUT_SECS: u64 = 300;

@@ -5,12 +5,12 @@
 //! layer's prefetch and this walk disagree.
 
 use bytes::Bytes;
-use sglang_mm::common::fetch::{ByteBudget, fetch_bytes_budgeted};
 
 use crate::message::multimodal::{MediaHints, MmItem};
 use crate::message::request::MmData;
 use crate::message::types::TokenIds;
 use crate::multi_modality::worker::MediaError;
+use sglang_media_fetch::{ByteBudget, MAX_REQUEST_BYTES, fetch_bytes_budgeted};
 
 /// Fully resolved media for a multimodal processor. I/O sources were
 /// prefetched on the async API layer; data URLs and bare base64 are decoded on
@@ -33,7 +33,7 @@ pub fn resolve_media_work(
     input_ids: TokenIds,
     mm: MmData,
 ) -> Result<ResolvedMediaWork, MediaError> {
-    resolve_media_work_with_budget(input_ids, mm, sglang_mm::driver::MAX_REQUEST_BYTES)
+    resolve_media_work_with_budget(input_ids, mm, MAX_REQUEST_BYTES)
 }
 
 fn resolve_media_work_with_budget(

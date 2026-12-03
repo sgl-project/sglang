@@ -8,7 +8,33 @@
 use std::collections::BTreeMap;
 
 use serde::Serialize;
-use sglang_mm::pipeline::{Tensor, TensorData};
+
+/// A feature or auxiliary tensor's values, in the dtypes the scheduler reads.
+pub enum TensorData {
+    F32(Vec<f32>),
+    I64(Vec<i64>),
+    /// Raw BF16 bits, handed to numpy as u16.
+    Bf16(Vec<u16>),
+}
+
+impl TensorData {
+    pub fn len(&self) -> usize {
+        match self {
+            Self::F32(data) => data.len(),
+            Self::I64(data) => data.len(),
+            Self::Bf16(data) => data.len(),
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+}
+
+pub struct Tensor {
+    pub shape: Vec<usize>,
+    pub data: TensorData,
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize)]
 #[serde(rename_all = "lowercase")]

@@ -8,12 +8,7 @@
 use crate::common::{self, fetch, par, token_layout};
 use crate::pipeline::{DecodedMedia, MmFamilyProcessor, PositionOutput, ProcessedItem};
 
-/// Per-request media byte bound. Every source consumes this aggregate budget;
-/// [`fetch::MAX_FETCH_BYTES`] additionally caps each remote I/O stream. There
-/// is deliberately no item-count bound: like the Python frontend, a request
-/// may carry any number of items within the byte budget (per-modality counts
-/// are the server's `--limit-mm-data-per-request`).
-pub const MAX_REQUEST_BYTES: u64 = 1280 << 20;
+pub use crate::common::fetch::MAX_REQUEST_BYTES;
 
 /// One raw image source from the request.
 #[derive(Debug)]
