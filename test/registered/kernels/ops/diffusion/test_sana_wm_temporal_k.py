@@ -90,6 +90,42 @@ class TestSanaWMTemporalK(CustomTestCase):
             torch.equal(got, self.model._temporal_short_conv(x, conv, (2, 2, 2)))
         )
 
+    @torch.inference_mode()
+    def test_global_hooks_and_instance_forward_see_both_directions(self):
+        x = torch.randn(1, 8, 32, device="cuda", dtype=torch.bfloat16)
+        conv = wm._ShortConvolution(32, 4).cuda().bfloat16()
+        shape = (2, 2, 2)
+        module = torch.nn.modules.module
+        for hook in (
+            module.register_module_forward_pre_hook,
+            module.register_module_forward_hook,
+        ):
+            with self.subTest(hook=hook.__name__):
+                calls = []
+                with hook(lambda layer, *_: calls.append(layer)):
+                    got = self.model._dense_temporal_k(x, conv, shape)
+                self.assertEqual(calls, [conv, conv])
+                self.assertFalse(self.gate.verified_sigs)
+                self.assertTrue(
+                    torch.equal(got, self.model._temporal_short_conv(x, conv, shape))
+                )
+
+        forward = conv.forward
+        calls = []
+
+        def adjusted(x):
+            calls.append(x.shape)
+            y, state = forward(x)
+            return y + 1, state
+
+        conv.forward = adjusted
+        got = self.model._dense_temporal_k(x, conv, shape)
+        self.assertEqual(len(calls), 2)
+        self.assertFalse(self.gate.verified_sigs)
+        self.assertTrue(
+            torch.equal(got, self.model._temporal_short_conv(x, conv, shape))
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

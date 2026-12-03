@@ -2190,8 +2190,12 @@ class BidirectionalGDNUCPESinglePathLiteLA(nn.Module):
             or conv.kernel_size != 4
             or conv.weight.dtype != x.dtype
             or not conv.weight.is_contiguous()
+            or "forward" in vars(conv)
+            or conv._compiled_call_impl is not None
             or conv._forward_pre_hooks
             or conv._forward_hooks
+            or nn.modules.module._global_forward_pre_hooks
+            or nn.modules.module._global_forward_hooks
             or torch.is_grad_enabled()
             or torch.compiler.is_compiling()
             or torch.cuda.get_device_capability(x.device)[0] != 10
