@@ -189,12 +189,12 @@ class _Search:
     def __init__(
         self,
         kinds: Sequence[str],
+        *,
         m: PPPartitionCostModel,
         pp_size: int,
         memory: Optional[StageMemory],
         proxy_tokens: int,
         max_linear_layers: Optional[int] = None,
-        *,
         linear_layers: Sequence[int] = (),
     ) -> None:
         self.num_layers = len(kinds)
@@ -331,12 +331,12 @@ class _Search:
 
 def best_partition(
     kinds: Sequence[str],
+    *,
     speed: Sequence[float],
     m: PPPartitionCostModel,
     memory: Optional[StageMemory] = None,
     kv_floor_tokens: float = 0.0,
     proxy_tokens: int = 0,
-    *,
     linear_layers: Sequence[int] = (),
 ) -> Tuple[Tuple[int, ...], float]:
     """The split of len(kinds) layers over len(speed) stages minimizing the slowest
@@ -360,11 +360,11 @@ def best_partition(
     for max_linear_layers in caps:
         search = _Search(
             kinds,
-            m,
-            len(speed),
-            memory,
-            proxy_tokens,
-            max_linear_layers,
+            m=m,
+            pp_size=len(speed),
+            memory=memory,
+            proxy_tokens=proxy_tokens,
+            max_linear_layers=max_linear_layers,
             linear_layers=linear_layers,
         )
         value, part = search.best(speed, kv_floor_tokens=kv_floor_tokens)
@@ -509,14 +509,14 @@ def resolve(
     factors, clamped = _speed_factors(stage_speed, 1.0 if fixed_speed else burn_scale)
     search_start = time.perf_counter()
     search = _Search(
-        kinds, m, pp_size, memory, proxy_tokens, linear_layers=linear_layers
+        kinds, m=m, pp_size=pp_size, memory=memory, proxy_tokens=proxy_tokens, linear_layers=linear_layers
     )
     reference = default_partition(len(kinds), pp_size)
     floor = 0.0
     if m.kv_bytes_per_token:
         floor = m.kv_floor * search.min_kv_capacity(reference)
     part, value = best_partition(
-        kinds, factors, m, memory, floor, proxy_tokens, linear_layers=linear_layers
+        kinds, speed=factors, m=m, memory=memory, kv_floor_tokens=floor, proxy_tokens=proxy_tokens, linear_layers=linear_layers
     )
     ref_starts = [sum(reference[:s]) for s in range(pp_size)]
     ref_value = max(
@@ -614,6 +614,69 @@ def _load_cost_model(
     )
 
 
+def _preflight_error(*, model_config, use_mla_backend: bool) -> str:
+    """Return the first preflight error, or an empty string when auto can run."""
+    import torch
+
+    from sglang.srt.environ import envs
+    from sglang.srt.runtime_context import get_disagg, get_memory, get_model
+    from sglang.srt.utils.common import parse_connector_type
+
+    if envs.SGLANG_PP_LAYER_PARTITION.get() is not None:
+        return (
+            "SGLANG_PP_LAYER_PARTITION and SGLANG_ENABLE_PP_PARTITION_AUTO are "
+            "mutually exclusive; unset one"
+        )
+    elif get_model().weight_cache_mode in ("daemon", "client"):
+        return (
+            "SGLANG_ENABLE_PP_PARTITION_AUTO cannot be used with "
+            "--weight-cache-mode daemon or client: weight-cache daemons load the "
+            "default split in separate processes and do not receive the auto split"
+        )
+    elif get_model().load_format == "sharded_state" or (
+        get_model().load_format == "remote"
+        and parse_connector_type(
+            getattr(model_config, "model_weights", model_config.model_path)
+        )
+        == "redis"
+    ):
+        return (
+            "SGLANG_ENABLE_PP_PARTITION_AUTO cannot be used with "
+            "--load-format sharded_state or remote with a KV connector: each shard "
+            "is keyed by pp_rank * tp_size + tp_rank and contains that stage's "
+            "layer names; a different auto split cannot load the saved shard. "
+            "Use an explicit SGLANG_PP_LAYER_PARTITION matching the checkpoint instead"
+        )
+    elif (
+        get_memory().hicache_storage_backend is not None
+        and get_memory().hicache_storage_key_scheme != "unified"
+    ):
+        return (
+            "SGLANG_ENABLE_PP_PARTITION_AUTO with --hicache-storage-backend requires "
+            "--hicache-storage-key-scheme unified: rank-suffix keys omit layer ranges, "
+            "so different auto splits can silently load KV for the wrong layers"
+        )
+    elif get_disagg().disaggregation_mode == "decode":
+        return (
+            "SGLANG_ENABLE_PP_PARTITION_AUTO cannot be used with "
+            "--disaggregation-mode decode and pp_size > 1: PD KV transfers require the "
+            "same layer range on corresponding stages; use matching explicit "
+            "SGLANG_PP_LAYER_PARTITION values instead"
+        )
+    elif get_disagg().disaggregation_mode == "prefill" and not use_mla_backend:
+        return (
+            "SGLANG_ENABLE_PP_PARTITION_AUTO cannot be used with "
+            "--disaggregation-mode prefill and the MHA backend: the existing "
+            "get_mha_kv_ptrs_with_pp pointer-mapping bug can send V to the wrong "
+            "decode layers with an uneven split. Only the MLA backend uses absolute "
+            "layer offsets; use an explicit SGLANG_PP_LAYER_PARTITION instead "
+            "until the MHA bug is fixed separately"
+        )
+    elif not torch.cuda.is_available():
+        return "SGLANG_ENABLE_PP_PARTITION_AUTO needs CUDA GPUs"
+    return ""
+
+
 def maybe_apply(
     *,
     model_config,
@@ -632,13 +695,10 @@ def maybe_apply(
     from sglang.srt.environ import envs
     from sglang.srt.runtime_context import (
         get_disagg,
-        get_memory,
-        get_model,
         get_parallel,
         get_schedule,
         max_prefill_buffer_tokens,
     )
-    from sglang.srt.utils.common import parse_connector_type
 
     par = get_parallel()
     if (
@@ -654,59 +714,9 @@ def maybe_apply(
         torch.distributed.all_gather_object(out, obj, group=world.cpu_group)
         return out
 
-    preflight = ""
-    if envs.SGLANG_PP_LAYER_PARTITION.get() is not None:
-        preflight = (
-            "SGLANG_PP_LAYER_PARTITION and SGLANG_ENABLE_PP_PARTITION_AUTO are "
-            "mutually exclusive; unset one"
-        )
-    elif get_model().weight_cache_mode in ("daemon", "client"):
-        preflight = (
-            "SGLANG_ENABLE_PP_PARTITION_AUTO cannot be used with "
-            "--weight-cache-mode daemon or client: weight-cache daemons load the "
-            "default split in separate processes and do not receive the auto split"
-        )
-    elif get_model().load_format == "sharded_state" or (
-        get_model().load_format == "remote"
-        and parse_connector_type(
-            getattr(model_config, "model_weights", model_config.model_path)
-        )
-        == "redis"
-    ):
-        preflight = (
-            "SGLANG_ENABLE_PP_PARTITION_AUTO cannot be used with "
-            "--load-format sharded_state or remote with a KV connector: each shard "
-            "is keyed by pp_rank * tp_size + tp_rank and contains that stage's "
-            "layer names; a different auto split cannot load the saved shard. "
-            "Use an explicit SGLANG_PP_LAYER_PARTITION matching the checkpoint instead"
-        )
-    elif (
-        get_memory().hicache_storage_backend is not None
-        and get_memory().hicache_storage_key_scheme != "unified"
-    ):
-        preflight = (
-            "SGLANG_ENABLE_PP_PARTITION_AUTO with --hicache-storage-backend requires "
-            "--hicache-storage-key-scheme unified: rank-suffix keys omit layer ranges, "
-            "so different auto splits can silently load KV for the wrong layers"
-        )
-    elif get_disagg().disaggregation_mode == "decode":
-        preflight = (
-            "SGLANG_ENABLE_PP_PARTITION_AUTO cannot be used with "
-            "--disaggregation-mode decode and pp_size > 1: PD KV transfers require the "
-            "same layer range on corresponding stages; use matching explicit "
-            "SGLANG_PP_LAYER_PARTITION values instead"
-        )
-    elif get_disagg().disaggregation_mode == "prefill" and not use_mla_backend:
-        preflight = (
-            "SGLANG_ENABLE_PP_PARTITION_AUTO cannot be used with "
-            "--disaggregation-mode prefill and the MHA backend: the existing "
-            "get_mha_kv_ptrs_with_pp pointer-mapping bug can send V to the wrong "
-            "decode layers with an uneven split. Only the MLA backend uses absolute "
-            "layer offsets; use an explicit SGLANG_PP_LAYER_PARTITION instead "
-            "until the MHA bug is fixed separately"
-        )
-    elif not torch.cuda.is_available():
-        preflight = "SGLANG_ENABLE_PP_PARTITION_AUTO needs CUDA GPUs"
+    preflight = _preflight_error(
+        model_config=model_config, use_mla_backend=use_mla_backend
+    )
     kinds, linear_layers = layer_layout(model_config)
     m = _load_cost_model(
         path=envs.SGLANG_PP_PARTITION_AUTO_COST_MODEL.get(),
