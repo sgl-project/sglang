@@ -68,6 +68,7 @@ def test_pp_pool_mask_allocation_and_budget(start, end, ratio, shared):
     ):
         kvc = SimpleNamespace(
             is_draft_worker=False,
+            post_capture_kv_active=False,
             loc_space_scale=1,
             device="cpu",
             kv_cache_dtype=torch.float8_e4m3fn,
