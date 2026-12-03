@@ -273,6 +273,11 @@ export const DiffusionModelCatalog = ({ category }) => {
       cookbook: "/cookbook/diffusion/MiniMax/MiniMax-H3#pika-h3-flex-six-step-adapters",
     },
     {
+      name: "pi-H3",
+      modelIds: ["Lakonik/pi-H3"],
+      cookbook: "/cookbook/diffusion/MiniMax/MiniMax-H3#pi-h3-2-and-4-step-adapters-decoder-free-video",
+    },
+    {
       name: "VDN-H3",
       modelIds: ["OpenVDN/vdn-minimax-h3"],
       cookbook: "/cookbook/diffusion/MiniMax/MiniMax-H3#7-vdn-h3-hybrid-attention-8-step-distill",
@@ -363,7 +368,7 @@ export const DiffusionModelCatalog = ({ category }) => {
     {
       name: "FLUX 3 Action",
       modelIds: ["black-forest-labs/flux-3-action-droid"],
-      cookbook: "/cookbook/vla/FLUX/FLUX-3-Action",
+      cookbook: "/cookbook/diffusion/FLUX/FLUX-3-Action",
     },
     {
       name: "Praxis-1",
@@ -371,7 +376,7 @@ export const DiffusionModelCatalog = ({ category }) => {
         "runwayml/praxis-1-droid-lerobot",
         "runwayml/praxis-1-yam-lerobot",
       ],
-      cookbook: "/cookbook/vla/Runway/Praxis-1",
+      cookbook: "/cookbook/diffusion/Runway/Praxis-1",
     },
     {
       name: "LingBotWorld",
@@ -397,7 +402,16 @@ export const DiffusionModelCatalog = ({ category }) => {
     {
       name: "Pi0.5",
       modelIds: ["lerobot/pi05_base", "lerobot/pi05_libero_base"],
-      cookbook: "/cookbook/vla/OpenPI/Pi0.5",
+      cookbook: "/cookbook/diffusion/OpenPI/Pi0.5",
+    },
+    {
+      name: "Motubrain 2.0",
+      modelIds: [
+        "GensPI/Motubrain2.0-Base",
+        "GensPI/Motubrain2.0-Distill",
+        "GensPI/Motubrain2.0-Base-AgileX-Piper",
+      ],
+      cookbook: "/cookbook/diffusion/GensPI/Motubrain-2.0",
     },
   ],
   };

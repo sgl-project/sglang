@@ -64,7 +64,9 @@ impl Runnable for Dispatcher {
                     for b in buckets.iter_mut() {
                         b.clear();
                     }
-                    let decoded = for_each_chunk(body, |ev| {
+                    // A slice of the frame, not a copy: the prompt top-logprob
+                    // columns ride on as slices of it.
+                    let decoded = for_each_chunk(&bytes.slice(1..), |ev| {
                         // The rid picks the shard; a hash collision only co-locates two
                         // requests now, it no longer merges them.
                         buckets[ev.rid.shard(shards)].push(ev);
