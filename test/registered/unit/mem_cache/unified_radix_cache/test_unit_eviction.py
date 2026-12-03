@@ -10,6 +10,7 @@ import random
 import unittest
 from array import array
 from dataclasses import replace
+from types import SimpleNamespace
 from unittest.mock import patch
 
 from sglang.srt.arg_groups.mamba_hook import handle_mamba_backend
@@ -38,7 +39,13 @@ class _Tree:
     """A FULL + MAMBA unified radix cache over CPU tensors, page size 1."""
 
     def __init__(
-        self, unit_eviction, *, kv_size=256, mamba_cache_size=64, checkpoints_level=None
+        self,
+        unit_eviction,
+        *,
+        kv_size=256,
+        mamba_cache_size=64,
+        checkpoints_level=None,
+        sessions=False,
     ):
         cfg = CacheConfig(
             components=(FULL, MAMBA),
@@ -54,7 +61,9 @@ class _Tree:
             "sglang.test.kits.unified_radix_cache.fixtures.get_device",
             return_value="cpu",
         ):
-            self.cache, self.allocator, self.pool = build_fixture(cfg)
+            self.cache, self.allocator, self.pool = build_fixture(
+                cfg, enable_session_radix_cache=sessions
+            )
         self.core = self.cache.tree_core
         self.kv_capacity = self.allocator.available_size()
         self.rid = 0
@@ -76,6 +85,17 @@ class _Tree:
         else:
             params.allow_missing_mamba = True
         self.cache.insert(params)
+
+    def register_session(self, session_id, tokens):
+        """Tag the path to ``tokens`` with ``session_id``, as a finished turn
+        of a session does with --enable-session-radix-cache."""
+        generation = self.cache.ensure_session_generation(session_id)
+        self.cache.session_refs.register_session_ref(
+            SimpleNamespace(
+                session_id=session_id, session_generation=generation, session=None
+            ),
+            leaf=self.node(tokens).id,
+        )
 
     def node(self, tokens):
         """The node whose key ends right after ``tokens``, or None."""
@@ -169,15 +189,16 @@ class TestMambaUnitEviction(CustomTestCase):
         tree.insert(C, state=False)
         tree.insert(D)
         tree.insert(D + [9], state=False)
-        released = [tree.node(B), tree.node(C)]
+        released = [tree.node(B).id, tree.node(C).id]
         tree.core.lru_lists[MAMBA].reset_node_mru(tree.node(D))
         tree.cache.evict(EvictParams(mamba_num=1))
         self.assertIsNone(tree.node(B))
         self.assertTrue(tree.has_kv(A), "D's state still needs the shared prefix")
         self.assertTrue(tree.has_state(D))
         self.assertTrue(tree.has_kv(D + [9]))
-        # A walk that still holds a deleted node must see it evicted.
-        self.assertTrue(all(node.evicted for node in released))
+        for node_id in released:
+            with self.assertRaises(KeyError):
+                tree.core.node_by_id(node_id)
         tree.check(self)
 
     def test_a_locked_node_keeps_its_kv_and_its_ancestors(self):
@@ -196,6 +217,30 @@ class TestMambaUnitEviction(CustomTestCase):
         tree.cache.evict(EvictParams(num_tokens=2))
         self.assertIsNone(tree.node(B))
         self.assertTrue(tree.has_state([9, 9]))
+        tree.check(self)
+
+    def test_a_session_reference_keeps_no_kv_that_no_state_serves(self):
+        """A session's next turn resumes only at a state, like any request, so
+        a session reference keeps no KV that no state serves: a release takes
+        it with the state, and a token eviction takes it first."""
+        tree = _Tree(unit_eviction=True, sessions=True)
+        tree.insert(A)
+        tree.insert(B, state=False)
+        tree.register_session("s1", B)
+        self.assertGreater(tree.node(B).component_data[FULL].session_ref, 0)
+        tree.cache.evict(EvictParams(mamba_num=1))
+        self.assertIsNone(tree.node(A))
+        self.assertEqual(tree.tree_tokens(), 0)
+        tree.check(self)
+        tree.insert([5, 6])
+        tree.insert([7, 8], state=False)
+        tree.register_session("s2", [7, 8])
+        tree.cache.evict(EvictParams(num_tokens=2))
+        self.assertIsNone(tree.node([7, 8]))
+        self.assertTrue(tree.has_state([5, 6]))
+        tree.check(self)
+        for session_id in ("s1", "s2"):
+            tree.cache.release_radix_session(session_id)
         tree.check(self)
 
     def test_kv_no_state_serves_is_evicted_first(self):
@@ -253,13 +298,14 @@ class TestMambaUnitEviction(CustomTestCase):
 
 
 class TestMambaUnitEvictionRandomWorkload(CustomTestCase):
-    """Sessions that extend, fork and finish under memory pressure: the tree
-    stays consistent after every step, no KV slot leaks, and a token eviction
-    never takes a state while KV that no state serves is left."""
+    """Sessions that extend, fork and finish under memory pressure, with or
+    without session references: the tree stays consistent after every step, no
+    KV slot leaks, and a token eviction never takes a state while KV that no
+    state serves is left."""
 
-    def _run(self, seed):
+    def _run(self, seed, session_refs):
         rng = random.Random(seed)
-        tree = _Tree(True, kv_size=160, mamba_cache_size=48)
+        tree = _Tree(True, kv_size=160, mamba_cache_size=48, sessions=session_refs)
         sessions = [[s * 1000] for s in range(6)]
         for step in range(250):
             op = rng.random()
@@ -272,6 +318,8 @@ class TestMambaUnitEvictionRandomWorkload(CustomTestCase):
                 sessions[i] = sessions[i] + grow
                 if len(sessions[i]) > 48:
                     sessions[i] = [i * 1000 + step]
+                    if session_refs:
+                        tree.cache.release_radix_session(f"s{i}")
                 need = len(sessions[i])
                 if tree.allocator.available_size() < need:
                     tree.cache.evict(EvictParams(num_tokens=need))
@@ -280,6 +328,8 @@ class TestMambaUnitEvictionRandomWorkload(CustomTestCase):
                 if tree.cache._pool_available(MAMBA) < 1:
                     tree.cache.evict(EvictParams(mamba_num=1))
                 tree.insert(sessions[i], state=rng.random() < 0.85)
+                if session_refs:
+                    tree.register_session(f"s{i}", sessions[i])
             elif op < 0.85:
                 tree.cache.evict(EvictParams(mamba_num=rng.randint(1, 3)))
             else:
@@ -304,8 +354,7 @@ class TestMambaUnitEvictionRandomWorkload(CustomTestCase):
             stack = [node]
             while stack:
                 cur = stack.pop()
-                cd = cur.component_data[MAMBA]
-                if cd.value is not None or cd.host_value is not None:
+                if cur.component_data[MAMBA].value is not None:
                     return True
                 stack.extend(cur.children.values())
             return False
@@ -317,9 +366,9 @@ class TestMambaUnitEvictionRandomWorkload(CustomTestCase):
         )
 
     def test_random_workload(self):
-        for seed in range(4):
-            with self.subTest(seed=seed):
-                self._run(seed)
+        for seed, session_refs in itertools.product(range(4), (False, True)):
+            with self.subTest(seed=seed, session_refs=session_refs):
+                self._run(seed, session_refs)
 
 
 if __name__ == "__main__":

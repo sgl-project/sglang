@@ -192,7 +192,9 @@ class FullComponent(TreeComponent):
         # Unit eviction takes the KV that no state serves from its queue and
         # ranks the leaves only once that runs out.
         self._evict_device_heap = (
-            None if self.tree_core.state_units is not None else self._device_leaf_heap()
+            None
+            if self.tree_core.unit_eviction is not None
+            else self._device_leaf_heap()
         )
 
     def _device_leaf_heap(self) -> list:
@@ -213,15 +215,11 @@ class FullComponent(TreeComponent):
         ct = self.component_type
         lv = self._evict_device_last_node
         parent = None if lv is None else lv.parent
-        # Unit eviction may have deleted the victim's stateless ancestors too:
-        # the leaf it exposed is the nearest ancestor still in the tree.
-        arena = self.tree_core._node_arena
-        while (
-            parent is not None
-            and parent is not self.tree_core.root_node
-            and parent.id not in arena
-        ):
-            parent = parent.parent
+        units = self.tree_core.unit_eviction
+        if units is not None and parent is not None:
+            # Unit eviction may have deleted the victim's stateless ancestors
+            # too: the leaf it exposed is the nearest ancestor still in the tree.
+            parent = self.tree_core.live_ancestor(lv)
         if (
             parent is not None
             and self._evict_device_heap is not None
@@ -232,7 +230,6 @@ class FullComponent(TreeComponent):
                 (self.session_ref_eviction_strategy(parent), parent),
             )
         self._evict_device_last_node = None
-        units = self.tree_core.state_units
         if units is not None and tracker[ct] < self._evict_device_request_cnt:
             # KV that no cached state can serve goes before any other.
             x = units.next_dead_leaf()

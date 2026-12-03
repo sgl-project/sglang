@@ -405,15 +405,10 @@ class MambaComponent(TreeComponent):
             return
         assert params.mamba_value is not None
         if is_new_leaf:
-            node.component_data[self.component_type].value = params.mamba_value
-            self.tree_core.lru_lists[self.component_type].insert_mru(node)
-            self.tree_core.component_evictable_size_[self.component_type] += (
-                self.reclaimable_value_len(node)
+            self.tree_core.set_component_device_value(
+                node.id, self.component_type, params.mamba_value
             )
             self._cost_mark_used(node)
-            units = self.tree_core.state_units
-            if units is not None:
-                units.state_changed(node)
             self._emit_excess_path_states_eviction(node, cache_actions)
             return
         if node.component_data[self.component_type].value is None:
@@ -563,7 +558,7 @@ class MambaComponent(TreeComponent):
             if not host_lru.in_list(node):
                 host_lru.insert_mru(node)
 
-        units = self.tree_core.state_units
+        units = self.tree_core.unit_eviction
         if units is not None:
             units.state_changed(node)
         return freed, host_freed

@@ -627,14 +627,9 @@ class ExecMamba(msgspec.Struct):
     enable_mamba_unit_eviction: A[
         bool,
         "Evict a cached Mamba state together with the full-attention KV that only "
-        "it can serve, and evict cached KV that no state can serve before other "
-        "KV (unit eviction from FlashStates: paper "
-        "https://www.alphaxiv.org/abs/2611.flashstate, code "
-        "https://github.com/FutureMLS-Lab/FlashStates, project page "
-        "https://flashstates.ai). Without it, evicting an interior state keeps "
-        "its KV, which no request can resume from. Needs a hybrid model with "
-        "Mamba states. Switches the radix tree core from the default Rust one to "
-        "the slower Python one.",
+        "it can serve, and evict KV that no state can serve before other KV (unit "
+        "eviction from FlashStates). Needs a hybrid model with Mamba states; uses "
+        "the slower Python radix tree core.",
     ] = False
     enable_mamba_cache_stochastic_rounding: A[
         bool,

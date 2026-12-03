@@ -87,7 +87,7 @@ from sglang.srt.mem_cache.unified_cache.unified_tree_core_interface import (
     UnifiedTreeCoreInterface,
     uses_joint_lru,
 )
-from sglang.srt.mem_cache.unified_cache.unit_eviction import StateUnits
+from sglang.srt.mem_cache.unified_cache.unit_eviction import UnitEvictionTracker
 from sglang.srt.mem_cache.utils import (
     compute_node_hash_values,
     get_eviction_strategy,
@@ -118,10 +118,9 @@ class StorageBackupSpec(NamedTuple):
 
 class UnifiedTreeNode:
     counter = 0
-    # Unit eviction only (StateUnits), class defaults so that no node pays for
-    # them otherwise: whether this node's state is counted, the nodes at or
-    # below it holding a state on either tier, and its children whose subtrees
-    # hold one.
+    # Unit eviction only (UnitEvictionTracker), class defaults so that no node
+    # pays for them otherwise: whether this node's state is counted, the nodes
+    # at or below it holding a state, and its children whose subtrees hold one.
     _unit_holds_state = False
     _unit_states_below = 0
     _unit_state_branches = 0
@@ -522,8 +521,8 @@ class UnifiedTreeCore(UnifiedTreeCoreInterface):
         # The node _tlru_* lens are read only by TLRUStrategy.get_priority;
         # every other policy skips the per-insert bookkeeping entirely.
         self.tlru_bookkeeping = params.eviction_policy.lower() == "tlru"
-        self.state_units: Optional[StateUnits] = (
-            StateUnits(self)
+        self.unit_eviction: Optional[UnitEvictionTracker] = (
+            UnitEvictionTracker(self)
             if params.enable_mamba_unit_eviction and TREE_STATE in self._family_slot_ids
             else None
         )
@@ -579,8 +578,8 @@ class UnifiedTreeCore(UnifiedTreeCoreInterface):
                 component.evict_device_end()
         # Internal victims awaiting the controller's backup and finish call.
         self._pending_internal_evictions: dict[ComponentType, NodeId] = {}
-        if self.state_units is not None:
-            self.state_units.reset()
+        if self.unit_eviction is not None:
+            self.unit_eviction.reset()
         # Maintains the NodeId -> active tree node mapping.
         self._node_arena: dict[NodeId, UnifiedTreeNode] = {}
         self.joint_lru = JointLRU() if self._keeps_joint_lru else None
@@ -1705,7 +1704,7 @@ class UnifiedTreeCore(UnifiedTreeCoreInterface):
 
         for component in self.components:
             component.redistribute_on_node_split(new_parent=new_node, child=child)
-        units = self.state_units
+        units = self.unit_eviction
         if units is not None:
             units.split(new_node, child)
         new_node.parent.children[key.child_key(self.page_size)] = new_node
@@ -1809,7 +1808,7 @@ class UnifiedTreeCore(UnifiedTreeCoreInterface):
         """Update both device and host leaf sets for a node."""
         if self._is_device_leaf(node):
             self.evictable_device_leaves.add(node)
-            units = self.state_units
+            units = self.unit_eviction
             if units is not None:
                 units.evictable_leaf(node)
         else:
@@ -2238,8 +2237,11 @@ class UnifiedTreeCore(UnifiedTreeCoreInterface):
         device_frees: dict[ComponentType, list[torch.Tensor]],
         host_frees: dict[ComponentType, list[torch.Tensor]],
         cache_actions: list[CacheAction | ComponentAction],
+        delete_ancestors: bool = True,
     ) -> None:
-        """Delete a device leaf that has no host backup, freeing all layers."""
+        """Delete a device leaf that has no host backup, freeing all layers,
+        and the tombstone ancestors it leaves childless unless the caller is
+        already walking up."""
         self._release_all_component_layers(
             node,
             StorageMedium.GPU,
@@ -2251,6 +2253,8 @@ class UnifiedTreeCore(UnifiedTreeCoreInterface):
         parent = node.parent
         self._remove_leaf_from_parent(node)
         self._update_evictable_leaf_sets(parent)
+        if not delete_ancestors:
+            return
         self._iteratively_delete_tombstone_leaf(
             node,
             tracker,
@@ -2508,16 +2512,45 @@ class UnifiedTreeCore(UnifiedTreeCoreInterface):
 
         self._update_evictable_leaf_sets(node)
 
-        units = self.state_units
+        units = self.unit_eviction
         if (
             units is not None
             and target is EvictLayer.DEVICE
             and trigger.component_type == units.state_component
             and not units.holds(node)
         ):
-            units.release(
+            self._release_unit_kv(
                 node, tracker, device_frees, host_frees, cache_actions=cache_actions
             )
+
+    def _release_unit_kv(
+        self,
+        node: UnifiedTreeNode,
+        tracker: dict[ComponentType, int],
+        device_frees: dict[ComponentType, list[torch.Tensor]],
+        host_frees: dict[ComponentType, list[torch.Tensor]],
+        cache_actions: list[CacheAction | ComponentAction],
+    ) -> None:
+        """Unit eviction: ``node`` lost its state. Delete the KV that no state
+        serves any more: the subtree of ``node`` when no state remains in it,
+        and the stateless ancestors up to the nearest one whose subtree still
+        holds a state. A locked node keeps its KV and that of its ancestors."""
+        units = self.unit_eviction
+        if node is self.root_node or units.subtree_holds(node):
+            return
+        top = node
+        while top.parent is not self.root_node and not units.subtree_holds(top.parent):
+            top = top.parent
+        subtree = [top]
+        for cur in subtree:
+            subtree.extend(cur.children.values())
+        # Deleting a leaf goes on up through the stateless ancestors it leaves
+        # childless and stops at a locked one.
+        for leaf in [cur for cur in subtree if not cur.children]:
+            if not any(cd.lock_ref > 0 for cd in leaf.component_data):
+                self._delete_unbacked_device_leaf(
+                    leaf, tracker, device_frees, host_frees, cache_actions=cache_actions
+                )
 
     def _is_cascade_evict_leaf(self, node: UnifiedTreeNode, target: EvictLayer) -> bool:
         if target == EvictLayer.DEVICE:
@@ -2666,14 +2699,18 @@ class UnifiedTreeCore(UnifiedTreeCoreInterface):
             has_device = cur.component_data[ct].value is not None
             has_host = cur.component_data[ct].host_value is not None
 
-            units = self.state_units
-            if units is not None and not units.holds(cur) and not units.pinned(cur):
+            units = self.unit_eviction
+            if units is not None and not units.holds(cur):
                 # A childless node without a state: KV no request resumes from.
                 parent = cur.parent
-                units.delete_dead(
-                    cur, tracker, device_frees, host_frees, cache_actions=cache_actions
+                self._delete_unbacked_device_leaf(
+                    cur,
+                    tracker,
+                    device_frees,
+                    host_frees,
+                    cache_actions=cache_actions,
+                    delete_ancestors=False,
                 )
-                self._update_evictable_leaf_sets(parent)
                 cur = parent
                 continue
 
@@ -2760,6 +2797,14 @@ class UnifiedTreeCore(UnifiedTreeCoreInterface):
             child.component_data[ct].value is None or child.write_back_queued
             for child in node.children.values()
         )
+
+    def live_ancestor(self, node: UnifiedTreeNode) -> UnifiedTreeNode:
+        """The nearest ancestor of ``node`` that is still in the tree. Unit
+        eviction deletes a node together with its stateless ancestors."""
+        parent = node.parent
+        while parent is not self.root_node and parent.id not in self._node_arena:
+            parent = parent.parent
+        return parent
 
     def _is_device_walk_candidate(self, node: UnifiedTreeNode) -> bool:
         """The Full device walk may take the node: an unqueued D-leaf, or
@@ -3427,7 +3472,7 @@ class UnifiedTreeCore(UnifiedTreeCoreInterface):
             self.component_protected_size_[component_type] += ledger
         else:
             self.component_evictable_size_[component_type] += ledger
-        units = self.state_units
+        units = self.unit_eviction
         if units is not None and component_type == units.state_component:
             units.state_changed(node)
 
@@ -3722,8 +3767,8 @@ class UnifiedTreeCore(UnifiedTreeCoreInterface):
                 )
 
         # -- PART 6: Eviction bookkeeping of hybrid-model states --
-        if self.state_units is not None:
-            self.state_units.check(E)
+        if self.unit_eviction is not None:
+            self.unit_eviction.check(E)
 
         if errors:
             msg = (

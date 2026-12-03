@@ -8,15 +8,17 @@ Implements unit eviction from FlashStates:
 
 A request resumes a cached prefix only at a node holding a Mamba state, so
 full-attention KV with no state at or below it serves no request. When a node
-loses its state and none remains at or below it, its subtree and its
-stateless ancestors, up to the nearest one whose subtree still holds a state,
-are deleted; locked nodes, session references and nodes with in-flight copies
-keep their KV and that of their ancestors.
+loses its state and none remains at or below it, the tree core deletes its
+subtree and its stateless ancestors, up to the nearest one whose subtree still
+holds a state; locked nodes keep their KV and that of their ancestors. A
+session reference keeps none of it: a session's next turn, like any request,
+resumes only at a state. It orders the device tier only:
+--enable-hierarchical-cache is refused with it, so no node holds a host copy.
 
-Every node counts the nodes at or below it that hold a state on either tier,
-and its children whose subtrees hold one. A state appearing or going updates
-the counts on its path to the root, so asking whether a subtree still serves a
-request takes no walk.
+UnitEvictionTracker keeps what those decisions read. Every node counts the
+nodes at or below it that hold a state, and its children whose subtrees hold
+one. A state appearing or going updates the counts on its path to the root, so
+asking whether a subtree still serves a request takes no walk.
 
 Evictable leaves that no state serves wait in a queue, least recent first,
 filled as the tree makes leaves evictable and checked when taken. Eviction
@@ -32,18 +34,9 @@ import heapq
 import itertools
 from typing import TYPE_CHECKING, Optional
 
-from sglang.srt.disaggregation.kv_events import StorageMedium
 from sglang.srt.mem_cache.kv.plan import TREE_STATE
-from sglang.srt.mem_cache.unified_cache.component_type import BASE_COMPONENT_TYPE
 
 if TYPE_CHECKING:
-    import torch
-
-    from sglang.srt.mem_cache.unified_cache.cache_action import (
-        CacheAction,
-        ComponentAction,
-    )
-    from sglang.srt.mem_cache.unified_cache.component_type import ComponentType
     from sglang.srt.mem_cache.unified_cache.unified_tree_core import (
         UnifiedTreeCore,
         UnifiedTreeNode,
@@ -53,9 +46,9 @@ if TYPE_CHECKING:
 _QUEUE_SLACK = 64
 
 
-class StateUnits:
-    """The subtrees that still hold a state, the release of the KV that none
-    serves, and the queue of evictable leaves whose KV none serves."""
+class UnitEvictionTracker:
+    """The subtrees that still hold a state, and the queue of evictable leaves
+    whose KV none serves."""
 
     def __init__(self, core: UnifiedTreeCore):
         self.core = core
@@ -72,9 +65,8 @@ class StateUnits:
     # ---- the counts ----
 
     def holds(self, node: UnifiedTreeNode) -> bool:
-        """Whether ``node`` holds a state on either tier."""
-        cd = node.component_data[self.state_component]
-        return cd.value is not None or cd.host_value is not None
+        """Whether ``node`` holds a state."""
+        return node.component_data[self.state_component].value is not None
 
     @staticmethod
     def subtree_holds(node: UnifiedTreeNode) -> bool:
@@ -88,7 +80,7 @@ class StateUnits:
         return node._unit_state_branches
 
     def state_changed(self, node: UnifiedTreeNode) -> None:
-        """Count ``node``'s state appearing or going, on either tier."""
+        """Count ``node``'s state appearing or going."""
         holds = self.holds(node)
         if holds != node._unit_holds_state:
             node._unit_holds_state = holds
@@ -184,75 +176,3 @@ class StateUnits:
                 del entries[node]
                 return node
         return None
-
-    # ---- the release ----
-
-    @staticmethod
-    def pinned(node: UnifiedTreeNode) -> bool:
-        """A request, a session or an in-flight copy still uses the node."""
-        return (
-            node.write_back_queued
-            or node.write_through_pending_id is not None
-            or node.load_back_pending_id is not None
-            or any(
-                cd.lock_ref > 0 or cd.host_lock_ref > 0 or cd.session_ref > 0
-                for cd in node.component_data
-            )
-        )
-
-    def release(
-        self,
-        node: UnifiedTreeNode,
-        tracker: dict[ComponentType, int],
-        device_frees: dict[ComponentType, list[torch.Tensor]],
-        host_frees: dict[ComponentType, list[torch.Tensor]],
-        cache_actions: list[CacheAction | ComponentAction],
-    ) -> None:
-        """``node`` lost its state. Delete the KV no state needs any more: the
-        subtree of ``node`` when it holds no state, and the ancestors up to the
-        nearest one whose subtree still holds a state. A pinned node keeps its
-        KV and that of its ancestors."""
-        core = self.core
-        if node is core.root_node or self.subtree_holds(node):
-            return
-        top = node
-        while top.parent is not core.root_node and not self.subtree_holds(top.parent):
-            top = top.parent
-        # Breadth-first, so the reversed order deletes children before parents.
-        order = [top]
-        for cur in order:
-            order.extend(cur.children.values())
-        survivor = top.parent
-        for cur in reversed(order):
-            if cur.children or self.holds(cur) or self.pinned(cur):
-                core._update_evictable_leaf_sets(cur)
-                continue
-            self.delete_dead(
-                cur, tracker, device_frees, host_frees, cache_actions=cache_actions
-            )
-        core._update_evictable_leaf_sets(survivor)
-
-    def delete_dead(
-        self,
-        node: UnifiedTreeNode,
-        tracker: dict[ComponentType, int],
-        device_frees: dict[ComponentType, list[torch.Tensor]],
-        host_frees: dict[ComponentType, list[torch.Tensor]],
-        cache_actions: list[CacheAction | ComponentAction],
-    ) -> None:
-        """Free a childless node's layers on both tiers and delete it."""
-        core = self.core
-        if not node.evicted and node.backuped:
-            core.kv_events.record_remove(node, medium=StorageMedium.CPU)
-        core._release_all_component_layers(
-            node,
-            StorageMedium.CPU if node.evicted else StorageMedium.GPU,
-            tracker,
-            device_frees,
-            host_frees,
-            cache_actions=cache_actions,
-        )
-        # Full defers its tombstone to the caller (see _cascade_evict); a walk
-        # holding this node must see it evicted.
-        node.component_data[BASE_COMPONENT_TYPE].value = None
-        core._remove_leaf_from_parent(node)
