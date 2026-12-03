@@ -23,6 +23,7 @@ from sglang.srt.layers.attention.flashmla_backend import (
 )
 from sglang.srt.mem_cache.memory_pool import KVWriteLoc
 from sglang.srt.model_executor.forward_mode import ForwardMode
+from sglang.srt.runtime_context import get_parallel, get_spec
 
 if TYPE_CHECKING:
     from sglang.srt.layers.radix_attention import RadixAttention
@@ -43,11 +44,33 @@ class SailFlashMLABackend(FlashMLABackend):
 
     def __init__(self, model_runner: ModelRunner, **kwargs):
         super().__init__(model_runner, **kwargs)
-        # FlashMLABackend leaves the translator to bind_and_verify_backends,
-        # which only reaches top-level backends; on SAIL this instance is wrapped
-        # by SailHybridAttnBackend, so wire it here. Runners without the unified
-        # pool (predating the translator) keep the triton path below.
-        self.kv_index_translator = getattr(model_runner, "kv_index_translator", None)
+        from sglang.srt.speculative.dflash_utils import (
+            get_dflash_layer_types,
+            parse_dflash_draft_config,
+        )
+
+        self._is_dflash_mla_draft = (
+            self.is_draft_runner
+            and get_spec().speculative_algorithm == "DFLASH"
+            and parse_dflash_draft_config(
+                draft_hf_config=model_runner.model_config.hf_config
+            ).is_mla
+        )
+        if self._is_dflash_mla_draft and self.dcp_world_size > 1:
+            layer_types = get_dflash_layer_types(model_runner.model_config.hf_config)
+            # Only the sliding-window path provides query-local causal indices and DCP partial LSE.
+            if not layer_types or any(t != "sliding_attention" for t in layer_types):
+                raise NotImplementedError(
+                    "SAIL DFLASH FlashMLA with DCP requires every draft layer to be "
+                    "sliding_attention; use --dcp-size 1 for full-attention drafts."
+                )
+        self._dflash_window_index_cache = None
+        self._draft_kv_ring = None
+        self._compact_draft_window = (
+            get_spec().speculative_draft_window_size
+            if self._is_dflash_mla_draft
+            else None
+        )
         if self.is_fp8_kvcache:
             raise NotImplementedError(
                 "FP8 KV cache is not supported by FlashMLA on SAIL."
@@ -191,6 +214,104 @@ class SailFlashMLABackend(FlashMLABackend):
             return q[: real_bs * window], real_bs
         return q, forward_batch.batch_size
 
+    def set_draft_kv_ring(self, ring):
+        self._draft_kv_ring = ring
+        self._dflash_window_index_cache = None
+
+    def _forward_dflash_sliding_window(
+        self, q, k, v, layer, forward_batch, save_kv_cache
+    ):
+        from sglang.kernels.ops.attention.fixup_zero_kv import fixup_zero_kv_rows
+        from sglang.kernels.ops.attention.mla_window_indices import (
+            mla_window_sparse_indices,
+        )
+        from sglang.srt.hardware_backend.sail.attention.flash_mla import (
+            flash_mla_sparse_fwd,
+        )
+
+        if save_kv_cache and k is not None:
+            assert v is not None
+            self.kv_layers.layer(layer.layer_id).store(
+                layer, KVWriteLoc.for_batch(forward_batch), k, v
+            )
+        parallel = get_parallel()
+        total_rows = q.shape[0]
+        bs = self.forward_metadata.block_kv_indices.shape[0]
+        rows = bs * forward_batch.spec_info.draft_token_num
+        assert rows <= total_rows, (rows, total_rows)
+        if rows == 0:
+            self._dflash_window_index_cache = None
+            output = q.new_zeros((total_rows, layer.tp_q_head_num * self.kv_lora_rank))
+            lse = torch.full(
+                (total_rows, layer.tp_q_head_num),
+                -float("inf"),
+                dtype=torch.float32,
+                device=q.device,
+            )
+            return (output, lse) if parallel.dcp_enabled else output
+
+        cache = self._dflash_window_index_cache
+        if (
+            cache is not None
+            and cache[0] is forward_batch
+            and cache[1] == layer.layer_id - 1
+            and cache[2] == layer.sliding_window_size
+            and cache[3] == rows
+        ):
+            indices, counts, row_indptr = cache[4:]
+        else:
+            ring = self._draft_kv_ring
+            positions = forward_batch.positions[:rows]
+            window_left = layer.sliding_window_size
+            if self._compact_draft_window is not None:
+                # Compact draft tables index the retained prefix; RoPE still uses the original absolute positions.
+                offsets = torch.arange(rows // bs, device=q.device)
+                positions = (
+                    forward_batch.seq_lens[:bs].to(torch.int64).unsqueeze(1) + offsets
+                ).reshape(-1)
+                window_left = min(window_left, self._compact_draft_window)
+            indices, counts = mla_window_sparse_indices(
+                req_to_token=self.req_to_token,
+                req_pool_indices=forward_batch.req_pool_indices[:bs],
+                positions=positions,
+                window_left=window_left,
+                dcp_size=self.dcp_world_size,
+                dcp_rank=parallel.attn_dcp_rank if self.dcp_world_size > 1 else 0,
+                page_size=self.page_size,
+                v2p=None if ring is not None else self.runner_ids.full_v2p_table,
+                ring_rows_per_req=ring.rows_per_req if ring is not None else 0,
+                min_pos=ring.min_pos if ring is not None else None,
+                top_k_alignment=256,
+            )
+            row_indptr = torch.arange(rows + 1, dtype=torch.int32, device=q.device)
+        self._dflash_window_index_cache = (
+            forward_batch,
+            layer.layer_id,
+            layer.sliding_window_size,
+            rows,
+            indices,
+            counts,
+            row_indptr,
+        )
+        kv = self.kv_layers.read(layer.layer_id).key()
+        output, _, lse = flash_mla_sparse_fwd(
+            q[:rows].reshape(rows, layer.tp_q_head_num, self.kv_cache_dim),
+            kv.view(-1, 1, self.kv_cache_dim),
+            indices.unsqueeze(1),
+            layer.scaling,
+            d_v=self.kv_lora_rank,
+            topk_length=counts,
+        )
+        # DCP partials with no local keys require zero output and -inf LSE, not the vendor's +inf.
+        fixup_zero_kv_rows(output, lse, counts, row_indptr, 1)
+        output = output.reshape(rows, -1)
+        if rows < total_rows:
+            output = torch.nn.functional.pad(output, (0, 0, 0, total_rows - rows))
+            lse = torch.nn.functional.pad(
+                lse, (0, 0, 0, total_rows - rows), value=-float("inf")
+            )
+        return (output, lse) if parallel.dcp_enabled else output
+
     def forward_decode(
         self,
         q: torch.Tensor,
@@ -218,6 +339,13 @@ class SailFlashMLABackend(FlashMLABackend):
         q_rope: Optional[torch.Tensor] = None,
         k_rope: Optional[torch.Tensor] = None,
     ):
+        if self._is_dflash_mla_draft and layer.sliding_window_size >= 0:
+            q, save_kv_cache = self._absorb_rope(
+                q, k, layer, forward_batch, save_kv_cache, q_rope, k_rope
+            )
+            return self._forward_dflash_sliding_window(
+                q, k, v, layer, forward_batch, save_kv_cache
+            )
         if forward_batch.forward_mode == ForwardMode.EXTEND:
             return FlashInferMLAAttnBackend.forward_extend(
                 self,

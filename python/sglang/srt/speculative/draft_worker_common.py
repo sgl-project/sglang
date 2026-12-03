@@ -8,8 +8,8 @@ import msgspec
 import torch
 
 from sglang.srt.arg_groups.choices import (
-    DFLASH_MLA_ONLY_DRAFT_BACKENDS,
     DRAFT_ATTENTION_BACKEND_CHOICES,
+    dflash_mla_only_draft_backends,
 )
 from sglang.srt.configs.load_config import _DEFAULT_LOAD_GROUP, LoadGroup
 from sglang.srt.layers.logits_processor import LogitsProcessorOutput
@@ -54,7 +54,9 @@ def resolve_draft_worker_attention_backend(*, algo_label: Optional[str] = None) 
         draft_backend, _ = attention_backends()
     if draft_backend is None:
         return platform_fallback
-    if algo_label == "DFLASH" and draft_backend in DFLASH_MLA_ONLY_DRAFT_BACKENDS:
+    if algo_label == "DFLASH" and draft_backend in dflash_mla_only_draft_backends(
+        is_sail=get_platform().is_sail
+    ):
         return draft_backend
     if draft_backend not in DRAFT_ATTENTION_BACKEND_CHOICES:
         fallback = platform_fallback

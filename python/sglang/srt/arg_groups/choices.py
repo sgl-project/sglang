@@ -174,6 +174,12 @@ DRAFT_ATTENTION_BACKEND_CHOICES = [
 
 DFLASH_MLA_ONLY_DRAFT_BACKENDS = ("cutedsl_mla", "trtllm_mla")
 
+
+def dflash_mla_only_draft_backends(*, is_sail: bool) -> tuple[str, ...]:
+    """Select MLA draft backends by platform without probing devices when importing choices."""
+    return ("flashmla", "triton") if is_sail else DFLASH_MLA_ONLY_DRAFT_BACKENDS
+
+
 DETERMINISTIC_ATTENTION_BACKEND_CHOICES = [
     "ascend",
     "fa3",

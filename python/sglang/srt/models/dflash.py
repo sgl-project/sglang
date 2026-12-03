@@ -16,7 +16,7 @@ from sglang.kernels.ops.speculative.dflash import (
     dflash_grouped_conv,
     selector_walk_triton,
 )
-from sglang.srt.arg_groups.choices import DFLASH_MLA_ONLY_DRAFT_BACKENDS
+from sglang.srt.arg_groups.choices import dflash_mla_only_draft_backends
 from sglang.srt.configs.draft_parallel import DraftParallelSpec, DraftTPExecution
 from sglang.srt.configs.laguna import normalize_gating
 from sglang.srt.environ import envs
@@ -54,7 +54,7 @@ from sglang.srt.model_loader.weight_utils import (
 )
 from sglang.srt.models.deepseek_v2 import DeepseekV2AttentionMLA
 from sglang.srt.models.utils import keeps_no_quant_config
-from sglang.srt.runtime_context import get_parallel, get_spec
+from sglang.srt.runtime_context import get_parallel, get_platform, get_spec
 from sglang.srt.speculative.dflash_candidate_topk import (
     candidate_topk,
     muse_gfx95_like,
@@ -489,15 +489,16 @@ class DFlashMLAAttention(DeepseekV2AttentionMLA):
             if sliding_window_size > -1 and draft_attention_backend not in (
                 "triton",
                 "ascend",
-                *DFLASH_MLA_ONLY_DRAFT_BACKENDS,
+                *dflash_mla_only_draft_backends(is_sail=get_platform().is_sail),
             ):
                 raise ValueError(
                     "DFLASH mla sliding_attention layers require "
-                    "--speculative-draft-attention-backend triton, ascend, "
-                    f"trtllm_mla or cutedsl_mla, got {draft_attention_backend!r}."
+                    "--speculative-draft-attention-backend triton, ascend or one of "
+                    f"{dflash_mla_only_draft_backends(is_sail=get_platform().is_sail)}, "
+                    f"got {draft_attention_backend!r}."
                 )
             if attn_type != AttentionType.DECODER and (
-                draft_attention_backend == "trtllm_mla"
+                draft_attention_backend in ("trtllm_mla", "flashmla")
                 or (
                     sliding_window_size > -1
                     and draft_attention_backend == "cutedsl_mla"
