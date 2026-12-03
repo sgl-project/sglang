@@ -32,7 +32,7 @@ from sglang.srt.models.dspark import (
     gather_and_crop_vocab,
     project_through_lm_head,
 )
-from sglang.srt.models.utils import bind_or_assign
+from sglang.srt.models.utils import bind_or_assign, keeps_no_quant_config
 from sglang.srt.speculative.dspark_components.dspark_config import (
     get_dspark_sample_from_anchor,
     is_namespaced_dspark_bundle,
@@ -44,6 +44,7 @@ class LingV3ForCausalLMDSparkMLA(nn.Module):
     draft_parallel_spec = DraftParallelSpec(
         tp_execution=DraftTPExecution.TARGET_LAYOUT, dp_deepep=True
     )
+    own_quant_config = staticmethod(keeps_no_quant_config)
     supports_pre_gather_target_hidden_projection = False
     _derived_weight_cache_error = (
         "Online weight updates are not supported for native Ling DSpark: "
@@ -67,7 +68,6 @@ class LingV3ForCausalLMDSparkMLA(nn.Module):
         ):
             raise ValueError("Native Ling DSpark requires MLA on every draft layer.")
         self.config = config
-        self.quant_config = None
         self.is_bundled = is_namespaced_dspark_bundle(config)
         self.is_mrope_enabled = config.rope_parameters.get("mrope_section") is not None
         self.num_context_features = len(config.target_layer_ids)

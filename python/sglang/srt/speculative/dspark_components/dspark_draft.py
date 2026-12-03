@@ -726,7 +726,11 @@ class DraftBlockProposer:
             global_num_token_non_padded=self._num_token_non_padded,
             global_num_token_non_padded_cpu=draft_num_tokens,
         )
-        if self.draft_model_runner.model_config.model_is_mrope:
+        if getattr(
+            getattr(self.draft_model_runner, "model_config", None),
+            "model_is_mrope",
+            False,
+        ):
             draft_forward_batch.compute_spec_mrope_positions(
                 self.draft_model_runner, batch, seq_positions=draft_positions
             )

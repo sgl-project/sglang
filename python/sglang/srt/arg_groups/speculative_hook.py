@@ -201,9 +201,9 @@ def handle_speculative_decoding(server_args: ServerArgs) -> None:
             cfg.speculative_draft_model_path,
             trust_remote_code=cfg.trust_remote_code,
             kwargs=kwargs,
-            target_model_path=cfg.model_path,
-            target_revision=cfg.revision,
-            model_config_parser=cfg.model_config_parser,
+            target_model_path=getattr(cfg, "model_path", None),
+            target_revision=getattr(cfg, "revision", None),
+            model_config_parser=getattr(cfg, "model_config_parser", "auto"),
         ),
     )
 
