@@ -106,8 +106,12 @@ def _npu_mxfp8_lm_head_matmul(hidden: torch.Tensor, lm_head: nn.Module) -> torch
     )
 
     weight = lm_head.weight  # [N(vocab_slice), K(hidden)]
+    # cache = (w_kn, w_sf_kn, weight.shape): the tensors live in the kernel's
+    # [K, N] layout, so the source shape is cached alongside for the miss
+    # check — comparing cache[0] against weight would never match (N != K) and
+    # re-quantize on every forward.
     cache = getattr(lm_head, "_npu_mxfp8_weight_cache", None)
-    if cache is None or cache[0].shape != weight.shape:
+    if cache is None or cache[2] != weight.shape:
         w_q, w_scale = torch.ops.npu.npu_dynamic_mx_quant(
             weight.to(torch.bfloat16), dst_type=torch.float8_e4m3fn
         )
@@ -117,9 +121,9 @@ def _npu_mxfp8_lm_head_matmul(hidden: torch.Tensor, lm_head: nn.Module) -> torch
         # Transposed views for npu_quant_matmul's [K, N] weight layout — DO NOT
         # call .contiguous(): the kernel scans the row-major source K-major and
         # a physical reorder tanks HBM bandwidth (see linear_method_npu.py).
-        cache = (w_q.transpose(0, 1), w_scale.transpose(0, 1))
+        cache = (w_q.transpose(0, 1), w_scale.transpose(0, 1), weight.shape)
         lm_head._npu_mxfp8_weight_cache = cache
-    w_kn, w_sf_kn = cache
+    w_kn, w_sf_kn, _ = cache
 
     orig_shape = hidden.shape
     x_2d = hidden.reshape(-1, orig_shape[-1])
