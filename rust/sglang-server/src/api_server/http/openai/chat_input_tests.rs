@@ -366,25 +366,16 @@ async fn legacy_template_stops_honor_ignore_eos() {
         }
 
         // Invalid `ignore_eos` values must be rejected with 400 rather than ignored.
-        let resp = post_json(
-            app,
-            "/v1/chat/completions",
-            json!({
+        assert_chat_rejected(
+            &app,
+            &json!({
                 "model": "model",
                 "messages": [{"role": "user", "content": "red"}],
                 "ignore_eos": "not-a-bool",
             }),
+            "expected a boolean",
         )
         .await;
-        assert_eq!(resp.status(), 400, "lowering={lowering}");
-        let err = body_json(resp).await;
-        assert!(
-            err["error"]["message"]
-                .as_str()
-                .unwrap_or("")
-                .contains("expected a boolean"),
-            "{err}"
-        );
         assert!(intake.is_empty());
     }
 }
@@ -477,8 +468,12 @@ async fn forwarded_prompt_ids_survive_continuation_and_tool_choice() {
     }
 }
 
-async fn assert_chat_rejected(app: &Router, body: &Value, expected: &str) {
-    let resp = post_json(app.clone(), "/v1/chat/completions", body.clone()).await;
+async fn assert_chat_rejected(app: &Router, body: &impl std::fmt::Display, expected: &str) {
+    let req = Request::post("/v1/chat/completions")
+        .header("content-type", "application/json")
+        .body(Body::from(body.to_string()))
+        .unwrap();
+    let resp = oneshot(app.clone(), req).await;
     assert_eq!(resp.status(), 400, "{body}");
     let err = body_json(resp).await;
     assert!(
@@ -559,17 +554,7 @@ async fn forwarding_preserves_request_validation_and_rejects_invalid_ids() {
         let body = r#"{"model":"model","messages":[{"role":"user","content":"red"}],
             "kv_transfer_params":{"prompt_token_ids":[TOKEN_ID]}}"#
             .replace("TOKEN_ID", id);
-        let req = Request::post("/v1/chat/completions")
-            .header("content-type", "application/json")
-            .body(Body::from(body))
-            .unwrap();
-        let resp = oneshot(app, req).await;
-        assert_eq!(resp.status(), 400, "{id}");
-        let err = body_json(resp).await;
-        assert!(
-            err["error"]["message"].as_str().unwrap().contains(expected),
-            "{id}: {err}"
-        );
+        assert_chat_rejected(&app, &body, expected).await;
         assert!(intake.is_empty());
     }
 }

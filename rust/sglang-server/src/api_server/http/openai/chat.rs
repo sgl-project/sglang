@@ -141,23 +141,19 @@ impl ChatHistory {
     }
 }
 
+pub(super) fn forwarded_ids_field(raw: &Value) -> Result<Option<&Value>, &'static str> {
+    match &raw["kv_transfer_params"] {
+        Value::Null => Ok(None),
+        Value::Object(params) => Ok(params.get("prompt_token_ids").filter(|ids| !ids.is_null())),
+        _ => Err("kv_transfer_params must be an object"),
+    }
+}
+
 fn parse_forwarded_prompt_token_ids(
     raw: &Value,
     vocab_size: u64,
 ) -> Result<Option<TokenIds>, &'static str> {
-    let Some(params) = raw
-        .get("kv_transfer_params")
-        .filter(|value| !value.is_null())
-    else {
-        return Ok(None);
-    };
-    let params = params
-        .as_object()
-        .ok_or("kv_transfer_params must be an object")?;
-    let Some(ids) = params
-        .get("prompt_token_ids")
-        .filter(|value| !value.is_null())
-    else {
+    let Some(ids) = forwarded_ids_field(raw)? else {
         return Ok(None);
     };
     if vocab_size == 0 {
@@ -185,19 +181,16 @@ fn parse_forwarded_prompt_token_ids(
 }
 
 impl ChatBody {
-    fn from_raw_with_forwarding(
-        raw: Value,
-        accept_forwarded: bool,
-        vocab_size: u64,
-    ) -> serde_json::Result<Self> {
+    fn from_raw(raw: Value, args: &ServerArgs) -> serde_json::Result<Self> {
         let mut input_ids =
             parse_chat_input_ids(&raw["input_ids"]).map_err(serde::de::Error::custom)?;
         if input_ids.as_ref().is_some_and(Vec::is_empty) {
             return Err(serde::de::Error::custom("input_ids cannot be empty"));
         }
-        if accept_forwarded
-            && let Some(forwarded) = parse_forwarded_prompt_token_ids(&raw, vocab_size)
-                .map_err(serde::de::Error::custom)?
+        if args.accept_forwarded_prompt_token_ids
+            && let Some(forwarded) =
+                parse_forwarded_prompt_token_ids(&raw, args.model_config.vocab_size)
+                    .map_err(serde::de::Error::custom)?
         {
             if input_ids
                 .as_ref()
@@ -303,11 +296,7 @@ async fn chat_completions(
             },
         history,
         input_ids,
-    } = match ChatBody::from_raw_with_forwarding(
-        raw,
-        state.server_args.accept_forwarded_prompt_token_ids,
-        state.server_args.model_config.vocab_size,
-    ) {
+    } = match ChatBody::from_raw(raw, &state.server_args) {
         Ok(body) => body,
         Err(error) => {
             return openai_error(

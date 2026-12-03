@@ -31,6 +31,14 @@ fn validate_message(message: &Value) -> Result<(), &'static str> {
 
 pub(crate) fn validate_render_request(body: &Map<String, Value>) -> Result<(), String> {
     let present = |key: &str| body.get(key).filter(|v| !v.is_null());
+    let object = |key: &str| {
+        present(key)
+            .map(|v| {
+                v.as_object()
+                    .ok_or_else(|| format!("{key} must be an object"))
+            })
+            .transpose()
+    };
     let messages = present("messages")
         .and_then(Value::as_array)
         .filter(|messages| !messages.is_empty())
@@ -62,35 +70,22 @@ pub(crate) fn validate_render_request(body: &Map<String, Value>) -> Result<(), S
             return Err(format!("unsupported field: {key}"));
         }
     }
-    if let Some(params) = present("kv_transfer_params") {
-        let params = params
-            .as_object()
-            .ok_or("kv_transfer_params must be an object")?;
-        if params
-            .get("prompt_token_ids")
-            .is_some_and(|ids| !ids.is_null())
-        {
-            return Err("kv_transfer_params already supplies prompt_token_ids".into());
-        }
+    if object("kv_transfer_params")?
+        .and_then(|params| params.get("prompt_token_ids"))
+        .is_some_and(|ids| !ids.is_null())
+    {
+        return Err("kv_transfer_params already supplies prompt_token_ids".into());
     }
-    if let Some(kwargs) = present("chat_template_kwargs") {
-        let kwargs = kwargs
-            .as_object()
-            .ok_or("chat_template_kwargs must be an object")?;
-        if kwargs.contains_key("chat_template") {
-            return Err("chat_template_kwargs cannot set chat_template".into());
-        }
+    if object("chat_template_kwargs")?.is_some_and(|kwargs| kwargs.contains_key("chat_template")) {
+        return Err("chat_template_kwargs cannot set chat_template".into());
     }
     if body.keys().any(|key| key.starts_with("_format_")) {
         return Err("reserved _format_ field".into());
     }
-    if let Some(format) = present("response_format") {
-        let format = format
-            .as_object()
-            .ok_or("response_format must be an object")?;
-        if format.len() != 1 || format.get("type").and_then(Value::as_str) != Some("text") {
-            return Err("only the text response_format is supported".into());
-        }
+    if object("response_format")?.is_some_and(|format| {
+        format.len() != 1 || format.get("type").and_then(Value::as_str) != Some("text")
+    }) {
+        return Err("only the text response_format is supported".into());
     }
     // llm-d's forwardtokens/plugin.go::hasField also treats false and "" as absent.
     for key in ["echo", "return_prompt_text"] {

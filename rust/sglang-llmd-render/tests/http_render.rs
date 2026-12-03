@@ -44,8 +44,19 @@ fn request(case: &Value) -> Value {
     body
 }
 
+fn basic_case() -> &'static Value {
+    case(&JINJA, "checkpoint_verbatim")
+}
+
 fn basic() -> Value {
-    request(case(&JINJA, "checkpoint_verbatim"))
+    request(basic_case())
+}
+
+fn with_fields(mut base: Value, fields: &Value) -> Value {
+    base.as_object_mut()
+        .unwrap()
+        .extend(fields.as_object().unwrap().clone());
+    base
 }
 
 struct Checkpoint(PathBuf);
@@ -76,11 +87,7 @@ impl Checkpoint {
     fn write_tokenizer_config(&self, fields: Value) {
         let mut config = JINJA["special_tokens"].clone();
         config["chat_template"] = JINJA["chat_template"].clone();
-        config
-            .as_object_mut()
-            .unwrap()
-            .extend(fields.as_object().unwrap().clone());
-        self.write("tokenizer_config.json", &config);
+        self.write("tokenizer_config.json", &with_fields(config, &fields));
     }
 
     fn remove_auto_bos(&self) {
@@ -152,6 +159,10 @@ async fn assert_ids(app: &Router, body: Value, expected: &Value) {
     );
 }
 
+async fn assert_case(app: &Router, case: &Value) {
+    assert_ids(app, request(case), &case["token_ids"]).await;
+}
+
 async fn assert_status(app: &Router, body: Value, expected: StatusCode) {
     let response = post(app, body.to_string()).await;
     assert_eq!(response.status(), expected, "{body}: {response:?}");
@@ -185,8 +196,7 @@ async fn plain_chat_matches_python() {
         "text_parts",
         "text_parts_continuation",
     ] {
-        let case = case(&JINJA, name);
-        assert_ids(&app, request(case), &case["token_ids"]).await;
+        assert_case(&app, case(&JINJA, name)).await;
     }
 }
 
@@ -218,17 +228,11 @@ async fn cached_qwen_multimodal_text_ids_match_python() {
     let with_default = case(&fixture, "request_over_default");
     config.default_chat_template_kwargs =
         serde_json::from_value(with_default["default_chat_template_kwargs"].clone()).unwrap();
-    assert_ids(
-        &router(config),
-        request(with_default),
-        &with_default["token_ids"],
-    )
-    .await;
+    assert_case(&router(config), with_default).await;
 
     let app = router(cached_config(&fixture).unwrap());
     for name in ["plain", "explicit_no_thinking", "continued_parts"] {
-        let case = case(&fixture, name);
-        assert_ids(&app, request(case), &case["token_ids"]).await;
+        assert_case(&app, case(&fixture, name)).await;
     }
 }
 
@@ -265,14 +269,10 @@ async fn epp_fields_and_permitted_options_preserve_prompt_ids() {
             "echo":null,"return_prompt_text":null,"audio":null,"prediction":null,"modalities":null,
             "web_search_options":null,"doc_split_options":null,"mm_processor_kwargs":null}),
     ] {
-        let mut body = basic();
-        body.as_object_mut()
-            .unwrap()
-            .extend(fields.as_object().unwrap().clone());
         assert_ids(
             &app,
-            body,
-            &case(&JINJA, "checkpoint_verbatim")["token_ids"],
+            with_fields(basic(), &fields),
+            &basic_case()["token_ids"],
         )
         .await;
     }
@@ -290,7 +290,7 @@ async fn deployment_kwargs_and_request_overrides_match_python() {
         .insert("enable_thinking".into(), json!(true));
     let app = router(config);
     assert_ids(&app, basic(), &enabled["token_ids"]).await;
-    assert_ids(&app, request(disabled), &disabled["token_ids"]).await;
+    assert_case(&app, disabled).await;
 }
 
 #[tokio::test]
@@ -477,8 +477,7 @@ async fn multimodal_worker_requires_reusable_text_ids() {
         assert_static_decline(checkpoint.config()).await;
     }
     checkpoint.write_tokenizer_config(json!({"processor_class":"","auto_map":{}}));
-    let expected = &case(&JINJA, "checkpoint_verbatim")["token_ids"];
-    assert_ids(&router(checkpoint.config()), basic(), expected).await;
+    assert_case(&router(checkpoint.config()), basic_case()).await;
     for name in ["processor_config.json", "preprocessor_config.json"] {
         checkpoint.write(name, &json!({}));
         assert_static_decline(checkpoint.config()).await;
@@ -486,7 +485,7 @@ async fn multimodal_worker_requires_reusable_text_ids() {
     }
     checkpoint.write("config.json", &json!({"vision_config":{}}));
     checkpoint.remove_auto_bos();
-    assert_ids(&router(checkpoint.config()), basic(), expected).await;
+    assert_case(&router(checkpoint.config()), basic_case()).await;
     for flag in ["add_bos_token", "add_eos_token"] {
         checkpoint.write_tokenizer_config(json!({flag:true}));
         assert_static_decline(checkpoint.config()).await;
@@ -506,12 +505,7 @@ async fn multimodal_template_conflicts_require_an_explicit_override() {
         assert_static_decline(checkpoint.config()).await;
         let mut cfg = checkpoint.config();
         cfg.chat_template = Some(format!("  {}  ", explicit.display()));
-        assert_ids(
-            &router(cfg),
-            request(override_case),
-            &override_case["token_ids"],
-        )
-        .await;
+        assert_case(&router(cfg), override_case).await;
     };
     checkpoint.write("processor_config.json", &json!({"chat_template":""}));
     check_conflict().await;
@@ -650,11 +644,7 @@ async fn rejects_unsupported_request_fields() {
         json!({"prediction":{}}),
         json!({"web_search_options":{}}),
     ] {
-        let mut body = basic();
-        body.as_object_mut()
-            .unwrap()
-            .extend(fields.as_object().unwrap().clone());
-        assert_status(&app, body, StatusCode::BAD_REQUEST).await;
+        assert_status(&app, with_fields(basic(), &fields), StatusCode::BAD_REQUEST).await;
     }
 }
 
@@ -664,23 +654,13 @@ async fn processor_controls_parser_specific_rendering() {
     let mut cfg = checkpoint.config();
     cfg.reasoning_parser = Some("  ".into());
     cfg.chat_template = Some("  ".into());
-    assert_ids(
-        &router(cfg),
-        basic(),
-        &case(&JINJA, "checkpoint_verbatim")["token_ids"],
-    )
-    .await;
+    assert_case(&router(cfg), basic_case()).await;
     let continued = case(&JINJA, "text_parts_continuation");
     for parser in ["Response_Template", "BEAM"] {
         let mut cfg = checkpoint.config();
         cfg.reasoning_parser = Some(parser.into());
         let app = router(cfg);
-        assert_ids(
-            &app,
-            basic(),
-            &case(&JINJA, "checkpoint_verbatim")["token_ids"],
-        )
-        .await;
+        assert_case(&app, basic_case()).await;
         assert_status(&app, request(continued), StatusCode::BAD_REQUEST).await;
     }
     let mut cfg = checkpoint.config();
@@ -703,7 +683,7 @@ async fn processor_controls_parser_specific_rendering() {
         if case.get("error").is_some() {
             assert_status(&app, request(case), StatusCode::BAD_REQUEST).await;
         } else {
-            assert_ids(&app, request(case), &case["token_ids"]).await;
+            assert_case(&app, case).await;
         }
     }
 }
@@ -718,8 +698,7 @@ async fn legacy_bos_and_reasoning_prefix_match_worker_behavior() {
     };
     let app = router(config());
     for name in ["legacy_bos", "legacy_continuation"] {
-        let case = case(&LEGACY, name);
-        assert_ids(&app, request(case), &case["token_ids"]).await;
+        assert_case(&app, case(&LEGACY, name)).await;
     }
     let prefix = case(&LEGACY, "legacy_default_think");
     let mut cfg = config();
@@ -729,7 +708,7 @@ async fn legacy_bos_and_reasoning_prefix_match_worker_behavior() {
     for parser in ["qwen3", "glm45"] {
         let mut cfg = config();
         cfg.reasoning_parser = Some(parser.into());
-        assert_ids(&router(cfg), request(internal), &internal["token_ids"]).await;
+        assert_case(&router(cfg), internal).await;
     }
 }
 

@@ -36,8 +36,8 @@ impl fmt::Display for StartupError {
 impl std::error::Error for StartupError {}
 
 pub struct RenderService {
-    model_name: String,
-    max_body_bytes: usize,
+    pub(crate) model_name: String,
+    pub(crate) max_body_bytes: usize,
     runtime: Result<Arc<RenderRuntime>, String>,
 }
 
@@ -79,16 +79,8 @@ impl RenderService {
         })
     }
 
-    pub(crate) fn model_name(&self) -> &str {
-        &self.model_name
-    }
-
-    pub(crate) fn max_body_bytes(&self) -> usize {
-        self.max_body_bytes
-    }
-
-    pub(crate) fn runtime(&self) -> Result<Arc<RenderRuntime>, &str> {
-        self.runtime.as_ref().cloned().map_err(String::as_str)
+    pub(crate) fn runtime(&self) -> Result<Arc<RenderRuntime>, String> {
+        self.runtime.clone()
     }
 }
 

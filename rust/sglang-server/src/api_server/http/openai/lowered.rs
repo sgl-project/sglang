@@ -329,13 +329,7 @@ fn lower_value(
         return None;
     }
     if state.server_args.accept_forwarded_prompt_token_ids
-        && raw.get("kv_transfer_params").is_some_and(|params| {
-            !params.is_null()
-                && params.as_object().is_none_or(|map| {
-                    map.get("prompt_token_ids")
-                        .is_some_and(|value| !value.is_null())
-                })
-        })
+        && !matches!(super::chat::forwarded_ids_field(raw), Ok(None))
     {
         // Typed `chat.rs` validates and maps forwarded `prompt_token_ids`.
         return None;

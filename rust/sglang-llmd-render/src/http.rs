@@ -12,7 +12,7 @@ use crate::RenderService;
 use crate::validate::validate_render_request;
 
 pub fn build_router(service: Arc<RenderService>) -> Router {
-    let limit = DefaultBodyLimit::max(service.max_body_bytes());
+    let limit = DefaultBodyLimit::max(service.max_body_bytes);
     Router::new()
         .route("/health", get(|| async { (StatusCode::OK, "ok") }))
         .route("/v1/chat/completions/render", post(render).layer(limit))
@@ -33,12 +33,10 @@ async fn render(
     let obj = body
         .as_object()
         .ok_or_else(|| bad_request("expected a JSON object".into()))?;
-    if obj.get("model").and_then(Value::as_str) != Some(service.model_name()) {
+    if obj.get("model").and_then(Value::as_str) != Some(service.model_name.as_str()) {
         return Err((StatusCode::NOT_FOUND, "unknown model".into()));
     }
-    let runtime = service
-        .runtime()
-        .map_err(|reason| bad_request(reason.into()))?;
+    let runtime = service.runtime().map_err(bad_request)?;
     validate_render_request(obj).map_err(bad_request)?;
 
     let ids = tokio::task::spawn_blocking(move || {
