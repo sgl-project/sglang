@@ -42,7 +42,6 @@ def _handle_request(mode, req, *, spec_algorithm=SpeculativeAlgorithm.NONE):
     scheduler._maybe_namespace_elastic_radix_cache = MagicMock()
     scheduler._record_kv_event_lora_name = MagicMock()
     scheduler.spec_algorithm = spec_algorithm
-    scheduler.enable_overlap = False
     scheduler._add_request_to_queue = MagicMock()
     scheduler.output_streamer = MagicMock()
     scheduler.tree_cache = MagicMock()

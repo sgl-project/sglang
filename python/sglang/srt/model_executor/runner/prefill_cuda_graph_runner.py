@@ -2385,6 +2385,7 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
             ),
             global_forward_mode=pcg_global_forward_mode,
             lora_ids=forward_batch.lora_ids,
+            rids=forward_batch.rids,
             sampling_info=forward_batch.sampling_info,
             mm_inputs=forward_batch.mm_inputs,
             # Multimodal preparation consumes mm_inputs but retains embeddings for

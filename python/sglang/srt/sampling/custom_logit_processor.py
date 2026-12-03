@@ -20,8 +20,8 @@ logger = logging.getLogger(__name__)
 
 UOCR_PAGE_GUARD_PROCESSOR = "sglang:uocr-page-guard"
 
-# custom_params key set on each speculative verify row: the draft tokens between
-# the request's committed output and that row.
+# custom_params key on each speculative verify row: the tokens after
+# req.output_ids (committed ones not appended yet under overlap, then the drafts).
 ROW_PREFIX_KEY = "__row_prefix__"
 
 
@@ -47,10 +47,10 @@ class CustomLogitProcessor(ABC):
     """Abstract base class for callable functions."""
 
     # Whether the processor is right on every speculative verify row: it reads a
-    # row's tokens as req.output_ids followed by params[ROW_PREFIX_KEY], or reads
-    # no history at all. Otherwise verify runs it on each request's first row
-    # only and commits one token per round for that request. Each row gets its
-    # own copy of the request's params.
+    # row's tokens as req.output_ids + params[ROW_PREFIX_KEY], or no history.
+    # Otherwise verify runs it on each request's first row only, after a sync,
+    # and commits one token per round for that request. Each row gets its own
+    # copy of the request's params.
     supports_row_prefix: bool = False
 
     @abstractmethod

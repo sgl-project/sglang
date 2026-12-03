@@ -852,9 +852,7 @@ class ServingChatTestCase(CustomTestCase):
                         return_logprob=adapted.return_logprob,
                         return_hidden_states_mode=get_return_hidden_states_mode(False),
                     )
-                    refusal = validate_dfly_request(
-                        req, enable_overlap=True, targets_hy4_flash=False
-                    )
+                    refusal = validate_dfly_request(req, targets_hy4_flash=False)
                     if error is None:
                         self.assertIsNone(refusal)
                     else:

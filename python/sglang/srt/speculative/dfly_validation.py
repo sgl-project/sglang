@@ -37,13 +37,11 @@ def dfly_targets_hy4_flash(architectures: Optional[Sequence[str]]) -> bool:
     return bool(architectures) and architectures[0] == _HY4_FLASH_ARCHITECTURE
 
 
-def validate_dfly_request(
-    req: Req, *, enable_overlap: bool, targets_hy4_flash: bool
-) -> Optional[str]:
+def validate_dfly_request(req: Req, *, targets_hy4_flash: bool) -> Optional[str]:
     if targets_hy4_flash:
         from sglang.srt.speculative.dflash_utils import validate_dflash_request
 
-        return validate_dflash_request(req, enable_overlap, bound_runtime=False)
+        return validate_dflash_request(req, bound_runtime=False)
     return _validate_hy4_dfly_request(req)
 
 

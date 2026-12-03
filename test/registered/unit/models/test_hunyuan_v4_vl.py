@@ -4728,7 +4728,6 @@ def _dfly_decode_steps(
             req_pool_indices_cpu=rows[selected],
             hicache_consumer_index=-1 if events is None else index % 2,
             out_cache_loc=None,
-            enable_overlap=overlap,
             spec_algorithm=SpeculativeAlgorithm.DFLY,
             prefill_input_ids_cpu=None,
             input_ids=None,
@@ -4930,7 +4929,6 @@ def test_dfly_prefill_publishes_state_before_overlap_filter_and_merge():
             spec_info=carried,
             req_pool_indices=carried.future_indices,
             req_pool_indices_cpu=carried.future_indices,
-            enable_overlap=True,
             spec_algorithm=SpeculativeAlgorithm.DFLY,
             prefill_input_ids_cpu=None,
             input_ids=None,
@@ -5490,11 +5488,13 @@ def test_dfly_on_a_flash_target_resolves_the_flash_hook_worker_and_request_contr
 
     def validate(req, server_args, *, enable_overlap=False):
         architectures = server_args._model_config.hf_config.architectures
-        return validate_dfly_request(
-            req,
-            enable_overlap=enable_overlap,
-            targets_hy4_flash=dfly_targets_hy4_flash(architectures),
-        )
+        with get_context().override_server_args(
+            disable_overlap_schedule=not enable_overlap
+        ):
+            return validate_dfly_request(
+                req,
+                targets_hy4_flash=dfly_targets_hy4_flash(architectures),
+            )
 
     assert validate(sampled, flash_args) is None
     assert "verifies greedily" in validate(sampled, vl_args)
