@@ -80,6 +80,7 @@ Data parallelism is better for throughput. When there is enough GPU memory, alwa
 - Try other quantization (e.g. FP8 quantization with `--quantization fp8`)
 - Try other parallelism strategies (e.g. [expert parallelism](https://lmsys.org/blog/2025-05-05-large-scale-ep/)) or DP attention for deepseek models (with `--attn-dp-size 8`).
 - If the workload has many shared prefixes, try `--schedule-policy lpm`. Here, `lpm` stands for longest prefix match. It reorders requests to encourage more cache hits but introduces more scheduling overhead.
+- `--schedule-policy peek-lpm` gives lpm's order at lower scheduling cost: it keeps the waiting queue as a radix tree and ranks it with one walk against the KV cache, so each shared prefix is compared once instead of once per request, and it keeps ranking above 128 waiting requests (`SGLANG_PEEK_LPM_PREFIX_MATCH_MAX` re-imposes a cutoff). Requires `pip install "sglang[peek]"`. The walk covers a device-only KV cache with `page_size` 1 and full attention on the Python tree core (selected automatically). In any other setup `peek-lpm` runs as `lpm`; while a LoRA, `cache_salt` or multimodal request with positional overrides is waiting, it matches each request as `lpm` does.
 
 
 ### LPM under long waiting queues
