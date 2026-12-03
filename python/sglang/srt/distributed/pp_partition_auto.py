@@ -344,7 +344,12 @@ def best_partition(
     best = (math.inf, math.inf, ())
     for max_linear_layers in caps:
         search = _Search(
-            kinds, m, len(speed), memory, proxy_tokens, max_linear_layers,
+            kinds,
+            m,
+            len(speed),
+            memory,
+            proxy_tokens,
+            max_linear_layers,
             linear_layers=linear_layers,
         )
         value, part = search.best(speed, kv_floor_tokens=kv_floor_tokens)
@@ -539,7 +544,11 @@ def layer_layout(model_config) -> Tuple[List[str], Sequence[int]]:
         linear_layers = hybrid.mamba2_cache_params.layers
         linear = set(linear_layers)
         return [
-            "full_attention" if i in full else "linear_attention" if i in linear else "layer"
+            "full_attention"
+            if i in full
+            else "linear_attention"
+            if i in linear
+            else "layer"
             for i in range(num_layers)
         ], linear_layers
     if model_config.is_hybrid_swa:

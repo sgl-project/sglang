@@ -233,7 +233,9 @@ class TestHybridStateLayers(CustomTestCase):
             full_attention_layer_ids=full_layers,
             mamba2_cache_params=SimpleNamespace(layers=state_layers),
         )
-        with patch("sglang.srt.configs.hybrid_arch.mambaish_config", return_value=hybrid):
+        with patch(
+            "sglang.srt.configs.hybrid_arch.mambaish_config", return_value=hybrid
+        ):
             kinds, linear_layers = ppa.layer_layout(config)
         self.assertEqual(kinds, expected_kinds)
         self.assertEqual(list(linear_layers), state_layers)
@@ -258,9 +260,7 @@ class TestHybridStateLayers(CustomTestCase):
         for fraction in (1.0, 0.7):
             m = ppa.PPPartitionCostModel(
                 layer_weight_bytes={k: 2.0 for k in kinds},
-                layer_state_bytes={
-                    k: 999.0 if k == "layer" else 8.0 for k in kinds
-                },
+                layer_state_bytes={k: 999.0 if k == "layer" else 8.0 for k in kinds},
                 kv_bytes_per_token={"full_attention": 1.0},
                 kv_floor=fraction,
             )
@@ -285,8 +285,11 @@ class TestHybridStateLayers(CustomTestCase):
             self.assertEqual(report["kv_tokens_min"], int(capacity(part)))
             required = set(kinds[:6]) & set(kinds[6:])
             feasible = [
-                p for p in _splits(12, 2)
-                if all(required <= set(stage) for stage in (kinds[:p[0]], kinds[p[0]:]))
+                p
+                for p in _splits(12, 2)
+                if all(
+                    required <= set(stage) for stage in (kinds[: p[0]], kinds[p[0] :])
+                )
                 and capacity(p) >= floor
             ]
 
@@ -299,7 +302,8 @@ class TestHybridStateLayers(CustomTestCase):
     def test_nemotron_mlp_and_moe_layers_have_no_state(self):
         # NemotronH pattern M-*E: Mamba, MLP, attention, MoE.
         self._check_pool(
-            [2, 6, 10], [0, 4, 8],
+            [2, 6, 10],
+            [0, 4, 8],
             ["linear_attention", "layer", "full_attention", "layer"] * 3,
         )
 
@@ -408,7 +412,8 @@ class TestResolve(CustomTestCase):
             patch.object(ppa, "best_partition", side_effect=search),
         ):
             _, report = self._resolve(
-                None, all_gather=lambda row: [row] + [_row(s, 1.0) for s in (1, 2, 3)],
+                None,
+                all_gather=lambda row: [row] + [_row(s, 1.0) for s in (1, 2, 3)],
                 measure=measure,
             )
         self.assertEqual(report["search_seconds"], 0.125)
@@ -632,8 +637,10 @@ class TestMaybeApply(CustomTestCase):
                     patch.object(ppa, "resolve", return_value=((4, 4), {})) as resolve,
                 ):
                     self._run(
-                        "1.0,1.3", cost_model=f.name,
-                        enable_dynamic_chunking=dynamic, chunked_prefill_size=chunked,
+                        "1.0,1.3",
+                        cost_model=f.name,
+                        enable_dynamic_chunking=dynamic,
+                        chunked_prefill_size=chunked,
                         max_prefill_tokens=maximum,
                     )
                     self.assertEqual(resolve.call_args.kwargs["proxy_tokens"], expected)
