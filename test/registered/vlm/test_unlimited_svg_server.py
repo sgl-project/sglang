@@ -1,6 +1,8 @@
 import base64
 import io
+import re
 import unittest
+from xml.etree import ElementTree
 
 import openai
 from PIL import Image, ImageDraw
@@ -63,7 +65,13 @@ class TestUnlimitedSVGServer(TestOpenAIMLLMServerBase):
         self.assertEqual(response.choices[0].finish_reason, "stop", response.usage)
         text = response.choices[0].message.content
         self.assertTrue(text.lstrip().startswith("<svg"), text[:200])
-        self.assertIn("</svg>", text)
+        match = re.search(r"<svg\b.*?</svg>", text, re.DOTALL)
+        self.assertIsNotNone(match, text[-200:])
+        try:
+            root = ElementTree.fromstring(match.group())
+        except ElementTree.ParseError as error:
+            self.fail(f"{error}: {match.group()}")
+        self.assertEqual(root.tag.rsplit("}", 1)[-1], "svg")
 
 
 del TestOpenAIMLLMServerBase
