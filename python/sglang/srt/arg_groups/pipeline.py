@@ -258,7 +258,10 @@ def run_resolution_pipeline(server_args: Any) -> None:
     run_hook(handle_mlu_backends, server_args)
     run_hook(handle_platform_defaults, server_args)
 
-    from sglang.srt.arg_groups.memory_hook import handle_gpu_memory_settings
+    from sglang.srt.arg_groups.memory_hook import (
+        handle_gpu_memory_settings,
+        handle_mem_fraction_static,
+    )
 
     run_hook(handle_gpu_memory_settings, server_args)
 
@@ -326,6 +329,8 @@ def run_resolution_pipeline(server_args: Any) -> None:
     run_hook(handle_context_parallelism, server_args)
     if cfg.enable_prefill_cp:
         run_hook(apply_prefill_cp_cuda_graph_default, server_args)
+
+    run_hook(handle_mem_fraction_static, server_args)
 
     # Validate logical-page KV cache sharding after its page size, attention
     # backend, memory budget, and shard topology have all resolved.
