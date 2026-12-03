@@ -2608,8 +2608,13 @@ class Envs:
     # =0 keeps the Triton pair kernel (SGLANG_ROCM_MUSE_VERIFY_FULL_V2 / _FP8).
     SGLANG_ROCM_MUSE_VERIFY_FLYDSL = EnvBool(True)
     # That FlyDSL full-layer verify with a length-balanced split-KV work list (equal KV chunks per program instead of
-    # equal splits per request), from 4 requests at 4 KV heads per rank and 8 at 2.
+    # equal splits per request), from 4 requests at 4 KV heads per rank and 6 at 2.
     SGLANG_ROCM_MUSE_VERIFY_BALANCED = EnvBool(True)
+    # Smallest batch (requests) that takes that balanced plan; 0 keeps the built-in threshold (4 at 4 KV heads per
+    # rank, 6 at 2). Below it each request gets the same number of splits, so the longest context sets the time.
+    # Valid: 0, or 1 (the effective minimum) up to the plan's MAX_REQUESTS; negative or larger values raise.
+    # 4 was measured on MI355X at TP8 (2 KV heads per rank); 4 KV heads per rank (TP4) and other GPUs are not.
+    SGLANG_ROCM_MUSE_VERIFY_BALANCED_MIN_SEQS = EnvInt(0)
     # Sliding-layer verify on the FlyDSL kernel (fixed splits over the window), from 16 requests at 4 KV heads per
     # rank and 48 at 2; Triton below.
     SGLANG_ROCM_MUSE_VERIFY_SWA_FLYDSL = EnvBool(True)
