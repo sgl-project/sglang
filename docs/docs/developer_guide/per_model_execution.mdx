@@ -83,7 +83,7 @@ with get_context().override_server_args():
 
 A `CustomSpecAlgo` declares two facts the resolver needs before its worker exists:
 
-- `has_draft_model()`: whether its worker builds a draft model. The default is true when `--speculative-draft-model-path` is set or the algorithm answers true to a draft-building trait (`is_eagle`, `is_eagle3`, `is_frozen_kv_mtp`, `is_standalone`, `is_dflash`, `is_dspark`, `is_dflash_family`).
-- `draft_builds_with_own_moe_backends()`: whether its draft builds with its own MoE runner and all-to-all backend. The default applies the built-in rule to the algorithm's `is_*()` answers; see [MoE backends for the draft model](/docs/advanced_features/speculative_decoding#moe-backends-for-the-draft-model).
+- `has_draft_model() -> bool`: whether its worker builds a draft model. The default is true when `--speculative-draft-model-path` is set or the algorithm answers true to a draft-building trait (`is_eagle`, `is_eagle3`, `is_frozen_kv_mtp`, `is_standalone`, `is_dflash`, `is_dspark`, `is_dflash_family`).
+- `draft_builds_with_own_moe_backends() -> tuple[bool, bool]`: two independent answers, `(own_runner, own_a2a)`: whether its draft builds with its own MoE runner (`--speculative-moe-runner-backend`), and whether with its own all-to-all backend (`--speculative-moe-a2a-backend`). For example, `(True, False)` gives the draft its own runner and the target's all-to-all, as multi-layer EAGLE does. The default applies the built-in rule to the algorithm's `is_*()` answers; see [MoE backends for the draft model](/docs/advanced_features/speculative_decoding#moe-backends-for-the-draft-model).
 
 Override either when the worker behaves differently, and build the draft inside `draft_model_scope()` so it builds with the resolved choices.
