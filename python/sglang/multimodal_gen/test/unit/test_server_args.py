@@ -2284,7 +2284,7 @@ class TestOffloadDefaults(_CudaPlatformTestCase):
         sana_wm_deployment = SanaWMPipelineConfig().get_model_deployment_config()
 
         self.assertIsNone(qwen_deployment.fsdp_auto_min_available_memory_gb)
-        self.assertEqual(qwen_deployment.dit_layerwise_offload_modes, ())
+        self.assertEqual(qwen_deployment.dit_layerwise_offload_modes, ("memory",))
 
         self.assertEqual(cosmos3_deployment.keep_resident_min_available_gb, 90)
         self.assertEqual(cosmos3_deployment.keep_resident_components, ("dit", "vae"))
