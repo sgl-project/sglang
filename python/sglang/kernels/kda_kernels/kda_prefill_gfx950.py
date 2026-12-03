@@ -1,44 +1,30 @@
 # SPDX-License-Identifier: Apache-2.0
 """HIP Kimi Delta Attention chunked prefill for gfx950 (MI350X / MI355X).
 
-The extension is JIT-compiled with ``torch.utils.cpp_extension`` on first use
-and cached under ``TORCH_EXTENSIONS_DIR``.
+The extension uses the SGLang JIT cache.
 """
 
 from __future__ import annotations
 
-import os
-
 import torch
 
+from sglang.kernels.jit.utils import cache_once, load_jit
 from sglang.kernels.kda_kernels import _cuda_source
 
-_ext = None
 
-
+@cache_once
 def _load():
-    global _ext
-    if _ext is None:
-        from sglang.srt.utils.cpp_extension_loader import (
-            load_extension_with_recovery,
-        )
+    return load_jit(
+        "kda_prefill_gfx950",
+        cuda_files=[_cuda_source("attention/kda_prefill_gfx950.cu")],
+        cuda_wrappers=[("kda_prefill_gfx950", "kda_prefill_gfx950")],
+        extra_cuda_cflags=["-mllvm", "-amdgpu-mfma-vgpr-form"],
+    )
 
-        # torch's JIT builds for every arch in PYTORCH_ROCM_ARCH
-        previous_arch = os.environ.get("PYTORCH_ROCM_ARCH")
-        os.environ["PYTORCH_ROCM_ARCH"] = "gfx950"
-        try:
-            _ext = load_extension_with_recovery(
-                name="kda_prefill_gfx950",
-                sources=[_cuda_source("attention/kda_prefill_gfx950.cu")],
-                extra_cuda_cflags=["-O3", "-mllvm", "-amdgpu-mfma-vgpr-form"],
-                extra_cflags=["-O3"],
-            )
-        finally:
-            if previous_arch is None:
-                os.environ.pop("PYTORCH_ROCM_ARCH", None)
-            else:
-                os.environ["PYTORCH_ROCM_ARCH"] = previous_arch
-    return _ext
+
+@cache_once
+def _num_cus(device: torch.device) -> int:
+    return torch.cuda.get_device_properties(device).multi_processor_count
 
 
 def kda_prefill_gfx950(
@@ -60,7 +46,8 @@ def kda_prefill_gfx950(
 ) -> torch.Tensor:
     """Returns the output; ssm_states[cache_indices] is updated in place."""
     empty = q.new_empty(0, dtype=torch.float32)
-    return _load().kda_prefill_gfx950(
+    output = torch.empty_like(q)
+    _load().kda_prefill_gfx950(
         q,
         k,
         v,
@@ -76,7 +63,10 @@ def kda_prefill_gfx950(
         empty.long() if track_chunk_idx is None else track_chunk_idx,
         scale,
         path_seqs,
+        _num_cus(q.device),
+        output,
     )
+    return output
 
 
 def ensure_loaded() -> None:

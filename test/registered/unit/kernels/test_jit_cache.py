@@ -107,6 +107,33 @@ def test_in_tree_paths_normalize_to_an_anchor():
     assert cache._resolve_path(root=root, relpath=relpath) == header
 
 
+def test_kda_jit_build_is_reusable_from_another_checkout(tmp_path, monkeypatch):
+    package = "sglang.kernels.kda_kernels"
+    real_package_dir = cache._package_dir
+    monkeypatch.setattr(cache, "_anchor_roots", cache._anchor_roots.__wrapped__)
+    scope = tmp_path / "cache"
+    keys = []
+
+    for checkout in ("first", "second"):
+        root = tmp_path / checkout / "kda_kernels"
+        source = _write(root / "csrc" / "kernel.cu", '#include "kernel.h"')
+        header = _write(root / "csrc" / "kernel.h", "// original")
+        monkeypatch.setattr(
+            cache,
+            "_package_dir",
+            lambda name, root=root: root if name == package else real_package_dir(name),
+        )
+        keys.append(_build_key(cpp_files=(str(source),), header_only=False))
+        if checkout == "first":
+            leaf = _publish_leaf(scope, [source, header])
+
+    assert keys[0] == keys[1]
+    assert cache.find_prebuilt(scope=scope, module_name="m") == leaf / "m.so"
+    _write(header, "// modified")
+    cache.clear_digest_cache()
+    assert cache.find_prebuilt(scope=scope, module_name="m") is None
+
+
 def test_unknown_paths_fall_back_to_absolute(tmp_path):
     root, relpath = cache._normalize_path(tmp_path / "elsewhere.h")
     assert root == "abs"

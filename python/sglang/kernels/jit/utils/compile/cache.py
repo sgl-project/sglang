@@ -115,6 +115,7 @@ def _anchor_roots() -> Tuple[Tuple[str, pathlib.Path], ...]:
     """Anchor tokens ordered most-specific first, so the longest match wins."""
     candidates: List[Tuple[str, Optional[pathlib.Path]]] = [
         ("kernels", KERNEL_PATH),
+        ("kda_kernels", _package_dir("sglang.kernels.kda_kernels")),
         ("tvm_ffi", _package_dir("tvm_ffi")),
         ("pkg:flashinfer", _package_dir("flashinfer")),
         ("pkg:deep_gemm", _package_dir("deep_gemm")),
