@@ -33,6 +33,8 @@ def is_dspine_config(source: dict, *, allow_legacy: bool = False) -> bool:
 
 
 def resolve_dspine_block_size(block_size, dflash_config: dict) -> int:
+    if not isinstance(dflash_config, dict):
+        raise ValueError("DSPINE requires dflash_config to be an object")
     sizes = {}
     for field, value in (
         ("block_size", block_size),
@@ -157,7 +159,9 @@ def normalize_dspine_config(source: dict) -> dict:
                 }
         config["dflash_config"] = cfg
 
-    cfg = config.get("dflash_config") or {}
+    cfg = config.get("dflash_config")
+    if not isinstance(cfg, dict):
+        raise ValueError("DSPINE requires dflash_config to be an object")
     if (
         config.get("is_causal") is False
         or cfg.get("causal") is False

@@ -105,13 +105,20 @@ class TestDSpineConfig(unittest.TestCase):
             self.assertEqual(dspine.architectures, ["DSpineDraftModel"])
             self.assertEqual(dspine.block_size, 4)
             self.assertEqual(dspine.dflash_config["block_size"], 4)
-            with self.assertRaisesRegex(ValueError, "block sizes disagree"):
-                get_config(
-                    directory,
-                    trust_remote_code=False,
-                    allow_legacy_dspine=True,
-                    model_override_args={"block_size": 8},
-                )
+            for overrides, error in (
+                ({"block_size": 8}, "block sizes disagree"),
+                ({"dflash_config": None}, "dflash_config to be an object"),
+            ):
+                with (
+                    self.subTest(overrides=overrides),
+                    self.assertRaisesRegex(ValueError, error),
+                ):
+                    get_config(
+                        directory,
+                        trust_remote_code=False,
+                        allow_legacy_dspine=True,
+                        model_override_args=overrides,
+                    )
 
     def test_block_size_consistency(self):
         source = vars(bridge_config(block_size=4))
