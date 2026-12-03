@@ -161,6 +161,9 @@ class DeepseekV41TokenSpaceProcessStrategy(TokenSpaceProcessStrategy):
 
 class DeepseekV41TokenSpaceServingSpec(TokenSpaceServingSpec):
     models = DeepseekV41TokenSpaceProcessStrategy.models
+    # PIL patchify runs in the processor pool, which 2 threads starve; on 10 cores
+    # 8 measured best, and more contend for the GIL.
+    auto_mm_processor_worker_num = 8
     # Its int grids could not be rebuilt: two images would crash the scheduler.
     uses_mrope_positions = False
 
