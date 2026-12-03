@@ -48,9 +48,15 @@ def _rows_per_wave(device_index: int, threads: int, quant: bool) -> int:
 def _pick_config(m: int, device: torch.device, quant: bool) -> Tuple[int, int]:
     """(threads, CTAs per row): split rows over a cluster while the grid is small,
     else the thread count that needs the fewest waves."""
+    num_sms = _num_sms(device.index)
     if m <= SPLIT4_MAX_ROWS:
+        if num_sms >= 132:
+            if m > 74:
+                return 320, 1
+            if m > 32:
+                return 320, 2
         return (128, 5) if quant else (160, 4)
-    if _num_sms(device.index) < m <= SPLIT2_MAX_ROWS:
+    if num_sms < m <= SPLIT2_MAX_ROWS:
         return 160, 2
     threads = min(
         (640, 320, 160),

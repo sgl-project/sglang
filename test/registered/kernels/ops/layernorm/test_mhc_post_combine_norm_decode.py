@@ -50,7 +50,7 @@ def _transition_rows(quant: bool):
 
     device = torch.cuda.current_device()
     rows = {1, MAX_ROWS}
-    for b in (SPLIT4_MAX_ROWS, SPLIT2_MAX_ROWS, _num_sms(device)):
+    for b in (32, 74, SPLIT4_MAX_ROWS, SPLIT2_MAX_ROWS, _num_sms(device)):
         rows |= {b, b + 1}
     for threads in (640, 320, 160):
         b = _rows_per_wave(device, threads, quant)

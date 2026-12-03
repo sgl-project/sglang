@@ -2026,9 +2026,9 @@ class MQALayer(MqaAttentionBase):
         if self.indexer is not None:
             stream_sources.wait_stream(current_stream)
 
-        q = self._compute_q_b(q_for_wqb, positions, q_out)
         if self.indexer is not None:
-            # Forked above, right after q_lora; recorded here, after the Q chain.
+            # Forked above, right after q_lora; recorded before the Q chain so
+            # critical-path index scoring dispatches ahead of wq_b.
             # TP-row-sharded index scoring all-gathers on stream_sources. Until
             # its join below, neither the main nor KV stream may issue an
             # attention-TP collective: all ranks must keep the same communicator
@@ -2042,6 +2042,7 @@ class MQALayer(MqaAttentionBase):
                     forward_batch=forward_batch,
                     run_compressor=False,
                 )
+        q = self._compute_q_b(q_for_wqb, positions, q_out)
 
         with torch.cuda.stream(stream_kv):
             self._compute_kv_to_cache(
