@@ -178,8 +178,7 @@ foundry = [
   "foundry-core>=0.1.0rc5,<0.2 ; sys_platform == 'linux' and platform_machine == 'x86_64'",
 ]
 
-# Incremental radix tree of the waiting queue (Rust) behind
-# --schedule-policy peek-lpm. Only needed when that policy is selected.
+# Native pending-queue tree for --schedule-policy peek-lpm.
 peek = [
   "peek-kv>=0.1.0",
 ]
@@ -204,7 +203,7 @@ test = [
   "antlr4-python3-runtime==4.9.3",
   "pandas",
   "parameterized",
-  # Runs the --schedule-policy peek-lpm tests (wheels: Linux x86_64).
+  # For the peek-lpm tests; wheels are Linux x86_64 only.
   "peek-kv>=0.1.0 ; sys_platform == 'linux' and platform_machine == 'x86_64'",
   "peft>=0.18.0",
   "polars",

@@ -475,8 +475,8 @@ def build_kv_cache(
         dynamo_kv_event_format=dynamo_kv_event_format,
         kv_event_lora_names=kv_event_lora_names,
         enable_session_radix_cache=get_memory().enable_session_radix_cache,
-        # peek-lpm ranks the queue by walking a mirror of the tree, which only
-        # the Python tree core reports changes to; an explicit backend wins.
+        # peek-lpm's mirror needs the Python tree core's change hooks; an
+        # explicit backend wins.
         tree_core_backend=(
             "python"
             if get_schedule().schedule_policy == "peek-lpm"

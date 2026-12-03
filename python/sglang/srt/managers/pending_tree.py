@@ -1,19 +1,15 @@
-"""A radix tree over the requests waiting to be scheduled.
+"""A radix tree of the waiting queue, for ``--schedule-policy peek-lpm``.
 
-``--schedule-policy peek-lpm`` keeps one radix tree whose leaves are the
-requests in the waiting queue, maintained incrementally (a request is inserted
-when it joins the queue and removed when it leaves). Instead of matching every
-request against the KV cache, the scheduler co-walks this tree once with a
-native mirror of the cache tree's token structure (kept current through
-``UnifiedTreeCore.structure_observer``), so each shared prefix is compared once.
+Requests are inserted when they join the queue and removed when they leave.
+One co-walk of this tree with a native mirror of the KV cache tree (kept in
+sync through ``UnifiedTreeCore.structure_observer``) gives every waiting
+request's cache hit, comparing each shared prefix once, not once per request.
 
-Scope: the walk covers a device-only, page_size 1, FULL-attention cache on the
-Python tree core, for requests without a cache namespace. The boundary is
-checked in ``PendingQueueTree.attach_cache`` (once per deployment) and
-``PendingQueueTree.walkable`` (each pass); outside it peek-lpm is lpm.
+Scope: a device-only, page_size 1, FULL-attention cache on the Python tree
+core, and requests without a cache namespace; checked in ``attach_cache``
+(once) and ``walkable`` (each pass). Outside it peek-lpm is lpm.
 
-The tree lives in the optional ``peek-kv`` package (Rust core); install it with
-``pip install "sglang[peek]"``.
+Needs the optional ``peek-kv`` package: ``pip install "sglang[peek]"``.
 
 Reference: PEEK (Xie et al., 2026), https://github.com/xiexbing/peek
 """
@@ -40,12 +36,10 @@ logger = logging.getLogger(__name__)
 
 
 class PendingQueueTree:
-    """The waiting queue as a radix tree, kept in sync by diffing membership.
+    """The waiting queue as a radix tree, synced by diffing queue membership.
 
-    ``sync`` reconciles the tree with the queue it is given: new requests are
-    inserted, departed ones removed. Reconciling observed membership (instead of
-    hooking every queue mutation) tolerates every path that changes the queue:
-    arrivals, admission, aborts and retraction.
+    Diffing covers every path that changes the queue (arrival, admission, abort,
+    retraction) without hooking any of them.
     """
 
     def __init__(self) -> None:
@@ -57,9 +51,9 @@ class PendingQueueTree:
         self.tree = _PendingTree()
         self._rid_to_int: Dict[str, int] = {}
         self._next_int = 0
-        # rid -> output length when inserted (see sync).
+        # rid -> len(output_ids) at insert (see sync).
         self._held: Dict[str, int] = {}
-        # Held requests the walk cannot rank (see Scope); fixed per request.
+        # Held requests the walk cannot rank (see Scope).
         self._unwalkable: Set[str] = set()
         self._tree_cache: Optional[BasePrefixCache] = None
         self._mirror: Optional[_CacheMirrorObserver] = None
@@ -67,9 +61,8 @@ class PendingQueueTree:
         self._logged_break: Optional[str] = None
 
     def sync(self, waiting_queue: List[Req]) -> None:
-        # Keyed by output length too: a retracted request returns under its rid
-        # with more output, possibly with no pass between that saw it leave (the
-        # scheduler skips ranking an empty queue). Waiting requests never grow.
+        # Also keyed by output length: a retracted request can return with more
+        # output before any pass saw it leave (the scheduler skips an empty queue).
         current = {r.rid: len(r.output_ids) for r in waiting_queue}
         held = self._held
         if current == held:
@@ -88,8 +81,7 @@ class PendingQueueTree:
         rid_int = self._next_int
         self._next_int += 1
         self._rid_to_int[req.rid] = rid_int
-        # Set before the request is queued and kept while it waits, so checked
-        # once here rather than every pass.
+        # Fixed while the request waits, so checked once, here.
         if (
             req.extra_key is not None
             or req.cache_salt is not None
@@ -104,41 +96,32 @@ class PendingQueueTree:
                 and origin.typecode == "q"
                 and (not output or (type(output) is array and output.typecode == "q"))
             ):
-                # Hand the int64 buffers to Rust (one copy each) rather than build
-                # a Python list of every prompt token.
+                # Pass the int64 buffers as bytes: one copy, no Python list.
                 self.tree.insert_i64_bytes(
                     rid_int, origin.tobytes(), output.tobytes() if output else b""
                 )
             else:
                 self.tree.insert(rid_int, list(origin) + list(output or ()))
         except (ValueError, OverflowError, TypeError):
-            # A token id outside [0, 2^32): match this request per request.
+            # A token id outside [0, 2^32): rank this request as lpm does.
             self._unwalkable.add(req.rid)
 
     # ---- Scope of the walk ----------------------------------------------
-    #
     # The walk equals per-request matching only where the mirror models the
-    # cache completely. That boundary is checked in two places:
-    #
-    #   deployment, once (attach_cache): a UnifiedRadixCache on the Python
-    #     UnifiedTreeCore with page_size 1, FULL attention only, no EAGLE
-    #     bigram keys, device-only (no host tier, no storage), no session
-    #     cache. Outside it, peek-lpm builds no pending tree and is lpm.
-    #
-    #   each pass (walkable): the mirror is intact, no external linker is
-    #     attached (it attaches at runtime), SGLANG_RADIX_FORCE_MISS is off,
-    #     and no waiting request has a cache namespace (LoRA extra_key,
-    #     cache_salt), positional-embedding overrides, or is a dLLM request.
-    #     Such a pass matches per request as lpm does, with lpm's cutoff.
+    # cache exactly. Checked:
+    #   once (attach_cache): UnifiedRadixCache on the Python UnifiedTreeCore,
+    #     page_size 1, FULL attention only, no EAGLE, no host tier or storage,
+    #     no session cache. Otherwise peek-lpm is lpm.
+    #   each pass (walkable): mirror intact, no linker (attaches at runtime),
+    #     SGLANG_RADIX_FORCE_MISS off, and no waiting request with extra_key,
+    #     cache_salt, positional overrides or dLLM. Otherwise the pass is
+    #     lpm's, cutoff included.
 
     def attach_cache(
         self, tree_cache: BasePrefixCache, enable_hierarchical_cache: bool = False
     ) -> Optional[str]:
-        """Mirror ``tree_cache``'s structure so ``device_hits`` can walk it.
-
-        Returns why the deployment is outside the walk's scope, or None once
-        attached.
-        """
+        """Start mirroring ``tree_cache``. Returns why it is outside the walk's
+        scope, or None."""
         from sglang.srt.mem_cache.unified_cache.component_type import ComponentType
         from sglang.srt.mem_cache.unified_cache.unified_tree_core import (
             UnifiedTreeCore,
@@ -177,8 +160,7 @@ class PendingQueueTree:
         return None
 
     def walkable(self) -> bool:
-        """Whether the held queue can be ranked by the walk (see Scope above).
-        O(1): per-request checks happen once, on insert."""
+        """Whether the walk may rank the held queue (see Scope). O(1)."""
         mirror = self._mirror
         if mirror is None:
             return False
@@ -199,14 +181,9 @@ class PendingQueueTree:
         )
 
     def device_hits(self, waiting_queue: List[Req]) -> Optional[List[int]]:
-        """Each waiting request's device prefix length in the KV cache, in queue
-        order: the ``prefix_len`` that ``match_kv_cache`` would set, found by one
-        co-walk of the pending tree and the cache mirror instead of a match per
-        request. Syncs the tree with the queue first.
-
-        Returns None (the caller matches per request) when the walk is not
-        provably equal to matching (see ``walkable``).
-        """
+        """Each request's device prefix length, in queue order, as
+        ``match_kv_cache`` would set it, from one co-walk of the pending tree
+        and the cache mirror. Syncs the tree first; None if not walkable."""
         self.sync(waiting_queue)
         if not self.walkable():
             return None
@@ -225,14 +202,11 @@ def _namespaced(key: Any) -> bool:
 
 
 class _CacheMirrorObserver:
-    """A native copy of a UnifiedTreeCore's unnamespaced token structure
-    (TreeStructureObserver).
+    """Native copy of a UnifiedTreeCore's token structure (TreeStructureObserver).
 
-    Namespaced keys (LoRA ``extra_key``, ``cache_salt``) have their own child
-    keys, so their subtrees never hold an unnamespaced prefix: the copy skips
-    them and stays exact for the unnamespaced requests the walk ranks. Keys it
-    cannot represent (bigram, limited) mark it broken; the scheduler then
-    matches per request.
+    Skips namespaced keys (LoRA ``extra_key``, ``cache_salt``): their subtrees
+    never hold an unnamespaced prefix, so the copy stays exact for the requests
+    the walk ranks. A key it cannot represent marks it broken (passes are lpm's).
     """
 
     def __init__(self, core: Any) -> None:

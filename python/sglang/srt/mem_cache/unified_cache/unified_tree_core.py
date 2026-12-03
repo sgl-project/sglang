@@ -487,11 +487,9 @@ class _InsertWalkState(msgspec.Struct):
 
 
 class TreeStructureObserver(Protocol):
-    """Told of every change to a UnifiedTreeCore's token structure, after it.
-
-    Lets a component outside the cache keep its own copy of the tree's shape
-    (e.g. the scheduler's mirror for ranking the waiting queue) without walking
-    the tree. Value moves between tiers are not structural and are not reported.
+    """Notified after each change to a UnifiedTreeCore's token structure, so an
+    outside copy (e.g. peek-lpm's mirror) stays in sync without walking the
+    tree. Value moves between tiers are not reported.
     """
 
     def on_add(self, parent: UnifiedTreeNode, node: UnifiedTreeNode) -> None:
@@ -522,9 +520,8 @@ class UnifiedTreeCore(UnifiedTreeCoreInterface):
         components: dict[ComponentType, TreeComponent],
     ):
         self.page_size = params.page_size
-        # Optional listener for changes to the tree's token structure (a child
-        # added, a node split, a leaf removed, the tree reset); see
-        # TreeStructureObserver. Set it before nodes are added, or rebuild.
+        # Optional TreeStructureObserver. Existing nodes are not replayed: an
+        # observer attached later copies the current tree itself.
         self.structure_observer: Optional[TreeStructureObserver] = None
         # Each family's slot id: the tree names a slot by its family, never by
         # a kind (one slot per family; several windows would list more).
