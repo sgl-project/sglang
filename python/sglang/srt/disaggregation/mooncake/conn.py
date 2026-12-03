@@ -723,7 +723,7 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
         falling back to the slice path, which would leak the decode-side
         allocation. deferred=True means caller should re-enqueue and break.
         """
-        ready, chunk_idx, c_offset, _, _ = staging_strategy.check_ready(
+        ready, chunk_idx, c_offset, _, c_end = staging_strategy.check_ready(
             req,
             kv_chunk.index_slice.start,
             len(kv_chunk.prefill_kv_indices),
@@ -748,11 +748,16 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
             queue.put(kv_chunk)
             return (-1, True)
 
+        if not 0 <= c_offset < c_end <= target_info.staging_total_size:
+            logger.warning(
+                "Invalid decode staging reservation [%d, %d)", c_offset, c_end
+            )
+            return (-1, False)
         ret = staging_strategy.transfer(
             req.mooncake_session_id,
             kv_chunk.prefill_kv_indices,
             target_info.staging_base_ptr + c_offset,
-            target_info.staging_total_size - c_offset,
+            c_end - c_offset,
             target_info,
         )
         if ret == -1:
