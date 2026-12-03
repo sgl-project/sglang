@@ -24,10 +24,6 @@ _SANA_WM_CONV_POST = BitExactFusionGate(
     "SANA-WM conv post-processing", per_signature=True
 )
 
-_SANA_WM_SPATIAL_GLU = BitExactFusionGate(
-    "SANA-WM NCHW depthwise GLU", per_signature=True
-)
-
 _SANA_WM_GDN_REVERSE = BitExactFusionGate(
     "SANA-WM reverse GDN scan", per_signature=True
 )
@@ -975,6 +971,9 @@ class TimestepEmbedder(nn.Module):
 # ---------------------------------------------------------------------------
 
 _INT32_SAFE_CONV_ELEMENTS = 1 << 30
+_SANA_WM_SPATIAL_GLU = BitExactFusionGate(
+    "SANA-WM NCHW depthwise GLU", per_signature=True
+)
 
 
 class _ConvLayer(nn.Module):
@@ -1046,6 +1045,7 @@ class GLUMBConvTemp(nn.Module):
         return a * self.glu_act(g)
 
     def _depthwise_glu(self, hidden: torch.Tensor, sig: tuple) -> torch.Tensor:
+        """Preserve Conv2d hooks and overrides when bypassing its forward would change behavior."""
         layer = self.depth_conv
 
         def reference():
@@ -1070,6 +1070,8 @@ class GLUMBConvTemp(nn.Module):
             or conv.dilation != (1, 1)
             or conv.padding_mode != "zeros"
             or conv.bias is None
+            or conv.weight.shape != (hidden.shape[1], 1, 3, 3)
+            or conv.bias.shape != (hidden.shape[1],)
             or not hidden.is_contiguous()
             or conv.bias.device != hidden.device
             or conv.weight.device != hidden.device
@@ -1137,8 +1139,6 @@ class GLUMBConvTemp(nn.Module):
                         conv.groups,
                     )
                     hidden = diffusion_ops.fused_bias_silu(raw, conv.bias)
-                    # Native depthwise conv accumulates bias before rounding;
-                    # preserve it and fuse only its following SiLU/multiply.
                     out = self._depthwise_glu(hidden, sig)
                 except Exception as exc:
                     _SANA_WM_CONV_POST.on_exception(exc, logger=logger)
@@ -2101,9 +2101,9 @@ class BidirectionalGDNUCPESinglePathLiteLA(nn.Module):
     ) -> None:
         super().__init__()
         out_dim = heads * head_dim
-        assert (
-            out_dim == in_dim
-        ), f"in_dim ({in_dim}) must equal heads*head_dim ({out_dim})"
+        assert out_dim == in_dim, (
+            f"in_dim ({in_dim}) must equal heads*head_dim ({out_dim})"
+        )
         self.in_dim = in_dim
         self.out_dim = out_dim
         self.heads = heads

@@ -18,6 +18,11 @@ def reference(x, w, b):
 
 @unittest.skipUnless(torch.cuda.is_available(), "needs CUDA")
 class TestSanaWMSpatialGLU(unittest.TestCase):
+    def assert_same_bits(self, actual, expected):
+        self.assertTrue(
+            torch.equal(actual.view(torch.int16), expected.view(torch.int16))
+        )
+
     @torch.inference_mode()
     def test_borders_and_rounded_bias(self):
         torch.manual_seed(42)
@@ -28,7 +33,7 @@ class TestSanaWMSpatialGLU(unittest.TestCase):
             for bias in (b, torch.zeros_like(b)):
                 result = sana_wm_spatial_glu(x, w, bias)
                 self.assertTrue(result.is_contiguous())
-                self.assertTrue(torch.equal(result, reference(x, w, bias)))
+                self.assert_same_bits(result, reference(x, w, bias))
         with self.assertRaises(ValueError):
             sana_wm_spatial_glu(x.to(memory_format=torch.channels_last), w, b)
 
@@ -43,7 +48,7 @@ class TestSanaWMSpatialGLU(unittest.TestCase):
             result = sana_wm_spatial_glu(x, w, b)
         x.neg_()
         graph.replay()
-        self.assertTrue(torch.equal(result, reference(x, w, b)))
+        self.assert_same_bits(result, reference(x, w, b))
 
 
 if __name__ == "__main__":
