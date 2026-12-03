@@ -277,6 +277,8 @@ def create_flex_attention_backend(runner):
 
 @register_attention_backend("flashmla")
 def create_flashmla_backend(runner):
+    if not runner.use_mla_backend:
+        raise ValueError("flashmla backend can only be used with MLA models.")
     if _is_sail:
         from sglang.srt.hardware_backend.sail.attention.flashmla_backend import (
             SailFlashMLABackend,
