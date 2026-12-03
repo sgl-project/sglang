@@ -328,6 +328,18 @@ fn lower_value(
         // The typed handler combines the conversation delimiters with request stops.
         return None;
     }
+    if state.server_args.accept_forwarded_prompt_token_ids
+        && raw.get("kv_transfer_params").is_some_and(|params| {
+            !params.is_null()
+                && params.as_object().is_none_or(|map| {
+                    map.get("prompt_token_ids")
+                        .is_some_and(|value| !value.is_null())
+                })
+        })
+    {
+        // Typed `chat.rs` validates and maps forwarded `prompt_token_ids`.
+        return None;
+    }
     let headers = OpenAiHeaders {
         routing_key,
         custom_labels: None,

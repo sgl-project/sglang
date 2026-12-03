@@ -73,6 +73,7 @@ def _server_args(ext, port: int):
         custom_warmups_pending=False,
         default_priority_value=None,
         enable_request_header_overrides=False,
+        accept_forwarded_prompt_token_ids=False,
         enable_request_decompression=False,
         health_generate_headers={},
         incremental_streaming_output=False,

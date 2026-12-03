@@ -292,6 +292,7 @@ class TestModelInfoTransportParity(CustomTestCase):
         model_config = SimpleNamespace(
             context_len=2048,
             vocab_size=1000,
+            token_id_vocab_size=1000,
             is_multimodal=True,
             is_image_understandable_model=True,
             is_audio_understandable_model=False,

@@ -28,6 +28,7 @@ def _scheduler_for_typed_config(load_snapshot_writer=None):
         model_config=SimpleNamespace(
             context_len=2048,
             vocab_size=1000,
+            token_id_vocab_size=1000,
             is_multimodal=False,
             is_image_understandable_model=False,
             is_audio_understandable_model=False,

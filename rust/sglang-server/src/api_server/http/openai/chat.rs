@@ -141,18 +141,73 @@ impl ChatHistory {
     }
 }
 
-impl<'de> Deserialize<'de> for ChatBody {
-    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        Self::from_raw(Value::deserialize(deserializer)?).map_err(serde::de::Error::custom)
+fn parse_forwarded_prompt_token_ids(
+    raw: &Value,
+    vocab_size: u64,
+) -> Result<Option<TokenIds>, &'static str> {
+    let Some(params) = raw
+        .get("kv_transfer_params")
+        .filter(|value| !value.is_null())
+    else {
+        return Ok(None);
+    };
+    let params = params
+        .as_object()
+        .ok_or("kv_transfer_params must be an object")?;
+    let Some(ids) = params
+        .get("prompt_token_ids")
+        .filter(|value| !value.is_null())
+    else {
+        return Ok(None);
+    };
+    if vocab_size == 0 {
+        return Err("invalid vocabulary size");
     }
+    const INVALID_IDS: &str = "prompt_token_ids must be a nonempty list of in-vocabulary integers";
+    let ids = ids
+        .as_array()
+        .filter(|ids| !ids.is_empty())
+        .ok_or(INVALID_IDS)?;
+    let ids = ids
+        .iter()
+        .map(|item| {
+            item.as_u64()
+                .filter(|&id| id < vocab_size)
+                .and_then(|id| u32::try_from(id).ok())
+                .map(i64::from)
+                .ok_or(INVALID_IDS)
+        })
+        .collect::<Result<TokenIds, _>>()?;
+    if contains_media(&raw["messages"]) {
+        return Err("forwarded prompt_token_ids cannot be combined with media content");
+    }
+    Ok(Some(ids))
 }
 
 impl ChatBody {
-    fn from_raw(raw: Value) -> serde_json::Result<Self> {
-        let input_ids =
+    fn from_raw_with_forwarding(
+        raw: Value,
+        accept_forwarded: bool,
+        vocab_size: u64,
+    ) -> serde_json::Result<Self> {
+        let mut input_ids =
             parse_chat_input_ids(&raw["input_ids"]).map_err(serde::de::Error::custom)?;
         if input_ids.as_ref().is_some_and(Vec::is_empty) {
             return Err(serde::de::Error::custom("input_ids cannot be empty"));
+        }
+        if accept_forwarded
+            && let Some(forwarded) = parse_forwarded_prompt_token_ids(&raw, vocab_size)
+                .map_err(serde::de::Error::custom)?
+        {
+            if input_ids
+                .as_ref()
+                .is_some_and(|existing| existing != &forwarded)
+            {
+                return Err(serde::de::Error::custom(
+                    "input_ids and forwarded prompt_token_ids differ",
+                ));
+            }
+            input_ids = Some(forwarded);
         }
         if input_ids.is_none() && !ChatHistory::needs_raw_roles(&raw["messages"]) {
             ChatFormatter::validate_metadata_flags(&raw).map_err(serde::de::Error::custom)?;
@@ -227,23 +282,16 @@ async fn chat_completions(
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
-    let (parsed, render_declined) = match lowered::chat(&state, &headers, &body).await {
+    let (raw, render_declined) = match lowered::chat(&state, &headers, &body).await {
         Ok(response) => return response,
         Err(lowered::Fallback::Parsed {
             raw,
             render_declined,
-        }) => (
-            ChatBody::from_raw(raw).map_err(|error| {
-                format!("Failed to deserialize the JSON body into the target type: {error}")
-            }),
-            render_declined,
-        ),
-        Err(lowered::Fallback::Bytes) => (
-            Json::<ChatBody>::from_bytes(&body)
-                .map(|Json(request)| request)
-                .map_err(|error| error.body_text()),
-            false,
-        ),
+        }) => (raw, render_declined),
+        Err(lowered::Fallback::Bytes) => match Json::<Value>::from_bytes(&body) {
+            Ok(Json(raw)) => (raw, false),
+            Err(error) => return openai_error(StatusCode::BAD_REQUEST, error.body_text(), false),
+        },
     };
     let ChatBody {
         request:
@@ -255,9 +303,19 @@ async fn chat_completions(
             },
         history,
         input_ids,
-    } = match parsed {
+    } = match ChatBody::from_raw_with_forwarding(
+        raw,
+        state.server_args.accept_forwarded_prompt_token_ids,
+        state.server_args.model_config.vocab_size,
+    ) {
         Ok(body) => body,
-        Err(message) => return openai_error(StatusCode::BAD_REQUEST, message, false),
+        Err(error) => {
+            return openai_error(
+                StatusCode::BAD_REQUEST,
+                format!("Failed to deserialize the JSON body into the target type: {error}"),
+                false,
+            );
+        }
     };
     let raw = history.body();
     if input_ids.is_some()
@@ -420,12 +478,9 @@ async fn chat_completions(
         Ok(flag) => flag,
         Err(error) => return openai_error(StatusCode::BAD_REQUEST, error, false),
     };
-    // Python `serving_chat.py`: only merge legacy template `conv.stop_str`
-    // when rendering messages (not top-level `input_ids`) and `!ignore_eos`.
-    if input_ids.is_none()
-        && !ignore_eos
-        && let Some(formatter) = formatter
-    {
+    // Python `serving_chat.py`: merge legacy template `conv.stop_str` for both
+    // rendered messages and pretokenized `input_ids` when `!ignore_eos`.
+    if !ignore_eos && let Some(formatter) = formatter {
         merge_template_stops(&mut request, formatter);
     }
     let rendered = if input_ids.is_some() {

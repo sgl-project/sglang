@@ -194,12 +194,13 @@ def _build_server_args(
             else None
         ),
         enable_request_header_overrides=envs.SGLANG_ENABLE_REQUEST_HEADER_OVERRIDES.get(),
+        accept_forwarded_prompt_token_ids=get_serving().accept_forwarded_prompt_token_ids,
         enable_request_decompression=envs.SGLANG_ENABLE_REQUEST_DECOMPRESSION.get(),
         incremental_streaming_output=get_serving().incremental_streaming_output,
         disaggregation_mode=disaggregation_mode,
         model_config=ext.ModelConfig(
             context_len=mc.context_len,
-            vocab_size=mc.vocab_size,
+            vocab_size=mc.token_id_vocab_size,
             is_multimodal=mc.is_multimodal,
             model_type=getattr(mc.hf_config, "model_type", None),
             architectures=mc.hf_config.architectures,
