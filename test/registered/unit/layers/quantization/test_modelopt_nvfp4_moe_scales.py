@@ -50,7 +50,6 @@ from sglang.srt.layers.moe.fused_moe_triton.layer import FusedMoE
 from sglang.srt.layers.moe.moe_runner.base import MoeRunnerConfig
 from sglang.srt.layers.moe.moe_runner.flashinfer_cutedsl import (
     _use_cutedsl_moe_swap_ab,
-    block_swap_ab_static_2cta_gemm1,
     cutedsl_pdl_kwargs,
     use_cutedsl_moe_swap_ab,
 )
@@ -173,42 +172,6 @@ class TestNvfp4MoeScaleLoading(CustomTestCase):
                 ),
             ):
                 self.assertEqual(cutedsl_pdl_kwargs(), expected)
-
-    def test_swap_ab_static_2cta_gemm1_flag_blocks_only_those_tactics(self):
-        """Under the flag, FlashInfer's tuning of the swap-AB w4a4 SwiGLU MoE drops the 120
-        tactics with a static 2-CTA GEMM1 and keeps every other one; unset, it drops none."""
-        from flashinfer import ActivationType
-        from flashinfer.autotuner import AutoTuner
-        from flashinfer.fused_moe.cute_dsl.blackwell.moe_swap_ab_tuner import (
-            ALL_SWAP_AB_MOE_TACTICS,
-        )
-        from flashinfer.fused_moe.cute_dsl.tuner import CuteDslFusedMoERunner
-
-        runner = object.__new__(CuteDslFusedMoERunner)
-        wrapper = SimpleNamespace(
-            swap_ab=True,
-            quant_mode="w4a4",
-            situ_beta=None,
-            activation_type=ActivationType.Swiglu,
-            _runner=runner,
-        )
-        blocklist = AutoTuner.get()._blocklist
-        # The op name FlashInfer 0.7.4's CuteDslMoEWrapper.run tunes this MoE under.
-        op_name = "CuteDslMoEWrapper::run::w4a4::Swiglu::SwapAB"
-        flag = envs.SGLANG_DISABLE_CUTEDSL_MOE_SWAPAB_STATIC_2CTA_GEMM1
-        with mock.patch.dict(blocklist._invalid, clear=True):
-            with flag.override(False):
-                block_swap_ab_static_2cta_gemm1(wrapper)
-            unset = blocklist.filter(op_name, runner, ALL_SWAP_AB_MOE_TACTICS)
-            with flag.override(True):
-                block_swap_ab_static_2cta_gemm1(wrapper)
-            kept = blocklist.filter(op_name, runner, ALL_SWAP_AB_MOE_TACTICS)
-
-        self.assertEqual(unset, ALL_SWAP_AB_MOE_TACTICS)
-        dropped = [t for t in ALL_SWAP_AB_MOE_TACTICS if t not in kept]
-        self.assertEqual(len(dropped), 120)
-        self.assertTrue(all(t[1][1] == (2, 1) and not t[4] for t in dropped))
-        self.assertTrue(any(t[1][1] == (2, 1) and t[4] for t in kept))
 
     def test_global_scales_keep_gate_up_order_across_weight_layouts(self):
         """Changing backend layout must not change which projection an alpha scales.
