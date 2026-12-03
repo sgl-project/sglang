@@ -53,7 +53,7 @@ register_cuda_ci(
     est_time=268,
     stage="nightly",
     runner_config="8-gpu-h200",
-    disabled="Temporarily disabled: Mooncake 0.3.14 EP JIT intermittently fails to spawn nvcc (exit_code=127, kvcache-ai/Mooncake#5316); re-enable once CI bumps to a Mooncake release that includes kvcache-ai/Mooncake#5356.",
+    disabled="Temporarily disabled: Mooncake Elastic EP recovery test is flaky in CI; re-enable after the intermittent failures are investigated and resolved.",
 )
 
 
