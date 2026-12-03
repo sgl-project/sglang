@@ -173,7 +173,7 @@ from sglang.srt.runtime_context import (
     get_spec,
 )
 from sglang.srt.utils import ceil_align, is_npu, rank_consensus_checker
-from sglang.srt.utils.device import async_h2d
+from sglang.srt.utils.device import async_d2h, async_h2d
 from sglang.srt.utils.network import NetworkAddress
 from sglang.srt.utils.torch_memory_saver_adapter import TorchMemorySaverAdapter
 
@@ -2085,6 +2085,7 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
             op=dist.ReduceOp.MIN,
         )
         storage = self._storage()
+        live: List[_PendingPublish] = []
         for entry, poll in zip(pending, polls):
             if poll == KVPoll.Failed:
                 # Aborted before its destination was published: nothing to send,
@@ -2092,15 +2093,117 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
                 storage.end_receive_hold(entry.decode_req.req)
                 continue
             entry.decode_req.awaiting_publish = False
-            if storage.move_epoch() == entry.move_epoch:
-                # Gate the readback on this allocation only, not on the forward
-                # the schedule stream has been fenced behind since.
-                self._publish_stream.wait_event(entry.allocated)
-            else:
-                # A page move since the allocation rebinds these ids on the
-                # schedule stream: read them back after it.
+            live.append(entry)
+        if not live:
+            return
+
+        current_move_epoch = storage.move_epoch()
+        seen_events: set[int] = set()
+        waited_current = False
+        for entry in live:
+            if current_move_epoch == entry.move_epoch:
+                if id(entry.allocated) not in seen_events:
+                    self._publish_stream.wait_event(entry.allocated)
+                    seen_events.add(id(entry.allocated))
+            elif not waited_current:
                 self._publish_stream.wait_stream(torch.cuda.current_stream())
-            with torch.cuda.stream(self._publish_stream):
+                waited_current = True
+
+        page_size = self.token_to_kv_pool_allocator.page_size
+        state_types = self.kv_manager.kv_args.state_types
+        can_nonblocking_staging = (
+            self.transfer_queue.enable_staging
+            and envs.SGLANG_ENABLE_NV_MEGA_RUNTIME_OPTIMIZATION.get()
+            and torch.cuda.is_available()
+            and set(state_types) <= {StateType.MAMBA}
+        )
+        precomputed_pages: Dict[int, np.ndarray] = {}
+        precomputed_states: Dict[int, List] = {}
+
+        with torch.cuda.stream(self._publish_stream):
+            page_items: List[Tuple[int, torch.Tensor]] = []
+            mamba_items: List[Tuple[int, torch.Tensor, int]] = []
+            if not self.scheduler.enable_hisparse:
+                mamba_state_ids = (
+                    self.token_to_kv_pool_allocator.state_ids(
+                        self.req_to_token_pool.state_sub_pool
+                    )
+                    if (
+                        state_types
+                        and not _is_npu
+                        and all(st == StateType.MAMBA for st in state_types)
+                    )
+                    else None
+                )
+                for idx, entry in enumerate(live):
+                    decode_req = entry.decode_req
+                    if decode_req.host_staged or (
+                        can_nonblocking_staging
+                        and not _is_fake_transfer(decode_req.req)
+                    ):
+                        continue
+                    raw_kv_indices = self.req_to_token_pool.req_to_token[
+                        decode_req.req.kv.req_pool_idx
+                    ][entry.total_prefix_len : entry.fill_len]
+                    kv_indices = self.token_to_kv_pool_allocator.translate_kv_indices_for_transfer(
+                        raw_kv_indices
+                    )
+                    if not isinstance(kv_indices, torch.Tensor):
+                        continue
+                    page_items.append((idx, kv_indices[::page_size]))
+                    if mamba_state_ids is not None:
+                        m_idx = mamba_state_ids.ids(
+                            self.req_to_token_pool.req_index_to_mamba_index_mapping[
+                                decode_req.req.kv.req_pool_idx
+                            ]
+                        )
+                        if isinstance(m_idx, torch.Tensor) and m_idx.ndim in (0, 1):
+                            mamba_items.append((idx, m_idx.reshape(-1), m_idx.ndim))
+
+            host_pages_buf = host_mamba_buf = None
+            if page_items:
+                slices = [t for _, t in page_items]
+                if len(slices) > 1 and any(t.dtype != slices[0].dtype for t in slices):
+                    slices = [t.to(torch.int32) for t in slices]
+                flat_pages = slices[0] if len(slices) == 1 else torch.cat(slices, dim=0)
+                if page_size > 1:
+                    flat_pages = torch.div(flat_pages, page_size, rounding_mode="floor")
+                if flat_pages.dtype != torch.int32:
+                    flat_pages = flat_pages.to(torch.int32)
+                host_pages_buf = async_d2h(flat_pages)
+            if mamba_items and len(mamba_items) == len(page_items):
+                m_slices = [t for _, t, _ in mamba_items]
+                if all(t.dtype == m_slices[0].dtype for t in m_slices):
+                    flat_mamba = (
+                        m_slices[0]
+                        if len(m_slices) == 1
+                        else torch.cat(m_slices, dim=0)
+                    )
+                    host_mamba_buf = async_d2h(flat_mamba)
+
+            if (
+                host_pages_buf is not None or host_mamba_buf is not None
+            ) and self._publish_stream is not None:
+                self._publish_stream.synchronize()
+
+            if host_pages_buf is not None:
+                flat_np, offset = host_pages_buf.numpy(), 0
+                for idx, raw_slice in page_items:
+                    n = raw_slice.numel()
+                    precomputed_pages[idx] = flat_np[offset : offset + n].copy()
+                    offset += n
+            if host_mamba_buf is not None:
+                flat_np, offset = host_mamba_buf.numpy(), 0
+                for idx, m_slice, orig_ndim in mamba_items:
+                    n = m_slice.numel()
+                    view = flat_np[offset : offset + n]
+                    precomputed_states[idx] = [
+                        [(view.reshape(()) if orig_ndim == 0 else view).copy()]
+                        for _ in state_types
+                    ]
+                    offset += n
+
+            for idx, entry in enumerate(live):
                 self._publish_destination(
                     decode_req=entry.decode_req,
                     dst_kv_indices=entry.dst_kv_indices,
@@ -2108,11 +2211,13 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
                     total_prefix_len=entry.total_prefix_len,
                     fill_len=entry.fill_len,
                     metadata_buffer_preassigned=True,
+                    precomputed_page_indices=precomputed_pages.get(idx),
+                    precomputed_state_indices=precomputed_states.get(idx),
                 )
-            # The publish recorded the rows' transfer: the hold has done its part.
-            storage.end_receive_hold(entry.decode_req.req)
-            # The publish counted it again; the transfer queue has held it since.
-            self.note_destinations_queued(1)
+                # The publish recorded the rows' transfer: the hold has done its part.
+                storage.end_receive_hold(entry.decode_req.req)
+                # The publish counted it again; the transfer queue has held it since.
+                self.note_destinations_queued(1)
         # Order the publish stream's writes (e.g. request-state clears) before
         # later schedule-stream work, which the forwards wait on.
         torch.cuda.current_stream().wait_stream(self._publish_stream)
@@ -2126,13 +2231,17 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
         total_prefix_len: int,
         fill_len: int,
         metadata_buffer_preassigned: bool = False,
+        precomputed_page_indices: Optional[np.ndarray] = None,
+        precomputed_state_indices: Optional[List] = None,
     ) -> None:
         page_size = self.token_to_kv_pool_allocator.page_size
         kv_transfer_page_size = page_size
         raw_kv_indices = self.req_to_token_pool.req_to_token[
             decode_req.req.kv.req_pool_idx
         ][total_prefix_len:fill_len]
-        if self.scheduler.enable_hisparse:
+        if precomputed_page_indices is not None:
+            kv_indices = None
+        elif self.scheduler.enable_hisparse:
             # Direct-to-host sends host/C4 rows; keep allocator.page_size
             # logical and use the compressed page size only for these indices.
             if isinstance(
@@ -2291,8 +2400,12 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
                     prefix_len=total_prefix_len,
                 )
             )
-        state_indices: Optional[List] = state_indices_per_entry(
-            self.kv_manager.kv_args, state_types, payloads, _swa_payload
+        state_indices: Optional[List] = (
+            precomputed_state_indices
+            if precomputed_state_indices is not None
+            else state_indices_per_entry(
+                self.kv_manager.kv_args, state_types, payloads, _swa_payload
+            )
         )
 
         device_page_indices = None
@@ -2348,6 +2461,7 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
             non_blocking=non_blocking_metadata,
             receive_rows=(total_prefix_len, fill_len),
             refresh=refresh,
+            precomputed_page_indices=precomputed_page_indices,
             **metadata_kwargs,
         )
 
@@ -2395,6 +2509,7 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
         non_blocking: bool = False,
         receive_rows: Optional[Tuple[int, int]] = None,
         refresh: Optional[Callable[[], Tuple[Any, Optional[List]]]] = None,
+        precomputed_page_indices: Optional[np.ndarray] = None,
         **metadata_kwargs,
     ) -> None:
         """Send ``decode_req``'s destination, or hold it until the forward in
@@ -2429,8 +2544,10 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
             readback_ready = torch.cuda.Event()
             readback_ready.record()
         else:
-            page_indices = self._transfer_page_indices(
-                decode_req, kv_indices, page_size
+            page_indices = (
+                precomputed_page_indices
+                if precomputed_page_indices is not None
+                else self._transfer_page_indices(decode_req, kv_indices, page_size)
             )
             device_pages, device_state_indices = page_indices, state_indices
         to_device = metadata_kwargs.get("destination") != KVTransferDestination.HOST
@@ -4271,18 +4388,36 @@ class SchedulerDisaggregationDecodeMixin:
         self._verify_kv_checksums(batch)
         if batch.is_empty():
             return None
-        self.ngram_embedding_manager.prepare_for_forward(
-            batch, chunked_req=self.chunked_req
-        )
         if nonblocking:
-            # Reused FutureMap rows are seeded after the previous forward and
-            # before the next one, without parking the host behind that forward.
+            # Keep host bookkeeping, radix cache checkpointing, grammar advance,
+            # and pinned token H2D on schedule_stream so allocator/tree mutations
+            # stay ordered with scheduling without stalling behind forward_stream.
+            last_tokens_tensor = batch.prepare_prebuilt_host_and_cache()
+            # Reused FutureMap and engram-history rows are seeded on
+            # forward_stream after the previous forward and before the next one,
+            # without parking schedule_stream behind that forward.
             self.forward_stream.wait_stream(self.schedule_stream)
             with self.forward_stream_ctx:
-                batch.process_prebuilt(self.future_map)
-            batch.req_pool_indices.record_stream(self.forward_stream)
-            batch.seq_lens.record_stream(self.forward_stream)
+                self.ngram_embedding_manager.prepare_for_forward(
+                    batch, chunked_req=self.chunked_req
+                )
+                batch.seed_prebuilt_future_map(self.future_map, last_tokens_tensor)
+            tensors = [batch.req_pool_indices, batch.seq_lens, last_tokens_tensor]
+            for req in batch.reqs:
+                tensors.extend(
+                    (req.hidden_states_tensor, req.output_topk_p, req.output_topk_index)
+                )
+            for t in tensors:
+                if (
+                    t is not None
+                    and hasattr(t, "record_stream")
+                    and getattr(getattr(t, "device", None), "type", None) != "cpu"
+                ):
+                    t.record_stream(self.forward_stream)
         else:
+            self.ngram_embedding_manager.prepare_for_forward(
+                batch, chunked_req=self.chunked_req
+            )
             batch.process_prebuilt(self.future_map)
         if self.spec_algorithm.is_ngram() and self.draft_worker is not None:
             # No extend ran here, so the decode corpus has none of the prompt yet.
@@ -4290,25 +4425,32 @@ class SchedulerDisaggregationDecodeMixin:
         return batch
 
     def _nonblocking_admit_in_scope(self: Scheduler, batch: ScheduleBatch) -> bool:
-        # EAGLE's seed uses pinned async_h2d_stack already. Other seed paths,
-        # host restores and grammar may read device results back to the host.
-        return (
-            envs.SGLANG_ENABLE_NV_MEGA_RUNTIME_OPTIMIZATION.get()
-            and envs.SGLANG_ENABLE_NV_MEGA_PDDEC_RUNTIME_OPTIMIZATION.get()
-            and self.enable_overlap
-            and self.spec_algorithm.is_eagle()
+        # Host prep and radix checkpointing stay on schedule_stream; only
+        # FutureMap / draft-input / engram-history writes run on forward_stream
+        # so reused rows do not race the in-flight forward.
+        if not (
+            self.enable_overlap
             and not self.enable_hisparse
-            # Cache checkpointing may free/rebind allocator pages on this stream;
-            # keep that work ordered with the scheduler's subsequent allocations.
-            and not get_disagg().disaggregation_decode_enable_radix_cache
-            and get_disagg().disaggregation_decode_host_receive_threshold == 1
-            and all(
-                req.grammar is None
-                and req.output_dsa_topk_indices is None
-                and req.kv.retraction_backup is None
-                and req.hidden_states_tensor is not None
-                for req in batch.reqs
-            )
+            and getattr(self, "kv_checksum_computer", None) is None
+        ):
+            return False
+        tree_cache = getattr(self, "tree_cache", None)
+        if (
+            tree_cache is not None
+            and not getattr(tree_cache, "disable", False)
+            and getattr(tree_cache, "supports_mamba", lambda: False)()
+        ):
+            return False
+        if not all(req.kv.retraction_backup is None for req in batch.reqs):
+            return False
+        if self.spec_algorithm.is_none():
+            return True
+        return self.spec_algorithm.is_eagle() and all(
+            req.output_dsa_topk_indices is None
+            and req.hidden_states_tensor is not None
+            and req.output_topk_p is not None
+            and req.output_topk_index is not None
+            for req in batch.reqs
         )
 
     def _verify_kv_checksums(self, batch: ScheduleBatch) -> None:
