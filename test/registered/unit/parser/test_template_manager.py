@@ -168,6 +168,36 @@ class TestTemplateManagerReasoningDetection(CustomTestCase):
                 _, config, _ = self._detect(template, [])
                 self.assertIsNone(config)
 
+    def test_enable_thinking_opt_in_prompt_is_default_off(self):
+        """A template that opens <think> only for enable_thinking=true is served with
+        thinking off by default, so the answer is not returned as reasoning_content."""
+        # Generation prompt of Qwen/Qwen3.5-0.8B and Qwen/Qwen3.5-2B.
+        template = _XML_TOOL_CALL_BLOCK + (
+            "{%- if add_generation_prompt %}\n"
+            "    {{- '<|im_start|>assistant\\n' }}\n"
+            "    {%- if enable_thinking is defined and enable_thinking is true %}\n"
+            "        {{- '<think>\\n' }}\n"
+            "    {%- else %}\n"
+            "        {{- '<think>\\n\\n</think>\\n\\n' }}\n"
+            "    {%- endif %}\n"
+            "{%- endif %}"
+        )
+        force, config, parser = self._detect(template, [])
+
+        self.assertFalse(force)
+        self.assertEqual(
+            config,
+            ReasoningToggleConfig(
+                toggle_param="enable_thinking", default_enabled=False
+            ),
+        )
+        # The default-off toggle alone would select the MiMo parsers.
+        self.assertEqual(parser, "qwen3")
+        self.assertEqual(
+            detect_tool_call_parser(template, _DummyTokenizer([]), config, force),
+            "qwen3_coder",
+        )
+
     MINIMAX_M3_TEMPLATE = (
         "{%- set ns_token = ']<]minimax[>[' -%}\n"
         "{%- set toolcall_begin_token = ns_token ~ '<tool_call>' -%}\n"

@@ -146,6 +146,11 @@ def _has_toggle_default_assignment(
 # Reasoning mode rules (detect toggle config from template)
 # ---------------------------------------------------------------------------
 
+# Qwen3.5-0.8B/2B: the prompt opens <think> only for an explicit true.
+_ENABLE_THINKING_OPT_IN = (
+    r"enable_thinking\s+is\s+defined\s+and\s+enable_thinking\s+is\s+true"
+)
+
 REASONING_MODE_RULES = (
     DetectionRule(
         name="k2_v3_reasoning_effort",
@@ -204,6 +209,7 @@ REASONING_MODE_RULES = (
                 r"{%\s*set\s+enable_thinking\s*=\s*(?:false|False)\s*%}",
                 re.DOTALL,
             )
+            or ctx.has_pattern(_ENABLE_THINKING_OPT_IN)
             or _has_toggle_default_assignment(ctx, "enable_thinking", False)
         ),
     ),
@@ -504,6 +510,11 @@ def _is_qwen3_coder(ctx):
     return ctx.has_text("<function=") and ctx.has_text("<parameter=")
 
 
+def _is_qwen3_opt_in(ctx):
+    # Shares MiMo's default-off toggle, but not MiMo's tool-call layout.
+    return ctx.has_pattern(_ENABLE_THINKING_OPT_IN)
+
+
 def _is_qwen3(ctx):
     return ctx.reasoning_config == ReasoningToggleConfig(
         toggle_param="enable_thinking", default_enabled=True
@@ -566,6 +577,7 @@ REASONING_PARSER_RULES = (
     DetectionRule(name="glm45", value="glm45", predicate=_is_glm_family),
     DetectionRule(name="hunyuan", value="hunyuan", predicate=_is_hunyuan),
     DetectionRule(name="poolside_v1", value="poolside_v1", predicate=_is_poolside_v1),
+    DetectionRule(name="qwen3_opt_in", value="qwen3", predicate=_is_qwen3_opt_in),
     DetectionRule(name="mimo", value="mimo", predicate=_is_mimo),
     DetectionRule(name="minimax_m3", value="minimax-m3", predicate=_is_minimax_m3),
     DetectionRule(name="minimax", value="minimax", predicate=_is_minimax),
@@ -622,6 +634,11 @@ TOOL_CALL_PARSER_RULES = (
     DetectionRule(name="step3", value="step3", predicate=_is_step3),
     DetectionRule(name="ling3", value="ling3", predicate=_is_ling3),
     DetectionRule(name="xml_kv_tool_call", value="glm", predicate=_is_xml_kv_tool_call),
+    DetectionRule(
+        name="qwen3_coder_opt_in",
+        value="qwen3_coder",
+        predicate=lambda ctx: _is_qwen3_opt_in(ctx) and _is_qwen3_coder(ctx),
+    ),
     DetectionRule(name="mimo", value="mimo", predicate=_is_mimo),
     DetectionRule(
         name="granite_toolcall_parser",
