@@ -90,9 +90,7 @@ def rmsnorm_mxfp8(
     )
     block = triton.next_power_of_2(k)
     num_warps = _num_warps(m, block)
-    pdl_kwargs = (
-        {"USE_GDC": True, "launch_pdl": True} if is_arch_support_pdl() else {}
-    )
+    pdl_kwargs = {"USE_GDC": True, "launch_pdl": True} if is_arch_support_pdl() else {}
     _rmsnorm_mxfp8_kernel[(m + triton.cdiv((k // 32) * 128, 512),)](
         x,
         weight,
