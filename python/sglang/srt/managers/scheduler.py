@@ -1920,6 +1920,8 @@ class Scheduler(
                 self.draft_worker.get_confidence_budget_prepare()
             )
 
+        # If enable async D2H copy when overlap is enabled
+        # Currently used by NVIDIA Confidential Computing (CC) only
         self.enable_async_d2h_copy = False
         self.async_d2h_worker = None
 
@@ -1949,16 +1951,18 @@ class Scheduler(
         if not self.enable_overlap:
             return
 
-        # CC and MTIA embedding readback can block the submitting thread even
-        # with nonblocking copies. Keep the next overlap forward launch moving.
-        self.enable_async_d2h_copy = is_confidential_compute() or (
-            self.device == "mtia" and not self.is_generation
-        )
+        # Under NVIDIA Confidential Computing (CC) the per-step D2H result readback is
+        # forced synchronous and blocks the scheduler thread at issue, serializing the
+        # overlap pipeline. Offload it to a worker thread (AsyncD2HCopyWorker).
+        self.enable_async_d2h_copy = is_confidential_compute()
         if self.enable_async_d2h_copy:
             from sglang.srt.managers.async_d2h_copy_worker import AsyncD2HCopyWorker
 
             self.async_d2h_worker = AsyncD2HCopyWorker(self.device_module)
-            logger.info("Using async D2H copy worker to preserve overlap scheduling.")
+            logger.info(
+                "NVIDIA Confidential Computing (CC) detected: "
+                "using async D2H copy worker to preserve overlap scheduling."
+            )
 
         self.batch_record_buf = [None] * 2
         self.batch_record_ct = 0

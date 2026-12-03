@@ -282,14 +282,22 @@ class TestEmbeddingBatchResultCopy(CustomTestCase):
         self.assertEqual(result.embeddings.tolist(), [[1.0, 2.0]])
         self.assertTrue(result.can_run_cuda_graph)
 
-    def test_worker_selection_preserves_cc_and_requires_mtia_embedding_overlap(self):
+    def test_worker_selection_preserves_confidential_compute_and_overlap(self):
+        """Default workers serve CC embedding and generation workloads only
+        when overlap is enabled; ordinary backends keep inline readback."""
         cases = (
-            ("mtia", False, True, False, True),
+            ("mtia", False, True, False, False),
             ("mtia", True, True, False, False),
             ("cuda", False, True, False, False),
-            ("mtia", False, False, False, False),
-            ("cuda", True, True, True, True),
+            ("cuda", True, True, False, False),
             ("cuda", False, True, True, True),
+            ("cuda", True, True, True, True),
+            ("mtia", False, False, False, False),
+            ("mtia", True, False, False, False),
+            ("cuda", False, False, False, False),
+            ("cuda", True, False, False, False),
+            ("cuda", False, False, True, False),
+            ("cuda", True, False, True, False),
         )
         self.addCleanup(is_confidential_compute.cache_clear)
         for device, generation, overlap, cc, expected in cases:
