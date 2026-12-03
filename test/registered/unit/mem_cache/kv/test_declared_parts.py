@@ -3488,6 +3488,33 @@ class TestDeclaredParts(CustomTestCase):
                         )
                         self.assertEqual(storage.accounting_violations(), [])
 
+    def test_static_beam_state_is_reserved_and_released_with_the_leader(self):
+        from sglang.srt.managers.req import ReqKvInfo
+        from sglang.srt.mem_cache.allocator.mamba import MambaSlotAllocator
+        from sglang.srt.mem_cache.kv.state_storage import StateStorage
+
+        state = StateStorage.empty("mamba")
+        state.slots = MambaSlotAllocator(4, "cpu")
+        state.pool = SimpleNamespace(size=4, replayssm_write_pos=None)
+        table = SimpleNamespace(
+            device="cpu",
+            enable_mamba_extra_buffer=False,
+            req_index_to_mamba_index_mapping=torch.zeros(2, dtype=torch.int32),
+        )
+        req = SimpleNamespace(kv=ReqKvInfo(beam_mamba_slot_count=3))
+
+        state.slots.alloc_group_begin(1)
+        self.assertEqual(state.slots.available_after_alloc_group(), 4)
+        state.slots.alloc_group_end()
+        self.assertEqual(state.pending_request_slots(table, req), 4)
+        state.acquire(table, [req], [1])
+        self.assertEqual(state.pending_request_slots(table, req), 0)
+        self.assertEqual(state.held_request_slots(table, req), 4)
+        state.acquire(table, [req], [1])
+        self.assertEqual(state.slots.available_size(), 0)
+        state.release(table, req)
+        self.assertEqual(set(state.slots.alloc(4).tolist()), {1, 2, 3, 4})
+
     def test_state_slot_strategy_sizes_floor_and_acquisition_together(self):
         from sglang.srt.mem_cache.kv.state_policy import StateSlotStrategy
 

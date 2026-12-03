@@ -124,11 +124,14 @@ class StateStorage:
         )
 
     def held_request_slots(self, table, req: Req) -> int:
-        """Slots the request holds before acquire: its working and tracking
-        slots once taken, and the cached checkpoint its working copy is made
-        from; with `pending_request_slots`, every slot it occupies once acquired."""
+        """Working, tracking, beam, and cached checkpoint slots already held."""
         return (
             int(req.kv.holds_mamba)
+            + (
+                len(req.kv.beam_mamba_slots)
+                if req.kv.beam_mamba_slots is not None
+                else 0
+            )
             + (
                 table.mamba_initial_tracking_slots
                 if table.enable_mamba_extra_buffer

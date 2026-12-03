@@ -92,8 +92,19 @@ def free_member_rows(group, storage) -> None:
     if end > start:
         # The rewind below is required: without it the leader's own per-Req
         # release frees this decode region a second time.
-        slots = storage.requests.req_to_token[group.all_rows, start:end]
-        storage.free_tokens(slots.flatten().unique())
+        retained = group.retained_kv_columns
+        if retained is None:
+            slots = storage.requests.req_to_token[group.all_rows, start:end]
+            storage.free_tokens(slots.flatten().unique())
+        else:
+            unremapped = start + len(retained)
+            assert unremapped <= end
+            parts = retained
+            if unremapped < end:
+                slots = storage.requests.req_to_token[group.all_rows, unremapped:end]
+                parts = [*retained, slots.flatten()]
+            storage.free_tokens(torch.cat(parts) if len(parts) > 1 else parts[0])
+            retained.clear()
         leader.kv.set_row_len(start)
     storage.release_rows(group.member_rows_cpu.tolist())
     group.member_rows = None
@@ -112,8 +123,7 @@ def remap_kv_mapping(
     surviving row references any more."""
     # Rows are length-synchronized, so a survivor's history is exactly its
     # parent's window, including the token just computed at seq_len-1.
-    window = req_to_token[rows, prefix_len:seq_len]
-    old_mapping = window.clone()
+    old_mapping = req_to_token[rows, prefix_len:seq_len]
     new_mapping = old_mapping[parent_idx]
     req_to_token[rows, prefix_len:seq_len] = new_mapping
     return old_mapping, new_mapping

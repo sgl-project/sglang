@@ -81,6 +81,7 @@ class BeamGroup:
         device_history: bool = False,
         read_only_terminal_state: bool = False,
         packed_replay_plan: Optional[PackedBeamReplayPlan] = None,
+        defer_kv_reclaim: bool = False,
     ):
         self.beam_width = beam_width
         self.num_candidates = 2 * beam_width
@@ -100,7 +101,8 @@ class BeamGroup:
         self.num_committed = 0
         self.completed: List[CompletedBeam] = []
         self.state = BeamGroupState.DECODING
-        self.device_history = device_history
+        self.device_history = device_history or defer_kv_reclaim
+        self.use_streamed_selection = device_history
         self.read_only_terminal_state = read_only_terminal_state
         self.packed_replay_plan = packed_replay_plan
         self.packed_tok_replay: PackedTokBeamReplay | None = None
@@ -127,6 +129,10 @@ class BeamGroup:
         # Staged by the launch half; the deferred half frees them, gated on the
         # tick whose copy_done sync already happened.
         self.pending_orphans: List[StagedOrphans] = []
+        # A retained column owns the original allocations, not the reparented rows.
+        self.retained_kv_columns: Optional[List[torch.Tensor]] = (
+            [] if defer_kv_reclaim else None
+        )
         # Running total the GC has returned, so held KV is a host-side
         # arithmetic (allocated - freed) rather than a tensor read.
         self.slots_freed = 0
@@ -158,10 +164,8 @@ class BeamGroup:
         return held - (end - start)
 
     def decode_slot_budget(self) -> Optional[int]:
-        """Unallocated decode slots needed to finish, for fixed-length
-        groups that never stop early; None defers to the generic estimate,
-        also once the group has retired."""
-        if not self.device_history or self.retired:
+        """Unallocated suffix slots for groups that reserve a fixed-length decode."""
+        if self.retired or not self.device_history:
             return None
         generated_floor = max(self.num_committed, 1)
         remaining_steps = max(self.max_new_tokens - generated_floor, 0)

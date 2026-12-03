@@ -235,6 +235,65 @@ class TestBeamSharedContextAttention(CustomTestCase):
         torch.testing.assert_close(decode(width), decode(width // 2), rtol=0, atol=0)
 
     @unittest.skipUnless(torch.cuda.is_available(), "CUDA is required")
+    def test_relative_bias_preserves_paged_softmax_tiles(self):
+        if torch.version.hip is not None or torch.cuda.get_device_capability() != (
+            9,
+            0,
+        ):
+            self.skipTest("Matches the Hopper paged relative-bias reduction order")
+        from sglang.kernels.ops.attention.inkling2_decode_attention_sm90 import (
+            decode_partials,
+        )
+
+        # Neither the window start nor the prompt/suffix boundary aligns to a tile.
+        case = _case({64: ([259], [2])}, q_heads=8, kv_heads=8, head_dim=128)
+        (bucket,) = case.buckets
+        rows = bucket.row_indices.flatten().long()
+        bias = case.q.new_empty((*case.q.shape[:2], 192)).normal_()
+        output = torch.empty_like(case.q, dtype=torch.float32)
+        maximum = output.new_empty(output.shape[:2])
+        total = torch.empty_like(maximum)
+        shared_context_attention(
+            case.q,
+            case.k_buffer,
+            case.v_buffer,
+            bucket.row_indices,
+            bucket.context_slots,
+            bucket.context_cu_seqlens,
+            bucket.decode_slots,
+            bucket.decode_lens,
+            output=output,
+            softmax_scale=case.softmax_scale,
+            rel_bias=bias,
+            window_left=198,
+            softmax_partials=(maximum, total),
+        )
+        page_table = torch.cat(
+            (
+                bucket.context_slots.expand(64, -1),
+                bucket.decode_slots.view(-1, 64)[:2].T,
+            ),
+            dim=1,
+        )
+        seq_lens = page_table.new_full((64,), page_table.shape[1])
+        paged_out, paged_max, paged_sum = decode_partials(
+            case.q[rows],
+            case.k_buffer[:, None],
+            case.v_buffer[:, None],
+            page_table,
+            seq_lens,
+            bias[rows],
+            case.softmax_scale,
+            window_size_left=198,
+        )
+        for shared, paged in (
+            (output, paged_out),
+            (maximum, paged_max),
+            (total, paged_sum),
+        ):
+            torch.testing.assert_close(shared[rows], paged[0, :, 0], atol=0, rtol=0)
+
+    @unittest.skipUnless(torch.cuda.is_available(), "CUDA is required")
     def test_kernels_match_fp32_reference(self):
         """Each kernel writes only its buckets' rows. Split-KV also with empty
         splits, and with its kept partials poisoned: a launch must write every

@@ -333,11 +333,6 @@ class StaticStatePrefillBudget(PrefillBudget):
             self.tree_cache.req_to_token_pool, req
         )
 
-    def request_held_state_slots(self, req) -> int:
-        return self.allocator.state.held_request_slots(
-            self.tree_cache.req_to_token_pool, req
-        )
-
     def state_slots_fit(self, state_slots: int) -> bool:
         # The prefix matcher returns unused reservations before batch acquisition.
         free = self.allocator.state_slots.available_after_alloc_group()

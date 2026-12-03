@@ -21,6 +21,7 @@ from sglang.kernels.ops.attention.trtllm_mha_page_table import (
     build_trtllm_mha_page_table,
 )
 from sglang.kernels.ops.attention.utils import assert_buffer_fits
+from sglang.srt.beam_search import shared_context_attention
 from sglang.srt.configs.model_config import AttentionArch
 from sglang.srt.layers.attention.base_attn_backend import (
     AttentionBackend,
@@ -45,6 +46,7 @@ from sglang.srt.layers.cp.utils import (
 )
 from sglang.srt.layers.radix_attention import AttentionType
 from sglang.srt.mem_cache.kv.alloc.id_space import IdSpaceKind
+from sglang.srt.mem_cache.kv_cache_dtype import mxfp8_kv_via_bf16
 from sglang.srt.mem_cache.layout.paged_view import paged_kv_view, paged_view
 from sglang.srt.mem_cache.memory_pool import KVWriteLoc, window_write_locs
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch
@@ -230,11 +232,13 @@ class FlashAttentionBackend(AttentionBackend):
         self.kv_cache_dtype_str = model_runner.kv_cache_dtype_str
         self.kv_cache_is_mxfp8 = self.kv_cache_dtype_str == "mxfp8"
         self.page_size = model_runner.page_size
-        self.mxfp8_via_bf16 = self.kv_cache_is_mxfp8 and get_platform().is_sm120
+        self.mxfp8_via_bf16 = self.kv_cache_is_mxfp8 and mxfp8_kv_via_bf16(
+            platform=get_platform()
+        )
         if self.mxfp8_via_bf16 and self.page_size != 128:
             raise ValueError(
-                "MXFP8 KV cache on SM120 requires --page-size 128, got "
-                f"{self.page_size}."
+                f"MXFP8 KV cache on SM{get_platform().device_sm} requires "
+                f"--page-size 128, got {self.page_size}."
             )
         self.max_kv_len = self.req_to_token_pool.row_width
         # Static page-table width (upper bound). The device-side page-table build
@@ -561,8 +565,8 @@ class FlashAttentionBackend(AttentionBackend):
         if self.mxfp8_via_bf16:
             if q_descale is not None:
                 raise RuntimeError(
-                    "MXFP8 KV cache on SM120 attends with a BF16 query; FA4 reads "
-                    "a BF16 copy of the cache, so Q must not be quantized."
+                    "MXFP8 KV cache on SM90 / SM120 attends with a BF16 query; FA4 "
+                    "reads a BF16 copy of the cache, so Q must not be quantized."
                 )
             return {}
         if self.fa_impl_ver != 4:
@@ -1037,7 +1041,7 @@ class FlashAttentionBackend(AttentionBackend):
             or self.topk > 1
         ):
             raise ValueError(
-                "fa4 reads only a paged ring on a plain MHA pool with topk 1."
+                "FlashAttention reads only a paged ring on a plain MHA pool with topk 1."
             )
         self._draft_kv_ring = ring
         self._ring_page_cols = (
@@ -2014,7 +2018,7 @@ class FlashAttentionBackend(AttentionBackend):
                     or layer.is_cross_attention
                 ):
                     raise NotImplementedError(
-                        "MXFP8 KV cache on SM120 supports paged self-attention "
+                        "MXFP8 KV cache on SM90 / SM120 supports paged self-attention "
                         "without context parallelism, chunked local or cascade "
                         "attention, anchored windows or a skipped KV cache."
                     )
@@ -2488,6 +2492,32 @@ class FlashAttentionBackend(AttentionBackend):
                         k_rope,
                     )
 
+        if (
+            layer.beam_shared_relative_bias
+            and rel_bias_compact_decode
+            and q.dtype == self.kv_cache_dtype
+            and shared_context_attention.has_shared_context(forward_batch)
+            and shared_context_attention.matches_hopper_paged_attention(
+                layer,
+                rows=q.shape[0],
+                page_table_width=self.forward_metadata.page_table.shape[1],
+            )
+        ):
+            assert rel_bias is not None and not self.use_mla and score_mod is None
+            assert q_descale is None and not self.use_sliding_window_kv_pool
+            if rel_bias_event is not None:
+                rel_bias_event.wait()
+            output, stat, total = shared_context_attention.forward_relative_bias(
+                q,
+                layer,
+                forward_batch,
+                self.kv_layers,
+                rel_bias,
+            )
+            return rel_bias_decode_epilogue(
+                output[None, :, None], stat[None, :, None], total[None, :, None]
+            )
+
         # Use precomputed metadata across all layers
         metadata = self.forward_metadata
         local_attn_metadata = metadata.local_attn_metadata
@@ -2583,7 +2613,7 @@ class FlashAttentionBackend(AttentionBackend):
             )
             if self.mxfp8_via_bf16 and (layer.is_cross_attention or use_local_attn):
                 raise NotImplementedError(
-                    "MXFP8 KV cache on SM120 does not support cross or chunked "
+                    "MXFP8 KV cache on SM90 / SM120 does not support cross or chunked "
                     "local attention."
                 )
 
@@ -2697,7 +2727,7 @@ class FlashAttentionBackend(AttentionBackend):
                         # FA4 would dequantize every sequence's whole context
                         # into the workspace on each step.
                         raise NotImplementedError(
-                            "MXFP8 KV cache on SM120 decodes only through the "
+                            "MXFP8 KV cache on SM90 / SM120 decodes only through the "
                             "relative-bias decode kernel."
                         )
                     result = self.flash_attn_with_kvcache(

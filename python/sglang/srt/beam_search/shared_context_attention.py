@@ -15,7 +15,6 @@
 
 from __future__ import annotations
 
-import itertools
 import logging
 import weakref
 from typing import TYPE_CHECKING, Callable, Optional
@@ -24,10 +23,12 @@ import msgspec
 import torch
 
 from sglang.srt.environ import envs
+from sglang.srt.utils.device import async_h2d
 
 if TYPE_CHECKING:
     from sglang.srt.layers.radix_attention import RadixAttention
     from sglang.srt.managers.schedule_batch import ScheduleBatch
+    from sglang.srt.mem_cache.kv.router import KVLayerRouter
     from sglang.srt.model_executor.forward_batch_info import ForwardBatch
     from sglang.srt.model_executor.model_runner import ModelRunner
 
@@ -41,6 +42,22 @@ class BeamAttentionBucket(msgspec.Struct):
     decode_slots: torch.Tensor
     beam_width: int
     decode_lens: torch.Tensor
+    packed: torch.Tensor
+
+    @classmethod
+    def from_packed(cls, packed, decode_slots, *, beam_width):
+        groups = decode_slots.size(0)
+        sizes = (groups * beam_width, groups + 1, groups)
+        rows, cu, depths, context = packed.split((*sizes, packed.numel() - sum(sizes)))
+        return cls(
+            rows.view(groups, beam_width),
+            context,
+            cu,
+            decode_slots,
+            beam_width,
+            depths,
+            packed,
+        )
 
 
 class BeamAttentionMetadata(msgspec.Struct):
@@ -89,11 +106,35 @@ def has_shared_context(forward_batch: ForwardBatch) -> bool:
 def _unsupported_reason(model_runner: ModelRunner) -> Optional[str]:
     from sglang.srt.configs.model_config import AttentionArch
     from sglang.srt.layers.radix_attention import RadixAttention
-    from sglang.srt.runtime_context import get_exec, get_parallel
+    from sglang.srt.runtime_context import (
+        get_exec,
+        get_memory,
+        get_parallel,
+        get_platform,
+    )
 
-    if model_runner.decode_attention_backend_str != "flashinfer":
-        return "the decode attention backend is not FlashInfer"
-    if model_runner.sliding_window_size is not None:
+    layers = [
+        layer
+        for layer in model_runner.model.modules()
+        if isinstance(layer, RadixAttention)
+    ]
+    relative_bias = model_runner.decode_attention_backend_str == "fa4" and any(
+        layer.beam_shared_relative_bias for layer in layers
+    )
+    if relative_bias:
+        if not get_platform().is_sm90:
+            return "shared relative-bias attention uses the Hopper FA4 reduction order"
+        allocator = model_runner.token_to_kv_pool_allocator
+        if (
+            model_runner.model_config.is_hybrid_swa
+            or allocator.page_size != 1
+            or not get_memory().disable_radix_cache
+            or get_parallel().attn_cp_size != 1
+        ):
+            return "relative-bias beam attention needs a static page-size-1 pool without SWA retirement, radix caching, or context parallelism"
+    elif model_runner.decode_attention_backend_str != "flashinfer":
+        return "the decode backend has no compatible shared beam attention layers"
+    if model_runner.sliding_window_size is not None and not relative_bias:
         return "sliding-window attention is not supported"
     if model_runner.model_config.is_encoder_decoder:
         return "encoder-decoder models are not supported"
@@ -110,10 +151,15 @@ def _unsupported_reason(model_runner: ModelRunner) -> Optional[str]:
         return "the KV cache dtype must be float16 or bfloat16"
     if get_exec().overlap.enable_two_batch_overlap:
         return "two-batch overlap is enabled"
-    for module in model_runner.model.modules():
-        if isinstance(module, RadixAttention):
-            if module.logit_cap > 0:
-                return "attention logit caps are not supported"
+    for layer in layers:
+        if layer.logit_cap > 0:
+            return "attention logit caps are not supported"
+        if (
+            relative_bias
+            and layer.beam_shared_relative_bias
+            and layer.v_head_dim != layer.head_dim
+        ):
+            return "relative-bias beam attention requires matching K/V head dimensions"
     return None
 
 
@@ -137,19 +183,13 @@ def supports_shared_context(model_runner: ModelRunner) -> bool:
     return supported
 
 
-def _metadata_tensor(values, dtype, device):
-    if torch.device(device).type == "cuda":
-        return torch.tensor(values, dtype=dtype, pin_memory=True).to(
-            device, non_blocking=True
-        )
-    return torch.tensor(values, dtype=dtype, device=device)
-
-
 def build_metadata(
     batch: ScheduleBatch,
     model_runner: ModelRunner,
 ) -> Optional[BeamAttentionMetadata]:
     if batch.beam_tail is None or not batch.forward_mode.is_decode() or not enabled():
+        return None
+    if torch.device(batch.device).type != "cuda":
         return None
     if not supports_shared_context(model_runner):
         return None
@@ -169,83 +209,42 @@ def build_metadata(
     for entry, beam_width in zip(entries, widths, strict=True):
         entries_by_width.setdefault(beam_width, []).append(entry)
 
+    from sglang.kernels.ops.attention.beam_shared_context import (
+        pack_beam_attention_slots,
+    )
+
     buckets = []
     for beam_width, bucket_entries in entries_by_width.items():
-        group_rows = _metadata_tensor(
-            [
-                [entry.leader_idx]
-                + list(
-                    range(
-                        num_base_rows + entry.start,
-                        num_base_rows + entry.end,
-                    )
-                )
-                for entry in bucket_entries
-            ],
-            dtype=torch.int64,
-            device=batch.device,
-        )
-        req_rows = batch.req_pool_indices[group_rows]
-
-        context_parts = []
-        decode_parts = []
-        prompt_lens = []
-        decode_lens = []
-        for group_index, entry in enumerate(bucket_entries):
+        descriptors = []
+        context_size = 0
+        for entry in bucket_entries:
             prompt_len = int(entry.group.prompt_len)
             seq_len = int(batch.seq_lens_cpu[entry.leader_idx])
             decode_len = seq_len - prompt_len
             if decode_len <= 0:
                 return None
-            group_req_rows = req_rows[group_index]
-            context_parts.append(
-                req_to_token[group_req_rows[:1], :prompt_len].reshape(-1)
-            )
-            decode_parts.append(
-                req_to_token[
-                    group_req_rows,
-                    prompt_len:seq_len,
-                ]
-                .transpose(0, 1)
-                .reshape(-1)
-            )
-            prompt_lens.append(prompt_len)
-            decode_lens.append(decode_len)
-
-        max_decode_len = max(decode_lens)
-        padded_decode_parts = []
-        for decode_part in decode_parts:
-            padding = max_decode_len * beam_width - decode_part.numel()
-            if padding:
-                decode_part = torch.cat(
-                    [
-                        decode_part,
-                        torch.zeros(
-                            padding,
-                            dtype=decode_part.dtype,
-                            device=decode_part.device,
-                        ),
-                    ]
+            descriptors.append(
+                (
+                    entry.leader_idx,
+                    num_base_rows + entry.start,
+                    context_size,
+                    prompt_len,
+                    decode_len,
                 )
-            padded_decode_parts.append(decode_part)
-
-        buckets.append(
-            BeamAttentionBucket(
-                row_indices=group_rows.to(dtype=torch.int32),
-                context_slots=torch.cat(context_parts),
-                context_cu_seqlens=_metadata_tensor(
-                    [0, *itertools.accumulate(prompt_lens)],
-                    dtype=torch.int32,
-                    device=batch.device,
-                ),
-                decode_slots=torch.stack(padded_decode_parts),
-                beam_width=beam_width,
-                decode_lens=_metadata_tensor(
-                    decode_lens,
-                    dtype=torch.int32,
-                    device=batch.device,
-                ),
             )
+            context_size += prompt_len
+
+        packed, private = pack_beam_attention_slots(
+            batch.req_pool_indices,
+            req_to_token,
+            async_h2d(descriptors, dtype=torch.int32, device=batch.device),
+            beam_width=beam_width,
+            total_prompt_tokens=context_size,
+            max_prompt_len=max(desc[3] for desc in descriptors),
+            max_decode_len=max(desc[4] for desc in descriptors),
+        )
+        buckets.append(
+            BeamAttentionBucket.from_packed(packed, private, beam_width=beam_width)
         )
 
     return BeamAttentionMetadata(buckets=buckets, num_rows=len(batch.seq_lens))
@@ -283,3 +282,56 @@ def forward(
             softmax_scale=layer.scaling,
         )
     return output.view(-1, q_heads * value_dim)
+
+
+def forward_relative_bias(
+    q: torch.Tensor,
+    layer: RadixAttention,
+    forward_batch: ForwardBatch,
+    kv_layers: KVLayerRouter,
+    rel_bias: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Return softmax partials for Inkling's sink/gate epilogue."""
+    from sglang.kernels.ops.attention.beam_shared_context import (
+        shared_context_attention,
+    )
+
+    assert forward_batch.beam is not None
+    metadata = forward_batch.beam.attention_metadata
+    assert metadata is not None
+    k_buffer, v_buffer = kv_layers.read(layer.layer_id).kv()
+    q = q.reshape(metadata.num_rows, layer.tp_q_head_num, layer.head_dim)
+    output = q.new_empty(q.shape, dtype=torch.float32)
+    stat = q.new_empty(q.shape[:2], dtype=torch.float32)
+    total = torch.empty_like(stat)
+    for bucket in metadata.buckets:
+        shared_context_attention(
+            q,
+            k_buffer,
+            v_buffer,
+            bucket.row_indices,
+            bucket.context_slots,
+            bucket.context_cu_seqlens,
+            bucket.decode_slots,
+            bucket.decode_lens,
+            output=output,
+            softmax_scale=layer.scaling,
+            rel_bias=rel_bias,
+            window_left=(
+                -1 if layer.sliding_window_size is None else layer.sliding_window_size
+            ),
+            softmax_partials=(stat, total),
+        )
+    return output, stat, total
+
+
+def matches_hopper_paged_attention(
+    layer: RadixAttention, *, rows: int, page_table_width: int
+) -> bool:
+    from sglang.kernels.arch import current_arch
+
+    window = layer.sliding_window_size
+    span = page_table_width if window is None or window < 0 else window + 1
+    # Hopper paged decode selects one split of 128-key tiles for this shape.
+    # Smaller batches can use multiple splits, changing BF16 beam rankings.
+    return span >= 128 and rows * layer.tp_k_head_num > current_arch().num_sms

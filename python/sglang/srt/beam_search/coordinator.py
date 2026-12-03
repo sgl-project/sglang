@@ -205,13 +205,23 @@ class BeamCoordinator(msgspec.Struct, kw_only=True):
         if self.model_config.is_encoder_decoder:
             return "Beam search is not supported with encoder-decoder models."
         if self.tree_cache.supports_swa():
-            return "Beam search is not supported with sliding-window caches."
+            return "Beam search requires --disable-hybrid-swa-memory for sliding-window models."
         state = self.token_to_kv_pool_allocator.state
         if state is not None and (
             not isinstance(self.req_to_token_pool, HybridReqToTokenPool)
             or state.own_state is not None
         ):
             return "Recurrent beam search requires a static, slot-backed state pool."
+        conv_only = state is not None and state.pool.mamba_cache.temporal.numel() == 0
+        if conv_only and (
+            self.token_to_kv_pool_allocator.storage is not None
+            or not get_memory().disable_radix_cache
+            or state.short_conv_pool.enabled
+            or state.ngram_pool.enabled
+        ):
+            return "Conv-only beam search requires a static pool without radix caching or sibling state pools."
+        if state is None and self.tree_cache.supports_mamba():
+            return "Beam search requires slot-backed state for recurrent models."
 
         if req.session_id is not None or recv_req.session_params is not None:
             return "Beam search is not supported for session requests."
@@ -271,11 +281,12 @@ class BeamCoordinator(msgspec.Struct, kw_only=True):
             req, user_params, vocab_size=self.model_config.vocab_size
         )
         fixed_length = self.trie_constraint is not None or (
-            state is not None and not stop_token_ids
+            state is not None and not conv_only and not stop_token_ids
         )
         read_only_terminal_state = (
             self.read_only_terminal_state
             and state is not None
+            and not conv_only
             and not stop_token_ids
             and self.trie_constraint is None
         )
@@ -307,7 +318,15 @@ class BeamCoordinator(msgspec.Struct, kw_only=True):
                     f"slots but the pool holds only {state.slots.size}. Increase "
                     "--max-mamba-cache-size or reduce beam_width."
                 )
-        if fixed_length:
+        # A short, fixed-length suffix is budgeted in full and can skip orphan compaction.
+        defer_kv_reclaim = (
+            1 < max_new_tokens <= 4
+            and not stop_token_ids
+            and (state is None or conv_only)
+            and get_memory().disable_radix_cache
+            and self.token_to_kv_pool_allocator.storage is None
+        )
+        if fixed_length or conv_only or defer_kv_reclaim:
             required_kv_slots = prompt_len + beam_width * (max_new_tokens - 1)
             if required_kv_slots + self.token_to_kv_pool_allocator.page_size >= (
                 self.token_to_kv_pool_allocator.size
@@ -350,6 +369,7 @@ class BeamCoordinator(msgspec.Struct, kw_only=True):
             device_history=fixed_length,
             read_only_terminal_state=read_only_terminal_state,
             packed_replay_plan=packed_plan,
+            defer_kv_reclaim=defer_kv_reclaim,
         )
         if self.trie_constraint is not None:
             group.trie_prefix_codes = torch.empty(
@@ -624,7 +644,7 @@ class BeamCoordinator(msgspec.Struct, kw_only=True):
         if width * (
             len(tail.entries) + capture.tail_logits.shape[0]
         ) > _MAX_BATCHED_TOPK_CANDIDATES or any(
-            not entry.group.device_history or entry.group.beam_width != width
+            not entry.group.use_streamed_selection or entry.group.beam_width != width
             for entry in tail.entries
         ):
             return None
@@ -671,7 +691,7 @@ class BeamCoordinator(msgspec.Struct, kw_only=True):
                 top_logprobs,
                 top_tokens,
                 group.num_return
-                if group.device_history and self.trie_constraint is None
+                if group.use_streamed_selection and self.trie_constraint is None
                 else k,
             )
             group.advance_final_frontier(fsel, tick)
@@ -682,7 +702,9 @@ class BeamCoordinator(msgspec.Struct, kw_only=True):
             top_tokens,
             group.stop_token_ids,
             k,
-            num_output_candidates=k if group.device_history else group.num_candidates,
+            num_output_candidates=k
+            if group.use_streamed_selection
+            else group.num_candidates,
         )
         group.advance_frontier(sel, tick)
         if self.trie_constraint is not None:
@@ -719,7 +741,7 @@ class BeamCoordinator(msgspec.Struct, kw_only=True):
             return _rows_topk_logprobs(
                 pieces,
                 self._dense_candidate_count(group),
-                stream_normalizer=group.device_history,
+                stream_normalizer=group.use_streamed_selection,
             )
         # Admission pins max_new_tokens to num_codebooks, and launch-complete
         # groups leave the batch, so selection depth is always a valid codebook.
@@ -734,7 +756,7 @@ class BeamCoordinator(msgspec.Struct, kw_only=True):
 
     @staticmethod
     def _dense_candidate_count(group: BeamGroup) -> int:
-        if not group.device_history:
+        if not group.use_streamed_selection:
             return group.num_candidates
         # At termination no extra candidate is needed for the next frontier.
         return group.num_return if group.next_step_is_final() else group.beam_width
@@ -760,7 +782,12 @@ class BeamCoordinator(msgspec.Struct, kw_only=True):
                 # covers the KV computed through this step.
                 seq_len=group.leader.kv.kv_committed_len,
             )
-            group.pending_orphans.append(StagedOrphans(tick, old_map, new_map))
+            retained = group.retained_kv_columns
+            if retained is None:
+                group.pending_orphans.append(StagedOrphans(tick, old_map, new_map))
+            else:
+                assert len(retained) + 1 == old_map.shape[1]
+                retained.append(old_map[:, -1])
             state = self.token_to_kv_pool_allocator.state
             if state is not None:
                 pool = self.req_to_token_pool

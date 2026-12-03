@@ -10,7 +10,7 @@ import { DiffusionLogo } from '/src/snippets/diffusion/logo.jsx';
 
 <DiffusionLogo />
 
-SGLang Diffusion supports image, video, audio, and action generation. Choose a recipe by output modality: media and realtime/world models are listed below, while dedicated robot action policies are grouped in the [Action Models cookbook](/cookbook/vla/intro).
+SGLang Diffusion supports image, video, audio, and action generation. Choose a recipe by output modality below, or see [Models by Modality](/cookbook/browse/by-modality) for every cookbook model grouped by what it outputs.
 
 For action generation, start with the [action API](/docs/sglang-diffusion/api/openai_api#action-generation-sglang-extension) and the model-specific recipe. [Cosmos3](/cookbook/diffusion/Cosmos/Cosmos3) covers both media generation and robot policy modes.
 
@@ -218,6 +218,33 @@ Realtime models keep a session alive and generate chunk by chunk with causal sta
     mode="card"
     href="/cookbook/diffusion/HY-Nomas/HY-Nomas"
     img="/cards/logos/tencent.png"
+  />
+</CardGroup>
+
+## Action Policies
+
+Action policies return a chunk of continuous robot actions for each observation, through the [action API](/docs/sglang-diffusion/api/openai_api#action-generation-sglang-extension).
+
+<CardGroup cols={3}>
+  <Card
+    title="Pi0.5"
+    mode="card"
+    href="/cookbook/diffusion/OpenPI/Pi0.5"
+  />
+  <Card
+    title="FLUX 3 Action"
+    mode="card"
+    href="/cookbook/diffusion/FLUX/FLUX-3-Action"
+  />
+  <Card
+    title="Praxis-1"
+    mode="card"
+    href="/cookbook/diffusion/Runway/Praxis-1"
+  />
+  <Card
+    title="Motubrain 2.0"
+    mode="card"
+    href="/cookbook/diffusion/GensPI/Motubrain-2.0"
   />
 </CardGroup>
 

@@ -2,6 +2,7 @@
 title: Qwen3.5
 metatags:
     description: "Deploy Qwen3.5 with SGLang - flagship Qwen model with unified vision-language foundation, hybrid architecture, and scalable reasoning."
+modalities: [text]
 ---
 
 import { Qwen35Deployment } from '/src/snippets/autoregressive/qwen35-deployment.jsx'

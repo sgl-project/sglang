@@ -1582,6 +1582,11 @@ class HybridLinearAttnBackend(AttentionBackend):
         assert layer_id is not None, "either layer or layer_id must be provided"
         return layer_id in self.full_attn_layers
 
+    def get_fused_kv_write_buffers(self, layer, forward_batch):
+        if not self._is_full_attn(layer):
+            return None
+        return self.full_attn_backend.get_fused_kv_write_buffers(layer, forward_batch)
+
     def init_forward_metadata_out_graph(
         self,
         forward_batch: ForwardBatch,
