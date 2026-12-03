@@ -655,6 +655,18 @@ class TestCapEviction(FastFileTestBase):
         self.assertEqual(store._evictor.snapshot()["total_bytes"], 60)
         self.assertTrue(torch.all(store.get("page", _t(60)) == 2))
 
+    def test_abort_keeps_size_if_published_page_cannot_be_sized(self):
+        store = self.make_backend(max_size=80)
+        key = store._get_suffixed_key("page")
+        self.assertTrue(store._evictor.reserve(key, 20, key="page"))
+        with mock.patch("os.path.getsize", side_effect=PermissionError("unavailable")):
+            store._evictor.abort(key)
+        snapshot = store._evictor.snapshot()
+        self.assertEqual(snapshot["pending_writes"], 0)
+        self.assertEqual(snapshot["total_bytes"], 20)
+        self.assertTrue(store.set("next", _t(80)))
+        self.assertEqual(store._evictor.snapshot()["total_bytes"], 80)
+
     def test_transient_read_error_keeps_the_page(self):
         b = self.make_backend(max_size="200")
         self.assertTrue(b.set("a", _t(100, fill=4)))

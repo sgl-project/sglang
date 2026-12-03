@@ -299,7 +299,9 @@ class LRUFileEvictor:
                 self._total_bytes -= reserved
             except OSError as exc:
                 logger.warning(
-                    "Cannot stat %s during abort (%s). Keeping its reservation.", path, exc
+                    "Cannot stat %s during abort (%s). Keeping its reservation.",
+                    path,
+                    exc,
                 )
             else:
                 self._lru[suffixed_key] = actual
