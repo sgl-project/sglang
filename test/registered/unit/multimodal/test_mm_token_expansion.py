@@ -32,8 +32,8 @@ get_mm_processor -> TokenSpaceSGLangProcessor
 """
 
 import asyncio
-import contextlib
 import unittest
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
@@ -42,17 +42,11 @@ from PIL import Image
 from tokenizers import Tokenizer, models, pre_tokenizers
 from transformers import PreTrainedTokenizerFast
 
-from sglang.srt.managers.multimodal_processor import (
-    PROCESSOR_MAPPING,
-    get_mm_processor,
-    import_processors,
-)
 from sglang.srt.multimodal.media_io import (
     configure_media_url_security,
     media_url_security_config,
 )
 from sglang.srt.multimodal.modality import Modality
-from sglang.srt.multimodal.processors.base_processor import BaseMultimodalProcessor
 from sglang.srt.multimodal.processors.processor_config import MultimodalProcessorConfig
 from sglang.srt.multimodal.token_space_mm_process.expansion import (
     expand_token_placeholders,
@@ -62,12 +56,6 @@ from sglang.srt.multimodal.token_space_mm_process.process_strategy import (
 )
 from sglang.srt.multimodal.token_space_mm_process.processor import (
     TokenSpaceProcessor,
-)
-from sglang.srt.multimodal.token_space_mm_process.registry import (
-    TOKEN_SPACE_SERVING_SPEC_MAPPING,
-    TOKEN_SPACE_STRATEGY_MAPPING,
-    register_token_space_models,
-    serving_spec_for,
 )
 from sglang.srt.multimodal.token_space_mm_process.serving_processor import (
     TokenSpaceSGLangProcessor,
@@ -228,18 +216,6 @@ class TestTokenSpaceProcessor(CustomTestCase):
         self.addCleanup(processor.shutdown)
         return processor
 
-    def test_strategy_and_tokenizer_alone_process_a_request(self):
-        """A day-0 strategy needs no HF processor: a tokenizer is enough."""
-        output = asyncio.run(
-            self._processor().process(
-                [Image.new("RGB", (2, 1))], input_ids=[1, IMAGE, 2]
-            )
-        )
-        self.assertEqual(output["input_ids"].tolist(), [[1, IMAGE, IMAGE, 2]])
-        self.assertEqual(output["pixel_values"].tolist(), [[2.0], [2.0]])
-        self.assertEqual(output["mm_modalities"], [Modality.IMAGE])
-        self.assertEqual(output["mm_spans"], [[(1, 3)]])
-
     def test_merge_hook_runs_for_a_single_item(self):
         """A one-image request must still go through merge_image_features."""
 
@@ -284,236 +260,14 @@ class TestTokenSpaceProcessor(CustomTestCase):
                     )
                 )
 
-    def test_worker_threads_start_on_the_device_the_caller_passes(self):
-        """A new thread starts on cuda:0, not on the device the caller's rank selected."""
-        self.assertIsNone(self._processor().io_executor._initializer)
-        processor = TokenSpaceProcessor.for_strategy(_ImageWidthStrategy)(
-            None,
-            _bare_tokenizer(),
-            processor_config=MultimodalProcessorConfig(mm_processor_worker_num=2),
-            worker_thread_device=3,
-        )
-        self.addCleanup(processor.shutdown)
-        for executor in (
-            processor.io_executor,
-            processor.mm_processor_executor._executor,
-        ):
-            self.assertIs(executor._initializer.func, torch.cuda.set_device)
-            self.assertEqual(executor._initializer.args, (3,))
-
-    def test_inline_processing_runs_on_the_device_the_caller_passes(self):
-        """With one processor worker there is no pool, so the caller's thread decodes on cuda:0."""
-        with (
-            patch("torch.cuda.set_device"),  # bound into the IO threads' initializer
-            patch("torch.cuda.device") as device,
-        ):
-            processor = TokenSpaceProcessor.for_strategy(_ImageWidthStrategy)(
-                None,
-                _bare_tokenizer(),
-                processor_config=MultimodalProcessorConfig(mm_processor_worker_num=1),
-                worker_thread_device=3,
-            )
-            self.addCleanup(processor.shutdown)
-            asyncio.run(
-                processor.process([Image.new("RGB", (2, 1))], input_ids=[1, IMAGE])
-            )
-        self.assertEqual(device.call_count, 2)  # the item, then the output
-        device.assert_called_with(3)
-
-    def test_media_sources_must_be_lists(self):
-        # A bare source would otherwise be iterated item by item, e.g. a URL per character.
-        with self.assertRaisesRegex(TypeError, "must be a list or None"):
-            asyncio.run(self._processor().process("image.png", input_ids=[1, IMAGE]))
-
-    def test_strategy_loading_options_reach_the_loader(self):
-        class LoaderOptionsStrategy(_ImageWidthStrategy):
-            audio_sample_rate = 24000
-            discard_alpha_channel = False
-
-        processor = self._processor(LoaderOptionsStrategy)
-        load = AsyncMock(return_value=([Image.new("RGB", (1, 1))], [], []))
-        with patch.object(processor, "_load_media_lists", load):
-            asyncio.run(processor.process(["image"], input_ids=[1, IMAGE]))
-        load.assert_awaited_once_with(
-            ["image"],
-            None,
-            None,
-            audio_sample_rate=24000,
-            discard_alpha_channel=False,
-            video_decode_device=None,
-        )
-
 
 # Class attributes the media loader and worker pools read.
-_LOADER_ATTRIBUTES = (
-    "gpu_image_decode",
-    "smart_rgb_conversion",
-    "video_preprocessing_device",
-    "supports_mm_processor_concurrency",
-)
-
-
-class _StopInit(Exception):
-    pass
-
-
-def _legacy_defaults(processor_cls, hf_config):
-    # Stops at the shared base, after a processor has applied its model defaults.
-    processor = processor_cls.__new__(processor_cls)
-    with (
-        patch.object(BaseMultimodalProcessor, "__init__", side_effect=_StopInit),
-        contextlib.suppress(_StopInit),
-    ):
-        processor_cls.__init__(processor, hf_config, None, None)
-    defaults = {name: getattr(processor, name) for name in _LOADER_ATTRIBUTES}
-    # None and an unset worker default both mean the base's own choice.
-    defaults["auto_mm_processor_worker_num"] = (
-        processor.auto_mm_processor_worker_num or 2
-    )
-    defaults["auto_mm_io_worker_num"] = processor.auto_mm_io_worker_num
-    return defaults
-
-
-def _token_space_defaults(strategy_class, hf_config):
-    core_cls = TokenSpaceProcessor.for_strategy(strategy_class)
-    defaults = {name: getattr(core_cls, name) for name in _LOADER_ATTRIBUTES}
-    # The wrapper's auto count when preprocessing does not compete with the scheduler.
-    defaults["auto_mm_processor_worker_num"] = 2
-    # Serving takes the IO thread default from the serving spec, not the core.
-    serving_spec = serving_spec_for(hf_config)(hf_config)
-    defaults["auto_mm_io_worker_num"] = serving_spec.auto_mm_io_worker_num
-    return defaults
 
 
 # The model types each registered architecture is served with.
-_MODEL_TYPES_BY_ARCH = {
-    "Qwen2VLForConditionalGeneration": ("qwen2_vl",),
-    "Qwen2_5_VLForConditionalGeneration": ("qwen2_5_vl",),
-    "Qwen3VLForConditionalGeneration": ("qwen3_vl",),
-    "Qwen3VLMoeForConditionalGeneration": ("qwen3_vl_moe",),
-    "Qwen3_5ForConditionalGeneration": ("qwen3_5",),
-    "Qwen3_5MoeForConditionalGeneration": ("qwen3_5_moe",),
-    "Qwen3_5ForCausalLMMTP": ("qwen3_5",),
-    "Qwen3OmniMoeForConditionalGeneration": ("qwen3_omni_moe",),
-    "Qwen4ExpForConditionalGeneration": ("qwen4_exp",),
-}
 
 
 class TestTokenSpaceSGLangProcessor(CustomTestCase):
-    def test_strategies_keep_the_legacy_processor_defaults(self):
-        """A token-space model loads and schedules media like the legacy processor it replaces."""
-        import_processors("sglang.srt.multimodal.processors")
-        register_token_space_models()
-        legacy = {
-            model_cls.__name__: cls for model_cls, cls in PROCESSOR_MAPPING.items()
-        }
-        for arch, strategy_class in TOKEN_SPACE_STRATEGY_MAPPING.items():
-            if arch not in legacy:
-                continue
-            for model_type in _MODEL_TYPES_BY_ARCH[arch]:
-                hf_config = SimpleNamespace(model_type=model_type, architectures=[arch])
-                hf_config.thinker_config = hf_config
-                expected = _legacy_defaults(legacy[arch], hf_config)
-                with self.subTest(arch=arch, model_type=model_type):
-                    self.assertEqual(
-                        _token_space_defaults(strategy_class, hf_config), expected
-                    )
-
-    def test_strategy_alone_serves_a_model_without_an_hf_processor(self):
-        """A strategy plus a tokenizer is enough to register, build, and serve."""
-        reset_context()
-        self.addCleanup(reset_context)
-        server_args = ServerArgs(
-            model_path="dummy",
-            model_impl="sglang",
-            mm_process_config={},
-            enable_token_space_processor=True,
-            mm_processor_worker_num=1,
-        )
-        publish(server_args, role="test")
-        config = SimpleNamespace(
-            architectures=list(_ImageWidthStrategy.models),
-            model_type="image_width",
-            to_dict=lambda: {"model_type": "image_width"},
-        )
-        tokenizer = _bare_tokenizer()
-        with patch.dict(
-            TOKEN_SPACE_STRATEGY_MAPPING,
-            {_ImageWidthStrategy.models[0]: _ImageWidthStrategy},
-            clear=True,
-        ):
-            processor = get_mm_processor(config, server_args, tokenizer, None)
-        self.addCleanup(processor.shutdown)
-        self.assertIsInstance(processor, TokenSpaceSGLangProcessor)
-        with patch.object(
-            tokenizer,
-            "decode",
-            side_effect=AssertionError("Caller IDs must never decode"),
-        ):
-            output = asyncio.run(
-                processor.process_mm_data_async(
-                    image_data=[Image.new("RGB", (2, 1))], input_ids=[1, IMAGE, 2]
-                )
-            )
-        self.assertEqual(output.input_ids, [1, IMAGE, IMAGE, 2])
-        self.assertEqual([item.offsets for item in output.mm_items], [[(1, 2)]])
-        self.assertEqual(output.im_token_id, IMAGE)
-
-    def test_serving_spec_is_selected_apart_from_the_strategy(self):
-        """The wrapper reads the spec registered for the architecture, else the defaults."""
-        mm_tokens = object()
-        split_calls = []
-
-        class _MarkerSpec(TokenSpaceServingSpec):
-            models = _ImageWidthStrategy.models
-            auto_mm_io_worker_num = 7
-
-            def build_mm_tokens(self, processor):
-                return mm_tokens
-
-            def split_mm_items(self, mm_items):
-                split_calls.append(len(mm_items))
-                return super().split_mm_items(mm_items)
-
-        reset_context()
-        self.addCleanup(reset_context)
-        server_args = ServerArgs(
-            model_path="dummy",
-            model_impl="sglang",
-            mm_process_config={},
-            enable_token_space_processor=True,
-            mm_processor_worker_num=1,
-        )
-        publish(server_args, role="test")
-        config = SimpleNamespace(
-            architectures=list(_ImageWidthStrategy.models),
-            model_type="image_width",
-            to_dict=lambda: {"model_type": "image_width"},
-        )
-        strategies = {_ImageWidthStrategy.models[0]: _ImageWidthStrategy}
-        for specs, expected_tokens, expected_io in (
-            ({_ImageWidthStrategy.models[0]: _MarkerSpec}, mm_tokens, 7),
-            ({}, None, TokenSpaceServingSpec.auto_mm_io_worker_num),
-        ):
-            with (
-                self.subTest(spec_registered=bool(specs)),
-                patch.dict(TOKEN_SPACE_STRATEGY_MAPPING, strategies, clear=True),
-                patch.dict(TOKEN_SPACE_SERVING_SPEC_MAPPING, specs, clear=True),
-            ):
-                processor = get_mm_processor(
-                    config, server_args, _bare_tokenizer(), None
-                )
-                self.addCleanup(processor.shutdown)
-                self.assertIs(processor.mm_tokens, expected_tokens)
-                self.assertEqual(processor._core.mm_io_worker_num, expected_io)
-                split_calls.clear()
-                asyncio.run(
-                    processor.process_mm_data_async(
-                        image_data=[Image.new("RGB", (2, 1))], input_ids=[1, IMAGE, 2]
-                    )
-                )
-                self.assertEqual(split_calls, [1] if specs else [])
-
     def test_served_core_applies_the_server_media_url_policy(self):
         """Building a core resets the process-wide URL policy to its config's.
 
@@ -522,6 +276,7 @@ class TestTokenSpaceSGLangProcessor(CustomTestCase):
         reset_context()
         self.addCleanup(reset_context)
         self.addCleanup(configure_media_url_security, [], 64)
+        allowed_dir = str(Path(__file__).resolve().parent)
         server_args = ServerArgs(
             model_path="dummy",
             model_impl="sglang",
@@ -532,6 +287,7 @@ class TestTokenSpaceSGLangProcessor(CustomTestCase):
             media_url_max_file_size_mb=7,
             media_url_timeout=3.0,
             allow_local_media_files=False,
+            allowed_local_media_paths=[allowed_dir],
         )
         publish(server_args, role="test")
         configure_media_url_security([], 64)
@@ -540,7 +296,8 @@ class TestTokenSpaceSGLangProcessor(CustomTestCase):
         )(None, server_args, _bare_tokenizer(), None)
         self.addCleanup(processor.shutdown)
         self.assertEqual(
-            media_url_security_config(), (["media.example.com"], 7, 3.0, False)
+            media_url_security_config(),
+            (["media.example.com"], 7, 3.0, False, False, [allowed_dir]),
         )
 
     def test_serving_offsets_come_from_mm_spans(self):

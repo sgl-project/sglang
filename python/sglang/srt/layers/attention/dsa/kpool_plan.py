@@ -16,10 +16,8 @@ from sglang.srt.layers.attention.dsa.kpool_fp8_index import (
     refresh_kpool_topk_v2_plan,
     update_kpool_write_plan_cuda_graph,
 )
-from sglang.srt.layers.attention.dsa.utils import dsa_use_prefill_cp
 from sglang.srt.model_executor.forward_context import get_req_to_token_pool
-from sglang.srt.runtime_context import get_parallel
-from sglang.srt.utils import is_cuda, is_hip, is_npu
+from sglang.srt.utils import is_cuda, is_gfx95_supported, is_hip, is_npu
 
 if TYPE_CHECKING:
     from sglang.srt.layers.attention.dsa.dsa_topk_backend import TopkTransformMethod
@@ -80,14 +78,6 @@ class TailWriteRows:
 
 
 @dataclass(frozen=True)
-class KPoolCpInfo:
-    size: int
-    rank: int
-    owner_rank: torch.Tensor
-    local_write_mask: torch.Tensor
-
-
-@dataclass(frozen=True)
 class KPoolExtendPlan:
     writes: PoolWriteRows
     tails: TailWriteRows
@@ -101,7 +91,6 @@ class KPoolExtendPlan:
     ragged_k_scale: Optional[torch.Tensor] = None
     ragged_paged_page_table: Optional[torch.Tensor] = None
     ragged_paged_page_table_row_index: Optional[torch.Tensor] = None
-    cp: Optional[KPoolCpInfo] = None
 
 
 @dataclass(frozen=True)
@@ -119,6 +108,9 @@ class KPoolWritePlan:
     pool_schedule_metadata: Optional[torch.Tensor] = None
     effective_n_per_batch: Optional[torch.Tensor] = None
     pool_topk_v2_plan: Optional[torch.Tensor] = None
+    # [B] last draft row's pool length + (num_draft_tokens - 1): the AITER next_n
+    # context length that covers every draft row of the request.
+    pool_context_lens_per_req: Optional[torch.Tensor] = None
 
 
 def _is_kpool_layout_enabled(kpool: int, physical_page_size: int) -> bool:
@@ -559,34 +551,6 @@ def _kpool_plan_to_gpu(
         ragged_k_scale=ragged_k_scale,
         ragged_paged_page_table=ragged_paged_page_table,
         ragged_paged_page_table_row_index=ragged_paged_page_table_row_index,
-        cp=_kpool_cp_owner_rank(forward_batch, n_pool, device),
-    )
-
-
-def _kpool_cp_owner_rank(
-    forward_batch: ForwardBatch,
-    n_pool: int,
-    device: torch.device,
-) -> Optional[KPoolCpInfo]:
-    if not dsa_use_prefill_cp(forward_batch):
-        return None
-
-    cp_size = get_parallel().attn_cp_size
-    if cp_size <= 1:
-        return None
-
-    cp_rank = get_parallel().attn_cp_rank
-    if n_pool > 0:
-        owner = torch.arange(n_pool, dtype=torch.int32, device=device) % cp_size
-        local_write_mask = owner == cp_rank
-    else:
-        owner = torch.empty((0,), dtype=torch.int32, device=device)
-        local_write_mask = torch.empty((0,), dtype=torch.bool, device=device)
-    return KPoolCpInfo(
-        size=cp_size,
-        rank=cp_rank,
-        owner_rank=owner,
-        local_write_mask=local_write_mask,
     )
 
 
@@ -806,6 +770,10 @@ def _alloc_kpool_write_plan_buffers(
             pool_seqlens_per_q=torch.zeros(n_rows, dtype=torch.int32, device=device),
             seqlens_per_q=torch.zeros(n_rows, dtype=torch.int32, device=device),
         )
+        if is_gfx95_supported():
+            verify_extras["pool_context_lens_per_req"] = torch.zeros(
+                max_bs, dtype=torch.int32, device=device
+            )
     if is_v2:
         verify_extras["effective_n_per_batch"] = torch.zeros(
             max_bs, dtype=torch.int32, device=device
@@ -899,6 +867,16 @@ def update_kpool_write_plan(
         num_draft_tokens=num_draft_tokens,
         index_page_size=index_page_size,
     )
+
+    if is_verify and plan.pool_context_lens_per_req is not None:
+        bs = write_start.shape[0]
+        torch.add(
+            plan.pool_seqlens_per_q[: bs * num_draft_tokens].view(bs, num_draft_tokens)[
+                :, -1
+            ],
+            num_draft_tokens - 1,
+            out=plan.pool_context_lens_per_req[:bs],
+        )
 
     if (
         is_v2

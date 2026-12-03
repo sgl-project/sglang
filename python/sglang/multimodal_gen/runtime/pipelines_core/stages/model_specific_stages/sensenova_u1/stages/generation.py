@@ -6,6 +6,7 @@ from typing import Any
 
 import torch
 
+from sglang.multimodal_gen import envs
 from sglang.multimodal_gen.configs.sensenova_u1 import (
     DEFAULT_CFG_INTERVAL,
     DEFAULT_CFG_NORM,
@@ -16,6 +17,9 @@ from sglang.multimodal_gen.configs.sensenova_u1 import (
     SENSENOVA_U1_REQUEST_EXTRA_KEY,
 )
 from sglang.multimodal_gen.runtime.disaggregation.roles import RoleType
+from sglang.multimodal_gen.runtime.models.sensenova_u1.neo_unify.generation_graph import (
+    generation_graph,
+)
 from sglang.multimodal_gen.runtime.pipelines_core.schedule_batch import (
     OutputBatch,
     Req,
@@ -59,12 +63,32 @@ class SenseNovaU1GenerationStage(PipelineStage):
         self.model = model
         self.tokenizer = tokenizer
 
+    def _graph_for_batch(self, batch, server_args, options, batch_size):
+        if (
+            not getattr(server_args, "enable_breakable_cuda_graph", False)
+            or server_args.warmup_mode != "server"
+            or batch_size != 1
+            or options.think_mode
+            or batch.sampling_params.quality != "lossless"
+            or batch.sampling_params.enable_cache_dit
+            or envs.SGLANG_CACHE_DIT_ENABLED
+        ):
+            return None
+        get_graph = getattr(
+            self.model.language_model.model, "generation_graph_for_request", None
+        )
+        return get_graph(batch.is_warmup) if get_graph is not None else None
+
+    def drop_breakable_cuda_graphs(self, reason):
+        release = getattr(self.model.language_model.model, "release_cuda_graphs", None)
+        if release is not None:
+            release()
+
     @property
     def role_affinity(self) -> RoleType:
         return RoleType.DENOISER
 
     def forward(self, batch: Req, server_args: ServerArgs) -> OutputBatch:
-        del server_args
         options = SenseNovaU1GenerationOptions.from_batch(batch)
         if int(batch.num_outputs_per_prompt) != 1:
             raise ValueError(
@@ -103,21 +127,28 @@ class SenseNovaU1GenerationStage(PipelineStage):
             )
         seed = seeds[0] if batch_size == 1 else seeds
 
-        out = self.model.t2i_generate(
-            self.tokenizer,
-            batch.prompt,
-            image_size=(int(batch.width), int(batch.height)),
-            cfg_scale=float(batch.guidance_scale),
-            cfg_norm=options.cfg_norm,
-            timestep_shift=options.timestep_shift,
-            enable_timestep_shift=options.enable_timestep_shift,
-            cfg_interval=options.cfg_interval,
-            num_steps=int(batch.num_inference_steps),
-            batch_size=batch_size,
-            t_eps=options.t_eps,
-            think_mode=options.think_mode,
-            seed=seed,
+        graph = self._graph_for_batch(batch, server_args, options, batch_size)
+        token = generation_graph.set(
+            (graph, batch.is_warmup) if graph is not None else None
         )
+        try:
+            out = self.model.t2i_generate(
+                self.tokenizer,
+                batch.prompt,
+                image_size=(int(batch.width), int(batch.height)),
+                cfg_scale=float(batch.guidance_scale),
+                cfg_norm=options.cfg_norm,
+                timestep_shift=options.timestep_shift,
+                enable_timestep_shift=options.enable_timestep_shift,
+                cfg_interval=options.cfg_interval,
+                num_steps=int(batch.num_inference_steps),
+                batch_size=batch_size,
+                t_eps=options.t_eps,
+                think_mode=options.think_mode,
+                seed=seed,
+            )
+        finally:
+            generation_graph.reset(token)
         think_text = None
         if options.think_mode:
             images, think_text = out
