@@ -204,7 +204,6 @@ class TestSchedulerLoRAUnload(CustomTestCase):
     def test_overlap_unload_waits_for_launched_forward(self):
         events = []
         scheduler = Scheduler.__new__(Scheduler)
-        scheduler.enable_overlap = True
         scheduler.forward_stream = object()
         scheduler.schedule_stream = Mock()
         scheduler.schedule_stream.wait_stream.side_effect = lambda stream: (
