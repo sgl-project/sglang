@@ -99,7 +99,7 @@ def test_cake_receives_exact_tail_and_noncontiguous_routing(
         layout="sage2_sm89_sm120",
     )
     out = attention_backend.PreparedSubBlockSageAttention(
-        schedule, mask, softmax_scale=128**-0.5
+        schedule, mask, softmax_scale=128**-0.5, dense=False
     )(operands)
     assert torch.all(out[:, :used] == 3)
     assert torch.count_nonzero(out[:, used:]) == 0
@@ -112,7 +112,7 @@ def test_cake_receives_exact_tail_and_noncontiguous_routing(
 
 def test_subblock_consumer_rejects_an_incompatible_quantized_layout():
     consumer = attention_backend.PreparedSubBlockSageAttention(
-        SimpleNamespace(n_k=4, n_q=4), softmax_scale=128**-0.5
+        SimpleNamespace(n_k=4, n_q=4), softmax_scale=128**-0.5, dense=False
     )
     with pytest.raises(ValueError, match="requires sage2_sm89_sm120"):
         consumer(SimpleNamespace(layout="sage2_sm90"))

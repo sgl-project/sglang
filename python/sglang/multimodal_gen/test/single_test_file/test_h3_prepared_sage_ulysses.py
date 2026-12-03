@@ -8,6 +8,7 @@ This compares fused and unfused glue with the same quantized-operand router;
 it does not establish quality equivalence to BF16 routing or full H3 inference.
 """
 
+import argparse
 from types import SimpleNamespace
 from unittest.mock import patch
 
@@ -31,6 +32,11 @@ def main():
         SubBlockSparseSchedule,
     )
 
+    parser = argparse.ArgumentParser()
+    parser.add_argument(
+        "--dense", action="store_true", help="All-block CAKE warmup path"
+    )
+    args = parser.parse_args()
     local_rank = int(os.environ["LOCAL_RANK"])
     torch.cuda.set_device(local_rank)
     dist.init_process_group("nccl")
@@ -45,11 +51,12 @@ def main():
         min_seq_len=0,
         compute_mode="sage_fp8",
         quantize_before_a2a=True,
+        dense_compute_mode="cake",
     )
     impl = SimpleNamespace(
         schedule=schedule,
         layer_enabled=True,
-        _step_enabled=lambda: True,
+        _step_enabled=lambda: not args.dense,
         softmax_scale=128**-0.5,
     )
     retained = []

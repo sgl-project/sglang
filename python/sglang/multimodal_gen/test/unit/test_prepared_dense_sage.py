@@ -76,8 +76,18 @@ def test_sage_ssa_dense_compute_selection(
         assert result is fallback and len(selected) == 1
 
 
-@pytest.mark.parametrize("dense_mode", ["auto", "bf16", "sage_fp8"])
-def test_subblock_accepts_explicit_dense_compute_mode(monkeypatch, dense_mode):
+@pytest.mark.parametrize(
+    "dense_mode,quantize_before_a2a",
+    [
+        ("auto", False),
+        ("bf16", False),
+        ("sage_fp8", False),
+        ("cake", True),
+    ],
+)
+def test_subblock_accepts_explicit_dense_compute_mode(
+    monkeypatch, dense_mode, quantize_before_a2a
+):
     from sglang.multimodal_gen.runtime import server_args
 
     monkeypatch.setattr(
@@ -87,6 +97,7 @@ def test_subblock_accepts_explicit_dense_compute_mode(monkeypatch, dense_mode):
             attention_backend_config={
                 "compute_mode": "sage_fp8",
                 "dense_compute_mode": dense_mode,
+                "quantize_before_a2a": quantize_before_a2a,
             }
         ),
     )
@@ -167,7 +178,9 @@ def test_prepared_sage_ssa_selects_dense_before_sparse_admission(monkeypatch, ga
     dense_impl = SimpleNamespace(quantize_before_a2a=True)
     impl = SimpleNamespace(
         schedule=SimpleNamespace(
-            quantize_before_a2a=True, min_seq_len=131 if gate == "length" else 0
+            quantize_before_a2a=True,
+            min_seq_len=131 if gate == "length" else 0,
+            dense_compute_mode="auto",
         ),
         layer_enabled=gate != "layer",
         _step_enabled=lambda: gate != "step",
@@ -398,3 +411,62 @@ def test_h3_dispatches_prepared_dense_sage_before_the_native_exchange(
         ulysses_active=True,
     )
     assert result is output and calls == (["prepared"] if enabled else ["native"])
+
+
+def test_dense_cake_uses_all_blocks_without_sparse_routing(monkeypatch):
+    monkeypatch.setenv("SGLANG_DIFFUSION_H3_SAGE_FUSED_PREPOST", "0")
+
+    def unexpected(*args, **kwargs):
+        pytest.fail("Dense CAKE must not perform sparse routing")
+
+    monkeypatch.setattr(
+        subblock, "SubBlockRouter", lambda **kwargs: SimpleNamespace(route=unexpected)
+    )
+    received = []
+
+    def attention(q, k, v, qs, ks, vs, index, topk, **kwargs):
+        received.append(index.clone())
+        assert topk == 2 and kwargs["backend"] == "cake"
+        assert kwargs["q2k_block_nums"] is None
+        kwargs["out"].fill_(3)
+        return kwargs["out"]
+
+    monkeypatch.setattr(subblock, "load_bsa_attn_sm120_blk64_sage_fwd", lambda: attention)
+    operands = SimpleNamespace(
+        layout="sage2_sm89_sm120",
+        q=torch.zeros(1, 128, 2, 128, dtype=torch.int8),
+        k=torch.zeros(1, 128, 2, 128, dtype=torch.int8),
+        v=torch.zeros(1, 128, 2, 128, dtype=torch.float8_e4m3fn),
+        q_scale=torch.ones(1, 2, 4),
+        k_scale=torch.ones(1, 2, 2),
+        v_scale=torch.ones(1, 2, 128),
+        used_sequence=117,
+        logical_sequence=128,
+        input_dtype=torch.bfloat16,
+    )
+    consumer = subblock.PreparedSubBlockSageAttention(
+        SimpleNamespace(n_k=4, n_q=4), softmax_scale=0.125, dense=True
+    )
+    output = consumer(operands)
+    assert torch.all(output[:, :117] == 3) and not output[:, 117:].count_nonzero()
+    torch.testing.assert_close(
+        received[0][0, 0], torch.tensor([[0, 1], [0, 1]], dtype=torch.int32)
+    )
+
+
+def test_dense_cake_requires_prepared_qkv(monkeypatch):
+    from sglang.multimodal_gen.runtime import server_args
+
+    monkeypatch.setattr(
+        server_args,
+        "get_global_server_args",
+        lambda: SimpleNamespace(
+            attention_backend_config=dict(
+                compute_mode="sage_fp8",
+                quantize_before_a2a=False,
+                dense_compute_mode="cake",
+            )
+        ),
+    )
+    with pytest.raises(ValueError, match="requires prepared Sage QKV"):
+        SubBlockSparseSchedule.from_server_args()

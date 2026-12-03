@@ -159,8 +159,8 @@ def _output_fused(attn: torch.Tensor, out: torch.Tensor, operands: UlyssesQKV) -
 class PreparedSubBlockSageAttention:
     """Compose layout packing, routing, CAKE forward and output writeback.
 
+    Dense routing selects every key block without invoking the sparse router.
     Sparse routing and output writeback each have fused/unfused implementations.
-    Dense indices are also used for non-video/mixed query blocks.
     """
 
     def __init__(
@@ -169,10 +169,12 @@ class PreparedSubBlockSageAttention:
         query_block_mask=None,
         *,
         softmax_scale: float,
+        dense: bool,
     ):
         self.schedule = schedule
         self._softmax_scale = softmax_scale
         self.query_block_mask = query_block_mask
+        self._dense = dense
         self.router = SubBlockRouter(n_k=schedule.n_k, n_q=schedule.n_q)
         self._fused_prepost = (
             os.environ.get("SGLANG_DIFFUSION_H3_SAGE_FUSED_PREPOST", "1") != "0"
@@ -256,7 +258,9 @@ class PreparedSubBlockSageAttention:
         out = torch.empty_like(q_int8, dtype=output_dtype)
         fused = self._fused_prepost and q_int8.is_cuda
         packed = _pack_fused(operands) if fused else _pack_unfused(operands)
-        if fused:
+        if self._dense:
+            selection = _route_dense(packed.q_bhsd)
+        elif fused:
             selection = self._route_fused(operands)
         else:
             selection = self._route_unfused(packed)
@@ -289,11 +293,12 @@ def prepared_subblock_sage_attention_forward(
     """
     if not impl.schedule.quantize_before_a2a:
         return None
-    if (
+    dense = (
         not impl.layer_enabled
         or not impl._step_enabled()
         or max_seqlen < impl.schedule.min_seq_len
-    ):
+    )
+    if dense and impl.schedule.dense_compute_mode != "cake":
         dense_impl = getattr(impl, "dense_impl", None)
         if not getattr(dense_impl, "quantize_before_a2a", False):
             return None
@@ -340,7 +345,7 @@ def prepared_subblock_sage_attention_forward(
             "Prepared SubBlock Sage declined: routing metadata exceeds per-call limit"
         )
         return None
-    if (
+    if not dense and (
         query_block_mask is None
         or query_block_mask.numel() != (used + BLOCK - 1) // BLOCK
     ):
@@ -348,7 +353,10 @@ def prepared_subblock_sage_attention_forward(
             "H3 prepared Sage QKV requires the live sparse query-block mask"
         )
     attention = PreparedSubBlockSageAttention(
-        impl.schedule, query_block_mask, softmax_scale=impl.softmax_scale
+        impl.schedule,
+        query_block_mask,
+        softmax_scale=impl.softmax_scale,
+        dense=dense,
     )
     result = sage_ulysses.prepared_sage_ulysses_forward(
         query,
