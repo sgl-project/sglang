@@ -7,10 +7,14 @@ per-token int8 activations) and blockwise (BlockInt8LinearMethod,
 """
 
 import unittest
+from unittest.mock import patch
 
 import torch
 
+import sglang.srt.layers.quantization.int8_utils as int8_utils_mod
+from sglang.kernels.ops.gemm.int8_kernel import w8a8_block_int8_matmul
 from sglang.srt.layers.quantization.blockwise_int8 import BlockInt8Config
+from sglang.srt.layers.quantization.int8_utils import apply_w8a8_block_int8_linear
 from sglang.srt.layers.quantization.w8a8_int8 import W8A8Int8Config
 from sglang.srt.utils import get_device_sm
 from sglang.test.ci.ci_register import register_cuda_ci
@@ -120,6 +124,95 @@ class TestBlockInt8Linear(_Int8LinearCheck):
 
     def test_block(self):
         self._check(BLOCK_SHAPES, self._build_layer)
+
+    def test_fused_bias_epilogue_and_empty_m(self):
+        device = torch.device("cuda")
+        torch.manual_seed(3)
+        block_size = [128, 128]
+        n, k = 384, 512
+        w_fp = torch.randn((n, k), device=device, dtype=torch.bfloat16) / 8
+        w_int8, w_scale, w_deq = _quantize_int8_block(w_fp)
+
+        empty_x = torch.empty((0, k), device=device, dtype=torch.bfloat16)
+        empty_bias = torch.randn((n,), device=device, dtype=torch.bfloat16)
+        out_empty = apply_w8a8_block_int8_linear(
+            empty_x, w_int8, block_size, w_scale, bias=empty_bias
+        )
+        self.assertEqual(tuple(out_empty.shape), (0, n))
+        self.assertEqual(out_empty.dtype, torch.bfloat16)
+
+        for dtype in (torch.bfloat16, torch.float16):
+            for bias_dtype in (dtype, torch.float32):
+                for m_shape in ((1, k), (5, k), (17, k), (2, 3, k), (64, k)):
+                    with self.subTest(
+                        dtype=dtype, bias_dtype=bias_dtype, m_shape=m_shape
+                    ):
+                        x = torch.randn(m_shape, device=device, dtype=dtype) / 8
+                        bias = torch.randn((n,), device=device, dtype=bias_dtype)
+                        out = apply_w8a8_block_int8_linear(
+                            x, w_int8, block_size, w_scale, bias=bias
+                        )
+                        ref = (
+                            x.reshape(-1, k).float() @ w_deq.T + bias.float()[None, :]
+                        ).reshape(*m_shape[:-1], n)
+                        self.assertEqual(out.dtype, dtype)
+                        torch.testing.assert_close(
+                            out.float(), ref, rtol=5e-2, atol=1e-1
+                        )
+
+    def test_quant_dispatch_alignment_and_fallback(self):
+        device = torch.device("cuda")
+        torch.manual_seed(9)
+        block_size = [128, 128]
+        n, k = 256, 256
+        w_fp = torch.randn((n, k), device=device, dtype=torch.bfloat16) / 8
+        w_int8, w_scale, w_deq = _quantize_int8_block(w_fp)
+
+        # Aligned 32B input -> takes fast sglang_per_token_group_quant_int8.
+        x_aligned = torch.randn((8, k), device=device, dtype=torch.bfloat16) / 8
+        self.assertEqual(x_aligned.data_ptr() % 32, 0)
+        with patch.object(
+            int8_utils_mod,
+            "per_token_group_quant_int8",
+            side_effect=AssertionError("expected fast group quant"),
+        ):
+            out_fast = apply_w8a8_block_int8_linear(
+                x_aligned, w_int8, block_size, w_scale
+            )
+        ref = x_aligned.float() @ w_deq.T
+        torch.testing.assert_close(out_fast.float(), ref, rtol=5e-2, atol=1e-1)
+
+        # 2B-shifted view -> falls back to Triton group quant.
+        buf = torch.randn((8 * k + 16,), device=device, dtype=torch.bfloat16) / 8
+        shift = 1 if (buf[1:].data_ptr() % 32 != 0) else 2
+        x_unaligned = buf[shift : shift + 8 * k].view(8, k)
+        self.assertNotEqual(x_unaligned.data_ptr() % 32, 0)
+        with patch.object(
+            int8_utils_mod,
+            "sglang_per_token_group_quant_int8",
+            side_effect=AssertionError("expected Triton fallback on unaligned ptr"),
+        ):
+            out_fallback = apply_w8a8_block_int8_linear(
+                x_unaligned, w_int8, block_size, w_scale
+            )
+        ref_u = x_unaligned.float() @ w_deq.T
+        torch.testing.assert_close(out_fallback.float(), ref_u, rtol=5e-2, atol=1e-1)
+
+        # Direct w8a8_block_int8_matmul matches with and without fused bias.
+        xq, xs = int8_utils_mod.per_token_group_quant_int8(x_aligned, block_size[1])
+        bias = torch.randn((n,), device=device, dtype=torch.bfloat16)
+        c_no_bias = w8a8_block_int8_matmul(
+            xq, w_int8, xs, w_scale, block_size, output_dtype=torch.bfloat16
+        )
+        c_fused = w8a8_block_int8_matmul(
+            xq, w_int8, xs, w_scale, block_size, output_dtype=torch.bfloat16, bias=bias
+        )
+        torch.testing.assert_close(
+            c_fused.float(),
+            c_no_bias.float() + bias.float()[None, :],
+            rtol=2e-2,
+            atol=2e-2,
+        )
 
 
 if __name__ == "__main__":

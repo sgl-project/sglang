@@ -21,6 +21,7 @@ def _w8a8_block_int8_matmul(
     C,
     As,
     Bs,
+    bias_ptr,
     # Shape for matmul
     M,
     N,
@@ -44,6 +45,7 @@ def _w8a8_block_int8_matmul(
     BLOCK_SIZE_N: tl.constexpr,
     BLOCK_SIZE_K: tl.constexpr,
     GROUP_SIZE_M: tl.constexpr,
+    HAS_BIAS: tl.constexpr = False,
     USE_INT64_OFFSETS: tl.constexpr = False,
 ):
     """Triton-accelerated function used to perform linear operations (dot
@@ -88,6 +90,11 @@ def _w8a8_block_int8_matmul(
         a_ptrs += BLOCK_SIZE_K * stride_ak
         b_ptrs += BLOCK_SIZE_K * stride_bk
 
+    offs_cn = pid_n * BLOCK_SIZE_N + tl.arange(0, BLOCK_SIZE_N)
+    if HAS_BIAS:
+        bias = tl.load(bias_ptr + offs_cn, mask=offs_cn < N, other=0.0).to(tl.float32)
+        accumulator += bias[None, :]
+
     if C.dtype.element_ty == tl.bfloat16:
         c = accumulator.to(tl.bfloat16)
     elif C.dtype.element_ty == tl.float16:
@@ -98,7 +105,6 @@ def _w8a8_block_int8_matmul(
     offs_cm = pid_m * BLOCK_SIZE_M + tl.arange(0, BLOCK_SIZE_M)
     if USE_INT64_OFFSETS:
         offs_cm = offs_cm.to(tl.int64)
-    offs_cn = pid_n * BLOCK_SIZE_N + tl.arange(0, BLOCK_SIZE_N)
     c_ptrs = C + stride_cm * offs_cm[:, None] + stride_cn * offs_cn[None, :]
     c_mask = (offs_cm[:, None] < M) & (offs_cn[None, :] < N)
     tl.store(c_ptrs, c, mask=c_mask)
@@ -153,6 +159,7 @@ def w8a8_block_int8_matmul(
     Bs: torch.Tensor,
     block_size: List[int],
     output_dtype: torch.dtype = torch.float16,
+    bias: Optional[torch.Tensor] = None,
 ) -> torch.Tensor:
     """This function performs matrix multiplication with block-wise quantization.
 
@@ -185,6 +192,12 @@ def w8a8_block_int8_matmul(
 
     C_shape = A.shape[:-1] + (N,)
     C = A.new_empty(C_shape, dtype=output_dtype)
+    if M == 0:
+        return C
+
+    has_bias = bias is not None
+    if has_bias:
+        assert bias.ndim == 1 and bias.shape[0] == N and bias.is_contiguous()
 
     configs = get_w8a8_block_int8_configs(N, K, block_size[0], block_size[1])
     if configs:
@@ -194,11 +207,13 @@ def w8a8_block_int8_matmul(
     else:
         # Default config
         # Block-wise quant: BLOCK_SIZE_K must be divisible by block_size[1]
+        block_m = 16 if M <= 16 else (32 if M <= 32 else 64)
+        group_m = 8 if M <= 32 else 32
         config = {
-            "BLOCK_SIZE_M": 64,
+            "BLOCK_SIZE_M": block_m,
             "BLOCK_SIZE_N": block_size[0],
             "BLOCK_SIZE_K": block_size[1],
-            "GROUP_SIZE_M": 32,
+            "GROUP_SIZE_M": group_m,
             "num_warps": 4,
             "num_stages": 3,
         }
@@ -214,6 +229,7 @@ def w8a8_block_int8_matmul(
         C,
         As,
         Bs,
+        bias if has_bias else C,
         M,
         N,
         K,
@@ -230,6 +246,7 @@ def w8a8_block_int8_matmul(
         Bs.stride(1),
         Bs.stride(0),
         **config,
+        HAS_BIAS=has_bias,
         USE_INT64_OFFSETS=max(A.numel(), C.numel()) >= 2**31,
     )
 
