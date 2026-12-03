@@ -238,6 +238,7 @@ class TestOutputRankHostCache(CustomTestCase):
                     features=SimpleNamespace(
                         routed_experts_encoding="base64_int32",
                         enable_replay_routed_experts_on_retraction=False,
+                        enable_routed_experts_forcing=False,
                     )
                 ),
             ),

@@ -350,6 +350,10 @@ from sglang.srt.speculative.uno_validation import validate_uno_request
 from sglang.srt.state_capturer import routed_experts_replay
 from sglang.srt.state_capturer.indexer_topk import destroy_global_indexer_capturer
 from sglang.srt.state_capturer.routed_experts import destroy_global_experts_capturer
+from sglang.srt.state_capturer.routed_experts_forcing import (
+    admit_forcing_request,
+    get_global_routed_experts_forcing,
+)
 from sglang.srt.utils import (
     DynamicGradMode,
     configure_gc_logger,
@@ -1959,6 +1963,8 @@ class Scheduler(
             "max_req_input_len": self.max_req_input_len,
             "startup_time": self.startup_time,
         }
+        if (forcing := get_global_routed_experts_forcing()) is not None:
+            result_dict["routed_experts_forcing"] = forcing.capability()
 
         result_dict["hicache_object_layout"] = self._hicache_l3_layout()
 
@@ -3341,6 +3347,14 @@ class Scheduler(
                 self._add_request_to_queue(req)
                 return
 
+        if recv_req.routed_experts_session_key is not None:
+            error_msg = admit_forcing_request(
+                req, key=recv_req.routed_experts_session_key
+            )
+            if error_msg is not None:
+                self._abort_unadmitted_request(req, error_msg)
+                return
+
         if get_parallel().pp_rank == 0 and getattr(
             self.tree_cache.cache_controller, "pp_prefetch_command_group", None
         ):
@@ -3538,6 +3552,15 @@ class Scheduler(
         logger.error(f"{error_msg}, {req.rid=}")
         req.time_stats.trace_ctx.abort(abort_info={"reason": error_msg})
         prepare_abort(req, error_msg, status_code=HTTPStatus.BAD_REQUEST)
+        self.output_streamer.stream_output([req], req.return_logprob)
+
+    def _abort_unadmitted_request(self, req: Req, error_msg: str) -> None:
+        """Finish a request before it is queued, without running the model: a
+        graceful abort that returns finish_reason "abort" and the request's
+        meta_info, not an HTTP error."""
+        self._release_aborted_request(req)
+        req.time_stats.trace_ctx.abort(abort_info={"reason": error_msg})
+        prepare_abort(req, error_msg, status_code=None)
         self.output_streamer.stream_output([req], req.return_logprob)
 
     def _set_or_validate_priority(self, req: Req) -> bool:

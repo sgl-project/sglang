@@ -182,6 +182,18 @@ class ExecFeatures(msgspec.Struct):
         "flashinfer_trtllm_routed; rejected at startup with --tp-size above 1, DP "
         "attention, speculative decoding, PD disaggregation or hierarchical cache.",
     ] = False
+    enable_routed_experts_forcing: A[
+        bool,
+        "Reuse a session's first-computed routed experts when the engine recomputes "
+        "its tokens (see the routed_experts_session_key request field). Requires "
+        "--enable-replay-routed-experts-on-retraction, whose limits apply.",
+    ] = False
+    routed_experts_forcing_max_tokens: A[
+        int,
+        "Maximum tokens of held routed experts, kept as that many extra rows of the "
+        "routed-experts host cache; the least recently used sessions are evicted "
+        "first.",
+    ] = 4_000_000
     enable_return_indexer_topk: A[
         bool,
         "Enable returning indexer topk indices of layers with indexer with "

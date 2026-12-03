@@ -670,6 +670,8 @@ class Resources(_FlagGroupBase):
     # Set under --enable-replay-routed-experts-on-retraction
     # (state_capturer.routed_experts_replay_forward).
     routed_experts_replay: Any = None
+    # Routed-experts forcing (state_capturer.routed_experts_forcing), when on.
+    routed_experts_forcing: Any = None
     # The shared TCPStore created during distributed initialization.
     tcp_store: Any = None
     # Trace verbosity; the accessor seeds it lazily from SGLANG_TRACE_LEVEL.

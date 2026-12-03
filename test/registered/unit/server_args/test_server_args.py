@@ -4208,6 +4208,36 @@ class TestReplayRoutedExpertsOnRetractionArgs(CustomTestCase):
                     self._check(**overrides)
 
 
+class TestRoutedExpertsForcingArgs(CustomTestCase):
+    def _check(self, **overrides):
+        args = ServerArgs(model_path="dummy")
+        args.enable_routed_experts_forcing = True
+        args.enable_replay_routed_experts_on_retraction = True
+        for key, value in overrides.items():
+            setattr(args, key, value)
+        validation_hook.check_routed_experts_forcing_server_args(args)
+
+    def test_supported_options_start(self):
+        self._check()
+        self._check(
+            enable_routed_experts_forcing=False,
+            enable_replay_routed_experts_on_retraction=False,
+        )
+
+    def test_conflicts_are_refused(self):
+        conflicts = [
+            (
+                "requires --enable-replay-routed-experts-on-retraction",
+                {"enable_replay_routed_experts_on_retraction": False},
+            ),
+            ("--enable-return-indexer-topk", {"enable_return_indexer_topk": True}),
+        ]
+        for conflict, overrides in conflicts:
+            with self.subTest(**overrides):
+                with self.assertRaisesRegex(ValueError, conflict):
+                    self._check(**overrides)
+
+
 class TestKvCacheShardingCompatibility(CustomTestCase):
     def setUp(self):
         super().setUp()
