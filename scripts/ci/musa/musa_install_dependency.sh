@@ -55,28 +55,29 @@ if [ "${GITHUB_ACTIONS:-}" = "true" ]; then
     echo "Using task-local Python user base: ${PYTHONUSERBASE}"
 fi
 
+if [ -z "${TORCH_EXTENSIONS_DIR:-}" ]; then
+    if [ -n "${PYTHONUSERBASE:-}" ]; then
+        TORCH_EXTENSIONS_DIR="${PYTHONUSERBASE}/torch_extensions"
+    else
+        TORCH_EXTENSIONS_DIR="${HOME}/.cache/torch_extensions"
+    fi
+fi
+export TORCH_EXTENSIONS_DIR
+mkdir -p "$TORCH_EXTENSIONS_DIR"
+if [ -n "${GITHUB_ENV:-}" ]; then
+    echo "TORCH_EXTENSIONS_DIR=${TORCH_EXTENSIONS_DIR}" >> "$GITHUB_ENV"
+fi
+
 # torchada has an unpinned Torch dependency. Installing it from the public
 # index before the MUSA wheel bundle can pull CUDA Torch and CUDA Triton.
 "${PIP_INSTALL[@]}" --upgrade pip "$MUSA_PACKAGING_SPEC" "$MUSA_SETUPTOOLS_SPEC" --user
 
-echo "Checking stale torchada extension locks..."
-active_torchada_builds="$(
-    pgrep -af '(^|[[:space:]/])(mcc|ninja)([[:space:]]|$)|torchada_cpp_ops' 2>/dev/null \
-        | awk -v self="$$" '$1 != self'
-)" || true
-if [ -n "$active_torchada_builds" ]; then
-    echo "$active_torchada_builds"
-    echo "::error::Active torchada extension build detected; refusing to remove lock files"
-    exit 1
-fi
-torch_extensions_dir="${HOME}/.cache/torch_extensions"
-if [ -d "$torch_extensions_dir" ]; then
-    find "$torch_extensions_dir" \
-        -path '*/torchada_cpp_ops/lock' \
-        -type f \
-        -print \
-        -delete
-fi
+echo "Removing stale locks from job-local torch extension cache: ${TORCH_EXTENSIONS_DIR}"
+find "$TORCH_EXTENSIONS_DIR" \
+    -path '*/torchada_cpp_ops/lock' \
+    -type f \
+    -print \
+    -delete
 
 WHL_DIR="${WHL_DIR:-/sglang-checkout/whl}"
 MUSA_TRITON_WHEEL=""
