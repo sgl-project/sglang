@@ -77,6 +77,11 @@ class RadixAttention(nn.Module):
         prefix: str = "",
         use_prefill_attention_wrapper: bool = True,
         graph_layer_id: Optional[int] = None,
+        out_dtype: Optional[torch.dtype] = None,
+        num_splits: Optional[int] = None,
+        pack_gqa: Optional[bool] = None,
+        window_anchor_at_start: bool = False,
+        strided_lse: bool = False,
     ):
         super().__init__()
         self.tp_q_head_num = num_heads
@@ -86,6 +91,11 @@ class RadixAttention(nn.Module):
         self.qk_head_dim = head_dim
         self.v_head_dim = v_head_dim if v_head_dim != -1 else head_dim
         self.scaling = scaling
+        self.out_dtype = out_dtype
+        self.num_splits = num_splits
+        self.pack_gqa = pack_gqa
+        self.window_anchor_at_start = window_anchor_at_start
+        self.strided_lse = strided_lse
         self.layer_id = layer_id
         self._graph_layer_id = graph_layer_id
         self.logit_cap = logit_cap
@@ -178,7 +188,7 @@ class RadixAttention(nn.Module):
             if return_lse:
                 return output.view(-1, self.tp_q_head_num, self.v_head_dim), lse
             return output
-        real_num_tokens = padded_extend_real_tokens(q, forward_batch)
+        real_num_tokens = padded_extend_real_tokens(q.shape[0], forward_batch)
         if real_num_tokens is not None:
             return _attention_on_real_rows(
                 self,

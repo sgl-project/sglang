@@ -45,6 +45,7 @@ from sglang.srt.layers.attention.mqa_logits_utils import (
     mqa_logits_rows_per_chunk,
 )
 from sglang.srt.layers.linear import ReplicatedLinear
+from sglang.srt.layers.utils.common import add_prefix
 from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.model_executor.runner_backend_utils.breakable_cuda_graph.context import (
     is_in_breakable_cuda_graph,
@@ -58,7 +59,7 @@ from sglang.srt.runtime_context import (
     get_platform,
 )
 from sglang.srt.state_capturer.indexer_topk import get_global_indexer_capturer
-from sglang.srt.utils import add_prefix, is_cuda, is_hip, is_xpu
+from sglang.srt.utils import is_cuda, is_hip, is_xpu
 
 if TYPE_CHECKING:
     from sglang.srt.layers.attention.base_attn_backend import AttentionBackend
@@ -432,7 +433,7 @@ def topk_transform_flashinfer_fused(
 
     flashinfer.top_k_page_table_transform(
         scores,
-        page_tables.contiguous(),
+        page_tables,
         seq_lens.contiguous(),
         out_page_indices.shape[1],
         deterministic=envs.SGLANG_DSA_TOPK_FLASHINFER_DETERMINISTIC.get(),
@@ -464,62 +465,9 @@ def topk_transform_paged_bf16(
     )
 
 
-def topk_transform_paged_from_metadata(
-    logits: torch.Tensor,
-    metadata,
-    page_indices: torch.Tensor,
-    raw_indices: Optional[torch.Tensor] = None,
-    *,
-    rows: Optional[slice] = None,
-    topk_metadata: Optional[torch.Tensor] = None,
-) -> None:
-    """Pool slots into ``page_indices`` (``-1`` past the valid count) and, when given,
-    positions into ``raw_indices``; ``metadata`` is a ``PagedIndexerMetadata``."""
-    if rows is None:
-        seq_lens = metadata.compressed_seq_lens
-        page_table = metadata.page_table
-        out_page_indices = page_indices
-        out_raw_indices = raw_indices
-    else:
-        seq_lens = metadata.compressed_seq_lens[rows]
-        page_table = metadata.page_table[rows]
-        out_page_indices = page_indices[rows]
-        out_raw_indices = raw_indices[rows] if raw_indices is not None else None
-    if logits.dtype == torch.bfloat16:
-        assert out_raw_indices is None
-        topk_transform_paged_bf16(
-            logits,
-            seq_lens,
-            page_table,
-            out_page_indices,
-            metadata.compressed_page_size,
-        )
-        return
-    if metadata.use_topk_v2:
-        topk_transform_paged_v2(
-            logits,
-            seq_lens,
-            page_table,
-            out_page_indices,
-            metadata.compressed_page_size,
-            metadata.topk_metadata if topk_metadata is None else topk_metadata,
-            out_raw_indices,
-        )
-    else:
-        topk_transform_paged(
-            logits,
-            seq_lens,
-            page_table,
-            out_page_indices,
-            metadata.compressed_page_size,
-            out_raw_indices,
-        )
-
-
 class C4IndexerBackendMixin:
     def __init__(self):
         super().__init__()
-        self.debug_use_external_c4_sparse_indices: bool = False
         self.dsa_topk_backend: DSATopKBackend = DSATopKBackend.SGL_KERNEL
         self.flashinfer_topk_transform: Callable[..., None] = (
             topk_transform_flashinfer_fused
@@ -623,7 +571,6 @@ class C4IndexerBackendMixin:
         if (
             c4_indexer.use_fp4_indexer
             or envs.SGLANG_OPT_USE_TILELANG_INDEXER.get()
-            or envs.SGLANG_OPT_USE_AITER_INDEXER.get()
             or envs.SGLANG_FP8_PAGED_MQA_LOGITS_TORCH.get()
         ):
             return False
@@ -863,7 +810,7 @@ class C4IndexerBackendMixin:
             from sglang.kernels.ops.attention.dsa.tilelang_kernel import (
                 tilelang_fp8_paged_mqa_logits as fn,
             )
-        elif envs.SGLANG_OPT_USE_AITER_INDEXER.get():
+        elif is_hip():
             fn = _aiter_fp8_paged_mqa_logits
         elif envs.SGLANG_FP8_PAGED_MQA_LOGITS_TORCH.get():
             if get_platform().is_sm120:
@@ -900,7 +847,7 @@ class C4IndexerBackendMixin:
         _use_tilelang = (
             envs.SGLANG_OPT_USE_TILELANG_INDEXER.get() and not use_fp4_indexer
         )
-        _use_aiter = envs.SGLANG_OPT_USE_AITER_INDEXER.get() and not use_fp4_indexer
+        _use_aiter = is_hip() and not use_fp4_indexer
         _use_torch_fn = (
             envs.SGLANG_FP8_PAGED_MQA_LOGITS_TORCH.get() and not use_fp4_indexer
         )
@@ -922,8 +869,6 @@ class C4IndexerBackendMixin:
                 c4_seq_lens=c4_seq_lens,
                 query_rows=query_rows,
             )
-        if self.debug_use_external_c4_sparse_indices:
-            return
 
         indexer_capturer = get_global_indexer_capturer()
         capture_enabled = indexer_capturer is not None

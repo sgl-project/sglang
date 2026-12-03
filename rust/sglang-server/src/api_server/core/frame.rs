@@ -33,6 +33,12 @@ pub(crate) struct CoreOutput {
     /// The launch weight version, which frames report until a terminal one's
     /// spans name the last; stamped by the core call.
     pub(crate) weight_version: Option<Arc<str>>,
+    /// This listener's data-parallel rank, `None` without data parallelism;
+    /// stamped by the core call.
+    pub(crate) dp_rank: Option<u32>,
+    /// The prompt's final token ids, when the request asked for them;
+    /// stamped by the core call.
+    pub(crate) prompt_token_ids: Option<Arc<[i64]>>,
     pub(crate) text: String,
     pub(crate) completion_tokens: u64,
     pub(crate) stop_token_trimmed: bool,
@@ -60,6 +66,8 @@ impl From<ChunkEvent> for CoreOutput {
             cached_tokens,
             reasoning_tokens,
             weight_version: None,
+            dp_rank: None,
+            prompt_token_ids: None,
             text,
             completion_tokens,
             stop_token_trimmed,
@@ -85,21 +93,62 @@ impl CoreOutput {
     /// cumulative result, so the fold itself lives at their shared semantic
     /// boundary rather than in either wire adapter.
     pub(crate) fn append_delta(&mut self, delta: &Self) {
-        self.text.push_str(&delta.text);
-        self.token_ids.extend_from_slice(&delta.token_ids);
+        self.fold(DeltaFields {
+            text: &delta.text,
+            token_ids: &delta.token_ids,
+            finish_reason: delta.finish_reason.as_ref(),
+            prompt_tokens: delta.prompt_tokens,
+            cached_tokens: delta.cached_tokens,
+            reasoning_tokens: delta.reasoning_tokens,
+            weight_version: delta.weight_version.as_ref(),
+            dp_rank: delta.dp_rank,
+            prompt_token_ids: delta.prompt_token_ids.as_ref(),
+            completion_tokens: delta.completion_tokens,
+            stop_token_trimmed: delta.stop_token_trimmed,
+            extras: delta.extras.as_deref(),
+        });
+    }
+
+    /// [`Self::append_delta`] of a runtime chunk as converted and stamped
+    /// with the listener's `dp_rank` (it carries no weight version or prompt
+    /// ids), read in place instead of copied first.
+    pub(crate) fn append_chunk(&mut self, chunk: &ChunkEvent, dp_rank: Option<u32>) {
+        self.fold(DeltaFields {
+            text: &chunk.text,
+            token_ids: &chunk.token_ids,
+            finish_reason: chunk.finish_reason.as_ref(),
+            prompt_tokens: chunk.prompt_tokens,
+            cached_tokens: chunk.cached_tokens,
+            reasoning_tokens: chunk.reasoning_tokens,
+            weight_version: None,
+            dp_rank,
+            prompt_token_ids: None,
+            completion_tokens: chunk.completion_tokens,
+            stop_token_trimmed: chunk.stop_token_trimmed,
+            extras: chunk.extras.as_deref(),
+        });
+    }
+
+    fn fold(&mut self, delta: DeltaFields<'_>) {
+        self.text.push_str(delta.text);
+        self.token_ids.extend_from_slice(delta.token_ids);
         self.completion_tokens += delta.completion_tokens;
         self.prompt_tokens = delta.prompt_tokens;
         self.cached_tokens = delta.cached_tokens;
         self.reasoning_tokens = delta.reasoning_tokens;
-        if delta.finish_reason.is_some() {
-            self.finish_reason = delta.finish_reason.clone();
+        self.dp_rank = delta.dp_rank;
+        if let Some(finish_reason) = delta.finish_reason {
+            self.finish_reason = Some(finish_reason.clone());
             self.stop_token_trimmed = delta.stop_token_trimmed;
         }
-        if delta.weight_version.is_some() {
-            self.weight_version = delta.weight_version.clone();
+        if let Some(weight_version) = delta.weight_version {
+            self.weight_version = Some(weight_version.clone());
+        }
+        if let Some(prompt_token_ids) = delta.prompt_token_ids {
+            self.prompt_token_ids = Some(prompt_token_ids.clone());
         }
 
-        let Some(delta_extras) = delta.extras.as_deref() else {
+        let Some(delta_extras) = delta.extras else {
             return;
         };
         let extras = self
@@ -147,11 +196,14 @@ impl CoreOutput {
             extras.in_lp_idx = delta_extras.in_lp_idx.clone();
             extras.in_lp_txt = delta_extras.in_lp_txt.clone();
         }
+        // The values, ids and weights are slices of the frame: cloning them
+        // copies no elements.
         if !delta_extras.in_top_lens.is_empty() {
             extras.in_top_val = delta_extras.in_top_val.clone();
             extras.in_top_idx = delta_extras.in_top_idx.clone();
             extras.in_top_lens = delta_extras.in_top_lens.clone();
             extras.in_top_txt = delta_extras.in_top_txt.clone();
+            extras.in_top_weights = delta_extras.in_top_weights.clone();
         }
         if !delta_extras.in_tid_lens.is_empty() {
             extras.in_tid_val = delta_extras.in_tid_val.clone();
@@ -205,6 +257,23 @@ impl CoreOutput {
         }
         self
     }
+}
+
+/// What [`CoreOutput::append_delta`] reads of a delta, borrowed from either
+/// a [`CoreOutput`] or a [`ChunkEvent`].
+struct DeltaFields<'a> {
+    text: &'a str,
+    token_ids: &'a [i64],
+    finish_reason: Option<&'a FinishReason>,
+    prompt_tokens: u32,
+    cached_tokens: u32,
+    reasoning_tokens: u64,
+    weight_version: Option<&'a Arc<str>>,
+    dp_rank: Option<u32>,
+    prompt_token_ids: Option<&'a Arc<[i64]>>,
+    completion_tokens: u64,
+    stop_token_trimmed: bool,
+    extras: Option<&'a ChunkExtras>,
 }
 
 /// Semantic result of a deep core health check.
@@ -280,12 +349,15 @@ impl CoreOutput {
         api::GenerateResponse {
             text: self.text,
             meta_info,
-            // Omitted while empty (a text-only frame).
-            output_ids: (!self.token_ids.is_empty()).then_some(api::TokenIds {
+            // Always present, as in Python's output dict: an empty list on a
+            // frame without tokens (a zero-token finish, a text-only delta).
+            output_ids: Some(api::TokenIds {
                 ids: self.token_ids,
             }),
             index,
-            prompt_token_ids: None,
+            prompt_token_ids: self
+                .prompt_token_ids
+                .map(|ids| api::TokenIds { ids: ids.to_vec() }),
         }
     }
 
@@ -306,6 +378,7 @@ impl CoreOutput {
                 .and_then(|extras| extras.cached_tokens_details.clone())
                 .or_else(|| CachedTokensDetails::on_device(self.cached_tokens))
                 .map(cached_tokens_details),
+            dp_rank: self.dp_rank,
             ..Default::default()
         };
         let Some(extras) = self.extras.as_deref() else {
@@ -338,32 +411,32 @@ impl CoreOutput {
         }
         if !extras.out_top_lens.is_empty() {
             meta.output_top_logprobs = ragged_logprob_rows(
-                &extras.out_top_val,
-                &extras.out_top_idx,
+                |j| extras.out_top_val.get(j).copied(),
+                |j| extras.out_top_idx.get(j).copied(),
                 &extras.out_top_lens,
                 opt_texts(&extras.out_top_txt),
             );
         }
         if !extras.in_top_lens.is_empty() {
             meta.input_top_logprobs = ragged_logprob_rows(
-                &extras.in_top_val,
-                &extras.in_top_idx,
+                |j| extras.in_top_val.get(j),
+                |j| extras.in_top_idx.get(j),
                 &extras.in_top_lens,
                 opt_texts(&extras.in_top_txt),
             );
         }
         if !extras.out_tid_lens.is_empty() {
             meta.output_token_ids_logprobs = ragged_logprob_rows(
-                &extras.out_tid_val,
-                &extras.out_tid_idx,
+                |j| extras.out_tid_val.get(j).copied(),
+                |j| extras.out_tid_idx.get(j).copied(),
                 &extras.out_tid_lens,
                 opt_texts(&extras.out_tid_txt),
             );
         }
         if !extras.in_tid_lens.is_empty() {
             meta.input_token_ids_logprobs = ragged_logprob_rows(
-                &extras.in_tid_val,
-                &extras.in_tid_idx,
+                |j| extras.in_tid_val.get(j).copied(),
+                |j| extras.in_tid_idx.get(j).copied(),
                 &extras.in_tid_lens,
                 opt_texts(&extras.in_tid_txt),
             );
@@ -434,10 +507,10 @@ fn logprob_entries(
 }
 
 /// Ragged top-k / requested-token rows: one per position, null where that
-/// position's length is zero.
+/// position's length is zero. `value(j)` and `token_id(j)` read entry `j`.
 fn ragged_logprob_rows(
-    values: &[f32],
-    token_ids: &[i32],
+    value: impl Fn(usize) -> Option<f32>,
+    token_id: impl Fn(usize) -> Option<i32>,
     lengths: &[u32],
     texts: Option<&[String]>,
 ) -> Vec<api::NullableTopLogprobs> {
@@ -451,8 +524,8 @@ fn ragged_logprob_rows(
             let entries = (offset..offset + length)
                 .filter_map(|j| {
                     Some(logprob_entry(
-                        *values.get(j)?,
-                        *token_ids.get(j)?,
+                        value(j)?,
+                        token_id(j)?,
                         texts.and_then(|texts| texts.get(j)),
                     ))
                 })
@@ -490,9 +563,15 @@ fn finish_reason(reason: &FinishReason) -> api::FinishReason {
         FinishReason::Known(FinishKind::Stop { matched }) => Kind::Stop(api::FinishStop {
             matched: matched.as_ref().map(matched_value),
         }),
-        FinishReason::Known(FinishKind::Length { length }) => {
-            Kind::Length(api::FinishLength { length: *length })
-        }
+        FinishReason::Known(FinishKind::Length {
+            length,
+            ignored_stop,
+        }) => Kind::Length(api::FinishLength {
+            length: *length,
+            ignored_stop: ignored_stop.as_deref().map(|stop| api::IgnoredStop {
+                position: stop.position,
+            }),
+        }),
         FinishReason::Known(FinishKind::Abort(abort)) => Kind::Abort(Box::new(api::FinishAbort {
             message: abort.message.clone(),
             status_code: abort.status_code.map(u32::from),
@@ -536,7 +615,7 @@ pub(crate) fn frame_metadata_case(name: &str) -> (serde_json::Value, Vec<ChunkEv
     let data = bytes(&case["data"]);
     let framed = frame_decode_batch_cols(&bytes(&case["header"]), &[data.as_slice()]);
     let mut events = Vec::new();
-    assert!(for_each_chunk(&framed[1..], |event| events.push(event)).ok);
+    assert!(for_each_chunk(&framed.slice(1..), |event| events.push(event)).ok);
     (case, events)
 }
 
@@ -633,13 +712,23 @@ mod tests {
             serde_json::json!([[-0.5f32, 10, "a"], [-1.5f32, 20, "b"]])
         );
         assert_eq!(
-            json(&ragged_logprob_rows(&[-0.3], &[9], &[0, 1], None)),
+            json(&ragged_logprob_rows(
+                |_| Some(-0.3),
+                |_| Some(9),
+                &[0, 1],
+                None
+            )),
             serde_json::json!([null, [[-0.3f32, 9, null]]])
         );
         // The NaN sentinel (the Python `None` logprob for the first prompt
         // token) is a null logprob with its token id preserved.
         assert_eq!(
-            json(&ragged_logprob_rows(&[f32::NAN], &[7], &[1], None)),
+            json(&ragged_logprob_rows(
+                |_| Some(f32::NAN),
+                |_| Some(7),
+                &[1],
+                None
+            )),
             serde_json::json!([[[null, 7, null]]])
         );
         assert!(opt_texts(&[]).is_none());
@@ -756,6 +845,47 @@ mod tests {
             .unwrap()
             .remove("cached_tokens_details");
         assert_eq!(aborted_keys, abort["meta_info"]);
+    }
+
+    /// `output_ids` is on every frame, as Python's `/generate` output dict
+    /// always carries it: an empty list for a frame without tokens (a
+    /// zero-token finish, such as a `max_new_tokens: 0` scoring read, or a
+    /// text-only delta), so clients that require the key keep working.
+    #[test]
+    fn output_ids_stay_on_a_frame_without_tokens() {
+        let finished = CoreOutput {
+            finish_reason: serde_json::from_value(
+                serde_json::json!({"type": "length", "length": 0}),
+            )
+            .expect("finish reason must parse"),
+            prompt_tokens: 3,
+            ..Default::default()
+        };
+        let frame = finished.frame("rid", None, Some(0.25));
+        assert_eq!(frame.output_ids, Some(api::TokenIds { ids: Vec::new() }));
+        let body = json(&frame);
+        assert_eq!(body["output_ids"], serde_json::json!([]));
+        assert_eq!(
+            body.as_object().unwrap().keys().collect::<Vec<_>>(),
+            ["text", "meta_info", "output_ids"]
+        );
+
+        let text_only = CoreOutput {
+            text: "a".into(),
+            ..Default::default()
+        };
+        let body = json(&text_only.frame("rid", Some(1), None));
+        assert_eq!(body["output_ids"], serde_json::json!([]));
+        assert_eq!(body["index"], 1);
+
+        let with_tokens = CoreOutput {
+            token_ids: vec![4, 5],
+            ..Default::default()
+        };
+        assert_eq!(
+            json(&with_tokens.frame("rid", None, None))["output_ids"],
+            serde_json::json!([4, 5])
+        );
     }
 
     /// A trimmed stop token stays in the accumulated `token_ids` but out of the

@@ -19,6 +19,7 @@ import torch
 from PIL import Image
 from transformers.utils.hub import cached_file
 
+from sglang.srt.hf_transformers.common import resolve_runai_obj_uri
 from sglang.srt.managers.req_types import MultimodalDataItem, MultimodalProcessorOutput
 from sglang.srt.models.muse_spark_omni import MuseSparkForConditionalGeneration
 from sglang.srt.multimodal.cache import resolve_multimodal_item_hash
@@ -33,8 +34,6 @@ from sglang.srt.multimodal.processors.base_processor import (
     MultimodalSpecialTokens,
 )
 from sglang.srt.runtime_context import get_mm, get_model
-from sglang.srt.utils.hf_transformers import resolve_image_processor_backend
-from sglang.srt.utils.hf_transformers.common import resolve_runai_obj_uri
 from sglang.srt.utils.video_decoder import VideoDecoderWrapper
 
 logger = logging.getLogger(__name__)
@@ -91,7 +90,6 @@ def _least_distortion_fit(
     ideal_w: float,
     image_h: int,
     image_w: int,
-    patch_size: int,
     minimum: int,
     maximum: int,
 ) -> tuple[int, int]:
@@ -153,7 +151,6 @@ def find_resize_target(
             ideal_w,
             image_h,
             image_w,
-            patch_size,
             minimum_tokens,
             maximum_tokens,
         )
@@ -447,7 +444,7 @@ def _load_video_processor_config(
 
 def make_preprocess_config(vision) -> PreprocessConfig:
     return PreprocessConfig(
-        use_rust_resize=resolve_image_processor_backend(get_mm()) != "pil",
+        use_rust_resize=get_mm().image_processor_backend != "pil",
         patch_size=vision.patch_size,
         patch_temporal=vision.patch_temporal,
         downsample_factor=vision.merge_size,
