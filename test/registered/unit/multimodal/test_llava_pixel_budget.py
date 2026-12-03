@@ -170,7 +170,10 @@ class TestLlavaPixelBudget(CustomTestCase):
                     with unittest.mock.patch.dict(
                         os.environ, {"REQUEST_TIMEOUT": timeout}
                     ):
-                        with envs.SGLANG_IMAGE_DECODE_MAX_REQUEST_PIXELS.override(64), media_budget():
+                        with (
+                            envs.SGLANG_IMAGE_DECODE_MAX_REQUEST_PIXELS.override(64),
+                            media_budget(),
+                        ):
                             with self.assertRaises(asyncio.TimeoutError):
                                 await processor._process_single_image(
                                     _png("navy"), None, None
