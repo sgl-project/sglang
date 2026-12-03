@@ -1,3 +1,4 @@
+import functools
 import logging
 from contextlib import nullcontext
 from typing import TYPE_CHECKING, Callable, Optional, Protocol, runtime_checkable
@@ -80,6 +81,9 @@ from sglang.srt.speculative.dspark_components.dspark_planner import (
 from sglang.srt.speculative.dspark_components.dspark_sampling_accept_graph import (
     DsparkSamplingAcceptGraph,
 )
+from sglang.srt.speculative.dspark_components.dspark_sps import (
+    load_verify_width_sps_tables,
+)
 from sglang.srt.speculative.dspark_components.dspark_verify import (
     CommitInjectCtx,
     DsparkVerifyEpilogue,
@@ -89,6 +93,7 @@ from sglang.srt.speculative.dspark_components.dspark_verify import (
 )
 from sglang.srt.speculative.dspark_components.dspark_verify_width import (
     VerifyWidthController,
+    gather_tp_digests,
     narrow_verify_window,
     parse_verify_widths,
     use_verify_width_runtime,
@@ -663,6 +668,7 @@ class DSparkWorkerV2(BaseSpecWorker):
         )
         if not widths:
             return None
+        forced_width = envs.SGLANG_DSPARK_FORCE_VERIFY_WIDTH.get()
         unsupported = verify_width_unsupported_reason(
             mode_value=self._verify_planner.mode_value,
             attn_dp_enabled=get_parallel().attn_dp_enabled,
@@ -680,14 +686,25 @@ class DSparkWorkerV2(BaseSpecWorker):
                 or envs.SGLANG_DSPARK_BLOCK_ACCEPT_ESTIMATE_PATH.get()
             ),
             megakernel_runtime=self._runtime is not None,
+            forced_width=forced_width,
         )
         if unsupported:
             raise ValueError(f"SGLANG_DSPARK_VERIFY_WIDTHS: {unsupported}.")
+        table_path = get_spec().speculative_dspark_sps_table_path
+        tp_group = get_parallel().tp_group
         return VerifyWidthController(
             widths=widths,
             full_width=self.verify_num_draft_tokens,
-            forced_width=envs.SGLANG_DSPARK_FORCE_VERIFY_WIDTH.get(),
+            forced_width=forced_width,
             max_bs=envs.SGLANG_DSPARK_VERIFY_WIDTH_MAX_BS.get(),
+            sps_table=load_verify_width_sps_tables(table_path) if table_path else None,
+            device=self.device,
+            gather_digests=(
+                None
+                if tp_group.world_size == 1
+                else functools.partial(gather_tp_digests, tp_group)
+            ),
+            table_source=table_path,
         )
 
     def _make_width_epilogue(self, width: int, max_bs: int) -> DsparkVerifyEpilogue:
@@ -1450,6 +1467,10 @@ class DSparkWorkerV2(BaseSpecWorker):
         if batch.hisparse_coordinator is not None:
             batch.hisparse_coordinator.commit_spec_accept_lens(
                 batch, accept.accept_lens
+            )
+        if self._verify_width is not None:
+            self._verify_width.observe(
+                width=verify_width, correct_len=accept.num_correct_drafts
             )
         if proposal.acceptance_features is not None and self._simulate_acc_len <= 0:
             self._observe_acceptance(

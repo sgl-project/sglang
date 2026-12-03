@@ -1,5 +1,6 @@
 import contextlib
 import os
+import tempfile
 import unittest
 from types import SimpleNamespace
 from unittest import mock
@@ -13,6 +14,10 @@ from sglang.srt.speculative.dspark_components import dspark_verify_width as vw
 from sglang.srt.speculative.dspark_components import dspark_worker_v2 as worker_mod
 from sglang.srt.speculative.dspark_components.dspark_draft import DraftBlockResult
 from sglang.srt.speculative.dspark_components.dspark_planner import VerifyWindow
+from sglang.srt.speculative.dspark_components.dspark_sps import (
+    SpsCostTable,
+    VerifyWidthSpsTables,
+)
 from sglang.srt.speculative.dspark_components.dspark_verify import (
     TargetVerifyExecutor,
     TargetVerifyResult,
@@ -95,6 +100,16 @@ class TestHelpers(unittest.TestCase):
                 self.assertIsNotNone(
                     vw.verify_width_unsupported_reason(**{**ok, key: value})
                 )
+        self.assertIsNone(
+            vw.verify_width_unsupported_reason(
+                **{**ok, "simulate_acc_len": 1.0, "forced_width": 4}
+            )
+        )
+        self.assertIsNotNone(
+            vw.verify_width_unsupported_reason(
+                **{**ok, "simulate_acc_len": 1.5, "forced_width": 4}
+            )
+        )
 
 
 class TestNarrowWindow(unittest.TestCase):
@@ -571,15 +586,25 @@ class TestWorkerHelpers(unittest.TestCase):
             self.W._select_verify_width(self._self(ctrl), batch, 4)
             self.assertEqual(calls[-1], want, fields)
 
-    def _build(self, env, mode="static", deferred=None, runtime=None):
+    def _build(
+        self,
+        env,
+        mode="static",
+        deferred=None,
+        table_path=None,
+        simulate_acc_len=-1.0,
+        tp_size=1,
+        runtime=None,
+    ):
         me = self._self(
             _verify_planner=SimpleNamespace(mode_value=mode),
             target_worker=SimpleNamespace(
                 model_runner=SimpleNamespace(model_config=None)
             ),
-            _simulate_acc_len=-1.0,
+            _simulate_acc_len=simulate_acc_len,
             _deferred_draft_kv=deferred,
             _runtime=runtime,
+            device="cpu",
         )
         names = ("SGLANG_DSPARK_VERIFY_WIDTHS", "SGLANG_DSPARK_FORCE_VERIFY_WIDTH")
         with (
@@ -587,7 +612,18 @@ class TestWorkerHelpers(unittest.TestCase):
             mock.patch.object(
                 worker_mod,
                 "get_parallel",
-                return_value=SimpleNamespace(attn_dp_enabled=False, pp_size=1),
+                return_value=SimpleNamespace(
+                    attn_dp_enabled=False,
+                    pp_size=1,
+                    tp_group=SimpleNamespace(world_size=tp_size, cpu_group="cpu"),
+                ),
+            ),
+            mock.patch.object(
+                worker_mod,
+                "get_spec",
+                return_value=SimpleNamespace(
+                    speculative_dspark_sps_table_path=table_path
+                ),
             ),
             mock.patch.object(worker_mod, "mambaish_config", return_value=None),
         ):
@@ -605,8 +641,34 @@ class TestWorkerHelpers(unittest.TestCase):
             }
         )
         self.assertEqual((ctrl.widths, ctrl.forced_width, ctrl.max_bs), ([4], 4, 64))
+        self.assertIsNone(ctrl._gather_digests)
+        # The policy needs a table when no width is forced.
         with self.assertRaises(ValueError):
             self._build({"SGLANG_DSPARK_VERIFY_WIDTHS": "4"})
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "w46.json")
+            table = SpsCostTable(
+                sample_batch_tokens=[4, 6, 256, 384],
+                sample_steps_per_sec=[100.0, 95.0, 30.0, 25.0],
+                max_batch_tokens=384,
+            )
+            with open(path, "w") as f:
+                f.write(VerifyWidthSpsTables(per_width={4: table, 6: table}).to_json())
+            ctrl = self._build(
+                {"SGLANG_DSPARK_VERIFY_WIDTHS": "4"}, table_path=path, tp_size=4
+            )
+            self.assertIsNone(ctrl.forced_width)
+            self.assertIsInstance(ctrl.policy.sps_table, VerifyWidthSpsTables)
+            self.assertEqual(ctrl.table_source, path)
+            self.assertEqual(ctrl._gather_digests.func, vw.gather_tp_digests)
+        # Simulated acceptance 1.0 profiles a forced width; nothing else simulates.
+        forced = {
+            "SGLANG_DSPARK_VERIFY_WIDTHS": "4",
+            "SGLANG_DSPARK_FORCE_VERIFY_WIDTH": "4",
+        }
+        self.assertEqual(self._build(forced, simulate_acc_len=1.0).forced_width, 4)
+        with self.assertRaises(ValueError):
+            self._build(forced, simulate_acc_len=2.0)
         with self.assertRaises(ValueError):
             self._build(
                 {

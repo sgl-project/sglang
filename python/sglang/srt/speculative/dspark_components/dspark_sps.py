@@ -40,12 +40,32 @@ class SpsCostTable(msgspec.Struct, frozen=True):
             floor_probe_index(self.sample_batch_tokens, batch_tokens)
         ]
 
+    def interp(self, batch_tokens: float) -> float:
+        return _interp_clamped(
+            self.sample_batch_tokens, self.sample_steps_per_sec, batch_tokens
+        )
+
     def to_json(self) -> str:
         return msgspec.json.encode(self).decode("utf-8")
 
     @classmethod
     def from_json(cls, data: str) -> SpsCostTable:
         return msgspec.json.decode(data.encode("utf-8"), type=cls)
+
+
+class VerifyWidthSpsTables(msgspec.Struct, frozen=True):
+    """One diagonal table per static verify width, each profiled with every step
+    forced to that width and keyed by ``bs * width`` tokens. A diagonal table of the
+    full width alone prices a narrow step as a full-width step of fewer requests,
+    which leaves out the draft and the per-request costs a narrow step still pays."""
+
+    per_width: dict[int, SpsCostTable]
+
+    def steps_per_sec(self, *, width: int, bs: int) -> float:
+        return self.per_width[width].interp(bs * width)
+
+    def to_json(self) -> str:
+        return msgspec.json.encode(self).decode("utf-8")
 
 
 def _interp_clamped(xs: list[int], ys: list[float], x: float) -> float:
@@ -147,6 +167,21 @@ def load_sps_table_from_path(path: str):
     if '"bias_seconds"' in data:
         return SpsAdditiveCostTable.from_json(data)
     return SpsCostTable.from_json(data)
+
+
+def load_verify_width_sps_tables(path: str) -> VerifyWidthSpsTables | SpsCostTable:
+    """The per-step verify width's cost: per-width tables, or one diagonal table."""
+    with open(path, "r", encoding="utf-8") as f:
+        data = f.read()
+    if '"per_width"' in data:
+        return msgspec.json.decode(data.encode("utf-8"), type=VerifyWidthSpsTables)
+    table = load_sps_table_from_path(path)
+    if not isinstance(table, SpsCostTable):
+        raise ValueError(
+            f"{path}: the verify width policy needs per-width or diagonal SPS "
+            "tables (batch tokens -> steps per second), not an additive one."
+        )
+    return table
 
 
 def build_uninitialized_sps_table(*, max_batch_tokens: int) -> SpsCostTable:
