@@ -9,10 +9,13 @@ the fixture only launches the server; the kit owns the `test_*` methods.
 - `AbortLeakReproKitMixin`: single test method for abort-heavy chunked-prefill leak repro.
 - `SessionKvPublishKitMixin`: a session that publishes its KV on every turn
   (`SessionParams.publish`) serves other requests exactly.
+- `SessionForkKitMixin`: a fork of a session (a negative `SessionParams.offset`)
+  answers as the same context sent in full.
 """
 
 import asyncio
 import time
+from concurrent.futures import ThreadPoolExecutor
 
 import requests
 
@@ -548,4 +551,107 @@ class SessionKvPublishKitMixin:
                 scratch,
                 reused,
                 atol=self.PUBLISHED_LOGPROB_ATOL,
+            )
+
+
+class SessionForkKitMixin(SessionKvPublishKitMixin):
+    """A request with a negative `SessionParams.offset` forks a streaming session:
+    it sends only its own tokens and reads the history before them from the
+    session. It must answer as the same context sent in full: exactly, or with
+    `publish` within `PUBLISHED_LOGPROB_ATOL`."""
+
+    def test_fork_answers_as_the_same_context_sent_in_full(self):
+        for publish in (False, True):
+            with self.subTest(publish=publish):
+                self._check_forks(publish)
+
+    def _check_forks(self, publish: bool) -> None:
+        requests.post(self.base_url + "/flush_cache")
+        session_id = self._open_streaming_session()
+        suffix = self.tokenizer.encode(" Now answer the question:")
+        if suffix[0] == self.tokenizer.bos_token_id:
+            suffix = suffix[1:]
+
+        def fork(rid: str, dropped: int) -> dict:
+            params = {"id": session_id, "rid": rid, "offset": -dropped}
+            resp = self._session_generate(suffix, session_params=params)
+            self.assertEqual(resp.status_code, 200, resp.text)
+            return resp.json()
+
+        context: list = []
+        turns: list = []  # (rid, context length through the turn, output length)
+        forks: list = []  # (label, the context the fork stands for, its answer)
+        with ThreadPoolExecutor(max_workers=1) as executor:
+            for turn in range(self.publish_turns):
+                params = {"id": session_id, "rid": turns[-1][0] if turns else None}
+                if publish:
+                    params["publish"] = True
+                turn_ids = self._turn_ids(turn)
+                # While this turn runs, fork the turn before it.
+                racing = None
+                if turns:
+                    previous_rid, previous_len, _ = turns[-1]
+                    racing = (
+                        context[: previous_len - 1] + suffix,
+                        executor.submit(fork, previous_rid, 1),
+                    )
+                resp = self._session_generate(turn_ids, session_params=params)
+                self.assertEqual(resp.status_code, 200, resp.text)
+                result = resp.json()
+                if racing is not None:
+                    label = f"turn {turn - 1} while turn {turn} ran"
+                    forks.append((label, racing[0], racing[1].result()))
+                rid = result["meta_info"]["id"]
+                output_ids = result["output_ids"]
+                context += turn_ids + output_ids
+                turns.append((rid, len(context), len(output_ids)))
+                # An offset of 0 would append, so a fork drops at least one token.
+                for dropped in sorted({1, max(1, len(output_ids) // 2)}):
+                    forks.append(
+                        (
+                            f"turn {turn} minus {dropped} tokens",
+                            context[: len(context) - dropped] + suffix,
+                            fork(rid, dropped),
+                        )
+                    )
+            early_rid, early_len, _ = turns[1]
+            forks.append(
+                (
+                    "turn 1 after the last",
+                    context[: early_len - 1] + suffix,
+                    fork(early_rid, 1),
+                )
+            )
+
+        # Only a known turn, and only its own output, can be forked from.
+        last_rid, _, last_output_len = turns[-1]
+        for refused in (
+            {"id": session_id, "rid": last_rid, "offset": -(last_output_len + 1)},
+            {"id": session_id, "rid": "no-such-turn", "offset": -1},
+        ):
+            resp = self._session_generate(suffix, session_params=refused)
+            self.assertEqual(resp.status_code, 400, resp.text)
+        self._close_session(session_id)
+
+        for i, (label, full_context, answer) in enumerate(forks):
+            self.assertEqual(
+                answer["meta_info"]["prompt_tokens"], len(full_context), label
+            )
+            in_full = self._session_generate(
+                full_context, extra_key=f"from-scratch-{i}"
+            ).json()
+            self.assertEqual(in_full["meta_info"]["cached_tokens"], 0, label)
+            # With publish the fork reads published KV of decoded tokens.
+            atol = self.PUBLISHED_LOGPROB_ATOL if publish else 0.0
+            self._assert_same_answer(label, in_full, answer, atol=atol)
+
+        if publish:
+            # The last turn's fork starts from KV the session published.
+            (last,) = [
+                answer
+                for label, _, answer in forks
+                if label == f"turn {self.publish_turns - 1} minus 1 tokens"
+            ]
+            self.assertGreater(
+                last["meta_info"]["cached_tokens"], turns[1][1], last["meta_info"]
             )

@@ -17,7 +17,7 @@ import time
 import uuid
 from array import array
 from collections.abc import Callable
-from typing import TYPE_CHECKING, Dict, Optional
+from typing import TYPE_CHECKING, Dict, Optional, Tuple
 
 from sglang.srt.disaggregation.mode import DisaggregationMode
 from sglang.srt.managers.io_struct import (
@@ -33,6 +33,9 @@ if TYPE_CHECKING:
     from sglang.srt.mem_cache.base_prefix_cache import BasePrefixCache
 
 logger = logging.getLogger(__name__)
+
+# Finished turns a streaming session can still be forked from; arbitrary.
+MAX_FORKABLE_TURNS = 1024
 
 
 class Session:
@@ -54,6 +57,9 @@ class Session:
         self.turns: Dict[str, Req] = {}
         self.close_on_finish: bool = False
         self._inflight: bool = False
+        # rid of a finished turn -> (where its output starts in the session's
+        # tokens, how long that output is).
+        self._turn_outputs: Dict[str, Tuple[int, int]] = {}
         # Token-array lengths of last_req as of its finish_req. The share path
         # appends speculatively beyond these; only finish_req confirms them, so
         # _share_token_arrays trims back first (heals aborted turns).
@@ -179,6 +185,16 @@ class Session:
     ):
         assert req.session_params is not None
         session_params = req.session_params
+        if self._forks(session_params):
+            return self.create_fork_req(
+                req,
+                tokenizer=tokenizer,
+                vocab_size=vocab_size,
+                eos_token_ids=eos_token_ids,
+                disagg_mode=disagg_mode,
+                req_factory=req_factory,
+                dllm_config=dllm_config,
+            )
 
         last_req = None
         abort = False
@@ -226,7 +242,10 @@ class Session:
                 )
             elif session_params.offset and session_params.offset != 0:
                 abort = True
-                abort_message = "Streaming sessions do not support offset."
+                abort_message = (
+                    "Streaming sessions do not support a positive offset; a "
+                    "negative one forks the session."
+                )
             elif self.turns:
                 assert len(self.turns) == 1
                 # Peek (don't pop) the single turn. turns is updated
@@ -276,41 +295,16 @@ class Session:
                 "A session request must contain input tokens after restoring history."
             )
 
-        new_req = req_factory(
-            rid=req.rid,
-            origin_input_text=None,
-            origin_input_ids=input_ids,
-            origin_input_ids_unpadded=input_ids_unpadded,
-            sampling_params=req.sampling_params,
-            lora_id=req.lora_id,
+        new_req = self._new_req(
+            req=req,
+            input_ids=input_ids,
+            input_ids_unpadded=input_ids_unpadded,
             session=self,
-            custom_logit_processor=req.custom_logit_processor,
-            stream=req.stream,
-            return_logprob=req.return_logprob,
-            top_logprobs_num=req.top_logprobs_num,
-            token_ids_logprob=req.token_ids_logprob,
-            return_sampling_mask=req.return_sampling_mask,
-            sampling_logprobs_mode=req.sampling_logprobs_mode,
             vocab_size=vocab_size,
-            dllm_config=dllm_config,
             eos_token_ids=eos_token_ids,
-            require_reasoning=req.require_reasoning,
-            return_hidden_states=req.return_hidden_states,
-            return_routed_experts=req.return_routed_experts,
-            routed_experts_start_len=req.routed_experts_start_len,
-            bootstrap_host=req.bootstrap_host,
-            bootstrap_port=req.bootstrap_port,
-            bootstrap_room=req.bootstrap_room,
             disagg_mode=disagg_mode,
-            routed_dp_rank=req.routed_dp_rank,
-            disagg_prefill_dp_rank=req.disagg_prefill_dp_rank,
-            priority=req.priority,
-            routing_key=req.routing_key,
-            extra_key=req.extra_key,
-            cache_salt=req.cache_salt,
-            http_worker_ipc=req.http_worker_ipc,
-            time_stats=req.time_stats,
-            filler_seed=req.filler_seed,
+            req_factory=req_factory,
+            dllm_config=dllm_config,
         )
         if not abort and dllm_config is not None and not self.streaming:
             if dllm_error := dllm_config.validate_request(new_req):
@@ -343,6 +337,157 @@ class Session:
 
         return new_req
 
+    @staticmethod
+    def _new_req(
+        *,
+        req: TokenizedGenerateReqInput,
+        input_ids,
+        input_ids_unpadded,
+        session: Optional[Session],
+        vocab_size: int,
+        eos_token_ids,
+        disagg_mode: Optional[DisaggregationMode],
+        req_factory: Callable[..., Req],
+        dllm_config=None,
+    ) -> Req:
+        return req_factory(
+            rid=req.rid,
+            origin_input_text=None,
+            origin_input_ids=input_ids,
+            origin_input_ids_unpadded=input_ids_unpadded,
+            sampling_params=req.sampling_params,
+            lora_id=req.lora_id,
+            session=session,
+            custom_logit_processor=req.custom_logit_processor,
+            stream=req.stream,
+            return_logprob=req.return_logprob,
+            top_logprobs_num=req.top_logprobs_num,
+            token_ids_logprob=req.token_ids_logprob,
+            return_sampling_mask=req.return_sampling_mask,
+            sampling_logprobs_mode=req.sampling_logprobs_mode,
+            vocab_size=vocab_size,
+            dllm_config=dllm_config,
+            eos_token_ids=eos_token_ids,
+            require_reasoning=req.require_reasoning,
+            return_hidden_states=req.return_hidden_states,
+            return_routed_experts=req.return_routed_experts,
+            routed_experts_start_len=req.routed_experts_start_len,
+            bootstrap_host=req.bootstrap_host,
+            bootstrap_port=req.bootstrap_port,
+            bootstrap_room=req.bootstrap_room,
+            disagg_mode=disagg_mode,
+            routed_dp_rank=req.routed_dp_rank,
+            disagg_prefill_dp_rank=req.disagg_prefill_dp_rank,
+            priority=req.priority,
+            routing_key=req.routing_key,
+            extra_key=req.extra_key,
+            cache_salt=req.cache_salt,
+            http_worker_ipc=req.http_worker_ipc,
+            time_stats=req.time_stats,
+            filler_seed=req.filler_seed,
+        )
+
+    def _forks(self, session_params) -> bool:
+        """Whether a request forks this session instead of appending a turn to
+        it: a streaming session's request with a negative offset."""
+        return self.streaming and (session_params.offset or 0) < 0
+
+    def _fork_point(self, session_params) -> Tuple[Optional[str], int]:
+        """Where in the session's tokens a fork continues from, or why it cannot:
+        ``-offset`` tokens before the end of finished turn ``rid``'s output."""
+        if (
+            session_params.replace
+            or session_params.drop_previous_output
+            or session_params.publish
+        ):
+            # Its KV enters the prefix cache like any sessionless request's.
+            return "A fork takes only a session's id, rid and offset.", 0
+        if not self.turns:
+            return "Session has no finished turn to fork from.", 0
+        [last_req] = self.turns.values()
+        rid = session_params.rid
+        turn = self._turn_outputs.get(last_req.rid if rid is None else rid)
+        if turn is None:
+            return f"Session has no finished turn {rid} to fork from.", 0
+        out_start, out_len = turn
+        dropped = -session_params.offset
+        if dropped > out_len:
+            return (
+                f"A fork's offset drops tokens of its turn's output: offset "
+                f"{session_params.offset} is not in [-{out_len}, -1].",
+                0,
+            )
+        return None, out_start + out_len - dropped
+
+    def _tokens_through(self, last_req: Req, end: int) -> array:
+        """The session's tokens before ``end``: the committed history, then the
+        latest turn's output."""
+        if end <= self.committed_origin_len:
+            return last_req.origin_input_ids[:end]
+        return (
+            last_req.origin_input_ids[: self.committed_origin_len]
+            + last_req.output_ids[: end - self.committed_origin_len]
+        )
+
+    def create_fork_req(
+        self,
+        req: TokenizedGenerateReqInput,
+        tokenizer,
+        vocab_size: int,
+        eos_token_ids=None,
+        disagg_mode: Optional[DisaggregationMode] = None,
+        req_factory: Callable[..., Req] = Req,
+        dllm_config=None,
+    ):
+        """A one-off request that continues from a finished turn of this
+        streaming session without becoming one of its turns (`_fork_point`). It
+        copies the session's tokens up to that point and takes its own view of
+        the media, then runs like any sessionless request, so the session goes
+        on while it runs."""
+        assert req.session_params is not None and self._forks(req.session_params)
+        abort_message, end = self._fork_point(req.session_params)
+        input_ids = input_ids_unpadded = req.input_ids
+        mm_inputs = None
+        if abort_message is None:
+            [last_req] = self.turns.values()
+            self._strip_bos_token(req, tokenizer)
+            input_ids = self._tokens_through(last_req, end) + req.input_ids
+            # With media, a turn's unpadded ids are its own input only, not the
+            # session's, so the fork's are its own input too.
+            input_ids_unpadded = (
+                input_ids
+                if last_req.origin_input_ids_unpadded is last_req.origin_input_ids
+                else req.input_ids
+            )
+            try:
+                # Media the fork brings merge onto the session's cut at ``end``.
+                mm_inputs = last_req.multimodal_inputs_through(
+                    end=end, fork_len=end if req.mm_inputs else len(input_ids)
+                )
+            except ValueError as error:
+                abort_message = str(error)
+
+        new_req = self._new_req(
+            req=req,
+            input_ids=input_ids,
+            input_ids_unpadded=input_ids_unpadded,
+            session=None,
+            vocab_size=vocab_size,
+            eos_token_ids=eos_token_ids,
+            disagg_mode=disagg_mode,
+            req_factory=req_factory,
+            dllm_config=dllm_config,
+        )
+        new_req.tokenizer = tokenizer
+        if abort_message is not None:
+            new_req.set_finish_with_abort(abort_message)
+        else:
+            self.last_active_time = time.monotonic()
+            new_req.forked_from_session = True
+            new_req.multimodal_inputs = mm_inputs
+            new_req.bind_multimodal_cache_namespace()
+        return new_req
+
     def finish_req(self, req):
         """Update turns after a streaming request finishes successfully."""
         self._inflight = False
@@ -355,6 +500,13 @@ class Session:
         self.committed_origin_len = len(req.origin_input_ids)
         self.committed_unpadded_len = len(req.origin_input_ids_unpadded)
         self.committed_fill_len = len(req.full_untruncated_fill_ids)
+        # The share path takes the same output tail into the next turn.
+        self._turn_outputs[req.rid] = (
+            self.committed_origin_len,
+            len(self._visible_output_ids(req)),
+        )
+        if len(self._turn_outputs) > MAX_FORKABLE_TURNS:
+            del self._turn_outputs[next(iter(self._turn_outputs))]
 
     def abort_req(self):
         """Clear inflight flag on abort (turns stays unchanged)."""
