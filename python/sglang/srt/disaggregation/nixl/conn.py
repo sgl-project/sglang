@@ -3865,9 +3865,14 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
             return True
         room_to_be_aborted = notification.room
 
-        room_active = (
-            room_to_be_aborted in self.request_status
-            and self.check_status(room_to_be_aborted) != KVPoll.Success
+        # Success can precede a deferred staging chunk. Decode may still
+        # abort that chunk before its reservation becomes writable.
+        room_active = room_to_be_aborted in self.request_status and (
+            self.check_status(room_to_be_aborted) != KVPoll.Success
+            or (
+                self._staging_outstanding.get(room_to_be_aborted, 0) > 0
+                and self.enable_staging
+            )
         )
         if room_active:
             self._mark_aborted_by_decode(room_to_be_aborted)
