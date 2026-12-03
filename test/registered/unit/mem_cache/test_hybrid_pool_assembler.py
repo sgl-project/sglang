@@ -10,6 +10,7 @@ from unittest.mock import MagicMock, patch
 import msgspec
 import torch
 
+from sglang.srt.mem_cache import l2_transfer
 from sglang.srt.mem_cache.base_prefix_cache import CacheRequestHandle
 from sglang.srt.mem_cache.hicache_storage import (
     PoolHitPolicy,
@@ -754,14 +755,88 @@ class TestUnifiedPageEnvelopeHostPool(CustomTestCase):
             torch.testing.assert_close(full.get_data_page(page), data)
 
     def test_quiesced_layout_owns_its_condition_lock(self):
-        """Quiescing without a caller-owned lock must still drain and notify safely."""
+        """A quiesced layout must exclude another thread from its condition lock."""
         full, swa = _build_unified_host_pair(_build_unified_swa_pool())
         self.addCleanup(full.destroy)
         self.addCleanup(swa.destroy)
         backing = full.shared_allocation_domain
+        outcomes = Queue()
+
+        def probe_lock():
+            acquired = backing.lock.acquire(blocking=False)
+            outcomes.put(acquired)
+            if acquired:
+                backing.lock.release()
+
         with backing._quiesced_layout():
-            self.assertIsNotNone(backing.raw)
+            worker = threading.Thread(target=probe_lock)
+            worker.start()
+            worker.join(5)
+            self.assertFalse(worker.is_alive())
+            self.assertFalse(
+                outcomes.get_nowait(),
+                "quiesced layout did not hold the condition lock",
+            )
         self.assertIsNotNone(full.alloc(full.page_size))
+
+    def test_partial_layout_acquisition_returns_earlier_leases(self):
+        """A later destroyed domain must not strand an earlier domain's lease."""
+        for owner in ("group", "submission"):
+            with self.subTest(owner=owner):
+                pairs = [
+                    _build_unified_host_pair(_build_unified_swa_pool())
+                    for _ in range(2)
+                ]
+                for pair in pairs:
+                    for host in pair:
+                        self.addCleanup(host.destroy)
+                first, second = (pair[0] for pair in pairs)
+                backing = first.shared_allocation_domain
+                group = HostPoolGroup(
+                    [
+                        PoolEntry(PoolName.KV, first, None, lambda layer: layer),
+                        PoolEntry(PoolName.SWA, second, None, lambda layer: layer),
+                    ]
+                )
+                for host in pairs[1]:
+                    host.destroy()
+                engine = l2_transfer.L2TransferEngine.__new__(
+                    l2_transfer.L2TransferEngine
+                )
+                lease = (
+                    group.layout_lease()
+                    if owner == "group"
+                    else engine._submission(
+                        [
+                            SimpleNamespace(host_pool=first),
+                            SimpleNamespace(host_pool=second),
+                        ],
+                        None,
+                        "rejected",
+                        start_event=object(),
+                    )
+                )
+                try:
+                    # Admission fails before device work; only event creation is stubbed.
+                    with patch.object(
+                        l2_transfer,
+                        "make_timing_event_pair",
+                        return_value=(None, None, False),
+                    ):
+                        with self.assertRaisesRegex(RuntimeError, "destroyed"):
+                            with lease:
+                                self.fail("destroyed layout reached submission")
+                    self.assertEqual(
+                        backing._layout_users,
+                        0,
+                        "partial acquisition leaked a layout lease",
+                    )
+                    with backing._quiesced_layout():
+                        self.assertIsNotNone(backing.raw)
+                finally:
+                    # Keep the negative-control run from blocking cleanup on the old code.
+                    while backing._layout_lease_state.depth:
+                        backing.release_layout()
 
     def test_layout_waiter_rejects_backing_destroyed_while_waiting(self):
         """A lease blocked by final destroy must wake with an error, not freed storage."""
