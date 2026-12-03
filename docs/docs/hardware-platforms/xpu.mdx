@@ -391,12 +391,13 @@ A quantized KV cache is refused for DCP on this backend whatever the attention
 architecture, so `--kv-cache-dtype` has to resolve to fp16 or bf16 (bf16 for
 DSA).
 
-DCP needs XPU graph capture off, which is its default. `all_to_all_single`, used
-by the default `--dcp-comm-backend a2a`, fails capture with "Graph nodes cannot
-depend on events from outside the graph", while `all_gather`, `all_reduce` and
-`reduce_scatter` all capture and replay. The per-forward DCP metadata also reads
-the local sequence lengths back to the host to size the sharded page table, so
-there is no capture/replay path for it yet.
+DCP needs XPU graph capture off, which is its default. What blocks capture is the
+per-forward DCP metadata: it reads the local sequence lengths back to the host to
+size the sharded page table, so there is no capture/replay path for it yet. The
+collectives themselves are no longer the obstacle --- on torch 2.14.0+xpu
+`all_gather`, `all_reduce`, `reduce_scatter` and `all_to_all_single` all capture
+and replay correctly, where `all_to_all_single` used to fail with "Graph nodes
+cannot depend on events from outside the graph".
 
 With P/D disaggregation, DCP on XPU takes the same DCP pack fast path as CUDA:
 the prefill side gathers the rows each decode rank owns into one registered
