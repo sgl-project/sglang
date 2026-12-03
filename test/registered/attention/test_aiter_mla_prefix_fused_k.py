@@ -33,33 +33,23 @@ LORA = 512
 SEQS = [(300, 100), (0, 64), (1000, 37), (5, 200)]
 
 
-def _backend(use_fp8_prefill_attn=False):
-    backend = object.__new__(AiterAttnBackend)
-    backend.use_fp8_prefill_attn = use_fp8_prefill_attn
-    return backend
+def _backend():
+    return object.__new__(AiterAttnBackend)
 
 
-def _layer(kv_b_dtype=torch.bfloat16, qk_head_dim=NOPE + ROPE, v_head_dim=V):
-    return SimpleNamespace(
-        kv_b_proj=SimpleNamespace(weight=torch.empty(1, dtype=kv_b_dtype)),
-        qk_head_dim=qk_head_dim,
-        v_head_dim=v_head_dim,
-    )
+def _layer(qk_head_dim=NOPE + ROPE, v_head_dim=V):
+    return SimpleNamespace(qk_head_dim=qk_head_dim, v_head_dim=v_head_dim)
 
 
 class TestDispatch(unittest.TestCase):
     def test_fused_k_follows_the_flag(self):
         for on in (False, True):
             with mock.patch.object(aiter_backend, "_use_mla_prefix_fused_k", on):
-                self.assertIs(_backend()._mla_prefix_fused_k_applies(_layer()), on)
+                self.assertIs(_backend()._mla_prefix_fused_k_applies(ROPE), on)
 
-    def test_fused_k_leaves_the_mxfp4_fp8_prefill_route(self):
+    def test_fused_k_leaves_nope_mla(self):
         with mock.patch.object(aiter_backend, "_use_mla_prefix_fused_k", True):
-            backend = _backend(use_fp8_prefill_attn=True)
-            self.assertFalse(
-                backend._mla_prefix_fused_k_applies(_layer(kv_b_dtype=torch.uint8))
-            )
-            self.assertTrue(backend._mla_prefix_fused_k_applies(_layer()))
+            self.assertFalse(_backend()._mla_prefix_fused_k_applies(0))
 
     def test_fp8_fmha_needs_the_flag_and_hd192x128(self):
         with mock.patch.object(aiter_backend, "_use_gfx1250_fp8_prefill_attn", True):

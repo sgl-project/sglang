@@ -2794,11 +2794,10 @@ class AiterAttnBackend(AttentionBackend):
         )
         return merge_state_triton(out_a, lse_a, out_b, lse_b.view(n_rows, num_heads))
 
-    def _mla_prefix_fused_k_applies(self, layer: RadixAttention) -> bool:
-        # MXFP4 kv_b_proj + FP8 prefill already fuses split/cat into its GEMM.
-        return _use_mla_prefix_fused_k and not (
-            self.use_fp8_prefill_attn and layer.kv_b_proj.weight.dtype == torch.uint8
-        )
+    def _mla_prefix_fused_k_applies(self, qk_rope_head_dim: int) -> bool:
+        # NoPE MLA (BailingMoeV3 use_mla_nope) has no rope tail, which
+        # concat_and_cast_mha_k_triton cannot take; the torch.cat path below can.
+        return _use_mla_prefix_fused_k and qk_rope_head_dim > 0
 
     def _mla_prefix_fp8_fmha_applies(self, layer: RadixAttention) -> bool:
         # The gfx1250 ASM FP8 varlen FMHA only covers hd192x128.
@@ -2847,8 +2846,6 @@ class AiterAttnBackend(AttentionBackend):
                 causal=True,
             )
             return o.to(q.dtype)
-        if self.use_fp8_prefill_attn:
-            return self.mla_fp8_prefill_attn(q, k, v, layer)
         return flash_attn_varlen_func(
             q,
             k,
@@ -5061,7 +5058,7 @@ class AiterAttnBackend(AttentionBackend):
                     return output
                 elif layer.qk_head_dim != (
                     kv_lora_rank + qk_rope_head_dim
-                ) and self._mla_prefix_fused_k_applies(layer):
+                ) and self._mla_prefix_fused_k_applies(qk_rope_head_dim):
                     assert (
                         forward_batch.extend_prefix_lens.shape
                         == forward_batch.extend_seq_lens.shape
