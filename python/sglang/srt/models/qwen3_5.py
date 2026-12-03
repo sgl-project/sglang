@@ -1891,8 +1891,28 @@ class Qwen3_5ForCausalLM(nn.Module):
         return self.embed_tokens
 
     def prepare_before_cuda_graph_capture(self, model_runner) -> None:
+        if _use_aiter and self.config.model_type in _QWEN3_5_ROCM_PACKED_MODEL_TYPES:
+            packed = 0
+            mxfp4 = 0
+            for module in self.modules():
+                if isinstance(module, Qwen3_5GatedDeltaNet):
+                    mxfp4 += sum(
+                        hasattr(getattr(module, name, None), "mxfp4_preshuffle_tuned")
+                        for name in _gdn_online_mxfp4
+                    )
+                    module.finalize_fused_in_proj()
+                    packed += int(module._fused_in_proj_weight is not None)
+            logger.info(
+                "Packed BF16/FP8 GDN input projection enabled for %d layers", packed
+            )
+            if _gdn_online_mxfp4:
+                logger.info(
+                    "Online MXFP4 GDN %s: %d projections",
+                    ",".join(_gdn_online_mxfp4),
+                    mxfp4,
+                )
+
         # Hopper packing is opt-in: its prefill gain depends on the workload.
-        # Small decode batches keep the concurrent separate GEMMs.
         cuda_27b = (
             _is_cuda
             and get_bool_env_var("SGLANG_QWEN35_PACKED_IN_PROJ", "False")
@@ -1905,34 +1925,17 @@ class Qwen3_5ForCausalLM(nn.Module):
             and get_parallel().tp_size == 1
             and torch.cuda.get_device_capability()[0] == 9
         )
-        if cuda_27b or (
-            _use_aiter
-            and self.config.model_type in _QWEN3_5_ROCM_PACKED_FP8_MODEL_TYPES
-        ):
+        if cuda_27b:
             packed = 0
-            mxfp4 = 0
             for module in self.modules():
                 if isinstance(module, Qwen3_5GatedDeltaNet):
-                    mxfp4 += sum(
-                        hasattr(getattr(module, name, None), "mxfp4_preshuffle_tuned")
-                        for name in _gdn_online_mxfp4
-                    )
-                    if cuda_27b:
-                        module.finalize_fused_in_proj(output_alignment=256)
-                        module._fused_in_proj_min_tokens = 256
-                        module._fused_in_proj_ba_contiguous = True
-                    else:
-                        module.finalize_fused_in_proj()
+                    module.finalize_fused_in_proj(output_alignment=256)
+                    module._fused_in_proj_min_tokens = 256
+                    module._fused_in_proj_ba_contiguous = True
                     packed += int(module._fused_in_proj_weight is not None)
             logger.info(
                 "Packed BF16/FP8 GDN input projection enabled for %d layers", packed
             )
-            if _gdn_online_mxfp4:
-                logger.info(
-                    "Online MXFP4 GDN %s: %d projections",
-                    ",".join(_gdn_online_mxfp4),
-                    mxfp4,
-                )
 
     def set_dflash_layers_to_capture(self, layers_to_capture: list[int]):
         self.layers_to_capture = layers_to_capture
