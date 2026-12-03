@@ -11,6 +11,9 @@ from sglang.kernels.ops.kv_canary import consts
 from sglang.kernels.ops.kv_canary.verify import CANARY_SLOT_BYTES, RealKvSource
 from sglang.srt.kv_canary.buffer_group import CanaryBufferGroup, PoolKind
 from sglang.srt.kv_canary.config import CanaryConfig, CanaryMode
+from sglang.srt.kv_canary.pool_patcher.adapters.hybrid_linear import (
+    attach_hybrid_linear,
+)
 from sglang.srt.kv_canary.pool_patcher.adapters.mha import attach_mha
 from sglang.srt.kv_canary.pool_patcher.adapters.swa import attach_swa
 from sglang.srt.kv_canary.pool_patcher.api import register_pool_attacher
@@ -82,6 +85,32 @@ class FakeSWAPool:
         )
 
 
+@dataclass
+class FakeHybridLinearPool:
+    full_kv_pool: object
+    mamba_state_buffers: List[torch.Tensor]
+    full_attention_layer_ids: Tuple[int, ...]
+    page_size: int = 1
+    use_mla: bool = False
+
+    def get_contiguous_buf_infos(self):
+        return _kv_buf_infos(
+            k_buffer=self.full_kv_pool.k_buffer,
+            v_buffer=self.full_kv_pool.v_buffer,
+            page_size=self.page_size,
+        )
+
+    def get_kv_layer_ids(self):
+        layer_ids = list(self.full_attention_layer_ids)
+        return layer_ids if self.use_mla else layer_ids * 2
+
+    def get_state_buf_infos(self):
+        ptrs = [b.data_ptr() for b in self.mamba_state_buffers]
+        lens = [b.nbytes for b in self.mamba_state_buffers]
+        item_lens = [b[0].nbytes for b in self.mamba_state_buffers]
+        return ptrs, lens, item_lens
+
+
 def _kv_buf_infos(
     *,
     k_buffer: List[torch.Tensor],
@@ -146,6 +175,47 @@ def make_swa_pool(
     lut[:swa_slots] = torch.arange(swa_slots, dtype=torch.int64, device=device)
     return FakeSWAPool(
         full_kv_pool=full, swa_kv_pool=swa, full_to_swa_index_mapping=lut
+    )
+
+
+def make_hybrid_linear_pool(
+    device: torch.device = DEFAULT_DEVICE,
+    *,
+    full_slots: int = 16,
+    dim: int = 8,
+    full_attention_layer_ids: Tuple[int, ...] = (0, 3),
+    mamba_slots: int = 4,
+    mamba_layer_num: int = 2,
+    use_mla: bool = False,
+) -> FakeHybridLinearPool:
+    layer_num = len(full_attention_layer_ids)
+    if use_mla:
+        full: object = SimpleNamespace(
+            kv_buffer=[
+                torch.zeros(full_slots, dim, dtype=torch.float16, device=device)
+                for _ in range(layer_num)
+            ]
+        )
+    else:
+        full = FakeSwaSubPool(
+            k_buffer=[
+                torch.zeros(full_slots, dim, dtype=torch.float16, device=device)
+                for _ in range(layer_num)
+            ],
+            v_buffer=[
+                torch.zeros(full_slots, dim, dtype=torch.float16, device=device)
+                for _ in range(layer_num)
+            ],
+        )
+    mamba_states = [
+        torch.zeros(mamba_slots, dim, dtype=torch.float16, device=device)
+        for _ in range(mamba_layer_num)
+    ]
+    return FakeHybridLinearPool(
+        full_kv_pool=full,
+        mamba_state_buffers=mamba_states,
+        full_attention_layer_ids=full_attention_layer_ids,
+        use_mla=use_mla,
     )
 
 
@@ -335,3 +405,4 @@ def make_unified_radix_chain(
 
 register_pool_attacher(FakeMHAPool, attach_mha)
 register_pool_attacher(FakeSWAPool, attach_swa)
+register_pool_attacher(FakeHybridLinearPool, attach_hybrid_linear)

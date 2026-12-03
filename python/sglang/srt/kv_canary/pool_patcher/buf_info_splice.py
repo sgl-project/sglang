@@ -9,6 +9,14 @@ from sglang.srt.kv_canary.pool_patcher.utils import wrap_method
 
 BufInfoTriple = Tuple[List[int], List[int], List[int]]
 
+# Reserved uint32 layer-id sentinels for PD disaggregation protocols (which pack
+# kv_layer_ids as unsigned 32-bit ints). Values sit below PLE_NGRAM_STATE_LAYER_ID
+# ((1 << 32) - 1) and QSA_ROPE_STATE_LAYER_ID ((1 << 32) - 2).
+CANARY_K_HEAD_LAYER_ID = (1 << 32) - 3
+CANARY_K_TAIL_LAYER_ID = (1 << 32) - 4
+CANARY_V_HEAD_LAYER_ID = (1 << 32) - 5
+CANARY_V_TAIL_LAYER_ID = (1 << 32) - 6
+
 
 def patch_buf_info_method(
     pool: object,
@@ -33,6 +41,44 @@ def patch_buf_info_method(
         )
 
     wrap_method(pool, method_name, wrapper=_with_splice)
+
+
+def patch_kv_layer_ids_method(
+    pool: object,
+    *,
+    method_name: str = "get_kv_layer_ids",
+    has_v_half: bool,
+) -> None:
+    """Wrap ``pool.<method_name>()`` so its layer-id list stays aligned with ``patch_buf_info_method``."""
+
+    def _with_splice(original: Callable, *args: Any, **kwargs: Any) -> List[int]:
+        layer_ids = list(original(*args, **kwargs))
+        return splice_kv_layer_ids(layer_ids=layer_ids, has_v_half=has_v_half)
+
+    wrap_method(pool, method_name, wrapper=_with_splice)
+
+
+def splice_kv_layer_ids(
+    *,
+    layer_ids: List[int],
+    has_v_half: bool,
+) -> List[int]:
+    if not has_v_half:
+        return [CANARY_K_HEAD_LAYER_ID, *layer_ids, CANARY_K_TAIL_LAYER_ID]
+    if len(layer_ids) % 2 != 0:
+        raise RuntimeError(
+            "kv-canary: K/V split adapter expects even-length kv_layer_ids list, "
+            f"got {len(layer_ids)}"
+        )
+    mid = len(layer_ids) // 2
+    return [
+        CANARY_K_HEAD_LAYER_ID,
+        *layer_ids[:mid],
+        CANARY_K_TAIL_LAYER_ID,
+        CANARY_V_HEAD_LAYER_ID,
+        *layer_ids[mid:],
+        CANARY_V_TAIL_LAYER_ID,
+    ]
 
 
 def splice_kv_buf_info(
