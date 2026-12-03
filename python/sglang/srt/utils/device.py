@@ -773,8 +773,8 @@ def get_amdgpu_memory_capacity():
         )
 
 
-def _get_device_sm_via_nvml() -> Optional[int]:
-    # Compute capability of torch device 0, read while torch.cuda stays
+def _get_device_sm_via_nvml(device_id: int = 0) -> Optional[int]:
+    # Compute capability of the torch device, read while torch.cuda stays
     # uninitialized; None when NVML cannot answer and the caller falls back.
     try:
         import pynvml
@@ -791,11 +791,12 @@ def _get_device_sm_via_nvml() -> Optional[int]:
         )
         return None
     try:
-        idx = getter(0)
+        idx = getter(device_id)
     except Exception:
         logger.debug(
-            "get_device_sm: torch.cuda._get_nvml_device_index(0) failed, "
+            "get_device_sm: torch.cuda._get_nvml_device_index(%s) failed, "
             "using torch.cuda",
+            device_id,
             exc_info=True,
         )
         return None
@@ -814,15 +815,32 @@ def _get_device_sm_via_nvml() -> Optional[int]:
         return None
 
 
-def get_device_sm():
+def local_worker_gpu_id(
+    base_gpu_id: int,
+    gpu_id_step: int,
+    tp_size_per_node: int,
+    tp_rank: int,
+    pp_rank: int = 0,
+    pp_size_per_node: int = 1,
+    dp_gpu_offset: int = 0,
+) -> int:
+    return (
+        base_gpu_id
+        + dp_gpu_offset
+        + ((pp_rank % pp_size_per_node) * tp_size_per_node)
+        + (tp_rank % tp_size_per_node) * gpu_id_step
+    )
+
+
+def get_device_sm(device_id: Optional[int] = None):
     if torch.cuda.is_available() or is_musa():
         # Called at import time (e.g. by the DeepGEMM configurer): initializing
         # torch.cuda here would create a context and poison fork() startup.
         if not is_musa() and not torch.cuda.is_initialized():
-            sm = _get_device_sm_via_nvml()
+            sm = _get_device_sm_via_nvml(0 if device_id is None else device_id)
             if sm is not None:
                 return sm
-        major, minor = torch.cuda.get_device_capability()
+        major, minor = torch.cuda.get_device_capability(device_id)
         return major * 10 + minor
     return 0
 
@@ -1268,15 +1286,15 @@ def get_device_core_count(device_id: int = 0) -> int:
     return 0
 
 
-def get_device_capability(device_id: int = 0) -> Tuple[int, int]:
+def get_device_capability(device_id: Optional[int] = None) -> Tuple[int, int]:
     major, minor = None, None
     if (hasattr(torch, "cuda") and torch.cuda.is_available()) or is_musa():
         major, minor = torch.cuda.get_device_capability(device_id)
 
     if hasattr(torch, "xpu") and torch.xpu.is_available():
-        major, minor, *_ = torch.xpu.get_device_capability(device_id)["version"].split(
-            "."
-        )
+        major, minor, *_ = torch.xpu.get_device_capability(
+            0 if device_id is None else device_id
+        )["version"].split(".")
         # Currently XPU version does not contain capability information.
         major, minor = None, None
 

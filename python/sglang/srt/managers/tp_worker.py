@@ -335,6 +335,12 @@ class TpModelWorker(BaseTpWorker):
         self.model_runner_list: List[ModelRunner] = []
 
         self._init_model_config()
+        if get_exec().dllm.dllm_algorithm == "NemotronFastDiffuser":
+            from sglang.srt.dllm.algorithm.nemotron_fast_diffuser import (
+                NemotronFastDiffuser,
+            )
+
+            NemotronFastDiffuser.validate_worker_device(self.server_args, self.gpu_id)
         self._init_model_runner()
 
         if is_multi_layer_eagle:
