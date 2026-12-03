@@ -432,11 +432,17 @@ class WeightCacheDaemon:
         tic = time.perf_counter()
 
         # Load model using DefaultModelLoader (includes TP sharding + quant post-process)
+        from sglang.srt.model_loader.loader import resolve_model_shared_experts
+        from sglang.srt.runtime_context import get_model
+
+        # No runner selects this model's values: bind its layout for the build.
+        shared_experts = resolve_model_shared_experts(model_config, load_config)
         loader = get_model_loader(load_config=load_config, model_config=model_config)
-        self.model = loader.load_model(
-            model_config=model_config,
-            device_config=DeviceConfig(current_platform.device_type, self.gpu_id),
-        )
+        with get_model().override(shared_experts=shared_experts):
+            self.model = loader.load_model(
+                model_config=model_config,
+                device_config=DeviceConfig(current_platform.device_type, self.gpu_id),
+            )
 
         elapsed = time.perf_counter() - tic
         logger.info(
