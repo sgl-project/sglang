@@ -40,12 +40,29 @@ def _track_conv_indices_kernel(
         -((-delta + CHUNK - 1) // CHUNK) * CHUNK,
         (delta // CHUNK) * CHUNK,
     )
+    aligned = tl.where(tracked < -1, -tracked - 2 - prefix, aligned)
     query_start = tl.load(query_start_loc + rows, mask=live, other=0).to(tl.int64)
     total = tl.load(query_start_loc + QUERY_END).to(tl.int64)
     index = query_start + aligned - WIDTH + window
     index = tl.minimum(tl.maximum(index, 0), total - 1)
     index = tl.where(live, index, 0)
     tl.store(output + offsets, index, mask=rows < ROWS)
+
+
+def exact_track_seqlen(boundary: int) -> int:
+    """Encodes "track the state at exactly ``boundary``" as a track seqlen: any
+    value below -1, which the short-conv track kernels decode. A plain seqlen
+    is floored to the state chunk grid counted from the extend's prefix."""
+    return -(boundary + 2)
+
+
+def track_window_ends(
+    *, track_seqlens: torch.Tensor, prefix_lens: torch.Tensor, chunk_size: int
+) -> torch.Tensor:
+    """Where each tracked short-conv window ends, in tokens into its extend;
+    the CPU twin of `fill_track_conv_indices`, which must compute the same."""
+    ends = (track_seqlens - prefix_lens) // chunk_size * chunk_size
+    return torch.where(track_seqlens < -1, -track_seqlens - 2 - prefix_lens, ends)
 
 
 def fill_track_conv_indices(
@@ -57,7 +74,14 @@ def fill_track_conv_indices(
     live: int,
     chunk_size: int,
 ) -> None:
-    """Fill a stable track-index buffer with one launch and no temporaries."""
+    """Fill a stable track-index buffer with one launch and no temporaries.
+
+    Row ``i`` gets the ``width`` token indices of the short-conv window that
+    ends at the last complete ``chunk_size`` chunk before ``track_seqlens[i]``,
+    counted from the row's prefix. A track seqlen below -1 names an exact depth
+    instead: ``-(depth + 2)`` ends the window at ``depth``, off the chunk grid
+    (a streaming-session turn that starts mid-page saves its state at a page
+    boundary this way). Indices are clamped to the batch; padded rows are 0."""
     assert output.ndim == 2 and output.dtype == torch.int64 and output.is_contiguous()
     rows, width = output.shape
     assert 0 <= live <= rows and width > 0 and chunk_size > 0

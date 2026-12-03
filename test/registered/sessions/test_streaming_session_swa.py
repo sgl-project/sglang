@@ -9,6 +9,7 @@ import unittest
 from sglang.test.ci.ci_register import register_cuda_ci
 from sglang.test.kits.streaming_session_kit import (
     AbortLeakReproKitMixin,
+    SessionKvPublishKitMixin,
     StreamingSessionKitMixin,
 )
 from sglang.test.server_fixtures.streaming_session_fixture import (
@@ -23,10 +24,13 @@ from sglang.test.server_fixtures.streaming_session_fixture import (
 register_cuda_ci(est_time=329, stage="extra-a", runner_config="1-gpu-small")
 
 
-class TestStreamingSessionSWA(StreamingSessionServerBase, StreamingSessionKitMixin):
+class TestStreamingSessionSWA(
+    StreamingSessionServerBase, StreamingSessionKitMixin, SessionKvPublishKitMixin
+):
     """Baseline streaming session on a hybrid-SWA model."""
 
     model = SWA_MODEL
+    exact_answers = False
     extra_args = ["--chunked-prefill-size", "512", *SWA_COMMON_ARGS]
 
 

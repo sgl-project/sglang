@@ -45,11 +45,25 @@ class SessionSlot:
     # Until the first turn finishes or is retracted, its checkpoints publish
     # the prompt into the tree and move the lock onto the deepest published node.
     publishes_prompt: bool = False
+    # The radix key scope of the session's prefix in the tree (`_tree_namespace`).
+    tree_namespace: tuple = ()
 
 
 def is_virtual_node(node: Any) -> bool:
     """A slot's stand-in node: locking it is a no-op."""
     return isinstance(node, _VirtualNode)
+
+
+def _tree_namespace(req: Req) -> tuple:
+    """What a request's radix keys are scoped by besides its tokens, as
+    `_req_radix_key` builds them; media set the cache salt
+    (`Req.bind_multimodal_cache_namespace`)."""
+    return (
+        req.extra_key,
+        req.cache_salt,
+        req._user_cache_salt,
+        req.media_prefix_identity,
+    )
 
 
 def _is_streaming(req: Optional[Req]) -> bool:
@@ -212,9 +226,16 @@ class StreamingSession:
     def checkpoints_into_tree(self, req: Req) -> bool:
         """Whether a checkpoint of ``req`` inserts into the tree: always outside
         a streaming turn, and in a turn only while its slot publishes the first
-        prompt (`try_checkpoint`). Reads only; callers may ask ahead."""
+        prompt (`try_checkpoint`) or when the turn asks to publish the session's
+        KV. A turn under another key namespace than the session's path (new
+        media, another cache salt) does not: its KV is that path's too, which
+        would then be owned twice. Reads only; callers may ask ahead."""
         slot = self.borrowed_slot(req)
-        return slot is None or slot.publishes_prompt
+        return (
+            slot is None
+            or slot.publishes_prompt
+            or (req.publish_session_kv and _tree_namespace(req) == slot.tree_namespace)
+        )
 
     def try_checkpoint(self, req: Req, *, up_to: int, **kwargs) -> bool:
         # A turn publishes nothing of its own, except the first prompt: the slot
@@ -241,7 +262,9 @@ class StreamingSession:
             return
         session_id = req.session.session_id
         assert session_id not in self.slots, f"{session_id=} already has a slot"
-        slot = SessionSlot(kv=req.kv, publishes_prompt=True)
+        slot = SessionSlot(
+            kv=req.kv, publishes_prompt=True, tree_namespace=_tree_namespace(req)
+        )
         self._lock_to_slot(req, slot)
         self.slots[session_id] = slot
 

@@ -106,6 +106,8 @@ class _FakeReq:
         self.extra_key = None
         self.cache_salt = None
         self.media_prefix_identity = None
+        self._user_cache_salt = None
+        self.publish_session_kv = False
         self.last_node = None
         self.swa_branching_seqlen = None
         self.lock = None
@@ -149,6 +151,21 @@ def test_finished_turn_leaves_its_record_in_the_slot():
     assert slot.kv.window_evicted_seqlens == {"swa": 2}
     assert req.kv is not record
     assert req.swa_branching_seqlen is None
+
+
+def test_a_turn_publishes_only_under_its_sessions_tree_namespace():
+    """A turn's KV is also the session's path in the tree: inserting it under
+    another key namespace (new media, another cache salt) would own it twice."""
+    tree_cache = _single_row_cache()
+    slot = _finished_turn(
+        tree_cache, _FakeReq("session-a", req_pool_idx=0, committed=4, allocated=4)
+    )
+    for salt, publishes in ((None, True), ("sglang-mm-v1:other", False)):
+        turn = _FakeReq("session-a", req_pool_idx=0, committed=4, allocated=4)
+        turn.kv = slot.kv
+        turn.publish_session_kv = True
+        turn.cache_salt = salt
+        assert tree_cache.session.checkpoints_into_tree(turn) is publishes, salt
 
 
 def test_preabort_detaches_session_and_preserves_slot():

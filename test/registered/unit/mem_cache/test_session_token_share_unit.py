@@ -5,7 +5,8 @@
 - committed_* lengths recorded at finish_req trim away tokens appended by a
   turn that aborted before finishing (mid-turn and first-turn aborts);
 - max_new_tokens overshoot falls back to a fill_ids rebuild instead of
-  carrying an inconsistent array.
+  carrying an inconsistent array;
+- which turns of a streaming session publish its KV (`SessionParams.publish`).
 
 And for non-streaming sessions, that a close (explicit or by the timeout
 reaper) does not free media a request still reads: one unfinished, or one a
@@ -30,14 +31,18 @@ from sglang.srt.managers.req_types import (
     MultimodalInputs,
 )
 from sglang.srt.multimodal.modality import Modality
+from sglang.srt.runtime_context import get_parallel
 from sglang.srt.sampling.sampling_params import SamplingParams
-from sglang.srt.session.session_controller import Session, SessionController
+from sglang.srt.session.session_controller import (
+    Session,
+    SessionController,
+)
 from sglang.test.test_utils import CustomTestCase
 
 VOCAB = 1 << 20
 
 
-def _recv(rid, input_ids, max_new_tokens=8, parent=None):
+def _recv(rid, input_ids, max_new_tokens=8, parent=None, publish=None):
     return SimpleNamespace(
         rid=rid,
         input_ids=array("q", input_ids),
@@ -48,6 +53,7 @@ def _recv(rid, input_ids, max_new_tokens=8, parent=None):
             offset=None,
             replace=False,
             drop_previous_output=False,
+            publish=publish,
         ),
         sampling_params=SamplingParams(max_new_tokens=max_new_tokens),
         lora_id=None,
@@ -337,6 +343,47 @@ class TestSessionTeardown(CustomTestCase):
         self._reap()
         self.assertNotIn("s", self.controller)
         self.assertIsNone(item.feature)
+
+
+class TestSessionKvPublish(CustomTestCase):
+    def _turns(self, session, publish, count):
+        reqs = []
+        for k in range(count):
+            req = session.create_req(
+                _recv(f"r{k}", [10 + k], publish=publish),
+                tokenizer=None,
+                vocab_size=VOCAB,
+            )
+            reqs.append(req)
+            if req.to_finish is None:
+                req.output_ids.append(1)
+                session.finish_req(req)
+        return reqs
+
+    def test_every_turn_publishes_only_when_asked(self):
+        for publish in (None, False, True):
+            session = Session(
+                capacity_of_str_len=0,
+                session_id="s",
+                streaming=True,
+                kv_publish_supported=True,
+            )
+            reqs = self._turns(session, publish=publish, count=3)
+            self.assertEqual([r.publish_session_kv for r in reqs], [bool(publish)] * 3)
+
+    def test_rejected_where_it_cannot_work(self):
+        for streaming, supported in [(False, True), (True, False)]:
+            session = Session(
+                capacity_of_str_len=0,
+                session_id="s",
+                streaming=streaming,
+                kv_publish_supported=supported,
+            )
+            # Aborting a request logs on rank 0 only.
+            with get_parallel().override(tp_rank=0):
+                (req,) = self._turns(session, publish=True, count=1)
+            self.assertIsNotNone(req.to_finish, (streaming, supported))
+            self.assertFalse(req.publish_session_kv)
 
 
 if __name__ == "__main__":

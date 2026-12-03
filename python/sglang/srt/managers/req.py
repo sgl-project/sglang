@@ -385,6 +385,8 @@ class Req(ReqDllmMixin):
         self.dllm_initialized: bool = False
 
         self.session = session
+        # Streaming turns: also publish the session's KV (SessionParams.publish).
+        self.publish_session_kv = False
         # media added by this turn, excluding the session's borrowed history
         self._session_mm_items: List[MultimodalDataItem] = []
         self.session_id = session_id
