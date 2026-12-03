@@ -2,7 +2,8 @@
 
 ``linear_state_dtype`` answers without building cache params, so it cannot
 read them; this keeps it equal to ``mamba2_cache_params``'s dtype for every
-linear-attention config family, whichever source sets the dtype.
+linear-attention config family (GDN, KDA, lightning), whichever source sets
+the dtype.
 """
 
 import unittest
@@ -12,7 +13,10 @@ import torch
 
 from sglang.srt.configs.bailing_hybrid import BailingHybridConfig
 from sglang.srt.configs.hybrid_arch import linear_state_dtype, mambaish_config
+from sglang.srt.configs.jet_nemotron import JetNemotronConfig
 from sglang.srt.configs.kimi_linear import KimiLinearConfig
+from sglang.srt.configs.minicpm import MiniCPMHybridConfig
+from sglang.srt.configs.qwen3_5 import Qwen3_5MoeTextConfig, Qwen3_5TextConfig
 from sglang.srt.configs.qwen3_next import Qwen3NextConfig
 from sglang.srt.environ import envs
 from sglang.srt.runtime_context import get_context
@@ -35,6 +39,24 @@ def _kimi_linear():
     )
 
 
+def _jet_nemotron():
+    return JetNemotronConfig(
+        layer_types=["jet", "attn"],
+        efficient_attention_config={
+            "jet": {
+                "mode": "chunk",
+                "expand_v": 2.0,
+                "num_heads": 4,
+                "head_dim": 64,
+                "norm_eps": 1e-5,
+                "conv_size": 4,
+                "dconv_generator_reduction": 8,
+                "dconv_implementation": "triton",
+            }
+        },
+    )
+
+
 def _model_config(hf_config):
     return SimpleNamespace(
         hf_config=hf_config, linear_attn_registry_result=None, is_draft_model=False
@@ -46,6 +68,19 @@ class TestLinearStateDtype(CustomTestCase):
         families = {
             "gdn": lambda: Qwen3NextConfig(
                 num_hidden_layers=4, full_attention_interval=4
+            ),
+            "qwen3.5 gdn": lambda: Qwen3_5TextConfig(
+                num_hidden_layers=4, full_attention_interval=4
+            ),
+            "qwen3.5 moe gdn": lambda: Qwen3_5MoeTextConfig(
+                num_hidden_layers=4, full_attention_interval=4
+            ),
+            "jet nemotron gdn": _jet_nemotron,
+            "minicpm lightning": lambda: MiniCPMHybridConfig(
+                num_hidden_layers=2,
+                mixer_types=["lightning-attn", "attention"],
+                lightning_nh=8,
+                lightning_nkv=8,
             ),
             "kda": _kimi_linear,
             "bailing kda": lambda: BailingHybridConfig(

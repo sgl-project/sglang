@@ -59,13 +59,19 @@ def hybrid_gdn_config(model_config: ModelConfig):
 
 
 def linear_state_dtype(model_config: ModelConfig) -> torch.dtype:
-    """The SSM (temporal) state dtype of the model's linear-attention state
-    pool, without building its cache params (they need the parallel layout).
+    """The SSM (temporal) state dtype a linear-attention model's state pool is
+    built with, without building its cache params (they need the parallel
+    layout).
 
-    GDN configs build their cache params with ``mamba2_state_dtype(self)``, so a
-    checkpoint's ``mamba_ssm_dtype`` counts; KDA and lightning configs build
-    theirs with ``mamba2_state_dtype(None)`` and ignore it. A unit test keeps
-    this equal to ``mambaish_config(model_config).mamba2_cache_params``'s dtype.
+    Answers for the linear-attention families whose kernels the
+    ``--linear-attn-*-backend`` options choose: GDN configs build their cache
+    params with ``mamba2_state_dtype(self)``, so a checkpoint's
+    ``mamba_ssm_dtype`` counts; KDA and lightning configs build theirs with
+    ``mamba2_state_dtype(None)`` and ignore it. Mamba2-style models (NemotronH,
+    FalconH1, LFM and others) run their own SSM kernels, which those options
+    do not choose; their pool dtype is not this function's answer. A unit test
+    keeps this equal to ``mamba2_cache_params``'s dtype for every
+    linear-attention family.
     """
     return mamba2_state_dtype(hybrid_gdn_config(model_config)).temporal
 
