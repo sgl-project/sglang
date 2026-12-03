@@ -1126,7 +1126,14 @@ class TestMambaHostRatioScale(CustomTestCase):
             with self.assertRaises(ValueError):
                 rebalance(80.0, 20.0)
 
-    def test_hicache_ratio_path_scales_only_the_mamba_host_pool(self):
+    def test_default_scale_keeps_a_zero_kv_host_share(self):
+        with envs.SGLANG_HICACHE_MAMBA_HOST_RATIO_SCALE.override(1.0):
+            self.assertEqual(
+                hybrid_pool_assembler._rebalance_mamba_host_size(0.0, 20.0),
+                (0.0, 20.0),
+            )
+
+    def test_hicache_ratio_path_scales_the_mamba_host_ratio(self):
         memory = MagicMock(hicache_ratio=2.0)
         with (
             envs.SGLANG_HICACHE_MAMBA_HOST_RATIO_SCALE.override(1.25),

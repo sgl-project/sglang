@@ -978,12 +978,9 @@ class Envs:
     # gfx950: override --hicache-ratio for Mamba states in ratio mode; a cached KV
     # prefix cannot be reused after its host state is evicted.
     SGLANG_HICACHE_MAMBA_HOST_RATIO = EnvFloat(None)
-    # Host Mamba-state pool = hicache_ratio * this scale * device Mamba pool.
-    # In ratio mode on gfx950, an explicit SGLANG_HICACHE_MAMBA_HOST_RATIO takes
-    # precedence over this scale. With --hicache-size the byte budget is kept:
-    # the Mamba share is scaled and the KV share takes the difference, per PP
-    # stage relative to that stage's pools. A non-positive KV share is rejected.
-    # The --enable-unified-memory pool does not apply this scale yet.
+    # Host Mamba pool = hicache_ratio * scale * device pool. With --hicache-size the
+    # KV share absorbs the difference. Ignored by the unified-memory pool, and in
+    # ratio mode by an explicit gfx950 SGLANG_HICACHE_MAMBA_HOST_RATIO.
     SGLANG_HICACHE_MAMBA_HOST_RATIO_SCALE = EnvFloat(1.0)
     SGLANG_HICACHE_FILE_BACKEND_STORAGE_DIR = EnvStr(None)
     # File-backend LRU eviction (opt-in; sizes accept SI/IEC suffixes, "0" disables).

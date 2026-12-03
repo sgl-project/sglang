@@ -255,7 +255,10 @@ def _rebalance_mamba_host_size(
 ) -> tuple[float, float]:
     # --hicache-size is a byte budget split by device pool size. Scale the Mamba
     # share inside it; the KV share gives or takes the difference.
-    extra = mamba_host_size * (_mamba_host_ratio_scale() - 1.0)
+    scale = _mamba_host_ratio_scale()
+    if scale == 1.0:
+        return kv_host_size, mamba_host_size
+    extra = mamba_host_size * (scale - 1.0)
     if extra >= kv_host_size:
         raise ValueError(
             "SGLANG_HICACHE_MAMBA_HOST_RATIO_SCALE leaves no KV host budget in "

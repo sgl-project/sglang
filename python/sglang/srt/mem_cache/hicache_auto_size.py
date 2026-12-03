@@ -6,8 +6,10 @@ from typing import TYPE_CHECKING
 
 import torch
 
+from sglang.srt.environ import envs
 from sglang.srt.mem_cache.deepseek_v4_memory_pool import DeepSeekV4TokenToKVPool
 from sglang.srt.mem_cache.kv.alloc.id_space import IdSpaceKind
+from sglang.srt.mem_cache.kv.storage import KVStorage
 from sglang.srt.mem_cache.memory_pool import (
     MHATokenToKVPool,
     MiniMaxSparseKVPool,
@@ -24,6 +26,7 @@ from sglang.srt.mem_cache.pool_host.common import (
     get_allocator_type,
 )
 from sglang.srt.runtime_context import get_context, get_memory, get_parallel
+from sglang.srt.utils import is_gfx95_supported
 
 if TYPE_CHECKING:
     from sglang.srt.mem_cache.cache_init_params import CacheInitParams
@@ -92,7 +95,7 @@ def _draft_bytes(target, draft) -> int:
 
 def _estimate_hicache_bytes(
     params: CacheInitParams, draft_plan: HiCacheDraftPlan | None
-) -> int:
+) -> float:
     """Device bytes whose host mirrors scale with the HiCache ratio."""
     # Every token KV view the pool routes to, and the recurrent state beside it.
     pool = params.token_to_kv_pool_allocator.get_kvcache()
@@ -103,7 +106,17 @@ def _estimate_hicache_bytes(
         )
     total = _pool_bytes(pool)
     if params.req_to_token_pool.holds_state_slots:
-        total += _leaf_bytes(params.token_to_kv_pool_allocator.state.pool)
+        state_bytes = _leaf_bytes(params.token_to_kv_pool_allocator.state.pool)
+        if not isinstance(params.token_to_kv_pool_allocator.storage, KVStorage) and not (
+            is_gfx95_supported()
+            and envs.SGLANG_HICACHE_MAMBA_HOST_RATIO.get() is not None
+        ):
+            from sglang.srt.mem_cache.hybrid_cache.hybrid_pool_assembler import (
+                _mamba_host_ratio_scale,
+            )
+
+            state_bytes *= _mamba_host_ratio_scale()
+        total += state_bytes
     drafts = params.mtp_draft_device_pools
     if draft_plan is not None and draft_plan.mode == "sidecar":
         drafts = draft_plan.device_pools
