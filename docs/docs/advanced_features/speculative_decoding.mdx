@@ -510,6 +510,11 @@ sglang serve \
     --port 30000
 ```
 
+On Ascend NPU, use a CANN-enabled SGLang installation and a local copy of the
+matching UNO adapter. Use `--device npu --attention-backend ascend` in the
+linear command above. Keep `--speculative-eagle-topk 1` and run with one
+Ascend device.
+
 ### Tree 8/32/8
 
 The following command selects tree mode because `K` is greater than one:
@@ -548,13 +553,14 @@ print(response.choices[0].message.content)
 
 ### Key requirements and limitations
 
-- UNO requires CUDA with FA3 for prefill and decode, tensor and pipeline parallel sizes of 1, and no DP attention or context parallelism.
+- CUDA uses FA3 for both prefill and decode and supports linear and tree modes. Ascend NPU uses the Ascend attention backend for both phases and supports linear mode with dense LoRA targets.
+- UNO requires tensor and pipeline parallel sizes of 1 and runs without DP attention or context parallelism.
 - `--uno-lora-path` loads UNO's fixed internal adapter and cannot be combined with request-selectable Multi-LoRA serving.
 - UNO manages its own stochastic verification; do not set `--speculative-use-rejection-sampling`.
 - Grammar decoding, returned logprobs or hidden states, sampling penalties, `min_p`, logit bias, custom logit processors, strict thinking, and deterministic inference are not yet supported.
 - In tree mode, both speculative acceptance thresholds must remain at 1.0, `V` must be at least `B` and at most 128, and `V * K` must not exceed 2048. SGLang validates the remaining tree-capacity and EAGLE parent-representation constraints at startup.
 - Mixed chunked prefill is disabled for UNO.
-- Ordinary overlap scheduling is supported. Tree mode does not yet support the separate `--enable-two-batch-overlap` feature.
+- CUDA supports ordinary overlap scheduling. Tree mode does not support the separate `--enable-two-batch-overlap` feature. Ascend NPU disables overlap scheduling to keep attention sequence lengths exact.
 
 ---
 

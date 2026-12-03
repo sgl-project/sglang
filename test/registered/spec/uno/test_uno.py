@@ -1,11 +1,12 @@
-"""End-to-end CUDA-graph coverage for linear and tree UNO decoding.
+"""End-to-end graph coverage for linear UNO on CUDA and Ascend and tree UNO on CUDA.
 
 The test runs both modes on the same prompts. Linear UNO alternates
 LoRA-draft and clean-target variants in one graph runner. Tree UNO uses a
 private LoRA-draft runner before native EAGLE tree verification. Besides the
 generation contract, short greedy comparisons guard lossless output parity
 with autoregressive decoding, and stochastic requests guard nontrivial TPF for
-both linear and tree sampling on a small, fixed GSM8K sample.
+both CUDA modes on a small, fixed GSM8K sample. Ascend verifies that both
+greedy and stochastic linear requests replay a decode graph.
 """
 
 import os
@@ -15,14 +16,16 @@ from unittest.mock import patch
 
 import requests
 from huggingface_hub import snapshot_download
+from prometheus_client.parser import text_string_to_metric_families
 
-from sglang.srt.utils import kill_process_tree
-from sglang.test.ci.ci_register import register_cuda_ci
+from sglang.srt.utils import is_npu
+from sglang.test.ci.ci_register import register_cuda_ci, register_npu_ci
 from sglang.test.test_utils import (
     DEFAULT_TIMEOUT_FOR_SERVER_LAUNCH,
     DEFAULT_URL_FOR_TEST,
     CustomTestCase,
     popen_launch_server,
+    terminate_and_kill_process_tree,
 )
 
 register_cuda_ci(
@@ -30,6 +33,8 @@ register_cuda_ci(
     stage="extra-a",
     runner_config="1-gpu-large",
 )
+register_npu_ci(est_time=360, suite="extra-b-test-1-npu-a3")
+register_npu_ci(est_time=360, suite="nightly-test-1-npu-a3", nightly=True)
 
 MODEL = "Qwen/Qwen3-8B"
 DEFAULT_UNO_LORA_REPO = "s-sahoo/uno-qwen3-8B"
@@ -124,25 +129,34 @@ class TestUnoCudaGraph(CustomTestCase):
     def setUpClass(cls):
         cls.base_url = DEFAULT_URL_FOR_TEST
         cls.adapter_path = _resolve_uno_lora_path()
+        cls.on_npu = is_npu()
 
     def _server_args(self, config: _UnoConfig | None) -> list[str]:
         args = [
             "--dtype",
             "bfloat16",
             "--attention-backend",
-            "fa3",
+            "ascend" if self.on_npu else "fa3",
             "--max-running-requests",
             str(len(PROMPTS)),
             "--cuda-graph-max-bs-decode",
             str(len(PROMPTS)),
             "--mem-fraction-static",
             "0.7",
-            "--page-size",
-            "1",
             "--disable-radix-cache",
             "--random-seed",
             "17",
         ]
+        if self.on_npu:
+            args.extend(
+                [
+                    "--cuda-graph-backend-decode",
+                    "full",
+                    "--enable-metrics",
+                ]
+            )
+        else:
+            args.extend(["--page-size", "1"])
         if config is not None:
             args.extend(
                 [
@@ -172,7 +186,7 @@ class TestUnoCudaGraph(CustomTestCase):
             return self._run_greedy_output_ids()
         finally:
             if process is not None:
-                kill_process_tree(process.pid)
+                terminate_and_kill_process_tree(process)
 
     def _run_config(self, config: _UnoConfig) -> tuple[float, list[list[int]]]:
         process = None
@@ -183,12 +197,31 @@ class TestUnoCudaGraph(CustomTestCase):
                 timeout=DEFAULT_TIMEOUT_FOR_SERVER_LAUNCH,
                 other_args=self._server_args(config),
             )
+            graph_replays = self._decode_graph_replays() if self.on_npu else 0
             greedy_output_ids = self._run_greedy_output_ids()
+            if self.on_npu:
+                after_greedy = self._decode_graph_replays()
+                self.assertGreater(after_greedy, graph_replays, "greedy graph replay")
             tpf = self._run_generation_contract(config)
+            if self.on_npu:
+                self.assertGreater(
+                    self._decode_graph_replays(), after_greedy, "sampling graph replay"
+                )
             return tpf, greedy_output_ids
         finally:
             if process is not None:
-                kill_process_tree(process.pid)
+                terminate_and_kill_process_tree(process)
+
+    def _decode_graph_replays(self) -> float:
+        response = requests.get(self.base_url + "/metrics", timeout=30)
+        response.raise_for_status()
+        return sum(
+            sample.value
+            for family in text_string_to_metric_families(response.text)
+            for sample in family.samples
+            if sample.name == "sglang:cuda_graph_passes_total"
+            and sample.labels.get("mode") == "decode_cuda_graph"
+        )
 
     def _run_greedy_output_ids(self) -> list[list[int]]:
         # A list-valued request can be admitted with different prefill batch
@@ -279,11 +312,12 @@ class TestUnoCudaGraph(CustomTestCase):
         )
         total_forwards = FORWARDS_PER_UNO_CYCLE * total_verify_ct
         tpf = total_completion_tokens / total_forwards
-        self.assertGreater(
-            tpf,
-            1.5,
-            f"{config.name} did not advance beyond autoregressive decoding: {tpf=}",
-        )
+        if not self.on_npu:
+            self.assertGreater(
+                tpf,
+                1.5,
+                f"{config.name} did not advance beyond autoregressive decoding: {tpf=}",
+            )
         return tpf
 
     def test_ar_parity_and_nontrivial_tpf(self):
@@ -291,11 +325,12 @@ class TestUnoCudaGraph(CustomTestCase):
 
         linear_tpf, linear_output_ids = self._run_config(LINEAR_CONFIG)
         self._assert_ar_parity("Linear", linear_output_ids, ar_output_ids)
+        print(f"UNO GSM8K sample: {linear_tpf=:.3f}")
 
-        tree_tpf, tree_output_ids = self._run_config(TREE_CONFIG)
-        self._assert_ar_parity("Tree", tree_output_ids, ar_output_ids)
-
-        print(f"UNO GSM8K sample: {linear_tpf=:.3f}, {tree_tpf=:.3f}")
+        if not self.on_npu:
+            tree_tpf, tree_output_ids = self._run_config(TREE_CONFIG)
+            self._assert_ar_parity("Tree", tree_output_ids, ar_output_ids)
+            print(f"UNO GSM8K sample: {tree_tpf=:.3f}")
 
 
 if __name__ == "__main__":
