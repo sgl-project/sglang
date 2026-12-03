@@ -2506,11 +2506,12 @@ class LowRatioCompressAscendBackendMixin:
         bs: int,
         tokens_per_req: int,
         device,
-        num_tokens: Optional[int] = None,
+        num_tokens: int,
+        *,
         forward_batch=None,
     ) -> None:
         """Allocate the aclgraph-persistent low-ratio buffers for one bs bucket."""
-        t = bs * tokens_per_req if num_tokens is None else int(num_tokens)
+        t = int(num_tokens)
 
         for ratio in self._dsv41_low_ratios():
             pad = min(t, t // ratio + bs)
@@ -2598,11 +2599,7 @@ class LowRatioCompressAscendBackendMixin:
             return
         # Variable-size dispatch tables: probe one tensor per attention type.
         ds41 = _ds41_ops()
-        cu_seqlens_q = getattr(metadata, "actual_seq_lengths_q_pa", None)
-        if cu_seqlens_q is None:
-            cu_seqlens_q = (
-                torch.arange(bs + 1, dtype=torch.int32, device=device) * tokens_per_req
-            )
+        cu_seqlens_q = metadata.actual_seq_lengths_q_pa
         probe_cmp_lengths = torch.zeros((t, 1), dtype=torch.int32, device=device)
         for ratio in (0, *self._dsv41_low_ratios()):
             attention_type = "win" if ratio == 0 else f"c{ratio}a"
@@ -2821,17 +2818,8 @@ class LowRatioCompressAscendBackendMixin:
         if raw_out_loc.numel() > 0:
             m = min(int(raw_out_loc.numel()), n)
             out_loc[:m] = raw_out_loc[:m]
-        # A3 uses the query mask to exclude TP-padded request rows. Preserve
-        # the upstream A5 live-prefix convention.
-
-        if layout is not None:
-            row_live = fm.dsv41_live_mask_buf
-        else:
-            row_live = (
-                ctx.live_seq_lens[: ctx.bs].to(torch.int64)
-                if is_npu_arch35()
-                else fm.seqused
-            ).repeat_interleave(w)
+        # Reuse the per-token live mask refreshed by _refresh_graph_seq_metadata.
+        row_live = fm.dsv41_live_mask_buf
         for ratio in self._dsv41_low_ratios():
             keep, pos_values, slot_values = self._dsv41_ratio_row_values(
                 positions, out_loc, ratio, int(self.page_size), row_live=row_live
