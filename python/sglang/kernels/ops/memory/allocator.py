@@ -11,7 +11,9 @@ def batch_scan_width(bs: int) -> int:
     return max(1 << max(bs - 1, 0).bit_length(), _MIN_BATCH_SCAN_WIDTH)
 
 
-@triton.jit(do_not_specialize=["num_pages", "full_page_representatives"])
+@triton.jit(
+    do_not_specialize=["num_pages", "full_page_representatives", "index_stride"]
+)
 def get_and_clear_swa_pages_kernel(
     full_page_representatives,
     mapping,
@@ -19,7 +21,7 @@ def get_and_clear_swa_pages_kernel(
     peers_mapped,
     page_mappings_valid,
     num_pages,
-    index_stride: tl.constexpr,
+    index_stride,
     page_size: tl.constexpr,
     CHECK_PAGE_MAPPINGS: tl.constexpr,
     BLOCK_PAGES: tl.constexpr,
