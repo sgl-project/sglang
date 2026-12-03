@@ -405,6 +405,8 @@ def _compare_routes(checkout, manifest_path, artifacts):
 
 DATASET_ID = "xai-org/RealworldQA"
 DATASET_REVISION = "17e7f75e092e47169732462ea3cdfebe911105dd"
+# Holds rows 0-382 of the test split at DATASET_REVISION.
+DATASET_SHARD = "data/test-00000-of-00002.parquet"
 SEED = 20260918
 # Drawn once with random.Random(SEED).sample(range(765), 16)[:2].
 ROW_IDS = (315, 157)
@@ -442,17 +444,21 @@ QUESTIONS = {
 
 
 def _benchmark_media(directory):
-    from datasets import Image, load_dataset
+    import pyarrow.parquet as pq
+    from huggingface_hub import hf_hub_download
 
-    rows = load_dataset(
-        DATASET_ID, "default", revision=DATASET_REVISION, split="test", streaming=True
-    ).cast_column("image", Image(decode=False))
+    # Read the rows from a downloaded shard. A streamed read stopped early leaves
+    # a background download running, which can crash the interpreter at exit.
+    shard = hf_hub_download(
+        DATASET_ID, DATASET_SHARD, repo_type="dataset", revision=DATASET_REVISION
+    )
+    table = pq.read_table(shard, columns=["image", "question"])
     images = []
-    for index, row in enumerate(rows.take(max(ROW_IDS) + 1)):
-        if index in ROW_IDS:
-            path = directory / f"realworldqa-{index}.image"
-            path.write_bytes(row["image"]["bytes"])
-            images.append((path, row["question"]))
+    for index in sorted(ROW_IDS):
+        row = table.slice(index, 1).to_pylist()[0]
+        path = directory / f"realworldqa-{index}.image"
+        path.write_bytes(row["image"]["bytes"])
+        images.append((path, row["question"]))
     video = directory / "testsrc.mp4"
     audio = directory / "tone.wav"
     for source, target in (

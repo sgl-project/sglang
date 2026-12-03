@@ -207,9 +207,9 @@ def draft_query_rope(q, positions, freqs_cis, rope_dim, norm_weight, eps, q_out)
         tail.copy_(torch.view_as_real(rotated).flatten(-2))
     else:
         if norm_weight is not None:
-            import torch_npu
+            from sgl_kernel_npu.operators import norm as npu_norm_ops
 
-            q = torch_npu.npu_rms_norm(q, norm_weight, eps)[0]
+            q = npu_norm_ops.rms_norm(q, norm_weight, eps)[0]
         draft_rope_(q, positions, freqs_cis, rope_dim)
     return q if q_out is None else q_out.copy_(q)
 

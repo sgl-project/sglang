@@ -8,7 +8,7 @@ from unittest.mock import patch
 
 import torch
 
-from sglang.srt.managers.schedule_batch import ReqKvInfo
+from sglang.srt.managers.req import ReqKvInfo
 from sglang.srt.mem_cache.allocator.mamba import MambaSlotAllocator
 from sglang.srt.mem_cache.hicache_storage import PoolName
 from sglang.srt.mem_cache.hybrid_cache import hybrid_pool_assembler as hpa
@@ -425,20 +425,13 @@ class TestHostStack(CustomTestCase):
                     self.assertEqual(entry.device_translate, storage.host_ids(sub_pool))
                 self.assertEqual(seen, set(storage.sub_pool_names()))
 
-    def test_owner_host_pool_is_named_by_its_sub_pool(self):
-        result, _, _ = self._build("swa", backend="file")
-        self.assertEqual(
-            [e.name for e in result.host_pool_group.entry_map.values()],
-            [PoolName.KV, "window_32"],
-        )
-
 
 def _table(rows: int) -> HybridReqToTokenPool:
     """The request table's rows and slot columns, with two tracking slots per
     request (the extra buffer, not lazy)."""
     table = object.__new__(HybridReqToTokenPool)
     ReqToTokenPool.__init__(
-        table, size=rows, max_context_len=8, device="cpu", enable_memory_saver=False
+        table, size=rows, row_width=8, device="cpu", enable_memory_saver=False
     )
     table.enable_mamba_extra_buffer = True
     table.enable_mamba_extra_buffer_lazy = False

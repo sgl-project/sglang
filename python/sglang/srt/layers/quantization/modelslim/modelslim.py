@@ -37,7 +37,11 @@ from sglang.srt.layers.quantization.modelslim.schemes.modelslim_qk_mxfp8_dynamic
     ModelSlimQKMXFP8DynamicVMXFP8PerChannelScheme,
 )
 from sglang.srt.layers.quantization.unquant import UnquantizedLinearMethod
-from sglang.srt.utils import apply_module_patch, is_npu
+from sglang.srt.utils import apply_module_patch
+from sglang.srt.utils.device import is_npu
+
+if is_npu():
+    from sgl_kernel_npu.operators import norm as npu_norm_ops
 
 if TYPE_CHECKING:
     from sglang.srt.layers.moe import MoeRunnerConfig
@@ -88,7 +92,7 @@ def npu_wrapper_rmsnorm_forward(func):
             )
             return out.to(x.dtype), residual_out
 
-        out = torch.ops.npu.npu_rms_norm(x, self.weight.data, self.variance_epsilon)[0]
+        out = npu_norm_ops.rms_norm(x, self.weight.data, self.variance_epsilon)[0]
         out = out + self.bias
         return out.to(x.dtype)
 

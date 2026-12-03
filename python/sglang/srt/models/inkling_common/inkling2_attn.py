@@ -4,6 +4,7 @@ from typing import NamedTuple
 import torch
 from torch import nn
 
+from sglang.kernels.arch import current_arch
 from sglang.kernels.ops.attention.inkling2_attn import (
     combine_gate_sink,
     compute_log_scaling_tau,
@@ -21,11 +22,23 @@ from sglang.kernels.ops.gemm.inkling2_linear import (
     linear_k_group_partials_pair,
     uses_k_groups,
 )
+from sglang.srt.batch_invariant_ops import is_batch_invariant_mode_enabled
 from sglang.srt.environ import envs
 from sglang.srt.layers.linear import MergedColumnParallelLinear, RowParallelLinear
+from sglang.srt.layers.quantization.unquant import (
+    UnquantizedLinearMethod,
+    get_bf16_gemm_backend,
+)
 from sglang.srt.layers.radix_attention import RadixAttention
 from sglang.srt.layers.utils.common import add_prefix, set_weight_attrs
+from sglang.srt.mem_cache.kv_cache_dtype import mxfp8_kv_via_bf16
+from sglang.srt.model_executor.cuda_graph_config import (
+    Backend,
+    Phase,
+    check_cuda_graph_backend,
+)
 from sglang.srt.model_executor.forward_context import get_attn_backend
+from sglang.srt.model_executor.runner_utils.capture_mode import get_is_capture_mode
 from sglang.srt.models.inkling_common.attn import (
     RelLogitsProj,
     get_inkling_relative_attention_score_mod,
@@ -33,13 +46,40 @@ from sglang.srt.models.inkling_common.attn import (
 )
 from sglang.srt.models.inkling_common.inkling2_sconv import ShortConvolution
 from sglang.srt.models.inkling_common.sconv import SconvType
-from sglang.srt.runtime_context import get_model, get_parallel, get_platform
+from sglang.srt.runtime_context import (
+    get_disagg,
+    get_exec,
+    get_flags,
+    get_forward,
+    get_model,
+    get_parallel,
+    get_platform,
+    get_spec,
+)
+from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
 from sglang.srt.utils import get_device_core_count
 
 PADDED_DECODE_MIN_TOKENS = 8
 # linear() sums split-K partials up to this many rows (its tiles < 256 branch).
 PAIRED_PARTIALS_MAX_TOKENS = 2048
 VERIFY_REL_BIAS_MAX_TOKENS = 32
+QKVR_SHARD_K = 0
+QKVR_SHARD_V = 1
+QKVR_SHARD_Q = 2
+QKVR_SHARD_R = 3
+QKVR_SHARD_GATE = 4
+QKVR_SHARD_SINK = 5
+QKVR_SHARD_PAD = 6
+QKVR_PROJECTION_NAMES = (
+    "wk_dv",
+    "wv_dv",
+    "wq_du",
+    "wr_du",
+    "gate_attn",
+    "attn_sink_proj",
+)
+# Cold-L2 3-slice vs stacked-3M crossover on SM12x.
+SLICED_QKVR_MIN_TOKENS = 256
 
 
 def wave_fill_splits(tiles, sms, max_splits=128, min_fill=0.9):
@@ -54,6 +94,40 @@ def wave_fill_splits(tiles, sms, max_splits=128, min_fill=0.9):
         if fill > best_fill:
             best, best_fill = splits, fill
     return best
+
+
+def _worker_can_decode():
+    # A PD prefill worker decodes only after a role switch or in a decode graph
+    # capture, and capture_decode_graph skips that capture for a speculative target.
+    disagg = get_disagg()
+    if disagg.disaggregation_mode != "prefill" or disagg.enable_pd_role_switch:
+        return True
+    # A draft model builds inside draft_model_build_scope.
+    speculative_target = (
+        SpeculativeAlgorithm.from_string(
+            get_spec().speculative_algorithm
+        ).is_speculative()
+        and not get_flags().moe.in_speculative_scope
+    )
+    return not (
+        speculative_target or check_cuda_graph_backend(Phase.DECODE, Backend.DISABLED)
+    )
+
+
+def _check_mxfp8_decode_prologue(fused_decode_prologue):
+    # SM90 and SM120 decode an MXFP8 cache only through the relative-bias decode
+    # kernel, which runs on the fused decode prologue.
+    if (
+        not fused_decode_prologue
+        and get_model().kv_cache_dtype == "mxfp8"
+        and mxfp8_kv_via_bf16(platform=get_platform())
+        and _worker_can_decode()
+    ):
+        raise ValueError(
+            f"--kv-cache-dtype mxfp8 on SM{get_platform().device_sm} needs Inkling 2's "
+            "fused decode prologue, which this attention config does not allow "
+            "(for example use_value_norm_no_gamma=false)."
+        )
 
 
 class AttentionSources(NamedTuple):
@@ -85,6 +159,7 @@ class QKL2Clip(nn.Module):
         self.threshold = threshold
         self.eps = eps
         self.tp_rank = tp_rank
+        self.hip = get_platform().is_hip
         if learnable_scale:
             self.scale = nn.Parameter(torch.empty(num_heads, dim), requires_grad=False)
             set_weight_attrs(self.scale, {"weight_loader": self.weight_loader})
@@ -100,6 +175,12 @@ class QKL2Clip(nn.Module):
         param.data.copy_(loaded_weight)
 
     def forward(self, x, *, output_scale=None):
+        if self.hip:
+            from sglang.kernels.ops.layernorm.inkling2_norm_hip import l2_clip
+
+            return l2_clip(
+                x, self.threshold, self.eps, scale=self.scale, output_scale=output_scale
+            ).view(x.shape)
         from sglang.kernels.ops.layernorm.inkling2_qk_l2_clip import (
             qk_l2_clip_fwd_cutedsl,
         )
@@ -132,14 +213,15 @@ class Inkling2Attention(nn.Module):
         self.d_rel = config.d_rel
         self.is_local = is_local
         self.layer_id = layer_id
+        self.hip = get_platform().is_hip
         self.scaling = self.head_dim**-0.5
         self.rel_extent = config.sliding_window_size if is_local else config.rel_extent
         self.log_scaling_n_floor = config.log_scaling_n_floor
         self.log_scaling_alpha = config.log_scaling_alpha
         self.split_sizes = [
+            self.num_tp_kv_heads * self.head_dim,
+            self.num_tp_kv_heads * self.head_dim,
             self.num_tp_heads * self.head_dim,
-            self.num_tp_kv_heads * self.head_dim,
-            self.num_tp_kv_heads * self.head_dim,
             self.num_tp_heads * self.d_rel,
             self.num_tp_heads * self.head_dim,
             self.num_tp_heads,
@@ -147,15 +229,17 @@ class Inkling2Attention(nn.Module):
         qkvr_pad_size = -sum(self.split_sizes) % 8
         if qkvr_pad_size:
             self.split_sizes.append(qkvr_pad_size)
-        self.qkvr = MergedColumnParallelLinear(
+        self.kvqr = MergedColumnParallelLinear(
             config.hidden_size,
             [size * self.tp_size for size in self.split_sizes],
             bias=config.q_bias,
             parallel_group="attn_tp",
-            prefix=add_prefix("qkvr", prefix),
+            prefix=add_prefix("kvqr", prefix),
         )
-        if self.qkvr.bias is not None:
-            self.qkvr.bias.data.zero_()
+        if qkvr_pad_size:
+            self.kvqr.weight.data[-qkvr_pad_size:].zero_()
+        if self.kvqr.bias is not None:
+            self.kvqr.bias.data.zero_()
         self.wo_ud = RowParallelLinear(
             self.head_dim * self.num_total_heads,
             config.hidden_size,
@@ -213,19 +297,41 @@ class Inkling2Attention(nn.Module):
         self.v_sconv = ShortConvolution(
             sconv_type=SconvType.V_LOCAL if is_local else SconvType.V_FULL, **conv_args
         )
-        self.attn = RadixAttention(
-            self.num_tp_heads,
-            self.head_dim,
-            self.scaling,
-            self.num_tp_kv_heads,
-            layer_id,
-            sliding_window_size=config.sliding_window_size - 1 if is_local else -1,
-            prefix=add_prefix("attn", prefix),
-            out_dtype=torch.float32,
-            num_splits=1,
-            pack_gqa=False,
-            strided_lse=True,
+        # A looped core layer visits num_passes times. Each visit keeps its own
+        # conv state; KV is per pass too unless the passes share the cache.
+        num_passes = (
+            config.loop_config["num_passes"]
+            if layer_id in config.loop_core_layers
+            else 1
         )
+        self.conv_layer_ids = tuple(
+            config.conv_layer_id(layer_id, pass_idx) for pass_idx in range(num_passes)
+        )
+        pass_cache_layer_ids = [
+            config.cache_layer_id(layer_id, pass_idx) for pass_idx in range(num_passes)
+        ]
+        cache_layer_ids = list(dict.fromkeys(pass_cache_layer_ids))
+        self.pass_attn_index = tuple(
+            cache_layer_ids.index(cache_layer_id)
+            for cache_layer_id in pass_cache_layer_ids
+        )
+        attention = [
+            RadixAttention(
+                self.num_tp_heads,
+                self.head_dim,
+                self.scaling,
+                self.num_tp_kv_heads,
+                cache_layer_id,
+                sliding_window_size=config.sliding_window_size - 1 if is_local else -1,
+                prefix=add_prefix("attn", prefix),
+                out_dtype=torch.float32,
+                num_splits=1,
+                pack_gqa=False,
+                strided_lse=True,
+            )
+            for cache_layer_id in cache_layer_ids
+        ]
+        self.attn = attention[0] if len(attention) == 1 else nn.ModuleList(attention)
         # FA4 packs GQA heads only for group sizes dividing 128, so decode pads
         # each KV group with zero query heads up to the next power of two.
         group = self.num_tp_heads // self.num_tp_kv_heads
@@ -245,20 +351,30 @@ class Inkling2Attention(nn.Module):
             and self.q_l2_clip.eps == self.k_l2_clip.eps == self.rel_l2_clip.eps
             and self.k_sconv.use_residual
             and self.v_sconv.use_residual
+            # ROCm: its decode prologue rounds differently from the prefill route
+            and not (
+                self.hip and get_exec().deterministic.enable_deterministic_inference
+            )
         )
+        _check_mxfp8_decode_prologue(self.fused_decode_prologue)
         self.attn_padded = (
-            RadixAttention(
-                self.num_tp_kv_heads * self.padded_group,
-                self.head_dim,
-                self.scaling,
-                self.num_tp_kv_heads,
-                layer_id,
-                sliding_window_size=config.sliding_window_size - 1 if is_local else -1,
-                prefix=add_prefix("attn_padded", prefix),
-                out_dtype=torch.float32,
-                num_splits=0 if get_platform().is_sm90 else 1,
-                pack_gqa=True,
-                strided_lse=True,
+            nn.ModuleList(
+                RadixAttention(
+                    self.num_tp_kv_heads * self.padded_group,
+                    self.head_dim,
+                    self.scaling,
+                    self.num_tp_kv_heads,
+                    cache_layer_id,
+                    sliding_window_size=(
+                        config.sliding_window_size - 1 if is_local else -1
+                    ),
+                    prefix=add_prefix("attn_padded", prefix),
+                    out_dtype=torch.float32,
+                    num_splits=0 if get_platform().is_sm90 else 1,
+                    pack_gqa=True,
+                    strided_lse=True,
+                )
+                for cache_layer_id in cache_layer_ids
             )
             if group > 1 and 128 % group
             else None
@@ -267,6 +383,8 @@ class Inkling2Attention(nn.Module):
         self.verify_max_splits = (
             -(-config.sliding_window_size // 128) + 1 if is_local else 128
         )
+        # SM120 has no NVLink multicast.
+        self.group_all_reduce = get_platform().is_sm120
 
     def _pad_heads(self, x):
         return pad_head_groups(
@@ -319,10 +437,12 @@ class Inkling2Attention(nn.Module):
         *,
         verify=False,
         shear=None,
+        kv_pool=None,
     ):
         """_prologue and rel_logits_proj in one kernel; q and the rel bias come out
         padded when padded. With verify (MTP verify tokens), the K/V conv windows
-        are saved instead of updating the conv cache; shear: see attention_prologue."""
+        are saved instead of updating the conv cache; shear: see attention_prologue.
+        kv_pool (k_buffer, v_buffer, loc) also stores K and V into the KV cache."""
         meta = self.k_sconv._conv_state(forward_batch)
         if self.is_local:
             k_weight, v_weight = self.k_sconv._weight_2d(), self.v_sconv._weight_2d()
@@ -333,7 +453,7 @@ class Inkling2Attention(nn.Module):
             k_proj = self.k_sconv.weight_proj.to(k.dtype)
             v_proj = self.v_sconv.weight_proj.to(v.dtype)
             if (
-                uses_k_groups(k_source, k_proj)
+                uses_k_groups(k_source, k_proj, partials=True)
                 and k_source.shape[0] <= PAIRED_PARTIALS_MAX_TOKENS
                 and k_source.stride() == v_source.stride()
                 and k_proj.stride() == v_proj.stride()
@@ -385,17 +505,166 @@ class Inkling2Attention(nn.Module):
                 if verify
                 else None
             ),
+            kv_pool=kv_pool,
         )
 
-    def _project_qkvr(self, x):
-        projected, _ = self.qkvr(x)
-        return projected.split(self.split_sizes, dim=-1)[:6]
+    @torch.no_grad()
+    def kvqr_to_canonical(self, tensor: torch.Tensor) -> torch.Tensor:
+        """Permute rank-local [k, v, q, r, gate, sink(, pad)] rows to [q, k, v, ...]."""
+        data = tensor.detach()
+        q_lo = self.split_sizes[QKVR_SHARD_K] + self.split_sizes[QKVR_SHARD_V]
+        q_w = self.split_sizes[QKVR_SHARD_Q]
+        rest_lo = q_lo + q_w
+        return torch.cat(
+            [
+                data.narrow(0, q_lo, q_w),
+                data.narrow(0, 0, q_lo),
+                data.narrow(0, rest_lo, data.shape[0] - rest_lo),
+            ],
+            dim=0,
+        ).contiguous()
 
-    def _project_sources(self, sources):
-        if len({id(sources.q), id(sources.k), id(sources.v)}) == 3:
+    @torch.no_grad()
+    def canonical_to_kvqr(self, tensor: torch.Tensor) -> torch.Tensor:
+        """Permute rank-local [q, k, v, r, gate, sink(, pad)] rows to [k, v, q, ...]."""
+        data = tensor.detach()
+        kv_w = self.split_sizes[QKVR_SHARD_K] + self.split_sizes[QKVR_SHARD_V]
+        q_w = self.split_sizes[QKVR_SHARD_Q]
+        rest_lo = q_w + kv_w
+        return torch.cat(
+            [
+                data.narrow(0, q_w, kv_w),
+                data.narrow(0, 0, q_w),
+                data.narrow(0, rest_lo, data.shape[0] - rest_lo),
+            ],
+            dim=0,
+        ).contiguous()
+
+    def _split_qkvr(self, projected):
+        k, v, q, r, gate, sinks = projected.split(self.split_sizes, dim=-1)[:6]
+        return q, k, v, r, gate, sinks
+
+    def _project_qkvr(self, x):
+        projected, _ = self.kvqr(x)
+        return self._split_qkvr(projected)
+
+    def _can_use_qkvr_fast_path(self) -> bool:
+        return not (
+            type(self.kvqr) is not MergedColumnParallelLinear
+            or type(self.kvqr.quant_method) is not UnquantizedLinearMethod
+            or type(self.kvqr.weight.data) is not torch.Tensor
+            or (
+                self.kvqr.bias is not None
+                and type(self.kvqr.bias.data) is not torch.Tensor
+            )
+            or self.kvqr.gather_output
+            or self.kvqr.skip_bias_add
+            or self.kvqr._forward_hooks
+            or self.kvqr._forward_pre_hooks
+            or nn.modules.module._global_forward_hooks
+            or nn.modules.module._global_forward_pre_hooks
+            or (get_forward().sp_active and self.tp_size > 1)
+            or torch.compiler.is_compiling()
+            or is_batch_invariant_mode_enabled()
+            or get_exec().deterministic.enable_deterministic_inference
+            or not get_bf16_gemm_backend().is_auto()
+        )
+
+    def _can_slice_qkvr_prefill(self, *, sources, weight, bias, v_lo, q_lo) -> bool:
+        q, k, v = sources.q, sources.k, sources.v
+        return (
+            bias is None
+            and q.is_cuda
+            and q.ndim == 2
+            and q.shape[0] >= SLICED_QKVR_MIN_TOKENS
+            and k.shape == q.shape
+            and v.shape == q.shape
+            and weight.ndim == 2
+            and 0 < q.shape[1] == weight.shape[1]
+            and weight.shape[0] == sum(self.split_sizes)
+            and 0 < v_lo < q_lo < weight.shape[0]
+            and q.dtype == k.dtype == v.dtype == weight.dtype == torch.bfloat16
+            and q.device == k.device == v.device == weight.device
+            and all(
+                t.stride(1) == 1 and t.stride(0) >= t.shape[1]
+                for t in (q, k, v, weight)
+            )
+            and not (
+                torch.is_grad_enabled()
+                and (
+                    q.requires_grad
+                    or k.requires_grad
+                    or v.requires_grad
+                    or weight.requires_grad
+                )
+            )
+            and not torch.is_autocast_enabled("cuda")
+        )
+
+    def _project_qkvr_3src_sliced(self, *, sources, weight, v_lo, q_lo):
+        n = weight.shape[0]
+        projected = sources.q.new_empty((sources.q.shape[0], n))
+        for src, lo, hi in (
+            (sources.k, 0, v_lo),
+            (sources.v, v_lo, q_lo),
+            (sources.q, q_lo, n),
+        ):
+            torch.mm(src, weight[lo:hi].t(), out=projected[:, lo:hi])
+        return projected
+
+    def _project_sources(self, sources, forward_mode=None):
+        if (
+            sources.q.shape[0] > 0
+            and len({id(sources.q), id(sources.k), id(sources.v)}) == 3
+            and type(self.kvqr) is MergedColumnParallelLinear
+        ):
+            if get_platform().is_sm120 and self._can_use_qkvr_fast_path():
+                v_lo = self.split_sizes[QKVR_SHARD_K]
+                q_lo = v_lo + self.split_sizes[QKVR_SHARD_V]
+                weight = self.kvqr.weight
+                bias = self.kvqr.bias
+                if get_is_capture_mode() and (
+                    forward_mode is None
+                    or forward_mode.is_decode()
+                    or forward_mode.is_target_verify()
+                ):
+                    from sglang.kernels.ops.gemm.sm12x_bf16_gemv import (
+                        sm12x_bf16_gemv_3src,
+                        use_sm12x_bf16_gemv_3src,
+                    )
+
+                    gemv_kwargs = dict(
+                        xq=sources.q,
+                        xk=sources.k,
+                        xv=sources.v,
+                        weight=weight,
+                        k_lo=0,
+                        v_lo=v_lo,
+                        r_lo=q_lo,
+                        bias=bias,
+                    )
+                    if use_sm12x_bf16_gemv_3src(**gemv_kwargs):
+                        projected = sm12x_bf16_gemv_3src(
+                            **gemv_kwargs, use_pdl=current_arch().is_sm(12, 0)
+                        )
+                        return self._split_qkvr(projected)
+                if self._can_slice_qkvr_prefill(
+                    sources=sources,
+                    weight=weight,
+                    bias=bias,
+                    v_lo=v_lo,
+                    q_lo=q_lo,
+                ):
+                    projected = self._project_qkvr_3src_sliced(
+                        sources=sources,
+                        weight=weight,
+                        v_lo=v_lo,
+                        q_lo=q_lo,
+                    )
+                    return self._split_qkvr(projected)
             q_proj, k_proj, v_proj = (
-                projected.split(self.split_sizes, dim=-1)[:6]
-                for projected in self.qkvr(_stacked(sources))[0].chunk(3)
+                self._split_qkvr(projected)
+                for projected in self.kvqr(_stacked(sources))[0].chunk(3)
             )
             q, _, _, r, gate, sinks = q_proj
             return q, k_proj[1], v_proj[2], r, gate, sinks
@@ -411,35 +680,60 @@ class Inkling2Attention(nn.Module):
         q, _, _, r, gate, sinks = q_proj
         return q, k_proj[1], v_proj[2], r, gate, sinks
 
-    def forward(self, hidden_states, positions, forward_batch):
-        assert serving_attention_backend(forward_batch) == "fa4", (
-            "Inkling2 requires FA4 attention"
-        )
+    def forward(self, hidden_states, positions, forward_batch, *, pass_idx=0):
+        index = self.pass_attn_index[pass_idx]
+        attn = self.attn[index] if isinstance(self.attn, nn.ModuleList) else self.attn
+        attn_padded = None if self.attn_padded is None else self.attn_padded[index]
+        conv_layer_id = self.conv_layer_ids[pass_idx]
+        with (
+            self.k_sconv.state_layer_override(conv_layer_id),
+            self.v_sconv.state_layer_override(conv_layer_id),
+        ):
+            return self._forward(
+                hidden_states,
+                positions,
+                forward_batch,
+                attn=attn,
+                attn_padded=attn_padded,
+            )
+
+    def _forward(self, hidden_states, positions, forward_batch, *, attn, attn_padded):
+        assert serving_attention_backend(forward_batch) == (
+            "triton" if self.hip else "fa4"
+        ), "Inkling2 requires FA4 attention (Triton on ROCm)"
         mxfp8 = get_model().kv_cache_dtype == "mxfp8"
+        fa4_mxfp8 = mxfp8 and not mxfp8_kv_via_bf16(platform=get_platform())
         sources = (
             AttentionSources(hidden_states, hidden_states, hidden_states)
             if isinstance(hidden_states, torch.Tensor)
             else hidden_states
         )
-        q, k, v, r, gate, sinks = self._project_sources(sources)
-        tokens = q.shape[0]
         mode = forward_batch.forward_mode
+        q, k, v, r, gate, sinks = self._project_sources(sources, mode)
+        tokens = q.shape[0]
+        if self.hip:
+            from sglang.srt.models.inkling_common.inkling2_attn_hip import forward
+
+            return forward(
+                self, attn, q, k, v, r, gate, sinks, sources, positions, forward_batch
+            )
         verify = mode.is_target_verify()
         compact = (
-            not mxfp8
+            not fa4_mxfp8
             and self.fused_decode_prologue
             and (
                 mode.is_decode()
                 or verify
                 and (
                     get_platform().is_sm90
+                    or mxfp8
                     or envs.SGLANG_OPT_INKLING2_VERIFY_REL_BIAS_KERNEL.get()
                     and tokens <= VERIFY_REL_BIAS_MAX_TOKENS
                 )
             )
         )
         padded = (
-            self.attn_padded is not None
+            attn_padded is not None
             and not compact
             and (get_platform().is_sm90 or tokens >= PADDED_DECODE_MIN_TOKENS)
             and (mode.is_decode() or verify)
@@ -451,17 +745,19 @@ class Inkling2Attention(nn.Module):
             )
         elif padded and verify and self.fused_decode_prologue:
             fa_meta = get_attn_backend().forward_metadata
-            # The MXFP8 score modifier consumes the unsheared relative-bias row.
+            # The MXFP8 score modifier consumes the unsheared relative-bias row;
+            # SM120 FA4 tiles differ from the 128-row preshear layout, so it shears.
             presheared = (
                 not mxfp8
                 and not get_platform().is_sm90
+                and not get_platform().is_sm120
                 and fa_meta.swa_spec_metadata is None
                 and fa_meta.max_seq_len_q * self.padded_group <= 128
             )
             shear = (
                 (
                     fa_meta.cache_seqlens_int32,
-                    self.attn.sliding_window_size if self.is_local else None,
+                    attn.sliding_window_size if self.is_local else None,
                 )
                 if presheared
                 else None
@@ -485,7 +781,7 @@ class Inkling2Attention(nn.Module):
                 q, rel_bias = self._pad_heads(q), self._pad_heads(rel_bias)
         bias_kwargs = {"rel_bias_presheared": True} if presheared else {}
         output_dtype = q.dtype
-        if mxfp8:
+        if fa4_mxfp8:
             from sglang.kernels.ops.quantization.mxfp8_quant import to_mxfp8
 
             quantized_q = to_mxfp8(q.reshape(tokens, -1, self.head_dim))
@@ -499,7 +795,7 @@ class Inkling2Attention(nn.Module):
         else:
             attention_kwargs = dict(rel_bias=rel_bias, **bias_kwargs)
         if compact:
-            output = self.attn(
+            output = attn(
                 q,
                 k,
                 v,
@@ -525,8 +821,8 @@ class Inkling2Attention(nn.Module):
                         get_device_core_count(q.device.index),
                         self.verify_max_splits,
                     )
-                self.attn_padded.num_splits = num_splits
-            output, lse = self.attn_padded(
+                attn_padded.num_splits = num_splits
+            output, lse = attn_padded(
                 q,
                 k,
                 v,
@@ -536,7 +832,7 @@ class Inkling2Attention(nn.Module):
             )
             head_groups = (self.num_tp_heads // self.num_tp_kv_heads, self.padded_group)
         else:
-            output, lse = self.attn(
+            output, lse = attn(
                 q,
                 k,
                 v,
@@ -556,7 +852,7 @@ class Inkling2Attention(nn.Module):
             )
         parallel = get_parallel()
         multicast = parallel.moe_ep_size > 1
-        if (
+        if self.group_all_reduce or (
             multicast
             and (mode.is_decode() or verify)
             and envs.SGLANG_OPT_INKLING2_ATTN_PUSH_ALL_REDUCE.get()

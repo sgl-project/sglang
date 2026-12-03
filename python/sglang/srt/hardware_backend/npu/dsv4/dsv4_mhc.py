@@ -1,41 +1,15 @@
-"""Ascend mHC kernels and the FP32 fallback for lagged pre-mix."""
+"""Ascend mHC pre-mix and residual mixing kernels."""
 
 from __future__ import annotations
 
 from typing import TYPE_CHECKING
 
 import torch
-import torch.nn.functional as F
 
 from sglang.srt.hardware_backend.npu.utils import is_npu_arch22, is_npu_arch35
 
 if TYPE_CHECKING:
-    from sglang.srt.models.deepseek_v4_mhc import HcSubLayer, HcTriplet
-
-
-def mix_stats_torch(hc: HcSubLayer, x: torch.Tensor) -> HcTriplet:
-    """FP32 counterpart of hc_mix_stats + hc_split_sinkhorn.
-
-    The first row normalization adds eps *after* softmax; subsequent row and
-    column normalizations add it to the denominator, matching the fused kernel.
-    The loop bound is model-static and introduces no host reads during capture.
-    """
-    cfg = hc.cfg
-    flat = x.flatten(1).float()
-    inv_rms = torch.rsqrt(flat.square().mean(-1, keepdim=True) + cfg.rms_eps)
-    mixes = F.linear(flat, hc.fn.float()) * inv_rms
-    h = cfg.mult
-    pre = torch.sigmoid(mixes[:, :h] * hc.scale[0] + hc.base[:h]) + cfg.eps
-    post_mix = 2.0 * torch.sigmoid(
-        mixes[:, h : 2 * h] * hc.scale[1] + hc.base[h : 2 * h]
-    )
-    comb = (mixes[:, 2 * h :] * hc.scale[2] + hc.base[2 * h :]).reshape(-1, h, h)
-    comb = torch.softmax(comb, dim=-1) + cfg.eps
-    comb = comb / (comb.sum(dim=-2, keepdim=True) + cfg.eps)
-    for _ in range(cfg.sinkhorn_iters - 1):
-        comb = comb / (comb.sum(dim=-1, keepdim=True) + cfg.eps)
-        comb = comb / (comb.sum(dim=-2, keepdim=True) + cfg.eps)
-    return pre, post_mix, comb
+    from sglang.srt.models.deepseek_v4_mhc import HcSubLayer
 
 
 def post_torch(
@@ -51,18 +25,11 @@ def post_torch(
     ).to(x.dtype)
 
 
-def try_mix_stats(hc: HcSubLayer, x: torch.Tensor) -> HcTriplet | None:
-    # On 950 the four-output pre kernel supplies these stats at combine time.
-    return None if is_npu_arch35() else mix_stats_torch(hc, x)
-
-
-def _premix_torch(x, pre):
-    return (pre.unsqueeze(-1) * x.float()).sum(dim=1).to(x.dtype)
-
-
 def try_draft_premix(x, pre):
     # The 910 draft does not use the Triton mhc_combine kernel.
-    return _premix_torch(x, pre) if is_npu_arch22() else None
+    if is_npu_arch22():
+        return (pre.unsqueeze(-1) * x.float()).sum(dim=1).to(x.dtype)
+    return None
 
 
 def pre_with_stats(hc: HcSubLayer, x: torch.Tensor, previous_pre):
@@ -74,11 +41,6 @@ def pre_with_stats(hc: HcSubLayer, x: torch.Tensor, previous_pre):
             x.new_empty((0, cfg.mult), dtype=torch.float32),
             x.new_empty((0, cfg.mult, cfg.mult), dtype=torch.float32),
         )
-
-    stats = try_mix_stats(hc, x)
-    if stats is not None:
-        mixed = x[:, 0, :] if previous_pre is None else _premix_torch(x, previous_pre)
-        return mixed, stats
 
     from sgl_kernel_npu.operators.hyper_conn import mhc_pre_dpskv4
 
@@ -97,7 +59,6 @@ def pre_with_stats(hc: HcSubLayer, x: torch.Tensor, previous_pre):
         cfg.rms_eps,
         pre_mix=previous_pre,
         return_pre=True,
-        impl="cann_recipes_infer_cann920",
     )
     return mixed, (pre, post_mix, comb)
 
