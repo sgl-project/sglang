@@ -44,6 +44,29 @@ def _rms_norm_tiled_onepass(
     tl.store(y_blk, x * rstd * w, mask=mask)
 
 
+def _is_packed_head_view(x: torch.Tensor) -> bool:
+    if (
+        x.ndim != 4
+        or not x.is_cuda
+        or torch.version.hip is not None
+        or x.dtype != torch.bfloat16
+    ):
+        return False
+    batch, tokens, heads, dim = x.shape
+    token_stride = x.stride(1)
+    return (
+        dim == 128
+        and x.numel() > 0
+        and x.stride(-1) == 1
+        and x.stride(-2) == dim
+        and token_stride > heads * dim
+        # Batch and token must share a single linear index.
+        and (batch == 1 or x.stride(0) == tokens * token_stride)
+        # The Triton pointer offsets above use signed 32-bit row arithmetic.
+        and (batch * tokens - 1) * token_stride + heads * dim <= 2**31
+    )
+
+
 def _fake_one_pass(x, w, eps=1e-6):
     return torch.empty_like(x, memory_format=torch.contiguous_format)
 
@@ -54,25 +77,12 @@ def _triton_one_pass_rms_norm_cuda(
 ) -> torch.Tensor:
     shape = x.shape
     D = shape[-1]
-    if (
-        x.ndim == 4
-        and x.dtype == torch.bfloat16
-        and torch.version.hip is None
-        and D == 128
-        and x.numel() > 0
-        and x.stride(-1) == 1
-        and x.stride(-2) == D
-        and x.stride(1) > shape[2] * D
-        and (shape[0] == 1 or x.stride(0) == shape[1] * x.stride(1))
-        and (shape[0] * shape[1] - 1) * x.stride(1) + shape[2] * D <= 2**31
-    ):
-        # [batch, token, head, dim] with gaps only between adjacent tokens.
+    if _is_packed_head_view(x):
         heads, token_stride = shape[2], x.stride(1)
-        S = x.numel() // D
     else:
         x = x.contiguous().reshape(-1, D)
-        S, D = x.shape
         heads, token_stride = 1, D
+    S = x.numel() // D
     y = torch.empty(shape, dtype=x.dtype, device=x.device)
 
     block_size_seq = min(16, triton.next_power_of_2(max(1, S // 512)))

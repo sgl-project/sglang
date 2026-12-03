@@ -107,6 +107,20 @@ def test_one_pass_rmsnorm_with_batch_padding():
     torch.testing.assert_close(actual, expected, rtol=0, atol=0)
 
 
+def test_one_pass_rmsnorm_packed_fake_layout():
+    from torch._subclasses.fake_tensor import FakeTensorMode
+
+    from sglang.kernels.ops.diffusion import triton_one_pass_rms_norm
+
+    with FakeTensorMode():
+        packed = torch.empty(2, 17, 48, 128, device=DEVICE, dtype=torch.bfloat16)
+        x = packed[:, :, 32:40]
+        weight = torch.ones(128, device=DEVICE, dtype=x.dtype)
+        result = triton_one_pass_rms_norm(x, weight)
+        assert result.shape == x.shape
+        assert result.is_contiguous()
+
+
 # ---------------------------------------------------------------------------
 # GroupNorm + SiLU
 # ---------------------------------------------------------------------------
