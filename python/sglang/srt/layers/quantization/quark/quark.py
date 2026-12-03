@@ -419,7 +419,9 @@ class QuarkConfig(QuantizationConfig):
             if glob is not None:
                 # a producer glob names checkpoint modules: rename it as
                 # written, then translate it, since the mapper cannot see
-                # into a regex
+                # into a regex; the unmapped entry stays, so a glob that
+                # already matched SGLang's names keeps matching them
+                expanded.append(entry)
                 expanded.extend(
                     _exclude_glob_to_regex(name)
                     for name in hf_to_sglang_mapper.apply_list([glob])
