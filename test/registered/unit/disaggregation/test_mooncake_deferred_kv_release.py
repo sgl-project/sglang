@@ -7,6 +7,7 @@ Only the transfer worker can send that ACK after its write has drained.
 import threading
 import unittest
 from collections import defaultdict
+from dataclasses import replace
 from unittest.mock import MagicMock
 
 import numpy as np
@@ -189,6 +190,60 @@ class TestMooncakeAbortNotification(
                 kw["bootstrap_room"], kw["status"]
             )
         )
+
+    def _prepare_staging_worker(self, manager, num_dsts=1):
+        self._prepare_worker(manager, num_dsts=num_dsts)
+        manager.enable_staging = True
+        manager.is_mla_backend = False
+        manager.attn_tp_size = 1
+        manager.kv_args.main_kv_page_row = False
+        strategy = MagicMock()
+        manager._try_create_staging_strategy = MagicMock(return_value=strategy)
+        for dst in manager.decode_kv_args_table.values():
+            dst.dst_attn_tp_size = 2
+            dst.staging_base_ptr, dst.staging_total_size = 4096, 256
+        manager.send_chunk_ready = MagicMock()
+        strategy.transfer.return_value = 0
+        return strategy
+
+    def test_staged_pages_are_truncated_per_peer(self):
+        manager = _manager(enabled=False)
+        strategy = self._prepare_staging_worker(manager, num_dsts=2)
+        first, second = manager.transfer_infos[ROOM].values()
+        second.dst_kv_indices = np.array([3, 4], dtype=np.int32)
+        chunk = _chunk()
+        chunk.index_slice = slice(0, 2)
+        chunk.prefill_kv_indices = np.array([7, 9], dtype=np.int32)
+        strategy.check_ready.return_value = (True, 0, 0, 0, 128)
+        queue = MagicMock()
+        queue.get.side_effect = [chunk, None]
+        manager.transfer_worker(queue, executor=None, staging_buffer=object())
+        self.assertEqual(
+            [(c.args[0], c.args[1].tolist()) for c in strategy.transfer.call_args_list],
+            [(first.mooncake_session_id, [7]), (second.mooncake_session_id, [7, 9])],
+        )
+        self.assertEqual(chunk.prefill_kv_indices.tolist(), [7, 9])
+        self.assertEqual(
+            [c.kwargs["num_pages"] for c in manager.send_chunk_ready.call_args_list],
+            [1, 2],
+        )
+
+    def test_invalid_staging_reservation_only_fails_its_room(self):
+        manager = _manager(enabled=False)
+        strategy = self._prepare_staging_worker(manager)
+        req = next(iter(manager.transfer_infos[ROOM].values()))
+        next_room = ROOM + 1
+        manager.transfer_infos[next_room] = {"peer": replace(req, room=next_room)}
+        manager.request_status[next_room] = KVPoll.Transferring
+        strategy.check_ready.side_effect = [(True, 0, 0, 0, 257), (True, 0, 0, 0, 128)]
+        queue = MagicMock()
+        queue.get.side_effect = [_chunk(), replace(_chunk(), room=next_room), None]
+        manager.transfer_worker(queue, executor=None, staging_buffer=object())
+        self.assertEqual(manager.check_status(ROOM), KVPoll.Failed)
+        self.assertNotEqual(manager.check_status(next_room), KVPoll.Failed)
+        self.assertFalse(manager.failed_sessions)
+        strategy.transfer.assert_called_once()
+        self.assertEqual(manager.send_chunk_ready.call_args.kwargs["room"], next_room)
 
     def _run_worker(self, manager, chunk: TransferKVChunk) -> None:
         queue = MagicMock()

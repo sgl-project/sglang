@@ -2134,14 +2134,7 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
                         f"{NIXL_ERR_SETTLE_TIMEOUT_S}s after a peer handle failed"
                     )
 
-                if deferred_peers or (
-                    self.enable_staging
-                    and kv_chunk.is_last_chunk
-                    and self._staging_outstanding.get(room, 0) > 1
-                ):
-                    # Publish room Success only after every earlier chunk drains.
-                    # When this chunk has finished every peer, retry the empty set
-                    # so its KV, aux and CHUNK_READY notifications are sent once.
+                if deferred_peers:
                     kv_chunk.pending_staging_peers = deferred_peers
                     with self._staging_ctx.watermark_cv:
                         self._staging_ctx.watermark_cv.wait(STAGING_WATERMARK_WAIT_S)

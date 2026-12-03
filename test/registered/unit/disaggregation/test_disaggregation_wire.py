@@ -30,6 +30,7 @@ from sglang.srt.disaggregation.common.utils import (
     group_concurrent_contiguous,
 )
 from sglang.srt.disaggregation.decode import DecodeRequest, DecodeTransferQueue
+from sglang.srt.disaggregation.mode import DisaggregationMode
 from sglang.srt.disaggregation.mooncake.buffers import BufferKeys
 from sglang.srt.disaggregation.mooncake.conn import (
     FailedSessionProbe,
@@ -152,20 +153,24 @@ class TestDisaggregationWire(unittest.TestCase):
 
     def test_mooncake_staged_write_uses_the_chunk_reservation(self):
         manager = object.__new__(MooncakeKVManager)
-        req = SimpleNamespace(mooncake_session_id="peer")
+        req = SimpleNamespace(
+            room=7, mooncake_session_id="peer", endpoint="peer", dst_port=1
+        )
         dst = SimpleNamespace(staging_base_ptr=4096, staging_total_size=512)
-        chunk = SimpleNamespace(index_slice=slice(0, 1), prefill_kv_indices=[0])
+        chunk = SimpleNamespace(room=7, index_slice=slice(0, 1))
         strategy = Mock()
-        # A nonzero transfer result avoids sending CHUNK_READY in this bounds test.
-        strategy.transfer.return_value = -1
-        for end in (128, 513, 160):
+        manager.send_chunk_ready = Mock()
+        for end in (128, 513):
             strategy.check_ready.return_value = (True, 0, 128, 0, end)
-            self.assertEqual(
-                manager._do_staging_transfer(
-                    strategy, chunk, req, dst, None, None, None
-                ),
-                (-1, False),
-            )
+            with self.assertRaisesRegex(ValueError, "Room 7 chunk 0"):
+                manager._do_staging_transfer(strategy, chunk, req, dst, [0], None)
+        strategy.transfer.assert_not_called()
+        strategy.check_ready.return_value = (True, 0, 128, 0, 160)
+        strategy.transfer.return_value = 0
+        self.assertEqual(
+            manager._do_staging_transfer(strategy, chunk, req, dst, [0], None),
+            (0, False),
+        )
         strategy.transfer.assert_called_once_with("peer", [0], 4224, 32, dst)
 
     def test_mooncake_stride_mismatch_only_fails_affected_request(self):
@@ -908,7 +913,7 @@ class TestDisaggregationWire(unittest.TestCase):
         ):
             for prefill_width, decode_width, accepted in (
                 (default, default, True),
-                (default, 2 * default, True),
+                (default, 2 * default, False),
                 (2 * default, 2 * default, True),
                 (2 * default, default, False),
                 (4 * default, 2 * default, False),
@@ -934,6 +939,44 @@ class TestDisaggregationWire(unittest.TestCase):
                             ValueError, "metadata buffer layout mismatch"
                         ):
                             manager.validate_aux_buffers(dst_ptrs, peer_lens)
+
+    def test_sampling_mask_alone_requires_matching_aux_rows(self):
+        with (
+            get_context().override_server_args() as server_args,
+            get_context().parallel.override(
+                attn_tp_rank=0,
+                attn_cp_rank=0,
+                attn_dcp_rank=0,
+                attn_dp_rank=0,
+                pp_rank=0,
+            ),
+            envs.SGLANG_DISAGG_CUSTOMIZED_INFO_MAX_BYTES.override(0),
+            envs.SGLANG_ENABLE_DISAGG_SAMPLING_MASK.override(True),
+            patch(
+                "sglang.srt.disaggregation.common.conn.get_zmq_socket_on_host",
+                return_value=(0, None),
+            ),
+        ):
+            prefill = MetadataBuffers(1, 16, torch.float32, max_sampling_mask_tokens=32)
+            decode = MetadataBuffers(1, 16, torch.float32, max_sampling_mask_tokens=64)
+            src_ptrs, _, src_lens = prefill.get_buf_infos()
+            dst_ptrs, _, dst_lens = decode.get_buf_infos()
+            args = SimpleNamespace(
+                aux_data_ptrs=src_ptrs,
+                aux_item_lens=src_lens,
+                kv_cache_dtype_str="auto",
+                kv_layout=None,
+                kv_item_lens=[],
+                state_item_lens=[],
+                system_dp_rank=0,
+                pp_rank=0,
+            )
+            manager = CommonKVManager(args, DisaggregationMode.DECODE, server_args)
+            self.addCleanup(manager._zmq_ctx.term)
+            self.assertTrue(manager.exchange_aux_item_lens)
+            manager.validate_aux_buffers(src_ptrs, src_lens)
+            with self.assertRaisesRegex(ValueError, "metadata buffer layout mismatch"):
+                manager.validate_aux_buffers(dst_ptrs, dst_lens)
 
     def test_mooncake_aux_transfer_uses_destination_row_stride(self):
         source = np.arange(192, dtype=np.uint8).reshape(3, 64)
@@ -2651,7 +2694,6 @@ class TestEagleDsaSeedTransfer(CustomTestCase):
         batch = SimpleNamespace(
             reqs=[self._make_req(seed) for seed in seeds],
             device="cpu",
-            enable_overlap=False,
             model_config=SimpleNamespace(
                 hf_config=SimpleNamespace(
                     architectures=["GlmMoeDsaForCausalLM"],
@@ -2665,6 +2707,7 @@ class TestEagleDsaSeedTransfer(CustomTestCase):
             speculative_eagle_topk=1,
             speculative_num_steps=5,
             enable_multi_layer_eagle=False,
+            disable_overlap_schedule=True,
         )
         override.install()
         self.addCleanup(override.restore)
@@ -2703,7 +2746,6 @@ class TestEagleDsaSeedTransfer(CustomTestCase):
         batch = SimpleNamespace(
             reqs=[self._make_req(seed) for seed in wire_positions],
             device="cpu",
-            enable_overlap=False,
             model_config=SimpleNamespace(
                 hf_config=SimpleNamespace(
                     architectures=["GlmMoeDsaForCausalLM"],
@@ -2722,6 +2764,7 @@ class TestEagleDsaSeedTransfer(CustomTestCase):
             speculative_eagle_topk=1,
             speculative_num_steps=5,
             enable_multi_layer_eagle=False,
+            disable_overlap_schedule=True,
             disaggregation_mode="decode",
             enable_hisparse=False,
         )
@@ -2768,7 +2811,6 @@ class TestEagleDsaSeedTransfer(CustomTestCase):
                 self._make_req(torch.tensor([0, 3, -1], dtype=torch.int32)),
             ],
             device="cpu",
-            enable_overlap=False,
             model_config=SimpleNamespace(
                 hf_config=SimpleNamespace(
                     architectures=["GlmMoeDsaForCausalLM"],
@@ -2787,6 +2829,7 @@ class TestEagleDsaSeedTransfer(CustomTestCase):
             speculative_eagle_topk=1,
             speculative_num_steps=5,
             enable_multi_layer_eagle=False,
+            disable_overlap_schedule=True,
             disaggregation_mode="decode",
             enable_hisparse=False,
         )

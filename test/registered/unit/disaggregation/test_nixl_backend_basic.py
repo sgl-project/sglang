@@ -885,6 +885,50 @@ class TestNixlTransferWorker(CustomTestCase):
             [1, 2],
         )
 
+    def test_deferred_peer_does_not_rewrite_a_reassigned_slot(self):
+        mgr = self._make_staging_manager(27)
+        first = mgr.transfer_infos[27]["agent"]
+        other = TransferInfo(**{**vars(first), "agent_name": "other"})
+        mgr.transfer_infos[27]["other"] = other
+        dst = mgr.decode_kv_args_table["agent"]
+        dst.staging_total_size, dst.dst_kv_item_len, dst.decode_tp_rank = 64, 4, 0
+        mgr.decode_kv_args_table["other"] = dst
+        chunk = self._make_chunk(27, [7], is_last_chunk=True)
+        other_ready = iter([False, True])
+        strategy = MagicMock()
+
+        def reserve(req, *args, **kwargs):
+            ready = req is first or next(other_ready)
+            return ready, 0, 0 if ready else -1, 0, 4
+
+        strategy.check_ready.side_effect = reserve
+        mgr._try_create_staging_strategy.return_value = strategy
+        slot = bytearray(4)
+        notifications = []
+
+        def write(peer, *args, **kwargs):
+            if peer == "agent":
+                slot[:] = b"old!"
+            return [peer]
+
+        def chunk_ready(*, writer_id, **kwargs):
+            if writer_id == "agent" and not notifications:
+                # Decode scattered A and reused its slot for another room.
+                slot[:] = b"new!"
+            notifications.append(writer_id)
+
+        mgr.send_kvcache_staged = MagicMock(side_effect=write)
+        mgr.send_chunk_ready.side_effect = chunk_ready
+        self._run_staging_worker(mgr, [chunk], overlap=False)
+        self.assertEqual(bytes(slot), b"new!")
+        self.assertEqual(notifications, ["agent", "other"])
+        self.assertEqual(
+            [c.args[0] for c in mgr.send_aux.call_args_list], notifications
+        )
+        self.assertEqual(
+            [c.args[0] for c in mgr.send_kvcache_staged.call_args_list], notifications
+        )
+
     def test_transfer_is_bounded_by_one_reservation(self):
         mgr = self._make_staging_manager(27)
         req = mgr.transfer_infos[27]["agent"]
@@ -913,7 +957,7 @@ class TestNixlTransferWorker(CustomTestCase):
         )
         self.assertEqual(mgr.send_kvcache_staged.call_args.args[2:4], (128, 32))
 
-    def test_last_chunk_success_waits_for_deferred_staging_chunk(self):
+    def test_deferred_staging_chunk_still_transfers_after_last_chunk_success(self):
         room = 27
         mgr = self._make_staging_manager(room)
         first = self._make_chunk(room, [1], is_last_chunk=False)
@@ -939,7 +983,7 @@ class TestNixlTransferWorker(CustomTestCase):
         self._run_staging_worker(mgr, [first, last], overlap=False)
         self.assertEqual(attempts, [0, 1, 0])
         self.assertEqual(
-            events, [("chunk", 1), ("chunk", 0), ("status", KVPoll.Success)]
+            events, [("chunk", 1), ("status", KVPoll.Success), ("chunk", 0)]
         )
         self.assertNotIn(room, mgr.transfer_infos)
         self.assertNotIn(room, mgr._staging_outstanding)
@@ -1547,7 +1591,7 @@ class TestNixlTransferWorker(CustomTestCase):
         self.assertEqual(mgr.send_kvcache_staged.call_count, 1)
         self.assertEqual(mgr.request_status[room], KVPoll.Failed)
 
-    def test_last_staging_chunk_waits_for_earlier_peer_before_room_success(self):
+    def test_deferred_peer_stays_held_after_room_success(self):
         for outcome in ("ready", "oversized", "abort"):
             with self.subTest(outcome=outcome):
                 room = 27
@@ -1622,10 +1666,15 @@ class TestNixlTransferWorker(CustomTestCase):
                 )
                 status = KVPoll.Success if outcome == "ready" else KVPoll.Failed
                 self.assertEqual(mgr.request_status[room], status)
-                statuses = [] if outcome == "abort" else [("status", status)]
-                self.assertEqual(
-                    events, [("chunk", peer, idx) for peer, idx in expected] + statuses
-                )
+                # The last chunk reports Success while the earlier peer is
+                # pending. Its completion or a late failure still reaches decode.
+                expected_events = [("chunk", peer, idx) for peer, idx in expected[:3]]
+                expected_events.append(("status", KVPoll.Success))
+                if outcome == "ready":
+                    expected_events.append(("chunk", "other", 0))
+                elif outcome == "oversized":
+                    expected_events.append(("status", KVPoll.Failed))
+                self.assertEqual(events, expected_events)
                 self.assertEqual(mgr._staging_outstanding.get(room, 0), 0)
                 self.assertEqual(store[_pp_held_key(room)], 0)
                 if outcome == "ready":
@@ -1787,14 +1836,15 @@ class TestNixlStaging(CustomTestCase):
                 mgr = self._make_manager()
                 mgr.customized_info_enabled = enabled
                 mgr.exchange_aux_item_lens = enabled
-                src_ptrs = [0x1000 + i * 0x10000 for i in range(8)]
-                dst_ptrs = [0x2000 + i * 0x10000 for i in range(8)]
+                src_ptrs = [0x1000 + i * 0x10000 for i in range(12)]
+                dst_ptrs = [0x2000 + i * 0x10000 for i in range(12)]
                 attach_nixl_transport(
                     mgr, agent, aux=src_ptrs, peers=("peer",), peer_aux=dst_ptrs
                 )
                 mgr.kv_args.aux_data_ptrs = src_ptrs
-                mgr.kv_args.aux_item_lens = [64] * 8
-                dst_lens = [128] * 6 + [64, 64] if enabled else None
+                mgr.kv_args.aux_item_lens = [64] * 12
+                # Only the hidden-states row may be longer on the decode.
+                dst_lens = [64] * 10 + [128, 64] if enabled else None
 
                 mgr.send_aux("peer", 2, dst_ptrs, dst_lens, 1)
 
@@ -1807,7 +1857,7 @@ class TestNixlStaging(CustomTestCase):
                         ([[ptr + 128, 64, 0] for ptr in src_ptrs], "DRAM"),
                         (
                             [
-                                [ptr + (128 if enabled and i < 6 else 64), 64, 0]
+                                [ptr + (128 if enabled and i == 10 else 64), 64, 0]
                                 for i, ptr in enumerate(dst_ptrs)
                             ],
                             "DRAM",
