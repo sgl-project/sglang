@@ -72,6 +72,45 @@ class TestDeepGemmMegaMoeApi(CustomTestCase):
         self.assertEqual(deep_gemm.set_num_sms.call_args_list, [call(130), call(132)])
         self.assertEqual(mega_moe._MEGA_MOE_SYMM_BUFFER, {})
 
+    def test_minimax_m3_reserves_shared_sms_on_idle_ranks_in_decode_graphs(self):
+        """Every EP rank must pass the same SM budget to the collective MegaMoE
+        kernel, an idle rank included; breakable prefill graphs reserve none."""
+        from sglang.srt.models import minimax_m3
+
+        moe = SimpleNamespace(
+            alt_stream=object(),
+            shared_experts=object(),
+            experts=SimpleNamespace(_minimax_activation="silu"),
+            config=SimpleNamespace(
+                hidden_size=4,
+                intermediate_size=8,
+                num_experts_per_tok=2,
+                swiglu_limit=None,
+            ),
+            trtllm_decode_with_mega_moe=False,
+            _add_shared=lambda output, shared, fork_shared: output,
+        )
+        for capture, breakable, reserved in (
+            (True, False, minimax_m3._SHARED_OVERLAP_RESERVED_SMS),
+            (True, True, 0),
+            (False, False, 0),
+        ):
+            run_experts = MagicMock(return_value=torch.empty((0, 4)))
+            with (
+                patch.object(mega_moe, "is_mega_moe_experts_ready", return_value=True),
+                patch.object(mega_moe, "run_mega_routed_experts", run_experts),
+                patch.object(minimax_m3, "get_is_capture_mode", return_value=capture),
+                patch.object(
+                    minimax_m3, "is_in_breakable_cuda_graph", return_value=breakable
+                ),
+            ):
+                minimax_m3.MiniMaxM3MoE.forward_mega_moe(
+                    moe, torch.empty((0, 4)), SimpleNamespace()
+                )
+            self.assertEqual(
+                run_experts.call_args.kwargs["min_reserved_num_sms"], reserved
+            )
+
     def test_configure_num_sms_honors_min_reserved_num_sms(self):
         deep_gemm = self.deep_gemm
         deep_gemm.set_num_sms(148)

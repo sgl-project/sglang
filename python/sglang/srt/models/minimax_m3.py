@@ -551,14 +551,15 @@ class MiniMaxM3MoE(nn.Module):
         num_tokens = hidden_states.shape[0]
         # Overlap with the router and MegaMoE in any capture. Breakable capture
         # joins forked streams before each segment ends, so a break stays correct.
-        # Reserve SMs independently of num_tokens so all EP ranks launch the
-        # collective MegaMoE kernel with the same SM budget even if one rank is idle.
-        reserve_shared_sms = (
+        capture_overlap = (
             self.alt_stream is not None
             and self.shared_experts is not None
             and get_is_capture_mode()
         )
-        fork_shared = reserve_shared_sms and num_tokens > 0
+        fork_shared = capture_overlap and num_tokens > 0
+        # Decode graphs only. Independent of num_tokens so all EP ranks launch the
+        # collective MegaMoE kernel with the same SM budget even if one rank is idle.
+        reserve_shared_sms = capture_overlap and not is_in_breakable_cuda_graph()
         if fork_shared:
             self.alt_stream.wait_stream(torch.cuda.current_stream())
             with torch.cuda.stream(self.alt_stream):
