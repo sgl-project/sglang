@@ -106,6 +106,7 @@ from sglang.srt.function_call.json_array_parser import JsonArrayParser
 from sglang.srt.function_call.kimik3_detector import KimiK3Detector
 from sglang.srt.function_call.utils import (
     get_json_schema_constraint,
+    hoist_json_schema_defs,
     normalize_json_schema_types,
     strip_structural_tag_excludes,
     without_schema_identifiers,
@@ -1108,6 +1109,7 @@ class OpenAIServingChat(OpenAIServingBase):
                 # guards against hand-crafted cyclic schemas so the request gets
                 # a 400 instead of crashing into a 500.
                 normalize_json_schema_types(tool.function.parameters)
+                hoist_json_schema_defs(tool.function.parameters)
                 Draft202012Validator.check_schema(
                     without_schema_identifiers(tool.function.parameters)
                 )
@@ -1996,6 +1998,7 @@ class OpenAIServingChat(OpenAIServingBase):
         *,
         protocol: chat_encoding_adapters.NativeProtocol,
         body: dict[str, Any],
+        resolved_input_prefix: int = 0,
     ) -> chat_encoding_adapters.NativePrompt:
         """Render `body`, the Responses or Messages form of `request`, into its
         `input_ids` and images, and set its `tools` to the tools the model can call
@@ -2007,6 +2010,7 @@ class OpenAIServingChat(OpenAIServingBase):
             body=body,
             thinking=self._get_reasoning_from_request(request),
             effort=request.reasoning_effort,
+            resolved_input_prefix=resolved_input_prefix,
             response_schema=(
                 response_format.json_schema.schema_
                 if response_format is not None and response_format.json_schema
@@ -3822,9 +3826,7 @@ class OpenAIServingChat(OpenAIServingBase):
                 results.append(parser.finish(effective_tools))
             segments = [(result.normal_text, result.calls) for result in results]
         else:
-            segments = parser.parse_stream_segments(delta)
-            if flush:
-                segments.append(parser.parse_stream_end())
+            segments = parser.parse_stream_segments(delta, finished=flush)
 
         history_tool_calls_cnt = self._get_history_tool_calls_cnt(request)
         for normal_text, calls in segments:
