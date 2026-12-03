@@ -33,7 +33,8 @@ MOONCAKE_ENVS = {
 }
 
 # Common environment variables for GLM-5.3-Flash PD-Sep 128k1k deployment,
-# aligned with the Wiki "GLM5.3-FLASH-1P1D" (性能最优) launch script.
+# aligned with the "performance-optimal" launch script of the Wiki
+# "GLM5.3-FLASH-1P1D" page.
 GLM_5_3_FLASH_PD_SEP_COMMON_ENVS = {
     "SGLANG_ENABLE_OVERLAP_PLAN_STREAM": "1",
     "SGLANG_OPT_USE_TILELANG_MHC_PRE": "False",
@@ -69,10 +70,10 @@ GLM_5_3_FLASH_PD_SEP_DECODE_ENVS = {
 }
 
 # NEXTN (MTP) speculative arguments shared by the prefill and decode nodes,
-# aligned with the Wiki "GLM5.3-FLASH-1P1D" (性能最优) launch script. The MTP
-# draft layer is W8A8_DYNAMIC in the checkpoint; do NOT set
-# --speculative-draft-model-quantization unquant — the draft inherits
-# --quantization modelslim by default.
+# aligned with the "performance-optimal" launch script of the Wiki
+# "GLM5.3-FLASH-1P1D" page. The MTP draft layer is W8A8_DYNAMIC in the
+# checkpoint; do NOT set --speculative-draft-model-quantization unquant, the
+# draft inherits --quantization modelslim by default.
 GLM_5_3_FLASH_PD_SEP_SPECULATIVE_ARGS = [
     "--speculative-draft-model-path",
     GLM_5_3_FLASH_W8A8_MODEL_PATH,

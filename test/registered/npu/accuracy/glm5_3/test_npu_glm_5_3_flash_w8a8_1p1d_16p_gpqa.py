@@ -83,7 +83,7 @@ GLM_5_3_FLASH_PD_SEP_DECODE_ENVS = {
 
 # NEXTN (MTP) speculative arguments shared by the prefill and decode nodes,
 # aligned with the Wiki launch script. The MTP draft layer is W8A8_DYNAMIC in
-# the checkpoint; do NOT set --speculative-draft-model-quantization unquant —
+# the checkpoint; do NOT set --speculative-draft-model-quantization unquant,
 # the draft inherits --quantization modelslim by default.
 GLM_5_3_FLASH_PD_SEP_SPECULATIVE_ARGS = [
     "--speculative-draft-model-path",
