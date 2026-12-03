@@ -10,7 +10,10 @@ from sglang.kernels.ops.sampling.renorm_triton import (
     top_p_renorm_probs_triton,
 )
 from sglang.srt.sampling.sampling_batch_info import SamplingFacts
-from sglang.srt.speculative.eagle_utils import _sparse_rejection_target_probs
+from sglang.srt.speculative.eagle_utils import (
+    _can_use_sparse_rejection_target_probs,
+    _sparse_rejection_target_probs,
+)
 from sglang.test.ci.ci_register import register_amd_ci, register_cuda_ci
 
 register_cuda_ci(est_time=10, stage="base-b-kernel-unit", runner_config="1-gpu-large")
@@ -67,6 +70,16 @@ def test_sparse_rejection_target_probs_match_dense(
     assert torch.equal(dense > 0, sparse > 0)
     total_variation = 0.5 * (dense - sparse).abs().sum(-1)
     assert total_variation.max().item() < 1e-5
+
+
+@pytest.mark.parametrize(
+    "stage", [None, "need_min_p", "logit_bias", "custom_logit_processor"]
+)
+def test_logit_editing_stages_keep_the_dense_path(stage):
+    facts = SamplingFacts(need_top_k=True, **({stage: True} if stage else {}))
+    info = types.SimpleNamespace(facts=facts)
+    assert _can_use_sparse_rejection_target_probs(20, info) == (stage is None)
+    assert not _can_use_sparse_rejection_target_probs(None, info)
 
 
 if __name__ == "__main__":

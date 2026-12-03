@@ -681,6 +681,21 @@ def _can_use_sparse_uno_tree_target_sampling(
     )
 
 
+def _can_use_sparse_rejection_target_probs(
+    max_top_k: Optional[int],
+    sampling_info: SamplingBatchInfo,
+) -> bool:
+    # A logit bias or custom logit processor can tie more logits at the k-th value
+    # than the sparse window holds.
+    facts = sampling_info.facts
+    return (
+        max_top_k is not None
+        and not facts.need_min_p
+        and not facts.logit_bias
+        and not facts.custom_logit_processor
+    )
+
+
 def _sparse_rejection_target_probs(
     next_token_logits: torch.Tensor,
     sampling_info: SamplingBatchInfo,
@@ -1131,10 +1146,8 @@ def _tree_accept(
         else:
             sampling_fn = tree_speculative_sampling_target_only
 
-        if (
-            use_rejection_sampling
-            and uno_target_max_top_k is not None
-            and not sampling_info.facts.need_min_p
+        if use_rejection_sampling and _can_use_sparse_rejection_target_probs(
+            uno_target_max_top_k, sampling_info
         ):
             target_probs = _sparse_rejection_target_probs(
                 next_token_logits,
