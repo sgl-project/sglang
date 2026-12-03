@@ -79,6 +79,7 @@ POSITIONAL_FIELD_ORDER = (
     "pp_size",
     "pp_max_micro_batch_size",
     "pp_async_batch_depth",
+    "pp_vpp_max_inflight",
     "dp_size",
     "attn_dp_size",
     "load_balance_method",
