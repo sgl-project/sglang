@@ -3346,14 +3346,19 @@ def apply_fp8_ptpc_linear(
     compressed_tensor_quant: bool = False,
 ) -> torch.Tensor:
     """FP8 per-token per-channel linear. Only used with the aiter (ROCm) backend."""
-    # Handle pre-quantized (fp8_tensor, scale[, bf16]) tuple from fused RMSNorm+Quant.
-    # The optional 3rd element is the unquantized bf16 tensor kept for DSA; ignore it.
+    # Handle a pre-quantized (fp8_tensor, scale[, extra]) tuple from fused RMSNorm+Quant.
+    # A torch.dtype 3rd element is the output dtype; a tensor 3rd element is the
+    # unquantized bf16 input kept for DSA, which this GEMM ignores. Default: bf16.
     if isinstance(input, tuple):
         q_input, x_scale = input[0], input[1]
-        q_input = q_input.view(-1, q_input.shape[-1])
+        output_dtype = torch.bfloat16
+        if len(input) > 2 and isinstance(input[2], torch.dtype):
+            output_dtype = input[2]
+        # Keep the activation's leading shape: take it before flattening.
         output_shape = [*q_input.shape[:-1], weight.shape[0]]
+        q_input = q_input.view(-1, q_input.shape[-1])
         output = aiter.gemm_a8w8_bpreshuffle(
-            q_input, weight, x_scale, weight_scale, None, torch.bfloat16
+            q_input, weight, x_scale, weight_scale, None, output_dtype
         )
         if bias is not None:
             output = output + bias

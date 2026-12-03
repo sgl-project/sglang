@@ -309,9 +309,11 @@ class CompressedTensorsW8A8Fp8(CompressedTensorsLinearScheme):
         ):
             # GLM's fused RMSNorm + FP8 quant (quant_format="fp8_per_token") emits
             # per-token scales [M, 1], which apply_fp8_linear's pre-quantized path
-            # rejects; the aiter ptpc GEMM consumes them directly.
+            # rejects; the aiter ptpc GEMM consumes them directly. Pass the whole
+            # tuple: its 3rd element, when present, is the output dtype hint (or
+            # DSA's bf16 payload, which the ptpc path ignores).
             return apply_fp8_ptpc_linear(
-                input=(x[0], x[1]),
+                input=x,
                 weight=layer.weight,
                 weight_scale=layer.weight_scale,
                 bias=bias,
