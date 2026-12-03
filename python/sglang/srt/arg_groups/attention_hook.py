@@ -411,6 +411,78 @@ def handle_linear_attn_backend(server_args: Any):
             f"got CUDA {cuda_version or 'unknown'}"
         )
 
+    from sglang.srt.configs.mamba_utils import get_gdn_state_quant_mode
+
+    if get_gdn_state_quant_mode() == "int8":
+        if not get_platform().is_cuda:
+            raise ValueError(
+                "SGLANG_GDN_STATE_QUANT=int8 is only supported on CUDA platforms."
+            )
+        if decode != "triton":
+            raise ValueError(
+                "SGLANG_GDN_STATE_QUANT=int8 requires --linear-attn-decode-backend triton; "
+                f"got {decode!r}."
+            )
+        if cfg.enable_linear_replayssm or cfg.enable_linear_replayssm_spec:
+            raise ValueError(
+                "SGLANG_GDN_STATE_QUANT=int8 is not supported with "
+                "--enable-linear-replayssm / --enable-linear-replayssm-spec."
+            )
+        if cfg.disaggregation_mode != "null":
+            raise ValueError(
+                "SGLANG_GDN_STATE_QUANT=int8 is not supported under PD disaggregation; "
+                f"got --disaggregation-mode={cfg.disaggregation_mode!r}."
+            )
+        if cfg.enable_hierarchical_cache:
+            raise ValueError(
+                "SGLANG_GDN_STATE_QUANT=int8 is not supported with "
+                "--enable-hierarchical-cache (HiCache)."
+            )
+        if cfg.enable_unified_memory:
+            raise ValueError(
+                "SGLANG_GDN_STATE_QUANT=int8 is not supported with "
+                "--enable-unified-memory."
+            )
+        if cfg.enable_lmcache:
+            raise ValueError(
+                "SGLANG_GDN_STATE_QUANT=int8 is not supported with --enable-lmcache."
+            )
+        if cfg.radix_cache_backend is not None:
+            raise ValueError(
+                "SGLANG_GDN_STATE_QUANT=int8 only supports the built-in mamba "
+                f"radix cache; got --radix-cache-backend={cfg.radix_cache_backend!r}."
+            )
+        if cfg.enable_mis:
+            raise ValueError(
+                "SGLANG_GDN_STATE_QUANT=int8 is not supported with --enable-mis."
+            )
+        if envs.SGLANG_ENABLE_GDN_PREFILL_GRAPH_EXTEND.get():
+            raise ValueError(
+                "SGLANG_GDN_STATE_QUANT=int8 is not supported with "
+                "SGLANG_ENABLE_GDN_PREFILL_GRAPH_EXTEND."
+            )
+        if cfg.speculative_algorithm is not None:
+            raise ValueError(
+                "SGLANG_GDN_STATE_QUANT=int8 is not supported with speculative decoding; "
+                f"got --speculative-algorithm={cfg.speculative_algorithm!r}."
+            )
+        if cfg.enable_int8_mamba_checkpoint:
+            raise ValueError(
+                "SGLANG_GDN_STATE_QUANT=int8 is mutually exclusive with "
+                "--enable-int8-mamba-checkpoint."
+            )
+        if cfg.enable_deterministic_inference:
+            raise ValueError(
+                "SGLANG_GDN_STATE_QUANT=int8 is not supported with "
+                "--enable-deterministic-inference (INT8 requantization across "
+                "extend/radix boundaries is not batch/split invariant)."
+            )
+        if cfg.enable_unified_cache_external_linker:
+            raise ValueError(
+                "SGLANG_GDN_STATE_QUANT=int8 is not supported with "
+                "--enable-unified-cache-external-linker."
+            )
+
     # ReplaySSM buffered decode guards. Runs on Triton, or Helion for KDA.
     # cuda-graph is supported (slice 1b: CUDA-graph-safe static
     # write-cursor buffers). The RADIX prefix cache is now supported (slice

@@ -309,5 +309,8 @@ class Qwen3NextConfig(PretrainedConfig):
         )
 
         return Mamba2CacheParams(
-            shape=shape, layers=self.linear_layer_ids, dtype=mamba2_state_dtype(self)
+            shape=shape,
+            layers=self.linear_layer_ids,
+            dtype=mamba2_state_dtype(self),
+            supports_int8_state_quant=True,
         )

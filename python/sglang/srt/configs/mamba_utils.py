@@ -107,10 +107,23 @@ def mamba2_state_dtype(config=None) -> Mamba2StateDType:
     return Mamba2StateDType(conv=conv_dtype, temporal=ssm_dtype)
 
 
+def get_gdn_state_quant_mode() -> str:
+    """Parse and validate SGLANG_GDN_STATE_QUANT (returns '' or 'int8')."""
+    raw = (envs.SGLANG_GDN_STATE_QUANT.get() or "").strip().lower()
+    if raw in ("", "0", "off", "false", "none"):
+        return ""
+    if raw == "int8":
+        return "int8"
+    raise ValueError(
+        f"Unsupported SGLANG_GDN_STATE_QUANT={raw!r}; expected 'off' or 'int8'."
+    )
+
+
 @dataclass(kw_only=True, frozen=True)
 class BaseLinearStateParams(ABC):
     dtype: Mamba2StateDType = field(default_factory=lambda: mamba2_state_dtype(None))
     layers: list[int]
+    supports_int8_state_quant: bool = False
 
     @property
     def mamba_cache_per_req(self) -> int:
@@ -118,11 +131,21 @@ class BaseLinearStateParams(ABC):
             np.sum([np.prod(conv_shape) for conv_shape in self.shape.conv])
         )
 
-        ssm_numel = int(np.prod(self.shape.temporal))
-        return (
-            conv_numel * self.dtype.conv.itemsize
-            + ssm_numel * self.dtype.temporal.itemsize
-        ) * len(self.layers)
+        state_quant_mode = get_gdn_state_quant_mode()
+        if state_quant_mode == "int8":
+            if not self.supports_int8_state_quant:
+                raise ValueError(
+                    "SGLANG_GDN_STATE_QUANT=int8 is only supported for GDN models "
+                    f"(got {type(self).__name__} with supports_int8_state_quant=False)."
+                )
+            hv, v_dim, k_dim = self.shape.temporal
+            scale_bytes = hv * v_dim * torch.float32.itemsize
+            ssm_bytes = hv * v_dim * k_dim + scale_bytes
+        else:
+            ssm_numel = int(np.prod(self.shape.temporal))
+            ssm_bytes = ssm_numel * self.dtype.temporal.itemsize
+
+        return (conv_numel * self.dtype.conv.itemsize + ssm_bytes) * len(self.layers)
 
     def replayssm_ring_bytes_per_req(self, record_len: int) -> int:
         """ReplaySSM spec-verify scratch bytes across all layers.

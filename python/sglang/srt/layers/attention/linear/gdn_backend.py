@@ -728,6 +728,7 @@ class GDNAttnBackend(MambaAttnBackendBase):
         self.enable_mis = get_exec().features.enable_mis
         self.mis_metadata: Optional[GDNMISMetadata] = None
         self.conv_states_shape = self.state_pool.mamba_cache.conv[0].shape
+        self._ext_ssm_scratch: Optional[torch.Tensor] = None
         if not is_cpu() and not is_npu():
             assert self.conv_states_shape[-1] < FLA_CHUNK_SIZE, (
                 f"{self.conv_states_shape[-1]=} should be less than {FLA_CHUNK_SIZE}"
@@ -805,7 +806,12 @@ class GDNAttnBackend(MambaAttnBackendBase):
                 head_k_dim=head_k_dim,
                 head_v_dim=head_v_dim,
                 io_dtype=self._model_runner.dtype,
-                pool_state_dtype=self.state_pool.mamba_cache.temporal.dtype,
+                pool_state_dtype=(
+                    torch.float32
+                    if getattr(self.state_pool.mamba_cache, "temporal_scale", None)
+                    is not None
+                    else self.state_pool.mamba_cache.temporal.dtype
+                ),
                 checkpoint_every_n_tokens=checkpoint_every_n_tokens,
                 device=torch.device(self.device),
             )
@@ -841,6 +847,7 @@ class GDNAttnBackend(MambaAttnBackendBase):
             and self.mamba_chunk_size == FLA_CHUNK_SIZE
             and all(conv.is_contiguous() for conv in mamba_cache.conv)
             and mamba_cache.temporal.is_contiguous()
+            and getattr(mamba_cache, "temporal_scale", None) is None
         )
         if isinstance(self.kernel_dispatcher.extend_kernel, TritonGDNKernel):
             supported = supported and buckets_keep_chunk_o_block_size(
@@ -1136,6 +1143,7 @@ class GDNAttnBackend(MambaAttnBackendBase):
         layer_cache = self.state_layer_cache(layer.layer_id)
         conv_states = layer_cache.conv[0]
         ssm_states = layer_cache.temporal
+        ssm_scales = getattr(layer_cache, "temporal_scale", None)
         query_start_loc = self.forward_metadata.query_start_loc
         cache_indices = self.forward_metadata.mamba_cache_indices
         # GDN ReplaySSM (slice 1a): per-layer ring slices + the once-per-forward
@@ -1309,6 +1317,10 @@ class GDNAttnBackend(MambaAttnBackendBase):
 
         # Skip split + reshape + separate gating kernel by consuming
         # the packed mixed_qkv directly in a single fused Triton kernel.
+        if ssm_scales is not None and not self.kernel_dispatcher.supports_packed_decode:
+            raise RuntimeError(
+                "SGLANG_GDN_STATE_QUANT requires Triton packed_decode backend."
+            )
         if self.kernel_dispatcher.supports_packed_decode:
             core_attn_out = self.kernel_dispatcher.packed_decode(
                 mixed_qkv=mixed_qkv,
@@ -1318,6 +1330,7 @@ class GDNAttnBackend(MambaAttnBackendBase):
                 dt_bias=layer.dt_bias,
                 scale=layer.head_k_dim**-0.5,
                 ssm_states=ssm_states,
+                ssm_scales=ssm_scales,
                 cache_indices=cache_indices,
                 num_v_heads=layer.num_v_heads,
                 head_v_dim=layer.head_v_dim,
@@ -1454,6 +1467,10 @@ class GDNAttnBackend(MambaAttnBackendBase):
             raise RuntimeError("only an external prefill body captures this extend")
         meta = self.prefill_graph_metadata
         layer_cache = self.state_layer_cache(layer.layer_id)
+        if getattr(layer_cache, "temporal_scale", None) is not None:
+            raise RuntimeError(
+                "GDN prefill-graph extend does not support SGLANG_GDN_STATE_QUANT=int8."
+            )
         conv_states = layer_cache.conv[0]
         ssm_states = layer_cache.temporal
         if meta.track:
@@ -1524,6 +1541,69 @@ class GDNAttnBackend(MambaAttnBackendBase):
             )
         return core_attn_out
 
+    def _prepare_int8_extend_bridge(
+        self,
+        ssm_states: torch.Tensor,
+        ssm_scales: torch.Tensor,
+        cache_indices: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Bridge INT8 state pool into a bounded reusable FP32 scratch buffer.
+
+        Row 0 of ``ext_ssm_buf`` is reserved as a dedicated dummy padding sink
+        (matching ``PoolStaging.from_indices``: live requests occupy ``1..N``)
+        so both Triton and FlashInfer prefill kernels treat row 0 as padding.
+        """
+        from sglang.kernels.ops.attention.fla.fused_recurrent import (
+            gdn_gather_dequant_int8_ssm,
+        )
+
+        num_seqs_ext = cache_indices.shape[0]
+        num_scratch_rows = num_seqs_ext + 1
+        scratch_cap = min(self.req_to_token_pool.size, 64) + 1
+        if num_scratch_rows <= scratch_cap:
+            if (
+                self._ext_ssm_scratch is None
+                or self._ext_ssm_scratch.shape[0] < num_scratch_rows
+                or self._ext_ssm_scratch.shape[1:] != ssm_states.shape[1:]
+            ):
+                # Drop the old scratch before allocating a larger one to avoid
+                # holding two live buffers concurrently during resize.
+                self._ext_ssm_scratch = None
+                self._ext_ssm_scratch = torch.empty(
+                    (num_scratch_rows, *ssm_states.shape[1:]),
+                    dtype=torch.float32,
+                    device=ssm_states.device,
+                )
+            ext_ssm_buf = self._ext_ssm_scratch[:num_scratch_rows]
+        else:
+            # One-off large burst: release any resident scratch first so the
+            # resident and transient buffers are never live simultaneously.
+            self._ext_ssm_scratch = None
+            ext_ssm_buf = torch.empty(
+                (num_scratch_rows, *ssm_states.shape[1:]),
+                dtype=torch.float32,
+                device=ssm_states.device,
+            )
+        ext_ssm_buf[0].zero_()
+        gdn_gather_dequant_int8_ssm(
+            h_q=ssm_states,
+            h_scale=ssm_scales,
+            cache_indices=cache_indices,
+            out=ext_ssm_buf[1:],
+        )
+        valid_mask = cache_indices > 0
+        ext_cache_indices = torch.where(
+            valid_mask,
+            torch.arange(
+                1,
+                num_seqs_ext + 1,
+                device=cache_indices.device,
+                dtype=cache_indices.dtype,
+            ),
+            torch.full_like(cache_indices, -1),
+        )
+        return ext_ssm_buf, ext_cache_indices
+
     def forward_extend(
         self,
         layer: RadixLinearAttention,
@@ -1555,6 +1635,7 @@ class GDNAttnBackend(MambaAttnBackendBase):
         mamba_cache_params = self.state_layer_cache(layer.layer_id)
         conv_states = mamba_cache_params.conv[0]
         ssm_states = mamba_cache_params.temporal
+        ssm_scales = getattr(mamba_cache_params, "temporal_scale", None)
         if self.mis_metadata is not None:
             if is_target_verify:
                 raise ValueError("GDN MIS does not support target verify")
@@ -1568,6 +1649,10 @@ class GDNAttnBackend(MambaAttnBackendBase):
                 cache_indices=cache_indices,
             )
         if is_target_verify:
+            if ssm_scales is not None:
+                raise RuntimeError(
+                    "SGLANG_GDN_STATE_QUANT=int8 does not support speculative target_verify yet."
+                )
             assert isinstance(mamba_cache_params, MambaPool.SpeculativeState)
             intermediate_state_cache = mamba_cache_params.intermediate_ssm
             intermediate_conv_window_cache = (
@@ -1603,14 +1688,21 @@ class GDNAttnBackend(MambaAttnBackendBase):
             self.requires_contiguous_prefill_state
             and (not is_target_verify)
             and (not is_cpu())
-            and (not conv_states.is_contiguous() or not ssm_states.is_contiguous())
+            and (
+                not conv_states.is_contiguous()
+                or (ssm_scales is None and not ssm_states.is_contiguous())
+            )
             and not self._prefill_kernels_follow_slot_pitch(ssm_states)
         )
         if needs_state_gather:
             staging = self._prefill_state_staging()
-            conv_states_contig, ssm_states_contig = stage_pool_states(
-                (conv_states, ssm_states), staging
-            )
+            if ssm_scales is not None:
+                (conv_states_contig,) = stage_pool_states((conv_states,), staging)
+                ssm_states_contig = ssm_states
+            else:
+                conv_states_contig, ssm_states_contig = stage_pool_states(
+                    (conv_states, ssm_states), staging
+                )
             state_cache_indices = staging.kernel_rows
         else:
             conv_states_contig = conv_states
@@ -1776,14 +1868,28 @@ class GDNAttnBackend(MambaAttnBackendBase):
                     dtype=torch.float32,
                     device=ssm_states.device,
                 )
+            if ssm_scales is not None:
+                from sglang.kernels.ops.attention.fla.fused_recurrent import (
+                    gdn_quant_scatter_int8_ssm,
+                )
+
+                ext_ssm_buf, ext_cache_indices = self._prepare_int8_extend_bridge(
+                    ssm_states=ssm_states,
+                    ssm_scales=ssm_scales,
+                    cache_indices=cache_indices,
+                )
+            else:
+                ext_ssm_buf = ssm_states_contig
+                ext_cache_indices = state_cache_indices
+
             core_attn_out, last_recurrent_state, h = self.kernel_dispatcher.extend(
                 q=query,
                 k=key,
                 v=value,
                 g=g,
                 beta=beta,
-                ssm_states=ssm_states_contig,
-                cache_indices=state_cache_indices,
+                ssm_states=ext_ssm_buf,
+                cache_indices=ext_cache_indices,
                 query_start_loc=query_start_loc,
                 state_checkpoint_cu_starts=(
                     forward_metadata.state_checkpoint_cu_starts
@@ -1812,6 +1918,14 @@ class GDNAttnBackend(MambaAttnBackendBase):
                 ),
             )
 
+            if ssm_scales is not None:
+                gdn_quant_scatter_int8_ssm(
+                    src_f32=ext_ssm_buf[1:],
+                    h_q=ssm_states,
+                    h_scale=ssm_scales,
+                    cache_indices=cache_indices,
+                )
+
             if is_npu() and last_recurrent_state is not None:
                 last_recurrent_state = last_recurrent_state.to(
                     ssm_states.dtype, copy=False
@@ -1821,11 +1935,19 @@ class GDNAttnBackend(MambaAttnBackendBase):
             if needs_state_gather:
                 # Scatter the in-place-updated contiguous copies back to the
                 # strided envelope pool (advanced indexing handles the strides).
-                unstage_pool_states(
-                    (conv_states, ssm_states),
-                    (conv_states_contig, ssm_states_contig),
-                    staging,
-                )
+                # When ssm_scales is active, ssm_states was already updated above.
+                if ssm_scales is not None:
+                    unstage_pool_states(
+                        (conv_states,),
+                        (conv_states_contig,),
+                        staging,
+                    )
+                else:
+                    unstage_pool_states(
+                        (conv_states, ssm_states),
+                        (conv_states_contig, ssm_states_contig),
+                        staging,
+                    )
 
             if forward_metadata.has_mamba_track_mask:
                 self._track_mamba_state_extend(
@@ -1834,6 +1956,7 @@ class GDNAttnBackend(MambaAttnBackendBase):
                     ssm_states,
                     forward_metadata,
                     h_track_buf=h_track_buf,
+                    ssm_scales=ssm_scales,
                 )
 
         return core_attn_out
@@ -1849,6 +1972,10 @@ class GDNAttnBackend(MambaAttnBackendBase):
         ssm_states: torch.Tensor,
         cache_indices: torch.Tensor,
     ) -> torch.Tensor:
+        if ssm_states.dtype == torch.int8:
+            raise RuntimeError(
+                "SGLANG_GDN_STATE_QUANT=int8 is not supported with MIS (--enable-mis)."
+            )
         metadata = self.mis_metadata
         assert metadata is not None
         batch_tensors = metadata.batch_tensors

@@ -7,6 +7,7 @@ from typing import Optional, Tuple
 import torch
 import triton
 import triton.language as tl
+from triton.language.extra import libdevice
 
 from sglang.kernels.ops.attention.fla.op import exp
 from sglang.kernels.ops.attention.fla.utils import input_guard
@@ -1279,3 +1280,413 @@ def fused_recurrent_gated_delta_rule_update(
 
 
 fused_recurrent_gdn = fused_recurrent_gated_delta_rule
+
+
+@triton.jit
+def fused_recurrent_gdn_int8_packed_decode_kernel(
+    mixed_qkv,
+    a,
+    b,
+    A_log,
+    dt_bias,
+    o,
+    h_q,  # [num_slots, HV, V, K] int8
+    h_scale,  # [num_slots, HV, V] bfloat16 or float32
+    ssm_state_indices,
+    scale,
+    stride_mixed_qkv_tok,
+    stride_a_tok,
+    stride_b_tok,
+    stride_hq_slot,
+    stride_hs_slot,
+    stride_indices_seq,
+    H: tl.constexpr,
+    HV: tl.constexpr,
+    K: tl.constexpr,
+    V: tl.constexpr,
+    BK: tl.constexpr,
+    BV: tl.constexpr,
+    SOFTPLUS_THRESHOLD: tl.constexpr,
+    USE_QK_L2NORM_IN_KERNEL: tl.constexpr,
+):
+    i_nh, i_v = tl.program_id(0), tl.program_id(1)
+    i_n, i_hv = i_nh // HV, i_nh % HV
+    i_h = i_hv // (HV // H)
+
+    o_k = tl.arange(0, BK)
+    o_v = i_v * BV + tl.arange(0, BV)
+    mask_k = o_k < K
+    mask_v = o_v < V
+    mask_h = mask_v[:, None] & mask_k[None, :]
+
+    state_idx = tl.load(ssm_state_indices + i_n * stride_indices_seq).to(tl.int64)
+    p_o = o + (i_n * HV + i_hv) * V + o_v
+    # Match upstream decode convention: skip -1 sentinel; slot 0 is SGLang's
+    # benign dummy/padding slot (bridge kernels skip idx <= 0 to avoid extra work).
+    if state_idx < 0:
+        zero = tl.zeros([BV], dtype=tl.float32).to(p_o.dtype.element_ty)
+        tl.store(p_o, zero, mask=mask_v)
+        return
+
+    p_hs = h_scale + state_idx * stride_hs_slot + i_hv * V + o_v
+    p_hq = (
+        h_q
+        + state_idx * stride_hq_slot
+        + i_hv * V * K
+        + o_v[:, None] * K
+        + o_k[None, :]
+    )
+    b_s = tl.load(p_hs, mask=mask_v, other=0.0).to(tl.float32)
+    b_h = tl.load(p_hq, mask=mask_h, other=0).to(tl.float32) * b_s[:, None]
+
+    p_mixed = mixed_qkv + i_n * stride_mixed_qkv_tok
+    q_off = i_h * K + o_k
+    k_off = (H * K) + i_h * K + o_k
+    v_off = (2 * H * K) + i_hv * V + o_v
+    b_q = tl.load(p_mixed + q_off, mask=mask_k, other=0.0).to(tl.float32)
+    b_k = tl.load(p_mixed + k_off, mask=mask_k, other=0.0).to(tl.float32)
+    b_v = tl.load(p_mixed + v_off, mask=mask_v, other=0.0).to(tl.float32)
+
+    if USE_QK_L2NORM_IN_KERNEL:
+        b_q = b_q / tl.sqrt(tl.sum(b_q * b_q) + 1e-6)
+        b_k = b_k / tl.sqrt(tl.sum(b_k * b_k) + 1e-6)
+    b_q = b_q * scale
+
+    a_val = tl.load(a + i_n * stride_a_tok + i_hv).to(tl.float32)
+    b_val = tl.load(b + i_n * stride_b_tok + i_hv).to(tl.float32)
+    A_log_val = tl.load(A_log + i_hv).to(tl.float32)
+    dt_bias_val = tl.load(dt_bias + i_hv).to(tl.float32)
+    x = a_val + dt_bias_val
+    softplus_x = tl.where(x <= SOFTPLUS_THRESHOLD, tl.log(1.0 + tl.exp(x)), x)
+    g_val = -tl.exp(A_log_val) * softplus_x
+    beta_val = tl.sigmoid(b_val).to(b.dtype.element_ty).to(tl.float32)
+
+    b_h *= exp(g_val)
+    b_v -= tl.sum(b_h * b_k[None, :], 1)
+    b_v *= beta_val
+    b_h += b_v[:, None] * b_k[None, :]
+    b_o = tl.sum(b_h * b_q[None, :], 1)
+    tl.store(p_o, b_o.to(p_o.dtype.element_ty), mask=mask_v)
+
+    row_max = tl.max(tl.abs(b_h), axis=1)
+    new_s_stored = (tl.maximum(row_max, 1e-12) / 127.0).to(h_scale.dtype.element_ty)
+    inv_s = 1.0 / new_s_stored.to(tl.float32)
+    q_i8 = tl.clamp(libdevice.rint(b_h * inv_s[:, None]), -127.0, 127.0).to(tl.int8)
+    tl.store(p_hq, q_i8, mask=mask_h)
+    tl.store(p_hs, new_s_stored, mask=mask_v)
+
+
+def _validate_int8_pool_tensors(
+    h_q: torch.Tensor,
+    h_scale: torch.Tensor,
+) -> tuple[int, int, int]:
+    if h_q.ndim != 4 or h_q.dtype != torch.int8:
+        raise ValueError(
+            f"`h_q` must be 4D torch.int8, got shape={tuple(h_q.shape)}, dtype={h_q.dtype}."
+        )
+    if h_scale.shape != h_q.shape[:-1] or h_scale.dtype != torch.float32:
+        raise ValueError(
+            f"`h_scale` must have shape {tuple(h_q.shape[:-1])} and dtype float32, "
+            f"got shape={tuple(h_scale.shape)}, dtype={h_scale.dtype}."
+        )
+    HV, V, K = h_q.shape[-3:]
+    if h_q.stride(-1) != 1 or h_q.stride(-2) != K or h_q.stride(-3) != V * K:
+        raise ValueError(
+            f"`h_q` must be contiguous in its inner (HV, V, K) dimensions, "
+            f"got shape={tuple(h_q.shape)}, stride={h_q.stride()}."
+        )
+    if h_scale.stride(-1) != 1 or h_scale.stride(-2) != V:
+        raise ValueError(
+            f"`h_scale` must be contiguous in its inner (HV, V) dimensions, "
+            f"got shape={tuple(h_scale.shape)}, stride={h_scale.stride()}."
+        )
+    return HV, V, K
+
+
+def fused_recurrent_gdn_int8_packed_decode(
+    mixed_qkv: torch.Tensor,
+    a: torch.Tensor,
+    b: torch.Tensor,
+    A_log: torch.Tensor,
+    dt_bias: torch.Tensor,
+    scale: float,
+    h_q: torch.Tensor,
+    h_scale: torch.Tensor,
+    out: torch.Tensor,
+    ssm_state_indices: torch.Tensor,
+    use_qk_l2norm_in_kernel: bool = True,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    if mixed_qkv.ndim != 2 or mixed_qkv.stride(-1) != 1:
+        raise ValueError(
+            f"`mixed_qkv` must be 2D and contiguous in the last dim, "
+            f"got shape={tuple(mixed_qkv.shape)}, stride={mixed_qkv.stride()}."
+        )
+    HV, V, K = _validate_int8_pool_tensors(h_q, h_scale)
+    dev = mixed_qkv.device
+    for name, t in (
+        ("a", a),
+        ("b", b),
+        ("A_log", A_log),
+        ("dt_bias", dt_bias),
+        ("h_q", h_q),
+        ("h_scale", h_scale),
+        ("out", out),
+        ("ssm_state_indices", ssm_state_indices),
+    ):
+        if t.device != dev:
+            raise ValueError(f"`{name}` must be on device {dev}, got {t.device}.")
+    B = mixed_qkv.shape[0]
+    if a.shape != (B, HV) or b.shape != (B, HV):
+        raise ValueError(
+            f"`a` and `b` must have shape ({B}, {HV}), got a={tuple(a.shape)}, b={tuple(b.shape)}."
+        )
+    if a.stride(-1) != 1 or b.stride(-1) != 1:
+        raise ValueError(
+            f"`a` and `b` must be contiguous in the last dim, "
+            f"got a.stride={a.stride()}, b.stride={b.stride()}."
+        )
+    if A_log.shape != (HV,) or dt_bias.shape != (HV,):
+        raise ValueError(
+            f"`A_log` and `dt_bias` must have shape ({HV},), "
+            f"got A_log={tuple(A_log.shape)}, dt_bias={tuple(dt_bias.shape)}."
+        )
+    if A_log.stride(0) != 1 or dt_bias.stride(0) != 1:
+        raise ValueError("`A_log` and `dt_bias` must be contiguous.")
+    if (
+        ssm_state_indices.ndim != 1
+        or ssm_state_indices.shape[0] != B
+        or ssm_state_indices.dtype not in (torch.int32, torch.int64)
+    ):
+        raise ValueError(
+            f"`ssm_state_indices` must be 1D int32/int64 of length {B}, "
+            f"got shape={tuple(ssm_state_indices.shape)}, dtype={ssm_state_indices.dtype}."
+        )
+    if out.shape not in ((B, 1, HV, V), (B, HV, V)) or not out.is_contiguous():
+        raise ValueError(
+            f"`out` must be contiguous with shape ({B}, 1, {HV}, {V}) or ({B}, {HV}, {V}), "
+            f"got shape={tuple(out.shape)}, stride={out.stride()}."
+        )
+    qk_dim = mixed_qkv.shape[1] - HV * V
+    if qk_dim <= 0 or qk_dim % (2 * K) != 0:
+        raise ValueError(
+            f"Invalid packed `mixed_qkv` last dim={mixed_qkv.shape[1]} for HV={HV}, V={V}, K={K}."
+        )
+    q_dim = qk_dim // 2
+    H = q_dim // K
+    if H <= 0 or HV % H != 0:
+        raise ValueError(
+            f"Invalid head config inferred from mixed_qkv: H={H}, HV={HV}."
+        )
+    BK = triton.next_power_of_2(K)
+    BV = min(triton.next_power_of_2(V), 32)
+    grid = (B * HV, triton.cdiv(V, BV))
+    fused_recurrent_gdn_int8_packed_decode_kernel[grid](
+        mixed_qkv=mixed_qkv,
+        a=a,
+        b=b,
+        A_log=A_log,
+        dt_bias=dt_bias,
+        o=out,
+        h_q=h_q,
+        h_scale=h_scale,
+        ssm_state_indices=ssm_state_indices,
+        scale=scale,
+        stride_mixed_qkv_tok=mixed_qkv.stride(0),
+        stride_a_tok=a.stride(0),
+        stride_b_tok=b.stride(0),
+        stride_hq_slot=h_q.stride(0),
+        stride_hs_slot=h_scale.stride(0),
+        stride_indices_seq=ssm_state_indices.stride(0),
+        H=H,
+        HV=HV,
+        K=K,
+        V=V,
+        BK=BK,
+        BV=BV,
+        SOFTPLUS_THRESHOLD=20.0,
+        USE_QK_L2NORM_IN_KERNEL=use_qk_l2norm_in_kernel,
+        num_warps=2,
+        num_stages=3,
+    )
+    return out, h_q
+
+
+@triton.jit
+def gdn_gather_dequant_int8_ssm_kernel(
+    h_q,  # [num_slots, HV, V, K] int8
+    h_scale,  # [num_slots, HV, V] float32 or bfloat16
+    cache_indices,  # [N] int32/int64
+    out,  # [N, HV, V, K] float32
+    stride_hq_slot,
+    stride_hs_slot,
+    stride_indices,
+    stride_out_n,
+    HV: tl.constexpr,
+    K: tl.constexpr,
+    V: tl.constexpr,
+    BK: tl.constexpr,
+    BV: tl.constexpr,
+):
+    i_nh, i_v = tl.program_id(0), tl.program_id(1)
+    i_n, i_hv = i_nh // HV, i_nh % HV
+
+    o_k = tl.arange(0, BK)
+    o_v = i_v * BV + tl.arange(0, BV)
+    mask_k = o_k < K
+    mask_v = o_v < V
+    mask_h = mask_v[:, None] & mask_k[None, :]
+
+    i_n64 = i_n.to(tl.int64)
+    state_idx = tl.load(cache_indices + i_n64 * stride_indices).to(tl.int64)
+    p_out = out + i_n64 * stride_out_n + i_hv * V * K + o_v[:, None] * K + o_k[None, :]
+    # Slot 0 is SGLang MambaPool's reserved dummy padding slot; <= 0 means cold/padding.
+    if state_idx <= 0:
+        tl.store(p_out, tl.zeros([BV, BK], dtype=tl.float32), mask=mask_h)
+        return
+
+    p_hs = h_scale + state_idx * stride_hs_slot + i_hv * V + o_v
+    p_hq = (
+        h_q
+        + state_idx * stride_hq_slot
+        + i_hv * V * K
+        + o_v[:, None] * K
+        + o_k[None, :]
+    )
+    b_s = tl.load(p_hs, mask=mask_v, other=0.0).to(tl.float32)
+    b_h = tl.load(p_hq, mask=mask_h, other=0).to(tl.float32) * b_s[:, None]
+    tl.store(p_out, b_h, mask=mask_h)
+
+
+@triton.jit
+def gdn_quant_scatter_int8_ssm_kernel(
+    src,  # [N, HV, V, K] float32/bfloat16/float16
+    h_q,  # [num_slots, HV, V, K] int8
+    h_scale,  # [num_slots, HV, V] float32 or bfloat16
+    cache_indices,  # [N] int32/int64
+    stride_src_n,
+    stride_hq_slot,
+    stride_hs_slot,
+    stride_indices,
+    HV: tl.constexpr,
+    K: tl.constexpr,
+    V: tl.constexpr,
+    BK: tl.constexpr,
+    BV: tl.constexpr,
+):
+    i_nh, i_v = tl.program_id(0), tl.program_id(1)
+    i_n, i_hv = i_nh // HV, i_nh % HV
+
+    i_n64 = i_n.to(tl.int64)
+    state_idx = tl.load(cache_indices + i_n64 * stride_indices).to(tl.int64)
+    # Never write back padding/dummy slots (<= 0); live slots are 1..size.
+    if state_idx <= 0:
+        return
+
+    o_k = tl.arange(0, BK)
+    o_v = i_v * BV + tl.arange(0, BV)
+    mask_k = o_k < K
+    mask_v = o_v < V
+    mask_h = mask_v[:, None] & mask_k[None, :]
+
+    p_src = src + i_n64 * stride_src_n + i_hv * V * K + o_v[:, None] * K + o_k[None, :]
+    b_h = tl.load(p_src, mask=mask_h, other=0.0).to(tl.float32)
+
+    row_max = tl.max(tl.abs(b_h), axis=1)
+    new_s_stored = (tl.maximum(row_max, 1e-12) / 127.0).to(h_scale.dtype.element_ty)
+    inv_s = 1.0 / new_s_stored.to(tl.float32)
+    q_i8 = tl.clamp(libdevice.rint(b_h * inv_s[:, None]), -127.0, 127.0).to(tl.int8)
+
+    p_hq = (
+        h_q
+        + state_idx * stride_hq_slot
+        + i_hv * V * K
+        + o_v[:, None] * K
+        + o_k[None, :]
+    )
+    p_hs = h_scale + state_idx * stride_hs_slot + i_hv * V + o_v
+    tl.store(p_hq, q_i8, mask=mask_h)
+    tl.store(p_hs, new_s_stored, mask=mask_v)
+
+
+def gdn_gather_dequant_int8_ssm(
+    h_q: torch.Tensor,
+    h_scale: torch.Tensor,
+    cache_indices: torch.Tensor,
+    out: torch.Tensor,
+) -> torch.Tensor:
+    """Gather and dequantize INT8 SSM states into an FP32 scratch buffer.
+
+    Rows with ``cache_indices <= 0`` (invalid ``-1`` or reserved dummy slot ``0``)
+    are zero-filled without reading the pool.
+    """
+    HV, V, K = _validate_int8_pool_tensors(h_q, h_scale)
+    N = cache_indices.shape[0]
+    if N == 0:
+        return out
+    assert out.shape == (N, HV, V, K) and out.dtype == torch.float32
+    assert out.stride(-1) == 1 and out.stride(-2) == K and out.stride(-3) == V * K
+    BK = triton.next_power_of_2(K)
+    BV = min(triton.next_power_of_2(V), 32)
+    grid = (N * HV, triton.cdiv(V, BV))
+    gdn_gather_dequant_int8_ssm_kernel[grid](
+        h_q=h_q,
+        h_scale=h_scale,
+        cache_indices=cache_indices,
+        out=out,
+        stride_hq_slot=h_q.stride(0),
+        stride_hs_slot=h_scale.stride(0),
+        stride_indices=cache_indices.stride(0),
+        stride_out_n=out.stride(0),
+        HV=HV,
+        K=K,
+        V=V,
+        BK=BK,
+        BV=BV,
+        num_warps=2,
+        num_stages=2,
+    )
+    return out
+
+
+def gdn_quant_scatter_int8_ssm(
+    src_f32: torch.Tensor,
+    h_q: torch.Tensor,
+    h_scale: torch.Tensor,
+    cache_indices: torch.Tensor,
+) -> None:
+    """Quantize FP32 SSM states per-row to INT8 and scatter into the pool.
+
+    Rows with ``cache_indices <= 0`` are skipped completely so neither slot 0
+    nor any live slot is ever modified.
+    """
+    HV, V, K = _validate_int8_pool_tensors(h_q, h_scale)
+    N = cache_indices.shape[0]
+    if N == 0:
+        return
+    assert src_f32.shape == (N, HV, V, K)
+    if (
+        src_f32.stride(-1) != 1
+        or src_f32.stride(-2) != K
+        or src_f32.stride(-3) != V * K
+    ):
+        src_f32 = src_f32.contiguous()
+    BK = triton.next_power_of_2(K)
+    BV = min(triton.next_power_of_2(V), 32)
+    grid = (N * HV, triton.cdiv(V, BV))
+    gdn_quant_scatter_int8_ssm_kernel[grid](
+        src=src_f32,
+        h_q=h_q,
+        h_scale=h_scale,
+        cache_indices=cache_indices,
+        stride_src_n=src_f32.stride(0),
+        stride_hq_slot=h_q.stride(0),
+        stride_hs_slot=h_scale.stride(0),
+        stride_indices=cache_indices.stride(0),
+        HV=HV,
+        K=K,
+        V=V,
+        BK=BK,
+        BV=BV,
+        num_warps=2,
+        num_stages=2,
+    )
