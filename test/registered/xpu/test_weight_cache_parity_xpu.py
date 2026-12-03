@@ -311,15 +311,33 @@ class TestWeightCacheParityMoeTp8DummyXpu(TestWeightCacheParityDenseXpu):
     REQUIRE_CACHED_CHECKPOINT = True
 
 
-class TestWeightCacheParityMoeTp4Xpu(TestWeightCacheParityMoeTp8DummyXpu):
-    """The cookbook's TP4 deployment with the real checkpoint: the full gate
-    for enabling MoE in the XPU allowlist.
+class TestWeightCacheParityMoeTp8Xpu(TestWeightCacheParityMoeTp8DummyXpu):
+    """Qwen3-30B-A3B at TP8 with the **real checkpoint**: the full gate for
+    enabling MoE in the XPU allowlist.
 
-    Needs the checkpoint on storage fast enough to read 57 GiB twice, and a
-    daemon that can pack a 15.2 GiB shard on a 23.9 GiB card.
+    This is the one that covers what dummy weights cannot: an actual
+    checkpoint's expert values, read off disk by the daemon, sharded, exported,
+    and compared tensor by tensor against a disk-loading reference.
+
+    TP8 rather than the cookbook's TP4 because TP4 provably does not fit. The
+    daemon holds roughly two copies of its shard (see ``vmm_fd`` daemon
+    double-copy, a device-neutral limitation), so a 14.2 GiB TP4 shard needs
+    ~28.4 GiB on a 23.9 GiB card. Measured, the TP4 daemon dies partway through
+    export with the transport's own capacity diagnostic::
+
+        could not map a 937426944-byte allocation at offset 9539944448 on XPU
+        device 3 with 724299776 bytes free ... zeVirtualMemMap failed with
+        ze_result_t 0x70000003 (ERROR_OUT_OF_DEVICE_MEMORY)
+
+    TP2 is worse still: a 28.4 GiB shard exceeds one card before the daemon
+    exports anything. At TP8 the shard is 7.1 GiB, so ~14.2 GiB is live and the
+    engine's KV pool takes what is left.
+
+    Needs the checkpoint on storage fast enough to read 57 GiB twice; an NFS
+    copy at ~24 MB/s is not, a local NVMe at ~2 GB/s is.
     """
 
-    TP_SIZE = 4
+    TP_SIZE = 8
     LOAD_FORMAT = "auto"
 
 
