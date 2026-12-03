@@ -305,6 +305,7 @@ class Req(ReqDllmMixin):
 
     # The scheduler list holding the request; `ReqList` keeps it.
     owner_list: Optional[ReqList] = None
+    dllm_config: Optional[DllmConfig] = None
 
     def __init__(
         self,
@@ -1614,6 +1615,13 @@ class Req(ReqDllmMixin):
         # Session requests share historical multimodal inputs with their prior
         # request. The session owns and releases those features when it closes.
         self.release_mm_inputs_on_abort()
+        if (
+            self.dllm_config is not None
+            and self.session is not None
+            and not self.session.streaming
+            and self.session.turns.get(self.rid) is self
+        ):
+            self.session.turns.pop(self.rid, None)
         self.grammar = None
         self.origin_input_ids = array(
             "q", [0]
