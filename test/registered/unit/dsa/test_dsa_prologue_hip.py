@@ -260,6 +260,38 @@ class TestKvStoreDeclines(CustomTestCase):
         self.assertFalse(prologue.fp8_ds_mla_store(pool, buf, loc[:3], nope, rope))
 
 
+class TestKvStorePlan(CustomTestCase):
+    """fp8_ds_mla_store_plan on its success path: the pool's own DCP span and scale
+    format, and the attention DCP rank only when the span is above 1."""
+
+    def _plan(self, span, ue8m0, rank=3):
+        pool = SimpleNamespace(_write_loc_dcp_span=span, kv_scale_ue8m0=ue8m0)
+        buf = torch.zeros(16, 1, 656, dtype=torch.uint8)
+        latent = torch.zeros(4, 3808, dtype=torch.bfloat16)
+        nope = latent[:, 1536:2048].unsqueeze(1)
+        rope = latent[:, 2048:2112].unsqueeze(1)
+        loc = torch.arange(8)[::2]  # a strided slot view: the plan passes a copy
+        with mock.patch(
+            "sglang.srt.runtime_context.get_parallel",
+            return_value=SimpleNamespace(attn_dcp_rank=rank),
+        ):
+            return prologue.fp8_ds_mla_store_plan(pool, buf, loc, nope, rope), nope
+
+    def test_dcp_sharded_pool(self):
+        plan, nope = self._plan(span=8, ue8m0=True)
+        self.assertEqual((plan["dcp_size"], plan["dcp_rank"]), (8, 3))
+        self.assertTrue(plan["scale_ue8m0"])
+        self.assertTrue(plan["loc"].is_contiguous())
+        self.assertTrue(torch.equal(plan["loc"], torch.tensor([0, 2, 4, 6])))
+        self.assertIs(plan["k_nope"], nope)
+
+    def test_replicated_pool_writes_every_row(self):
+        # dcp_replicated (or resolved) pools span 1: rank 0, whatever the DCP rank
+        plan, _ = self._plan(span=1, ue8m0=False)
+        self.assertEqual((plan["dcp_size"], plan["dcp_rank"]), (1, 0))
+        self.assertFalse(plan["scale_ue8m0"])
+
+
 def _mode_batch(tokens, decode=False, verify=False):
     mode = SimpleNamespace(
         is_decode_or_idle=lambda: decode, is_target_verify=lambda: verify
@@ -295,7 +327,9 @@ class TestIndexPrepDeclines(CustomTestCase):
         ):
             return prologue.index_layer(self._indexer(**kw))
 
-    def _plan(self, batch, page_size=64, cp=False, tokens=4, fp4=True, pool=None):
+    def _plan(
+        self, batch, page_size=64, cp=False, tokens=4, fp4=True, pool=None, dcp=(1, 0)
+    ):
         from sglang.srt.layers.attention.dsa import dsa_indexer as stock
 
         if pool is None:
@@ -307,7 +341,7 @@ class TestIndexPrepDeclines(CustomTestCase):
         gate = torch.zeros(tokens, 2, dtype=torch.bfloat16)
         layer = self._layer(fp4=fp4)
         with (
-            mock.patch.object(stock, "_index_k_dcp", return_value=(1, 0), create=True),
+            mock.patch.object(stock, "_index_k_dcp", return_value=dcp, create=True),
             mock.patch(
                 "sglang.srt.model_executor.forward_context.get_token_to_kv_pool",
                 return_value=pool,
@@ -352,6 +386,15 @@ class TestIndexPrepDeclines(CustomTestCase):
         self.assertIsNone(plan)
         pool.get_index_k_with_scale_buffer.assert_not_called()
         pool.invalidate_index_buffer_for_layer.assert_not_called()
+
+    def test_index_k_dcp_reaches_the_kernel(self):
+        # the stock store's index-K owner rule (_index_k_dcp), not the KV pool's
+        for fp4 in (True, False):
+            with self.subTest(fp4=fp4):
+                plan, _ = self._plan(_mode_batch(4, verify=True), fp4=fp4, dcp=(8, 3))
+                self.assertEqual((plan["dcp_size"], plan["dcp_rank"]), (8, 3))
+                self.assertTrue(plan["loc"].is_contiguous())
+                self.assertTrue(torch.equal(plan["loc"], torch.arange(4)))
 
     def test_layer_split_pool_declines(self):
         from sglang.srt.mem_cache.dsa_cache_layer_split import (

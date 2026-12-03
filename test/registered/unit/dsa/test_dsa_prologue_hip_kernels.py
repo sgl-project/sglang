@@ -398,7 +398,8 @@ class TestFp8DsMlaStore(CustomTestCase):
         g = torch.Generator().manual_seed(0)
         cases = ((8, True, 1, 0), (48, False, 8, 2), (24, True, 8, 0))
         for tokens, ue8m0, dcp_size, dcp_rank in cases:
-            latent = (torch.randn(tokens, 2112, generator=g) * 4).to(
+            # the merged front's output: the KV columns are a view with row stride 3808
+            latent = (torch.randn(tokens, 3808, generator=g) * 4).to(
                 DEVICE, torch.bfloat16
             )
             nope = latent[:, 1536:2048].unsqueeze(1)
@@ -426,6 +427,93 @@ class TestFp8DsMlaStore(CustomTestCase):
             )
             self._reference(ref, loc, nope, rope, ue8m0, dcp_size, dcp_rank)
             self.assertTrue(torch.equal(storage, ref_storage))
+
+
+def _same_bytes(a, b) -> bool:
+    if isinstance(a, (tuple, list)):
+        return len(a) == len(b) and all(_same_bytes(x, y) for x, y in zip(a, b))
+    if not isinstance(a, torch.Tensor):
+        return a == b
+    return a.shape == b.shape and torch.equal(
+        a.contiguous().view(torch.uint8), b.contiguous().view(torch.uint8)
+    )
+
+
+@unittest.skipUnless(HAS_AITER, "the ROCm MLA decode path runs AITER kernels (GPU)")
+class TestStridedLatentDecode(CustomTestCase):
+    """With the gemm part on, prepare_qkv_latent returns the first 2112 columns of the
+    merged [T, 3808] GEMM output: a view with row stride 3808, where the stock GEMM
+    returns a contiguous [T, 2112]. The ROCm MLA decode path splits it into q (1536) and
+    the latent (576) and normalizes q and k_nope (512); each of its q / k_nope norm
+    kernels must give the bytes it gives on the contiguous latent."""
+
+    def _latents(self, tokens):
+        g = torch.Generator().manual_seed(tokens)
+        front = (torch.randn(tokens, 3808, generator=g) * 3).to(DEVICE, torch.bfloat16)
+        strided = front[:, :2112]
+        self.assertEqual(strided.stride(0), 3808)
+        return strided, strided.contiguous()
+
+    def _norm_inputs(self, latent):
+        q, cache = latent.split([1536, 576], dim=-1)
+        return q, cache[..., :512]
+
+    def _check(self, run):
+        for tokens in (1, 8, 91):  # decode, C1 verify, C24 verify rows (13 x 7)
+            with self.subTest(tokens=tokens):
+                strided, dense = self._latents(tokens)
+                got = run(*self._norm_inputs(strided))
+                ref = run(*self._norm_inputs(dense))
+                self.assertTrue(_same_bytes(got, ref))
+
+    def _weights(self):
+        g = torch.Generator().manual_seed(7)
+        wq = (1 + 0.1 * torch.randn(1536, generator=g)).to(DEVICE, torch.bfloat16)
+        wk = (1 + 0.1 * torch.randn(512, generator=g)).to(DEVICE, torch.bfloat16)
+        return wq, wk
+
+    def test_bf16_qk_rmsnorm(self):
+        from sglang.srt.models.deepseek_common.attention_forward_methods import (
+            forward_mla_rocm as rocm,
+        )
+
+        if not rocm._use_aiter:
+            self.skipTest("the AITER path (SGLANG_USE_AITER=1)")
+        wq, wk = self._weights()
+        self._check(lambda q, k: rocm.fused_qk_rmsnorm_bf16(q, wq, 1e-6, k, wk, 1e-6))
+
+    def test_fp8_group_quant_rmsnorm(self):
+        from sglang.srt.models.deepseek_common.attention_forward_methods import (
+            forward_mla_rocm as rocm,
+        )
+
+        if not rocm._use_aiter_gfx95:
+            self.skipTest("gfx950 kernel")
+        wq, wk = self._weights()
+        self._check(
+            lambda q, k: rocm.fused_rms_fp8_group_quant(
+                q,
+                wq,
+                1e-6,
+                k,
+                wk,
+                1e-6,
+                group_size=128,
+                dtype_quant=torch.float8_e4m3fn,
+                res1=None,
+                output_unquantized_inp1=True,
+            )
+        )
+
+    def test_mxfp4_quant_rmsnorm(self):
+        from sglang.srt.models.deepseek_common.attention_forward_methods import (
+            forward_mla_rocm as rocm,
+        )
+
+        if not rocm._use_aiter_gfx95:
+            self.skipTest("gfx950 kernel")
+        wq, wk = self._weights()
+        self._check(lambda q, k: rocm.fused_rms_mxfp4_quant(q, wq, 1e-6, k, wk, 1e-6))
 
 
 if not KERNELS_RUN_HERE:
