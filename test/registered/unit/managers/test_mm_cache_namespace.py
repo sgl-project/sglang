@@ -1,3 +1,4 @@
+import itertools
 import unittest
 from array import array
 from types import SimpleNamespace
@@ -11,6 +12,7 @@ from sglang.srt.managers.scheduler import Scheduler
 from sglang.srt.mem_cache.base_prefix_cache import InsertParams
 from sglang.srt.mem_cache.common import match_kv_cache
 from sglang.srt.mem_cache.radix_cache import RadixCache, RadixKey
+from sglang.srt.mem_cache.unified_cache.component_type import ComponentType
 from sglang.srt.mem_cache.unified_radix_cache import UnifiedRadixCache
 from sglang.srt.multimodal.cache.digest import structured_digest
 from sglang.srt.multimodal.modality import Modality
@@ -19,6 +21,7 @@ from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.kits.unified_radix_cache.config import CacheConfig
 from sglang.test.kits.unified_radix_cache.fixtures import build_fixture
+from sglang.test.kits.unified_radix_cache.mixins import UnifiedRadixCacheFixtures
 from sglang.test.test_utils import CustomTestCase
 
 register_cpu_ci(est_time=5, suite="base-a-test-cpu")
@@ -34,7 +37,7 @@ def _image(value, start, size):
     return item
 
 
-def _request(items, length=48, salt="team-a", page_size=16):
+def _request(items, length=48, salt="team-a", page_size=16, raw=False):
     ids = array("q", [11]) * length
     for item in items:
         for start, end in item.offsets:
@@ -42,12 +45,13 @@ def _request(items, length=48, salt="team-a", page_size=16):
     req = Req("r", None, ids, SamplingParams(), cache_salt=salt)
     if items:
         req.extend_image_inputs(
-            MultimodalInputs(mm_items=items), cache_page_size=page_size
+            MultimodalInputs(mm_items=items),
+            **{"raw_cache_page_size" if raw else "cache_page_size": page_size},
         )
     return req
 
 
-class TestMediaCacheNamespace(CustomTestCase):
+class TestMediaCacheNamespace(UnifiedRadixCacheFixtures, CustomTestCase):
     def test_raw_page_size_opts_out_only_bigram_keys_and_unaligned_pages(self):
         radix = RadixCache.__new__(RadixCache)
         radix.page_size = 512
@@ -186,6 +190,55 @@ class TestMediaCacheNamespace(CustomTestCase):
                 hit = match_kv_cache(req, cache)
                 self.assertEqual(hit.device_prefix_len, expected)
                 self.assertEqual(req.origin_input_ids, original)
+
+    def test_raw_prompt_shares_through_swa_and_mamba_trees(self):
+        """Hybrid-attention trees must reuse an appended-image prefix like a plain one.
+
+        A Mamba state exists only where a request ended, so a prompt that diverges
+        inside the cached one reuses nothing there.
+        """
+        full, swa, mamba = ComponentType.FULL, ComponentType.SWA, ComponentType.MAMBA
+        grid = itertools.product(
+            ("python", "rust"),
+            (
+                ((full,), {}, 16),
+                ((full, swa), dict(sliding_window_size=16), 16),
+                ((full, mamba), dict(enable_mamba_extra_buffer=True), 0),
+            ),
+        )
+        for backend, (components, options, changed_hit) in grid:
+            self.cfg = CacheConfig(
+                page_size=16,
+                components=components,
+                kv_size=512,
+                max_context_len=80,
+                **options,
+            )
+            with patch(
+                "sglang.test.kits.unified_radix_cache.fixtures.get_device",
+                return_value="cpu",
+            ):
+                cache, allocator, pool = build_fixture(
+                    self.cfg, tree_core_backend=backend
+                )
+            first = _request([_image(1, 16, 16)], raw=True)
+            self._insert(
+                cache,
+                allocator,
+                pool,
+                list(first.origin_input_ids),
+                cache_salt=first.cache_salt,
+            )
+            for label, items, salt, expected in (
+                ("appended", [_image(1, 16, 16), _image(2, 48, 16)], "team-a", 48),
+                ("changed", [_image(2, 16, 16)], "team-a", changed_hit),
+                ("other salt", [_image(1, 16, 16)], "team-b", 0),
+            ):
+                with self.subTest(backend=backend, tree=components[-1], case=label):
+                    req = _request(items, length=80, salt=salt, raw=True)
+                    self.assertEqual(
+                        match_kv_cache(req, cache).device_prefix_len, expected
+                    )
 
 
 if __name__ == "__main__":
