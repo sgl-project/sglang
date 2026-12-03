@@ -203,6 +203,8 @@ class HiDreamO1Attention(nn.Module):
             softmax_scale=self.scaling,
             causal=False,
             supported_attention_backends=supported_attention_backends,
+            # The exact-length graph owns the mixed mask and its SDPA shape.
+            capture_dense_attention=True,
         )
 
     def forward(

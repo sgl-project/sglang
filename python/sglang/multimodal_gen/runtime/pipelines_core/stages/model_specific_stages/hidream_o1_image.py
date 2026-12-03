@@ -16,6 +16,7 @@ from sglang.multimodal_gen.configs.pipeline_configs.hidream_o1_image import (
     HIDREAM_O1_NEG_COND_KEY,
 )
 from sglang.multimodal_gen.runtime.disaggregation.roles import RoleType
+from sglang.multimodal_gen.runtime.managers.forward_context import get_forward_context
 from sglang.multimodal_gen.runtime.pipelines_core.diffusion_scheduler_utils import (
     get_or_create_request_scheduler,
 )
@@ -345,6 +346,84 @@ class HiDreamO1ImageDenoisingStage(DenoisingStage):
     non-linear CFG post-processing knobs stay off, which the before-denoising
     stage enforces.
     """
+
+    def _bcg_run(self, runner, call_kwargs: dict, current_model):
+        batch = get_forward_context().forward_batch
+        input_ids = call_kwargs["input_ids"]
+        if input_ids.size(0) != 1 or batch.sampling_params.quality != "lossless":
+            return current_model(**call_kwargs)
+
+        # The mask and mRoPE are a pure function of the *exact* text length and
+        # patch grid. Keep both grid axes in the key: transposed images can have
+        # the same number of patches and different mRoPE coordinates.
+        patch_size = current_model.patch_size
+        grid = (batch.height // patch_size, batch.width // patch_size)
+        inputs = {
+            "hidden_states": call_kwargs["hidden_states"],
+            "timestep": call_kwargs["timestep"],
+            "input_ids": input_ids,
+            "position_ids": call_kwargs["position_ids"],
+            "attention_mask": call_kwargs["attention_mask"],
+            "image_grid": grid,
+        }
+        if batch.is_warmup:
+            self._capture_text_lengths(runner, inputs, batch)
+
+        entry = runner.entries.get(runner._signature(inputs))
+        if (
+            entry is None
+            and batch.is_warmup
+            and runner.max_entries
+            and len(runner.entries) >= runner.max_entries
+        ):
+            # Leave the graphs for earlier buckets and grids resident. The
+            # runner would otherwise capture this warmup branch and evict one.
+            return current_model(**call_kwargs)
+        if entry is not None:
+            # Replaying a different prompt of this length only changes token
+            # ids, timestep and latents. Point the runner at its own immutable
+            # buffers so copy_ is a no-op for the O(S^2) mask and position ids.
+            inputs["position_ids"] = entry.static_kwargs["position_ids"]
+            inputs["attention_mask"] = entry.static_kwargs["attention_mask"]
+        return runner(**inputs)
+
+    def _capture_text_lengths(self, runner, inputs: dict, batch: Req) -> None:
+        if not self.server_args.bcg_text_buckets or batch.extra.get(
+            "_hidream_bcg_lengths_warmed"
+        ):
+            return
+        batch.extra["_hidream_bcg_lengths_warmed"] = True
+        current_length = inputs["input_ids"].size(-1)
+        for length in self.server_args.resolved_bcg_text_buckets():
+            if runner.max_entries and len(runner.entries) >= runner.max_entries:
+                break
+            if length != current_length:
+                runner.capture(**self._graph_inputs_for_length(inputs, length))
+
+    @staticmethod
+    def _graph_inputs_for_length(inputs: dict, text_len: int) -> dict:
+        ids = inputs["input_ids"]
+        h_patches, w_patches = inputs["image_grid"]
+        # Embeddings are live input on replay. Preserve the single final
+        # timestep token while recording a representative prompt of this size.
+        warm_ids = ids.new_zeros((1, text_len))
+        warm_ids[:, -1:] = ids[:, -1:]
+        return dict(
+            inputs,
+            input_ids=warm_ids,
+            position_ids=build_hidream_o1_position_ids(
+                text_len=text_len,
+                h_patches=h_patches,
+                w_patches=w_patches,
+                device=ids.device,
+            ),
+            attention_mask=build_hidream_o1_attention_mask(
+                text_len=text_len,
+                image_len=h_patches * w_patches,
+                dtype=inputs["attention_mask"].dtype,
+                device=ids.device,
+            ),
+        )
 
     def _run_denoising_step(
         self,
