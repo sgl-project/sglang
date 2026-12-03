@@ -395,6 +395,7 @@ class Envs:
     # ===================================================================
     # --admin-api-key when the flag is not given; the bundled clients send it as well.
     SGLANG_ADMIN_API_KEY = EnvStr(None, secret=True)
+    SGLANG_GRPC_ADMIN_API_KEY = EnvStr(None, secret=True)
     # Decompress request bodies tagged with `x-body-compressed`.
     SGLANG_ENABLE_REQUEST_DECOMPRESSION = EnvBool(False)
     # Override parsed request fields from headers.

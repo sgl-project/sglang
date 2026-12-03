@@ -24155,6 +24155,387 @@ impl<'de> ::serde::Deserialize<'de> for AbortResponse {
     }
 }
 
+impl ::serde::Serialize for RequestStatusCursor {
+    fn serialize<S: ::serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let mut map = serializer.serialize_map(None)?;
+        ::serde::ser::SerializeMap::serialize_entry(&mut map, "instance_id", &self.instance_id)?;
+        ::serde::ser::SerializeMap::serialize_entry(&mut map, "dp_rank", &self.dp_rank)?;
+        ::serde::ser::SerializeMap::serialize_entry(&mut map, "sequence", &self.sequence)?;
+        ::serde::ser::SerializeMap::end(map)
+    }
+}
+
+impl<'de> ::serde::Deserialize<'de> for RequestStatusCursor {
+    fn deserialize<D: ::serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct V;
+        impl<'de> ::serde::de::Visitor<'de> for V {
+            type Value = RequestStatusCursor;
+            fn expecting(&self, f: &mut ::core::fmt::Formatter) -> ::core::fmt::Result {
+                f.write_str("struct RequestStatusCursor")
+            }
+            fn visit_map<A: ::serde::de::MapAccess<'de>>(
+                self,
+                mut map: A,
+            ) -> Result<Self::Value, A::Error> {
+                let mut f_instance_id = None;
+                let mut f_dp_rank = None;
+                let mut f_sequence = None;
+                while let Some(key) = map.next_key::<::std::borrow::Cow<'_, str>>()? {
+                    match key.as_ref() {
+                        "instance_id" => {
+                            if f_instance_id.is_some() {
+                                return Err(::serde::de::Error::duplicate_field("instance_id"));
+                            }
+                            f_instance_id =
+                                Some(map.next_value::<::prost::alloc::string::String>()?);
+                        }
+                        "dp_rank" => {
+                            if f_dp_rank.is_some() {
+                                return Err(::serde::de::Error::duplicate_field("dp_rank"));
+                            }
+                            f_dp_rank = Some(map.next_value::<u32>()?);
+                        }
+                        "sequence" => {
+                            if f_sequence.is_some() {
+                                return Err(::serde::de::Error::duplicate_field("sequence"));
+                            }
+                            f_sequence = Some(map.next_value::<u64>()?);
+                        }
+                        _ => {
+                            map.next_value::<::serde::de::IgnoredAny>()?;
+                        }
+                    }
+                }
+                Ok(RequestStatusCursor {
+                    instance_id: f_instance_id.unwrap_or_default(),
+                    dp_rank: f_dp_rank.unwrap_or_default(),
+                    sequence: f_sequence.unwrap_or_default(),
+                })
+            }
+        }
+        deserializer.deserialize_map(V)
+    }
+}
+
+impl ::serde::Serialize for GetRequestStatusRequest {
+    fn serialize<S: ::serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let mut map = serializer.serialize_map(None)?;
+        if !self.rids.is_empty() {
+            ::serde::ser::SerializeMap::serialize_entry(&mut map, "rids", &self.rids)?;
+        }
+        if let Some(v) = &self.dp_rank {
+            ::serde::ser::SerializeMap::serialize_entry(&mut map, "dp_rank", v)?;
+        }
+        if let Some(v) = &self.after {
+            ::serde::ser::SerializeMap::serialize_entry(&mut map, "after", v)?;
+        }
+        if let Some(v) = &self.limit {
+            ::serde::ser::SerializeMap::serialize_entry(&mut map, "limit", v)?;
+        }
+        ::serde::ser::SerializeMap::end(map)
+    }
+}
+
+impl<'de> ::serde::Deserialize<'de> for GetRequestStatusRequest {
+    fn deserialize<D: ::serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct V;
+        impl<'de> ::serde::de::Visitor<'de> for V {
+            type Value = GetRequestStatusRequest;
+            fn expecting(&self, f: &mut ::core::fmt::Formatter) -> ::core::fmt::Result {
+                f.write_str("struct GetRequestStatusRequest")
+            }
+            fn visit_map<A: ::serde::de::MapAccess<'de>>(
+                self,
+                mut map: A,
+            ) -> Result<Self::Value, A::Error> {
+                let mut f_rids = None;
+                let mut f_dp_rank = None;
+                let mut f_after = None;
+                let mut f_limit = None;
+                while let Some(key) = map.next_key::<::std::borrow::Cow<'_, str>>()? {
+                    match key.as_ref() {
+                        "rids" => {
+                            if f_rids.is_some() {
+                                return Err(::serde::de::Error::duplicate_field("rids"));
+                            }
+                            f_rids = Some(
+                                map.next_value::<Option<Vec<::prost::alloc::string::String>>>()?
+                                    .unwrap_or_default(),
+                            );
+                        }
+                        "dp_rank" => {
+                            if f_dp_rank.is_some() {
+                                return Err(::serde::de::Error::duplicate_field("dp_rank"));
+                            }
+                            f_dp_rank = Some(map.next_value::<Option<u32>>()?);
+                        }
+                        "after" => {
+                            if f_after.is_some() {
+                                return Err(::serde::de::Error::duplicate_field("after"));
+                            }
+                            f_after = Some(map.next_value::<Option<RequestStatusCursor>>()?);
+                        }
+                        "limit" => {
+                            if f_limit.is_some() {
+                                return Err(::serde::de::Error::duplicate_field("limit"));
+                            }
+                            f_limit = Some(map.next_value::<Option<u32>>()?);
+                        }
+                        _ => {
+                            map.next_value::<::serde::de::IgnoredAny>()?;
+                        }
+                    }
+                }
+                Ok(GetRequestStatusRequest {
+                    rids: f_rids.unwrap_or_default(),
+                    dp_rank: f_dp_rank.flatten(),
+                    after: f_after.flatten(),
+                    limit: f_limit.flatten(),
+                })
+            }
+        }
+        deserializer.deserialize_map(V)
+    }
+}
+
+impl ::serde::Serialize for ActiveRequestStatus {
+    fn serialize<S: ::serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let mut map = serializer.serialize_map(None)?;
+        ::serde::ser::SerializeMap::serialize_entry(&mut map, "rid", &self.rid)?;
+        ::serde::ser::SerializeMap::serialize_entry(&mut map, "execution_id", &self.execution_id)?;
+        ::serde::ser::SerializeMap::end(map)
+    }
+}
+
+impl<'de> ::serde::Deserialize<'de> for ActiveRequestStatus {
+    fn deserialize<D: ::serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct V;
+        impl<'de> ::serde::de::Visitor<'de> for V {
+            type Value = ActiveRequestStatus;
+            fn expecting(&self, f: &mut ::core::fmt::Formatter) -> ::core::fmt::Result {
+                f.write_str("struct ActiveRequestStatus")
+            }
+            fn visit_map<A: ::serde::de::MapAccess<'de>>(
+                self,
+                mut map: A,
+            ) -> Result<Self::Value, A::Error> {
+                let mut f_rid = None;
+                let mut f_execution_id = None;
+                while let Some(key) = map.next_key::<::std::borrow::Cow<'_, str>>()? {
+                    match key.as_ref() {
+                        "rid" => {
+                            if f_rid.is_some() {
+                                return Err(::serde::de::Error::duplicate_field("rid"));
+                            }
+                            f_rid = Some(map.next_value::<::prost::alloc::string::String>()?);
+                        }
+                        "execution_id" => {
+                            if f_execution_id.is_some() {
+                                return Err(::serde::de::Error::duplicate_field("execution_id"));
+                            }
+                            f_execution_id = Some(map.next_value::<u64>()?);
+                        }
+                        _ => {
+                            map.next_value::<::serde::de::IgnoredAny>()?;
+                        }
+                    }
+                }
+                Ok(ActiveRequestStatus {
+                    rid: f_rid.unwrap_or_default(),
+                    execution_id: f_execution_id.unwrap_or_default(),
+                })
+            }
+        }
+        deserializer.deserialize_map(V)
+    }
+}
+
+impl ::serde::Serialize for TerminalRequestStatus {
+    fn serialize<S: ::serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let mut map = serializer.serialize_map(None)?;
+        ::serde::ser::SerializeMap::serialize_entry(&mut map, "rid", &self.rid)?;
+        ::serde::ser::SerializeMap::serialize_entry(&mut map, "execution_id", &self.execution_id)?;
+        ::serde::ser::SerializeMap::serialize_entry(&mut map, "sequence", &self.sequence)?;
+        ::serde::ser::SerializeMap::serialize_entry(&mut map, "outcome", &self.outcome)?;
+        ::serde::ser::SerializeMap::end(map)
+    }
+}
+
+impl<'de> ::serde::Deserialize<'de> for TerminalRequestStatus {
+    fn deserialize<D: ::serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct V;
+        impl<'de> ::serde::de::Visitor<'de> for V {
+            type Value = TerminalRequestStatus;
+            fn expecting(&self, f: &mut ::core::fmt::Formatter) -> ::core::fmt::Result {
+                f.write_str("struct TerminalRequestStatus")
+            }
+            fn visit_map<A: ::serde::de::MapAccess<'de>>(
+                self,
+                mut map: A,
+            ) -> Result<Self::Value, A::Error> {
+                let mut f_rid = None;
+                let mut f_execution_id = None;
+                let mut f_sequence = None;
+                let mut f_outcome = None;
+                while let Some(key) = map.next_key::<::std::borrow::Cow<'_, str>>()? {
+                    match key.as_ref() {
+                        "rid" => {
+                            if f_rid.is_some() {
+                                return Err(::serde::de::Error::duplicate_field("rid"));
+                            }
+                            f_rid = Some(map.next_value::<::prost::alloc::string::String>()?);
+                        }
+                        "execution_id" => {
+                            if f_execution_id.is_some() {
+                                return Err(::serde::de::Error::duplicate_field("execution_id"));
+                            }
+                            f_execution_id = Some(map.next_value::<u64>()?);
+                        }
+                        "sequence" => {
+                            if f_sequence.is_some() {
+                                return Err(::serde::de::Error::duplicate_field("sequence"));
+                            }
+                            f_sequence = Some(map.next_value::<u64>()?);
+                        }
+                        "outcome" => {
+                            if f_outcome.is_some() {
+                                return Err(::serde::de::Error::duplicate_field("outcome"));
+                            }
+                            f_outcome = Some(map.next_value::<::prost::alloc::string::String>()?);
+                        }
+                        _ => {
+                            map.next_value::<::serde::de::IgnoredAny>()?;
+                        }
+                    }
+                }
+                Ok(TerminalRequestStatus {
+                    rid: f_rid.unwrap_or_default(),
+                    execution_id: f_execution_id.unwrap_or_default(),
+                    sequence: f_sequence.unwrap_or_default(),
+                    outcome: f_outcome.unwrap_or_default(),
+                })
+            }
+        }
+        deserializer.deserialize_map(V)
+    }
+}
+
+impl ::serde::Serialize for GetRequestStatusResponse {
+    fn serialize<S: ::serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let mut map = serializer.serialize_map(None)?;
+        ::serde::ser::SerializeMap::serialize_entry(&mut map, "instance_id", &self.instance_id)?;
+        ::serde::ser::SerializeMap::serialize_entry(&mut map, "dp_rank", &self.dp_rank)?;
+        ::serde::ser::SerializeMap::serialize_entry(
+            &mut map,
+            "snapshot_unix_seconds",
+            &self.snapshot_unix_seconds,
+        )?;
+        if !self.active.is_empty() {
+            ::serde::ser::SerializeMap::serialize_entry(&mut map, "active", &self.active)?;
+        }
+        if !self.terminal.is_empty() {
+            ::serde::ser::SerializeMap::serialize_entry(&mut map, "terminal", &self.terminal)?;
+        }
+        if let Some(v) = &self.next_cursor {
+            ::serde::ser::SerializeMap::serialize_entry(&mut map, "next_cursor", v)?;
+        }
+        ::serde::ser::SerializeMap::serialize_entry(&mut map, "has_more", &self.has_more)?;
+        ::serde::ser::SerializeMap::end(map)
+    }
+}
+
+impl<'de> ::serde::Deserialize<'de> for GetRequestStatusResponse {
+    fn deserialize<D: ::serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct V;
+        impl<'de> ::serde::de::Visitor<'de> for V {
+            type Value = GetRequestStatusResponse;
+            fn expecting(&self, f: &mut ::core::fmt::Formatter) -> ::core::fmt::Result {
+                f.write_str("struct GetRequestStatusResponse")
+            }
+            fn visit_map<A: ::serde::de::MapAccess<'de>>(
+                self,
+                mut map: A,
+            ) -> Result<Self::Value, A::Error> {
+                let mut f_instance_id = None;
+                let mut f_dp_rank = None;
+                let mut f_snapshot_unix_seconds = None;
+                let mut f_active = None;
+                let mut f_terminal = None;
+                let mut f_next_cursor = None;
+                let mut f_has_more = None;
+                while let Some(key) = map.next_key::<::std::borrow::Cow<'_, str>>()? {
+                    match key.as_ref() {
+                        "instance_id" => {
+                            if f_instance_id.is_some() {
+                                return Err(::serde::de::Error::duplicate_field("instance_id"));
+                            }
+                            f_instance_id =
+                                Some(map.next_value::<::prost::alloc::string::String>()?);
+                        }
+                        "dp_rank" => {
+                            if f_dp_rank.is_some() {
+                                return Err(::serde::de::Error::duplicate_field("dp_rank"));
+                            }
+                            f_dp_rank = Some(map.next_value::<u32>()?);
+                        }
+                        "snapshot_unix_seconds" => {
+                            if f_snapshot_unix_seconds.is_some() {
+                                return Err(::serde::de::Error::duplicate_field(
+                                    "snapshot_unix_seconds",
+                                ));
+                            }
+                            f_snapshot_unix_seconds = Some(map.next_value::<f64>()?);
+                        }
+                        "active" => {
+                            if f_active.is_some() {
+                                return Err(::serde::de::Error::duplicate_field("active"));
+                            }
+                            f_active = Some(
+                                map.next_value::<Option<Vec<ActiveRequestStatus>>>()?
+                                    .unwrap_or_default(),
+                            );
+                        }
+                        "terminal" => {
+                            if f_terminal.is_some() {
+                                return Err(::serde::de::Error::duplicate_field("terminal"));
+                            }
+                            f_terminal = Some(
+                                map.next_value::<Option<Vec<TerminalRequestStatus>>>()?
+                                    .unwrap_or_default(),
+                            );
+                        }
+                        "next_cursor" => {
+                            if f_next_cursor.is_some() {
+                                return Err(::serde::de::Error::duplicate_field("next_cursor"));
+                            }
+                            f_next_cursor = Some(map.next_value::<Option<RequestStatusCursor>>()?);
+                        }
+                        "has_more" => {
+                            if f_has_more.is_some() {
+                                return Err(::serde::de::Error::duplicate_field("has_more"));
+                            }
+                            f_has_more = Some(map.next_value::<bool>()?);
+                        }
+                        _ => {
+                            map.next_value::<::serde::de::IgnoredAny>()?;
+                        }
+                    }
+                }
+                Ok(GetRequestStatusResponse {
+                    instance_id: f_instance_id.unwrap_or_default(),
+                    dp_rank: f_dp_rank.unwrap_or_default(),
+                    snapshot_unix_seconds: f_snapshot_unix_seconds.unwrap_or_default(),
+                    active: f_active.unwrap_or_default(),
+                    terminal: f_terminal.unwrap_or_default(),
+                    next_cursor: f_next_cursor.flatten(),
+                    has_more: f_has_more.unwrap_or_default(),
+                })
+            }
+        }
+        deserializer.deserialize_map(V)
+    }
+}
+
 impl ::serde::Serialize for HealthCheckRequest {
     fn serialize<S: ::serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         let map = serializer.serialize_map(None)?;
@@ -24492,6 +24873,207 @@ impl<'de> ::serde::Deserialize<'de> for GetServerInfoRequest {
                     }
                 }
                 Ok(GetServerInfoRequest {})
+            }
+        }
+        deserializer.deserialize_map(V)
+    }
+}
+
+impl ::serde::Serialize for GetLoadRequest {
+    fn serialize<S: ::serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let mut map = serializer.serialize_map(None)?;
+        if let Some(v) = &self.dp_rank {
+            ::serde::ser::SerializeMap::serialize_entry(&mut map, "dp_rank", v)?;
+        }
+        ::serde::ser::SerializeMap::end(map)
+    }
+}
+
+impl<'de> ::serde::Deserialize<'de> for GetLoadRequest {
+    fn deserialize<D: ::serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct V;
+        impl<'de> ::serde::de::Visitor<'de> for V {
+            type Value = GetLoadRequest;
+            fn expecting(&self, f: &mut ::core::fmt::Formatter) -> ::core::fmt::Result {
+                f.write_str("struct GetLoadRequest")
+            }
+            fn visit_map<A: ::serde::de::MapAccess<'de>>(
+                self,
+                mut map: A,
+            ) -> Result<Self::Value, A::Error> {
+                let mut f_dp_rank = None;
+                while let Some(key) = map.next_key::<::std::borrow::Cow<'_, str>>()? {
+                    match key.as_ref() {
+                        "dp_rank" => {
+                            if f_dp_rank.is_some() {
+                                return Err(::serde::de::Error::duplicate_field("dp_rank"));
+                            }
+                            f_dp_rank = Some(map.next_value::<Option<u32>>()?);
+                        }
+                        _ => {
+                            map.next_value::<::serde::de::IgnoredAny>()?;
+                        }
+                    }
+                }
+                Ok(GetLoadRequest {
+                    dp_rank: f_dp_rank.flatten(),
+                })
+            }
+        }
+        deserializer.deserialize_map(V)
+    }
+}
+
+impl ::serde::Serialize for GetLoadResponse {
+    fn serialize<S: ::serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let mut map = serializer.serialize_map(None)?;
+        ::serde::ser::SerializeMap::serialize_entry(&mut map, "dp_rank", &self.dp_rank)?;
+        ::serde::ser::SerializeMap::serialize_entry(&mut map, "instance_id", &self.instance_id)?;
+        ::serde::ser::SerializeMap::serialize_entry(
+            &mut map,
+            "snapshot_unix_seconds",
+            &self.snapshot_unix_seconds,
+        )?;
+        ::serde::ser::SerializeMap::serialize_entry(
+            &mut map,
+            "num_running_requests",
+            &self.num_running_requests,
+        )?;
+        ::serde::ser::SerializeMap::serialize_entry(
+            &mut map,
+            "num_waiting_requests",
+            &self.num_waiting_requests,
+        )?;
+        ::serde::ser::SerializeMap::serialize_entry(
+            &mut map,
+            "num_waiting_uncached_tokens",
+            &self.num_waiting_uncached_tokens,
+        )?;
+        ::serde::ser::SerializeMap::serialize_entry(
+            &mut map,
+            "num_used_tokens",
+            &self.num_used_tokens,
+        )?;
+        ::serde::ser::SerializeMap::serialize_entry(
+            &mut map,
+            "max_total_num_tokens",
+            &self.max_total_num_tokens,
+        )?;
+        ::serde::ser::SerializeMap::serialize_entry(
+            &mut map,
+            "max_running_requests",
+            &self.max_running_requests,
+        )?;
+        ::serde::ser::SerializeMap::end(map)
+    }
+}
+
+impl<'de> ::serde::Deserialize<'de> for GetLoadResponse {
+    fn deserialize<D: ::serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct V;
+        impl<'de> ::serde::de::Visitor<'de> for V {
+            type Value = GetLoadResponse;
+            fn expecting(&self, f: &mut ::core::fmt::Formatter) -> ::core::fmt::Result {
+                f.write_str("struct GetLoadResponse")
+            }
+            fn visit_map<A: ::serde::de::MapAccess<'de>>(
+                self,
+                mut map: A,
+            ) -> Result<Self::Value, A::Error> {
+                let mut f_dp_rank = None;
+                let mut f_instance_id = None;
+                let mut f_snapshot_unix_seconds = None;
+                let mut f_num_running_requests = None;
+                let mut f_num_waiting_requests = None;
+                let mut f_num_waiting_uncached_tokens = None;
+                let mut f_num_used_tokens = None;
+                let mut f_max_total_num_tokens = None;
+                let mut f_max_running_requests = None;
+                while let Some(key) = map.next_key::<::std::borrow::Cow<'_, str>>()? {
+                    match key.as_ref() {
+                        "dp_rank" => {
+                            if f_dp_rank.is_some() {
+                                return Err(::serde::de::Error::duplicate_field("dp_rank"));
+                            }
+                            f_dp_rank = Some(map.next_value::<u32>()?);
+                        }
+                        "instance_id" => {
+                            if f_instance_id.is_some() {
+                                return Err(::serde::de::Error::duplicate_field("instance_id"));
+                            }
+                            f_instance_id =
+                                Some(map.next_value::<::prost::alloc::string::String>()?);
+                        }
+                        "snapshot_unix_seconds" => {
+                            if f_snapshot_unix_seconds.is_some() {
+                                return Err(::serde::de::Error::duplicate_field(
+                                    "snapshot_unix_seconds",
+                                ));
+                            }
+                            f_snapshot_unix_seconds = Some(map.next_value::<f64>()?);
+                        }
+                        "num_running_requests" => {
+                            if f_num_running_requests.is_some() {
+                                return Err(::serde::de::Error::duplicate_field(
+                                    "num_running_requests",
+                                ));
+                            }
+                            f_num_running_requests = Some(map.next_value::<u64>()?);
+                        }
+                        "num_waiting_requests" => {
+                            if f_num_waiting_requests.is_some() {
+                                return Err(::serde::de::Error::duplicate_field(
+                                    "num_waiting_requests",
+                                ));
+                            }
+                            f_num_waiting_requests = Some(map.next_value::<u64>()?);
+                        }
+                        "num_waiting_uncached_tokens" => {
+                            if f_num_waiting_uncached_tokens.is_some() {
+                                return Err(::serde::de::Error::duplicate_field(
+                                    "num_waiting_uncached_tokens",
+                                ));
+                            }
+                            f_num_waiting_uncached_tokens = Some(map.next_value::<u64>()?);
+                        }
+                        "num_used_tokens" => {
+                            if f_num_used_tokens.is_some() {
+                                return Err(::serde::de::Error::duplicate_field("num_used_tokens"));
+                            }
+                            f_num_used_tokens = Some(map.next_value::<u64>()?);
+                        }
+                        "max_total_num_tokens" => {
+                            if f_max_total_num_tokens.is_some() {
+                                return Err(::serde::de::Error::duplicate_field(
+                                    "max_total_num_tokens",
+                                ));
+                            }
+                            f_max_total_num_tokens = Some(map.next_value::<u64>()?);
+                        }
+                        "max_running_requests" => {
+                            if f_max_running_requests.is_some() {
+                                return Err(::serde::de::Error::duplicate_field(
+                                    "max_running_requests",
+                                ));
+                            }
+                            f_max_running_requests = Some(map.next_value::<u64>()?);
+                        }
+                        _ => {
+                            map.next_value::<::serde::de::IgnoredAny>()?;
+                        }
+                    }
+                }
+                Ok(GetLoadResponse {
+                    dp_rank: f_dp_rank.unwrap_or_default(),
+                    instance_id: f_instance_id.unwrap_or_default(),
+                    snapshot_unix_seconds: f_snapshot_unix_seconds.unwrap_or_default(),
+                    num_running_requests: f_num_running_requests.unwrap_or_default(),
+                    num_waiting_requests: f_num_waiting_requests.unwrap_or_default(),
+                    num_waiting_uncached_tokens: f_num_waiting_uncached_tokens.unwrap_or_default(),
+                    num_used_tokens: f_num_used_tokens.unwrap_or_default(),
+                    max_total_num_tokens: f_max_total_num_tokens.unwrap_or_default(),
+                    max_running_requests: f_max_running_requests.unwrap_or_default(),
+                })
             }
         }
         deserializer.deserialize_map(V)

@@ -1,5 +1,7 @@
 //! Core events to `api.v1` stream items and statuses.
 
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use futures::StreamExt;
@@ -18,6 +20,7 @@ pub(super) struct StreamOptions {
     pub incremental: bool,
     /// Batch form: every item carries its position.
     pub with_index: bool,
+    pub track_disconnect: bool,
     pub response_timeout: Duration,
     pub created_at: Instant,
 }
@@ -26,9 +29,18 @@ pub(super) struct StreamOptions {
 /// gRPC twin of the native SSE multiplexer. Each call aborts itself if the
 /// stream is dropped while it is unfinished.
 pub(super) fn generate_stream(
-    calls: Vec<CoreCall>,
+    mut calls: Vec<CoreCall>,
     options: StreamOptions,
 ) -> ResponseStream<api::GenerateStreamItem> {
+    // A client may drop the response before its first poll. Arm tracking while
+    // we still own the calls, and distinguish our own deadline from that drop.
+    let timed_out = options.track_disconnect.then(|| {
+        let flag = Arc::new(AtomicBool::new(false));
+        for call in &mut calls {
+            call.track_stream_disconnect(&flag);
+        }
+        flag
+    });
     let stream = async_stream::stream! {
         let public_ids: Vec<String> = calls
             .iter()
@@ -52,6 +64,7 @@ pub(super) fn generate_stream(
                 // Every call has reached its terminal event.
                 Ok(None) => break,
                 Err(_) => {
+                    if let Some(flag) = &timed_out { flag.store(true, Ordering::Relaxed); }
                     yield Err(Status::deadline_exceeded("Stream chunk timed out"));
                     break;
                 }

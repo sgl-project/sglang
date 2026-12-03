@@ -9,6 +9,7 @@ use std::time::Duration;
 
 use tokio::sync::{SetOnce, mpsc, watch};
 
+use super::request_journal::Outcome;
 use crate::message::config::{DisaggregationMode, ServerArgs};
 use crate::message::finish_reason::{AbortReason, FinishKind};
 use crate::message::ids::Rid;
@@ -594,10 +595,22 @@ impl RuntimeCall {
                 last.cached_tokens_details = Some(details.clone());
             }
         }
-        if item.is_some_and(|item| self.expected_response.is_terminal(item)) {
+        if let Some(item) = item.filter(|item| self.expected_response.is_terminal(item)) {
             self.in_flight = false;
             if let Some(generation) = &mut self.generation {
-                generation.complete();
+                let outcome = match item {
+                    ResponseItem::Done(output) => match output.finish_reason.as_ref() {
+                        Some(reason) if reason.abort_status().is_some() => Outcome::Failed,
+                        Some(reason) if reason.kind_name() == Some("abort") => Outcome::Cancelled,
+                        Some(reason) if matches!(reason.kind_name(), Some("stop" | "length")) => {
+                            Outcome::Completed
+                        }
+                        _ => Outcome::Failed,
+                    },
+                    ResponseItem::Error(Error::Disconnected) => Outcome::Cancelled,
+                    _ => Outcome::Failed,
+                };
+                generation.complete(outcome);
             }
         }
     }

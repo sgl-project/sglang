@@ -36,6 +36,15 @@ service SglangService {
   // allowlist (never the raw server-args dump, which embeds keys).
   rpc GetServerInfo(GetServerInfoRequest) returns (GetServerInfoResponse);
 
+  // Read the load snapshot of this listener's DP rank without contacting the
+  // scheduler. UNAVAILABLE when no usable snapshot can be read.
+  rpc GetLoad(GetLoadRequest) returns (GetLoadResponse);
+
+  // Listener-local native generation status. Requires the admin API key.
+  // A terminal event describes only the frontend call outcome.
+  // Requires the bearer key set by SGLANG_GRPC_ADMIN_API_KEY.
+  rpc GetRequestStatus(GetRequestStatusRequest) returns (GetRequestStatusResponse);
+
   // `/hicache/storage-backend`: configuration snapshot and runtime attach/detach.
   rpc GetHiCacheStorage(GetHiCacheStorageRequest) returns (HiCacheStatus);
   rpc AttachHiCacheStorage(AttachHiCacheStorageRequest) returns (HiCacheStorageResponse);
@@ -212,6 +221,51 @@ message AbortResponse {
   bool success = 1;
 }
 
+// A position in one listener's bounded terminal journal. Treat it as opaque.
+message RequestStatusCursor {
+  string instance_id = 1;
+  uint32 dp_rank = 2;
+  uint64 sequence = 3;
+}
+
+message GetRequestStatusRequest {
+  // Up to 128 distinct native RIDs. Active lookup uses these IDs.
+  repeated string rids = 1;
+  // An optional assertion about the rank served by the addressed listener.
+  optional uint32 dp_rank = 2;
+  // Absent starts at the current high-water mark. Present replays terminal
+  // events after this position, independent of rids. FAILED_PRECONDITION
+  // means the owning instance changed. OUT_OF_RANGE means history was evicted.
+  RequestStatusCursor after = 3;
+  // Terminal page size (1–256). Defaults to 64.
+  optional uint32 limit = 4;
+}
+
+message ActiveRequestStatus {
+  string rid = 1;
+  // Unique within the owning instance even when the client reuses a RID.
+  uint64 execution_id = 2;
+}
+
+message TerminalRequestStatus {
+  string rid = 1;
+  uint64 execution_id = 2;
+  uint64 sequence = 3;
+  // One of "completed", "cancelled", or "failed".
+  string outcome = 4;
+}
+
+message GetRequestStatusResponse {
+  string instance_id = 1;
+  uint32 dp_rank = 2;
+  // Wall-clock time of the atomic listener-local status snapshot.
+  double snapshot_unix_seconds = 3;
+  repeated ActiveRequestStatus active = 4;
+  repeated TerminalRequestStatus terminal = 5;
+  RequestStatusCursor next_cursor = 6;
+  bool has_more = 7;
+}
+
 message HealthCheckRequest {}
 
 message HealthCheckResponse {
@@ -242,6 +296,27 @@ message GetModelInfoResponse {
 }
 
 message GetServerInfoRequest {}
+
+message GetLoadRequest {
+  // Optional assertion of the addressed listener's DP rank. A different rank
+  // is INVALID_ARGUMENT. Discover the other listeners through GetServerInfo.
+  optional uint32 dp_rank = 1;
+}
+
+message GetLoadResponse {
+  uint32 dp_rank = 1;
+  // The owning-runtime identity reported by this listener's GetServerInfo.
+  string instance_id = 2;
+  // UTC Unix seconds when the scheduler sampled the load. A successful read
+  // can return an old sample. Clients can apply their own freshness policy.
+  double snapshot_unix_seconds = 3;
+  uint64 num_running_requests = 4;
+  uint64 num_waiting_requests = 5;
+  uint64 num_waiting_uncached_tokens = 6;
+  uint64 num_used_tokens = 7;
+  uint64 max_total_num_tokens = 8;
+  uint64 max_running_requests = 9;
+}
 
 message GetServerInfoResponse {
   string model_path = 1;
