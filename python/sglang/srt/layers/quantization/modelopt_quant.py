@@ -1048,6 +1048,38 @@ class ModelOptMixedPrecisionConfig(ModelOptQuantConfig):
     def resolve_quant_algo(self, prefix: str) -> Optional[str]:
         return self._resolve_quant_algo(prefix)
 
+    def can_fuse_shared_expert(self) -> bool:
+        # Fusion puts shared and routed experts in the same packed buffers.
+        # MIXED_PRECISION can leave shared experts in BF16 beside NVFP4 experts.
+        def algo(prefix: str, *, linear: bool = False) -> Optional[str]:
+            if self.is_layer_excluded(prefix) or (
+                linear
+                and is_layer_skipped(
+                    prefix, self.exclude_modules, self.packed_modules_mapping or {}
+                )
+            ):
+                return None
+            return self._resolve_quant_algo(prefix)
+
+        layers = {
+            key.split(".mlp.", 1)[0]
+            for key in self.quantized_layers
+            if ".mlp.experts" in key or ".mlp.shared_expert" in key
+        }
+        for layer in layers:
+            routed = algo(f"{layer}.mlp.experts")
+            shared = f"{layer}.mlp.shared_expert"
+            if not any(
+                key == shared or key.startswith(shared + ".")
+                for key in self.quantized_layers
+            ):
+                shared += "s"
+            # Check checkpoint names even if the model has no gate_up_proj mapping.
+            for proj in ("gate_proj", "up_proj", "down_proj"):
+                if algo(f"{shared}.{proj}", linear=True) != routed:
+                    return False
+        return True
+
     def convert_block_fp8_experts_to_nvfp4(self) -> None:
         """Quantize block-FP8 MoE experts to NVFP4 while they load.
 
@@ -1781,8 +1813,14 @@ class HybridFp8NvFp4Config(Fp8Config):
         if isinstance(layer, FusedMoE):
             if not self.nvfp4_config.is_layer_excluded(prefix):
                 return ModelOptNvFp4FusedMoEMethod(self.nvfp4_config)
-            # Fall back to MXFP4 for MTP MoE layers
+            # Fall back to MXFP4 for draft MoE layers.
             if self.is_fp4_experts:
+                platform = get_platform()
+                if (
+                    platform.is_sm90 or platform.is_sm120
+                ) and get_moe_runner_backend().is_marlin():
+                    return super().get_quant_method(layer, prefix)
+
                 from sglang.srt.layers.quantization.fp8 import Fp8MoEMethod
                 from sglang.srt.layers.quantization.mxfp4_flashinfer_trtllm_moe import (
                     Mxfp4FlashinferTrtllmMoEMethod,
