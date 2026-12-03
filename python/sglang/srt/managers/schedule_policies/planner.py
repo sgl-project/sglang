@@ -38,6 +38,9 @@ from sglang.srt.managers.scheduler_components.prefill_admission import PrefillAd
 from sglang.srt.managers.scheduler_components.prefill_chunk_sharer import (
     PrefillChunkSharer,
 )
+from sglang.srt.managers.scheduler_components.shortest_prefill_tiers import (
+    ShortestPrefillTiers,
+)
 from sglang.srt.mem_cache.base_prefix_cache import (
     BasePrefixCache,
     InsertParams,
@@ -92,6 +95,7 @@ class SchedulePlanner:
         uniboost_rank_invariant: bool = False,
         uniboost_step_clock: Optional[Callable[[], int]] = None,
         prefill_chunk_share_min_tokens: int = 0,
+        shortest_prefill_tiers: Optional[ShortestPrefillTiers] = None,
     ):
         self.on_bounded_lpm_state_change: Optional[Callable[[bool], None]] = None
         try:
@@ -154,7 +158,7 @@ class SchedulePlanner:
                 return HrrnRanker()
             elif p == SchedulePolicy.SHORTEST_PREFILL_FIRST:
                 return ShortestPrefillFirstRanker(
-                    tree_cache, shortest_prefill_aging_factor
+                    tree_cache, shortest_prefill_aging_factor, shortest_prefill_tiers
                 )
             elif p == SchedulePolicy.UNIBOOST:
                 return UniBoostRanker(
@@ -176,11 +180,25 @@ class SchedulePlanner:
             raise ValueError(
                 f"prefill_chunk_share_min_tokens must be >= 0, got {prefill_chunk_share_min_tokens}"
             )
-        if prefill_chunk_share_min_tokens and self.ranker.ranks_by_prefill_work:
+        is_spf = policy_enum == SchedulePolicy.SHORTEST_PREFILL_FIRST
+        if shortest_prefill_tiers is not None and not is_spf:
+            raise ValueError(
+                "the shortest-prefill-first small class and age caps require "
+                "schedule_policy=shortest-prefill-first"
+            )
+        if prefill_chunk_share_min_tokens and (
+            policy_enum == SchedulePolicy.UNIBOOST
+            or (is_spf and shortest_prefill_tiers is None)
+        ):
             raise ValueError(
                 "prefill_chunk_share_min_tokens does not apply to schedule_policy="
-                f"{policy_enum.value}, which reserves room for shorter prefills itself"
+                f"{policy_enum.value}, which reserves room for shorter prefills itself; "
+                "with the shortest-prefill-first small class or age caps it sets "
+                "the chunked prompt's floor"
             )
+        self._tiers = shortest_prefill_tiers
+        # Under the tiers it is only the chunked prompt's floor per pass.
+        self._chunk_share_min_tokens = prefill_chunk_share_min_tokens
         self._chunk_sharer = (
             PrefillChunkSharer(
                 min_tokens=prefill_chunk_share_min_tokens,
@@ -189,7 +207,7 @@ class SchedulePlanner:
                 chunk_charge=self._continuing_chunk_charge,
                 scan_limit=WAITING_QUEUE_PREFIX_MATCH_MAX,
             )
-            if prefill_chunk_share_min_tokens
+            if prefill_chunk_share_min_tokens and not is_spf
             else None
         )
         self._lpm_with_priority = (
@@ -225,9 +243,14 @@ class SchedulePlanner:
         running_reqs: Optional[List[Req]] = None,
         processed_tokens: int = 0,
         bootstrap_queue: Iterable[Req] = (),
+        consensus_now: Optional[float] = None,
     ) -> List[Req]:
-        """The waiting requests in the order the policy admits them."""
+        """The waiting requests in the order the policy admits them. Under the
+        shortest-prefill-first age caps, `consensus_now` is the attention group's
+        agreed wall clock (see `needs_consensus_clock`)."""
         waiting_queue = list(waiting)
+        if self._tiers is not None:
+            self._stamp_queue_clock(waiting_queue, consensus_now)
         if (
             self._bounded is not None
             and self._bounded.refresh(waiting_queue)
@@ -559,6 +582,67 @@ class SchedulePlanner:
             req, cached
         )
 
+    @property
+    def needs_consensus_clock(self) -> bool:
+        """Whether calc_priority needs `consensus_now`: the age caps compare
+        waits, which ranks sharing a queue must agree on."""
+        return self._tiers is not None and self._tiers.uses_clock
+
+    def _stamp_queue_clock(
+        self, waiting_queue: List[Req], consensus_now: Optional[float]
+    ) -> None:
+        self.ranker.clock_now = consensus_now
+        if consensus_now is None or not self.needs_consensus_clock:
+            return
+        for r in waiting_queue:
+            if r.prefill_queue_clock is None:
+                r.prefill_queue_clock = consensus_now
+
+    def _tiered_chunk_limit(
+        self,
+        chunked_req: Req,
+        waiting_queue: List[Req],
+        budget: int,
+        page_size: int,
+        *,
+        join_slots: int,
+        kv_admits: Callable[[List[Req]], bool],
+    ) -> Optional[int]:
+        """Reserve room beside the continuing chunk for the waiting requests that
+        rank ahead of it, and for the small class even when the chunk was aged
+        ahead of it, so a long aged prompt never holds a whole pass; the chunk
+        keeps at least the --prefill-chunk-share-min-tokens floor."""
+        if join_slots <= 0:
+            return None
+        remaining = len(chunked_req.full_untruncated_fill_ids) - chunked_req.prefix_len
+        chunked_rank = self.ranker.tier_rank(chunked_req, remaining)
+        keep = max(
+            page_size, ceil_div(self._chunk_share_min_tokens, page_size) * page_size
+        )
+        reserved = 0
+        joiners: List[Req] = []
+        for req in waiting_queue[:WAITING_QUEUE_PREFIX_MATCH_MAX]:
+            work = prefill_work(self.tree_cache, req)
+            if not (
+                self.ranker.tier_rank(req, work) < chunked_rank
+                or self._tiers.is_small(work)
+            ):
+                continue
+            charge = self._continuing_chunk_charge(req, page_size)
+            # Admission passes over a request that does not fit, as here.
+            if reserved + charge > budget - keep:
+                continue
+            if not kv_admits([*joiners, req]):
+                # Admission ends at the first request the KV refuses, too.
+                break
+            reserved += charge
+            joiners.append(req)
+            if len(joiners) == join_slots:
+                break
+        if not reserved:
+            return None
+        return (budget - reserved) // page_size * page_size
+
     def continuing_chunk_limit(
         self,
         chunked_req: Req,
@@ -584,6 +668,17 @@ class SchedulePlanner:
                 join_slots=join_slots,
                 kv_admits=kv_admits,
             )
+        if self._tiers is not None:
+            if budget < 2 * page_size:
+                return None
+            return self._tiered_chunk_limit(
+                chunked_req,
+                waiting_queue,
+                budget,
+                page_size,
+                join_slots=join_slots,
+                kv_admits=kv_admits,
+            )
         return self.chunked_req_limit(
             chunked_req,
             waiting_queue,
@@ -595,8 +690,16 @@ class SchedulePlanner:
     def fits_shared_chunk(
         self, req: Req, rem_chunk_tokens: Optional[int], page_size: int
     ) -> bool:
-        """Whether req may try to join a pass beside a continuing chunk; always
-        true without chunk sharing."""
-        return self._chunk_sharer is None or self._chunk_sharer.can_join(
-            req=req, rem_chunk_tokens=rem_chunk_tokens, page_size=page_size
-        )
+        """Whether req may try to join a pass beside a continuing chunk. With chunk
+        sharing or the shortest-prefill-first tiers, a request longer than what the
+        pass has left is passed over instead of ending admission; otherwise true."""
+        if self._chunk_sharer is not None:
+            return self._chunk_sharer.can_join(
+                req=req, rem_chunk_tokens=rem_chunk_tokens, page_size=page_size
+            )
+        if self._tiers is not None:
+            return (
+                rem_chunk_tokens is None
+                or self._continuing_chunk_charge(req, page_size) <= rem_chunk_tokens
+            )
+        return True
