@@ -12,6 +12,7 @@ import sys
 import tempfile
 import time
 import wave
+import zlib
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -259,17 +260,25 @@ def get_dynamic_server_port() -> int:
     cuda_devices = os.environ.get("CUDA_VISIBLE_DEVICES", "0")
     if not cuda_devices:
         cuda_devices = "0"
+
+    if is_in_ci():
+        job_identity = ":".join(
+            (
+                os.environ.get("GITHUB_JOB", ""),
+                os.environ.get("RUNNER_NAME", ""),
+                os.environ.get("PYTEST_XDIST_WORKER", ""),
+                cuda_devices,
+            )
+        )
+        slot = zlib.crc32(job_identity.encode()) % 400
+        return 20000 + slot * 100 + 10
+
     try:
         first_device_id = int(cuda_devices.split(",")[0].strip()[0])
     except (ValueError, IndexError):
         first_device_id = 0
 
-    if is_in_ci():
-        base_port = 10000 + first_device_id * 2000
-    else:
-        base_port = 20000 + first_device_id * 1000
-
-    return base_port + 1000
+    return 20000 + first_device_id * 1000 + 1000
 
 
 def find_free_port(host: str = "127.0.0.1") -> int:

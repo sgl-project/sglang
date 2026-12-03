@@ -169,8 +169,8 @@ def diffusion_server(
 
     default_port = get_dynamic_server_port()
     port = int(os.environ.get("SGLANG_TEST_SERVER_PORT", default_port))
-    scheduler_port = port + 1000
-    master_port = port + 2000
+    scheduler_port = port + 10
+    master_port = port + 20
     extra_args = "--model-type diffusion"
     if overrides := os.environ.get("SGLANG_TEST_SERVE_ARGS"):
         extra_args += f" {overrides}"
