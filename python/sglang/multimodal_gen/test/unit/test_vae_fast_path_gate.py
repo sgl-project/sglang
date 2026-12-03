@@ -32,13 +32,15 @@ def test_decode_quality_restores_both_tiers_after_nested_error():
     gate = VaeFastPathGate()
     register_vae_fast_path_gate(vae, gate)
     with use_vae_decode_quality(vae, "high"):
-        assert gate.enabled and approximate_decode_enabled()
+        assert gate.enabled and gate.high and approximate_decode_enabled()
         with pytest.raises(RuntimeError, match="decode failed"):
             with use_vae_decode_quality(vae, "lossless"):
-                assert gate.enabled and not approximate_decode_enabled()
+                assert (
+                    gate.enabled and not gate.high and not approximate_decode_enabled()
+                )
                 raise RuntimeError("decode failed")
-        assert gate.enabled and approximate_decode_enabled()
-    assert not gate.enabled and not approximate_decode_enabled()
+        assert gate.enabled and gate.high and approximate_decode_enabled()
+    assert not gate.enabled and not gate.high and not approximate_decode_enabled()
 
 
 @torch.no_grad()

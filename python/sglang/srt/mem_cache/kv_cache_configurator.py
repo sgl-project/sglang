@@ -263,27 +263,6 @@ MAMBA_CACHE_BASE_RATIO_DROP_ON_SKIP = 1
 MAMBA_CACHE_V2_ADDITIONAL_RATIO_NO_BUFFER = 1
 
 
-def _pp_local_per_request_bytes(
-    total_bytes: int,
-    layer_ids: list[int],
-    start_layer: int,
-    end_layer: int,
-) -> int:
-    # BaseLinearStateParams reports global bytes, but PP pools allocate only local
-    # layers; charge this stage its proportional per-request share.
-    if not layer_ids:
-        return 0
-    if total_bytes % len(layer_ids) != 0:
-        raise ValueError(
-            "Linear-state bytes must be uniform per layer: "
-            f"total_bytes={total_bytes}, num_layers={len(layer_ids)}"
-        )
-    local_layer_count = sum(
-        start_layer <= layer_id < end_layer for layer_id in layer_ids
-    )
-    return total_bytes // len(layer_ids) * local_layer_count
-
-
 if TYPE_CHECKING:
     from sglang.srt.distributed.parallel_state import GroupCoordinator
     from sglang.srt.mem_cache.kv.state_storage import StateStorage
@@ -1314,7 +1293,7 @@ class KVCacheConfigurator:
                     if _pd_prefill_skips_mamba_spec_state()
                     else max_speculative_num_draft_tokens()
                 ),
-                disable_overlap_schedule=get_schedule().disable_overlap_schedule,
+                launches_before_result=get_schedule().launches_before_result,
                 decode_pre_alloc_size=decode_pre_alloc_size,
                 mamba_full_memory_ratio=get_schedule().mamba_full_memory_ratio,
             ),
@@ -3464,7 +3443,7 @@ class KVCacheConfigurator:
                 return 1
             return 1 + get_mamba_tracking_slots(
                 extra_buffer=True,
-                overlap=not get_schedule().disable_overlap_schedule,
+                overlap=get_schedule().launches_before_result,
                 lazy=get_exec().mamba.enable_mamba_extra_buffer_lazy,
             )
 
@@ -3475,13 +3454,13 @@ class KVCacheConfigurator:
 
         additional_ratio = 0
         if get_exec().mamba.enable_mamba_extra_buffer:
-            if get_schedule().disable_overlap_schedule:
+            if not get_schedule().launches_before_result:
                 assert not get_exec().mamba.enable_mamba_extra_buffer_lazy, (
                     "Lazy extra buffer requires overlap schedule (--disable-overlap-schedule is incompatible)"
                 )
             additional_ratio = get_mamba_tracking_slots(
                 extra_buffer=True,
-                overlap=not get_schedule().disable_overlap_schedule,
+                overlap=get_schedule().launches_before_result,
                 lazy=get_exec().mamba.enable_mamba_extra_buffer_lazy,
             )
         elif skip_decode_lock:
@@ -3757,7 +3736,7 @@ class KVCacheConfigurator:
                 radix_cache=not get_memory().disable_radix_cache,
                 decode_only=get_disagg().disaggregation_mode == "decode",
                 extra_buffer=get_exec().mamba.enable_mamba_extra_buffer,
-                overlap=not schedule.disable_overlap_schedule,
+                overlap=schedule.launches_before_result,
                 lazy=get_exec().mamba.enable_mamba_extra_buffer_lazy,
                 skip_decode_lock=envs.SGLANG_OPT_MAMBA_SKIP_DECODE_LOCK.get(),
             ),
