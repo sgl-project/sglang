@@ -50,6 +50,7 @@ from sglang.srt.managers.scheduler_components.request_list import (
 )
 from sglang.srt.managers.utils import GenerationBatchResult
 from sglang.srt.mem_cache.radix_cache import RadixCache
+from sglang.srt.mem_cache.unified_radix_cache import UnifiedRadixCache
 from sglang.srt.mem_cache.storage_prefetch import StoragePrefetchRetries
 from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.runtime_context import get_parallel
@@ -1316,8 +1317,13 @@ class TestPPPrefillEarlySend(CustomTestCase):
             )
         )
 
-        def enabled(is_mla=False, state_types=()):
+        def enabled(is_mla=False, state_types=(), tree_cache=None):
             stage = _PPEarlySendScheduler(is_last_rank=False)
+            stage.tree_cache = (
+                UnifiedRadixCache.__new__(UnifiedRadixCache)
+                if tree_cache is None
+                else tree_cache
+            )
             stage.disagg_prefill_bootstrap_queue = SimpleNamespace(
                 kv_manager=SimpleNamespace(
                     is_mla_backend=is_mla,
@@ -1333,6 +1339,17 @@ class TestPPPrefillEarlySend(CustomTestCase):
         self.assertTrue(enabled())  # on by default
         with envs.SGLANG_ENABLE_PP_PD_PREFILL_EARLY_SEND.override(False):
             self.assertFalse(enabled())
+        # FlexKV subclasses RadixCache; cache plugins may use another base.
+        class FlexKVLikeCache(RadixCache):
+            pass
+
+        for cache in (
+            RadixCache.__new__(RadixCache),
+            FlexKVLikeCache.__new__(FlexKVLikeCache),
+            Mock(),
+        ):
+            with self.subTest(cache_type=type(cache).__name__):
+                self.assertFalse(enabled(tree_cache=cache))
         # Layouts no token-exact check covered keep the result path.
         self.assertFalse(enabled(is_mla=True))
         for state_type in (StateType.SWA, StateType.DSA, StateType.MAMBA):

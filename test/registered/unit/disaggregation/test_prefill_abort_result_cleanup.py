@@ -10,7 +10,7 @@ from sglang.srt.disaggregation.prefill import SchedulerDisaggregationPrefillMixi
 from sglang.srt.disaggregation.utils import MetadataBuffers
 from sglang.srt.environ import envs
 from sglang.srt.managers.req import Req, ReqKvInfo
-from sglang.srt.managers.req_types import FINISH_ABORT, FINISH_LENGTH
+from sglang.srt.managers.req_types import FINISH_ABORT
 from sglang.srt.managers.scheduler_components.request_list import (
     IndexedReqList,
     KeyedReqList,
@@ -21,11 +21,8 @@ from sglang.srt.managers.utils import GenerationBatchResult
 from sglang.srt.mem_cache.base_prefix_cache import (
     CacheRequestHandle,
     EvictParams,
-    InsertParams,
-    MatchPrefixParams,
 )
-from sglang.srt.mem_cache.common import release_kv_cache
-from sglang.srt.mem_cache.radix_cache import RadixCache, RadixKey
+from sglang.srt.mem_cache.radix_cache import RadixCache
 from sglang.srt.mem_cache.unified_cache.cache_action import FreeDeviceKV
 from sglang.srt.mem_cache.unified_radix_cache import UnifiedRadixCache
 from sglang.srt.runtime_context import get_context
@@ -278,7 +275,7 @@ class TestEarlySentLastChunkResult(CustomTestCase):
         override.install()
         self.addCleanup(override.restore)
 
-    def _process_result(self, early_sent, tree_cache=None, early_send_on=True):
+    def _process_result(self, early_sent, tree_cache, early_send_on=True):
         scheduler = _Scheduler()
         del scheduler.send_kv  # the real one, over a stub transfer
         scheduler._send_kv = Mock()
@@ -286,8 +283,7 @@ class TestEarlySentLastChunkResult(CustomTestCase):
         scheduler.disagg_prefill_early_send_on = early_send_on
         scheduler.disagg_prefill_early_send_stats = {"deferred": 0}
         scheduler.disagg_prefill_deferred_frees = {}
-        if tree_cache is not None:
-            scheduler.tree_cache = tree_cache
+        scheduler.tree_cache = tree_cache
         req = _Req()
         req.to_finish = None
         req.extend_end = len(req.origin_input_ids)
@@ -312,20 +308,13 @@ class TestEarlySentLastChunkResult(CustomTestCase):
         return scheduler, req
 
     @patch("sglang.srt.disaggregation.prefill.checkpoint_kv_cache")
-    def test_every_stage_skips_the_checkpoint_on_a_cache_that_cannot_hold(
-        self, checkpoint
-    ):
-        # The release after the transfer publishes the KV. Whether this stage sent
-        # early does not matter, so a stage that kept the result path skips too.
-        for early_sent, early_send_on, checkpointed in (
-            (True, True, False),
-            (False, True, False),
-            (False, False, True),  # flag off: the regular path
-        ):
-            with self.subTest(early_sent=early_sent, early_send_on=early_send_on):
-                checkpoint.reset_mock()
-                self._process_result(early_sent, early_send_on=early_send_on)
-                self.assertEqual(checkpoint.called, checkpointed)
+    def test_disabled_early_send_keeps_the_regular_cache_checkpoint(self, checkpoint):
+        # Non-unified caches fail the startup gate and keep the regular result path.
+        cache = Mock(spec=RadixCache)
+        scheduler, req = self._process_result(False, cache, early_send_on=False)
+        checkpoint.assert_called_once_with(req, cache)
+        self.assertEqual(scheduler.disagg_prefill_early_send_stats["deferred"], 0)
+        self.assertFalse(scheduler.disagg_prefill_deferred_frees)
 
     def test_stages_that_disagree_on_early_send_hold_and_free_alike(self):
         # Stage A sent the last chunk early, stage B kept the result path (e.g. a
@@ -352,68 +341,6 @@ class TestEarlySentLastChunkResult(CustomTestCase):
             scheduler._apply_deferred_frees(req)
             storage.free_token_rows.assert_called_once_with(dup)
             self.assertFalse(scheduler.disagg_prefill_deferred_frees)
-
-    def test_release_after_a_skipped_checkpoint_matches_the_regular_path(self):
-        # A real RadixCache cannot hold frees, so a held result skips the checkpoint
-        # and the release after the transfer publishes the KV. A sibling inserted
-        # this request's last token meanwhile, so the release dedups it. Tree and
-        # freed pages end as on the regular path (checkpoint, then release).
-        ends = {}
-        for held in (False, True):
-            freed = []
-            allocator = Mock(device=torch.device("cpu"), page_size=1)
-            allocator.free_segment.side_effect = lambda idx, start_pos=0: freed.extend(
-                idx.tolist()
-            )
-            cache = RadixCache.create_simulated(mock_allocator=allocator)
-            req_to_token = torch.zeros(2, 8, dtype=torch.int64)
-            cache.req_to_token_pool = SimpleNamespace(
-                req_to_token=req_to_token,
-                write=lambda idx, values: req_to_token.__setitem__(idx, values),
-            )
-            cache.insert(
-                InsertParams(
-                    key=RadixKey(array("q", [1, 2, 3])),
-                    value=torch.tensor([10, 20, 30]),
-                )
-            )
-            match = cache.match_prefix(
-                MatchPrefixParams(key=RadixKey(array("q", [1, 2, 3])))
-            )
-            req_to_token[0, :4] = torch.tensor([10, 20, 30, 40])
-            req = _RadixReq([1, 2, 3, 4], match.last_device_node, cache)
-            cache.insert(  # the sibling's copy of token 4
-                InsertParams(
-                    key=RadixKey(array("q", [1, 2, 3, 4])),
-                    value=torch.tensor([10, 20, 30, 41]),
-                )
-            )
-            scheduler = SimpleNamespace(
-                tree_cache=cache,
-                disagg_prefill_early_send_stats={"deferred": 0},
-                disagg_prefill_deferred_frees={},
-            )
-            scheduler.checkpoint_disagg_prefill = lambda r: (
-                SchedulerDisaggregationPrefillMixin.checkpoint_disagg_prefill(
-                    scheduler, r
-                )
-            )
-            if held:
-                SchedulerDisaggregationPrefillMixin._checkpoint_holding_frees(
-                    scheduler, req
-                )
-            else:
-                scheduler.checkpoint_disagg_prefill(req)
-            req.finished_reason = FINISH_LENGTH(length=0)
-            SchedulerDisaggregationPrefillMixin._apply_deferred_frees(scheduler, req)
-            release_kv_cache(req, cache, checkpoint=True)
-            ends[held] = (
-                cache.evictable_size(),
-                cache.protected_size(),
-                sorted(freed),
-            )
-        self.assertEqual(ends[True], ends[False])
-        self.assertEqual(ends[False], (4, 0, [40]))
 
     def test_inflight_release_applies_held_frees_first(self):
         for poll, requested_abort in (
@@ -476,49 +403,6 @@ class TestEarlySentLastChunkResult(CustomTestCase):
             cache._evict(EvictParams(num_tokens=1))
             self.assertIs(cache._deferred_free_sink, held)
         self.assertEqual(cache.sinks_seen, [None])
-
-
-class _RadixReq(FakeReq):
-    """A request over a real RadixCache: matched prefix locked, all of
-    ``fill_ids`` in its req_to_token row 0."""
-
-    def __init__(self, fill_ids, last_node, cache):
-        super().__init__(
-            rid="radix",
-            origin_input_ids=array("q", fill_ids),
-            output_ids=array("q"),
-            full_untruncated_fill_ids=array("q", fill_ids),
-            extend_end=len(fill_ids),
-            last_node=last_node,
-            lock=cache.lock(last_node),
-            extra_key=None,
-            cache_salt=None,
-            _user_cache_salt=None,
-            prefix_len=0,
-            priority=0,
-            pending_bootstrap=False,
-            kv=ReqKvInfo(
-                req_pool_idx=0,
-                kv_committed_len=len(fill_ids),
-                kv_allocated_len=len(fill_ids),
-                cache_protected_len=3,
-            ),
-            kv_rotation_base=None,
-            skip_radix_cache_insert=False,
-            finished_reason=None,
-        )
-
-    def get_fill_ids(self):
-        return self.full_untruncated_fill_ids[: self.extend_end]
-
-    def finished(self):
-        return self.finished_reason is not None
-
-    def refresh_fill_ids(self):
-        pass
-
-    def owned_kv_len(self):
-        return self.kv.kv_committed_len
 
 
 if __name__ == "__main__":

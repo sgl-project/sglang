@@ -2019,6 +2019,7 @@ class SchedulerDisaggregationPrefillMixin:
         kv_mgr = self.disagg_prefill_bootstrap_queue.kv_manager
         return (
             get_disagg().disaggregation_transfer_backend == "mooncake"
+            and isinstance(self.tree_cache, UnifiedRadixCache)
             and not kv_mgr.is_mla_backend
             and set(kv_mgr.kv_args.state_types) <= _PP_PD_EARLY_SEND_STATE_TYPES
             and get_disagg().disaggregation_decode_allocation_policy
@@ -2134,8 +2135,6 @@ class SchedulerDisaggregationPrefillMixin:
         the same inputs, never from whether it sent early itself, so their trees and
         pools change alike."""
         self.disagg_prefill_early_send_stats["deferred"] += 1
-        if not isinstance(self.tree_cache, UnifiedRadixCache):
-            return  # The release after the transfer publishes the KV.
         frees = []
         with self.tree_cache.defer_device_frees(frees):
             self.checkpoint_disagg_prefill(req)

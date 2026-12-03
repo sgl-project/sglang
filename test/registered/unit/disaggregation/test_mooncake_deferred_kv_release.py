@@ -23,6 +23,7 @@ from sglang.srt.disaggregation.common.utils import TransferKVChunk
 from sglang.srt.disaggregation.mode import DisaggregationMode
 from sglang.srt.disaggregation.mooncake.conn import MooncakeKVManager, TransferInfo
 from sglang.srt.disaggregation.utils import is_abort_failure_reason
+from sglang.srt.environ import envs
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
@@ -281,6 +282,7 @@ class TestMooncakeLastChunkWithoutAux(CustomTestCase):
     def test_last_chunk_without_aux_sends_state_and_concludes(self):
         manager = _manager()
         TestMooncakeAbortNotification._prepare_worker(self, manager)
+        manager.pp_size = 2
         manager.disaggregation_mode = DisaggregationMode.PREFILL
         manager.transfer_queues = [MagicMock()]
         manager.send_record = MagicMock()
@@ -305,6 +307,40 @@ class TestMooncakeLastChunkWithoutAux(CustomTestCase):
         manager.maybe_send_extra.assert_called_once()
         manager.send_aux.assert_not_called()
         self.assertEqual(manager.request_status[ROOM], KVPoll.Success)
+
+    def test_only_non_last_pp_stages_can_omit_last_chunk_aux(self):
+        for flag in (False, True):
+            for pp_size, pp_rank in ((1, 0), (2, 0), (2, 1), (4, 2), (4, 3)):
+                for is_last_chunk, aux_index in ((False, None), (True, None), (True, 0)):
+                    with (
+                        self.subTest(
+                            flag=flag,
+                            pp_size=pp_size,
+                            pp_rank=pp_rank,
+                            is_last_chunk=is_last_chunk,
+                            aux_index=aux_index,
+                        ),
+                        envs.SGLANG_ENABLE_PP_PD_PREFILL_EARLY_SEND.override(flag),
+                    ):
+                        manager = _manager(status=KVPoll.Failed)
+                        manager.disaggregation_mode = DisaggregationMode.PREFILL
+                        manager.pp_size = pp_size
+                        manager.pp_rank = pp_rank
+
+                        def add_chunk():
+                            manager.add_transfer_request(
+                                ROOM,
+                                np.array([1], dtype=np.int32),
+                                slice(0, 1),
+                                is_last_chunk,
+                                aux_index=aux_index,
+                            )
+
+                        if is_last_chunk and aux_index is None and pp_rank == pp_size - 1:
+                            with self.assertRaises(AssertionError):
+                                add_chunk()
+                        else:
+                            add_chunk()
 
     def test_only_the_request_peer_writes_the_aux(self):
         # Under KV sharding a non-peer rank sends KV pages only, even when its last

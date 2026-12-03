@@ -310,16 +310,13 @@ class SchedulerPPMixin:
         """
         self.init_pp_loop_state()
 
-        early_send = self._pp_pd_early_send_enabled()
-        if envs.SGLANG_ENABLE_PP_PD_PREFILL_EARLY_SEND.get():
-            # All stages or none: results hold their checkpoint frees alike. Set the
-            # variable the same on every node, or the stages that skip this gather
-            # leave the others waiting in it.
-            votes = [None] * get_parallel().pp_size
-            torch.distributed.all_gather_object(
-                votes, early_send, group=self.pp_group.cpu_group
-            )
-            early_send = all(votes)
+        # All stages or none: results hold their checkpoint frees alike, even
+        # when stages have different settings or unsupported layouts.
+        votes = [None] * get_parallel().pp_size
+        torch.distributed.all_gather_object(
+            votes, self._pp_pd_early_send_enabled(), group=self.pp_group.cpu_group
+        )
+        early_send = all(votes)
         if early_send:
             self.disagg_prefill_early_send_on = True
             self.disagg_prefill_early_sent_rids = set()

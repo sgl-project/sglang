@@ -4036,11 +4036,11 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
         trace_ctx: Optional[Union[TraceReqContext, TraceNullContext]] = None,
     ):
         assert self.disaggregation_mode == DisaggregationMode.PREFILL
-        # Only an early send leaves a last chunk's aux to another PP stage.
+        # Only a non-last PP stage can leave the last chunk's aux to another stage.
         assert (
             not is_last_chunk
             or aux_index is not None
-            or envs.SGLANG_ENABLE_PP_PD_PREFILL_EARLY_SEND.get()
+            or self.pp_rank < self.pp_size - 1
         )
 
         if (
