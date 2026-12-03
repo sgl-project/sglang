@@ -129,9 +129,7 @@ class TestDcpCachedPrefixSend(CustomTestCase):
                     disagg_metadata_buffers=Mock(),
                     disagg_prefill_bootstrap_queue=SimpleNamespace(kv_manager=mgr),
                 )
-                SchedulerDisaggregationPrefillMixin._send_kv_chunk(
-                    scheduler, req, last_chunk=True
-                )
+                SchedulerDisaggregationPrefillMixin._send_kv(scheduler, req, total)
                 calls = mgr.add_transfer_request.call_args_list
                 token_counts = [c.kwargs["num_kv_tokens"] for c in calls]
                 if peer == "dcp":
@@ -173,7 +171,6 @@ class TestHostTensorIndicesEvent(CustomTestCase):
             supports_host_tensor_indices=True,
             kv_mgr=manager,
             get_max_transfer_tokens=lambda: None,
-            should_send_kv_chunk=lambda num_pages, is_last: True,
             send=Mock(),
         )
         req = SimpleNamespace(
@@ -204,9 +201,7 @@ class TestHostTensorIndicesEvent(CustomTestCase):
             "sglang.srt.disaggregation.prefill.async_d2h",
             side_effect=AssertionError("shard filtering cannot read an async copy"),
         ):
-            SchedulerDisaggregationPrefillMixin._send_kv_chunk(
-                scheduler, req, last_chunk=True
-            )
+            SchedulerDisaggregationPrefillMixin._send_kv(scheduler, req, total)
         self.assertIsInstance(sender.send.call_args.args[0], np.ndarray)
         np.testing.assert_array_equal(sender.send.call_args.args[0], [5])
         self.assertNotIn("indices_event", sender.send.call_args.kwargs)

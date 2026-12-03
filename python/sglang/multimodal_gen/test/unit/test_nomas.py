@@ -2,6 +2,7 @@
 """Weightless Nomas tests: DiT segment session, pipeline stages and request contracts."""
 
 import json
+from contextlib import nullcontext
 from dataclasses import fields
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -1447,13 +1448,21 @@ def test_fp8_transfer_preserves_bytes_and_blocking_semantics(non_blocking):
     layer.weight_scale_inv.data = torch.full((2, 2), 0.01003).pin_memory()
     expected = {name: value.clone() for name, value in model.named_parameters()}
     stream = torch.cuda.Stream()
-    ready = torch.cuda.Event()
-    with torch.cuda.stream(stream):
-        # A blocking copy would also wait for this preceding stream work.
-        torch.cuda._sleep(100_000_000)
-        ready.record()
-        model.to("cuda", dtype=torch.bfloat16, non_blocking=non_blocking)
-    assert ready.query() is (not non_blocking)
+    previous_mode = torch.cuda.get_sync_debug_mode()
+    try:
+        torch.cuda.set_sync_debug_mode("error" if non_blocking else "warn")
+        # observe the copy's synchronization directly, independent of runner speed
+        expected_sync = (
+            nullcontext()
+            if non_blocking
+            else pytest.warns(
+                UserWarning, match="called a synchronizing CUDA operation"
+            )
+        )
+        with torch.cuda.stream(stream), expected_sync:
+            model.to("cuda", dtype=torch.bfloat16, non_blocking=non_blocking)
+    finally:
+        torch.cuda.set_sync_debug_mode(previous_mode)
     stream.synchronize()
     for name, value in model.named_parameters():
         assert value.is_cuda

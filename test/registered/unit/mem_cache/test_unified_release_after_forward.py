@@ -16,8 +16,8 @@ from unittest import mock
 import torch
 
 from sglang.srt.environ import InvariantCheckLevel
+from sglang.srt.managers.req import Req
 from sglang.srt.managers.req_types import FINISH_LENGTH
-from sglang.srt.managers.schedule_batch import Req
 from sglang.srt.mem_cache.base_prefix_cache import (
     EvictParams,
     InsertParams,

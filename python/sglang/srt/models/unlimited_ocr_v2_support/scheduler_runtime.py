@@ -31,13 +31,15 @@ from sglang.srt.models.unlimited_ocr_v2_support.overlap_release import (
 from sglang.srt.models.unlimited_ocr_v2_support.request_receiver import (
     UocrRequestReceiver,
 )
+from sglang.srt.runtime_context import get_schedule
 
 if TYPE_CHECKING:
     import torch
 
     from sglang.srt.layers.attention.base_attn_backend import AttentionBackend
     from sglang.srt.managers.overlap_utils import FutureMap
-    from sglang.srt.managers.schedule_batch import Req, ScheduleBatch
+    from sglang.srt.managers.req import Req
+    from sglang.srt.managers.schedule_batch import ScheduleBatch
     from sglang.srt.managers.utils import GenerationBatchResult
     from sglang.srt.mem_cache.unified_radix_cache import UnifiedRadixCache
     from sglang.srt.models.unlimited_ocr_v2_support.decode_graph_io import (
@@ -80,11 +82,12 @@ class UocrSchedulerRuntime:
         tp_size: int,
         decode_graph_io: Callable[[], Optional[UOCRDecodeGraphIO]],
         crop_transfer,
-        enable_overlap: bool,
         abort_windows: Callable[..., None],
     ):
         self._crop_transfer = crop_transfer
-        self.overlap_release = DeferredOverlapRelease() if enable_overlap else None
+        self.overlap_release = (
+            DeferredOverlapRelease() if get_schedule().launches_before_result else None
+        )
         self._prefetch = DocPrefetch(
             early=early_embeddings,
             device=device,
