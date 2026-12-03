@@ -454,6 +454,9 @@ class TestPLAKDADispatch(CustomTestCase):
 
     def test_prepares_fused_decode_handoff_for_k3_tp_layouts(self):
         with (
+            patch.object(
+                kimi_k3, "get_platform", return_value=SimpleNamespace(is_cuda=True)
+            ),
             patch.object(kimi_k3, "is_sail", return_value=True),
             patch.object(kimi_k3, "_is_hip", False),
             patch.object(kimi_k3, "_is_npu", False),
@@ -476,6 +479,9 @@ class TestPLAKDADispatch(CustomTestCase):
 
     def test_community_preparation_keeps_its_head_limit(self):
         with (
+            patch.object(
+                kimi_k3, "get_platform", return_value=SimpleNamespace(is_cuda=True)
+            ),
             patch.object(kimi_k3, "is_sail", return_value=False),
             patch.object(kimi_k3, "_is_hip", False),
             patch.object(kimi_k3, "_is_npu", False),
@@ -489,6 +495,18 @@ class TestPLAKDADispatch(CustomTestCase):
             kimi_k3.KimiK3DeltaAttention._prepare_fused_decode(attention)
             self.assertTrue(attention._kda_fused_decode_ready)
             self.assertFalse(hasattr(layer, "_k3_fused_decode_weight"))
+
+    def test_fused_decode_preparation_stays_disabled_without_cuda(self):
+        with (
+            patch.object(
+                kimi_k3, "get_platform", return_value=SimpleNamespace(is_cuda=False)
+            ),
+            patch.object(kimi_k3, "_is_hip", False),
+        ):
+            attention, layer = _fused_decode_attention(12)
+            kimi_k3.KimiK3DeltaAttention._prepare_fused_decode(attention)
+        self.assertFalse(attention._kda_fused_decode_ready)
+        self.assertIsNone(layer._k3_fused_decode_args)
 
     def test_mtp_override_preserves_the_parent_interface_and_ring_fallback(self):
         parent = sail_kda_backend.KDAAttnBackend
