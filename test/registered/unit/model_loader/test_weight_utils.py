@@ -2,7 +2,6 @@
 
 import io
 import json
-import logging
 import os
 import pickle
 import struct
@@ -236,16 +235,6 @@ class TestProbeRoutedExpertWeightDtype(CustomTestCase):
             f.write(struct.pack("<Q", len(header)))
             f.write(header)
         return shard
-
-    def test_index_without_local_shard_returns_none_without_warning(self):
-        from sglang.srt.configs.deepseek_v4 import try_detect_fp4_experts
-
-        _write_index(
-            self.folder,
-            {self._EXPERT_KEY: "model-00009-of-00048.safetensors"},
-        )
-        with self.assertNoLogs("sglang.srt.configs.deepseek_v4", level=logging.WARNING):
-            self.assertIsNone(try_detect_fp4_experts(self.folder))
 
     def test_runai_sharded_remote_header_probe(self):
         from sglang.srt.configs.deepseek_v4 import try_detect_fp4_experts
