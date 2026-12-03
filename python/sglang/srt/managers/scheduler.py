@@ -259,6 +259,7 @@ from sglang.srt.managers.schedule_batch import (
 )
 from sglang.srt.managers.schedule_policy import (
     AddReqResult,
+    CacheAwarePolicy,
     PrefillAdder,
     SchedulePolicy,
     mamba_prefill_chunk_grid,
@@ -359,7 +360,11 @@ from sglang.srt.managers.utils import (
 from sglang.srt.mem_cache import kv_cache_builder
 from sglang.srt.mem_cache.allocator.page_interleave import page_interleave_shard_size
 from sglang.srt.mem_cache.capacity import shares_memory
-from sglang.srt.mem_cache.common import checkpoint_kv_cache, storage_prefetch_end
+from sglang.srt.mem_cache.common import (
+    checkpoint_kv_cache,
+    match_kv_cache,
+    storage_prefetch_end,
+)
 from sglang.srt.mem_cache.events import KvEventLoraNames
 from sglang.srt.mem_cache.kv.alloc.demand import window_retirement
 from sglang.srt.mem_cache.kv.alloc.forward_steps import (
@@ -4110,6 +4115,24 @@ class Scheduler(
                 return
             req.time_stats.set_wait_queue_entry_time()
             req.arrival_processed_tokens = self.processed_tokens_counter
+            # Match at queue entry when the policy or cache uses per-request
+            # prefix matching for /v1/loads, so newly queued requests report
+            # their uncached prefill tokens immediately even while running_batch
+            # is full or before the next calc_priority() pass runs. External
+            # storage/linker prefetch above has already matched.
+            if (
+                not (
+                    self.enable_hicache_storage
+                    or self.enable_lmcache
+                    or self.enable_unified_cache_external_linker
+                )
+                and self.tree_cache.supports_prefix_sharing()
+                and (
+                    isinstance(self.policy.policy, CacheAwarePolicy)
+                    or self.tree_cache.supports_fast_match_prefix()
+                )
+            ):
+                match_kv_cache(req, self.tree_cache)
         elif self.disaggregation_mode == DisaggregationMode.PREFILL:
             self._prefetch_kvcache(req)
             self.disagg_prefill_bootstrap_queue.add(
