@@ -19,12 +19,21 @@ class TestSplitConvOutput(CustomTestCase):
         # from a request's length. H=128 also straddles a 256-channel CTA.
         for width, block_table in ((3, False), (4, True)):
             with self.subTest(width=width, block_table=block_table):
-                self._check_split_output(width, block_table)
+                self._check_split_output(width, block_table, (128, 128, 128))
 
-    def _check_split_output(self, width, block_table):
+    def test_gdn_q_k_v_planes_with_a_wider_tail(self):
+        # GDN's split: q and k planes of output_split_size channels, then v.
+        for width, block_table in ((3, False), (4, True)):
+            with self.subTest(width=width, block_table=block_table):
+                self._check_split_output(width, block_table, (256, 256, 512))
+
+    def _check_split_output(self, width, block_table, planes):
         torch.manual_seed(44)
-        lengths, hidden = [1, 2, 7, 65], 128
-        tokens, dim = sum(lengths), 3 * hidden
+        lengths = [1, 2, 7, 65]
+        tokens, dim = sum(lengths), sum(planes)
+        split_kwargs = {"output_split_size": planes[0]}
+        if len(set(planes)) > 1:
+            split_kwargs["output_split_tail"] = planes[-1]
         # The fused QKV/beta/gate projection leaves a row-strided QKV view.
         x = torch.randn(tokens, dim + 272, device="cuda", dtype=torch.bfloat16)
         x = x[:, :dim]
@@ -57,9 +66,11 @@ class TestSplitConvOutput(CustomTestCase):
                 slots,
                 initial,
                 block_table=table,
-                output_split_size=hidden if split else 0,
+                **(split_kwargs if split else {}),
             )
-            return output.unbind(0) if split else output.T.split(hidden, dim=-1)
+            if not split:
+                return output.T.split(planes, dim=-1)
+            return output if "output_split_tail" in split_kwargs else output.unbind(0)
 
         expected, actual = run(False), run(True)
         for before, after in zip(expected, actual):

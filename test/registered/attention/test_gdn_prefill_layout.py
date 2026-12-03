@@ -1,8 +1,10 @@
 import unittest
 from types import SimpleNamespace
+from unittest.mock import patch
 
 import torch
 
+from sglang.kernels.ops.attention.fla import l2norm
 from sglang.kernels.ops.attention.fla.l2norm import (
     gdn_prefill_qkv_prepare_fwd,
     l2norm_fwd,
@@ -175,6 +177,26 @@ class TestGdnPrefillLayout(unittest.TestCase):
         self.assertEqual(v_out.data_ptr(), v.data_ptr())
         torch.testing.assert_close(q_out, l2norm_fwd(q[0]), rtol=0, atol=0)
         torch.testing.assert_close(k_out, l2norm_fwd(k[0]), rtol=0, atol=0)
+
+    def test_flashinfer_prepare_normalizes_adjacent_q_k_planes_in_one_launch(self):
+        # The split prefill conv writes q, k and v as planes of one buffer.
+        sizes = [
+            self.TOKENS * self.NUM_QK_HEADS * self.HEAD_DIM,
+            self.TOKENS * self.NUM_QK_HEADS * self.HEAD_DIM,
+            self.TOKENS * self.NUM_V_HEADS * self.HEAD_DIM,
+        ]
+        buffer = torch.randn(sum(sizes), dtype=torch.bfloat16, device="cuda")
+        q, k, v = (
+            plane.view(self.TOKENS, -1, self.HEAD_DIM) for plane in buffer.split(sizes)
+        )
+
+        with patch.object(l2norm, "l2norm_fwd", wraps=l2norm.l2norm_fwd) as launch:
+            q_out, k_out, v_out = gdn_prefill_qkv_prepare_fwd(q, k, v)
+
+        self.assertEqual(launch.call_count, 1)
+        self.assertIs(v_out, v)
+        torch.testing.assert_close(q_out, l2norm_fwd(q), rtol=0, atol=0)
+        torch.testing.assert_close(k_out, l2norm_fwd(k), rtol=0, atol=0)
 
     def test_strided_gate_matches_contiguous_gate(self):
         for dtype in (torch.bfloat16, torch.float16):

@@ -7,6 +7,7 @@ import torch
 from sglang.kernels.ops.attention.linear.fused_gdn_gating import fused_gdn_gating
 from sglang.kernels.ops.mamba.causal_conv1d_triton import (
     CAUSAL_CONV1D_FWD_BLOCK_M,
+    CAUSAL_CONV1D_FWD_BLOCK_N,
 )
 from sglang.kernels.ops.mamba.causal_conv1d_triton import causal_conv1d_fn
 from sglang.kernels.ops.mamba.causal_conv1d_triton import (
@@ -698,6 +699,11 @@ class GDNAttnBackend(MambaAttnBackendBase):
     supports_mis: bool = True
     requires_contiguous_prefill_state: bool = True
     kernel_prefill_metadata = None
+    # SGLANG_OPT_GDN_FLASHINFER_PREFILL_FUSION with the FlashInfer extend kernel.
+    _flashinfer_prefill_fusion: bool = False
+    # FlashInfer may run a batch of up to this many sequences context-parallel;
+    # that kernel takes no sparse checkpoints.
+    _max_context_parallel_prefill_seqs: int = 0
 
     # Set while a breakable prefill CUDA graph captures or replays a bucket:
     # forward_extend then runs the graph-safe chain on these static tables.
@@ -751,6 +757,21 @@ class GDNAttnBackend(MambaAttnBackendBase):
         # Checked once at the first lossless verify (see
         # _assert_lossless_verify_kernel).
         self._lossless_kernel_checked = False
+        if envs.SGLANG_OPT_GDN_FLASHINFER_PREFILL_FUSION.get():
+            from sglang.srt.layers.attention.linear.kernels.gdn_flashinfer import (
+                FlashInferGDNKernel,
+                max_context_parallel_prefill_seqs,
+            )
+
+            if isinstance(self.kernel_dispatcher.extend_kernel, FlashInferGDNKernel):
+                self._flashinfer_prefill_fusion = True
+                # The state pool's heads are FlashInfer's max(q heads, v heads).
+                self._max_context_parallel_prefill_seqs = (
+                    max_context_parallel_prefill_seqs(
+                        self.state_pool.mamba_cache.temporal.shape[-3],
+                        torch.device(self.device),
+                    )
+                )
         # A prefill batch never holds more requests than the pool.
         self.prefill_graph_max_seqs = min(
             self.req_to_token_pool.size, envs.SGLANG_GDN_PREFILL_GRAPH_MAX_SEQS.get()
@@ -807,6 +828,7 @@ class GDNAttnBackend(MambaAttnBackendBase):
                 io_dtype=self._model_runner.dtype,
                 pool_state_dtype=self.state_pool.mamba_cache.temporal.dtype,
                 checkpoint_every_n_tokens=checkpoint_every_n_tokens,
+                sparse_checkpoints=self._max_dense_checkpoint_seqs() is not None,
                 device=torch.device(self.device),
             )
             for num_qk_heads, num_v_heads, head_k_dim, head_v_dim in geometries
@@ -1021,8 +1043,23 @@ class GDNAttnBackend(MambaAttnBackendBase):
                     use_host_metadata=self._has_cpu_prefill_track_metadata(
                         forward_batch
                     ),
+                    max_dense_seqs=self._max_dense_checkpoint_seqs(),
                 )
         self._init_prefill_conv_block_table(forward_batch)
+
+    def _max_dense_checkpoint_seqs(self) -> Optional[int]:
+        """A tracked prefill of more sequences than this stores only the
+        checkpoints it reads; None keeps every batch dense."""
+        if not self._flashinfer_prefill_fusion:
+            return None
+        from sglang.srt.model_executor.runner.prefill_cuda_graph_runner import (
+            external_prefill_body,
+        )
+
+        # A kernel plugin's prefill body may index the packed checkpoints.
+        if external_prefill_body(self._model_runner.model) is not None:
+            return None
+        return self._max_context_parallel_prefill_seqs
 
     def _init_prefill_conv_block_table(self, forward_batch: ForwardBatch) -> None:
         metadata = self.forward_metadata
@@ -1386,16 +1423,23 @@ class GDNAttnBackend(MambaAttnBackendBase):
         mixed_qkv: torch.Tensor,
         conv_states: torch.Tensor,
         cache_indices: torch.Tensor,
-    ) -> torch.Tensor:
+    ) -> Union[torch.Tensor, Tuple[torch.Tensor, ...]]:
+        """The [tokens, dim] conv output, or contiguous q, k and v planes."""
         block_table = self.forward_metadata.conv_block_table
         conv_kwargs = {"block_table": block_table} if block_table is not None else {}
-        # The compiled CUDA conv assumes packed slots; Triton follows the strides.
+        split_qkv = self._splits_prefill_conv(layer)
+        if split_qkv:
+            conv_kwargs.update(
+                output_split_size=layer.q_dim, output_split_tail=layer.v_dim
+            )
+        # Only the Triton conv writes split planes or follows strided slots;
+        # the compiled CUDA conv assumes packed ones.
         conv_fn = (
             causal_conv1d_fn_triton
-            if not conv_states.is_contiguous() and not is_cpu()
+            if split_qkv or (not conv_states.is_contiguous() and not is_cpu())
             else causal_conv1d_fn
         )
-        return conv_fn(
+        output = conv_fn(
             mixed_qkv.transpose(0, 1),
             layer.conv_weights,
             layer.bias,
@@ -1406,7 +1450,15 @@ class GDNAttnBackend(MambaAttnBackendBase):
             query_start_loc=self.forward_metadata.query_start_loc,
             seq_lens_cpu=forward_batch.extend_seq_lens_cpu,
             **conv_kwargs,
-        ).transpose(0, 1)[: mixed_qkv.shape[0]]
+        )
+        return output if split_qkv else output.transpose(0, 1)[: mixed_qkv.shape[0]]
+
+    def _splits_prefill_conv(self, layer: RadixLinearAttention) -> bool:
+        return (
+            self._flashinfer_prefill_fusion
+            and layer.q_dim == layer.k_dim
+            and layer.q_dim % CAUSAL_CONV1D_FWD_BLOCK_N == 0
+        )
 
     @staticmethod
     def _prefill_gates(
@@ -1656,9 +1708,13 @@ class GDNAttnBackend(MambaAttnBackendBase):
                 state_cache_indices,
             )
 
-        actual_seq_len = mixed_qkv.shape[0]
         qkv_dim = layer.q_dim + layer.k_dim + layer.v_dim
-        if (
+        if isinstance(mixed_qkv, tuple):
+            query, key, value = mixed_qkv
+            query = query.view(1, seq_len, layer.num_q_heads, layer.head_q_dim)
+            key = key.view(1, seq_len, layer.num_k_heads, layer.head_k_dim)
+            value = value.view(1, seq_len, layer.num_v_heads, layer.head_v_dim)
+        elif (
             (is_cuda() or is_hip() or is_xpu())
             and qkv_dim <= MAX_FUSED_QKV_SPLIT_DIM
             and not self._use_strided_target_verify_qkv
@@ -1673,6 +1729,7 @@ class GDNAttnBackend(MambaAttnBackendBase):
                 layer.head_v_dim,
             )
         else:
+            actual_seq_len = mixed_qkv.shape[0]
             query, key, value = torch.split(
                 mixed_qkv,
                 [layer.q_dim, layer.k_dim, layer.v_dim],
@@ -1794,6 +1851,7 @@ class GDNAttnBackend(MambaAttnBackendBase):
                 state_checkpoint_every_n_tokens=(
                     forward_metadata.state_checkpoint_every_n_tokens
                 ),
+                state_checkpoint_indices=forward_metadata.state_checkpoint_indices,
                 a=a,
                 b=b,
                 A_log=layer.A_log,

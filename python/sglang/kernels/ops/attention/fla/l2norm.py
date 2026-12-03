@@ -225,6 +225,14 @@ def gdn_prefill_qkv_prepare_fwd(
     if D > 512:
         raise ValueError(f"GDN fused prepare supports head dim <= 512, got {D}")
     if q.is_contiguous() and k.is_contiguous() and v.is_contiguous():
+        # Adjacent q and k planes of the split conv's buffer normalize in one launch.
+        if (
+            k.untyped_storage().data_ptr() == q.untyped_storage().data_ptr()
+            and k.storage_offset() == q.storage_offset() + q.numel()
+        ):
+            qk = q.as_strided((2, *q.shape), (q.numel(), *q.stride()))
+            q_out, k_out = l2norm_fwd(qk, eps)
+            return q_out, k_out, v
         return l2norm_fwd(q, eps), l2norm_fwd(k, eps), v
 
     q_out = torch.empty(q.shape, dtype=q.dtype, device=q.device)
