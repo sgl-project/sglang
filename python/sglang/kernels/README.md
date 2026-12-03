@@ -20,14 +20,18 @@ sglang/kernels/
   fused_op.py    # BaseFusedOp: per-operator multi-backend contract
   kernel_api_logging.py  # kernel API crash-debugging decorator
   numerics.py    # shared numerics helpers for bit-exact Triton kernels
+  arch/          # current_arch(): cached facts about the local GPU (CUDA,
+                 # HIP or a base DeviceArch), shared by kernels and srt
   ops/
     <group>/     # one subpackage per operator group (see list below)
-  jit/           # shared JIT build/runtime infra: utils/ (incl. the Helion
-                 # runtime helper), csrc/, include/, __main__ (KERNEL_PATH)
+  jit/           # shared JIT build/runtime infra: utils/ (incl. the Helion and
+                 # TLX runtime helpers), csrc/, include/, __main__ (KERNEL_PATH)
   aot/           # source tree of the AOT `sgl_kernel` wheel (own API and
                  # packaging; not shipped in the sglang wheel)
   kda_kernels/   # agent-generated kernel backend (Kernel Design Agents)
   cake_kernels/  # agent-generated kernel backend (Cake, shipped by FlashInfer)
+  plugin_kernels/  # plugin kernel backend: contracts of external kernel
+                   # libraries, as <hardware>/<model>/
 ```
 
 Operator groups (all populated): `activation`, `attention`, `communication`,
@@ -41,7 +45,8 @@ under `ops/` (a model-named file or subpackage inside a group is fine).
 
 `lora` is its own group because it has a distinct responsibility: the adapter
 kernels that only the LoRA runtime in `srt/lora` calls (`dense/` SGMV GEMMs and
-their tuning data, `moe/` fused MoE-LoRA). It also keeps the experimental
+their tuning data, `moe/` fused MoE-LoRA, `common/` the routing and A/B kernels
+both share). It also keeps the experimental
 TRT-LLM LoRA path whole as `dense/trtllm_lora_temp/` and
 `moe/trtllm_lora_temp/`; the latter includes the FlashInfer overlay and the
 flag-gated routing kernels that `srt/layers/moe/topk.py` reaches.
@@ -84,7 +89,9 @@ Runtime integration that owns process groups, symmetric buffers, workspace
 classes, or model dispatch stays in `srt`: the K3, Muse Spark and SP
 collective-GEMM communication adapters and workspaces live in
 `srt/layers/communication/`, while their callable kernels live in
-`kernels/ops/communication/` and take that state as arguments. Reference/test oracles belong in
+`kernels/ops/communication/` and take that state as arguments. Likewise the
+integration of kernel plugins lives in `srt/kernel_plugins/`, and their
+contracts in `kernels/plugin_kernels/` (see below). Reference/test oracles belong in
 `sglang.test.kernels`, not in an operator module. Tests of runtime state belong
 with the runtime subsystem, even when they need a GPU. Kernel inventory/dispatch
 tests belong in `test/registered/unit/kernels/`.
@@ -104,16 +111,17 @@ and will keep growing; they are implementation homes, not operator groups.
   (Humanize2) workflow, in CUDA, Triton, or CuTe DSL, with their JIT sources in
   `kda_kernels/csrc/`. `KernelBackend.KDA` records that provenance.
 - `cake_kernels/` — thin adapters to Cake-generated kernels that FlashInfer
-  distributes (generated sources and caches stay in FlashInfer); they register
-  with the provenance of that library (`KernelBackend.FLASHINFER`).
+  distributes (generated sources and caches stay in FlashInfer).
+  `KernelBackend.CAKE` records that provenance.
 
 Their public ops are registered into the logical groups with
 `KernelSpec(op="<group>.<name>", backend=..., target="sglang.kernels.kda_kernels.<mod>:<fn>")`
 (or a `cake_kernels` target), and runtime code imports the `ops.<group>`
 facade, never these packages. Put a new agent-generated kernel in the matching
-directory with its provenance (see `kda_kernels/README.md`). List them from the
-registry by target (an agent kernel that is the op's only implementation may
-keep its language backend, e.g. `TRITON`):
+directory and register it with that directory's backend (`KDA` or `CAKE`),
+whatever language it is written in (see `kda_kernels/README.md`);
+`test_kernels_namespace.py` enforces the pairing. List them from the registry
+by backend:
 
 ```python
 import sglang.kernels.ops  # populate the registry
@@ -122,12 +130,82 @@ from sglang.kernels import KernelBackend, registry
 agent_kernels = [
     spec
     for spec in registry.all_specs()
-    if spec.backend is KernelBackend.KDA
-    or spec.target.startswith(
-        ("sglang.kernels.kda_kernels.", "sglang.kernels.cake_kernels.")
-    )
+    if spec.backend in (KernelBackend.KDA, KernelBackend.CAKE)
 ]
 ```
+
+## Plugin kernel backend: `plugin_kernels/`
+
+This directory holds the contracts of external kernel libraries that load as
+SGLang plugins (the `sglang.srt.plugins` entry point) and replace a model's step
+with kernels specialized for one model, configuration and platform: today the
+small-batch decode and verify steps, possibly prefill or high-throughput steps
+later. `KernelBackend.PLUGIN` records them. These are kernel plugins, not the
+platform plugins that add a device. The kernels stay in the libraries, and the
+code is split at the kernel/runtime boundary:
+
+- `kernels/plugin_kernels/<hardware>/` holds what a plugin implements and
+  registers: its spec (registration, API version, requirements, capability and
+  width declarations, the build and forward contract) and any thin wrappers
+  around its kernels, under `<hardware>/<model>/`. It imports nothing from
+  `srt`.
+- `srt/kernel_plugins/<hardware>/binding.py` holds SGLang's integration: it
+  reads the server configuration at argument resolution, observes weight
+  loading, coordinates TP ranks, plans CUDA graph coverage, installs the
+  model-forward dispatch with its fallback, and hands a plugin the runtime
+  state it may use.
+
+| Hardware | Server flag | Library |
+| --- | --- | --- |
+| `nvidia/` | `--enable-nvidia-megakernel` | [sgl-nvidia-mega](https://github.com/sgl-project/sgl-nvidia-mega) |
+| `amd/` | `--enable-amd-monokernel` | [sgl-amd-mono](https://github.com/sgl-project/sgl-amd-mono) |
+
+An operator exposed from here registers into its logical group with
+`KernelSpec(op="<group>.<name>", backend=KernelBackend.PLUGIN, target="sglang.kernels.plugin_kernels.<hardware>.<model>.<mod>:<fn>")`;
+`test_kernels_namespace.py` enforces the pairing. See `plugin_kernels/README.md`.
+
+## TLX kernel backend
+
+`KernelBackend.TLX` records kernels written in TLX (Triton Low-Level
+Extensions), which extends Triton with explicit control over GPU execution
+(warp groups, asynchronous memory movement, barriers) while keeping Triton's
+Python programming model. TLX ships in
+[facebookexperimental/triton](https://github.com/facebookexperimental/triton);
+on stock Triton, the uTLX plugin
+([triton-ext](https://github.com/triton-lang/triton-ext)) provides it, and
+`jit/utils/tlx_runtime.py` fills the remaining gaps. Register a TLX kernel,
+and an SGLang wrapper whose work runs in TLX kernels, with
+`backend=KernelBackend.TLX`, not `TRITON`: a TLX implementation of a contract
+then sits beside the Triton one under the same op (as
+`gemm.unpool_gemm_norm_residual` does) instead of taking the op's `TRITON`
+slot. The TLX backend is not in `DEFAULT_PRIORITY`, because whether TLX is
+installed is not a capability; callers opt in.
+`test_kernels_namespace.py` checks that every spec whose target is a TLX
+kernel is registered as `TLX`.
+
+TLX code lives in the operator groups as `ops/<group>/tlx_<op>.py` (kernels) and
+`ops/<group>/tlx.py` (SGLang wrappers). The kernel files below target gfx950
+(MI350X/MI355X) and are copied from the `tlx.ops` kernel library
+(`third_party/tlx/ops/` in facebookexperimental/triton, MIT license); each
+starts with a line naming its upstream path and commit, and the pre-commit
+config excludes them so their formatting stays upstream's. To re-sync one, copy the upstream file, re-apply
+the header and the import edits listed here, and update its commit.
+
+| File | Upstream (`third_party/tlx/ops/`) | Commit | Local edits |
+|---|---|---|---|
+| `gemm/tlx_mm.py` | `kernels/mm/gfx950.py` | `2e8256a9b` | `InvalidInput` from `jit/utils/tlx_runtime.py`; `gemm_fixed_split_k` from `gemm/tlx_mm_invariance.py` |
+| `gemm/tlx_mm_invariance.py` | `_invariance.py` | `2e8256a9b` | `InvalidInput` from `jit/utils/tlx_runtime.py` |
+| `gemm/tlx_router_gemm.py` | `kernels/router_gemm/gfx950.py` | `87abb3f5a` | none |
+| `layernorm/tlx_rmsnorm.py` | `kernels/norm/gfx950.py` | `87abb3f5a` | `UnsupportedOp` from `jit/utils/tlx_runtime.py` |
+| `layernorm/tlx_norm_residual_norm.py` | `kernels/fused/norm_residual_norm/gfx950.py` | `87abb3f5a` | none |
+| `attention/tlx_qk_norm_rope_kv_cache.py` | `kernels/fused/qk_norm_rope_kv_cache/gfx950.py` | `87abb3f5a` | none |
+| `moe/tlx_moe.py` | `kernels/moe/gfx950.py` | `2e8256a9b` | `_register_matmul_core` from `gemm/tlx_mm.py` |
+
+`InvalidInput` and `UnsupportedOp` are the two exception classes of upstream's
+`_catalog.py`, whose op table SGLang does not use. Upstream's
+`kernels/moe/routing_gfx950.py` (`tlx.ops.moe_routing`) is not vendored: with
+triton-utlx 3.9.0.post4 and post5, its `tl.where` on a `tlx.require_layout`
+tensor and a plain one fails `arith.select` verification on stock Triton.
 
 ## How it works
 
@@ -170,7 +248,7 @@ with interchangeable implementations along **two independent dimensions**:
   - `forward_torch_compile` — inherited for free as
     `torch.compile(forward_native)`.
   - `forward_triton` / `forward_jit` / `forward_aot` / `forward_cute_dsl` /
-    `forward_helion` /
+    `forward_helion` / `forward_tlx` / `forward_kda` / `forward_cake` / `forward_plugin` /
     `forward_flashinfer` / `forward_deepgemm` / `forward_aiter` /
     `forward_torch_npu` — opt-in overrides. A backend is *available* iff its
     method is overridden; it joins **auto-selection** only when also declared
@@ -197,8 +275,37 @@ on the instance, so the hot path stays a single indirect call.
 `BaseFusedOp` also owns the torch.compile mode protocol
 (`enter_torch_compile(num_tokens)` / `leave_torch_compile()`, both
 idempotent): while an outer model is compiled, ops switch to their
-compile-safe native path so device kernels are never traced (TopK and Fused
-MoE override `_torch_compile_forward()` to keep their bs>1 behavior).
+compile-safe native path by default (TopK and Fused MoE override
+`_torch_compile_forward()` to keep their bs>1 behavior).
+
+OOT platforms can separately opt an exact operator class into outer compilation:
+
+```python
+BaseFusedOp.register_oot_forward(Op, eager_forward, platform_key)
+BaseFusedOp.register_oot_compile_forward(Op, compile_forward, platform_key)
+```
+
+Both functions receive the op instance as their first argument and must have
+the same signature and behavior. They may be the same function. If no compile
+function is registered, `_torch_compile_forward()` selects the implementation.
+A registered compile function takes precedence over that method on the active
+OOT platform.
+
+Register functions before their first use. `BaseFusedOp` stores each selected
+function on the instance. Its `_forward_oot()` and `_forward_oot_compile()`
+methods call that function, passing the op instance as `self`. Compiler guard
+serialization can look up these methods by name on the instance, even when
+the registered function has no `forward_<platform_key>` attribute on the class.
+
+SGLang calls `enter_torch_compile()` before compiling the model and
+`leave_torch_compile()` to restore the eager implementation. Registering a
+function alone does not change dispatch for an external `torch.compile` call.
+
+Dynamo traces the registered function's body as part of the model compilation.
+Unsupported operations fail with `fullgraph=True`; with `fullgraph=False`,
+PyTorch may introduce graph breaks. Plugins must provide functions that the
+compiler can trace and lower, verify the results against eager execution, and
+support device-graph capture when that is required.
 
 The public `ops.<group>` functions stay thin wrappers over
 module-level instances, so the import surface is unchanged; each instance also

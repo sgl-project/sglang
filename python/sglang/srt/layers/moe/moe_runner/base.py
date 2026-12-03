@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from abc import ABC, abstractmethod
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any, Callable, Optional, Tuple, TypeGuard
+from typing import TYPE_CHECKING, Any, Callable, Optional, Tuple
 
 import torch
 
@@ -15,11 +15,6 @@ from sglang.srt.layers.moe.utils import (
 from sglang.srt.runtime_context import get_forward
 
 if TYPE_CHECKING:
-    from sglang.srt.layers.moe.moe_runner.triton import (
-        TritonRunnerCore,
-        TritonRunnerInput,
-        TritonRunnerOutput,
-    )
     from sglang.srt.layers.moe.token_dispatcher import (
         CombineInput,
         CombineInputFormat,
@@ -46,6 +41,9 @@ class MoeRunnerConfig:
     num_fused_shared_experts: Optional[int] = None
     params_dtype: Optional[torch.dtype] = None
     routing_method_type: Optional[RoutingMethodType] = None
+
+    # None denotes a direct kernel with standard TopK and local expert IDs.
+    runner_backend: Optional[MoeRunnerBackendLike] = None
 
     # Runner configuration
     activation: str = "silu"
@@ -107,17 +105,11 @@ class RunnerInput(ABC):
     @abstractmethod
     def runner_backend(self) -> MoeRunnerBackend: ...
 
-    def runner_backend_is_triton(self) -> TypeGuard[TritonRunnerInput]:
-        return self.runner_backend == MoeRunnerBackend.TRITON
-
 
 class RunnerOutput(ABC):
     @property
     @abstractmethod
     def runner_backend(self) -> MoeRunnerBackend: ...
-
-    def runner_backend_is_triton(self) -> TypeGuard[TritonRunnerOutput]:
-        return self.runner_backend == MoeRunnerBackend.TRITON
 
 
 @dataclass
@@ -144,9 +136,6 @@ class MoeRunnerCore(ABC):
     @property
     @abstractmethod
     def runner_backend(self) -> MoeRunnerBackend: ...
-
-    def runner_backend_is_triton(self) -> TypeGuard[TritonRunnerCore]:
-        return self.runner_backend == MoeRunnerBackend.TRITON
 
 
 class DispatchMoeRunnerCore(ABC):

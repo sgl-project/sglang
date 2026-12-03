@@ -6,6 +6,7 @@ from typing import Optional
 
 from sglang_simulator.compat import (
     apply_simulator_server_args,
+    is_cpu_engine_enabled,
     validate_launch_runtime,
 )
 from sglang_simulator.simulation.sglang.hook_bootstrap import (
@@ -48,7 +49,7 @@ def apply_simulator_defaults(raw_args: argparse.Namespace, argv: list[str]) -> N
     if not _has_cli_option(argv, "--load-format"):
         raw_args.load_format = "dummy"
 
-    if os.getenv("SGLANG_USE_CPU_ENGINE") != "1":
+    if not is_cpu_engine_enabled():
         return
 
     if not _has_cli_option(argv, "--device"):
@@ -60,7 +61,6 @@ def apply_simulator_defaults(raw_args: argparse.Namespace, argv: list[str]) -> N
     if not (
         _has_cli_option(argv, "--cuda-graph-backend-decode")
         or _has_cli_option(argv, "--cuda-graph-backend-prefill")
-        or _has_cli_option(argv, "--disable-cuda-graph")
     ):
         raw_args.disable_cuda_graph = True
 

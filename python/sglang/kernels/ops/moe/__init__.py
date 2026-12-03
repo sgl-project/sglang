@@ -17,6 +17,7 @@ if TYPE_CHECKING:
     import torch
 
 _HIP = frozenset({CapabilityRequirement.HIP})
+_SM12X = frozenset({CapabilityRequirement.cuda(min_sm=(12, 0), max_sm=(12, 9))})
 
 register_kernel(
     KernelSpec(
@@ -24,6 +25,28 @@ register_kernel(
         backend=KernelBackend.TRITON,
         target="sglang.kernels.ops.moe.shared_expert_gate:shared_expert_gate",
         capabilities=frozenset({CapabilityRequirement.cuda(min_sm=(9, 0))}),
+    )
+)
+
+register_kernel(
+    KernelSpec(
+        op="moe.beam_decode_gemv",
+        backend=KernelBackend.TRITON,
+        target="sglang.kernels.ops.moe.beam_decode_gemv:beam_decode_gemv",
+        capabilities=frozenset(
+            {CapabilityRequirement.cuda(min_sm=(10, 3), max_sm=(10, 3))}
+        ),
+    )
+)
+
+register_kernel(
+    KernelSpec(
+        op="moe.bf16_mega_gate",
+        backend=KernelBackend.DEEPGEMM,
+        target="sglang.kernels.ops.moe.mega_gate:bf16_mega_gate",
+        capabilities=frozenset(
+            {CapabilityRequirement.cuda(min_sm=(10, 0), max_sm=(10, 9))}
+        ),
     )
 )
 
@@ -50,11 +73,63 @@ register_kernel(
         capabilities=_HIP,
     )
 )
+
+
 register_kernel(
     KernelSpec(
-        op="moe.topk_softmax",
+        op="moe.cutlass_prepare_moe_input",
         backend=KernelBackend.JIT,
-        target="sglang.kernels.ops.moe.moe_topk_softmax:topk_softmax",
+        target="sglang.kernels.ops.moe.cutlass_prepare_moe_input:cutlass_prepare_moe_input",
+        capabilities=CUDA_ONLY,
+    )
+)
+
+register_kernel(
+    KernelSpec(
+        op="moe.shuffle_weighted_sum",
+        backend=KernelBackend.JIT,
+        target="sglang.kernels.ops.moe.shuffle_weighted_sum:shuffle_weighted_sum",
+        capabilities=CUDA_ONLY,
+    )
+)
+
+
+register_kernel(
+    KernelSpec(
+        op="moe.gguf_moe_a8_vec",
+        backend=KernelBackend.JIT,
+        target="sglang.kernels.ops.moe.gguf_moe_vec:gguf_moe_a8_vec",
+        capabilities=CUDA_ONLY,
+    )
+)
+
+
+register_kernel(
+    KernelSpec(
+        op="moe.apply_gguf_moe_weights",
+        backend=KernelBackend.TRITON,
+        target="sglang.kernels.ops.moe.gguf_moe_weights:apply_gguf_moe_weights",
+        capabilities=CUDA_ONLY,
+    )
+)
+
+
+register_kernel(
+    KernelSpec(
+        op="moe.apply_gguf_moe_weights",
+        backend=KernelBackend.AOT,
+        target="sglang.kernels.ops.moe.gguf_moe_weights_aot:apply_gguf_moe_weights",
+        capabilities=frozenset(
+            {CapabilityRequirement.CUDA, CapabilityRequirement.MUSA}
+        ),
+    )
+)
+
+register_kernel(
+    KernelSpec(
+        op="moe.compute_cutlass_w4a8_moe_input_scale",
+        backend=KernelBackend.TRITON,
+        target="sglang.kernels.ops.moe.ep_moe_kernels:compute_cutlass_w4a8_moe_input_scale",
         capabilities=CUDA_ONLY,
     )
 )
@@ -116,37 +191,7 @@ def topk_softmax(
     )
 
 
-def situ_and_mul_masked_post_quant(
-    input: torch.Tensor,
-    output: torch.Tensor,
-    output_scale: torch.Tensor,
-    quant_group_size: int,
-    masked_m: torch.Tensor,
-    beta: float,
-    linear_beta: float,
-    scale_ue8m0: bool = False,
-    topk: int = 8,
-    transposed: bool = False,
-    swizzle: bool = False,
-) -> None:
-    from .kimi_k3_situ_and_mul_quant import situ_and_mul_masked_post_quant as impl
-
-    return impl(
-        input,
-        output,
-        output_scale,
-        quant_group_size,
-        masked_m,
-        beta,
-        linear_beta,
-        scale_ue8m0,
-        topk,
-        transposed,
-        swizzle,
-    )
-
-
-__all__ = ["situ_and_mul_masked_post_quant", "moe_align_block_size", "topk_softmax"]
+__all__ = ["moe_align_block_size", "topk_softmax"]
 
 
 # Triton kernels migrated from srt/layers/moe (RFC #29630, Phase 2.5);
@@ -195,6 +240,22 @@ register_kernel(
         backend=KernelBackend.TRITON,
         target="sglang.kernels.ops.moe.shuffle_rows_with_scales:shuffle_rows_with_scales",
         capabilities=CUDA_ONLY,
+    )
+)
+
+# EPLB logical->physical expert id remap fused with the per-expert count.
+register_kernel(
+    KernelSpec(
+        op="moe.eplb_map_and_record",
+        backend=KernelBackend.TRITON,
+        target="sglang.kernels.ops.moe.eplb_map_record:eplb_map_and_record",
+    )
+)
+register_kernel(
+    KernelSpec(
+        op="moe.record_physical_counts",
+        backend=KernelBackend.TRITON,
+        target="sglang.kernels.ops.moe.eplb_map_record:record_physical_counts",
     )
 )
 
@@ -279,3 +340,111 @@ register_kernel(
         capabilities=CUDA_ONLY,
     )
 )
+
+
+# gfx950 TLX kernels; see "TLX kernel backend" in kernels/README.md.
+register_kernel(
+    KernelSpec(
+        op="moe.tlx_moe",
+        backend=KernelBackend.TLX,
+        target="sglang.kernels.ops.moe.tlx_moe:moe",
+        capabilities=_HIP,
+    )
+)
+
+
+# Muse Spark on gfx950 (MI355X): Triton kernels the ROCm Muse Spark model and the aiter /
+# Triton attention backends dispatch to by shape; registered for inventory.
+_MUSE_SPARK_GFX950_KERNELS = [
+    (
+        "router_pooler_topk",
+        "router_pooler_topk",
+        "FP32 router + BF16 pooler + sigmoid top-8 / RMSNorm epilogue",
+    ),
+    (
+        "router_pooler_topk",
+        "joint_router_pooler_topk",
+        "packed router/pooler split-K GEMM + top-8 / RMSNorm epilogue",
+    ),
+    (
+        "mxfp4_compact_a4_moe",
+        "compact_a4_experts",
+        "A4W4 MXFP4 experts for small verify batches (32 local experts, top-8)",
+    ),
+]
+for _mod, _fn, _desc in _MUSE_SPARK_GFX950_KERNELS:
+    register_kernel(
+        KernelSpec(
+            op=f"moe.{_fn}",
+            backend=KernelBackend.TRITON,
+            target=f"sglang.kernels.ops.moe.{_mod}:{_fn}",
+            capabilities=frozenset({CapabilityRequirement.HIP}),
+        )
+    )
+del _mod, _fn, _desc
+
+# Muse Spark on gfx950 (MI355X): FlyDSL expert GEMMs and finalize (builders return the compiled launch).
+_MUSE_SPARK_GFX950_FLYDSL_KERNELS = [
+    (
+        "muse_moe_gemm",
+        "launch_muse_moe_gemm",
+        "grouped expert GEMM, BF16 or row-major packed MXFP4 weights (gate/up and down)",
+    ),
+    (
+        "muse_moe_finalize",
+        "build_finalize",
+        "per-expert RMSNorm (with gain) + routing-weight reduction",
+    ),
+    (
+        "muse_moe_finalize",
+        "build_splitk_silu",
+        "split-K partial sum + SiLU-and-mul of the gate/up output",
+    ),
+]
+for _mod, _fn, _desc in _MUSE_SPARK_GFX950_FLYDSL_KERNELS:
+    register_kernel(
+        KernelSpec(
+            op=f"moe.{_fn}",
+            backend=KernelBackend.FLYDSL,
+            target=f"sglang.kernels.ops.moe.{_mod}:{_fn}",
+            capabilities=frozenset({CapabilityRequirement.HIP}),
+        )
+    )
+del _mod, _fn, _desc
+register_kernel(
+    KernelSpec(
+        op="moe.multi_router_topk",
+        backend=KernelBackend.TRITON,
+        target="sglang.kernels.ops.moe.multi_router:multi_router_topk",
+        capabilities=CUDA_ONLY,
+    )
+)
+for _fn in (
+    "nvfp4_routed_quantize",
+    "nvfp4_routed_swiglu_quantize",
+    "mxfp8_routed_quantize",
+    "mxfp8_routed_swiglu_quantize",
+):
+    register_kernel(
+        KernelSpec(
+            op=f"moe.inkling2_{_fn}_sm120",
+            backend=KernelBackend.JIT,
+            target=f"sglang.kernels.ops.moe.inkling2_experts_sm120:{_fn}",
+            capabilities=_SM12X,
+        )
+    )
+for _fn in (
+    "route_topk_meta_lowm",
+    "route_metadata_lowm",
+    "nvfp4_quant_dedup_lowm",
+    "moe_combine_bf16",
+):
+    register_kernel(
+        KernelSpec(
+            op=f"moe.inkling2_{_fn}_sm120",
+            backend=KernelBackend.JIT,
+            target=f"sglang.kernels.ops.moe.inkling2_moe_lowm_sm120:{_fn}",
+            capabilities=_SM12X,
+        )
+    )
+del _fn

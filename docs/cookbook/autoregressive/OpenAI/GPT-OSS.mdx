@@ -2,6 +2,7 @@
 title: GPT-OSS
 metatags:
     description: "Deploy GPT-OSS (20B/120B) with SGLang - configurable reasoning, full chain-of-thought, MXFP4 quantization for single GPU deployment."
+modalities: [text]
 ---
 
 ## 1.Model Introduction
@@ -24,8 +25,6 @@ GPT-OSS introduces several groundbreaking innovations:
 SGLang offers multiple installation methods. You can choose the most suitable installation method based on your hardware platform and requirements.
 
 Please refer to the [official SGLang installation guide](../../../docs/get-started/install) for installation instructions.
-
-For SGLang CPU installation, please refer to the [CPU version installation guide](../../../docs/hardware-platforms/cpu_server#installation).
 
 ## 3.Model Deployment
 
@@ -526,7 +525,7 @@ python -m sglang.launch_server \
 - Test Command:
 
 ```shell Command
-python3 -m sglang.bench_serving \
+python3 -m sglang.benchmark.serving \
   --backend sglang \
   --num-prompt 100 \
   --max-concurrency 1
@@ -586,7 +585,7 @@ python -m sglang.launch_server \
 - Test Command:
 
 ```shell Command
-python3 -m sglang.bench_serving \
+python3 -m sglang.benchmark.serving \
   --backend sglang \
   --num-prompt 1000 \
   --max-concurrency 100

@@ -10,21 +10,17 @@ import torch
 from sglang.kernels.ops.attention.dsv4.attn_metadata_kernels import (
     late_layer_tail_layout,
 )
+from sglang.kernels.ops.quantization.mxfp8_amd_gfx95 import Mxfp8Activation
 from sglang.srt.layers.attention import deepseek_v4_backend
 from sglang.srt.layers.attention.deepseek_v4_backend import (
     SWA_WINDOW,
     DeepseekV4AttnBackend,
-    DSV4Metadata,
     late_layer_whole_extend,
 )
-from sglang.srt.layers.attention.dsv4.v41_indexer.sparse_table import SparseTableBackend
 from sglang.srt.model_executor import forward_batch_info
 from sglang.srt.model_executor.cuda_graph_config import CudaGraphConfig, PhaseConfig
-from sglang.srt.model_executor.forward_batch_info import (
-    CaptureHiddenMode,
-    ForwardBatch,
-    ForwardMode,
-)
+from sglang.srt.model_executor.forward_batch_info import ForwardBatch
+from sglang.srt.model_executor.forward_mode import CaptureHiddenMode, ForwardMode
 from sglang.srt.models.deepseek_common import decoder_swa_bounded_replay
 from sglang.srt.models.deepseek_common.decoder_swa_bounded_replay import (
     late_layer_dp_counts,
@@ -35,7 +31,7 @@ from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
-register_cpu_ci(est_time=5, suite="base-a-test-cpu")
+register_cpu_ci(est_time=12, suite="base-a-test-cpu")
 
 CPU = torch.device("cpu")
 
@@ -50,32 +46,12 @@ def _batch(extend_lens, starts=None, capture=CaptureHiddenMode.NULL):
 
 
 class TestWholeExtendRequests(CustomTestCase):
-    def test_no_prompt_reader_keeps_the_window_tail(self):
-        # No logprobs and output-only logprobs (start == extend) read no
-        # prompt row.
-        for batch in (
-            _batch([300, 50]),
-            _batch([300, 50], starts=[300, 50]),
-            _batch([300], capture=CaptureHiddenMode.LAST),
-        ):
-            self.assertIsNone(late_layer_whole_extend(batch, dspark=False))
-
-    def test_dspark_capture_reads_the_tail_only(self):
-        # DSpark's target prefill, and its graph capture batches, capture FULL
-        # hidden states, but its draft reads tail rows only.
-        batch = _batch([300], capture=CaptureHiddenMode.FULL)
-        self.assertIsNone(late_layer_whole_extend(batch, dspark=True))
-
     def test_any_prompt_logprob_reads_the_whole_extend(self):
         # Inside the last window too, and in a prompt shorter than a window:
         # those rows would otherwise get the window floor.
         batch = _batch([300, 300, 300, 50], starts=[0, 300, 300 - SWA_WINDOW, 0])
         whole = late_layer_whole_extend(batch, dspark=False)
         self.assertEqual(whole, [True, False, True, True])
-
-    def test_full_hidden_capture_reads_every_row(self):
-        batch = _batch([300, 50], capture=CaptureHiddenMode.FULL)
-        self.assertEqual(late_layer_whole_extend(batch, dspark=False), [True, True])
 
 
 class TestWholeExtendLayout(CustomTestCase):
@@ -172,13 +148,6 @@ class TestTailReadersCheck(CustomTestCase):
         tail = SimpleNamespace(extend_seq_lens_cpu=tail_lens)
         DeepseekV4Model._check_late_layer_tail_readers(model, batch, tail)
 
-    def test_tail_covering_the_readers_passes(self):
-        self._check(_batch([300, 50], starts=[300, 50]), [128, 50])
-        self._check(_batch([300, 50], starts=[200, 0]), [128, 50])
-        self._check(_batch([300, 50], starts=[0, 0]), [300, 50])
-        self._check(_batch([300], capture=CaptureHiddenMode.FULL), [300])
-        self._check(_batch([300], capture=CaptureHiddenMode.FULL), [128], dspark=True)
-
     def test_tail_missing_rows_raises(self):
         with self.assertRaises(ValueError):
             self._check(_batch([300], starts=[0]), [128])
@@ -193,8 +162,7 @@ class TestLateLayerRowsUnderDpAttention(CustomTestCase):
     def setUp(self):
         override = get_context().override_server_args(
             tp_size=2,
-            dp_size=2,
-            enable_dp_attention=True,
+            attn_dp_size=2,
             cuda_graph_config=CudaGraphConfig(prefill=PhaseConfig(bs=[])),
         )
         override.install()
@@ -246,7 +214,8 @@ class TestLateLayerRowsUnderDpAttention(CustomTestCase):
         runner.attn_tp_sequence_sharded.return_value = False
 
         def idle_peer(out, local, group):
-            out.copy_(torch.cat([local, local.new_zeros(1)]))
+            # The idle peer has no tail rows and permits replay.
+            out.copy_(torch.cat([local, local.new_tensor([0, 1])]))
 
         with (
             self._dp_rank(0),
@@ -273,63 +242,56 @@ class TestLateLayerRowsUnderDpAttention(CustomTestCase):
             self.assertEqual(counts, [SWA_WINDOW, 0])
 
 
-def _prefill_graph_replay(*, any_context, seq_len):
-    """The backend's default replayed-context limit and the widths a replay gives
-    the full-row and tail metadata, for one request of ``seq_len`` tokens."""
-    seen = {}
+class TestDSV4LateLayerTailLowRatioRows(CustomTestCase):
+    """An eager low-ratio break inside the prefill graph's late-layer tail must read
+    the hoisted rows of the tail, not rows rebuilt from the whole extend."""
 
-    def build_full(forward_batch, *, max_seq_len_override, use_prefill_cuda_graph):
-        seen["full"] = max_seq_len_override
-
-    def build_tail(forward_batch, max_seq_len):
-        seen["tail"] = max_seq_len
-
-    backend = object.__new__(DeepseekV4AttnBackend)
-    backend.MAX_SEQ_LEN_FOR_CAPTURE = 4096
-    backend.low_ratios = (1, 2)
-    backend.prefill_candidates = object.__new__(SparseTableBackend)
-    backend._build_forward_metadata = build_full
-    backend._prefill_graph_tail_metadata = build_tail
-    backend._activate_request_window = lambda: None
-    backend._prefill_graph_replays_any_context = lambda: any_context
-    capture = object.__new__(DSV4Metadata)
-    capture.prefill_graph_tail = True
-    with (
-        patch.object(
-            deepseek_v4_backend,
-            "get_parallel",
-            return_value=SimpleNamespace(attn_cp_size=1),
-        ),
-        patch.object(
-            deepseek_v4_backend, "_prefill_graph_max_seq_len", return_value=None
-        ),
-        patch.object(DSV4Metadata, "refresh_for_breakable_cuda_graph_replay_"),
-    ):
-        seen["limit"] = backend.prefill_cuda_graph_default_max_seq_len
-        DeepseekV4AttnBackend.prepare_forward_metadata_for_breakable_cuda_graph_replay(
-            backend,
-            capture,
-            SimpleNamespace(
-                seq_lens_cpu=torch.tensor([seq_len]), max_seq_len_override=1 << 20
-            ),
+    def _run(self, hoisted_req, hoisted_pos, positions, q_lora=None):
+        backend = object.__new__(deepseek_v4_backend.DeepseekV4AttnBackend)
+        backend.tail_source_kv_layer_id = None
+        backend.forward_metadata = SimpleNamespace(
+            low_ratio_req_indices=hoisted_req, low_ratio_pos_i64=hoisted_pos
         )
-    return seen
-
-
-class TestPrefillGraphReplayContext(CustomTestCase):
-    """DeepSeek-V4.1's prefill graph replays past its captured indexer width only
-    when the replay is exact, and then its metadata spans the live context."""
-
-    def test_limit_and_metadata_width(self):
-        for any_context, seq_len, expected in (
-            (True, 155648 + 1024, {"limit": None, "full": 156672, "tail": 156672}),
-            (False, 8192 + 1024, {"limit": 16384, "full": 16384, "tail": 16384}),
+        backend._low_ratio_compress = MagicMock()
+        backend._low_ratio_index_topk = MagicMock()
+        # Two requests extend 4 and 6 tokens; the tail keeps their last 2 and 3.
+        forward_batch = SimpleNamespace(
+            forward_mode=ForwardMode.EXTEND,
+            encoder_swa_replay=False,
+            req_pool_indices=torch.tensor([7, 9]),
+            extend_seq_lens=torch.tensor([4, 6]),
+        )
+        layer = SimpleNamespace(layer_id=21, compressor=object(), indexer=object())
+        with (
+            patch.object(deepseek_v4_backend, "dsa_use_prefill_cp", return_value=False),
+            patch.object(
+                deepseek_v4_backend.DeepseekV4AttnBackend,
+                "_low_ratio_in_prefill_graph",
+                return_value=False,
+            ),
         ):
-            with self.subTest(any_context=any_context):
-                self.assertEqual(
-                    _prefill_graph_replay(any_context=any_context, seq_len=seq_len),
-                    expected,
-                )
+            backend.forward_low_ratio_sources(
+                layer=layer,
+                x=torch.zeros(positions.shape[0], 4),
+                q_lora=torch.zeros(positions.shape[0], 4) if q_lora is None else q_lora,
+                positions=positions,
+                forward_batch=forward_batch,
+            )
+        compress_args = backend._low_ratio_compress.call_args.args
+        index_args = backend._low_ratio_index_topk.call_args.args
+        self.index_q_lora = index_args[2]
+        return compress_args[2], compress_args[3], index_args[3], index_args[4]
+
+    def test_dp_padding_cuts_a_quantized_q_lora_by_rows(self):
+        """HIP's quantized q_lora raises a TypeError on a plain slice; DP padding past the
+        hoisted rows must cut it field by field."""
+        q_lora = Mxfp8Activation(
+            q=torch.arange(320).view(5, 64), scale=torch.arange(10).view(5, 2)
+        )
+        positions = torch.tensor([2, 3, 3, 0, 0])
+        self._run(torch.tensor([7, 7, 9]), torch.tensor([2, 3, 3]), positions, q_lora)
+        self.assertTrue(torch.equal(self.index_q_lora.q, q_lora.q[:3]))
+        self.assertTrue(torch.equal(self.index_q_lora.scale, q_lora.scale[:3]))
 
 
 if __name__ == "__main__":

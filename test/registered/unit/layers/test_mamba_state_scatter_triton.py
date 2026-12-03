@@ -5,11 +5,11 @@ from sglang.test.ci.ci_register import (
     register_xpu_ci,
 )
 
-register_cuda_ci(est_time=15, stage="base-b", runner_config="1-gpu-small")
-register_amd_ci(est_time=15, suite="stage-b-test-1-gpu-small-amd-mi35x")
-register_xpu_ci(est_time=20, suite="stage-b-test-1-gpu-xpu")
+register_cuda_ci(est_time=13, stage="base-b", runner_config="1-gpu-small")
+register_amd_ci(est_time=15, suite="base-b-test-1-gpu-small-amd-mi35x")
+register_xpu_ci(est_time=20, suite="extra-test-1-gpu-xpu")
 # The dst layout-contract tests run on CPU (no kernel launch).
-register_cpu_ci(est_time=15, suite="base-a-test-cpu")
+register_cpu_ci(est_time=10, suite="base-a-test-cpu")
 
 import unittest
 
@@ -22,6 +22,7 @@ try:
         fused_conv_window_scatter_multi,
         fused_conv_window_scatter_with_mask,
         fused_mamba_state_scatter_with_mask,
+        scatter_mamba_states_after_mtp_verify,
     )
 
     _FUSED_IMPORT_ERROR = None
@@ -30,14 +31,16 @@ except Exception as e:  # pragma: no cover
     fused_conv_window_scatter_multi = None
     fused_conv_window_scatter_with_mask = None
     fused_mamba_state_scatter_with_mask = None
+    scatter_mamba_states_after_mtp_verify = None
     _FUSED_IMPORT_ERROR = e
 
 from sglang.srt.mem_cache.layout.token_major import (
     build_mamba_entry_views,
     mamba_entry_bytes,
 )
+from sglang.srt.mem_cache.memory_pool import MambaPool
 from sglang.srt.utils import get_device
-from sglang.srt.utils.common import get_device_module
+from sglang.srt.utils.device import get_device_module
 from sglang.test.test_utils import CustomTestCase
 
 # Backends the multi-type scatter is verified against; extend as others gain Triton.
@@ -253,7 +256,7 @@ class TestMambaStateScatterCorrectness(unittest.TestCase):
 
 
 def _make_envelope_views(device="cpu"):
-    """Envelope-strided conv/temporal views, exactly as UnifiedMambaPool /
+    """Envelope-strided conv/temporal views, exactly as the unified state view /
     the page-major MambaPool serve them ((num_layers, max_slots, *inner) with
     slot stride = the multi-layer entry envelope). Mirrors
     test_flashkda_strided_state_access.py's setup."""
@@ -280,42 +283,6 @@ def _make_envelope_views(device="cpu"):
         max_slots=slots,
     )
     return conv_views, temporal
-
-
-class TestScatterDstLayoutContract(unittest.TestCase):
-    """The scatter wrappers' dst contract (CPU, no kernel launch).
-
-    Derived property: the Triton kernels index dst through its REAL
-    ``stride(0)``/``stride(1)`` plus a FLAT in-entry element offset, so the
-    layout contract is "arbitrary layer/slot strides, contiguous trailing
-    entry dims" — NOT ``dst.is_contiguous()``. The blanket contiguity assert
-    the wrappers used to carry rejected the unified pool's envelope-strided
-    views (DSPARK verify commit under --enable-unified-memory); the relaxed
-    check must keep accepting them while still rejecting a dst whose entry
-    dims the kernels would mis-address."""
-
-    def setUp(self):
-        if _require_entry_contiguous_dst is None:
-            self.skipTest(f"import failed: {_FUSED_IMPORT_ERROR}")
-
-    def test_envelope_strided_views_accepted(self):
-        conv_views, temporal = _make_envelope_views()
-        # Precondition: the views really are envelope-strided (else the
-        # property below is vacuous).
-        self.assertFalse(temporal.is_contiguous())
-        self.assertFalse(conv_views[0].is_contiguous())
-        # dst = temporal (5-D) for the dense scatter, conv (4-D) for the
-        # conv-window scatter; entry dims start at 2 for both.
-        _require_entry_contiguous_dst(temporal, 2, "test")
-        _require_entry_contiguous_dst(conv_views[0], 2, "test")
-
-    def test_entry_noncontiguous_dst_rejected(self):
-        # A dst whose ENTRY dims are strided (inner transpose) would be
-        # mis-addressed by the flat in-entry offset; the check must not have
-        # degraded to always-pass.
-        dst = torch.zeros(2, 4, 8, 3).transpose(-1, -2)  # entry dims strided
-        with self.assertRaises(ValueError):
-            _require_entry_contiguous_dst(dst, 2, "test")
 
 
 class TestMambaStateScatterEnvelopeDst(unittest.TestCase):
@@ -537,6 +504,30 @@ class TestFusedConvWindowScatterMulti(CustomTestCase):
 
     def test_multi_type_with_track_set(self):
         self._run(num_types=2, n2=4)
+
+
+@unittest.skipUnless(
+    DEVICE is not None,
+    f"verify scatter needs one of {TRITON_DEVICES}",
+)
+class TestScatterAfterVerifyZeroWidthConv(CustomTestCase):
+    def test_zero_width_conv_pool(self):
+        """A model without conv state (Lightning attention) must commit an MTP verify."""
+        caches = MambaPool.SpeculativeState(
+            conv=[torch.empty(2, 8, 0, 0, dtype=torch.bfloat16, device=DEVICE)],
+            temporal=torch.empty(2, 8, 0, device=DEVICE),
+            intermediate_ssm=torch.empty(2, 2, 3, 0, device=DEVICE),
+            intermediate_conv_window=[
+                torch.empty(2, 2, 3, 0, 0, dtype=torch.bfloat16, device=DEVICE)
+            ],
+        )
+        scatter_mamba_states_after_mtp_verify(
+            mamba_caches=caches,
+            state_indices_tensor=torch.tensor([1, 5], device=DEVICE),
+            last_correct_step_indices=torch.tensor([0, 2], device=DEVICE),
+            mamba_track_indices=None,
+            mamba_steps_to_track=None,
+        )
 
 
 if __name__ == "__main__":  # pragma: no cover

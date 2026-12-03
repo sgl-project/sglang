@@ -2,6 +2,7 @@
 title: Qwen3-Coder
 metatags:
     description: "Deploy Qwen3-Coder(480B, 30B) MoE coding model with SGLang on AMD MI300X (MI325X, MI355X)"
+modalities: [text]
 ---
 
 import { Qwen3CoderDeployment } from '/src/snippets/autoregressive/qwen3-coder-deployment.jsx';
@@ -316,7 +317,7 @@ SGLANG_USE_AITER=0 python -m sglang.launch_server \
 - Benchmark Command:
 
 ```shell Command
-python3 -m sglang.bench_serving \
+python3 -m sglang.benchmark.serving \
   --backend sglang \
   --model Qwen/Qwen3-Coder-480B-A35B-Instruct-FP8 \
   --dataset-name random \
@@ -373,7 +374,7 @@ Max ITL (ms):                            18.53
 - Benchmark Command:
 
 ```shell Command
-python3 -m sglang.bench_serving \
+python3 -m sglang.benchmark.serving \
   --backend sglang \
   --model Qwen/Qwen3-Coder-480B-A35B-Instruct-FP8 \
   --dataset-name random \
@@ -430,7 +431,7 @@ Max ITL (ms):                            995.11
 - Benchmark Command:
 
 ```shell Command
-python3 -m sglang.bench_serving \
+python3 -m sglang.benchmark.serving \
   --backend sglang \
   --model Qwen/Qwen3-Coder-480B-A35B-Instruct-FP8 \
   --dataset-name random \
