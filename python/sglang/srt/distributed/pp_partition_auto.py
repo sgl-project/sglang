@@ -509,14 +509,25 @@ def resolve(
     factors, clamped = _speed_factors(stage_speed, 1.0 if fixed_speed else burn_scale)
     search_start = time.perf_counter()
     search = _Search(
-        kinds, m=m, pp_size=pp_size, memory=memory, proxy_tokens=proxy_tokens, linear_layers=linear_layers
+        kinds,
+        m=m,
+        pp_size=pp_size,
+        memory=memory,
+        proxy_tokens=proxy_tokens,
+        linear_layers=linear_layers,
     )
     reference = default_partition(len(kinds), pp_size)
     floor = 0.0
     if m.kv_bytes_per_token:
         floor = m.kv_floor * search.min_kv_capacity(reference)
     part, value = best_partition(
-        kinds, speed=factors, m=m, memory=memory, kv_floor_tokens=floor, proxy_tokens=proxy_tokens, linear_layers=linear_layers
+        kinds,
+        speed=factors,
+        m=m,
+        memory=memory,
+        kv_floor_tokens=floor,
+        proxy_tokens=proxy_tokens,
+        linear_layers=linear_layers,
     )
     ref_starts = [sum(reference[:s]) for s in range(pp_size)]
     ref_value = max(

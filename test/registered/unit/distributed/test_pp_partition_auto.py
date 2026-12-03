@@ -72,7 +72,9 @@ class TestBestPartition(CustomTestCase):
                 for _ in range(num_layers)
             ]
             speed = [round(rng.uniform(0.9, 1.1), 3) for _ in range(pp_size)]
-            search = ppa._Search(kinds, m=HYBRID_COST, pp_size=pp_size, memory=None, proxy_tokens=0)
+            search = ppa._Search(
+                kinds, m=HYBRID_COST, pp_size=pp_size, memory=None, proxy_tokens=0
+            )
             feasible = [
                 p
                 for p in _splits(num_layers, pp_size)
@@ -95,7 +97,9 @@ class TestBestPartition(CustomTestCase):
     def test_a_slow_gpu_gets_less_work_and_every_stage_keeps_every_layer_kind(self):
         speed = [1.0, 1.0, 1.08, 1.0]
         part, value = ppa.best_partition(HYBRID, speed=speed, m=HYBRID_COST)
-        search = ppa._Search(HYBRID, m=HYBRID_COST, pp_size=4, memory=None, proxy_tokens=0)
+        search = ppa._Search(
+            HYBRID, m=HYBRID_COST, pp_size=4, memory=None, proxy_tokens=0
+        )
         reference = ppa.default_partition(48, 4)
         self.assertLess(value, max(_costs(search, reference, speed)))
         self.assertLess(part[2], max(part[0], part[1], part[3]))
@@ -135,7 +139,14 @@ class TestMemoryBounds(CustomTestCase):
         """KV token capacity is the stage minimum; the split may not lower it."""
         m = _example()
         memory = ppa.StageMemory(static_bytes=(80e9,) * 4, free_bytes=(20e9,) * 4)
-        search = ppa._Search(HYBRID, m=m, pp_size=4, memory=memory, proxy_tokens=0, linear_layers=LINEAR_LAYERS)
+        search = ppa._Search(
+            HYBRID,
+            m=m,
+            pp_size=4,
+            memory=memory,
+            proxy_tokens=0,
+            linear_layers=LINEAR_LAYERS,
+        )
         # The last stage holds the LM head and runs on the fastest GPU.
         speed = [1.1, 1.0, 1.0, 0.85]
         free, free_value = ppa.best_partition(HYBRID, speed=speed, m=m)
@@ -143,7 +154,12 @@ class TestMemoryBounds(CustomTestCase):
         self.assertLess(search.min_kv_capacity(free), floor)
 
         part, value = ppa.best_partition(
-            HYBRID, speed=speed, m=m, memory=memory, kv_floor_tokens=floor, linear_layers=LINEAR_LAYERS
+            HYBRID,
+            speed=speed,
+            m=m,
+            memory=memory,
+            kv_floor_tokens=floor,
+            linear_layers=LINEAR_LAYERS,
         )
         self.assertGreaterEqual(search.min_kv_capacity(part), floor)
         self.assertGreater(value, free_value)
@@ -216,7 +232,14 @@ class TestMemoryBounds(CustomTestCase):
         starts = [0, 12, 24, 36]
         self.assertLess(min(search.headroom(s, starts[s], 12) for s in range(4)), 0)
 
-        part, _ = ppa.best_partition(HYBRID, speed=[1.0] * 4, m=m, memory=memory, kv_floor_tokens=0.0, proxy_tokens=tokens)
+        part, _ = ppa.best_partition(
+            HYBRID,
+            speed=[1.0] * 4,
+            m=m,
+            memory=memory,
+            kv_floor_tokens=0.0,
+            proxy_tokens=tokens,
+        )
         starts = [sum(part[:s]) for s in range(4)]
         self.assertTrue(
             all(search.headroom(s, starts[s], n) >= 0 for s, n in enumerate(part))
@@ -224,7 +247,14 @@ class TestMemoryBounds(CustomTestCase):
 
         tight = ppa.StageMemory(static_bytes=(80e9,) * 4, free_bytes=(1e9,) * 4)
         with self.assertRaises(RuntimeError):
-            ppa.best_partition(HYBRID, speed=[1.0] * 4, m=m, memory=tight, kv_floor_tokens=0.0, proxy_tokens=tokens)
+            ppa.best_partition(
+                HYBRID,
+                speed=[1.0] * 4,
+                m=m,
+                memory=tight,
+                kv_floor_tokens=0.0,
+                proxy_tokens=tokens,
+            )
 
 
 class TestHybridStateLayers(CustomTestCase):
@@ -265,7 +295,14 @@ class TestHybridStateLayers(CustomTestCase):
                 kv_bytes_per_token={"full_attention": 1.0},
                 kv_floor=fraction,
             )
-            search = ppa._Search(kinds, m=m, pp_size=2, memory=memory, proxy_tokens=0, linear_layers=linear_layers)
+            search = ppa._Search(
+                kinds,
+                m=m,
+                pp_size=2,
+                memory=memory,
+                proxy_tokens=0,
+                linear_layers=linear_layers,
+            )
             self.assertEqual(search._linear[-1], len(state_layers))
             for part in _splits(12, 2):
                 self.assertAlmostEqual(search.min_kv_capacity(part), capacity(part))
@@ -437,7 +474,9 @@ class TestResolve(CustomTestCase):
         rows = [_row(s, 1.0) for s in range(4)] + [_row(2, 1.16)]
         rows += [_row(s, 1.0) for s in (0, 1, 3)]
         part, report = self._resolve(rows)
-        expected, _ = ppa.best_partition(HYBRID, speed=[1.0, 1.0, 1.16, 1.0], m=HYBRID_COST)
+        expected, _ = ppa.best_partition(
+            HYBRID, speed=[1.0, 1.0, 1.16, 1.0], m=HYBRID_COST
+        )
         self.assertEqual(part, expected)
         self.assertGreaterEqual(report["predicted_gain"], UNIFORM.min_gain)
         self.assertEqual(report["split"], list(part))
