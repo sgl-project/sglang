@@ -29,6 +29,7 @@
 
 #include <tvm/ffi/object.h>
 
+#include <algorithm>
 #include <cstdint>
 #include <string>
 
@@ -285,6 +286,8 @@ all_reduce_rmsnorm_1shot_push_kernel(const __grid_constant__ AllReduceRMSNormPar
       vec_t vec[kWorldSize];
       vec_t local_vec;
       local_vec.load(params.input, vid);
+      // as pushed, so every rank sums the same signed zeros
+      Lamport::clear_pos_zero(local_vec.data());
       do {
         bool has_zero = false;
 #pragma unroll
@@ -495,15 +498,19 @@ struct AllReduceRMSNormKernel {
       const auto num_segs = div_ceil(row_vecs, device::kWarpThreads);
       CHECK_HOST(partials.ndim() == 1 && partials.IsContiguous() && is_type<int64_t>(partials.dtype()));
       CHECK_HOST(partials.size(0) >= int64_t{rows} * num_segs) << partials.size(0) << " < " << rows * num_segs;
+      // A worker spins on the other segments of its row, so every block must be
+      // resident at once: at most one block per CU. A kernel on another stream
+      // may delay blocks while it holds CUs, but must not wait on this one.
+      const auto blocks = std::min(push.default_blocks, runtime::get_sm_count(in.device().device_id));
       // a warp per segment where the grid allows: gfx1250 TP8 at 7168 is within
       // noise of a fixed 1024 threads, and a narrower block launches faster
       uint32_t threads = 128;
-      while (threads < 1024 && push.default_blocks * threads < rows * num_segs * device::kWarpThreads) {
+      while (threads < 1024 && blocks * threads < rows * num_segs * device::kWarpThreads) {
         threads *= 2;
       }
       // every segment of a row needs a worker of its own
-      CHECK_HOST(num_segs <= push.default_blocks * (threads / device::kWarpThreads)) << num_segs;
-      LaunchKernel(push.default_blocks, threads, stream)  //
+      CHECK_HOST(num_segs <= blocks * (threads / device::kWarpThreads)) << num_segs;
+      LaunchKernel(blocks, threads, stream)  //
           .enable_pdl(kUsePDL)(all_reduce_rmsnorm_1shot_push_kernel<T, kWorldSize, kUsePDL>, params);
       return;
     }

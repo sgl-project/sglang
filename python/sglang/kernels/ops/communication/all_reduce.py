@@ -297,7 +297,9 @@ def custom_all_reduce_rmsnorm(
 
     1shot_push needs ``partials``: a rank-local int64 buffer of at least
     ``rows * ceil(hidden * itemsize / 16 / 32)`` entries, owned by the caller
-    and used only by this kernel on ``comm``. It needs no initialisation.
+    and used only by this kernel on ``comm``. It must start zero-filled, as a
+    stale word carrying the current round's tag reads as published; after that
+    the round tags make a reset unnecessary.
 
     :returns: ``(output, residual_out)``
     """

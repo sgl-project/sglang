@@ -2,7 +2,9 @@
 and 2shot_push) against the plain v2 all-reduce followed by an fp32 add + norm;
 every rank must match bit for bit, eagerly and under CUDA-graph replay.
 
-Run with ``python <this file>``; it relaunches under torchrun on 8 GPUs.
+Run with ``python <this file>``; it relaunches under torchrun on 2, 4 and 8
+GPUs. The routed tests skip sizes whose all-reduce leaves the push plane, such
+as hier_2shot_push on DPX partition pairs.
 """
 
 from __future__ import annotations
@@ -33,7 +35,7 @@ from sglang.test.ci.ci_register import register_amd_ci
 from sglang.test.kernels.utils import multigpu_pytest_main
 
 # No MI450 runner pool yet; skips elsewhere.
-register_amd_ci(est_time=60, stage="stage-c", runner_config="large-8-gpu-amd-mi35x")
+register_amd_ci(est_time=60, stage="base-c", runner_config="large-8-gpu-amd-mi35x")
 
 pytestmark = pytest.mark.skipif(not is_gfx1250_supported(), reason="gfx1250 only")
 
@@ -60,6 +62,20 @@ def _init():
     assert not comm.disabled
     register_comm_cleanup(comm)
     return coord, comm
+
+
+def _skip_off_push_plane(comm: CustomAllReduceV2, x: torch.Tensor) -> None:
+    # the fused path declines these sizes, e.g. hier_2shot_push on DPX pairs
+    choice = carv2.choose_algo(
+        comm.config, x.nbytes, can_use_graph=comm._can_use_graph()
+    )
+    if (
+        choice is None
+        or choice.use_hier
+        or choice.algo is None
+        or not choice.algo.is_push()
+    ):
+        pytest.skip(f"the all-reduce of {x.nbytes} bytes leaves the push plane")
 
 
 def _gather(t: torch.Tensor) -> list[torch.Tensor]:
@@ -101,6 +117,7 @@ def _fused(algo, x, residual, gamma):
 def test_fused_all_reduce_rmsnorm(rows: int):
     coord, comm = _init()
     x, residual, gamma = _inputs(rows, rows)
+    _skip_off_push_plane(comm, x)
     small_tp_max = carv2._FUSED_RMSNORM_SMALL_TP_1SHOT_MAX_BYTES.get(coord.world_size)
     if small_tp_max is not None and x.nbytes > small_tp_max:
         assert comm.fused_allreduce_rmsnorm(x, residual, gamma, EPS) is None
@@ -150,6 +167,7 @@ def test_fused_interleaves_with_plain_all_reduce():
 def test_fused_all_reduce_rmsnorm_cuda_graph(rows: int):
     _, comm = _init()
     x, residual, gamma = _inputs(rows, rows)
+    _skip_off_push_plane(comm, x)
     static_x, static_residual = torch.zeros_like(x), torch.zeros_like(residual)
     graph = torch.cuda.CUDAGraph()
     with comm.capture():
@@ -188,6 +206,7 @@ def test_routing(rows: int, monkeypatch):
     if rows not in by_rows:
         pytest.skip(f"no route for {rows} rows at TP{coord.world_size}")
     x, residual, gamma = _inputs(rows, 0)
+    _skip_off_push_plane(comm, x)
     taken = []
 
     def spy(*args):
@@ -202,5 +221,34 @@ def test_routing(rows: int, monkeypatch):
         assert result is not None and taken == [by_rows[rows]]
 
 
+def _misaligned_copy(t: torch.Tensor) -> torch.Tensor:
+    out = torch.empty(t.numel() + 1, dtype=t.dtype, device=t.device)[1:]
+    out = out.view(t.shape).copy_(t)
+    assert out.data_ptr() % 16
+    return out
+
+
+@pytest.mark.parametrize("rows", [1, 8])
+def test_fused_misaligned_inputs(rows: int):
+    _, comm = _init()
+    x, residual, gamma = _inputs(rows, rows + 3)
+    _skip_off_push_plane(comm, x)
+    out, residual_out = comm.fused_allreduce_rmsnorm(
+        _misaligned_copy(x), _misaligned_copy(residual), _misaligned_copy(gamma), EPS
+    )
+    _check(out, residual_out, x, residual, gamma)
+
+
+@pytest.mark.parametrize("region", ["compile", "piecewise_graph"])
+def test_fused_declines_in_traced_regions(region: str, monkeypatch):
+    _, comm = _init()
+    if region == "compile":
+        monkeypatch.setattr(torch.compiler, "is_compiling", lambda: True)
+    else:
+        monkeypatch.setattr(carv2, "is_in_tc_piecewise_cuda_graph", lambda: True)
+    x, residual, gamma = _inputs(1, 0)
+    assert comm.fused_allreduce_rmsnorm(x, residual, gamma, EPS) is None
+
+
 if __name__ == "__main__":
-    multigpu_pytest_main(__name__, __file__, num_gpus=(8,))
+    multigpu_pytest_main(__name__, __file__, num_gpus=(2, 4, 8))

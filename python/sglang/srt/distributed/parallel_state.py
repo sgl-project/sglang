@@ -896,21 +896,11 @@ class GroupCoordinator:
         if ca_comm is None or getattr(ca_comm, "disabled", True):
             return None
 
-        # Prefer communicator-native fused API when provided.
+        # Prefer communicator-native fused API when provided. Errors propagate:
+        # a rank falling back alone would run another collective than its peers
+        # on the same buffers.
         if hasattr(ca_comm, "fused_allreduce_rmsnorm"):
-            try:
-                return ca_comm.fused_allreduce_rmsnorm(
-                    input_, residual_inp_, weight_, eps
-                )
-            except Exception:
-                # Fall back to custom_fused_ar_rms path below.
-                if not getattr(self, "_fused_ar_rms_failure_logged", False):
-                    self._fused_ar_rms_failure_logged = True
-                    logger.warning(
-                        "%s.fused_allreduce_rmsnorm failed, falling back",
-                        type(ca_comm).__name__,
-                        exc_info=True,
-                    )
+            return ca_comm.fused_allreduce_rmsnorm(input_, residual_inp_, weight_, eps)
 
         if not hasattr(ca_comm, "custom_fused_ar_rms"):
             return None
