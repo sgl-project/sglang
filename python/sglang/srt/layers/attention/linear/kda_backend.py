@@ -5,6 +5,10 @@ import torch
 
 from sglang.kernels.arch import current_arch
 from sglang.kernels.ops.attention import kda_fused_decode
+from sglang.kernels.ops.attention.linear.kda_verify_gfx950_flydsl import (
+    kda_verify_gfx950_available,
+    kda_verify_gfx950_supported,
+)
 from sglang.kernels.ops.mamba.causal_conv1d_triton import (
     causal_conv1d_fn,
     causal_conv1d_update,
@@ -531,7 +535,10 @@ class KDAAttnBackend(MambaAttnBackendBase):
         )
         self._fused_chain_verify_fn = None
         if (
-            envs.SGLANG_OPT_FUSED_KDA_VERIFY.get()
+            (
+                envs.SGLANG_OPT_FUSED_KDA_VERIFY.get()
+                or (is_hip() and is_gfx95_supported())
+            )
             and verify_backend.is_triton()
             and self.kernel_dispatcher.verify_kernel.supports_fused_chain_verify
         ):
@@ -547,6 +554,26 @@ class KDAAttnBackend(MambaAttnBackendBase):
             )
 
             self._hip_chain_verify_fn = kda_chain_verify_gfx950
+        # Draft tree (EAGLE topk > 1) on gfx950: the FlyDSL verify kernel walks each
+        # request's tree in the order of a schedule derived from the tree tables.
+        self._tree_schedule = None
+        num_draft_tokens = get_spec().speculative_num_draft_tokens or 0
+        if (
+            speculative_topk > 1
+            and self._fused_chain_verify_fn is not None
+            and is_hip()
+            and is_gfx95_supported()
+            and num_draft_tokens in (6, 8)
+            and kda_verify_gfx950_available()
+        ):
+            from sglang.kernels.ops.attention.linear.kda_tree_schedule import (
+                KdaTreeSchedule,
+            )
+
+            self._tree_schedule = KdaTreeSchedule(
+                self.req_to_token_pool.size, num_draft_tokens, self.device
+            )
+            rank0_log("KDA draft-tree verify: gfx950 kernel enabled (topk > 1 path).")
         if is_gfx95_supported():
             from sglang.kernels.ops.attention.linear import kda_gfx950_prefill
 
@@ -1392,7 +1419,77 @@ class KDAAttnBackend(MambaAttnBackendBase):
         if ragged_layout is None:
             batch_size = seq_len // draft_token_num
             conv_state_indices = cache_indices[:batch_size]
-            if self._hip_chain_verify_fn is not None:
+            if retrieve_next_token is not None:
+                core_attn_out = self._tree_verify_gfx950(
+                    layer,
+                    mixed_qkv=mixed_qkv,
+                    a=a,
+                    b=b,
+                    draft_token_num=draft_token_num,
+                    conv_states=conv_states,
+                    conv_state_indices=conv_state_indices,
+                    ssm_states=ssm_states,
+                    intermediate_conv_window_cache=intermediate_conv_window_cache,
+                    intermediate_state_indices=intermediate_state_indices[:batch_size],
+                    retrieve_next_token=retrieve_next_token,
+                    retrieve_next_sibling=retrieve_next_sibling,
+                    ring_kwargs=ring_kwargs,
+                )
+                if core_attn_out is not None:
+                    return core_attn_out
+                if replayssm_on:
+                    # no per-token state snapshots exist for the reference tree path
+                    raise RuntimeError(
+                        "ReplaySSM verify of a draft tree (--speculative-eagle-topk "
+                        "> 1) runs on the gfx950 KDA tree kernel only, which does "
+                        f"not cover this call ({batch_size} requests, "
+                        f"{draft_token_num} draft tokens)."
+                    )
+            # Fused chain-verify fast path: one kernel replaces the transpose-copy +
+            # conv1d + transpose-copy + recurrence sequence. Chain (topk==1) only --
+            # retrieve_* are None there; the tree path and any unsupported shape keep
+            # the reference kernels.
+            fused_ok = self._can_run_fused_chain_verify(
+                layer=layer,
+                mixed_qkv=mixed_qkv,
+                a=a,
+                b=b,
+                draft_token_num=draft_token_num,
+                conv_states=conv_states,
+                ssm_states=ssm_states,
+                intermediate_state_cache=intermediate_state_cache,
+                intermediate_conv_window_cache=intermediate_conv_window_cache,
+                cache_indices=conv_state_indices,
+                intermediate_state_indices=intermediate_state_indices[:batch_size],
+                retrieve_next_token=retrieve_next_token,
+                retrieve_next_sibling=retrieve_next_sibling,
+                retrieve_parent_token=retrieve_parent_token,
+                replayssm_rawv=replayssm_rawv,
+                replayssm_rawk=replayssm_rawk,
+                replayssm_g=replayssm_g,
+                replayssm_beta=replayssm_beta,
+            )
+            # GLM-5.3-Flash TP4's ring verify (16 heads, 6 tokens) takes the FlyDSL
+            # kernel in the fused path below; MI355X, us per call vs the HIP kernel:
+            # B6 7.2 vs 8.6, B16 9.6 vs 13.6, B64 28.2 vs 38.9, tied up to B4.
+            flydsl_first = (
+                fused_ok
+                and layer.num_v_heads == 16
+                and draft_token_num == 6
+                and self._flydsl_ring_verify_ok(
+                    layer=layer,
+                    mixed_qkv=mixed_qkv,
+                    a=a,
+                    b=b,
+                    draft_token_num=draft_token_num,
+                    conv_states=conv_states,
+                    ssm_states=ssm_states,
+                    intermediate_state_cache=intermediate_state_cache,
+                    intermediate_conv_window_cache=intermediate_conv_window_cache,
+                    replayssm_on=replayssm_rawv is not None,
+                )
+            )
+            if self._hip_chain_verify_fn is not None and not flydsl_first:
                 core_attn_out = self._hip_chain_verify_fn(
                     layer,
                     mixed_qkv=mixed_qkv,
@@ -1412,30 +1509,7 @@ class KDAAttnBackend(MambaAttnBackendBase):
                 )
                 if core_attn_out is not None:
                     return core_attn_out
-            # Fused chain-verify fast path: one kernel replaces the transpose-copy +
-            # conv1d + transpose-copy + recurrence sequence. Chain (topk==1) only --
-            # retrieve_* are None there; the tree path and any unsupported shape keep
-            # the reference kernels.
-            if self._can_run_fused_chain_verify(
-                layer=layer,
-                mixed_qkv=mixed_qkv,
-                a=a,
-                b=b,
-                draft_token_num=draft_token_num,
-                conv_states=conv_states,
-                ssm_states=ssm_states,
-                intermediate_state_cache=intermediate_state_cache,
-                intermediate_conv_window_cache=intermediate_conv_window_cache,
-                cache_indices=conv_state_indices,
-                intermediate_state_indices=intermediate_state_indices[:batch_size],
-                retrieve_next_token=retrieve_next_token,
-                retrieve_next_sibling=retrieve_next_sibling,
-                retrieve_parent_token=retrieve_parent_token,
-                replayssm_rawv=replayssm_rawv,
-                replayssm_rawk=replayssm_rawk,
-                replayssm_g=replayssm_g,
-                replayssm_beta=replayssm_beta,
-            ):
+            if fused_ok:
                 return self._fused_chain_verify_fn(
                     mixed_qkv=mixed_qkv,
                     conv_weight=layer.conv_weights,
@@ -1565,6 +1639,107 @@ class KDAAttnBackend(MambaAttnBackendBase):
             core_attn_out = torch.where(covered.view(1, -1, 1, 1), core_attn_out, 0.0)
         return core_attn_out
 
+    def init_forward_metadata_in_graph(self, forward_batch: ForwardBatch):
+        super().init_forward_metadata_in_graph(forward_batch)
+        # A captured forward runs more than once on one metadata object (warm-up
+        # runs, then the capture): the tree schedule is derived inside each run.
+        if self.forward_metadata is not None:
+            self.forward_metadata.kda_tree_schedule = None
+
+    def _tree_verify_gfx950(
+        self,
+        layer: RadixLinearAttention,
+        *,
+        mixed_qkv: torch.Tensor,
+        a: torch.Tensor,
+        b: torch.Tensor,
+        draft_token_num: int,
+        conv_states: torch.Tensor,
+        conv_state_indices: torch.Tensor,
+        ssm_states: torch.Tensor,
+        intermediate_conv_window_cache: torch.Tensor,
+        intermediate_state_indices: torch.Tensor,
+        retrieve_next_token: torch.Tensor,
+        retrieve_next_sibling: torch.Tensor,
+        ring_kwargs: dict,
+    ) -> Optional[torch.Tensor]:
+        """Verify a draft tree with the ReplaySSM ring on gfx950, or None if the
+        kernel does not cover the call. The first KDA layer of a forward derives
+        the schedule from the tree tables; the other layers reuse it."""
+        schedule = self._tree_schedule
+        batch_size = mixed_qkv.shape[0] // draft_token_num
+        if (
+            schedule is None
+            or schedule.n != draft_token_num
+            or batch_size > schedule.sched.shape[0]
+            or "replayssm_rawv" not in ring_kwargs
+            or not self._can_run_fused_chain_verify(
+                layer=layer,
+                mixed_qkv=mixed_qkv,
+                a=a,
+                b=b,
+                draft_token_num=draft_token_num,
+                conv_states=conv_states,
+                ssm_states=ssm_states,
+                intermediate_state_cache=None,
+                intermediate_conv_window_cache=intermediate_conv_window_cache,
+                cache_indices=conv_state_indices,
+                intermediate_state_indices=intermediate_state_indices,
+                retrieve_next_token=None,
+                retrieve_next_sibling=None,
+                retrieve_parent_token=None,
+                replayssm_rawv=ring_kwargs["replayssm_rawv"],
+                replayssm_rawk=ring_kwargs["replayssm_rawk"],
+                replayssm_g=ring_kwargs["replayssm_g"],
+                replayssm_beta=ring_kwargs["replayssm_beta"],
+            )
+            # the tree kernel is a FlyDSL kernel: the Triton fused kernel the call
+            # would otherwise fall to verifies a chain
+            or not self._flydsl_ring_verify_ok(
+                layer=layer,
+                mixed_qkv=mixed_qkv,
+                a=a,
+                b=b,
+                draft_token_num=draft_token_num,
+                conv_states=conv_states,
+                ssm_states=ssm_states,
+                intermediate_state_cache=None,
+                intermediate_conv_window_cache=intermediate_conv_window_cache,
+                replayssm_on=True,
+            )
+        ):
+            return None
+        fm = self.forward_metadata
+        if fm.kda_tree_schedule is None:
+            fm.kda_tree_schedule = schedule.fill(
+                retrieve_next_token, retrieve_next_sibling, batch_size, self.topk
+            )
+        return self._fused_chain_verify_fn(
+            mixed_qkv=mixed_qkv,
+            conv_weight=layer.conv_weights,
+            conv_bias=layer.bias,
+            conv_state=conv_states.transpose(-1, -2),
+            conv_state_indices=conv_state_indices,
+            intermediate_conv_window=intermediate_conv_window_cache.transpose(-1, -2),
+            intermediate_state_indices=intermediate_state_indices,
+            a=a,
+            b=b,
+            A_log=layer.A_log,
+            dt_bias=layer.dt_bias,
+            ssm_states=ssm_states,
+            cache_indices=conv_state_indices,
+            intermediate_states_buffer=None,
+            scale=layer.head_k_dim**-0.5,
+            T=draft_token_num,
+            num_q_heads=layer.num_q_heads,
+            num_v_heads=layer.num_v_heads,
+            head_k_dim=layer.head_k_dim,
+            head_v_dim=layer.head_v_dim,
+            lower_bound=layer.lower_bound,
+            tree_schedule=fm.kda_tree_schedule,
+            **ring_kwargs,
+        )
+
     def _can_run_fused_chain_verify(
         self,
         *,
@@ -1617,8 +1792,31 @@ class KDAAttnBackend(MambaAttnBackendBase):
 
         seq_len, dim = mixed_qkv.shape
         batch_size = seq_len // draft_token_num
-        if replayssm_on and (
-            batch_size != 1 or not (get_platform().is_sm90 or get_platform().is_sm100)
+        # gfx950 ring path, T=6 GLM-5.3-Flash TP4, us vs the pair: the FlyDSL kernel
+        # (kda_verify_gfx950_flydsl) B6 7.4 vs 18.3, B16 12.3 vs 27.2, B64 31.9 vs 64.9.
+        gfx950_ring = self._flydsl_ring_verify_ok(
+            layer=layer,
+            mixed_qkv=mixed_qkv,
+            a=a,
+            b=b,
+            draft_token_num=draft_token_num,
+            conv_states=conv_states,
+            ssm_states=ssm_states,
+            intermediate_state_cache=intermediate_state_cache,
+            intermediate_conv_window_cache=intermediate_conv_window_cache,
+            replayssm_on=replayssm_on,
+        )
+        if is_hip() and not gfx950_ring and not envs.SGLANG_OPT_FUSED_KDA_VERIFY.get():
+            # On ROCm the fused path is on by default only for calls the FlyDSL kernel
+            # takes; everything else keeps main's dispatch.
+            return False
+        if (
+            replayssm_on
+            and not gfx950_ring
+            and (
+                batch_size != 1
+                or not (get_platform().is_sm90 or get_platform().is_sm100)
+            )
         ):
             # The runtime still uses BV=4, not the benchmark's best-BV sweep:
             # fused+ring wins at B=1 but regresses from B=4 (B=2 at T=8) on
@@ -1628,7 +1826,7 @@ class KDAAttnBackend(MambaAttnBackendBase):
             return False
         if is_hip() and not (
             is_gfx95_supported()
-            and 1 <= batch_size <= 16
+            and (1 <= batch_size <= 16 or gfx950_ring)
             and draft_token_num in (6, 8)
             and mixed_qkv.dtype == torch.bfloat16
             and layer.conv_weights.dtype == torch.float32
@@ -1665,10 +1863,15 @@ class KDAAttnBackend(MambaAttnBackendBase):
             or (layer.bias is not None and layer.bias.dtype != layer.conv_weights.dtype)
         ):
             return False
+        # The ring path only reads the state; the FlyDSL kernel widens a bf16 pool on
+        # load.
+        state_dtypes = (
+            (torch.float32, torch.bfloat16) if gfx950_ring else (torch.float32,)
+        )
         if (
             layer.A_log.dtype != torch.float32
             or layer.dt_bias.dtype != torch.float32
-            or ssm_states.dtype != torch.float32
+            or ssm_states.dtype not in state_dtypes
         ):
             return False
         if replayssm_on:
@@ -1749,6 +1952,53 @@ class KDAAttnBackend(MambaAttnBackendBase):
         if not replayssm_on:
             tensors += (intermediate_state_cache,)
         return all(tensor.device == mixed_qkv.device for tensor in tensors)
+
+    @staticmethod
+    def _flydsl_ring_verify_ok(
+        *,
+        layer: RadixLinearAttention,
+        mixed_qkv: torch.Tensor,
+        a: torch.Tensor,
+        b: torch.Tensor,
+        draft_token_num: int,
+        conv_states: torch.Tensor,
+        ssm_states: torch.Tensor,
+        intermediate_state_cache: Optional[torch.Tensor],
+        intermediate_conv_window_cache: torch.Tensor,
+        replayssm_on: bool,
+    ) -> bool:
+        # The check fused_kda_conv_gating_verify makes before it hands the call to the
+        # gfx950 FlyDSL kernel; anything it rejects there runs the Triton fused kernel.
+        return (
+            replayssm_on
+            and intermediate_state_cache is None
+            and is_hip()
+            and is_gfx95_supported()
+            and isinstance(layer.conv_weights, torch.Tensor)
+            and isinstance(layer.A_log, torch.Tensor)
+            and isinstance(layer.dt_bias, torch.Tensor)
+            and kda_verify_gfx950_supported(
+                mixed_qkv=mixed_qkv,
+                conv_weight=layer.conv_weights,
+                conv_bias=layer.bias,
+                conv_state=conv_states.transpose(-1, -2),
+                intermediate_conv_window=intermediate_conv_window_cache.transpose(
+                    -1, -2
+                ),
+                a=a,
+                b=b,
+                A_log=layer.A_log,
+                dt_bias=layer.dt_bias,
+                ssm_states=ssm_states,
+                T=draft_token_num,
+                num_q_heads=layer.num_q_heads,
+                num_v_heads=layer.num_v_heads,
+                head_k_dim=layer.head_k_dim,
+                head_v_dim=layer.head_v_dim,
+                lower_bound=layer.lower_bound,
+                use_qk_l2norm_in_kernel=True,
+            )
+        )
 
     @staticmethod
     def _replayssm_ring_ok(

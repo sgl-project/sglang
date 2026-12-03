@@ -575,14 +575,20 @@ class LogitsProcessor(nn.Module):
         # gather itself (see finish_deferred_gather / deferred_argmax).
         self.defer_verify_gather = False
         self.defer_plain_gather = envs.SGLANG_OPT_DFLASH_DEFER_PLAIN_GATHER.get()
-        self._sharded_verify_eligible = (
-            _runtime_optimized_vocab_shards_enabled()
-            and self.do_tensor_parallel_all_gather
+        # the LM head's output is a plain TP all-gather of per-rank vocab shards
+        self._vocab_shards_eligible = (
+            self.do_tensor_parallel_all_gather
             and not self.use_attn_tp_group
             and not self.do_tensor_parallel_all_gather_dp_attn
             and not self.use_tp_lm_head_all_to_all
             and not return_full_logits
         )
+        self._sharded_verify_eligible = (
+            _runtime_optimized_vocab_shards_enabled() and self._vocab_shards_eligible
+        )
+        # Set by an EAGLE tree draft worker (topk > 1) that takes the top-k on the
+        # shards and exchanges partials: its decode steps skip the gather.
+        self.sharded_draft_topk = False
         # A speculative worker must explicitly opt in after establishing that
         # its verify consumer understands ``next_token_logits_vocab_shard``.
         # UNO, DSpark, and out-of-tree consumers otherwise retain the stock
@@ -643,6 +649,15 @@ class LogitsProcessor(nn.Module):
         """
         self.sharded_verify = self._sharded_verify_eligible
         self._sharded_verify_temperature_keys = temperature_keys
+
+    def enable_sharded_draft_topk(self) -> bool:
+        """Opt in a draft whose decode steps read ``next_token_logits_vocab_shard``
+        (see ``kernels/ops/speculative/draft_topk.py``). Returns whether the LM
+        head's layout allows it; every TP rank decides the same."""
+        self.sharded_draft_topk = (
+            self._vocab_shards_eligible and self.final_logit_softcapping is None
+        )
+        return self.sharded_draft_topk
 
     def verify_uses_vocab_shards(self, forward_batch: ForwardBatch) -> bool:
         """Whether this target verify keeps its logits as vocabulary shards.
@@ -803,6 +818,8 @@ class LogitsProcessor(nn.Module):
 
         if not logits_metadata.extend_return_logprob:
             vocab_shard = self._verify_vocab_shard(lm_head, logits_metadata)
+            if vocab_shard is None:
+                vocab_shard = self._draft_vocab_shard(lm_head, logits_metadata)
             if vocab_shard is not None:
                 return LogitsProcessorOutput(
                     next_token_logits=self._get_shard_logits(
@@ -866,6 +883,26 @@ class LogitsProcessor(nn.Module):
             and not self.defer_verify_gather
             and logits_metadata.forward_mode.is_target_verify()
             and self.final_logit_softcapping is None
+            and isinstance(lm_head, VocabParallelEmbedding)
+            and lm_head.shard_indices.num_added_elements_padded == 0
+        ):
+            return None
+        from sglang.srt.speculative.sharded_verify import VocabShard
+
+        indices = lm_head.shard_indices
+        return VocabShard(
+            start=indices.org_vocab_start_index,
+            valid=indices.num_org_elements,
+            vocab_size=self.vocab_size,
+        )
+
+    def _draft_vocab_shard(
+        self, lm_head: VocabParallelEmbedding, logits_metadata: LogitsMetadata
+    ):
+        """The VocabShard a tree draft's decode step keeps its logits in, or None."""
+        if not (
+            self.sharded_draft_topk
+            and logits_metadata.forward_mode.is_decode()
             and isinstance(lm_head, VocabParallelEmbedding)
             and lm_head.shard_indices.num_added_elements_padded == 0
         ):

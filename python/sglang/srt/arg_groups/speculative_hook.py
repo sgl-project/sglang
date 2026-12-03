@@ -1571,7 +1571,9 @@ def _handle_eagle_family(server_args: ServerArgs) -> None:
     # topk > 1 + page_size > 1 needs the two-pass cascade draft-decode (shared prefix
     # pass + per-branch expand pass with prefix-tail dup). Only these backends implement
     # it; flashmla / trtllm_mla can't express the per-branch tree, so reject.
-    _PAGE_TREE_SPEC_BACKENDS = ("flashinfer", "fa3", "triton")
+    # dsa: draft steps attend the committed prefix only and never read a branch's
+    # draft pages, so its draft decode needs no cascade.
+    _PAGE_TREE_SPEC_BACKENDS = ("flashinfer", "fa3", "triton", "dsa")
     view = resolved_view(server_args)
     if (
         cfg.speculative_eagle_topk > 1

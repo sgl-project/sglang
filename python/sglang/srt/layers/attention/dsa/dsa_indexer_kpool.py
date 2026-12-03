@@ -9,6 +9,7 @@ import torch.nn.functional as F
 from einops import rearrange
 from transformers import PretrainedConfig
 
+from sglang.srt.layers.attention.dsa import tree_verify
 from sglang.srt.layers.attention.dsa.dsa_indexer import (
     DUAL_STREAM_TOKEN_THRESHOLD,
     rotate_activation,
@@ -18,6 +19,7 @@ from sglang.srt.layers.attention.dsa.dsa_topk_backend import TopkTransformMethod
 from sglang.srt.layers.attention.dsa.paged_mqa_logits_backend import (
     DSAPagedMQALogitsBackend,
 )
+from sglang.srt.layers.attention.dsa.tree_verify import dsa_tree_verify
 from sglang.srt.layers.attention.dsa.utils import (
     aiter_can_use_preshuffle_paged_mqa,
     dsa_use_prefill_cp,
@@ -1004,7 +1006,9 @@ class IndexerKPool(MultiPlatformOp):
         q_fp8: torch.Tensor,
         weights: torch.Tensor,
         metadata: BaseIndexerMetadata,
+        tree_verify_rows: bool = False,
     ) -> torch.Tensor:
+        """``tree_verify_rows``: the rows are the nodes of a draft tree."""
         if TYPE_CHECKING:
             assert isinstance(get_token_to_kv_pool(), DSATokenToKVPool)
 
@@ -1113,6 +1117,17 @@ class IndexerKPool(MultiPlatformOp):
                 pool_schedule_metadata,
                 pool_max_seq_len,
                 clean_logits=False,
+            )
+
+        if tree_verify_rows:
+            # pools closed inside the draft window hold a row's own path
+            logits = tree_verify.patch_window_pool_logits(
+                indexer=self,
+                pool=pool,
+                layer_id=layer_id,
+                logits=logits,
+                q_fp8=q_fp8,
+                weights=weights,
             )
 
         page_table_1, topk_offsets, _ = self._kpool_fused_topk_mapping(metadata)
@@ -1608,6 +1623,11 @@ class IndexerKPool(MultiPlatformOp):
         assert plan is not None, "DSA kpool target_verify requires kpool_write_plan"
         num_draft_tokens = plan.num_draft_tokens
 
+        # A tree's rows keep the chain's write (it stashes node j's key in the tail
+        # ring at position prefix + j); see dsa/tree_verify.py.
+        is_tree_verify = (
+            forward_batch.forward_mode.is_target_verify() and dsa_tree_verify()
+        )
         query, key, gate_score_maybe, head_weights = self._get_q_k_bf16(
             q_lora,
             x,
@@ -1673,7 +1693,14 @@ class IndexerKPool(MultiPlatformOp):
 
         if not return_indices:
             return None
-        return self._get_topk_paged(forward_batch, layer_id, q_fp8, weights, metadata)
+        return self._get_topk_paged(
+            forward_batch,
+            layer_id,
+            q_fp8,
+            weights,
+            metadata,
+            tree_verify_rows=is_tree_verify,
+        )
 
     def forward_cuda(
         self,

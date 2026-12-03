@@ -2110,6 +2110,9 @@ class KVCache(abc.ABC):
     supports_external_mla_kv_write: bool = False
     post_capture_active: bool = False
     rows_are_dcp_collapsed: bool = False
+    # Whether a tree draft step (topk > 1) reads its branch's own draft pages, which
+    # then need the prefix tail copied into them at page_size > 1.
+    draft_branches_read_own_pages: bool = True
 
     @property
     def backing_owner(self):
@@ -5683,6 +5686,10 @@ class MLATokenToKVPoolFP4(MLATokenToKVPool):
 
 
 class DSATokenToKVPool(MLATokenToKVPool):
+    # DSA draft steps attend the committed prefix only (the decode metadata's KV
+    # length is seq_lens), so a branch's draft pages are written but never read.
+    draft_branches_read_own_pages = False
+
     quant_block_size = 128
     index_k_with_scale_buffer_dtype = torch.uint8
     rope_storage_dtype = torch.bfloat16  # rope is always stored in bf16
@@ -6047,9 +6054,14 @@ class DSATokenToKVPool(MLATokenToKVPool):
             del self._compress_tail_score
 
     def move_kv_cache(self, tgt_loc: torch.Tensor, src_loc: torch.Tensor):
-        """Move latent KV and the DSA indexer cache (key + scale) in lockstep."""
+        """Move latent KV and the DSA indexer cache (key + scale) in lockstep.
+
+        Pooled index keys (index_kpool > 1) hold several tokens each and cannot be
+        moved token by token: a tree verify's accepted path writes them through
+        commit_kpool_tree_verify instead."""
         super().move_kv_cache(tgt_loc, src_loc)
-        self.index_key_cache.move(tgt_loc, src_loc)
+        if self.index_kpool == 1:
+            self.index_key_cache.move(tgt_loc, src_loc)
 
     def get_index_k_with_scale_buffer(self, layer_id: int) -> torch.Tensor:
         return self.index_key_cache.get_local_buffer(layer_id)
