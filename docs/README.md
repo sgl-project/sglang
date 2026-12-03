@@ -133,6 +133,13 @@ Keep `tag: NEW` on the new page and strip it from same-vendor siblings (≤1 per
 validate from `docs/`: `mint validate`, `mint broken-links`, and `mint dev` for a visual
 smoke test.
 
+Every model page also declares what the model outputs, and optionally what it is used for:
+`modalities: [video, audio]` and `use_cases: [robotics]` in the frontmatter. The vocabulary
+lives in `scripts/gen_cookbook_model_index.mjs`. The Cookbook's By Modality and By Use Case
+pages list models from these tags through `src/snippets/cookbook/model-index.jsx`, which the
+`generate-cookbook-model-index` pre-commit hook rebuilds; it rejects a model page with no
+modality and any tag outside the vocabulary.
+
 > Diffusion / omni / specbundle pages follow their own category structure — don't force the
 > autoregressive config-driven template on them.
 

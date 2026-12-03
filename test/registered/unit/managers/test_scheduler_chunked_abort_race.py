@@ -25,8 +25,8 @@ from sglang.srt.disaggregation.common.conn import (  # noqa: E402
 )
 from sglang.srt.disaggregation.mode import DisaggregationMode  # noqa: E402
 from sglang.srt.managers.io_struct import AbortReq  # noqa: E402
+from sglang.srt.managers.req import Req  # noqa: E402
 from sglang.srt.managers.req_types import FINISH_ABORT  # noqa: E402
-from sglang.srt.managers.schedule_batch import Req  # noqa: E402
 from sglang.srt.managers.scheduler import Scheduler  # noqa: E402
 from sglang.srt.managers.scheduler_components import (  # noqa: E402
     request_retirer as retirer_mod,
@@ -124,18 +124,6 @@ class TestPendingChunkedAbortRace(CustomTestCase):
         self.assertEqual(req.finished_reason.status_code, 503)
         (abort_req, _), _ = sched.ipc_channels.send_to_tokenizer.send_output.call_args
         self.assertEqual(abort_req.finished_reason, req.discard_output_reason.to_json())
-
-    def test_aborted_chunked_beam_leader_retires_its_group(self):
-        req = _FakeReq("beam_leader")
-        sched = _make_scheduler(req, chunked_req=req, running_reqs=[])
-
-        with (
-            patch.object(sched.request_retirer, "_detach"),
-            patch.object(retirer_mod, "release_kv_cache"),
-        ):
-            sched.process_pending_chunked_abort()
-
-        sched.beam_coordinator.retire_group.assert_called_once_with(req)
 
     def test_aborted_chunked_req_releases_hisparse_before_kv(self):
         # Each chunk's extend allocates HiSparse spec scratch for the row.

@@ -171,9 +171,7 @@ def make_draft_block_spec_info(
 class DraftSampler(Protocol):
     """A draft sampler run as the draft cuda graph's tail."""
 
-    def prepare_step(
-        self, *, bs: int, sampling_info: Optional[SamplingBatchInfo]
-    ) -> None:
+    def prepare_step(self, *, bs: int, sampling_info: SamplingBatchInfo) -> None:
         """Called before each draft forward, graph or eager: sets what the replay
         reads from outside the batch's slots."""
 
