@@ -577,15 +577,15 @@ class TestShareW13Scale(CustomTestCase):
                 self.assertEqual(warn.call_count, int(folds))
 
     def test_muse_layer_restores_without_a_fold(self):
-        """Muse Spark allocates its own expert tensors; the inherited restore
-        must still find the fold state and stay silent."""
+        """Muse Spark allocates its own expert tensors without the base
+        create_weights; the inherited restore must stay silent on a layer with
+        no fold state."""
         method = MuseSparkNvFp4FusedMoEMethod.__new__(MuseSparkNvFp4FusedMoEMethod)
         method.quant_config = SimpleNamespace(group_size=16)
         layer = torch.nn.Module()
         method.create_weights(layer, 2, 128, 64, torch.bfloat16)
         with mock.patch.object(modelopt_quant.logger, "warning_once") as warn:
             method.restore_weights_before_loading(layer)
-        self.assertFalse(layer._w13_scales_folded)
         warn.assert_not_called()
 
     def test_trtllm_weight_prep_needs_no_method_runner_config(self):

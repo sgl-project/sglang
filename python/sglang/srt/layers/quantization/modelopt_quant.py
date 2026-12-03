@@ -2421,9 +2421,9 @@ def _share_w13_scale(
         _w13_scale_fold_warned = True
         smallest = (torch.minimum(gate_scale, up_scale) / shared)[untied].min()
         logger.warning(
-            "w1 and w3 scales differ in %d of %d experts (the smaller down to "
-            "%.3g of the larger); they are folded onto one GEMM1 scale, so the "
-            "smaller half's E4M3 block scales absorb the ratio.",
+            "w1 and w3 scales differ in %d of this rank's %d experts (the smaller "
+            "down to %.3g of the larger); they are folded onto one GEMM1 scale, "
+            "so the smaller half's E4M3 block scales absorb the ratio.",
             int(untied.sum()),
             untied.numel(),
             smallest.item(),
@@ -2824,7 +2824,7 @@ class ModelOptNvFp4FusedMoEMethod(FusedMoEMethodBase):
 
     def restore_weights_before_loading(self, layer: torch.nn.Module) -> None:
         # The fold's E4M3 rounding has no inverse, so its blocks stay folded.
-        if layer._w13_scales_folded:
+        if getattr(layer, "_w13_scales_folded", False):
             logger.warning_once(
                 "w1 and w3 global scales differ, so weight prep rescaled w13's "
                 "block scales in place and cannot restore them before a weight "
