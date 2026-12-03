@@ -82,7 +82,6 @@ from sglang.srt.arg_groups.moe_hook import (
 from sglang.srt.arg_groups.overrides import (
     declare_resolution,
     max_speculative_num_draft_tokens,
-    post_capture_kv_sizing_planned,
     resolution_result,
 )
 from sglang.srt.arg_groups.parallel_hook import (
@@ -5487,59 +5486,6 @@ class TestKvCacheShardingCompatibility(CustomTestCase):
                         self.assertEqual(
                             resolution_result(args, "chunked_prefill_size"), 2112
                         )
-
-    def test_post_capture_kv_sizing_keeps_eager_prefill_headroom(self):
-        prefill_graph = SimpleNamespace(backend=Backend.BREAKABLE, bs=[4096])
-        args = ServerArgs(
-            model_path="dummy",
-            enable_kv_cache_sharding=True,
-            device="cuda",
-            dcp_size=1,
-            kv_cache_dtype="auto",
-            prefill_only_disable_kv_cache=False,
-            enable_memory_saver=False,
-            disaggregation_mode="prefill",
-            cuda_graph_config=CudaGraphConfig(prefill=prefill_graph),
-            chunked_prefill_size=4096,
-        )
-        with (
-            patch(
-                "sglang.srt.arg_groups.overrides.use_mla_backend",
-                return_value=False,
-            ),
-            patch(
-                "sglang.srt.arg_groups.overrides.max_prefill_buffer_tokens",
-                return_value=4096,
-            ),
-            patch(
-                "sglang.srt.arg_groups.overrides.model_config_of",
-                return_value=SimpleNamespace(
-                    hf_config=SimpleNamespace(architectures=["LlamaForCausalLM"])
-                ),
-            ),
-            patch.object(
-                envs.SGLANG_ENABLE_POST_CAPTURE_KV_SIZING,
-                "get",
-                return_value=True,
-            ),
-            patch.object(
-                envs.SGLANG_MOONCAKE_CUSTOM_MEM_POOL,
-                "get",
-                return_value=None,
-            ),
-        ):
-            self.assertFalse(post_capture_kv_sizing_planned(args))
-            args.enable_kv_cache_sharding = False
-            self.assertTrue(post_capture_kv_sizing_planned(args))
-            args.disaggregation_transfer_backend = "nixl"
-            for mode in ("prefill", "decode"):
-                args.disaggregation_mode = mode
-                args.enable_unified_memory = False
-                self.assertTrue(post_capture_kv_sizing_planned(args))
-                args.enable_unified_memory = True
-                self.assertFalse(post_capture_kv_sizing_planned(args))
-            args.disaggregation_mode = "null"
-            self.assertTrue(post_capture_kv_sizing_planned(args))
 
     def test_chunk_rounding_expands_automatic_activation_headroom(self):
         args = self._rounding_args(raw_mem_fraction=None, resolved_mem_fraction=0.9)

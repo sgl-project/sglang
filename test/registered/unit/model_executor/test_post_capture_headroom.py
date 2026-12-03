@@ -3,7 +3,6 @@ import unittest
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
-from sglang.srt.arg_groups import overrides
 from sglang.srt.mem_cache.kv_cache_configurator import KVCacheConfigurator
 from sglang.srt.model_executor.cuda_graph_config import (
     Backend,
@@ -32,7 +31,6 @@ class TestPostCaptureHeadroom(CustomTestCase):
     def _budget(
         self,
         *,
-        explicit_fraction=None,
         transient_gb=0,
         mamba=False,
         prefill_backend=Backend.BREAKABLE,
@@ -43,14 +41,12 @@ class TestPostCaptureHeadroom(CustomTestCase):
     ):
         config = MemoryPoolConfig(max_total_num_tokens=1024)
         pool = Mock(post_capture_backed_bytes=_BACKED_GB * _GIB, dtype="bfloat16")
-        raw = {"mem_fraction_static": explicit_fraction}
         runner = SimpleNamespace(
             token_to_kv_pool=pool,
             device="cuda",
             gpu_id=0,
             pre_model_load_memory=32,
-            mem_fraction_static=explicit_fraction or 0.99,
-            server_args=SimpleNamespace(_raw_input=raw),
+            mem_fraction_static=0.99,
             post_capture_transient_bytes=int(transient_gb * _GIB),
             post_capture_unreplayable_shapes=list(unreplayable),
             spec_algorithm=SimpleNamespace(is_speculative=lambda: speculative),
@@ -127,12 +123,6 @@ class TestPostCaptureHeadroom(CustomTestCase):
                         transient_gb + kv_pool_runtime.POST_CAPTURE_FIXED_MARGIN_GB
                     ),
                 )
-
-    def test_explicit_fraction_keeps_its_headroom(self):
-        self.assertEqual(
-            self._budget(explicit_fraction=0.875, transient_gb=1.5),
-            self._expected(32 * (1 - 0.875)),
-        )
 
     def test_hybrid_linear_breakable_prefill_uses_measured_headroom(self):
         self.assertEqual(
@@ -214,27 +204,6 @@ class TestExpandableSegmentsHint(CustomTestCase):
                     "expandable_segments is off" in line for line in logs.output
                 )
                 self.assertIs(hinted, not enabled)
-
-
-class TestPostCaptureDecisionRecord(CustomTestCase):
-    def test_recorded_decision_must_match_runtime(self):
-        server_args = SimpleNamespace()
-        for recorded in (True, False):
-            overrides.record_post_capture_kv_sizing_plan(server_args, recorded)
-            with self.subTest(recorded=recorded):
-                with patch.object(
-                    overrides, "post_capture_kv_sizing_planned", return_value=recorded
-                ):
-                    self.assertEqual(
-                        overrides.post_capture_kv_sizing_plan(server_args), recorded
-                    )
-                with patch.object(
-                    overrides,
-                    "post_capture_kv_sizing_planned",
-                    return_value=not recorded,
-                ):
-                    with self.assertRaises(RuntimeError):
-                        overrides.post_capture_kv_sizing_plan(server_args)
 
 
 class TestDecodeGraphRunningCap(CustomTestCase):

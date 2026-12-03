@@ -1,0 +1,196 @@
+import unittest
+from types import SimpleNamespace
+from unittest.mock import patch
+
+from sglang.srt.arg_groups import auto_kv_sizing
+from sglang.srt.arg_groups.auto_kv_sizing import (
+    VALIDATED_ARCHITECTURES,
+    AutoKVSizingDecision,
+    AutoKVSizingInputs,
+)
+from sglang.srt.model_executor.cuda_graph_config import Backend
+from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
+from sglang.test.ci.ci_register import register_cpu_ci
+from sglang.test.test_utils import CustomTestCase
+
+register_cpu_ci(est_time=5, stage="base-a", runner_config="cpu")
+
+_VALID = dict(
+    caller_set_mem_fraction=False,
+    env_switch=None,
+    is_cuda=True,
+    is_datacenter_blackwell=True,
+    tp_size=4,
+    ep_size=4,
+    pp_size=1,
+    attn_dp_size=1,
+    dcp_size=1,
+    nnodes=1,
+    disaggregation_mode="null",
+    enable_unified_memory=False,
+    architectures=("GptOssForCausalLM",),
+    speculative_algorithm=SpeculativeAlgorithm.NONE,
+    enable_kv_cache_sharding=False,
+    enable_memory_saver=False,
+    prefill_only_disable_kv_cache=False,
+    mla_enabled=False,
+    enable_hisparse=False,
+    enable_dsa_cache_layer_split=False,
+    kv_cache_dtype="auto",
+    mooncake_custom_mem_pool=False,
+    disaggregation_transfer_backend="mooncake",
+    mooncake_protocol="rdma",
+    compressed_kv_or_minimax_sparse=False,
+    decode_graph_backend=Backend.FULL,
+    prefill_graph_backend=Backend.BREAKABLE,
+    prefill_graph_max_tokens=16384,
+    chunked_prefill_size=16384,
+    max_prefill_buffer_tokens=16384,
+)
+
+
+def _decide(check_graphs=True, **overrides):
+    return auto_kv_sizing._decide(
+        AutoKVSizingInputs(**{**_VALID, **overrides}), check_graphs=check_graphs
+    )
+
+
+class TestAutoKVSizingDecision(CustomTestCase):
+    def test_every_validated_architecture_is_enabled(self):
+        for architecture in VALIDATED_ARCHITECTURES:
+            with self.subTest(architecture=architecture):
+                decision = _decide(architectures=(architecture,))
+                self.assertTrue(decision.active)
+                self.assertFalse(decision.outside_allowlist)
+                self.assertIn(architecture, decision.reason)
+
+    def test_validated_speculative_algorithms(self):
+        for algorithm in (
+            SpeculativeAlgorithm.EAGLE,
+            SpeculativeAlgorithm.EAGLE3,
+            SpeculativeAlgorithm.DFLASH,
+        ):
+            with self.subTest(algorithm=algorithm):
+                self.assertTrue(_decide(speculative_algorithm=algorithm).active)
+
+    def test_each_miss_keeps_the_fraction_with_its_reason(self):
+        cases = {
+            "caller fraction": (
+                dict(caller_set_mem_fraction=True),
+                "--mem-fraction-static is set",
+            ),
+            "env off": (dict(env_switch=False), "=0"),
+            "platform": (dict(is_datacenter_blackwell=False), "datacenter Blackwell"),
+            "dp attention": (dict(attn_dp_size=2), "DP attention"),
+            "pp": (dict(pp_size=2), "pipeline parallelism"),
+            "dcp": (dict(dcp_size=2), "decode context parallelism"),
+            "ep": (dict(ep_size=2), "expert parallelism"),
+            "pd": (dict(disaggregation_mode="prefill"), "PD disaggregation"),
+            "multi-node": (dict(nnodes=2), "multi-node"),
+            "unified memory": (dict(enable_unified_memory=True), "unified memory"),
+            "architecture": (
+                dict(architectures=("MuseSparkForConditionalGeneration",)),
+                "MuseSparkForConditionalGeneration is not validated",
+            ),
+            "speculative": (
+                dict(speculative_algorithm=SpeculativeAlgorithm.DSPARK),
+                "speculative algorithm",
+            ),
+            "not cuda": (dict(is_cuda=False), "CUDA VMM"),
+            "sharding": (dict(enable_kv_cache_sharding=True), "sharding"),
+            "memory saver": (dict(enable_memory_saver=True), "memory saver"),
+            "prefill only": (dict(prefill_only_disable_kv_cache=True), "prefill-only"),
+            "mla layout": (dict(mla_enabled=True, enable_hisparse=True), "MLA"),
+            "mooncake pool": (
+                dict(mooncake_custom_mem_pool=True),
+                "custom memory pool",
+            ),
+            "mooncake efa": (dict(mooncake_protocol="efa"), "EFA"),
+            "compressed kv": (dict(compressed_kv_or_minimax_sparse=True), "compressed"),
+            "decode graphs": (
+                dict(decode_graph_backend=Backend.DISABLED),
+                "decode CUDA graphs",
+            ),
+            "prefill coverage": (
+                dict(prefill_graph_max_tokens=8192),
+                "does not cover a 16384-token prefill",
+            ),
+        }
+        for name, (overrides, reason) in cases.items():
+            with self.subTest(case=name):
+                decision = _decide(**overrides)
+                self.assertFalse(decision.active)
+                self.assertIn(reason, decision.reason)
+
+    def test_disabled_prefill_graphs_suggest_breakable_capture(self):
+        decision = _decide(
+            architectures=("DeepseekV3ForCausalLM",),
+            prefill_graph_backend=Backend.DISABLED,
+        )
+        self.assertFalse(decision.active)
+        self.assertIn("--cuda-graph-backend-prefill breakable", decision.reason)
+
+    def test_env_on_enables_outside_the_allowlist_only(self):
+        decision = _decide(env_switch=True, architectures=("LlamaForCausalLM",))
+        self.assertTrue(decision.active)
+        self.assertTrue(decision.outside_allowlist)
+        self.assertIn("LlamaForCausalLM", decision.reason)
+        # Capability conditions and an explicit fraction still win.
+        self.assertFalse(_decide(env_switch=True, enable_kv_cache_sharding=True).active)
+        self.assertFalse(_decide(env_switch=True, caller_set_mem_fraction=True).active)
+
+    def test_unified_memory_capabilities_under_env_on(self):
+        # DCP needs the unified pool; NIXL cannot register a unified arena.
+        self.assertFalse(_decide(env_switch=True, dcp_size=2).active)
+        self.assertTrue(
+            _decide(env_switch=True, dcp_size=2, enable_unified_memory=True).active
+        )
+        self.assertFalse(
+            _decide(
+                env_switch=True,
+                enable_unified_memory=True,
+                disaggregation_mode="decode",
+                disaggregation_transfer_backend="nixl",
+            ).active
+        )
+
+    def test_candidate_skips_only_the_graph_coverage(self):
+        self.assertTrue(
+            _decide(check_graphs=False, prefill_graph_max_tokens=8192).active
+        )
+        self.assertFalse(_decide(check_graphs=False, attn_dp_size=2).active)
+
+
+class TestRecordedDecision(CustomTestCase):
+    def test_recorded_decision_must_match_runtime(self):
+        server_args = SimpleNamespace()
+        for active in (True, False):
+            recorded = AutoKVSizingDecision(active, "recorded")
+            auto_kv_sizing.record_auto_kv_sizing(server_args, recorded)
+            with self.subTest(active=active):
+                with patch.object(
+                    auto_kv_sizing,
+                    "decide_auto_kv_sizing",
+                    return_value=AutoKVSizingDecision(active, "now"),
+                ):
+                    self.assertIs(
+                        auto_kv_sizing.recorded_auto_kv_sizing(server_args), recorded
+                    )
+                with patch.object(
+                    auto_kv_sizing,
+                    "decide_auto_kv_sizing",
+                    return_value=AutoKVSizingDecision(not active, "now"),
+                ):
+                    with self.assertRaises(RuntimeError):
+                        auto_kv_sizing.recorded_auto_kv_sizing(server_args)
+
+    def test_off_decision_is_logged_with_its_reason(self):
+        with self.assertLogs(auto_kv_sizing.logger, "INFO") as logs:
+            auto_kv_sizing.record_auto_kv_sizing(
+                SimpleNamespace(), AutoKVSizingDecision(False, "PP is not validated")
+            )
+        self.assertTrue(any("PP is not validated" in line for line in logs.output))
+
+
+if __name__ == "__main__":
+    unittest.main()

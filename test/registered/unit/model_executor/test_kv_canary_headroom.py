@@ -55,10 +55,9 @@ class TestCanaryHeadroom(CustomTestCase):
             gpu_id=0,
             pre_model_load_memory=32,
             mem_fraction_static=0.875,
-            # An explicit fraction keeps the fraction-based headroom these
+            # 2 GiB measured + the 2 GiB fixed margin: the 4 GiB headroom these
             # canary tests are written against.
-            server_args=SimpleNamespace(_raw_input={"mem_fraction_static": 0.875}),
-            post_capture_transient_bytes=0,
+            post_capture_transient_bytes=2 * _GIB,
             post_capture_unreplayable_shapes=[],
             spec_algorithm=SimpleNamespace(is_speculative=lambda: False),
             model=SimpleNamespace(modules=lambda: ()),

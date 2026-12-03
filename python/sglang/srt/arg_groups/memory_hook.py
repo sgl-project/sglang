@@ -7,18 +7,18 @@ import copy
 import logging
 from typing import Any
 
+from sglang.srt.arg_groups.auto_kv_sizing import (
+    auto_kv_sizing_candidate,
+    decide_auto_kv_sizing,
+    record_auto_kv_sizing,
+)
 from sglang.srt.arg_groups.model_override_base import (
     model_config_of,
     resolved_view,
     resolving_view,
     use_mla_backend,
 )
-from sglang.srt.arg_groups.overrides import (
-    caller_supplied,
-    declare_resolution,
-    post_capture_kv_sizing_planned,
-    record_post_capture_kv_sizing_plan,
-)
+from sglang.srt.arg_groups.overrides import caller_supplied, declare_resolution
 from sglang.srt.environ import envs
 from sglang.srt.model_executor.cuda_graph_config import Backend, Phase
 from sglang.srt.runtime_context import attn_dp_enabled_of, get_platform
@@ -268,11 +268,11 @@ def handle_gpu_memory_settings(server_args: Any):
 
     if prefill_cuda_graph_config.max_bs is None:
         # Default to the chunked prefill size; cap MLA capture at 8192 tokens
-        # unless post-capture KV sizing is on: it reserves no eager prefill
+        # unless auto KV sizing may be used: it reserves no eager prefill
         # memory, so the largest chunk must replay a captured graph.
         if (
             not use_mla_backend(server_args)
-            or envs.SGLANG_ENABLE_POST_CAPTURE_KV_SIZING.get()
+            or auto_kv_sizing_candidate(server_args).active
         ):
             prefill_cuda_graph_config.max_bs = cfg.chunked_prefill_size
         else:
@@ -328,7 +328,7 @@ def handle_gpu_memory_settings(server_args: Any):
 
 
 def handle_mem_fraction_static(server_args: Any):
-    """Decide post-capture KV sizing once and derive mem_fraction_static from it.
+    """Decide auto (post-capture) KV sizing once and derive mem_fraction_static from it.
 
     Runs after every hook that changes the decision's inputs (model attention
     defaults, backend fallbacks, CUDA graph backends and buckets, prefill CP),
@@ -337,15 +337,13 @@ def handle_mem_fraction_static(server_args: Any):
     cfg = resolving_view(server_args)
     gpu_mem = get_device_memory_capacity(cfg.device)
     decode_cuda_graph_config = cfg.cuda_graph_config.decode
-    post_capture_kv_sizing = post_capture_kv_sizing_planned(server_args)
-    record_post_capture_kv_sizing_plan(server_args, post_capture_kv_sizing)
+    decision = decide_auto_kv_sizing(server_args)
+    record_auto_kv_sizing(server_args, decision)
+    post_capture_kv_sizing = decision.active
 
-    # A model hook's default fraction is tuned for the eager-reserve path;
-    # post-capture sizing replaces it, while a fraction the caller set is kept.
-    if cfg.mem_fraction_static is None or (
-        post_capture_kv_sizing
-        and not caller_supplied(server_args, "mem_fraction_static")
-    ):
+    # A model hook's default fraction is tuned for the eager-reserve path; auto
+    # sizing replaces it. A caller-set fraction never enables auto sizing.
+    if cfg.mem_fraction_static is None or post_capture_kv_sizing:
         model_config = model_config_of(server_args)
         is_vlm = (
             model_config.is_multimodal
