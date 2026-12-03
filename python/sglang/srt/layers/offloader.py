@@ -1,6 +1,8 @@
 import logging
 import os
+import threading
 from abc import ABC
+from contextlib import contextmanager
 from typing import Callable, Generator, List, Optional
 
 import torch
@@ -28,6 +30,26 @@ logger = logging.getLogger(__name__)
 
 _SubmoduleAccessor = Callable[[torch.nn.Module], torch.nn.Module]
 _WhitelistParamNamesCreator = Callable[[torch.nn.Module], List[str]]
+
+
+class _OffloadedForwardState(threading.local):
+    depth: int = 0
+
+
+_offloaded_forward_state = _OffloadedForwardState()
+
+
+def is_in_offloaded_forward() -> bool:
+    return _offloaded_forward_state.depth > 0
+
+
+@contextmanager
+def _offloaded_forward():
+    _offloaded_forward_state.depth += 1
+    try:
+        yield
+    finally:
+        _offloaded_forward_state.depth -= 1
 
 
 class BaseOffloader(ABC):
@@ -191,9 +213,13 @@ class OffloaderV1(BaseOffloader):
             def forward(*args, **kwargs):
                 module.forward = original_forward
                 device_state = _get_offloaded_device_state(module, device)
-                output = functional_call(module, device_state, args=args, kwargs=kwargs)
-                module.forward = forward
-                return output
+                with _offloaded_forward():
+                    try:
+                        return functional_call(
+                            module, device_state, args=args, kwargs=kwargs
+                        )
+                    finally:
+                        module.forward = forward
 
             module.forward = forward
 
@@ -311,12 +337,15 @@ def _hook_module_forward_raw(module, on_forward_end, get_parameter_and_buffer_di
 
     def forward(*args, **kwargs):
         module.forward = original_forward
-        output = functional_call(
-            module, get_parameter_and_buffer_dicts(), args=args, kwargs=kwargs
-        )
-        on_forward_end()
-        module.forward = forward
-        return output
+        with _offloaded_forward():
+            try:
+                output = functional_call(
+                    module, get_parameter_and_buffer_dicts(), args=args, kwargs=kwargs
+                )
+                on_forward_end()
+                return output
+            finally:
+                module.forward = forward
 
     module.forward = forward
 
