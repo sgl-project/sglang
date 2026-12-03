@@ -4,6 +4,8 @@
 # pinned source (sglang, sgl-nvidia-mega, ai-dynamo, ai-dynamo-runtime, halops, mscclpp), aisim, whose
 # version the pinned ai-dynamo fixes, and pillow and nvidia-nccl-cu13, which docker/Dockerfile sets after the
 # dependency solve (pillow==13.0.0, SGL_NCCL_VERSION).
+# Exception: the flashinfer-* packages are at 0.7.5.post1 rather than the nightly's 0.7.4,
+# with portalocker added as the new dependency of flashinfer-python 0.7.5.post1.
 absl-py==2.5.1
 accelerate==1.16.0
 addict==2.4.0
@@ -75,17 +77,17 @@ executing==2.3.0
 fastapi==0.165.0
 fastokens==0.3.6
 filelock==4.2.12
-flashinfer-cubin==0.7.4
-flashinfer-jit-cache-sm100a==0.7.4+cu130
-flashinfer-jit-cache-sm103a==0.7.4+cu130
-flashinfer-jit-cache-sm110a==0.7.4+cu130
-flashinfer-jit-cache-sm120f==0.7.4+cu130
-flashinfer-jit-cache-sm121a==0.7.4+cu130
-flashinfer-jit-cache-sm80==0.7.4+cu130
-flashinfer-jit-cache-sm89==0.7.4+cu130
-flashinfer-jit-cache-sm90a==0.7.4+cu130
-flashinfer-jit-cache==0.7.4+cu130
-flashinfer-python==0.7.4
+flashinfer-cubin==0.7.5.post1
+flashinfer-jit-cache-sm100a==0.7.5.post1+cu130
+flashinfer-jit-cache-sm103a==0.7.5.post1+cu130
+flashinfer-jit-cache-sm110a==0.7.5.post1+cu130
+flashinfer-jit-cache-sm120f==0.7.5.post1+cu130
+flashinfer-jit-cache-sm121a==0.7.5.post1+cu130
+flashinfer-jit-cache-sm80==0.7.5.post1+cu130
+flashinfer-jit-cache-sm89==0.7.5.post1+cu130
+flashinfer-jit-cache-sm90a==0.7.5.post1+cu130
+flashinfer-jit-cache==0.7.5.post1+cu130
+flashinfer-python==0.7.5.post1
 flax==0.10.0
 fonttools==4.68.0
 frozenlist==1.8.0
@@ -248,6 +250,7 @@ platformdirs==4.14.8
 plotext==5.3.2
 plotly==7.1.0
 pluggy==1.7.0
+portalocker==4.4.2
 portpicker==1.6.0
 pre_commit==4.7.0
 prettytable==3.19.0
