@@ -293,6 +293,8 @@ def backend_step(seed, graph_metadata=False, pool_kwargs=None, **server_args):
         layer_num=1,
         device="cuda",
         enable_memory_saver=False,
+        # Pin the flat layout so SGLANG_USE_HND_KVCACHE cannot change the pool.
+        kv_cache_layout="nhd",
         **(pool_kwargs or {}),
     )
     # A post-capture pool is only a reservation until finalize backs it.
