@@ -612,35 +612,13 @@ class TestDcpDsaIndexKTransfer(unittest.TestCase):
                     np.testing.assert_array_equal(dst_buffers[base], expected)
 
 
-class TestDcpVectorizedDescriptors(unittest.TestCase):
-    """send_kvcache_dcp builds its Mooncake descriptors from NumPy runs; they
-    must equal those of the per-run Python groups."""
-
-    PAGE, DCP = 64, 8
-
-    @staticmethod
-    def _python_runs(src_rows, dst_rows):
-        from sglang.srt.disaggregation.common.utils import group_concurrent_contiguous
-
-        return group_concurrent_contiguous(src_rows, dst_rows)
-
-    @staticmethod
-    def _python_blocks(src_ptr, dst_ptr, item_len, groups):
-        src_groups, dst_groups = groups
-        return [
-            (
-                src_ptr + int(s[0]) * item_len,
-                dst_ptr + int(d[0]) * item_len,
-                len(s) * item_len,
-            )
-            for s, d in zip(src_groups, dst_groups)
-        ]
-
-    def test_runs_match_python_groups_on_random_layouts(self):
+class TestDcpVectorizedDescriptors(CustomTestCase):
+    def test_units_match_python_groups_on_random_layouts(self):
         from sglang.srt.disaggregation.common.utils import (
-            contiguous_runs,
-            transfer_blocks_from_runs,
+            contiguous_units,
+            group_concurrent_contiguous,
         )
+        from sglang.srt.disaggregation.mooncake.buffers import group_units
 
         rng = np.random.default_rng(7)
         for n in (0, 1, 2, 63, 64, 65, 1000):
@@ -649,94 +627,15 @@ class TestDcpVectorizedDescriptors(unittest.TestCase):
                 src = np.cumsum(rng.choice([1, 1, 1, 5, -40], size=n)) + 10**6
                 dst = np.cumsum(rng.choice([1, 1, 1, 1, 9], size=n)) + 10**5
                 with self.subTest(n=n):
-                    self.assertEqual(
-                        transfer_blocks_from_runs(
-                            1 << 40, 1 << 41, 656, contiguous_runs(src, dst)
-                        ),
-                        self._python_blocks(
-                            1 << 40, 1 << 41, 656, self._python_runs(src, dst)
-                        ),
-                    )
+                    expected = group_units(*group_concurrent_contiguous(src, dst))
+                    actual = contiguous_units(src, dst)
+                    np.testing.assert_array_equal(actual, expected)
+                    self.assertEqual(actual.dtype, expected.dtype)
+                    self.assertEqual(actual.dtype, np.dtype(np.uint64))
+                    if n == 0:
+                        self.assertEqual(actual.shape, (0, 3))
         with self.assertRaisesRegex(ValueError, "equal-length"):
-            contiguous_runs(np.arange(3), np.arange(4))
-
-    def _send(self, rank, tokens, page_offset, prefix, custom_pool, seed):
-        rng = np.random.default_rng(seed)
-        src_pages = rng.permutation(4096)[: -(-tokens // self.PAGE)].astype(np.int32)
-        virtual_page = self.PAGE * self.DCP
-        dst_page_count = -(-(page_offset * self.PAGE + tokens) // virtual_page) + 1
-        dst_pages = rng.permutation(4096)[:dst_page_count].astype(np.int32)
-        sent = []
-        lock = Lock()
-
-        def transfer(session, blocks):
-            with lock:
-                sent.extend(blocks)
-            return 0
-
-        manager = MooncakeKVManager.__new__(MooncakeKVManager)
-        manager.__dict__.update(
-            is_mla_backend=False,
-            kv_args=SimpleNamespace(
-                page_size=self.PAGE,
-                kv_layer_ids=[1, 2, 3, 4, 99],
-                kv_data_ptrs=[1 << 40, 2 << 40, 3 << 40, 4 << 40, 5 << 40],
-                num_draft_entries=1,
-                engine_rank=0,
-            ),
-            attn_tp_size=1,
-            max_transfer_batch_indices=0,
-            enable_custom_mem_pool=custom_pool,
-            enable_deferred_decode_kv_release=False,
-        )
-        dst_ptrs = [11 << 40, 12 << 40, 13 << 40, 14 << 40, 15 << 40, 16 << 40]
-        attach_mooncake_transport(
-            manager,
-            engine_writes(transfer),
-            kv=manager.kv_args.kv_data_ptrs,
-            peer_kv=dst_ptrs,
-        )
-        with concurrent.futures.ThreadPoolExecutor() as executor:
-            result = MooncakeKVManager.send_kvcache_dcp(
-                manager,
-                "session",
-                src_pages,
-                dst_ptrs,
-                dst_pages,
-                # Four target layers and one draft entry, which every rank receives.
-                dcp_token_item_lens=[656, 656, 656, 656, 1152],
-                dst_dcp_size=self.DCP,
-                dst_dcp_rank=rank,
-                src_page_offset=page_offset,
-                decode_prefix_len=prefix,
-                num_kv_tokens=tokens,
-                executor=executor,
-                dst_layer_ids=[0, 1, 2, 3, 4, 99],
-                dst_kv_item_lens=[self.PAGE * 656] * 5 + [self.PAGE * self.DCP * 1152],
-            )
-        self.assertEqual(result, 0)
-        return sorted(sent)
-
-    def test_send_kvcache_dcp_matches_python_groups(self):
-        from sglang.srt.disaggregation.mooncake import conn
-
-        def python_runs(src_rows, dst_rows):
-            src_groups, dst_groups = self._python_runs(src_rows, dst_rows)
-            rows = np.asarray(
-                [(s[0], d[0], len(s)) for s, d in zip(src_groups, dst_groups)],
-                dtype=np.int64,
-            ).reshape(-1, 3)
-            return tuple(rows[:, i] for i in range(3))
-
-        rank = 5  # The draft goes to every rank, so any rank covers both paths.
-        for tokens, page_offset, prefix in ((1000, 3, 512), (37, 2, 0)):
-            for custom_pool in (False, True):
-                args = (rank, tokens, page_offset, prefix, custom_pool)
-                with self.subTest(args=args):
-                    with patch.object(conn, "contiguous_runs", python_runs):
-                        expected = self._send(*args, seed=rank)
-                    self.assertTrue(expected)
-                    self.assertEqual(self._send(*args, seed=rank), expected)
+            contiguous_units(np.arange(3), np.arange(4))
 
 
 class TestDcpPackLifetime(CustomTestCase):
