@@ -2,6 +2,7 @@ import torch
 from sglang_simulator.hook import BaseHook
 from sglang_simulator.simulation.manager import ConfigManager
 from sglang_simulator.simulation.sglang.utils import (
+    price_mamba_state_at_attn_tp,
     resolve_model_info,
     resolve_scheduler_config,
 )
@@ -157,6 +158,19 @@ class C_KVCacheConfiguratorHook(BaseHook):
                 current_platform.is_cpu = original_is_cpu
 
         def override_profile_available_bytes(self, pre_model_load_memory):
+            scheduler_config = resolve_scheduler_config(
+                server_args=self.server_args,
+                model_config=self.model_config,
+            )
+            if scheduler_config is None:
+                raise RuntimeError(
+                    "Simulator scheduler configuration must be resolved before "
+                    "KV-cache pool sizing."
+                )
+            # Both sizing paths (explicit max_total_tokens and auto-fit) derive
+            # the mamba pool from mamba2_cache_params, so price the state slots
+            # before either branch runs.
+            price_mamba_state_at_attn_tp(scheduler_config.attn_tp_size)
             if self.server_args.max_total_tokens is not None:
                 from sglang.srt.model_executor.pool_configurator import (
                     create_memory_pool_configurator,
@@ -197,11 +211,7 @@ class C_KVCacheConfiguratorHook(BaseHook):
                 model = resolve_model_info(self.model_config)
                 ConfigManager.set_model_info(model)
             hardware = ConfigManager.get_accelerator_info()
-            scheduler_config = resolve_scheduler_config(
-                server_args=self.server_args,
-                model_config=self.model_config,
-            )
-            if hardware is None or scheduler_config is None:
+            if hardware is None:
                 raise RuntimeError(
                     "Simulator model, accelerator, and scheduler configuration "
                     "must be resolved before KV-cache pool sizing."
