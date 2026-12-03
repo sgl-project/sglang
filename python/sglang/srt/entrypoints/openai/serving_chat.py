@@ -112,7 +112,7 @@ from sglang.srt.function_call.utils import (
 )
 from sglang.srt.managers.io_struct import GenerateReqInput
 from sglang.srt.models.unlimited_ocr_v2_support.chat import ChatDocSplitter
-from sglang.srt.parser.conversation import generate_chat_conv
+from sglang.srt.parser.conversation import chat_templates, generate_chat_conv
 from sglang.srt.parser.hunyuan_reasoning import (
     normalize_hunyuan_reasoning_effort,
     uses_hunyuan_reasoning_effort,
@@ -233,6 +233,19 @@ def normalize_assistant_tool_call_arguments(
             except ValueError:
                 if strict:
                     raise
+
+
+def _chat_stops(template_stops, request: ChatCompletionRequest):
+    stop = copy.copy(template_stops or [] if not request.ignore_eos else [])
+
+    if request.stop:
+        # A template declares stop_str as a string, a tuple or a list.
+        stop = [stop] if isinstance(stop, str) else list(stop)
+        if isinstance(request.stop, str):
+            stop.append(request.stop)
+        else:
+            stop.extend(request.stop)
+    return stop
 
 
 def _extract_max_dynamic_patch(request: ChatCompletionRequest):
@@ -1023,6 +1036,15 @@ class OpenAIServingChat(OpenAIServingBase):
             and reasoning_parser.detector.answer_started
         )
 
+    def _apply_forwarded_prompt_token_ids(self, request: ChatCompletionRequest) -> None:
+        if (
+            request.kv_transfer_params is not None
+            and get_serving().accept_forwarded_prompt_token_ids
+        ):
+            request.accept_forwarded_prompt_token_ids(
+                self.tokenizer_manager.model_config.token_id_vocab_size
+            )
+
     def _validate_request(
         self,
         request: ChatCompletionRequest,
@@ -1032,6 +1054,11 @@ class OpenAIServingChat(OpenAIServingBase):
         """Validate that the input is valid."""
         if not request.messages:
             return "Messages cannot be empty."
+
+        try:
+            self._apply_forwarded_prompt_token_ids(request)
+        except ValueError as e:
+            return str(e)
 
         if (
             request.chat_template_kwargs
@@ -1221,6 +1248,7 @@ class OpenAIServingChat(OpenAIServingBase):
         request: ChatCompletionRequest,
         raw_request: Request = None,
     ) -> tuple[GenerateReqInput, ChatCompletionRequest]:
+        self._apply_forwarded_prompt_token_ids(request)
 
         # Header-based opt-in (same rationale as request_headers.py).
         if raw_request is not None and not request.return_input_ids_in_sglext:
@@ -1888,6 +1916,7 @@ class OpenAIServingChat(OpenAIServingBase):
         # When input_ids are provided, skip template tokenization entirely;
         # only stop tokens and tool_call_constraint are needed.
         if request.input_ids is not None:
+            template = chat_templates.get(self.template_manager.chat_template_name)
             result = MessageProcessingResult(
                 prompt="",
                 prompt_ids=request.input_ids,
@@ -1895,7 +1924,11 @@ class OpenAIServingChat(OpenAIServingBase):
                 audio_data=None,
                 video_data=None,
                 modalities=[],
-                stop=request.stop or [],
+                stop=(
+                    _chat_stops(template.stop_str, request)
+                    if template is not None
+                    else request.stop or []
+                ),
             )
         elif self.template_manager.chat_template_name is None:
             result = self._apply_jinja_template(request, tools, is_multimodal)
@@ -2401,15 +2434,7 @@ class OpenAIServingChat(OpenAIServingBase):
         video_data = conv.video_data if conv.video_data else None
         audio_data = conv.audio_data if conv.audio_data else None
         modalities = conv.modalities if conv.modalities else []
-        stop = copy.copy(conv.stop_str or [] if not request.ignore_eos else [])
-
-        if request.stop:
-            # A template declares stop_str as a string, a tuple or a list.
-            stop = [stop] if isinstance(stop, str) else list(stop)
-            if isinstance(request.stop, str):
-                stop.append(request.stop)
-            else:
-                stop.extend(request.stop)
+        stop = _chat_stops(conv.stop_str, request)
 
         if not is_multimodal:
             prompt_ids = self.tokenizer_manager.tokenizer.encode(prompt)

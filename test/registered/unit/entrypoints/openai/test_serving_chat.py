@@ -42,6 +42,7 @@ from sglang.srt.entrypoints.openai.protocol import (
     FunctionResponse,
     MessageProcessingResult,
     StreamOptions,
+    TokenizeRequest,
     Tool,
     ToolCall,
     ToolChoice,
@@ -4487,6 +4488,213 @@ class TestShouldIncludeUsage(CustomTestCase):
                 self.assertEqual(
                     should_include_usage(stream_options, server_default)[0], expected
                 )
+
+
+class TestForwardedPromptTokenIds(CustomTestCase):
+    def setUp(self):
+        super().setUp()
+        enter_override(
+            self,
+            get_context().override_server_args(accept_forwarded_prompt_token_ids=True),
+        )
+        self.tm = _MockTokenizerManager()
+        # The model's padded vocab_size is 32000.
+        self.tm.model_config.token_id_vocab_size = 128
+        templates = _MockTemplateManager()
+        templates.chat_template_name = "chatml"
+        self.chat = OpenAIServingChat(self.tm, templates)
+        self.tm.tokenizer.reset_mock()
+
+    def _request(self, **kwargs):
+        return ChatCompletionRequest(
+            messages=[{"role": "user", "content": "Hi?"}], **kwargs
+        )
+
+    def _assert_renders_messages(self, metadata):
+        request = self._request(kv_transfer_params=metadata)
+        self.assertIsNone(self.chat._validate_request(request))
+        self.assertIsNone(request.input_ids)
+        self.tm.tokenizer.reset_mock()
+        adapted, _ = self.chat._convert_to_internal_request(request)
+        self.assertIsNone(request.input_ids)
+        self.tm.tokenizer.encode.assert_called_once()
+        self.assertEqual(adapted.input_ids, self.tm.tokenizer.encode.return_value)
+
+    def test_forwarding_disabled_by_default(self):
+        with get_context().override_server_args():
+            for metadata in ({"prompt_token_ids": [7]}, "opaque"):
+                with self.subTest(metadata=metadata):
+                    self._assert_renders_messages(metadata)
+
+    def test_missing_forwarded_ids_render_messages(self):
+        for metadata in ({"peer": "x"}, {"prompt_token_ids": None}):
+            with self.subTest(metadata=metadata):
+                self._assert_renders_messages(metadata)
+
+    def test_tokenize_drops_forwarded_ids(self):
+        chat_req = TokenizeRequest.model_validate(
+            {
+                "messages": [{"role": "user", "content": "Hi?"}],
+                "kv_transfer_params": {"prompt_token_ids": [1]},
+            }
+        ).to_chat_completion_request()
+        self.assertIsNone(chat_req.kv_transfer_params)
+        self.assertIsNone(chat_req.input_ids)
+
+    def test_precomputed_ids_bypass_rendering(self):
+        ids = [0, 127]
+        for fields in (
+            {"input_ids": ids},
+            {"kv_transfer_params": {"prompt_token_ids": ids}},
+            {"input_ids": ids, "kv_transfer_params": {"prompt_token_ids": ids}},
+        ):
+            with self.subTest(fields=fields):
+                request = self._request(**fields)
+                with patch.object(self.chat, "_apply_conversation_template") as render:
+                    self.assertIsNone(self.chat._validate_request(request))
+                    self.assertEqual(request.input_ids, ids)
+                    adapted_ids_before = request.input_ids
+                    adapted, _ = self.chat._convert_to_internal_request(request)
+                    render.assert_not_called()
+                self.assertIs(adapted_ids_before, request.input_ids)
+                self.assertEqual(adapted.input_ids, ids)
+                self.assertIsNone(adapted.text)
+                self.assertEqual(self.tm.tokenizer.mock_calls, [])
+                if request.kv_transfer_params is not None:
+                    self.assertIsNot(
+                        request.input_ids,
+                        request.kv_transfer_params["prompt_token_ids"],
+                    )
+                    self.assertNotIn("kv_transfer_params", request.model_dump())
+
+    def _assert_rejected(self, request, error):
+        self.assertEqual(self.chat._validate_request(request), error)
+        with self.assertRaisesRegex(ValueError, error):
+            self.chat._convert_to_internal_request(request)
+
+    def test_invalid_forwarded_ids(self):
+        for metadata in ([], 1, "opaque"):
+            with self.subTest(metadata=metadata):
+                self._assert_rejected(
+                    self._request(kv_transfer_params=metadata),
+                    "kv_transfer_params must be an object",
+                )
+        for ids in ([], "1", [True], [False], [1.0], ["1"], [-1], [0, 128]):
+            with self.subTest(ids=ids):
+                self._assert_rejected(
+                    self._request(kv_transfer_params={"prompt_token_ids": ids}),
+                    "prompt_token_ids must be a nonempty list of in-vocabulary integers",
+                )
+        for input_ids, forwarded_ids in (([1], [2]), ([], [1])):
+            with self.subTest(input_ids=input_ids, forwarded_ids=forwarded_ids):
+                self._assert_rejected(
+                    self._request(
+                        input_ids=input_ids,
+                        kv_transfer_params={"prompt_token_ids": forwarded_ids},
+                    ),
+                    "input_ids and forwarded prompt_token_ids differ",
+                )
+
+    def test_invalid_vocab_size(self):
+        request = self._request(kv_transfer_params={"prompt_token_ids": [1]})
+        self.assertIsNone(self.chat._validate_request(request))
+        for vocab_size in (None, 0, 128.0):
+            with self.subTest(vocab_size=vocab_size):
+                self.tm.model_config.token_id_vocab_size = vocab_size
+                self._assert_rejected(request, "invalid vocabulary size")
+
+    def test_forwarded_ids_reject_media_parts(self):
+        self.tm.model_config.is_multimodal = True
+        for kind in (
+            "image_url",
+            "video_url",
+            "audio_url",
+            "input_image",
+            "input_audio",
+            "file",
+        ):
+            with self.subTest(kind=kind):
+                if kind.endswith("_url"):
+                    request = ChatCompletionRequest(
+                        messages=[
+                            {
+                                "role": "user",
+                                "content": [{"type": kind, kind: {"url": "url"}}],
+                            }
+                        ],
+                        kv_transfer_params={"prompt_token_ids": [1]},
+                    )
+                else:
+                    # Internal callers can carry unnormalized content dictionaries.
+                    request = self._request(
+                        kv_transfer_params={"prompt_token_ids": [1]}
+                    )
+                    request.messages[0].content = [{"type": kind}]
+                for image_data in (None, [], ["url"]):
+                    with self.subTest(image_data=image_data):
+                        request._input_image_data = image_data
+                        self._assert_rejected(
+                            request,
+                            "forwarded prompt_token_ids cannot be combined with media content",
+                        )
+
+    def test_multimodal_worker_accepts_text_only_forwarded_ids(self):
+        self.tm.model_config.is_multimodal = True
+        self.chat.template_manager.chat_template_name = None
+        request = self._request(kv_transfer_params={"prompt_token_ids": [3, 4, 5]})
+        with patch.object(self.chat, "_apply_jinja_template") as render:
+            self.assertIsNone(self.chat._validate_request(request))
+            adapted, _ = self.chat._convert_to_internal_request(request)
+            render.assert_not_called()
+        self.assertEqual(adapted.input_ids, [3, 4, 5])
+        self.assertIsNone(adapted.text)
+        self.tm.tokenizer.apply_chat_template.assert_not_called()
+        self.tm.tokenizer.encode.assert_not_called()
+
+    def test_ernie_adapter_sees_forwarded_ids_during_validation(self):
+        self.tm.tokenizer.convert_tokens_to_ids.return_value = [10, 11, 12]
+        _use_chat_encoding(self.chat, "ernie5_5")
+        request = ChatCompletionRequest(
+            messages=[{"role": "assistant", "content": "The answer is"}],
+            continue_final_message=True,
+            kv_transfer_params={"prompt_token_ids": [10, 11, 12]},
+        )
+        self.assertIsNone(self.chat._validate_request(request))
+        self.assertTrue(request._prompt_closed_reasoning)
+
+    def test_legacy_stops_match_for_messages_and_precomputed_ids(self):
+        ids = self.tm.tokenizer.encode.return_value
+        for template, stop_str in (
+            ("chatml", ["<|endoftext|>", "<|im_end|>"]),
+            ("phi-4-mm", "<|end|>"),
+            ("minicpmv", ("<|im_end|>", "<|endoftext|>")),
+        ):
+            self.chat.template_manager.chat_template_name = template
+            template_stops = [stop_str] if isinstance(stop_str, str) else list(stop_str)
+            for ignore_eos, stop, expected in (
+                (False, None, stop_str),
+                (False, "END", template_stops + ["END"]),
+                (False, ["END", "STOP"], template_stops + ["END", "STOP"]),
+                (True, None, []),
+                (True, "END", ["END"]),
+                (True, ["END"], ["END"]),
+            ):
+                for fields in (
+                    {},
+                    {"input_ids": ids},
+                    {"kv_transfer_params": {"prompt_token_ids": ids}},
+                ):
+                    with self.subTest(
+                        template=template,
+                        ignore_eos=ignore_eos,
+                        stop=stop,
+                        fields=fields,
+                    ):
+                        request = self._request(
+                            ignore_eos=ignore_eos, stop=stop, **fields
+                        )
+                        adapted, _ = self.chat._convert_to_internal_request(request)
+                        self.assertEqual(adapted.sampling_params["stop"], expected)
 
 
 class TestRequestChatTemplateTrustGate(CustomTestCase):

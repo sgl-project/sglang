@@ -973,6 +973,11 @@ class DocSplitOptions(BaseModel):
     max_page_tokens: Optional[int] = Field(default=None, ge=1)
 
 
+_FORWARDED_MEDIA_CONTENT_PART_TYPES = frozenset(
+    {"image_url", "input_image", "video_url", "audio_url", "input_audio", "file"}
+)
+
+
 class ChatCompletionRequest(PDRoutingFields):
     _response_parser_prefix: str = PrivateAttr(default="")
     # Set by an encoder that closed the final assistant turn's reasoning before
@@ -1028,6 +1033,9 @@ class ChatCompletionRequest(PDRoutingFields):
     # Set with ``input_ids`` by a caller that rendered them itself: the images the
     # prompt's placeholders stand for, in order.
     _input_image_data: Optional[List[Any]] = PrivateAttr(default=None)
+    _accepted_forwarded_prompt_ids: Optional[tuple[Any, Any, Any, int]] = PrivateAttr(
+        default=None
+    )
     # Whether ``tools`` are the only tools the rendered prompt shows, so a call
     # to any other tool is dropped rather than returned.
     _drops_unlisted_tool_calls: bool = PrivateAttr(default=False)
@@ -1139,6 +1147,8 @@ class ChatCompletionRequest(PDRoutingFields):
     # tokenization entirely.  Messages are still used to derive stop tokens
     # and tool_call_constraint.
     input_ids: Optional[List[int]] = None
+    # Opaque transfer metadata; trusted gateways may supply precomputed prompt_token_ids.
+    kv_transfer_params: Any = Field(default=None, exclude=True, repr=False)
 
     # For request id
     rid: Optional[Union[List[str], str]] = None
@@ -1291,6 +1301,59 @@ class ChatCompletionRequest(PDRoutingFields):
             }
 
         return values
+
+    def accept_forwarded_prompt_token_ids(self, vocab_size: int) -> None:
+        if self.kv_transfer_params is None:
+            return
+        if not isinstance(self.kv_transfer_params, dict):
+            raise ValueError("kv_transfer_params must be an object")
+        ids = self.kv_transfer_params.get("prompt_token_ids")
+        if ids is None:
+            return
+        if type(vocab_size) is not int or vocab_size <= 0:
+            raise ValueError("invalid vocabulary size")
+        if self._accepted_forwarded_prompt_ids is not None:
+            accepted_params, accepted_ids, accepted_input_ids, accepted_vocab = (
+                self._accepted_forwarded_prompt_ids
+            )
+            if (
+                accepted_params is self.kv_transfer_params
+                and accepted_ids is ids
+                and accepted_input_ids is self.input_ids
+                and accepted_vocab == vocab_size
+            ):
+                return
+        if (
+            not isinstance(ids, list)
+            or not ids
+            or not all(type(token) is int and 0 <= token < vocab_size for token in ids)
+        ):
+            raise ValueError(
+                "prompt_token_ids must be a nonempty list of in-vocabulary integers"
+            )
+        if self.input_ids is not None and self.input_ids != ids:
+            raise ValueError("input_ids and forwarded prompt_token_ids differ")
+        if any(
+            (
+                part.get("type")
+                if isinstance(part, dict)
+                else getattr(part, "type", None)
+            )
+            in _FORWARDED_MEDIA_CONTENT_PART_TYPES
+            for message in self.messages
+            if isinstance(message.content, list)
+            for part in message.content
+        ):
+            raise ValueError(
+                "forwarded prompt_token_ids cannot be combined with media content"
+            )
+        self.input_ids = list(ids)
+        self._accepted_forwarded_prompt_ids = (
+            self.kv_transfer_params,
+            ids,
+            self.input_ids,
+            vocab_size,
+        )
 
     @property
     def effective_max_tokens(self) -> Optional[int]:
@@ -1940,6 +2003,8 @@ class TokenizeRequest(BaseModel):
         extra = getattr(self, "__pydantic_extra__", None)
         if extra:
             data.update(extra)
+        # Forwarded chat IDs apply only to Chat Completions, not /v1/tokenize.
+        data.pop("kv_transfer_params", None)
         request = ChatCompletionRequest.model_validate(data)
         if self.add_generation_prompt is not None:
             request._format_add_generation_prompt = self.add_generation_prompt
