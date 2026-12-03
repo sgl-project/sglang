@@ -235,7 +235,7 @@ class Schedule(msgspec.Struct):
     ] = False
     prefill_only_disable_kv_cache: A[
         bool,
-        "Skip the physical KV cache allocation for embedding-mode prefill-only workloads. Currently only valid with --is-embedding, --chunked-prefill-size=-1, --disable-radix-cache, an FA prefill backend, and non-FP4 KV cache so the fa_skip_kv_cache path is active (no layer reads or writes the cache). Other prefill-only workloads such as scoring/MIS may benefit from this later once their attention paths stop using paged KV. Scheduler admission accounting is unchanged; per-layer K/V tensors are sized to (page_size, head_num, head_dim) placeholders so GPU memory is not wasted.",
+        "Skip KV cache allocation entirely for embedding-mode prefill-only workloads, where no layer ever reads or writes the cache. The flag is valid only for embedding engines (--is-embedding) running full-sequence prefill (--chunked-prefill-size=-1) with the prefix cache off (--disable-radix-cache), on a non-MLA (plain MHA) model without context parallelism or HiSparse, with a KV cache dtype other than FP4 or FP8. On CUDA this requires the FA prefill backend (fa3/fa4); on Ascend NPUs the ascend backend is supported. Each layer then keeps only a small placeholder instead of a full K/V pool; scheduler admission accounting is unchanged.",
     ] = False
     disable_chunked_prefix_cache: A[
         bool,

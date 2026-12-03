@@ -474,11 +474,12 @@ def handle_prefill_only_disable_kv_cache(server_args: Any) -> None:
     )
 
     prefill_backend, _ = attention_backends_of(resolved_view(server_args))
-    if prefill_backend not in ("fa3", "fa4"):
+    if prefill_backend not in ("fa3", "fa4", "ascend"):
         raise ValueError(
             "--prefill-only-disable-kv-cache currently requires the FA prefill backend "
-            f"(fa3/fa4), but got prefill backend {prefill_backend!r}. Other prefill-only "
-            "workloads and backends may be supported in a future change."
+            f"(fa3/fa4) or the Ascend NPU backend (ascend), but got prefill backend "
+            f"{prefill_backend!r}. Other prefill-only workloads and backends may be "
+            "supported in a future change."
         )
 
 

@@ -1012,7 +1012,8 @@ class KVCacheConfigurator:
                 f"runtime pool is {type(token_to_kv_pool).__name__}. This pool "
                 "family is not yet supported by --prefill-only-disable-kv-cache. "
                 "Supported configurations today: plain MHA models on CUDA with the FA "
-                "(fa3/fa4) prefill backend, --is-embedding, --chunked-prefill-size=-1, "
+                "(fa3/fa4) prefill backend or on Ascend NPU with the ascend backend, "
+                "--is-embedding, --chunked-prefill-size=-1, "
                 "--disable-radix-cache, no context-parallel attention, no HiSparse, "
                 "and --kv-cache-dtype not in {nvfp4, fp4_mx_block16}."
             )
@@ -1601,10 +1602,10 @@ class KVCacheConfigurator:
             unsupported_pool_family = "DeepSeekV4TokenToKVPool"
         elif current_platform.is_out_of_tree() and not self.mambaish_config:
             unsupported_pool_family = "out-of-tree platform KV pool"
-        elif (
-            get_exec().kernel.attention_backend == "ascend" and not self.mambaish_config
-        ):
-            unsupported_pool_family = "NPU/Ascend KV pool"
+        # NOTE: the Ascend MHA pool supports --prefill-only-disable-kv-cache
+        # (the no-op pool is selected at build time, see
+        # _build_ascend_mha_kv_pool), so it has no unsupported-pool-family
+        # entry here.
         elif self.use_mla_backend and self.is_hybrid_swa:
             unsupported_pool_family = "hybrid DSA/MLA-SWA KV pool"
         elif self.use_mla_backend and is_dsa_model:
@@ -1622,7 +1623,8 @@ class KVCacheConfigurator:
             raise RuntimeError(
                 "--prefill-only-disable-kv-cache is not supported for "
                 f"{unsupported_pool_family}. Supported configurations today: plain MHA "
-                "models on CUDA with the FA (fa3/fa4) prefill backend, --is-embedding, "
+                "models on CUDA with the FA (fa3/fa4) prefill backend or on Ascend NPU "
+                "with the ascend backend, --is-embedding, "
                 "--chunked-prefill-size=-1, --disable-radix-cache, no context-parallel "
                 "attention, no HiSparse, and --kv-cache-dtype not in {nvfp4, fp4_mx_block16}."
             )
@@ -1915,6 +1917,11 @@ class KVCacheConfigurator:
             get_exec().kernel.attention_backend == "ascend" and not self.mambaish_config
         ):
             self._reject_registered_kv_cache_dtype(pool="the Ascend KV pool")
+            if get_schedule().prefill_only_disable_kv_cache and self.use_mla_backend:
+                raise ValueError(
+                    "--prefill-only-disable-kv-cache is not supported with MLA "
+                    "models on the Ascend backend"
+                )
             if self.is_hybrid_swa:
                 token_to_kv_pool = self._build_ascend_swa_kv_pool(
                     full_max_total_num_tokens=sizes.full_max_total_num_tokens,
@@ -2549,9 +2556,16 @@ class KVCacheConfigurator:
         from sglang.srt.hardware_backend.npu.memory_pool_npu import (
             NPUMHATokenToKVPool,
         )
+        from sglang.srt.runtime_context import get_schedule
 
-        token_to_kv_pool = NPUMHATokenToKVPool(
-            max_total_num_tokens,
+        pool_cls = NPUMHATokenToKVPool
+        if get_schedule().prefill_only_disable_kv_cache:
+            from sglang.srt.mem_cache.memory_pool import NoOpMHATokenToKVPool
+
+            # prefill-only embedding runs allocate no KV cache
+            pool_cls = NoOpMHATokenToKVPool
+
+        pool_kwargs = dict(
             page_size=self.pool_page_size,
             dtype=self.kv_cache_dtype,
             head_num=self.model_config.get_num_kv_heads(
@@ -2563,7 +2577,13 @@ class KVCacheConfigurator:
             enable_memory_saver=get_exec().features.enable_memory_saver,
             start_layer=self.layer_info.start_layer,
             end_layer=self.layer_info.end_layer,
-            modelslim_cache_layout=self.modelslim_cache_layout,
+        )
+        if pool_cls is NPUMHATokenToKVPool:
+            # NPU-only kwarg; the platform-neutral no-op pool does not take it
+            pool_kwargs["modelslim_cache_layout"] = self.modelslim_cache_layout
+        token_to_kv_pool = pool_cls(
+            max_total_num_tokens,
+            **pool_kwargs,
         )
         return token_to_kv_pool
 

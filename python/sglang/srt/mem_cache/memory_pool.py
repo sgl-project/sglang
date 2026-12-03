@@ -3758,14 +3758,16 @@ class NoOpMHATokenToKVPool(MHATokenToKVPool):
                 for _ in range(self.layer_num)
             ]
 
+        # int64 instead of uint64: NPU aclnnCat does not implement DT_UINT64,
+        # and data_ptr values fit in int64.
         self.k_data_ptrs = torch.tensor(
             [x.data_ptr() for x in self.k_buffer],
-            dtype=torch.uint64,
+            dtype=torch.int64,
             device=self.device,
         )
         self.v_data_ptrs = torch.tensor(
             [x.data_ptr() for x in self.v_buffer],
-            dtype=torch.uint64,
+            dtype=torch.int64,
             device=self.device,
         )
         self.data_ptrs = torch.cat([self.k_data_ptrs, self.v_data_ptrs], dim=0)

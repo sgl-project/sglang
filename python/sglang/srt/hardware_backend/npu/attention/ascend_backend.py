@@ -368,6 +368,41 @@ class AscendAttnBackend(AttentionBackend):
         self.model_dtype = model_runner.model_config.dtype
         self.kv_cache_dtype = model_runner.kv_cache_dtype
         self.use_mla = model_runner.model_config.attention_arch == AttentionArch.MLA
+        from sglang.srt.runtime_context import get_schedule, get_model
+
+        flag_on = get_schedule().prefill_only_disable_kv_cache
+        embedding_mode = get_model().is_embedding
+        if flag_on and embedding_mode:
+            # Startup-time rejection of unsupported combinations: fail loudly
+            # here instead of failing on the first request. Chunked prefill,
+            # radix cache, context-parallel prefill and HiSparse are already
+            # rejected by validate_prefill_only_disable_kv_cache_args.
+            if self.use_mla:
+                raise ValueError(
+                    "--prefill-only-disable-kv-cache does not support MLA models "
+                    "on the Ascend backend: MLA stages K/V through the paged "
+                    "pool, which the no-op pool cannot provide. Use a GQA/MHA "
+                    "model with the ascend backend instead."
+                )
+            modelslim_cache_layout = (
+                model_runner.kv_cache_configurator.modelslim_cache_layout
+            )
+            if modelslim_cache_layout is not None:
+                raise ValueError(
+                    "--prefill-only-disable-kv-cache does not support modelslim "
+                    "quantized KV cache on the Ascend backend "
+                    f"(layout={modelslim_cache_layout.layout}): the skip path "
+                    "attends over unquantized raw K/V, so KV quantization must "
+                    "be off."
+                )
+            if get_parallel().attn_dcp_size > 1:
+                raise ValueError(
+                    "--prefill-only-disable-kv-cache does not support attention "
+                    "DCP (--attn-dcp-size > 1) on the Ascend backend."
+                )
+        self.prefill_only_skip_kv_cache = (
+            flag_on and embedding_mode and not self.use_mla
+        )
         modelslim_cache_layout = (
             model_runner.kv_cache_configurator.modelslim_cache_layout
         )
@@ -2502,6 +2537,20 @@ class AscendAttnBackend(AttentionBackend):
                 and self.attn_cp_size > 1
             )
 
+            if self.prefill_only_skip_kv_cache:
+                # prefill-only embedding runs: the KV pool is a no-op pool, so
+                # reading or writing it would be wrong. The upstream validation
+                # (validate_prefill_only_disable_kv_cache_args) guarantees a
+                # single-chunk prefill without prefix cache, which makes the
+                # raw K/V of this forward the complete K/V for every query
+                # position.
+                if k is None or v is None:
+                    raise ValueError(
+                        "--prefill-only-disable-kv-cache requires raw K/V input;"
+                        " cross-attention layers are not supported"
+                    )
+                return self._forward_extend_no_kv_cache(q, k, v, layer, forward_batch)
+
             # In cross attention layer, when there is no vision input,the values of k and v is None
             if save_kv_cache and k is not None and v is not None:
                 if is_cp_mode:
@@ -3230,6 +3279,69 @@ class AscendAttnBackend(AttentionBackend):
                     )
 
         return attn_output
+
+    def _forward_extend_no_kv_cache(self, q, k, v, layer, forward_batch):
+        """Prefill-only embedding attention over the raw K/V of this chunk.
+
+        Attends directly over the K/V computed by this forward pass, without
+        touching the (no-op) KV pool. This mirrors the FA backend's
+        fa_skip_kv_cache path and reuses the raw-K/V TND invocation pattern
+        already used elsewhere in this file.
+        """
+        if not self._can_use_tnd(layer):
+            raise ValueError(
+                "--prefill-only-disable-kv-cache on NPU requires TND-supported "
+                "head dims (qk_head_dim == v_head_dim in {128, 192, 256}, or "
+                f"qk 192 / v 128), got qk_head_dim={layer.qk_head_dim}, "
+                f"v_head_dim={layer.v_head_dim}"
+            )
+        num_token_padding = q.shape[0]
+        valid_tokens = forward_batch.global_num_token_non_padded_cpu
+        q_ = q[:valid_tokens].reshape(-1, layer.tp_q_head_num, layer.qk_head_dim)
+        k_ = k[:valid_tokens].reshape(-1, layer.tp_k_head_num, layer.qk_head_dim)
+        v_ = v[:valid_tokens].reshape(-1, layer.tp_v_head_num, layer.v_head_dim)
+        cu_seqlens = []
+        total = 0
+        max_seq_len = 0
+        for seq_len in self.forward_metadata.extend_seq_lens_cpu_int:
+            total += int(seq_len)
+            max_seq_len = max(max_seq_len, int(seq_len))
+            cu_seqlens.append(total)
+        if max_seq_len > self.fia_mask.shape[0]:
+            raise ValueError(
+                "--prefill-only-disable-kv-cache on NPU supports single-chunk "
+                f"sequences up to {self.fia_mask.shape[0]} tokens (causal mask "
+                f"limit), got {max_seq_len}"
+            )
+        attn_output, _ = torch.ops.npu.npu_fused_infer_attention_score(
+            q_,
+            k_.contiguous(),
+            v_.contiguous(),
+            num_heads=layer.tp_q_head_num,
+            num_key_value_heads=layer.tp_k_head_num,
+            input_layout="TND",
+            atten_mask=self.fia_mask,
+            sparse_mode=3,
+            actual_seq_lengths=cu_seqlens,
+            actual_seq_lengths_kv=cu_seqlens,
+            scale=layer.scaling,
+            next_tokens=0,
+        )
+        attn_output = attn_output.reshape(
+            -1, layer.tp_q_head_num, layer.v_head_dim
+        )
+        if num_token_padding != valid_tokens:
+            attn_output = torch.cat(
+                [
+                    attn_output,
+                    attn_output.new_zeros(
+                        num_token_padding - attn_output.shape[0],
+                        *attn_output.shape[1:],
+                    ),
+                ],
+                dim=0,
+            )
+        return attn_output.view(-1, layer.tp_q_head_num * layer.v_head_dim)
 
     def forward_dllm(
         self,
