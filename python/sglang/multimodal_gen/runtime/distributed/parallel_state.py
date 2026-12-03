@@ -669,6 +669,7 @@ def maybe_init_distributed_environment_and_model_parallel(
     dp_size: int = 1,
     distributed_init_method: str = "env://",
     dist_timeout: int | None = None,
+    pp_size: int = 1,
 ):
     from sglang.multimodal_gen.runtime.platforms import current_platform
 
@@ -710,6 +711,7 @@ def maybe_init_distributed_environment_and_model_parallel(
         ulysses_degree=ulysses_degree,
         ring_degree=ring_degree,
         sequence_parallel_degree=sp_size,
+        pipeline_parallel_degree=pp_size,
     )
 
 
@@ -856,6 +858,11 @@ def get_ring_ctx() -> tuple[int, int]:
     return get_ring_parallel_world_size(), get_ring_parallel_rank()
 
 
+def get_pp_group() -> GroupCoordinator:
+    assert _PP is not None, "pipeline model parallel group is not initialized"
+    return _PP
+
+
 # CFG
 def get_cfg_group() -> GroupCoordinator:
     assert _CFG is not None, (
@@ -926,10 +933,12 @@ def destroy_model_parallel() -> None:
     _clear_srt_tp_group()
     # The IPC transport keeps CUDA mappings associated with the current
     # Ulysses group. Drop them before tearing down the process groups.
+    from .device_communicators.flashinfer_ulysses import close_all
     from .device_communicators.ipc_a2a import IPC_A2A
     from .device_communicators.ipc_a2a_multi import IPC_A2A_MULTI
     from .parallel_groups import PROCESS_GROUP
 
+    close_all()
     IPC_A2A.reset()
     IPC_A2A_MULTI.reset()
 

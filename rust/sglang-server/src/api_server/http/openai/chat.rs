@@ -33,15 +33,14 @@ use sglang_processor::{
 };
 
 use super::super::auth::DeclaredRoute;
-use super::super::dp_relay::HintRoute;
 use super::completions::completion_usage;
 use super::lowered;
-use super::pd_routing::PDRoutingFields;
+use super::pd_routing::{HintRoute, PDRoutingFields};
 use super::template::{RenderedChat, render_chat};
 use super::tools::{apply_tool_constraint, chat_delta, chat_finish_reason, parse_chat_tool_calls};
 use super::{
-    AppState, ChatFormatter, ChatTemplateKwargs, collect_output, contains_media,
-    contains_non_image_media, error_payload, indexed_decode_stream, model_error, openai_error,
+    AppState, ChatFormatter, ChatTemplateKwargs, collect_output, contains_audio_or_file,
+    contains_media, error_payload, indexed_decode_stream, model_error, openai_error,
     submit_generation, unix_seconds_u32,
 };
 use crate::api_server::core::{CoreEvent, CoreOutput, OpenAiRequest};
@@ -132,17 +131,17 @@ async fn chat_completions(
             .core
             .log_openai_request(OpenAiRequest::ChatCompletion, &body, &headers);
     }
-    if let Some(message) = model_error(&request.model, &state.server_args.served_model_name) {
+    if let Some(message) = model_error(&request.model, &state.core.served_model_name().await) {
         return openai_error(StatusCode::BAD_REQUEST, message, false);
     }
     if request.messages.is_empty() {
         return openai_error(StatusCode::BAD_REQUEST, "messages cannot be empty", false);
     }
-    let images = match chat_images(
+    let (images, videos) = match chat_media(
         &request.messages,
         state.server_args.model_config.is_multimodal,
     ) {
-        Ok(images) => images,
+        Ok(media) => media,
         Err(message) => return openai_error(StatusCode::BAD_REQUEST, message, false),
     };
     if request.n == Some(0) {
@@ -204,11 +203,7 @@ async fn chat_completions(
 
     // Python's chat-layer facts for the served template, and whether the
     // reply starts in reasoning, as Python decides it from the request.
-    let chat_model = state
-        .chat_formatter
-        .as_ref()
-        .map(ChatModel::for_formatter)
-        .unwrap_or_default();
+    let chat_model = served_chat_model(state.chat_formatter.as_ref(), &state.server_args);
     let force_reasoning = chat_model.request_thinking(
         reasoning_parser.as_deref(),
         &raw,
@@ -327,7 +322,7 @@ async fn chat_completions(
         let native = GenerateRequest {
             rid: rid.clone(),
             chat_prompt: Some(choice_prompt),
-            sampling_params: sampling.clone(),
+            sampling_params: sampling.for_sample(index),
             stream,
             return_logprob: want_logprobs,
             logprob_start_len: -1,
@@ -341,9 +336,10 @@ async fn chat_completions(
             // Python's thinking mode: the grammar starts after the reasoning,
             // which the scheduler also counts.
             require_reasoning: reasoning_options.force_reasoning == Some(true),
-            mm: (!images.is_empty()).then(|| {
+            mm: (!images.is_empty() || !videos.is_empty()).then(|| {
                 Box::new(MmData {
                     image_data: images.clone(),
+                    video_data: videos.clone(),
                     ..Default::default()
                 })
             }),
@@ -400,22 +396,28 @@ async fn chat_completions(
     }
 }
 
-/// The chat's images for the multimodal pipeline, in the order Python's
-/// `process_content_for_template_format` collects them, or why the request is
-/// refused: only a multimodal model takes media, and only images so far.
-fn chat_images<T: serde::Serialize>(
+/// The chat's images and videos for the multimodal pipeline, each in the
+/// order Python's `process_content_for_template_format` collects them, or why
+/// the request is refused: only a multimodal model takes media, and no audio
+/// or file parts.
+fn chat_media<T: serde::Serialize>(
     messages: &T,
     is_multimodal: bool,
-) -> Result<Vec<MmItem>, String> {
+) -> Result<(Vec<MmItem>, Vec<MmItem>), String> {
     let messages = serde_json::to_value(messages).unwrap_or_default();
     if !contains_media(&messages) {
-        return Ok(Vec::new());
+        return Ok((Vec::new(), Vec::new()));
     }
-    if !is_multimodal || contains_non_image_media(&messages) {
+    if !is_multimodal {
         return Err("image, audio, video, and file message content is not supported".into());
     }
+    if contains_audio_or_file(&messages) {
+        return Err("audio and file message content is not supported".into());
+    }
+    let source = |urls: Vec<String>| urls.into_iter().map(MmItem::Source).collect();
     let images = sglang_processor::extract_images(&messages)?;
-    Ok(images.into_iter().map(MmItem::Source).collect())
+    let videos = sglang_processor::extract_videos(&messages)?;
+    Ok((source(images), source(videos)))
 }
 
 /// Render the chat template for an OpenAI request, mapping a missing
@@ -425,32 +427,39 @@ pub(super) async fn prepare_chat_request(
     body: Value,
     mut request: CreateChatCompletionRequest,
 ) -> Result<(CreateChatCompletionRequest, RenderedChat), Response> {
-    let Some(formatter) = state.chat_formatter.clone() else {
+    let Some(formatter) = state.chat_formatter.as_ref() else {
         return Err(openai_error(
             StatusCode::BAD_REQUEST,
             "this model has no usable chat template",
             false,
         ));
     };
+    let rendered = prepare_chat_prompt(
+        formatter,
+        body,
+        &mut request,
+        &state.server_args.default_chat_template_kwargs,
+    )
+    .map_err(|message| openai_error(StatusCode::BAD_REQUEST, message, false))?;
+    Ok((request, rendered))
+}
+
+/// Merge the template's stops into `request` and render its prompt from the
+/// raw `body` (whose `chat_template_kwargs` the renderer reads); the
+/// chat-shaped frontends (OpenAI, Anthropic) share this step.
+pub(crate) fn prepare_chat_prompt(
+    formatter: &ChatFormatter,
+    body: Value,
+    request: &mut CreateChatCompletionRequest,
+    defaults: &super::ChatTemplateKwargs,
+) -> Result<RenderedChat, String> {
     // Template stops first, then the request's own — Python
     // `_apply_conversation_template` (`conv.stop_str` + `request.stop`). A
     // token-id stop cannot be merged into the string list (Python has no such
     // field), so it is kept alone.
-    merge_template_stops(&mut request, &formatter);
-    let rendered = render_chat(
-        &formatter,
-        body,
-        &request,
-        &state.server_args.default_chat_template_kwargs,
-    )
-    .map_err(|error| {
-        openai_error(
-            StatusCode::BAD_REQUEST,
-            format!("chat template render failed: {error}"),
-            false,
-        )
-    })?;
-    Ok((request, rendered))
+    merge_template_stops(request, formatter);
+    render_chat(formatter, body, request, defaults)
+        .map_err(|error| format!("chat template render failed: {error}"))
 }
 
 /// Python `_validate_media_content`'s test for a text-only model: a message
@@ -475,7 +484,7 @@ fn has_media_part(messages: &Value) -> bool {
 /// handler: endpoint defaults → tool-choice validation + constraint → clamp.
 /// The tool-choice checks run regardless of whether a parser is configured
 /// (see `apply_tool_constraint`).
-pub(super) fn chat_sampling(
+pub(crate) fn chat_sampling(
     request: &CreateChatCompletionRequest,
     defaults: SamplingDefaults,
     parser: Option<&str>,
@@ -531,7 +540,7 @@ fn merge_template_stops(request: &mut CreateChatCompletionRequest, formatter: &C
 /// `to_sampling_params` priority: user value > model generation_config (when
 /// `--sampling-defaults model`) > OpenAI terminal default
 /// (`_DEFAULT_SAMPLING_PARAMS`: chat uses 1.0/1.0).
-pub(super) struct SamplingDefaults {
+pub(crate) struct SamplingDefaults {
     /// Model defaults; `None` when the model config doesn't set them or when
     /// `--sampling-defaults openai` (the Python dump is then empty).
     temperature: Option<f64>,
@@ -543,10 +552,17 @@ pub(super) struct SamplingDefaults {
 
 impl SamplingDefaults {
     /// `protocol.py` chat `_DEFAULT_SAMPLING_PARAMS`: temperature 1.0, top_p 1.0.
-    pub(super) const CHAT: SamplingDefaults = SamplingDefaults {
+    pub(crate) const CHAT: SamplingDefaults = SamplingDefaults {
         temperature: None,
         top_p: None,
         fallback_temperature: 1.0,
+        fallback_top_p: 1.0,
+    };
+    /// Python's `ResponsesRequest._DEFAULT_SAMPLING_PARAMS`: 0.7 / 1.0.
+    pub(crate) const RESPONSES: SamplingDefaults = SamplingDefaults {
+        temperature: None,
+        top_p: None,
+        fallback_temperature: 0.7,
         fallback_top_p: 1.0,
     };
     /// The resolved model defaults (empty in `--sampling-defaults openai`
@@ -616,7 +632,7 @@ pub(super) fn chat_sampling_params(
 }
 
 /// How a choice's output is parsed.
-pub(super) enum OutputParsing {
+pub(crate) enum OutputParsing {
     /// `--reasoning-parser`, and `--tool-call-parser` over the request's tools,
     /// over the output text.
     Text {
@@ -642,6 +658,40 @@ pub(super) async fn unary_chat(
     service_tier: Option<ChatServiceTier>,
     cache_report: bool,
 ) -> Response {
+    match unary_chat_response(
+        submitted,
+        response_id,
+        model,
+        created,
+        want_logprobs,
+        parsing,
+        prompt_stub_tokens,
+        parallel_tool_calls,
+        service_tier,
+        cache_report,
+    )
+    .await
+    {
+        Ok(response) => Json(response).into_response(),
+        Err((status, message)) => openai_error(status, message, false),
+    }
+}
+
+/// The unary chat completion as a value, for the frontends that re-shape it
+/// (Anthropic) as well as the OpenAI route.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn unary_chat_response(
+    submitted: Vec<(usize, CoreCall)>,
+    response_id: String,
+    model: String,
+    created: u32,
+    want_logprobs: bool,
+    parsing: OutputParsing,
+    prompt_stub_tokens: u32,
+    parallel_tool_calls: bool,
+    service_tier: Option<ChatServiceTier>,
+    cache_report: bool,
+) -> Result<CreateChatCompletionResponse, (StatusCode, String)> {
     let mut choices = Vec::with_capacity(submitted.len());
     let mut prompt_tokens = 0;
     let mut cached_tokens = 0;
@@ -649,12 +699,7 @@ pub(super) async fn unary_chat(
     let mut reasoning_tokens = 0u64;
 
     for (index, call) in submitted {
-        let output = match collect_output(call).await {
-            Ok(output) => output,
-            Err((status, message)) => {
-                return openai_error(status, message, false);
-            }
-        };
+        let output = collect_output(call).await?;
 
         if prompt_tokens == 0 {
             prompt_tokens = output.prompt_tokens.saturating_sub(prompt_stub_tokens);
@@ -683,6 +728,7 @@ pub(super) async fn unary_chat(
                             name: call.name,
                             arguments: call.arguments,
                         },
+                        custom: None,
                     })
                     .collect();
                 // `parse_chat_response`: calls turn only a stop into `tool_calls`.
@@ -741,7 +787,7 @@ pub(super) async fn unary_chat(
         });
     }
 
-    Json(CreateChatCompletionResponse {
+    Ok(CreateChatCompletionResponse {
         id: response_id,
         choices,
         created,
@@ -756,11 +802,10 @@ pub(super) async fn unary_chat(
             cache_report.then_some(cached_tokens),
         )),
     })
-    .into_response()
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(super) fn chat_event_stream(
+pub(crate) fn chat_event_stream(
     submitted: Vec<(usize, CoreCall)>,
     response_id: String,
     model: String,
@@ -1087,6 +1132,7 @@ fn deepseek_choices(
                 name: call.name,
                 arguments: Some(call.arguments),
             }),
+            custom: None,
         };
         choice(chat_delta(None, None, Some(vec![call]), None), None);
     }
@@ -1168,6 +1214,7 @@ pub(super) fn chat_logprobs(extras: Option<&ChunkExtras>) -> ChatChoiceLogprobs 
                     bytes: Some(text.as_bytes().to_vec()),
                     token: text,
                     logprob,
+                    token_id: None,
                 }
             })
             .collect();
@@ -1186,17 +1233,37 @@ pub(super) fn chat_logprobs(extras: Option<&ChunkExtras>) -> ChatChoiceLogprobs 
     }
 }
 
+/// Python's chat-layer facts for the served template and checkpoint.
+pub(crate) fn served_chat_model(
+    formatter: Option<&super::ChatFormatter>,
+    server_args: &ServerArgs,
+) -> ChatModel {
+    ChatModel {
+        model_type: server_args.model_config.model_type.clone(),
+        ..formatter.map(ChatModel::for_formatter).unwrap_or_default()
+    }
+}
+
+/// V4, GLM-5.3 and Qwen3.8 prefill `<think>` (Qwen3.8 with a newline) when
+/// thinking, so the generated stream has no opening marker.
+pub(crate) fn starts_in_reasoning(reasoning_parser: Option<&str>, prompt: &str) -> bool {
+    matches!(
+        reasoning_parser,
+        Some("deepseek-v4" | "deepseek_v4" | "deepseekv4" | "glm45" | "qwen3")
+    ) && prompt.trim_end_matches('\n').ends_with("<think>")
+}
+
 #[cfg(test)]
 mod tests {
     use std::sync::Arc;
 
     use super::super::ChatFormatter;
     use super::super::test_utils::{
-        answering_app_state_with, answering_app_state_with_item, body_json, chat_submitted, chunk,
-        post_json, with_cached_tokens,
+        GEMMA4_MARKED, GEMMA4_STRIPPED, answering_app_state_with, answering_app_state_with_item,
+        body_json, chat_submitted, chunk, gemma4_marker_state, post_json, with_cached_tokens,
     };
     use super::{
-        OutputParsing, SamplingDefaults, chat_event_stream, chat_images, chat_logprobs,
+        OutputParsing, SamplingDefaults, chat_event_stream, chat_logprobs, chat_media,
         chat_sampling_params, merge_template_stops, unary_chat,
     };
     use crate::message::config::{DefaultSamplingParams, ServerArgs};
@@ -1216,33 +1283,46 @@ mod tests {
         .unwrap()
     }
 
-    /// Images ride along in Python's order; other media, or any media for a
-    /// text-only model, is refused.
+    /// Images and videos each ride along in Python's order; audio or file
+    /// parts, or any media for a text-only model, are refused.
     #[test]
-    fn chat_images_follow_python_and_refuse_other_media() {
+    fn chat_media_follow_python_and_refuse_other_media() {
         let image = |url: &str| serde_json::json!({"type": "image_url", "image_url": {"url": url}});
+        let video = |url: &str| serde_json::json!({"type": "video_url", "video_url": {"url": url}});
         let messages = serde_json::json!([
-            {"role": "user", "content": [image("a"), {"type": "text", "text": "x"}]},
+            {"role": "user", "content": [image("a"), video("v1"), {"type": "text", "text": "x"}]},
             {"role": "user", "content": "plain"},
-            {"role": "user", "content": [image("b")]},
+            {"role": "user", "content": [video("v2"), image("b")]},
         ]);
-        let urls: Vec<String> = chat_images(&messages, true)
-            .unwrap()
-            .into_iter()
-            .map(|item| item.source().unwrap().to_owned())
-            .collect();
-        assert_eq!(urls, ["a", "b"]);
-        assert!(chat_images(&messages, false).is_err());
-        let video = serde_json::json!([{"role": "user", "content": [
-            {"type": "video_url", "video_url": {"url": "v"}}
+        let urls = |items: Vec<crate::MmItem>| -> Vec<String> {
+            items
+                .into_iter()
+                .map(|item| item.source().unwrap().to_owned())
+                .collect()
+        };
+        let (images, videos) = chat_media(&messages, true).unwrap();
+        assert_eq!(
+            (urls(images), urls(videos)),
+            (
+                vec!["a".to_owned(), "b".into()],
+                vec!["v1".to_owned(), "v2".into()]
+            )
+        );
+        assert!(chat_media(&messages, false).is_err());
+        let audio = serde_json::json!([{"role": "user", "content": [
+            {"type": "audio_url", "audio_url": {"url": "s"}}
         ]}]);
-        assert!(chat_images(&video, true).is_err());
+        assert!(chat_media(&audio, true).is_err());
         let text = serde_json::json!([{"role": "user", "content": "plain"}]);
-        assert!(chat_images(&text, false).unwrap().is_empty());
-        let no_url = serde_json::json!([{"role": "user", "content": [
-            {"type": "image_url", "image_url": null, "uuid": "cached"}
-        ]}]);
-        assert!(chat_images(&no_url, true).is_err());
+        let (images, videos) = chat_media(&text, false).unwrap();
+        assert!(images.is_empty() && videos.is_empty());
+        for part in [
+            serde_json::json!({"type": "image_url", "image_url": null, "uuid": "cached"}),
+            serde_json::json!({"type": "video_url", "video_url": {}}),
+        ] {
+            let no_url = serde_json::json!([{"role": "user", "content": [part]}]);
+            assert!(chat_media(&no_url, true).is_err(), "{no_url}");
+        }
     }
 
     /// Python `to_sampling_params` priority: user value > model generation
@@ -1463,6 +1543,101 @@ mod tests {
         let app = super::routes().with_state(state);
         let response = post_json(app, "/v1/chat/completions", body).await;
         body_json(response).await["choices"][0]["message"].clone()
+    }
+
+    /// Dropping Gemma 4's channel markers makes reasoning indistinguishable from content.
+    #[tokio::test]
+    async fn gemma4_chat_keeps_reasoning_markers() {
+        for (model_type, parser, stream, expected_content) in [
+            ("gemma4", Some("gemma4"), false, "The answer is 4."),
+            ("gemma4", Some("gemma4"), true, "The answer is 4."),
+            ("gemma4_unified", None, false, GEMMA4_MARKED),
+            ("llama", None, false, GEMMA4_STRIPPED),
+        ] {
+            let state = gemma4_marker_state(model_type, parser, move |generate| {
+                assert_eq!(generate.chat_prompt.is_some(), parser.is_some());
+            });
+            let response = post_json(
+                super::routes().with_state(state),
+                "/v1/chat/completions",
+                serde_json::json!({
+                    "model": "model", "stream": stream, "skip_special_tokens": true,
+                    "messages": [{"role": "user", "content": "What is 2 + 2?"}],
+                }),
+            )
+            .await;
+            assert_eq!(response.status(), StatusCode::OK);
+            if stream {
+                let bytes = axum::body::to_bytes(response.into_body(), 65536)
+                    .await
+                    .unwrap();
+                let frames: Vec<serde_json::Value> = std::str::from_utf8(&bytes)
+                    .unwrap()
+                    .lines()
+                    .filter_map(|line| line.strip_prefix("data: "))
+                    .filter(|data| *data != "[DONE]")
+                    .map(|data| serde_json::from_str(data).unwrap())
+                    .collect();
+                let field = |name: &str| -> String {
+                    frames
+                        .iter()
+                        .filter_map(|frame| frame["choices"][0]["delta"][name].as_str())
+                        .collect()
+                };
+                assert_eq!(field("reasoning_content"), "Check the calculation.");
+                assert_eq!(field("content"), expected_content);
+            } else {
+                let body = body_json(response).await;
+                let message = &body["choices"][0]["message"];
+                assert_eq!(message["content"], expected_content, "{model_type}: {body}");
+                if parser.is_some() {
+                    assert_eq!(message["reasoning_content"], "Check the calculation.");
+                }
+            }
+        }
+    }
+
+    /// gRPC Responses renders and submits on its own, so it must keep Gemma 4's
+    /// markers as the chat route does for its reasoning parser to split them.
+    #[tokio::test]
+    async fn gemma4_grpc_responses_keeps_reasoning_markers() {
+        use crate::api_server::responses::Responses;
+        use sglang_api_types::api::v1 as api;
+
+        for (model_type, reasoning, answer) in [
+            ("gemma4", Some("Check the calculation."), "The answer is 4."),
+            ("llama", None, GEMMA4_STRIPPED),
+        ] {
+            let state = gemma4_marker_state(model_type, Some("gemma4"), |_| {});
+            let adapter = Responses {
+                core: &state.core,
+                chat_formatter: state.chat_formatter.as_ref(),
+                server_args: &state.server_args,
+            };
+            let request = api::OpenAiResponsesRequest {
+                model: Some("model".into()),
+                input: Some(r#""What is 2 + 2?""#.into()),
+                ..Default::default()
+            };
+            let response = adapter.create(&request).await.unwrap();
+            let output = response["output"].as_array().unwrap();
+            let text_of = |kind: &str| {
+                output
+                    .iter()
+                    .find(|item| item["type"] == kind)
+                    .map(|item| item["content"][0]["text"].as_str().unwrap().to_owned())
+            };
+            assert_eq!(
+                text_of("reasoning").as_deref(),
+                reasoning,
+                "{model_type}: {response}"
+            );
+            assert_eq!(
+                text_of("message").as_deref(),
+                Some(answer),
+                "{model_type}: {response}"
+            );
+        }
     }
 
     /// The DeepSeek-V4.1 checkpoint the processor's `openai_parity` fixture

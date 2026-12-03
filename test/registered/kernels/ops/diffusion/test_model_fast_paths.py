@@ -173,7 +173,7 @@ from sglang.test.test_utils import CustomTestCase
 
 register_cuda_ci(est_time=140, stage="base-b-kernel-unit", runner_config="1-gpu-large")
 # backend-specific: preserve ROCm eager fallback coverage for CUDA-only fusions.
-register_amd_ci(est_time=8, suite="nightly-kernel-test-1-gpu-amd", nightly=True)
+register_amd_ci(est_time=8, stage="base-a-jit-kernel-unit", runner_config="amd")
 
 pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
 
@@ -1545,6 +1545,34 @@ def test_qwen_vae_decoder_install_is_gated_and_close() -> None:
 
 
 @torch.no_grad()
+def test_flux2_decoder_conv_keeps_hooks_and_gradients():
+    from diffusers.models.resnet import ResnetBlock2D
+
+    gate = vae_opt.VaeFastPathGate()
+    block = ResnetBlock2D(in_channels=32, out_channels=64, temb_channels=None)
+    block = block.to("cuda", torch.bfloat16, memory_format=torch.channels_last).eval()
+    vae_opt._install_norm_silu(block, ResnetBlock2D, gate, vectorize_conv_bias=True)
+    x = torch.randn(1, 32, 13, 17, device="cuda", dtype=torch.bfloat16).contiguous(
+        memory_format=torch.channels_last
+    )
+    for enabled in (False, True):
+        gate.enabled = enabled
+        reference = ResnetBlock2D.forward(block, x, None)
+        assert torch.equal(block(x, None), reference)
+    for conv in (block.conv2, block.conv_shortcut):
+        with conv.register_forward_hook(lambda module, args, output: output.neg()):
+            hooked = ResnetBlock2D.forward(block, x, None)
+            assert not torch.equal(hooked, reference)
+            assert torch.equal(block(x, None), hooked)
+    with torch.enable_grad():
+        grad_input = torch.autograd.grad(block(x.requires_grad_(), None).sum(), x)[0]
+        reference_grad = torch.autograd.grad(
+            ResnetBlock2D.forward(block, x, None).sum(), x
+        )[0]
+        assert torch.equal(grad_input, reference_grad)
+
+
+@torch.no_grad()
 def test_flux2_vae_fast_path():
     torch.manual_seed(0)
     gate = vae_opt.VaeFastPathGate()
@@ -2695,8 +2723,9 @@ def test_wan_text_kv_lives_for_one_loop_of_one_request():
 @pytest.mark.parametrize("mode", ["fused", "strided", "fp32", "mismatch"])
 def test_hidream_rope_dispatch_and_fallback(monkeypatch, mode):
     """Preserve GQA and batch-specific tables, including the native fallback."""
-    from types import SimpleNamespace
-
+    from sglang.multimodal_gen.configs.models.dits.hidream_o1_image import (
+        HiDreamO1ImageArchConfig,
+    )
     from sglang.multimodal_gen.runtime.models.dits import hidream_o1_image as hidream
 
     gate = BitExactFusionGate("HiDream RoPE test")
@@ -2710,23 +2739,24 @@ def test_hidream_rope_dispatch_and_fallback(monkeypatch, mode):
     captured = []
 
     def attention(q, k, v, *, attn_mask):
+        assert attn_mask is mask
         captured.append((q, k, v))
         return q
 
     # Run the real attention forward; isolate its RoPE from projection weights
     # and SDPA so a Q/K rounding mismatch cannot disappear in a later cast.
-    layer = SimpleNamespace(
-        num_heads=8,
-        num_kv_heads=2,
-        head_dim=128,
-        q_size=8 * 128,
-        kv_size=2 * 128,
-        qkv_proj=lambda x: (x, None),
-        q_norm=norm,
-        k_norm=norm,
-        attn=attention,
-        o_proj=lambda x: (x, None),
+    def projection(**kwargs):
+        return lambda x: (x, None)
+
+    monkeypatch.setattr(hidream, "get_tp_world_size", lambda: 1)
+    monkeypatch.setattr(hidream, "QKVParallelLinear", projection)
+    monkeypatch.setattr(hidream, "RowParallelLinear", projection)
+    monkeypatch.setattr(hidream, "RMSNorm", lambda *args, **kwargs: norm)
+    monkeypatch.setattr(hidream, "LocalAttention", lambda **kwargs: attention)
+    config = HiDreamO1ImageArchConfig(
+        hidden_size=8 * 128, num_attention_heads=8, num_key_value_heads=2
     )
+    layer = hidream.HiDreamO1Attention(config, supported_attention_backends=set())
     fused = MagicMock(
         side_effect=(
             (lambda x, cos, sin: torch.zeros_like(x))
@@ -2745,7 +2775,8 @@ def test_hidream_rope_dispatch_and_fallback(monkeypatch, mode):
             cos.unsqueeze(2),
             sin.unsqueeze(2),
         )
-        hidream.HiDreamO1Attention.forward(layer, x, cos, sin, mask)
+        output = layer(x, cos, sin, mask)
+        assert torch.equal(output, expected_q.reshape(2, 17, -1))
         actual_q, actual_k, actual_v = captured[-1]
         assert torch.equal(actual_q, expected_q) and torch.equal(actual_k, expected_k)
         assert torch.equal(actual_v, v.reshape(2, 17, 2, 128))

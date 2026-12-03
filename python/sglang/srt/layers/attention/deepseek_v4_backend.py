@@ -93,6 +93,7 @@ from sglang.srt.layers.attention.dsv4.v41_indexer import (
     DecodeInputs,
     PrefillInputs,
     RowShard,
+    TopKSelector,
     make_candidate_indexer,
     make_full_topk_indexer,
 )
@@ -1356,7 +1357,6 @@ class DeepseekV4AttnBackend(
         self.encoder_replay = False
         self.encoder_row_floor = None
         self.device = torch.device(model_runner.device)
-        self.max_context_len = model_runner.model_config.context_len
         head_dim = model_runner.model_config.head_dim
         assert head_dim == 512, (
             "DSV4 MQA head_dim = qk_nope_head_dim(448) + qk_rope_head_dim(64) = 512"
@@ -1395,12 +1395,17 @@ class DeepseekV4AttnBackend(
         self.has_c128: bool = 128 in self.present_ratios
         cfg = model_runner.model_config.hf_text_config
         self.is_dsv41: bool = getattr(cfg, "model_type", None) == "deepseek_v41"
+        self.dsa_topk_backend: DSATopKBackend = DSATopKBackend.resolve(model_runner)
+        low_ratio_topk_selector = TopKSelector(
+            self.dsa_topk_backend, device=self.device
+        )
         self.prefill_candidates, self.decode_candidates = make_candidate_indexer(
             token_to_kv_pool=self.token_to_kv_pool,
             req_to_token=self.req_to_token,
             page_size=self.page_size,
             candidate_topk_blocks=getattr(cfg, "candidate_topk_blocks", 0),
             candidate_block_size=getattr(cfg, "candidate_block_size", 0),
+            selector=low_ratio_topk_selector,
         )
         self.index_topk = getattr(cfg, "index_topk", DEFAULT_INDEX_TOPK)
         self.full_topk_indexer = make_full_topk_indexer(
@@ -1408,8 +1413,9 @@ class DeepseekV4AttnBackend(
             req_to_token=self.req_to_token,
             index_heads=int(cfg.index_n_heads),
             index_topk=self.index_topk,
+            selector=low_ratio_topk_selector,
         )
-        self.MAX_SEQ_LEN_FOR_CAPTURE = self.req_to_token.shape[1]
+        self.max_kv_len = self.req_to_token_pool.row_width
 
         assert isinstance(self.token_to_kv_pool, DeepSeekV4TokenToKVPool)
 
@@ -1432,13 +1438,12 @@ class DeepseekV4AttnBackend(
         self._bcg_tail_num_token_non_padded: Optional[torch.Tensor] = None
         # Prefill CUDA graph source projection buffers per ratio, newest first.
         self._source_proj_bufs: Dict[int, list] = {}
-        self.dsa_topk_backend: DSATopKBackend = DSATopKBackend.resolve(model_runner)
         self.dsv4_prefill_backend = getattr(kernel, "dsv4_prefill_backend", "auto")
         self._cutedsl_h16_c128_combined_topk: Optional[int] = None
         if self.dsv4_prefill_backend == DSV4_CUTEDSL_H16_PREFILL_BACKEND:
             self._cutedsl_h16_c128_combined_topk = (
                 _validate_dsv4_cutedsl_h16_combined_topk(
-                    self.max_context_len,
+                    model_runner.model_config.context_len,
                     self.index_topk,
                 )
             )
@@ -1676,7 +1681,10 @@ class DeepseekV4AttnBackend(
             # The SM120 FP4 kernel schedules split_kv=128, while the generic
             # JIT metadata planner encodes split_kv=256.
             force_deep_gemm_metadata=(
-                self.enable_deepseek_v4_fp4_indexer and get_platform().is_sm120
+                # The c1/c2 full top-k always calls this kernel;
+                # SGLANG_FP8_PAGED_MQA_LOGITS_TORCH (on for SM120) drops its schedule.
+                (self.enable_deepseek_v4_fp4_indexer or compress_ratio in (1, 2))
+                and get_platform().is_sm120
             ),
             use_prefill_cuda_graph=use_prefill_cuda_graph,
             compress_ratio=compress_ratio,
@@ -2429,7 +2437,7 @@ class DeepseekV4AttnBackend(
             req_to_token=self.req_to_token,
             req_pool_indices_repeated=req_pool_indices_repeated,
             seq_lens_casual=seq_lens_casual,
-            max_seq_len=self.MAX_SEQ_LEN_FOR_CAPTURE,
+            max_seq_len=self.max_kv_len,
             out_loc=out_cache_loc,
             need_compress=True,
             num_groups=bs,
@@ -2499,7 +2507,7 @@ class DeepseekV4AttnBackend(
             req_to_token=self.req_to_token,
             req_pool_indices_repeated=req_pool_indices,
             seq_lens_casual=seq_lens,
-            max_seq_len=self.MAX_SEQ_LEN_FOR_CAPTURE,
+            max_seq_len=self.max_kv_len,
             out_loc=out_cache_loc,
             need_compress=True,
         )
@@ -2850,7 +2858,7 @@ class DeepseekV4AttnBackend(
 
         seq_lens = seq_lens[:bs]
         req_pool_indices = req_pool_indices[:bs]
-        chosen_max_seq_len = self.MAX_SEQ_LEN_FOR_CAPTURE
+        chosen_max_seq_len = self.max_kv_len
         if seq_lens_cpu is not None:
             seq_lens_cpu = seq_lens_cpu[:bs]
             actual_max_seq_len = seq_lens_cpu.max().item()
@@ -3009,12 +3017,14 @@ class DeepseekV4AttnBackend(
             return
 
         # Prefill CP lays out its own padding (cp_metadata).
-        real_num_tokens = (
-            padded_extend_real_tokens(forward_batch.positions.shape[0], forward_batch)
-            if _get_logical_forward_mode(forward_batch).is_prefill()
-            and not is_cp_active(forward_batch)
-            else None
-        )
+        real_num_tokens = None
+        if logical_forward_mode.is_prefill() and not is_cp_active(forward_batch):
+            # TBO pads the model inputs after splitting, while the child's batch
+            # positions keep their unpadded extent. Attention must trim those rows too.
+            num_tokens = forward_batch.tbo_padded_len
+            if num_tokens is None:
+                num_tokens = forward_batch.positions.shape[0]
+            real_num_tokens = padded_extend_real_tokens(num_tokens, forward_batch)
         with (
             real_rows_scope(forward_batch, real_num_tokens)
             if real_num_tokens is not None
@@ -3259,7 +3269,7 @@ class DeepseekV4AttnBackend(
         elif seq_lens_cpu is not None:
             max_seq_len = int(seq_lens_cpu.max().item())
         else:
-            max_seq_len = self.MAX_SEQ_LEN_FOR_CAPTURE
+            max_seq_len = self.max_kv_len
         verify_bs = _get_target_verify_bs(forward_batch)
         online_c128_state_slot_offset = self.online_c128_mtp.prepare_forward(
             logical_forward_mode,
@@ -3399,7 +3409,7 @@ class DeepseekV4AttnBackend(
             seq_lens_cpu = forward_batch.seq_lens_cpu
             if seq_lens_cpu is not None and len(seq_lens_cpu) > 0:
                 return int(seq_lens_cpu.max().item())
-        max_seq_len = forward_batch.max_seq_len_override or self.MAX_SEQ_LEN_FOR_CAPTURE
+        max_seq_len = forward_batch.max_seq_len_override or self.max_kv_len
         if self.low_ratios == (1, 2):
             graph_context_limit = self._prefill_graph_seq_limit()
             if graph_context_limit is not None:
@@ -3535,7 +3545,7 @@ class DeepseekV4AttnBackend(
             is_draft_runner=self.is_draft_runner,
             skip_prefill=False,
             max_bs=max_bs,
-            max_context_len=self.max_context_len,
+            max_kv_len=self.max_kv_len,
             num_draft_tokens=self.speculative_num_draft_tokens,
             device=self.device,
             is_read=False,

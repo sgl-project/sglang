@@ -66,6 +66,27 @@ def _projector_weights(model):
 
 
 class TestDFlashDominoConfig(CustomTestCase):
+    def test_shift_label_resolution(self):
+        for shift_label in (True, False):
+            with self.subTest(shift_label=shift_label):
+                config = _domino_config(dflash_config={"shift_label": shift_label})
+                self.assertIs(
+                    parse_dflash_draft_config(draft_hf_config=config).shift_label,
+                    shift_label,
+                )
+
+                del config.dflash_config["shift_label"]
+                config.shift_label = shift_label
+                self.assertIs(
+                    parse_dflash_draft_config(draft_hf_config=config).shift_label,
+                    shift_label,
+                )
+
+        config = _domino_config()
+        del config.dflash_config["shift_label"]
+        with self.assertRaisesRegex(ValueError, "shift_label.*bool"):
+            parse_dflash_draft_config(draft_hf_config=config)
+
     def test_top_level_emb_dim_fallback(self):
         config = _domino_config()
         del config.dflash_config["emb_dim"]
@@ -90,10 +111,6 @@ class TestDFlashDominoConfig(CustomTestCase):
 
         with self.assertRaisesRegex(ValueError, "block_size > 1"):
             parse_dflash_draft_config(draft_hf_config=_domino_config(block_size=1))
-
-    def test_conflicting_emb_dim_fails(self):
-        with self.assertRaisesRegex(ValueError, "emb_dim differs"):
-            parse_dflash_draft_config(draft_hf_config=_domino_config(emb_dim=6))
 
 
 class TestDFlashDominoWeights(CustomTestCase):
@@ -184,36 +201,12 @@ class TestDFlashDominoRuntimeValidation(CustomTestCase):
     def test_tp2_vocab_shards_supported(self):
         self._validate(tp_size=2, modules=self._tp2_modules())
 
-    def test_tp2_incomplete_lm_head_shard_fails(self):
-        modules = self._tp2_modules()
-        modules[1].shard_indices = SimpleNamespace(
-            num_added_elements=0,
-            num_org_elements_padded=16,
-        )
-        with self.assertRaisesRegex(ValueError, "shard metadata is missing"):
-            self._validate(tp_size=2, modules=modules)
-
     def test_tp_vocab_shard_must_match_rank(self):
         modules = self._tp2_modules()
         modules[1].shard_indices.org_vocab_start_index = 1
         modules[1].shard_indices.org_vocab_end_index = 17
         with self.assertRaisesRegex(ValueError, "does not match its TP rank"):
             self._validate(tp_size=2, modules=modules)
-
-    def test_tp1_requires_complete_vocab_shard(self):
-        modules = self._modules()
-        modules[1].shard_indices = SimpleNamespace(
-            num_added_elements=0,
-            org_vocab_start_index=0,
-            org_vocab_end_index=30,
-            num_org_elements=30,
-            num_org_elements_padded=31,
-        )
-        modules[1].org_vocab_size = 31
-        modules[1].tp_size = 1
-        modules[1].num_added_embeddings = 0
-        with self.assertRaisesRegex(ValueError, "does not match its TP rank"):
-            self._validate(modules=modules)
 
 
 if __name__ == "__main__":

@@ -1,12 +1,12 @@
 # Copied and adapted from: https://github.com/hao-ai-lab/FastVideo
 
-import base64
 import contextlib
 import io
 import os
 import time
 from typing import List, Optional
 
+import pybase64
 from fastapi import (
     APIRouter,
     File,
@@ -17,7 +17,7 @@ from fastapi import (
     Request,
     UploadFile,
 )
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, Response
 from PIL import Image
 from pydantic import Json
 
@@ -59,6 +59,7 @@ from sglang.multimodal_gen.runtime.pipelines_core.schedule_batch import OutputBa
 from sglang.multimodal_gen.runtime.scheduler_client import async_scheduler_client
 from sglang.multimodal_gen.runtime.server_args import get_global_server_args
 from sglang.srt.observability.trace import extract_trace_headers
+from sglang.srt.utils.json_response import orjson_response
 
 router = APIRouter(prefix="/v1/images", tags=["images"])
 
@@ -76,8 +77,22 @@ def _resolve_image_output_format(
     return sampling_params_cls.default_image_output_format()
 
 
+def _needs_image_bytes(
+    resp_format: str, sampling_params_cls: type[SamplingParams]
+) -> bool:
+    # GLM reports the actual encoded image dimensions, including for URL responses.
+    return resp_format == "b64_json" or issubclass(
+        sampling_params_cls, GlmImageSamplingParams
+    )
+
+
 def _b64_encode_images(images: list[bytes]) -> list[str]:
-    return [base64.b64encode(image).decode("utf-8") for image in images]
+    return [pybase64.b64encode(image).decode("utf-8") for image in images]
+
+
+def _json_response(response: ImageResponse) -> Response:
+    # fastapi's response_model pass would re-encode the multi-MB base64 body
+    return orjson_response(response.model_dump(mode="json"))
 
 
 def _fallback_image_urls(
@@ -253,7 +268,6 @@ async def generations(
         raw_request, request.prompt, enabled=request.enhance_prompt, task="image"
     )
 
-    # responses carry the encoded bytes; files are written only to persist or upload them
     write_output_files = (
         server_args.output_path is not None or cloud_storage.is_enabled()
     )
@@ -267,10 +281,13 @@ async def generations(
             width=request.width,
             height=request.height,
             num_outputs_per_prompt=max(1, min(int(request.n or 1), 10)),
+            allow_dynamic_batching=request_field_value(
+                request, "allow_dynamic_batching"
+            ),
             output_file_name=f"{request_id}.{ext}",
             output_path=output_dir,
             save_output=write_output_files,
-            return_image_bytes=True,
+            return_image_bytes=_needs_image_bytes(resp_format, sampling_params_cls),
             num_frames=1,
             seed=request.seed,
             generator_device=request.generator_device,
@@ -318,7 +335,10 @@ async def generations(
             async_scheduler_client, batch
         )
         save_file_path = save_file_path_list[0]
-        response_resize = _get_response_resize(sampling, result.output_image_bytes[0])
+        response_resize = _get_response_resize(
+            sampling,
+            result.output_image_bytes[0] if result.output_image_bytes else None,
+        )
 
         b64_list = (
             _b64_encode_images(result.output_image_bytes)
@@ -365,7 +385,7 @@ async def generations(
             resize=response_resize,
         )
 
-    return ImageResponse(**response_kwargs)
+    return _json_response(ImageResponse(**response_kwargs))
 
 
 @router.post("/edits", response_model=ImageResponse)
@@ -381,6 +401,7 @@ async def edits(
     model: Optional[str] = Form(None),
     task_type: Optional[str] = Form(None),
     n: Optional[int] = Form(1),
+    allow_dynamic_batching: Optional[bool] = Form(None),
     response_format: Optional[str] = Form(None),
     size: Optional[str] = Form(None),
     output_format: Optional[str] = Form(None),
@@ -448,7 +469,6 @@ async def edits(
                 input_path = await save_image_to_path(
                     img,
                     os.path.join(uploads_dir, f"{request_id}_{idx}_{safe_name}"),
-                    prefer_remote_source=server_args.input_save_path is None,
                     uploads_root=uploads_dir,
                 )
                 input_paths.append(input_path)
@@ -459,7 +479,6 @@ async def edits(
             )
 
         ext = choose_output_image_ext(output_format, background)
-        # responses carry the encoded bytes; files are written only to persist or upload them
         write_output_files = (
             server_args.output_path is not None or cloud_storage.is_enabled()
         )
@@ -477,10 +496,11 @@ async def edits(
             request_data_type=DataType.IMAGE,
             size=size,
             num_outputs_per_prompt=max(1, min(int(n or 1), 10)),
+            allow_dynamic_batching=allow_dynamic_batching,
             output_file_name=f"{request_id}.{ext}",
             output_path=output_dir,
             save_output=write_output_files,
-            return_image_bytes=True,
+            return_image_bytes=_needs_image_bytes(resp_format, sampling_params_cls),
             image_path=input_paths,
             seed=seed,
             generator_device=generator_device,
@@ -514,7 +534,10 @@ async def edits(
             async_scheduler_client, batch
         )
         save_file_path = save_file_path_list[0]
-        response_resize = _get_response_resize(sampling, result.output_image_bytes[0])
+        response_resize = _get_response_resize(
+            sampling,
+            result.output_image_bytes[0] if result.output_image_bytes else None,
+        )
 
         b64_list = (
             _b64_encode_images(result.output_image_bytes)
@@ -564,7 +587,7 @@ async def edits(
             resize=response_resize,
         )
 
-    return ImageResponse(**response_kwargs)
+    return _json_response(ImageResponse(**response_kwargs))
 
 
 @router.get("/{image_id}/content")

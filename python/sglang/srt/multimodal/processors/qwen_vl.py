@@ -12,6 +12,7 @@ from transformers import BaseImageProcessor
 
 from sglang.srt.environ import envs
 from sglang.srt.layers.rotary_embedding import MRotaryEmbedding
+from sglang.srt.managers.io_struct import EmbeddingReqInput
 from sglang.srt.managers.req_types import MultimodalDataItem, MultimodalProcessorOutput
 from sglang.srt.models.cosmos3 import Cosmos3ForConditionalGeneration
 from sglang.srt.models.interns2_mobius import (
@@ -120,23 +121,6 @@ if _is_cpu and _is_cpu_amx_available:
 _PREPROCESS_SOURCE_BYTES_PER_PIXEL = 18
 _PREPROCESS_TARGET_BYTES_PER_PIXEL = 24
 _PREPROCESS_GPU_BUDGET_BYTES = 512 * 1024 * 1024
-
-
-_PREPROCESS_CACHE_RELEASE_BYTES = 1024 * 1024 * 1024
-
-
-def _release_preprocess_cache() -> None:
-    """Return idle cached GPU blocks to the driver after image preprocessing.
-
-    The HF image processor's transient buffers leave the CUDA caching allocator
-    holding reserved-but-unused memory that other work in the process cannot
-    reuse, so reserved memory only ever grows.
-    """
-    if not torch.cuda.is_available():
-        return
-    idle = torch.cuda.memory_reserved() - torch.cuda.memory_allocated()
-    if idle > _PREPROCESS_CACHE_RELEASE_BYTES:
-        torch.cuda.empty_cache()
 
 
 def _media_size(media) -> Optional[tuple[int, int]]:
@@ -818,7 +802,6 @@ class QwenVLImageProcessor(MediaArtifactCacheMixin, SGLangBaseProcessor):
         features, image_grid_thw = self._run_image_processor_chunked(
             processor, entries, image_kwargs, processor_device
         )
-        _release_preprocess_cache()
 
         if not isinstance(features, torch.Tensor):
             raise TypeError("Qwen-VL image processor must return pixel_values")
@@ -865,6 +848,8 @@ class QwenVLImageProcessor(MediaArtifactCacheMixin, SGLangBaseProcessor):
         self,
         input_text,
         artifacts: list[QwenVLImagePreprocessArtifact],
+        *,
+        add_special_tokens: Optional[bool] = None,
     ) -> Optional[MultimodalProcessorOutput]:
         """Compose prompt tokens and request-owned items from cached images.
 
@@ -896,7 +881,9 @@ class QwenVLImageProcessor(MediaArtifactCacheMixin, SGLangBaseProcessor):
                     offsets,
                     mrope_positions,
                     mrope_position_delta,
-                ) = self._cached_image_prompt_template(normalized_text, grid_key)
+                ) = self._cached_image_prompt_template(
+                    normalized_text, grid_key, add_special_tokens
+                )
             else:
                 (
                     input_ids_tuple,
@@ -942,6 +929,7 @@ class QwenVLImageProcessor(MediaArtifactCacheMixin, SGLangBaseProcessor):
             audio_token_id=self.mm_tokens.audio_token_id,
             mrope_positions=mrope_positions.clone(),
             mrope_position_delta=mrope_position_delta.clone(),
+            has_causal_image_positions=self.model_type == "qwen2_5_vl",
         )
 
     def _normalize_prompt_for_fast_path(self, input_text, expected_image_count: int):
@@ -962,11 +950,26 @@ class QwenVLImageProcessor(MediaArtifactCacheMixin, SGLangBaseProcessor):
         return normalized
 
     @lru_cache(maxsize=256)
-    def _cached_image_prompt_template(self, input_text: str, grid_key: tuple):
-        """Cache prompt expansion and M-RoPE by prompt and image-grid shape."""
-        return self._build_image_prompt_template(input_text, grid_key)
+    def _cached_image_prompt_template(
+        self,
+        input_text: str,
+        grid_key: tuple,
+        add_special_tokens: Optional[bool] = None,
+    ):
+        """Cache expansion and M-RoPE by prompt, grid, and tokenization policy."""
+        return self._build_image_prompt_template(
+            input_text, grid_key, add_special_tokens
+        )
 
-    def _build_image_prompt_template(self, input_text, grid_key: tuple):
+    def _build_image_prompt_template(
+        self, input_text, grid_key: tuple, add_special_tokens: Optional[bool] = None
+    ):
+        if isinstance(input_text, str) and add_special_tokens is not None:
+            # Preserve the request's template policy without changing the shared
+            # tokenizer. Alias normalization has already happened above.
+            input_text = self._tokenizer.encode(
+                input_text, add_special_tokens=add_special_tokens
+            )
         image_grid_thw = torch.tensor(grid_key, dtype=torch.long)
         input_ids_list, offsets, modalities = self.build_input_ids(
             input_text, img_grid_thw=image_grid_thw
@@ -1032,6 +1035,13 @@ class QwenVLImageProcessor(MediaArtifactCacheMixin, SGLangBaseProcessor):
         preprocess_time = time.perf_counter()
 
         processor_kwargs = {}
+        add_special_tokens = (
+            request_obj.embedding_add_special_tokens
+            if isinstance(request_obj, EmbeddingReqInput)
+            else None
+        )
+        if add_special_tokens is not None:
+            processor_kwargs["add_special_tokens"] = add_special_tokens
         processor_video_config = _get_processor_video_config(
             self.video_config, video_metadata
         )
@@ -1057,7 +1067,6 @@ class QwenVLImageProcessor(MediaArtifactCacheMixin, SGLangBaseProcessor):
         mm_items, input_ids, ret = await self.process_and_combine_mm_data_async(
             base_output, self.mm_tokens, **processor_kwargs
         )
-        _release_preprocess_cache()
 
         self._mark_cuda_ipc_features_for_deferred_reconstruction(mm_items)
 
@@ -1113,6 +1122,14 @@ class QwenVLImageProcessor(MediaArtifactCacheMixin, SGLangBaseProcessor):
         )
 
         mrope_result = self._get_precomputed_mrope_from_output(ret)
+        has_causal_image_positions = (
+            self.model_type == "qwen2_5_vl"
+            and mrope_result is None
+            and bool(image_data)
+            and not request_obj.video_data
+            and not request_obj.audio_data
+            and not any(self._is_preprocessed_input(item) for item in image_data)
+        )
         if mrope_result is None:
             if (
                 video_grid_thw is None
@@ -1171,6 +1188,7 @@ class QwenVLImageProcessor(MediaArtifactCacheMixin, SGLangBaseProcessor):
             audio_token_id=self.mm_tokens.audio_token_id,
             mrope_positions=mrope_positions,
             mrope_position_delta=mrope_position_delta,
+            has_causal_image_positions=has_causal_image_positions,
         )
 
     async def process_mm_data_async(
@@ -1203,7 +1221,15 @@ class QwenVLImageProcessor(MediaArtifactCacheMixin, SGLangBaseProcessor):
         artifacts = await prepare_artifacts(
             image_data, content_hashes=getattr(request_obj, "mm_content_hashes", None)
         )
-        composed = self.compose_image_artifacts(input_text, artifacts)
+        composed = self.compose_image_artifacts(
+            input_text,
+            artifacts,
+            add_special_tokens=(
+                request_obj.embedding_add_special_tokens
+                if isinstance(request_obj, EmbeddingReqInput)
+                else None
+            ),
+        )
         if composed is not None:
             return composed
         return await self._process_mm_data_uncached(

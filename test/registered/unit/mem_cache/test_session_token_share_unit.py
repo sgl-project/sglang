@@ -8,7 +8,8 @@
   carrying an inconsistent array.
 
 And for non-streaming sessions, that a close (explicit or by the timeout
-reaper) does not free media an unfinished request reads.
+reaper) does not free media a request still reads: one unfinished, or one a
+launched step still carries.
 """
 
 from sglang.test.ci.ci_register import register_cpu_ci
@@ -72,6 +73,7 @@ def _recv(rid, input_ids, max_new_tokens=8, parent=None):
         cache_salt=None,
         http_worker_ipc=None,
         time_stats=None,
+        filler_seed=None,
     )
 
 
@@ -291,6 +293,21 @@ class TestSessionTeardown(CustomTestCase):
                 self._reap()
                 self.assertNotIn("s", self.controller)
                 self.assertIsNone(item.feature)
+
+    def test_close_waits_for_a_finished_reader_a_step_still_carries(self):
+        """A turn finished while a launched step still reads its media keeps
+        the session until that step is processed."""
+        parent = self._create("parent", image=b"A")
+        [item] = parent.multimodal_inputs.mm_items
+        parent.inflight_steps = 1
+        self._finish(parent)
+        self._close()
+        self.assertIn("s", self.controller)
+        self.assertIsNotNone(item.feature)
+        parent.inflight_steps = 0
+        self._reap()
+        self.assertNotIn("s", self.controller)
+        self.assertIsNone(item.feature)
 
 
 if __name__ == "__main__":
