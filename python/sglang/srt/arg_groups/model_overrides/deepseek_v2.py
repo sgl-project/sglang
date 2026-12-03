@@ -184,7 +184,7 @@ def _deepseek_family_overrides(server_args: Any, hf_config: Any) -> dict:
                         "zigzag DSA CP requires moe_dense_tp_size=1, "
                         "moe_a2a_backend=deepep, ep_size=tp_size, batch_size=1."
                     )
-                assert cfg.tp_size <= 8, (
+                assert get_platform().is_sail or cfg.tp_size <= 8, (
                     "Context parallel only supports single machine (tp_size <= 8). Cross-machine CP has precision issues."
                 )
                 # Interleave can shard attention heads within each CP rank.

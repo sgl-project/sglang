@@ -71,6 +71,7 @@ from sglang.srt.runtime_context import (
     get_disagg,
     get_memory,
     get_parallel,
+    get_platform,
     get_schedule,
 )
 from sglang.srt.speculative.base_spec_worker import HiCacheDraftMode
@@ -493,14 +494,28 @@ def build_kv_cache(
 
     retraction_backup = resolve_decode_retraction_backup(tp_worker=tp_worker)
 
-    disable_radix_cache = get_memory().disable_radix_cache or (
-        model_config.is_multimodal and uses_transformers_backend
+    bypass_dsa_cp_prefix_cache = False
+    if is_dsa and get_platform().is_sail:
+        from sglang.srt.hardware_backend.sail.attention import (
+            dsa_cp_prefix_cache_supported,
+        )
+
+        bypass_dsa_cp_prefix_cache = not dsa_cp_prefix_cache_supported()
+    disable_radix_cache = (
+        get_memory().disable_radix_cache
+        or (model_config.is_multimodal and uses_transformers_backend)
+        or bypass_dsa_cp_prefix_cache
     )
     if disable_radix_cache and not get_memory().disable_radix_cache:
-        logger.warning(
-            "Radix cache is disabled for multimodal models with the "
-            "Transformers backend to avoid multimodal prefix-cache mismatches."
-        )
+        if bypass_dsa_cp_prefix_cache:
+            logger.warning(
+                "SAIL DSA PD CP KV resharding does not support radix prefix reuse."
+            )
+        else:
+            logger.warning(
+                "Radix cache is disabled for multimodal models with the "
+                "Transformers backend to avoid multimodal prefix-cache mismatches."
+            )
 
     if (
         get_disagg().disaggregation_decode_enable_radix_cache

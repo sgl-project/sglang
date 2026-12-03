@@ -204,7 +204,7 @@ def pcg_dsa_indexer_prefill_split(
     indexer._get_topk_ragged(
         forward_batch,
         layer_id,
-        q_fp8 if in_cp else q_fp8[:extend_num_tokens],
+        q_fp8 if in_cp else indexer._slice_query(q_fp8, 0, extend_num_tokens),
         weights,
         metadata,
         topk_result,

@@ -577,17 +577,19 @@ def run_indexer_with_kv_gather(
     stream = get_stream("dsa_cp_kv")
     stream.wait_stream(current_stream)
 
+    gather_attention_kv = getattr(
+        indexer, "gather_attention_kv_cache", get_cp_strategy().gather_kv_cache
+    )
+
     def gather_kv():
         with torch.cuda.stream(stream):
             # Match the serial TRT-LLM FP8 path: communicate and reorder raw
             # bytes, since not all collectives/indexing kernels support FP8.
             if kv_local.dtype == torch.float8_e4m3fn:
-                return (
-                    get_cp_strategy()
-                    .gather_kv_cache(kv_local.view(torch.uint8), forward_batch)
-                    .view(kv_local.dtype)
-                )
-            return get_cp_strategy().gather_kv_cache(kv_local, forward_batch)
+                return gather_attention_kv(
+                    kv_local.view(torch.uint8), forward_batch
+                ).view(kv_local.dtype)
+            return gather_attention_kv(kv_local, forward_batch)
 
     try:
         kv_full = gather_kv()

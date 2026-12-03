@@ -334,6 +334,10 @@ def rotate_activation(x: torch.Tensor) -> torch.Tensor:
 
 
 class Indexer(DSANPUIndexerMixin, BaseFusedOp):
+    def gather_attention_kv_cache(self, key, forward_batch):
+        """Thin attention-KV overlap hook; index-K retains the original CP gather."""
+        return get_cp_strategy().gather_kv_cache(key, forward_batch)
+
     _MQA_LOGITS_BYTES_PER_ELEM = MQA_LOGITS_BYTES_PER_ELEM
     # Index-K bytes per token: 128 FP8 values and one FP32 scale.
     _HEAD_DIM_WITH_SF = 132

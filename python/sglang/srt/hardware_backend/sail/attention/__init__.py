@@ -33,6 +33,16 @@ def validate_fp4_indexer():
     indexer_format(fp4_requested=True)
 
 
+def dsa_graph_variants_supported(hf_config):
+    from sglang.srt.configs.model_config import get_dsa_index_kpool, is_deepseek_dsa
+
+    return (
+        is_deepseek_dsa(hf_config)
+        and get_dsa_index_kpool(hf_config) == 1
+        and not envs.SGLANG_SAIL_BF16_INDEXER.get()
+    )
+
+
 def configure_dsa(view, hf_config):
     """Resolve SAIL defaults only for V3.2/GLM DSA, leaving other attention families unchanged."""
     from sglang.srt.configs.model_config import get_dsa_index_kpool, is_deepseek_dsa
@@ -88,6 +98,45 @@ def dsa_decode_backend_defaults(view, hf_config):
     return (
         {"dsa_decode_backend": "flashmla_kv"} if view.dsa_decode_backend is None else {}
     )
+
+
+def dsa_cp_prefix_cache_supported():
+    from sglang.srt.runtime_context import get_disagg, get_parallel
+
+    # Mainline enables prefill based on CP topology, not the retired enable_prefill_cp flag.
+    return not (
+        get_disagg().disaggregation_mode != "null" and get_parallel().attn_cp_size > 1
+    )
+
+
+def init_dsa_cp_overlap_group(
+    primary, group_ranks, local_rank, backend, **rank_options
+):
+    """The primary coordinator owns the attention-KV communicator with the same ranks."""
+    from sglang.srt.configs.model_config import is_deepseek_dsa
+    from sglang.srt.distributed.parallel_state import init_model_parallel_group
+    from sglang.srt.runtime_context import process_model_config
+
+    if primary.world_size <= 1 or not is_deepseek_dsa(process_model_config().hf_config):
+        return
+    if getattr(primary, "attn_cp_overlap_group", None) is not None:
+        raise RuntimeError("SAIL DSA CP overlap group is already initialized")
+    overlap = init_model_parallel_group(
+        group_ranks,
+        local_rank,
+        backend,
+        use_message_queue_broadcaster=False,
+        use_custom_allreduce=False,
+        use_quick_allreduce=False,
+        group_name="attn_cp_overlap",
+        **rank_options,
+    )
+    if overlap.ranks != primary.ranks:
+        overlap.destroy()
+        raise RuntimeError(
+            "SAIL CP primary and overlap communicators must span the same ranks"
+        )
+    primary.attn_cp_overlap_group = overlap
 
 
 def refresh_pooled_mqa_schedule(pool_seqlens, schedule):

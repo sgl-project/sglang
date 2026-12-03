@@ -213,6 +213,18 @@ class SailIndexer(Indexer):
         if missing:
             raise ValueError(f"Installed SAIL DeepGEMM lacks indexer APIs: {missing}")
 
+    def gather_attention_kv_cache(self, key, forward_batch):
+        parallel = get_parallel()
+        primary = parallel.attn_cp_group
+        overlap = getattr(primary, "attn_cp_overlap_group", None)
+        if overlap is None:
+            raise RuntimeError(
+                "SAIL DSA CP attention-KV overlap communicator is not initialized"
+            )
+        # Switch handles only within the gather call; index-K launches remain bound to the primary.
+        with parallel.override(attn_cp_group=overlap):
+            return Indexer.gather_attention_kv_cache(self, key, forward_batch)
+
     def _can_use_dsa_indexer_fusion(self, config, is_neox_style):
         return (
             super()._can_use_dsa_indexer_fusion(config, is_neox_style)
@@ -739,6 +751,9 @@ class SailIndexerKPool(IndexerKPool):
     _get_mqa_logits_budget_bytes = Indexer._get_mqa_logits_budget_bytes
     _with_real_sm_count = Indexer._with_real_sm_count
     _logits_chunk_rows = SailIndexer._logits_chunk_rows
+
+    def gather_attention_kv_cache(self, key, forward_batch):
+        return SailIndexer.gather_attention_kv_cache(self, key, forward_batch)
 
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)

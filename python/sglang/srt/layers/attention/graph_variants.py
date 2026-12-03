@@ -74,9 +74,17 @@ def create_attention_graph_variants(hf_config) -> Optional[AttentionGraphVariant
         get_dsa_index_topk,
         is_deepseek_dsa,
     )
+    from sglang.srt.runtime_context import get_platform
     from sglang.srt.utils import is_hip
 
-    if is_hip() and is_deepseek_dsa(hf_config):
+    sail_supported = False
+    if get_platform().is_sail:
+        from sglang.srt.hardware_backend.sail.attention import (
+            dsa_graph_variants_supported,
+        )
+
+        sail_supported = dsa_graph_variants_supported(hf_config)
+    if (is_hip() or sail_supported) and is_deepseek_dsa(hf_config):
         # KPool has no dense-skip path: both variants run the full indexer.
         # Capture it once, keeping the regular DSA dense/sparse split intact.
         if get_dsa_index_kpool(hf_config) > 1:

@@ -42,6 +42,7 @@ from sglang.srt.model_executor.runner_backend_utils.breakable_cuda_graph.capture
 from sglang.srt.model_executor.runner_backend_utils.breakable_cuda_graph.cuda_utils import (
     checkCudaErrors,
 )
+from sglang.srt.runtime_context import get_platform
 from sglang.srt.utils import get_device_module, is_hip, is_mlu, is_musa, is_npu, is_xpu
 
 if TYPE_CHECKING:
@@ -120,7 +121,15 @@ def _is_stream_capturing(stream: torch.Stream) -> bool:
     # use the portable device API. On NVIDIA, keep querying the CUDA runtime
     # directly via cuda-python because torch.cuda.is_current_stream_capturing()
     # has proven unreliable there.
-    if is_npu() or is_hip() or is_musa() or _is_xpu or _is_mlu:
+    # SAIL cuda-python has no driver bindings; query side streams through the device API.
+    if (
+        is_npu()
+        or is_hip()
+        or is_musa()
+        or _is_xpu
+        or _is_mlu
+        or get_platform().is_sail
+    ):
         with get_device_module().stream(stream):
             return get_device_module().is_current_stream_capturing()
     return (
