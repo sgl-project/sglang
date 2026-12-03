@@ -373,13 +373,20 @@ class SchedulePolicy:
                 + [r for r in tail if id(r) not in next_ids]
             )
 
-        # peek-lpm's walk; None means this pass matches per request, as lpm.
+        # peek-lpm syncs its tree every pass, but the co-walk runs only when
+        # this pass will use its order: the cutoff is checked first, so an
+        # oversized queue falls back to FCFS without paying for the walk.
+        # None means this pass matches per request, as lpm.
+        walked = False
+        if self.pending_tree is not None:
+            self.pending_tree.sync(waiting_queue)
+            walked = self.pending_tree.walkable()
+        policy = self._determine_active_policy(waiting_queue, walked)
         device_hits = (
-            self.pending_tree.device_hits(waiting_queue)
-            if self.pending_tree is not None
+            self.pending_tree.walk(waiting_queue)
+            if walked and policy == CacheAwarePolicy.PEEK_LPM
             else None
         )
-        policy = self._determine_active_policy(waiting_queue, device_hits is not None)
         touch_policy = policy
 
         # Cache-agnostic policies sort without matching; match anyway so the load

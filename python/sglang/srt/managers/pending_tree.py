@@ -187,6 +187,12 @@ class PendingQueueTree:
         self.sync(waiting_queue)
         if not self.walkable():
             return None
+        return self.walk(waiting_queue)
+
+    def walk(self, waiting_queue: List[Req]) -> List[int]:
+        """The co-walk's device hits, in queue order. Assumes ``sync`` has run
+        this pass and ``walkable`` is True: the caller checks the cutoff in
+        between, so an oversized queue skips the walk (its order is unused)."""
         mirror = self._mirror
         key = (self.tree.version(), mirror.version())
         memo_key, hits = self._walk_memo

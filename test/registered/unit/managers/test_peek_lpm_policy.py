@@ -440,6 +440,33 @@ class TestPendingTreeWalkMatchesMatching(CustomTestCase):
                 sp._determine_active_policy(rest, True), spm.CacheAgnosticPolicy.FCFS
             )
 
+    def test_walk_skipped_above_configured_cutoff(self):
+        # With SGLANG_PEEK_LPM_PREFIX_MATCH_MAX set, a queue above it falls back
+        # to FCFS and must not pay for the co-walk; below it the walk still
+        # runs. The walk is output-neutral above the cutoff (its result goes
+        # unread), so only a call-count spy distinguishes skip from compute.
+        from sglang.srt.managers import schedule_policy as spm
+
+        self._insert(list(range(100, 160)))
+        sp = _policy("peek-lpm", self.cache)
+        with patch.object(spm, "PEEK_LPM_PREFIX_MATCH_MAX", 8):
+            oversized = [self._req(f"o{i}", [200 + i, 300 + i]) for i in range(20)]
+            with patch.object(
+                sp.pending_tree, "walk", wraps=sp.pending_tree.walk
+            ) as spy:
+                order = [r.rid for r in sp.calc_priority(oversized)]
+            # Walkable, so the fallback is the cutoff's doing, not lpm's pass.
+            self.assertTrue(sp.pending_tree.walkable())
+            spy.assert_not_called()
+            self.assertEqual(order, [r.rid for r in oversized])  # FCFS order
+
+            small = [self._req(f"s{i}", [200 + i, 300 + i]) for i in range(4)]
+            with patch.object(
+                sp.pending_tree, "walk", wraps=sp.pending_tree.walk
+            ) as spy:
+                sp.calc_priority(small)
+            spy.assert_called_once()  # below the cutoff: the walk runs
+
 
 @unittest.skipUnless(_HAS_PEEK, "peek extra not installed")
 @unittest.skipUnless(torch.cuda.is_available(), "cache fixtures require CUDA")
