@@ -315,11 +315,6 @@ class GigaChat35AttentionMLA(deepseek_v2.DeepseekV2AttentionMLA):
             # directly once the fused variants are disabled, so they apply the
             # gated norms. The remaining fused variants read raw norm weights,
             # so reject them explicitly instead of producing wrong output.
-            if self.use_deepseek_yarn_rope:
-                raise NotImplementedError(
-                    "GigaChat gated q/kv norms are not supported by the fused "
-                    "Ascend RMSNorm+RoPE cache path (rope_scaling is set)."
-                )
             from sglang.srt.hardware_backend.npu.attention.mla_preprocess import (
                 is_mla_preprocess_enabled,
             )
