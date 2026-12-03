@@ -696,7 +696,7 @@ class TestMooncakeEarlySend(CustomTestCase):
                     trace_ctx=MagicMock(),
                     conclude_state=None,
                     _transfer_start_time=None,
-                    _early_send_wait_event=ready,
+                    _next_send_wait_event=ready,
                     _prepare_send_indices=lambda ids, state: (
                         ids,
                         slice(0, 1),

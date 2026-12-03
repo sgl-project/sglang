@@ -15,7 +15,6 @@
 
 from __future__ import annotations
 
-import importlib
 import logging
 import os
 import platform
@@ -47,6 +46,7 @@ __all__ = [
     "is_xpu",
     "register_xpu_device_properties_for_dynamo",
     "is_npu",
+    "is_mlu",
     "is_host_cpu_x86",
     "is_host_cpu_arm64",
     "is_cpu",
@@ -216,9 +216,7 @@ def is_host_cpu_arm64() -> bool:
 
 @lru_cache(maxsize=1)
 def is_cpu() -> bool:
-    if os.getenv("SGLANG_USE_CPU_ENGINE", "0") != "1":
-        return False
-    return is_host_cpu_x86() or is_host_cpu_arm64()
+    return current_platform.is_cpu()
 
 
 @lru_cache(maxsize=1)
@@ -296,6 +294,15 @@ def is_blackwell_supported() -> bool:
 
 
 is_blackwell = is_blackwell_supported
+
+
+@lru_cache(maxsize=1)
+def is_integrated_gpu() -> bool:
+    """True when the GPU's memory is host memory (GB10 / DGX Spark). A
+    Grace-coupled discrete GPU (GH200, GB200) reports False."""
+    if not is_cuda():
+        return False
+    return bool(torch.cuda.get_device_properties(0).is_integrated)
 
 
 @lru_cache(maxsize=1)
@@ -390,14 +397,13 @@ def xpu_has_xmx_support():
 
 
 @lru_cache(maxsize=1)
-def is_flashinfer_available():
-    """
-    Check whether flashinfer is available.
-    As of Oct. 6, 2024, it is only available on NVIDIA GPUs.
-    """
-    if not get_bool_env_var("SGLANG_IS_FLASHINFER_AVAILABLE", default="true"):
-        return False
-    return importlib.util.find_spec("flashinfer") is not None and is_cuda()
+def is_flashinfer_available() -> bool:
+    """Check whether FlashInfer is enabled, supported, and installed."""
+    return (
+        get_bool_env_var("SGLANG_IS_FLASHINFER_AVAILABLE", default="true")
+        and current_platform.capabilities.supports_flashinfer
+        and find_spec("flashinfer") is not None
+    )
 
 
 def is_nvidia_cublas_version_ge_12_9():
@@ -490,9 +496,16 @@ def get_available_gpu_memory(
 
         if empty_cache:
             empty_device_cache(torch.xpu)
-        used_memory = torch.xpu.memory_allocated(gpu_id)
-        total_gpu_memory = torch.xpu.get_device_properties(gpu_id).total_memory
-        free_gpu_memory = total_gpu_memory - used_memory
+        # TODO(XPU): Use `free_gpu_memory, _ = torch.xpu.mem_get_info(gpu_id)` directly
+        # once `torch.xpu.mem_get_info` is reliable across all XPU platforms/drivers
+        # (pytorch/pytorch#157989, #161381, #194576).
+        try:
+            free_gpu_memory, total_gpu_memory = torch.xpu.mem_get_info(gpu_id)
+        except (RuntimeError, AttributeError):
+            total_gpu_memory = torch.xpu.get_device_properties(gpu_id).total_memory
+            free_gpu_memory = total_gpu_memory
+        allocator_free = max(0, total_gpu_memory - torch.xpu.memory_reserved(gpu_id))
+        free_gpu_memory = min(free_gpu_memory, allocator_free)
 
     elif device == "hpu":
         num_gpus = torch.hpu.device_count()
@@ -1117,6 +1130,9 @@ def is_mnnvl_fabric_device() -> bool:
     by NVML: the GPU has completed NVLink fabric registration."""
     if not (hasattr(torch, "cuda") and torch.cuda.is_available()):
         return False
+    if is_sail():
+        # SAIL is a fabric candidate device; PCCL decides the final communication mode.
+        return True
     name = (torch.cuda.get_device_name(0) or "").upper()
     if any(tag in name for tag in ("GB200", "GB300")):
         return True
@@ -1315,7 +1331,9 @@ def get_compiler_backend(mode=None) -> str:
 
 
 def set_cuda_arch():
-    if is_flashinfer_available():
+    if (
+        current_platform.is_cuda() or current_platform.is_sail()
+    ) and is_flashinfer_available():
         capability = torch.cuda.get_device_capability()
         arch = f"{capability[0]}.{capability[1]}"
         os.environ["FLASHINFER_CUDA_ARCH_LIST"] = (

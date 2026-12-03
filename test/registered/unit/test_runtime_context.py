@@ -1237,6 +1237,20 @@ class TestForwardFlags(_IsolatedServerArgs):
             self.assertEqual(probe(torch.zeros(())).item(), 24)
         self.assertEqual(probe(torch.zeros(())).item(), 0)
 
+        # The FFN stage (layer_boundary/stage.py) writes this flag on every
+        # layer inside the compiled forward; a ContextVar write breaks the graph.
+        @torch.compile(fullgraph=True, backend="eager", dynamic=False)
+        def write_probe(x):
+            get_forward().set("moe_input_attn_tp_sliced", True)
+            if get_forward().moe_input_attn_tp_sliced:
+                x = x + 32
+            return x
+
+        self.assertIsNone(get_forward().moe_input_attn_tp_sliced)
+        self.assertEqual(write_probe(torch.zeros(())).item(), 32)
+        self.assertTrue(get_forward().moe_input_attn_tp_sliced)
+        get_forward().set("moe_input_attn_tp_sliced", None)
+
     def test_parallel_config_leaves_trace_under_torch_compile(self):
         # Regression: gate helpers such as ``is_dense_ffn_fully_dp()`` read
         # parallel config leaves inside compiled model forwards, which must
@@ -2574,11 +2588,11 @@ class TestEveryParallelReadNamesAParallelField(CustomTestCase):
         for path, text in _package_texts():
             if "get_parallel" not in text:
                 continue
-            tree = _ast.parse(text)
+            nodes = list(_ast.walk(_ast.parse(text)))
             relative = path.relative_to(_PACKAGE).as_posix()
             bound = {
                 target.id
-                for node in _ast.walk(tree)
+                for node in nodes
                 if isinstance(node, _ast.Assign)
                 and isinstance(node.value, _ast.Call)
                 and isinstance(node.value.func, _ast.Name)
@@ -2586,7 +2600,7 @@ class TestEveryParallelReadNamesAParallelField(CustomTestCase):
                 for target in node.targets
                 if isinstance(target, _ast.Name)
             }
-            for node in _ast.walk(tree):
+            for node in nodes:
                 if not isinstance(node, _ast.Attribute):
                     continue
                 value = node.value

@@ -46,6 +46,7 @@ _KV_WATERMARK_METHODS = (
     "truncate_committed",
     "truncate",
 )
+_COUNTED_NAMES = (*_TRACKED_ATTRS, _EVICT_METHOD, *_KV_WATERMARK_METHODS)
 
 # {(path relative to srt/, scope, kind): mutation count}. Kind is the mutated
 # attribute (`= 0` resets exempt), "evict" for a `maybe_evict_swa()` call, or
@@ -63,7 +64,7 @@ _UNO_DECODE = (
 )
 _RESOLVE = (
     "managers/scheduler_components/batch_result_processor.py",
-    "SchedulerBatchResultProcessor._resolve_spec_v2_tokens",
+    "SchedulerBatchResultProcessor._settle_spec_v2_verify",
 )
 _SS = "session/streaming_session.py"
 _OWNER_SITES = {
@@ -206,19 +207,23 @@ def _is_kv_record(node):
     )
 
 
-def _parse(path: Path):
-    # utf-8-sig: some srt files carry a BOM that breaks plain-utf-8 ast.parse.
+def _parse(source: str):
     with warnings.catch_warnings():
         warnings.simplefilter("ignore", SyntaxWarning)
-        return ast.parse(path.read_text(encoding="utf-8-sig"))
+        return ast.parse(source)
 
 
 def _scan_srt():
     """Count all bookkeeping sites in srt/ as Counter[(rel, scope, kind)]."""
     found = Counter()
     for path in sorted(_SRT_DIR.rglob("*.py")):
+        # utf-8-sig: some srt files carry a BOM that breaks plain-utf-8 ast.parse.
+        source = path.read_text(encoding="utf-8-sig")
+        # Every counted site spells out one of these names; skip files with none.
+        if not any(name in source for name in _COUNTED_NAMES):
+            continue
         rel = path.relative_to(_SRT_DIR).as_posix()
-        for (scope, kind), count in _scan_tree(_parse(path)).items():
+        for (scope, kind), count in _scan_tree(_parse(source)).items():
             found[(rel, scope, kind)] += count
     return found
 

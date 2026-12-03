@@ -57,7 +57,8 @@ if _is_cpu:
     from sgl_kernel import assign_req_to_token_pool_cpu
 
 if TYPE_CHECKING:
-    from sglang.srt.managers.schedule_batch import Req, ScheduleBatch
+    from sglang.srt.managers.req import Req
+    from sglang.srt.managers.schedule_batch import ScheduleBatch
     from sglang.srt.mem_cache.kv.state_storage import StateStorage
     from sglang.srt.mem_cache.kv.storage import KVStorage
     from sglang.srt.mem_cache.static_kv_storage import StaticKVStorage
@@ -65,6 +66,9 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 _EMPTY_PREFIX = torch.empty((0,), dtype=torch.int64)
+# Held prefixes up to this many read their tails one by one; above it they are
+# read in one batched gather, which costs a pinned host tensor and an H2D copy.
+_HELD_LAST_LOC_MAX_PER_ROW = 4
 
 
 def write_cache_indices(
@@ -79,13 +83,34 @@ def write_cache_indices(
     extend_lens_cpu: torch.Tensor,
     prefix_tensors: list[torch.Tensor],
     req_to_token_pool: ReqToTokenPool,
+    prefix_in_place: list[bool],
 ):
+    # Both paths run one step per request in req_pool_indices; a short list
+    # would have the kernel read past the pointer buffer.
+    num_reqs = req_pool_indices_cpu.shape[0]
+    if not len(prefix_tensors) == len(prefix_in_place) == num_reqs:
+        raise ValueError(
+            f"write_cache_indices: {len(prefix_tensors)=} and "
+            f"{len(prefix_in_place)=} must both equal the {num_reqs} requests"
+        )
     # This writer's one caller is `alloc_for_extend`, so the prefill half
     # decides; the fallback below pays several `.item()` syncs per request.
     prefill_backend, _ = attention_backends()
     if support_triton(prefill_backend):
+        pointers = []
+        for t, in_place in zip(prefix_tensors, prefix_in_place):
+            if in_place:
+                # The row already holds this prefix; a null pointer skips it.
+                pointers.append(0)
+                continue
+            # The kernel loads a prefix it copies through an int64 pointer.
+            if t.dtype != torch.int64:
+                raise TypeError(
+                    f"write_cache_indices: a prefix to copy must be int64, got {t.dtype}"
+                )
+            pointers.append(t.data_ptr())
         prefix_pointers = torch.tensor(
-            [t.data_ptr() for t in prefix_tensors],
+            pointers,
             dtype=torch.uint64,
             pin_memory=is_pin_memory_available(req_to_token_pool.device),
         ).to(req_to_token_pool.device, non_blocking=True)
@@ -108,10 +133,11 @@ def write_cache_indices(
             seq_len = seq_lens_cpu[i].item()
             extend_len = extend_lens_cpu[i].item()
 
-            req_to_token_pool.write(
-                (req_idx, slice(0, prefix_len)),
-                prefix_tensors[i],
-            )
+            if not prefix_in_place[i]:
+                req_to_token_pool.write(
+                    (req_idx, slice(0, prefix_len)),
+                    prefix_tensors[i],
+                )
             req_to_token_pool.write(
                 (req_idx, slice(prefix_len, seq_len)),
                 out_cache_loc[pt : pt + extend_len],
@@ -349,15 +375,70 @@ def _alloc_page_size(batch: ScheduleBatch) -> int:
     return batch.tree_cache.page_size
 
 
-def _prefix_kv_indices(batch: ScheduleBatch, req: Req) -> torch.Tensor:
-    # A request holding its row (a later chunk, a borrowed session record)
-    # already has its prefix there; a new one reads its match off the tree.
+def _prefix_kv_indices(batch: ScheduleBatch, req: Req) -> tuple[torch.Tensor, bool]:
+    """Return ``(indices, in_place)`` for req's prefix.
+
+    A request holding its row (a later chunk, a borrowed session record)
+    already has its prefix there: ``in_place`` is True and ``indices`` is a view
+    of the row (req_to_token's int32), which the writer skips, instead of an
+    O(prefix) copy per step. A new request reads its match off the tree as int64
+    (``in_place`` False), which the writer copies into the row.
+
+    The view stays valid until ``write_cache_indices``: nothing in
+    ``alloc_for_extend`` writes ``[row, :prefix_len]`` of a held row (row
+    allocation skips held rows, eviction frees tree slots, not request rows,
+    and SWA eviction runs before this call).
+    """
     if req.kv.holds_kv:
         row = batch.req_to_token_pool.req_to_token[req.kv.req_pool_idx]
-        return row[: req.prefix_len].to(torch.int64)
+        return row[: req.prefix_len], True
     if req.prefix_len == 0:
-        return _EMPTY_PREFIX
-    return batch.tree_cache.prefix_device_indices(req)
+        return _EMPTY_PREFIX, False
+    return batch.tree_cache.prefix_device_indices(req), False
+
+
+def _prefix_last_locs(
+    batch: ScheduleBatch,
+    prefix_tensors: list[torch.Tensor],
+    prefix_in_place: list[bool],
+) -> list[torch.Tensor]:
+    """Each request's last prefix KV index as a 1-element int64 tensor, -1 if
+    it has no prefix. In-place prefixes (int32 views of held rows) are promoted
+    to int64, the dtype their copies had: per row for a few held rows, in one
+    gather above ``_HELD_LAST_LOC_MAX_PER_ROW``."""
+    device = batch.device
+    held = [
+        i
+        for i, (t, in_place) in enumerate(zip(prefix_tensors, prefix_in_place))
+        if in_place and len(t) > 0
+    ]
+    held_last = {}
+    if len(held) > _HELD_LAST_LOC_MAX_PER_ROW:
+        rows_cols = torch.tensor(
+            [
+                [batch.reqs[i].kv.req_pool_idx for i in held],
+                [len(prefix_tensors[i]) - 1 for i in held],
+            ],
+            dtype=torch.int64,
+            pin_memory=is_pin_memory_available(device),
+        ).to(device, non_blocking=True)
+        req_to_token = batch.req_to_token_pool.req_to_token
+        gathered = req_to_token[rows_cols[0], rows_cols[1]].to(torch.int64)
+        held_last = {i: gathered[j : j + 1] for j, i in enumerate(held)}
+    no_prefix = None
+    last_locs = []
+    for i, (t, in_place) in enumerate(zip(prefix_tensors, prefix_in_place)):
+        if len(t) == 0:
+            if no_prefix is None:
+                no_prefix = torch.full((1,), -1, dtype=torch.int64, device=device)
+            last_locs.append(no_prefix)
+        elif not in_place:
+            last_locs.append(t[-1:])
+        elif held_last:
+            last_locs.append(held_last[i])
+        else:
+            last_locs.append(t[-1:].to(torch.int64))
+    return last_locs
 
 
 def alloc_for_extend(
@@ -373,11 +454,16 @@ def alloc_for_extend(
     # free out-of-window swa tokens
     batch.maybe_evict_swa()
 
-    prefix_tensors = [_prefix_kv_indices(batch, r) for r in batch.reqs]
+    prefixes = [_prefix_kv_indices(batch, r) for r in batch.reqs]
+    prefix_tensors = [t for t, _ in prefixes]
+    prefix_in_place = [in_place for _, in_place in prefixes]
 
     reuse_kv = None
     if batch.is_dllm():
-        reuse_kv = [r.kv.holds_kv and bool(r.dllm_incomplete_ids) for r in batch.reqs]
+        reuse_kv = [
+            in_place and bool(r.dllm_incomplete_ids)
+            for r, in_place in zip(batch.reqs, prefix_in_place)
+        ]
 
     # Create tensors for allocation
     pin_memory = is_pin_memory_available(batch.device)
@@ -420,6 +506,7 @@ def alloc_for_extend(
             extend_lens_cpu,
             req_pool_indices_device,
             alloc_page_size,
+            prefix_in_place=prefix_in_place,
         )
     elif alloc_page_size == 1:
         alloc_extend_num_tokens = batch.extend_num_tokens
@@ -432,10 +519,7 @@ def alloc_for_extend(
         out_cache_loc = alloc_token_slots(batch.tree_cache, alloc_extend_num_tokens)
     else:
         # Paged allocation - build last_loc
-        last_loc = [
-            (t[-1:] if len(t) > 0 else torch.full((1,), -1, device=batch.device))
-            for t in prefix_tensors
-        ]
+        last_loc = _prefix_last_locs(batch, prefix_tensors, prefix_in_place)
         # Capacity views are separate from the logical lengths written below.
         alloc_prefix_lens = prefix_lens_device
         alloc_prefix_lens_cpu = prefix_lens_cpu
@@ -533,6 +617,7 @@ def alloc_for_extend(
         extend_lens_cpu,
         prefix_tensors,
         batch.req_to_token_pool,
+        prefix_in_place,
     )
     try:
         batch.req_to_token_pool.alloc_aux_to_lengths(
@@ -570,7 +655,12 @@ def _alloc_extend_loc_with_kv_reuse(
     extend_lens_cpu: torch.Tensor,
     req_pool_indices_device: torch.Tensor,
     alloc_page_size: int,
+    *,
+    prefix_in_place: Optional[list[bool]] = None,
 ) -> torch.Tensor:
+    # None: no prefix is an in-place view of a held row.
+    if prefix_in_place is None:
+        prefix_in_place = [False] * len(prefix_tensors)
     device = batch.device
     req_to_token = batch.req_to_token_pool.req_to_token
 
@@ -606,10 +696,7 @@ def _alloc_extend_loc_with_kv_reuse(
                 ],
                 dtype=torch.int64,
             )
-            last_loc = [
-                (t[-1:] if len(t) > 0 else torch.tensor([-1], device=device))
-                for t in prefix_tensors
-            ]
+            last_loc = _prefix_last_locs(batch, prefix_tensors, prefix_in_place)
             fresh_slots = alloc_paged_token_slots_extend(
                 tree_cache=batch.tree_cache,
                 prefix_lens=prefix_lens_cpu.to(device, non_blocking=True),
