@@ -1,15 +1,20 @@
 """The fused DSA prologue kernels must write exactly what the stock launches they replace
 write: the index-K page bytes (FP8 preshuffled or MXFP4, DCP-owner rows only), the query
 codes / scales / head-gate weights, and the fp8_ds_mla KV rows. Runs the Triton kernels
-in the interpreter on CPU against the stock Triton kernels (the reference of AITER's FP8
-index-K store is index_k_norm_store, which mirrors it)."""
+against the stock kernels on the GPU of an AMD runner, and in the Triton interpreter on
+a CPU runner. The FP8 index-K reference is AITER's indexer_k_quant_and_cache (the stock
+store) where AITER is installed, and index_k_norm_store (its Triton mirror) everywhere;
+the KV rows' reference is the pool's stock write, _set_mla_kv_buffer_impl."""
 
+import importlib.util
 import os
 import subprocess
 import sys
 import unittest
 
 import torch
+import triton.language as tl
+from triton.runtime.interpreter import InterpretedFunction
 
 from sglang.kernels.ops.attention.dsa import dsa_prologue_hip as fused
 from sglang.kernels.ops.attention.dsa import fp4_index_hip, head_gate
@@ -18,28 +23,41 @@ from sglang.kernels.ops.attention.dsa.index_k_norm_store import index_k_norm_sto
 from sglang.kernels.ops.attention.fla.layernorm_gated import (
     _layer_norm_fwd_1pass_kernel,
 )
+from sglang.kernels.ops.kvcache.mla_buffer import _set_mla_kv_buffer_impl
 from sglang.kernels.ops.quantization.dsa_quant_k_cache import quantize_k_cache_separate
-from sglang.test.ci.ci_register import register_cpu_ci
+from sglang.test.ci.ci_register import register_amd_ci, register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
 register_cpu_ci(est_time=60, suite="base-a-test-cpu")
+# the prologue is gated to gfx950: its device run is on the MI35x runner
+register_amd_ci(est_time=30, suite="base-b-test-1-gpu-small-amd-mi35x")
+
+DEVICE = "cuda" if torch.cuda.is_available() else "cpu"
+# Triton picks the interpreter when a kernel is decorated, so TRITON_INTERPRET=1 must be set
+# before triton is imported; a CPU runner that imported it first reruns the kernels in a child.
+KERNELS_RUN_HERE = DEVICE == "cuda" or isinstance(tl.max, InterpretedFunction)
+needs_kernels = unittest.skipUnless(
+    KERNELS_RUN_HERE, "run by TestInTritonInterpreter in a fresh interpreter"
+)
+
+HAS_AITER = DEVICE == "cuda" and importlib.util.find_spec("aiter") is not None
 
 HEADS, D, PAGE, PAGES = 32, 128, 64, 6
 EPS = 1e-6
 SOFTMAX = D**-0.5
-_INTERPRET = os.environ.get("TRITON_INTERPRET") == "1"
-_IN_INTERPRETER = unittest.skipUnless(_INTERPRET, "runs in the interpreter process")
 
 
 def _inputs(tokens, seed, front_cols=3808):
     """Query [T, 32, 128]; key and head gate as column slices of a merged GEMM output."""
     g = torch.Generator().manual_seed(seed)
-    front = (torch.randn(tokens, front_cols, generator=g) * 3).to(torch.bfloat16)
+    front = (torch.randn(tokens, front_cols, generator=g) * 3).to(
+        DEVICE, torch.bfloat16
+    )
     key = front[:, 2112 : 2112 + D]
     gate = front[:, 2240 : 2240 + HEADS]
-    query = (torch.randn(tokens, HEADS, D, generator=g) * 2).to(torch.bfloat16)
-    w = 1 + 0.1 * torch.randn(D, generator=g)
-    b = 0.1 * torch.randn(D, generator=g)
+    query = (torch.randn(tokens, HEADS, D, generator=g) * 2).to(DEVICE, torch.bfloat16)
+    w = (1 + 0.1 * torch.randn(D, generator=g)).to(DEVICE)
+    b = (0.1 * torch.randn(D, generator=g)).to(DEVICE)
     return query, gate, key, w, b
 
 
@@ -47,7 +65,7 @@ def _loc(tokens, seed, dcp_size):
     g = torch.Generator().manual_seed(seed + 100)
     loc = torch.randperm(PAGES * PAGE * dcp_size, generator=g)[:tokens].to(torch.int64)
     loc[::5] = -1
-    return loc
+    return loc.to(DEVICE)
 
 
 def _local(loc, dcp_size, dcp_rank):
@@ -62,7 +80,7 @@ def _stock_q_fp8(query, gate, scale_fmt):
     """indexer_q_quant_head_gate's launch (its wrapper asserts a GPU tensor)."""
     tokens, heads, _ = query.shape
     q8 = torch.empty_like(query, dtype=torch.float8_e4m3fn)
-    weights = torch.empty((tokens, heads, 1), dtype=torch.float32)
+    weights = torch.empty((tokens, heads, 1), dtype=torch.float32, device=DEVICE)
     head_gate._indexer_q_quant_head_gate_kernel[(-(-tokens * heads // 32),)](
         query,
         gate,
@@ -82,9 +100,9 @@ def _stock_q_fp8(query, gate, scale_fmt):
 def _stock_q_fp4(query, gate):
     """indexer_q_fp4_head_gate's launch."""
     tokens, heads, _ = query.shape
-    payload = torch.empty((tokens, heads, 64), dtype=torch.uint8)
-    scale = torch.empty((tokens, 1, 4, 16, 4), dtype=torch.uint8)
-    weights = torch.empty((tokens, heads, 1), dtype=torch.float32)
+    payload = torch.empty((tokens, heads, 64), dtype=torch.uint8, device=DEVICE)
+    scale = torch.empty((tokens, 1, 4, 16, 4), dtype=torch.uint8, device=DEVICE)
+    weights = torch.empty((tokens, heads, 1), dtype=torch.float32, device=DEVICE)
     fp4_index_hip._q_fp4_head_gate_kernel[(tokens, 4)](
         query,
         gate,
@@ -103,8 +121,8 @@ def _stock_q_fp4(query, gate):
 def _stock_layer_norm(key, w, b):
     """Fp32LayerNormHip's launch (rms_norm_gated, no gate, one row per program)."""
     m = key.shape[0]
-    out = torch.empty((m, D), dtype=key.dtype)
-    stats = torch.empty(m, dtype=torch.float32)
+    out = torch.empty((m, D), dtype=key.dtype, device=DEVICE)
+    stats = torch.empty(m, dtype=torch.float32, device=DEVICE)
     _layer_norm_fwd_1pass_kernel[(m, 1)](
         key,
         out,
@@ -135,12 +153,14 @@ def _stock_layer_norm(key, w, b):
     return out
 
 
-@_IN_INTERPRETER
+@needs_kernels
 class TestIndexPrepFp8(CustomTestCase):
     def _run(self, tokens, dcp_size, dcp_rank, scale_fmt="ue8m0", seed=0):
         query, gate, key, w, b = _inputs(tokens, seed)
         loc = _loc(tokens, seed, dcp_size)
-        cache = torch.randint(0, 255, (PAGES, PAGE * (D + 4)), dtype=torch.uint8)
+        cache = torch.randint(
+            0, 255, (PAGES, PAGE * (D + 4)), dtype=torch.uint8, device=DEVICE
+        )
         ref_cache = cache.clone()
 
         q8, weights = fused.index_qk_prep_fp8(
@@ -176,10 +196,127 @@ class TestIndexPrepFp8(CustomTestCase):
         self._run(tokens=8, dcp_size=1, dcp_rank=0)
         self._run(tokens=48, dcp_size=8, dcp_rank=3, seed=1)
 
+    @unittest.skipUnless(HAS_AITER, "the stock FP8 index-K store is AITER's (GPU)")
+    def test_key_store_matches_aiter(self):
+        from aiter.ops.cache import indexer_k_quant_and_cache
+
+        for tokens, dcp_size, dcp_rank in ((8, 1, 0), (96, 8, 3)):
+            with self.subTest(tokens=tokens, dcp_size=dcp_size):
+                query, gate, key, w, b = _inputs(tokens, tokens)
+                loc = _loc(tokens, tokens, dcp_size)
+                cache, ref = (
+                    torch.zeros(
+                        (PAGES * dcp_size, PAGE * (D + 4)),
+                        dtype=torch.uint8,
+                        device=DEVICE,
+                    )
+                    for _ in range(2)
+                )
+                fused.index_qk_prep_fp8(
+                    query=query,
+                    gate=gate,
+                    softmax_scale=SOFTMAX,
+                    scale_fmt="ue8m0",
+                    key=key,
+                    norm_weight=w,
+                    norm_bias=b,
+                    eps=EPS,
+                    index_k_cache=cache,
+                    loc=loc,
+                    dcp_size=dcp_size,
+                    dcp_rank=dcp_rank,
+                )
+                # the stock store: k_norm, then AITER's quant + preshuffled page store
+                indexer_k_quant_and_cache(
+                    _stock_layer_norm(key, w, b),
+                    ref.view(-1, PAGE, D + 4).view(torch.float8_e4m3fn),
+                    _local(loc, dcp_size, dcp_rank),
+                    D,
+                    "ue8m0",
+                    preshuffle=True,
+                )
+                self.assertGreater(int(ref.count_nonzero()), 0)
+                self.assertTrue(torch.equal(cache, ref))
+
+    def test_plain_layout_holds_the_preshuffled_bytes(self):
+        # preshuffle=False: slot-major [64 x 128] fp8 then [64] fp32 scales per page;
+        # the same values the preshuffled store (checked against the stock store above)
+        # writes in 16 x 16 tiles
+        query, gate, key, w, b = _inputs(24, 3)
+        loc = _loc(24, 3, 8)
+        caches = {}
+        for preshuffle in (True, False):
+            caches[preshuffle] = torch.zeros(
+                (PAGES, PAGE * (D + 4)), dtype=torch.uint8, device=DEVICE
+            )
+            fused.index_qk_prep_fp8(
+                query=query,
+                gate=gate,
+                softmax_scale=SOFTMAX,
+                scale_fmt="ue8m0",
+                key=key,
+                norm_weight=w,
+                norm_bias=b,
+                eps=EPS,
+                index_k_cache=caches[preshuffle],
+                loc=loc,
+                preshuffle=preshuffle,
+                dcp_size=8,
+                dcp_rank=1,
+            )
+        values = caches[True][:, : PAGE * D].view(PAGES, PAGE // 16, D // 16, 16, 16)
+        plain = values.permute(0, 1, 3, 2, 4).reshape(PAGES, PAGE * D)
+        self.assertTrue(torch.equal(caches[False][:, : PAGE * D], plain))
+        self.assertTrue(
+            torch.equal(caches[False][:, PAGE * D :], caches[True][:, PAGE * D :])
+        )
+        self.assertGreater(int(caches[False].count_nonzero()), 0)
+
+    def test_unrounded_scale_query_matches_stock(self):
+        # scale_fmt None: the query quant and head gate without ue8m0 rounding
+        query, gate, key, w, b = _inputs(16, 5)
+        q8, weights = fused.index_qk_prep_fp8(
+            query=query,
+            gate=gate,
+            softmax_scale=SOFTMAX,
+            scale_fmt=None,
+            key=key,
+            norm_weight=w,
+            norm_bias=b,
+            eps=EPS,
+            index_k_cache=torch.zeros(
+                (PAGES, PAGE * (D + 4)), dtype=torch.uint8, device=DEVICE
+            ),
+            loc=torch.full((16,), -1, dtype=torch.int64, device=DEVICE),
+        )
+        ref_q8, ref_weights = _stock_q_fp8(query, gate, None)
+        self.assertTrue(torch.equal(q8.view(torch.uint8), ref_q8.view(torch.uint8)))
+        self.assertTrue(torch.equal(weights, ref_weights))
+
+    def test_non_contiguous_cache_is_rejected(self):
+        query, gate, key, w, b = _inputs(8, 9)
+        cache = torch.zeros(
+            (PAGES, 2 * PAGE * (D + 4)), dtype=torch.uint8, device=DEVICE
+        )
+        with self.assertRaises(AssertionError):
+            fused.index_qk_prep_fp8(
+                query=query,
+                gate=gate,
+                softmax_scale=SOFTMAX,
+                scale_fmt="ue8m0",
+                key=key,
+                norm_weight=w,
+                norm_bias=b,
+                eps=EPS,
+                index_k_cache=cache[:, : PAGE * (D + 4)],
+                loc=_loc(8, 9, 1),
+            )
+
     def test_other_ranks_rows_untouched(self):
         query, gate, key, w, b = _inputs(16, 7)
-        loc = torch.arange(16, dtype=torch.int64) * 8 + 5  # all owned by rank 5
-        cache = torch.zeros((PAGES, PAGE * (D + 4)), dtype=torch.uint8)
+        # all owned by rank 5
+        loc = torch.arange(16, dtype=torch.int64, device=DEVICE) * 8 + 5
+        cache = torch.zeros((PAGES, PAGE * (D + 4)), dtype=torch.uint8, device=DEVICE)
         fused.index_qk_prep_fp8(
             query=query,
             gate=gate,
@@ -197,14 +334,18 @@ class TestIndexPrepFp8(CustomTestCase):
         self.assertEqual(int(cache.count_nonzero()), 0)
 
 
-@_IN_INTERPRETER
+@needs_kernels
 class TestIndexPrepFp4(CustomTestCase):
     def test_matches_stock_launches(self):
         for tokens, dcp_size, dcp_rank in ((8, 1, 0), (40, 8, 6)):
             query, gate, key, w, b = _inputs(tokens, tokens)
             loc = _loc(tokens, tokens, dcp_size)
-            payload = torch.randint(0, 255, (PAGES, 4096), dtype=torch.uint8)
-            scale = torch.randint(0, 255, (PAGES, 256), dtype=torch.uint8)
+            payload = torch.randint(
+                0, 255, (PAGES, 4096), dtype=torch.uint8, device=DEVICE
+            )
+            scale = torch.randint(
+                0, 255, (PAGES, 256), dtype=torch.uint8, device=DEVICE
+            )
             ref_payload, ref_scale = payload.clone(), scale.clone()
 
             q, weights = fused.index_qk_prep_fp4(
@@ -235,26 +376,45 @@ class TestIndexPrepFp4(CustomTestCase):
             self.assertTrue(torch.equal(scale, ref_scale))
 
 
-@_IN_INTERPRETER
+@needs_kernels
 class TestFp8DsMlaStore(CustomTestCase):
     def _reference(self, buf, loc, nope, rope, ue8m0, dcp_size, dcp_rank):
-        """quantize_k_cache_separate, then set_mla_kv_buffer_kernel's owner rule."""
+        """The pool's stock write: quantize_k_cache_separate, then its scatter."""
         nope_b, rope_b = quantize_k_cache_separate(nope, rope, scale_ue8m0=ue8m0)
-        rows = torch.cat([nope_b, rope_b], dim=-1).squeeze(1)
-        for t, l in enumerate(loc.tolist()):
-            if l != 0 and l % dcp_size == dcp_rank:
-                buf[l // dcp_size, 0] = rows[t]
+        # the stock scatter has no negative-slot check (it would write row -1); the fused
+        # kernel skips padding slots, so the reference leaves them out
+        keep = loc >= 0
+        _set_mla_kv_buffer_impl(
+            buf,
+            loc[keep],
+            nope_b[keep],
+            rope_b[keep],
+            reserved_skip_index=0,
+            dcp_world_size=dcp_size,
+            dcp_rank=dcp_rank,
+        )
 
     def test_matches_stock_launches(self):
         g = torch.Generator().manual_seed(0)
-        for tokens, ue8m0, dcp_size, dcp_rank in ((8, True, 1, 0), (48, False, 8, 2)):
-            latent = (torch.randn(tokens, 2112, generator=g) * 4).to(torch.bfloat16)
+        cases = ((8, True, 1, 0), (48, False, 8, 2), (24, True, 8, 0))
+        for tokens, ue8m0, dcp_size, dcp_rank in cases:
+            latent = (torch.randn(tokens, 2112, generator=g) * 4).to(
+                DEVICE, torch.bfloat16
+            )
             nope = latent[:, 1536:2048].unsqueeze(1)
             rope = latent[:, 2048:2112].unsqueeze(1)
             loc = torch.randperm(64 * dcp_size, generator=g)[:tokens]
-            loc[0] = 0  # the reserved padding slot is never written
-            buf = torch.randint(0, 255, (64, 1, 656), dtype=torch.uint8)
-            ref = buf.clone()
+            loc[0] = 0  # the reserved padding slot is never written (rank 0 owns it)
+            loc[1] = -1  # nor a negative (padding) slot, dcp_size 1 included
+            # -N % N == 0: without the check rank 0 would write row -1
+            loc[2] = -dcp_size
+            loc = loc.to(DEVICE)
+            # one guard row before the buffer: row -1 of a negative slot would land there
+            storage = torch.randint(
+                0, 255, (65, 1, 656), dtype=torch.uint8, device=DEVICE
+            )
+            ref_storage = storage.clone()
+            buf, ref = storage[1:], ref_storage[1:]
             fused.fp8_ds_mla_store(
                 buf,
                 loc,
@@ -265,22 +425,30 @@ class TestFp8DsMlaStore(CustomTestCase):
                 dcp_rank=dcp_rank,
             )
             self._reference(ref, loc, nope, rope, ue8m0, dcp_size, dcp_rank)
-            self.assertTrue(torch.equal(buf, ref))
+            self.assertTrue(torch.equal(storage, ref_storage))
 
 
-@unittest.skipIf(_INTERPRET, "already in the interpreter process")
-class TestUnderTritonInterpreter(CustomTestCase):
-    def test_kernels_in_a_fresh_interpreter_process(self):
-        # Triton reads TRITON_INTERPRET when each kernel is decorated, so a process
-        # that already imported kernels (the CI runner preloads them) cannot switch.
-        r = subprocess.run(
-            [sys.executable, os.path.abspath(__file__)],
-            env={**os.environ, "TRITON_INTERPRET": "1"},
-            capture_output=True,
-            text=True,
-        )
-        self.assertEqual(r.returncode, 0, r.stderr[-4000:])
-        self.assertIn("OK (skipped=1)", r.stderr)
+if not KERNELS_RUN_HERE:
+    # defined only on a CPU runner that imported triton first, so a GPU or interpreted run
+    # (the checks above run in-process) reports no skip
+    class TestInTritonInterpreter(CustomTestCase):
+        """The kernel checks in a fresh interpreter."""
+
+        def test_kernel_checks_pass_in_the_interpreter(self):
+            child = subprocess.run(
+                [
+                    sys.executable,
+                    os.path.abspath(__file__),
+                    "TestIndexPrepFp8",
+                    "TestIndexPrepFp4",
+                    "TestFp8DsMlaStore",
+                ],
+                env={**os.environ, "TRITON_INTERPRET": "1"},
+                capture_output=True,
+                text=True,
+                timeout=900,
+            )
+            self.assertEqual(child.returncode, 0, child.stderr[-4000:])
 
 
 if __name__ == "__main__":

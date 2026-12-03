@@ -234,7 +234,10 @@ def _check_key_norm(key, norm_weight, norm_bias, loc) -> int:
     assert norm_weight.shape == (HEAD_DIM,) and norm_bias.shape == (HEAD_DIM,)
     assert norm_weight.dtype == norm_bias.dtype == torch.float32
     assert loc.ndim == 1 and loc.stride(0) == 1
-    return min(key.shape[0], loc.shape[0])
+    assert loc.shape[0] == key.shape[0], (
+        f"{key.shape[0]} keys but {loc.shape[0]} write slots"
+    )
+    return key.shape[0]
 
 
 def _check_query_gate(query, gate) -> tuple[int, int]:
@@ -255,7 +258,7 @@ def index_qk_prep_fp8(
     norm_weight: torch.Tensor,
     norm_bias: torch.Tensor,
     eps: float,
-    index_k_cache: Optional[torch.Tensor],
+    index_k_cache: torch.Tensor,
     loc: torch.Tensor,
     *,
     page_size: int = 64,
@@ -267,24 +270,27 @@ def index_qk_prep_fp8(
 
     query [T, H, 128] bf16 (contiguous), gate [T, H] bf16 (row stride free), key
     [T, 128] bf16 pre-LayerNorm (row stride free), index_k_cache the layer's index-K
-    buffer (any view of its ``[pages, page_size * 132]`` bytes; None skips the key
-    store) and loc the widened int64 write slots. Returns (q_fp8 [T, H, 128],
-    weights [T, H, 1] fp32) as ``indexer_q_quant_head_gate`` does."""
+    buffer (a contiguous view of its ``[pages, page_size * 132]`` bytes) and loc the
+    widened int64 write slots. Returns (q_fp8 [T, H, 128], weights [T, H, 1] fp32) as
+    ``indexer_q_quant_head_gate`` does."""
     tokens, heads = _check_query_gate(query, gate)
     num_keys = _check_key_norm(key, norm_weight, norm_bias, loc)
-    if index_k_cache is None:
-        num_keys = 0
     q8 = torch.empty_like(query, dtype=torch.float8_e4m3fn)
     weights = torch.empty((tokens, heads, 1), device=query.device, dtype=torch.float32)
     q_programs = triton.cdiv(tokens * heads, _Q_ROWS_PER_PROGRAM)
     if q_programs + num_keys == 0:
         return q8, weights
-    if index_k_cache is None:
-        flat = q8.view(-1)
-        scales = weights.view(-1)
-    else:
-        flat = index_k_cache.reshape(-1).view(torch.uint8).view(torch.float8_e4m3fn)
-        scales = flat.view(torch.uint8).view(torch.float32)
+    assert index_k_cache.is_contiguous(), "the index-K store addresses raw page bytes"
+    assert (
+        index_k_cache.numel()
+        * index_k_cache.element_size()
+        % (page_size * (HEAD_DIM + 4))
+        == 0
+    ), (
+        f"index-K buffer {tuple(index_k_cache.shape)} is not whole {page_size}-slot pages"
+    )
+    flat = index_k_cache.view(-1).view(torch.uint8).view(torch.float8_e4m3fn)
+    scales = flat.view(torch.uint8).view(torch.float32)
     _index_qk_prep_fp8_kernel[(q_programs + num_keys,)](
         query,
         gate,
@@ -323,8 +329,8 @@ def index_qk_prep_fp4(
     norm_weight: torch.Tensor,
     norm_bias: torch.Tensor,
     eps: float,
-    payload: Optional[torch.Tensor],
-    scale: Optional[torch.Tensor],
+    payload: torch.Tensor,
+    scale: torch.Tensor,
     loc: torch.Tensor,
     *,
     dcp_size: int = 1,
@@ -333,14 +339,18 @@ def index_qk_prep_fp4(
 ):
     """One launch for the MXFP4 indexer prologue: returns (Fp4IndexQuery, weights
     [T, H, 1]) as ``indexer_q_fp4_head_gate`` does and stores the LayerNorm'd keys
-    as ``store_fp4_index_k`` does (payload / scale None skip the store)."""
+    as ``store_fp4_index_k`` does."""
     from sglang.kernels.ops.attention.dsa.fp4_index_hip import Fp4IndexQuery
 
     tokens, heads = _check_query_gate(query, gate)
     assert heads % 16 == 0 and heads <= 64, f"{heads} heads: AITER takes 16-head groups"
     num_keys = _check_key_norm(key, norm_weight, norm_bias, loc)
-    if payload is None:
-        num_keys = 0
+    # 64-slot pages: [pages, 4096] payload bytes and [pages, 256] scale bytes
+    pages = payload.shape[0]
+    assert payload.is_contiguous() and scale.is_contiguous()
+    assert payload.numel() * payload.element_size() == pages * 4096, payload.shape
+    assert scale.shape[0] == pages, (payload.shape, scale.shape)
+    assert scale.numel() * scale.element_size() == pages * 256, scale.shape
     q_payload = torch.empty(
         (tokens, heads, HEAD_DIM // 2), dtype=torch.uint8, device=query.device
     )
@@ -349,8 +359,6 @@ def index_qk_prep_fp4(
     hb = _Q_FP4_HEADS_PER_PROGRAM
     q_programs = tokens * (64 // hb)
     if q_programs + num_keys:
-        if payload is None:
-            payload, scale = q_payload, q_scale
         _index_qk_prep_fp4_kernel[(q_programs + num_keys,)](
             query,
             gate,
@@ -401,7 +409,8 @@ def _fp8_ds_mla_store_kernel(
     t = tl.program_id(0).to(tl.int64)
     loc = tl.load(LOC + t).to(tl.int64)
     # set_mla_kv_buffer_kernel's owner rule and reserved slot
-    if (loc != reserved_skip_index) & (loc % DCP_SIZE == DCP_RANK):
+    # negative slots are padding (as in _local_slot); -1 % 1 == 0 would otherwise pass
+    if (loc >= 0) & (loc != reserved_skip_index) & (loc % DCP_SIZE == DCP_RANK):
         row = loc // DCP_SIZE
         # _quantize_k_cache_fast_kernel, one [TILES, 128] tile per token
         tiles = tl.arange(0, TILES)
@@ -460,8 +469,10 @@ def fp8_ds_mla_store(
     row_stride = kv_buffer.stride(0) * kv_buffer.element_size()
     assert kv_buffer.shape[-1] * kv_buffer.element_size() == row_bytes
     assert row_stride % 4 == 0 and kv_buffer.stride(-1) == 1
-    n = min(t, loc.numel())
-    if n == 0:
+    assert loc.ndim == 1 and loc.is_contiguous() and loc.numel() == t, (
+        f"{t} rows but write slots {tuple(loc.shape)} (stride {loc.stride()})"
+    )
+    if t == 0:
         return
     # a flat byte view of the buffer's storage from its first row
     flat = torch.as_strided(
@@ -470,7 +481,7 @@ def fp8_ds_mla_store(
         (1,),
     )
     fp8 = torch.float8_e4m3fn
-    _fp8_ds_mla_store_kernel[(n,)](
+    _fp8_ds_mla_store_kernel[(t,)](
         nope,
         rope,
         loc,

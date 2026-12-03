@@ -10,7 +10,9 @@ Parts (SGLANG_ROCM_K3_DSA_FUSED_PROLOGUE_PARTS, default all):
   indexer and the gated o_proj of the same layer forward.
 - ``index``: the index key LayerNorm, the index-K store (FP8 or MXFP4 pages) and the
   query quant + head-gate weights in one launch (``index_qk_prep_fp8/fp4``).
-- ``kv``: the fp8_ds_mla KV store (tile quant + DCP-owner scatter) in one launch.
+- ``kv``: the fp8_ds_mla KV store (tile quant + DCP-owner scatter) in one launch. The
+  pool takes it for Kimi-K3.1's fp8_ds_mla rows only (power-of-two tile scales,
+  ``kv_scale_ue8m0``), prefill writes included, writing the bytes the stock write does.
 
 Every part declines (stock path) outside the shapes it mirrors; the decision depends
 only on module setup and the forward mode, which all ranks share.
@@ -43,10 +45,12 @@ def enabled_parts() -> frozenset:
     raw = envs.SGLANG_ROCM_K3_DSA_FUSED_PROLOGUE_PARTS.get() or ""
     parts = frozenset(p.strip() for p in raw.split(",") if p.strip())
     unknown = parts - set(PARTS)
-    if unknown:
+    if unknown or not parts:
         raise ValueError(
-            f"SGLANG_ROCM_K3_DSA_FUSED_PROLOGUE_PARTS: unknown {sorted(unknown)}; "
-            f"choose from {PARTS}"
+            f"SGLANG_ROCM_K3_DSA_FUSED_PROLOGUE_PARTS={raw!r}: "
+            + (f"unknown {sorted(unknown)}; " if unknown else "no part given; ")
+            + f"choose one or more of {PARTS}, or unset "
+            "SGLANG_ENABLE_ROCM_K3_DSA_FUSED_PROLOGUE to run none"
         )
     return parts
 
@@ -61,7 +65,7 @@ def part_enabled(part: str) -> bool:
 def _bf16_weight(module) -> Optional[torch.Tensor]:
     from sglang.srt.layers.quantization.unquant import UnquantizedLinearMethod
 
-    if module is None or not isinstance(module.quant_method, UnquantizedLinearMethod):
+    if not isinstance(module.quant_method, UnquantizedLinearMethod):
         return None
     weight = module.weight
     if weight.dtype != torch.bfloat16 or weight.ndim != 2:
@@ -89,7 +93,7 @@ def merge_front_weights(attn) -> Optional[DsaFront]:
     if (
         prologue is None
         or not attn.use_output_gate
-        or "_kimi_split_gguf_kv_b" in vars(attn)
+        or getattr(attn, "_kimi_split_gguf_kv_b", False)
     ):
         return None
     mods = [
@@ -98,6 +102,9 @@ def merge_front_weights(attn) -> Optional[DsaFront]:
         indexer.weights_proj,
         attn.g_proj,
     ]
+    # the merged GEMM has no bias: a module with one keeps the stock GEMMs
+    if any(m.bias is not None for m in mods):
+        return None
     weights = [_bf16_weight(m) for m in mods]
     if any(w is None for w in weights) or len({w.shape[1] for w in weights}) != 1:
         return None
@@ -132,7 +139,7 @@ def front_applies(attn, hidden_states, forward_batch) -> bool:
         and hidden_states.dtype == torch.bfloat16
         and hidden_states.ndim == 2
         and (mode.is_decode_or_idle() or mode.is_target_verify())
-        and "_mono_pre" not in vars(attn)
+        and attn.__dict__.get("_mono_pre") is None
         and not is_cp_active(forward_batch)
     )
 
@@ -180,13 +187,34 @@ def index_qk_prep(indexer, forward_batch, layer_id: int, query, gate, key):
     """(query, weights) as RocmNoPEPrologue.forward returns them, with the key stored;
     None declines (nothing was written)."""
     from sglang.kernels.ops.attention.dsa import dsa_prologue_hip as kernels
+
+    plan = index_qk_prep_plan(indexer, forward_batch, layer_id, query, gate, key)
+    if plan is None:
+        return None
+    fp4, kwargs = plan
+    if fp4:
+        return kernels.index_qk_prep_fp4(**kwargs)
+    return kernels.index_qk_prep_fp8(**kwargs)
+
+
+def index_qk_prep_plan(indexer, forward_batch, layer_id: int, query, gate, key):
+    """(fp4, kwargs of index_qk_prep_fp4 / index_qk_prep_fp8) once the stock store's
+    pool hooks have run; None declines before any of them."""
     from sglang.srt.layers.attention.dsa import dsa_indexer as stock
+    from sglang.srt.layers.cp.utils import is_cp_active
     from sglang.srt.mem_cache.dsa_cache_layer_split import LayerSplitDSATokenToKVPool
     from sglang.srt.model_executor.forward_context import get_token_to_kv_pool
 
+    mode = forward_batch.forward_mode
+    # decode / target verify only (prefill and context parallelism keep the stock path)
+    if not (mode.is_decode_or_idle() or mode.is_target_verify()) or is_cp_active(
+        forward_batch
+    ):
+        return None
     norm = _key_norm_params(indexer)
     if (
         norm is None
+        or forward_batch.out_cache_loc.shape[0] != key.shape[0]
         or not stock._use_aiter
         or indexer.head_dim != 128
         or key.dtype != torch.bfloat16
@@ -201,12 +229,15 @@ def index_qk_prep(indexer, forward_batch, layer_id: int, query, gate, key):
     if isinstance(pool, LayerSplitDSATokenToKVPool):
         return None
     fp4 = indexer.fp4_index_k
+    # the FP4 key store addresses 64-slot pages (index_qk_prep_fp4)
+    if fp4 and pool.index_page_size != 64:
+        return None
     if not fp4 and (indexer.block_size != 128 or pool.index_page_size % 16):
         return None
-    # the stock store's pool hooks, in its order
+    # the stock store's pool hook (layer-split pools, the only ones that own a subset of
+    # layers, declined above)
     if hasattr(pool, "invalidate_index_buffer_for_layer"):
         pool.invalidate_index_buffer_for_layer(layer_id)
-    owned = not hasattr(pool, "_is_layer_owned") or pool._is_layer_owned(layer_id)
     dcp_size, dcp_rank = stock._index_k_dcp()
     loc = forward_batch.out_cache_loc.contiguous()
     q3 = query.view(-1, indexer.n_heads, indexer.head_dim)
@@ -224,14 +255,11 @@ def index_qk_prep(indexer, forward_batch, layer_id: int, query, gate, key):
         dcp_rank=dcp_rank,
     )
     if fp4:
-        payload, scale = (
-            pool.get_index_k_fp4_buffers(layer_id) if owned else (None, None)
-        )
-        return kernels.index_qk_prep_fp4(payload=payload, scale=scale, **common)
-    cache = pool.get_index_k_with_scale_buffer(layer_id=layer_id) if owned else None
-    return kernels.index_qk_prep_fp8(
+        payload, scale = pool.get_index_k_fp4_buffers(layer_id)
+        return True, dict(payload=payload, scale=scale, **common)
+    return False, dict(
         scale_fmt=indexer.scale_fmt,
-        index_k_cache=cache,
+        index_k_cache=pool.get_index_k_with_scale_buffer(layer_id=layer_id),
         page_size=pool.index_page_size,
         preshuffle=stock._use_aiter_preshuffle,
         **common,
@@ -243,12 +271,33 @@ def index_qk_prep(indexer, forward_batch, layer_id: int, query, gate, key):
 
 def fp8_ds_mla_store(pool, dst_buffer, loc, cache_k_nope, cache_k_rope) -> bool:
     """The pool's dsa_kv_cache_store_fp8 write in one launch; False declines."""
+    if not part_enabled("kv"):
+        return False
     from sglang.kernels.ops.attention.dsa import dsa_prologue_hip as kernels
+
+    plan = fp8_ds_mla_store_plan(pool, dst_buffer, loc, cache_k_nope, cache_k_rope)
+    if plan is None:
+        return False
+    kernels.fp8_ds_mla_store(
+        plan["kv_buffer"],
+        plan["loc"],
+        plan["k_nope"],
+        plan["k_rope"],
+        scale_ue8m0=plan["scale_ue8m0"],
+        dcp_size=plan["dcp_size"],
+        dcp_rank=plan["dcp_rank"],
+    )
+    return True
+
+
+def fp8_ds_mla_store_plan(
+    pool, dst_buffer, loc, cache_k_nope, cache_k_rope
+) -> Optional[dict]:
+    """The arguments of the one-launch fp8_ds_mla write of this pool write (kv_buffer,
+    loc, k_nope, k_rope, scale_ue8m0, dcp_size, dcp_rank); None declines."""
     from sglang.kernels.ops.kvcache.paged_rows import paged_layout
     from sglang.srt.runtime_context import get_parallel
 
-    if not part_enabled("kv"):
-        return False
     nope_dim = cache_k_nope.shape[-1]
     rope_dim = 0 if cache_k_rope is None else cache_k_rope.shape[-1]
     if (
@@ -263,20 +312,18 @@ def fp8_ds_mla_store(pool, dst_buffer, loc, cache_k_nope, cache_k_rope) -> bool:
         or (cache_k_nope.ndim == 3 and cache_k_nope.shape[1] != 1)
         or paged_layout(dst_buffer) is not None
         or dst_buffer.stride(-1) != 1
+        or loc.numel() != cache_k_nope.shape[0]
     ):
-        return False
-    if pool.write_loc_is_dcp_resolved or pool.dcp_replicated:
-        dcp_size, dcp_rank = 1, 0
-    else:
-        parallel = get_parallel()
-        dcp_size, dcp_rank = parallel.attn_dcp_size, parallel.attn_dcp_rank
-    kernels.fp8_ds_mla_store(
-        dst_buffer,
-        loc.contiguous(),
-        cache_k_nope,
-        cache_k_rope,
+        return None
+    # the pool's own owner rule and reserved slot (0), as its stock scatter takes them
+    dcp_size = pool._write_loc_dcp_span
+    dcp_rank = get_parallel().attn_dcp_rank if dcp_size > 1 else 0
+    return dict(
+        kv_buffer=dst_buffer,
+        loc=loc.contiguous(),
+        k_nope=cache_k_nope,
+        k_rope=cache_k_rope,
         scale_ue8m0=pool.kv_scale_ue8m0,
         dcp_size=dcp_size,
         dcp_rank=dcp_rank,
     )
-    return True
