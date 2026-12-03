@@ -100,6 +100,11 @@ _MAX_GRAPH_INPUTS = 131072
 # 756 KB, where the all-reduce alone still takes 1shot_push), and in between
 # every option is within ~1 us.
 _FUSED_RMSNORM_1SHOT_MAX_BYTES = 256 * 1024
+# At TP2 and TP4 (hidden 4096, CUDA graphs) the fused 2shot is at best even
+# with all-reduce + norm and up to 7 us behind, while the fused 1shot wins up
+# to 2 MB at TP2 (0.9-1.7 us) and 1 MB at TP4 (0.2-2 us); above these the two
+# run apart.
+_FUSED_RMSNORM_SMALL_TP_1SHOT_MAX_BYTES = {2: 2 << 20, 4: 1 << 20}
 _FUSED_RMSNORM_PARTIALS = 4096
 # resolved once at import time; explicit constructor sizes take precedence
 _DEFAULT_MAX_SIZE = envs.SGLANG_CUSTOM_ALL_REDUCE_V2_MAX_SIZE_KB.get() * 1024
@@ -549,7 +554,9 @@ class CustomAllReduceV2:
         all-reduce would not take the push plane; the caller then all-reduces
         and norms separately. Up to ``_FUSED_RMSNORM_1SHOT_MAX_BYTES`` the
         fused 1shot_push runs, above it the fused 2shot_push, whichever push
-        algorithm the plain all-reduce would take.
+        algorithm the plain all-reduce would take. At the world sizes in
+        ``_FUSED_RMSNORM_SMALL_TP_1SHOT_MAX_BYTES`` only the fused 1shot_push
+        runs, up to that size.
         """
         if self.disabled or not is_gfx1250_supported() or input.dim() != 2:
             return None
@@ -583,7 +590,12 @@ class CustomAllReduceV2:
                 return None
             if not choice.algo.is_push():
                 return None
-            if nbytes <= _FUSED_RMSNORM_1SHOT_MAX_BYTES:
+            small_tp_max = _FUSED_RMSNORM_SMALL_TP_1SHOT_MAX_BYTES.get(self.world_size)
+            if small_tp_max is not None:
+                if nbytes > small_tp_max:
+                    return None
+                algo = AllReduceAlgo.ONE_SHOT_PUSH
+            elif nbytes <= _FUSED_RMSNORM_1SHOT_MAX_BYTES:
                 algo = AllReduceAlgo.ONE_SHOT_PUSH
             else:
                 algo = AllReduceAlgo.TWO_SHOT_PUSH

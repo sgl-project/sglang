@@ -69,13 +69,13 @@ def _gather(t: torch.Tensor) -> list[torch.Tensor]:
     return out
 
 
-def _inputs(rows: int, seed: int):
+def _inputs(rows: int, seed: int, hidden: int = H):
     coord, _ = _init()
     g = torch.Generator(device="cuda").manual_seed(seed)
-    residual = (4 * torch.randn(rows, H, device="cuda", generator=g)).bfloat16()
-    gamma = (1 + 0.1 * torch.randn(H, device="cuda", generator=g)).bfloat16()
+    residual = (4 * torch.randn(rows, hidden, device="cuda", generator=g)).bfloat16()
+    gamma = (1 + 0.1 * torch.randn(hidden, device="cuda", generator=g)).bfloat16()
     g.manual_seed(seed * 100 + coord.rank + 1)
-    x = torch.randn(rows, H, device="cuda", generator=g).bfloat16()
+    x = torch.randn(rows, hidden, device="cuda", generator=g).bfloat16()
     return x, residual, gamma
 
 
@@ -99,8 +99,12 @@ def _fused(algo, x, residual, gamma):
 
 @pytest.mark.parametrize("rows", ROWS)
 def test_fused_all_reduce_rmsnorm(rows: int):
-    _, comm = _init()
+    coord, comm = _init()
     x, residual, gamma = _inputs(rows, rows)
+    small_tp_max = carv2._FUSED_RMSNORM_SMALL_TP_1SHOT_MAX_BYTES.get(coord.world_size)
+    if small_tp_max is not None and x.nbytes > small_tp_max:
+        assert comm.fused_allreduce_rmsnorm(x, residual, gamma, EPS) is None
+        return
     # repeated calls cycle the push epoch and the slot reset
     for _ in range(3):
         out, residual_out = comm.fused_allreduce_rmsnorm(x, residual, gamma, EPS)
@@ -111,6 +115,15 @@ def test_fused_all_reduce_rmsnorm(rows: int):
 @pytest.mark.parametrize("rows", [1, 8, 31, 64])
 def test_fused_all_reduce_rmsnorm_algo(algo: AllReduceAlgo, rows: int):
     x, residual, gamma = _inputs(rows, rows + 1)
+    for _ in range(3):
+        _check(*_fused(algo, x, residual, gamma), x, residual, gamma)
+
+
+@pytest.mark.parametrize("hidden", [2048, 4096, 16384])
+@pytest.mark.parametrize("algo", [ONE_SHOT, TWO_SHOT])
+@pytest.mark.parametrize("rows", [1, 8, 31])
+def test_fused_all_reduce_rmsnorm_hidden(hidden: int, algo: AllReduceAlgo, rows: int):
+    x, residual, gamma = _inputs(rows, rows + 2, hidden)
     for _ in range(3):
         _check(*_fused(algo, x, residual, gamma), x, residual, gamma)
 
@@ -157,11 +170,23 @@ def test_fused_all_reduce_rmsnorm_cuda_graph(rows: int):
             _check(out, residual_out, x, residual, gamma)
 
 
+# fused algorithm per world size and row count (14 KB rows): 1shot up to
+# 256 KB then 2shot at TP8, 1shot up to 1 MB at TP4 and 2 MB at TP2, else None
+ROUTES = {
+    8: {1: ONE_SHOT, 18: ONE_SHOT, 19: TWO_SHOT, 54: TWO_SHOT},
+    4: {1: ONE_SHOT, 54: ONE_SHOT, 73: ONE_SHOT, 74: None},
+    2: {1: ONE_SHOT, 73: ONE_SHOT, 146: ONE_SHOT, 147: None},
+}
+
+
 @pytest.mark.parametrize(
-    "rows, algo", [(1, ONE_SHOT), (18, ONE_SHOT), (19, TWO_SHOT), (54, TWO_SHOT)]
+    "rows", sorted({r for by_rows in ROUTES.values() for r in by_rows})
 )
-def test_routing(rows: int, algo: AllReduceAlgo, monkeypatch):
-    _, comm = _init()
+def test_routing(rows: int, monkeypatch):
+    coord, comm = _init()
+    by_rows = ROUTES.get(coord.world_size, {})
+    if rows not in by_rows:
+        pytest.skip(f"no route for {rows} rows at TP{coord.world_size}")
     x, residual, gamma = _inputs(rows, 0)
     taken = []
 
@@ -170,8 +195,11 @@ def test_routing(rows: int, algo: AllReduceAlgo, monkeypatch):
         return custom_all_reduce_rmsnorm(*args)
 
     monkeypatch.setattr(carv2, "custom_all_reduce_rmsnorm", spy)
-    assert comm.fused_allreduce_rmsnorm(x, residual, gamma, EPS) is not None
-    assert taken == [algo]
+    result = comm.fused_allreduce_rmsnorm(x, residual, gamma, EPS)
+    if by_rows[rows] is None:
+        assert result is None and taken == []
+    else:
+        assert result is not None and taken == [by_rows[rows]]
 
 
 if __name__ == "__main__":
