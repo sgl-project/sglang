@@ -4,7 +4,7 @@ import threading
 import time
 import unittest
 from collections import defaultdict, deque
-from concurrent.futures import ThreadPoolExecutor, TimeoutError
+from concurrent.futures import ThreadPoolExecutor, TimeoutError, wait as wait_futures
 from types import MethodType, SimpleNamespace
 from unittest.mock import MagicMock, Mock, call, patch
 
@@ -139,12 +139,13 @@ class TestAllocationIntegration(CustomTestCase):
         mgr._send_multipart_locked = lambda endpoint, msg, **kw: self.wire.append(
             (endpoint, msg)
         )
+        self.addCleanup(mgr.close_bootstrap_notify_worker)
         return mgr
 
     def flush(self):
-        q = getattr(self.prefill, "_bootstrap_notify_queue", None)
-        if q is not None:
-            q.join()
+        futures = list(getattr(self.prefill, "_bootstrap_notify_futures", ()))
+        if futures:
+            wait_futures(futures, timeout=5)
         while self.wire:
             endpoint, msg = self.wire.popleft()
             ip, port = endpoint.removeprefix("tcp://").split(":")
@@ -310,6 +311,126 @@ class TestAllocationIntegration(CustomTestCase):
         for receiver in receivers:
             self.assertEqual(receiver.poll(), KVPoll.Failed)
         self.prefill.close_bootstrap_notify_worker()
+
+    def test_stalled_bootstrap_peer_does_not_block_healthy_peer(self):
+        """A blocked send must not delay another endpoint in the same notification."""
+        stalled = threading.Event()
+        release = threading.Event()
+        healthy = threading.Event()
+
+        def send(**kwargs):
+            if kwargs["targets"] == [("stalled", 3)]:
+                stalled.set()
+                release.wait(5)
+            else:
+                healthy.set()
+
+        with patch.object(self.prefill, "send_kv_status_message", side_effect=send):
+            try:
+                self.prefill._enqueue_bootstrap_notification(
+                    1, ([("stalled", 3)], True)
+                )
+                self.assertTrue(stalled.wait(1))
+                self.prefill._enqueue_bootstrap_notification(
+                    2, ([("stalled", 3), DECODE], True)
+                )
+                self.assertTrue(healthy.wait(1))
+            finally:
+                release.set()
+                self.flush()
+
+    def test_bootstrap_backlog_is_bounded_and_shutdown_discards_it(self):
+        """Overload stays bounded; shutdown does not drain a stalled peer's backlog."""
+        entered = threading.Event()
+        release = threading.Event()
+        delivered = []
+
+        def send(**kwargs):
+            entered.set()
+            release.wait(5)
+            delivered.append(kwargs["bootstrap_room"])
+
+        self.prefill.BOOTSTRAP_NOTIFY_BACKLOG = 2
+        self.prefill.BOOTSTRAP_NOTIFY_MAX_PEERS = 1
+        with patch.object(self.prefill, "send_kv_status_message", side_effect=send):
+            try:
+                self.prefill._enqueue_bootstrap_notification(1, ([DECODE], True))
+                self.assertTrue(entered.wait(1))
+                for room in range(2, 8):
+                    self.prefill._enqueue_bootstrap_notification(room, ([DECODE], True))
+                self.prefill._enqueue_bootstrap_notification(8, ([("other", 3)], True))
+                queues = self.prefill._bootstrap_notify_queues
+                self.assertEqual(len(queues), 1)
+                self.assertEqual(len(queues[DECODE]), 2)
+                futures = list(self.prefill._bootstrap_notify_futures)
+                self.prefill.close_bootstrap_notify_worker(timeout=0)
+                self.prefill._enqueue_bootstrap_notification(9, ([DECODE], True))
+            finally:
+                release.set()
+            wait_futures(futures, timeout=1)
+            self.assertEqual(delivered, [1])
+            self.assertEqual(self.prefill._bootstrap_notify_queues, {})
+
+    def test_bootstrap_notify_evicts_idle_peers_across_rotations(self):
+        """Drained peers are removed immediately so peer rotation never hits a cap."""
+        delivered = []
+
+        def send(**kwargs):
+            delivered.append((kwargs["targets"][0], kwargs["bootstrap_room"]))
+
+        self.prefill.BOOTSTRAP_NOTIFY_MAX_PEERS = 4
+        with patch.object(self.prefill, "send_kv_status_message", side_effect=send):
+            for idx in range(20):
+                peer = ("decode-rotated", 10000 + idx)
+                self.prefill._enqueue_bootstrap_notification(idx, ([peer], True))
+                self.flush()
+        self.assertEqual(len(delivered), 20)
+        self.assertEqual(self.prefill._bootstrap_notify_queues, {})
+
+    def test_encoder_abort_without_prompt_ids_supports_time_stats(self):
+        """An encoder failure before tokenization still produces terminal statistics."""
+        from sglang.srt.disaggregation.encoder.receiver import MMReceiverHTTP
+        from sglang.srt.managers.io_struct import TokenizedGenerateReqInput
+        from sglang.srt.managers.incremental_detokenize import build_detokenize_header
+        from sglang.srt.managers.scheduler_components.output_streamer import (
+            SchedulerOutputStreamer,
+        )
+
+        receiver = MMReceiverHTTP.__new__(MMReceiverHTTP)
+        receiver.scheduler = SimpleNamespace(
+            model_config=SimpleNamespace(
+                hf_eos_token_id=set(), token_id_vocab_size=100
+            ),
+            disaggregation_mode=DisaggregationMode.PREFILL,
+            metrics_reporter=SimpleNamespace(enable_metrics=False),
+            tokenizer=None,
+            dllm_config=None,
+        )
+        recv_req = TokenizedGenerateReqInput(
+            rid="encoder-abort",
+            input_text=None,
+            input_ids=None,
+            input_embeds=None,
+            mm_inputs=None,
+            token_type_ids=None,
+            sampling_params=SamplingParams(max_new_tokens=1),
+            return_logprob=False,
+            logprob_start_len=-1,
+            top_logprobs_num=0,
+            token_ids_logprob=None,
+            stream=False,
+        )
+        req = receiver.create_req(recv_req)
+        self.assertEqual(req.origin_input_ids, [])
+        req.log_time_stats()
+        self.assertTrue(req.has_log_time_stats)
+        build_detokenize_header(req)
+        streamer = SimpleNamespace(
+            get_cached_tokens_details=lambda _req: None, enable_metrics=False
+        )
+        self.assertEqual(
+            SchedulerOutputStreamer.build_request_stats(streamer, req).prompt_tokens, 0
+        )
 
     def test_room_registration_conflict_rejects_second_receiver_only(self):
         first = self.receiver(room=200)

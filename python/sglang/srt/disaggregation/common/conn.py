@@ -4,10 +4,9 @@ import asyncio
 import concurrent.futures
 import dataclasses
 import logging
-import queue
 import threading
 import time
-from collections import defaultdict
+from collections import defaultdict, deque
 from contextlib import nullcontext
 from typing import (
     Dict,
@@ -314,6 +313,10 @@ class SendRecord:
 
 
 class CommonKVManager(BaseKVManager):
+    _bootstrap_notify_init_lock = threading.Lock()
+    BOOTSTRAP_NOTIFY_MAX_WORKERS = 8
+    BOOTSTRAP_NOTIFY_MAX_PEERS = 1024
+    BOOTSTRAP_NOTIFY_BACKLOG = 128
     defer_decode_allocation: bool = False
     deferred_bootstrap: Optional[DeferredBootstrap] = None
     _staging_ctx = None
@@ -955,56 +958,99 @@ class CommonKVManager(BaseKVManager):
             failure_reason="Prefill bootstrap failed" if failed else None,
         )
 
+    def _get_bootstrap_notify_lock(self) -> threading.Lock:
+        lock = self.__dict__.get("_bootstrap_notify_lock")
+        if lock is None:
+            with CommonKVManager._bootstrap_notify_init_lock:
+                lock = self.__dict__.get("_bootstrap_notify_lock")
+                if lock is None:
+                    lock = threading.Lock()
+                    self._bootstrap_notify_lock = lock
+        return lock
+
     def _enqueue_bootstrap_notification(
         self, room: int, notification: BootstrapNotification
     ) -> None:
         if notification is None:
             return
-        q = getattr(self, "_bootstrap_notify_queue", None)
-        if q is None:
-            lock = getattr(self, "_bootstrap_notify_init_lock", None)
-            if lock is None:
-                lock = threading.Lock()
-                self._bootstrap_notify_init_lock = lock
-            with lock:
-                q = getattr(self, "_bootstrap_notify_queue", None)
-                if q is None:
-                    q = queue.Queue()
-                    self._bootstrap_notify_queue = q
-
-                    def _notify_worker():
-                        while True:
-                            item = q.get()
-                            try:
-                                if item is None:
-                                    return
-                                r_id, notif = item
-                                self._notify_bootstrap(r_id, notif)
-                            except Exception as e:
-                                logger.warning(
-                                    f"Failed to send async bootstrap notification: {e}"
-                                )
-                            finally:
-                                q.task_done()
-
-                    t = threading.Thread(
-                        target=_notify_worker,
-                        name="BootstrapNotifyWorker",
-                        daemon=True,
+        endpoints, failed = notification
+        lock = self._get_bootstrap_notify_lock()
+        to_submit = []
+        with lock:
+            if self.__dict__.get("_bootstrap_notify_closed", False):
+                return
+            queues = self.__dict__.get("_bootstrap_notify_queues")
+            if queues is None:
+                queues = self._bootstrap_notify_queues = {}
+            executor = self.__dict__.get("_bootstrap_notify_executor")
+            if executor is None:
+                executor = self._bootstrap_notify_executor = (
+                    concurrent.futures.ThreadPoolExecutor(
+                        max_workers=self.BOOTSTRAP_NOTIFY_MAX_WORKERS,
+                        thread_name_prefix="BootstrapNotifyWorker",
                     )
-                    t.start()
-                    self._bootstrap_notify_thread = t
-        q.put((room, notification))
+                )
+            futures = self.__dict__.get("_bootstrap_notify_futures")
+            if futures is None:
+                futures = self._bootstrap_notify_futures = set()
+            for endpoint in set(endpoints):
+                dq = queues.get(endpoint)
+                if dq is None:
+                    if len(queues) >= self.BOOTSTRAP_NOTIFY_MAX_PEERS:
+                        logger.warning(
+                            "Bootstrap notification active peer limit reached"
+                        )
+                        continue
+                    dq = deque()
+                    queues[endpoint] = dq
+                    to_submit.append(endpoint)
+                if len(dq) >= self.BOOTSTRAP_NOTIFY_BACKLOG:
+                    # Decode's bootstrap timeout remains the fallback on overload.
+                    logger.warning(
+                        "Bootstrap notification backlog full for %s", endpoint
+                    )
+                    continue
+                dq.append((room, failed))
+            for endpoint in to_submit:
+                fut = executor.submit(self._drain_bootstrap_peer, endpoint)
+                futures.add(fut)
+                fut.add_done_callback(futures.discard)
+
+    def _drain_bootstrap_peer(self, endpoint: Tuple[str, int]) -> None:
+        lock = self._get_bootstrap_notify_lock()
+        while True:
+            with lock:
+                if self.__dict__.get("_bootstrap_notify_closed", False):
+                    self._bootstrap_notify_queues.pop(endpoint, None)
+                    return
+                dq = self._bootstrap_notify_queues.get(endpoint)
+                if not dq:
+                    self._bootstrap_notify_queues.pop(endpoint, None)
+                    return
+                room, failed = dq.popleft()
+            try:
+                self._notify_bootstrap(room, ([endpoint], failed))
+            except Exception as e:
+                logger.warning("Failed to send async bootstrap notification: %s", e)
 
     def close_bootstrap_notify_worker(self, timeout: float = 2.0) -> None:
-        """Stop the async bootstrap notification worker if started."""
-        q = getattr(self, "_bootstrap_notify_queue", None)
-        t = getattr(self, "_bootstrap_notify_thread", None)
-        if q is not None and t is not None and t.is_alive():
-            q.put(None)
-            t.join(timeout=timeout)
-        self._bootstrap_notify_queue = None
-        self._bootstrap_notify_thread = None
+        """Discard queued notifications and stop dispatchers after any active send."""
+        lock = self._get_bootstrap_notify_lock()
+        with lock:
+            if self.__dict__.get("_bootstrap_notify_closed", False):
+                return
+            self._bootstrap_notify_closed = True
+            queues = self.__dict__.get("_bootstrap_notify_queues")
+            if queues is not None:
+                for dq in queues.values():
+                    dq.clear()
+                queues.clear()
+            executor = self.__dict__.get("_bootstrap_notify_executor")
+            futures = list(self.__dict__.get("_bootstrap_notify_futures", ()))
+        if executor is not None:
+            executor.shutdown(wait=False, cancel_futures=True)
+            if futures and timeout > 0:
+                concurrent.futures.wait(futures, timeout=timeout)
 
     def fail_before_sender(self, room: int) -> None:
         """Wake decode even if encoder failure precedes its subscription."""
