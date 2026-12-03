@@ -6,6 +6,7 @@ and the platform discovery / lazy initialization mechanism.
 """
 
 import os
+from contextlib import nullcontext
 from importlib.metadata import PackageNotFoundError
 from unittest.mock import MagicMock, patch
 
@@ -13,6 +14,7 @@ import torch
 
 from sglang.srt.environ import envs
 from sglang.srt.platforms import _load_platform_class, _resolve_platform, interface
+from sglang.srt.platforms import xpu as xpu_mod
 from sglang.srt.platforms.cpu import CpuSRTPlatform
 from sglang.srt.platforms.cuda import CudaSRTPlatform
 from sglang.srt.platforms.device_mixin import (
@@ -21,13 +23,17 @@ from sglang.srt.platforms.device_mixin import (
     PlatformEnum,
 )
 from sglang.srt.platforms.interface import PlatformCapabilities, SRTPlatform
+from sglang.srt.platforms.mlu import MluSRTPlatform
 from sglang.srt.platforms.mps import MpsSRTPlatform
+from sglang.srt.platforms.musa import MusaSRTPlatform
 from sglang.srt.platforms.npu import NPUSRTPlatform
+from sglang.srt.platforms.rocm import RocmSRTPlatform
 from sglang.srt.platforms.sail import SailSRTPlatform
+from sglang.srt.platforms.xpu import XpuSRTPlatform
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
-register_cpu_ci(est_time=12, suite="base-a-test-cpu")
+register_cpu_ci(est_time=16, suite="base-a-test-cpu")
 
 
 # ---------------------------------------------------------------------------
@@ -865,6 +871,302 @@ class TestCurrentPlatformLazyInit(CustomTestCase):
 
         with self.assertRaises(AttributeError):
             _ = plat_mod.nonexistent_attribute
+
+
+_TRANSPORT_PLATFORMS = (
+    CudaSRTPlatform,
+    RocmSRTPlatform,
+    MusaSRTPlatform,
+    SailSRTPlatform,
+    NPUSRTPlatform,
+)
+_NO_TRANSPORT_PLATFORMS = (
+    CpuSRTPlatform,
+    MluSRTPlatform,
+    MpsSRTPlatform,
+)
+
+
+class TestWeightCachePlatformHooks(CustomTestCase):
+    def test_platforms_the_daemon_served_before_still_declare_a_transport(self):
+        for platform_cls in _TRANSPORT_PLATFORMS:
+            self.assertTrue(
+                platform_cls().weight_cache_transports(),
+                f"{platform_cls.__name__} would lose the weight cache daemon",
+            )
+
+    def test_platforms_without_a_transport_declare_none(self):
+        for platform_cls in _NO_TRANSPORT_PLATFORMS:
+            self.assertEqual(platform_cls().weight_cache_transports(), ())
+
+    def test_a_device_opts_in_by_overriding_the_hook(self):
+        class FakeCpu(CpuSRTPlatform):
+            def weight_cache_transports(self):
+                return ("torch_ipc",)
+
+        self.assertEqual(CpuSRTPlatform().weight_cache_transports(), ())
+        self.assertEqual(FakeCpu().weight_cache_transports(), ("torch_ipc",))
+
+    def test_xpu_declares_vmm_fd_only_when_the_driver_can_share_memory(self):
+        """The Level Zero spec documents dma-buf export for zeMemAlloc*
+        allocations, not the zePhysicalMemCreate ones vmm_fd shares, so the
+        driver is probed instead of assumed: a daemon that started on a driver
+        without it would fail partway through its export. XPU never declares
+        torch_ipc, since torch-xpu registers no storage reducer."""
+        from sglang.srt.platforms import xpu as xpu_platform
+
+        for reason, expected in ((None, ("vmm_fd",)), ("no dma-buf fd", ())):
+            with (
+                self.subTest(reason=reason),
+                patch.object(
+                    xpu_platform, "_weight_cache_vmm_unsupported_reason", lambda: reason
+                ),
+            ):
+                self.assertEqual(XpuSRTPlatform().weight_cache_transports(), expected)
+
+    def test_cuda_alike_platforms_reject_expandable_segments(self):
+        for platform_cls in _TRANSPORT_PLATFORMS:
+            for var in ("PYTORCH_CUDA_ALLOC_CONF", "PYTORCH_ALLOC_CONF"):
+                with self.subTest(platform=platform_cls.__name__, var=var):
+                    with patch.dict(
+                        "os.environ",
+                        {var: "max_split_size_mb:128,expandable_segments:True"},
+                        clear=True,
+                    ):
+                        with self.assertRaises(RuntimeError) as ctx:
+                            platform_cls().validate_weight_cache_allocator()
+                        self.assertIn("expandable_segments", str(ctx.exception))
+
+    def test_allocator_check_accepts_exportable_configs(self):
+        for conf in (
+            {},
+            {"PYTORCH_CUDA_ALLOC_CONF": ""},
+            {"PYTORCH_CUDA_ALLOC_CONF": "expandable_segments:False"},
+            {"PYTORCH_ALLOC_CONF": "max_split_size_mb:128"},
+        ):
+            with self.subTest(conf=conf):
+                with patch.dict("os.environ", conf, clear=True):
+                    CudaSRTPlatform().validate_weight_cache_allocator()
+
+    def test_allocator_check_is_overridable(self):
+        class FakeXpu(XpuSRTPlatform):
+            def validate_weight_cache_allocator(self):
+                pass
+
+        with patch.dict(
+            "os.environ", {"PYTORCH_ALLOC_CONF": "expandable_segments:True"}, clear=True
+        ):
+            with self.assertRaises(RuntimeError):
+                XpuSRTPlatform().validate_weight_cache_allocator()
+            FakeXpu().validate_weight_cache_allocator()
+
+    def test_a_platform_without_an_override_keeps_the_cuda_verified_methods(self):
+        """Every device reached this set before the gate was per-platform, so a
+        platform that does not override must still reach it unchanged."""
+        from sglang.srt.weight_cache.protocol import CUDA_IPC_QUANT_SUPPORT
+
+        for platform_cls in (*_TRANSPORT_PLATFORMS, CpuSRTPlatform):
+            with self.subTest(platform=platform_cls.__name__):
+                self.assertIs(
+                    platform_cls().weight_cache_quant_support(),
+                    CUDA_IPC_QUANT_SUPPORT,
+                )
+
+    def test_xpu_verified_only_unquantized_weights(self):
+        """XPU carries weights over Level Zero vmm_fd, not CUDA IPC, so it names
+        its own table; block-wise FP8 is verified for the CUDA transport and must
+        not come along."""
+        from sglang.srt.weight_cache.protocol import XPU_VMM_QUANT_SUPPORT
+
+        table = XpuSRTPlatform().weight_cache_quant_support()
+        self.assertIs(table, XPU_VMM_QUANT_SUPPORT)
+        self.assertEqual(set(table), {""})
+        self.assertTrue(table[""].dense)
+        self.assertFalse(table[""].moe)
+
+    def test_quant_support_is_overridable(self):
+        class FakeXpu(XpuSRTPlatform):
+            def weight_cache_quant_support(self):
+                return {}
+
+        self.assertEqual(FakeXpu().weight_cache_quant_support(), {})
+        self.assertNotEqual(XpuSRTPlatform().weight_cache_quant_support(), {})
+
+
+class TestWeightCacheMemoryAccounting(CustomTestCase):
+    def test_platforms_without_an_override_read_the_active_accelerator(self):
+        for platform_cls in _TRANSPORT_PLATFORMS:
+            with self.subTest(platform=platform_cls.__name__):
+                with (
+                    patch(
+                        "torch.accelerator.memory_reserved", return_value=4096
+                    ) as mock_acc,
+                    patch("torch.cuda.memory_reserved", return_value=99) as mock_cuda,
+                ):
+                    self.assertEqual(platform_cls().memory_reserved(3), 4096)
+                mock_acc.assert_called_once_with(3)
+                mock_cuda.assert_not_called()
+
+    def test_xpu_reads_the_xpu_allocator_and_not_cuda(self):
+        with (
+            patch("torch.xpu.memory_reserved", return_value=2048) as mock_xpu,
+            patch("torch.cuda.memory_reserved", return_value=99) as mock_cuda,
+        ):
+            self.assertEqual(XpuSRTPlatform().memory_reserved(1), 2048)
+        mock_xpu.assert_called_once_with(1)
+        mock_cuda.assert_not_called()
+
+    def test_zero_is_never_substituted_for_an_unavailable_allocator(self):
+        with patch(
+            "torch.accelerator.memory_reserved", side_effect=RuntimeError("no acc")
+        ):
+            with self.assertRaises(RuntimeError):
+                DeviceMixin().memory_reserved(0)
+
+
+class TestWeightCacheMemorySnapshot(CustomTestCase):
+    """``memory_snapshot`` dispatches on ``device_type``, unlike its sibling.
+
+    ``memory_reserved`` goes through ``torch.accelerator``, which has no
+    ``memory_snapshot``, so this one has to pick the module itself. These tests
+    pin that it picks the *device's* allocator and never falls back to CUDA's,
+    which would report another device's blocks as owning an address.
+    """
+
+    SEGMENTS = [{"address": 4096, "total_size": 2048, "blocks": []}]
+
+    def test_each_platform_reads_its_own_allocator(self):
+        for platform_cls in _TRANSPORT_PLATFORMS:
+            platform = platform_cls()
+            module = getattr(torch, platform.device_type, None)
+            if getattr(module, "memory", None) is None:
+                continue
+            with self.subTest(platform=platform_cls.__name__):
+                # The CUDA sentinel only means anything for a device whose
+                # allocator is not CUDA's; for the cuda-alike platforms
+                # ``device_type`` *is* "cuda", and patching it twice would just
+                # overwrite the first patch.
+                sentinel = (
+                    patch(
+                        "torch.cuda.memory.memory_snapshot",
+                        return_value=[{"address": 999}],
+                    )
+                    if platform.device_type != "cuda"
+                    else nullcontext()
+                )
+                with (
+                    patch.object(
+                        module.memory, "memory_snapshot", return_value=self.SEGMENTS
+                    ) as mock_own,
+                    sentinel,
+                ):
+                    self.assertEqual(platform.memory_snapshot(), self.SEGMENTS)
+                mock_own.assert_called_once_with()
+
+    def test_xpu_reads_the_xpu_allocator_and_not_cuda(self):
+        with (
+            patch(
+                "torch.xpu.memory.memory_snapshot", return_value=self.SEGMENTS
+            ) as mock_xpu,
+            patch(
+                "torch.cuda.memory.memory_snapshot", return_value=[{"address": 999}]
+            ) as mock_cuda,
+        ):
+            self.assertEqual(XpuSRTPlatform().memory_snapshot(), self.SEGMENTS)
+        mock_xpu.assert_called_once_with()
+        mock_cuda.assert_not_called()
+
+    def test_a_device_without_such_an_allocator_reports_nothing_owned(self):
+        """Empty, not an exception: "nothing is allocator-owned" is an answer.
+
+        A caller asking which allocation owns a pointer can act on an empty
+        snapshot -- it refuses the registration. An exception here would instead
+        turn an ordinary CPU-only platform into a crash.
+        """
+
+        class NoAllocator(DeviceMixin):
+            device_type = "definitely_not_a_torch_module"
+
+        self.assertEqual(NoAllocator().memory_snapshot(), [])
+
+    def test_the_result_is_a_list_the_caller_may_keep(self):
+        """The snapshot is copied, so a caller iterating it is not aliasing
+        allocator-owned state that the next allocation could mutate."""
+        source = [{"address": 1, "total_size": 2, "blocks": []}]
+        with patch("torch.xpu.memory.memory_snapshot", return_value=source):
+            out = XpuSRTPlatform().memory_snapshot()
+        self.assertEqual(out, source)
+        self.assertIsNot(out, source)
+
+
+class TestXpuWeightCacheEnvStamp(CustomTestCase):
+    CAPS = {
+        "architecture": 21479031808,
+        "device_id": 57873,
+        "driver_version": "1.15.39122+11",
+    }
+
+    def _stamp(self, caps=None, pkg_version="0.5.0"):
+        with (
+            patch("torch.xpu.current_device", return_value=0),
+            patch(
+                "torch.xpu.get_device_capability",
+                return_value=self.CAPS if caps is None else caps,
+            ),
+            patch.object(xpu_mod, "_sgl_kernel_xpu_version", return_value=pkg_version),
+        ):
+            return XpuSRTPlatform().weight_cache_env_stamp()
+
+    def test_stamp_carries_architecture_driver_and_kernel_version(self):
+        self.assertEqual(
+            self._stamp(),
+            {
+                "xpu_architecture": "21479031808",
+                "xpu_device_id": "57873",
+                "xpu_driver_version": "1.15.39122+11",
+                "sgl_kernel_xpu_version": "0.5.0",
+            },
+        )
+
+    def test_stamp_does_not_depend_on_the_optional_kernel_op(self):
+        with patch.object(
+            XpuSRTPlatform,
+            "get_device_capability",
+            side_effect=AttributeError("query_device absent"),
+        ) as mock_cap:
+            stamp = self._stamp()
+        self.assertEqual(stamp["xpu_architecture"], "21479031808")
+        mock_cap.assert_not_called()
+
+    def test_missing_identity_fails_explicitly(self):
+        for field in ("architecture", "device_id", "driver_version"):
+            with self.subTest(missing=field):
+                caps = {k: v for k, v in self.CAPS.items() if k != field}
+                with self.assertRaises(RuntimeError) as ctx:
+                    self._stamp(caps=caps)
+                self.assertIn(f"xpu_{field}", str(ctx.exception))
+
+    def test_absent_kernel_package_fails_explicitly(self):
+        with self.assertRaises(RuntimeError) as ctx:
+            self._stamp(pkg_version="")
+        self.assertIn("sgl_kernel_xpu_version", str(ctx.exception))
+
+    def test_different_architecture_or_runtime_changes_the_stamp(self):
+        base = self._stamp()
+        for label, caps, pkg in (
+            ("architecture", {**self.CAPS, "architecture": 11476656128}, "0.5.0"),
+            ("driver", {**self.CAPS, "driver_version": "1.14.38000+5"}, "0.5.0"),
+            ("kernel", self.CAPS, "0.6.0"),
+        ):
+            with self.subTest(differs=label):
+                self.assertNotEqual(base, self._stamp(caps=caps, pkg_version=pkg))
+
+    def test_platforms_needing_no_extra_identity_contribute_nothing(self):
+        for platform_cls in _TRANSPORT_PLATFORMS + _NO_TRANSPORT_PLATFORMS:
+            if platform_cls is XpuSRTPlatform:
+                continue
+            with self.subTest(platform=platform_cls.__name__):
+                self.assertEqual(platform_cls().weight_cache_env_stamp(), {})
 
 
 if __name__ == "__main__":

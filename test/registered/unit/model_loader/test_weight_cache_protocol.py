@@ -29,16 +29,26 @@ from unittest import mock
 
 import torch
 
+import sglang.srt.platforms as platforms_mod
+from sglang.srt.platforms.device_mixin import DeviceMixin
+from sglang.srt.platforms.xpu import XpuDeviceMixin
 from sglang.srt.weight_cache.protocol import (
+    CUDA_IPC_QUANT_SUPPORT,
     PROTOCOL_VERSION,
+    XPU_VMM_QUANT_SUPPORT,
     CacheConfig,
     ProtocolVersionError,
+    QuantIpcSupport,
+    UnsupportedQuantForIPCError,
+    check_ipc_quant_support,
     check_protocol_version,
     cleanup_stale_daemon_files,
+    compute_env_stamp,
     get_ready_path,
     get_socket_path,
     handshake_with_daemon,
     hash_quant_config,
+    is_ipc_quant_supported,
     recv_msg,
     send_msg,
 )
@@ -49,7 +59,26 @@ from sglang.srt.weight_cache.transport import (
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
-register_cpu_ci(est_time=11, suite="base-a-test-cpu")
+register_cpu_ci(est_time=15, suite="base-a-test-cpu")
+
+BLOCK_FP8 = {"weight_block_size": [128, 128]}
+
+
+def _quant_platform(device_type, support):
+    """Stand in for the active platform with one quantization-support table.
+
+    The gate reads the table off ``current_platform``, so a runner's own device
+    must not decide what these tests assert.
+    """
+    return mock.patch.object(
+        platforms_mod,
+        "current_platform",
+        SimpleNamespace(
+            device_type=device_type,
+            weight_cache_quant_support=lambda: support,
+        ),
+        create=True,
+    )
 
 
 def _make_cache_config(**overrides) -> CacheConfig:
@@ -77,6 +106,7 @@ def _make_cache_config(**overrides) -> CacheConfig:
         revision="",
         device_capability="8.0",
         torch_version="2.5.1",
+        platform_env="",
     )
     base.update(overrides)
     return CacheConfig(**base)
@@ -407,6 +437,170 @@ class TestGlobalRankAndPaths(CustomTestCase):
         self.assertTrue(get_ready_path("gpu-aaa").endswith("gpu-aaa.ready"))
 
 
+class TestIpcQuantAllowlistCudaAlike(CustomTestCase):
+    """The CUDA-alike decisions, which must not change: every platform that does
+    not override the hook reaches this table through the DeviceMixin default."""
+
+    def setUp(self):
+        self.platform = _quant_platform("cuda", CUDA_IPC_QUANT_SUPPORT)
+        self.platform.start()
+        self.addCleanup(self.platform.stop)
+
+    def test_unquantized_is_supported_dense_and_moe(self):
+        self.assertTrue(is_ipc_quant_supported("", None, is_moe=False))
+        self.assertTrue(is_ipc_quant_supported("", None, is_moe=True))
+
+    def test_block_fp8_supported_but_per_tensor_fp8_rejected(self):
+        self.assertTrue(is_ipc_quant_supported("fp8", BLOCK_FP8, is_moe=False))
+        self.assertTrue(is_ipc_quant_supported("fp8", BLOCK_FP8, is_moe=True))
+        # Per-tensor FP8 (no weight_block_size) transposes the weight during
+        # post-processing -> not reproducible by the meta-init client.
+        self.assertFalse(is_ipc_quant_supported("fp8", {}, is_moe=False))
+        self.assertFalse(is_ipc_quant_supported("fp8", None, is_moe=False))
+
+    def test_unknown_method_rejected(self):
+        self.assertFalse(is_ipc_quant_supported("gptq_marlin", None, is_moe=False))
+        self.assertFalse(is_ipc_quant_supported("awq", None, is_moe=False))
+
+    def test_check_raises_on_unsupported(self):
+        with self.assertRaises(UnsupportedQuantForIPCError):
+            check_ipc_quant_support("awq", None, where="client", is_moe=False)
+        # Per-tensor FP8 must also raise even though "fp8" is a known key.
+        with self.assertRaises(UnsupportedQuantForIPCError):
+            check_ipc_quant_support("fp8", {}, where="daemon", is_moe=False)
+
+    def test_check_passes_on_supported(self):
+        # Should not raise.
+        check_ipc_quant_support("", None, where="daemon", is_moe=False)
+        check_ipc_quant_support("", None, where="daemon", is_moe=True)
+        check_ipc_quant_support("fp8", BLOCK_FP8, where="daemon", is_moe=True)
+
+
+class TestIpcQuantAllowlistXpu(CustomTestCase):
+    """XPU allows only unquantized dense weights."""
+
+    def setUp(self):
+        self.platform = _quant_platform("xpu", XPU_VMM_QUANT_SUPPORT)
+        self.platform.start()
+        self.addCleanup(self.platform.stop)
+
+    def test_unquantized_dense_is_supported(self):
+        self.assertTrue(is_ipc_quant_supported("", None, is_moe=False))
+        check_ipc_quant_support("", None, where="daemon", is_moe=False)
+
+    def test_unquantized_moe_fails_closed(self):
+        # Dense parity says nothing about MoE expert weights, which take their
+        # own create_weights branch; no real MoE checkpoint has been compared.
+        self.assertFalse(is_ipc_quant_supported("", None, is_moe=True))
+        for where in ("daemon", "client"):
+            with self.assertRaises(UnsupportedQuantForIPCError) as caught:
+                check_ipc_quant_support("", None, where=where, is_moe=True)
+            self.assertIn("not for a MoE model", str(caught.exception))
+
+    def test_every_quantized_method_fails_closed(self):
+        # Block FP8 included, which CUDA has verified: a method is verified per
+        # platform, and nothing establishes that the XPU vmm_fd manifest carries
+        # what an XPU FP8 post-process leaves behind.
+        for method, config in (
+            ("fp8", BLOCK_FP8),
+            ("fp8", {}),
+            ("mxfp4", None),
+            ("w8a8_int8", None),
+            ("awq", None),
+            ("gptq_marlin", None),
+            ("compressed-tensors", None),
+        ):
+            for is_moe in (False, True):
+                with self.subTest(method=method, is_moe=is_moe):
+                    self.assertFalse(
+                        is_ipc_quant_supported(method, config, is_moe=is_moe)
+                    )
+                    with self.assertRaises(UnsupportedQuantForIPCError):
+                        check_ipc_quant_support(
+                            method, config, where="daemon", is_moe=is_moe
+                        )
+
+    def test_error_names_the_platform_and_the_model_shape(self):
+        with self.assertRaises(UnsupportedQuantForIPCError) as caught:
+            check_ipc_quant_support("awq", None, where="client", is_moe=True)
+        message = str(caught.exception)
+        self.assertIn("'xpu'", message)
+        self.assertIn("MoE", message)
+        self.assertIn("'awq'", message)
+
+
+class TestIpcQuantAllowlistPlatformIsolation(CustomTestCase):
+    """A method verified on one device must not become enabled on another."""
+
+    def test_cuda_verification_does_not_enable_xpu(self):
+        with _quant_platform("cuda", CUDA_IPC_QUANT_SUPPORT):
+            self.assertTrue(is_ipc_quant_supported("fp8", BLOCK_FP8, is_moe=False))
+        with _quant_platform("xpu", XPU_VMM_QUANT_SUPPORT):
+            self.assertFalse(is_ipc_quant_supported("fp8", BLOCK_FP8, is_moe=False))
+
+    def test_xpu_entries_cannot_widen_what_a_cuda_alike_device_serves(self):
+        # Every XPU entry is also a CUDA-alike entry, and no narrower there, so
+        # adding to the XPU table can never enable something on another device.
+        for method, support in XPU_VMM_QUANT_SUPPORT.items():
+            with self.subTest(method=method):
+                self.assertIn(method, CUDA_IPC_QUANT_SUPPORT)
+                cuda = CUDA_IPC_QUANT_SUPPORT[method]
+                self.assertTrue(cuda.dense or not support.dense)
+                self.assertTrue(cuda.moe or not support.moe)
+
+    def test_real_platform_classes_hand_out_the_expected_tables(self):
+        # Called off the class: neither override reads self, and instantiating a
+        # platform would need its device present on the runner.
+        self.assertIs(
+            DeviceMixin.weight_cache_quant_support(None), CUDA_IPC_QUANT_SUPPORT
+        )
+        self.assertIs(
+            XpuDeviceMixin.weight_cache_quant_support(None), XPU_VMM_QUANT_SUPPORT
+        )
+
+    def test_xpu_allows_nothing_quantized_at_all(self):
+        self.assertEqual(set(XPU_VMM_QUANT_SUPPORT), {""})
+
+
+class TestQuantIpcSupportShapeGating(CustomTestCase):
+    """Dense and MoE gate independently, and an absent entry fails closed."""
+
+    def test_dense_only_entry_refuses_moe(self):
+        table = {"": QuantIpcSupport(dense=True, moe=False)}
+        with _quant_platform("xpu", table):
+            self.assertTrue(is_ipc_quant_supported("", None, is_moe=False))
+            self.assertFalse(is_ipc_quant_supported("", None, is_moe=True))
+            with self.assertRaises(UnsupportedQuantForIPCError) as caught:
+                check_ipc_quant_support("", None, where="daemon", is_moe=True)
+            self.assertIn("not for a MoE model", str(caught.exception))
+
+    def test_moe_only_entry_refuses_dense(self):
+        table = {"": QuantIpcSupport(dense=False, moe=True)}
+        with _quant_platform("xpu", table):
+            self.assertFalse(is_ipc_quant_supported("", None, is_moe=False))
+            self.assertTrue(is_ipc_quant_supported("", None, is_moe=True))
+
+    def test_empty_table_refuses_everything(self):
+        with _quant_platform("npu", {}):
+            self.assertFalse(is_ipc_quant_supported("", None, is_moe=False))
+            with self.assertRaises(UnsupportedQuantForIPCError):
+                check_ipc_quant_support("", None, where="daemon", is_moe=False)
+
+    def test_requires_predicate_runs_after_the_shape_gate(self):
+        calls = []
+
+        def requires(config):
+            calls.append(config)
+            return True
+
+        table = {"fp8": QuantIpcSupport(dense=True, moe=False, requires=requires)}
+        with _quant_platform("cuda", table):
+            self.assertFalse(is_ipc_quant_supported("fp8", BLOCK_FP8, is_moe=True))
+            self.assertEqual(calls, [])
+            self.assertTrue(is_ipc_quant_supported("fp8", BLOCK_FP8, is_moe=False))
+            self.assertEqual(calls, [BLOCK_FP8])
+
+
 class TestCleanupStaleDaemonFiles(CustomTestCase):
     # A key no real daemon would ever compute, so this never collides with
     # one that might actually be running on the test host.
@@ -473,12 +667,17 @@ class TestCleanupStaleDaemonFiles(CustomTestCase):
 
 class TestLoaderProtocolVersion(CustomTestCase):
     def _model_config(self):
+
+        # Minimal stand-in: the loader reads hf_config.quantization_config,
+        # quantization, and hf_config.architectures plus hf_text_config, which
+        # the quantization gate walks to tell a dense checkpoint from an MoE one.
         hf_config = SimpleNamespace(
             architectures=["LlamaForCausalLM"], quantization_config=None
         )
         return SimpleNamespace(
             model_path="/models/demo",
             hf_config=hf_config,
+            hf_text_config=hf_config,
             quantization=None,
             revision=None,
             dtype="torch.float16",
@@ -525,6 +724,75 @@ class TestLoaderProtocolVersion(CustomTestCase):
                         daemon.result(timeout=5)
                     fallback.assert_not_called()
                     get_parallel.assert_not_called()
+
+
+class TestEnvStampPlatformContribution(CustomTestCase):
+    @staticmethod
+    def _platform(stamp):
+        return mock.patch.object(
+            platforms_mod,
+            "current_platform",
+            SimpleNamespace(
+                get_device_capability=lambda: None,
+                weight_cache_env_stamp=lambda: stamp,
+            ),
+            create=True,
+        )
+
+    def test_contribution_is_sorted_so_dict_order_cannot_change_it(self):
+        with self._platform({"b": "2", "a": "1"}):
+            first = compute_env_stamp()["platform_env"]
+        with self._platform({"a": "1", "b": "2"}):
+            second = compute_env_stamp()["platform_env"]
+        self.assertEqual(first, "a=1,b=2")
+        self.assertEqual(first, second)
+
+    def test_platform_with_no_extra_identity_leaves_the_field_empty(self):
+        with self._platform({}):
+            stamp = compute_env_stamp()
+        self.assertEqual(stamp["platform_env"], "")
+        self.assertEqual(
+            set(stamp), {"device_capability", "torch_version", "platform_env"}
+        )
+
+    def test_identity_failure_is_not_swallowed(self):
+        def boom():
+            raise RuntimeError("incomplete XPU environment stamp")
+
+        with mock.patch.object(
+            platforms_mod,
+            "current_platform",
+            SimpleNamespace(
+                get_device_capability=lambda: None, weight_cache_env_stamp=boom
+            ),
+            create=True,
+        ):
+            with self.assertRaises(RuntimeError):
+                compute_env_stamp()
+
+    def test_differing_platform_identity_breaks_compatibility(self):
+        base = (
+            "sgl_kernel_xpu_version=0.5.0,xpu_architecture=21479031808,"
+            "xpu_driver_version=1.15.39122+11"
+        )
+        daemon = _make_cache_config(platform_env=base)
+        for label, other in (
+            ("architecture", base.replace("21479031808", "11476656128")),
+            ("driver", base.replace("1.15.39122+11", "1.14.38000+5")),
+            ("kernel", base.replace("0.5.0", "0.6.0")),
+            ("absent", ""),
+        ):
+            with self.subTest(differs=label):
+                self.assertFalse(daemon.matches(_make_cache_config(platform_env=other)))
+        self.assertTrue(daemon.matches(_make_cache_config(platform_env=base)))
+
+    def test_peer_predating_the_field_mismatches_rather_than_crashing(self):
+        config = _make_cache_config(platform_env="xpu_architecture=21479031808")
+        legacy = config.to_dict()
+        legacy.pop("platform_env")
+        decoded = CacheConfig.from_dict(legacy)
+        self.assertEqual(decoded.platform_env, "")
+        self.assertFalse(config.matches(decoded))
 
 
 if __name__ == "__main__":
