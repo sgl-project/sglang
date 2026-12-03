@@ -1235,7 +1235,29 @@ class Scheduler(
     @torch.no_grad()
     def init_all_cuda_graphs(self):
         """Capture cuda graphs for all workers."""
-        self.tp_worker.init_cuda_graphs()
+        if (
+            self.draft_worker is not None
+            and getattr(self.draft_worker, "adaptive_controller", None) is not None
+        ):
+            from sglang.srt.model_executor.graph_shared_output import (
+                GraphSharedOutput,
+            )
+
+            # Pre-size GraphSharedOutput against the full decode BS list before
+            # pruning the initial adaptive tier, so larger tiers captured later
+            # (e.g. steps=0 at high BS) still fit in the shared logits buffer.
+            runners = getattr(self.tp_worker, "model_runner_list", None) or [
+                self.tp_worker.model_runner
+            ]
+            for mr in runners:
+                if mr is not None and mr.graph_shared_output is None:
+                    mr.graph_shared_output = GraphSharedOutput.create_for_model_runner(
+                        mr
+                    )
+            with self.draft_worker.initial_adaptive_capture_context():
+                self.tp_worker.init_cuda_graphs()
+        else:
+            self.tp_worker.init_cuda_graphs()
         if self.draft_worker is not None:
             self.draft_worker.init_cuda_graphs()
 
