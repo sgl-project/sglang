@@ -60,6 +60,7 @@ class TestHipPrefillGraphTail(CustomTestCase):
         backend.is_dspark = False
         backend.enable_decoder_swa_bounded_replay = True
         backend.enable_hip_prefill_graph_tail = True
+        backend.encoder_row_floor = None
         backend.model_runner = SimpleNamespace(
             server_args=SimpleNamespace(max_running_requests=max_running_requests),
             req_to_token_pool=SimpleNamespace(size=8),
