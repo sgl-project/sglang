@@ -518,7 +518,7 @@ class _LongCatJointAttention(nn.Module):
 class _LongCatSingleAttention(nn.Module):
     """Single-stream attention for _SingleTransformerBlock.
 
-    txt and img are already concatenated by the block before calling here.
+    The single-stream stack keeps text tokens before the image tokens.
     No output projection — the block handles proj_out itself.
 
     TP: Q/K/V use ColumnParallelLinear with gather_output=False (head-sharded).
@@ -1041,10 +1041,10 @@ class LongCatImageTransformer2DModel(BaseDiT, LayerwiseOffloadableModuleMixin):
 
         if self.single_transformer_blocks:
             text_seq_len = encoder_hidden_states.shape[1]
-            hidden_states = torch.cat((encoder_hidden_states, hidden_states), dim=1)
+            joint_states = torch.cat((encoder_hidden_states, hidden_states), dim=1)
             for block in self.single_transformer_blocks:
-                hidden_states = block(
-                    hidden_states=hidden_states,
+                joint_states = block(
+                    hidden_states=joint_states,
                     text_seq_len=text_seq_len,
                     temb=temb,
                     image_rotary_emb=image_rotary_emb,
@@ -1052,7 +1052,7 @@ class LongCatImageTransformer2DModel(BaseDiT, LayerwiseOffloadableModuleMixin):
                     positions=positions,
                     modulation_cache=modulation_cache,
                 )
-            hidden_states = hidden_states[:, text_seq_len:]
+            hidden_states = joint_states[:, text_seq_len:]
 
         hidden_states = self.norm_out(hidden_states, temb)
         output, _ = self.proj_out(hidden_states)
