@@ -81,14 +81,14 @@ if TYPE_CHECKING:
     # over the copy-engine transport (MiniMax-H3, and USPAttention's plain path),
     # or over the collective one for MiniMax-H3 on aiter, and for USPAttention's
     # dense path on ROCm, where only N >= 2 enables it (-1 keeps the sequential
-    # exchange); magi-2-preview pipelines both its Ulysses exchange and its
-    # expert-parallel one:
+    # exchange); magi-2-preview pipelines its Ulysses exchange:
     # -1 picks the most groups that divide the heads per rank while each group's
     # call still fills the GPU (two on the collective path), and steps aside when
-    # the buffers do not fit; 0 or 1 keeps the sequential exchange; N >= 2 forces
-    # N groups. magi-2-preview instead picks its own fixed preferred count and
-    # keeps the exchange sequential when its peers are fully NVLink-connected,
-    # where splitting it costs more than it hides
+    # the buffers do not fit; 0 or 1 keeps the sequential exchange; N >= 2 asks
+    # for N groups, reduced to a divisor of the local head count. magi-2-preview
+    # instead picks its own fixed preferred count and keeps the exchange
+    # sequential when its peers are fully NVLink-connected, where splitting it
+    # costs more than it hides
     SGLANG_DIFFUSION_ULYSSES_PIPELINE_GROUPS: int = -1
     # every in-kernel peer wait of the copy-engine transports: a deadlock
     # backstop, not a per-step budget, as a rank can legitimately stall for
