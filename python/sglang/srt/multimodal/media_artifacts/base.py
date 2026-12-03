@@ -42,7 +42,11 @@ from sglang.srt.multimodal.cache import (
     snapshot_media,
 )
 from sglang.srt.multimodal.media_budget import decoding_admitted_media
-from sglang.srt.multimodal.media_io import CLIENT_MEDIA_EXCEPTIONS, load_image
+from sglang.srt.multimodal.media_io import (
+    CLIENT_MEDIA_EXCEPTIONS,
+    load_image,
+    smart_to_rgb,
+)
 from sglang.srt.multimodal.modality import Modality
 
 
@@ -105,6 +109,9 @@ class MediaArtifactCacheMixin:
 
     artifact_modality: Optional[Modality] = None
     artifact_option_defaults: Mapping[str, Any] = {"detail": "auto"}
+    artifact_discard_alpha_channel: bool = True
+    smart_rgb_conversion: bool = False
+    apply_exif_orientation: bool = True
 
     def artifact_preprocess_kwargs(
         self, source: Any, modality: Modality
@@ -166,7 +173,19 @@ class MediaArtifactCacheMixin:
                 image.load()
         except CLIENT_MEDIA_EXCEPTIONS as e:
             raise ValueError(f"Could not load image: {e}") from e
-        return image
+        return self._ensure_rgb_image(image)
+
+    def _ensure_rgb_image(self, image: Any) -> Any:
+        """Match the default legacy loader RGB conversion before processing."""
+        if not self.artifact_discard_alpha_channel or not isinstance(
+            image, Image.Image
+        ):
+            return image
+        if self.smart_rgb_conversion:
+            return smart_to_rgb(image)
+        if image.mode == "RGB":
+            return image
+        return image.convert("RGB")
 
     def snapshot_media_source(self, source: Any, modality: Modality) -> MediaSnapshot:
         """Capture immutable media content before decode and preprocessing.
