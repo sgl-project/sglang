@@ -12,7 +12,7 @@ Python tree core, for requests without a cache namespace. The boundary is
 checked in ``PendingQueueTree.attach_cache`` (once per deployment) and
 ``PendingQueueTree.walkable`` (each pass); outside it peek-lpm is lpm.
 
-The tree lives in the optional ``peek`` package (Rust core); install it with
+The tree lives in the optional ``peek-kv`` package (Rust core); install it with
 ``pip install "sglang[peek]"``.
 
 Reference: PEEK (Xie et al., 2026), https://github.com/xiexbing/peek
@@ -27,8 +27,8 @@ from typing import TYPE_CHECKING, Any, Dict, List, Optional, Set, Tuple
 from sglang.srt.environ import envs
 
 try:
-    from peek._core import CacheMirror as _CacheMirror
-    from peek._core import PendingTree as _PendingTree
+    from peek_kv._core import CacheMirror as _CacheMirror
+    from peek_kv._core import PendingTree as _PendingTree
 except ImportError:  # pragma: no cover - peek is an optional extra
     _CacheMirror = _PendingTree = None
 
@@ -51,7 +51,7 @@ class PendingQueueTree:
     def __init__(self) -> None:
         if _PendingTree is None:
             raise ImportError(
-                "--schedule-policy peek-lpm requires the 'peek' package; "
+                "--schedule-policy peek-lpm requires the 'peek-kv' package; "
                 'install it with `pip install "sglang[peek]"`.'
             )
         self.tree = _PendingTree()
