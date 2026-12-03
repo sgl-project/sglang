@@ -200,6 +200,7 @@ from sglang.srt.managers.io_struct import (
     LoadLoRAAdapterReqOutput,
     MMInputsProcessError,
     OpenSessionReqInput,
+    OpenSessionReqOutput,
     PauseGenerationReqInput,
     PdRoleSwitchReqInput,
     PluginWeightUpdateReqInput,
@@ -3708,6 +3709,7 @@ class Scheduler(
                 eos_token_ids=self.model_config.hf_eos_token_id,
                 disagg_mode=self.disaggregation_mode,
                 req_factory=partial(self._create_generation_req, recv_req),
+                dllm_config=self.dllm_config,
             )
             if self.enable_session_radix_cache:
                 req.session_generation = self.tree_cache.ensure_session_generation(
@@ -3758,6 +3760,16 @@ class Scheduler(
             )
             self.init_req_max_new_tokens(req)
             self._add_request_to_queue(req)
+            return
+
+        if self.dllm_config is not None and isinstance(req.to_finish, FINISH_ABORT):
+            finished_reason = req.to_finish.to_json()
+            req.time_stats.trace_ctx.abort(abort_info=finished_reason)
+            self.request_retirer.abort(
+                req,
+                reason=req.to_finish,
+                finished_reason=finished_reason,
+            )
             return
 
         if error_msg := self.validate_dllm_request(req):
@@ -7481,7 +7493,18 @@ class Scheduler(
         return ExpertDistributionReqOutput()
 
     def open_session(self, recv_req: OpenSessionReqInput):
-        output = self.session_controller.open(recv_req)
+        if (
+            recv_req.streaming
+            and get_exec().dllm.dllm_algorithm == "NemotronFastDiffuser"
+        ):
+            logger.warning(
+                "NemotronFastDiffuser does not support streaming sessions. "
+                "Open an ordinary session (streaming=false) or pass stream=true "
+                "without a session."
+            )
+            output = OpenSessionReqOutput(session_id=recv_req.session_id, success=False)
+        else:
+            output = self.session_controller.open(recv_req)
         if output.success and self.enable_session_radix_cache:
             self.tree_cache.open_radix_session(recv_req.session_id)
         if (
