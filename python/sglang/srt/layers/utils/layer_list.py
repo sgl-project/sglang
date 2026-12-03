@@ -52,12 +52,11 @@ def make_layers(
     it to run under pipeline parallelism. ``final_read`` is the stack's
     terminal read when it is not a plain final norm (see layer_stack).
 
-    ``loop_config`` (a ``training_free_loop.LoopConfig``) opts this decoder
-    stack into the training-free loop: the plan for this rank is validated
+    ``loop_config`` (a ``training_free_loop.LoopConfig``) is the
+    training-free loop for this stack: the plan for this rank is validated
     here and attached as ``modules.loop_plan``, which
-    ``layer_runner.run_layer_stack`` executes. Pass it only for a stack whose
-    layers can be re-run on the same input (see ``training_free_loop``), and
-    run the stack through ``run_layer_stack``.
+    ``layer_runner.run_layer_stack`` executes. ``make_pp_layers`` passes the
+    server's ``--training-free-loop``.
     """
     # circular imports
     from sglang.srt.distributed import get_pp_indices
@@ -127,14 +126,15 @@ def make_pp_layers(
     offloader_kwargs: Optional[Dict[str, Any]] = None,
     final_read: Optional[Any] = None,
     stage_facts: Optional[Callable[[int], Sequence[Any]]] = None,
-    loop_config: Optional[Any] = None,
 ) -> Tuple[torch.nn.Module, int, int]:
     """Make this pipeline stage's layers, and return them with the stage's range.
 
     Layers outside ``[start_layer, end_layer)`` are ``PPMissingLayer`` stand-ins.
-    ``stage_facts`` is the model's shared declaration function and
-    ``loop_config`` the decoder stack's training-free loop (see make_layers).
+    ``stage_facts`` is the model's shared declaration function (see make_layers).
+    With ``--training-free-loop`` set, the stack carries its loop plan.
     """
+    from sglang.srt.layers.utils.training_free_loop import LoopConfig
+
     parallel = get_parallel()
     return make_layers(
         num_hidden_layers,
@@ -146,7 +146,7 @@ def make_pp_layers(
         offloader_kwargs=offloader_kwargs,
         final_read=final_read,
         stage_facts=stage_facts,
-        loop_config=loop_config,
+        loop_config=LoopConfig.from_server_args(),
     )
 
 

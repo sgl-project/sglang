@@ -26,16 +26,20 @@ before the next one runs; the paper's default for MoE models).
 
 How it is wired:
 
-- ``make_layers(..., loop_config=...)`` builds the plan (:func:`build_loop_plan`)
-  next to the layers: which windows this pipeline rank runs, whether one ends
-  at the rank's last layer, and whether the server configuration supports it.
-  A model opts in by passing ``loop_config``; only stacks whose layers can be
-  re-run on the same input may do so (attention layers that overwrite this
-  forward's K/V slots, stateless MLP / MoE). Layers with recurrent or rolling
-  convolution state, or that return more than the hidden states, cannot.
+- ``make_pp_layers`` reads ``--training-free-loop``
+  (:meth:`LoopConfig.from_server_args`) and builds the plan
+  (:func:`build_loop_plan`) next to the layers: which windows this pipeline
+  rank runs, whether one ends at the rank's last layer, and whether the server
+  configuration supports it.
 - The model runs its layers through ``layer_runner.run_layer_stack``, which
   hands the plan this forward's layer range; :meth:`LoopPlan.run` runs the
   windows with the iteration state in local variables.
+- Only the architectures in ``_SUPPORTED_ARCHITECTURES`` may loop; any other
+  model fails at startup rather than ignoring the plan. A supported model runs
+  its decoder stack through ``run_layer_stack``, and its layers can be re-run
+  on the same input (attention layers that overwrite this forward's K/V slots,
+  stateless MLP / MoE). Layers with recurrent or rolling convolution state, or
+  that return more than the hidden states, cannot.
 
 Decode: ``decode_mode="full"`` (the default, and the paper's setting for
 generation) loops every decode step too; ``decode_mode="bypass"`` loops prefill
@@ -86,6 +90,9 @@ _CACHE_STRATEGIES = ("first", "last", "last_iteration")
 # Accepted for configs written for the earlier per-model implementation; the
 # only value it supported is the one implemented here.
 _LEGACY_KEYS = {"strategy": "block_anchored"}
+# Models whose decoder stack runs through ``layer_runner.run_layer_stack`` and
+# whose layers can be re-run on the same input.
+_SUPPORTED_ARCHITECTURES = ("GptOssForCausalLM",)
 
 # Runs ``layer_ids`` in order from ``hidden_states`` and returns the last
 # layer's output; the layer runner wraps every call in its recorder scope.
@@ -126,13 +133,20 @@ class LoopConfig:
     @classmethod
     def from_server_args(cls) -> Optional[LoopConfig]:
         """The published ``--training-free-loop``; None when the loop is off
-        (unset, ``{}`` or ``k <= 1``)."""
+        (unset, ``{}`` or ``k <= 1``). Raises when the served model is not one
+        of ``_SUPPORTED_ARCHITECTURES``."""
 
-        from sglang.srt.runtime_context import get_model
+        from sglang.srt.runtime_context import get_model, process_model_config
 
         config = cls.from_json(get_model().training_free_loop)
         if config is None or config.k <= 1:
             return None
+        architectures = process_model_config().hf_config.architectures or []
+        if not set(architectures) & set(_SUPPORTED_ARCHITECTURES):
+            raise NotImplementedError(
+                f"--training-free-loop is not supported for {architectures}; "
+                f"supported: {list(_SUPPORTED_ARCHITECTURES)}"
+            )
         return config
 
     def __post_init__(self):

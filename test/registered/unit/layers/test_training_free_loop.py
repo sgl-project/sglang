@@ -15,7 +15,7 @@ from sglang.srt.layers.layer_boundary.residual import batch as residual_batch
 from sglang.srt.layers.layer_boundary.residual.access import from_pp
 from sglang.srt.layers.layer_boundary.residual.add_norm import PLAIN_ADD
 from sglang.srt.layers.layer_boundary.residual.stream import ResidualStream
-from sglang.srt.layers.utils.layer_list import make_layers
+from sglang.srt.layers.utils.layer_list import make_layers, make_pp_layers
 from sglang.srt.layers.utils.layer_runner import loop_plan_of, run_layer_stack
 from sglang.srt.layers.utils.training_free_loop import (
     LoopConfig,
@@ -26,7 +26,7 @@ from sglang.srt.model_executor.forward_batch_info import ForwardMode
 from sglang.srt.runtime_context import get_context, get_flags
 from sglang.srt.utils.common import Withable
 from sglang.test.ci.ci_register import register_cpu_ci
-from sglang.test.test_utils import CustomTestCase
+from sglang.test.test_utils import CustomTestCase, published_topology
 
 register_cpu_ci(est_time=5, suite="base-a-test-cpu")
 
@@ -37,6 +37,12 @@ def _config(**overrides):
     config = dict(start=2, end=5, k=2, anchor_beta=0.35, decode_mode="full")
     config.update(overrides)
     return LoopConfig(**config)
+
+
+def _model_config(architecture):
+    """The served model's configuration, as far as the loop reads it; a test
+    hands it to the published ServerArgs in place of loading a checkpoint."""
+    return SimpleNamespace(hf_config=SimpleNamespace(architectures=[architecture]))
 
 
 def _batch(mode=ForwardMode.EXTEND):
@@ -317,9 +323,18 @@ class TestLoopConfig(CustomTestCase):
         ):
             with (
                 self.subTest(raw=raw),
-                get_context().override_server_args(training_free_loop=raw),
+                published_topology(training_free_loop=raw) as server_args,
             ):
+                server_args._model_config = _model_config("GptOssForCausalLM")
                 self.assertEqual(LoopConfig.from_server_args(), want)
+
+    def test_rejects_other_architectures(self):
+        with published_topology(
+            training_free_loop='{"start":1,"end":2,"k":2}'
+        ) as server_args:
+            server_args._model_config = _model_config("MellumForCausalLM")
+            with self.assertRaisesRegex(NotImplementedError, "MellumForCausalLM"):
+                LoopConfig.from_server_args()
 
 
 class TestAnchoredEuler(CustomTestCase):
@@ -639,6 +654,20 @@ class TestMakeLayers(CustomTestCase):
     def test_validates_the_window(self):
         with self.assertRaisesRegex(ValueError, "past the last"):
             make_layers(4, self._layer_fn, loop_config=LoopConfig(start=2, end=6))
+
+    def test_make_pp_layers_reads_the_server_flag(self):
+        for raw, windows in (
+            (None, None),
+            ('{"start":1,"end":3,"k":2}', [range(1, 3)]),
+        ):
+            with (
+                self.subTest(raw=raw),
+                published_topology(training_free_loop=raw) as server_args,
+            ):
+                server_args._model_config = _model_config("GptOssForCausalLM")
+                layers, _, _ = make_pp_layers(4, self._layer_fn, prefix="m.layers")
+                plan = loop_plan_of(layers)
+                self.assertEqual(windows, plan and [w.layer_ids for w in plan.windows])
 
 
 if __name__ == "__main__":
