@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import logging
 from dataclasses import dataclass
+from functools import cached_property
 from typing import (
     TYPE_CHECKING,
     Dict,
@@ -497,6 +498,10 @@ class DSAMetadata:
     pooled_topk_v2_plan: Optional[torch.Tensor] = None
     kpool_extend_plan: Optional[KPoolExtendPlan] = None
     kpool_write_plan: Optional[KPoolWritePlan] = None
+
+    @cached_property
+    def dcp_gather_plans(self) -> dict:
+        return {}
 
 
 @torch.compile
@@ -5411,7 +5416,10 @@ class DeepseekSparseAttnBackend(
             and forward_mode in (ForwardMode.EXTEND, ForwardMode.MIXED)
         ):
             topk_transform_method = TopkTransformMethod.RAGGED
-        elif self.dsa_shards_index_k and forward_mode == ForwardMode.EXTEND:
+        elif self.dsa_shards_index_k and (
+            forward_mode == ForwardMode.EXTEND
+            or (_IS_GFX95 and forward_mode == ForwardMode.MIXED)
+        ):
             topk_transform_method = TopkTransformMethod.RAGGED
         else:
             topk_transform_method = TopkTransformMethod.PAGED

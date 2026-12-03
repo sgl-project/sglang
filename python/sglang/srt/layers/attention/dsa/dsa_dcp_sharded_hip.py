@@ -165,7 +165,58 @@ def request_rows_plan(
     plan = _REQUEST_ROWS_PLAN.get(key)
     if plan is not None:
         return plan
-    lens = seq_lens_cpu.to(torch.int64)
+    plan = _build_request_rows_plan(
+        lens=seq_lens_cpu.to(torch.int64),
+        dcp_size=dcp_size,
+        dcp_rank=dcp_rank,
+        device=device,
+    )
+    _REQUEST_ROWS_PLAN.clear()
+    _REQUEST_ROWS_PLAN[key] = plan
+    return plan
+
+
+def _as_words(rows: torch.Tensor) -> torch.Tensor:
+    # index_select moves whole rows faster as 8- or 4-byte words than as bytes
+    width = rows.shape[-1]
+    stride0 = rows.stride(0)
+    offset_bytes = rows.storage_offset() * rows.element_size()
+    for dtype, size in ((torch.int64, 8), (torch.int32, 4)):
+        if (
+            rows.is_contiguous()
+            and width % size == 0
+            and stride0 % size == 0
+            and offset_bytes % size == 0
+        ):
+            return rows.view(dtype)
+    return rows
+
+
+# Target cap on the transient all_gather staging buffer for multi-request
+# batches (e.g. ~7M total context rows across 48 requests = ~4.5 GiB). Single-
+# request batches and individual requests larger than the cap run in one chunk.
+_GATHER_CHUNK_MAX_BYTES = 512 << 20
+
+
+def dcp_gather_plans(metadata) -> Optional[dict]:
+    """Batch-owned gather plan cache on DSAMetadata; freed when metadata drops."""
+    from sglang.srt.layers.attention.dsa.dsa_indexer_metadata import (
+        DSAIndexerMetadata,
+    )
+    from sglang.srt.layers.attention.dsa_backend import DSAMetadata
+
+    if isinstance(metadata, DSAMetadata):
+        return metadata.dcp_gather_plans
+    if isinstance(metadata, DSAIndexerMetadata) and isinstance(
+        metadata.attn_metadata, DSAMetadata
+    ):
+        return metadata.attn_metadata.dcp_gather_plans
+    return None
+
+
+def _build_request_rows_plan(
+    *, lens: torch.Tensor, dcp_size: int, dcp_rank: int, device: torch.device
+) -> tuple[torch.Tensor, torch.Tensor, int]:
     slots = (lens + dcp_size - 1) // dcp_size
     owned = (lens - dcp_rank + dcp_size - 1) // dcp_size
     num_slots, num_rows = int(slots.sum()), int(lens.sum())
@@ -181,18 +232,94 @@ def request_rows_plan(
     req = torch.repeat_interleave(reqs, lens_d, output_size=num_rows)
     pos = torch.arange(num_rows, device=device) - starts(lens)[req]
     recv = (pos % dcp_size) * num_slots + starts(slots)[req] + pos // dcp_size
-    _REQUEST_ROWS_PLAN.clear()
-    _REQUEST_ROWS_PLAN[key] = plan = (send, recv, num_slots)
-    return plan
+    return send, recv, num_slots
 
 
-def _as_words(rows: torch.Tensor) -> torch.Tensor:
-    # index_select moves whole rows faster as 8- or 4-byte words than as bytes
-    width = rows.shape[-1]
-    for dtype, size in ((torch.int64, 8), (torch.int32, 4)):
-        if width % size == 0 and rows.is_contiguous():
-            return rows.view(dtype)
-    return rows
+def _chunked_rows_plan(
+    *,
+    seq_lens_cpu: torch.Tensor,
+    dcp_size: int,
+    dcp_rank: int,
+    device: torch.device,
+    max_chunk_rows: int,
+    by_width: Optional[dict],
+) -> list[tuple[torch.Tensor, torch.Tensor, int, int, int, int, int]]:
+    if by_width is not None:
+        cached = by_width.get(max_chunk_rows)
+        if cached is not None:
+            return cached
+    lens_tuple = tuple(seq_lens_cpu.tolist())
+    lens = seq_lens_cpu.to(torch.int64)
+    chunks: list[tuple[torch.Tensor, torch.Tensor, int, int, int, int, int]] = []
+    req_start = 0
+    owned_off = 0
+    out_off = 0
+    n_reqs = len(lens_tuple)
+
+    def padded_rows(seq_len: int) -> int:
+        return ((seq_len + dcp_size - 1) // dcp_size) * dcp_size
+
+    while req_start < n_reqs:
+        # An oversized request is never split across chunks.
+        req_end = req_start + 1
+        chunk_rows = lens_tuple[req_start]
+        chunk_padded = padded_rows(lens_tuple[req_start])
+        while (
+            req_end < n_reqs
+            and chunk_padded + padded_rows(lens_tuple[req_end]) <= max_chunk_rows
+        ):
+            chunk_rows += lens_tuple[req_end]
+            chunk_padded += padded_rows(lens_tuple[req_end])
+            req_end += 1
+        sub_lens = lens[req_start:req_end]
+        sub_owned = int(((sub_lens - dcp_rank + dcp_size - 1) // dcp_size).sum())
+        send_idx, recv_idx, num_slots = _build_request_rows_plan(
+            lens=sub_lens,
+            dcp_size=dcp_size,
+            dcp_rank=dcp_rank,
+            device=device,
+        )
+        chunks.append(
+            (
+                send_idx,
+                recv_idx,
+                num_slots,
+                owned_off,
+                owned_off + sub_owned,
+                out_off,
+                out_off + chunk_rows,
+            )
+        )
+        owned_off += sub_owned
+        out_off += chunk_rows
+        req_start = req_end
+    if by_width is not None:
+        by_width[max_chunk_rows] = chunks
+    return chunks
+
+
+def _gather_chunk_into(
+    *,
+    local_rows: torch.Tensor,
+    row_ids: Optional[torch.Tensor],
+    send_idx: torch.Tensor,
+    recv_idx: torch.Tensor,
+    num_slots: int,
+    out_slice: torch.Tensor,
+    dcp_size: int,
+    dcp_group,
+) -> None:
+    width = local_rows.shape[1]
+    owned = local_rows.shape[0] if row_ids is None else row_ids.shape[0]
+    if owned == 0:  # every slot of this rank is padding
+        send = local_rows.new_empty((num_slots, width))
+    else:
+        src = send_idx if row_ids is None else row_ids[send_idx]
+        send = _as_words(local_rows).index_select(0, src).view(torch.uint8)
+    gathered = local_rows.new_empty((dcp_size * num_slots, width))
+    dcp_group.all_gather_into_tensor(gathered, send.view(torch.uint8))
+    del send
+    torch.index_select(_as_words(gathered), 0, recv_idx, out=_as_words(out_slice))
 
 
 def dcp_gather_request_rows(
@@ -201,6 +328,7 @@ def dcp_gather_request_rows(
     *,
     row_ids: Optional[torch.Tensor] = None,
     page_size: int = 1,
+    plans: Optional[dict] = None,
 ) -> torch.Tensor:
     """Prefill: every request's cache rows from all ranks, in position order.
 
@@ -211,10 +339,85 @@ def dcp_gather_request_rows(
     the ragged top-k indices), zero-padded to whole ``page_size`` pages.
     """
     parallel = get_parallel()
-    send_idx, recv_idx, num_slots = request_rows_plan(
-        seq_lens_cpu, parallel.dcp_size, parallel.dcp_rank, local_rows.device
-    )
     width = local_rows.shape[1]
+    if seq_lens_cpu.numel() > 1:
+        batch_key = (
+            tuple(seq_lens_cpu.tolist()),
+            parallel.dcp_size,
+            parallel.dcp_rank,
+            local_rows.device,
+        )
+        entry = None if plans is None else plans.get(batch_key)
+        if entry is None:
+            lens_i64 = seq_lens_cpu.to(torch.int64)
+            total_rows = int(lens_i64.sum())
+            total_padded_rows = (
+                int(((lens_i64 + parallel.dcp_size - 1) // parallel.dcp_size).sum())
+                * parallel.dcp_size
+            )
+            by_width = {} if plans is not None else None
+            if plans is not None:
+                plans[batch_key] = (total_rows, total_padded_rows, by_width)
+        else:
+            total_rows, total_padded_rows, by_width = entry
+        max_chunk_rows = max(1, _GATHER_CHUNK_MAX_BYTES // max(width, 1))
+        if total_padded_rows > max_chunk_rows:
+            out = local_rows.new_empty((total_rows + (-total_rows % page_size), width))
+            for (
+                send_idx,
+                recv_idx,
+                num_slots,
+                owned_start,
+                owned_end,
+                out_start,
+                out_end,
+            ) in _chunked_rows_plan(
+                seq_lens_cpu=seq_lens_cpu,
+                dcp_size=parallel.dcp_size,
+                dcp_rank=parallel.dcp_rank,
+                device=local_rows.device,
+                max_chunk_rows=max_chunk_rows,
+                by_width=by_width,
+            ):
+                sub_local = (
+                    local_rows[owned_start:owned_end] if row_ids is None else local_rows
+                )
+                sub_ids = None if row_ids is None else row_ids[owned_start:owned_end]
+                _gather_chunk_into(
+                    local_rows=sub_local,
+                    row_ids=sub_ids,
+                    send_idx=send_idx,
+                    recv_idx=recv_idx,
+                    num_slots=num_slots,
+                    out_slice=out[out_start:out_end],
+                    dcp_size=parallel.dcp_size,
+                    dcp_group=parallel.dcp_group,
+                )
+            out[total_rows:].zero_()
+            return out
+
+    if plans is not None:
+        single_key = (
+            "single",
+            tuple(seq_lens_cpu.tolist()),
+            parallel.dcp_size,
+            parallel.dcp_rank,
+            local_rows.device,
+        )
+        single_plan = plans.get(single_key)
+        if single_plan is None:
+            single_plan = _build_request_rows_plan(
+                lens=seq_lens_cpu.to(torch.int64),
+                dcp_size=parallel.dcp_size,
+                dcp_rank=parallel.dcp_rank,
+                device=local_rows.device,
+            )
+            plans[single_key] = single_plan
+        send_idx, recv_idx, num_slots = single_plan
+    else:
+        send_idx, recv_idx, num_slots = request_rows_plan(
+            seq_lens_cpu, parallel.dcp_size, parallel.dcp_rank, local_rows.device
+        )
     owned = local_rows.shape[0] if row_ids is None else row_ids.shape[0]
     if owned == 0:  # every slot of this rank is padding
         send = local_rows.new_empty((num_slots, width))
@@ -223,6 +426,7 @@ def dcp_gather_request_rows(
         send = _as_words(local_rows).index_select(0, src).view(torch.uint8)
     gathered = local_rows.new_empty((parallel.dcp_size * num_slots, width))
     parallel.dcp_group.all_gather_into_tensor(gathered, send.view(torch.uint8))
+    del send
     num_rows = recv_idx.shape[0]
     out = local_rows.new_empty((num_rows + (-num_rows % page_size), width))
     torch.index_select(_as_words(gathered), 0, recv_idx, out=_as_words(out)[:num_rows])

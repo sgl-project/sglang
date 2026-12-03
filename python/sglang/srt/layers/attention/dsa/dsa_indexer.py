@@ -2263,7 +2263,9 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
         k_bytes = k_fp8.view(torch.uint8).view(rows, -1)
         s_bytes = k_scale.view(torch.uint8).view(rows, -1)
         gathered = dcp_gather_request_rows(
-            torch.cat([k_bytes, s_bytes], dim=-1), seq_lens_cpu
+            torch.cat([k_bytes, s_bytes], dim=-1),
+            seq_lens_cpu,
+            metadata=metadata,
         )
         k_fp8, k_scale = gathered.split([k_bytes.shape[1], s_bytes.shape[1]], dim=-1)
         return k_fp8.contiguous(), k_scale.contiguous()

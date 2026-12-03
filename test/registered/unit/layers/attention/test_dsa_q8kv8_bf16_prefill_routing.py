@@ -14,6 +14,7 @@ from sglang.srt.layers.attention.dsa_backend import (
     _validate_flashmla_sparse_q8_backend,
 )
 from sglang.test.ci.ci_register import register_cpu_ci
+from sglang.test.test_utils import CustomTestCase
 
 register_cpu_ci(est_time=11, suite="base-a-test-cpu")
 
@@ -189,6 +190,41 @@ def test_kpool_tail_guard_still_rejects_q8_over_a_packed_fp8_pool():
         DeepseekSparseAttnBackendKPoolMixin._check_kpool_tail_backend(
             backend, indices, "flashmla_sparse_q8", "prefill"
         )
+
+
+class TestShardedIndexKMixedTopkTransform(CustomTestCase):
+    def test_sharded_index_k_mixed_matches_extend_ragged_only_on_gfx95(self):
+        """Under DCP sharded index-K, gfx95 MIXED prefill picks RAGGED like
+        EXTEND while non-gfx95 keeps PAGED for MIXED."""
+        from sglang.srt.layers.attention import dsa_backend
+        from sglang.srt.model_executor.forward_mode import ForwardMode
+
+        backend = DeepseekSparseAttnBackend.__new__(DeepseekSparseAttnBackend)
+        backend.dsa_kv_cache_store_fp8 = True
+        backend.dsa_prefill_impl = "flashmla_kv"
+        backend.dsa_shards_index_k = True
+
+        with patch.object(dsa_backend, "_IS_GFX95", True):
+            self.assertEqual(
+                backend.get_topk_transform_method(ForwardMode.EXTEND), RAGGED
+            )
+            self.assertEqual(
+                backend.get_topk_transform_method(ForwardMode.MIXED), RAGGED
+            )
+            self.assertEqual(
+                backend.get_topk_transform_method(ForwardMode.DECODE), PAGED
+            )
+
+        with patch.object(dsa_backend, "_IS_GFX95", False):
+            self.assertEqual(
+                backend.get_topk_transform_method(ForwardMode.EXTEND), RAGGED
+            )
+            self.assertEqual(
+                backend.get_topk_transform_method(ForwardMode.MIXED), PAGED
+            )
+            self.assertEqual(
+                backend.get_topk_transform_method(ForwardMode.DECODE), PAGED
+            )
 
 
 if __name__ == "__main__":
