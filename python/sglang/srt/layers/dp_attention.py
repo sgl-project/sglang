@@ -1656,6 +1656,7 @@ def require_mlp_tp_gather(*, moe_a2a_backend=None):
         # each needs every DP count; MegaMoEGfx1250 plans no route.
         if (
             moe_a2a_backend.is_flashinfer()
+            or moe_a2a_backend.is_flashinfer_rdma()
             or moe_a2a_backend.is_mori_epv2()
             or moe_a2a_backend.is_mscclpp()
             or moe_a2a_backend.is_flashinfer_megamoe()

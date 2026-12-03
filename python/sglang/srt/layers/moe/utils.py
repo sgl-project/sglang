@@ -55,6 +55,7 @@ class MoeA2ABackend(Enum):
     ASCEND_OPS = "ascend_ops"
     MLU = "mlu"
     FLASHINFER = "flashinfer_nvlink_one_sided"
+    FLASHINFER_RDMA = "flashinfer_rdma"
     MEGAMOE = "megamoe"
     DEEPEP_V2 = "deepep_v2"
     PPLX = "pplx"
@@ -85,6 +86,9 @@ class MoeA2ABackend(Enum):
 
     def is_flashinfer(self):
         return self == MoeA2ABackend.FLASHINFER
+
+    def is_flashinfer_rdma(self):
+        return self == MoeA2ABackend.FLASHINFER_RDMA
 
     def is_ascend_fuseep(self):
         return self == MoeA2ABackend.ASCEND_FUSEEP
@@ -1163,6 +1167,7 @@ def post_experts_output_is_complete(*, is_tp_path: bool) -> bool:
     # MLU All-to-All also completes the weighted sum on the source rank.
     return (
         a2a.is_flashinfer()
+        or a2a.is_flashinfer_rdma()
         or a2a.is_pplx()
         or a2a.is_flashinfer_megamoe()
         or a2a.is_mscclpp()
