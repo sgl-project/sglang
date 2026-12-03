@@ -178,6 +178,7 @@ _aiter_k3_opt = get_bool_env_var("SGLANG_AITER_K3_OPT")
 if _is_gfx95:
     from sglang.srt.models.kimi_k3_amd.kimi_k3_hip import (
         aggregate_stream_hip,
+        has_mono_output_gate_hip,
         k3_bf16_gemm_hip,
         kda_f_b_gemm_hip,
         mono_output_gate_hip,
@@ -2998,6 +2999,8 @@ class KimiK3MLAAttention(DeepseekV2AttentionMLA):
     def _fork_output_gate(self, hidden_states: torch.Tensor) -> None:
         """Fork early, but record the gate after attention to limit replay streams."""
         self._gate_pending_stream = None
+        if _is_gfx95 and has_mono_output_gate_hip(self):
+            return
         if (
             self._gate_alt_stream is not None
             and get_is_capture_mode()
@@ -3012,14 +3015,17 @@ class KimiK3MLAAttention(DeepseekV2AttentionMLA):
     def _compute_output_gate(self, hidden_states: torch.Tensor) -> torch.Tensor:
         alt = self._gate_pending_stream
         self._gate_pending_stream = None
-        pre = self.__dict__.get("_mono_pre") if _is_gfx95 else None
-        if pre is not None and "gate" in pre:
-            return mono_output_gate_hip(pre, alt)
+        if _is_gfx95:
+            mono_gate = mono_output_gate_hip(self, alt)
+            if mono_gate is not None:
+                return mono_gate
         if alt is None:
             return self.g_proj(hidden_states)[0]
-        with torch.cuda.stream(alt):
-            gate, _ = self.g_proj(hidden_states)
-        torch.cuda.current_stream().wait_stream(alt)
+        try:
+            with torch.cuda.stream(alt):
+                gate, _ = self.g_proj(hidden_states)
+        finally:
+            torch.cuda.current_stream().wait_stream(alt)
         return gate
 
     def forward(

@@ -63,6 +63,7 @@ _TRITON_KERNELS = [
     ("cache_move", "set_kv_buffer_prefix_valid_tiled"),
     ("cache_move", "copy_all_layer_kv_cache_tiled"),
     ("mla_buffer", "set_mla_kv_buffer_triton"),
+    ("mla_buffer", "set_mla_kv_buffer_fp8_ds_mla_triton"),
     ("mla_buffer", "get_mla_kv_buffer_triton"),
     ("mxfp8_dequant_paged", "mxfp8_dequant_paged"),
 ]

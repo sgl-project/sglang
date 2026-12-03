@@ -9,6 +9,11 @@ import torch
 import sglang.kernels.ops.attention.dsa.sparse_mla_decode_gfx950 as mla_gfx950
 import sglang.kernels.ops.attention.dsa.triton_sparse_mla as tsm
 from sglang.kernels.ops.attention.dsa import sparse_mla_prefill_gfx950
+from sglang.kernels.ops.attention.dsa.mla_v_absorb import (
+    REDUCE_MAX_TOKENS,
+    MlaValueProjection,
+    mla_reduce_v_absorb,
+)
 from sglang.kernels.ops.attention.dsa.transform_index import (
     transform_index_page_table_dcp,
 )
@@ -247,6 +252,139 @@ def test_reduce_d_chunk_is_bitwise_identical(active_splits):
     torch.testing.assert_close(
         run(_reduce_d_chunk(active_splits, batch * heads)), run(64), rtol=0, atol=0
     )
+
+
+def _reduce_reference(lse, acc, heads, active_splits):
+    """The plain split-K plan's reduce: [rows, heads, d_v] bf16 latent."""
+    rows, kv_splits, _, d_v = acc.shape
+    out = torch.empty(rows, heads, d_v, device=acc.device, dtype=torch.bfloat16)
+    _sparse_mla_reduce_kernel[(rows, heads, d_v // 64)](
+        lse,
+        acc,
+        out,
+        H=heads,
+        D_V=d_v,
+        KV_SPLITS=kv_splits,
+        ACTIVE_SPLITS=active_splits,
+        ACTIVE_SPLITS_POW2=tsm._next_pow2(active_splits),
+        D_CHUNK=64,
+        BLOCK_K=64,
+        num_warps=4,
+    )
+    return out
+
+
+def _gated_absorb_reference(latent, w_vc, gate):
+    """bf16(latent @ w_vc), gated as kimi_k3_mla_output_gate rounds it."""
+    y = torch.einsum("rhk,hkv->rhv", latent.float(), w_vc.float()).bfloat16()
+    return y if gate is None else _gate_reference(y, gate)
+
+
+def _gate_reference(y, gate):
+    return (y.reshape(gate.shape) * torch.sigmoid(gate)).view(y.shape)
+
+
+@pytest.mark.parametrize("gated", [False, True])
+@pytest.mark.parametrize("rows", [*range(1, 17), REDUCE_MAX_TOKENS])
+def test_reduce_v_absorb_keeps_both_bf16_roundings(rows, gated):
+    """mla_reduce_v_absorb is the split reduce, a bf16 latent, the v absorb and
+    the gate, in that order. Every live split of a head shares its lse and a head
+    has a power-of-two number of them, so the merge weights are exact powers of
+    two; with small integer partials and weights both fp32 sums are then exact in
+    any order while the latent still needs rounding to bf16. The merged kernel
+    must match the unfused chain bit for bit, and must not read the splits past
+    active_splits or the padded heads (NaN there)."""
+    torch.manual_seed(rows)
+    heads, h_padded, kv_splits, active, k_dim, v_dim = 12, 16, 32, 30, 512, 128
+    dev = "cuda"
+    lse = torch.full((rows, kv_splits, h_padded), 1000.0, device=dev)
+    acc = torch.full(
+        (rows, kv_splits, h_padded, k_dim), float("nan"), device=dev
+    ).bfloat16()
+    acc[:, :active, :heads] = torch.randint(
+        -256, 257, (rows, active, heads, k_dim), device=dev
+    ).bfloat16()
+    top = torch.randn(rows, 1, heads, device=dev) * 4
+    lse[:, :active, :heads] = top - 200.0
+    for t in range(rows):
+        for h in range(heads):
+            live = torch.randperm(active, device=dev)[: 1 << (t + h) % 5]
+            lse[t, live, h] = top[t, 0, h]
+    w_vc = (
+        torch.randint(-4, 5, (heads, v_dim, k_dim), device=dev)
+        .bfloat16()
+        .transpose(1, 2)
+    )
+    gate = (
+        torch.randn(rows, heads * v_dim, device=dev, dtype=torch.bfloat16)
+        if gated
+        else None
+    )
+
+    out = torch.empty(rows, heads, v_dim, device=dev, dtype=torch.bfloat16)
+    mla_reduce_v_absorb(
+        lse_partial=lse,
+        acc_partial=acc,
+        active_splits=active,
+        w_vc=w_vc,
+        out=out,
+        gate=gate,
+    )
+    latent = _reduce_reference(lse, acc, heads, active)
+    expected = _gated_absorb_reference(latent, w_vc, gate)
+    assert torch.equal(out.view(torch.int16), expected.view(torch.int16))
+
+
+@pytest.mark.skipif(not _IS_GFX950, reason="the 16-row HIP split plan is gfx950-only")
+@pytest.mark.parametrize("seq", [1, 8, 15, 16])
+def test_value_projection_through_sparse_mla(seq):
+    """Kimi-K3.1 verify at TP8 (12 heads, fp8_ds_mla rows): triton_sparse_mla_fwd
+    serves a value projection on the rows its plain split-K plan runs, also when
+    replayed from a HIP graph, and leaves it alone on the 16-row HIP split plan.
+
+    A served result may differ from the unfused chain only by the two bf16
+    roundings: the latent (one ulp, at most 2**-7 of each |x|, when the merge
+    sums its splits in another order) and the absorbed output (one ulp)."""
+    heads, v_dim = 12, 128
+    kv, _, q_nope, q_rope, idx = _scaled_kv_case(seq, heads, 2048, 8192, seed=seq)
+    sm_scale = 576**-0.5
+    torch.manual_seed(seq + 100)
+    w_vc = (
+        (torch.randn(heads, v_dim, 512, device="cuda") * 0.05)
+        .bfloat16()
+        .transpose(1, 2)
+    )
+    gate = torch.randn(seq, heads * v_dim, device="cuda", dtype=torch.bfloat16)
+    out = torch.full((seq, heads, v_dim), float("nan"), device="cuda").bfloat16()
+    request = MlaValueProjection(weight=w_vc, out=out, gate=gate)
+
+    def run():
+        return triton_sparse_mla_fwd(
+            q_nope, q_rope, kv, idx.unsqueeze(1), sm_scale, value_projection=request
+        )
+
+    run()
+    if seq >= tsm._HIP_SPLIT_MIN_ROWS:
+        assert not request.projected
+        assert out.isnan().all()
+        return
+    assert request.projected
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        run()
+    q_nope.normal_(0.0, 0.1)
+    gate.normal_()
+    out.fill_(float("nan"))
+    graph.replay()
+
+    latent = triton_sparse_mla_fwd(q_nope, q_rope, kv, idx.unsqueeze(1), sm_scale)[0]
+    y = _gated_absorb_reference(latent, w_vc, None)
+    expected = _gate_reference(y, gate).float()
+    s = torch.sigmoid(gate).float().view(expected.shape)
+    spread = torch.einsum("rhk,hkv->rhv", latent.float().abs(), w_vc.float().abs())
+    eps = 2.0**-7
+    bound = eps * s * (spread + y.float().abs()) + eps * expected.abs()
+    assert ((out.float() - expected).abs() <= bound).all()
 
 
 def _dcp_decode_table(dcp_size, topk, num_slots):

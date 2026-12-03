@@ -93,6 +93,8 @@ _SGLANG_EXPERIMENTAL_LORA_OPTI = envs.SGLANG_EXPERIMENTAL_LORA_OPTI.get()
 # One per owned attention kernel (asm or Triton), whose costs differ.
 
 if TYPE_CHECKING:
+    from sglang.kernels.ops.attention.dsa.mla_v_absorb import MlaValueProjection
+    from sglang.kernels.ops.kvcache.mla_buffer import Fp8DsMlaRows
     from sglang.srt.models.deepseek_v2 import DeepseekV2AttentionMLA
 
 if _use_aiter:
@@ -380,7 +382,23 @@ def rocm_absorb_v_bmm(
                 and _vab.covered(attn_output, attn.w_vc)
             ):
                 # the monokernel's decode-sized batch: one launch, what the bmm writes
-                _vab.mla_v_absorb(attn_output, attn.w_vc, _bmm_buf)
+                _fused_gate = None
+                if (
+                    not _is_block_scale_fp8(attn.o_proj)
+                    and not _SGLANG_EXPERIMENTAL_LORA_OPTI
+                    and not is_kv_b_lora_active(attn)
+                ):
+                    from sglang.srt.models.kimi_k3_amd.kimi_k3_hip import (
+                        consume_mla_output_gate_hip,
+                    )
+
+                    _fused_gate = consume_mla_output_gate_hip(
+                        attn,
+                        tokens=attn_output.shape[0],
+                        heads=attn.num_local_heads,
+                        v_dim=attn.w_vc.shape[2],
+                    )
+                _vab.mla_v_absorb(attn_output, attn.w_vc, _bmm_buf, gate=_fused_gate)
             elif _use_gfx1250_absorb_bmm and _gfx1250_absorb_bmm_ok(
                 x=attn_output, w=attn.w_vc, w_scale=attn.w_scale
             ):
@@ -403,33 +421,7 @@ def rocm_absorb_v_bmm(
             )
 
     if _bmm_buf is not None:
-        # _bmm_buf is already (batch, heads, dim) contiguous
-        if attn.o_proj.weight.dtype == torch.uint8:
-            attn_bmm_output = fused_flatten_mxfp4_quant(_bmm_buf)
-        elif _is_block_scale_fp8(attn.o_proj):
-            # No-copy fp8 scale: emit the bpreshuffle scale already transposed and
-            # reinterpret it with a stride swap, instead of relaying out a copy.
-            # Falls back to the materialize (copy) path at M == 1 / non-gfx95.
-            _emit_bpre = emit_transposed_bpreshuffle_scale(
-                _bmm_buf.shape[0],
-                on_bpreshuffle_gfx95=_use_aiter_bpreshuffle_gfx95,
-            )
-            attn_bmm_output = fused_flatten_fp8_group_quant(
-                _bmm_buf,
-                group_size=128,
-                dtype_quant=torch.float8_e4m3fn,
-                transpose_scale=_emit_bpre,
-            )
-            if _emit_bpre:
-                attn_bmm_output = view_aiter_fused_rms_transposed_fp8_scale_tuple(
-                    attn_bmm_output
-                )
-            elif _use_aiter_bpreshuffle_gfx95:
-                attn_bmm_output = materialize_bpreshuffle_fp8_scale_tuple(
-                    attn_bmm_output
-                )
-        else:
-            attn_bmm_output = _bmm_buf.flatten(1, 2)
+        attn_bmm_output = _absorbed_v_to_o_proj_input(attn, _bmm_buf)
     elif attn.o_proj.weight.dtype == torch.uint8:
         attn_bmm_output = attn_bmm_output.transpose(0, 1)
         attn_bmm_output = fused_flatten_mxfp4_quant(attn_bmm_output)
@@ -458,6 +450,133 @@ def rocm_absorb_v_bmm(
         attn_bmm_output = attn_bmm_output.transpose(0, 1).flatten(1, 2)
 
     return attn_bmm_output
+
+
+def _absorbed_v_to_o_proj_input(
+    attn: DeepseekV2AttentionMLA, absorbed_v: torch.Tensor
+) -> torch.Tensor | tuple:
+    """o_proj's input from a (batch, heads, v_head_dim) contiguous absorbed v:
+    flattened, and quantized when o_proj takes mxfp4 or block-scale fp8."""
+    if attn.o_proj.weight.dtype == torch.uint8:
+        return fused_flatten_mxfp4_quant(absorbed_v)
+    if not _is_block_scale_fp8(attn.o_proj):
+        return absorbed_v.flatten(1, 2)
+    # No-copy fp8 scale: emit the bpreshuffle scale already transposed and
+    # reinterpret it with a stride swap, instead of relaying out a copy.
+    # Falls back to the materialize (copy) path at M == 1 / non-gfx95.
+    _emit_bpre = emit_transposed_bpreshuffle_scale(
+        absorbed_v.shape[0],
+        on_bpreshuffle_gfx95=_use_aiter_bpreshuffle_gfx95,
+    )
+    o_proj_input = fused_flatten_fp8_group_quant(
+        absorbed_v,
+        group_size=128,
+        dtype_quant=torch.float8_e4m3fn,
+        transpose_scale=_emit_bpre,
+    )
+    if _emit_bpre:
+        return view_aiter_fused_rms_transposed_fp8_scale_tuple(o_proj_input)
+    if _use_aiter_bpreshuffle_gfx95:
+        return materialize_bpreshuffle_fp8_scale_tuple(o_proj_input)
+    return o_proj_input
+
+
+def _mla_value_projection(
+    attn: DeepseekV2AttentionMLA, forward_batch: ForwardBatch, rows: int
+) -> Optional[MlaValueProjection]:
+    """Ask the DSA Triton sparse MLA to merge its split-K reduce with the v absorb
+    (and a K3 monokernel output gate) on a verify batch that rocm_absorb_v_bmm
+    would hand to mla_v_absorb; None where that path does not apply."""
+    from sglang.kernels.ops.attention.dsa import mla_v_absorb as _vab
+
+    if not _use_aiter_gfx95:
+        return None
+    kernel = get_exec().kernel
+    if not (
+        kernel.enable_amd_monokernel
+        and kernel.dsa_decode_backend == "triton"
+        and forward_batch.forward_mode.is_target_verify()
+        and attn.use_dsa
+        and attn.current_attention_backend == "dsa"
+        and attn.dcp_size == 1
+        and 0 < rows <= _vab.REDUCE_MAX_TOKENS
+        and not attn.use_deep_gemm_bmm
+        # before the request takes the gate: shapes the kernels' tiles do not
+        # cover stay on rocm_absorb_v_bmm's bmm and the o_proj wrapper's gate
+        and _vab.weight_covered(attn.w_vc, attn.num_local_heads, attn.kv_lora_rank)
+        and isinstance(attn.w_scale, (int, float))
+        and attn.w_scale == 1.0
+        and not is_in_tc_piecewise_cuda_graph()
+        and not _SGLANG_EXPERIMENTAL_LORA_OPTI
+        and not is_kv_b_lora_active(attn)
+    ):
+        return None
+    from sglang.srt.models.kimi_k3_amd.kimi_k3_hip import (
+        consume_mla_output_gate_hip,
+        has_mono_output_gate_hip,
+    )
+
+    heads, v_dim = attn.num_local_heads, attn.w_vc.shape[2]
+    gate = None
+    # Only a gate the monokernel already produced: taking a g_proj gate here
+    # would run its GEMM before attention instead of beside it.
+    if not _is_block_scale_fp8(attn.o_proj) and has_mono_output_gate_hip(attn):
+        gate = consume_mla_output_gate_hip(attn, tokens=rows, heads=heads, v_dim=v_dim)
+    return _vab.MlaValueProjection(
+        weight=attn.w_vc,
+        out=torch.empty(
+            rows, heads, v_dim, device=attn.w_vc.device, dtype=torch.bfloat16
+        ),
+        gate=gate,
+    )
+
+
+def _finish_mla_value_projection(
+    attn: DeepseekV2AttentionMLA,
+    attn_output: torch.Tensor,
+    value_projection: MlaValueProjection,
+) -> torch.Tensor | tuple:
+    """o_proj's input for a layer that requested a value projection, running the
+    v absorb (and the gate the request took) itself when attention did not."""
+    from sglang.kernels.ops.attention.dsa import mla_v_absorb as _vab
+
+    out, gate = value_projection.out, value_projection.gate
+    if not value_projection.projected:
+        latent = attn_output.view(-1, attn.num_local_heads, attn.kv_lora_rank)
+        if _vab.covered(latent, value_projection.weight):
+            _vab.mla_v_absorb(latent, value_projection.weight, out, gate=gate)
+        else:
+            torch.bmm(
+                latent.to(torch.bfloat16).transpose(0, 1),
+                value_projection.weight,
+                out=out.transpose(0, 1),
+            )
+            if gate is not None:
+                # the o_proj wrapper's x * sigmoid(gate), which the request took
+                out.mul_(torch.sigmoid(gate).view_as(out))
+    return _absorbed_v_to_o_proj_input(attn, out)
+
+
+def _indexer_front_mla_rows(
+    attn: DeepseekV2AttentionMLA,
+    forward_batch: ForwardBatch,
+    k_nope: torch.Tensor,
+    latent_cache: torch.Tensor,
+) -> Optional[Fp8DsMlaRows]:
+    """The KV rows the DSA backend would store, offered to the FP4 indexer front to
+    store beside its index keys: no RoPE on k_pe, one DCP rank; None elsewhere."""
+    mode = forward_batch.forward_mode
+    if not (
+        _use_aiter_gfx95
+        and attn.rotary_emb is None
+        and attn.current_attention_backend == "dsa"
+        and attn.dcp_size == 1
+        and (mode.is_decode_or_idle() or mode.is_target_verify())
+    ):
+        return None
+    from sglang.kernels.ops.kvcache.mla_buffer import Fp8DsMlaRows
+
+    return Fp8DsMlaRows(k_nope=k_nope, k_rope=latent_cache[..., attn.kv_lora_rank :])
 
 
 def _fused_rope_cat_and_cache(
@@ -694,6 +813,7 @@ class DeepseekMLARocmForwardMixin:
         )
         q_lora = None
         topk_indices = None
+        mla_rows = None
         # A monokernel plugin that already ran the projection front (fused_qkv_a,
         # the q / kv norms, q_b: ``_mono_pre``) hands its outputs in.
         pre = self.__dict__.get("_mono_pre")
@@ -703,12 +823,16 @@ class DeepseekMLARocmForwardMixin:
             k_nope = pre["k_nope"].unsqueeze(1)
             q_lora = pre["q_lora"]
             if self.should_run_indexer(prev_topk_indices):
+                mla_rows = _indexer_front_mla_rows(
+                    self, forward_batch, pre["k_nope"], latent_cache
+                )
                 topk_indices = self.indexer(
                     x=hidden_states,
                     q_lora=q_lora,
                     positions=positions,
                     forward_batch=forward_batch,
                     layer_id=self.layer_id,
+                    **({} if mla_rows is None else {"mla_rows": mla_rows}),
                 )
             else:
                 topk_indices = maybe_capture_indexer_topk(
@@ -1019,6 +1143,7 @@ class DeepseekMLARocmForwardMixin:
             llama_4_scaling,
             q_nope if fuse_bmm_rope_cache else None,
             pack_q8_for_asm,
+            mla_rows,
         )
 
     def _applies_rope_in_prepare(
@@ -1069,8 +1194,10 @@ class DeepseekMLARocmForwardMixin:
         llama_4_scaling,
         q_nope_unabsorbed=None,
         asm_q8: bool = False,
+        mla_rows: Optional[Fp8DsMlaRows] = None,
     ):
-        save_kv_cache = True
+        save_kv_cache = mla_rows is None or not mla_rows.stored
+        value_projection = None
 
         if self.current_attention_backend in FORWARD_ABSORB_CORE_ATTENTION_BACKENDS:
             if self._skip_rope_for_dsa_tilelang_fused() and self.rotary_emb is not None:
@@ -1173,6 +1300,11 @@ class DeepseekMLARocmForwardMixin:
                         ),
                     )
                 else:
+                    value_projection = _mla_value_projection(
+                        self, forward_batch, q_nope_out.shape[0]
+                    )
+                    if value_projection is not None:
+                        extra_args["value_projection"] = value_projection
                     attn_output = self.attn_mqa(
                         q_nope_out,
                         k_nope,
@@ -1180,6 +1312,7 @@ class DeepseekMLARocmForwardMixin:
                         forward_batch,
                         q_rope=q_pe,
                         k_rope=k_pe,
+                        save_kv_cache=save_kv_cache,
                         **extra_args,
                         **(
                             dict(topk_indices=topk_indices)
@@ -1301,6 +1434,15 @@ class DeepseekMLARocmForwardMixin:
                         is_lse_base_on_e=is_lse_base_on_e,
                     )
                     attn_output = attn_output.transpose(0, 1)
+        if value_projection is not None:
+            output, _ = self.o_proj(
+                _finish_mla_value_projection(self, attn_output, value_projection)
+            )
+            if self.next_skip_topk is None:
+                return output
+            if not self.next_skip_topk:
+                return output, None
+            return output, topk_indices
         attn_output = attn_output.view(-1, self.num_local_heads, self.kv_lora_rank)
 
         _kvb_v = None

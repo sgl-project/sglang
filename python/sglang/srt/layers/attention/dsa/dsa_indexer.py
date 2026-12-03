@@ -181,6 +181,7 @@ from sglang.srt.model_executor.forward_context import (
 from sglang.srt.model_executor.runner import get_is_capture_mode
 
 if TYPE_CHECKING:
+    from sglang.kernels.ops.kvcache.mla_buffer import Fp8DsMlaRows
     from sglang.srt.mem_cache.memory_pool import DSATokenToKVPool
 
 
@@ -2603,6 +2604,8 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
         layer_id: int,
         return_indices: bool = True,
         use_cuda_graph: bool = True,
+        # Stored only by the ROCm NoPE prologue's fused FP4 front.
+        mla_rows: Optional[Fp8DsMlaRows] = None,
     ) -> Optional[torch.Tensor]:
         # A padded eager IDLE rank has no real requests and therefore no valid
         # DSA page-table rows to index. Return invalid rows with the physical DP
@@ -2725,7 +2728,7 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
             x, forward_batch, in_piecewise_or_breakable_cuda_graph, weights_proj_lora
         ):
             q_fp8, weights = self.rocm_nope_prologue.forward(
-                self, x, q_lora, forward_batch, layer_id, act_quant
+                self, x, q_lora, forward_batch, layer_id, act_quant, mla_rows=mla_rows
             )
         elif is_graph_dsa_split_op_surface(forward_batch):
             # Prefill under PCG/BCG (including CP) runs the whole indexer as one eager,

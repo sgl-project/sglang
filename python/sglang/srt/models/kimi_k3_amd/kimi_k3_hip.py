@@ -41,12 +41,60 @@ def kda_f_b_gemm_hip(f_a: torch.Tensor, f_b_weight: torch.Tensor) -> torch.Tenso
     return forget_gate
 
 
-def mono_output_gate_hip(pre: dict, alt: Optional[torch.cuda.Stream]) -> torch.Tensor:
+def _mono_output_gate_or_none_hip(attn) -> Optional[torch.Tensor]:
+    pre = attn.__dict__.get("_mono_pre")
+    return pre["gate"] if pre is not None and "gate" in pre else None
+
+
+def mono_output_gate_hip(
+    attn, alt: Optional[torch.cuda.Stream]
+) -> Optional[torch.Tensor]:
     """g_proj(x) from a monokernel plugin's projection front (``_mono_pre``),
-    once the gate stream the layer left pending has finished."""
+    once the gate stream the layer left pending has finished, or None if absent."""
+    gate = _mono_output_gate_or_none_hip(attn)
+    if gate is None:
+        return None
     if alt is not None:
         torch.cuda.current_stream().wait_stream(alt)
-    return pre["gate"]
+    return gate
+
+
+def has_mono_output_gate_hip(attn) -> bool:
+    """Whether a monokernel plugin already populated ``_mono_pre['gate']``."""
+    return _mono_output_gate_or_none_hip(attn) is not None
+
+
+def consume_mla_output_gate_hip(
+    attn, *, tokens: int, heads: int, v_dim: int
+) -> Optional[torch.Tensor]:
+    """Return and consume a K3 MLA layer's BF16 output gate for fused ``mla_v_absorb``."""
+    from sglang.kernels.ops.attention.dsa import mla_v_absorb as _vab
+    from sglang.srt.models.kimi_k3 import KimiK3MLAAttention
+
+    if not isinstance(attn, KimiK3MLAAttention) or not attn.use_output_gate:
+        return None
+    gate_input = attn._gate_hidden_states
+    if gate_input is None or gate_input.shape[0] != tokens:
+        return None
+    if attn.o_proj.weight.dtype != torch.bfloat16:
+        return None
+    mono_gate = _mono_output_gate_or_none_hip(attn)
+    if mono_gate is not None:
+        if not _vab.gate_covered(mono_gate, tokens, heads, v_dim):
+            return None
+    elif (
+        gate_input.dtype != torch.bfloat16
+        or attn.g_proj.weight.dtype != torch.bfloat16
+        or attn.g_proj.weight.shape[0] != heads * v_dim
+    ):
+        return None
+    gate = attn._compute_output_gate(gate_input)
+    if gate.stride(-1) != 1:
+        gate = gate.contiguous()
+    if not _vab.gate_covered(gate, tokens, heads, v_dim):
+        return None
+    attn._gate_hidden_states = None
+    return gate
 
 
 def aggregate_stream_hip(

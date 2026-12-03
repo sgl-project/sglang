@@ -50,6 +50,8 @@ from sglang.kernels.ops.kvcache.mla_buffer import (
     get_mla_kv_buffer_triton,
     set_mla_kv_buffer_cast_triton,
     set_mla_kv_buffer_dcp_sharded_triton,
+    set_mla_kv_buffer_fp8_ds_mla_covered,
+    set_mla_kv_buffer_fp8_ds_mla_triton,
     set_mla_kv_buffer_triton,
     set_mla_kv_buffer_triton_fp8_quant,
     set_mla_kv_scale_buffer_triton,
@@ -5356,6 +5358,24 @@ class MLATokenToKVPool(KVCache, MLAKVView):
                 fp8_dtype,
                 dcp_world_size=self._write_loc_dcp_span,
                 dcp_rank=get_parallel().attn_dcp_rank,
+            )
+        elif (
+            self.dsa_kv_cache_store_fp8
+            and _is_hip
+            and cache_k_rope is not None
+            and set_mla_kv_buffer_fp8_ds_mla_covered(
+                dst_buffer, cache_k_nope, cache_k_rope
+            )
+        ):
+            resolved = self.write_loc_is_dcp_resolved or self.dcp_replicated
+            set_mla_kv_buffer_fp8_ds_mla_triton(
+                dst_buffer,
+                loc,
+                cache_k_nope,
+                cache_k_rope,
+                scale_ue8m0=self.kv_scale_ue8m0,
+                dcp_world_size=1 if resolved else get_parallel().attn_dcp_size,
+                dcp_rank=0 if resolved else get_parallel().attn_dcp_rank,
             )
         elif self.dsa_kv_cache_store_fp8:
             # OPTIMIZATION: Quantize k_nope and k_rope separately to avoid concat overhead

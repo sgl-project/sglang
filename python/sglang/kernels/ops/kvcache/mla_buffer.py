@@ -2,12 +2,17 @@ from __future__ import annotations
 
 from typing import Optional
 
+import msgspec
 import torch
 import triton
 import triton.language as tl
 
 from sglang.kernels.jit.utils import is_arch_support_pdl
 from sglang.kernels.ops.kvcache.paged_rows import paged_layout, paged_row_offset
+from sglang.kernels.ops.quantization.dsa_quant_k_cache import (
+    fp8_ds_mla_quant_tile,
+    fp8_ds_mla_row_width,
+)
 from sglang.srt.runtime_context import get_parallel
 
 
@@ -395,6 +400,170 @@ def set_mla_kv_buffer_cast_triton(
         DCP_RANK=dcp_rank,
         DCP_WORLD_SIZE=dcp_world_size,
         **pdl_kwargs,
+    )
+
+
+class Fp8DsMlaRows(msgspec.Struct, kw_only=True):
+    """NoPE / RoPE rows of an fp8_ds_mla pool write that a fused launch may store in
+    place of the pool's own write; ``stored`` says whether it did."""
+
+    k_nope: torch.Tensor  # [T, nope_dim] bf16
+    k_rope: torch.Tensor  # [T, 64] bf16
+    stored: bool = False
+
+
+def fp8_ds_mla_row_views(
+    kv_buffer: torch.Tensor, nope_dim: int, rope_dim: int
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """An fp8_ds_mla pool's bytes seen as fp8 from byte 0, fp32 from the NoPE scales
+    and bf16 from the RoPE tail: the pointers store_fp8_ds_mla_block takes."""
+    flat = kv_buffer.view(torch.uint8).view(-1)
+    return (
+        flat.view(torch.float8_e4m3fn),
+        flat[nope_dim:].view(torch.float32),
+        flat[kv_buffer.shape[-1] - 2 * rope_dim :].view(torch.bfloat16),
+    )
+
+
+@triton.jit
+def store_fp8_ds_mla_block(
+    token,
+    blk,
+    row,
+    nope_q_ptr,
+    nope_s_ptr,
+    rope_ptr,
+    k_nope_ptr,
+    k_rope_ptr,
+    k_nope_stride,
+    k_rope_stride,
+    NUM_NOPE_BLOCKS: tl.constexpr,
+    DIM_ROPE: tl.constexpr,
+    FP8_MIN: tl.constexpr,
+    FP8_MAX: tl.constexpr,
+    SCALE_UE8M0: tl.constexpr,
+):
+    """Block ``blk`` of ``token``'s fp8_ds_mla row at byte ``row``: a quantized
+    128-wide NoPE tile and its scale, or past the NoPE tiles the bf16 RoPE."""
+    # the branches name their offsets apart: Triton merges a name both assign
+    if blk < NUM_NOPE_BLOCKS:
+        nope_offs = blk * 128 + tl.arange(0, 128)
+        y = tl.load(k_nope_ptr + token * k_nope_stride + nope_offs).to(tl.float32)
+        y_q, y_s = fp8_ds_mla_quant_tile(y, FP8_MIN, FP8_MAX, SCALE_UE8M0)
+        tl.store(nope_q_ptr + row + nope_offs, y_q.to(nope_q_ptr.dtype.element_ty))
+        tl.store(nope_s_ptr + row // 4 + blk, y_s)
+    else:
+        rope_offs = tl.arange(0, DIM_ROPE)
+        tl.store(
+            rope_ptr + row // 2 + rope_offs,
+            tl.load(k_rope_ptr + token * k_rope_stride + rope_offs),
+        )
+
+
+@triton.jit
+def _set_mla_kv_buffer_fp8_ds_mla_kernel(
+    nope_q_ptr,
+    nope_s_ptr,
+    rope_ptr,
+    k_nope_ptr,
+    k_rope_ptr,
+    loc_ptr,
+    reserved_skip_index,
+    k_nope_stride,
+    k_rope_stride,
+    ROW_BYTES: tl.constexpr,
+    NUM_NOPE_BLOCKS: tl.constexpr,
+    DIM_ROPE: tl.constexpr,
+    FP8_MIN: tl.constexpr,
+    FP8_MAX: tl.constexpr,
+    SCALE_UE8M0: tl.constexpr,
+    DCP_RANK: tl.constexpr,
+    DCP_WORLD_SIZE: tl.constexpr,
+):
+    token = tl.program_id(0).to(tl.int64)
+    loc = tl.load(loc_ptr + token).to(tl.int64)
+    if (loc == reserved_skip_index) | (loc % DCP_WORLD_SIZE != DCP_RANK):
+        return
+    store_fp8_ds_mla_block(
+        token,
+        tl.program_id(1),
+        loc // DCP_WORLD_SIZE * ROW_BYTES,
+        nope_q_ptr,
+        nope_s_ptr,
+        rope_ptr,
+        k_nope_ptr,
+        k_rope_ptr,
+        k_nope_stride,
+        k_rope_stride,
+        NUM_NOPE_BLOCKS,
+        DIM_ROPE,
+        FP8_MIN,
+        FP8_MAX,
+        SCALE_UE8M0,
+    )
+
+
+def set_mla_kv_buffer_fp8_ds_mla_covered(
+    kv_buffer: torch.Tensor, cache_k_nope: torch.Tensor, cache_k_rope: torch.Tensor
+) -> bool:
+    """Coverage of set_mla_kv_buffer_fp8_ds_mla_triton: a contiguous byte pool of
+    fp8_ds_mla rows (unpaged), bf16 [T, 128k] NoPE and [T, 64] RoPE rows with a
+    unit inner stride."""
+    nope_dim, rope_dim = cache_k_nope.shape[-1], cache_k_rope.shape[-1]
+    return (
+        kv_buffer.element_size() == 1
+        and kv_buffer.is_contiguous()
+        and paged_layout(kv_buffer) is None
+        and kv_buffer.shape[-1] == fp8_ds_mla_row_width(nope_dim, rope_dim)
+        and cache_k_nope.dtype == cache_k_rope.dtype == torch.bfloat16
+        and nope_dim % 128 == 0
+        and rope_dim == 64
+        and cache_k_nope.stride(-1) == cache_k_rope.stride(-1) == 1
+    )
+
+
+def set_mla_kv_buffer_fp8_ds_mla_triton(
+    kv_buffer: torch.Tensor,
+    loc: torch.Tensor,
+    cache_k_nope: torch.Tensor,
+    cache_k_rope: torch.Tensor,
+    *,
+    scale_ue8m0: bool,
+    dcp_world_size: int,
+    dcp_rank: int,
+    reserved_skip_index: int = 0,
+) -> None:
+    """quantize_k_cache_separate followed by the scatter of its rows, in one launch:
+    the same bytes at the same rows of an fp8_ds_mla pool, without the staging
+    rows. Caller checks set_mla_kv_buffer_fp8_ds_mla_covered."""
+    k_nope = cache_k_nope.reshape(-1, cache_k_nope.shape[-1])
+    k_rope = cache_k_rope.reshape(-1, cache_k_rope.shape[-1])
+    nope_dim = k_nope.shape[-1]
+    n_loc = loc.numel()
+    if k_nope.shape[0] != k_rope.shape[0] or k_nope.shape[0] < n_loc:
+        raise ValueError(
+            f"cache_k_nope rows ({k_nope.shape[0]}) and cache_k_rope rows "
+            f"({k_rope.shape[0]}) must match and cover {n_loc} cache locations"
+        )
+    if n_loc == 0:
+        return
+    fp8 = torch.finfo(torch.float8_e4m3fn)
+    _set_mla_kv_buffer_fp8_ds_mla_kernel[(n_loc, nope_dim // 128 + 1)](
+        *fp8_ds_mla_row_views(kv_buffer, nope_dim, k_rope.shape[-1]),
+        k_nope,
+        k_rope,
+        loc,
+        reserved_skip_index,
+        k_nope.stride(0),
+        k_rope.stride(0),
+        ROW_BYTES=kv_buffer.shape[-1],
+        NUM_NOPE_BLOCKS=nope_dim // 128,
+        DIM_ROPE=k_rope.shape[-1],
+        FP8_MIN=fp8.min,
+        FP8_MAX=fp8.max,
+        SCALE_UE8M0=scale_ue8m0,
+        DCP_RANK=dcp_rank,
+        DCP_WORLD_SIZE=dcp_world_size,
     )
 
 

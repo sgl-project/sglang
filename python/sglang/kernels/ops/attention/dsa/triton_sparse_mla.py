@@ -17,6 +17,11 @@ import triton
 import triton.language as tl
 
 from sglang.kernels.arch import current_arch
+from sglang.kernels.ops.attention.dsa.mla_v_absorb import (
+    MlaValueProjection,
+    mla_reduce_v_absorb,
+    reduce_covered,
+)
 from sglang.kernels.ops.attention.metadata import q8kv8_topk_length_from_indices
 from sglang.kernels.ops.quantization.dsa_quant_k_cache import fp8_ds_mla_row_width
 from sglang.kernels.ops.quantization.fp8_kernel import is_fp8_fnuz
@@ -1464,6 +1469,7 @@ def _triton_sparse_mla_fwd_splitk(
     decode_tuned: bool = False,
     return_lse: bool = False,
     bf16_dot: bool = False,
+    value_projection: MlaValueProjection | None = None,
 ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
     """Split-K path for short sequences.
 
@@ -1471,6 +1477,9 @@ def _triton_sparse_mla_fwd_splitk(
     (BLOCK_H == H) with the partial-loop specialisations of
     :func:`_sparse_mla_split_k_kernel` and the ``PARTIAL_DQ`` reduce, which
     stores no LSE.
+
+    ``value_projection`` is served by the plain split reduce only (see
+    :func:`triton_sparse_mla_fwd`).
     """
     assert not (decode_tuned and (return_lse or use_topk_length or kv_splits < 2))
     kv, kv_scaled = _as_scaled_fp8_kv(kv, d_v, q_rope.shape[-1])
@@ -1692,6 +1701,24 @@ def _triton_sparse_mla_fwd_splitk(
             )
         return out.unsqueeze(0)
 
+    if (
+        value_projection is not None
+        and not return_lse
+        and reduce_covered(
+            acc_partial, H, value_projection.weight, value_projection.out
+        )
+    ):
+        mla_reduce_v_absorb(
+            lse_partial=lse_partial,
+            acc_partial=acc_partial,
+            active_splits=active_splits,
+            w_vc=value_projection.weight,
+            out=value_projection.out,
+            gate=value_projection.gate,
+        )
+        value_projection.projected = True
+        return value_projection.out.unsqueeze(0)
+
     D_CHUNK = _reduce_d_chunk(active_splits, seq * H) if optimize_gfx950_fp8 else 64
     with _no_async_copy():
         _sparse_mla_reduce_kernel[(seq, H, (d_v + D_CHUNK - 1) // D_CHUNK)](
@@ -1734,6 +1761,7 @@ def triton_sparse_mla_fwd(
     max_topk_length: int | None = None,
     return_lse: bool = False,
     bf16_dot: bool = False,
+    value_projection: MlaValueProjection | None = None,
 ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
     """Unified sparse MLA forward. Auto-selects single-pass vs split-K.
 
@@ -1746,6 +1774,10 @@ def triton_sparse_mla_fwd(
 
     Returns [1, seq, H, d_v] bf16 to match tilelang_sparse_fwd, and with
     return_lse also its [seq, H] fp32 natural-log LSE (-inf for rows with no key).
+    A ``value_projection`` the plain split-K plan can serve (reduce_covered) has
+    its reduce merged with the v absorb; the call then returns
+    [1, seq, H, v_head_dim] in ``value_projection.out`` and sets ``projected``.
+    Every other plan leaves it untouched.
     """
     seq = q_nope.shape[0]
     H = q_nope.shape[1]
@@ -1890,4 +1922,5 @@ def triton_sparse_mla_fwd(
         kv_splits,
         return_lse=return_lse,
         bf16_dot=bf16_dot,
+        value_projection=value_projection,
     )

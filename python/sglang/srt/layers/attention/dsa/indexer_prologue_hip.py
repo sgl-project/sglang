@@ -9,6 +9,7 @@ import torch
 
 from sglang.kernels.ops.attention.dsa.fp4_index_hip import indexer_q_fp4_head_gate
 from sglang.kernels.ops.attention.dsa.head_gate import indexer_q_quant_head_gate
+from sglang.kernels.ops.kvcache.mla_buffer import Fp8DsMlaRows
 from sglang.srt.layers.attention.dsa import dsa_indexer_hip
 from sglang.srt.layers.attention.dsa.utils import aiter_can_use_preshuffle_paged_mqa
 from sglang.srt.layers.cp.utils import is_cp_active
@@ -35,6 +36,7 @@ class RocmNoPEPrologue:
         self.k_gate_weight: Optional[torch.Tensor] = None
         # the monokernel's index-K store may apply k_norm itself (fuse_index_k_norm)
         self.mono_k_norm = mono_k_norm
+        self._fp4_front_static_ok: Optional[bool] = None
 
     def merge_k_gate(self, indexer) -> None:
         if not (
@@ -66,6 +68,7 @@ class RocmNoPEPrologue:
         forward_batch,
         layer_id: int,
         act_quant,
+        mla_rows: Optional[Fp8DsMlaRows] = None,
     ) -> Tuple[torch.Tensor, torch.Tensor]:
         fuse_k_norm = self.mono_k_norm and dsa_indexer_hip.fuse_index_k_norm(
             indexer, forward_batch
@@ -88,6 +91,26 @@ class RocmNoPEPrologue:
                     [indexer.head_dim, indexer.n_heads], dim=-1
                 )
             query = indexer.wq_b(q_lora)[0]
+        if self._fp4_front_static_ok is None:
+            self._fp4_front_static_ok = dsa_indexer_hip.fp4_index_front_static_ok(
+                indexer
+            )
+        if dsa_indexer_hip.fuse_fp4_index_front(
+            indexer,
+            forward_batch,
+            num_rows=key.shape[0],
+            device=key.device,
+            static_ok=self._fp4_front_static_ok,
+        ):
+            return dsa_indexer_hip.fp4_index_front_prenorm(
+                indexer=indexer,
+                forward_batch=forward_batch,
+                layer_id=layer_id,
+                key=key,
+                query=query,
+                gate=gate,
+                mla_rows=mla_rows,
+            )
         if fuse_k_norm:
             # key is k_norm's input; the fused store applies k_norm
             dsa_indexer_hip.store_index_k_prenorm(indexer, forward_batch, layer_id, key)

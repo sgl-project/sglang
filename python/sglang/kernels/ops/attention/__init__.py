@@ -299,6 +299,25 @@ for _mod, _fn, _backend, _device in [
         )
     )
 del _mod, _fn, _backend, _device
+# gfx950 only, which the HIP capability cannot express: the entry point raises
+# on any other device (hip_gfx950.loader.require_gfx950).
+register_kernel(
+    KernelSpec(
+        op="attention.dsa_topk_from_logits_gfx950",
+        backend=KernelBackend.JIT,
+        target="sglang.kernels.ops.attention.dsa.hip_gfx950.topk:topk_from_logits",
+        capabilities=frozenset({CapabilityRequirement.HIP}),
+    )
+)
+# gfx950 only, as dsa_topk_from_logits_gfx950.
+register_kernel(
+    KernelSpec(
+        op="attention.dsa_fp4_paged_mqa_topk_gfx950",
+        backend=KernelBackend.JIT,
+        target="sglang.kernels.ops.attention.dsa.hip_gfx950.fp4_logits:fp4_paged_mqa_topk",
+        capabilities=frozenset({CapabilityRequirement.HIP}),
+    )
+)
 # Called through ops.attention.kda_fused_decode_gfx950, which checks for gfx950.
 register_kernel(
     KernelSpec(
@@ -838,6 +857,23 @@ register_kernel(
         capabilities=frozenset({CapabilityRequirement.cuda(min_sm=(8, 9))}),
     )
 )
+register_kernel(
+    KernelSpec(
+        op="attention.indexer_fp4_front_prenorm",
+        backend=KernelBackend.TRITON,
+        target="sglang.kernels.ops.attention.dsa.fp4_index_hip:indexer_fp4_front_prenorm",
+        capabilities=frozenset({CapabilityRequirement.HIP}),
+    )
+)
+for _fn in ("mla_v_absorb", "mla_reduce_v_absorb"):
+    register_kernel(
+        KernelSpec(
+            op=f"attention.{_fn}",
+            backend=KernelBackend.TRITON,
+            target=f"sglang.kernels.ops.attention.dsa.mla_v_absorb:{_fn}",
+            capabilities=frozenset({CapabilityRequirement.HIP}),
+        )
+    )
 
 for _op, _module in (
     ("finish_prefill_indexer_topk", "fp4_indexer"),

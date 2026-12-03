@@ -19,6 +19,7 @@ from sglang.kernels.ops.attention.dsa.fp4_index_hip import (
     store_fp4_index_k,
 )
 from sglang.kernels.ops.attention.dsa.head_gate import indexer_q_quant_head_gate
+from sglang.srt.layers.attention.dsa import dsa_indexer_hip
 from sglang.srt.layers.attention.dsa.dsa_indexer import Indexer
 from sglang.srt.layers.dcp import layout as dcp_layout
 from sglang.srt.mem_cache.memory_pool import DSATokenToKVPool
@@ -29,7 +30,7 @@ from sglang.test.ci.ci_register import register_amd_ci
 from sglang.test.test_utils import CustomTestCase, published_topology
 
 # backend-specific: AITER's preshuffled index-K, paged-MQA logits and NoPE prologue.
-register_amd_ci(est_time=18, suite="base-b-test-1-gpu-small-amd-mi35x")
+register_amd_ci(est_time=30, suite="base-b-test-1-gpu-small-amd-mi35x")
 
 PAGE, HEADS, HEAD_DIM = 64, 32, 128
 ROWS = 4096
@@ -345,6 +346,321 @@ class TestFp4IndexKHip(CustomTestCase):
             tol = dict(rtol=1e-5, atol=1e-5 * float(ref.abs().max()))
             torch.testing.assert_close(logits[r, :end], ref, **tol)
             torch.testing.assert_close(prefill[r, start : start + end], ref, **tol)
+
+
+class TestDsaDecodeFusionsGfx950(CustomTestCase):
+    """Parity and edge-case contracts for gfx950 DSA decode kernels."""
+
+    def setUp(self):
+        if not dsa_indexer_hip._is_gfx95:
+            self.skipTest("gfx950-only DSA decode kernels")
+
+    def test_fp4_front_prenorm_matches_unfused_bit_exact(self):
+        """Fused k_norm + FP4 key store + Q/gate pack matches unfused bit-for-bit,
+        including canceling large values, negative-loc skips, k_tokens > q_tokens,
+        and rejecting non-contiguous page buffers."""
+        from sglang.kernels.ops.attention.dsa import fp4_index_hip
+
+        torch.manual_seed(0)
+        device = torch.device("cuda")
+        kn = dsa_indexer_hip.Fp32LayerNormHip(128, dtype=torch.float32, eps=1e-6).to(
+            device
+        )
+        with torch.no_grad():
+            kn.weight.normal_(1.0, 0.2)
+            kn.bias.normal_(0.0, 0.2)
+
+        for q_tokens, k_tokens, canceling in (
+            (16, 16, False),
+            (16, 16, True),
+            (288, 288, True),
+            (1, 4, False),
+            (0, 3, False),
+        ):
+            key = torch.randn(k_tokens, 128, dtype=torch.bfloat16, device=device) * 3.0
+            if canceling:
+                from sglang.kernels.ops.attention.fla.layernorm_gated import (
+                    calc_rows_per_block,
+                )
+
+                if calc_rows_per_block(k_tokens, device) != 1:
+                    continue
+                # Catastrophic FP32 cancellation (+/-2^24) pins down single-row reduction order.
+                key = torch.randint(-8, 9, (k_tokens, 128), device=device).bfloat16()
+                key[:, 0] = 0
+                key[:, 1:25] = 2**24
+                key[:, 25:49] = -(2**24)
+                perm = torch.rand(k_tokens, 127, device=device).argsort(dim=1)
+                key[:, 1:] = key[:, 1:].gather(1, perm)
+                with torch.no_grad():
+                    kn.weight.zero_()
+                    kn.weight[0] = 2**24
+                    kn.bias[1] = 4
+            query = (
+                torch.randn(q_tokens, 32, 128, dtype=torch.bfloat16, device=device)
+                * 2.0
+            )
+            gate = torch.randn(q_tokens, 32, dtype=torch.bfloat16, device=device)
+            loc = torch.arange(k_tokens, dtype=torch.int64, device=device)
+            if k_tokens > 3:
+                loc[1::3] = -1
+
+            pages = max(2, (k_tokens + 63) // 64)
+            p_ref = torch.full((pages, 4096), 0x5A, dtype=torch.uint8, device=device)
+            s_ref = torch.full((pages, 256), 0x3C, dtype=torch.uint8, device=device)
+            p_got, s_got = p_ref.clone(), s_ref.clone()
+
+            fp4_index_hip.store_fp4_index_k(kn(key), p_ref, s_ref, loc)
+            q_ref, w_ref = fp4_index_hip.indexer_q_fp4_head_gate(query, gate, 128**-0.5)
+            q_got, w_got = fp4_index_hip.indexer_fp4_front_prenorm(
+                key=key,
+                norm_weight=kn.weight,
+                norm_bias=kn.bias,
+                norm_eps=kn.variance_epsilon,
+                k_payload=p_got,
+                k_scale=s_got,
+                loc=loc,
+                query=query,
+                gate=gate,
+                softmax_scale=128**-0.5,
+            )
+            self.assertTrue(
+                torch.equal(p_ref, p_got),
+                msg=f"k_payload mismatch q={q_tokens},k={k_tokens},canceling={canceling}",
+            )
+            self.assertTrue(
+                torch.equal(s_ref, s_got),
+                msg=f"k_scale mismatch q={q_tokens},k={k_tokens},canceling={canceling}",
+            )
+            self.assertTrue(torch.equal(q_ref.payload, q_got.payload))
+            self.assertTrue(torch.equal(q_ref.scale, q_got.scale))
+            self.assertTrue(torch.equal(w_ref, w_got))
+
+        # Non-contiguous (padded) page views must be rejected rather than corrupting page 0.
+        key = torch.randn(2, 128, dtype=torch.bfloat16, device=device)
+        query = torch.randn(2, 32, 128, dtype=torch.bfloat16, device=device)
+        gate = torch.randn(2, 32, dtype=torch.bfloat16, device=device)
+        loc = torch.tensor([0, 64], dtype=torch.int64, device=device)
+        p_padded = torch.empty((2, 4160), dtype=torch.uint8, device=device)[:, :4096]
+        s_dense = torch.empty((2, 256), dtype=torch.uint8, device=device)
+        with self.assertRaises(AssertionError):
+            fp4_index_hip.indexer_fp4_front_prenorm(
+                key=key,
+                norm_weight=kn.weight,
+                norm_bias=kn.bias,
+                norm_eps=kn.variance_epsilon,
+                k_payload=p_padded,
+                k_scale=s_dense,
+                loc=loc,
+                query=query,
+                gate=gate,
+                softmax_scale=128**-0.5,
+            )
+
+    def test_fp4_front_stores_mla_rows_as_the_pool_write(self):
+        """MLA rows handed to the FP4 front land as the pool's fp8_ds_mla write stores
+        them, the reserved slot 0 untouched, and the index-K pages and packed queries
+        stay what the front writes without them."""
+        from sglang.kernels.ops.attention.dsa import fp4_index_hip
+        from sglang.kernels.ops.kvcache.mla_buffer import (
+            Fp8DsMlaRows,
+            set_mla_kv_buffer_fp8_ds_mla_triton,
+        )
+
+        torch.manual_seed(1)
+        device = torch.device("cuda")
+        kn = dsa_indexer_hip.Fp32LayerNormHip(128, dtype=torch.float32, eps=1e-6).to(
+            device
+        )
+        for tokens, scale_ue8m0 in ((8, True), (32, False), (1, True)):
+            key = torch.randn(tokens, 128, dtype=torch.bfloat16, device=device)
+            query = torch.randn(tokens, 32, 128, dtype=torch.bfloat16, device=device)
+            gate = torch.randn(tokens, 32, dtype=torch.bfloat16, device=device)
+            latent = (torch.randn(tokens, 576, device=device) * 4).bfloat16()
+            latent[-1, :128] = 0
+            rows = Fp8DsMlaRows(
+                k_nope=latent[:, :512].contiguous(), k_rope=latent[:, 512:]
+            )
+            loc = torch.arange(tokens, dtype=torch.int64, device=device) * 3 + 5
+            loc[0] = 0
+            p_ref = torch.full((2, 4096), 0x5A, dtype=torch.uint8, device=device)
+            s_ref = torch.full((2, 256), 0x3C, dtype=torch.uint8, device=device)
+            kv_ref = torch.randint(
+                0, 256, (128, 1, 656), dtype=torch.uint8, device=device
+            )
+            p_got, s_got, kv_got = p_ref.clone(), s_ref.clone(), kv_ref.clone()
+            args = dict(
+                key=key,
+                norm_weight=kn.weight,
+                norm_bias=kn.bias,
+                norm_eps=kn.variance_epsilon,
+                loc=loc,
+                query=query,
+                gate=gate,
+                softmax_scale=128**-0.5,
+            )
+
+            q_ref, w_ref = fp4_index_hip.indexer_fp4_front_prenorm(
+                k_payload=p_ref, k_scale=s_ref, **args
+            )
+            set_mla_kv_buffer_fp8_ds_mla_triton(
+                kv_ref,
+                loc,
+                rows.k_nope,
+                rows.k_rope,
+                scale_ue8m0=scale_ue8m0,
+                dcp_world_size=1,
+                dcp_rank=0,
+            )
+            q_got, w_got = fp4_index_hip.indexer_fp4_front_prenorm(
+                k_payload=p_got,
+                k_scale=s_got,
+                mla_rows=rows,
+                mla_kv_buffer=kv_got,
+                mla_scale_ue8m0=scale_ue8m0,
+                **args,
+            )
+
+            self.assertTrue(rows.stored)
+            self.assertTrue(torch.equal(kv_ref, kv_got), msg=f"MLA rows, T={tokens}")
+            self.assertTrue(torch.equal(p_ref, p_got) and torch.equal(s_ref, s_got))
+            self.assertTrue(torch.equal(q_ref.payload, q_got.payload))
+            self.assertTrue(torch.equal(q_ref.scale, q_got.scale))
+            self.assertTrue(torch.equal(w_ref, w_got))
+
+    def test_mla_v_absorb_fused_gate_matches_bit_exact(self):
+        """Fused mla_v_absorb + output gate preserves double BF16 rounding across
+        typical, extreme-magnitude, and non-finite gate inputs."""
+        from sglang.kernels.ops.attention.dsa.mla_v_absorb import mla_v_absorb
+
+        torch.manual_seed(0)
+        device = torch.device("cuda")
+        for heads, tokens in ((12, 8), (12, 16), (96, 48)):
+            x = torch.randn(tokens, heads, 512, dtype=torch.bfloat16, device=device)
+            w = torch.randn(heads, 512, 128, dtype=torch.bfloat16, device=device) * 0.05
+            gate = torch.randn(tokens, heads * 128, dtype=torch.bfloat16, device=device)
+            edge = torch.tensor(
+                [
+                    0.0,
+                    -0.0,
+                    20.0,
+                    -20.0,
+                    100.0,
+                    -100.0,
+                    float("inf"),
+                    float("-inf"),
+                    float("nan"),
+                ],
+                dtype=torch.bfloat16,
+                device=device,
+            )
+            gate[0, : edge.numel()] = edge
+            out_ref = torch.empty(
+                tokens, heads, 128, dtype=torch.bfloat16, device=device
+            )
+            out_got = torch.empty_like(out_ref)
+            mla_v_absorb(x, w, out_ref)
+            ref = (out_ref.view(tokens, heads * 128) * torch.sigmoid(gate)).view(
+                tokens, heads, 128
+            )
+            mla_v_absorb(x, w, out_got, gate=gate)
+            nan_ref = torch.isnan(ref)
+            self.assertTrue(torch.equal(nan_ref, torch.isnan(out_got)))
+            self.assertTrue(
+                torch.equal(
+                    ref[~nan_ref].view(torch.uint16),
+                    out_got[~nan_ref].view(torch.uint16),
+                ),
+                msg=f"mismatch at H={heads}, T={tokens}",
+            )
+
+    def test_hip_graph_capture_and_replay_parity(self):
+        """Both fused kernels must capture cleanly into a HIP graph and match eager
+        outputs after mutating input buffers in place across replays."""
+        from sglang.kernels.ops.attention.dsa import fp4_index_hip
+        from sglang.kernels.ops.attention.dsa.mla_v_absorb import mla_v_absorb
+
+        torch.manual_seed(7)
+        device = torch.device("cuda")
+        tokens, heads, v_dim = 8, 12, 128
+        kn = dsa_indexer_hip.Fp32LayerNormHip(128, dtype=torch.float32, eps=1e-6).to(
+            device
+        )
+        key = torch.randn(tokens, 128, dtype=torch.bfloat16, device=device)
+        query = torch.randn(tokens, 32, 128, dtype=torch.bfloat16, device=device)
+        idx_gate = torch.randn(tokens, 32, dtype=torch.bfloat16, device=device)
+        loc = torch.arange(tokens, dtype=torch.int64, device=device)
+        k_pay = torch.zeros((2, 4096), dtype=torch.uint8, device=device)
+        k_scl = torch.zeros((2, 256), dtype=torch.uint8, device=device)
+
+        x = torch.randn(tokens, heads, 512, dtype=torch.bfloat16, device=device)
+        w = torch.randn(heads, 512, v_dim, dtype=torch.bfloat16, device=device) * 0.05
+        out_gate = torch.randn(
+            tokens, heads * v_dim, dtype=torch.bfloat16, device=device
+        )
+        v_out = torch.empty(tokens, heads, v_dim, dtype=torch.bfloat16, device=device)
+
+        # Warmup before capture
+        fp4_index_hip.indexer_fp4_front_prenorm(
+            key=key,
+            norm_weight=kn.weight,
+            norm_bias=kn.bias,
+            norm_eps=kn.variance_epsilon,
+            k_payload=k_pay,
+            k_scale=k_scl,
+            loc=loc,
+            query=query,
+            gate=idx_gate,
+            softmax_scale=128**-0.5,
+        )
+        mla_v_absorb(x, w, v_out, gate=out_gate)
+        torch.cuda.synchronize()
+
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            q_cap, w_cap = fp4_index_hip.indexer_fp4_front_prenorm(
+                key=key,
+                norm_weight=kn.weight,
+                norm_bias=kn.bias,
+                norm_eps=kn.variance_epsilon,
+                k_payload=k_pay,
+                k_scale=k_scl,
+                loc=loc,
+                query=query,
+                gate=idx_gate,
+                softmax_scale=128**-0.5,
+            )
+            mla_v_absorb(x, w, v_out, gate=out_gate)
+
+        # Mutate inputs in place and replay on fresh slots.
+        key.normal_(0.0, 2.0)
+        query.normal_(0.0, 1.5)
+        idx_gate.normal_(0.0, 1.0)
+        loc.copy_(torch.arange(64, 64 + tokens, dtype=torch.int64, device=device))
+        k_pay.zero_()
+        k_scl.zero_()
+        x.normal_(0.0, 1.0)
+        out_gate.normal_(0.0, 1.0)
+        v_out.zero_()
+        graph.replay()
+        torch.cuda.synchronize()
+
+        k_pay_ref = torch.zeros_like(k_pay)
+        k_scl_ref = torch.zeros_like(k_scl)
+        fp4_index_hip.store_fp4_index_k(kn(key), k_pay_ref, k_scl_ref, loc)
+        q_ref, w_ref = fp4_index_hip.indexer_q_fp4_head_gate(query, idx_gate, 128**-0.5)
+        v_mid = torch.empty_like(v_out)
+        mla_v_absorb(x, w, v_mid)
+        v_ref = (v_mid.view(tokens, heads * v_dim) * torch.sigmoid(out_gate)).view(
+            tokens, heads, v_dim
+        )
+
+        self.assertTrue(torch.equal(k_pay, k_pay_ref))
+        self.assertTrue(torch.equal(k_scl, k_scl_ref))
+        self.assertTrue(torch.equal(q_cap.payload, q_ref.payload))
+        self.assertTrue(torch.equal(q_cap.scale, q_ref.scale))
+        self.assertTrue(torch.equal(w_cap, w_ref))
+        self.assertTrue(torch.equal(v_out, v_ref))
 
 
 if __name__ == "__main__":
