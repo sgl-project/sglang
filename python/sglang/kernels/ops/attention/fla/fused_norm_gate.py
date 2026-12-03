@@ -440,12 +440,16 @@ class FusedRMSNormGated(nn.Module):
         residual_in_fp32: bool = False,
     ) -> torch.Tensor:
         if _use_cpu:
-            assert self.activation == "silu", (
-                "CPU rmsnorm_gated currently only supports activation silu"
+            assert self.activation in ("silu", "swish", "sigmoid"), (
+                f"CPU rmsnorm_gated does not support activation {self.activation}"
             )
-            return torch.ops.sgl_kernel.fused_rmsnorm_gated_cpu(
-                x, self.weight, g, self.eps
+            x_shape_og = x.shape
+            x_2d = x.reshape(-1, x.shape[-1])
+            g_2d = g.reshape(-1, g.shape[-1]).contiguous()
+            out = torch.ops.sgl_kernel.fused_rmsnorm_gated_cpu(
+                x_2d, self.weight, g_2d, self.eps, self.activation
             )
+            return out.reshape(x_shape_og)
         else:
             return rms_norm_gated(
                 x,
