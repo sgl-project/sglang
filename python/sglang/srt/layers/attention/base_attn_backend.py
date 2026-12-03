@@ -226,6 +226,13 @@ class AttentionBackend(ABC):
     ) -> None:
         """Allocate backend-owned stable buffers before prefill capture."""
 
+    def reset_decode_graph_cache(self) -> None:
+        """Drop tensors cached across the layers of one captured forward.
+
+        A backend whose captured decode graph builds per-step tensors caches
+        them so the layers of one capture share the recorded ops; graph capture
+        calls this to start from a clean slate. Default: nothing cached."""
+
     supports_draft_extend_metadata_staging: bool = False
 
     def draft_extend_metadata_captured_in_graph(self) -> bool:

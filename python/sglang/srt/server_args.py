@@ -180,6 +180,7 @@ from sglang.srt.arg_groups.fields.serving import (
 from sglang.srt.arg_groups.fields.spec import (
     Spec,
 )
+from sglang.srt.configs.unlimited_ocr_v1 import UocrV1Config
 from sglang.srt.configs.unlimited_ocr_v2 import UocrDocumentConfig
 
 # Re-exported like the imports above, but resolved on first use: importing them
@@ -533,6 +534,7 @@ _INPUT_NAMESPACES = [
     ExecFeatures,
     Mm,
     UocrDocumentConfig,
+    UocrV1Config,
     Serving,
 ]
 

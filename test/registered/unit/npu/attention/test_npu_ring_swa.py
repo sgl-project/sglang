@@ -35,9 +35,17 @@ class TestRingRegionAllocator(CustomTestCase):
         regions = self._allocator()
         first = regions.alloc(1000)  # 9 pages
         second = regions.alloc(1000)
-        self.assertEqual(first, 0)
-        self.assertEqual(second, 9 * PAGE)
-        self.assertEqual(regions.available_tokens(), (64 - 18) * PAGE)
+        self.assertEqual(first, PAGE)
+        self.assertEqual(second, 10 * PAGE)
+        self.assertEqual(regions.available_tokens(), (64 - 1 - 18) * PAGE)
+
+    def test_page_zero_is_reserved_for_padded_rows(self):
+        """Page 0 is the write target of padded decode rows, never a region."""
+        regions = self._allocator()
+        base = regions.alloc(0)  # window only, 1 page
+        self.assertEqual(base, PAGE)
+        self.assertEqual(regions.free, [(2, 64)])
+        self.assertEqual(regions.available_tokens(), 62 * PAGE)
 
     def test_freed_run_is_merged_and_reusable(self):
         """Release returns the pages to the interval list and merges neighbours."""
@@ -46,9 +54,9 @@ class TestRingRegionAllocator(CustomTestCase):
         second = regions.alloc(2000)
         regions.free_run(first)
         regions.free_run(second)
-        self.assertEqual(regions.free, [(0, 64)])
-        self.assertEqual(regions.available_tokens(), 64 * PAGE)
-        self.assertEqual(regions.alloc(5000), 0)  # 41 pages, fits again
+        self.assertEqual(regions.free, [(1, 64)])
+        self.assertEqual(regions.available_tokens(), 63 * PAGE)
+        self.assertEqual(regions.alloc(5000), PAGE)  # 41 pages, fits again
 
     def test_out_of_regions_reports_none(self):
         """A request that cannot fit gets None; the caller raises prefill OOM."""
@@ -62,8 +70,8 @@ class TestRingRegionAllocator(CustomTestCase):
         base = regions.alloc(1000)
         regions.free_run(base)
         regions.free_run(base)
-        self.assertEqual(regions.available_tokens(), 64 * PAGE)
-        self.assertEqual(regions.free, [(0, 64)])
+        self.assertEqual(regions.available_tokens(), 63 * PAGE)
+        self.assertEqual(regions.free, [(1, 64)])
 
 
 class TestRingSlots(CustomTestCase):

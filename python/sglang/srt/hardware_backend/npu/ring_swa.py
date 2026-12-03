@@ -24,11 +24,15 @@ import msgspec
 def ring_swa_requested() -> bool:
     """Whether --uocr-ring-swa is on.
 
-    Unit tests and helper processes run without published config namespaces;
-    the flag only exists inside a server context, so treat that as off.
+    The flag is Ascend-only; other platforms parse it but must not enter the
+    ring allocation paths. Unit tests and helper processes run without
+    published config namespaces, so treat those as off too.
     """
     from sglang.srt.runtime_context import get_mm
+    from sglang.srt.utils import is_npu
 
+    if not is_npu():
+        return False
     try:
         return bool(get_mm().uocr_ring_swa)
     except ValueError:
@@ -53,10 +57,13 @@ class RingRegionAllocator(msgspec.Struct):
     free_pages: int = 0
 
     def __post_init__(self) -> None:
-        self.free = [(0, self.total_pages)]
+        # Page 0 is the padded decode row's write target (its out_cache_loc is
+        # zeroed), matching the paged allocators, which never hand out page 0.
+        first_page = 1 if self.total_pages > 1 else 0
+        self.free = [(first_page, self.total_pages)]
         self.runs = {}
         self.base_by_row = {}
-        self.free_pages = self.total_pages
+        self.free_pages = self.total_pages - first_page
 
     def pages_for(self, prompt_len: int) -> int:
         needed = prompt_len + self.window
