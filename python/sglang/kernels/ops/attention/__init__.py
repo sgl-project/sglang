@@ -406,6 +406,18 @@ register_kernel(
 )
 register_kernel(
     KernelSpec(
+        op="attention.qsa_prefill_topk",
+        backend=KernelBackend.JIT,
+        target="sglang.kernels.ops.attention.qsa_prefill_topk:qsa_prefill_topk",
+        # tcgen05 scoring; built and checked on SM100 and SM103.
+        capabilities=frozenset(
+            CapabilityRequirement.cuda(min_sm=sm, max_sm=sm)
+            for sm in ((10, 0), (10, 3))
+        ),
+    )
+)
+register_kernel(
+    KernelSpec(
         op="attention.deep_select_topk",
         backend=KernelBackend.JIT,
         target="sglang.kernels.ops.attention.deep_select:topk",
