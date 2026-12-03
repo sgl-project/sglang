@@ -534,9 +534,13 @@ not for a new per-model value: a flag group is process-wide, so it follows
 - Groups are typed dataclasses on `Flags` (`capture` / `moe` / `dp`): typo-safe writes,
   transactional test-only `override(**kw)` context manager.
 - `flags.moe` is materialized by `initialize_moe_config()` at scheduler init (it
-  reads `exec.moe` / `spec` / `model`, and takes no record);
-  accessors (`get_moe_a2a_backend` etc.) are thin shims with lazy defaults. The speculative
-  contexts (`speculative_moe_backend_context`) swap the ACTIVE leaves around draft forwards.
+  reads `exec.moe` / `spec` / `model`, and takes no record). Its runner, all-to-all and
+  FP4-allgather fields are the served model's seeded choices, not the active values: each
+  model's MoE choices are resolved into its execution entry, and accessors
+  (`get_moe_a2a_backend` etc.) read the `get_model().moe_backends` leaf the model scope
+  selects, falling back to the seeded fields when no table is installed. The speculative
+  contexts (`speculative_moe_backend_context`) select the draft's choices through a scoped
+  override of that leaf; they never write the flags.
 - `flags.dp` is materialized by `initialize_dp_attention`; `is_dp_attention_enabled()` is a
   shim over `flags.dp.enabled`.
 - Adding a leaf: declare the dataclass field with a default equal to the pre-init behavior,
