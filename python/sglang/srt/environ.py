@@ -1502,6 +1502,11 @@ class Envs:
     # Enable per-token FP32 activation scaling for serialized ModelOpt FP4 with
     # FlashInfer TRT-LLM or CuTe DSL v2 MoE.
     SGLANG_FLASHINFER_NVFP4_PER_TOKEN_ACTIVATION = EnvBool(False)
+
+    # RDMA combine precision. ModelOpt experts require NVFP4 dispatch.
+    SGLANG_FLASHINFER_RDMA_WIRE_DTYPE = EnvStr("nvfp4")
+    # Set to nvfp4 when WIRE_DTYPE=bf16 to select mixed dispatch/combine.
+    SGLANG_FLASHINFER_RDMA_DISPATCH_DTYPE = EnvStr(None)
     # Use BF16 activations with FlashInfer CuTe DSL NVFP4 dense and MoE weights,
     # including the flashinfer_megamoe runner (BF16 combine).
     SGLANG_FLASHINFER_CUTEDSL_NVFP4_W4A16 = EnvBool(False)
