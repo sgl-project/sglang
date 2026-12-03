@@ -575,7 +575,9 @@ class TestShardConfig(unittest.TestCase):
         cfg.update(overrides)
         return cfg
 
-    def _rocm_fp4_shard_config(self, backend, quantization="quark", is_hip=True):
+    def _rocm_fp4_shard_config(
+        self, backend, quantization="quark", is_hip=True, bf16=False
+    ):
         from sglang.srt.layers.quantization import fp4_utils
 
         loader = object.__new__(PreshardedModelLoader)
