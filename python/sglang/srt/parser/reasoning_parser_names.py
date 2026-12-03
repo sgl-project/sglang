@@ -11,6 +11,7 @@ REASONING_PARSER_NAMES = [
     "deepseek-v4",
     "deepseek-v41",
     "dots",
+    "ernie55",
     "glm45",
     "ling3",
     "hunyuan",
@@ -30,6 +31,7 @@ REASONING_PARSER_NAMES = [
     "nanbeige",
     "step3",
     "step3p5",
+    "step5",
     "mistral",
     "nemotron_3",
     "granite_thinking_parser",
@@ -40,6 +42,7 @@ REASONING_PARSER_NAMES = [
     "flint",
     "cohere_command4",
     "gigachat35",
+    "gigachat4",
     "response_template",
     "xing4_0",
 ]
