@@ -629,7 +629,7 @@ class GPUWorker(GPUWorkerPostTrainingMixin):
             self._fit_auto_residency_probe(req)
         result = self._execute_forward_common(
             req,
-            forward_fn=lambda: self.pipeline.forward(req, self.server_args),
+            forward_fn=lambda: self.forward_request(req),
             log_reqs=[req],
             return_req=return_req,
             save_output_paths=lambda output_batch: self._save_output_paths(
@@ -656,6 +656,8 @@ class GPUWorker(GPUWorkerPostTrainingMixin):
         # Each rank checks the same requests, so the check stays a collective.
         cancel_errors = [self._cancel_error(req) for req in batch]
         live_reqs = [req for req, e in zip(batch, cancel_errors) if e is None]
+        if live_reqs:
+            self._mount_request_lora(live_reqs)
         results = (
             self.pipeline.forward_batch_sequentially(live_reqs, self.server_args)
             if live_reqs
@@ -715,6 +717,31 @@ class GPUWorker(GPUWorkerPostTrainingMixin):
                 close()
             if failed:
                 request_gc.collect_after_warmup()
+
+    def forward_request(self, req: Req) -> OutputBatch | Req:
+        """Run the pipeline on ``req`` with its request LoRA adapters mounted."""
+        self._mount_request_lora([req])
+        return self.pipeline.forward(req, self.server_args)
+
+    def _mount_request_lora(self, reqs: list[Req]) -> None:
+        """Give the layers the batch's request LoRA adapters (or the server's)."""
+        adapters = reqs[0].sampling_params.lora if reqs[0].sampling_params else None
+        if any(
+            (req.sampling_params.lora if req.sampling_params else None) != adapters
+            for req in reqs[1:]
+        ):
+            raise ValueError("Requests with different LoRA adapters share a batch")
+        if isinstance(self.pipeline, LoRAPipeline):
+            self.pipeline.apply_request_lora(adapters)
+        elif adapters is not None:
+            raise ValueError(
+                f"{type(self.pipeline).__name__} does not support LoRA adapters"
+            )
+
+    def _restore_server_lora(self) -> None:
+        """Admin and weight updates act on the server's LoRA state."""
+        if isinstance(self.pipeline, LoRAPipeline):
+            self.pipeline.apply_request_lora(None)
 
     @staticmethod
     def _cancel_error(req: Req) -> RequestCancelledError | None:
@@ -1406,6 +1433,7 @@ class GPUWorker(GPUWorkerPostTrainingMixin):
 
     def _forward_group(self, batch: list[Req]) -> OutputBatch:
         assert self.pipeline is not None
+        self._mount_request_lora(batch)
         results = self.pipeline.forward_batch(batch, self.server_args)
         output_batches = [self._to_output_batch(result) for result in results]
         return self._merge_expanded_output_batches(output_batches)
@@ -1741,6 +1769,7 @@ class GPUWorker(GPUWorkerPostTrainingMixin):
         if not isinstance(self.pipeline, LoRAPipeline):
             return OutputBatch(error="Lora is not enabled")
         try:
+            self._restore_server_lora()
             self.pipeline.set_lora(
                 lora_nickname,
                 lora_path,
@@ -1748,6 +1777,9 @@ class GPUWorker(GPUWorkerPostTrainingMixin):
                 strength,
                 merge_mode=merge_mode,
                 lora_alpha=lora_alpha,
+            )
+            self.pipeline.claim_server_adapters(
+                [lora_nickname] if isinstance(lora_nickname, str) else lora_nickname
             )
         finally:
             self._update_lora_metrics()
@@ -1767,6 +1799,7 @@ class GPUWorker(GPUWorkerPostTrainingMixin):
         if not isinstance(self.pipeline, LoRAPipeline):
             return OutputBatch(error="Lora is not enabled")
         try:
+            self._restore_server_lora()
             self.pipeline.merge_lora_weights(target, strength)
         finally:
             self._update_lora_metrics()
@@ -1783,6 +1816,7 @@ class GPUWorker(GPUWorkerPostTrainingMixin):
         if not isinstance(self.pipeline, LoRAPipeline):
             return OutputBatch(error="Lora is not enabled")
         try:
+            self._restore_server_lora()
             self.pipeline.unmerge_lora_weights(target)
         finally:
             self._update_lora_metrics()
@@ -1804,7 +1838,9 @@ class GPUWorker(GPUWorkerPostTrainingMixin):
         """
         if not isinstance(self.pipeline, LoRAPipeline):
             return OutputBatch(error="Lora is not enabled")
+        self._restore_server_lora()
         status = self.pipeline.get_lora_status()
+        status.update(self.pipeline.request_lora_status())
         return OutputBatch(output=status)
 
     def start_profile(
