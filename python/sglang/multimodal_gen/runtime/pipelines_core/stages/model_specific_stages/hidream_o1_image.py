@@ -345,7 +345,7 @@ class HiDreamO1ImageDenoisingStage(DenoisingStage):
     stage enforces.
     """
 
-    def _bcg_run(self, runner, call_kwargs, current_model):
+    def _bcg_run(self, runner, call_kwargs: dict, current_model):
         batch = get_forward_context().forward_batch
         input_ids = call_kwargs["input_ids"]
         if input_ids.size(0) != 1 or batch.sampling_params.quality != "lossless":
@@ -364,11 +364,15 @@ class HiDreamO1ImageDenoisingStage(DenoisingStage):
             "attention_mask": call_kwargs["attention_mask"],
             "image_grid": grid,
         }
-        if batch.is_warmup and not batch.extra.get("_hidream_bcg_lengths_warmed"):
+        if (
+            batch.is_warmup
+            and self.server_args.bcg_text_buckets
+            and not batch.extra.get("_hidream_bcg_lengths_warmed")
+        ):
             batch.extra["_hidream_bcg_lengths_warmed"] = True
-            for width in self.server_args.bcg_text_buckets or ():
-                if width > 0 and width != input_ids.size(-1):
-                    runner.capture(**self._graph_inputs_for_length(inputs, width))
+            for text_len in self.server_args.resolved_bcg_text_buckets():
+                if text_len != input_ids.size(-1):
+                    runner.capture(**self._graph_inputs_for_length(inputs, text_len))
 
         entry = runner.entries.get(runner._signature(inputs))
         if entry is not None:
@@ -380,22 +384,25 @@ class HiDreamO1ImageDenoisingStage(DenoisingStage):
         return runner(**inputs)
 
     @staticmethod
-    def _graph_inputs_for_length(inputs, width):
+    def _graph_inputs_for_length(inputs: dict, text_len: int) -> dict:
         ids = inputs["input_ids"]
-        height, cols = inputs["image_grid"]
+        h_patches, w_patches = inputs["image_grid"]
         # Embeddings are live input on replay. Preserve the single final
         # timestep token while recording a representative prompt of this size.
-        warm_ids = ids.new_zeros((1, width))
+        warm_ids = ids.new_zeros((1, text_len))
         warm_ids[:, -1:] = ids[:, -1:]
         return dict(
             inputs,
             input_ids=warm_ids,
             position_ids=build_hidream_o1_position_ids(
-                text_len=width, h_patches=height, w_patches=cols, device=ids.device
+                text_len=text_len,
+                h_patches=h_patches,
+                w_patches=w_patches,
+                device=ids.device,
             ),
             attention_mask=build_hidream_o1_attention_mask(
-                text_len=width,
-                image_len=height * cols,
+                text_len=text_len,
+                image_len=h_patches * w_patches,
                 dtype=inputs["attention_mask"].dtype,
                 device=ids.device,
             ),

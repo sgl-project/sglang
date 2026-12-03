@@ -8,6 +8,7 @@ derived from.
 
 import unittest
 from types import SimpleNamespace
+from unittest.mock import Mock, patch
 
 import torch
 from einops import rearrange
@@ -33,6 +34,7 @@ from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.h
     HIDREAM_O1_MROPE_FIX_POINT,
     HIDREAM_O1_NOISE_SCALE,
     HIDREAM_O1_T_EPS,
+    HiDreamO1ImageDenoisingStage,
     _resolve_single_prompt,
     build_hidream_o1_attention_mask,
     build_hidream_o1_position_ids,
@@ -106,6 +108,97 @@ class TestHiDreamO1AttentionMask(unittest.TestCase):
         text_len = 6
         visible = self._visible(text_len=text_len, image_len=4)
         self.assertFalse(bool(visible[text_len - 2, text_len - 1 :].any()))
+
+
+class TestHiDreamO1GraphInputs(unittest.TestCase):
+    def test_exact_length_warmup_matches_mixed_attention(self) -> None:
+        inputs = {
+            "input_ids": torch.tensor([[8, 3, 42]]),
+            "image_grid": (2, 3),
+            "attention_mask": torch.empty(0, dtype=torch.bfloat16),
+        }
+        for text_len in (2, 7):
+            with self.subTest(text_len=text_len):
+                warm = HiDreamO1ImageDenoisingStage._graph_inputs_for_length(
+                    inputs, text_len
+                )
+                self.assertEqual(
+                    warm["input_ids"].tolist(), [[0] * (text_len - 1) + [42]]
+                )
+                self.assertTrue(
+                    torch.equal(
+                        warm["position_ids"],
+                        build_hidream_o1_position_ids(
+                            text_len=text_len, h_patches=2, w_patches=3, device=CPU
+                        ),
+                    )
+                )
+                self.assertTrue(
+                    torch.equal(
+                        warm["attention_mask"],
+                        build_hidream_o1_attention_mask(
+                            text_len=text_len,
+                            image_len=6,
+                            dtype=torch.bfloat16,
+                            device=CPU,
+                        ),
+                    )
+                )
+
+    def test_replay_keeps_layout_but_updates_prompt(self) -> None:
+        from sglang.multimodal_gen.runtime.breakable_cuda_graph.runner import (
+            _signature_kwargs,
+        )
+
+        batch = SimpleNamespace(
+            height=64,
+            width=96,
+            is_warmup=False,
+            sampling_params=SimpleNamespace(quality="lossless"),
+        )
+        model = Mock(patch_size=32)
+        stage = HiDreamO1ImageDenoisingStage.__new__(HiDreamO1ImageDenoisingStage)
+        runner = Mock(_signature=_signature_kwargs, entries={})
+        call = dict(
+            hidden_states=torch.zeros(1, 6, 4),
+            timestep=torch.zeros(1),
+            input_ids=torch.tensor([[2, 42]]),
+            attention_mask=build_hidream_o1_attention_mask(
+                text_len=2, image_len=6, dtype=torch.bfloat16, device=CPU
+            ),
+            position_ids=build_hidream_o1_position_ids(
+                text_len=2, h_patches=2, w_patches=3, device=CPU
+            ),
+        )
+        static = {
+            name: call[name].clone() for name in ("position_ids", "attention_mask")
+        }
+        key = _signature_kwargs(dict(call, image_grid=(2, 3)))
+        runner.entries[key] = SimpleNamespace(static_kwargs=static)
+        with patch(
+            f"{HiDreamO1ImageDenoisingStage.__module__}.get_forward_context",
+            return_value=SimpleNamespace(forward_batch=batch),
+        ):
+            for token in (4, 8):
+                call["input_ids"] = torch.tensor([[token, 42]])
+                stage._bcg_run(runner, call, model)
+                live = runner.call_args.kwargs
+                self.assertIs(live["input_ids"], call["input_ids"])
+                self.assertIs(live["position_ids"], static["position_ids"])
+                self.assertIs(live["attention_mask"], static["attention_mask"])
+
+            # A transposed grid has the same tensor shapes but different mRoPE.
+            batch.height, batch.width = batch.width, batch.height
+            call["position_ids"] = build_hidream_o1_position_ids(
+                text_len=2, h_patches=3, w_patches=2, device=CPU
+            )
+            stage._bcg_run(runner, call, model)
+            self.assertIs(runner.call_args.kwargs["position_ids"], call["position_ids"])
+
+            batch.sampling_params.quality = "exact"
+            stage._bcg_run(runner, call, model)
+            model.assert_called_once_with(**call)
+        runner.capture.assert_not_called()
 
 
 class TestHiDreamO1Patchify(unittest.TestCase):
@@ -266,7 +359,9 @@ class TestHiDreamO1Config(unittest.TestCase):
         config = HiDreamO1ImagePipelineConfig()
         with self.assertRaisesRegex(ValueError, "require one GPU"):
             config.validate_server_args(
-                SimpleNamespace(sp_degree=1, enable_breakable_cuda_graph=True, num_gpus=2)
+                SimpleNamespace(
+                    sp_degree=1, enable_breakable_cuda_graph=True, num_gpus=2
+                )
             )
 
     def test_weight_and_quantization_overrides_are_refused(self) -> None:
