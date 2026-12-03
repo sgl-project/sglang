@@ -151,6 +151,42 @@ class TestSamplingMaskValidation(CustomTestCase):
             forwarded_counts.append(tokenized_request.top_logprobs_num)
         self.assertEqual(forwarded_counts, [5, 0, 0, 7])
 
+    def test_max_thinking_tokens_keeps_custom_params_validation(self):
+        """Merging thinking_budget into custom_params must not coerce a malformed
+        value into an object or fail with a non-400 error."""
+        self.manager.model_config.token_id_vocab_size = 32
+        self.manager.preferred_sampling_params = None
+        self.manager.sampling_params_class = SamplingParams
+        self.manager.tokenizer = None
+        self.manager.fake_bootstrap_room_counter = 0
+
+        def create(custom_params):
+            req = GenerateReqInput(
+                input_ids=[1, 2, 3],
+                sampling_params={"custom_params": custom_params},
+                max_thinking_tokens=8,
+            )
+            req.normalize_batch_and_arguments()
+            self.manager.rid_to_state = {
+                req.rid: SimpleNamespace(time_stats=APIServerReqTimeStats())
+            }
+            return self.manager._create_tokenized_object(req, "", req.input_ids)
+
+        for custom_params, merged in (
+            (None, {"thinking_budget": 8}),
+            ({"a": 1}, {"a": 1, "thinking_budget": 8}),
+        ):
+            with self.subTest(custom_params=custom_params):
+                tokenized = create(custom_params)
+                self.assertEqual(tokenized.sampling_params.custom_params, merged)
+
+        for custom_params in ([], "", [1], [["a", 1]]):
+            with (
+                self.subTest(custom_params=custom_params),
+                self.assertRaisesRegex(ValueError, "custom_params must be an object"),
+            ):
+                create(custom_params)
+
     def test_accepts_hard_exclusion(self):
         class BoundMask(DisallowedTokensLogitsProcessor):
             def __call__(self, logits, custom_param_list=None):
