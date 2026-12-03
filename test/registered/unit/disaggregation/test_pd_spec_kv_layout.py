@@ -16,6 +16,7 @@ from sglang.srt.disaggregation.common.conn import (
     CommonKVManager,
     PrefillServerInfo,
 )
+from sglang.srt.disaggregation.common.wire import negotiate_versions
 from sglang.srt.disaggregation.utils import get_spec_kv_layout
 from sglang.test.test_utils import CustomTestCase, published_topology
 
@@ -209,6 +210,30 @@ class TestSpecKVLayoutBootstrap(CustomTestCase):
             400,
         )
         self.assertEqual(route(server)[0], 503)
+
+
+class TestVersionNegotiation(CustomTestCase):
+    def test_decode_picks_the_highest_common_version_pair(self):
+        v0_v1 = {0: (0, 0), 1: (1, 2)}
+        cases = {
+            "prefill predates negotiation": (v0_v1, None, (0, 0)),
+            "highest common Header Ver and Transport Ver": (
+                v0_v1,
+                {0: (0, 0), 1: (1, 1)},
+                (1, 1),
+            ),
+            "Header Ver whose transport ranges are disjoint is skipped": (
+                {0: (0, 0), 1: (2, 2)},
+                {0: (0, 0), 1: (1, 1)},
+                (0, 0),
+            ),
+            "no common Header Ver": ({1: (1, 1)}, {0: (0, 0)}, None),
+        }
+        for name, (local, remote, expected) in cases.items():
+            with self.subTest(name):
+                self.assertEqual(
+                    negotiate_versions(local=local, remote=remote), expected
+                )
 
 
 if __name__ == "__main__":
