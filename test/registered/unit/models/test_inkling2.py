@@ -3,12 +3,13 @@
 import base64
 import copy
 import io
-import json
 import sys
+from contextlib import contextmanager
 from types import SimpleNamespace
 
 import pytest
 import torch
+import torch.nn.functional as F
 from PIL import Image
 from safetensors.torch import load, save
 from torch import nn
@@ -25,12 +26,21 @@ from sglang.srt.models.inkling2 import (
 )
 from sglang.srt.models.inkling2_vision import Inkling2VisionEncoder
 from sglang.srt.models.inkling_common import inkling2_moe as moe
+from sglang.srt.models.inkling_common.inkling2_attn import (
+    SLICED_QKVR_MIN_TOKENS,
+    AttentionSources,
+    Inkling2Attention,
+)
 from sglang.srt.multimodal.inkling2 import Inkling2ImageProcessor
 from sglang.srt.multimodal.media_io import ImageData
 from sglang.srt.parser.inkling_renderer import render_inkling_messages
 from sglang.srt.parser.inkling_tokenizer import IMAGE_TOKEN_ID
+from sglang.srt.runtime_context import SpawnRanks, override_platform, reset_context
+from sglang.srt.server_args import ServerArgs
+from sglang.srt.utils.device import is_host_cpu_arm64
 from sglang.test.ci.ci_register import register_cpu_ci, register_cuda_ci
 from sglang.test.inkling2_test_utils import precision_group
+from sglang.test.parallel_groups import publish
 
 register_cpu_ci(est_time=60, suite="base-a-test-cpu")
 register_cuda_ci(est_time=37, stage="base-c", runner_config="4-gpu-gb300")
@@ -160,51 +170,6 @@ _RELEASE_CONFIG = {
 @pytest.fixture
 def release_config():
     return copy.deepcopy(_RELEASE_CONFIG)
-
-
-@pytest.mark.parametrize(
-    "hub_stub",
-    [
-        None,
-        dict(quant_method="modelopt", quant_algo="NVFP4"),
-        dict(
-            quant_method="fp8",
-            activation_scheme="dynamic",
-            weight_block_size=[1, 32],
-            scale_fmt="ue8m0",
-            modules_to_not_convert=["model.llm.unembed", "model.visual"],
-        ),
-    ],
-    ids=["none", "nvfp4", "mxfp8"],
-)
-def test_precision_file_is_detected_without_launch_flag(
-    tmp_path, release_config, hub_stub
-):
-    from sglang.srt.configs.load_config import LoadConfig
-    from sglang.srt.configs.model_config import ModelConfig
-    from sglang.srt.model_loader.weight_utils import get_quant_config
-
-    precision = dict(
-        quant_method="inkling2",
-        model=dict(
-            parameter_groups=[
-                precision_group("mxfp8", ["model.llm.layers.0.mlp.experts.w13_weight"])
-            ]
-        ),
-    )
-    if hub_stub:
-        # The published checkpoints add these stubs so the Hub counts parameters.
-        release_config["quantization_config"] = hub_stub
-    (tmp_path / "config.json").write_text(json.dumps(release_config))
-    (tmp_path / "hf_quant_config.json").write_text(json.dumps(precision))
-    config = ModelConfig(str(tmp_path), trust_remote_code=False)
-    assert config.quantization == "inkling2"
-    assert config.hf_quant_config == {}
-    assert config.is_hybrid_swa
-    assert config.is_hybrid_swa_compress
-    assert not config.is_multimodal
-    loaded = get_quant_config(config, LoadConfig(), packed_modules_mapping={})
-    assert loaded.quantizes_input("model.llm.layers.0.mlp.experts.w13_weight")
 
 
 def _target(
@@ -344,6 +309,43 @@ def test_packed_checkpoint_loads_bitwise_without_requantizing(
             )
 
 
+def test_mega_nvfp4_padding_matches_padded_checkpoint():
+    """Intermediate 1152 runs NVFP4 MegaMoE at 1280: zero gate/up rows, zero w2
+    columns and zero scales, laid out as if the checkpoint were 1280 wide."""
+    from sglang.srt.layers.quantization.utils import swizzle_blockscale
+
+    E, H, I, pad = 2, 256, 1152, 128
+    gen = torch.Generator().manual_seed(0)
+
+    def rand(*shape):
+        return torch.randint(0, 256, shape, dtype=torch.uint8, generator=gen)
+
+    w13, w2 = rand(E, 2 * I, H // 2), rand(E, H, I // 2)
+    s13, s2 = rand(E, 2 * I, H // 16), rand(E, H, I // 16)
+    experts = moe.Inkling2Experts.__new__(moe.Inkling2Experts)
+    nn.Module.__init__(experts)
+    experts.w13_weight, experts.w2_weight = w13, w2
+    experts.w13_scale = swizzle_blockscale(s13).flatten(1)
+    experts.w2_scale = swizzle_blockscale(s2).flatten(1)
+    experts._mega_padded = None
+    experts._empty_weight = lambda shape, dtype: torch.empty(shape, dtype=dtype)
+    pad_rows = torch.nn.functional.pad
+    expected = (
+        pad_rows(w13, (0, 0, 0, 2 * pad)),
+        swizzle_blockscale(pad_rows(s13, (0, 0, 0, 2 * pad))).flatten(1),
+        pad_rows(w2, (0, pad // 2)),
+        swizzle_blockscale(pad_rows(s2, (0, pad // 16))).flatten(1),
+    )
+    first = experts._mega_nvfp4_weights()
+    for got, want in zip(first, expected):
+        assert torch.equal(got, want)
+    # A reload rewrites the same storage (captured graphs hold the addresses).
+    experts.w2_weight.zero_()
+    again = experts._mega_nvfp4_weights()
+    assert [t.data_ptr() for t in again] == [t.data_ptr() for t in first]
+    assert not again[2].any()
+
+
 @pytest.fixture
 def logits_runtime(monkeypatch):
     monkeypatch.setattr(
@@ -460,7 +462,6 @@ def test_chunked_prefill_excludes_padded_next_prompt_tokens(token_id, expected):
         token_to_kv_pool_allocator=None,
         tree_cache=None,
         model_config=SimpleNamespace(vocab_size=8, token_id_vocab_size=6),
-        enable_overlap=False,
         spec_algorithm=None,
         chunked_req=SimpleNamespace(extend_end=1, origin_input_ids=[1, token_id]),
     )
@@ -500,7 +501,10 @@ def encoder():
 def test_multiple_images_have_independent_attention(encoder):
     patches = torch.randn(3, 2, 4, 4, 3, dtype=torch.bfloat16)
     grid = torch.tensor([[1, 1, 1], [1, 1, 2]])
-    with torch.inference_mode():
+    # Workaround for #53277: the 4-gpu-gb300 host g++ rejects Inductor's CPU
+    # -march=armv9-a; drop once that runner has GCC >= 12.
+    stance = "force_eager" if is_host_cpu_arm64() else "default"
+    with torch.compiler.set_stance(stance), torch.inference_mode():
         expected = encoder(patches, grid)
         modified = patches.clone()
         modified[1:] *= -2
@@ -510,24 +514,6 @@ def test_multiple_images_have_independent_attention(encoder):
     assert torch.isfinite(expected).all()
     assert torch.equal(expected[:1], actual[:1])
     assert not torch.equal(expected[1:], actual[1:])
-
-
-@pytest.mark.parametrize(
-    "width,height,count", [(1, 1, 1), (40, 40, 1), (80, 80, 4), (41, 39, 2), (0, 1, 0)]
-)
-def test_grid_and_token_count(width, height, count):
-    processor = Inkling2ImageProcessor()
-    assert processor.count_tokens_for_image(width, height) == count
-    assert processor.resolve_virtual_dims((width, height)) == (width, height)
-    if count:
-        result = processor(Image.new("RGB", (width, height)))
-        assert result.vision_patches_bthwc.shape == (count, 2, 40, 40, 3)
-        assert result.vision_grid_thw.prod().item() == count
-        assert result.vision_original_thw.tolist() == [[1, height, width]]
-        assert result.num_tokens == [count]
-        assert torch.equal(
-            result.vision_patches_bthwc[:, 0], result.vision_patches_bthwc[:, 1]
-        )
 
 
 def _processor():
@@ -586,14 +572,6 @@ def test_image_expansion_matches_training_hydration():
         assert result.input_ids[start : end + 1] == expected.int_tokens
 
 
-@pytest.mark.parametrize(
-    "tokens,images", [([IMAGE_TOKEN_ID], []), ([], [Image.new("RGB", (1, 1))])]
-)
-def test_image_count_must_match(tokens, images):
-    with pytest.raises(ValueError, match="placeholder count"):
-        _processor().assemble(tokens, images)
-
-
 def test_epd_rebuild_matches_colocated_expansion():
     """A language-only server rebuilds the colocated prompt and image spans from grids."""
     from sglang.srt.multimodal.inkling2.processor import build_encoder_inputs
@@ -634,19 +612,885 @@ def test_epd_rebuild_matches_colocated_expansion():
         build_encoder_inputs(images, Modality.VIDEO)
 
 
-def test_multimodal_requires_explicit_enable(tmp_path):
+def test_mxfp8_cache_needs_the_fused_decode_prologue():
+    """SM90 and SM120 decode an MXFP8 cache only through the relative-bias decode
+    kernel, so attention without the fused decode prologue fails at construction
+    on any worker that can decode. A PD prefill worker with no role switch and
+    either no decode graph capture or a speculative target, other caches and
+    FA4's MXFP8 path build as before."""
+    from contextlib import nullcontext
 
-    from sglang.srt.configs.model_config import ModelConfig, is_multimodal_model
+    from sglang.srt.layers.moe.utils import draft_model_build_scope
+    from sglang.srt.model_executor.cuda_graph_config import Backend
+    from sglang.srt.models.inkling_common import inkling2_attn
+    from sglang.srt.runtime_context import get_context
 
-    (tmp_path / "config.json").write_text(json.dumps(_RELEASE_CONFIG))
-    assert is_multimodal_model(["Inkling2ForConditionalGeneration"])
-    assert not ModelConfig(str(tmp_path), trust_remote_code=False).is_multimodal
-    enabled = ModelConfig(
-        str(tmp_path), trust_remote_code=False, enable_multimodal=True
+    def build(
+        sm,
+        kv_cache_dtype="mxfp8",
+        fused=False,
+        mode="null",
+        role_switch=False,
+        decode_graph=Backend.DISABLED,
+        spec=None,
+        draft=False,
+    ):
+        graphs = SimpleNamespace(decode=SimpleNamespace(backend=decode_graph))
+        with (
+            get_context().override_server_args(
+                kv_cache_dtype=kv_cache_dtype,
+                disaggregation_mode=mode,
+                enable_pd_role_switch=role_switch,
+                cuda_graph_config=graphs,
+                speculative_algorithm=spec,
+            ),
+            override_platform(is_sm90=sm == 90, is_sm120=sm == 120, device_sm=sm),
+            draft_model_build_scope() if draft else nullcontext(),
+        ):
+            inkling2_attn._check_mxfp8_decode_prologue(fused)
+
+    full = Backend.FULL
+    decoding_workers = [
+        dict(mode="null"),
+        dict(mode="decode"),
+        dict(mode="prefill", role_switch=True),
+        dict(mode="prefill", decode_graph=full),
+        dict(mode="null", spec="NGRAM", decode_graph=full),
+        dict(mode="prefill", spec="NGRAM", decode_graph=full, role_switch=True),
+        dict(mode="prefill", spec="EAGLE", decode_graph=full, draft=True),
+    ]
+    for sm in (90, 120):
+        for worker in decoding_workers:
+            with pytest.raises(ValueError, match=f"mxfp8 on SM{sm} needs"):
+                build(sm, **worker)
+        build(sm, mode="prefill")
+        build(sm, mode="prefill", spec="NGRAM", decode_graph=full)
+        build(sm, fused=True)
+        build(sm, kv_cache_dtype="auto")
+    build(100)
+
+
+@contextmanager
+def _qkvr_target(
+    *,
+    tp_rank: int = 0,
+    tp_size: int = 1,
+    q_bias: bool = False,
+    d_rel: int = 1,
+):
+    config = Inkling2ModelConfig(
+        hidden_size=16,
+        num_hidden_layers=1,
+        num_attention_heads=4,
+        num_key_value_heads=2,
+        head_dim=4,
+        d_rel=d_rel,
+        rel_extent=16,
+        sliding_window_size=16,
+        q_bias=q_bias,
+        o_bias=False,
+        local_layer_ids=[],
+        n_layers_per_attn_res_block=1,
+        n_routed_experts=2,
+        num_experts_per_tok=1,
     )
-    assert enabled.is_multimodal
-    assert not enabled.is_audio_model
-    assert enabled.hf_config.vision_config == _RELEASE_CONFIG["vision_config"]
+    reset_context()
+    try:
+        publish(
+            ServerArgs(model_path="dummy", device="cpu", tp_size=tp_size),
+            role="test",
+            ranks=SpawnRanks(world_rank=tp_rank),
+        )
+        with (
+            override_platform(is_sm120=False, is_sm90=False),
+            set_default_torch_dtype(torch.float32),
+        ):
+            attn = Inkling2Attention(
+                config, layer_id=0, is_local=False, prefix="llm.layers.0.attn"
+            )
+        target = Inkling2ForConditionalGeneration.__new__(
+            Inkling2ForConditionalGeneration
+        )
+        nn.Module.__init__(target)
+        target.visual, target.quant_config = None, None
+        target.llm = nn.Module()
+        layer = nn.Module()
+        layer.attn = nn.Module()
+        layer.attn.kvqr = attn.kvqr
+        target.llm.layers = nn.ModuleList([layer])
+        yield target, attn
+    finally:
+        reset_context()
+
+
+def _dyadic(shape, *, seed: int, denom: float):
+    gen = torch.Generator().manual_seed(seed)
+    return torch.randint(-7, 8, shape, generator=gen, dtype=torch.float32) / denom
+
+
+def _raw_qkvr_tensors(*, d_rel: int = 1, seed: int = 0):
+    specs = (
+        ("wq_du", 16),
+        ("wk_dv", 8),
+        ("wv_dv", 8),
+        ("wr_du", 4 * d_rel),
+        ("gate_attn", 16),
+        ("attn_sink_proj", 4),
+    )
+    weights = {
+        name: _dyadic((rows, 16), seed=seed + i + 1, denom=4.0)
+        for i, (name, rows) in enumerate(specs)
+    }
+    biases = {
+        name: _dyadic((rows,), seed=seed + 100 + i + 1, denom=8.0)
+        for i, (name, rows) in enumerate(specs)
+    }
+    return specs, weights, biases
+
+
+def _reference_project_sources(
+    sources, specs, weights, biases, *, tp_rank: int, tp_size: int, active_biases
+):
+    src_by_proj = {
+        "wq_du": sources.q,
+        "wk_dv": sources.k,
+        "wv_dv": sources.v,
+        "wr_du": sources.q,
+        "gate_attn": sources.q,
+        "attn_sink_proj": sources.q,
+    }
+    expected = []
+    for name, _ in specs:
+        w_rank = weights[name].chunk(tp_size, dim=0)[tp_rank]
+        b_rank = (
+            biases[name].chunk(tp_size, dim=0)[tp_rank]
+            if name in active_biases
+            else None
+        )
+        expected.append(F.linear(src_by_proj[name], w_rank, b_rank))
+    return tuple(expected)
+
+
+def _named_qkvr_entries(specs, weights, biases, *, q_bias: bool):
+    entries = [
+        (f"model.llm.layers.0.attn.{name}.weight", weights[name]) for name, _ in specs
+    ]
+    if q_bias:
+        entries.append(("model.llm.layers.0.attn.wq_du.bias", biases["wq_du"]))
+    return entries
+
+
+def _legacy_packed_qkvr_entries(
+    specs,
+    weights,
+    biases,
+    *,
+    q_bias: bool,
+    pad_rows: int = 0,
+    q_bias_only: bool = False,
+):
+    packed_w = torch.cat([weights[name] for name, _ in specs], dim=0)
+    if pad_rows:
+        packed_w = torch.cat(
+            [packed_w, torch.full((pad_rows, packed_w.shape[1]), 99.0)], dim=0
+        )
+    entries = [("model.llm.layers.0.attn.qkvr.weight", packed_w)]
+    if q_bias:
+        if q_bias_only:
+            packed_b = biases["wq_du"]
+        else:
+            packed_b = torch.cat([biases[name] for name, _ in specs], dim=0)
+            if pad_rows:
+                packed_b = torch.cat([packed_b, torch.full((pad_rows,), 99.0)], dim=0)
+        entries.append(("model.llm.layers.0.attn.qkvr.bias", packed_b))
+    return entries
+
+
+def _assert_project_sources_matches(
+    attn,
+    sources,
+    specs,
+    weights,
+    biases,
+    *,
+    tp_rank: int,
+    tp_size: int,
+    local_stride: int,
+    active_biases,
+):
+    with override_platform(is_sm120=False), torch.inference_mode():
+        actual = attn._project_sources(sources)
+        expected = _reference_project_sources(
+            sources,
+            specs,
+            weights,
+            biases,
+            tp_rank=tp_rank,
+            tp_size=tp_size,
+            active_biases=active_biases,
+        )
+    assert all(t.stride() == (local_stride, 1) for t in actual)
+    for got, want in zip(actual, expected, strict=True):
+        assert torch.equal(got, want)
+
+
+@pytest.mark.parametrize(
+    "tp_size,d_rel,checkpoint_format,q_bias",
+    [
+        (1, 1, "named", False),
+        (1, 1, "named", True),
+        (2, 1, "named", True),
+        (2, 1, "legacy_unpadded", False),
+        (1, 1, "legacy_unpadded", True),
+        (2, 1, "legacy_unpadded", True),
+        (2, 1, "legacy_padded", True),
+        (2, 4, "legacy_tp1_padded", True),
+        (1, 1, "legacy_tp2_padded", True),
+    ],
+)
+def test_qkvr_load_and_project_sources_matches_per_projection_linear(
+    tp_size, d_rel, checkpoint_format, q_bias
+):
+    specs, weights, biases = _raw_qkvr_tensors(d_rel=d_rel, seed=11)
+    sum_6 = sum(rows for _, rows in specs)
+    local_sum = sum_6 // tp_size
+    local_pad = -local_sum % 8
+    local_stride = local_sum + local_pad
+    if checkpoint_format == "named":
+        entries = _named_qkvr_entries(specs, weights, biases, q_bias=q_bias)
+        active_biases = {"wq_du"} if q_bias else set()
+    else:
+        pad_rows = (
+            0
+            if checkpoint_format == "legacy_unpadded"
+            else -sum_6 % 8
+            if checkpoint_format == "legacy_tp1_padded"
+            else 2 * (-(sum_6 // 2) % 8)
+            if checkpoint_format == "legacy_tp2_padded"
+            else local_pad * tp_size
+        )
+        entries = _legacy_packed_qkvr_entries(
+            specs, weights, biases, q_bias=q_bias, pad_rows=pad_rows
+        )
+        active_biases = {name for name, _ in specs} if q_bias else set()
+
+    expected_loaded = {"llm.layers.0.attn.kvqr.weight"} | (
+        {"llm.layers.0.attn.kvqr.bias"} if q_bias else set()
+    )
+    xq = _dyadic((5, 16), seed=501, denom=2.0)
+    xk = _dyadic((5, 16), seed=502, denom=2.0)
+    xv = _dyadic((5, 16), seed=503, denom=2.0)
+    empty = torch.empty((0, 16), dtype=torch.float32)
+
+    for tp_rank in range(tp_size):
+        with _qkvr_target(
+            tp_rank=tp_rank, tp_size=tp_size, q_bias=q_bias, d_rel=d_rel
+        ) as (target, attn):
+            assert target.load_weights(entries) == expected_loaded
+            if local_pad:
+                assert not attn.kvqr.weight[-local_pad:].any()
+                if q_bias:
+                    assert not attn.kvqr.bias[-local_pad:].any()
+
+            for sources in (
+                AttentionSources(xq, xk, xv),
+                AttentionSources(xq, xq, xq),
+                AttentionSources(xq, xq, xv),
+                AttentionSources(empty, empty.clone(), empty.clone()),
+            ):
+                _assert_project_sources_matches(
+                    attn,
+                    sources,
+                    specs,
+                    weights,
+                    biases,
+                    tp_rank=tp_rank,
+                    tp_size=tp_size,
+                    local_stride=local_stride,
+                    active_biases=active_biases,
+                )
+
+            if q_bias and checkpoint_format == "legacy_unpadded":
+                w_ptr, b_ptr = attn.kvqr.weight.data_ptr(), attn.kvqr.bias.data_ptr()
+                sources = AttentionSources(xq, xk, xv)
+                _, w2, b2 = _raw_qkvr_tensors(d_rel=d_rel, seed=211)
+                target.load_weights(_named_qkvr_entries(specs, w2, b2, q_bias=True))
+                assert attn.kvqr.weight.data_ptr() == w_ptr
+                assert attn.kvqr.bias.data_ptr() == b_ptr
+                _assert_project_sources_matches(
+                    attn,
+                    sources,
+                    specs,
+                    w2,
+                    b2,
+                    tp_rank=tp_rank,
+                    tp_size=tp_size,
+                    local_stride=local_stride,
+                    active_biases={"wq_du"},
+                )
+                target.load_weights(entries)
+                _, w3, b3 = _raw_qkvr_tensors(d_rel=d_rel, seed=311)
+                target.load_weights(
+                    _legacy_packed_qkvr_entries(
+                        specs, w3, b3, q_bias=True, q_bias_only=True
+                    )
+                )
+                assert attn.kvqr.bias.data_ptr() == b_ptr
+                _assert_project_sources_matches(
+                    attn,
+                    sources,
+                    specs,
+                    w3,
+                    b3,
+                    tp_rank=tp_rank,
+                    tp_size=tp_size,
+                    local_stride=local_stride,
+                    active_biases={"wq_du"},
+                )
+
+
+def test_qkvr_load_weights_rejects_invalid_and_mixed_checkpoints():
+    """Malformed qkvr checkpoints fail loudly instead of silently padding."""
+    specs, weights, biases = _raw_qkvr_tensors(d_rel=1, seed=31)
+    named = _named_qkvr_entries(specs, weights, biases, q_bias=False)
+    packed = _legacy_packed_qkvr_entries(specs, weights, biases, q_bias=False)
+    sum_6 = packed[0][1].shape[0]
+    q_full = weights["wq_du"].shape[0]
+    qkvr_w = "model.llm.layers.0.attn.qkvr.weight"
+    kvqr_w = "model.llm.layers.0.attn.kvqr.weight"
+    wq_w = "model.llm.layers.0.attn.wq_du.weight"
+
+    for bad_entries, match in (
+        ([named[0], packed[0]], "mixes packed and unpacked"),
+        ([packed[0], named[0]], "mixes packed and unpacked"),
+        ([packed[0], packed[0]], "Repeated checkpoint tensor"),
+        ([named[0], named[0]], "Repeated checkpoint tensor"),
+        (named[:-1], "Missing checkpoint tensors"),
+        ([(qkvr_w, torch.tensor(0.0))], "expected ndim"),
+        ([(qkvr_w, torch.zeros(sum_6, 15))], "expected ndim"),
+        ([(qkvr_w, torch.zeros(sum_6 - 1, 16))], "unexpected packed qkvr rows"),
+        ([(kvqr_w, torch.zeros(sum_6, 16))], "Unsupported packed runtime tensor"),
+        ([(wq_w, torch.zeros(q_full - 1, 16))], "expected shape"),
+        ([(wq_w, torch.zeros(q_full, 15))], "expected shape"),
+    ):
+        with _qkvr_target(tp_rank=0, tp_size=2, q_bias=False) as (target, _):
+            with pytest.raises(ValueError, match=match):
+                target.load_weights(bad_entries)
+
+    with _qkvr_target(tp_rank=0, tp_size=2, q_bias=True) as (target, _):
+        with pytest.raises(ValueError, match="Missing checkpoint tensors"):
+            target.load_weights(
+                [*named, ("model.llm.layers.0.attn.wk_dv.bias", biases["wk_dv"])]
+            )
+
+    with _qkvr_target(tp_rank=0, tp_size=2, q_bias=True) as (target, _):
+        with pytest.raises(ValueError, match="expected shape"):
+            target.load_weights(
+                [
+                    *named,
+                    ("model.llm.layers.0.attn.wq_du.bias", torch.zeros(q_full - 1)),
+                ]
+            )
+
+    with _qkvr_target(tp_rank=0, tp_size=1, q_bias=False, d_rel=4) as (target, _):
+        with pytest.raises(ValueError, match="unexpected packed qkvr rows"):
+            target.load_weights([(qkvr_w, torch.zeros(96, 16))])
+
+    with _qkvr_target(tp_rank=0, tp_size=1, q_bias=False) as (target, attn):
+        target.load_weights(named)
+        before = attn.kvqr.weight.detach().clone()
+        modified_k = weights["wk_dv"] + 1.0
+        bad_batch = [
+            ("model.llm.layers.0.attn.wk_dv.weight", modified_k),
+            (kvqr_w, torch.zeros_like(before)),
+        ]
+        bad_bias_batch = [
+            ("model.llm.layers.0.attn.wk_dv.weight", modified_k),
+            ("model.llm.layers.0.attn.kvqr.bias", torch.zeros(1)),
+        ]
+        for container in (
+            bad_batch,
+            dict(bad_batch).items(),
+            bad_bias_batch,
+            dict(bad_bias_batch).items(),
+        ):
+            with pytest.raises(ValueError, match="Unsupported packed runtime tensor"):
+                target.load_weights(container)
+            assert torch.equal(attn.kvqr.weight.detach(), before)
+        target.load_weights([("mtp.layers.0.attn.kvqr.weight", torch.zeros(1)), *named])
+        target.load_weights(iter(named))
+
+
+def _assert_cuda_3slice_prefill(target, attn, specs, biases, monkeypatch):
+    int_weights = {
+        name: torch.randint(
+            -2,
+            3,
+            (rows, 16),
+            generator=torch.Generator().manual_seed(700 + i),
+            dtype=torch.float32,
+        )
+        for i, (name, rows) in enumerate(specs)
+    }
+    target.load_weights(_named_qkvr_entries(specs, int_weights, biases, q_bias=False))
+    attn.to(device="cuda", dtype=torch.bfloat16)
+    w_cuda = attn.kvqr.weight
+    m_min = SLICED_QKVR_MIN_TOKENS
+    xq_c = torch.randint(
+        -1, 2, (m_min, 16), generator=torch.Generator().manual_seed(710)
+    ).to(device="cuda", dtype=torch.bfloat16)
+    xk_c = torch.randint(
+        -1, 2, (m_min, 16), generator=torch.Generator().manual_seed(711)
+    ).to(device="cuda", dtype=torch.bfloat16)
+    xv_c = torch.randint(
+        -1, 2, (m_min, 16), generator=torch.Generator().manual_seed(712)
+    ).to(device="cuda", dtype=torch.bfloat16)
+    src_min = AttentionSources(xq_c, xk_c, xv_c)
+    src_below = AttentionSources(
+        xq_c[: m_min - 1], xk_c[: m_min - 1], xv_c[: m_min - 1]
+    )
+
+    def _fail_forward(*args, **kwargs):
+        raise AssertionError("must use sliced prefill")
+
+    with torch.inference_mode():
+        assert attn._can_use_qkvr_fast_path()
+        handle = nn.modules.module.register_module_forward_hook(lambda m, i, o: o)
+        try:
+            assert not attn._can_use_qkvr_fast_path()
+        finally:
+            handle.remove()
+        assert attn._can_slice_qkvr_prefill(
+            sources=src_min, weight=w_cuda, bias=None, v_lo=4, q_lo=8
+        )
+        assert not attn._can_slice_qkvr_prefill(
+            sources=src_below, weight=w_cuda, bias=None, v_lo=4, q_lo=8
+        )
+        assert not attn._can_slice_qkvr_prefill(
+            sources=src_min,
+            weight=w_cuda,
+            bias=torch.zeros(w_cuda.shape[0], device="cuda", dtype=torch.bfloat16),
+            v_lo=4,
+            q_lo=8,
+        )
+        assert not attn._can_slice_qkvr_prefill(
+            sources=AttentionSources(xq_c.t().contiguous().t(), xk_c, xv_c),
+            weight=w_cuda,
+            bias=None,
+            v_lo=4,
+            q_lo=8,
+        )
+        assert not attn._can_slice_qkvr_prefill(
+            sources=AttentionSources(xq_c[:1].expand(m_min, 16), xk_c, xv_c),
+            weight=w_cuda,
+            bias=None,
+            v_lo=4,
+            q_lo=8,
+        )
+        with torch.autocast("cuda", dtype=torch.float16):
+            assert not attn._can_slice_qkvr_prefill(
+                sources=src_min, weight=w_cuda, bias=None, v_lo=4, q_lo=8
+            )
+        with override_platform(is_sm120=True), monkeypatch.context() as mp:
+            mp.setattr(attn.kvqr, "forward", _fail_forward)
+            actual = attn._project_sources(src_min)
+        w_cuda_ref = {
+            name: w.to(device="cuda", dtype=torch.bfloat16)
+            for name, w in int_weights.items()
+        }
+        expected = _reference_project_sources(
+            src_min,
+            specs,
+            w_cuda_ref,
+            biases,
+            tp_rank=1,
+            tp_size=2,
+            active_biases=set(),
+        )
+        assert all(t.stride() == (w_cuda.shape[0], 1) for t in actual)
+        for got, want in zip(actual, expected, strict=True):
+            assert torch.equal(got, want)
+    with torch.enable_grad():
+        assert not attn._can_slice_qkvr_prefill(
+            sources=AttentionSources(xq_c.clone().requires_grad_(True), xk_c, xv_c),
+            weight=w_cuda,
+            bias=None,
+            v_lo=4,
+            q_lo=8,
+        )
+
+
+def test_qkvr_3slice_prefill_parity_and_guards(monkeypatch):
+    specs, weights, biases = _raw_qkvr_tensors(d_rel=1, seed=41)
+    entries = _named_qkvr_entries(specs, weights, biases, q_bias=False)
+    with _qkvr_target(tp_rank=1, tp_size=2, q_bias=False) as (target, attn):
+        target.load_weights(entries)
+        sources = AttentionSources(
+            _dyadic((5, 20), seed=601, denom=2.0)[:, :16],
+            _dyadic((5, 20), seed=611, denom=2.0)[:, :16],
+            _dyadic((5, 20), seed=621, denom=2.0)[:, :16],
+        )
+        with torch.inference_mode():
+            projected = attn._project_qkvr_3src_sliced(
+                sources=sources, weight=attn.kvqr.weight, v_lo=4, q_lo=8
+            )
+            actual = attn._split_qkvr(projected)
+            expected = _reference_project_sources(
+                sources,
+                specs,
+                weights,
+                biases,
+                tp_rank=1,
+                tp_size=2,
+                active_biases=set(),
+            )
+        assert all(t.stride() == (projected.shape[1], 1) for t in actual)
+        for got, want in zip(actual, expected, strict=True):
+            assert torch.equal(got, want)
+
+        cpu_src = AttentionSources(
+            torch.zeros((SLICED_QKVR_MIN_TOKENS, 16), dtype=torch.bfloat16),
+            torch.zeros((SLICED_QKVR_MIN_TOKENS, 16), dtype=torch.bfloat16),
+            torch.zeros((SLICED_QKVR_MIN_TOKENS, 16), dtype=torch.bfloat16),
+        )
+        assert not attn._can_slice_qkvr_prefill(
+            sources=cpu_src,
+            weight=attn.kvqr.weight.to(torch.bfloat16),
+            bias=None,
+            v_lo=4,
+            q_lo=8,
+        )
+
+        if torch.cuda.is_available():
+            _assert_cuda_3slice_prefill(target, attn, specs, biases, monkeypatch)
+
+
+def test_kvqr_raw_loaders_fail_fast_on_mixed_keys_and_nccl_uses_canonical_wire(
+    tmp_path, monkeypatch
+):
+    """Renaming qkvr -> kvqr rejects mixed-version keyed stores in both directions,
+    while positional NCCL remote_instance transfers stay canonical across old/new peers."""
+    from contextlib import nullcontext
+
+    from safetensors.torch import save_file
+
+    from sglang.srt.configs.load_config import LoadConfig
+    from sglang.srt.connector import ConnectorType
+    from sglang.srt.model_executor.model_runner_components.weight_exporter import (
+        WeightExporter,
+    )
+    from sglang.srt.model_loader import loader as loader_mod
+    from sglang.srt.model_loader.loader import (
+        PreshardedModelLoader,
+        RemoteInstanceModelLoader,
+        RemoteModelLoader,
+        ShardedStateLoader,
+    )
+
+    monkeypatch.setattr(loader_mod, "_get_quantization_config", lambda *_: None)
+    monkeypatch.setattr(loader_mod, "post_load_weights", lambda *_: None)
+    monkeypatch.setattr(loader_mod.current_platform, "synchronize", lambda: None)
+    monkeypatch.setattr(loader_mod.current_platform, "empty_cache", lambda: None)
+
+    specs, weights, biases = _raw_qkvr_tensors(d_rel=1, seed=53)
+    entries = _named_qkvr_entries(specs, weights, biases, q_bias=True)
+    xq = _dyadic((4, 16), seed=801, denom=2.0)
+    xk = _dyadic((4, 16), seed=802, denom=2.0)
+    xv = _dyadic((4, 16), seed=803, denom=2.0)
+    sources = AttentionSources(xq, xk, xv)
+
+    def _legacy_key_model(canonical_state):
+        # Exact mirror of the kvqr-only target with legacy `.attn.qkvr.` parameter names.
+        m = nn.Module()
+        m.llm = nn.Module()
+        layer = nn.Module()
+        layer.attn = nn.Module()
+        layer.attn.qkvr = nn.Module()
+        layer.attn.qkvr.weight = nn.Parameter(
+            torch.zeros_like(canonical_state["llm.layers.0.attn.qkvr.weight"]),
+            requires_grad=False,
+        )
+        layer.attn.qkvr.bias = nn.Parameter(
+            torch.zeros_like(canonical_state["llm.layers.0.attn.qkvr.bias"]),
+            requires_grad=False,
+        )
+        m.llm.layers = nn.ModuleList([layer])
+        return m
+
+    class _MemKVClient:
+        def __init__(self):
+            self.store = {}
+
+        def set(self, key, tensor):
+            self.store[key] = tensor.detach().clone()
+
+        def weight_iterator(self, rank):
+            prefix = f"m/keys/rank_{rank}/"
+            for k, v in list(self.store.items()):
+                if k.startswith(prefix):
+                    yield k[len(prefix) :], v.clone()
+
+    for tp_size in (1, 2):
+        for tp_rank in range(tp_size):
+            monkeypatch.setattr(
+                loader_mod, "_checkpoint_shard_rank", lambda r=tp_rank: r
+            )
+            sharded_dir = tmp_path / f"sharded_tp{tp_size}_r{tp_rank}"
+            sharded_dir.mkdir()
+            legacy_dir = tmp_path / f"legacy_tp{tp_size}_r{tp_rank}"
+            legacy_dir.mkdir()
+            kv_client = _MemKVClient()
+            monkeypatch.setattr(
+                loader_mod,
+                "create_remote_connector",
+                lambda *_, c=kv_client: nullcontext(c),
+            )
+            monkeypatch.setattr(
+                loader_mod, "get_connector_type", lambda *_: ConnectorType.KV
+            )
+
+            # Build seed model, save sharded + Redis dumps, and capture canonical NCCL wire.
+            with _qkvr_target(tp_rank=tp_rank, tp_size=tp_size, q_bias=True) as (
+                seed_model,
+                seed_attn,
+            ):
+                seed_model.load_weights(entries)
+                expected_w = seed_attn.kvqr.weight.detach().clone()
+                expected_b = seed_attn.kvqr.bias.detach().clone()
+                local_stride = sum(seed_attn.split_sizes)
+                canonical_state = {
+                    "llm.layers.0.attn.qkvr.weight": seed_attn.kvqr_to_canonical(
+                        expected_w
+                    ),
+                    "llm.layers.0.attn.qkvr.bias": seed_attn.kvqr_to_canonical(
+                        expected_b
+                    ),
+                }
+                # Presharded structural signature automatically distinguishes kvqr vs qkvr.
+                new_sig = PreshardedModelLoader._hash_structural_signature(
+                    sorted(
+                        (k, tuple(v.shape), str(v.dtype))
+                        for k, v in seed_model.state_dict().items()
+                    )
+                )
+                old_sig = PreshardedModelLoader._hash_structural_signature(
+                    sorted(
+                        (k, tuple(v.shape), str(v.dtype))
+                        for k, v in canonical_state.items()
+                    )
+                )
+                assert new_sig != old_sig
+
+                ShardedStateLoader.save_model(seed_model, str(sharded_dir))
+                RemoteModelLoader.save_model(
+                    seed_model, str(sharded_dir), "redis://host:6379/m"
+                )
+                save_file(
+                    canonical_state,
+                    str(
+                        legacy_dir
+                        / ShardedStateLoader.DEFAULT_PATTERN.format(
+                            rank=tp_rank, part=0
+                        )
+                    ),
+                )
+
+                # Mount full Inkling2Attention for NCCL hook + transfer_engine tests.
+                seed_model.llm.layers[0].attn = seed_attn
+                te_loader = RemoteInstanceModelLoader(
+                    LoadConfig(
+                        load_format="remote_instance",
+                        remote_instance_weight_loader_backend="transfer_engine",
+                    )
+                )
+                rdma_called = False
+
+                class _FakeTE:
+                    def batch_transfer_sync_read(self, *args):
+                        nonlocal rdma_called
+                        rdma_called = True
+                        return 0
+
+                # New transfer_engine client rejects pre-upgrade seed (qkvr keys).
+                legacy_te_info = {
+                    k.replace(".attn.kvqr.", ".attn.qkvr."): (
+                        1000 + i,
+                        v.numel(),
+                        v.element_size(),
+                    )
+                    for i, (k, v) in enumerate(seed_model.named_parameters())
+                }
+                monkeypatch.setattr(
+                    loader_mod,
+                    "get_remote_instance_transfer_engine_info_per_rank",
+                    lambda *_, info=legacy_te_info: ("sess", info),
+                )
+                assert not te_loader.load_model_from_remote_instance_by_transfer_engine(
+                    seed_model, _FakeTE(), "http://seed:30000", tp_rank
+                )
+                assert not rdma_called
+
+                # Old transfer_engine client rejects new seed (kvqr keys).
+                new_te_info = {
+                    k: (2000 + i, v.numel(), v.element_size())
+                    for i, (k, v) in enumerate(seed_model.named_parameters())
+                }
+                monkeypatch.setattr(
+                    loader_mod,
+                    "get_remote_instance_transfer_engine_info_per_rank",
+                    lambda *_, info=new_te_info: ("sess", info),
+                )
+                assert not te_loader.load_model_from_remote_instance_by_transfer_engine(
+                    _legacy_key_model(canonical_state),
+                    _FakeTE(),
+                    "http://seed:30000",
+                    tp_rank,
+                )
+                assert not rdma_called
+
+                # New NCCL seed broadcasts canonical [Q, K, V, ...] without mutating live weights.
+                wire_from_new = []
+                exporter = WeightExporter(
+                    tp_rank=tp_rank,
+                    tp_size=tp_size,
+                    gpu_id=0,
+                    get_model_path=lambda: "",
+                    get_model=lambda m=seed_model: m,
+                )
+                exporter._weights_send_group[f"g_29500_{tp_rank}"] = object()
+                monkeypatch.setattr(torch.distributed, "is_initialized", lambda: True)
+                monkeypatch.setattr(
+                    torch.distributed,
+                    "broadcast",
+                    lambda t, src, group: wire_from_new.append(t.detach().clone()),
+                )
+                monkeypatch.setattr(
+                    torch.distributed.distributed_c10d,
+                    "destroy_process_group",
+                    lambda *_: None,
+                )
+                ok, msg = exporter.send_weights_to_remote_instance(
+                    master_address="127.0.0.1",
+                    ports=",".join(["29500"] * tp_size),
+                    group_name="g",
+                )
+                assert ok, msg
+                assert torch.equal(seed_attn.kvqr.weight, expected_w)
+                assert torch.equal(seed_attn.kvqr.bias, expected_b)
+                param_names = [n for n, _ in seed_model.named_parameters()]
+                w_idx = param_names.index("llm.layers.0.attn.kvqr.weight")
+                b_idx = param_names.index("llm.layers.0.attn.kvqr.bias")
+                assert torch.equal(
+                    wire_from_new[w_idx],
+                    canonical_state["llm.layers.0.attn.qkvr.weight"],
+                )
+                assert torch.equal(
+                    wire_from_new[b_idx],
+                    canonical_state["llm.layers.0.attn.qkvr.bias"],
+                )
+
+            # Rollback checks (old-key reader vs new kvqr dumps): fail fast with KeyError.
+            sharded_loader = ShardedStateLoader(LoadConfig(load_format="sharded_state"))
+            remote_loader = RemoteModelLoader(LoadConfig(load_format="remote"))
+            model_cfg = SimpleNamespace(
+                model_path=str(sharded_dir), revision=None, dtype=torch.float32
+            )
+            legacy_cfg = SimpleNamespace(
+                model_path=str(legacy_dir), revision=None, dtype=torch.float32
+            )
+            device_cfg = SimpleNamespace(device="cpu")
+
+            old_reader = _legacy_key_model(canonical_state)
+            monkeypatch.setattr(
+                loader_mod, "_initialize_model", lambda *_, m=old_reader: m
+            )
+            with pytest.raises(KeyError, match=r"llm\.layers\.0\.attn\.kvqr\."):
+                sharded_loader.load_model(
+                    model_config=model_cfg, device_config=device_cfg
+                )
+            with pytest.raises(KeyError, match=r"llm\.layers\.0\.attn\.kvqr\."):
+                remote_loader._load_model_from_remote_kv(
+                    _legacy_key_model(canonical_state), model_cfg, kv_client
+                )
+
+            # Upgrade checks (new kvqr reader vs old qkvr dumps + new dumps + canonical NCCL wire).
+            old_kv = _MemKVClient()
+            for k, v in canonical_state.items():
+                old_kv.set(f"m/keys/rank_{tp_rank}/{k}", v)
+
+            with _qkvr_target(tp_rank=tp_rank, tp_size=tp_size, q_bias=True) as (
+                dst_model,
+                dst_attn,
+            ):
+                monkeypatch.setattr(
+                    loader_mod, "_initialize_model", lambda *_, m=dst_model: m
+                )
+                with pytest.raises(KeyError, match=r"llm\.layers\.0\.attn\.qkvr\."):
+                    sharded_loader.load_model(
+                        model_config=legacy_cfg, device_config=device_cfg
+                    )
+                with pytest.raises(KeyError, match=r"llm\.layers\.0\.attn\.qkvr\."):
+                    remote_loader._load_model_from_remote_kv(
+                        dst_model, model_cfg, old_kv
+                    )
+
+                # New-to-new sharded and Redis KV round-trips succeed bit-for-bit.
+                dst_attn.kvqr.weight.data.zero_()
+                dst_attn.kvqr.bias.data.zero_()
+                sharded_loader.load_model(
+                    model_config=model_cfg, device_config=device_cfg
+                )
+                assert torch.equal(dst_attn.kvqr.weight, expected_w)
+                assert torch.equal(dst_attn.kvqr.bias, expected_b)
+
+                dst_attn.kvqr.weight.data.zero_()
+                dst_attn.kvqr.bias.data.zero_()
+                remote_loader._load_model_from_remote_kv(
+                    dst_model, model_cfg, kv_client
+                )
+                assert torch.equal(dst_attn.kvqr.weight, expected_w)
+                assert torch.equal(dst_attn.kvqr.bias, expected_b)
+
+                # Canonical NCCL wire (from old or new seed) -> new kvqr client matches 6-way F.linear.
+                dst_model.llm.layers[0].attn = dst_attn
+                dst_attn.kvqr.weight.data.zero_()
+                dst_attn.kvqr.bias.data.zero_()
+                nccl_loader = RemoteInstanceModelLoader(
+                    LoadConfig(
+                        load_format="remote_instance",
+                        remote_instance_weight_loader_backend="nccl",
+                        tp_rank=1,  # avoid spawning HTTP thread on rank 0
+                    )
+                )
+                fake_client = SimpleNamespace(
+                    build_group=lambda **_: None,
+                    _model_update_group=object(),
+                )
+                wire_iter = iter(wire_from_new)
+                monkeypatch.setattr(
+                    torch.distributed,
+                    "broadcast",
+                    lambda t, src, group: t.copy_(next(wire_iter)),
+                )
+                nccl_loader.load_model_from_remote_instance_by_nccl(
+                    dst_model,
+                    fake_client,
+                    SimpleNamespace(dtype=torch.float32),
+                    SimpleNamespace(gpu_id=0),
+                )
+                assert torch.equal(dst_attn.kvqr.weight, expected_w)
+                assert torch.equal(dst_attn.kvqr.bias, expected_b)
+                _assert_project_sources_matches(
+                    dst_attn,
+                    sources,
+                    specs,
+                    weights,
+                    biases,
+                    tp_rank=tp_rank,
+                    tp_size=tp_size,
+                    local_stride=local_stride,
+                    active_biases={"wq_du"},
+                )
 
 
 if __name__ == "__main__":

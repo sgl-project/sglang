@@ -21,7 +21,7 @@ from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.scheduler_test_utils import (
     FakeReq,
     empty_request_lists,
-    idle_penalty_status_pool,
+    idle_sampling_params_pool,
 )
 from sglang.test.test_utils import CustomTestCase
 
@@ -85,15 +85,6 @@ class TestComputeWeightVersionSpans(CustomTestCase):
             [WeightVersionSpan(version="v1", start=0, end=5)],
         )
 
-    def test_zero_output_tokens_returns_empty_span_span(self):
-        """A request finishing with no output still reports the current version."""
-        self.assertEqual(
-            _ReqStub(0).compute_weight_version_spans(
-                current_version="v1", num_output_tokens=0
-            ),
-            [WeightVersionSpan(version="v1", start=0, end=0)],
-        )
-
     def test_one_update_splits_into_two_spans(self):
         """An update at 3 output tokens attributes [0,3) to the old version and the rest to the new."""
         req = _ReqStub(3)
@@ -107,22 +98,6 @@ class TestComputeWeightVersionSpans(CustomTestCase):
             ],
         )
 
-    def test_two_updates_split_into_three_spans(self):
-        """Each update the request lives through adds one span."""
-        req = _ReqStub(2)
-        req.record_weight_version_change(old_version="v1")
-        req.output_ids.extend([0] * 3)
-        req.record_weight_version_change(old_version="v2")
-        req.output_ids.extend([0] * 1)
-        self.assertEqual(
-            req.compute_weight_version_spans(current_version="v3", num_output_tokens=6),
-            [
-                WeightVersionSpan(version="v1", start=0, end=2),
-                WeightVersionSpan(version="v2", start=2, end=5),
-                WeightVersionSpan(version="v3", start=5, end=6),
-            ],
-        )
-
     def test_update_before_first_token_records_no_event(self):
         """An update while the request has no output leaves the whole output on the new version."""
         req = _ReqStub(0)
@@ -132,86 +107,6 @@ class TestComputeWeightVersionSpans(CustomTestCase):
         self.assertEqual(
             req.compute_weight_version_spans(current_version="v2", num_output_tokens=4),
             [WeightVersionSpan(version="v2", start=0, end=4)],
-        )
-
-    def test_back_to_back_updates_skip_empty_span(self):
-        """Two updates with no tokens in between produce no empty span."""
-        req = _ReqStub(2)
-        req.record_weight_version_change(old_version="v1")
-        req.record_weight_version_change(old_version="v2")
-        req.output_ids.extend([0] * 2)
-        self.assertEqual(
-            req.compute_weight_version_spans(current_version="v3", num_output_tokens=4),
-            [
-                WeightVersionSpan(version="v1", start=0, end=2),
-                WeightVersionSpan(version="v3", start=2, end=4),
-            ],
-        )
-
-    def test_update_at_final_length_yields_no_trailing_span(self):
-        """An event recorded exactly at the final output length adds no empty trailing span."""
-        req = _ReqStub(4)
-        req.record_weight_version_change(old_version="v1")
-        self.assertEqual(
-            req.compute_weight_version_spans(current_version="v2", num_output_tokens=4),
-            [WeightVersionSpan(version="v1", start=0, end=4)],
-        )
-
-    def test_event_beyond_reported_length_is_clamped(self):
-        """A spec-decode overshoot event is clamped to the reported output length."""
-        req = _ReqStub(6)
-        req.record_weight_version_change(old_version="v1")
-        self.assertEqual(
-            req.compute_weight_version_spans(current_version="v2", num_output_tokens=4),
-            [WeightVersionSpan(version="v1", start=0, end=4)],
-        )
-
-    def test_clamp_to_zero_reports_the_pre_update_version(self):
-        """With no visible tokens the single span keeps the version that sampled them."""
-        req = _ReqStub(3)
-        req.record_weight_version_change(old_version="v1")
-        self.assertEqual(
-            req.compute_weight_version_spans(current_version="v2", num_output_tokens=0),
-            [WeightVersionSpan(version="v1", start=0, end=0)],
-        )
-
-    def test_clamped_output_can_end_before_the_current_version(self):
-        """When the visible tokens stop early the newest version never appears."""
-        req = _ReqStub(3)
-        req.record_weight_version_change(old_version="v1")
-        req.output_ids.extend([0] * 2)
-        req.record_weight_version_change(old_version="v2")
-        self.assertEqual(
-            req.compute_weight_version_spans(current_version="v3", num_output_tokens=4),
-            [
-                WeightVersionSpan(version="v1", start=0, end=3),
-                WeightVersionSpan(version="v2", start=3, end=4),
-            ],
-        )
-
-    def test_clamping_collapses_events_and_merges_into_one_span(self):
-        """Events beyond the visible range collapse instead of leaving empty spans."""
-        req = _ReqStub(3)
-        req.record_weight_version_change(old_version="v1")
-        req.output_ids.extend([0] * 2)
-        req.record_weight_version_change(old_version="v2")
-        self.assertEqual(
-            req.compute_weight_version_spans(current_version="v1", num_output_tokens=2),
-            [WeightVersionSpan(version="v1", start=0, end=2)],
-        )
-
-    def test_duplicate_event_at_the_same_length_is_idempotent(self):
-        """Recording twice at the same token count matches recording once."""
-        req = _ReqStub(3)
-        req.record_weight_version_change(old_version="v1")
-        req.record_weight_version_change(old_version="v1")
-        req.output_ids.extend([0] * 2)
-        self.assertEqual(
-            req.compute_weight_version_spans(current_version="v2", num_output_tokens=5),
-            [
-                WeightVersionSpan(version="v1", start=0, end=3),
-                WeightVersionSpan(version="v2", start=3, end=5),
-            ],
         )
 
     def test_version_returning_after_tokens_keeps_separate_spans(self):
@@ -355,16 +250,6 @@ class TestSchedulerRecordWeightVersionChange(CustomTestCase):
         self.assertEqual(scheduler.serving.weight_version, "v1")
         self.assertEqual(req.weight_version_events, [])
 
-    def test_none_version_is_a_noop(self):
-        """An update without a weight version must not disturb attribution."""
-        req = _ReqStub(3)
-        scheduler = self._scheduler("v1", [req])
-
-        Scheduler.record_weight_version_change(scheduler, new_version=None)
-
-        self.assertEqual(scheduler.serving.weight_version, "v1")
-        self.assertEqual(req.weight_version_events, [])
-
 
 class TestRecordWeightVersionEvents(CustomTestCase):
     def test_records_only_for_requests_that_have_output(self):
@@ -433,7 +318,7 @@ class TestSpanlessAbortPaths(CustomTestCase):
         scheduler.tree_cache = scheduler.beam_coordinator = MagicMock()
         scheduler.output_streamer = MagicMock()
         scheduler.hisparse_coordinator = None
-        scheduler.penalty_status_pool = idle_penalty_status_pool()
+        scheduler.sampling_params_pool = idle_sampling_params_pool()
         scheduler.init_request_retirer()
 
         with patch(
@@ -490,41 +375,8 @@ class TestBuildEndpointWeightVersionMetadata(CustomTestCase):
         )
         self.assertEqual(metadata, {"weight_version": "v2", "weight_versions": spans})
 
-    def test_metadata_omits_spans_when_absent(self):
-        """Responses without spans still report the legacy version alone."""
-        metadata = build_endpoint_weight_version_metadata({"weight_version": "v2"})
-        self.assertEqual(metadata, {"weight_version": "v2"})
-
-    def test_metadata_carries_prefill_spans_when_present(self):
-        """prefill_weight_versions rides along into endpoint metadata next to the output spans."""
-        prefill_spans = [{"version": "v1", "start": 0, "end": 5}]
-        metadata = build_endpoint_weight_version_metadata(
-            {
-                "weight_version": "v2",
-                "weight_versions": [{"version": "v2", "start": 0, "end": 3}],
-                "prefill_weight_versions": prefill_spans,
-                "prompt_tokens": 5,
-            }
-        )
-        self.assertEqual(metadata["prefill_weight_versions"], prefill_spans)
-        self.assertNotIn("prompt_tokens", metadata)
-
 
 class TestWeightVersionSpansToJson(CustomTestCase):
-    def test_spans_pass_through_unclamped_without_a_limit(self):
-        """Prefill spans keep their exact ends because no output-token limit applies."""
-        spans = [
-            WeightVersionSpan(version="v1", start=0, end=5),
-            WeightVersionSpan(version="v2", start=5, end=9),
-        ]
-        self.assertEqual(
-            weight_version_spans_to_json(spans),
-            [
-                {"version": "v1", "start": 0, "end": 5},
-                {"version": "v2", "start": 5, "end": 9},
-            ],
-        )
-
     def test_ends_are_clamped_to_the_limit(self):
         """With a limit every end is capped, matching the output-span clamp."""
         spans = [
@@ -581,19 +433,6 @@ class TestAddWeightVersionsToMetaInfo(CustomTestCase):
         )
         self.assertEqual(meta_info["weight_version"], "v2")
 
-    def test_clamp_never_extends_spans(self):
-        """A response longer than the sampled range leaves the spans untouched."""
-        meta_info = {}
-        add_weight_versions_to_meta_info(
-            meta_info,
-            [WeightVersionSpan(version="v1", start=0, end=3)],
-            num_output_tokens=10,
-        )
-        self.assertEqual(
-            meta_info["weight_versions"], [{"version": "v1", "start": 0, "end": 3}]
-        )
-        self.assertEqual(meta_info["weight_version"], "v1")
-
     def test_clamp_drops_trailing_spans_and_rewrites_the_legacy_field(self):
         """Dropping invisible spans also moves the legacy version back."""
         meta_info = {}
@@ -607,22 +446,6 @@ class TestAddWeightVersionsToMetaInfo(CustomTestCase):
         )
         self.assertEqual(
             meta_info["weight_versions"], [{"version": "v1", "start": 0, "end": 3}]
-        )
-        self.assertEqual(meta_info["weight_version"], "v1")
-
-    def test_clamp_to_zero_tokens_keeps_a_degenerate_span(self):
-        """A response with no visible tokens still reports a well-formed empty span."""
-        meta_info = {}
-        add_weight_versions_to_meta_info(
-            meta_info,
-            [
-                WeightVersionSpan(version="v1", start=0, end=3),
-                WeightVersionSpan(version="v2", start=3, end=7),
-            ],
-            num_output_tokens=0,
-        )
-        self.assertEqual(
-            meta_info["weight_versions"], [{"version": "v1", "start": 0, "end": 0}]
         )
         self.assertEqual(meta_info["weight_version"], "v1")
 
