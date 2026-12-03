@@ -686,31 +686,22 @@ jobs:
 
   # ============================================================================
   # Fixed-length bench: random ISL/OSL (1K/1K, 8K/1K, 70K/300) on fixed server
-  # configs, every day. One job here per model; fixed-length-bench-amd.yml runs
-  # it, one config at one concurrency per job, from the model's blocks of
+  # configs, every day. One matrix entry per model; fixed-length-bench-amd.yml
+  # runs it, one config at one concurrency per job, from the model's blocks of
   # test/registered/amd/perf/mi35x/fixed_length_bench_mi35x.yaml. Adding a model
-  # is a block there and a job here. The models run one after another (each
-  # `needs` the one before), so the bench takes at most 2 nodes at a time and
+  # is a block there and its name in the list here. The models run side by
+  # side, each one job at a time, so the bench takes one node per model and
   # the AgentX curves keep the rest of the partition.
   # ============================================================================
-  qwen35-fp8-fixed-length-bench-mi35x:
-    if: >-
-      github.repository == 'sgl-project/sglang' && (github.event_name == 'schedule'
-      || inputs.fixed_length_bench == 'all' || inputs.fixed_length_bench == 'qwen35-fp8')
+  fixed-length-bench-mi35x:
+    name: ${{ matrix.model }}-fixed-length-bench-mi35x
+    if: github.repository == 'sgl-project/sglang' && (github.event_name == 'schedule' || inputs.fixed_length_bench != 'none')
+    strategy:
+      fail-fast: false
+      matrix:
+        model: ${{ fromJson(inputs.fixed_length_bench && inputs.fixed_length_bench != 'all' && format('["{0}"]', inputs.fixed_length_bench) || '["qwen35-fp8", "qwen35-mxfp4"]') }}
     uses: ./.github/workflows/fixed-length-bench-amd.yml
     with:
-      model: qwen35-fp8
-      conc: ${{ inputs.fixed_length_bench_conc }}
-    secrets: inherit
-
-  qwen35-mxfp4-fixed-length-bench-mi35x:
-    needs: qwen35-fp8-fixed-length-bench-mi35x
-    # Runs whether the model before it passed, failed or was skipped.
-    if: >-
-      !cancelled() && github.repository == 'sgl-project/sglang' && (github.event_name == 'schedule'
-      || inputs.fixed_length_bench == 'all' || inputs.fixed_length_bench == 'qwen35-mxfp4')
-    uses: ./.github/workflows/fixed-length-bench-amd.yml
-    with:
-      model: qwen35-mxfp4
+      model: ${{ matrix.model }}
       conc: ${{ inputs.fixed_length_bench_conc }}
     secrets: inherit
