@@ -469,6 +469,21 @@ sgl-eval run gsm8k \\
       ],
     },
     {
+      match: { hw: "xeon", variant: "1.7b", quant: "bf16", strategy: "balanced", nodes: "single" },
+      verified: true,
+      env: [],
+      flags: [
+        "--trust-remote-code",
+        "--model-path {{MODEL_NAME}}",
+        "--device cpu",
+        "--disable-overlap-schedule",
+        "--reasoning-parser auto",
+        "--tool-call-parser auto",
+        "--host {{HOST_IP}}",
+        "--port {{PORT}}",
+      ],
+    },
+    {
       match: { hw: "xeon", variant: "vl", quant: "bf16", strategy: "balanced", nodes: "single" },
       verified: false,
       env: [],
