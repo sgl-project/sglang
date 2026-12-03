@@ -120,16 +120,19 @@ def compute_post_capture_kv_resize(
         distributed=not solo_join and get_parallel().launch_world_size > 1,
         cpu_group=get_parallel().world_group.cpu_group,
     )
-    # The replays' blocks stay cached, which the free reading above already
-    # excludes; keep their size again plus a fixed margin for the rest. (An
-    # explicit --mem-fraction-static never reaches post-capture sizing.)
+    # The free reading above empties the cache first, so the replays' blocks
+    # are back in it; keep their size plus a fixed margin for the shapes the
+    # replays do not reach. (An explicit --mem-fraction-static never reaches
+    # post-capture sizing.)
     headroom_gb = (
         model_runner.post_capture_transient_bytes / (1 << 30)
         + POST_CAPTURE_FIXED_MARGIN_GB
     )
     base_headroom_gb = headroom_gb
     decode_cuda_graph_config = get_exec().graph.cuda_graph_config.decode
-    decode_max_bs = int(decode_cuda_graph_config.max_bs or 0)
+    decode_max_bs = int(
+        model_runner.post_capture_decode_max_bs or decode_cuda_graph_config.max_bs or 0
+    )
     running_requests = int(model_runner.max_running_requests or decode_max_bs or 1)
     eager_decode_gap = (
         get_disagg().disaggregation_mode != "prefill"

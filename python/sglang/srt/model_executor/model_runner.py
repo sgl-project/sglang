@@ -350,6 +350,15 @@ def resolve_draft_attention_backend(
     return draft_attention_backend or get_spec().speculative_draft_attention_backend
 
 
+def _all_ranks(values: list[int], *, op: dist.ReduceOp) -> list[int]:
+    """``values`` reduced with ``op`` over every launch rank (identity alone)."""
+    if get_parallel().launch_world_size == 1 or get_exec().moe.is_ep_offset_joiner:
+        return list(values)
+    reduced = torch.tensor([int(v) for v in values], dtype=torch.int64)
+    dist.all_reduce(reduced, op=op, group=get_parallel().world_group.cpu_group)
+    return reduced.tolist()
+
+
 class ModelRunner:
     """ModelRunner runs the forward passes of the models."""
 
@@ -481,6 +490,8 @@ class ModelRunner:
         self.post_capture_transient_bytes = 0
         # Worst shapes whose graph rejected the warmup batch (phase, size).
         self.post_capture_unreplayable_shapes: list[tuple[str, int]] = []
+        # Largest captured decode batch size, recorded with the transient.
+        self.post_capture_decode_max_bs: Optional[int] = None
 
         self.init_startup_observability()
 
@@ -1207,39 +1218,80 @@ class ModelRunner:
 
         Post-capture KV sizing reads free memory after this, so the blocks the
         replays leave cached are already outside the KV budget; the recorded
-        size sets the margin kept for shapes the replays do not reach."""
+        size sets the margin kept for shapes the replays do not reach.
+
+        Every rank runs the same probes (they contain cross-rank collectives),
+        and the recorded size is the largest any rank measured, so all ranks
+        size the same KV pool."""
         torch.cuda.synchronize()
         base_bytes = torch.cuda.memory_stats()["reserved_bytes.all.current"]
         torch.cuda.reset_peak_memory_stats()
-        replayed = []
-        unreplayable = []
+        probes = []
         decode_runner = self.decode_cuda_graph_runner
+        # Capture drops batch sizes off the attention alignment, so the largest
+        # graph can be below the configured max_bs.
+        self.post_capture_decode_max_bs = None
         if isinstance(decode_runner, DecodeCudaGraphRunner):
-            forward_batch, _, pp_proxy_tensors = decode_runner.capture_prepare(
+            self.post_capture_decode_max_bs = decode_runner.max_bs
+            forward_batch, pp_proxy_tensors = decode_runner.served_replay_batch(
                 decode_runner.max_bs
             )
-            if decode_runner.can_run_graph(forward_batch):
-                output = self.forward(forward_batch, pp_proxy_tensors=pp_proxy_tensors)
-                replayed.append(("decode", decode_runner.max_bs, output.can_run_graph))
-            else:
-                unreplayable.append(("decode", decode_runner.max_bs, forward_batch))
+            probes.append(
+                (
+                    "decode",
+                    decode_runner.max_bs,
+                    forward_batch,
+                    pp_proxy_tensors,
+                    decode_runner.can_run_graph(forward_batch),
+                )
+            )
         prefill_runner = self.prefill_cuda_graph_runner
+        prefill_num_tokens = None
         if isinstance(prefill_runner, PrefillCudaGraphRunner):
-            num_tokens = max(prefill_runner.capture_num_tokens)
-            forward_batch, _ = prefill_runner.capture_prepare(num_tokens)
-            # A served text batch carries token ids only. The capture batch points
-            # input_embeds at the runner's static slot (multimodal-classified
-            # models), which the replay fills itself and which marks the batch
-            # as not replayable.
-            forward_batch.input_embeds = None
-            if prefill_runner.can_run_graph(forward_batch):
-                output = self.forward(forward_batch)
-                replayed.append(("prefill", num_tokens, output.can_run_graph))
+            prefill_num_tokens = max(prefill_runner.capture_num_tokens)
+            forward_batch = prefill_runner.served_replay_batch(
+                prefill_num_tokens, replay_graph=True
+            )
+            probes.append(
+                (
+                    "prefill",
+                    prefill_num_tokens,
+                    forward_batch,
+                    None,
+                    prefill_runner.can_run_graph(forward_batch),
+                )
+            )
+        # A rank that skips a probe the others replay would leave them waiting
+        # in its collectives; replay a shape only where every rank can.
+        replayable = _all_ranks(
+            [can_run for *_, can_run in probes], op=dist.ReduceOp.MIN
+        )
+        replayed = []
+        unreplayable = []
+        eager_probes = []
+        for (phase, size, forward_batch, pp_proxy_tensors, _), can_run in zip(
+            probes, replayable
+        ):
+            if can_run:
+                output = self.forward(forward_batch, pp_proxy_tensors=pp_proxy_tensors)
+                replayed.append((phase, size, output.can_run_graph))
             else:
-                unreplayable.append(("prefill", num_tokens, forward_batch))
+                unreplayable.append((phase, size, forward_batch))
+        if prefill_num_tokens is not None and get_parallel().attn_dp_size > 1:
+            # Under DP attention a step replays the prefill graph only when
+            # every rank votes for it. A rank whose batch cannot (a decode batch
+            # without the 1-token-extend view: grammar, logprobs, speculative
+            # decoding, a2a MoE, SSM state) makes every rank run that step
+            # eagerly, so the eager chunk is a served shape too.
+            forward_batch = prefill_runner.served_replay_batch(
+                prefill_num_tokens, replay_graph=False
+            )
+            self.forward(forward_batch)
+            eager_probes.append(("eager prefill", prefill_num_tokens))
         torch.cuda.synchronize()
-        self.post_capture_transient_bytes = (
-            torch.cuda.memory_stats()["reserved_bytes.all.peak"] - base_bytes
+        (self.post_capture_transient_bytes,) = _all_ranks(
+            [torch.cuda.memory_stats()["reserved_bytes.all.peak"] - base_bytes],
+            op=dist.ReduceOp.MAX,
         )
         self.post_capture_unreplayable_shapes = [
             (phase, size) for phase, size, _ in unreplayable
@@ -1274,7 +1326,10 @@ class ModelRunner:
         logger.info(
             "Post-capture KV sizing: worst-shape replay transient %.2f GB (%s)",
             self.post_capture_transient_bytes / (1 << 30),
-            ", ".join(f"{phase} {size}" for phase, size, _ in replayed),
+            ", ".join(
+                f"{phase} {size}"
+                for phase, size in [(p, n) for p, n, _ in replayed] + eager_probes
+            ),
         )
         return self.post_capture_transient_bytes
 

@@ -35,6 +35,8 @@ class TestPostCaptureHeadroom(CustomTestCase):
         mamba=False,
         prefill_backend=Backend.BREAKABLE,
         eager_gap=False,
+        running_requests=None,
+        captured_decode_max_bs=None,
         unreplayable=(),
         speculative=False,
         indexer_logits_gb=0,
@@ -49,9 +51,10 @@ class TestPostCaptureHeadroom(CustomTestCase):
             mem_fraction_static=0.99,
             post_capture_transient_bytes=int(transient_gb * _GIB),
             post_capture_unreplayable_shapes=list(unreplayable),
+            post_capture_decode_max_bs=captured_decode_max_bs,
             spec_algorithm=SimpleNamespace(is_speculative=lambda: speculative),
             model=SimpleNamespace(modules=lambda: ()),
-            max_running_requests=16 if eager_gap else None,
+            max_running_requests=16 if eager_gap else running_requests,
             model_config=SimpleNamespace(is_multimodal=False),
             sampling_prewarm_result=SimpleNamespace(sampling_headroom_bytes=0),
             canary_manager=None,
@@ -165,6 +168,18 @@ class TestPostCaptureHeadroom(CustomTestCase):
         self.assertEqual(
             self._budget(eager_gap=True, transient_gb=1),
             self._expected(_ACTIVATION_RESERVE_GB),
+        )
+
+    def test_eager_decode_gap_reads_the_captured_max_bs(self):
+        # Configured max_bs 8 covers 8 running requests, but capture kept only
+        # batch sizes up to 4 (attention alignment), so 5..8 run eagerly.
+        self.assertEqual(
+            self._budget(running_requests=8, captured_decode_max_bs=4, transient_gb=1),
+            self._expected(_ACTIVATION_RESERVE_GB),
+        )
+        self.assertEqual(
+            self._budget(running_requests=8, captured_decode_max_bs=8, transient_gb=1),
+            self._expected(1 + kv_pool_runtime.POST_CAPTURE_FIXED_MARGIN_GB),
         )
 
 

@@ -1649,6 +1649,35 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
             return False
         return True
 
+    def served_replay_batch(self, num_tokens: int, *, replay_graph: bool):
+        """The capture batch at ``num_tokens`` as a served text extend batch.
+
+        A served batch carries token ids only (the capture batch points
+        input_embeds at the runner's static slot, which marks it as not
+        replayable). Under MLP sync it also carries the scheduler's DP verdict:
+        ``replay_graph`` is the min-reduced prefill graph vote, so False gives
+        the step every rank runs eagerly when one rank cannot replay."""
+        forward_batch, _ = self.capture_prepare(num_tokens)
+        forward_batch.input_embeds = None
+        if forward_batch.global_num_tokens_cpu is not None:
+            num_ranks = len(forward_batch.global_num_tokens_cpu)
+            forward_batch.original_global_num_tokens_cpu = list(
+                forward_batch.global_num_tokens_cpu
+            )
+            # Without logprobs a request contributes its last token only.
+            forward_batch.global_num_tokens_for_logprob_cpu = [
+                forward_batch.batch_size
+            ] * num_ranks
+            forward_batch.global_num_tokens_for_logprob_gpu = torch.tensor(
+                forward_batch.global_num_tokens_for_logprob_cpu,
+                dtype=torch.int32,
+                device=self.device,
+            )
+            forward_batch.is_extend_in_batch = True
+            forward_batch.global_forward_mode = ForwardMode.EXTEND
+            forward_batch.can_run_dp_prefill_cuda_graph = replay_graph
+        return forward_batch
+
     def can_run_graph(self, forward_batch: ForwardBatch) -> bool:
         # DP check: group verdict from the schedule-time all-gather
         # (min-reduced votes; also requires every rank to hold tokens).

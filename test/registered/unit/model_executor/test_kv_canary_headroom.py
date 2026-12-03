@@ -59,6 +59,7 @@ class TestCanaryHeadroom(CustomTestCase):
             # canary tests are written against.
             post_capture_transient_bytes=2 * _GIB,
             post_capture_unreplayable_shapes=[],
+            post_capture_decode_max_bs=None,
             spec_algorithm=SimpleNamespace(is_speculative=lambda: False),
             model=SimpleNamespace(modules=lambda: ()),
             max_running_requests=16 if eager_gap else None,
