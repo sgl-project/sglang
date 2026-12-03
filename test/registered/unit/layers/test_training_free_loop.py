@@ -27,9 +27,9 @@ from sglang.srt.layers.utils.looped_layers import (
     LayerCallSite,
     LoopedLayerList,
     StackLoop,
-    build_layer_list,
     loopable_call_contract,
     plan_local_windows,
+    with_loop_windows,
 )
 from sglang.srt.layers.utils.training_free_loop import (
     LoopConfig,
@@ -140,6 +140,21 @@ class PPMissingLayer(nn.Module):
     pass
 
 
+def _layer_list(layers, *, loop, num_hidden_layers, start_layer, end_layer):
+    """The container make_layers builds: the plain list, wrapped when a loop
+    is configured."""
+    modules = nn.ModuleList(layers)
+    if loop is None:
+        return modules
+    return with_loop_windows(
+        modules,
+        loop,
+        num_hidden_layers=num_hidden_layers,
+        start_layer=start_layer,
+        end_layer=end_layer,
+    )
+
+
 class ToyModel(nn.Module):
     """A base model holding layers ``[start_layer, end_layer)`` of ``n`` (the
     rest are PPMissingLayer), whose forward is the plain index loop; with
@@ -166,7 +181,7 @@ class ToyModel(nn.Module):
         self.recorder = recorder if model_scope else None
         self.by_keyword = by_keyword
         self.log = []
-        self.layers = build_layer_list(
+        self.layers = _layer_list(
             [
                 (
                     ToyLayer(i, self.log, in_place, paged, recorder, owed)
@@ -655,7 +670,7 @@ class TestLayerList(CustomTestCase):
         ]
 
     def _looped(self):
-        return build_layer_list(
+        return _layer_list(
             self._layers(),
             loop=_loop(_config(start=1, end=3)),
             num_hidden_layers=4,
@@ -669,7 +684,7 @@ class TestLayerList(CustomTestCase):
             (_loop(_config(start=1, end=2)), 2, 4),
         ):
             with self.subTest(loop=loop is not None):
-                layers = build_layer_list(
+                layers = _layer_list(
                     self._layers(4, start_layer, end_layer),
                     loop=loop,
                     num_hidden_layers=4,
@@ -679,7 +694,7 @@ class TestLayerList(CustomTestCase):
                 self.assertIs(type(layers), nn.ModuleList)
 
     def test_physical_structure_is_unchanged(self):
-        plain = build_layer_list(
+        plain = _layer_list(
             self._layers(), loop=None, num_hidden_layers=4, start_layer=0, end_layer=4
         )
         looped = self._looped()
@@ -725,7 +740,7 @@ class TestLayerList(CustomTestCase):
         layers = self._layers()
         layers[2] = OtherLayer()
         with self.assertRaisesRegex(NotImplementedError, "signatures"):
-            build_layer_list(
+            _layer_list(
                 layers,
                 loop=_loop(_config(start=1, end=3)),
                 num_hidden_layers=4,

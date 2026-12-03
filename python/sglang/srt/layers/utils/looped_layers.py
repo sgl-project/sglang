@@ -13,8 +13,9 @@
 # ==============================================================================
 """Run loop windows over a decoder stack without changing the model's forward.
 
-When a loop is configured, ``make_layers`` returns a :class:`LoopedLayerList`
-in place of the plain ``nn.ModuleList``. It holds the same physical layers, and
+When a loop is configured, ``make_layers`` hands its plain ``nn.ModuleList``
+to :func:`with_loop_windows`, which returns a :class:`LoopedLayerList` in its
+place if a window lies on this rank. It holds the same physical layers, and
 the model keeps driving them with its own loop::
 
     for i in range(self.start_layer, self.end_layer):
@@ -44,7 +45,6 @@ from typing import (
     Any,
     Callable,
     Dict,
-    Optional,
     Protocol,
     Sequence,
     Tuple,
@@ -177,31 +177,28 @@ def plan_local_windows(
     return tuple(local)
 
 
-def build_layer_list(
-    layers: Sequence[torch.nn.Module],
+def with_loop_windows(
+    modules: torch.nn.ModuleList,
+    loop: StackLoop,
     *,
-    loop: Optional[StackLoop],
     num_hidden_layers: int,
     start_layer: int,
     end_layer: int,
 ) -> torch.nn.ModuleList:
-    """The stack's container: the plain ``nn.ModuleList`` unless ``loop`` has
-    a window on this rank."""
+    """``modules`` as a :class:`LoopedLayerList` when ``loop`` has a window on
+    this rank's layers ``[start_layer, end_layer)``; ``modules`` itself
+    otherwise."""
 
-    windows = (
-        ()
-        if loop is None
-        else plan_local_windows(
-            loop.rule.windows(),
-            num_hidden_layers=num_hidden_layers,
-            start_layer=start_layer,
-            end_layer=end_layer,
-        )
+    windows = plan_local_windows(
+        loop.rule.windows(),
+        num_hidden_layers=num_hidden_layers,
+        start_layer=start_layer,
+        end_layer=end_layer,
     )
     if not windows:
-        return torch.nn.ModuleList(layers)
+        return modules
     return LoopedLayerList(
-        layers, windows=windows, rule=loop.rule, contract=loop.contract
+        list(modules), windows=windows, rule=loop.rule, contract=loop.contract
     )
 
 
@@ -390,7 +387,7 @@ __all__ = [
     "LoopWindow",
     "LoopedLayerList",
     "StackLoop",
-    "build_layer_list",
     "loopable_call_contract",
     "plan_local_windows",
+    "with_loop_windows",
 ]
