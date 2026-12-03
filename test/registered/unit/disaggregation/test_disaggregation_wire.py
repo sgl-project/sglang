@@ -153,20 +153,24 @@ class TestDisaggregationWire(unittest.TestCase):
 
     def test_mooncake_staged_write_uses_the_chunk_reservation(self):
         manager = object.__new__(MooncakeKVManager)
-        req = SimpleNamespace(mooncake_session_id="peer")
+        req = SimpleNamespace(
+            room=7, mooncake_session_id="peer", endpoint="peer", dst_port=1
+        )
         dst = SimpleNamespace(staging_base_ptr=4096, staging_total_size=512)
-        chunk = SimpleNamespace(index_slice=slice(0, 1), prefill_kv_indices=[0])
+        chunk = SimpleNamespace(room=7, index_slice=slice(0, 1))
         strategy = Mock()
-        # A nonzero transfer result avoids sending CHUNK_READY in this bounds test.
-        strategy.transfer.return_value = -1
-        for end in (128, 513, 160):
+        manager.send_chunk_ready = Mock()
+        for end in (128, 513):
             strategy.check_ready.return_value = (True, 0, 128, 0, end)
-            self.assertEqual(
-                manager._do_staging_transfer(
-                    strategy, chunk, req, dst, None, None, None
-                ),
-                (-1, False),
-            )
+            with self.assertRaisesRegex(ValueError, "Room 7 chunk 0"):
+                manager._do_staging_transfer(strategy, chunk, req, dst, [0], None)
+        strategy.transfer.assert_not_called()
+        strategy.check_ready.return_value = (True, 0, 128, 0, 160)
+        strategy.transfer.return_value = 0
+        self.assertEqual(
+            manager._do_staging_transfer(strategy, chunk, req, dst, [0], None),
+            (0, False),
+        )
         strategy.transfer.assert_called_once_with("peer", [0], 4224, 32, dst)
 
     def test_mooncake_stride_mismatch_only_fails_affected_request(self):

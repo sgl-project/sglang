@@ -1794,11 +1794,13 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
                     self._kv_packers[worker_index] if self.enable_kv_packing else None
                 )
 
-                reqs_to_be_processed = (
-                    ()
-                    if kv_chunk.staging_payload_sent
-                    else list(room_transfer_infos.values())
-                )
+                reqs_to_be_processed = list(room_transfer_infos.values())
+                if kv_chunk.pending_staging_peers is not None:
+                    reqs_to_be_processed = [
+                        req
+                        for req in reqs_to_be_processed
+                        if req.agent_name in kv_chunk.pending_staging_peers
+                    ]
                 # Note(kpham-sgl): Pack each DCP rank once into its fixed region.
                 # NIXL reads regions asynchronously; the chunk barrier prevents
                 # reuse until every transfer completes.
@@ -1810,7 +1812,7 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
                 # touching room status -- the next pop will retry.
                 staging_deferred = False
 
-                for req in reqs_to_be_processed:
+                for peer_idx, req in enumerate(reqs_to_be_processed):
                     assert room == req.room
                     if req.is_dummy:
                         continue
@@ -1886,9 +1888,12 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
                                 )
                             )
                             if deferred:
-                                # Chunk re-enqueued; stop processing remaining
-                                # reqs for this chunk and let the worker loop
-                                # pick it up again on the next pop.
+                                # Earlier peers may have already scattered and freed
+                                # their slots. Never post their KV or aux again.
+                                kv_chunk.pending_staging_peers = {
+                                    peer.agent_name
+                                    for peer in reqs_to_be_processed[peer_idx:]
+                                }
                                 staging_deferred = True
                                 break
 
@@ -2055,18 +2060,6 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
                 if staging_deferred:
                     # Drain posted writes before the retry reuses this worker's
                     # packing buffers; the re-enqueued chunk stays counted.
-                    continue
-                if (
-                    self.enable_staging
-                    and kv_chunk.is_last_chunk
-                    and self._staging_outstanding.get(room, 0) > 1
-                ):
-                    # The last chunk's data and aux have already landed. Requeue
-                    # only its success notification behind the earlier deferred chunk.
-                    kv_chunk.staging_payload_sent = True
-                    with self._staging_ctx.watermark_cv:
-                        self._staging_ctx.watermark_cv.wait(STAGING_WATERMARK_WAIT_S)
-                    queue.put(kv_chunk)
                     continue
                 # Clear with the decrement: the failure path below reads this
                 # flag, so a raise after this point must not uncount twice.
