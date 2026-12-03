@@ -742,6 +742,7 @@ class TestMooncakeEarlySend(CustomTestCase):
         )
         manager = SimpleNamespace(
             enable_trace=False,
+            reports_transfer_latency=True,
             enable_staging=False,
             enable_deferred_decode_kv_release=True,
             _staging_outstanding=defaultdict(int),
