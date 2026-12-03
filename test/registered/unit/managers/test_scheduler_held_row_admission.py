@@ -13,6 +13,7 @@ from sglang.test.test_utils import CustomTestCase, maybe_stub_sgl_kernel
 maybe_stub_sgl_kernel()
 
 from sglang.srt.disaggregation.mode import DisaggregationMode
+from sglang.srt.managers.req import Req
 from sglang.srt.managers.schedule_batch import ScheduleBatch
 from sglang.srt.managers.schedule_policy import (
     AddReqResult,
@@ -36,6 +37,8 @@ NUM_ROWS = 4
 
 
 class _Req:
+    release_mm_prefix_hold = Req.release_mm_prefix_hold
+
     owner_list = None
 
     def __init__(self, holds_row, rid=None, input_len=0, prefix_len=0):
@@ -49,6 +52,8 @@ class _Req:
         self.cache_request_handle = None
         self.time_stats = SimpleNamespace(wait_queue_entry_time=0.0)
         self.kv = SimpleNamespace(holds_kv=holds_row)
+        self.multimodal_inputs = None
+        self.mm_prefix_hold = None
         self.beam_group = None
         self.token_indices_to_pool = None
 
