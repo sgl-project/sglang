@@ -80,8 +80,10 @@ def test_dense_wrapper_prepares_aliased_weights_before_capture(model):
     wrapper.prepare_before_cuda_graph_capture(None)
     fused = gdn._fused_in_proj_weight
     assert fused is not None
-    assert fused.shape == (16480, 5120)
-    assert gdn._fused_in_proj_min_tokens == 64
+    assert fused.shape == (16640, 5120)
+    assert gdn.in_proj_ba.weight.shape == (96, 5120)
+    assert torch.count_nonzero(fused[16480:]).item() == 0
+    assert gdn._fused_in_proj_min_tokens == 256
     assert gdn.in_proj_qkvz.weight.data_ptr() == fused.data_ptr()
     assert gdn.in_proj_ba.weight.data_ptr() == fused[16384:].data_ptr()
     torch.testing.assert_close(gdn.in_proj_qkvz.weight, qkvz, rtol=0, atol=0)
@@ -89,7 +91,10 @@ def test_dense_wrapper_prepares_aliased_weights_before_capture(model):
     wrapper.prepare_before_cuda_graph_capture(None)
     assert gdn._fused_in_proj_weight is fused
     gdn.in_proj_ba.weight.add_(0.125)
-    torch.testing.assert_close(fused[16384:], gdn.in_proj_ba.weight, rtol=0, atol=0)
+    torch.testing.assert_close(
+        fused[16384:16480], gdn.in_proj_ba.weight, rtol=0, atol=0
+    )
+    assert torch.count_nonzero(fused[16480:]).item() == 0
 
 
 def test_small_decode_batches_keep_separate_projections(model):
@@ -100,7 +105,7 @@ def test_small_decode_batches_keep_separate_projections(model):
         "bf16_gemm_dispatch",
         side_effect=AssertionError("unexpected packed GEMM"),
     ):
-        for rows in (1, 4, 8, 12, 63):
+        for rows in (1, 4, 8, 12, 128, 255):
             x = torch.randn(rows, 5120, dtype=torch.bfloat16, device="cuda")
             got = gdn._forward_input_proj(x)
             expected = (gdn.in_proj_qkvz(x)[0], gdn.in_proj_ba(x)[0])
@@ -108,7 +113,7 @@ def test_small_decode_batches_keep_separate_projections(model):
                 torch.testing.assert_close(actual, reference, rtol=0, atol=0)
 
 
-@pytest.mark.parametrize("rows", [64, 128, 512, 1024])
+@pytest.mark.parametrize("rows", [256, 384, 512, 1024])
 def test_packed_projection_graph_matches_bf16_reference(model, rows):
     wrapper, gdn = model
     wrapper.prepare_before_cuda_graph_capture(None)
@@ -122,6 +127,8 @@ def test_packed_projection_graph_matches_bf16_reference(model, rows):
     graph = torch.cuda.CUDAGraph()
     with torch.cuda.graph(graph):
         actual = gdn._forward_input_proj(x)
+    assert actual[1].is_contiguous()
+    assert actual[1].shape == (rows, 96)
     for _ in range(3):
         x.copy_(torch.randn_like(x))
         expected = (gdn.in_proj_qkvz(x)[0], gdn.in_proj_ba(x)[0])

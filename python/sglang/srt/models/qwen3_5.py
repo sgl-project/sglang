@@ -415,6 +415,7 @@ class Qwen3_5GatedDeltaNet(nn.Module):
         self._fused_in_proj_weight: Optional[torch.Tensor] = None
         self._fused_in_proj_qkvz_width = 0
         self._fused_in_proj_min_tokens = 0
+        self._fused_in_proj_ba_contiguous = False
         self._fused_in_proj_ba_width = 0
         self._fused_in_proj_scale: Optional[torch.Tensor] = None
         self._fused_in_proj_sources = None
@@ -724,7 +725,7 @@ class Qwen3_5GatedDeltaNet(nn.Module):
 
         return query, key, value, z, b, a
 
-    def finalize_fused_in_proj(self) -> None:
+    def finalize_fused_in_proj(self, *, output_alignment: int = 1) -> None:
         """Prepare one BF16 or FP8 GEMM for both input projections.
 
         BF16 parameters alias the packed rows. FP8 keeps the original layouts
@@ -759,10 +760,18 @@ class Qwen3_5GatedDeltaNet(nn.Module):
             # CPU offload stages registered parameters, but this derived cache
             # would remain on the host. Keep the separate-projection path.
             return
-        fused = torch.cat([qkvz.weight.data, ba.weight.data], dim=0).contiguous()
-        self._fused_in_proj_qkvz_width = qkvz.weight.shape[0]
-        qkvz.weight.data = fused[: self._fused_in_proj_qkvz_width]
-        ba.weight.data = fused[self._fused_in_proj_qkvz_width :]
+        qkvz_width, ba_width = qkvz.weight.shape[0], ba.weight.shape[0]
+        parts = [qkvz.weight.data, ba.weight.data]
+        padding = (-(qkvz_width + ba_width)) % output_alignment
+        if padding:
+            # Align activation rows for the packed GEMM and strided consumers.
+            # Padding is outside the parameter views and stays zero on updates.
+            parts.append(ba.weight.new_zeros((padding, ba.weight.shape[1])))
+        fused = torch.cat(parts, dim=0).contiguous()
+        self._fused_in_proj_qkvz_width = qkvz_width
+        self._fused_in_proj_ba_width = ba_width
+        qkvz.weight.data = fused[:qkvz_width]
+        ba.weight.data = fused[qkvz_width : qkvz_width + ba_width]
         self._fused_in_proj_weight = fused
 
     def _finalize_fused_fp8_in_proj(self) -> bool:
@@ -902,10 +911,12 @@ class Qwen3_5GatedDeltaNet(nn.Module):
             fused_out = bf16_gemm_dispatch(
                 hidden_states, self._fused_in_proj_weight, None
             )
-            return (
-                fused_out[:, : self._fused_in_proj_qkvz_width],
-                fused_out[:, self._fused_in_proj_qkvz_width :],
-            )
+            split = self._fused_in_proj_qkvz_width
+            ba_out = fused_out[:, split : split + self._fused_in_proj_ba_width]
+            if self._fused_in_proj_ba_contiguous:
+                # The prefill gate consumer should not walk activation-wide rows.
+                ba_out = ba_out.contiguous()
+            return fused_out[:, :split], ba_out
 
         if (
             _is_cpu
@@ -1896,9 +1907,12 @@ class Qwen3_5ForCausalLM(nn.Module):
                         hasattr(getattr(module, name, None), "mxfp4_preshuffle_tuned")
                         for name in _gdn_online_mxfp4
                     )
-                    module.finalize_fused_in_proj()
                     if cuda_27b:
-                        module._fused_in_proj_min_tokens = 64
+                        module.finalize_fused_in_proj(output_alignment=256)
+                        module._fused_in_proj_min_tokens = 256
+                        module._fused_in_proj_ba_contiguous = True
+                    else:
+                        module.finalize_fused_in_proj()
                     packed += int(module._fused_in_proj_weight is not None)
             logger.info(
                 "Packed BF16/FP8 GDN input projection enabled for %d layers", packed
