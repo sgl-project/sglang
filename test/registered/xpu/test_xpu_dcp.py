@@ -412,11 +412,11 @@ class TestXPUDCPStartupChecks(CustomTestCase):
         from sglang.srt.server_args import ServerArgs
 
         kwargs.setdefault("attention_backend", "intel_xpu")
+        kwargs.setdefault("tp_size", 2)
+        kwargs.setdefault("dcp_size", 2)
         server_args = ServerArgs(
             model_path=model_path,
             device="xpu",
-            tp_size=2,
-            dcp_size=2,
             mem_fraction_static=0.6,
             trust_remote_code=True,
             **kwargs,
@@ -524,6 +524,33 @@ class TestXPUDCPStartupChecks(CustomTestCase):
         self._assert_rejected(
             "DCP group's KV heads", model_path=DEFAULT_SMALL_MODEL_NAME_FOR_TEST
         )
+
+    def test_dcp_group_smaller_than_the_tp_group_is_admitted(self):
+        """tp == dcp is the only shape the rest of this class exercises.
+
+        A DCP group narrower than the TP group is the interesting one: it is what
+        makes attn_tp_size = tp_size // attn_cp_size differ from tp_size, and MLA
+        admits it at any width because the latent KV head is replicated per rank.
+        """
+        for tp_size, dcp_size in ((4, 2), (4, 4)):
+            with self.subTest(tp_size=tp_size, dcp_size=dcp_size):
+                args = self._build(
+                    model_path=DEFAULT_MLA_MODEL_NAME_FOR_TEST,
+                    tp_size=tp_size,
+                    dcp_size=dcp_size,
+                )
+                self.assertEqual(args.dcp_size, dcp_size)
+
+    def test_dcp_size_that_does_not_divide_tp_size_is_rejected(self):
+        # Both directions: dcp wider than tp, and a tp no dcp can tile.
+        for tp_size, dcp_size in ((2, 4), (3, 2)):
+            with self.subTest(tp_size=tp_size, dcp_size=dcp_size):
+                self._assert_rejected(
+                    "must divide",
+                    model_path=DEFAULT_MLA_MODEL_NAME_FOR_TEST,
+                    tp_size=tp_size,
+                    dcp_size=dcp_size,
+                )
 
 
 class TestXPUDCPBackendGates(CustomTestCase):
