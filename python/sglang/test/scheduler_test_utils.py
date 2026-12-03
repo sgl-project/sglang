@@ -17,6 +17,7 @@ from sglang.srt.managers.scheduler_components.request_list import (
     move,
 )
 from sglang.srt.managers.scheduler_components.request_retirer import RequestRetirer
+from sglang.srt.sampling.penalties import PenaltyStatePool
 
 if TYPE_CHECKING:
     from sglang.srt.managers.scheduler import Scheduler
@@ -33,6 +34,16 @@ class FakeReq(SimpleNamespace):
     # Req's exit_ledger fields.
     exit_via = None
     send_via = None
+    kv_sent_on_transfer_info = False
+
+
+def idle_penalty_state_pool() -> PenaltyStatePool:
+    return PenaltyStatePool(vocab_size=1, device="cpu")
+
+
+def idle_sampling_params_pool() -> SimpleNamespace:
+    """The release a scheduler's retirer calls, without a sampling table."""
+    return SimpleNamespace(release=idle_penalty_state_pool().free)
 
 
 def release_only_retirer(
@@ -46,6 +57,7 @@ def release_only_retirer(
         or SimpleNamespace(retire_group=lambda req: None),
         hisparse_coordinator=hisparse_coordinator,
         uocr_runtime=None,
+        sampling_params_pool=idle_sampling_params_pool(),
         send_abort_output=None,
         stream_output=None,
     )

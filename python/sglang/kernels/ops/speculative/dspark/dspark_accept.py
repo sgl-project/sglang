@@ -36,7 +36,9 @@ _SPLIT_ACCEPT = (
 _is_npu = is_npu()
 
 if _is_npu:
-    from sgl_kernel_npu.sample import chain_speculative_sampling_triton
+    from sgl_kernel_npu.operators.speculative import (
+        chain_speculative_sampling as chain_speculative_sampling_triton,
+    )
 else:
     from sglang.kernels.ops.speculative.reject_sampling import (
         chain_speculative_sampling_triton,
@@ -119,9 +121,7 @@ def _accept_sampling_core(
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     bs = candidates.shape[0]
     device = candidates.device
-    plain = (
-        not sampling_info.need_top_k_sampling and not sampling_info.need_top_p_sampling
-    )
+    plain = not sampling_info.facts.truncates
     if (
         _SPLIT_ACCEPT
         and plain
