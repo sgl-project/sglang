@@ -364,17 +364,8 @@ class HiDreamO1ImageDenoisingStage(DenoisingStage):
             "attention_mask": call_kwargs["attention_mask"],
             "image_grid": grid,
         }
-        if (
-            batch.is_warmup
-            and self.server_args.bcg_text_buckets
-            and not batch.extra.get("_hidream_bcg_lengths_warmed")
-        ):
-            batch.extra["_hidream_bcg_lengths_warmed"] = True
-            for text_len in self.server_args.resolved_bcg_text_buckets():
-                if runner.max_entries and len(runner.entries) >= runner.max_entries:
-                    break
-                if text_len != input_ids.size(-1):
-                    runner.capture(**self._graph_inputs_for_length(inputs, text_len))
+        if batch.is_warmup:
+            self._capture_text_lengths(runner, inputs, batch)
 
         entry = runner.entries.get(runner._signature(inputs))
         if (
@@ -393,6 +384,19 @@ class HiDreamO1ImageDenoisingStage(DenoisingStage):
             inputs["position_ids"] = entry.static_kwargs["position_ids"]
             inputs["attention_mask"] = entry.static_kwargs["attention_mask"]
         return runner(**inputs)
+
+    def _capture_text_lengths(self, runner, inputs: dict, batch: Req) -> None:
+        if not self.server_args.bcg_text_buckets or batch.extra.get(
+            "_hidream_bcg_lengths_warmed"
+        ):
+            return
+        batch.extra["_hidream_bcg_lengths_warmed"] = True
+        current_length = inputs["input_ids"].size(-1)
+        for length in self.server_args.resolved_bcg_text_buckets():
+            if runner.max_entries and len(runner.entries) >= runner.max_entries:
+                break
+            if length != current_length:
+                runner.capture(**self._graph_inputs_for_length(inputs, length))
 
     @staticmethod
     def _graph_inputs_for_length(inputs: dict, text_len: int) -> dict:
