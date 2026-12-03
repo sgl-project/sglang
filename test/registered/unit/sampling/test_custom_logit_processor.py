@@ -21,7 +21,7 @@ from sglang.srt.parser.inkling_tokenizer import (
 )
 from sglang.srt.sampling.custom_logit_processor import (
     NGRAM_OUTPUT_ONLY_KEY,
-    ROW_PREFIX_KEY,
+    UNCOMMITTED_OUTPUT_IDS_KEY,
     CustomLogitProcessor,
     DeepseekOCRNoRepeatNGramLogitProcessor,
     DeepSeekR1ThinkingBudgetLogitProcessor,
@@ -870,7 +870,7 @@ class TestNGramProcessorBatchEdits(CustomTestCase):
         self.assertTrue(torch.equal(result.cpu(), self._expected()))
 
 
-class TestRowPrefixReadsAsOutput(CustomTestCase):
+class TestUncommittedReadsAsOutput(CustomTestCase):
     """A verify row with a draft prefix reads as a request whose output holds it."""
 
     def _check(self, processor, params, prompt, output, prefixes, vocab):
@@ -882,7 +882,7 @@ class TestRowPrefixReadsAsOutput(CustomTestCase):
                         {
                             **params,
                             "__req__": _make_req(prompt, output),
-                            ROW_PREFIX_KEY: prefix,
+                            UNCOMMITTED_OUTPUT_IDS_KEY: prefix,
                         }
                     ],
                 )
@@ -928,7 +928,7 @@ class TestRowPrefixReadsAsOutput(CustomTestCase):
                     "max_page_tokens": 3,
                     "page_token_id": page,
                     "eos_token_id": 1,
-                    ROW_PREFIX_KEY: [page, 11],
+                    UNCOMMITTED_OUTPUT_IDS_KEY: [page, 11],
                 }
             ],
         )

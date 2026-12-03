@@ -176,7 +176,7 @@ class TestSamplingPipelineOrder(CustomTestCase):
         events = []
         logits = torch.zeros(2, 4)
         watermarked = torch.zeros(2, 4)
-        row_prefixes = [[], [0]]
+        uncommitted_output_ids = [[], [0]]
 
         def apply_watermark(logits, *, sampling_info, **kwargs):
             events.append("watermark")
@@ -209,7 +209,11 @@ class TestSamplingPipelineOrder(CustomTestCase):
                 side_effect=lambda t, info, **kwargs: events.append(
                     "custom "
                     + ("logits" if t is logits else "watermarked")
-                    + ("" if kwargs["row_prefixes"] is row_prefixes else " no prefix")
+                    + (
+                        ""
+                        if kwargs["uncommitted_output_ids"] is uncommitted_output_ids
+                        else " no prefix"
+                    )
                 ),
             ),
             patch(
@@ -229,7 +233,9 @@ class TestSamplingPipelineOrder(CustomTestCase):
                 SimpleNamespace(
                     next_token_logits=logits, gather_vocab_shard=lambda: logits
                 ),
-                host_tree=SimpleNamespace(row_prefixes=lambda pending: row_prefixes),
+                host_tree=SimpleNamespace(
+                    uncommitted_output_ids=lambda pending: uncommitted_output_ids
+                ),
                 barrier=None,
             )
 

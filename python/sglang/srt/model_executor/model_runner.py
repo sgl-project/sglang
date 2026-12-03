@@ -2295,14 +2295,14 @@ class ModelRunner:
         logits_output: LogitsProcessorOutput,
         forward_batch: ForwardBatch,
         *,
-        row_prefixes: Optional[List[List[int]]] = None,
+        uncommitted_output_ids: Optional[List[List[int]]] = None,
     ) -> torch.Tensor:
         """Sample and compute logprobs and update logits_output.
 
         Args:
             logits_output: The logits output from the model forward
             forward_batch: The forward batch that generates logits_output
-            row_prefixes: Per row, the custom logit processor's row prefix
+            uncommitted_output_ids: Per row, the output ids not yet in req.output_ids
 
         Returns:
             A list of next_token_ids
@@ -2314,7 +2314,7 @@ class ModelRunner:
         next_token_ids = self.sampling_pipeline.sample(
             logits_output,
             forward_batch,
-            row_prefixes=row_prefixes,
+            uncommitted_output_ids=uncommitted_output_ids,
             observer=self.sampling_observer,
             graph_token_ids=(
                 self.uocr_greedy_graph.recorded_ids(logits_output, forward_batch)
