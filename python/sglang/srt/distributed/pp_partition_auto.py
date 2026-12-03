@@ -638,7 +638,8 @@ def maybe_apply(
         get_model().load_format == "remote"
         and parse_connector_type(
             getattr(model_config, "model_weights", model_config.model_path)
-        ) == "redis"
+        )
+        == "redis"
     ):
         preflight = (
             "SGLANG_ENABLE_PP_PARTITION_AUTO cannot be used with "

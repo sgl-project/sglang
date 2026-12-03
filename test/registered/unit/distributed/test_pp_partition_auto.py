@@ -441,8 +441,12 @@ class TestMaybeApply(CustomTestCase):
     )
 
     def _run(
-        self, speed, cost_model="", pre_model_load_memory=80.0,
-        model_config=None, **server_args_fields
+        self,
+        speed,
+        cost_model="",
+        pre_model_load_memory=80.0,
+        model_config=None,
+        **server_args_fields,
     ):
         hybrid = SimpleNamespace(
             full_attention_layer_ids=[3, 7],
@@ -548,18 +552,23 @@ class TestMaybeApply(CustomTestCase):
                 ),
             ):
                 self._run(
-                    "1.0,1.3", load_format=load_format,
+                    "1.0,1.3",
+                    load_format=load_format,
                     model_config=SimpleNamespace(**(vars(self.CONFIG) | paths)),
                 )
             resolve.assert_not_called()
 
     def test_remote_filesystem_loaders_are_allowed(self):
-        for url in ("s3://bucket/model", "az://container/model",
-                    "https://account.blob.core.windows.net/container/model"):
+        for url in (
+            "s3://bucket/model",
+            "az://container/model",
+            "https://account.blob.core.windows.net/container/model",
+        ):
             with self.subTest(url=url), envs.SGLANG_PP_LAYER_PARTITION.override(None):
                 self.assertEqual(
                     self._run(
-                        "1.0,1.3", load_format="remote",
+                        "1.0,1.3",
+                        load_format="remote",
                         model_config=SimpleNamespace(
                             **(vars(self.CONFIG) | {"model_weights": url})
                         ),
@@ -582,15 +591,19 @@ class TestMaybeApply(CustomTestCase):
         with (
             envs.SGLANG_ENABLE_PP_PARTITION_AUTO.override(True),
             envs.SGLANG_PP_LAYER_PARTITION.override(None),
-            published_topology(role="scheduler", pp_size=1, disaggregation_mode="decode"),
+            published_topology(
+                role="scheduler", pp_size=1, disaggregation_mode="decode"
+            ),
             patch(
                 "sglang.srt.distributed.parallel_state.get_world_group",
                 side_effect=AssertionError("no collective for non-PP decode"),
             ),
         ):
             ppa.maybe_apply(
-                model_config=self.CONFIG, is_draft_worker=False,
-                mem_fraction_static=0.8, pre_model_load_memory=80.0,
+                model_config=self.CONFIG,
+                is_draft_worker=False,
+                mem_fraction_static=0.8,
+                pre_model_load_memory=80.0,
             )
             self.assertIsNone(envs.SGLANG_PP_LAYER_PARTITION.get())
 
