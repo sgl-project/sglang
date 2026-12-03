@@ -84,11 +84,8 @@ def _pack_q_fp4_head_gate_block(
     # HB of a token's heads, as quantize_fp4_indexer_row quantizes each of them; the
     # scale tile spans 64 heads and AITER reads the unused slots, which get 0
     h = g * HB + tl.arange(0, HB)
-    live = h < HEADS
     values = tl.load(
         Q + (t * HEADS + h)[:, None] * 128 + tl.arange(0, 128)[None, :],
-        mask=live[:, None],
-        other=0.0,
     ).to(tl.float32)
     groups = tl.reshape(values, (HB, 4, 32))
     amax = tl.max(tl.abs(groups), axis=2)
@@ -101,19 +98,31 @@ def _pack_q_fp4_head_gate_block(
     tl.store(
         QP + (t * HEADS + h)[:, None] * 64 + tl.arange(0, 64)[None, :],
         tl.reshape(packed, (HB, 64)),
-        mask=live[:, None],
     )
     chunks = tl.arange(0, 4)
     tl.store(
         QS + t * 256 + chunks[None, :] * 64 + (h % 16 * 4 + h // 16)[:, None],
-        tl.where(live[:, None], exp, 0).to(tl.uint8),
+        exp.to(tl.uint8),
     )
+    # Real-head programs also zero the unused 16-head scale tiles so no padding-only
+    # programs are launched.
+    if HEADS == 32:
+        tl.store(
+            QS + t * 256 + chunks[None, :] * 64 + (h % 16 * 4 + h // 16 + 2)[:, None],
+            tl.zeros((HB, 4), dtype=tl.uint8),
+        )
+    elif HEADS < 64:
+        if g < (16 // HB):
+            pad_h = g * HB + tl.arange(0, HB)
+            for pad_tile in tl.static_range(HEADS // 16, 4):
+                tl.store(
+                    QS + t * 256 + chunks[None, :] * 64 + (pad_h * 4 + pad_tile)[:, None],
+                    tl.zeros((HB, 4), dtype=tl.uint8),
+                )
     # the FP8 path's BF16 rounding point of the gate, without a query scale
-    gate = tl.load(G + t * GATE_STRIDE + h, mask=live, other=0.0).to(tl.float32)
+    gate = tl.load(G + t * GATE_STRIDE + h).to(tl.float32)
     gate = (gate * GATE_SCALE).to(tl.bfloat16).to(tl.float32)
-    tl.store(
-        W + t * HEADS + h, (gate * SOFTMAX_SCALE).to(W.dtype.element_ty), mask=live
-    )
+    tl.store(W + t * HEADS + h, (gate * SOFTMAX_SCALE).to(W.dtype.element_ty))
 
 
 @triton.jit
@@ -185,7 +194,7 @@ def indexer_q_fp4_head_gate(
     weights = torch.empty((tokens, heads, 1), dtype=weights_dtype, device=query.device)
     if tokens:
         hb = _Q_HEADS_PER_PROGRAM
-        _q_fp4_head_gate_kernel[(tokens, 64 // hb)](
+        _q_fp4_head_gate_kernel[(tokens, heads // hb)](
             query,
             gate,
             payload,
@@ -240,6 +249,7 @@ def _fp4_k_norm_store_and_q_head_gate_kernel(
     Q_TOKENS,
     K_TOKENS,
     K_STRIDE: tl.constexpr,
+    LOC_STRIDE,
     KN_EPS,
     HEADS: tl.constexpr,
     GATE_STRIDE: tl.constexpr,
@@ -247,6 +257,8 @@ def _fp4_k_norm_store_and_q_head_gate_kernel(
     SOFTMAX_SCALE: tl.constexpr,
     HB: tl.constexpr,
     Q_GROUPS: tl.constexpr,
+    K_DCP_RANK: tl.constexpr,
+    K_DCP_WORLD_SIZE: tl.constexpr,
     MLA_Q,
     MLA_S,
     MLA_ROPE,
@@ -267,7 +279,7 @@ def _fp4_k_norm_store_and_q_head_gate_kernel(
         if g > Q_GROUPS:
             if t >= K_TOKENS:
                 return
-            loc = tl.load(LOC + t).to(tl.int64)
+            loc = tl.load(LOC + t * LOC_STRIDE).to(tl.int64)
             # slot 0 is the pool's reserved padding row
             if loc <= 0:
                 return
@@ -292,9 +304,13 @@ def _fp4_k_norm_store_and_q_head_gate_kernel(
     if g == Q_GROUPS:
         if t >= K_TOKENS:
             return
-        loc = tl.load(LOC + t).to(tl.int64)
+        loc = tl.load(LOC + t * LOC_STRIDE).to(tl.int64)
         if loc < 0:
             return
+        if K_DCP_WORLD_SIZE > 1:
+            if loc % K_DCP_WORLD_SIZE != K_DCP_RANK:
+                return
+            loc = loc // K_DCP_WORLD_SIZE
         cols = tl.arange(0, 128)
         # 2D [1, 128] axis=1 reduction matches Fp32LayerNormHip / layernorm_gated tree order.
         x = tl.load(K + t * K_STRIDE + cols[None, :]).to(tl.float32)
@@ -360,7 +376,7 @@ def _check_front_tensors(key, norm, loc, k_payload, k_scale, query, gate) -> Non
     )
     assert key.dtype == query.dtype == gate.dtype == torch.bfloat16
     assert key.ndim == 2 and key.shape[-1] == HEAD_DIM and key.stride(-1) == 1
-    assert loc.ndim == 1 and loc.is_contiguous()
+    assert loc.ndim == 1
     assert loc.dtype in (torch.int32, torch.int64)
     assert k_payload.dtype == k_scale.dtype == torch.uint8
     assert k_payload.is_contiguous() and k_scale.is_contiguous()
@@ -368,6 +384,47 @@ def _check_front_tensors(key, norm, loc, k_payload, k_scale, query, gate) -> Non
     assert k_scale.shape[1:] == (SCALE_PAGE_BYTES,)
     assert query.ndim == 3 and query.shape[-1] == HEAD_DIM and query.is_contiguous()
     assert gate.shape == query.shape[:2] and gate.stride(-1) == 1
+
+
+def front_operands_covered(
+    *,
+    key: torch.Tensor,
+    norm_weight: torch.Tensor,
+    norm_bias: Optional[torch.Tensor],
+    k_payload: torch.Tensor,
+    k_scale: torch.Tensor,
+    loc: torch.Tensor,
+    query: torch.Tensor,
+    gate: torch.Tensor,
+) -> bool:
+    """Full operand coverage check for indexer_fp4_front_prenorm."""
+    if query.ndim != 3 or key.ndim != 2 or loc.ndim != 1 or gate.ndim != 2:
+        return False
+    heads = query.shape[1]
+    if not front_covered(heads, norm_weight, norm_bias):
+        return False
+    device = query.device
+    return (
+        query.is_cuda
+        and all(
+            t.device == device
+            for t in (key, norm_weight, norm_bias, loc, k_payload, k_scale, gate)
+        )
+        and key.dtype == query.dtype == gate.dtype == torch.bfloat16
+        and key.shape[-1] == HEAD_DIM
+        and key.stride(-1) == 1
+        and loc.dtype in (torch.int32, torch.int64)
+        and k_payload.dtype == k_scale.dtype == torch.uint8
+        and k_payload.is_contiguous()
+        and k_scale.is_contiguous()
+        and k_payload.shape[0] == k_scale.shape[0]
+        and k_payload.shape[1:] == (PAYLOAD_PAGE_BYTES,)
+        and k_scale.shape[1:] == (SCALE_PAGE_BYTES,)
+        and query.shape[-1] == HEAD_DIM
+        and query.is_contiguous()
+        and gate.shape == query.shape[:2]
+        and gate.stride(-1) == 1
+    )
 
 
 class _FrontMlaArgs(NamedTuple):
@@ -428,6 +485,8 @@ def indexer_fp4_front_prenorm(
     query: torch.Tensor,
     gate: torch.Tensor,
     softmax_scale: float,
+    k_dcp_world_size: int = 1,
+    k_dcp_rank: int = 0,
     mla_rows: Optional[Fp8DsMlaRows] = None,
     mla_kv_buffer: Optional[torch.Tensor] = None,
     mla_scale_ue8m0: bool = False,
@@ -448,6 +507,10 @@ def indexer_fp4_front_prenorm(
     _check_front_tensors(
         key, (norm_weight, norm_bias), loc, k_payload, k_scale, query, gate
     )
+    if k_dcp_world_size < 1 or not (0 <= k_dcp_rank < k_dcp_world_size):
+        raise ValueError(
+            f"invalid k_dcp rank/world: rank={k_dcp_rank}, world={k_dcp_world_size}"
+        )
     device = query.device
     q_payload = torch.empty(
         (tokens, heads, HEAD_DIM // 2), dtype=torch.uint8, device=device
@@ -455,14 +518,14 @@ def indexer_fp4_front_prenorm(
     q_scale = torch.empty((tokens, 1, 4, 16, 4), dtype=torch.uint8, device=device)
     weights = torch.empty((tokens, heads, 1), dtype=torch.float32, device=device)
     k_tokens = min(key.shape[0], loc.shape[0])
-    fuse_mla = mla_rows if k_tokens == loc.shape[0] else None
+    fuse_mla = mla_rows if (k_tokens == loc.shape[0] and k_dcp_world_size == 1) else None
     mla = _front_mla_args(key, k_tokens, fuse_mla, mla_kv_buffer)
     mla_blocks = mla.nope // 128
     rows = max(tokens, k_tokens)
     if rows:
         fp8 = torch.finfo(torch.float8_e4m3fn)
         hb = _FRONT_Q_HEADS_PER_PROGRAM
-        q_groups = 64 // hb
+        q_groups = heads // hb
         grid_y = q_groups + ((2 + mla_blocks if mla_blocks else 1) if k_tokens else 0)
         _fp4_k_norm_store_and_q_head_gate_kernel[(rows, grid_y)](
             key,
@@ -479,6 +542,7 @@ def indexer_fp4_front_prenorm(
             tokens,
             k_tokens,
             key.stride(0),
+            loc.stride(0),
             float(norm_eps),
             heads,
             gate.stride(0),
@@ -486,6 +550,8 @@ def indexer_fp4_front_prenorm(
             softmax_scale,
             hb,
             q_groups,
+            k_dcp_rank,
+            k_dcp_world_size,
             *mla.tensors,
             MLA_ROW_BYTES=mla.row_bytes,
             MLA_NOPE_BLOCKS=mla_blocks,
@@ -495,7 +561,7 @@ def indexer_fp4_front_prenorm(
             MLA_SCALE_UE8M0=mla_scale_ue8m0,
             num_warps=1,
         )
-    if fuse_mla is not None:
+    if fuse_mla is not None and (k_tokens == 0 or mla_blocks > 0):
         fuse_mla.stored = True
     return Fp4IndexQuery(q_payload, q_scale), weights
 

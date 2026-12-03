@@ -485,9 +485,10 @@ def fp4_index_front_prenorm(
     query: torch.Tensor,
     gate: torch.Tensor,
     mla_rows: Optional[Fp8DsMlaRows] = None,
-) -> Tuple[Any, torch.Tensor]:
+) -> Optional[Tuple[Any, torch.Tensor]]:
     """Fused k_norm + FP4 index-K store + FP4 indexer Q/gate pack in one launch,
-    and the MLA KV store of ``mla_rows`` where the pool takes it there."""
+    and the MLA KV store of ``mla_rows`` where the pool takes it there, or None
+    if the runtime operands fall outside the fused kernel's layout contract."""
     from sglang.kernels.ops.attention.dsa import fp4_index_hip
     from sglang.srt.layers.attention.dsa.dsa_indexer import _index_k_dcp
     from sglang.srt.model_executor.forward_context import get_token_to_kv_pool
@@ -495,15 +496,23 @@ def fp4_index_front_prenorm(
     pool = get_token_to_kv_pool()
     out_loc = forward_batch.out_cache_loc
     dcp_size, dcp_rank = _index_k_dcp()
-    if dcp_size > 1:
-        out_loc = dcp_local_store_loc(
-            forward_batch, layer_id, out_loc, dcp_size, dcp_rank
-        )
     mla_kv = None
     if mla_rows is not None and dcp_size == 1:
         mla_kv = _fp8_ds_mla_layer_buffer(pool, layer_id, mla_rows)
     kn = indexer.k_norm
     k_payload, k_scale = pool.get_index_k_fp4_buffers(layer_id)
+    q_3d = query.view(-1, indexer.n_heads, indexer.head_dim)
+    if not fp4_index_hip.front_operands_covered(
+        key=key,
+        norm_weight=kn.weight,
+        norm_bias=kn.bias,
+        k_payload=k_payload,
+        k_scale=k_scale,
+        loc=out_loc,
+        query=q_3d,
+        gate=gate,
+    ):
+        return None
     return fp4_index_hip.indexer_fp4_front_prenorm(
         key=key,
         norm_weight=kn.weight,
@@ -511,10 +520,12 @@ def fp4_index_front_prenorm(
         norm_eps=kn.variance_epsilon,
         k_payload=k_payload,
         k_scale=k_scale,
-        loc=out_loc.contiguous(),
-        query=query.view(-1, indexer.n_heads, indexer.head_dim),
+        loc=out_loc,
+        query=q_3d,
         gate=gate,
         softmax_scale=indexer.softmax_scale,
+        k_dcp_world_size=dcp_size,
+        k_dcp_rank=dcp_rank,
         mla_rows=mla_rows if mla_kv is not None else None,
         mla_kv_buffer=mla_kv[0] if mla_kv is not None else None,
         mla_scale_ue8m0=mla_kv is not None and mla_kv[1],
@@ -542,8 +553,9 @@ def fp4_request_rows(
     return tables, starts
 
 
-# Rows the gfx950 FP4 decode top-k takes: one or two 8-row verify requests.
-_FP4_TOPK_MAX_ROWS = 16
+# Rows the gfx950 FP4 decode top-k takes: up to four 8-row verify requests (c1/c4).
+_FP4_TOPK_MAX_ROWS = 32
+_FP4_TOPK_MAX_EXTRA_STREAMS = 4
 
 
 class Fp4TopkWorkspace(msgspec.Struct, frozen=True):
@@ -556,6 +568,8 @@ class Fp4TopkWorkspace(msgspec.Struct, frozen=True):
     cand_val: torch.Tensor
     # the gfx950 FP4 scorer's histograms, None where it does not run
     scored_ghist: Optional[torch.Tensor] = None
+    # Recorded after zero-initialization so another stream waits before first use.
+    ready_event: Optional[Any] = None
 
 
 class Fp4TopkLanes(msgspec.Struct):
@@ -572,6 +586,7 @@ class Fp4TopkLanes(msgspec.Struct):
     # the eager one and the graphs' capture stream
     reserved: List[Fp4TopkWorkspace] = msgspec.field(default_factory=list)
     by_stream: Dict[int, Fp4TopkWorkspace] = msgspec.field(default_factory=dict)
+    extra_allocated: int = 0
 
     def workspace(self) -> Optional[Fp4TopkWorkspace]:
         """The current stream's workspace; None while capturing on a stream that
@@ -581,12 +596,20 @@ class Fp4TopkLanes(msgspec.Struct):
         if workspace is None:
             if self.reserved:
                 workspace = self.reserved.pop(0)
+                ready_event = getattr(workspace, "ready_event", None)
+                if ready_event is not None and not capturing:
+                    torch.cuda.current_stream(self.device).wait_event(
+                        ready_event
+                    )
             elif capturing:
+                return None
+            elif self.extra_allocated >= _FP4_TOPK_MAX_EXTRA_STREAMS:
                 return None
             else:
                 workspace = _new_fp4_topk_workspace(
                     self.device, self.max_cols, self.scored
                 )
+                self.extra_allocated += 1
                 logger.info(
                     "DSA indexer: gfx950 FP4 top-k workspace for stream %x", stream
                 )
@@ -607,20 +630,28 @@ def _new_fp4_topk_workspace(
 
     rows = _FP4_TOPK_MAX_ROWS
     cand_cols = max(max_cols, hip_topk.TOPK)
+    ghist = torch.zeros(
+        (rows, hip_topk.hist_stride()), dtype=torch.int32, device=device
+    )
+    cursor = torch.zeros((rows, 32), dtype=torch.int32, device=device)
+    cand_idx = torch.empty((rows, cand_cols), dtype=torch.int32, device=device)
+    cand_val = torch.empty((rows, cand_cols), dtype=torch.float32, device=device)
+    scored_ghist = (
+        torch.zeros((rows, hip_logits.hist_stride()), dtype=torch.int32, device=device)
+        if scored
+        else None
+    )
+    ready_event = None
+    if torch.cuda.is_available() and not torch.cuda.is_current_stream_capturing():
+        ready_event = torch.cuda.Event()
+        ready_event.record(torch.cuda.current_stream(device))
     return Fp4TopkWorkspace(
-        ghist=torch.zeros(
-            (rows, hip_topk.hist_stride()), dtype=torch.int32, device=device
-        ),
-        cursor=torch.zeros((rows, 32), dtype=torch.int32, device=device),
-        cand_idx=torch.empty((rows, cand_cols), dtype=torch.int32, device=device),
-        cand_val=torch.empty((rows, cand_cols), dtype=torch.float32, device=device),
-        scored_ghist=(
-            torch.zeros(
-                (rows, hip_logits.hist_stride()), dtype=torch.int32, device=device
-            )
-            if scored
-            else None
-        ),
+        ghist=ghist,
+        cursor=cursor,
+        cand_idx=cand_idx,
+        cand_val=cand_val,
+        scored_ghist=scored_ghist,
+        ready_event=ready_event,
     )
 
 
@@ -642,7 +673,11 @@ def fp4_topk_lanes(indexer, config) -> Optional[Fp4TopkLanes]:
     # fp4_decode_topk serves only the FP4 indexer's DCP1 decode / verify top-k
     if not (indexer.fp4_index_k and get_parallel().attn_dcp_size == 1):
         return None
-    if not (supported_hardware() and indexer.index_topk == hip_topk.TOPK):
+    if not envs.SGLANG_DSA_FUSE_TOPK.get():
+        return None
+    if not (
+        supported_hardware() and getattr(indexer, "index_topk", None) == hip_topk.TOPK
+    ):
         return None
     if loader.topk_module_or_none() is None:
         return None
@@ -705,7 +740,13 @@ def _fp4_topk_page_table_1(
 
 
 def fp4_decode_topk(
-    indexer, forward_batch, metadata, logits: torch.Tensor, row_ends: torch.Tensor
+    indexer,
+    forward_batch,
+    metadata,
+    logits: torch.Tensor,
+    row_ends: torch.Tensor,
+    *,
+    out: Optional[torch.Tensor] = None,
 ) -> Optional[torch.Tensor]:
     """metadata.topk_transform's slots for a DCP1 decode / verify batch from the
     gfx950 histogram and selection launches instead of the legacy fused kernel's
@@ -719,6 +760,7 @@ def fp4_decode_topk(
     workspace = indexer._fp4_topk.workspace()
     if workspace is None:
         return None
+    kwargs = {"out": out} if out is not None else {}
     return hip_topk.topk_from_logits(
         logits,
         row_ends,
@@ -728,7 +770,8 @@ def fp4_decode_topk(
         workspace.cand_idx,
         workspace.cand_val,
         # 512 blocks either way; 64 a row measured faster at 8 rows
-        64 if rows <= 8 else 32,
+        64 if rows <= 8 else (32 if rows <= 16 else 16),
+        **kwargs,
     )
 
 
@@ -743,9 +786,12 @@ def fp4_decode_scored_topk(
     query_starts: torch.Tensor,
     row_ends: torch.Tensor,
     width: int,
+    *,
+    out: Optional[torch.Tensor] = None,
 ) -> Optional[torch.Tensor]:
-    """metadata.topk_transform's slots for one or two 8-row verify requests of
-    the query geometry the gfx950 FP4 scorer takes, from that scorer and the
+    """metadata.topk_transform's slots for c1/c4 decode (1/2/4 x 1) and verify
+    (1/2/4 x 8) requests of the query geometry the gfx950 FP4 scorer takes, from
+    that scorer and the
     top-k on its histogram, in place of FlyDSL's logits and fp4_decode_topk; or
     None where those run."""
     from sglang.kernels.ops.attention.dsa.hip_gfx950 import fp4_logits as hip_logits
@@ -756,9 +802,8 @@ def fp4_decode_scored_topk(
     # the histogram counts the scores before _mask_init_and_local_tokens
     if indexer.num_init_tokens or indexer.num_local_tokens:
         return None
-    # faster than FlyDSL's row-group kernel only for 8-row requests
     rows, seqs = query.shape[0], request_tables.shape[0]
-    if seqs not in (1, 2) or rows != hip_logits.MAX_ROWS_PER_SEQ * seqs:
+    if seqs not in (1, 2, 4) or rows not in (seqs, hip_logits.MAX_ROWS_PER_SEQ * seqs):
         return None
     if not hip_logits.takes(query, weights):
         return None
@@ -768,6 +813,7 @@ def fp4_decode_scored_topk(
     workspace = lanes.workspace()
     if workspace is None:
         return None
+    kwargs = {"out": out} if out is not None else {}
     return hip_logits.fp4_paged_mqa_topk(
         query,
         weights,
@@ -781,6 +827,7 @@ def fp4_decode_scored_topk(
         workspace.cursor,
         workspace.cand_idx,
         workspace.cand_val,
+        **kwargs,
     )
 
 
@@ -815,9 +862,6 @@ def fp4_topk_paged(
     q_offset = sum(metadata.get_dsa_extend_len_cpu())
     B = metadata.get_seqlens_int32().shape[0]
     next_n = max(q_offset // B if B > 0 else 1, 1)
-    request_tables, query_starts = fp4_request_rows(
-        forward_batch, layer_id, block_tables, q_offset, next_n
-    )
     buffers = pool.get_index_k_fp4_buffers(layer_id)
     width = block_tables.shape[1] * page_size
     if not dsa_shards_index_k():
@@ -832,6 +876,25 @@ def fp4_topk_paged(
         row_ends = seqlens_32.view(-1)[:q_offset]
         q_slice = query[:q_offset]
         w_slice = weights[:q_offset].squeeze(-1)
+        padded_out = None
+        if q_offset < total_rows:
+            padded_out = torch.empty(
+                (total_rows, indexer.index_topk),
+                dtype=torch.int32,
+                device=weights.device,
+            )
+            padded_out[q_offset:].fill_(-1)
+        out_slice = padded_out[:q_offset] if padded_out is not None else None
+        # Custom scorer accepts strided request_tables directly, avoiding the
+        # dense copy that FlyDSL needs.
+        strided_tables = block_tables[:q_offset:next_n]
+        query_starts_fast = _fp4_query_starts.get(
+            key=(forward_batch, q_offset, next_n, False),
+            layer_id=layer_id,
+            compute=lambda: torch.arange(
+                0, q_offset + 1, next_n, dtype=torch.int32, device=block_tables.device
+            ),
+        )
         topk_result = fp4_decode_scored_topk(
             indexer,
             forward_batch,
@@ -839,12 +902,16 @@ def fp4_topk_paged(
             q_slice,
             w_slice,
             buffers,
-            request_tables,
-            query_starts,
+            strided_tables,
+            query_starts_fast,
             row_ends,
             width,
+            out=out_slice,
         )
         if topk_result is None:
+            request_tables, query_starts = fp4_request_rows(
+                forward_batch, layer_id, block_tables, q_offset, next_n
+            )
             logits = fp4_index_hip.fp4_paged_mqa_logits(
                 q_slice,
                 w_slice,
@@ -856,15 +923,23 @@ def fp4_topk_paged(
             )
             logits = indexer._mask_init_and_local_tokens(logits, row_ends)
             topk_result = fp4_decode_topk(
-                indexer, forward_batch, metadata, logits, row_ends
+                indexer,
+                forward_batch,
+                metadata,
+                logits,
+                row_ends,
+                out=out_slice,
             )
             if topk_result is None:
                 topk_result = metadata.topk_transform(logits, indexer.index_topk)
-        if q_offset < total_rows:
-            padded = topk_result.new_full((total_rows, topk_result.shape[1]), -1)
-            padded[:q_offset] = topk_result
-            return padded
+        if padded_out is not None:
+            if topk_result is not out_slice:
+                padded_out[:q_offset] = topk_result
+            return padded_out
         return topk_result
+    request_tables, query_starts = fp4_request_rows(
+        forward_batch, layer_id, block_tables, q_offset, next_n
+    )
     # this rank's share of each row's length, built with the metadata
     local_lens = metadata.paged_mqa_ctx_lens_2d.view(-1)[:q_offset]
     logits = fp4_index_hip.fp4_paged_mqa_logits(

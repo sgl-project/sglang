@@ -1,7 +1,8 @@
 """Top-2048 + page-table transform of DSA index logits (gfx950): the rows'
 histograms, then the selection from them, without a memset.
 
-Covers fp32 [rows, width] logits from any scorer, row r mapped through
+Covers finite and +/-inf fp32 [rows, width] logits from any scorer (NaN
+ordering is unspecified), row r mapped through
 page-table row r, blocks_per_row blocks a row. Rows up to 2048 long emit
 positions 0..len-1, longer rows the exact top-2048 set: every key above the
 2048th largest value and as many of the keys equal to it as fill the row,
@@ -12,6 +13,8 @@ read. Either view may be strided and the logits need no alignment.
 """
 
 from __future__ import annotations
+
+from typing import Optional
 
 import torch
 
@@ -30,6 +33,7 @@ def topk_from_logits(
     cand_val: torch.Tensor,
     blocks_per_row: int,
     page_size: int = 1,
+    out: Optional[torch.Tensor] = None,
 ) -> torch.Tensor:
     """[rows, 2048] int32 slots. ghist [>=rows, hist_stride()] and cursor
     [>=rows, 32] int32 must be zero on entry and are left zero. cand_idx int32
@@ -37,7 +41,20 @@ def topk_from_logits(
     max(row_width, 2048): a threshold bin may hold every key of a row."""
     loader.require_gfx950()
     rows = logits.shape[0]
-    out = torch.empty((rows, TOPK), dtype=torch.int32, device=logits.device)
+    if out is None:
+        out = torch.empty((rows, TOPK), dtype=torch.int32, device=logits.device)
+    else:
+        if (
+            out.ndim != 2
+            or out.shape[0] < rows
+            or out.shape[1] != TOPK
+            or out.dtype != torch.int32
+            or out.device != logits.device
+            or not out.is_contiguous()
+        ):
+            raise ValueError(
+                f"out must be contiguous int32 [>={rows}, {TOPK}] on {logits.device}"
+            )
     if rows == 0:
         return out
     loader.topk_module().topk_from_logits(

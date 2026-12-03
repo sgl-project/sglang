@@ -102,7 +102,7 @@ class RocmNoPEPrologue:
             device=key.device,
             static_ok=self._fp4_front_static_ok,
         ):
-            return dsa_indexer_hip.fp4_index_front_prenorm(
+            fused = dsa_indexer_hip.fp4_index_front_prenorm(
                 indexer=indexer,
                 forward_batch=forward_batch,
                 layer_id=layer_id,
@@ -111,6 +111,8 @@ class RocmNoPEPrologue:
                 gate=gate,
                 mla_rows=mla_rows,
             )
+            if fused is not None:
+                return fused
         if fuse_k_norm:
             # key is k_norm's input; the fused store applies k_norm
             dsa_indexer_hip.store_index_k_prenorm(indexer, forward_batch, layer_id, key)

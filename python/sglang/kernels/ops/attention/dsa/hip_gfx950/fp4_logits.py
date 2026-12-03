@@ -1,6 +1,7 @@
 """Top-2048 + page-table transform of the FP4 DSA indexer's paged MQA logits
-(gfx950), in two launches: fp4_mqa_logits.cuh scores the keys and bins the
-scores, then topk_transform.cuh selects from that histogram.
+(gfx950), in two launches (or one mapping launch when row_cap <= 2048):
+fp4_mqa_logits.cuh scores the keys and bins the scores, then topk_transform.cuh
+selects from that histogram in one scatter+last-arriver refine launch.
 
 The logits are bit-identical to AITER FlyDSL's pa_mqa_logits_fp4_rowgroup, and
 the selection follows topk_from_logits (topk.py): rows up to 2048 long emit
@@ -10,7 +11,7 @@ page_table_1, padded with -1 and unsorted.
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Optional
 
 import torch
 
@@ -67,6 +68,7 @@ def fp4_paged_mqa_topk(
     cursor: torch.Tensor,
     cand_idx: torch.Tensor,
     cand_val: torch.Tensor,
+    out: Optional[torch.Tensor] = None,
 ) -> torch.Tensor:
     """[rows, 2048] int32 page_table_1 slots of each row's top-2048 keys.
 
@@ -81,10 +83,26 @@ def fp4_paged_mqa_topk(
     """
     loader.require_gfx950()
     rows = query.shape[0]
-    out = torch.empty((rows, TOPK), dtype=torch.int32, device=payload.device)
+    dev = payload.device
+    if out is None:
+        out = torch.empty((rows, TOPK), dtype=torch.int32, device=dev)
+    else:
+        if (
+            out.ndim != 2
+            or out.shape[0] < rows
+            or out.shape[1] != TOPK
+            or out.dtype != torch.int32
+            or out.device != dev
+            or not out.is_contiguous()
+        ):
+            raise ValueError(
+                f"out must be contiguous int32 [>={rows}, {TOPK}] on {dev}"
+            )
     if rows == 0:
         return out
     seqs = block_tables.shape[0]
+    if seqs <= 0:
+        raise ValueError(f"{rows} rows over {seqs} requests: need positive request count")
     rows_per_seq = rows // seqs
     if rows_per_seq * seqs != rows or rows_per_seq > MAX_ROWS_PER_SEQ:
         raise ValueError(
@@ -92,7 +110,6 @@ def fp4_paged_mqa_topk(
         )
     row_cap = min(max_seq_len, page_table_1.shape[1])
     min_cap = max(row_cap, TOPK)
-    dev = payload.device
     cursor_slice = cursor[:rows]
     cand_idx_slice = cand_idx[:rows]
     cand_val_slice = cand_val[:rows]
@@ -130,27 +147,31 @@ def fp4_paged_mqa_topk(
         raise ValueError(
             f"invalid page_table_1 or selection scratch for {rows} rows (need cap >= {min_cap})"
         )
+    fp4_mod = loader.fp4_logits_module()
+    tk_mod = loader.topk_module(loader.FP4_LOGITS_HIST_BITS)
     logits = torch.empty(
         (rows, max_seq_len), dtype=torch.float32, device=payload.device
     )
-    loader.fp4_logits_module().fp4_logits_hist(
-        query.payload,
-        query.scale.view(rows, -1),
-        weights,
-        payload,
-        scale,
-        block_tables,
-        query_start_loc,
-        row_ends,
-        logits,
-        ghist[:rows],
-        # the top-k reads a row up to its page_table_1 width (not its row stride),
-        # and the histogram must count exactly the keys it reads
-        row_cap,
-        rows_per_seq,
-        max(1, SCORER_BLOCKS // seqs),
-    )
-    loader.topk_module(loader.FP4_LOGITS_HIST_BITS).topk_transform(
+    if row_cap > TOPK:
+        fp4_mod.fp4_logits_hist(
+            query.payload,
+            query.scale.view(rows, -1),
+            weights,
+            payload,
+            scale,
+            block_tables,
+            query_start_loc,
+            row_ends,
+            logits,
+            ghist[:rows],
+            # the top-k reads a row up to its page_table_1 width (not its row stride),
+            # and the histogram must count exactly the keys it reads
+            row_cap,
+            rows_per_seq,
+            max(1, SCORER_BLOCKS // seqs),
+        )
+    topk_blocks = 64 if rows <= 8 else (32 if rows <= 16 else 16)
+    tk_mod.topk_transform(
         logits,
         row_ends,
         page_table_1,
@@ -159,7 +180,7 @@ def fp4_paged_mqa_topk(
         cursor_slice,
         cand_idx_slice,
         cand_val_slice,
-        TOPK_BLOCKS_PER_ROW,
+        topk_blocks,
         1,
     )
     return out

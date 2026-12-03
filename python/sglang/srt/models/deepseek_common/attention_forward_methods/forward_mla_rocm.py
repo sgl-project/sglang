@@ -936,18 +936,23 @@ class DeepseekMLARocmForwardMixin:
                 and q_lora is not None
                 and not q_replicate_active
             ):
+                k_nope_2d = k_nope
                 current_stream = torch.cuda.current_stream()
                 self.alt_stream.wait_stream(current_stream)
                 with torch.cuda.stream(self.alt_stream):
                     k_nope = k_nope.unsqueeze(1)
                     q = self.q_b_proj_forward(q)
                 if self.should_run_indexer(prev_topk_indices):
+                    mla_rows = _indexer_front_mla_rows(
+                        self, forward_batch, k_nope_2d, latent_cache
+                    )
                     topk_indices = self.indexer(
                         x=hidden_states,
                         q_lora=q_lora,
                         positions=positions,
                         forward_batch=forward_batch,
                         layer_id=self.layer_id,
+                        **({} if mla_rows is None else {"mla_rows": mla_rows}),
                     )
                 else:
                     # skip_topk reuses prev layer's indices; mirror into this
@@ -957,6 +962,7 @@ class DeepseekMLARocmForwardMixin:
                     )
                 current_stream.wait_stream(self.alt_stream)
             else:
+                k_nope_2d = k_nope
                 k_nope = k_nope.unsqueeze(1)
                 if q_replicate_active:
                     q = a16w16_linear(q, self.q_b_proj_qrep_weight).view(
@@ -969,12 +975,16 @@ class DeepseekMLARocmForwardMixin:
 
                 if q_lora is not None:
                     if self.should_run_indexer(prev_topk_indices):
+                        mla_rows = _indexer_front_mla_rows(
+                            self, forward_batch, k_nope_2d, latent_cache
+                        )
                         topk_indices = self.indexer(
                             x=hidden_states,
                             q_lora=q_lora,
                             positions=positions,
                             forward_batch=forward_batch,
                             layer_id=self.layer_id,
+                            **({} if mla_rows is None else {"mla_rows": mla_rows}),
                         )
                     else:
                         topk_indices = maybe_capture_indexer_topk(

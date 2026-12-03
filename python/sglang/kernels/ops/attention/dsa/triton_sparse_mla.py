@@ -1525,7 +1525,6 @@ def _triton_sparse_mla_fwd_splitk(
     if use_topk_length:
         kv_splits = 1
 
-    out = torch.empty(seq, H, d_v, device=q_nope.device, dtype=torch.bfloat16)
     lse = (
         torch.empty(seq, H, device=q_nope.device, dtype=torch.float32)
         if return_lse
@@ -1533,6 +1532,7 @@ def _triton_sparse_mla_fwd_splitk(
     )
 
     if kv_splits == 1:
+        out = torch.empty(seq, H, d_v, device=q_nope.device, dtype=torch.bfloat16)
         fused_num_warps = 4
         if optimize_gfx950_fp8:
             fused_num_warps = _gfx950_sparse_mla_num_warps(base_ctas, 1, num_cu)
@@ -1681,6 +1681,7 @@ def _triton_sparse_mla_fwd_splitk(
         )
 
     if split_partial_dq:
+        out = torch.empty(seq, H, d_v, device=q_nope.device, dtype=torch.bfloat16)
         # 64-wide d slices x every head, 8 warps: the best of a 4x4
         # (D_CHUNK x num_warps) screen, all within 0.3 us of each other.
         dq_chunk = 64 if d_v % 64 == 0 else d_v
@@ -1705,7 +1706,12 @@ def _triton_sparse_mla_fwd_splitk(
         value_projection is not None
         and not return_lse
         and reduce_covered(
-            acc_partial, H, value_projection.weight, value_projection.out
+            acc_partial,
+            H,
+            value_projection.weight,
+            value_projection.out,
+            lse_partial=lse_partial,
+            active_splits=active_splits,
         )
     ):
         mla_reduce_v_absorb(
@@ -1719,6 +1725,7 @@ def _triton_sparse_mla_fwd_splitk(
         value_projection.projected = True
         return value_projection.out.unsqueeze(0)
 
+    out = torch.empty(seq, H, d_v, device=q_nope.device, dtype=torch.bfloat16)
     D_CHUNK = _reduce_d_chunk(active_splits, seq * H) if optimize_gfx950_fp8 else 64
     with _no_async_copy():
         _sparse_mla_reduce_kernel[(seq, H, (d_v + D_CHUNK - 1) // D_CHUNK)](

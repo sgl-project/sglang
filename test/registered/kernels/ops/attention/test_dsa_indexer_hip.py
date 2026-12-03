@@ -662,6 +662,61 @@ class TestDsaDecodeFusionsGfx950(CustomTestCase):
         self.assertTrue(torch.equal(w_cap, w_ref))
         self.assertTrue(torch.equal(v_out, v_ref))
 
+    def test_fp4_front_dcp_owner_and_unused_q_scales(self):
+        """Fused front computes DCP ownership inline and zeros all unused Q-scale tiles."""
+        from sglang.kernels.ops.attention.dsa import fp4_index_hip
+        from sglang.srt.layers.attention.dsa.dsa_indexer_hip import Fp32LayerNormHip
+
+        kn = Fp32LayerNormHip(128).cuda()
+        for heads in (16, 32, 48, 64):
+            tokens = 6
+            key = torch.randn((tokens, 128), dtype=torch.bfloat16, device="cuda")
+            query = torch.randn((tokens, heads, 128), dtype=torch.bfloat16, device="cuda")
+            gate = torch.randn((tokens, heads), dtype=torch.bfloat16, device="cuda")
+            # Widened loc=3 owned by rank 3 of world 4 maps to local row 0.
+            widened_loc = torch.tensor([-1, 3, 4, 7, 11, 2], dtype=torch.int64, device="cuda")
+            k_pay = torch.full((4, 4096), 0xAB, dtype=torch.uint8, device="cuda")
+            k_scl = torch.full((4, 256), 0xCD, dtype=torch.uint8, device="cuda")
+            q_out, w_out = fp4_index_hip.indexer_fp4_front_prenorm(
+                key=key,
+                norm_weight=kn.weight,
+                norm_bias=kn.bias,
+                norm_eps=kn.variance_epsilon,
+                k_payload=k_pay,
+                k_scale=k_scl,
+                loc=widened_loc,
+                query=query,
+                gate=gate,
+                softmax_scale=128**-0.5,
+                k_dcp_world_size=4,
+                k_dcp_rank=3,
+            )
+            local_loc = torch.where(
+                (widened_loc >= 0) & (widened_loc % 4 == 3), widened_loc // 4, -1
+            )
+            k_pay_ref = torch.full_like(k_pay, 0xAB)
+            k_scl_ref = torch.full_like(k_scl, 0xCD)
+            fp4_index_hip.store_fp4_index_k(kn(key), k_pay_ref, k_scl_ref, local_loc)
+            q_ref, w_ref = fp4_index_hip.indexer_q_fp4_head_gate(query, gate, 128**-0.5)
+            self.assertTrue(torch.equal(k_pay, k_pay_ref))
+            self.assertTrue(torch.equal(k_scl, k_scl_ref))
+            self.assertTrue(torch.equal(q_out.payload, q_ref.payload))
+            self.assertTrue(torch.equal(q_out.scale, q_ref.scale))
+            self.assertTrue(torch.equal(w_out, w_ref))
+            # Non-bf16 gate must be declined by operand coverage check.
+            self.assertFalse(
+                fp4_index_hip.front_operands_covered(
+                    key=key,
+                    norm_weight=kn.weight,
+                    norm_bias=kn.bias,
+                    k_payload=k_pay,
+                    k_scale=k_scl,
+                    loc=widened_loc,
+                    query=query,
+                    gate=gate.float(),
+                )
+            )
+
 
 if __name__ == "__main__":
     sys.exit(unittest.main())

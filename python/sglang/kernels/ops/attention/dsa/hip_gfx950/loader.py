@@ -25,7 +25,7 @@ LOGITS_HIST_BITS = 12  # must match logits_hist_m<8, 12> and topk_transform.cuh
 LOGITS_BLOCKS_PER_ROW = 48
 TOPK_G = 64
 # fp4_mqa_logits.cuh's histogram, and the topk_transform.cuh build that reads it
-FP4_LOGITS_HIST_BITS = 10
+FP4_LOGITS_HIST_BITS = 9
 
 
 def require_gfx950() -> None:
@@ -124,6 +124,7 @@ def modules_or_none() -> Optional[Tuple[Module, ...]]:
         return None
 
 
+@cache_once
 def topk_module_or_none() -> Optional[Module]:
     """topk_module, or None after logging a build failure (as modules_or_none)."""
     try:
@@ -133,6 +134,7 @@ def topk_module_or_none() -> Optional[Module]:
         return None
 
 
+@cache_once
 def fp4_logits_modules_or_none() -> Optional[Tuple[Module, Module]]:
     """(fp4_logits_module, the top-k build that reads its histogram), or None
     after logging a build failure."""

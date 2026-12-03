@@ -2938,8 +2938,16 @@ class KimiK3MLAAttention(DeepseekV2AttentionMLA):
             def _gated_o_proj_forward(x, *args, **kwargs):
                 gate_input = self._gate_hidden_states
                 self._gate_hidden_states = None
-                if gate_input is not None and not isinstance(x, tuple):
-                    gate = self._compute_output_gate(gate_input)
+                cached_gate = getattr(self, "_cached_output_gate", None)
+                self._cached_output_gate = None
+                if (
+                    gate_input is not None or cached_gate is not None
+                ) and not isinstance(x, tuple):
+                    gate = (
+                        cached_gate
+                        if cached_gate is not None
+                        else self._compute_output_gate(gate_input)
+                    )
                     from sglang.kernels.ops.elementwise import mla_output_gate
 
                     if mla_output_gate.covered(x, gate):

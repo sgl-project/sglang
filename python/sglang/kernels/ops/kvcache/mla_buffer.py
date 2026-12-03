@@ -469,6 +469,7 @@ def _set_mla_kv_buffer_fp8_ds_mla_kernel(
     k_rope_ptr,
     loc_ptr,
     reserved_skip_index,
+    loc_stride,
     k_nope_stride,
     k_rope_stride,
     ROW_BYTES: tl.constexpr,
@@ -481,8 +482,8 @@ def _set_mla_kv_buffer_fp8_ds_mla_kernel(
     DCP_WORLD_SIZE: tl.constexpr,
 ):
     token = tl.program_id(0).to(tl.int64)
-    loc = tl.load(loc_ptr + token).to(tl.int64)
-    if (loc == reserved_skip_index) | (loc % DCP_WORLD_SIZE != DCP_RANK):
+    loc = tl.load(loc_ptr + token * loc_stride).to(tl.int64)
+    if (loc < 0) | (loc == reserved_skip_index) | (loc % DCP_WORLD_SIZE != DCP_RANK):
         return
     store_fp8_ds_mla_block(
         token,
@@ -509,13 +510,19 @@ def set_mla_kv_buffer_fp8_ds_mla_covered(
     """Coverage of set_mla_kv_buffer_fp8_ds_mla_triton: a contiguous byte pool of
     fp8_ds_mla rows (unpaged), bf16 [T, 128k] NoPE and [T, 64] RoPE rows with a
     unit inner stride."""
+    if kv_buffer.ndim < 2 or cache_k_nope.ndim < 2 or cache_k_rope.ndim < 2:
+        return False
     nope_dim, rope_dim = cache_k_nope.shape[-1], cache_k_rope.shape[-1]
     return (
         kv_buffer.element_size() == 1
+        and cache_k_nope.device == kv_buffer.device
+        and cache_k_rope.device == kv_buffer.device
         and kv_buffer.is_contiguous()
+        and kv_buffer.storage_offset() % 4 == 0
         and paged_layout(kv_buffer) is None
         and kv_buffer.shape[-1] == fp8_ds_mla_row_width(nope_dim, rope_dim)
         and cache_k_nope.dtype == cache_k_rope.dtype == torch.bfloat16
+        and nope_dim > 0
         and nope_dim % 128 == 0
         and rope_dim == 64
         and cache_k_nope.stride(-1) == cache_k_rope.stride(-1) == 1
@@ -536,6 +543,22 @@ def set_mla_kv_buffer_fp8_ds_mla_triton(
     """quantize_k_cache_separate followed by the scatter of its rows, in one launch:
     the same bytes at the same rows of an fp8_ds_mla pool, without the staging
     rows. Caller checks set_mla_kv_buffer_fp8_ds_mla_covered."""
+    if not set_mla_kv_buffer_fp8_ds_mla_covered(kv_buffer, cache_k_nope, cache_k_rope):
+        raise ValueError(
+            "kv_buffer/cache_k_nope/cache_k_rope not covered by fp8_ds_mla writer"
+        )
+    if not kv_buffer.is_cuda:
+        raise ValueError("kv_buffer must reside on a CUDA/HIP device")
+    if loc.ndim != 1 or loc.dtype not in (torch.int32, torch.int64):
+        raise ValueError(
+            f"loc must be 1-D int32/int64, got shape {tuple(loc.shape)} dtype {loc.dtype}"
+        )
+    if loc.device != kv_buffer.device:
+        raise ValueError(f"loc device {loc.device} != kv_buffer device {kv_buffer.device}")
+    if dcp_world_size < 1 or not (0 <= dcp_rank < dcp_world_size):
+        raise ValueError(
+            f"invalid DCP rank/world: rank={dcp_rank}, world={dcp_world_size}"
+        )
     k_nope = cache_k_nope.reshape(-1, cache_k_nope.shape[-1])
     k_rope = cache_k_rope.reshape(-1, cache_k_rope.shape[-1])
     nope_dim = k_nope.shape[-1]
@@ -554,6 +577,7 @@ def set_mla_kv_buffer_fp8_ds_mla_triton(
         k_rope,
         loc,
         reserved_skip_index,
+        loc.stride(0),
         k_nope.stride(0),
         k_rope.stride(0),
         ROW_BYTES=kv_buffer.shape[-1],

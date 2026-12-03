@@ -423,8 +423,55 @@ class TestFp4PagedMqaTopkGfx950(CustomTestCase):
         graph.replay()
         eager = self._topk(c, page_table_1)
         self._assert_workspace_zero()
-        self.assertTrue(torch.equal(captured.sort(1).values, eager.sort(1).values))
-        self._check_set(_flydsl_logits(c), c["lengths"], page_table_1, eager)
+        ref_logits = _flydsl_logits(c)
+        self._check_set(ref_logits, c["lengths"], page_table_1, captured)
+        self._check_set(ref_logits, c["lengths"], page_table_1, eager)
+
+    def test_c4_4x8_and_decode_1x1_4x1_parity(self):
+        """Specialized RW={1,8} and c4 (4x8) batches match FlyDSL logits and top-k oracle."""
+        from sglang.kernels.ops.attention.dsa.hip_gfx950 import fp4_logits
+
+        for rows_per_seq, seq_lens, seed in (
+            (1, [4096], 41),
+            (1, [4096, 12000, 1500, 16384], 42),
+            (8, [8192, 2048, 16384, 5000], 43),
+        ):
+            c = _case(rows_per_seq, seq_lens, seed)
+            rows = c["lengths"].numel()
+            page_table_1 = _slot_table(rows, c["width"], seed)
+            ghist = torch.zeros(
+                (rows, fp4_logits.hist_stride()), dtype=torch.int32, device="cuda"
+            )
+            cursor = torch.zeros((rows, 32), dtype=torch.int32, device="cuda")
+            cand_idx = torch.empty(
+                (rows, max(c["width"], 2048)), dtype=torch.int32, device="cuda"
+            )
+            cand_val = torch.empty(
+                (rows, max(c["width"], 2048)), dtype=torch.float32, device="cuda"
+            )
+            padded = torch.full((rows + 2, 2048), -7, dtype=torch.int32, device="cuda")
+            out_slice = padded[:rows]
+            out = fp4_logits.fp4_paged_mqa_topk(
+                c["query"],
+                c["weights"],
+                c["payload"],
+                c["scale"],
+                c["tables"],
+                c["starts"],
+                c["lengths"],
+                c["width"],
+                page_table_1,
+                ghist,
+                cursor,
+                cand_idx,
+                cand_val,
+                out=out_slice,
+            )
+            self.assertIs(out, out_slice)
+            self.assertEqual(out.data_ptr(), padded.data_ptr())
+            self.assertTrue((padded[rows:] == -7).all())
+            self.assertTrue((ghist == 0).all() and (cursor == 0).all())
+            self._check_set(_flydsl_logits(c), c["lengths"], page_table_1, out)
 
 
 if __name__ == "__main__":

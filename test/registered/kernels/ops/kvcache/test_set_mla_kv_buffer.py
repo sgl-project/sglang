@@ -459,5 +459,37 @@ def test_can_use_set_mla_kv_buffer():
     assert not can_use_set_mla_kv_buffer(13, 8)  # not multiple of 4
 
 
+def test_fp8_ds_mla_negative_strided_loc_and_coverage_guards():
+    if not torch.cuda.is_available():
+        pytest.skip("CUDA/HIP required")
+    kv_raw = torch.full((16 * 656 + 4,), 0x5A, dtype=torch.uint8, device="cuda")
+    kv = kv_raw[: 16 * 656].view(16, 1, 656)
+    k_nope = torch.randn((4, 512), dtype=torch.bfloat16, device="cuda")
+    k_rope = torch.randn((4, 64), dtype=torch.bfloat16, device="cuda")
+    # Unaligned storage offset and zero nope width must be declined.
+    unaligned = kv_raw[1 : 1 + 16 * 656].view(16, 1, 656)
+    assert not set_mla_kv_buffer_fp8_ds_mla_covered(unaligned, k_nope, k_rope)
+    zero_nope = torch.empty((4, 0), dtype=torch.bfloat16, device="cuda")
+    zero_kv = torch.empty((16, 1, 128), dtype=torch.uint8, device="cuda")
+    assert not set_mla_kv_buffer_fp8_ds_mla_covered(zero_kv, zero_nope, k_rope)
+
+    # Negative locs are skipped safely and strided loc[::2] reads the strided entries.
+    backing = torch.tensor([-5, 99, 2, 99, 0, 99, 7, 99], dtype=torch.int64, device="cuda")
+    loc = backing[::2]
+    set_mla_kv_buffer_fp8_ds_mla_triton(
+        kv,
+        loc,
+        k_nope,
+        k_rope,
+        scale_ue8m0=False,
+        dcp_world_size=1,
+        dcp_rank=0,
+        reserved_skip_index=0,
+    )
+    # Slots 0 and 1 untouched (0 skipped by reserved_skip_index, -5 skipped as negative).
+    assert (kv[0] == 0x5A).all() and (kv[1] == 0x5A).all()
+    assert not (kv[2] == 0x5A).all() and not (kv[7] == 0x5A).all()
+
+
 if __name__ == "__main__":
     sys.exit(pytest.main([__file__, "-v", "-s"]))

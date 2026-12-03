@@ -219,10 +219,7 @@ class TestTopkFromLogitsGfx950(CustomTestCase):
                 want = self._run(
                     logits.contiguous(), lengths, tables.contiguous(), blocks_per_row
                 )
-                self.assertTrue(
-                    torch.equal(out.sort(1).values, want.sort(1).values),
-                    (offset, base_cols, blocks_per_row),
-                )
+                self._check_set(logits, lengths.clamp(max=n), tables, want)
                 self._check_set(logits, lengths.clamp(max=n), tables, out)
 
     def test_masked_keys_fill_the_row_last(self):
@@ -300,7 +297,8 @@ class TestTopkFromLogitsGfx950(CustomTestCase):
         lengths.copy_(torch.arange(150_000, 150_000 + rows, device="cuda"))
         graph.replay()
         eager = self._run(logits, lengths, tables)
-        self.assertTrue(torch.equal(captured.sort(1).values, eager.sort(1).values))
+        self._check_set(logits, lengths, tables, captured)
+        self._check_set(logits, lengths, tables, eager)
 
     def test_mixed_device_lengths_is_rejected_before_launch(self):
         """CPU lengths paired with GPU logits must raise instead of launching with a host pointer."""
@@ -340,6 +338,36 @@ class TestTopkFromLogitsGfx950(CustomTestCase):
         )
         self.assertEqual(tuple(out.shape), (1, topk.TOPK))
         self.assertTrue(torch.all(ghist == 0))
+
+    def test_single_block_and_short_map_paths(self):
+        """row_cap <= 2048 uses k_map_short and <= 8192 uses single-block radix."""
+        for width in (1024, 2048, 4096, 8192):
+            rows = 4
+            logits = torch.randn((rows, width), dtype=torch.float32, device="cuda")
+            logits[1].fill_(1.25)
+            lengths = torch.tensor(
+                [min(512, width), width, min(2048, width), max(1, width - 37)],
+                dtype=torch.int32,
+                device="cuda",
+            )
+            tables = self._tables(rows, width, seed=width)
+            out = self._run(logits, lengths, tables)
+            self._check_set(logits, lengths, tables, out)
+            self.assertTrue((self.ghist == 0).all() and (self.cursor == 0).all())
+
+    def test_crowded_same_half_distinct_fp32_and_alternating_publication(self):
+        """Distinct fp32 scores sharing one fp16 bin + alternating candidate publication."""
+        rows, width = 4, 32_768
+        tables = self._tables(rows, width, seed=101)
+        lengths = torch.full((rows,), width, dtype=torch.int32, device="cuda")
+        for step in range(8):
+            offsets = torch.arange(width, dtype=torch.float32, device="cuda") * 1e-7
+            if step % 2 == 1:
+                offsets = offsets.flip(0)
+            logits = (1.0 + offsets).unsqueeze(0).expand(rows, -1).contiguous()
+            out = self._run(logits, lengths, tables, blocks_per_row=128)
+            self._check_set(logits, lengths, tables, out)
+            self.assertTrue((self.ghist == 0).all() and (self.cursor == 0).all())
 
 
 if __name__ == "__main__":

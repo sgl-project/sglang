@@ -25,6 +25,7 @@
 #include <tvm/ffi/container/tensor.h>
 
 #include <cstdint>
+#include <limits>
 
 #ifndef DSA_TOPK_HIST_BITS
 #error "build with the -DDSA_TOPK_HIST_BITS of the topk_transform.cuh module that reads the histogram"
@@ -54,8 +55,7 @@ constexpr int QS_ROW_BYTES = 4 * 16 * 4;
 constexpr int CBITS = 6;
 constexpr int CBINS = 1 << CBITS;
 constexpr int HIST_BITS = DSA_TOPK_HIST_BITS;
-constexpr int ROWS = 8;  // rows a block scores: a verify request's
-constexpr int WARPS = 8;
+constexpr int MAX_ROWS = 8;  // max rows a block scores: a verify request's
 constexpr int E2M1 = 4;  // the scaled MFMA's operand format code
 
 // One 16-head x 16-key tile over K = 128.  Only the low four dwords of an e2m1
@@ -133,11 +133,11 @@ __global__ __launch_bounds__(WARPS * 64) void fp4_logits_hist(
     const uint8_t* __restrict__ ks,
     const int* __restrict__ tables,
     int table_stride,
-    const int* __restrict__ qsl,
     const int* __restrict__ row_ends,
     float* __restrict__ out,
     int out_stride,
     int row_cap,
+    int rows_per_seq,
     unsigned int* __restrict__ ghist,
     int hcopies) {
   constexpr int NBIN = 1 << HB;
@@ -153,14 +153,16 @@ __global__ __launch_bounds__(WARPS * 64) void fp4_logits_hist(
   static_assert(HB >= CBITS && NBIN % PERT == 0 && ACTIVE % 64 == 0, "whole waves own the bins");
   static_assert(GRP >= 1 && GRP <= 64 && (GRP & (GRP - 1)) == 0, "a coarse bin's owners share one wave");
   static_assert(RW * NBIN * 4 <= 160 * 1024, "the rows' histograms must fit LDS");
-  __shared__ unsigned int s_hist[RW][NBIN];
+  alignas(16) __shared__ unsigned int s_hist[RW][NBIN];
+  alignas(16) __shared__ float s_w[RW][HEADS];
 
   const int seq = blockIdx.y;
   const int lane = threadIdx.x & 63;
   const int warp = threadIdx.x >> 6;
   const int g = lane >> 4, c = lane & 15;
-  const int first = qsl[seq];
-  const int count = min(qsl[seq + 1] - first, RW);
+  // Uniform specialization: each request owns rows_per_seq <= RW consecutive rows.
+  const int first = seq * rows_per_seq;
+  const int count = rows_per_seq;
 
   // Only the rows the paired top-k selects from (longer than TOPK) are scored
   // and binned, len 0 marking the rest: it maps a shorter row's positions
@@ -176,6 +178,8 @@ __global__ __launch_bounds__(WARPS * 64) void fp4_logits_hist(
     max_len = max(max_len, len[r]);
   }
   if (max_len == 0) return;
+  const int npages = (max_len + PAGE - 1) / PAGE;
+  if ((int)blockIdx.x * WARPS >= npages) return;
   for (int i = threadIdx.x; i < RW * NBIN / 4; i += NTH) {
     reinterpret_cast<i32x4*>(&s_hist[0][0])[i] = i32x4{0, 0, 0, 0};
   }
@@ -184,37 +188,39 @@ __global__ __launch_bounds__(WARPS * 64) void fp4_logits_hist(
   // row past the sequence reads its first row; a row of len 0 is never stored.
   i32x4 qa[RW][2];
   int qsd[RW];
-  f32x4 w[RW][2];
 #pragma unroll
   for (int r = 0; r < RW; ++r) {
     const int row = first + (r < count ? r : 0);
 #pragma unroll
     for (int mi = 0; mi < 2; ++mi) {
       qa[r][mi] = *(const i32x4*)(q + ((size_t)row * HEADS + mi * 16 + c) * HEAD_BYTES + g * 16);
-      const f32x4 wr = *(const f32x4*)(wgt + (size_t)row * HEADS + mi * 16 + g * 4);
-#pragma unroll
-      for (int e = 0; e < 4; ++e) {
-        w[r][mi][e] = wr[e] * 0.5f;
-      }
     }
     qsd[r] = *(const int*)(qs + (size_t)row * QS_ROW_BYTES + g * 64 + c * 4);
+  }
+  for (int i = threadIdx.x; i < RW * HEADS; i += NTH) {
+    const int r = i / HEADS;
+    const int h = i % HEADS;
+    const int row = first + (r < count ? r : 0);
+    s_w[r][h] = wgt[(size_t)row * HEADS + h] * 0.5f;
   }
 
   __syncthreads();
 
   const int* __restrict__ pt = tables + (size_t)seq * table_stride;
-  const int npages = (max_len + PAGE - 1) / PAGE;
   const int stride = gridDim.x * WARPS;
   int p = blockIdx.x * WARPS + warp;
 
   KeyPage cur, nxt;
   if (p < npages) cur = load_page(kv, ks, pt[p], g, c);
   for (; p < npages; p += stride) {
-    if (p + stride < npages) nxt = load_page(kv, ks, pt[p + stride], g, c);
+    const bool has_next = (p + stride < npages);
+    if (has_next) nxt = load_page(kv, ks, pt[p + stride], g, c);
     const int key = p * PAGE + g * 16 + c;
 #pragma unroll
     for (int r = 0; r < RW; ++r) {
       if (len[r] == 0) continue;
+      const f32x4 w0 = *reinterpret_cast<const f32x4*>(&s_w[r][g * 4]);
+      const f32x4 w1 = *reinterpret_cast<const f32x4*>(&s_w[r][16 + g * 4]);
       float tile[4];
 #pragma unroll
       for (int t = 0; t < 4; ++t) {
@@ -237,7 +243,7 @@ __global__ __launch_bounds__(WARPS * 64) void fp4_logits_hist(
             a1 = mfma_e2m1<1, 3>(qa[r][1], cur.b[3], qsd[r], cur.s);
             break;
         }
-        tile[t] = fold_heads(a0, a1, w[r][0], w[r][1]);
+        tile[t] = fold_heads(a0, a1, w0, w1);
       }
       // lanes 0-31 hold tile 0 (1), lanes 32-63 tile 2 (3); then group g tile g
       const float lo = swap32_sum(tile[0], tile[2]);
@@ -248,7 +254,7 @@ __global__ __launch_bounds__(WARPS * 64) void fp4_logits_hist(
         atomicAdd(&s_hist[r][order_bin<LOWB>(v)], 1u);
       }
     }
-    cur = nxt;
+    if (has_next) cur = nxt;
   }
 
   __syncthreads();
@@ -347,32 +353,68 @@ struct Fp4LogitsHistKernel {
         "ghist rows must be positive whole histograms of ",
         GHS);
     const int64_t seqs = seqs_.unwrap();
+    const int64_t rows = rows_.unwrap();
+    RuntimeCheck(seqs >= 1 && seqs <= 65535, "seqs must be in [1, 65535], got ", seqs);
+    RuntimeCheck(rows == seqs * rows_per_seq, "rows (", rows, ") must equal seqs * rows_per_seq");
     RuntimeCheck(query_start_loc.size(0) >= seqs + 1, "query_start_loc needs num_seqs + 1 entries");
-    RuntimeCheck(row_ends.size(0) >= rows_.unwrap(), "row_ends needs one entry per row");
+    RuntimeCheck(row_ends.size(0) >= rows, "row_ends needs one entry per row");
     // Rows past the bound would be scored by no block.
-    RuntimeCheck(rows_per_seq >= 1 && rows_per_seq <= impl::ROWS, "1..8 rows a sequence, got ", rows_per_seq);
+    RuntimeCheck(rows_per_seq >= 1 && rows_per_seq <= impl::MAX_ROWS, "1..8 rows a sequence, got ", rows_per_seq);
     RuntimeCheck(
         row_cap >= 0 && row_cap <= out.size(1) && row_cap <= tables.size(1) * impl::PAGE,
         "row_cap must fit the logits row and the block table");
-    RuntimeCheck(blocks_per_seq >= 1, "blocks_per_seq must be positive");
+    RuntimeCheck(
+        row_cap <= std::numeric_limits<int>::max() && tables.stride(0) >= 0 &&
+            tables.stride(0) <= std::numeric_limits<int>::max() && out.stride(0) >= 0 &&
+            out.stride(0) <= std::numeric_limits<int>::max(),
+        "strides and row_cap must fit in int32");
+    RuntimeCheck(blocks_per_seq >= 1 && blocks_per_seq <= 65535, "blocks_per_seq must be in [1, 65535]");
 
-    const dim3 grid(static_cast<unsigned>(blocks_per_seq), static_cast<unsigned>(seqs));
-    LaunchKernel(grid, dim3(impl::WARPS * 64), device_.unwrap())(
-        impl::fp4_logits_hist<impl::ROWS, impl::WARPS, impl::HIST_BITS>,
-        static_cast<const uint8_t*>(q.data_ptr()),
-        static_cast<const uint8_t*>(q_scale.data_ptr()),
-        static_cast<const fp32_t*>(weights.data_ptr()),
-        static_cast<const uint8_t*>(kv.data_ptr()),
-        static_cast<const uint8_t*>(kv_scale.data_ptr()),
-        static_cast<const int*>(tables.data_ptr()),
-        static_cast<int>(tables.stride(0)),
-        static_cast<const int*>(query_start_loc.data_ptr()),
-        static_cast<const int*>(row_ends.data_ptr()),
-        static_cast<fp32_t*>(out.data_ptr()),
-        static_cast<int>(out.stride(0)),
-        static_cast<int>(row_cap),
-        reinterpret_cast<unsigned int*>(ghist.data_ptr()),
-        static_cast<int>(hist_cols_.unwrap() / GHS));
+    if (row_cap <= impl::TOPK) {
+      return;
+    }
+
+    const int max_pages = static_cast<int>((row_cap + impl::PAGE - 1) / impl::PAGE);
+    const bool use_4_warps = (max_pages <= 512);
+    auto launch = [&]<int RW, int W>() {
+      const int capped_blocks = std::min<int>(static_cast<int>(blocks_per_seq), (max_pages + W - 1) / W);
+      const dim3 grid(static_cast<unsigned>(std::max(1, capped_blocks)), static_cast<unsigned>(seqs));
+      LaunchKernel(grid, dim3(W * 64), device_.unwrap())(
+          impl::fp4_logits_hist<RW, W, impl::HIST_BITS>,
+          static_cast<const uint8_t*>(q.data_ptr()),
+          static_cast<const uint8_t*>(q_scale.data_ptr()),
+          static_cast<const fp32_t*>(weights.data_ptr()),
+          static_cast<const uint8_t*>(kv.data_ptr()),
+          static_cast<const uint8_t*>(kv_scale.data_ptr()),
+          static_cast<const int*>(tables.data_ptr()),
+          static_cast<int>(tables.stride(0)),
+          static_cast<const int*>(row_ends.data_ptr()),
+          static_cast<fp32_t*>(out.data_ptr()),
+          static_cast<int>(out.stride(0)),
+          static_cast<int>(row_cap),
+          static_cast<int>(rows_per_seq),
+          reinterpret_cast<unsigned int*>(ghist.data_ptr()),
+          static_cast<int>(hist_cols_.unwrap() / GHS));
+    };
+    if (rows_per_seq == 1) {
+      if (use_4_warps) {
+        launch.template operator()<1, 4>();
+      } else {
+        launch.template operator()<1, 8>();
+      }
+    } else if (rows_per_seq <= 4) {
+      if (use_4_warps) {
+        launch.template operator()<4, 4>();
+      } else {
+        launch.template operator()<4, 8>();
+      }
+    } else {
+      if (use_4_warps) {
+        launch.template operator()<8, 4>();
+      } else {
+        launch.template operator()<8, 8>();
+      }
+    }
   }
 };
 

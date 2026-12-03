@@ -674,5 +674,55 @@ def test_dcp_partial_reads_the_indexer_local_slots():
     torch.testing.assert_close(o.float(), o_ref, rtol=0, atol=3e-2)
 
 
+def test_reduce_v_absorb_multitoken_gemv_and_validation():
+    """T=1 GEMV and T=16/32 multi-token MFMA match unfused reduce+absorb+gate,
+    and invalid shapes/strides/splits raise ValueError."""
+    from sglang.kernels.ops.attention.dsa.mla_v_absorb import (
+        mla_reduce_v_absorb,
+        reduce_covered,
+    )
+
+    H, K, N = 12, 512, 128
+    for w_transposed in (True, False):
+        w_vc = (
+            (torch.randn(H, N, K, device="cuda") * 0.05).bfloat16().transpose(1, 2)
+            if w_transposed
+            else (torch.randn(H, K, N, device="cuda") * 0.05).bfloat16()
+        )
+        for T, kv_splits, active_splits in ((1, 16, 16), (1, 8, 5), (16, 8, 8), (32, 8, 5)):
+            lse = torch.randn((T, kv_splits, 16), dtype=torch.float32, device="cuda")
+            acc = (torch.randn((T, kv_splits, 16, K), device="cuda") * 0.2).bfloat16()
+            gate = torch.randn((T, H * N), dtype=torch.bfloat16, device="cuda")
+            out = torch.empty((T, H, N), dtype=torch.bfloat16, device="cuda")
+            mla_reduce_v_absorb(lse, acc, active_splits, w_vc, out, gate=gate)
+
+            # Reference in fp32 with bf16 latent & bf16 sigmoid rounding
+            l_act = lse[:, :active_splits, :H]
+            l_max = l_act.max(dim=1, keepdim=True).values
+            w_s = torch.exp2(l_act - l_max)
+            w_s = w_s / w_s.sum(dim=1, keepdim=True).clamp(min=1e-30)
+            latent = (acc[:, :active_splits, :H, :].float() * w_s.unsqueeze(-1)).sum(dim=1).bfloat16()
+            y = torch.einsum("thk,hkn->thn", latent.float(), w_vc.float()).bfloat16()
+            s = torch.sigmoid(gate.float()).bfloat16().view(T, H, N)
+            expected = (y.float() * s.float()).bfloat16()
+            spread = torch.einsum("thk,hkn->thn", latent.float().abs(), w_vc.float().abs())
+            eps = 2.0**-7
+            bound = eps * s.float() * (spread + y.float().abs()) + eps * expected.float().abs() + 1e-4
+            assert ((out.float() - expected.float()).abs() <= bound).all()
+
+    # Validation guards: N=0, non-contiguous lse, active_splits > kv_splits
+    acc = torch.zeros((4, 8, 16, K), dtype=torch.bfloat16, device="cuda")
+    lse = torch.zeros((4, 8, 16), dtype=torch.float32, device="cuda")
+    w_zero = torch.zeros((H, K, 0), dtype=torch.bfloat16, device="cuda")
+    out_zero = torch.zeros((4, H, 0), dtype=torch.bfloat16, device="cuda")
+    assert not reduce_covered(acc, H, w_zero, out_zero, lse_partial=lse, active_splits=8)
+    w_ok = torch.zeros((H, K, N), dtype=torch.bfloat16, device="cuda")
+    out_ok = torch.zeros((4, H, N), dtype=torch.bfloat16, device="cuda")
+    with pytest.raises(ValueError):
+        mla_reduce_v_absorb(lse.transpose(1, 2), acc, 8, w_ok, out_ok)
+    with pytest.raises(ValueError):
+        mla_reduce_v_absorb(lse, acc, 9, w_ok, out_ok)
+
+
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-v"]))

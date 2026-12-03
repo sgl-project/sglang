@@ -91,9 +91,11 @@ def consume_mla_output_gate_hip(
     gate = attn._compute_output_gate(gate_input)
     if gate.stride(-1) != 1:
         gate = gate.contiguous()
-    if not _vab.gate_covered(gate, tokens, heads, v_dim):
-        return None
     attn._gate_hidden_states = None
+    if not _vab.gate_covered(gate, tokens, heads, v_dim):
+        # Avoid recomputing g_proj on the fallback _gated_o_proj_forward path.
+        attn._cached_output_gate = gate
+        return None
     return gate
 
 
