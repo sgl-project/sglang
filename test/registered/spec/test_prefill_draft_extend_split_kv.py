@@ -194,7 +194,6 @@ def _prefill_batch(runner, extend_lens):
         token_to_kv_pool_allocator=runner.token_to_kv_pool_allocator,
         tree_cache=tree_cache,
         model_config=runner.model_config,
-        enable_overlap=False,
         spec_algorithm=SpeculativeAlgorithm.EAGLE,
     )
     batch.prepare_for_extend()

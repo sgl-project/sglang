@@ -24,7 +24,7 @@ from sglang.srt.layers.sampling_renorm import (
 )
 from sglang.srt.managers.req import Req
 from sglang.srt.model_executor.runner_utils.pool import borrow_graph_pool
-from sglang.srt.runtime_context import get_spec
+from sglang.srt.runtime_context import get_schedule, get_spec
 from sglang.srt.sampling.penalties import uses_penalty
 from sglang.srt.speculative.spec_utils import sample_simulated_acc_len
 from sglang.srt.utils import is_cuda, is_npu
@@ -1279,11 +1279,9 @@ def block_accept_tokens(candidates, num_correct_drafts, bonus_tokens):
     return accept_tokens, num_correct_drafts.to(torch.int32) + 1
 
 
-def validate_dflash_request(
-    req: Req, enable_overlap: bool, bound_runtime: bool
-) -> Optional[str]:
+def validate_dflash_request(req: Req, bound_runtime: bool) -> Optional[str]:
     """bound_runtime is the same on every rank, so every rank rejects alike."""
-    if enable_overlap and req.return_hidden_states:
+    if get_schedule().launches_before_result and req.return_hidden_states:
         return "DFLASH speculative decoding does not support return_hidden_states yet."
 
     if bound_runtime and uses_penalty(req.sampling_params):
