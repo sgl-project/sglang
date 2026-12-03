@@ -52,6 +52,9 @@ from sglang.srt.distributed.utils import (
     set_global_tcp_store,
 )
 from sglang.srt.environ import envs
+from sglang.srt.hardware_backend.xpu.graph_runner.arc_allreduce_guard import (
+    record_arc_allreduce,
+)
 from sglang.srt.model_executor.runner_backend_utils.tc_piecewise_cuda_graph import (
     is_in_tc_piecewise_cuda_graph,
 )
@@ -1154,10 +1157,6 @@ class GroupCoordinator:
         else:
             torch.distributed.all_reduce(input_, group=self.device_group)
             if input_.is_xpu:
-                from sglang.srt.hardware_backend.xpu.graph_runner.arc_allreduce_guard import (
-                    record_arc_allreduce,
-                )
-
                 record_arc_allreduce(self.device_group, input_)
 
     def reduce_scatter_along_dim(
