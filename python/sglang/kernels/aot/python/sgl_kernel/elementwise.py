@@ -14,9 +14,19 @@ except ImportError:
 _FLASHINFER_NORM_SUPPORTED_DTYPES = {torch.float16, torch.bfloat16}
 
 
-def _check_norm_alignment(*tensors: Optional[torch.Tensor]) -> None:
+def _check_norm_alignment(
+    input: torch.Tensor, *tensors: Optional[torch.Tensor]
+) -> None:
     # Called only for nonempty external inputs after metadata validation.
-    for t in tensors:
+    # FlashInfer has no public norm backend selector. Use its dispatch decision
+    # rather than duplicating cluster heuristics: CuTe's generated host wrapper
+    # checks the actual compiled alignment/divisibility contract, which can be
+    # narrower than CUDA JIT's full-hidden-size vector width. CUDA JIT needs the
+    # checks below. Keep them for older versions without the private selector.
+    use_cuda_norm = getattr(_flashinfer_norm, "_use_cuda_norm", None)
+    if use_cuda_norm is not None and not use_cuda_norm(input.device):
+        return
+    for t in (input, *tensors):
         if t is None:
             continue
         align_bytes = math.gcd(16, t.shape[-1] * t.element_size())

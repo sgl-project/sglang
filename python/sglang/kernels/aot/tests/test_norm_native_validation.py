@@ -190,9 +190,9 @@ def _child(kind, api, route, case):
         except (RuntimeError, ValueError) as error:
             assert may_reject, str(error)
             assert "CUDA error" not in str(error), str(error)
-            assert re.search(r"align|row stride|contiguous", str(error), re.I), str(
-                error
-            )
+            assert re.search(
+                r"align|row stride|contiguous|divisible by", str(error), re.I
+            ), str(error)
             if kind == "external_spy":
                 assert isinstance(error, ValueError)
             rejected = True

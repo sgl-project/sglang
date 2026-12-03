@@ -157,7 +157,7 @@ def _child(api, dtype_name, case, route):
         # Never mistake a device-side misaligned-address error for host validation.
         assert "CUDA error" not in str(error), str(error)
         assert re.search(
-            r"must .*align|alignment|row stride|contiguous|multiple of",
+            r"must .*align|alignment|row stride|contiguous|multiple of|divisible by",
             str(error),
             re.I,
         ), str(error)
