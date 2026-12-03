@@ -40,14 +40,6 @@
 #include <cuda_fp16.h>
 #include <cuda_fp8.h>
 #include <cuda_runtime.h>
-#if defined(USE_MUSA)
-using __nv_fp8_e4m3 = __mt_fp8_e4m3;
-using __nv_fp8_e5m2 = __mt_fp8_e5m2;
-using __nv_fp8x2_e4m3 = __mt_fp8x2_e4m3;
-using __nv_fp8x2_e5m2 = __mt_fp8x2_e5m2;
-using __nv_fp8x4_e4m3 = __mt_fp8x4_e4m3;
-using __nv_fp8x4_e5m2 = __mt_fp8x4_e5m2;
-#endif
 #else
 #include <hip/hip_bf16.h>
 #include <hip/hip_fp16.h>
