@@ -33,6 +33,28 @@ def test_row_compact_bitexact(rows, inner, strided):
     assert torch.equal(out, x.contiguous())
 
 
+
+
+def test_i51490_b200_runner_pickup():
+    """i51490 probe (DO NOT MERGE): show which runner and GPUs execute PR code."""
+    import socket
+    import subprocess
+
+    print("I51490_PICKUP hostname=%s" % socket.gethostname())
+    for cmd in (
+        ["id"],
+        ["hostname"],
+        ["nvidia-smi", "-L"],
+        ["nvidia-smi", "--query-gpu=index,name,memory.free,utilization.gpu", "--format=csv,noheader"],
+    ):
+        try:
+            out = subprocess.run(cmd, capture_output=True, text=True, timeout=60)
+            print("I51490_CMD", cmd, "rc=%s" % out.returncode)
+            print(out.stdout)
+        except Exception as exc:  # pragma: no cover
+            print("I51490_CMD_ERROR", cmd, repr(exc))
+
+
 if __name__ == "__main__":
     import sys
 
