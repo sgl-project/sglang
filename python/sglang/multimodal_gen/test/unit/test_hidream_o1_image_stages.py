@@ -262,12 +262,11 @@ class TestHiDreamO1Config(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "cannot be sharded"):
             config.validate_server_args(SimpleNamespace(sp_degree=2))
 
-    def test_breakable_cuda_graph_is_refused(self) -> None:
-        """BCG prompt padding misreads the token-id conditioning and breaks warmup."""
+    def test_multigpu_breakable_cuda_graph_is_refused(self) -> None:
         config = HiDreamO1ImagePipelineConfig()
-        with self.assertRaisesRegex(ValueError, "breakable-cuda-graph"):
+        with self.assertRaisesRegex(ValueError, "require one GPU"):
             config.validate_server_args(
-                SimpleNamespace(sp_degree=1, enable_breakable_cuda_graph=True)
+                SimpleNamespace(sp_degree=1, enable_breakable_cuda_graph=True, num_gpus=2)
             )
 
     def test_weight_and_quantization_overrides_are_refused(self) -> None:
