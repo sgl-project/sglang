@@ -5,6 +5,7 @@ import torch.nn.functional as F
 import triton
 import triton.language as tl
 
+from sglang.kernels.ops.activation.minimax_m3_swiglu import swiglu_oai_split
 from sglang.srt.layers import zero_copy_context
 from sglang.srt.runtime_context import get_platform
 from sglang.srt.utils import is_cuda
@@ -16,6 +17,8 @@ if _is_cuda:
     from sgl_kernel import moe_sum_reduce
 
     from sglang.kernels.ops.activation.activation import (
+        gelu_and_mul,
+        gelu_tanh_and_mul,
         silu_and_mul,
         silu_and_mul_with_activation_rounding,
     )
@@ -101,6 +104,13 @@ def get_scalar_type(
         and (scales.dtype == torch.float8_e8m0fnu or global_scale is not None)
     ):
         return scalar_types.float4_e2m1f
+    if (
+        not has_zp
+        and num_bits == 8
+        and scales is not None
+        and scales.dtype == torch.float8_e8m0fnu
+    ):
+        return scalar_types.float8_e4m3fn
     if has_zp:
         assert num_bits == 4
         return scalar_types.uint4
@@ -135,18 +145,6 @@ def swiglu_limit_func(
     output.copy_(F.silu(gate) * up)
 
 
-def swiglu_gpt_oss_sigmoid_alpha_contiguous(
-    output: torch.Tensor,
-    input: torch.Tensor,  # first half is gate, second half is up
-    gemm1_alpha: float,
-    gemm1_limit: float,
-) -> None:
-    d = input.shape[1] // 2
-    gate = input[:, :d].clamp(max=gemm1_limit)
-    up = input[:, d:].clamp(min=-gemm1_limit, max=gemm1_limit)
-    output.copy_(gate * torch.sigmoid(gate * gemm1_alpha) * (up + 1))
-
-
 @register_custom_op(out_shape="hidden_states")
 def fused_marlin_moe(
     hidden_states: torch.Tensor,
@@ -171,6 +169,7 @@ def fused_marlin_moe(
     w2_bias: Optional[torch.Tensor] = None,
     workspace: Optional[torch.Tensor] = None,
     num_bits: int = 8,
+    quant_type_id: Optional[int] = None,
     is_k_full: bool = True,
     inplace: bool = False,
     routed_scaling_factor: Optional[float] = None,
@@ -179,6 +178,7 @@ def fused_marlin_moe(
     activation: str = "silu",
     is_gated: bool = True,
     no_combine: bool = False,
+    no_combine_keep_router_weight: bool = True,
 ) -> torch.Tensor:
     """
     This function computes a Mixture of Experts (MoE) layer using two sets of
@@ -202,9 +202,14 @@ def fused_marlin_moe(
     - topk_ids (torch.Tensor): Indices of topk-k elements.
     - w1_zeros (Optional[torch.Tensor]): Optional zero points to be used for w1.
     - w2_zeros (Optional[torch.Tensor]): Optional zero points to be used for w2.
+    - quant_type_id (Optional[int]): ScalarType id of the expert weights, e.g.
+        ``scalar_types.float8_e4m3fn.id`` for FP8 with float group scales.
+        Inferred from num_bits, the zero points and the scales when None.
     - num_bits (int): The number of bits in expert weights quantization.
     - no_combine (bool): Return the router-weighted per-(token, expert) outputs,
         ``[num_tokens, topk, hidden]``, instead of their top-k sum.
+    - no_combine_keep_router_weight (bool): With no_combine, False returns the
+        rows without router weights.
 
     Returns:
     - torch.Tensor: The output tensor after applying the MoE layer.
@@ -234,9 +239,16 @@ def fused_marlin_moe(
         and w1_global_scale is not None
         and w2_global_scale is not None
     )
-    if is_mxfp4_marlin:
+    is_mxfp8_marlin = (
+        num_bits == 8
+        and w1_zeros is None
+        and w2_zeros is None
+        and w1_scale.dtype == torch.float8_e8m0fnu
+        and w2_scale.dtype == torch.float8_e8m0fnu
+    )
+    if is_mxfp4_marlin or is_mxfp8_marlin:
         assert hidden_states.dtype == torch.bfloat16, (
-            "MXFP4 Marlin with E8M0 scales is only instantiated for bfloat16 "
+            "MXFP4/MXFP8 Marlin with E8M0 scales is only instantiated for bfloat16 "
             f"activations, got {hidden_states.dtype}"
         )
     elif not is_nvfp4_marlin:
@@ -275,11 +287,14 @@ def fused_marlin_moe(
         from sglang.kernels.ops.moe.moe_align_single_token import moe_align_single_token
 
         sorted_token_ids, expert_ids, num_tokens_post_padded = moe_align_single_token(
-            topk_ids, block_size_m
+            topk_ids, block_size_m, return_inactive_prefix_count=True
         )
     else:
         sorted_token_ids, expert_ids, num_tokens_post_padded = moe_align_block_size(
-            topk_ids, block_size_m, global_num_experts
+            topk_ids,
+            block_size_m,
+            global_num_experts,
+            return_inactive_prefix_count=expert_map is None,
         )
 
     if workspace is None:
@@ -293,12 +308,20 @@ def fused_marlin_moe(
             max_workspace_size, dtype=torch.int, device=device, requires_grad=False
         )
 
-    scalar_type1 = get_scalar_type(
-        num_bits, w1_zeros is not None, w1_scale, w1_global_scale
-    )
-    scalar_type2 = get_scalar_type(
-        num_bits, w2_zeros is not None, w2_scale, w2_global_scale
-    )
+    if quant_type_id is None:
+        scalar_type1 = get_scalar_type(
+            num_bits, w1_zeros is not None, w1_scale, w1_global_scale
+        )
+        scalar_type2 = get_scalar_type(
+            num_bits, w2_zeros is not None, w2_scale, w2_global_scale
+        )
+    else:
+        from sgl_kernel.scalar_type import ScalarType
+
+        scalar_type1 = scalar_type2 = ScalarType.from_id(quant_type_id)
+        assert scalar_type1.size_bits == num_bits, (
+            f"quant_type_id {scalar_type1} does not have {num_bits} bits"
+        )
 
     intermediate_cache2 = torch.empty(
         (M * topk_ids.shape[1], N),
@@ -318,7 +341,7 @@ def fused_marlin_moe(
     use_atomic_add = (
         hidden_states.dtype == torch.half
         or torch.cuda.get_device_capability(hidden_states.device)[0] >= 9
-    ) and (not is_mxfp4_marlin)
+    ) and not (is_mxfp4_marlin or is_mxfp8_marlin)
 
     intermediate_cache1 = moe_wna16_marlin_gemm(
         hidden_states,
@@ -339,6 +362,8 @@ def fused_marlin_moe(
         top_k=topk,
         mul_topk_weights=False,
         is_ep=expert_map is not None,
+        expert_ids_are_sorted=expert_map is None,
+        has_inactive_prefix_count=expert_map is None,
         b_q_type=scalar_type1,
         size_m=M,
         size_n=gemm1_n,
@@ -352,11 +377,12 @@ def fused_marlin_moe(
     if activation == "silu" and is_gated and gemm1_alpha is not None:
         if clamp_limit is None:
             raise ValueError("GPT-OSS Marlin activation requires clamp_limit.")
-        swiglu_gpt_oss_sigmoid_alpha_contiguous(
-            intermediate_cache2,
+        swiglu_oai_split(
             intermediate_cache1.view(-1, gemm1_n),
             gemm1_alpha,
+            1.0,
             clamp_limit,
+            out=intermediate_cache2,
         )
     elif activation == "silu" and is_gated and clamp_limit is not None:
         swiglu_limit_func(
@@ -373,6 +399,10 @@ def fused_marlin_moe(
             situ_beta=gemm1_alpha if gemm1_alpha is not None else 4.0,
             linear_beta=clamp_limit,
         )
+    elif activation == "gelu" and is_gated:
+        gelu_and_mul(intermediate_cache1.view(-1, gemm1_n), intermediate_cache2)
+    elif activation == "gelu_tanh" and is_gated:
+        gelu_tanh_and_mul(intermediate_cache1.view(-1, gemm1_n), intermediate_cache2)
     elif activation == "silu" and not is_gated:
         intermediate_cache2 = F.silu(intermediate_cache1.view(-1, N))
     elif activation == "relu2" and not is_gated:
@@ -380,9 +410,7 @@ def fused_marlin_moe(
     else:
         raise ValueError(f"Unsupported activation: {activation=}, with {is_gated=}")
 
-    # Gate-up is dead after activation, so its storage can hold the down output.
-    # Skipped down routes must start at zero before the top-k reduction.
-    intermediate_cache3.zero_()
+    # Gate-up is dead; the down GEMM defines inactive rows in the shared output.
     intermediate_cache3 = moe_wna16_marlin_gemm(
         intermediate_cache2,
         intermediate_cache3,
@@ -400,8 +428,11 @@ def fused_marlin_moe(
         topk_weights,
         moe_block_size=block_size_m,
         top_k=1,
-        mul_topk_weights=True,
+        mul_topk_weights=not no_combine or no_combine_keep_router_weight,
+        zero_inactive_output=True,
         is_ep=expert_map is not None,
+        expert_ids_are_sorted=expert_map is None,
+        has_inactive_prefix_count=expert_map is None,
         b_q_type=scalar_type2,
         size_m=M * topk,
         size_n=K,

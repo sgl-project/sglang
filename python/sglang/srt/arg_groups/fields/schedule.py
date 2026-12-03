@@ -12,7 +12,9 @@ import msgspec
 from sglang.srt.arg_groups.arg_utils import (
     A,
     Arg,
+    Derived,
 )
+from sglang.srt.arg_groups.argparse_actions import DeprecatedAction
 from sglang.srt.utils.common import human_readable_int
 
 
@@ -20,6 +22,19 @@ class Schedule(msgspec.Struct):
     """Namespace ``schedule``."""
 
     _NS_PATH = "schedule"
+
+    # ---- derived: computed at publish from the leaves below.
+    launches_before_result = Derived(
+        fn="sglang.srt.arg_groups.model_override_base.launches_before_result_of",
+        doc="Whether a request's previous step may still be in flight when it is "
+        "scheduled again (the torch overlap loop), so a finished request may still "
+        "have a forward in flight.",
+    )
+    runs_ahead_of_forwards = Derived(
+        fn="sglang.srt.arg_groups.model_override_base.runs_ahead_of_forwards_of",
+        doc="Whether launched steps may still be in flight while the scheduler "
+        "builds the next batch (the torch overlap and PP loops).",
+    )
 
     # -------------------------------------------------------------------------
     # Memory and scheduling
@@ -31,6 +46,12 @@ class Schedule(msgspec.Struct):
     max_running_requests: A[
         Optional[int],
         "The maximum number of running requests.",
+    ] = None
+    # Recorded by the cache hook from the raw input: a value resolved for the model
+    # (DeepSeek-V4's default) leaves it False.
+    _max_running_requests_explicitly_set: A[
+        Optional[bool],
+        Arg(no_cli=True),
     ] = None
     max_queued_requests: A[
         Optional[int],
@@ -56,13 +77,13 @@ class Schedule(msgspec.Struct):
     prefill_decode_interval: A[
         Optional[int],
         Arg(
-            help="The number of decode rounds to run after a prefill batch before scheduling the next prefill. By default, this is disabled except for profiled Qwen3-VL serving configurations on Hopper. In data-parallel attention mode, the interval is synchronized across all DP ranks. Set to 0 to disable.",
+            help="The number of decode rounds to run after a prefill batch before scheduling the next prefill. By default, this is disabled except for profiled Qwen3-VL serving configurations on Hopper. Without data-parallel attention, the interval is skipped while no request is decoding. In data-parallel attention mode, the interval is synchronized across all DP ranks. Set to 0 to disable.",
             resolvable=True,
         ),
     ] = None
     prefill_decode_interval_min_bs: A[
         int,
-        "Apply --prefill-decode-interval only while the running batch holds at least this many requests. Below it, prefill is admitted every round so the batch fills quickly. In data-parallel attention mode, each rank compares its own running batch. Set to 0 to always apply the interval.",
+        "Apply --prefill-decode-interval only while the running batch holds at least this many requests. Below it, prefill is admitted every round so the batch fills quickly. In data-parallel attention mode, each rank compares its own running batch. Set to 0 to apply the interval at any batch size.",
     ] = 0
     enable_dynamic_chunking: A[
         bool,
@@ -72,11 +93,12 @@ class Schedule(msgspec.Struct):
         int,
         Arg(
             help=(
-                "The maximum number of tokens in a prefill batch. The real bound "
-                "will be the maximum of this value and the model's maximum "
-                "context length." + f"\n\n{human_readable_int.__doc__}"
+                "The maximum number of tokens in a prefill batch. Automatically "
+                "raised to at least the resolved chunked prefill size."
+                + f"\n\n{human_readable_int.__doc__}"
             ),
             type_parser=human_readable_int,
+            resolvable=True,
         ),
     ] = 16384
     prefill_max_requests: A[
@@ -97,9 +119,38 @@ class Schedule(msgspec.Struct):
                 "routing-key",
                 "hrrn",
                 "shortest-prefill-first",
+                "uniboost",
             ],
         ),
     ] = "fcfs"
+    shortest_prefill_aging_factor: A[
+        float,
+        "With --schedule-policy shortest-prefill-first, each prefill token processed while a request waits lowers its rank by this many tokens, bounding its wait to about its uncached length divided by the factor, in processed tokens. 0 disables aging.",
+    ] = 0.0
+    uniboost_gamma: A[
+        float,
+        "Boost decay rate gamma (1/s) for --schedule-policy uniboost. Larger values behave more like fcfs, smaller values more like shortest-job-first. With --enable-uniboost-gamma-ada this is the starting value. Must be > 0.",
+    ] = 10.0
+    enable_uniboost_gamma_ada: A[
+        bool,
+        "Adapt --uniboost-gamma online to the observed latency tail (gamma-Ada): a heavy tail lowers gamma, a flat tail raises it.",
+    ] = False
+    shortest_prefill_boundary_halving_chunks: A[
+        float,
+        "With --schedule-policy shortest-prefill-first, scale the order and the prefill batches with the backlog B: the uncached waiting tokens plus the continuing chunk's remainder. Requests with at least boundary = chunk * 2 ** (-max(0, B - decay_start) / (halving_chunks * chunk)) uncached tokens go in arrival order after the shorter ones and never join a continuing chunk, so they are not passed indefinitely; the --shortest-prefill-budget-* token budget caps each prefill batch. In units of the chunked prefill size per DP attention rank, so the policy keeps its shape when the chunk size changes. Requires chunked prefill. 0 disables.",
+    ] = 0.0
+    shortest_prefill_boundary_decay_start_chunks: A[
+        Optional[float],
+        "With --shortest-prefill-boundary-halving-chunks, the backlog, in chunks, up to which the class boundary stays at the chunked prefill size; beyond it the boundary halves every halving_chunks. 0 halves from an empty queue. Unset: 2 * halving_chunks.",
+    ] = None
+    shortest_prefill_budget_min_ratio: A[
+        Optional[float],
+        "With --shortest-prefill-boundary-halving-chunks, cap each prefill batch at budget = min_ratio * chunk * 2 ** (B / (doubling_chunks * chunk)) prefill tokens, rounded down to the page and the chunk alignment; no cap once the budget reaches the chunked prefill size. Small batches on a short queue lower time to first token. A fraction of the chunked prefill size per DP attention rank, at most 1. 0 disables the budget. Unset: 1/8.",
+    ] = None
+    shortest_prefill_budget_doubling_chunks: A[
+        Optional[float],
+        "With the --shortest-prefill-budget-min-ratio budget, the backlog, in chunks, over which the budget doubles. Unset: halving_chunks.",
+    ] = None
     enable_priority_scheduling: A[
         bool,
         "Enable priority scheduling. Requests with higher priority integer values will be scheduled first by default.",
@@ -198,9 +249,14 @@ class Schedule(msgspec.Struct):
         ),
     ] = False
     num_continuous_decode_steps: A[
-        int,
-        "Run multiple continuous decoding steps to reduce scheduling overhead. This can potentially increase throughput but may also increase time-to-first-token latency. The default value is 1, meaning only run one decoding step at a time.",
-    ] = 1
+        Optional[int],
+        Arg(
+            help="Deprecated. Has no effect.",
+            action=DeprecatedAction,
+            action_kwargs={"nargs": None, "type": int},
+            resolvable=True,
+        ),
+    ] = None
     scheduler_recv_interval: A[
         int,
         "The interval to poll requests in scheduler. Can be set to >1 to reduce the overhead of this.",
@@ -266,6 +322,37 @@ class Schedule(msgspec.Struct):
             "5000; defaults to 5000 if unset."
         ),
     ] = None
+    prefill_delayer_mode: A[
+        str,
+        Arg(
+            help=(
+                "'legacy': delay by slot / queue triggers inside the prefill adder. "
+                "'coalesce': negotiate once a pass after the waiting queue is ranked; "
+                "hold prefill for --prefill-decode-interval passes after any DP rank "
+                "prefilled (while decode exists), then until every rank has prefill "
+                "work and the group's pending tokens fill --prefill-delayer-fill-ratio "
+                "of the chunk, bounded by stall / TTFT / KV-pressure releases. "
+                "In coalesce mode the delayer owns --prefill-decode-interval."
+            ),
+            choices=["legacy", "coalesce"],
+        ),
+    ] = "legacy"
+    prefill_delayer_fill_ratio: A[
+        float,
+        "Coalesce mode: release once pending tokens >= ratio x chunk x prefillable ranks.",
+    ] = 0.9
+    prefill_delayer_stall_ticks: A[
+        int,
+        "Coalesce mode: release after this many passes in which the group's prefill work did not grow.",
+    ] = 10
+    prefill_delayer_ttft_ticks: A[
+        int,
+        "Coalesce mode: release after holding a prefill-ready group this many passes.",
+    ] = 200
+    prefill_delayer_kv_high_watermark: A[
+        float,
+        "Coalesce mode: release at once when any prefillable rank's KV usage reaches this.",
+    ] = 0.9
 
     # -------------------------------------------------------------------------
     # Min free slots delay (prefill refill batching)

@@ -7,9 +7,13 @@ import pytest
 
 from sglang.multimodal_gen import registry
 from sglang.multimodal_gen.configs.pipeline_configs.wan import (
+    TurboWanT2V1_3B480PConfig,
+    Wan2_2_I2V_A14B_Config,
     Wan_Animate_2_14B_Config,
     Wan_Animate_2_14B_Distilled_Config,
 )
+from sglang.multimodal_gen.configs.sample.qwenimage import QwenImageSamplingParams
+from sglang.multimodal_gen.runtime.models import registry as model_registry
 
 
 @pytest.fixture(autouse=True)
@@ -41,6 +45,21 @@ def _checkpoint_dir(
             json.dumps({**index, "_class_name": modular_class})
         )
     return str(ckpt)
+
+
+def test_metadata_lookups_do_not_discover_native_pipelines(monkeypatch):
+    def unexpected_discovery():
+        pytest.fail("Model-path and config lookups must not import native pipelines")
+
+    monkeypatch.setattr(
+        registry, "_discover_and_register_pipelines", unexpected_discovery
+    )
+    model = "Qwen/Qwen-Image"
+    assert registry.has_registered_diffusion_model_path(model)
+    assert not registry.has_registered_diffusion_model_path("unknown/unknown")
+    info = registry.get_model_info(model, backend="diffusers")
+    assert info.pipeline_cls.__name__ == "DiffusersPipeline"
+    assert info.sampling_param_cls is QwenImageSamplingParams
 
 
 @pytest.mark.parametrize("modular_class", [None, "SomeModularPipeline"])
@@ -119,3 +138,83 @@ def test_model_id_short_name_selects_the_variant_for_a_neutral_directory():
         "/models/ckpt-7f3a", model_id="Wan2.2-Animate-2-14B-Distilled-Diffusers"
     )
     assert info.pipeline_config_cls is Wan_Animate_2_14B_Distilled_Config
+
+
+@pytest.mark.parametrize(
+    ("model_id", "config_cls"),
+    [
+        ("Wan-AI/Wan2.2-I2V-A14B-Diffusers", Wan2_2_I2V_A14B_Config),
+        ("wan-ai/wan2.2-i2v-a14b-diffusers", Wan2_2_I2V_A14B_Config),
+        ("other/Wan2.2-I2V-A14B-Diffusers", Wan_Animate_2_14B_Config),
+    ],
+)
+def test_qualified_model_id_takes_precedence_only_for_its_namespace(
+    tmp_path, model_id, config_cls
+):
+    path = _checkpoint_dir(
+        tmp_path, index_class=_WAN_ANIMATE_2, modular_class="WanAnimate2ModularPipeline"
+    )
+    assert (
+        registry._get_config_info(path, model_id=model_id).pipeline_config_cls
+        is config_cls
+    )
+
+
+@pytest.mark.parametrize(
+    ("model_id", "same_config", "expected"),
+    [
+        (
+            "IPostYellow/TurboWan2.1-T2V-1.3B-Diffusers",
+            False,
+            TurboWanT2V1_3B480PConfig,
+        ),
+        ("TurboWan2.1-T2V-1.3B-Diffusers", True, TurboWanT2V1_3B480PConfig),
+        ("TurboWan2.1-T2V-1.3B-Diffusers", False, Wan_Animate_2_14B_Config),
+    ],
+)
+def test_model_id_with_a_shared_short_name(
+    tmp_path, monkeypatch, caplog, model_id, same_config, expected
+):
+    # Local metadata selects a third config, making fallback observable.
+    path = _checkpoint_dir(tmp_path, index_class=_WAN_ANIMATE_2)
+    registered = registry._MODEL_HF_PATH_TO_NAME
+    repo = "IPostYellow/TurboWan2.1-T2V-1.3B-Diffusers"
+    mirror = "another-org/TurboWan2.1-T2V-1.3B-Diffusers"
+    monkeypatch.setitem(
+        registered,
+        mirror,
+        registered[repo if same_config else "Wan-AI/Wan2.2-I2V-A14B-Diffusers"],
+    )
+    assert registry._get_config_info(path, model_id).pipeline_config_cls is expected
+    if expected is Wan_Animate_2_14B_Config:
+        assert (
+            "ambiguous" in caplog.text and repo in caplog.text and mirror in caplog.text
+        )
+    else:
+        assert "--model-id" not in caplog.text
+
+
+@pytest.mark.parametrize("entry", ["Model", '[Model, "Model"]', '(Model, "Model")'])
+def test_model_discovery_preserves_nested_declarations(tmp_path, monkeypatch, entry):
+    """Skipping expression subtrees must retain declarations under statements."""
+    component = tmp_path / "dits"
+    component.mkdir()
+    (component / "example.py").write_text(
+        "import nonexistent_optional_backend\n"
+        "if True:\n"
+        "    class Model:\n"
+        "        _aliases = ['external.Model']\n"
+        "        def forward(self, x):\n"
+        "            return (x + 1) * 2\n"
+        f"    EntryClass = {entry}\n"
+    )
+    aliases = {}
+    monkeypatch.setattr(model_registry, "MODELS_PATH", str(tmp_path))
+    monkeypatch.setattr(model_registry, "COMPONENT_DIRS", ["dits"])
+    monkeypatch.setattr(model_registry, "_IMAGE_ENCODER_MODELS", {})
+    monkeypatch.setattr(model_registry, "_ALIAS_TO_MODEL", aliases)
+
+    # bypass the cache without changing the registry used by other tests
+    discovered = model_registry._discover_and_register_models.__wrapped__()
+    assert discovered == {"Model": ("dits", "example", "Model")}
+    assert aliases == {"external.Model": "Model"}

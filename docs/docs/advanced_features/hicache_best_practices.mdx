@@ -29,6 +29,7 @@ L1 and L2 are private to a single inference instance; only L3 can be shared. Hos
 Notes:
 
 - Besides configuring `--hicache-storage-backend` at startup, SGLang also supports **runtime attach/detach** of the HiCache storage backend (no restart required) via HTTP admin endpoints. See [Runtime Attach/Detach HiCache Storage Backend](./hicache_storage_runtime_attach_detach).
+- Hybrid Mamba/GDN/KDA models keep a second host pool for recurrent states next to host KV. It is sized from the device Mamba pool (by `--hicache-ratio`, or by the device-byte split of `--hicache-size`), so with a small `--max-mamba-cache-size` it holds far fewer states than host KV holds requests and fills first. When it is full, its LRU drops the oldest states, and a prefix whose KV is still on host cannot be matched again until a request recomputes it. Watch `sglang:hicache_host_mamba_used_states` against `sglang:hicache_host_mamba_total_states`, and raise the ratio if the pool runs full.
 
 ## Key Configurations with Storage Backends Enabled
 
@@ -77,6 +78,23 @@ Guidelines:
 - Set `tp_lcm_size` to the least common multiple (LCM) of all TP sizes that will share the same HiCache storage.
 - For MHA models with Mooncake and `page_head` layout, HiCache will split head shards based on `tp_lcm_size` to make keys reusable across heterogeneous TP deployments.
 - If all clusters use the same TP size, this option is not needed.
+
+### KV cache sharding with File storage
+
+Use File storage with KV cache sharding on NVIDIA CUDA PD prefill workers with a single KV host pool. Configure plain TP for MLA or prefill attention CP for GQA. Both the default Rust radix tree and the Python radix tree support this setup. Replace `SHARED_HICACHE_PATH` with a directory accessible to every shard rank.
+
+```bash Command
+--enable-kv-cache-sharding \
+--enable-hierarchical-cache \
+--hicache-host-memory-mode cache \
+--hicache-storage-backend file \
+--hicache-storage-key-scheme unified \
+--hicache-storage-backend-extra-config '{"file_storage_path":"SHARED_HICACHE_PATH"}'
+```
+
+KV-sharded File storage requires the `unified` key scheme, which selects the `page_unified` host layout and kernel I/O. Leave `max_size` and `min_free_space` disabled in both the extra config and environment on every worker sharing these files.
+
+Unified keys identify layer and head chunks by their position in the model, so a page's new owner can read the same files. Sharded and unsharded workers using unified keys can share those files when their model identity, page size, KV dtype, and layer and head chunk boundaries match.
 
 ### Prefetch Policies
 
@@ -141,6 +159,40 @@ python3 -m sglang.launch_server \
   --disaggregation-transfer-backend mooncake
 ```
 
+
+### Deployment with Local Filesystem Backends
+
+`file` is the minimal reference backend: unbounded, staged, serial file I/O.
+For a local NVMe or filesystem tier use `fast_file`. It keeps the same on-disk
+page format and adds direct host-buffer I/O for page-first layouts, parallel
+reads, atomic page publication, and background LRU eviction:
+
+```bash Command
+python3 -m sglang.launch_server \
+  --model-path MODEL_PATH \
+  --enable-hierarchical-cache \
+  --hicache-ratio 2 \
+  --hicache-mem-layout page_first \
+  --hicache-io-backend kernel \
+  --hicache-write-policy write_through \
+  --hicache-storage-backend fast_file \
+  --hicache-storage-backend-extra-config \
+  '{"file_storage_path":"/mnt/nvme/hicache","max_size":"3Ti","min_free_space":"4Ti","read_workers":8}'
+```
+
+Pages live below the storage root in a namespace derived from the model name,
+parallel layout, and host pool layout, so one root can be shared by several
+deployments. The root resolves exactly like the `file` backend's:
+`SGLANG_HICACHE_FILE_BACKEND_STORAGE_DIR`, then the `file_storage_path`
+extra-config key (`--file-storage-path`), then `/tmp/hicache`; the namespace
+directory keeps its pages apart from `file` pages in the same root.
+`max_size` bounds one namespace as tracked by one process (MLA ranks share a
+namespace and rank 0 owns eviction); `min_free_space` is a floor for the whole
+filesystem. Both are optional. Eviction state and the optional
+`enable_metadata_cache` are process-local, and a completed write means close
+plus rename rather than `fsync`. The module docstring of
+`sglang/srt/mem_cache/storage/fast_file/fast_file_store.py` lists every
+extra-config key.
 
 ### Deployment with HF3FS
 

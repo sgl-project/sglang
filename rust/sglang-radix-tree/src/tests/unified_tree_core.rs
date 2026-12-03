@@ -1,14 +1,52 @@
+use crate::cache_action::{
+    BackupKV, FreeDeviceKV, RecoverSwaWithLockedFull, UpdatePendingBackupOnNodeSplit,
+};
 use std::sync::Mutex;
 
-use tch::Tensor;
+use tch::{Device, Tensor};
 
 use super::*;
-use crate::components::{ComponentSet, FULL, MAMBA, SWA};
+use crate::components::{ComponentSet, FULL, Family, MAMBA, SWA, native_family};
 use crate::node::{NodeAccessError, ValueSlotIdx};
-use crate::test_utils::{accumulate_step, action_kinds, matched_device_indices};
+use crate::test_utils::{accumulate_step, action_kinds, expect_action, matched_device_indices};
 
 fn core() -> UnifiedTreeCore<Vec<i64>> {
     UnifiedTreeCore::new(CacheInitParams::default(), vec![FULL])
+}
+
+#[test]
+fn child_helpers_inherit_parent_cache_identity_and_request_metadata() {
+    let mut tc = core();
+    let root = tc.arena.root();
+    let namespace = KeyNamespaceRef::new(Some("adapter-a"), Some("engine-a"))
+        .with_request_cache_salt(Some("caller-a"));
+    let parent = tc.add_new_node_in_namespace_(
+        root,
+        vec![1, 2],
+        &Tensor::from_slice(&[1i64, 2]),
+        0,
+        namespace,
+        None,
+    );
+    let child = tc.add_new_node_(parent, vec![3, 4], &Tensor::from_slice(&[3i64, 4]), 0, None);
+    let detached = tc.new_node_(vec![5, 6], parent, 0, 0, None, None);
+    for id in [child, detached] {
+        assert_eq!(tc.arena.node(id).namespace, tc.arena.node(parent).namespace);
+        assert_eq!(
+            tc.arena.node(id).namespace.request_cache_salt().as_deref(),
+            Some("caller-a")
+        );
+        assert!(Arc::ptr_eq(
+            &tc.arena.node(id).namespace.cache_salt_arc().unwrap(),
+            &tc.arena.node(parent).namespace.cache_salt_arc().unwrap(),
+        ));
+    }
+    let matched = tc.match_prefix(&match_params_in_namespace(
+        &vec![1, 2, 3, 4],
+        Some("adapter-a"),
+        Some("engine-a"),
+    ));
+    assert_eq!(matched.device_prefix_len, 4);
 }
 
 fn add_leaf<K: ChildKeyType>(core: &mut UnifiedTreeCore<K>, parent: NodeIdx_, key: K) -> NodeIdx_ {
@@ -283,6 +321,10 @@ impl TreeComponent<Vec<i64>> for RecordingComponentForTest {
         SWA
     }
 
+    fn family(&self) -> Family {
+        native_family(self.component_type())
+    }
+
     fn refresh_lru(
         &self,
         _tree_core: &mut UnifiedTreeCore<Vec<i64>>,
@@ -314,7 +356,7 @@ impl TreeComponent<Vec<i64>> for RecordingComponentForTest {
         _node_id: NodeIdx_,
         _device_frees: &mut HashMap<ComponentType, Vec<Tensor>>,
         _host_frees: &mut HashMap<ComponentType, Vec<Tensor>>,
-        _cache_actions: &mut Vec<CacheAction>,
+        _cache_actions: &mut CacheActions,
         _target: EvictLayer,
     ) -> (usize, usize) {
         unimplemented!()
@@ -330,7 +372,7 @@ impl TreeComponent<Vec<i64>> for RecordingComponentForTest {
         _tracker: &mut HashMap<ComponentType, usize>,
         _device_frees: &mut HashMap<ComponentType, Vec<Tensor>>,
         _host_frees: &mut HashMap<ComponentType, Vec<Tensor>>,
-        _cache_actions: &mut Vec<CacheAction>,
+        _cache_actions: &mut CacheActions,
     ) -> Option<NodeIdx_> {
         unimplemented!()
     }
@@ -366,7 +408,7 @@ impl TreeComponent<Vec<i64>> for RecordingComponentForTest {
         tracker: &mut HashMap<ComponentType, usize>,
         _device_frees: &mut HashMap<ComponentType, Vec<Tensor>>,
         _host_frees: &mut HashMap<ComponentType, Vec<Tensor>>,
-        _cache_actions: &mut Vec<CacheAction>,
+        _cache_actions: &mut CacheActions,
     ) {
         let tracked = tracker[&SWA];
         self.host_eviction_calls
@@ -383,7 +425,7 @@ impl TreeComponent<Vec<i64>> for RecordingComponentForTest {
         tracker: &mut HashMap<ComponentType, usize>,
         _device_frees: &mut HashMap<ComponentType, Vec<Tensor>>,
         _host_frees: &mut HashMap<ComponentType, Vec<Tensor>>,
-        _cache_actions: &mut Vec<CacheAction>,
+        _cache_actions: &mut CacheActions,
     ) {
         let tracked = tracker[&SWA];
         self.host_eviction_calls
@@ -403,6 +445,10 @@ struct CountingComponentForTest {
 impl TreeComponent<Vec<i64>> for CountingComponentForTest {
     fn component_type(&self) -> ComponentType {
         SWA
+    }
+
+    fn family(&self) -> Family {
+        native_family(self.component_type())
     }
 
     fn refresh_lru(
@@ -440,7 +486,7 @@ impl TreeComponent<Vec<i64>> for CountingComponentForTest {
         _node_id: NodeIdx_,
         _device_frees: &mut HashMap<ComponentType, Vec<Tensor>>,
         _host_frees: &mut HashMap<ComponentType, Vec<Tensor>>,
-        _cache_actions: &mut Vec<CacheAction>,
+        _cache_actions: &mut CacheActions,
         _target: EvictLayer,
     ) -> (usize, usize) {
         unimplemented!()
@@ -456,7 +502,7 @@ impl TreeComponent<Vec<i64>> for CountingComponentForTest {
         _tracker: &mut HashMap<ComponentType, usize>,
         _device_frees: &mut HashMap<ComponentType, Vec<Tensor>>,
         _host_frees: &mut HashMap<ComponentType, Vec<Tensor>>,
-        _cache_actions: &mut Vec<CacheAction>,
+        _cache_actions: &mut CacheActions,
     ) -> Option<NodeIdx_> {
         unimplemented!()
     }
@@ -496,6 +542,10 @@ impl TreeComponent<Vec<i64>> for LowPriorityComponentForTest {
         MAMBA
     }
 
+    fn family(&self) -> Family {
+        native_family(self.component_type())
+    }
+
     fn eviction_priority(&self, _is_leaf: bool) -> i64 {
         0
     }
@@ -522,7 +572,7 @@ impl TreeComponent<Vec<i64>> for LowPriorityComponentForTest {
         _node_id: NodeIdx_,
         _device_frees: &mut HashMap<ComponentType, Vec<Tensor>>,
         _host_frees: &mut HashMap<ComponentType, Vec<Tensor>>,
-        _cache_actions: &mut Vec<CacheAction>,
+        _cache_actions: &mut CacheActions,
         _target: EvictLayer,
     ) -> (usize, usize) {
         unimplemented!()
@@ -538,7 +588,7 @@ impl TreeComponent<Vec<i64>> for LowPriorityComponentForTest {
         _tracker: &mut HashMap<ComponentType, usize>,
         _device_frees: &mut HashMap<ComponentType, Vec<Tensor>>,
         _host_frees: &mut HashMap<ComponentType, Vec<Tensor>>,
-        _cache_actions: &mut Vec<CacheAction>,
+        _cache_actions: &mut CacheActions,
     ) -> Option<NodeIdx_> {
         unimplemented!()
     }
@@ -577,6 +627,10 @@ impl TreeComponent<Vec<i64>> for SwaComponentForTest {
         SWA
     }
 
+    fn family(&self) -> Family {
+        native_family(self.component_type())
+    }
+
     fn create_match_validator(
         &self,
         _tree_core: &UnifiedTreeCore<Vec<i64>>,
@@ -599,7 +653,7 @@ impl TreeComponent<Vec<i64>> for SwaComponentForTest {
         _node_id: NodeIdx_,
         _device_frees: &mut HashMap<ComponentType, Vec<Tensor>>,
         _host_frees: &mut HashMap<ComponentType, Vec<Tensor>>,
-        _cache_actions: &mut Vec<CacheAction>,
+        _cache_actions: &mut CacheActions,
         _target: EvictLayer,
     ) -> (usize, usize) {
         unimplemented!()
@@ -615,7 +669,7 @@ impl TreeComponent<Vec<i64>> for SwaComponentForTest {
         _tracker: &mut HashMap<ComponentType, usize>,
         _device_frees: &mut HashMap<ComponentType, Vec<Tensor>>,
         _host_frees: &mut HashMap<ComponentType, Vec<Tensor>>,
-        _cache_actions: &mut Vec<CacheAction>,
+        _cache_actions: &mut CacheActions,
     ) -> Option<NodeIdx_> {
         unimplemented!()
     }
@@ -668,6 +722,10 @@ impl TreeComponent<Vec<i64>> for SwaEvictionComponentForTest {
         SWA
     }
 
+    fn family(&self) -> Family {
+        native_family(self.component_type())
+    }
+
     fn eviction_priority(&self, is_leaf: bool) -> i64 {
         if is_leaf {
             self.leaf_priority
@@ -682,7 +740,7 @@ impl TreeComponent<Vec<i64>> for SwaEvictionComponentForTest {
         node_id: NodeIdx_,
         device_frees: &mut HashMap<ComponentType, Vec<Tensor>>,
         host_frees: &mut HashMap<ComponentType, Vec<Tensor>>,
-        _cache_actions: &mut Vec<CacheAction>,
+        _cache_actions: &mut CacheActions,
         target: EvictLayer,
     ) -> (usize, usize) {
         self.evictions.lock().unwrap().push((node_id, target));
@@ -730,7 +788,7 @@ impl TreeComponent<Vec<i64>> for SwaEvictionComponentForTest {
         _tracker: &mut HashMap<ComponentType, usize>,
         _device_frees: &mut HashMap<ComponentType, Vec<Tensor>>,
         _host_frees: &mut HashMap<ComponentType, Vec<Tensor>>,
-        _cache_actions: &mut Vec<CacheAction>,
+        _cache_actions: &mut CacheActions,
     ) -> Option<NodeIdx_> {
         unimplemented!()
     }
@@ -1523,6 +1581,7 @@ fn match_prefix_returns_the_full_hit() {
     assert_eq!(result.best_match_node_id, tc.arena.node(b).id);
     assert_eq!(result.host_hit_length, 0);
     assert!(result.cache_actions.is_empty());
+    assert_eq!(result.last_visited_node_id, Some(tc.arena.node(b).id));
 }
 
 #[test]
@@ -1532,6 +1591,7 @@ fn match_prefix_stops_at_the_matched_depth() {
     let result = tc.match_prefix(&match_params(&vec![1, 2, 9]));
     assert!(matched_device_indices(&tc, &result).equal(&Tensor::from_slice(&[10i64, 11])));
     assert_eq!(result.best_match_node_id, tc.arena.node(a).id);
+    assert_eq!(result.last_visited_node_id, Some(tc.arena.node(a).id));
 }
 
 #[test]
@@ -1543,6 +1603,7 @@ fn match_prefix_miss_anchors_at_the_root() {
     assert_eq!(result.device_prefix_len, 0);
     assert_eq!(result.best_match_node_id, tc.arena.node(root).id);
     assert_eq!(result.last_device_node_id, tc.arena.node(root).id);
+    assert_eq!(result.last_visited_node_id, None);
 }
 
 #[test]
@@ -1565,6 +1626,7 @@ fn match_prefix_splits_on_a_partial_match() {
         tc.arena.node(a).parent(),
         tc.arena.resolve(prefix_node).expect("live test node")
     );
+    assert_eq!(result.last_visited_node_id, Some(prefix_node));
 }
 
 #[test]
@@ -1604,6 +1666,7 @@ fn match_prefix_stops_at_a_dead_node() {
     let result = tc.match_prefix(&match_params(&vec![1, 2]));
     assert_eq!(result.device_prefix_len, 0);
     assert_eq!(result.best_match_node_id, tc.arena.node(root).id);
+    assert_eq!(result.last_visited_node_id, None);
 }
 
 #[test]
@@ -1670,6 +1733,8 @@ fn match_prefix_empty_query_anchors_at_the_root() {
             key: &vec![],
             namespace: KeyNamespaceRef::new(extra_key, None),
         });
+        assert_eq!(result.last_visited_node_id, None);
+        assert_eq!(result.full_device_match_len, None);
         assert_eq!(result.best_match_node_id, root_handle);
         assert_eq!(result.last_device_node_id, root_handle);
         assert_eq!(result.last_host_node_id, root_handle);
@@ -1690,6 +1755,7 @@ fn match_prefix_skips_host_only_nodes_without_hicache() {
     assert!(matched_device_indices(&tc, &result).equal(&Tensor::from_slice(&[10i64, 11])));
     assert_eq!(result.best_match_node_id, tc.arena.node(a).id);
     assert_eq!(result.last_device_node_id, tc.arena.node(a).id);
+    assert_eq!(result.last_visited_node_id, Some(tc.arena.node(b).id));
 }
 
 #[test]
@@ -1708,6 +1774,7 @@ fn match_prefix_with_hicache_advances_best_match_onto_host_nodes() {
     assert_eq!(result.last_host_node_id, tc.arena.node(b).id);
     assert_eq!(result.host_hit_length, 1);
     assert!(result.cache_actions.is_empty());
+    assert_eq!(result.last_visited_node_id, Some(tc.arena.node(b).id));
 }
 
 #[test]
@@ -1890,6 +1957,8 @@ fn match_prefix_swa_tombstone_holds_the_best_match_below_the_window() {
     let result = tc.match_prefix(&match_params(&vec![1, 2, 3, 4]));
     assert_eq!(result.best_match_node_id, tc.arena.node(a).id);
     assert!(matched_device_indices(&tc, &result).equal(&Tensor::from_slice(&[10i64, 11])));
+    assert_eq!(result.last_visited_node_id, Some(tc.arena.node(c).id));
+    assert_eq!(result.full_device_match_len, None);
 }
 
 #[test]
@@ -2126,6 +2195,8 @@ fn insert_params<'k>(key: &'k Vec<i64>, value: &[i64]) -> InsertParams<'k, Vec<i
         namespace: Default::default(),
         value: Tensor::from_slice(value),
         mamba_value: None,
+        mamba_host_value: None,
+        allow_missing_mamba: false,
         prev_prefix_len: 0,
         swa_evicted_seqlen: 0,
         swa_branching_seqlen: None,
@@ -2134,6 +2205,57 @@ fn insert_params<'k>(key: &'k Vec<i64>, value: &[i64]) -> InsertParams<'k, Vec<i
         session_id: None,
         track_adopted_ranges: false,
     }
+}
+
+#[test]
+fn rotation_phase_counts_the_pages_above_the_node() {
+    for page_size in [1, 4, 64] {
+        for rotation_base in [0, 2] {
+            let params = CacheInitParams {
+                page_size,
+                ..Default::default()
+            };
+            let mut tc: UnifiedTreeCore<Vec<i64>> = UnifiedTreeCore::new(params, vec![FULL]);
+            let tokens: Vec<i64> = (0..4 * page_size as i64).collect();
+            let mut sibling = tokens[..3 * page_size].to_vec();
+            sibling.extend((1000..).take(page_size));
+            let mut short_branch = tokens[..page_size].to_vec();
+            short_branch.extend((2000..).take(page_size));
+            for key in [&tokens, &sibling, &short_branch] {
+                tc.insert(&InsertParams {
+                    rotation_base: Some(rotation_base),
+                    ..insert_params(key, key)
+                });
+            }
+            for (key, prefix_pages) in [
+                (tokens[..page_size].to_vec(), 0),
+                (tokens[..3 * page_size].to_vec(), 1),
+                (tokens.clone(), 3),
+                (sibling.clone(), 3),
+                (short_branch.clone(), 1),
+            ] {
+                let node = tc.match_prefix(&match_params(&key)).last_device_node_id;
+                assert_eq!(
+                    tc.rotation_phase_of(node).unwrap(),
+                    Some(rotation_base + prefix_pages),
+                    "page_size={page_size} rotation_base={rotation_base}"
+                );
+            }
+            assert_eq!(
+                tc.rotation_phase_of(tc.root_node_handle(None)).unwrap(),
+                None
+            );
+        }
+    }
+}
+
+#[test]
+fn unsharded_node_has_no_rotation_phase() {
+    let mut tc = core();
+    let key = vec![1, 2, 3];
+    tc.insert(&insert_params(&key, &[10, 11, 12]));
+    let node = tc.match_prefix(&match_params(&key)).last_device_node_id;
+    assert_eq!(tc.rotation_phase_of(node).unwrap(), None);
 }
 
 fn tracked_insert_params<'k>(key: &'k Vec<i64>, value: &[i64]) -> InsertParams<'k, Vec<i64>> {
@@ -2433,12 +2555,13 @@ fn insert_full_overlap_frees_the_duplicates() {
     let result = tc.insert(&insert_params(&vec![1, 2, 3], &[20, 21, 22]));
     assert_eq!(result.prefix_len, 3);
     // Nothing was consumed by any component: the whole overlap is duplicate.
-    let [CacheAction::FreeDeviceKV(freed)] = result.cache_actions.as_slice() else {
+    let [action] = result.cache_actions.as_slice() else {
         panic!(
             "expected one FreeDeviceKV action, got {:?}",
             action_kinds(&result.cache_actions)
         );
     };
+    let FreeDeviceKV { indices: freed } = expect_action::<FreeDeviceKV>(action.as_ref());
     assert_eq!(freed.len(), 1);
     assert!(freed[0].equal(&Tensor::from_slice(&[20i64, 21, 22])));
 }
@@ -2452,12 +2575,13 @@ fn insert_prev_prefix_len_narrows_the_dup_window() {
         prev_prefix_len: 2,
         ..insert_params(&vec![1, 2, 3], &[20, 21, 22])
     });
-    let [CacheAction::FreeDeviceKV(freed)] = result.cache_actions.as_slice() else {
+    let [action] = result.cache_actions.as_slice() else {
         panic!(
             "expected one FreeDeviceKV action, got {:?}",
             action_kinds(&result.cache_actions)
         );
     };
+    let FreeDeviceKV { indices: freed } = expect_action::<FreeDeviceKV>(action.as_ref());
     assert!(freed[0].equal(&Tensor::from_slice(&[22i64])));
 }
 
@@ -2468,12 +2592,13 @@ fn insert_extends_an_existing_prefix() {
     let result = tc.insert(&insert_params(&vec![1, 2, 3, 4, 5], &[20, 21, 22, 13, 14]));
     assert_eq!(result.prefix_len, 3);
     // The existing node's overlap is duplicate; the new suffix is kept.
-    let [CacheAction::FreeDeviceKV(freed)] = result.cache_actions.as_slice() else {
+    let [action] = result.cache_actions.as_slice() else {
         panic!(
             "expected one FreeDeviceKV action, got {:?}",
             action_kinds(&result.cache_actions)
         );
     };
+    let FreeDeviceKV { indices: freed } = expect_action::<FreeDeviceKV>(action.as_ref());
     assert_eq!(freed.len(), 1);
     assert!(freed[0].equal(&Tensor::from_slice(&[20i64, 21, 22])));
     let matched = tc.match_prefix(&match_params(&vec![1, 2, 3, 4, 5]));
@@ -2495,12 +2620,13 @@ fn insert_prev_prefix_len_spans_a_multi_node_walk() {
         ..insert_params(&vec![1, 2, 3, 4, 5], &[30, 31, 32, 33, 34])
     });
     assert_eq!(result.prefix_len, 5);
-    let [CacheAction::FreeDeviceKV(freed)] = result.cache_actions.as_slice() else {
+    let [action] = result.cache_actions.as_slice() else {
         panic!(
             "expected one FreeDeviceKV action, got {:?}",
             action_kinds(&result.cache_actions)
         );
     };
+    let FreeDeviceKV { indices: freed } = expect_action::<FreeDeviceKV>(action.as_ref());
     assert_eq!(freed.len(), 1);
     assert!(freed[0].equal(&Tensor::from_slice(&[33i64, 34])));
 }
@@ -2517,12 +2643,13 @@ fn insert_prev_prefix_len_narrows_mid_node_on_a_multi_node_walk() {
         ..insert_params(&vec![1, 2, 3, 4, 5], &[30, 31, 32, 33, 34])
     });
     assert_eq!(result.prefix_len, 5);
-    let [CacheAction::FreeDeviceKV(freed)] = result.cache_actions.as_slice() else {
+    let [action] = result.cache_actions.as_slice() else {
         panic!(
             "expected one FreeDeviceKV action, got {:?}",
             action_kinds(&result.cache_actions)
         );
     };
+    let FreeDeviceKV { indices: freed } = expect_action::<FreeDeviceKV>(action.as_ref());
     assert_eq!(freed.len(), 1);
     assert!(freed[0].equal(&Tensor::from_slice(&[34i64])));
 }
@@ -2669,9 +2796,11 @@ fn insert_threshold_crossing_emits_the_backup_kv_action() {
     let backups: Vec<_> = result
         .cache_actions
         .iter()
-        .filter_map(|action| match action {
-            CacheAction::BackupKV(backup) => Some(backup.node_ids.clone()),
-            _ => None,
+        .filter_map(|action| {
+            action
+                .as_any()
+                .downcast_ref::<BackupKV>()
+                .map(|backup| backup.node_ids.clone())
         })
         .collect();
     assert_eq!(backups, vec![vec![leaf]]);
@@ -2690,7 +2819,7 @@ fn external_linker_hashes_new_nodes_and_triggers_offload_action() {
     let result = tc.insert(&insert_params(&vec![1, 2], &[10, 11]));
     let leaf = result.last_device_node_id.unwrap();
     assert!(result.cache_actions.iter().any(|action| {
-        matches!(action, CacheAction::BackupKV(backup) if backup.node_ids == vec![leaf])
+        matches!(action.as_any().downcast_ref::<BackupKV>(), Some(backup) if backup.node_ids == vec![leaf])
     }));
 
     let transfers = tc
@@ -3079,10 +3208,7 @@ fn write_back_defers_swa_window_backup_until_eviction() {
         let backups: Vec<&BackupKV> = result
             .cache_actions
             .iter()
-            .filter_map(|action| match action {
-                CacheAction::BackupKV(backup) => Some(backup),
-                _ => None,
-            })
+            .filter_map(|action| action.as_any().downcast_ref::<BackupKV>())
             .collect();
         assert!(backups.is_empty());
     }
@@ -3109,6 +3235,57 @@ fn write_back_defers_swa_window_backup_until_eviction() {
             .node(tc.arena.resolve(d).expect("live test node"))
             .backuped()
     );
+}
+
+#[test]
+fn buffer_only_insert_lists_each_unbacked_ancestor_once() {
+    for (buffer_only, inserted_len) in [(false, 0), (true, 0), (false, 2), (true, 2)] {
+        let mut tc = core();
+        // One node per token, so the path holds four unbacked nodes.
+        for n in 1..=4 {
+            let key: Vec<i64> = (0..n).collect();
+            tc.insert(&insert_params(&key, &key));
+        }
+        tc.set_hicache_enabled();
+        if buffer_only {
+            tc.set_host_memory_buffer_only();
+        }
+        tc.set_write_through_threshold(1);
+        let key: Vec<i64> = (0..5).collect();
+        let result = tc.insert(&InsertParams {
+            inserted_len,
+            ..insert_params(&key, &key)
+        });
+        let chains: Vec<Vec<NodeId>> = result
+            .cache_actions
+            .iter()
+            .filter_map(|action| action.as_any().downcast_ref::<BackupKV>())
+            .map(|backup| backup.node_ids.clone())
+            .collect();
+        let path: Vec<NodeId> = tc
+            .collect_path_info(&[result.last_device_node_id.unwrap()])
+            .unwrap()
+            .remove(0)
+            .iter()
+            .map(|node| node.node_id)
+            .collect();
+        // Nodes the request already inserted are not counted, so the first backup carries them.
+        let first = inserted_len + 1;
+        let expected: Vec<Vec<NodeId>> = if buffer_only {
+            // Later chains stop at the node the walk's previous backup ended on.
+            std::iter::once(path[..first].to_vec())
+                .chain(path[first..].iter().map(|&node| vec![node]))
+                .collect()
+        } else {
+            (first..=path.len())
+                .map(|len| path[..len].to_vec())
+                .collect()
+        };
+        assert_eq!(
+            chains, expected,
+            "buffer_only={buffer_only} inserted_len={inserted_len}"
+        );
+    }
 }
 
 #[test]
@@ -3157,16 +3334,15 @@ fn split_updates_pending_backup_with_or_without_a_tree_ack() {
             let prefix_id = result.best_match_node_id;
             assert_ne!(prefix_id, tail_id);
             if pending || buffer_only {
-                assert!(matches!(
-                    result.cache_actions.as_slice(),
-                    [CacheAction::UpdatePendingBackupOnNodeSplit {
+                assert!(
+                    matches!(result.cache_actions.as_slice(), [action] if matches!(action.as_any().downcast_ref::<UpdatePendingBackupOnNodeSplit>(), Some(UpdatePendingBackupOnNodeSplit {
                         ack_id,
                         old_node_id,
                         new_node_id,
                         new_child_node_id,
-                    }] if *ack_id == pending.then_some(tail_id) && *old_node_id == tail_id
-                        && *new_node_id == prefix_id && *new_child_node_id == tail_id
-                ));
+                    }) if *ack_id == pending.then_some(tail_id) && *old_node_id == tail_id
+                        && *new_node_id == prefix_id && *new_child_node_id == tail_id))
+                );
             } else {
                 assert!(result.cache_actions.is_empty());
             }
@@ -3265,6 +3441,92 @@ fn events_core(page_size: usize) -> UnifiedTreeCore<Vec<i64>> {
 }
 
 #[test]
+fn store_events_mark_request_namespace_overrides_only_in_dynamo_format() {
+    assert!(std::mem::size_of::<KvCacheEvent<i64>>() <= 104);
+    for dynamo_format in [false, true] {
+        for (cache_salt, request_salt) in [
+            (None, None),
+            (Some("tenant-a"), Some("tenant-a")),
+            (Some("sglang-mm-v1:internal"), None),
+            (Some("sglang-mm-v1:internal"), Some("tenant-a")),
+        ] {
+            let mut tc = events_core(2);
+            tc.dynamo_kv_event_format = dynamo_format;
+            let key = vec![1, 2, 3, 4];
+            let mut params = insert_params_in_namespace(&key, &[10, 11, 12, 13], None, cache_salt);
+            params.namespace = params.namespace.with_request_cache_salt(request_salt);
+            tc.insert(&params);
+            let events = tc.take_events();
+            assert!(!events.is_empty());
+            for event in events {
+                let KvCacheEvent::BlockStored {
+                    namespace,
+                    has_request_cache_salt,
+                    ..
+                } = event
+                else {
+                    panic!("expected store event");
+                };
+                let expected_override = dynamo_format && cache_salt != request_salt;
+                assert_eq!(namespace.cache_salt(), cache_salt);
+                assert_eq!(has_request_cache_salt, expected_override);
+                assert_eq!(
+                    has_request_cache_salt.then(|| namespace.as_ref().request_cache_salt()),
+                    expected_override.then_some(request_salt),
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn request_cache_salt_survives_splits_and_late_host_stores() {
+    for user_salt in [None, Some("tenant-a")] {
+        let mut tc = events_core(2);
+        tc.dynamo_kv_event_format = true;
+        let key = vec![1, 2, 3, 4];
+        let branch = vec![1, 2, 5, 6];
+        for tokens in [&key, &branch] {
+            let mut params = insert_params_in_namespace(
+                tokens,
+                &[10, 11, 12, 13],
+                None,
+                Some("sglang-mm-v1:internal"),
+            );
+            params.namespace = params.namespace.with_request_cache_salt(user_salt);
+            tc.insert(&params);
+        }
+        let initial = tc.take_events();
+        let leaf = tc
+            .match_prefix(&match_params_in_namespace(
+                &key,
+                None,
+                Some("sglang-mm-v1:internal"),
+            ))
+            .best_match_node_id;
+        let leaf_idx = tc.arena.resolve(leaf).expect("live test node");
+        tc.record_store_event_(leaf_idx, StorageMedium::Cpu, None);
+        let delayed = tc.take_events();
+        assert!(!initial.is_empty());
+        assert!(!delayed.is_empty());
+        for event in initial.into_iter().chain(delayed) {
+            match event {
+                KvCacheEvent::BlockStored {
+                    namespace,
+                    has_request_cache_salt,
+                    ..
+                } => {
+                    assert_eq!(namespace.cache_salt(), Some("sglang-mm-v1:internal"));
+                    assert_eq!(namespace.as_ref().request_cache_salt(), user_salt);
+                    assert!(has_request_cache_salt);
+                }
+                _ => panic!("expected store event"),
+            }
+        }
+    }
+}
+
+#[test]
 fn take_events_is_empty_when_events_are_disabled() {
     let mut tc = core();
     tc.insert(&insert_params(&vec![1, 2], &[10, 11]));
@@ -3287,9 +3549,9 @@ fn insert_coalesces_parent_linked_block_stores() {
             token_ids: vec![1, 2, 7, 8],
             block_size: 2,
             medium: StorageMedium::Gpu,
-            cache_salt: None,
+            namespace: KeyNamespace::new(None, None),
+            has_request_cache_salt: false,
             session_id: None,
-            extra_key: None,
         }]
     );
     // Events hash lazily even though the storage tier is off.
@@ -3325,9 +3587,9 @@ fn insert_attributes_stored_blocks_to_session_without_changing_hashes() {
             token_ids: key,
             block_size: 2,
             medium: StorageMedium::Gpu,
-            cache_salt: None,
+            namespace: KeyNamespace::new(None, None),
+            has_request_cache_salt: false,
             session_id: Some(Arc::from("session-a")),
-            extra_key: None,
         }]
     );
 }
@@ -3402,9 +3664,9 @@ fn extra_key_nodes_publish_token_only_event_hashes() {
             token_ids: key.clone(),
             block_size: 2,
             medium: StorageMedium::Gpu,
-            cache_salt: None,
+            namespace: KeyNamespace::new(Some("lora-a"), None),
+            has_request_cache_salt: false,
             session_id: None,
-            extra_key: Some(Arc::from("lora-a")),
         }]
     );
 
@@ -3488,6 +3750,47 @@ fn salted_event_hash_walk_is_iterative_and_on_demand() {
 }
 
 #[test]
+fn event_coalescing_respects_request_cache_salt() {
+    for (first, second, shared) in [
+        ((false, Some("tenant-a")), (false, Some("tenant-b")), false),
+        ((false, None), (true, None), false),
+        ((true, None), (true, Some("tenant-a")), false),
+        ((true, Some("tenant-a")), (true, Some("tenant-b")), false),
+        ((true, Some("tenant-a")), (true, Some("tenant-a")), false),
+        ((true, Some("tenant-a")), (true, Some("tenant-a")), true),
+        ((false, None), (true, None), true),
+    ] {
+        let mut tc = events_core(2);
+        let namespace =
+            KeyNamespace::new(None, Some("sglang-mm-v1:internal")).with_request_cache_salt(first.1);
+        let store = |index, (has_salt, salt)| KvCacheEvent::BlockStored {
+            block_hashes: vec![index as i64 + 1],
+            parent_block_hash: (index == 1).then_some(1),
+            token_ids: vec![index as i64 * 2, index as i64 * 2 + 1],
+            block_size: 2,
+            medium: StorageMedium::Gpu,
+            namespace: if shared {
+                namespace.clone()
+            } else {
+                namespace.as_ref().with_request_cache_salt(salt).to_owned()
+            },
+            has_request_cache_salt: has_salt,
+            session_id: None,
+        };
+        let same_metadata = first.0 == second.0 && (!first.0 || first.1 == second.1);
+        assert_eq!(store(0, first) == store(0, second), same_metadata);
+        for (index, metadata) in [first, second].into_iter().enumerate() {
+            tc.enqueue_kv_event_(store(index, metadata));
+        }
+        assert_eq!(
+            tc.take_events().len(),
+            if same_metadata { 1 } else { 2 },
+            "caller salts {first:?} and {second:?}, shared namespace: {shared}"
+        );
+    }
+}
+
+#[test]
 fn event_coalescing_respects_store_remove_and_clear_boundaries() {
     let mut tc = events_core(2);
     tc.enqueue_kv_event_(KvCacheEvent::BlockStored {
@@ -3496,9 +3799,9 @@ fn event_coalescing_respects_store_remove_and_clear_boundaries() {
         token_ids: vec![10, 11],
         block_size: 2,
         medium: StorageMedium::Gpu,
-        cache_salt: None,
+        namespace: KeyNamespace::new(None, None),
+        has_request_cache_salt: false,
         session_id: None,
-        extra_key: None,
     });
     assert_eq!(tc.kv_event_queue.len(), 1);
     // A different block size must not join the parent-linked store tail.
@@ -3508,9 +3811,9 @@ fn event_coalescing_respects_store_remove_and_clear_boundaries() {
         token_ids: vec![12],
         block_size: 1,
         medium: StorageMedium::Gpu,
-        cache_salt: None,
+        namespace: KeyNamespace::new(None, None),
+        has_request_cache_salt: false,
         session_id: None,
-        extra_key: None,
     });
     assert_eq!(tc.kv_event_queue.len(), 2);
     // Matching size and parent are still separated across media.
@@ -3520,9 +3823,9 @@ fn event_coalescing_respects_store_remove_and_clear_boundaries() {
         token_ids: vec![13],
         block_size: 1,
         medium: StorageMedium::Cpu,
-        cache_salt: None,
+        namespace: KeyNamespace::new(None, None),
+        has_request_cache_salt: false,
         session_id: None,
-        extra_key: None,
     });
     assert_eq!(tc.kv_event_queue.len(), 3);
     // Matching size and medium are still separated without the parent link.
@@ -3532,9 +3835,9 @@ fn event_coalescing_respects_store_remove_and_clear_boundaries() {
         token_ids: vec![14],
         block_size: 1,
         medium: StorageMedium::Cpu,
-        cache_salt: None,
+        namespace: KeyNamespace::new(None, None),
+        has_request_cache_salt: false,
         session_id: None,
-        extra_key: None,
     });
     assert_eq!(tc.kv_event_queue.len(), 4);
     tc.enqueue_kv_event_(KvCacheEvent::BlockRemoved {
@@ -3580,9 +3883,9 @@ fn event_coalescing_respects_store_remove_and_clear_boundaries() {
         token_ids: vec![10, 11],
         block_size: 2,
         medium: StorageMedium::Gpu,
-        cache_salt: Some(Arc::from("tenant-a")),
+        namespace: KeyNamespace::new(None, Some("tenant-a")),
+        has_request_cache_salt: false,
         session_id: None,
-        extra_key: None,
     });
     tc.enqueue_kv_event_(KvCacheEvent::BlockStored {
         block_hashes: vec![2],
@@ -3590,9 +3893,9 @@ fn event_coalescing_respects_store_remove_and_clear_boundaries() {
         token_ids: vec![12, 13],
         block_size: 2,
         medium: StorageMedium::Gpu,
-        cache_salt: Some(Arc::from("tenant-b")),
+        namespace: KeyNamespace::new(None, Some("tenant-b")),
+        has_request_cache_salt: false,
         session_id: None,
-        extra_key: None,
     });
     assert_eq!(tc.kv_event_queue.len(), 2);
 
@@ -3604,9 +3907,9 @@ fn event_coalescing_respects_store_remove_and_clear_boundaries() {
         token_ids: vec![10, 11],
         block_size: 2,
         medium: StorageMedium::Gpu,
-        cache_salt: None,
+        namespace: KeyNamespace::new(None, None),
+        has_request_cache_salt: false,
         session_id: None,
-        extra_key: None,
     });
     tc.enqueue_kv_event_(KvCacheEvent::BlockStored {
         block_hashes: vec![2],
@@ -3614,9 +3917,9 @@ fn event_coalescing_respects_store_remove_and_clear_boundaries() {
         token_ids: vec![12, 13],
         block_size: 2,
         medium: StorageMedium::Gpu,
-        cache_salt: None,
+        namespace: KeyNamespace::new(Some("lora-a"), None),
+        has_request_cache_salt: false,
         session_id: None,
-        extra_key: Some(Arc::from("lora-a")),
     });
     assert_eq!(tc.kv_event_queue.len(), 2);
     tc.enqueue_kv_event_(KvCacheEvent::BlockRemoved {
@@ -3795,6 +4098,8 @@ fn bigram_insert_events_carry_pair_token_payloads() {
         namespace: Default::default(),
         value: Tensor::from_slice(&[10i64, 11]),
         mamba_value: None,
+        mamba_host_value: None,
+        allow_missing_mamba: false,
         prev_prefix_len: 0,
         swa_evicted_seqlen: 0,
         swa_branching_seqlen: None,
@@ -3815,9 +4120,9 @@ fn bigram_insert_events_carry_pair_token_payloads() {
             token_ids: vec![(1, 2), (2, 3)],
             block_size: 1,
             medium: StorageMedium::Gpu,
-            cache_salt: None,
+            namespace: KeyNamespace::new(None, None),
+            has_request_cache_salt: false,
             session_id: None,
-            extra_key: None,
         }]
     );
 }
@@ -3828,6 +4133,10 @@ fn finish_write_through_emits_cpu_stored_events() {
     tc.set_hicache_enabled();
     tc.insert(&insert_params(&vec![1], &[10]));
     let leaf = tc.match_prefix(&match_params(&vec![1])).best_match_node_id;
+    tc.commit_backup(leaf, Tensor::from_slice(&[100i64]), HashMap::new())
+        .expect("live test node");
+    tc.mark_write_through_pending(vec![leaf], leaf)
+        .expect("live test node");
     let _ = tc.take_events();
     tc.finish_write_through(vec![leaf], leaf)
         .expect("live test node");
@@ -3840,9 +4149,9 @@ fn finish_write_through_emits_cpu_stored_events() {
             token_ids: vec![1],
             block_size: 1,
             medium: StorageMedium::Cpu,
-            cache_salt: None,
+            namespace: KeyNamespace::new(None, None),
+            has_request_cache_salt: false,
             session_id: None,
-            extra_key: None,
         }]
     );
 }
@@ -3898,9 +4207,9 @@ fn load_back_commit_emits_gpu_stored_events() {
             token_ids: vec![1],
             block_size: 1,
             medium: StorageMedium::Gpu,
-            cache_salt: None,
+            namespace: KeyNamespace::new(None, None),
+            has_request_cache_salt: false,
             session_id: None,
-            extra_key: None,
         }]
     );
 }
@@ -3919,9 +4228,9 @@ fn unevict_on_insert_emits_a_gpu_stored_event() {
             token_ids: vec![1],
             block_size: 1,
             medium: StorageMedium::Gpu,
-            cache_salt: None,
+            namespace: KeyNamespace::new(None, None),
+            has_request_cache_salt: false,
             session_id: None,
-            extra_key: None,
         }]
     );
 }
@@ -4011,9 +4320,9 @@ fn split_insert_stores_only_the_new_block_chained_to_the_split_parent() {
             token_ids: vec![5, 6],
             block_size: 2,
             medium: StorageMedium::Gpu,
-            cache_salt: None,
+            namespace: KeyNamespace::new(None, None),
+            has_request_cache_salt: false,
             session_id: None,
-            extra_key: None,
         }]
     );
     // The split divided the page hashes between the two fragments.
@@ -4052,16 +4361,21 @@ fn finish_write_through_after_a_split_publishes_both_fragments() {
     let new_node_id = result
         .cache_actions
         .iter()
-        .find_map(|action| match action {
-            CacheAction::UpdatePendingBackupOnNodeSplit {
-                ack_id,
-                new_node_id,
-                ..
-            } => {
-                assert_eq!(*ack_id, Some(leaf));
-                Some(*new_node_id)
+        .find_map(|action| {
+            match action
+                .as_any()
+                .downcast_ref::<UpdatePendingBackupOnNodeSplit>()
+            {
+                Some(UpdatePendingBackupOnNodeSplit {
+                    ack_id,
+                    new_node_id,
+                    ..
+                }) => {
+                    assert_eq!(*ack_id, Some(leaf));
+                    Some(*new_node_id)
+                }
+                _ => None,
             }
-            _ => None,
         })
         .expect("the split relocates the pending write-through");
     // Nothing reaches the host tier before the ack.
@@ -4094,9 +4408,9 @@ fn finish_write_through_after_a_split_publishes_both_fragments() {
             token_ids: vec![1, 2, 3, 4],
             block_size: 2,
             medium: StorageMedium::Cpu,
-            cache_salt: None,
+            namespace: KeyNamespace::new(None, None),
+            has_request_cache_salt: false,
             session_id: None,
-            extra_key: None,
         }]
     );
     // The matching ack cleared the pending mark on both fragments.
@@ -4426,9 +4740,9 @@ fn insert_host_publishes_a_host_store_event() {
             token_ids: key,
             block_size: 2,
             medium: StorageMedium::Cpu,
-            cache_salt: None,
+            namespace: KeyNamespace::new(None, None),
+            has_request_cache_salt: false,
             session_id: None,
-            extra_key: None,
         }]
     );
 }
@@ -4520,10 +4834,9 @@ fn insert_host_refill_preserves_split_actions_and_lengths() {
     assert_eq!(result.total_len, 2);
     assert!(result.inserted_host_node.is_some());
     assert!(!result.host_insert_dropped);
-    assert!(matches!(
-        result.cache_actions.as_slice(),
-        [CacheAction::UpdatePendingBackupOnNodeSplit { ack_id, .. }] if *ack_id == Some(leaf)
-    ));
+    assert!(
+        matches!(result.cache_actions.as_slice(), [action] if matches!(action.as_any().downcast_ref::<UpdatePendingBackupOnNodeSplit>(), Some(UpdatePendingBackupOnNodeSplit { ack_id, .. }) if *ack_id == Some(leaf)))
+    );
 }
 
 #[test]
@@ -5031,6 +5344,46 @@ fn demote_rejects_unbackuped_and_evicted_nodes() {
     ));
 }
 
+// A write-back victim [1] whose D->H copy is queued but not acknowledged:
+// its host value is committed and it stays an unlocked D-leaf.
+fn leaf_with_write_in_flight(tc: &mut UnifiedTreeCore<Vec<i64>>) -> NodeId {
+    tc.insert(&insert_params(&vec![1], &[10]));
+    let leaf = tc.match_prefix(&match_params(&vec![1])).best_match_node_id;
+    tc.commit_backup(leaf, Tensor::from_slice(&[20i64]), HashMap::new())
+        .expect("live test node");
+    tc.mark_write_through_pending(vec![leaf], leaf)
+        .expect("live test node");
+    assert!(tc.inspect_is_device_evictable_leaf(leaf));
+    leaf
+}
+
+#[test]
+#[should_panic(expected = "while write Some(")]
+fn demote_panics_while_the_backup_still_reads_the_device_slots() {
+    let mut tc = write_back_core();
+    let leaf = leaf_with_write_in_flight(&mut tc);
+    let _ = tc.demote(leaf);
+}
+
+#[test]
+#[should_panic(expected = "in flight")]
+fn evicting_a_device_leaf_panics_while_its_write_is_in_flight() {
+    let mut tc = write_back_core();
+    let leaf = leaf_with_write_in_flight(&mut tc);
+    let _ = tc.evict_device_leaf(leaf, /* is_write_back = */ true);
+}
+
+#[test]
+fn demote_after_the_ack_frees_the_device_slots() {
+    let mut tc = write_back_core();
+    let leaf = leaf_with_write_in_flight(&mut tc);
+    tc.finish_write_through(vec![leaf], leaf)
+        .expect("live test node");
+    let step = tc.demote(leaf).expect("acked backup");
+    assert_eq!(step.tracker[&FULL], 1);
+    tc.sanity_check(&[], &[]);
+}
+
 #[test]
 fn fallible_node_boundaries_reject_stale_handles() {
     let mut tc = core();
@@ -5049,6 +5402,7 @@ fn fallible_node_boundaries_reject_stale_handles() {
             vec![1],
             Tensor::from_slice(&[10i64]),
             vec!["hash".to_string()],
+            None,
         ),
         Err(TreeCoreRuntimeError::NodeAccess(NodeAccessError { node_id }))
             if node_id == stale_root
@@ -5603,12 +5957,13 @@ fn insert_page_size_two_splits_mid_page_divergence_at_the_page_boundary() {
     // The keys share 3 atoms but pages quantize the overlap down to 2.
     let result = tc.insert(&insert_params(&vec![1, 2, 3, 9], &[20, 21, 22, 29]));
     assert_eq!(result.prefix_len, 2);
-    let [CacheAction::FreeDeviceKV(freed)] = result.cache_actions.as_slice() else {
+    let [action] = result.cache_actions.as_slice() else {
         panic!(
             "expected one FreeDeviceKV action, got {:?}",
             action_kinds(&result.cache_actions)
         );
     };
+    let FreeDeviceKV { indices: freed } = expect_action::<FreeDeviceKV>(action.as_ref());
     assert_eq!(freed.len(), 1);
     assert!(freed[0].equal(&Tensor::from_slice(&[20i64, 21])));
     let prefix = tc
@@ -7391,6 +7746,8 @@ fn size_accessors_mirror_the_full_component_state() {
 #[test]
 fn swa_size_accessors_mirror_the_swa_component_state() {
     let mut tc = core();
+    // The accessors read the tree's window slot, so the tree needs one.
+    tc.register_component_(Arc::new(SwaComponentForTest));
     tc.component_state_mut(SWA).evictable_size = 2;
     tc.component_state_mut(SWA).protected_size = 1;
     assert_eq!(tc.swa_evictable_size(), 2);
@@ -8630,12 +8987,13 @@ fn insert_unevicts_a_tombstoned_deep_node() {
             .device_value(tc.arena.resolve(leaf).expect("live test node"), FULL)
             .equal(&Tensor::from_slice(&[33i64, 34]))
     );
-    let [CacheAction::FreeDeviceKV(freed)] = result.cache_actions.as_slice() else {
+    let [action] = result.cache_actions.as_slice() else {
         panic!(
             "expected one FreeDeviceKV action, got {:?}",
             action_kinds(&result.cache_actions)
         );
     };
+    let FreeDeviceKV { indices: freed } = expect_action::<FreeDeviceKV>(action.as_ref());
     assert!(freed[0].equal(&Tensor::from_slice(&[30i64, 31, 32])));
 }
 
@@ -8647,12 +9005,13 @@ fn insert_ragged_key_onto_an_existing_prefix_page_size_two() {
     assert_eq!(result.prefix_len, 2);
     // The ragged tail never enters: no new leaf, the aligned span is duplicate.
     assert_eq!(tc.arena.len(), 2);
-    let [CacheAction::FreeDeviceKV(freed)] = result.cache_actions.as_slice() else {
+    let [action] = result.cache_actions.as_slice() else {
         panic!(
             "expected one FreeDeviceKV action, got {:?}",
             action_kinds(&result.cache_actions)
         );
     };
+    let FreeDeviceKV { indices: freed } = expect_action::<FreeDeviceKV>(action.as_ref());
     assert!(freed[0].equal(&Tensor::from_slice(&[20i64, 21])));
 }
 
@@ -8664,16 +9023,18 @@ fn insert_ragged_key_traverses_a_node_before_the_tail_page_size_two() {
     let result = tc.insert(&insert_params(&vec![1, 2, 3, 4, 5], &[30, 31, 32, 33, 34]));
     assert_eq!(result.prefix_len, 4);
     assert_eq!(tc.arena.len(), 3);
-    let [
-        CacheAction::FreeDeviceKV(freed_head),
-        CacheAction::FreeDeviceKV(freed_tail),
-    ] = result.cache_actions.as_slice()
-    else {
+    let [action0, action1] = result.cache_actions.as_slice() else {
         panic!(
             "expected one FreeDeviceKV per walked node, got {:?}",
             action_kinds(&result.cache_actions)
         );
     };
+    let FreeDeviceKV {
+        indices: freed_head,
+    } = expect_action::<FreeDeviceKV>(action0.as_ref());
+    let FreeDeviceKV {
+        indices: freed_tail,
+    } = expect_action::<FreeDeviceKV>(action1.as_ref());
     assert!(freed_head[0].equal(&Tensor::from_slice(&[30i64, 31])));
     assert!(freed_tail[0].equal(&Tensor::from_slice(&[32i64, 33])));
 }
@@ -8703,7 +9064,7 @@ fn deferrable_dup_frees_ride_the_final_step_without_suspension() {
     let mut tc = core();
     tc.insert(&insert_params(&vec![1, 2, 3], &[10, 11, 12]));
     let step = tc.begin_insert(&insert_params(&vec![1, 2, 3, 4], &[20, 21, 22, 13]));
-    assert_eq!(action_kinds(&step.actions), vec!["FreeDeviceKV"]);
+    assert_eq!(action_kinds(&step.actions), vec!["free_device_kv"]);
     let result = step
         .result
         .expect("a deferrable-only walk completes in one step");
@@ -8738,11 +9099,9 @@ fn walk_backup_crossing_suspends_then_resume_completes() {
     assert!(tc.has_ongoing_insert());
     assert_eq!(
         action_kinds(&step.actions),
-        vec!["FreeDeviceKV", "BackupKV"]
+        vec!["free_device_kv", "backup_kv"]
     );
-    let CacheAction::BackupKV(backup) = &step.actions[1] else {
-        unreachable!();
-    };
+    let backup = expect_action::<BackupKV>(step.actions[1].as_ref());
     assert_eq!(backup.node_ids, vec![tc.arena.node(a).id]);
 
     let done = tc.resume_insert();
@@ -8830,7 +9189,7 @@ fn resume_insert_completes_after_an_on_path_host_leaf_is_evicted() {
     assert!(step.result.is_none());
     assert_eq!(
         action_kinds(&step.actions),
-        vec!["FreeDeviceKV", "BackupKV"]
+        vec!["free_device_kv", "backup_kv"]
     );
     // The barrier's backup host-evicts the on-path H-leaf before committing.
     let mut tracker = HashMap::from([(FULL, 0)]);
@@ -8878,9 +9237,11 @@ fn aborted_barrier_crossing_refires_on_the_next_insert() {
     let backups: Vec<_> = step
         .actions
         .iter()
-        .filter_map(|action| match action {
-            CacheAction::BackupKV(backup) => Some(backup.node_ids.clone()),
-            _ => None,
+        .filter_map(|action| {
+            action
+                .as_any()
+                .downcast_ref::<BackupKV>()
+                .map(|backup| backup.node_ids.clone())
         })
         .collect();
     assert_eq!(backups, vec![vec![tc.arena.node(a).id]]);
@@ -8948,9 +9309,11 @@ fn one_insert_walk_fires_two_crossings_around_a_backuped_middle() {
     let backups: Vec<_> = result
         .cache_actions
         .iter()
-        .filter_map(|action| match action {
-            CacheAction::BackupKV(backup) => Some(backup.node_ids.clone()),
-            _ => None,
+        .filter_map(|action| {
+            action
+                .as_any()
+                .downcast_ref::<BackupKV>()
+                .map(|backup| backup.node_ids.clone())
         })
         .collect();
     assert_eq!(backups, vec![vec![top], vec![deep]]);
@@ -9204,6 +9567,8 @@ fn sequence_insert_params<'k>(
         namespace: Default::default(),
         value: Tensor::from_slice(&kv),
         mamba_value,
+        mamba_host_value: None,
+        allow_missing_mamba: false,
         prev_prefix_len,
         swa_evicted_seqlen: 0,
         swa_branching_seqlen: None,
@@ -9474,8 +9839,10 @@ fn match_with_borrowed_validators_retains_walk_state_and_common_postprocessing()
             result.best_match_node_id,
             if enable_hicache { tail_id } else { head_id }
         );
+        assert_eq!(result.last_visited_node_id, Some(tail_id));
         assert_eq!(result.full_kv_hit_length, 4);
         assert_eq!(result.device_prefix_len, 2);
+        assert!(result.full_device_match_len.is_none());
         tc.sanity_check(&[], &[]);
     }
 }
@@ -9505,17 +9872,17 @@ fn caller_owned_overlap_drains_split_and_backup_before_duplicate_frees() {
     );
     assert_eq!(
         action_kinds(&walk.pending_actions),
-        vec!["UpdatePendingBackupOnNodeSplit"]
+        vec!["update_pending_backup_on_node_split"]
     );
     assert!(!walk.has_barrier_actions_since(0));
-    walk.pending_actions.push(CacheAction::BackupKV(BackupKV {
+    walk.pending_actions.push(Box::new(BackupKV {
         node_ids: vec![node.id],
     }));
     assert!(walk.has_barrier_actions_since(0));
     let actions = std::mem::take(&mut walk.pending_actions);
     assert_eq!(
         action_kinds(&actions),
-        vec!["UpdatePendingBackupOnNodeSplit", "BackupKV"]
+        vec!["update_pending_backup_on_node_split", "backup_kv"]
     );
     assert_eq!(tc.arena.node(head).parent(), tc.arena.root());
     assert_eq!(
@@ -9537,10 +9904,8 @@ fn caller_owned_overlap_drains_split_and_backup_before_duplicate_frees() {
     ));
     let step = walk.finish();
     assert_eq!(step.result.unwrap().prefix_len, 2);
-    assert_eq!(action_kinds(&step.actions), vec!["FreeDeviceKV"]);
-    let CacheAction::FreeDeviceKV(frees) = &step.actions[0] else {
-        unreachable!()
-    };
+    assert_eq!(action_kinds(&step.actions), vec!["free_device_kv"]);
+    let FreeDeviceKV { indices: frees } = expect_action::<FreeDeviceKV>(step.actions[0].as_ref());
     assert!(frees[0].equal(&Tensor::from_slice(&[20i64, 21])));
     assert!(!tc.has_ongoing_insert());
     tc.sanity_check(&[], &[]);
@@ -9564,7 +9929,7 @@ fn caller_owned_walk_can_abort_after_split_without_claiming_donor() {
     drop(walk);
     assert_eq!(
         action_kinds(&actions),
-        vec!["UpdatePendingBackupOnNodeSplit"]
+        vec!["update_pending_backup_on_node_split"]
     );
     assert!(!tc.has_ongoing_insert());
     assert!(tc.end_insert().is_empty());
@@ -9577,7 +9942,7 @@ fn caller_owned_walk_can_abort_after_split_without_claiming_donor() {
     assert!(matched_device_indices(&tc, &matched).equal(&Tensor::from_slice(&[10i64, 11, 12, 13])));
     let result = tc.insert(&params);
     assert_eq!(result.prefix_len, 2);
-    assert_eq!(action_kinds(&result.cache_actions), vec!["FreeDeviceKV"]);
+    assert_eq!(action_kinds(&result.cache_actions), vec!["free_device_kv"]);
     tc.sanity_check(&[], &[]);
 }
 
@@ -9662,15 +10027,12 @@ fn overlap_context_reaches_swa_before_it_replaces_unlocked_full_ids() {
     );
     assert!(walk.has_barrier_actions_since(start));
     let actions = std::mem::take(&mut walk.pending_actions);
-    assert_eq!(action_kinds(&actions), vec!["RecoverSwaWithLockedFull"]);
-    let CacheAction::RecoverSwaWithLockedFull {
+    assert_eq!(action_kinds(&actions), vec!["recover_swa_with_locked_full"]);
+    let RecoverSwaWithLockedFull {
         node_id: actual_node_id,
         kept_full,
         incoming_full,
-    } = &actions[0]
-    else {
-        unreachable!()
-    };
+    } = expect_action::<RecoverSwaWithLockedFull>(actions[0].as_ref());
     assert_eq!(*actual_node_id, node_id);
     assert!(kept_full.equal(&kept));
     assert!(incoming_full.equal(&Tensor::from_slice(&[20i64, 21])));

@@ -2,6 +2,7 @@
 title: Step3-VL-10B
 metatags:
     description: "Deploy Step3-VL-10B multimodal model with SGLang - compact 10B dense model with frontier-level vision understanding, complex reasoning, and tool calling capabilities."
+modalities: [text]
 ---
 
 import { Step3VL10BDeployment } from '/src/snippets/autoregressive/step-3vl-10b-deployment.jsx';
@@ -502,7 +503,7 @@ python -m sglang.launch_server \
 - Benchmark Command:
 
 ```shell Command
-python3 -m sglang.bench_serving \
+python3 -m sglang.benchmark.serving \
   --backend sglang-oai-chat \
   --host 127.0.0.1 \
   --port 30000 \
@@ -564,7 +565,7 @@ Max ITL (ms):                            8.24
 - Benchmark Command:
 
 ```shell Command
-python3 -m sglang.bench_serving \
+python3 -m sglang.benchmark.serving \
   --backend sglang-oai-chat \
   --host 127.0.0.1 \
   --port 30000 \
