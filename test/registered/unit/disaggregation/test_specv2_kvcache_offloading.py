@@ -276,7 +276,7 @@ class TestReleaseFinishedReq(unittest.TestCase):
         self.assertNotIn(req, manager.offload_inflight)
 
 
-class TestSamplingMaskAbortOffload(CustomTestCase):
+class TestUncommittedAbortOffload(CustomTestCase):
     def setUp(self):
         super().setUp()
         enter_scope(self, published_topology())
@@ -306,7 +306,7 @@ class TestSamplingMaskAbortOffload(CustomTestCase):
                     disaggregation_decode_enable_offload_kvcache=True,
                     enable_hisparse=False,
                 ):
-                    SchedulerBatchResultProcessor._handle_sampling_mask_abort(
+                    SchedulerBatchResultProcessor._release_uncommitted_abort(
                         processor, req
                     )
 
