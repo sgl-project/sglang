@@ -2070,42 +2070,76 @@ def triton_sparse_mla_fwd(
                 kv_splits=decode_splits,
                 decode_tuned=True,
             )
-    if (
-        not kv_mxfp4
-        and _HIP_SPLIT_MIN_ROWS <= seq <= _HIP_SPLIT_MAX_ROWS
-        and is_gfx95_supported()
-    ):
-        from sglang.kernels.ops.attention.dsa.sparse_mla_prefill_gfx950 import (
-            sparse_mla_decode_splits,
-            sparse_mla_split_gfx950,
-            supports_sparse_mla_prefill_gfx950,
-        )
-
-        if supports_sparse_mla_prefill_gfx950(q_nope, q_rope, kv, d_v):
-            return sparse_mla_split_gfx950(
-                q_nope,
-                q_rope,
-                kv,
-                indices,
-                sm_scale,
-                sparse_mla_decode_splits(seq),
-                d_v=d_v,
-                return_lse=return_lse,
+    if _HIP_SPLIT_MIN_ROWS <= seq <= _HIP_SPLIT_MAX_ROWS and is_gfx95_supported():
+        if kv_mxfp4:
+            from sglang.kernels.ops.attention.dsa.sparse_mla_prefill_mxfp4_gfx950 import (
+                sparse_mla_mxfp4_decode_splits,
+                sparse_mla_split_mxfp4_gfx950,
+                supports_sparse_mla_prefill_mxfp4_gfx950,
             )
-    if not kv_mxfp4 and base_ctas > num_cu and is_gfx95_supported():
-        from sglang.kernels.ops.attention.dsa.sparse_mla_prefill_gfx950 import (
-            sparse_mla_prefill_gfx950,
-            supports_sparse_mla_prefill_gfx950,
-        )
 
-        if supports_sparse_mla_prefill_gfx950(q_nope, q_rope, kv, d_v):
-            return sparse_mla_prefill_gfx950(
-                q_nope, q_rope, kv, indices, sm_scale, d_v, return_lse=return_lse
+            if topk > 0 and supports_sparse_mla_prefill_mxfp4_gfx950(
+                q_nope, q_rope, kv, d_v
+            ):
+                return sparse_mla_split_mxfp4_gfx950(
+                    q_nope,
+                    q_rope,
+                    kv,
+                    indices,
+                    sm_scale,
+                    sparse_mla_mxfp4_decode_splits(seq, topk),
+                    d_v=d_v,
+                    return_lse=return_lse,
+                )
+        else:
+            from sglang.kernels.ops.attention.dsa.sparse_mla_prefill_gfx950 import (
+                sparse_mla_decode_splits,
+                sparse_mla_split_gfx950,
+                supports_sparse_mla_prefill_gfx950,
             )
-        print_info_once(
-            "gfx950 sparse MLA prefill takes only 656-byte fp8_ds_mla rows and at "
-            "most 16 heads; long prefill stays on Triton"
-        )
+
+            if supports_sparse_mla_prefill_gfx950(q_nope, q_rope, kv, d_v):
+                return sparse_mla_split_gfx950(
+                    q_nope,
+                    q_rope,
+                    kv,
+                    indices,
+                    sm_scale,
+                    sparse_mla_decode_splits(seq),
+                    d_v=d_v,
+                    return_lse=return_lse,
+                )
+    if base_ctas > num_cu and is_gfx95_supported():
+        if kv_mxfp4:
+            from sglang.kernels.ops.attention.dsa.sparse_mla_prefill_mxfp4_gfx950 import (
+                sparse_mla_prefill_mxfp4_gfx950,
+                supports_sparse_mla_prefill_mxfp4_gfx950,
+            )
+
+            if topk > 0 and supports_sparse_mla_prefill_mxfp4_gfx950(
+                q_nope, q_rope, kv, d_v
+            ):
+                return sparse_mla_prefill_mxfp4_gfx950(
+                    q_nope, q_rope, kv, indices, sm_scale, d_v, return_lse=return_lse
+                )
+            print_info_once(
+                "gfx950 sparse MLA MXFP4 prefill takes only 400-byte mxfp4_ds_mla rows and at "
+                "most 16 heads; long prefill stays on Triton"
+            )
+        else:
+            from sglang.kernels.ops.attention.dsa.sparse_mla_prefill_gfx950 import (
+                sparse_mla_prefill_gfx950,
+                supports_sparse_mla_prefill_gfx950,
+            )
+
+            if supports_sparse_mla_prefill_gfx950(q_nope, q_rope, kv, d_v):
+                return sparse_mla_prefill_gfx950(
+                    q_nope, q_rope, kv, indices, sm_scale, d_v, return_lse=return_lse
+                )
+            print_info_once(
+                "gfx950 sparse MLA prefill takes only 656-byte fp8_ds_mla rows and at "
+                "most 16 heads; long prefill stays on Triton"
+            )
     if base_ctas > num_cu:
         # The single-pass kernel needs H <= 16 or a power of two (DCP decode
         # gathers q from the group, e.g. 96 heads); the fused kernel masks heads.
