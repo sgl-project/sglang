@@ -170,7 +170,7 @@ export const config = {
     },
     {
       match: { hw: "xeon", variant: "default", quant: "bf16", strategy: "balanced", nodes: "single" },
-      verified: false,
+      verified: true,
       env: [],
       flags: [
         "--model-path {{MODEL_NAME}}",
