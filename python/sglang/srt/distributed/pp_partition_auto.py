@@ -561,10 +561,7 @@ def layer_layout(model_config) -> Tuple[List[str], Sequence[int]]:
             else "layer"
             for i in range(num_layers)
         ], linear_layers
-    if (
-        model_config.is_hybrid_swa
-        and model_config.swa_attention_layer_ids is not None
-    ):
+    if model_config.is_hybrid_swa and model_config.swa_attention_layer_ids is not None:
         swa = set(model_config.swa_attention_layer_ids)
         return [
             "sliding_attention" if i in swa else "full_attention"

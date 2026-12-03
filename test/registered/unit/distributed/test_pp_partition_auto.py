@@ -314,9 +314,7 @@ class TestHybridStateLayers(CustomTestCase):
         config = SimpleNamespace(
             num_hidden_layers=12, is_hybrid_swa=True, swa_attention_layer_ids=None
         )
-        with patch(
-            "sglang.srt.configs.hybrid_arch.mambaish_config", return_value=None
-        ):
+        with patch("sglang.srt.configs.hybrid_arch.mambaish_config", return_value=None):
             kinds, state_layers = ppa.layer_layout(config)
         self.assertEqual(kinds, ["layer"] * 12)
         self.assertEqual(state_layers, ())
