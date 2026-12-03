@@ -1137,7 +1137,7 @@ dense switching; under ring parallelism the target must be ring-capable. Note
 `sage_attn` / `sage_attn_3` are lossy (quantized attention) — validate quality
 on your workload.
 
-### Per-step precision (`quality="high"`)
+### Per-step precision
 
 Quantized attention costs the most quality on the first and last denoising
 steps, where the layout and the fine detail are set. A `quality="high"` request
