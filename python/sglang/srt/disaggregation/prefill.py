@@ -749,9 +749,13 @@ class PrefillBootstrapQueue:
                 req.time_stats.set_wait_queue_entry_time()
                 req.arrival_processed_tokens = self.scheduler.processed_tokens_counter
             else:
-                raise RuntimeError(
-                    f"Unexpected poll state {poll} for req {req.rid} in move_bootstrapped"
+                # A sender past the handshake while its request still waits here
+                # (a racing n>1 fan-out) fails that request, not the scheduler.
+                logger.warning(
+                    f"Unexpected poll state {poll} for req {req.rid} in "
+                    "move_bootstrapped; failing the request."
                 )
+                self.scheduler.handle_bootstrap_failure(req)
 
         move(bootstrapped_reqs, dst)
 
@@ -1778,9 +1782,13 @@ class SchedulerDisaggregationPrefillMixin:
             self.checkpoint_disagg_prefill(req)
             return True
         else:
-            raise RuntimeError(
-                f"Unexpected poll state {poll} for req {req.rid} in handle_pending_bootstrap"
+            # As in move_bootstrapped: fail the request, not the scheduler.
+            logger.warning(
+                f"Unexpected poll state {poll} for req {req.rid} in "
+                "handle_pending_bootstrap; failing the request."
             )
+            self.handle_bootstrap_failure(req)
+            return False
 
     def _can_send_kv_on_transfer_info(self: Scheduler) -> bool:
         """PP resolves parked requests on a cross-stage poll, unified memory may

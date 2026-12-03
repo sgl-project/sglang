@@ -241,10 +241,6 @@ class StreamOrderedMmFeaturePool:
         self._recycle_thread.start()
 
     @property
-    def usable_size(self) -> int:
-        return self.memory_size - self.data_start
-
-    @property
     def active_lease_count(self) -> int:
         with self._lock:
             return len(self._occupied)
