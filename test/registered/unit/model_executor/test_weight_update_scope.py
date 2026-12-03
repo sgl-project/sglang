@@ -1,0 +1,110 @@
+"""A runner's online weight update restores, loads and post-processes its
+weights with the MoE choices its layers were built with, so a draft built with
+its own MoE runner prepares reloaded weights for that runner."""
+
+import unittest
+from types import SimpleNamespace
+from unittest import mock
+
+from sglang.srt.configs.model_execution import (
+    ModelExecutionConfig,
+    ModelRole,
+    build_moe_backends,
+)
+from sglang.srt.layers.moe.utils import get_moe_runner_backend, initialize_moe_config
+from sglang.srt.model_executor import model_runner as mr
+from sglang.srt.model_executor.model_runner_components import (
+    weight_updater as updater_module,
+)
+from sglang.srt.runtime_context import (
+    get_context,
+    install_model_execution_configs,
+)
+from sglang.test.ci.ci_register import register_cpu_ci
+from sglang.test.test_utils import CustomTestCase
+
+register_cpu_ci(est_time=5, suite="base-a-test-cpu")
+
+
+class TestWeightUpdateScope(CustomTestCase):
+    def setUp(self):
+        override = get_context().override_server_args(
+            moe_runner_backend="triton",
+            moe_a2a_backend="none",
+            speculative_moe_runner_backend="cutlass",
+            speculative_algorithm="STANDALONE",
+            speculative_num_steps=3,
+            speculative_eagle_topk=1,
+            speculative_num_draft_tokens=4,
+        )
+        override.install()
+        self.addCleanup(override.restore)
+        initialize_moe_config()
+        install_model_execution_configs(
+            {
+                role: ModelExecutionConfig(moe_backends=build_moe_backends(role))
+                for role in (ModelRole.TARGET, ModelRole.DRAFT)
+            }
+        )
+
+    def _updater(self, is_draft_worker):
+        runner = mr.ModelRunner.__new__(mr.ModelRunner)
+        runner.is_draft_worker = is_draft_worker
+        runner.model = SimpleNamespace()
+        return runner, updater_module.WeightUpdater(
+            tp_rank=0,
+            device="cpu",
+            gpu_id=0,
+            model_config=None,
+            custom_weight_loaders={},
+            get_model=lambda: runner.model,
+            update_model_fields=lambda *args, **kwargs: None,
+            recapture_cuda_graph=lambda: None,
+            get_model_runner=lambda: runner,
+            weight_scope=runner.weight_update_scope,
+        )
+
+    def _session_runners(self, updater):
+        seen = {}
+
+        def record(name):
+            def call(*args, **kwargs):
+                seen[name] = get_moe_runner_backend().value
+
+            return call
+
+        loader = updater_module.DefaultModelLoader
+        with (
+            mock.patch.object(
+                loader, "restore_weights_before_loading", record("restore")
+            ),
+            mock.patch.object(loader, "postprocess_weights", record("postprocess")),
+            mock.patch.object(updater_module, "post_load_weights", record("post_load")),
+            mock.patch.object(updater_module, "_discard_pending_weight_halves"),
+            mock.patch.object(
+                updater_module, "_unpaired_weight_halves_error", return_value=None
+            ),
+        ):
+            updater.begin_weight_update()
+            updater.end_weight_update(run_post_load=True)
+        return seen
+
+    def test_draft_update_post_processes_for_the_draft_runner(self):
+        _, updater = self._updater(is_draft_worker=True)
+        seen = self._session_runners(updater)
+        self.assertEqual(
+            seen,
+            {"restore": "cutlass", "post_load": "cutlass", "postprocess": "cutlass"},
+        )
+        self.assertEqual(get_moe_runner_backend().value, "triton")
+
+    def test_target_update_post_processes_for_the_target_runner(self):
+        _, updater = self._updater(is_draft_worker=False)
+        seen = self._session_runners(updater)
+        self.assertEqual(
+            seen, {"restore": "triton", "post_load": "triton", "postprocess": "triton"}
+        )
+
+
+if __name__ == "__main__":
+    unittest.main()

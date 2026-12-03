@@ -718,6 +718,7 @@ class ModelRunner:
             update_model_fields=self.update_model_fields,
             recapture_cuda_graph=self.recapture_decode_cuda_graph,
             get_model_runner=lambda: self,
+            weight_scope=self.weight_update_scope,
         )
 
     def init_spec_aux_hidden_state(self):
@@ -1774,6 +1775,19 @@ class ModelRunner:
         if entry is not None and entry.shared_experts is not None:
             values["shared_experts"] = entry.shared_experts
         return get_model().override(**values)
+
+    @contextlib.contextmanager
+    def weight_update_scope(self):
+        """The scope a weight update of this runner runs in: its model scope,
+        with the MoE choices its layers were built with, since post-processing
+        prepares the reloaded weights for them."""
+        entry = self._execution_config()
+        with self.model_context(), contextlib.ExitStack() as stack:
+            if entry is not None and entry.moe_backends is not None:
+                stack.enter_context(
+                    get_model().override(moe_backends=entry.moe_backends)
+                )
+            yield
 
     # Resolved here, once, only for a runner whose process installed no table
     # (tools and tests that build a runner without a scheduler).
