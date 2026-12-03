@@ -175,6 +175,7 @@
                 "49": 721.13
             },
             "expected_e2e_ms": 37190.98,
+            "expected_load_ms": 44000.0,
             "expected_avg_denoise_ms": 723.72,
             "expected_median_denoise_ms": 724.7,
             "estimated_full_test_time_s": 137.0
@@ -308,6 +309,7 @@
                 "49": 463.49
             },
             "expected_e2e_ms": 26134.51,
+            "expected_load_ms": 38300.0,
             "expected_avg_denoise_ms": 473.44,
             "expected_median_denoise_ms": 476.72,
             "estimated_full_test_time_s": 101.5
@@ -377,6 +379,7 @@
                 "49": 2680.93
             },
             "expected_e2e_ms": 138624.98,
+            "expected_load_ms": 75240.0,
             "expected_avg_denoise_ms": 2686.91,
             "expected_median_denoise_ms": 2691.24
         },
