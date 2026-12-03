@@ -24,6 +24,10 @@ from sglang.multimodal_gen.runtime.distributed.parallel_state import (
 )
 from sglang.multimodal_gen.runtime.layers.activation import get_act_fn
 from sglang.multimodal_gen.runtime.layers.attention import LocalAttention, USPAttention
+from sglang.multimodal_gen.runtime.layers.attention.backends.sdpa import (
+    torch_default_sdpa_backends,
+)
+from sglang.multimodal_gen.runtime.layers.attention.layer import prepare_sdpa_mask
 from sglang.multimodal_gen.runtime.layers.linear import (
     MergedColumnParallelLinear,
     MergedReplicatedLinear,
@@ -307,6 +311,9 @@ class PiGemmaAttention(nn.Module):
             self.k_proj = None
             self.v_proj = None
         self.num_key_value_groups = self.num_heads // self.num_key_value_heads
+        self._use_native_masked_gqa = (
+            getattr(config, "use_adarms", False) and current_platform.is_cuda()
+        )
         self.attn = LocalAttention(
             num_heads=self.num_heads,
             head_size=self.head_dim,
@@ -321,9 +328,6 @@ class PiGemmaAttention(nn.Module):
             },
             compute_dtype=config_compute_dtype(config),
             allow_cudnn_sdp=True,
-            use_native_masked_gqa=(
-                getattr(config, "use_adarms", False) and current_platform.is_cuda()
-            ),
         )
         self.sp_attn = (
             USPAttention(
@@ -449,11 +453,33 @@ class PiGemmaAttention(nn.Module):
                 self.layer_idx,
             )
 
+        native_masked_gqa = False
+        if (
+            attention_mask is not None
+            and self._use_native_masked_gqa
+            and query_states.shape[1] != key_states.shape[1]
+            and query_states.is_cuda
+            and query_states.dtype == torch.bfloat16
+        ):
+            attention_mask = prepare_sdpa_mask(
+                attention_mask, dtype=query_states.dtype, device=query_states.device
+            )
+            params = torch.backends.cuda.SDPAParams(
+                query_states, key_states, value_states, attention_mask, 0.0, False, True
+            )
+            # Probe with the same cuDNN-enabled backend order used by LocalAttention.
+            with torch_default_sdpa_backends():
+                native_masked_gqa = (
+                    torch.backends.cuda.can_use_cudnn_attention(params)
+                    or torch.backends.cuda.can_use_efficient_attention(params)
+                    or torch.backends.cuda.can_use_flash_attention(params)
+                )
         attn_output = self.attn(
             query_states.transpose(1, 2),
             key_states.transpose(1, 2),
             value_states.transpose(1, 2),
             attn_mask=attention_mask,
+            native_masked_gqa=native_masked_gqa,
         )
         attn_output = attn_output.reshape(*input_shape, -1).contiguous()
         return linear_forward(self.o_proj, attn_output), None

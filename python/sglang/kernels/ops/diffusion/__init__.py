@@ -477,6 +477,12 @@ _SPECS: tuple[tuple[str, KernelBackend, str, frozenset], ...] = (
         _CUDA,
     ),
     (
+        "diffusion.sana_wm_bidirectional_short_conv",
+        KernelBackend.KDA,
+        "sglang.kernels.kda_kernels.sana_wm_temporal_k:sana_wm_bidirectional_short_conv",
+        _CUDA_SM10X,
+    ),
+    (
         "diffusion.situ_softcap_mul",
         KernelBackend.TRITON,
         "activation.situ_softcap_mul_bitexact:fused_situ_softcap_mul_bitexact",
@@ -898,6 +904,7 @@ _EXPORTS: dict[str, str] = {
     "fused_situ_softcap_mul_bitexact": "activation.situ_softcap_mul_bitexact",
     # Diffusion attention kernels
     "cam_scan_bidi_chunkwise": "attention.sana_wm_gdn_chunkwise_triton",
+    "sana_wm_bidirectional_short_conv": "sglang.kernels.kda_kernels.sana_wm_temporal_k",
     "fused_bigdn_func": "attention.sana_wm_gdn_triton",
     "fused_qk_inv_rms": "attention.sana_wm_gdn_triton",
     "prepare_rope_tables": "attention.sana_wm_gdn_triton",
