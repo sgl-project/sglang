@@ -60,8 +60,12 @@ class Magi2FourierRope(nn.Module):
         self._cache = WeakTensorKeyDictionary()
 
     def clear_cache(self) -> None:
-        """Drop the memoized projections; a weight update writes bands in place,
-        which neither moves the storage nor bumps the version the key watches."""
+        """Drop the memoized projections.
+
+        The loader and the weight updater write with ``param.data.copy_``, which
+        neither moves the storage nor bumps the version the cache key watches, so
+        a reload is invisible to the fingerprint and has to be pushed through here.
+        """
         self._cache.clear()
 
     def forward(
@@ -80,7 +84,7 @@ class Magi2FourierRope(nn.Module):
         fingerprint = (
             id(self.bands),
             self.bands.data_ptr(),
-            self.bands._version,
+            _version_counter(self.bands),
             lo,
             hi,
         )
@@ -90,6 +94,14 @@ class Magi2FourierRope(nn.Module):
         rope = _fourier_rope(coords=coords[lo:hi], bands=self.bands)
         self._cache[coords] = (fingerprint, rope)
         return rope
+
+
+def _version_counter(t: torch.Tensor) -> int:
+    # Inference tensors carry no version counter (and cannot be mutated in place).
+    try:
+        return t._version
+    except RuntimeError:
+        return 0
 
 
 def _fourier_rope(*, coords: torch.Tensor, bands: torch.Tensor) -> torch.Tensor:

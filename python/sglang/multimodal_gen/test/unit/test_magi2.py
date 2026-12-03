@@ -321,6 +321,13 @@ class TestMagi2FourierRope(unittest.TestCase):
             self.assertIsNot(rope(coords, 0, 7), windowed)
             self.assertTrue(torch.equal(rope(coords, 5, 12), windowed))
 
+    def test_a_parameter_built_under_inference_mode_still_caches(self):
+        """An inference tensor has no version counter; reading one unguarded raises."""
+        with torch.inference_mode():
+            rope = Magi2FourierRope(NUM_BANDS)
+            coords = magi2_coords.text_coords(num_tokens=3)
+            self.assertIs(rope(coords), rope(coords))
+
 
 class TestApplyPartialRope(unittest.TestCase):
     def _cos_sin(self, tokens, rotary_half):
