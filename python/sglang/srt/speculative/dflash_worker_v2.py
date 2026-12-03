@@ -282,15 +282,16 @@ class _DflashDraftSampler:
         self.out[:n].copy_(selected.view(-1))
 
 
-@in_draft_model_scope
 def _resolve_dflash_embedding_module(draft_model, target_model):
-    if getattr(draft_model, "is_nemotron_35_draft", False):
-        embed_module = draft_model.get_input_embeddings()
-        if embed_module is None:
-            raise RuntimeError(
-                "Nemotron 3.5 DFLASH draft requires its checkpoint embedding."
-            )
-        return embed_module
+    with draft_model_scope():
+        if getattr(draft_model, "is_nemotron_35_draft", False):
+            embed_module = draft_model.get_input_embeddings()
+            if embed_module is None:
+                raise RuntimeError(
+                    "Nemotron 3.5 DFLASH draft requires its checkpoint embedding."
+                )
+            return embed_module
+    # The target's embedding is read in the caller's scope.
     return target_model.get_input_embeddings()
 
 
