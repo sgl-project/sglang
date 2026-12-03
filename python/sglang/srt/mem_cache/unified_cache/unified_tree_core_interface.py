@@ -274,6 +274,10 @@ class UnifiedTreeCoreInterface(ABC):
         """
         return None
 
+    def rotation_base_below(self, node_id: NodeId, key: RadixKey) -> Optional[int]:
+        """Return the rotation of the child that the first page would extend."""
+        return None
+
     def rotation_phase_of(self, node_id: NodeId) -> Optional[int]:
         """Logical-page KV sharding: the rotation base plus the node's first
         position-page, i.e. the owner of its first page modulo the shard
@@ -653,6 +657,8 @@ class UnifiedTreeCoreInterface(ABC):
         key: RadixKey,
         host_value: torch.Tensor,
         hash_value: list[str],
+        *,
+        rotation_base: Optional[int] = None,
     ) -> InsertResult:
         """Insert a host-side (backuped) tree path descending from the given node."""
         ...
