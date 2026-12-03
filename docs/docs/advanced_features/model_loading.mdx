@@ -152,7 +152,7 @@ python -m sglang.launch_server \
     <tr>
       <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}><code>auto</code> / <code>safetensors</code> / <code>mistral</code> / <code>flash_rl</code></td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}><code>load_only_local_experts</code> (bool)</td>
-      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}>With expert parallelism, each rank reads only the checkpoint tensors of the routed experts it stores and skips the others without reading them. Layers that need every expert (paged experts, online quantization, KTransformers) and MTP draft models still read all of them. Loading fails if an expert a rank stores is missing from the checkpoint. Set to <code>false</code> to read every tensor on every rank.</td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}>With expert parallelism, each rank reads only the checkpoint tensors of the routed experts it stores. The tensors of other ranks' experts reach the model as views of the memory-mapped checkpoint, so their bytes are read from disk only if the model uses them. Layers that need every expert (paged experts, online quantization, KTransformers) and draft models read every tensor. With <code>--weight-loader-disable-mmap</code> every tensor is read, and with <code>--weight-loader-prefetch-checkpoints</code> whole shards are still read into the page cache. Set to <code>false</code> to read every tensor on every rank.</td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}><code>true</code></td>
     </tr>
     <tr>
