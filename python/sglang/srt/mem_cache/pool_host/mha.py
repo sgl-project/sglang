@@ -1050,6 +1050,7 @@ class MHATokenToKOnlyPoolHost(HostKVCache):
         return self.kv_buffer
 
     def _allocate_host_buffer(self) -> None:
+        """Rebuild backing; failure leaves it empty and requires retry before use."""
         self._release_host_buffer()
         self._destroyed = False
         logger.info(
@@ -1089,7 +1090,7 @@ class MHATokenToKOnlyPoolHost(HostKVCache):
 
     def destroy(self):
         self._release_host_buffer()
-        self._destroyed = True
+        super().destroy()
 
     def get_size_per_token(self):
         return self.head_dim * self.head_num * self.layer_num * self.dtype.itemsize

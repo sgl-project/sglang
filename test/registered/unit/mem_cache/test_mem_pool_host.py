@@ -369,6 +369,21 @@ class TestHostKVCache(CustomTestCase):
                     self.assertFalse(registered)
 
                     host._allocate_host_buffer()
+                    with unittest.mock.patch.dict(
+                        mha.ALLOC_MEMORY_FUNCS,
+                        {
+                            "cpu": unittest.mock.Mock(
+                                side_effect=MemoryError("backing allocation failed")
+                            )
+                        },
+                    ):
+                        with self.assertRaisesRegex(MemoryError, "backing allocation"):
+                            host._allocate_host_buffer()
+                    self.assertFalse(registered)
+                    self.assertIsNone(host.k_buffer)
+                    self.assertIsNone(host.k_data_ptrs)
+                    self.assertEqual(host.k_data_refs, [])
+                    host._allocate_host_buffer()
                     with unittest.mock.patch.object(
                         mha,
                         "make_kernel_ptr_table",
