@@ -22,7 +22,9 @@ from sglang.test.test_utils import (
     terminate_and_kill_process_tree,
 )
 
-register_xpu_ci(est_time=2400, suite="nightly-kernel-main-test-2-gpu-xpu", nightly=True)
+# 4 GPUs, not 2: the parity class holds a dcp=1 and a dcp=2 server at once, and
+# each is tp=2.
+register_xpu_ci(est_time=2400, suite="nightly-kernel-main-test-4-gpu-xpu", nightly=True)
 
 MODEL_PATH = "deepseek-ai/DeepSeek-V2-Lite"
 
