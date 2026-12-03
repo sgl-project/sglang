@@ -1,11 +1,11 @@
 ---
 title: Classification Models
 ---
-This document describes the `/v1/classify` API endpoint implementation in SGLang, which is compatible with vLLM's classification API format.
+This document describes the `/v1/classify` API endpoint in SGLang.
 
 ## Overview
 
-The classification API allows you to classify text inputs using classification models. This implementation follows the same format as vLLM's 0.7.0 classification API.
+The classification API allows you to classify text inputs using classification models.
 
 ## API Endpoint
 
@@ -155,7 +155,7 @@ The classification API works with any classification model supported by SGLang, 
 - `Qwen2ForRewardModel` - Single reward score
 - `LlamaForSequenceClassificationWithNormal_Weights` - Special reward model
 
-**Note**: The `/classify` endpoint in SGLang was originally designed for reward models but now supports all non-generative models. Our `/v1/classify` endpoint provides a standardized vLLM-compatible interface for classification tasks.
+**Note**: The `/classify` endpoint in SGLang was originally designed for reward models but now supports all non-generative models. Our `/v1/classify` endpoint provides a standardized interface for classification tasks.
 
 ## Error Handling
 
@@ -187,7 +187,3 @@ Use the provided test script to verify the implementation:
 ```bash Command
 python test_classify_api.py
 ```
-
-## Compatibility
-
-This implementation is compatible with vLLM's classification API format, allowing seamless migration from vLLM to SGLang for classification tasks.

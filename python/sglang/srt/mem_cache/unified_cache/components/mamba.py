@@ -53,7 +53,7 @@ from sglang.srt.mem_cache.unified_cache.unified_tree_core_interface import (
 from sglang.srt.runtime_context import get_disagg, get_exec
 
 if TYPE_CHECKING:
-    from sglang.srt.managers.schedule_batch import Req
+    from sglang.srt.managers.req import Req
     from sglang.srt.mem_cache.cache_init_params import CacheInitParams
     from sglang.srt.mem_cache.kv.plan import TreeSlot
     from sglang.srt.mem_cache.unified_cache.cache_action import (
@@ -522,18 +522,6 @@ class MambaComponent(TreeComponent):
                     target=target,
                 )
             excess -= 1
-
-    def redistribute_on_node_split(
-        self, new_parent: UnifiedTreeNode, child: UnifiedTreeNode
-    ):
-        ct = self.component_type
-        new_parent.component_data[ct].value = None
-        new_parent.component_data[ct].lock_ref = 0
-        new_parent.component_data[ct].session_ref = 0
-        new_parent.component_data[ct].session_ids = None
-        # HiCache: mamba host_value stays on child (mamba = leaf-only data)
-        new_parent.component_data[ct].host_value = None
-        new_parent.component_data[ct].host_lock_ref = 0
 
     def evict_component(
         self,

@@ -20,7 +20,7 @@ logger = logging.getLogger(__name__)
 _is_npu = is_npu()
 
 if _is_npu:
-    import torch_npu
+    from sgl_kernel_npu.operators.mem_cache import scatter_nd_update_
 
     from sglang.srt.hardware_backend.npu.allocator_npu import (
         NPUPagedTokenToKVPoolAllocator,
@@ -151,6 +151,7 @@ class SWATokenToKVPoolAllocator(BaseTokenToKVPoolAllocator):
 
         self.clear()
         self._kvcache.register_mapping(self.full_to_swa_index_mapping)
+        self._warmup_swa_page_free_kernel()
 
         from sglang.srt.mem_cache.swa_memory_pool import SWAKVPool
 
@@ -162,6 +163,22 @@ class SWATokenToKVPoolAllocator(BaseTokenToKVPoolAllocator):
             and getattr(type(kvcache), "translate_loc_from_full_to_swa", None)
             is SWAKVPool.translate_loc_from_full_to_swa
         )
+
+    def _warmup_swa_page_free_kernel(self) -> None:
+        """Compile the segment-free kernel now, not on the scheduler thread
+        mid-serving: req_to_token rows (int32) and radix-tree values (int64)
+        each need their own specialization."""
+        if self._swa_req_ring or _is_npu or not self.full_to_swa_index_mapping.is_cuda:
+            return
+        for dtype in (torch.int32, torch.int64):
+            # Slot 0 is the padding page, which maps to 0, so clearing it is a no-op.
+            get_and_clear_swa_pages(
+                torch.zeros(1, dtype=dtype, device=self.device),
+                self.full_to_swa_index_mapping,
+                self.page_size,
+                check_page_mappings=self.page_size > 1
+                and self.swa_attn_allocator.debug_mode,
+            )
 
     @property
     def swa_req_ring(self) -> bool:
@@ -485,7 +502,7 @@ class SWATokenToKVPoolAllocator(BaseTokenToKVPoolAllocator):
 
         if _is_npu:
             indices_2d = alloc_full_indices.to(torch.int64).unsqueeze(-1)
-            torch_npu.npu_scatter_nd_update_(
+            scatter_nd_update_(
                 self.full_to_swa_index_mapping,
                 indices_2d,
                 alloc_swa_indices.to(torch.int64),
