@@ -1353,13 +1353,12 @@ class FusedMoE(torch.nn.Module):
                         0, start_idx, shard_size
                     ).clone()
 
-            # Store in data_container with expert/shard info
+            # Stage the weight by expert and shard ID.
             if not hasattr(param, "expert_data_map"):
                 param.expert_data_map = {}
 
             key = (expert_id, shard_id)
             param.expert_data_map[key] = loaded_weight
-            param.data_container.append(loaded_weight)
             return True
 
         return False
@@ -1955,18 +1954,17 @@ class FusedMoE(torch.nn.Module):
     def materialize_gguf_weights(self) -> None:
         """Process weights after loading, especially for GGUF quantization.
 
-        This materializes GGUF UninitializedParameters from their data_containers.
+        This materializes GGUF UninitializedParameters from their staged expert shards.
         """
 
         for name, param in list(self.named_parameters()):
             is_gguf_weight = getattr(param, "is_gguf_weight", False)
 
             if is_gguf_weight and isinstance(param, UninitializedParameter):
-                data_container = getattr(param, "data_container", [])
                 expert_data_map = getattr(param, "expert_data_map", {})
                 tensor_shape = getattr(param, "tensor_shape", None)
 
-                if data_container and tensor_shape:
+                if expert_data_map and tensor_shape:
                     # Determine the structure from expert_data_map
                     num_experts = tensor_shape[0]
 
@@ -2007,7 +2005,6 @@ class FusedMoE(torch.nn.Module):
                             param.materialize(stacked.shape, dtype=stacked.dtype)
                             param.data.copy_(stacked)
 
-                    data_container.clear()
                     expert_data_map.clear()
 
 

@@ -571,7 +571,6 @@ class GGUFMoEMethod(FusedMoEMethodBase):
                 "output_dim": 0,
                 "tensor_shape": tensor_shape,
                 "is_gguf_weight": True,
-                "data_container": [],
             },
         )
         set_weight_attrs(w13_qweight, extra_weight_attrs)
@@ -597,7 +596,6 @@ class GGUFMoEMethod(FusedMoEMethodBase):
                 "output_dim": 0,
                 "tensor_shape": tensor_shape,
                 "is_gguf_weight": True,
-                "data_container": [],
             },
         )
         set_weight_attrs(w2_qweight, extra_weight_attrs)
@@ -888,7 +886,6 @@ class GGUFMoEAscendMethod(FusedMoEMethodBase):
                 "output_dim": 0,
                 "tensor_shape": tensor_shape,
                 "is_gguf_weight": True,
-                "data_container": [],
             },
         )
         set_weight_attrs(w13_qweight, extra_weight_attrs)
@@ -913,7 +910,6 @@ class GGUFMoEAscendMethod(FusedMoEMethodBase):
                 "output_dim": 0,
                 "tensor_shape": tensor_shape,
                 "is_gguf_weight": True,
-                "data_container": [],
             },
         )
         set_weight_attrs(w2_qweight, extra_weight_attrs)
