@@ -1873,6 +1873,8 @@ class MuseSpark1xModel(nn.Module):
         # Layer indices whose output residual stream feeds the DFLASH draft
         # context (set through MuseSparkTextForCausalLM.set_dflash_layers_to_capture).
         self.layers_to_capture: list[int] = []
+        # DFlash draft that projects this rank's packed SP captures itself (set_dflash_context_projector).
+        self.dflash_context_projector = None
         self.embed_tokens = VocabParallelEmbedding(
             config.vocab_size,
             config.hidden_size,
@@ -2009,7 +2011,20 @@ class MuseSpark1xModel(nn.Module):
             if sp is not None:
                 hidden_states = sp_gather(hidden_states, sp.num_tokens, push=sp.verify)
                 if sp_pack is not None:
-                    aux_hidden_states = sp_gather(sp_pack.finalize(), sp.num_tokens)
+                    packed_captures = sp_pack.finalize()
+                    # The draft's context projection on this rank's token rows: one [N, hidden] gather
+                    # instead of [N, captures x hidden].
+                    projected = (
+                        self.dflash_context_projector.project_context_shard(
+                            packed_captures
+                        )
+                        if self.dflash_context_projector is not None
+                        else None
+                    )
+                    aux_hidden_states = sp_gather(
+                        packed_captures if projected is None else projected,
+                        sp.num_tokens,
+                    )
                 else:
                     aux_hidden_states = [
                         sp_gather(a, sp.num_tokens, push=sp.verify)
@@ -2229,6 +2244,11 @@ class MuseSparkTextForCausalLM(nn.Module):
         # MuseSparkModel.__getattr__ only reads through to the decoder; write the
         # list on the decoder itself.
         self.model.language_model.layers_to_capture = list(layer_ids)
+
+    def set_dflash_context_projector(self, draft_model) -> None:
+        """Let sequence-parallel prefills hand the DFlash draft its projected context instead of the captures."""
+        self.model.language_model.dflash_context_projector = draft_model
+        draft_model.context_projected_by_target = True
 
     def get_input_embeddings(self):
         return self.model.embed_tokens

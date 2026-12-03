@@ -6,7 +6,9 @@ later concatenating every capture separately. This test runs the real ``MuseSpar
 decoder layers and a TP group simulated by one thread per rank (the real ``sp_shard`` / ``sp_gather`` run unchanged).
 It checks, on every rank, that:
 - the packed gather is byte-identical to the captures of the same forward without sequence parallelism;
-- the final hidden states do not change.
+- the final hidden states do not change;
+- a DFlash projector's rows of each shard (``project_context_shard``) are gathered in place of the packed block, and
+  one that declines (returns None) leaves the packed gather as is.
 """
 
 import threading
@@ -90,7 +92,19 @@ class _ThreadGroup:
         self._barrier.wait()  # nobody overwrites a part before every rank has read it
 
 
-def _model():
+class _Projector:
+    """Stand-in DFlash draft: a row-local "projection" (the first capture of each row), or None to decline."""
+
+    def __init__(self, accept):
+        self.accept = accept
+        self.calls = 0
+
+    def project_context_shard(self, shard):
+        self.calls += 1
+        return shard[:, :_HIDDEN].clone() if self.accept else None
+
+
+def _model(projector=None):
     model = muse_model.MuseSpark1xModel.__new__(muse_model.MuseSpark1xModel)
     nn.Module.__init__(model)
     model.residual_dtype = torch.float32
@@ -100,7 +114,7 @@ def _model():
     model.layers = nn.ModuleList([_Layer(i) for i in range(_LAYERS)])
     model._ffn_boundaries = [None] * _LAYERS
     model.layers_to_capture = list(_CAPTURE)
-    model.dflash_context_projector = None  # no DFlash draft projecting the shards
+    model.dflash_context_projector = projector
     return model
 
 
@@ -205,6 +219,35 @@ class TestMuseSpAuxPack(unittest.TestCase):
                     self.assertTrue(
                         torch.equal(_bits(hidden_p), _bits(ref_hidden)), rank
                     )
+
+    def test_projector_rows_are_gathered_instead_of_the_packed_block(self):
+        for world_size, tokens in [(4, 61), (8, 61), (2, 37)]:
+            with self.subTest(world_size=world_size, tokens=tokens):
+                embeds = _embeds(tokens)
+                projector = _Projector(accept=True)
+                projected = _run(_model(projector), embeds, world_size=world_size)
+                plain = _run(_model(), embeds, world_size=world_size)
+                self.assertEqual(projector.calls, world_size)
+                for rank in range(world_size):
+                    hidden_p, aux_p = projected[rank]
+                    expected = plain[rank][1][:, :_HIDDEN]
+                    self.assertEqual(aux_p.shape, expected.shape)
+                    self.assertTrue(torch.equal(_bits(aux_p), _bits(expected)), rank)
+                    self.assertTrue(
+                        torch.equal(_bits(hidden_p), _bits(plain[rank][0])), rank
+                    )
+
+    def test_declining_projector_keeps_the_packed_gather(self):
+        world_size, tokens = 4, 61
+        embeds = _embeds(tokens)
+        projector = _Projector(accept=False)
+        packed = _run(_model(projector), embeds, world_size=world_size)
+        plain = _run(_model(), embeds, world_size=world_size)
+        self.assertEqual(projector.calls, world_size)
+        for rank in range(world_size):
+            self.assertTrue(
+                torch.equal(_bits(packed[rank][1]), _bits(plain[rank][1])), rank
+            )
 
     def test_no_sequence_parallelism_keeps_the_capture_list(self):
         embeds = _embeds(61)
