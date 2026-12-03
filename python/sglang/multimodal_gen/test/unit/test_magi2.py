@@ -915,6 +915,19 @@ class TestMagi2PipelineGroups(unittest.TestCase):
         finally:
             envs.SGLANG_DIFFUSION_ULYSSES_PIPELINE_GROUPS = original
 
+    def test_a_group_spanning_hosts_is_not_one_nvlink_domain(self):
+        """Two ranks on each of two hosts report distinct ids, but NVML here sees
+        neither peer: uniqueness alone must not pass the group off as one host's."""
+        from sglang.multimodal_gen.runtime.models.dits.magi2_moe import _peer_devices
+
+        def peers(rows):
+            # Each row is (physical device id, host tag).
+            return [torch.tensor(row, dtype=torch.int64) for row in rows]
+
+        self.assertEqual(_peer_devices(peers([[0, 7], [1, 7]])), [0, 1])
+        self.assertEqual(_peer_devices(peers([[0, 7], [1, 7], [2, 9], [3, 9]])), [])
+        self.assertEqual(_peer_devices(peers([[0, 7], [2, 7], [0, 7]])), [])
+
 
 class TestMagi2MoERouterSelection(unittest.TestCase):
     def test_each_head_selects_only_from_its_own_expert_bank(self):

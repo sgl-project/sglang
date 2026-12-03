@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import functools
+import hashlib
+import socket
 
 import torch
 import torch.distributed as dist
@@ -26,12 +28,38 @@ ROUTE_NORM_EPS = 1e-12
 MAX_KERNEL_EXPERTS = 1023
 
 
+# Stable within one host and different across hosts, so peers can tell whether
+# they share NVML's view of the devices.
+_HOST_TAG = int.from_bytes(
+    hashlib.blake2b(socket.gethostname().encode(), digest_size=8).digest(),
+    "big",
+    signed=True,
+)
+
+
+def _peer_devices(peers: list[torch.Tensor]) -> list[int]:
+    """The peers' physical device ids, or an empty list when the group is not one
+    host's worth of distinct devices.
+
+    NVML only answers about this host, and a device id names different GPUs on
+    different hosts, so a group that spans hosts cannot be queried at all.
+    """
+    hosts = {int(peer[1].item()) for peer in peers}
+    devices = [int(peer[0].item()) for peer in peers]
+    # A repeated id within one host means two ranks share a GPU, which no
+    # exchange can represent either.
+    if len(hosts) != 1 or len(set(devices)) != len(devices):
+        return []
+    return devices
+
+
 @functools.lru_cache(maxsize=None)
 def _exchange_group_is_nvlink(group: dist.ProcessGroup) -> bool:
     """Whether every pair in ``group`` is NVLink-connected; identical on every rank.
 
-    Peers, not the node: a repeated device id means the group crosses hosts, so
-    its exchange is not an NVLink one.
+    Peers, not the node: NVML only answers about this host's devices, so a group
+    whose ranks sit on different hosts is never fully NVLink-connected and its
+    device ids are not comparable across ranks.
     """
     from sglang.multimodal_gen.runtime.platforms import current_platform
 
@@ -42,16 +70,15 @@ def _exchange_group_is_nvlink(group: dist.ProcessGroup) -> bool:
     )
 
     own = torch.tensor(
-        [device_id_to_physical_device_id(torch.cuda.current_device())],
+        [device_id_to_physical_device_id(torch.cuda.current_device()), _HOST_TAG],
         dtype=torch.int64,
         device="cuda",
     )
     peers = [torch.zeros_like(own) for _ in range(dist.get_world_size(group=group))]
     dist.all_gather(peers, own, group=group)
-    devices = [int(peer.item()) for peer in peers]
-    if len(set(devices)) != len(devices):
-        return False
-    return current_platform.is_full_nvlink(sorted(devices))
+    devices = _peer_devices(peers)
+    # An empty handle list would read as "no pair to check", i.e. fully connected.
+    return bool(devices) and current_platform.is_full_nvlink(sorted(devices))
 
 
 def resolve_pipeline_groups(
