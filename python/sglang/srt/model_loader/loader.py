@@ -4134,11 +4134,11 @@ class RunaiModelStreamerLoader(BaseModelLoader):
         return hf_folder, hf_weights_files
 
     def _get_weights_iterator(
-        self, source: Source
+        self, source: Source, model: Optional[nn.Module] = None
     ) -> Generator[Tuple[str, torch.Tensor], None, None]:
         """Get an iterator for the model weights based on the load format."""
-        from sglang.srt.model_loader.weight_utils import (
-            runai_safetensors_weights_iterator,
+        from sglang.srt.model_loader.runai_streamer import (
+            stream_runai_weights_for_model,
         )
 
         hf_folder, hf_weights_files = self._prepare_weights(
@@ -4156,10 +4156,14 @@ class RunaiModelStreamerLoader(BaseModelLoader):
                 source.model_config.hf_config,
             )
 
-        weights_iterator = runai_safetensors_weights_iterator(
+        weights_iterator = stream_runai_weights_for_model(
+            hf_folder,
             hf_weights_files,
-            self._is_distributed,
-            self.target_device_str,
+            index_file=source.safetensors_index_file,
+            prefix=source.prefix,
+            model=model,
+            is_distributed=self._is_distributed,
+            target_device=self.target_device_str,
             load_group=self.load_config.load_group,
         )
 
@@ -4210,7 +4214,7 @@ class RunaiModelStreamerLoader(BaseModelLoader):
                 source = dataclasses.replace(
                     source, model_or_path=model_config.model_weights
                 )
-            yield from self._get_weights_iterator(source)
+            yield from self._get_weights_iterator(source, model=model)
 
     def download_model(self, model_config: ModelConfig) -> None:
         self._prepare_weights(model_config.model_path, model_config.revision)
