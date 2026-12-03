@@ -5,16 +5,20 @@ from __future__ import annotations
 import os
 from types import SimpleNamespace
 
+import pytest
 import torch
 import torch.distributed as dist
 
 from sglang.test.ci.ci_register import register_cuda_ci
 from sglang.test.kernels.utils import multigpu_pytest_main
 
-register_cuda_ci(est_time=90, stage="base-b", runner_config="2-gpu-large")
+register_cuda_ci(est_time=180, stage="base-b", runner_config="2-gpu-large")
 
 
-def test_cuda_graph_collective_with_capture_only_allocations() -> None:
+@pytest.mark.parametrize("spec_algorithm", ["NONE", "EAGLE"])
+def test_cuda_graph_collective_with_capture_only_allocations(
+    spec_algorithm: str,
+) -> None:
     from sglang.srt.distributed.device_communicators.pynccl_allocator import (
         use_symmetric_memory,
     )
@@ -88,7 +92,7 @@ def test_cuda_graph_collective_with_capture_only_allocations() -> None:
             device_module=torch.cuda,
             model_runner=SimpleNamespace(
                 tp_group=tp_group,
-                spec_algorithm=SpeculativeAlgorithm.EAGLE,
+                spec_algorithm=SpeculativeAlgorithm[spec_algorithm],
             ),
             enable_profile_cuda_graph=False,
         )
@@ -118,4 +122,4 @@ def test_cuda_graph_collective_with_capture_only_allocations() -> None:
 
 
 if __name__ == "__main__":
-    multigpu_pytest_main(__name__, __file__, num_gpus=(2,), timeout=90)
+    multigpu_pytest_main(__name__, __file__, num_gpus=(2,), timeout=180)
