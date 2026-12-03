@@ -61,6 +61,7 @@ class FakeMHAPool:
 class FakeSwaSubPool:
     k_buffer: List[torch.Tensor]
     v_buffer: List[torch.Tensor]
+    kv_cache_layout: str = "nhd"
 
 
 @dataclass
@@ -186,7 +187,9 @@ def make_hybrid_linear_pool(
     full_attention_layer_ids: Tuple[int, ...] = (0, 3),
     mamba_slots: int = 4,
     mamba_layer_num: int = 2,
+    page_size: int = 1,
     use_mla: bool = False,
+    kv_cache_layout: str = "nhd",
 ) -> FakeHybridLinearPool:
     layer_num = len(full_attention_layer_ids)
     if use_mla:
@@ -206,6 +209,7 @@ def make_hybrid_linear_pool(
                 torch.zeros(full_slots, dim, dtype=torch.float16, device=device)
                 for _ in range(layer_num)
             ],
+            kv_cache_layout=kv_cache_layout,
         )
     mamba_states = [
         torch.zeros(mamba_slots, dim, dtype=torch.float16, device=device)
@@ -215,6 +219,7 @@ def make_hybrid_linear_pool(
         full_kv_pool=full,
         mamba_state_buffers=mamba_states,
         full_attention_layer_ids=full_attention_layer_ids,
+        page_size=page_size,
         use_mla=use_mla,
     )
 

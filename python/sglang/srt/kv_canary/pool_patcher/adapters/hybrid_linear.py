@@ -37,6 +37,13 @@ def attach_hybrid_linear(
             f"full_kv_pool={type(sub_pool).__name__} is not supported; "
             "only MHA full_kv_pool is supported"
         )
+    layout = getattr(sub_pool, "kv_cache_layout", "nhd")
+    if layout != "nhd":
+        raise NotImplementedError(
+            "kv-canary: HybridLinearKVPool with "
+            f"kv_cache_layout={layout!r} is not supported; "
+            "only 'nhd' layout is supported"
+        )
     if len(sub_pool.k_buffer) == 0 or len(sub_pool.v_buffer) == 0:
         raise NotImplementedError(
             "kv-canary: HybridLinearKVPool has no full-attention layers on this rank"

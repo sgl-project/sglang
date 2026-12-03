@@ -137,6 +137,19 @@ class TestAttachCanaryBuffers(PoolPatcherHelper, CustomTestCase):
                 kv_token_id_vs_position_offset=0,
             )
 
+    def test_hybrid_linear_rejects_non_nhd_layout(self):
+        """Verify HybridLinearKVPool rejects non-NHD layouts whose dim-0 is not token slots."""
+        for layout in ("hnd", "vectorized_5d", "page_major_layer_major"):
+            with self.subTest(layout=layout):
+                pool = make_hybrid_linear_pool(self.device, kv_cache_layout=layout)
+                with self.assertRaises(NotImplementedError):
+                    attach_canary_buffers(
+                        pool=pool,
+                        config=self.config,
+                        device=self.device,
+                        kv_token_id_vs_position_offset=0,
+                    )
+
 
 class TestRealKvSources(PoolPatcherHelper, CustomTestCase):
     def test_real_kv_sources_above_4_raises(self):
@@ -275,6 +288,98 @@ class TestPoolPatcherBufferInfos(PoolPatcherHelper, CustomTestCase):
             len(ptrs_after),
         )
         self.assertEqual(pairs, [(i, i) for i in range(len(ptrs_after))])
+
+    def test_hybrid_linear_pd_heterogeneous_pp_layer_id_pairing(self):
+        """Verify sentinel layer IDs pair canary entries across heterogeneous PP stages."""
+        prefill_pool = make_hybrid_linear_pool(
+            self.device, full_slots=16, dim=8, full_attention_layer_ids=(3,)
+        )
+        decode_pool = make_hybrid_linear_pool(
+            self.device, full_slots=16, dim=8, full_attention_layer_ids=(0, 3)
+        )
+        attach_canary_buffers(
+            pool=prefill_pool,
+            config=self.config,
+            device=self.device,
+            kv_token_id_vs_position_offset=0,
+        )
+        attach_canary_buffers(
+            pool=decode_pool,
+            config=self.config,
+            device=self.device,
+            kv_token_id_vs_position_offset=0,
+        )
+
+        prefill_ptrs, _, _ = prefill_pool.get_contiguous_buf_infos()
+        decode_ptrs, _, _ = decode_pool.get_contiguous_buf_infos()
+        prefill_ids = prefill_pool.get_kv_layer_ids()
+        decode_ids = decode_pool.get_kv_layer_ids()
+
+        self.assertEqual(
+            prefill_ids,
+            [
+                CANARY_K_HEAD_LAYER_ID,
+                3,
+                CANARY_K_TAIL_LAYER_ID,
+                CANARY_V_HEAD_LAYER_ID,
+                3,
+                CANARY_V_TAIL_LAYER_ID,
+            ],
+        )
+        pairs = build_transfer_entry_pairs(
+            prefill_ids,
+            decode_ids,
+            len(prefill_ptrs),
+            len(decode_ptrs),
+        )
+        self.assertEqual(pairs, [(0, 0), (1, 2), (2, 3), (3, 4), (4, 6), (5, 7)])
+
+    def test_hybrid_linear_page_size_16_buf_info_metadata(self):
+        """Verify spliced canary buf_info lens and item_lens honor page_size=16."""
+        page_size = 16
+        full_slots = 32
+        pool = make_hybrid_linear_pool(
+            self.device,
+            full_slots=full_slots,
+            dim=8,
+            full_attention_layer_ids=(0, 3),
+            page_size=page_size,
+        )
+        _, lens_before, item_lens_before = pool.get_contiguous_buf_infos()
+
+        attach_canary_buffers(
+            pool=pool,
+            config=self.config,
+            device=self.device,
+            kv_token_id_vs_position_offset=0,
+        )
+        _, lens_after, item_lens_after = pool.get_contiguous_buf_infos()
+
+        expected_canary_len = full_slots * CANARY_SLOT_BYTES
+        expected_canary_item_len = CANARY_SLOT_BYTES * page_size
+        mid_before = len(lens_before) // 2
+        self.assertEqual(
+            lens_after,
+            [
+                expected_canary_len,
+                *lens_before[:mid_before],
+                expected_canary_len,
+                expected_canary_len,
+                *lens_before[mid_before:],
+                expected_canary_len,
+            ],
+        )
+        self.assertEqual(
+            item_lens_after,
+            [
+                expected_canary_item_len,
+                *item_lens_before[:mid_before],
+                expected_canary_item_len,
+                expected_canary_item_len,
+                *item_lens_before[mid_before:],
+                expected_canary_item_len,
+            ],
+        )
 
     def test_pd_layout_canary_inserted_correctly(self):
         """Verify PD (prefill-decode disaggregation) canary buffers are inserted in layout order."""
