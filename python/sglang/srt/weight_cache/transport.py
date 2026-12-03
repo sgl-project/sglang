@@ -170,6 +170,73 @@ class WeightCacheTransportBackend(ABC):
     def close(self) -> None:
         """Release what the backend mapped or exported. Idempotent."""
 
+    def registerable_region(self, address: int, nbytes: int) -> Tuple[int, int]:
+        """The device range to register so ``[address, address + nbytes)`` is covered.
+
+        An RDMA engine (Mooncake's Transfer Engine, for one) cannot register an
+        arbitrary sub-range: it needs the owning allocation, both because tiny
+        fragmented registrations are mishandled and because registering the
+        whole owning region deduplicates aliased weights for free.
+
+        Who owns a weight's memory depends on the transport, which is why this
+        is a backend method rather than a free function:
+
+        - ``torch_ipc`` exports tensors the caching allocator owns, so the
+          answer is the allocator *segment* containing the address -- the
+          underlying device allocation, not the block suballocated out of it,
+          since block granularity is exactly the fragmentation named above.
+          That is this default.
+        - ``vmm_fd`` copies weights into its own driver allocations, which are
+          deliberately *outside* the caching allocator, so the allocator
+          snapshot does not cover them at all and this default would
+          (correctly) refuse. ``VmmFdTransportBase`` overrides it.
+
+        Returns ``(base, size)``. Raises ``ValueError`` if nothing owns the
+        range, which is a real error: registering memory the engine does not own
+        would hand an RDMA peer an address that may be unmapped.
+        """
+        if nbytes <= 0:
+            raise ValueError(f"nbytes must be positive, got {nbytes}")
+        end = address + nbytes
+        for segment in current_platform.memory_snapshot():
+            for block in segment.get("blocks", ()):
+                base = block.get("address")
+                size = block.get("size")
+                if not (
+                    type(base) is int
+                    and type(size) is int
+                    and base >= 0
+                    and size > 0
+                    and block.get("state") == "active_allocated"
+                    and base <= address
+                    and end <= base + size
+                ):
+                    continue
+                # Register the whole owning segment -- the allocator's
+                # underlying device allocation -- rather than the block. Blocks
+                # are suballocations, so block-granular registration is the
+                # "many tiny fragmented registrations" case that an RDMA engine
+                # can accept and then mishandle, and it would stop aliased
+                # weights from sharing one registration.
+                segment_base = segment.get("address")
+                segment_size = segment.get("total_size")
+                if (
+                    type(segment_base) is int
+                    and type(segment_size) is int
+                    and segment_base >= 0
+                    and segment_size > 0
+                    and segment_base <= address
+                    and end <= segment_base + segment_size
+                ):
+                    return (segment_base, segment_size)
+                # A snapshot without usable segment bounds still has the block,
+                # which is correct if coarser-grained deduplication is lost.
+                return (base, size)
+        raise ValueError(
+            f"{self.name}: no active allocation owns [{address}, {end}); the "
+            f"range is not registerable through this transport"
+        )
+
 
 def _check_npu_zero_copy(
     state_tensors: MutableMapping[str, Tuple[torch.Tensor, bool]],
@@ -297,6 +364,43 @@ class VmmFdTransportBase(WeightCacheTransportBackend):
     def num_allocations(self) -> int:
         """Allocations packed (daemon) or mapped (engine)."""
         return len(self._alloc_sizes)
+
+    def registerable_region(self, address: int, nbytes: int) -> Tuple[int, int]:
+        """The packed allocation containing the range.
+
+        These allocations come from the driver's VMM calls, not the caching
+        allocator, so the base implementation's snapshot would not see them --
+        a measured fact, not a guess: a VMM-mapped address is absent from
+        ``memory_snapshot()`` while an ordinary tensor's is present.
+
+        Returning the containing allocation rather than the whole reservation
+        matters. The reservation is a virtual range that can be larger than
+        what is mapped into it, and registering unmapped pages is exactly the
+        kind of thing an RDMA engine accepts and then mishandles. One
+        allocation is contiguous, fully mapped, and already shared by every
+        aliased weight packed into it.
+
+        Works on both sides: the daemon fills these in when it packs, the
+        engine when it maps.
+        """
+        if nbytes <= 0:
+            raise ValueError(f"nbytes must be positive, got {nbytes}")
+        if self._reservation is None:
+            raise ValueError(
+                f"{self.name}: nothing is mapped yet, so no region owns "
+                f"[{address}, {address + nbytes})"
+            )
+        base = self._reservation_base
+        end = address + nbytes
+        for offset, size in zip(self._alloc_offsets, self._alloc_sizes):
+            start = base + offset
+            if start <= address and end <= start + size:
+                return (start, size)
+        raise ValueError(
+            f"{self.name}: no mapped allocation owns [{address}, {end}); "
+            f"reservation starts at {base} with {self.num_allocations} "
+            f"allocation(s)"
+        )
 
     # ------------------------------------------------------------------
     # Driver hooks, implemented once per platform

@@ -1118,5 +1118,245 @@ class TestLoadedModelKeepsItsMappings(CustomTestCase):
             ipc_loader._LOADED_MODEL_TRANSPORTS.remove(backend)
 
 
+def _segment(address, total_size, *blocks):
+    """One caching-allocator segment.
+
+    ``blocks`` are ``(address, size)``, or ``(address, size, state)`` where the
+    state matters. A segment is one underlying device allocation; its blocks are
+    the suballocations the caching allocator carved out of it.
+    """
+    return {
+        "address": address,
+        "total_size": total_size,
+        "blocks": [
+            {
+                "address": block[0],
+                "size": block[1],
+                "state": block[2] if len(block) > 2 else "active_allocated",
+            }
+            for block in blocks
+        ],
+    }
+
+
+class TestRegisterableRegionAllocatorDefault(CustomTestCase):
+    """The base implementation: the allocator *segment* owning the range.
+
+    This is what ``torch_ipc`` needs, since it exports tensors the caching
+    allocator allocated. Two properties are deliberate, and both are asserted
+    below. The answer is never a sub-range, because an RDMA engine cannot
+    register one. And the answer is the segment rather than the block: blocks
+    are suballocations, so block granularity would produce many small
+    registrations and would stop weights sharing a segment from sharing one
+    registration.
+    """
+
+    def _with_snapshot(self, snapshot):
+        platform = SimpleNamespace(memory_snapshot=lambda: snapshot)
+        return mock.patch.object(transport, "current_platform", platform)
+
+    def test_returns_the_owning_segment(self):
+        backend = TorchIpcTransportBackend()
+        snapshot = [
+            _segment(1000, 2048, (1000, 500), (1500, 256)),
+            _segment(8192, 4096, (8192, 1024)),
+        ]
+        with self._with_snapshot(snapshot):
+            # A sub-range of a block resolves to the segment holding it.
+            self.assertEqual(backend.registerable_region(1100, 64), (1000, 2048))
+            # Exactly a block, still the segment.
+            self.assertEqual(backend.registerable_region(1000, 500), (1000, 2048))
+            # The second segment, so the search is not just returning the first.
+            self.assertEqual(backend.registerable_region(8192, 16), (8192, 4096))
+
+    def test_the_region_is_the_segment_not_the_block(self):
+        """Pin the granularity, since a block answer would also "work".
+
+        The block here is 256 bytes at a 2 KiB offset into an 8 KiB segment, so
+        a block-granular implementation returns ``(12288, 256)`` and this fails.
+        """
+        backend = TorchIpcTransportBackend()
+        with self._with_snapshot([_segment(10240, 8192, (12288, 256))]):
+            self.assertEqual(backend.registerable_region(12288, 256), (10240, 8192))
+
+    def test_weights_in_one_segment_share_a_region(self):
+        """Distinct weights in one device allocation must register once.
+
+        This is the deduplication the registration step relies on; per-tensor or
+        per-block ranges would hand an RDMA engine many small registrations of
+        the same underlying allocation.
+        """
+        backend = TorchIpcTransportBackend()
+        snapshot = [_segment(8192, 4096, (8192, 1024), (10240, 1024))]
+        with self._with_snapshot(snapshot):
+            aliased = backend.registerable_region(8192, 128)
+            same_block = backend.registerable_region(8192 + 512, 128)
+            other_block = backend.registerable_region(10240, 128)
+            self.assertEqual(aliased, (8192, 4096))
+            self.assertEqual(aliased, same_block)
+            self.assertEqual(aliased, other_block)
+
+    def test_a_range_no_allocation_owns_is_refused(self):
+        backend = TorchIpcTransportBackend()
+        with self._with_snapshot([_segment(1000, 500, (1000, 500))]):
+            # Below, above, and straddling the end of the block.
+            for address, nbytes in ((0, 8), (9000, 8), (1400, 200)):
+                with self.subTest(address=address, nbytes=nbytes):
+                    with self.assertRaises(ValueError) as caught:
+                        backend.registerable_region(address, nbytes)
+                    self.assertIn("not registerable", str(caught.exception))
+
+    def test_a_freed_block_does_not_count_as_owning(self):
+        """Only ``active_allocated`` blocks may be registered.
+
+        A cached-but-free block's pages still belong to the allocator and can
+        be handed to another tensor, so registering one would let a peer read
+        memory that has since been reused.
+        """
+        backend = TorchIpcTransportBackend()
+        snapshot = [_segment(1000, 500, (1000, 500, "inactive"))]
+        with self._with_snapshot(snapshot):
+            with self.assertRaises(ValueError):
+                backend.registerable_region(1000, 8)
+
+    def test_it_falls_back_to_the_block_without_usable_segment_bounds(self):
+        """A snapshot missing segment bounds still yields a valid region.
+
+        Coarse deduplication is lost, but the range returned is one a caller can
+        register, which is better than refusing memory the allocator does own.
+        """
+        backend = TorchIpcTransportBackend()
+        snapshot = [
+            {"blocks": [{"address": 1000, "size": 500, "state": "active_allocated"}]}
+        ]
+        with self._with_snapshot(snapshot):
+            self.assertEqual(backend.registerable_region(1100, 8), (1000, 500))
+
+    def test_it_falls_back_when_the_segment_does_not_cover_the_block(self):
+        """An inconsistent snapshot must not widen the region past the segment.
+
+        Returning segment bounds that do not contain the range would hand an
+        RDMA engine an address the device never mapped.
+        """
+        backend = TorchIpcTransportBackend()
+        snapshot = [_segment(90000, 64, (1000, 500))]
+        with self._with_snapshot(snapshot):
+            self.assertEqual(backend.registerable_region(1100, 8), (1000, 500))
+
+    def test_nonpositive_sizes_are_refused(self):
+        backend = TorchIpcTransportBackend()
+        for nbytes in (0, -1):
+            with self.subTest(nbytes=nbytes):
+                with self.assertRaises(ValueError):
+                    backend.registerable_region(1000, nbytes)
+
+    def test_an_empty_snapshot_refuses_rather_than_guessing(self):
+        backend = TorchIpcTransportBackend()
+        with self._with_snapshot([]):
+            with self.assertRaises(ValueError):
+                backend.registerable_region(1000, 8)
+
+
+class TestRegisterableRegionVmmFd(CustomTestCase):
+    """The ``vmm_fd`` override: the packed allocation, not an allocator block.
+
+    ``vmm_fd`` copies weights into driver allocations that are deliberately
+    outside the caching allocator, so the base implementation would not find
+    them. Measured on XPU: a VMM-mapped address is absent from
+    ``memory_snapshot()`` while an ordinary tensor's address is present.
+    """
+
+    def _exported_backend(self):
+        """A backend that has really packed a model, on host memory."""
+        torch.manual_seed(0)
+        model = _TinyModel()
+        backend = CudaVmmFdTransportBackend(
+            device=CPU, granularity=GRANULARITY, max_alloc_bytes=SLOT_ALIGNMENT
+        )
+        with _host_vmm():
+            daemon = _make_daemon(model, backend)
+            del model
+            daemon._export_state()
+        return backend, daemon.state_entries
+
+    def test_every_exported_tensor_resolves_to_a_packed_allocation(self):
+        backend, entries = self._exported_backend()
+        base = backend._reservation_base
+        spans = {
+            (base + offset, size)
+            for offset, size in zip(backend._alloc_offsets, backend._alloc_sizes)
+        }
+        self.assertTrue(spans, "export produced no allocations")
+        seen = set()
+        checked = 0
+        for name, entry in entries.items():
+            nbytes = entry["storage_nbytes"]
+            if not nbytes:
+                continue
+            # `offset` is relative to the allocation it was packed into.
+            address = (
+                base + backend._alloc_offsets[entry["alloc_index"]] + entry["offset"]
+            )
+            with self.subTest(tensor=name):
+                region = backend.registerable_region(address, nbytes)
+                # It must be a real allocation, covering the tensor completely.
+                self.assertIn(region, spans)
+                self.assertLessEqual(region[0], address)
+                self.assertLessEqual(address + nbytes, region[0] + region[1])
+                seen.add(region)
+                checked += 1
+        self.assertGreater(checked, 0, "no non-empty tensors were exported")
+
+    def test_the_region_is_the_allocation_not_the_whole_reservation(self):
+        """Registering the reservation would include unmapped pages.
+
+        A reservation is a virtual range that may be larger than what is
+        mapped into it, so the allocation is the correct unit.
+        """
+        backend, _ = self._exported_backend()
+        if backend.num_allocations < 2:
+            self.skipTest("needs more than one packed allocation")
+        base = backend._reservation_base
+        region = backend.registerable_region(base + backend._alloc_offsets[0], 8)
+        self.assertEqual(
+            region, (base + backend._alloc_offsets[0], backend._alloc_sizes[0])
+        )
+        self.assertLess(region[1], backend._reservation.size)
+
+    def test_an_address_outside_every_allocation_is_refused(self):
+        backend, _ = self._exported_backend()
+        base = backend._reservation_base
+        total = backend._alloc_offsets[-1] + backend._alloc_sizes[-1]
+        with self.assertRaises(ValueError) as caught:
+            backend.registerable_region(base + total + (1 << 20), 8)
+        self.assertIn("no mapped allocation owns", str(caught.exception))
+
+    def test_before_anything_is_mapped_it_refuses(self):
+        backend = CudaVmmFdTransportBackend(
+            device=CPU, granularity=GRANULARITY, max_alloc_bytes=SLOT_ALIGNMENT
+        )
+        with self.assertRaises(ValueError) as caught:
+            backend.registerable_region(4096, 8)
+        self.assertIn("nothing is mapped", str(caught.exception))
+
+    def test_it_does_not_consult_the_allocator_snapshot(self):
+        """The override must not fall through to the base implementation.
+
+        If it did, ``vmm_fd`` would silently register allocator memory that has
+        nothing to do with the exported weights.
+        """
+        backend, _ = self._exported_backend()
+        base = backend._reservation_base
+        platform = SimpleNamespace(
+            memory_snapshot=lambda: (_ for _ in ()).throw(
+                AssertionError("vmm_fd consulted the caching allocator")
+            )
+        )
+        with mock.patch.object(transport, "current_platform", platform):
+            backend.registerable_region(
+                base + backend._alloc_offsets[0], backend._alloc_sizes[0]
+            )
+
+
 if __name__ == "__main__":
     unittest.main()

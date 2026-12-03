@@ -179,6 +179,22 @@ class DeviceMixin:
         """
         return int(torch.accelerator.memory_reserved(device_id))
 
+    def memory_snapshot(self) -> list:
+        """[Active] The caching allocator's segment/block snapshot.
+
+        ``torch.accelerator`` has no ``memory_snapshot``, so this dispatches on
+        ``device_type``. Callers want the *addresses* a block covers, which is
+        what distinguishes this from ``memory_stats``: it answers "which
+        allocation owns this pointer", the question an RDMA engine has to ask
+        before it can register a range.
+
+        Returns an empty list where the device has no such allocator, so a
+        caller sees "nothing is allocator-owned" rather than an exception.
+        """
+        module = getattr(torch, self.device_type, None)
+        snapshot = getattr(getattr(module, "memory", None), "memory_snapshot", None)
+        return list(snapshot()) if snapshot is not None else []
+
     # ---- Weight cache ----
 
     def weight_cache_transports(self) -> tuple[str, ...]:
