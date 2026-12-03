@@ -227,7 +227,9 @@ class _Search:
         if self.memory is None or per_token <= 0:
             return math.inf
         used = self._used[start + n] - self._used[start]
-        used += max_linear_layers * self.m.layer_state_bytes.get("linear_attention", 0.0)
+        used += max_linear_layers * self.m.layer_state_bytes.get(
+            "linear_attention", 0.0
+        )
         if s == 0:
             used += self.m.first_stage_weight_bytes
         if s == self.pp_size - 1:
@@ -237,7 +239,10 @@ class _Search:
     def min_kv_capacity(self, part: Sequence[int]) -> float:
         starts = [sum(part[:s]) for s in range(len(part))]
         max_linear_layers = int(
-            max(self._linear[start + n] - self._linear[start] for start, n in zip(starts, part))
+            max(
+                self._linear[start + n] - self._linear[start]
+                for start, n in zip(starts, part)
+            )
         )
         return min(
             self.kv_capacity(s, starts[s], n, max_linear_layers)
@@ -326,7 +331,11 @@ def best_partition(
     # fixed cap that charge is constant, so the stage-local DP remains valid.
     # Enumerating all possible maxima includes the optimum at its exact charge.
     caps = (total_linear,)
-    if memory is not None and kv_floor_tokens > 0 and m.layer_state_bytes.get("linear_attention", 0.0):
+    if (
+        memory is not None
+        and kv_floor_tokens > 0
+        and m.layer_state_bytes.get("linear_attention", 0.0)
+    ):
         caps = range(math.ceil(total_linear / len(speed)), total_linear + 1)
     best = (math.inf, math.inf, ())
     for max_linear_layers in caps:
@@ -563,7 +572,12 @@ def maybe_apply(
 
     from sglang.srt.distributed.parallel_state import get_world_group
     from sglang.srt.environ import envs
-    from sglang.srt.runtime_context import get_memory, get_model, get_parallel, get_schedule
+    from sglang.srt.runtime_context import (
+        get_memory,
+        get_model,
+        get_parallel,
+        get_schedule,
+    )
 
     par = get_parallel()
     if (

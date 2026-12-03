@@ -153,8 +153,7 @@ class TestMemoryBounds(CustomTestCase):
 
         def capacity(part):
             stages = [
-                HYBRID[sum(part[:s]) : sum(part[: s + 1])]
-                for s in range(len(part))
+                HYBRID[sum(part[:s]) : sum(part[: s + 1])] for s in range(len(part))
             ]
             # Match main's fixed --max-mamba-cache-size pool: even a stage with
             # fewer linear layers pays for the largest stage's state.
@@ -421,7 +420,8 @@ class TestMaybeApply(CustomTestCase):
             envs.SGLANG_PP_LAYER_PARTITION.override(None),
             patch.object(ppa, "resolve") as resolve,
             self.assertRaisesRegex(
-                RuntimeError, "rank 0: .*hicache-storage-key-scheme unified.*wrong layers"
+                RuntimeError,
+                "rank 0: .*hicache-storage-key-scheme unified.*wrong layers",
             ),
         ):
             self._run("1.0,1.3", hicache_storage_backend="file")
