@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from dataclasses import replace
 from typing import TYPE_CHECKING, Optional
 
 import torch
@@ -198,9 +199,91 @@ class SailDSAIndexerMetadata(DSAIndexerMetadata):
 class SailDeepseekSparseAttnBackend(DeepseekSparseAttnBackend):
     """DSA backend running on the SAIL FlashMLA build."""
 
+    def _build_kpool_paged_mqa_schedule_metadata(self):
+        # SAIL uses weighted DeepGEMM with padded heads, bypassing the CUDA TileLang path.
+        return True
+
+    def _paged_mqa_schedule_metadata(self, context_lens):
+        # The indexer owns dtype and real request owners; SAIL schedules are built at the weighted logits entry.
+        return None
+
+    def _refresh_paged_mqa_schedule_metadata(self, metadata, seqlens_32_2d):
+        from sglang.kernels.ops.attention.dsa.sail.mqa_logits import (
+            PagedMQAMetadata,
+            paged_mqa_metadata,
+        )
+
+        schedule = metadata.paged_mqa_schedule_metadata
+        if not isinstance(schedule, PagedMQAMetadata):
+            return
+        _, page, heads, dim, dtype, _ = schedule.config
+        owners = metadata.token_to_batch_idx if schedule.indices is not None else None
+        contexts = seqlens_32_2d.reshape(-1, 1)
+        if contexts.shape[0] < schedule.config[0]:
+            contexts = torch.nn.functional.pad(
+                contexts, (0, 0, 0, schedule.config[0] - contexts.shape[0])
+            )
+        from sglang.srt.layers.deep_gemm_wrapper import configure_deep_gemm_num_sms
+
+        sms = schedule.config[-1]
+        with configure_deep_gemm_num_sms(sms):
+            schedule.copy_(
+                paged_mqa_metadata(contexts, page, heads, dim, dtype, owners)
+            )
+
     def get_indexer_metadata(self, layer_id, forward_batch):
         metadata = super().get_indexer_metadata(layer_id, forward_batch)
         return None if metadata is None else SailDSAIndexerMetadata(**vars(metadata))
+
+    def init_forward_metadata_replay_cuda_graph_from_precomputed(
+        self, bs, precomputed, forward_mode
+    ):
+        return super().init_forward_metadata_replay_cuda_graph_from_precomputed(
+            bs,
+            replace(precomputed, flashmla_metadata=None),
+            forward_mode,
+        )
+
+    @staticmethod
+    def _sibling_replay_metadata_compatible(dst, src):
+        from sglang.kernels.ops.attention.dsa.sail.mqa_logits import PagedMQAMetadata
+
+        if not DeepseekSparseAttnBackend._sibling_replay_metadata_compatible(dst, src):
+            return False
+        schedules = [
+            (dst.paged_mqa_schedule_metadata, src.paged_mqa_schedule_metadata),
+            (
+                dst.pooled_paged_mqa_schedule_metadata,
+                src.pooled_paged_mqa_schedule_metadata,
+            ),
+        ]
+        if dst.kpool_write_plan is not None:
+            dst_plan, src_plan = dst.kpool_write_plan, src.kpool_write_plan
+            # Buffer shapes fix the plan's batch size; do not restore the retired plan_bs field.
+            if (
+                dst_plan.req.shape != src_plan.req.shape
+                or dst_plan.write_loc.shape != src_plan.write_loc.shape
+                or dst_plan.num_draft_tokens != src_plan.num_draft_tokens
+            ):
+                return False
+            schedules.append(
+                (dst_plan.pool_schedule_metadata, src_plan.pool_schedule_metadata)
+            )
+        # Reject layout mismatches before writing base buffers so each backend can rebuild completely.
+        return all(
+            left is None
+            or (isinstance(left, PagedMQAMetadata) and left.can_copy_from(right))
+            for left, right in schedules
+        )
+
+    def _copy_replay_metadata_from_sibling(
+        self, src_backend, bs, precomputed, forward_mode
+    ):
+        if self.dsa_decode_impl == "flashmla_kv" and forward_mode.is_decode_or_idle():
+            precomputed = replace(precomputed, flashmla_metadata=None)
+        return super()._copy_replay_metadata_from_sibling(
+            src_backend, bs, precomputed, forward_mode
+        )
 
     def _call_flash_mla_sparse_fwd(self, **kwargs):
         return flash_mla_sparse_fwd(**kwargs)
@@ -252,6 +335,39 @@ class SailDeepseekSparseAttnBackend(DeepseekSparseAttnBackend):
 
 
 class SailDeepseekSparseAttnMultiStepBackend(DeepseekSparseAttnMultiStepBackend):
+    def _init_forward_metadata_replay(self, forward_batch: ForwardBatch) -> None:
+        from sglang.srt.model_executor.forward_mode import ForwardMode
+
+        # Generic multi-backend copies update only base tensors, not SAIL weighted schedules.
+        first = self.attn_backends[0]
+        bs = forward_batch.batch_size
+        mode = ForwardMode.DECODE
+        if first.draft_decode_len:
+            for backend in self.attn_backends:
+                precomputed = backend._precompute_replay_metadata(
+                    bs=bs,
+                    req_pool_indices=forward_batch.req_pool_indices,
+                    seq_lens=forward_batch.seq_lens,
+                    seq_lens_cpu=forward_batch.seq_lens_cpu,
+                    forward_mode=mode,
+                )
+                backend.init_forward_metadata_replay_cuda_graph_from_precomputed(
+                    bs, precomputed, mode
+                )
+            return
+        precomputed = first._precompute_replay_metadata(
+            bs=bs,
+            req_pool_indices=forward_batch.req_pool_indices,
+            seq_lens=forward_batch.seq_lens,
+            seq_lens_cpu=forward_batch.seq_lens_cpu,
+            forward_mode=mode,
+        )
+        first.init_forward_metadata_replay_cuda_graph_from_precomputed(
+            bs, precomputed, mode
+        )
+        for backend in self.attn_backends[1:]:
+            backend._copy_replay_metadata_from_sibling(first, bs, precomputed, mode)
+
     def __init__(
         self,
         model_runner: ModelRunner,

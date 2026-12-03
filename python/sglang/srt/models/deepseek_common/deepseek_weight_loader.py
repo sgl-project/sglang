@@ -179,7 +179,21 @@ def _load_fused_indexer_wk(
 
     # A bf16 checkpoint copies straight in; block-fp8 needs weight + scale.
     is_scale = name.endswith((".weight_scale_inv", ".weight_scale"))
-    if not is_scale and loaded_weight.dtype != torch.float8_e4m3fn:
+    if _is_sail:
+        from sglang.srt.hardware_backend.sail.attention.dsa_indexer import (
+            indexer_weight_rows,
+        )
+
+        rows = indexer_weight_rows(
+            name,
+            loaded_weight,
+            pending,
+            _get_indexer_weight_block_size(quant_config),
+            block_quant_dequant,
+        )
+        if rows is None:
+            return True
+    elif not is_scale and loaded_weight.dtype != torch.float8_e4m3fn:
         rows = _clone_if_runai_streamed_tensor(loaded_weight)
     else:
         rows = _pair_block_fp8_half(name, loaded_weight, pending, quant_config)

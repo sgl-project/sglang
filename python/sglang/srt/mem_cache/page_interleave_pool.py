@@ -1026,6 +1026,14 @@ class PageInterleaveDSATokenToKVPool(PageInterleaveMLATokenToKVPool, DSATokenToK
         self._init_page_shard_state(shard_spec, shard_group)
 
     def _create_index_key_cache(self) -> IndexKeyCache:
+        from sglang.srt.runtime_context import get_platform
+
+        if get_platform().is_sail:
+            from sglang.srt.hardware_backend.sail.attention.dsa_indexer import (
+                SailPageInterleaveIndexKeyCache,
+            )
+
+            return SailPageInterleaveIndexKeyCache(self, self.index_buf_size)
         return _PageInterleaveIndexKeyCache(self, self.index_buf_size)
 
     def _scratch_tensor_specs(self, rows: int) -> Dict[str, _TensorSpec]:

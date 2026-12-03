@@ -366,10 +366,15 @@ def handle_environment_variables(server_args: Any):
             "--enable-deepseek-v4-fp4-indexer requires SM100, SM120, or gfx95 GPUs "
             "with FP4 indexer support."
         )
-    if cfg.enable_fp4_indexer and not get_platform().is_sm100:
-        raise ValueError(
-            "--enable-fp4-indexer requires SM100 GPUs with FP4 indexer support."
-        )
+    if cfg.enable_fp4_indexer:
+        if get_platform().is_sail:
+            from sglang.srt.hardware_backend.sail.attention import validate_fp4_indexer
+
+            validate_fp4_indexer()
+        elif not get_platform().is_sm100:
+            raise ValueError(
+                "--enable-fp4-indexer requires SM100 GPUs with FP4 indexer support."
+            )
     if cfg.enable_dsa_fp4_indexer and not is_gfx95_supported():
         raise ValueError("--enable-dsa-fp4-indexer requires gfx950 GPUs.")
     if cfg.enable_dsa_fp4_indexer and cfg.enable_unified_memory:

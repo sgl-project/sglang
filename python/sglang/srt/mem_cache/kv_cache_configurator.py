@@ -3820,22 +3820,27 @@ class KVCacheConfigurator:
             return None
         return int(decode_config.max_bs)
 
+    def _estimate_max_num_reqs(self, token_capacity: int) -> tuple[Optional[int], int]:
+        """Use the same request-count estimate for budget reservation and final concurrency."""
+        estimated = int(token_capacity / self.model_config.context_len * 512)
+        estimated = max(min(estimated, 4096), 2048)
+        requested = get_schedule().max_running_requests
+        requested_per_worker = (
+            None if requested is None else max(1, requested // self.attn_dp_size)
+        )
+        max_num_reqs = min(
+            estimated if requested_per_worker is None else requested_per_worker,
+            token_capacity // 2,
+        )
+        return requested_per_worker, max_num_reqs
+
     def resolve_max_num_reqs(self, token_capacity: int) -> int:
         """Compute max concurrent requests (per dp worker) from the finalized
         token capacity."""
         if get_memory().enable_unified_memory and self._unified_sized is not None:
             return min(self._unified_sized.max_running_requests, token_capacity // 2)
-        # Estimate pool size (used as upper bound when user specifies max_running_requests)
-        estimated = int(token_capacity / self.model_config.context_len * 512)
-        estimated = max(min(estimated, 4096), 2048)
-
-        max_num_reqs = get_schedule().max_running_requests
-        if max_num_reqs is not None:
-            requested_per_worker = max(1, max_num_reqs // self.attn_dp_size)
-            max_num_reqs = min(requested_per_worker, token_capacity // 2)
-        else:
-            requested_per_worker = None
-            max_num_reqs = min(estimated, token_capacity // 2)
+        requested_per_worker, max_num_reqs = self._estimate_max_num_reqs(token_capacity)
+        if requested_per_worker is None:
             decode_graph_max_bs = self._post_capture_decode_graph_max_bs()
             if decode_graph_max_bs is not None and decode_graph_max_bs < max_num_reqs:
                 logger.info(
@@ -3886,6 +3891,27 @@ class KVCacheConfigurator:
             )
         return max_num_reqs
 
+    def _estimate_req_to_token_pool_bytes(self, available_bytes: int) -> int:
+        """Account for new non-unified request tables in ordinary DSA before allocating KV."""
+        if (
+            self.req_to_token_pool is not None
+            or get_memory().enable_unified_memory
+            or not is_deepseek_dsa(self.model_config.hf_config)
+        ):
+            # Resident tables are already accounted for by free-memory profiling; unified arenas account for themselves.
+            return 0
+        provisional = self.config_from_budget(available_bytes)
+        _, max_num_reqs = self._estimate_max_num_reqs(provisional.max_total_num_tokens)
+        if self.mambaish_config is not None:
+            max_num_reqs = min(
+                max_num_reqs,
+                get_schedule().max_mamba_cache_size // self._calculate_mamba_ratio(),
+            )
+        # Reservation only reduces token capacity; the monotonic request estimate bounds the final allocation.
+        slots = self._req_pool_rows(max_num_reqs) + self._req_pool_pre_alloc_size() + 1
+        columns = get_req_to_token_row_width(self.model_config.context_len)
+        return slots * columns * 4  # int32 element width of req_to_token.
+
     def _resolve_memory_pool_config(
         self, pre_model_load_memory: int
     ) -> tuple[MemoryPoolConfig, Optional[SparseKVHBMSizing]]:
@@ -3901,7 +3927,13 @@ class KVCacheConfigurator:
         if replayed is not None:
             return replayed, None
         available_bytes = self._profile_available_bytes(pre_model_load_memory)
-        config = self.config_from_budget(available_bytes)
+        req_pool_bytes = self._estimate_req_to_token_pool_bytes(available_bytes)
+        if req_pool_bytes:
+            logger.info(
+                "Reserving %.2f GiB from the KV budget for the req_to_token request table.",
+                req_pool_bytes / (1 << 30),
+            )
+        config = self.config_from_budget(max(available_bytes - req_pool_bytes, 0))
         if get_memory().enable_unified_memory and not self.is_draft_worker:
             config.mem_fraction_static = get_schedule().mem_fraction_static
             get_foundry_adapter().record_memory_pool_config(config)

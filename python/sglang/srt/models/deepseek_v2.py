@@ -74,7 +74,7 @@ from sglang.srt.layers import deep_gemm_wrapper
 from sglang.srt.layers.activation import SiluAndMul
 from sglang.srt.layers.amx_utils import PackWeightMethod
 from sglang.srt.layers.attention.dsa.dsa_fp4_indexer import dsa_indexer_cls
-from sglang.srt.layers.attention.dsa.dsa_indexer_kpool import IndexerKPool
+from sglang.srt.layers.attention.dsa.dsa_indexer_kpool import dsa_indexer_kpool_cls
 from sglang.srt.layers.attention.dsa.dsa_token_shard import dsa_token_shard_enabled
 from sglang.srt.layers.attention.dsa.utils import (
     maybe_prefetch_next_full_attention_kv,
@@ -2547,7 +2547,7 @@ class DeepseekV2AttentionMLA(
             if not self.skip_topk or is_nextn:
                 is_neox_style = not getattr(config, "indexer_rope_interleave", False)
                 indexer_cls = (
-                    IndexerKPool
+                    dsa_indexer_kpool_cls()
                     if get_dsa_index_kpool(config) > 1
                     else dsa_indexer_cls()
                 )
@@ -2571,7 +2571,7 @@ class DeepseekV2AttentionMLA(
                     alt_stream=alt_stream,
                     config=config,
                 )
-                if indexer_cls is IndexerKPool:
+                if get_dsa_index_kpool(config) > 1:
                     indexer_kwargs["skip_rope"] = skip_rope
                 # Only when set: IndexerKPool takes no gate and so raises instead of dropping it.
                 if enable_flashindexer:
