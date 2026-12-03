@@ -802,11 +802,50 @@ class TestCallContract(CustomTestCase):
             loopable_call_contract(["GptOssForCausalLM"]).per_layer_args,
             ("capture_output",),
         )
-        # Mellum reuses GptOssModel with its own decoder layer.
-        for architectures in (["MellumForCausalLM"], ["LlamaForCausalLM"], []):
+        self.assertEqual(
+            loopable_call_contract(["Qwen3MoeForCausalLM"]).per_layer_args,
+            ("capture_output", "captured_last_layer_outputs"),
+        )
+        # Mellum reuses GptOssModel with its own decoder layer; Qwen3-VL passes
+        # per-layer deepstack additions; DeepSeek layers return tuples.
+        for architectures in (
+            ["MellumForCausalLM"],
+            ["Qwen3VLForConditionalGeneration"],
+            ["DeepseekV3ForCausalLM"],
+            [],
+        ):
             with self.subTest(architectures=architectures):
                 with self.assertRaises(NotImplementedError):
                     loopable_call_contract(architectures)
+
+
+class TestListedArchitectureLayers(CustomTestCase):
+    def test_decoder_layers_take_the_contract_arguments(self):
+        # A renamed argument would bypass the per-layer check or the binding.
+        import inspect
+
+        from sglang.srt.models.gpt_oss import GptOssDecoderLayer
+        from sglang.srt.models.llama import LlamaDecoderLayer
+        from sglang.srt.models.qwen2 import Qwen2DecoderLayer
+        from sglang.srt.models.qwen3 import Qwen3DecoderLayer
+        from sglang.srt.models.qwen3_moe import Qwen3MoeDecoderLayer
+
+        for architecture, layer_cls in (
+            ("GptOssForCausalLM", GptOssDecoderLayer),
+            ("LlamaForCausalLM", LlamaDecoderLayer),
+            ("Qwen2ForCausalLM", Qwen2DecoderLayer),
+            ("Qwen3ForCausalLM", Qwen3DecoderLayer),
+            ("Qwen3MoeForCausalLM", Qwen3MoeDecoderLayer),
+        ):
+            with self.subTest(architecture=architecture):
+                parameters = inspect.signature(layer_cls.forward).parameters
+                contract = loopable_call_contract([architecture])
+                for name in (
+                    "hidden_states",
+                    "forward_batch",
+                    *contract.per_layer_args,
+                ):
+                    self.assertIn(name, parameters)
 
 
 def _model_config(architecture="GptOssForCausalLM", num_hidden_layers=24):

@@ -110,6 +110,14 @@ class LayerCallContract(msgspec.Struct, frozen=True, kw_only=True):
 # Architectures whose forward meets the contract, verified per model.
 _LOOPABLE_ARCHITECTURES: Dict[str, LayerCallContract] = {
     "GptOssForCausalLM": LayerCallContract(per_layer_args=("capture_output",)),
+    "LlamaForCausalLM": LayerCallContract(per_layer_args=("capture_output",)),
+    "Qwen2ForCausalLM": LayerCallContract(per_layer_args=("capture_output",)),
+    "Qwen3ForCausalLM": LayerCallContract(
+        per_layer_args=("capture_output", "post_residual_addition")
+    ),
+    "Qwen3MoeForCausalLM": LayerCallContract(
+        per_layer_args=("capture_output", "captured_last_layer_outputs")
+    ),
 }
 
 
