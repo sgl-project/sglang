@@ -204,6 +204,7 @@ class TestMuseSparkLaunchDefaults(CustomTestCase):
         checkpoint="modelopt_fp4",
         arch="MuseSparkForConditionalGeneration",
         draft_arch="DFlash2DraftModel",
+        env_out=None,
         **options,
     ):
         from sglang.srt.arg_groups.model_override_base import resolving_view
@@ -241,6 +242,8 @@ class TestMuseSparkLaunchDefaults(CustomTestCase):
             ),
         ):
             apply_muse_spark_env_defaults(args)
+            if env_out is not None:
+                env_out.update(os.environ)
         return resolving_view(args)
 
     def test_nvfp4_hardware_defaults_and_explicit_overrides(self):
@@ -335,6 +338,40 @@ class TestMuseSparkLaunchDefaults(CustomTestCase):
                         **inputs, **options
                     ).speculative_draft_attention_backend
                 )
+
+    def test_hopper_env_defaults_follow_the_kill_switch(self):
+        """The Hopper path's environment defaults apply only to Muse Spark on SM90
+        with its Hopper kernels on."""
+        for options, kernels, expected in (
+            ({"platform": "hopper"}, True, True),
+            ({"platform": "hopper"}, False, False),
+            ({"platform": "blackwell"}, True, False),
+            ({"platform": "hopper", "arch": "LlamaForCausalLM"}, True, False),
+        ):
+            env = {}
+            with (
+                self.subTest(options=options, kernels=kernels),
+                patch.dict(os.environ),
+                envs.SGLANG_MUSE_SPARK_HOPPER_KERNELS.override(kernels),
+            ):
+                os.environ.pop("SGLANG_OPT_CUDA_GRAPH_FILL_FAST_PATH", None)
+                self.resolve(env_out=env, **options)
+                self.assertEqual(
+                    "SGLANG_OPT_CUDA_GRAPH_FILL_FAST_PATH" in env, expected
+                )
+
+    def test_deterministic_inference_keeps_the_stock_hopper_path(self):
+        """The Hopper kernels choose kernels and KV splits by batch shape, so
+        deterministic inference (also implied by an RL on-policy target) turns
+        the whole Hopper path off."""
+        for options in (
+            {"enable_deterministic_inference": True},
+            {"rl_on_policy_target": "fsdp"},
+        ):
+            env = {}
+            with self.subTest(options=options):
+                self.resolve(platform="hopper", env_out=env, **options)
+                self.assertEqual(env["SGLANG_MUSE_SPARK_HOPPER_KERNELS"], "False")
 
     def test_minimal_local_recipe_resolves_through_the_full_pipeline(self):
         """Omitted flags must reach later validators for both ModelOpt formats."""
