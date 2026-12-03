@@ -5,9 +5,6 @@ Compiled objects persist under ``SGLANG_CUTE_AOT_CACHE_DIR`` (default
 ``{SGLANG_CACHE_DIR}/cute_aot``) and are shared across process restarts. Set
 the variable to an empty string to keep compilation process-local. The
 directory must be trusted: cached object files are loaded into the process.
-
-A cache made with ``only_with_graph_persistence=True`` stays in memory, like a
-plain dict, unless ``--cuda-graph-persistence`` is active in the process.
 """
 
 import ctypes
@@ -412,42 +409,12 @@ class JITPersistentCache(JITCache):
             child.unlink()
 
 
-def _cuda_graph_persistence_enabled() -> bool:
-    # Every scheduler process activates its adapter before building the model;
-    # it stays disabled when resolution dropped the flag or Foundry fell back.
-    from sglang.srt.utils.foundry_adapter import get_foundry_adapter
-
-    return get_foundry_adapter().enabled
-
-
-class _GraphPersistenceJITCache(JITCache):
-    """In memory; misses also go through the persistent cache while
-    CUDA graph persistence is enabled, decided at each miss, not at import."""
-
-    def __init__(self, make_persistent: Callable[[], JITCache]):
-        super().__init__()
-        self._make_persistent = make_persistent
-        self._persistent: JITCache | None = None
-
-    def compile(
-        self, key: CompileKeyType, compile_fn: Callable[[], CallableFunction]
-    ) -> CallableFunction:
-        if key in self or not _cuda_graph_persistence_enabled():
-            return super().compile(key, compile_fn)
-        if self._persistent is None:
-            self._persistent = self._make_persistent()
-        fn = self._persistent.compile(key, compile_fn)
-        self._store(key, fn)
-        return fn
-
-
 def get_jit_cache(
     name: str | None = None,
     *,
     cache_dir: Any = _UNSET_CACHE_DIR,
     source_paths: Sequence[str | os.PathLike[str]] = (),
     enable_tvm_ffi: bool = True,
-    only_with_graph_persistence: bool = False,
 ) -> JITCache:
     """
     JIT cache factory.
@@ -459,19 +426,7 @@ def get_jit_cache(
     When persistent caching is enabled, artifacts are namespaced under a
     source fingerprint directory so that code or dependency changes
     automatically invalidate stale entries.
-
-    With ``only_with_graph_persistence``, kernels added through ``compile()``
-    reach the disk only while ``--cuda-graph-persistence`` is active.
     """
-    if only_with_graph_persistence:
-        return _GraphPersistenceJITCache(
-            lambda: get_jit_cache(
-                name,
-                cache_dir=cache_dir,
-                source_paths=source_paths,
-                enable_tvm_ffi=enable_tvm_ffi,
-            )
-        )
     if cache_dir is _UNSET_CACHE_DIR:
         from sglang.srt.environ import envs
 

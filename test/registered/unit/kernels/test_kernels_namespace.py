@@ -368,14 +368,9 @@ _IN_PROCESS_CUTE_COMPILES = {
 _PERSISTED_CUTE_COMPILES = {
     "kernels/ops/attention/flash_attention_v4.py": 1,
     "kernels/ops/attention/flash_attn/cute/interface.py": 5,
-    "kernels/ops/attention/kda_decode_mtp.py": 1,
-}
-
-# Persisted only with --cuda-graph-persistence: their caches are made with
-# get_jit_cache(only_with_graph_persistence=True) and filled through compile().
-_PERSISTED_WITH_GRAPH_PERSISTENCE_CUTE_COMPILES = {
     "kernels/ops/attention/cutedsl_gdn.py": 1,
     "kernels/ops/attention/cutedsl_kda.py": 1,
+    "kernels/ops/attention/kda_decode_mtp.py": 1,
 }
 
 
@@ -412,16 +407,6 @@ def _names(tree: ast.AST) -> set[str]:
     return names
 
 
-def _only_with_graph_persistence(tree: ast.AST) -> bool:
-    return any(
-        isinstance(node, ast.keyword)
-        and node.arg == "only_with_graph_persistence"
-        and isinstance(node.value, ast.Constant)
-        and node.value.value is True
-        for node in ast.walk(tree)
-    )
-
-
 def test_cute_dsl_compiles_are_registered():
     """A CuTe DSL kernel compiled outside a get_jit_cache() cache is compiled again
     at every start; a new `cute.compile` site must be registered here to land."""
@@ -437,29 +422,10 @@ def test_cute_dsl_compiles_are_registered():
     assert compiles == {
         **_IN_PROCESS_CUTE_COMPILES,
         **_PERSISTED_CUTE_COMPILES,
-        **_PERSISTED_WITH_GRAPH_PERSISTENCE_CUTE_COMPILES,
     }
     for relative in _PERSISTED_CUTE_COMPILES:
         tree = ast.parse((package / relative).read_text())
         assert _names(tree) & {"get_jit_cache", "_get_jit_cache"}, relative
-        assert not _only_with_graph_persistence(tree), relative
-    for relative in _PERSISTED_WITH_GRAPH_PERSISTENCE_CUTE_COMPILES:
-        tree = ast.parse((package / relative).read_text())
-        assert "get_jit_cache" in _names(tree), relative
-        assert _only_with_graph_persistence(tree), relative
-
-
-def test_graph_persistence_cache_stays_in_memory_without_the_flag(tmp_path):
-    """Without --cuda-graph-persistence an opt-in cache must act as a plain dict:
-    one compile per key and nothing written to the cache directory."""
-    from sglang.kernels.jit.cute_aot_cache import get_jit_cache
-
-    cache = get_jit_cache("t", cache_dir=tmp_path, only_with_graph_persistence=True)
-    compiles = []
-    for _ in range(2):
-        assert cache.compile((1,), lambda: compiles.append(1) or "fn") == "fn"
-    assert compiles == [1]
-    assert not any(tmp_path.iterdir())
 
 
 if __name__ == "__main__":

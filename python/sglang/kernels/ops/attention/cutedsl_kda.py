@@ -33,7 +33,6 @@ _compiled_kernels = get_jit_cache(
     "cutedsl_kda_decode",
     source_paths=(__file__,),
     enable_tvm_ffi=False,
-    only_with_graph_persistence=True,
 )
 _cu_seqlens_cache: Dict[Tuple, torch.Tensor] = {}
 
