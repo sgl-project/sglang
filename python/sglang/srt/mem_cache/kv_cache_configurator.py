@@ -3521,6 +3521,20 @@ class KVCacheConfigurator:
 
         return token_capacity
 
+    def _post_capture_decode_graph_max_bs(self) -> Optional[int]:
+        """Largest captured decode batch when post-capture sizing relies on it.
+
+        Post-capture sizing keeps no eager activation headroom, so an unset
+        running limit must not exceed the captured decode batch sizes."""
+        if not self.post_capture_kv_active:
+            return None
+        if get_disagg().disaggregation_mode == "prefill":
+            return None
+        decode_config = get_exec().graph.cuda_graph_config.decode
+        if decode_config.backend == Backend.DISABLED or not decode_config.max_bs:
+            return None
+        return int(decode_config.max_bs)
+
     def resolve_max_num_reqs(self, token_capacity: int) -> int:
         """Compute max concurrent requests (per dp worker) from the finalized
         token capacity."""
@@ -3537,6 +3551,15 @@ class KVCacheConfigurator:
         else:
             requested_per_worker = None
             max_num_reqs = min(estimated, token_capacity // 2)
+            decode_graph_max_bs = self._post_capture_decode_graph_max_bs()
+            if decode_graph_max_bs is not None and decode_graph_max_bs < max_num_reqs:
+                logger.info(
+                    "Post-capture KV sizing: capping max_running_requests %d -> %d "
+                    "(decode CUDA graph max_bs)",
+                    max_num_reqs,
+                    decode_graph_max_bs,
+                )
+                max_num_reqs = decode_graph_max_bs
 
         capped_by_mamba = False
         if self.mambaish_config is not None:
