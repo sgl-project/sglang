@@ -597,12 +597,15 @@ _LOADER_ATTRIBUTES = (
     "video_preprocessing_device",
     "supports_mm_processor_concurrency",
 )
-# Loader defaults a strategy sets apart from its legacy processor.
+# Loader and worker defaults a token-space model sets apart from its legacy processor,
+# keyed by its strategy; a worker count comes from the serving spec of the same model.
 _STRATEGY_LOADER_OVERRIDES = {
     # Composites alpha as the model's reference pipeline does; legacy only drops it.
     "QwenTokenSpaceProcessStrategy": {"rgb_conversion": "white"},
     # Images only: a video request fails before any video is preprocessed.
     "Glm5NextTokenSpaceProcessStrategy": {"video_preprocessing_device": None},
+    # Legacy patchifies on asyncio's default threads and leaves its 2-thread pool idle.
+    "DeepseekV41TokenSpaceProcessStrategy": {"auto_mm_processor_worker_num": 8},
 }
 
 
