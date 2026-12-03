@@ -216,6 +216,10 @@ COPY rust/sglang-mm        /tmp/sglang_deps/rust/sglang-mm
 
 # Install sglang dependencies (torch, transformers, etc.).
 # Generate constraints.txt to prevent reinstalling these deps in later stages.
+# cryptography<51: every msal release caps cryptography below 51 (msal 1.39.0:
+# <51). With 51 frozen into constraints.txt, the later
+# runai-model-streamer[azure] install falls back to azure-identity 1.0.0b2 /
+# msal 0.4.1 / pyjwt 1.7.1. Drop the cap once msal allows cryptography 51.
 RUN --mount=type=cache,target=/root/.cache/uv \
     --mount=type=cache,target=/root/.cargo/registry \
     case "$CUDA_VERSION" in \
@@ -229,7 +233,7 @@ RUN --mount=type=cache,target=/root/.cache/uv \
     && touch README.md \
     && touch LICENSE \
     && uv pip install --extra-index-url https://download.pytorch.org/whl/cu${CUINDEX} \
-        --index-strategy unsafe-best-match ".[${BUILD_TYPE}]" \
+        --index-strategy unsafe-best-match ".[${BUILD_TYPE}]" "cryptography<51" \
     && cd /sgl-workspace \
     && rm -rf /tmp/sglang_deps \
     && uv pip freeze | grep -vE "^sglang( |==|@)" > /sgl-workspace/constraints.txt

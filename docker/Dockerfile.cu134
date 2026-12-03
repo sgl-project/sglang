@@ -476,6 +476,10 @@ COPY rust/sglang-mm        /tmp/sglang_deps/rust/sglang-mm
 
 # Install sglang dependencies (torch, transformers, etc.).
 # Generate constraints.txt to prevent reinstalling these deps in later stages.
+# cryptography<51: every msal release caps cryptography below 51 (msal 1.39.0:
+# <51). With 51 frozen into constraints.txt, the later
+# runai-model-streamer[azure] install backtracks until pip fails with
+# resolution-too-deep. Drop the cap once msal allows cryptography 51.
 RUN --mount=type=cache,target=/root/.cache/pip \
     --mount=type=cache,target=/root/.cargo/registry \
     case "$CUDA_VERSION" in \
@@ -510,7 +514,7 @@ RUN --mount=type=cache,target=/root/.cache/pip \
        else \
            TORCH_INDEX="https://download.pytorch.org/whl/cu${CUINDEX}"; \
        fi \
-    && python3 -m pip install --extra-index-url "${TORCH_INDEX}" ".${BUILD_TYPE:+[${BUILD_TYPE}]}" \
+    && python3 -m pip install --extra-index-url "${TORCH_INDEX}" ".${BUILD_TYPE:+[${BUILD_TYPE}]}" "cryptography<51" \
     && if [ "$CUDA_VERSION" = "13.4.1" ]; then \
            python3 -m pip install --force-reinstall --no-deps /tmp/cu134_wheels/*.whl; \
        fi \
