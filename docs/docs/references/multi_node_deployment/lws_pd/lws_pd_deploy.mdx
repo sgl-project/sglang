@@ -10,7 +10,7 @@ metatags:
 
 ## 1. Image Preparation
 
-`lmsysorg/sglang:deepep`
+`lmsysorg/sglang:latest`
 
 ## 2. Deployment Manifest Files
 
@@ -122,7 +122,7 @@ spec:
             valueFrom:
               fieldRef:
                 fieldPath: metadata.labels['leaderworkerset.sigs.k8s.io/worker-index']
-          image: lmsysorg/sglang:deepep
+          image: lmsysorg/sglang:latest
           name: sglang-leader
           ports:
           - containerPort: 30000
@@ -280,7 +280,7 @@ spec:
             valueFrom:
               fieldRef:
                 fieldPath: metadata.labels['leaderworkerset.sigs.k8s.io/worker-index']
-          image: lmsysorg/sglang:deepep
+          image: lmsysorg/sglang:latest
           name: sglang-worker
           ports:
           - containerPort: 30001
@@ -429,7 +429,7 @@ spec:
             valueFrom:
               fieldRef:
                 fieldPath: metadata.labels['leaderworkerset.sigs.k8s.io/worker-index']
-          image: lmsysorg/sglang:deepep
+          image: lmsysorg/sglang:latest
           name: sglang-leader
           ports:
           - containerPort: 30000
@@ -567,7 +567,7 @@ spec:
             valueFrom:
               fieldRef:
                 fieldPath: metadata.labels['leaderworkerset.sigs.k8s.io/worker-index']
-          image: lmsysorg/sglang:deepep
+          image: lmsysorg/sglang:latest
           name: sglang-worker
           ports:
           - containerPort: 30001
