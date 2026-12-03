@@ -161,6 +161,7 @@ from sglang.srt.speculative.spec_utils import (
     check_simulate_acc_token_mode,
     draft_pp_context,
     draft_tp_context,
+    seeded_verify_coins,
     simulated_acc_len_generator,
 )
 from sglang.srt.utils import (
@@ -2908,6 +2909,15 @@ class DFlashWorkerV2(BaseSpecWorker):
             # Ragged modes require a selector draft (_init_verify_planner); this
             # kernel cannot stop at a planned verify length.
             assert cutoff_verify_lens is None
+            coins = coins_for_final_sampling = None
+            if sampling_info.sampling_seeds is not None:
+                # Use absolute target positions even with a windowed draft cache.
+                coins, coins_for_final_sampling = seeded_verify_coins(
+                    sampling_seeds=sampling_info.sampling_seeds,
+                    seq_lens=prefix_lens,
+                    draft_token_num=candidates.shape[1],
+                    device=candidates.device,
+                )
             num_correct_drafts, bonus_tokens = (
                 compute_dflash_sampling_correct_drafts_and_bonus(
                     candidates=candidates,
@@ -2915,6 +2925,8 @@ class DFlashWorkerV2(BaseSpecWorker):
                     sampling_info=sampling_info,
                     max_top_k=draft_input.max_top_k,
                     uniform_top_k_value=draft_input.uniform_top_k_value,
+                    uniform_samples=coins,
+                    uniform_samples_for_final_sampling=coins_for_final_sampling,
                 )
             )
             self._tp_sync.sync(SpecTpSyncSite.DFLASH_ACCEPT_SAMPLE, num_correct_drafts)
