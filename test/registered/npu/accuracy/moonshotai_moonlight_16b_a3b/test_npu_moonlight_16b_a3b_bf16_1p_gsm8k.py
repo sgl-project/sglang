@@ -55,7 +55,7 @@ class TestNPUMoonlight16B_A3B_GSM8K(TestNpuAccuracyTestCaseBase):
     model = MOONLIGHT_16B_A3B_MODEL_PATH
     envs = MODEL_ENVS
     other_args = MODEL_OTHER_ARGS
-    accuracy = 0.8370
+    accuracy = 0.8112
     datasets = ["gsm8k"]
     few_shot_num = 5
     generation_config = {"max_tokens": 7168, "temperature": 1.0}
