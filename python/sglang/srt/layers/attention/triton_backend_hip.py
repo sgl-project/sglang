@@ -75,6 +75,13 @@ def stores_kv_as_given(backend, k: torch.Tensor) -> bool:
     )
 
 
+def should_skip_proposal_kv_save(forward_batch) -> bool:
+    """Skip dead speculative proposal KV writes on gfx950 direct-KV GQA DSpark drafts."""
+    return forward_batch.forward_mode.is_target_verify() and not (
+        forward_batch.mha_one_shot and not forward_batch.attn_attend_prefix_cache
+    )
+
+
 def init_inkling2_state(backend, model_runner, max_bs) -> None:
     """The ROCm state of TritonAttnBackend.__init__ for Inkling2 and DSpark drafts."""
     backend.anchor_max_bs = max_bs

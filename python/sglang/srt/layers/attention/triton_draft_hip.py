@@ -9,7 +9,7 @@ import torch
 
 from sglang.kernels.ops.attention.mla_window_indices import mla_window_sparse_indices
 from sglang.srt.environ import envs
-from sglang.srt.runtime_context import get_exec
+from sglang.srt.runtime_context import get_exec, get_parallel
 from sglang.srt.utils import is_gfx95_supported
 
 if TYPE_CHECKING:
@@ -52,6 +52,44 @@ def init_draft_backend(backend: TritonAttnBackend, model_runner: ModelRunner) ->
         # Each layer applies its own window there, so the backend builds no
         # window rail.
         backend.sliding_window_size = None
+    _init_dspark_gqa_fastpath(backend, model_runner)
+
+
+def _init_dspark_gqa_fastpath(
+    backend: TritonAttnBackend, model_runner: ModelRunner
+) -> None:
+    """Enable split-KV windowed verify and skip dead proposal KV writes for
+    non-M3.1 gfx950 GQA DSpark drafts."""
+    import functools
+
+    from sglang.kernels.ops.attention.verify_mla import verify_shared_kv_fwd
+    from sglang.srt.layers.attention.triton_backend_hip import (
+        is_minimax_m31_dspark_draft,
+    )
+
+    if (
+        not model_runner.spec_algorithm.is_dspark()
+        or backend.use_mla
+        or not backend.use_verify_shared_kv
+        or not is_gfx95_supported()
+        or is_minimax_m31_dspark_draft(model_runner.model_config.hf_config)
+    ):
+        return
+    backend.verify_shared_kv_fwd = torch.compiler.disable(
+        functools.partial(
+            verify_shared_kv_fwd,
+            allow_sliding_window=True,
+            bf16_dot=backend.draft_bf16_dot,
+        )
+    )
+    # Direct-KV Triton proposal attends to (k, v) in registers, and verify
+    # reinjects every committed row from target hidden states before any
+    # future read, so writing speculative proposal rows to the KV pool is dead.
+    backend.skip_proposal_kv_save = (
+        backend.dcp_size == 1
+        and get_parallel().attn_dcp_size == 1
+        and not get_exec().deterministic.enable_deterministic_inference
+    )
 
 
 def check_dcp_mla_draft(draft_hf_config) -> None:

@@ -202,6 +202,9 @@ class TritonAttnBackend(AttentionBackend):
 
     # Set for gfx950 draft workers by triton_draft_hip.init_draft_backend.
     draft_bf16_dot: bool = False
+    # Set for gfx950 direct-KV GQA DSpark drafts when proposal rows are never
+    # read back from the KV pool (verify reinjects every committed row).
+    skip_proposal_kv_save: bool = False
     # Set for the monokernel's DFLASH MLA draft by triton_draft_hip.init_draft_backend.
     verify_mla_draft_fwd: Optional[Callable[..., bool]] = None
     runs_decode: bool = True
@@ -1925,7 +1928,11 @@ class TritonAttnBackend(AttentionBackend):
             raise ValueError("Both k and v should be None or not None")
         else:
             # Save KV cache first (must do this before unified kernel)
-            if save_kv_cache:
+            if save_kv_cache and not (
+                _is_hip
+                and self.skip_proposal_kv_save
+                and _hip.should_skip_proposal_kv_save(forward_batch)
+            ):
                 loc_info = KVWriteLoc.for_batch(
                     forward_batch,
                     window_locs=self._window_write_locs(),
@@ -2106,6 +2113,7 @@ class TritonAttnBackend(AttentionBackend):
             verify_fwd = None
         if (
             verify_fwd is not None
+            and not return_lse
             and score_mod is None
             and forward_batch.forward_mode.is_target_verify()
             and verify_fwd(

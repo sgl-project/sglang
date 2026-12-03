@@ -54,6 +54,18 @@ def _active_splits(seqlen, num_splits, BLOCK_N: tl.constexpr):
 
 
 @triton.jit
+def _active_tile_splits(seqlen, num_splits, BLOCK_N: tl.constexpr):
+    """
+    Tile-aligned split count: every active split owns whole ``BLOCK_N`` tiles
+    (plus at most one tail tile), avoiding doubled iterations when ``seqlen``
+    is one below a multiple of ``BLOCK_N``.
+    """
+    num_tiles = (seqlen + BLOCK_N - 1) // BLOCK_N
+    tiles_per_split = tl.maximum(1, (num_tiles + num_splits - 1) // num_splits)
+    return tl.maximum(1, (num_tiles + tiles_per_split - 1) // tiles_per_split)
+
+
+@triton.jit
 def _verify_mla_prefix_stage1(
     Q,
     K_Buffer,
@@ -93,6 +105,9 @@ def _verify_mla_prefix_stage1(
     BLOCK_DV: tl.constexpr,
     BLOCK_N: tl.constexpr,
     SLIDING_WINDOW_SIZE: tl.constexpr,
+    BF16_DOT: tl.constexpr = False,
+    TILE_ALIGNED_SPLITS: tl.constexpr = False,
+    TILES_PER_GROUP: tl.constexpr = 0,
 ):
     cur_batch = tl.program_id(0)
     head_block = tl.program_id(1)
@@ -103,19 +118,31 @@ def _verify_mla_prefix_stage1(
 
     cur_batch_kv_start_idx = tl.load(kv_indptr + cur_batch)
     cur_batch_seq_len = tl.load(kv_indptr + cur_batch + 1) - cur_batch_kv_start_idx
-    active = _active_splits(cur_batch_seq_len, num_splits, BLOCK_N)
+    if TILE_ALIGNED_SPLITS:
+        num_tiles = (cur_batch_seq_len + BLOCK_N - 1) // BLOCK_N
+        tiles_per_split = tl.maximum(1, (num_tiles + num_splits - 1) // num_splits)
+        active = tl.maximum(1, (num_tiles + tiles_per_split - 1) // tiles_per_split)
+    else:
+        active = _active_splits(cur_batch_seq_len, num_splits, BLOCK_N)
 
     # skip idle workgroups
     if split_kv_id < active:
-        head_start = head_block * BLOCK_H
+        if TILES_PER_GROUP > 0:
+            group_id = head_block // TILES_PER_GROUP
+            group_start = group_id * KV_GROUP_NUM
+            head_start = group_start + (head_block % TILES_PER_GROUP) * BLOCK_H
+            head_end = tl.minimum(H_Q, group_start + KV_GROUP_NUM)
+        else:
+            head_start = head_block * BLOCK_H
+            head_end = H_Q
         offs_h = head_start + tl.arange(0, BLOCK_H)
-        # The caller guarantees KV_GROUP_NUM % BLOCK_H == 0, so every query head
-        # in this block maps to the same KV head and the K/V tiles stay 2D loads.
-        # MLA has a single latent head; keeping the offset out of that path
-        # entirely preserves the original address arithmetic in the inner loop.
+        # Every active head in this block maps to the same KV head so K/V loads
+        # stay 2D. MLA has one latent head; keeping the offset out of that path
+        # preserves the original address arithmetic in the inner loop.
         if HAS_KV_HEADS:
-            kv_head_off_k = (head_start // KV_GROUP_NUM) * stride_buf_kh
-            kv_head_off_v = (head_start // KV_GROUP_NUM) * stride_buf_vh
+            kv_head = group_id if TILES_PER_GROUP > 0 else (head_start // KV_GROUP_NUM)
+            kv_head_off_k = kv_head * stride_buf_kh
+            kv_head_off_v = kv_head * stride_buf_vh
         else:
             kv_head_off_k = 0
             kv_head_off_v = 0
@@ -126,14 +153,23 @@ def _verify_mla_prefix_stage1(
 
         cur_q_start = tl.load(qo_indptr + cur_batch)
         l_ext = tl.load(qo_indptr + cur_batch + 1) - cur_q_start
-        row_mask = tl.reshape((offs_h[:, None] < H_Q) & (offs_l[None, :] < l_ext), (R,))
-
-        # the last kv split completes the remaining
-        kv_len_per_split = cur_batch_seq_len // active
-        split_start = kv_len_per_split * split_kv_id
-        split_end = tl.where(
-            split_kv_id == active - 1, cur_batch_seq_len, split_start + kv_len_per_split
+        row_mask = tl.reshape(
+            (offs_h[:, None] < head_end) & (offs_l[None, :] < l_ext), (R,)
         )
+
+        if TILE_ALIGNED_SPLITS:
+            split_start = split_kv_id * tiles_per_split * BLOCK_N
+            split_end = tl.minimum(
+                cur_batch_seq_len, split_start + tiles_per_split * BLOCK_N
+            )
+        else:
+            kv_len_per_split = cur_batch_seq_len // active
+            split_start = kv_len_per_split * split_kv_id
+            split_end = tl.where(
+                split_kv_id == active - 1,
+                cur_batch_seq_len,
+                split_start + kv_len_per_split,
+            )
 
         # For absorbed MLA, NOPE_DIM is the latent width and PE_DIM is the
         # appended RoPE width. For ordinary shared-KV attention (Qwen3.5),
@@ -146,13 +182,17 @@ def _verify_mla_prefix_stage1(
             Q + q_row[:, None] + offs_dn[None, :],
             mask=row_mask[:, None] & (offs_dn[None, :] < NOPE_DIM),
             other=0.0,
-        ).to(K_Buffer.dtype.element_ty)
+        )
+        if not BF16_DOT:
+            q_nope = q_nope.to(K_Buffer.dtype.element_ty)
         if PE_DIM > 0:
             q_pe = tl.load(
                 Q + q_row[:, None] + (NOPE_DIM + offs_dp)[None, :],
                 mask=row_mask[:, None] & (offs_dp[None, :] < PE_DIM),
                 other=0.0,
-            ).to(K_Buffer.dtype.element_ty)
+            )
+            if not BF16_DOT:
+                q_pe = q_pe.to(K_Buffer.dtype.element_ty)
 
         if SLIDING_WINDOW_SIZE > 0:
             # extend_attention_fwd's rule on the pre-windowed prefix list: draft query
@@ -177,6 +217,8 @@ def _verify_mla_prefix_stage1(
                 mask=(offs_dn[:, None] < NOPE_DIM) & n_mask[None, :],
                 other=0.0,
             )
+            if BF16_DOT:
+                k_nope = k_nope.to(q_nope.dtype)
             qk = tl.dot(q_nope, k_nope)
             if PE_DIM > 0:
                 k_pe = tl.load(
@@ -184,6 +226,8 @@ def _verify_mla_prefix_stage1(
                     mask=(offs_dp[:, None] < PE_DIM) & n_mask[None, :],
                     other=0.0,
                 )
+                if BF16_DOT:
+                    k_pe = k_pe.to(q_pe.dtype)
                 qk += tl.dot(q_pe, k_pe)
             qk *= sm_scale * k_scale
             qk = tl.where(n_mask[None, :], qk, float("-inf"))
@@ -202,17 +246,15 @@ def _verify_mla_prefix_stage1(
                 mask=n_mask[:, None] & (offs_dv[None, :] < V_HEAD_DIM),
                 other=0.0,
             )
+            if BF16_DOT:
+                v = v.to(q_nope.dtype)
             n_e_max = tl.maximum(tl.max(qk, 1), e_max)
-            if SLIDING_WINDOW_SIZE > 0:
-                # a row whose keys so far are all outside the window stays at -inf
-                n_e_max_safe = tl.where(n_e_max == float("-inf"), 0.0, n_e_max)
-                re_scale = tl.exp(e_max - n_e_max_safe)
-                p = tl.exp(qk - n_e_max_safe[:, None])
-            else:
-                re_scale = tl.exp(e_max - n_e_max)
-                p = tl.exp(qk - n_e_max[:, None])
+            # A row whose keys so far are all -inf (masked or -inf scores) stays at -inf.
+            n_e_max_safe = tl.where(n_e_max == float("-inf"), 0.0, n_e_max)
+            re_scale = tl.exp(e_max - n_e_max_safe)
+            p = tl.exp(qk - n_e_max_safe[:, None])
             acc *= re_scale[:, None]
-            acc += tl.dot(p.to(v.dtype), v)
+            acc += tl.dot(p.to(q_nope.dtype if BF16_DOT else v.dtype), v)
             e_sum = e_sum * re_scale + tl.sum(p, 1)
             e_max = n_e_max
 
@@ -225,11 +267,9 @@ def _verify_mla_prefix_stage1(
             + offs_l[None, :] * stride_ol,
             (R,),
         )
-        if SLIDING_WINDOW_SIZE > 0:
-            # a split with no key inside the window contributes nothing (lse -inf)
-            out = tl.where(e_sum[:, None] > 0, acc / e_sum[:, None], 0.0)
-        else:
-            out = acc / e_sum[:, None]
+        has_keys = e_sum != 0.0
+        safe_sum = tl.where(has_keys, e_sum, 1.0)
+        out = tl.where(has_keys[:, None], acc / safe_sum[:, None], 0.0)
         tl.store(
             Att_Out + o_row[:, None] + offs_dv[None, :],
             out.to(Att_Out.dtype.element_ty),
@@ -242,7 +282,8 @@ def _verify_mla_prefix_stage1(
             + offs_l[None, :],
             (R,),
         )
-        tl.store(Att_Lse + lse_row, e_max + tl.log(e_sum), mask=row_mask)
+        lse_val = tl.where(has_keys, e_max + tl.log(safe_sum), float("-inf"))
+        tl.store(Att_Lse + lse_row, lse_val, mask=row_mask)
 
 
 @triton.jit
@@ -326,14 +367,19 @@ def _verify_mla_combine_stage2(
             mask=mask_l[:, None] & (offs_dv[None, :] < V_HEAD_DIM),
             other=0.0,
         ).to(tl.float32)
-        new_m = tl.maximum(m, lse_s)
-        alpha = tl.exp(m - new_m)
-        beta = tl.exp(lse_s - new_m)
+        new_m = tl.where(
+            (m != m) | (lse_s != lse_s), float("nan"), tl.maximum(m, lse_s)
+        )
+        new_m_safe = tl.where(new_m == float("-inf"), 0.0, new_m)
+        alpha = tl.exp(m - new_m_safe)
+        beta = tl.exp(lse_s - new_m_safe)
         acc = acc * alpha[:, None] + o_s * beta[:, None]
         l_acc = l_acc * alpha + beta
         m = new_m
-    o_prefix = acc / l_acc[:, None]
-    lse_prefix = m + tl.log(l_acc)
+    has_prefix = l_acc != 0.0
+    safe_l = tl.where(has_prefix, l_acc, 1.0)
+    o_prefix = tl.where(has_prefix[:, None], acc / safe_l[:, None], 0.0)
+    lse_prefix = tl.where(has_prefix, m + tl.log(safe_l), float("-inf"))
 
     # ---- (b) draft-draft causal attention (L_EXT x L_EXT) -----------------
     # load draft queries [L_EXT, D], draft K/V [L_EXT, D]/[L_EXT, Dv]
@@ -374,17 +420,37 @@ def _verify_mla_combine_stage2(
     else:
         vis = both_valid
     qk = tl.where(vis, qk, float("-inf"))
-    m_d = tl.max(qk, 1)
-    pd = tl.exp(qk - m_d[:, None])
+    has_nan_d = tl.sum((qk != qk).to(tl.int32), 1) > 0
+    m_d = tl.where(has_nan_d, float("nan"), tl.max(qk, 1))
+    m_d_safe = tl.where(m_d == float("-inf"), 0.0, m_d)
+    pd = tl.exp(qk - m_d_safe[:, None])
     denom_d = tl.sum(pd, 1)
-    o_draft = tl.sum(pd[:, :, None] * ve[None, :, :], 1) / denom_d[:, None]
-    lse_draft = m_d + tl.log(denom_d)
+    has_draft = denom_d != 0.0
+    safe_denom_d = tl.where(has_draft, denom_d, 1.0)
+    o_draft = tl.where(
+        has_draft[:, None],
+        tl.sum(pd[:, :, None] * ve[None, :, :], 1) / safe_denom_d[:, None],
+        0.0,
+    )
+    lse_draft = tl.where(has_draft, m_d + tl.log(safe_denom_d), float("-inf"))
 
     # ---- (c) final LSE merge (prefix vs draft) ----------------------------
-    mm = tl.maximum(lse_prefix, lse_draft)
-    wp = tl.exp(lse_prefix - mm)
-    wd = tl.exp(lse_draft - mm)
-    o = (o_prefix * wp[:, None] + o_draft * wd[:, None]) / (wp + wd)[:, None]
+    mm = tl.where(
+        (lse_prefix != lse_prefix) | (lse_draft != lse_draft),
+        float("nan"),
+        tl.maximum(lse_prefix, lse_draft),
+    )
+    mm_safe = tl.where(mm == float("-inf"), 0.0, mm)
+    wp = tl.exp(lse_prefix - mm_safe)
+    wd = tl.exp(lse_draft - mm_safe)
+    w_sum = wp + wd
+    has_any = w_sum != 0.0
+    safe_w_sum = tl.where(has_any, w_sum, 1.0)
+    o = tl.where(
+        has_any[:, None],
+        (o_prefix * wp[:, None] + o_draft * wd[:, None]) / safe_w_sum[:, None],
+        0.0,
+    )
 
     offs_oo = (
         (cur_q_start + offs_l)[:, None] * stride_oobs
@@ -401,6 +467,18 @@ def _verify_mla_combine_stage2(
 class VerifyMLA:
     block_config = staticmethod(block_config)
     prefix_num_stages = 1
+    tile_aligned_splits = False
+    supports_padded_head_groups = False
+
+    @classmethod
+    def select_block_config(cls, head_dim, bs=1, kv_group_num=None):
+        del bs, kv_group_num
+        return cls.block_config(head_dim)
+
+    @classmethod
+    def buffer_max_bs(cls, max_bs, head_dim, bs, kv_group_num):
+        del head_dim, bs, kv_group_num
+        return max_bs
 
     def __init__(
         self,
@@ -435,7 +513,16 @@ class VerifyMLA:
         self.block_h = block_h
         self.block_n = block_n
         self.num_warps = num_warps
-        self.n_head_blocks = triton.cdiv(h_q, block_h)
+        self.tiles_per_group = (
+            triton.cdiv(self.kv_group_num, block_h)
+            if (self.has_kv_heads and self.kv_group_num % block_h != 0)
+            else 0
+        )
+        self.n_head_blocks = (
+            (h_q // self.kv_group_num) * self.tiles_per_group
+            if self.tiles_per_group > 0
+            else triton.cdiv(h_q, block_h)
+        )
         self._alloc(max_bs)
 
     def _alloc(self, max_bs):
@@ -474,6 +561,7 @@ class VerifyMLA:
         k_scale,
         v_scale,
         sliding_window_size=-1,
+        bf16_dot=False,
     ):
         grid = (bs, self.n_head_blocks, num_splits)
         _verify_mla_prefix_stage1[grid](
@@ -515,6 +603,9 @@ class VerifyMLA:
             BLOCK_DV=triton.next_power_of_2(self.v_head_dim),
             BLOCK_N=self.block_n,
             SLIDING_WINDOW_SIZE=sliding_window_size,
+            BF16_DOT=bf16_dot,
+            TILE_ALIGNED_SPLITS=self.tile_aligned_splits,
+            TILES_PER_GROUP=self.tiles_per_group,
             num_warps=self.num_warps,
             num_stages=self.prefix_num_stages,
             **_AMD_LAUNCH_KWARGS,
@@ -589,6 +680,7 @@ class VerifyMLA:
         v_scale=1.0,
         is_causal=True,
         sliding_window_size=-1,
+        bf16_dot=False,
     ):
         if o_out is None:
             o_out = torch.empty(
@@ -612,6 +704,7 @@ class VerifyMLA:
             k_scale,
             v_scale,
             sliding_window_size=sliding_window_size,
+            bf16_dot=bf16_dot,
         )
         self._run_combine_kernel(
             bs,
@@ -640,22 +733,35 @@ def _get_vmla(
     device,
     kv_group_num=None,
     vmla_cls=VerifyMLA,
+    bs=1,
 ):
-    key = (h_q, head_dim, v_head_dim, l_ext, str(device), kv_group_num, vmla_cls)
+    block_h, block_n, num_warps = vmla_cls.select_block_config(
+        head_dim, bs=bs, kv_group_num=kv_group_num
+    )
+    if (
+        kv_group_num is not None
+        and kv_group_num < h_q  # i.e. h_kv > 1, so the offset is live
+        and kv_group_num % block_h != 0
+        and not (vmla_cls.supports_padded_head_groups and block_h > kv_group_num)
+    ):
+        # Largest power-of-two divisor of kv_group_num keeps every head in
+        # the block on one KV head while staying valid for tl.arange.
+        block_h = kv_group_num & -kv_group_num
+    key = (
+        h_q,
+        head_dim,
+        v_head_dim,
+        l_ext,
+        str(device),
+        kv_group_num,
+        vmla_cls,
+        block_h,
+    )
+    alloc_bs = vmla_cls.buffer_max_bs(max_bs, head_dim, bs, kv_group_num)
     vk = _VMLA_CACHE.get(key)
     if vk is None:
-        block_h, block_n, num_warps = vmla_cls.block_config(head_dim)
-        if (
-            kv_group_num is not None
-            and kv_group_num < h_q  # i.e. h_kv > 1, so the offset is live
-            and kv_group_num % block_h != 0
-        ):
-            # Shrink the head block so it stays inside one KV head. can_handle
-            # only admits power-of-two groups in that case, so this stays valid
-            # for tl.arange(0, BLOCK_H).
-            block_h = kv_group_num
         vk = vmla_cls(
-            max_bs,
+            alloc_bs,
             h_q,
             head_dim,
             v_head_dim,
@@ -668,7 +774,7 @@ def _get_vmla(
         )
         _VMLA_CACHE[key] = vk
     else:
-        vk.grow_buffers(max_bs)
+        vk.grow_buffers(alloc_bs)
     return vk
 
 
@@ -707,8 +813,7 @@ def can_handle(
     if sinks is not None:
         return False
     has_window = sliding_window_size is not None and sliding_window_size > 0
-    # the windowed combine serves the DSpark draft's non-causal block only
-    if has_window and (not allow_sliding_window or is_causal):
+    if has_window and (not allow_sliding_window or custom_mask is not None):
         return False
     if logit_cap and logit_cap > 0:
         return False
@@ -725,7 +830,7 @@ def can_handle(
     if h_kv == 0 or h_q % h_kv != 0:
         return False
     kv_group_num = h_q // h_kv
-    if h_kv > 1 and (kv_group_num & (kv_group_num - 1)) != 0:
+    if h_kv > 1 and kv_group_num != 1 and (kv_group_num & 1) != 0:
         return False
     # head dims must match buffers.
     if k_buffer.shape[1] != h_kv or v_buffer.shape[1] != h_kv:
@@ -796,12 +901,13 @@ def verify_shared_kv_fwd(
     xai_temperature_len=-1,
     max_bs=None,
     allow_sliding_window=False,
+    bf16_dot=False,
 ):
     """
     Grouped-head drop-in for extend_attention_fwd on a topk==1 target-verify
     shape. Returns True if it ran (o_extend written), False if unsupported
     (caller falls back). A single TP-local KV head needs no offset at all;
-    several are served when the group size is a power of two.
+    several are served when the group size is 1 or even.
     """
     if not can_handle(
         q_extend,
@@ -866,6 +972,7 @@ def verify_shared_kv_fwd(
         q_extend.device,
         kv_group_num,
         vmla_cls,
+        bs=bs,
     )
     vk(
         q_extend,
@@ -882,5 +989,6 @@ def verify_shared_kv_fwd(
         v_scale=v_scale,
         is_causal=is_causal,
         sliding_window_size=sliding_window_size if windowed else -1,
+        bf16_dot=bf16_dot,
     )
     return True
