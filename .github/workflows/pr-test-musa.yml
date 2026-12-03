@@ -199,6 +199,7 @@ jobs:
       - name: Run multimodal gen layer unit test
         timeout-minutes: 30
         run: |
+          pytest python/sglang/multimodal_gen/test/unit/test_registry.py
           pytest python/sglang/multimodal_gen/test/unit/musa/layers/test_musa_rmsnorm.py
           pytest python/sglang/multimodal_gen/test/unit/musa/layers/test_musa_silu_and_mul.py
 
