@@ -74,3 +74,48 @@ python -m pytest examples/plugins/forward_hot_reload/tests/test_e2e.py -v -s
 ## Upstream status
 
 This plugin replaces the Core modifications of [#53817](https://github.com/sgl-project/sglang/pull/53817), keeping its candidate logic from the earlier [plugin prototype](https://github.com/Monstertail/sglang/tree/forward-hot-reload-plugin). It is rebased on upstream `main`; its CPU tests pass there, and its GPU tests on upstream `5e5e0d79` (see Evaluation).
+
+
+## Experimental follow-up: Prefill graph recapture
+
+This experimental, opt-in extension is implemented on the `prefill-hot-reload-draft`
+branch, **not on upstream PR #53817**. It is a draft and has only CPU adapter
+tests. It is NOT proven safe on GPU or suitable for production serving.
+
+```python
+# Candidate module:
+import functools
+
+def make_forward(original):
+    @functools.wraps(original)
+    def forward(*args, **kwargs):
+        return original(*args, **kwargs)
+    return forward
+
+# FULL and BREAKABLE prefill capture an INNER transformer body forward.
+def make_layer_forward(original):
+    @functools.wraps(original)
+    def forward(*args, **kwargs):
+        # Replace an internal kernel call here; this example is a no-op.
+        return original(*args, **kwargs)
+    return forward
+
+# Engine controller:
+# hot_reload_forward(engine, "/path/to/candidate.py", prefill_graphs=True)
+```
+
+- `full`: experimental recapture via existing graph cleanup and
+  `ModelRunner.init_prefill_cuda_graph()` plus decode recapture.
+- `breakable`: **blocked unless** the isolated engine also sets
+  `SGLANG_FORWARD_HOT_RELOAD_EXPERIMENTAL_BREAKABLE=1`.
+  See [allocator/recapture issue #44284](https://github.com/sgl-project/sglang/issues/44284)
+  and [open fix #44296](https://github.com/sgl-project/sglang/pull/44296).
+  This is not a substitute for a verified Core-level graph lifecycle fix.
+- `disabled`: use existing eager-prefill behavior, no prefill recapture needed.
+- `tc_piecewise`: legacy/internal path; not supported by this draft.
+- Speculative **draft** graphs, distributed/DP/PP graph pools, and runtime
+  replacement of arbitrary new GPU binaries are out of scope. Target verification
+  uses the existing decode graph path.
+- The complete model, prefill backend and Candidate binding must remain stable
+  across repeated calls; failed recapture requires full rollback or fail-stop.
+  Real MI355X TP2/DSpark full-graph experiments are required before promotion.

@@ -1,11 +1,14 @@
-"""The scheduler RPCs: swap the model's forward and recapture its decode CUDA graphs.
+"""The scheduler RPCs: hot reload forwards with optional prefill graph recapture.
 
 ``hot_reload_forward`` makes every scheduler load ``path``, call its
 ``make_forward(original_forward)``, serve the callable it returns and recapture
-the decode CUDA graphs. ``restore_forward`` serves the original forward again.
-Prefill must run eager (``--disable-prefill-cuda-graph``): prefill CUDA graphs
-replay the decoder layers and never call ``model.forward``. Wrap the new forward
-with ``functools.wraps(original_forward)``; callers inspect its signature.
+the decode CUDA graphs, optionally including FULL/BREAKABLE prefill graphs.
+``restore_forward`` serves the original forwards again.
+
+Prefill graph recapture is experimental and strictly opt-in: FULL/BREAKABLE
+capture inner layer_model.forward, not just the outer model.forward, so the
+candidate must also define make_layer_forward(original). Wrap both replacement
+callables with functools.wraps; callers inspect their signatures.
 
 Every TP rank checks the same preconditions and agrees before any rank changes
 state, and a rank that cannot get back to a captured graph stops the engine
@@ -44,6 +47,10 @@ import torch.distributed as dist
 
 from . import custom_allreduce
 from .process_state_guard import ProcessStateGuard
+from .prefill_recapture import (
+    recapture_prefill_and_decode,
+    validate_prefill_backend,
+)
 
 ORIGINAL = "original"
 BUILD_TIMEOUT_ENV = "SGLANG_FORWARD_HOT_RELOAD_BUILD_TIMEOUT_S"
@@ -95,6 +102,11 @@ class ForwardSlot:
         self.guard = ProcessStateGuard(torch)
         # True while no verified captured graph matches the served forward.
         self.broken = False
+        # Optional body-forward binding for FULL/BREAKABLE prefill graphs.
+        self.layer_owner = None
+        self.original_layer_forward = None
+        self.prefill_backend = None
+        self.active_prefill_graphs = False
         self.calls = _no_calls()
 
 
@@ -169,17 +181,17 @@ def _has_prefill_graph(runner) -> bool:
     return graph not in (None, getattr(runner, "eager_runner", None))
 
 
-def _recapture(runner) -> None:
+def _recapture(runner, *, prefill_backend=None) -> None:
+    if prefill_backend is not None:
+        recapture_prefill_and_decode(runner, expected_backend=prefill_backend)
+        return
     if _has_prefill_graph(runner):
-        # Full and breakable prefill graphs replay the decoder layers, not
-        # model.forward, and piecewise ones are compiled from it once.
         raise NotImplementedError(
-            "cannot recapture prefill CUDA graphs; launch with "
-            "--disable-prefill-cuda-graph"
+            "cannot recapture prefill graphs without prefill_graphs=True; "
+            "launch with --disable-prefill-cuda-graph for decode-only reload"
         )
     with custom_allreduce.copy_in():
         runner.recapture_decode_cuda_graph()
-
 
 def _all_ranks(scheduler, check):
     """Run ``check`` on every TP rank; raise on every rank if one raised or the
@@ -221,7 +233,7 @@ def _report(scheduler, status_dir, result: dict) -> str:
     return text
 
 
-def _preflight(scheduler, runner, slot):
+def _preflight(scheduler, runner, slot, *, prefill_graphs=False):
     if not _enabled():
         raise RuntimeError(
             "set SGLANG_FORWARD_HOT_RELOAD=1 in the engine's environment"
@@ -230,18 +242,26 @@ def _preflight(scheduler, runner, slot):
     if parallel.attn_dp_size > 1 or parallel.pp_size > 1:
         raise RuntimeError("forward hot reload supports tensor parallelism only")
     if _has_prefill_graph(runner):
-        # Prefill graphs replay the decoder layers and never call model.forward,
-        # so a swapped forward would be skipped on prefill.
-        raise RuntimeError(
-            "forward hot reload needs eager prefill: launch with "
-            "--disable-prefill-cuda-graph"
-        )
+        if not prefill_graphs:
+            raise RuntimeError(
+                "forward hot reload needs eager prefill unless "
+                "prefill_graphs=True (experimental)"
+            )
+        backend = validate_prefill_backend(runner)
+        owner = runner.prefill_cuda_graph_runner.layer_model
+        if slot.layer_owner is None:
+            slot.layer_owner = owner
+            slot.original_layer_forward = owner.forward
+            slot.prefill_backend = backend
+        elif owner is not slot.layer_owner or backend != slot.prefill_backend:
+            raise RuntimeError("prefill layer owner/backend changed since admission")
+    elif prefill_graphs and slot.prefill_backend is not None:
+        raise RuntimeError("prefill graph disappeared since prior admission")
     if slot.broken:
         raise RuntimeError("an earlier swap left this engine without a known forward")
     if not scheduler.is_fully_idle():
         raise RuntimeError("the engine is serving requests")
     return slot.active
-
 
 def _check_layout(runner, slot):
     if parameter_layout(runner.model) != slot.layout:
@@ -258,7 +278,9 @@ def _verify_original(scheduler, slot, what: str) -> None:
         raise SystemExit(f"{what} but {exc}") from exc
 
 
-def _swap(scheduler, runner, slot, forward, name) -> float:
+def _swap(
+    scheduler, runner, slot, forward, name, *, layer_forward=None, prefill_graphs=False
+) -> float:
     def drain():
         if not scheduler.flush_cache():
             raise RuntimeError("could not flush the KV cache")
@@ -267,22 +289,36 @@ def _swap(scheduler, runner, slot, forward, name) -> float:
     _all_ranks(scheduler, drain)
 
     previous_name, previous = slot.active, runner.model.forward
+    previous_layer = slot.layer_owner.forward if prefill_graphs else None
+    if prefill_graphs and (layer_forward is None or slot.layer_owner is None):
+        raise RuntimeError("prefill reload requires a layer forward binding")
     capture_s = None
 
     def recapture():
         nonlocal capture_s
         started = time.perf_counter()
-        _recapture(runner)
+        _recapture(
+            runner,
+            prefill_backend=slot.prefill_backend if prefill_graphs else None,
+        )
+        if prefill_graphs and (
+            runner.prefill_cuda_graph_runner.layer_model is not slot.layer_owner
+        ):
+            raise RuntimeError("recapture changed the prefill layer owner")
         torch.cuda.synchronize()
         capture_s = time.perf_counter() - started
         _check_layout(runner, slot)
 
     slot.broken = True
     runner.model.forward = forward
+    if prefill_graphs:
+        slot.layer_owner.forward = layer_forward
     try:
         _all_ranks(scheduler, recapture)
     except Exception as rejected:
         runner.model.forward = previous
+        if prefill_graphs:
+            slot.layer_owner.forward = previous_layer
         try:
             _all_ranks(scheduler, recapture)
         except Exception as rollback:
@@ -299,6 +335,7 @@ def _swap(scheduler, runner, slot, forward, name) -> float:
         raise RuntimeError(f"kept the previous forward: {rejected}") from rejected
     slot.broken = False
     slot.active = name
+    slot.active_prefill_graphs = bool(prefill_graphs)
     if previous_name not in (ORIGINAL, name):
         sys.modules.pop(_module_name(previous_name), None)
     return capture_s
@@ -310,6 +347,7 @@ def hot_reload_forward(
     path: str,
     sha256: str,
     status_dir=None,
+    prefill_graphs=False,
     eager_fallback: bool = False,
     build_timeout_s: float | None = None,
 ) -> str:
@@ -321,7 +359,9 @@ def hot_reload_forward(
         )
 
     def preflight():
-        active = _preflight(scheduler, runner, slot)
+        active = _preflight(
+            scheduler, runner, slot, prefill_graphs=prefill_graphs
+        )
         if active == ORIGINAL:
             # The engine has served on its original state and is about to leave
             # it: this is the state a later restore must find again.
@@ -335,13 +375,25 @@ def hot_reload_forward(
 
     _all_ranks(scheduler, preflight)
     forward = None
+    layer_forward = None
 
     def build():
-        nonlocal forward
+        nonlocal forward, layer_forward
         with _deadline(build_timeout_s):
             candidate = load_make_forward(path, sha256)(slot.original)
-        if not callable(candidate):
-            raise TypeError("make_forward must return a callable")
+            if not callable(candidate):
+                raise TypeError("make_forward must return a callable")
+            if prefill_graphs and slot.layer_owner is not None:
+                module = sys.modules[_module_name(sha256)]
+                factory = getattr(module, "make_layer_forward", None)
+                if not callable(factory):
+                    raise TypeError(
+                        "prefill_graphs=True requires make_layer_forward(original) "
+                        "in addition to make_forward(original)"
+                    )
+                layer_forward = factory(slot.original_layer_forward)
+                if not callable(layer_forward):
+                    raise TypeError("make_layer_forward must return a callable")
         forward = _counted(candidate, slot, eager_fallback)
 
     try:
@@ -360,8 +412,17 @@ def hot_reload_forward(
         except RuntimeError as exc:
             slot.broken = True
             raise SystemExit(f"make_forward changed the weights: {exc}") from exc
+    use_prefill = bool(prefill_graphs and slot.layer_owner is not None)
     slot.calls = _no_calls()
-    capture_s = _swap(scheduler, runner, slot, forward, sha256)
+    capture_s = _swap(
+        scheduler,
+        runner,
+        slot,
+        forward,
+        sha256,
+        layer_forward=layer_forward,
+        prefill_graphs=use_prefill,
+    )
     calls = _every_rank(scheduler, dict(slot.calls))
     return _report(
         scheduler,
@@ -369,6 +430,7 @@ def hot_reload_forward(
         {
             "active": sha256,
             "capture_s": capture_s,
+            "prefill_backend": slot.prefill_backend if use_prefill else None,
             "custom_ar_capture": custom_allreduce.capture_mode(),
             "calls": calls,
         },
@@ -378,7 +440,12 @@ def hot_reload_forward(
 def restore_forward(scheduler, *, status_dir=None) -> str:
     runner = scheduler.tp_worker.model_runner
     slot = _slot(runner)
-    _all_ranks(scheduler, lambda: _preflight(scheduler, runner, slot))
+    _all_ranks(
+        scheduler,
+        lambda: _preflight(
+            scheduler, runner, slot, prefill_graphs=slot.active_prefill_graphs
+        ),
+    )
     capture_s = calls = custom_ar_capture = None
     if slot.active != ORIGINAL:
         custom_ar_capture = custom_allreduce.capture_mode()
@@ -390,7 +457,15 @@ def restore_forward(scheduler, *, status_dir=None) -> str:
                 teardown()
 
             _all_ranks(scheduler, run_teardown)
-        capture_s = _swap(scheduler, runner, slot, slot.original, ORIGINAL)
+        capture_s = _swap(
+            scheduler,
+            runner,
+            slot,
+            slot.original,
+            ORIGINAL,
+            layer_forward=slot.original_layer_forward,
+            prefill_graphs=slot.active_prefill_graphs,
+        )
         slot.calls = _no_calls()
     _verify_original(scheduler, slot, "original forward restored")
     moved = slot.guard.moved()
