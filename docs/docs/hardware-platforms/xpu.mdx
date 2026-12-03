@@ -398,8 +398,11 @@ depend on events from outside the graph", while `all_gather`, `all_reduce` and
 the local sequence lengths back to the host to size the sharded page table, so
 there is no capture/replay path for it yet.
 
-With P/D disaggregation, DCP on XPU skips the DCP pack fast path: the pack
-kernel runs only on CUDA, so KV is transferred per token instead.
+With P/D disaggregation, DCP on XPU takes the same DCP pack fast path as CUDA:
+the prefill side gathers the rows each decode rank owns into one registered
+staging buffer and sends that, rather than one RDMA request per token. It needs a
+mooncake-transfer-engine built with `-DUSE_XPU=ON -DUSE_TENT=ON`, or NIXL on a
+UCX built `--with-ze`; `docker/xpu.Dockerfile` installs both.
 
 ## Memory Saver (release/resume memory occupation) on Intel XPU [Experimental]
 

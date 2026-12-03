@@ -259,11 +259,13 @@ class TestTryDcpPack(CustomTestCase):
 
 
 class TestDcpPackPlatformGate(CustomTestCase):
-    """The pack gather is CUDA-only; every other device takes per-token RDMA.
+    """The pack gather runs on cuda and xpu; other devices take per-token RDMA.
 
-    copy_mla_rows_into_pack carries kv_data_ptrs as int64, which cannot hold an
-    XPU device address with bit 63 set. Returning no buffers is what routes the
-    sender to the per-token path, so it is the whole XPU PD DCP contract.
+    XPU was gated out while copy_mla_rows_into_pack carried kv_data_ptrs as
+    int64, which cannot hold a USM address with bit 63 set. It now builds the
+    table through uint64, so the gate admits XPU. Returning no buffers is what
+    routes the sender to the per-token path, so it is the whole contract for the
+    devices still excluded.
     """
 
     KV_ARGS = SimpleNamespace(
@@ -274,12 +276,22 @@ class TestDcpPackPlatformGate(CustomTestCase):
         dsa_index_k_token_bytes=None,
     )
 
-    def test_non_cuda_allocates_no_pack_buffer(self):
-        from sglang.srt.disaggregation.common.dcp_pack import init_dcp_pack_buffers
+    def test_gate_admits_cuda_and_xpu_whatever_the_index(self):
+        from sglang.srt.disaggregation.common.dcp_pack import dcp_pack_supported
 
         # "xpu:0" is what get_device().device hands the caller; the index must
-        # not defeat the gate.
-        for device_type in ("xpu", "xpu:0", "cpu"):
+        # change no decision either way.
+        for device_type in ("cuda", "cuda:3", "xpu", "xpu:0"):
+            with self.subTest(device_type=device_type):
+                self.assertTrue(dcp_pack_supported(device_type))
+        for device_type in ("cpu", "hpu", "hpu:1"):
+            with self.subTest(device_type=device_type):
+                self.assertFalse(dcp_pack_supported(device_type))
+
+    def test_excluded_device_allocates_no_pack_buffer(self):
+        from sglang.srt.disaggregation.common.dcp_pack import init_dcp_pack_buffers
+
+        for device_type in ("cpu", "hpu"):
             with self.subTest(device_type=device_type):
                 register_fn = Mock()
                 buffers = init_dcp_pack_buffers(

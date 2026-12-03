@@ -104,6 +104,19 @@ def dsa_index_k_item_lens(kv_args) -> List[int]:
     ]
 
 
+def dcp_pack_supported(device_type: str) -> bool:
+    """Whether the device gathers DCP rows into a pack buffer, or sends per token.
+
+    XPU joins cuda now that copy_mla_rows_into_pack builds its pointer table
+    through uint64: the earlier int64 packing rejected XPU USM addresses, which
+    set bit 63. Allocating and registering the buffer is the same StagingBuffer
+    path disaggregation already uses on XPU.
+    """
+    from sglang.srt.disaggregation.common.staging_handler import _bare_device_type
+
+    return _bare_device_type(device_type) in ("cuda", "xpu")
+
+
 def init_dcp_pack_buffers(
     register_fn,
     kv_args,
@@ -120,9 +133,8 @@ def init_dcp_pack_buffers(
     )
 
     device_type = _bare_device_type(device_type)
-    # copy_mla_rows_into_pack packs kv_data_ptrs as int64, which rejects XPU
-    # pointers with bit 63 set; no buffers routes callers to per-token RDMA.
-    if device_type != "cuda":
+    # No buffers is what routes the sender to per-token RDMA.
+    if not dcp_pack_supported(device_type):
         logger.info("PD DCP pack disabled on %s; using per-token transfer", device_type)
         return []
 
