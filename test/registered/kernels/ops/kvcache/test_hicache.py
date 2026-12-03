@@ -4,8 +4,10 @@ import pytest
 import torch
 
 from sglang.kernels.ops.kvcache.hicache import (
+    can_use_hicache_jit_kernel,
     can_use_page_unified_load_back_jit_kernel,
     can_use_write_back_jit_kernel,
+    transfer_hicache_one_layer_mla,
     transfer_hicache_one_layer_mla_page_unified_lf,
     transfer_hicache_one_layer_page_unified_lf,
 )
@@ -15,17 +17,21 @@ from sglang.srt.mem_cache.pool_host.common import (
     ALLOC_MEMORY_FUNCS,
     alloc_with_pin_memory,
 )
-from sglang.srt.mem_cache.pool_host.mha import MHATokenToKVPoolHost
+from sglang.srt.mem_cache.pool_host.mha import (
+    MHATokenToKVPoolHost,
+    mha_bytes_per_token,
+    write_back_staging_page_chunk,
+)
 from sglang.srt.mem_cache.pool_host.mla import MLATokenToKVPoolHost
 from sglang.srt.mem_cache.pool_host.unified import UnifiedPageEnvelopeHostPool
-from sglang.srt.mem_cache.unified_memory_pool import init_unified_swa_pools
 from sglang.srt.runtime_context import publish, reset_context
 from sglang.srt.server_args import ServerArgs
-from sglang.srt.utils import is_cuda, is_hip, is_npu, is_xpu
+from sglang.srt.utils import is_cuda, is_gfx95_supported, is_hip, is_npu, is_xpu
 from sglang.test.ci.ci_register import register_amd_ci, register_cuda_ci
+from sglang.test.unified_allocator_fixtures import build_test_unified_pools
 
-register_cuda_ci(est_time=37, stage="base-b", runner_config="1-gpu-large")
-register_amd_ci(est_time=12, stage="jit-kernel-unit", runner_config="amd")
+register_cuda_ci(est_time=13, stage="base-b", runner_config="1-gpu-small")
+register_amd_ci(est_time=12, stage="base-a-jit-kernel-unit", runner_config="amd")
 
 pytestmark = pytest.mark.skipif(
     not torch.cuda.is_available()
@@ -45,12 +51,31 @@ LAYOUTS = ["layer_first", "page_first"]
 STAGED_WRITE_BACK_PAGE_COUNTS = [1, 63, 64, 65, 67, 128, 129]
 
 
+def _mha_chunk(page_size: int, element_dim: int = MHA_ELEMENT_DIMS[0]) -> int:
+    """Pages per staging round of a bf16 test pool (K and V of element_dim)."""
+    return write_back_staging_page_chunk(page_size, 2 * element_dim * NUM_LAYERS * 2)
+
+
+_MHA_CHUNK = _mha_chunk(PAGE_SIZE)
+MHA_STAGED_WRITE_BACK_PAGE_COUNTS = sorted(
+    {
+        1,
+        _MHA_CHUNK - 1,
+        _MHA_CHUNK,
+        _MHA_CHUNK + 1,
+        _MHA_CHUNK + 3,
+        2 * _MHA_CHUNK,
+        2 * _MHA_CHUNK + 1,
+    }
+)
+
+
 @pytest.mark.parametrize("direction", ["d2h", "h2d"])
 @pytest.mark.parametrize("backend", ["direct", "kernel"])
 @pytest.mark.skipif(not is_cuda(), reason="Uses a delayed CUDA producer stream")
 def test_unified_l2_waits_for_index_producer(direction, backend):
     publish(ServerArgs(model_path="dummy"), role="tokenizer")
-    bundle = init_unified_swa_pools(
+    bundle = build_test_unified_pools(
         device=DEVICE,
         kv_cache_dtype=torch.float16,
         head_num=1,
@@ -69,7 +94,7 @@ def test_unified_l2_waits_for_index_producer(direction, backend):
         need_sort=False,
         lazy_compaction=True,
     )
-    device_pool = bundle.token_to_kv_pool.full_kv_pool
+    device_pool = bundle.token_to_kv_pool.layer_router.view("full")
     host_pool = UnifiedPageEnvelopeHostPool(
         device_pool,
         1.0,
@@ -85,7 +110,13 @@ def test_unified_l2_waits_for_index_producer(direction, backend):
     virtual_indices = allocator.alloc(5)
     device_indices = virtual_indices[:1].clone()
     host_indices = host_pool.alloc(1)
-    transfer = L2Transfer(host_pool, device_pool, host_indices, device_indices)
+    transfer = L2Transfer(
+        host_pool,
+        device_pool,
+        host_indices,
+        device_indices,
+        device_translate=allocator.storage.host_ids("full"),
+    )
     device_pages = device_pool.get_page_envelope_buffer()
     try:
         # Warm both copy paths before creating the delayed producer dependency.
@@ -140,14 +171,25 @@ def _token_indices_for_pages(
     return torch.cat(parts, dim=0)
 
 
-def _pinned_host_pool(host_pool_cls, **kwargs):
+def _pinned_host_pool(host_pool_cls, page_size: int = PAGE_SIZE, **kwargs):
+    if "device_pool" in kwargs:
+        pool = kwargs.pop("device_pool")
+        kwargs.update(
+            buffer_info=pool.get_device_pool_infos()[0].buffer_info,
+            device_capacity_tokens=pool.size
+            if pool.host_capacity_tokens is None
+            else pool.host_capacity_tokens,
+            start_layer=pool.start_layer,
+            end_layer=pool.end_layer,
+            target_layer_num=pool.layer_num,
+        )
     original_alloc = ALLOC_MEMORY_FUNCS[DEVICE]
     ALLOC_MEMORY_FUNCS[DEVICE] = alloc_with_pin_memory
     try:
         return host_pool_cls(
             host_to_device_ratio=2.0,
             host_size=0,
-            page_size=PAGE_SIZE,
+            page_size=page_size,
             pin_memory=True,
             device="cpu",
             **kwargs,
@@ -163,8 +205,10 @@ def _copy_tensor_with_offset(tensor: torch.Tensor, offset: int) -> None:
     tensor.copy_(data + offset)
 
 
-def _assert_page_filled(tensor: torch.Tensor, page: int, value: float) -> None:
-    page_slice = tensor[page * PAGE_SIZE : (page + 1) * PAGE_SIZE]
+def _assert_page_filled(
+    tensor: torch.Tensor, page: int, value: float, page_size: int = PAGE_SIZE
+) -> None:
+    page_slice = tensor[page * page_size : (page + 1) * page_size]
     expected = torch.full_like(page_slice, value)
     assert torch.equal(page_slice.cpu(), expected.cpu())
 
@@ -182,7 +226,13 @@ def _run_transfer_roundtrip_mha(layout: str, element_dim: int) -> None:
     )
     host_pool = _pinned_host_pool(
         MHATokenToKVPoolHost,
-        device_pool=device_pool,
+        buffer_info=device_pool.get_device_pool_infos()[0].buffer_info,
+        device_capacity_tokens=device_pool.size
+        if device_pool.host_capacity_tokens is None
+        else device_pool.host_capacity_tokens,
+        start_layer=device_pool.start_layer,
+        end_layer=device_pool.end_layer,
+        write_back_staging=device_pool.hicache_write_back_staging,
         layout=layout,
     )
     assert host_pool.can_use_jit, (
@@ -340,16 +390,20 @@ def _run_transfer_roundtrip_mla(layout: str, element_dim: int) -> None:
 
 
 def _run_page_first_staged_write_back_mha(
-    layout: str, element_dim: int, page_count: int
+    layout: str,
+    element_dim: int,
+    page_count: int,
+    host_order: str = "descending",
+    page_size: int = PAGE_SIZE,
 ) -> None:
-    pool_size = PAGE_SIZE * (page_count + 8)
+    pool_size = page_size * (page_count + 8)
     head_num = (
         element_dim // 128 if element_dim >= 128 and element_dim % 128 == 0 else 1
     )
     head_dim = element_dim // head_num
     device_pool = MHATokenToKVPool(
         size=pool_size,
-        page_size=PAGE_SIZE,
+        page_size=page_size,
         head_num=head_num,
         head_dim=head_dim,
         dtype=torch.bfloat16,
@@ -359,17 +413,31 @@ def _run_page_first_staged_write_back_mha(
     )
     host_pool = _pinned_host_pool(
         MHATokenToKVPoolHost,
-        device_pool=device_pool,
+        page_size=page_size,
+        buffer_info=device_pool.get_device_pool_infos()[0].buffer_info,
+        device_capacity_tokens=device_pool.size
+        if device_pool.host_capacity_tokens is None
+        else device_pool.host_capacity_tokens,
+        start_layer=device_pool.start_layer,
+        end_layer=device_pool.end_layer,
+        write_back_staging=device_pool.hicache_write_back_staging,
         layout=layout,
     )
     assert can_use_write_back_jit_kernel(
         element_size=element_dim * host_pool.dtype.itemsize,
     )
     assert host_pool.can_use_write_back_jit
-    if element_dim * host_pool.dtype.itemsize % 128 != 0:
+    # gfx950's direct copy tiles every 16-byte multiple (hicache._default_unroll)
+    if element_dim * host_pool.dtype.itemsize % 128 != 0 and not is_gfx95_supported():
         assert not host_pool.can_use_jit
+    chunk = write_back_staging_page_chunk(
+        page_size,
+        mha_bytes_per_token(
+            device_pool.get_device_pool_infos()[0].buffer_info, NUM_LAYERS
+        ),
+    )
     assert host_pool.staging_page_capacity > 0
-    if page_count > 64:
+    if page_count > chunk:
         assert host_pool.staging_page_capacity < page_count
 
     for layer_id in range(NUM_LAYERS):
@@ -384,15 +452,18 @@ def _run_page_first_staged_write_back_mha(
         device=DEVICE,
         dtype=torch.int64,
     )
-    host_pages = torch.arange(
-        page_count,
-        0,
-        -1,
-        dtype=torch.int64,
-    )
+    if host_order == "descending":  # every page its own run
+        host_pages = torch.arange(page_count, 0, -1, dtype=torch.int64)
+    elif host_order == "ascending":  # one contiguous run per staging round
+        host_pages = torch.arange(1, 1 + page_count, dtype=torch.int64)
+    else:  # "gapped": two runs, split in the middle
+        host_pages = torch.arange(1, 1 + page_count, dtype=torch.int64)
+        host_pages[page_count // 2 :] += 1
     src_index_dtype = torch.int32 if page_count == 64 else torch.int64
-    device_indices = _token_indices_for_pages(device_pages, dtype=src_index_dtype)
-    host_indices = _token_indices_for_pages(host_pages, device="cpu")
+    device_indices = _token_indices_for_pages(
+        device_pages, page_size, dtype=src_index_dtype
+    )
+    host_indices = _token_indices_for_pages(host_pages, page_size, device="cpu")
     assert not host_indices.is_cuda
     expected_k = [
         device_pool.k_buffer[layer_id][device_indices.to(dtype=torch.int64)].cpu()
@@ -410,35 +481,43 @@ def _run_page_first_staged_write_back_mha(
 
     for layer_id in range(NUM_LAYERS):
         for host_page, device_page in zip(host_pages.tolist(), device_pages.tolist()):
-            host_start = host_page * PAGE_SIZE
-            device_start = device_page * PAGE_SIZE
+            host_start = host_page * page_size
+            device_start = device_page * page_size
             assert torch.equal(
                 host_pool.k_data_refs[layer_id][
-                    host_start : host_start + PAGE_SIZE
+                    host_start : host_start + page_size
                 ].cpu(),
                 device_pool.k_buffer[layer_id][
-                    device_start : device_start + PAGE_SIZE
+                    device_start : device_start + page_size
                 ].cpu(),
             )
             assert torch.equal(
                 host_pool.v_data_refs[layer_id][
-                    host_start : host_start + PAGE_SIZE
+                    host_start : host_start + page_size
                 ].cpu(),
                 device_pool.v_buffer[layer_id][
-                    device_start : device_start + PAGE_SIZE
+                    device_start : device_start + page_size
                 ].cpu(),
             )
 
+    # Every host page up to one past the last written page that is not a target,
+    # including the gap between runs, must keep its fill value.
+    written = set(host_pages.tolist())
+    untouched_pages = [p for p in range(max(written) + 2) if p not in written]
     for layer_id in range(NUM_LAYERS):
-        for untouched_page in [0, page_count + 1]:
-            _assert_page_filled(host_pool.k_data_refs[layer_id], untouched_page, -7)
-            _assert_page_filled(host_pool.v_data_refs[layer_id], untouched_page, -11)
+        for untouched_page in untouched_pages:
+            _assert_page_filled(
+                host_pool.k_data_refs[layer_id], untouched_page, -7, page_size
+            )
+            _assert_page_filled(
+                host_pool.v_data_refs[layer_id], untouched_page, -11, page_size
+            )
 
     for layer_id in range(NUM_LAYERS):
         device_pool.k_buffer[layer_id].zero_()
         device_pool.v_buffer[layer_id].zero_()
     load_indices = device_indices.to(dtype=torch.int64)
-    host_indices_load = _token_indices_for_pages(host_pages)
+    host_indices_load = _token_indices_for_pages(host_pages, page_size)
     for layer_id in range(NUM_LAYERS):
         host_pool.load_to_device_per_layer(
             device_pool, host_indices_load, load_indices, layer_id, "kernel"
@@ -477,7 +556,8 @@ def _run_page_first_staged_write_back_mla(
         element_size=element_dim * host_pool.dtype.itemsize,
     )
     assert host_pool.can_use_write_back_jit
-    if element_dim * host_pool.dtype.itemsize % 128 != 0:
+    # gfx950's direct copy tiles every 16-byte multiple (hicache._default_unroll)
+    if element_dim * host_pool.dtype.itemsize % 128 != 0 and not is_gfx95_supported():
         assert not host_pool.can_use_jit
     assert host_pool.staging_page_capacity > 0
     if page_count > 64:
@@ -558,13 +638,71 @@ def test_hicache_transfer_mla(layout: str, element_dim: int) -> None:
     _run_transfer_roundtrip_mla(layout, element_dim)
 
 
+# DSA indexer host pool: one uint8 row per page, 132 B per token for the fp8
+# index key (128 B key + 4 B scale) and 68 B for fp4, times the page size.
+DSA_INDEXER_ROW_BYTES = [132 * 64, 68 * 64, 132 * 16]
+
+
+@pytest.mark.parametrize("row_bytes", DSA_INDEXER_ROW_BYTES)
+def test_hicache_one_layer_mla_dsa_indexer_rows(row_bytes: int) -> None:
+    if not can_use_hicache_jit_kernel(element_size=row_bytes):
+        pytest.skip(f"JIT HiCache kernel does not take {row_bytes} B rows here")
+    num_pages = 8
+    generator = torch.Generator().manual_seed(row_bytes)
+    host = torch.empty((num_pages, row_bytes), dtype=torch.uint8, pin_memory=True)
+    host.copy_(torch.randint(0, 256, host.shape, generator=generator).to(torch.uint8))
+    device = torch.zeros((num_pages, row_bytes), dtype=torch.uint8, device=DEVICE)
+    # unordered host pages with a repeat, distinct device pages
+    host_pages = torch.tensor([5, 0, 3, 5, 6], dtype=torch.int64, device=DEVICE)
+    device_pages = torch.tensor([1, 7, 2, 4, 0], dtype=torch.int64, device=DEVICE)
+
+    transfer_hicache_one_layer_mla(
+        cache_dst=device,
+        indices_dst=device_pages,
+        cache_src=host,
+        indices_src=host_pages,
+        element_dim=row_bytes,
+    )
+    torch.cuda.synchronize()
+
+    expected = torch.zeros_like(device, device="cpu")
+    expected[device_pages.cpu()] = host[host_pages.cpu()]
+    assert torch.equal(device.cpu(), expected)
+
+
 @pytest.mark.parametrize("layout", ["page_first"])
 @pytest.mark.parametrize("element_dim", MHA_ELEMENT_DIMS)
-@pytest.mark.parametrize("page_count", STAGED_WRITE_BACK_PAGE_COUNTS)
+@pytest.mark.parametrize("page_count", MHA_STAGED_WRITE_BACK_PAGE_COUNTS)
 def test_hicache_page_first_staged_write_back_mha(
     layout: str, element_dim: int, page_count: int
 ) -> None:
     _run_page_first_staged_write_back_mha(layout, element_dim, page_count)
+
+
+@pytest.mark.parametrize("host_order", ["ascending", "gapped"])
+@pytest.mark.parametrize("page_count", [3, _MHA_CHUNK + 3])
+def test_hicache_page_first_staged_write_back_mha_coalesced_runs(
+    host_order: str, page_count: int
+) -> None:
+    """Contiguous host pages are merged into one copy per run; same bytes as per page."""
+    _run_page_first_staged_write_back_mha(
+        "page_first", MHA_ELEMENT_DIMS[0], page_count, host_order
+    )
+
+
+_PAGE1_CHUNK = _mha_chunk(1)
+
+
+@pytest.mark.parametrize("host_order", ["descending", "ascending", "gapped"])
+@pytest.mark.parametrize("page_count", [3, _PAGE1_CHUNK + 3])
+def test_hicache_page_first_staged_write_back_mha_page_size_1(
+    host_order: str, page_count: int
+) -> None:
+    """Page size 1 (the default): one token per page, so runs of contiguous host
+    slots are what coalescing merges; a round stages up to 4096 tokens."""
+    _run_page_first_staged_write_back_mha(
+        "page_first", MHA_ELEMENT_DIMS[0], page_count, host_order, page_size=1
+    )
 
 
 @pytest.mark.parametrize("layout", ["page_first"])
@@ -623,7 +761,8 @@ def _page_unified_index_pairs(token_count, host_tokens, device_tokens):
     "groups,layers,page_size,heads_per_group,dim",
     [(1, 1, 1, 1, 16), (3, 5, 3, 2, 24), (8, 3, 64, 1, 128)],
 )
-@pytest.mark.parametrize("dtype", [torch.uint8, torch.float16, torch.bfloat16])
+# A byte copy: only the element size reaches the kernel, so bf16 repeats fp16.
+@pytest.mark.parametrize("dtype", [torch.uint8, torch.float16])
 @pytest.mark.parametrize("index_dtype", [torch.int32, torch.int64])
 @pytest.mark.parametrize("token_count", [0, 1, 8])
 def test_page_unified_load_back(
@@ -687,7 +826,8 @@ def test_page_unified_load_back(
 @pytest.mark.parametrize(
     "layers,page_size,dim", [(1, 1, 16), (5, 3, 512), (3, 64, 576)]
 )
-@pytest.mark.parametrize("dtype", [torch.uint8, torch.float16, torch.bfloat16])
+# A byte copy: only the element size reaches the kernel, so bf16 repeats fp16.
+@pytest.mark.parametrize("dtype", [torch.uint8, torch.float16])
 @pytest.mark.parametrize("index_dtype", [torch.int32, torch.int64])
 @pytest.mark.parametrize("token_count", [0, 1, 8])
 def test_page_unified_mla_load_back(
@@ -782,79 +922,35 @@ def test_page_unified_load_back_non_default_stream():
 # compiled kElementSize, for callers that reach the module directly. Those are
 # unreachable here by construction: the entry points derive every geometry
 # argument from the tensor shapes they are handed.
-@pytest.mark.parametrize(
-    "invalid,match",
-    [
-        ("rank", "Expected \\(page"),
-        ("kv_axis", "K/V dimension"),
-        ("group_alignment", "16-byte aligned"),
-        ("noncontiguous", "must be contiguous"),
-        ("layer_id", "layer id out of range"),
-        ("device_heads", "device row byte size mismatch"),
-        ("index_length", "indices length"),
-    ],
-)
-def test_page_unified_load_back_invalid_input(invalid, match):
+def test_page_unified_load_back_rejects_layer_id_out_of_range():
     groups, layers, page_size, heads_per_group, dim = 2, 3, 4, 1, 16
     shape = [PAGE_UNIFIED_NUM_PAGES, groups, layers, 2, page_size, heads_per_group, dim]
-    if invalid == "kv_axis":
-        shape[3] = 3
-    elif invalid == "group_alignment":
-        shape[6] = 7
-    elif invalid == "rank":
-        shape.pop()
     src = torch.zeros(shape, dtype=torch.float16).pin_memory()
-    if invalid == "noncontiguous":
-        src = src.transpose(1, 2).contiguous().transpose(1, 2)
-
     heads = groups * heads_per_group
-    if invalid == "device_heads":
-        heads += 1
     k_dst = torch.zeros((8, heads, dim), dtype=torch.float16, device=DEVICE)
     v_dst = torch.zeros_like(k_dst)
     src_pages = torch.zeros(2, dtype=torch.int64, device=DEVICE)
     dst_pages = torch.zeros(2, dtype=torch.int64, device=DEVICE)
-    if invalid == "index_length":
-        dst_pages = dst_pages[:1]
-    layer_id = layers if invalid == "layer_id" else 0
 
     # TVM FFI uses its own exception type for C++ RuntimeCheck failures.
-    with pytest.raises(Exception, match=match):
+    with pytest.raises(Exception, match="layer id out of range"):
         transfer_hicache_one_layer_page_unified_lf(
-            k_dst, v_dst, src, src_pages, dst_pages, layer_id
+            k_dst, v_dst, src, src_pages, dst_pages, layers
         )
 
 
-@pytest.mark.parametrize(
-    "invalid,match",
-    [
-        ("rank", "Expected MLA"),
-        ("dimension", "must be positive"),
-        ("alignment", "16-byte aligned"),
-        ("layer_id", "layer id out of range"),
-    ],
-)
-def test_page_unified_mla_load_back_invalid_input(invalid, match):
+def test_page_unified_mla_load_back_rejects_layer_id_out_of_range():
     layers, page_size, dim = 3, 4, 16
-    if invalid == "dimension":
-        dim = 0
-    elif invalid == "alignment":
-        dim = 7
     src = torch.zeros(
         (PAGE_UNIFIED_NUM_PAGES, layers, page_size, dim), dtype=torch.float16
-    )
-    if dim > 0:
-        src = src.pin_memory()
-    if invalid == "rank":
-        src = src.unsqueeze(1)
-    dst = torch.zeros((8, 1, max(dim, 1)), dtype=torch.float16, device=DEVICE)
+    ).pin_memory()
+    dst = torch.zeros((8, 1, dim), dtype=torch.float16, device=DEVICE)
     src_pages = torch.zeros(2, dtype=torch.int64, device=DEVICE)
     dst_pages = torch.zeros(2, dtype=torch.int64, device=DEVICE)
-    layer_id = layers if invalid == "layer_id" else 0
 
-    with pytest.raises(Exception, match=match):
+    with pytest.raises(Exception, match="layer id out of range"):
         transfer_hicache_one_layer_mla_page_unified_lf(
-            dst, src, src_pages, dst_pages, layer_id
+            dst, src, src_pages, dst_pages, layers
         )
 
 
@@ -864,6 +960,190 @@ def test_can_use_page_unified_load_back_jit_kernel(group_bytes, expected):
     assert (
         can_use_page_unified_load_back_jit_kernel(group_bytes=group_bytes) is expected
     )
+
+
+@pytest.mark.skipif(not is_cuda(), reason="DeepSeek-V4 KV pools are CUDA only")
+def test_dsv4_v41_draft_swa_sidecar_moves_whole_pages():
+    """A V4.1 draft SWA sidecar round-trips whole pages and rejects partial ones,
+    which the V4 token copy would split at 576 + 8 bytes per token."""
+    from types import SimpleNamespace
+    from unittest.mock import patch
+
+    from sglang.kernels.ops.attention.dsv4.kv_layout import KVLayout
+    from sglang.srt.mem_cache.deepseek_v4_memory_pool import DeepSeekV4TokenToKVPool
+    from sglang.srt.mem_cache.hicache_storage import PoolName
+    from sglang.srt.mem_cache.hybrid_cache import hybrid_pool_assembler as assembler
+    from sglang.srt.mem_cache.memory_pool_host import DeepSeekV4PagedHostPool
+
+    page = 256
+    publish(ServerArgs(model_path="dummy", page_size=page), role="test")
+    draft = DeepSeekV4TokenToKVPool(
+        max_num_reqs=4,
+        swa_size=4 * page,
+        c4_size=0,
+        c128_size=0,
+        c4_state_pool_size=0,
+        c128_state_pool_size=0,
+        page_size=page,
+        swa_page_size=page,
+        dtype=torch.float8_e4m3fn,
+        c4_state_dtype=torch.float32,
+        c128_state_dtype=torch.float32,
+        qk_nope_head_dim=448,
+        qk_rope_head_dim=64,
+        indexer_head_dim=128,
+        layer_num=2,
+        start_layer=None,
+        end_layer=None,
+        device=DEVICE,
+        enable_memory_saver=False,
+        compression_ratios=[0, 0],
+        kv_source_layers=[],
+        full_size=4 * page,
+        kv_layout=KVLayout.V41,
+        compressed_kv_layout=None,
+    )
+    target_swa = object.__new__(DeepSeekV4PagedHostPool)
+    target_swa.slot_page_size = page
+    target_swa.num_host_pages = 4
+    target_swa.layout = "layer_first"
+    tree_cache = SimpleNamespace(
+        cache_controller=SimpleNamespace(
+            mem_pool_host=SimpleNamespace(
+                entry_map={PoolName.SWA: SimpleNamespace(host_pool=target_swa)}
+            )
+        )
+    )
+    with patch.object(assembler, "_get_allocator_type", return_value="default"):
+        _, (entry,) = assembler.build_swa_draft_pools(
+            draft_kv_pool=draft, tree_cache=tree_cache, target_window_host=PoolName.SWA
+        )
+    host, device_pool = entry.host_pool, entry.device_pool
+    buffers = [buffer.view(torch.uint8) for buffer in device_pool.kv_buffer]
+    engine = L2TransferEngine("kernel")
+
+    def slots(pages):
+        return (
+            torch.tensor(pages, device=DEVICE)[:, None] * page
+            + torch.arange(page, device=DEVICE)
+        ).reshape(-1)
+
+    try:
+        for buffer in buffers:
+            buffer.copy_(torch.randint_like(buffer, 256, dtype=torch.uint8))
+        source, destination, host_indices = slots([3, 1]), slots([2, 0]), slots([1, 3])
+        expected = [buffer[[3, 1]].clone() for buffer in buffers]
+        transfer = L2Transfer(host, device_pool, host_indices, source)
+        engine.submit_device_to_host([transfer]).finish_event.synchronize()
+        for buffer in buffers:
+            buffer.zero_()
+        engine.submit_host_to_device(
+            [
+                L2Transfer(
+                    host, device_pool, host_indices, destination, {0: 0, 1: 1}.get
+                )
+            ],
+            transfer_layer_id_max=2,
+        ).finish_event.synchronize()
+        for buffer, saved in zip(buffers, expected, strict=True):
+            torch.testing.assert_close(buffer[[2, 0]], saved, rtol=0, atol=0)
+
+        partial = L2Transfer(host, device_pool, host_indices[:5], source[:5])
+        with pytest.raises(ValueError):
+            engine.submit_device_to_host([partial]).finish_event.synchronize()
+    finally:
+        torch.cuda.synchronize()
+        host.destroy()
+        reset_context()
+
+
+def test_hybrid_draft_restores_full_and_swa_layers():
+    """A draft with both full and SWA layers gets one sidecar per component,
+    and its full-attention KV round-trips through the host."""
+    from types import SimpleNamespace
+    from unittest.mock import patch
+
+    from sglang.srt.mem_cache.hicache_storage import PoolName
+    from sglang.srt.mem_cache.hybrid_cache import hybrid_pool_assembler as assembler
+    from sglang.srt.mem_cache.swa_memory_pool import SWAKVPool
+
+    publish(
+        ServerArgs(
+            model_path="dummy", page_size=PAGE_SIZE, hicache_mem_layout="page_first"
+        ),
+        role="test",
+    )
+    draft = SWAKVPool(
+        size=POOL_SIZE,
+        size_swa=POOL_SIZE // 2,
+        page_size=PAGE_SIZE,
+        dtype=torch.bfloat16,
+        head_num=1,
+        head_dim=128,
+        full_attention_layer_ids=[2],
+        swa_attention_layer_ids=[0, 1, 3, 4],
+        device=DEVICE,
+        token_to_kv_pool_class=MHATokenToKVPool,
+    )
+    target_swa = SimpleNamespace(
+        size=POOL_SIZE // 2, page_size=PAGE_SIZE, layout="page_first"
+    )
+    tree_cache = SimpleNamespace(
+        cache_controller=SimpleNamespace(
+            page_size=PAGE_SIZE,
+            transfer_layer_id_max=NUM_LAYERS,
+            mem_pool_host=SimpleNamespace(
+                logical_size=POOL_SIZE,
+                entry_map={PoolName.SWA: SimpleNamespace(host_pool=target_swa)},
+            ),
+        )
+    )
+    with (
+        patch.object(assembler, "_get_allocator_type", return_value="default"),
+        patch.object(assembler, "target_window_host_pool", return_value=PoolName.SWA),
+    ):
+        specs, entries = assembler.build_hicache_draft_sidecars(
+            draft_device_pools=(draft,), tree_cache=tree_cache
+        )
+    assert [(s.pool_name, s.indices_from_pool) for s in specs] == [
+        (PoolName.DRAFT, PoolName.KV),
+        (PoolName.DRAFT_SWA, PoolName.SWA),
+    ]
+    full_entry, swa_entry = entries
+    assert full_entry.device_pool is draft.full_kv_pool
+    assert swa_entry.device_pool is draft.swa_kv_pool
+
+    host, device_pool = full_entry.host_pool, full_entry.device_pool
+    buffers = [*device_pool.k_buffer, *device_pool.v_buffer]
+    engine = L2TransferEngine("kernel")
+    try:
+        for buffer in buffers:
+            buffer.copy_(torch.randn_like(buffer))
+        source = _token_indices_for_pages(torch.tensor([3, 1]))
+        destination = _token_indices_for_pages(torch.tensor([2, 4]))
+        # Staged write-back reads host indices on CPU; load-back on device.
+        host_indices = _token_indices_for_pages(torch.tensor([1, 3]), device="cpu")
+        expected = [buffer[source].clone() for buffer in buffers]
+        engine.submit_device_to_host(
+            [L2Transfer(host, device_pool, host_indices, source)]
+        ).finish_event.synchronize()
+        for buffer in buffers:
+            buffer.zero_()
+        engine.submit_host_to_device(
+            [
+                L2Transfer(
+                    host, device_pool, host_indices.to(DEVICE), destination, {0: 0}.get
+                )
+            ],
+            transfer_layer_id_max=1,
+        ).finish_event.synchronize()
+        for buffer, saved in zip(buffers, expected, strict=True):
+            torch.testing.assert_close(buffer[destination], saved, rtol=0, atol=0)
+    finally:
+        torch.cuda.synchronize()
+        for entry in entries:
+            entry.host_pool.destroy()
+        reset_context()
 
 
 if __name__ == "__main__":

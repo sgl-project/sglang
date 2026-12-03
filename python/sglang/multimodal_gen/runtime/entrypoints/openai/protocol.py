@@ -60,6 +60,7 @@ class ImageGenerationsRequest(BaseModel):
     output_format: Optional[str] = None  # png | jpeg | webp
     user: Optional[str] = None
     # SGLang extensions
+    allow_dynamic_batching: Optional[bool] = None
     width: Optional[int] = None
     height: Optional[int] = None
     num_inference_steps: Optional[int] = None
@@ -115,6 +116,7 @@ class VideoResponse(BaseModel):
     inference_time_s: Optional[float] = None
     revised_prompt: Optional[str] = None
     action: Optional[Dict[str, Any]] = None
+    lidar: Optional[Dict[str, Any]] = None
 
 
 class VideoGenerationsRequest(BaseModel):
@@ -139,6 +141,7 @@ class VideoGenerationsRequest(BaseModel):
     seed: Optional[Union[int, List[int]]] = None
     generator_device: Optional[str] = "cuda"
     # SGLang extensions
+    allow_dynamic_batching: Optional[bool] = None
     width: Optional[int] = None
     height: Optional[int] = None
     num_inference_steps: Optional[int] = None
@@ -175,6 +178,9 @@ class VideoGenerationsRequest(BaseModel):
 class VideoListResponse(BaseModel):
     data: List[VideoResponse]
     object: str = "list"
+    first_id: Optional[str] = None
+    last_id: Optional[str] = None
+    has_more: bool = False
 
 
 class RealtimeVideoGenerationsRequest(VideoGenerationsRequest):
@@ -238,6 +244,9 @@ class MeshGenerationsRequest(BaseModel):
 class MeshListResponse(BaseModel):
     data: List[MeshResponse]
     object: str = "list"
+    first_id: Optional[str] = None
+    last_id: Optional[str] = None
+    has_more: bool = False
 
 
 @dataclass

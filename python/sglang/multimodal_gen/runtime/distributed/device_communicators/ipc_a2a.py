@@ -36,7 +36,8 @@ def ipc_shareable_zeros(*shape: int, dtype: torch.dtype) -> torch.Tensor:
     Freeing an expandable segment that was exported over IPC breaks the CUDA
     allocator on fabric-handle systems (GB200/GB300): empty_cache raises
     "std::get: wrong index for variant" or "bad optional access" on some ranks,
-    which then diverge and hang the next collective.
+    which then diverge and hang the next collective. Importing an fd-handle
+    segment needs pidfd_getfd, which containers without ptrace rights deny.
     """
     if "expandable_segments:True" not in torch._C._accelerator_getAllocatorSettings():
         return torch.zeros(*shape, dtype=dtype, device="cuda")
@@ -175,7 +176,11 @@ class IpcA2AState:
                 f"no peer-to-peer access between CUDA devices {dev} and {peer_dev}"
             )
         # kernel-level dereference of peer mappings needs explicit peer access
-        ctypes.CDLL("libcudart.so").cudaDeviceEnablePeerAccess(peer_dev, 0)
+        cudart = ctypes.CDLL("libcudart.so")
+        cudart.cudaDeviceEnablePeerAccess(peer_dev, 0)
+        # access enabled at worker start (worker_bootstrap) leaves
+        # cudaErrorPeerAccessAlreadyEnabled behind; it is not this call's failure
+        cudart.cudaGetLastError()
         self.ops = load_ipc_a2a_sync()
         self.flag = ipc_shareable_zeros(1, dtype=torch.int32)
         self.my_seq = torch.zeros(1, dtype=torch.int32, device="cuda")
