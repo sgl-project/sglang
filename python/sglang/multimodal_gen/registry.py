@@ -46,6 +46,7 @@ from sglang.multimodal_gen.configs.sensenova_u1 import (
     is_sensenova_u1_adapter_only_model,
     is_sensenova_u1_model,
 )
+from sglang.multimodal_gen.configs.task_type import ModelTaskType
 from sglang.multimodal_gen.runtime.pipelines_core.composed_pipeline_base import (
     ComposedPipelineBase,
 )
@@ -373,6 +374,20 @@ def get_model_short_name(model_id: str) -> str:
         return model_id
 
 
+def _infer_diffusers_task_type(
+    pipeline_class_name: Optional[str],
+) -> Optional[ModelTaskType]:
+    if not isinstance(pipeline_class_name, str) or not pipeline_class_name:
+        return None
+
+    pipeline_name = pipeline_class_name.lower()
+    if "imagetovideo" in pipeline_name or "i2v" in pipeline_name:
+        return ModelTaskType.I2V
+    if "texttovideo" in pipeline_name or "t2v" in pipeline_name:
+        return ModelTaskType.T2V
+    return None
+
+
 def _normalize_hf_cache_path(path: str) -> str:
     """Normalize a local HuggingFace cache path before matching repo directories.
 
@@ -579,22 +594,53 @@ def _get_diffusers_model_info(
     sampling_param_cls = DiffusersGenericSamplingParams
     pipeline_config_cls = DiffusersGenericPipelineConfig
 
+    inferred_task_type = None
+    if model_path is not None:
+        try:
+            pipeline_class_name = maybe_download_model_index(model_path).get(
+                "_class_name"
+            )
+            inferred_task_type = _infer_diffusers_task_type(pipeline_class_name)
+        except Exception as exc:
+            logger.debug(
+                "Could not infer task type from model_index.json for '%s': %s",
+                model_path,
+                exc,
+            )
+
     # If there is a registered native config for this model, inherit its task_type.
     # We use pre-defined static subclasses instead of make_dataclass so the config
     # class is pickle-safe for multiprocessing spawn (fixes #21453).
+    native_task_type = None
     if model_path is not None:
         config_info = _get_config_info(model_path, model_id=model_id)
         if config_info is not None:
             sampling_param_cls = config_info.sampling_param_cls
             native_task_type = config_info.pipeline_config_cls.task_type
-            if native_task_type != DiffusersGenericPipelineConfig.task_type:
-                pipeline_config_cls = DIFFUSERS_TASK_TYPE_TO_CONFIG.get(
-                    native_task_type, DiffusersGenericPipelineConfig
-                )
-                logger.debug(
-                    "Inherited task_type=%s from native config for diffusers backend",
+            if (
+                inferred_task_type is not None
+                and inferred_task_type != native_task_type
+            ):
+                logger.warning(
+                    "Diffusers pipeline class implies task_type=%s, but native config "
+                    "reported %s for '%s'. Using the pipeline class task type.",
+                    inferred_task_type.name,
                     native_task_type.name,
+                    model_path,
                 )
+                sampling_param_cls = DiffusersGenericSamplingParams
+                native_task_type = inferred_task_type
+        else:
+            native_task_type = inferred_task_type
+
+        if native_task_type is not None:
+            pipeline_config_cls = DIFFUSERS_TASK_TYPE_TO_CONFIG.get(
+                native_task_type, DiffusersGenericPipelineConfig
+            )
+            logger.debug(
+                "Using task_type=%s for diffusers backend",
+                native_task_type.name,
+            )
 
     return ModelInfo(
         pipeline_cls=DiffusersPipeline,
