@@ -27,12 +27,12 @@ def get_model(
     device_config: DeviceConfig,
 ) -> nn.Module:
     from sglang.srt.model_loader.loader import resolve_model_shared_experts
-    from sglang.srt.runtime_context import get_model
+    from sglang.srt.runtime_context import get_model as get_model_config
 
     # No runner selects this model's values: bind its layout for the build.
     shared_experts = resolve_model_shared_experts(model_config, load_config)
     loader = get_model_loader(load_config, model_config)
-    with get_model().override(shared_experts=shared_experts):
+    with get_model_config().override(shared_experts=shared_experts):
         return loader.load_model(
             model_config=model_config,
             device_config=device_config,
