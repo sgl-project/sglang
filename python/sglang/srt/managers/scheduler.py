@@ -694,6 +694,7 @@ class Scheduler(
         self.disable_radix_cache = result.disable_radix_cache
         self.tree_cache = result.tree_cache
         self.mm_prefix_page_size = self._mm_cache_proof_page_size()
+        self.mm_raw_prefix_page_size = self._mm_raw_cache_page_size()
         if self.enable_hierarchical_cache:
             cache_controller = self.tree_cache.cache_controller
             if cache_controller is not None:
@@ -3379,6 +3380,31 @@ class Scheduler(
             raise _MultimodalInputProcessingError(result.error)
         return result.inputs
 
+    def _mm_raw_cache_page_size(self) -> int:
+        """Smallest verified match/insert unit for unmodified prompt token IDs."""
+        from sglang.srt.mem_cache.radix_cache import RadixCache
+
+        tree = self.tree_cache
+        if (
+            not self.model_config.is_multimodal
+            or type(tree) not in (RadixCache, UnifiedRadixCache)
+            or tree.disable
+            or tree.page_size != self.page_size
+            or tree.logical_page_size != self.page_size
+            or self.logical_page_size != self.page_size
+            or not self.spec_algorithm.is_none()
+            or get_resolved_model_impl(self.model_config) != ModelImpl.SGLANG
+        ):
+            return 0
+        if type(tree) is UnifiedRadixCache and (
+            tree.linker is not None
+            or tree.is_swa_enabled
+            or tree.is_mamba_enabled
+            or tree.enable_session_radix_cache
+        ):
+            return 0
+        return tree.page_size
+
     def _mm_cache_proof_page_size(self) -> int:
         """Only opt in where both reads and writes use the same local whole-page key."""
         if (
@@ -3857,6 +3883,7 @@ class Scheduler(
                     if image_inputs.has_causal_image_positions
                     else 0
                 ),
+                raw_cache_page_size=self.mm_raw_prefix_page_size,
             )
             # the request now owns cleanup, including rejection after padding
             mm_cleanup.pop_all()

@@ -628,6 +628,7 @@ class KimiK3ImageProcessor(
             input_ids=input_ids.flatten().tolist(),
             mm_items=items,
             im_token_id=self.mm_tokens.image_token_id,
+            has_causal_image_positions=True,
         )
 
     def _make_artifact(
@@ -796,6 +797,7 @@ class KimiK3ImageProcessor(
             input_ids=input_ids.tolist(),
             mm_items=self._prepare_mm_items_for_transport(items),
             im_token_id=self.mm_tokens.image_token_id,
+            has_causal_image_positions=True,
         )
 
     async def _process_mm_data_uncached(
@@ -842,6 +844,9 @@ class KimiK3ImageProcessor(
             input_ids=input_ids.tolist(),
             mm_items=mm_items,
             im_token_id=self.mm_tokens.image_token_id,
+            has_causal_image_positions=not any(
+                self._is_preprocessed_input(image) for image in image_data or []
+            ),
         )
 
     def kimi_content_config_digest(self, media) -> str:

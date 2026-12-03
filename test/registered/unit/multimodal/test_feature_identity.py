@@ -91,16 +91,20 @@ def _prompt(*parts):
     return ids, items
 
 
-def _mm_req(ids, items, cache_salt="tenant"):
+def _mm_req(ids, items, cache_salt="tenant", page_size=16, causal=True, **kwargs):
     req = Req(
         rid="r",
         origin_input_text=None,
         origin_input_ids=array("q", ids),
         sampling_params=SamplingParams(),
         cache_salt=cache_salt,
+        **kwargs,
     )
     if items:
-        req.extend_image_inputs(MultimodalInputs(mm_items=items))
+        req.extend_image_inputs(
+            MultimodalInputs(mm_items=items, has_causal_image_positions=causal),
+            raw_cache_page_size=page_size,
+        )
     return req
 
 
@@ -331,13 +335,15 @@ class TestFeatureIdentity(CustomTestCase):
                 item = MultimodalDataItem(
                     modality=Modality.IMAGE,
                     feature=torch.zeros(8),
-                    offsets=[(14, 17)],
+                    offsets=[(12, 17)],
                     routing_label=label,
                 )
                 mm_inputs = MultimodalInputs.from_processor_output(
-                    MultimodalProcessorOutput(mm_items=[item])
+                    MultimodalProcessorOutput(
+                        mm_items=[item], has_causal_image_positions=True
+                    )
                 )
-                tokens = list(range(14)) + item.padding_sequence(4) + [2] * 14
+                tokens = list(range(12)) + item.padding_sequence(6) + [2] * 14
                 req = Req(
                     rid="routing-contract",
                     origin_input_text=None,
@@ -345,7 +351,7 @@ class TestFeatureIdentity(CustomTestCase):
                     sampling_params=SamplingParams(),
                     cache_salt=user_salt,
                 )
-                req.extend_image_inputs(mm_inputs)
+                req.extend_image_inputs(mm_inputs, raw_cache_page_size=16)
                 if force_namespace:
                     self.assertNotEqual(req.cache_salt, user_salt)
                 else:
@@ -382,7 +388,7 @@ class TestFeatureIdentity(CustomTestCase):
                         for event in wire
                         for block_spans in event.get("mm_routing_spans") or []
                     ],
-                    [[[14, 2, label]], [[0, 2, label]]],
+                    [[[12, 4, label]], [[0, 2, label]]],
                 )
 
     def test_padding_bound_media_share_kv_prefixes(self):
@@ -418,12 +424,18 @@ class TestFeatureIdentity(CustomTestCase):
                 insert, match_prefix = _prefix_cache(kind, page_size)
                 keys = []
                 for parts, salt in ((cached, cached_salt), (incoming, "tenant")):
-                    req = _mm_req(*_prompt(*parts), cache_salt=salt)
+                    req = _mm_req(
+                        *_prompt(*parts), cache_salt=salt, page_size=page_size
+                    )
                     keys.append(
                         RadixKey(req.origin_input_ids, cache_salt=req.cache_salt)
                     )
                 if reused is whole:
                     reused = len(keys[0])
+                if page_size == 1:
+                    # Each pair above differs in media or caller salt. A one-word
+                    # cache node cannot prove a four-word identity.
+                    reused = 0
                 cached_len = len(keys[0]) // page_size * page_size
                 insert(InsertParams(key=keys[0], value=torch.arange(cached_len)))
                 self.assertEqual(
@@ -467,6 +479,8 @@ class TestFeatureIdentity(CustomTestCase):
             "scalar_padding": (edited(scalar_ids), 2),
             "forged_sentinel": (_prompt(text, (a, [8]), text, (forged, [8])), 2),
             "no_offsets": (edited(offsets=None), 2),
+            "malformed": (edited(offsets=[None]), 2),
+            "overlap": (edited(offsets=[(b_start, b_start + 7)] * 2), 2),
             "truncated": (edited(bound_ids[: b_start + 6]), 2),
             "unowned_sentinel": (edited(bound_ids + [a.pad_value]), 2),
             "sentinel_without_media": ((bound_ids, []), 0),
@@ -485,6 +499,43 @@ class TestFeatureIdentity(CustomTestCase):
                             "sglang-mm-v1:" + structured_digest(("tenant", named)).hex()
                         )
                     self.assertEqual(req.cache_salt, expected)
+
+    def test_raw_sharing_requires_causal_positions_and_a_complete_first_page(self):
+        a, b = _media(1.0), _media(2.0)
+        for start, page, causal, kwargs, share in (
+            (12, 16, True, {}, True),  # last valid start
+            (13, 16, True, {}, False),
+            (15, 16, True, {}, False),
+            (16, 1, True, {}, False),
+            (16, 0, True, {}, False),
+            (16, 16, False, {}, False),
+            (16, 16, True, {"session_id": "s"}, False),
+            (16, 16, True, {"input_embeds": []}, False),
+            (16, 16, True, {"positional_embed_overrides": object()}, False),
+        ):
+            with self.subTest(
+                start=start, page=page, causal=causal, flags=list(kwargs)
+            ):
+                reqs = [
+                    _mm_req(
+                        *_prompt([2] * start, (img, [16]), [3] * 16),
+                        page_size=page,
+                        causal=causal,
+                        **kwargs,
+                    )
+                    for img in (a, b, a)
+                ]
+                self.assertEqual(reqs[0].cache_salt == reqs[1].cache_salt, share)
+                self.assertEqual(reqs[0].cache_salt, reqs[2].cache_salt)
+                # Use the actual PD/HiCache storage key chain, not just the salt.
+                chains = [
+                    get_storage_hash_str(
+                        RadixKey.from_req(r, r.origin_input_ids), page_size=16
+                    )
+                    for r in reqs
+                ]
+                self.assertEqual(chains[0], chains[2])
+                self.assertNotEqual(chains[0], chains[1])
 
     def test_ocr_config_updates_finalized_identity(self):
         keys = []

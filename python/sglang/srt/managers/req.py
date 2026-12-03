@@ -455,13 +455,6 @@ class Req(ReqDllmMixin):
 
         self.extra_key = extra_key
         self._user_cache_salt = cache_salt or None
-        # Keep raw/token-only requests out of the cache-only token domain, even
-        # when the caller happens to supply a salt with our reserved prefix.
-        self.cache_salt = (
-            MM_PAGE_NAMESPACE + "user:" + cache_salt
-            if cache_salt and cache_salt.startswith(MM_PAGE_NAMESPACE)
-            else self._user_cache_salt
-        )
         self.mm_cache_proof: Optional[MediaCacheProof] = None
         self.lora_id = lora_id
         self.routing_key = routing_key
@@ -902,7 +895,9 @@ class Req(ReqDllmMixin):
             )
         self.spec_cap_lens_histogram[cap_len] += 1
 
-    def extend_image_inputs(self, image_inputs, *, cache_page_size: int = 0):
+    def extend_image_inputs(
+        self, image_inputs, *, cache_page_size: int = 0, raw_cache_page_size: int = 0
+    ):
         if self.mm_token_counts_ready:
             image_tokens, audio_tokens, video_tokens = (
                 image_inputs.compute_mm_token_counts()
@@ -916,7 +911,9 @@ class Req(ReqDllmMixin):
             self.multimodal_inputs = image_inputs
         else:
             self.multimodal_inputs.merge(image_inputs)
-        self.bind_multimodal_cache_namespace(cache_page_size=cache_page_size)
+        self.bind_multimodal_cache_namespace(
+            cache_page_size=cache_page_size, raw_cache_page_size=raw_cache_page_size
+        )
 
     def cache_key_token_ids(self, token_ids: array) -> array:
         """Project an absolute prefix for KV matching; never change model inputs."""
@@ -924,21 +921,22 @@ class Req(ReqDllmMixin):
             return token_ids
         return self.mm_cache_proof.apply(token_ids)
 
-    def bind_multimodal_cache_namespace(self, *, cache_page_size: int = 0) -> None:
+    def bind_multimodal_cache_namespace(
+        self, *, cache_page_size: int = 0, raw_cache_page_size: int = 0
+    ) -> None:
         """Use a shared root only when the first media page proves its identity."""
         self.mm_cache_proof = None
         items = self.multimodal_inputs.mm_items if self.multimodal_inputs else []
-        if items and envs.SGLANG_FORCE_MM_KV_NAMESPACE.get():
+        if items and (
+            envs.SGLANG_FORCE_MM_KV_NAMESPACE.get()
+            or self.session is not None
+            or self.session_id is not None
+            or self.input_embeds is not None
+            or self.positional_embed_overrides is not None
+        ):
             identities = tuple(item.cache_key for item in items)
         else:
-            if (
-                items
-                and cache_page_size
-                and self.session is None
-                and self.session_id is None
-                and self.input_embeds is None
-                and self.positional_embed_overrides is None
-            ):
+            if items and cache_page_size:
                 self.mm_cache_proof = MediaCacheProof.build(
                     self.origin_input_ids, items, cache_page_size
                 )
@@ -948,10 +946,23 @@ class Req(ReqDllmMixin):
                     )
                     return
             identities = media_kv_namespace_identities(
-                input_ids=self.origin_input_ids, mm_items=items
+                input_ids=self.origin_input_ids,
+                mm_items=items,
+                page_size=(
+                    raw_cache_page_size
+                    if items
+                    and not cache_page_size
+                    and self.multimodal_inputs.has_causal_image_positions
+                    else 0
+                ),
             )
         if identities is None:
-            self.cache_salt = self._user_cache_salt
+            salt = self._user_cache_salt
+            self.cache_salt = (
+                MM_PAGE_NAMESPACE + "user:" + salt
+                if salt and salt.startswith((MM_PAGE_NAMESPACE, "sglang-mm-v1:"))
+                else salt
+            )
         else:
             self.cache_salt = (
                 "sglang-mm-v1:"

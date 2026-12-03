@@ -929,7 +929,8 @@ class QwenVLImageProcessor(MediaArtifactCacheMixin, SGLangBaseProcessor):
             audio_token_id=self.mm_tokens.audio_token_id,
             mrope_positions=mrope_positions.clone(),
             mrope_position_delta=mrope_position_delta.clone(),
-            has_causal_image_positions=self.model_type == "qwen2_5_vl",
+            has_causal_image_positions=self.model_type
+            in ("qwen2_5_vl", "qwen3_vl", "qwen3_vl_moe"),
         )
 
     def _normalize_prompt_for_fast_path(self, input_text, expected_image_count: int):
@@ -1123,7 +1124,7 @@ class QwenVLImageProcessor(MediaArtifactCacheMixin, SGLangBaseProcessor):
 
         mrope_result = self._get_precomputed_mrope_from_output(ret)
         has_causal_image_positions = (
-            self.model_type == "qwen2_5_vl"
+            self.model_type in ("qwen2_5_vl", "qwen3_vl", "qwen3_vl_moe")
             and mrope_result is None
             and bool(image_data)
             and not request_obj.video_data

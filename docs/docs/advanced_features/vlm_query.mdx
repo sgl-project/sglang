@@ -51,17 +51,23 @@ that collisions are impossible.
   preprocessing-cache lookup before verifying the supplied media.
 - Embedding caching and batch deduplication retain the full identity. In the KV
   cache key, each media span is padded with a repeating cycle of four 62-bit
-  sentinels derived from the item's identity. A span that holds the full cycle
-  separates its media through the key alone: requests share the text before
-  their first differing media, and a turn that appends media reuses the KV of
-  the earlier turns. Reusing a whole media item takes a match on all 248 bits;
-  a match that ends inside a span is separated by 62 bits per token.
+  sentinels derived from the item's identity. For native raw-image paths with
+  prefix-stable positions (Qwen2.5-VL, Qwen3-VL/MoE, Kimi K3/K3.1 and
+  Pixtral), a whole-page radix cache can share earlier turns when an image is
+  appended. On the raw-token path the first cacheable page touching **each**
+  span must contain its full four-word cycle. A page ending after only one
+  word is not a proof. The existing Qwen2.5-VL cache-only page proof remains
+  unchanged where enabled.
 - Media that cannot hold the cycle (a span shorter than four tokens, missing or
   truncated offsets, model-specific scalar padding) are named in the KV
   namespace instead, together with every media before them and `cache_salt`.
   Such a request shares KV only with requests that start with the same media;
   media appended after the last such item still share through their spans.
-  Sentinel token ids that belong to no media get a namespace of their own. Set
+  Unknown processor semantics, external embeddings, session continuations and
+  unsupported cache geometry retain the full-request namespace. Deployments
+  using HiCache or PD must use the same model, processor, page geometry and
+  settings across participating workers. This feature does not project model
+  token IDs onto the storage or transfer wire. Set
   `SGLANG_FORCE_MM_KV_NAMESPACE=1` to name every media of every request in the
   namespace, which removes prefix sharing across different media lists.
 - Pin model revisions when sharing encoder caches. Clear caches or restart when

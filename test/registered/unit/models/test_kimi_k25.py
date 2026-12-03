@@ -463,6 +463,7 @@ def test_kimi_k3_epd_rebuild_uses_the_same_media_contract():
         3,
     ]
     assert [item.offsets for item in output.mm_items] == [[(3, 5)], [(10, 11)]]
+    assert not output.has_causal_image_positions  # encoder-supplied embeddings
     torch.testing.assert_close(
         output.mm_items[0].precomputed_embeddings, embeddings[Modality.IMAGE][:3]
     )
@@ -501,6 +502,7 @@ def test_kimi_k3_cached_artifact_is_composed_per_prompt():
     first = processor.compose_request([1, 99, 2], [artifact])
     second = processor.compose_request([3, 4, 99, 5], [artifact])
 
+    assert first.has_causal_image_positions and second.has_causal_image_positions
     assert first.input_ids != second.input_ids
     assert first.mm_items[0].offsets == [(3, 5)]
     assert second.mm_items[0].offsets == [(4, 6)]

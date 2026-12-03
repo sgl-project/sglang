@@ -374,15 +374,23 @@ class MultimodalDataItem(msgspec.Struct, kw_only=True, dict=True, array_like=Tru
         return min(requested_count, proxy_count)
 
 
-def _padding_binds_item(*, ids: np.ndarray, item: MultimodalDataItem) -> bool:
-    if not item.offsets:
+def _padding_binds_item(
+    *, ids: np.ndarray, item: MultimodalDataItem, page_size: int
+) -> bool:
+    if (
+        item.format != MultimodalInputFormat.NORMAL
+        or not isinstance(item.identity, bytes)
+        or len(item.identity) != 32
+    ):
         return False
     # Recomputed from the identity, so scalar or overridden padding never binds.
     cycle = np.asarray(_compute_pad_values(item.cache_key), dtype=np.int64)
     for start, end in item.offsets:
         length = end - start + 1
         # A shorter span holds less than the full 248-bit sentinel cycle.
-        if start < 0 or end >= ids.size or length < cycle.size:
+        # Both insertion and lookup can split at the first page boundary.
+        # Checking four words at bind time alone does not protect that page.
+        if length < cycle.size or start % page_size + cycle.size > page_size:
             return False
         tail_len = length % cycle.size
         tail = ids[end + 1 - tail_len : end + 1]
@@ -393,7 +401,10 @@ def _padding_binds_item(*, ids: np.ndarray, item: MultimodalDataItem) -> bool:
 
 
 def media_kv_namespace_identities(
-    *, input_ids: Optional[Sequence[int]], mm_items: Sequence[MultimodalDataItem]
+    *,
+    input_ids: Optional[Sequence[int]],
+    mm_items: Sequence[MultimodalDataItem],
+    page_size: int,
 ) -> Optional[Tuple[bytes, ...]]:
     """Identities the KV namespace must name because the padded prompt does not.
 
@@ -416,27 +427,36 @@ def media_kv_namespace_identities(
         has_sentinel = ids.size > 0 and int(ids.max()) >= MM_PAD_SHIFT_VALUE
         return () if has_sentinel else None
 
+    if page_size < 4:
+        return all_identities
+    # Reject malformed, overlapping and reordered spans before slicing the
+    # actual prompt. Even two identical items must not own the same sentinel.
+    cursor = 0
     unowned = ids >= MM_PAD_SHIFT_VALUE
+    for item in mm_items:
+        if not isinstance(item.offsets, (tuple, list)) or not item.offsets:
+            return all_identities
+        for offset in item.offsets:
+            if not isinstance(offset, (tuple, list)) or len(offset) != 2:
+                return all_identities
+            start, end = offset
+            if (
+                type(start) is not int
+                or type(end) is not int
+                or not cursor <= start <= end < ids.size
+            ):
+                return all_identities
+            unowned[start : end + 1] = False
+            cursor = end + 1
+    if unowned.any():
+        return all_identities
+
     num_leading = len(mm_items)
-    tail_start = ids.size
     for item in reversed(mm_items):
-        if not _padding_binds_item(ids=ids, item=item):
+        if not _padding_binds_item(ids=ids, item=item, page_size=page_size):
             break
         num_leading -= 1
-        for start, end in item.offsets:
-            tail_start = min(tail_start, start)
-            unowned[start : end + 1] = False
-
-    leading = mm_items[:num_leading]
-    if not leading:
-        return all_identities if unowned.any() else None
-    # A leading item inside the tail could sit where a trailing sentinel would.
-    if unowned[tail_start:].any() or any(
-        not item.offsets or max(end for _, end in item.offsets) >= tail_start
-        for item in leading
-    ):
-        return all_identities
-    return all_identities[:num_leading]
+    return all_identities[:num_leading] or None
 
 
 class MultimodalProcessorOutput(
@@ -481,8 +501,8 @@ class MultimodalProcessorOutput(
     # for transformers-compatibility
     token_type_ids: Optional[torch.Tensor] = None
 
-    # The Qwen image processor derived positions from this prompt and image
-    # grids; caller-provided processor outputs must not opt into page sharing.
+    # Appending raw images preserves earlier model inputs and positions. Not
+    # implied by a model name, canonical sentinels, or caller-supplied embeddings.
     has_causal_image_positions: bool = False
 
     # A ClassVar, so it never goes on the wire. A processor's subclass sets it to
@@ -839,6 +859,7 @@ class MultimodalInputs:
         return image_tokens, audio_tokens, video_tokens
 
     def merge(self, other: MultimodalInputs):
+        self.has_causal_image_positions &= other.has_causal_image_positions
 
         # args needed to be merged
         optional_args = [

@@ -97,6 +97,9 @@ class PixtralProcessor(BaseMultimodalProcessor):
             mm_items=mm_items,
             input_ids=input_ids.tolist(),
             im_token_id=self.IM_TOKEN_ID,
+            has_causal_image_positions=not any(
+                self._is_preprocessed_input(image) for image in image_data or []
+            ),
         )
 
     def _postprocess_mm_items_before_transport(
