@@ -239,7 +239,11 @@ class SchedulePolicy:
         )
         # A fixed bounded batch could hold a new higher-priority request behind
         # committed lower-priority members, so lpm with priority sorts per pass instead.
-        if self._lpm_with_priority:
+        if self._lpm_with_priority and bounded_lpm_enabled:
+            logger.warning(
+                "Disabling bounded LPM because --schedule-policy lpm is combined "
+                "with --enable-priority-scheduling."
+            )
             self._bounded_lpm_enabled = False
         if not math.isfinite(shortest_prefill_aging_factor) or (
             shortest_prefill_aging_factor < 0
