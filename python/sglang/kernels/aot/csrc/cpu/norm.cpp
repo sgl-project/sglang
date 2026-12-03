@@ -446,10 +446,11 @@ void fused_add_norm4d_kernel_impl(
     const scalar_t* __restrict__ input,
     scalar_t* __restrict__ residual,
     const NormParams& p,
+    const NormParams& residual_params,
     bool output_uses_input_stride = false) {
   LAUNCH_PARALLEL_LOOP(
       const int64_t out_offset = output_uses_input_stride ? p.input_offset(b, h, t) : p.output_offset(b, h, t);
-      scalar_t* __restrict__ residual_ptr = residual + p.output_offset(b, h, t);
+      scalar_t* __restrict__ residual_ptr = residual + residual_params.input_offset(b, h, t);
       NormReduceGeneric<M, scalar_t, true, scalar_t, has_bias>::apply(
           out + out_offset, input + p.input_offset(b, h, t), nullptr, residual_ptr, p, p.D));
 }
@@ -940,8 +941,7 @@ at::Tensor mamba_gated_rmsnorm_cpu(
 void fused_add_rmsnorm_cpu(at::Tensor& input, at::Tensor& residual, at::Tensor& weight, double eps) {
   const auto st = input.scalar_type();
   CHECK_INPUT_ND<2, 3>(input);
-  CHECK_EQ(input.sizes(), residual.sizes());
-  CHECK_EQ(st, residual.scalar_type());
+  CHECK_INPUT_SHAPE_DTYPE<true>(residual, input.sizes(), st);
   CHECK_INPUT_SHAPE_DTYPE<false>(weight, {input.size(-1)}, st);
 
   NormParams p{input, static_cast<float>(eps)};
@@ -953,6 +953,7 @@ void fused_add_rmsnorm_cpu(at::Tensor& input, at::Tensor& residual, at::Tensor& 
         input.data_ptr<scalar_t>(),
         residual.data_ptr<scalar_t>(),
         p,
+        NormParams{residual, p.eps},
         /*output_uses_input_stride=*/true);
   });
 }
@@ -963,8 +964,7 @@ void fused_add_rmsnorm_cpu(at::Tensor& input, at::Tensor& residual, at::Tensor& 
 void gemma_fused_add_rmsnorm_cpu(at::Tensor& input, at::Tensor& residual, at::Tensor& weight, double eps) {
   const auto st = input.scalar_type();
   CHECK_INPUT_ND<2>(input);
-  CHECK_EQ(input.sizes(), residual.sizes());
-  CHECK_EQ(st, residual.scalar_type());
+  CHECK_INPUT_SHAPE_DTYPE<true>(residual, input.sizes(), st);
   CHECK_INPUT_SHAPE_DTYPE<false>(weight, {input.size(-1)}, st);
 
   NormParams p{input, static_cast<float>(eps)};
@@ -977,6 +977,7 @@ void gemma_fused_add_rmsnorm_cpu(at::Tensor& input, at::Tensor& residual, at::Te
         input.data_ptr<scalar_t>(),
         residual.data_ptr<scalar_t>(),
         p,
+        NormParams{residual, p.eps},
         /*output_uses_input_stride=*/true);
   });
 }
@@ -1030,8 +1031,7 @@ at::Tensor fused_add_layernorm_cpu(
   const auto st = input.scalar_type();
   const int64_t hidden_size = input.size(-1);
   CHECK_INPUT_ND<2, 3>(input);
-  CHECK_EQ(input.sizes(), residual.sizes());
-  CHECK_EQ(st, residual.scalar_type());
+  CHECK_INPUT_SHAPE_DTYPE<true>(residual, input.sizes(), st);
   CHECK_INPUT_SHAPE_DTYPE<false>(weight, {hidden_size}, st);
   if (bias.has_value()) {
     CHECK_INPUT_SHAPE_DTYPE<false>(bias.value(), {hidden_size}, st);
@@ -1045,7 +1045,11 @@ at::Tensor fused_add_layernorm_cpu(
   AT_DISPATCH_REDUCED_FLOATING_TYPES(st, "fused_add_layernorm_kernel", [&] {
     AT_DISPATCH_BOOL(bias.has_value(), has_bias, [&] {
       fused_add_norm4d_kernel_impl<NormMode::LayerNorm, scalar_t, has_bias>(
-          output.data_ptr<scalar_t>(), input.data_ptr<scalar_t>(), residual.data_ptr<scalar_t>(), p);
+          output.data_ptr<scalar_t>(),
+          input.data_ptr<scalar_t>(),
+          residual.data_ptr<scalar_t>(),
+          p,
+          NormParams{residual, p.eps});
     });
   });
   return output;

@@ -368,6 +368,7 @@ from sglang.srt.mem_cache.kv.alloc.forward_steps import (
 )
 from sglang.srt.mem_cache.kv_weight_version_tracker import KvWeightVersionTracker
 from sglang.srt.mem_cache.static_kv_storage import StaticPoolShape, kv_storage_of
+from sglang.srt.mem_cache.unified_radix_cache import UnifiedRadixCache
 from sglang.srt.model_executor.forward_batch_info import PPProxyTensors
 from sglang.srt.model_executor.runner_utils.pool import prewarm_graph_pool_borrow
 from sglang.srt.model_loader.utils import get_resolved_model_impl
@@ -695,6 +696,7 @@ class Scheduler(
         )
         self.disable_radix_cache = result.disable_radix_cache
         self.tree_cache = result.tree_cache
+        self.mm_prefix_page_size = self._mm_cache_proof_page_size()
         if self.enable_hierarchical_cache:
             cache_controller = self.tree_cache.cache_controller
             if cache_controller is not None:
@@ -1126,6 +1128,12 @@ class Scheduler(
             server_args=self.server_args,
             gpu_id=get_device().gpu_id,
             nccl_port=self.nccl_port,
+            sampling_barrier=(
+                self._sampling_barrier
+                if self.enable_overlap
+                and self.spec_algorithm.supports_sampling_barrier()
+                else None
+            ),
         )
 
         # FIXME: move tp worker's init logic outside of the scheduler.
@@ -1550,7 +1558,19 @@ class Scheduler(
         ).finalize(actual_prefill_bs=0)
 
     def _arm_prefill_decode_interval(self, batch: Optional[ScheduleBatch]) -> None:
-        if self.prefill_decode_interval == 0 or batch is None:
+        if batch is None:
+            return
+        prefill_delayer = getattr(self, "prefill_delayer", None)
+        if prefill_delayer is not None and prefill_delayer.coalesce:
+            is_extend = (
+                batch.is_extend_in_batch
+                if self.require_mlp_sync
+                else batch.forward_mode.is_extend()
+            )
+            if is_extend:
+                prefill_delayer.arm_decode_interval()
+            return
+        if self.prefill_decode_interval == 0:
             return
 
         # DP attention synchronizes this flag across ranks. This keeps every
@@ -1622,7 +1642,15 @@ class Scheduler(
                     max_delay_passes=get_schedule().prefill_delayer_max_delay_passes,
                     token_usage_low_watermark=get_schedule().prefill_delayer_token_usage_low_watermark,
                     debug_log_enabled=get_parallel().attn_tp_rank == 0,
+                    chunk_tokens=self.chunked_prefill_size or self.max_prefill_tokens,
+                    decode_interval=self.prefill_decode_interval,
                 )
+                if self.prefill_delayer.coalesce:
+                    # The delayer counts the interval from the DP-synchronized
+                    # prefill flag; the scheduler-side deferral would skip its
+                    # per-pass gather on some passes.
+                    self.prefill_decode_interval = 0
+                    self._prefill_decode_interval_remaining = 0
 
         # NOTE: preemption is enabled by default for priority scheduling.
         # TODO(ch-wan): a unified pool admits by pricing demands, and preemption
@@ -2385,21 +2413,38 @@ class Scheduler(
             if last_batch_is_extend:
                 return True
 
-        # The next batch's grammar bitmask needs this result's FSM advance.
+        # No sampling barrier hands the next verify this result's FSM or tokens.
         return (
             last_batch.grammar_needs_sync()
-            or last_batch.custom_logit_processor_needs_sync()
+            or last_batch.custom_logit_processor_needs_sync(
+                mixed_chunk=self.is_mixed_chunk
+            )
         )
 
-    def _advance_pending_grammar(self):
-        """Grammar barrier (spec-v2 overlap): advance the FSM over any not-yet
-        -processed decode result still in the queue, so a following verify()'s
-        bitmask sees the previous batch's committed tokens. Invoked mid-worker
-        (before build_verify_grammar_mask) so the CPU advance overlaps the target
-        verify forward. Idempotent; no-op when the queue is empty or has no grammar.
-        """
+    def _sampling_barrier(self) -> Dict[Req, List[int]]:
+        """Advance the grammar FSM over the queued results and return each custom
+        logit processor request's pending output ids. Idempotent."""
+        pending_output_ids: Dict[Req, List[int]] = {}
         for prev_batch, prev_result in self.result_queue:
-            self.batch_result_processor.advance_grammar_fsm(prev_result, prev_batch)
+            mode = prev_batch.forward_mode
+            if not (mode.is_decode() or mode.is_extend()):
+                continue
+            processor_rows = [
+                i
+                for i, req in enumerate(prev_batch.reqs)
+                if req.custom_logit_processor is not None and self.still_in_batch(req)
+            ]
+            # Nothing for this verify: do not wait on its copy.
+            if not processor_rows and not prev_batch.has_grammar:
+                continue
+            output_ids = self.batch_result_processor.resolve_output_ids(
+                prev_result, prev_batch
+            )
+            for i in processor_rows:
+                pending_output_ids.setdefault(prev_batch.reqs[i], []).extend(
+                    output_ids[i]
+                )
+        return pending_output_ids
 
     def ingest_requests(self, stop_at_pause: bool = False) -> List:
         """Receive and broadcast input, then dispatch queued requests in order.
@@ -3343,6 +3388,36 @@ class Scheduler(
             raise _MultimodalInputProcessingError(result.error)
         return result.inputs
 
+    def _mm_cache_proof_page_size(self) -> int:
+        """Only opt in where both reads and writes use the same local whole-page key."""
+        if (
+            self.model_config.hf_config.architectures
+            != ["Qwen2_5_VLForConditionalGeneration"]
+            or get_resolved_model_impl(self.model_config) != ModelImpl.SGLANG
+        ):
+            return 0
+        tree = self.tree_cache
+        if (
+            type(tree) is not UnifiedRadixCache  # storage adapters may subclass it
+            or tree.disable
+            or tree.cache_controller is not None
+            or tree.linker is not None
+            or tree.is_swa_enabled
+            or tree.is_mamba_enabled
+            or tree.enable_session_radix_cache
+        ):
+            return 0
+        if (
+            get_observability().kv_events_config
+            or not self.spec_algorithm.is_none()
+            or get_disagg().disaggregation_mode != DisaggregationMode.NULL.value
+            or get_disagg().enable_pd_role_switch
+            or get_disagg().language_only
+            or get_parallel().attn_cp_size != 1
+        ):
+            return 0
+        return tree.page_size
+
     def _get_multimodal_inputs(self, mm_inputs):
         if isinstance(mm_inputs, MMInputsProcessError):
             raise _MultimodalInputProcessingError(mm_inputs.message)
@@ -3785,7 +3860,14 @@ class Scheduler(
                 req.origin_input_ids = duplicate_pad_mm_input_ids(
                     req.origin_input_ids, image_inputs, self.pad_input_ids_func
                 )
-            req.extend_image_inputs(image_inputs)
+            req.extend_image_inputs(
+                image_inputs,
+                cache_page_size=(
+                    self.mm_prefix_page_size
+                    if image_inputs.has_causal_image_positions
+                    else 0
+                ),
+            )
             # the request now owns cleanup, including rejection after padding
             mm_cleanup.pop_all()
             self._maybe_compute_mrope_positions(req)
@@ -4648,8 +4730,18 @@ class Scheduler(
             max_pool_usage = (
                 self.pool_stats_observer.get_pool_stats().get_max_pool_usage()
             )
+            coalesce_inputs = (
+                dict(
+                    running_batch=running_batch.batch_size(),
+                    waiting_queue_len=len(self.waiting_queue),
+                )
+                if self.prefill_delayer.coalesce
+                else {}
+            )
             prefill_delayer_single_pass = PrefillDelayerSinglePassExecutor(
-                self.prefill_delayer, token_usage=max_pool_usage
+                self.prefill_delayer,
+                token_usage=max_pool_usage,
+                **coalesce_inputs,
             )
 
         ret, running_batch = self._get_new_batch_prefill_raw(
@@ -4720,6 +4812,18 @@ class Scheduler(
             kv_storage_of(
                 self.req_to_token_pool, self.token_to_kv_pool_allocator
             ).release_state_slot(req)
+
+    def _coalesce_pending_tokens(self) -> int:
+        budget = self.prefill_delayer._coalesce_params.chunk
+        pending = 0
+        if self.chunked_req is not None:
+            req = self.chunked_req
+            pending = len(req.full_untruncated_fill_ids) - req.prefix_len
+        for req in self.waiting_queue:
+            if pending >= budget:
+                break
+            pending += SchedulePolicy._shortest_prefill_work(req)
+        return min(pending, budget)
 
     def _get_new_batch_prefill_raw(
         self,
@@ -4805,6 +4909,16 @@ class Scheduler(
             # TEST_RETRACT_NO_PREFILL_BS, we skip the prefill to keep the requests
             # in the waiting queue.
             return None, running_batch
+
+        if prefill_delayer_single_pass is not None and self.prefill_delayer.coalesce:
+            # After the ranking above, num_matched_prefix_tokens is fresh.
+            if not prefill_delayer_single_pass.negotiate_coalesce(
+                local_prefillable=True,
+                pending_tokens=self._coalesce_pending_tokens(),
+                partial=self.chunked_req is not None,
+            ):
+                return None, running_batch
+            prefill_delayer_single_pass = None
 
         # Determine chunked_prefill_size for this batch
         chunked_prefill_size = self.chunked_prefill_size
@@ -5633,14 +5747,6 @@ class Scheduler(
                             fwd_kwargs["on_publish"] = partial(
                                 self.future_map.publish, future_indices
                             )
-                            # Grammar-overlap-capable workers advance the grammar FSM
-                            # inside verify() before building the bitmask; hand them the
-                            # barrier that resolves the previous batch's committed
-                            # tokens (overlapping the target forward).
-                            if batch.spec_algorithm.supports_grammar_overlap():
-                                fwd_kwargs["grammar_barrier"] = (
-                                    self._advance_pending_grammar
-                                )
 
                         if input_ids_from_graph:
                             fwd_kwargs["input_ids_from_graph"] = True
