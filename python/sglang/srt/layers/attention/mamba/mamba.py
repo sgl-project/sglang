@@ -48,12 +48,7 @@ if is_cuda() or is_hip():
         causal_conv1d_update,
     )
 elif is_npu():
-    from sgl_kernel_npu.mamba.causal_conv1d import (
-        causal_conv1d_fn_npu as causal_conv1d_fn,
-    )
-    from sgl_kernel_npu.mamba.causal_conv1d import (
-        causal_conv1d_update_npu as causal_conv1d_update,
-    )
+    from sgl_kernel_npu.operators.mamba import causal_conv1d_fn, causal_conv1d_update
 elif is_xpu():
     # XPU has no native causal_conv1d kernel yet; use the portable Triton
     # implementation for both the "native" and the "_triton" entry points so
@@ -579,7 +574,9 @@ class MambaMixer2(torch.nn.Module):
                 and metadata.track_conv_indices is not None
             ):
                 x_to_track = x[:, metadata.track_conv_indices].transpose(0, 1)
-                conv_state[metadata.conv_states_mask_indices] = x_to_track
+                conv_state[metadata.conv_states_mask_indices] = x_to_track.to(
+                    conv_state.dtype
+                )
             ccfn = (
                 causal_conv1d_fn
                 if not use_triton_causal_conv

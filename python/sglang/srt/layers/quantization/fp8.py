@@ -19,6 +19,7 @@ from sglang.kernels.ops.quantization.fp8_kernel import (
     per_token_group_quant_fp8,
     scaled_fp8_quant,
 )
+from sglang.srt.configs.load_config import LoadFormat
 from sglang.srt.distributed.device_communicators.pynccl_allocator import (
     use_symmetric_memory,
 )
@@ -57,11 +58,14 @@ from sglang.srt.layers.quantization.base_config import (
 from sglang.srt.layers.quantization.fp8_utils import (
     _deepgemm_block_fp8_supported,
     _use_aiter_bpreshuffle_gfx95,
+    _use_aiter_gfx942,
+    aiter_mxfp8_gfx1250_block_fp8_linear,
     apply_fp8_linear,
     block_fp8_scale_to_e8m0_128,
     block_fp8_scale_to_mxfp8_e8m0,
     can_auto_enable_marlin_fp8,
     can_serve_block_fp8_as_mxfp8,
+    can_use_xpu_fp8_moe,
     cutlass_fp8_supported,
     deepgemm_w8a8_block_fp8_linear_with_fallback,
     deepgemm_w8a8_mxfp8_linear_with_fallback,
@@ -69,6 +73,7 @@ from sglang.srt.layers.quantization.fp8_utils import (
     dispatch_block_fp8_mxfp8_linear,
     dispatch_w8a8_block_fp8_linear,
     dispatch_w8a8_mxfp8_linear,
+    gfx1250_mxfp8_prepare_weight,
     input_to_float8,
     mxfp8_group_quantize,
     normalize_e4m3fn_to_e4m3fnuz,
@@ -81,6 +86,7 @@ from sglang.srt.layers.quantization.fp8_utils import (
     use_aiter_bpreshuffle_gemm,
 )
 from sglang.srt.layers.quantization.kv_cache import BaseKVCacheMethod
+from sglang.srt.layers.quantization.kvfp4_tensor import E2M1_VALUES
 from sglang.srt.layers.quantization.marlin_utils_fp8 import prepare_fp8_layer_for_marlin
 from sglang.srt.layers.quantization.mxfp8_block_convert import (
     mxfp8_block_convert_required,
@@ -104,6 +110,7 @@ from sglang.srt.layers.utils import copy_or_rebind_param
 from sglang.srt.layers.utils.common import set_weight_attrs
 from sglang.srt.runtime_context import (
     get_exec,
+    get_model,
     get_parallel,
     get_platform,
 )
@@ -119,6 +126,7 @@ from sglang.srt.utils import (
     is_hip,
     is_musa,
     is_npu,
+    is_sail,
     is_xpu,
     log_info_on_rank0,
     print_info_once,
@@ -137,6 +145,7 @@ _is_hip = is_hip()
 _is_cuda = is_cuda()
 _is_musa = is_musa()
 _is_npu = is_npu()
+_is_sail = is_sail()
 _is_cpu_amx_available = cpu_has_amx_support()
 _is_cpu = is_cpu()
 _is_xpu = is_xpu()
@@ -196,27 +205,7 @@ ACTIVATION_SCHEMES = ["static", "dynamic"]
 logger = logging.getLogger(__name__)
 _DENSE_MXSCALE_LOGGED: set = set()
 
-DSV4_DEQUANT_FP4_TABLE = torch.tensor(
-    [
-        0.0,
-        0.5,
-        1.0,
-        1.5,
-        2.0,
-        3.0,
-        4.0,
-        6.0,
-        -0.0,
-        -0.5,
-        -1.0,
-        -1.5,
-        -2.0,
-        -3.0,
-        -4.0,
-        -6.0,
-    ],
-    dtype=torch.float32,
-)
+DSV4_DEQUANT_FP4_TABLE = torch.tensor(E2M1_VALUES, dtype=torch.float32)
 
 
 def cast_e2m1fn_to_e4m3fn(
@@ -504,6 +493,22 @@ class Fp8Config(QuantizationConfig):
             )
 
 
+def _loading_presharded() -> bool:
+    """Whether the weights being processed come from a presharded cache.
+
+    A presharded cache stores the weights in the layout they were dumped with, so
+    those loads keep the plain layout and existing caches stay valid.
+    """
+    try:
+        load_format = get_model().load_format
+    except ValueError:  # runtime config not published (standalone use)
+        return False
+    # Normalized as LoadConfig does, so "PRESHARDED" also counts.
+    return str(getattr(load_format, "value", load_format)).lower() == (
+        LoadFormat.PRESHARDED.value
+    )
+
+
 class Fp8LinearMethod(LinearMethodBase):
     """Linear method for FP8.
 
@@ -532,7 +537,7 @@ class Fp8LinearMethod(LinearMethodBase):
         # kernel for fast weight-only FP8 quantization
         self.use_marlin = False
         if _is_cuda:
-            force_marlin = get_bool_env_var("SGLANG_FORCE_FP8_MARLIN")
+            force_marlin = envs.SGLANG_FORCE_FP8_MARLIN.get()
             auto_enable = can_auto_enable_marlin_fp8()
             self.use_marlin = force_marlin or auto_enable
 
@@ -951,13 +956,24 @@ class Fp8LinearMethod(LinearMethodBase):
         # read directly by the model (DeepSeek-V4 wo_a, whose absorb GEMM takes
         # .weight/.weight_scale_inv and runs its own batched kernel) sets
         # keep_plain_weight_layout and keeps the plain row-major layout.
+        # gfx942 preshuffles with the CK path (SGLANG_AITER_GFX942_BLOCKSCALE_USE_CK);
+        # the CK bpreshuffle instances need N % 64 == 0.
+        bpreshuffle_gfx942 = (
+            _use_aiter_gfx942
+            and envs.SGLANG_AITER_GFX942_BLOCKSCALE_USE_CK.get()
+            and not _loading_presharded()
+        )
         if (
-            _use_aiter_bpreshuffle_gfx95
+            (_use_aiter_bpreshuffle_gfx95 or bpreshuffle_gfx942)
             and self.w8a8_block_fp8_linear is aiter_w8a8_block_fp8_linear
             and not getattr(layer, "keep_plain_weight_layout", False)
         ):
             n, k = layer.weight.shape
-            if not use_aiter_triton_gemm_w8a8_tuned_gfx950(n, k):
+            if (
+                not use_aiter_triton_gemm_w8a8_tuned_gfx950(n, k)
+                if _use_aiter_bpreshuffle_gfx95
+                else use_aiter_bpreshuffle_gemm(n)
+            ):
                 # TODO(1am9trash), to deal with case that this branch chance
                 # drops as use_aiter_triton_gemm_w8a8_tuned_gfx950() expands
                 t = shuffle_weight(layer.weight, (16, 16))
@@ -970,6 +986,23 @@ class Fp8LinearMethod(LinearMethodBase):
                 layer.aiter_bpreshuffled = True
                 layer.weight.is_shuffled = True
                 self._maybe_prepare_dense_mxscale(layer)
+
+        if (
+            self.w8a8_block_fp8_linear is aiter_mxfp8_gfx1250_block_fp8_linear
+            and not getattr(layer, "keep_plain_weight_layout", False)
+            and not getattr(layer, "block_fp8_mxfp8_ready", False)
+        ):
+            prepared = gfx1250_mxfp8_prepare_weight(
+                layer.weight.data,
+                layer.weight_scale_inv.data,
+                self.weight_block_size,
+            )
+            if prepared is not None:
+                weight, scale = prepared
+                layer.weight.copy_(weight)
+                layer.weight_scale_inv.data = scale
+                layer.aiter_bpreshuffled = True
+                layer.weight.is_shuffled = True
 
         if _is_xpu:
             scale_reordered = prepare_xpu_block_scale_for_scaled_mm(
@@ -1504,6 +1537,10 @@ class Fp8LinearMethod(LinearMethodBase):
             extra_kwargs = (
                 {"weight_bf16": cached_weight} if cached_weight is not None else {}
             )
+            # The layer records the gfx942 preshuffle; the weight tensor can be a copy
+            # without its attributes (CPU offload), so read the flag from the layer.
+            if _use_aiter_gfx942 and getattr(layer, "aiter_bpreshuffled", False):
+                extra_kwargs["bpreshuffled"] = True
             if isinstance(x, tuple):
                 return self.w8a8_block_fp8_linear(
                     input=x[0],
@@ -1692,7 +1729,7 @@ class Fp8MoEMethod(FusedMoEMethodBase):
                 moe_a2a_backend.is_deepep()
                 or moe_a2a_backend.is_mooncake()
                 or moe_a2a_backend.is_nixl()
-            ):
+            ) and not (_is_sail and envs.SGLANG_SAIL_DEEPGEMM_MOE.get()):
                 return False
             from sglang.srt.layers import deep_gemm_wrapper
 
@@ -2111,7 +2148,14 @@ class Fp8MoEMethod(FusedMoEMethodBase):
             and not self._supports_blockwise_fp8_tail(layer)
             # apply() sends these to kernels that take the checkpoint block.
             and not _is_cpu
-            and not (_is_xpu and not get_moe_runner_backend().is_triton())
+            and not (
+                _is_xpu
+                and not get_moe_runner_backend().is_triton()
+                and can_use_xpu_fp8_moe(
+                    layer.moe_runner_config,
+                    self.weight_block_size,
+                )
+            )
         ):
             return unrefined
         refined = _tp_refined_moe_block_sizes(
@@ -2152,15 +2196,16 @@ class Fp8MoEMethod(FusedMoEMethodBase):
 
     def process_weights_after_loading_block_quant(self, layer: Module) -> None:
         if _use_aiter and self.is_fp4_expert:
+            if get_moe_a2a_backend().is_megamoe() and self.dequant_fp4_to_fp8:
+                raise ValueError(
+                    "SGLANG_DSV4_FP4_DEQUANT strips the packed FP4 layout that "
+                    "aiter MegaMoE builds from; unset it, or pick another "
+                    "--moe-a2a-backend."
+                )
             # aiter MegaMoEv2 builds from the packed FP4 layout, so it has to
-            # claim the experts before the native-MXFP4 and dequant arms.
-            if get_moe_a2a_backend().is_megamoe():
-                if self.dequant_fp4_to_fp8:
-                    raise ValueError(
-                        "SGLANG_DSV4_FP4_DEQUANT strips the packed FP4 layout that "
-                        "aiter MegaMoEv2 builds from; unset it, or pick another "
-                        "--moe-a2a-backend."
-                    )
+            # claim the experts before the native-MXFP4 arm; the gfx1250 MegaMoE
+            # runs aiter fused_moe on that arm's layout.
+            if get_moe_a2a_backend().is_megamoe() and not _is_gfx1250_supported:
                 from sglang.srt.layers.moe.mega_moe import (
                     build_mega_moe_experts_weights,
                 )
@@ -2302,6 +2347,12 @@ class Fp8MoEMethod(FusedMoEMethodBase):
                         )
                 layer.w13_weight.is_shuffled = is_shuffled
                 layer.w2_weight.is_shuffled = is_shuffled
+                if get_moe_a2a_backend().is_megamoe():
+                    from sglang.srt.layers.moe.mega_moe import (
+                        build_mega_moe_experts_weights,
+                    )
+
+                    build_mega_moe_experts_weights(layer)
                 return
 
             # DSV4 dequant requested: convert to block-FP8 and use the standard
@@ -2610,10 +2661,12 @@ class Fp8MoEMethod(FusedMoEMethodBase):
     def _process_mxfp8_moe_weights(self, layer: Module, quantize: bool = True) -> None:
 
         if not (
-            (_is_cuda and get_platform().is_sm100) or (_is_hip and _is_gfx95_supported)
+            (_is_cuda and get_platform().is_sm100)
+            or (_is_hip and _is_gfx95_supported)
+            or _is_xpu
         ):
             raise RuntimeError(
-                "MXFP8 MoE quantization requires SM100 or ROCm gfx95 "
+                "MXFP8 MoE quantization requires SM100, ROCm gfx95, or Intel XPU "
                 "(gfx942 converts MXFP8 to block-fp8 at load instead)."
             )
 
@@ -2743,7 +2796,7 @@ class Fp8MoEMethod(FusedMoEMethodBase):
             if get_moe_a2a_backend().is_megamoe():
                 w13_q, w13_s = _quantize_canonical(layer.w13_weight.data)
                 w2_q, w2_s = _quantize_canonical(layer.w2_weight.data)
-            elif _is_hip:
+            elif _is_hip or _is_xpu:
                 w13_q, w13_s_u8 = mxfp8_group_quantize(
                     layer.w13_weight.data.contiguous().view(
                         -1, layer.w13_weight.data.shape[-1]
@@ -2788,7 +2841,7 @@ class Fp8MoEMethod(FusedMoEMethodBase):
             else:
                 raise _unsupported_runner_backend()
         else:
-            if _is_hip:
+            if _is_hip or _is_xpu:
                 w13_q = layer.w13_weight.data
                 w2_q = layer.w2_weight.data
                 w13_s = layer.w13_weight_scale_inv.data
@@ -3208,6 +3261,10 @@ class Fp8MoEMethod(FusedMoEMethodBase):
                 requires_grad=False,
             )
             torch.cuda.empty_cache()
+            # The Parameter wrap drops the is_shuffled tag shuffle_weight sets;
+            # aiter's gfx950 fp8 CK MoE rejects untagged per-tensor weights.
+            layer.w13_weight.is_shuffled = True
+            layer.w2_weight.is_shuffled = True
             layer._aiter_gate_up_interleaved = False
 
             # ROCm (_use_aiter): using column-wise scaling
@@ -3229,9 +3286,21 @@ class Fp8MoEMethod(FusedMoEMethodBase):
     def _resolve_moe_runner_backend(self) -> MoeRunnerBackend:
         moe_runner_backend = get_moe_runner_backend()
 
-        if moe_runner_backend.is_auto():
+        if moe_runner_backend.is_auto() or (
+            _is_xpu and moe_runner_backend.is_intel_xpu()
+        ):
             if self.is_deepgemm_moe_runner_backend_enabled():
                 moe_runner_backend = MoeRunnerBackend.DEEP_GEMM
+            elif (
+                _is_gfx1250_supported
+                and _use_aiter
+                and not (self.is_fp4_expert or self.use_mxfp8 or _use_hip_int4)
+            ):
+                # aiter's only gfx1250 MoE kernel takes MXFP4 weights.
+                logger.warning_once(
+                    "aiter has no FP8 MoE kernel on gfx1250; using the triton runner."
+                )
+                moe_runner_backend = MoeRunnerBackend.TRITON
             elif (
                 _is_hip
                 and (_use_aiter or _use_hip_int4)
@@ -3276,6 +3345,7 @@ class Fp8MoEMethod(FusedMoEMethodBase):
 
         configured_backend = get_moe_runner_backend()
         moe_runner_backend = self._resolve_moe_runner_backend()
+
         if (
             configured_backend.is_flashinfer_cutlass()
             or configured_backend.is_flashinfer_cutedsl()
@@ -3401,7 +3471,18 @@ class Fp8MoEMethod(FusedMoEMethodBase):
             if quant_info is not None:
                 return self.runner.run(dispatch_output, quant_info)
 
-        if _is_xpu and not get_moe_runner_backend().is_triton():
+        if (
+            _is_xpu
+            and not get_moe_runner_backend().is_triton()
+            and (
+                self.is_fp4_expert
+                or can_use_xpu_fp8_moe(
+                    moe_runner_config,
+                    self.weight_block_size,
+                    use_mxfp8=self.use_mxfp8,
+                )
+            )
+        ):
             # sgl-kernel-xpu path
             from sgl_kernel import fused_experts
 
@@ -3433,7 +3514,17 @@ class Fp8MoEMethod(FusedMoEMethodBase):
                     if self.block_quant
                     else layer.w2_weight_scale
                 ),
-                activation=moe_runner_config.activation,
+                block_shape=(
+                    self.weight_block_size
+                    if self.block_quant and use_fp8_w8a8 and not self.use_mxfp8
+                    else None
+                ),
+                # XPU "gelu" uses the tanh approximation.
+                activation=(
+                    "gelu"
+                    if use_fp8_w8a8 and moe_runner_config.activation == "gelu_tanh"
+                    else moe_runner_config.activation
+                ),
                 routed_scaling_factor=moe_runner_config.routed_scaling_factor,
                 gemm1_alpha=moe_runner_config.gemm1_alpha,
                 gemm1_limit=moe_runner_config.gemm1_clamp_limit,

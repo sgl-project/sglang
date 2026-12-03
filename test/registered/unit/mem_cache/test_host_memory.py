@@ -255,6 +255,17 @@ class TestHostMemory(unittest.TestCase):
                             self.available(allow_cgroup_fallback=True), 5000
                         )
 
+    def test_membership_above_namespace_root_requires_explicit_sizing(self):
+        # A Slurm step that runs in a container a previous step created keeps that
+        # step's cgroup namespace root, so its own cgroup is reported above it.
+        for v1 in [False, True]:
+            with self.subTest(v1=v1):
+                self.configure("/../../../step_3/user/task_0", v1=v1)
+                with self.assertRaisesRegex(RuntimeError, "set --hicache-size"):
+                    self.available()
+                with self.assertLogs(host_memory.logger, level="WARNING"):
+                    self.assertEqual(self.available(allow_cgroup_fallback=True), 5000)
+
     def test_missing_counters_for_known_limit_requires_explicit_sizing(self):
         for name in ("memory.current", "memory.stat"):
             with self.subTest(name=name):
