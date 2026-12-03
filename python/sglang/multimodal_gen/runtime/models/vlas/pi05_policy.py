@@ -1402,8 +1402,9 @@ class Pi05PolicyModel(nn.Module):
                 raise ValueError("pi0.5 RTC guidance supports one observation")
             if get_vla_split_group() is not None:
                 raise ValueError("pi0.5 RTC guidance does not support split VLA stages")
-            # Eager until the guided loop is validated against graph replay.
-            use_cuda_graph = False
+            # The action graph covers only denoise_step. Guidance and the Euler
+            # update run after replay on the same stream, and read the graph's
+            # static output before the next replay overwrites it.
         offload_action = self._offload_action_expert_between_requests()
         if offload_action:
             self._move_action_modules_to_device(self.device)
