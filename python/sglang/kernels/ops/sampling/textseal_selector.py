@@ -987,60 +987,64 @@ def _watermark_pivot_search_kernel(
                 p_lim = top_p * row_z
                 lo = tl.maximum(base_u - 1, 0)
                 hi = hi_u
-                probe_t = row_max - 12.0
-                probe_u = (
-                    _f2u(tl.where(probe_t == 0.0, 0.0, probe_t))
-                    .to(tl.uint32)
-                    .to(tl.int64)
-                )
-                if (probe_u > lo) & (probe_u < hi):
-                    c_pr = tl.full((), 0, tl.int32)
-                    m_pr = tl.full((), 0.0, tl.float32)
-                    for s_idx in range(num_splits):
-                        smax_u_i = (
-                            tl.load(split_max_u + row * num_splits + s_idx)
-                            .to(tl.uint32)
-                            .to(tl.int64)
-                        )
-                        if smax_u_i > probe_u:
-                            offs_pr, ok, sc, uv = _load_scaled_u(
-                                logits,
-                                logits_row_stride,
-                                row,
-                                s_idx,
-                                inv_t,
-                                vocab_size,
-                                BLOCK_SIZE,
-                            )
-                            ap = ok & (uv > probe_u)
-                            c_pr += tl.sum(ap.to(tl.int32), axis=0)
-                            if top_p < 1.0:
-                                m_pr += tl.sum(
-                                    tl.where(ap, tl.exp(sc - row_max), 0.0), axis=0
+                if top_p >= 1.0:
+                    c_above = tl.full((), 0, tl.int32)
+                    bins = tl.arange(0, 256)
+                    for _iter in range(4):
+                        if hi - lo > 1:
+                            span = hi - lo
+                            step = (span + 255) // 256
+                            hist = tl.zeros((256,), dtype=tl.int32)
+                            for s_idx in range(num_splits):
+                                smax_u_i = (
+                                    tl.load(split_max_u + row * num_splits + s_idx)
+                                    .to(tl.uint32)
+                                    .to(tl.int64)
                                 )
-                    pr_th = (c_pr < eff_k) & (m_pr <= p_lim)
-                    lo = tl.where(pr_th, lo, probe_u)
-                    hi = tl.where(pr_th, probe_u, hi)
-                for _iter in range(16):
-                    if hi - lo > 1:
-                        span = hi - lo
-                        p1 = lo + span // 4
-                        p2 = lo + span // 2
-                        p3 = lo + (span * 3) // 4
-                        c1 = tl.full((), 0, tl.int32)
-                        c2 = tl.full((), 0, tl.int32)
-                        c3 = tl.full((), 0, tl.int32)
-                        m1 = tl.full((), 0.0, tl.float32)
-                        m2 = tl.full((), 0.0, tl.float32)
-                        m3 = tl.full((), 0.0, tl.float32)
+                                if smax_u_i > lo:
+                                    _offs_h, ok, _sc_h, uv = _load_scaled_u(
+                                        logits,
+                                        logits_row_stride,
+                                        row,
+                                        s_idx,
+                                        inv_t,
+                                        vocab_size,
+                                        BLOCK_SIZE,
+                                    )
+                                    in_r = ok & (uv > lo) & (uv <= hi)
+                                    b = tl.where(
+                                        in_r, ((hi - uv) // step).to(tl.int32), 0
+                                    )
+                                    hist += tl.histogram(b, 256, mask=in_r)
+                            cum = tl.cumsum(hist, axis=0)
+                            hit = (c_above + cum) >= eff_k
+                            k_hit = tl.min(tl.where(hit, bins, 256), axis=0)
+                            if k_hit == 256:
+                                hi = lo
+                            else:
+                                c_above = c_above + tl.sum(
+                                    tl.where(bins < k_hit, hist, 0), axis=0
+                                )
+                                hi = hi - k_hit.to(tl.int64) * step
+                                lo = tl.maximum(lo, hi - step)
+                else:
+                    probe_t = row_max - 12.0
+                    probe_u = (
+                        _f2u(tl.where(probe_t == 0.0, 0.0, probe_t))
+                        .to(tl.uint32)
+                        .to(tl.int64)
+                    )
+                    if (probe_u > lo) & (probe_u < hi):
+                        c_pr = tl.full((), 0, tl.int32)
+                        m_pr = tl.full((), 0.0, tl.float32)
                         for s_idx in range(num_splits):
                             smax_u_i = (
                                 tl.load(split_max_u + row * num_splits + s_idx)
                                 .to(tl.uint32)
                                 .to(tl.int64)
                             )
-                            if smax_u_i > p1:
-                                offs_p, ok, sc, uv = _load_scaled_u(
+                            if smax_u_i > probe_u:
+                                offs_pr, ok, sc, uv = _load_scaled_u(
                                     logits,
                                     logits_row_stride,
                                     row,
@@ -1049,28 +1053,63 @@ def _watermark_pivot_search_kernel(
                                     vocab_size,
                                     BLOCK_SIZE,
                                 )
-                                a1, a2, a3 = (
-                                    ok & (uv > p1),
-                                    ok & (uv > p2),
-                                    ok & (uv > p3),
+                                ap = ok & (uv > probe_u)
+                                c_pr += tl.sum(ap.to(tl.int32), axis=0)
+                                m_pr += tl.sum(
+                                    tl.where(ap, tl.exp(sc - row_max), 0.0), axis=0
                                 )
-                                c1 += tl.sum(a1.to(tl.int32), axis=0)
-                                c2 += tl.sum(a2.to(tl.int32), axis=0)
-                                c3 += tl.sum(a3.to(tl.int32), axis=0)
-                                if top_p < 1.0:
+                        pr_th = (c_pr < eff_k) & (m_pr <= p_lim)
+                        lo = tl.where(pr_th, lo, probe_u)
+                        hi = tl.where(pr_th, probe_u, hi)
+                    for _iter in range(16):
+                        if hi - lo > 1:
+                            span = hi - lo
+                            p1 = lo + span // 4
+                            p2 = lo + span // 2
+                            p3 = lo + (span * 3) // 4
+                            c1 = tl.full((), 0, tl.int32)
+                            c2 = tl.full((), 0, tl.int32)
+                            c3 = tl.full((), 0, tl.int32)
+                            m1 = tl.full((), 0.0, tl.float32)
+                            m2 = tl.full((), 0.0, tl.float32)
+                            m3 = tl.full((), 0.0, tl.float32)
+                            for s_idx in range(num_splits):
+                                smax_u_i = (
+                                    tl.load(split_max_u + row * num_splits + s_idx)
+                                    .to(tl.uint32)
+                                    .to(tl.int64)
+                                )
+                                if smax_u_i > p1:
+                                    offs_p, ok, sc, uv = _load_scaled_u(
+                                        logits,
+                                        logits_row_stride,
+                                        row,
+                                        s_idx,
+                                        inv_t,
+                                        vocab_size,
+                                        BLOCK_SIZE,
+                                    )
+                                    a1, a2, a3 = (
+                                        ok & (uv > p1),
+                                        ok & (uv > p2),
+                                        ok & (uv > p3),
+                                    )
+                                    c1 += tl.sum(a1.to(tl.int32), axis=0)
+                                    c2 += tl.sum(a2.to(tl.int32), axis=0)
+                                    c3 += tl.sum(a3.to(tl.int32), axis=0)
                                     ev = tl.where(a1, tl.exp(sc - row_max), 0.0)
                                     m1 += tl.sum(ev, axis=0)
                                     m2 += tl.sum(tl.where(a2, ev, 0.0), axis=0)
                                     m3 += tl.sum(tl.where(a3, ev, 0.0), axis=0)
-                        th1 = (c1 < eff_k) & (m1 <= p_lim)
-                        th2 = (c2 < eff_k) & (m2 <= p_lim)
-                        th3 = (c3 < eff_k) & (m3 <= p_lim)
-                        lo = tl.where(th1, lo, p1)
-                        lo = tl.where(th2, lo, p2)
-                        lo = tl.where(th3, lo, p3)
-                        hi = tl.where(th3, p3, hi)
-                        hi = tl.where(th2, p2, hi)
-                        hi = tl.where(th1, p1, hi)
+                            th1 = (c1 < eff_k) & (m1 <= p_lim)
+                            th2 = (c2 < eff_k) & (m2 <= p_lim)
+                            th3 = (c3 < eff_k) & (m3 <= p_lim)
+                            lo = tl.where(th1, lo, p1)
+                            lo = tl.where(th2, lo, p2)
+                            lo = tl.where(th3, lo, p3)
+                            hi = tl.where(th3, p3, hi)
+                            hi = tl.where(th2, p2, hi)
+                            hi = tl.where(th1, p1, hi)
                 tau_u = tl.maximum(hi, base_u)
                 c_s = tl.full((), 0, tl.int32)
                 m_s = tl.full((), 0.0, tl.float32)
@@ -1093,7 +1132,14 @@ def _watermark_pivot_search_kernel(
                         )
                         st, eq = ok & (uv > tau_u), ok & (uv == tau_u)
                         c_s += tl.sum(st.to(tl.int32), axis=0)
-                        m_s += tl.sum(tl.where(st, tl.exp(sc - row_max), 0.0), axis=0)
+                        if APPLY_ENTROPY_GATE:
+                            m_s += tl.sum(
+                                tl.where(st, tl.exp(sc - row_max), 0.0), axis=0
+                            )
+                        elif top_p < 1.0:
+                            m_s += tl.sum(
+                                tl.where(st, tl.exp(sc - row_max), 0.0), axis=0
+                            )
                         e_t += tl.sum(eq.to(tl.int32), axis=0)
                 p_tie = tl.exp(_u2f(tau_u.to(tl.uint32)) - row_max)
                 ratio = tl.minimum(
@@ -1192,6 +1238,7 @@ def _watermark_pivot_select_kernel(
     active,
     wm_any,
     temperatures,
+    split_max_u,
     tau_u_ptr,
     max_tie_ptr,
     row_max_ptr,
@@ -1206,6 +1253,7 @@ def _watermark_pivot_select_kernel(
     DUAL_KEY: tl.constexpr,
     ROWS_PER_CONFIG: tl.constexpr,
     HAS_WM_ANY: tl.constexpr,
+    FORCE_LOGITS: tl.constexpr = True,
 ):
     if HAS_WM_ANY:
         if tl.load(wm_any) == 0:
@@ -1214,6 +1262,13 @@ def _watermark_pivot_select_kernel(
     split = tl.program_id(1)
     out_off = row * num_splits + split
     if tl.load(active + row) != 0:
+        tau_u = tl.load(tau_u_ptr + row).to(tl.uint32).to(tl.int64)
+        if not FORCE_LOGITS:
+            smax_u_i = tl.load(split_max_u + out_off).to(tl.uint32).to(tl.int64)
+            if smax_u_i < tau_u:
+                tl.store(partial_scores + out_off, -float("inf"))
+                tl.store(partial_token_ids + out_off, 0)
+                return
         cfg_row = row // ROWS_PER_CONFIG
         temp = tl.load(temperatures + cfg_row).to(tl.float32)
         inv_t = tl.where(temp > 0.0, 1.0 / temp, 1.0)
@@ -1221,7 +1276,6 @@ def _watermark_pivot_select_kernel(
             logits, logits_row_stride, row, split, inv_t, vocab_size, BLOCK_SIZE
         )
         in_bounds = offs < vocab_size
-        tau_u = tl.load(tau_u_ptr + row).to(tl.uint32).to(tl.int64)
         max_tie = tl.load(max_tie_ptr + row).to(tl.int32)
         row_max = tl.load(row_max_ptr + row).to(tl.float32)
         is_cand = (
@@ -1248,7 +1302,10 @@ def _watermark_pivot_select_kernel(
         )
         tl.store(partial_scores + out_off, local_score)
         tl.store(partial_token_ids + out_off, local_tok.to(tl.int32))
-        tl.store(logits + row * logits_row_stride + offs, -float("inf"), mask=in_bounds)
+        if FORCE_LOGITS:
+            tl.store(
+                logits + row * logits_row_stride + offs, -float("inf"), mask=in_bounds
+            )
     else:
         tl.store(partial_scores + out_off, -float("inf"))
         tl.store(partial_token_ids + out_off, 0)
@@ -2077,6 +2134,7 @@ def force_watermark_tokens_pivot_triton(
         active,
         wm_any_ptr,
         flat_temps,
+        split_max_u,
         tau_u_buf,
         max_tie_buf,
         row_max_buf,
