@@ -10,9 +10,11 @@ the folded checkpoint against the baseline arm's last-step snapshot. A wrong
 head/step/slot offset in the fused ring store shows up as a mismatch; the
 output tensor must be untouched by the mode (bitwise equal).
 
-Tolerance is bf16-bound: production rings store rawk/rawv in conv dtype
-(bf16), so the fold re-quantizes k/v while the baseline snapshot keeps them
-in fp32 registers.
+Production rings store rawk/rawv in the SSM state dtype (fp32 by default),
+so the fold replays the kernel's fp32 conv outputs. BF16 rings (under
+--mamba-ssm-dtype bfloat16 or SGLANG_OPT_KDA_REPLAYSSM_CONV_DTYPE_RECORDS)
+re-quantize k/v, while the baseline snapshot keeps them in fp32 registers; the
+tolerance is dtype-specific.
 """
 
 from types import SimpleNamespace
@@ -73,6 +75,7 @@ def _run(
     ring_rows=None,
     rings=None,
     ring_count=None,
+    ring_dtype=torch.float32,
 ):
     """One verify step; the last ``pad`` requests are CUDA-graph padding (state
     slot -1). The ring arm writes the given rings, or new zeroed ones of
@@ -153,8 +156,8 @@ def _run(
             num_slots if ring_rows is None else int(ring_rows.max()) + 1
         )
         rings = dict(
-            rawv=torch.zeros(rows, H, L, K, device=DEV, dtype=torch.bfloat16),
-            rawk=torch.zeros(rows, H, L, K, device=DEV, dtype=torch.bfloat16),
+            rawv=torch.zeros(rows, H, L, K, device=DEV, dtype=ring_dtype),
+            rawk=torch.zeros(rows, H, L, K, device=DEV, dtype=ring_dtype),
             gring=torch.zeros(rows, H, L, K, device=DEV, dtype=torch.float32),
             betar=torch.zeros(rows, H, L, device=DEV, dtype=torch.float32),
         )
@@ -204,10 +207,14 @@ def _request_sub_pool_rings(backing, *, rows, H, num_spec, layer):
 @pytest.mark.parametrize(
     "N,H,num_spec", [(4, 2, 4), (1, 12, 5), (16, 2, 8)], ids=["small", "k3ish", "wide"]
 )
-def test_cutedsl_ring_fold_parity(N, H, num_spec):
+@pytest.mark.parametrize("ring_dtype", [torch.float32, torch.bfloat16])
+def test_cutedsl_ring_fold_parity(N, H, num_spec, ring_dtype):
     seed = 0
     out_base, base = _run("baseline", N=N, H=H, num_spec=num_spec, seed=seed)
-    out_ring, ring = _run("ring", N=N, H=H, num_spec=num_spec, seed=seed)
+    out_ring, ring = _run(
+        "ring", N=N, H=H, num_spec=num_spec, seed=seed, ring_dtype=ring_dtype
+    )
+    assert ring["rawv"].dtype == ring["rawk"].dtype == ring_dtype
 
     torch.testing.assert_close(out_ring, out_base, rtol=0, atol=0)
 
@@ -233,7 +240,10 @@ def test_cutedsl_ring_fold_parity(N, H, num_spec):
         rel = (
             (fold - base_state).abs().max() / base_state.abs().max().clamp_min(1e-6)
         ).item()
-        assert rel < 2e-2, f"req={j}: rel={rel:.3e}"
+        # fp32 rings hold the kernel's fp32 k/v: only the fold's own
+        # arithmetic differs from the in-kernel recurrence.
+        tol = 1e-4 if ring_dtype == torch.float32 else 2e-2
+        assert rel < tol, f"req={j}: rel={rel:.3e}"
 
 
 @pytest.mark.parametrize("N", [4, 32], ids=["small-grid", "large-grid"])

@@ -63,7 +63,10 @@ from sglang.kernels.ops.quantization.fp8_kernel import (
     is_fp8_fnuz,
     saturate_to_fp8_range,
 )
-from sglang.srt.configs.mamba_utils import BaseLinearStateParams
+from sglang.srt.configs.mamba_utils import (
+    BaseLinearStateParams,
+    kda_replayssm_record_dtype,
+)
 from sglang.srt.constants import GPU_MEMORY_TYPE_KV_CACHE
 from sglang.srt.environ import envs
 from sglang.srt.layers.attention.dsa.utils import aiter_can_use_preshuffle_paged_mqa
@@ -975,14 +978,19 @@ class MambaPool:
                             raise ValueError(
                                 f"spec-verify ring too small: {L} < {min_ring_len}"
                             )
+                    # The commit refolds the checkpoint from these raw v/k, so
+                    # they follow the SSM dtype unless the opt-in narrows them.
+                    raw_dtype = kda_replayssm_record_dtype(
+                        conv_dtype=conv_dtype, ssm_dtype=ssm_dtype
+                    )
                     replayssm_rawv = torch.zeros(
                         size=(num_mamba_layers, num_slots, hv, record_len, v_dim),
-                        dtype=conv_dtype,
+                        dtype=raw_dtype,
                         device=device,
                     )
                     replayssm_rawk = torch.zeros(
                         size=(num_mamba_layers, num_slots, h_k, record_len, k_dim),
-                        dtype=conv_dtype,
+                        dtype=raw_dtype,
                         device=device,
                     )
                     replayssm_beta = torch.zeros(
@@ -1205,7 +1213,9 @@ class MambaPool:
                 logger.info(
                     f"GDN ReplaySSM ring buffers allocated "
                     f"(record_len={record_len}, fold={self.replayssm_spec_fold}, "
-                    f"slots={num_slots}, request_ring={self.replayssm_request_ring}): "
+                    f"slots={num_slots}, request_ring={self.replayssm_request_ring}, "
+                    f"dk_dtype={ring_dtype}, "
+                    f"raw_dtype={replayssm_rawv.dtype if replayssm_rawv is not None else None}): "
                     f"d={get_tensor_size_bytes(replayssm_d) / GB if replayssm_d is not None else 0.0:.3f}GB, "
                     f"k={get_tensor_size_bytes(replayssm_k) / GB if replayssm_k is not None else 0.0:.3f}GB, "
                     f"g={get_tensor_size_bytes(replayssm_g) / GB:.3f}GB "
