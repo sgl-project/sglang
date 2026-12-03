@@ -267,6 +267,9 @@ class StorageOperation:
         self.stats_requested_tokens = 0
         # Absolute token offset at which this storage-prefetched span starts.
         self.storage_start = 0
+        # Monotonic; read by the scheduler thread in _drain_backup to time the
+        # enqueue-to-ack span of L2->L3 writes.
+        self.enqueue_time = time.perf_counter()
 
         self.id = StorageOperation.counter
         StorageOperation.counter += 1
@@ -366,6 +369,9 @@ def check_dcp_l3_extra_pool(entry: Any, anchor: Any) -> None:
 
 
 class HiCacheController:
+    # Default for controllers built without __init__ (unit tests read backup_skip).
+    storage_backend = None
+
     def __init__(
         self,
         token_to_kv_pool_allocator: BaseTokenToKVPoolAllocator,
@@ -460,6 +466,7 @@ class HiCacheController:
         # write D2H behind in-flight forwards (see start_loading, start_writing).
         self.load_fence_stream = None
         self.write_fence_stream = None
+        self.forward_on_fence_stream = False
         self.ack_write_queue: List[HiCacheAck] = []
 
         self.l2_transfer_engine = L2TransferEngine(io_backend)
@@ -804,6 +811,7 @@ class HiCacheController:
                 in [
                     "hf3fs",
                     "mooncake",
+                    "kvcr",
                     "npu_memcache",
                     "eic",
                     "nixl",
@@ -897,6 +905,10 @@ class HiCacheController:
 
     @property
     def backup_skip(self) -> bool:
+        # A rank-local store keeps every rank's copy, even of replicated KV.
+        backend = self.storage_backend
+        if backend is not None and backend.requires_rank_local_backup is True:
+            return False
         return not self.storage_config.is_storage_writer
 
     def _generate_storage_config(

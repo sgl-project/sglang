@@ -59,6 +59,7 @@ from sglang.multimodal_gen.runtime.loader.component_loaders.scheduler_loader imp
     SchedulerLoader,
 )
 from sglang.multimodal_gen.runtime.loader.utils import get_param_names_mapping
+from sglang.multimodal_gen.runtime.managers.forward_context import get_forward_context
 from sglang.multimodal_gen.runtime.models.dits.cosmos3video import (
     Cosmos3OmniTransformer,
     DomainAwareLinear,
@@ -70,6 +71,9 @@ from sglang.multimodal_gen.runtime.models.dits.cosmos3video import (
     shard_sequence,
 )
 from sglang.multimodal_gen.runtime.pipelines_core.schedule_batch import Req
+from sglang.multimodal_gen.runtime.pipelines_core.stages.base import (
+    StageParallelismType,
+)
 from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.cosmos3 import (
     Cosmos3DecodingStage,
     Cosmos3DenoisingStage,
@@ -1332,7 +1336,7 @@ class _FrameVAE(torch.nn.Module):
 
 
 class _RecordingStream:
-    def __init__(self, save_file_path, batch, finish_frames=None):
+    def __init__(self, save_file_path, batch, finish_frames=None, use_nvenc=False):
         self.save_file_path = save_file_path
         self.finish_frames = finish_frames
         self.frames = []
@@ -1370,6 +1374,10 @@ class TestCosmos3EncodeWhileDecoding(unittest.TestCase):
             ),
             extra={},
             sampling_params=Cosmos3SamplingParams(prompt="a robot"),
+            fps=24,
+            num_frames=5,
+            output_compression=None,
+            x264_preset=None,
             action_latents=None,
             audio_latents=None,
             use_guardrails=None,
@@ -1409,14 +1417,47 @@ class TestCosmos3EncodeWhileDecoding(unittest.TestCase):
             torch.equal(torch.cat(streams[0].frames, dim=2), reference.output)
         )
 
+    def test_failed_streamed_encode_keeps_decoded_frames_unchanged(self):
+        """A failed encoder must not cause the fallback to normalize frames twice."""
+
+        class SharedFrameVAE(_FrameVAE):
+            def decode(self, z, on_frames=None):
+                out = torch.tanh(3 * z[:, :3])
+                if on_frames is not None:
+                    on_frames(out)
+                return out
+
+        reference_stage = self._stage()
+        reference_stage.vae = SharedFrameVAE()
+        with mock.patch(
+            f"{_COSMOS3_STAGES}.streamed_video_output_path", return_value=None
+        ):
+            reference = reference_stage.forward(self._batch(), types.SimpleNamespace())
+
+        stage = self._stage()
+        stage.vae = SharedFrameVAE()
+        encoder = mock.Mock()
+        encoder.close.side_effect = OSError("encoder could not finish")
+        with (
+            mock.patch(
+                f"{_COSMOS3_STAGES}.streamed_video_output_path",
+                return_value="/tmp/cosmos3.mp4",
+            ),
+            mock.patch(
+                "sglang.multimodal_gen.runtime.entrypoints.utils.CudaVideoEncoder.open",
+                return_value=encoder,
+            ),
+        ):
+            actual = stage.forward(self._batch(), types.SimpleNamespace())
+
+        encoder.write.assert_called_once()
+        self.assertIsNone(actual.output_file_paths)
+        torch.testing.assert_close(actual.output, reference.output)
+
     def test_outputs_that_need_the_frames_are_not_streamed(self):
         stage = self._stage()
         cases = {
             "guardrails": (dict(_guardrails=True), {}),
-            "audio": (
-                dict(sound_tokenizer=object()),
-                dict(audio_latents=torch.zeros(1)),
-            ),
             "action": ({}, dict(action_latents=torch.zeros(1, 2, 3))),
             "transfer": ({}, dict(extra={"transfer_plan": {"total_frames": 5}})),
         }
@@ -1436,6 +1477,166 @@ class TestCosmos3EncodeWhileDecoding(unittest.TestCase):
                             self._batch(**batch_fields), types.SimpleNamespace()
                         )
                     )
+
+    def test_audio_nvenc_streams_and_mixes_audio_into_mp4(self):
+        stage = self._stage()
+        sound_tokenizer = mock.Mock(sample_rate=24000)
+        sound_tokenizer.decode.return_value = torch.ones(1, 2, 1000)
+        stage.sound_tokenizer = sound_tokenizer
+        stage.use_declared_component = lambda module, **_kwargs: contextlib.nullcontext(
+            module
+        )
+        batch = self._batch(audio_latents=torch.zeros(1, 2, 8))
+        with (
+            mock.patch(
+                f"{_COSMOS3_STAGES}.streamed_video_output_path",
+                return_value="/tmp/cosmos3_audio.mp4",
+            ),
+            mock.patch(
+                "sglang.multimodal_gen.runtime.postprocess.nvenc_video_encoder."
+                "supports_nvenc",
+                return_value=False,
+            ) as supports,
+            mock.patch.dict("os.environ", {"SGLANG_USE_NVENC": "1"}),
+        ):
+            self.assertIsNone(
+                stage._encode_while_decoding(batch, types.SimpleNamespace())
+            )
+            supports.return_value = True
+            self.assertTrue(
+                stage._encode_while_decoding(batch, types.SimpleNamespace())._use_nvenc
+            )
+        with (
+            mock.patch.dict("os.environ", {"SGLANG_USE_NVENC": "0"}),
+            mock.patch(
+                f"{_COSMOS3_STAGES}.streamed_video_output_path",
+                return_value="/tmp/cosmos3_audio.mp4",
+            ),
+        ):
+            self.assertIsNone(
+                stage._encode_while_decoding(batch, types.SimpleNamespace())
+            )
+
+        streams = []
+
+        def open_stream(*args, **kwargs):
+            streams.append(_RecordingStream(*args, **kwargs))
+            return streams[-1]
+
+        with (
+            mock.patch.dict("os.environ", {"SGLANG_USE_NVENC": "1"}),
+            mock.patch(
+                "sglang.multimodal_gen.runtime.postprocess.nvenc_video_encoder."
+                "supports_nvenc",
+                return_value=True,
+            ),
+            mock.patch(
+                f"{_COSMOS3_STAGES}.streamed_video_output_path",
+                return_value="/tmp/cosmos3_audio.mp4",
+            ),
+            mock.patch(
+                f"{_COSMOS3_STAGES}.EncodeWhileDecoding", side_effect=open_stream
+            ),
+            mock.patch(
+                "sglang.multimodal_gen.runtime.entrypoints.utils."
+                "_maybe_mux_audio_into_mp4"
+            ) as mux,
+        ):
+            output = stage.forward(batch, types.SimpleNamespace())
+        self.assertEqual(output.output_file_paths, ["/tmp/cosmos3_audio.mp4"])
+        self.assertEqual(len(streams[0].frames), 5)
+        self.assertEqual(output.audio_sample_rate, 24000)
+        torch.testing.assert_close(output.audio, torch.ones(1, 2, 1000))
+        self.assertEqual(
+            mux.call_args.kwargs["save_file_path"], "/tmp/cosmos3_audio.mp4"
+        )
+        self.assertEqual(len(mux.call_args.kwargs["frames"]), 5)
+        self.assertEqual(mux.call_args.kwargs["audio_sample_rate"], 24000)
+
+        with (
+            mock.patch.dict("os.environ", {"SGLANG_USE_NVENC": "0"}),
+            mock.patch(
+                f"{_COSMOS3_STAGES}.streamed_video_output_path",
+                return_value="/tmp/cosmos3_audio.mp4",
+            ),
+            mock.patch(
+                "sglang.multimodal_gen.runtime.entrypoints.utils."
+                "_maybe_mux_audio_into_mp4"
+            ) as cpu_mux,
+        ):
+            cpu_output = stage.forward(batch, types.SimpleNamespace())
+        self.assertIsNone(cpu_output.output_file_paths)
+        self.assertIsNotNone(cpu_output.output)
+        torch.testing.assert_close(cpu_output.audio, output.audio)
+        cpu_mux.assert_not_called()
+
+    def test_nvenc_and_cpu_encoders_use_the_streamed_decode(self):
+        """Select NVENC when possible, while preserving CPU overlap as fallback."""
+        stage = self._stage()
+        batch = self._batch(
+            save_output=True,
+            return_file_paths_only=True,
+            return_raw_frames=False,
+            enable_frame_interpolation=False,
+            enable_upscaling=False,
+            output_file_path=lambda *_args: "/tmp/cosmos3.mp4",
+            fps=24,
+            num_frames=5,
+            output_compression=None,
+            x264_preset=None,
+        )
+        server_args = types.SimpleNamespace(
+            pipeline_config=Cosmos3Config(), enable_torch_compile=False
+        )
+        with (
+            mock.patch.dict("os.environ", {"SGLANG_USE_NVENC": "1"}),
+            mock.patch(
+                "sglang.multimodal_gen.runtime.postprocess.nvenc_video_encoder."
+                "NvencVideoEncoder.open"
+            ) as nvenc_open,
+            mock.patch(
+                "sglang.multimodal_gen.runtime.entrypoints.utils.CudaVideoEncoder.open"
+            ) as cpu_open,
+        ):
+            frames = torch.zeros(3, 1, 6, 8)
+            stream = stage._encode_while_decoding(batch, server_args)
+            self.assertIsNotNone(stream)
+            self.assertIs(stream._open(frames), nvenc_open.return_value)
+            nvenc_open.assert_called_once()
+            self.assertGreater(nvenc_open.call_args.kwargs["max_queued_frames"], 0)
+            cpu_open.assert_not_called()
+
+            nvenc_open.return_value = None
+            stream = stage._encode_while_decoding(batch, server_args)
+            self.assertIs(stream._open(frames), cpu_open.return_value)
+            cpu_open.assert_called_once()
+
+
+class TestCosmos3DecodeRanks(unittest.TestCase):
+    def test_cfg_parallel_decodes_on_the_main_rank_unless_the_vae_shards(self):
+        """The other CFG rank holds the same latents and its decode is dropped."""
+        decoding = "sglang.multimodal_gen.runtime.pipelines_core.stages.decoding"
+        stage = Cosmos3DecodingStage.__new__(Cosmos3DecodingStage)
+        cases = (
+            (False, False, StageParallelismType.REPLICATED),
+            (True, False, StageParallelismType.MAIN_RANK_ONLY),
+            (True, True, StageParallelismType.REPLICATED),
+        )
+        for cfg_parallel, sharded_decode, expected in cases:
+            stage.vae = types.SimpleNamespace(use_parallel_decode=sharded_decode)
+            server_args = types.SimpleNamespace(enable_cfg_parallel=cfg_parallel)
+            with (
+                mock.patch(
+                    f"{decoding}.get_global_server_args", return_value=server_args
+                ),
+                mock.patch(
+                    f"{decoding}.model_parallel_is_initialized", return_value=True
+                ),
+                mock.patch(
+                    f"{decoding}.get_decode_parallel_world_size", return_value=2
+                ),
+            ):
+                self.assertEqual(stage.parallelism_type, expected)
 
 
 class TestCosmos3DecodeFastPath(unittest.TestCase):
@@ -2400,6 +2601,35 @@ class TestCosmos3BatchedActionStages(unittest.TestCase):
         self.assertEqual(tuple(input_ids.shape), (2, 16))
         self.assertEqual(tuple(attention_mask.shape), (2, 16))
         self.assertEqual(seq_len, 4)
+
+    def test_transformer_context_carries_the_request(self):
+        """Quality-gated paths read the request from the transformer's forward
+        context; the stage must not keep the request once its loop ends."""
+        stage = Cosmos3DenoisingStage.__new__(Cosmos3DenoisingStage)
+        stage._request_batch = None
+        stage._extra_transformer_kwargs = {}
+        stage._share_vision_temporal_positions = True
+        seen = []
+
+        def fake_transformer(**kwargs):
+            seen.append(get_forward_context().forward_batch)
+            return kwargs["hidden_states"]
+
+        stage.transformer = fake_transformer
+        batch = types.SimpleNamespace(
+            sampling_params=types.SimpleNamespace(quality="lossless")
+        )
+        with stage._bind_request(batch):
+            stage._run_transformer(
+                latents=torch.zeros(1),
+                timestep=torch.ones(1),
+                text_ids=torch.ones(1, 4, dtype=torch.long),
+                text_mask=torch.ones(1, 4, dtype=torch.long),
+                video_shape=(1, 1, 1),
+                fps=20.0,
+            )
+        self.assertEqual(seen, [batch])
+        self.assertIsNone(stage._request_batch)
 
     def test_cfg_duplicates_batched_timesteps(self):
         stage = Cosmos3DenoisingStage.__new__(Cosmos3DenoisingStage)
