@@ -41,9 +41,12 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 
-_LOGITS_REQ_TENSOR_FIELDS = ("next_token_logits",)
-_LOGITS_TOKEN_TENSOR_FIELDS = ("hidden_states", "last_hidden_states", "full_logits")
-_LOGITS_TENSOR_FIELDS = _LOGITS_REQ_TENSOR_FIELDS + _LOGITS_TOKEN_TENSOR_FIELDS
+_LOGITS_TENSOR_FIELDS = (
+    "next_token_logits",
+    "hidden_states",
+    "last_hidden_states",
+    "full_logits",
+)
 
 
 class BreakableXPUGraphBackend(BreakableCudaGraphBackend):
@@ -67,6 +70,7 @@ class BreakableXPUGraphBackend(BreakableCudaGraphBackend):
             debug_eager=debug_eager,
             enable_hicache_event_capture=enable_hicache_event_capture,
         )
+        self._logits_field_row_scales: dict[str, int] = {}
         init_xpu_graph_runtime(self)
 
     def build_deduped_cuda_graph(self):
@@ -109,35 +113,43 @@ class BreakableXPUGraphBackend(BreakableCudaGraphBackend):
         )
 
         init_xpu_graph_runtime(self)
+        self._logits_field_row_scales.clear()
         with super().capture_session(stream):
             yield
 
     def _output_rows(self, output: Any, cap: int) -> int:
         if isinstance(output, LogitsProcessorOutput):
-            for field in _LOGITS_TOKEN_TENSOR_FIELDS + _LOGITS_REQ_TENSOR_FIELDS:
-                tensor = getattr(output, field)
-                if torch.is_tensor(tensor):
-                    return tensor.shape[0]
+            # Decode/speculative runners key shape_key.size by batch size (or
+            # ragged token count); return ``cap`` directly so per-field row
+            # scales recorded in ``_alloc_full_buffer`` scale ``cap`` uniformly
+            # across TARGET_VERIFY (logits = bs * K) and DRAFT_EXTEND (logits = bs).
             return cap
         return super()._output_rows(output, cap)
 
     def _logits_field_rows(self, field: str, size: int) -> int:
-        if field in _LOGITS_REQ_TENSOR_FIELDS:
-            return size
-        req_width = getattr(self._cuda_graph_runner, "captured_req_width", 1) or 1
-        return size * req_width if req_width > 1 else size
+        scale = self._logits_field_row_scales.get(field, 1)
+        return size * scale
 
     def _alloc_full_buffer(self, output: Any, size: int) -> Any:
         if isinstance(output, LogitsProcessorOutput):
             runner_buffers = getattr(self._cuda_graph_runner, "buffers", None)
             shared_logits = getattr(runner_buffers, "next_token_logits_buffer", None)
+            self._logits_field_row_scales = {}
             fields: dict[str, Any] = {}
             for field in _LOGITS_TENSOR_FIELDS:
                 tensor = getattr(output, field)
                 if not torch.is_tensor(tensor):
                     fields[field] = None
                     continue
-                rows = max(self._logits_field_rows(field, size), tensor.shape[0])
+                scale = (
+                    tensor.shape[0] // size
+                    if size > 0
+                    and tensor.shape[0] >= size
+                    and tensor.shape[0] % size == 0
+                    else 1
+                )
+                self._logits_field_row_scales[field] = scale
+                rows = max(size * scale, tensor.shape[0])
                 if (
                     field == "next_token_logits"
                     and torch.is_tensor(shared_logits)
@@ -202,6 +214,7 @@ class BreakableXPUGraphBackend(BreakableCudaGraphBackend):
                     breakable_graph._segments.clear()
                 if hasattr(breakable_graph, "_break_fns"):
                     breakable_graph._break_fns.clear()
+            self._logits_field_row_scales.clear()
             super().cleanup()
         finally:
             unregister_graph_scratchpad_owner(self)

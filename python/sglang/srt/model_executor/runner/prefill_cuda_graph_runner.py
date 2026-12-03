@@ -407,6 +407,7 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
     _qwen_bcg_hc_sidechannel = False
     _qwen_bcg_mtp_draft = False
     _full_cg_raw_num_tokens_gpu: Optional[torch.Tensor] = None
+    _full_cg_row_indices_gpu: Optional[torch.Tensor] = None
     _backend_can_run_prefill_cuda_graph = None
     # The backend's batch-dependent check, judged from a ScheduleBatch for the DP vote.
     _backend_vote_prefill_cuda_graph = None
