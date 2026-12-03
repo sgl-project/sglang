@@ -8,9 +8,12 @@ use dynamo_protocols::types::{ChatCompletionRequestMessage, CreateChatCompletion
 use dynamo_renderer::RenderedPrompt;
 use serde_json::{Value, json};
 
-use super::models::{continues_final_message, function_dump, split_continuation};
+use super::models::{
+    continues_final_message, function_dump, function_dump_unhoisted, split_continuation,
+};
 use super::{
-    ChatFormatter, TemplateArgsRequest, TemplateError, requested_effort, requested_thinking,
+    ChatFormatter, RenderError, TemplateArgsRequest, TemplateError, requested_effort,
+    requested_thinking,
 };
 use crate::py::pydantic_bool;
 
@@ -107,7 +110,7 @@ fn jinja_tools(body: &Value) -> Option<Value> {
     (!tools.is_empty()).then_some(Value::Array(tools))
 }
 
-/// `Tool.model_dump()`, after `_validate_request` normalizes the schema types.
+/// `Tool.model_dump()`, after `_validate_request` rewrites the schema.
 /// `Tool._serialize` drops an unset `defer_loading`, null included.
 fn tool_model_dump(tool: &Value) -> Option<Value> {
     let defer = match &tool["defer_loading"] {
@@ -118,7 +121,13 @@ fn tool_model_dump(tool: &Value) -> Option<Value> {
         .get("type")
         .cloned()
         .unwrap_or_else(|| "function".into());
-    let mut dump = json!({"type": kind, "function": function_dump(tool).ok()?});
+    // Where only Python can tell what the hoist does, a best effort leaves the
+    // schema's `$defs` where they are.
+    let function = match function_dump(tool) {
+        Err(RenderError::Declined(_)) => function_dump_unhoisted(tool).ok()?,
+        function => function.ok()?,
+    };
+    let mut dump = json!({"type": kind, "function": function});
     if let Some(defer) = defer {
         dump["defer_loading"] = defer.into();
     }

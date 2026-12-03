@@ -1994,6 +1994,95 @@
       }
     },
     {
+      "name": "tools_buried_defs",
+      "endpoint": "chat",
+      "lower_only": true,
+      "request": {
+        "model": "moonshotai/Kimi-K3",
+        "messages": [{"role": "user", "content": "hi"}],
+        "tools": [
+          {
+            "type": "function",
+            "function": {
+              "name": "buried",
+              "parameters": {
+                "type": "object",
+                "properties": {"x": {"$defs": {"A": {"type": "string"}}, "$ref": "#/$defs/A"}},
+                "required": ["x"]
+              }
+            }
+          },
+          {
+            "type": "function",
+            "function": {
+              "name": "order",
+              "description": "Place an order.",
+              "parameters": {
+                "type": "object",
+                "properties": {
+                  "order": {
+                    "$defs": {
+                      "Item": {
+                        "type": "object",
+                        "properties": {"sku": {"type": "string"}, "qty": {"type": "integer"}},
+                        "required": ["sku"]
+                      },
+                      "Unused": {"type": "number"}
+                    },
+                    "type": "object",
+                    "properties": {"items": {"type": "array", "items": {"$ref": "#/$defs/Item"}}}
+                  },
+                  "note": {
+                    "anyOf": [{"definitions": {"Text": {"type": "string"}}}, {"$ref": "#/definitions/Text"}]
+                  }
+                },
+                "required": ["order"]
+              }
+            }
+          }
+        ]
+      },
+      "generate": {
+        "input_ids": [
+          163587, 2778, 6244, 878, 14062, 1, 1798, 878, 20960, 120083, 677, 1, 163589, 2, 30391,
+          198, 12214, 554, 276, 2878, 7697, 11, 11880, 306, 11419, 11438, 1481, 3251, 5534, 198,
+          81103, 3879, 22849, 1152, 7471, 17197, 1629, 3923, 24453, 22849, 3, 62760, 22849, 32,
+          22849, 2217, 7471, 2033, 60336, 2020, 27129, 22849, 87, 22849, 3, 62760, 22849, 32, 22849,
+          2217, 7471, 2033, 60336, 2020, 3, 2113, 7471, 2, 28443, 62760, 18791, 60336, 2020, 20331,
+          46890, 87, 131917, 2217, 7471, 3721, 60336, 2020, 2217, 7471, 3879, 69622, 3879, 22849,
+          11031, 7471, 19963, 519, 2956, 13, 3923, 1152, 7471, 2498, 3923, 24453, 22849, 3, 62760,
+          22849, 2523, 22849, 27129, 22849, 85686, 22849, 2217, 7471, 28641, 60027, 79885, 22849,
+          2217, 7471, 2033, 60336, 2020, 20331, 46890, 79885, 131917, 2217, 7471, 3721, 60336, 2020,
+          68474, 22849, 2520, 22849, 2217, 7471, 2033, 60336, 2020, 27129, 22849, 14950, 22849,
+          1887, 3384, 76350, 68474, 22849, 2520, 22849, 2217, 7471, 2033, 60336, 72861, 3, 2113,
+          7471, 114358, 68474, 127596, 16934, 24216, 2020, 2498, 22849, 3, 62760, 22849, 2523,
+          22849, 27129, 22849, 85686, 22849, 2217, 7471, 28641, 60027, 79885, 22849, 2217, 7471,
+          2033, 60336, 2020, 20331, 46890, 79885, 131917, 2217, 7471, 3721, 60027, 82393, 22849,
+          2217, 7471, 10006, 60336, 2020, 27129, 22849, 7989, 22849, 7989, 22849, 3, 2113, 7471, 2,
+          28443, 62760, 14, 2523, 60027, 2217, 7471, 4392, 60336, 2020, 2217, 7471, 3721, 60336,
+          2020, 20331, 46890, 2498, 131917, 2217, 7471, 3721, 60336, 2020, 2217, 7471, 3879, 16934,
+          1641, 3251, 163588, 2778, 163589, 163586, 163587, 2778, 6244, 878, 14062, 1, 1798, 878,
+          130400, 59991, 470, 1, 163589, 63, 130400, 123074, 470, 63, 28560, 418, 1632, 2455, 308,
+          2704, 306, 651, 9545, 8491, 347, 2976, 3411, 276, 4503, 8491, 904, 9141, 4661, 3867, 1268,
+          1332, 5713, 1268, 50004, 5713, 1268, 19421, 5713, 316, 1268, 5354, 16518, 10048, 276,
+          2403, 387, 42070, 472, 1268, 130400, 123074, 470, 105281, 11369, 163588, 2778, 163589,
+          163586, 163587, 2778, 6244, 878, 2482, 1, 163589, 9663, 163588, 2778, 163589, 163586,
+          163587, 2778, 6244, 878, 69702, 1, 163589, 163587, 39964, 163589
+        ],
+        "sampling_params": {
+          "stop": ["<|close|>tools<|sep|>"],
+          "structural_tag": "{\"type\": \"structural_tag\", \"format\": {\"type\": \"triggered_tags\", \"triggers\": [\"<|open|>tools<|sep|>\"], \"tags\": [{\"type\": \"tag\", \"begin\": \"<|open|>tools<|sep|>\", \"content\": {\"type\": \"tags_with_separator\", \"tags\": [{\"type\": \"tag\", \"begin\": \"<|open|>call tool=\\\"buried\\\" index=\\\"\", \"content\": {\"type\": \"sequence\", \"elements\": [{\"type\": \"regex\", \"pattern\": \"[1-9][0-9]*\"}, {\"type\": \"const_string\", \"value\": \"\\\"<|sep|>\"}, {\"type\": \"sequence\", \"elements\": [{\"type\": \"sequence\", \"elements\": [{\"type\": \"tag\", \"begin\": \"<|open|>argument key=\\\"x\\\" type=\\\"string\\\"<|sep|>\", \"content\": {\"type\": \"sequence\", \"elements\": [{\"type\": \"exclude_token\", \"exclude_tokens\": []}, {\"type\": \"any_tokens\", \"exclude_tokens\": [], \"max_tokens\": null}]}, \"end\": {\"type\": \"token\", \"token\": \"<|close|>\"}}, {\"type\": \"const_string\", \"value\": \"argument<|sep|>\"}]}, {\"type\": \"any_text\", \"excludes\": [\"<|open|>call\", \"<|close|>call<|sep|>\"], \"max_tokens\": null, \"max_chars\": null}]}]}, \"end\": \"<|close|>call<|sep|>\"}, {\"type\": \"tag\", \"begin\": \"<|open|>call tool=\\\"order\\\" index=\\\"\", \"content\": {\"type\": \"sequence\", \"elements\": [{\"type\": \"regex\", \"pattern\": \"[1-9][0-9]*\"}, {\"type\": \"const_string\", \"value\": \"\\\"<|sep|>\"}, {\"type\": \"sequence\", \"elements\": [{\"type\": \"sequence\", \"elements\": [{\"type\": \"tag\", \"begin\": \"<|open|>argument key=\\\"order\\\" type=\\\"object\\\"<|sep|>\", \"content\": {\"type\": \"sequence\", \"elements\": [{\"type\": \"exclude_token\", \"exclude_tokens\": []}, {\"type\": \"any_tokens\", \"exclude_tokens\": [], \"max_tokens\": null}]}, \"end\": {\"type\": \"token\", \"token\": \"<|close|>\"}}, {\"type\": \"const_string\", \"value\": \"argument<|sep|>\"}]}, {\"type\": \"any_text\", \"excludes\": [\"<|open|>call\", \"<|close|>call<|sep|>\"], \"max_tokens\": null, \"max_chars\": null}]}]}, \"end\": \"<|close|>call<|sep|>\"}], \"separator\": \"\", \"at_least_one\": true, \"stop_after_first\": false}, \"end\": \"<|close|>tools<|sep|>\"}], \"at_least_one\": false, \"stop_after_first\": false, \"excludes\": [\"<|open|>call\"]}}"
+        },
+        "return_logprob": false,
+        "logprob_start_len": -1,
+        "top_logprobs_num": 0,
+        "return_sampling_mask": false,
+        "return_text_in_logprobs": true,
+        "modalities": [],
+        "require_reasoning": true
+      }
+    },
+    {
       "name": "tools_required",
       "endpoint": "chat",
       "lower_only": true,

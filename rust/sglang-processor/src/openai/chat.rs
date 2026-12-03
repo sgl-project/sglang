@@ -25,7 +25,7 @@ use super::wire::{
 use super::{OpenAiHeaders, OpenAiSettings, OpenAiTokenizer, Unsupported};
 use crate::think::{ReasoningDefault, ReasoningOptions, ThinkConfig, ThinkDetector, think_config};
 use crate::tool_call::{ToolCallItem, ToolDetector, tool_call_id, tool_detector};
-use tools::{ToolChoice, request_tools, tool_call_constraint};
+use tools::{ToolChoice, hoisted_definitions, request_tools, tool_call_constraint};
 
 #[cfg(feature = "render")]
 mod deepseek;
@@ -494,7 +494,13 @@ pub fn lower_chat(
     {
         return Err(Unsupported("tool_grammar"));
     }
-    let tool_definitions = raw.get("tools").and_then(Value::as_array).cloned();
+    // The tool parser and its tags read the schemas `_validate_request` hoists;
+    // `render` hoists its own from `original`.
+    let tool_definitions = raw
+        .get("tools")
+        .and_then(Value::as_array)
+        .map(|tools| hoisted_definitions(tools))
+        .transpose()?;
     let tool_parsing = match (tool_call_parser, parses_tools, &tool_definitions) {
         (Some(parser), true, Some(definitions)) if deepseek.is_none() => {
             tool_detector(parser, definitions).ok_or(Unsupported("tool_parser"))?;
