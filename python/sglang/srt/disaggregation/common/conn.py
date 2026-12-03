@@ -2953,6 +2953,15 @@ class CommonKVSender(BaseKVSender):
             return
         self.kv_mgr.record_failure(self.bootstrap_room, ABORT_REASON_REQUEST)
         self.kv_mgr.update_status(self.bootstrap_room, KVPoll.Failed)
+        if self.kv_mgr.deferred_bootstrap is None:
+            # clear() drops the decode targets without telling decode, which would
+            # then hold its preallocated KV until the client gives up.
+            self.kv_mgr.send_kv_status_message(
+                targets=self.kv_mgr._room_notify_targets(self.bootstrap_room),
+                bootstrap_room=self.bootstrap_room,
+                status=KVPoll.Failed,
+                failure_reason="Aborted by AbortReq.",
+            )
         self.conclude_state = KVPoll.Failed
         # Some abort paths release the request without ever clearing the
         # sender: retire its sends here, or the record outlives the room.
