@@ -60,8 +60,7 @@ class TestPeekLpmRegistration(CustomTestCase):
         self.assertIn("sglang[peek]", str(ctx.exception))
 
     def test_disabled_cache_degrades_to_fcfs_without_peek(self):
-        # Like lpm, peek-lpm needs a prefix cache; without one it is FCFS and
-        # builds no pending tree, so it must not require peek either.
+        # With no prefix cache peek-lpm is FCFS: no pending tree, no peek-kv.
         with patch.object(pending_tree_mod, "_PendingTree", None):
             sp = _policy("peek-lpm", RadixCache.create_simulated(disable=True))
         self.assertIsNone(sp.pending_tree)
@@ -70,8 +69,8 @@ class TestPeekLpmRegistration(CustomTestCase):
 @unittest.skipUnless(_HAS_PEEK, "peek extra not installed")
 class TestPendingQueueTree(CustomTestCase):
     def test_unrepresentable_request_is_matched_not_raised(self):
-        # A token id outside [0, 2^32) must not raise in the scheduler: the
-        # request is matched per request while it waits.
+        # A token id outside [0, 2^32) must not raise: the request is ranked
+        # as lpm does while it waits.
         t = pending_tree_mod.PendingQueueTree()
         ok = _make_req("ok", [1, 2])
         t.sync([ok, _make_req("bad", [1, -5, 3])])
@@ -98,8 +97,8 @@ class TestPendingQueueTree(CustomTestCase):
         self.assertEqual(t.tree.pending_demand([1, 2, 3]), 1)
 
     def test_same_size_swap_removes_departed(self):
-        # One request leaves and another arrives in the same pass: the queue
-        # size is unchanged but the departed request must still be removed.
+        # One leaves and one arrives in a pass: same size, but the departed
+        # request must still be removed.
         t = pending_tree_mod.PendingQueueTree()
         t.sync([_make_req("a", [1, 2, 3])])
         t.sync([_make_req("b", [7, 8, 9])])
@@ -108,8 +107,8 @@ class TestPendingQueueTree(CustomTestCase):
         self.assertEqual(t.tree.pending_demand([7, 8, 9]), 1)
 
     def test_retracted_request_is_reinserted_with_its_output(self):
-        # With or without a pass that saw the request leave (the scheduler does
-        # not rank an empty queue), it comes back with the output it generated.
+        # Re-read with its output, whether or not a pass saw it leave (the
+        # scheduler does not rank an empty queue).
         for seen_leaving in (True, False):
             t = pending_tree_mod.PendingQueueTree()
             r = _make_req("a", [1, 2, 3])
@@ -122,8 +121,7 @@ class TestPendingQueueTree(CustomTestCase):
             self.assertEqual(len(t._held), 1)
 
     def test_out_of_scope_cache_keeps_no_tree(self):
-        # A non-unified cache is outside the walk's scope: peek-lpm keeps no
-        # pending tree and is lpm (cutoff and bounded window included).
+        # A non-unified cache is out of scope: no pending tree, plain lpm.
         sp = _policy("peek-lpm", _cache_with([1, 2, 3]))
         self.assertIsNone(sp.pending_tree)
         self.assertEqual(sp.policy, CacheAwarePolicy.LPM)
@@ -133,8 +131,7 @@ class TestPendingQueueTree(CustomTestCase):
 
 @unittest.skipUnless(_HAS_PEEK, "peek extra not installed")
 class TestPeekLpmMatchesLpm(CustomTestCase):
-    """Outside the walk's scope (simulated caches) peek-lpm matches per request
-    and must admit in exactly lpm's order."""
+    """Out of the walk's scope (simulated caches) peek-lpm is lpm: same order."""
 
     def _orders(self, prefixes, reqs_ids):
         orders = []
@@ -240,8 +237,8 @@ class TestCacheMirrorObserver(CustomTestCase):
         root, obs = self._mirror()
         obs.on_add(root, _node(1, [1, 2], limit=1))
         self.assertIsNotNone(obs.broken())
-        # A token id outside u32 breaks the mirror rather than raising inside
-        # the cache, from int64 buffers and from lists alike.
+        # A token id outside u32 breaks the mirror instead of raising in the
+        # cache, for int64 buffers and lists alike.
         for tokens in (array("q", [1, -1]), [1, 1 << 40]):
             root, obs = self._mirror()
             node = _node(1, [0])
@@ -381,9 +378,8 @@ class TestPendingTreeWalkMatchesMatching(CustomTestCase):
             )
 
     def test_unbounded_above_cutoff(self):
-        # Above stock LPM's 128-request cutoff (where lpm and hrrn fall back to
-        # FCFS), peek-lpm keeps ordering by the dual-walk -- unbounded by default
-        # -- so warm (cached) requests still sort ahead of cold ones.
+        # Above lpm's 128 cutoff (where lpm falls back to FCFS) the walk keeps
+        # ranking: warm (cached) requests still sort ahead of cold ones.
         from sglang.srt.managers.schedule_policy import (
             WAITING_QUEUE_PREFIX_MATCH_MAX,
         )
@@ -408,9 +404,8 @@ class TestPendingTreeWalkMatchesMatching(CustomTestCase):
         )
 
     def test_unwalkable_pass_keeps_lpm_cutoff(self):
-        # One cache_salt request makes the pass unwalkable: peek-lpm matches per
-        # request exactly as lpm does, so lpm's 128 cutoff applies (FCFS above it).
-        # Once that request leaves, the walk ranks the deep queue again.
+        # A waiting cache_salt request makes the pass lpm's, with lpm's 128
+        # cutoff (FCFS above it). Once it leaves, the walk ranks again.
         from sglang.srt.managers import schedule_policy as spm
 
         warm = list(range(100, 160))
