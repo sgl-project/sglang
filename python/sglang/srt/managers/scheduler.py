@@ -408,6 +408,7 @@ from sglang.srt.rust_server.server import (
     drain_notify_name,
 )
 from sglang.srt.sampling.sampling_batch_info import SamplingBatchInfo
+from sglang.srt.sampling.sampling_params import validate_sampling_mask_request
 from sglang.srt.server_args import PortArgs, ServerArgs
 from sglang.srt.session.session_controller import SessionController
 from sglang.srt.speculative.base_spec_worker import BaseSpecWorker
@@ -417,7 +418,6 @@ from sglang.srt.speculative.eagle_utils import (
 )
 from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
 from sglang.srt.speculative.spec_sampling_mask import (
-    validate_sampling_mask_request,
     validate_spec_sampling_mask_request,
 )
 from sglang.srt.speculative.uno_validation import validate_uno_request
@@ -3710,6 +3710,27 @@ class Scheduler(
                 f"max_new_tokens={req.sampling_params.max_new_tokens}.",
             )
             return
+        # Backend admission must inspect the requested feature before zero-output
+        # requests disable capture. Fake decode has no prefill distribution.
+        if (
+            req.return_sampling_mask
+            and self.disaggregation_mode == DisaggregationMode.DECODE
+        ):
+            if self.transfer_backend == TransferBackend.FAKE or _is_fake_transfer(req):
+                self._reject_bad_request(
+                    req,
+                    "Fake PD decode synthesizes its first token without a sampler. "
+                    "return_sampling_mask requires a real prefill result.",
+                )
+                return
+            if req.bootstrap_host is None:
+                self._reject_bad_request(
+                    req,
+                    "PD decode sampling-mask requests require a bootstrap_host "
+                    "identifying the real prefill peer.",
+                )
+                return
+
         if req.sampling_params.max_new_tokens == 0:
             # Both real PD endpoints must skip capture too: the internal handoff
             # token is not client output when decode's requested budget is zero.
@@ -3732,15 +3753,6 @@ class Scheduler(
             return
 
         if req.return_sampling_mask:
-            if self.disaggregation_mode == DisaggregationMode.DECODE and (
-                self.transfer_backend == TransferBackend.FAKE or _is_fake_transfer(req)
-            ):
-                self._reject_bad_request(
-                    req,
-                    "Fake PD decode synthesizes its first token without a sampler. "
-                    "return_sampling_mask requires a real prefill result.",
-                )
-                return
             if (
                 self.disaggregation_mode != DisaggregationMode.NULL
                 and not standalone_prefill

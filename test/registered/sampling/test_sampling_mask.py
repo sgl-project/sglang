@@ -479,19 +479,18 @@ class TestSamplingMask(SamplingMaskTestMixin, CustomTestCase):
 
     def test_zero_output_has_empty_sampling_rows(self):
         """Zero-token requests must not expose a sampled dummy row."""
-        for params in ({"top_k": 2}, {"top_k": -1, "top_p": 0.99}):
-            for mode in ("selected", "support"):
-                with self.subTest(params=params, mode=mode):
-                    response = self._post_generate(
-                        {**params, "max_new_tokens": 0}, sampling_logprobs_mode=mode
-                    )
-                    self.assertEqual(response.status_code, 200, response.text)
-                    output = response.json()
-                    self.assertEqual(output["output_ids"], [])
-                    meta = output["meta_info"]
-                    self.assertEqual(meta["output_token_sampling_mask_length"], 0)
-                    self.assertEqual(meta["output_token_sampling_mask"], [])
-                    self.assertEqual(meta["output_token_sampling_logprobs"], [])
+        for mode in ("selected", "support"):
+            with self.subTest(mode=mode):
+                response = self._post_generate(
+                    {"top_p": 0.99, "max_new_tokens": 0}, sampling_logprobs_mode=mode
+                )
+                self.assertEqual(response.status_code, 200, response.text)
+                output = response.json()
+                self.assertEqual(output["output_ids"], [])
+                meta = output["meta_info"]
+                self.assertEqual(meta["output_token_sampling_mask_length"], 0)
+                self.assertEqual(meta["output_token_sampling_mask"], [])
+                self.assertEqual(meta["output_token_sampling_logprobs"], [])
 
     def test_sampling_logprobs_default_to_selected_token(self):
         response = self._post_generate(

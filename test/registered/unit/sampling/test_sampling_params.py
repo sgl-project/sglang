@@ -28,6 +28,7 @@ from sglang.srt.sampling.sampling_params import (
     TOP_K_ALL,
     SamplingParams,
     get_max_seq_length,
+    validate_sampling_mask_request,
 )
 from sglang.test.test_utils import CustomTestCase
 
@@ -95,6 +96,23 @@ class TestSamplingParamsInit(CustomTestCase):
 
 
 class TestSamplingParamsVerify(CustomTestCase):
+    def test_sampling_mask_admission(self):
+        """Admit bounded finite-k or top-p-only support, not unbounded min-p."""
+        for params, admitted in (
+            ({"top_k": 1}, True),
+            ({"top_k": 64, "top_p": 0.9, "min_p": 0.2}, True),
+            ({"top_k": 65}, False),
+            ({"top_p": 0.7}, True),
+            ({"top_p": 1.0}, False),
+            ({"top_p": 0.7, "min_p": 0.1}, False),
+            ({"min_p": 0.1}, False),
+        ):
+            with self.subTest(params=params):
+                error = validate_sampling_mask_request(SamplingParams(**params), 64)
+                self.assertEqual(error is None, admitted)
+                if error:
+                    self.assertIn("1 <= top_k <= 64", error)
+
     VOCAB_SIZE = 32000
     GRAMMAR_VALUES = {
         "json_schema": '{"type":"object"}',

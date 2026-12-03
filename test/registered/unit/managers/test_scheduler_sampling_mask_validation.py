@@ -21,6 +21,10 @@ from sglang.srt.mem_cache.allocator import TokenToKVPoolAllocator
 from sglang.srt.runtime_context import get_context
 from sglang.srt.sampling.sampling_params import SamplingParams
 from sglang.srt.session.session_controller import SessionController
+from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
+from sglang.srt.speculative.spec_sampling_mask import (
+    validate_spec_sampling_mask_request,
+)
 from sglang.test.scheduler_test_utils import idle_sampling_params_pool
 
 register_cpu_ci(est_time=11, suite="base-a-test-cpu")
@@ -113,15 +117,21 @@ class TestSchedulerSamplingMaskValidation(CustomTestCase):
         override.install()
         self.addCleanup(override.restore)
 
-    def test_fake_decode_has_no_prefill_distribution_even_with_wire_buffers(self):
-        """Fake decode must reject capture before reading unwritten first-token metadata."""
-        for backend, host in (
-            (TransferBackend.MOONCAKE, FAKE_BOOTSTRAP_HOST),
-            (TransferBackend.FAKE, None),
-            (TransferBackend.FAKE, "127.0.0.1"),
+    def test_decode_sampling_mask_requires_a_real_prefill_source(self):
+        """Zero output must not bypass backend and peer checks before queueing."""
+        for backend, host, budget, wire_enabled, error in (
+            (TransferBackend.MOONCAKE, FAKE_BOOTSTRAP_HOST, 1, True, "synthesizes"),
+            (TransferBackend.FAKE, None, 1, True, "synthesizes"),
+            (TransferBackend.FAKE, "127.0.0.1", 1, True, "synthesizes"),
+            (TransferBackend.MOONCAKE, FAKE_BOOTSTRAP_HOST, 0, True, "synthesizes"),
+            (TransferBackend.FAKE, None, 0, False, "synthesizes"),
+            (TransferBackend.FAKE, "127.0.0.1", 0, False, "synthesizes"),
+            (TransferBackend.MOONCAKE, None, 0, False, "bootstrap_host"),
+            (TransferBackend.MOONCAKE, None, 0, True, "bootstrap_host"),
+            (TransferBackend.MOONCAKE, None, 1, True, "bootstrap_host"),
         ):
             with (
-                self.subTest(backend=backend),
+                self.subTest(backend=backend, host=host, budget=budget),
                 get_context().override_server_args(
                     disaggregation_transfer_backend=backend.value
                 ),
@@ -130,7 +140,7 @@ class TestSchedulerSamplingMaskValidation(CustomTestCase):
                     rid="fake-capture",
                     origin_input_text="",
                     origin_input_ids=array("q", [1, 2]),
-                    sampling_params=SamplingParams(max_new_tokens=1, top_k=1),
+                    sampling_params=SamplingParams(max_new_tokens=budget, top_k=1),
                     bootstrap_host=host,
                     return_sampling_mask=True,
                     return_logprob=False,
@@ -138,27 +148,23 @@ class TestSchedulerSamplingMaskValidation(CustomTestCase):
                 abort, add_to_queue, _ = _handle_pd_request(
                     DisaggregationMode.DECODE,
                     req,
-                    enable_sampling_mask=True,
+                    enable_sampling_mask=wire_enabled,
                     backend=backend,
                 )
-                self.assertTrue(abort.called, "fake backend capture was admitted")
-                self.assertIn("synthesizes its first token", abort.call_args.args[1])
+                self.assertTrue(
+                    abort.called, "sampling-mask source validation was bypassed"
+                )
+                self.assertIn(error, abort.call_args.args[1])
                 self.assertEqual(
                     abort.call_args.kwargs["status_code"], HTTPStatus.BAD_REQUEST
                 )
                 add_to_queue.assert_not_called()
 
-    def test_sampling_mask_admission_matrix_reaches_queue_on_each_pd_role(self):
-        """Ordinary and both PD roles must apply the same bounded-support admission."""
+    def test_sampling_mask_admission_reaches_queue_on_each_pd_role(self):
+        """Every role must wire parameter admission into its actual queue path."""
         cases = (
-            ({"top_k": 1}, True),
-            ({"top_k": 64}, True),
-            ({"top_k": 65}, False),
-            ({"top_k": -1, "top_p": 0.7}, True),
-            ({"top_k": -1, "top_p": 1.0}, False),
-            ({"top_k": -1, "top_p": 0.7, "min_p": 0.1}, False),
-            ({"top_k": -1, "min_p": 0.1}, False),
-            ({"top_k": 8, "top_p": 0.7, "min_p": 0.1}, True),
+            ({"top_p": 0.7}, True),
+            ({"top_p": 1.0}, False),
         )
         for mode in (
             DisaggregationMode.NULL,
@@ -188,24 +194,41 @@ class TestSchedulerSamplingMaskValidation(CustomTestCase):
                             "return_sampling_mask requires", abort.call_args.args[1]
                         )
 
-    def test_real_pd_zero_output_disables_capture_on_both_endpoints(self):
-        """The PD handoff token must not add a row to a zero-output response."""
-        for mode in (DisaggregationMode.PREFILL, DisaggregationMode.DECODE):
-            with self.subTest(role=mode):
+    def test_zero_output_disables_capture_without_requiring_wire_buffers(self):
+        """No output row needs capture, even for real PD with wire masks disabled."""
+        for mode, host, wire_enabled in (
+            (DisaggregationMode.NULL, None, False),
+            (DisaggregationMode.PREFILL, None, False),
+            (DisaggregationMode.PREFILL, "127.0.0.1", False),
+            (DisaggregationMode.DECODE, "127.0.0.1", False),
+            (DisaggregationMode.PREFILL, "127.0.0.1", True),
+            (DisaggregationMode.DECODE, "127.0.0.1", True),
+        ):
+            with self.subTest(role=mode, host=host, wire_enabled=wire_enabled):
                 req = Req(
                     rid="zero-output-handoff",
                     origin_input_text="",
                     origin_input_ids=array("q", [1, 2]),
                     sampling_params=SamplingParams(max_new_tokens=0, top_p=0.7),
                     return_sampling_mask=True,
-                    bootstrap_host="127.0.0.1",
+                    bootstrap_host=host,
                 )
                 abort, queue, _ = _handle_pd_request(
-                    mode, req, enable_sampling_mask=True
+                    mode, req, enable_sampling_mask=wire_enabled
                 )
                 self.assertFalse(abort.called)
                 self.assertTrue(queue.called)
                 self.assertFalse(req.return_sampling_mask)
+
+    def test_dflash_family_sampling_mask_requires_finite_top_k(self):
+        """Ordinary top-p-only admission must not admit finite-k verifiers."""
+        req = SimpleNamespace(sampling_params=SamplingParams(top_p=0.7))
+        for algorithm in (SpeculativeAlgorithm.DFLASH, SpeculativeAlgorithm.DSPARK):
+            with self.subTest(algorithm=algorithm):
+                self.assertIn(
+                    "finite top_k",
+                    validate_spec_sampling_mask_request(req, algorithm),
+                )
 
     def test_disabled_pd_masks_return_bad_request_before_admission(self):
         """Neither end of a real handoff may queue masks without wire buffers."""

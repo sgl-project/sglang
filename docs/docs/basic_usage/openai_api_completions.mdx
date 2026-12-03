@@ -418,7 +418,7 @@ idx = np.frombuffer(
 
 For `return_sampling_mask: true`, use finite `1 <= top_k <= cap`, where `cap` is set by `--sampling-mask-max-tokens`, or top-p-only sampling with `top_p < 1`, `min_p = 0`, and `top_k` omitted or set to `-1`. Each returned row contains the full positive support of the sampling distribution. If a row exceeds the server limit, the request aborts before committing that token. Finite top-k can also exceed the limit when probabilities tie at the cutoff.
 
-Zero-output requests return empty sampling masks and sampling logprobs, including when prefill/decode disaggregation uses an internal handoff token. Standalone prefill can return its local sampling row without enabling PD sampling-metadata buffers. A real handoff requires `SGLANG_ENABLE_DISAGG_SAMPLING_MASK=1` on both servers. Fake decode cannot return a sampling mask for its synthetic first token.
+With ordinary decoding, standalone prefill, or real prefill/decode disaggregation, zero-output requests return empty sampling masks and sampling logprobs. Standalone prefill can return its local sampling row without enabling PD sampling-metadata buffers. Real decode requests must identify a prefill peer with `bootstrap_host`. A real handoff that emits sampling rows requires `SGLANG_ENABLE_DISAGG_SAMPLING_MASK=1` on both servers; zero-output requests do not require these buffers. Fake decode rejects `return_sampling_mask: true`, including zero-output requests, because it has no real prefill sampling distribution.
 
 DFlash/DSpark sampling-mask capture requires finite top-k.
 

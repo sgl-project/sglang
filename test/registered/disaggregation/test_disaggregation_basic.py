@@ -221,17 +221,20 @@ class TestDisaggregationAccuracy(PauseResumeInPlaceMixin, PDDisaggregationServer
         self.assertEqual(result["meta_info"]["output_token_sampling_mask"], [])
         self.assertEqual(result["meta_info"]["output_token_sampling_logprobs"], [])
 
-        response = requests.post(
-            self.decode_url + "/generate",
-            json={
-                **payload,
-                "bootstrap_host": FAKE_BOOTSTRAP_HOST,
-                "bootstrap_room": 7,
-            },
-            timeout=60,
-        )
-        self.assertEqual(response.status_code, 400, response.text)
-        self.assertIn("synthesizes its first token", response.text)
+        for budget in (0, 1):
+            with self.subTest(fake_decode_budget=budget):
+                response = requests.post(
+                    self.decode_url + "/generate",
+                    json={
+                        **payload,
+                        "sampling_params": {"temperature": 0, "max_new_tokens": budget},
+                        "bootstrap_host": FAKE_BOOTSTRAP_HOST,
+                        "bootstrap_room": 7,
+                    },
+                    timeout=60,
+                )
+                self.assertEqual(response.status_code, 400, response.text)
+                self.assertIn("synthesizes its first token", response.text)
 
     def test_sampling_mask_real_pd_zero_output(self):
         """An internal handoff token must not appear as a sampling row in zero output."""
