@@ -56,11 +56,9 @@ class AscendOpsConfig:
             raise ValueError(
                 f"invalid AscendOps fused_op provider {self.fused_op_provider!r}"
             )
-        if self.fused_op_provider == "deepgemm" and (
-            self.prefill != "fused_op" or self.decode != "low_latency"
-        ):
+        if self.fused_op_provider == "deepgemm" and self.prefill != "fused_op":
             raise ValueError(
-                "AscendOps DeepGEMM requires prefill=fused_op and decode=low_latency"
+                "AscendOps DeepGEMM requires prefill=fused_op for its packed expert weights"
             )
 
     @property
@@ -191,17 +189,19 @@ def _validate_dspark_mega_moe_geometry(
     )
 
 
-def _validate_deepgemm_prefill(view: Any) -> None:
-    if view.disaggregation_mode != "prefill" or view.enable_pd_role_switch:
+def _validate_deepgemm_prefill(view: Any, *, decode: bool = False) -> None:
+    if not decode and (
+        view.disaggregation_mode != "prefill" or view.enable_pd_role_switch
+    ):
         raise ValueError("AscendOps DeepGEMM requires a fixed PD Prefill worker")
-    if view.speculative_algorithm is not None:
+    if not decode and view.speculative_algorithm is not None:
         raise ValueError("AscendOps DeepGEMM Prefill requires speculative decoding off")
     prefill_graph_disabled = (
         view.disable_prefill_cuda_graph or view.cuda_graph_backend_prefill == "disabled"
     )
     if (
         not prefill_graph_disabled
-        or not view.disable_overlap_schedule
+        or (not decode and not view.disable_overlap_schedule)
         or view.enable_single_batch_overlap
         or view.enable_two_batch_overlap
     ):
@@ -219,7 +219,18 @@ def _validate_deepgemm_prefill(view: Any) -> None:
             "AscendOps DeepGEMM Prefill requires static expert placement, "
             "with EPLB, deterministic inference, memory saver and weight cache disabled"
         )
-    if (view.nnodes, view.pp_size, view.attn_cp_size) != (1, 1, 1) or (
+    if decode:
+        if view.enable_pd_role_switch or (
+            view.pp_size != 1
+            or view.attn_cp_size != 1
+            or view.tp_size != view.attn_dp_size
+            or view.tp_size != view.ep_size
+            or view.tp_size not in (8, 32)
+        ):
+            raise ValueError(
+                "DeepGEMM Decode requires fixed roles, PP1/CP1 and TP=DP=EP=8 or 32"
+            )
+    elif (view.nnodes, view.pp_size, view.attn_cp_size) != (1, 1, 1) or (
         view.tp_size,
         view.attn_dp_size,
         view.ep_size,
@@ -266,7 +277,7 @@ def resolve_ascend_ops_speculative_draft(view: Any) -> dict:
         prefill_only=_is_fixed_dspark_prefill(view, view.speculative_algorithm),
     )
     if target.fused_op_provider == "deepgemm":
-        _validate_deepgemm_prefill(view)
+        _validate_deepgemm_prefill(view, decode=target.decode == "fused_op")
     if has_draft and draft.fused_op_provider == "deepgemm":
         raise ValueError("AscendOps DeepGEMM does not support draft workers")
     if (

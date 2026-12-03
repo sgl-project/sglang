@@ -151,6 +151,7 @@ class _MegaMoEState:
     # makes the MegaMoE tiling fail with "Failed to get peermem base".
     buffer_capacity: int
     provider: str = "cann"
+    low_latency: bool = False
 
 
 AscendOpsForwardState = _MC2State | _AllGatherState | _AllToAllVState | _MegaMoEState
@@ -220,7 +221,7 @@ class AscendOpsDispatcher(BaseDispatcher):
         if self.moe_ascend_ops_config.fused_op_provider == "deepgemm":
             if (
                 not is_arch35
-                or self.ep_size != 8
+                or self.ep_size not in (8, 32)
                 or (
                     dist.get_process_group_ranks(self.tp_group)
                     != dist.get_process_group_ranks(self.ep_group)
@@ -270,9 +271,19 @@ class AscendOpsDispatcher(BaseDispatcher):
     ) -> DispatchOutput:
         topk_weights, topk_ids, _ = topk_output
         if self.moe_ascend_ops_config.fused_op_provider == "deepgemm":
-            # This is a fixed Prefill worker, including ranks idle in a batch.
+            # The two phases share a packed weight layout. Select the fast
+            # kernel from rank-consistent row counts: eager TARGET_VERIFY
+            # also sets is_extend_in_batch, and idle ranks can have zero rows.
+            is_prefill = True
+            if self.moe_ascend_ops_config.decode == "fused_op":
+                counts = get_dp_global_num_tokens()
+                if counts and len(counts) == self.ep_size:
+                    is_prefill = max(counts) > min(self._fused_decode_capacity, 4096)
+                elif not get_is_extend_in_batch():
+                    # Decode graph capture uses a common padded token shape.
+                    is_prefill = False
             return self._dispatch_fused_op(
-                hidden_states, topk_weights, topk_ids, is_prefill=True
+                hidden_states, topk_weights, topk_ids, is_prefill=is_prefill
             )
         # Capture forces is_extend_in_batch False; the scope term keeps a
         # prefill graph on the prefill path instead of the decode MC2 path.
@@ -320,11 +331,13 @@ class AscendOpsDispatcher(BaseDispatcher):
         )
         num_tokens = hidden_states.shape[0]
         dp_rows = get_dp_global_num_tokens() if is_dp_attention_enabled() else None
-        if self.moe_ascend_ops_config.fused_op_provider == "deepgemm" and (
+        if self.moe_ascend_ops_config.fused_op_provider == "deepgemm" and is_prefill and (
             dp_rows is None or len(dp_rows) != self.ep_size
         ):
             raise RuntimeError("AscendOps DeepGEMM requires the full DP row counts")
         max_rows = max(num_tokens, max(dp_rows or (), default=0))
+        if self.moe_ascend_ops_config.fused_op_provider == "deepgemm" and not is_prefill:
+            capacity = min(capacity, 4096)
         if max_rows > capacity:
             phase = "prefill" if is_prefill else "decode"
             raise ValueError(
@@ -345,6 +358,7 @@ class AscendOpsDispatcher(BaseDispatcher):
                 topk_weights,
                 buffer_capacity=self._fused_buffer_capacity,
                 provider=self.moe_ascend_ops_config.fused_op_provider,
+                low_latency=not is_prefill,
             ),
         )
 

@@ -114,6 +114,6 @@ def run_deepgemm_prefill(
         _expert_pair(config.layer, "w2"),
         sym_buffer,
         activation_clamp=config.swiglu_limit,
-        low_latency=False,
+        low_latency=getattr(state, "low_latency", False),
     )
     return output[:rows]

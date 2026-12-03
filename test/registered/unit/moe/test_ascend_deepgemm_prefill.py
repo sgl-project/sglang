@@ -41,10 +41,10 @@ class TestDeepGemmPrefill(unittest.TestCase):
         self.assertEqual(ops.fused_op_provider, "deepgemm")
         with self.assertRaisesRegex(ValueError, "prefill=fused_op"):
             AscendOpsConfig(fused_op_provider="deepgemm")
-        with self.assertRaisesRegex(ValueError, "decode=low_latency"):
-            AscendOpsConfig(
-                prefill="fused_op", decode="fused_op", fused_op_provider="deepgemm"
-            )
+        ops = AscendOpsConfig(
+            prefill="fused_op", decode="fused_op", fused_op_provider="deepgemm"
+        )
+        self.assertEqual(ops.decode, "fused_op")
 
     def test_workers_that_can_switch_to_decode_are_rejected(self):
         for mode, switchable in (("null", False), ("prefill", True)):
