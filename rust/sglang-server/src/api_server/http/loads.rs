@@ -65,6 +65,7 @@ const CORE: &[(&str, Zero)] = &[
     ("num_total_tokens", Zero::Int),
     ("num_active_tokens", Zero::Int),
     ("num_prealloc_ready_tokens", Zero::Int),
+    ("num_resident_tokens", Zero::Int),
     ("max_total_num_tokens", Zero::Int),
     ("max_running_requests", Zero::Int),
     ("token_usage", Zero::Float),

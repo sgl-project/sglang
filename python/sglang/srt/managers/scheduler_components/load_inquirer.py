@@ -108,7 +108,8 @@ class SchedulerLoadInquirer:
     def get_loads(self) -> LoadSnapshot:
         """Build the per-DP-rank load snapshot for DP balancing and /v1/loads."""
         stats = self.get_stats()
-        num_running_reqs = len(self.get_running_batch().reqs)
+        running_reqs = self.get_running_batch().reqs
+        num_running_reqs = len(running_reqs)
 
         lists = self.get_request_lists()
         waiting_queues = [self.get_waiting_queue()]
@@ -150,6 +151,11 @@ class SchedulerLoadInquirer:
             held = max(chunked_req.prefix_len, chunked_req.kv.kv_allocated_len)
             num_total_tokens += max(0, chunked_req.seqlen - held)
         num_active_tokens = max(0, num_total_tokens - awaiting_kv_tokens)
+        num_resident_tokens = (
+            sum(req.seqlen for req in running_reqs)
+            + sum(req.seqlen for queue in waiting_queues for req in queue)
+            + (chunked_req.seqlen if chunked_req is not None else 0)
+        )
 
         memory = None
         try:
@@ -267,6 +273,7 @@ class SchedulerLoadInquirer:
             num_total_tokens=num_total_tokens,
             num_active_tokens=num_active_tokens,
             num_prealloc_ready_tokens=num_prealloc_ready_tokens,
+            num_resident_tokens=num_resident_tokens,
             max_total_num_tokens=self.max_total_num_tokens,
             max_running_requests=self.max_running_requests,
             token_usage=round(kv_token_usage, 4),

@@ -351,6 +351,7 @@ def build_rust_loads_fixture() -> dict:
         num_total_tokens=90112,
         num_active_tokens=88000,
         num_prealloc_ready_tokens=512,
+        num_resident_tokens=84000,
         max_total_num_tokens=1048576,
         max_running_requests=256,
         token_usage=0.078125,

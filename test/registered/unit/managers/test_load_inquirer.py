@@ -221,6 +221,42 @@ class TestSchedulerLoadInquirer(unittest.TestCase):
                 self.assertEqual(inquirer.get_num_waiting_uncached_tokens(), 0)
                 inquirer.get_waiting_storage_span.assert_not_called()
 
+    def test_num_resident_tokens_sums_running_waiting_and_chunked_requests(self):
+        inquirer = replace(
+            self.make_inquirer(),
+            pool_stats_observer=SimpleNamespace(
+                get_pool_stats=lambda: SimpleNamespace(
+                    get_kv_token_stats=lambda: (200, 0.2)
+                )
+            ),
+            spec_algorithm=SimpleNamespace(is_none=lambda: True),
+            get_running_batch=lambda: SimpleNamespace(
+                reqs=[FakeReq(seqlen=4096), FakeReq(seqlen=8192)]
+            ),
+            get_stats=SchedulerStats,
+            get_request_lists=lambda: {},
+            get_total_prefill_uncached_tokens=lambda: 0,
+            get_total_prefill_busy_us=lambda: 0,
+            get_decode_moment_totals=lambda: (0,),
+        )
+        module = "sglang.srt.managers.scheduler_components.load_inquirer"
+        with (
+            patch(
+                f"{module}.get_lora", return_value=SimpleNamespace(enable_lora=False)
+            ),
+            patch(f"{module}.get_parallel", return_value=SimpleNamespace(dp_rank=0)),
+        ):
+            loads = inquirer.get_loads()
+
+        # running (4096 + 8192) + waiting (100) + chunked (50)
+        self.assertEqual(loads.num_resident_tokens, 12438)
+        self.assertEqual(loads.to_dict({"core"})["num_resident_tokens"], 12438)
+
+    def test_decode_loads_num_resident_tokens_includes_pd_queues(self):
+        loads = self.decode_loads()
+        # waiting (100) + prealloc (30 + 70) + chunked (50)
+        self.assertEqual(loads.num_resident_tokens, 250)
+
 
 if __name__ == "__main__":
     unittest.main()
