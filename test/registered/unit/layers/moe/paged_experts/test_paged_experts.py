@@ -310,25 +310,145 @@ class TestAscendContract(CustomTestCase):
         self.assertEqual(config.num_local_experts, K)
         self.assertFalse(config.no_combine)
 
-    def test_rejects_graphs_and_nz_weights_at_startup(self):
-        """The contract refuses, before the checkpoint loads, what the MVP cannot serve:
-        CUDA graphs (no device-side wave planning) and NZ weights (the host store must
-        equal the GPU rows verbatim)."""
-        module = "sglang.srt.hardware_backend.npu.moe.paged_experts."
-        with patch(module + "cuda_graph_fully_disabled", return_value=False):
-            with self.assertRaisesRegex(
-                RuntimeError, "--disable-decode-cuda-graph --disable-prefill-cuda-graph"
+    def test_graph_configuration_and_layer_validation(self):
+        from sglang.srt.model_executor.cuda_graph_config import CudaGraphConfig
+
+        contract = AscendRunnerContract()
+        layer = SimpleNamespace(
+            w13_weight=torch.empty(0, dtype=torch.bfloat16),
+            w2_weight=torch.empty(0, dtype=torch.bfloat16),
+        )
+        cfg = _exec()
+        cfg.moe.moe_a2a_backend = "none"
+        for decode, prefill, k, error in (
+            ("full", "disabled", 4, None),
+            ("disabled", "disabled", None, None),
+            ("full", "disabled", None, "explicit"),
+            ("full", "disabled", "auto", "explicit"),
+            ("full", "breakable", 4, "disabled prefill"),
+            ("disabled", "breakable", 4, "full decode"),
+        ):
+            cfg.graph = SimpleNamespace(
+                cuda_graph_config=CudaGraphConfig.from_dict(
+                    {"decode": {"backend": decode}, "prefill": {"backend": prefill}}
+                )
+            )
+            cfg.moe.paged_experts_num_resident = k
+            with (
+                self.subTest(decode=decode, prefill=prefill, k=k),
+                patch(
+                    "sglang.srt.model_executor.cuda_graph_config.get_exec",
+                    return_value=cfg,
+                ),
+                patch.dict(os.environ, {"SGLANG_NPU_DISABLE_ACL_FORMAT_WEIGHT": "1"}),
             ):
-                AscendRunnerContract().validate(_exec())
-        with patch(module + "cuda_graph_fully_disabled", return_value=True):
-            with patch.dict(os.environ):
-                os.environ.pop("SGLANG_NPU_DISABLE_ACL_FORMAT_WEIGHT", None)
-                with self.assertRaisesRegex(
-                    RuntimeError, "SGLANG_NPU_DISABLE_ACL_FORMAT_WEIGHT"
+                if error:
+                    with self.assertRaisesRegex(RuntimeError, error):
+                        contract.validate(cfg)
+                    continue
+                contract.validate(cfg)
+                contract.check_layer(layer, UnquantizedFormat())
+                if decode == "full":
+                    with patch.object(cfg.moe, "moe_a2a_backend", "ascend_fuseep"):
+                        with self.assertRaisesRegex(RuntimeError, "standard dispatch"):
+                            contract.validate(cfg)
+                    with self.assertRaisesRegex(RuntimeError, "unquantized BF16"):
+                        contract.check_layer(layer, object())
+                    with self.assertRaisesRegex(RuntimeError, "unquantized BF16"):
+                        contract.check_layer(
+                            SimpleNamespace(
+                                w13_weight=layer.w13_weight, w2_weight=torch.empty(0)
+                            ),
+                            UnquantizedFormat(),
+                        )
+                with patch.dict(
+                    os.environ, {"SGLANG_NPU_DISABLE_ACL_FORMAT_WEIGHT": "0"}
                 ):
-                    AscendRunnerContract().validate(_exec())
-            with patch.dict(os.environ, {"SGLANG_NPU_DISABLE_ACL_FORMAT_WEIGHT": "1"}):
-                AscendRunnerContract().validate(_exec())  # accepted: eager, ND weights
+                    with self.assertRaisesRegex(
+                        RuntimeError, "SGLANG_NPU_DISABLE_ACL_FORMAT_WEIGHT"
+                    ):
+                        contract.validate(cfg)
+                with patch.object(
+                    cfg.deterministic, "enable_deterministic_inference", True
+                ):
+                    with self.assertRaisesRegex(RuntimeError, "deterministic"):
+                        contract.validate(cfg)
+
+    def test_mapped_host_store_is_limited_to_ascend_decode_graphs(self):
+        import sys
+
+        from sglang.srt.mem_cache.pool_host.common import ALLOC_MEMORY_FUNCS
+
+        module = "sglang.srt.hardware_backend.npu.moe.paged_experts_graph"
+        mapped = unittest.mock.Mock()
+        eager = unittest.mock.Mock()
+        rows = {"w": ((8,), torch.bfloat16)}
+        with (
+            patch(
+                "sglang.srt.layers.moe.paged_experts.store.accelerator_type",
+                return_value="npu",
+            ),
+            patch.dict(
+                sys.modules, {module: SimpleNamespace(mapped_host_alloc=mapped)}
+            ),
+            patch.dict(ALLOC_MEMORY_FUNCS, {"npu": eager}),
+            patch(
+                "sglang.srt.model_executor.cuda_graph_config.check_cuda_graph_backend"
+            ) as full,
+        ):
+            full.return_value = True
+            self.assertIs(HostExpertStore(rows, E).host["w"], mapped.return_value)
+            mapped.assert_called_once_with((E, 8), torch.bfloat16)
+            eager.assert_not_called()
+            full.return_value = False
+            self.assertIs(HostExpertStore(rows, E).host["w"], eager.return_value)
+            mapped.assert_called_once()
+            eager.assert_called_once()
+
+    def test_capture_uses_smallest_layer_capacity(self):
+        from sglang.srt.layers.moe.paged_experts.method import (
+            _cap_decode_capture_batch_sizes,
+        )
+        from sglang.srt.model_executor.cuda_graph_config import CudaGraphConfig
+
+        config = CudaGraphConfig.from_dict(
+            {"decode": {"backend": "full", "bs": [1, 4, 16]}}
+        )
+        cfg = SimpleNamespace(graph=SimpleNamespace(cuda_graph_config=config))
+        with (
+            patch(_METHOD + "get_exec", return_value=cfg),
+            patch(
+                "sglang.srt.model_executor.cuda_graph_config.get_exec", return_value=cfg
+            ),
+        ):
+            for cap in (8, 3, 5):
+                _cap_decode_capture_batch_sizes(cap)
+        self.assertEqual(config.decode.bs, [1, 3])
+        self.assertEqual(config.decode.max_bs, 3)
+
+    def test_npu_layers_skip_cuda_precopy(self):
+        from sglang.srt.layers.moe.paged_experts import precopy
+
+        layers = []
+        for _ in range(2):
+            method = object.__new__(PagedExpertsMoEMethod)
+            method.device_executor = SimpleNamespace(
+                residency=SimpleNamespace(
+                    step=SimpleNamespace(device=SimpleNamespace(type="npu"))
+                ),
+                precopy_next=None,
+            )
+            moe = SimpleNamespace(
+                experts=SimpleNamespace(quant_method=method),
+                gate=SimpleNamespace(weight=None),
+            )
+            layers.append(SimpleNamespace(mlp=moe))
+        with patch.object(precopy, "create_device_stream") as stream:
+            self.assertEqual(
+                precopy.install(SimpleNamespace(model=SimpleNamespace(layers=layers))),
+                0,
+            )
+            stream.assert_not_called()
 
 
 class _FakeCombining(CombiningContract):

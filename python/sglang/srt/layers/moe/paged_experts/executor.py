@@ -25,6 +25,7 @@ from sglang.srt.layers.moe.paged_experts.store import HostExpertStore
 from sglang.srt.model_executor.runner_backend_utils.breakable_cuda_graph.context import (
     is_in_breakable_cuda_graph,
 )
+from sglang.srt.utils.device import is_device_stream_capturing
 
 
 class EagerExecutor:
@@ -53,7 +54,7 @@ class EagerExecutor:
         if r is not None:
             join(r)  # a pre-copy into this layer finishes before it reads the residency
             maybe_log()  # pre-copy counters, also from breakable-graph breaks (prefill)
-        if r is not None and torch.cuda.is_current_stream_capturing():
+        if r is not None and is_device_stream_capturing(r.step.device):
             raise RuntimeError(
                 "Paged experts: a captured decode batch routes more entries than the K "
                 "resident slots; capture batch sizes must stay at or below K // top_k"
@@ -159,14 +160,13 @@ class DeviceExecutor:
         # ``precopy.install``.
         self.precopy_next = None
 
-    def run(self, layer, dispatch_output):
+    def bind(self, layer):
+        self.store.bind(layer, device_planned=True)
+
+    def prepare_routes(self, topk_ids, topk_weights):
         from sglang.kernels.ops.moe.paged_experts import paged_experts_decide
-        from sglang.srt.layers.moe.token_dispatcher import StandardCombineInput
 
         r = self.residency
-        join(r)  # a pre-copy into this layer finishes before its decide
-        topk_output = dispatch_output.topk_output
-        topk_ids, topk_weights = topk_output.topk_ids, topk_output.topk_weights
         run_ids = torch.empty(topk_ids.shape, dtype=torch.int32, device=topk_ids.device)
         run_w = torch.empty(topk_ids.shape, dtype=torch.float32, device=topk_ids.device)
         paged_experts_decide(
@@ -186,6 +186,16 @@ class DeviceExecutor:
         if not torch.cuda.is_current_stream_capturing():
             # Not a graph replay: page in what the gather left on disk before the GEMM.
             self.store.resolve_pending()
+        return run_ids, run_w.to(topk_weights.dtype)
+
+    def run(self, layer, dispatch_output):
+        from sglang.srt.layers.moe.token_dispatcher import StandardCombineInput
+
+        join(self.residency)
+        topk_output = dispatch_output.topk_output
+        run_ids, run_w = self.prepare_routes(
+            topk_output.topk_ids, topk_output.topk_weights
+        )
         pre = self.precopy_next
         if (
             pre is not None
@@ -195,9 +205,7 @@ class DeviceExecutor:
             pre.launch(dispatch_output.hidden_states)
         # Every routed expert is now resident; padding got slot 0 and weight 0.
         wave_output = dispatch_output._replace(
-            topk_output=topk_output._replace(
-                topk_ids=run_ids, topk_weights=run_w.to(topk_weights.dtype)
-            )
+            topk_output=topk_output._replace(topk_ids=run_ids, topk_weights=run_w)
         )
         partial = self.base_method.apply(
             layer=layer, dispatch_output=wave_output

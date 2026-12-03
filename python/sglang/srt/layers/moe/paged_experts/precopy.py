@@ -218,6 +218,7 @@ def install(model) -> int:
         if (
             isinstance(method, PagedExpertsMoEMethod)
             and method.device_executor is not None
+            and method.device_executor.residency.step.device.type == "cuda"
             and hasattr(getattr(m, "gate", None), "weight")
         ):
             moes.append((m, method))
