@@ -1,12 +1,9 @@
 """How each model in a process executes, resolved once per model.
 
-A target and its draft live in one process and may need different choices
-(different linear-attention kernels, for one). Each model's choices are
-resolved once, before any of its workers is built, into an immutable
-``ModelExecutionConfig``. The per-role table is installed in the ``model``
-namespace; a runner's ``model_context()`` selects its model's entry, so code
-that builds or runs a model reads the choice from a ``get_model()`` leaf
-without knowing which model it belongs to.
+A target and its draft share a process and may need different choices. Each
+model's choices are resolved before its workers are built into an immutable
+``ModelExecutionConfig``; a runner's ``model_context()`` selects its entry, so
+code reads a ``get_model()`` leaf without knowing which model it serves.
 """
 
 from __future__ import annotations
@@ -81,11 +78,9 @@ def _recurrent_state_config(
 ) -> Mapping[ModelRole, ModelConfig]:
     """The config whose recurrent state each role's runner binds.
 
-    A draft binds the target's recurrent state: a static draft shares the
-    target's allocator and a unified plan carries the target's state, so the
-    state's dtype is the target's even when the draft's checkpoint declares
-    another one (a full-attention MTP draft's GDN metadata describes state it
-    never uses). A target without recurrent state leaves a draft its own.
+    A draft binds the target's recurrent state, so its state dtype is the
+    target's even when the draft's checkpoint declares another. A target
+    without recurrent state leaves a draft its own.
     """
     from sglang.srt.configs.hybrid_arch import mambaish_config
 

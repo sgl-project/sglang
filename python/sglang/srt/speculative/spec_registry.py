@@ -124,16 +124,11 @@ class CustomSpecAlgo:
         return False
 
     def has_draft_model(self) -> bool:
-        """Whether this algorithm's worker builds a draft model runner, whose
-        model the scheduler then resolves before any worker exists.
+        """Whether this algorithm's worker builds a draft model runner.
 
-        Default: when ``--speculative-draft-model-path`` names a draft, or when
-        a trait override says the worker is one that builds a draft runner
-        (EAGLE, EAGLE3, frozen-KV MTP, STANDALONE, DFlash or DSpark, which may
-        build theirs from the target's checkpoint without that flag). A
-        target-only algorithm (suffix or n-gram proposals) keeps every trait
-        ``False`` and gets no draft config made up from the target checkpoint.
-        Override for a worker these rules misdescribe.
+        Default: a draft model path is set, or a trait says the worker builds a
+        draft (EAGLE, EAGLE3, frozen-KV MTP, STANDALONE, DFlash, DSpark, which
+        may use the target's checkpoint). Override when that is wrong.
         """
         from sglang.srt.runtime_context import get_spec as get_spec_config
 

@@ -291,11 +291,8 @@ def handle_attention_backend_compatibility(server_args: Any):
 
 
 def ssm_state_dtype(server_args: Any) -> str:
-    """The SSM state dtype the model's linear-attention state pool will be
-    built with: ``--mamba-ssm-dtype`` (which resolution later exports as
-    ``SGLANG_MAMBA_SSM_DTYPE``), else what the model's own state config
-    resolves (``linear_state_dtype``: the variable, then, for GDN models only,
-    the checkpoint's ``mamba_ssm_dtype``, then float32).
+    """The SSM state dtype the model's linear-attention pool is built with:
+    ``--mamba-ssm-dtype``, else ``linear_state_dtype``.
     """
     import torch
 
@@ -317,8 +314,7 @@ def handle_linear_attn_backend(server_args: Any):
     import torch
 
     # ReplaySSM-spec builds a float32 state unless --mamba-ssm-dtype picks
-    # another one. Settle it before any backend default or check below reads
-    # the state dtype, so they see the dtype the pool is built with.
+    # one; settle it before the defaults and checks below read the dtype.
     if cfg.enable_linear_replayssm_spec and cfg.mamba_ssm_dtype is None:
         logger.info(
             "--enable-linear-replayssm-spec: setting --mamba-ssm-dtype "

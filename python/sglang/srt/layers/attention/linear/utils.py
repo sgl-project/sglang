@@ -68,12 +68,7 @@ class LinearAttnKernelBackend(Enum):
 
 
 class LinearAttnBackends(msgspec.Struct, frozen=True):
-    """One model's linear-attn kernel choice, per phase.
-
-    Per model, not per process: a target and its draft coexist and can want
-    different kernels (only eligible GDN/KDA models get the FlashInfer prefill
-    default).
-    """
+    """One model's linear-attention kernel choice, per phase."""
 
     decode: LinearAttnKernelBackend
     prefill: LinearAttnKernelBackend

@@ -1,15 +1,7 @@
 """Which linear-attention kernels a model runs, decided from facts alone.
 
-The choice depends on three kinds of input, each gathered once:
-
-- the launch configuration (the operator's backend flags and the settings the
-  defaults are validated against),
-- facts about the model (which linear-attention family it uses, its head
-  dimensions and the dtype of its recurrent state),
-- facts about the platform (device, CUDA version, FlashInfer availability).
-
-``select_linear_attn_backends`` combines them without reading anything else,
-so it can be exercised for any combination without a runner or a pool.
+``select_linear_attn_backends`` reads only the launch configuration, model
+facts and platform facts passed to it, so it needs no runner or pool.
 """
 
 from __future__ import annotations
@@ -94,9 +86,8 @@ class LinearAttnPlatformFacts(msgspec.Struct, frozen=True, kw_only=True):
     is_npu: bool
     device_capability: Optional[tuple[int, int]]
     cuda_version: Optional[str]
-    # Called only when every other condition for the FlashInfer GDN prefill
-    # default holds: the probe imports FlashInfer modules and sets a process
-    # environment default, so it must not run more often than the choice needs.
+    # Probed last: it imports FlashInfer modules and sets a process
+    # environment default.
     flashinfer_gdn_prefill_available: Callable[[], bool]
 
     @classmethod
