@@ -5,6 +5,7 @@ from unittest.mock import Mock, patch
 
 import torch
 
+from sglang.srt.layers.moe import MoeRunnerBackend, MoeRunnerConfig
 from sglang.srt.layers.quantization import moe_wna16
 from sglang.srt.layers.quantization.moe_wna16 import MoeWNA16Config, MoeWNA16Method
 from sglang.srt.runtime_context import get_parallel
@@ -121,6 +122,38 @@ class TestMoeWNA16AwqWithoutDeviceCapability(CustomTestCase):
             self.assertRaisesRegex(ValueError, "not supported for the current GPU"),
         ):
             MoeWNA16Config.from_config(config)
+
+
+class TestMoeWNA16XpuInt4KernelSelection(CustomTestCase):
+    @staticmethod
+    def _uses_xpu_kernel(moe_runner_config):
+        quant_config = SimpleNamespace(weight_bits=4, has_zp=False)
+        with (
+            patch.object(moe_wna16, "_is_xpu", True),
+            patch.object(
+                moe_wna16,
+                "get_moe_runner_backend",
+                return_value=MoeRunnerBackend.AUTO,
+            ),
+            patch.object(moe_wna16, "MoeRunner"),
+        ):
+            method = MoeWNA16Method(quant_config)
+            method.create_moe_runner(layer=None, moe_runner_config=moe_runner_config)
+        return method.use_xpu_int4_kernel
+
+    def test_options_the_xpu_call_drops_stay_on_triton(self):
+        """The sgl-kernel-xpu int4 call passes no router-weight-on-input, no_combine or
+        SwiGLU alpha/clamp, so layers using them were computed without them."""
+        self.assertTrue(self._uses_xpu_kernel(MoeRunnerConfig()))
+        for kwargs in (
+            dict(apply_router_weight_on_input=True),
+            dict(no_combine=True),
+            dict(gemm1_alpha=1.702, gemm1_clamp_limit=7.0),
+            dict(gemm1_clamp_limit=4.0),
+            dict(swiglu_limit=10.0),
+        ):
+            with self.subTest(**kwargs):
+                self.assertFalse(self._uses_xpu_kernel(MoeRunnerConfig(**kwargs)))
 
 
 if __name__ == "__main__":

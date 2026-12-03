@@ -58,6 +58,32 @@ def _route_on_xpu(moe_runner_config, *, fp4_experts=False):
     return sgl_kernel.fused_experts.called, method.runner.run.called
 
 
+def _block_sizes_on_xpu(moe_runner_config):
+    """(w13, w2) weight blocks XPU picks for a 96-wide TP shard of 128x128 blocks."""
+    method = fp8.Fp8MoEMethod.__new__(fp8.Fp8MoEMethod)
+    method.block_quant = True
+    method.use_mxfp8 = False
+    method.is_fp4_expert = False
+    method.weight_block_size = [128, 128]
+    method.quant_config = SimpleNamespace(is_checkpoint_fp8_serialized=True)
+    # What auto resolves to on XPU.
+    method._resolve_moe_runner_backend = lambda: MoeRunnerBackend.TRITON
+    layer = SimpleNamespace(
+        use_presharded_weights=False,
+        moe_runner_config=moe_runner_config,
+        moe_tp_size=8,
+    )
+    with (
+        patch.object(fp8, "_is_xpu", True),
+        patch.object(fp8, "_is_cpu", False),
+        patch.object(fp8, "_is_cuda", False),
+        patch.object(fp8, "get_moe_runner_backend", return_value=MoeRunnerBackend.AUTO),
+    ):
+        return method._tp_weight_block_sizes(
+            layer=layer, hidden_size=2048, intermediate_size_per_partition=96
+        )
+
+
 class TestFp8MoeXpuClampRouting(CustomTestCase):
     def test_clamp_without_alpha_runs_on_triton(self):
         """Ling-3.0-flash-fp8 (routed clamp 4 on its last 7 layers, no alpha) died at the
@@ -76,6 +102,16 @@ class TestFp8MoeXpuClampRouting(CustomTestCase):
                 native, triton = _route_on_xpu(config)
                 self.assertTrue(native)
                 self.assertFalse(triton)
+
+    def test_clamped_layer_refines_a_tp_shard_that_splits_blocks(self):
+        """Weight creation used to decide refinement without the clamp check: it
+        assumed the native kernel, kept the checkpoint's 128x128 block and rejected a
+        96-wide TP shard that apply() would have sent to Triton anyway."""
+        self.assertEqual(
+            _block_sizes_on_xpu(_config(gemm1_clamp_limit=4.0)),
+            ([32, 128], [128, 32]),
+        )
+        self.assertEqual(_block_sizes_on_xpu(_config()), ([128, 128], None))
 
     def test_clamped_mxfp4_experts_stay_native(self):
         """Ling-3.0-flash-VL-fp4 carries the same clamp on MXFP4 experts. The triton

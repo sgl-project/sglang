@@ -625,6 +625,12 @@ class AutoRoundConfig(QuantizationConfig):
         if _is_xpu and is_linear:
             # No Marlin on XPU: dense int4 runs the XPU int4pack linear; MoE layers fall
             # through to MoeWNA16 below.
+            if weight_bits != 4:
+                raise ValueError(
+                    "SGLang's AutoRound XPU path supports only 4-bit GPTQ checkpoints, "
+                    "because dense layers run the native XPU int4 linear, but got "
+                    f"{weight_bits}-bit."
+                )
             from sglang.srt.layers.quantization.gptq import GPTQXPUConfig
 
             quant_args = GPTQXPUConfig(

@@ -11,6 +11,7 @@ from unittest.mock import MagicMock, patch
 
 import torch
 
+from sglang.srt.layers.quantization.gptq import GPTQConfig, GPTQLinearMethod
 from sglang.srt.model_executor.model_runner_components import weight_updater
 from sglang.srt.model_executor.model_runner_components.weight_updater import (
     WeightUpdater,
@@ -364,6 +365,43 @@ class TestGptqInt4KvBDequant(CustomTestCase):
                     zeros_stored_minus_one=stored_minus_one,
                 )
                 torch.testing.assert_close(weight, expected, rtol=0, atol=0)
+
+    def test_unsupported_gptq_kv_b_proj_is_rejected_before_dequant(self):
+        """dequantize_gptq_int4 reads 4-bit codes in input order, one group per
+        group_size rows; an 8-bit, per-channel or act-order kv_b_proj used to be
+        dequantized into wrong weights or fail inside it."""
+        for kwargs in (
+            dict(weight_bits=8),
+            dict(group_size=-1),
+            dict(desc_act=True),
+        ):
+            config = GPTQConfig(
+                **{
+                    **dict(
+                        weight_bits=4,
+                        group_size=128,
+                        desc_act=False,
+                        lm_head_quantized=False,
+                        dynamic={},
+                    ),
+                    **kwargs,
+                }
+            )
+            kv_b_proj = SimpleNamespace(quant_method=GPTQLinearMethod(config))
+            loader = SimpleNamespace(
+                model=SimpleNamespace(
+                    start_layer=0,
+                    end_layer=1,
+                    layers=[
+                        SimpleNamespace(self_attn=SimpleNamespace(kv_b_proj=kv_b_proj))
+                    ],
+                )
+            )
+            with (
+                self.subTest(**kwargs),
+                self.assertRaisesRegex(NotImplementedError, "non-act-order"),
+            ):
+                DeepseekV2WeightLoaderMixin.post_load_weights(loader)
 
 
 if __name__ == "__main__":

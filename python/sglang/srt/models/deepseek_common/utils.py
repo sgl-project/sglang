@@ -265,13 +265,13 @@ def dequantize_gptq_int4(
     first), qzeros [K // group_size, N // 8] int32 (packed along N), scales
     [K // group_size, N]. GPTQ v1 checkpoints store each zero point minus one.
     """
-    shifts = torch.arange(0, 32, 4, device=qweight.device, dtype=torch.int32)
-    codes = ((qweight.unsqueeze(1) >> shifts.view(1, 8, 1)) & 0xF).reshape(
-        -1, qweight.shape[1]
+    from sglang.srt.hardware_backend.xpu.quantization.int4pack_utils import (
+        unpack_gptq_qweight,
+        unpack_gptq_qzeros,
     )
-    zeros = ((qzeros.unsqueeze(-1) >> shifts.view(1, 1, 8)) & 0xF).reshape(
-        qzeros.shape[0], -1
-    )
+
+    codes = unpack_gptq_qweight(qweight)
+    zeros = unpack_gptq_qzeros(qzeros)
     if zeros_stored_minus_one:
         zeros = zeros + 1
     weight = (

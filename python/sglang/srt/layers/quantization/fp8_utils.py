@@ -938,10 +938,15 @@ def can_use_xpu_fp8_moe(
         and config.num_local_experts is not None
         and config.num_experts != config.num_local_experts
     )
+    # The kernel takes a SwiGLU clamp only with the GPT-OSS alpha. Its alpha-free
+    # clamp op (silu_and_mul_clamp) clamps before SiLU, while gemm1_clamp_limit
+    # alone (BailingMoeV3) clamps after it, as the triton runner does.
+    supported_clamp = config.gemm1_clamp_limit is None or config.gemm1_alpha is not None
     return (
         config.params_dtype == torch.bfloat16
         and valid_block
         and supported_act
+        and supported_clamp
         and not config.apply_router_weight_on_input
         and not config.no_combine
         and not is_ep

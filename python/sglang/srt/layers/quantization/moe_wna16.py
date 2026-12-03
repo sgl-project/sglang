@@ -410,6 +410,16 @@ class MoeWNA16Method(FusedMoEMethodBase):
         self, layer: torch.nn.Module, moe_runner_config: MoeRunnerConfig
     ):
         self.moe_runner_config = moe_runner_config
+        # apply() passes none of these to sgl-kernel-xpu, so such layers stay on Triton,
+        # which honours them. This runs before process_weights_after_loading, so the
+        # int4 weights are only re-encoded for layers that keep the XPU kernel.
+        self.use_xpu_int4_kernel = self.use_xpu_int4_kernel and not (
+            moe_runner_config.apply_router_weight_on_input
+            or moe_runner_config.no_combine
+            or moe_runner_config.gemm1_alpha is not None
+            or moe_runner_config.gemm1_clamp_limit is not None
+            or moe_runner_config.swiglu_limit is not None
+        )
         self.runner = MoeRunner(MoeRunnerBackend.TRITON, moe_runner_config)
 
     def get_triton_quant_info(self, layer: torch.nn.Module) -> TritonMoeQuantInfo:

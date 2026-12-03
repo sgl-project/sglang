@@ -715,6 +715,18 @@ class DeepseekV2WeightLoaderMixin:
                 # Still the raw checkpoint layout here: process_weights_after_loading
                 # (which repacks GPTQ for the backend kernel) runs after this hook.
                 gptq_config = self_attn.kv_b_proj.quant_method.quant_config
+                if (
+                    gptq_config.weight_bits != 4
+                    or gptq_config.group_size <= 0
+                    or gptq_config.desc_act
+                ):
+                    raise NotImplementedError(
+                        "Dequantizing a GPTQ kv_b_proj supports only 4-bit, grouped, "
+                        "non-act-order checkpoints, but got "
+                        f"weight_bits={gptq_config.weight_bits}, "
+                        f"group_size={gptq_config.group_size}, "
+                        f"desc_act={gptq_config.desc_act}."
+                    )
                 w = dequantize_gptq_int4(
                     qweight=self_attn.kv_b_proj.qweight.data,
                     qzeros=self_attn.kv_b_proj.qzeros.data,
