@@ -167,8 +167,9 @@ if current_platform.is_xpu():
     from sgl_kernel import fused_inplace_qknorm_rope as _sgl_fused_qknorm_rope
     from sgl_kernel import silu_and_mul as _xpu_silu_and_mul
 
-    # round_norm_before_rope reproduces the eager chain bit for bit; it ships with
-    # sgl-project/sgl-kernel-xpu#582, older wheels keep the eager chain.
+    # round_norm_before_rope reproduces the eager chain bit for bit with the cache in its
+    # own dtype (bf16 here, as on CUDA); it ships with sgl-project/sgl-kernel-xpu#582,
+    # older wheels keep the eager chain.
     if "round_norm_before_rope" in inspect.signature(_sgl_fused_qknorm_rope).parameters:
         _xpu_fused_qknorm_rope = _sgl_fused_qknorm_rope
 
@@ -1973,7 +1974,7 @@ class MiniMaxH3Attention(nn.Module):
                     k,
                     self.q_norm.weight,
                     self.k_norm.weight,
-                    cos_sin_cache.float(),
+                    cos_sin_cache,
                     positions,
                     True,
                     eps=self.q_norm.eps,
