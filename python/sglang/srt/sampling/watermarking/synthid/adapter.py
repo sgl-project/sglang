@@ -25,6 +25,7 @@ if TYPE_CHECKING:
     from sglang.srt.sampling.sampling_batch_info import SamplingBatchInfo
     from sglang.srt.sampling.sampling_params import SamplingParams
     from sglang.srt.sampling.verify_accept import VerifyAccept
+    from sglang.srt.sampling.verify_rows import VerifyRows
 
 
 class SynthIDRows(msgspec.Struct, frozen=True):
@@ -200,9 +201,7 @@ class SynthIDEngine:
             allow_fused_sample=self.allow_fused_sample,
         )
 
-    def bind_verify(
-        self, rows: Optional[SynthIDRows], *, full_mask: bool
-    ) -> Optional[SynthIDVerify]:
+    def bind_verify(self, rows: Optional[SynthIDRows]) -> Optional[SynthIDVerify]:
         if rows is None:
             return None
         return SynthIDVerify(self.watermark, rows)
@@ -323,7 +322,7 @@ class SynthIDSample(SampleWatermark):
 
 class SynthIDVerify(VerifyWatermark):
     """``check_server_args`` requires rejection sampling, which allows only
-    topk=1 drafts, so each row's draft is a chain whatever ``custom_mask`` holds."""
+    topk=1 drafts, so each row's draft is a chain whatever its tree links hold."""
 
     def __init__(self, watermark: SynthIDWatermark, rows: SynthIDRows) -> None:
         self.watermark = watermark
@@ -339,10 +338,7 @@ class SynthIDVerify(VerifyWatermark):
         *,
         sampling_info: SamplingBatchInfo,
         req_pool_indices: torch.Tensor,
-        draft_tokens: torch.Tensor,
-        positions: torch.Tensor,
-        draft_token_num: int,
-        custom_mask: Optional[torch.Tensor],
+        verify_rows: VerifyRows,
         keep_logits: bool,
     ) -> torch.Tensor:
         if keep_logits:
@@ -355,9 +351,9 @@ class SynthIDVerify(VerifyWatermark):
             logits,
             rows.take(sampling_info.temperatures),
             rows.take(req_pool_indices),
-            rows.take(draft_tokens.reshape(-1, draft_token_num)),
+            rows.take(verify_rows.draft_tokens),
             request_rows=rows.take_index,
-            filter_probs=_request_filter(sampling_info, rows, width=draft_token_num),
+            filter_probs=_request_filter(sampling_info, rows, width=verify_rows.width),
         )
         return logits
 
