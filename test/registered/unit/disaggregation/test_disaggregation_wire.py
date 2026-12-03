@@ -892,9 +892,9 @@ class TestDisaggregationWire(unittest.TestCase):
         with patch.object(CommonKVBootstrapServer, "run"):
             server = CommonKVBootstrapServer("127.0.0.1", 0)
 
-        def route_put(aux_item_lens, *, tp_size=2, tp_rank=0):
+        def route_put(aux_item_lens, *, tp_rank, backend="mooncake"):
             payload = {
-                "attn_tp_size": tp_size,
+                "attn_tp_size": 2,
                 "attn_tp_rank": tp_rank,
                 "attn_cp_size": 1,
                 "attn_cp_rank": 0,
@@ -908,6 +908,9 @@ class TestDisaggregationWire(unittest.TestCase):
                 "rank_port": 1000 + tp_rank,
                 "page_size": 4,
                 "kv_cache_dtype": "bfloat16",
+                "transfer_backend": backend,
+                "header_vers": [0],
+                "transport_vers": [[0, 0]],
             }
             if aux_item_lens is not None:
                 payload["aux_item_lens"] = aux_item_lens
@@ -920,6 +923,7 @@ class TestDisaggregationWire(unittest.TestCase):
         prefill_lens = [8, 64, 128, 64]
         self.assertEqual(route_put(prefill_lens, tp_rank=0).status, 200)
         self.assertEqual(route_put([8, 64], tp_rank=1).status, 400)
+        self.assertEqual(route_put(prefill_lens, tp_rank=1, backend="nixl").status, 400)
         self.assertEqual(route_put(prefill_lens, tp_rank=1).status, 200)
         resp = asyncio.run(
             server._handle_route_get(
@@ -934,7 +938,11 @@ class TestDisaggregationWire(unittest.TestCase):
             )
         )
         self.assertEqual(resp.status, 200)
-        self.assertEqual(json.loads(resp.text)["aux_item_lens"], prefill_lens)
+        info = json.loads(resp.text)
+        self.assertEqual(info["aux_item_lens"], prefill_lens)
+        self.assertEqual(info["transfer_backend"], "mooncake")
+        self.assertEqual(info["header_vers"], [0])
+        self.assertEqual(info["transport_vers"], [[0, 0]])
 
         reg_mgr = object.__new__(CommonKVManager)
         reg_mgr.dist_init_addr = None
@@ -2846,7 +2854,6 @@ class TestEagleDsaSeedTransfer(CustomTestCase):
         batch = SimpleNamespace(
             reqs=[self._make_req(seed) for seed in seeds],
             device="cpu",
-            enable_overlap=False,
             model_config=SimpleNamespace(
                 hf_config=SimpleNamespace(
                     architectures=["GlmMoeDsaForCausalLM"],
@@ -2860,6 +2867,7 @@ class TestEagleDsaSeedTransfer(CustomTestCase):
             speculative_eagle_topk=1,
             speculative_num_steps=5,
             enable_multi_layer_eagle=False,
+            disable_overlap_schedule=True,
         )
         override.install()
         self.addCleanup(override.restore)
@@ -2898,7 +2906,6 @@ class TestEagleDsaSeedTransfer(CustomTestCase):
         batch = SimpleNamespace(
             reqs=[self._make_req(seed) for seed in wire_positions],
             device="cpu",
-            enable_overlap=False,
             model_config=SimpleNamespace(
                 hf_config=SimpleNamespace(
                     architectures=["GlmMoeDsaForCausalLM"],
@@ -2917,6 +2924,7 @@ class TestEagleDsaSeedTransfer(CustomTestCase):
             speculative_eagle_topk=1,
             speculative_num_steps=5,
             enable_multi_layer_eagle=False,
+            disable_overlap_schedule=True,
             disaggregation_mode="decode",
             enable_hisparse=False,
         )
@@ -2963,7 +2971,6 @@ class TestEagleDsaSeedTransfer(CustomTestCase):
                 self._make_req(torch.tensor([0, 3, -1], dtype=torch.int32)),
             ],
             device="cpu",
-            enable_overlap=False,
             model_config=SimpleNamespace(
                 hf_config=SimpleNamespace(
                     architectures=["GlmMoeDsaForCausalLM"],
@@ -2982,6 +2989,7 @@ class TestEagleDsaSeedTransfer(CustomTestCase):
             speculative_eagle_topk=1,
             speculative_num_steps=5,
             enable_multi_layer_eagle=False,
+            disable_overlap_schedule=True,
             disaggregation_mode="decode",
             enable_hisparse=False,
         )
