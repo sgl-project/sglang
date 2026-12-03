@@ -1106,11 +1106,31 @@ def _static_state_entries(
                 slice_outer_counts,
                 layer_ids,
             )
-            # Hybrid DSA pools keep their index cache and kpool tail in the
-            # full-attention sub-pool rather than in the Mamba state above.
-            # Ascend registers index-K alongside K/V in its KV entry groups.
-            # Registering it again as DSA state gives split ranks a different
-            # state schema from decode (including ranks owning no layers).
+            # The NPU KV entries already carry the index pages, but the live
+            # unpooled keys and scores are request rows in separate buffers.
+            if (
+                getattr(token_to_kv_pool, "use_dsa", False)
+                and isinstance(owner_view, NPUMLATokenToKVPool)
+                and owner_view.kpool_use_compress
+            ):
+                tail_infos = owner_view.get_compress_tail_buf_infos()
+                if isinstance(draft_token_to_kv_pool, NPUMLATokenToKVPool):
+                    draft_tail_infos = (
+                        draft_token_to_kv_pool.get_compress_tail_buf_infos()
+                    )
+                    # The PP transfer slices equal key/score halves. Only the
+                    # stage hosting NEXTN appends its buffers to each half.
+                    tail_infos = tuple(
+                        target[: len(target) // 2]
+                        + draft[: len(draft) // 2]
+                        + target[len(target) // 2 :]
+                        + draft[len(draft) // 2 :]
+                        for target, draft in zip(tail_infos, draft_tail_infos)
+                    )
+                add(StateType.DSA_TAIL, *tail_infos)
+
+            # Other Hybrid DSA pools keep both the index pages and the tail
+            # outside the main KV entries.
             if getattr(token_to_kv_pool, "use_dsa", False) and not isinstance(
                 token_to_kv_pool.full_kv_pool, NPUMLATokenToKVPool
             ):

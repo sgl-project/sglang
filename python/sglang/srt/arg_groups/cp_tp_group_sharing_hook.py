@@ -111,14 +111,24 @@ def resolve_cp_tp_group_sharing(server_args: Any, model: Any) -> None:
             }
     elif arch == "Glm5NextForConditionalGeneration":
         if cfg.disaggregation_mode != "null":
+            npu_pp_prefill = (
+                cfg.disaggregation_mode == "prefill"
+                and cfg.pp_size > 1
+                and get_platform().is_npu
+            )
+            transfer_backend = cfg.disaggregation_transfer_backend
             # Decode pairs with this prefill as plain TP whether it runs no
             # speculation or one of the algorithms the check above admits.
             unsupported |= {
                 "disaggregation-mode decode": cfg.disaggregation_mode == "decode",
-                "disaggregation-transfer-backend != mooncake": (
-                    cfg.disaggregation_transfer_backend != "mooncake"
+                "disaggregation-transfer-backend": (
+                    transfer_backend != "mooncake"
+                    and not (npu_pp_prefill and transfer_backend == "ascend")
                 ),
-                "pp-size > 1": cfg.pp_size > 1,
+                "pp-size > 1": cfg.pp_size > 1 and not npu_pp_prefill,
+                "speculative-algorithm DFLASH with pp-size > 1": (
+                    cfg.pp_size > 1 and cfg.speculative_algorithm == "DFLASH"
+                ),
                 "dp-size > 1": cfg.dp_size > 1,
                 "ep-size > 1": view.ep_size > 1,
             }
