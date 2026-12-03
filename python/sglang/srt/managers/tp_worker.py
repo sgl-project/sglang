@@ -665,12 +665,13 @@ class TpModelWorker(BaseTpWorker):
         self, batch: Optional[ScheduleBatch], forward_batch: ForwardBatch
     ) -> bool:
         """Whether the sample first calls the sampling barrier: a decode row's
-        queued result appends tokens its grammar or row-prefix processor reads."""
+        queued result appends tokens its grammar or custom logit processor reads."""
         if self.sampling_barrier is None or batch is None:
             return False
         facts = forward_batch.sampling_info.facts
         if self.enable_spec:
-            # A speculative mixed step's processors sync instead of reading a row prefix.
+            # A speculative mixed step's processors sync instead of reading
+            # uncommitted output ids.
             return batch.forward_mode.is_mixed() and facts.grammar
         return batch.num_prefill_rows() < len(batch.reqs) and (
             facts.grammar or facts.custom_logit_processor
@@ -820,16 +821,18 @@ class TpModelWorker(BaseTpWorker):
                 return batch_result
 
             if not forward_batch.is_prefill_only:
-                row_prefixes = None
+                uncommitted_output_ids = None
                 if self._samples_behind_barrier(batch, forward_batch):
                     pending_output_ids = self.sampling_barrier()
                     if forward_batch.sampling_info.facts.custom_logit_processor:
-                        row_prefixes = [
+                        uncommitted_output_ids = [
                             pending_output_ids.get(req, []) for req in batch.reqs
                         ]
                 # For normal requests, sample the next token ids.
                 batch_result.next_token_ids = self.model_runner.sample(
-                    logits_output, forward_batch, row_prefixes=row_prefixes
+                    logits_output,
+                    forward_batch,
+                    uncommitted_output_ids=uncommitted_output_ids,
                 )
             else:
                 # For prefill-only requests, create dummy token IDs on CPU
