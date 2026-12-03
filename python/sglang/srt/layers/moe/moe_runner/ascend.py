@@ -38,7 +38,7 @@ from sglang.srt.hardware_backend.npu.quantization.moe_methods import (
     NPUW8A8Int8MoEMethod,
 )
 from sglang.srt.hardware_backend.npu.utils import is_npu_arch35
-from sglang.srt.runtime_context import get_parallel, process_model_config
+from sglang.srt.runtime_context import get_parallel
 
 
 def _uses_fused_gmm1(kernel, config: MoeRunnerConfig) -> bool:
@@ -146,8 +146,7 @@ class AscendRunnerCore(MoeRunnerCore):
         super().__init__(config)
 
         kernel = config.layer.w2_kernel
-        # A3 W4A8/W8A8 checkpoints retain DSV4's clip-before-SiLU semantics.
-        # Leave the A5 MX and existing unclipped activation paths unchanged.
+        # The grouped INT8 activation owns the clamp for A3 W4A8/W8A8.
         swiglu_limit = (
             config.swiglu_limit
             if not is_npu_arch35()
@@ -180,9 +179,13 @@ class AscendRunnerCore(MoeRunnerCore):
             and config.swiglu_limit > 0
         ):
             self.activation = NPUSwigluWithLimit(config.swiglu_limit)
-        elif get_moe_a2a_backend().is_deepep() or get_moe_a2a_backend().is_ascend_ops():
-            # DeepEP / Ascend Ops path: the dispatcher hands over tokens grouped
-            # by expert, so use a unified kernel that decides quantisation.
+        elif (
+            swiglu_limit is not None
+            or get_moe_a2a_backend().is_deepep()
+            or get_moe_a2a_backend().is_ascend_ops()
+        ):
+            # Standard routing also supplies the expert groups required by the
+            # fused operator when INT8 SwiGLU needs clipping.
             is_quant_kernel = isinstance(
                 kernel, (NPUW4A8Int8MoEMethod, NPUW8A8Int8MoEMethod)
             )
@@ -212,15 +215,12 @@ class AscendRunnerCore(MoeRunnerCore):
                     alpha=config.gemm1_alpha,
                     limit=config.gemm1_clamp_limit,
                     swiglu_limit=swiglu_limit,
-                    # DSV4 only: clamps as min(silu(g), limit), not clip-before-SiLU.
-                    fused_limit=swiglu_limit is not None
-                    and process_model_config().hf_config.model_type == "deepseek_v4",
                 )
         else:
             # Non-DeepEP, no-A2A routing path
             # 1. Choose the base activation according to the quant method
             if isinstance(kernel, (NPUW4A8Int8MoEMethod, NPUW8A8Int8MoEMethod)):
-                inner = NPUSwigluQuant(swiglu_limit=swiglu_limit)
+                inner = NPUSwigluQuant()
             elif config.activation == "situ":
                 # Grouped SiTU (Kimi-K3). need_quant=False: the MXFP4 / BF16
                 # gmm2 requantizes the activations itself, so no quant is
