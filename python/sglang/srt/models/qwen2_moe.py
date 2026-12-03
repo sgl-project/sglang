@@ -80,7 +80,6 @@ from sglang.srt.layers.moe.topk import (
 from sglang.srt.layers.moe.utils import (
     RoutingMethodType,
     filter_moe_weight_param_global_expert,
-    is_deepep_class_backend,
     sum_post_experts_output,
     uses_per_rank_fused_shared_slots,
 )
@@ -470,14 +469,14 @@ class Qwen2MoeSparseMoeBlock(nn.Module):
         shared_logits = shared_out[0] if isinstance(shared_out, tuple) else shared_out
         # Allreduce-EP path: the fused shared expert occupies a single global
         # slot loaded onto every EP rank (see FusedMoE.__init__: num_shared_slots
-        # == num_fused_shared_experts when not is_deepep_class_backend()). Every
+        # == num_fused_shared_experts for a non-DeepEP-class backend). Every
         # rank therefore computes the same full shared output, and the
         # post-experts all_reduce sums it ep_size times. Pre-scale the per-token
         # routing weight by 1/ep_size to cancel this, mirroring DeepSeek-V2's
         # fused_shared_experts_scaling_factor pattern.
         scale = 1.0
         moe_ep_size = get_parallel().moe_ep_size
-        if moe_ep_size > 1 and not is_deepep_class_backend():
+        if moe_ep_size > 1 and not self.moe_a2a_backend.is_deepep_class():
             scale = 1.0 / float(moe_ep_size)
         # Only AITER fuses sigmoid + cast in-kernel; on CUDA keep the legacy
         # eager activation so the NVIDIA path behavior is unchanged.
@@ -492,7 +491,7 @@ class Qwen2MoeSparseMoeBlock(nn.Module):
         method for the allreduce-EP rationale.
         """
         moe_ep_size = get_parallel().moe_ep_size
-        if moe_ep_size > 1 and not is_deepep_class_backend():
+        if moe_ep_size > 1 and not self.moe_a2a_backend.is_deepep_class():
             return 1.0 / float(moe_ep_size)
         return 1.0
 

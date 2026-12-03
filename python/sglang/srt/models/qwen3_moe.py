@@ -325,7 +325,7 @@ class Qwen3MoeSparseMoeBlock(nn.Module):
         if self._use_mega_moe:
             return self._forward_mega_moe(hidden_states, forward_batch)
         if (
-            not is_deepep_class_backend()
+            not self.moe_a2a_backend.is_deepep_class()
             and not self.moe_a2a_backend.is_ascend_ops()
             and not self.moe_a2a_backend.is_ascend_fuseep()
         ):

@@ -104,6 +104,16 @@ class MoeA2ABackend(Enum):
     def is_customized(self):
         return self == MoeA2ABackend.CUSTOMIZED
 
+    def is_deepep_class(self) -> bool:
+        """Whether A2A combine occurs inside a DeepEP-family dispatcher."""
+        return (
+            self.is_deepep()
+            or self.is_deepep_v2()
+            or self.is_mooncake()
+            or self.is_mori()
+            or self.is_pplx()
+        )
+
     def supports_aiter(self) -> bool:
         return self in (
             MoeA2ABackend.NONE,
@@ -864,15 +874,9 @@ def is_sbo_enabled() -> bool:
 
 
 def is_deepep_class_backend() -> bool:
-    """Return whether A2A combine occurs inside a DeepEP-family dispatcher."""
-    b = get_moe_a2a_backend()
-    return (
-        b.is_deepep()
-        or b.is_deepep_v2()
-        or b.is_mooncake()
-        or b.is_mori()
-        or b.is_pplx()
-    )
+    """Whether the current model's A2A backend is DeepEP-family; a module that
+    kept its backend at construction asks it directly (``is_deepep_class()``)."""
+    return get_moe_a2a_backend().is_deepep_class()
 
 
 def uses_per_rank_fused_shared_slots() -> bool:
