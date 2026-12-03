@@ -2,8 +2,6 @@
 
 This directory demonstrates weight synchronization, generation pause and resume, batch reproducibility, and MoE routing checks for RL workflows. The examples load an existing checkpoint, transfer trainer parameters to SGLang, and validate the resulting behavior. They do not include reward computation, losses, optimizer steps, or a complete PPO/GRPO training loop.
 
-For the design proposal and planned verl integration work, see the [RFC](RFC.md) and [roadmap](ROADMAP.md).
-
 ## Prerequisites
 
 Run the following commands in Linux Bash from the **SGLang repository root**. You need NVIDIA GPUs, a working CUDA/NCCL installation, and compatible versions of SGLang, PyTorch, Transformers, safetensors, requests, and NumPy. The FSDP examples require PyTorch FSDP2 with `fully_shard` support.
