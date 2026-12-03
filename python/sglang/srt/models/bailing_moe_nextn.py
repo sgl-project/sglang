@@ -34,6 +34,7 @@ from sglang.srt.layers.linear import ReplicatedLinear
 from sglang.srt.layers.logits_processor import LogitsProcessor
 from sglang.srt.layers.moe.utils import get_num_fused_shared_experts
 from sglang.srt.layers.quantization.base_config import QuantizationConfig
+from sglang.srt.layers.utils.common import add_prefix
 from sglang.srt.layers.vocab_parallel_embedding import (
     ParallelLMHead,
     VocabParallelEmbedding,
@@ -52,7 +53,7 @@ from sglang.srt.models.bailing_moe_v3 import (
 )
 from sglang.srt.models.utils import WeightsMapper
 from sglang.srt.runtime_context import get_parallel
-from sglang.srt.utils import BumpAllocator, add_prefix
+from sglang.srt.utils import BumpAllocator
 
 logger = logging.getLogger(__name__)
 
@@ -266,6 +267,11 @@ class BailingMoeForCausalLMNextN(nn.Module):
         # is_linear_layer(0, 1) is False), but keep this forward so a future change
         # that enables KDA-style layers on NextN doesn't hit AttributeError.
         BailingMoeV3ForCausalLM.weight_direct_load(param, loaded_weight)
+
+    def _resolve_shared_expert_weight_name(self, weight_name: str) -> str:
+        return BailingMoeV3ForCausalLM._resolve_shared_expert_weight_name(
+            self, weight_name
+        )
 
     @torch.no_grad()
     def forward(
