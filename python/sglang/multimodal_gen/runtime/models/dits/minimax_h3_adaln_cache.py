@@ -7,6 +7,7 @@ import os
 import struct
 from collections import OrderedDict
 from contextlib import ExitStack, contextmanager, nullcontext
+from functools import partial
 from typing import Callable
 
 import msgspec
@@ -26,6 +27,9 @@ from sglang.multimodal_gen.runtime.distributed.parallel_state import (
     get_tp_rank,
     get_world_group,
     world_group_is_initialized,
+)
+from sglang.multimodal_gen.runtime.loader.weight_readers.safetensors_mmap import (
+    on_device_or_cpu,
 )
 from sglang.multimodal_gen.runtime.managers.memory_managers.host_memory_budget import (
     HOST_RESERVE_FRACTION,
@@ -752,11 +756,14 @@ class MiniMaxH3AdalnCache(nn.Module):
         device: torch.device,
     ) -> None:
         with ExitStack() as stack:
-            handles = [
-                stack.enter_context(safe_open(f, framework="pt", device=str(device)))
-                for f in self.weight_files
-            ]
-            index = {name: h for h in handles for name in h.keys()}
+            index = {}
+            move_to = None
+            for f in self.weight_files:
+                handle, move_to = on_device_or_cpu(
+                    partial(safe_open, f, framework="pt"), device=str(device)
+                )
+                stack.enter_context(handle)
+                index.update(dict.fromkeys(handle.keys(), handle))
 
             def read_shard(name: str, out_features: int) -> torch.Tensor:
                 if tp_size == 1:
@@ -765,6 +772,8 @@ class MiniMaxH3AdalnCache(nn.Module):
                     shard = out_features // tp_size
                     start = tp_rank * shard
                     tensor = index[name].get_slice(name)[start : start + shard]
+                if move_to is not None:
+                    tensor = tensor.to(move_to)
                 if self.precision == "fp32":
                     tensor = tensor.float()
                 return tensor
