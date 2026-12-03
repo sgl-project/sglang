@@ -700,24 +700,18 @@ if get_platform().is_blackwell and is_flashinfer_available():
     ) -> Tuple[torch.Tensor, torch.Tensor]:
         """FlashInfer's MXFP8 quantizer. ``batch_invariant`` runs its batch-invariant
         kernel in place of ``backend``; pass ``use_flashinfer_bi_quantizers(input.device)``."""
-        sf_swizzle_layout = (
-            SfLayout.layout_128x4 if is_sf_swizzled_layout else SfLayout.layout_linear
-        )
-        if batch_invariant:
-            return _raw_flashinfer_mxfp8_quantize(
-                input,
-                is_sf_swizzled_layout=is_sf_swizzled_layout,
-                alignment=alignment,
-                backend="auto",
-                sf_swizzle_layout=sf_swizzle_layout,
-                batch_invariant=True,
-            )
         return _raw_flashinfer_mxfp8_quantize(
             input,
             is_sf_swizzled_layout=is_sf_swizzled_layout,
             alignment=alignment,
-            backend=backend,
-            sf_swizzle_layout=sf_swizzle_layout,
+            # FlashInfer's batch-invariant kernel takes the "auto" backend only.
+            backend="auto" if batch_invariant else backend,
+            sf_swizzle_layout=(
+                SfLayout.layout_128x4
+                if is_sf_swizzled_layout
+                else SfLayout.layout_linear
+            ),
+            batch_invariant=batch_invariant,
         )
 
     @register_custom_op(
@@ -746,8 +740,8 @@ if get_platform().is_blackwell and is_flashinfer_available():
                 x_scale_u8,
                 weight_scale_t,
                 out_dtype=out_dtype,
-                use_8x4_sf_layout=False,
-                backend="auto",
+                use_8x4_sf_layout=use_8x4_sf_layout,
+                backend=backend,
                 batch_invariant=True,
             )
         return _flashinfer_mm_mxfp8_impl(
@@ -2502,20 +2496,6 @@ _SM107_CUDNN_MXFP8_NK = ((5120, 8192), (25600, 6144))
 _SM107_CUDNN_MXFP8_MIN_M = 8192
 
 
-_BI_QUANT_MODULE = None
-
-
-def _bi_quant():
-    """The batch-invariant helpers, imported on first use (the file's deferred
-    import rule, see _h20_swapab_opt_out) and then read from this cache."""
-    global _BI_QUANT_MODULE
-    if _BI_QUANT_MODULE is None:
-        from sglang.srt.layers.quantization import batch_invariant_quant
-
-        _BI_QUANT_MODULE = batch_invariant_quant
-    return _BI_QUANT_MODULE
-
-
 @lru_cache(maxsize=None)
 def _log_mxfp8_device_fallback(device: torch.device) -> None:
     logger.info(
@@ -2586,20 +2566,20 @@ def flashinfer_mxfp8_blockscaled_linear(
         else:
             output_dtype = torch.bfloat16
 
-    bi = _bi_quant()
+    # Deferred import, as in _h20_swapab_opt_out.
+    from sglang.srt.layers.quantization import batch_invariant_quant as bi
+
     mode_on = bi.batch_invariant_or_deterministic()
     device_ok = mode_on and bi.flashinfer_bi_quant_device_ok(input_2d.device)
     if mode_on and not device_ok:
         _log_mxfp8_device_fallback(input_2d.device)
     if input_scale is None:
-        if device_ok:
-            q_input, x_scale_u8 = flashinfer_mxfp8_quantize(
-                input_2d, is_sf_swizzled_layout=True, alignment=32, batch_invariant=True
-            )
-        else:
-            q_input, x_scale_u8 = flashinfer_mxfp8_quantize(
-                input_2d, is_sf_swizzled_layout=True, alignment=32
-            )
+        q_input, x_scale_u8 = flashinfer_mxfp8_quantize(
+            input_2d,
+            is_sf_swizzled_layout=True,
+            alignment=32,
+            batch_invariant=device_ok,
+        )
     else:
         q_input = input_2d
         x_scale_u8 = input_scale
@@ -2622,17 +2602,10 @@ def flashinfer_mxfp8_blockscaled_linear(
         weight_scale_t = weight_scale.t() if weight_scale.ndim == 2 else weight_scale
 
     if batch_invariant:
-        output = flashinfer_mm_mxfp8(
-            q_input,
-            weight.t(),
-            x_scale_u8,
-            weight_scale_t,
-            out_dtype=output_dtype,
-            use_8x4_sf_layout=False,
-            backend="auto",
-            batch_invariant=True,
-        )
-    elif pin_tactic:
+        # FlashInfer's batch-invariant GEMM replaces the backends and the tuner.
+        backend = "auto"
+
+    if pin_tactic and not batch_invariant:
         from flashinfer.autotuner import autotune
 
         with autotune(False, skip_ops={"mxfp8_gemm"}):
@@ -2654,6 +2627,7 @@ def flashinfer_mxfp8_blockscaled_linear(
             out_dtype=output_dtype,
             use_8x4_sf_layout=False,
             backend=backend,
+            batch_invariant=batch_invariant,
         )
 
     if bias is not None:

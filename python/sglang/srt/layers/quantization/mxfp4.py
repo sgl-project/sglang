@@ -110,14 +110,9 @@ def _prepare_flashinfer_mxfp8_activations(
         )
 
         prepared_packed_topk = None
-        if batch_invariant:
-            x_quant, x_scale = flashinfer_mxfp8_quantize(
-                x, False, alignment=hidden_size, batch_invariant=True
-            )
-        else:
-            x_quant, x_scale = flashinfer_mxfp8_quantize(
-                x, False, alignment=hidden_size
-            )
+        x_quant, x_scale = flashinfer_mxfp8_quantize(
+            x, False, alignment=hidden_size, batch_invariant=batch_invariant
+        )
         x_scale = x_scale.view(torch.float8_e4m3fn).reshape(*x.shape[:-1], -1)
     else:
         from sglang.kernels.ops.quantization.per_token_group_quant import (

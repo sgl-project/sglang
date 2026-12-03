@@ -95,20 +95,19 @@ def _mxfp8_lm_head_matmul(hidden: torch.Tensor, lm_head: nn.Module) -> torch.Ten
         lm_head._mxfp8_weight_cache = cache
     hidden_bf16 = hidden.to(torch.bfloat16)
     # The deterministic mode runs the quantizer and the GEMM on FlashInfer's
-    # batch-invariant kernels; otherwise the calls are unchanged.
-    if use_flashinfer_bi_quantizers(hidden_bf16.device):
-        h_q, h_sf = mxfp8_quantize(
-            hidden_bf16,
-            is_sf_swizzled_layout=True,
-            backend="auto",
-            batch_invariant=True,
-        )
-        logits = mm_mxfp8(
-            h_q, cache[0].t(), h_sf, cache[1], backend="auto", batch_invariant=True
-        )
-    else:
-        h_q, h_sf = mxfp8_quantize(hidden_bf16, is_sf_swizzled_layout=True)
-        logits = mm_mxfp8(h_q, cache[0].t(), h_sf, cache[1], backend="cute-dsl")
+    # batch-invariant kernels, which take the "auto" backend only.
+    batch_invariant = use_flashinfer_bi_quantizers(hidden_bf16.device)
+    h_q, h_sf = mxfp8_quantize(
+        hidden_bf16, is_sf_swizzled_layout=True, batch_invariant=batch_invariant
+    )
+    logits = mm_mxfp8(
+        h_q,
+        cache[0].t(),
+        h_sf,
+        cache[1],
+        backend="auto" if batch_invariant else "cute-dsl",
+        batch_invariant=batch_invariant,
+    )
     return logits if logits.dtype == hidden.dtype else logits.to(hidden.dtype)
 
 

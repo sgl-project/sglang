@@ -254,7 +254,7 @@ class TestBatchInvariantOps(CustomTestCase):
         raises FlashInfer's error before any launch (SGLang mirrors none of the
         kernels' shape limits), and the env opt-out runs the previous kernels: the
         output is the pinned path's bit for bit and no batch-invariant kernel is
-        launched (CUPTI kernel names)."""
+        launched (profiler kernel names)."""
         from sglang.srt.environ import envs
         from sglang.srt.layers.quantization import fp8_utils
         from sglang.srt.layers.quantization.batch_invariant_quant import (

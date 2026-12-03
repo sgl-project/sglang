@@ -14,11 +14,7 @@ import torch
 from flashinfer import block_scale_interleave
 
 from sglang.kernels.ops.quantization.fp8_kernel import sglang_per_token_group_quant_fp8
-from sglang.srt.layers.quantization import (
-    fp8,
-    fp8_utils,
-    mxfp8_input,
-)
+from sglang.srt.layers.quantization import fp8, fp8_utils, mxfp8_input
 from sglang.srt.layers.quantization.fp8 import Fp8Config
 from sglang.srt.layers.quantization.fp8_utils import Fp8GemmRunnerBackend
 from sglang.srt.layers.quantization.modelopt_quant import ModelOptFp8Config

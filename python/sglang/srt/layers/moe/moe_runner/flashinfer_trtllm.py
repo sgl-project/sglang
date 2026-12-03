@@ -1219,12 +1219,11 @@ def fused_experts_none_to_flashinfer_trtllm_fp8(
                     flashinfer_mxfp8_quantize,
                 )
 
-                if use_flashinfer_bi_quantizers(hidden_states.device):
-                    a_q, a_sf = flashinfer_mxfp8_quantize(
-                        hidden_states, False, batch_invariant=True
-                    )
-                else:
-                    a_q, a_sf = flashinfer_mxfp8_quantize(hidden_states, False)
+                a_q, a_sf = flashinfer_mxfp8_quantize(
+                    hidden_states,
+                    False,
+                    batch_invariant=use_flashinfer_bi_quantizers(hidden_states.device),
+                )
                 # FlashInfer TRT-LLM MxFP8 expects token-major activation scales:
                 # [num_tokens, hidden_size // 32] (no transpose).
                 a_sf_t = (

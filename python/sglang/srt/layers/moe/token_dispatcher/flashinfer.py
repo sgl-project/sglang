@@ -409,12 +409,9 @@ class FlashinferDispatcher(BaseDispatcher):
                     use_flashinfer_bi_quantizers,
                 )
 
-                if use_flashinfer_bi_quantizers(x.device):
-                    x, x_sf = mxfp8_quantize(
-                        x, False, backend="auto", batch_invariant=True
-                    )
-                else:
-                    x, x_sf = mxfp8_quantize(x, False)
+                x, x_sf = mxfp8_quantize(
+                    x, False, batch_invariant=use_flashinfer_bi_quantizers(x.device)
+                )
                 x_sf = x_sf.view(torch.uint8).reshape(
                     x.shape[0], self.hidden_size // 32
                 )
