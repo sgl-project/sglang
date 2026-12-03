@@ -1,11 +1,14 @@
 import unittest
 from array import array
+from types import SimpleNamespace
 from unittest.mock import patch
 
+from sglang.srt.managers import schedule_policy
 from sglang.srt.managers.req import Req
 from sglang.srt.managers.schedule_policy import (
     CacheAgnosticPolicy,
     SchedulePolicy,
+    _in_batch_dedup_tokens,
 )
 from sglang.srt.managers.shortest_prefill_load import ShortestPrefillLoadScaling
 from sglang.srt.mem_cache.base_prefix_cache import InsertParams
@@ -129,6 +132,158 @@ class TestSchedulePolicyHRRN(CustomTestCase):
         self.assertEqual(waiting_queue[0].rid, "a")
         self.assertEqual(waiting_queue[1].rid, "b")
         self.assertEqual(waiting_queue[2].rid, "c")
+
+    def test_hrrn_in_batch_dedup_leader_and_follower_aging(self):
+        """In-batch prefix dedup must pick HRRN's highest-ranked member as leader
+        and keep followers in HRRN aging order instead of sorting them by rid."""
+        shared = list(range(1000, 1064))
+        # At processed_tokens=4000:
+        #   shared-prefix group: f=6.0 (leader), c=2.0, e=0.375, a=0.2 (followers)
+        #   unrelated request:   u=0.1 (not deprioritized, ahead of followers)
+        spec = [
+            ("f", 500, 1000),
+            ("c", 500, 3000),
+            ("a", 500, 3900),
+            ("e", 80, 3970),
+        ]
+        reqs = []
+        for i, (rid, total_len, arrival) in enumerate(reversed(spec)):
+            tail = [
+                10_000 + i * 1000 + k for k in range(max(1, total_len - len(shared)))
+            ]
+            r = _make_req(rid, "", shared + tail)
+            r.arrival_processed_tokens = arrival
+            reqs.append(r)
+        unrelated = _make_req("u", "", list(range(50_000, 50_500)))
+        unrelated.arrival_processed_tokens = 3950
+        reqs.append(unrelated)
+        policy = SchedulePolicy(
+            policy="hrrn",
+            tree_cache=RadixCache.create_simulated(page_size=64),
+            enable_hierarchical_cache=True,
+            enable_priority_scheduling=False,
+            schedule_low_priority_values_first=False,
+        )
+        ordered = policy.calc_priority(reqs, processed_tokens=4000)
+        self.assertEqual([r.rid for r in ordered], ["f", "u", "c", "e", "a"])
+
+    def test_hrrn_high_rid_follower_does_not_starve_under_arrivals(self):
+        """A high-rid request sharing a prefix with continuous lower-rid arrivals
+        must still age to the front rather than starving behind every newcomer."""
+        shared = list(range(2000, 2064))
+        policy = SchedulePolicy(
+            policy="hrrn",
+            tree_cache=RadixCache.create_simulated(page_size=64),
+            enable_hierarchical_cache=True,
+            enable_priority_scheduling=False,
+            schedule_low_priority_values_first=False,
+        )
+        q = []
+        for idx, rid in enumerate(["b0", "b1", "b2", "b3", "zz-old"]):
+            r = _make_req(
+                rid, "", shared + [50_000 + idx * 100 + k for k in range(100)]
+            )
+            r.arrival_processed_tokens = 0
+            q.append(r)
+        processed = 0
+        served_round = None
+        for rnd in range(30):
+            new_r = _make_req(
+                f"a{30 - rnd:04d}",
+                "",
+                shared + [90_000 + rnd * 100 + k for k in range(100)],
+            )
+            new_r.arrival_processed_tokens = processed + 1
+            q.append(new_r)
+            q = policy.calc_priority(q, processed_tokens=processed)
+            if q.pop(0).rid == "zz-old":
+                served_round = rnd
+                break
+            processed += 164
+        self.assertIsNotNone(served_round)
+        self.assertLessEqual(served_round, 4)
+
+    def test_hrrn_equal_arrival_tie_breaks_by_shorter_then_rid(self):
+        policy = SchedulePolicy(
+            policy="hrrn",
+            tree_cache=RadixCache.create_simulated(),
+            enable_hierarchical_cache=True,
+            enable_priority_scheduling=False,
+            schedule_low_priority_values_first=False,
+        )
+        reqs = [
+            _make_req("z", "", list(range(1000, 1200))),
+            _make_req("y", "", list(range(2000, 2050))),
+            _make_req("x", "", list(range(3000, 3200))),
+        ]
+        for r in reqs:
+            r.arrival_processed_tokens = 5000
+        ordered = policy.calc_priority(reqs, processed_tokens=5000)
+        self.assertEqual([r.rid for r in ordered], ["y", "x", "z"])
+
+    def test_in_batch_dedup_respects_page_size_and_mamba_checkpoint_grid(self):
+        """A shared prefix shorter than one cache reuse unit (page_size, or
+        mamba_checkpoint_grid for hybrid Mamba caches with extra buffer) must
+        not trigger deferral."""
+        # Stub caches without page_size / supports_mamba fall back safely.
+        self.assertEqual(_in_batch_dedup_tokens(SimpleNamespace()), 32)
+
+        # Standard paged radix cache: round threshold up to whole pages.
+        tc64 = RadixCache.create_simulated(page_size=64)
+        for threshold, expected in ((32, 64), (64, 64), (65, 128)):
+            with patch.object(
+                schedule_policy,
+                "IN_BATCH_PREFIX_CACHING_DEPRIORITIZE_THRESHOLD",
+                threshold,
+            ):
+                self.assertEqual(_in_batch_dedup_tokens(tc64), expected)
+
+        # Hybrid Mamba cache with extra buffer: widen reuse unit to checkpoint grid.
+        fake_ctx = SimpleNamespace(is_config_namespace_published=lambda _n: True)
+        fake_exec_on = SimpleNamespace(
+            mamba=SimpleNamespace(enable_mamba_extra_buffer=True)
+        )
+        fake_exec_off = SimpleNamespace(
+            mamba=SimpleNamespace(enable_mamba_extra_buffer=False)
+        )
+        with (
+            patch.object(tc64, "supports_mamba", return_value=True),
+            patch.object(schedule_policy, "get_context", return_value=fake_ctx),
+            patch.object(schedule_policy, "mamba_checkpoint_grid", return_value=512),
+        ):
+            with patch.object(schedule_policy, "get_exec", return_value=fake_exec_off):
+                self.assertEqual(_in_batch_dedup_tokens(tc64), 64)
+
+            with patch.object(schedule_policy, "get_exec", return_value=fake_exec_on):
+                self.assertEqual(_in_batch_dedup_tokens(tc64), 512)
+                # A 67-token chat template preamble (<512) must not defer unrelated reqs.
+                pre67 = list(range(3000, 3067))
+                a = _make_req("a", "", pre67 + list(range(10_000, 10_500)))
+                b = _make_req("b", "", pre67 + list(range(20_000, 20_500)))
+                a.arrival_processed_tokens = 100
+                b.arrival_processed_tokens = 0
+                policy = SchedulePolicy(
+                    policy="hrrn",
+                    tree_cache=tc64,
+                    enable_hierarchical_cache=True,
+                    enable_priority_scheduling=False,
+                    schedule_low_priority_values_first=False,
+                )
+                dep = policy._compute_prefix_matches(
+                    [a, b], policy.policy, processed_tokens=1000
+                )
+                self.assertEqual(dep, set())
+
+                # A real 512-token shared prefix still defers the lower-ranked follower.
+                pre512 = list(range(4000, 4512))
+                c = _make_req("c", "", pre512 + list(range(30_000, 30_500)))
+                d = _make_req("d", "", pre512 + list(range(40_000, 40_500)))
+                c.arrival_processed_tokens = 500
+                d.arrival_processed_tokens = 0
+                dep = policy._compute_prefix_matches(
+                    [c, d], policy.policy, processed_tokens=1000
+                )
+                self.assertEqual(dep, {"c"})
 
 
 class TestShortestPrefillFirst(CustomTestCase):
