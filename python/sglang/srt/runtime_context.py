@@ -1853,13 +1853,25 @@ def pre_capture_activation_reserve_mb(gpu_mem: float | None) -> float:
         activation_tokens = max(schedule.chunked_prefill_size, 2048)
     else:
         activation_tokens = max(schedule.max_prefill_tokens, 2048)
-    parallel = get_parallel()
-    reserved_mem = (
-        512 + activation_tokens * 1.5 + parallel.tp_size * parallel.pp_size / 8 * 1024
-    )
+    reserved_mem = _activation_reserve_mb(activation_tokens)
     if gpu_mem is not None and gpu_mem > 60 * 1024:
         reserved_mem = max(reserved_mem, 10 * 1024)
     return reserved_mem
+
+
+def _activation_reserve_mb(activation_tokens: int) -> float:
+    parallel = get_parallel()
+    return (
+        512 + activation_tokens * 1.5 + parallel.tp_size * parallel.pp_size / 8 * 1024
+    )
+
+
+def speculative_step_reserve_mb() -> float:
+    """Activation reserve in MB for one speculative decode step at the largest
+    captured decode batch, sized like the decode-worker activation reserve."""
+    decode_max_bs = get_exec().graph.cuda_graph_config.decode.max_bs or 1
+    draft_tokens = get_spec().speculative_num_draft_tokens or 1
+    return _activation_reserve_mb(max(decode_max_bs * draft_tokens, 2048))
 
 
 # Platform probes work before publication and support scoped overrides.

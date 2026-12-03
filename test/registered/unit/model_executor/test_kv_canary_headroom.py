@@ -60,6 +60,7 @@ class TestCanaryHeadroom(CustomTestCase):
             server_args=SimpleNamespace(_raw_input={"mem_fraction_static": 0.875}),
             post_capture_transient_bytes=0,
             post_capture_unreplayable_shapes=[],
+            spec_algorithm=SimpleNamespace(is_speculative=lambda: False),
             max_running_requests=16 if eager_gap else None,
             model_config=SimpleNamespace(is_multimodal=False),
             sampling_prewarm_result=SimpleNamespace(sampling_headroom_bytes=6 * _GIB),

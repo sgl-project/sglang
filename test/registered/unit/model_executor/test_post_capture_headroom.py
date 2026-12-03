@@ -22,6 +22,7 @@ _FREE_GB = 20
 _MM_GB = 1
 _BACKED_GB = 2
 _ACTIVATION_RESERVE_GB = 8
+_SPECULATIVE_RESERVE_GB = 6
 
 
 class TestPostCaptureHeadroom(CustomTestCase):
@@ -36,6 +37,7 @@ class TestPostCaptureHeadroom(CustomTestCase):
         prefill_backend=Backend.BREAKABLE,
         eager_gap=False,
         unreplayable=(),
+        speculative=False,
     ):
         config = MemoryPoolConfig(max_total_num_tokens=1024)
         pool = Mock(post_capture_backed_bytes=_BACKED_GB * _GIB, dtype="bfloat16")
@@ -49,6 +51,7 @@ class TestPostCaptureHeadroom(CustomTestCase):
             server_args=SimpleNamespace(_raw_input=raw),
             post_capture_transient_bytes=int(transient_gb * _GIB),
             post_capture_unreplayable_shapes=list(unreplayable),
+            spec_algorithm=SimpleNamespace(is_speculative=lambda: speculative),
             max_running_requests=16 if eager_gap else None,
             model_config=SimpleNamespace(is_multimodal=False),
             sampling_prewarm_result=SimpleNamespace(sampling_headroom_bytes=0),
@@ -94,6 +97,11 @@ class TestPostCaptureHeadroom(CustomTestCase):
             patch.object(
                 kv_pool_runtime, "mm_runtime_reservation_gb", return_value=_MM_GB
             ),
+            patch.object(
+                kv_pool_runtime,
+                "speculative_step_reserve_mb",
+                return_value=_SPECULATIVE_RESERVE_GB * 1024,
+            ),
         ):
             kv_pool_runtime.compute_post_capture_kv_resize(runner)
         args, _ = runner.kv_cache_configurator.config_from_budget.call_args
@@ -137,6 +145,17 @@ class TestPostCaptureHeadroom(CustomTestCase):
                     self._budget(transient_gb=1, unreplayable=(shape,)),
                     self._expected(_ACTIVATION_RESERVE_GB),
                 )
+
+    def test_speculative_step_keeps_its_reserve(self):
+        self.assertEqual(
+            self._budget(speculative=True, transient_gb=1),
+            self._expected(_SPECULATIVE_RESERVE_GB),
+        )
+        # A measured transient above the reserve still wins.
+        self.assertEqual(
+            self._budget(speculative=True, transient_gb=5),
+            self._expected(5 + kv_pool_runtime.POST_CAPTURE_FIXED_MARGIN_GB),
+        )
 
     def test_eager_decode_gap_keeps_activation_reserve(self):
         self.assertEqual(
