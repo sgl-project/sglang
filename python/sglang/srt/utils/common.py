@@ -522,6 +522,18 @@ class Withable(Generic[T]):
             assert self._value is new_value
             self._value = None
 
+    @contextmanager
+    def with_replaced_value(self, new_value: T):
+        """Hold new_value whether or not a value is held, then restore the
+        previous one: for a scope that runs inside another's on purpose."""
+        previous = self._value
+        self._value = new_value
+        try:
+            yield
+        finally:
+            assert self._value is new_value
+            self._value = previous
+
 
 def find_local_repo_dir(repo_id: str, revision: Optional[str] = None) -> Optional[str]:
     import huggingface_hub as hf
