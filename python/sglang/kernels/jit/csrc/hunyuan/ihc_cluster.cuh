@@ -22,6 +22,7 @@
 #include <sgl_kernel/type.cuh>
 #include <sgl_kernel/utils.cuh>
 #include <sgl_kernel/vec.cuh>
+#include <sgl_kernel/warp.cuh>
 
 #include <sgl_kernel/ptx/barrier.cuh>
 
@@ -127,13 +128,6 @@ SGL_DEVICE float halfwarp_sum(float x) {
 #pragma unroll
   for (int o = kLanes / 2; o > 0; o /= 2)
     x = __fadd_rn(x, __shfl_xor_sync(halfwarp_mask(), x, o));
-  return x;
-}
-
-SGL_DEVICE float halfwarp_max(float x) {
-#pragma unroll
-  for (int o = kLanes / 2; o > 0; o /= 2)
-    x = fmaxf(x, __shfl_xor_sync(halfwarp_mask(), x, o));
   return x;
 }
 
@@ -468,7 +462,7 @@ __global__ __launch_bounds__(Hy4IhcClusterShape<kHC, kH, kSplit, kTB>::kThreads,
 #pragma unroll
         for (int k = 0; k < kVec; ++k)
           amax = fmaxf(amax, fabsf(yv[k]));
-        amax = fmaxf(halfwarp_max(amax), 1e-10f);
+        amax = fmaxf(warp::reduce_max<kLanes>(amax, halfwarp_mask()), 1e-10f);
         const float quant_scale = hy4_ihc::ptx::div_approx_ftz(448.0f, amax);
         AlignedVector<fp8x2_e4m3_t, kVec / 2> q;
 #pragma unroll

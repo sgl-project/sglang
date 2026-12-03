@@ -7,6 +7,7 @@ import sys
 import pytest
 import torch
 
+from sglang.kernels.jit.utils import cache_once
 from sglang.kernels.jit.utils.compile.parallel import parallel_compile
 from sglang.kernels.ops.layernorm import hy4_ihc_cluster as cl
 from sglang.kernels.ops.layernorm import hy4_ihc_single_pass as sp
@@ -273,25 +274,32 @@ def test_dispatcher_hands_larger_batches_to_triton():
         assert len(hy4_ihc_post_pre_norm(*args, single_pass=True, cluster=True)) == 3
 
 
-def test_no_compile_after_prepare():
-    """prepare_hy4_ihc_cluster builds every config the dispatch table can pick;
-    serving-time token counts must not load another module."""
+def test_no_compile_after_prepare(monkeypatch):
+    """From cold caches, prepare_hy4_ihc_cluster builds every config and dispatch
+    table; serving-time token counts then load no module and query no occupancy."""
+    monkeypatch.setattr(cl, "_module", cache_once(cl._module.__wrapped__))
+    build_plan = cl._plan.__wrapped__
+    plans_built = []
+
+    def plan(variant, device_index):
+        plans_built.append((variant, device_index))
+        return build_plan(variant, device_index)
+
+    monkeypatch.setattr(cl, "_plan", cache_once(plan))
     variants = ((True, True, True), (True, True, False), (False, False, True))
     cl.prepare_hy4_ihc_cluster(
         hc_mult=4, hidden_size=3072, device=torch.device("cuda"), variants=variants
     )
-    real = cl.load_jit
+    assert len(plans_built) == len(variants)
 
     def no_compile(*args, **kwargs):
         raise AssertionError(f"compiled after prepare: {args}")
 
-    cl.load_jit = no_compile
-    try:
-        for has_out, out_norm, quant in variants:
-            for T in range(1, _max_tokens(4, 3072, has_out, out_norm, quant) + 1):
-                _call(_inputs(T, 4, 3072, has_out, out_norm, seed=T), quant=quant)
-    finally:
-        cl.load_jit = real
+    monkeypatch.setattr(cl, "load_jit", no_compile)
+    for has_out, out_norm, quant in variants:
+        for T in range(1, _max_tokens(4, 3072, has_out, out_norm, quant) + 1):
+            _call(_inputs(T, 4, 3072, has_out, out_norm, seed=T), quant=quant)
+    assert len(plans_built) == len(variants)
 
 
 def test_supported_shapes_only():
