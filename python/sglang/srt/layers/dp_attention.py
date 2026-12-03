@@ -1027,6 +1027,16 @@ def is_dp_gatherv_active() -> bool:
     )
 
 
+def dp_gather_is_variable(forward_batch: ForwardBatch) -> bool:
+    """Whether this batch's DP gather is the variable-length all_gatherv, which
+    a reduce_scatterv over the same per-rank sizes inverts."""
+    return (
+        is_dp_gatherv_active()
+        and forward_batch.dp_padding_mode is not None
+        and not forward_batch.dp_padding_mode.is_max_len()
+    )
+
+
 def _dp_gatherv_sizes(forward_batch) -> Optional[List[int]]:
     """Per-rank CPU token counts for the buffer being gathered. The MoE gather
     passes a ForwardBatch (global_num_tokens_cpu); the logits gather passes a
@@ -1121,11 +1131,7 @@ def _dp_gather(
             global_tokens, local_tokens, forward_batch, is_partial, cp_shard_counts
         )
         return
-    if (
-        is_dp_gatherv_active()
-        and forward_batch.dp_padding_mode is not None
-        and not forward_batch.dp_padding_mode.is_max_len()
-    ):
+    if dp_gather_is_variable(forward_batch):
         # The gatherv per-rank sizes MUST sum to the pre-allocated global buffer
         # (the MoE runs on the whole buffer, so any unfilled tail = garbage).
         # The buffer was sized from the ceil_align'd global_num_tokens stored via
@@ -1360,6 +1366,71 @@ def _tbo_event(key) -> torch.cuda.Event:
         ev = torch.cuda.Event()
         pool[key] = ev
     return ev
+
+
+def dp_shard_sizes(
+    rank_sizes: List[int], attn_tp_size: int
+) -> Tuple[List[int], List[int]]:
+    """Split per-TP-rank row counts of a value replicated over attention TP into
+    one count per DP rank and one shard per TP rank: the layout that
+    ``dp_gather_async`` gathers into and ``dp_reduce_scatterv_async`` returns
+    from."""
+    if attn_tp_size < 1 or len(rank_sizes) % attn_tp_size != 0:
+        raise ValueError(f"Invalid TBO topology: {len(rank_sizes)=}, {attn_tp_size=}")
+
+    dp_sizes = []
+    shard_sizes = []
+    for start in range(0, len(rank_sizes), attn_tp_size):
+        replicas = rank_sizes[start : start + attn_tp_size]
+        if any(size != replicas[0] for size in replicas):
+            raise ValueError(f"TBO token counts differ within attention TP: {replicas}")
+        if replicas[0] % attn_tp_size != 0:
+            raise ValueError(
+                f"TBO token count {replicas[0]} is not divisible by "
+                f"attention TP size {attn_tp_size}"
+            )
+        dp_sizes.append(replicas[0])
+        shard_sizes.extend([replicas[0] // attn_tp_size] * attn_tp_size)
+    return dp_sizes, shard_sizes
+
+
+def dp_attn_tp_shard(local_tokens: torch.Tensor, shard_sizes: List[int]):
+    """This rank's attention-TP shard of DP-local rows replicated over attention
+    TP, the rows it contributes to a gather over ``shard_sizes``."""
+    parallel = get_parallel()
+    shard = local_tokens
+    if parallel.attn_tp_size > 1:
+        shard = local_tokens.tensor_split(parallel.attn_tp_size)[
+            parallel.attn_tp_rank
+        ].contiguous()
+    assert shard.shape[0] == shard_sizes[parallel.tp_group.rank_in_group]
+    return shard
+
+
+def dp_gather_async(
+    global_tokens: torch.Tensor,
+    local_tokens: torch.Tensor,
+    forward_batch: ForwardBatch,
+    shard_sizes: List[int],
+    event_key=("gather", 0),
+) -> Tuple[torch.cuda.Event, torch.Tensor]:
+    """Launch the TBO DP gather on the shared comm stream, the inverse of
+    ``dp_reduce_scatterv_async`` over the same ``shard_sizes``. Returns the
+    event and the tensor the gather reads, to keep alive until the event."""
+    parallel = get_parallel()
+    sent = dp_attn_tp_shard(local_tokens, shard_sizes)
+    comm = get_dp_tbo_comm_stream()
+    compute = torch.cuda.current_stream()
+    ev = _tbo_event(event_key)
+    with torch.cuda.stream(comm):
+        comm.wait_stream(compute)
+        if parallel.attn_tp_size == 1:
+            # Keeps the DP gather's optional FP8 wire format.
+            dp_gather_replicate(global_tokens, local_tokens, forward_batch)
+        else:
+            parallel.tp_group.all_gatherv(sent, sizes=shard_sizes, output=global_tokens)
+        ev.record(comm)
+    return ev, sent
 
 
 # Persistent grow-only buffers for non-EP DP TBO, keyed by (kind, tbo_subbatch).
