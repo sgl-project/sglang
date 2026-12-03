@@ -71,6 +71,7 @@ from sglang.srt.utils.device import get_device_capability
 if TYPE_CHECKING:
     from sglang.srt.mem_cache.kv.alloc.iteration_ids import IterationIds
     from sglang.srt.layers.radix_attention import RadixAttention
+    from sglang.srt.managers.schedule_batch import ScheduleBatch
     from sglang.srt.mem_cache.page_interleave_pool import PageInterleaveKVPoolMixin
     from sglang.srt.model_executor.model_runner import ModelRunner
     from sglang.srt.speculative.dflash_draft_ring import DFlashDraftKVRing
@@ -262,6 +263,11 @@ class FlashAttentionBackend(AttentionBackend):
         # seq_lens_cpu / seq_lens_sum D2H sync is ever needed.
         self.needs_cpu_seq_lens = False
         self.use_mla = model_runner.model_config.attention_arch == AttentionArch.MLA
+        self._prefers_eager_mha_prefill = (
+            self._eager_mha_prefill_rule(model_runner)
+            if fa_impl_ver == 3 and self.use_mla
+            else None
+        )
         self.runner_ids = model_runner.runner_ids
         self.skip_prefill = skip_prefill
         self.attn_cp_size = get_parallel().attn_cp_size
@@ -1110,6 +1116,34 @@ class FlashAttentionBackend(AttentionBackend):
         ):
             return self.speculative_step_id + 1
         return 0
+
+    @staticmethod
+    def _eager_mha_prefill_rule(model_runner: ModelRunner):
+        from sglang.srt.models.deepseek_common.attention_backend_handler import (
+            eager_mha_prefill_local_heads,
+            prefers_eager_mha_prefill,
+        )
+
+        heads = eager_mha_prefill_local_heads(model_runner)
+        if not heads:
+            return None
+        return functools.partial(prefers_eager_mha_prefill, num_local_heads=heads)
+
+    def can_run_prefill_cuda_graph(self, forward_batch: ForwardBatch) -> bool:
+        # The prefill graph replays DeepSeek MLA prefill as absorbed MLA; a
+        # batch that runs faster eagerly as MHA leaves the graph.
+        return self._prefers_eager_mha_prefill is None or not (
+            self._prefers_eager_mha_prefill(
+                forward_batch.extend_prefix_lens_cpu, forward_batch.extend_seq_lens_cpu
+            )
+        )
+
+    def vote_prefill_cuda_graph(self, batch: ScheduleBatch) -> bool:
+        """`can_run_prefill_cuda_graph` judged from the schedule batch, so every
+        DP rank reaches the same replay-or-eager verdict."""
+        return self._prefers_eager_mha_prefill is None or not (
+            self._prefers_eager_mha_prefill(batch.prefix_lens, batch.extend_lens)
+        )
 
     def init_forward_metadata(self, forward_batch: ForwardBatch):
         """Initialize forward metadata hence all layers in the forward pass can reuse it."""
