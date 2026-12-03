@@ -6,8 +6,9 @@ use dynamo_renderer::kimi_k3::KimiK3Formatter;
 use dynamo_renderer::{OAIChatLikeRequest, OAIPromptFormatter, RenderedPrompt};
 use serde_json::{Map, Value, json};
 
-use super::pydantic_dump::{engine_message, pydantic_bool, tool_arguments};
+use super::pydantic_dump::{engine_message, tool_arguments};
 use super::schema_types::normalize_json_schema_types;
+use crate::py::pydantic_bool;
 use crate::render::RenderError;
 use crate::render::reasoning::{requested_effort, requested_thinking};
 

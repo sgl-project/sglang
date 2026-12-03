@@ -8,10 +8,11 @@ use dynamo_protocols::types::{ChatCompletionRequestMessage, CreateChatCompletion
 use dynamo_renderer::RenderedPrompt;
 use serde_json::{Value, json};
 
-use super::models::{continues_final_message, function_dump, pydantic_bool, split_continuation};
+use super::models::{continues_final_message, function_dump, split_continuation};
 use super::{
     ChatFormatter, TemplateArgsRequest, TemplateError, requested_effort, requested_thinking,
 };
+use crate::py::pydantic_bool;
 
 /// What SGLang's chat layer reads off a raw chat body (not re-validated) for its template.
 #[derive(Debug, Clone)]

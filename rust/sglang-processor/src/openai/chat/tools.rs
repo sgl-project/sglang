@@ -8,7 +8,7 @@ use serde_json::{Map, Value, json};
 
 use super::{Unsupported, schema_is_standard};
 use crate::openai::kimi_k3_tag::ForcedChoice;
-use crate::render::pydantic_bool;
+use crate::py::pydantic_bool;
 
 const DEFINITION_KEYS: [&str; 2] = ["$defs", "definitions"];
 
@@ -169,12 +169,6 @@ impl RequestTools {
     /// the output by them.
     pub(super) fn parse(raw: &Map<String, Value>) -> Result<Option<Self>, Unsupported> {
         let choice = ToolChoice::parse(raw.get("tool_choice"))?;
-        if raw
-            .get("parallel_tool_calls")
-            .is_some_and(|p| !p.is_boolean())
-        {
-            return Err(Unsupported("tool_choice"));
-        }
         let tools: Vec<Tool> = match raw.get("tools") {
             None | Some(Value::Null) => Vec::new(),
             Some(Value::Array(tools)) => tools

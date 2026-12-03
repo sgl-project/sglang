@@ -1,5 +1,6 @@
 //! Python's `json.dumps` and `str.strip`, which SGLang's output text and
-//! tool-call arguments go through.
+//! tool-call arguments go through, and pydantic's lax `bool`, which its
+//! request models read flags with.
 
 use std::collections::HashMap;
 
@@ -483,6 +484,26 @@ fn py_space(c: char) -> bool {
 
 pub(crate) fn py_strip(text: &str) -> &str {
     text.trim_matches(py_space)
+}
+
+/// pydantic's lax `bool`: booleans, 0 and 1, and the yes/no words in any case.
+#[cfg(any(feature = "openai", feature = "render"))]
+pub(crate) fn pydantic_bool(value: &Value) -> Result<bool, String> {
+    let parsed = match value {
+        Value::Bool(value) => Some(*value),
+        Value::Number(number) => match number.as_f64() {
+            Some(0.0) => Some(false),
+            Some(1.0) => Some(true),
+            _ => None,
+        },
+        Value::String(text) => match text.to_lowercase().as_str() {
+            "0" | "off" | "f" | "false" | "n" | "no" => Some(false),
+            "1" | "on" | "t" | "true" | "y" | "yes" => Some(true),
+            _ => None,
+        },
+        _ => None,
+    };
+    parsed.ok_or_else(|| format!("expected a boolean, got {value}"))
 }
 
 #[cfg(test)]

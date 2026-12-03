@@ -17,7 +17,7 @@ use super::kimi_k3_tag::{auto_tool_call_tag, forced_tool_call_tag, none_tool_cal
 use super::kimi_k3_wire::{self, ChatWire, KimiK3Wire};
 use super::request::{
     OneOrList, ResponseFormat, StreamOptions, custom_labels, default_model, format_json_schema,
-    lora_path, one, usage_flags, yes,
+    lax_bool, lora_path, one, usage_flags, yes,
 };
 use super::wire::{
     Reply, StreamState, abort_event, abort_status, cached_per_prompt, client_abort_reply,
@@ -360,6 +360,8 @@ struct ChatRequest {
     #[serde(default = "yes")]
     stream_reasoning: bool,
     chat_template_kwargs: Option<Map<String, Value>>,
+    #[serde(default = "yes", deserialize_with = "lax_bool")]
+    parallel_tool_calls: bool,
     custom_logit_processor: Option<OneOrList<Option<String>>>,
     custom_params: Option<Map<String, Value>>,
     watermark: Option<WatermarkRequestConfig>,
@@ -509,7 +511,6 @@ pub fn lower_chat(
         return Err(Unsupported("tool_grammar"));
     }
     let tool_definitions = raw.get("tools").and_then(Value::as_array).cloned();
-    let parallel_tool_calls = raw.get("parallel_tool_calls") != Some(&Value::Bool(false));
     let tool_parsing = match (tool_call_parser, parses_tools, &tool_definitions) {
         (Some(parser), true, Some(definitions)) if deepseek.is_none() => {
             tool_detector(parser, definitions).ok_or(Unsupported("tool_parser"))?;
@@ -618,7 +619,7 @@ pub fn lower_chat(
         if constrained {
             return Err(Unsupported("tool_choice"));
         }
-        let tag = forced_tool_call_tag(definitions, forced, parallel_tool_calls)
+        let tag = forced_tool_call_tag(definitions, forced, request.parallel_tool_calls)
             .ok_or(Unsupported("invalid_request"))?;
         sampling.structural_tag = Some(python_json(&tag, true));
     } else if let (Some((tool_parser, _)), Some(definitions)) = (&tool_parsing, &tool_definitions)
@@ -630,7 +631,7 @@ pub fn lower_chat(
             .map(|config| config.think_tokens())
             .unwrap_or_default();
         let strip: Vec<&str> = strip.into_iter().filter(|t| !t.is_empty()).collect();
-        if let Some(tag) = auto_tool_call_tag(definitions, parallel_tool_calls, &strip)? {
+        if let Some(tag) = auto_tool_call_tag(definitions, request.parallel_tool_calls, &strip)? {
             sampling.structural_tag = Some(python_json(&tag, true));
         }
     } else if tools
@@ -647,7 +648,7 @@ pub fn lower_chat(
     // Without a tool parser, `get_json_schema_constraint` constrains a forced call.
     if let Some(tools) = &tools
         && tool_call_parser.is_none()
-        && let Some(schema) = tools.json_schema_constraint(parallel_tool_calls)?
+        && let Some(schema) = tools.json_schema_constraint(request.parallel_tool_calls)?
     {
         let constrained = [
             &sampling.regex,
@@ -1766,6 +1767,125 @@ impl ChatResponder {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `parallel_tool_calls` is read as pydantic's lax `bool`: a false word
+    /// or 0 limits K3's tags to one call as `false` does, a true one keeps
+    /// them parallel, and a value pydantic refuses, `null` included, goes to
+    /// the engine for its 400.
+    #[test]
+    fn parallel_tool_calls_is_a_lax_bool() {
+        let k3 = ChatModel {
+            chat_encoding_spec: Some("kimi_k3".into()),
+            ..ChatModel::default()
+        };
+        let settings = OpenAiSettings {
+            reasoning_parser: Some("kimi_k3".into()),
+            tool_call_parser: Some("kimi_k3".into()),
+            tool_strict_level: Some(0),
+            ..OpenAiSettings::default()
+        };
+        let lower = |choice: &str, parallel: Option<Value>| {
+            let mut body = json!({
+                "model": "m",
+                "messages": [{"role": "user", "content": "weather?"}],
+                "tools": [{"type": "function", "function": {"name": "get_weather"}}],
+                "tool_choice": choice,
+            });
+            if let Some(parallel) = parallel {
+                body["parallel_tool_calls"] = parallel;
+            }
+            let (generate, _) = lower_chat(
+                &serde_json::to_vec(&body).unwrap(),
+                &OpenAiHeaders::default(),
+                &settings,
+                &k3,
+                |_: &Value| Some(vec![1]),
+                None,
+            )?;
+            let sampling = serde_json::to_value(&generate).unwrap()["sampling_params"].clone();
+            Ok(
+                serde_json::from_str::<Value>(sampling["structural_tag"].as_str().unwrap())
+                    .unwrap(),
+            )
+        };
+        // The auto tag stops after its first call, then admits the message close.
+        let auto_serial = |tag: Value| tag["format"]["type"] == "sequence";
+        // The forced tag's tools section holds the one call itself.
+        let forced_serial = |tag: Value| tag["format"]["elements"][1]["content"]["type"] == "tag";
+        for (parallel, serial) in [
+            (None, false),
+            (Some(json!(true)), false),
+            (Some(json!("true")), false),
+            (Some(json!("YES")), false),
+            (Some(json!(1)), false),
+            (Some(json!(false)), true),
+            (Some(json!("false")), true),
+            (Some(json!("0")), true),
+            (Some(json!("Off")), true),
+            (Some(json!(0)), true),
+            (Some(json!(0.0)), true),
+        ] {
+            assert_eq!(
+                auto_serial(lower("auto", parallel.clone()).unwrap()),
+                serial,
+                "{parallel:?}"
+            );
+            assert_eq!(
+                forced_serial(lower("required", parallel.clone()).unwrap()),
+                serial,
+                "{parallel:?}"
+            );
+        }
+        for parallel in [
+            json!(null),
+            json!("maybe"),
+            json!(2),
+            json!([false]),
+            json!({}),
+        ] {
+            assert_eq!(
+                lower("auto", Some(parallel.clone())).err(),
+                Some(Unsupported("unparsed_request")),
+                "{parallel}"
+            );
+        }
+    }
+
+    /// Without a tool parser, a forced call's JSON schema allows one call for a
+    /// lax false `parallel_tool_calls` (`maxItems: 1`) and any number for a
+    /// true one.
+    #[test]
+    fn parallel_tool_calls_bounds_the_forced_call_schema() {
+        let lower = |parallel: Value| {
+            let body = json!({
+                "model": "m",
+                "messages": [{"role": "user", "content": "weather?"}],
+                "tools": [{"type": "function", "function": {"name": "get_weather"}}],
+                "tool_choice": "required",
+                "parallel_tool_calls": parallel,
+            });
+            let (generate, _) = lower_chat(
+                &serde_json::to_vec(&body).unwrap(),
+                &OpenAiHeaders::default(),
+                &OpenAiSettings::default(),
+                &ChatModel::default(),
+                |_: &Value| Some(vec![1]),
+                None,
+            )
+            .unwrap();
+            let sampling = serde_json::to_value(&generate).unwrap()["sampling_params"].clone();
+            serde_json::from_str::<Value>(sampling["json_schema"].as_str().unwrap()).unwrap()
+        };
+        for (parallel, max_items) in [
+            (json!(true), Value::Null),
+            (json!("yes"), Value::Null),
+            (json!(false), json!(1)),
+            (json!("false"), json!(1)),
+            (json!(0), json!(1)),
+        ] {
+            assert_eq!(lower(parallel.clone())["maxItems"], max_items, "{parallel}");
+        }
+    }
 
     /// Kimi K3 starts in reasoning unless the merged kwargs turn `thinking` off;
     /// a parser the port does not cover keeps its own default.
