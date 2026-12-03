@@ -136,6 +136,10 @@ def build_hidream_o1_attention_mask(
         diagonal=1,
     )
     mask[:, text_len - 1 :, :] = 0
+    if device.type == "cuda" and seq_len % 8:
+        # Efficient SDPA aligns additive-bias strides to eight elements. Keep
+        # its padded layout once per request instead of repacking every layer.
+        mask = torch.nn.functional.pad(mask, (0, -seq_len % 8))[..., :seq_len]
     return mask.unsqueeze(1)
 
 
