@@ -3679,6 +3679,16 @@ class IncModelLoader(DefaultModelLoader):
     Model loader that applies Intel AutoRound quantization
     """
 
+    def model_quant_config(
+        self, model_config: ModelConfig
+    ) -> Optional[QuantizationConfig]:
+        # An unquantized checkpoint is quantized by AutoRound, which builds its
+        # own model rather than one of sglang's model classes, so no sglang
+        # quant config applies.
+        if not model_config._is_already_quantized():
+            return None
+        return super().model_quant_config(model_config)
+
     def load_model(
         self,
         *,
@@ -3779,6 +3789,16 @@ class ModelOptModelLoader(DefaultModelLoader):
     """
     Model loader that applies NVIDIA Model Optimizer quantization
     """
+
+    def model_quant_config(
+        self, model_config: ModelConfig
+    ) -> Optional[QuantizationConfig]:
+        # An unquantized checkpoint is calibrated and exported as a Transformers
+        # model, not built from sglang's model classes, so no sglang quant
+        # config applies (and its ModelOpt metadata does not exist yet).
+        if not model_config._is_already_quantized():
+            return None
+        return super().model_quant_config(model_config)
 
     def _setup_modelopt_quantization(
         self,
