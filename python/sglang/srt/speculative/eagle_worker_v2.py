@@ -542,6 +542,7 @@ class EagleDraftWorker(EagleDraftWorkerBase):
         # plus the uncompressed tail of the capture position).
         expanded_width = pool.qsa_token_topk + pool.qsa_compress_ratio - 1
         state_cls = QSAMTPSharedSparseIndices
+        state_kwargs = {}
         if _is_npu:
             from sglang.srt.hardware_backend.npu.attention.qsa_config import (
                 supports_qsa_block_attention,
@@ -554,12 +555,14 @@ class EagleDraftWorker(EagleDraftWorkerBase):
 
                 # [NPU QSA block path] Save draft-extend block IDs for later draft steps.
                 state_cls = DraftBlockIndices
+                state_kwargs["compress_ratio"] = pool.qsa_compress_ratio
         state = state_cls(
             layer_ids=layer_ids,
             num_requests=self.draft_runner.req_to_token_pool.req_to_token.shape[0],
             token_topk=expanded_width,
             tail_width=get_spec().speculative_num_steps + 1,
             device=self.draft_runner.device,
+            **state_kwargs,
         )
         for backend in (self.draft_attn_backend, self.draft_extend_attn_backend):
             backend.set_mtp_shared_sparse_indices(state)

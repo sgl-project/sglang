@@ -474,27 +474,36 @@ class NPUQSAMetadata:
 class DraftBlockIndices(QSAMTPSharedSparseIndices):
     """Reuse the captured block IDs during draft decode. GBSA reads the partial tail."""
 
-    def __init__(self, *, layer_ids, num_requests, tail_width, device, token_topk):
-        """The caller passes 2051 token slots (2048 + 3 for the tail).
-        The draft cache only needs the 512 full block IDs (2051 // 4).
+    def __init__(
+        self, *, layer_ids, num_requests, tail_width, device, token_topk, compress_ratio
+    ):
+        """Cache row for one request, e.g. token_topk=2051 and tail_width=4:
+
+            Token cache: [2051 saved token positions | 4 slots for new draft tokens]
+            Block cache: [ 512 saved block IDs       | 0 extra slots]
+
+        A newly completed block goes on the left. If the last block has only
+        3 of its 4 tokens, GBSA includes those 3 automatically (see
+        residual_block_mode=1 in the GBSA API docs).
         """
         super().__init__(
             layer_ids=layer_ids,
             num_requests=num_requests,
-            token_topk=token_topk // 4,
+            token_topk=token_topk // compress_ratio,
             tail_width=0,
             device=device,
         )
         self.indices.fill_(-1)
-        self.max_new_blocks = (tail_width + 3) // 4
+        self.compress_ratio = compress_ratio
+        self.max_new_blocks = (tail_width + compress_ratio - 1) // compress_ratio
 
     def lookup(self, req_pool_indices, current_positions, layer_id):
         """Reuse saved blocks and add any completed by the latest draft tokens."""
         slot = self.layer_slots[int(layer_id)]
         rows = req_pool_indices.long()
         blocks = self.indices[slot, rows]
-        first = self.captured_len[slot, rows] // 4
-        end = (current_positions + 1) // 4
+        first = self.captured_len[slot, rows] // self.compress_ratio
+        end = (current_positions + 1) // self.compress_ratio
         for offset in range(self.max_new_blocks):
             block = first + offset
             # argmin picks an empty slot (-1) first, then the oldest block (lowest ID).
