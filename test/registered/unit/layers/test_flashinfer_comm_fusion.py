@@ -924,6 +924,7 @@ class TestMnnvlPrefillSizingAndHardening(CustomTestCase):
             got = (pf_calls[0]["max_token_num"], pf_calls[0]["hidden_dim"], obs_tmp)
             self.assertEqual(got, (4096, 4096, [("trtllm", "/tmp")]))
 
+            tempfile.tempdir = saved
             with tempfile.TemporaryDirectory() as base_tmp:
                 long_dir = os.path.join(base_tmp, "a" * 40, "b" * 40)
                 os.makedirs(long_dir)
