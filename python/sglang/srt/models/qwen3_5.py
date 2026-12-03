@@ -414,6 +414,7 @@ class Qwen3_5GatedDeltaNet(nn.Module):
         self._bind_packed_weight_loaders(self.in_proj_ba)
         self._fused_in_proj_weight: Optional[torch.Tensor] = None
         self._fused_in_proj_qkvz_width = 0
+        self._fused_in_proj_min_tokens = 0
         self._fused_in_proj_ba_width = 0
         self._fused_in_proj_scale: Optional[torch.Tensor] = None
         self._fused_in_proj_sources = None
@@ -894,9 +895,9 @@ class Qwen3_5GatedDeltaNet(nn.Module):
             not _use_aiter
             and self._fused_in_proj_weight is not None
             and hidden_states.dtype == torch.bfloat16
-            # Measured on cuBLAS above ~1k rows:
-            # the merged (m, 4120) GEMM is ~10% slower than the two separate GEMMs.
-            and hidden_states.shape[0] <= 1024
+            # cuBLAS does not consistently favor packing above 1k rows;
+            # larger prefills keep the separate projections.
+            and self._fused_in_proj_min_tokens <= hidden_states.shape[0] <= 1024
         ):
             fused_out = bf16_gemm_dispatch(
                 hidden_states, self._fused_in_proj_weight, None
@@ -1871,7 +1872,22 @@ class Qwen3_5ForCausalLM(nn.Module):
         return self.embed_tokens
 
     def prepare_before_cuda_graph_capture(self, model_runner) -> None:
-        if _use_aiter and self.config.model_type in _QWEN3_5_ROCM_PACKED_MODEL_TYPES:
+        # On Hopper the 27B BF16 projections benefit from packing in prefill;
+        # small decode batches keep the concurrent separate GEMMs.
+        cuda_27b = (
+            _is_cuda
+            and self.config.model_type == "qwen3_5_text"
+            and self.config.hidden_size == 5120
+            and self.config.linear_num_key_heads == 16
+            and self.config.linear_num_value_heads == 48
+            and self.config.linear_key_head_dim == 128
+            and self.config.linear_value_head_dim == 128
+            and get_parallel().tp_size == 1
+            and torch.cuda.get_device_capability()[0] == 9
+        )
+        if cuda_27b or (
+            _use_aiter and self.config.model_type in _QWEN3_5_ROCM_PACKED_MODEL_TYPES
+        ):
             packed = 0
             mxfp4 = 0
             for module in self.modules():
@@ -1881,6 +1897,8 @@ class Qwen3_5ForCausalLM(nn.Module):
                         for name in _gdn_online_mxfp4
                     )
                     module.finalize_fused_in_proj()
+                    if cuda_27b:
+                        module._fused_in_proj_min_tokens = 64
                     packed += int(module._fused_in_proj_weight is not None)
             logger.info(
                 "Packed BF16/FP8 GDN input projection enabled for %d layers", packed
@@ -2427,6 +2445,10 @@ class Qwen3_5ForConditionalGeneration(Qwen3VLForConditionalGeneration):
 
     def get_hidden_dim(self, module_name: str, layer_idx: int):
         return self.model.get_hidden_dim(module_name, layer_idx)
+
+    def prepare_before_cuda_graph_capture(self, model_runner) -> None:
+        if _is_cuda:
+            self.model.prepare_before_cuda_graph_capture(model_runner)
 
     def should_apply_lora(self, module_name: str) -> bool:
         return module_name.startswith("model.layers.")
