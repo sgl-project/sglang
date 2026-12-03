@@ -804,6 +804,14 @@ class TpModelWorker(BaseTpWorker):
                 return batch_result
 
             if not forward_batch.is_prefill_only:
+                if (
+                    self.sampling_barrier is not None
+                    and batch is not None
+                    and batch.forward_mode.is_mixed()
+                    and batch.has_grammar
+                ):
+                    # Running rows' grammar FSMs still lack the queued results' tokens.
+                    self.sampling_barrier()
                 # For normal requests, sample the next token ids.
                 batch_result.next_token_ids = self.model_runner.sample(
                     logits_output, forward_batch
