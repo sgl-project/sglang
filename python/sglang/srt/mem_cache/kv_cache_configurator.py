@@ -154,7 +154,9 @@ def _should_elide_dsa_index_k(*, is_draft_worker: bool) -> bool:
     if _is_npu and memory_config.enable_hierarchical_cache:
         return False
     return (
-        not memory_config.enable_hisparse
+        # HiSparse target shared-topk layers never read index-K. Keep the
+        # speculative path dense until its cache lifecycle is validated too.
+        (not memory_config.enable_hisparse or get_spec().speculative_algorithm is None)
         and not is_draft_worker
         and not memory_config.enable_unified_cache_external_linker
     )
@@ -1312,7 +1314,7 @@ class KVCacheConfigurator:
                     if _pd_prefill_skips_mamba_spec_state()
                     else max_speculative_num_draft_tokens()
                 ),
-                disable_overlap_schedule=get_schedule().disable_overlap_schedule,
+                launches_before_result=get_schedule().launches_before_result,
                 decode_pre_alloc_size=decode_pre_alloc_size,
                 mamba_full_memory_ratio=get_schedule().mamba_full_memory_ratio,
             ),
@@ -2493,8 +2495,8 @@ class KVCacheConfigurator:
             and self.kv_cache_dtype == torch.int8
             and dsa_cp_layer_shard_rank is not None
         ):
-            # The layer-split pool allocates its indexer cache in the main KV
-            # store dtype; the INT8 record keeps a BF16 indexer.
+            # The layer-split pool uses FP32 indexer scales for packed KV;
+            # the INT8 indexer requires FP16 scales.
             raise ValueError(
                 "--kv-cache-dtype int8 is not supported with "
                 "--enable-dsa-cache-layer-split. Disable the layer split or use "
@@ -3462,7 +3464,7 @@ class KVCacheConfigurator:
                 return 1
             return 1 + get_mamba_tracking_slots(
                 extra_buffer=True,
-                overlap=not get_schedule().disable_overlap_schedule,
+                overlap=get_schedule().launches_before_result,
                 lazy=get_exec().mamba.enable_mamba_extra_buffer_lazy,
             )
 
@@ -3473,13 +3475,13 @@ class KVCacheConfigurator:
 
         additional_ratio = 0
         if get_exec().mamba.enable_mamba_extra_buffer:
-            if get_schedule().disable_overlap_schedule:
+            if not get_schedule().launches_before_result:
                 assert not get_exec().mamba.enable_mamba_extra_buffer_lazy, (
                     "Lazy extra buffer requires overlap schedule (--disable-overlap-schedule is incompatible)"
                 )
             additional_ratio = get_mamba_tracking_slots(
                 extra_buffer=True,
-                overlap=not get_schedule().disable_overlap_schedule,
+                overlap=get_schedule().launches_before_result,
                 lazy=get_exec().mamba.enable_mamba_extra_buffer_lazy,
             )
         elif skip_decode_lock:
@@ -3755,7 +3757,7 @@ class KVCacheConfigurator:
                 radix_cache=not get_memory().disable_radix_cache,
                 decode_only=get_disagg().disaggregation_mode == "decode",
                 extra_buffer=get_exec().mamba.enable_mamba_extra_buffer,
-                overlap=not schedule.disable_overlap_schedule,
+                overlap=schedule.launches_before_result,
                 lazy=get_exec().mamba.enable_mamba_extra_buffer_lazy,
                 skip_decode_lock=envs.SGLANG_OPT_MAMBA_SKIP_DECODE_LOCK.get(),
             ),

@@ -232,7 +232,7 @@ pub struct InsertResult {
     pub swa_branch_inserted: bool,
     /// The deepest host-backed node an insert_host attached or matched.
     pub inserted_host_node: Option<NodeId>,
-    /// Whether write-through rejected a host suffix below an unbacked parent.
+    /// Whether a conflicting rotation or an unbacked parent rejected host pages.
     pub host_insert_dropped: bool,
     /// Incoming ranges retained by each component, in key-relative atom offsets.
     pub adopted_ranges: Option<HashMap<ComponentType, Vec<(usize, usize)>>>,
@@ -4256,7 +4256,8 @@ impl<K: ChildKeyType> UnifiedTreeCore<K> {
             key,
             host_value,
             hash_value,
-            None,
+            /* priority = */ None,
+            /* rotation_base = */ None,
         )
     }
 
@@ -4270,6 +4271,7 @@ impl<K: ChildKeyType> UnifiedTreeCore<K> {
         host_value: Tensor,
         hash_value: Vec<String>,
         priority: Option<i64>,
+        rotation_base: Option<i64>,
     ) -> Result<InsertResult, TreeCoreRuntimeError> {
         let total_len = key.atom_len();
         let mut node_id = self.arena.resolve(node_id)?;
@@ -4300,6 +4302,21 @@ impl<K: ChildKeyType> UnifiedTreeCore<K> {
                 node.priority = node.priority.max(priority);
                 ancestor = node.try_parent();
             }
+        }
+
+        if let Some(rotation_base) = rotation_base
+            && let Some(child_id) = self.arena.child_on_page_in_namespace(
+                node_id,
+                namespace,
+                key.page_at(0, self.page_size),
+            )
+            && self.arena.node(child_id).rotation_base != Some(rotation_base)
+        {
+            return Ok(InsertResult {
+                total_len,
+                host_insert_dropped: true,
+                ..Default::default()
+            });
         }
 
         // Walk cursor: atoms of `key` already matched structurally.
@@ -4427,6 +4444,7 @@ impl<K: ChildKeyType> UnifiedTreeCore<K> {
             namespace,
         );
         self.set_tlru_lens_and_raise_history_(new_node_id, node_id);
+        self.arena.node_mut(new_node_id).rotation_base = rotation_base;
         {
             // The suffix moves into a right-sized list; the matched head drops.
             let mut hash_value = hash_value;
@@ -4818,6 +4836,23 @@ impl<K: ChildKeyType> UnifiedTreeCore<K> {
     pub fn rotation_base_of(&self, node_id: NodeId) -> Result<Option<i64>, NodeAccessError> {
         let node_id = self.arena.resolve(node_id)?;
         Ok(self.arena.node(node_id).rotation_base)
+    }
+
+    /// The rotation of the child that the key's first page would extend.
+    pub fn rotation_base_below(
+        &self,
+        node_id: NodeId,
+        namespace: KeyNamespaceRef<'_>,
+        key: &K,
+    ) -> Result<Option<i64>, NodeAccessError> {
+        let node_id = self.arena.resolve(node_id)?;
+        if key.atom_len() == 0 {
+            return Ok(None);
+        }
+        Ok(self
+            .arena
+            .child_on_page_in_namespace(node_id, namespace, key.page_at(0, self.page_size))
+            .and_then(|child_id| self.arena.node(child_id).rotation_base))
     }
 
     /// The rotation base plus the node's first position-page: the shard owner

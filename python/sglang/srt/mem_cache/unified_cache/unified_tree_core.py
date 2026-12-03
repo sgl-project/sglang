@@ -692,6 +692,11 @@ class UnifiedTreeCore(UnifiedTreeCoreInterface):
             parent = parent.parent
         return node.rotation_base + prefix_len // self.page_size
 
+    def rotation_base_below(self, node_id: NodeId, key: RadixKey) -> Optional[int]:
+        """Return the rotation of the child that the first page would extend."""
+        child = self.node_by_id(node_id).children.get(key.child_key(self.page_size))
+        return None if child is None else child.rotation_base
+
     def get_last_hash_value(self, node_id: NodeId) -> Optional[str]:
         """The node's last page hash, or None when it was never hashed."""
         return self.node_by_id(node_id).get_last_hash_value()
@@ -2760,8 +2765,9 @@ class UnifiedTreeCore(UnifiedTreeCoreInterface):
         hash_value: list[str],
         *,
         priority: Optional[int] = None,
+        rotation_base: Optional[int] = None,
     ) -> InsertResult:
-        """Insert a host-side (backuped) tree path descending from the given node."""
+        """Insert host pages, rejecting sharded pages with a conflicting rotation."""
         node = self.node_by_id(node_id)
         total_len = len(key)
         self._touch_node(node)
@@ -2775,6 +2781,16 @@ class UnifiedTreeCore(UnifiedTreeCoreInterface):
                 ancestor = ancestor.parent
 
         child_key = key.child_key(self.page_size)
+        if rotation_base is not None:
+            child = node.children.get(child_key)
+            if child is not None and child.rotation_base != rotation_base:
+                # Load-back draws one cyclic run. Keep the existing chain and
+                # release the arriving pages at the caller.
+                return InsertResult(
+                    prefix_len=0,
+                    total_len=total_len,
+                    host_insert_dropped=True,
+                )
         matched_length = 0
         host_prefix_len = 0
         refilled_host_node = None
@@ -2856,6 +2872,7 @@ class UnifiedTreeCore(UnifiedTreeCoreInterface):
         )
         new_node.parent = node
         new_node.key = key
+        new_node.rotation_base = rotation_base
         if self.tlru_bookkeeping:
             _set_tlru_lens_and_raise_history(new_node, node)
         new_node.hash_value = hash_value

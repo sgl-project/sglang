@@ -1122,6 +1122,7 @@ class RustUnifiedTreeCore(UnifiedTreeCoreInterface):
         hash_value: list[str],
         *,
         priority: Optional[int] = None,
+        rotation_base: Optional[int] = None,
     ) -> InsertResult:
         # Shared identity marks inheritance;
         # equal-but-distinct salts use the explicit path.
@@ -1141,6 +1142,7 @@ class RustUnifiedTreeCore(UnifiedTreeCoreInterface):
             ),
             has_request_cache_salt=has_request_cache_salt,
             priority=priority,
+            rotation_base=rotation_base,
         )
         return InsertResult(
             prefix_len=result.prefix_len,
@@ -1326,6 +1328,14 @@ class RustUnifiedTreeCore(UnifiedTreeCoreInterface):
 
     def rotation_base_of(self, node_id: NodeId) -> Optional[int]:
         return self._binding.rotation_base_of(node_id)
+
+    def rotation_base_below(self, node_id: NodeId, key: RadixKey) -> Optional[int]:
+        return self._binding.rotation_base_below(
+            node_id,
+            key.extra_key,
+            _radix_key_buffer(key[: self.page_size]),
+            key.cache_salt,
+        )
 
     def rotation_phase_of(self, node_id: NodeId) -> Optional[int]:
         return self._binding.rotation_phase_of(node_id)
