@@ -4806,6 +4806,29 @@ class TestIntelXpuLoRABackend(CustomTestCase):
         validate_device_lora_backend(lora_backend="intel_xpu", device="xpu")
 
 
+class TestReplayRoutedExpertsOnRetractionArgs(CustomTestCase):
+    def _check(self, **overrides):
+        args = ServerArgs(model_path="dummy")
+        args.enable_return_routed_experts = True
+        args.moe_runner_backend = "triton"
+        args.enable_replay_routed_experts_on_retraction = True
+        for key, value in overrides.items():
+            setattr(args, key, value)
+        validation_hook.check_replay_routed_experts_on_retraction(args)
+
+    def test_supported_options_start(self):
+        self._check()
+
+    def test_conflicts_are_refused(self):
+        for conflict, overrides in [
+            ("--tp-size > 1", {"tp_size": 2}),
+            ("PD disaggregation", {"disaggregation_mode": "prefill"}),
+        ]:
+            with self.subTest(**overrides):
+                with self.assertRaisesRegex(ValueError, conflict):
+                    self._check(**overrides)
+
+
 class TestKvCacheShardingCompatibility(CustomTestCase):
     def setUp(self):
         super().setUp()

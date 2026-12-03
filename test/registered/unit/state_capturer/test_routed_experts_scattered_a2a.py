@@ -350,7 +350,10 @@ class TestOutputRankHostCache(CustomTestCase):
                 re_mod,
                 "get_exec",
                 return_value=SimpleNamespace(
-                    features=SimpleNamespace(routed_experts_encoding="base64_int32")
+                    features=SimpleNamespace(
+                        routed_experts_encoding="base64_int32",
+                        enable_replay_routed_experts_on_retraction=False,
+                    )
                 ),
             ),
             mock.patch.dict(

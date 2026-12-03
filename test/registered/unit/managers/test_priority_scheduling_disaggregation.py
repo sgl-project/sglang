@@ -94,6 +94,7 @@ class TestDisaggregationPriorityQueueing(unittest.TestCase):
     def _new_req(self, priority=None):
         req = MagicMock(owner_list=None)
         req.exit_via = req.send_via = None
+        req.routed_experts_replay_row_ids = None
         req.kv.holds_kv = req.kv.holds_mamba = False
         req.kv.retraction_backup = None
         req.finished_reason = None
@@ -478,6 +479,7 @@ class TestOptimisticPrefillCacheOwnership(unittest.TestCase):
             rid="req", owner_list=None, metadata_buffer_index=3, pending_bootstrap=True
         )
         req.exit_via = req.send_via = None
+        req.routed_experts_replay_row_ids = None
         req.finished_reason = None
         req.finish_outside_step.side_effect = lambda reason: setattr(
             req, "finished_reason", reason

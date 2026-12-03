@@ -60,6 +60,7 @@ def _make_mock_req(
     req.prefix_len = prefix_len
     req.owned_kv_len = lambda: req.kv.kv_committed_len
     req.exit_via = None
+    req.routed_experts_replay_row_ids = None
     return req
 
 

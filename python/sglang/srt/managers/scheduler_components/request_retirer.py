@@ -14,6 +14,7 @@ from sglang.srt.mem_cache.common import (
     release_kv_cache,
 )
 from sglang.srt.runtime_context import get_disagg
+from sglang.srt.state_capturer import routed_experts_replay
 
 logger = logging.getLogger(__name__)
 
@@ -105,6 +106,7 @@ class RequestRetirer:
             self.hisparse_coordinator.release_request(req)
         if req.kv.holds_kv or req.kv.holds_mamba:
             release_kv_cache(req, self.tree_cache, checkpoint=checkpoint)
+        routed_experts_replay.unpin_replay_rows(req)
 
     def retract(self, req: Req, *, offload_kv: bool) -> bool:
         """Release a retracted request's memory uncheckpointed; return whether it can resume."""
@@ -125,6 +127,10 @@ class RequestRetirer:
             )
         else:
             resumable = req.resumable_by_rebootstrap
+        # Must precede release_kv_cache: the rows are found through the KV slots it frees.
+        routed_experts_replay.pin_replay_rows_before_release(
+            req=req, req_to_token_pool=self.tree_cache.req_to_token_pool
+        )
         # TODO (csy): for preempted requests, we may want to insert into the tree
         if req.kv.holds_kv or req.kv.holds_mamba:
             release_kv_cache(req, self.tree_cache, checkpoint=False)
@@ -139,6 +145,7 @@ class RequestRetirer:
         # retract released the KV without a checkpoint.
         self.tree_cache.finish(req.cache_request_handle, CacheRequestOutcome.ABORT)
         self.beam_coordinator.retire_group(req)
+        routed_experts_replay.unpin_replay_rows(req)
         self.send_abort_output(
             make_abort_req(req, finished_reason=reason.to_json()), req
         )

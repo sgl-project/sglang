@@ -33,6 +33,8 @@ class FakeReq(SimpleNamespace):
     # Req's exit_ledger fields.
     exit_via = None
     send_via = None
+    # Its release unpins these.
+    routed_experts_replay_row_ids = None
 
 
 def release_only_retirer(

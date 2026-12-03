@@ -225,6 +225,7 @@ class BaseTopkCapturer:
         allocate_host_cache: bool = True,
         allocate_device_cache: bool = True,
         host_dtype: torch.dtype = torch.int32,
+        num_spare_host_rows: int = 0,
     ):
         """device_topk_size defaults to topk_size; pass a different value when
         the device buffer needs extra columns (e.g. fused shared experts) that
@@ -232,6 +233,7 @@ class BaseTopkCapturer:
         Without a device cache, forwards capture and copy nothing; without a
         host cache, callers must check has_host_cache before get_topk.
         host_dtype narrows the host cache; _canonicalize_rows must then emit it.
+        With num_spare_host_rows the host cache is a PinnableHostCache.
         """
         self.num_layers = num_layers
         self.topk_size = topk_size
@@ -239,18 +241,22 @@ class BaseTopkCapturer:
             device_topk_size if device_topk_size is not None else topk_size
         )
 
-        self.host_cache = (
-            BaseHostCache(
-                num_tokens=num_tokens,
-                num_layers=num_layers,
-                topk_size=topk_size,
-                name=name,
-                device=device,
-                dtype=host_dtype,
-            )
-            if allocate_host_cache
-            else None
+        host_cache_kwargs = dict(
+            num_tokens=num_tokens,
+            num_layers=num_layers,
+            topk_size=topk_size,
+            name=name,
+            device=device,
+            dtype=host_dtype,
         )
+        if not allocate_host_cache:
+            self.host_cache = None
+        elif num_spare_host_rows:
+            self.host_cache = PinnableHostCache(
+                num_spare_rows=num_spare_host_rows, **host_cache_kwargs
+            )
+        else:
+            self.host_cache = BaseHostCache(**host_cache_kwargs)
         self.device_cache = (
             BaseDeviceCache(
                 max_batch_size=max_batch_size,
