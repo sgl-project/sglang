@@ -1,6 +1,7 @@
 from sglang.srt.environ import envs
 from sglang.srt.layers.attention.tbo_backend import TboAttnBackend
-from sglang.srt.layers.cp.utils import is_cp_active
+from sglang.srt.layers.cp.utils import is_cp_active, is_mla_cp_enabled
+from sglang.srt.model_executor.cuda_graph_config import Backend
 from sglang.srt.model_executor.forward_context import get_attn_backend
 from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.model_executor.runner_backend_utils.breakable_cuda_graph import (
@@ -9,14 +10,22 @@ from sglang.srt.model_executor.runner_backend_utils.breakable_cuda_graph import 
 from sglang.srt.model_executor.runner_backend_utils.tc_piecewise_cuda_graph import (
     is_in_tc_piecewise_cuda_graph,
 )
+from sglang.srt.model_executor.runner_utils.prefill_graph import (
+    is_in_full_prefill_graph,
+)
 from sglang.srt.models.deepseek_common.attention_forward_methods.forward_methods import (
     AttnForwardMethod,
+)
+from sglang.srt.models.deepseek_common.attention_forward_methods.forward_mla import (
+    is_kv_b_lora_active,
 )
 from sglang.srt.models.deepseek_common.utils import _is_hip
 from sglang.srt.runtime_context import (
     get_exec,
+    get_lora,
     get_parallel,
     get_platform,
+    get_schedule,
 )
 from sglang.srt.utils import (
     is_gfx95_supported,
@@ -24,6 +33,79 @@ from sglang.srt.utils import (
 )
 
 MHA_ONE_SHOT_SUPPORTED_BACKENDS = ["fa3", "flashinfer", "flashmla", "aiter"]
+
+# FA3 prices each DeepSeek MLA prefill instead of using the fixed
+# SGLANG_CHUNKED_PREFIX_CACHE_THRESHOLD. Absorbed MLA attends with 576/512 head
+# dims, MHA with 192/128, but MHA first up-projects every cached prefix token
+# through kv_b_proj. We fit both costs to profiled prefills of
+# DeepSeek-V2-Lite (16 heads, 27 layers, TP1) on H100: one cached token costs
+# MHA as much as about 400 causal query-key pairs cost absorbed MLA extra. The
+# ratio holds only on Hopper and for these head dims (qk_nope, qk_rope, v,
+# kv_lora), which DeepSeek-V2 and V3 share; other MLA shapes keep the
+# threshold.
+_MHA_PAIRS_PER_PREFIX_TOKEN = 400
+_PRICED_MLA_HEAD_DIMS = (128, 64, 128, 512)
+
+# The breakable prefill graph replays every prefill as absorbed MLA. A batch
+# runs eagerly as MHA once the pairs it saves outweigh the host time the graph
+# saves. On H100 at 16 local heads the crossover lies between 21M pairs (graph
+# faster) and 34M pairs (eager MHA faster), and we take 24M.
+_EAGER_MHA_MIN_HEAD_PAIRS = 16 * 24_000_000
+
+
+def mha_prefill_saved_pairs(prefix_lens, extend_lens) -> int:
+    """Absorbed-attention query-key pairs that MHA saves over a batch, net of
+    up-projecting the batch's total cached prefix."""
+    pairs = sum(e * (2 * p + e + 1) for p, e in zip(prefix_lens, extend_lens)) // 2
+    return pairs - _MHA_PAIRS_PER_PREFIX_TOKEN * sum(prefix_lens)
+
+
+def fa3_prices_mla_prefill(
+    qk_nope_head_dim, qk_rope_head_dim, v_head_dim, kv_lora_rank
+) -> bool:
+    """Whether the fa3 handler picks MHA for cached prefixes by cost."""
+    return (
+        (qk_nope_head_dim, qk_rope_head_dim, v_head_dim, kv_lora_rank)
+        == _PRICED_MLA_HEAD_DIMS
+        and get_platform().is_sm90
+        and not get_schedule().disable_chunked_prefix_cache
+        and not envs.SGLANG_CHUNKED_PREFIX_CACHE_THRESHOLD.is_set()
+        and not get_exec().deterministic.enable_deterministic_inference
+        and not get_parallel().dcp_enabled
+    )
+
+
+def prefers_eager_mha_prefill(prefix_lens, extend_lens, num_local_heads) -> bool:
+    """Whether a batch the breakable prefill graph would replay as absorbed MLA
+    runs faster eagerly as MHA."""
+    saved = mha_prefill_saved_pairs(prefix_lens, extend_lens)
+    return num_local_heads * saved >= _EAGER_MHA_MIN_HEAD_PAIRS
+
+
+def eager_mha_prefill_local_heads(model_runner) -> int:
+    """Local query heads when the breakable prefill graph should leave long fa3
+    DeepSeek MLA prefills eager (see prefers_eager_mha_prefill), else 0."""
+    if not (
+        model_runner.use_mla_backend
+        and model_runner.prefill_attention_backend_str == "fa3"
+        and not model_runner.is_draft_worker
+        and get_exec().graph.cuda_graph_config.prefill.backend == Backend.BREAKABLE
+        and not get_lora().enable_lora
+        and not is_mla_cp_enabled()
+    ):
+        return 0
+    # Some MLA configs (MiniCPM3) set no qk_nope_head_dim; they keep the
+    # threshold, like every shape the cost was not fitted on.
+    config = model_runner.model_config
+    if not fa3_prices_mla_prefill(
+        getattr(config, "qk_nope_head_dim", None),
+        getattr(config, "qk_rope_head_dim", None),
+        getattr(config, "v_head_dim", None),
+        getattr(config, "kv_lora_rank", None),
+    ):
+        return 0
+    return config.num_attention_heads // get_parallel().attn_tp_size
+
 
 # ROCm runs dedicated MHA/MLA implementations (forward_mha_rocm.py /
 # forward_mla_rocm.py) so the shared CUDA paths carry no AMD branches. Backend
@@ -104,6 +186,34 @@ def _support_mha_one_shot(forward_batch, backend_name):
     return attn_supported and sum_seq_lens <= forward_batch.get_max_chunk_capacity()
 
 
+def _use_mha_for_cached_prefix(
+    attn, forward_batch, backend_name, sum_extend_prefix_lens
+) -> bool:
+    # MHA re-projects cached prefix rows through kv_b_proj, which a kv_b_proj
+    # LoRA adapter cannot cover (#49848), so those layers keep the threshold.
+    # The full prefill graph captures its cached-prefix buckets as MHA
+    # chunked-KV, so its capture keeps the threshold too.
+    if (
+        backend_name == "fa3"
+        and not is_in_full_prefill_graph()
+        and not is_kv_b_lora_active(attn)
+        and fa3_prices_mla_prefill(
+            attn.qk_nope_head_dim,
+            attn.qk_rope_head_dim,
+            attn.v_head_dim,
+            attn.kv_lora_rank,
+        )
+    ):
+        saved = mha_prefill_saved_pairs(
+            forward_batch.extend_prefix_lens_cpu, forward_batch.extend_seq_lens_cpu
+        )
+        return saved > 0
+    return (
+        sum_extend_prefix_lens >= attn.chunked_prefix_cache_threshold
+        and not attn.disable_chunked_prefix_cache
+    )
+
+
 def _handle_attention_backend(attn, forward_batch, backend_name):
     # Captured prefill (tc_piecewise or breakable) must keep a single attention
     # path: pin the absorbed MLA method — MHA one-shot/chunked shapes vary with
@@ -125,11 +235,10 @@ def _handle_attention_backend(attn, forward_batch, backend_name):
         not disable_ragged
         and forward_batch.forward_mode.is_extend_without_speculative()
         and (
-            (
-                sum_extend_prefix_lens >= attn.chunked_prefix_cache_threshold
-                and not attn.disable_chunked_prefix_cache
+            sum_extend_prefix_lens == 0
+            or _use_mha_for_cached_prefix(
+                attn, forward_batch, backend_name, sum_extend_prefix_lens
             )
-            or sum_extend_prefix_lens == 0
         )
     ):
         if _support_mha_one_shot(forward_batch, backend_name):
