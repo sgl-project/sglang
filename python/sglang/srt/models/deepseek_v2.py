@@ -359,8 +359,7 @@ class DeepseekV2MLP(nn.Module):
             return x
 
         if (
-            not defer_down_proj
-            and getattr(self, "_enable_nvfp4_gemm_swiglu_fusion", False)
+            getattr(self, "_enable_nvfp4_gemm_swiglu_fusion", False)
             and self.swiglu_limit is None
             and not isinstance(x, tuple)
         ):
@@ -1036,10 +1035,7 @@ class DeepseekV2MoE(nn.Module):
         if (
             _is_npu
             and envs.SGLANG_NPU_ENABLE_SHARED_DOWN_COMBINE_OVERLAP.get()
-            and (
-                get_moe_a2a_backend().is_deepep()
-                or get_moe_a2a_backend().is_ascend_ops()
-            )
+            and get_moe_a2a_backend().is_deepep()
             and self._shared_expert_tp1
             and not self._fuse_shared_experts_inside_sbo
             and not is_tbo_enabled()
@@ -1645,15 +1641,13 @@ class DeepseekV2MoE(nn.Module):
         shared_output = None
         shared_event = None
         defer_shared_down = (
-            self._npu_shared_down_stream is not None
-            and hidden_states.shape[0] > 0
+            hidden_states.shape[0] > 0
+            and self._npu_shared_down_stream is not None
             and forward_batch is not None
             and (
                 forward_batch.forward_mode.is_decode()
                 or forward_batch.forward_mode.is_target_verify()
             )
-            and not is_in_breakable_cuda_graph()
-            and not is_in_tc_piecewise_cuda_graph()
         )
         sbo_enabled_flag = self._fuse_shared_experts_inside_sbo and not self.is_nextn
         sbo_overlap_dispatch_flag = (
