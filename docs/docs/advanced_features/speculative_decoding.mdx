@@ -628,6 +628,26 @@ response = client.chat.completions.create(
 print(response.choices[0].message.content)
 ```
 
+### Sliding-window draft KV rings with FA3 and NIXL
+
+On NVIDIA CUDA, a DFlash draft whose layers all use sliding-window attention
+can reuse a per-request KV ring instead of retaining its full history. The
+target KV cache still retains full history. To use the ring with FA3 and NIXL
+PD, set this variable on **both prefill and decode servers**:
+
+```bash
+export SGLANG_ENABLE_DFLASH_DRAFT_KV_RING=1
+```
+
+Use `--speculative-draft-attention-backend fa3` and
+`--disaggregation-transfer-backend nixl` on both servers. The ring transfers
+draft KV rows and their window floor independently of target prefix-cache hits.
+MHA drafts require matching prefill/decode attention TP sizes and do not support
+attention DP, CP, or DCP. Do not combine the ring with
+`--speculative-draft-window-size`, unified memory, or host KV receive. The ring
+remains opt-in and uses the existing draft-ring allocation and
+request-generation lifecycle.
+
 ### DFlash and DFlash2 with DP attention
 
 On NVIDIA CUDA, you can use attention DP with plain DFlash drafts and DFlash2
@@ -697,9 +717,9 @@ Both keys default to `0`, so a checkpoint whose config lost them builds no convo
 
 ## DFly2 on GLM-5.3-Flash
 
-Use `--speculative-algorithm DFLY` with the [AngelSlim DFly2 B6 checkpoint](https://huggingface.co/AngelSlim/GLM-5.3-Flash-DFly2-B6). The draft reuses the target's paged KV latents and KPool4 selections. B6 proposes five candidates per verification round.
+Use `--speculative-algorithm DFLY` with the [AngelSlim DFly2 B6 checkpoint](https://huggingface.co/AngelSlim/GLM-5.3-Flash-DFly2-B6). The BF16 draft reuses the target's paged TRT-LLM DSA KV latents and KPool4 selections. The checkpoint sets the verify width to six, with an anchor and five draft candidates.
 
-The following example serves the NVFP4 target with a BF16 draft on two NVIDIA Blackwell GPUs.
+The following command serves the NVFP4 text target and the B6 draft on two NVIDIA Blackwell GPUs.
 
 ```bash
 sglang serve \
@@ -715,7 +735,7 @@ sglang serve \
     --speculative-moe-runner-backend triton
 ```
 
-DFly2 reads the verify width from the draft checkpoint. To use ReplaySSM for committing accepted KDA states, set `--enable-linear-replayssm-spec --linear-attn-decode-backend triton`.
+---
 
 ## Standalone Speculative Decoding (Small Draft Model)
 

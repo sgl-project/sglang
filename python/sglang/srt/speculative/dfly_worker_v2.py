@@ -1,6 +1,3 @@
-from __future__ import annotations
-
-import logging
 from typing import Optional
 
 import torch
@@ -9,37 +6,24 @@ from sglang.kernels.ops.speculative.cache_locs import assign_extend_cache_locs_f
 from sglang.kernels.ops.speculative.dflash import (
     compute_dflash_correct_drafts_and_bonus,
 )
-from sglang.srt.configs.device_config import DeviceConfig
-from sglang.srt.configs.model_config import ModelConfig
-from sglang.srt.environ import envs
 from sglang.srt.layers.attention.dsa_backend import DeepseekSparseAttnBackend
-from sglang.srt.layers.attention.hybrid_linear_attn_backend import (
-    HybridLinearAttnBackend,
-)
 from sglang.srt.layers.dp_attention import get_dp_tp_group
 from sglang.srt.managers.schedule_batch import ScheduleBatch
 from sglang.srt.managers.tp_worker import TpModelWorker
 from sglang.srt.managers.utils import GenerationBatchResult
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch
 from sglang.srt.model_executor.forward_mode import CaptureHiddenMode
-from sglang.srt.model_executor.model_runner_components.load_model_utils import (
-    build_load_config,
-)
-from sglang.srt.model_loader import get_model as load_srt_model
-from sglang.srt.runtime_context import (
-    get_exec,
-    get_parallel,
-    get_schedule,
-    get_spec,
-)
-from sglang.srt.sampling.verify_accept import VerifyAccept
+from sglang.srt.runtime_context import get_exec, get_model, get_schedule, get_spec
+from sglang.srt.sampling.host_verify_tree import HostVerifyTree
+from sglang.srt.sampling.verify_accept import BlockAccept
+from sglang.srt.sampling.verify_rows import VerifyRows
 from sglang.srt.server_args import ServerArgs
 from sglang.srt.speculative.base_spec_worker import BaseSpecWorker
 from sglang.srt.speculative.dflash_info import DFlashVerifyInput
 from sglang.srt.speculative.dflash_info_v2 import DFlashDraftInputV2
 from sglang.srt.speculative.dflash_utils import (
     apply_dflash_simulated_acceptance,
-    commit_accept,
+    block_accept_tokens,
     compute_dflash_sampling_correct_drafts_and_bonus,
     is_dflash_sampling_verify_available,
 )
@@ -47,103 +31,63 @@ from sglang.srt.speculative.dfly_utils import DFlyRequestState
 from sglang.srt.speculative.draft_worker_common import make_draft_input_v2
 from sglang.srt.speculative.spec_tp_sync import SpecTpSync, SpecTpSyncSite
 from sglang.srt.speculative.spec_utils import (
-    GrammarTree,
+    SIMULATE_ACC_LEN,
+    SIMULATE_ACC_METHOD,
+    SIMULATE_ACC_TOKEN_MODE,
+    check_simulate_acc_token_mode,
     commit_mamba_states_after_verify,
     record_stream_each,
     record_stream_for_v2_verify,
+    simulated_acc_len_generator,
 )
-
-logger = logging.getLogger(__name__)
 
 
 class DFlyWorkerV2(BaseSpecWorker):
-    """DFly2 block drafting with GLM-5.3-Flash target KV and sparse indices."""
-
     def __init__(
         self,
         server_args: ServerArgs,
         gpu_id: int,
         nccl_port: int,
         target_worker: TpModelWorker,
-    ) -> None:
+    ):
         super().__init__()
         self.server_args = server_args
         self._target_worker = target_worker
         self._draft_worker = None
         self.model_runner = target_worker.model_runner
         self.device = self.model_runner.device
-        self.block_size = int(get_spec().speculative_num_draft_tokens)
+        spec = get_spec()
+        self._standalone_draft = spec.speculative_draft_model_path not in (
+            None,
+            get_model().model_path,
+        )
+        if self._standalone_draft:
+            from sglang.srt.speculative.dfly_glm53 import load_glm53_dfly_draft
 
-        self.dfly = self._resolve_or_load_dfly_model()
-        self.dfly_config = self.dfly.dfly_config
-        if self.block_size != self.dfly_config.block_size:
+            self.dfly = load_glm53_dfly_draft(server_args, self.model_runner)
+        else:
+            self.dfly = getattr(self.model_runner.model, "dfly", None)
+        if self.dfly is None:
             raise ValueError(
-                f"DFly draft ({self.dfly_config.block_size}) and verify "
-                f"({self.block_size}) block sizes disagree."
+                "DFLY requires a bundled draft or a GLM-5.3-Flash draft path"
             )
-
+        self.dfly_config = self.dfly.dfly_config
+        self.block_size = int(spec.speculative_num_draft_tokens)
+        if self.block_size != self.dfly_config.block_size:
+            raise ValueError("DFly draft and verify block sizes disagree")
         self._tp_sync = SpecTpSync(get_dp_tp_group())
+        check_simulate_acc_token_mode()
+        self._simulated_acc_len_rng = (
+            simulated_acc_len_generator(target_worker.random_seed)
+            if SIMULATE_ACC_LEN > 0
+            else None
+        )
         self._block_offsets = torch.arange(
             self.block_size, dtype=torch.int64, device=self.device
         )
         self._max_rows = self._max_verify_rows()
-        self._topk_capture = self._alloc_topk_capture()
+        self._topk_capture = self._bind_topk_capture()
         self.state: Optional[DFlyRequestState] = None
-
-    def _resolve_or_load_dfly_model(self):
-        target_model = self.model_runner.model
-        draft_path = get_spec().speculative_draft_model_path
-        if draft_path is None:
-            raise ValueError("DFLY requires --speculative-draft-model-path")
-
-        draft_model_config = ModelConfig.from_server_args(
-            self.server_args,
-            model_path=draft_path,
-            model_revision=get_spec().speculative_draft_model_revision,
-            is_draft_model=True,
-            context_length=self.model_runner.model_config.context_len,
-        )
-        load_config = build_load_config(
-            server_args=self.server_args,
-            tp_rank=get_parallel().tp_rank,
-            load_format=get_spec().speculative_draft_load_format,
-            remote_instance_weight_transporter_engine=None,
-            remote_instance_weight_transporter_session_id="",
-            draft_model_idx=0,
-            weight_cache_mode="off",
-            weight_cache_socket=None,
-        )
-        from sglang.srt.layers.moe.utils import draft_model_build_scope
-
-        with draft_model_build_scope():
-            dfly = load_srt_model(
-                model_config=draft_model_config,
-                load_config=load_config,
-                device_config=DeviceConfig(self.device),
-            )
-
-        if not hasattr(dfly, "dfly_config") or not hasattr(dfly, "draft_into_verify"):
-            raise ValueError(
-                f"Loaded draft model {type(dfly).__name__} does not implement the "
-                "DFly interface (dfly_config / draft_into_verify)."
-            )
-
-        embed_tokens = target_model.model.embed_tokens
-        lm_head = target_model.lm_head
-        dfly.bind_target(embed_tokens, lm_head)
-        dfly.bind_target_cache(target_model.model)
-        target_model.dfly = dfly
-        logger.info(
-            "Loaded standalone DFly2 draft %s from %s (layers=%d, block_size=%d, "
-            "target_kv_layers=%s, target_index_layers=%s).",
-            type(dfly).__name__,
-            draft_path,
-            dfly.dfly_config.num_layers,
-            dfly.dfly_config.block_size,
-            dfly.dfly_config.target_kv_layers,
-            dfly.dfly_config.target_index_layers,
-        )
-        return dfly
 
     def _max_verify_rows(self) -> int:
         graph = get_exec().graph.cuda_graph_config
@@ -151,7 +95,7 @@ class DFlyWorkerV2(BaseSpecWorker):
         max_bs = max(graph_bs or 0, get_schedule().max_running_requests or 0, 1)
         return max_bs * self.block_size
 
-    def _alloc_topk_capture(self) -> torch.Tensor:
+    def _bind_topk_capture(self) -> torch.Tensor:
         config = self.dfly_config
         capture = torch.full(
             (config.num_layers, self._max_rows, config.target_index_topk),
@@ -161,7 +105,15 @@ class DFlyWorkerV2(BaseSpecWorker):
         )
         model = self.model_runner.model.model
         for i, layer_id in enumerate(config.target_index_layers):
-            model.layers[layer_id].self_attn.indexer.dfly_topk_capture = capture[i]
+            indexer = model.layers[layer_id].self_attn.indexer
+            indexer.dfly_topk_capture = capture[i]
+        hasher = getattr(model, "engram_hasher", None)
+        if hasher is not None:
+            hasher.verify_recent = torch.zeros(
+                (self._max_rows, hasher.max_ngram_size - 1),
+                dtype=torch.int64,
+                device=self.device,
+            )
         return capture
 
     def alloc_memory_pool(
@@ -169,11 +121,13 @@ class DFlyWorkerV2(BaseSpecWorker):
         memory_pool_config=None,
         req_to_token_pool=None,
         token_to_kv_pool_allocator=None,
-    ) -> None:
+        sampling_params_pool=None,
+    ):
         super().alloc_memory_pool(
             memory_pool_config=memory_pool_config,
             req_to_token_pool=req_to_token_pool,
             token_to_kv_pool_allocator=token_to_kv_pool_allocator,
+            sampling_params_pool=sampling_params_pool,
         )
         config = self.dfly_config
         self.state = DFlyRequestState(
@@ -184,44 +138,46 @@ class DFlyWorkerV2(BaseSpecWorker):
             dtype=self.model_runner.dtype,
             device=self.device,
         )
+        candidates_out = torch.zeros(
+            self._max_rows, dtype=torch.int64, device=self.device
+        )
+        if self._standalone_draft:
+            self.dfly.bind_buffers(state=self.state, candidates_out=candidates_out)
+            return
         self.dfly.bind_buffers(
             state=self.state,
-            candidates_out=torch.zeros(
-                self._max_rows, dtype=torch.int64, device=self.device
+            draft_rows=torch.full(
+                (config.num_layers, self._max_rows, config.draft_index_topk),
+                -1,
+                dtype=torch.int32,
+                device=self.device,
             ),
+            draft_counts=torch.zeros(
+                self._max_rows, dtype=torch.int32, device=self.device
+            ),
+            candidates_out=candidates_out,
         )
 
-    @property
-    def spec_v2_attn_backends(self) -> tuple:
-        return (self._target_worker.model_runner.attn_backend,)
-
-    def init_attention_backends(self) -> None:
+    def init_attention_backends(self):
         backend = self.model_runner.attn_backend
-        if not isinstance(backend, HybridLinearAttnBackend):
-            raise ValueError("GLM-5.3 DFly2 requires hybrid attention")
-        sparse = backend.full_attn_backend
-        if (
-            not isinstance(sparse, DeepseekSparseAttnBackend)
-            or sparse.dsa_prefill_impl != "trtllm"
-            or sparse.dsa_decode_impl != "trtllm"
-            or sparse.dsa_shards_index_k
-        ):
-            raise ValueError(
-                "GLM-5.3 DFly2 requires paged TRT-LLM DSA prefill and decode"
-            )
+        if self._standalone_draft:
+            from sglang.srt.speculative.dfly_glm53 import validate_glm53_dfly_backend
+
+            validate_glm53_dfly_backend(backend)
+        elif not isinstance(backend, DeepseekSparseAttnBackend):
+            raise ValueError("DFLY requires the DSA attention backend")
 
     def forward_batch_generation(
         self,
         batch: ScheduleBatch,
         on_publish=None,
-        grammar_barrier=None,
         pp_proxy_tensors=None,
     ) -> GenerationBatchResult:
         if batch.forward_mode.is_extend() or batch.is_extend_in_batch:
             return self._forward_prefill(batch, on_publish)
         if batch.forward_mode.is_idle():
             return self._forward_idle(on_publish)
-        return self._forward_decode(batch, on_publish, grammar_barrier)
+        return self._forward_decode(batch, on_publish)
 
     def _forward_prefill(self, batch: ScheduleBatch, on_publish):
         result = self.target_worker.forward_batch_generation(
@@ -264,107 +220,113 @@ class DFlyWorkerV2(BaseSpecWorker):
             new_seq_lens=next_draft_input.new_seq_lens,
         )
 
-    def _forward_decode(self, batch: ScheduleBatch, on_publish, grammar_barrier):
+    def _forward_decode(self, batch: ScheduleBatch, on_publish):
         draft_input = batch.spec_info
         if not isinstance(draft_input, DFlashDraftInputV2):
-            raise RuntimeError("DFLY expects DFlashDraftInputV2 on the running batch.")
+            raise RuntimeError("DFLY expects DFlashDraftInputV2 on the running batch")
         fwd_stream = torch.cuda.current_stream()
         record_stream_for_v2_verify(batch, None, fwd_stream)
         record_stream_each((draft_input.bonus_tokens,), fwd_stream)
         bs = len(batch.seq_lens)
         width = self.block_size
         prefix_lens = batch.seq_lens
-        verify = self.model_runner.sampling_pipeline.plan_verify(
-            batch, watermark_full_mask=False
-        )
-
         verify_forward_batch = self._prepare_verify(batch, draft_input)
         record_stream_each(
             (batch.input_ids, batch.out_cache_loc, verify_forward_batch.positions),
             fwd_stream,
         )
+        # Filled by the target forward, which drafts the candidates.
+        candidates = self.dfly.candidates_out[: bs * width].view(bs, width)
+        positions = (
+            verify_forward_batch.positions.view_as(candidates)
+            if self._standalone_draft
+            else None
+        )
+        verify = self.model_runner.sampling_pipeline.bind_verify(
+            batch, VerifyRows.block(candidates, positions)
+        )
         target_out = self.target_worker.forward_batch_generation(
             batch=None, forward_batch=verify_forward_batch, is_verify=True
         )
         logits_output = target_out.logits_output
-        target_lp = getattr(self.model_runner.model, "logits_processor", None)
-        if (
-            target_lp is not None
-            and logits_output.next_token_logits is not None
-            and target_lp.is_deferred_shard(logits_output.next_token_logits)
-        ):
-            logits_output.next_token_logits = target_lp.finish_deferred_gather(
-                logits_output.next_token_logits
-            )
-        candidates = self.dfly.candidates_out[: bs * width].view(bs, width)
-        grammar_tree = (
-            GrammarTree.from_linear_chain(candidates) if batch.has_grammar else None
+        # The target forward drafts the candidates, so their copy follows its launch.
+        host_tree = (
+            HostVerifyTree.from_block(candidates) if verify.needs_host_tree else None
         )
-        verify.build_grammar_mask(
-            grammar_tree, logits_output=logits_output, barrier=grammar_barrier
+        if self._standalone_draft:
+            logits_output.gather_vocab_shard()
+        logits, info = verify.adjust(
+            logits_output,
+            host_tree=host_tree,
+            barrier=self.target_worker.sampling_barrier,
         )
-        sampling_info = batch.sampling_info
-        verify_logits = logits_output.next_token_logits
-        if sampling_info is not None:
-            verify_logits, sampling_info = verify.adjust(
-                verify_logits,
-                candidates,
-                positions=verify_forward_batch.positions.view_as(candidates),
-            )
-        num_correct_drafts, bonus_tokens = self._accept(
-            sampling_info, draft_input, candidates, verify_logits
+        num_correct_drafts, bonus_tokens, target_predict = self._accept(
+            candidates=candidates,
+            next_token_logits=logits,
+            sampling_info=info,
+            draft_input=draft_input,
         )
-        out_tokens, commit_lens = commit_accept(
+        accept_tokens, accept_lens = block_accept_tokens(
             candidates, num_correct_drafts, bonus_tokens
         )
-
-        simulate_acc_len = envs.SGLANG_SIMULATE_ACC_LEN.get()
-        if simulate_acc_len > 0:
-            out_tokens, commit_lens, bonus_tokens, _ = (
-                apply_dflash_simulated_acceptance(
-                    candidates=candidates,
-                    out_tokens=out_tokens,
-                    commit_lens=commit_lens,
-                    bonus=bonus_tokens,
-                    simulate_acc_len=simulate_acc_len,
-                    bs=bs,
-                    block_size=width,
-                    device=self.device,
-                    prefix_lens=prefix_lens,
-                )
+        if SIMULATE_ACC_LEN > 0:
+            apply_dflash_simulated_acceptance(
+                candidates=candidates,
+                target_predict=target_predict,
+                num_correct_drafts=num_correct_drafts,
+                accept_lens=accept_lens,
+                bonus_tokens=bonus_tokens,
+                accept_tokens=accept_tokens,
+                simulate_acc_len=SIMULATE_ACC_LEN,
+                simulate_acc_method=SIMULATE_ACC_METHOD,
+                simulate_acc_token_mode=SIMULATE_ACC_TOKEN_MODE,
+                next_token_logits=logits,
+                generator=self._simulated_acc_len_rng,
             )
-            num_correct_drafts = commit_lens.to(torch.int64) - 1
-
-        new_seq_lens = prefix_lens + commit_lens.to(prefix_lens.dtype)
-        if on_publish is not None:
-            on_publish(new_seq_lens)
-        verify.commit(
-            VerifyAccept(tokens=out_tokens, accept_lens=commit_lens),
+            if target_predict is None:
+                self._tp_sync.sync(SpecTpSyncSite.DFLY_ACCEPT_SAMPLE, bonus_tokens)
+                self._tp_sync.sync(SpecTpSyncSite.DFLY_ACCEPT_SAMPLE, accept_tokens)
+        accept = verify.commit(
+            BlockAccept(
+                num_correct_drafts=num_correct_drafts,
+                bonus_tokens=bonus_tokens,
+                accept_lens=accept_lens,
+                tokens=accept_tokens,
+                new_seq_lens=prefix_lens + accept_lens.to(prefix_lens.dtype),
+            ),
             logits_output=logits_output,
         )
-        if isinstance(self.model_runner.attn_backend, HybridLinearAttnBackend):
-            chain = torch.arange(bs * width, dtype=torch.int32, device=self.device)
+        if self._standalone_draft:
             commit_mamba_states_after_verify(
-                self.target_worker, batch, commit_lens, chain.view(bs, width), width
+                self.target_worker,
+                batch,
+                accept.accept_lens,
+                accept.accept_rows(),
+                width,
             )
-        source_rows = torch.arange(
-            bs, device=self.device, dtype=torch.int64
-        ) * width + num_correct_drafts.to(torch.int64)
+        new_seq_lens = accept.new_seq_lens
+        if on_publish is not None:
+            on_publish(new_seq_lens)
+        # Last committed row per request, b * width + accept_lens - 1.
+        source_rows = (
+            torch.arange(-1, bs * width - 1, width, device=self.device)
+            + accept.accept_lens
+        )
         self._commit_state(batch, logits_output.hidden_states, source_rows)
         logits_output.hidden_states = None
-
         return GenerationBatchResult(
             logits_output=logits_output,
-            next_token_ids=out_tokens.reshape(-1),
-            accept_lens=commit_lens,
+            next_token_ids=accept.tokens.reshape(-1),
+            accept_lens=accept.accept_lens,
             can_run_cuda_graph=target_out.can_run_cuda_graph,
             next_draft_input=make_draft_input_v2(
-                bonus_tokens=bonus_tokens, new_seq_lens=new_seq_lens
+                bonus_tokens=accept.bonus_tokens, new_seq_lens=new_seq_lens
             ),
             speculative_num_draft_tokens=width,
             new_seq_lens=new_seq_lens,
             routed_experts_output=target_out.routed_experts_output,
             indexer_topk_output=target_out.indexer_topk_output,
+            kv_weight_version_record=target_out.kv_weight_version_record,
         )
 
     def _prepare_verify(
@@ -395,7 +357,6 @@ class DFlyWorkerV2(BaseSpecWorker):
             draft_token_num=width,
             custom_mask=None,
             capture_hidden_mode=CaptureHiddenMode.FULL,
-            live_seq_lens_cpu=batch.seq_lens_cpu,
         )
         seq_lens_cpu, seq_lens_sum = batch.seq_lens_cpu, batch.seq_lens_sum
         if seq_lens_cpu is not None:
@@ -412,12 +373,10 @@ class DFlyWorkerV2(BaseSpecWorker):
             batch.seq_lens_cpu, batch.seq_lens_sum = seq_lens_cpu, seq_lens_sum
         return verify_forward_batch
 
-    def _accept(self, sampling_info, draft_input, candidates, next_token_logits):
-        if sampling_info is not None and not sampling_info.is_all_greedy:
-            if not is_dflash_sampling_verify_available():
-                raise RuntimeError(
-                    "Sampled DFly verification requires the CUDA sampler"
-                )
+    def _accept(self, *, candidates, next_token_logits, sampling_info, draft_input):
+        if not sampling_info.facts.all_greedy and (
+            self._standalone_draft or is_dflash_sampling_verify_available()
+        ):
             num_correct_drafts, bonus_tokens = (
                 compute_dflash_sampling_correct_drafts_and_bonus(
                     candidates=candidates,
@@ -429,21 +388,20 @@ class DFlyWorkerV2(BaseSpecWorker):
             )
             self._tp_sync.sync(SpecTpSyncSite.DFLY_ACCEPT_SAMPLE, num_correct_drafts)
             self._tp_sync.sync(SpecTpSyncSite.DFLY_ACCEPT_SAMPLE, bonus_tokens)
-            return num_correct_drafts, bonus_tokens
+            return num_correct_drafts, bonus_tokens, None
         target_predict = torch.argmax(next_token_logits, dim=-1).view(candidates.shape)
         self._tp_sync.sync(SpecTpSyncSite.DFLY_ACCEPT_GREEDY, target_predict)
-        return compute_dflash_correct_drafts_and_bonus(
+        num_correct_drafts, bonus_tokens = compute_dflash_correct_drafts_and_bonus(
             candidates=candidates, target_predict=target_predict
         )
+        return num_correct_drafts, bonus_tokens, target_predict
 
-    def _commit_state(
-        self,
-        batch: ScheduleBatch,
-        hidden_states: torch.Tensor,
-        source_rows: torch.Tensor,
-    ) -> None:
+    def _commit_state(self, batch, hidden_states, source_rows) -> None:
         self.state.write(
             req_pool_indices=batch.req_pool_indices,
             hidden=hidden_states[source_rows],
             topk=self._topk_capture[:, source_rows],
         )
+        hasher = getattr(self.model_runner.model.model, "engram_hasher", None)
+        if hasher is not None:
+            hasher.commit_verify(batch.req_pool_indices, source_rows)

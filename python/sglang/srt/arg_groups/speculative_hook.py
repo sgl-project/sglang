@@ -144,6 +144,21 @@ def handle_speculative_decoding(server_args: ServerArgs) -> None:
     # _speculative_moe_runner_default), invoked here at its legacy slot.
 
     run_post_process_pass(server_args, _speculative_moe_runner_default)
+    if cfg._speculative_moe_runner_backend_explicitly_set is None:
+        # The record says whether the user passed the draft backend; unset, the
+        # draft counts as explicit only when the target's backend was passed and
+        # the draft resolved to that same backend.
+        if server_args.speculative_moe_runner_backend is not None:
+            explicit = server_args.speculative_moe_runner_backend != "auto"
+        else:
+            explicit = bool(cfg._moe_runner_backend_explicitly_set) and (
+                cfg.speculative_moe_runner_backend == cfg.moe_runner_backend
+            )
+        declare_resolution(
+            server_args,
+            "handle_speculative_decoding",
+            _speculative_moe_runner_backend_explicitly_set=explicit,
+        )
 
     if cfg.speculative_algorithm is not None:
         declare_resolution(
@@ -453,24 +468,21 @@ DEFAULT_DFLY_BLOCK_SIZE = 6
 def _dfly_block_size_from_checkpoint(cfg) -> Optional[int]:
     from sglang.srt.hf_transformers import get_config
 
-    path = cfg.speculative_draft_model_path or cfg.model_path
-    revision = (
-        cfg.speculative_draft_model_revision
-        if cfg.speculative_draft_model_path is not None
-        else cfg.revision
-    )
+    if cfg.speculative_draft_model_path not in (None, cfg.model_path):
+        hf_config = _load_draft_hf_config(cfg)
+        draft = getattr(hf_config, "dflash_config", None)
+        if not isinstance(draft, dict) or draft.get("block_size") is None:
+            raise ValueError(
+                "GLM-5.3-Flash DFly2 requires dflash_config.block_size in the "
+                "draft checkpoint."
+            )
+        return int(draft["block_size"])
+
     hf_config = get_config(
-        path,
+        cfg.model_path,
         trust_remote_code=cfg.trust_remote_code,
-        revision=revision,
+        revision=cfg.revision,
     )
-    dfly_cfg = getattr(hf_config, "dfly_config", None)
-    if not dfly_cfg and "DFlyGlm53DraftModel" in (
-        getattr(hf_config, "architectures", None) or ()
-    ):
-        dfly_cfg = getattr(hf_config, "dflash_config", None)
-    if isinstance(dfly_cfg, dict) and dfly_cfg.get("block_size") is not None:
-        return int(dfly_cfg["block_size"])
     block_size = getattr(hf_config, "dfly_block_size", None)
     if block_size is not None:
         return int(block_size)
@@ -490,6 +502,10 @@ def _handle_dfly(server_args: ServerArgs) -> None:
         raise ValueError("DFLY does not support PD disaggregation.")
     if cfg.enable_lora:
         raise ValueError("DFLY does not support LoRA.")
+    if cfg.speculative_draft_model_path not in (None, cfg.model_path):
+        target_archs = model_config_of(server_args).hf_config.architectures or ()
+        if "Glm5NextForConditionalGeneration" not in target_archs:
+            raise ValueError("An external DFLY draft requires a GLM-5.3-Flash target.")
     if cfg.speculative_draft_attention_backend is not None:
         raise ValueError("DFLY drafts run on the target attention backend.")
     for name in ("speculative_num_steps", "speculative_eagle_topk"):
@@ -513,16 +529,7 @@ def _handle_dfly(server_args: ServerArgs) -> None:
             server_args, "_handle_dfly", speculative_num_draft_tokens=block_size
         )
     elif cfg.speculative_num_draft_tokens is None:
-        block_size = None
-        try:
-            block_size = _dfly_block_size_from_checkpoint(cfg)
-        except Exception as e:
-            logger.warning(
-                "Failed to infer DFLY block_size from checkpoint config; "
-                "defaulting to %d. Error: %s",
-                DEFAULT_DFLY_BLOCK_SIZE,
-                e,
-            )
+        block_size = _dfly_block_size_from_checkpoint(cfg)
         if block_size is None:
             block_size = DEFAULT_DFLY_BLOCK_SIZE
             logger.warning(
@@ -566,6 +573,11 @@ def _handle_uno(server_args: ServerArgs) -> None:
         raise ValueError(
             "UNO does not support --enable-strict-thinking because it requires "
             "grammar decoding."
+        )
+    if envs.SGLANG_SANITIZE_NAN_LOGITS.get():
+        raise ValueError(
+            "UNO does not support SGLANG_SANITIZE_NAN_LOGITS because it runs no "
+            "sampling stage."
         )
 
     verify_width = cfg.speculative_num_draft_tokens
@@ -790,6 +802,10 @@ def _handle_dspark(server_args: ServerArgs) -> None:
         allowed_a2a_backends = dspark_dp_a2a_backends(
             model_config_of(server_args).hf_config.architectures[0]
         )
+        # DeepEP under dp attention is only wired through the SAIL DeepGEMM MoE
+        # stack; every other platform keeps the per-model upstream allowlist.
+        if get_platform().is_sail and "deepep" not in allowed_a2a_backends:
+            allowed_a2a_backends += ("deepep",)
         if not _is_npu and cfg.moe_a2a_backend not in allowed_a2a_backends:
             raise ValueError(
                 "DSpark with dp attention supports moe_a2a_backend "

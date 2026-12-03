@@ -139,7 +139,7 @@ class SpeculativeAlgorithm(Enum):
         return self == SpeculativeAlgorithm.NGRAM
 
     def supports_target_verify_for_draft(self) -> bool:
-        return self.uses_block_verify()
+        return self.is_dflash_family()
 
     def supports_prefill_shared_read_done(self) -> bool:
         """Whether target EXTEND has no later speculative shared-buffer reader.
@@ -148,7 +148,7 @@ class SpeculativeAlgorithm(Enum):
         """
         # DSPARK's draft KV inject runs after the target prefill, but on write
         # locations it computes before the target forward.
-        return self.is_none() or self.uses_block_verify()
+        return self.is_none() or self.is_dflash_family()
 
     def supports_mixed_chunk(self) -> bool:
         """Whether mixed chunk prefill may stay enabled with this algorithm.
@@ -169,20 +169,22 @@ class SpeculativeAlgorithm(Enum):
         graphs in the decode cuda graph runner."""
         return self.is_dflash_family()
 
-    def supports_grammar_overlap(self) -> bool:
-        # Whether the worker advances the grammar FSM inside verify() (via the
-        # scheduler's grammar barrier), letting spec + grammar decode overlap.
-        # Needs a GPU draft phase to hide the grammar CPU work under: NGRAM drafts
-        # from a host corpus lookup, so it stays synchronous by design.
+    def supports_sampling_barrier(self) -> bool:
+        # Whether verify() calls the sampling barrier. Needs a GPU draft phase to
+        # hide its CPU work under: NGRAM drafts on the host, so it stays sync.
         # STANDALONE inherits the EAGLE V2 worker's verify path, barrier included.
-        return self.is_eagle() or self.is_standalone() or self.uses_block_verify()
+        return (
+            self.is_eagle()
+            or self.is_standalone()
+            or self.is_dflash_family()
+            or self.is_dfly()
+        )
 
     def has_draft_kv(self) -> bool:
-        """Whether the draft phase writes KV chains. NGRAM and DFLY do not
-        (NGRAM's tree lives only in the verify mask; DFLY reuses the target's
-        KV cache), so per-decode KV sizing needs no per-topk page rounding;
-        see get_decode_ahead."""
-        return not (self.is_ngram() or self.is_dfly())
+        """Whether the draft phase writes KV chains. NGRAM does not (its tree
+        lives only in the verify mask), so per-decode KV sizing needs no
+        per-topk page rounding; see get_decode_ahead."""
+        return not self.is_ngram()
 
     def carries_draft_hidden_states(self) -> bool:
         """Whether the disagg prefill->decode transfer carries draft hidden

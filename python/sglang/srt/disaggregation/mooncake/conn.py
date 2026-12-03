@@ -77,7 +77,6 @@ from sglang.srt.disaggregation.utils import (
     build_transfer_entry_pairs,
     compute_mamba_state_slice_byte_blocks,
     draft_kv_ring_row_pairs,
-    filter_kv_indices_for_shard_rank,
     is_elided_entry,
     resolve_dcp_dst_entry_indices,
     should_send_replicated_state,
@@ -2695,6 +2694,7 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
             StateType.REQUEST_ROW,
             StateType.BLOCK_SCALE,
             StateType.BLOCK_SCALE_SWA,
+            StateType.DSV4_C128,
         )
 
     def _requires_exact_state_index_match(self, st: StateType) -> bool:
@@ -2706,22 +2706,8 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
             StateType.DRAFT_RING,
             StateType.DSV4_REQUEST_STATE,
             StateType.REQUEST_ROW,
+            StateType.DSV4_C128,
         )
-
-    def _prepare_sharded_dsa_indices(self, src_indices, dst_indices):
-        """Pair target/draft indexer pages before narrowing to this owner."""
-        if len(src_indices) != len(dst_indices):
-            raise RuntimeError(
-                "Sharded DSA state page count mismatch: "
-                f"prefill={len(src_indices)}, dst={len(dst_indices)}"
-            )
-        local_indices, positions = filter_kv_indices_for_shard_rank(
-            kv_indices=np.asarray(src_indices, dtype=np.int32),
-            index_slice=slice(0, len(src_indices)),
-            shard_rank=self.kv_shard_rank,
-            shard_size=self.kv_shard_size,
-        )
-        return local_indices, np.asarray(dst_indices, dtype=np.int32)[positions]
 
     def maybe_send_extra(
         self,
@@ -3380,12 +3366,14 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                 # the predicate the abort ack relies on. The flag survives
                 # re-enqueue on defer.
                 if not kv_chunk.staging_counted:
-                    self._staging_outstanding[kv_chunk.room] += 1
+                    self._add_staging_outstanding(kv_chunk.room, 1)
                     kv_chunk.staging_counted = True
 
-                # Under overlap scheduling an early cached-prefix send can
-                # precede completion of the previous prefill forward. Wait on
-                # the worker, not the scheduler, before reading source KV.
+                # Under overlap scheduling or PP a send can precede completion
+                # of the prefill forward that writes its source KV (an early
+                # cached-prefix send under overlap, or an intermediate chunk
+                # under PP). Wait on the worker, not the scheduler, before
+                # reading source KV.
                 # A room that already failed skips the wait; the status check
                 # below then drops the chunk, including on an abort during it.
                 if kv_chunk.wait_event is not None:
@@ -3414,7 +3402,7 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                             MooncakeRequestStage.MOONCAKE_WORKER_SEND.level,
                             thread_finish_flag=True,
                         )
-                    self._staging_outstanding.pop(kv_chunk.room, None)
+                    self._pop_staging_outstanding(kv_chunk.room)
                     if self.enable_deferred_decode_kv_release:
                         # Skipped => nothing written for this aborted room; ack.
                         self._maybe_ack_drained_abort(kv_chunk.room)
@@ -3765,8 +3753,7 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
 
                 # A room started anew since this chunk was counted no longer
                 # counts it: the decrement and the report find nothing.
-                if kv_chunk.room in self._staging_outstanding:
-                    self._staging_outstanding[kv_chunk.room] -= 1
+                self._add_staging_outstanding(kv_chunk.room, -1, if_counted=True)
                 self.note_send_finished(kv_chunk.room, kv_chunk.send_record)
                 if self.enable_deferred_decode_kv_release:
                     # In-flight write finished; if aborted and nothing outstanding,
@@ -3797,7 +3784,7 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                     # Publish worker cleanup last: deferred allocation must not
                     # acknowledge Success while this worker can still erase
                     # bookkeeping for a subsequent transfer using the same room.
-                    self._staging_outstanding.pop(kv_chunk.room, None)
+                    self._pop_staging_outstanding(kv_chunk.room)
 
             except Exception as e:
                 # NOTE(shangming): Remove this when we make sure the transfer thread is bug-free
@@ -3833,7 +3820,7 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
     ) -> None:
         room = notification.room
         if room_active:
-            self.update_status(room, KVPoll.Failed)
+            self._mark_aborted_by_decode(room)
 
         ack_target = notification.deferred_ack_target()
         if ack_target is None:
@@ -3852,7 +3839,7 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
     ) -> None:
         room = notification.room
         if room_active:
-            self.update_status(room, KVPoll.Failed)
+            self._mark_aborted_by_decode(room)
             logger.debug(
                 "Received abort notification for room %s, marked as Failed", room
             )
@@ -3953,16 +3940,7 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                     )
                     # NOTE: after bootstrapping we can mark the req as waiting for input
                     if len(self.transfer_infos[room]) == required_dst_info_num:
-                        self.resolve_kv_replica_factor(self.transfer_infos[room])
-                        self.req_to_decode_prefix_len[room] = next(
-                            (
-                                info.decode_prefix_len
-                                for info in self.transfer_infos[room].values()
-                                if info.decode_prefix_len is not None
-                            ),
-                            0,
-                        )
-                        self.update_status(room, KVPoll.WaitingForInput)
+                        self._on_transfer_info_ready(room)
 
         t = threading.Thread(target=bootstrap_thread, daemon=True)
         t.start()
@@ -4035,38 +4013,85 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
             )
             return
 
+        if trace_ctx is None:
+            trace_ctx = TraceNullContext()
+
+        kv_chunk = TransferKVChunk(
+            room=bootstrap_room,
+            prefill_kv_indices=kv_indices,
+            index_slice=index_slice,
+            is_last_chunk=is_last_chunk,
+            prefill_aux_index=aux_index,
+            state_indices=state_indices,
+            num_kv_tokens=num_kv_tokens,
+            trace_ctx=trace_ctx,
+            wait_event=wait_event,
+            indices_event=indices_event,
+        )
+        if self._hold_until_transfer_info(kv_chunk):
+            return
+
         if bootstrap_room not in self.transfer_infos:
             # This means that the current rank is a dummy rank for this request,
             # and it has already been marked as success, so there is no need to
             # add further chunks into the transfer queue.
             return
 
+        kv_chunk.send_record = self.send_record(bootstrap_room)
+        self._queue_transfer_chunk(kv_chunk)
+        self.note_send_enqueued(bootstrap_room)
+
+    def _queue_transfer_chunk(self, kv_chunk: TransferKVChunk) -> None:
         # NOTE(shangming): sharding according to the dst_infos to make sure
         # requests with the same dst_sessions will be added into the same
         # queue, which enables early abort with failed sessions.
-        dst_infos = self.transfer_infos[bootstrap_room].keys()
+        dst_infos = self.transfer_infos[kv_chunk.room].keys()
         session_port_sum = sum(int(session.rsplit(":", 1)[1]) for session in dst_infos)
         shard_idx = session_port_sum % len(self.transfer_queues)
+        self.transfer_queues[shard_idx].put(kv_chunk)
 
-        if trace_ctx is None:
-            trace_ctx = TraceNullContext()
+    def _hold_until_transfer_info(self, kv_chunk: TransferKVChunk) -> bool:
+        """Hold a send that arrives while its room is Bootstrapping, or while
+        the room still holds earlier ones: only a parked request's last send
+        does. A held send counts as queued."""
+        room = kv_chunk.room
+        record = (self._send_records or {}).get(room)
+        holding = record is not None and record.held is not None
+        if not holding and self.request_status.get(room) != KVPoll.Bootstrapping:
+            return False
+        with self._status_lock:
+            record = self.send_record(room)
+            if record.held is None:
+                record.held = []
+            kv_chunk.send_record = record
+            record.held.append(kv_chunk)
+            # Counted before the bootstrap thread can queue it.
+            record.queued += 1
+        # The room may have left Bootstrapping since the check above.
+        self._queue_held_sends(room)
+        return True
 
-        self.transfer_queues[shard_idx].put(
-            TransferKVChunk(
-                room=bootstrap_room,
-                prefill_kv_indices=kv_indices,
-                index_slice=index_slice,
-                is_last_chunk=is_last_chunk,
-                prefill_aux_index=aux_index,
-                state_indices=state_indices,
-                num_kv_tokens=num_kv_tokens,
-                trace_ctx=trace_ctx,
-                wait_event=wait_event,
-                indices_event=indices_event,
-                send_record=self.send_record(bootstrap_room),
-            )
-        )
-        self.note_send_enqueued(bootstrap_room)
+    def _on_transfer_info_ready(self, bootstrap_room: int) -> int:
+        decode_prefix_len = super()._on_transfer_info_ready(bootstrap_room)
+        self._queue_held_sends(bootstrap_room)
+        return decode_prefix_len
+
+    def _queue_held_sends(self, room: int) -> None:
+        """Queue the room's held sends once it leaves Bootstrapping; a failed or
+        cleared room drops them."""
+        with self._status_lock:
+            record = (self._send_records or {}).get(room)
+            if record is None or not record.held:
+                return
+            status = self.request_status.get(room, KVPoll.Failed)
+            if status == KVPoll.Bootstrapping:
+                return
+            held, record.held = record.held, None
+            # A dummy rank concludes without transfer info.
+            if status == KVPoll.Failed or room not in self.transfer_infos:
+                return
+            for kv_chunk in held:
+                self._queue_transfer_chunk(kv_chunk)
 
     def get_session_id(self):
         return self.transport.session_id
@@ -4269,27 +4294,6 @@ class MooncakeKVSender(CommonKVSender):
             num_kv_tokens=num_kv_tokens,
             indices_event=indices_event,
         )
-
-    def _record_transfer_indices(
-        self,
-        kv_indices: npt.NDArray[np.int32],
-        state_indices: Optional[List],
-    ):
-        metric_state_indices = state_indices
-        if metric_state_indices and get_parallel().enable_kv_cache_sharding:
-            # The queued state remains logical and is filtered by the worker.
-            # Account only for this sender's pages, including all target/draft
-            # indexer buffers represented by the DSA component's item lengths.
-            metric_state_indices = list(state_indices)
-            for i, (st, indices) in enumerate(
-                zip(self.kv_mgr.kv_args.state_types, state_indices)
-            ):
-                if st == StateType.DSA and indices is not None:
-                    pages = np.asarray(indices, dtype=np.int32)
-                    metric_state_indices[i] = pages[
-                        pages % self.kv_mgr.kv_shard_size == self.kv_mgr.kv_shard_rank
-                    ]
-        super()._record_transfer_indices(kv_indices, metric_state_indices)
 
 
 class MooncakeKVReceiver(CommonKVReceiver):

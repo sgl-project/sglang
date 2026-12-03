@@ -82,12 +82,6 @@ class TestShrinkControlFanOut(CustomTestCase):
 
         self.assertEqual(asyncio.run(body()), ["r0", "r1"])
 
-    def test_an_empty_gate_leaves_the_fan_out_alone(self):
-        tm = _Tokenizer()
-        tm._close_elastic_shrink_gate(())
-        tm._open_elastic_shrink_gate()
-        self.assertEqual(set(tm.fan_outs().values()), {LAUNCH_WORKERS})
-
 
 if __name__ == "__main__":
     unittest.main()

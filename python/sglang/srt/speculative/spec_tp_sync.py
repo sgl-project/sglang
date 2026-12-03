@@ -34,7 +34,6 @@ class SpecTpSyncSite(IntEnum):
     DFLASH_ACCEPT_GREEDY = 15
     DFLASH_TARGET = 16
 
-    # -- DFly --
     DFLY_ACCEPT_GREEDY = 18
     DFLY_ACCEPT_SAMPLE = 19
 

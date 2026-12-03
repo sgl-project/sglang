@@ -5,16 +5,15 @@ from unittest.mock import MagicMock, patch
 
 import torch
 
+from sglang.srt.managers.req import Req
 from sglang.srt.managers.schedule_batch import (
-    Req,
     ScheduleBatch,
     set_mamba_track_indices_from_reqs,
 )
-from sglang.srt.managers.scheduler import Scheduler
 from sglang.srt.managers.scheduler_components.batch_result_processor import (
     SchedulerBatchResultProcessor,
+    get_batch_result_processor_class,
 )
-from sglang.srt.managers.scheduler_components.pause_state import PauseState
 from sglang.srt.managers.scheduler_components.request_list import (
     KeyedReqList,
     ListKind,
@@ -28,7 +27,7 @@ from sglang.srt.mem_cache.unified_cache.components import (
     ComponentType,
 )
 from sglang.srt.mem_cache.unified_radix_cache import UnifiedRadixCache
-from sglang.srt.runtime_context import get_context
+from sglang.srt.runtime_context import get_context, get_exec
 from sglang.srt.sampling.sampling_params import SamplingParams
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.scheduler_test_utils import release_only_retirer
@@ -63,7 +62,6 @@ def _make_batch() -> tuple[Req, ScheduleBatch]:
     )
     batch.device = "cpu"
     batch.model_config = SimpleNamespace(is_encoder_decoder=False)
-    batch.enable_overlap = True
     batch.spec_algorithm = SimpleNamespace(is_none=lambda: True)
     batch.hisparse_coordinator = None
     batch.seq_lens = torch.tensor([2], dtype=torch.int64)
@@ -72,11 +70,15 @@ def _make_batch() -> tuple[Req, ScheduleBatch]:
     return req, batch
 
 
-def _make_processor() -> SchedulerBatchResultProcessor:
+def _make_processor(
+    processor_class: type[
+        SchedulerBatchResultProcessor
+    ] = SchedulerBatchResultProcessor,
+) -> SchedulerBatchResultProcessor:
     metrics_reporter = MagicMock()
     metrics_reporter.num_generated_tokens = 0
     metrics_reporter.forward_ct_decode = 0
-    return SchedulerBatchResultProcessor(
+    return processor_class(
         is_generation=True,
         disaggregation_mode=None,
         model_config=SimpleNamespace(
@@ -114,98 +116,59 @@ def _make_result():
     )
 
 
-class TestMambaBoundaryMaskReuse(unittest.TestCase):
-    def test_overlap_scheduler_handles_zero_and_one_batch_lookahead(self):
-        for schedule_next_decode, expected_lookahead in ((False, 0), (True, 1)):
-            with self.subTest(schedule_next_decode=schedule_next_decode):
-                req, batch = _make_batch()
-                processor = _make_processor()
-                result = _make_result()
+class TestMambaDecodeTrackingPolicy(unittest.TestCase):
+    def test_extra_buffer_uses_standard_result_processor(self):
+        with get_context().override_server_args(
+            mamba_radix_cache_strategy="extra_buffer"
+        ):
+            self.assertIs(
+                get_batch_result_processor_class(), SchedulerBatchResultProcessor
+            )
 
-                scheduler = Scheduler.__new__(Scheduler)
-                scheduler.gracefully_exit = False
-                scheduler.ingest_requests = MagicMock(
-                    side_effect=[[], [], StopIteration]
-                )
-                scheduler.process_input_requests = MagicMock()
-                scheduler.pause_state = PauseState()
-                scheduler.running_batch = batch
-                scheduler.should_process_last_batch_early = MagicMock(
-                    return_value=False
-                )
-                scheduler.run_batch = MagicMock(return_value=result)
-                scheduler._apply_war_barrier = MagicMock()
-                scheduler.is_generation = False
-                scheduler.last_batch = None
-                scheduler.invariant_checker = MagicMock()
+    def test_prefill_extra_buffer_remains_enabled_when_decode_tracking_is_disabled(
+        self,
+    ) -> None:
+        with get_context().override_server_args(
+            mamba_radix_cache_strategy="extra_buffer",
+            disable_mamba_decode_tracking=True,
+        ):
+            self.assertTrue(get_exec().mamba.enable_mamba_extra_buffer)
+            self.assertFalse(get_exec().mamba.enable_mamba_decode_tracking)
 
-                plan_count = 0
+    def test_first_decode_preserves_prompt_checkpoint(self):
+        req, batch = _make_batch()
+        # Reuse the prefill batch intact, including its tracked device row.
+        batch.mamba_track_indices = torch.tensor([4])
+        batch.mamba_track_mask = torch.tensor([True])
+        batch.mamba_track_seqlens = torch.tensor([TRACK_INTERVAL])
+        batch.mamba_track_mask_cpu = [True]
+        req.kv.mamba_ping_pong_track_buffer = torch.tensor([4])
+        req.kv.mamba_last_track_seqlen = TRACK_INTERVAL
+        result = _make_result()
 
-                def get_next_batch_to_run(*, running_batch, last_batch):
-                    nonlocal plan_count
-                    del running_batch, last_batch
-                    plan_count += 1
-                    if plan_count == 1:
-                        batch.prepare_for_decode()
-                        return SimpleNamespace(
-                            running_batch=batch,
-                            batch_to_run=batch,
-                        )
-                    if plan_count == 2 and schedule_next_decode:
-                        batch.prepare_for_decode()
-                        return SimpleNamespace(
-                            running_batch=batch,
-                            batch_to_run=batch,
-                        )
-                    return SimpleNamespace(
-                        running_batch=batch,
-                        batch_to_run=None,
-                    )
+        with (
+            get_context().override_server_args(
+                mamba_radix_cache_strategy="extra_buffer",
+                disable_mamba_decode_tracking=True,
+            ),
+            patch(
+                "sglang.srt.managers.schedule_batch.alloc_for_decode",
+                return_value=torch.tensor([3]),
+            ),
+            patch.object(
+                SchedulerBatchResultProcessor, "_mamba_check_track_boundary"
+            ) as check_boundary,
+        ):
+            processor = _make_processor(get_batch_result_processor_class())
+            batch.prepare_for_decode()
+            self.assertIsNone(batch.mamba_track_mask)
+            self.assertIsNone(batch.mamba_track_indices)
+            self.assertIsNone(batch.mamba_track_seqlens)
+            processor.process_batch_result_decode(batch, result)
+            check_boundary.assert_not_called()
 
-                scheduler.get_next_batch_to_run = get_next_batch_to_run
-                observed_lookahead = []
-
-                def process_batch_result(result_batch, batch_result):
-                    observed_lookahead.append(
-                        req.decode_batch_idx
-                        - result_batch.mamba_decode_batch_idx_cpu[0]
-                    )
-                    processor.process_batch_result_decode(result_batch, batch_result)
-
-                scheduler.process_batch_result = process_batch_result
-
-                with (
-                    # The mamba predicates and the track interval read the
-                    # published bags, so publish the configuration under test
-                    # (non-lazy extra buffer, interval 4); observability and
-                    # disagg reads are served by the same publish at their
-                    # defaults.
-                    get_context().override_server_args(
-                        mamba_radix_cache_strategy="extra_buffer",
-                        mamba_track_interval=TRACK_INTERVAL,
-                        _mamba_cache_chunk_size=TRACK_INTERVAL,
-                    ),
-                    patch(
-                        "sglang.srt.managers.schedule_batch.alloc_for_decode",
-                        return_value=torch.tensor([3], dtype=torch.int64),
-                    ),
-                    patch(
-                        "sglang.srt.managers.schedule_batch.set_mamba_track_indices_from_reqs"
-                    ),
-                    patch.object(torch.Tensor, "pin_memory", lambda tensor: tensor),
-                    patch.object(
-                        SchedulerBatchResultProcessor,
-                        "_mamba_prefix_cache_update",
-                    ) as cache_update,
-                ):
-                    with self.assertRaises(StopIteration):
-                        scheduler.event_loop_overlap()
-
-                self.assertEqual(observed_lookahead, [expected_lookahead])
-                if expected_lookahead == 0:
-                    cache_update.assert_not_called()
-                else:
-                    self.assertTrue(cache_update.call_args.kwargs["known_boundary"])
+        self.assertEqual(req.output_ids[-1], 4)
+        self.assertEqual(req.kv.mamba_last_track_seqlen, TRACK_INTERVAL)
 
 
 class TestMambaPrevTrackSeqlen(unittest.TestCase):
