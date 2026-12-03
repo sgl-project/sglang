@@ -83,7 +83,7 @@ class SchedulerRequestReceiver:
     # SGLANG_RUST_SERVER: requests are drained from the embedded Rust
     # listener's ring rather than received over zmq.
     rust_server_mode: bool
-    notify_encoder_failure: Optional[Callable[[int], None]] = None
+    notify_encoder_failure: Optional[Callable[..., None]] = None
     scripted_scheduler_hook: Optional[ScriptedSchedulerHook] = None
     scheduler_stage_metrics: Optional[SchedulerStageMetricsRecorder] = None
 
@@ -277,7 +277,9 @@ class SchedulerRequestReceiver:
                         and req.bootstrap_host not in (None, FAKE_BOOTSTRAP_HOST)
                         and req.bootstrap_room is not None
                     ):
-                        self.notify_encoder_failure(req.bootstrap_room)
+                        self.notify_encoder_failure(
+                            req.bootstrap_room, status_code=int(status_code)
+                        )
         return recv_reqs
 
     def _finalize_shm_features(self, recv_reqs: Optional[List]) -> None:

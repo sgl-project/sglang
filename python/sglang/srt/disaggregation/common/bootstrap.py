@@ -23,6 +23,7 @@ class BootstrapRoom(msgspec.Struct):
     ready: bool = False
     ready_notified: list[Endpoint] = []
     failed: bool = False
+    failure_status_code: int | None = None
     expires_at: float = 0.0
     # The transfer succeeded and decode has been told; the owner has not
     # released the room yet.
@@ -131,7 +132,13 @@ class DeferredBootstrap:
             state = self.rooms.get(room)
             return state is not None and state.owner is not None and state.concluded
 
-    def fail(self, room: int, *, unowned_only: bool = False) -> BootstrapNotification:
+    def fail(
+        self,
+        room: int,
+        *,
+        unowned_only: bool = False,
+        status_code: int | None = None,
+    ) -> BootstrapNotification:
         with self.lock:
             state = self._room(room)
             if unowned_only and state.owner is not None:
@@ -141,9 +148,15 @@ class DeferredBootstrap:
                 # Decode already holds a concluded transfer's Success.
                 return None
             state.failed = True
+            state.failure_status_code = status_code
             if state.owner is None:
                 state.expires_at = time.monotonic() + self.timeout
             return self._notification(state, state.endpoints)
+
+    def failure_status_code_for(self, room: int) -> int | None:
+        with self.lock:
+            state = self.rooms.get(room)
+            return state.failure_status_code if state is not None else None
 
     def cancel(self, room: int) -> None:
         """Record decode's ABORT; on a concluded room it cancels the room's

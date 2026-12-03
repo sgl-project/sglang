@@ -480,7 +480,10 @@ class TestEPDPrefillCompleteKimiVL(
                 timeout=30,
             )
             self.assertGreaterEqual(self.encoder_proxy.injected_hits, 1)
-            self.assertGreaterEqual(resp.status_code, 400, resp.text)
+            if injected == 400:
+                self.assertEqual(resp.status_code, 400, resp.text)
+            else:
+                self.assertGreaterEqual(resp.status_code, 400, resp.text)
             self._wait_idle_both_sides()
         self.encoder_proxy.reset()
         ok = requests.post(

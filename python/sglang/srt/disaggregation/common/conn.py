@@ -110,6 +110,30 @@ def _pp_held_key(bootstrap_room: int) -> str:
     return f"held:{bootstrap_room}"
 
 
+_HTTP_STATUS_PREFIX = "HTTP_STATUS:"
+
+
+def _format_bootstrap_failure_reason(
+    failure_reason: str, status_code: Optional[int]
+) -> str:
+    if status_code is None:
+        return failure_reason
+    return f"{_HTTP_STATUS_PREFIX}{int(status_code)}:{failure_reason}"
+
+
+def _parse_bootstrap_failure_status(failure_reason: str) -> Optional[int]:
+    if not failure_reason.startswith(_HTTP_STATUS_PREFIX):
+        return None
+    rest = failure_reason[len(_HTTP_STATUS_PREFIX) :]
+    code_str, sep, _ = rest.partition(":")
+    if not sep:
+        return None
+    try:
+        return int(code_str)
+    except ValueError:
+        return None
+
+
 class KVTransferError(Exception):
     def __init__(
         self,
@@ -121,6 +145,7 @@ class KVTransferError(Exception):
         self.bootstrap_room = bootstrap_room
         self.failure_reason = failure_reason
         self.is_from_another_rank = is_from_another_rank
+        self.status_code = _parse_bootstrap_failure_status(failure_reason)
 
     def __str__(self):
         return f"KVTransferError(bootstrap_room={self.bootstrap_room}): {self.failure_reason}"
@@ -945,17 +970,28 @@ class CommonKVManager(BaseKVManager):
         if self._send_records is not None:
             self._send_records.pop(bootstrap_room, None)
 
-    def _notify_bootstrap(self, room: int, notification: BootstrapNotification) -> None:
+    def _notify_bootstrap(
+        self,
+        room: int,
+        notification: BootstrapNotification,
+        status_code: Optional[int] = None,
+    ) -> None:
         if notification is None:
             return
         endpoints, failed = notification
         # Use the normal status channel; readiness does not authorize writes.
         # No room-table lock is held while sending to a potentially dead peer.
+        failure_reason = (
+            _format_bootstrap_failure_reason("Prefill bootstrap failed", status_code)
+            if failed
+            else None
+        )
         self.send_kv_status_message(
             targets=endpoints,
             bootstrap_room=room,
             status=KVPoll.Failed if failed else KVPoll.WaitingForInput,
-            failure_reason="Prefill bootstrap failed" if failed else None,
+            failure_reason=failure_reason,
+            include_reason=failed and status_code is not None,
         )
 
     def _get_bootstrap_notify_lock(self) -> threading.Lock:
@@ -969,7 +1005,10 @@ class CommonKVManager(BaseKVManager):
         return lock
 
     def _enqueue_bootstrap_notification(
-        self, room: int, notification: BootstrapNotification
+        self,
+        room: int,
+        notification: BootstrapNotification,
+        status_code: Optional[int] = None,
     ) -> None:
         if notification is None:
             return
@@ -1010,7 +1049,7 @@ class CommonKVManager(BaseKVManager):
                         "Bootstrap notification backlog full for %s", endpoint
                     )
                     continue
-                dq.append((room, failed))
+                dq.append((room, failed, status_code))
             for endpoint in to_submit:
                 fut = executor.submit(self._drain_bootstrap_peer, endpoint)
                 futures.add(fut)
@@ -1027,9 +1066,11 @@ class CommonKVManager(BaseKVManager):
                 if not dq:
                     self._bootstrap_notify_queues.pop(endpoint, None)
                     return
-                room, failed = dq.popleft()
+                room, failed, status_code = dq.popleft()
             try:
-                self._notify_bootstrap(room, ([endpoint], failed))
+                self._notify_bootstrap(
+                    room, ([endpoint], failed), status_code=status_code
+                )
             except Exception as e:
                 logger.warning("Failed to send async bootstrap notification: %s", e)
 
@@ -1052,11 +1093,15 @@ class CommonKVManager(BaseKVManager):
             if futures and timeout > 0:
                 concurrent.futures.wait(futures, timeout=timeout)
 
-    def fail_before_sender(self, room: int) -> None:
+    def fail_before_sender(self, room: int, status_code: Optional[int] = None) -> None:
         """Wake decode even if encoder failure precedes its subscription."""
         assert self.deferred_bootstrap is not None
-        notification = self.deferred_bootstrap.fail(room, unowned_only=True)
-        self._enqueue_bootstrap_notification(room, notification)
+        notification = self.deferred_bootstrap.fail(
+            room, unowned_only=True, status_code=status_code
+        )
+        self._enqueue_bootstrap_notification(
+            room, notification, status_code=status_code
+        )
 
     def _handle_bootstrap_message(self, msg: List[bytes]) -> bool:
         if self.deferred_bootstrap is None or not msg:
@@ -1071,9 +1116,15 @@ class CommonKVManager(BaseKVManager):
             logger.warning("Dropping malformed bootstrap control message")
             return True
         if msg[0] == b"BOOTSTRAP":
-            self._notify_bootstrap(
-                room, self.deferred_bootstrap.register(room, endpoint, fan_in=fan_in)
+            notification = self.deferred_bootstrap.register(
+                room, endpoint, fan_in=fan_in
             )
+            status_code = (
+                self.deferred_bootstrap.failure_status_code_for(room)
+                if notification is not None and notification[1]
+                else None
+            )
+            self._notify_bootstrap(room, notification, status_code=status_code)
             return True
         # Retain cancellation even if it beats source creation. Let the backend
         # process ABORT normally as well, including ACK/draining after allocation.
@@ -1109,13 +1160,14 @@ class CommonKVManager(BaseKVManager):
         bootstrap_room: int,
         status: KVPoll,
         failure_reason: Optional[str],
+        include_reason: bool = False,
     ) -> List[bytes]:
         parts = [
             str(bootstrap_room).encode("ascii"),
             str(int(status)).encode("ascii"),
             str(self._prefill_unique_rank()).encode("ascii"),
         ]
-        if self.kv_status_msg_carries_reason:
+        if self.kv_status_msg_carries_reason or include_reason:
             parts.append((failure_reason or "").encode("utf-8"))
         if self.kv_status_msg_tag is not None:
             parts.insert(0, self.kv_status_msg_tag)
@@ -1155,6 +1207,7 @@ class CommonKVManager(BaseKVManager):
         bootstrap_room: int,
         status: KVPoll,
         failure_reason: Optional[str] = None,
+        include_reason: bool = False,
     ) -> None:
         """Push bootstrap readiness or transfer status to decode endpoints."""
         if not targets:
@@ -1163,6 +1216,7 @@ class CommonKVManager(BaseKVManager):
             bootstrap_room=bootstrap_room,
             status=status,
             failure_reason=failure_reason,
+            include_reason=include_reason,
         )
         for endpoint, dst_port in targets:
             na = NetworkAddress(endpoint, dst_port)

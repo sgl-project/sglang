@@ -387,6 +387,27 @@ class TestAllocationIntegration(CustomTestCase):
         self.assertEqual(len(delivered), 20)
         self.assertEqual(self.prefill._bootstrap_notify_queues, {})
 
+    def test_encoder_failure_preserves_http_status_code_in_either_order(self):
+        """A 400 encoder failure propagates status_code=400 through wakeup in both orders."""
+        # Order 1: decode subscribes before encoder failure
+        r1 = self.receiver(room=190)
+        self.flush()
+        self.prefill.fail_before_sender(190, status_code=400)
+        self.flush()
+        self.assertEqual(r1.poll(), KVPoll.Failed)
+        with self.assertRaises(KVTransferError) as ctx1:
+            r1.failure_exception()
+        self.assertEqual(ctx1.exception.status_code, 400)
+
+        # Order 2: encoder failure precedes decode subscription
+        self.prefill.fail_before_sender(191, status_code=400)
+        r2 = self.receiver(room=191)
+        self.flush()
+        self.assertEqual(r2.poll(), KVPoll.Failed)
+        with self.assertRaises(KVTransferError) as ctx2:
+            r2.failure_exception()
+        self.assertEqual(ctx2.exception.status_code, 400)
+
     def test_encoder_abort_without_prompt_ids_supports_time_stats(self):
         """An encoder failure before tokenization still produces terminal statistics."""
         from sglang.srt.disaggregation.encoder.receiver import MMReceiverHTTP
