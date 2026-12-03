@@ -30,6 +30,15 @@ pub(super) fn lax_bool<'de, D: Deserializer<'de>>(deserializer: D) -> Result<boo
     pydantic_bool(&Value::deserialize(deserializer)?).map_err(serde::de::Error::custom)
 }
 
+/// A request tool's `Function.strict` as pydantic reads it: `None` unset or
+/// null, else its lax `bool`, read as unset where pydantic refuses it.
+pub(super) fn function_strict(function: &Value) -> Option<bool> {
+    function
+        .get("strict")
+        .filter(|strict| !strict.is_null())
+        .and_then(|strict| pydantic_bool(strict).ok())
+}
+
 #[derive(Clone, Deserialize)]
 #[serde(untagged)]
 pub(super) enum OneOrList<T> {

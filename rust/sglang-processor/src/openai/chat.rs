@@ -28,7 +28,7 @@ use crate::think::{ReasoningDefault, ReasoningOptions, ThinkConfig, ThinkDetecto
 use crate::tool_call::{ToolCallItem, ToolDetector, tool_call_id, tool_detector};
 mod tools;
 
-use tools::{ConstraintContext, RequestTools, ToolChoice};
+use tools::{ConstraintContext, RequestTools, TagParser, ToolChoice};
 
 #[cfg(feature = "render")]
 mod deepseek;
@@ -468,12 +468,13 @@ pub fn lower_chat(
     let reasoning_parser = settings.reasoning_parser.as_deref();
     let tool_call_parser = settings.tool_call_parser.as_deref();
     let tools = RequestTools::parse(&raw)?;
-    // Only K3's tool parser has its forced-call structural tag here; strict
-    // tools and every other parser's forced call depend on the engine's own
-    // grammars. Without a tool parser or a chat encoding spec, a forced call
-    // takes `get_json_schema_constraint`'s schema below.
+    // A forced call or a strict tool under a tool parser or a chat encoding
+    // spec is served only with a structural tag this layer builds (K3's);
+    // otherwise it depends on the engine's own grammars. Without either, a
+    // forced call takes `get_json_schema_constraint`'s schema below.
     if let Some(tools) = &tools
-        && (tools.strict() || (tools.choice.forces_call() && tool_call_parser != Some("kimi_k3")))
+        && (tools.strict() || tools.choice.forces_call())
+        && tool_call_parser.and_then(TagParser::named).is_none()
         && (tool_call_parser.is_some() || model.chat_encoding_spec.is_some())
     {
         return Err(Unsupported("tool_choice"));
@@ -1857,6 +1858,79 @@ mod tests {
         ] {
             assert_eq!(lower(parallel.clone())["maxItems"], max_items, "{parallel}");
         }
+    }
+
+    /// Under K3's tool parser a strict tool lowers, `strict` read as
+    /// pydantic's lax `bool`, and `auto` over it takes the full tag, which
+    /// holds the arguments to their schema, without the think tokens the
+    /// reasoning parser owns. A value pydantic refuses goes to the engine, and
+    /// so does a strict tool under another tool parser.
+    #[test]
+    fn strict_kimi_k3_tools_lower() {
+        let k3 = ChatModel {
+            chat_encoding_spec: Some("kimi_k3".into()),
+            ..ChatModel::default()
+        };
+        let settings = OpenAiSettings {
+            reasoning_parser: Some("kimi_k3".into()),
+            tool_call_parser: Some("kimi_k3".into()),
+            tool_strict_level: Some(0),
+            ..OpenAiSettings::default()
+        };
+        let lower = |strict: Value, settings: &OpenAiSettings| {
+            let body = json!({
+                "model": "m",
+                "messages": [{"role": "user", "content": "weather?"}],
+                "tools": [{"type": "function", "function": {"name": "get_weather", "strict": strict,
+                    "parameters": {"type": "object", "properties": {"city": {"type": "string"}}}}}],
+            });
+            let (generate, _) = lower_chat(
+                &serde_json::to_vec(&body).unwrap(),
+                &OpenAiHeaders::default(),
+                settings,
+                &k3,
+                |_: &Value| Some(vec![1]),
+                None,
+            )?;
+            let sampling = serde_json::to_value(&generate).unwrap()["sampling_params"].clone();
+            Ok(
+                serde_json::from_str::<Value>(sampling["structural_tag"].as_str().unwrap())
+                    .unwrap(),
+            )
+        };
+        // The schema's string argument, as Qwen XML.
+        let holds_schema =
+            |tag: &Value| crate::py::python_json(tag, true).contains(r#""style": "qwen_xml""#);
+        for strict in [json!(true), json!("true"), json!(1), json!("YES")] {
+            let tag = lower(strict.clone(), &settings).unwrap();
+            assert!(holds_schema(&tag), "{strict}");
+            assert_eq!(
+                tag["format"]["excludes"],
+                json!(["<|open|>call"]),
+                "{strict}"
+            );
+        }
+        for strict in [json!(false), json!("false"), json!(0), json!(null)] {
+            assert!(
+                !holds_schema(&lower(strict.clone(), &settings).unwrap()),
+                "{strict}"
+            );
+        }
+        for strict in [json!("maybe"), json!(2), json!([true])] {
+            assert_eq!(
+                lower(strict.clone(), &settings).err(),
+                Some(Unsupported("tool_definition")),
+                "{strict}"
+            );
+        }
+        let qwen = OpenAiSettings {
+            tool_call_parser: Some("qwen3_coder".into()),
+            ..settings.clone()
+        };
+        assert_eq!(
+            lower(json!(true), &qwen).err(),
+            Some(Unsupported("tool_choice"))
+        );
     }
 
     /// Kimi K3 starts in reasoning unless the merged kwargs turn `thinking` off;

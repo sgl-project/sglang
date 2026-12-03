@@ -2083,6 +2083,98 @@
       }
     },
     {
+      "name": "tools_buried_defs_strict",
+      "endpoint": "chat",
+      "lower_only": true,
+      "request": {
+        "model": "moonshotai/Kimi-K3",
+        "messages": [{"role": "user", "content": "hi"}],
+        "tools": [
+          {
+            "type": "function",
+            "function": {
+              "name": "buried",
+              "parameters": {
+                "type": "object",
+                "properties": {"x": {"$defs": {"A": {"type": "string"}}, "$ref": "#/$defs/A"}},
+                "required": ["x"]
+              },
+              "strict": true
+            }
+          },
+          {
+            "type": "function",
+            "function": {
+              "name": "order",
+              "description": "Place an order.",
+              "parameters": {
+                "type": "object",
+                "properties": {
+                  "order": {
+                    "$defs": {
+                      "Item": {
+                        "type": "object",
+                        "properties": {"sku": {"type": "string"}, "qty": {"type": "integer"}},
+                        "required": ["sku"]
+                      },
+                      "Unused": {"type": "number"}
+                    },
+                    "type": "object",
+                    "properties": {"items": {"type": "array", "items": {"$ref": "#/$defs/Item"}}}
+                  },
+                  "note": {
+                    "anyOf": [{"definitions": {"Text": {"type": "string"}}}, {"$ref": "#/definitions/Text"}]
+                  }
+                },
+                "required": ["order"]
+              },
+              "strict": true
+            }
+          }
+        ]
+      },
+      "generate": {
+        "input_ids": [
+          163587, 2778, 6244, 878, 14062, 1, 1798, 878, 20960, 120083, 677, 1, 163589, 2, 30391,
+          198, 12214, 554, 276, 2878, 7697, 11, 11880, 306, 11419, 11438, 1481, 3251, 5534, 198,
+          81103, 3879, 22849, 1152, 7471, 17197, 1629, 3923, 24453, 22849, 3, 62760, 22849, 32,
+          22849, 2217, 7471, 2033, 60336, 2020, 27129, 22849, 87, 22849, 3, 62760, 22849, 32, 22849,
+          2217, 7471, 2033, 60336, 2020, 3, 2113, 7471, 2, 28443, 62760, 18791, 60336, 2020, 20331,
+          46890, 87, 131917, 2217, 7471, 3721, 60027, 9081, 1289, 4130, 38131, 2217, 7471, 3879,
+          69622, 3879, 22849, 11031, 7471, 19963, 519, 2956, 13, 3923, 1152, 7471, 2498, 3923,
+          24453, 22849, 3, 62760, 22849, 2523, 22849, 27129, 22849, 85686, 22849, 2217, 7471, 28641,
+          60027, 79885, 22849, 2217, 7471, 2033, 60336, 2020, 20331, 46890, 79885, 131917, 2217,
+          7471, 3721, 60336, 2020, 68474, 22849, 2520, 22849, 2217, 7471, 2033, 60336, 2020, 27129,
+          22849, 14950, 22849, 1887, 3384, 76350, 68474, 22849, 2520, 22849, 2217, 7471, 2033,
+          60336, 72861, 3, 2113, 7471, 114358, 68474, 127596, 16934, 24216, 2020, 2498, 22849, 3,
+          62760, 22849, 2523, 22849, 27129, 22849, 85686, 22849, 2217, 7471, 28641, 60027, 79885,
+          22849, 2217, 7471, 2033, 60336, 2020, 20331, 46890, 79885, 131917, 2217, 7471, 3721,
+          60027, 82393, 22849, 2217, 7471, 10006, 60336, 2020, 27129, 22849, 7989, 22849, 7989,
+          22849, 3, 2113, 7471, 2, 28443, 62760, 14, 2523, 60027, 2217, 7471, 4392, 60336, 2020,
+          2217, 7471, 3721, 60336, 2020, 20331, 46890, 2498, 131917, 2217, 7471, 3721, 60027, 9081,
+          1289, 4130, 38131, 2217, 7471, 3879, 16934, 1641, 3251, 163588, 2778, 163589, 163586,
+          163587, 2778, 6244, 878, 14062, 1, 1798, 878, 130400, 59991, 470, 1, 163589, 63, 130400,
+          123074, 470, 63, 28560, 418, 1632, 2455, 308, 2704, 306, 651, 9545, 8491, 347, 2976, 3411,
+          276, 4503, 8491, 904, 9141, 4661, 3867, 1268, 1332, 5713, 1268, 50004, 5713, 1268, 19421,
+          5713, 316, 1268, 5354, 16518, 10048, 276, 2403, 387, 42070, 472, 1268, 130400, 123074,
+          470, 105281, 11369, 163588, 2778, 163589, 163586, 163587, 2778, 6244, 878, 2482, 1,
+          163589, 9663, 163588, 2778, 163589, 163586, 163587, 2778, 6244, 878, 69702, 1, 163589,
+          163587, 39964, 163589
+        ],
+        "sampling_params": {
+          "stop": ["<|close|>tools<|sep|>"],
+          "structural_tag": "{\"type\": \"structural_tag\", \"format\": {\"type\": \"triggered_tags\", \"triggers\": [\"<|open|>tools<|sep|>\"], \"tags\": [{\"type\": \"tag\", \"begin\": \"<|open|>tools<|sep|>\", \"content\": {\"type\": \"tags_with_separator\", \"tags\": [{\"type\": \"tag\", \"begin\": \"<|open|>call tool=\\\"buried\\\" index=\\\"\", \"content\": {\"type\": \"sequence\", \"elements\": [{\"type\": \"regex\", \"pattern\": \"[1-9][0-9]*\"}, {\"type\": \"const_string\", \"value\": \"\\\"<|sep|>\"}, {\"type\": \"sequence\", \"elements\": [{\"type\": \"tag\", \"begin\": \"<|open|>argument key=\\\"x\\\" type=\\\"string\\\"<|sep|>\", \"content\": {\"type\": \"json_schema\", \"json_schema\": {\"type\": \"string\", \"$defs\": {\"A\": {\"type\": \"string\"}}}, \"style\": \"qwen_xml\", \"any_order\": false, \"max_whitespace_cnt\": null, \"excludes\": []}, \"end\": \"<|close|>argument<|sep|>\"}, {\"type\": \"star\", \"content\": {\"type\": \"tag\", \"begin\": \"<|open|>argument key=\\\"\", \"content\": {\"type\": \"or\", \"elements\": [{\"type\": \"sequence\", \"elements\": [{\"type\": \"regex\", \"pattern\": \"[^\\\"& \\\\t\\\\r\\\\n\\\\f\\\\v=<>]+\"}, {\"type\": \"const_string\", \"value\": \"\\\" type=\\\"string\\\"<|sep|>\"}, {\"type\": \"json_schema\", \"json_schema\": {\"type\": \"string\"}, \"style\": \"qwen_xml\", \"any_order\": false, \"max_whitespace_cnt\": null, \"excludes\": []}]}, {\"type\": \"sequence\", \"elements\": [{\"type\": \"regex\", \"pattern\": \"[^\\\"& \\\\t\\\\r\\\\n\\\\f\\\\v=<>]+\"}, {\"type\": \"const_string\", \"value\": \"\\\" type=\\\"number\\\"<|sep|>\"}, {\"type\": \"json_schema\", \"json_schema\": {\"type\": \"number\"}, \"style\": \"json\", \"any_order\": false, \"max_whitespace_cnt\": null, \"excludes\": []}]}, {\"type\": \"sequence\", \"elements\": [{\"type\": \"regex\", \"pattern\": \"[^\\\"& \\\\t\\\\r\\\\n\\\\f\\\\v=<>]+\"}, {\"type\": \"const_string\", \"value\": \"\\\" type=\\\"number\\\"<|sep|>\"}, {\"type\": \"json_schema\", \"json_schema\": {\"type\": \"integer\"}, \"style\": \"json\", \"any_order\": false, \"max_whitespace_cnt\": null, \"excludes\": []}]}, {\"type\": \"sequence\", \"elements\": [{\"type\": \"regex\", \"pattern\": \"[^\\\"& \\\\t\\\\r\\\\n\\\\f\\\\v=<>]+\"}, {\"type\": \"const_string\", \"value\": \"\\\" type=\\\"boolean\\\"<|sep|>\"}, {\"type\": \"json_schema\", \"json_schema\": {\"type\": \"boolean\"}, \"style\": \"json\", \"any_order\": false, \"max_whitespace_cnt\": null, \"excludes\": []}]}, {\"type\": \"sequence\", \"elements\": [{\"type\": \"regex\", \"pattern\": \"[^\\\"& \\\\t\\\\r\\\\n\\\\f\\\\v=<>]+\"}, {\"type\": \"const_string\", \"value\": \"\\\" type=\\\"array\\\"<|sep|>\"}, {\"type\": \"json_schema\", \"json_schema\": {\"type\": \"array\"}, \"style\": \"json\", \"any_order\": false, \"max_whitespace_cnt\": null, \"excludes\": []}]}, {\"type\": \"sequence\", \"elements\": [{\"type\": \"regex\", \"pattern\": \"[^\\\"& \\\\t\\\\r\\\\n\\\\f\\\\v=<>]+\"}, {\"type\": \"const_string\", \"value\": \"\\\" type=\\\"object\\\"<|sep|>\"}, {\"type\": \"json_schema\", \"json_schema\": {\"type\": \"object\"}, \"style\": \"json\", \"any_order\": false, \"max_whitespace_cnt\": null, \"excludes\": []}]}, {\"type\": \"sequence\", \"elements\": [{\"type\": \"regex\", \"pattern\": \"[^\\\"& \\\\t\\\\r\\\\n\\\\f\\\\v=<>]+\"}, {\"type\": \"const_string\", \"value\": \"\\\" type=\\\"null\\\"<|sep|>\"}, {\"type\": \"json_schema\", \"json_schema\": {\"type\": \"null\"}, \"style\": \"json\", \"any_order\": false, \"max_whitespace_cnt\": null, \"excludes\": []}]}]}, \"end\": \"<|close|>argument<|sep|>\"}}]}]}, \"end\": \"<|close|>call<|sep|>\"}, {\"type\": \"tag\", \"begin\": \"<|open|>call tool=\\\"order\\\" index=\\\"\", \"content\": {\"type\": \"sequence\", \"elements\": [{\"type\": \"regex\", \"pattern\": \"[1-9][0-9]*\"}, {\"type\": \"const_string\", \"value\": \"\\\"<|sep|>\"}, {\"type\": \"sequence\", \"elements\": [{\"type\": \"tag\", \"begin\": \"<|open|>argument key=\\\"order\\\" type=\\\"object\\\"<|sep|>\", \"content\": {\"type\": \"json_schema\", \"json_schema\": {\"$defs\": {\"Item\": {\"type\": \"object\", \"properties\": {\"sku\": {\"type\": \"string\"}, \"qty\": {\"type\": \"integer\"}}, \"required\": [\"sku\"]}, \"Unused\": {\"type\": \"number\"}}, \"type\": \"object\", \"properties\": {\"items\": {\"type\": \"array\", \"items\": {\"$ref\": \"#/$defs/Item\"}}}, \"definitions\": {\"Text\": {\"type\": \"string\"}}}, \"style\": \"json\", \"any_order\": false, \"max_whitespace_cnt\": null, \"excludes\": []}, \"end\": \"<|close|>argument<|sep|>\"}, {\"type\": \"optional\", \"content\": {\"type\": \"or\", \"elements\": [{\"type\": \"tag\", \"begin\": \"<|open|>argument key=\\\"note\\\" type=\\\"string\\\"<|sep|>\", \"content\": {\"type\": \"json_schema\", \"json_schema\": {\"anyOf\": [{\"definitions\": {\"Text\": {\"type\": \"string\"}}, \"type\": \"string\", \"$defs\": {\"Item\": {\"type\": \"object\", \"properties\": {\"sku\": {\"type\": \"string\"}, \"qty\": {\"type\": \"integer\"}}, \"required\": [\"sku\"]}}}, {\"type\": \"string\", \"$defs\": {\"Item\": {\"type\": \"object\", \"properties\": {\"sku\": {\"type\": \"string\"}, \"qty\": {\"type\": \"integer\"}}, \"required\": [\"sku\"]}}, \"definitions\": {\"Text\": {\"type\": \"string\"}}}], \"type\": \"string\", \"$defs\": {\"Item\": {\"type\": \"object\", \"properties\": {\"sku\": {\"type\": \"string\"}, \"qty\": {\"type\": \"integer\"}}, \"required\": [\"sku\"]}}, \"definitions\": {\"Text\": {\"type\": \"string\"}}}, \"style\": \"qwen_xml\", \"any_order\": false, \"max_whitespace_cnt\": null, \"excludes\": []}, \"end\": \"<|close|>argument<|sep|>\"}, {\"type\": \"tag\", \"begin\": \"<|open|>argument key=\\\"note\\\" type=\\\"number\\\"<|sep|>\", \"content\": {\"type\": \"json_schema\", \"json_schema\": {\"type\": \"number\", \"definitions\": {\"Text\": {\"type\": \"string\"}}, \"$defs\": {\"Item\": {\"type\": \"object\", \"properties\": {\"sku\": {\"type\": \"string\"}, \"qty\": {\"type\": \"integer\"}}, \"required\": [\"sku\"]}}}, \"style\": \"json\", \"any_order\": false, \"max_whitespace_cnt\": null, \"excludes\": []}, \"end\": \"<|close|>argument<|sep|>\"}, {\"type\": \"tag\", \"begin\": \"<|open|>argument key=\\\"note\\\" type=\\\"number\\\"<|sep|>\", \"content\": {\"type\": \"json_schema\", \"json_schema\": {\"type\": \"integer\", \"definitions\": {\"Text\": {\"type\": \"string\"}}, \"$defs\": {\"Item\": {\"type\": \"object\", \"properties\": {\"sku\": {\"type\": \"string\"}, \"qty\": {\"type\": \"integer\"}}, \"required\": [\"sku\"]}}}, \"style\": \"json\", \"any_order\": false, \"max_whitespace_cnt\": null, \"excludes\": []}, \"end\": \"<|close|>argument<|sep|>\"}, {\"type\": \"tag\", \"begin\": \"<|open|>argument key=\\\"note\\\" type=\\\"boolean\\\"<|sep|>\", \"content\": {\"type\": \"json_schema\", \"json_schema\": {\"type\": \"boolean\", \"definitions\": {\"Text\": {\"type\": \"string\"}}, \"$defs\": {\"Item\": {\"type\": \"object\", \"properties\": {\"sku\": {\"type\": \"string\"}, \"qty\": {\"type\": \"integer\"}}, \"required\": [\"sku\"]}}}, \"style\": \"json\", \"any_order\": false, \"max_whitespace_cnt\": null, \"excludes\": []}, \"end\": \"<|close|>argument<|sep|>\"}, {\"type\": \"tag\", \"begin\": \"<|open|>argument key=\\\"note\\\" type=\\\"array\\\"<|sep|>\", \"content\": {\"type\": \"json_schema\", \"json_schema\": {\"type\": \"array\", \"definitions\": {\"Text\": {\"type\": \"string\"}}, \"$defs\": {\"Item\": {\"type\": \"object\", \"properties\": {\"sku\": {\"type\": \"string\"}, \"qty\": {\"type\": \"integer\"}}, \"required\": [\"sku\"]}}}, \"style\": \"json\", \"any_order\": false, \"max_whitespace_cnt\": null, \"excludes\": []}, \"end\": \"<|close|>argument<|sep|>\"}, {\"type\": \"tag\", \"begin\": \"<|open|>argument key=\\\"note\\\" type=\\\"object\\\"<|sep|>\", \"content\": {\"type\": \"json_schema\", \"json_schema\": {\"type\": \"object\", \"definitions\": {\"Text\": {\"type\": \"string\"}}, \"$defs\": {\"Item\": {\"type\": \"object\", \"properties\": {\"sku\": {\"type\": \"string\"}, \"qty\": {\"type\": \"integer\"}}, \"required\": [\"sku\"]}}}, \"style\": \"json\", \"any_order\": false, \"max_whitespace_cnt\": null, \"excludes\": []}, \"end\": \"<|close|>argument<|sep|>\"}, {\"type\": \"tag\", \"begin\": \"<|open|>argument key=\\\"note\\\" type=\\\"null\\\"<|sep|>\", \"content\": {\"type\": \"json_schema\", \"json_schema\": {\"type\": \"null\", \"definitions\": {\"Text\": {\"type\": \"string\"}}, \"$defs\": {\"Item\": {\"type\": \"object\", \"properties\": {\"sku\": {\"type\": \"string\"}, \"qty\": {\"type\": \"integer\"}}, \"required\": [\"sku\"]}}}, \"style\": \"json\", \"any_order\": false, \"max_whitespace_cnt\": null, \"excludes\": []}, \"end\": \"<|close|>argument<|sep|>\"}]}}, {\"type\": \"star\", \"content\": {\"type\": \"tag\", \"begin\": \"<|open|>argument key=\\\"\", \"content\": {\"type\": \"or\", \"elements\": [{\"type\": \"sequence\", \"elements\": [{\"type\": \"regex\", \"pattern\": \"[^\\\"& \\\\t\\\\r\\\\n\\\\f\\\\v=<>]+\"}, {\"type\": \"const_string\", \"value\": \"\\\" type=\\\"string\\\"<|sep|>\"}, {\"type\": \"json_schema\", \"json_schema\": {\"type\": \"string\"}, \"style\": \"qwen_xml\", \"any_order\": false, \"max_whitespace_cnt\": null, \"excludes\": []}]}, {\"type\": \"sequence\", \"elements\": [{\"type\": \"regex\", \"pattern\": \"[^\\\"& \\\\t\\\\r\\\\n\\\\f\\\\v=<>]+\"}, {\"type\": \"const_string\", \"value\": \"\\\" type=\\\"number\\\"<|sep|>\"}, {\"type\": \"json_schema\", \"json_schema\": {\"type\": \"number\"}, \"style\": \"json\", \"any_order\": false, \"max_whitespace_cnt\": null, \"excludes\": []}]}, {\"type\": \"sequence\", \"elements\": [{\"type\": \"regex\", \"pattern\": \"[^\\\"& \\\\t\\\\r\\\\n\\\\f\\\\v=<>]+\"}, {\"type\": \"const_string\", \"value\": \"\\\" type=\\\"number\\\"<|sep|>\"}, {\"type\": \"json_schema\", \"json_schema\": {\"type\": \"integer\"}, \"style\": \"json\", \"any_order\": false, \"max_whitespace_cnt\": null, \"excludes\": []}]}, {\"type\": \"sequence\", \"elements\": [{\"type\": \"regex\", \"pattern\": \"[^\\\"& \\\\t\\\\r\\\\n\\\\f\\\\v=<>]+\"}, {\"type\": \"const_string\", \"value\": \"\\\" type=\\\"boolean\\\"<|sep|>\"}, {\"type\": \"json_schema\", \"json_schema\": {\"type\": \"boolean\"}, \"style\": \"json\", \"any_order\": false, \"max_whitespace_cnt\": null, \"excludes\": []}]}, {\"type\": \"sequence\", \"elements\": [{\"type\": \"regex\", \"pattern\": \"[^\\\"& \\\\t\\\\r\\\\n\\\\f\\\\v=<>]+\"}, {\"type\": \"const_string\", \"value\": \"\\\" type=\\\"array\\\"<|sep|>\"}, {\"type\": \"json_schema\", \"json_schema\": {\"type\": \"array\"}, \"style\": \"json\", \"any_order\": false, \"max_whitespace_cnt\": null, \"excludes\": []}]}, {\"type\": \"sequence\", \"elements\": [{\"type\": \"regex\", \"pattern\": \"[^\\\"& \\\\t\\\\r\\\\n\\\\f\\\\v=<>]+\"}, {\"type\": \"const_string\", \"value\": \"\\\" type=\\\"object\\\"<|sep|>\"}, {\"type\": \"json_schema\", \"json_schema\": {\"type\": \"object\"}, \"style\": \"json\", \"any_order\": false, \"max_whitespace_cnt\": null, \"excludes\": []}]}, {\"type\": \"sequence\", \"elements\": [{\"type\": \"regex\", \"pattern\": \"[^\\\"& \\\\t\\\\r\\\\n\\\\f\\\\v=<>]+\"}, {\"type\": \"const_string\", \"value\": \"\\\" type=\\\"null\\\"<|sep|>\"}, {\"type\": \"json_schema\", \"json_schema\": {\"type\": \"null\"}, \"style\": \"json\", \"any_order\": false, \"max_whitespace_cnt\": null, \"excludes\": []}]}]}, \"end\": \"<|close|>argument<|sep|>\"}}]}]}, \"end\": \"<|close|>call<|sep|>\"}], \"separator\": \"\", \"at_least_one\": true, \"stop_after_first\": false}, \"end\": \"<|close|>tools<|sep|>\"}], \"at_least_one\": false, \"stop_after_first\": false, \"excludes\": [\"<|open|>call\"]}}"
+        },
+        "return_logprob": false,
+        "logprob_start_len": -1,
+        "top_logprobs_num": 0,
+        "return_sampling_mask": false,
+        "return_text_in_logprobs": true,
+        "modalities": [],
+        "require_reasoning": true
+      }
+    },
+    {
       "name": "tools_required",
       "endpoint": "chat",
       "lower_only": true,
@@ -2608,8 +2700,7 @@
     {
       "name": "tools_required_strict",
       "endpoint": "chat",
-      "synthetic": true,
-      "unsupported": true,
+      "lower_only": true,
       "request": {
         "model": "moonshotai/Kimi-K3",
         "messages": [{"role": "user", "content": "weather?"}],
@@ -2629,6 +2720,235 @@
           }
         ],
         "tool_choice": "required"
+      },
+      "generate": {
+        "input_ids": [
+          163587, 2778, 6244, 878, 14062, 1, 1798, 878, 20960, 120083, 677, 1, 163589, 2, 30391,
+          198, 12214, 554, 276, 2878, 7697, 11, 11880, 306, 11419, 11438, 1481, 3251, 5534, 198,
+          81103, 3879, 22849, 1152, 7471, 618, 21055, 2800, 3923, 24453, 22849, 58549, 8727, 1289,
+          8092, 2020, 27129, 22849, 37666, 22849, 2217, 7471, 2033, 60336, 2020, 20331, 46890,
+          37666, 131917, 2217, 7471, 3721, 60027, 9081, 1289, 4130, 38131, 2217, 7471, 3879, 16934,
+          1641, 3251, 163588, 2778, 163589, 163586, 163587, 2778, 6244, 878, 14062, 1, 1798, 878,
+          130400, 59991, 470, 1, 163589, 63, 130400, 123074, 470, 63, 28560, 418, 1632, 2455, 308,
+          2704, 306, 651, 9545, 8491, 347, 2976, 3411, 276, 4503, 8491, 904, 9141, 4661, 3867, 1268,
+          1332, 5713, 1268, 50004, 5713, 1268, 19421, 5713, 316, 1268, 5354, 16518, 10048, 276,
+          2403, 387, 42070, 472, 1268, 130400, 123074, 470, 105281, 11369, 163588, 2778, 163589,
+          163586, 163587, 2778, 6244, 878, 2482, 1, 163589, 50171, 30, 163588, 2778, 163589, 163586,
+          163587, 2778, 6244, 878, 14062, 1, 1798, 878, 20960, 135230, 1, 163589, 1008, 2403, 387,
+          42070, 472, 1268, 20960, 79535, 28, 20331, 16518, 3900, 44322, 2390, 7697, 306, 276, 2897,
+          3996, 13, 163588, 2778, 163589, 163586, 163587, 2778, 6244, 878, 69702, 1, 163589, 163587,
+          39964, 163589
+        ],
+        "sampling_params": {
+          "stop": ["<|close|>tools<|sep|>"],
+          "structural_tag": "{\"type\": \"structural_tag\", \"format\": {\"type\": \"sequence\", \"elements\": [{\"type\": \"optional\", \"content\": {\"type\": \"or\", \"elements\": [{\"type\": \"tag\", \"begin\": \"<|open|>response<|sep|>\", \"content\": {\"type\": \"any_text\", \"excludes\": [\"<|open|>\", \"<|close|>\"], \"max_tokens\": null, \"max_chars\": null}, \"end\": \"<|close|>response<|sep|>\"}, {\"type\": \"tag\", \"begin\": \"\", \"content\": {\"type\": \"any_text\", \"excludes\": [\"<|open|>\", \"<|close|>\"], \"max_tokens\": null, \"max_chars\": null}, \"end\": \"<|close|>response<|sep|>\"}]}}, {\"type\": \"tag\", \"begin\": \"<|open|>tools<|sep|>\", \"content\": {\"type\": \"tags_with_separator\", \"tags\": [{\"type\": \"tag\", \"begin\": \"<|open|>call tool=\\\"get_weather\\\" index=\\\"\", \"content\": {\"type\": \"sequence\", \"elements\": [{\"type\": \"regex\", \"pattern\": \"[1-9][0-9]*\"}, {\"type\": \"const_string\", \"value\": \"\\\"<|sep|>\"}, {\"type\": \"sequence\", \"elements\": [{\"type\": \"tag\", \"begin\": \"<|open|>argument key=\\\"city\\\" type=\\\"string\\\"<|sep|>\", \"content\": {\"type\": \"json_schema\", \"json_schema\": {\"type\": \"string\"}, \"style\": \"qwen_xml\", \"any_order\": false, \"max_whitespace_cnt\": null, \"excludes\": []}, \"end\": \"<|close|>argument<|sep|>\"}]}]}, \"end\": \"<|close|>call<|sep|>\"}], \"separator\": \"\", \"at_least_one\": true, \"stop_after_first\": false}, \"end\": \"<|close|>tools<|sep|>\"}, {\"type\": \"optional\", \"content\": {\"type\": \"const_string\", \"value\": \"<|close|>message<|sep|>\"}}]}}"
+        },
+        "return_logprob": false,
+        "logprob_start_len": -1,
+        "top_logprobs_num": 0,
+        "return_sampling_mask": false,
+        "return_text_in_logprobs": true,
+        "modalities": [],
+        "require_reasoning": true
+      }
+    },
+    {
+      "name": "tools_strict",
+      "endpoint": "chat",
+      "lower_only": true,
+      "request": {
+        "model": "moonshotai/Kimi-K3",
+        "messages": [{"role": "user", "content": "weather?"}],
+        "tools": [
+          {
+            "type": "function",
+            "function": {
+              "name": "get_weather",
+              "strict": true,
+              "parameters": {
+                "type": "object",
+                "properties": {
+                  "city": {"type": "string", "description": "City name"},
+                  "days": {"type": "integer", "minimum": 1, "maximum": 7},
+                  "unit": {"type": "string", "enum": ["c", "f"]},
+                  "detail": {"type": "boolean"}
+                },
+                "required": ["city"],
+                "additionalProperties": false
+              }
+            }
+          },
+          {"type": "function", "function": {"name": "get_time"}}
+        ]
+      },
+      "generate": {
+        "input_ids": [
+          163587, 2778, 6244, 878, 14062, 1, 1798, 878, 20960, 120083, 677, 1, 163589, 2, 30391,
+          198, 12214, 554, 276, 2878, 7697, 11, 11880, 306, 11419, 11438, 1481, 3251, 5534, 198,
+          81103, 3879, 22849, 1152, 7471, 618, 21055, 2800, 3923, 24453, 22849, 58549, 8727, 1289,
+          8092, 2020, 27129, 22849, 37666, 22849, 11031, 7471, 31132, 1530, 3923, 2217, 7471, 2033,
+          60027, 21030, 22849, 72298, 1289, 22, 2020, 65151, 1289, 16, 2020, 2217, 7471, 28641,
+          60027, 38473, 22849, 2217, 7471, 16849, 60027, 8175, 22849, 11243, 46890, 66, 3923, 69,
+          131917, 2217, 7471, 2033, 60336, 2020, 20331, 46890, 37666, 131917, 2217, 7471, 3721,
+          60027, 9081, 1289, 4130, 38131, 2217, 7471, 3879, 69622, 3879, 22849, 1152, 7471, 618,
+          6618, 60027, 2217, 7471, 3879, 16934, 1641, 3251, 163588, 2778, 163589, 163586, 163587,
+          2778, 6244, 878, 14062, 1, 1798, 878, 130400, 59991, 470, 1, 163589, 63, 130400, 123074,
+          470, 63, 28560, 418, 1632, 2455, 308, 2704, 306, 651, 9545, 8491, 347, 2976, 3411, 276,
+          4503, 8491, 904, 9141, 4661, 3867, 1268, 1332, 5713, 1268, 50004, 5713, 1268, 19421, 5713,
+          316, 1268, 5354, 16518, 10048, 276, 2403, 387, 42070, 472, 1268, 130400, 123074, 470,
+          105281, 11369, 163588, 2778, 163589, 163586, 163587, 2778, 6244, 878, 2482, 1, 163589,
+          50171, 30, 163588, 2778, 163589, 163586, 163587, 2778, 6244, 878, 69702, 1, 163589,
+          163587, 39964, 163589
+        ],
+        "sampling_params": {
+          "stop": ["<|close|>tools<|sep|>"],
+          "structural_tag": "{\"type\": \"structural_tag\", \"format\": {\"type\": \"triggered_tags\", \"triggers\": [\"<|open|>tools<|sep|>\"], \"tags\": [{\"type\": \"tag\", \"begin\": \"<|open|>tools<|sep|>\", \"content\": {\"type\": \"tags_with_separator\", \"tags\": [{\"type\": \"tag\", \"begin\": \"<|open|>call tool=\\\"get_weather\\\" index=\\\"\", \"content\": {\"type\": \"sequence\", \"elements\": [{\"type\": \"regex\", \"pattern\": \"[1-9][0-9]*\"}, {\"type\": \"const_string\", \"value\": \"\\\"<|sep|>\"}, {\"type\": \"sequence\", \"elements\": [{\"type\": \"tag\", \"begin\": \"<|open|>argument key=\\\"city\\\" type=\\\"string\\\"<|sep|>\", \"content\": {\"type\": \"json_schema\", \"json_schema\": {\"type\": \"string\", \"description\": \"City name\"}, \"style\": \"qwen_xml\", \"any_order\": false, \"max_whitespace_cnt\": null, \"excludes\": []}, \"end\": \"<|close|>argument<|sep|>\"}, {\"type\": \"optional\", \"content\": {\"type\": \"tag\", \"begin\": \"<|open|>argument key=\\\"days\\\" type=\\\"number\\\"<|sep|>\", \"content\": {\"type\": \"json_schema\", \"json_schema\": {\"type\": \"integer\", \"minimum\": 1, \"maximum\": 7}, \"style\": \"json\", \"any_order\": false, \"max_whitespace_cnt\": null, \"excludes\": []}, \"end\": \"<|close|>argument<|sep|>\"}}, {\"type\": \"optional\", \"content\": {\"type\": \"tag\", \"begin\": \"<|open|>argument key=\\\"unit\\\" type=\\\"string\\\"<|sep|>\", \"content\": {\"type\": \"json_schema\", \"json_schema\": {\"type\": \"string\", \"enum\": [\"c\", \"f\"]}, \"style\": \"qwen_xml\", \"any_order\": false, \"max_whitespace_cnt\": null, \"excludes\": []}, \"end\": \"<|close|>argument<|sep|>\"}}, {\"type\": \"optional\", \"content\": {\"type\": \"tag\", \"begin\": \"<|open|>argument key=\\\"detail\\\" type=\\\"boolean\\\"<|sep|>\", \"content\": {\"type\": \"json_schema\", \"json_schema\": {\"type\": \"boolean\"}, \"style\": \"json\", \"any_order\": false, \"max_whitespace_cnt\": null, \"excludes\": []}, \"end\": \"<|close|>argument<|sep|>\"}}]}]}, \"end\": \"<|close|>call<|sep|>\"}, {\"type\": \"tag\", \"begin\": \"<|open|>call tool=\\\"get_time\\\" index=\\\"\", \"content\": {\"type\": \"sequence\", \"elements\": [{\"type\": \"regex\", \"pattern\": \"[1-9][0-9]*\"}, {\"type\": \"const_string\", \"value\": \"\\\"<|sep|>\"}, {\"type\": \"star\", \"content\": {\"type\": \"tag\", \"begin\": \"<|open|>argument key=\\\"\", \"content\": {\"type\": \"or\", \"elements\": [{\"type\": \"sequence\", \"elements\": [{\"type\": \"regex\", \"pattern\": \"[^\\\"& \\\\t\\\\r\\\\n\\\\f\\\\v=<>]+\"}, {\"type\": \"const_string\", \"value\": \"\\\" type=\\\"string\\\"<|sep|>\"}, {\"type\": \"any_text\", \"excludes\": [], \"max_tokens\": null, \"max_chars\": null}]}, {\"type\": \"sequence\", \"elements\": [{\"type\": \"regex\", \"pattern\": \"[^\\\"& \\\\t\\\\r\\\\n\\\\f\\\\v=<>]+\"}, {\"type\": \"const_string\", \"value\": \"\\\" type=\\\"number\\\"<|sep|>\"}, {\"type\": \"json_schema\", \"json_schema\": {\"type\": \"number\"}, \"style\": \"json\", \"any_order\": false, \"max_whitespace_cnt\": null, \"excludes\": []}]}, {\"type\": \"sequence\", \"elements\": [{\"type\": \"regex\", \"pattern\": \"[^\\\"& \\\\t\\\\r\\\\n\\\\f\\\\v=<>]+\"}, {\"type\": \"const_string\", \"value\": \"\\\" type=\\\"number\\\"<|sep|>\"}, {\"type\": \"json_schema\", \"json_schema\": {\"type\": \"integer\"}, \"style\": \"json\", \"any_order\": false, \"max_whitespace_cnt\": null, \"excludes\": []}]}, {\"type\": \"sequence\", \"elements\": [{\"type\": \"regex\", \"pattern\": \"[^\\\"& \\\\t\\\\r\\\\n\\\\f\\\\v=<>]+\"}, {\"type\": \"const_string\", \"value\": \"\\\" type=\\\"boolean\\\"<|sep|>\"}, {\"type\": \"json_schema\", \"json_schema\": {\"type\": \"boolean\"}, \"style\": \"json\", \"any_order\": false, \"max_whitespace_cnt\": null, \"excludes\": []}]}, {\"type\": \"sequence\", \"elements\": [{\"type\": \"regex\", \"pattern\": \"[^\\\"& \\\\t\\\\r\\\\n\\\\f\\\\v=<>]+\"}, {\"type\": \"const_string\", \"value\": \"\\\" type=\\\"array\\\"<|sep|>\"}, {\"type\": \"json_schema\", \"json_schema\": {\"type\": \"array\"}, \"style\": \"json\", \"any_order\": false, \"max_whitespace_cnt\": null, \"excludes\": []}]}, {\"type\": \"sequence\", \"elements\": [{\"type\": \"regex\", \"pattern\": \"[^\\\"& \\\\t\\\\r\\\\n\\\\f\\\\v=<>]+\"}, {\"type\": \"const_string\", \"value\": \"\\\" type=\\\"object\\\"<|sep|>\"}, {\"type\": \"json_schema\", \"json_schema\": {\"type\": \"object\"}, \"style\": \"json\", \"any_order\": false, \"max_whitespace_cnt\": null, \"excludes\": []}]}, {\"type\": \"sequence\", \"elements\": [{\"type\": \"regex\", \"pattern\": \"[^\\\"& \\\\t\\\\r\\\\n\\\\f\\\\v=<>]+\"}, {\"type\": \"const_string\", \"value\": \"\\\" type=\\\"null\\\"<|sep|>\"}, {\"type\": \"json_schema\", \"json_schema\": {\"type\": \"null\"}, \"style\": \"json\", \"any_order\": false, \"max_whitespace_cnt\": null, \"excludes\": []}]}]}, \"end\": \"<|close|>argument<|sep|>\"}}]}, \"end\": \"<|close|>call<|sep|>\"}], \"separator\": \"\", \"at_least_one\": true, \"stop_after_first\": false}, \"end\": \"<|close|>tools<|sep|>\"}], \"at_least_one\": false, \"stop_after_first\": false, \"excludes\": [\"<|open|>call\"]}}"
+        },
+        "return_logprob": false,
+        "logprob_start_len": -1,
+        "top_logprobs_num": 0,
+        "return_sampling_mask": false,
+        "return_text_in_logprobs": true,
+        "modalities": [],
+        "require_reasoning": true
+      }
+    },
+    {
+      "name": "tools_strict_named_serial",
+      "endpoint": "chat",
+      "lower_only": true,
+      "request": {
+        "model": "moonshotai/Kimi-K3",
+        "messages": [{"role": "user", "content": "weather?"}],
+        "tools": [
+          {
+            "type": "function",
+            "function": {
+              "name": "get_weather",
+              "strict": true,
+              "parameters": {
+                "type": "object",
+                "properties": {
+                  "city": {"type": "string", "description": "City name"},
+                  "days": {"type": "integer", "minimum": 1, "maximum": 7},
+                  "unit": {"type": "string", "enum": ["c", "f"]},
+                  "detail": {"type": "boolean"}
+                },
+                "required": ["city"],
+                "additionalProperties": false
+              }
+            }
+          },
+          {"type": "function", "function": {"name": "get_time"}}
+        ],
+        "tool_choice": {"type": "function", "function": {"name": "get_weather"}},
+        "parallel_tool_calls": false
+      },
+      "generate": {
+        "input_ids": [
+          163587, 2778, 6244, 878, 14062, 1, 1798, 878, 20960, 120083, 677, 1, 163589, 2, 30391,
+          198, 12214, 554, 276, 2878, 7697, 11, 11880, 306, 11419, 11438, 1481, 3251, 5534, 198,
+          81103, 3879, 22849, 1152, 7471, 618, 21055, 2800, 3923, 24453, 22849, 58549, 8727, 1289,
+          8092, 2020, 27129, 22849, 37666, 22849, 11031, 7471, 31132, 1530, 3923, 2217, 7471, 2033,
+          60027, 21030, 22849, 72298, 1289, 22, 2020, 65151, 1289, 16, 2020, 2217, 7471, 28641,
+          60027, 38473, 22849, 2217, 7471, 16849, 60027, 8175, 22849, 11243, 46890, 66, 3923, 69,
+          131917, 2217, 7471, 2033, 60336, 2020, 20331, 46890, 37666, 131917, 2217, 7471, 3721,
+          60027, 9081, 1289, 4130, 38131, 2217, 7471, 3879, 69622, 3879, 22849, 1152, 7471, 618,
+          6618, 60027, 2217, 7471, 3879, 16934, 1641, 3251, 163588, 2778, 163589, 163586, 163587,
+          2778, 6244, 878, 14062, 1, 1798, 878, 130400, 59991, 470, 1, 163589, 63, 130400, 123074,
+          470, 63, 28560, 418, 1632, 2455, 308, 2704, 306, 651, 9545, 8491, 347, 2976, 3411, 276,
+          4503, 8491, 904, 9141, 4661, 3867, 1268, 1332, 5713, 1268, 50004, 5713, 1268, 19421, 5713,
+          316, 1268, 5354, 16518, 10048, 276, 2403, 387, 42070, 472, 1268, 130400, 123074, 470,
+          105281, 11369, 163588, 2778, 163589, 163586, 163587, 2778, 6244, 878, 2482, 1, 163589,
+          50171, 30, 163588, 2778, 163589, 163586, 163587, 2778, 6244, 878, 69702, 1, 163589,
+          163587, 39964, 163589
+        ],
+        "sampling_params": {
+          "stop": ["<|close|>tools<|sep|>"],
+          "structural_tag": "{\"type\": \"structural_tag\", \"format\": {\"type\": \"sequence\", \"elements\": [{\"type\": \"optional\", \"content\": {\"type\": \"or\", \"elements\": [{\"type\": \"tag\", \"begin\": \"<|open|>response<|sep|>\", \"content\": {\"type\": \"any_text\", \"excludes\": [\"<|open|>\", \"<|close|>\"], \"max_tokens\": null, \"max_chars\": null}, \"end\": \"<|close|>response<|sep|>\"}, {\"type\": \"tag\", \"begin\": \"\", \"content\": {\"type\": \"any_text\", \"excludes\": [\"<|open|>\", \"<|close|>\"], \"max_tokens\": null, \"max_chars\": null}, \"end\": \"<|close|>response<|sep|>\"}]}}, {\"type\": \"tag\", \"begin\": \"<|open|>tools<|sep|>\", \"content\": {\"type\": \"tag\", \"begin\": \"<|open|>call tool=\\\"get_weather\\\" index=\\\"\", \"content\": {\"type\": \"sequence\", \"elements\": [{\"type\": \"regex\", \"pattern\": \"[1-9][0-9]*\"}, {\"type\": \"const_string\", \"value\": \"\\\"<|sep|>\"}, {\"type\": \"sequence\", \"elements\": [{\"type\": \"tag\", \"begin\": \"<|open|>argument key=\\\"city\\\" type=\\\"string\\\"<|sep|>\", \"content\": {\"type\": \"json_schema\", \"json_schema\": {\"type\": \"string\", \"description\": \"City name\"}, \"style\": \"qwen_xml\", \"any_order\": false, \"max_whitespace_cnt\": null, \"excludes\": []}, \"end\": \"<|close|>argument<|sep|>\"}, {\"type\": \"optional\", \"content\": {\"type\": \"tag\", \"begin\": \"<|open|>argument key=\\\"days\\\" type=\\\"number\\\"<|sep|>\", \"content\": {\"type\": \"json_schema\", \"json_schema\": {\"type\": \"integer\", \"minimum\": 1, \"maximum\": 7}, \"style\": \"json\", \"any_order\": false, \"max_whitespace_cnt\": null, \"excludes\": []}, \"end\": \"<|close|>argument<|sep|>\"}}, {\"type\": \"optional\", \"content\": {\"type\": \"tag\", \"begin\": \"<|open|>argument key=\\\"unit\\\" type=\\\"string\\\"<|sep|>\", \"content\": {\"type\": \"json_schema\", \"json_schema\": {\"type\": \"string\", \"enum\": [\"c\", \"f\"]}, \"style\": \"qwen_xml\", \"any_order\": false, \"max_whitespace_cnt\": null, \"excludes\": []}, \"end\": \"<|close|>argument<|sep|>\"}}, {\"type\": \"optional\", \"content\": {\"type\": \"tag\", \"begin\": \"<|open|>argument key=\\\"detail\\\" type=\\\"boolean\\\"<|sep|>\", \"content\": {\"type\": \"json_schema\", \"json_schema\": {\"type\": \"boolean\"}, \"style\": \"json\", \"any_order\": false, \"max_whitespace_cnt\": null, \"excludes\": []}, \"end\": \"<|close|>argument<|sep|>\"}}]}]}, \"end\": \"<|close|>call<|sep|>\"}, \"end\": \"<|close|>tools<|sep|>\"}, {\"type\": \"optional\", \"content\": {\"type\": \"const_string\", \"value\": \"<|close|>message<|sep|>\"}}]}}"
+        },
+        "return_logprob": false,
+        "logprob_start_len": -1,
+        "top_logprobs_num": 0,
+        "return_sampling_mask": false,
+        "return_text_in_logprobs": true,
+        "modalities": [],
+        "require_reasoning": true
+      }
+    },
+    {
+      "name": "tools_strict_lax",
+      "endpoint": "chat",
+      "lower_only": true,
+      "request": {
+        "model": "moonshotai/Kimi-K3",
+        "messages": [{"role": "user", "content": "weather?"}],
+        "tools": [
+          {
+            "type": "function",
+            "function": {
+              "name": "get_weather",
+              "strict": "true",
+              "parameters": {
+                "type": "object",
+                "properties": {
+                  "city": {"type": "string", "description": "City name"},
+                  "days": {"type": "integer", "minimum": 1, "maximum": 7},
+                  "unit": {"type": "string", "enum": ["c", "f"]},
+                  "detail": {"type": "boolean"}
+                },
+                "required": ["city"],
+                "additionalProperties": false
+              }
+            }
+          }
+        ]
+      },
+      "generate": {
+        "input_ids": [
+          163587, 2778, 6244, 878, 14062, 1, 1798, 878, 20960, 120083, 677, 1, 163589, 2, 30391,
+          198, 12214, 554, 276, 2878, 7697, 11, 11880, 306, 11419, 11438, 1481, 3251, 5534, 198,
+          81103, 3879, 22849, 1152, 7471, 618, 21055, 2800, 3923, 24453, 22849, 58549, 8727, 1289,
+          8092, 2020, 27129, 22849, 37666, 22849, 11031, 7471, 31132, 1530, 3923, 2217, 7471, 2033,
+          60027, 21030, 22849, 72298, 1289, 22, 2020, 65151, 1289, 16, 2020, 2217, 7471, 28641,
+          60027, 38473, 22849, 2217, 7471, 16849, 60027, 8175, 22849, 11243, 46890, 66, 3923, 69,
+          131917, 2217, 7471, 2033, 60336, 2020, 20331, 46890, 37666, 131917, 2217, 7471, 3721,
+          60027, 9081, 1289, 4130, 38131, 2217, 7471, 3879, 16934, 1641, 3251, 163588, 2778, 163589,
+          163586, 163587, 2778, 6244, 878, 14062, 1, 1798, 878, 130400, 59991, 470, 1, 163589, 63,
+          130400, 123074, 470, 63, 28560, 418, 1632, 2455, 308, 2704, 306, 651, 9545, 8491, 347,
+          2976, 3411, 276, 4503, 8491, 904, 9141, 4661, 3867, 1268, 1332, 5713, 1268, 50004, 5713,
+          1268, 19421, 5713, 316, 1268, 5354, 16518, 10048, 276, 2403, 387, 42070, 472, 1268,
+          130400, 123074, 470, 105281, 11369, 163588, 2778, 163589, 163586, 163587, 2778, 6244, 878,
+          2482, 1, 163589, 50171, 30, 163588, 2778, 163589, 163586, 163587, 2778, 6244, 878, 69702,
+          1, 163589, 163587, 39964, 163589
+        ],
+        "sampling_params": {
+          "stop": ["<|close|>tools<|sep|>"],
+          "structural_tag": "{\"type\": \"structural_tag\", \"format\": {\"type\": \"triggered_tags\", \"triggers\": [\"<|open|>tools<|sep|>\"], \"tags\": [{\"type\": \"tag\", \"begin\": \"<|open|>tools<|sep|>\", \"content\": {\"type\": \"tags_with_separator\", \"tags\": [{\"type\": \"tag\", \"begin\": \"<|open|>call tool=\\\"get_weather\\\" index=\\\"\", \"content\": {\"type\": \"sequence\", \"elements\": [{\"type\": \"regex\", \"pattern\": \"[1-9][0-9]*\"}, {\"type\": \"const_string\", \"value\": \"\\\"<|sep|>\"}, {\"type\": \"sequence\", \"elements\": [{\"type\": \"tag\", \"begin\": \"<|open|>argument key=\\\"city\\\" type=\\\"string\\\"<|sep|>\", \"content\": {\"type\": \"json_schema\", \"json_schema\": {\"type\": \"string\", \"description\": \"City name\"}, \"style\": \"qwen_xml\", \"any_order\": false, \"max_whitespace_cnt\": null, \"excludes\": []}, \"end\": \"<|close|>argument<|sep|>\"}, {\"type\": \"optional\", \"content\": {\"type\": \"tag\", \"begin\": \"<|open|>argument key=\\\"days\\\" type=\\\"number\\\"<|sep|>\", \"content\": {\"type\": \"json_schema\", \"json_schema\": {\"type\": \"integer\", \"minimum\": 1, \"maximum\": 7}, \"style\": \"json\", \"any_order\": false, \"max_whitespace_cnt\": null, \"excludes\": []}, \"end\": \"<|close|>argument<|sep|>\"}}, {\"type\": \"optional\", \"content\": {\"type\": \"tag\", \"begin\": \"<|open|>argument key=\\\"unit\\\" type=\\\"string\\\"<|sep|>\", \"content\": {\"type\": \"json_schema\", \"json_schema\": {\"type\": \"string\", \"enum\": [\"c\", \"f\"]}, \"style\": \"qwen_xml\", \"any_order\": false, \"max_whitespace_cnt\": null, \"excludes\": []}, \"end\": \"<|close|>argument<|sep|>\"}}, {\"type\": \"optional\", \"content\": {\"type\": \"tag\", \"begin\": \"<|open|>argument key=\\\"detail\\\" type=\\\"boolean\\\"<|sep|>\", \"content\": {\"type\": \"json_schema\", \"json_schema\": {\"type\": \"boolean\"}, \"style\": \"json\", \"any_order\": false, \"max_whitespace_cnt\": null, \"excludes\": []}, \"end\": \"<|close|>argument<|sep|>\"}}]}]}, \"end\": \"<|close|>call<|sep|>\"}], \"separator\": \"\", \"at_least_one\": true, \"stop_after_first\": false}, \"end\": \"<|close|>tools<|sep|>\"}], \"at_least_one\": false, \"stop_after_first\": false, \"excludes\": [\"<|open|>call\"]}}"
+        },
+        "return_logprob": false,
+        "logprob_start_len": -1,
+        "top_logprobs_num": 0,
+        "return_sampling_mask": false,
+        "return_text_in_logprobs": true,
+        "modalities": [],
+        "require_reasoning": true
+      }
+    },
+    {
+      "name": "tools_strict_unbuilt",
+      "endpoint": "chat",
+      "synthetic": true,
+      "unsupported": true,
+      "request": {
+        "model": "moonshotai/Kimi-K3",
+        "messages": [{"role": "user", "content": "weather?"}],
+        "tools": [
+          {
+            "type": "function",
+            "function": {"name": "echo", "strict": true, "parameters": {"type": "string"}}
+          }
+        ]
       }
     },
     {

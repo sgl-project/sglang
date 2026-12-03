@@ -1,7 +1,9 @@
-//! `function_call/utils.py::hoist_json_schema_defs`, which
-//! `serving_chat._validate_request` runs on every tool's `parameters` in place,
-//! after `normalize_json_schema_types`. The prompt, the tool parser and its
-//! structural tags all read the hoisted schema.
+//! The `$ref` and definition-pool helpers of `function_call/utils.py`:
+//! `hoist_json_schema_defs`, which `serving_chat._validate_request` runs on
+//! every tool's `parameters` in place, after `normalize_json_schema_types`
+//! (the prompt, the tool parser and its structural tags all read the hoisted
+//! schema), and `localize_root_refs` with `resolve_local_ref`, which the
+//! structural tags use to compile a sub-schema on its own.
 
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
@@ -350,6 +352,148 @@ fn python_number(value: &Value) -> Option<PythonNumber> {
             .or_else(|| n.as_u64().map(i128::from))
             .map(PythonNumber::Int),
         _ => None,
+    }
+}
+
+/// Past this many nodes `localize_root_refs` gives up, where Python's
+/// recursion would.
+const MAX_LOCALIZE_STEPS: usize = 10_000;
+
+/// `resolve_local_ref`: the boolean or object schema a local JSON pointer
+/// `#/...` reaches in `root`.
+pub(crate) fn resolve_local_ref<'a>(reference: &str, root: &'a Value) -> Option<&'a Value> {
+    let path = reference.strip_prefix("#/")?;
+    let mut value = root;
+    for part in path.split('/') {
+        let key = part.replace("~1", "/").replace("~0", "~");
+        value = value.as_object()?.get(&key)?;
+    }
+    (value.is_boolean() || value.is_object()).then_some(value)
+}
+
+/// `is_root_structure_ref`: a ref into the root's own structure rather than
+/// a `$defs` or `definitions` pool.
+fn is_root_structure_ref(reference: &str) -> bool {
+    (reference == "#" || reference.starts_with("#/"))
+        && !reference.starts_with("#/$defs/")
+        && !reference.starts_with("#/definitions/")
+}
+
+/// `localize_root_refs`: `schema` with the target of every ref into `root`'s
+/// own structure copied under its `$defs` as `root_ref_<n>`, the refs
+/// rewritten to point there, and `root`'s definition pools it lacks copied
+/// in, so it compiles on its own.
+pub(crate) fn localize_root_refs(schema: &Value, root: &Value) -> Result<Value, Unreproducible> {
+    let Value::Object(fields) = schema else {
+        return Ok(schema.clone());
+    };
+    let taken = [fields, root.as_object().unwrap_or(&Map::new())]
+        .into_iter()
+        .flat_map(|source| DEFINITIONS.iter().filter_map(|key| source.get(*key)))
+        .filter_map(Value::as_object)
+        .flat_map(|pool| pool.keys().cloned())
+        .collect();
+    let mut localizer = Localizer {
+        root,
+        taken,
+        names: HashMap::new(),
+        pending: Vec::new(),
+        steps: 0,
+    };
+    let Value::Object(mut result) = localizer.rewrite(schema)? else {
+        unreachable!("an object rewrites to an object")
+    };
+    if localizer.pending.is_empty() {
+        return Ok(schema.clone());
+    }
+    for key in DEFINITIONS {
+        if let Some(pool) = root.get(key)
+            && !result.contains_key(key)
+        {
+            let pool = localizer.rewrite(pool)?;
+            result.insert(key.into(), pool);
+        }
+    }
+    let mut hoisted = Map::new();
+    // Python pops its pending refs last first.
+    while let Some(reference) = localizer.pending.pop() {
+        let target = match reference.as_str() {
+            "#" => Value::Object(
+                root.as_object()
+                    .into_iter()
+                    .flatten()
+                    .filter(|(key, _)| !DEFINITIONS.contains(&key.as_str()))
+                    .map(|(key, value)| (key.clone(), value.clone()))
+                    .collect(),
+            ),
+            _ => resolve_local_ref(&reference, root)
+                .expect("named refs resolve")
+                .clone(),
+        };
+        let target = localizer.rewrite(&target)?;
+        hoisted.insert(localizer.names[&reference].clone(), target);
+    }
+    let mut defs = match result.get("$defs") {
+        Some(Value::Object(defs)) => defs.clone(),
+        _ => Map::new(),
+    };
+    defs.extend(hoisted);
+    result.insert("$defs".into(), Value::Object(defs));
+    Ok(Value::Object(result))
+}
+
+/// `localize_root_refs`' `rewrite`, with the names it gave so far.
+struct Localizer<'a> {
+    root: &'a Value,
+    taken: HashSet<String>,
+    names: HashMap<String, String>,
+    pending: Vec<String>,
+    steps: usize,
+}
+
+impl Localizer<'_> {
+    /// `node` with its root-structure refs pointing into `$defs`.
+    fn rewrite(&mut self, node: &Value) -> Result<Value, Unreproducible> {
+        self.steps += 1;
+        if self.steps > MAX_LOCALIZE_STEPS {
+            return Err(Unreproducible);
+        }
+        let fields = match node {
+            Value::Array(items) => {
+                let items = items.iter().map(|item| self.rewrite(item));
+                return items.collect::<Result<_, _>>().map(Value::Array);
+            }
+            Value::Object(fields) => fields,
+            _ => return Ok(node.clone()),
+        };
+        let mut result = Map::new();
+        for (key, value) in fields {
+            result.insert(key.clone(), self.rewrite(value)?);
+        }
+        if let Some(Value::String(reference)) = fields.get("$ref")
+            && is_root_structure_ref(reference)
+            && (reference == "#" || resolve_local_ref(reference, self.root).is_some())
+        {
+            let name = self.name(reference);
+            result.insert("$ref".into(), format!("#/$defs/{name}").into());
+        }
+        Ok(Value::Object(result))
+    }
+
+    /// The `root_ref_<n>` name of `reference`, the first `n` from the number
+    /// of names given that no pool holds.
+    fn name(&mut self, reference: &str) -> String {
+        if let Some(name) = self.names.get(reference) {
+            return name.clone();
+        }
+        let name = (self.names.len()..)
+            .map(|index| format!("root_ref_{index}"))
+            .find(|name| !self.taken.contains(name))
+            .expect("a free name");
+        self.taken.insert(name.clone());
+        self.names.insert(reference.to_owned(), name.clone());
+        self.pending.push(reference.to_owned());
+        name
     }
 }
 

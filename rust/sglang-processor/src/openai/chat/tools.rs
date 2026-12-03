@@ -10,10 +10,9 @@ use serde_json::{Map, Value, json};
 use sglang_api_types::api::v1::SamplingParams;
 
 use super::{Unsupported, schema_is_standard};
-use crate::openai::kimi_k3_tag::{
-    ForcedChoice, auto_tool_call_tag, forced_tool_call_tag, none_tool_call_tag,
-};
+use crate::openai::kimi_k3_tag::{auto_tool_call_tag, none_tool_call_tag, tool_choice_tag};
 use crate::openai::request::ResponseFormat;
+use crate::openai::structural_tag::{TagChoice, strip_excludes};
 use crate::py::{pydantic_bool, python_json};
 use crate::schema_defs::hoist_json_schema_defs;
 
@@ -41,6 +40,7 @@ struct Function {
     description: Option<String>,
     #[serde(default)]
     parameters: Value,
+    #[serde(default, deserialize_with = "lax_bool")]
     strict: Option<bool>,
     #[allow(dead_code)]
     #[serde(default, deserialize_with = "lax_bool")]
@@ -141,16 +141,19 @@ impl ToolChoice {
         (named.kind == "function").then_some(Self::Named(named.function.name))
     }
 
+    /// `"required"` or a named tool: the output must call a tool.
     pub(super) fn forces_call(&self) -> bool {
-        self.forced().is_some()
+        matches!(self, Self::Required | Self::Named(_))
     }
 
-    /// `"required"` or a named tool: the output must call a tool.
-    pub(super) fn forced(&self) -> Option<ForcedChoice<'_>> {
+    /// The choice a parser's structural tag holds the output to; `None` for
+    /// `"none"`.
+    fn tag_choice(&self) -> Option<TagChoice<'_>> {
         match self {
-            Self::Required => Some(ForcedChoice::Required),
-            Self::Named(name) => Some(ForcedChoice::Named(name)),
-            Self::Auto | Self::None => None,
+            Self::Auto => Some(TagChoice::Auto),
+            Self::Required => Some(TagChoice::Required),
+            Self::Named(name) => Some(TagChoice::Named(name)),
+            Self::None => None,
         }
     }
 
@@ -258,6 +261,23 @@ impl RequestTools {
     }
 }
 
+/// The tool parsers whose structural tags this layer builds, so whose forced
+/// choices and strict tools lower; under any other parser they depend on the
+/// engine's own grammars.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum TagParser {
+    KimiK3,
+}
+
+impl TagParser {
+    pub(super) fn named(tool_call_parser: &str) -> Option<Self> {
+        match tool_call_parser {
+            "kimi_k3" => Some(Self::KimiK3),
+            _ => None,
+        }
+    }
+}
+
 /// The tool parser and request settings a [`ToolCallConstraint`] is built for.
 pub(super) struct ConstraintContext<'a> {
     pub tool_parser: Option<&'a str>,
@@ -284,42 +304,47 @@ enum ConstraintKind {
 
 impl RequestTools {
     /// `_process_messages`' tool-call constraint. Without a tool parser, a
-    /// forced call takes `get_json_schema_constraint`'s schema. K3's tool
-    /// parser holds `auto` and a forced call to its structural tags
-    /// (`get_structure_constraint`), and on K3's encoder `none` to a
-    /// nonempty response, since the prompt still lists the tools.
+    /// forced call takes `get_json_schema_constraint`'s schema. A parser whose
+    /// tags this layer builds holds `auto` to its own auto tag, and a forced
+    /// call or `auto` over a strict tool to its full tag
+    /// (`get_structure_constraint`), without the reasoning parser's think
+    /// tokens; on K3's encoder `none` is held to a nonempty response, since
+    /// the prompt still lists the tools.
     pub(super) fn constraint(
         &self,
         context: &ConstraintContext<'_>,
     ) -> Result<Option<ToolCallConstraint>, Unsupported> {
         let parallel = context.parallel_tool_calls;
-        let (kind, value) = match (context.tool_parser, &self.choice) {
-            (None, _) => match self.json_schema_constraint(parallel)? {
-                Some(schema) => (ConstraintKind::JsonSchema, schema),
-                None => return Ok(None),
-            },
-            (Some("kimi_k3"), ToolChoice::Auto) => {
-                match auto_tool_call_tag(&self.definitions, parallel, context.think_tokens)? {
-                    Some(tag) => (ConstraintKind::StructuralTag, tag),
-                    None => return Ok(None),
-                }
-            }
-            (Some("kimi_k3"), ToolChoice::None) if context.kimi_k3_encoding => {
-                (ConstraintKind::StructuralTag, none_tool_call_tag())
-            }
-            (Some("kimi_k3"), ToolChoice::Required | ToolChoice::Named(_)) => {
-                let forced = self.choice.forced().expect("a forced choice");
-                let tag = forced_tool_call_tag(&self.definitions, forced, parallel)
-                    .ok_or(Unsupported("invalid_request"))?;
-                (ConstraintKind::StructuralTag, tag)
-            }
-            _ => return Ok(None),
+        let Some(tool_parser) = context.tool_parser else {
+            let schema = self.json_schema_constraint(parallel)?;
+            return Ok(schema.map(|value| self.constrained(ConstraintKind::JsonSchema, value)));
         };
-        Ok(Some(ToolCallConstraint {
+        let Some(TagParser::KimiK3) = TagParser::named(tool_parser) else {
+            return Ok(None);
+        };
+        let tag = match self.choice.tag_choice() {
+            None if context.kimi_k3_encoding => Some(none_tool_call_tag()),
+            None => None,
+            Some(TagChoice::Auto) if !self.strict() => {
+                auto_tool_call_tag(&self.definitions, parallel)?
+            }
+            Some(choice) => Some(tool_choice_tag(&self.definitions, choice, parallel)?),
+        };
+        Ok(tag.map(|mut tag| {
+            if self.choice != ToolChoice::None {
+                // `strip_structural_tag_excludes`: the reasoning parser owns them.
+                strip_excludes(&mut tag, context.think_tokens);
+            }
+            self.constrained(ConstraintKind::StructuralTag, tag)
+        }))
+    }
+
+    fn constrained(&self, kind: ConstraintKind, value: Value) -> ToolCallConstraint {
+        ToolCallConstraint {
             kind,
             value,
             forces_call: self.choice.forces_call(),
-        }))
+        }
     }
 }
 
@@ -482,7 +507,7 @@ mod tests {
             json!({"function": {"name": 1}}),
             json!({"function": ["f"]}),
             json!(["function", {"name": "f"}]),
-            json!({"function": {"name": "f", "strict": "true"}}),
+            json!({"function": {"name": "f", "strict": "maybe"}}),
             json!({"function": {"name": "f", "description": 1}}),
             json!({"function": {"name": "f"}, "defer_loading": 2}),
             json!({"function": {"name": "f", "defer_loading": "maybe"}}),
