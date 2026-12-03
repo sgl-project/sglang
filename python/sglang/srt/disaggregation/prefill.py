@@ -101,7 +101,6 @@ from sglang.srt.mem_cache.common import (
     kv_to_page_indices,
     kv_to_page_num,
     release_kv_cache,
-    suffix_page_indices,
 )
 from sglang.srt.mem_cache.deepseek_v4_memory_pool import DeepSeekV4TokenToKVPool
 from sglang.srt.mem_cache.kv.alloc.id_space import IdSpaceKind
@@ -1291,15 +1290,18 @@ class SchedulerDisaggregationPrefillMixin:
         logprob_pt = 0
         aborted_reqs: List[Req] = []
         assert batch.spec_info is result.next_draft_input
-        draft_input = result.next_draft_input
+        draft_input = (
+            getattr(result.next_draft_input, "disagg_cpu", None)
+            or result.next_draft_input
+        )
         draft_hidden_states_cpu = None
         draft_dsa_topk_indices_cpu = None
         if self.spec_algorithm.is_eagle() and draft_input is not None:
             draft_hidden_states_cpu = draft_input.hidden_states.to(
                 "cpu", non_blocking=False
             )
-            if batch.spec_info.dsa_topk_indices is not None:
-                draft_dsa_topk_indices_cpu = batch.spec_info.dsa_topk_indices.to(
+            if draft_input.dsa_topk_indices is not None:
+                draft_dsa_topk_indices_cpu = draft_input.dsa_topk_indices.to(
                     "cpu", non_blocking=False
                 )
         # Transfer kv for prefill completed requests and add it into disagg_prefill_transfer_queue
@@ -1393,8 +1395,8 @@ class SchedulerDisaggregationPrefillMixin:
                     self.disagg_prefill_transfer_queue,
                 )
                 if self.spec_algorithm.is_eagle() and draft_input is not None:
-                    req.output_topk_p = draft_input.topk_p[i]
-                    req.output_topk_index = draft_input.topk_index[i]
+                    req.output_topk_p = draft_input.topk_p[i].clone()
+                    req.output_topk_index = draft_input.topk_index[i].clone()
                     req.hidden_states_tensor = draft_hidden_states_cpu[i].clone()
                     if draft_dsa_topk_indices_cpu is not None:
                         req.output_dsa_topk_indices = draft_dsa_topk_indices_cpu[
@@ -2101,14 +2103,13 @@ class SchedulerDisaggregationPrefillMixin:
                 state_ids = self.token_to_kv_pool_allocator.state_ids(
                     self.req_to_token_pool.state_sub_pool
                 )
+                mamba_ids = state_ids.ids(
+                    self.req_to_token_pool.req_index_to_mamba_index_mapping[
+                        req.kv.req_pool_idx
+                    ]
+                )
                 return [
-                    state_ids.ids(
-                        self.req_to_token_pool.req_index_to_mamba_index_mapping[
-                            req.kv.req_pool_idx
-                        ]
-                    )
-                    .cpu()
-                    .numpy()
+                    _DeviceRows(mamba_ids) if host_indices else mamba_ids.cpu().numpy()
                 ]
 
             def _swa_payload(sub_pool=None):
@@ -2143,15 +2144,11 @@ class SchedulerDisaggregationPrefillMixin:
 
             def _dsa_pages_payload():
                 # Decode already holds the indexer rows of the prefix it cached
-                # (decode_prefix_len, page-aligned), and its rows for a prefix
-                # still being restored point at no page yet: send only the
-                # suffix, positionally matching decode's _dsa_pages_payload.
-                return suffix_page_indices(
-                    self.req_to_token_pool.req_to_token,
-                    req.kv.req_pool_idx,
-                    req.disagg_decode_prefix_len,
-                    seq_len,
-                    page_size,
+                # (decode_prefix_len, page-aligned); send only the suffix.
+                return state_page_indices(
+                    self.req_to_token_pool.req_to_token[
+                        req.kv.req_pool_idx, req.disagg_decode_prefix_len : seq_len
+                    ]
                 )
 
             def _dsa_tail_payload():

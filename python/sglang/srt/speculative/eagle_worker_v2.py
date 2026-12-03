@@ -1914,6 +1914,13 @@ class EAGLEWorkerV2(BaseSpecWorker):
                 batch_output.logits_output.mm_input_embeds,
                 iteration_ids=iteration_ids,
             )
+            if (
+                get_disagg().disaggregation_mode == "prefill"
+                and self.speculative_algorithm.is_eagle()
+            ):
+                # Enqueue pinned D2H on forward_stream (FIFO-ordered before the
+                # next replay, completed before copy_done via copy_stream wait).
+                batch_output.next_draft_input.copy_disagg_to_cpu()
             return batch_output
 
     def _forward_dp_spec_prefill_coordination(
