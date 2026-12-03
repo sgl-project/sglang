@@ -62,6 +62,10 @@ def _hit_query_controller(*, entry_map=(PoolName.KV,), **fields):
     controller._host_pool_schema = MethodType(
         HybridCacheController._host_pool_schema, controller
     )
+    controller._lease_agreed_prefix = MethodType(
+        HybridCacheController._lease_agreed_prefix, controller
+    )
+    controller._storage_read_extra_info = HybridCacheController._storage_read_extra_info
     return controller
 
 

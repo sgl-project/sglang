@@ -5392,8 +5392,11 @@ class TestKvCacheShardingCompatibility(CustomTestCase):
         cases = (
             ({"radix_cache_backend": "custom"}, "built-in UnifiedRadixCache"),
             (
-                {"enable_unified_cache_external_linker": True},
-                "does not support --enable-unified-cache-external-linker",
+                {
+                    "enable_unified_cache_external_linker": True,
+                    "unified_cache_external_linker_backend": "mori",
+                },
+                "supports only the Mooncake external linker",
             ),
             (
                 {"enable_streaming_session": True},
@@ -6212,6 +6215,7 @@ class TestRustServerUnsupportedArgs(CustomTestCase):
         "ssl_ca_certs": ["--ssl-ca-certs", "ca.pem"],
         "ssl_keyfile_password": ["--ssl-keyfile-password", "pw"],
         "enable_ssl_refresh": ["--enable-ssl-refresh"],
+        "allowed_local_media_paths": ["--allowed-local-media-paths", "/media"],
         "enable_trace": ["--enable-trace"],
         "completion_template": ["--completion-template", "deepseek_coder"],
         "hf_chat_template_name": ["--hf-chat-template-name", "tool_use"],
@@ -6309,6 +6313,13 @@ class TestRustServerUnsupportedArgs(CustomTestCase):
             ),
             ["--return-output-ids"],
         )
+
+    def test_empty_local_media_allowlist_is_refused_in_rust_server_mode(self):
+        with self.assertRaisesRegex(
+            ValueError, "does not support --allowed-local-media-paths:"
+        ):
+            self._resolve(["--allowed-local-media-paths"])
+        self._resolve(["--allowed-local-media-paths"], rust_server=False)
 
     def test_supported_and_default_valued_args_pass(self):
         self._resolve(

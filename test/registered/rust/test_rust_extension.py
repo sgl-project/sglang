@@ -229,6 +229,29 @@ crate-type = ["cdylib"]
             self.assertEqual(process.exitcode, 0)
             self.assertTrue(acquired.is_set())
 
+    def test_toolchain_query_fails_when_rustup_hangs(self):
+        """A cargo proxy that never returns fails the query at its timeout."""
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            bin_dir = root / "bin"
+            bin_dir.mkdir()
+            for command in ("cargo", "rustc"):
+                proxy = bin_dir / command
+                proxy.write_text("#!/bin/sh\nexec sleep 60\n", encoding="utf-8")
+                proxy.chmod(0o755)
+            path = f"{bin_dir}{os.pathsep}{os.environ.get('PATH', '')}"
+            started = time.monotonic()
+            with (
+                mock.patch.dict(os.environ, {"PATH": path}),
+                self.assertRaisesRegex(RuntimeError, "timed out"),
+            ):
+                rust_extension.query_rust_toolchain(
+                    workspace=self._workspace(root),
+                    cache_dir=root / "cache",
+                    timeout=0.5,
+                )
+            self.assertLess(time.monotonic() - started, 10)
+
     def test_failed_import_does_not_poison_sys_modules(self):
         module_name = "demo._broken_core"
         module_spec = importlib.machinery.ModuleSpec(

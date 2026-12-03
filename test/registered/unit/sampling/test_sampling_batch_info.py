@@ -187,6 +187,7 @@ class TestSamplingPipelineOrder(CustomTestCase):
                 sampling_info=_make_info(
                     facts=SamplingFacts(custom_logit_processor=True)
                 ),
+                reqs=[],
                 req_pool_indices=None,
                 return_logprob=False,
                 forward_mode=SimpleNamespace(is_idle=lambda: False),
@@ -228,7 +229,7 @@ class TestSamplingPipelineOrder(CustomTestCase):
                 SimpleNamespace(
                     next_token_logits=logits, gather_vocab_shard=lambda: logits
                 ),
-                host_tree=SimpleNamespace(row_prefixes=lambda: row_prefixes),
+                host_tree=SimpleNamespace(row_prefixes=lambda pending: row_prefixes),
                 barrier=None,
             )
 

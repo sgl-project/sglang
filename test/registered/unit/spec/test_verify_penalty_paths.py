@@ -153,7 +153,7 @@ class TestVerifyPenaltyPaths(CustomTestCase):
         ]
         batch = SimpleNamespace(
             device="cpu",
-            reqs=None,
+            reqs=[object() for _ in range(bs)],
             sampling_info=info,
             forward_mode=SimpleNamespace(is_idle=lambda: False),
         )

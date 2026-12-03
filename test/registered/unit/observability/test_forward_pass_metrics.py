@@ -271,22 +271,23 @@ class TestSpecDecodeLengthSnapshot(CustomTestCase):
                     next_token_ids=torch.arange(24),
                     accept_lens=torch.tensor([1, 8, 3]),
                     speculative_output_stride=8,
+                    accept_lens_cpu=[1, 8, 3],
                 )
-
-                def settle_grammar(result, batch):
-                    # Mutating request state must not affect the earlier snapshot.
-                    for req in batch.reqs:
-                        req.seqlen += 20
 
                 processor = types.SimpleNamespace(
                     metrics_reporter=reporter,
                     model_worker=types.SimpleNamespace(on_verify_complete_cpu=Mock()),
-                    advance_grammar_fsm=settle_grammar,
                 )
-                tokens = SchedulerBatchResultProcessor._resolve_spec_v2_tokens(
-                    processor, result, batch, [True, False, False]
+                SchedulerBatchResultProcessor._settle_spec_v2_verify(
+                    processor,
+                    result,
+                    batch,
+                    [True, False, False],
+                    [[0], list(range(8, 16)), [16, 17, 18]],
                 )
-                self.assertEqual([len(ids) for ids in tokens], [1, 8, 3])
+                # Mutating request state must not affect the earlier snapshot.
+                for req in batch.reqs:
+                    req.seqlen += 20
                 self.assertEqual([req.kv.kv_committed_len for req in reqs], [1, 0, 0])
                 metrics = reporter._build_scheduled_request_metrics(batch, result)
                 self.assertEqual(metrics.num_decode_requests, 3)

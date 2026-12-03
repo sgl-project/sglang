@@ -19,6 +19,7 @@ from sglang.srt.managers.scheduler_components.logprob_result_processor import (
 )
 from sglang.srt.managers.scheduler_pp_mixin import SchedulerPPMixin
 from sglang.srt.managers.utils import GenerationBatchResult
+from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase, published_topology
 
@@ -143,7 +144,8 @@ class TestPPCommOverlap(CustomTestCase):
                 next_token_top_logprobs_idx=top_idx,
                 next_token_token_ids_logprobs_val=ids_val,
                 next_token_token_ids_logprobs_idx=[[5, 6], [5, 6]],
-            )
+            ),
+            next_token_ids=torch.tensor([7, 1]),
         )
         message = managers_utils.get_logprob_dict_from_result(result)
         pp_mod.pp_output_rows_to_lists(
@@ -154,7 +156,10 @@ class TestPPCommOverlap(CustomTestCase):
         object.__setattr__(
             processor, "logprob_result_processor", SchedulerLogprobResultProcessor
         )
+        object.__setattr__(processor, "still_in_batch", lambda req: True)
         batch = SimpleNamespace(
+            reqs=[SimpleNamespace(grammar=None), SimpleNamespace(grammar=None)],
+            forward_mode=ForwardMode.DECODE,
             return_logprob=True,
             spec_algorithm=SimpleNamespace(is_none=lambda: True),
         )
@@ -172,12 +177,11 @@ class TestPPCommOverlap(CustomTestCase):
         decode_output, _, _ = managers_utils.get_logprob_from_pp_outputs(
             pp_mod.PPProxyTensors(dict(received))
         )
-        next_token_ids, next_token_logprobs = processor._normalize_decode_outputs(
+        output_ids, next_token_logprobs = processor._normalize_decode_outputs(
             batch=batch,
             result=result,
             still_in_batch_rows=[True, True],
             logits_output=decode_output,
-            next_token_ids=torch.tensor([7, 1]),
         )
         logprob = SimpleNamespace(
             top_logprobs_num=2,
@@ -193,7 +197,7 @@ class TestPPCommOverlap(CustomTestCase):
             req=SimpleNamespace(logprob=logprob),
             i=1,
             batch=batch,
-            next_token_id=next_token_ids[1],
+            row_output_ids=output_ids[1],
             next_token_logprobs=next_token_logprobs,
             logits_output=decode_output,
         )
