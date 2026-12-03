@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import dataclasses
 import logging
 import os
 from typing import TYPE_CHECKING, Optional
@@ -30,6 +31,7 @@ from sglang.srt.utils.device import get_available_gpu_memory, get_device_memory_
 if TYPE_CHECKING:
     from sglang.srt.mem_cache.allocator import BaseTokenToKVPoolAllocator
     from sglang.srt.model_executor.model_runner import ModelRunner
+    from sglang.srt.model_executor.pool_configurator import MemoryPoolConfig
     from sglang.srt.server_args import ServerArgs
     from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
 
@@ -83,6 +85,22 @@ def _dsa_indexer_logits_reserve_bytes(model_runner: ModelRunner) -> int:
     if not any(isinstance(module, Indexer) for module in model_runner.model.modules()):
         return 0
     return mqa_logits_static_budget_bytes(device_index=torch.cuda.current_device())
+
+
+def scale_pool_config(config: MemoryPoolConfig, scale: int) -> MemoryPoolConfig:
+    """``config`` with its token counts scaled by ``scale`` (1 returns it as is)."""
+    if scale == 1:
+        return config
+    scaled = {
+        name: getattr(config, name) * scale
+        for name in (
+            "max_total_num_tokens",
+            "full_max_total_num_tokens",
+            "swa_max_total_num_tokens",
+        )
+        if getattr(config, name) is not None
+    }
+    return dataclasses.replace(config, **scaled)
 
 
 def compute_post_capture_kv_resize(
@@ -226,11 +244,13 @@ def compute_post_capture_kv_resize(
         owner_id = id(draft_pool.backing_owner)
         if owner_id not in owners:
             owners.add(owner_id)
-            draft_pools.append(draft_pool)
+            draft_pools.append(
+                (draft_pool, runner.kv_cache_configurator.loc_space_scale)
+            )
     budget_bytes = (
         int(max(0.0, free_gb - headroom_gb - mm_reservation_gb) * (1 << 30))
         + pool.post_capture_backed_bytes
-        + sum(draft_pool.post_capture_backed_bytes for draft_pool in draft_pools)
+        + sum(draft_pool.post_capture_backed_bytes for draft_pool, _ in draft_pools)
         - canary_workspace_bytes
         - indexer_logits_bytes
     )
@@ -238,8 +258,10 @@ def compute_post_capture_kv_resize(
         budget_bytes, cap_tokens=model_runner.max_total_num_tokens
     )
     pool.finalize_backing(config)
-    for draft_pool in draft_pools:
-        draft_pool.finalize_backing(config)
+    for draft_pool, loc_scale in draft_pools:
+        # A draft spanning the DCP-widened id space holds loc_scale rows per
+        # target row (KVCacheConfigurator._derive_pool_sizes).
+        draft_pool.finalize_backing(scale_pool_config(config, loc_scale))
     model_runner.token_to_kv_pool_allocator.resize(config)
     model_runner.req_to_token_pool.reset_aux_cache_allocator()
     if canary_workspace_bytes:
@@ -288,7 +310,7 @@ def compute_post_capture_kv_resize(
         pool.post_capture_backed_bytes / (1 << 30),
         get_available_gpu_memory(model_runner.device, model_runner.gpu_id),
     )
-    for draft_pool in draft_pools:
+    for draft_pool, _ in draft_pools:
         logger.info(
             "Post-capture KV sizing: draft KV cache allocated. dtype: %s, "
             "#tokens: %d, KV size: %.2f GB",

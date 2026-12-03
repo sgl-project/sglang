@@ -364,9 +364,12 @@ class BaseTokenToKVPoolAllocator(abc.ABC):
         raise NotImplementedError("alloc_decode is only for paged allocator")
 
     def resize(self, config) -> None:
-        self.size = config.max_total_num_tokens
+        # Under DCP an allocator page spans attn_dcp_size pool pages (its ids are
+        # widened), so its capacity is the pool rows scaled by that ratio.
+        widen = self.page_size // self._kvcache.page_size
+        self.size = config.max_total_num_tokens * widen
         if self.page_size > 1:
-            self.num_pages = config.max_total_num_tokens // self.page_size
+            self.num_pages = self.size // self.page_size
         self.clear()
 
     @abc.abstractmethod

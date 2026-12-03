@@ -101,7 +101,11 @@ class TestCanaryHeadroom(CustomTestCase):
             resize = kv_pool_runtime.compute_post_capture_kv_resize(
                 runner,
                 draft_runners=tuple(
-                    SimpleNamespace(canary_manager=m, token_to_kv_pool=p)
+                    SimpleNamespace(
+                        canary_manager=m,
+                        token_to_kv_pool=p,
+                        kv_cache_configurator=SimpleNamespace(loc_space_scale=1),
+                    )
                     for m, p in zip(drafts, draft_pools)
                 ),
             )

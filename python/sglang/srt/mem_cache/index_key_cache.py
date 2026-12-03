@@ -31,6 +31,8 @@ class IndexKeyCache:
                 ],
                 pool.index_k_with_scale_buffer_dtype,
                 tokens_per_row=pool.page_size,
+                # Under DCP the index keys cover the widened id space, not the rows.
+                tokens_for=pool._index_token_count,
             )
             return
         with pool.memory_saver_adapter.region(GPU_MEMORY_TYPE_KV_CACHE):

@@ -212,8 +212,6 @@ def _static_capability_miss(inputs: AutoKVSizingInputs) -> Optional[str]:
         return "the memory saver owns the KV allocation"
     if inputs.prefill_only_disable_kv_cache:
         return "the KV cache is disabled for prefill-only serving"
-    if inputs.dcp_size != 1 and not inputs.enable_unified_memory:
-        return "decode context parallelism needs the unified memory pool"
     # These MLA layouts still allocate their buffers eagerly.
     if (
         inputs.mla_enabled
