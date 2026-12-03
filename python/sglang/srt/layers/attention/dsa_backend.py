@@ -3252,6 +3252,7 @@ class DeepseekSparseAttnBackend(
                 seq_lens=metadata.dsa_cache_seqlens_int32,
                 sm_scale=layer.scaling,
                 skip_softmax_threshold_scale_factor=envs.SGLANG_SKIP_SOFTMAX_PREFILL_THRESHOLD_SCALE_FACTOR.get(),
+                pad_topk_width=True,
             )
         elif dsa_impl == "flashmla_kv":
             if (
@@ -4134,12 +4135,37 @@ class DeepseekSparseAttnBackend(
         seq_lens: torch.Tensor,
         sm_scale: float,
         skip_softmax_threshold_scale_factor: float | None,
+        pad_topk_width: bool = False,
     ) -> torch.Tensor:
         from sglang.kernels.ops.attention.flash_mla_sm120 import (
+            SM120_DECODE_MAX_TOKENS,
             flashinfer_sparse_mla_forward,
         )
 
         assert self.workspace_buffer is not None
+        # Prefill kernels require whole candidate tiles, including decode
+        # calls that exceed FlashInfer's small-row decode envelope. Keep GLM
+        # NoPE consistently 128-aligned in all phases: KPool's 2051 candidates
+        # use 2176 physical slots, with -1 padding outside the valid lengths.
+        # Captured calls need a private tensor, since the grow-only eager
+        # buffer is reused by later layers and forwards.
+        needs_aligned_topk = (
+            pad_topk_width
+            or q_all.shape[0] > SM120_DECODE_MAX_TOKENS
+            or (
+                q_all.shape[-1] == 512
+                and self.kv_lora_rank == 512
+                and self.qk_rope_head_dim == 0
+            )
+        )
+        if needs_aligned_topk and page_table_1.shape[-1] % 128 != 0:
+            if page_table_1.is_cuda and torch.cuda.is_current_stream_capturing():
+                pad_cols = 128 - (page_table_1.shape[-1] % 128)
+                page_table_1 = torch.nn.functional.pad(
+                    page_table_1, (0, pad_cols), value=-1
+                )
+            else:
+                page_table_1 = self._pad_topk_width_buffered(page_table_1, multiple=128)
         return flashinfer_sparse_mla_forward(
             q=q_all,
             kv_cache=kv_cache,
