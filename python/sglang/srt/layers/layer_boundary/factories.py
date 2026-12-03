@@ -1248,6 +1248,30 @@ def connect_layer_line(declarations, origins, *, previous, following, final_read
     )
 
 
+def connect_prepared_line(declarations, origins, *, source_incoming):
+    """Resolve a branch from its bound source's already-read input.
+
+    Branches neither hand off nor end the stack. Supplied declarations stay
+    unchanged; the incoming connection owns the source's bound declaration.
+    """
+    source_declaration = source_incoming.consumer
+    chained = []
+    for declaration in declarations:
+        chained.append(
+            replace(
+                declaration,
+                previous=facts_of(chained[-1]) if chained else None,
+                prepared_from=None if chained else facts_of(source_declaration),
+            )
+        )
+    try:
+        arrivals = _fork_input(source_incoming)
+    except Exception as error:
+        _note_origin(error, origins[0])
+        raise
+    return _connect_line(chained, origins, before=source_declaration, arrivals=arrivals)
+
+
 def _bind_stack(appends, *, previous, following, final_read=None):
     """Bind every appended stage and fill in the boundaries each append
     returned.
@@ -1262,7 +1286,8 @@ def _bind_stack(appends, *, previous, following, final_read=None):
         (append, index) for append in line for index in range(len(append.bindings))
     ]
     bound = {id(append): [None] * len(append.bindings) for append in appends}
-    # A returned declaration's stage as bound, for the branches that start from it.
+    # The incoming connection of a returned declaration's stage as bound, for
+    # the branches that start from it.
     sources = {}
     connections = connect_layer_line(
         [append.declarations[index] for append, index in stages],
@@ -1281,34 +1306,18 @@ def _bind_stack(appends, *, previous, following, final_read=None):
     for append in appends:
         if append.prepared_from is None:
             continue
-        source = sources.get(id(append.prepared_from))
-        if source is None:
+        source_incoming = sources.get(id(append.prepared_from))
+        if source_incoming is None:
             raise ValueError(
                 "prepared_from must be the declaration of a stage appended "
                 f"earlier to the same layer stack (at {append.origin})"
             )
-        source_declaration, source_incoming = source
-        branch = [(append, index) for index in range(len(append.bindings))]
-        chained = []
-        for index, declaration in enumerate(append.declarations):
-            chained.append(
-                replace(
-                    declaration,
-                    previous=facts_of(chained[-1]) if chained else None,
-                    prepared_from=None if chained else facts_of(source_declaration),
-                )
-            )
-        try:
-            arrivals = _fork_input(source_incoming)
-        except Exception as error:
-            _note_origin(error, append.origin)
-            raise
-        connections = _connect_line(
-            chained,
-            [append.origin] * len(chained),
-            before=source_declaration,
-            arrivals=arrivals,
+        connections = connect_prepared_line(
+            append.declarations,
+            [append.origin] * len(append.declarations),
+            source_incoming=source_incoming,
         )
+        branch = [(append, index) for index in range(len(append.bindings))]
         _bind_line(branch, connections, bound, sources)
     bound = [tuple(bound[id(append)]) for append in appends]
     _check_declared_gathers(appends, bound, remote_producer=previous is not None)
@@ -1357,10 +1366,7 @@ def _bind_line(stages, connections, bound, sources, *, final_read=None):
             raise
         boundaries[position] = boundary
         bound[id(append)][index] = boundary
-        sources[id(append.boundaries[index].declaration)] = (
-            boundary.declaration,
-            connections[position],
-        )
+        sources[id(append.boundaries[index].declaration)] = connections[position]
 
     for position in range(len(stages)):
         if boundaries[position] is None:
