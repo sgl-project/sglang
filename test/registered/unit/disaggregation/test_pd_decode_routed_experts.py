@@ -9,8 +9,8 @@ import torch
 from sglang.srt.disaggregation.mode import DisaggregationMode
 from sglang.srt.disaggregation.utils import TransferBackend
 from sglang.srt.managers.io_struct import TokenizedGenerateReqInput
+from sglang.srt.managers.req import Req
 from sglang.srt.managers.req_types import FINISH_ABORT
-from sglang.srt.managers.schedule_batch import Req
 from sglang.srt.managers.scheduler import Scheduler
 from sglang.srt.managers.scheduler_components.batch_result_processor import (
     SchedulerBatchResultProcessor,

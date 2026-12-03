@@ -708,7 +708,9 @@ fn prepend_sample_metadata(
         .and_then(|reason| reason.get("type"))
         .and_then(Value::as_str)
         == Some("abort");
-    let no_output = decode_meta.get("completion_tokens").and_then(Value::as_u64) == Some(0);
+    let completion_tokens = decode_meta.get("completion_tokens").and_then(Value::as_u64);
+    let no_output = completion_tokens == Some(0);
+    let allow_missing_decode = matches!(completion_tokens, Some(0 | 1));
     if merge_routed_experts && !(aborted && no_output) {
         if let Some(prompt) = prefill_meta.get(ROUTED_EXPERTS).and_then(Value::as_str) {
             let prompt_rows = no_output
@@ -719,9 +721,12 @@ fn prepend_sample_metadata(
                         .checked_sub(experts_start_len)
                 })
                 .flatten();
-            if let Some(merged) =
-                concat_routed_experts(prompt, decode_meta.get(ROUTED_EXPERTS), prompt_rows)
-            {
+            if let Some(merged) = concat_routed_experts(
+                prompt,
+                decode_meta.get(ROUTED_EXPERTS),
+                prompt_rows,
+                allow_missing_decode,
+            ) {
                 decode_meta.insert(ROUTED_EXPERTS.into(), merged.into());
                 changed = true;
             }
@@ -734,6 +739,7 @@ fn concat_routed_experts(
     prompt: &str,
     generated: Option<&Value>,
     trim_last_of: Option<u64>,
+    allow_missing_decode: bool,
 ) -> Option<String> {
     let mut rows = BASE64_STANDARD.decode(prompt).ok()?;
     // Prefill samples a handoff token even when decode returns no output.
@@ -746,6 +752,8 @@ fn concat_routed_experts(
     }
     if let Some(generated) = generated.filter(|value| !value.is_null()) {
         rows.extend(BASE64_STANDARD.decode(generated.as_str()?).ok()?);
+    } else if !allow_missing_decode {
+        return None;
     }
     Some(BASE64_STANDARD.encode(rows))
 }

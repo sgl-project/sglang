@@ -229,6 +229,46 @@ async fn pd_generate_routed_experts_follow_final_output() {
             assert_eq!(rows.len() / 8, 5 + completion - 1);
         }
     }
+    // Missing decode routed_experts is only valid when 0 decode rows are needed.
+    for (completion, expect_present) in [(4, false), (1, true)] {
+        let decode = MockWorker::start_returning_error(
+            StatusCode::OK,
+            json!({
+                "output_ids": (0..completion).collect::<Vec<_>>(),
+                "meta_info": {
+                    "prompt_tokens": 5, "completion_tokens": completion,
+                    "finish_reason": {"type": "length"}
+                }
+            }),
+        )
+        .await;
+        let app = radix_router(
+            &[
+                (&prefill, WorkerMode::Prefill),
+                (&decode, WorkerMode::Decode),
+            ],
+            HashTree::new(),
+        );
+        let res = send(
+            &app,
+            "POST",
+            &json!({"input_ids": [1, 2, 3, 4, 5],
+                "sampling_params": {"max_new_tokens": completion}, "return_routed_experts": true
+            }),
+        )
+        .await;
+        assert_eq!(res.status(), StatusCode::OK);
+        let response: Value = serde_json::from_slice(&collect_body(res.into_body()).await).unwrap();
+        let field = response["meta_info"].get("routed_experts");
+        if expect_present {
+            let rows = BASE64_STANDARD
+                .decode(field.unwrap().as_str().unwrap())
+                .unwrap();
+            assert_eq!(rows, prompt_rows);
+        } else {
+            assert!(field.is_none());
+        }
+    }
 }
 
 #[tokio::test]
