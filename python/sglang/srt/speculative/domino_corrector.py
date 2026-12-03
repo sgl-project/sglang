@@ -1,12 +1,13 @@
 from collections.abc import Callable
+from contextlib import nullcontext
 from typing import TYPE_CHECKING, Optional
 
 import msgspec
+import numpy as np
 import torch
 import torch.nn.functional as F
 from torch import nn
 
-from sglang.srt.disaggregation.utils import pre_alloc_fill_len
 from sglang.srt.layers.activation import SiluAndMul
 from sglang.srt.speculative.dflash_draft_ring import DFlashDraftKVRing
 from sglang.srt.speculative.domino_utils import corrector_unary_scores
@@ -438,6 +439,20 @@ class _RolloutPlan(msgspec.Struct, frozen=True, kw_only=True):
         )
 
 
+def check_corrector_pd_transfer(
+    *, disaggregation_mode: str, transfer_backend: str
+) -> None:
+    if disaggregation_mode != "null" and transfer_backend not in (
+        "mooncake",
+        "nixl",
+        "fake",
+    ):
+        raise ValueError(
+            "A DFLASH transformer corrector under PD disaggregation needs the "
+            f"mooncake or nixl transfer backend, got {transfer_backend!r}."
+        )
+
+
 class CorrectorContext:
     """The last window of projected target keys and values for each request."""
 
@@ -454,9 +469,11 @@ class CorrectorContext:
             device=kv_weight.device,
         )
         self.offsets = torch.arange(-window, 0, device=kv_weight.device)
-        self.kv = kv_weight.new_zeros(
-            (1 + req_pool_rows * window, len(corrector.blocks), kv_weight.shape[0])
-        )
+        mem_pool = pool.maybe_get_custom_mem_pool()
+        with torch.cuda.use_mem_pool(mem_pool) if mem_pool else nullcontext():
+            self.kv = kv_weight.new_zeros(
+                (1 + req_pool_rows * window, len(corrector.blocks), kv_weight.shape[0])
+            )
 
     def extend_locs(
         self,
@@ -473,12 +490,21 @@ class CorrectorContext:
             seq_ends=batch.seq_lens,
         )
 
-    def start_windows(self, reqs, req_generation: torch.Tensor) -> None:
-        """PD decode: a transferred request arrives without its window, so the
-        window starts at the request's first decode position."""
-        self.ring.record_floors(
-            reqs, [pre_alloc_fill_len(req) for req in reqs], req_generation
+    def transfer_rows(self, req_pool_idx: int, seq_len: int) -> np.ndarray:
+        return self.ring.transfer_rows(req_pool_idx, seq_len)
+
+    def reset_floor(self, req_pool_idx: int, seq_len: int) -> None:
+        self.ring.reset_floor(req_pool_idx, seq_len)
+
+    def buf_infos(self) -> tuple[list[int], list[int], list[int]]:
+        return (
+            [self.kv.data_ptr()],
+            [self.kv.nbytes],
+            [self.kv[0].nbytes],
         )
+
+    def floor_buf_infos(self) -> tuple[list[int], list[int], list[int]]:
+        return self.ring.floor_buf_infos()
 
     def verify_locs(
         self,

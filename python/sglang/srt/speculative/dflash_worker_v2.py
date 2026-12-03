@@ -108,6 +108,7 @@ from sglang.srt.speculative.dflash_utils import (
 from sglang.srt.speculative.domino_corrector import (
     CorrectorContext,
     CorrectorDraftSampler,
+    check_corrector_pd_transfer,
 )
 from sglang.srt.speculative.domino_utils import (
     domino_greedy_rollout,
@@ -575,6 +576,19 @@ class DFlashWorkerV2(BaseSpecWorker):
         self.use_compact_draft_cache = self.draft_window_size is not None
         self.device = target_worker.device
         self.draft_kv_ring: Optional[DFlashDraftKVRing] = None
+        self.corrector_context: Optional[CorrectorContext] = None
+        self.has_corrector = (
+            parse_dflash_draft_config(
+                draft_hf_config=target_worker.model_runner.spec_aux_config.draft_model_config.hf_config
+            ).corrector
+            is not None
+        )
+        if self.has_corrector:
+            disagg = get_disagg()
+            check_corrector_pd_transfer(
+                disaggregation_mode=disagg.disaggregation_mode,
+                transfer_backend=disagg.disaggregation_transfer_backend,
+            )
 
         self._warned_sampling_fallback = False
         self._warned_lilicorr_eager = False
@@ -645,13 +659,7 @@ class DFlashWorkerV2(BaseSpecWorker):
             draft_hf_config=self.draft_model_runner.model_config.hf_config
         )
         self.corrector = getattr(self.draft_model, "corrector", None)
-        self.corrector_context: Optional[CorrectorContext] = None
         self._corrector_sampler: Optional[CorrectorDraftSampler] = None
-        # No transfer carries the corrector's window: on a PD decode server it
-        # starts at a request's first decode position.
-        self._corrector_cold_start = (
-            self.corrector is not None and get_disagg().disaggregation_mode == "decode"
-        )
         self._is_domino = draft_config.is_domino
         if get_parallel().attn_dp_enabled and not _is_npu:
             if (
@@ -3587,10 +3595,6 @@ class DFlashWorkerV2(BaseSpecWorker):
         if self._draft_sampler is not None:
             # Consumed by the in-graph sample; must run before the replay.
             self._draft_sampler.prepare_step(bs=bs, sampling_info=batch.sampling_info)
-        if self._corrector_cold_start:
-            self.corrector_context.start_windows(
-                batch.reqs, self.model_runner.req_to_token_pool.req_generation
-            )
 
         self._join_aux()
         with (

@@ -12,6 +12,7 @@ from sglang.srt.speculative.domino_corrector import (
     CorrectorDraftSampler,
     CorrectorSampling,
     TransformerCorrector,
+    check_corrector_pd_transfer,
 )
 from sglang.test.ci.ci_register import register_cpu_ci
 
@@ -221,7 +222,7 @@ class TestDominoCorrector(unittest.TestCase):
 
 
 class TestCorrectorContext(unittest.TestCase):
-    def test_window_across_extend_verify_and_slot_reuse(self):
+    def test_window_across_extend_verify_slot_reuse_and_pd_transfer(self):
         ctx = CorrectorContext(
             TransformerCorrector(
                 hidden_size=2,
@@ -284,23 +285,51 @@ class TestCorrectorContext(unittest.TestCase):
         extend([0], [11], [1], [42])
         check([0], [12], [[0, 0, 42]], [[0, 0, 1]])
 
-        # PD decode: a transferred request starts with no window, whatever its slot
-        # held, and sees what its own verifies append.
-        generations[1] += 1
-        transferred = SimpleNamespace(
-            kv=SimpleNamespace(req_pool_idx=1),
-            origin_input_ids=[0] * 9,
-            output_ids=[7],
+        # PD: decode receives each window's rows and floor into its own slots.
+        decode = CorrectorContext(
+            TransformerCorrector(
+                hidden_size=2,
+                config={"context_window": 3, "layers": 1, "heads": 1, "d_model": 2},
+                eps=1e-5,
+            ),
+            pool=SimpleNamespace(maybe_get_custom_mem_pool=lambda: None),
+            req_pool_rows=3,
         )
-        ctx.start_windows([transferred], generations)
-        check([1], [9], [[0, 0, 0]], [[0, 0, 0]])
-        locs = ctx.verify_locs(
-            torch.tensor([1]), torch.tensor([[9, 10, 11, 12]]), torch.tensor([2])
-        )
-        write(locs, [20, 21, 93, 94])
-        transferred.output_ids = [7, 8, 9]
-        ctx.start_windows([transferred], generations)
-        check([1], [11], [[0, 20, 21]], [[0, 1, 1]])
+        decode.kv.fill_(99)
+        decode.ring.min_pos.fill_(1)
+        (ptr,), (nbytes,), (row_bytes,) = decode.buf_infos()
+        self.assertEqual((ptr, nbytes), (decode.kv.data_ptr(), decode.kv.nbytes))
+        self.assertEqual(row_bytes, decode.kv.nbytes // decode.kv.shape[0])
+        self.assertEqual(decode.floor_buf_infos(), decode.ring.floor_buf_infos())
+        for src, dst, seq_len in ((1, 2, 9), (0, 0, 12)):
+            src_rows = torch.from_numpy(ctx.transfer_rows(src, seq_len)).long()
+            dst_rows = torch.from_numpy(decode.transfer_rows(dst, seq_len)).long()
+            self.assertEqual(len(src_rows), 3)
+            decode.kv[dst_rows] = ctx.kv[src_rows]
+            decode.ring.min_pos[dst] = ctx.ring.min_pos[src]
+        for got, want in zip(
+            decode.gather(torch.tensor([2, 0]), torch.tensor([9, 12])),
+            ctx.gather(torch.tensor([1, 0]), torch.tensor([9, 12])),
+        ):
+            self.assertTrue(torch.equal(got, want))
+        decode.reset_floor(2, 9)
+        self.assertFalse(decode.gather(torch.tensor([2]), torch.tensor([9]))[1].any())
+
+    def test_pd_transfer_backends(self):
+        def check(mode, backend):
+            check_corrector_pd_transfer(
+                disaggregation_mode=mode, transfer_backend=backend
+            )
+
+        for mode, backend in (
+            ("null", "mori"),
+            ("prefill", "mooncake"),
+            ("decode", "nixl"),
+            ("decode", "fake"),
+        ):
+            check(mode, backend)
+        with self.assertRaisesRegex(ValueError, "mooncake or nixl"):
+            check("prefill", "mori")
 
 
 class TestCorrectorDraftSampler(unittest.TestCase):
