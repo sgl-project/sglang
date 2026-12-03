@@ -1,4 +1,4 @@
-"""Unit tests for the EAGLE verify coins (_verify_coins / _seeded_verify_coins).
+"""Unit tests for shared seeded verify coins and the EAGLE dispatch.
 
 Locks the deterministic-coin contract behind seeded speculative sampling:
 identical (seed, seq_lens) inputs produce bitwise-identical coins, distinct
@@ -17,7 +17,8 @@ from unittest.mock import patch
 
 import torch
 
-from sglang.srt.speculative.eagle_utils import _seeded_verify_coins, _verify_coins
+from sglang.srt.speculative.eagle_utils import _verify_coins
+from sglang.srt.speculative.spec_utils import seeded_verify_coins
 from sglang.test.ci.ci_register import register_amd_ci, register_cuda_ci
 from sglang.test.test_utils import CustomTestCase
 
@@ -29,7 +30,7 @@ DRAFT_TOKEN_NUM = 4
 
 def _coins(seeds, seq_lens):
     device = "cuda"
-    return _seeded_verify_coins(
+    return seeded_verify_coins(
         sampling_seeds=torch.tensor(seeds, device=device, dtype=torch.int64),
         seq_lens=torch.tensor(seq_lens, device=device, dtype=torch.int64),
         draft_token_num=DRAFT_TOKEN_NUM,
@@ -126,7 +127,7 @@ class TestSeededVerifyCoins(CustomTestCase):
             ),
             device=device,
         )
-        expected_coins, expected_final = _seeded_verify_coins(
+        expected_coins, expected_final = seeded_verify_coins(
             sampling_seeds=seeds,
             seq_lens=seq_lens,
             draft_token_num=DRAFT_TOKEN_NUM,

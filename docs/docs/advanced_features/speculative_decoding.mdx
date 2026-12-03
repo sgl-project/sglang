@@ -562,6 +562,8 @@ print(response.choices[0].message.content)
 
 SGLang also supports **DFLASH** speculative decoding using a dedicated draft model checkpoint. Compared with EAGLE-style tree verification, DFLASH verifies a linear draft block and is configured around a block size / draft window. This path is useful when the target model has a matching DFlash draft checkpoint, such as `meta-llama/Llama-3.1-8B-Instruct` with `z-lab/LLaMA3.1-8B-Instruct-DFlash-UltraChat`.
 
+To use per-request seeds for non-greedy sampling with a plain DFlash draft on NVIDIA CUDA, start the server with `--enable-deterministic-inference`. For `/generate`, set `sampling_seed` in `sampling_params`. For the OpenAI-compatible API, set `seed` on the request.
+
 Relevant parameters:
 
 <table style={{width: "100%", borderCollapse: "collapse", tableLayout: "fixed"}}>

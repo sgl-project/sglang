@@ -41,6 +41,7 @@ from sglang.srt.speculative.sharded_verify import (
     sharded_target_tokens,
     spec_allows_vocab_shards,
 )
+from sglang.srt.speculative.spec_utils import seeded_verify_coins
 from sglang.srt.utils import (
     is_cpu,
     is_cuda,
@@ -576,46 +577,6 @@ def eagle_prepare_for_verify(
     return verify_forward_batch, can_run_cuda_graph
 
 
-def _seeded_verify_coins(
-    *,
-    sampling_seeds: torch.Tensor,
-    seq_lens: torch.Tensor,
-    draft_token_num: int,
-    device,
-) -> Tuple[torch.Tensor, torch.Tensor]:
-    """Derive deterministic verify-side coins from per-request sampling seeds.
-
-    Mirrors the main seeded-sampling path: murmur_hash32(seed, seq_lens,
-    column) mapped to [0, 1). Columns [0, draft_token_num) drive the
-    per-draft rejection coins; column draft_token_num drives the final
-    fallback-sampling coin.
-
-    Draft proposal draws use a separate domain-separated seeded stream in
-    ``fast_sample``. Keeping the streams separate preserves the independence
-    required by rejection sampling.
-    """
-    from sglang.kernels.ops.sampling.murmur_hash import murmur_hash32
-
-    cols = torch.arange(draft_token_num + 1, device=device, dtype=torch.int64)
-    hashed = murmur_hash32(
-        sampling_seeds.to(torch.uint64), seq_lens.to(torch.uint64), cols
-    )
-    uniforms = hashed.to(torch.float64) / torch.iinfo(torch.uint32).max
-    # The float32 cast rounds the top 129 uint32 hashes to exactly 1.0, but
-    # the sampling kernels expect half-open [0, 1) coins: a 1.0 coin walks
-    # past the last CDF bucket and can return a zero-probability token.
-    # Clamp to the largest float32 below one; every other coin value is
-    # untouched, so previously verified bitwise baselines stay intact.
-    max_coin = 1.0 - 2**-24
-    coins = (
-        uniforms[:, :draft_token_num].to(torch.float32).clamp_(max=max_coin)
-    ).contiguous()
-    coins_for_final_sampling = (
-        uniforms[:, draft_token_num].to(torch.float32).clamp_(max=max_coin)
-    ).contiguous()
-    return coins, coins_for_final_sampling
-
-
 def _verify_coins(
     *,
     sampling_info: SamplingBatchInfo,
@@ -625,11 +586,11 @@ def _verify_coins(
     device,
 ) -> Tuple[torch.Tensor, torch.Tensor]:
     """Rejection and final-sampling coins for verify: deterministic seeded
-    coins when sampling_seeds is set (see _seeded_verify_coins), torch.rand
+    coins when sampling_seeds is set (see seeded_verify_coins), torch.rand
     otherwise.
     """
     if sampling_info.sampling_seeds is not None:
-        return _seeded_verify_coins(
+        return seeded_verify_coins(
             sampling_seeds=sampling_info.sampling_seeds,
             seq_lens=seq_lens,
             draft_token_num=draft_token_num,

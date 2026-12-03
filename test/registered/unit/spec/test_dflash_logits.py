@@ -1,4 +1,5 @@
 import sys
+from contextlib import nullcontext
 from types import SimpleNamespace
 from unittest.mock import patch
 
@@ -22,6 +23,7 @@ from sglang.srt.speculative.dflash_utils import (
     parse_dflash_draft_config,
 )
 from sglang.test.ci.ci_register import register_cpu_ci
+from sglang.test.test_utils import CustomTestCase
 
 register_cpu_ci(est_time=42, suite="base-a-test-cpu")
 
@@ -517,6 +519,87 @@ def test_selector_accept_uses_greedy_fallback_without_staged_sample(monkeypatch)
     assert sync_sites == [worker_mod.SpecTpSyncSite.DFLASH_ACCEPT_GREEDY]
 
 
+class TestDFlashSeededAccept(CustomTestCase):
+    def test_committed_tokens_use_request_seeds(self):
+        """Unrelated process RNG draws must leave seeded verification unchanged."""
+        from sglang.srt.speculative import dflash_utils, dflash_worker_v2
+
+        def hash_on_cpu(seeds, positions, columns):
+            rows = seeds.to(torch.int64) + positions.to(torch.int64)
+            return (((rows[:, None] + columns) % 4) * (1 << 30)).to(torch.uint32)
+
+        def verify_on_cpu(**kwargs):
+            # Translate both sets of coins into committed tokens, as the
+            # external verifier does by drawing from the model distribution.
+            num_correct_drafts = (kwargs["uniform_samples"][:, 0] >= 0.5).to(
+                torch.int32
+            )
+            bonus = (kwargs["uniform_samples_for_final_sampling"] >= 0.5).to(
+                torch.int32
+            )
+            retrieve_indices = kwargs["retrive_index"]
+            bonus_indices = retrieve_indices.gather(
+                1, num_correct_drafts.long()[:, None]
+            ).squeeze(1)
+            kwargs["accept_index"].copy_(retrieve_indices)
+            kwargs["accept_token_num"].copy_(num_correct_drafts)
+            kwargs["predicts"][bonus_indices] = bonus
+
+        worker = SimpleNamespace(
+            _selector_sample=None,
+            _tp_sync=SimpleNamespace(sync=lambda site, tensor: None),
+            _use_triton_accept_bonus=False,
+            block_size=2,
+        )
+        sampling_info = SamplingBatchInfo(
+            vocab_size=3,
+            device="cpu",
+            temperatures=torch.ones(3, 1),
+            sampling_seeds=torch.tensor([1, 1, 2]),
+            facts=SamplingFacts(seeded=True),
+        )
+        with (
+            patch.object(dflash_utils, "_DFLASH_SAMPLING_VERIFY_AVAILABLE", True),
+            patch.object(dflash_utils, "borrow_graph_pool", return_value=nullcontext()),
+            patch.object(
+                dflash_utils,
+                "get_spec",
+                return_value=SimpleNamespace(
+                    speculative_accept_threshold_single=1.0,
+                    speculative_accept_threshold_acc=1.0,
+                ),
+            ),
+            patch.object(
+                dflash_utils, "tree_speculative_sampling_target_only", verify_on_cpu
+            ),
+            patch(
+                "sglang.kernels.ops.sampling.murmur_hash.murmur_hash32",
+                side_effect=hash_on_cpu,
+            ),
+        ):
+            for unrelated_draw in (0.125, 0.875):
+                with patch.object(
+                    torch,
+                    "rand",
+                    side_effect=lambda size, draw=unrelated_draw, **kwargs: torch.full(
+                        size, draw, **kwargs
+                    ),
+                ):
+                    accept = dflash_worker_v2.DFlashWorkerV2._accept_block(
+                        worker,
+                        candidates=torch.tensor([[0, 2]] * 3),
+                        next_token_logits=torch.zeros(6, 3),
+                        sampling_info=sampling_info,
+                        draft_input=SimpleNamespace(
+                            max_top_k=None, uniform_top_k_value=None
+                        ),
+                        prefix_lens=torch.tensor([4, 5, 4]),
+                        bs=3,
+                    )
+                self.assertEqual(accept.tokens.tolist(), [[1, 0], [2, 0], [2, 0]])
+                self.assertEqual(accept.accept_lens.tolist(), [1, 2, 2])
+
+
 @pytest.mark.parametrize("branch", ["selector", "sampled", "cutoff", "triton_failed"])
 def test_accept_commits_the_block_in_one_launch_into_the_accept_ring(
     monkeypatch, branch
@@ -559,7 +642,7 @@ def test_accept_commits_the_block_in_one_launch_into_the_accept_ring(
     inputs = dict(
         candidates=candidates,
         next_token_logits=None,
-        sampling_info=SimpleNamespace(facts=SamplingFacts()),
+        sampling_info=SimpleNamespace(facts=SamplingFacts(), sampling_seeds=None),
         draft_input=SimpleNamespace(max_top_k=4, uniform_top_k_value=None),
         prefix_lens=torch.tensor([100, 200, 300]),
         bs=3,
