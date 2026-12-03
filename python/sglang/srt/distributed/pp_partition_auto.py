@@ -520,8 +520,7 @@ def resolve(
     )
     ref_starts = [sum(reference[:s]) for s in range(pp_size)]
     ref_value = max(
-        search.cost(s, ref_starts[s], reference[s]) * factors[s]
-        for s in range(pp_size)
+        search.cost(s, ref_starts[s], reference[s]) * factors[s] for s in range(pp_size)
     )
     predicted_gain = (ref_value - value) / ref_value if ref_value > 0 else None
     # Check KV separately with the reference's actual largest state-layer count.
@@ -547,7 +546,9 @@ def resolve(
         "reference": list(reference),
         "reference_max_cost": round(ref_value, 3),
         "min_gain": m.min_gain,
-        "predicted_gain": round(predicted_gain, 6) if predicted_gain is not None else None,
+        "predicted_gain": round(predicted_gain, 6)
+        if predicted_gain is not None
+        else None,
         "kept_default": part == reference,
         "split": list(part),
         "split_max_cost": round(value, 3),
