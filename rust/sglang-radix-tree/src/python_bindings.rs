@@ -1726,6 +1726,7 @@ macro_rules! tree_core_methods {
                 cache_salt: Option<String>,
                 request_cache_salt: Option<String>,
                 has_request_cache_salt: bool,
+                rotation_base: Option<i64>,
                 media_boundaries: Vec<(usize, [u8; 32])>,
             ) -> PyResult<InsertResultBinding> {
                 let raw = py_array_to_vec_i64(py, key)?;
@@ -1751,6 +1752,7 @@ macro_rules! tree_core_methods {
                             key,
                             host_value,
                             hash_value,
+                            rotation_base,
                         )
                     })
                     .map_err(tree_core_runtime_error)?;
@@ -1936,6 +1938,28 @@ macro_rules! tree_core_methods {
             fn rotation_base_of(&self, py: Python<'_>, node_id: NodeId) -> PyResult<Option<i64>> {
                 py.detach(|| self.core().rotation_base_of(node_id))
                     .map_err(node_access_error)
+            }
+
+            fn rotation_base_below(
+                &self,
+                py: Python<'_>,
+                node_id: NodeId,
+                extra_key: Option<String>,
+                key: &Bound<'_, PyAny>,
+                cache_salt: Option<String>,
+                media_boundaries: Vec<(usize, [u8; 32])>,
+            ) -> PyResult<Option<i64>> {
+                let raw = py_array_to_vec_i64(py, key)?;
+                validate_media_boundaries(&media_boundaries, raw.len())?;
+                let key = K::key_with_media(Cow::Owned(raw), &media_boundaries).into_owned();
+                py.detach(|| {
+                    self.core().rotation_base_below(
+                        node_id,
+                        KeyNamespaceRef::new(extra_key.as_deref(), cache_salt.as_deref()),
+                        &key,
+                    )
+                })
+                .map_err(node_access_error)
             }
 
             fn rotation_phase_of(&self, py: Python<'_>, node_id: NodeId) -> PyResult<Option<i64>> {
@@ -3238,7 +3262,7 @@ macro_rules! tree_core_binding {
             }
 
             /// Insert a host-side (backuped) tree path descending from the given node.
-            #[pyo3(signature = (node_id, extra_key, key, host_value, hash_value, cache_salt = None, request_cache_salt = None, has_request_cache_salt = false, media_boundaries = Vec::new()))]
+            #[pyo3(signature = (node_id, extra_key, key, host_value, hash_value, cache_salt = None, request_cache_salt = None, has_request_cache_salt = false, rotation_base = None, media_boundaries = Vec::new()))]
             fn insert_host(
                 &self,
                 py: Python<'_>,
@@ -3250,12 +3274,22 @@ macro_rules! tree_core_binding {
                 cache_salt: Option<String>,
                 request_cache_salt: Option<String>,
                 has_request_cache_salt: bool,
+                rotation_base: Option<i64>,
                 media_boundaries: Vec<(usize, [u8; 32])>,
             ) -> PyResult<InsertResultBinding> {
                 catch_native_panic(|| {
                     self.inner.insert_host(
-                        py, node_id, extra_key, key, host_value, hash_value,
-                        cache_salt, request_cache_salt, has_request_cache_salt, media_boundaries,
+                        py,
+                        node_id,
+                        extra_key,
+                        key,
+                        host_value,
+                        hash_value,
+                        cache_salt,
+                        request_cache_salt,
+                        has_request_cache_salt,
+                        rotation_base,
+                        media_boundaries,
                     )
                 })
             }
@@ -3400,6 +3434,21 @@ macro_rules! tree_core_binding {
 
             fn rotation_base_of(&self, py: Python<'_>, node_id: NodeId) -> PyResult<Option<i64>> {
                 catch_native_panic(|| self.inner.rotation_base_of(py, node_id))
+            }
+
+            #[pyo3(signature = (node_id, extra_key, key, cache_salt = None, media_boundaries = Vec::new()))]
+            fn rotation_base_below(
+                &self,
+                py: Python<'_>,
+                node_id: NodeId,
+                extra_key: Option<String>,
+                key: &Bound<'_, PyAny>,
+                cache_salt: Option<String>,
+                media_boundaries: Vec<(usize, [u8; 32])>,
+            ) -> PyResult<Option<i64>> {
+                catch_native_panic(|| {
+                    self.inner.rotation_base_below(py, node_id, extra_key, key, cache_salt, media_boundaries)
+                })
             }
 
             fn rotation_phase_of(&self, py: Python<'_>, node_id: NodeId) -> PyResult<Option<i64>> {

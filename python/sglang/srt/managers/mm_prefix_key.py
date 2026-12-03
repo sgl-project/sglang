@@ -33,12 +33,16 @@ def media_prefix_for_prompt(
     # A processor can yield many patch rows for the same image.
     keys = [item.cache_key for item in mm_items]
     canonical_pads = [_compute_pad_values(key) for key in keys]
-    layout = sorted(
-        (start, end, i)
-        for i, item in enumerate(mm_items)
-        for start, end in item.offsets
-    )
-    for start, end, index in layout:
+    layout = []
+    for i, item in enumerate(mm_items):
+        for offset in item.offsets:
+            if not isinstance(offset, (tuple, list)) or len(offset) != 2:
+                return None
+            start, end = offset
+            if type(start) is not int or type(end) is not int:
+                return None
+            layout.append((start, end, i))
+    for start, end, index in sorted(layout):
         if start < 0 or end < start:
             return None  # no trustworthy position for this item
         if start < cursor:

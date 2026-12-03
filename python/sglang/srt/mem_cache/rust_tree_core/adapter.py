@@ -1133,6 +1133,8 @@ class RustUnifiedTreeCore(UnifiedTreeCoreInterface):
         key: RadixKey,
         host_value: torch.Tensor,
         hash_value: list[str],
+        *,
+        rotation_base: Optional[int] = None,
     ) -> InsertResult:
         # Shared identity marks inheritance;
         # equal-but-distinct salts use the explicit path.
@@ -1151,6 +1153,7 @@ class RustUnifiedTreeCore(UnifiedTreeCoreInterface):
                 key.request_cache_salt if has_request_cache_salt else None
             ),
             has_request_cache_salt=has_request_cache_salt,
+            rotation_base=rotation_base,
             media_boundaries=key.media_identity.slice(0, key._raw_len()).boundaries,
         )
         return InsertResult(
@@ -1343,6 +1346,16 @@ class RustUnifiedTreeCore(UnifiedTreeCoreInterface):
 
     def rotation_base_of(self, node_id: NodeId) -> Optional[int]:
         return self._binding.rotation_base_of(node_id)
+
+    def rotation_base_below(self, node_id: NodeId, key: RadixKey) -> Optional[int]:
+        page = key[: self.page_size]
+        return self._binding.rotation_base_below(
+            node_id,
+            key.extra_key,
+            _radix_key_buffer(page),
+            key.cache_salt,
+            media_boundaries=page.media_identity.boundaries,
+        )
 
     def rotation_phase_of(self, node_id: NodeId) -> Optional[int]:
         return self._binding.rotation_phase_of(node_id)
