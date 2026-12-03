@@ -101,6 +101,11 @@ class _Operation:
     result: object = None
 
 
+# Claim placeholder for a page confirmed on a peer but not copied: the load
+# delivers it from the peer straight into device slots.
+_REMOTE = object()
+
+
 class _SplitLayerGather:
     """Each rank reads 1/tp of a load's pages; every layer is all-gathered.
 
@@ -583,6 +588,7 @@ class KVCRDirectLinker(UnifiedCacheLinker):
         return sorted(valid)
 
     def _release_claims(self, claims):
+        claims = [claim for claim in claims if claim is not _REMOTE]
         if claims:
             released = self._runtime.client.release(claims)
             if len(released) != len(claims) or not all(ok for _, ok in released):
@@ -634,8 +640,14 @@ class KVCRDirectLinker(UnifiedCacheLinker):
         if any(key in claims and claims[key] is None for key in required):
             return False
         owner = _Confirm(claims)
+        policies = {t.name: t.hit_policy for t in prepared}
         for name, window in windows.items():
             pending = [key for key in window if key not in claims]
+            if pending and policies[name] == PoolHitPolicy.ALL_PAGES:
+                # Fetching would copy peer pages into local DRAM before the load;
+                # leave them on the peer. Trailing pools still fetch, which also
+                # checks that the stored state is complete.
+                pending = self._confirm_remote(pending, scope, claims)
             if not pending:
                 continue
             labels = [
@@ -650,6 +662,21 @@ class KVCRDirectLinker(UnifiedCacheLinker):
             self._progress()
             time.sleep(0)
         return all(claims.get(key) is not None for key in required)
+
+    def _confirm_remote(self, keys, scope, claims):
+        """Claim peer-resident keys without copying; return the rest."""
+        local = []
+        statuses = self._runtime.client.query(keys, request_id=scope)
+        for key, (status, tier) in zip(keys, statuses):
+            if (
+                status.value == "FETCHABLE"
+                and tier is not None
+                and tier.value == "REMOTE_G2"
+            ):
+                claims[key] = _REMOTE
+            else:
+                local.append(key)
+        return local
 
     def load(self, rid, transfers):
         prepared = self.layout.prepare(
@@ -676,7 +703,7 @@ class KVCRDirectLinker(UnifiedCacheLinker):
             rid,
             scope,
             prepared,
-            [claim for claim in claims.values() if claim is not None],
+            [claim for claim in claims.values() if claim not in (None, _REMOTE)],
             plan,
             slots or {},
         )

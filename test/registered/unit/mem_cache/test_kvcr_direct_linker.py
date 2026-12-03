@@ -797,6 +797,30 @@ class TestKVCRDirectLinker(CustomTestCase):
         self.linker._call(lambda: None)
         self.assertFalse(self.client.claims)
 
+    def test_peer_pages_confirm_without_copy_and_trailing_pool_still_fetches(self):
+        transfers = self.trailing_transfers()
+        encode = self.linker.layout.encode_key
+        peer = (SimpleNamespace(value="FETCHABLE"), SimpleNamespace(value="REMOTE_G2"))
+        for key in "ab":
+            self.client.status[encode(key, PoolName.KV)] = peer
+        swa_c = encode("c", PoolName.SWA)
+        self.client.status[swa_c] = peer
+        self.client.fetch_data[swa_c] = list(
+            self.linker.layout._labels[PoolName.SWA][0]
+        )
+        self.assertTrue(self.linker.confirm_lookup("a", transfers, 3))
+        fetched = {
+            key for call in self.client.calls if call[1] == "fetch" for key in call[2]
+        }
+        self.assertEqual(fetched, {encode("c", PoolName.KV), swa_c})
+        self.assertEqual(
+            {claim[1] for claim in self.client.claims},
+            {encode("c", PoolName.KV), swa_c},
+        )
+        self.linker.release_request_context(CacheRequestHandle("a", 0))
+        self.linker._call(lambda: None)
+        self.assertFalse(self.client.claims)
+
     def test_trailing_confirmation_rechecks_after_reset(self):
         transfers = self.trailing_transfers()
         key = self.linker.layout.encode_key("c", PoolName.SWA)
