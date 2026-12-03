@@ -90,6 +90,7 @@ from sglang.srt.configs.model_config import (
     is_minimax_sparse,
     is_unlimited_ocr_v2,
 )
+from sglang.srt.constants import GPU_MEMORY_TYPE_KV_CACHE
 from sglang.srt.constrained.grammar_manager import GrammarManager
 from sglang.srt.debug_utils.pr_fix_toggle import maybe_revert_pr_fix
 from sglang.srt.disaggregation import role_switch
@@ -6701,28 +6702,39 @@ class Scheduler(
         """Flush memory pools (e.g., KV cache, Mamba cache) and optionally empty device allocator cache."""
         # After the PP vote, every stage must enter reset on the same iteration.
         if pp_all_idle or self.is_fully_idle(ignore_waiting=self.pause_state.paused):
-            self.cur_batch_for_debug = None
-            self.last_batch = None
-            if self.uocr_runtime is not None:
-                # Before the pool clear, which returns the retained windows' KV.
-                self._abort_uocr_doc_windows(
-                    self.uocr_runtime.reset(),
-                    finished_reason={
-                        "type": "abort",
-                        "status_code": HTTPStatus.SERVICE_UNAVAILABLE,
-                        "message": "The cache was flushed while this document "
-                        "window waited for the previous one.",
-                    },
-                )
-            self.tree_cache.reset()
-            self.req_to_token_pool.clear()
-            self.token_to_kv_pool_allocator.clear()
-            self.req_to_token_pool.reset_aux_cache_allocator()
-            self.grammar_manager.clear()
-            self.metrics_reporter.reset_metrics()
+            updater = getattr(self, "weight_updater", None)
+            memory_saver = getattr(updater, "memory_saver_adapter", None)
+            kv_released = bool(
+                getattr(memory_saver, "enabled", False)
+                and GPU_MEMORY_TYPE_KV_CACHE in getattr(updater, "offload_tags", ())
+            )
+            if not kv_released:
+                self.cur_batch_for_debug = None
+                self.last_batch = None
+                if self.uocr_runtime is not None:
+                    # Before the pool clear, which returns the retained windows' KV.
+                    self._abort_uocr_doc_windows(
+                        self.uocr_runtime.reset(),
+                        finished_reason={
+                            "type": "abort",
+                            "status_code": HTTPStatus.SERVICE_UNAVAILABLE,
+                            "message": "The cache was flushed while this document "
+                            "window waited for the previous one.",
+                        },
+                    )
+                self.tree_cache.reset()
+                self.req_to_token_pool.clear()
+                self.token_to_kv_pool_allocator.clear()
+                self.req_to_token_pool.reset_aux_cache_allocator()
+                self.grammar_manager.clear()
+                self.metrics_reporter.reset_metrics()
 
-            if self.draft_worker:
-                self.draft_worker.clear_cache_pool()
+                if self.draft_worker:
+                    self.draft_worker.clear_cache_pool()
+            elif self.metrics_reporter.is_stats_logging_rank:
+                logger.info(
+                    "Skipping KV pool clear in flush_cache: KV cache memory is released."
+                )
 
             # Encoder outputs depend on the weights; drop them before empty_cache().
             clear_mm_embedding_cache()
@@ -6731,9 +6743,10 @@ class Scheduler(
                 current_platform.empty_cache()
             # Per-DP-group leader logs once: ranks within a DP group are
             # state-synchronous, but DP groups may diverge.
-            if self.metrics_reporter.is_stats_logging_rank:
-                logger.info("Cache flushed successfully!")
-            self.invariant_checker.run(CheckPhase.FLUSH)
+            if not kv_released:
+                if self.metrics_reporter.is_stats_logging_rank:
+                    logger.info("Cache flushed successfully!")
+                self.invariant_checker.run(CheckPhase.FLUSH)
             self.gc_freezer.on_cache_reset()
             success = True
         else:
