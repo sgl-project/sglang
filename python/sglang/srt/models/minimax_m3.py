@@ -404,6 +404,7 @@ class MiniMaxM3MoE(nn.Module):
         prefix: str = "",
     ):
         super().__init__()
+        self.moe_a2a_backend = get_moe_a2a_backend()
         self.tp_size = get_parallel().tp_size
         self.config = config
         self.alt_stream = alt_stream
@@ -506,9 +507,6 @@ class MiniMaxM3MoE(nn.Module):
                 "M3.1 hybrid MoE requires matching attention TP and MoE EP groups"
             )
 
-        if get_moe_a2a_backend().is_deepep():
-            self.top_k = config.num_experts_per_tok
-
         # The finalize kernels never rescale: the routed scaling factor is already
         # in the top-k weights (apply_routed_scaling_factor_on_output).
         self.supports_deferred_finalize = (
@@ -529,9 +527,9 @@ class MiniMaxM3MoE(nn.Module):
         hidden_states: torch.Tensor,
         forward_batch: ForwardBatch,
     ) -> torch.Tensor:
-        if get_moe_a2a_backend().is_megamoe():
+        if self.moe_a2a_backend.is_megamoe():
             return self.forward_mega_moe(hidden_states, forward_batch)
-        if get_moe_a2a_backend().is_deepep() or get_moe_a2a_backend().is_ascend_ops():
+        if self.moe_a2a_backend.is_deepep() or self.moe_a2a_backend.is_ascend_ops():
             return self.forward_deepep(hidden_states, forward_batch)
         else:
             return self.forward_normal(hidden_states)

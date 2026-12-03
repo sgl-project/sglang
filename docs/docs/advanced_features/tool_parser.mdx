@@ -44,7 +44,7 @@ This guide demonstrates how to use SGLang’s [Function calling](https://platfor
     </tr>
     <tr>
       <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}>`ernie55`</td>
-      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>ERNIE-5.5-Flash (`baidu/ERNIE-5.5-Flash`, coming soon)</td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>ERNIE-5.5-Flash (`baidu/ERNIE-5.5-Flash-Preview`)</td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}>Tool calls are emitted as `<ernie:tool_call><invoke name="..."><parameter name="...">...</parameter></invoke></ernie:tool_call>`.</td>
     </tr>
     <tr>
@@ -76,6 +76,11 @@ This guide demonstrates how to use SGLang’s [Function calling](https://platfor
       <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}>`llama4`</td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>Llama 4 (e.g. `meta-llama/Llama-4-Scout-17B-16E-Instruct`)</td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}></td>
+    </tr>
+    <tr>
+      <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}>`minicpm5`</td>
+      <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.05)"}}>MiniCPM5 models with XML tool calls (e.g., `openbmb/MiniCPM5-2B`)</td>
+      <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}>Parses `<function>` and `<param>` tags and recovers missing parameter closing tags in complete function blocks.</td>
     </tr>
     <tr>
       <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}>`mistral`</td>
@@ -111,6 +116,12 @@ This guide demonstrates how to use SGLang’s [Function calling](https://platfor
 </table>
 
 
+
+### MiniCPM5 Responses tools
+
+For MiniCPM5-15B-A2.5B (`model_type` is `minicpm5_moe`), launch with `--tool-call-parser minicpm5` to use namespace and custom tools with `/v1/responses`. Responses and streaming events use the public tool names.
+
+To reuse tools found by client-side search, include the `tool_search_output` items in `input`. You can also continue a stored response with `previous_response_id` when the server is launched with `--enable-response-store`. SGLang collects new members from repeated searches in the same namespace. Tool definitions you supply in `tools` take precedence over matching search results.
 
 ## OpenAI Compatible API
 

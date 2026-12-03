@@ -29,8 +29,9 @@ from sglang.srt.managers.io_struct import (
     ContinueGenerationReqInput,
     PauseGenerationReqInput,
 )
+from sglang.srt.managers.req import Req
 from sglang.srt.managers.req_types import FINISH_ABORT, FINISH_LENGTH
-from sglang.srt.managers.schedule_batch import Req, ScheduleBatch
+from sglang.srt.managers.schedule_batch import ScheduleBatch
 from sglang.srt.managers.scheduler import Scheduler
 from sglang.srt.managers.scheduler_components.deferred_responses import (
     DeferredResponses,
@@ -57,7 +58,7 @@ from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.runtime_context import get_context, publish, reset_context
 from sglang.srt.sampling.sampling_params import SamplingParams
 from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
-from sglang.test.scheduler_test_utils import idle_penalty_status_pool
+from sglang.test.scheduler_test_utils import idle_sampling_params_pool
 
 register_cpu_ci(est_time=12, suite="base-a-test-cpu")
 register_cpu_ci(est_time=8, suite="extra-test-cpu-intel")
@@ -104,11 +105,16 @@ class TestSchedulerPauseGeneration(CustomTestCase):
         publish(ServerArgs(model_path="dummy"), role="test")
         self.addCleanup(reset_context)
 
+    def _publish_overlap(self, overlap: bool) -> None:
+        self.enterContext(
+            get_context().override_server_args(disable_overlap_schedule=not overlap)
+        )
+
     def _new_scheduler(self) -> Scheduler:
         scheduler = Scheduler.__new__(Scheduler)
         scheduler.pause_state = PauseState()
-        scheduler.enable_overlap = False
         scheduler.enable_skip_finishing_decode = False
+        self._publish_overlap(False)
         scheduler.enable_overlap_mlx = False
         scheduler.last_batch = None
         scheduler.cur_batch_for_debug = None
@@ -159,7 +165,7 @@ class TestSchedulerPauseGeneration(CustomTestCase):
         scheduler.beam_coordinator = MagicMock()
         scheduler.output_streamer = MagicMock()
         scheduler.send_abort_output = MagicMock()
-        scheduler.penalty_status_pool = idle_penalty_status_pool()
+        scheduler.sampling_params_pool = idle_sampling_params_pool()
         scheduler.init_request_retirer()
         return scheduler
 
@@ -307,7 +313,7 @@ class TestSchedulerPauseGeneration(CustomTestCase):
         # Records the pause time busy accounting sees, up to `now`, while the held
         # result drains.
         seen = []
-        scheduler.enable_overlap = True
+        self._publish_overlap(True)
         scheduler.last_batch = MagicMock()
         scheduler.result_queue = deque([(MagicMock(), MagicMock())])
         scheduler.process_batch_result = lambda batch, result: seen.append(
@@ -353,7 +359,7 @@ class TestSchedulerPauseGeneration(CustomTestCase):
         original_cur_batch = scheduler.cur_batch_for_debug
         original_chunked_req = scheduler.chunked_req
 
-        scheduler.enable_overlap = True
+        self._publish_overlap(True)
         scheduler.last_batch.forward_mode.is_extend.return_value = True
         scheduler.result_queue = deque([(MagicMock(), MagicMock())])
 
@@ -396,6 +402,7 @@ class TestSchedulerPauseGeneration(CustomTestCase):
         scheduler.enable_unified_cache_external_linker = False
         scheduler.draft_worker = None
         scheduler.request_receiver = object.__new__(SchedulerRequestReceiver)
+        object.__setattr__(scheduler.request_receiver, "input_blocker", None)
         scheduler.deferred_responses = DeferredResponses(
             disaggregation_mode=DisaggregationMode.NULL,
             output_streamer=None,
@@ -499,7 +506,7 @@ class TestSchedulerPauseGeneration(CustomTestCase):
         scheduler.hisparse_coordinator.ack_staging_queue = IndexedReqList(
             ListKind.HISPARSE_STAGING
         )
-        scheduler.penalty_status_pool = idle_penalty_status_pool()
+        scheduler.sampling_params_pool = idle_sampling_params_pool()
         scheduler.init_request_retirer()
         last_req = self._make_req("last")
         last_req.kv.req_pool_idx = 0
@@ -548,7 +555,7 @@ class TestSchedulerPauseGeneration(CustomTestCase):
             req.hisparse_staging = True
             move([HiSparseAct(None, MagicMock(), req)], coordinator.ack_staging_queue)
         scheduler.hisparse_coordinator = coordinator
-        scheduler.penalty_status_pool = idle_penalty_status_pool()
+        scheduler.sampling_params_pool = idle_sampling_params_pool()
         scheduler.init_request_retirer()
         scheduler.running_batch = ScheduleBatch(reqs=[], batch_is_full=True)
         prefill = self._make_batch(
@@ -626,7 +633,7 @@ class TestSchedulerPauseGeneration(CustomTestCase):
     def test_retract_drain_happens_once_before_release(self):
         """retract with overlap drains the result_queue once before releasing reqs."""
         scheduler = self._new_scheduler()
-        scheduler.enable_overlap = True
+        self._publish_overlap(True)
         last_req = self._make_req("last")
         scheduler.running_batch = ScheduleBatch(reqs=[])
         scheduler.last_batch = self._make_batch(
@@ -682,7 +689,7 @@ class TestSchedulerPauseGeneration(CustomTestCase):
         ):
             with self.subTest(mode=mode):
                 scheduler = self._new_scheduler()
-                scheduler.enable_overlap = True
+                self._publish_overlap(True)
                 scheduler.disaggregation_mode = mode
                 batch = ScheduleBatch(reqs=[], forward_mode=ForwardMode.EXTEND)
                 result = SimpleNamespace(delay_sample_func=None)
@@ -889,6 +896,32 @@ class TestSchedulerPauseGeneration(CustomTestCase):
         scheduler.disagg_decode_prealloc_queue.enqueue_held_rebootstrap.assert_called_once_with()
         self.assertFalse(scheduler.pause_state.paused)
 
+    def test_continue_generation_empties_the_cache_of_the_platform_in_use(self):
+        """torch_empty_cache must release the device cache through the platform;
+        calling CUDA directly frees nothing on NPU, XPU or MPS."""
+
+        class _Platform:
+            empty_cache_calls = 0
+
+            def empty_cache(self):
+                self.empty_cache_calls += 1
+
+        scheduler = self._new_scheduler()
+        scheduler.pause_state.pause()
+        platform = _Platform()
+        with patch("sglang.srt.managers.scheduler.current_platform", platform):
+            scheduler.continue_generation(
+                ContinueGenerationReqInput(torch_empty_cache=True)
+            )
+            self.assertEqual(platform.empty_cache_calls, 1)
+            scheduler.pause_state.pause()
+            scheduler.continue_generation(
+                ContinueGenerationReqInput(torch_empty_cache=False)
+            )
+
+        self.assertEqual(platform.empty_cache_calls, 1)
+        self.assertFalse(scheduler.pause_state.paused)
+
     def test_pd_decode_abort_finishes_a_held_rebootstrap(self):
         scheduler = self._new_scheduler()
         scheduler.disaggregation_mode = DisaggregationMode.DECODE
@@ -910,7 +943,7 @@ class TestSchedulerPauseGeneration(CustomTestCase):
         scheduler.grammar_manager = MagicMock()
         scheduler.send_abort_output = MagicMock()
         scheduler.beam_coordinator = MagicMock()
-        scheduler.penalty_status_pool = idle_penalty_status_pool()
+        scheduler.sampling_params_pool = idle_sampling_params_pool()
         scheduler.init_request_retirer()
         scheduler.enable_continuous_input_polling = False
         scheduler.pause_state = PauseState()
@@ -939,7 +972,7 @@ class TestSchedulerPauseGeneration(CustomTestCase):
         scheduler = self._new_scheduler()
         scheduler.send_abort_output = MagicMock()
         scheduler.beam_coordinator = MagicMock()
-        scheduler.penalty_status_pool = idle_penalty_status_pool()
+        scheduler.sampling_params_pool = idle_sampling_params_pool()
         scheduler.init_request_retirer()
         prealloc_queue = DecodePreallocQueue.__new__(DecodePreallocQueue)
         prealloc_queue.scheduler = scheduler
@@ -980,7 +1013,7 @@ class TestSchedulerPauseGeneration(CustomTestCase):
         scheduler.mbs = [mb_a, mb_b]
         scheduler.last_mbs = [mb_a, None]
         scheduler.mb_metadata = [None, None]
-        scheduler.pp_group = SimpleNamespace(is_last_rank=True)
+        scheduler.pp_group = SimpleNamespace(is_first_rank=False, is_last_rank=True)
         # A pause, then a later input, arrive while b is in flight.
         pause = PauseGenerationReqInput(mode="retract")
         later = MagicMock()

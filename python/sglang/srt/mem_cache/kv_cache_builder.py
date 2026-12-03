@@ -19,6 +19,7 @@ class KVCacheBuildResult:
     full_tokens_per_layer: Optional[int]
     swa_tokens_per_layer: Optional[int]
     req_to_token_pool: object
+    sampling_params_pool: object
     token_to_kv_pool_allocator: object
     disable_radix_cache: bool
     tree_cache: object
@@ -47,10 +48,13 @@ from sglang.srt.mem_cache.kv.alloc.id_space import IdSpaceKind
 from sglang.srt.mem_cache.kv.memory.views import MHAKVView, MLAKVView
 from sglang.srt.mem_cache.memory_pool import MHATokenToKVPool
 from sglang.srt.mem_cache.pool_host.base import (
-    _WRITE_BACK_STAGING_PAGE_CHUNK,
+    fixed_host_token_capacity,
     prepare_page_unified_write_back_staging,
 )
-from sglang.srt.mem_cache.pool_host.mha import prepare_mha_write_back_staging
+from sglang.srt.mem_cache.pool_host.mha import (
+    mha_bytes_per_token,
+    prepare_mha_write_back_staging,
+)
 from sglang.srt.mem_cache.pool_host.page_unified import resolve_kv_host_geometry
 from sglang.srt.mem_cache.registry import TreeCacheBuildContext, create_tree_cache
 from sglang.srt.mem_cache.static_kv_storage import kv_storage_of
@@ -104,10 +108,13 @@ def prepare_hicache_staging(
                 is_mla and memory.hicache_mem_layout != "page_unified"
             ):
                 return
-            # Ratio-based host pools can only shrink with post-capture KV sizing.
+            # Bound the scratch by the host pool's pages, an upper bound here:
+            # ratio-based host pools can only shrink with post-capture KV
+            # sizing, and a --hicache-size share is at most the whole size.
             # Sidecars instead inherit their target host pool's capacity.
-            page_capacity = _WRITE_BACK_STAGING_PAGE_CHUNK
-            if memory.hicache_size <= 0 and not sidecar:
+            info = pool.get_device_pool_infos()[0].buffer_info
+            page_capacity = None
+            if not sidecar and memory.hicache_size <= 0:
                 capacity_tokens = (
                     pool.size
                     if pool.host_capacity_tokens is None
@@ -116,7 +123,17 @@ def prepare_hicache_staging(
                 page_capacity = (
                     int(capacity_tokens * memory.hicache_ratio) // page_size + 1
                 )
-            info = pool.get_device_pool_infos()[0].buffer_info
+            elif not sidecar and not is_mla:
+                # MHA host pools store at least these bytes per token (scale
+                # buffers add to them), so they hold at most this many pages.
+                size_per_token = mha_bytes_per_token(
+                    info, pool.layer_num + len(packed_drafts)
+                )
+                page_capacity = (
+                    fixed_host_token_capacity(memory.hicache_size, size_per_token)
+                    // page_size
+                    + 1
+                )
             if memory.hicache_mem_layout == "page_unified":
                 geometry = resolve_kv_host_geometry(
                     pool,
@@ -191,8 +208,6 @@ def maybe_register_hicache_draft(
     if draft_plan.mode != HiCacheDraftMode.SIDECAR:
         return
 
-    from sglang.srt.mem_cache.unified_radix_cache import UnifiedRadixCache
-
     if not isinstance(tree_cache, UnifiedRadixCache):
         raise NotImplementedError("HiCache draft pools require UnifiedRadixCache.")
 
@@ -215,7 +230,7 @@ BACKUP_ONLY_HICACHE_RATIO = 0.2
 
 def decode_retraction_max_tokens(req_to_token_pool, kv_cache) -> int:
     return ceil_align(
-        min(req_to_token_pool.max_context_len - 1, kv_cache.size), kv_cache.page_size
+        min(req_to_token_pool.row_width - 1, kv_cache.size), kv_cache.page_size
     )
 
 
@@ -310,7 +325,7 @@ def resolve_decode_retraction_backup(*, tp_worker: BaseTpWorker) -> str:
         if backend == "host_pool" and not memory.enable_hierarchical_cache:
             ratio = BACKUP_ONLY_HICACHE_RATIO
             if memory.hicache_size == 0:
-                req_pool, allocator = tp_worker.get_memory_pool()
+                req_pool, allocator, _ = tp_worker.get_memory_pool()
                 kv_pool = allocator.get_kvcache()
                 min_tokens = decode_retraction_max_tokens(req_pool, kv_pool)
                 if disagg.disaggregation_decode_host_receive_threshold < 1:
@@ -360,7 +375,7 @@ def validate_decode_radix_cache(
             "requires the unified KV layout "
             "(SGLANG_HACK_FLASHMLA_BACKEND=unified_kv_triton)."
         )
-    if getattr(model_config, "is_hybrid_swa_compress", False):
+    if model_config.is_hybrid_swa_compress:
         raise ValueError(
             "--disaggregation-decode-enable-radix-cache does not support "
             "SWA-compress models (e.g. Gemma4 / MiMo-V2) yet."
@@ -406,7 +421,9 @@ def build_kv_cache(
             tp_worker.get_tokens_per_layer_info()
         )
 
-    req_to_token_pool, token_to_kv_pool_allocator = tp_worker.get_memory_pool()
+    req_to_token_pool, token_to_kv_pool_allocator, sampling_params_pool = (
+        tp_worker.get_memory_pool()
+    )
     # The tail a running request keeps of each window, which the prefix tree,
     # PD peers and admission read from the storage alone.
     kv_storage_of(req_to_token_pool, token_to_kv_pool_allocator).bind_window_retention(
@@ -550,6 +567,7 @@ def build_kv_cache(
         full_tokens_per_layer=full_tokens_per_layer,
         swa_tokens_per_layer=swa_tokens_per_layer,
         req_to_token_pool=req_to_token_pool,
+        sampling_params_pool=sampling_params_pool,
         token_to_kv_pool_allocator=token_to_kv_pool_allocator,
         disable_radix_cache=disable_radix_cache,
         tree_cache=tree_cache,

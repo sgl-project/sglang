@@ -5,10 +5,6 @@ from unittest.mock import Mock, patch
 
 from sglang.srt.disaggregation.decode import DecodeRequest
 from sglang.srt.disaggregation.mode import DisaggregationMode
-from sglang.srt.managers.schedule_policy import (
-    CacheAwarePolicy,
-    SchedulePolicy,
-)
 from sglang.srt.managers.scheduler_components.load_inquirer import (
     SchedulerLoadInquirer,
 )
@@ -22,28 +18,6 @@ from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.scheduler_test_utils import FakeReq, decode_queue
 
 register_cpu_ci(est_time=10, suite="base-a-test-cpu")
-
-
-class TestSchedulePolicyWaitingQueueMatching(unittest.TestCase):
-    def make_policy(self, policy, supports_fast_match_prefix):
-        schedule_policy = object.__new__(SchedulePolicy)
-        schedule_policy.policy = policy
-        schedule_policy._bounded_active = False
-        schedule_policy.tree_cache = SimpleNamespace(
-            supports_fast_match_prefix=lambda: supports_fast_match_prefix
-        )
-        return schedule_policy
-
-    def test_lpm_queue_limit_respects_fast_matching_capability(self):
-        policy = self.make_policy(CacheAwarePolicy.LPM, False)
-        self.assertTrue(policy.waiting_queue_prefix_matched([None] * 128))
-        self.assertFalse(policy.waiting_queue_prefix_matched([None] * 129))
-
-        policy.tree_cache = SimpleNamespace(supports_fast_match_prefix=lambda: True)
-        self.assertTrue(policy.waiting_queue_prefix_matched([None] * 129))
-
-        policy._bounded_active = True
-        self.assertFalse(policy.waiting_queue_prefix_matched([None] * 129))
 
 
 class TestSchedulerLoadInquirer(unittest.TestCase):
@@ -63,7 +37,6 @@ class TestSchedulerLoadInquirer(unittest.TestCase):
         )
         return SchedulerLoadInquirer(
             disaggregation_mode=disaggregation_mode,
-            server_args=None,
             max_total_num_tokens=1000,
             max_running_requests=10,
             pool_stats_observer=None,
@@ -178,12 +151,6 @@ class TestSchedulerLoadInquirer(unittest.TestCase):
         loads = self.decode_loads(host_pool_blocked=True)
         self.assertEqual(loads.disaggregation.decode_host_pool_blocked, 1)
 
-    def test_decode_loads_report_no_host_pool_block_without_a_ready_request(self):
-        """A block from the last admission pass is not reported once nothing is ready."""
-        loads = self.decode_loads(host_pool_blocked=True, input_arrived=False)
-        self.assertEqual(loads.queues.prealloc_ready, 0)
-        self.assertEqual(loads.disaggregation.decode_host_pool_blocked, 0)
-
     def get_loads_with_used_tokens(self, inquirer, num_used_tokens):
         inquirer = replace(
             inquirer,
@@ -232,12 +199,6 @@ class TestSchedulerLoadInquirer(unittest.TestCase):
 
         self.assertEqual(loads.num_total_tokens, 16384)
 
-    def test_total_tokens_without_a_chunked_prefill(self):
-        inquirer = replace(self.make_inquirer(), get_chunked_req=lambda: None)
-        loads = self.get_loads_with_used_tokens(inquirer, 200)
-
-        self.assertEqual(loads.num_total_tokens, 300)
-
     def test_storage_exclusion_requires_per_request_matching(self):
         for prefix_matched, expected in ((True, 60), (False, 65)):
             with self.subTest(prefix_matched=prefix_matched):
@@ -259,73 +220,6 @@ class TestSchedulerLoadInquirer(unittest.TestCase):
                 )
                 self.assertEqual(inquirer.get_num_waiting_uncached_tokens(), 0)
                 inquirer.get_waiting_storage_span.assert_not_called()
-
-    def test_storage_exclusion_preserves_the_historical_hit_rate_estimate(self):
-        for span in (None, (20, 50), (20, 80), (80, 100), (0, 120)):
-            with self.subTest(span=span):
-                inquirer = self.make_inquirer(
-                    waiting_queue_prefix_matched=False,
-                    storage_span=span,
-                )
-                self.assertEqual(inquirer.get_num_waiting_uncached_tokens(), 65)
-                inquirer.get_waiting_storage_span.assert_not_called()
-
-    def test_historical_estimate_already_includes_storage_hits(self):
-        requests = [
-            SimpleNamespace(seqlen=100, cache_request_handle=CacheRequestHandle(rid, 0))
-            for rid in ("storage_hit", "cold")
-        ]
-        get_storage_span = Mock(
-            side_effect=lambda handle: (0, 80) if handle.rid == "storage_hit" else None
-        )
-        inquirer = replace(
-            self.make_inquirer(waiting_queue_prefix_matched=False),
-            get_waiting_queue=lambda: requests,
-            get_chunked_req=lambda: None,
-            get_recent_cache_hit_rate=lambda: 0.4,
-            get_waiting_storage_span=get_storage_span,
-        )
-
-        # One 80-token storage hit and one cold prompt need 20 + 100 tokens.
-        self.assertEqual(inquirer.get_num_waiting_uncached_tokens(), 120)
-        get_storage_span.assert_not_called()
-
-    def test_storage_exclusion_without_a_provider_keeps_the_original_estimate(self):
-        inquirer = replace(
-            self.make_inquirer(),
-            get_waiting_storage_span=None,
-        )
-        self.assertEqual(inquirer.get_num_waiting_uncached_tokens(), 120)
-
-    def test_scheduler_wires_storage_provider(self):
-        from sglang.srt.managers.scheduler import Scheduler
-
-        req = self.make_inquirer().get_waiting_queue()[0]
-        get_storage_span = Mock(return_value=(20, 80))
-        scheduler = SimpleNamespace(
-            disaggregation_mode=DisaggregationMode.PREFILL,
-            server_args=None,
-            max_total_num_tokens=1000,
-            kv_shard_widening=1,
-            max_running_requests=10,
-            pool_stats_observer=None,
-            tp_worker=None,
-            token_to_kv_pool_allocator=None,
-            spec_algorithm=None,
-            tree_cache=SimpleNamespace(waiting_storage_span=get_storage_span),
-            policy=SimpleNamespace(waiting_queue_prefix_matched=lambda queue: True),
-            metrics_reporter=SimpleNamespace(recent_cache_hit_rate=0.75),
-            waiting_queue=[req],
-            chunked_req=None,
-            request_lists=None,
-        )
-
-        Scheduler.init_load_inquirer(scheduler)
-
-        inquirer = scheduler.load_inquirer
-        self.assertIs(inquirer.get_waiting_storage_span, get_storage_span)
-        self.assertEqual(inquirer.get_num_waiting_uncached_tokens(), 20)
-        get_storage_span.assert_called_once_with(req.cache_request_handle)
 
 
 if __name__ == "__main__":

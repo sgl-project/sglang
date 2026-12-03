@@ -1,9 +1,20 @@
 from __future__ import annotations
 
+import contextlib
+import functools
 import gc
 import logging
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, Any, Callable, List, Optional, Tuple, Union
+from typing import (
+    TYPE_CHECKING,
+    Any,
+    Callable,
+    ContextManager,
+    List,
+    Optional,
+    Tuple,
+    Union,
+)
 
 import msgspec
 import torch
@@ -95,6 +106,17 @@ def _direct_weight_update_error(model: torch.nn.Module) -> Optional[str]:
     return None
 
 
+def _in_weight_scope(method):
+    """Run a weight-changing operation in the updater's ``weight_scope``."""
+
+    @functools.wraps(method)
+    def wrapper(self, *args, **kwargs):
+        with self.weight_scope():
+            return method(self, *args, **kwargs)
+
+    return wrapper
+
+
 def _combine_tp_results(success: bool, message: str) -> tuple[bool, str]:
     """All-gather each TP rank's result; succeed only if every rank did."""
     results = [(success, message)]
@@ -120,9 +142,13 @@ class WeightUpdater:
     update_model_fields: Callable[..., None]
     recapture_cuda_graph: Callable[[], None]
     get_model_runner: Callable[[], ModelRunner]
+    # Entered around every operation that loads or post-processes weights: the
+    # owning runner's model scope (its MoE choices included); none without one.
+    weight_scope: Callable[[], ContextManager[None]] = contextlib.nullcontext
     _model_update_group: dict = field(default_factory=dict)
     _modelexpress: _ModelExpressClient = field(default_factory=_ModelExpressClient)
 
+    @_in_weight_scope
     def update_weights_from_modelexpress(self, weight_version: str) -> tuple[bool, str]:
         """Stage one version on every TP rank, then install it only if all staged it."""
         generator = staged = None
@@ -283,6 +309,7 @@ class WeightUpdater:
             return str(e)
         return _unsupported_derived_weight_cache_error(self.get_model())
 
+    @_in_weight_scope
     def update_weights_from_disk(
         self: WeightUpdater,
         model_path: str,
@@ -433,6 +460,7 @@ class WeightUpdater:
         )
         return bucket.reconstruct_tensors()
 
+    @_in_weight_scope
     def begin_weight_update(self: WeightUpdater) -> None:
         model = self.get_model()
         DefaultModelLoader.restore_weights_before_loading(
@@ -442,6 +470,7 @@ class WeightUpdater:
         # half that would otherwise pair with this session's other half.
         _discard_pending_weight_halves(model)
 
+    @_in_weight_scope
     def end_weight_update(self: WeightUpdater, *, run_post_load: bool) -> Optional[str]:
         """Finish the session; return why the update is incomplete, or None."""
         model = self.get_model()
@@ -450,6 +479,7 @@ class WeightUpdater:
         DefaultModelLoader.postprocess_weights(model, torch.device(self.device))
         return _unpaired_weight_halves_error(model)
 
+    @_in_weight_scope
     def load_weights_from_distributed(
         self: WeightUpdater, named_tensors: List[Tuple[str, torch.Tensor]]
     ) -> Tuple[bool, str]:
@@ -469,6 +499,7 @@ class WeightUpdater:
             return False, error_msg
         return True, "Succeeded to update parameter online."
 
+    @_in_weight_scope
     def update_weights_from_tensor(
         self: WeightUpdater,
         named_tensors: List[Tuple[str, Union[torch.Tensor, LocalSerializedTensor]]],
@@ -492,12 +523,23 @@ class WeightUpdater:
         device_module = torch.get_device_module(self.device)
         infered_device = device_module.current_device()
 
-        # The payload lists one entry per deployment TP rank. An
-        # attention-owning draft records its narrowed rank at init, so read the
-        # deployment rank here, on the scheduler thread outside any draft scope.
-        tp_rank = get_parallel().tp_rank
+        # The payload lists one entry per engine rank. An attention-owning
+        # draft records its narrowed rank at init, so read the deployment rank
+        # here, on the scheduler thread outside any draft scope.
+        parallel = get_parallel()
+        copies = parallel.tp_size * parallel.pp_size
+        for name, tensor in named_tensors:
+            if (
+                isinstance(tensor, LocalSerializedTensor)
+                and len(tensor.values) != copies
+            ):
+                return False, (
+                    f"{name}: expected one serialized copy per engine rank "
+                    f"({copies}), got {len(tensor.values)}"
+                )
+        rank = _engine_rank()
         named_tensors = [
-            (name, _unwrap_tensor(tensor, tp_rank=tp_rank, device=infered_device))
+            (name, _unwrap_tensor(tensor, rank=rank, device=infered_device))
             for name, tensor in named_tensors
         ]
         if load_format == "direct":
@@ -543,6 +585,7 @@ class WeightUpdater:
 
         return True, "Success"
 
+    @_in_weight_scope
     def update_weights_from_ipc(self: WeightUpdater, recv_req):
         """Update weights from IPC for checkpoint-engine integration."""
         self._assert_weight_cache_inactive("update_weights_from_ipc")
@@ -603,9 +646,14 @@ def _model_load_weights_direct(model, named_tensors: List[Tuple[str, torch.Tenso
         default_weight_loader(params_dict[name], tensor)
 
 
-def _unwrap_tensor(tensor, tp_rank, device):
+def _engine_rank():
+    parallel = get_parallel()
+    return parallel.tp_size * parallel.pp_rank + parallel.tp_rank
+
+
+def _unwrap_tensor(tensor, rank, device):
     if isinstance(tensor, LocalSerializedTensor):
-        tensor = tensor.get(tp_rank)
+        tensor = tensor.get(rank)
     return tensor.to(device)
 
 
@@ -613,10 +661,10 @@ def unwrap_local_serialized_tensors(named_tensors, device: str):
     if not any(isinstance(t, LocalSerializedTensor) for _, t in named_tensors):
         return named_tensors
     monkey_patch_torch_reductions()
-    tp_rank = get_parallel().tp_rank
+    rank = _engine_rank()
     current_device = torch.get_device_module(device).current_device()
     return [
-        (name, _unwrap_tensor(tensor, tp_rank=tp_rank, device=current_device))
+        (name, _unwrap_tensor(tensor, rank=rank, device=current_device))
         for name, tensor in named_tensors
     ]
 
@@ -624,7 +672,8 @@ def unwrap_local_serialized_tensors(named_tensors, device: str):
 @dataclass
 class LocalSerializedTensor:
     """torch.Tensor that gets serialized by MultiprocessingSerializer (which only serializes a pointer and not the data).
-    The i-th element in the list corresponds to i-th rank's GPU."""
+    The i-th element in the list is the copy for engine rank i
+    (tp_size * pp_rank + tp_rank)."""
 
     values: List[bytes]
 

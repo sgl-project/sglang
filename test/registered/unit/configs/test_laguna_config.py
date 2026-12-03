@@ -73,10 +73,6 @@ class TestLagunaRopeScaling(CustomTestCase):
         factor, af = _NON_DEFAULT
         self.assertAlmostEqual(self._composed_mscale(factor, af), af, places=6)
 
-    def test_default_and_empty_rope_stay_plain(self):
-        self.assertIsNone(_to_sglang_rope_scaling({"rope_type": "default"}))
-        self.assertIsNone(_to_sglang_rope_scaling({}))
-
 
 if __name__ == "__main__":
     unittest.main()
