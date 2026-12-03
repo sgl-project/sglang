@@ -368,6 +368,7 @@ from sglang.srt.mem_cache.kv.alloc.forward_steps import (
 )
 from sglang.srt.mem_cache.kv_weight_version_tracker import KvWeightVersionTracker
 from sglang.srt.mem_cache.static_kv_storage import StaticPoolShape, kv_storage_of
+from sglang.srt.mem_cache.unified_radix_cache import UnifiedRadixCache
 from sglang.srt.model_executor.forward_batch_info import PPProxyTensors
 from sglang.srt.model_executor.runner_utils.pool import prewarm_graph_pool_borrow
 from sglang.srt.model_loader.utils import get_resolved_model_impl
@@ -580,9 +581,6 @@ class Scheduler(
         self.enable_lora = get_lora().enable_lora
         self.enable_lora_overlap_loading = get_lora().enable_lora_overlap_loading
         self.max_loras_per_batch = get_lora().max_loras_per_batch
-        self.enable_overlap = (
-            not get_schedule().disable_overlap_schedule and not use_mlx()
-        )
         self.enable_overlap_mlx = (
             not get_schedule().disable_overlap_schedule and use_mlx()
         )
@@ -695,6 +693,7 @@ class Scheduler(
         )
         self.disable_radix_cache = result.disable_radix_cache
         self.tree_cache = result.tree_cache
+        self.mm_prefix_page_size = self._mm_cache_proof_page_size()
         if self.enable_hierarchical_cache:
             cache_controller = self.tree_cache.cache_controller
             if cache_controller is not None:
@@ -706,7 +705,9 @@ class Scheduler(
                 )
                 # Overlap only: under PP a Mamba no_buffer state copy can still
                 # write a freed slot on the current stream.
-                cache_controller.forward_on_fence_stream = self.enable_overlap
+                cache_controller.forward_on_fence_stream = (
+                    get_schedule().launches_before_result
+                )
         self.emit_metrics_constants()
         self.maybe_init_hccl_dp_prewarm()
 
@@ -1128,7 +1129,7 @@ class Scheduler(
             nccl_port=self.nccl_port,
             sampling_barrier=(
                 self._sampling_barrier
-                if self.enable_overlap
+                if get_schedule().launches_before_result
                 and (
                     self.spec_algorithm.is_none()
                     or self.spec_algorithm.supports_sampling_barrier()
@@ -1858,17 +1859,11 @@ class Scheduler(
                 scheduler=self,
             )
 
-    @property
-    def runs_ahead_of_forward(self) -> bool:
-        """An earlier forward may still run while the next batch is built
-        (overlap, PP); MLX's own overlap loop is not covered."""
-        return self.enable_overlap or get_parallel().pp_size > 1
-
     def init_streams(self, model_runner) -> None:
         # A scheduler that runs ahead of forwards gets its own stream so its
         # work does not queue behind them; otherwise both share one stream.
         self.forward_stream = model_runner.forward_stream
-        if self.runs_ahead_of_forward:
+        if get_schedule().runs_ahead_of_forwards:
             self.schedule_stream = torch.get_device_module(model_runner.device).Stream(
                 priority=envs.SGLANG_PLB_STREAM_PRIORITY.get()
             )
@@ -1916,7 +1911,7 @@ class Scheduler(
         self._confidence_budget_prepare = None
         if (
             needs_confidence_relay
-            and self.enable_overlap
+            and get_schedule().launches_before_result
             and self.draft_worker is not None
         ):
             self._confidence_budget_prepare = (
@@ -1951,7 +1946,7 @@ class Scheduler(
             self.copy_stream
         )
 
-        if not self.enable_overlap:
+        if not get_schedule().launches_before_result:
             return
 
         # Under NVIDIA Confidential Computing (CC) the per-step D2H result readback is
@@ -2877,7 +2872,6 @@ class Scheduler(
         self.uocr_runtime = UocrSchedulerRuntime(
             tree_cache=self.tree_cache,
             crop_transfer=runner.model.crop_transfer,
-            enable_overlap=self.enable_overlap,
             attn_backend=runner.attn_backend,
             early_embeddings=runner.model.early_embeddings,
             device=torch.device(runner.device),
@@ -2922,7 +2916,6 @@ class Scheduler(
             tree_cache=self.tree_cache,
             offload_tags=self.weight_updater.offload_tags,
             model_config=self.model_config,
-            enable_overlap=self.enable_overlap,
             spec_algorithm=self.spec_algorithm,
             get_require_mlp_sync=lambda: self.require_mlp_sync,
             get_shutting_down=lambda: self.gracefully_exit,
@@ -3408,6 +3401,36 @@ class Scheduler(
             raise _MultimodalInputProcessingError(result.error)
         return result.inputs
 
+    def _mm_cache_proof_page_size(self) -> int:
+        """Only opt in where both reads and writes use the same local whole-page key."""
+        if (
+            self.model_config.hf_config.architectures
+            != ["Qwen2_5_VLForConditionalGeneration"]
+            or get_resolved_model_impl(self.model_config) != ModelImpl.SGLANG
+        ):
+            return 0
+        tree = self.tree_cache
+        if (
+            type(tree) is not UnifiedRadixCache  # storage adapters may subclass it
+            or tree.disable
+            or tree.cache_controller is not None
+            or tree.linker is not None
+            or tree.is_swa_enabled
+            or tree.is_mamba_enabled
+            or tree.enable_session_radix_cache
+        ):
+            return 0
+        if (
+            get_observability().kv_events_config
+            or not self.spec_algorithm.is_none()
+            or get_disagg().disaggregation_mode != DisaggregationMode.NULL.value
+            or get_disagg().enable_pd_role_switch
+            or get_disagg().language_only
+            or get_parallel().attn_cp_size != 1
+        ):
+            return 0
+        return tree.page_size
+
     def _get_multimodal_inputs(self, mm_inputs):
         if isinstance(mm_inputs, MMInputsProcessError):
             raise _MultimodalInputProcessingError(mm_inputs.message)
@@ -3727,7 +3750,6 @@ class Scheduler(
         if self.spec_algorithm.uses_block_verify():
             error_msg = validate_dflash_request(
                 req,
-                self.enable_overlap,
                 bound_runtime=isinstance(self.draft_worker, BaseSpecWorker)
                 and self.draft_worker.has_bound_runtime,
             )
@@ -3850,7 +3872,14 @@ class Scheduler(
                 req.origin_input_ids = duplicate_pad_mm_input_ids(
                     req.origin_input_ids, image_inputs, self.pad_input_ids_func
                 )
-            req.extend_image_inputs(image_inputs)
+            req.extend_image_inputs(
+                image_inputs,
+                cache_page_size=(
+                    self.mm_prefix_page_size
+                    if image_inputs.has_causal_image_positions
+                    else 0
+                ),
+            )
             # the request now owns cleanup, including rejection after padding
             mm_cleanup.pop_all()
             self._maybe_compute_mrope_positions(req)
@@ -4476,7 +4505,6 @@ class Scheduler(
             token_to_kv_pool_allocator=self.token_to_kv_pool_allocator,
             tree_cache=self.tree_cache,
             model_config=self.model_config,
-            enable_overlap=self.enable_overlap,
             spec_algorithm=self.spec_algorithm,
         )
 
@@ -5211,7 +5239,6 @@ class Scheduler(
             self.token_to_kv_pool_allocator,
             self.tree_cache,
             self.model_config,
-            self.enable_overlap,
             self.spec_algorithm,
             chunked_req=self.chunked_req,
         )
@@ -5269,7 +5296,10 @@ class Scheduler(
                 running_batch.prepare_for_decode()
                 new_batch.mix_with_running(running_batch)
                 new_batch.decoding_reqs = running_batch.reqs
-                if not self.enable_overlap and not self.spec_algorithm.is_none():
+                if (
+                    not get_schedule().launches_before_result
+                    and not self.spec_algorithm.is_none()
+                ):
                     # Non-overlap spec never writes the relay; stash the
                     # tails' pending tokens for the mixed input resolve.
                     last_tokens = torch.tensor(
@@ -5692,7 +5722,7 @@ class Scheduler(
         # Run forward
         if self.is_generation:
             self._set_sampling_launch_state(batch)
-            if self.enable_overlap:
+            if get_schedule().launches_before_result:
                 # Self-gates on batch.spec_info.future_indices; non-spec_v2
                 # no-ops (ForwardBatch.init_new lazily computes the sum).
                 gpu_only_lens = (
@@ -5910,7 +5940,7 @@ class Scheduler(
                 self.uocr_runtime.after_forward(batch, chunked_req=self.chunked_req)
             if (
                 self.enable_unified_memory
-                and not self.enable_overlap
+                and not get_schedule().launches_before_result
                 and get_parallel().pp_size > 1
             ):
                 # A pipeline stage schedules its next microbatch while this
@@ -5943,7 +5973,7 @@ class Scheduler(
 
             ret = batch_result
         else:  # embedding or reward model
-            if self.enable_overlap:
+            if get_schedule().launches_before_result:
                 self.record_batch_in_overlap(batch)
                 with self.forward_stream_ctx:
                     self.forward_stream.wait_stream(self.schedule_stream)
@@ -6462,7 +6492,7 @@ class Scheduler(
             self.running_batch.is_empty()
             and (self.last_batch is None or self.last_batch.is_empty())
             and (
-                not self.enable_overlap
+                not get_schedule().launches_before_result
                 or self._pending_results(ignore_idle_batches) == 0
             )
             and self._pp_microbatches_drained()
@@ -6967,7 +6997,7 @@ class Scheduler(
             self._publish_paused_state()
             return
 
-        if self.enable_overlap and self.last_batch:
+        if get_schedule().launches_before_result and self.last_batch:
             if (
                 self.disaggregation_mode == DisaggregationMode.PREFILL
                 and (req := self.chunked_req) is not None
@@ -7496,27 +7526,28 @@ def _dispatch_event_loop_once(scheduler: Scheduler):
     # A PD role switch can select a different loop on the same scheduler.
     scheduler.enable_continuous_input_polling = False
     scheduler.enable_skip_finishing_decode = False
+    overlap = get_schedule().launches_before_result
     disaggregation_mode: DisaggregationMode = scheduler.disaggregation_mode
     if disaggregation_mode == DisaggregationMode.NULL:
         if get_parallel().pp_size > 1:
             scheduler.event_loop_pp()
         elif scheduler.enable_overlap_mlx:
             scheduler.event_loop_overlap_mlx()
-        elif scheduler.enable_overlap:
+        elif overlap:
             scheduler.event_loop_overlap()
         else:
             scheduler.event_loop_normal()
     elif disaggregation_mode == DisaggregationMode.PREFILL:
         if get_parallel().pp_size > 1:
             scheduler.event_loop_pp_disagg_prefill()
-        elif scheduler.enable_overlap:
+        elif overlap:
             scheduler.event_loop_overlap_disagg_prefill()
         else:
             scheduler.event_loop_normal_disagg_prefill()
     elif disaggregation_mode == DisaggregationMode.DECODE:
         if get_parallel().pp_size > 1:
             scheduler.event_loop_pp_disagg_decode()
-        elif scheduler.enable_overlap:
+        elif overlap:
             scheduler.event_loop_overlap_disagg_decode()
         else:
             scheduler.event_loop_normal_disagg_decode()

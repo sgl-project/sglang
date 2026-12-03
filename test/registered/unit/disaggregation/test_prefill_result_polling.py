@@ -205,7 +205,6 @@ class _Scheduler(SchedulerDisaggregationPrefillMixin):
         self.enable_staging = False
         self.enable_hierarchical_cache = False
         self.enable_hicache_storage = False
-        self.enable_overlap = True
         self.enable_overlap_mlx = False
         self.disagg_prefill_bootstrap_queue = SimpleNamespace(
             move_bootstrapped=lambda dst: []
@@ -987,7 +986,6 @@ class _EarlySendScheduler(SchedulerDisaggregationPrefillMixin):
         self.disaggregation_mode = DisaggregationMode.PREFILL
         self.transfer_backend = TransferBackend.MOONCAKE
         self.enable_staging = False
-        self.enable_overlap = False
         self.token_to_kv_pool_allocator = SimpleNamespace(page_size=64)
         # The wait event each send saw on its sender when it was issued.
         self.send_wait_events = []
@@ -1035,7 +1033,10 @@ class TestCachedPrefixEarlySend(CustomTestCase):
                 chunked_req=None,
             )
             with self.subTest(consumer_index=consumer_index):
-                with envs.SGLANG_DISAGG_PREFILL_EARLY_SEND_CACHED_PREFIX.override(True):
+                with (
+                    published_topology(disable_overlap_schedule=True),
+                    envs.SGLANG_DISAGG_PREFILL_EARLY_SEND_CACHED_PREFIX.override(True),
+                ):
                     with self.assertRaises(_ForwardLaunched):
                         Scheduler.run_batch(scheduler, batch)
                 if expect_send:
@@ -1058,7 +1059,10 @@ class TestIntermediateChunkSend(CustomTestCase):
             scheduler.chunked_req = req
             scheduler.checkpoint_disagg_prefill = Mock()
             scheduler.check_bootstrap = lambda req: True
-            with self.subTest(pp_size=pp_size), published_topology(pp_size=pp_size):
+            with (
+                self.subTest(pp_size=pp_size),
+                published_topology(pp_size=pp_size, disable_overlap_schedule=True),
+            ):
                 scheduler.process_prefill_chunk(
                     last_batch=None,
                     running_batch=SimpleNamespace(batch_is_full=True),
