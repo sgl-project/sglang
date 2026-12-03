@@ -1244,7 +1244,6 @@ class TestMlxOverlapScheduler(unittest.TestCase):
             "_mamba_prefix_cache_update": lambda *a, **k: None,
             "_maybe_collect_routed_experts": lambda *a, **k: None,
             "_maybe_collect_indexer_topk": lambda *a, **k: None,
-            "_maybe_collect_customized_info": lambda *a, **k: None,
         }
         saved = {
             name: getattr(SchedulerBatchResultProcessor, name) for name in noop_stubs
@@ -1275,7 +1274,6 @@ class TestMlxOverlapScheduler(unittest.TestCase):
         )
         result = GenerationBatchResult()
         i = 0
-        logits_output = SimpleNamespace(customized_info=None)
         original_release = request_retirer_module.release_kv_cache
         original_get_indexer = batch_result_processor_module.get_global_indexer_capturer
 
@@ -1295,7 +1293,7 @@ class TestMlxOverlapScheduler(unittest.TestCase):
         override.install()
         try:
             SchedulerBatchResultProcessor._handle_finish_state_updated_req(
-                processor, req, batch, result, i, logits_output
+                processor, req, batch, result, i
             )
         finally:
             override.restore()

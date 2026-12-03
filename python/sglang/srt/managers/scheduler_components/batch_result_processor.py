@@ -29,6 +29,7 @@ from sglang.srt.managers.auxiliary_output import CommittedTokens
 from sglang.srt.managers.req import Req
 from sglang.srt.managers.req_types import FINISH_ABORT, FINISH_MATCHED_TOKEN
 from sglang.srt.managers.schedule_batch import ScheduleBatch
+from sglang.srt.managers.utils import ResultCommit
 from sglang.srt.mem_cache.common import checkpoint_kv_cache
 from sglang.srt.mem_cache.kv.advance import TrackingAdvance
 from sglang.srt.mem_cache.static_kv_storage import kv_storage_of
@@ -393,227 +394,263 @@ class SchedulerBatchResultProcessor:
             stream_reqs, batch.return_logprob, skip_stream_req
         )
 
+    def commit_result(
+        self, batch: ScheduleBatch, result: GenerationBatchResult
+    ) -> ResultCommit:
+        """Write a decode or extend result to its requests' host state (output
+        ids, finish state, grammar, logprobs, hidden states, sampling-mask rows,
+        customized info, time stats), once: memoized on ``result``. Releases,
+        cache updates, and sends are left to the processing that follows."""
+        if result.committed is None:
+            if batch.forward_mode.is_decode():
+                result.committed = self._commit_decode(batch, result)
+            else:
+                result.committed = self._commit_prefill(batch, result)
+        return result.committed
+
+    def _finalize_forward_captures(self, result: GenerationBatchResult) -> None:
+        if result.routed_experts_output is not None:
+            result.routed_experts_output.finalize()
+            result.routed_experts_output = None
+        if result.indexer_topk_output is not None:
+            result.indexer_topk_output.finalize()
+            result.indexer_topk_output = None
+        if (record := result.kv_weight_version_record) is not None:
+            record.finalize(tracker=self.kv_weight_version_tracker)
+            result.kv_weight_version_record = None
+
+    def _commit_prefill(
+        self, batch: ScheduleBatch, result: GenerationBatchResult
+    ) -> ResultCommit:
+        if result.copy_done is not None:
+            result.copy_done.synchronize()
+        still_in_batch_rows = self._rows_still_in_batch(batch)
+        auxiliary_output_starts = self.snapshot_auxiliary_output_starts(batch, result)
+        discarded_rows = [False] * len(batch.reqs)
+
+        (
+            logits_output,
+            next_token_ids,
+            extend_input_len_per_req,
+            extend_logprob_start_len_per_req,
+        ) = (
+            result.logits_output,
+            result.next_token_ids,
+            result.extend_input_len_per_req,
+            result.extend_logprob_start_len_per_req,
+        )
+
+        # Move next_token_ids and logprobs to cpu
+        next_token_ids = next_token_ids.tolist()
+        self.move_logprobs_to_cpu(batch=batch, logits_output=logits_output)
+        self.materialize_sampling_mask_output(batch.reqs, logits_output)
+        materialize_typed_customized_info(logits_output)
+
+        self._validate_pp_skip_output_comm(batch, result, still_in_batch_rows)
+
+        hidden_state_offset = 0
+        prefill_hidden_capture_mode = self._get_prefill_hidden_capture_mode(
+            batch,
+        )
+
+        # Check finish conditions
+        logprob_pt = 0
+
+        for i, (req, next_token_id) in enumerate(zip(batch.reqs, next_token_ids)):
+            is_middle_chunk = req is batch.chunked_req
+            should_commit_output = still_in_batch_rows[i] and not is_middle_chunk
+            # A reason here finishes the request without committing this
+            # forward's output: a failed KV load or an unusable sampling mask.
+            discard_finish_reason = (
+                req.discard_output_reason if should_commit_output else None
+            )
+            if (
+                should_commit_output
+                and discard_finish_reason is None
+                and req.return_sampling_mask
+            ):
+                assert logits_output is not None
+                statuses = logits_output.next_token_sampling_mask_status
+                status = None if statuses is None else statuses[i]
+                discard_finish_reason = self.get_sampling_mask_finish_reason(
+                    status=status
+                )
+            if batch.return_hidden_states and logits_output.hidden_states is not None:
+                assert extend_input_len_per_req is not None
+                hidden_state_offset = self._append_prefill_hidden_states(
+                    req=req,
+                    logits_output=logits_output,
+                    hidden_state_offset=hidden_state_offset,
+                    capture_hidden_mode=prefill_hidden_capture_mode,
+                    extend_input_len=extend_input_len_per_req[i],
+                    store=(should_commit_output and discard_finish_reason is None),
+                )
+
+            if not still_in_batch_rows[i]:
+                # Commit nothing; only move the input logprob pointer past
+                # this row.
+                if batch.return_logprob:
+                    logprob_pt = self._apply_prefill_logprobs(
+                        req=req,
+                        i=i,
+                        logits_output=logits_output,
+                        extend_input_len_per_req=extend_input_len_per_req,
+                        extend_logprob_start_len_per_req=extend_logprob_start_len_per_req,
+                        next_token_ids=next_token_ids,
+                        logprob_pt=logprob_pt,
+                        store=False,
+                    )
+                continue
+
+            if not is_middle_chunk:
+                req.time_stats.set_prefill_finished_time()
+
+                if discard_finish_reason is not None:
+                    req.request_finish(discard_finish_reason)
+                    req.update_finish_state(0)
+                    discarded_rows[i] = True
+                elif req.beam_group is not None:
+                    # Appended at the relay point; the group finishes with its frees.
+                    pass
+                elif (
+                    self.uocr_runtime is not None
+                    and self.uocr_runtime.consume_spliced_prefill(req)
+                ):
+                    # The overlap pages' text is already the first outputs.
+                    req.update_finish_state()
+                else:
+                    # req output_ids are set here
+                    req.output_ids.append(next_token_id)
+
+                    self._maybe_update_reasoning_tokens(req, next_token_id)
+
+                    req.update_finish_state()
+
+                if discard_finish_reason is None and req.beam_group is None:
+                    self._maybe_collect_customized_info(i, req, logits_output)
+
+                if batch.return_logprob:
+                    logprob_pt = self._apply_prefill_logprobs(
+                        req=req,
+                        i=i,
+                        logits_output=logits_output,
+                        extend_input_len_per_req=extend_input_len_per_req,
+                        extend_logprob_start_len_per_req=extend_logprob_start_len_per_req,
+                        next_token_ids=next_token_ids,
+                        logprob_pt=logprob_pt,
+                        store=discard_finish_reason is None,
+                    )
+
+                if discard_finish_reason is not None:
+                    continue
+
+                if req.return_sampling_mask:
+                    self.add_sampling_mask_return_values(i, req, logits_output)
+
+                if req.grammar is not None:
+                    self._apply_prefill_grammar(
+                        req=req,
+                        next_token_id=next_token_id,
+                        # The sampling barrier may have advanced the FSM over
+                        # this token; a prefill-only batch sampled no token.
+                        advance=result.output_ids is None and not batch.is_prefill_only,
+                    )
+
+            else:
+                # being chunked reqs' prefill is not finished
+                # Incrementally update input logprobs.
+                if batch.return_logprob:
+                    logprob_pt = self._apply_chunked_prefill_logprobs(
+                        req=req,
+                        i=i,
+                        logits_output=logits_output,
+                        extend_input_len_per_req=extend_input_len_per_req,
+                        extend_logprob_start_len_per_req=extend_logprob_start_len_per_req,
+                        logprob_pt=logprob_pt,
+                    )
+
+                req.time_stats.set_last_chunked_prefill_finish_time()
+
+        return ResultCommit(
+            still_in_batch_rows=still_in_batch_rows,
+            discarded_rows=discarded_rows,
+            auxiliary_output_starts=auxiliary_output_starts,
+        )
+
     def process_batch_result_prefill(
         self,
         batch: ScheduleBatch,
         result: Union[GenerationBatchResult, EmbeddingBatchResult],
     ):
         skip_stream_req = None
-        still_in_batch_rows = self._rows_still_in_batch(batch)
-        self.token_to_kv_pool_allocator.free_group_begin()
         # Each generation row's KV work, queued in row order for _flush_prefill.
         kv_ops: List[Callable[[], None]] = []
         checkpoint_reqs: List[Req] = []
+        auxiliary_output = auxiliary_output_starts = None
 
         if self.is_generation:
-            if result.copy_done is not None:
-                result.copy_done.synchronize()
-            auxiliary_output_starts = self.snapshot_auxiliary_output_starts(
-                batch, result
-            )
+            commit = self.commit_result(batch, result)
+            still_in_batch_rows = commit.still_in_batch_rows
+            auxiliary_output_starts = commit.auxiliary_output_starts
+            self.token_to_kv_pool_allocator.free_group_begin()
+            self._finalize_forward_captures(result)
             auxiliary_output = result.auxiliary_host_output
-            if result.routed_experts_output is not None:
-                result.routed_experts_output.finalize()
-                result.routed_experts_output = None
-            if result.indexer_topk_output is not None:
-                result.indexer_topk_output.finalize()
-                result.indexer_topk_output = None
-            if (record := result.kv_weight_version_record) is not None:
-                record.finalize(tracker=self.kv_weight_version_tracker)
-                result.kv_weight_version_record = None
 
-            (
-                logits_output,
-                next_token_ids,
-                extend_input_len_per_req,
-                extend_logprob_start_len_per_req,
-            ) = (
-                result.logits_output,
-                result.next_token_ids,
-                result.extend_input_len_per_req,
-                result.extend_logprob_start_len_per_req,
-            )
-
-            # Move next_token_ids and logprobs to cpu
-            next_token_ids = next_token_ids.tolist()
-            self.move_logprobs_to_cpu(batch=batch, logits_output=logits_output)
-            self.materialize_sampling_mask_output(batch.reqs, logits_output)
-            materialize_typed_customized_info(logits_output)
-
-            self._validate_pp_skip_output_comm(batch, result, still_in_batch_rows)
-
-            hidden_state_offset = 0
-            prefill_hidden_capture_mode = self._get_prefill_hidden_capture_mode(
-                batch,
-            )
-
-            # Check finish conditions
-            logprob_pt = 0
-
-            for i, (req, next_token_id) in enumerate(zip(batch.reqs, next_token_ids)):
-                is_middle_chunk = req is batch.chunked_req
-                should_commit_output = still_in_batch_rows[i] and not is_middle_chunk
-                # A reason here finishes the request without committing this
-                # forward's output: a failed KV load or an unusable sampling mask.
-                discard_finish_reason = (
-                    req.discard_output_reason if should_commit_output else None
-                )
-                if (
-                    should_commit_output
-                    and discard_finish_reason is None
-                    and req.return_sampling_mask
-                ):
-                    assert logits_output is not None
-                    statuses = logits_output.next_token_sampling_mask_status
-                    status = None if statuses is None else statuses[i]
-                    discard_finish_reason = self.get_sampling_mask_finish_reason(
-                        status=status
-                    )
-                if (
-                    batch.return_hidden_states
-                    and logits_output.hidden_states is not None
-                ):
-                    assert extend_input_len_per_req is not None
-                    hidden_state_offset = self._append_prefill_hidden_states(
-                        req=req,
-                        logits_output=logits_output,
-                        hidden_state_offset=hidden_state_offset,
-                        capture_hidden_mode=prefill_hidden_capture_mode,
-                        extend_input_len=extend_input_len_per_req[i],
-                        store=(should_commit_output and discard_finish_reason is None),
-                    )
-
+            for i, req in enumerate(batch.reqs):
                 if not still_in_batch_rows[i]:
-                    # Commit nothing; only move the input logprob pointer past
-                    # this row.
-                    if batch.return_logprob:
-                        logprob_pt = self._apply_prefill_logprobs(
-                            req=req,
-                            i=i,
-                            logits_output=logits_output,
-                            extend_input_len_per_req=extend_input_len_per_req,
-                            extend_logprob_start_len_per_req=extend_logprob_start_len_per_req,
-                            next_token_ids=next_token_ids,
-                            logprob_pt=logprob_pt,
-                            store=False,
-                        )
                     continue
-
-                if not is_middle_chunk:
-                    req.time_stats.set_prefill_finished_time()
-                    if (x := self.kv_weight_version_tracker) is not None:
-                        x.fill_req_prefill_weight_versions(req)
-
-                    if discard_finish_reason is not None:
-                        req.request_finish(discard_finish_reason)
-                        req.update_finish_state(0)
-                    elif req.beam_group is not None:
-                        # The relay point already replaced the sampled-token
-                        # append; the group owns all finish semantics.
-                        self.beam_coordinator.commit_prefill(
-                            req, up_to_tick=batch.forward_iter
-                        )
-                    elif (
-                        self.uocr_runtime is not None
-                        and self.uocr_runtime.consume_spliced_prefill(req)
-                    ):
-                        # The overlap pages' text is already the first outputs.
-                        req.update_finish_state()
-                    else:
-                        # req output_ids are set here
-                        req.output_ids.append(next_token_id)
-
-                        self._maybe_update_reasoning_tokens(req, next_token_id)
-
-                        req.update_finish_state()
-                    # A mixed spec tail committed its pending bonus token; advance
-                    # so the next spec prepare_for_decode reserves from the right base.
-                    if (
-                        not req.finished()
-                        and batch.decoding_reqs
-                        and req in batch.decoding_reqs
-                        and not batch.spec_algorithm.is_none()
-                    ):
-                        req.kv.commit_decode(1)
-                    if req.finished():
-                        if discard_finish_reason is None:
-                            self._maybe_collect_routed_experts(req)
-                            self._maybe_collect_indexer_topk(req)
-                        if batch.decoding_reqs and req in batch.decoding_reqs:
-                            kv_ops.append(partial(self._prepare_kv_cache_release, req))
-                        kv_ops.append(
-                            partial(
-                                self.request_retirer.release,
-                                req,
-                                checkpoint=discard_finish_reason is None,
-                            )
-                        )
-                        req.time_stats.set_completion_time()
-                    elif not batch.decoding_reqs or req not in batch.decoding_reqs:
-                        kv_ops.append(
-                            partial(checkpoint_kv_cache, req, self.tree_cache)
-                        )
-                        checkpoint_reqs.append(req)
-                        if get_memory().enable_hisparse:
-                            kv_ops.append(
-                                partial(
-                                    self.hisparse_coordinator.admit_request_into_staging,
-                                    req,
-                                )
-                            )
-
-                    if discard_finish_reason is None:
-                        self._maybe_collect_customized_info(i, req, logits_output)
-
-                    if batch.return_logprob:
-                        logprob_pt = self._apply_prefill_logprobs(
-                            req=req,
-                            i=i,
-                            logits_output=logits_output,
-                            extend_input_len_per_req=extend_input_len_per_req,
-                            extend_logprob_start_len_per_req=extend_logprob_start_len_per_req,
-                            next_token_ids=next_token_ids,
-                            logprob_pt=logprob_pt,
-                            store=discard_finish_reason is None,
-                        )
-
-                    if discard_finish_reason is not None:
-                        continue
-
-                    if req.return_sampling_mask:
-                        self.add_sampling_mask_return_values(i, req, logits_output)
-
-                    if req.grammar is not None:
-                        self._apply_prefill_grammar(
-                            req=req,
-                            next_token_id=next_token_id,
-                            # The sampling barrier may have advanced the FSM over
-                            # this token; a prefill-only batch sampled no token.
-                            advance=result.output_ids is None
-                            and not batch.is_prefill_only,
-                        )
-
-                else:
-                    # being chunked reqs' prefill is not finished
+                if req is batch.chunked_req:
                     # There is only at most one request being currently chunked.
                     # Because this request does not finish prefill,
                     # we don't want to stream the request currently being chunked.
                     skip_stream_req = req
+                    continue
 
-                    # Incrementally update input logprobs.
-                    if batch.return_logprob:
-                        logprob_pt = self._apply_chunked_prefill_logprobs(
-                            req=req,
-                            i=i,
-                            logits_output=logits_output,
-                            extend_input_len_per_req=extend_input_len_per_req,
-                            extend_logprob_start_len_per_req=extend_logprob_start_len_per_req,
-                            logprob_pt=logprob_pt,
+                discarded = commit.discarded_rows[i]
+                is_decoding = bool(batch.decoding_reqs) and req in batch.decoding_reqs
+                if (x := self.kv_weight_version_tracker) is not None:
+                    x.fill_req_prefill_weight_versions(req)
+                if req.beam_group is not None and not discarded:
+                    self.beam_coordinator.commit_prefill(
+                        req, up_to_tick=batch.forward_iter
+                    )
+                    self._maybe_collect_customized_info(i, req, result.logits_output)
+                # A mixed spec tail committed its pending bonus token; advance
+                # so the next spec prepare_for_decode reserves from the right base.
+                if (
+                    not req.finished()
+                    and is_decoding
+                    and not batch.spec_algorithm.is_none()
+                ):
+                    req.kv.commit_decode(1)
+                if req.finished():
+                    if not discarded:
+                        self._maybe_collect_routed_experts(req)
+                        self._maybe_collect_indexer_topk(req)
+                    if is_decoding:
+                        kv_ops.append(partial(self._prepare_kv_cache_release, req))
+                    kv_ops.append(
+                        partial(
+                            self.request_retirer.release,
+                            req,
+                            checkpoint=not discarded,
+                        )
+                    )
+                    req.time_stats.set_completion_time()
+                elif not is_decoding:
+                    kv_ops.append(partial(checkpoint_kv_cache, req, self.tree_cache))
+                    checkpoint_reqs.append(req)
+                    if get_memory().enable_hisparse:
+                        kv_ops.append(
+                            partial(
+                                self.hisparse_coordinator.admit_request_into_staging,
+                                req,
+                            )
                         )
 
-                    req.time_stats.set_last_chunked_prefill_finish_time()
-
         else:  # embedding or reward model
+            still_in_batch_rows = self._rows_still_in_batch(batch)
+            self.token_to_kv_pool_allocator.free_group_begin()
             if result.copy_done is not None:
                 result.copy_done.synchronize()
 
@@ -665,7 +702,7 @@ class SchedulerBatchResultProcessor:
 
         # The state slots the queued checkpoints take, taken in one take.
         with self.tree_cache.lease_checkpoint_state_slots(checkpoint_reqs):
-            if self.is_generation and auxiliary_output is not None:
+            if auxiliary_output is not None:
                 # Observers can defer finished responses only after release and before send.
                 commits = self._build_auxiliary_commits(batch, auxiliary_output_starts)
                 for op in kv_ops:
@@ -975,8 +1012,6 @@ class SchedulerBatchResultProcessor:
         still_in_batch_rows: List[bool],
         output_ids: List[List[int]],
     ) -> None:
-        self.metrics_reporter.snapshot_spec_decode_metrics(batch, result)
-
         accept_lens = result.accept_lens_cpu
         num_non_draft = result.num_non_draft_tokens_per_req
         result.num_correct_drafts_per_req_cpu = [
@@ -1125,65 +1160,26 @@ class SchedulerBatchResultProcessor:
             batch.reqs, batch.return_logprob, is_idle_batch=True
         )
 
-    def process_batch_result_decode(
-        self,
-        batch: ScheduleBatch,
-        result: GenerationBatchResult,
-    ):
+    def _commit_decode(
+        self, batch: ScheduleBatch, result: GenerationBatchResult
+    ) -> ResultCommit:
         if result.copy_done is not None:
             result.copy_done.synchronize()
         still_in_batch_rows = self._rows_still_in_batch(batch)
         auxiliary_output_starts = self.snapshot_auxiliary_output_starts(batch, result)
-        auxiliary_output = result.auxiliary_host_output
-        if result.routed_experts_output is not None:
-            result.routed_experts_output.finalize()
-            result.routed_experts_output = None
-        if result.indexer_topk_output is not None:
-            result.indexer_topk_output.finalize()
-            result.indexer_topk_output = None
-        if (record := result.kv_weight_version_record) is not None:
-            record.finalize(tracker=self.kv_weight_version_tracker)
-            result.kv_weight_version_record = None
+        discarded_rows = [False] * len(batch.reqs)
 
-        logits_output, can_run_cuda_graph = (
-            result.logits_output,
-            result.can_run_cuda_graph,
-        )
+        logits_output = result.logits_output
         self.materialize_sampling_mask_output(batch.reqs, logits_output)
         materialize_typed_customized_info(logits_output)
 
         output_ids, next_token_logprobs = self._normalize_decode_outputs(
-            batch=batch,
-            result=result,
-            still_in_batch_rows=still_in_batch_rows,
-            logits_output=logits_output,
+            batch=batch, result=result, logits_output=logits_output
         )
-
-        batch_size = batch.batch_size()
-        num_generated_tokens = result.get_num_generated_tokens(batch_size)
-        if not batch.spec_algorithm.is_none():
-            self.metrics_reporter.update_spec_metrics(
-                batch_size,
-                result.num_correct_drafts,
-                num_accept_tokens=num_generated_tokens,
-                num_block_accept_tokens=result.num_block_accept_tokens,
-                num_cap_tokens=result.num_cap_tokens,
-            )
-        if get_observability().enable_metrics:
-            self.metrics_collector.increment_decode_cuda_graph_pass(
-                value=can_run_cuda_graph
-            )
-
-        self.token_to_kv_pool_allocator.free_group_begin()
-        # Releases of the requests finishing in this step, run after their send.
-        pending_releases: List[Tuple[Req, bool]] = []
-
-        # Folds the relay point's selection into the DAG and sets the finish
-        # states the loop below observes. Beam + spec is rejected at admission.
-        reqs_still_in_batch = self._reqs_still_in_batch(batch, still_in_batch_rows)
-        num_uncommitted_tokens = 0
-        if batch.spec_algorithm.is_none() and logits_output is not None:
-            self.beam_coordinator.commit_decode(reqs_still_in_batch, batch.forward_iter)
+        is_spec = not batch.spec_algorithm.is_none()
+        if is_spec:
+            # Reads the token history before this result extends it.
+            self.metrics_reporter.snapshot_spec_decode_metrics(batch, result)
 
         for i, req in enumerate(batch.reqs):
             req: Req
@@ -1192,18 +1188,13 @@ class SchedulerBatchResultProcessor:
                 # Left the batch after launch; its over-allocated tokens are
                 # freed in `release_kv_cache`.
                 continue
-
             if req.beam_group is not None:
-                req.time_stats.set_last_decode_finish_time()
-                self._handle_finish_state_updated_req(
-                    req, batch, result, i, logits_output
-                )
+                # Committed with its group when the result is processed.
                 continue
 
-            row_output_ids = output_ids[i]
-            is_spec = not batch.spec_algorithm.is_none()
-
             req.time_stats.set_last_decode_finish_time()
+            row_output_ids = output_ids[i]
+
             sampling_mask_finish_reason = None
             if req.return_sampling_mask:
                 statuses = logits_output.next_token_sampling_mask_status
@@ -1226,24 +1217,10 @@ class SchedulerBatchResultProcessor:
             if sampling_mask_finish_reason is not None or grammar_rejected:
                 if grammar_rejected:
                     req.grammar.finished = req.finished()
-                num_uncommitted_tokens += (
-                    result.num_correct_drafts_per_req_cpu[i]
-                    + result.num_non_draft_tokens_per_req
-                    if is_spec
-                    else 1
-                )
-                self._release_uncommitted_abort(req)
+                discarded_rows[i] = True
                 continue
 
-            self._handle_finish_state_updated_req(
-                req,
-                batch,
-                result,
-                i,
-                logits_output,
-                new_accept_len,
-                pending_releases=pending_releases,
-            )
+            self._maybe_collect_customized_info(i, req, logits_output, new_accept_len)
 
             if req.return_logprob:
                 self._apply_decode_logprobs(
@@ -1276,13 +1253,83 @@ class SchedulerBatchResultProcessor:
             if req.grammar is not None:
                 req.grammar.finished = req.finished()
 
-        if auxiliary_output is not None:
+        return ResultCommit(
+            still_in_batch_rows=still_in_batch_rows,
+            discarded_rows=discarded_rows,
+            auxiliary_output_starts=auxiliary_output_starts,
+        )
+
+    def process_batch_result_decode(
+        self,
+        batch: ScheduleBatch,
+        result: GenerationBatchResult,
+    ):
+        commit = self.commit_result(batch, result)
+        still_in_batch_rows = commit.still_in_batch_rows
+        self._finalize_forward_captures(result)
+        is_spec = not batch.spec_algorithm.is_none()
+        if is_spec:
+            self._settle_spec_v2_verify(
+                result, batch, still_in_batch_rows, result.output_ids
+            )
+
+        batch_size = batch.batch_size()
+        num_generated_tokens = result.get_num_generated_tokens(batch_size)
+        if is_spec:
+            self.metrics_reporter.update_spec_metrics(
+                batch_size,
+                result.num_correct_drafts,
+                num_accept_tokens=num_generated_tokens,
+                num_block_accept_tokens=result.num_block_accept_tokens,
+                num_cap_tokens=result.num_cap_tokens,
+            )
+        if get_observability().enable_metrics:
+            self.metrics_collector.increment_decode_cuda_graph_pass(
+                value=result.can_run_cuda_graph
+            )
+
+        self.token_to_kv_pool_allocator.free_group_begin()
+        # Releases of the requests finishing in this step, run after their send.
+        pending_releases: List[Tuple[Req, bool]] = []
+
+        # Folds the relay point's selection into the DAG and sets the finish
+        # states the loop below observes. Beam + spec is rejected at admission.
+        reqs_still_in_batch = self._reqs_still_in_batch(batch, still_in_batch_rows)
+        num_uncommitted_tokens = 0
+        if not is_spec and result.logits_output is not None:
+            self.beam_coordinator.commit_decode(reqs_still_in_batch, batch.forward_iter)
+
+        for i, req in enumerate(batch.reqs):
+            if not still_in_batch_rows[i]:
+                continue
+
+            if req.beam_group is not None:
+                req.time_stats.set_last_decode_finish_time()
+                self._handle_finish_state_updated_req(req, batch, result, i)
+                self._maybe_collect_customized_info(i, req, result.logits_output)
+                continue
+
+            if commit.discarded_rows[i]:
+                num_uncommitted_tokens += (
+                    result.num_correct_drafts_per_req_cpu[i]
+                    + result.num_non_draft_tokens_per_req
+                    if is_spec
+                    else 1
+                )
+                self._release_uncommitted_abort(req)
+                continue
+
+            self._handle_finish_state_updated_req(
+                req, batch, result, i, pending_releases=pending_releases
+            )
+
+        if result.auxiliary_host_output is not None:
             # A consumer may defer_response a finished request: release first.
             self._run_pending_releases(pending_releases)
             self.consume_auxiliary_output(
                 batch,
-                auxiliary_output,
-                auxiliary_output_starts,
+                result.auxiliary_host_output,
+                commit.auxiliary_output_starts,
             )
 
         self.output_streamer.stream_output(reqs_still_in_batch, batch.return_logprob)
@@ -1296,7 +1343,7 @@ class SchedulerBatchResultProcessor:
             self.metrics_reporter.forward_ct_decode + 1
         ) % (1 << 30)
         self.metrics_reporter.report_decode_stats(
-            can_run_cuda_graph,
+            result.can_run_cuda_graph,
             running_batch=batch,
             num_generated_tokens=num_generated_tokens,
         )
@@ -1306,13 +1353,10 @@ class SchedulerBatchResultProcessor:
         *,
         batch: ScheduleBatch,
         result: GenerationBatchResult,
-        still_in_batch_rows: List[bool],
         logits_output: LogitsProcessorOutput,
     ) -> Tuple[List[List[int]], Optional[List[float]]]:
         next_token_logprobs = None
         output_ids = self.resolve_output_ids(result, batch)
-        if not batch.spec_algorithm.is_none():
-            self._settle_spec_v2_verify(result, batch, still_in_batch_rows, output_ids)
 
         if batch.return_logprob:
             next_token_logprobs = logits_output.next_token_logprobs.tolist()
@@ -1560,8 +1604,6 @@ class SchedulerBatchResultProcessor:
         batch: ScheduleBatch,
         result: GenerationBatchResult,
         i: int,
-        logits_output: LogitsProcessorOutput,
-        num_new_tokens: int = 1,
         *,
         pending_releases: Optional[List[Tuple[Req, bool]]] = None,
     ):
@@ -1647,8 +1689,6 @@ class SchedulerBatchResultProcessor:
                     self.request_retirer.release(req, checkpoint=checkpoint)
 
             req.time_stats.set_completion_time()
-
-        self._maybe_collect_customized_info(i, req, logits_output, num_new_tokens)
 
     def _mamba_can_cache_finished_req(
         self, req: Req, result: GenerationBatchResult, i: int

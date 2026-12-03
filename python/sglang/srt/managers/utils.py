@@ -112,6 +112,17 @@ def _async_d2h_rows(rows: List[Any]) -> List[Any]:
     return [next(host_rows) if torch.is_tensor(row) else row for row in rows]
 
 
+@dataclasses.dataclass(slots=True)
+class ResultCommit:
+    """What committing a generation result to its requests leaves for the rest
+    of its processing."""
+
+    still_in_batch_rows: List[bool]
+    # Rows whose output the commit dropped: an abort that keeps none of it.
+    discarded_rows: List[bool]
+    auxiliary_output_starts: Optional[List[int]]
+
+
 @dataclasses.dataclass
 class GenerationBatchResult:
     logits_output: Optional[LogitsProcessorOutput] = None
@@ -159,6 +170,8 @@ class GenerationBatchResult:
     output_ids: Optional[List[List[int]]] = None
     grammar_rejected_rows: Optional[List[bool]] = None
     accept_lens_cpu: Optional[List[int]] = None
+    # Set by SchedulerBatchResultProcessor.commit_result.
+    committed: Optional[ResultCommit] = None
 
     # FIXME(lsyin): maybe move to a better place?
     # sync path: forward stream -> output processor

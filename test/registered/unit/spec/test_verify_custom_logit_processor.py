@@ -145,7 +145,8 @@ class TestPendingOutputIdsLeadUncommitted(CustomTestCase):
         req = batch.reqs[0]
         events, seen = [], []
 
-        def barrier():
+        def barrier(barrier_batch):
+            self.assertIs(barrier_batch, batch)
             events.append("barrier")
             return {req: [ROOT]}
 
@@ -176,8 +177,8 @@ class TestPendingOutputIdsLeadUncommitted(CustomTestCase):
 
 
 class TestSamplingBarrier(CustomTestCase):
-    def test_the_barrier_merges_processor_runs_and_skips_prefill_only_results(self):
-        processor_req, left, plain = _Req(), _Req(), _Req()
+    def _barrier(self, processor, processor_req):
+        left, plain = _Req(), _Req()
         for req in (processor_req, left):
             req.custom_logit_processor = "p"
         plain.custom_logit_processor = None
@@ -203,29 +204,44 @@ class TestSamplingBarrier(CustomTestCase):
                 is_prefill_only=True,
             ),
         ]
-        computed = []
+        resolved, committed = [], []
         scheduler = SimpleNamespace(
             result_queue=queue,
             still_in_batch=lambda req: req is not left,
             batch_result_processor=SimpleNamespace(
                 resolve_output_ids=lambda output_ids, batch: (
-                    computed.append(output_ids) or output_ids
-                )
+                    resolved.append(output_ids) or output_ids
+                ),
+                commit_result=lambda batch, result: committed.append(result),
             ),
         )
-        self.assertEqual(
-            Scheduler._sampling_barrier(scheduler), {processor_req: [1, 2, 9]}
+        batch = SimpleNamespace(
+            sampling_info=_sampling_info(processor, greedy=True, device="cpu")
         )
-        self.assertEqual(computed, [[[1, 2], [5]], [[7]], [[3], [9]]])
+        return Scheduler._sampling_barrier(scheduler, batch), resolved, committed
+
+    def test_the_barrier_merges_processor_runs_and_skips_prefill_only_results(self):
+        processor_req = _Req()
+        pending, resolved, committed = self._barrier(_CountUp(), processor_req)
+        self.assertEqual(pending, {processor_req: [1, 2, 9]})
+        self.assertEqual(resolved, [[[1, 2], [5]], [[7]], [[3], [9]]])
+        self.assertEqual(committed, [])
+
+    def test_a_first_row_only_processor_commits_the_results_it_reads(self):
+        pending, resolved, committed = self._barrier(
+            _CountUpWithoutUncommitted(), _Req()
+        )
+        self.assertEqual(pending, {})
+        self.assertEqual(resolved, [[[7]]])
+        self.assertEqual(committed, [[[1, 2], [5]], [[3], [9]]])
 
 
 class TestCustomLogitProcessorSync(CustomTestCase):
-    def test_sync_without_the_barrier_for_a_first_row_only_processor_or_mixed(self):
+    def test_speculative_processors_sync_without_the_barrier_or_in_a_mixed_step(self):
         for name, processor, mixed_chunk, want in [
-            (None, _CountUpWithoutUncommitted(), False, True),
-            (None, _CountUp(), True, False),
+            (None, _CountUpWithoutUncommitted(), True, False),
             ("DFLY", _CountUp(), False, False),
-            ("EAGLE", _CountUpWithoutUncommitted(), False, True),
+            ("EAGLE", _CountUpWithoutUncommitted(), False, False),
             ("EAGLE", _CountUp(), True, True),
             ("NGRAM", _CountUp(), False, True),
         ]:

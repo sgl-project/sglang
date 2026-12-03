@@ -178,10 +178,7 @@ class TestPPCommOverlap(CustomTestCase):
             pp_mod.PPProxyTensors(dict(received))
         )
         output_ids, next_token_logprobs = processor._normalize_decode_outputs(
-            batch=batch,
-            result=result,
-            still_in_batch_rows=[True, True],
-            logits_output=decode_output,
+            batch=batch, result=result, logits_output=decode_output
         )
         logprob = SimpleNamespace(
             top_logprobs_num=2,

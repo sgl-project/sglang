@@ -346,9 +346,7 @@ class _SpecRequest:
         )
         result.num_correct_drafts_per_req_cpu = [accept_len - 1]
         result.num_non_draft_tokens_per_req = 1
-        self.processor._handle_finish_state_updated_req(
-            req, batch, result, 0, None, accept_len
-        )
+        self.processor._handle_finish_state_updated_req(req, batch, result, 0)
 
     def run(self, accept_lens, stop_at):
         self.prefill()

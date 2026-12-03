@@ -416,6 +416,7 @@ from sglang.srt.rust_server.server import (
     claim_sigterm_before_compiles,
     drain_notify_name,
 )
+from sglang.srt.sampling.custom_logit_processor import has_first_row_only_processor
 from sglang.srt.sampling.sampling_batch_info import SamplingBatchInfo
 from sglang.srt.server_args import PortArgs, ServerArgs
 from sglang.srt.session.session_controller import SessionController
@@ -2458,9 +2459,12 @@ class Scheduler(
             )
         )
 
-    def _sampling_barrier(self) -> Dict[Req, List[int]]:
-        """Advance the grammar FSM over the queued results and return each custom
-        logit processor request's pending output ids. Idempotent."""
+    def _sampling_barrier(self, batch: ScheduleBatch) -> Dict[Req, List[int]]:
+        """Before `batch` samples: if one of its custom logit processors reads no
+        pending output ids, commit the queued results that hold processor requests;
+        advance the grammar FSM over the rest and return each custom logit
+        processor request's pending output ids. Idempotent."""
+        commit = has_first_row_only_processor(batch.sampling_info)
         pending_output_ids: Dict[Req, List[int]] = {}
         for prev_batch, prev_result in self.result_queue:
             mode = prev_batch.forward_mode
@@ -2474,6 +2478,9 @@ class Scheduler(
             ]
             # Nothing for this sample: do not wait on its copy.
             if not processor_rows and not prev_batch.has_grammar:
+                continue
+            if commit and processor_rows:
+                self.batch_result_processor.commit_result(prev_batch, prev_result)
                 continue
             output_ids = self.batch_result_processor.resolve_output_ids(
                 prev_result, prev_batch

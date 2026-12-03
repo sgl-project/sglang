@@ -280,7 +280,6 @@ class TestLazyFinishBeforeBoundary(unittest.TestCase):
             _prepare_kv_cache_release=lambda req: None,
             _maybe_collect_routed_experts=lambda req: None,
             _maybe_collect_indexer_topk=lambda req: None,
-            _maybe_collect_customized_info=lambda i, req, out, n: None,
             request_retirer=SimpleNamespace(
                 release=lambda req, checkpoint: released.append(checkpoint)
             ),
@@ -296,7 +295,7 @@ class TestLazyFinishBeforeBoundary(unittest.TestCase):
             ),
         ):
             brp.SchedulerBatchResultProcessor._handle_finish_state_updated_req(
-                processor, req, batch, None, 0, None
+                processor, req, batch, None, 0
             )
         return released
 

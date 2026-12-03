@@ -51,10 +51,9 @@ class CustomLogitProcessor(ABC):
     # Whether the processor is right on every speculative verify row: it reads a
     # row's tokens as req.output_ids + params[UNCOMMITTED_OUTPUT_IDS_KEY], or no
     # history.
-    # Otherwise verify runs it on each request's first row only, after a sync,
-    # and commits one token per round for that request, and an overlap decode
-    # samples after the last result is processed. Each row gets its own copy of
-    # the request's params.
+    # Otherwise it runs on each request's first row only, after the queued
+    # results are committed to req.output_ids, and verify commits one token per
+    # round for that request. Each row gets its own copy of the request's params.
     supports_uncommitted_output_ids: bool = False
 
     @abstractmethod

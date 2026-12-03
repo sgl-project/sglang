@@ -91,9 +91,7 @@ def _make_processor() -> SchedulerBatchResultProcessor:
         kv_weight_version_tracker=None,
         decode_offload_manager=None,
         metrics_collector=None,
-        metrics_reporter=SimpleNamespace(
-            snapshot_spec_decode_metrics=lambda batch, result: None,
-        ),
+        metrics_reporter=None,
         draft_worker=None,
         model_worker=SimpleNamespace(on_verify_complete_cpu=lambda *a, **k: None),
         logprob_result_processor=None,
@@ -130,10 +128,10 @@ def _make_result(num_draft_tokens, accept_lens, flat_tokens):
 
 def _decode_output_ids(processor, result, batch):
     output_ids, _ = processor._normalize_decode_outputs(
-        batch=batch,
-        result=result,
-        still_in_batch_rows=[True] * len(batch.reqs),
-        logits_output=None,
+        batch=batch, result=result, logits_output=None
+    )
+    processor._settle_spec_v2_verify(
+        result, batch, [True] * len(batch.reqs), output_ids
     )
     return output_ids
 
@@ -436,7 +434,7 @@ class TestFinishedMambaSpecCheckpoint(CustomTestCase):
             req.update_finish_state(len(tokens))
             self.assertTrue(req.finished())
 
-            processor._handle_finish_state_updated_req(req, batch, result, 0, None)
+            processor._handle_finish_state_updated_req(req, batch, result, 0)
             self.assertTrue(req.skip_radix_cache_insert)
             self.assertFalse(req.kv.is_kv_released)
             release_kv_cache(req, tree, checkpoint=True)

@@ -243,6 +243,7 @@ class TestPrefillHiddenStateOffsets(CustomTestCase):
                 middle = _PrefillReq(rid="middle", return_hidden_states=False)
                 last = _PrefillReq(rid="last", return_hidden_states="last")
                 batch = SimpleNamespace(
+                    forward_mode=ForwardMode.EXTEND,
                     reqs=[middle, last],
                     chunked_req=middle,
                     decoding_reqs=[],
@@ -268,6 +269,7 @@ class TestPrefillHiddenStateOffsets(CustomTestCase):
                     extend_input_len_per_req=[2, 3],
                     extend_logprob_start_len_per_req=None,
                     output_ids=None,
+                    committed=None,
                     can_run_cuda_graph=False,
                     skipped_output_comm=False,
                 )
@@ -313,6 +315,7 @@ class TestRowsStillInBatch(CustomTestCase):
                 left = _PrefillReq(rid="left", return_hidden_states="last")
                 kept = _PrefillReq(rid="kept", return_hidden_states="last")
                 batch = SimpleNamespace(
+                    forward_mode=ForwardMode.EXTEND,
                     reqs=[left, kept],
                     chunked_req=None,
                     decoding_reqs=[],
@@ -338,6 +341,7 @@ class TestRowsStillInBatch(CustomTestCase):
                     extend_input_len_per_req=[2, 3],
                     extend_logprob_start_len_per_req=None,
                     output_ids=None,
+                    committed=None,
                     can_run_cuda_graph=False,
                     skipped_output_comm=False,
                 )
@@ -537,6 +541,7 @@ class TestDecodeHiddenStateRetention(CustomTestCase):
         processor = _make_processor(self)
         req = _DecodeReq()
         batch = SimpleNamespace(
+            forward_mode=ForwardMode.DECODE,
             reqs=[req],
             return_logprob=False,
             spec_algorithm=SimpleNamespace(is_none=lambda: False),
@@ -563,6 +568,10 @@ class TestDecodeHiddenStateRetention(CustomTestCase):
                     ([[1, 2, 3]], None),
                     ([[4, 5, 6]], None),
                 ],
+            ),
+            patch.object(
+                SchedulerBatchResultProcessor,
+                "_settle_spec_v2_verify",
             ),
             patch.object(
                 SchedulerBatchResultProcessor,

@@ -91,7 +91,6 @@ from sglang.srt.model_executor.forward_batch_info import direct_load_back_ints_t
 from sglang.srt.model_executor.forward_mode import CaptureHiddenMode, ForwardMode
 from sglang.srt.multimodal.modality import Modality
 from sglang.srt.observability.metrics_collector import DPBalanceStats, DPCooperationInfo
-from sglang.srt.sampling.custom_logit_processor import has_first_row_only_processor
 from sglang.srt.sampling.sampling_batch_info import SamplingBatchInfo
 from sglang.srt.sampling.sampling_params_pool import SamplingRows
 
@@ -681,17 +680,17 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
         )
 
     def custom_logit_processor_needs_sync(self, *, mixed_chunk: bool) -> bool:
-        """Whether a custom logit processor reads req.output_ids, which only result
-        processing extends, without the sampling barrier's pending output ids. A
-        speculative mixed step calls the barrier for grammar only."""
+        """Whether the next speculative step's custom logit processors would read
+        req.output_ids without this result: its algorithm has no sampling barrier,
+        or a mixed step calls the barrier for grammar only."""
         info = self.sampling_info
-        if info is None or not info.facts.custom_logit_processor:
-            return False
-        if not self.spec_algorithm.is_none() and (
-            mixed_chunk or not self.spec_algorithm.supports_sampling_barrier()
+        if (
+            info is None
+            or not info.facts.custom_logit_processor
+            or self.spec_algorithm.is_none()
         ):
-            return True
-        return has_first_row_only_processor(info)
+            return False
+        return mixed_chunk or not self.spec_algorithm.supports_sampling_barrier()
 
     def prepare_encoder_info_extend(
         self, input_ids: List[array[int]], seq_lens: List[int]

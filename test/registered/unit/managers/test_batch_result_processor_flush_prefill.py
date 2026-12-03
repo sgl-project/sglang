@@ -87,7 +87,10 @@ def _batch():
         _req("r3", mask=True),
     ]
     return ScheduleBatch(
-        reqs=reqs, spec_algorithm=SpeculativeAlgorithm.NONE, chunked_req=reqs[2]
+        reqs=reqs,
+        forward_mode=ForwardMode.EXTEND,
+        spec_algorithm=SpeculativeAlgorithm.NONE,
+        chunked_req=reqs[2],
     )
 
 
@@ -126,9 +129,19 @@ def _result(batch):
     )
 
 
-def _run(cls, *, hisparse=False, decode_reqs=None, auxiliary=False):
-    """One prefill result (or a decode step over ``decode_reqs``) through ``cls``;
-    returns the log of KV calls, free group, auxiliary output and send."""
+def _run(
+    cls,
+    *,
+    hisparse=False,
+    decode_reqs=None,
+    auxiliary=False,
+    commit_first=False,
+    prefill_batch=None,
+):
+    """One prefill result (``prefill_batch``, default ``_batch()``) or a decode step
+    over ``decode_reqs`` through ``cls``,
+    committed first as the sampling barrier does under ``commit_first``; returns
+    the log of the commit, KV calls, free group, auxiliary output and send."""
     log = []
     allocator = Mock()
     allocator.free_group_begin.side_effect = lambda: log.append("free_group_begin")
@@ -157,7 +170,7 @@ def _run(cls, *, hisparse=False, decode_reqs=None, auxiliary=False):
         metrics_reporter=Mock(num_generated_tokens=0, forward_ct_decode=0),
     )
     if decode_reqs is None:
-        batch = _batch()
+        batch = prefill_batch or _batch()
     else:
         batch = ScheduleBatch(
             reqs=decode_reqs,
@@ -186,10 +199,14 @@ def _run(cls, *, hisparse=False, decode_reqs=None, auxiliary=False):
         patch(f"{BRP}.get_memory", lambda: memory),
         patch.object(cls, "_mamba_prefix_cache_update"),
     ):
+        processor = cls(**kwargs)
+        if commit_first:
+            processor.commit_result(batch, result)
+            log.append("commit")
         if decode_reqs is None:
-            cls(**kwargs).process_batch_result_prefill(batch, result)
+            processor.process_batch_result_prefill(batch, result)
         else:
-            cls(**kwargs).process_batch_result_decode(batch, result)
+            processor.process_batch_result_decode(batch, result)
     return log
 
 
@@ -232,6 +249,39 @@ class TestFlushPrefill(CustomTestCase):
                     ["free_group_begin", ("release", "r0", True)]
                     + ["consume"] * auxiliary
                     + [SEND, "free_group_end"],
+                )
+
+
+class TestCommitFirst(CustomTestCase):
+    def test_a_committed_result_is_processed_once_in_the_same_order(self):
+        """The sampling barrier commits a queued result before its processing:
+        the commit frees and sends nothing, and the processing commits nothing
+        again."""
+        for decode in (False, True):
+            with self.subTest(decode=decode):
+                logs, outputs = [], []
+                for commit_first in (False, True):
+                    if decode:
+                        reqs = [_decode_req("r0", 2), _decode_req("r1", 8)]
+                        kwargs = dict(decode_reqs=reqs)
+                    else:
+                        batch = _batch()
+                        reqs = batch.reqs
+                        kwargs = dict(prefill_batch=batch)
+                    logs.append(
+                        _run(
+                            SchedulerBatchResultProcessor,
+                            auxiliary=True,
+                            commit_first=commit_first,
+                            **kwargs,
+                        )
+                    )
+                    outputs.append([list(req.output_ids) for req in reqs])
+                self.assertEqual(logs[1], ["commit", *logs[0]])
+                self.assertEqual(outputs[1], outputs[0])
+                self.assertEqual(
+                    outputs[0],
+                    [[7, 7], [7, 8]] if decode else [[7], [8], [], []],
                 )
 
 
@@ -304,7 +354,11 @@ def _process_prefill(cache, allocator, reqs, *, lease, spies=()):
             output_streamer=Mock(),
         )
     )
-    batch = ScheduleBatch(reqs=reqs, spec_algorithm=SpeculativeAlgorithm.NONE)
+    batch = ScheduleBatch(
+        reqs=reqs,
+        forward_mode=ForwardMode.EXTEND,
+        spec_algorithm=SpeculativeAlgorithm.NONE,
+    )
     slots = allocator.state_slots
     with ExitStack() as stack:
         if not lease:

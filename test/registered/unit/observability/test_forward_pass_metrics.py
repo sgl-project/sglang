@@ -239,7 +239,7 @@ class TestDeviceTimerCapture(unittest.TestCase):
 
 
 class TestSpecDecodeLengthSnapshot(CustomTestCase):
-    def test_snapshot_precedes_settlement_and_survives_retraction(self):
+    def test_snapshot_survives_settlement_and_retraction(self):
         for algorithm in (
             SpeculativeAlgorithm.EAGLE,
             SpeculativeAlgorithm.EAGLE3,
@@ -274,8 +274,9 @@ class TestSpecDecodeLengthSnapshot(CustomTestCase):
                     accept_lens_cpu=[1, 8, 3],
                 )
 
+                # The commit takes it before appending the result's tokens.
+                reporter.snapshot_spec_decode_metrics(batch, result)
                 processor = types.SimpleNamespace(
-                    metrics_reporter=reporter,
                     model_worker=types.SimpleNamespace(on_verify_complete_cpu=Mock()),
                 )
                 SchedulerBatchResultProcessor._settle_spec_v2_verify(

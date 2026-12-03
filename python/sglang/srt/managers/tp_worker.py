@@ -310,7 +310,9 @@ class TpModelWorker(BaseTpWorker):
         draft_attention_backend: Optional[str] = None,
         random_seed: Optional[int] = None,
         load_group: LoadGroup = _DEFAULT_LOAD_GROUP,
-        sampling_barrier: Optional[Callable[[], Dict[Req, List[int]]]] = None,
+        sampling_barrier: Optional[
+            Callable[[ScheduleBatch], Dict[Req, List[int]]]
+        ] = None,
     ):
         # Parse args
         self.server_args = server_args
@@ -798,7 +800,7 @@ class TpModelWorker(BaseTpWorker):
             if not forward_batch.is_prefill_only:
                 uncommitted_output_ids = None
                 if self._samples_behind_barrier(batch, forward_batch):
-                    pending_output_ids = self.sampling_barrier()
+                    pending_output_ids = self.sampling_barrier(batch)
                     if forward_batch.sampling_info.facts.custom_logit_processor:
                         uncommitted_output_ids = [
                             pending_output_ids.get(req, []) for req in batch.reqs

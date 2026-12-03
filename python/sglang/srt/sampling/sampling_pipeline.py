@@ -208,22 +208,23 @@ class VerifyStep(msgspec.Struct, frozen=True):
         logits_output: LogitsProcessorOutput,
         *,
         host_tree: Optional[HostVerifyTree],
-        barrier: Optional[Callable[[], Dict[Req, List[int]]]],
+        barrier: Optional[Callable[[ScheduleBatch], Dict[Req, List[int]]]],
     ) -> Tuple[torch.Tensor, SamplingBatchInfo]:
         """The logits and sampling info for the worker's accept: the stages'
         output when a stage edits the logits, else the model's logits (possibly
         a vocab shard) and the batch's info. Call after the target forward
         launches, so the host work on `host_tree` overlaps it.
 
-        Under overlap, `barrier` advances the grammar FSM over the queued results
-        and returns per request the output ids they have yet to append."""
+        Under overlap, `barrier` commits the queued results or advances the grammar
+        FSM over them, and returns per request the output ids they have yet to
+        append."""
         maybe_detect_nan(logits_output.next_token_logits, "verify: model logits")
         maybe_detect_inf(logits_output.next_token_logits, "verify: model logits")
         batch = self.batch
         facts = batch.sampling_info.facts
         grammar_mask = uncommitted_output_ids = None
         if host_tree is not None:
-            pending_output_ids = barrier() if barrier is not None else {}
+            pending_output_ids = barrier(batch) if barrier is not None else {}
             if facts.grammar:
                 grammar_mask = build_verify_grammar_mask(
                     grammars=batch.sampling_info.grammars,
