@@ -813,7 +813,7 @@ class SchedulerDisaggregationPrefillMixin:
                     if lazy and req.extend_end is not None:
                         upto_tokens = min(upto_tokens, req.extend_end)
                 elif lazy and req.extend_end is not None:
-                    upto_tokens = req.extend_end
+                    upto_tokens = max(0, req.extend_end - req.disagg_decode_prefix_len)
                 if upto_tokens is not None:
                     prefetch(room, upto_tokens=upto_tokens)
                 else:

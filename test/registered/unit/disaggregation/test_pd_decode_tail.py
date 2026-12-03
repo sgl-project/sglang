@@ -656,7 +656,14 @@ class StagingPrefetchTailBoundaryTest(CustomTestCase):
     """Staging reservations follow the shortened transfer, including zero."""
 
     def _prefetch(
-        self, prompt_len, tail, *, rebootstrap=False, lazy=False, extend_end=None
+        self,
+        prompt_len,
+        tail,
+        *,
+        rebootstrap=False,
+        lazy=False,
+        extend_end=None,
+        decode_prefix_len=0,
     ):
         seen = []
         kv_mgr = SimpleNamespace(
@@ -673,6 +680,7 @@ class StagingPrefetchTailBoundaryTest(CustomTestCase):
             origin_input_ids=list(range(prompt_len)),
             disagg_rebootstrap=rebootstrap,
             extend_end=prompt_len if extend_end is None else extend_end,
+            disagg_decode_prefix_len=decode_prefix_len,
             pending_bootstrap=False,
         )
         with (
@@ -708,6 +716,20 @@ class StagingPrefetchTailBoundaryTest(CustomTestCase):
 
     def test_without_tail_keeps_the_previous_prefetch(self):
         self.assertEqual(self._prefetch(10, 0), [(7, None)])
+
+    def test_without_tail_lazy_prefetch_uses_decode_prefix_relative_tokens(self):
+        for extend_end, expected in ((12288, 4096), (4096, 0)):
+            with self.subTest(extend_end=extend_end):
+                self.assertEqual(
+                    self._prefetch(
+                        20480,
+                        0,
+                        lazy=True,
+                        extend_end=extend_end,
+                        decode_prefix_len=8192,
+                    ),
+                    [(7, expected)],
+                )
 
 
 class TailTerminalHandoffTest(CustomTestCase):
