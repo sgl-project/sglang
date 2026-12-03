@@ -39,6 +39,7 @@ import msgspec
 from sglang.srt.arg_groups.prefill_buffer_ceiling import prefill_buffer_ceiling_of
 
 if TYPE_CHECKING:
+    from sglang.srt.configs.model_execution import ModelExecutionConfig, ModelRole
     from sglang.srt.model_executor.runner_utils.pool import GraphPoolBorrowState
     from sglang.srt.server_args import ServerArgs
 
@@ -1693,7 +1694,9 @@ def publish_role() -> str | None:
     return _CONTEXT._publish_role
 
 
-def install_model_execution_configs(table: Mapping[Any, Any]) -> None:
+def install_model_execution_configs(
+    table: Mapping[ModelRole, ModelExecutionConfig],
+) -> None:
     """Install every model's resolved execution config, once per publish.
 
     The ``model`` namespace keeps the table until the next ``publish``
