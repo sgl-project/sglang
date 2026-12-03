@@ -423,15 +423,24 @@ def _m3_exec(a2a_backend):
 
 
 class TestMiniMaxM3SpGate(CustomTestCase):
-    def _supported(self, a2a_backend, *, cuda=True, **parallel):
+    def _supported(self, a2a_backend, *, cuda=True, disagg_mode="null", **parallel):
         with (
             patch.object(
                 layernorm_sp, "get_parallel", return_value=_m3_parallel(**parallel)
             ),
             patch.object(layernorm_sp, "get_exec", return_value=_m3_exec(a2a_backend)),
             patch.object(layernorm_sp, "is_cuda", return_value=cuda),
+            patch.object(
+                layernorm_sp,
+                "get_disagg",
+                return_value=SimpleNamespace(disaggregation_mode=disagg_mode),
+            ),
         ):
             return layernorm_sp._minimax_m3_sp_supported()
+
+    def test_pd_decode_server_is_rejected(self):
+        self.assertFalse(self._supported("none", disagg_mode="decode"))
+        self.assertTrue(self._supported("none", disagg_mode="prefill"))
 
     def test_tp_moe_is_supported(self):
         self.assertTrue(self._supported("none"))

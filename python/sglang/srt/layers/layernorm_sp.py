@@ -41,6 +41,7 @@ import torch
 import torch.distributed as dist
 
 from sglang.srt.runtime_context import (
+    get_disagg,
     get_exec,
     get_flags,
     get_forward,
@@ -115,7 +116,8 @@ def _minimax_m3_sp_min_tokens(architecture: Optional[str]) -> int:
 
 def _minimax_m3_sp_supported() -> bool:
     """CUDA TP2 without attention DP/CP or PP, with TP MoE or MegaMoE over the TP
-    ranks: the setup where SP reproduces the replicated path bitwise."""
+    ranks, on a server that runs extends (not a PD decode server): the setup
+    where SP reproduces the replicated path bitwise."""
     from sglang.srt.model_executor.cuda_graph_config import Backend
 
     parallel = get_parallel()
@@ -145,6 +147,7 @@ def _minimax_m3_sp_supported() -> bool:
         and parallel.moe_dense_tp_size != 1
         and a2a_supported
         and graph_ok
+        and get_disagg().disaggregation_mode != "decode"
     )
 
 
