@@ -563,7 +563,7 @@ class DefaultModelLoader(BaseModelLoader):
             allow_patterns = ["*.bin"]
         elif load_format == LoadFormat.DUMMY:
             raise ValueError(
-                f"DUMMY load_format should use DummyModelLoader and not call _prepare_weights"
+                "DUMMY load_format should use DummyModelLoader and not call _prepare_weights"
             )
         else:
             raise ValueError(f"Unknown load_format: {load_format}")
@@ -1064,6 +1064,11 @@ class DefaultModelLoader(BaseModelLoader):
             # For full ModelOpt quantization, use ModelOptModelLoader
             return model.eval()
 
+        if envs.SGLANG_CPU_QUANTIZATION.get():
+            return load_model_with_cpu_quantization(
+                self, model_config=model_config, device_config=device_config
+            )
+
         target_device = torch.device(device_config.device)
         quant_config = _get_quantization_config(model_config, self.load_config)
         with set_default_torch_dtype(model_config.dtype):
@@ -1088,7 +1093,7 @@ class DefaultModelLoader(BaseModelLoader):
     @staticmethod
     def load_weights_only(model, weights, target_device):
         # Used in tests to verify memory savings when using online quantization.
-        if is_cuda_alike():
+        if is_cuda_alike() and target_device.type == "cuda":
             peak_memory = torch.cuda.max_memory_allocated()
             logger.debug(
                 "Peak GPU memory before loading weights: %s GiB",
@@ -1122,7 +1127,7 @@ class DefaultModelLoader(BaseModelLoader):
             torch.cuda.empty_cache()
 
         # Used in tests to verify memory savings when using online quantization.
-        if is_cuda_alike():
+        if is_cuda_alike() and target_device.type == "cuda":
             memory_end = get_available_gpu_memory(
                 target_device.type, gpu_id=torch.cuda.current_device()
             )
@@ -3599,37 +3604,102 @@ class RemoteModelLoader(BaseModelLoader):
         return model.eval()
 
 
+def _move_tensor_to_device(
+    tensor: torch.Tensor, target_device: torch.device
+) -> torch.Tensor:
+    if tensor.is_meta or tensor.device == target_device:
+        return tensor
+    return tensor.to(target_device)
+
+
+def _move_module_to_device(module: nn.Module, target_device: torch.device) -> None:
+    """Move registered state without replacing tied parameters or host metadata."""
+
+    # Mutate parameter/buffer data in-place so tied nn.Parameter objects keep
+    # identical object identity across separate module moves even when
+    # torch.__future__.get_overwrite_module_params_on_conversion() is enabled.
+    for param in module.parameters():
+        moved = _move_tensor_to_device(param.data, target_device)
+        if moved is not param.data:
+            param.data = moved
+    for buf in module.buffers():
+        moved = _move_tensor_to_device(buf.data, target_device)
+        if moved is not buf.data:
+            buf.data = moved
+    for sub in module.modules():
+        if isinstance(sub, RadixLinearAttention):
+            # These are views, not independent caches. Copying them would leave
+            # inference reading stale weights after an in-place weight reload.
+            def rebind_view(tensor):
+                if not isinstance(tensor, torch.Tensor) or tensor.is_meta:
+                    return tensor
+                base = tensor._base
+                if base is None or base.is_meta:
+                    return tensor
+                return base.as_strided(
+                    tensor.size(), tensor.stride(), tensor.storage_offset()
+                )
+
+            weights = sub.conv_weights
+            sub.conv_weights = (
+                tuple(rebind_view(t) for t in weights)
+                if isinstance(weights, tuple)
+                else rebind_view(weights)
+            )
+
+
 def load_model_with_cpu_quantization(
     self,
     *,
     model_config: ModelConfig,
     device_config: DeviceConfig,
 ) -> nn.Module:
+    if getattr(
+        getattr(model_config, "hf_config", None), "ple_offload_embedding", False
+    ):
+        raise ValueError(
+            "SGLANG_CPU_QUANTIZATION does not support PLE embedding offload; "
+            "disable it with --no-ple-offload-embedding."
+        )
     target_device = torch.device(device_config.device)
+    if target_device.type != "cpu":
+        target_device = torch.empty(0, device=target_device).device
     quant_config = _get_quantization_config(model_config, self.load_config)
     with set_default_torch_dtype(model_config.dtype):
-        model = _initialize_model(
-            model_config,
-            self.load_config,
-            quant_config,
-        )
+        with torch.device("cpu"):
+            model = _initialize_model(
+                model_config,
+                self.load_config,
+                quant_config,
+            )
 
-        if not isinstance(self, DummyModelLoader):
-            model.load_weights(self._get_all_weights(model_config, model))
+        if isinstance(self, DummyModelLoader):
+            initialize_dummy_weights(model)
+            post_load_weights(model)
+        else:
+            self.load_weights_only(
+                model,
+                self._get_all_weights(model_config, model),
+                target_device,
+            )
 
-        for _, module in model.named_modules():
-            quant_method = getattr(module, "quant_method", None)
-            if quant_method is not None:
-                # When quant methods need to process weights after loading
-                # (for repacking, quantizing, etc), they expect parameters
-                # to be on the global target device. This scope is for the
-                # case where cpu offloading is used, where we will move the
-                # parameters onto device for processing and back off after.
-                with device_loading_context(module, target_device):
-                    quant_method.process_weights_after_loading(module)
+        for module, quant_method in _modules_with_quant_method(model):
+            # Stage each module directly onto target_device and quantize in-place
+            # so full-precision CPU tensors are freed immediately and quantized
+            # weights remain resident on target_device without bouncing back
+            # through pinned host memory.
+            if target_device.type != "cpu":
+                _move_module_to_device(module, target_device)
+            quant_method.process_weights_after_loading(module)
 
-        model.to(target_device)
+        finalize_gfx115_weight_padding(model)
 
+        if target_device.type != "cpu":
+            _move_module_to_device(model, target_device)
+            if is_cuda_alike():
+                current_platform.empty_cache()
+
+    self.counter_after_loading_weights = time.perf_counter()
     return model.eval()
 
 
