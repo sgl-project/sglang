@@ -149,7 +149,8 @@ if PREFILL_TILE_BUDGET_MODE not in {"legacy", "compact"}:
 
 # Arbitrary; bounds per-round prefix work on the waiting queue.
 WAITING_QUEUE_PREFIX_MATCH_MAX = 128
-# peek-lpm has no 128 cutoff (see SGLANG_PEEK_LPM_PREFIX_MATCH_MAX).
+# Passes peek-lpm ranks by its walk have no 128 cutoff (see
+# SGLANG_PEEK_LPM_PREFIX_MATCH_MAX); every other pass is lpm's, cutoff included.
 PEEK_LPM_PREFIX_MATCH_MAX = envs.SGLANG_PEEK_LPM_PREFIX_MATCH_MAX.get()
 # Bound the walk cost using scheduling passes, which agree across TP ranks.
 WAITING_PREFIX_REFRESH_INTERVAL = 32
@@ -274,7 +275,7 @@ class SchedulePolicy:
 
         # peek-lpm: the waiting queue as an incrementally-maintained radix tree,
         # walked against the cache. Outside the walk's scope (see
-        # PendingQueueTree.attach_cache) no tree is kept: peek-lpm is lpm.
+        # PendingQueueTree.attach_cache) no tree is kept and the policy is lpm.
         self.pending_tree: Optional[PendingQueueTree] = None
         if self.policy == CacheAwarePolicy.PEEK_LPM:
             pending_tree = PendingQueueTree()
@@ -284,10 +285,9 @@ class SchedulePolicy:
                 logger.info("peek-lpm: ranking by the pending-tree walk")
             else:
                 logger.info(
-                    "peek-lpm: outside the walk's scope (%s); "
-                    "matching each request as lpm does",
-                    why,
+                    "peek-lpm: outside the walk's scope (%s); running as lpm", why
                 )
+                self.policy = CacheAwarePolicy.LPM
 
         # UniBoost state; inert unless the schedule policy is "uniboost".
         self.uniboost_gamma = uniboost_gamma
@@ -375,7 +375,14 @@ class SchedulePolicy:
                 + [r for r in tail if id(r) not in next_ids]
             )
 
-        policy = self._determine_active_policy(waiting_queue)
+        # Only peek-lpm inside the walk's scope keeps a pending tree; None when
+        # this pass is not walkable (it is then ranked exactly as lpm ranks it).
+        device_hits = (
+            self.pending_tree.device_hits(waiting_queue)
+            if self.pending_tree is not None
+            else None
+        )
+        policy = self._determine_active_policy(waiting_queue, device_hits is not None)
         touch_policy = policy
 
         # Cache-agnostic policies sort without matching; match anyway so the load
@@ -396,12 +403,6 @@ class SchedulePolicy:
         elif policy == CacheAwarePolicy.UNIBOOST:
             self._sort_by_uniboost(waiting_queue)
         elif isinstance(policy, CacheAwarePolicy):
-            # Only peek-lpm inside the walk's scope keeps a pending tree.
-            device_hits = (
-                self.pending_tree.device_hits(waiting_queue)
-                if self.pending_tree is not None
-                else None
-            )
             if device_hits is not None:
                 # No request was matched, so the walk does not refresh their
                 # prefixes' recency: let the waiting-prefix refresh do it.
@@ -578,12 +579,19 @@ class SchedulePolicy:
         for r in reversed(waiting_queue[:WAITING_QUEUE_PREFIX_MATCH_MAX]):
             touch_waiting_prefix(r, self.tree_cache)
 
-    def _determine_active_policy(self, waiting_queue: List[Req]) -> Policy:
+    def _determine_active_policy(
+        self, waiting_queue: List[Req], walked: Optional[bool] = None
+    ) -> Policy:
         if self.policy == CacheAwarePolicy.PEEK_LPM:
-            # Unbounded by default; a positive override re-imposes a cutoff.
-            if PEEK_LPM_PREFIX_MATCH_MAX and len(waiting_queue) > (
-                PEEK_LPM_PREFIX_MATCH_MAX
-            ):
+            # A pass ranked by the walk is unbounded by default (a positive
+            # SGLANG_PEEK_LPM_PREFIX_MATCH_MAX re-imposes a cutoff); any other
+            # pass is lpm's, with lpm's cutoff.
+            if walked is None:
+                walked = self.pending_tree.walkable()
+            cap = (
+                PEEK_LPM_PREFIX_MATCH_MAX if walked else WAITING_QUEUE_PREFIX_MATCH_MAX
+            )
+            if cap and len(waiting_queue) > cap:
                 return CacheAgnosticPolicy.FCFS
             return self.policy
         if (

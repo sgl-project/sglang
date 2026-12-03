@@ -108,9 +108,10 @@ class TestPendingQueueTree(CustomTestCase):
 
     def test_out_of_scope_cache_keeps_no_tree(self):
         # A non-unified cache is outside the walk's scope: peek-lpm keeps no
-        # pending tree and matches per request, as lpm does.
+        # pending tree and is lpm (cutoff and bounded window included).
         sp = _policy("peek-lpm", _cache_with([1, 2, 3]))
         self.assertIsNone(sp.pending_tree)
+        self.assertEqual(sp.policy, CacheAwarePolicy.LPM)
         q = [_make_req("a", [1, 2, 3, 4]), _make_req("b", [9, 9])]
         self.assertEqual([r.rid for r in sp.calc_priority(q)], ["a", "b"])
 
@@ -375,10 +376,10 @@ class TestPendingTreeWalkMatchesMatching(CustomTestCase):
             all(r.num_matched_prefix_tokens == len(warm) for r in q if r.rid[0] == "w")
         )
 
-    def test_fallback_unbounded_by_default(self):
-        # One cache_salt request makes the pass unwalkable, so peek-lpm matches
-        # per request. It still ranks the whole queue past lpm's 128 cutoff by
-        # default; SGLANG_PEEK_LPM_PREFIX_MATCH_MAX re-imposes an FCFS cutoff.
+    def test_unwalkable_pass_keeps_lpm_cutoff(self):
+        # One cache_salt request makes the pass unwalkable: peek-lpm matches per
+        # request exactly as lpm does, so lpm's 128 cutoff applies (FCFS above it).
+        # Once that request leaves, the walk ranks the deep queue again.
         from sglang.srt.managers import schedule_policy as spm
 
         warm = list(range(100, 160))
@@ -393,18 +394,24 @@ class TestPendingTreeWalkMatchesMatching(CustomTestCase):
         q[3].cache_salt = "tenant-a"
 
         sp = _policy("peek-lpm", self.cache)
-        self.assertIsNone(sp.pending_tree.device_hits(q))
-        self.assertFalse(sp.pending_tree.walkable())
-        self.assertEqual(sp._determine_active_policy(q), CacheAwarePolicy.PEEK_LPM)
         order = [r.rid for r in sp.calc_priority(list(q))]
-        self.assertFalse(sp._bounded_active)
-        warm_ids = {r.rid for r in q if r.rid[0] == "w"}
-        # Cache-aware past the cutoff: every warm request precedes every cold one.
-        self.assertEqual(set(order[: len(warm_ids)]), warm_ids)
+        self.assertFalse(sp.pending_tree.walkable())
+        self.assertEqual(order, [r.rid for r in q])  # lpm above 128: FCFS
+        self.assertEqual(
+            sp._determine_active_policy(q, False), spm.CacheAgnosticPolicy.FCFS
+        )
+        self.assertEqual(
+            sp._determine_active_policy(q[:128], False), CacheAwarePolicy.PEEK_LPM
+        )
 
+        rest = q[:3] + q[4:]
+        order = [r.rid for r in sp.calc_priority(list(rest))]
+        self.assertTrue(sp.pending_tree.walkable())
+        warm_ids = {r.rid for r in rest if r.rid[0] == "w"}
+        self.assertEqual(set(order[: len(warm_ids)]), warm_ids)
         with patch.object(spm, "PEEK_LPM_PREFIX_MATCH_MAX", 128):
             self.assertEqual(
-                sp._determine_active_policy(q), spm.CacheAgnosticPolicy.FCFS
+                sp._determine_active_policy(rest, True), spm.CacheAgnosticPolicy.FCFS
             )
 
 
