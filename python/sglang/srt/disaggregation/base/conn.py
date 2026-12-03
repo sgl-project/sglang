@@ -258,6 +258,11 @@ class BaseKVSender(ABC):
         """
         ...
 
+    def failed_by_requested_abort(self) -> bool:
+        """Whether this rank's failure is an abort the client or decode asked
+        for; read-only, unlike failure_exception, which consumes the failure."""
+        return False
+
     def clear(self):
         """
         Clear any internal states.
