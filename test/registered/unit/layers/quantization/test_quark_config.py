@@ -271,9 +271,12 @@ class TestParseNvfp4Excludes(CustomTestCase):
     def test_already_regex_entries_pass_through_and_match(self):
         # wrapping an already-`re:` entry with another `re:` +
         # fnmatch.translate produced `re:(?s:re:\\..*...)` which never matches,
-        excludes = _parse_nvfp4_excludes(
-            {"ignore": [r"re:.*linear_attn\.in_proj_a$", "mtp*"]}
-        )
+        excludes = QuarkConfig._create_online_mxfp4_config(
+            model_type="qwen3_5_moe",
+            source_excludes=_parse_nvfp4_excludes(
+                {"ignore": [r"re:.*linear_attn\.in_proj_a$", "mtp*"]}
+            ),
+        )["exclude"]
         self.assertTrue(
             check_equal_or_regex_match("model.layers.0.linear_attn.in_proj_a", excludes)
         )

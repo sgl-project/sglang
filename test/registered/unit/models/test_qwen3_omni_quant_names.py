@@ -20,6 +20,11 @@ from sglang.srt.layers.quantization.compressed_tensors.compressed_tensors import
     CompressedTensorsConfig,
 )
 from sglang.srt.layers.quantization.gptq.gptq import _CheckpointTensorManifest
+from sglang.srt.layers.quantization.quark.quark import (
+    QuarkConfig,
+    _parse_nvfp4_excludes,
+)
+from sglang.srt.layers.quantization.quark.utils import should_ignore_layer
 from sglang.srt.models.qwen3_omni_moe import Qwen3OmniMoeForConditionalGeneration
 from sglang.test.test_utils import CustomTestCase
 
@@ -220,6 +225,48 @@ class TestQwen3OmniQuantNames(CustomTestCase):
     def test_text_model_names_are_renamed_to_language_model(self):
         self.assertIsNone(self.scheme("model.language_model.layers.0.mlp.gate"))
         self.assertIsNone(self.scheme("lm_head"))
+
+
+class TestQwen3OmniQuarkRequantExcludes(CustomTestCase):
+    """`--quantization quark_mxfp4` turns a source's fnmatch excludes into `re:`
+    entries; the mapper must rename the glob before that, since it passes `re:`
+    entries through."""
+
+    def _excludes(self, source_excludes):
+        quant_config = QuarkConfig(
+            quant_config=QuarkConfig._create_online_mxfp4_config(
+                model_type="qwen3_omni_moe",
+                source_excludes=_parse_nvfp4_excludes({"exclude": source_excludes}),
+            ),
+            hf_config=SimpleNamespace(model_type="qwen3_omni_moe"),
+        )
+        quant_config.apply_weight_name_mapper(_omni_mapper())
+        return quant_config.exclude_layers
+
+    def test_checkpoint_globs_exclude_the_layers_sglang_builds(self):
+        excludes = self._excludes(
+            ["*blocks.*.attn.qkv", "thinker.visual.merger*", "thinker.audio_tower.*"]
+        )
+        for name in (
+            "visual.blocks.0.attn.qkv_proj",
+            "visual.blocks.26.attn.qkv_proj",
+            "visual.merger.mlp.0",
+            "visual.merger_list.0.mlp.2",
+            "audio_tower.proj1",
+        ):
+            with self.subTest(name=name):
+                self.assertTrue(should_ignore_layer(name, ignore=excludes))
+        for name in (
+            "visual.blocks.0.attn.proj",
+            "model.language_model.layers.0.self_attn.qkv_proj",
+        ):
+            with self.subTest(name=name):
+                self.assertFalse(should_ignore_layer(name, ignore=excludes))
+
+    def test_regex_excludes_keep_their_spelling(self):
+        excludes = self._excludes([r"re:visual\..*"])
+        self.assertIn(r"re:visual\..*", excludes)
+        self.assertIn("re:.*lm_head", excludes)
 
 
 if __name__ == "__main__":
