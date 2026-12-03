@@ -8,6 +8,10 @@ from sglang.srt.distributed.communication_op import (
     tensor_model_parallel_all_gather,
 )
 from sglang.srt.runtime_context import get_parallel
+from sglang.srt.utils.device import is_npu
+
+if is_npu():
+    from sgl_kernel_npu.operators import activation as npu_activation_ops
 
 
 # =============================================================================
@@ -25,7 +29,7 @@ class BaseActivation(ABC):
 # =============================================================================
 class NPUSwiglu(BaseActivation):
     def _apply_activation(self, hidden_states: torch.Tensor):
-        return torch.ops.npu.npu_swiglu(hidden_states), None
+        return npu_activation_ops.swiglu(hidden_states), None
 
 
 class NPUSwigluWithLimit(BaseActivation):
@@ -285,7 +289,7 @@ class NPUSwigluStepAndMul(BaseActivation):
     def _apply_activation(self, hidden_states: torch.Tensor):
         if self._clamp_limit is not None:
             return self._swiglustep_and_mul(hidden_states, self._clamp_limit), None
-        return torch.ops.npu.npu_swiglu(hidden_states), None
+        return npu_activation_ops.swiglu(hidden_states), None
 
     @staticmethod
     def _swiglustep_and_mul(x: torch.Tensor, limit: float = 7.0) -> torch.Tensor:
