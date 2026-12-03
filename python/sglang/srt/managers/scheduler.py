@@ -19,6 +19,7 @@ import math
 import os
 import signal
 import sys
+import threading
 import time
 from array import array
 from collections import deque
@@ -67,6 +68,7 @@ import psutil  # isort: skip
 import setproctitle
 import torch
 import torch.distributed
+from tqdm import tqdm
 
 if TYPE_CHECKING:
     from torch.cuda import Stream as CudaStream
@@ -7581,6 +7583,9 @@ def configure_scheduler_process(
     the context. display_* ranks are cosmetic; runtime ranks stay local.
     """
     kill_itself_when_parent_died()
+    # Each spawned scheduler owns its progress bars. A thread lock is sufficient
+    # and avoids leaking tqdm's default POSIX semaphore when the worker is killed.
+    tqdm.set_lock(threading.RLock())
     if envs.SGLANG_RUST_SERVER.get():
         claim_sigterm_before_compiles()
 

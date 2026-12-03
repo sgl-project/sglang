@@ -33,6 +33,7 @@ import tempfile
 import threading
 import time
 import types
+from multiprocessing import resource_tracker
 from typing import (
     Any,
     AsyncIterator,
@@ -1522,7 +1523,15 @@ class Engine(EngineScoreMixin, EngineBase):
                 self._terminate_weight_cache_daemons(daemon_procs)
                 self._weight_cache_daemon_procs = []
 
-            kill_process_tree(os.getpid(), include_parent=False, wait_timeout=60)
+            # The caller can still own semaphores/shared memory after shutdown.
+            # Killing its tracker loses their registrations and makes subsequent
+            # finalizers restart an empty tracker, causing UNREGISTER KeyErrors.
+            kill_process_tree(
+                os.getpid(),
+                include_parent=False,
+                skip_pid=resource_tracker._resource_tracker._pid,
+                wait_timeout=60,
+            )
         finally:
             if isinstance(self.tokenizer_manager, TokenizerManager):
                 mm_processor = getattr(self.tokenizer_manager, "mm_processor", None)
