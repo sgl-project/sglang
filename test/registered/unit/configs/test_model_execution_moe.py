@@ -89,7 +89,9 @@ class TestDraftMoeBackends(CustomTestCase):
                 self.assertFalse(target.is_draft)
                 self.assertEqual(
                     draft.runner_backend,
-                    MoeRunnerBackend.DEEP_GEMM if own_runner else MoeRunnerBackend.TRITON,
+                    MoeRunnerBackend.DEEP_GEMM
+                    if own_runner
+                    else MoeRunnerBackend.TRITON,
                 )
                 self.assertEqual(
                     draft.a2a_backend,
