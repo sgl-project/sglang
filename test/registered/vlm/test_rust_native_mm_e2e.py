@@ -10,6 +10,7 @@ import importlib.util
 import io
 import os
 import unittest
+import urllib.parse
 
 import numpy as np
 import requests
@@ -47,6 +48,34 @@ def solid_image_data_url(fmt):
     return f"data:image/{fmt.lower()};base64,{encoded}"
 
 
+def media_fetch_is_proxied(url):
+    # Mirrors the proxy guard of http_get in rust/sglang-mm/src/common/fetch.rs,
+    # for a hostname URL without a port, which no port or CIDR entry can match.
+    parsed = urllib.parse.urlsplit(url)
+    scheme_key = f"{parsed.scheme}_proxy"
+    proxy_keys = (scheme_key, scheme_key.upper(), "all_proxy", "ALL_PROXY")
+    if not any(os.environ.get(key) for key in proxy_keys):
+        return False
+    no_proxy = next(
+        (os.environ[key] for key in ("no_proxy", "NO_PROXY") if key in os.environ), ""
+    )
+    entries = (entry.strip().lstrip(".").lower() for entry in no_proxy.split(","))
+    host = parsed.hostname
+    return not any(
+        entry == "*" or host == entry or host.endswith("." + entry)
+        for entry in entries
+        if entry
+    )
+
+
+# The Rust media fetcher refuses any fetch that an environment proxy would route,
+# so a test that fetches IMAGE_URL cannot pass on such a host.
+skip_if_image_url_proxied = unittest.skipIf(
+    media_fetch_is_proxied(IMAGE_URL),
+    "Rust media fetches refuse proxies, and NO_PROXY does not cover IMAGE_URL",
+)
+
+
 @unittest.skipIf(
     importlib.util.find_spec("sglang.srt.rust_extensions._server") is None,
     "sglang-server rust extension not installed (e.g. AMD suite)",
@@ -81,6 +110,7 @@ class TestRustServerMm(CustomTestCase):
         self.assertEqual(response.status_code, 200, response.text)
         return response.json()["text"].lower()
 
+    @skip_if_image_url_proxied
     def test_single_image_url(self):
         text = self.generate(
             chat_prompt("Describe this image in one sentence."), [IMAGE_URL]
@@ -88,6 +118,7 @@ class TestRustServerMm(CustomTestCase):
         keywords = ("iron", "man", "taxi", "cab", "car", "suv", "street")
         self.assertTrue(any(w in text for w in keywords), text)
 
+    @skip_if_image_url_proxied
     def test_two_images(self):
         red = solid_image_data_url("PNG")
         text = self.generate(

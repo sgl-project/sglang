@@ -24,7 +24,7 @@ from sglang.srt.managers.io_struct import (
     SessionParams,
     TokenizedGenerateReqInput,
 )
-from sglang.srt.managers.schedule_batch import Req
+from sglang.srt.managers.req import Req
 from sglang.srt.managers.scheduler import Scheduler
 from sglang.srt.managers.tokenizer_manager import TokenizerManager
 from sglang.srt.observability.req_time_stats import APIServerReqTimeStats
@@ -66,9 +66,13 @@ def _scheduler(sessions, queued):
     scheduler.session_controller = sessions
     scheduler.enable_session_radix_cache = False
     scheduler.disaggregation_mode = DisaggregationMode.NULL
-    scheduler.model_config = SimpleNamespace(hf_eos_token_id=None, vocab_size=VOCAB)
+    scheduler.model_config = SimpleNamespace(
+        hf_eos_token_id=None, vocab_size=VOCAB, token_id_vocab_size=VOCAB
+    )
     scheduler.metrics_reporter = SimpleNamespace(enable_metrics=False)
-    scheduler.kv_events_publisher = SimpleNamespace(enable_kv_cache_events=False)
+    scheduler.kv_events_publisher = SimpleNamespace(
+        enable_kv_cache_events=False, storage_publishes_kv_events=False
+    )
     scheduler.tokenizer = None
     scheduler.dllm_config = None
     scheduler._maybe_namespace_elastic_radix_cache = lambda req: None
@@ -124,7 +128,9 @@ class TestRequestClassOverridePoints(CustomTestCase):
         manager.preferred_sampling_params = None
         manager.sampling_params_class = SamplingParams
         manager.tokenizer = None
-        manager.model_config = SimpleNamespace(vocab_size=VOCAB)
+        manager.model_config = SimpleNamespace(
+            vocab_size=VOCAB, token_id_vocab_size=VOCAB
+        )
         manager.fake_bootstrap_room_counter = 0
         manager.rid_to_state = {
             "r0": SimpleNamespace(time_stats=APIServerReqTimeStats(), abort_sent=False)

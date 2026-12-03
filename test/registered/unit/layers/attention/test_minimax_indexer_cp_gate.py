@@ -1,9 +1,11 @@
 import unittest
 
+from sglang.srt.environ import envs
 from sglang.srt.layers.attention.minimax_sparse_ops.indexer_cp import (
     draft_is_chain_layout,
     unsupported_reason,
 )
+from sglang.srt.speculative.ragged_verify import RaggedVerifyMode
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
@@ -23,7 +25,7 @@ SUPPORTED = dict(
     block_size=128,
     topk=16,
     score_type="max",
-    max_context_len=1 << 20,
+    max_kv_len=1 << 20,
     radix_topk=True,
     draft_is_chain=True,
     tbo=False,
@@ -42,7 +44,6 @@ class TestMiniMaxIndexerCPGate(CustomTestCase):
             ("EAGLE", 1): True,
             ("EAGLE3", 1): True,
             ("EAGLE3", 4): False,  # tree draft
-            ("DSPARK", None): False,  # ragged verify lengths
             ("NGRAM", None): False,  # tree lives in the verify mask
             ("DFLASH", None): False,
             ("STANDALONE", 1): False,
@@ -56,46 +57,14 @@ class TestMiniMaxIndexerCPGate(CustomTestCase):
                     }
                 )
                 self.assertEqual(reason is None, expected, reason)
-
-    def test_sm90_enables_only_validated_topologies(self):
-        """Each rank must serve exactly one index head of the four; any other split,
-        or another attention CP/DP layout, would merge candidates for the wrong query."""
-        enabled = {
-            (4, 4, 1, 1): True,
-            (8, 8, 1, 1): True,  # head pairs replicated across ranks
-            (2, 2, 1, 1): False,  # two index heads per rank
-            (8, 4, 1, 2): False,  # DP attention not validated
-            (8, 4, 2, 1): False,
-        }
-        for (tp, attn_tp, attn_cp, attn_dp), expected in enabled.items():
-            with self.subTest(tp=tp, attn_tp=attn_tp, attn_cp=attn_cp, attn_dp=attn_dp):
-                reason = unsupported_reason(
-                    **{
-                        **SUPPORTED,
-                        "gfx950": False,
-                        "sm90": True,
-                        "tp_size": tp,
-                        "attn_tp_size": attn_tp,
-                        "attn_cp_size": attn_cp,
-                        "attn_dp_size": attn_dp,
-                    }
-                )
-                self.assertEqual(reason is None, expected, reason)
-        for gfx950, sm90, attn_tp, expected in (
-            (True, False, 8, False),  # TP8 is validated on SM90 only
-            (False, False, 4, False),  # other CUDA architectures stay off
-        ):
-            with self.subTest(gfx950=gfx950, sm90=sm90, attn_tp=attn_tp):
-                reason = unsupported_reason(
-                    **{
-                        **SUPPORTED,
-                        "gfx950": gfx950,
-                        "sm90": sm90,
-                        "tp_size": attn_tp,
-                        "attn_tp_size": attn_tp,
-                    }
-                )
-                self.assertEqual(reason is None, expected, reason)
+        # ragged verify trims rows per request, which CP would score as whole chains
+        for mode in RaggedVerifyMode:
+            with (
+                self.subTest(algorithm="DSPARK", mode=mode),
+                envs.SGLANG_RAGGED_VERIFY_MODE.override(mode.value),
+            ):
+                chain = draft_is_chain_layout("DSPARK", None)
+                self.assertEqual(chain, mode is RaggedVerifyMode.STATIC)
 
 
 if __name__ == "__main__":

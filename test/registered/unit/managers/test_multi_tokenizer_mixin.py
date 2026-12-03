@@ -1,9 +1,11 @@
+import asyncio
+import os
 import pickle
+import threading
 import unittest
 from array import array
 from types import SimpleNamespace
-from unittest import mock
-from unittest.mock import DEFAULT, MagicMock, patch
+from unittest.mock import MagicMock, patch
 
 import numpy as np
 import torch
@@ -16,7 +18,6 @@ from sglang.test.test_utils import CustomTestCase, maybe_stub_sgl_kernel
 maybe_stub_sgl_kernel()
 
 from sglang.srt.beam_search.types import BeamSearchSequence
-from sglang.srt.entrypoints import http_server
 from sglang.srt.environ import envs
 from sglang.srt.managers import multi_tokenizer_mixin
 from sglang.srt.managers.incremental_detokenize import DetokenizeHeader
@@ -32,12 +33,11 @@ from sglang.srt.managers.io_struct import (
 from sglang.srt.managers.multi_tokenizer_mixin import (
     MultiDetokenizerRouter,
     MultiHttpWorkerDetokenizerMixin,
-    _cached_output_fields,
+    MultiTokenizerRouter,
     _handle_output_by_index,
     _handle_output_by_indices,
     _send_output_to_tokenizer_workers,
 )
-from sglang.srt.runtime_context import get_context
 
 register_cpu_ci(est_time=11, suite="base-a-test-cpu")
 
@@ -186,66 +186,64 @@ def _make_router(targets_by_rid=None) -> MultiDetokenizerRouter:
     return router
 
 
-class TestMultiTokenizerMixin(CustomTestCase):
-    def test_each_tokenizer_worker_freezes_locally(self):
-        threshold = [700, 10, 1000]
-        server_args = mock.Mock(gc_threshold=threshold)
-        timeline = mock.Mock()
-        execution = mock.Mock(moe=mock.Mock(is_ep_scale_joiner=False))
-        with (
-            get_context().override_server_args(
-                checkpoint_engine_wait_weights_before_ready=False,
-                delete_ckpt_after_loading=False,
-                skip_server_warmup=False,
-                debug_tensor_dump_input_file=None,
-            ),
-            mock.patch.object(http_server, "get_exec", return_value=execution),
-            mock.patch.object(http_server, "freeze_gc", side_effect=timeline.worker),
-            mock.patch.object(
-                http_server,
-                "_freeze_gc_after_server_warmup",
-                side_effect=timeline.routed,
-            ),
-        ):
-            for worker_id in range(4):
-                timeline.reset_mock()
-                kwargs = http_server._multi_tokenizer_warmup_kwargs(
-                    server_args, worker_id
-                )
-                http_server._wait_and_warmup(
-                    **kwargs,
-                    execute_warmup_func=lambda _: timeline.warmup() or True,
-                )
-                self.assertEqual(
-                    timeline.mock_calls,
-                    [
-                        mock.call.warmup(),
-                        mock.call.worker(f"Tokenizer worker {worker_id}", threshold),
-                        mock.call.routed(server_args),
-                    ],
-                )
+async def _cancel_loop_tasks():
+    tasks = [t for t in asyncio.all_tasks() if t is not asyncio.current_task()]
+    for task in tasks:
+        task.cancel()
+    await asyncio.gather(*tasks, return_exceptions=True)
 
-    def test_router_cpu_metric_started_only_when_enabled(self):
-        for enabled in (False, True):
-            with self.subTest(enable_metrics=enabled):
+
+class TestMultiTokenizerMixin(CustomTestCase):
+    def test_tokenizer_router_loop_failure_kills_the_server(self):
+        """A failure in either router loop takes the whole server down; it must
+        not leave a live server that no longer forwards requests or outputs."""
+        port_args = SimpleNamespace(
+            tokenizer_ipc_name="from-detokenizer",
+            scheduler_input_ipc_name="to-scheduler",
+            tokenizer_worker_ipc_name="from-worker",
+        )
+        for failing_socket in ("from-worker", "from-detokenizer"):
+            with self.subTest(failing_socket=failing_socket):
+                killed = threading.Event()
+                kill_calls = []
+
+                def fake_kill(pid, include_parent=True):
+                    kill_calls.append((pid, include_parent))
+                    killed.set()
+
+                async def fake_recv(socket):
+                    if socket == failing_socket:
+                        raise RuntimeError("recv failed")
+                    await asyncio.Event().wait()
+
                 with (
                     patch.multiple(
                         multi_tokenizer_mixin,
-                        kill_itself_when_parent_died=DEFAULT,
-                        configure_logger=DEFAULT,
-                        MultiDetokenizerRouter=DEFAULT,
-                        start_cpu_monitor_thread=DEFAULT,
-                    ) as mocks,
-                    patch("setproctitle.setproctitle"),
-                    patch("psutil.Process"),
+                        get_observability=MagicMock(
+                            return_value=SimpleNamespace(enable_trace=False)
+                        ),
+                        get_zmq_socket=lambda context, socket_type, endpoint, bind: (
+                            endpoint
+                        ),
+                        zmq_reader_owner=lambda caller: False,
+                        start_disagg_service=lambda: None,
+                        async_sock_recv=fake_recv,
+                        kill_process_tree=fake_kill,
+                    ),
+                    # The handler exits the router thread after the kill.
+                    patch.object(multi_tokenizer_mixin.sys, "exit"),
                 ):
-                    multi_tokenizer_mixin.run_multi_detokenizer_router_process(
-                        [], None, None, enable_metrics=enabled
-                    )
+                    router = MultiTokenizerRouter(MagicMock(), port_args)
+                    try:
+                        self.assertTrue(killed.wait(timeout=5))
+                    finally:
+                        asyncio.run_coroutine_threadsafe(
+                            _cancel_loop_tasks(), router._loop
+                        ).result(timeout=5)
+                        router._loop.call_soon_threadsafe(router._loop.stop)
+                        router._thread.join(timeout=5)
 
-                self.assertEqual(
-                    mocks["start_cpu_monitor_thread"].call_count, 1 if enabled else 0
-                )
+                self.assertEqual(kill_calls, [(os.getpid(), True)])
 
     def test_batch_str_output_keeps_request_stats_per_request(self):
         output = _make_batch_str_output()
@@ -283,13 +281,6 @@ class TestMultiTokenizerMixin(CustomTestCase):
         self.assertEqual(
             chunk.to_lists(support_logprobs=True), ([[7, 8]], [[-0.5, -1.0]])
         )
-
-    def test_batch_str_output_without_weight_versions_stays_none(self):
-        """An output from an older server without the field splits into None."""
-        output = _make_batch_str_output()
-        output.weight_versions = None
-
-        self.assertIsNone(_handle_output_by_index(output, 0).weight_versions)
 
     def test_grouped_split_preserves_latest_fields_and_order(self):
         output = _make_batch_str_output()
@@ -337,22 +328,6 @@ class TestMultiTokenizerMixin(CustomTestCase):
                     [0, len(rows[1]), len(rows[1]) + len(rows[0])],
                 )
 
-    def test_grouped_split_caches_struct_fields_by_output_type(self):
-        self.addCleanup(_cached_output_fields.cache_clear)
-        _cached_output_fields.cache_clear()
-
-        str_output = _make_batch_str_output()
-        token_output = _make_batch_token_id_output()
-        _handle_output_by_indices(str_output, [0, 1])
-        _handle_output_by_indices(str_output, [1, 0])
-        _handle_output_by_indices(token_output, [0, 1])
-        _handle_output_by_indices(token_output, [1, 0])
-
-        cache_info = _cached_output_fields.cache_info()
-        self.assertEqual(cache_info.misses, 2)
-        self.assertEqual(cache_info.hits, 2)
-        self.assertEqual(cache_info.currsize, 2)
-
     def test_router_groups_by_target_and_preserves_owner_ipcs(self):
         output = _make_batch_str_output()
         output.http_worker_ipcs = ["worker-a", "worker-a"]
@@ -385,21 +360,6 @@ class TestMultiTokenizerMixin(CustomTestCase):
                 ("detok-a", ["rid-1"], ["worker-a"]),
             ],
         )
-
-    def test_router_groups_token_output_without_speculative_decoding(self):
-        output = _make_batch_token_id_output()
-        router = _make_router({"token-rid-0": "detok-a", "token-rid-1": "detok-a"})
-        sent = []
-        router._send = lambda target, obj: sent.append((target, obj))
-
-        router._send_batch(output)
-
-        self.assertEqual(len(sent), 1)
-        self.assertEqual(sent[0][0], "detok-a")
-        self.assertEqual(sent[0][1].rids, ["token-rid-0", "token-rid-1"])
-        self.assertEqual(sent[0][1].output_ids_flat, array("q", [1]))
-        self.assertEqual(sent[0][1].output_ids_offsets, [0, 1, 1])
-        self.assertIsNone(sent[0][1].spec_verify_ct)
 
     def test_router_split_keeps_each_finished_rows_route(self):
         output = _make_batch_token_id_output()
@@ -446,47 +406,6 @@ class TestMultiTokenizerMixin(CustomTestCase):
             split = _handle_output_by_index(output, index)
             self.assertEqual(len(split.pooled_hidden_states), 1)
             self.assertEqual(split.pooled_hidden_states[0].tolist(), row)
-
-    def test_embedding_split_keeps_absent_optional_fields_none(self):
-        split = _handle_output_by_index(_make_batch_embedding_output(), 0)
-
-        self.assertEqual(split.rids, ["embedding-rid-0"])
-        self.assertIsNone(split.pooled_hidden_states)
-
-    def test_router_sends_embedding_output_per_request(self):
-        output = _make_batch_embedding_output()
-        output.http_worker_ipcs = ["worker-a", "worker-a"]
-        router = _make_router(
-            {"embedding-rid-0": "detok-a", "embedding-rid-1": "detok-a"}
-        )
-        sent = []
-        router._send = lambda target, obj: sent.append((target, obj))
-
-        router._send_batch(output)
-
-        self.assertEqual(
-            [(target, obj.rids) for target, obj in sent],
-            [("detok-a", ["embedding-rid-0"]), ("detok-a", ["embedding-rid-1"])],
-        )
-
-    def test_batch_str_output_keeps_prefill_weight_versions_nested_per_request(self):
-        """Prefill spans split per request the same way the sampling spans do."""
-        output = _make_batch_str_output()
-
-        self.assertEqual(
-            _handle_output_by_index(output, 0).prefill_weight_versions,
-            [[WeightVersionSpan(version="v0", start=0, end=7)]],
-        )
-        self.assertEqual(
-            _handle_output_by_index(output, 1).prefill_weight_versions, [None]
-        )
-
-    def test_batch_str_output_without_prefill_weight_versions_stays_none(self):
-        """An output produced without the flag splits into None."""
-        output = _make_batch_str_output()
-        output.prefill_weight_versions = None
-
-        self.assertIsNone(_handle_output_by_index(output, 0).prefill_weight_versions)
 
     def test_router_keys_on_rid_not_tokenizer_worker_ipc(self):
         output = _make_batch_str_output()

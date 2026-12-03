@@ -85,9 +85,14 @@ class TestDeepseekV41BCGMultimodal(CustomTestCase):
                     residual, kv, weight, weight, 1e-6, 1e-6, input_ids, image_id
                 )
 
-        layer = SimpleNamespace(
+        class Layer(SimpleNamespace):
+            def __call__(self, *, hidden_states, **kwargs):
+                return hidden_states
+
+        layer = Layer(
             engram=Engram(),
             hc_cfg=None,
+            boundary_mhc_fusions=False,
             forward_hc_pre_from_prev=lambda **kw: kw["state"],
         )
         model = SimpleNamespace(

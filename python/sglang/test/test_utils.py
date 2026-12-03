@@ -58,6 +58,16 @@ apply_all_hf_patches()
 # unittest.main turns DeprecationWarning back on in every test process.
 filter_noisy_warnings()
 
+ADMIN_API_KEY_FOR_TEST = "sk-admin-for-test"
+ADMIN_HEADERS_FOR_TEST = {"Authorization": f"Bearer {ADMIN_API_KEY_FOR_TEST}"}
+ADMIN_LAUNCH_ARGS_FOR_TEST = ("--admin-api-key", ADMIN_API_KEY_FOR_TEST)
+
+
+def admin_post(url: str, **kwargs) -> requests.Response:
+    """`requests.post` with the admin key, for a server launched with `ADMIN_LAUNCH_ARGS_FOR_TEST`."""
+    return requests.post(url, headers=ADMIN_HEADERS_FOR_TEST, **kwargs)
+
+
 # General test models
 DEFAULT_MODEL_NAME_FOR_TEST = "meta-llama/Llama-3.1-8B-Instruct"
 DEFAULT_SMALL_MODEL_NAME_FOR_TEST = "meta-llama/Llama-3.2-1B-Instruct"
@@ -1037,6 +1047,7 @@ def get_benchmark_args(
     gsp_num_turns=1,
     header=None,
     max_concurrency=None,
+    admin_api_key=None,
 ):
     return SimpleNamespace(
         backend=backend,
@@ -1080,6 +1091,7 @@ def get_benchmark_args(
         header=header,
         max_concurrency=max_concurrency,
         ready_check_timeout_sec=0,
+        admin_api_key=admin_api_key,
     )
 
 
@@ -1101,6 +1113,7 @@ def run_bench_serving(
     device="auto",
     background_task: Optional[Callable[[str, asyncio.Event], Awaitable[None]]] = None,
     lora_name: Optional[str] = None,
+    admin_api_key: Optional[str] = None,
 ):
     if device == "auto":
         device = auto_config_device()
@@ -1142,6 +1155,7 @@ def run_bench_serving(
         seed=seed,
         device=device,
         lora_name=lora_name,
+        admin_api_key=admin_api_key,
     )
 
     async def _run():
@@ -2077,6 +2091,30 @@ def run_distributed_test(func, world_size=2, backend="nccl", **kwargs):
         raise AssertionError("\n".join(errors))
 
 
+def run_in_child(target, *args):
+    """Run ``target(*args)`` as the body of a child process, forked or spawned.
+
+    A forked child inherits the parent's imports, so it starts at once where a
+    spawned one imports torch and sglang again.
+    """
+    # After a fork the parent's OpenMP pool is gone and a parallel op in the
+    # child would wait on its threads forever; under spawn this only costs
+    # intra-op threads the tests do not need.
+    torch.set_num_threads(1)
+    target(*args)
+
+
+def _forked_rank(rank, fn, args):
+    run_in_child(fn, rank, *args)
+
+
+def fork_ranks(fn, *, args=(), nprocs):
+    """``torch.multiprocessing.spawn(fn, args, nprocs)`` with forked children."""
+    torch.multiprocessing.start_processes(
+        _forked_rank, args=(fn, args), nprocs=nprocs, start_method="fork"
+    )
+
+
 def _distributed_worker(rank, world_size, backend, port, func, result_queue, kwargs):
     import traceback
 
@@ -2135,6 +2173,41 @@ def maybe_stub_sgl_kernel():
             return None
 
     sys.meta_path.insert(0, _SglKernelFinder())
+
+
+def download_audio_bytes(url, local_path=None):
+    """Download audio file and return raw bytes.
+
+    If *local_path* is given the file is cached on disk so repeated calls
+    within the same CI job avoid re-downloading.
+    """
+    if local_path and os.path.exists(local_path):
+        with open(local_path, "rb") as f:
+            return f.read()
+    resp = requests.get(url, timeout=60)
+    resp.raise_for_status()
+    if local_path:
+        with open(local_path, "wb") as f:
+            f.write(resp.content)
+    return resp.content
+
+
+def parse_sse_stream(response):
+    """Parse an SSE stream into a list of JSON event dicts and assembled text."""
+    events = []
+    text_parts = []
+    for line in response.iter_lines(decode_unicode=True):
+        if not line or not line.startswith("data: "):
+            continue
+        payload = line[len("data: ") :]
+        if payload == "[DONE]":
+            break
+        event = json.loads(payload)
+        events.append(event)
+        content = event.get("choices", [{}])[0].get("delta", {}).get("content")
+        if content:
+            text_parts.append(content)
+    return events, "".join(text_parts)
 
 
 @contextlib.contextmanager

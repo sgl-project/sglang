@@ -1,26 +1,34 @@
 import contextlib
+import gc
 import mmap
 import os
 import tempfile
 import threading
 import unittest
+import weakref
 from types import SimpleNamespace
 from unittest.mock import patch
 
 import torch
 
-from sglang.srt.layers.moe.paged_experts import PagedExpertsMoEMethod, formats, sizing
-from sglang.srt.layers.moe.paged_experts import store as store_module
+from sglang.srt.layers.moe.paged_experts import (
+    PagedExpertsMoEMethod,
+    disk_tier,
+    expert_cache,
+    formats,
+    sizing,
+)
+from sglang.srt.layers.moe.paged_experts.disk_tier import TieredExpertStore
+from sglang.srt.layers.moe.paged_experts.expert_cache import (
+    ExpertCache,
+    ExpertReader,
+    _sampler,
+    read_many,
+)
 from sglang.srt.layers.moe.paged_experts.formats import (
     PostLoad,
     UnquantizedFormat,
     build_store,
-)
-from sglang.srt.layers.moe.paged_experts.method import (
-    _cap_decode_capture_batch_sizes,
-    _loads_mapped_files,
-    check_paged_experts_compat,
-    make_for_layer,
 )
 from sglang.srt.layers.moe.paged_experts.residency import (
     DeviceResidency,
@@ -28,11 +36,10 @@ from sglang.srt.layers.moe.paged_experts.residency import (
     plan_waves,
 )
 from sglang.srt.layers.moe.paged_experts.runners import (
-    MARLIN,
-    TRITON,
+    CombiningContract,
     MarlinContract,
+    RunnerContract,
     TritonContract,
-    contract_for,
 )
 from sglang.srt.layers.moe.paged_experts.store import (
     ExpertLoads,
@@ -41,13 +48,25 @@ from sglang.srt.layers.moe.paged_experts.store import (
 )
 from sglang.srt.layers.moe.token_dispatcher.standard import StandardDispatchOutput
 from sglang.srt.layers.moe.topk import StandardTopKOutput
-from sglang.srt.model_executor.runner_backend_utils.breakable_cuda_graph import (
-    breakable_cuda_graph,
-)
-from sglang.test.ci.ci_register import register_cpu_ci
+from sglang.srt.model_executor.runner.base_cuda_graph_runner import freeze_gc
+from sglang.test.ci.ci_register import register_cpu_ci, register_cuda_ci
 from sglang.test.test_utils import CustomTestCase
 
-register_cpu_ci(est_time=20, suite="base-a-test-cpu")
+register_cpu_ci(est_time=40, suite="base-a-test-cpu")
+# The captured cases (disk reads waited for or replayed inside a CUDA graph) need a GPU.
+register_cuda_ci(est_time=60, stage="base-b-kernel-unit", runner_config="1-gpu-small")
+
+
+@contextlib.contextmanager
+def _captured(graph, **kwargs):
+    """A capture taken the way the server's graph runners take one (``freeze_gc``: the cyclic gc
+    runs first, then leaves every live object alone until the capture ends). A capture without
+    it lets a collection free a mailbox whose pinned rows an earlier capture copied into, on the
+    same stream; torch's pinned allocator then records the block's free on a capturing stream,
+    and the next pinned allocation fails ("invalid argument"; ``TestPinnedFreeDuringCapture``)."""
+    with freeze_gc(False), torch.cuda.graph(graph, **kwargs):
+        yield
+
 
 E, K, H, TOP_K = 16, 4, 8, 2
 
@@ -58,15 +77,30 @@ class _LinearMoE:
     zero entries."""
 
     runner = SimpleNamespace(config=SimpleNamespace(num_experts=E, num_local_experts=K))
+    # What the triton runner's quantization does to a row: nothing here, so a row's output
+    # does not depend on the other rows of its call.
+    quant_info = SimpleNamespace(
+        use_fp8_w8a8=False,
+        use_int8_w8a8=False,
+        block_shape=None,
+        per_channel_quant=False,
+        a13_scale=None,
+        a2_scale=None,
+    )
 
     def __init__(self):
         self.rows = 0
+        self.calls = []  # (rows, top_k) of each call
+
+    def get_triton_quant_info(self, layer):
+        return self.quant_info
 
     def apply(self, layer, dispatch_output):
         topk = dispatch_output.topk_output
         ids, w = topk.topk_ids.long(), topk.topk_weights
         valid = ids >= 0
         self.rows += int(valid.sum())
+        self.calls.append(tuple(ids.shape))
         ids = ids.clamp(min=0)
         y = torch.einsum(
             "th,tjhi->tji", dispatch_output.hidden_states, layer.w13_weight[ids]
@@ -84,6 +118,10 @@ class _LinearMoE:
 class _CpuStore(HostExpertStore):
     def _alloc(self, shape, dtype):
         return torch.empty(shape, dtype=dtype)
+
+
+class _CpuTiered(TieredExpertStore):
+    _alloc = _CpuStore._alloc
 
 
 def _sum_top_k(self, entries, out, routed_scaling_factor):
@@ -122,6 +160,7 @@ def _step(num_tokens, padded=False):
 
 
 _METHOD = "sglang.srt.layers.moe.paged_experts.method."
+_EXPERT_CACHE = "sglang.srt.layers.moe.paged_experts.expert_cache."
 
 
 def _create(method, layer, contract):
@@ -131,6 +170,8 @@ def _create(method, layer, contract):
         patch(_METHOD + "_loads_mapped_files", return_value=True),
         patch(_METHOD + "runner_config", side_effect=lambda config, num_slots: config),
         patch(_METHOD + "contract_for", return_value=contract),
+        patch(_METHOD + "host_rows", side_effect=lambda rows, e, *a, **k: e),
+        patch(_METHOD + "get_exec", return_value=_exec()),
     ):
         method.create_weights(
             layer=layer,
@@ -142,9 +183,27 @@ def _create(method, layer, contract):
         method.create_moe_runner(layer, SimpleNamespace(routed_scaling_factor=None))
 
 
-def _load(method, layer):
-    """The post-load step, with the host store on the CPU."""
-    with patch.object(formats, "HostExpertStore", _CpuStore):
+def _exec(enable_disk=False, deterministic=False):
+    return SimpleNamespace(
+        moe=SimpleNamespace(
+            paged_experts_enable_disk=enable_disk, paged_experts_host_memory_gb=None
+        ),
+        deterministic=SimpleNamespace(enable_deterministic_inference=deterministic),
+    )
+
+
+def _load(method, layer, disk=False, router_top_k=K):
+    """The post-load step, with the host store on the CPU, the expert cache as ``disk`` says
+    and the model's router top-k ``router_top_k`` (for a layer without one)."""
+    model_config = SimpleNamespace(
+        hf_text_config=SimpleNamespace(num_experts_per_tok=router_top_k)
+    )
+    with (
+        patch.object(formats, "HostExpertStore", _CpuStore),
+        patch(_EXPERT_CACHE + "HostExpertStore", _CpuStore),
+        patch(_METHOD + "get_exec", return_value=_exec(disk)),
+        patch(_METHOD + "process_model_config", return_value=model_config),
+    ):
         method.process_weights_after_loading(layer)
 
 
@@ -237,166 +296,128 @@ class TestPagedForward(CustomTestCase):
                             method.base_method.rows, 2 * d.topk_output.topk_ids.numel()
                         )
 
-    def test_trims_a_runner_padded_hidden_dimension(self):
-        """A runner that pads the hidden dimension (e.g. MXFP4 Marlin) returns wider entries;
-        the output keeps the input's width, in one wave (1 token) or several (64)."""
-        for contract in CONTRACTS:
-            method, layer, full = _paged_layer(contract)
-            apply = method.base_method.apply
-            method.base_method.apply = lambda layer, dispatch_output: SimpleNamespace(
-                hidden_states=torch.nn.functional.pad(
-                    apply(layer, dispatch_output).hidden_states, (0, 3), value=7.0
-                )
-            )
-            for num_tokens in (1, 64):
+
+class _FakeCombining(CombiningContract):
+    """A combining contract whose runner config is a marker (the test configs are not
+    dataclasses)."""
+
+    MARKER = SimpleNamespace(combines=True)
+
+    def runner_config(self, moe_runner_config, num_slots):
+        return self.MARKER
+
+
+def _combining_layer(contract=None, partial_dtype=None):
+    """A paged layer whose runner sums the top-k outputs itself and, like a runner with a
+    local expert range, computes only ids in ``[0, K)``: other ids are dropped whatever their
+    router weight. ``calls`` records each call's ids and weights."""
+    method, layer, full = _paged_layer(contract or _FakeCombining(), load=True)
+    per_entry = method.base_method.apply
+    calls = []
+
+    def combining_apply(layer, dispatch_output):
+        topk = dispatch_output.topk_output
+        ids = topk.topk_ids.long()
+        calls.append((ids.clone(), topk.topk_weights.clone()))
+        local = (ids >= 0) & (ids < layer.num_local_experts)
+        dropped = dispatch_output._replace(
+            topk_output=topk._replace(topk_ids=ids.masked_fill(~local, -1))
+        )
+        out = per_entry(layer, dropped).hidden_states.sum(1)
+        return SimpleNamespace(
+            hidden_states=out if partial_dtype is None else out.to(partial_dtype)
+        )
+
+    method.base_method.apply = combining_apply
+    return method, layer, full, calls
+
+
+class TestCombiningRunner(CustomTestCase):
+    def test_several_waves_add_in_fp32_and_one_wave_is_left_as_is(self):
+        """A runner returning bf16: several waves reach ``finish`` as one FP32 sum, cast to
+        the input's dtype once; a one-wave step reaches it as the runner's own output.
+        Control: the same check on the one-wave step sees bf16."""
+        seen = []
+
+        class _Spy(_FakeCombining):
+            def finish(self, merged, hidden_states, routed_scaling_factor):
+                seen.append(merged.dtype)
+                return super().finish(merged, hidden_states, routed_scaling_factor)
+
+        method, layer, full, calls = _combining_layer(
+            _Spy(), partial_dtype=torch.bfloat16
+        )
+        for num_tokens, dtype in ((64, torch.float32), (1, torch.bfloat16)):
+            with self.subTest(num_tokens=num_tokens):
+                seen.clear()
+                calls.clear()
                 d = _step(num_tokens)
                 out = method.apply(layer=layer, dispatch_output=d).hidden_states
-                torch.testing.assert_close(out, _reference(full, d))
-
-    def test_triton_waves_find_a_runner_the_scheme_owns(self):
-        """A method that delegates to a per-layer scheme (e.g. compressed-tensors FP8)
-        keeps its triton runner on the scheme, not on itself."""
-        method, layer, full = _paged_layer(CONTRACTS[1])
-        layer.scheme = SimpleNamespace(runner=method.base_method.runner)
-        method.base_method.runner = None
-        for num_tokens in (1, 64):
-            d = _step(num_tokens)
-            out = method.apply(layer=layer, dispatch_output=d).hidden_states
-            torch.testing.assert_close(out, _reference(full, d))
-
-    def test_capture_skips_the_waves_and_replay_runs_them(self):
-        """Breakable capture runs the break once, before any captured kernel has run, on
-        routing ids nothing has computed: the waves are skipped then, and replay runs them
-        on the ids the graph produced."""
-        method, layer, full = _paged_layer()
-        d = _step(4)
-        ids = torch.full_like(d.topk_output.topk_ids, 2**31 - 1)  # not computed yet
-        out = torch.empty_like(d.hidden_states)
-        resident = dict(method.policy.resident)
-        capture = SimpleNamespace(
-            _end_current_segment=lambda: None,
-            cuda_graph=SimpleNamespace(_break_fns=[]),
-            _begin_new_segment=lambda: None,
-        )
-        device = SimpleNamespace(current_stream=lambda: SimpleNamespace(stream_id=0))
-        token = breakable_cuda_graph._current_capture_var.set(capture)
-        try:
-            with patch.object(
-                breakable_cuda_graph, "get_device_module", return_value=device
-            ):
-                method._run_eager_into(
-                    layer,
-                    d.hidden_states,
-                    d.topk_output.topk_weights,
-                    ids,
-                    None,
-                    out,
+                self.assertEqual(seen, [dtype])
+                self.assertEqual(out.dtype, d.hidden_states.dtype)
+                self.assertEqual(len(calls) > 1, num_tokens == 64)
+                torch.testing.assert_close(
+                    out, _reference(full, d), atol=0.05 * num_tokens, rtol=0.02
                 )
-        finally:
-            breakable_cuda_graph._current_capture_var.reset(token)
-        self.assertEqual(method.base_method.rows, 0)
-        self.assertEqual(dict(method.policy.resident), resident)
 
-        ids.copy_(d.topk_output.topk_ids)
-        (replay,) = capture.cuda_graph._break_fns
-        replay()
-        torch.testing.assert_close(out, _reference(full, d))
+
+def _flashinfer_cutlass():
+    try:
+        from sglang.srt.layers.moe.moe_runner.flashinfer_cutlass import (
+            _flashinfer_cutlass_fused_moe,
+        )
+
+        return _flashinfer_cutlass_fused_moe()[0]
+    except (ImportError, RuntimeError):
+        return None
+
+
+@unittest.skipUnless(
+    torch.cuda.is_available()
+    and torch.cuda.get_device_capability() >= (8, 9)
+    and _flashinfer_cutlass() is not None,
+    "needs FlashInfer's CUTLASS MoE (built for SM89 and newer)",
+)
+class TestCutlassDropsIdsOutsideItsExperts(CustomTestCase):
+    def test_a_route_to_id_k_is_not_computed_whatever_its_weight(self):
+        """What the combining contract relies on: with K experts in its tables, FlashInfer's
+        CUTLASS MoE computes nothing for a route to id K, even with router weight 1, so the
+        output equals the step without that route (sent to expert 0 with weight 0).
+        Negative control: the same route to expert 1 with weight 1 changes the output."""
+        moe = _flashinfer_cutlass()
+        torch.manual_seed(0)
+        tokens, hidden, inter, k = 16, 256, 128, 4
+        dev = dict(device="cuda", dtype=torch.bfloat16)
+        x = torch.randn(tokens, hidden, **dev)
+        w13 = torch.randn(k, 2 * inter, hidden, **dev) / hidden**0.5
+        w2 = torch.randn(k, hidden, inter, **dev) / inter**0.5
+        first = torch.randint(0, k, (tokens,), device="cuda")
+
+        def run(second_id, second_weight):
+            ids = torch.stack([first, torch.full_like(first, second_id)], 1).int()
+            weights = torch.stack(
+                [
+                    torch.ones(tokens, device="cuda"),
+                    torch.full((tokens,), second_weight, device="cuda"),
+                ],
+                1,
+            )
+            return moe(
+                input=x,
+                token_selected_experts=ids,
+                token_final_scales=weights,
+                fc1_expert_weights=w13,
+                fc2_expert_weights=w2,
+                output_dtype=torch.bfloat16,
+                quant_scales=None,
+            )[0]
+
+        without = run(0, 0.0)
+        torch.testing.assert_close(run(k, 1.0), without)
+        self.assertFalse(torch.allclose(run(1, 1.0), without))
 
 
 class TestLoading(CustomTestCase):
-    def test_rejects_post_load_weight_transform(self):
-        """Without a repack, host rows are paged verbatim: the post-load step must leave the
-        expert tensors as loaded."""
-        method, layer, _ = _paged_layer(TritonContract(), load=False)
-        method.base_method.process_weights_after_loading = lambda layer: (
-            layer.w2_weight.data.mul_(2)
-        )
-        with self.assertRaisesRegex(RuntimeError, "transforms w2_weight"):
-            _load(method, layer)
-
-    def test_host_loader_follows_base_method_and_param_tags(self):
-        """Host rows are loaded as natively: the layer's loader follows the wrapped method's
-        layout, and sees the parameter's tags (a scale's ``quant_method`` decides its
-        layout)."""
-        method, layer, _ = _paged_layer(load=False)
-        self.assertIs(layer.weight_load_method, method.base_method)
-        seen = {}
-
-        def impl(self, param, loaded_weight, weight_name, shard_id, expert_id):
-            seen["tag"] = param.quant_method
-            param.data[expert_id].copy_(loaded_weight)
-
-        layer._weight_loader_impl = impl.__get__(layer)
-        layer.w2_weight.weight_loader(
-            layer.w2_weight, _mapped(torch.ones(H, H)), "experts.w2_weight", "w2", 9
-        )
-        self.assertEqual(seen, {})  # a view of a mapped file: it waits
-        rows = method.loads.rows([8, 9])["w2_weight"]
-        self.assertEqual(seen, {"tag": "block"})
-        self.assertTrue(torch.equal(rows[1], torch.ones(H, H)))
-        self.assertTrue(
-            (rows[0] == 0.5).all()
-        )  # not loaded: as the base method created
-
-    def test_stacked_checkpoint_goes_to_the_native_loader_as_called(self):
-        """A checkpoint tensor holding every expert (e.g. gpt-oss) goes, as called, to the
-        layer's native loader (fused for bf16, padded for MXFP4) on a table of every expert,
-        after the waiting loads; the padding it leaves keeps the value the base method
-        created."""
-        method, layer, full = _paged_layer(load=False)
-        layer._weight_loader_impl = _copy_row
-        layer.w13_weight.weight_loader(
-            layer.w13_weight, _mapped(full.w13_weight[3]), "w13_weight", "w13", 3
-        )
-        calls = []
-
-        def native(param, loaded_weight, weight_name, shard_id, *rest, **kwargs):
-            calls.append((tuple(param.shape), rest, kwargs))
-            param.data[..., : loaded_weight.shape[-1]].copy_(loaded_weight)
-
-        method.native_loader = native
-        stacked = torch.randn(E, H, H - 1)  # narrower, as into a padded parameter
-        loader = layer.w2_weight.weight_loader
-        loader(layer.w2_weight, stacked, "experts.w2_weight", "w2")
-        loader(
-            layer.w2_weight, stacked, weight_name="w2", shard_id=None, expert_id=None
-        )
-        self.assertEqual(
-            calls, [((E, H, H), (), {}), ((E, H, H), (), {"expert_id": None})]
-        )
-        table = method.loads.table
-        self.assertTrue(torch.equal(table["w2_weight"][..., :-1], stacked))
-        self.assertTrue((table["w2_weight"][..., -1] == 0.5).all())
-        # The load that waited before the stacked one is in the table too.
-        self.assertTrue(torch.equal(table["w13_weight"][3], full.w13_weight[3]))
-        self.assertFalse(method.loads.waiting)
-
-    def test_rejects_online_weight_updates(self):
-        from sglang.srt.model_executor.model_runner_components.weight_updater import (
-            _unsupported_derived_weight_cache_error,
-        )
-
-        _, layer, _ = _paged_layer(load=False)
-        model = torch.nn.Sequential(layer)
-        self.assertIn(
-            "--enable-paged-experts", _unsupported_derived_weight_cache_error(model)
-        )
-
-    def test_finds_the_per_expert_tensors_as_eplb_does(self):
-        """Every tensor with one row per expert is loaded into the host store, except those
-        sized for all experts, which stay whole on the GPU, and those the format frees."""
-        method, layer, _ = _paged_layer(
-            extra_params=("w13_weight_scale", "w13_blockscale_swizzled"),
-            global_params=("w13_input_scale",),
-            freed=("w13_blockscale_swizzled",),
-            load=False,
-        )
-        self.assertEqual(
-            method.checkpoint_params, ("w13_weight", "w2_weight", "w13_weight_scale")
-        )
-        self.assertEqual(set(method.loads.rows_like), set(method.checkpoint_params))
-        self.assertIsNone(layer.w13_blockscale_swizzled)
-
     def test_repack_runs_per_chunk_and_keeps_its_output(self):
         """A post-load step that repacks each expert into a new tensor runs over every expert,
         K at a time, each chunk from the layer's state before the first (a step that skips
@@ -411,91 +432,6 @@ class TestLoading(CustomTestCase):
         )  # not the deleted w13_weight
         self.assertTrue(torch.equal(store.host["w13_qweight"], expected))
         self.assertTrue(torch.equal(layer.w13_qweight.data, expected[:K]))
-
-    def test_a_short_last_chunk_is_padded_with_experts(self):
-        """With E % K != 0, the rows past the last chunk hold a real expert's weights and scales,
-        not what the base method created (torch.empty): NVFP4A16's post-load step checks that
-        every row's gate and up share one global scale, and passes on a valid checkpoint."""
-        from sglang.srt.layers.quantization.compressed_tensors.schemes.compressed_tensors_w4a16_nvfp4_moe import (
-            CompressedTensorsW4A16Nvfp4MoE,
-        )
-
-        scheme = CompressedTensorsW4A16Nvfp4MoE()
-        layer = torch.nn.Module()
-        layer.moe_runner_config = SimpleNamespace(is_gated=True)
-        scheme.create_weights(
-            layer,
-            num_experts=K,
-            hidden_size=128,
-            intermediate_size_per_partition=64,
-            params_dtype=torch.bfloat16,
-        )
-        for param in layer.parameters():
-            if param.is_floating_point():
-                param.data.fill_(float("nan"))  # what torch.empty may hold
-        names = [name for name, _ in layer.named_parameters()]
-        loads = ExpertLoads(layer, names, E + 1, K)
-        for table in loads.table.values():  # a last chunk of 1 expert
-            if table.is_floating_point():
-                table.copy_(torch.rand(table.shape).add(0.5).to(table.dtype))
-            else:
-                table.copy_(torch.randint(0, 256, table.shape, dtype=table.dtype))
-        global_scale = loads.table["w13_weight_global_scale"]
-        global_scale[:, 1] = global_scale[:, 0]  # gate and up share it, as exported
-        with patch(
-            "sglang.srt.layers.quantization.marlin_utils_fp4."
-            "prepare_moe_nvfp4_layer_for_marlin"
-        ):
-            store = _post_load(layer, scheme, loads)
-        self.assertTrue(
-            torch.equal(store.host["w13_weight_scale_2"], 1 / global_scale[:, 0])
-        )
-        self.assertTrue(
-            torch.equal(store.host["w13_weight"], loads.table["w13_weight_packed"])
-        )
-
-    def test_rejects_a_repack_that_mixes_experts(self):
-        """A post-load step that depends on the other experts of its chunk (here, their
-        mean) cannot run K at a time."""
-
-        class _Mixing:
-            def process_weights_after_loading(self, layer):
-                raw = layer.w13_weight.data
-                raw.sub_(raw.mean(0))
-
-        layer = _w13_layer(K)
-        loads, _ = _loads(layer, E)
-        with self.assertRaisesRegex(RuntimeError, "each expert on its own"):
-            _post_load(layer, _Mixing(), loads)
-
-    def test_replays_see_the_layer_as_before_the_step(self):
-        """A chunk's loads replay after earlier chunks' steps ran on the layer; a loader that
-        reads the layer's state (as FusedMoE's reads its scheme) still sees it as loaded.
-        Negative control: without restoring that state first, later chunks replay garbage,
-        which the mixing check (experts 1..K again) refuses."""
-        for restores in (True, False):
-            with self.subTest(restores=restores):
-                layer = _w13_layer(K)
-                layer.mode = "loaded"
-                loads, values = _loads(layer, E, wait=True, reads_mode=layer)
-                _Repacking.marks = True
-                step = PostLoad(layer, _Repacking(), loads, True, ())
-                if restores:
-                    store = _fill(step)
-                    expected = (values * 10 + 1).reshape(E, 2, 3)
-                    self.assertTrue(_same(store.host["w13_qweight"], expected))
-                    continue
-                real_reset = step._reset  # restore all but the state the loader reads
-
-                def reset_keeping_mode(real_reset=real_reset):
-                    mode = layer.mode
-                    real_reset()
-                    layer.mode = mode
-
-                step._reset = reset_keeping_mode
-                with self.assertRaisesRegex(RuntimeError, "each expert on its own"):
-                    _fill(step)
-        _Repacking.marks = False
 
 
 class _Repacking:
@@ -529,13 +465,6 @@ class _Repacking:
         )
 
 
-class _NoStep:
-    """A post-load step that leaves the loaded rows as they are (FP8, bf16)."""
-
-    def process_weights_after_loading(self, layer):
-        pass
-
-
 _same = same_bytes
 
 
@@ -554,15 +483,6 @@ def _mapped(tensor: torch.Tensor) -> torch.Tensor:
         )
     out = torch.frombuffer(buf, dtype=tensor.dtype, count=tensor.numel())
     return out.view(tensor.shape)
-
-
-def _anonymous(tensor: torch.Tensor) -> torch.Tensor:
-    """A copy of ``tensor`` in private anonymous memory (as numpy or a loader's own buffer
-    holds a tensor): ``MADV_DONTNEED`` zeroes it."""
-    nbytes = tensor.numel() * tensor.element_size()
-    buf = mmap.mmap(-1, max(1, nbytes), flags=mmap.MAP_PRIVATE | mmap.MAP_ANONYMOUS)
-    out = torch.frombuffer(buf, dtype=tensor.dtype, count=tensor.numel())
-    return out.view(tensor.shape).copy_(tensor)
 
 
 def _w13_layer(num_slots: int, created: float = 0.0) -> torch.nn.Module:
@@ -619,238 +539,6 @@ def _post_load(layer, base_method, loads, repacks=True):
     return store
 
 
-def _page_events(start):
-    """``start()`` (a load that fills a layer): the experts its loads replay and whose
-    checkpoint pages it gives back, as ("read" | "out", expert) in order."""
-    events = []
-    page_out, rows = ExpertLoads.page_out, ExpertLoads.rows
-
-    def spy_page_out(loads, experts):
-        experts = list(experts)
-        events.extend(("out", e) for e in experts)
-        return page_out(loads, experts)
-
-    def spy_rows(loads, experts, out=None):
-        events.extend(("read", e) for e in dict.fromkeys(experts))
-        return rows(loads, experts, out)
-
-    with (
-        patch.object(ExpertLoads, "page_out", spy_page_out),
-        patch.object(ExpertLoads, "rows", spy_rows),
-    ):
-        start()
-    return events
-
-
-def _given_back_early(events, num_experts):
-    """The experts whose pages a start gave back other than once, after their last read."""
-    wrong = []
-    for e in range(num_experts):
-        mine = [kind for kind, x in events if x == e]
-        if mine.count("out") != 1 or mine[-1] != "out":
-            wrong.append((e, mine))
-    return wrong
-
-
-def _rows_ignoring_keep(loads, experts, out=None):
-    """``ExpertLoads.rows`` that gives every replayed expert's pages back, also those the
-    mixing check reads again (the loads before ``keep``)."""
-    keep, loads.keep = loads.keep, set()
-    try:
-        return _rows(loads, experts, out)
-    finally:
-        loads.keep = keep
-
-
-_rows = ExpertLoads.rows
-
-
-class TestLoads(CustomTestCase):
-    def test_loads_wait_until_their_experts_are_replayed(self):
-        """A view of a mapped file waits; ``rows`` replays only the asked experts' loads,
-        onto the created values; repeats are copied, not loaded again."""
-        method, layer, full = _paged_layer(load=False)
-        writes = []
-
-        def impl(param, loaded_weight, **kw):
-            writes.append(1)
-            param.data[0].copy_(loaded_weight)
-
-        layer._weight_loader_impl = impl
-        for e in range(E):
-            layer.w2_weight.weight_loader(
-                layer.w2_weight, _mapped(full.w2_weight[e]), "w2_weight", "w2", e
-            )
-        self.assertEqual(writes, [])
-        rows = method.loads.rows([3, 5, 3])["w2_weight"]
-        self.assertEqual(len(writes), 2)
-        self.assertTrue(torch.equal(rows[0], full.w2_weight[3]))
-        self.assertTrue(torch.equal(rows[1], full.w2_weight[5]))
-        self.assertTrue(torch.equal(rows[2], full.w2_weight[3]))
-        self.assertTrue((method.loads.rows([3])["w13_weight"] == 0.5).all())
-
-    def test_only_views_of_mapped_files_wait(self):
-        """A tensor torch allocated (e.g. a ``.bin`` checkpoint's) cannot wait: it would hold
-        its memory. A real safetensors file's tensor can (the control)."""
-        from safetensors import safe_open
-        from safetensors.torch import save_file
-
-        from sglang.srt.layers.moe.paged_experts.method import _can_defer
-
-        with tempfile.TemporaryDirectory() as folder:
-            path = os.path.join(folder, "w.safetensors")
-            save_file({"w": torch.randn(64, 64)}, path)
-            with safe_open(path, framework="pt") as f:
-                self.assertTrue(_can_defer(f.get_tensor("w")))
-        self.assertTrue(_can_defer(_mapped(torch.ones(4))))
-        self.assertFalse(_can_defer(torch.ones(4)))
-
-    def test_loads_wait_only_with_the_safetensors_loaders(self):
-        """Only the safetensors loaders with mmap give views of the mapped files; other
-        loaders' tensors may be copies, on the GPU, or buffers reused for the next tensor
-        (the RunAI streamer's), so their loads go to the table at once."""
-        for load_format, disable_mmap, waits in (
-            ("auto", False, True),
-            ("safetensors", False, True),
-            ("mistral", False, True),
-            ("auto", True, False),
-            ("pt", False, False),
-            ("npcache", False, False),
-            ("runai_streamer", False, False),
-            ("fastsafetensors", False, False),
-        ):
-            model = SimpleNamespace(
-                load_format=load_format, weight_loader_disable_mmap=disable_mmap
-            )
-            with (
-                self.subTest(load_format=load_format, disable_mmap=disable_mmap),
-                patch(_METHOD + "get_model", return_value=model),
-            ):
-                self.assertEqual(_loads_mapped_files(), waits)
-
-    def test_a_load_that_cannot_wait_ends_the_waiting(self):
-        """It writes the table, after the created values and the waiting loads; later loads
-        go there too. Negative control: a waiting load not in the table would leave its row
-        as created."""
-        method, layer, full = _paged_layer(load=False)
-        layer._weight_loader_impl = _copy_row
-        loader = layer.w2_weight.weight_loader
-        loader(layer.w2_weight, _mapped(full.w2_weight[5]), "w2_weight", "w2", 5)
-        self.assertTrue(method.loads.waiting)
-        loader(layer.w2_weight, full.w2_weight[6].clone(), "w2_weight", "w2", 6)
-        self.assertFalse(method.loads.waiting)
-        loader(layer.w2_weight, _mapped(full.w2_weight[7]), "w2_weight", "w2", 7)
-        table = method.loads.table["w2_weight"]
-        self.assertTrue(torch.equal(table[5:8], full.w2_weight[5:8]))
-        self.assertTrue((table[8] == 0.5).all())
-        fresh = ExpertLoads(layer, ("w2_weight",), E, K)  # loads never handed over
-        self.assertFalse(torch.equal(fresh.table["w2_weight"][5], full.w2_weight[5]))
-
-    def test_replayed_pages_are_given_back_unchanged(self):
-        """``madvise`` on a replayed view keeps its bytes (the kernel reads them again), and
-        advice the kernel refuses (``MADV_PAGEOUT`` before Linux 5.4) leaves even anonymous
-        memory as it is. Negative control: ``MADV_DONTNEED``, the advice it must not fall
-        back to, zeroes anonymous memory."""
-        view = _mapped(torch.arange(4096.0))
-        before = view.clone()
-        store_module._madvise(view, store_module._MADV_PAGEOUT)
-        store_module._madvise(view, store_module._MADV_WILLNEED)
-        self.assertTrue(torch.equal(view, before))
-
-        values = torch.arange(4096.0) + 1
-        anonymous = _anonymous(values)
-        madvise = store_module._libc().madvise
-
-        def refuses_pageout(start, length, advice):
-            if advice == store_module._MADV_PAGEOUT:
-                return -1
-            return madvise(start, length, advice)
-
-        with patch.object(
-            store_module, "_libc", lambda: SimpleNamespace(madvise=refuses_pageout)
-        ):
-            store_module._madvise(anonymous, store_module._MADV_PAGEOUT)
-        self.assertTrue(torch.equal(anonymous, values))
-        store_module._madvise(anonymous, 4)  # MADV_DONTNEED
-        self.assertFalse(torch.equal(anonymous, values))
-
-    def test_a_build_reads_each_expert_once_and_gives_its_pages_back_after(self):
-        """Every expert's loads replay once, also those of experts 1..K that the mixing check
-        repacks again (their pages stay until it ran), and each expert's checkpoint pages are
-        given back once, after its last read; for a step that repacks and one that does not.
-        Negative control: giving the pages back at every replay, as before, reads experts
-        1..K after they went."""
-        for repacks in (True, False):
-            with self.subTest(repacks=repacks):
-                layer = _w13_layer(K)
-                loads, _ = _loads(layer, E + 1, wait=True)
-                base = _Repacking() if repacks else _NoStep()
-                events = _page_events(lambda: _post_load(layer, base, loads, repacks))
-                self.assertEqual(_given_back_early(events, E + 1), [])
-                reads = [e for kind, e in events if kind == "read"]
-                mixing = list(range(1, K + 1)) if repacks else []
-                self.assertEqual(reads, list(range(E + 1)) + mixing)
-        layer = _w13_layer(K)
-        loads, _ = _loads(layer, E + 1, wait=True)
-        with patch.object(ExpertLoads, "rows", _rows_ignoring_keep):
-            events = _page_events(lambda: _post_load(layer, _Repacking(), loads))
-        early = _given_back_early(events, E + 1)
-        self.assertEqual([e for e, _ in early], list(range(1, K + 1)))
-
-    def test_pages_are_given_back_off_the_loading_thread(self):
-        """``page_out`` hands the replayed views to a thread of its own and returns before the
-        kernel reclaimed them (it does so synchronously); ``drop`` waits for it and ends the
-        thread. Control: ``read_ahead`` advises on the calling thread."""
-        layer = _w13_layer(K)
-        loads, _ = _loads(layer, E, wait=True)
-        loads.rows([0, 1])  # replays experts 0 and 1, then gives their pages back
-        started, release, seen = threading.Event(), threading.Event(), []
-        madvise = store_module._madvise
-
-        def slow(view, advice):
-            seen.append((threading.current_thread(), advice))
-            if advice == store_module._MADV_PAGEOUT:
-                started.set()
-                release.wait(5)
-            return madvise(view, advice)
-
-        with patch.object(store_module, "_madvise", slow):
-            loads.page_out([2, 3])
-            self.assertTrue(started.wait(5))
-            pager = seen[0][0]
-            self.assertTrue(pager.name.startswith("paged-experts-pageout"))
-            loads.read_ahead([4])
-            self.assertIn(
-                (threading.current_thread(), store_module._MADV_WILLNEED), seen
-            )
-            done = threading.Thread(target=loads.drop)
-            done.start()
-            done.join(0.2)
-            self.assertTrue(done.is_alive())  # drop waits for the page-out
-            release.set()
-            done.join(5)
-        self.assertFalse(done.is_alive())
-        self.assertIsNone(loads._pager)
-        pager.join(5)  # the executor's worker exits after shutdown
-        self.assertFalse(pager.is_alive())
-
-    def test_madvise_without_linux_is_skipped(self):
-        """Off Linux there is no libc ``madvise`` to load, and the advice is skipped; on
-        Linux, ``MADV_PAGEOUT`` has its Linux value also where Python's mmap module does not
-        export it."""
-        store_module._libc.cache_clear()
-        self.addCleanup(store_module._libc.cache_clear)
-        view = _mapped(torch.arange(16.0))
-        with patch.object(store_module, "_LINUX", False):
-            self.assertIsNone(store_module._libc())
-            store_module._madvise(view, store_module._MADV_PAGEOUT)  # a no-op
-        store_module._libc.cache_clear()
-        if store_module._LINUX:
-            self.assertIsNotNone(store_module._libc())
-            self.assertEqual(store_module._MADV_PAGEOUT, 21)
-        self.assertTrue(torch.equal(view, torch.arange(16.0)))
-
-
 class TestResidency(CustomTestCase):
     def test_lru_evicts_least_recently_used(self):
         policy = LRUPolicy(4)  # slots start with experts 0..3
@@ -860,16 +548,6 @@ class TestResidency(CustomTestCase):
         wave = policy.place([6, 7])  # evicts 2 and 3; 0 and 5 stay
         self.assertEqual(sorted(wave.loads), [(6, 2), (7, 3)])
         self.assertEqual(sorted(policy.resident), [0, 5, 6, 7])
-
-    def test_resident_wave_loads_nothing(self):
-        self.assertEqual(LRUPolicy(4).place([3, 1]).loads, [])
-
-    def test_waves_serve_residents_before_evicting_them(self):
-        policy = LRUPolicy(2)
-        policy.place([2, 3])  # residents {2, 3}
-        waves = plan_waves(policy=policy, distinct=[0, 1, 2, 3])
-        self.assertEqual([w.experts for w in waves], [[2, 3], [0, 1]])
-        self.assertEqual(sum(len(w.loads) for w in waves), 2)
 
     def test_waves_cover_every_expert_once(self):
         for distinct, sizes in (([], [0]), ([2, 9], [2]), (list(range(10)), [4, 4, 2])):
@@ -904,196 +582,16 @@ class TestResidency(CustomTestCase):
         self.assertEqual(state.expert_slot[[9, 11, 7, 5, 2]].tolist(), [0, 1, 2, 3, -1])
 
 
-class TestDecodeCaptureCap(CustomTestCase):
-    def _capped(self, bs, max_bs, full=True):
-        decode = SimpleNamespace(bs=list(bs), max_bs=max(bs))
-        exec_ctx = SimpleNamespace(
-            graph=SimpleNamespace(cuda_graph_config=SimpleNamespace(decode=decode))
-        )
-        with (
-            patch(_METHOD + "get_exec", return_value=exec_ctx),
-            patch(_METHOD + "check_cuda_graph_backend", return_value=full),
-        ):
-            _cap_decode_capture_batch_sizes(max_bs)
-        return decode.bs, decode.max_bs
-
-    def test_only_shrinks_the_configured_sizes(self):
-        self.assertEqual(self._capped([1, 2, 4], 16), ([1, 2, 4], 4))
-        self.assertEqual(self._capped([1, 2, 4, 8], 3), ([1, 2, 3], 3))
-        self.assertEqual(self._capped([1, 2, 4], 0), ([1], 1))  # at least one request
-
-    def test_only_full_decode_graphs_are_capped(self):
-        """Breakable or disabled decode graphs break out for host-planned waves: their sizes
-        stay. Control: the same call under a full decode graph caps them."""
-        self.assertEqual(self._capped([1, 2, 4, 8], 3, full=False), ([1, 2, 4, 8], 8))
-        self.assertEqual(self._capped([1, 2, 4, 8], 3, full=True), ([1, 2, 3], 3))
-
-    def test_an_explicit_k_caps_at_construction_and_auto_does_not(self):
-        """An explicit K caps the capture sizes when the layer is built; auto (None, or the
-        string a Python caller passes) waits for the sized K, building with K = top_k."""
-        layer = SimpleNamespace(num_local_experts=E, top_k=TOP_K)
-        for requested, caps_expected, k in (
-            (K, [K // TOP_K], K),
-            (None, [], TOP_K),
-            ("auto", [], TOP_K),
-        ):
-            with self.subTest(requested=requested):
-                caps = []
-                moe = SimpleNamespace(paged_experts_num_resident=requested)
-                with (
-                    patch(_METHOD + "get_exec", return_value=SimpleNamespace(moe=moe)),
-                    patch(_METHOD + "format_for", return_value=UnquantizedFormat()),
-                    patch(_METHOD + "check_paged_experts_compat"),
-                    patch(_METHOD + "cuda_graph_fully_disabled", return_value=False),
-                    patch(
-                        _METHOD + "_cap_decode_capture_batch_sizes",
-                        side_effect=caps.append,
-                    ),
-                ):
-                    method = make_for_layer(layer, _LinearMoE())
-                self.assertEqual(caps, caps_expected)
-                self.assertEqual(method.num_resident, k)
-                self.assertEqual(method.auto_size, requested != K)
-
-
-class TestFormats(CustomTestCase):
-    def test_every_format_resolves_its_method(self):
-        """Each format imports the method it handles (a moved class fails here, not at a
-        user's startup) and claims no other."""
-        for fmt in formats.FORMATS:
-            with self.subTest(fmt.__name__):
-                self.assertFalse(fmt.supports(object(), None))
-
-    def test_contract_follows_the_runner(self):
-        from sglang.srt.layers.moe.utils import MoeRunnerBackend
-
-        def runner(backend):
-            return SimpleNamespace(runner_backend=backend)
-
-        self.assertIs(contract_for(runner(MoeRunnerBackend.TRITON)), TRITON)
-        self.assertIs(contract_for(runner(MoeRunnerBackend.MARLIN)), MARLIN)
-        # These sum the top-k outputs inside the kernel, so waves cannot be exact.
-        for backend in (
-            MoeRunnerBackend.FLASHINFER_CUTLASS,
-            MoeRunnerBackend.TRITON_KERNELS,
-        ):
-            with self.assertRaisesRegex(RuntimeError, backend.value):
-                contract_for(runner(backend))
-        with self.assertRaisesRegex(RuntimeError, "triton or Marlin"):
-            contract_for(None)
-
-
-class TestCompat(CustomTestCase):
-    def _check(
-        self, num_resident=K, speculative_algorithm=None, load_format="auto", **flags
-    ):
-        method = "sglang.srt.layers.moe.paged_experts.method."
-        moe = SimpleNamespace(
-            enable_eplb=False,
-            paged_experts_num_resident=num_resident,
-            enable_fused_moe_sum_all_reduce=False,
-        )
-        features = SimpleNamespace(
-            enable_memory_saver=flags.get("enable_memory_saver", False)
-        )
-        kernel = SimpleNamespace(
-            enable_nvidia_megakernel=flags.get("enable_nvidia_megakernel", False)
-        )
-        lora = SimpleNamespace(enable_lora=flags.get("enable_lora", False))
-        layer = SimpleNamespace(top_k=TOP_K, num_fused_shared_experts=0)
-        with (
-            patch(
-                method + "get_parallel",
-                return_value=SimpleNamespace(
-                    tp_size=1, ep_size=1, pp_size=1, dp_size=1
-                ),
-            ),
-            patch(
-                method + "get_exec",
-                return_value=SimpleNamespace(moe=moe, features=features, kernel=kernel),
-            ),
-            patch(method + "get_lora", return_value=lora),
-            patch(
-                method + "get_spec",
-                return_value=SimpleNamespace(
-                    speculative_algorithm=speculative_algorithm
-                ),
-            ),
-            patch(
-                method + "get_model",
-                return_value=SimpleNamespace(load_format=load_format),
-            ),
-            patch(method + "check_cuda_graph_backend", return_value=True),
-        ):
-            check_paged_experts_compat(layer=layer, expert_format=object())
-
-    def test_accepts_a_supported_config(self):
-        self._check()
-
-    def test_only_loaders_that_fill_through_load_weights_are_accepted(self):
-        """The loaders that fill the experts through model.load_weights and then run the
-        post-load step (e.g. pt) are accepted; the others are refused by name with their
-        reason: dummy has no real weights, gguf GGUF-quantized experts, the rest (e.g.
-        sharded_state, and any new format) load without Paged Experts' loader, and the
-        message names the accepted ones."""
-        from sglang.srt.configs.load_config import LoadFormat
-
-        accepted = {
-            LoadFormat.AUTO,
-            LoadFormat.SAFETENSORS,
-            LoadFormat.PT,
-            LoadFormat.NPCACHE,
-            LoadFormat.MISTRAL,
-            LoadFormat.FASTSAFETENSORS,
-            LoadFormat.INSTANTTENSOR,
-            LoadFormat.RUNAI_STREAMER,
-        }
-        reasons = {
-            LoadFormat.DUMMY: "needs the real weights",
-            LoadFormat.GGUF: "GGUF-quantized experts",
-        }
-        for load_format in LoadFormat:
-            with self.subTest(load_format=load_format.value):
-                if load_format in accepted:
-                    self._check(load_format=load_format)
-                    self._check(load_format=load_format.value)  # as a string
-                    continue
-                reason = reasons.get(
-                    load_format, r"without Paged Experts' loader .*supported: auto, "
-                )
-                with self.assertRaisesRegex(
-                    RuntimeError,
-                    f"--load-format {load_format.value} is not supported: .*{reason}",
-                ):
-                    self._check(load_format=load_format)
-
-    def test_rejects_speculative_decoding(self):
-        with self.assertRaisesRegex(RuntimeError, "speculative decoding"):
-            self._check(speculative_algorithm="EAGLE")
-
-    def test_num_resident_auto_is_accepted(self):
-        self._check(num_resident=None)  # auto: sized when the KV cache is configured
-        self._check(num_resident="auto")  # as a Python caller passes it
-
-    def test_rejects_num_resident_below_top_k(self):
-        with self.assertRaisesRegex(RuntimeError, "at least the router's top-k"):
-            self._check(num_resident=TOP_K - 1)
-
-    def test_auto_refuses_what_binds_or_moves_the_slot_tables(self):
-        for flag in ("enable_memory_saver", "enable_lora", "enable_nvidia_megakernel"):
-            with self.subTest(flag=flag):
-                for auto in (None, "auto"):
-                    with self.assertRaisesRegex(
-                        RuntimeError, "explicit --paged-experts"
-                    ):
-                        self._check(num_resident=auto, **{flag: True})
-                self._check(num_resident=K, **{flag: True})  # an explicit K is fine
-
-
 class TestSizing(CustomTestCase):
     _SIZING = "sglang.srt.layers.moe.paged_experts.sizing."
 
     def _schedule(self, **over):
+        """The schedule namespace. A ``max_running_requests`` given is the user's unless
+        ``_max_running_requests_explicitly_set=False`` says SGLang resolved it."""
+        over.setdefault(
+            "_max_running_requests_explicitly_set",
+            over.get("max_running_requests") is not None,
+        )
         return SimpleNamespace(
             **{
                 "max_total_tokens": None,
@@ -1101,6 +599,8 @@ class TestSizing(CustomTestCase):
                 "max_mamba_cache_size": None,
                 "mamba_full_memory_ratio": 0.9,
                 "page_size": 1,
+                "chunked_prefill_size": 4096,
+                "max_prefill_tokens": 16384,
                 **over,
             }
         )
@@ -1126,33 +626,6 @@ class TestSizing(CustomTestCase):
         with self._patched(context_length, **schedule):
             return sizing.kv_floor(model_context)
 
-    def test_kv_floor_promises_one_request_and_aims_for_the_rest(self):
-        f = self._floor(262144, max_total_tokens=10240, max_running_requests=4)
-        self.assertEqual((f.tokens, f.minimum, f.hard), (10240, 10240, True))
-        f = self._floor(8192, context_length=8192, max_running_requests=4)
-        self.assertEqual((f.tokens, f.minimum, f.hard), (8192 * 4, 8192, True))
-        f = self._floor(262144)  # nothing set: one request of the model's context, soft
-        self.assertEqual((f.tokens, f.minimum, f.hard), (262144, 262144, False))
-        f = self._floor(4096, max_running_requests=2)
-        self.assertEqual((f.tokens, f.minimum, f.hard), (4096 * 2, 4096, False))
-
-    def test_kv_floor_holds_a_full_request_in_whole_pages(self):
-        """The KV cache rounds down to whole pages, so a request of 10001 tokens needs 10016
-        at page size 16 (control: at page size 1, 10001)."""
-        f = self._floor(
-            10001, context_length=10001, max_running_requests=2, page_size=16
-        )
-        self.assertEqual((f.tokens, f.minimum), (10016 * 2, 10016))
-        f = self._floor(10001, context_length=10001, max_running_requests=2)
-        self.assertEqual((f.tokens, f.minimum), (10001 * 2, 10001))
-
-    def test_slots_grow_in_whole_rounds_until_a_layer_holds_every_expert(self):
-        grow = sizing.ExpertSlotSizing._grow
-        self.assertEqual(grow([2, 2], [32, 32], [100, 100], 2050), [12, 12])
-        # The small layer stops at E; the rest goes to the big one alone.
-        self.assertEqual(grow([2, 2], [8, 32], [100, 100], 3000), [8, 26])
-        self.assertEqual(grow([2, 2], [32, 32], [100, 100], 199), [2, 2])
-
     def _sized(
         self,
         budget_slots,
@@ -1160,11 +633,13 @@ class TestSizing(CustomTestCase):
         top_ks=(TOP_K, TOP_K),
         context_length=None,
         refuse=False,
+        reserve_slots=0,
         **schedule,
     ):
         """Two layers built with K = top_k, sized through ``ExpertSlotSizing`` against a static
-        budget of ``budget_slots`` slots per layer (each layer's slot bytes). Returns K per
-        layer, the layers, the decode caps applied and the overrides made."""
+        budget of ``budget_slots`` slots per layer (each layer's slot bytes), of which a
+        prefill step's working memory takes ``reserve_slots`` slots of one layer. Returns K
+        per layer, the layers, the decode caps applied and the overrides made."""
         built = [
             _paged_layer(seed=seed, num_resident=top_k, top_k=top_k, auto_size=True)
             for seed, top_k in enumerate(top_ks)
@@ -1184,6 +659,9 @@ class TestSizing(CustomTestCase):
             ),
             patch(_METHOD + "runner_of", return_value=_LinearMoE.runner),
             patch(_METHOD + "_cap_decode_capture_batch_sizes", side_effect=caps.append),
+            patch.object(
+                RunnerContract, "prefill_bytes", return_value=reserve_slots * row
+            ),
         ):
             model = torch.nn.ModuleList(layers)
             slots = sizing.ExpertSlotSizing.for_model(model, kvc, 0)
@@ -1205,116 +683,6 @@ class TestSizing(CustomTestCase):
             model_config=SimpleNamespace(context_len=4096),
         )
 
-    def test_layers_with_an_explicit_k_are_not_sized(self):
-        """Layers built with an explicit K leave the KV cache alone: no sizing, no
-        --max-total-tokens override. Control: an auto layer gets both."""
-        for auto_size, sized in ((False, False), (True, True)):
-            with self.subTest(auto_size=auto_size):
-                _, layer, _ = _paged_layer(
-                    num_resident=TOP_K, top_k=TOP_K, auto_size=auto_size
-                )
-                with (
-                    self._patched() as overrides,
-                    patch(self._SIZING + "static_budget_bytes", return_value=0),
-                ):
-                    slots = sizing.ExpertSlotSizing.for_model(
-                        torch.nn.ModuleList([layer]), self._kvc(), 0
-                    )
-                self.assertEqual(slots is not None, sized)
-                self.assertEqual(bool(overrides), sized)
-
-    def test_the_kv_target_is_applied_as_max_total_tokens_unless_set(self):
-        _, _, _, overrides = self._sized(budget_slots=4, max_running_requests=2)
-        self.assertEqual(overrides, [{"max_total_tokens": 4096 * 2}])
-        _, _, _, overrides = self._sized(budget_slots=4, max_total_tokens=10240)
-        self.assertEqual(overrides, [])
-
-    def test_slots_take_the_measured_remainder_and_serve_the_unpaged_forward(self):
-        """K = 4 per layer from a budget of 4 slots each; every token routes to experts 2 and
-        3, which only the grown slots hold. The negative control corrupts grown slot 3."""
-        ks, built, caps, _ = self._sized(budget_slots=4)
-        self.assertEqual(ks, [K, K])
-        self.assertEqual(
-            caps, [K // TOP_K]
-        )  # the decode capture cap, once, at the final K
-        storage = {
-            layer.w13_weight.untyped_storage().data_ptr() for _, layer, _ in built
-        }
-        self.assertEqual(len(storage), 1)  # every slot table lives in one allocation
-        method, layer, full = built[0]
-        paged = []
-        page_in = method.store.page_in
-        method.store.page_in = lambda layer, loads: (
-            paged.extend(loads),
-            page_in(layer, loads),
-        )
-        for corrupt in (False, True):
-            if corrupt:
-                layer.w13_weight.data[3] += 1.0
-            step = _step(5)
-            step.topk_output.topk_ids.copy_(torch.tensor([2, 3]).int().expand(5, TOP_K))
-            out = method.apply(layer, step).hidden_states
-            same = torch.allclose(out, _reference(full, step), atol=1e-4)
-            self.assertEqual(same, not corrupt)
-            self.assertEqual(paged, [])  # served from the grown slots: nothing paged in
-
-    def test_the_decode_cap_holds_for_every_layer(self):
-        """Layers with top_k 2 and 4 grow to K = 7 and 9: the cap is the smallest K // top_k
-        of any layer (9 // 4 = 2), not the smallest K over the smallest top_k (7 // 2 = 3)."""
-        ks, _, caps, _ = self._sized(budget_slots=8, top_ks=(2, 4))
-        self.assertEqual(ks, [7, 9])
-        self.assertEqual(caps, [2])
-
-    def test_a_refused_allocation_fails_naming_the_flags(self):
-        with self.assertRaisesRegex(
-            RuntimeError, "lower --max-total-tokens, --context-length or --max-running"
-        ):
-            self._sized(budget_slots=4, refuse=True)
-
-    def test_a_kv_floor_the_user_set_that_does_not_fit_fails_naming_its_source(self):
-        with self.assertRaisesRegex(
-            RuntimeError, "fewer than the 20000 from --max-total-tokens"
-        ):
-            self._sized(budget_slots=4, kv_tokens=8000, max_total_tokens=20000)
-        with self.assertRaisesRegex(
-            RuntimeError, r"fewer than one request of 4096 \(--context-length"
-        ):
-            self._sized(budget_slots=4, kv_tokens=1000, context_length=4096)
-
-    def test_a_model_context_that_does_not_fit_sizes_and_warns(self):
-        """The model's own context is soft: a KV cache shorter than it is a warning naming
-        --context-length, and the slots are still sized. Control: one that fits, no warning."""
-        with self.assertLogs(sizing.logger, level="WARNING") as logs:
-            ks, _, _, _ = self._sized(budget_slots=4, kv_tokens=1000)
-        self.assertEqual(ks, [K, K])
-        self.assertTrue(any("--context-length" in line for line in logs.output))
-        with self.assertNoLogs(sizing.logger, level="WARNING"):
-            self._sized(budget_slots=4, kv_tokens=4096)
-
-    def test_more_requests_are_a_target_one_request_the_promise(self):
-        """--context-length x --max-running-requests is aimed for; a KV cache that holds one
-        full-length request but not all of them sizes, logs how many fit, and does not fail."""
-        with self.assertLogs(sizing.logger, level="INFO") as logs:
-            self._sized(
-                budget_slots=4,
-                kv_tokens=6000,
-                context_length=4096,
-                max_running_requests=4,
-            )
-        self.assertTrue(
-            any("1 request(s) of 4096 at once" in line for line in logs.output)
-        )
-
-    def test_auto_refuses_post_capture_kv_sizing(self):
-        built = [_paged_layer(num_resident=TOP_K, top_k=TOP_K, auto_size=True)]
-        kvc = SimpleNamespace(post_capture_kv_active=True)
-        with self.assertRaisesRegex(
-            RuntimeError, "SGLANG_ENABLE_POST_CAPTURE_KV_SIZING"
-        ):
-            sizing.ExpertSlotSizing.for_model(
-                torch.nn.ModuleList([built[0][1]]), kvc, 0
-            )
-
     def _mamba_slots(self, budget, context_length=None, kv_bytes=1, **schedule):
         """Mamba slots of 1000 B, 2 per request; ``kv_bytes`` per KV token, rounded down to
         whole pages like the KV cache."""
@@ -1324,6 +692,7 @@ class TestSizing(CustomTestCase):
                 mamba2_cache_params=SimpleNamespace(mamba_cache_per_req=1000)
             ),
             extra_mamba_cache_bytes_per_req=0,
+            extra_mamba_cache_bytes_per_request_row=0,
             _calculate_mamba_ratio=lambda: 2,
             model_config=SimpleNamespace(context_len=context_length or 4096),
         )
@@ -1363,10 +732,13 @@ class TestSizing(CustomTestCase):
             hybrid_gdn_config=None,
             hybrid_kda_config=None,
             extra_mamba_cache_bytes_per_req=0,
+            extra_mamba_cache_bytes_per_request_row=0,
             attn_dp_size=1,
         )
         exec_ = SimpleNamespace(
-            mamba=SimpleNamespace(enable_linear_replayssm_spec=False)
+            mamba=SimpleNamespace(
+                enable_linear_replayssm_spec=False, decode_state_free_radix=False
+            )
         )
         with (
             patch.object(kvc_mod, "get_schedule", return_value=sched),
@@ -1407,46 +779,760 @@ class TestSizing(CustomTestCase):
             )
             self.assertEqual(size, sizing._mamba_share(budget, ratio, per_slot))
 
-    def test_mamba_state_holds_the_requests_the_kv_cache_aims_for(self):
-        """2 state slots per request: one request by default, the --max-running-requests set
-        (8: 16 slots), capped at SGLang's share (0.9 / 1.9 of 19,000 B = 9,000 B, less the
-        pool's padding slot: 8 slots of 1000 B), at least one request; nothing when
-        --max-mamba-cache-size is set."""
-        self.assertEqual(self._mamba_slots(10**6), [2])
-        self.assertEqual(self._mamba_slots(10**6, max_running_requests=8), [16])
-        self.assertEqual(self._mamba_slots(19_000, max_running_requests=8), [8])
-        self.assertEqual(self._mamba_slots(100, max_running_requests=8), [2])
-        self.assertEqual(self._mamba_slots(10**6, max_mamba_cache_size=5), [])
 
-    def test_one_full_request_comes_before_more_mamba_state(self):
-        """Near the limit, the Mamba state grows only as far as one full-length request still
-        fits next to it; more requests queue. The pool holds one padding slot beyond its size.
-        20,000 B, a share of 17 slots (ratio 9), 8 requests of 4096 tokens at 2 B: 16 slots
-        (17 with the padding) would leave 3,000 B, short of the 8,192 one request needs, so
-        10 (5 requests; 11 charged) leave 9,000 B. Control: in the old order, 16 slots leave
-        the KV cache short of one request, which startup rejects."""
-        args = dict(context_length=4096, kv_bytes=2, max_running_requests=8)
-        args["mamba_full_memory_ratio"] = 9
-        self.assertEqual(self._mamba_slots(20_000, **args), [10])
-        # Room for all 8 requests: no change. No room even for one: one request's state,
-        # and startup names the context that does not fit.
-        self.assertEqual(self._mamba_slots(10**6, **args), [16])
-        self.assertEqual(self._mamba_slots(5_000, **args), [2])
-        # --max-total-tokens is the minimum when set. 2000 tokens: 16 slots fit only without
-        # the padding slot (4,000 B left vs 3,000 B with it), so 14.
-        args = dict(kv_bytes=2, max_running_requests=8, mamba_full_memory_ratio=9)
-        self.assertEqual(self._mamba_slots(20_000, max_total_tokens=2000, **args), [14])
-        self.assertEqual(self._mamba_slots(20_000, max_total_tokens=5000, **args), [8])
+def _tiered_layer(
+    folder,
+    num_rows,
+    contract=CONTRACTS[0],
+    poison=(),
+    auto_size=False,
+    mapped=True,
+    top_k=K,
+):
+    """A paged method whose experts live in the expert cache file in ``folder`` and
+    ``num_rows`` host rows, built and loaded as FusedMoE does, its loads views of mapped
+    files. A start that finds the file replays only the checked experts' loads; ``poison``
+    gives the others other values in the checkpoint, which only a start that loads them
+    sees."""
+    torch.manual_seed(0)
+    full = {name: torch.randn(E, H, H) for name in ("w13_weight", "w2_weight")}
 
-    def test_kv_minimum_by_size_rule_in_whole_pages(self):
-        """A --max-total-tokens that is no page multiple: the KV cache can hold at most
-        9,984 of 10,000 tokens at page size 64, which size() accepts, so the Mamba state
-        keeps all 8 requests when 9,984 fit (26,990 B less 17 slots of 1000 B = 9,990 B).
-        Control: "fewer tokens than asked" would call 9,984 short and drop one request."""
-        args = dict(max_running_requests=8, mamba_full_memory_ratio=9, page_size=64)
-        self.assertEqual(
-            self._mamba_slots(26_990, max_total_tokens=10_000, **args), [16]
+    class _Base(_LinearMoE):
+        def create_weights(self, layer, num_experts, **kwargs):
+            for name in full:
+                layer.register_parameter(
+                    name,
+                    torch.nn.Parameter(
+                        torch.zeros(num_experts, H, H), requires_grad=False
+                    ),
+                )
+
+    method = PagedExpertsMoEMethod(
+        base_method=_Base(),
+        expert_format=UnquantizedFormat(),
+        num_experts=E,
+        num_resident=K,
+        auto_size=auto_size,
+    )
+    layer = torch.nn.Module()
+    layer.weight_load_method = None
+    layer.top_k = (
+        top_k  # the router's top-k, as FusedMoE holds it: checked groups that wide
+    )
+    layer._weight_loader_impl = _copy_row
+    entry = ExpertCache(os.path.join(folder, "layer-0.experts"), {"key": "k"})
+    with (
+        patch.object(formats, "HostExpertStore", _CpuStore),
+        patch(_EXPERT_CACHE + "HostExpertStore", _CpuStore),
+        patch(_METHOD + "TieredExpertStore", _CpuTiered),
+        patch(_METHOD + "get_exec", return_value=_exec(True)),
+        patch(_METHOD + "runner_config", side_effect=lambda config, num_slots: config),
+        patch(_METHOD + "contract_for", return_value=contract),
+        patch.object(PagedExpertsMoEMethod, "_expert_cache", return_value=entry),
+        patch(_METHOD + "host_rows", return_value=num_rows),
+        patch(_METHOD + "tier_cache", side_effect=lambda cache, *args: cache),
+        patch(_METHOD + "_loads_mapped_files", return_value=mapped),
+    ):
+        method.create_weights(
+            layer=layer,
+            num_experts=E,
+            hidden_size=H,
+            intermediate_size_per_partition=H,
+            params_dtype=torch.float32,
         )
+        method.create_moe_runner(layer, SimpleNamespace(routed_scaling_factor=None))
+        for name, t in full.items():
+            param = getattr(layer, name)
+            for e in range(E):
+                value = torch.full_like(t[e], 7.0) if e in poison else t[e]
+                param.weight_loader(param, _mapped(value), name, "w", e)
+        method.process_weights_after_loading(layer)
+    return method, layer, SimpleNamespace(**full)
+
+
+def _every_second(others, k):
+    return list(others)[1::2][:k]
+
+
+# With E experts and groups of K, a cached start checks experts 0..3, 1..4, 12..15 (the last)
+# and 6, 8, 10 (sampled: every second of the others): 5, 7, 9, 11 are not loaded.
+TIER_UNCHECKED = (5, 7, 9, 11)
+
+
+class TestDiskTier(CustomTestCase):
+    def setUp(self):
+        expert_cache._said.clear()
+        expert_cache._write_failed = False
+        expert_cache._prune_other_keys.cache_clear()
+        margin = patch.object(expert_cache, "_FREE_MARGIN_BYTES", 0)  # any test disk
+        margin.start()
+        self.addCleanup(margin.stop)
+        sampling = patch.object(_sampler, "sample", side_effect=_every_second)
+        sampling.start()
+        self.addCleanup(sampling.stop)
+
+    def _assert_consistent(self, method, layer, full):
+        """Each expert in at most one host row, and every row and slot holding the expert the
+        maps say."""
+        on_gpu = dict(method.policy.resident)  # expert -> slot
+        in_rows = {e: r for r, e in enumerate(method.store.row_expert) if e >= 0}
+        held = [e for e in method.store.row_expert if e >= 0]
+        self.assertEqual(len(held), len(set(held)))
+        for e, slot in on_gpu.items():
+            self.assertTrue(torch.equal(layer.w2_weight[slot], full.w2_weight[e]))
+        for e, row in in_rows.items():
+            self.assertTrue(
+                torch.equal(method.store.host["w2_weight"][row], full.w2_weight[e])
+            )
+
+    def _serve(self, method, layer, full):
+        for num_tokens in (1, 2, 64):
+            for _ in range(4):
+                d = _step(num_tokens)
+                out = method.apply(layer=layer, dispatch_output=d).hidden_states
+                torch.testing.assert_close(out, _reference(full, d))
+                self._assert_consistent(method, layer, full)
+
+    def _corrupt(self, folder, expert):
+        layout = expert_cache.ObjectLayout.of(
+            {n: ((H, H), torch.float32) for n in ("w13_weight", "w2_weight")}
+        )
+        with open(os.path.join(folder, "layer-0.experts"), "r+b") as f:
+            f.seek(expert_cache._HEADER_BYTES + expert * layout.object_bytes)
+            f.write(b"\xff" * 4)
+
+    def test_matches_unpaged_with_experts_on_disk(self):
+        """Six host rows and four slots for sixteen experts: waves copy experts from host rows
+        into slots and read the rest from the layer's file, with a repack (compacting
+        contract) or not (masking contract). A later start does not load the unchecked experts
+        (their checkpoint values are poisoned) and serves them from the file."""
+        for contract in CONTRACTS:
+            with (
+                self.subTest(contract=type(contract).__name__),
+                tempfile.TemporaryDirectory() as folder,
+            ):
+                method, layer, full = _tiered_layer(folder, 6, contract)
+                self.assertIsInstance(method.store, TieredExpertStore)
+                self._serve(method, layer, full)
+                self.assertEqual(
+                    os.listdir(folder), ["layer-0.experts"]
+                )  # the entry only
+                method, layer, full = _tiered_layer(
+                    folder, 6, contract, poison=TIER_UNCHECKED
+                )
+                self._serve(method, layer, full)
+
+    def test_a_step_reads_each_expert_on_disk_once(self):
+        """A step in several waves serves the experts in host rows before those only on disk,
+        so no read evicts a row a later wave of the step still needs: the step reads exactly
+        the experts that were only on disk when it started. Negative control: waves ordered
+        without the host rows read some experts more than once."""
+        for ordered in (True, False):
+            extra = 0
+            with (
+                self.subTest(ordered=ordered),
+                tempfile.TemporaryDirectory() as folder,
+                (
+                    contextlib.nullcontext()
+                    if ordered
+                    else patch.object(_CpuTiered, "in_host_rows", lambda self: set())
+                ),
+            ):
+                method, layer, full = _tiered_layer(folder, 6)
+                for num_tokens in (8, 64, 8, 64, 3, 64):
+                    d = _step(num_tokens)
+                    needed = set(d.topk_output.topk_ids.flatten().tolist())
+                    held = set(method.policy.resident) | set(method.store.row_expert)
+                    with patch.object(
+                        disk_tier, "read_many", wraps=disk_tier.read_many
+                    ) as reads:
+                        out = method.apply(layer=layer, dispatch_output=d).hidden_states
+                    torch.testing.assert_close(out, _reference(full, d))
+                    read = [
+                        e
+                        for c in reads.call_args_list
+                        for _, rs in c.args[0]
+                        for e, _ in rs
+                    ]
+                    if ordered:
+                        self.assertEqual(sorted(read), sorted(needed - held))
+                    extra += len(read) - len(needed - held)
+                    self._assert_consistent(method, layer, full)
+            self.assertEqual(extra > 0, not ordered)
+
+    def test_an_entry_the_loaded_chunks_do_not_reproduce_is_rebuilt(self):
+        with tempfile.TemporaryDirectory() as folder:
+            _tiered_layer(folder, 6)
+            self._corrupt(folder, 1)
+            with self.assertLogs(expert_cache.logger, "WARNING") as logs:
+                method, layer, full = _tiered_layer(folder, 6)
+            self.assertIn("differs from the checkpoint", logs.output[0])
+            self._serve(method, layer, full)
+            method, layer, full = _tiered_layer(folder, 6, poison=TIER_UNCHECKED)
+            self._serve(method, layer, full)
+
+    def _requests_after_the_start(self, num_rows):
+        with tempfile.TemporaryDirectory() as folder:
+            method, layer, full = _tiered_layer(folder, num_rows)
+            with patch.object(
+                disk_tier, "read_many", wraps=disk_tier.read_many
+            ) as reads:
+                for _ in range(8):
+                    d = _step(64)
+                    out = method.apply(layer=layer, dispatch_output=d).hidden_states
+                    torch.testing.assert_close(out, _reference(full, d))
+            # No assertion that reads ran: with R = E nothing reads at all; the R = E - K
+            # control shows the patch sees the reads.
+            requests = [
+                r for c in reads.call_args_list for _, rs in c.args[0] for r in rs
+            ]
+            if num_rows < E:
+                self._assert_consistent(method, layer, full)
+            else:  # R = E builds no tier: a plain host store, no row map to check
+                self.assertFalse(hasattr(method.store, "row_expert"))
+            return requests
+
+    def test_inclusive_rows_match_unpaged_and_never_write_a_row_back(self):
+        """Steps over many waves serve the unpaged result, the maps stay consistent, a slot's
+        expert may keep its row, and a row's bytes change only when a disk read gives it
+        another expert. Negative control: a store that writes the slot's old expert back
+        into the row (exclusive rows, as the maps do not say) is caught."""
+        self._never_write_back()
+
+        def write_back(store, layer, copies):
+            for name, host in store.host.items():
+                gpu = getattr(layer, name).data
+                for row, slot in copies:
+                    held = host[row].clone()
+                    host[row].copy_(gpu[slot])
+                    gpu[slot].copy_(held)
+
+        with patch.object(_CpuTiered, "apply", write_back):
+            with self.assertRaises(AssertionError):
+                self._never_write_back()
+
+    def _never_write_back(self):
+        rewritten = 0
+        dups = 0
+        with tempfile.TemporaryDirectory() as folder:
+            method, layer, full = _tiered_layer(folder, 6)
+            store = method.store
+            for num_tokens in (1, 2, 8, 64) * 6:
+                rows = store.host["w2_weight"].clone()
+                d = _step(num_tokens)
+                with patch.object(
+                    disk_tier, "read_many", wraps=disk_tier.read_many
+                ) as reads:
+                    out = method.apply(layer=layer, dispatch_output=d).hidden_states
+                torch.testing.assert_close(out, _reference(full, d))
+                self._assert_consistent(method, layer, full)
+                read = {
+                    e
+                    for c in reads.call_args_list
+                    for _, rs in c.args[0]
+                    for e, _ in rs
+                }
+                for r, e in enumerate(store.row_expert):
+                    if e not in read and not torch.equal(
+                        store.host["w2_weight"][r], rows[r]
+                    ):
+                        rewritten += 1
+                dups += len(set(method.policy.resident) & set(store.row_expert))
+        self.assertEqual(rewritten, 0)
+        self.assertGreater(dups, 0)
+
+    def test_a_slot_serves_its_expert_whatever_its_row_holds(self):
+        """An expert in a slot and a row is served from the slot: overwriting its row (as a
+        disk read into that row would) does not change the output. Control: overwriting the
+        slot does."""
+        with tempfile.TemporaryDirectory() as folder:
+            method, layer, full = _tiered_layer(folder, 6)
+            store = method.store
+            for _ in range(8):
+                method.apply(layer=layer, dispatch_output=_step(64))
+            both = sorted(set(method.policy.resident) & set(store.row_expert))
+            self.assertTrue(both)
+            e = both[0]
+            other = next(x for x in method.policy.resident if x != e)
+            d = _step(1)
+            d.topk_output.topk_ids[:] = torch.tensor([[e, other]], dtype=torch.int32)
+            expected = _reference(full, d)
+            for target in ("row", "slot"):
+                with self.subTest(target=target):
+                    if target == "row":
+                        store.host["w2_weight"][store.row_expert.index(e)] = 1e3
+                    else:
+                        layer.w2_weight.data[method.policy.resident[e]] = 1e3
+                    out = method.apply(layer=layer, dispatch_output=d).hidden_states
+                    self.assertEqual(
+                        torch.allclose(out, expected, rtol=1.3e-6, atol=1e-5),
+                        target == "row",
+                    )
+
+
+class TestExpertReader(CustomTestCase):
+    """The disk tier reads single experts of a layer's file into host rows."""
+
+    def setUp(self):
+        expert_cache._said.clear()
+        expert_cache._write_failed = False
+        expert_cache._prune_other_keys.cache_clear()
+
+    def _entry(self, folder):
+        host = {
+            "big": torch.randn(E, 1024),  # a page per row: read in place
+            "small": torch.randn(E, 3, 5).half(),
+            "empty": torch.empty(E, 0, dtype=torch.int32),
+        }
+        entry = ExpertCache(os.path.join(folder, "layer-0.experts"), {"key": "k"})
+        entry.write(host)
+        return entry, host
+
+    @staticmethod
+    def _page_aligned(shape, dtype):
+        import math
+
+        nbytes = max(1, math.prod(shape) * dtype.itemsize)
+        return (
+            torch.frombuffer(mmap.mmap(-1, nbytes), dtype=torch.uint8)[
+                : math.prod(shape) * dtype.itemsize
+            ]
+            .view(dtype)
+            .view(shape)
+        )
+
+    def _read_back(self, entry, host):
+        reader = ExpertReader(entry, host)
+        dests = {
+            n: self._page_aligned((3, *t.shape[1:]), t.dtype) for n, t in host.items()
+        }
+        experts = (7, 0, 15)
+        read_many(
+            [
+                (
+                    reader,
+                    [
+                        (e, {n: d[i].data_ptr() for n, d in dests.items() if d.numel()})
+                        for i, e in enumerate(experts)
+                    ],
+                )
+            ]
+        )
+        for name, dest in dests.items():
+            self.assertTrue(_same(dest, host[name][list(experts)]))
+
+    def test_a_failed_read_raises_once_every_read_is_done(self):
+        """Of reads in flight, a failed one is raised only after the others ended: none still
+        writes into a row once the error reaches the caller. Control: the slow read was still
+        running when the other had failed."""
+        import concurrent.futures
+        import time
+
+        done = threading.Event()
+
+        def fail():
+            raise OSError("read failed")
+
+        def slow():
+            time.sleep(0.3)
+            done.set()
+
+        with concurrent.futures.ThreadPoolExecutor(2) as pool:
+            futures = [pool.submit(fail), pool.submit(slow)]
+            futures[0].exception()
+            self.assertFalse(done.is_set())
+            with self.assertRaisesRegex(OSError, "read failed"):
+                expert_cache.wait_reads((futures, []))
+            self.assertTrue(done.is_set())
+
+
+class TestReplay(CustomTestCase):
+    @unittest.skipUnless(torch.cuda.is_available(), "needs a GPU")
+    def test_a_captured_step_waits_for_its_disk_reads(self):
+        """A step that leaves an expert on disk waits at the layer: the host reads it into a
+        row and answers, the step copies it into its slot and runs on, and nothing is replayed.
+        Unanswered (negative control), the step times out and runs on, the host copies the
+        expert in after it, the step replays and the timeout is counted and warned about. The
+        read keeps its row and the expert its slot held is dropped. A read that fails is
+        answered at once (the step does not wait out its timeout) and raises, and the tier
+        refuses later steps; control: unanswered, the failed step waits out the timeout."""
+        import ctypes
+        import time
+
+        from sglang.srt.model_executor.runner_backend_utils import replay_hooks
+
+        k, e, r, width = 2, 8, 3, 4
+
+        class _Reader:
+            """Expert x's row on disk is ``width`` float32 values x."""
+
+            def jobs(self, requests):
+                return [
+                    (self, x, [(a, width * 4)]) for x, d in requests for a in d.values()
+                ], []
+
+            def preadv(self, x, segments):
+                data = torch.full((width,), float(x))  # alive until the copy is done
+                for address, n in segments:
+                    ctypes.memmove(address, data.data_ptr(), n)
+
+        class _Failing(_Reader):
+            def preadv(self, x, segments):
+                raise OSError("read failed")
+
+        i32 = dict(dtype=torch.int32, device="cuda")
+        for mode in ("answered", "unanswered", "failed", "failed-unanswered"):
+            answered = mode in ("answered", "failed")
+            failed = mode.startswith("failed")
+            timeout_ms = 1500 if failed else 200
+            with (
+                self.subTest(mode=mode),
+                patch.object(replay_hooks, "_HOOKS", []),
+                patch(
+                    "sglang.srt.runtime_context.process_model_config",
+                    return_value=SimpleNamespace(num_hidden_layers=2),
+                ),
+                patch.object(disk_tier, "WAIT_TIMEOUT_MS", timeout_ms),
+                patch.object(disk_tier.logger, "warning") as warn,
+            ):
+                state = disk_tier._DeviceState()
+                store = object.__new__(TieredExpertStore)
+                store.num_slots, store._num_experts, store.num_rows = k, e, r
+                store._reader = _Failing() if failed else _Reader()
+                store.await_plan, store.clock = None, 0
+                store.rows_out = torch.full((k,), -1, **i32)
+                store.pin = True
+                store.host = {"w": torch.zeros(r, width, pin_memory=True)}
+                store.layer = SimpleNamespace(w=torch.zeros(k, width, device="cuda"))
+                for slot in range(k):  # slots hold experts 0, 1; rows experts 2, 3, 4
+                    store.layer.w[slot] = slot
+                for row in range(r):
+                    store.host["w"][row] = 2 + row
+                store.row_expert, store.row_stamp = [2, 3, 4], [0, 0, 0]
+                store.bind_device_gather(store.layer)
+                store.device = store.layer.w.device
+                store._device_state = state
+                store.state = state.register(store, "cuda")
+                (
+                    doorbell,
+                    store.d_expert_row,
+                    store.d_row_expert,
+                    store.d_row_stamp,
+                    store.d_clock,
+                ) = store.state.split([3 * k, e, r, r, 1])
+                store.doorbell = doorbell.view(3, k)
+                store.clock = 5
+                store.write_maps()
+                # The step routed to expert 7, only on disk: slot 1 (expert 1) was planned.
+                src, dst = torch.tensor([7, 0], **i32), torch.tensor([1, 0], **i32)
+                count = torch.ones(1, **i32)
+                graph = torch.cuda.CUDAGraph()
+                with _captured(graph):
+                    store.gather(src, dst, count)
+                self.assertIsNotNone(store.await_plan)  # the step waits at the layer
+                reply = disk_tier._Mailbox.reply
+                with patch.object(
+                    disk_tier._Mailbox,
+                    "reply",
+                    reply if answered else lambda *args: None,
+                ):
+                    start = time.monotonic()
+                    graph.replay()
+                    if failed:
+                        with self.assertRaisesRegex(OSError, "read failed"):
+                            replay_hooks.needs_replay()
+                    else:
+                        replays = replay_hooks.needs_replay()
+                    elapsed = time.monotonic() - start
+                torch.cuda.synchronize()
+                if failed:
+                    if answered:
+                        self.assertLess(elapsed, timeout_ms / 2000)
+                        with self.assertRaisesRegex(RuntimeError, "earlier step"):
+                            state.resolve()
+                    else:
+                        self.assertGreaterEqual(elapsed, timeout_ms / 1000)
+                    continue
+                self.assertEqual(replays, not answered)
+                self.assertEqual(state.timeouts, 0 if answered else 1)
+                self.assertEqual(warn.call_count, 0 if answered else 1)
+                self.assertTrue((store.layer.w[1] == 7).all())  # in its slot either way
+                # The read expert keeps its row and the slot's old one is dropped.
+                held, dropped = 7, 1
+                row = store.row_expert.index(held)
+                self.assertTrue((store.host["w"][row] == held).all())
+                self.assertEqual(store.state[: 3 * k].view(3, k)[0].tolist(), [0, 0])
+                device_maps = store.state[3 * k :].tolist()
+                self.assertEqual(device_maps, store.maps())
+                self.assertEqual(device_maps[dropped], -1)  # not in a row
+                self.assertEqual(device_maps[held], row)
+
+    def test_a_replay_starts_from_the_saved_recurrent_state(self):
+        """Each replay advances the recurrent state of the step's requests from where the step
+        started, not where the last replay left it; other slots keep what the step wrote."""
+        from sglang.srt.model_executor.runner_backend_utils import replay_hooks
+
+        conv = torch.zeros(2, 6, 3)  # [layers, slots, ...]
+        temporal = torch.zeros(2, 6, 4, 2)
+        pool = SimpleNamespace(
+            mamba_pool=SimpleNamespace(
+                mamba_cache=SimpleNamespace(
+                    conv=[conv], temporal=temporal, replayssm_d=None
+                ),
+                _slot_siblings=(),
+            ),
+            get_mamba_indices=lambda rows: rows + 1,  # request row r -> slot r + 1
+            translate_mamba_indices=lambda slots: slots,
+        )
+        rows = torch.tensor([2, 0, 0])  # padded rows map to slot 1
+
+        def step():
+            for state in (conv, temporal):
+                state[:, rows + 1] += 1
+                state[:, 5] += 1  # a slot outside the batch: not restored
+
+        asks = iter([True, True, False])
+        with patch.object(replay_hooks, "_HOOKS", [lambda: next(asks)]):
+            restore = replay_hooks.save_recurrent_state(pool, rows)
+            step()
+            replay_hooks.replay_until_settled(step, restore)
+        for state in (conv, temporal):
+            self.assertTrue((state[:, [1, 3]] == 1).all())  # three runs, advanced once
+            self.assertTrue((state[:, [0, 2, 4]] == 0).all())
+            self.assertTrue((state[:, 5] == 3).all())
+        with patch.object(replay_hooks, "_HOOKS", []):
+            self.assertIsNone(replay_hooks.save_recurrent_state(pool, rows))
+
+
+def _plan_store(num_rows=6, num_experts=16, device_planned=False):
+    """A tiered store's host side, rows 0.. holding experts 4.., as ``plan`` sees it."""
+    store = object.__new__(TieredExpertStore)
+    store._num_experts, store.num_rows = num_experts, num_rows
+    store.host = {"w": torch.zeros(num_rows, 4)}
+    store.rows_out = torch.zeros(2) if device_planned else None
+    store.row_expert = [4 + r for r in range(num_rows)]
+    store.row_stamp = [r for r in range(num_rows)]
+    store.clock = num_rows
+    return store
+
+
+def _reference_plan(store, loads, drop=None):
+    """``TieredExpertStore.plan`` with a Python sort of the free rows, for the equivalence
+    test; ``drop`` removes one sort criterion (a control)."""
+    where = {e: r for r, e in enumerate(store.row_expert) if e >= 0}
+    pending = store.clock if store.rows_out is not None else None
+    store.clock += 1
+    copies, reads, used = [], [], set()
+    disk = []
+    for expert, slot in loads:
+        row = where.get(expert)
+        if row is None:
+            disk.append((expert, slot))
+            continue
+        copies.append((row, slot))
+        used.add(row)
+        store.row_stamp[row] = store.clock
+    if disk:
+
+        def key(r):
+            k = (
+                store.row_stamp[r] == pending,
+                store.row_expert[r] >= 0,
+                store.row_stamp[r],
+            )
+            return k if drop is None else k[:drop] + k[drop + 1 :]
+
+        free = sorted((r for r in range(store.num_rows) if r not in used), key=key)
+        assert len(free) >= len(disk), (len(free), len(disk))
+        for (expert, slot), row in zip(disk, free):
+            reads.append((expert, store._dests(row)))
+            copies.append((row, slot))
+            store.row_expert[row] = expert
+            store.row_stamp[row] = store.clock
+    return copies, reads
+
+
+def _reference_device_plan(store, row, drop=None):
+    """``_DeviceState._plan`` with torch ops on the row copy."""
+    store.read_maps(row)
+    k = store.num_slots
+    doorbell = row[: 3 * k].view(3, k)
+    mask = doorbell[0].bool()
+    loads = zip(*(doorbell[i][mask].tolist() for i in (1, 2)))
+    return _reference_plan(store, list(loads), drop)
+
+
+class TestPlanBookkeeping(CustomTestCase):
+    """The per-layer plan with numpy rows and a numpy sort of the free rows plans exactly what
+    a Python sort plans."""
+
+    def _run(self, seed, device_planned, drop=None, steps=300):
+        """Two stores in the same state, one planned by the reference, one by the fork, over
+        ``steps`` random device rows (hits, misses, rows the step stamped with the published
+        clock, rows emptied); the first step whose plan or maps differ, or None."""
+        import copy
+        import random
+
+        rng = random.Random(seed)
+        k, e, r = 4, 48, 12
+        ref = _plan_store(r, e, device_planned)
+        ref.num_slots = k
+        new = copy.copy(ref)
+        new.row_expert, new.row_stamp = list(ref.row_expert), list(ref.row_stamp)
+        new.host = ref.host
+        for step in range(steps):
+            # The device's step: some rows emptied or stamped with the clock it published.
+            for _ in range(rng.randrange(3)):
+                row = rng.randrange(r)
+                if rng.random() < 0.3:
+                    ref.row_expert[row] = -1
+                ref.row_stamp[row] = (
+                    ref.clock if rng.random() < 0.6 else rng.randrange(ref.clock + 1)
+                )
+            held = [x for x in ref.row_expert if x >= 0]
+            outside = [x for x in range(e) if x not in held]
+            n = rng.randrange(1, k + 1)
+            hits = rng.sample(held, min(len(held), rng.randrange(n + 1)))
+            misses = rng.sample(outside, n - len(hits))
+            experts = hits + misses
+            rng.shuffle(experts)
+            slots = rng.sample(range(k), len(experts))
+            doorbell = torch.zeros(3, k, dtype=torch.int32)
+            for j, (x, slot) in enumerate(zip(experts, slots)):
+                doorbell[:, j] = torch.tensor([1, x, slot])
+            maps = torch.tensor(ref.maps(), dtype=torch.int32)
+            row = torch.cat([doorbell.flatten(), maps])
+            new.row_expert, new.row_stamp, new.clock = (
+                [-9] * r,
+                [-9] * r,
+                -9,
+            )  # read_maps sets them
+            want = _reference_device_plan(ref, row.clone(), drop)
+            got = disk_tier._DeviceState._plan(new, row.numpy().copy())
+            state = lambda s: (s.row_expert, s.row_stamp, s.clock, s.maps())
+            if want != got or state(ref) != state(new):
+                return step
+        return None
+
+    def test_plans_and_maps_equal_the_python_plan(self):
+        """300 random steps per mode: the same copies, reads (expert, destinations) and maps.
+        Negative control: a reference without the published-clock or the empty-row criterion
+        differs within the run, so the steps exercise both."""
+        for device_planned in (True, False):
+            with self.subTest(device_planned=device_planned):
+                self.assertIsNone(self._run(1, device_planned))
+        self.assertIsNotNone(self._run(1, True, drop=0))
+        self.assertIsNotNone(self._run(1, True, drop=1))
+
+
+@unittest.skipUnless(torch.cuda.is_available(), "needs a GPU")
+class TestPinnedFreeDuringCapture(CustomTestCase):
+    """A mailbox's pinned rows are written by copies captured on the capture stream, and the
+    tiered stores and their device state hold each other, so only the cyclic gc frees them, at a
+    point of its choosing. When torch's pinned allocator frees a block, it records an event on
+    every stream the block was used on; if that stream is capturing, the record is captured, and
+    the next pinned allocation fails ("CUDA error: invalid argument") querying the event, once per
+    such event (tests that capture several graphs hit it when a collection fell into a later
+    capture). The server's runners capture under ``freeze_gc``; this file's tests capture through
+    ``_captured``, which does the same."""
+
+    def _failed_allocations(self, capture) -> int:
+        gc.collect()  # earlier tests' garbage goes now, outside any capture
+        stream = torch.cuda.Stream()
+        mailbox = disk_tier._Mailbox(2, 4, 8, 3)
+        row = torch.arange(mailbox.rows.shape[1], dtype=torch.int32, device="cuda")
+        graph = torch.cuda.CUDAGraph()
+        with capture(graph, stream=stream):
+            mailbox.rows[0].copy_(row, non_blocking=True)  # what ``publish`` captures
+        graph.replay()
+        torch.cuda.synchronize()
+        self.assertEqual(mailbox.rows[0].tolist(), row.tolist())
+        cycle = SimpleNamespace(mailbox=mailbox)
+        cycle.me = cycle  # like the stores and their device state
+        freed = weakref.ref(mailbox)
+        del mailbox, cycle
+        self.assertIsNotNone(freed())  # only a collection frees it
+        later = torch.cuda.CUDAGraph()
+        with capture(later, stream=stream):
+            row.add_(1)
+            gc.collect()  # a collection that falls into a later capture on the same stream
+        torch.cuda.synchronize()
+        gc.collect()
+        self.assertIsNone(freed())
+        failed = 0
+        for _ in range(16):  # each captured event fails one allocation and is dropped
+            try:
+                torch.zeros(1, pin_memory=True)
+                return failed
+            except Exception as e:  # torch.AcceleratorError
+                self.assertIn("invalid argument", str(e))
+                failed += 1
+        self.fail("the pinned allocator kept failing")
+
+
+class TestSaveRecurrentState(CustomTestCase):
+    """A disk-tier replay restores the step's recurrent state first, the pool's slot side
+    states included (Qwen4-Exp's PLE short-conv window and N-gram context)."""
+
+    def _pool(self, replayssm=False):
+        from sglang.srt.mem_cache.ple_state_pool import NGramPool, ShortConvPool
+
+        slots = 4
+        cache = SimpleNamespace(
+            conv=[torch.randn(2, slots + 1, 3, 5)],
+            temporal=torch.randn(2, slots + 1, 2, 2),
+            replayssm_d=torch.zeros(1) if replayssm else None,
+        )
+        conv = ShortConvPool(
+            size=slots,
+            state_shape=(6, 3),
+            layer_ids=[1, 3],
+            dtype=torch.float32,
+            device="cpu",
+        )
+        conv.conv_state.normal_()
+        ngram = NGramPool(size=slots, context_len=3, eos_token_id=7, device="cpu")
+        ngram.context.random_(0, 1000)
+        mamba = SimpleNamespace(mamba_cache=cache, _slot_siblings=[conv, ngram])
+        pool = SimpleNamespace(
+            mamba_pool=mamba,
+            get_mamba_indices=lambda req: req + 1,
+            translate_mamba_indices=lambda idx: idx,
+        )
+        return pool, cache, conv, ngram
+
+    def _states(self, cache, conv, ngram):
+        return [cache.conv[0], cache.temporal, conv.conv_state, ngram.context]
+
+    def test_restores_side_states_of_the_steps_slots_only(self):
+        from sglang.srt.model_executor.runner_backend_utils import replay_hooks
+
+        pool, cache, conv, ngram = self._pool()
+        before = [s.clone() for s in self._states(cache, conv, ngram)]
+        with patch.object(replay_hooks, "_HOOKS", [lambda: False]):
+            restore = replay_hooks.save_recurrent_state(
+                pool, torch.tensor([1])
+            )  # slot 2
+        for s in self._states(cache, conv, ngram):  # the step advances every slot
+            s.add_(1)
+        after_step = [s.clone() for s in self._states(cache, conv, ngram)]
+        restore()
+        for axis, b, a, s in zip(
+            (1, 1, 1, 0), before, after_step, self._states(cache, conv, ngram)
+        ):
+            self.assertTrue(torch.equal(s.select(axis, 2), b.select(axis, 2)))
+            # the control: the other slots keep what the step wrote
+            for other in (0, 1, 3, 4):
+                self.assertTrue(
+                    torch.equal(s.select(axis, other), a.select(axis, other))
+                )
+
+
+class _NoStep:
+    """A post-load step that leaves the loaded rows as they are (FP8, bf16)."""
+
+    def process_weights_after_loading(self, layer):
+        pass
 
 
 if __name__ == "__main__":

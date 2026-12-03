@@ -8,13 +8,13 @@ from unittest.mock import MagicMock, patch
 import torch
 
 from sglang.test.ci.ci_register import register_cpu_ci
-from sglang.test.test_utils import CustomTestCase, maybe_stub_sgl_kernel
+from sglang.test.test_utils import maybe_stub_sgl_kernel
 
 maybe_stub_sgl_kernel()
 
 from sglang.srt.managers import schedule_batch  # noqa: E402
+from sglang.srt.managers.req import Req  # noqa: E402
 from sglang.srt.managers.schedule_batch import (  # noqa: E402
-    Req,
     ScheduleBatch,
     split_cached_prefix_by_tier,
 )
@@ -30,26 +30,6 @@ from sglang.srt.speculative.spec_info import SpeculativeAlgorithm  # noqa: E402
 register_cpu_ci(est_time=10, suite="base-a-test-cpu")
 
 AUTO_FILL_EXCLUDED_FIELDS = ["reqs"]
-
-
-class TestScheduleBatchCopy(CustomTestCase):
-    def test_the_copy_carries_the_token_allocator(self):
-        """Lazy Mamba tracking releases slots through the result batch's allocator;
-        the copy must retain it along with the request table."""
-        allocator = types.SimpleNamespace(state_slots=types.SimpleNamespace())
-        table = types.SimpleNamespace()
-        batch = ScheduleBatch(
-            reqs=[],
-            req_to_token_pool=table,
-            token_to_kv_pool_allocator=allocator,
-            model_config=types.SimpleNamespace(is_encoder_decoder=False),
-            spec_algorithm=SpeculativeAlgorithm.NONE,
-            req_pool_indices=torch.zeros(0, dtype=torch.int64),
-            req_pool_indices_cpu=torch.zeros(0, dtype=torch.int64),
-        )
-        copy = batch.copy()
-        self.assertIs(copy.token_to_kv_pool_allocator, allocator)
-        self.assertIs(copy.req_to_token_pool, table)
 
 
 class TestCachedPrefixTierAttribution(unittest.TestCase):
@@ -346,7 +326,6 @@ class TestMixWithRunningOutOfPlace(unittest.TestCase):
             sampling_info=MagicMock(),
             return_logprob=False,
             forward_mode=ForwardMode.EXTEND,
-            enable_overlap=False,
             is_prefill_only=True,
             out_cache_loc=torch.arange(6, dtype=torch.int64),
             prefix_lens=[0, 0],

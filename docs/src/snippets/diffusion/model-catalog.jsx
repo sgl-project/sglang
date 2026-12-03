@@ -1,8 +1,15 @@
-// Keep explicit model IDs aligned with multimodal_gen/registry.py. The unit
-// test for this component reports registry entries missing from the catalog.
+// List real Hugging Face repo IDs that resolve through the multimodal_gen
+// registry (hf_model_paths or a model detector in configs/pipeline_configs/*,
+// see registry.py). They may differ from the literal hf_model_paths entries.
 export const DiffusionModelCatalog = ({ category }) => {
   const MODEL_CATALOG = {
   image: [
+    {
+      name: "MiniMax-H3-Image",
+      modelIds: ["MiniMaxAI/MiniMax-H3-Image"],
+      cookbook: "/cookbook/diffusion/MiniMax/MiniMax-H3-Image",
+      note: "Six-step PDD text-to-image and image editing.",
+    },
     {
       name: "MOSS-Image",
       modelIds: ["OpenMOSS-Team/MOSS-Image-Base", "OpenMOSS-Team/MOSS-Image-SFT"],
@@ -73,7 +80,7 @@ export const DiffusionModelCatalog = ({ category }) => {
     },
     {
       name: "Krea-2",
-      modelIds: ["krea/Krea-2"],
+      modelIds: ["krea/Krea-2-Turbo", "krea/Krea-2-Raw"],
       cookbook: "/cookbook/diffusion/Krea/Krea-2",
     },
     {
@@ -91,9 +98,7 @@ export const DiffusionModelCatalog = ({ category }) => {
         "stabilityai/stable-diffusion-3-medium",
         "stabilityai/stable-diffusion-3-medium-diffusers",
         "stabilityai/stable-diffusion-3.5-medium",
-        "stabilityai/stable-diffusion-3.5-medium-diffusers",
         "stabilityai/stable-diffusion-3.5-large",
-        "stabilityai/stable-diffusion-3.5-large-diffusers",
       ],
     },
     {
@@ -129,10 +134,12 @@ export const DiffusionModelCatalog = ({ category }) => {
         "FireRedTeam/FireRed-Image-Edit-1.0",
         "FireRedTeam/FireRed-Image-Edit-1.1",
       ],
+      cookbook: "/cookbook/diffusion/FireRed/FireRed-Image-Edit",
     },
     {
       name: "JoyAI-Image",
       modelIds: ["jdopensource/JoyAI-Image-Edit-Diffusers"],
+      cookbook: "/cookbook/diffusion/JoyAI-Image/JoyAI-Image-Edit",
     },
     {
       name: "SenseNova-U1.5",
@@ -153,6 +160,7 @@ export const DiffusionModelCatalog = ({ category }) => {
     {
       name: "Hunyuan3D 2",
       modelIds: ["tencent/Hunyuan3D-2"],
+      cookbook: "/cookbook/diffusion/Tencent/Hunyuan3D-2",
     },
   ],
   video: [
@@ -192,6 +200,7 @@ export const DiffusionModelCatalog = ({ category }) => {
         "Wan-AI/Wan2.2-T2V-A14B-Diffusers",
         "nvidia/Wan2.2-T2V-A14B-Diffusers-NVFP4",
         "Wan-AI/Wan2.2-I2V-A14B-Diffusers",
+        "Wan-AI/Wan2.2-S2V-14B",
       ],
       cookbook: "/cookbook/diffusion/Wan/Wan2.2",
     },
@@ -264,9 +273,19 @@ export const DiffusionModelCatalog = ({ category }) => {
       cookbook: "/cookbook/diffusion/MiniMax/MiniMax-H3#pika-h3-flex-six-step-adapters",
     },
     {
+      name: "pi-H3",
+      modelIds: ["Lakonik/pi-H3"],
+      cookbook: "/cookbook/diffusion/MiniMax/MiniMax-H3#pi-h3-2-and-4-step-adapters-decoder-free-video",
+    },
+    {
       name: "VDN-H3",
       modelIds: ["OpenVDN/vdn-minimax-h3"],
       cookbook: "/cookbook/diffusion/MiniMax/MiniMax-H3#7-vdn-h3-hybrid-attention-8-step-distill",
+    },
+    {
+      name: "MAGI-2-preview",
+      modelIds: ["sand-ai/MAGI-2-preview"],
+      cookbook: "/cookbook/diffusion/MAGI/MAGI-2",
     },
     {
       name: "MOVA",
@@ -349,7 +368,15 @@ export const DiffusionModelCatalog = ({ category }) => {
     {
       name: "FLUX 3 Action",
       modelIds: ["black-forest-labs/flux-3-action-droid"],
-      cookbook: "/cookbook/vla/FLUX/FLUX-3-Action",
+      cookbook: "/cookbook/diffusion/FLUX/FLUX-3-Action",
+    },
+    {
+      name: "Praxis-1",
+      modelIds: [
+        "runwayml/praxis-1-droid-lerobot",
+        "runwayml/praxis-1-yam-lerobot",
+      ],
+      cookbook: "/cookbook/diffusion/Runway/Praxis-1",
     },
     {
       name: "LingBotWorld",
@@ -375,7 +402,16 @@ export const DiffusionModelCatalog = ({ category }) => {
     {
       name: "Pi0.5",
       modelIds: ["lerobot/pi05_base", "lerobot/pi05_libero_base"],
-      cookbook: "/cookbook/vla/OpenPI/Pi0.5",
+      cookbook: "/cookbook/diffusion/OpenPI/Pi0.5",
+    },
+    {
+      name: "Motubrain 2.0",
+      modelIds: [
+        "GensPI/Motubrain2.0-Base",
+        "GensPI/Motubrain2.0-Distill",
+        "GensPI/Motubrain2.0-Base-AgileX-Piper",
+      ],
+      cookbook: "/cookbook/diffusion/GensPI/Motubrain-2.0",
     },
   ],
   };
