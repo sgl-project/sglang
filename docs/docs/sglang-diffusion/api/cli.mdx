@@ -731,83 +731,56 @@ their source files. Allow for the storage SDK's timeouts and retries in your
 shutdown grace period. Cancellation does not roll back objects already uploaded;
 use your bucket's lifecycle rules for object retention.
 
-## TinyVAE decoding
+## Light decoders
 
-You can use a Tiny AutoEncoder checkpoint for approximate final image or video
-decoding with the native SGLang Diffusion backend. Supply both
-`--tiny-vae-path` and `--tiny-vae-model`. The original VAE remains loaded for
-conditioning encodes and latent metadata; text encoders and audio VAEs keep their
-normal execution paths.
+A light decoder (the TAESD / TAEHV family) decodes latents with a small
+network trained to approximate the model's VAE. It is much cheaper than the
+VAE and loses fine detail, so it never runs unless asked for.
 
-Example for an existing Linux CUDA installation, one GPU, with locally downloaded
-FLUX.1 Tiny AutoEncoder decoder weights:
+Load one beside the VAE at startup, then choose per request:
 
 ```bash
-sglang generate \
-  --model-path black-forest-labs/FLUX.1-dev \
-  --prompt "A lighthouse beside a calm ocean" \
-  --tiny-vae-model taef1 \
-  --tiny-vae-path /path/to/taef1_decoder.pth \
-  --vae-decode-precision fp32 \
-  --num-gpus 1 \
-  --save-output
+sglang serve \
+  --model-path Wan-AI/Wan2.1-T2V-1.3B-Diffusers \
+  --light-decoder-path lightx2v/Autoencoders/lighttaew2_1.safetensors
 ```
 
-The same two options work with `sglang serve`. Python pipeline configurations
-accept `tiny_vae_model` and `tiny_vae_path` with the same meanings. Model downloads
-may require your normal Hugging Face access token and model license acceptance.
+```bash
+curl -s http://127.0.0.1:30000/v1/videos -H "Content-Type: application/json" \
+  -d '{"prompt": "A lighthouse beside a calm ocean", "vae_decoder": "light"}'
+```
 
-Choose the architecture explicitly; several different VAEs have the same latent
-channel count. The checkpoint must match the model's latent space.
+- `vae_decoder` is a request field: `"full"` runs the VAE, `"light"` the light
+  decoder. Requests that leave it unset get `--default-vae-decoder` (`full`
+  unless set). `sglang generate` takes `--vae-decoder`.
+- The choice is independent of `quality`. A quality level only governs how a
+  decoder's own math may be optimized; it never switches decoders.
+- A light request does not make the VAE resident or run it. The VAE stays
+  loaded for full requests and for conditioning encodes.
+- `--light-decoder-path` takes a local file or a Hugging Face file reference,
+  as `.safetensors`, `.pth`, `.pt` or `.bin`, full or decoder-only. Encoder
+  weights are ignored, and missing or unexpected decoder weights fail loading.
+- `--light-decoder-arch` names the architecture; most models default to the
+  one that matches their latent space. The decoder runs in fp16 on GPUs.
 
-| Architecture | Target latent space | Latent channels |
+| Model | Default `--light-decoder-arch` | Weights |
 | --- | --- | --- |
-| `taesd` | Stable Diffusion 1.x/2.x | 4 |
-| `taesdxl` | SDXL | 4 |
-| `taesd3` | Stable Diffusion 3/3.5 | 16 |
-| `taef1` | FLUX.1 | 16 |
-| `taef2` | FLUX.2 (patchified latents) | 128 |
-| `taeqi2_1` | Qwen Image 2.1 (RGBA) | 64 |
-| `taehv` | HunyuanVideo | 16 |
-| `taew2_1` | Wan2.1, Wan2.2 14B, Qwen Image with Wan VAE | 16 |
-| `taew2_2` | Wan2.2 5B | 48 |
-| `taehv1_5` | HunyuanVideo 1.5 | 32 |
-| `taeh3` | MiniMax-H3 | 24 |
-| `taeltx2` | LTX-2 | 128 |
+| Wan2.1, Wan2.2 A14B | `taew2_1` | `lightx2v/Autoencoders/taew2_1.safetensors` |
+| Wan2.2 TI2V 5B | `taew2_2` | `lightx2v/Autoencoders/taew2_2.safetensors` |
+| MiniMax-H3 | `taeh3` | `taeh3.pth` from [madebyollin/taehv](https://github.com/madebyollin/taehv) |
+| HunyuanVideo | `taehv` | `taehv.pth` from madebyollin/taehv |
+| LTX-2 | `taeltx2` | `taeltx_2.pth` from madebyollin/taehv |
+| FLUX.1 | `taef1` | `taef1_decoder.pth` from [madebyollin/taesd](https://github.com/madebyollin/taesd) |
+| FLUX.2 | `taef2` | `taef2_decoder.pth` from madebyollin/taesd |
 
-The ComfyUI checkpoint names `lighttaew2_1`, `lighttaew2_2`,
-`lighttaehy1_5`, and `taeltx_2` are accepted as aliases for the corresponding
-video architectures above. Architecture compatibility does not establish
-reconstruction quality for an independently trained checkpoint.
+For Wan2.1, LightX2V's `lightx2v/Autoencoders/lighttaew2_1_v2.safetensors`
+with `--light-decoder-arch lighttaew2_1` is closer to the VAE than `taew2_1`.
+Its checkpoints read the latents before the model's normalization, so they
+need their own architecture name; loading one under `taew2_1` decodes garbage.
 
-Architecture availability does not add a generation pipeline for a model that
-SGLang does not already support. For example, SD1/SDXL and HunyuanVideo 1.5 weights
-are supported by the TinyVAE network implementation, but require a matching
-native generation pipeline. LTX-2.3/2.5 use different trained VAEs; `taeltx2`
-weights are rejected for those decoder variants. TinyVAE cannot be combined with
-the LTX diffusion decoder.
-
-Use checkpoints from [TAESD](https://github.com/madebyollin/taesd) or
-[TAEHV](https://github.com/madebyollin/taehv), or compatible checkpoints with the
-same architecture. Full and decoder-only tensor state dictionaries are supported
-in `.safetensors`, `.pth`, `.pt`, or `.bin` format. Decoder keys may be unprefixed,
-`decoder.*`, or `taesd_decoder.*`. Encoder weights and ComfyUI `vae_scale` /
-`vae_shift` metadata are ignored: SGLang supplies the original pipeline's latent
-normalization. Missing or unexpected decoder weights fail loading. A Hugging Face
-single-file weight reference can also be passed through SGLang's weight resolver.
-
-TinyVAE trades reconstruction fidelity for cheaper decoding. It does not preserve
-the original VAE's output. The original VAE still costs loading time and weight
-memory. Component residency and `--vae-cpu-offload` apply to the original VAE and
-TinyVAE together. TinyVAE uses sequential temporal processing with fresh memory
-for each request; original VAE spatial tiling and parallel decode settings do not
-tile or distribute the TinyVAE decoder. Frame callbacks receive the completed clip.
-Layerwise VAE offload is unsupported; use resident or component offload placement.
-Request-scoped decode precision changes are unsupported with TinyVAE. If you set
-`--vae-decode-precision-high`, it must resolve to the same precision as the default
-decode, including any component precision override; otherwise loading fails.
-Start with `--vae-decode-precision fp32` when checking a new checkpoint, then
-validate reduced precision and output quality on your target hardware.
+Other architectures need `--light-decoder-arch`: `taesd`, `taesdxl`, `taesd3`,
+`taeqi2_1` and `taehv1_5`. A pipeline whose decoding stage cannot use a light
+decoder refuses `--light-decoder-path` at startup.
 
 ## Component Path Overrides
 

@@ -49,15 +49,6 @@ class LTX2AVDecodingStage(DecodingStage):
         # Replaces the convolutional decoder; latents and denormalization are
         # identical either way.
         self.diffusion_decoder = diffusion_decoder
-        if diffusion_decoder is not None:
-            from sglang.multimodal_gen.runtime.models.vaes.tiny_vae import (
-                TinyVAEDecodeWrapper,
-            )
-
-            if isinstance(vae, TinyVAEDecodeWrapper):
-                raise ValueError(
-                    "TinyVAE and the LTX diffusion decoder cannot be combined"
-                )
         self.video_processor = VideoProcessor(vae_scale_factor=32)
 
     def component_uses(
@@ -85,6 +76,10 @@ class LTX2AVDecodingStage(DecodingStage):
             ]
         )
         return uses
+
+    @property
+    def supports_light_decoder(self) -> bool:
+        return True
 
     @staticmethod
     def _ltx2_should_externally_denorm_video_latents(server_args: ServerArgs) -> bool:
@@ -221,6 +216,18 @@ class LTX2AVDecodingStage(DecodingStage):
         server_args: ServerArgs,
         on_frames: Callable[[torch.Tensor], None] | None = None,
     ) -> torch.Tensor:
+        light = self._requested_light_decoder(batch, server_args)
+        if light is not None:
+            if batch.use_diffusion_decoder:
+                raise ValueError(
+                    'vae_decoder="light" and use_diffusion_decoder are exclusive'
+                )
+            # the light decoder reads the normalized latents and returns [0, 1]
+            video = light.decode(batch.latents) * 2 - 1
+            if on_frames is not None:
+                on_frames(video)
+            return video
+
         vae_dtype = resolve_decode_precision(server_args, "vae")
         vae_autocast_enabled = autocast_enabled(vae_dtype, server_args.disable_autocast)
 

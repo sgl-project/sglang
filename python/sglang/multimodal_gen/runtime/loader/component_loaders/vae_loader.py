@@ -608,6 +608,17 @@ class VAELoader(WeightOverrideComponentLoader):
     component_names = ["vae", "audio_vae", "video_vae"]
     expected_library = "diffusers"
 
+    def load(self, component_model_path, server_args, component_name, *args, **kwargs):
+        result = super().load(
+            component_model_path, server_args, component_name, *args, **kwargs
+        )
+        from sglang.multimodal_gen.runtime.models.vaes.light_decoder import (
+            maybe_load_light_decoder,
+        )
+
+        maybe_load_light_decoder(server_args, component_name)
+        return result
+
     def resolve_component_direct_gpu_loading(
         self, server_args: ServerArgs, component_name: str
     ) -> bool:
@@ -765,9 +776,7 @@ class VAELoader(WeightOverrideComponentLoader):
                 component_type=component_type,
             )
             vae = current_platform.optimize_vae(vae)
-            from sglang.multimodal_gen.runtime.models.vaes.tiny_vae import with_tiny_vae
-
-            return with_tiny_vae(vae, server_args, component_name)
+            return vae
 
         if os.path.isfile(component_weights_path):
             if not component_weights_path.endswith(".safetensors"):
@@ -859,11 +868,7 @@ class VAELoader(WeightOverrideComponentLoader):
                         "VAE: converted %d Conv3d weights to channels_last_3d", n
                     )
             _hold_decoder_weights_in_decode_dtype(vae, server_args, component_name)
-            from sglang.multimodal_gen.runtime.models.vaes.tiny_vae import with_tiny_vae
-
-            return with_tiny_vae(
-                current_platform.optimize_vae(vae), server_args, component_name
-            )
+            return current_platform.optimize_vae(vae)
 
         loaded = {}
         for sf_path in safetensors_list:
@@ -943,6 +948,4 @@ class VAELoader(WeightOverrideComponentLoader):
             component_type=component_type,
         )
         vae = current_platform.optimize_vae(vae)
-        from sglang.multimodal_gen.runtime.models.vaes.tiny_vae import with_tiny_vae
-
-        return with_tiny_vae(vae, server_args, component_name)
+        return vae

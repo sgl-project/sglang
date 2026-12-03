@@ -180,9 +180,12 @@ class PipelineConfig:
     vae_config: VAEConfig = field(default_factory=VAEConfig)
     vae_precision: str = "fp32"
     vae_decode_precision: str | None = None
-    # Optional approximate final decoder; the original encoder stays available.
-    tiny_vae_path: str | None = None
-    tiny_vae_model: str | None = None
+    # Optional light decoder loaded beside the VAE; requests pick one with
+    # SamplingParams.vae_decoder. Models set light_decoder_arch to the
+    # architecture that matches their latent space.
+    light_decoder_path: str | None = None
+    light_decoder_arch: str | None = None
+    default_vae_decoder: str = "full"
     # Optional request-scoped override. The loader keeps the reference decode
     # dtype resident so lossless requests never consume pre-rounded weights.
     vae_decode_precision_high: str | None = None
@@ -932,18 +935,28 @@ class PipelineConfig:
 
         # VAE configuration
         parser.add_argument(
-            f"--{prefix_with_dot}tiny-vae-path",
+            f"--{prefix_with_dot}light-decoder-path",
             type=str,
-            dest=f"{prefix_with_dot.replace('-', '_')}tiny_vae_path",
-            default=PipelineConfig.tiny_vae_path,
-            help="Optional TinyVAE checkpoint for approximate final image/video decoding",
+            dest=f"{prefix_with_dot.replace('-', '_')}light_decoder_path",
+            default=PipelineConfig.light_decoder_path,
+            help="Weights of a light decoder (TAESD/TAEHV family) to load beside "
+            "the VAE. Requests opt in with vae_decoder='light'.",
         )
         parser.add_argument(
-            f"--{prefix_with_dot}tiny-vae-model",
+            f"--{prefix_with_dot}light-decoder-arch",
             type=str,
-            dest=f"{prefix_with_dot.replace('-', '_')}tiny_vae_model",
-            default=PipelineConfig.tiny_vae_model,
-            help="TinyVAE architecture name, e.g. taesd, taef1, taew2_1 or taeh3",
+            dest=f"{prefix_with_dot.replace('-', '_')}light_decoder_arch",
+            default=None,
+            help="Light decoder architecture, e.g. taef1, taew2_1 or taeh3; "
+            "defaults to the model's own",
+        )
+        parser.add_argument(
+            f"--{prefix_with_dot}default-vae-decoder",
+            type=str,
+            choices=["full", "light"],
+            dest=f"{prefix_with_dot.replace('-', '_')}default_vae_decoder",
+            default=None,
+            help="Decoder for requests that do not set vae_decoder (default: full)",
         )
         parser.add_argument(
             f"--{prefix_with_dot}vae-precision",

@@ -22,14 +22,11 @@
 # OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 # SOFTWARE.
 
-"""Tiny AutoEncoder networks adapted from madebyollin/taesd and taehv.
+"""Tiny AutoEncoder decoders adapted from madebyollin/taesd and taehv.
 
-Image tensors use BCHW and video tensors use BCTHW. Encoder inputs and decoder
-outputs use unit-range pixels; latent inputs follow each trained checkpoint's
-diffusion-normalized latent space. Video memories belong to a single call.
+Decoders take each checkpoint's diffusion-normalized latents and return
+unit-range pixels: BCHW for images, BCTHW for video.
 """
-
-from collections import deque
 
 import torch
 import torch.nn as nn
@@ -61,42 +58,18 @@ class Block(nn.Module):
         self.fuse = nn.ReLU()
         self.pool = None
         if use_midblock_gn:
-            conv1x1, n_gn = (
-                lambda n_in, n_out: nn.Conv2d(n_in, n_out, 1, bias=False),
-                n_in * 4,
-            )
+            n_gn = n_in * 4
             self.pool = nn.Sequential(
-                conv1x1(n_in, n_gn),
+                nn.Conv2d(n_in, n_gn, 1, bias=False),
                 nn.GroupNorm(4, n_gn),
                 nn.ReLU(inplace=True),
-                conv1x1(n_gn, n_in),
+                nn.Conv2d(n_gn, n_in, 1, bias=False),
             )
 
     def forward(self, x):
         if self.pool is not None:
             x = x + self.pool(x)
         return self.fuse(self.conv(x) + self.skip(x))
-
-
-def Encoder(latent_channels=4, use_midblock_gn=False, image_channels=3):
-    mb_kw = dict(use_midblock_gn=use_midblock_gn)
-    return nn.Sequential(
-        conv(image_channels, 64),
-        Block(64, 64),
-        conv(64, 64, stride=2, bias=False),
-        Block(64, 64),
-        Block(64, 64),
-        Block(64, 64),
-        conv(64, 64, stride=2, bias=False),
-        Block(64, 64),
-        Block(64, 64),
-        Block(64, 64),
-        conv(64, 64, stride=2, bias=False),
-        Block(64, 64, **mb_kw),
-        Block(64, 64, **mb_kw),
-        Block(64, 64, **mb_kw),
-        conv(64, latent_channels),
-    )
 
 
 def Decoder(latent_channels=4, use_midblock_gn=False, image_channels=3):
@@ -125,31 +98,8 @@ def Decoder(latent_channels=4, use_midblock_gn=False, image_channels=3):
     )
 
 
-def F16Encoder(latent_channels=64, image_channels=3):
-    """Encoder variant with 16x spatial downscaling, 2x2 input patchify, and wider low-res stages."""
-    return nn.Sequential(
-        nn.PixelUnshuffle(2),
-        conv(image_channels * 4, 64),
-        nn.ReLU(inplace=True),
-        Block(64, 64),
-        conv(64, 64, stride=2, bias=False),
-        Block(64, 64),
-        Block(64, 64),
-        Block(64, 64),
-        conv(64, 128, stride=2, bias=False),
-        Block(128, 128),
-        Block(128, 128),
-        Block(128, 128),
-        conv(128, 256, stride=2, bias=False),
-        Block(256, 256),
-        Block(256, 256),
-        Block(256, 256),
-        conv(256, latent_channels),
-    )
-
-
 def F16Decoder(latent_channels=64, image_channels=3):
-    """Decoder variant with 16x spatial upscaling, wider low-res stages, and 2x2 output patchify."""
+    """16x spatial upscaling with wider low-res stages and a 2x2 output patchify."""
     return nn.Sequential(
         Clamp(),
         conv(latent_channels, 256),
@@ -175,29 +125,19 @@ def F16Decoder(latent_channels=64, image_channels=3):
     )
 
 
-class TinyImageAutoencoder(nn.Module):
-    """TAESD family operating on diffusion-normalized image latents."""
+class TinyImageDecoder(nn.Module):
+    """TAESD family."""
 
-    def __init__(self, latent_channels=4, load_encoder=True, load_decoder=True):
+    def __init__(self, latent_channels=4):
         super().__init__()
         self.latent_channels = latent_channels
         self.image_channels = 4 if latent_channels == 64 else 3
         channels = 32 if latent_channels == 128 else latent_channels
-        encoder = F16Encoder if latent_channels == 64 else Encoder
         decoder = F16Decoder if latent_channels == 64 else Decoder
         kwargs = {"image_channels": self.image_channels}
         if latent_channels == 128:
             kwargs["use_midblock_gn"] = True
-        self.encoder = encoder(channels, **kwargs) if load_encoder else None
-        self.decoder = decoder(channels, **kwargs) if load_decoder else None
-
-    def encode(self, pixels):
-        latents = self.encoder(pixels)
-        if self.latent_channels == 128:
-            b, c, h, w = latents.shape
-            latents = latents.reshape(b, c, h // 2, 2, w // 2, 2)
-            latents = latents.permute(0, 1, 3, 5, 2, 4).reshape(b, 128, h // 2, w // 2)
-        return latents
+        self.decoder = decoder(channels, **kwargs)
 
     def decode(self, latents):
         video = latents.ndim == 5
@@ -205,12 +145,11 @@ class TinyImageAutoencoder(nn.Module):
             b, c, t, h, w = latents.shape
             latents = latents.transpose(1, 2).reshape(b * t, c, h, w)
         if self.latent_channels == 128:
-            b_images, _, h, w = latents.shape
-            latents = latents.reshape(b_images, 32, 2, 2, h, w)
-            latents = latents.permute(0, 1, 4, 2, 5, 3).reshape(
-                b_images, 32, h * 2, w * 2
-            )
-        pixels = self.decoder(latents)
+            # FLUX.2 diffusion latents are 2x2-patchified; the decoder is not.
+            n, _, h, w = latents.shape
+            latents = latents.reshape(n, 32, 2, 2, h, w)
+            latents = latents.permute(0, 1, 4, 2, 5, 3).reshape(n, 32, h * 2, w * 2)
+        pixels = self.decoder(latents).clamp(0, 1)
         if video:
             pixels = pixels.reshape(b, t, *pixels.shape[1:]).transpose(1, 2)
         return pixels
@@ -236,17 +175,6 @@ class MemBlock(nn.Module):
         return self.act(self.conv(torch.cat((x, past), dim=1)) + x)
 
 
-class TemporalPool(nn.Module):
-    def __init__(self, channels, stride):
-        super().__init__()
-        self.stride = stride
-        self.conv = nn.Conv2d(channels * stride, channels, 1, bias=False)
-
-    def forward(self, x):
-        _, c, h, w = x.shape
-        return self.conv(x.reshape(-1, self.stride * c, h, w))
-
-
 class TemporalGrow(nn.Module):
     def __init__(self, channels, stride):
         super().__init__()
@@ -258,45 +186,15 @@ class TemporalGrow(nn.Module):
         return self.conv(x).reshape(-1, c, h, w)
 
 
-def _run_video_layers(layers, x, patch_size, decode):
-    batch = x.shape[0]
-    memory = [None] * len(layers)
-    queue = deque((frame, 0) for frame in x.unbind(1))
-    output = []
-    while queue:
-        frame, index = queue.popleft()
-        if index == 0 and not decode:
-            frame = F.pixel_unshuffle(frame, patch_size)
-        if index == len(layers):
-            output.append(F.pixel_shuffle(frame, patch_size) if decode else frame)
-            continue
-        layer = layers[index]
-        if isinstance(layer, MemBlock):
-            past = torch.zeros_like(frame) if memory[index] is None else memory[index]
-            result = layer(frame, past)
-            memory[index] = frame.detach().clone()
-            queue.appendleft((result, index + 1))
-        elif isinstance(layer, TemporalPool):
-            if memory[index] is None:
-                memory[index] = []
-            memory[index].append(frame)
-            if len(memory[index]) == layer.stride:
-                packed = torch.stack(memory[index], dim=1).flatten(0, 1)
-                queue.appendleft((layer(packed), index + 1))
-                memory[index] = []
-        elif isinstance(layer, TemporalGrow):
-            grown = layer(frame).reshape(batch, layer.stride, *frame.shape[1:])
-            for result in reversed(grown.unbind(1)):
-                queue.appendleft((result, index + 1))
-        else:
-            queue.appendleft((layer(frame), index + 1))
-    return torch.stack(output, dim=1)
+class TinyVideoDecoder(nn.Module):
+    """TAEHV family.
 
+    Frames run through each layer together, a chunk of latent frames at a time;
+    every memory block sees the previous frame's input, carried across chunks,
+    which is the reference frame-by-frame recurrence.
+    """
 
-class TinyVideoAutoencoder(nn.Module):
-    """TAEHV family with request-local temporal memories."""
-
-    def __init__(self, latent_channels=16, load_encoder=True, load_decoder=True):
+    def __init__(self, latent_channels=16):
         super().__init__()
         self.latent_channels = latent_channels
         self.patch_size = {24: 2, 32: 2, 48: 2, 128: 4}.get(latent_channels, 1)
@@ -307,18 +205,6 @@ class TinyVideoAutoencoder(nn.Module):
         def activation():
             return nn.LeakyReLU(0.2, inplace=True) if leaky else nn.ReLU(inplace=True)
 
-        encoder = [conv(3 * self.patch_size**2, 64), activation()]
-        for stride in (2, 2, 2) if latent_channels == 128 else (2, 2, 1):
-            encoder.extend(
-                [
-                    TemporalPool(64, stride),
-                    conv(64, 64, stride=2, bias=False),
-                    MemBlock(64, leaky),
-                    MemBlock(64, leaky),
-                    MemBlock(64, leaky),
-                ]
-            )
-        encoder.append(conv(64, latent_channels))
         decoder = [Clamp(), conv(latent_channels, 256), activation()]
         strides = (2, 2, 2) if latent_channels == 128 else (1, 2, 2)
         for channels, next_channels, stride in zip(
@@ -335,32 +221,28 @@ class TinyVideoAutoencoder(nn.Module):
                 ]
             )
         decoder.extend([activation(), conv(64, 3 * self.patch_size**2)])
-        self.encoder = nn.Sequential(*encoder) if load_encoder else None
-        self.decoder = nn.Sequential(*decoder) if load_decoder else None
+        self.decoder = nn.Sequential(*decoder)
 
-    def encode(self, pixels):
-        x = pixels.transpose(1, 2)
-        b, time = x.shape[:2]
-        if self.is_h3:
-            x = torch.cat((x, x[:, -1:].expand(-1, -time % 17, -1, -1, -1)), dim=1)
-            x = F.pad(x.reshape(b, -1, 17, *x.shape[2:]), (0, 0, 0, 0, 0, 0, 3, 0))
-            x = torch.cat(
-                [
-                    _run_video_layers(self.encoder, chunk, self.patch_size, False)
-                    for chunk in x.unbind(1)
-                ],
-                dim=1,
-            )
-            x = x[:, :1] if time == 1 else x[:, :-3]
-        else:
-            x = torch.cat(
-                (x, x[:, -1:].expand(-1, -time % self.temporal_ratio, -1, -1, -1)),
-                dim=1,
-            )
-            x = _run_video_layers(self.encoder, x, self.patch_size, False)
-        return x.transpose(1, 2)
+    def _decode_chunk(self, x, carry):
+        """Run one chunk [B, T, C, H, W] through every layer, updating ``carry``."""
+        b = x.shape[0]
+        x = x.flatten(0, 1)
+        for index, layer in enumerate(self.decoder):
+            if isinstance(layer, MemBlock):
+                frames = x.unflatten(0, (b, -1))
+                first = carry.get(index)
+                if first is None:
+                    first = torch.zeros_like(frames[:, :1])
+                past = torch.cat((first, frames[:, :-1]), dim=1)
+                # a copy, so the carry does not pin the whole chunk
+                carry[index] = frames[:, -1:].clone()
+                x = layer(x, past.flatten(0, 1))
+            else:
+                x = layer(x)
+        x = F.pixel_shuffle(x, self.patch_size)
+        return x.unflatten(0, (b, -1))
 
-    def decode(self, latents):
+    def decode(self, latents, chunk_frames=None):
         if (
             latents.ndim != 5
             or latents.shape[1] != self.latent_channels
@@ -369,11 +251,19 @@ class TinyVideoAutoencoder(nn.Module):
             raise ValueError(
                 f"Tiny video latents must be [B,{self.latent_channels},T,H,W] with T >= 1"
             )
-        x = _run_video_layers(
-            self.decoder, latents.transpose(1, 2), self.patch_size, True
+        frames = latents.transpose(1, 2)
+        chunk_frames = chunk_frames or frames.shape[1]
+        carry = {}
+        x = torch.cat(
+            [
+                self._decode_chunk(chunk, carry)
+                for chunk in frames.split(chunk_frames, dim=1)
+            ],
+            dim=1,
         )
         trim = self.temporal_ratio - 1
         if self.is_h3 and latents.shape[2] != 1:
+            # MiniMax-H3 decodes 17-frame clips, 5 latent frames each.
             x = F.pad(x, (0, 0, 0, 0, 0, 0, 0, -x.shape[1] % 20))
             x = x.unflatten(1, (-1, 20))[:, :, trim:].flatten(1, 2)
             x = x[:, :-12]
