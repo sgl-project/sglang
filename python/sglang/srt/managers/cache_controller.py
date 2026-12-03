@@ -378,6 +378,9 @@ class HiCacheController:
     prefetch_read_observed_at: float = 0.0
     # EWMAs of the pages and of the seconds of a read batch.
     _prefetch_read_ewma: Optional[tuple[float, float]] = None
+    # False for KV-sharded File I/O: a rank reads only the pages it owns and
+    # still reports the whole batch, so its time is not the batch's read time.
+    _samples_prefetch_read: bool = True
     # Default for controllers built without __init__ (unit tests read backup_skip).
     storage_backend = None
 
@@ -848,6 +851,7 @@ class HiCacheController:
                 self.page_get_func = self._page_get_zero_copy
                 self.page_set_func = self._page_set_zero_copy
             elif kv_sharded_store:
+                self._samples_prefetch_read = False
                 self.page_get_func = self._kv_sharded_page_get
                 self.page_set_func = self._kv_sharded_page_set
 
@@ -924,6 +928,7 @@ class HiCacheController:
         # The next backend is measured from its own reads.
         self._prefetch_read_ewma = None
         self.prefetch_seconds_per_page = None
+        self._samples_prefetch_read = True
         self.page_get_func = self._generic_page_get
         self.page_set_func = self._generic_page_set
         # Now it's safe to clear the stop event for future re-attach.
@@ -1491,7 +1496,7 @@ class HiCacheController:
                         extra_info,
                         kv_derived_transfers,
                     )
-                    if hit_pages == len(batch_hashes):
+                    if self._samples_prefetch_read and hit_pages == len(batch_hashes):
                         self._observe_prefetch_read(
                             hit_pages, time.monotonic() - read_start
                         )

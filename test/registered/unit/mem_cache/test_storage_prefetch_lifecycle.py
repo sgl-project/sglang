@@ -678,6 +678,33 @@ class TestEarliestCompletionPrefetch(unittest.TestCase):
             super(HybridCacheController, cc)._page_transfer(operation)
             self.assertEqual(cc.prefetch_seconds_per_page, rate)
 
+    def test_a_kv_sharded_rank_that_reads_nothing_is_not_a_sample(self):
+        """With KV-sharded File storage a rank that owns no page of a batch
+        reads nothing and still reports the whole batch, which keeps the
+        prefix in step across ranks. Taken as a read, that would be a rate of
+        zero seconds per page on the rank that decides."""
+        cc = HybridCacheController.__new__(HybridCacheController)
+        cc.page_size = 1
+        cc.storage_stop_event = threading.Event()
+        cc.prefetch_sync_queue = Queue()
+        cc.storage_host_pool = SimpleNamespace(
+            owned_storage_pages=lambda host_indices: ([], host_indices[:0])
+        )
+        cc.page_get_func = cc._kv_sharded_page_get
+        cc._samples_prefetch_read = False  # set where the sharded I/O is attached
+        pages = STORAGE_BATCH_SIZE + 1
+        operation = SimpleNamespace(
+            request_id="r",
+            prefix_keys=None,
+            hash_value=["h"] * pages,
+            host_indices=torch.arange(pages),
+            is_terminated=lambda: False,
+        )
+        self.assertEqual(
+            super(HybridCacheController, cc)._page_transfer(operation), pages
+        )
+        self.assertIsNone(cc.prefetch_seconds_per_page)
+
     def _vote(self, seconds_per_page, policy="earliest_completion", completed=0):
         cache, operation = _timeout_fixture(policy=policy)
         operation.host_indices = torch.arange(8)
