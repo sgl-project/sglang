@@ -18,6 +18,8 @@ class BufferKind(enum.IntEnum):
     STATE = 2
     # Staging rings and DCP pack buffers registered through register_fn.
     STAGING = 3
+    # A decode's host KV pool, registered next to its device KV pool.
+    HOST_KV = 4
 
 
 class NixlBufferKey(BufferKey):
@@ -50,6 +52,9 @@ class BufferKeys(msgspec.Struct, frozen=True):
     aux: Tuple[NixlBufferKey, ...]
     # One tuple per state type, parallel to kv_args.state_types.
     state: Tuple[Tuple[NixlBufferKey, ...], ...]
+    # A host-receive decode's second KV destination pool, parallel to kv. Empty
+    # on every side that registers no host pool.
+    host_kv: Tuple[NixlBufferKey, ...] = ()
 
     @classmethod
     def for_buffers(
@@ -57,6 +62,7 @@ class BufferKeys(msgspec.Struct, frozen=True):
         kv_data_ptrs: Sequence[int],
         aux_data_ptrs: Sequence[int],
         state_data_ptrs: Sequence[Sequence[int]],
+        host_kv_data_ptrs: Sequence[int] = (),
     ) -> BufferKeys:
         return cls(
             kv=tuple(NixlBufferKey(BufferKind.KV, i) for i in range(len(kv_data_ptrs))),
@@ -67,6 +73,10 @@ class BufferKeys(msgspec.Struct, frozen=True):
                 tuple(NixlBufferKey(BufferKind.STATE, i, j) for j in range(len(ptrs)))
                 for i, ptrs in enumerate(state_data_ptrs)
             ),
+            host_kv=tuple(
+                NixlBufferKey(BufferKind.HOST_KV, i)
+                for i in range(len(host_kv_data_ptrs))
+            ),
         )
 
     def pair(
@@ -74,12 +84,14 @@ class BufferKeys(msgspec.Struct, frozen=True):
         kv_data_ptrs: Sequence[int],
         aux_data_ptrs: Sequence[int],
         state_data_ptrs: Sequence[Sequence[int]],
+        host_kv_data_ptrs: Sequence[int] = (),
     ) -> List[Tuple[NixlBufferKey, int]]:
         """(key, value) for every buffer, given values in the same layout."""
         pairs = list(zip(self.kv, kv_data_ptrs))
         pairs += zip(self.aux, aux_data_ptrs)
         for keys, values in zip(self.state, state_data_ptrs):
             pairs += zip(keys, values)
+        pairs += zip(self.host_kv, host_kv_data_ptrs)
         return pairs
 
 
