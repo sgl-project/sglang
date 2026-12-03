@@ -379,6 +379,66 @@ def test_attention_residual_direct_all_gather():
     assert handle is not None
 
 
+@pytest.mark.parametrize("num_tokens", [1, 37, 129])
+@torch.inference_mode()
+def test_attention_residual_lamport_all_reduce(num_tokens):
+    _require_sm100()
+    comm = _init_comm()
+    num_bank_rows = 3
+    local = torch.Generator(device="cuda").manual_seed(60 + dist.get_rank())
+    shared = torch.Generator(device="cuda").manual_seed(60)
+    shape = (num_tokens, _HIDDEN_SIZE)
+    x = torch.randn(shape, generator=local, device=_device(), dtype=torch.bfloat16)
+    residual = torch.randn(
+        shape, generator=shared, device=_device(), dtype=torch.bfloat16
+    )
+    bank = torch.randn(
+        (num_tokens, num_bank_rows + 1, _HIDDEN_SIZE),
+        generator=shared,
+        device=_device(),
+        dtype=torch.bfloat16,
+    )
+    combine_weight = torch.linspace(
+        -0.01, 0.01, _HIDDEN_SIZE, device=_device(), dtype=torch.bfloat16
+    )
+    output_weight = torch.linspace(
+        1.25, 0.75, _HIDDEN_SIZE, device=_device(), dtype=torch.bfloat16
+    )
+    summed = x.float()
+    _, nccl_group = _init_world()
+    dist.all_reduce(summed, group=nccl_group)
+    prefix_ref = (summed.bfloat16().float() + residual.float()).bfloat16()
+    out_ref = torch.empty_like(x)
+    attn_res.attn_res_fused_tma(
+        prefix_ref,
+        bank,
+        combine_weight,
+        output_weight,
+        out_ref,
+        num_bank_rows,
+        1e-6,
+    )
+
+    out, prefix = torch.empty_like(x), torch.empty_like(x)
+    # Three calls cover both push epochs and slot reuse.
+    for _ in range(3):
+        attn_res_collective.attn_res_fused_lamport(
+            comm.world_size,
+            x,
+            residual,
+            bank,
+            combine_weight,
+            output_weight,
+            out,
+            prefix,
+            num_bank_rows,
+            1e-6,
+        )
+        torch.cuda.synchronize()
+        torch.testing.assert_close(prefix, prefix_ref)
+        torch.testing.assert_close(out, out_ref, rtol=2e-2, atol=3e-2)
+
+
 def _precompile(num_gpus):
     for world_size in num_gpus:
         nvlink_comm._jit_push_module(torch.bfloat16, world_size)

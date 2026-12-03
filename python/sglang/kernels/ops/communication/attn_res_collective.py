@@ -1,5 +1,6 @@
-"""Kimi-K3 attention-residual aggregation fused with an NVLS pull reduce-scatter
-or a direct multicast all-gather (the collective variants of attn_res_fused_tma)."""
+"""Kimi-K3 attention-residual aggregation fused with an NVLS pull reduce-scatter,
+a direct multicast all-gather or a Lamport all-reduce (the collective variants
+of attn_res_fused_tma)."""
 
 from __future__ import annotations
 
@@ -172,34 +173,23 @@ def attn_res_fused_pull_rs(
     return out, prefix_out
 
 
-def attn_res_fused_lamport(
-    comm: Communicator,
+@register_custom_op(mutates_args=["out", "prefix_out"])
+def _attn_res_fused_lamport_op(
+    world_size: int,
     input: torch.Tensor,
     residual: torch.Tensor | None,
-    prefix_out: torch.Tensor,
     bank: torch.Tensor,
     cw: torch.Tensor,
     ow: torch.Tensor,
     out: torch.Tensor,
+    prefix_out: torch.Tensor,
     nvb: int,
     eps: float,
-    *,
-    two_shot: bool | None = None,
-    cluster_size: int | None = None,
-    write_prefix: bool = False,
-) -> tuple[torch.Tensor, torch.Tensor]:
-    """Fused Lamport AR + residual + attention-residual + output RMSNorm."""
-    num_tokens = input.shape[0]
-    if two_shot is None:
-        two_shot = num_tokens > 16
-    if cluster_size is None:
-        cluster_size = 4 if num_tokens <= 128 else 1
-    _jit_fused_lamport_module(
-        comm.world_size,
-        two_shot,
-        cluster_size,
-    ).run(
-        comm,
+    two_shot: bool,
+    cluster_size: int,
+) -> None:
+    _jit_fused_lamport_module(world_size, two_shot, cluster_size).run(
+        _COMMS.get(world_size),
         input,
         residual,
         prefix_out,
@@ -209,6 +199,41 @@ def attn_res_fused_lamport(
         out,
         nvb,
         eps,
-        write_prefix,
+    )
+
+
+def attn_res_fused_lamport(
+    world_size: int,
+    input: torch.Tensor,
+    residual: torch.Tensor | None,
+    bank: torch.Tensor,
+    cw: torch.Tensor,
+    ow: torch.Tensor,
+    out: torch.Tensor,
+    prefix_out: torch.Tensor,
+    nvb: int,
+    eps: float,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Fused Lamport all-reduce + residual + attention-residual aggregation.
+
+    `input` is the TP-partial o_proj output on every row. Every rank writes
+    `prefix_out = allreduce(input) [+ residual]` and the aggregated, normalized
+    `out` for all rows. Dispatch measured on 8x VR (sglang#54542): 1-shot up to
+    16 rows, else 2-shot; a 4-CTA cluster per row up to 128 rows.
+    """
+    num_tokens = input.shape[0]
+    _attn_res_fused_lamport_op(
+        world_size,
+        input,
+        residual,
+        bank,
+        cw,
+        ow,
+        out,
+        prefix_out,
+        nvb,
+        eps,
+        num_tokens > 16,
+        4 if num_tokens <= 128 else 1,
     )
     return out, prefix_out

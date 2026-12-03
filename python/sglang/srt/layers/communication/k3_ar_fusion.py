@@ -18,14 +18,19 @@ as the attn-res prefix sum) or ``None``.
 from __future__ import annotations
 
 import logging
-from typing import TYPE_CHECKING, List, Literal, NamedTuple, Optional, overload
+from typing import TYPE_CHECKING, List, Literal, NamedTuple, Optional, Tuple, overload
 
 import torch
 
 import sglang.srt.runtime_context as ctx
 from sglang.kernels.arch import current_arch
 from sglang.kernels.jit.utils import cache_once
-from sglang.kernels.ops.communication import fused_all_reduce, kimi_k3_comm, nvlink_comm
+from sglang.kernels.ops.communication import (
+    attn_res_collective,
+    fused_all_reduce,
+    kimi_k3_comm,
+    nvlink_comm,
+)
 from sglang.srt.environ import envs
 from sglang.srt.layers.communication import ar_fusion
 from sglang.srt.utils.custom_op import register_custom_op
@@ -348,6 +353,65 @@ def all_reduce_low_sm(
         num_unroll=_LOW_SM_PULL_UNROLL,
     )
     return x
+
+
+# Largest batch the fused Lamport attn-res read was measured at (8x VR, sglang#54542).
+_ATTN_RES_LAMPORT_MAX_TOKENS = 512
+
+
+@cache_once
+def _attn_res_lamport_lease() -> Optional[WorkspaceLease]:
+    """The TP workspace the fused Lamport attn-res read pushes through, on SM107
+    only; registers it with the attn-res collectives."""
+    from sglang.srt.distributed.device_communicators.symm_workspace import (
+        V2_PUSH_SLOT,
+        WorkspaceRequest,
+        request_group_workspace,
+    )
+    from sglang.srt.runtime_context import get_parallel
+
+    if not current_arch().is_sm(10, 7) or get_parallel().tp_size <= 1:
+        return None
+    lease = request_group_workspace(
+        get_parallel().tp_group,
+        WorkspaceRequest(owner="k3_attn_res_lamport", push_slot_bytes=V2_PUSH_SLOT),
+    )
+    if lease is not None:
+        attn_res_collective.register_comm(
+            lease.get_communicator, world_size=lease.world_size
+        )
+    return lease
+
+
+def attn_res_lamport_enabled() -> bool:
+    return _attn_res_lamport_lease() is not None
+
+
+def attn_res_all_reduce(
+    x: torch.Tensor,
+    residual: Optional[torch.Tensor],
+    bank: torch.Tensor,
+    cw: torch.Tensor,
+    ow: torch.Tensor,
+    nvb: int,
+    eps: float,
+) -> Optional[Tuple[torch.Tensor, torch.Tensor]]:
+    """``prefix = allreduce(x) [+ residual]`` and its attn-res read over
+    ``bank`` in one Lamport push + finish; returns (normed, prefix), or None
+    when the batch is not one the fused kernels take."""
+    lease = _attn_res_lamport_lease()
+    num_tokens, world_size = x.shape[0], lease.world_size
+    # 1-shot (<= 16 rows) stages every row, 2-shot two halves of this rank's rows.
+    staged_rows = num_tokens if num_tokens <= 16 else 2 * -(-num_tokens // world_size)
+    if (
+        not 0 < num_tokens <= _ATTN_RES_LAMPORT_MAX_TOKENS
+        or staged_rows * x.shape[1] * x.element_size() > lease.request.push_slot_bytes
+    ):
+        return None
+    normed, prefix = torch.empty_like(x), torch.empty_like(x)
+    return attn_res_collective.attn_res_fused_lamport(
+        world_size, x, residual, bank, cw, ow, normed, prefix, nvb, eps
+    )
 
 
 @overload

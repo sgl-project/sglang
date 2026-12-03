@@ -802,7 +802,6 @@ struct AttnResLamportParams {
   const bf16_t* __restrict__ cw;
   const bf16_t* __restrict__ ow;
   bf16_t* __restrict__ out;
-  bf16_t* __restrict__ prefix_dst;
   int64_t stride_bm;
   float eps;
   uint32_t rank;
@@ -1034,9 +1033,6 @@ __global__ __launch_bounds__(
       }
     }
     sum.store(params.prefix_out, global_vid);
-    if (params.prefix_dst != nullptr) {
-      sum.store(params.prefix_dst + static_cast<int64_t>(token) * params.stride_bm, vid);
-    }
     prefix_v = sum;
   };
 
@@ -1204,8 +1200,7 @@ struct AttnResFusedLamportKernel {
       const tvm::ffi::TensorView ow,
       const tvm::ffi::TensorView out,
       int64_t nvb,
-      double eps,
-      bool write_prefix) {
+      double eps) {
     using namespace host;
     const auto& push = ref.get()->get_push_obj();
     RuntimeCheck(push.world_size == kWorldSize, "fused lamport: world_size mismatch");
@@ -1231,7 +1226,6 @@ struct AttnResFusedLamportKernel {
     const auto num_tokens = static_cast<int64_t>(T_.unwrap());
     const auto NB = static_cast<int64_t>(NB_.unwrap());
     RuntimeCheck(1 <= nvb && nvb <= kMaxBankRows && nvb <= NB, "fused lamport: invalid nvb=", nvb, " NB=", NB);
-    RuntimeCheck(!write_prefix || nvb < NB, "fused lamport: write_prefix needs nvb < NB");
     if (num_tokens == 0) return;
 
     constexpr uint32_t kRowVecs = kDim / 8;
@@ -1248,7 +1242,6 @@ struct AttnResFusedLamportKernel {
         .cw = static_cast<const bf16_t*>(cw.data_ptr()),
         .ow = static_cast<const bf16_t*>(ow.data_ptr()),
         .out = static_cast<bf16_t*>(out.data_ptr()),
-        .prefix_dst = write_prefix ? static_cast<bf16_t*>(bank.data_ptr()) + nvb * kDim : nullptr,
         .stride_bm = NB * kDim,
         .eps = static_cast<float>(eps),
         .rank = push.rank,
