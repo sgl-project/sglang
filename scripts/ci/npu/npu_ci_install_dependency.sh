@@ -93,7 +93,8 @@ ${PIP_INSTALL} "https://github.com/kvcache-ai/Mooncake/releases/download/v0.3.14
 
 ${UV_PIP_INSTALL} torch==${PYTORCH_VERSION} torchvision==${TORCHVISION_VERSION} torchaudio==${TORCHAUDIO_VERSION} --index-url ${TORCH_CACHE_URL:="https://download.pytorch.org/whl/cpu"} --extra-index-url ${PYPI_CACHE_URL:="https://pypi.org/simple/"}
 ${PIP_INSTALL} "${TORCH_NPU_WHEEL_URL}"
-${PIP_INSTALL} --no-deps "mindiesd==${MINDIESD_VERSION}"
+${PIP_INSTALL} --no-deps "mindiesd==${MINDIESD_VERSION}" \
+    --index-url https://pypi.org/simple/
 ${PIP_INSTALL} "${TRITON_WHEEL_URL}"
 
 #torch_npu patch
