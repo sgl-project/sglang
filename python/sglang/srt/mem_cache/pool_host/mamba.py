@@ -8,7 +8,10 @@ import numpy as np
 import torch
 
 from sglang.srt.mem_cache.device_pool_info import MambaStateBufferInfo
-from sglang.srt.mem_cache.pool_host._kvcacheio import require_kvcacheio_ops
+from sglang.srt.mem_cache.pool_host._kvcacheio import (
+    require_kvcacheio_ops,
+    unavailable_stub,
+)
 from sglang.srt.mem_cache.pool_host.base import (
     HostKVCache,
     host_memory_preflight,
@@ -51,8 +54,13 @@ if _is_npu:
             transfer_kv_per_layer_direct_pf_lf,
         )
     except ImportError:
-        transfer_kv_all_layer_direct_lf_pf = None
-        transfer_kv_per_layer_direct_pf_lf = None
+        reason = "this build has no sgl_kernel_npu (the Ascend operator package)"
+        transfer_kv_all_layer_direct_lf_pf = unavailable_stub(
+            "transfer_kv_all_layer_direct_lf_pf", reason
+        )
+        transfer_kv_per_layer_direct_pf_lf = unavailable_stub(
+            "transfer_kv_per_layer_direct_pf_lf", reason
+        )
 
 logger = logging.getLogger(__name__)
 

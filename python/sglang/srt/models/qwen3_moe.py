@@ -111,7 +111,10 @@ _is_cuda = is_cuda()
 _is_npu = is_npu()
 
 if _is_npu:
-    from sgl_kernel_npu.operators.norm import split_qkv_rmsnorm_rope
+    try:
+        from sgl_kernel_npu.operators.norm import split_qkv_rmsnorm_rope
+    except ImportError:
+        split_qkv_rmsnorm_rope = None
 
 
 def compute_yarn_parameters(
@@ -626,6 +629,13 @@ class Qwen3MoeAttention(nn.Module):
         hidden_states: torch.Tensor,
         forward_batch: ForwardBatch,
     ):
+        if split_qkv_rmsnorm_rope is None:
+            return self.forward_prepare_native(
+                positions=positions,
+                hidden_states=hidden_states,
+                forward_batch=forward_batch,
+            )
+
         qkv, _ = self.qkv_proj(hidden_states)
         if self.attn.layer_id == self.start_layer:
             self.rotary_emb.get_cos_sin_with_position(positions)
