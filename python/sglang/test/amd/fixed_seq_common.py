@@ -1,27 +1,29 @@
 """Shared harness for the MI35x fixed-sequence benchmark (random ISL/OSL sweeps).
 
-Each recipe is one model's fixed serving configuration, in its own file
-``test/registered/amd/perf/mi35x/test_<model>_fixed_seq_mi35x.py`` with its own
-suite and its own leg in ``nightly-benchmark-amd.yml``. A recipe is split into
-server cells: one server configuration (flags and env) and the points measured
-on it. A run measures one cell, FIXED_SEQ_CELL (``tp2-c16``, ``tp4-c64``,
-...):
+A config is one server configuration and the concurrencies it is measured at,
+a block of ``test/registered/amd/perf/mi35x/fixed_seq_mi35x.yaml``. Adding a
+block there adds it to the sweep: ``nightly-benchmark-amd.yml`` runs one job
+per config and concurrency (FIXED_SEQ_CONFIG, FIXED_SEQ_CONC), which measures
+one cell:
 
 1. start the server with the cell's flags and env;
 2. gate on GSM8K (sgl-eval, GSM8K_EXAMPLES examples, thinking off, greedy):
-   below the recipe's threshold the cell measures nothing, so a broken build
+   below the config's threshold the cell measures nothing, so a broken build
    never reports numbers;
-3. run ``sglang.benchmark.serving`` on the random dataset for each point,
+3. run ``sglang.benchmark.serving`` on the random dataset for each workload,
    ``prompts_per_conc * conc`` prompts after ``warmups_per_conc * conc`` warmup
    requests, at ``--max-concurrency conc``;
 4. write one record (``fixed_seq_report`` renders it) to CI_ARTIFACT_DIR.
 
-Reports rather than gates on performance: a cell fails only when the server,
-GSM8K or a benchmark point fails.
+The record lists every point of the cell from the start and is rewritten at
+each step, so a cell killed from outside still says how far it got. Reports
+rather than gates on performance: a cell fails only when the server, GSM8K or
+a benchmark point fails.
 """
 
 import json
 import os
+import shlex
 import subprocess
 import sys
 import tempfile
@@ -32,22 +34,31 @@ from types import SimpleNamespace
 
 import msgspec
 import requests
+import yaml
 
 from sglang.srt.utils import find_local_repo_dir, kill_process_tree
-from sglang.test.amd.fixed_seq_report import render_markdown
 from sglang.test.sgl_eval_utils import run_sgl_eval
 from sglang.test.test_utils import DEFAULT_URL_FOR_TEST, popen_launch_server
 
-CELL = os.environ.get("FIXED_SEQ_CELL", "")
+CONFIG = os.environ.get("FIXED_SEQ_CONFIG", "")
+CONC = int(os.environ.get("FIXED_SEQ_CONC", "0"))
+# One cell, server start included. With HEALTH_RECOVERY_TIMEOUT it stays under
+# the workflow's --timeout-per-file (12600 s), so the cell ends itself.
+CELL_BUDGET = 11400
 SERVER_LAUNCH_TIMEOUT = 5400
 # The longest point, 70K/300 at the highest concurrency, prefills tens of
 # millions of tokens.
 POINT_TIMEOUT = 5400
+# A point with less of the cell's budget left than this is not started.
+# Arbitrary; the shortest point measured took a few minutes.
+MIN_POINT_TIME = 300
 # A point with more failed requests than this is marked failed; the report
 # flags any point that lost a request.
 MAX_FAILED_FRACTION = 0.05
+# Distinct request errors a point keeps, so a lost request has a cause.
+MAX_ERROR_SAMPLES = 3
 GSM8K_EXAMPLES = 200
-# After a point fails, how long the server gets to answer /health again (its
+# After a point fails, how long the server gets to generate again (its
 # backlog of aborted requests drains first) before the sweep stops.
 HEALTH_RECOVERY_TIMEOUT = 600
 # Thinking off keeps the gate to a few minutes.
@@ -62,27 +73,182 @@ class Workload(msgspec.Struct, frozen=True):
     range_ratio: float
 
 
-WORKLOAD_1K1K = Workload(
-    isl=1024, osl=1024, prompts_per_conc=10, warmups_per_conc=2, range_ratio=0.8
+# 1K/1K, 8K/1K and 70K/300, in the order a cell runs them.
+WORKLOADS = (
+    Workload(
+        isl=1024, osl=1024, prompts_per_conc=10, warmups_per_conc=2, range_ratio=0.8
+    ),
+    Workload(
+        isl=8192, osl=1024, prompts_per_conc=10, warmups_per_conc=2, range_ratio=0.8
+    ),
+    Workload(
+        isl=70000, osl=300, prompts_per_conc=4, warmups_per_conc=1, range_ratio=1.0
+    ),
 )
-WORKLOAD_8K1K = Workload(
-    isl=8192, osl=1024, prompts_per_conc=10, warmups_per_conc=2, range_ratio=0.8
-)
-WORKLOAD_70K300 = Workload(
-    isl=70000, osl=300, prompts_per_conc=4, warmups_per_conc=1, range_ratio=1.0
-)
 
 
-class Cell(msgspec.Struct, frozen=True):
-    tp: int
-    other_args: list[str]
-    env: dict[str, str] = {}
-    # (workload, concurrency), in the order they run.
-    points: list[tuple[Workload, int]] = []
+class Gsm8k(msgspec.Struct, frozen=True, forbid_unknown_fields=True):
+    threshold: float
+    # Turns the model's thinking off.
+    chat_template_kwargs: dict
 
 
-def powers_of_two(low: int, high: int) -> list:
-    return [1 << n for n in range(20) if low <= 1 << n <= high]
+class Config(msgspec.Struct, frozen=True, forbid_unknown_fields=True):
+    """One block of ``fixed_seq_mi35x.yaml``."""
+
+    # Configs with the same recipe share one section of the report.
+    recipe: str
+    title: str
+    model: str
+    # One server each.
+    concurrencies: list[int]
+    gsm8k: Gsm8k
+    env: dict[str, str]
+    # A shell-style command line; ``{conc}`` is the cell's concurrency.
+    server_args: str
+
+
+def run_cell(
+    test_case: unittest.TestCase, *, configs_path: Path, name: str, conc: int
+) -> None:
+    """Serve config ``name`` of ``configs_path`` at ``conc``, gate it on GSM8K,
+    measure the workloads and write the cell's record."""
+    deadline = time.monotonic() + CELL_BUDGET
+    configs = msgspec.convert(
+        yaml.safe_load(configs_path.read_text()), dict[str, Config]
+    )
+    test_case.assertIn(name, configs, f"not a config of {configs_path.name}")
+    config = configs[name]
+    test_case.assertIn(conc, config.concurrencies, f"not a concurrency of {name}")
+    server_args = shlex.split(config.server_args.replace("{conc}", str(conc)))
+    record = _new_record(config=config, name=name, conc=conc, server_args=server_args)
+    base_url = DEFAULT_URL_FOR_TEST
+    server = None
+    stage = "server start"
+    try:
+        # Saved as stopped before each stage: a kill from outside leaves that.
+        _save(record, error=f"stopped during {stage}")
+        server = popen_launch_server(
+            config.model,
+            base_url,
+            timeout=SERVER_LAUNCH_TIMEOUT,
+            # A copy: the launcher appends its own flags to the list.
+            other_args=list(server_args),
+            env=config.env,
+        )
+        stage = "GSM8K"
+        _save(record, error=f"stopped during {stage}")
+        local_dir = find_local_repo_dir(config.model)
+        record["model_revision"] = Path(local_dir).name if local_dir else None
+        record["gsm8k"] = _gsm8k(
+            base_url=base_url,
+            model=config.model,
+            chat_template_kwargs=config.gsm8k.chat_template_kwargs,
+            threshold=config.gsm8k.threshold,
+        )
+        print(f"[fixed-seq] GSM8K {record['gsm8k']}", flush=True)
+        stage = "points"
+        _save(record, error=None)
+        if record["gsm8k"]["passed"]:
+            _run_points(
+                record=record,
+                conc=conc,
+                server=server,
+                base_url=base_url,
+                tokenizer=local_dir or config.model,
+                deadline=deadline,
+            )
+    except BaseException as e:
+        record["error"] = f"{stage}: {type(e).__name__}: {e}"[:300]
+        raise
+    finally:
+        # Before the kill, which raises when the server outlives its timeout.
+        _save(record)
+        if server is not None:
+            kill_process_tree(server.pid)
+
+    test_case.assertTrue(
+        record["gsm8k"]["passed"],
+        f"GSM8K {record['gsm8k']['accuracy']:.3f} < {config.gsm8k.threshold}",
+    )
+    failed = [p for p in record["points"] if p["error"]]
+    test_case.assertFalse(
+        failed,
+        "Failed points: "
+        + ", ".join(f"{p['isl']}/{p['osl']}@{p['conc']}: {p['error']}" for p in failed),
+    )
+
+
+def _run_points(
+    record: dict,
+    conc: int,
+    server: subprocess.Popen,
+    base_url: str,
+    tokenizer: str,
+    deadline: float,
+) -> None:
+    points = record["points"]
+    skip = None  # why the remaining points do not run
+    for i, workload in enumerate(WORKLOADS):
+        timeout = min(POINT_TIMEOUT, deadline - time.monotonic())
+        if skip is None and timeout < MIN_POINT_TIME:
+            skip = "the cell's time budget ran out"
+        if skip is not None:
+            points[i]["error"] = f"not run: {skip}"
+            continue
+        points[i]["error"] = "stopped while running"
+        _save(record)
+        points[i] = _run_point(
+            base_url=base_url,
+            model=record["model"],
+            tokenizer=tokenizer,
+            workload=workload,
+            conc=conc,
+            timeout=timeout,
+        )
+        _save(record)
+        # A hung or dead server would make every later point wait out its
+        # timeout too.
+        if points[i]["error"] and not _server_healthy(base_url, server):
+            print("[fixed-seq] server unhealthy; skipping the rest", flush=True)
+            skip = "server unhealthy after an earlier point"
+
+
+def _new_record(config: Config, name: str, conc: int, server_args: list) -> dict:
+    gpus = int(server_args[server_args.index("--tp") + 1])
+    return {
+        "id": f"{name}-c{conc}",
+        "recipe": config.recipe,
+        "title": config.title,
+        "cell": f"tp{gpus}-c{conc}",
+        "model": config.model,
+        "model_revision": None,
+        "gpus": gpus,
+        "server_args": server_args,
+        "server_env": config.env,
+        "sglang_commit": _sglang_commit(),
+        "image": os.environ.get("CI_IMAGE", ""),
+        "error": None,
+        "gsm8k": None,
+        "points": [
+            _new_point(workload=workload, conc=conc, error="not run")
+            for workload in WORKLOADS
+        ],
+    }
+
+
+def _new_point(workload: Workload, conc: int, error: str | None = None) -> dict:
+    return {
+        "isl": workload.isl,
+        "osl": workload.osl,
+        "conc": conc,
+        "num_prompts": workload.prompts_per_conc * conc,
+        "warmups": workload.warmups_per_conc * conc,
+        "range_ratio": workload.range_ratio,
+        "result": None,
+        "error": error,
+        "error_samples": [],
+    }
 
 
 def _sglang_commit() -> str:
@@ -117,6 +283,23 @@ def _gsm8k(
     }
 
 
+def _server_healthy(base_url: str, server: subprocess.Popen) -> bool:
+    """Whether the server generates a token within HEALTH_RECOVERY_TIMEOUT."""
+    deadline = time.monotonic() + HEALTH_RECOVERY_TIMEOUT
+    while server.poll() is None:
+        try:
+            # /health alone answers 200 without reaching the scheduler.
+            url = f"{base_url}/health_generate"
+            if requests.get(url, timeout=30).status_code == 200:
+                return True
+        except requests.RequestException:
+            pass
+        if time.monotonic() >= deadline:
+            return False
+        time.sleep(15)
+    return False
+
+
 # What a record keeps of a bench_serving result (it also carries server_info).
 _RESULT_KEYS = (
     "duration",
@@ -137,255 +320,71 @@ _RESULT_KEYS = (
 )
 
 
-def _new_point(workload: Workload, conc: int) -> dict:
-    return {
-        "isl": workload.isl,
-        "osl": workload.osl,
-        "conc": conc,
-        "num_prompts": workload.prompts_per_conc * conc,
-        "warmups": workload.warmups_per_conc * conc,
-        "range_ratio": workload.range_ratio,
-        "result": None,
-        "error": None,
-    }
-
-
-def _server_healthy(base_url: str, server: subprocess.Popen) -> bool:
-    """Whether the server answers /health within HEALTH_RECOVERY_TIMEOUT."""
-    deadline = time.monotonic() + HEALTH_RECOVERY_TIMEOUT
-    while server.poll() is None:
-        try:
-            if requests.get(f"{base_url}/health", timeout=30).status_code == 200:
-                return True
-        except requests.RequestException:
-            pass
-        if time.monotonic() >= deadline:
-            return False
-        time.sleep(15)
-    return False
-
-
-def _bench_point(
-    base_url: str, model: str, tokenizer: str, workload: Workload, conc: int
-) -> dict:
-    point = _new_point(workload, conc)
-    with tempfile.TemporaryDirectory(prefix="fixed-seq-") as tmp:
-        output_file = Path(tmp) / "result.jsonl"
-        command = _client_command(
-            base_url=base_url,
-            model=model,
-            tokenizer=tokenizer,
-            workload=workload,
-            conc=conc,
-            output_file=output_file,
-        )
-        _run_client(point=point, command=command, output_file=output_file)
-    return point
-
-
-def _client_command(
+def _run_point(
     base_url: str,
     model: str,
     tokenizer: str,
     workload: Workload,
     conc: int,
-    output_file: Path,
-) -> list:
-    return [
-        sys.executable,
-        "-m",
-        "sglang.benchmark.serving",
-        "--backend",
-        "sglang-oai",
-        "--base-url",
-        base_url,
-        "--model",
-        model,
-        "--tokenizer",
-        tokenizer,
-        "--dataset-name",
-        "random",
-        "--random-input-len",
-        str(workload.isl),
-        "--random-output-len",
-        str(workload.osl),
-        "--random-range-ratio",
-        str(workload.range_ratio),
-        "--num-prompts",
-        str(workload.prompts_per_conc * conc),
-        "--max-concurrency",
-        str(conc),
-        "--request-rate",
-        "inf",
-        "--warmup-requests",
-        str(workload.warmups_per_conc * conc),
-        "--output-file",
-        str(output_file),
-        "--disable-tqdm",
-    ]
-
-
-def _run_client(point: dict, command: list, output_file: Path) -> None:
-    """Run the client and fill ``point``'s result, or its error."""
+    timeout: float,
+) -> dict:
+    """Run the client for one point; the point carries its result or its error."""
+    point = _new_point(workload=workload, conc=conc)
     print(
-        f"[fixed-seq] {point['isl']}/{point['osl']} conc={point['conc']} "
+        f"[fixed-seq] {workload.isl}/{workload.osl} conc={conc} "
         f"prompts={point['num_prompts']} warmups={point['warmups']}",
         flush=True,
     )
-    try:
-        subprocess.run(command, check=True, timeout=POINT_TIMEOUT)
-    except subprocess.TimeoutExpired:
-        point["error"] = f"timed out after {POINT_TIMEOUT} s"
-        return
-    except subprocess.CalledProcessError as e:
-        point["error"] = f"client exited {e.returncode}"
-        return
-    try:
-        lines = output_file.read_text().splitlines() if output_file.is_file() else []
-        result = json.loads(lines[-1]) if lines else None
-    except (OSError, ValueError) as e:
-        point["error"] = f"unreadable result: {type(e).__name__}"
-        return
-    if result is None:
-        point["error"] = "no result written"
-        return
+    with tempfile.TemporaryDirectory(prefix="fixed-seq-") as tmp:
+        output_file = Path(tmp) / "result.jsonl"
+        command = [
+            *(sys.executable, "-m", "sglang.benchmark.serving"),
+            *("--backend", "sglang-oai", "--base-url", base_url),
+            *("--model", model, "--tokenizer", tokenizer),
+            *("--dataset-name", "random"),
+            *("--random-input-len", str(workload.isl)),
+            *("--random-output-len", str(workload.osl)),
+            *("--random-range-ratio", str(workload.range_ratio)),
+            *("--num-prompts", str(point["num_prompts"])),
+            *("--warmup-requests", str(point["warmups"])),
+            *("--max-concurrency", str(conc), "--request-rate", "inf"),
+            # The flush after warmup also resets the server's accept-length
+            # counters, which otherwise average since the server started.
+            "--flush-cache",
+            # --output-details adds each request's error to the result.
+            *("--output-file", str(output_file), "--output-details"),
+            "--disable-tqdm",
+        ]
+        try:
+            subprocess.run(command, check=True, timeout=timeout)
+            result = json.loads(output_file.read_text().splitlines()[-1])
+        except subprocess.TimeoutExpired:
+            point["error"] = f"timed out after {timeout:.0f} s"
+            return point
+        except subprocess.CalledProcessError as e:
+            point["error"] = f"client exited {e.returncode}"
+            return point
+        except (OSError, ValueError, IndexError) as e:
+            point["error"] = f"no readable result: {type(e).__name__}"
+            return point
     point["result"] = {key: result.get(key) for key in _RESULT_KEYS}
+    errors = (str(e)[:300] for e in result.get("errors") or [] if e)
+    point["error_samples"] = list(dict.fromkeys(errors))[:MAX_ERROR_SAMPLES]
     # The client exits 0 when some requests fail and reports over the rest.
     failed = point["num_prompts"] - (result.get("completed") or 0)
     if failed > MAX_FAILED_FRACTION * point["num_prompts"]:
         point["error"] = (
             f"{result.get('completed')}/{point['num_prompts']} requests completed"
         )
+    return point
 
 
-def run_cell(
-    test_case: unittest.TestCase,
-    *,
-    recipe: str,
-    title: str,
-    model: str,
-    cells: dict,
-    gsm8k_threshold: float,
-    gsm8k_chat_template_kwargs: dict,
-) -> None:
-    """Serve cell FIXED_SEQ_CELL of ``cells``, gate it on GSM8K, measure its
-    points and write its record; ``title`` heads the report.
-    ``gsm8k_chat_template_kwargs`` turns the model's thinking off."""
-    test_case.assertIn(CELL, cells, f"FIXED_SEQ_CELL must be one of {list(cells)}")
-    cell = cells[CELL]
-    record = {
-        "recipe": recipe,
-        "title": title,
-        "cell": CELL,
-        "model": model,
-        "model_revision": None,
-        "gpus": cell.tp,
-        "server_args": cell.other_args,
-        "server_env": cell.env,
-        "sglang_commit": _sglang_commit(),
-        "image": os.environ.get("CI_IMAGE", ""),
-        "error": None,
-        "gsm8k": None,
-        "points": [],
-    }
-    base_url = DEFAULT_URL_FOR_TEST
-    try:
-        server = popen_launch_server(
-            model,
-            base_url,
-            timeout=SERVER_LAUNCH_TIMEOUT,
-            other_args=cell.other_args,
-            env={**os.environ, **cell.env},
-        )
-    except BaseException as e:
-        record["error"] = f"server did not start: {type(e).__name__}"
-        _write_artifacts(record)
-        raise
-    try:
-        _measure(
-            record=record,
-            cell=cell,
-            server=server,
-            base_url=base_url,
-            gsm8k_threshold=gsm8k_threshold,
-            gsm8k_chat_template_kwargs=gsm8k_chat_template_kwargs,
-        )
-    except BaseException as e:
-        record["error"] = f"{type(e).__name__}: {e}"[:300]
-        raise
-    finally:
-        # Before the kill, which raises when the server outlives its timeout.
-        _write_artifacts(record)
-        kill_process_tree(server.pid)
-
-    test_case.assertTrue(
-        record["gsm8k"]["passed"],
-        f"GSM8K {record['gsm8k']['accuracy']:.3f} < {gsm8k_threshold}",
-    )
-    failed = [p for p in record["points"] if p["error"]]
-    test_case.assertFalse(
-        failed,
-        "Failed points: "
-        + ", ".join(f"{p['isl']}/{p['osl']}@{p['conc']}: {p['error']}" for p in failed),
-    )
-
-
-def _measure(
-    record: dict,
-    cell: Cell,
-    server: subprocess.Popen,
-    base_url: str,
-    gsm8k_threshold: float,
-    gsm8k_chat_template_kwargs: dict,
-) -> None:
-    """GSM8K, then the points while it passes; the record is rewritten after each
-    step so a cell killed by its time limit keeps what it measured."""
-    model = record["model"]
-    local_dir = find_local_repo_dir(model)
-    record["model_revision"] = Path(local_dir).name if local_dir else None
-    record["gsm8k"] = _gsm8k(
-        base_url=base_url,
-        model=model,
-        chat_template_kwargs=gsm8k_chat_template_kwargs,
-        threshold=gsm8k_threshold,
-    )
-    print(f"[fixed-seq] GSM8K {record['gsm8k']}", flush=True)
-    _write_artifacts(record)
-    if not record["gsm8k"]["passed"]:
-        return
-    # Every point goes into the record as not run before the sweep starts, and
-    # each is replaced once it finishes: a cell killed by its time limit then
-    # leaves failed rows for the points it never reached, not a shorter table.
-    for workload, conc in cell.points:
-        pending = _new_point(workload, conc)
-        pending["error"] = "not run: the cell stopped before this point"
-        record["points"].append(pending)
-    _write_artifacts(record)
-    for i, (workload, conc) in enumerate(cell.points):
-        point = _bench_point(
-            base_url=base_url,
-            model=model,
-            tokenizer=local_dir or model,
-            workload=workload,
-            conc=conc,
-        )
-        record["points"][i] = point
-        _write_artifacts(record)
-        # A hung or dead server would make every later point wait out its
-        # POINT_TIMEOUT too; mark them skipped instead.
-        if point["error"] and not _server_healthy(base_url, server):
-            print("[fixed-seq] server unhealthy; skipping the rest", flush=True)
-            for later in record["points"][i + 1 :]:
-                later["error"] = "skipped: server unhealthy after an earlier point"
-            _write_artifacts(record)
-            return
-
-
-def _write_artifacts(record: dict) -> None:
+def _save(record: dict, **updates) -> None:
+    record.update(updates)
     artifact_dir = Path(os.environ.get("CI_ARTIFACT_DIR", "fixed_seq_artifacts"))
     artifact_dir.mkdir(parents=True, exist_ok=True)
-    stem = f"fixedseq-{record['recipe']}-{record['cell']}"
-    (artifact_dir / f"{stem}.json").write_text(json.dumps(record, indent=1))
-    (artifact_dir / f"{stem}.md").write_text(
-        render_markdown([record]), encoding="utf-8"
-    )
+    path = artifact_dir / f"fixedseq-{record['id']}.json"
+    # Replaced in one step: a kill mid-write must not leave half a record.
+    partial = path.with_suffix(".partial")
+    partial.write_text(json.dumps(record, indent=1))
+    os.replace(partial, path)

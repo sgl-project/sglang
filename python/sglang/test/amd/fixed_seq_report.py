@@ -39,6 +39,7 @@ CSV_FIELDS = [
     "median_e2e_latency_ms",
     "accept_length",
     "error",
+    "error_samples",
 ]
 
 
@@ -84,6 +85,9 @@ def point_row(record: dict, point: dict) -> dict:
         "median_e2e_latency_ms": result.get("median_e2e_latency_ms"),
         "accept_length": result.get("accept_length"),
         "error": point.get("error") or "",
+        "error_samples": "; ".join(
+            " ".join(sample.split()) for sample in point.get("error_samples") or []
+        ),
     }
 
 
@@ -171,7 +175,7 @@ def render_markdown(records: list) -> str:
             "| server | GSM8K | threshold | image | sglang |\n"
             "| --- | ---: | ---: | --- | --- |\n"
         )
-        for record in sorted(recipe_records, key=lambda r: r["cell"]):
+        for record in sorted(recipe_records, key=_server_order):
             out.append(_server_line(record))
         rows = [
             point_row(record, point)
@@ -182,12 +186,26 @@ def render_markdown(records: list) -> str:
         for isl, osl in workloads:
             out.append(f"\n### {_workload(isl, osl)} (ISL {isl}, OSL {osl})\n\n")
             out.append(POINT_HEADER)
-            for row in sorted(
+            workload_rows = sorted(
                 (r for r in rows if (r["isl"], r["osl"]) == (isl, osl)),
                 key=lambda r: (r["conc"], r["cell"]),
-            ):
-                out.append(_point_line(row))
+            )
+            out.extend(_point_line(row) for row in workload_rows)
+            notes = [
+                f"- conc {row['conc']} ({row['cell']}) request errors: "
+                f"{_cell_text(row['error_samples'])}\n"
+                for row in workload_rows
+                if row["error_samples"]
+            ]
+            if notes:
+                out.append("\n" + "".join(notes))
     return "".join(out)
+
+
+def _server_order(record: dict) -> tuple:
+    """By the cell's lowest concurrency, so tp4-c8 sorts before tp4-c16."""
+    concs = [point["conc"] for point in record.get("points", [])]
+    return (min(concs, default=0), record["cell"])
 
 
 def write_csv(records: list, path: Path) -> None:
@@ -222,7 +240,6 @@ def main() -> None:
     parser.add_argument("records", nargs="*", type=Path)
     parser.add_argument("--markdown", type=Path)
     parser.add_argument("--csv", type=Path)
-    parser.add_argument("--json", type=Path)
     args = parser.parse_args()
     records = load_records(args.records)
     markdown = render_markdown(records)
@@ -232,8 +249,6 @@ def main() -> None:
         sys.stdout.write(markdown)
     if args.csv:
         write_csv(records, args.csv)
-    if args.json:
-        args.json.write_text(json.dumps(records, indent=1))
 
 
 if __name__ == "__main__":

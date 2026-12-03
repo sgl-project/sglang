@@ -1,0 +1,100 @@
+# MI35x fixed-sequence benchmark configs (harness:
+# sglang.test.amd.fixed_seq_common). Each block is one server configuration;
+# nightly-benchmark-amd.yml runs one job per entry of its `concurrencies`, and
+# each job measures 1K/1K, 8K/1K and 70K/300 on its own server. `{conc}` in
+# `server_args` is the job's concurrency. Configs with the same `recipe` share
+# one section of the report.
+
+# Qwen3.5-397B-A17B FP8 with EAGLE MTP on TP4, served by the AMD monokernel.
+# The monokernel serves steps of 1 to 8 running requests; qwen35-fp8 is
+# the same server without it for the wider concurrencies.
+qwen35-fp8-monokernel:
+  recipe: qwen35-fp8
+  title: Qwen3.5-397B-A17B FP8 MTP (TP4)
+  model: Qwen/Qwen3.5-397B-A17B-FP8
+
+  concurrencies: [1, 4, 8]
+
+  gsm8k:
+    threshold: 0.80
+    chat_template_kwargs: {enable_thinking: false}
+
+  env:
+    SGLANG_MAMBA_SSM_DTYPE: bfloat16
+    AITER_FLYDSL_FORCE: "1"
+    SGLANG_USE_AITER_UNIFIED_ATTN: "1"
+    SGLANG_USE_AITER: "1"
+    SGLANG_ROCM_SMALLM_FP8_BS: "0"
+
+  server_args: >-
+    --tp 4 --attention-backend aiter --trust-remote-code
+    --model-loader-extra-config '{"enable_multithread_load": true}'
+    --watchdog-timeout 1200 --mem-fraction-static 0.8
+    --max-running-requests {conc} --cuda-graph-max-bs-decode {conc}
+    --kv-cache-dtype fp8_e4m3 --disable-radix-cache
+    --speculative-algorithm EAGLE --speculative-num-steps 3
+    --speculative-eagle-topk 1 --speculative-num-draft-tokens 4
+    --page-size 16
+    --enable-aiter-allreduce-fusion --chunked-prefill-size 32768
+    --scheduler-recv-interval 30 --tokenizer-worker-num 6
+    --enable-amd-monokernel
+
+# Qwen3.5-397B-A17B FP8 with EAGLE MTP on TP4. Concurrency 1 to 8 is in
+# qwen35-fp8-monokernel.
+qwen35-fp8:
+  recipe: qwen35-fp8
+  title: Qwen3.5-397B-A17B FP8 MTP (TP4)
+  model: Qwen/Qwen3.5-397B-A17B-FP8
+
+  concurrencies: [16, 32, 64, 128, 256]
+
+  gsm8k:
+    threshold: 0.80
+    chat_template_kwargs: {enable_thinking: false}
+
+  env:
+    SGLANG_MAMBA_SSM_DTYPE: bfloat16
+    AITER_FLYDSL_FORCE: "1"
+    SGLANG_USE_AITER_UNIFIED_ATTN: "1"
+    SGLANG_USE_AITER: "1"
+
+  server_args: >-
+    --tp 4 --attention-backend aiter --trust-remote-code
+    --model-loader-extra-config '{"enable_multithread_load": true}'
+    --watchdog-timeout 1200 --mem-fraction-static 0.8
+    --max-running-requests {conc} --cuda-graph-max-bs-decode {conc}
+    --kv-cache-dtype fp8_e4m3 --disable-radix-cache
+    --speculative-algorithm EAGLE --speculative-num-steps 3
+    --speculative-eagle-topk 1 --speculative-num-draft-tokens 4
+    --page-size 16
+    --enable-aiter-allreduce-fusion --chunked-prefill-size 32768
+    --scheduler-recv-interval 30 --tokenizer-worker-num 6
+
+# Qwen3.5-397B-A17B MXFP4 with EAGLE MTP on TP2.
+qwen35-mxfp4:
+  recipe: qwen35-mxfp4
+  title: Qwen3.5-397B-A17B MXFP4 MTP (TP2)
+  model: amd/Qwen3.5-397B-A17B-MXFP4-AttnFP8-V2
+
+  concurrencies: [4, 8, 16, 32, 64, 128]
+
+  gsm8k:
+    threshold: 0.85
+    chat_template_kwargs: {enable_thinking: false}
+
+  env:
+    ROCM_QUICK_REDUCE_QUANTIZATION: INT8
+    SGLANG_MAMBA_SSM_DTYPE: bfloat16
+    AITER_FLYDSL_FORCE: "1"
+    SGLANG_USE_AITER_UNIFIED_ATTN: "1"
+    SGLANG_USE_AITER: "1"
+
+  server_args: >-
+    --tp 2 --attention-backend aiter --trust-remote-code
+    --model-loader-extra-config '{"enable_multithread_load": true}'
+    --watchdog-timeout 1200 --mem-fraction-static 0.8
+    --max-running-requests {conc}
+    --kv-cache-dtype fp8_e4m3 --disable-radix-cache
+    --speculative-algorithm EAGLE --speculative-num-steps 3
+    --speculative-eagle-topk 1 --speculative-num-draft-tokens 4
+    --page-size 16
