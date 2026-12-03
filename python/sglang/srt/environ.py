@@ -791,6 +791,7 @@ class Envs:
     # is an error. Speeds come from a concurrent burn of BURN_S seconds on every GPU,
     # or from SPEED: one factor per stage, larger = slower (fewer layers), for tests
     # and fixed setups. BURN_SCALE stretches the burn's spread around 1.
+    # KV capacity and activation headroom bounds require a cost model.
     SGLANG_ENABLE_PP_PARTITION_AUTO = EnvBool(False)
     SGLANG_PP_PARTITION_AUTO_SPEED = EnvTuple(())
     SGLANG_PP_PARTITION_AUTO_BURN_S = EnvFloat(10.0)

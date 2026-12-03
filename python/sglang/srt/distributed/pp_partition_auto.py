@@ -13,9 +13,9 @@ between boots on the same hardware; all ranks of one boot always agree.
 Layer costs are uniform unless a cost model (SGLANG_PP_PARTITION_AUTO_COST_MODEL)
 gives a cost per layer kind. Kinds are attention types, so layers of one kind that
 differ otherwise (e.g. the leading dense layers of an MoE model) share one cost.
-Every stage keeps every layer kind of a hybrid model. The cost model can also bound
-each stage's KV token capacity and its activation headroom outside the static
-memory pools.
+Every stage keeps the layer kinds present on every stage of the default split.
+The cost model can also bound each stage's KV token capacity and its activation
+headroom outside the static memory pools.
 """
 
 from __future__ import annotations
@@ -61,7 +61,8 @@ class PPPartitionCostModel(
     # bytes per token of the activations a stage ending at layer e sends (e = 0 ..
     # num_layers). Outside the static pools, a stage holds proxy_buffers_in received
     # and proxy_buffers_out sent messages of proxy_tokens tokens (0: the chunked
-    # prefill size), plus activation_headroom_bytes and activation_headroom_fraction of
+    # prefill size, or max_prefill_tokens when chunking is off), plus
+    # activation_headroom_bytes and activation_headroom_fraction of
     # the smallest stage's memory outside the static pools.
     proxy_bytes_per_token: List[float] = []
     proxy_tokens: int = 0
@@ -188,10 +189,14 @@ class _Search:
                 for k in kinds
             ]
         )
-        # A hybrid model's stages each size a pool per layer kind and fail on an
-        # empty one, so every stage keeps every kind.
-        required = sorted(set(kinds)) if len(set(kinds)) > 1 else []
-        self._required = [_prefix([k == kind for k in kinds]) for kind in required]
+        # Preserve kinds already present on every default stage without making
+        # auto stricter than main's default split (including without unified memory).
+        required = set(kinds)
+        start = 0
+        for n in default_partition(self.num_layers, pp_size):
+            required.intersection_update(kinds[start : start + n])
+            start += n
+        self._required = [_prefix([k == kind for k in kinds]) for kind in sorted(required)]
         self.headroom_on = memory is not None and bool(m.proxy_bytes_per_token)
         if self.headroom_on:
             self.reserved = m.activation_headroom_bytes + (
@@ -235,7 +240,7 @@ class _Search:
             used += self.m.proxy_buffers_out * tokens * per_token[start + n]
         return self.memory.free_bytes[s] - used
 
-    def feasible(self, s: int, start: int, n: int, kv_floor: float) -> bool:
+    def feasible(self, s: int, start: int, n: int, kv_floor_tokens: float) -> bool:
         if any(count[start + n] == count[start] for count in self._required):
             return False
         # A negative first/last-stage intercept fits stages of many layers only.
@@ -243,12 +248,12 @@ class _Search:
             return False
         if self.headroom(s, start, n) < 0:
             return False
-        return kv_floor <= 0 or self.kv_capacity(s, start, n) >= kv_floor
+        return kv_floor_tokens <= 0 or self.kv_capacity(s, start, n) >= kv_floor_tokens
 
     def best(
         self,
         speed: Sequence[float],
-        kv_floor: float,
+        kv_floor_tokens: float,
         cap: float = math.inf,
     ) -> Tuple[float, Tuple[int, ...]]:
         """With cap = inf: the least max stage cost (and a split reaching it). With a
@@ -267,7 +272,7 @@ class _Search:
                 for n in range(1, j - s + 1):
                     prev_value, prev_part = best[j - n]
                     if math.isinf(prev_value) or not self.feasible(
-                        s, j - n, n, kv_floor
+                        s, j - n, n, kv_floor_tokens
                     ):
                         continue
                     c = round(self.cost(s, j - n, n) * speed[s], 6)
@@ -286,27 +291,28 @@ def best_partition(
     speed: Sequence[float],
     m: PPPartitionCostModel,
     memory: Optional[StageMemory] = None,
-    kv_floor: float = 0.0,
+    kv_floor_tokens: float = 0.0,
     proxy_tokens: int = 0,
 ) -> Tuple[Tuple[int, ...], float]:
     """The split of len(kinds) layers over len(speed) stages minimizing the slowest
     stage's cost x speed, then the sum of squares of all stages' (more slack on the
-    others). Every stage keeps every layer kind of a hybrid model, >= kv_floor KV
-    tokens and a non-negative activation headroom (when the cost model defines them).
+    others). Every stage keeps the layer kinds present on every default stage,
+    >= kv_floor_tokens KV tokens and a non-negative activation headroom (when the
+    cost model defines them).
     Returns the split and its slowest stage's cost."""
     search = _Search(kinds, m, len(speed), memory, proxy_tokens)
-    value, part = search.best(speed, kv_floor)
+    value, part = search.best(speed, kv_floor_tokens=kv_floor_tokens)
     if not part:
         raise RuntimeError(
             f"no PP split of {len(kinds)} layers over {len(speed)} stages keeps "
             + ", ".join(
-                ["every layer kind", "a positive cost"]
-                + ([f"{kv_floor:.0f} KV tokens"] if kv_floor > 0 else [])
+                ["the default split's common layer kinds", "a positive cost"]
+                + ([f"{kv_floor_tokens:.0f} KV tokens"] if kv_floor_tokens > 0 else [])
                 + (["the activation headroom"] if search.headroom_on else [])
             )
             + " on every stage"
         )
-    _, part = search.best(speed, kv_floor, cap=value)
+    _, part = search.best(speed, kv_floor_tokens=kv_floor_tokens, cap=value)
     return part, value
 
 
@@ -523,7 +529,7 @@ def maybe_apply(
 
     from sglang.srt.distributed.parallel_state import get_world_group
     from sglang.srt.environ import envs
-    from sglang.srt.runtime_context import get_parallel, get_schedule
+    from sglang.srt.runtime_context import get_model, get_parallel, get_schedule
 
     par = get_parallel()
     if (
@@ -545,6 +551,12 @@ def maybe_apply(
             "SGLANG_PP_LAYER_PARTITION and SGLANG_ENABLE_PP_PARTITION_AUTO are "
             "mutually exclusive; unset one"
         )
+    elif get_model().weight_cache_mode in ("daemon", "client"):
+        preflight = (
+            "SGLANG_ENABLE_PP_PARTITION_AUTO cannot be used with "
+            "--weight-cache-mode daemon or client: weight-cache daemons load the "
+            "default split in separate processes and do not receive the auto split"
+        )
     elif not torch.cuda.is_available():
         preflight = "SGLANG_ENABLE_PP_PARTITION_AUTO needs CUDA GPUs"
     kinds = layer_kinds(model_config)
@@ -555,6 +567,17 @@ def maybe_apply(
         preflight_error=preflight,
         all_gather=gather,
     )
+    proxy_tokens = m.proxy_tokens
+    if m.proxy_bytes_per_token and not proxy_tokens:
+        schedule = get_schedule()
+        proxy_tokens = schedule.chunked_prefill_size
+        if proxy_tokens <= 0:
+            proxy_tokens = schedule.max_prefill_tokens
+    if m.proxy_bytes_per_token and (proxy_tokens is None or proxy_tokens <= 0):
+        raise RuntimeError(
+            "PP partition auto failed: proxy_bytes_per_token requires positive "
+            "proxy_tokens, chunked_prefill_size or max_prefill_tokens"
+        )
     burn_s = envs.SGLANG_PP_PARTITION_AUTO_BURN_S.get()
 
     def measure():
@@ -563,9 +586,6 @@ def maybe_apply(
         device = torch.device("cuda", torch.cuda.current_device())
         return burn_unit_ms(burn_s, device, model_config.hidden_size)
 
-    proxy_tokens = m.proxy_tokens
-    if m.proxy_bytes_per_token and not proxy_tokens:
-        proxy_tokens = get_schedule().chunked_prefill_size
     t0 = time.time()
     part, report = resolve(
         kinds=kinds,

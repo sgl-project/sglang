@@ -4,6 +4,7 @@ cost model, the gathered decision and the switch."""
 import itertools
 import os
 import random
+import tempfile
 import unittest
 from contextlib import ExitStack
 from types import SimpleNamespace
@@ -104,6 +105,24 @@ class TestBestPartition(CustomTestCase):
             )
             start += n
 
+    def test_only_kinds_present_on_every_default_stage_are_required(self):
+        full = {3, 7, 11, 15, 19, 23, 26}
+        kinds = [
+            "full_attention" if i in full else "linear_attention" for i in range(27)
+        ]
+        reference = ppa.default_partition(27, 8)
+        self.assertEqual(reference, (3, 3, 3, 3, 3, 4, 4, 4))
+        part, _ = ppa.best_partition(kinds, [1.0] * 8, UNIFORM)
+        self.assertEqual(part, reference)
+        search = ppa._Search(kinds, UNIFORM, 8, None, 0)
+        self.assertTrue(search.feasible(0, 0, 3, kv_floor_tokens=0.0))
+        self.assertFalse(search.feasible(0, 3, 1, kv_floor_tokens=0.0))
+        part, _ = ppa.best_partition(kinds, [0.8] + [1.0] * 7, UNIFORM)
+        starts = [sum(part[:s]) for s in range(8)]
+        self.assertTrue(
+            all("linear_attention" in kinds[start : start + n] for start, n in zip(starts, part))
+        )
+
 
 class TestMemoryBounds(CustomTestCase):
     """Each bound binds: without it the search picks a split that breaks it."""
@@ -119,7 +138,9 @@ class TestMemoryBounds(CustomTestCase):
         floor = search.min_kv_capacity(ppa.default_partition(48, 4))
         self.assertLess(search.min_kv_capacity(free), floor)
 
-        part, value = ppa.best_partition(HYBRID, speed, m, memory, floor)
+        part, value = ppa.best_partition(
+            HYBRID, speed, m, memory, kv_floor_tokens=floor
+        )
         self.assertGreaterEqual(search.min_kv_capacity(part), floor)
         self.assertGreater(value, free_value)
 
@@ -248,7 +269,7 @@ class TestMaybeApply(CustomTestCase):
 
     CONFIG = SimpleNamespace(num_hidden_layers=8, is_hybrid_swa=False, hidden_size=8)
 
-    def _run(self, speed, cost_model=""):
+    def _run(self, speed, cost_model="", pre_model_load_memory=80.0, **server_args_fields):
         hybrid = SimpleNamespace(full_attention_layer_ids=[3, 7])
 
         def all_gather_object(out, obj, group=None):
@@ -259,7 +280,9 @@ class TestMaybeApply(CustomTestCase):
                 out[1] = (None, "")
 
         with ExitStack() as stack:
-            stack.enter_context(published_topology(role="scheduler", pp_size=2))
+            stack.enter_context(
+                published_topology(role="scheduler", pp_size=2, **server_args_fields)
+            )
             for env, value in (
                 (envs.SGLANG_ENABLE_PP_PARTITION_AUTO, True),
                 (envs.SGLANG_PP_PARTITION_AUTO_SPEED, speed),
@@ -282,7 +305,7 @@ class TestMaybeApply(CustomTestCase):
                 model_config=self.CONFIG,
                 is_draft_worker=False,
                 mem_fraction_static=0.8,
-                pre_model_load_memory=80.0,
+                pre_model_load_memory=pre_model_load_memory,
             )
             return envs.SGLANG_PP_LAYER_PARTITION.get(), get_pp_indices(8, 0, 2)
 
@@ -319,6 +342,86 @@ class TestMaybeApply(CustomTestCase):
                 pre_model_load_memory=80.0,
             )
             self.assertIsNone(envs.SGLANG_PP_LAYER_PARTITION.get())
+
+    def test_weight_cache_is_rejected_before_measuring(self):
+        for mode in ("daemon", "client"):
+            with (
+                self.subTest(mode=mode),
+                envs.SGLANG_PP_LAYER_PARTITION.override(None),
+                patch.object(ppa, "resolve") as resolve,
+                self.assertRaisesRegex(
+                    RuntimeError, "rank 0: .*weight-cache-mode.*default split"
+                ),
+            ):
+                self._run("1.0,1.3", weight_cache_mode=mode)
+            resolve.assert_not_called()
+
+    def test_proxy_tokens_use_the_prefill_limit_and_keep_headroom_binding(self):
+        m = ppa.PPPartitionCostModel(proxy_bytes_per_token=[0.0] + [1e6] * 7 + [0.0])
+        with (
+            tempfile.NamedTemporaryFile() as f,
+            envs.SGLANG_PP_LAYER_PARTITION.override(None),
+        ):
+            f.write(msgspec.json.encode(m))
+            f.flush()
+            for chunked, maximum in ((8192, 16384), (-1, 8192)):
+                with (
+                    self.subTest(chunked=chunked),
+                    self.assertRaisesRegex(RuntimeError, "the activation headroom"),
+                ):
+                    self._run(
+                        "1.0,1.3",
+                        cost_model=f.name,
+                        pre_model_load_memory=5.0,
+                        chunked_prefill_size=chunked,
+                        max_prefill_tokens=maximum,
+                    )
+            for chunked, maximum in ((1, 8192), (-1, 1)):
+                with (
+                    self.subTest(chunked=chunked, maximum=maximum),
+                    envs.SGLANG_PP_LAYER_PARTITION.override(None),
+                ):
+                    self.assertEqual(
+                        self._run(
+                            "1.0,1.3", cost_model=f.name, pre_model_load_memory=5.0,
+                            chunked_prefill_size=chunked, max_prefill_tokens=maximum,
+                        ),
+                        ("5,3", (0, 5)),
+                    )
+            # An explicit cost-model token count takes precedence over both limits.
+            f.seek(0)
+            f.truncate()
+            f.write(msgspec.json.encode(msgspec.structs.replace(m, proxy_tokens=1)))
+            f.flush()
+            self.assertEqual(
+                self._run(
+                    "1.0,1.3", cost_model=f.name, pre_model_load_memory=5.0,
+                    chunked_prefill_size=-1, max_prefill_tokens=0,
+                ),
+                ("5,3", (0, 5)),
+            )
+
+    def test_proxy_model_without_a_positive_token_count_fails_before_measuring(self):
+        m = ppa.PPPartitionCostModel(proxy_bytes_per_token=[0.0] * 9)
+        with (
+            tempfile.NamedTemporaryFile() as f,
+            envs.SGLANG_PP_LAYER_PARTITION.override(None),
+        ):
+            f.write(msgspec.json.encode(m))
+            f.flush()
+            for maximum in (None, 0, -1):
+                with (
+                    self.subTest(max_prefill_tokens=maximum),
+                    patch.object(ppa, "resolve") as resolve,
+                    self.assertRaisesRegex(
+                        RuntimeError, "proxy_bytes_per_token requires positive"
+                    ),
+                ):
+                    self._run(
+                        "1.0,1.3", cost_model=f.name,
+                        chunked_prefill_size=-1, max_prefill_tokens=maximum,
+                    )
+                resolve.assert_not_called()
 
 
 if __name__ == "__main__":
