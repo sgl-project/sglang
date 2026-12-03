@@ -1,0 +1,191 @@
+import unittest
+from types import SimpleNamespace
+from unittest.mock import Mock, patch
+
+from sglang.srt.arg_groups import overrides
+from sglang.srt.mem_cache.kv_cache_configurator import KVCacheConfigurator
+from sglang.srt.model_executor.cuda_graph_config import (
+    Backend,
+    CudaGraphConfig,
+    PhaseConfig,
+)
+from sglang.srt.model_executor.model_runner_components import kv_pool_runtime
+from sglang.srt.model_executor.pool_configurator import MemoryPoolConfig
+from sglang.srt.runtime_context import get_context, get_parallel
+from sglang.test.ci.ci_register import register_cpu_ci
+from sglang.test.test_utils import CustomTestCase
+
+register_cpu_ci(est_time=10, stage="base-a", runner_config="cpu")
+
+_GIB = 1 << 30
+_FREE_GB = 20
+_MM_GB = 1
+_BACKED_GB = 2
+_ACTIVATION_RESERVE_GB = 8
+
+
+class TestPostCaptureHeadroom(CustomTestCase):
+    """Headroom kept free by compute_post_capture_kv_resize."""
+
+    def _budget(
+        self,
+        *,
+        explicit_fraction=None,
+        transient_gb=0,
+        mamba=False,
+        prefill_backend=Backend.BREAKABLE,
+        eager_gap=False,
+        unreplayable=(),
+    ):
+        config = MemoryPoolConfig(max_total_num_tokens=1024)
+        pool = Mock(post_capture_backed_bytes=_BACKED_GB * _GIB, dtype="bfloat16")
+        raw = {"mem_fraction_static": explicit_fraction}
+        runner = SimpleNamespace(
+            token_to_kv_pool=pool,
+            device="cuda",
+            gpu_id=0,
+            pre_model_load_memory=32,
+            mem_fraction_static=explicit_fraction or 0.99,
+            server_args=SimpleNamespace(_raw_input=raw),
+            post_capture_transient_bytes=int(transient_gb * _GIB),
+            post_capture_unreplayable_shapes=list(unreplayable),
+            max_running_requests=16 if eager_gap else None,
+            model_config=SimpleNamespace(is_multimodal=False),
+            sampling_prewarm_result=SimpleNamespace(sampling_headroom_bytes=0),
+            canary_manager=None,
+            kv_cache_configurator=Mock(),
+            max_total_num_tokens=1_000_000,
+            token_to_kv_pool_allocator=Mock(),
+            req_to_token_pool=Mock(),
+        )
+        runner.kv_cache_configurator.config_from_budget.return_value = config
+        runner.kv_cache_configurator.resolve_max_num_reqs.return_value = 16
+        with (
+            get_context().override_server_args(
+                disaggregation_mode="null",
+                cuda_graph_config=CudaGraphConfig(
+                    decode=PhaseConfig(backend=Backend.FULL, max_bs=8),
+                    prefill=PhaseConfig(backend=prefill_backend, max_bs=16384),
+                ),
+            ),
+            patch.object(kv_pool_runtime.torch.cuda, "synchronize"),
+            get_parallel().override(
+                world_group=SimpleNamespace(world_size=1, cpu_group=None)
+            ),
+            patch.object(
+                kv_pool_runtime, "get_available_gpu_memory", return_value=_FREE_GB
+            ),
+            patch.object(
+                kv_pool_runtime,
+                "mambaish_config",
+                return_value=object() if mamba else None,
+            ),
+            patch.object(
+                kv_pool_runtime, "get_device_memory_capacity", return_value=32
+            ),
+            patch.object(
+                kv_pool_runtime,
+                "pre_capture_activation_reserve_mb",
+                return_value=_ACTIVATION_RESERVE_GB * 1024,
+            ),
+            patch.object(
+                kv_pool_runtime, "graph_pool_borrow_enabled", return_value=True
+            ),
+            patch.object(
+                kv_pool_runtime, "mm_runtime_reservation_gb", return_value=_MM_GB
+            ),
+        ):
+            kv_pool_runtime.compute_post_capture_kv_resize(runner)
+        args, _ = runner.kv_cache_configurator.config_from_budget.call_args
+        return args[0]
+
+    def _expected(self, headroom_gb):
+        return int((_FREE_GB - headroom_gb - _MM_GB) * _GIB) + _BACKED_GB * _GIB
+
+    def test_measured_transient_plus_fixed_margin(self):
+        for transient_gb in (0, 1.5):
+            with self.subTest(transient_gb=transient_gb):
+                self.assertEqual(
+                    self._budget(transient_gb=transient_gb),
+                    self._expected(
+                        transient_gb + kv_pool_runtime.POST_CAPTURE_FIXED_MARGIN_GB
+                    ),
+                )
+
+    def test_explicit_fraction_keeps_its_headroom(self):
+        self.assertEqual(
+            self._budget(explicit_fraction=0.875, transient_gb=1.5),
+            self._expected(32 * (1 - 0.875)),
+        )
+
+    def test_hybrid_linear_breakable_prefill_uses_measured_headroom(self):
+        self.assertEqual(
+            self._budget(mamba=True, transient_gb=1),
+            self._expected(1 + kv_pool_runtime.POST_CAPTURE_FIXED_MARGIN_GB),
+        )
+
+    def test_hybrid_linear_full_prefill_keeps_activation_reserve(self):
+        self.assertEqual(
+            self._budget(mamba=True, prefill_backend=Backend.FULL, transient_gb=1),
+            self._expected(_ACTIVATION_RESERVE_GB),
+        )
+
+    def test_unreplayable_worst_shape_keeps_activation_reserve(self):
+        for shape in (("prefill", 16384), ("decode", 512)):
+            with self.subTest(shape=shape):
+                self.assertEqual(
+                    self._budget(transient_gb=1, unreplayable=(shape,)),
+                    self._expected(_ACTIVATION_RESERVE_GB),
+                )
+
+    def test_eager_decode_gap_keeps_activation_reserve(self):
+        self.assertEqual(
+            self._budget(eager_gap=True, transient_gb=1),
+            self._expected(_ACTIVATION_RESERVE_GB),
+        )
+
+
+class TestPostCaptureDecisionRecord(CustomTestCase):
+    def test_recorded_decision_must_match_runtime(self):
+        server_args = SimpleNamespace()
+        for recorded in (True, False):
+            overrides.record_post_capture_kv_sizing_plan(server_args, recorded)
+            with self.subTest(recorded=recorded):
+                with patch.object(
+                    overrides, "post_capture_kv_sizing_planned", return_value=recorded
+                ):
+                    self.assertEqual(
+                        overrides.post_capture_kv_sizing_plan(server_args), recorded
+                    )
+                with patch.object(
+                    overrides,
+                    "post_capture_kv_sizing_planned",
+                    return_value=not recorded,
+                ):
+                    with self.assertRaises(RuntimeError):
+                        overrides.post_capture_kv_sizing_plan(server_args)
+
+
+class TestDecodeGraphRunningCap(CustomTestCase):
+    def _cap(self, *, active=True, mode="null", backend=Backend.FULL, max_bs=512):
+        configurator = SimpleNamespace(post_capture_kv_active=active)
+        with get_context().override_server_args(
+            disaggregation_mode=mode,
+            cuda_graph_config=CudaGraphConfig(
+                decode=PhaseConfig(backend=backend, max_bs=max_bs)
+            ),
+        ):
+            return KVCacheConfigurator._post_capture_decode_graph_max_bs(configurator)
+
+    def test_cap_is_the_decode_graph_max_bs(self):
+        self.assertEqual(self._cap(), 512)
+        self.assertEqual(self._cap(mode="decode", max_bs=128), 128)
+
+    def test_no_cap_without_a_decode_graph_to_cover(self):
+        self.assertIsNone(self._cap(active=False))
+        self.assertIsNone(self._cap(mode="prefill"))
+        self.assertIsNone(self._cap(backend=Backend.DISABLED))
+
+
+if __name__ == "__main__":
+    unittest.main()
