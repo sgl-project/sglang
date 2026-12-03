@@ -1,4 +1,3 @@
-import logging
 from abc import ABC, abstractmethod
 from inspect import Parameter, signature
 from typing import Any, Optional, Tuple
@@ -12,8 +11,6 @@ from sglang.srt.distributed.communication_op import (
 from sglang.srt.hardware_backend.npu.utils import is_npu_arch35
 from sglang.srt.runtime_context import get_parallel
 from sglang.srt.utils.device import is_npu
-
-logger = logging.getLogger(__name__)
 
 if is_npu():
     from sgl_kernel_npu.operators import activation as npu_activation_ops
@@ -148,18 +145,6 @@ class NPUSwigluDeepEPKernel(BaseActivation):
             assert need_quant and not self._use_oai
         if swiglu_limit is not None and not fused_limit:
             if is_npu_arch35():
-                return
-            try:
-                from sgl_kernel_npu.operators.utils.cann import detect_cann_version
-
-                cann_version = detect_cann_version()
-            except (ImportError, RuntimeError, OSError, UnicodeError) as exc:
-                logger.warning_once(
-                    "Fused clipped SwiGLU disabled: CANN version detection failed: %s",
-                    str(exc),
-                )
-                return
-            if not cann_version.startswith("9.2."):
                 return
 
             from sgl_kernel_npu.operators.activation import swiglu_quant
