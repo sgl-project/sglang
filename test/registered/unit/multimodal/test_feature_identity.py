@@ -93,7 +93,7 @@ def _prompt(*parts):
     return ids, items
 
 
-def _mm_req(ids, items, cache_salt="tenant", page_size=16, causal=True, **kwargs):
+def _mm_req(ids, items, cache_salt="tenant", causal=True, **kwargs):
     req = Req(
         rid="r",
         origin_input_text=None,
@@ -104,21 +104,29 @@ def _mm_req(ids, items, cache_salt="tenant", page_size=16, causal=True, **kwargs
     )
     if items:
         req.extend_image_inputs(
-            MultimodalInputs(mm_items=items, has_causal_image_positions=causal),
-            raw_cache_page_size=page_size,
+            MultimodalInputs(mm_items=items, has_causal_image_positions=causal)
         )
     return req
 
 
+# "eagle" keys the tree by token bigrams, as EAGLE, EAGLE3 and frozen-KV MTP do.
+_RADIX_KINDS = {
+    "radix": RadixCache,
+    "eagle": RadixCache,
+    "subclass": type("StorageRadixCache", (RadixCache,), {}),
+}
+
+
 def _prefix_cache(kind, page_size):
-    """(insert, match_prefix) of the legacy radix cache or a unified tree core."""
-    if kind == "radix":
-        cache = RadixCache(
+    """(insert, match_prefix) of a legacy radix cache or a unified tree core."""
+    if kind in _RADIX_KINDS:
+        cache = _RADIX_KINDS[kind](
             CacheInitParams(
                 disable=False,
                 req_to_token_pool=None,
                 token_to_kv_pool_allocator=None,
                 page_size=page_size,
+                is_eagle=kind == "eagle",
             )
         )
         return cache.insert, cache.match_prefix
@@ -350,7 +358,7 @@ class TestFeatureIdentity(CustomTestCase):
                     sampling_params=SamplingParams(),
                     cache_salt=user_salt,
                 )
-                req.extend_image_inputs(mm_inputs, raw_cache_page_size=16)
+                req.extend_image_inputs(mm_inputs)
                 if force_namespace:
                     self.assertNotEqual(req.cache_salt, user_salt)
                 else:
@@ -394,8 +402,8 @@ class TestFeatureIdentity(CustomTestCase):
         """Requests must reuse the KV of every leading token whose input is equal.
 
         Text before different media, and the earlier turns of a session that
-        appends media, stay cached; a hit never reaches the first page of a span
-        whose media differ.
+        appends media, stay cached at every page size and span alignment; a hit
+        never reaches past the first token of a span whose media differ.
         """
         sys, a, b, c = [1] * 32, _media(1.0), _media(2.0), _media(3.0)
         clip = _media(4.0, Modality.AUDIO)
@@ -420,26 +428,31 @@ class TestFeatureIdentity(CustomTestCase):
             (weak1, weak2, "tenant", whole),
             (weak1, weak3, "tenant", 0),
         )
-        grid = itertools.product(("radix", "python", "rust"), (1, 16), enumerate(cases))
+        # Spans starting in the last three tokens of a 16- and a 64-token page.
+        for text_len in (61, 62, 63):
+            tail = [[1] * text_len, (a, [32]), [2] * 20]
+            cases += (
+                (tail, [*tail, (b, [32]), [3] * 20], "tenant", whole),
+                (tail, [[1] * text_len, (b, [32])], "tenant", text_len),
+            )
+        kinds = ("radix", "eagle", "subclass", "python", "rust")
+        grid = itertools.product(kinds, (1, 16, 64), enumerate(cases))
         for kind, page_size, (index, case) in grid:
             cached, incoming, cached_salt, reused = case
             with self.subTest(kind=kind, page=page_size, case=index):
                 insert, match_prefix = _prefix_cache(kind, page_size)
                 keys = []
                 for parts, salt in ((cached, cached_salt), (incoming, "tenant")):
-                    req = _mm_req(
-                        *_prompt(*parts), cache_salt=salt, page_size=page_size
-                    )
+                    req = _mm_req(*_prompt(*parts), cache_salt=salt)
                     keys.append(
                         RadixKey(req.origin_input_ids, cache_salt=req.cache_salt)
                     )
                 if reused is whole:
                     reused = len(keys[0])
-                if page_size == 1:
-                    # Each pair above differs in media or caller salt. A one-word
-                    # cache node cannot prove a four-word identity.
-                    reused = 0
-                cached_len = len(keys[0]) // page_size * page_size
+                # N raw tokens form N - 1 bigrams.
+                unit_loss = 1 if kind == "eagle" else 0
+                reused = max(reused - unit_loss, 0)
+                cached_len = (len(keys[0]) - unit_loss) // page_size * page_size
                 insert(InsertParams(key=keys[0], value=torch.arange(cached_len)))
                 self.assertEqual(
                     match_prefix(MatchPrefixParams(key=keys[1])).device_prefix_len,
@@ -474,7 +487,7 @@ class TestFeatureIdentity(CustomTestCase):
             "repeated": (_prompt(text, (a, [8]), (a, [8])), None),
             "rows": (_prompt(text, (a, [4, 4, 4]), text), None),
             "mixed": (_prompt(text, (a, [8]), (clip, [4]), [5, 6], (b, [8])), None),
-            "mixed_page_edge": (_prompt(text, (a, [8]), (clip, [4]), (b, [8])), 3),
+            "page_tail": (_prompt(text[:13], (a, [8]), (clip, [4]), (b, [8])), None),
             "one_token": (_prompt(text, (a, [8]), text, (b, [1])), 2),
             "short": (_prompt(text, (a, [8]), text, (b, [3])), 2),
             "narrow_row": (_prompt(text, (a, [8]), text, (b, [4, 2])), 2),
@@ -488,18 +501,21 @@ class TestFeatureIdentity(CustomTestCase):
             "truncated": (edited(bound_ids[: b_start + 6]), 2),
             "unowned_sentinel": (edited(bound_ids + [a.pad_value]), 2),
             "sentinel_without_media": ((bound_ids, []), 0),
-            "preprocessed_before_bound": (
+            "preprocessed": (
                 (
                     bound_ids,
                     [
-                        msgspec.structs.replace(
-                            bound_items[0],
-                            format=MultimodalInputFormat.PROCESSOR_OUTPUT,
-                        ),
-                        bound_items[1],
+                        msgspec.structs.replace(item, format=input_format)
+                        for item, input_format in zip(
+                            bound_items,
+                            (
+                                MultimodalInputFormat.PROCESSOR_OUTPUT,
+                                MultimodalInputFormat.PRECOMPUTED_EMBEDDING,
+                            ),
+                        )
                     ],
                 ),
-                2,
+                None,
             ),
         }
         for name, ((ids, items), num_named) in cases.items():
@@ -544,26 +560,19 @@ class TestFeatureIdentity(CustomTestCase):
                 )
                 self.assertEqual(req.cache_salt, salt)
 
-    def test_raw_sharing_requires_causal_positions_and_a_complete_first_page(self):
+    def test_sharing_requires_causal_positions_and_a_token_only_prompt(self):
         a, b = _media(1.0), _media(2.0)
-        for start, page, causal, kwargs, share in (
-            (12, 16, True, {}, True),  # last valid start
-            (13, 16, True, {}, False),
-            (15, 16, True, {}, False),
-            (16, 1, True, {}, False),
-            (16, 0, True, {}, False),
-            (16, 16, False, {}, False),
-            (16, 16, True, {"session_id": "s"}, False),
-            (16, 16, True, {"input_embeds": []}, False),
-            (16, 16, True, {"positional_embed_overrides": object()}, False),
+        for causal, kwargs, share in (
+            (True, {}, True),
+            (False, {}, False),
+            (True, {"session_id": "s"}, False),
+            (True, {"input_embeds": []}, False),
+            (True, {"positional_embed_overrides": object()}, False),
         ):
-            with self.subTest(
-                start=start, page=page, causal=causal, flags=list(kwargs)
-            ):
+            with self.subTest(causal=causal, flags=list(kwargs)):
                 reqs = [
                     _mm_req(
-                        *_prompt([2] * start, (img, [16]), [3] * 16),
-                        page_size=page,
+                        *_prompt([2] * 15, (img, [16]), [3] * 16),
                         causal=causal,
                         **kwargs,
                     )

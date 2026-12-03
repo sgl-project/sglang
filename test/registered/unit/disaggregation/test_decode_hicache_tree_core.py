@@ -117,10 +117,7 @@ class TestDecodeHiCacheTreeCore(CustomTestCase):
                 ids.extend([8] * page)
                 items.append(item)
             req = Req("mm", None, ids, SamplingParams(), cache_salt=salt)
-            req.extend_image_inputs(
-                MultimodalInputs(mm_items=items, has_causal_image_positions=True),
-                raw_cache_page_size=page,
-            )
+            req.extend_image_inputs(MultimodalInputs(mm_items=items))
             return req
 
         def storage_keys(req):

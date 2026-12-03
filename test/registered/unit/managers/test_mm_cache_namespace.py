@@ -1,23 +1,19 @@
 import itertools
 import unittest
 from array import array
-from types import SimpleNamespace
 from unittest.mock import patch
 
 import torch
 
 from sglang.srt.managers.req import Req
 from sglang.srt.managers.req_types import MultimodalDataItem, MultimodalInputs
-from sglang.srt.managers.scheduler import Scheduler
 from sglang.srt.mem_cache.base_prefix_cache import InsertParams
 from sglang.srt.mem_cache.common import match_kv_cache
-from sglang.srt.mem_cache.radix_cache import RadixCache, RadixKey
+from sglang.srt.mem_cache.radix_cache import RadixKey
 from sglang.srt.mem_cache.unified_cache.component_type import ComponentType
-from sglang.srt.mem_cache.unified_radix_cache import UnifiedRadixCache
 from sglang.srt.multimodal.cache.digest import structured_digest
 from sglang.srt.multimodal.modality import Modality
 from sglang.srt.sampling.sampling_params import SamplingParams
-from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.kits.unified_radix_cache.config import CacheConfig
 from sglang.test.kits.unified_radix_cache.fixtures import build_fixture
@@ -37,7 +33,7 @@ def _image(value, start, size):
     return item
 
 
-def _request(items, length=48, salt="team-a", page_size=16, raw=False):
+def _request(items, length=48, salt="team-a", page_size=16):
     ids = array("q", [11]) * length
     for item in items:
         for start, end in item.offsets:
@@ -45,43 +41,12 @@ def _request(items, length=48, salt="team-a", page_size=16, raw=False):
     req = Req("r", None, ids, SamplingParams(), cache_salt=salt)
     if items:
         req.extend_image_inputs(
-            MultimodalInputs(mm_items=items),
-            **{"raw_cache_page_size" if raw else "cache_page_size": page_size},
+            MultimodalInputs(mm_items=items), cache_page_size=page_size
         )
     return req
 
 
 class TestMediaCacheNamespace(UnifiedRadixCacheFixtures, CustomTestCase):
-    def test_raw_page_size_opts_out_only_bigram_keys_and_unaligned_pages(self):
-        radix = RadixCache.__new__(RadixCache)
-        radix.page_size = 512
-        unified = UnifiedRadixCache.__new__(UnifiedRadixCache)
-        unified.tree_core = SimpleNamespace(page_size=512)
-        sched = SimpleNamespace(
-            model_config=SimpleNamespace(is_multimodal=True),
-            page_size=64,
-            logical_page_size=512,
-        )
-        algos = SpeculativeAlgorithm
-        for tree, algo, logical, expected in (
-            (radix, algos.NONE, 512, 64),
-            (unified, algos.NONE, 512, 64),
-            (radix, algos.DFLASH, 512, 64),
-            (unified, algos.DSPARK, 512, 64),
-            (unified, algos.NGRAM, 512, 64),
-            (unified, algos.STANDALONE, 512, 64),
-            (radix, algos.EAGLE, 512, 0),
-            (unified, algos.EAGLE3, 512, 0),
-            (unified, algos.FROZEN_KV_MTP, 512, 0),
-            (radix, algos.DFLASH, 100, 0),
-        ):
-            with self.subTest(tree=type(tree).__name__, algo=algo, logical=logical):
-                tree.disable = False
-                tree.logical_page_size = logical
-                sched.tree_cache = tree
-                sched.spec_algorithm = algo
-                self.assertEqual(Scheduler._mm_raw_cache_page_size(sched), expected)
-
     def assert_full_namespace(self, req):
         expected = structured_digest(
             (
@@ -98,18 +63,24 @@ class TestMediaCacheNamespace(UnifiedRadixCacheFixtures, CustomTestCase):
 
     def test_page_must_cover_entire_proof(self):
         # A lookup ending on the first touched page must have seen the complete identity.
-        for start, size, page, eligible in (
-            (11, 5, 16, True),  # last possible start in the page
-            (12, 16, 16, False),  # long enough, but crosses the page boundary
-            (16, 4, 16, False),  # page fits; span does not
-            (16, 0, 16, False),  # empty range is not a proof
-            (16, 16, 4, False),
-            (16, 16, 0, False),  # page geometry unknown
+        # Without a proof the request keeps its model IDs: a span holding the
+        # four-word sentinel cycle shares under the caller salt, any other is named.
+        for start, size, page, eligible, named in (
+            (11, 5, 16, True, False),  # last possible start in the page
+            (12, 16, 16, False, False),  # long enough, but crosses the page boundary
+            (16, 4, 16, False, False),  # page fits; span does not
+            (16, 0, 16, False, True),  # empty range is not a proof
+            (16, 16, 4, False, False),
+            (16, 16, 0, False, False),  # page geometry unknown
         ):
             with self.subTest(start=start, size=size, page=page):
                 req = _request([_image(1, start, size)], page_size=page)
                 if not eligible:
-                    self.assert_full_namespace(req)
+                    if named:
+                        self.assert_full_namespace(req)
+                    else:
+                        self.assertIsNone(req.mm_cache_proof)
+                        self.assertEqual(req.cache_salt, "team-a")
                     continue
                 self.assertIsNotNone(req.mm_cache_proof)
                 original = req.origin_input_ids[:]
@@ -221,7 +192,7 @@ class TestMediaCacheNamespace(UnifiedRadixCacheFixtures, CustomTestCase):
                 cache, allocator, pool = build_fixture(
                     self.cfg, tree_core_backend=backend
                 )
-            first = _request([_image(1, 16, 16)], raw=True)
+            first = _request([_image(1, 16, 16)], page_size=0)
             self._insert(
                 cache,
                 allocator,
@@ -235,7 +206,7 @@ class TestMediaCacheNamespace(UnifiedRadixCacheFixtures, CustomTestCase):
                 ("other salt", [_image(1, 16, 16)], "team-b", 0),
             ):
                 with self.subTest(backend=backend, tree=components[-1], case=label):
-                    req = _request(items, length=80, salt=salt, raw=True)
+                    req = _request(items, length=80, salt=salt, page_size=0)
                     self.assertEqual(
                         match_kv_cache(req, cache).device_prefix_len, expected
                     )

@@ -895,9 +895,7 @@ class Req(ReqDllmMixin):
             )
         self.spec_cap_lens_histogram[cap_len] += 1
 
-    def extend_image_inputs(
-        self, image_inputs, *, cache_page_size: int = 0, raw_cache_page_size: int = 0
-    ):
+    def extend_image_inputs(self, image_inputs, *, cache_page_size: int = 0):
         if self.mm_token_counts_ready:
             image_tokens, audio_tokens, video_tokens = (
                 image_inputs.compute_mm_token_counts()
@@ -911,9 +909,7 @@ class Req(ReqDllmMixin):
             self.multimodal_inputs = image_inputs
         else:
             self.multimodal_inputs.merge(image_inputs)
-        self.bind_multimodal_cache_namespace(
-            cache_page_size=cache_page_size, raw_cache_page_size=raw_cache_page_size
-        )
+        self.bind_multimodal_cache_namespace(cache_page_size=cache_page_size)
 
     def cache_key_token_ids(self, token_ids: array) -> array:
         """Project an absolute prefix for KV matching; never change model inputs."""
@@ -921,9 +917,7 @@ class Req(ReqDllmMixin):
             return token_ids
         return self.mm_cache_proof.apply(token_ids)
 
-    def bind_multimodal_cache_namespace(
-        self, *, cache_page_size: int = 0, raw_cache_page_size: int = 0
-    ) -> None:
+    def bind_multimodal_cache_namespace(self, *, cache_page_size: int = 0) -> None:
         """Use a shared root only when the first media page proves its identity."""
         self.mm_cache_proof = None
         items = self.multimodal_inputs.mm_items if self.multimodal_inputs else []
@@ -933,6 +927,7 @@ class Req(ReqDllmMixin):
             or self.session_id is not None
             or self.input_embeds is not None
             or self.positional_embed_overrides is not None
+            or not self.multimodal_inputs.has_causal_image_positions
         ):
             identities = tuple(item.cache_key for item in items)
         else:
@@ -946,15 +941,7 @@ class Req(ReqDllmMixin):
                     )
                     return
             identities = media_kv_namespace_identities(
-                input_ids=self.origin_input_ids,
-                mm_items=items,
-                page_size=(
-                    raw_cache_page_size
-                    if items
-                    and not cache_page_size
-                    and self.multimodal_inputs.has_causal_image_positions
-                    else 0
-                ),
+                input_ids=self.origin_input_ids, mm_items=items
             )
         if identities is None:
             salt = self._user_cache_salt

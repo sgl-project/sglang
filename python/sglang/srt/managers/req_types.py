@@ -374,9 +374,7 @@ class MultimodalDataItem(msgspec.Struct, kw_only=True, dict=True, array_like=Tru
         return min(requested_count, proxy_count)
 
 
-def _padding_binds_item(
-    *, ids: np.ndarray, item: MultimodalDataItem, page_size: int
-) -> bool:
+def _padding_binds_item(*, ids: np.ndarray, item: MultimodalDataItem) -> bool:
     if not isinstance(item.identity, bytes) or len(item.identity) != 32:
         return False
     # Recomputed from the identity, so scalar or overridden padding never binds.
@@ -384,9 +382,7 @@ def _padding_binds_item(
     for start, end in item.offsets:
         length = end - start + 1
         # A shorter span holds less than the full 248-bit sentinel cycle.
-        # Both insertion and lookup can split at the first page boundary.
-        # Checking four words at bind time alone does not protect that page.
-        if length < cycle.size or start % page_size + cycle.size > page_size:
+        if length < cycle.size:
             return False
         tail_len = length % cycle.size
         tail = ids[end + 1 - tail_len : end + 1]
@@ -400,7 +396,6 @@ def media_kv_namespace_identities(
     *,
     input_ids: Optional[Sequence[int]],
     mm_items: Sequence[MultimodalDataItem],
-    page_size: int,
 ) -> Optional[Tuple[bytes, ...]]:
     """Identities the KV namespace must name because the padded prompt does not.
 
@@ -423,17 +418,11 @@ def media_kv_namespace_identities(
         has_sentinel = ids.size > 0 and int(ids.max()) >= MM_PAD_SHIFT_VALUE
         return () if has_sentinel else None
 
-    if page_size < 4:
-        return all_identities
     # Reject malformed, overlapping and reordered spans before slicing the
     # actual prompt. Even two identical items must not own the same sentinel.
     cursor = 0
     unowned = ids >= MM_PAD_SHIFT_VALUE
     for item in mm_items:
-        # A caller-supplied processor output or embedding may carry positions
-        # for the whole prompt, so one such item unbinds every span.
-        if item.format != MultimodalInputFormat.NORMAL:
-            return all_identities
         if not isinstance(item.offsets, (tuple, list)) or not item.offsets:
             return all_identities
         for offset in item.offsets:
@@ -453,7 +442,7 @@ def media_kv_namespace_identities(
 
     num_leading = len(mm_items)
     for item in reversed(mm_items):
-        if not _padding_binds_item(ids=ids, item=item, page_size=page_size):
+        if not _padding_binds_item(ids=ids, item=item):
             break
         num_leading -= 1
     return all_identities[:num_leading] or None
@@ -501,9 +490,9 @@ class MultimodalProcessorOutput(
     # for transformers-compatibility
     token_type_ids: Optional[torch.Tensor] = None
 
-    # Appending raw media leaves earlier model inputs, positions and attention
-    # unchanged. A processor clears it for cross-attention to a request-wide
-    # encoder state, and for caller-supplied positions or embeddings.
+    # Appending media leaves earlier model inputs, positions and attention
+    # unchanged. A processor clears it when the model cross-attends to a
+    # request-wide encoder state.
     has_causal_image_positions: bool = True
 
     # A ClassVar, so it never goes on the wire. A processor's subclass sets it to

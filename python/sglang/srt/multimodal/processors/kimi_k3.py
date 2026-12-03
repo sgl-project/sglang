@@ -842,9 +842,6 @@ class KimiK3ImageProcessor(
             input_ids=input_ids.tolist(),
             mm_items=mm_items,
             im_token_id=self.mm_tokens.image_token_id,
-            has_causal_image_positions=not any(
-                self._is_preprocessed_input(image) for image in image_data or []
-            ),
         )
 
     def kimi_content_config_digest(self, media) -> str:

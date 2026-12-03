@@ -1121,10 +1121,6 @@ class QwenVLImageProcessor(MediaArtifactCacheMixin, SGLangBaseProcessor):
         )
 
         mrope_result = self._get_precomputed_mrope_from_output(ret)
-        # Caller-supplied positions are not derived from the prompt tokens.
-        has_causal_image_positions = mrope_result is None and not any(
-            self._is_preprocessed_input(item) for item in image_data or []
-        )
         if mrope_result is None:
             if (
                 video_grid_thw is None
@@ -1183,7 +1179,6 @@ class QwenVLImageProcessor(MediaArtifactCacheMixin, SGLangBaseProcessor):
             audio_token_id=self.mm_tokens.audio_token_id,
             mrope_positions=mrope_positions,
             mrope_position_delta=mrope_position_delta,
-            has_causal_image_positions=has_causal_image_positions,
         )
 
     async def process_mm_data_async(

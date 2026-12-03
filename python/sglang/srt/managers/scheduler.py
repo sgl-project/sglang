@@ -694,7 +694,6 @@ class Scheduler(
         self.disable_radix_cache = result.disable_radix_cache
         self.tree_cache = result.tree_cache
         self.mm_prefix_page_size = self._mm_cache_proof_page_size()
-        self.mm_raw_prefix_page_size = self._mm_raw_cache_page_size()
         if self.enable_hierarchical_cache:
             cache_controller = self.tree_cache.cache_controller
             if cache_controller is not None:
@@ -3380,34 +3379,6 @@ class Scheduler(
             raise _MultimodalInputProcessingError(result.error)
         return result.inputs
 
-    def _mm_raw_cache_page_size(self) -> int:
-        """Smallest verified match/insert unit for unmodified prompt token IDs."""
-        from sglang.srt.mem_cache.radix_cache import RadixCache
-
-        tree = self.tree_cache
-        if (
-            not self.model_config.is_multimodal
-            or type(tree) not in (RadixCache, UnifiedRadixCache)
-            or tree.disable
-            or self.page_size < 4
-            # DCP may group physical pages into a larger logical radix page.
-            # Prove the cycle against the *smallest* aligned unit, including
-            # the case where a storage reader is using a physical page.
-            or any(
-                size < self.page_size or size % self.page_size
-                for size in (
-                    tree.page_size,
-                    tree.logical_page_size,
-                    self.logical_page_size,
-                )
-            )
-            # The EAGLE family keys the tree by token bigrams; every other
-            # algorithm keys it by the target's token IDs.
-            or self.spec_algorithm.is_eagle()
-        ):
-            return 0
-        return self.page_size
-
     def _mm_cache_proof_page_size(self) -> int:
         """Only opt in where both reads and writes use the same local whole-page key."""
         if (
@@ -3886,7 +3857,6 @@ class Scheduler(
                     if image_inputs.has_causal_image_positions
                     else 0
                 ),
-                raw_cache_page_size=self.mm_raw_prefix_page_size,
             )
             # the request now owns cleanup, including rejection after padding
             mm_cleanup.pop_all()
