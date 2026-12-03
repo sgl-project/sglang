@@ -15,6 +15,7 @@ import torch
 
 from sglang.srt.layers.quantization import marlin_utils_fp4
 from sglang.srt.layers.quantization.minimax_m3_nvfp4 import MiniMaxM3Nvfp4MoE
+from sglang.srt.model_loader.weight_utils import initialize_dummy_weights
 from sglang.test.test_utils import CustomTestCase
 
 
@@ -79,6 +80,20 @@ class TestMiniMaxM3Nvfp4MarlinScales(CustomTestCase):
                     self.assertEqual(after.keys(), before.keys())
                     for name, value in before.items():
                         self.assertTrue(torch.equal(after[name], value), name)
+
+    def test_dummy_loaded_padded_shard_reaches_weight_prep(self):
+        """--load-format dummy sets NVFP4 global weight scales to ones, so a
+        dummy-loaded padded shard is not refused for unequal gate and up scales."""
+        scheme = object.__new__(MiniMaxM3Nvfp4MoE)
+        layer = _layer(96, 1.0, 4.0)
+        initialize_dummy_weights(layer)
+        with mock.patch.object(
+            marlin_utils_fp4,
+            "prepare_moe_nvfp4_layer_for_marlin",
+            side_effect=_ReachedWeightPrep,
+        ):
+            with self.assertRaises(_ReachedWeightPrep):
+                scheme._process_marlin_weights(layer)
 
 
 if __name__ == "__main__":

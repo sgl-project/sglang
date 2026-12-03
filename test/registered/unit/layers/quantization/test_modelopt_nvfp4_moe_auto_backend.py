@@ -416,7 +416,10 @@ class TestNvFp4MoeAutoBackend(CustomTestCase):
                     explicitly_set=explicitly_set,
                 )
                 for param in layer.parameters():
-                    param.data.copy_(torch.arange(param.numel()).view(param.shape))
+                    # Below 448, the largest finite E4M3FN scale.
+                    param.data.copy_(
+                        (torch.arange(param.numel()) % 256).view(param.shape)
+                    )
                 layer.w13_weight_scale_2.data.fill_(0.5)
                 if unequal:
                     layer.w13_weight_scale_2.data[2, 1] = 0.25
@@ -467,7 +470,10 @@ class TestNvFp4MoeAutoBackend(CustomTestCase):
                 )
                 self.assertTrue(method.get_moe_runner_backend(None).is_marlin())
                 for param in layer.parameters():
-                    param.data.copy_(torch.arange(param.numel()).view(param.shape))
+                    # Below 448, the largest finite E4M3FN scale.
+                    param.data.copy_(
+                        (torch.arange(param.numel()) % 256).view(param.shape)
+                    )
                 layer.w13_weight_scale_2.data.fill_(w1)
                 if is_gated:
                     layer.w13_weight_scale_2.data[2, 1] = w3
