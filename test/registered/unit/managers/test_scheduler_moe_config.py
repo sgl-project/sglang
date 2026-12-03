@@ -4,6 +4,7 @@ from sglang.test.ci.ci_register import register_cpu_ci
 
 register_cpu_ci(est_time=10, suite="base-a-test-cpu")
 
+
 import json
 import os
 import tempfile
@@ -18,6 +19,7 @@ from sglang.srt.layers.moe.utils import (
     draft_model_build_scope,
     get_moe_runner_backend,
     is_moe_runner_backend_explicit,
+    speculative_moe_a2a_backend_context,
     speculative_moe_backend_context,
 )
 from sglang.srt.managers import scheduler as scheduler_module
@@ -26,6 +28,13 @@ from sglang.srt.runtime_context import publish, reset_context
 from sglang.srt.server_args import ServerArgs
 from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
 from sglang.test.test_utils import CustomTestCase
+
+# The contexts a STANDALONE or EAGLE worker builds its draft in.
+_DRAFT_BUILD_CONTEXTS = (
+    speculative_moe_backend_context,
+    speculative_moe_a2a_backend_context,
+    draft_model_build_scope,
+)
 
 _DENSE = {
     "model_type": "qwen3",
@@ -93,12 +102,12 @@ class TestSchedulerMoeConfig(CustomTestCase):
     def test_moe_draft_of_a_dense_target_runs_the_users_runner(self):
         """With a dense target the MoE flags were never seeded, so an MoE draft
         built its layers with auto, as not passed explicitly, even under
-        --moe-runner-backend flashinfer_cutlass. A STANDALONE draft is built with
-        the target's runner; an EAGLE draft inside the speculative context."""
+        --moe-runner-backend flashinfer_cutlass. STANDALONE and EAGLE drafts are
+        both built inside the speculative runner and all-to-all contexts."""
         self._init_dense_target_with_draft(draft="moe")
         for worker, contexts in (
-            ("standalone", (draft_model_build_scope,)),
-            ("eagle", (speculative_moe_backend_context, draft_model_build_scope)),
+            ("standalone", _DRAFT_BUILD_CONTEXTS),
+            ("eagle", _DRAFT_BUILD_CONTEXTS),
         ):
             with self.subTest(worker=worker), ExitStack() as built:
                 for context in contexts:
