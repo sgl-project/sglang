@@ -293,6 +293,81 @@ elif is_xpu():
     causal_conv1d_update = causal_conv1d_update_xpu_dispatch
 
 
+def _gdn_prefill_graph_extend_captures(model_runner: ModelRunner) -> bool:
+    """Whether a breakable prefill CUDA graph would capture the GDN extend here.
+
+    GDNAttnBackend._prefill_graph_extend_supported() cannot be reused: it reads
+    the extend kernel this dispatch is still choosing.
+    """
+    if not envs.SGLANG_ENABLE_GDN_PREFILL_GRAPH_EXTEND.get():
+        return False
+    try:
+        # Both disable the capture in the backend. MIS also requires Triton, so
+        # returning None here would hide validate_gdn_mis_backend's error and
+        # start the server on an eager Triton extend instead.
+        if get_exec().features.enable_mis:
+            return False
+        if not model_runner.spec_algorithm.is_none():
+            return False
+        # capture_prefill_graph() returns the eager runner for a LoRA
+        # configuration it cannot capture, which would leave Triton running an
+        # uncaptured extend. The manager is built before this dispatch runs.
+        lora_manager = getattr(model_runner, "lora_manager", None)
+        if lora_manager is not None and not lora_manager.supports_prefill_cuda_graph:
+            return False
+        prefill = get_exec().graph.cuda_graph_config.prefill
+        if getattr(prefill, "backend", None) != "breakable":
+            return False
+        capture_tokens = prefill.bs or []
+        if not capture_tokens:
+            return False
+        # State-layout conditions the backend checks; the pool exists by now.
+        mamba_cache = model_runner.token_to_kv_pool.layer_router.part_view(
+            STATE_PART
+        ).mamba_cache
+        if (
+            getattr(model_runner.model_config.hf_text_config, "mamba_chunk_size", 64)
+            != FLA_CHUNK_SIZE
+            or not all(conv.is_contiguous() for conv in mamba_cache.conv)
+            or not mamba_cache.temporal.is_contiguous()
+        ):
+            return False
+        from sglang.srt.model_executor.runner.prefill_cuda_graph_runner import (
+            get_prefill_num_tokens_to_capture,
+        )
+
+        model_context_len = model_runner.model_config.context_len
+        if not model_context_len or model_context_len <= 0:
+            return False
+        # capture_prefill_graph() first drops every bucket a dummy batch cannot
+        # represent -- at most req_to_token_pool.size rows of context_len
+        # tokens -- and disables the graph when none is left.
+        pool_size = model_runner.req_to_token_pool.size
+        captured = [n for n in capture_tokens if n <= pool_size * model_context_len]
+        if not captured:
+            return False
+        buckets = get_prefill_num_tokens_to_capture(captured)
+        if not buckets_keep_chunk_o_block_size(buckets):
+            return False
+        # Each surviving bucket is captured as ceil(bucket / context) synthetic
+        # requests, while the GDN metadata only holds prefill_graph_max_seqs
+        # rows: a bucket needing more asserts in
+        # GDNPrefillGraphMetadata.fill() during capture.
+        context_len = min(
+            prefill.max_context_size or model_context_len, model_context_len
+        )
+        max_seqs_cap = min(pool_size, envs.SGLANG_GDN_PREFILL_GRAPH_MAX_SEQS.get())
+        return all(
+            -(-n // context_len) <= max(1, min(n, max_seqs_cap)) for n in buckets
+        )
+    except Exception as e:
+        rank0_log(
+            f"GDN prefill graph-extend probe failed ({type(e).__name__}: {e}); "
+            "keeping the FlashInfer default."
+        )
+        return False
+
+
 def flashinfer_gdn_prefill_default(model_runner: ModelRunner) -> Optional[str]:
     """FlashInfer for the narrow SM90/SM100 GDN prefill domains we validated, else None."""
     sm_major = torch.cuda.get_device_capability()[0] if is_cuda() else 0
@@ -339,6 +414,10 @@ def flashinfer_gdn_prefill_default(model_runner: ModelRunner) -> Optional[str]:
     if not is_flashinfer_gdn_prefill_available():
         return None
 
+    # SM100 keeps FlashInfer: the capture was benchmarked on SM90 only.
+    if sm_major == 9 and _gdn_prefill_graph_extend_captures(model_runner):
+        rank0_log("Using Triton GDN prefill for breakable CUDA graph capture.")
+        return None
     rank0_log(f"Defaulting SM{sm_major}0 GDN prefill backend to FlashInfer.")
     return "flashinfer"
 
