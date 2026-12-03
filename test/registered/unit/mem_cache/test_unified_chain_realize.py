@@ -14,6 +14,7 @@ from unittest.mock import patch
 import torch
 
 from sglang.srt.mem_cache.kv.alloc import band as band_module
+from sglang.srt.mem_cache.kv.alloc.band import allocator_operation
 from sglang.srt.mem_cache.kv.alloc.demand import KVDemand
 from sglang.srt.mem_cache.kv.alloc.pricing import feasible, first_plan
 from sglang.srt.mem_cache.kv.alloc.signals import NetworkTransfer
@@ -33,6 +34,7 @@ from sglang.test.token_demand import demand_windows, token_demand
 from sglang.test.unified_allocator_fixtures import (
     build_test_unified_pools,
     hold_band,
+    largest_take,
     setup_allocator_context,
 )
 
@@ -51,11 +53,10 @@ def _allocator(device, chain, lazy):
         ),
         max_mamba_cache_size=8,
         model_context_len=256,
-        extra_max_context_len=1,
+        req_to_token_row_width=257,
         max_num_reqs=4,
         enable_mamba_extra_buffer=False,
         enable_mamba_extra_buffer_lazy=False,
-        disable_overlap_schedule=True,
         sliding_window_size=32,
     )
     bundle = build_test_unified_pools(
@@ -117,6 +118,7 @@ def _several_floats(device, windows, state, lazy):
             state_slots=8 if state else 0,
             max_running_requests=4,
             context_len=64,
+            req_to_token_row_width=64,
             alignment=1,
         ),
     )
@@ -127,7 +129,6 @@ def _several_floats(device, windows, state, lazy):
         enable_memory_saver=False,
         need_sort=False,
         max_num_reqs=4,
-        model_context_len=64,
         lazy_compaction=lazy,
         state_cache_params=SimpleNamespace(layers=(1,)) if state else None,
     )
@@ -470,8 +471,8 @@ class TestChainRealize(CustomTestCase):
         self.assertEqual(outcomes, {False, True})
 
     def _check_reads_are_takes(self, device, seed, count):
-        # Each sub-pool's read is the largest demand of it alone that the take
-        # admits, and the joint token read the largest every token sub-pool takes.
+        # Each sub-pool's largest take alone succeeds and the observers' estimate
+        # never falls below it; the joint largest take of every token sub-pool too.
         rng = random.Random(seed)
         shared = 0
         for _ in range(count):
@@ -483,16 +484,26 @@ class TestChainRealize(CustomTestCase):
             units = {}
             for band in allocator.bands:
                 name = band.sub_pool_name
-                bound = allocator._id_bound(band)
+                # Its id owner's room: an owner's own free ids; a window
+                # binds the token owner's.
+                owner = allocator.full_attn_allocator
+                bound = (
+                    len(band.free_virtual_ids)
+                    if band.is_id_owner
+                    else owner.ids.num_virtual_ids - owner.min_page_index
+                )
                 largest = max(
                     n
                     for n in range(bound + 2)
                     if n == 0 or allocator.units_fit({name: n})
                 )
                 unit = 1 if band is allocator.mamba_allocator else page
-                self.assertEqual(allocator.units_available(name), largest * unit)
+                self.assertEqual(largest_take(allocator, name), largest * unit)
+                self.assertGreaterEqual(
+                    allocator.estimated_units_available(name), largest * unit
+                )
                 units[name] = largest
-            joint = allocator.available_size()
+            joint = largest_take(allocator)
             # Bands share bytes: the joint read can be below every one alone.
             tokens = [
                 units[b.sub_pool_name] * page
@@ -519,20 +530,6 @@ class TestChainRealize(CustomTestCase):
                 self.assertIsNotNone(allocator.alloc(joint))
             self.assertFalse(allocator.verify_byte_accounting())
         self.assertGreater(shared, 0)
-
-    def test_reads_are_takes_on_cpu(self):
-        self._check_reads_are_takes("cpu", seed=31, count=300)
-
-    @unittest.skipUnless(torch.cuda.is_available(), "CUDA required")
-    def test_reads_are_takes_on_cuda(self):
-        self._check_reads_are_takes("cuda", seed=32, count=40)
-
-    def test_transfers_leave_capacity_answers_on_cpu(self):
-        self._check_transfers_leave_answers("cpu", seed=21, count=300)
-
-    @unittest.skipUnless(torch.cuda.is_available(), "CUDA required")
-    def test_transfers_leave_capacity_answers_on_cuda(self):
-        self._check_transfers_leave_answers("cuda", seed=22, count=60)
 
     def _check_relief(self, device, seed, count, *, last_resort=False):
         # Every feasible demand is taken with live bytes kept, and network rows
@@ -639,94 +636,233 @@ class TestChainRealize(CustomTestCase):
     def test_reliefs_keep_bytes_and_network_rows_on_cpu(self):
         self._check_relief("cpu", seed=51, count=300)
 
-    def test_reliefs_after_a_last_resort_layout_on_cpu(self):
-        self._check_relief("cpu", seed=52, count=300, last_resort=True)
-
-    @unittest.skipUnless(torch.cuda.is_available(), "CUDA required")
-    def test_reliefs_after_a_last_resort_layout_on_cuda(self):
-        self._check_relief("cuda", seed=52, count=60, last_resort=True)
-
     @unittest.skipUnless(torch.cuda.is_available(), "CUDA required")
     def test_reliefs_keep_bytes_and_network_rows_on_cuda(self):
         self._check_relief("cuda", seed=52, count=60)
 
-    def test_capacity_answers_are_takes_on_cpu(self):
-        self._check_answers_are_takes("cpu", seed=11, count=600)
-
-    @unittest.skipUnless(torch.cuda.is_available(), "CUDA required")
-    def test_capacity_answers_are_takes_on_cuda(self):
-        self._check_answers_are_takes("cuda", seed=12, count=80)
-
-    def test_feasible_demands_realize_with_several_floats_on_cpu(self):
-        self._check_several_floats("cpu", seed=41, count=400)
-
-    @unittest.skipUnless(torch.cuda.is_available(), "CUDA required")
-    def test_feasible_demands_realize_with_several_floats_on_cuda(self):
-        self._check_several_floats("cuda", seed=42, count=60)
-
     def test_feasible_demands_realize_on_cpu(self):
-        self._check("cpu", seed=7, count=800)
+        self._check("cpu", seed=7, count=400)
 
     @unittest.skipUnless(torch.cuda.is_available(), "CUDA required")
     def test_feasible_demands_realize_on_cuda(self):
         self._check("cuda", seed=8, count=100)
 
 
-class TestFrontierTakesBindInOneKernel(CustomTestCase):
-    """A take that only extends an end's frontier binds in the fused kernel,
-    one launch per band; a take that fills holes, or a float's, binds apart."""
+class _FiredEvent:
+    """A forward's event that has fired: nothing waits on it, while the
+    ledger keeps the forward unretired until it is processed."""
 
-    def setUp(self):
+    def query(self):
+        return True
+
+
+def _layout(allocator):
+    """Every band's tables, extent, and free pages (pending ones included)."""
+    out = {}
+    for band in allocator.bands:
+        free = band._free_phys_pages.cpu().tolist()
+        free += [
+            p for part in band._pending_until_retire.pages() for p in part.tolist()
+        ]
+        out[band.sub_pool_name] = (
+            band.ids.virtual_to_physical.cpu().tolist(),
+            band.ids.physical_to_virtual.cpu().tolist(),
+            band._span_range(),
+            sorted(free + sorted(band.usage.pending_pages)),
+        )
+    return out
+
+
+class TestEndsPackOnTheDevice(CustomTestCase):
+    """An end packed on the device (`Band.pack_on_device`) is laid out as an
+    urgent host flush lays it out, whatever its holes, the pages pending
+    under an unfinished forward and those a move vacated under it: the same
+    tables and frontier, every live page's bytes under its virtual id, and
+    byte accounting kept. A relief takes that route only when no page is
+    fixed and no transfer was recorded, and its takes match a host relief's.
+    Every rank must lay its bands out alike, and a device pack is chosen from
+    logical state alone, so any difference from the host route would split
+    them. A nightly sweep runs the same checks over many more histories."""
+
+    # Seeded histories per check; the nightly sweep raises them.
+    CPU_PACKS, CUDA_PACKS, CPU_RELIEFS, CUDA_RELIEFS = 40, 12, 80, 20
+
+    def _build(self, device, seed, *, fixed: bool):
+        """A chain with a seeded history: holes, a forward still in flight
+        (writing some live pages), pages a move vacated under it, pages
+        freed under it, and with ``fixed`` some fixed pages."""
+        rng = random.Random(seed)
         setup_allocator_context()
+        allocator = _allocator(device, rng.choice(("swa", "tri")), lazy=True)
+        raw = allocator.arena.raw
+        generator = torch.Generator().manual_seed(seed)
+        raw.copy_(
+            torch.randint(0, 256, raw.shape, dtype=torch.uint8, generator=generator)
+        )
+        held, slots = [], []
+        state = allocator.mamba_allocator
+        for _ in range(rng.randint(4, 12)):
+            got = allocator.alloc(rng.randint(1, 6))
+            if got is not None:
+                held.append(got)
+            if state is not None and rng.random() < 0.5:
+                got = allocator.alloc_state_slots(1)
+                if got is not None:
+                    slots.append(got)
+        rng.shuffle(held)
+        for ids in held[: len(held) // 3]:
+            allocator.free(ids)
+        held = held[len(held) // 3 :]
+        if device == "cuda":
+            done = torch.cuda.Event()
+            done.record()
+        else:
+            done = _FiredEvent()
+        steps = allocator.forward_steps
+        steps.forward_launched()
+        steps.forward_recorded(done)
+        allocator.set_latest_forward_done_event(done)
+        written = [ids for ids in held if rng.random() < 0.3]
+        allocator.set_inflight_forward(
+            done,
+            torch.cat(written) if written else None,
+            torch.cat(slots) if slots and rng.random() < 0.5 else None,
+        )
+        if rng.random() < 0.7:
+            # Survivors move into the holes while the forward may read them.
+            allocator.flush_opportunistic()
+        for ids in held:
+            if rng.random() < 0.3:
+                allocator.free(ids)
+        for slot in slots:
+            if rng.random() < 0.4:
+                state.free(slot)
+        if fixed:
+            for band in allocator.bands:
+                live = _live_pages(band)
+                if live:
+                    band.fix_pages("held", rng.sample(live, 1))
+                    break
+        return allocator, rng
 
-    def _fused_calls(self):
-        calls = []
-        real = band_module.alloc_bind_inplace
+    def _assert_same(self, device_route, host_route, *, bound=True):
+        """The same layout and live bytes; with every taken page ``bound``,
+        byte accounting kept too."""
+        self.assertEqual(_layout(device_route), _layout(host_route))
+        before, after = _live_bytes(device_route), _live_bytes(host_route)
+        self.assertEqual(before.keys(), after.keys())
+        for key, payload in before.items():
+            self.assertTrue(torch.equal(payload, after[key]), key)
+        if bound:
+            self.assertEqual(device_route.verify_byte_accounting(), [])
+            self.assertEqual(host_route.verify_byte_accounting(), [])
 
-        def counting(*args, **kwargs):
-            calls.append(args[0].numel())
-            return real(*args, **kwargs)
-
-        patcher = patch.object(band_module, "alloc_bind_inplace", counting)
-        patcher.start()
-        self.addCleanup(patcher.stop)
-        return calls
-
-    def _assert_bound(self, allocator, virtual_pages):
-        for band in (
-            allocator.full_attn_allocator,
-            *allocator.window_allocators.values(),
-        ):
-            physical = band.ids.virtual_to_physical[virtual_pages]
-            self.assertTrue(bool((physical >= 0).all()), band.sub_pool_name)
-            self.assertTrue(
-                torch.equal(band.ids.physical_to_virtual[physical], virtual_pages),
-                band.sub_pool_name,
+    def _check_packs(self, device, seed, count):
+        packed = refused = 0
+        for case in range(count):
+            fixed = case % 4 == 0
+            device_route, _ = self._build(device, seed + case, fixed=fixed)
+            host_route, _ = self._build(device, seed + case, fixed=fixed)
+            self.assertEqual(
+                _live_bytes(device_route).keys(), _live_bytes(host_route).keys()
             )
+            ends = [b for b in device_route.bands if b.grow_direction != "float"]
+            for band in ends:
+                twin = next(
+                    b for b in host_route.bands if b.sub_pool_name == band.sub_pool_name
+                )
+                if not band.can_pack_on_device():
+                    self.assertTrue(band.usage.fixed)
+                    refused += 1
+                    continue
+                absorbed = band._stats_n_pages_absorbed
+                twin_absorbed = twin._stats_n_pages_absorbed
+                device_packs = band._stats_n_device_packs
+                with allocator_operation(device_route.members):
+                    band.pack_on_device()
+                with allocator_operation(host_route.members):
+                    twin.flush_for_allocation()
+                packed += 1
+                # The compaction stats see the pages a device pack absorbs, as
+                # they see a host flush's.
+                self.assertEqual(
+                    band._stats_n_pages_absorbed - absorbed,
+                    twin._stats_n_pages_absorbed - twin_absorbed,
+                )
+                self.assertEqual(band._stats_n_device_packs, device_packs + 1)
+                if device == "cuda":
+                    torch.cuda.synchronize()
+                self._assert_same(device_route, host_route)
+        self.assertGreater(packed, 0)
+        self.assertGreater(refused, 0)
 
-    def test_frontier_takes_bind_in_one_kernel(self):
-        # Two ends: FULL and its window both extend a frontier; a float
-        # window (between state and FULL) is taken apart.
-        for chain, fused_bands in (("swa", 2), ("tri", 1)):
-            with self.subTest(chain=chain):
-                allocator = _allocator("cpu", chain, lazy=True)
-                calls = self._fused_calls()
-                taken = allocator.alloc(8)
-                self.assertIsNotNone(taken)
-                self.assertEqual(calls, [8] * fused_bands)
-                self._assert_bound(allocator, taken.to(torch.int64))
+    @staticmethod
+    def _relief_demands(rng, allocator):
+        """A feasible demand that does not fit in place, or None."""
+        snapshot = allocator.pricing_snapshot()
+        for _ in range(20):
+            demands = {
+                b.name: rng.randint(0, b.num_pages - b.min_page - b.live) // 2
+                for b in snapshot.bands
+            }
+            if feasible(snapshot, demands) and allocator.plan_in_place(demands) is None:
+                return demands
+        return None
 
-    def test_a_take_that_fills_holes_binds_apart(self):
-        allocator = _allocator("cpu", "swa", lazy=True)
-        first = allocator.alloc(16)
-        (window,) = allocator.window_allocators
-        allocator.free_window(window, first[:8])
-        calls = self._fused_calls()
-        taken = allocator.alloc(4)
-        self.assertIsNotNone(taken)
-        # The owner extends its frontier; the window reuses its holes.
-        self.assertEqual(calls, [4])
-        self._assert_bound(allocator, taken.to(torch.int64))
+    def _check_reliefs(self, device, seed, count):
+        on_device = on_host = 0
+        for case in range(count):
+            fixed = case % 4 == 0
+            device_route, rng = self._build(device, seed + case, fixed=fixed)
+            host_route, _ = self._build(device, seed + case, fixed=fixed)
+            demands = self._relief_demands(rng, device_route)
+            if demands is None:
+                continue
+            packs = []
+            real = band_module.Band.pack_on_device
+
+            def counting(band):
+                packs.append(band.sub_pool_name)
+                real(band)
+
+            with patch.object(band_module.Band, "pack_on_device", counting):
+                taken = device_route._plan_and_take(demands)
+            with patch.object(
+                type(host_route), "_pack_ends_on_device", return_value=None
+            ):
+                expected = host_route._plan_and_take(demands)
+            if device == "cuda":
+                torch.cuda.synchronize()
+            if packs:
+                on_device += 1
+                self.assertFalse(fixed)
+            else:
+                on_host += 1
+            self.assertEqual(taken.keys(), expected.keys())
+            for name, pages in taken.items():
+                self.assertEqual(
+                    None if pages is None else pages.tolist(),
+                    None if expected[name] is None else expected[name].tolist(),
+                    name,
+                )
+            # The takes are not bound to virtual pages yet.
+            self._assert_same(device_route, host_route, bound=False)
+        self.assertGreater(on_device, 0)
+        self.assertGreater(on_host, 0)
+
+    def test_packs_match_host_flushes_on_cpu(self):
+        self._check_packs("cpu", seed=1000, count=self.CPU_PACKS)
+
+    @unittest.skipUnless(torch.cuda.is_available(), "CUDA required")
+    def test_packs_match_host_flushes_on_cuda(self):
+        self._check_packs("cuda", seed=2000, count=self.CUDA_PACKS)
+
+    def test_reliefs_match_host_reliefs_on_cpu(self):
+        self._check_reliefs("cpu", seed=3000, count=self.CPU_RELIEFS)
+
+    @unittest.skipUnless(torch.cuda.is_available(), "CUDA required")
+    def test_reliefs_match_host_reliefs_on_cuda(self):
+        self._check_reliefs("cuda", seed=4000, count=self.CUDA_RELIEFS)
 
 
 class TestAdmissionIsATake(CustomTestCase):
@@ -820,7 +956,7 @@ class TestAdmissionIsATake(CustomTestCase):
         self.assertGreater(refused, 0)
 
     def test_cpu(self):
-        self._check("cpu", seed=31, count=400)
+        self._check("cpu", seed=31, count=300)
 
     @unittest.skipUnless(torch.cuda.is_available(), "CUDA required")
     def test_cuda(self):

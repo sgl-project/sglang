@@ -39,6 +39,7 @@ from sglang.srt.layers.moe.token_dispatcher.base import BaseDispatcher
 from sglang.srt.layers.moe.token_dispatcher.deepep_v2 import DeepEPv2Dispatcher
 from sglang.srt.layers.moe.token_dispatcher.flashinfer import FlashinferDispatcher
 from sglang.srt.layers.moe.token_dispatcher.standard import (
+    GatheredMxfp8Scale,
     StandardDispatcher,
 )
 from sglang.srt.layers.moe.topk import (
@@ -89,15 +90,17 @@ from sglang.srt.utils import (
     is_cpu,
     is_hip,
     is_npu,
+    is_sail,
     round_up,
 )
 from sglang.srt.utils.custom_op import register_custom_op
 
 _is_hip = is_hip()
+_is_sail = is_sail()
 _is_cpu_amx_available = cpu_has_amx_support()
 _is_cpu = is_cpu()
 _is_npu = is_npu()
-_use_aiter = get_bool_env_var("SGLANG_USE_AITER") and _is_hip
+_use_aiter = envs.SGLANG_USE_AITER.get() and _is_hip
 
 # Log the deferred-finalize config at most once per process (rank). Different MoE
 # layers can resolve to different quant methods, so print_info_once (keyed on the
@@ -238,6 +241,8 @@ def create_moe_dispatcher(
         or a2a_backend.is_nixl()
         or a2a_backend.is_pplx()
     ):
+        # A SAIL-only knob; every other platform keeps the upstream default.
+        use_recv_hook = envs.SGLANG_SAIL_DEEPEP_RECV_HOOK.get() if _is_sail else True
         return MaybeTboDeepEPDispatcher(
             runner_backend=moe_runner_config.runner_backend,
             group=_get_deepep_comm_group(a2a_backend),
@@ -249,7 +254,7 @@ def create_moe_dispatcher(
             params_dtype=moe_runner_config.params_dtype,
             deepep_mode=get_deepep_mode(),
             async_finish=True,
-            return_recv_hook=True,
+            return_recv_hook=use_recv_hook,
         )
     elif a2a_backend.is_deepep_v2():
         output_dtype = get_deepep_v2_dispatcher_output_dtype(
@@ -451,7 +456,8 @@ class FusedMoE(torch.nn.Module):
             num_shared_slots = num_fused_shared_experts
 
         self._num_global_routed = num_experts - num_shared_slots
-        if get_exec().moe.ep_join_mode == "scale":
+        # Offset > 0: launch-cohort storage so DeepGEMM cache and MoE shapes match.
+        if get_parallel().ep_join_rank_offset > 0:
             storage_ep_size = get_parallel().elastic_ep_initial_size
             assert storage_ep_size is not None
             self._expert_storage_rank = (
@@ -477,8 +483,6 @@ class FusedMoE(torch.nn.Module):
         self.intermediate_size_per_partition = intermediate_size // self.moe_tp_size
         self.reduce_results = reduce_results
         self.use_presharded_weights = use_presharded_weights
-
-        self.use_triton_kernels = get_moe_runner_backend().is_triton_kernels()
 
         self.use_flashinfer_trtllm_moe = (
             get_moe_runner_backend().is_flashinfer_trtllm()
@@ -542,14 +546,13 @@ class FusedMoE(torch.nn.Module):
             elif quant_config is not None:
                 gpu_method = quant_config.get_quant_method(self, prefix)
             else:
-                gpu_method = UnquantizedFusedMoEMethod(self.use_triton_kernels)
+                gpu_method = UnquantizedFusedMoEMethod()
             self.quant_method = KTEPWrapperMethod(gpu_method, kt_config)
         else:
             if self.quant_method is None and quant_config is not None:
                 self.quant_method = quant_config.get_quant_method(self, prefix)
             if self.quant_method is None:
                 self.quant_method = UnquantizedFusedMoEMethod(
-                    self.use_triton_kernels,
                     self.use_flashinfer_trtllm_moe,
                     self.use_deep_gemm,
                 )
@@ -678,6 +681,17 @@ class FusedMoE(torch.nn.Module):
         if self.use_flashinfer_trtllm_moe:
             self.moe_runner_config.inplace = False
 
+        # SAIL's DeepEP needs its wire format before the weights are loaded;
+        # elsewhere the quant method configures the dispatcher itself once the
+        # checkpoint dtype is final. Writing a still-empty dict back here would
+        # build MORI EPv2's op with the wrong format.
+        if _is_sail:
+            from sglang.srt.hardware_backend.sail.moe.dispatcher_quant import (
+                build_early_dispatcher_quant_config,
+            )
+
+            self.dispatcher.set_quant_config(build_early_dispatcher_quant_config(self))
+
         self.should_fuse_routed_scaling_factor_in_topk = (
             _fuses_routed_scaling_factor_in_topk(self.quant_method, self.runner_backend)
         )
@@ -703,7 +717,6 @@ class FusedMoE(torch.nn.Module):
         self.use_flashinfer_mxfp4_moe = (
             backend is not None and backend.is_flashinfer_mxfp4()
         )
-        self.use_triton_kernels = backend is not None and backend.is_triton_kernels()
         self.use_deep_gemm = backend is not None and backend.is_deep_gemm()
         self.use_flashinfer_trtllm_moe = backend is not None and (
             backend.is_flashinfer_trtllm() or backend.is_flashinfer_trtllm_routed()
@@ -914,9 +927,6 @@ class FusedMoE(torch.nn.Module):
             )
         else:
             if not self.use_presharded_weights:
-                if not is_bias and self.use_triton_kernels:
-                    # do not transpose for bias
-                    loaded_weight = loaded_weight.transpose(-2, -1)
                 # When the buffer is padded (e.g., MXFP4 SM100 rounds
                 # intermediate up to 256), shard_size from the buffer may
                 # exceed the checkpoint's per-TP slice.  Derive the actual
@@ -1011,8 +1021,6 @@ class FusedMoE(torch.nn.Module):
                     not self.use_presharded_weights,
                 )
             elif not is_bias and not self.use_presharded_weights:
-                if self.use_triton_kernels:
-                    loaded_weight = loaded_weight.transpose(-2, -1)
                 # Derive shard size from the loaded weight so padded buffers
                 # do not cause out-of-bounds indexing into the checkpoint.
                 loaded_shard_size = loaded_weight.shape[shard_dim] // self.moe_tp_size
@@ -1417,6 +1425,7 @@ class FusedMoE(torch.nn.Module):
                     "CompressedTensorsWNA16MarlinMoE",
                     "CompressedTensorsWNA16MoE",
                     "CompressedTensorsWNA16TritonMoE",
+                    "CompressedTensorsWNA16DeepGemmMoE",
                 ]
             )
             and "zero" not in weight_name
@@ -1449,8 +1458,6 @@ class FusedMoE(torch.nn.Module):
         # should be whatever dimension intermediate_size is
         is_transposed = getattr(param, "is_transposed", False)
         shard_dim = SHARD_ID_TO_SHARDED_DIM[shard_id]
-        if self.use_triton_kernels:
-            is_transposed = True
         if is_transposed:
             shard_dim = int(not shard_dim)
 
@@ -1671,6 +1678,7 @@ class FusedMoE(torch.nn.Module):
                 in [
                     "CompressedTensorsWNA16MoE",
                     "CompressedTensorsWNA16TritonMoE",
+                    "CompressedTensorsWNA16DeepGemmMoE",
                 ]
             )
             and "zero" not in weight_name
@@ -1693,9 +1701,6 @@ class FusedMoE(torch.nn.Module):
         # should be flipped. Required by GPTQ, compressed-tensors
         # should be whatever dimension intermediate_size is
         is_transposed = getattr(param, "is_transposed", False)
-
-        if self.use_triton_kernels:
-            is_transposed = True
         shard_dim = (
             SHARD_ID_TO_SHARDED_DIM[shard_id]
             if not is_transposed
@@ -1814,6 +1819,8 @@ class FusedMoE(torch.nn.Module):
         dispatch_output = self.dispatcher.dispatch(
             hidden_states=hidden_states, topk_output=topk_output
         )
+        if isinstance(pre_quant_input, GatheredMxfp8Scale):
+            return dispatch_output._replace(hidden_states_scale=pre_quant_input.scale)
         if (
             pre_quant_input is not None
             and dispatch_output.format.is_standard()

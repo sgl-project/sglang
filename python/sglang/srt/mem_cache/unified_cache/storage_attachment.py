@@ -14,7 +14,6 @@ from __future__ import annotations
 import logging
 from typing import TYPE_CHECKING, Optional
 
-from sglang.srt.mem_cache.allocator.page_interleave import page_interleave_shard_size
 from sglang.srt.mem_cache.buffer_mode.pipeline import validate_buffer_only_stack
 from sglang.srt.mem_cache.hybrid_cache.hybrid_cache_controller import (
     HybridCacheController,
@@ -67,6 +66,19 @@ class StorageAttachment:
         )
         if invalid is not None:
             return False, invalid
+        if (
+            hicache_write_policy == "write_back"
+            and cache.host_memory_mode == "buffer_only"
+        ):
+            # Startup resolves write_back to write_through in buffer_only mode:
+            # there is no host tier to write back to, so an eviction would only
+            # queue a backup it then drops.
+            return (
+                False,
+                "hicache_write_policy write_back is not supported with "
+                "--hicache-host-memory-mode buffer_only: host memory is only a "
+                "staging buffer. Use write_through.",
+            )
 
         controller = cache.cache_controller
         if controller is None:
@@ -74,13 +86,6 @@ class StorageAttachment:
                 False,
                 "HiCache is not initialized (no cache controller); "
                 "launch with --enable-hierarchical-cache to attach a backend.",
-            )
-        if page_interleave_shard_size(cache.token_to_kv_pool_allocator) > 1:
-            # Runtime attach bypasses kv_shard_hook.py's startup validation.
-            return (
-                False,
-                "--enable-kv-cache-sharding does not support a HiCache storage "
-                "backend yet.",
             )
 
         # Write-back can retain auxiliary host rows without FULL, or backed
@@ -184,6 +189,9 @@ class StorageAttachment:
             enable_storage_metrics=cache._enable_metrics_flag,
             extra_metric_labels=cache.extra_metric_labels,
         )
+        # Presence beliefs describe the previous backend; a retained positive
+        # would skip that page's backup to the new one forever.
+        cache.storage_existence_cache.clear()
         return True, "Attached HiCache storage backend successfully."
 
     def detach(self) -> tuple[bool, str]:
@@ -285,7 +293,12 @@ class StorageAttachment:
                 )
 
         cache.enable_storage = enable_storage
-        cache.prefetch_threshold = prefetch_threshold
+        # Sharded storage needs a full page to choose and allocate its owner.
+        cache.prefetch_threshold = (
+            max(prefetch_threshold, cache.page_size)
+            if enable_storage and cache._uses_sharded_storage()
+            else prefetch_threshold
+        )
         cache.prefetch_timeout_base = prefetch_timeout_base
         cache.prefetch_timeout_per_page = (
             cache.page_size / 1024 * prefetch_timeout_per_ki_token
@@ -440,10 +453,13 @@ class StorageAttachment:
                 cache.dec_host_lock_ref(node_id, lock_params)
             except Exception:
                 logger.exception("Failed to release host lock for backup op %s", ack_id)
+        cache._backup_requested_tokens.clear()
 
         for handle in list(cache._storage_prefetch_hit_remaining_by_reqid):
             cache.discard_storage_prefetch_accounting(handle)
         cache.prefetch_loaded_tokens_by_reqid.clear()
         cache.prefetch_loaded_storage_start_by_reqid.clear()
+        if cache._heals_storage_swa_gap:
+            cache._storage_swa_gap_end_by_reqid.clear()
         cache.storage_prefetch_retries.clear()
         cache._storage_prefetch_wait.clear()

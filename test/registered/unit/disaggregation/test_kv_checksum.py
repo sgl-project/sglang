@@ -11,7 +11,9 @@ import torch
 from sglang.srt.disaggregation.base.conn import StateType
 from sglang.srt.disaggregation.checksum import (
     KvChecksumComputer,
+    _state_indices,
     is_health_check_req,
+    page_indices_for_request,
 )
 from sglang.srt.disaggregation.decode import (
     DecodeTransferQueue,
@@ -21,12 +23,18 @@ from sglang.srt.disaggregation.prefill import SchedulerDisaggregationPrefillMixi
 from sglang.srt.disaggregation.utils import MetadataBuffers, kv_layout_signature
 from sglang.srt.environ import envs
 from sglang.srt.managers.req_types import FINISH_ABORT
+from sglang.srt.managers.scheduler_components.request_list import (
+    KeyedReqList,
+    ListKind,
+)
 from sglang.srt.mem_cache.kv.alloc.id_space import IdSpaceKind
 from sglang.srt.mem_cache.kv.router import PlainPoolRouter
-from sglang.test.ci.ci_register import register_cuda_ci
+from sglang.srt.runtime_context import get_context
+from sglang.test.ci.ci_register import register_amd_ci, register_cuda_ci
 from sglang.test.scheduler_test_utils import FakeReq, release_only_retirer
 
 register_cuda_ci(est_time=15, stage="base-b-kernel-unit", runner_config="1-gpu-small")
+register_amd_ci(est_time=15, stage="base-a-jit-kernel-unit", runner_config="amd")
 
 
 def _ref_strided_adler32(tensors, indices, strides) -> int:
@@ -139,6 +147,73 @@ class TestKvChecksumComputerConfig(unittest.TestCase):
 
         self.assertEqual(computer._state_data_ptrs, [55, 66, 77])
         self.assertEqual(computer._state_item_lens, [88, 99, 111])
+
+    def test_leaves_out_the_dflash_draft_kv_ring(self):
+        kv_args = SimpleNamespace(
+            kv_data_ptrs=[11],
+            kv_item_lens=[33],
+            state_types=[StateType.MAMBA, StateType.DRAFT_RING, StateType.REQUEST_ROW],
+            state_data_ptrs=[[55, 66], [77, 78], [79]],
+            state_item_lens=[[88, 99], [111, 112], [4]],
+        )
+        computer = KvChecksumComputer.for_kv_args(kv_args, torch.device("cpu"))
+        self.assertEqual(computer._state_data_ptrs, [55, 66])
+        self.assertEqual(computer._state_item_lens, [88, 99])
+        self.assertEqual(computer._state_entry_sizes, [2])
+
+        kv_args.state_types = [StateType.MAMBA, StateType.REQUEST_ROW]
+        kv_args.state_data_ptrs = [[55, 66], [79]]
+        kv_args.state_item_lens = [[88, 99], [4]]
+        computer = KvChecksumComputer.for_kv_args(kv_args, torch.device("cpu"))
+        self.assertEqual(computer._state_data_ptrs, [55, 66, 79])
+
+
+class TestKvChecksumStateIndices(unittest.TestCase):
+    def test_checksum_translates_only_the_transferred_kv_suffix(self):
+        for pages in ([0, 7, 3, 2], [0, 2, 9, 4]):
+            with self.subTest(pages=pages):
+
+                def translate(ids):
+                    return torch.tensor(pages)[ids // 4] * 4 + ids % 4
+
+                scheduler = SimpleNamespace(
+                    token_to_kv_pool_allocator=SimpleNamespace(
+                        page_size=4,
+                        translate_kv_indices_for_transfer=translate,
+                    ),
+                    req_to_token_pool=SimpleNamespace(
+                        req_to_token=torch.arange(16).reshape(1, -1)
+                    ),
+                )
+                req = SimpleNamespace(kv=SimpleNamespace(req_pool_idx=0))
+                result = page_indices_for_request(
+                    scheduler, req, end_idx=11, start_idx=4
+                )
+                self.assertEqual(result.tolist(), pages[1:3])
+
+    def test_mamba_checksum_uses_physical_state_slots(self):
+        # Unified memory moves state independently of its stable request ID.
+        # The checksum must read the same physical slot as the PD payload.
+        for slots in ([0, 7, 3], [0, 2, 9]):
+            with self.subTest(slots=slots):
+                ids = SimpleNamespace(ids=lambda idx: torch.tensor(slots)[idx])
+                allocator = SimpleNamespace(
+                    get_kvcache=lambda: SimpleNamespace(
+                        layer_router=SimpleNamespace(wrapped_view=lambda: object())
+                    ),
+                    state_ids=Mock(return_value=ids),
+                )
+                scheduler = SimpleNamespace(
+                    token_to_kv_pool_allocator=allocator,
+                    req_to_token_pool=SimpleNamespace(
+                        state_sub_pool="mamba",
+                        req_index_to_mamba_index_mapping=torch.tensor([0, 1, 2]),
+                    ),
+                )
+                req = SimpleNamespace(kv=SimpleNamespace(req_pool_idx=1))
+                result = _state_indices(scheduler, req, seq_len=32, start_idx=0)
+                self.assertEqual(result.tolist(), [slots[1]])
+                allocator.state_ids.assert_called_once_with("mamba")
 
 
 class TestKvChecksumHealthCheck(unittest.TestCase):
@@ -256,11 +331,14 @@ def _plain_kv_pool():
 class _FakeScheduler(SchedulerDisaggregationDecodeMixin):
     def __init__(self, computer, req_to_token):
         self.kv_checksum_computer = computer
-        self.enable_overlap = False
         self.waiting_queue = []
+        self.running_reqs = KeyedReqList(ListKind.DECODING)
         # A static pool: no unified storage.
         self.token_to_kv_pool_allocator = SimpleNamespace(
-            page_size=1, get_kvcache=_plain_kv_pool, storage=None
+            page_size=1,
+            get_kvcache=_plain_kv_pool,
+            storage=None,
+            translate_kv_indices_for_transfer=lambda ids: ids,
         )
         self.req_to_token_pool = SimpleNamespace(req_to_token=req_to_token)
         self.tree_cache = None
@@ -271,6 +349,7 @@ class _FakeScheduler(SchedulerDisaggregationDecodeMixin):
         self.metrics_collector = Mock()
         self.streamed_aborts = []
         self.ngram_embedding_manager = Mock()
+        self.spec_algorithm = SimpleNamespace(is_ngram=lambda: False)
         self.chunked_req = None
         self.future_map = None
         self.attn_tp_cpu_group = None
@@ -318,12 +397,12 @@ def _make_req(
 
 
 class TestPrefillChecksum(unittest.TestCase):
-    def _send_last_chunk(self, sched, req):
+    def _send_last(self, sched, req):
         page_indices = Mock(return_value=None)
         with (
             patch.object(
                 SchedulerDisaggregationPrefillMixin,
-                "_send_kv_chunk",
+                "_send_kv",
                 lambda *args, **kwargs: None,
             ),
             patch(
@@ -335,19 +414,19 @@ class TestPrefillChecksum(unittest.TestCase):
                 lambda *args, **kwargs: None,
             ),
         ):
-            sched.send_kv_chunk(req, last_chunk=True)
+            sched.send_kv(req)
         return page_indices
 
     def test_health_check_clears_metadata_checksum(self):
         sched = _FakePrefillScheduler()
         req = _make_req(0xDEADBEEF, 1, rid="HEALTH_CHECK_1")
-        self._send_last_chunk(sched, req)
+        self._send_last(sched, req)
         sched.disagg_metadata_buffers.set_kv_checksum.assert_called_once_with(req, 0, 0)
 
-    def test_last_chunk_ships_digest_with_layout_signature(self):
+    def test_last_send_ships_digest_with_layout_signature(self):
         sched = _FakePrefillScheduler(SimpleNamespace(compute=lambda *args: 0x55))
         req = _make_req(0, 7)
-        self._send_last_chunk(sched, req)
+        self._send_last(sched, req)
         sched.disagg_metadata_buffers.set_kv_checksum.assert_called_once_with(
             req, 0x55, 0x1234
         )
@@ -357,7 +436,7 @@ class TestPrefillChecksum(unittest.TestCase):
         digest must cover that suffix, not the whole prompt."""
         sched = _FakePrefillScheduler(SimpleNamespace(compute=lambda *args: 0x55))
         req = _make_req(0, 7, start_idx=4)
-        page_indices = self._send_last_chunk(sched, req)
+        page_indices = self._send_last(sched, req)
         page_indices.assert_called_once_with(sched, req, 7, start_idx=4)
 
 
@@ -399,6 +478,9 @@ class TestGetNewPrebuiltBatchChecksum(unittest.TestCase):
         if not torch.cuda.is_available():
             self.skipTest("CUDA not available")
         self.device = torch.device("cuda:0")
+        self.enterContext(
+            get_context().override_server_args(disable_overlap_schedule=True)
+        )
         self.num_pages = 8
         self.kv = _make_kv(num_layers=2, num_pages=self.num_pages, page_elems=32)
         self.item_len = 32 * 2

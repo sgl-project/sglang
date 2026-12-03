@@ -56,6 +56,7 @@ from sglang.multimodal_gen.runtime.models.dits.nomas_layers import (
     rms_norm_rotate,
     sp_all_gather,
     ulysses_all_to_all,
+    ulysses_input_qkv,
 )
 from sglang.multimodal_gen.runtime.platforms import (
     AttentionBackendEnum,
@@ -67,6 +68,14 @@ def _camera_rope_tables(device=None):
     return get_nd_rotary_pos_embed(
         [8, 28, 28], (0, 0, 0), (7500, 1, 1), theta=256, device=device
     )
+
+
+def _add_camera_residual(img, values):
+    # The next block's residual-gate kernel uses the original token-strided layout.
+    axes = (values.shape[1], -1)
+    out = torch.empty_like(img, dtype=torch.result_type(img, values))
+    torch.add(img.unflatten(1, axes), values.unsqueeze(2), out=out.unflatten(1, axes))
+    return out
 
 
 class NomasSegmentContext(Struct, frozen=True):
@@ -173,7 +182,7 @@ class NomasDoubleStreamBlock(nn.Module):
                 q = rms_norm_rotate(q_norm, q, rope, v.dtype)
                 k = rms_norm_rotate(k_norm, k, rope, v.dtype)
                 # Local tokens, all heads -> all tokens, local heads.
-                q, k, v = (ulysses_all_to_all(x, self.info, 2, 1) for x in (q, k, v))
+                q, k, v = ulysses_input_qkv(q, k, v, self.info)
             else:
                 q, k = q_norm(q).to(v), k_norm(k).to(v)
                 # Text is replicated; keep this rank's head slice.
@@ -223,16 +232,20 @@ class NomasCameraAttention(nn.Module):
         self.register_buffer("freqs_cos", cos, persistent=False)
         self.register_buffer("freqs_sin", sin, persistent=False)
 
+    def _project_single_key(self, camera, frame):
+        b, frames = camera.shape[:2]
+        v = self.keyboard_attn_kv(self.keyboard_embed(camera))
+        v = v.view(b, frames, 2, 16, 64)[:, :, 1]
+        return self.proj_keyboard(v[:, frame].flatten(2))
+
     def forward(self, x, camera, spatial_tokens, has_camera, token_offset=0):
         """``x`` holds video tokens [token_offset, token_offset + n) of the segment."""
         b, n, _ = x.shape
         frames = camera.shape[1]
         if self.chunk_size == 1:
             # Softmax over a single key is exactly 1, so each token reads its frame's value.
-            v = self.keyboard_attn_kv(self.keyboard_embed(camera))
-            v = v.view(b, frames, 2, 16, 64)[:, :, 1]
             frame = (torch.arange(n, device=x.device) + token_offset) // spatial_tokens
-            out = self.proj_keyboard(v[:, frame].flatten(2))
+            out = self._project_single_key(camera, frame)
         else:
             q = self.img_attn_q(x).view(b, n, 16, 64)
             k, v = (
@@ -323,6 +336,8 @@ class NomasTransformer3DModel(BaseDiT, LayerwiseOffloadableModuleMixin):
         self.num_attention_heads = c.num_attention_heads
         self.local_attention_heads = c.num_attention_heads // self.parallel.head_shards
         self.num_channels_latents = c.in_channels
+        self._offline_graph = None
+        self.quant_config = quant_config
         self.attention_backend = attention_backend
         # Framework layerwise offload hooks this ModuleList; action_modules stay resident.
         self.layer_names = ["double_blocks"]
@@ -370,6 +385,20 @@ class NomasTransformer3DModel(BaseDiT, LayerwiseOffloadableModuleMixin):
             module.freqs_cos = cos.to(device=p.device, dtype=p.dtype)
             module.freqs_sin = sin.to(device=p.device, dtype=p.dtype)
 
+    def offline_graph(self, warmup):
+        if warmup and self._offline_graph is None:
+            from sglang.multimodal_gen.runtime.models.dits.nomas_graph import (
+                NomasGraphRunner,
+            )
+
+            self._offline_graph = NomasGraphRunner(self)
+        return self._offline_graph
+
+    def release_cuda_graphs(self):
+        if self._offline_graph is not None:
+            self._offline_graph.reset()
+            self._offline_graph = None
+
     def allocate_cache(self, capacity):
         p = next(self.parameters())
         return NomasCache.allocate(
@@ -398,6 +427,25 @@ class NomasTransformer3DModel(BaseDiT, LayerwiseOffloadableModuleMixin):
         return x + self.c2ws_hidden_states_layer2(
             F.silu(self.c2ws_hidden_states_layer1(x))
         )
+
+    def prepare_camera_residuals(self, latent, camera, mask):
+        if self.config.camera_chunk_size != 1 or self.parallel.sp_size != 1:
+            return None
+        t, h, w = latent.shape[2:]
+        self._check_camera(camera, mask, t, latent.dtype)
+        spatial = h * w
+        frame = torch.arange(t * spatial, device=latent.device) // spatial
+        gate = mask.float()[:, None, None] if mask is not None else None
+        residuals = []
+        for layer in self.action_modules:
+            # Keep the ordinary GEMM shape, but retain only one row per latent frame.
+            values = layer._project_single_key(camera, frame)[:, ::spatial].clone(
+                memory_format=torch.contiguous_format
+            )
+            if gate is not None:
+                values = values * gate
+            residuals.append(values)
+        return residuals
 
     def prepare_segment_context(
         self,
@@ -458,6 +506,7 @@ class NomasTransformer3DModel(BaseDiT, LayerwiseOffloadableModuleMixin):
         hide_cached_action_tails=False,
         collect_cache=False,
         _context: NomasSegmentContext | None = None,
+        _camera_residuals=None,
     ):
         """Read-only prediction; optional new K/V are returned, never committed here."""
         if self.training or torch.is_grad_enabled():
@@ -505,7 +554,9 @@ class NomasTransformer3DModel(BaseDiT, LayerwiseOffloadableModuleMixin):
             )
             if collect_cache:
                 entries.append(entry)
-            if camera_embedding is not None:
+            if _camera_residuals is not None:
+                img = _add_camera_residual(img, _camera_residuals[index])
+            elif camera_embedding is not None:
                 img = self.action_modules[index](
                     img,
                     camera_embedding,
