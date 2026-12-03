@@ -6,6 +6,7 @@ import functools
 import io
 import pickle
 import tempfile
+from array import array
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from pathlib import Path
@@ -19,9 +20,9 @@ import torch.nn as nn
 import torch.nn.functional as F
 from PIL import Image
 
-from sglang.srt.managers.req_types import (
-    MultimodalDataItem,
-)
+from sglang.srt.managers.mm_utils import pad_mm_tokens
+from sglang.srt.managers.req import Req
+from sglang.srt.managers.req_types import MultimodalDataItem, MultimodalInputs
 from sglang.srt.models.kimi_k3 import KimiK3ForConditionalGeneration
 from sglang.srt.models.kimi_k25 import (
     mm_projection_auto,
@@ -65,6 +66,7 @@ from sglang.srt.multimodal.transport.feature_transport import (
     MultimodalFeatureTransport,
 )
 from sglang.srt.runtime_context import get_context, get_parallel, publish, reset_context
+from sglang.srt.sampling.sampling_params import SamplingParams
 from sglang.srt.server_args import ServerArgs
 from sglang.srt.utils.video_decoder import VideoDecoderWrapper
 from sglang.test.ci.ci_register import register_cpu_ci
@@ -469,6 +471,55 @@ def test_kimi_k3_epd_rebuild_uses_the_same_media_contract():
     torch.testing.assert_close(
         output.mm_items[1].precomputed_embeddings, embeddings[Modality.IMAGE][3:]
     )
+
+
+def test_kimi_k3_epd_appended_image_keeps_the_kv_prefix():
+    """A prefill fed by an EPD encoder must reuse the turns before an appended image.
+
+    The rebuilt prompt carries each embedding's identity in its padding, so the
+    request needs no namespace naming its whole media list.
+    """
+    processor = object.__new__(KimiK3ImageProcessor)
+    processor.processor_fingerprint = "sha256:" + "ef" * 32
+    processor.hf_config = SimpleNamespace(
+        vision_config=SimpleNamespace(merge_kernel_size=(2, 2))
+    )
+    processor.mm_tokens = SimpleNamespace(image_token_id=99)
+    processor._tokenizer = _Tokenizer()
+    embeddings = torch.arange(64, dtype=torch.float32).reshape(16, 4)
+    grids, sizes = [[1, 4, 8], [1, 4, 8]], [[1536, 1024], [1024, 1536]]
+
+    def prefill_request(prompt, num_images, rows):
+        output = processor.get_validated_mm_data(
+            prompt,
+            {Modality.IMAGE: rows},
+            img_grid_thw=torch.tensor(grids[:num_images]),
+            original_image_sizes=sizes[:num_images],
+        )
+        mm_inputs = MultimodalInputs.from_processor_output(output)
+        req = Req(
+            "epd",
+            None,
+            pad_mm_tokens(array("q", output.input_ids), mm_inputs),
+            SamplingParams(),
+            cache_salt="tenant",
+        )
+        req.extend_image_inputs(mm_inputs)
+        return req
+
+    first = prefill_request([1, 99, 2], 1, embeddings[:8])
+    appended = prefill_request([1, 99, 2, 99, 3], 2, embeddings)
+    replaced = prefill_request([1, 99, 2], 1, embeddings[8:])
+
+    assert first.cache_salt == appended.cache_salt == replaced.cache_salt == "tenant"
+    assert appended.origin_input_ids[: len(first.origin_input_ids)] == (
+        first.origin_input_ids
+    )
+    image_start = first.multimodal_inputs.mm_items[0].offsets[0][0]
+    assert (
+        replaced.origin_input_ids[:image_start] == first.origin_input_ids[:image_start]
+    )
+    assert replaced.origin_input_ids[image_start] != first.origin_input_ids[image_start]
 
 
 def _cached_k3_artifact(content_digest, artifact_key, value=1):
