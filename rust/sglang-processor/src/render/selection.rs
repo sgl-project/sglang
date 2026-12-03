@@ -188,6 +188,8 @@ fn native_fallback(
     // Its erased formatter has no family accessor. The label below is only
     // for the digest; an unrecognized family can still serve chat requests.
     let formatter = native_formatter_for(model_type_lower, display_name_lower)?;
+    // Mixed-case model types can reach Dynamo after the case-sensitive
+    // identity checks above, so they still need a fingerprint identity here.
     let family = match model_type_lower.as_deref() {
         Some("deepseek_v41") => Some("deepseek_v41"),
         Some("deepseek_v4") => Some("deepseek_v4"),
@@ -199,8 +201,7 @@ fn native_fallback(
         family,
         ChatFormatter::HuggingFace {
             formatter,
-            // The remaining display-name fallback formatters are constructed with
-            // their thinking mode enabled.
+            // Dynamo's remaining DeepSeek fallback formatters enable thinking.
             thinking: ThinkingTemplates::native(true, false),
             developer_errors: DeveloperErrors::default(),
         },

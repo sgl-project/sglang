@@ -206,6 +206,50 @@ fn name_only_fallback_respects_native_model_families() {
 }
 
 #[test]
+fn mixed_case_model_types_keep_native_fallback_fingerprints() {
+    use sglang_processor::{RenderFingerprintConfig, render_fingerprint};
+
+    let (dir, options) = checkpoint("mixed-case");
+    fs::write(dir.join("tokenizer_config.json"), "{}").unwrap();
+    tokenizers::Tokenizer::new(tokenizers::models::wordlevel::WordLevel::default())
+        .save(dir.join("tokenizer.json"), false)
+        .unwrap();
+    let kwargs = Default::default();
+    let config = RenderFingerprintConfig {
+        default_chat_template_kwargs: &kwargs,
+        context_length: 2048,
+        reasoning_parser: None,
+        incremental_streaming_output: false,
+        multimodal_token_config: None,
+    };
+    let req: CreateChatCompletionRequest = serde_json::from_value(request()).unwrap();
+    for model_type in [
+        "DeepSeek_V4",
+        "DEEPSEEK_V41",
+        "DEEPSEEK_V32",
+        "DeepSeek_V3_2",
+    ] {
+        // No architecture or template should intercept Dynamo's normalized lookup.
+        fs::write(
+            dir.join("config.json"),
+            json!({"model_type": model_type, "architectures": []}).to_string(),
+        )
+        .unwrap();
+        let dynamo_renderer::PromptFormatter::OAI(native) =
+            dynamo_renderer::native_formatter_for(&Some(model_type.to_ascii_lowercase()), "")
+                .unwrap();
+        assert_eq!(
+            prompt(&options),
+            native.render_prompt(&req).unwrap().into_text(),
+            "{model_type}"
+        );
+        render_fingerprint(&options, &config)
+            .unwrap_or_else(|error| panic!("{model_type}: {error}"));
+    }
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
 fn explicit_template_precedes_model_type_and_checkpoint_sources() {
     let (dir, mut options) = checkpoint("override");
     fs::write(dir.join("config.json"), r#"{"model_type":"deepseek_v4"}"#).unwrap();
