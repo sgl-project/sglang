@@ -4635,7 +4635,31 @@ class DeepseekV4Model(nn.Module):
                 hidden_states = input_embeds
             from sglang.kernels.ops.layernorm.mhc import hc_broadcast
 
-            hidden_states = hc_broadcast(hidden_states, self.hc_mult)
+            op = None
+            if (
+                hidden_states.device.type == "npu"
+                and self.hc_pre_from_prev_sublayer
+                and self.hc_mult == 4
+                and hidden_states.shape[0] > 0
+                and hidden_states.dtype == torch.bfloat16
+                and hidden_states.shape[-1] % 128 == 0
+                and hidden_states.is_contiguous()
+            ):
+                from sglang.srt.hardware_backend.npu.dsv41_tile_kernels import (
+                    get_tile_kernels_op,
+                )
+
+                op = get_tile_kernels_op(
+                    hidden_states.device, "mhc", "expand_to_mhc_fwd"
+                )
+            if op is not None:
+                expanded = hidden_states.new_empty(
+                    hidden_states.shape[0], self.hc_mult, hidden_states.shape[-1]
+                )
+                op(hidden_states, expanded)
+                hidden_states = expanded
+            else:
+                hidden_states = hc_broadcast(hidden_states, self.hc_mult)
         else:
             assert pp_proxy_tensors is not None
             hidden_states = pp_proxy_tensors["hidden_states"]
