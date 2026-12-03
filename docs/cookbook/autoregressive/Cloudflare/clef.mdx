@@ -2,6 +2,7 @@
 title: Clef
 description: "Deploy Cloudflare's Clef 27B and Clef Flash 9B decision models with SGLang. Select either variant for BF16 text and image decisions on one NVIDIA B200, B300, or H200."
 tag: NEW
+modalities: [text]
 ---
 
 ## Deployment
