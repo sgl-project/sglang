@@ -1159,8 +1159,7 @@ def compute_dflash_sampling_correct_drafts_and_bonus(
     return correct_len, bonus
 
 
-@torch.compile(dynamic=True)
-def _adjust_top_p_for_top_k(
+def _adjust_top_p_for_top_k_eager(
     scaled_topk_logits: torch.Tensor,
     full_logits: torch.Tensor,
     top_ps: torch.Tensor,
@@ -1176,6 +1175,9 @@ def _adjust_top_p_for_top_k(
     topk_sum = (scaled_topk_logits - max_logits).exp().sum(dim=-1, keepdim=True)
     full_sum = (full_logits - max_logits).exp().sum(dim=-1, keepdim=True)
     return torch.clamp(top_ps * (full_sum / topk_sum), max=1.0)
+
+
+_adjust_top_p_for_top_k = torch.compile(_adjust_top_p_for_top_k_eager, dynamic=True)
 
 
 def build_speculative_verify_target_probs(
