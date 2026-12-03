@@ -216,6 +216,8 @@ COPY rust/sglang-mm        /tmp/sglang_deps/rust/sglang-mm
 
 # Install sglang dependencies (torch, transformers, etc.).
 # Generate constraints.txt to prevent reinstalling these deps in later stages.
+# cryptography<51: msal (needed by runai-model-streamer[azure]) requires
+# cryptography<51. Drop once msal allows 51.
 RUN --mount=type=cache,target=/root/.cache/uv \
     --mount=type=cache,target=/root/.cargo/registry \
     case "$CUDA_VERSION" in \
@@ -229,7 +231,7 @@ RUN --mount=type=cache,target=/root/.cache/uv \
     && touch README.md \
     && touch LICENSE \
     && uv pip install --extra-index-url https://download.pytorch.org/whl/cu${CUINDEX} \
-        --index-strategy unsafe-best-match ".[${BUILD_TYPE}]" \
+        --index-strategy unsafe-best-match ".[${BUILD_TYPE}]" "cryptography<51" \
     && cd /sgl-workspace \
     && rm -rf /tmp/sglang_deps \
     && uv pip freeze | grep -vE "^sglang( |==|@)" > /sgl-workspace/constraints.txt
