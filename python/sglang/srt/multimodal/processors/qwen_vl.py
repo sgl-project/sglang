@@ -933,14 +933,12 @@ class QwenVLImageProcessor(MediaArtifactCacheMixin, SGLangBaseProcessor):
             audio_token_id=self.mm_tokens.audio_token_id,
             mrope_positions=mrope_positions.clone(),
             mrope_position_delta=mrope_position_delta.clone(),
-            has_causal_image_positions=self.model_type == "qwen2_5_vl",
+            causal_media_prefix=self.model_type == "qwen2_5_vl",
         )
 
     def finalize_cache_identities(self, output: MultimodalProcessorOutput) -> None:
         # Only positions derived by this processor can attest to a reusable prefix.
-        derived_positions = (
-            output.has_causal_image_positions or output.causal_media_prefix
-        )
+        derived_positions = output.causal_media_prefix
         super().finalize_cache_identities(output)
         output.causal_media_prefix &= derived_positions
 
@@ -1204,11 +1202,6 @@ class QwenVLImageProcessor(MediaArtifactCacheMixin, SGLangBaseProcessor):
             audio_token_id=self.mm_tokens.audio_token_id,
             mrope_positions=mrope_positions,
             mrope_position_delta=mrope_position_delta,
-            has_causal_image_positions=(
-                has_causal_media_positions
-                and bool(image_data)
-                and not request_obj.video_data
-            ),
             causal_media_prefix=has_causal_media_positions,
         )
 

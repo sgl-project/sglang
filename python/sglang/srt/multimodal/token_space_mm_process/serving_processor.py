@@ -219,14 +219,10 @@ class TokenSpaceSGLangProcessor:
         return MultimodalProcessorOutput(
             input_ids=input_ids_list,
             mm_items=mm_items,
+            has_causal_image_positions=self._serving_spec.supports_causal_image_positions,
             causal_media_prefix=(
                 bool(offsets)
                 and offsets.keys() <= self._serving_spec.causal_media_prefix_modalities
-                and output.get("mrope_positions") is not None
-            ),
-            has_causal_image_positions=(
-                self._serving_spec.supports_causal_image_positions
-                and offsets.keys() == {Modality.IMAGE}
                 and output.get("mrope_positions") is not None
             ),
             **{
