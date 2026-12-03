@@ -46,7 +46,8 @@ class _Req:
 
 
 class _CountUp(CustomLogitProcessor):
-    """Forces the token after the last one the row sees, its draft prefix included."""
+    """Forces the token after the last one the row sees, its uncommitted output
+    ids included."""
 
     supports_uncommitted_output_ids = True
 
@@ -136,7 +137,7 @@ def _verify(batch, verify_input):
     )
 
 
-class TestPendingOutputIdsLeadUncommitted(CustomTestCase):
+class TestPendingOutputIdsLeadDraftPath(CustomTestCase):
     def test_adjust_calls_the_barrier_once_before_the_grammar_mask(self):
         batch = _batch(_CountUp(), greedy=True, device="cpu")
         batch.sampling_info.facts = SamplingFacts(

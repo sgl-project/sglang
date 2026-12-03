@@ -329,7 +329,7 @@ class TpModelWorker(BaseTpWorker):
         self.context_length = context_length
         # Draft worker: the attention backend the algorithm resolved for it.
         self.draft_attention_backend = draft_attention_backend
-        # The target worker's under overlap, unless a speculative verify does not call it.
+        # The scheduler's, on an overlap target worker whose sample or verify calls it.
         self.sampling_barrier = sampling_barrier
 
         # MTP model runners
@@ -655,7 +655,8 @@ class TpModelWorker(BaseTpWorker):
             return False
         sampling_info = forward_batch.sampling_info
         if forward_batch.is_prefill_only:
-            # The prefill-only branch below writes placeholder tokens; grammar rows need sampled ones.
+            # The prefill-only branch below writes placeholder tokens; grammar
+            # rows need sampled ones.
             return sampling_info.facts.grammar
         return envs.SGLANG_ENABLE_DELAY_SAMPLE.get() or has_first_row_only_processor(
             sampling_info

@@ -18,7 +18,7 @@ Each stage reads its launch state from `SamplingBatchInfo`, which the scheduler
 builds at each launch (`set_launch_state`). A verify differs only in what each
 stage gets: several rows per request, the penalty along the draft tree or
 block, a grammar mask built over the draft tree, and custom logit processors
-that read each row's prefix. Penalty and watermark keep
+that read each row's uncommitted output ids. Penalty and watermark keep
 per-request state, so each commits the sampled tokens or the verify's
 `VerifyAccept`. A `SamplingObserver` sees the decode logits between the penalty
 and the grammar mask.
@@ -354,7 +354,7 @@ def _adjust_after_watermark(
 ) -> torch.Tensor:
     """Custom logit processor, then sanitize, in place. A verify passes its
     width as ``rows_per_request``; a verify or an overlap decode passes each
-    row's prefix."""
+    row's uncommitted output ids."""
     _custom_logit_processor_stage(
         logits,
         sampling_info,

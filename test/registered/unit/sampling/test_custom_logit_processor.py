@@ -870,27 +870,29 @@ class TestNGramProcessorBatchEdits(CustomTestCase):
         self.assertTrue(torch.equal(result.cpu(), self._expected()))
 
 
-class TestUncommittedReadsAsOutput(CustomTestCase):
-    """A verify row with a draft prefix reads as a request whose output holds it."""
+class TestUncommittedOutputIdsReadAsOutput(CustomTestCase):
+    """A row's uncommitted output ids read as a request whose output holds them."""
 
-    def _check(self, processor, params, prompt, output, prefixes, vocab):
-        for prefix in prefixes:
-            with self.subTest(processor=type(processor).__name__, prefix=prefix):
-                as_prefix = processor(
+    def _check(self, processor, params, prompt, output, uncommitted_cases, vocab):
+        for uncommitted in uncommitted_cases:
+            with self.subTest(
+                processor=type(processor).__name__, uncommitted=uncommitted
+            ):
+                as_uncommitted = processor(
                     torch.zeros(1, vocab),
                     [
                         {
                             **params,
                             "__req__": _make_req(prompt, output),
-                            UNCOMMITTED_OUTPUT_IDS_KEY: prefix,
+                            UNCOMMITTED_OUTPUT_IDS_KEY: uncommitted,
                         }
                     ],
                 )
                 as_output = processor(
                     torch.zeros(1, vocab),
-                    [{**params, "__req__": _make_req(prompt, output + prefix)}],
+                    [{**params, "__req__": _make_req(prompt, output + uncommitted)}],
                 )
-                self.assertTrue(torch.equal(as_prefix, as_output))
+                self.assertTrue(torch.equal(as_uncommitted, as_output))
 
     def test_thinking_budget(self):
         p = Qwen3ThinkingBudgetLogitProcessor
