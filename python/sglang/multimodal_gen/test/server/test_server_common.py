@@ -70,7 +70,6 @@ from sglang.multimodal_gen.test.test_utils import (
     encode_audio_gt_wav,
     extract_audio_pcm_from_video_bytes,
     extract_key_frames_from_video,
-    find_free_port,
     get_action_consistency_gt_candidates,
     get_action_consistency_gt_remote_files,
     get_audio_consistency_gt_candidates,
@@ -170,9 +169,8 @@ def diffusion_server(
 
     default_port = get_dynamic_server_port()
     port = int(os.environ.get("SGLANG_TEST_SERVER_PORT", default_port))
-    scheduler_port = find_free_port()
-    while scheduler_port == port:
-        scheduler_port = find_free_port()
+    scheduler_port = port + 1000
+    master_port = port + 2000
     extra_args = "--model-type diffusion"
     if overrides := os.environ.get("SGLANG_TEST_SERVE_ARGS"):
         extra_args += f" {overrides}"
@@ -208,7 +206,9 @@ def diffusion_server(
 
     # Strict ports: fail immediately if port is occupied instead of silently
     # picking another one (which causes the test client to connect to the wrong server).
-    extra_args += f" --scheduler-port {scheduler_port} --strict-ports"
+    extra_args += (
+        f" --scheduler-port {scheduler_port} --master-port {master_port} --strict-ports"
+    )
 
     for arg in server_args.extras:
         extra_args += f" {arg}"
