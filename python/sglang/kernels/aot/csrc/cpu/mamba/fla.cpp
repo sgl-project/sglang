@@ -1208,7 +1208,7 @@ void fused_sigmoid_gating_delta_rule_update_kernel_impl(
             src_state = committed_state;
           } else {
             int64_t parent = retrieve_parent_ptr != nullptr ? retrieve_parent_ptr[bs * retrieve_stride + s] : (s - 1);
-            TORCH_CHECK(parent >= 0 && parent < cache_steps, "retrieve_parent_token contains an out-of-range step");
+            TORCH_CHECK(parent >= 0 && parent < s, "retrieve_parent_token must reference an earlier step");
             if (cache_idx >= 0) {
               src_state = intermediate_states_ptr + cache_idx * intermediate_slot_stride +
                           parent * intermediate_step_stride + hv * state_size;
