@@ -27,7 +27,7 @@ _HOOKS_INSTALLED = False
 
 
 def install_simulator_hooks() -> None:
-    """Install hooks once in the current Python interpreter."""
+    """Register lazy class hooks without resolving the SGLang runtime."""
     global _HOOKS_INSTALLED
     if _HOOKS_INSTALLED:
         return
@@ -57,13 +57,23 @@ def install_simulator_hooks() -> None:
             mem_pool_host.C_GenericHostKVCacheSubclassHook,
         ]
     )
-    disaggregation.install_transport_hooks()
     _HOOKS_INSTALLED = True
+
+
+def install_simulator_runtime_hooks() -> None:
+    """Install transport hooks only when a runtime is actually being started.
+
+    Engine/server startup and spawned schedulers must call this before importing
+    SGLang modules that capture the KV class selector. Configuration probes may
+    import the launcher without choosing a platform or initializing transport.
+    """
+    install_simulator_hooks()
+    disaggregation.install_transport_hooks()
 
 
 def run_simulator_scheduler_process(*args, **kwargs):
     """Spawn-safe scheduler entry point which installs SGLang Simulator before SGLang imports."""
-    install_simulator_hooks()
+    install_simulator_runtime_hooks()
 
     # Spawned workers do not inherit parent-process monkey patches, so import
     # the scheduler only after installing hooks in this process.

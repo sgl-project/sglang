@@ -9,6 +9,7 @@ from dataclasses import asdict, replace
 from typing import Optional, Sequence, Union
 
 import numpy as np
+from sglang_simulator.compat import validate_pd_simulation_mode
 from sglang_simulator.dataset import BaseDataset, SimpleDataset
 from sglang_simulator.simulation.benchmark import BaseBenchmarkRunner, BenchmarkConfig
 from sglang_simulator.simulation.manager import ConfigManager
@@ -45,7 +46,7 @@ def _router_bindings():
 
 
 class _InstancePool:
-    """由请求完成事件驱动的 router-local in-flight 计数。"""
+    """Router-local in-flight counts, released by request completion events."""
 
     def __init__(self, urls: list[str]):
         self.urls = urls
@@ -67,13 +68,15 @@ class _InstancePool:
 
 
 class PDRouter:
-    """按到达时间复用 sgl-router 的 Prefill 与 Decode 选择链。
+    """Pick a prefill and a decode instance per request with sgl-router policies.
 
-    策略参数使用当前 CLI 名称的下划线形式；旧 gateway 参数不再支持。
-    Decode 默认 power_of_two，也可使用 legacy_host_affinity。HTTP/gRPC
-    使用相同的策略语义，实例均以 HTTP URL 标识，token IDs 由数据集提供。
-    end_times 可为 rid -> 完成时间，或 rid -> {prefill, decode} 分角色时间。
-    未提供时间时，benchmark 使用上一轮仿真的完成事件估计 in-flight 负载。
+    Policy arguments are the router's CLI flags in snake_case; removed gateway
+    flags are rejected. Decode defaults to ``power_of_two`` and also supports
+    ``legacy_host_affinity``. HTTP and gRPC share the same selection semantics;
+    instances are identified by HTTP URLs and token IDs come from the dataset.
+    ``end_times`` maps rid to a completion time, or to per-role
+    ``{"prefill": ..., "decode": ...}`` times. Without them, the benchmark
+    estimates in-flight load from the completion events of the previous round.
     """
 
     POLICIES = (
@@ -153,7 +156,7 @@ class PDRouter:
         num_decode: int,
         end_times: Optional[dict] = None,
     ) -> list[tuple[int, int]]:
-        """每次调用重置策略状态，但请求间保留负载与会话状态。"""
+        """Route in arrival order from fresh policy state; load and sessions carry across requests."""
         router = self._new_router()
         prefill = self._pool(self.prefill_urls, num_prefill, "prefill")
         decode = self._pool(self.decode_urls, num_decode, "decode")
@@ -212,6 +215,7 @@ class PDDisaggBenchmarkRunner(BaseBenchmarkRunner):
         router: Optional[PDRouter] = None,
         routing_rounds: int = 2,
     ):
+        validate_pd_simulation_mode()
         if routing_rounds < 1:
             raise ValueError("routing_rounds must be >= 1")
         self.router = router or PDRouter()
@@ -237,8 +241,8 @@ class PDDisaggBenchmarkRunner(BaseBenchmarkRunner):
     def assign_bootstrap_endpoints(self, dataset: BaseDataset) -> None:
         """Give every request one bootstrap room for both passes, as PD needs."""
         for req in dataset:
-            # 非 fake 的占位地址让上游识别 PD 请求，并保留 Prefill prefix cache。
-            # 仿真传输 hooks 不会访问这个地址。
+            # A non-fake placeholder host marks the request as PD and keeps the
+            # prefill prefix cache; the simulated transport never contacts it.
             req.extra_args.setdefault("bootstrap_host", "127.0.0.1")
             req.extra_args.setdefault("bootstrap_port", DEFAULT_BOOTSTRAP_PORT)
             req.extra_args.setdefault("bootstrap_room", self._rng.randint(0, 2**63 - 1))
@@ -263,7 +267,7 @@ class PDDisaggBenchmarkRunner(BaseBenchmarkRunner):
     ) -> tuple[list, float]:
         """Merge both passes and attribute Decode transfer wait to TTFT."""
         prefill_gen = list(prefill_stat["gen_token_latencies"])
-        # 唯一的 token 已由 Prefill 生成，Decode 的 handoff 只贡献等待时间。
+        # Prefill generated the only token; the Decode handoff adds only its wait.
         decode_gen = (
             []
             if decode_stat.get("output_length") == 1
@@ -374,6 +378,8 @@ class PDDisaggBenchmarkRunner(BaseBenchmarkRunner):
         for req in dataset:
             subsets[self.routes[req.extra_args["rid"]][role_index]].append(req)
         jobs = [(index, reqs) for index, reqs in enumerate(subsets) if reqs]
+        if not jobs:
+            return [None] * len(runners), {}
 
         async def run_all():
             return await asyncio.gather(
@@ -439,7 +445,7 @@ class PDDisaggBenchmarkRunner(BaseBenchmarkRunner):
                 end_times = {
                     rid: {
                         "prefill": stat["last_event_time"],
-                        # 单 token 请求在 prebuilt 路径结束，仍需计入 KV 等待。
+                        # A single-token request ends on the prebuilt path, after its KV wait.
                         "decode": max(
                             self.decode_stats[rid]["last_event_time"],
                             self.decode_stats[rid]["queue_end"],
@@ -499,7 +505,16 @@ class PDDisaggBenchmarkRunner(BaseBenchmarkRunner):
             self.decode_runners, 1, config, dataset
         )
         self.request_stats = self.build_combined_request_stats(dataset)
-        combined_metrics = calc_metrics(self.request_stats)
+        # Aggregate metrics start at the first arrival; the stats themselves keep
+        # the workload timeline that routing feedback reads.
+        origin = min((stat.created_time for stat in self.request_stats), default=0.0)
+        metric_stats = [
+            replace(
+                stat, **{key: getattr(stat, key) - origin for key in _STAT_TIME_KEYS}
+            )
+            for stat in self.request_stats
+        ]
+        combined_metrics = calc_metrics(metric_stats)
 
         return {
             **combined_metrics,

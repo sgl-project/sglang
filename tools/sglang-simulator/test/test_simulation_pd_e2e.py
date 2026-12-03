@@ -13,7 +13,7 @@ from pathlib import Path
 
 import pytest
 
-# CI 中 binding 缺失必须直接失败，不能把整个模块标为 skip。
+# A missing binding must fail in CI rather than skip the whole module.
 from sgl_router_policy import PyRouter
 from sglang_simulator.dataset import GenericRequest, SimpleDataset
 from sglang_simulator.simulation.benchmark import BenchmarkConfig
@@ -65,7 +65,12 @@ def sim_config(tmp_path_factory):
             "miss_strategy": "knn",
             "miss_knn_k": 1,
         },
-        "scheduler": {"tp_size": 1, "ep_size": 1, "dp_size": 1},
+        "scheduler": {
+            "tp_size": 1,
+            "ep_size": 1,
+            "dp_size": 1,
+            "ignore_cpu_overhead": True,
+        },
         "kv_transfer_config": {
             "network": "EXAMPLE_RDMA",
             "network_profiles": str(EXAMPLE_PROFILES),

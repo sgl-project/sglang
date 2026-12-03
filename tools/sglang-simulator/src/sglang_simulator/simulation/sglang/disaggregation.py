@@ -11,7 +11,7 @@ from sglang_simulator.simulation.manager.state import StateManager
 
 
 class _SimulationBootstrapServer:
-    """仿真进程保留 bootstrap 生命周期接口，但不绑定端口。"""
+    """Keeps the bootstrap server lifecycle in simulation without binding a port."""
 
     def __init__(self, **kwargs):
         pass
@@ -24,7 +24,7 @@ _TRANSPORT_HOOKS_INSTALLED = False
 
 
 def install_transport_hooks():
-    """仅由 simulator 启动入口调用，必须早于调度器导入。"""
+    """Called only by the simulator entry point, before the scheduler is imported."""
     global _TRANSPORT_HOOKS_INSTALLED
     if _TRANSPORT_HOOKS_INSTALLED:
         return
@@ -39,7 +39,7 @@ def install_transport_hooks():
     )
 
     class SimulationKVManager(fake_manager):
-        # 默认 early 模式没有延迟 bootstrap 状态，且不会产生 room waiters。
+        # The default early allocation has no deferred bootstrap state or room waiters.
         deferred_bootstrap = None
 
         def __init__(
@@ -142,7 +142,7 @@ class C_DecodeTransferQueueHook(BaseHook):
                 rid = decode_req.req.rid
                 done = StateManager.get_pending_transfer_completion(rid)
                 if done is None:
-                    # 新版 ReqList 直接 move 入队；首次轮询登记绝对完成时间。
+                    # ReqList moves requests in directly; register the completion time on first poll.
                     custom = decode_req.req.sampling_params.custom_params or {}
                     simulation = custom.get("simulation") or {}
                     done = max(

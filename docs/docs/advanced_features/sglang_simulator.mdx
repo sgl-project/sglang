@@ -40,7 +40,7 @@ The SDK requires Python 3.11–3.13 and NumPy `>=2.1,<3`. Prepare a compatible S
 
 ## Start a simulator server
 
-Choose a fresh output directory for every run. The server owns the simulation mode and writes metrics to this directory.
+Choose a fresh output directory for every run. The server owns the simulation mode and writes metrics to this directory. `SGLANG_USE_CPU_ENGINE=1` can be omitted when `sglang-cpu` is installed (it is still required for standard `sglang` installs or source checkouts).
 
 ```bash
 export SGLANG_USE_CPU_ENGINE=1
@@ -94,6 +94,6 @@ Use a unique output directory for each run so metrics from separate experiments 
 
 ## Simulate prefill-decode disaggregation
 
-`benchmark/simulator/pd_bench_runner.py` routes each request of a workload to a prefill and a decode instance, runs it on the prefill instances and then on the decode instances, models each request's KV transfer between the two passes, and reports client-visible TTFT and TPOT. No KV cache moves between the instances. CPU 仿真通过专用传输 hooks 避免初始化真实 Mooncake engine，不需要 Mooncake、GPU 驱动或 RDMA 设备。路由策略直接复用当前 `sgl-router`，需先执行 `uv pip install ./sgl-router/bindings/python` 安装同一 checkout 的可选 `sgl-router-policy` binding。 The source README documents the runner, the `kv_transfer_config` fields, and the network profile file format.
+`benchmark/simulator/pd_bench_runner.py` routes each request of a workload to a prefill and a decode instance, runs it on the prefill instances and then on the decode instances, models each request's KV transfer between the two passes, and reports client-visible TTFT and TPOT. No KV cache moves between the instances. PD simulation supports only the default `OFFLINE` mode and rejects `BLOCKING`; non-PD simulation still supports both. CPU simulation swaps in no-network transfer hooks and never initializes a Mooncake engine, so it needs neither Mooncake, GPU drivers nor RDMA devices. Routing reuses the current `sgl-router` policies through the optional `sgl-router-policy` binding; install it from the same checkout with `uv pip install ./sgl-router/bindings/python`. The source README documents the runner, the `kv_transfer_config` fields, and the network profile file format.
 
 See the [SGLang Simulator source README](https://github.com/sgl-project/sglang/tree/main/tools/sglang-simulator) for simulator configuration fields, predictor examples, and maintained tests.

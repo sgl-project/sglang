@@ -1,6 +1,7 @@
 """Early compatibility checks for the SGLang surfaces used by the simulator."""
 
 import inspect
+import os
 from importlib import metadata
 
 SIMULATOR_SERVER_ARG_OVERRIDES = {
@@ -33,10 +34,26 @@ class SGLangCompatibilityError(RuntimeError):
 
 
 def _sglang_version() -> str:
+    for dist_name in ("sglang", "sglang-cpu"):
+        try:
+            return metadata.version(dist_name)
+        except metadata.PackageNotFoundError:
+            continue
+    return "source-checkout"
+
+
+def is_cpu_engine_enabled() -> bool:
+    """Return whether CPU simulation mode is active via env var or sglang-cpu."""
+    if os.getenv("SGLANG_USE_CPU_ENGINE") == "1":
+        return True
+    if os.getenv("SGLANG_PLATFORM"):
+        return False
     try:
-        return metadata.version("sglang")
+        # Must match [project].name in python/pyproject_cpu.toml.
+        metadata.distribution("sglang-cpu")
     except metadata.PackageNotFoundError:
-        return "source-checkout"
+        return False
+    return True
 
 
 def _require_parameters(function, required: set[str], surface: str) -> None:
@@ -56,10 +73,21 @@ def _disaggregation_mode(target):
     return target.disaggregation_mode
 
 
+def validate_pd_simulation_mode() -> None:
+    """PD replays workload timestamps, which require the OFFLINE clock."""
+    from sglang_simulator.simulation.manager.env import Envs
+
+    if Envs.simulation_mode() != "OFFLINE":
+        raise ValueError("PD simulation requires OFFLINE mode")
+
+
 def apply_simulator_server_args(target) -> None:
     """Apply simulator-owned values before constructing the final ServerArgs."""
+    mode = _disaggregation_mode(target)
+    if mode in ("prefill", "decode"):
+        validate_pd_simulation_mode()
     overrides = dict(SIMULATOR_SERVER_ARG_OVERRIDES)
-    if _disaggregation_mode(target) == "decode":
+    if mode == "decode":
         overrides.update(SIMULATOR_DECODE_OVERRIDES)
 
     if isinstance(target, dict):
@@ -72,6 +100,8 @@ def apply_simulator_server_args(target) -> None:
 
 def validate_simulator_server_args(server_args) -> None:
     """Fail early if a process bypassed a simulator-owned launch entry point."""
+    if _disaggregation_mode(server_args) in ("prefill", "decode"):
+        validate_pd_simulation_mode()
     mismatches = [
         f"{name}={getattr(server_args, name, None)!r} (expected {expected!r})"
         for name, expected in SIMULATOR_SERVER_ARG_OVERRIDES.items()

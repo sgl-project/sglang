@@ -221,10 +221,18 @@ class ConfigManager:
 
     @classmethod
     def ignore_cpu_overhead(cls) -> bool:
-        """Whether host CPU time between iterations stays off the simulated clock."""
+        """Whether host CPU time between iterations stays off the simulated clock.
+
+        Only OFFLINE mode supports it: BLOCKING times forwards on the wall clock.
+        """
         if cls._ignore_cpu_overhead is None:
             scheduler = cls._get_raw_config().get("scheduler", {})
-            cls._ignore_cpu_overhead = bool(scheduler.get("ignore_cpu_overhead", False))
+            ignore = bool(scheduler.get("ignore_cpu_overhead", False))
+            if ignore and Envs.simulation_mode() != "OFFLINE":
+                raise ValueError(
+                    "scheduler.ignore_cpu_overhead requires OFFLINE simulation mode"
+                )
+            cls._ignore_cpu_overhead = ignore
         return cls._ignore_cpu_overhead
 
     @classmethod
@@ -235,6 +243,8 @@ class ConfigManager:
         sched_config: SchedulerConfig,
         disaggregation_mode: Optional[str] = None,
     ) -> InferTimePredictor:
+        # Reject unsupported clock accounting before constructing a predictor.
+        cls.ignore_cpu_overhead()
         config = cls._get_raw_config()
         predictor_config = config.get("predictor", {})
         if predictor_config.get("name") == "aisimulate":

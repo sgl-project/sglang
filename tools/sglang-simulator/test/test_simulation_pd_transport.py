@@ -1,4 +1,4 @@
-"""传输适配层单测；真实调度路径由 PD E2E 单独验证。"""
+"""Unit tests of the transport adapter; the PD E2E tests cover the real scheduler path."""
 
 import sys
 from types import ModuleType, SimpleNamespace
@@ -12,6 +12,89 @@ def module(monkeypatch, name, **attrs):
     result.__dict__.update(attrs)
     monkeypatch.setitem(sys.modules, name, result)
     return result
+
+
+@pytest.mark.parametrize("mode", ["OFFLINE", "BLOCKING"])
+@pytest.mark.parametrize("role", ["prefill", "decode", "null"])
+@pytest.mark.parametrize("as_dict", [False, True])
+def test_pd_clock_mode_is_checked_at_launch_and_in_workers(
+    monkeypatch, mode, role, as_dict
+):
+    from sglang_simulator.compat import (
+        SIMULATOR_SERVER_ARG_OVERRIDES,
+        apply_simulator_server_args,
+        validate_simulator_server_args,
+    )
+
+    monkeypatch.setenv("SGLANG_SIMULATOR_OUTPUT_MODE", mode)
+    values = {"disaggregation_mode": role, **SIMULATOR_SERVER_ARG_OVERRIDES}
+    target = dict(values) if as_dict else SimpleNamespace(**values)
+    if mode == "BLOCKING" and role in ("prefill", "decode"):
+        with pytest.raises(ValueError, match="PD simulation requires OFFLINE"):
+            apply_simulator_server_args(target)
+        assert (target if as_dict else vars(target)) == values
+        # A direct engine call must also fail before scheduler initialization.
+        with pytest.raises(ValueError, match="PD simulation requires OFFLINE"):
+            validate_simulator_server_args(SimpleNamespace(**values))
+    else:
+        apply_simulator_server_args(target)
+        validate_simulator_server_args(SimpleNamespace(**target) if as_dict else target)
+
+
+def test_class_registration_defers_transport_until_runtime_start(monkeypatch):
+    from sglang_simulator.simulation.sglang import hook_bootstrap
+
+    events = []
+    monkeypatch.setattr(hook_bootstrap, "_HOOKS_INSTALLED", False)
+    monkeypatch.setattr(
+        hook_bootstrap.sgl_kernel_hook, "install_load_utils_stub", lambda: None
+    )
+    monkeypatch.setattr(
+        hook_bootstrap.sglang_simulator_hook,
+        "install_class_hooks",
+        lambda hooks: events.append("classes"),
+    )
+    monkeypatch.setattr(
+        disaggregation, "install_transport_hooks", lambda: events.append("transport")
+    )
+    hook_bootstrap.install_simulator_hooks()
+    hook_bootstrap.install_simulator_hooks()
+    assert events == ["classes"]
+    hook_bootstrap.install_simulator_runtime_hooks()
+    assert events == ["classes", "transport"]
+
+
+@pytest.mark.parametrize(
+    "entry,module_name,needs_transport",
+    [
+        ("scheduler", "sglang.srt.managers.scheduler", True),
+        ("detokenizer", "sglang.srt.managers.detokenizer_manager", False),
+    ],
+)
+def test_worker_entry_installs_hooks_before_calling_runtime(
+    monkeypatch, entry, module_name, needs_transport
+):
+    from sglang_simulator.simulation.sglang import hook_bootstrap
+
+    events = []
+    monkeypatch.setattr(
+        hook_bootstrap, "install_simulator_hooks", lambda: events.append("classes")
+    )
+    monkeypatch.setattr(
+        hook_bootstrap,
+        "install_simulator_runtime_hooks",
+        lambda: events.extend(["classes", "transport"]),
+    )
+
+    def worker(*args, **kwargs):
+        assert events == (["classes", "transport"] if needs_transport else ["classes"])
+        events.append("worker")
+        return args, kwargs
+
+    module(monkeypatch, module_name, **{f"run_{entry}_process": worker})
+    result = getattr(hook_bootstrap, f"run_simulator_{entry}_process")("arg", rank=1)
+    assert result == (("arg",), {"rank": 1})
+    assert events[-1] == "worker"
 
 
 @pytest.fixture

@@ -83,12 +83,36 @@ def test_request_rate_offline_matches_blocking(tmp_path):
         )
 
 
+@pytest.mark.parametrize("mode", ["OFFLINE", "BLOCKING"])
+@pytest.mark.parametrize("ignore", [False, True])
+def test_ignore_cpu_overhead_requires_offline(monkeypatch, mode, ignore):
+    from sglang_simulator.simulation.manager import ConfigManager
+
+    monkeypatch.setenv("SGLANG_SIMULATOR_OUTPUT_MODE", mode)
+    monkeypatch.setattr(
+        ConfigManager,
+        "_get_raw_config",
+        classmethod(lambda cls: {"scheduler": {"ignore_cpu_overhead": ignore}}),
+    )
+    monkeypatch.setattr(ConfigManager, "_ignore_cpu_overhead", None)
+    if ignore and mode == "BLOCKING":
+        with pytest.raises(ValueError, match="OFFLINE"):
+            ConfigManager.ignore_cpu_overhead()
+        # Initialization fails before loading any predictor or model assets.
+        with pytest.raises(ValueError, match="OFFLINE"):
+            ConfigManager.get_inference_time_predictor(None, None, None)
+    else:
+        assert ConfigManager.ignore_cpu_overhead() is ignore
+
+
+@pytest.mark.parametrize("ignore_cpu_overhead", [False, True])
+@pytest.mark.parametrize("host_work", [0.020, 0.200])
 @pytest.mark.parametrize(
-    "previous_token_time,last_real_time,expected_latency",
-    [(0.1, 100.0, 0.015001), (0.99, 100.0, 0.025), (0.0, 0.0, 0.015001)],
+    "previous_token_time,last_real_time",
+    [(0.1, 100.0), (0.99, 100.0), (0.0, 0.0)],
 )
 def test_offline_idle_host_work_is_counted_once(
-    monkeypatch, previous_token_time, last_real_time, expected_latency
+    monkeypatch, previous_token_time, last_real_time, host_work, ignore_cpu_overhead
 ):
     """Idle host work only delays the next token when it overruns its arrival."""
     from types import SimpleNamespace
@@ -141,7 +165,9 @@ def test_offline_idle_host_work_is_counted_once(
     monkeypatch.setattr(scheduler_hooks, "time", clock)
     monkeypatch.setattr(scheduler_hooks, "request_stats_manager", stats_manager)
     monkeypatch.setattr(
-        scheduler_hooks.ConfigManager, "ignore_cpu_overhead", lambda: False
+        scheduler_hooks.ConfigManager,
+        "ignore_cpu_overhead",
+        lambda: ignore_cpu_overhead,
     )
     hook = scheduler_hooks.C_SchedulerHook
     monkeypatch.setattr(hook, "SIM_MODE", SimulationMode.OFFLINE)
@@ -170,11 +196,27 @@ def test_offline_idle_host_work_is_counted_once(
     try:
         StateManager.set_global_clock(previous_token_time)
         StateManager.set_last_real_time_ts(last_real_time)
-        clock.now += 0.020
+        clock.now += host_work
         scheduler.get_new_batch_prefill()
         clock.now += 0.002
         StateManager.set_current_inference_dur(0.010)
         scheduler.process_batch_result(batch, None)
+        if ignore_cpu_overhead:
+            expected_latency = 0.010001
+        else:
+            arrival_clock = max(
+                previous_token_time + (host_work if last_real_time else 0.0), 1.000001
+            )
+            expected_latency = arrival_clock + 0.015 - 1.0
         assert stats.gen_token_latencies == pytest.approx([expected_latency])
+        assert StateManager.get_last_real_time_ts() == clock.now
+
+        before = StateManager.get_global_clock()
+        clock.now += 0.004
+        scheduler.process_batch_result(None, None)
+        assert StateManager.get_global_clock() - before == pytest.approx(
+            0.0 if ignore_cpu_overhead else 0.007
+        )
+        assert StateManager.get_last_real_time_ts() == clock.now
     finally:
         StateManager.reset()

@@ -57,7 +57,7 @@ pub fn build_policy(
     with_filters(model, &tree, &block_size_oracle, inner)
 }
 
-/// 离线调用复用同一策略与约束，仅把会话过期时钟交给调用者。
+/// Offline use builds the same policies and filters, with the caller owning the session expiry clock.
 #[cfg(feature = "offline")]
 pub struct OfflinePolicy {
     pub policy: Arc<dyn Policy>,

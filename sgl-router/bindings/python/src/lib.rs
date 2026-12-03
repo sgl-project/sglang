@@ -1,7 +1,7 @@
 use pyo3::{exceptions::PyValueError, prelude::*};
 use sgl_router::offline::OfflineRouter;
 
-/// 不启动代理服务、不访问网络的 PD 策略桥接。
+/// PD policy bridge that starts no proxy service and makes no network access.
 #[pyclass]
 struct PyRouter {
     inner: OfflineRouter,

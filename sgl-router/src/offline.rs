@@ -1,4 +1,5 @@
-//! 供离线仿真使用的策略入口：复用在线选择链，不启动服务或后台订阅。
+//! Offline policy entry for simulation: reuses the online selection chain
+//! without starting services or subscriptions.
 
 use std::collections::{HashMap, HashSet};
 use std::sync::{atomic::Ordering, Arc};
@@ -62,7 +63,7 @@ struct RequestInput {
     prefix: Option<PrefixInput>,
 }
 
-/// 一个离线 router 对应一次从空状态开始的工作负载重放。
+/// One offline router replays one workload from empty state.
 pub struct OfflineRouter {
     model: ModelConfig,
     policy: Arc<dyn Policy>,
@@ -77,7 +78,8 @@ pub struct OfflineRouter {
 
 impl OfflineRouter {
     pub fn new(prefill_policy: &str, decode_policy: &str, policy_args: &[String]) -> Result<Self> {
-        // 只接受策略参数，避免离线调用意外加载文件、启用服务或改变模型身份。
+        // Accept policy flags only, so offline use cannot load files, start
+        // services or change model identity.
         for arg in policy_args.iter().filter(|arg| arg.starts_with("--")) {
             let key = arg.split('=').next().unwrap_or(arg);
             ensure!(
@@ -132,7 +134,8 @@ impl OfflineRouter {
         )?
         .into_config()?;
         let model = config.model;
-        // prefix_cache 评分项读取完整 HashTree，不能拿一次 prefix 查询冒充完整事件流。
+        // The prefix_cache score term reads the full HashTree; one prefix lookup
+        // cannot stand in for the KV event stream.
         ensure!(model.fused.as_ref().is_none_or(|terms| terms.iter().all(|term| term.kind != ScoreTermKind::PrefixCache)),
             "offline fused/score_policy requires explicit --fuse without prefix_cache; full KV-event replay is not supplied");
         let clock = Arc::new(MockClock::new(Instant::now()));
@@ -311,7 +314,7 @@ fn snapshot(
     at: Instant,
 ) -> Result<EngineReportedLoadSnapshot> {
     let Some(loads) = loads else {
-        // 与在线订阅未开启时一致，策略使用 router-local in-flight 计数。
+        // As online without KV event subscriptions, policies read router-local in-flight counts.
         return Ok(EngineReportedLoadSnapshot::default());
     };
     ensure!(

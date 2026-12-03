@@ -1,5 +1,6 @@
-"""PD 多轮负载反馈回归：使用合成统计，不启动模型引擎。"""
+"""PD multi-round load feedback regressions on synthetic stats; no engine starts."""
 
+from dataclasses import asdict
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock
@@ -7,6 +8,94 @@ from unittest.mock import Mock
 import pytest
 from sglang_simulator.dataset import GenericRequest, SimpleDataset
 from sglang_simulator.simulation.benchmark import BenchmarkConfig
+from sglang_simulator.simulation.types import RequestStats
+
+
+@pytest.mark.parametrize("ignore_cpu_overhead", [False, True])
+def test_pd_blocking_is_rejected_before_starting_instances(
+    monkeypatch, ignore_cpu_overhead
+):
+    monkeypatch.syspath_prepend(str(Path(__file__).parents[3]))
+    monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "")
+    from benchmark.simulator import pd_bench_runner
+
+    monkeypatch.setenv("SGLANG_SIMULATOR_OUTPUT_MODE", "BLOCKING")
+    monkeypatch.setattr(
+        pd_bench_runner.ConfigManager,
+        "ignore_cpu_overhead",
+        lambda: ignore_cpu_overhead,
+    )
+    router_factory = Mock(side_effect=AssertionError("router must not be built"))
+    engine_factory = Mock(side_effect=AssertionError("engine must not start"))
+    monkeypatch.setattr(pd_bench_runner, "PDRouter", router_factory)
+    monkeypatch.setattr(pd_bench_runner, "SGLangBenchmarkRunner", engine_factory)
+    with pytest.raises(ValueError, match="PD simulation requires OFFLINE"):
+        pd_bench_runner.PDDisaggBenchmarkRunner(object(), object())
+    router_factory.assert_not_called()
+    engine_factory.assert_not_called()
+
+
+@pytest.mark.parametrize("origin", [0.0, 100.0, 1_700_000_000.0])
+@pytest.mark.parametrize("reverse", [False, True])
+def test_pd_metrics_are_time_translation_invariant(monkeypatch, origin, reverse):
+    monkeypatch.syspath_prepend(str(Path(__file__).parents[3]))
+    monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "")
+    from benchmark.simulator.pd_bench_runner import PDDisaggBenchmarkRunner
+
+    stats = [
+        RequestStats(
+            rid=f"r-{i}",
+            created_time=origin + i,
+            queue_start=origin + i,
+            queue_end=origin + i + 0.25,
+            last_event_time=origin + i + 2,
+            input_length=4,
+            output_length=2,
+            gen_token_latencies=[1.0, 1.0],
+            kv_prefill_chunks=[{"t": origin + i + 1, "extend_end": 4}],
+        )
+        for i in range(2)
+    ]
+    if reverse:
+        stats.reverse()
+    before = [asdict(stat) for stat in stats]
+    runner = object.__new__(PDDisaggBenchmarkRunner)
+    runner.prefill_runners = runner.decode_runners = [object()]
+    runner._run_pass = Mock(return_value=([{}], {}))
+    runner.annotate_kv_transfers = Mock(return_value=2)
+    runner.carry_prefill_end_to_decode = Mock(return_value=2)
+    runner.build_combined_request_stats = Mock(return_value=stats)
+    dataset = SimpleDataset(
+        reqs=[GenericRequest(token_ids=[1], input_length=1, output_length=2)] * 2
+    )
+
+    metrics = runner._simulate(BenchmarkConfig(), dataset)
+    assert metrics["duration"] == pytest.approx(3.0)
+    assert metrics["request_throughput"] == pytest.approx(2 / 3)
+    assert metrics["input_throughput"] == pytest.approx(8 / 3)
+    assert metrics["output_throughput"] == pytest.approx(4 / 3)
+    assert metrics["concurrency"] == pytest.approx(4 / 3)
+    assert metrics["max_concurrent_requests"] == 2
+    assert metrics["mean_ttft_ms"] == pytest.approx(1000)
+    assert metrics["mean_tpot_ms"] == pytest.approx(1000)
+    assert [asdict(stat) for stat in runner.request_stats] == before
+
+
+def test_pd_empty_workload_runs_both_passes(monkeypatch):
+    monkeypatch.syspath_prepend(str(Path(__file__).parents[3]))
+    monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "")
+    from benchmark.simulator.pd_bench_runner import PDDisaggBenchmarkRunner
+
+    runner = object.__new__(PDDisaggBenchmarkRunner)
+    # Engines are never touched: an empty pass must return before using them.
+    runner.prefill_runners = runner.decode_runners = [object()]
+    runner.routes = runner.transfers = {}
+    runner.annotate_kv_transfers = Mock(return_value=None)
+    metrics = runner._simulate(BenchmarkConfig(), SimpleDataset(reqs=[]))
+    assert metrics["completed"] == 0
+    assert metrics["request_throughput"] == 0
+    assert metrics["prefill"] == metrics["decode"] == [None]
+    assert runner.request_stats == []
 
 
 @pytest.mark.parametrize(

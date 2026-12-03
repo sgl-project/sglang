@@ -1,4 +1,4 @@
-"""新版原生路由 binding 的 CPU 契约测试，不启动 SGLang 引擎。"""
+"""CPU contract tests of the sgl-router policy binding; no SGLang engine starts."""
 
 import json
 

@@ -439,7 +439,7 @@ class C_SchedulerHook(BaseHook):
                     )
                     # Host work can consume the idle gap; do not charge it again after the jump.
                     last_real_time = StateManager.get_last_real_time_ts()
-                    if last_real_time:
+                    if last_real_time and not ConfigManager.ignore_cpu_overhead():
                         StateManager.step_global_clock(max(now - last_real_time, 0.0))
                     StateManager.set_global_clock(
                         max(StateManager.get_global_clock(), next_created_time + 1e-6)
@@ -479,7 +479,7 @@ class C_SchedulerHook(BaseHook):
             if new_batch is not None:
                 for req in new_batch.reqs:
                     req_stats = request_stats_manager.get_req_stats(req.rid)
-                    # 单 token 请求随后直接结束，没有 forward 回调记录服务延迟。
+                    # A single-token request finishes next, with no forward to record its service time.
                     if (
                         req_stats.output_length == 1
                         and not req_stats.gen_token_latencies
@@ -667,9 +667,10 @@ class C_SchedulerHook(BaseHook):
                 )
             else:
                 now = time.time()
-                StateManager.step_global_clock(
-                    now - StateManager.get_last_real_time_ts()
-                )
+                if not ConfigManager.ignore_cpu_overhead():
+                    StateManager.step_global_clock(
+                        max(now - StateManager.get_last_real_time_ts(), 0.0)
+                    )
                 StateManager.set_last_real_time_ts(now)
 
             return ret

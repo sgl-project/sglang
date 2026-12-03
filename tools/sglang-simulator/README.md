@@ -143,7 +143,8 @@ AISimulate environment with the real SDK installed.
 ## Serving mode
 
 Choose a fresh output directory and export it in the server terminal before
-starting the server:
+starting the server (`SGLANG_USE_CPU_ENGINE=1` can be omitted when `sglang-cpu`
+is installed):
 
 ```bash
 export SGLANG_USE_CPU_ENGINE=1
@@ -323,20 +324,23 @@ finally:
     runner.shutdown()
 ```
 
-多实例场景为每个角色传入 `ServerArgs` 列表，并可配置 `PDRouter`。
-路由直接复用当前 `sgl-router` 的 Rust 策略和 P/D 选择链，不启动代理服务。
-先安装同一 checkout 的可选 binding（需要 Rust 工具链）：
+For several instances, pass a list of `ServerArgs` per role and optionally a
+`PDRouter`. Routing reuses the Rust policies and P/D selection chain of
+`sgl-router` directly, without starting a proxy. Install the optional binding
+from the same checkout first (this needs a Rust toolchain):
 
 ```bash
 uv pip install ./sgl-router/bindings/python
 ```
 
-Prefill 默认 `round_robin`，也支持 `random`、`power_of_two`、`load_based`、
-`session_aware`、`cache_aware`、`sticky`、`fused_score`、`score_policy`。
-Decode 独立配置，默认 `power_of_two`，另支持 `legacy_host_affinity`。
-关键字参数对应当前 router CLI 的下划线形式，并沿用其配置校验。
-旧 gateway 的 `manual`、`bucket`、`consistent_hashing`、`prefix_hash` 及
-`cache_threshold` 等旧参数会明确报错，不会静默切换为其他策略。
+Prefill defaults to `round_robin` and also supports `random`, `power_of_two`,
+`load_based`, `session_aware`, `cache_aware`, `sticky`, `fused_score` and
+`score_policy`. Decode is configured separately, defaults to `power_of_two` and
+also supports `legacy_host_affinity`. Keyword arguments are the router's CLI
+flags in snake_case and go through its configuration checks. Removed gateway
+policies (`manual`, `bucket`, `consistent_hashing`, `prefix_hash`) and flags
+such as `cache_threshold` raise an error instead of silently falling back to
+another policy.
 
 ```python
 from benchmark.simulator.pd_bench_runner import PDRouter
@@ -350,23 +354,29 @@ runner = PDDisaggBenchmarkRunner(
 )
 ```
 
-`end_times` 支持 `{rid: seconds}`，也支持
-`{rid: {"prefill": prefill_done, "decode": decode_done}}`，分角色释放负载。
-未提供完成时间时，runner 默认运行两轮（`routing_rounds=2`），用上一轮结果
-估计下一轮的 in-flight 请求数；这是离线迭代估计，不是实时路由反馈。
-`sticky` / `session_aware` 从 `custom_params["headers"]` 读取键，过期时间
-随工作负载的 `created_time` 推进，而不是随运行机器的墙钟推进。
-HTTP/gRPC 共用同一套选择语义；token IDs 由数据集显式提供。
+`end_times` accepts `{rid: seconds}` or
+`{rid: {"prefill": prefill_done, "decode": decode_done}}`, which releases each
+role's load separately. Without completion times, the runner simulates the
+workload twice by default (`routing_rounds=2`) and estimates in-flight requests
+from the previous round; this is an offline iterative estimate, not live routing
+feedback. `sticky` and `session_aware` read their key from
+`custom_params["headers"]`, and sessions expire on the workload's
+`created_time`, not on the host's wall clock. HTTP and gRPC share the same
+selection semantics; token IDs come from the dataset.
 
-缓存感知路由必须在每个请求的 `custom_params["routing_prefix"]` 提供
-`{"query_blocks": N, "matches": {prefill_url: matched_prefix_blocks}}`。
-空 `matches` 表示已知冷缓存，缺失整个快照则报错；仿真不会凭空假设命中。
-`custom_params["routing_engine_loads"]` 可提供按 worker URL 索引的完整
-调度快照，字段与 `offline.rs::EngineLoad` 一致。未提供时使用上游原生的
-router-local 负载回退；提供却遗漏 worker 或必需字段时会失败。
-`fused_score` / `score_policy` 需要显式配置如 `fuse="load_based=1.0"`；
-`prefix_cache` 评分项依赖完整 KV 事件树，当前快照接口不支持，因而明确拒绝。
-此接口不模拟服务发现、健康探测、静态 bucket、DP rank 或网络代理。
+Cache-aware routing requires an explicit snapshot in each request's
+`custom_params["routing_prefix"]`:
+`{"query_blocks": N, "matches": {prefill_url: matched_prefix_blocks}}`.
+Empty `matches` means a known cold cache; a missing snapshot raises, so the
+simulation never assumes hits. `custom_params["routing_engine_loads"]` may
+provide a full per-worker scheduler snapshot keyed by worker URL, with the
+fields of `offline.rs::EngineLoad`. Without it, policies use the router-local
+load fallback, as upstream does; a snapshot missing a worker or a required field
+raises. `fused_score` and `score_policy` need an explicit configuration such as
+`fuse="load_based=1.0"`; the `prefix_cache` score term needs the full KV event
+tree, which the snapshot interface does not provide, so it is rejected. Service
+discovery, health checks, static buckets, DP ranks and the network proxy are not
+simulated.
 
 The run has two passes with a transfer step between them:
 
@@ -382,7 +392,10 @@ The run has two passes with a transfer step between them:
    are serial. As in SGLang, each prefill instance shards its sends over
    `transfer_queues` queues by decode instance, and each queue sends one wave at
    a time. Queues moving data out of one prefill instance, or into one decode
-   instance, share its bandwidth.
+   instance, share its bandwidth. Queue admission compares only each request's
+   next eligible wave, which becomes eligible after its predecessor finishes.
+   Cross-request order can therefore differ from strict production enqueue FIFO;
+   this is a timing-model approximation, not a replay of the worker queue.
 3. The decode pass always starts each request at the end of its own prefill and holds
    it in the transfer queue until the part of the transfer that prefill did not
    hide has elapsed.
@@ -393,15 +406,23 @@ the `kv_layout` (page size, KV bytes per token per rank, chunked prefill size)
 the waves were built from. Each request statistic also carries
 `prefill_instance`, `decode_instance`, `kv_xfer_send_s` (summed send time),
 `kv_xfer_visible_s` (the wait decode observed), `kv_xfer_n_waves`, and
-`kv_xfer_wave_tokens`. All times are on the workload's timeline.
+`kv_xfer_wave_tokens`. Exported request times stay on the workload's timeline;
+aggregate duration and throughput are measured from the first arrival.
 
 Requirements:
 
-- Prefill 的 ServerArgs 仍使用合法的生产后端名称，以保留上游参数校验。
-  simulator 启动入口仅在仿真进程中切换为无网络 manager/sender/receiver，
-  不初始化真实 Mooncake engine；CPU PD 仿真不需要安装 Mooncake 或 GPU 驱动。
-- `disaggregation_decode_allocation_policy` 仅支持默认的 `early`；
-  `prefill_complete` 的延迟分配与 bootstrap 通知尚未建模，使用时会明确报错。
+- PD simulation requires `SGLANG_SIMULATOR_OUTPUT_MODE=OFFLINE` (the default).
+  `BLOCKING` is rejected before starting PD instances because its wall clock
+  cannot replay the workload and modelled KV deadlines. Non-PD simulation
+  continues to support both modes.
+- Prefill `ServerArgs` keep a valid production transfer backend so upstream
+  argument checks still apply. The simulator entry point swaps in no-network
+  managers, senders and receivers inside the simulation process only and never
+  initializes a Mooncake engine, so CPU PD simulation needs neither Mooncake nor
+  GPU drivers.
+- Only the default `disaggregation_decode_allocation_policy="early"` is
+  supported; deferred allocation and bootstrap notification of
+  `prefill_complete` are not modelled and raise an error.
 - The decode instance always uses the `fake` backend, so decode radix cache is
   unavailable and the whole prompt is transferred.
 
@@ -473,7 +494,8 @@ loads `database_path`. By batch phase, a bundle with separate `prefill` and
 token and `prefill` for every other batch; `prefill_scale_factor` and
 `decode_scale_factor` scale the two phases, as they do for `aisimulate`.
 Set `scheduler.ignore_cpu_overhead` to `true` to keep the simulator's own host
-time off the simulated clock.
+time off the simulated clock. It requires the default `OFFLINE` simulation mode;
+`BLOCKING` times forwards on the wall clock and rejects it.
 
 ## Workload formats
 
