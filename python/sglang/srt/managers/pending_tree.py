@@ -126,7 +126,7 @@ class PendingQueueTree:
         if not isinstance(tree_cache, UnifiedRadixCache):
             return f"{type(tree_cache).__name__} is not a unified radix cache"
         core = tree_cache.tree_core
-        if type(core) is not UnifiedTreeCore:
+        if not isinstance(core, UnifiedTreeCore):
             return (
                 f"the {type(core).__name__} tree core cannot be mirrored; "
                 "use the Python tree core "
