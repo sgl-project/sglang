@@ -867,34 +867,63 @@ class Mxfp4MoEMethod(FusedMoEMethodBase):
                 )
             if self.use_mega_moe:
                 # MegaMoE consumes the same transformed sf, plus its own
-                # interleaved/UTCCP weight layout. K3 routes EVERY batch
+                # interleaved/UTCCP weight layout. K3 and Ergo route EVERY batch
                 # through mega (the megamoe backend has no a2a fallback), so
                 # the contig-layout originals are dead weight — repoint the
                 # params at the mega tensors to reclaim ~1.9GB/layer/rank
                 # (keeping both layouts OOMs: 92 layers double the experts).
+                # lazy: deep_gemm is an optional CUDA extension
                 from deep_gemm import transform_weights_for_mega_moe
 
                 from sglang.srt.layers.moe.mega_moe import (
+                    _is_mega_moe_localization_enabled,
                     _mega_moe_mma_type,
                     check_mega_moe_shapes,
+                    is_mega_moe_relu2,
                 )
 
                 mma_type = _mega_moe_mma_type(layer)
+                relu2 = is_mega_moe_relu2(_moe_runner_config(layer, self))
+                if relu2:
+                    # lazy: avoids importing ergo_mega_moe on non-Ergo quantization paths
+                    from sglang.srt.layers.moe.ergo_mega_moe import (
+                        check_deepgemm_relu2_megamoe_support,
+                    )
+
+                    check_deepgemm_relu2_megamoe_support()
+                    if mma_type != "fp8xfp4":
+                        raise ValueError(
+                            "DeepGEMM ReLU2 MegaMoE requires mma_type='fp8xfp4'; "
+                            f"got {mma_type!r} (disable --enable-w4a4-mxfp4-megamoe)."
+                        )
                 check_mega_moe_shapes(
                     hidden=layer.w13_weight.shape[2] * 2,
-                    intermediate=layer.w13_weight.shape[1] // 2,
+                    intermediate=layer.w13_weight.shape[1] // (1 if relu2 else 2),
                     mma_type=mma_type,
+                    relu2=relu2,
                 )
+                transform_kwargs = {"mma_type": mma_type}
+                if relu2:
+                    transform_kwargs["activation"] = "relu2"
                 l1_pair, l2_pair = transform_weights_for_mega_moe(
                     (layer.w13_weight.data, layer.w13_weight_scale.data),
                     (layer.w2_weight.data, layer.w2_weight_scale.data),
-                    mma_type=mma_type,
+                    **transform_kwargs,
                 )
+                w13, w2 = l1_pair[0], l2_pair[0]
+                if relu2 and _is_mega_moe_localization_enabled():
+                    # lazy: deep_gemm is an optional CUDA extension
+                    import deep_gemm
+
+                    l1_pair = (deep_gemm.localize(w13), l1_pair[1])
+                    l2_pair = (deep_gemm.localize(w2), l2_pair[1])
+                    w13, w2 = l1_pair[0].transpose(0, 1), l2_pair[0].transpose(0, 1)
+                    layer._mega_moe_weights_localized = True
                 layer.mega_l1_weights = l1_pair
                 layer.mega_l2_weights = l2_pair
-                layer.w13_weight.data = l1_pair[0]
+                layer.w13_weight.data = w13
                 layer.w13_weight_scale.data = l1_pair[1]
-                layer.w2_weight.data = l2_pair[0]
+                layer.w2_weight.data = w2
                 layer.w2_weight_scale.data = l2_pair[1]
                 layer._mega_moe_weights_built = True
             layer._mxfp4_backend = "deep_gemm"

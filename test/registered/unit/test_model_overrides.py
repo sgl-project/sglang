@@ -1114,6 +1114,41 @@ class TestErgoServingBundle(CustomTestCase):
                 for name, value in expected.items():
                     self.assertEqual(resolution_result(sa, name), value)
 
+    def test_megamoe_backend_validation(self):
+        from sglang.srt.arg_groups.model_override_base import dspark_dp_a2a_backends
+        from sglang.srt.arg_groups.model_overrides.ergo import _ergo_overrides
+        from sglang.srt.server_args import ServerArgs
+
+        self.assertIn("megamoe", dspark_dp_a2a_backends("ErgoForCausalLM"))
+
+        def run(is_sm100: bool, **kwargs):
+            with override_platform(
+                is_cuda=True, is_sm90=not is_sm100, is_sm100=is_sm100
+            ):
+                sa = ServerArgs(model_path="dummy", skip_tokenizer_init=True, **kwargs)
+                sa.resolve_once()
+                return _ergo_overrides(sa, None)
+
+        with self.assertRaisesRegex(ValueError, "Blackwell GPU"):
+            run(False, ep_size=8, moe_a2a_backend="megamoe", quantization="mxfp4")
+        with self.assertRaisesRegex(ValueError, "mxfp4 or mxfp8"):
+            run(True, ep_size=8, moe_a2a_backend="megamoe")
+        with self.assertRaisesRegex(ValueError, "enable-w4a4-mxfp4-megamoe"):
+            run(
+                True,
+                ep_size=8,
+                moe_a2a_backend="megamoe",
+                quantization="mxfp4",
+                enable_w4a4_mxfp4_megamoe=True,
+            )
+        for quant in ("mxfp4", "mxfp8"):
+            with self.subTest(quantization=quant):
+                overrides = run(
+                    True, ep_size=8, moe_a2a_backend="megamoe", quantization=quant
+                )
+                self.assertEqual(overrides["moe_runner_backend"], "deep_gemm")
+                self.assertNotIn("moe_a2a_backend", overrides)
+
 
 if __name__ == "__main__":
     unittest.main()

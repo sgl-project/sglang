@@ -26,6 +26,12 @@ from sglang.srt.layers.linear import (
     RowParallelLinear,
 )
 from sglang.srt.layers.logits_processor import LogitsProcessor, LogitsProcessorOutput
+from sglang.srt.layers.moe.ergo_mega_moe import (
+    allocate_ergo_mega_moe_buffer,
+    check_ergo_mega_moe_parallelism,
+    forward_ergo_mega_moe,
+    use_ergo_mega_moe,
+)
 from sglang.srt.layers.moe.fused_moe_triton import FusedMoE
 from sglang.srt.layers.moe.token_dispatcher.base import (
     CombineInput,
@@ -421,6 +427,9 @@ class ErgoMoEFeedForward(nn.Module):
         self.rms_norm_eps = config.rms_norm_eps
         self.attn_tp_size = get_parallel().attn_tp_size
         self.attn_tp_rank = get_parallel().attn_tp_rank
+        self.use_mega_moe = use_ergo_mega_moe()
+        if self.use_mega_moe:
+            check_ergo_mega_moe_parallelism()
         num_local = num_experts // get_parallel().moe_ep_size
         self.first_local_expert_id = get_parallel().moe_ep_rank * num_local
         self.end_local_expert_id = self.first_local_expert_id + num_local
@@ -484,7 +493,9 @@ class ErgoMoEFeedForward(nn.Module):
     ) -> torch.Tensor:
         shared, _ = self.shared_up_proj(hidden_states)
         shared, _ = self.shared_down_proj(relu2(shared, fast_math=False))
-        if self.attn_tp_size == 1:
+        if self.use_mega_moe:
+            routed = forward_ergo_mega_moe(self, hidden_states)
+        elif self.attn_tp_size == 1:
             routed = self._run_routed_experts(hidden_states)
         else:
             num_tokens = hidden_states.shape[0]
@@ -511,8 +522,14 @@ class ErgoMoEFeedForward(nn.Module):
         )
         return (routed.float() + shared_normed.float()).to(hidden_states.dtype)
 
+    def allocate_mega_moe_buffer(self):
+        return allocate_ergo_mega_moe_buffer(self)
+
+    def compute_router_logits(self, hidden_states: torch.Tensor) -> torch.Tensor:
+        return F.linear(hidden_states.float(), self.gate_kernel.float())
+
     def _run_routed_experts(self, hidden_states: torch.Tensor) -> torch.Tensor:
-        logits = F.linear(hidden_states.float(), self.gate_kernel.float())
+        logits = self.compute_router_logits(hidden_states)
         topk_output = self.topk_router(hidden_states, logits)
         dispatcher = self.experts.dispatcher
         dispatch_output = dispatcher.dispatch(

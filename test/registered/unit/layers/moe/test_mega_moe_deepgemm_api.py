@@ -16,7 +16,7 @@ from sglang.test.test_utils import CustomTestCase, maybe_stub_sgl_kernel
 
 maybe_stub_sgl_kernel()
 
-from sglang.srt.layers.moe import MoeA2ABackend, MoeRunnerBackend
+from sglang.srt.layers.moe import MoeA2ABackend, MoeRunnerBackend, ergo_mega_moe
 from sglang.srt.layers.moe import mega_gate as mega_gate_runtime
 from sglang.srt.layers.moe import mega_moe
 from sglang.srt.layers.moe import topk as topk_module
@@ -564,6 +564,389 @@ class TestDeepGemmMegaMoeApi(CustomTestCase):
                 intermediate_hidden=256,
                 mma_type="fp8xfp4",
             )
+
+    @staticmethod
+    def _mock_deep_gemm_relu2(
+        *, include_relu2: bool = True, expose_activations: bool = True
+    ):
+        dg = ModuleType("deep_gemm")
+        dg.__version__ = "0.2.9"
+        mega_mod = ModuleType("deep_gemm.mega")
+        if expose_activations:
+            acts = ["swiglu", "swigluoai", "situ", "powlu_3p5"]
+            if include_relu2:
+                acts.append("relu2")
+            mega_mod._MEGA_MOE_ACTIVATIONS = frozenset(acts)
+
+        class _SymmBuffer:
+            def __init__(
+                self, *args, activation="swiglu", gather_output=False, **kwargs
+            ):
+                pass
+
+        def _fp8_fp4_mega_moe(
+            y,
+            l1_weights,
+            l2_weights,
+            sym_buffer,
+            *,
+            recipe=None,
+            activation=None,
+            fast_math=None,
+            post_expert_norm=False,
+            post_expert_norm_weight=None,
+            post_expert_norm_eps=1e-6,
+            broadcast_y=False,
+        ):
+            pass
+
+        def _transform_weights(l1, l2, activation="swiglu", mma_type="fp8xfp4"):
+            if activation == "relu2" and not include_relu2:
+                raise AssertionError("Unsupported activation `relu2`")
+            return (
+                (l1[0], mega_moe._transpose_mega_moe_sf_for_utccp(l1[1])),
+                (l2[0], mega_moe._transpose_mega_moe_sf_for_utccp(l2[1])),
+            )
+
+        mega_mod.SymmBuffer = _SymmBuffer
+        dg.mega = mega_mod
+        dg.SymmBuffer = _SymmBuffer
+        dg.fp8_fp4_mega_moe = _fp8_fp4_mega_moe
+        dg.transform_weights_for_mega_moe = _transform_weights
+        dg.get_block_m_for_mega_moe = lambda **kwargs: 64
+        return dg, mega_mod
+
+    def test_ergo_megamoe_capability_guard(self):
+        dg_ok, mega_ok = self._mock_deep_gemm_relu2(include_relu2=True)
+        with patch.dict(sys.modules, {"deep_gemm": dg_ok, "deep_gemm.mega": mega_ok}):
+            ergo_mega_moe.check_deepgemm_relu2_megamoe_support()
+
+        dg_probe_ok, mega_probe_ok = self._mock_deep_gemm_relu2(
+            include_relu2=True, expose_activations=False
+        )
+        with patch.dict(
+            sys.modules, {"deep_gemm": dg_probe_ok, "deep_gemm.mega": mega_probe_ok}
+        ):
+            ergo_mega_moe.check_deepgemm_relu2_megamoe_support()
+
+        for label, include_relu2, expose_activations in (
+            ("stock_0_2_9", False, True),
+            ("fallback_probe_reject", False, False),
+        ):
+            with self.subTest(case=label):
+                dg_old, mega_old = self._mock_deep_gemm_relu2(
+                    include_relu2=include_relu2, expose_activations=expose_activations
+                )
+                with (
+                    patch.dict(
+                        sys.modules, {"deep_gemm": dg_old, "deep_gemm.mega": mega_old}
+                    ),
+                    self.assertRaisesRegex(
+                        RuntimeError,
+                        "activation='relu2'.*post_expert_norm_weight.*deepep_v2",
+                    ),
+                ):
+                    ergo_mega_moe.check_deepgemm_relu2_megamoe_support()
+
+        with (
+            patch.dict(sys.modules, {"deep_gemm": None, "deep_gemm.mega": None}),
+            self.assertRaisesRegex(RuntimeError, "not installed.*deepep_v2"),
+        ):
+            ergo_mega_moe.check_deepgemm_relu2_megamoe_support()
+
+    def test_ergo_megamoe_relu2_weight_prep(self):
+        from sglang.srt.layers.quantization.mxfp4 import Mxfp4MoEMethod
+
+        dg, mega_mod = self._mock_deep_gemm_relu2(include_relu2=True)
+        dg.transform_sf_into_required_layout = MagicMock(
+            side_effect=lambda _sf, mn, k, recipe, num_groups, disable_ue8m0_cast: (
+                torch.arange(
+                    num_groups * mn * max(1, k // 128), dtype=torch.int32
+                ).reshape(num_groups, mn, max(1, k // 128))
+            )
+        )
+        transform_calls = []
+        orig_transform = dg.transform_weights_for_mega_moe
+
+        def transform_spy(l1, l2, activation="swiglu", mma_type="fp8xfp4"):
+            transform_calls.append({"activation": activation, "mma_type": mma_type})
+            return orig_transform(l1, l2, activation=activation, mma_type=mma_type)
+
+        dg.transform_weights_for_mega_moe = transform_spy
+
+        # Non-gated ReLU2 MXFP4 passes activation='relu2' and full L1 intermediate.
+        method = object.__new__(Mxfp4MoEMethod)
+        method.use_marlin = False
+        method.use_deep_gemm = False
+        method.use_mega_moe = True
+        method.moe_runner_config = SimpleNamespace(is_gated=False, activation="relu2")
+        w13 = torch.zeros((2, 256, 256), dtype=torch.uint8)
+        w2 = torch.zeros((2, 512, 128), dtype=torch.uint8)
+        layer = SimpleNamespace(
+            w13_weight=torch.nn.Parameter(w13, requires_grad=False),
+            w13_weight_scale=torch.nn.Parameter(
+                torch.zeros((2, 256, 16), dtype=torch.uint8), requires_grad=False
+            ),
+            w2_weight=torch.nn.Parameter(w2, requires_grad=False),
+            w2_weight_scale=torch.nn.Parameter(
+                torch.zeros((2, 512, 8), dtype=torch.uint8), requires_grad=False
+            ),
+            _mega_moe_nvfp4=False,
+            _mega_moe_w4a4=False,
+        )
+        with patch.dict(sys.modules, {"deep_gemm": dg, "deep_gemm.mega": mega_mod}):
+            method.process_weights_after_loading(layer)
+        self.assertTrue(layer._mega_moe_weights_built)
+        self.assertEqual(
+            transform_calls[-1],
+            {"mma_type": "fp8xfp4", "activation": "relu2"},
+        )
+        self.assertEqual(layer.mega_l1_weights[0].data_ptr(), w13.data_ptr())
+        self.assertEqual(
+            layer.w13_weight_scale.data_ptr(), layer.mega_l1_weights[1].data_ptr()
+        )
+
+        # Gated MXFP4 keeps the stock call signature without an activation kwarg.
+        gated_kwargs = []
+
+        def gated_spy(l1, l2, **kwargs):
+            gated_kwargs.append(kwargs)
+            return orig_transform(l1, l2, **kwargs)
+
+        dg.transform_weights_for_mega_moe = gated_spy
+        gated_method = object.__new__(Mxfp4MoEMethod)
+        gated_method.use_marlin = False
+        gated_method.use_deep_gemm = False
+        gated_method.use_mega_moe = True
+        gated_method.moe_runner_config = SimpleNamespace(
+            is_gated=True, activation="silu"
+        )
+        gated_layer = SimpleNamespace(
+            w13_weight=torch.nn.Parameter(
+                torch.zeros((2, 256, 256), dtype=torch.uint8), requires_grad=False
+            ),
+            w13_weight_scale=torch.nn.Parameter(
+                torch.zeros((2, 256, 16), dtype=torch.uint8), requires_grad=False
+            ),
+            w2_weight=torch.nn.Parameter(
+                torch.zeros((2, 512, 64), dtype=torch.uint8), requires_grad=False
+            ),
+            w2_weight_scale=torch.nn.Parameter(
+                torch.zeros((2, 512, 4), dtype=torch.uint8), requires_grad=False
+            ),
+            _mega_moe_nvfp4=False,
+            _mega_moe_w4a4=False,
+        )
+        with patch.dict(sys.modules, {"deep_gemm": dg, "deep_gemm.mega": mega_mod}):
+            gated_method.process_weights_after_loading(gated_layer)
+        self.assertEqual(gated_kwargs, [{"mma_type": "fp8xfp4"}])
+        dg.transform_weights_for_mega_moe = transform_spy
+
+        # Non-gated ReLU2 MXFP8 skips gate/up interleave and retains UTCCP scales only.
+        experts = SimpleNamespace(
+            moe_runner_config=SimpleNamespace(is_gated=False, activation="relu2"),
+            w13_weight=torch.nn.Parameter(
+                torch.zeros((2, 256, 512), dtype=torch.float8_e4m3fn),
+                requires_grad=False,
+            ),
+            w13_weight_scale_inv=torch.nn.Parameter(
+                torch.zeros((2, 256, 16), dtype=torch.uint8), requires_grad=False
+            ),
+            w2_weight=torch.nn.Parameter(
+                torch.zeros((2, 512, 256), dtype=torch.float8_e4m3fn),
+                requires_grad=False,
+            ),
+            w2_weight_scale_inv=torch.nn.Parameter(
+                torch.zeros((2, 512, 8), dtype=torch.uint8), requires_grad=False
+            ),
+            _mega_moe_nvfp4=False,
+            _mega_moe_w4a4=False,
+            register_parameter=lambda name, param: None,
+        )
+        with (
+            patch.dict(sys.modules, {"deep_gemm": dg, "deep_gemm.mega": mega_mod}),
+            patch.object(
+                mega_moe,
+                "_interleave_mega_moe_gate_up",
+                side_effect=AssertionError("ReLU2 must not interleave gate/up"),
+            ),
+        ):
+            mega_moe.build_mega_moe_experts_weights(experts)
+        self.assertTrue(experts._mega_moe_weights_built)
+        self.assertEqual(
+            experts.w13_weight_scale_inv.data_ptr(),
+            experts.mega_l1_weights[1].data_ptr(),
+        )
+
+    def test_forward_ergo_mega_moe_chunking_and_empty_slices(self):
+        hidden, top_k = 8, 2
+        num_ranks = 2
+        capacity = 2
+        buf = SimpleNamespace(
+            num_max_tokens_per_rank=capacity,
+            gathered_y=torch.zeros(
+                (num_ranks * capacity, hidden), dtype=torch.bfloat16
+            ),
+            x=None,
+            x_sf=None,
+            topk_idx=None,
+            topk_weights=None,
+        )
+        seen_slices = []
+        launch_idx = 0
+
+        def fake_pre_dispatch(
+            rows,
+            topk_ids,
+            topk_weights,
+            _x,
+            _x_sf,
+            _topk_idx,
+            _buf_w,
+            *,
+            quant_group_size,
+        ):
+            seen_slices.append(
+                (
+                    rows.shape,
+                    topk_ids.shape,
+                    topk_ids.dtype,
+                    topk_weights.shape,
+                    topk_weights.dtype,
+                    quant_group_size,
+                )
+            )
+
+        def fake_launch(_module, _buf, y):
+            nonlocal launch_idx
+            chunk = y.shape[0] // num_ranks
+            chunk_start = launch_idx * capacity
+            launch_idx += 1
+            for r in range(num_ranks):
+                for c in range(chunk):
+                    y[r * chunk + c].fill_(float(r * 3 + chunk_start + c))
+
+        dsv4_mod = ModuleType("sglang.kernels.ops.moe.dsv4")
+        dsv4_mod.mega_moe_pre_dispatch = fake_pre_dispatch
+        group = SimpleNamespace(size=lambda: num_ranks, rank=lambda: 1)
+        module = SimpleNamespace(
+            experts=SimpleNamespace(_mega_moe_weights_built=True, top_k=top_k),
+            compute_router_logits=lambda rows: rows.float(),
+            topk_router=lambda rows, _logits, *, num_token_non_padded=None: (
+                SimpleNamespace(
+                    topk_ids=torch.zeros((rows.shape[0], top_k), dtype=torch.int64),
+                    topk_weights=torch.ones(
+                        (rows.shape[0], top_k), dtype=torch.bfloat16
+                    ),
+                )
+            ),
+        )
+        batch = SimpleNamespace(
+            moe_num_token_non_padded=lambda: torch.tensor(3, dtype=torch.int32),
+            moe_dp_real_rows=lambda: None,
+        )
+        hidden_states = torch.arange(5 * hidden, dtype=torch.bfloat16).reshape(
+            5, hidden
+        )
+        with (
+            patch.dict(sys.modules, {"sglang.kernels.ops.moe.dsv4": dsv4_mod}),
+            patch.object(ergo_mega_moe, "_ep_group", return_value=group),
+            patch.object(ergo_mega_moe, "get_ergo_mega_moe_buffer", return_value=buf),
+            patch.object(ergo_mega_moe, "_launch", side_effect=fake_launch),
+            forward_context(ForwardContext(None), forward_batch=batch),
+        ):
+            out = ergo_mega_moe.forward_ergo_mega_moe(module, hidden_states)
+            empty_out = ergo_mega_moe.forward_ergo_mega_moe(
+                module, torch.empty((0, hidden), dtype=torch.bfloat16)
+            )
+
+        self.assertEqual(out.shape, (5, hidden))
+        self.assertEqual(empty_out.shape, (0, hidden))
+        self.assertEqual(
+            seen_slices,
+            [
+                ((2, hidden), (2, top_k), torch.int32, (2, top_k), torch.float32, 32),
+                ((0, hidden), (0, top_k), torch.int32, (0, top_k), torch.float32, 32),
+            ],
+        )
+        expected = torch.arange(5, dtype=torch.bfloat16)[:, None].expand(5, hidden)
+        torch.testing.assert_close(out, expected)
+
+    def test_ergo_megamoe_route_into_buffer(self):
+        hidden, top_k = 8, 2
+        buf = SimpleNamespace(x=None, x_sf=None, topk_idx=None, topk_weights=None)
+        router_calls = []
+        dispatch_calls = []
+
+        def fake_topk(rows, _logits, *, num_token_non_padded=None):
+            router_calls.append(
+                (
+                    rows.shape[0],
+                    None
+                    if num_token_non_padded is None
+                    else int(num_token_non_padded.item()),
+                )
+            )
+            return SimpleNamespace(
+                topk_ids=torch.zeros((rows.shape[0], top_k), dtype=torch.int64),
+                topk_weights=torch.ones((rows.shape[0], top_k), dtype=torch.bfloat16),
+            )
+
+        def fake_pre_dispatch(
+            rows,
+            topk_ids,
+            topk_weights,
+            _x,
+            _x_sf,
+            _topk_idx,
+            _buf_w,
+            *,
+            quant_group_size,
+        ):
+            dispatch_calls.append(
+                (
+                    rows.shape,
+                    topk_ids.shape,
+                    topk_ids.dtype,
+                    topk_weights.shape,
+                    topk_weights.dtype,
+                    quant_group_size,
+                )
+            )
+
+        dsv4_mod = ModuleType("sglang.kernels.ops.moe.dsv4")
+        dsv4_mod.mega_moe_pre_dispatch = fake_pre_dispatch
+        module = SimpleNamespace(
+            experts=SimpleNamespace(top_k=top_k),
+            compute_router_logits=lambda rows: rows.float(),
+            topk_router=fake_topk,
+        )
+        batch = SimpleNamespace(
+            moe_num_token_non_padded=lambda: torch.tensor(2000, dtype=torch.int32),
+            moe_dp_real_rows=lambda: None,
+        )
+        rows = torch.zeros((3, hidden), dtype=torch.bfloat16)
+        empty = torch.empty((0, hidden), dtype=torch.bfloat16)
+
+        with (
+            patch.dict(sys.modules, {"sglang.kernels.ops.moe.dsv4": dsv4_mod}),
+            forward_context(ForwardContext(None), forward_batch=batch),
+        ):
+            ergo_mega_moe._route_into_buffer(module, buf, rows, chunk_start=0)
+            ergo_mega_moe._route_into_buffer(module, buf, rows, chunk_start=1920)
+            ergo_mega_moe._route_into_buffer(module, buf, rows, chunk_start=3840)
+            ergo_mega_moe._route_into_buffer(module, buf, empty, chunk_start=1920)
+
+        self.assertEqual(router_calls, [(3, None), (3, 80), (3, 0)])
+        self.assertEqual(
+            dispatch_calls,
+            [
+                ((3, hidden), (3, top_k), torch.int32, (3, top_k), torch.float32, 32),
+                ((3, hidden), (3, top_k), torch.int32, (3, top_k), torch.float32, 32),
+                ((3, hidden), (3, top_k), torch.int32, (3, top_k), torch.float32, 32),
+                ((0, hidden), (0, top_k), torch.int32, (0, top_k), torch.float32, 32),
+            ],
+        )
 
 
 if __name__ == "__main__":
