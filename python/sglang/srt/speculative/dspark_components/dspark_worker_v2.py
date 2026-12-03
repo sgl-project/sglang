@@ -9,6 +9,7 @@ from sglang.kernels.ops.speculative.dspark.blockwise_rejection import (
 )
 from sglang.srt.configs.draft_parallel import DraftParallelSpec, DraftTPExecution
 from sglang.srt.configs.hybrid_arch import mambaish_config
+from sglang.srt.configs.model_execution import draft_model_scope
 from sglang.srt.environ import envs
 from sglang.srt.layers.dp_attention import get_dp_tp_group
 from sglang.srt.layers.moe.utils import get_moe_a2a_backend
@@ -400,12 +401,13 @@ class DSparkWorkerV2(BaseSpecWorker):
                 raise RuntimeError(
                     "DSpark requires the target model to expose `lm_head` with `weight`."
                 )
-            self.draft_model.attach_shared_modules(
-                embed_tokens=unwrap_lora_layer(
-                    self._resolve_target_embed_tokens(target_model)
-                ),
-                lm_head=lm_head,
-            )
+            with draft_model_scope():
+                self.draft_model.attach_shared_modules(
+                    embed_tokens=unwrap_lora_layer(
+                        self._resolve_target_embed_tokens(target_model)
+                    ),
+                    lm_head=lm_head,
+                )
         self._target_hidden_projection_enabled = False
 
         self._acceptance_estimator = self._build_acceptance_estimator()
@@ -635,7 +637,8 @@ class DSparkWorkerV2(BaseSpecWorker):
         )
 
         if self._is_pd_prefill and not self._draft_is_moe:
-            self.draft_model.prune_to_ctx_kv_injection()
+            with draft_model_scope():
+                self.draft_model.prune_to_ctx_kv_injection()
 
     def _build_verify_executor(self, **kwargs):
         return TargetVerifyExecutor(**kwargs)

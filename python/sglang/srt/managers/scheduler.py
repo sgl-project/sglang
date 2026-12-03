@@ -54,6 +54,7 @@ from sglang.srt.runtime_context import (
     get_schedule,
     get_serving,
     get_spec,
+    install_model_execution_configs,
     is_scheduler_io_rank,
     publish,
     spawn_world_rank,
@@ -89,6 +90,13 @@ from sglang.srt.configs.model_config import (
     is_deepseek_v4,
     is_minimax_sparse,
     is_unlimited_ocr_v2,
+)
+from sglang.srt.configs.model_execution import (
+    ModelRole,
+    model_execution_config,
+    model_role_scope,
+    resolve_model_execution_configs,
+    roles_with_models,
 )
 from sglang.srt.constrained.grammar_manager import GrammarManager
 from sglang.srt.debug_utils.pr_fix_toggle import maybe_revert_pr_fix
@@ -635,6 +643,9 @@ class Scheduler(
 
         # Init mamba backend
         self.init_mamba_backend()
+
+        # Resolve each model's execution choices before any worker is built
+        self.init_model_execution_configs()
 
         # Must precede init_model_worker: revert targets like _init_pools run during it,
         # so patching them afterwards is a no-op.
@@ -1236,8 +1247,35 @@ class Scheduler(
     def init_all_cuda_graphs(self):
         """Capture cuda graphs for all workers."""
         self.tp_worker.init_cuda_graphs()
+        if model_execution_config(ModelRole.DRAFT) is not None:
+            # The target's graphs took memory: every rank, including stages
+            # without a draft, refreshes the shared DeepGEMM budget here.
+            from sglang.srt.model_executor.model_runner_components.cuda_graph_setup import (
+                refresh_deep_gemm_layout_memory_budget,
+            )
+
+            refresh_deep_gemm_layout_memory_budget(
+                self.tp_worker.model_runner, only_if_initialized=True
+            )
         if self.draft_worker is not None:
             self.draft_worker.init_cuda_graphs()
+
+    def init_model_execution_configs(self):
+        model_configs = {ModelRole.TARGET: self.model_config}
+        if ModelRole.DRAFT in roles_with_models(self.spec_algorithm):
+            spec = get_spec()
+            model_configs[ModelRole.DRAFT] = ModelConfig.from_server_args(
+                self.server_args,
+                model_path=spec.speculative_draft_model_path,
+                model_revision=spec.speculative_draft_model_revision,
+                is_draft_model=True,
+            )
+        install_model_execution_configs(resolve_model_execution_configs(model_configs))
+        # The scheduler's own per-batch work (DP padding and votes, batch and
+        # two-batch-overlap preparation) describes the served model; runners
+        # and speculative draft work select their own model inside it.
+        self._served_model_scope = ExitStack()
+        self._served_model_scope.enter_context(model_role_scope(ModelRole.TARGET))
 
     def init_model_worker(self):
         # Load model weights.

@@ -1229,8 +1229,8 @@ class TestPrepareServerArgs(CustomTestCase):
             )
 
     def test_draft_moe_runner_backend_explicitness(self):
-        # The draft's NVFP4 MoE layers take their own answer under
-        # speculative_moe_backend_context: a draft backend the user passed is
+        # The draft's NVFP4 MoE layers take their own answer from the draft's
+        # resolved MoE choices: a draft backend the user passed is
         # explicit, an unset one inherits the target's only when it keeps the
         # target's backend.
         def resolve(**kwargs):
