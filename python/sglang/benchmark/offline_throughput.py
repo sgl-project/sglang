@@ -549,6 +549,13 @@ def throughput_test(
 
 
 def cli_main():
+    import sys
+
+    if sys.argv[1:2] == ["steady-decode"]:
+        from sglang.benchmark.steady_decode import main as steady_decode
+
+        return steady_decode(sys.argv[2:])
+
     parser = argparse.ArgumentParser()
     ServerArgs.add_cli_args(parser)
     BenchArgs.add_cli_args(parser)
