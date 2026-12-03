@@ -521,6 +521,35 @@ def test_corrector_rollout_is_folded_into_the_draft_graph(monkeypatch):
     assert worker._corrector_sampler is sampler
 
 
+def test_candidate_topk_on_a_tied_embedding_head_under_tp(monkeypatch):
+    """Gemma-4 ties lm_head to embed_tokens, a plain nn.Embedding that holds the
+    whole vocabulary on every TP rank. Treating it as a vocab shard crashed the
+    draft graph capture (no shard_indices); the candidates must come from the
+    full local logits with no all-gather (the head has no tp_group)."""
+    torch.manual_seed(0)
+    k = 4
+    hidden = torch.randn(3, 8, dtype=torch.bfloat16)
+    lm_head = torch.nn.Embedding(16, 8).to(torch.bfloat16)
+
+    monkeypatch.setattr(
+        "sglang.srt.models.dflash.get_parallel",
+        lambda: SimpleNamespace(tp_size=2),
+    )
+    monkeypatch.setattr(
+        "sglang.srt.models.dflash.radix_topk",
+        lambda logits, k: torch.topk(logits, k, dim=-1),
+    )
+
+    ids, vals, lse = candidate_topk(hidden, lm_head, k)
+
+    expected_vals, expected_ids = torch.topk(
+        torch.matmul(hidden, lm_head.weight.T), k, dim=-1
+    )
+    torch.testing.assert_close(ids, expected_ids)
+    torch.testing.assert_close(vals, expected_vals)
+    assert lse is None
+
+
 def test_disabled_selector_sampling_forces_greedy_draft():
     from sglang.srt.sampling import sampling_params_pool as sp_pool
     from sglang.srt.speculative import dflash_worker_v2 as worker_mod

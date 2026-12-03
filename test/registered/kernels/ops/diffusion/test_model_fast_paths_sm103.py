@@ -7,8 +7,13 @@ import sys
 
 import pytest
 import torch
+import torch.nn.functional as F
 
 from sglang.kernels.ops.diffusion import try_flux2_token_cat_nvfp4
+from sglang.multimodal_gen.runtime.models.vaes.fast_path_gate import VaeFastPathGate
+from sglang.multimodal_gen.runtime.models.vaes.qwen_image21_vae_cuda_opt import (
+    FusedUpsample2xConv,
+)
 from sglang.test.ci.ci_register import register_cuda_ci
 
 # Diffusion-only PRs use one B300. The full GPU suite also covers this path.
@@ -17,7 +22,7 @@ register_cuda_ci(est_time=10, stage="base-c", runner_config="8-gpu-b300")
 
 pytestmark = pytest.mark.skipif(
     not torch.cuda.is_available() or torch.cuda.get_device_capability() != (10, 3),
-    reason="FLUX.2 token-cat NVFP4 requires Blackwell SM103",
+    reason="These fast paths require Blackwell SM103",
 )
 
 
@@ -40,6 +45,37 @@ def test_flux2_token_cat_nvfp4_matches_flashinfer():
     assert torch.equal(
         actual_scales.view(torch.uint8), expected_scales.view(torch.uint8)
     )
+
+
+@torch.no_grad()
+def test_qwen21_high_upsample_view_and_weight_lifetime():
+    gate = VaeFastPathGate()
+    gate.enabled = gate.high = True
+    conv = torch.nn.Conv2d(288, 288, 3, padding=1, device="cuda", dtype=torch.bfloat16)
+    chain = torch.nn.Sequential(torch.nn.Upsample(scale_factor=2, mode="nearest"), conv)
+    wrapper = FusedUpsample2xConv(chain, gate).to(memory_format=torch.channels_last)
+    x = torch.randn((1, 288, 512, 512), device="cuda", dtype=torch.bfloat16).contiguous(
+        memory_format=torch.channels_last
+    )
+    cropped = wrapper.forward_no_bias(x)
+    padded = wrapper._sgl_folded
+    assert padded.shape == (288, 320, 4, 4)
+    assert cropped.shape == (1, 288, 1024, 1024)
+    assert cropped.stride(1) == 1 and cropped.stride(3) == 320
+    reference = F.conv_transpose2d(x, padded, stride=2, padding=1)
+    assert torch.equal(cropped, reference[:, :288])
+    del cropped, reference
+    gate.high = False
+    native = wrapper.forward_no_bias(x)
+    assert wrapper._sgl_folded.shape == (288, 288, 4, 4)
+    assert torch.equal(
+        native, F.conv_transpose2d(x, wrapper._sgl_folded, stride=2, padding=1)
+    )
+    del native
+    conv.weight.zero_()
+    gate.high = True
+    assert torch.count_nonzero(wrapper.forward_no_bias(x)).item() == 0
+    assert wrapper.state_dict().keys() == {"1.weight", "1.bias"}
 
 
 if __name__ == "__main__":
