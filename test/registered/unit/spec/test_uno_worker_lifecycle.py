@@ -9,6 +9,7 @@ from unittest.mock import Mock, patch
 
 import torch
 
+from sglang.srt.sampling.sampling_batch_info import SamplingFacts
 from sglang.srt.speculative import uno_info
 from sglang.srt.speculative.uno_cuda_graph_runner import UnoDecodeCudaGraphRunner
 from sglang.srt.speculative.uno_info import UnoDraftInput
@@ -140,7 +141,9 @@ class TestUnoWorkerLifecycle(CustomTestCase):
                         seq_lens_cpu=lengths.clone(),
                         spec_info=state,
                         req_pool_indices=torch.arange(batch_size),
-                        sampling_info=SimpleNamespace(is_all_greedy=True),
+                        sampling_info=SimpleNamespace(
+                            facts=SamplingFacts(all_greedy=True)
+                        ),
                     )
                     gold = []
 
