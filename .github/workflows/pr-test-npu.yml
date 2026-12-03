@@ -8,20 +8,11 @@ name: PR Test (NPU)
 #             diffusion, again narrowed by the coverage recommendation.
 
 on:
-  schedule:
-    - cron: '0 12 * * *'  # Run daily at 12:00 UTC
   pull_request:
     branches:
       - main
       - 'npu/**'
       - 'npu-*'
-  workflow_dispatch:
-    inputs:
-      coverage_mode:
-        description: 'Run in coverage collection mode (uses coverage runners, enables coverage instrumentation, runs setup-covstub)'
-        required: false
-        type: boolean
-        default: false
   workflow_call:
     inputs:
       ref:
@@ -684,7 +675,7 @@ jobs:
 
   extra-c-acc-test-2-npu-a3:
     name: extra-c-acc-test-2-npu-a3
-    needs: [ check-changes, pr-gate, pr-gate-extra, set-image-config, extra-b-test-1-npu-a3, extra-b-test-2-npu-a3, extra-b-test-4-npu-a3, extra-b-test-8-npu-a3, extra-b-test-16-npu-a3, recommend-tests-from-coverage ]
+    needs: [ check-changes, pr-gate, pr-gate-extra, set-image-config, extra-a-test-npu, extra-a-test-npu-cov, recommend-tests-from-coverage ]
     if: >-
       ${{ !failure() && !cancelled() &&
       (inputs.coverage_mode == true || needs.check-changes.outputs.main_package == 'true') &&
@@ -706,7 +697,7 @@ jobs:
 
   extra-c-acc-test-16-npu-a3:
     name: extra-c-acc-test-16-npu-a3
-    needs: [ check-changes, pr-gate, pr-gate-extra, set-image-config, extra-b-test-1-npu-a3, extra-b-test-2-npu-a3, extra-b-test-4-npu-a3, extra-b-test-8-npu-a3, extra-b-test-16-npu-a3, recommend-tests-from-coverage ]
+    needs: [ check-changes, pr-gate, pr-gate-extra, set-image-config, extra-a-test-npu, extra-a-test-npu-cov, recommend-tests-from-coverage ]
     if: >-
       ${{ !failure() && !cancelled() &&
       (inputs.coverage_mode == true || needs.check-changes.outputs.main_package == 'true') &&
@@ -728,7 +719,7 @@ jobs:
 
   extra-c-perf-test-2-npu-a3:
     name: extra-c-perf-test-2-npu-a3
-    needs: [ check-changes, pr-gate, pr-gate-extra, set-image-config, extra-c-acc-test-2-npu-a3, extra-c-acc-test-16-npu-a3, recommend-tests-from-coverage ]
+    needs: [ check-changes, pr-gate, pr-gate-extra, set-image-config, extra-a-test-npu, extra-a-test-npu-cov, recommend-tests-from-coverage ]
     if: >-
       ${{ !failure() && !cancelled() &&
       (inputs.coverage_mode == true || needs.check-changes.outputs.main_package == 'true') &&
@@ -749,7 +740,7 @@ jobs:
 
   extra-c-perf-test-16-npu-a3:
     name: extra-c-perf-test-16-npu-a3
-    needs: [ check-changes, pr-gate, pr-gate-extra, set-image-config, extra-c-acc-test-2-npu-a3, extra-c-acc-test-16-npu-a3, recommend-tests-from-coverage ]
+    needs: [ check-changes, pr-gate, pr-gate-extra, set-image-config, extra-a-test-npu, extra-a-test-npu-cov, recommend-tests-from-coverage ]
     if: >-
       ${{ !failure() && !cancelled() &&
       (inputs.coverage_mode == true || needs.check-changes.outputs.main_package == 'true') &&

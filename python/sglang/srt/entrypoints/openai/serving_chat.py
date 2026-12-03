@@ -3819,9 +3819,7 @@ class OpenAIServingChat(OpenAIServingBase):
                 results.append(parser.finish(effective_tools))
             segments = [(result.normal_text, result.calls) for result in results]
         else:
-            segments = parser.parse_stream_segments(delta)
-            if flush:
-                segments.append(parser.parse_stream_end())
+            segments = parser.parse_stream_segments(delta, finished=flush)
 
         history_tool_calls_cnt = self._get_history_tool_calls_cnt(request)
         for normal_text, calls in segments:
