@@ -49,13 +49,8 @@ GLM_5_3_FLASH_PD_SEP_COMMON_ENVS = {
     "SGLANG_DISAGGREGATION_WAITING_TIMEOUT": "1200",
     "HCCL_SOCKET_IFNAME": NIC_NAME,
     "GLOO_SOCKET_IFNAME": NIC_NAME,
-    # Route torch.cuda to torch.npu via torch_npu's own auto-load and keep the
-    # NPU Inductor backend on ascendc. With the default triton backend, the
-    # first @torch.compile (swiglu_clamped in the vision MLP) loads
-    # torch_npu._inductor.patch_is_gpu(), which calls get_gpu_type.cache_clear()
-    # on the plain-function replacement installed by transfer_to_npu and raises
-    # AttributeError. The ascendc backend skips that patch, so both PD nodes
-    # need these two variables.
+    # torch_npu 26.2.0: the default triton Inductor backend crashes on the first
+    # @torch.compile (get_gpu_type.cache_clear()); ascendc skips that patch.
     "TORCH_TRANSFER_TO_NPU": "1",
     "TORCHINDUCTOR_NPU_BACKEND": "ascendc",
 }
