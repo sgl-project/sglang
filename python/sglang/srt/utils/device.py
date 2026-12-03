@@ -1254,7 +1254,7 @@ def is_mnnvl_fabric_device() -> bool:
 
     The GB200/GB300 superchips are recognized by device name. Other NVLink
     fabric parts (SM107 systems report a generic device name) are recognized
-    by NVML: the GPU has completed NVLink fabric registration."""
+    by successful NVML fabric registration with a nonzero cluster UUID."""
     if not (hasattr(torch, "cuda") and torch.cuda.is_available()):
         return False
     if is_sail():
