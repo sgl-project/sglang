@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import logging
 from http import HTTPStatus
-from typing import TYPE_CHECKING, List
+from typing import TYPE_CHECKING, List, Optional
 
 import torch
 
@@ -37,25 +37,15 @@ class ScheduleBatchDisaggregationDecodeMixin:
         pre_lens = []
         req_pool_indices = []
 
-        # Pre-calculate total size
-        total_size = sum(req.extend_len for req in reqs)
-        extend_num_tokens = total_size
-        out_cache_loc = torch.empty(total_size, dtype=torch.int64, device=self.device)
+        # Pre-calculate total extend tokens for metrics/stats. PREBUILT never
+        # enters a model forward, and filter_batch/merge_batch reset
+        # out_cache_loc to None before prepare_for_decode allocates decode
+        # slots, so skip allocating and copying out_cache_loc on GPU.
+        extend_num_tokens = sum(req.extend_len for req in reqs)
 
-        # Fill the tensor in one pass
-        offset = 0
-        for i, req in enumerate(reqs):
+        for req in reqs:
             req_pool_indices.append(req.kv.req_pool_idx)
             pre_len = req.prefix_len
-
-            chunk = self.req_to_token_pool.req_to_token[req.kv.req_pool_idx][
-                pre_len : pre_len + req.extend_len
-            ]
-            assert offset + req.extend_len <= total_size, (
-                f"Exceeds total size: offset={offset}, req.extend_len={req.extend_len}, total_size={total_size}"
-            )
-            out_cache_loc[offset : offset + req.extend_len] = chunk
-            offset += req.extend_len
 
             seq_len = pre_alloc_fill_len(req)
             seq_lens.append(seq_len)
@@ -101,7 +91,7 @@ class ScheduleBatchDisaggregationDecodeMixin:
         self.seq_lens = async_h2d(seq_lens, dtype=torch.int64, device=self.device)
         self.seq_lens_cpu = torch.tensor(seq_lens, dtype=torch.int64)
         self.orig_seq_lens = async_h2d(seq_lens, dtype=torch.int32, device=self.device)
-        self.out_cache_loc = out_cache_loc
+        self.out_cache_loc = None
         self.seq_lens_sum = sum(seq_lens)
 
         if self.return_logprob:
@@ -120,11 +110,11 @@ class ScheduleBatchDisaggregationDecodeMixin:
             vocab_size=self.model_config.vocab_size, device=self.device
         )
 
-    def process_prebuilt(
+    def prepare_prebuilt_host_and_cache(
         self: ScheduleBatch,
-        future_map: FutureMap,
-    ):
-        """Assign the buffered last input id to schedule batch"""
+    ) -> Optional[torch.Tensor]:
+        """Run host-side bookkeeping, radix cache checkpointing, grammar advance,
+        and pinned token H2D staging for a prebuilt batch on schedule_stream."""
         last_tokens: List[int] = []
         for req in self.reqs:
             last_tokens.append(req.output_ids[-1])
@@ -151,8 +141,21 @@ class ScheduleBatchDisaggregationDecodeMixin:
                         FINISH_ABORT(error_message, HTTPStatus.INTERNAL_SERVER_ERROR)
                     )
                 req.grammar.finished = req.finished()
-        last_tokens_tensor = direct_load_back_ints_to_device(last_tokens, self.device)
+        if not last_tokens:
+            return None
+        return direct_load_back_ints_to_device(last_tokens, self.device)
 
+    def seed_prebuilt_future_map(
+        self: ScheduleBatch,
+        future_map: FutureMap,
+        last_tokens_tensor: Optional[torch.Tensor],
+    ) -> None:
+        """Seed FutureMap (and speculative draft input) for a prebuilt batch."""
+        if last_tokens_tensor is None:
+            last_tokens = [req.output_ids[-1] for req in self.reqs]
+            last_tokens_tensor = direct_load_back_ints_to_device(
+                last_tokens, self.device
+            )
         spec_info = self.spec_algorithm.build_disagg_draft_input(
             self,
             last_tokens_tensor,
@@ -167,3 +170,15 @@ class ScheduleBatchDisaggregationDecodeMixin:
                 self.req_pool_indices, RelayPayload(bonus_tokens=last_tokens_tensor)
             )
             self.input_ids = None
+
+    def process_prebuilt(
+        self: ScheduleBatch,
+        future_map: FutureMap,
+    ):
+        """Assign the buffered last input id to schedule batch"""
+        last_tokens_tensor = (
+            ScheduleBatchDisaggregationDecodeMixin.prepare_prebuilt_host_and_cache(self)
+        )
+        ScheduleBatchDisaggregationDecodeMixin.seed_prebuilt_future_map(
+            self, future_map, last_tokens_tensor
+        )
