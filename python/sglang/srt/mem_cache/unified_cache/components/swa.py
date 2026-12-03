@@ -24,6 +24,7 @@ from sglang.srt.mem_cache.kv.plan import TREE_WINDOW
 from sglang.srt.mem_cache.unified_cache.cache_action import (
     FreeComponentDeviceSlot,
     FreeComponentHostSlot,
+    FreeDeviceKV,
     FreeDeviceKVFullOnly,
     RebuildFullToSWAMapping,
     RecoverEvictedSWA,
@@ -55,9 +56,90 @@ if TYPE_CHECKING:
         CacheAction,
         ComponentAction,
     )
-    from sglang.srt.mem_cache.unified_cache.unified_tree_core import UnifiedTreeNode
+    from sglang.srt.mem_cache.unified_cache.unified_tree_core import (
+        UnifiedLRUList,
+        UnifiedTreeNode,
+    )
     from sglang.srt.mem_cache.unified_cache.unified_tree_core_interface import NodeId
     from sglang.srt.mem_cache.unified_radix_cache import UnifiedRadixCache
+
+
+class SWACheckpointPages:
+    """A checkpoint protects its suffixes only while its entire window is resident."""
+
+    def __init__(self, window: int, page_size: int, ct: ComponentType):
+        self.window = window
+        self.page_size = page_size
+        self.ct = ct
+        self.starts: dict[UnifiedTreeNode, dict[UnifiedTreeNode, int]] = {}
+        self.missing: dict[UnifiedTreeNode, int] = {}
+
+    def _first_live(self, node: UnifiedTreeNode) -> int:
+        value = node.component_data[self.ct].value
+        return (
+            len(node.key) - (len(value) if value is not None else 0)
+        ) // self.page_size
+
+    def update(self, endpoint: UnifiedTreeNode, delta: int) -> None:
+        remaining = self.window
+        node = endpoint
+        missing = 0
+        while remaining > 0 and node.parent is not None:
+            length = len(node.key)
+            if delta > 0:
+                first = max(0, length - remaining) // self.page_size
+                self.starts.setdefault(node, {})[endpoint] = first
+                missing += max(0, self._first_live(node) - first)
+            else:
+                del self.starts[node][endpoint]
+                if not self.starts[node]:
+                    del self.starts[node]
+            remaining -= length
+            node = node.parent
+        if delta > 0:
+            self.missing[endpoint] = missing
+        else:
+            del self.missing[endpoint]
+
+    def resize(self, node: UnifiedTreeNode, live_tokens: int) -> None:
+        if starts := self.starts.get(node):
+            old = self._first_live(node)
+            new = (len(node.key) - live_tokens) // self.page_size
+            for endpoint, first in starts.items():
+                self.missing[endpoint] += max(new, first) - max(old, first)
+
+    def inherit_split(self, prefix: UnifiedTreeNode, suffix: UnifiedTreeNode) -> None:
+        if starts := self.starts.get(suffix):
+            cut = len(prefix.key) // self.page_size
+            for endpoint, first in starts.items():
+                if first < cut:
+                    self.starts.setdefault(prefix, {})[endpoint] = first
+                starts[endpoint] = max(0, first - cut)
+
+    def select(
+        self,
+        oldest: UnifiedTreeNode,
+        lru: UnifiedLRUList,
+        ct: ComponentType,
+        demand: int,
+    ) -> tuple[UnifiedTreeNode, int]:
+        budget = (demand + self.page_size - 1) // self.page_size
+        node = oldest
+        while node is not None:
+            end = len(node.key) // self.page_size
+            first = end - len(node.component_data[ct].value) // self.page_size
+            protected = end
+            if starts := self.starts.get(node):
+                for endpoint, start in starts.items():
+                    if not self.missing[endpoint]:
+                        protected = min(protected, start)
+                        if protected <= first:
+                            break
+            available = protected - first
+            if available > 0:
+                return node, min(available, budget) * self.page_size
+            node = lru.get_prev_no_lock(node)
+        return oldest, self.page_size
 
 
 class SWAComponent(TreeComponent):
@@ -71,6 +153,7 @@ class SWAComponent(TreeComponent):
     """
 
     family = TREE_WINDOW
+    checkpoint_pages: Optional[SWACheckpointPages] = None
 
     @property
     def window_sub_pool(self) -> str:
@@ -326,7 +409,14 @@ class SWAComponent(TreeComponent):
                 if not gates_prefix_match and (node.backuped or not node.evicted):
                     return True
                 return False
-            state["len"] += len(node.key)
+            if (
+                self.checkpoint_pages is not None
+                and cd.value is not None
+                and len(cd.value) < len(node.key)
+            ):
+                state["len"] = len(cd.value)
+            else:
+                state["len"] += len(node.key)
             return state["len"] >= sliding_window_size
 
         return validator
@@ -461,6 +551,29 @@ class SWAComponent(TreeComponent):
         window_start = max(
             params.get_evicted_seqlen(self.component_type), params.prev_prefix_len
         )
+        if self.checkpoint_pages is not None:
+            cd = node.component_data[self.component_type]
+            if cd.value is not None and len(cd.value) < prefix_len:
+                missing = prefix_len - len(cd.value)
+                begin = max(0, window_start - total_prefix_len)
+                if begin >= missing:
+                    return prefix_len
+                owners = node.component_data[BASE_COMPONENT_TYPE].value
+                cache_actions.append(
+                    RecoverSWAWithLockedFull(
+                        node.id,
+                        owners[begin:missing],
+                        value_slice[begin:missing],
+                        component_type=self.component_type,
+                    )
+                )
+                result.record_adopted_range(
+                    self.component_type,
+                    total_prefix_len + begin,
+                    total_prefix_len + missing,
+                )
+                cache_actions.append(FreeDeviceKV([value_slice[missing:prefix_len]]))
+                return begin
         consumed_from = prefix_len
         duplicate_windows = []
         for fragment, start, end in self._segments(
@@ -629,11 +742,15 @@ class SWAComponent(TreeComponent):
         assert new_parent.component_data[self.component_type].session_ids is None
 
         child_swa_value = child.component_data[self.component_type].value
+        if self.checkpoint_pages is not None:
+            self.checkpoint_pages.inherit_split(new_parent, child)
         if child_swa_value is not None:
             split_len = len(new_parent.key)
-            new_parent.component_data[self.component_type].value = child_swa_value[
-                :split_len
-            ].clone()
+            if self.checkpoint_pages is not None:
+                split_len = max(0, len(child_swa_value) - len(child.key))
+            new_parent.component_data[self.component_type].value = (
+                child_swa_value[:split_len].clone() if split_len else None
+            )
             child.component_data[self.component_type].value = child_swa_value[
                 split_len:
             ].clone()
@@ -700,11 +817,16 @@ class SWAComponent(TreeComponent):
             # Pass full indices to free_swa so slots with no SWA pair are
             # skipped. Freeing swa_value directly would double free those
             # entries since they all map to the same sentinel slot.
+            owners = node.component_data[BASE_COMPONENT_TYPE].value
             device_frees[self.component_type].append(
-                node.component_data[BASE_COMPONENT_TYPE].value
+                owners[-len(cd.value) :]
+                if self.checkpoint_pages is not None
+                else owners
             )
             freed = self.reclaimable_value_len(node)
             self.tree_core.component_evictable_size_[ct] -= freed
+            if self.checkpoint_pages is not None:
+                self.checkpoint_pages.resize(node, 0)
             cd.value = None
 
         # Host layer
@@ -785,6 +907,26 @@ class SWAComponent(TreeComponent):
             return None
 
         x = self._evict_device_cursor
+        if self.checkpoint_pages is not None:
+            x, count = self.checkpoint_pages.select(
+                x, lru, ct, self._evict_device_request_cnt - tracker[ct]
+            )
+            cd = x.component_data[ct]
+            if count < len(cd.value):
+                start = len(x.key) - len(cd.value)
+                owners = x.component_data[BASE_COMPONENT_TYPE].value
+                device_frees[ct].append(owners[start : start + count])
+                self.tree_core.adjust_component_size(x.id, ct, -count)
+                self.checkpoint_pages.resize(x, len(cd.value) - count)
+                cd.value = cd.value[count:]
+                tracker[ct] += count
+            else:
+                if x is self._evict_device_cursor:
+                    self._evict_device_cursor = lru.get_prev_no_lock(x)
+                self.tree_core._evict_component_and_detach_lru(
+                    x, self, device_frees, host_frees, cache_actions, tracker=tracker
+                )
+            return None
         assert x.component_data[ct].value is not None
         if (
             self._evict_device_collapse_leaves
@@ -1566,11 +1708,26 @@ class SWAComponent(TreeComponent):
             # freeing only the incoming full, then store the swa on the node.
             swa_value = self._set_swa(action.kept_full, action.incoming_full)
             storage.release_rehomed_owner_rows(action.incoming_full)
+            if self.checkpoint_pages is not None:
+                node = self.tree_core.node_by_id(action.node_id)
+                cd = node.component_data[self.component_type]
+                live = len(cd.value) if cd.value is not None else 0
+                self.checkpoint_pages.resize(node, live + len(swa_value))
+                if cd.value is not None:
+                    cd.value = torch.cat((swa_value, cd.value))
+                    self.tree_core.adjust_component_size(
+                        node.id, self.component_type, len(swa_value)
+                    )
+                    return
             self.tree_core.set_component_device_value(
                 action.node_id, self.component_type, swa_value
             )
             return
         if isinstance(action, SWARebuild):
+            if self.checkpoint_pages is not None:
+                self.checkpoint_pages.resize(
+                    self.tree_core.node_by_id(action.node_id), len(action.source_value)
+                )
             if not self._independent:
                 self.tree_core.set_component_device_value(
                     action.node_id,

@@ -110,6 +110,9 @@ from sglang.srt.mem_cache.unified_cache.components import (
     SWAComponent,
     TreeComponent,
 )
+from sglang.srt.mem_cache.unified_cache.components.swa import (
+    SWACheckpointPages,
+)
 from sglang.srt.mem_cache.unified_cache.linker_attachment import LinkerAttachment
 from sglang.srt.mem_cache.unified_cache.session_ref_tracker import (
     UnifiedSessionRefTracker,
@@ -327,6 +330,32 @@ class UnifiedRadixCache(BasePrefixCache):
         for component in self.components.values():
             component.tree_core = self.tree_core
 
+        self._checkpoint_page_window = None
+        if (
+            envs.SGLANG_ENABLE_CHECKPOINT_AWARE_SWA_EVICTION.get()
+            and self._tree_core_backend == "python"
+            and not params.disable
+            and params.eviction_policy.lower() == "lru"
+            and families == {TREE_TOKEN, TREE_WINDOW, TREE_STATE}
+            and len(self.window_slots()) == 1
+            and params.swa_gates_prefix_match
+            and not params.enable_session_radix_cache
+            and not params.decoder_swa_bounded_replay
+            and not params.component_registry_override
+            and not params.token_to_kv_pool_allocator.hands_out_virtual_ids
+            and not getattr(params.token_to_kv_pool_allocator, "swa_req_ring", False)
+            and not envs.SGLANG_KV_CANARY_PERTURB_REAL_KV_UNUSED_CACHE_PROB.get()
+            and page_interleave_shard_size(params.token_to_kv_pool_allocator) == 1
+        ):
+            window = self.component_of(TREE_WINDOW)
+            state = self.component_of(TREE_STATE)
+            if not state.host_only_checkpoint:
+                pages = SWACheckpointPages(
+                    window.sliding_window_size, params.page_size, window.component_type
+                )
+                window.checkpoint_pages = state.checkpoint_pages = pages
+                self._checkpoint_page_window = window
+
         if (
             page_interleave_shard_size(params.token_to_kv_pool_allocator) > 1
             and not self.tree_core.supports_rotation_base
@@ -487,6 +516,7 @@ class UnifiedRadixCache(BasePrefixCache):
 
     def init_cache_linker(self, cache_linker: UnifiedCacheLinker) -> None:
         """Attach an external KV store directly to the device pools."""
+        self._disable_checkpoint_page_eviction()
         if cache_linker.load_mode == "prefetch":
             self.prefetch_stop_policy = cache_linker.prefetch_policy
             (
@@ -512,6 +542,10 @@ class UnifiedRadixCache(BasePrefixCache):
         """Full reset: destroy entire tree and all state."""
         # In-flight restores still read their host slots; finish them first.
         self._discard_restore_backups()
+        if self._checkpoint_page_window is not None:
+            pages = self._checkpoint_page_window.checkpoint_pages
+            pages.starts.clear()
+            pages.missing.clear()
         self.tree_core.reset()
         self.session_refs.reset()
 
@@ -554,8 +588,21 @@ class UnifiedRadixCache(BasePrefixCache):
 
         self.tree_core.kv_events.record_all_cleared()
 
+    def _disable_checkpoint_page_eviction(self) -> None:
+        window = self._checkpoint_page_window
+        if window is None:
+            return
+        for node in self.tree_core.lru_lists[window.component_type].cache.values():
+            if len(node.component_data[window.component_type].value) < len(node.key):
+                raise ValueError(
+                    "Reset the cache before attaching host storage to partially resident SWA pages"
+                )
+        window.checkpoint_pages = self.component_of(TREE_STATE).checkpoint_pages = None
+        self._checkpoint_page_window = None
+
     def init_hicache(self, server_args: ServerArgs, params: CacheInitParams) -> None:
         """Initialize HiCache infrastructure."""
+        self._disable_checkpoint_page_eviction()
         self.host_memory_mode = get_memory().hicache_host_memory_mode
         # Several windows rebind on a miss instead of branching.
         self._heals_storage_swa_gap = (
