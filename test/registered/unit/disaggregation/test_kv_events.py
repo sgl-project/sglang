@@ -49,8 +49,9 @@ class TestLocalKvEventSource(CustomTestCase):
     def test_advertised_source_delivers_events(self):
         for host, bind, topic in (("*", None, "kv"), ("127.0.0.1", True, "")):
             with self.subTest(host=host):
-                with zmq.Context.instance().socket(zmq.PUB) as probe:
-                    port = probe.bind_to_random_port("tcp://127.0.0.1")
+                # A ZMQ probe socket releases its port asynchronously, so the
+                # publisher could race it; a plain socket closes synchronously.
+                port = get_free_port()
                 publisher = self._publisher(
                     attn_dp_rank=4,
                     endpoint=f"tcp://{host}:{port - 4}",
@@ -100,6 +101,25 @@ class TestShutdown(CustomTestCase):
 
 
 class TestBlockStoredWireFormat(CustomTestCase):
+    def test_request_cache_salt_distinguishes_omitted_from_unsalted(self):
+        for salt in (msgspec.UNSET, None, "tenant-a"):
+            with self.subTest(salt=salt):
+                event = self._event()
+                event.request_cache_salt = salt
+                payload = msgspec.msgpack.encode(event)
+                decoded = msgspec.msgpack.decode(payload)
+                self.assertEqual(
+                    "request_cache_salt" in decoded, salt is not msgspec.UNSET
+                )
+                if salt is not msgspec.UNSET:
+                    self.assertEqual(decoded["request_cache_salt"], salt)
+                self.assertEqual(
+                    msgspec.msgpack.decode(
+                        payload, type=BlockStored
+                    ).request_cache_salt,
+                    salt,
+                )
+
     def _event(self, **extra):
         return BlockStored(
             block_hashes=[123],

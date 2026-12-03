@@ -54,6 +54,10 @@ class HiCacheStorageConfig:
 
     # Whole-page replication can differ from the target's attention layout.
     rank_replicated: Optional[bool] = None
+    # The controller filters storage I/O to pages owned by this rank.
+    kv_sharded_store: bool = False
+    # Page-interleaved File storage elects writers according to page placement.
+    storage_writer_override: Optional[bool] = None
 
     def __post_init__(self):
         if self.dcp_size < 1 or not 0 <= self.dcp_rank < self.dcp_size:
@@ -90,6 +94,8 @@ class HiCacheStorageConfig:
         MLA uses one writer per DCP shard in the first DCP group; with DCP
         disabled, MLA uses TP rank 0 and non-MLA uses every TP rank.
         """
+        if self.storage_writer_override is not None:
+            return self.storage_writer_override
         if self.unified_suffixes is not None and self.attn_cp_rank != 0:
             return False
         return not self.is_rank_replicated or self.tp_rank == self.dcp_rank
@@ -209,6 +215,8 @@ class PoolTransfer:
     # BLOCK_GROUPS geometry: FULL pages per block and keys (pages) per group.
     block_pages: int = 0
     group_pages: int = 0
+    # Logical-page KV sharding: owner class of the first page; owners cycle.
+    start_owner: Optional[int] = None
 
     def __post_init__(self):
         self.name = host_pool_name(self.name)
@@ -410,6 +418,25 @@ class HiCacheStorage(ABC):
         hint metadata, so a later stage that opts in alone gets none there.
         """
         return False
+
+    # A backend that keys objects by its own rank (not by the shared object)
+    # must back up on every rank, even where is_storage_writer elects one
+    # writer for rank-replicated KV such as MLA.
+    requires_rank_local_backup = False
+    # Where HiCache does elect one writer, the backend keys MHA draft and
+    # draft-SWA pools by rank, so every rank backs them up (see
+    # HybridCacheController.should_backup).
+    rank_keyed_mha_drafts = False
+
+    def get_kv_hint_source(self) -> Optional[dict]:
+        """Describe this rank's backend-owned router source, without starting IO.
+
+        Describes configured addresses, not socket readiness or residency.
+        Return None without one; only the owner rank of a shared source
+        reports it. Keys: "dp_rank" (int), "capabilities" (list of str, e.g.
+        "router_hint") and "source_control_endpoint" ("tcp://host:port").
+        """
+        return None
 
     # todo, the page size of storage backend does not have to be the same as the same as host memory pool
     def register_mem_pool_host(self, mem_pool_host: HostKVCache):
@@ -697,6 +724,17 @@ class HiCacheStorageFailureInjector(HiCacheStorage):
     def consumes_kv_hints(self) -> bool:
         return self._backend.consumes_kv_hints()
 
+    @property
+    def requires_rank_local_backup(self) -> bool:
+        return self._backend.requires_rank_local_backup
+
+    @property
+    def rank_keyed_mha_drafts(self) -> bool:
+        return self._backend.rank_keyed_mha_drafts
+
+    def get_kv_hint_source(self) -> Optional[dict]:
+        return self._backend.get_kv_hint_source()
+
     def register_mem_pool_host(self, mem_pool_host: HostKVCache):
         self._backend.register_mem_pool_host(mem_pool_host)
 
@@ -944,7 +982,7 @@ class HiCacheFile(HiCacheStorage):
         attn_cp_rank = storage_config.attn_cp_rank
 
         if not os.path.exists(self.file_path) and tp_rank == 0 and attn_cp_rank == 0:
-            os.makedirs(self.file_path)
+            os.makedirs(self.file_path, exist_ok=True)
             logger.info(f"Created HiCacheFile storage directory at {self.file_path}")
 
         # Metadata cache positive lookup toggle & TTL
@@ -991,6 +1029,7 @@ class HiCacheFile(HiCacheStorage):
             self.file_path,
             owned_suffixes=owned_suffixes,
             tp_rank=tp_rank,
+            allow_eviction=not storage_config.kv_sharded_store,
             extra_config=storage_config.extra_config,
             on_evict=(
                 self.metadata_cache.remove if self.metadata_cache is not None else None

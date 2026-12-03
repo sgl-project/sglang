@@ -9,8 +9,8 @@ import torch
 from sglang.srt.disaggregation.role_switch import (
     _release_prefix_cache_for_role_switch,
 )
+from sglang.srt.managers.req import ReqKvInfo
 from sglang.srt.managers.req_types import FINISH_LENGTH
-from sglang.srt.managers.schedule_batch import ReqKvInfo
 from sglang.srt.managers.scheduler_components.invariant_checker import (
     SchedulerInvariantChecker,
 )
