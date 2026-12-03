@@ -1,4 +1,6 @@
+import logging
 from abc import ABC, abstractmethod
+from inspect import Parameter, signature
 from typing import Any, Optional, Tuple
 
 import torch
@@ -10,6 +12,8 @@ from sglang.srt.distributed.communication_op import (
 from sglang.srt.hardware_backend.npu.utils import is_npu_arch35
 from sglang.srt.runtime_context import get_parallel
 from sglang.srt.utils.device import is_npu
+
+logger = logging.getLogger(__name__)
 
 if is_npu():
     from sgl_kernel_npu.operators import activation as npu_activation_ops
@@ -143,13 +147,33 @@ class NPUSwigluDeepEPKernel(BaseActivation):
         if swiglu_limit is not None:
             assert need_quant and not self._use_oai
         if swiglu_limit is not None and not fused_limit:
-            if not is_npu_arch35():
+            if is_npu_arch35():
+                return
+            try:
                 from sgl_kernel_npu.operators.utils.cann import detect_cann_version
 
-                if detect_cann_version().startswith("9.2."):
-                    from sgl_kernel_npu.operators.activation import swiglu_quant
+                cann_version = detect_cann_version()
+            except (ImportError, RuntimeError, OSError, UnicodeError) as exc:
+                logger.warning_once(
+                    "Fused clipped SwiGLU disabled: CANN version detection failed: %s",
+                    str(exc),
+                )
+                return
+            if not cann_version.startswith("9.2."):
+                return
 
-                    self._fused_clipped_quant = swiglu_quant
+            from sgl_kernel_npu.operators.activation import swiglu_quant
+
+            try:
+                parameters = signature(swiglu_quant).parameters
+            except (TypeError, ValueError):
+                return
+            clamp_param = parameters.get("clamp_before_silu")
+            if clamp_param is not None and clamp_param.kind in (
+                Parameter.KEYWORD_ONLY,
+                Parameter.POSITIONAL_OR_KEYWORD,
+            ):
+                self._fused_clipped_quant = swiglu_quant
             return
         if self._use_oai:
             from sgl_kernel_npu.operators.activation import swiglu_oai_quant
