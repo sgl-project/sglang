@@ -528,9 +528,10 @@ class TestXPUDCPStartupChecks(CustomTestCase):
     def test_dcp_group_smaller_than_the_tp_group_is_admitted(self):
         """tp == dcp is the only shape the rest of this class exercises.
 
-        A DCP group narrower than the TP group is the interesting one: it is what
-        makes attn_tp_size = tp_size // attn_cp_size differ from tp_size, and MLA
-        admits it at any width because the latent KV head is replicated per rank.
+        A DCP group narrower than the TP group is the interesting one: it is
+        what makes the all-gathered query head count below tp_size's worth, and
+        MLA admits either width because the latent KV head is replicated on
+        every rank.
         """
         for tp_size, dcp_size in ((4, 2), (4, 4)):
             with self.subTest(tp_size=tp_size, dcp_size=dcp_size):
@@ -551,6 +552,51 @@ class TestXPUDCPStartupChecks(CustomTestCase):
                     tp_size=tp_size,
                     dcp_size=dcp_size,
                 )
+
+    def test_dsa_model_needs_the_dsa_backend_not_intel_xpu(self):
+        """A DSA model is the one case where --attention-backend intel_xpu is wrong.
+
+        The dense path demands intel_xpu, so this asymmetry is easy to trip on:
+        a DSA model reaches the XPU kernels through --dsa-*-backend instead, and
+        naming intel_xpu directly leaves the sparse path unbuilt.
+        """
+        for backend in ("intel_xpu", "triton"):
+            with self.subTest(attention_backend=backend):
+                self._assert_rejected(
+                    "needs --attention-backend dsa",
+                    model_path=DSA_MODEL_PATH,
+                    attention_backend=backend,
+                )
+
+    def test_mla_all_gathered_query_heads_over_the_kernel_limit_rejected(self):
+        """Checked directly: no real config reaches it through ServerArgs.
+
+        The gather yields heads // attn_tp_size * dcp_size, and dcp_size divides
+        tp_size, so a served model cannot exceed its own head count -- 128 for
+        DeepSeek-V3, exactly the kernel's ceiling. The guard is what keeps a
+        wider group or a smaller attn_tp_size from silently overrunning it.
+        """
+        from sglang.srt.arg_groups.attention_hook import (
+            XPU_MLA_DECODE_MAX_HEADS,
+            _check_xpu_dcp_mla,
+        )
+
+        view = SimpleNamespace(disable_chunked_prefix_cache=False)
+
+        def check(heads, attn_tp_size, dcp_size):
+            model_config = SimpleNamespace(
+                hf_config=SimpleNamespace(architectures=["DeepseekV3ForCausalLM"]),
+                get_max_num_attention_heads=lambda: heads,
+            )
+            _check_xpu_dcp_mla(view, model_config, attn_tp_size, dcp_size)
+
+        # Exactly at the ceiling is admitted, one head past it is not.
+        check(XPU_MLA_DECODE_MAX_HEADS, 1, 1)
+        check(XPU_MLA_DECODE_MAX_HEADS, 2, 2)
+        with self.assertRaisesRegex(ValueError, "all-gathered query heads"):
+            check(XPU_MLA_DECODE_MAX_HEADS + 1, 1, 1)
+        with self.assertRaisesRegex(ValueError, "all-gathered query heads"):
+            check(XPU_MLA_DECODE_MAX_HEADS, 1, 2)
 
 
 class TestXPUDCPBackendGates(CustomTestCase):
