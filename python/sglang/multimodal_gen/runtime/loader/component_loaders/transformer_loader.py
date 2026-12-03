@@ -18,7 +18,6 @@ from sglang.multimodal_gen.runtime.layers.quantization.configs.convrot_int8_conf
     ConvRotInt8Config,
 )
 from sglang.multimodal_gen.runtime.loader.component_loaders.component_loader import (
-    NativeComponentLoaderRequired,
     OnlineQuantizationComponentLoader,
 )
 from sglang.multimodal_gen.runtime.loader.gguf_weights import gguf_weights_iterator
@@ -261,17 +260,6 @@ class TransformerLoader(OnlineQuantizationComponentLoader):
         cpu_offload_flag: bool = False,
     ):
         """Load the transformer based on the model path, and inference args."""
-        if current_platform.is_musa() and server_args.num_gpus > 1:
-            try:
-                self.validate_native_fallback(server_args, component_name)
-            except RuntimeError:
-                pass
-            else:
-                raise NativeComponentLoaderRequired(
-                    "MUSA multi-GPU transformers use the native loader so every "
-                    "rank follows the same weight-loading path"
-                )
-
         component_server_args = _server_args_for_transformer_component(
             server_args,
             component_name,
