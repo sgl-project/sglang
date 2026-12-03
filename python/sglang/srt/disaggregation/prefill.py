@@ -749,9 +749,13 @@ class PrefillBootstrapQueue:
                 req.time_stats.set_wait_queue_entry_time()
                 req.arrival_processed_tokens = self.scheduler.processed_tokens_counter
             else:
-                raise RuntimeError(
-                    f"Unexpected poll state {poll} for req {req.rid} in move_bootstrapped"
+                # A sender past the handshake while its request still waits here
+                # (a racing n>1 fan-out) fails that request, not the scheduler.
+                logger.warning(
+                    f"Unexpected poll state {poll} for req {req.rid} in "
+                    "move_bootstrapped; failing the request."
                 )
+                self.scheduler.handle_bootstrap_failure(req)
 
         move(bootstrapped_reqs, dst)
 
@@ -1475,7 +1479,7 @@ class SchedulerDisaggregationPrefillMixin:
 
                 # In non-overlap-mode, KV is sent in process_prefill_chunk
                 # Only send when req's sender is initialized
-                if self.enable_overlap and not req.pending_bootstrap:
+                if get_schedule().launches_before_result and not req.pending_bootstrap:
                     assert req.metadata_buffer_index >= 0, (
                         f"Req {req.rid} does not have metadata buffer allocated"
                     )
@@ -1778,9 +1782,13 @@ class SchedulerDisaggregationPrefillMixin:
             self.checkpoint_disagg_prefill(req)
             return True
         else:
-            raise RuntimeError(
-                f"Unexpected poll state {poll} for req {req.rid} in handle_pending_bootstrap"
+            # As in move_bootstrapped: fail the request, not the scheduler.
+            logger.warning(
+                f"Unexpected poll state {poll} for req {req.rid} in "
+                "handle_pending_bootstrap; failing the request."
             )
+            self.handle_bootstrap_failure(req)
+            return False
 
     def _can_send_kv_on_transfer_info(self: Scheduler) -> bool:
         """PP resolves parked requests on a cross-stage poll, unified memory may
@@ -1919,7 +1927,7 @@ class SchedulerDisaggregationPrefillMixin:
                     if req.inflight_steps == 0:
                         self.optimistic_release_and_requeue(req)
                 # else: still bootstrapping, keep computing without sending
-            elif computed and self.enable_overlap:
+            elif computed and get_schedule().launches_before_result:
                 # Delay KV transfer to process_batch_result_disagg_prefill when overlap is enabled to ensure results are resolved
                 req.end_send_idx = min(
                     req.extend_end,
@@ -1983,7 +1991,7 @@ class SchedulerDisaggregationPrefillMixin:
         # waits on an event recorded behind it. (Under PP this runs inside
         # forward_stream_ctx, so the send's own index copy already follows
         # every earlier forward.)
-        if self.enable_overlap:
+        if get_schedule().launches_before_result:
             ev = self.device_module.Event()
             ev.record(self.forward_stream)
             req.disagg_kv_sender._next_send_wait_event = ev

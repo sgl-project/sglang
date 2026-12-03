@@ -4445,6 +4445,8 @@ class TestBreakableCudaGraphMultimodalAllowlist(CustomTestCase):
             "Qwen3_5ForConditionalGeneration",
             "Qwen3VLForConditionalGeneration",
             "Qwen3VLMoeForConditionalGeneration",
+            "Gemma4ForConditionalGeneration",
+            "Gemma4UnifiedForConditionalGeneration",
         ):
             with self.subTest(arch=arch):
                 self.assertTrue(is_multimodal_breakable_cuda_graph_supported([arch]))
