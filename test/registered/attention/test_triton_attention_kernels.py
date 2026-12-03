@@ -1083,6 +1083,83 @@ class TestTritonAttention(CustomTestCase):
             self.assertTrue(torch.equal(o_new, o_ref), f"page_size={page_size}")
             self.assertTrue(torch.equal(lse_new, lse_ref), f"page_size={page_size}")
 
+    def test_grouped_decode_attention_mla(self):
+        """MLA decode (has_mla=True reads V out of the K load) against an fp32
+        reference, over paged addressing, permuted kv_indices, uneven lengths and
+        the looped-split launch; the head-tile-first grid must give the same bits
+        as the batch-first one."""
+        from sglang.kernels.ops.attention import decode_attention as da
+
+        device = get_device()
+        dtype = torch.bfloat16
+        D, D_V = 576, 512
+        # (query heads, seq_lens, page_size, max_kv_splits); 64 splits exceeds
+        # _MAX_SPLIT_PROGRAMS, 128 heads is 8 head tiles
+        cases = [
+            (16, [1, 37, 2049], 1, 8),
+            (128, [700, 2049, 5000], 16, 8),
+            (128, [700, 2049, 5000], 1, 64),
+        ]
+        for H_Q, seq_lens, page_size, max_kv_splits in cases:
+            with self.subTest(H_Q=H_Q, page_size=page_size, splits=max_kv_splits):
+                torch.manual_seed(0)
+                B = len(seq_lens)
+                lens = torch.tensor(seq_lens, dtype=torch.int32, device=device)
+                total = int(lens.sum())
+                q = torch.randn(B, H_Q, D, dtype=dtype, device=device)
+                k_buffer = torch.randn(total, 1, D, dtype=dtype, device=device)
+                kv_indptr = torch.zeros((B + 1,), dtype=torch.int32, device=device)
+                kv_indptr[1:] = torch.cumsum(lens, dim=0)
+                kv_indices = torch.randperm(total, device=device)
+                num_kv_splits = torch.clamp((lens + 31) // 32, max=max_kv_splits)
+
+                def run(head_tiles_first):
+                    old = da._head_tiles_first
+                    da._head_tiles_first = lambda batch, head_tiles, core_count: (
+                        head_tiles_first
+                    )
+                    try:
+                        o = torch.zeros(B, H_Q, D_V, dtype=dtype, device=device)
+                        attn_logits = torch.empty(
+                            (B, H_Q, max_kv_splits, D_V),
+                            dtype=torch.float32,
+                            device=device,
+                        )
+                        attn_lse = torch.empty(
+                            (B, H_Q, max_kv_splits), dtype=torch.float32, device=device
+                        )
+                        decode_attention_fwd_grouped(
+                            q,
+                            k_buffer,
+                            k_buffer[..., :D_V],
+                            o,
+                            kv_indptr,
+                            kv_indices,
+                            attn_logits,
+                            attn_lse,
+                            num_kv_splits.to(torch.int32),
+                            max_kv_splits,
+                            D**-0.5,
+                            1.0,
+                            has_mla=True,
+                            page_size=page_size,
+                        )
+                        return o
+                    finally:
+                        da._head_tiles_first = old
+
+                o = run(head_tiles_first=False)
+                self.assertTrue(torch.equal(run(head_tiles_first=True), o))
+                for b in range(B):
+                    k = k_buffer[kv_indices[kv_indptr[b] : kv_indptr[b + 1]], 0].float()
+                    p = torch.softmax(q[b].float() @ k.T * D**-0.5, dim=-1)
+                    ref = p @ k[:, :D_V]
+                    cos_sim = F.cosine_similarity(
+                        ref.flatten(), o[b].float().flatten(), dim=0
+                    )
+                    self.assertGreater(cos_sim.item(), 0.9999)
+                    self.assertTrue(torch.allclose(o[b].float(), ref, atol=1e-2))
+
     def test_grouped_decode_attention_split_programs_bitwise(self):
         """Above _MAX_SPLIT_PROGRAMS splits (deterministic mode sizes the split budget
         by the context length) stage 1 can run fewer blocks that loop over the

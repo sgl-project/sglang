@@ -85,6 +85,21 @@ def _rotate_batch(batch: int, uneven_batch: Optional[torch.Tensor]) -> bool:
 _GROUPED_BLOCK_H = 16
 
 
+def _head_tiles_first(batch: int, head_tiles: int, core_count: int) -> bool:
+    """Whether MLA stage 1 puts the head tiles on the fastest grid axis.
+
+    The head tiles of one request read the same latent KV. With batch fastest they
+    launch ``batch`` blocks apart, so once the batch nears the SM count each tile
+    refetches that KV from DRAM; with the tiles adjacent they share it through L2.
+    """
+    # Measured with 2, 4 and 8 head tiles at batch 32-256: from 2/3 of the SM count up
+    # L40S gains up to 2.5x and A100 up to 1.17x, below it L40S loses up to 12%; H200
+    # gains nothing, so SM8x only. ROTATE_BATCH needs batch on axis 0; HIP is not SM8x.
+    return (
+        head_tiles > 1 and batch * 3 >= core_count * 2 and current_arch().is_sm(major=8)
+    )
+
+
 # gfx950 wants 32 where the HIP path otherwise takes 16. That is the model it was picked
 # against, not something a sweep isolated: at 16 the first dot is a single 16x16 MFMA
 # tile, so the warps only have K=576 to split along and pay a cross-warp reduction every
@@ -609,9 +624,14 @@ def _fwd_grouped_kernel_stage1(
     ROTATE_BATCH: tl.constexpr = False,
     SPLIT_STRIDE: tl.constexpr = 0,
     V_TOKENS_LAST: tl.constexpr = False,
+    HEAD_TILES_FIRST: tl.constexpr = False,
 ):
-    cur_batch = tl.program_id(0)
-    cur_head_id = tl.program_id(1)
+    if HEAD_TILES_FIRST:
+        cur_head_id = tl.program_id(0)
+        cur_batch = tl.program_id(1)
+    else:
+        cur_batch = tl.program_id(0)
+        cur_head_id = tl.program_id(1)
     split_kv_id = tl.program_id(2)
     if ROTATE_BATCH:
         # Only the split rotates: the head tiles of one (request, split) read the same
@@ -954,7 +974,14 @@ def _decode_grouped_att_m_fwd(
         split_stride = _split_programs(
             batch, head_tiles, MAX_KV_SPLITS, _device_core_count(q.device.index or 0)
         )
-    grid = (batch, head_tiles, forced_kv_splits or split_stride or MAX_KV_SPLITS)
+    split_programs = forced_kv_splits or split_stride or MAX_KV_SPLITS
+    head_tiles_first = has_mla and _head_tiles_first(
+        batch, head_tiles, _device_core_count(q.device.index or 0)
+    )
+    if head_tiles_first:
+        grid = (head_tiles, batch, split_programs)
+    else:
+        grid = (batch, head_tiles, split_programs)
 
     k_slot_stride, k_head_stride, k_page_stride, k_tok_stride = _extract_kv_strides(
         k_buffer, page_size
@@ -1022,6 +1049,7 @@ def _decode_grouped_att_m_fwd(
         # MLA ignores the flag; keep it False there so one kernel is compiled, not two.
         V_TOKENS_LAST=not has_mla
         and _v_tokens_last(batch=batch, kv_dtype=v_buffer.dtype, head_dim=Lv),
+        HEAD_TILES_FIRST=head_tiles_first,
         **extra_kargs,
     )
 
