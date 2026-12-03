@@ -173,6 +173,20 @@ def _einsum_scores(q, k, weights):
     return reduce_head_scores(torch.einsum("bhd,nd->bhn", q, k), weights)
 
 
+def _oracle_scores(q, k, weights):
+    """Independent of the GPU's GEMM: the dot products in float64 on the CPU,
+    rounded once to BF16, then the same head reduction. Also returns how far a
+    float32-accumulated result may be from it: each dot may round to the
+    neighbouring BF16 value, which moves its product by up to two BF16 steps of
+    the dot times |weight|, plus one BF16 rounding of the sum."""
+    dots = torch.einsum("bhd,nd->bhn", q.cpu().double(), k.cpu().double())
+    oracle = reduce_head_scores(dots.bfloat16().to(q.device), weights)
+    step = torch.exp2(torch.floor(torch.log2(dots.abs().clamp_min(2.0**-126))) - 7)
+    w = weights.cpu().double().abs().unsqueeze(-1)
+    bound = (2 * step * w).sum(dim=1) + oracle.cpu().double().abs() * 2.0**-7
+    return oracle, bound.to(q.device)
+
+
 class TestIndexerScoresDispatch(unittest.TestCase):
     def test_sm80_takes_fused_scores(self):
         from sglang.srt.layers.attention.dsv4 import dsv41_sparse
@@ -203,7 +217,7 @@ class TestIndexerScoresDispatch(unittest.TestCase):
     torch.cuda.is_available() and torch.version.hip is None, "requires NVIDIA CUDA"
 )
 class TestFusedHeadScoresCUDA(unittest.TestCase):
-    def _check(self, q, k, weights, *, launches=True):
+    def _check(self, q, k, weights, *, launches=True, exact=False):
         expected = _einsum_scores(q, k, weights)
         with mock.patch.object(
             _fused_32_heads, "run", wraps=_fused_32_heads.run
@@ -212,15 +226,21 @@ class TestFusedHeadScoresCUDA(unittest.TestCase):
         self.assertEqual(run.call_count, int(launches))
         self.assertEqual(actual.dtype, torch.float32)
         self.assertEqual(actual.shape, expected.shape)
-        if launches and torch.cuda.get_device_capability() != (8, 0):
-            # Bit-exact where it is enabled (SM80); elsewhere the einsum's
-            # GEMM may accumulate in another order.
-            torch.testing.assert_close(actual, expected, rtol=2e-2, atol=2e-2)
+        where = f"q={tuple(q.shape)}, k={tuple(k.shape)}, strides={q.stride()}"
+        if not launches or torch.cuda.get_device_capability() == (8, 0):
+            # Where the model takes it (SM80), the same bits as einsum + reduce.
+            self.assertTrue(torch.equal(actual, expected), where)
+        if not launches:
+            return
+        # Elsewhere einsum's GEMM is not a reference (cuBLAS may reduce in
+        # another order or in BF16), so compare with the float64 oracle.
+        oracle, bound = _oracle_scores(q, k, weights)
+        if exact:
+            # Every dot product is exact in float32, so any order gives its bits.
+            self.assertTrue(torch.equal(actual, oracle), where)
         else:
-            self.assertTrue(
-                torch.equal(actual, expected),
-                f"q={tuple(q.shape)}, k={tuple(k.shape)}, strides={q.stride()}",
-            )
+            err = (actual.double() - oracle.double()).abs()
+            self.assertTrue(bool((err <= bound).all()), f"{where}: {err.max()}")
 
     @staticmethod
     def _inputs(rows, width, dim, seed):
@@ -233,13 +253,38 @@ class TestFusedHeadScoresCUDA(unittest.TestCase):
 
         return randn(rows, 32, dim), randn(width, dim), randn(rows, 32)
 
+    @staticmethod
+    def _exact_inputs(rows, width, dim, seed):
+        # Integers in [-8, 8]: |dot| <= 64 * dim < 2**24, exact in float32.
+        gen = torch.Generator(device="cuda").manual_seed(seed)
+
+        def ints(*shape):
+            x = torch.randint(-8, 9, shape, device="cuda", generator=gen)
+            return x.to(torch.bfloat16)
+
+        weights = torch.randn(
+            rows, 32, device="cuda", dtype=torch.bfloat16, generator=gen
+        )
+        return ints(rows, 32, dim), ints(width, dim), weights
+
+    _SHAPES = [
+        (rows, width, dim, seed)
+        for rows in (1, 3, 16, 17)
+        for width in (2, 3, 63, 64, 65, 257, 2049)
+        for dim in (64, 128)
+        for seed in (0, 42)
+    ]
+
     def test_fused_shapes(self):
-        for rows in (1, 3, 16, 17):
-            for width in (2, 3, 63, 64, 65, 257, 2049):
-                for dim in (64, 128):
-                    for seed in (0, 42):
-                        with self.subTest(rows=rows, width=width, dim=dim, seed=seed):
-                            self._check(*self._inputs(rows, width, dim, seed))
+        for rows, width, dim, seed in self._SHAPES:
+            with self.subTest(rows=rows, width=width, dim=dim, seed=seed):
+                self._check(*self._inputs(rows, width, dim, seed))
+
+    def test_fused_shapes_exact(self):
+        # Bit-exact against the oracle on every GPU.
+        for rows, width, dim, seed in self._SHAPES:
+            with self.subTest(rows=rows, width=width, dim=dim, seed=seed):
+                self._check(*self._exact_inputs(rows, width, dim, seed), exact=True)
 
     def test_strided_rows(self):
         q, k, weights = self._inputs(34, 1000, 128, 7)
