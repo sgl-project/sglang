@@ -100,13 +100,19 @@ def _check_graph_replays_each_blocks_strided_anchor(topc):
     result = LogitsProcessorOutput(next_token_logits=None, hidden_states=hidden)
     hook = make_draft_sampler_capture_hook(sampler)
 
-    sampler(hidden, batch.input_ids)
+    current_stream = torch.cuda.current_stream()
+    capture_stream = torch.cuda.Stream()
+    capture_stream.wait_stream(current_stream)
+    with torch.cuda.stream(capture_stream):
+        sampler(hidden, batch.input_ids)
+    current_stream.wait_stream(capture_stream)
+
     eager = sampler.out.clone()
     expected = torch.tensor([first_token, last_token], device=device)
     torch.testing.assert_close(eager.view(batch_size, -1)[:, 0], expected)
 
     graph = torch.cuda.CUDAGraph()
-    with torch.cuda.graph(graph):
+    with torch.cuda.graph(graph, stream=capture_stream):
         hook(None, result, batch, batch.input_ids.numel())
 
     graph.replay()
