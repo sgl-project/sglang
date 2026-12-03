@@ -191,19 +191,18 @@ class TransformerBlock(nn.Module):
         dim = embed_dim if embed_dim is not None else dim_head * heads
         self.use_scale = use_scale
 
+        norm_kwargs = {"elementwise_affine": norm_affine, "eps": eps}
         if norm_type == "layer_norm":
             norm_class = nn.LayerNorm
         elif norm_type == "rms_norm":
-            norm_class = nn.RMSNorm
+            if current_platform.is_npu() and norm_affine:
+                norm_class = RMSNorm
+                norm_kwargs = {"eps": eps}
+            else:
+                norm_class = nn.RMSNorm
         else:
             raise ValueError(f"unknown norm_type {norm_type}")
 
-        norm_kwargs = {"elementwise_affine": norm_affine, "eps": eps}
-        if current_platform.is_npu() and norm_type == "rms_norm" and norm_affine:
-            # Keep the FP32 norm input and separate residual rounding below;
-            # only replace the weighted RMSNorm implementation on NPU.
-            norm_class = RMSNorm
-            norm_kwargs = {"eps": eps}
         self.norm1 = norm_class(dim, **norm_kwargs)
         self.attn = Attention(
             heads=heads,

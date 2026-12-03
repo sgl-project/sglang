@@ -33,11 +33,7 @@ def can_encode_while_decoding(
 ) -> bool:
     """Rank-independent eligibility, including ranks that only decode audio/video."""
     return (
-        # Match CudaVideoEncoder.open before callbacks normalize any frames.
-        # Unsupported devices otherwise discard that work and normalize again
-        # after decode; on NPU it also introduces a mid-decode stream sync.
         current_platform.device_type == "cuda"
-        and hasattr(os, "memfd_create")
         and batch.save_output
         and batch.return_file_paths_only
         and not batch.return_raw_frames

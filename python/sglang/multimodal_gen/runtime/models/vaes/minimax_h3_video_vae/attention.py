@@ -100,16 +100,13 @@ def _vit_norm_input(module, hidden_states):
     return hidden_states.to(weight.dtype if weight is not None else hidden_states.dtype)
 
 
-def _apply_qk_norm(module, hidden_states, *, npu_norm=None):
+def _apply_qk_norm(module, hidden_states, npu_norm=None):
     if npu_norm is not None:
         value = _vit_norm_input(module, hidden_states)
         eps = module.eps
         if eps is None:
             eps = torch.finfo(value.dtype).eps
         shape = value.shape
-        # The NPU implementation expects BLC, not a 2D matrix. Merge sequence
-        # and heads, keeping each head's channels as the normalized dimension.
-        # Preserve the existing FP32-input policy and final activation cast.
         value = value.reshape(shape[0], -1, shape[-1]).contiguous()
         return npu_norm(value, eps=eps).reshape(shape).to(hidden_states.dtype)
     if (
@@ -295,12 +292,12 @@ class Attention(nn.Module):
                     self.norm_q, query, npu_norm=self._npu_qk_rms_norm
                 )
             if self.norm_k is not None:
-                key = _apply_qk_norm(
-                    self.norm_k, key, npu_norm=self._npu_qk_rms_norm
-                )
+                key = _apply_qk_norm(self.norm_k, key, npu_norm=self._npu_qk_rms_norm)
             if rotary_pos_emb is not None:
                 query, key = apply_rotary_pos_emb_qk(
-                    query, key, rotary_pos_emb,
+                    query,
+                    key,
+                    rotary_pos_emb,
                     rotary_emb=self.rotary_embedding,
                 )
 
