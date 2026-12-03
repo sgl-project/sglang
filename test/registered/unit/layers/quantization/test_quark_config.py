@@ -36,6 +36,7 @@ from sglang.srt.layers.quantization.quark.schemes.quark_w4a4_mxfp4_moe import (
 )
 from sglang.srt.layers.quantization.quark.utils import check_equal_or_regex_match
 from sglang.srt.models.glm5_next import Glm5NextForConditionalGeneration
+from sglang.srt.models.qwen3_vl import Qwen3VLForConditionalGeneration
 from sglang.test.test_utils import CustomTestCase
 
 _GET_CAP = "sglang.srt.layers.quantization.quark.quark.get_device_capability"
@@ -285,6 +286,29 @@ class TestParseNvfp4Excludes(CustomTestCase):
         # A quantized layer stays un-excluded.
         self.assertFalse(
             check_equal_or_regex_match("model.layers.0.mlp.experts", excludes)
+        )
+
+    def test_glob_matching_sglang_names_survives_the_model_mapper(self):
+        # Qwen3-VL maps `model.language_model.` to `language_model.model.` but
+        # builds its layers under `model.language_model.`: the glob as written
+        # must keep matching them after the mapper renames it.
+        config = QuarkConfig(
+            quant_config=QuarkConfig._create_online_mxfp4_config(
+                model_type="qwen3_vl_moe",
+                source_excludes=_parse_nvfp4_excludes(
+                    {"ignore": ["model.language_model.layers.*.self_attn.o_proj"]}
+                ),
+            ),
+            hf_config=SimpleNamespace(model_type="qwen3_vl_moe"),
+        )
+        config.apply_weight_name_mapper(
+            Qwen3VLForConditionalGeneration.hf_to_sglang_mapper
+        )
+        self.assertTrue(
+            check_equal_or_regex_match(
+                "model.language_model.layers.0.self_attn.o_proj",
+                config.exclude_layers,
+            )
         )
 
 

@@ -70,7 +70,11 @@ WNA16_GROUP = {
 
 def _omni_mapper():
     hf_config = SimpleNamespace(
-        thinker_config=SimpleNamespace(audio_config=SimpleNamespace(encoder_layers=32))
+        thinker_config=SimpleNamespace(
+            audio_config=SimpleNamespace(encoder_layers=32),
+            text_config=SimpleNamespace(num_hidden_layers=48),
+            vision_config=SimpleNamespace(depth=27),
+        )
     )
     return Qwen3OmniMoeForConditionalGeneration.get_hf_to_sglang_mapper(hf_config)
 
@@ -176,6 +180,24 @@ class TestQwen3OmniQuantNames(CustomTestCase):
             with self.subTest(name=orig):
                 self.assertEqual(mapper.apply_list([orig]), [expected])
 
+    def test_vision_qkv_globs_reach_only_vision_blocks(self):
+        """A wildcard before `attn.qkv` could cover the text model's `self_`, so
+        such a glob is pinned to the vision blocks it named in the checkpoint."""
+        mapper = _omni_mapper()
+        cases = {
+            "*attn.qkv": "visual.blocks.*.attn.qkv_proj",
+            "*.attn.qkv": "visual.blocks.*.attn.qkv_proj",
+            "*attn.qkv*": "visual.blocks.*.attn.qkv_proj",
+            "*.0.attn.qkv": "visual.blocks.0.attn.qkv_proj",
+            # already confined to vision: renamed as written
+            "*blocks.*.attn.qkv": "*blocks.*.attn.qkv_proj",
+            "*blocks.1?.attn.qkv": "*blocks.1?.attn.qkv_proj",
+            "thinker.visual.*attn.qkv": "visual.*attn.qkv_proj",
+        }
+        for orig, expected in cases.items():
+            with self.subTest(name=orig):
+                self.assertEqual(mapper.apply_list([orig]), [expected])
+
     def test_regex_entries_pass_through_unchanged(self):
         """`re:` entries reach the matcher exactly as written, as without a mapper.
 
@@ -259,6 +281,18 @@ class TestQwen3OmniQuarkRequantExcludes(CustomTestCase):
         for name in (
             "visual.blocks.0.attn.proj",
             "model.language_model.layers.0.self_attn.qkv_proj",
+        ):
+            with self.subTest(name=name):
+                self.assertFalse(should_ignore_layer(name, ignore=excludes))
+
+    def test_wildcard_qkv_glob_skips_text_and_audio_qkv(self):
+        excludes = self._excludes(["*attn.qkv"])
+        self.assertTrue(
+            should_ignore_layer("visual.blocks.0.attn.qkv_proj", ignore=excludes)
+        )
+        for name in (
+            "model.language_model.layers.0.self_attn.qkv_proj",
+            "audio_tower.layers.0.attn.qkv_proj",
         ):
             with self.subTest(name=name):
                 self.assertFalse(should_ignore_layer(name, ignore=excludes))

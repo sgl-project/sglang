@@ -14,7 +14,9 @@
 # ==============================================================================
 """Inference-only Qwen3-VL model compatible with HuggingFace weights."""
 
+import fnmatch
 import re
+from dataclasses import dataclass, field
 from typing import Iterable, List, Optional, Tuple
 
 import numpy as np
@@ -512,9 +514,16 @@ class Qwen3OmniMoeThinkerForConditionalGeneration(Qwen3VLMoeForConditionalGenera
 # bare substring / glob entry (`attn.qkv`, `*attn.qkv*`). The fused
 # `attn.qkv_proj` and the text model's `self_attn.*` do not match.
 _VISION_QKV_NAME_RE = re.compile(r"(?<!\w)attn\.qkv(?!\w)")
+_GLOB_CHARS_RE = re.compile(r"[*?\[]")
 
 
+@dataclass
 class _Qwen3OmniQuantNameMapper(WeightsMapper):
+    vision_depth: int = 0
+    # the fused text and audio QKV layers SGLang builds; no checkpoint name
+    # spelled `attn.qkv` refers to them
+    non_vision_qkv_names: List[str] = field(default_factory=list)
+
     def _map_name(self, key: str) -> Optional[str]:
         # A `re:` entry is matched against SGLang's module names as is, as it
         # was before this mapper existed: rewriting an arbitrary pattern cannot
@@ -522,7 +531,33 @@ class _Qwen3OmniQuantNameMapper(WeightsMapper):
         # published Qwen3-Omni checkpoint writes one against `attn.qkv`.
         if key.startswith("re:"):
             return key
-        key = _VISION_QKV_NAME_RE.sub("attn.qkv_proj", key, count=1)
+        renamed = super()._map_name(
+            _VISION_QKV_NAME_RE.sub("attn.qkv_proj", key, count=1)
+        )
+        if (
+            renamed is None
+            or renamed == key
+            or not _GLOB_CHARS_RE.search(key)
+            or not _VISION_QKV_NAME_RE.search(key)
+            or not any(
+                fnmatch.fnmatchcase(name, renamed) for name in self.non_vision_qkv_names
+            )
+        ):
+            return renamed
+        # In a glob a wildcard before `attn.qkv` can also cover `self_`, so the
+        # renamed `*attn.qkv_proj` would reach the text model's fused QKV. In
+        # the checkpoint the glob named only vision QKV: name those blocks.
+        blocks = [
+            i
+            for i in range(self.vision_depth)
+            if fnmatch.fnmatchcase(f"thinker.visual.blocks.{i}.attn.qkv", key)
+        ]
+        if blocks and len(blocks) == self.vision_depth:
+            return "visual.blocks.*.attn.qkv_proj"
+        if len(blocks) == 1:
+            return f"visual.blocks.{blocks[0]}.attn.qkv_proj"
+        # no single glob names just those blocks: keep the checkpoint spelling,
+        # which reaches no fused layer
         return super()._map_name(key)
 
 
@@ -532,14 +567,23 @@ class Qwen3OmniMoeForConditionalGeneration(PreTrainedModel):
         """Renames checkpoint module names (quantization ignore lists) to SGLang's."""
         # The audio tower fuses q/k/v into attn.qkv_proj and names out_proj
         # attn.proj; the rules are per layer so text-model names stay untouched.
+        thinker_config = config.thinker_config
+        audio_layers = thinker_config.audio_config.encoder_layers
         audio_attn = {}
-        for layer_idx in range(config.thinker_config.audio_config.encoder_layers):
+        for layer_idx in range(audio_layers):
             ckpt = f"audio_tower.layers.{layer_idx}.self_attn."
             sglang = f"audio_tower.layers.{layer_idx}.attn."
             for shard in ("q_proj", "k_proj", "v_proj"):
                 audio_attn[ckpt + shard] = sglang + "qkv_proj"
             audio_attn[ckpt + "out_proj"] = sglang + "proj"
+        text_layers = thinker_config.text_config.num_hidden_layers
         return _Qwen3OmniQuantNameMapper(
+            vision_depth=thinker_config.vision_config.depth,
+            non_vision_qkv_names=[
+                f"model.language_model.layers.{i}.self_attn.qkv_proj"
+                for i in range(text_layers)
+            ]
+            + [f"audio_tower.layers.{i}.attn.qkv_proj" for i in range(audio_layers)],
             orig_to_new_substr=audio_attn,
             orig_to_new_prefix={
                 "thinker.model.": "model.language_model.",
