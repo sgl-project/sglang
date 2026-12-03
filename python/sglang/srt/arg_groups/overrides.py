@@ -40,6 +40,8 @@ from sglang.srt.arg_groups.model_override_base import (
     _invoke_provider,
     _register_for,
     attention_backends_of,
+    ep_offset_joiner_of,
+    flashinfer_fa2_serves_head_dims,
     get_default_attn_backend,
     is_attention_backend_not_set,
     mamba_extra_buffer_of,
@@ -53,6 +55,7 @@ from sglang.srt.arg_groups.model_override_base import (
 from sglang.srt.arg_groups.prefill_buffer_ceiling import prefill_buffer_ceiling_of
 
 logger = logging.getLogger(__name__)
+from sglang.srt.configs.inkling2 import INKLING2_ARCHS
 from sglang.srt.configs.quant_utils import (
     LOADER_RESOLVED_QUANT_METHODS,
     get_quantization_config,
@@ -251,8 +254,7 @@ def remote_instance_transfer_engine_of(cfg: Any, load_format: Any = None) -> boo
 
     ``load_format`` overrides the config's: a draft runner loading under
     ``--speculative-draft-load-format`` needs its own transfer engine. Every
-    input is a ``model`` leaf, so this serves both the pre-publish member and
-    the post-publish accessor."""
+    input is a ``model`` leaf, so the published ``model`` bag answers it."""
     if cfg.remote_instance_weight_loader_start_seed_via_transfer_engine:
         return True
     if (load_format or cfg.load_format) != "remote_instance":
@@ -396,6 +398,7 @@ _MAMBA_RADIX_CACHE_ARCHS = frozenset(
         "Lfm3ForCausalLM",
         "Lfm3VlForConditionalGeneration",
         "Lfm3AudioForConditionalGeneration",
+        "NemotronH_Nano_Omni_Reasoning_V3",
         "NemotronH_Omni_Reasoning_V3",
         "FalconH1ForCausalLM",
         "JetNemotronForCausalLM",
@@ -434,6 +437,7 @@ _MAMBA_EXTRA_BUFFER_ARCHS = frozenset(
         "Lfm3ForCausalLM",
         "Lfm3VlForConditionalGeneration",
         "Lfm3AudioForConditionalGeneration",
+        "NemotronH_Nano_Omni_Reasoning_V3",
         "NemotronH_Omni_Reasoning_V3",
         # KDA-based: same MambaPool ping-pong machinery as GDN; requires the
         # KDA backend's track-snapshot writes (decode + extend) so donated
@@ -444,7 +448,7 @@ _MAMBA_EXTRA_BUFFER_ARCHS = frozenset(
         # so validate_mamba_extra_buffer runs for these archs and must accept them.
         "InklingForConditionalGeneration",
         "InklingForConditionalGenerationMTP",
-        "Inkling2ForConditionalGeneration",
+        *INKLING2_ARCHS,
     }
 )
 
@@ -454,12 +458,8 @@ def supports_mamba_cache_extra_buffer(view: Any, hf_config: Any) -> bool:
     the configured linear-attention backend (pure read)."""
     from sglang.srt.configs.linear_attn_model_registry import get_linear_attn_spec
 
-    if get_platform().is_xpu:
-        return False
     if hf_config.architectures[0] == "Lfm3ForCausalLM" and get_platform().is_hip:
         # HIP has no extra-buffer hand-off for LFM3 conv-state checkpointing.
-        return False
-    if get_platform().is_xpu:
         return False
     spec = get_linear_attn_spec(hf_config)
     if hf_config.architectures[0] in _MAMBA_EXTRA_BUFFER_ARCHS or (
@@ -478,6 +478,8 @@ def _mamba_radix_cache_resolution(view: Any) -> dict:
     model_arch = hf_config.architectures[0]
 
     in_branch = model_arch in _MAMBA_RADIX_CACHE_ARCHS
+    if model_arch == "Lfm2VlForConditionalGeneration":
+        in_branch = get_platform().is_xpu
     if model_arch == "GraniteMoeHybridForCausalLM":
         in_branch = any(
             layer_type == "mamba"
@@ -496,9 +498,9 @@ def _mamba_radix_cache_resolution(view: Any) -> dict:
     if view.mamba_radix_cache_strategy == "auto":
         wants_overlap = not view.disable_overlap_schedule
         wants_paging = view.page_size is not None and view.page_size > 1
-        if (wants_overlap or wants_paging) and supports_mamba_cache_extra_buffer(
-            view, hf_config
-        ):
+        if (
+            wants_overlap or wants_paging or _intel_xpu_pages_by_default(view)
+        ) and supports_mamba_cache_extra_buffer(view, hf_config):
             declared["mamba_radix_cache_strategy"] = "extra_buffer"
         else:
             declared["mamba_radix_cache_strategy"] = "no_buffer"
@@ -841,10 +843,12 @@ _KIMI_K31_DSA_BACKEND_HIP = "triton"
 
 
 def _kimi_k31_default_dsa_backend(view: Any) -> str:
-    # HiSparse admits only flashmla_kv among the K3.1 backends.
+    # HiSparse and the unified memory pool admit only flashmla_kv among the
+    # K3.1 backends (the unified pages hold block-scaled FP8 rows).
     platform = get_platform()
     if (
         not view.enable_hisparse
+        and not view.enable_unified_memory
         and platform.is_sm100
         and platform.device_sm in (100, 103, 107)
     ):
@@ -936,6 +940,8 @@ _DEEPSEEK_FAMILY_ARCHS = frozenset(
         "Dots3NoteForCausalLM",
         "Xing4_0ForCausalLM",
         "KimiK31ForConditionalGeneration",
+        "GigaChat4ForCausalLM",
+        "GigaChat4ForCausalLMNextN",
     }
 )
 
@@ -1129,6 +1135,7 @@ _FLASHINFER_ALLREDUCE_FUSION_ARCHS = frozenset(
         "Qwen3_5ForConditionalGeneration",
         "NemotronHForCausalLM",
         "NemotronHPuzzleForCausalLM",
+        "NemotronH_Nano_Omni_Reasoning_V3",
         "NemotronH_Omni_Reasoning_V3",
         "Xing4_0ForCausalLM",
     }
@@ -1137,10 +1144,7 @@ _FLASHINFER_ALLREDUCE_FUSION_ARCHS = frozenset(
 
 @register_post_process
 def _flashinfer_allreduce_fusion_auto_enable(view: Any) -> dict:
-    """Enable supported FlashInfer AllReduce fusion after CP and A2A resolution.
-
-    MiMo defaults to CuTeDSL on Blackwell; other supported models use auto.
-    """
+    """Enable supported FlashInfer AllReduce fusion after CP and A2A resolution."""
     model_config = model_config_of(view)
     hf_config = model_config.hf_config
     model_arch = hf_config.architectures[0]
@@ -1171,10 +1175,11 @@ def _flashinfer_allreduce_fusion_auto_enable(view: Any) -> dict:
         view.flashinfer_allreduce_fusion_backend is None
         and (is_mimo or model_arch in _FLASHINFER_ALLREDUCE_FUSION_ARCHS)
         and not prefer_custom_dsv41
-        and (get_platform().is_sm90 or get_platform().is_sm100)
+        # SM90 is left out: on H200 the custom all-reduce plus fused add-RMSNorm
+        # was as fast or faster for the MoE models measured; opt in via the flag.
+        and get_platform().is_sm100
         and view.tp_size > 1
         and not attn_dp_enabled_of(view)
-        and (view.nnodes == 1 or get_platform().is_sm100)
         and view.moe_a2a_backend == "none"
     ):
         if is_confidential_compute():
@@ -1247,6 +1252,26 @@ def _deterministic_is_deepseek_model(view: Any) -> bool:
         ]
     except Exception:
         return False
+
+
+def _deterministic_flashinfer_serves_head_dims(view: Any) -> bool:
+    """Whether flashinfer's FA2 prefill handles the model's head dims (see
+    `flashinfer_fa2_serves_head_dims`). Unknown configs keep flashinfer."""
+    from sglang.srt.configs.model_config import AttentionArch
+    from sglang.srt.connector import ConnectorType
+    from sglang.srt.utils.common import parse_connector_type
+
+    if parse_connector_type(view.model_path) == ConnectorType.INSTANCE:
+        return True
+    try:
+        model_config = model_config_of(view)
+    except Exception:
+        return True
+    # MLA head_dim/swa_head_dim are placeholders (e.g. 72 for Kimi-Linear),
+    # not the dims the MLA prefill kernel runs with.
+    if model_config.attention_arch == AttentionArch.MLA:
+        return True
+    return flashinfer_fa2_serves_head_dims(model_config)
 
 
 @register_post_process
@@ -1356,11 +1381,16 @@ def _deterministic_attention_backend(view: Any) -> dict:
         if get_platform().is_xpu:
             # fa3 and flashinfer have no XPU kernels.
             backend = "intel_xpu"
+        elif get_platform().is_hip:
+            backend = "triton"
         elif get_platform().is_sm100 or get_platform().is_sm120:
             # Blackwell and newer architectures
             if _deterministic_is_deepseek_model(view):
                 # fallback to triton for DeepSeek models because flashinfer
                 # doesn't support deterministic inference for DeepSeek models yet
+                backend = "triton"
+            elif not _deterministic_flashinfer_serves_head_dims(view):
+                # flashinfer prefills with FA2, which rejects these head dims.
                 backend = "triton"
             else:
                 # fallback to flashinfer on Blackwell for non-DeepSeek models
@@ -1606,10 +1636,31 @@ def _hybrid_swa_memory_backend_disable(view: Any) -> dict:
     return {"disable_hybrid_swa_memory": True}
 
 
+def _intel_xpu_pages_by_default(view: Any) -> bool:
+    if not get_platform().is_xpu or view.page_size is not None:
+        return False
+    attention_backend = view.attention_backend
+    if (
+        attention_backend == "intel_xpu"
+        and not xpu_has_xmx_support()
+        and view.device == "xpu"
+    ):
+        attention_backend = "triton"
+    return "intel_xpu" in (
+        view.prefill_attention_backend or attention_backend,
+        view.decode_attention_backend or attention_backend,
+    )
+
+
 @register_post_process
 def _intel_xpu_page_constraint(view: Any) -> dict:
     prefill_backend, decode_backend = attention_backends_of(view)
     if "intel_xpu" in (prefill_backend, decode_backend):
+        mamba_no_buffer = (
+            view.page_size is None
+            and view.uses_mamba_radix_cache
+            and view.mamba_radix_cache_strategy == "no_buffer"
+        )
         if use_mla_backend(view):
             # sgl_kernel's mla_decode accepts only these; it has no page_size 1 path.
             supported_page_sizes = [16, 32, 64, 128]
@@ -1619,6 +1670,18 @@ def _intel_xpu_page_constraint(view: Any) -> dict:
             # non-paged varlen attention); the paged kernel accepts only 64/128.
             supported_page_sizes = [1, 64, 128]
             msg = "Intel XPU attention backend"
+        if mamba_no_buffer:
+            if 1 not in supported_page_sizes:
+                raise ValueError(
+                    f"{msg} has no page_size 1 path, which the no_buffer Mamba radix "
+                    "cache needs. Pass --disable-radix-cache or "
+                    "--mamba-radix-cache-strategy extra_buffer."
+                )
+            logger.warning(
+                f"{msg}: the no_buffer Mamba radix cache needs page_size 1, "
+                "setting page_size to 1."
+            )
+            return {"page_size": 1}
         if view.page_size not in supported_page_sizes:
             logger.warning(
                 f"{msg} only supports page_sizes of {supported_page_sizes}, changing page_size from {view.page_size} to 128."
@@ -1680,7 +1743,7 @@ def _page_size_default(view: Any) -> dict:
 
 @register_post_process
 def _data_parallelism_defaults(view: Any) -> dict:
-    if num_dp_ranks_of(view) == 1 and view.ep_join_mode != "scale":
+    if num_dp_ranks_of(view) == 1 and not ep_offset_joiner_of(view):
         return {"enable_dp_lm_head": False}
     return {}
 
@@ -1790,13 +1853,14 @@ def _moe_runner_backend_quant_constraints(view: Any) -> dict:
                 "flashinfer_megamoe requires --moe-a2a-backend flashinfer_megamoe "
                 "and SGLANG_FLASHINFER_CUTEDSL_NVFP4_W4A16=1."
             )
-    # Ascend runs MXFP8 MoE on the Ascend runner; every backend selected below is
-    # CUDA/ROCm-only. Forcing one here would not merely pick the wrong runner:
-    # FusedMoE keys its w1/w3 shard swap ("flashinfer assumes w31") and its
-    # 128-alignment round-up off flashinfer_trtllm, so the experts would silently
-    # load with gate and up exchanged. Leave the backend at "auto" and let
-    # create_moe_runner resolve it to ASCEND.
-    if view.quantization == "mxfp8" and not get_platform().is_npu:
+    # Ascend and Intel XPU run MXFP8 MoE on their own native paths; every backend
+    # selected below is CUDA/ROCm-only. Forcing one here would not merely pick the
+    # wrong runner: FusedMoE keys its w1/w3 shard swap ("flashinfer assumes w31")
+    # and its 128-alignment round-up off flashinfer_trtllm, so the experts would
+    # silently load with gate and up exchanged.
+    if view.quantization == "mxfp8" and not (
+        get_platform().is_npu or get_platform().is_xpu
+    ):
         from sglang.srt.arg_groups.choices import MXFP8_MOE_RUNNER_BACKEND_CHOICES
 
         is_gfx95_mxfp8 = get_platform().is_hip and is_gfx95_supported()
