@@ -1,0 +1,80 @@
+name: NVIDIA GB300 native validation
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
+    paths:
+      - '.github/workflows/test-nvidia-gb300-native.yml'
+      - '.github/workflows/_pr-test-stage.yml'
+      - 'scripts/ci/nvidia_gb300_validation.py'
+      - 'scripts/ci/cuda/*rootless*'
+      - 'scripts/ci/cuda/probe_gb300_capabilities.py'
+      - 'python/sglang/srt/model_loader/**'
+      - 'python/sglang/srt/environ.py'
+
+# Temporary, admitted validation. This does not enable the pool for other PRs.
+concurrency:
+  group: nvidia-gb300-native-validation
+  cancel-in-progress: false
+
+permissions:
+  actions: read
+  checks: read
+  contents: read
+  issues: read
+  pull-requests: read
+  statuses: read
+
+jobs:
+  call-gate:
+    uses: sgl-project/sglang/.github/workflows/pr-gate.yml@ac972ab7b6f85c367d7f7d4a385846d1100d6ccc
+    with:
+      approval-mode: commit
+
+  check-changes:
+    needs: call-gate
+    if: needs.call-gate.outputs.opted-in == 'true'
+    uses: ./.github/workflows/_pr-test-check-changes.yml
+    with:
+      git_ref: ${{ github.event.pull_request.head.sha }}
+      run_all_tests: true
+      force_continue_on_error: true
+      pr_test_yml: .github/workflows/test-nvidia-gb300-native.yml
+
+  rust-ext-build-aarch64:
+    needs: [call-gate, check-changes]
+    if: needs.call-gate.outputs.opted-in == 'true'
+    uses: ./.github/workflows/_pr-test-rust-ext-build.yml
+    with:
+      runs_on: ubuntu-22.04-arm
+      collect_runs_on: ubuntu-22.04-arm
+      artifact_name: rust-ext-aarch64
+      cache_key_prefix: rust-ext-aarch64-cp312
+      git_ref: ${{ github.event.pull_request.head.sha }}
+
+  sgl-router-build-aarch64:
+    needs: [call-gate, check-changes]
+    if: needs.call-gate.outputs.opted-in == 'true'
+    uses: ./.github/workflows/_pr-test-sgl-router-build.yml
+    with:
+      runs_on: ubuntu-22.04-arm
+      artifact_name: sgl-router-aarch64
+      git_ref: ${{ github.event.pull_request.head.sha }}
+
+  base-c-test-4-gpu-gb300:
+    needs: [call-gate, check-changes, rust-ext-build-aarch64, sgl-router-build-aarch64]
+    if: needs.call-gate.outputs.opted-in == 'true'
+    uses: ./.github/workflows/_pr-test-stage.yml
+    with:
+      self_name: base-c-test-4-gpu-gb300
+      runner_config: 4-gpu-gb300
+      nvidia_gb300: true
+      check_changes: ${{ toJson(needs.check-changes.outputs) }}
+      partitions: ${{ needs.check-changes.outputs.partitions }}
+      caller_inputs: >-
+        {"git_ref":"${{ github.event.pull_request.head.sha }}","run_all_tests":true,"runner_filter":"4-gpu-gb300"}
+      rust_ext_artifact: ${{ needs.rust-ext-build-aarch64.outputs.artifact_name }}
+      sgl_router_artifact: ${{ needs.sgl-router-build-aarch64.outputs.artifact_name }}
+      run_timeout_minutes: '150'
+      timeout_per_file: '7200'
+      job_timeout_minutes: '240'
