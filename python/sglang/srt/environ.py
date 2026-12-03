@@ -1529,6 +1529,9 @@ class Envs:
     # None = standard attention. See https://arxiv.org/abs/2512.12087
     SGLANG_SKIP_SOFTMAX_PREFILL_THRESHOLD_SCALE_FACTOR = EnvFloat(None)
     SGLANG_SKIP_SOFTMAX_DECODE_THRESHOLD_SCALE_FACTOR = EnvFloat(None)
+    # cutedsl_mla DCP verify on SM107: batches of at least this many requests run
+    # FlashInfer's native-row Rubin MTP kernel instead of the monolithic one. 0 = off.
+    SGLANG_CUTEDSL_MLA_NATIVE_DCP_MIN_BS = EnvInt(0)
     # Split TRTLLM-GEN decode attention into sorted, equal-size request groups.
     # One preserves the default single-call path; values above one are useful
     # for batches whose KV sequence lengths have a large spread. Sliding-window
