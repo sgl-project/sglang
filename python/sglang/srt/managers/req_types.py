@@ -481,6 +481,10 @@ class MultimodalProcessorOutput(
     # for transformers-compatibility
     token_type_ids: Optional[torch.Tensor] = None
 
+    # The Qwen image processor derived positions from this prompt and image
+    # grids; caller-provided processor outputs must not opt into page sharing.
+    has_causal_image_positions: bool = False
+
     # A ClassVar, so it never goes on the wire. A processor's subclass sets it to
     # have wrap_shm_features also move large model_specific_data tensors to SHM.
     shm_model_specific_data: ClassVar[bool] = False
@@ -687,6 +691,8 @@ class MultimodalInputs:
     media_nums_per_sample: Optional[List[int]] = None
     visible_frame_counts: Optional[torch.Tensor] = None
 
+    has_causal_image_positions: bool = False
+
     def get_mrope_position_delta_on_device(self, device) -> torch.Tensor:
         # Rebuilding this from Python ints every decode step costs a blocking H2D copy.
         if self.mrope_position_delta_device_cache is None:
@@ -776,6 +782,7 @@ class MultimodalInputs:
             mm_items=mm_items,
             padded_input_ids=obj.padded_input_ids,
             token_modalities=token_modalities,
+            has_causal_image_positions=obj.has_causal_image_positions,
         )
         optional_args = [
             "mrope_positions",

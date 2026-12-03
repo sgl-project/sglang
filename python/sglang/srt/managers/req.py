@@ -36,6 +36,11 @@ from sglang.srt.dllm.mixin.req import ReqDllmMixin
 from sglang.srt.environ import envs
 from sglang.srt.managers.embed_types import PositionalEmbeds
 from sglang.srt.managers.kv_hints import KvHintsEnvelope
+from sglang.srt.managers.mm_cache_proof import (
+    MM_PAGE_NAMESPACE,
+    MM_PAGE_PROOF_NAMESPACE,
+    MediaCacheProof,
+)
 from sglang.srt.managers.req_types import (
     FINISH_ABORT,
     FINISH_LENGTH,
@@ -449,8 +454,15 @@ class Req(ReqDllmMixin):
             ) + lora_id  # lora_id is concatenated to the extra key
 
         self.extra_key = extra_key
-        self.cache_salt = cache_salt or None
-        self._user_cache_salt = self.cache_salt
+        self._user_cache_salt = cache_salt or None
+        # Keep raw/token-only requests out of the cache-only token domain, even
+        # when the caller happens to supply a salt with our reserved prefix.
+        self.cache_salt = (
+            MM_PAGE_NAMESPACE + "user:" + cache_salt
+            if cache_salt and cache_salt.startswith(MM_PAGE_NAMESPACE)
+            else self._user_cache_salt
+        )
+        self.mm_cache_proof: Optional[MediaCacheProof] = None
         self.lora_id = lora_id
         self.routing_key = routing_key
 
@@ -722,6 +734,9 @@ class Req(ReqDllmMixin):
         # Used in overlap sequence to signal that an optimistic request should
         # abort chunking. Set in create_sender, consumed in process_batch_result.
         self.pending_bootstrap = False
+        # Its last KV send is with the KV manager, queued when decode's transfer
+        # info arrives.
+        self.kv_sent_on_transfer_info = False
         # Number of optimistic prefill forward passes started. preserved across retracts.
         self.prefill_attempt_count = 0
 
@@ -887,7 +902,7 @@ class Req(ReqDllmMixin):
             )
         self.spec_cap_lens_histogram[cap_len] += 1
 
-    def extend_image_inputs(self, image_inputs):
+    def extend_image_inputs(self, image_inputs, *, cache_page_size: int = 0):
         if self.mm_token_counts_ready:
             image_tokens, audio_tokens, video_tokens = (
                 image_inputs.compute_mm_token_counts()
@@ -901,26 +916,39 @@ class Req(ReqDllmMixin):
             self.multimodal_inputs = image_inputs
         else:
             self.multimodal_inputs.merge(image_inputs)
-        self.bind_multimodal_cache_namespace()
+        self.bind_multimodal_cache_namespace(cache_page_size=cache_page_size)
 
-    def bind_multimodal_cache_namespace(self) -> None:
-        """Scope KV lookup to the media that the padded prompt does not bind.
+    def cache_key_token_ids(self, token_ids: array) -> array:
+        """Project an absolute prefix for KV matching; never change model inputs."""
+        if self.mm_cache_proof is None:
+            return token_ids
+        return self.mm_cache_proof.apply(token_ids)
 
-        A radix match can stop anywhere, so sentinel ids separate two media only
-        where a span holds the full sentinel cycle. Media up to the last one
-        without such spans are named in the radix and storage namespace instead,
-        which gives up prefix sharing with requests whose leading media differ.
-        """
-        mm_items = (
-            self.multimodal_inputs.mm_items
-            if self.multimodal_inputs is not None
-            else []
-        )
-        if mm_items and envs.SGLANG_FORCE_MM_KV_NAMESPACE.get():
-            identities = tuple(item.cache_key for item in mm_items)
+    def bind_multimodal_cache_namespace(self, *, cache_page_size: int = 0) -> None:
+        """Use a shared root only when the first media page proves its identity."""
+        self.mm_cache_proof = None
+        items = self.multimodal_inputs.mm_items if self.multimodal_inputs else []
+        if items and envs.SGLANG_FORCE_MM_KV_NAMESPACE.get():
+            identities = tuple(item.cache_key for item in items)
         else:
+            if (
+                items
+                and cache_page_size
+                and self.session is None
+                and self.session_id is None
+                and self.input_embeds is None
+                and self.positional_embed_overrides is None
+            ):
+                self.mm_cache_proof = MediaCacheProof.build(
+                    self.origin_input_ids, items, cache_page_size
+                )
+                if self.mm_cache_proof is not None:
+                    self.cache_salt = MM_PAGE_PROOF_NAMESPACE + (
+                        self._user_cache_salt or ""
+                    )
+                    return
             identities = media_kv_namespace_identities(
-                input_ids=self.origin_input_ids, mm_items=mm_items
+                input_ids=self.origin_input_ids, mm_items=items
             )
         if identities is None:
             self.cache_salt = self._user_cache_salt
@@ -1023,6 +1051,12 @@ class Req(ReqDllmMixin):
 
     def get_fill_ids(self) -> array:
         return self.full_untruncated_fill_ids[: self.extend_end]
+
+    def get_extend_ids(self) -> array:
+        """``get_fill_ids()[prefix_len:]`` without first copying the prefix.
+        ``extend_end`` can run past the array (mix_with_running,
+        convert_decode_to_extend); the slice clamps as ``get_fill_ids`` does."""
+        return self.full_untruncated_fill_ids[self.prefix_len : self.extend_end]
 
     def refresh_fill_ids(self) -> None:
         """Keep full_untruncated_fill_ids == origin_input_ids + output_ids by
