@@ -1424,9 +1424,7 @@ class TestHiCacheChunkBoundaryBackup(UnifiedRadixCacheHiCacheFixtures, CustomTes
                 cache, allocator, req_to_token_pool, req, tokens
             )
 
-        self.assertIsNone(
-            node_device_value(cache, boundary_node, ComponentType.MAMBA)
-        )
+        self.assertIsNone(node_device_value(cache, boundary_node, ComponentType.MAMBA))
         self.assertEqual(
             req_to_token_pool.mamba_allocator.available_size(), mamba_avail
         )
