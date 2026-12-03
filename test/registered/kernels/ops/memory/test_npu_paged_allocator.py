@@ -44,15 +44,11 @@ class TestNpuPagedAllocator(CustomTestCase):
                         seq,
                         last,
                         1 + new_pages * page_size,
-                        num_new_pages=new_pages,
+                        num_new_pages=None if new_pages == 0 else new_pages,
                     )
-                if new_pages < 200:
-                    public_op.assert_called_once()
-                    self.assertEqual(
-                        public_op.call_args.kwargs["impl"], "triton_small_page"
-                    )
-                else:
-                    public_op.assert_not_called()
+                public_op.assert_called_once()
+                self.assertEqual(public_op.call_args.kwargs["impl"], "auto")
+                self.assertEqual(public_op.call_args.kwargs["num_new_pages"], new_pages)
 
                 expected = torch.arange(
                     2 * page_size - 1, (2 + new_pages) * page_size, dtype=torch.int32

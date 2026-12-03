@@ -2,10 +2,7 @@ from typing import TYPE_CHECKING
 
 import torch
 
-from sglang.srt.mem_cache.allocator import (
-    PagedTokenToKVPoolAllocator,
-    alloc_extend_naive,
-)
+from sglang.srt.mem_cache.allocator import PagedTokenToKVPoolAllocator
 from sglang.srt.mem_cache.utils import get_num_new_pages
 
 if TYPE_CHECKING:
@@ -54,46 +51,30 @@ class NPUPagedTokenToKVPoolAllocator(PagedTokenToKVPoolAllocator):
         if num_new_pages_item > len(self.free_pages):
             return None
 
-        if num_new_pages_item < 200:
-            from sgl_kernel_npu.operators.mem_cache import alloc_extend_indices
+        from sgl_kernel_npu.operators.mem_cache import alloc_extend_indices
 
-            out_indices = torch.empty(
-                (extend_num_tokens,),
-                dtype=torch.int64,
-                device=self.device,
-            )
-            alloc_extend_indices(
-                prefix_lens,
-                seq_lens,
-                last_loc,
-                self.free_pages,
-                self.page_size,
-                out_indices,
-                extend_num_tokens,
-                impl="triton_small_page",
-            )
-
-        else:
-            out_indices = torch.empty(
-                (extend_num_tokens,),
-                dtype=torch.int32,
-                device=self.device,
-            )
-            alloc_extend_naive(
-                prefix_lens,
-                seq_lens,
-                last_loc,
-                self.free_pages,
-                out_indices,
-                self.page_size,
-                self.device,
-            )
+        out_indices = torch.empty(
+            (extend_num_tokens,),
+            dtype=torch.int32,
+            device=self.device,
+        )
+        alloc_extend_indices(
+            prefix_lens,
+            seq_lens,
+            last_loc,
+            self.free_pages,
+            self.page_size,
+            out_indices,
+            extend_num_tokens,
+            impl="auto",
+            num_new_pages=num_new_pages_item,
+        )
 
         if self.debug_mode:
             assert len(torch.unique(out_indices)) == len(out_indices)
 
         self.free_pages = self.free_pages[num_new_pages_item:]
-        return out_indices.int()
+        return out_indices
 
     def alloc_decode(
         self,
