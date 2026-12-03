@@ -60,6 +60,7 @@ class TestUnoDeviceSampling(CustomTestCase):
             return values, indices
 
         with (
+            patch(module + "._FUSED_TOP_P_MASS", False),
             patch(module + "._top_k", side_effect=topk) as select,
             patch(
                 module + "._sparse_target_support_from_topk", return_value=expected
@@ -80,6 +81,7 @@ class TestUnoDeviceSampling(CustomTestCase):
             batch_size=2,
             forward_width=4,
             max_top_k=3,
+            adjusted_top_ps=None,
         )
 
     def test_npu_capture_resets_prefix_for_each_variant_and_bucket(self):
@@ -118,25 +120,39 @@ class TestUnoDeviceSampling(CustomTestCase):
 
     def test_npu_sampling_pipeline_avoids_shared_triton_sampler(self):
         module = "sglang.srt.speculative.uno_utils"
-        # Use deterministic one-hot support so each output is independent of
-        # RNG implementation, for both compact and dense draft distributions.
+        # On the sparse path top-p must turn two finite logits into a one-hot
+        # distribution. The dense path starts one-hot to isolate its sampler.
         for top_k in (2, 129):
             for width in (1, 4):
                 with self.subTest(top_k=top_k, width=width):
                     logits = torch.full((2, width, 130), float("-inf"))
-                    logits[:, :, 7] = 0
+                    sparse = top_k == 2
+                    logits[:, :, 7] = 2 if sparse else 0
+                    if sparse:
+                        logits[:, :, 8] = 0
                     sampling = SimpleNamespace(
                         temperatures=torch.ones(2, 1),
                         top_ks=torch.full((2,), top_k, dtype=torch.int32),
-                        top_ps=torch.ones(2),
-                        facts=SamplingFacts(need_top_k=True, max_top_k=top_k),
+                        top_ps=torch.full((2,), 0.7 if sparse else 1.0),
+                        facts=SamplingFacts(
+                            need_top_k=True, need_top_p=sparse, max_top_k=top_k
+                        ),
                     )
                     frontiers = torch.tensor([124, 252], dtype=torch.int32)
                     with (
                         patch(module + "._is_npu", True),
+                        patch(module + "._FUSED_TOP_P_MASS", True),
+                        patch(
+                            module + ".top_p_for_top_k_support",
+                            side_effect=AssertionError("CUDA fused top-p reached"),
+                        ),
                         patch(
                             module + ".fast_sample",
                             side_effect=AssertionError("shared Triton sampler reached"),
+                        ),
+                        patch(
+                            module + "._adjust_top_p_for_top_k",
+                            side_effect=AssertionError("compiled top-p helper reached"),
                         ),
                     ):
                         candidates, draft = sample_uno_candidates(
@@ -145,6 +161,10 @@ class TestUnoDeviceSampling(CustomTestCase):
                             max_top_k=top_k,
                             uniform_top_k_value=top_k,
                         )
+                        if sparse:
+                            expected = torch.zeros_like(draft.probs)
+                            expected[..., 0] = 1
+                            torch.testing.assert_close(draft.probs, expected)
                         result = run_uno_sampling(
                             candidates=candidates,
                             next_token_logits=logits.flatten(0, 1),

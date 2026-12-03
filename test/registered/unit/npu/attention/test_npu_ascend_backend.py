@@ -61,7 +61,6 @@ class TestSparseKVGraphCapacity(CustomTestCase):
             backend.init_cuda_graph_state(8, 8)
 
 
-
 backend_mod = sys.modules[AscendAttnBackend.__module__]
 
 
