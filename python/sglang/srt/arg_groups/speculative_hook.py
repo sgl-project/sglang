@@ -1529,11 +1529,13 @@ def _handle_eagle_family(server_args: ServerArgs) -> None:
             raise ValueError(
                 "--speculative-use-rejection-sampling requires --speculative-eagle-topk=1."
             )
-        if cfg.enable_deterministic_inference and not cfg.device.startswith("cuda"):
+        if cfg.enable_deterministic_inference and not cfg.device.startswith(
+            ("cuda", "xpu")
+        ):
             raise ValueError(
                 "Deterministic rejection sampling is currently supported only on "
-                "CUDA-compatible devices because draft proposal sampling uses a "
-                "Triton hash kernel."
+                "CUDA-compatible and XPU devices because draft proposal sampling "
+                "uses a Triton hash kernel."
             )
         if (
             cfg.speculative_accept_threshold_single != 1.0

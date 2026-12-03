@@ -110,6 +110,31 @@ class TestBlockVerificationArgs(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, message):
                     handle_speculative_decoding(self._args(**overrides))
 
+    def test_deterministic_rejection_sampling_devices(self):
+        """Seeded draft proposals need the Triton hash kernel: CUDA and XPU start,
+        devices without Triton are refused at startup."""
+        for device, admitted in (
+            ("cuda", True),
+            ("xpu", True),
+            ("cpu", False),
+            ("npu", False),
+        ):
+            with self.subTest(device=device):
+                args = self._args(
+                    device=device,
+                    speculative_algorithm="EAGLE3",
+                    speculative_use_block_verification=False,
+                    speculative_use_rejection_sampling=True,
+                    enable_deterministic_inference=True,
+                )
+                if admitted:
+                    handle_speculative_decoding(args)
+                else:
+                    with self.assertRaisesRegex(
+                        ValueError, "Deterministic rejection sampling"
+                    ):
+                        handle_speculative_decoding(args)
+
 
 if __name__ == "__main__":
     unittest.main()

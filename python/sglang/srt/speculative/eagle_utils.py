@@ -654,12 +654,13 @@ def _verify_uses_greedy(
 ) -> bool:
     """Whether EAGLE verify must commit argmax instead of taking the sampling path.
 
-    HIP has no CUDA/MUSA sampling-verify kernels, so it used to be listed here
-    unconditionally. Rejection sampling routes it through the pure-Triton chain
-    sampler instead, so only a HIP run without that still has to go greedy. Every
-    other platform reduces to the original predicate.
+    HIP and XPU have no target-only sampling-verify kernel wired in, so without
+    rejection sampling they must go greedy; with it, verify runs the pure-Triton
+    chain sampler.
     """
-    return is_all_greedy or is_cpu or is_xpu or (is_hip and not use_rejection_sampling)
+    return (
+        is_all_greedy or is_cpu or ((is_hip or is_xpu) and not use_rejection_sampling)
+    )
 
 
 def _can_use_sparse_uno_tree_target_sampling(
