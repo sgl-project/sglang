@@ -562,8 +562,8 @@ class DeepseekOCRProcessor(ProcessorMixin):
                     crop_ratio = [1, 1]
 
             """process the global view"""
-            # Upstream stretches only up to the model's own crop size, which is what
-            # `self.image_size` holds; a larger per-call size pads instead.
+            # Upstream stretches only up to the model's own crop size (`self.image_size`);
+            # a larger per-call size pads instead.
             if not cropping and image_size <= self.image_size:
                 image = resize_image(image, (image_size, image_size))
 

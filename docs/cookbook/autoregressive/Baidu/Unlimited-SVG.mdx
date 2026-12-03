@@ -61,15 +61,15 @@ import { config } from "/src/snippets/configs/baidu/unlimited-svg.jsx";
 
 The authors note that a complete SVG for a complex image often exceeds 10,000 tokens, so leave `max_tokens` generous.
 
-**Recommended generation:** `temperature=0` (or up to `0.3`) for CAD drawings, diagrams and charts; `0.5` to `0.8` for natural photos, to avoid repetition loops; `max_tokens` up to `30000`.
+The authors recommend `temperature=0` (or up to `0.3`) for CAD drawings, diagrams and charts, `0.5` to `0.8` for natural photos to avoid repetition loops, and `max_tokens` up to `30000`. Only `temperature=0` was tested with SGLang.
 
 **Resources:** [Hugging Face](https://huggingface.co/baidu/Unlimited-SVG) · [GitHub](https://github.com/baidu/Unlimited-SVG)
 
 ## 2. Configuration Tips
 
 - **Image preprocessing is automatic:** SGLang builds one 2048x2048 global view with no crops. The image keeps its aspect ratio and is padded with gray (127, 127, 127) to a square. Together with the `<image> SVG:` prompt this makes 1060 prompt tokens.
-- **Prompt:** send the image, then a text part that reads `<image> SVG:`. The server keeps exactly one image placeholder, so send one image per request.
-- **Padding on the client is optional:** the authors pad images to 2048x2048 on the client, and sending the raw RGB PNG gave the same result on the one image checked. A JPEG goes through GPU decoding and is not pixel-identical to the client-side PIL padding, so its output differs slightly. For output that matches the authors' client, pad on the client and send a PNG. Like the authors' client, flatten transparent images onto white before sending.
+- **Prompt:** send one image, then a text part that reads `<image> SVG:`. When the text already holds one `<image>` per image, the server adds no second placeholder. Multi-image requests are untested.
+- **Padding on the client is optional:** the authors pad images to 2048x2048 on the client, and sending the raw RGB PNG gave the same result on the one image checked. A raw JPEG is decoded on the GPU and padded as a tensor; on the one image checked, its output differed from the client-padded PNG (render SSIM 0.969). For output that matches the authors' client, prepare the image as in the example below: flatten transparency onto white, pad on the client and send a PNG.
 - **Sampling:** use the temperatures listed in section 1. When `temperature` is above 0, pass `top_k: -1` or omit it, because SGLang rejects `top_k: 0` while sampling. The authors' client sends `top_k: 0` at temperature 0, which is fine.
 - **Output length:** the context length is 32768 tokens. Set `max_tokens` high enough for the whole SVG; the authors use up to 30000. A reply that stops at `max_tokens` has no closing `</svg>` tag.
 - **The authors' client works unchanged:** add `--port 10000 --served-model-name Unlimited-SVG` to the launch command, then run `infer_vllm.py` from the [upstream repository](https://github.com/baidu/Unlimited-SVG) against it.
@@ -78,21 +78,42 @@ The authors note that a complete SVG for a complex image often exceeds 10,000 to
 
 ### 3.1 Redraw an image as SVG
 
-The example sends a local PNG, extracts the `<svg>` element from the reply and checks that it parses as XML. It uses greedy decoding, the authors' setting for exact geometry.
+The example prepares the image the way the authors' client does (transparency flattened onto white, padded to 2048x2048 with gray, sent as PNG), extracts the `<svg>` element from the reply and checks that it parses as XML. It sets `temperature=0` explicitly: the checkpoint ships no generation config, and greedy decoding is the authors' default, for deterministic output.
 
 <Accordion title="SVG Example (Python)">
 
 ```python Example
 import base64
+import io
 import re
 from pathlib import Path
 from xml.etree import ElementTree
 
 from openai import OpenAI
+from PIL import Image, ImageOps
 
 client = OpenAI(base_url="http://localhost:30000/v1", api_key="EMPTY", timeout=6000)
 
-image = base64.b64encode(Path("input.png").read_bytes()).decode("ascii")
+
+def prepare(path):
+    with Image.open(path) as image:
+        image = ImageOps.exif_transpose(image)
+        if image.mode in ("RGBA", "LA", "PA") or "transparency" in image.info:
+            rgba = image.convert("RGBA")
+            flat = Image.new("RGB", rgba.size, (255, 255, 255))
+            flat.paste(rgba, mask=rgba.getchannel("A"))
+            image = flat
+        else:
+            image = image.convert("RGB")
+        image = ImageOps.pad(
+            image, (2048, 2048), method=Image.Resampling.BICUBIC, color=(127, 127, 127)
+        )
+    buffer = io.BytesIO()
+    image.save(buffer, format="PNG")
+    return base64.b64encode(buffer.getvalue()).decode("ascii")
+
+
+image = prepare("input.png")
 
 response = client.chat.completions.create(
     model="baidu/Unlimited-SVG",
@@ -122,6 +143,33 @@ Path("output.svg").write_text(svg, encoding="utf-8")
 
 </Accordion>
 
+<Accordion title="Example Output">
+
+For the [Device-computer-icon.png](https://commons.wikimedia.org/wiki/File:Device-computer-icon.png) test image (CC0), produced on one A40 by the authors' client with the same preprocessing and greedy settings:
+
+```xml Output
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024">
+  <g id="background">
+    <path fill="#ffffff" d="M0 0H1024V1024H0Z"/>
+  </g>
+  <g id="monitor-stand">
+    <path fill="#95a5a6" d="M379 853H645C650 919 678 978 725 1024H299C346 978 374 919 379 853Z"/>
+    <path fill="#7f8c8d" d="M379 853H645C646 867 648 881 651 896H373C376 881 378 867 379 853Z"/>
+  </g>
+  <g id="monitor-frame">
+    <path fill="#bdc3c7" d="M43 128H981C1005 128 1024 147 1024 171V808C1024 832 1005 853 981 853H43C19 853 0 832 0 808V171C0 147 19 128 43 128Z"/>
+  </g>
+  <g id="display">
+    <path fill="#34495e" d="M43 171H981V768H43Z"/>
+  </g>
+  <g id="display-shadow">
+    <path fill="#2c3e50" d="M981 213V768H85Z"/>
+  </g>
+</svg>
+```
+
+</Accordion>
+
 ### 3.2 Choosing a temperature
 
 The authors recommend a temperature by image type.
@@ -138,7 +186,7 @@ The authors recommend a temperature by image type.
     <tr>
       <td style={{padding: "9px 12px"}}>CAD drawings, diagrams, charts</td>
       <td style={{padding: "9px 12px"}}><code>0</code> to <code>0.3</code></td>
-      <td style={{padding: "9px 12px"}}>Keeps geometry and text exact.</td>
+      <td style={{padding: "9px 12px"}}>Preserves precise geometry and text.</td>
     </tr>
     <tr>
       <td style={{padding: "9px 12px"}}>Natural photos</td>
