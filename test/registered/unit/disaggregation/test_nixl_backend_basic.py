@@ -1042,14 +1042,15 @@ class TestNixlStaging(CustomTestCase):
                 mgr = self._make_manager()
                 mgr.customized_info_enabled = enabled
                 mgr.exchange_aux_item_lens = enabled
-                src_ptrs = [0x1000 + i * 0x10000 for i in range(8)]
-                dst_ptrs = [0x2000 + i * 0x10000 for i in range(8)]
+                src_ptrs = [0x1000 + i * 0x10000 for i in range(12)]
+                dst_ptrs = [0x2000 + i * 0x10000 for i in range(12)]
                 attach_nixl_transport(
                     mgr, agent, aux=src_ptrs, peers=("peer",), peer_aux=dst_ptrs
                 )
                 mgr.kv_args.aux_data_ptrs = src_ptrs
-                mgr.kv_args.aux_item_lens = [64] * 8
-                dst_lens = [128] * 6 + [64, 64] if enabled else None
+                mgr.kv_args.aux_item_lens = [64] * 12
+                # Only the hidden-states row may be longer on the decode.
+                dst_lens = [64] * 10 + [128, 64] if enabled else None
 
                 mgr.send_aux("peer", 2, dst_ptrs, dst_lens, 1)
 
@@ -1062,7 +1063,7 @@ class TestNixlStaging(CustomTestCase):
                         ([[ptr + 128, 64, 0] for ptr in src_ptrs], "DRAM"),
                         (
                             [
-                                [ptr + (128 if enabled and i < 6 else 64), 64, 0]
+                                [ptr + (128 if enabled and i == 10 else 64), 64, 0]
                                 for i, ptr in enumerate(dst_ptrs)
                             ],
                             "DRAM",
