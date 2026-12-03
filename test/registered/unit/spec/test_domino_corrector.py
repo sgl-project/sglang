@@ -1,9 +1,11 @@
 import unittest
 from types import SimpleNamespace
+from unittest.mock import patch
 
 import torch
 from torch import nn
 
+from sglang.srt.sampling import sampling_params_pool as sp_pool
 from sglang.srt.sampling.sampling_batch_info import SamplingFacts
 from sglang.srt.speculative.domino_corrector import (
     CorrectorContext,
@@ -329,6 +331,11 @@ class TestCorrectorDraftSampler(unittest.TestCase):
         input_ids = torch.randint(0, 11, (2 * block_size,))
         positions = (torch.tensor([[8], [5]]) + torch.arange(block_size)).flatten()
 
+        with patch.object(sp_pool, "num_watermark_fields", return_value=0):
+            table = sp_pool.SamplingParamsTable(3, "cpu")
+        table.values[table.TEMPERATURE].view(torch.float32)[2] = 0.8
+        table.values[table.TOP_K, 2] = 50
+
         def sampler(num_unary_slots, candidate_pool_size, sampling_enabled=False):
             return CorrectorDraftSampler(
                 corrector=corrector,
@@ -342,6 +349,7 @@ class TestCorrectorDraftSampler(unittest.TestCase):
                 num_unary_slots=num_unary_slots,
                 candidate_pool_size=candidate_pool_size,
                 sampling_enabled=sampling_enabled,
+                sampling_params_table=table,
                 max_bs=2,
             )
 
@@ -384,12 +392,9 @@ class TestCorrectorDraftSampler(unittest.TestCase):
                 )
                 torch.testing.assert_close(eager, expected)
 
-        # Sampled: request 0 draws, request 1 is greedy, slot 1 is uncorrected.
-        sampling_info = SimpleNamespace(
-            temperatures=torch.tensor([[0.8], [0.0]]),
-            top_ks=torch.tensor([50, 1]),
-            facts=SamplingFacts(),
-        )
+        # Sampled: request 0 draws, request 1 (padding slot 0) is greedy, slot 1 is
+        # uncorrected.
+        sampling_info = SimpleNamespace(facts=SamplingFacts())
         head = sampler(1, 5, sampling_enabled=True)
         head.prepare_step(bs=2, sampling_info=sampling_info)
         torch.manual_seed(3)
@@ -402,7 +407,9 @@ class TestCorrectorDraftSampler(unittest.TestCase):
             req_pool_indices=slots,
             positions=positions,
             in_cuda_graph=False,
-            sampling=head.eager_sampling(bs=2, sampling_info=sampling_info),
+            sampling=head.eager_sampling(
+                bs=2, sampling_info=sampling_info, req_pool_indices=slots
+            ),
         )
         for captured, ran in zip((tokens, head.candidate_out, head.q_out), eager):
             torch.testing.assert_close(captured, ran)
@@ -418,6 +425,20 @@ class TestCorrectorDraftSampler(unittest.TestCase):
         torch.testing.assert_close(dense[:, 0], point_mass[:, 0])
         torch.testing.assert_close(dense[1], point_mass[1])
         self.assertLess(dense[0, 1:].max().item(), 1.0)
+
+        # An all-greedy batch drafts every row by argmax at temperature 1.
+        head.prepare_step(
+            bs=2, sampling_info=SimpleNamespace(facts=SamplingFacts(all_greedy=True))
+        )
+        capture(head)
+        self.assertTrue(head.greedy_mask.all())
+        torch.testing.assert_close(head.temperatures, torch.ones(2))
+        greedy = torch.zeros(2, block_size - 1, 11).scatter_(
+            -1, head.candidate_out, head.q_out
+        )
+        torch.testing.assert_close(
+            greedy, torch.zeros_like(greedy).scatter_(-1, head.out.view(2, -1, 1), 1.0)
+        )
 
 
 if __name__ == "__main__":

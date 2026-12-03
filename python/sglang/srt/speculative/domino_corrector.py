@@ -10,9 +10,14 @@ from sglang.srt.disaggregation.utils import pre_alloc_fill_len
 from sglang.srt.layers.activation import SiluAndMul
 from sglang.srt.speculative.dflash_draft_ring import DFlashDraftKVRing
 from sglang.srt.speculative.domino_utils import corrector_unary_scores
+from sglang.srt.speculative.dspark_components.dspark_draft import (
+    ForceGreedy,
+    resolve_greedy_rows_by_slot,
+)
 
 if TYPE_CHECKING:
     from sglang.srt.managers.schedule_batch import ScheduleBatch
+    from sglang.srt.sampling.sampling_params_pool import SamplingParamsTable
 
 
 def _rope_tables(positions: torch.Tensor, head_dim: int, dtype: torch.dtype):
@@ -123,20 +128,6 @@ class CorrectorSampling(msgspec.Struct, frozen=True, kw_only=True):
     greedy_mask: torch.Tensor
     # [batch, K] FP32 scratch, redrawn for every slot.
     noise: torch.Tensor
-
-
-def _sampling_params(
-    *, bs: int, sampling_info, device: torch.device
-) -> tuple[torch.Tensor, torch.Tensor]:
-    if sampling_info is None or sampling_info.facts.all_greedy:
-        return (
-            torch.ones(bs, dtype=torch.float32, device=device),
-            torch.ones(bs, dtype=torch.bool, device=device),
-        )
-    return (
-        sampling_info.temperatures.view(-1)[:bs].float().clamp_min(1e-5),
-        (sampling_info.top_ks <= 1).view(-1)[:bs],
-    )
 
 
 # ``corrector_draw`` holds a request's whole pool in one program.
@@ -535,6 +526,7 @@ class CorrectorDraftSampler:
         num_unary_slots: int,
         candidate_pool_size: int,
         sampling_enabled: bool,
+        sampling_params_table: Optional["SamplingParamsTable"],
         max_bs: int,
     ):
         self.corrector = corrector
@@ -548,8 +540,10 @@ class CorrectorDraftSampler:
         self.num_unary_slots = num_unary_slots
         self.candidate_pool_size = candidate_pool_size
         self.sampling_enabled = sampling_enabled
+        self.sampling_params_table = sampling_params_table
         self.max_bs = max_bs
         device, slots = lm_head.weight.device, block_size - 1
+        self._force_greedy = ForceGreedy(device)
         # Read by the worker after a replay; the address is baked into the graph.
         self.out = torch.empty((max_bs * slots,), dtype=torch.int64, device=device)
         # The sampled draw's inputs, staged before a replay, and its outputs.
@@ -565,21 +559,31 @@ class CorrectorDraftSampler:
         )
 
     def prepare_step(self, *, bs: int, sampling_info) -> None:
-        if not self.sampling_enabled or bs > self.max_bs:
-            return
-        temperatures, greedy_mask = _sampling_params(
-            bs=bs, sampling_info=sampling_info, device=self.out.device
-        )
-        self.temperatures[:bs].copy_(temperatures)
-        self.greedy_mask[:bs].copy_(greedy_mask)
+        self._force_greedy.set(sampling_info.facts.all_greedy)
 
-    def eager_sampling(self, *, bs: int, sampling_info) -> Optional[CorrectorSampling]:
+    def _resolve_rows(self, req_pool_indices, force_greedy, temperatures, greedy_mask):
+        resolve_greedy_rows_by_slot(
+            self.sampling_params_table,
+            req_pool_indices,
+            force_greedy=force_greedy,
+            temperatures=temperatures,
+            greedy_mask=greedy_mask,
+        )
+
+    def eager_sampling(
+        self, *, bs: int, sampling_info, req_pool_indices: torch.Tensor
+    ) -> Optional[CorrectorSampling]:
         """The sampling state of a block that runs outside the draft graph."""
         if not self.sampling_enabled:
             return None
         device = self.out.device
-        temperatures, greedy_mask = _sampling_params(
-            bs=bs, sampling_info=sampling_info, device=device
+        temperatures = torch.empty((bs,), dtype=torch.float32, device=device)
+        greedy_mask = torch.empty((bs,), dtype=torch.bool, device=device)
+        self._resolve_rows(
+            req_pool_indices[:bs],
+            torch.tensor([sampling_info.facts.all_greedy], device=device),
+            temperatures,
+            greedy_mask,
         )
         return CorrectorSampling(
             temperatures=temperatures,
@@ -657,6 +661,12 @@ class CorrectorDraftSampler:
         bs = out.hidden_states.shape[0] // self.block_size
         sampling = None
         if self.sampling_enabled:
+            self._resolve_rows(
+                forward_batch.req_pool_indices[:bs],
+                self._force_greedy.flag,
+                self.temperatures[:bs],
+                self.greedy_mask[:bs],
+            )
             sampling = CorrectorSampling(
                 temperatures=self.temperatures[:bs],
                 greedy_mask=self.greedy_mask[:bs],

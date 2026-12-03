@@ -677,8 +677,8 @@ On NVIDIA CUDA, you can use attention DP with plain DFlash drafts and DFlash2
 candidate-selector checkpoints. Both use `--speculative-algorithm DFLASH`.
 Set `--enable-dp-lm-head` so the target head has the same vocabulary shards as
 its local draft replica. Pipeline parallelism and DP combined with context
-parallelism are not supported. Domino and LiLiCorr heads are not supported
-with CUDA DP attention.
+parallelism are not supported. Domino transformer correctors are supported;
+Domino GRU and LiLiCorr heads are not supported with CUDA DP attention.
 
 For example, on four NVIDIA GPUs, use TP4 with attention DP2 / TP2:
 

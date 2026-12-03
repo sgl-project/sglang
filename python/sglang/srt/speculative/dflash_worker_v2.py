@@ -1481,6 +1481,7 @@ class DFlashWorkerV2(BaseSpecWorker):
             num_unary_slots=self.draft_model.draft_config.pure_draft_prefix_len,
             candidate_pool_size=self.domino_candidate_pool_size,
             sampling_enabled=self._corrector_sampling_enabled,
+            sampling_params_table=self.draft_model_runner.sampling_params_pool.table,
             max_bs=max_bs,
         )
 
@@ -3627,7 +3628,9 @@ class DFlashWorkerV2(BaseSpecWorker):
                         positions=positions,
                         in_cuda_graph=False,
                         sampling=self._corrector_sampler.eager_sampling(
-                            bs=bs, sampling_info=batch.sampling_info
+                            bs=bs,
+                            sampling_info=batch.sampling_info,
+                            req_pool_indices=batch.req_pool_indices,
                         ),
                     )
                 )
