@@ -15,6 +15,7 @@ from sglang.kernels.ops.speculative.dspark.dspark_draft_model import CommitKvPro
 from sglang.srt.configs.deepseek_v4 import DeepSeekV4Config
 from sglang.srt.configs.draft_parallel import DraftParallelSpec, DraftTPExecution
 from sglang.srt.distributed.device_communicators.vocab_gather import make_vocab_gather
+from sglang.srt.distributed.parallel_state import get_lm_head_vp_group
 from sglang.srt.environ import envs
 from sglang.srt.eplb.expert_distribution import get_global_expert_distribution_recorder
 from sglang.srt.hardware_backend.npu.utils import is_npu_arch22, is_npu_arch35
@@ -838,6 +839,17 @@ class DeepseekV4ForCausalLMDSpark(nn.Module):
         self, *, embed_tokens: nn.Module, lm_head: nn.Module
     ) -> None:
         if not self.uses_own_vocab_modules:
+            vp_group = get_lm_head_vp_group()
+            if (
+                is_dp_attention_enabled()
+                and vp_group is not None
+                and isinstance(lm_head, VocabParallelEmbedding)
+                and lm_head.tp_group is vp_group
+            ):
+                raise ValueError(
+                    "SGLANG_LM_HEAD_VP_SIZE > 1 is not yet supported with DSpark "
+                    "under DP attention."
+                )
             self.embed_tokens = embed_tokens
             self.lm_head = lm_head
         self.markov_head.configure_tp_shard(lm_head=self.lm_head)
