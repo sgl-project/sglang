@@ -372,8 +372,10 @@ class CommonKVManager(BaseKVManager):
         self.customized_info_enabled = (
             envs.SGLANG_DISAGG_CUSTOMIZED_INFO_MAX_BYTES.get() > 0
         )
-        self.exchange_aux_item_lens = self.customized_info_enabled or (
-            get_disagg().disaggregation_max_top_logprobs_num
+        self.exchange_aux_item_lens = (
+            self.customized_info_enabled
+            or envs.SGLANG_ENABLE_DISAGG_SAMPLING_MASK.get()
+            or get_disagg().disaggregation_max_top_logprobs_num
             != MetadataBuffers.DEFAULT_TOP_LOGPROBS_NUM
         )
         # Decode reports this at registration: with a radix cache it reuses
@@ -913,31 +915,39 @@ class CommonKVManager(BaseKVManager):
         required_buffers = len(src_ptrs) - int(
             get_disagg().disaggregation_enable_kv_checksum
         )
-        slots = MetadataBuffers.CUSTOMIZED_INFO_SLOTS
         if not (
             dst_aux_item_lens is not None
             and len(src_ptrs) == len(src_item_lens)
             and len(dst_aux_ptrs) == len(dst_aux_item_lens)
             and len(dst_aux_ptrs) in (required_buffers, required_buffers + 1)
             and (len(dst_aux_ptrs) == required_buffers or dst_aux_item_lens[-1] == 64)
-            and (
-                not self.customized_info_enabled
-                or (
-                    min(len(src_item_lens), len(dst_aux_item_lens)) >= slots.stop
-                    and src_item_lens[slots] == dst_aux_item_lens[slots]
-                )
-            )
-            and all(src <= dst for src, dst in zip(src_item_lens, dst_aux_item_lens))
+            and self._aux_rows_match(src_item_lens, dst_aux_item_lens)
         ):
             raise ValueError(
                 "Disaggregation metadata buffer layout mismatch: "
                 f"prefill has {len(src_ptrs)} buffers with item sizes {src_item_lens}, "
                 f"decode has {len(dst_aux_ptrs)} buffers with item sizes {dst_aux_item_lens}. "
                 "Both servers must run a build that reports metadata buffer sizes, "
-                "with the same SGLANG_DISAGG_CUSTOMIZED_INFO_MAX_BYTES, a decode "
-                "--disaggregation-max-top-logprobs-num at least prefill's, and "
-                "compatible metadata buffers."
+                "with the same SGLANG_DISAGG_CUSTOMIZED_INFO_MAX_BYTES, "
+                "--disaggregation-max-top-logprobs-num and --sampling-mask-max-tokens, "
+                "and compatible metadata buffers."
             )
+
+    def _aux_rows_match(
+        self, src_item_lens: List[int], dst_item_lens: List[int]
+    ) -> bool:
+        """A prefill row shorter than decode's leaves the rest of decode's row
+        unwritten, which is safe only if decode never reads that part. That is
+        a property of each buffer, so row sizes must be equal except where
+        listed here: hidden states, whose row on a prefill without speculative
+        decoding is a placeholder for a decode that runs a draft model."""
+        hidden_states_index = MetadataBuffers.hidden_states_buffer_index(
+            self.customized_info_enabled, envs.SGLANG_ENABLE_DISAGG_SAMPLING_MASK.get()
+        )
+        return all(
+            src <= dst if i == hidden_states_index else src == dst
+            for i, (src, dst) in enumerate(zip(src_item_lens, dst_item_lens))
+        )
 
     def update_status(self, bootstrap_room: int, status: KVPoll):
         # Bootstrap thread and scheduler thread can both open the same room.
