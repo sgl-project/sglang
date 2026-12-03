@@ -219,8 +219,13 @@ class TestNPUDeepSeekV4ProW4A8PDSEPGPQAHigh(TestNpuAccuracyMultiNodePdSepTestCas
 
     def test_npu_deepseek_v4_pro_0813_w4a8_1p1d_32p_l2_host_hit_rate(self):
         """Run the 18k GSP bench; assert_metrics checks the host hit rate"""
-        # 3 groups x 32 prompts share a 16200-token system prompt (18k * 0.9)
-        # plus a 1800-token question, which exceeds L1 so evictions land in L2.
+        # 16 groups share a 16200-token system prompt (18k * 0.9) each, plus a
+        # 1800-token question. Every DP rank holds its own copy of each group
+        # prefix, so the resident prefix set is ~16 * 16200 = 259k tokens,
+        # which exceeds the prefill L1 KV pool (max_total_num_tokens=139904
+        # per rank) and makes LRU evict into L2; the evicted prefixes are then
+        # read back from host. Keep input_len at 18k: the 28k variant OOMed
+        # prefill PP1 (only ~10 GB free) in the MoE activation fp32 upcast.
         metrics = run_bench_serving(
             host=self.host,
             port=self.port,
@@ -229,8 +234,8 @@ class TestNPUDeepSeekV4ProW4A8PDSEPGPQAHigh(TestNpuAccuracyMultiNodePdSepTestCas
             input_len=18000,
             output_len=1024,
             max_concurrency=32,
-            gsp_num_groups=3,
-            gsp_prompts_per_group=32,
+            gsp_num_groups=16,
+            gsp_prompts_per_group=16,
             seed=100,
             warmup_requests=16,
             cache_report=True,
