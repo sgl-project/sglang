@@ -38,6 +38,7 @@ def make_layers(
     offloader_kwargs: Optional[Dict[str, Any]] = None,
     final_read: Optional[Any] = None,
     stage_facts: Optional[Callable[[int], Sequence[Any]]] = None,
+    loop_config: Optional[Any] = None,
 ) -> Tuple[torch.nn.Module, int, int]:
     """Make a list of layers with the given layer function.
 
@@ -50,6 +51,13 @@ def make_layers(
     for its own declarations. A model whose layers declare stages must give
     it to run under pipeline parallelism. ``final_read`` is the stack's
     terminal read when it is not a plain final norm (see layer_stack).
+
+    ``loop_config`` (a ``training_free_loop.LoopConfig``) opts this decoder
+    stack into the training-free loop: the plan for this rank is validated
+    here and attached as ``modules.loop_plan``, which
+    ``layer_runner.run_layer_stack`` executes. Pass it only for a stack whose
+    layers can be re-run on the same input (see ``training_free_loop``), and
+    run the stack through ``run_layer_stack``.
     """
     # circular imports
     from sglang.srt.distributed import get_pp_indices
@@ -100,6 +108,12 @@ def make_layers(
                 for _ in range(end_layer, num_hidden_layers)
             ]
         )
+    if loop_config is not None:
+        from sglang.srt.layers.utils.training_free_loop import build_loop_plan
+
+        modules.loop_plan = build_loop_plan(
+            loop_config, num_hidden_layers, start_layer, end_layer
+        )
     if pp_rank is None or pp_size is None:
         return modules
     return modules, start_layer, end_layer
@@ -113,11 +127,13 @@ def make_pp_layers(
     offloader_kwargs: Optional[Dict[str, Any]] = None,
     final_read: Optional[Any] = None,
     stage_facts: Optional[Callable[[int], Sequence[Any]]] = None,
+    loop_config: Optional[Any] = None,
 ) -> Tuple[torch.nn.Module, int, int]:
     """Make this pipeline stage's layers, and return them with the stage's range.
 
     Layers outside ``[start_layer, end_layer)`` are ``PPMissingLayer`` stand-ins.
-    ``stage_facts`` is the model's shared declaration function (see make_layers).
+    ``stage_facts`` is the model's shared declaration function and
+    ``loop_config`` the decoder stack's training-free loop (see make_layers).
     """
     parallel = get_parallel()
     return make_layers(
@@ -130,6 +146,7 @@ def make_pp_layers(
         offloader_kwargs=offloader_kwargs,
         final_read=final_read,
         stage_facts=stage_facts,
+        loop_config=loop_config,
     )
 
 
