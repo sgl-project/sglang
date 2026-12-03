@@ -103,6 +103,7 @@ from sglang.srt.runtime_context import (
     get_spec,
 )
 from sglang.srt.server_args import ServerArgs
+from sglang.srt.utils.device import is_npu
 from sglang.srt.utils.network import NetworkAddress
 
 logger = logging.getLogger(__name__)
@@ -3908,10 +3909,7 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                         dst_item_lens: List[Optional[int]] = [
                             decode_kv_args.dst_kv_item_len
                         ] * (num_entries - num_draft) + [None] * num_draft
-                        if (
-                            get_device().device == "npu"
-                            and decode_kv_args.dst_kv_item_lens
-                        ):
+                        if is_npu() and decode_kv_args.dst_kv_item_lens:
                             dst_item_lens = decode_kv_args.dst_kv_item_lens
                             if (
                                 self.kv_args.kv_layer_ids

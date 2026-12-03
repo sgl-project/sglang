@@ -201,8 +201,8 @@ class TestNpuIndependentIndexerState(CustomTestCase):
                 return_value=info,
             ),
             patch(
-                "sglang.srt.disaggregation.mooncake.conn.get_device",
-                return_value=SimpleNamespace(device=device),
+                "sglang.srt.disaggregation.mooncake.conn.is_npu",
+                return_value=device == "npu",
             ),
             patch("sglang.srt.disaggregation.mooncake.conn.threading.Thread") as thread,
         ):
