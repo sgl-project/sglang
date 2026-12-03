@@ -3,7 +3,7 @@
 
 use std::collections::{BTreeMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, LazyLock, OnceLock};
+use std::sync::{Arc, LazyLock, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use bytes::Bytes;
@@ -516,6 +516,8 @@ pub fn into_requests(
                 return_sampling_mask: false,
                 return_hidden_states: return_hidden_states.unwrap_or(false),
                 return_text_in_logprobs,
+                // Outside the schema: native `/generate` sets them from the body.
+                flat_top_logprobs: FlatTopLogprobs::default(),
                 bootstrap_host,
                 bootstrap_port,
                 bootstrap_room,
@@ -720,6 +722,10 @@ pub struct GenerateRequest {
     /// it is consumed on the way out, by `register_detok` → `DetokMsg::Register`
     /// → the shard's `decode_logprob_texts`.
     pub return_text_in_logprobs: Option<bool>,
+    /// Top logprobs as flat arrays plus their shape, instead of nested rows.
+    /// Consumed on the way out by native `/generate`; only the prompt flag
+    /// reaches the scheduler, which then assembles the prompt rows as arrays.
+    pub flat_top_logprobs: FlatTopLogprobs,
     /// PD-disaggregation routing, forwarded verbatim to the scheduler (which
     /// fills a `None` port from `--disaggregation-bootstrap-port` and 400-aborts
     /// a room-less request in PD mode).
@@ -767,6 +773,17 @@ pub struct GenerateRequest {
     /// When the request was handed to the scheduler, set by the stage that
     /// pushes it.
     pub dispatch_finish_time: DispatchFinishTime,
+}
+
+/// Python's `return_flat_raw_top_logprobs` (prompt rows),
+/// `return_flat_raw_output_top_logprobs` (output rows, on the finished
+/// response only) and `return_flat_raw_top_logprobs_b64` (the flat arrays in
+/// base64): request-level, so every item of a batch takes the same.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct FlatTopLogprobs {
+    pub prompt: bool,
+    pub output: bool,
+    pub b64: bool,
 }
 
 /// When a request was handed to the scheduler channel: Python's
@@ -947,6 +964,65 @@ pub struct MmData {
     pub mm_hashes: Vec<String>,
     /// How admission handled the media, for the processor's own timing.
     pub admission: MediaAdmission,
+    /// Cancelled by intake when the request is aborted while the MM pool
+    /// holds it, so the processor can stop work nobody will read.
+    pub cancellation: MmCancellation,
+}
+
+/// A request's cancellation, shared by its clones. Callbacks registered with
+/// [`Self::on_cancel`] run once, on the thread that cancels (at once if it
+/// already has), so they must not block. A default one is cancelled only by
+/// a holder of a clone calling [`Self::cancel`].
+#[derive(Clone, Default)]
+pub struct MmCancellation(Arc<Mutex<CancellationState>>);
+
+#[derive(Default)]
+struct CancellationState {
+    cancelled: bool,
+    callbacks: Vec<Box<dyn FnOnce() + Send>>,
+}
+
+impl MmCancellation {
+    /// Idempotent: the first call runs the callbacks.
+    pub fn cancel(&self) {
+        let callbacks = {
+            let mut state = self.lock();
+            if state.cancelled {
+                return;
+            }
+            state.cancelled = true;
+            std::mem::take(&mut state.callbacks)
+        };
+        for callback in callbacks {
+            callback();
+        }
+    }
+
+    pub fn is_cancelled(&self) -> bool {
+        self.lock().cancelled
+    }
+
+    pub fn on_cancel(&self, callback: impl FnOnce() + Send + 'static) {
+        let mut state = self.lock();
+        if state.cancelled {
+            drop(state);
+            callback();
+        } else {
+            state.callbacks.push(Box::new(callback));
+        }
+    }
+
+    fn lock(&self) -> MutexGuard<'_, CancellationState> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+impl std::fmt::Debug for MmCancellation {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("MmCancellation")
+            .field("cancelled", &self.is_cancelled())
+            .finish_non_exhaustive()
+    }
 }
 
 /// How admission handled one request's media before the MM processor runs:

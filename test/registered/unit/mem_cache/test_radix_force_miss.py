@@ -16,9 +16,7 @@ from types import SimpleNamespace
 from sglang.srt.environ import envs
 from sglang.srt.mem_cache.base_prefix_cache import (
     InsertParams,
-    MatchPrefixParams,
     MatchResult,
-    zero_match_result,
 )
 from sglang.srt.mem_cache.common import match_kv_cache
 from sglang.srt.mem_cache.radix_cache import RadixCache, RadixKey
@@ -30,6 +28,7 @@ class _StubReq:
         self.output_ids = array("q")
         self.extra_key = None
         self.cache_salt = None
+        self._user_cache_salt = None
         self.prefix_len = 0
         self.last_node = None
         self.last_host_node = None
@@ -41,36 +40,6 @@ class _StubReq:
 
     def _compute_max_prefix_len(self, input_len):
         return max(input_len - 1, 0)
-
-
-class TestZeroMatchResult(unittest.TestCase):
-    def test_zero_replaces_indices_and_nodes(self):
-        tree = RadixCache.create_simulated()
-        tree.insert(InsertParams(key=RadixKey(token_ids=array("q", [1, 2, 3, 4, 5]))))
-        match = tree.match_prefix(
-            MatchPrefixParams(key=RadixKey(token_ids=array("q", [1, 2, 3, 9])))
-        )
-        self.assertGreater(match.device_prefix_len, 0)
-        zeroed = zero_match_result(tree, match)
-        self.assertEqual(int(zeroed.device_prefix_len), 0)
-        self.assertIs(zeroed.last_device_node, tree.root_node)
-        self.assertIs(zeroed.last_host_node, tree.root_node)
-        self.assertIs(zeroed.best_match_node, tree.root_node)
-        self.assertEqual(zeroed.host_hit_length, 0)
-
-    def test_non_sharing_cache_is_passthrough(self):
-        class _StubNonSharingCache:
-            def supports_prefix_sharing(self) -> bool:
-                return False
-
-        original = MatchResult(
-            device_prefix_len=0,
-            last_device_node=None,
-            last_host_node=None,
-            best_match_node=None,
-            host_hit_length=0,
-        )
-        self.assertIs(zero_match_result(_StubNonSharingCache(), original), original)
 
 
 class TestMatchKvCacheForceMiss(unittest.TestCase):

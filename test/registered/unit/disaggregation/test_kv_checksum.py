@@ -29,10 +29,12 @@ from sglang.srt.managers.scheduler_components.request_list import (
 )
 from sglang.srt.mem_cache.kv.alloc.id_space import IdSpaceKind
 from sglang.srt.mem_cache.kv.router import PlainPoolRouter
-from sglang.test.ci.ci_register import register_cuda_ci
+from sglang.srt.runtime_context import get_context
+from sglang.test.ci.ci_register import register_amd_ci, register_cuda_ci
 from sglang.test.scheduler_test_utils import FakeReq, release_only_retirer
 
 register_cuda_ci(est_time=15, stage="base-b-kernel-unit", runner_config="1-gpu-small")
+register_amd_ci(est_time=15, stage="base-a-jit-kernel-unit", runner_config="amd")
 
 
 def _ref_strided_adler32(tensors, indices, strides) -> int:
@@ -329,7 +331,6 @@ def _plain_kv_pool():
 class _FakeScheduler(SchedulerDisaggregationDecodeMixin):
     def __init__(self, computer, req_to_token):
         self.kv_checksum_computer = computer
-        self.enable_overlap = False
         self.waiting_queue = []
         self.running_reqs = KeyedReqList(ListKind.DECODING)
         # A static pool: no unified storage.
@@ -348,6 +349,7 @@ class _FakeScheduler(SchedulerDisaggregationDecodeMixin):
         self.metrics_collector = Mock()
         self.streamed_aborts = []
         self.ngram_embedding_manager = Mock()
+        self.spec_algorithm = SimpleNamespace(is_ngram=lambda: False)
         self.chunked_req = None
         self.future_map = None
         self.attn_tp_cpu_group = None
@@ -395,12 +397,12 @@ def _make_req(
 
 
 class TestPrefillChecksum(unittest.TestCase):
-    def _send_last_chunk(self, sched, req):
+    def _send_last(self, sched, req):
         page_indices = Mock(return_value=None)
         with (
             patch.object(
                 SchedulerDisaggregationPrefillMixin,
-                "_send_kv_chunk",
+                "_send_kv",
                 lambda *args, **kwargs: None,
             ),
             patch(
@@ -412,19 +414,19 @@ class TestPrefillChecksum(unittest.TestCase):
                 lambda *args, **kwargs: None,
             ),
         ):
-            sched.send_kv_chunk(req, last_chunk=True)
+            sched.send_kv(req)
         return page_indices
 
     def test_health_check_clears_metadata_checksum(self):
         sched = _FakePrefillScheduler()
         req = _make_req(0xDEADBEEF, 1, rid="HEALTH_CHECK_1")
-        self._send_last_chunk(sched, req)
+        self._send_last(sched, req)
         sched.disagg_metadata_buffers.set_kv_checksum.assert_called_once_with(req, 0, 0)
 
-    def test_last_chunk_ships_digest_with_layout_signature(self):
+    def test_last_send_ships_digest_with_layout_signature(self):
         sched = _FakePrefillScheduler(SimpleNamespace(compute=lambda *args: 0x55))
         req = _make_req(0, 7)
-        self._send_last_chunk(sched, req)
+        self._send_last(sched, req)
         sched.disagg_metadata_buffers.set_kv_checksum.assert_called_once_with(
             req, 0x55, 0x1234
         )
@@ -434,7 +436,7 @@ class TestPrefillChecksum(unittest.TestCase):
         digest must cover that suffix, not the whole prompt."""
         sched = _FakePrefillScheduler(SimpleNamespace(compute=lambda *args: 0x55))
         req = _make_req(0, 7, start_idx=4)
-        page_indices = self._send_last_chunk(sched, req)
+        page_indices = self._send_last(sched, req)
         page_indices.assert_called_once_with(sched, req, 7, start_idx=4)
 
 
@@ -476,6 +478,9 @@ class TestGetNewPrebuiltBatchChecksum(unittest.TestCase):
         if not torch.cuda.is_available():
             self.skipTest("CUDA not available")
         self.device = torch.device("cuda:0")
+        self.enterContext(
+            get_context().override_server_args(disable_overlap_schedule=True)
+        )
         self.num_pages = 8
         self.kv = _make_kv(num_layers=2, num_pages=self.num_pages, page_elems=32)
         self.item_len = 32 * 2

@@ -115,7 +115,7 @@ def _require_block_routing_simulated_experts_compatibility() -> None:
         )
 
 
-def _require_block_routing_runner_compatibility(experts, top_k: int) -> None:
+def _require_block_routing_runner_compatibility(experts) -> None:
     backend = experts.runner_backend
     if backend is None:
         # Direct standard/local-ID kernels consume the block router's materialized output.
@@ -657,7 +657,7 @@ class LLaDA2MoeSparseMoeBlock(nn.Module):
             routing_method_type=self.experts.routing_method_type,
         )
         if self.use_block_routing:
-            _require_block_routing_runner_compatibility(self.experts, self.top_k)
+            _require_block_routing_runner_compatibility(self.experts)
         # shared expert
         if config.num_shared_experts is not None:
             if hasattr(config, "moe_shared_expert_intermediate_size"):
@@ -1209,6 +1209,11 @@ def _prepare_llada2_language_weights(
             name = "lm_head." + name.removeprefix("model.lm_head.")
 
         expert_prefix, separator, projection_name = name.rpartition(".")
+        parameter_name = "weight"
+        # Fused FP8 block scales multiply the codes, as weight_scale_inv does.
+        if projection_name.endswith("_scale"):
+            projection_name = projection_name.removesuffix("_scale")
+            parameter_name = "weight_scale_inv"
         is_fused_expert = (
             separator
             and expert_prefix.endswith(".mlp.experts")
@@ -1225,7 +1230,7 @@ def _prepare_llada2_language_weights(
             )
         for expert_id in range(num_experts):
             yield (
-                f"{expert_prefix}.{expert_id}.{projection_name}.weight",
+                f"{expert_prefix}.{expert_id}.{projection_name}.{parameter_name}",
                 loaded_weight[expert_id],
             )
 

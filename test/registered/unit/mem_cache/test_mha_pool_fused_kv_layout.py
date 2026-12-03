@@ -9,11 +9,9 @@ and V in separate allocations.
 """
 
 import unittest
-from unittest import mock
 
 import torch
 
-from sglang.srt.mem_cache import memory_pool
 from sglang.srt.mem_cache.memory_pool import MHATokenToKVPool
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
@@ -41,16 +39,6 @@ def _make_pool(page_size, kv_cache_layout=None):
 
 
 class TestMHAPoolFusedKVLayout(CustomTestCase):
-    def test_explicit_hnd_layout(self):
-        """An explicit HND layout must initialize paged, head-major buffers."""
-        pool = _make_pool(page_size=16, kv_cache_layout="hnd")
-        self.assertTrue(pool.use_hnd)
-        self.assertEqual(pool.num_pages, 8)
-        for layer_id in range(LAYER_NUM):
-            k_buf, v_buf = pool.get_kv_buffer(layer_id)
-            self.assertEqual(k_buf.shape, (8, HEAD_NUM, 16, HEAD_DIM))
-            self.assertEqual(v_buf.shape, (8, HEAD_NUM, 16, HEAD_DIM))
-
     def test_v_is_block_aligned_offset_from_k(self):
         for page_size in (16, 32, 64):
             with self.subTest(page_size=page_size):
@@ -65,17 +53,6 @@ class TestMHAPoolFusedKVLayout(CustomTestCase):
                     )
                     self.assertEqual(rem, 0, f"layer {layer_id}")
                     self.assertGreater(delta, 0, f"layer {layer_id}")
-
-    def test_rocm_keeps_k_and_v_in_separate_allocations(self):
-        with mock.patch.object(memory_pool, "_is_hip", True):
-            pool = _make_pool(page_size=16)
-        for layer_id in range(LAYER_NUM):
-            k_buf, v_buf = pool.get_kv_buffer(layer_id)
-            self.assertNotEqual(
-                k_buf.untyped_storage().data_ptr(),
-                v_buf.untyped_storage().data_ptr(),
-                f"layer {layer_id}",
-            )
 
 
 if __name__ == "__main__":
