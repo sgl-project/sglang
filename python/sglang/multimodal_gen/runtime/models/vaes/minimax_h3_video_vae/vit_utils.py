@@ -1,9 +1,12 @@
 # SPDX-License-Identifier: Apache-2.0
 # ViT runtime helpers for the MiniMax H3 visual VAE.
 from collections.abc import Sequence
-from typing import Tuple
+from typing import TYPE_CHECKING, Tuple
 
 import torch
+
+if TYPE_CHECKING:
+    from sglang.multimodal_gen.runtime.layers.rotary_embedding import RotaryEmbedding
 
 
 def create_token_ids(
@@ -162,16 +165,17 @@ def apply_rotary_pos_emb_qk(
     query: torch.Tensor,
     key: torch.Tensor,
     rotary_pos_emb: Sequence[torch.Tensor],
+    rotary_embedding: RotaryEmbedding | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """Use native NeoX rotation where available, preserving unrotated channels."""
+    """Apply RoPE using existing N-D tables, preserving unrotated channels."""
     native = native_rope_cache(query, key, rotary_pos_emb)
     if native is not None:
-        from sgl_kernel import rotary_embedding
+        from sgl_kernel import rotary_embedding as native_rotary_embedding
 
         cache, positions = native
         query = query.contiguous()
         key = key.contiguous()
-        rotary_embedding(
+        native_rotary_embedding(
             positions,
             query.view(positions.shape[0], -1),
             key.view(positions.shape[0], -1),
@@ -183,7 +187,8 @@ def apply_rotary_pos_emb_qk(
 
     cos, sin = rotary_pos_emb[:2]
     if (
-        query.device.type == "npu"
+        rotary_embedding is not None
+        and query.device.type == "npu"
         and query.shape == key.shape
         and query.dtype == key.dtype
         and query.dtype in (torch.float16, torch.bfloat16)
@@ -191,24 +196,13 @@ def apply_rotary_pos_emb_qk(
         and cos.shape == sin.shape
         and cos.ndim == 4
         and cos.shape[:3] == (1, query.shape[1], 1)
-        and query.shape[2] < 1000
-        and 0 < cos.shape[-1] <= query.shape[-1]
-        and cos.shape[-1] < 896
-        and cos.shape[-1] % 2 == 0
+        and cos.shape[-1] == rotary_embedding.rotary_dim
     ):
-        import torch_npu
-
-        # Same BSND + 1S1D split-half contract as RotaryEmbedding.forward_npu.
-        # VAE rotates 48/64 channels by default; do not rotate the tail.
-        rotary_dim = cos.shape[-1]
-        cos, sin = cos.to(query.dtype), sin.to(query.dtype)
-        query_rot = torch_npu.npu_rotary_mul(query[..., :rotary_dim], cos, sin)
-        key_rot = torch_npu.npu_rotary_mul(key[..., :rotary_dim], cos, sin)
-        if rotary_dim == query.shape[-1]:
-            return query_rot, key_rot
-        return (
-            torch.cat((query_rot, query[..., rotary_dim:]), dim=-1),
-            torch.cat((key_rot, key[..., rotary_dim:]), dim=-1),
+        return rotary_embedding(
+            query=query,
+            key=key,
+            cos=cos[0, :, 0, :],
+            sin=sin[0, :, 0, :],
         )
 
     return (

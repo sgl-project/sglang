@@ -18,6 +18,7 @@ from sglang.kernels.ops.diffusion import (
 from sglang.multimodal_gen import envs
 from sglang.multimodal_gen.runtime.layers.attention import USPAttention
 from sglang.multimodal_gen.runtime.layers.layernorm import RMSNormNoWeight
+from sglang.multimodal_gen.runtime.layers.rotary_embedding import RotaryEmbedding
 from sglang.multimodal_gen.runtime.platforms import (
     AttentionBackendEnum,
     current_platform,
@@ -201,6 +202,7 @@ class Attention(nn.Module):
         bias: bool = True,
         out_bias: Optional[bool] = None,
         eps: float = 1e-5,
+        rotary_dim: Optional[int] = None,
         **kwargs,
     ):
         super().__init__()
@@ -238,6 +240,16 @@ class Attention(nn.Module):
             if current_platform.is_npu()
             and qk_norm_type == "rms_norm"
             and not qk_norm_affine
+            else None
+        )
+        self.rotary_embedding = (
+            RotaryEmbedding(
+                head_size=dim_head,
+                rotary_dim=rotary_dim,
+                is_neox_style=True,
+                use_precomputed_cache=False,
+            )
+            if current_platform.is_npu() and rotary_dim is not None
             else None
         )
         self.to_qkv = nn.Linear(self.embed_dim, self.attn_inner_dim * 3, bias=bias)
@@ -287,7 +299,10 @@ class Attention(nn.Module):
                     self.norm_k, key, npu_norm=self._npu_qk_rms_norm
                 )
             if rotary_pos_emb is not None:
-                query, key = apply_rotary_pos_emb_qk(query, key, rotary_pos_emb)
+                query, key = apply_rotary_pos_emb_qk(
+                    query, key, rotary_pos_emb,
+                    rotary_embedding=self.rotary_embedding,
+                )
 
         if self.attn is not None and query.dtype in (torch.float16, torch.bfloat16):
             hidden_states = self.attn(query, key, value)
