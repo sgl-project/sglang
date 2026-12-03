@@ -4977,12 +4977,16 @@ class MLATokenToKVPool(KVCache, MLAKVView):
 
     def _want_mla_seg_page_layout(self) -> bool:
         """Seg-packed pages for the gfx1250 asm MLA decode (see mla_seg_buffer)."""
-        if not envs.SGLANG_AITER_MLA_GFX1250_ASM.get():
-            return False
-        ok = (
+        # with DCP, "asm" stays the DCP asm decode, which reads token-major pages
+        if not (
             _is_hip
             and is_gfx1250_supported()
-            and self.dtype == torch.float8_e4m3fn
+            and envs.SGLANG_AITER_MLA_DECODE_BACKEND.get().lower() == "asm"
+            and not get_parallel().dcp_enabled
+        ):
+            return False
+        ok = (
+            self.dtype == torch.float8_e4m3fn
             and self.page_size == 64
             and self.kv_lora_rank == 512
             and self.qk_rope_head_dim == 64
@@ -4992,8 +4996,8 @@ class MLATokenToKVPool(KVCache, MLAKVView):
         )
         if not ok:
             raise ValueError(
-                "SGLANG_AITER_MLA_GFX1250_ASM needs gfx1250, an fp8_e4m3 MLA pool "
-                "with page size 64 and a 512 + 64 latent, got "
+                "SGLANG_AITER_MLA_DECODE_BACKEND=asm on gfx1250 needs an fp8_e4m3 "
+                "MLA pool with page size 64 and a 512 + 64 latent, got "
                 f"{type(self).__name__} dtype={self.dtype} "
                 f"page_size={self.page_size} kv_lora_rank={self.kv_lora_rank} "
                 f"qk_rope_head_dim={self.qk_rope_head_dim} use_dsa={self.use_dsa}"
@@ -5003,8 +5007,9 @@ class MLATokenToKVPool(KVCache, MLAKVView):
         backends = attention_backends()
         if backends != ("aiter", "aiter"):
             raise ValueError(
-                "SGLANG_AITER_MLA_GFX1250_ASM=1 needs the aiter attention backend "
-                "for both prefill and decode; set --attention-backend aiter (got "
+                "SGLANG_AITER_MLA_DECODE_BACKEND=asm on gfx1250 needs the aiter "
+                "attention backend for both prefill and decode; set "
+                "--attention-backend aiter (got "
                 f"prefill={backends[0]!r}, decode={backends[1]!r})."
             )
         disagg = get_disagg()
@@ -5020,7 +5025,8 @@ class MLATokenToKVPool(KVCache, MLAKVView):
         enabled = [name for name, on in host_pool_features.items() if on]
         if enabled:
             raise ValueError(
-                "SGLANG_AITER_MLA_GFX1250_ASM=1 does not support host KV pools yet; "
+                "SGLANG_AITER_MLA_DECODE_BACKEND=asm on gfx1250 does not support "
+                "host KV pools yet; "
                 f"disable {', '.join(enabled)}."
             )
         logger.info("MLA KV pool uses seg-packed 64-token pages for asm decode")

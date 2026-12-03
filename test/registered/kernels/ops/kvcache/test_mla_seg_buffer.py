@@ -264,7 +264,12 @@ def _seg_layout_pool():
 
 
 def _startup_guard(
-    backends=("aiter", "aiter"), hicache=False, offload=False, backup=None
+    backends=("aiter", "aiter"),
+    hicache=False,
+    offload=False,
+    backup=None,
+    decode_backend="asm",
+    dcp=False,
 ):
     from sglang.srt.environ import envs
     from sglang.srt.mem_cache import memory_pool
@@ -274,19 +279,30 @@ def _startup_guard(
         disaggregation_decode_enable_offload_kvcache=offload,
         disaggregation_decode_retraction_backup=backup,
     )
+    parallel = SimpleNamespace(dcp_enabled=dcp)
     with (
-        envs.SGLANG_AITER_MLA_GFX1250_ASM.override(True),
+        envs.SGLANG_AITER_MLA_DECODE_BACKEND.override(decode_backend),
         mock.patch.object(memory_pool, "_is_hip", True),
         mock.patch.object(memory_pool, "is_gfx1250_supported", lambda: True),
         mock.patch.object(memory_pool, "attention_backends", lambda: backends),
         mock.patch.object(memory_pool, "get_memory", lambda: memory),
         mock.patch.object(memory_pool, "get_disagg", lambda: disagg),
+        mock.patch.object(memory_pool, "get_parallel", lambda: parallel),
     ):
         return _seg_layout_pool()._want_mla_seg_page_layout()
 
 
 def test_startup_guard_accepts_aiter():
     assert _startup_guard() is True
+
+
+@pytest.mark.parametrize("decode_backend", ["auto", "triton", "gluon"])
+def test_other_decode_backends_keep_token_rows(decode_backend):
+    assert _startup_guard(decode_backend=decode_backend) is False
+
+
+def test_dcp_asm_keeps_token_rows():
+    assert _startup_guard(dcp=True) is False
 
 
 @pytest.mark.parametrize(

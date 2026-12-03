@@ -1274,21 +1274,22 @@ class Envs:
     # --decode-attention-backend triton; gfx1250 with bf16 activations, no DCP
     # and qk_rope_head_dim > 0, else startup raises). "auto" is "triton" there,
     # else "asm". Explicit values are honored as-is.
+    # On gfx1250 without DCP, "asm" runs fp8 MLA decode on aiter's
+    # non-persistent page-64 asm kernel. That kernel reads seg-packed KV pages,
+    # so "asm" also switches the MLA pool to that layout; every pool reader and
+    # writer must go through the pool. Startup raises unless: --attention-backend
+    # aiter for prefill and decode, fp8_e4m3 KV, page size 64, a 512 + 64
+    # latent, 8/16/32/64/128 heads per rank, no speculative decoding, sliding
+    # window or sinks, and no host KV pool (HiCache, decode KV offload,
+    # host_pool retraction). Under PD disaggregation the prefill server must
+    # set it too: pages move verbatim.
     SGLANG_AITER_MLA_DECODE_BACKEND = EnvStr("auto")
     # Select the AITER MLA kernel for target verify, "asm" or "gluon".
     SGLANG_AITER_MLA_VERIFY_BACKEND = EnvStr("asm")
     # Let aiter plan the KV splits for the asm persistent MLA decode.
     SGLANG_AITER_MLA_AUTO_KV_SPLITS = EnvBool(False)
-    # gfx1250: run fp8 MLA decode on aiter's non-persistent page-64 asm kernel.
-    # The kernel reads seg-packed KV pages, so this also switches the MLA pool
-    # to that layout; every pool reader and writer must go through the pool.
-    # Startup raises unless: --attention-backend aiter for prefill and decode,
-    # fp8_e4m3 KV, page size 64, a 512 + 64 latent, 8/16/32/64/128 heads per
-    # rank, no speculative decoding, DCP, sliding window or sinks, and no host
-    # KV pool (HiCache, decode KV offload, host_pool retraction). Under PD
-    # disaggregation the prefill server must set it too: pages move verbatim.
-    SGLANG_AITER_MLA_GFX1250_ASM = EnvBool(False)
-    # KV splits per sequence for that kernel; 0 sizes it from the batch size.
+    # KV splits per sequence for the gfx1250 page-64 asm MLA decode; 0 sizes it
+    # from the batch size.
     SGLANG_AITER_MLA_GFX1250_ASM_SPLITS = EnvInt(0)
     # Its fp8 Q scale: 1 casts Q unscaled (as the gfx950 asm path does),
     # 0 takes a dynamic per-tensor scale at the cost of a reduction per layer.

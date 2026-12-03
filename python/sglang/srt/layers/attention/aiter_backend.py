@@ -1244,18 +1244,15 @@ class AiterAttnBackend(AttentionBackend):
             # Batches on SGLANG_AITER_MLA_DECODE_BACKEND=triton do not read
             # SGLANG_AITER_MLA_GLUON or SGLANG_AITER_MLA_PERSIST.
             if is_gfx1250_supported():
-                self.use_aiter_triton_mla_decode = (
-                    self.mla_decode_backend == "triton"
-                    and not self.gfx1250_mla_asm_decode
-                )
+                self.use_aiter_triton_mla_decode = self.mla_decode_backend == "triton"
                 logger.info(
                     "aiter gfx1250 Triton MLA decode is %s",
                     (
                         f"enabled (page size {self.page_size}, kernel block "
                         f"size {triton_mla_block_size(self.page_size)})"
                         if self.use_aiter_triton_mla_decode
-                        else "disabled (SGLANG_AITER_MLA_GFX1250_ASM=1 selects "
-                        "the ASM MLA decode)"
+                        else "disabled (SGLANG_AITER_MLA_DECODE_BACKEND=asm "
+                        "selects the page-64 ASM MLA decode)"
                         if self.gfx1250_mla_asm_decode
                         else "disabled (SGLANG_AITER_MLA_DECODE_BACKEND resolved "
                         f"to {self.mla_decode_backend!r}; auto picks triton "
@@ -5051,7 +5048,7 @@ class AiterAttnBackend(AttentionBackend):
                         # mla_prefill_fwd reads the pool as token-major rows.
                         raise RuntimeError(
                             "Absorbed MLA extend is not supported with "
-                            "SGLANG_AITER_MLA_GFX1250_ASM=1"
+                            "SGLANG_AITER_MLA_DECODE_BACKEND=asm on gfx1250"
                         )
                     if self.head_pad_mode == "zero":
                         # 12 heads/rank (Kimi-K3 TP8): zero-pad q to 16 heads,
@@ -5836,11 +5833,22 @@ class AiterAttnBackend(AttentionBackend):
     def _init_gfx1250_mla_asm_decode(self, model_runner) -> bool:
         """State for aiter's non-persistent page-64 asm MLA decode on gfx1250.
 
-        On exactly when the pool is seg-packed (SGLANG_AITER_MLA_GFX1250_ASM):
-        the paged Gluon and Triton decode kernels read token-major pages, so
-        nothing can fall back once the pool has that layout.
+        On exactly when the pool is seg-packed (SGLANG_AITER_MLA_DECODE_BACKEND=asm
+        on gfx1250 without DCP): the paged Gluon and Triton decode kernels read
+        token-major pages, so nothing can fall back once the pool has that layout.
         """
         if not getattr(self.token_to_kv_pool, "mla_seg_page_layout", False):
+            if (
+                is_gfx1250_supported()
+                and self.use_mla
+                and self.mla_decode_backend == "asm"
+                and self.dcp_world_size <= 1
+            ):
+                raise ValueError(
+                    "SGLANG_AITER_MLA_DECODE_BACKEND=asm on gfx1250 needs the "
+                    "seg-packed MLA KV pool, which "
+                    f"{type(self.token_to_kv_pool).__name__} does not provide."
+                )
             return False
         from aiter.ops.triton.fusions.fused_kv_cache import (
             fused_qk_rope_cat_and_cache_mla,
@@ -5851,7 +5859,8 @@ class AiterAttnBackend(AttentionBackend):
             not in inspect.signature(fused_qk_rope_cat_and_cache_mla).parameters
         ):
             raise RuntimeError(
-                "SGLANG_AITER_MLA_GFX1250_ASM=1 needs an aiter build with "
+                "SGLANG_AITER_MLA_DECODE_BACKEND=asm on gfx1250 needs an aiter "
+                "build with "
                 "ROCm/aiter#7133 (seg_page_size in fused_qk_rope_cat_and_cache_mla)."
             )
         if not (
@@ -5864,7 +5873,7 @@ class AiterAttnBackend(AttentionBackend):
             and model_runner.sliding_window_size is None
         ):
             raise ValueError(
-                "SGLANG_AITER_MLA_GFX1250_ASM: aiter's gfx1250 asm MLA decode "
+                "SGLANG_AITER_MLA_DECODE_BACKEND=asm: aiter's gfx1250 asm MLA decode "
                 "needs one CP rank, page size 64, 8/16/32/64/128 heads per rank "
                 f"and no speculative decoding; got num_head={self.num_head} "
                 f"page_size={self.page_size} dcp={self.dcp_world_size}"
