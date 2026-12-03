@@ -61,7 +61,7 @@ concurrency:
     pr-test-ppu-${{ inputs.run_legacy_sanity && 'legacy' || 'recipe' }}-${{
       (github.event_name == 'pull_request_target' &&
        github.event.action == 'labeled' &&
-       !contains(fromJSON('["run-ci","run-ci-ppu"]'), github.event.label.name)) &&
+       !contains(fromJSON('["run-ci-ppu"]'), github.event.label.name)) &&
       format('ignored-label-{0}', github.run_id) ||
       github.event.pull_request.number || inputs.ref || github.ref
     }}
@@ -79,7 +79,7 @@ jobs:
   check-changes:
     name: >-
       ${{ (github.event_name == 'pull_request_target' && github.event.action == 'labeled' &&
-           !contains(fromJSON('["run-ci","run-ci-ppu"]'), github.event.label.name)) &&
+           !contains(fromJSON('["run-ci-ppu"]'), github.event.label.name)) &&
           'ignored-label-check-changes' || 'check-changes' }}
     needs: pr-gate
     if: needs.pr-gate.outputs.approved == 'true'
@@ -143,12 +143,12 @@ jobs:
   pr-gate:
     name: >-
       ${{ (github.event_name == 'pull_request_target' && github.event.action == 'labeled' &&
-           !contains(fromJSON('["run-ci","run-ci-ppu"]'), github.event.label.name)) &&
+           !contains(fromJSON('["run-ci-ppu"]'), github.event.label.name)) &&
           'ignored-label-pr-gate' || 'pr-gate' }}
     if: |
       github.event_name != 'pull_request_target' ||
       github.event.action != 'labeled' ||
-      contains(fromJSON('["run-ci","run-ci-ppu"]'), github.event.label.name)
+      contains(fromJSON('["run-ci-ppu"]'), github.event.label.name)
     uses: ./.github/workflows/ppu-approval.yml
     with:
       label: run-ci-ppu
@@ -223,7 +223,7 @@ jobs:
   ppu-build:
     name: >-
       ${{ (github.event_name == 'pull_request_target' && github.event.action == 'labeled' &&
-           !contains(fromJSON('["run-ci","run-ci-ppu"]'), github.event.label.name)) &&
+           !contains(fromJSON('["run-ci-ppu"]'), github.event.label.name)) &&
           'ignored-label-ppu-build' || 'ppu-build' }}
     needs: [check-changes, ppu-ci-selftest]
     if: inputs.preflight_only != true && needs.check-changes.outputs.ppu == 'true'
@@ -395,7 +395,7 @@ jobs:
     name: >-
       ${{ inputs.run_legacy_sanity && 'legacy-only-pr-test-ppu-finish' ||
           ((github.event_name == 'pull_request_target' && github.event.action == 'labeled' &&
-            !contains(fromJSON('["run-ci","run-ci-ppu"]'), github.event.label.name)) &&
+            !contains(fromJSON('["run-ci-ppu"]'), github.event.label.name)) &&
            'ignored-label-pr-test-ppu-finish' || 'pr-test-ppu-finish') }}
     needs: [pr-gate, check-changes, ppu-ci-selftest, ppu-build, ppu-cluster-config, ppu-fast-sanity]
     if: >-

@@ -85,7 +85,14 @@ function reportedRunIds(body) {
   return match ? match[1].split(",").map(Number) : [];
 }
 
-async function buildBody(github, context, sha, failed) {
+const PPU_TARGET_BRANCHES = new Set(["release/v0.5.23", "release/v1.0.0"]);
+
+function isPpuTargetPr(pr) {
+  const effectiveBase = pr?.stack != null ? pr.stack.base?.ref : pr?.base?.ref;
+  return PPU_TARGET_BRANCHES.has(effectiveBase);
+}
+
+async function buildBody(github, context, sha, failed, pr = null) {
   const lines = [
     `${MARKER} runs=${failed.map(({ run }) => run.id).join(",")} -->`,
     `Required checks failed on ${sha.slice(0, 7)}; this PR cannot be merged until they pass.`,
@@ -98,6 +105,16 @@ async function buildBody(github, context, sha, failed) {
       }
     }
     lines.push(check.hint);
+  }
+  if (
+    context.repo?.owner?.toLowerCase() === "t-head" &&
+    context.repo?.repo?.toLowerCase() === "sglang-for-sail" &&
+    isPpuTargetPr(pr)
+  ) {
+    lines.push(
+      "",
+      "Tip: To trigger PPU CI in `t-head/sglang-for-sail`, ask a maintainer to apply the `run-ci-ppu` label only (do not add `run-ci`, which targets upstream NVIDIA GPU workflows)."
+    );
   }
   return lines.join("\n");
 }
@@ -160,7 +177,7 @@ async function run({ github, context, core }) {
     await github.rest.issues.createComment({
       ...context.repo,
       issue_number: pr.number,
-      body: await buildBody(github, context, pr.head.sha, failed),
+      body: await buildBody(github, context, pr.head.sha, failed, pr),
     });
   } else {
     core.info("All checks pass.");
@@ -168,4 +185,4 @@ async function run({ github, context, core }) {
   await minimizeComments(github, previous);
 }
 
-module.exports = { run };
+module.exports = { run, buildBody };

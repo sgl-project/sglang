@@ -40,8 +40,10 @@ Examples: [Fix] attention: Fix KV cache indexing; [Perf] [AMD] flash-attn: Optim
 
 ## Review and Merge Process
 
+> [!IMPORTANT]
+> **PPU CI in `t-head/sglang-for-sail`**: To run PPU CI on this PR, ask a maintainer with write access to apply **`run-ci-ppu`** (Fast Sanity) or **`run-ci-ppu-nightly`** (Model Sanity). **Do NOT apply `run-ci`** or run `/tag-run-ci-label` / `/tag-and-rerun-ci`, as `run-ci` targets upstream NVIDIA GPU workflows that have no hosted runners in `t-head/sglang-for-sail`.
+
 1. Ping Merge Oncalls to start the process. See the [PR Merge Process](https://github.com/sgl-project/sglang/blob/main/.github/MAINTAINER.md#pull-request-merge-process).
 2. Get approvals from [CODEOWNERS](https://github.com/sgl-project/sglang/blob/main/.github/CODEOWNERS) and other reviewers.
-3. Trigger CI tests with [comments](https://docs.sglang.io/developer_guide/contribution_guide.html#how-to-trigger-ci-tests) or contact authorized users to do so.
-   - Common commands include `/tag-and-rerun-ci`, `/tag-run-ci-label`, `/rerun-failed-ci`
+3. For PPU CI, ask a maintainer to apply `run-ci-ppu` (or `run-ci-ppu-nightly`) directly; do **not** add `run-ci`. (Upstream NVIDIA GPU commands such as `/tag-and-rerun-ci` and `/tag-run-ci-label` only apply to `sgl-project/sglang`.)
 4. After green CI and required approvals, ask Merge Oncalls or people with Write permission to merge the PR.

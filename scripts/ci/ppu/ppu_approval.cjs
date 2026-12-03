@@ -68,7 +68,7 @@ async function approvedPullRequest(github, context, label, ref) {
   if (pr.state !== "open" || pr.draft || !isSha(pr.head.sha) ||
       pr.base.ref !== eventPR.base.ref || pr.head.sha !== eventPR.head.sha ||
       !pr.head.repo || pr.head.repo.id !== eventPR.head.repo?.id ||
-      !labels.has("run-ci") || !labels.has(label)) return DENIED;
+      !labels.has(label)) return DENIED;
 
   const timeline = await github.paginate(github.rest.issues.listEventsForTimeline, {
     ...context.repo, issue_number: pr.number, per_page: 100,

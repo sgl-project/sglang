@@ -222,11 +222,11 @@ Use the PPU checks below for validation. Leave community CI at its default setti
 
 | Check in GitHub Actions | What it verifies | Labels |
 | --- | --- | --- |
-| **PR Test (PPU)** | Fast Sanity checks that affected models can start and serve requests on PPU. | `run-ci` and `run-ci-ppu` |
-| **Nightly Test (PPU)** | Model Sanity checks accuracy with real model weights. | `run-ci` and `run-ci-ppu-nightly` |
+| **PR Test (PPU)** | Fast Sanity checks that affected models can start and serve requests on PPU. | `run-ci-ppu` only (do not add `run-ci`) |
+| **Nightly Test (PPU)** | Model Sanity checks accuracy with real model weights. | `run-ci-ppu-nightly` only (do not add `run-ci`) |
 
 1. Target your release branch (`release/x.x.x`) and mark the PR ready for review.
-2. Ask a maintainer to review the latest commit and apply `run-ci` and the label for the check you need.
+2. Ask a maintainer to review the latest commit and apply only the PPU check-specific label (`run-ci-ppu` or `run-ci-ppu-nightly`). Do **not** add `run-ci`, which targets upstream NVIDIA GPU workflows without hosted runners in `t-head/sglang-for-sail`.
 3. After each push, ask a maintainer to remove and reapply the check-specific label. The same process applies to fork PRs.
 4. Open the PR's **Checks** tab and verify that the run passed for your latest commit. For a Recipe change, confirm Fast Sanity covered the affected models.
 

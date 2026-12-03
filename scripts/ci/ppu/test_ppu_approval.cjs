@@ -1,7 +1,12 @@
 // SPDX-License-Identifier: Apache-2.0
 const assert = require("node:assert/strict");
+const fs = require("node:fs");
+const path = require("node:path");
 const {test} = require("node:test");
 const approved = require("./ppu_approval.cjs");
+const {buildBody} = require("../../../.github/scripts/pr-check-comment.cjs");
+
+const ROOT = path.resolve(__dirname, "../../..");
 
 const head = "a".repeat(40);
 const other = "b".repeat(40);
@@ -13,7 +18,7 @@ function fixture(label = "run-ci-ppu") {
   const pr = {
     number: 268, state: "open", draft: false, base: {ref: base},
     head: {sha: head, ref: "feature/topic", repo: {id: 123, owner: {login: "contributor"}, name: "fork"}},
-    labels: [{name: "run-ci"}, {name: label}],
+    labels: [{name: label}],
   };
   const context = {
     repo: {owner: repo.owner, repo: repo.repo},
@@ -95,7 +100,7 @@ test("reject stale, missing and withdrawn approvals", async () => {
   for (const update of [
     f => { f.pr.draft = true; },
     f => { f.pr.state = "closed"; },
-    f => { f.pr.labels.shift(); },
+    f => { f.pr.labels = [{name: "run-ci"}]; },
     f => { f.pr.labels.pop(); },
     f => { f.pr.base.ref = "main"; },
     f => { f.pr.head.sha = other; },
@@ -392,4 +397,70 @@ test("allowlisted GitHub App bots can dispatch trusted release targets without w
     approved: false,
     sha: "",
   });
+});
+
+test("PPU approval works with workload label alone and preserves dual-label compatibility", async () => {
+  for (const label of ["run-ci-ppu", "run-ci-ppu-nightly"]) {
+    const single = fixture(label);
+    assert.deepEqual(await approved.resolve(single), {approved: true, sha: head});
+
+    const dual = fixture(label);
+    dual.pr.labels = [{name: "run-ci"}, {name: label}];
+    assert.deepEqual(await approved.resolve(dual), {approved: true, sha: head});
+
+    const runCiOnly = fixture(label);
+    runCiOnly.pr.labels = [{name: "run-ci"}];
+    assert.equal(await approved(runCiOnly), false);
+  }
+});
+
+test("two-event workflow routing ignores subsequent run-ci labeling on release/v0.5.23", () => {
+  const prWorkflow = fs.readFileSync(path.join(ROOT, ".github/workflows/pr-test-ppu.yml"), "utf8");
+  const nightlyWorkflow = fs.readFileSync(path.join(ROOT, ".github/workflows/nightly-test-ppu.yml"), "utf8");
+
+  assert.doesNotMatch(prWorkflow, /\["run-ci","run-ci-ppu"\]/);
+  assert.match(prWorkflow, /contains\(fromJSON\('\["run-ci-ppu"\]'\), github\.event\.label\.name\)/);
+  assert.doesNotMatch(nightlyWorkflow, /\["run-ci","run-ci-ppu-nightly"\]/);
+  assert.match(nightlyWorkflow, /contains\(fromJSON\('\["run-ci-ppu-nightly"\]'\), github\.event\.label\.name\)/);
+});
+
+test("pr-check-comment appends PPU run-ci-ppu guidance only for PPU target branches on t-head/sglang-for-sail", async () => {
+  const failed = [{
+    check: {name: "Lint", quoteErrors: false, hint: "Run pre-commit locally."},
+    run: {id: 101, html_url: "https://github.com/t-head/sglang-for-sail/actions/runs/101"},
+  }];
+  for (const pr of [
+    {base: {ref: "release/v1.0.0"}},
+    {base: {ref: "feat/child"}, stack: {base: {ref: "release/v0.5.23"}}},
+  ]) {
+    const theadBody = await buildBody(
+      {},
+      {repo: {owner: "t-head", repo: "sglang-for-sail"}},
+      head,
+      failed,
+      pr,
+    );
+    assert.match(theadBody, /apply the `run-ci-ppu` label only/);
+    assert.match(theadBody, /do not add `run-ci`/);
+  }
+
+  for (const pr of [{base: {ref: "sail_ci_cd"}}, {base: {ref: "main"}}, null]) {
+    const nonPpuBody = await buildBody(
+      {},
+      {repo: {owner: "t-head", repo: "sglang-for-sail"}},
+      head,
+      failed,
+      pr,
+    );
+    assert.doesNotMatch(nonPpuBody, /run-ci-ppu/);
+  }
+
+  const upstreamBody = await buildBody(
+    {},
+    {repo: {owner: "sgl-project", repo: "sglang"}},
+    head,
+    failed,
+    {base: {ref: "release/v0.5.23"}},
+  );
+  assert.doesNotMatch(upstreamBody, /run-ci-ppu/);
 });

@@ -115,7 +115,7 @@ jobs:
       github.repository == 't-head/sglang-for-sail' &&
       (github.event_name != 'pull_request_target' || inputs.tier == 'fast_sanity' ||
        github.event.action != 'labeled' ||
-       contains(fromJSON('["run-ci","run-ci-ppu-nightly"]'), github.event.label.name))
+       contains(fromJSON('["run-ci-ppu-nightly"]'), github.event.label.name))
     uses: ./.github/workflows/ppu-approval.yml
     with:
       label: ${{ inputs.tier == 'fast_sanity' && 'run-ci-ppu' || 'run-ci-ppu-nightly' }}
