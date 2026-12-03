@@ -110,6 +110,11 @@ class Magi2PreviewDiT(CachableDiT, LayerwiseOffloadableModuleMixin):
 
         self.__post_init__()
 
+    def refresh_weight_derived_caches(self, *, weights_path: str | None) -> None:
+        """Each sink attention holds a dtype-cast copy of the sink logits."""
+        for block in self.blocks:
+            block.attn.clear_cached_impls()
+
     def forward(self, **kwargs) -> tuple[torch.Tensor, torch.Tensor | None]:
         unexpected = set(kwargs) - MAGI2_PREVIEW_FORWARD_KWARGS
         if unexpected:
@@ -568,6 +573,12 @@ class Magi2SinkAttention(nn.Module):
         self._group_impls: (
             tuple[tuple[torch.dtype, int], list[FlashAttentionImpl]] | None
         ) = None
+
+    def clear_cached_impls(self) -> None:
+        """Drop the impls built from ``sinks``; a weight update replaces the parameter."""
+        self._impl = None
+        self._impl_dtype = None
+        self._group_impls = None
 
     def _local_sinks(self) -> torch.Tensor | None:
         """``_usp_input_all_to_all_packed_qkv`` gives rank *r* heads ``[r * h_local, (r + 1) * h_local)``."""
