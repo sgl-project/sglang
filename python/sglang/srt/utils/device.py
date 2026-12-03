@@ -216,9 +216,7 @@ def is_host_cpu_arm64() -> bool:
 
 @lru_cache(maxsize=1)
 def is_cpu() -> bool:
-    if os.getenv("SGLANG_USE_CPU_ENGINE", "0") != "1":
-        return False
-    return is_host_cpu_x86() or is_host_cpu_arm64()
+    return current_platform.is_cpu()
 
 
 @lru_cache(maxsize=1)
@@ -1132,6 +1130,9 @@ def is_mnnvl_fabric_device() -> bool:
     by NVML: the GPU has completed NVLink fabric registration."""
     if not (hasattr(torch, "cuda") and torch.cuda.is_available()):
         return False
+    if is_sail():
+        # SAIL is a fabric candidate device; PCCL decides the final communication mode.
+        return True
     name = (torch.cuda.get_device_name(0) or "").upper()
     if any(tag in name for tag in ("GB200", "GB300")):
         return True
