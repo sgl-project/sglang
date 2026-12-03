@@ -625,6 +625,7 @@ class QwenVLImageProcessor(MediaArtifactCacheMixin, SGLangBaseProcessor):
 
         mm_items = []
         consumed_per_modality = {}
+        image_index = 0
 
         for modality, offset in zip(modality_list, offsets):
             num_tokens = offset[1] - offset[0] + 1
@@ -633,11 +634,19 @@ class QwenVLImageProcessor(MediaArtifactCacheMixin, SGLangBaseProcessor):
                 embedding_start : embedding_start + num_tokens
             ]
             consumed_per_modality[modality] = embedding_start + num_tokens
+            model_specific_data = {}
+            if modality == Modality.IMAGE:
+                # equal embedding rows can use different M-RoPE grids
+                model_specific_data["image_grid_thw"] = img_grid_thw[
+                    image_index : image_index + 1
+                ]
+                image_index += 1
             mm_items.append(
                 MultimodalDataItem(
                     modality=modality,
                     offsets=[offset],
                     precomputed_embeddings=embedding_slice,
+                    model_specific_data=model_specific_data,
                 )
             )
 
