@@ -456,6 +456,8 @@ def get_default_attn_backend(server_args: Any, use_mla_backend: bool, model_conf
         ):
             return _sm100_mha_backend(model_config)
         elif get_platform().is_hip:
+            if get_platform().is_rdna:
+                return "triton"
             return "aiter"
         elif is_mps():
             return "torch_native"

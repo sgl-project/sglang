@@ -23,6 +23,7 @@ limitations under the License.
 
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <optional>
 #include <sgl_kernel/dsa/legacy_radix_topk.cuh>
 
@@ -43,9 +44,26 @@ constexpr uint32_t kBlockSize = 512;
 #ifdef SGL_TOPK_DYNAMIC_SMEM_BYTES
 constexpr size_t kSMEM = static_cast<size_t>(SGL_TOPK_DYNAMIC_SMEM_BYTES);
 #else
-constexpr size_t kSMEM = 48 * 1024;  // bytes
+constexpr size_t kSMEM = 48 * 1024;  // bytes (conservative default for multi-arch)
 #endif
 static_assert(kSMEM % (2 * sizeof(int32_t)) == 0, "kSMEM must be a multiple of 8 bytes.");
+
+#ifdef USE_ROCM
+// Runtime GPU architecture detection for ROCm multi-arch shared memory sizing.
+// - gfx950 (MI350): 64KB dynamic smem for best performance
+// - gfx1250: 40KB conservative to preserve occupancy
+// - gfx942 (MI300) and others: 48KB
+inline static size_t get_ksmem_size() {
+  static const size_t smem_size = [] {
+    hipDeviceProp_t prop;
+    hipGetDeviceProperties(&prop, 0);
+    if (strncmp(prop.gcnArchName, "gfx950", 6) == 0) return size_t(64 * 1024);
+    if (strncmp(prop.gcnArchName, "gfx1250", 7) == 0) return size_t(40 * 1024);
+    return size_t(48 * 1024);
+  }();
+  return smem_size;
+}
+#endif
 
 // seq_lens[b] must not exceed scores.size(1) or page_table.size(1) << page_bits: a row reads up to its length
 struct TopKParams {
@@ -91,10 +109,12 @@ __device__ void naive_paged_transform(
   }
 }
 
+template <size_t SMEM_SIZE>
 __device__ void
 radix_topk(const float* __restrict__ input, int32_t* __restrict__ output, uint32_t length, uint32_t topk) {
+  static_assert(SMEM_SIZE % (2 * sizeof(int32_t)) == 0, "SMEM_SIZE must be a multiple of 8 bytes.");
   ::sglang::device::legacy_radix_topk::
-      select<static_cast<int>(kBlockSize), static_cast<int>(kMaxTopK), static_cast<int>(kSMEM / (2 * sizeof(int32_t)))>(
+      select<static_cast<int>(kBlockSize), static_cast<int>(kMaxTopK), static_cast<int>(SMEM_SIZE / (2 * sizeof(int32_t)))>(
           input, output, 0, static_cast<int>(length), static_cast<int>(topk));
   __syncthreads();
 }
@@ -209,6 +229,7 @@ __device__ __forceinline__ uint32_t next_pow2_at_least_64(uint32_t x) {
 }
 #endif  // USE_ROCM
 
+template <size_t SMEM_SIZE>
 __global__ __launch_bounds__(kBlockSize) void deepseek_v4_topk_transform_kernel(const TopKParams params) {
   const auto bid = blockIdx.x;
   const auto raw_seq_len = params.seq_lens[bid];
@@ -237,7 +258,7 @@ __global__ __launch_bounds__(kBlockSize) void deepseek_v4_topk_transform_kernel(
       s_topk_indices[i] = static_cast<int32_t>(i);
     }
   } else {
-    radix_topk(score_ptr, s_topk_indices, static_cast<uint32_t>(seq_len), topk);
+    radix_topk<SMEM_SIZE>(score_ptr, s_topk_indices, static_cast<uint32_t>(seq_len), topk);
   }
   __syncthreads();
 
@@ -385,8 +406,23 @@ void deepseek_v4_topk_transform_512(
   const dim3 grid(static_cast<uint32_t>(B));
   const dim3 block(kBlockSize);
 
-  setup_kernel_smem_once<deepseek_v4_topk_transform_kernel, kSMEM>();
-  deepseek_v4_topk_transform_kernel<<<grid, block, kSMEM, stream>>>(params);
+#ifdef USE_ROCM
+  // One instantiation per dynamic smem budget; each sets its own attribute once.
+  const size_t smem_runtime = get_ksmem_size();
+  if (smem_runtime == 64 * 1024) {
+    setup_kernel_smem_once<deepseek_v4_topk_transform_kernel<64 * 1024>, 64 * 1024>();
+    deepseek_v4_topk_transform_kernel<64 * 1024><<<grid, block, 64 * 1024, stream>>>(params);
+  } else if (smem_runtime == 40 * 1024) {
+    setup_kernel_smem_once<deepseek_v4_topk_transform_kernel<40 * 1024>, 40 * 1024>();
+    deepseek_v4_topk_transform_kernel<40 * 1024><<<grid, block, 40 * 1024, stream>>>(params);
+  } else {
+    setup_kernel_smem_once<deepseek_v4_topk_transform_kernel<48 * 1024>, 48 * 1024>();
+    deepseek_v4_topk_transform_kernel<48 * 1024><<<grid, block, 48 * 1024, stream>>>(params);
+  }
+#else
+  setup_kernel_smem_once<deepseek_v4_topk_transform_kernel<kSMEM>, kSMEM>();
+  deepseek_v4_topk_transform_kernel<kSMEM><<<grid, block, kSMEM, stream>>>(params);
+#endif
 
   const auto err = cudaGetLastError();
   TORCH_CHECK(err == cudaSuccess, "deepseek_v4_topk_transform kernel launch failed: ", ::cudaGetErrorString(err));
