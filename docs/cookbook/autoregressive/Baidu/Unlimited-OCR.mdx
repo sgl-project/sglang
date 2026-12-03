@@ -44,13 +44,7 @@ For how to launch the image, see [Install → Method 3: Using Docker](../../../d
 
 </Accordion>
 
-<Accordion title="Install and prepare Ascend NPUs">
-
-Follow the [Ascend installation guide](/docs/hardware-platforms/ascend-npus/getting-started/installation) to start an A3 container with the NPU devices and driver mounts. The SGLang build must contain [PR #49522](https://github.com/sgl-project/sglang/pull/49522); build from source if the image predates it. Mount the checkpoint directory and replace the model path in the generated command with that mounted path.
-
-</Accordion>
-
-Pick your hardware to generate the launch command. On H100 the recipe uses FlashAttention-3 with `--page-size 1`, which is required by the current prefill-aware sliding-window attention path. On Ascend A3 the recipe uses `--attention-backend ascend --page-size 128` and `--disable-radix-cache`. Both recipes disable radix cache by default, which is the better fit for batch OCR workloads where each request usually contains a different image.
+Pick your hardware to generate the launch command. The recipe uses FlashAttention-3 with `--page-size 1`, which is required by the current prefill-aware sliding-window attention path. It also disables radix cache by default, which is the better fit for batch OCR workloads where each request usually contains a different image.
 
 import { Deployment } from "/src/snippets/_deployment.jsx";
 import { config } from "/src/snippets/configs/baidu/unlimited-ocr.jsx";
@@ -75,10 +69,9 @@ The SGLang integration loads the standalone Unlimited-OCR architecture with SAM 
 
 ## 2. Configuration Tips
 
-- **Attention backend**: on H100 use `--attention-backend fa3 --page-size 1`. The prefill-aware SWA page table is built with token-level locations, so page size 1 is required. On Ascend A3 use `--attention-backend ascend --device npu --page-size 128`.
+- **Attention backend**: use `--attention-backend fa3 --page-size 1`. The prefill-aware SWA page table is built with token-level locations, so page size 1 is required. For Ascend A3, see [4. Ascend A3 (NPU)](#ascend-a3).
 - **Radix cache**: keep `--disable-radix-cache` for batch OCR over different documents. If your workload repeatedly asks about the same image and prompt, remove this flag to allow prefix reuse through `PureSWARadixCache`.
 - **Long OCR generations**: keep the default prefill-aware SWA path enabled. It retains prompt and image KV while still applying a sliding window to generated text.
-- **Ascend NPU**: keep overlap scheduling enabled. The validated configuration is TP1 on one A3 die, context length 32768, mem fraction 0.8, and the default graph capture and chunked-prefill settings. EP2 on two dies is supported with `deepep` or `ascend_ops` (see [3.3](#33-running-on-two-ascend-dies-with-expert-parallelism)); DP and image modes other than the ones listed below were not validated.
 - **Custom logit processor**: keep `--enable-custom-logit-processor` in the launch command.
 - **Image modes**: pass `images_config.image_mode` per request. Supported modes are `tiny`, `small`, `base`, `large`, and `gundam`. Multiple images are supported only for `tiny`, `small`, and `base`.
 - **Default image mode**: when `images_config.image_mode` is omitted, SGLang uses `gundam`.
@@ -161,9 +154,38 @@ Use lower modes to reduce prefill cost for simple images, and use `gundam` for h
   </tbody>
 </table>
 
-### 3.3 Running on two Ascend dies with expert parallelism
+<a id="ascend-a3" />
 
-The language backbone has 64 routed experts. To spread them across two A3 dies, set `--tp-size 2 --ep-size 2` and pick an expert-communication backend. On top of the A3 recipe:
+## 4. Ascend A3 (NPU)
+
+Unlimited-OCR runs on Atlas 800I A3 with the `ascend` attention backend. The validated deployment is TP1 on one A3 die; the [two-die expert-parallel deployment](#ascend-a3-ep2) below spreads the 64 routed experts across two dies.
+
+Follow the [Ascend installation guide](/docs/hardware-platforms/ascend-npus/getting-started/installation) to start an A3 container with the NPU devices and driver mounts. The SGLang build must contain [PR #49522](https://github.com/sgl-project/sglang/pull/49522); build from source if the image predates it. Mount the checkpoint directory and point `--model-path` at that mounted path.
+
+```bash Command
+python -m sglang.launch_server \
+  --model-path baidu/Unlimited-OCR \
+  --device npu \
+  --attention-backend ascend \
+  --page-size 128 \
+  --context-length 32768 \
+  --mem-fraction-static 0.8 \
+  --enable-custom-logit-processor \
+  --disable-radix-cache \
+  --host 0.0.0.0 \
+  --port 30000
+```
+
+- **Page size**: `--page-size 128` is the validated value.
+- **Scheduling**: keep overlap scheduling enabled, with graph capture and chunked prefill at their defaults.
+- **Radix cache**: keep `--disable-radix-cache` for batch OCR over different documents.
+- **Scope**: data parallelism was not validated on this path.
+
+<a id="ascend-a3-ep2" />
+
+### 4.1 Two dies with expert parallelism
+
+The language backbone has 64 routed experts. To spread them across two A3 dies, set `--tp-size 2 --ep-size 2` and pick an expert-communication backend:
 
 ```bash Command
 export HCCL_BUFFSIZE=512
