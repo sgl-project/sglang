@@ -518,6 +518,69 @@ class TestDSV4BreakableCudaGraphMetadataContract(CustomTestCase):
         backend._build_sparse_prefill_chunk_cache = mock.Mock(return_value=object())
         return backend
 
+    def test_tbo_attention_metadata_tracks_padded_model_inputs(self):
+        """An odd TBO child must exclude its extra model row from attention.
+
+        The model pads the child's hidden states and positions separately from
+        ForwardBatch. Metadata built from only the batch's positions misses
+        that row, so sparse prefill combines more query rows than the indexer.
+        """
+        from sglang.srt.batch_overlap.two_batch_overlap import (
+            _model_forward_filter_inputs,
+        )
+        from sglang.srt.layers.attention import graph_utils
+        from sglang.srt.layers.attention.deepseek_v4_backend import DSV4Metadata
+
+        for real_rows, padded_rows in ((3, 4), (4, 4)):
+            with self.subTest(real_rows=real_rows):
+                batch = SimpleNamespace(
+                    forward_mode=ForwardMode.EXTEND,
+                    positions=torch.arange(real_rows),
+                    out_cache_loc=torch.arange(real_rows),
+                    global_num_token_non_padded_cpu=real_rows,
+                    tbo_parent_token_range=(0, real_rows),
+                    tbo_padded_len=padded_rows,
+                )
+                model_inputs = _model_forward_filter_inputs(
+                    hidden_states=torch.ones(real_rows, 2),
+                    residual=None,
+                    positions=batch.positions,
+                    output_forward_batch=batch,
+                    tbo_subbatch_index=0,
+                )
+                self.assertEqual(model_inputs["hidden_states"].shape[0], padded_rows)
+                self.assertEqual(batch.positions.shape[0], real_rows)
+                backend = self._make_prefill_backend()
+                backend.mtp_enabled = False
+                backend.enable_decoder_swa_bounded_replay = False
+
+                # Replace GPU metadata construction, preserving the real-row
+                # contract consumed by the model's attention forward.
+                def build_metadata(batch, *, real_num_tokens):
+                    return DSV4Metadata(
+                        self._make_core_metadata(0),
+                        indexer_metadata=None,
+                        real_num_tokens=real_num_tokens,
+                    )
+
+                backend._build_forward_metadata = build_metadata
+                with (
+                    mock.patch.object(backend, "init_forward_metadata_in_graph"),
+                    mock.patch.object(backend, "_activate_request_window"),
+                    mock.patch.object(
+                        graph_utils, "get_attn_backend", return_value=backend
+                    ),
+                ):
+                    backend.init_forward_metadata(batch)
+                metadata = backend.forward_metadata
+                query_rows = (
+                    metadata.real_num_tokens
+                    if metadata.real_num_tokens is not None
+                    else model_inputs["hidden_states"].shape[0]
+                )
+                self.assertEqual(query_rows, real_rows)
+                self.assertEqual(batch.positions.shape[0], real_rows)
+
     def test_static_extend_read_end_stays_unknown(self):
         from sglang.srt.layers.attention.base_attn_backend import SharedReadEnds
 
