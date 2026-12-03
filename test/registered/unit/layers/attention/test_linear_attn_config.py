@@ -194,12 +194,34 @@ class TestRolesWithModels(CustomTestCase):
             def has_draft_model(self) -> bool:
                 return True
 
+        class _EagleLikePlugin(CustomSpecAlgo):
+            def is_eagle(self) -> bool:
+                return True
+
+        class _DFlashLikePlugin(CustomSpecAlgo):
+            def is_dflash_family(self) -> bool:
+                return True
+
+        class _StandaloneLikePlugin(CustomSpecAlgo):
+            def is_standalone(self) -> bool:
+                return True
+
         target_only = CustomSpecAlgo("TARGET_ONLY_TEST", lambda server_args: object)
         mtp = _MtpPlugin("MTP_FROM_TARGET_TEST", lambda server_args: object)
+        # Plugins that reuse a built-in worker through a trait override build
+        # its draft (a bundled MTP head needs no draft path).
+        eagle_like = _EagleLikePlugin("EAGLE_LIKE_TEST", lambda server_args: object)
+        dflash_like = _DFlashLikePlugin("DFLASH_LIKE_TEST", lambda server_args: object)
+        standalone_like = _StandaloneLikePlugin(
+            "STANDALONE_LIKE_TEST", lambda server_args: object
+        )
         for draft_path, algorithm, has_draft in (
             (None, target_only, False),
             ("org/draft", target_only, True),
             (None, mtp, True),
+            (None, eagle_like, True),
+            (None, dflash_like, True),
+            (None, standalone_like, True),
         ):
             with (
                 self.subTest(draft_path=draft_path, algorithm=algorithm.name),

@@ -127,15 +127,25 @@ class CustomSpecAlgo:
         """Whether this algorithm's worker builds a draft model runner, whose
         model the scheduler then resolves before any worker exists.
 
-        Default: only when ``--speculative-draft-model-path`` names a draft,
-        since a target-only algorithm (suffix or n-gram proposals) builds none
-        and must not get a draft config made up from the target checkpoint.
-        Override to return ``True`` for a worker that builds its draft from the
-        target's checkpoint (an MTP head) without that flag.
+        Default: when ``--speculative-draft-model-path`` names a draft, or when
+        a trait override says the worker is one that builds a draft runner
+        (EAGLE, EAGLE3, frozen-KV MTP, STANDALONE, DFlash or DSpark, which may
+        build theirs from the target's checkpoint without that flag). A
+        target-only algorithm (suffix or n-gram proposals) keeps every trait
+        ``False`` and gets no draft config made up from the target checkpoint.
+        Override for a worker these rules misdescribe.
         """
         from sglang.srt.runtime_context import get_spec
 
-        return get_spec().speculative_draft_model_path is not None
+        return get_spec().speculative_draft_model_path is not None or (
+            self.is_eagle()
+            or self.is_eagle3()
+            or self.is_frozen_kv_mtp()
+            or self.is_standalone()
+            or self.is_dflash()
+            or self.is_dspark()
+            or self.is_dflash_family()
+        )
 
     def need_topk(self) -> bool:
         return False
