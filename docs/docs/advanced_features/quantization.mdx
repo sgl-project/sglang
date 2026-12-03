@@ -156,10 +156,10 @@ The following table summarizes quantization method support across NVIDIA and AMD
     </tr>
     <tr>
       <td><code>modelopt_fp4</code></td>
-      <td>Yes (SM80-SM90 via Marlin; SM100+ native FP4)</td>
+      <td>Yes (SM80-SM90 via Marlin, SM90 at TP 1 via Humming; SM100+ native FP4)</td>
       <td>No</td>
       <td>No</td>
-      <td><a href="https://github.com/NVIDIA/Model-Optimizer">NVIDIA ModelOpt</a>; use Marlin W4A16 fallback on Ampere/Hopper and native FP4 backends on Blackwell; supports load-time BF16/FP16/FP8 MoE conversion with per-tensor FP32 activation scales</td>
+      <td><a href="https://github.com/NVIDIA/Model-Optimizer">NVIDIA ModelOpt</a>; use W4A16 kernels on Ampere and Hopper (Marlin, or Humming on Hopper at TP 1) and native FP4 backends on Blackwell; supports load-time BF16/FP16/FP8 MoE conversion with per-tensor FP32 activation scales</td>
     </tr>
     <tr>
       <td><code>nvfp4_online</code></td>
@@ -328,7 +328,7 @@ unchanged. The file format is documented in
   </tbody>
 </table>
 
-On SM80-SM90, `auto` selects Marlin for NVFP4. NVFP4 GEMM requires FlashInfer to be installed.
+On SM80-SM90, `auto` selects Marlin for NVFP4. On SM90 at TP 1, ModelOpt NVFP4 checkpoints instead run their linear and MoE layers on Humming W4A16 unless `--fp4-gemm-backend` or `--moe-runner-backend` is set. Layers that need an option Humming does not implement (AWQ, router weights on the input, all-to-all and others) keep Marlin. NVFP4 GEMM requires FlashInfer to be installed.
 
 ## Offline Quantization
 
