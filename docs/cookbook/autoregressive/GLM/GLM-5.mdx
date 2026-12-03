@@ -2,6 +2,7 @@
 title: GLM-5
 metatags:
     description: "Deploy GLM-5 with SGLang on NVIDIA H100/H200/B200 and AMD MI300X/MI325X/MI355X — state-of-the-art reasoning, enhanced coding, and robust tool calling capabilities."
+modalities: [text]
 ---
 
 ## 1. Model Introduction

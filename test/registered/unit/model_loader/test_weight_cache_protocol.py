@@ -5,6 +5,7 @@ These cover the pure-Python logic that the GPU end-to-end test
 (test_weight_cache_daemon.py) cannot exercise cheaply:
 
   - length-prefixed socket framing (send_msg/recv_msg) over socketpair()
+  - protocol version checks before config or weight transfer
   - LoadSpec: its sections, builder, digests and schema validation
   - the LoadSpec comparison between a daemon and its engines
   - quant-config hashing
@@ -24,6 +25,7 @@ import struct
 import tempfile
 import threading
 import unittest
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
@@ -41,9 +43,13 @@ from sglang.srt.weight_cache.config import build_load_spec, path_checkpoint_id
 from sglang.srt.weight_cache.daemon import WeightCacheDaemon
 from sglang.srt.weight_cache.ipc_loader import WeightCacheModelLoader
 from sglang.srt.weight_cache.protocol import (
+    PROTOCOL_VERSION,
+    ProtocolVersionError,
+    check_protocol_version,
     cleanup_stale_daemon_files,
     get_ready_path,
     get_socket_path,
+    handshake_with_daemon,
     hash_quant_config,
     load_spec_mismatches,
     recv_msg,
@@ -487,6 +493,182 @@ class TestLoadSpec(CustomTestCase):
             )
 
 
+class TestProtocolVersion(CustomTestCase):
+    def _socket_pair(self):
+        client, daemon = socket.socketpair()
+        client.settimeout(5)
+        daemon.settimeout(5)
+        return client, daemon
+
+    def test_requires_the_same_integer_version(self):
+        check_protocol_version(PROTOCOL_VERSION)
+        for version in (None, 0, PROTOCOL_VERSION + 1, "1", True, 1.0):
+            with self.subTest(version=version):
+                with self.assertRaises(ProtocolVersionError):
+                    check_protocol_version(version)
+
+    def test_client_rejects_an_unversioned_daemon(self):
+        client, daemon = self._socket_pair()
+        with client, daemon:
+            # The old daemon replies to an unknown request, then closes.
+            send_msg(
+                daemon,
+                {"status": "error", "message": "Unknown request type: handshake"},
+            )
+            with self.assertRaises(ProtocolVersionError):
+                handshake_with_daemon(client)
+            self.assertEqual(
+                recv_msg(daemon),
+                {"type": "handshake", "protocol_version": PROTOCOL_VERSION},
+            )
+
+    def test_client_checks_daemon_version_even_on_ok(self):
+        for version in (None, 0, PROTOCOL_VERSION + 1, "1", True, 1.0):
+            with self.subTest(version=version):
+                client, daemon = self._socket_pair()
+                with client, daemon:
+                    send_msg(daemon, {"status": "ok", "protocol_version": version})
+                    with self.assertRaises(ProtocolVersionError):
+                        handshake_with_daemon(client)
+
+    def test_client_does_not_accept_a_failed_handshake(self):
+        client, daemon = self._socket_pair()
+        with client, daemon:
+            send_msg(
+                daemon,
+                {
+                    "status": "error",
+                    "protocol_version": PROTOCOL_VERSION,
+                    "message": "Daemon is not ready",
+                },
+            )
+            with self.assertRaises(RuntimeError):
+                handshake_with_daemon(client)
+
+
+class TestDaemonProtocolVersion(CustomTestCase):
+    def setUp(self):
+        super().setUp()
+        from sglang.srt.weight_cache.daemon import WeightCacheDaemon
+
+        # Test the real socket handler without model or GPU setup.
+        self.daemon = WeightCacheDaemon.__new__(WeightCacheDaemon)
+        self.daemon.gpu_id = 0
+        self.daemon.config = _make_message()
+        self.daemon.state_entries = {}
+        self.daemon.preloaded_weights_bytes = 0
+        backend = TorchIpcTransportBackend()
+        self.daemon.transport_backend = SimpleNamespace(
+            name=backend.name,
+            send_fetch_state_response=mock.Mock(
+                side_effect=backend.send_fetch_state_response
+            ),
+        )
+
+    def _exchange(self, request):
+        client, server = socket.socketpair()
+        with client, server:
+            client.settimeout(5)
+            server.settimeout(5)
+            send_msg(client, request)
+            self.daemon._handle_connection(server)
+            return recv_msg(client)
+
+    def _fetch_after_handshake(self, version):
+        client, server = socket.socketpair()
+        with client, server, ThreadPoolExecutor(max_workers=1) as executor:
+            client.settimeout(5)
+            server.settimeout(5)
+            handler = executor.submit(self.daemon._handle_connection, server)
+            handshake_with_daemon(client)
+            send_msg(
+                client,
+                {
+                    "type": "fetch_state",
+                    "protocol_version": version,
+                    "config": self.daemon.config,
+                },
+            )
+            response = recv_msg(client)
+            handler.result(timeout=5)
+            return response
+
+    def test_matching_handshake_and_fetch_share_one_connection(self):
+        response = self._fetch_after_handshake(PROTOCOL_VERSION)
+        self.assertEqual(response["status"], "ok")
+        self.assertEqual(response["config"], self.daemon.config)
+        self.assertEqual(response["entries"], {})
+        self.daemon.transport_backend.send_fetch_state_response.assert_called_once()
+
+    def test_loader_fetches_from_the_daemon(self):
+        from sglang.srt.configs.load_config import LoadConfig, LoadFormat
+        from sglang.srt.weight_cache import ipc_loader
+
+        with (
+            tempfile.TemporaryDirectory() as tmpdir,
+            socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as listener,
+        ):
+            socket_path = os.path.join(tmpdir, "daemon.sock")
+            listener.settimeout(5)
+            listener.bind(socket_path)
+            listener.listen(1)
+
+            def serve_client():
+                conn, _ = listener.accept()
+                with conn:
+                    conn.settimeout(5)
+                    self.daemon._handle_connection(conn)
+
+            loader = ipc_loader.WeightCacheModelLoader(
+                load_config=LoadConfig(load_format=LoadFormat.IPC_CACHE),
+                socket_path=socket_path,
+            )
+            # The engine builds the daemon's LoadSpec (_make_message) itself.
+            with (
+                ThreadPoolExecutor(max_workers=1) as executor,
+                _runtime_context(),
+                mock.patch.object(
+                    ipc_loader, "path_checkpoint_id", return_value="rev1"
+                ),
+            ):
+                daemon = executor.submit(serve_client)
+                response = loader._fetch_from_cache(
+                    _model_config(), SimpleNamespace(device=torch.device("cpu"))
+                )
+                daemon.result(timeout=5)
+        self.assertEqual(response["config"], self.daemon.config)
+        self.assertEqual(response["transport_backend"], TORCH_IPC_BACKEND)
+        self.daemon.transport_backend.send_fetch_state_response.assert_called_once()
+
+    def test_invalid_client_version_is_rejected_before_config_parse(self):
+        for request_type in ("handshake", "fetch_state"):
+            for version in (None, 0, PROTOCOL_VERSION + 1, "1", True, 1.0):
+                with self.subTest(request_type=request_type, version=version):
+                    # No config: a version check after config access would fail.
+                    request = {"type": request_type}
+                    if version is not None:
+                        request["protocol_version"] = version
+                    response = self._exchange(request)
+                    self.assertEqual(response["status"], "protocol_mismatch")
+                    self.assertEqual(response["protocol_version"], PROTOCOL_VERSION)
+        self.daemon.transport_backend.send_fetch_state_response.assert_not_called()
+
+    def test_fetch_cannot_change_version_after_handshake(self):
+        response = self._fetch_after_handshake(PROTOCOL_VERSION + 1)
+        self.assertEqual(response["status"], "protocol_mismatch")
+        self.daemon.transport_backend.send_fetch_state_response.assert_not_called()
+
+    def test_health_requests_still_work_after_a_rejected_client(self):
+        self.assertEqual(
+            self._exchange({"type": "fetch_state"})["status"], "protocol_mismatch"
+        )
+        self.assertEqual(self._exchange({"type": "ping"})["status"], "ok")
+        response = self._exchange({"type": "query_config"})
+        self.assertEqual(response["status"], "ok")
+        self.assertEqual(response["config"], self.daemon.config)
+        self.daemon.transport_backend.send_fetch_state_response.assert_not_called()
+
+
 class TestLoadSpecMismatches(CustomTestCase):
     def test_any_field_difference_is_reported(self):
         base = _make_message()
@@ -538,7 +720,14 @@ class TestLoadSpecMismatches(CustomTestCase):
             with self.subTest(served=served):
                 a, b = socket.socketpair()
                 try:
-                    send_msg(b, {"type": "fetch_state", "config": engine_config})
+                    send_msg(
+                        b,
+                        {
+                            "type": "fetch_state",
+                            "protocol_version": PROTOCOL_VERSION,
+                            "config": engine_config,
+                        },
+                    )
                     daemon._handle_connection(a)
                     send = daemon.transport_backend.send_fetch_state_response
                     self.assertEqual(send.called, served)
@@ -1112,6 +1301,50 @@ class TestSharedWeightsRefuseInPlaceWriters(CustomTestCase):
             reasons[mode] = manager._rebalance_disabled_reason
         self.assertIsNone(reasons["off"])
         self.assertIn("weight cache", reasons["client"])
+
+
+class TestLoaderProtocolVersion(CustomTestCase):
+    def test_old_daemon_does_not_trigger_a_disk_fallback(self):
+        from sglang.srt.configs.load_config import LoadConfig, LoadFormat
+        from sglang.srt.weight_cache.ipc_loader import WeightCacheModelLoader
+
+        def reply_as_old_daemon(listener):
+            conn, _ = listener.accept()
+            with conn:
+                conn.settimeout(5)
+                self.assertEqual(recv_msg(conn)["type"], "handshake")
+                send_msg(
+                    conn,
+                    {"status": "error", "message": "Unknown request type: handshake"},
+                )
+
+        for mode in ("client", "daemon"):
+            with self.subTest(mode=mode), tempfile.TemporaryDirectory() as tmpdir:
+                socket_path = os.path.join(tmpdir, "daemon.sock")
+                with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as listener:
+                    listener.settimeout(5)
+                    listener.bind(socket_path)
+                    listener.listen(1)
+                    loader = WeightCacheModelLoader(
+                        load_config=LoadConfig(load_format=LoadFormat.IPC_CACHE),
+                        socket_path=socket_path,
+                        weight_cache_mode=mode,
+                    )
+                    with (
+                        ThreadPoolExecutor(max_workers=1) as executor,
+                        mock.patch.object(loader, "_fallback_load") as fallback,
+                        mock.patch(
+                            "sglang.srt.weight_cache.ipc_loader.build_load_spec"
+                        ) as build_load_spec,
+                    ):
+                        daemon = executor.submit(reply_as_old_daemon, listener)
+                        with self.assertRaises(ProtocolVersionError):
+                            loader.load_model(
+                                model_config=_model_config(), device_config=None
+                            )
+                        daemon.result(timeout=5)
+                    fallback.assert_not_called()
+                    build_load_spec.assert_not_called()
 
 
 if __name__ == "__main__":

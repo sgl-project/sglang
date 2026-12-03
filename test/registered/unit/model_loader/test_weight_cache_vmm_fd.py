@@ -41,7 +41,7 @@ from torch.multiprocessing.reductions import StorageWeakRef
 from sglang.srt.utils import cuda_vmm_utils
 from sglang.srt.weight_cache import ipc_loader, transport
 from sglang.srt.weight_cache.daemon import WeightCacheDaemon
-from sglang.srt.weight_cache.protocol import recv_msg, send_msg
+from sglang.srt.weight_cache.protocol import PROTOCOL_VERSION, recv_msg, send_msg
 from sglang.srt.weight_cache.transport import (
     VMM_FD_BACKEND,
     TorchIpcTransportBackend,
@@ -825,7 +825,11 @@ class TestAttachAfterAFailedAttach(CustomTestCase):
                     raise AssertionError("the client did not close its socket")
             send_fd(sock, fd, index)
 
-        request = {"type": "fetch_state", "config": _CACHE_CONFIG}
+        request = {
+            "type": "fetch_state",
+            "protocol_version": PROTOCOL_VERSION,
+            "config": _CACHE_CONFIG,
+        }
         send_msg(client_sock, request)
         if break_off == "after_request":
             client_sock.close()

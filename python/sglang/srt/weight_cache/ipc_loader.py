@@ -28,8 +28,10 @@ from sglang.srt.platforms import current_platform
 
 from .config import build_load_spec, path_checkpoint_id
 from .protocol import (
+    PROTOCOL_VERSION,
     check_ipc_quant_support,
     get_socket_path,
+    handshake_with_daemon,
     load_spec_mismatches,
     post_load_packing,
     recv_msg,
@@ -603,6 +605,8 @@ class WeightCacheModelLoader(BaseModelLoader):
             ) from e
 
         try:
+            handshake_with_daemon(sock)
+
             spec = build_load_spec(
                 model_config,
                 checkpoint_id=path_checkpoint_id(),
@@ -621,7 +625,14 @@ class WeightCacheModelLoader(BaseModelLoader):
             )
 
             engine_config = msgspec.to_builtins(spec)
-            send_msg(sock, {"type": "fetch_state", "config": engine_config})
+            send_msg(
+                sock,
+                {
+                    "type": "fetch_state",
+                    "protocol_version": PROTOCOL_VERSION,
+                    "config": engine_config,
+                },
+            )
             result = recv_msg(sock)
 
             if result.get("status") == "mismatch":
