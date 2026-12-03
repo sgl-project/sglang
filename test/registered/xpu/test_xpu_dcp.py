@@ -526,5 +526,57 @@ class TestXPUDCPStartupChecks(CustomTestCase):
         )
 
 
+class TestXPUDCPBackendGates(CustomTestCase):
+    """The two refusals the backend owns rather than ServerArgs.
+
+    Graph capture is refused because the DCP metadata path is eager-only:
+    ``init_forward_metadata`` builds it and returns early, so neither
+    ``init_forward_metadata_out_graph`` nor ``init_forward_metadata_in_graph``
+    ever builds it. Capturing would therefore record a forward with no DCP
+    metadata at all rather than fail loudly, which is why the gate -- not the
+    collectives -- is what keeps DCP correct. Every collective the DCP merges
+    need does capture and replay on torch 2.14, so this gate must not be relaxed
+    on the strength of that.
+    """
+
+    @staticmethod
+    def _fake_backend(kv_cache_dtype=torch.bfloat16, has_swa=False):
+        return SimpleNamespace(has_swa=has_swa, kv_cache_dtype=kv_cache_dtype)
+
+    @staticmethod
+    def _assert_supported(fake, *, graph_disabled):
+        from unittest.mock import patch
+
+        from sglang.srt.layers.attention.xpu_backend import XPUAttentionBackend
+
+        with patch(
+            "sglang.srt.model_executor.cuda_graph_config.cuda_graph_fully_disabled",
+            return_value=graph_disabled,
+        ):
+            XPUAttentionBackend._assert_dcp_supported(fake)
+
+    def test_graph_capture_enabled_is_refused(self):
+        with self.assertRaisesRegex(ValueError, "requires CUDA graph disabled"):
+            self._assert_supported(self._fake_backend(), graph_disabled=False)
+
+    def test_graph_capture_disabled_is_admitted(self):
+        """So the refusal above is the gate, not an unrelated rejection."""
+        self._assert_supported(self._fake_backend(), graph_disabled=True)
+
+    def test_quantized_kv_cache_is_refused(self):
+        for dtype in (torch.float8_e4m3fn, torch.float8_e5m2):
+            with self.subTest(kv_cache_dtype=dtype):
+                with self.assertRaisesRegex(ValueError, "quantized KV cache"):
+                    self._assert_supported(
+                        self._fake_backend(kv_cache_dtype=dtype), graph_disabled=True
+                    )
+
+    def test_sliding_window_is_refused(self):
+        with self.assertRaisesRegex(ValueError, "sliding-window"):
+            self._assert_supported(
+                self._fake_backend(has_swa=True), graph_disabled=True
+            )
+
+
 if __name__ == "__main__":
     unittest.main()
