@@ -3,6 +3,7 @@
 # Adapted from https://github.com/vllm-project/vllm/blob/main/vllm/model_executor/layers/quantization/moe_wna16.py
 from __future__ import annotations
 
+import functools
 import logging
 from typing import TYPE_CHECKING, Any, Dict, Iterable, List, Optional
 
@@ -246,6 +247,16 @@ def is_layer_skipped_quant(prefix: str, modules_to_not_convert: List[str]):
     return any(module_name in prefix for module_name in modules_to_not_convert)
 
 
+@functools.cache
+def _xpu_int4_moe_kernel_supported() -> bool:
+    from sgl_kernel import is_xe2_arch
+
+    try:
+        return is_xe2_arch()
+    except RuntimeError:
+        return False
+
+
 def _local_expert_ids(layer, expert_id: int) -> List[int]:
     """This rank's slots for checkpoint expert ``expert_id``, as the layer maps it.
 
@@ -403,10 +414,19 @@ class MoeWNA16Method(FusedMoEMethodBase):
         self.runner = MoeRunner(MoeRunnerBackend.TRITON, moe_runner_config)
 
     def _use_xpu_int4_kernel(self) -> bool:
+        config = self.moe_runner_config
         return (
             is_xpu()
             and self.quant_config.weight_bits == 4
             and not get_moe_runner_backend().is_triton()
+            and config.is_gated
+            and not config.apply_router_weight_on_input
+            and not config.no_combine
+            and config.gemm1_alpha is None
+            and config.gemm1_beta is None
+            and config.gemm1_clamp_limit is None
+            and config.swiglu_limit is None
+            and _xpu_int4_moe_kernel_supported()
         )
 
     def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
