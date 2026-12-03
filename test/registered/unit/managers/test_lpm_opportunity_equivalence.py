@@ -108,6 +108,14 @@ def req(tokens, ns=None, salt=None, split=None):
     )
 
 
+class _Int64Sub(np.ndarray):
+    pass
+
+
+class _ArraySub(array):
+    pass
+
+
 def clean(result):
     return {k: v for k, v in result.items() if k != "elapsed_s"}
 
@@ -270,6 +278,99 @@ class Equivalence(unittest.TestCase):
         finally:
             new._vectorizable = original
         self.assertTrue(any(taken))
+
+    def _long_window(self, convert):
+        # Above the threshold: two long endpoints share a prefix, short requests sit between.
+        seqs = [[7] * 20000] + [[i] * 300 for i in range(10)] + [[7] * 20000]
+        return [
+            Req(
+                origin_input_ids=convert(s[:-5]),
+                output_ids=convert(s[-5:]),
+                extra_key=None,
+                cache_salt=None,
+            )
+            for s in seqs
+        ]
+
+    def _plain(self, rs):
+        return [
+            req(
+                list(r.origin_input_ids) + list(r.output_ids),
+                split=len(r.origin_input_ids),
+            )
+            for r in rs
+        ]
+
+    def test_scheduler_buffers_run_the_numpy_path(self):
+        # Each buffer type the scheduler can pass must reach the NumPy path itself.
+        converters = {
+            "array_q": lambda s: array("q", s),
+            "ndarray_int64": lambda s: np.array(s, dtype=np.int64),
+        }
+        original = new._token_array
+        for name, convert in converters.items():
+            for include_pairs in (True, False):
+                with self.subTest(buffer=name, include_pairs=include_pairs):
+                    rs = self._long_window(convert)
+                    expected = clean(old.competition_opportunity(self._plain(rs), 8192))
+                    if not include_pairs:
+                        expected["pairs"] = []
+                    calls = []
+
+                    def spy(r):
+                        calls.append(r)
+                        return original(r)
+
+                    new._token_array = spy
+                    try:
+                        result = new.competition_opportunity(
+                            rs, 8192, include_pairs=include_pairs
+                        )
+                    finally:
+                        new._token_array = original
+                    self.assertEqual(len(calls), len(rs))
+                    self.assertEqual(expected, clean(result))
+
+    def test_vectorize_threshold_boundary(self):
+        def window(total):
+            return [
+                Req(
+                    origin_input_ids=array("q", [7] * (total - 1)),
+                    output_ids=array("q", [1]),
+                    extra_key=None,
+                    cache_salt=None,
+                )
+            ]
+
+        threshold = new.VECTORIZE_MIN_TOKENS
+        self.assertFalse(new._vectorizable(window(threshold - 1)))
+        self.assertTrue(new._vectorizable(window(threshold)))
+
+    def test_unsupported_buffer_above_threshold_falls_back(self):
+        # Every other buffer is eligible, so only the unsupported one forces the fallback.
+        unsupported = {
+            "ndarray_int32": lambda s: np.array(s, dtype=np.int32),
+            "ndarray_uint64": lambda s: np.array(s, dtype=np.uint64),
+            "ndarray_2d": lambda s: np.array(s, dtype=np.int64).reshape(1, -1),
+            "array_i": lambda s: array("i", s),
+            "list": list,
+            "ndarray_subclass": lambda s: np.array(s, dtype=np.int64).view(_Int64Sub),
+            "array_subclass": lambda s: _ArraySub("q", s),
+        }
+        for name, convert in unsupported.items():
+            for field in ("origin_input_ids", "output_ids"):
+                with self.subTest(buffer=name, field=field):
+                    rs = self._long_window(lambda s: array("q", s))
+                    self.assertTrue(new._vectorizable(rs))
+                    setattr(rs[1], field, convert(list(getattr(rs[1], field))))
+                    self.assertFalse(new._vectorizable(rs))
+                    # A 2-D buffer has no flat token sequence to compare against.
+                    if name == "ndarray_2d":
+                        continue
+                    self.assertEqual(
+                        clean(old.competition_opportunity(self._plain(rs), 8192)),
+                        clean(new.competition_opportunity(rs, 8192)),
+                    )
 
     def test_mismatch_just_after_a_block(self):
         # A scan that skipped one token here would report a longer shared prefix.
