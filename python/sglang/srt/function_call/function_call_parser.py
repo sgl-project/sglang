@@ -113,6 +113,7 @@ class FunctionCallParser:
         "spark25": Spark25Detector,
         "step3": Step3Detector,
         "step3p5": Qwen3CoderDetector,
+        "step5": Qwen3CoderDetector,
         "xing4_0": Xing4_0Detector,
         "minimax-m2": MinimaxM2Detector,
         "minimax-m3": MinimaxM3Detector,
@@ -234,7 +235,7 @@ class FunctionCallParser:
             return full_text, []
 
     def parse_stream_segments(
-        self, chunk_text: str
+        self, chunk_text: str, *, finished: bool = False
     ) -> list[Tuple[str, list[ToolCallItem]]]:
         """Parse a streamed chunk into (normal_text, calls) segments.
 
@@ -243,10 +244,10 @@ class FunctionCallParser:
         """
         if not self.tools and not self.detector.parses_without_tools():
             return [(chunk_text, [])]
-        return [
-            (result.normal_text, result.calls)
-            for result in self.detector.parse_streaming_segments(chunk_text, self.tools)
-        ]
+        results = self.detector.parse_streaming_segments(chunk_text, self.tools)
+        if finished:
+            results.extend(self.detector.finish_streaming_segments(self.tools))
+        return [(result.normal_text, result.calls) for result in results]
 
     def parse_stream_chunk(self, chunk_text: str) -> Tuple[str, list[ToolCallItem]]:
         """
