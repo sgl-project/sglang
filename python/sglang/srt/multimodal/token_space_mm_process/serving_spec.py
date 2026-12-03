@@ -1,4 +1,4 @@
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Optional
 
 if TYPE_CHECKING:
     from sglang.srt.managers.schedule_batch import MultimodalDataItem
@@ -16,6 +16,12 @@ class TokenSpaceServingSpec:
     models: tuple[str, ...] = ()
     # Media IO threads when neither --mm-io-worker-num nor SGLANG_IO_WORKERS is set.
     auto_mm_io_worker_num: int = 4
+    # Processor threads when --mm-processor-worker-num is not set. None lets the count
+    # follow where preprocessing runs; a model that measured its own optimum assigns one.
+    auto_mm_processor_worker_num: Optional[int] = None
+    # False for a model without M-RoPE: the scheduler's fallback then gets none
+    # without rebuilding the items.
+    uses_mrope_positions: bool = True
 
     def __init__(self, hf_config):
         self.hf_config = hf_config

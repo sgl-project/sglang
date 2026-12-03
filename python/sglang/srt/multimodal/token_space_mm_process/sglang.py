@@ -119,7 +119,7 @@ class TokenSpaceSGLangProcessor:
                     rl_on_policy_target=self._rl_on_policy_target,
                     true_on_policy_enabled=self._true_on_policy_enabled,
                 ),
-                declared=None,
+                declared=self._serving_spec.auto_mm_processor_worker_num,
             ),
             mm_io_worker_num=mm.mm_io_worker_num
             or int(os.environ.get("SGLANG_IO_WORKERS", 0))
@@ -314,6 +314,9 @@ class TokenSpaceSGLangProcessor:
         Only the scheduler's fallback calls this. It rebuilds the processor output's
         media fields from each item's strategy fields.
         """
+        # Nothing to rebuild without M-RoPE, as in the legacy base method.
+        if not self._serving_spec.uses_mrope_positions:
+            return None, None
         # TODO(rockdu): Corner case: requests that arrive without M-RoPE positions.
         # Check whether every frontend can send positions, so this fallback can be removed.
         strategy = self._core.strategy

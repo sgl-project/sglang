@@ -32,12 +32,13 @@ TokenSpaceProcessor.process(media, IDs)
 
 get_mm_processor -> TokenSpaceSGLangProcessor
   each strategy and serving spec keep the legacy processor's loader and worker defaults
-  registered serving spec -> mm_tokens, IO threads, item split; none -> the defaults
+  registered serving spec -> mm_tokens, IO and processor threads, item split; none -> the defaults
   tokenizer + strategy -> served output; caller IDs never decoded
   --allowed-media-domains / max file size -> the core's media URL policy
   budget or trusted URLs without --enable-token-space-preprocess-cache -> the core caches nothing
   --token-space-preprocess-cache-dir -> the core caches on disk; the check rate reaches the core
   adjacent images -> two offsets from mm_spans, not one scanned run
+  M-RoPE fallback -> none for a spec without M-RoPE, also for int item fields; else the strategy's
   equal features, different grids -> different item hashes
   equal feature bytes, different feature shapes -> different item hashes
   a layout field as an int or as its int64 tensor -> the same item hash
@@ -68,6 +69,7 @@ from sglang.srt.managers.multimodal_processor import (
     get_mm_processor,
     import_processors,
 )
+from sglang.srt.managers.schedule_batch import MultimodalDataItem
 from sglang.srt.multimodal.cache import DiskPreprocessCache, MultimodalPreprocessCache
 from sglang.srt.multimodal.modality import Modality
 from sglang.srt.multimodal.processors.base_processor import BaseMultimodalProcessor
@@ -595,12 +597,15 @@ _LOADER_ATTRIBUTES = (
     "video_preprocessing_device",
     "supports_mm_processor_concurrency",
 )
-# Loader defaults a strategy sets apart from its legacy processor.
+# Loader and worker defaults a token-space model sets apart from its legacy processor,
+# keyed by its strategy; a worker count comes from the serving spec of the same model.
 _STRATEGY_LOADER_OVERRIDES = {
     # Composites alpha as the model's reference pipeline does; legacy only drops it.
     "QwenTokenSpaceProcessStrategy": {"rgb_conversion": "white"},
     # Images only: a video request fails before any video is preprocessed.
     "Glm5NextTokenSpaceProcessStrategy": {"video_preprocessing_device": None},
+    # Legacy patchifies on asyncio's default threads and leaves its 2-thread pool idle.
+    "DeepseekV41TokenSpaceProcessStrategy": {"auto_mm_processor_worker_num": 8},
 }
 
 
@@ -637,10 +642,11 @@ def _token_space_defaults(strategy_class, hf_config):
     defaults = {
         "supports_mm_processor_concurrency": core_cls.supports_mm_processor_concurrency
     }
-    # The wrapper's auto count when preprocessing does not compete with the scheduler.
-    defaults["auto_mm_processor_worker_num"] = 2
-    # Serving takes the IO thread default from the serving spec, not the core.
+    # Serving takes the worker defaults from the serving spec, not the core.
     serving_spec = serving_spec_for(hf_config)(hf_config)
+    defaults["auto_mm_processor_worker_num"] = (
+        serving_spec.auto_mm_processor_worker_num or 2
+    )
     defaults["auto_mm_io_worker_num"] = serving_spec.auto_mm_io_worker_num
     # The strategy's loader defaults apply per instance; the core class keeps the mixin's.
     for name in ("gpu_image_decode", "rgb_conversion", "video_preprocessing_device"):
@@ -661,6 +667,7 @@ _MODEL_TYPES_BY_ARCH = {
     "Qwen4ExpForConditionalGeneration": ("qwen4_exp",),
     "Glm5NextForConditionalGeneration": ("glm5_next",),
     "InklingForConditionalGeneration": ("inkling_mm_model",),
+    "DeepseekV4ForCausalLM": ("deepseek_v41",),
 }
 
 
@@ -668,6 +675,16 @@ class TestTokenSpaceSGLangProcessor(unittest.TestCase):
     def test_strategies_keep_the_legacy_processor_defaults(self):
         """A token-space model loads and schedules media like the legacy processor it replaces,
         except the defaults `_STRATEGY_LOADER_OVERRIDES` records for it."""
+        reset_context()
+        self.addCleanup(reset_context)
+        # Legacy V4.1 reads the image backend before the shared base; pil keeps it off
+        # the Rust extension.
+        publish(
+            ServerArgs(
+                model_path="dummy", model_impl="sglang", image_processor_backend="pil"
+            ),
+            role="test",
+        )
         import_processors("sglang.srt.multimodal.processors")
         register_token_space_models()
         legacy = {
@@ -736,6 +753,7 @@ class TestTokenSpaceSGLangProcessor(unittest.TestCase):
         class _MarkerSpec(TokenSpaceServingSpec):
             models = _ImageWidthStrategy.models
             auto_mm_io_worker_num = 7
+            auto_mm_processor_worker_num = 3
 
             def build_mm_tokens(self, processor):
                 return mm_tokens
@@ -751,7 +769,6 @@ class TestTokenSpaceSGLangProcessor(unittest.TestCase):
             model_impl="sglang",
             mm_process_config={},
             enable_token_space_processor=True,
-            mm_processor_worker_num=1,
         )
         publish(server_args, role="test")
         config = SimpleNamespace(
@@ -760,9 +777,9 @@ class TestTokenSpaceSGLangProcessor(unittest.TestCase):
             to_dict=lambda: {"model_type": "image_width"},
         )
         strategies = {_ImageWidthStrategy.models[0]: _ImageWidthStrategy}
-        for specs, expected_tokens, expected_io in (
-            ({_ImageWidthStrategy.models[0]: _MarkerSpec}, mm_tokens, 7),
-            ({}, None, TokenSpaceServingSpec.auto_mm_io_worker_num),
+        for specs, expected_tokens, expected_io, expected_workers in (
+            ({_ImageWidthStrategy.models[0]: _MarkerSpec}, mm_tokens, 7, 3),
+            ({}, None, TokenSpaceServingSpec.auto_mm_io_worker_num, 2),
         ):
             with (
                 self.subTest(spec_registered=bool(specs)),
@@ -775,6 +792,9 @@ class TestTokenSpaceSGLangProcessor(unittest.TestCase):
                 self.addCleanup(processor.shutdown)
                 self.assertIs(processor.mm_tokens, expected_tokens)
                 self.assertEqual(processor._core.mm_io_worker_num, expected_io)
+                self.assertEqual(
+                    processor._core.mm_processor_worker_num, expected_workers
+                )
                 split_calls.clear()
                 asyncio.run(
                     processor.process_mm_data_async(
@@ -1001,6 +1021,61 @@ class TestTokenSpaceSGLangProcessor(unittest.TestCase):
             self._item_hash(_PixelShapeStrategy, (1, 2)),
             self._item_hash(_PixelShapeStrategy, (2, 1)),
         )
+
+    def test_mrope_fallback_rebuilds_fields_unless_the_spec_has_no_mrope(self):
+        """A spec without M-RoPE answers the fallback with none, also for int item fields
+        a rebuild could not concatenate; by default the strategy gets the rebuilt fields."""
+
+        class _MropeStrategy(_ImageWidthStrategy):
+            mm_item_fields = {"pixel_values": Modality.IMAGE, "width": Modality.IMAGE}
+
+            def compute_mrope_positions(self, output):
+                return output["width"].tolist(), None
+
+        class _NoMropeSpec(TokenSpaceServingSpec):
+            uses_mrope_positions = False
+
+        reset_context()
+        self.addCleanup(reset_context)
+        server_args = ServerArgs(
+            model_path="dummy",
+            model_impl="sglang",
+            mm_process_config={},
+            enable_token_space_processor=True,
+            mm_processor_worker_num=1,
+        )
+        publish(server_args, role="test")
+
+        def items(width_of):
+            return [
+                MultimodalDataItem(
+                    modality=Modality.IMAGE,
+                    feature=torch.ones(width, 1),
+                    offsets=[(start, start + width - 1)],
+                    model_specific_data={"width": width_of(width)},
+                )
+                for start, width in ((1, 2), (4, 3))
+            ]
+
+        input_ids = [1, IMAGE, IMAGE, 2, IMAGE, IMAGE, IMAGE]
+        # Int grids as legacy DeepSeek-V4.1 keeps n_vit_h and n_vit_w; tensors for M-RoPE.
+        for spec_class, width_of, positions in (
+            (_NoMropeSpec, int, (None, None)),
+            (
+                TokenSpaceServingSpec,
+                lambda width: torch.tensor([width]),
+                ([2, 3], None),
+            ),
+        ):
+            processor = TokenSpaceSGLangProcessor.for_strategy_and_serving_spec(
+                _MropeStrategy, spec_class
+            )(None, server_args, _bare_tokenizer(), None)
+            self.addCleanup(processor.shutdown)
+            with self.subTest(spec=spec_class.__name__):
+                self.assertEqual(
+                    processor.compute_mrope_positions(input_ids, items(width_of)),
+                    positions,
+                )
 
     def test_int_layout_fields_hash_as_their_int64_tensors(self):
         """A layout field held as a plain int, e.g. a grid size after a split, must hash
