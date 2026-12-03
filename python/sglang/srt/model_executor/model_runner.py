@@ -1741,14 +1741,9 @@ class ModelRunner:
     def model_context(self):
         """Select the per-model values of this runner's current model.
 
-        The one place a runner binds them. These phases enter it: every forward
-        (including the model's ``prepare_for_forward`` hook), the preparation
-        ``initialize`` runs once the model is loaded, attention-backend
-        construction and CUDA graph setup, capture and replay. The rest of
-        ``load_model`` (the platform post-load hook, kernel precompilation,
-        monokernel install, KV-scale loading) does not. It restores the
-        previous values on exit, including on exceptions, and reads
-        ``self.model`` when entered, so a replaced model brings its own values.
+        The one place a runner binds them. Reads ``self.model`` when entered, so
+        a replaced model brings its own values, and restores the previous values
+        on exit, including on exceptions.
         """
         return get_model().override(shared_experts=self.model.shared_experts_config)
 
