@@ -132,20 +132,24 @@ def _get_nvml_device_index(device_id: int) -> int:
     return get_nvml_device_index(device_id)
 
 
-def get_numa_node_if_available(server_args: ServerArgs, gpu_id: int) -> Optional[int]:
+def get_numa_node_if_available(
+    server_args: ServerArgs, gpu_id: int, *, host_gpu_id: Optional[int] = None
+) -> Optional[int]:
     """
     Returns the NUMA node for the given GPU id. If it is not set in the server_args, it will try to query the NUMA node for the GPU.
     If the NUMA node is not available or has already been configured externally, it will return None.
 
     Args:
         server_args: The server arguments.
-        gpu_id: The GPU id.
+        gpu_id: The GPU's CUDA ordinal, used for automatic detection.
+        host_gpu_id: The GPU's index on the host, used to index --numa-node when
+            it differs from the ordinal (a narrowed CUDA_VISIBLE_DEVICES).
 
     Returns:
         The NUMA node for the given GPU id or None if it is not available.
     """
     if server_args.numa_node is not None:
-        return server_args.numa_node[gpu_id]
+        return server_args.numa_node[gpu_id if host_gpu_id is None else host_gpu_id]
     if not envs.SGLANG_AUTO_NUMA_BIND.get():
         return None
     if _is_numa_available():

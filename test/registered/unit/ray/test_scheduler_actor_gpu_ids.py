@@ -11,6 +11,17 @@ from unittest.mock import MagicMock, patch
 
 from sglang.test.test_utils import CustomTestCase
 
+_PARALLEL = SimpleNamespace(
+    dp_rank=None,
+    tp_rank=0,
+    moe_ep_rank=0,
+    pp_size=1,
+    attn_cp_size=1,
+    moe_dp_size=1,
+    tp_size=1,
+    ep_size=1,
+)
+
 
 class TestSchedulerActorGpuIds(CustomTestCase):
     def test_device_ordinal_follows_the_visible_device_view(self):
@@ -40,25 +51,34 @@ class TestSchedulerActorGpuIds(CustomTestCase):
                     expected,
                 )
 
-    def test_actor_publishes_ordinal_and_binds_topology_to_physical_gpu(self):
-        """The published gpu_id drives torch.cuda.set_device; CPU affinity and NUMA
-        binding look the GPU up in the host topology and need its physical id."""
+    def _launch_actor_on_gpu_3(self, server_args, numa_bind_v2):
+        """Run the real actor __init__ as Ray would on physical GPU 3; return the
+        published ranks and the NUMA node(s) it bound."""
         from sglang.srt.environ import envs
         from sglang.srt.managers import scheduler as scheduler_module
         from sglang.srt.ray import scheduler_actor as actor_module
         from sglang.srt.utils import numa_utils
 
-        published = []
+        published, bound = [], []
         runtime_context = MagicMock()
         runtime_context.get_accelerator_ids.return_value = {"GPU": ["3"]}
-        configure = MagicMock()
-        numa_lookup = MagicMock(return_value=None)
-        server_args = SimpleNamespace()
+        affinity = MagicMock()
 
         with (
             patch.dict("os.environ", {"CUDA_VISIBLE_DEVICES": "3"}),
-            envs.SGLANG_NUMA_BIND_V2.override(True),
-            patch.object(numa_utils, "get_numa_node_if_available", numa_lookup),
+            envs.SGLANG_NUMA_BIND_V2.override(numa_bind_v2),
+            envs.SGLANG_SET_CPU_AFFINITY.override(True),
+            envs.SGLANG_RUST_SERVER.override(False),
+            envs.SGLANG_DISABLE_THP.override(False),
+            patch.object(numa_utils, "numa_bind_to_node", bound.append),
+            patch.object(scheduler_module, "numa_bind_to_node", bound.append),
+            patch.object(scheduler_module, "set_gpu_proc_affinity", affinity),
+            patch.object(scheduler_module, "kill_itself_when_parent_died"),
+            patch.object(scheduler_module, "configure_logger"),
+            patch.object(scheduler_module, "suppress_other_loggers"),
+            patch.object(scheduler_module, "setproctitle"),
+            patch.object(scheduler_module, "faulthandler"),
+            patch.object(scheduler_module, "get_parallel", return_value=_PARALLEL),
             patch.object(
                 actor_module.ray, "get_runtime_context", return_value=runtime_context
             ),
@@ -69,7 +89,6 @@ class TestSchedulerActorGpuIds(CustomTestCase):
             ),
             patch.object(actor_module, "spawn_world_rank", return_value=0),
             patch.object(scheduler_module, "resolve_spawn_dp_rank", return_value=0),
-            patch.object(scheduler_module, "configure_scheduler_process", configure),
             patch.object(scheduler_module, "Scheduler"),
         ):
             actor_module.SchedulerActor.__ray_actor_class__(
@@ -80,10 +99,45 @@ class TestSchedulerActorGpuIds(CustomTestCase):
                 pp_rank=0,
                 dp_rank=None,
             )
+        return published, bound, affinity
 
-        self.assertEqual([ranks.gpu_id for ranks in published], [0])
-        configure.assert_called_once_with(server_args, 3)
-        numa_lookup.assert_called_once_with(server_args, 3)
+    def test_explicit_numa_list_is_indexed_by_host_gpu(self):
+        """--numa-node lists one entry per host GPU, so the actor on physical GPU 3
+        must bind entry 3, not entry 0 of its narrowed one-device view."""
+        for numa_bind_v2 in (True, False):
+            with self.subTest(numa_bind_v2=numa_bind_v2):
+                server_args = SimpleNamespace(numa_node=[0, 0, 1, 1])
+                published, bound, affinity = self._launch_actor_on_gpu_3(
+                    server_args, numa_bind_v2
+                )
+                self.assertEqual([ranks.gpu_id for ranks in published], [0])
+                self.assertEqual(bound, [1])
+                affinity.assert_called_once_with(3)
+
+    def test_auto_numa_detection_queries_the_cuda_ordinal(self):
+        """Automatic detection maps a CUDA ordinal to NVML itself, so it must get
+        ordinal 0 under a narrowed view; the host id would be out of range."""
+        from sglang.srt.environ import envs
+        from sglang.srt.utils import numa_utils
+
+        for numa_bind_v2 in (True, False):
+            with self.subTest(numa_bind_v2=numa_bind_v2):
+                queried = []
+
+                def query(device_id):
+                    queried.append(device_id)
+                    return [1]
+
+                with (
+                    envs.SGLANG_AUTO_NUMA_BIND.override(True),
+                    patch.object(numa_utils, "_is_numa_available", return_value=True),
+                    patch.object(numa_utils, "_query_numa_node_for_gpu", query),
+                ):
+                    _, bound, _ = self._launch_actor_on_gpu_3(
+                        SimpleNamespace(numa_node=None), numa_bind_v2
+                    )
+                self.assertEqual(queried, [0])
+                self.assertEqual(bound, [1])
 
 
 if __name__ == "__main__":

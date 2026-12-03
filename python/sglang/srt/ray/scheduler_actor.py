@@ -34,8 +34,9 @@ def resolve_actor_gpu_ids(
     fallback_gpu_id: int,
     cuda_visible_devices: Optional[str],
 ) -> Tuple[int, int]:
-    """Return (physical, local) ids for the actor's first GPU: the physical id
-    locates it in the host topology, the local one is its torch device ordinal."""
+    """Return (physical, local) ids for the actor's first GPU: the physical id is
+    its host index (CPU affinity, --numa-node), the local one its CUDA ordinal
+    (set_device, automatic NUMA detection, which maps it to NVML itself)."""
     if not assigned_gpus:
         return fallback_gpu_id, fallback_gpu_id
     physical_gpu_id = int(assigned_gpus[0])
@@ -112,14 +113,18 @@ class SchedulerActor:
         )
 
         # Configure worker (logging, process title, etc.)
-        configure_scheduler_process(server_args, physical_gpu_id)
+        configure_scheduler_process(
+            server_args, local_gpu_id, host_gpu_id=physical_gpu_id
+        )
 
         # Ray actors can't use the numactl subprocess-wrapping approach
         # (SGLANG_NUMA_BIND_V2's normal path), so bind in-process via libnuma.
         # The V1 path inside configure_scheduler_process already handles
         # SGLANG_NUMA_BIND_V2=False.
         if envs.SGLANG_NUMA_BIND_V2.get():
-            numa_node = get_numa_node_if_available(server_args, physical_gpu_id)
+            numa_node = get_numa_node_if_available(
+                server_args, local_gpu_id, host_gpu_id=physical_gpu_id
+            )
             if numa_node is not None:
                 numa_bind_to_node(numa_node)
                 logger.info(

@@ -7424,11 +7424,15 @@ def configure_scheduler_process(
     display_tp_rank: Optional[int] = None,
     display_dp_rank: Optional[int] = None,
     display_moe_ep_rank: Optional[int] = None,
+    *,
+    host_gpu_id: Optional[int] = None,
 ) -> None:
     """Configure scheduler worker logging and process title.
 
     Runs after `publish`, so every rank it labels the process with comes from
     the context. display_* ranks are cosmetic; runtime ranks stay local.
+    gpu_id is the CUDA ordinal; host_gpu_id, when given, is the GPU's index on
+    the host, which CPU affinity and an explicit --numa-node list are keyed by.
     """
     kill_itself_when_parent_died()
     if envs.SGLANG_RUST_SERVER.get():
@@ -7466,11 +7470,13 @@ def configure_scheduler_process(
 
     # Set cpu affinity to this gpu process
     if envs.SGLANG_SET_CPU_AFFINITY.get():
-        set_gpu_proc_affinity(gpu_id)
+        set_gpu_proc_affinity(gpu_id if host_gpu_id is None else host_gpu_id)
     if envs.SGLANG_DISABLE_THP.get():
         disable_transparent_hugepages()
     if not envs.SGLANG_NUMA_BIND_V2.get():
-        numa_node = get_numa_node_if_available(server_args, gpu_id)
+        numa_node = get_numa_node_if_available(
+            server_args, gpu_id, host_gpu_id=host_gpu_id
+        )
         if numa_node is not None:
             numa_bind_to_node(numa_node)
 
