@@ -35,7 +35,7 @@ def replicated_load_group(
     """
     if (
         not envs.SGLANG_DIFFUSION_REPLICATED_WEIGHT_COPY
-        or device.type not in ("cuda", "musa")
+        or device.type != "cuda"
         or server_args.nnodes != 1
         or server_args.disagg_role != RoleType.MONOLITHIC
         or not dist.is_initialized()
