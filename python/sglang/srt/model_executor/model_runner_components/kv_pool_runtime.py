@@ -6,7 +6,10 @@ from typing import TYPE_CHECKING, Optional
 import msgspec
 import torch
 
-from sglang.srt.arg_groups.overrides import post_capture_kv_sizing_planned
+from sglang.srt.arg_groups.overrides import (
+    caller_supplied,
+    post_capture_kv_sizing_planned,
+)
 from sglang.srt.configs.hybrid_arch import mambaish_config
 from sglang.srt.mem_cache.kv_cache_configurator import mm_runtime_reservation_gb
 from sglang.srt.model_executor.cuda_graph_config import Backend
@@ -30,6 +33,12 @@ if TYPE_CHECKING:
     from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
 
 logger = logging.getLogger(__name__)
+
+# Fixed margin on top of the measured worst-shape transient: allocator
+# fragmentation across batch shapes, lazily allocated communication buffers,
+# overlapped batches in flight and sampling variants the replays do not reach.
+# 2 GiB costs under 1% of the KV pool on a 275 GB device.
+POST_CAPTURE_FIXED_MARGIN_GB = 2.0
 
 
 def is_post_capture_kv_active(
@@ -76,8 +85,24 @@ def compute_post_capture_kv_resize(
         distributed=not solo_join and get_parallel().launch_world_size > 1,
         cpu_group=get_parallel().world_group.cpu_group,
     )
-    headroom_gb = model_runner.pre_model_load_memory * (
-        1 - model_runner.mem_fraction_static
+    if caller_supplied(model_runner.server_args, "mem_fraction_static"):
+        # An explicit fraction keeps its meaning: memory outside it stays free.
+        headroom_gb = model_runner.pre_model_load_memory * (
+            1 - model_runner.mem_fraction_static
+        )
+        headroom_source = "--mem-fraction-static"
+    else:
+        # The replays' blocks stay cached, which the free reading above already
+        # excludes; keep their size again plus a fixed margin for the rest.
+        headroom_gb = (
+            model_runner.post_capture_transient_bytes / (1 << 30)
+            + POST_CAPTURE_FIXED_MARGIN_GB
+        )
+        headroom_source = "measured transient + fixed margin"
+    logger.info(
+        "Post-capture KV sizing: headroom %.2f GB from %s",
+        headroom_gb,
+        headroom_source,
     )
     decode_cuda_graph_config = get_exec().graph.cuda_graph_config.decode
     decode_max_bs = int(decode_cuda_graph_config.max_bs or 0)
@@ -115,6 +140,15 @@ def compute_post_capture_kv_resize(
                 )
                 / 1024,
             )
+    if model_runner.post_capture_unreplayable_shapes:
+        # A worst shape that cannot replay a graph runs eagerly when served.
+        headroom_gb = max(
+            headroom_gb,
+            pre_capture_activation_reserve_mb(
+                get_device_memory_capacity(model_runner.device)
+            )
+            / 1024,
+        )
     if not graph_pool_borrow_enabled():
         # Borrowing serves the sampling temporaries out of idle graph storage;
         # without it they need real headroom the KV pool must not claim.

@@ -176,6 +176,12 @@ def record_foreign_defaults(
     return result
 
 
+def caller_supplied(server_args: Any, field: str) -> bool:
+    """Whether the launch input set ``field`` itself, before any resolution
+    handler declared a value for it."""
+    return server_args._raw_input[field] is not None
+
+
 def resolution_result(server_args: Any, field: str, default: Any = None) -> Any:
     """Read the last declaration, then raw input, then the declared fallback.
 
