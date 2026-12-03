@@ -6104,12 +6104,6 @@ class Scheduler(
                 self.tree_cache.observe_prefill_tokens(
                     stats.log_input_tokens + stats.log_replay_tokens
                 )
-                self.metrics_reporter.report_prefill_stats(
-                    batch=batch,
-                    prefill_stats=stats,
-                    can_run_cuda_graph=result.can_run_cuda_graph,
-                    dp_cooperation_info=batch.dp_cooperation_info,
-                )
         elif batch.forward_mode.is_prebuilt():
             # An inner idle batch ran a forward (`_run_batch_prebuilt`), and
             # its launch is this result's: the host sees that forward end

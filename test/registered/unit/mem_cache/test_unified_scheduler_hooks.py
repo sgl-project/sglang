@@ -9,7 +9,6 @@ recorded instead of issued, so these run on the CPU.
 
 import contextlib
 import unittest
-from functools import partial
 from types import SimpleNamespace
 from unittest import mock
 
@@ -25,9 +24,6 @@ from test_unified_page_writability import _Bands, _chain  # noqa: E402
 from sglang.srt.disaggregation.mode import DisaggregationMode
 from sglang.srt.managers.schedule_batch import ScheduleBatch
 from sglang.srt.managers.scheduler import Scheduler
-from sglang.srt.managers.scheduler_components.metrics_reporter import (
-    SchedulerMetricsReporter,
-)
 from sglang.srt.managers.utils import EmbeddingBatchResult
 from sglang.srt.mem_cache.kv.storage import KVStorage
 from sglang.srt.mem_cache.unified_radix_cache import UnifiedRadixCache
@@ -38,7 +34,7 @@ register_cpu_ci(est_time=5, suite="base-a-test-cpu")
 
 
 class TestPrefillCompletion(unittest.TestCase):
-    def test_prefill_samples_on_a_rank_without_metrics(self):
+    def test_every_kind_of_prefill_batch_is_sampled(self):
         stats = SimpleNamespace(log_input_tokens=1536, log_replay_tokens=512)
         cases = (
             (ForwardMode.EXTEND, DisaggregationMode.NULL, False, stats),
@@ -58,13 +54,6 @@ class TestPrefillCompletion(unittest.TestCase):
                     enable_fpm=False,
                     scheduler_stage_metrics=None,
                 )
-                reporter = scheduler.metrics_reporter
-                reporter.scheduler = scheduler
-                reporter.is_stats_logging_rank = False
-                reporter.current_scheduler_metrics_enabled = False
-                reporter.report_prefill_stats.side_effect = partial(
-                    SchedulerMetricsReporter.report_prefill_stats, reporter
-                )
                 cache = UnifiedRadixCache.__new__(UnifiedRadixCache)
                 cache._prefill_observed_at = 1.0
                 observe = mock.Mock(wraps=cache.observe_prefill_tokens)
@@ -79,20 +68,12 @@ class TestPrefillCompletion(unittest.TestCase):
                 with mock.patch("time.monotonic", return_value=1.5):
                     Scheduler.process_batch_result(scheduler, batch, result)
 
-                report = scheduler.metrics_reporter.report_prefill_stats
                 if prefill_stats is not None and mode.is_extend():
                     observe.assert_called_once_with(2048)
                     self.assertEqual(cache._prefill_tokens_per_s, 4096)
-                    report.assert_called_once_with(
-                        batch=batch,
-                        prefill_stats=stats,
-                        can_run_cuda_graph=False,
-                        dp_cooperation_info=batch.dp_cooperation_info,
-                    )
                 else:
                     observe.assert_not_called()
                     self.assertIsNone(cache._prefill_tokens_per_s)
-                    report.assert_not_called()
 
 
 class _Event:
