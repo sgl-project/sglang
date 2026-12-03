@@ -970,10 +970,6 @@ class Envs:
     # ===================================================================
     # Per-call cudaHostRegister limit in GB.
     SGLANG_HICACHE_HOST_REGISTER_CHUNK_GB = EnvInt(256)
-    # Host Mamba-state pool = hicache_ratio * this scale * device Mamba pool. With
-    # --hicache-size the byte budget is kept: the Mamba share is scaled and the KV
-    # share takes the difference, per PP stage relative to that stage's pools.
-    SGLANG_HICACHE_MAMBA_HOST_RATIO_SCALE = EnvFloat(1.0)
     # Base token count for each MLA/DSA dedup broadcast chunk.
     SGLANG_MLA_DEDUP_CHUNK_TOKENS = EnvInt(2048)
     SGLANG_HICACHE_HF3FS_CONFIG_PATH = EnvStr(None)
@@ -982,6 +978,13 @@ class Envs:
     # gfx950: override --hicache-ratio for Mamba states in ratio mode; a cached KV
     # prefix cannot be reused after its host state is evicted.
     SGLANG_HICACHE_MAMBA_HOST_RATIO = EnvFloat(None)
+    # Host Mamba-state pool = hicache_ratio * this scale * device Mamba pool.
+    # In ratio mode on gfx950, an explicit SGLANG_HICACHE_MAMBA_HOST_RATIO takes
+    # precedence over this scale. With --hicache-size the byte budget is kept:
+    # the Mamba share is scaled and the KV share takes the difference, per PP
+    # stage relative to that stage's pools. A non-positive KV share is rejected.
+    # The --enable-unified-memory pool does not apply this scale yet.
+    SGLANG_HICACHE_MAMBA_HOST_RATIO_SCALE = EnvFloat(1.0)
     SGLANG_HICACHE_FILE_BACKEND_STORAGE_DIR = EnvStr(None)
     # File-backend LRU eviction (opt-in; sizes accept SI/IEC suffixes, "0" disables).
     SGLANG_HICACHE_FILE_BACKEND_MAX_SIZE = EnvStr(None)

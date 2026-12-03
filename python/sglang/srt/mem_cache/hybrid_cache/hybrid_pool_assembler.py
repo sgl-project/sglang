@@ -256,7 +256,11 @@ def _rebalance_mamba_host_size(
     # --hicache-size is a byte budget split by device pool size. Scale the Mamba
     # share inside it; the KV share gives or takes the difference.
     extra = mamba_host_size * (_mamba_host_ratio_scale() - 1.0)
-    extra = min(extra, kv_host_size)
+    if extra >= kv_host_size:
+        raise ValueError(
+            "SGLANG_HICACHE_MAMBA_HOST_RATIO_SCALE leaves no KV host budget in "
+            "--hicache-size; lower the scale or raise --hicache-size."
+        )
     return kv_host_size - extra, mamba_host_size + extra
 
 
@@ -1206,7 +1210,7 @@ def build_mamba_host_pool(
 
     return MambaPoolHost(
         pool_info.buffer_info,
-        mamba_host_ratio(get_memory().hicache_ratio) * _mamba_host_ratio_scale(),
+        mamba_host_ratio(get_memory().hicache_ratio * _mamba_host_ratio_scale()),
         host_size,
         device_capacity=_device_capacity_tokens(mamba_pool),
         mtp_draft_buffer_infos=draft_buffer_infos,

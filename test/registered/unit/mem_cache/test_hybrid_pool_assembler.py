@@ -1114,9 +1114,14 @@ class TestMambaHostRatioScale(CustomTestCase):
             kv, mamba = rebalance(80.0, 20.0)
         self.assertAlmostEqual(mamba, 25.0)
         self.assertAlmostEqual(kv + mamba, 100.0)
-        # The Mamba share never takes more than the KV share holds.
-        with envs.SGLANG_HICACHE_MAMBA_HOST_RATIO_SCALE.override(10.0):
-            self.assertEqual(rebalance(80.0, 20.0), (0.0, 100.0))
+        # A zero KV share would fall back to ratio sizing and exceed the budget.
+        for scale in (5.0, 10.0):
+            with (
+                self.subTest(scale=scale),
+                envs.SGLANG_HICACHE_MAMBA_HOST_RATIO_SCALE.override(scale),
+            ):
+                with self.assertRaises(ValueError):
+                    rebalance(80.0, 20.0)
         with envs.SGLANG_HICACHE_MAMBA_HOST_RATIO_SCALE.override(0.0):
             with self.assertRaises(ValueError):
                 rebalance(80.0, 20.0)
@@ -1135,9 +1140,9 @@ class TestMambaHostRatioScale(CustomTestCase):
             )
         self.assertEqual(host.call_args.args[1], 2.5)
 
-    def test_scale_applies_to_the_gfx950_mamba_ratio_override(self):
+    def test_gfx950_mamba_ratio_override_takes_precedence_over_scale(self):
         memory = MagicMock(hicache_ratio=2.0)
-        for scale, expected in ((1.0, 3.0), (1.25, 3.75)):
+        for scale in (1.0, 1.25):
             with (
                 self.subTest(scale=scale),
                 envs.SGLANG_HICACHE_MAMBA_HOST_RATIO.override(3.0),
@@ -1154,7 +1159,7 @@ class TestMambaHostRatioScale(CustomTestCase):
                 hybrid_pool_assembler.build_mamba_host_pool(
                     MagicMock(), MagicMock(), host_size=0, layout="layer_first"
                 )
-            self.assertEqual(host.call_args.args[1], expected)
+            self.assertEqual(host.call_args.args[1], 3.0)
 
 
 if __name__ == "__main__":
