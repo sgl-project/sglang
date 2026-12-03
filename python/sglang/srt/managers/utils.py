@@ -144,9 +144,6 @@ class GenerationBatchResult:
     # The unified pool's record of this forward; processing the result retires
     # it, so page moves stop treating its pages as in flight.
     unified_forward_done: Optional[torch.cuda.Event] = None
-    # The sampling barrier recorded and fenced this forward, then processed the
-    # results queued before it.
-    queued_results_processed: bool = False
     # The step's launch record, for the unified pool's processing.
     forward_launch: Optional[ForwardLaunch] = None
     speculative_num_draft_tokens: Optional[int] = None

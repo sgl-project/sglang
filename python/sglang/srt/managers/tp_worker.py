@@ -68,7 +68,6 @@ from sglang.srt.runtime_context import (
     get_serving,
     get_spec,
 )
-from sglang.srt.sampling.custom_logit_processor import has_first_row_only_processor
 from sglang.srt.server_args import ServerArgs
 from sglang.srt.state_capturer.routed_experts import (
     PP_ROUTED_EXPERTS_KEY,
@@ -311,7 +310,7 @@ class TpModelWorker(BaseTpWorker):
         draft_attention_backend: Optional[str] = None,
         random_seed: Optional[int] = None,
         load_group: LoadGroup = _DEFAULT_LOAD_GROUP,
-        sampling_barrier: Optional[Callable[..., Dict[Req, List[int]]]] = None,
+        sampling_barrier: Optional[Callable[[], Dict[Req, List[int]]]] = None,
     ):
         # Parse args
         self.server_args = server_args
@@ -799,20 +798,11 @@ class TpModelWorker(BaseTpWorker):
             if not forward_batch.is_prefill_only:
                 uncommitted_output_ids = None
                 if self._samples_behind_barrier(batch, forward_batch):
-                    sampling_info = forward_batch.sampling_info
-                    if not self.enable_spec and has_first_row_only_processor(
-                        sampling_info
-                    ):
-                        # The processor reads the request itself, not uncommitted
-                        # output ids.
-                        self.sampling_barrier(process_results_behind=batch)
-                        batch_result.queued_results_processed = True
-                    else:
-                        pending_output_ids = self.sampling_barrier()
-                        if sampling_info.facts.custom_logit_processor:
-                            uncommitted_output_ids = [
-                                pending_output_ids.get(req, []) for req in batch.reqs
-                            ]
+                    pending_output_ids = self.sampling_barrier()
+                    if forward_batch.sampling_info.facts.custom_logit_processor:
+                        uncommitted_output_ids = [
+                            pending_output_ids.get(req, []) for req in batch.reqs
+                        ]
                 # For normal requests, sample the next token ids.
                 batch_result.next_token_ids = self.model_runner.sample(
                     logits_output,

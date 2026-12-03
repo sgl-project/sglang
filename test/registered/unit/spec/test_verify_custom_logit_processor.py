@@ -212,6 +212,8 @@ class TestSamplingBarrier(CustomTestCase):
 class TestCustomLogitProcessorSync(CustomTestCase):
     def test_sync_without_the_barrier_for_a_first_row_only_processor_or_mixed(self):
         for name, processor, mixed_chunk, want in [
+            (None, _CountUpWithoutUncommitted(), False, True),
+            (None, _CountUp(), True, False),
             ("DFLY", _CountUp(), False, False),
             ("EAGLE", _CountUpWithoutUncommitted(), False, True),
             ("EAGLE", _CountUp(), True, True),

@@ -681,16 +681,15 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
         )
 
     def custom_logit_processor_needs_sync(self, *, mixed_chunk: bool) -> bool:
-        """Custom logit processors at verify read req.output_ids, which only
-        result processing extends. A mixed step calls the barrier for grammar only."""
+        """Whether a custom logit processor reads req.output_ids, which only result
+        processing extends, without the sampling barrier's pending output ids. A
+        speculative mixed step calls the barrier for grammar only."""
         info = self.sampling_info
-        if (
-            info is None
-            or not info.facts.custom_logit_processor
-            or self.spec_algorithm.is_none()
-        ):
+        if info is None or not info.facts.custom_logit_processor:
             return False
-        if mixed_chunk or not self.spec_algorithm.supports_sampling_barrier():
+        if not self.spec_algorithm.is_none() and (
+            mixed_chunk or not self.spec_algorithm.supports_sampling_barrier()
+        ):
             return True
         return has_first_row_only_processor(info)
 

@@ -2364,22 +2364,17 @@ class Scheduler(
             self.cur_batch_for_debug = batch
 
             # Launch the current batch
-            queued_results_processed = False
             if batch:
                 batch_result = self.run_batch(batch)
-                queued_results_processed = (
-                    self.is_generation and batch_result.queued_results_processed
-                )
-                if not queued_results_processed:
-                    # Fence result processing behind this forward's shared reads.
-                    self._apply_war_barrier()
+                # Fence result processing behind this forward's shared reads.
+                self._apply_war_barrier()
                 self.result_queue.append((batch.copy(), batch_result))
             else:
                 self._sched_idled = True
 
             # Process the last batch
             if self.last_batch:
-                if not (process_last_batch_early or queued_results_processed):
+                if not process_last_batch_early:
                     pop_and_process()
             elif batch is None:
                 # When the server is idle, do self-check and re-init some states
@@ -2408,7 +2403,7 @@ class Scheduler(
             if last_batch_is_extend:
                 return True
 
-        # No sampling barrier hands the next verify this result's FSM or tokens.
+        # No sampling barrier hands the next sample this result's FSM or tokens.
         return (
             last_batch.grammar_needs_sync()
             or last_batch.custom_logit_processor_needs_sync(
@@ -2416,29 +2411,9 @@ class Scheduler(
             )
         )
 
-    def _sampling_barrier(
-        self, process_results_behind: Optional[ScheduleBatch] = None
-    ) -> Dict[Req, List[int]]:
+    def _sampling_barrier(self) -> Dict[Req, List[int]]:
         """Advance the grammar FSM over the queued results and return each custom
-        logit processor request's pending output ids. Idempotent.
-
-        With `process_results_behind`, the non-speculative batch whose forward
-        was just launched, instead process the queued results in full, once per
-        forward, so the sample reads current requests."""
-        if process_results_behind is not None:
-            # The loop's steps after `run_batch`; the sample waits for them.
-            if self.enable_unified_memory:
-                self._record_unified_forward(
-                    batch=process_results_behind,
-                    stream=self.forward_stream,
-                    written_tokens=process_results_behind.out_cache_loc,
-                )
-            self._apply_war_barrier()
-            with self.device_module.stream(self.schedule_stream):
-                while self.result_queue:
-                    self.process_batch_result(*self.result_queue.popleft())
-            self.forward_stream.wait_stream(self.schedule_stream)
-            return {}
+        logit processor request's pending output ids. Idempotent."""
         pending_output_ids: Dict[Req, List[int]] = {}
         for prev_batch, prev_result in self.result_queue:
             mode = prev_batch.forward_mode
@@ -5778,10 +5753,7 @@ class Scheduler(
                             self.batch_record_buf[self.batch_record_ct].extend(
                                 batch_result.extra_keep_alive_refs
                             )
-                        if (
-                            self.enable_unified_memory
-                            and not batch_result.queued_results_processed
-                        ):
+                        if self.enable_unified_memory:
                             # Before copy_to_cpu, so the event covers only the forward.
                             batch_result.unified_forward_done = (
                                 self._record_unified_forward(

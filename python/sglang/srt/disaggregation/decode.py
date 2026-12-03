@@ -4178,17 +4178,13 @@ class SchedulerDisaggregationDecodeMixin:
             self._flush_staging_scatters()
 
             # Launch the current batch
-            queued_results_processed = False
             if batch:
                 batch_result = self.run_batch(batch)
-                queued_results_processed = batch_result.queued_results_processed
                 # Allocation may read page indices back to the host. Submit it
-                # before the scheduler's WAR wait, after launching this forward;
-                # a sampling barrier that processed the queued results waited already.
+                # before the scheduler's WAR wait, after launching this forward.
                 if prealloc_deferred:
                     self._preallocate_new_requests()
-                if not queued_results_processed:
-                    self._apply_war_barrier()
+                self._apply_war_barrier()
                 self.result_queue.append((batch.copy(), batch_result))
             else:
                 if prealloc_deferred:
@@ -4197,7 +4193,7 @@ class SchedulerDisaggregationDecodeMixin:
 
             # Process the last batch
             if self.last_batch:
-                if not (process_last_batch_early or queued_results_processed):
+                if not process_last_batch_early:
                     pop_and_process()
             elif batch is None:
                 self.on_idle()
