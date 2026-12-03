@@ -823,7 +823,6 @@ class DSparkWorkerV2(BaseSpecWorker):
         self,
         batch: ScheduleBatch,
         on_publish=None,
-        grammar_barrier=None,
         *,
         pp_proxy_tensors: Optional[PPProxyTensors] = None,
     ) -> GenerationBatchResult:
@@ -846,22 +845,20 @@ class DSparkWorkerV2(BaseSpecWorker):
                 )
                 if plan.heterogeneous:
                     return self._forward_dp_spec_prefill_coordination(
-                        batch, plan, on_publish, grammar_barrier, pp_proxy_tensors
+                        batch, plan, on_publish, pp_proxy_tensors
                     )
             self._verify_planner.note_non_decode_step()
             self._observers.note_prefill_step()
             return self._forward_prefill(batch, on_publish, pp_proxy_tensors)
 
-        return self._forward_decode(batch, on_publish, grammar_barrier)
+        return self._forward_decode(batch, on_publish)
 
     def _forward_dp_spec_prefill_coordination(
-        self, batch, plan, on_publish, grammar_barrier, pp_proxy_tensors
+        self, batch, plan, on_publish, pp_proxy_tensors
     ):
         """Pair local prefill with peer verification after the shared draft pass."""
         if not batch.forward_mode.is_extend():
-            return self._forward_decode(
-                batch, on_publish, grammar_barrier, coordination_plan=plan
-            )
+            return self._forward_decode(batch, on_publish, coordination_plan=plan)
 
         rank = get_parallel().attn_dp_rank
         target_local_only = len(batch.global_num_tokens) == 1
@@ -1039,7 +1036,6 @@ class DSparkWorkerV2(BaseSpecWorker):
         self,
         batch: ScheduleBatch,
         on_publish,
-        grammar_barrier=None,
         coordination_plan=None,
     ) -> GenerationBatchResult:
         if batch.spec_info is None:
@@ -1264,7 +1260,9 @@ class DSparkWorkerV2(BaseSpecWorker):
         # run_compact scatters its rows back to (bs * chain_len), so the rows
         # line up with the verify ids on both verify paths.
         target_logits, info = verify.adjust(
-            logits_output, host_tree=host_tree, barrier=grammar_barrier
+            logits_output,
+            host_tree=host_tree,
+            barrier=self.target_worker.sampling_barrier,
         )
         # Without a stage, adjust returns the batch's info, which would replace
         # a simulated greedy accept's stand-in.
