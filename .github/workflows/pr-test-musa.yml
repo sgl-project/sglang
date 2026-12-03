@@ -152,6 +152,37 @@ jobs:
       HF_HUB_CACHE: /hf-cache/hub
       HF_HUB_OFFLINE: 1
     steps:
+      - name: Check MUSA devices before installing dependencies
+        timeout-minutes: 3
+        run: |
+          python3.12 -u - <<'PY'
+          import traceback
+          import torch
+          import torch_musa
+
+          assert torch_musa.device_count() >= 2, "Two MUSA devices are required"
+          host = torch.arange(4096 * 4096, dtype=torch.float32).reshape(4096, 4096)
+          reference = host.to(torch.bfloat16)
+          failures = []
+          for index in range(2):
+              try:
+                  torch_musa.set_device(index)
+                  device = torch.device("musa", index)
+                  print(f"Checking {device}: {torch_musa.get_device_name(index)}", flush=True)
+                  for source in (host, reference):
+                      value = source.to(device=device, dtype=torch.bfloat16)
+                      torch_musa.synchronize()
+                      assert torch.equal(value.cpu(), reference), "Host-to-device copy mismatch"
+                      result = value + value
+                      torch_musa.synchronize()
+                      assert torch.equal(result.cpu(), reference + reference), "Device compute mismatch"
+                  print(f"{device}: PASS", flush=True)
+              except Exception:
+                  failures.append(index)
+                  traceback.print_exc()
+          assert not failures, f"MUSA device checks failed: {failures}"
+          PY
+
       - name: Checkout code
         timeout-minutes: 10
         uses: actions/checkout@v4
