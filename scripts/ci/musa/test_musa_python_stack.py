@@ -130,6 +130,8 @@ class MusaPythonStackTest(unittest.TestCase):
         self.assertIn("deep-gemm==0.2.4+musa", pins)
         self.assertIn("mate==0.2.0+musa", pins)
         self.assertIn("compressed-tensors==0.15.0", pins)
+        self.assertIn("datasets==4.0.0", pins)
+        self.assertIn("pyarrow<16", pins)
 
     def test_constraints_preserve_torch_213_vendor_versions(self) -> None:
         versions = {
@@ -158,7 +160,7 @@ class MusaPythonStackTest(unittest.TestCase):
             pins,
             sorted(
                 [f"{name}=={value}" for name, value in versions.items()]
-                + ["compressed-tensors==0.17.0"],
+                + ["compressed-tensors==0.17.0", "datasets==4.0.0", "pyarrow<16"],
                 key=str.casefold,
             ),
         )
