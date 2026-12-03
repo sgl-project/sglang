@@ -93,6 +93,7 @@ from sglang.srt.configs.model_config import (
 )
 from sglang.srt.configs.model_execution import (
     ModelRole,
+    model_execution_config,
     model_role_scope,
     resolve_model_execution_configs,
     roles_with_models,
@@ -1246,6 +1247,18 @@ class Scheduler(
     def init_all_cuda_graphs(self):
         """Capture cuda graphs for all workers."""
         self.tp_worker.init_cuda_graphs()
+        if model_execution_config(ModelRole.DRAFT) is not None:
+            # The target's graphs took memory the draft's capture would see.
+            # Every rank refreshes the shared DeepGEMM layout budget here,
+            # including pipeline stages that build no draft; a draft never
+            # reduces over WORLD itself.
+            from sglang.srt.model_executor.model_runner_components.cuda_graph_setup import (
+                refresh_deep_gemm_layout_memory_budget,
+            )
+
+            refresh_deep_gemm_layout_memory_budget(
+                self.tp_worker.model_runner, only_if_initialized=True
+            )
         if self.draft_worker is not None:
             self.draft_worker.init_cuda_graphs()
 

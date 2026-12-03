@@ -19,6 +19,7 @@ from sglang.srt.environ import envs
 from sglang.srt.layers import deep_gemm_wrapper
 from sglang.srt.layers.moe.moe_runner import deep_gemm as deep_gemm_runner
 from sglang.srt.layers.moe.utils import initialize_moe_config
+from sglang.srt.managers.scheduler import Scheduler
 from sglang.srt.model_executor.model_runner_components import cuda_graph_setup
 from sglang.srt.runtime_context import (
     get_context,
@@ -26,6 +27,9 @@ from sglang.srt.runtime_context import (
     install_model_execution_configs,
 )
 from sglang.test.test_utils import CustomTestCase
+
+_FREE_BEFORE_TARGET_CAPTURE_GB = 12.0
+_FREE_AFTER_TARGET_CAPTURE_GB = 1.5
 
 
 def _runner(*, is_draft_worker, quantization=None):
@@ -48,19 +52,24 @@ class TestDeepGemmBudgetParticipation(CustomTestCase):
         target_quantization=None,
         draft_quantization=None,
     ):
-        """WORLD reductions one rank issues across startup: the target's
-        pre-capture budget, the draft's graph setup when this pipeline stage
-        owns the draft, then the scheduler's refresh after startup.
+        """WORLD reductions one rank issues across startup, and the budget the
+        draft's graph setup sees: the scheduler captures the target's graphs
+        (setting the budget before its capture), then the draft's when this
+        pipeline stage owns the draft, then refreshes the budget after startup.
+        The target's capture takes most of the free memory.
 
         The config is a DFlash launch, whose draft keeps the target's MoE
         backends, so its resolved draft entry runs ``moe_runner_backend`` too.
         """
         reductions = []
+        free_gb = [_FREE_BEFORE_TARGET_CAPTURE_GB]
+        budgets = []
+        budget_seen_by_draft = []
 
         def available_memory(device, gpu_id, *, distributed, cpu_group):
             if distributed:
                 reductions.append("world")
-            return 64.0
+            return free_gb[0]
 
         with ExitStack() as stack:
             stack.enter_context(
@@ -110,23 +119,44 @@ class TestDeepGemmBudgetParticipation(CustomTestCase):
                     side_effect=available_memory,
                 )
             )
+
+            def set_budget(available_bytes):
+                budgets.append(available_bytes)
+                return available_bytes
+
             stack.enter_context(
                 mock.patch.object(
                     deep_gemm_runner,
                     "set_masked_standard_layout_memory_budget",
-                    side_effect=lambda available: available,
+                    side_effect=set_budget,
                 )
             )
             target = _runner(is_draft_worker=False, quantization=target_quantization)
-            cuda_graph_setup.refresh_deep_gemm_layout_memory_budget(target)
-            if owns_draft:
-                cuda_graph_setup.refresh_deep_gemm_layout_memory_budget(
-                    _runner(is_draft_worker=True, quantization=draft_quantization)
-                )
+            draft = _runner(is_draft_worker=True, quantization=draft_quantization)
+
+            def capture_target():
+                cuda_graph_setup.refresh_deep_gemm_layout_memory_budget(target)
+                free_gb[0] = _FREE_AFTER_TARGET_CAPTURE_GB
+
+            def capture_draft():
+                cuda_graph_setup.refresh_deep_gemm_layout_memory_budget(draft)
+                budget_seen_by_draft.append(budgets[-1] if budgets else None)
+
+            scheduler = SimpleNamespace(
+                tp_worker=SimpleNamespace(
+                    model_runner=target, init_cuda_graphs=capture_target
+                ),
+                draft_worker=(
+                    SimpleNamespace(init_cuda_graphs=capture_draft)
+                    if owns_draft
+                    else None
+                ),
+            )
+            Scheduler.init_all_cuda_graphs(scheduler)
             cuda_graph_setup.refresh_deep_gemm_layout_memory_budget(
                 target, only_if_initialized=True
             )
-        return len(reductions)
+        return len(reductions), budget_seen_by_draft
 
     def test_a_last_stage_draft_joins_no_extra_world_reduction(self):
         """With pipeline parallelism a DFlash or DSpark draft lives on the
@@ -134,10 +164,11 @@ class TestDeepGemmBudgetParticipation(CustomTestCase):
         per_stage = [
             self._world_reductions(
                 owns_draft=owns_draft, moe_runner_backend="deep_gemm"
-            )
+            )[0]
             for owns_draft in (False, True)
         ]
-        self.assertEqual(per_stage, [2, 2])
+        # Before the target's capture, before the draft's, after startup.
+        self.assertEqual(per_stage, [3, 3])
 
     def test_a_draft_only_deep_gemm_budget_is_set_by_every_stage(self):
         """A w4afp8 target on the auto runner does not run DeepGEMM, but the
@@ -153,17 +184,30 @@ class TestDeepGemmBudgetParticipation(CustomTestCase):
                 speculative_moe_runner_backend="cutlass",
                 target_quantization="w4afp8",
                 draft_quantization="fp8",
-            )
+            )[0]
             for owns_draft in (False, True)
         ]
-        self.assertEqual(per_stage, [2, 2])
+        self.assertEqual(per_stage, [3, 3])
 
     def test_a_target_without_deep_gemm_reduces_nothing(self):
         per_stage = [
-            self._world_reductions(owns_draft=owns_draft, moe_runner_backend="triton")
+            self._world_reductions(owns_draft=owns_draft, moe_runner_backend="triton")[
+                0
+            ]
             for owns_draft in (False, True)
         ]
         self.assertEqual(per_stage, [0, 0])
+
+    def test_the_draft_captures_with_the_memory_left_by_the_target(self):
+        """The target's graphs take most of the free memory; the draft's
+        layout must be chosen from what is left, not from the budget measured
+        before the target's capture."""
+        _, budget_seen_by_draft = self._world_reductions(
+            owns_draft=True, moe_runner_backend="deep_gemm"
+        )
+        self.assertEqual(
+            budget_seen_by_draft, [int(_FREE_AFTER_TARGET_CAPTURE_GB * (1 << 30))]
+        )
 
 
 if __name__ == "__main__":
