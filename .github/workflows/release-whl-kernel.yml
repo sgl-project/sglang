@@ -77,7 +77,7 @@ jobs:
         env:
           # Parallel compile units (CMAKE_BUILD_PARALLEL_LEVEL). 64 overloads
           # the x64 build node and takes the runner down mid-build.
-          BUILD_JOBS: 16
+          BUILD_JOBS: 8
           NVCC_THREADS: 8
 
       - name: Check wheel tags
