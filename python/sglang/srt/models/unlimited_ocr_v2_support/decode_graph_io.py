@@ -7,6 +7,7 @@ from typing import TYPE_CHECKING, Any, Optional
 import torch
 
 from sglang.kernels.ops.attention.clamp_position import clamp_position
+from sglang.srt.runtime_context import get_schedule
 
 if TYPE_CHECKING:
     from sglang.srt.managers.schedule_batch import ScheduleBatch
@@ -48,8 +49,9 @@ class UOCRDecodeGraphIO:
     def can_defer(self, batch: ScheduleBatch) -> bool:
         """Return whether the CUDA graph can produce this batch's decode inputs."""
         sampling = batch.sampling_info
+        # Only the overlap launch passes input_ids_from_graph to the forward.
         return bool(
-            batch.enable_overlap
+            get_schedule().launches_before_result
             and batch.forward_mode.is_decode()
             and batch.spec_algorithm.is_none()
             and batch.input_ids is None

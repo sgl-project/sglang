@@ -834,7 +834,7 @@ class DFlashWorkerV2(BaseSpecWorker):
             self._use_aux_graph
             and (self._runtime is None or "join_aux" in self._runtime.bindings)
             and envs.SGLANG_OPT_DFLASH_AUX_OVERLAP.get()
-            and not get_schedule().disable_overlap_schedule
+            and get_schedule().launches_before_result
             and not get_memory().enable_unified_memory
             and not get_memory().enable_hierarchical_cache
         )
