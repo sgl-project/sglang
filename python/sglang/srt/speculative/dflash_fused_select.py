@@ -22,6 +22,7 @@ from sglang.srt.distributed.device_communicators.symm_workspace import (
     request_group_workspace,
 )
 from sglang.srt.layers.logits_processor import should_apply_lm_head_quant_method
+from sglang.srt.layers.vocab_parallel_embedding import VocabParallelEmbedding
 from sglang.srt.runtime_context import get_exec, get_model
 
 if TYPE_CHECKING:
@@ -51,6 +52,9 @@ def _get_fused_select_blocker(
     ranks agree: the kernels synchronize them every round, and a rank on another path would hang the rest."""
     if not current_arch().is_sm(10):
         return "requires SM100"
+    if not isinstance(lm_head, VocabParallelEmbedding):
+        # e.g. a head tied to a plain nn.Embedding (Gemma-4), replicated on every rank
+        return "requires a vocab-parallel lm_head"
     if lm_head.tp_size < 2:
         return "requires a vocab-sharded lm_head (TP >= 2)"
     if lm_head.use_attn_tp_group:
