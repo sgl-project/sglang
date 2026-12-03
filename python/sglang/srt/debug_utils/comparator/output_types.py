@@ -56,9 +56,6 @@ class InfoLog(BaseLog):
     kind: Literal["info"] = "info"
 
 
-AnyLog = Annotated[Union[ErrorLog, InfoLog], Discriminator("kind")]
-
-
 def _split_logs(logs: list[BaseLog]) -> tuple[list[ErrorLog], list[InfoLog]]:
     errors: list[ErrorLog] = [log for log in logs if isinstance(log, ErrorLog)]
     infos: list[InfoLog] = [log for log in logs if isinstance(log, InfoLog)]

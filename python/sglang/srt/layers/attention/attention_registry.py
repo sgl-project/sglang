@@ -10,7 +10,6 @@ from sglang.srt.arg_groups.model_override_base import (
 from sglang.srt.configs.hybrid_arch import (
     glm5_next_config,
     hybrid_gdn_config,
-    hybrid_kda_config,
     hybrid_lightning_config,
     kimi_linear_config,
     mamba2_config,
@@ -58,6 +57,53 @@ def register_oot_linear_attention_backend(backend_class_name, factory, platform_
     """Register a platform factory for a linear-attention backend class."""
     OOT_LINEAR_ATTENTION_BACKENDS.setdefault(platform_key, {})[backend_class_name] = (
         factory
+    )
+
+
+def _check_runner_linear_attn_facts(runner) -> None:
+    """Fail unless this runner's model, and the recurrent state it binds, are
+    the ones its role's linear-attention kernels were resolved for."""
+    from sglang.srt.configs.model_execution import model_execution_config
+    from sglang.srt.layers.attention.linear.selection import (
+        LinearAttnFamily,
+        linear_attn_model_facts,
+    )
+    from sglang.srt.mem_cache.kv.decl import STATE_PART
+    from sglang.srt.utils import is_cuda
+
+    role = runner.model_role.value
+    entry = model_execution_config(runner.model_role)
+    if entry is None or entry.linear_attn_backends is None:
+        raise RuntimeError(
+            f"No linear-attention kernel choice was resolved for the {role} "
+            "model before its runner was built."
+        )
+    resolved = entry.linear_attn_facts
+
+    def bound_state_dtype():
+        # The state this runner's GDN kernels read: a draft's is the target's.
+        if not is_cuda():
+            return resolved.state_dtype
+        part = runner.token_to_kv_pool.layer_router.part_view(STATE_PART)
+        return part.mamba_cache.temporal.dtype
+
+    facts = linear_attn_model_facts(
+        runner.model_config, state_dtype_of=bound_state_dtype
+    )
+    if facts == resolved:
+        return
+    if (
+        facts.family is LinearAttnFamily.GDN
+        and resolved.family is LinearAttnFamily.GDN
+        and facts.state_dtype != resolved.state_dtype
+    ):
+        raise RuntimeError(
+            f"The {role} runner's SSM state pool holds {facts.state_dtype}, but "
+            f"its linear-attention kernels were resolved for {resolved.state_dtype}."
+        )
+    raise RuntimeError(
+        f"The {role} runner's model ({facts}) differs from the one its "
+        f"linear-attention kernels were resolved for ({resolved})."
     )
 
 
@@ -457,15 +503,9 @@ def attn_backend_wrapper(runner: "ModelRunner", full_attn_backend: "AttentionBac
             )
 
         from sglang.kernels.ops.attention.fla.utils import check_environments
-        from sglang.srt.layers.attention.linear.kda_backend import (
-            KDAAttnBackend,
-            flashinfer_kda_prefill_default,
-        )
+        from sglang.srt.layers.attention.linear.kda_backend import KDAAttnBackend
         from sglang.srt.layers.attention.linear.lightning_backend import (
             LightningAttentionBackend,
-        )
-        from sglang.srt.layers.attention.linear.utils import (
-            resolve_linear_attn_backends,
         )
         from sglang.srt.utils import (
             is_blackwell,
@@ -479,7 +519,6 @@ def attn_backend_wrapper(runner: "ModelRunner", full_attn_backend: "AttentionBac
             )
             from sglang.srt.layers.attention.linear.gdn_backend import (
                 GDNAttnBackend,
-                flashinfer_gdn_prefill_default,
             )
 
         else:
@@ -494,14 +533,7 @@ def attn_backend_wrapper(runner: "ModelRunner", full_attn_backend: "AttentionBac
             )
 
         check_environments()
-        prefill_default = None
-        if hybrid_gdn_config(runner.model_config) is not None and not is_npu():
-            prefill_default = flashinfer_gdn_prefill_default(runner)
-        elif hybrid_kda_config(runner.model_config) is not None and not is_npu():
-            prefill_default = flashinfer_kda_prefill_default(runner)
-        runner.linear_attn_backends = resolve_linear_attn_backends(
-            prefill_default=prefill_default
-        )
+        _check_runner_linear_attn_facts(runner)
         hybrid_backend_cls = HybridLinearAttnBackend
         if hybrid_gdn_config(runner.model_config) is not None:
             if is_blackwell():
