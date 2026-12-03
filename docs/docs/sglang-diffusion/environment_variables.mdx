@@ -84,6 +84,11 @@ description: "Configure SGLang diffusion behavior with environment variables."
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}>Head groups for pipelining the Ulysses exchange against dense attention over the copy engine. <code>-1</code> picks the largest count that divides the heads per rank while each group still fills the GPU; <code>0</code> keeps the sequential exchange; <code>N</code> forces <code>N</code> groups. Results are bit-identical either way.</td>
     </tr>
     <tr>
+      <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}><code>SGLANG_DIFFUSION_ULYSSES_QKV_FORMAT</code></td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}><code>true</code></td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}>Exchange Ulysses Q/K/V in the attention backend's own operand format when it offers one (currently <code>fp8_fa_sm120</code>: E4M3, half the bytes). Results are bit-identical either way; set <code>0</code> to exchange BF16.</td>
+    </tr>
+    <tr>
       <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}><code>SGLANG_DIFFUSION_MINIMAX_H3_RESIZE_GPU</code></td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>true</td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}>MiniMax-H3 image: quantize and LANCZOS-resize the decoded canvas on the GPU when a request is smaller than the minimum generation area. The first request of each geometry checks the result against Pillow and falls back to Pillow on any difference. Set to <code>0</code> to always resize with Pillow on the host. The output is byte-identical either way.</td>
