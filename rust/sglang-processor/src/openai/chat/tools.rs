@@ -4,10 +4,10 @@
 
 use serde_json::{Map, Value};
 
-use crate::openai::Unsupported;
-use crate::openai::kimi_k3_tag::{auto_tool_call_tag, none_tool_call_tag, tool_choice_tag};
+use crate::openai::kimi_k3_tag::none_tool_call_tag;
 use crate::openai::request::{ResponseFormat, function_strict};
 use crate::openai::structural_tag::{TagChoice, strip_excludes};
+use crate::openai::{Unsupported, kimi_k3_tag, qwen3_coder_tag};
 use crate::py::{pydantic_bool, python_json};
 use crate::schema_defs::hoist_json_schema_defs;
 
@@ -16,13 +16,43 @@ use crate::schema_defs::hoist_json_schema_defs;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum TagParser {
     KimiK3,
+    /// xgrammar's builtin `qwen_3_coder` tag.
+    Qwen3Coder,
 }
 
 impl TagParser {
     pub(super) fn named(tool_call_parser: &str) -> Option<Self> {
         match tool_call_parser {
             "kimi_k3" => Some(Self::KimiK3),
+            "qwen3_coder" => Some(Self::Qwen3Coder),
             _ => None,
+        }
+    }
+
+    /// `get_structure_constraint`'s tag: for `auto` over non-strict tools the
+    /// detector's `get_auto_tool_call_structural_tag`, else its
+    /// `get_structural_tag`.
+    fn structural_tag(
+        self,
+        choice: TagChoice,
+        tools: &[Value],
+        parallel_tool_calls: bool,
+    ) -> Result<Option<Value>, Unsupported> {
+        let strict = tools
+            .iter()
+            .any(|tool| function_strict(&tool["function"]) == Some(true));
+        match (self, choice) {
+            (Self::KimiK3, TagChoice::Auto) if !strict => {
+                kimi_k3_tag::auto_tool_call_tag(tools, parallel_tool_calls)
+            }
+            // The base detector has no auto tag.
+            (Self::Qwen3Coder, TagChoice::Auto) if !strict => Ok(None),
+            (Self::KimiK3, choice) => {
+                kimi_k3_tag::tool_choice_tag(tools, choice, parallel_tool_calls).map(Some)
+            }
+            (Self::Qwen3Coder, choice) => {
+                qwen3_coder_tag::tool_choice_tag(tools, choice, parallel_tool_calls).map(Some)
+            }
         }
     }
 }
@@ -179,16 +209,7 @@ pub(super) fn tool_call_constraint(
             forces_call: false,
         }));
     };
-    // `auto` takes the parser's own auto tag unless a tool is strict.
-    let strict = tools
-        .iter()
-        .any(|tool| function_strict(&tool["function"]) == Some(true));
-    let tag = match (parser, tag_choice) {
-        (TagParser::KimiK3, TagChoice::Auto) if !strict => {
-            auto_tool_call_tag(tools, parallel_tool_calls)?
-        }
-        (TagParser::KimiK3, choice) => Some(tool_choice_tag(tools, choice, parallel_tool_calls)?),
-    };
+    let tag = parser.structural_tag(tag_choice, tools, parallel_tool_calls)?;
     Ok(tag.map(|mut tag| {
         // `strip_structural_tag_excludes`: the reasoning parser owns its think tokens.
         strip_excludes(&mut tag, think_tokens);

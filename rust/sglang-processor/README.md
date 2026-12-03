@@ -236,13 +236,22 @@ xgrammar pinned in `python/pyproject.toml` does;
 strict tool's schema prints into its tag, so a schema holding a number
 serde_json reads unlike Python (`-0`, an integer past 64 bits) is
 `Unsupported`, as is a tag Python fails to build and drops.
+`openai/qwen3_coder_tag.rs` ports xgrammar's builtin `qwen_3_coder` tag,
+which SGLang asks for under a `required` or named `tool_choice` or an `auto`
+one over strict tools; its tests hold it to xgrammar's dump byte for byte.
+Each tool's schema prints into it unless the tool is non-strict by
+`strict: false`, with the same number check. A tool xgrammar reads as a
+builtin (a `type` other than `function`, `parameters` that is not an object)
+or a named choice matching several tools makes xgrammar raise, and Python
+then constrains a forced call by a JSON-array schema instead, so it is
+`Unsupported`.
 `openai/chat/tools.rs` picks the request's tag and sets it beside the
 request's own `regex`, `ebnf` and `response_format` as `to_sampling_params`
 does: a forced call replaces a JSON `response_format` that K3's renderer
 states in the prompt, and beside any other of them is Python's 400, which the
 engine returns. The lowered chat path serves a forced `tool_choice` or a
-strict tool only for the `kimi_k3` tool parser: for the others it is
-`Unsupported`. The grammars model only the default
+strict tool only for the `kimi_k3` and `qwen3_coder` tool parsers: for the
+others it is `Unsupported`. The grammars model only the default
 `SGLANG_TOOL_STRICT_LEVEL`, `OFF`: above it Python constrains `auto` over any
 tools, and at `PARAMETER` holds every tool strict. `/server_info` reports the
 level as `tool_strict_level`. Above `OFF`, a request whose tools a tool parser

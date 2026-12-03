@@ -1879,7 +1879,7 @@ mod tests {
 
     /// A K3 request with ordinary and deferred tools whose `tool_choice` forces
     /// a call gets the forced-call tag and tools-close stop, and its output's
-    /// calls are parsed as under `auto`. Another tool parser has no such tag.
+    /// calls are parsed as under `auto`.
     #[test]
     fn forced_tool_choice_lowers_and_parses_kimi_k3_calls() {
         let k3 = ChatModel {
@@ -1966,12 +1966,6 @@ mod tests {
                 "{\"city\": \"Paris\"}"
             );
 
-            let qwen = OpenAiSettings {
-                tool_call_parser: Some("qwen3_coder".into()),
-                ..settings.clone()
-            };
-            assert_eq!(lower(&qwen).err(), Some(Unsupported("tool_choice")));
-
             // Unreported or above `OFF`, the engine's forced grammar may hold
             // every tool strict, which this tag does not.
             for level in [None, Some(1), Some(2)] {
@@ -1985,6 +1979,98 @@ mod tests {
                     "{choice} {level:?}"
                 );
             }
+        }
+    }
+
+    /// A qwen3_coder request whose `tool_choice` forces a call gets xgrammar's
+    /// `qwen_3_coder` tag, its think excludes left to the reasoning parser, and
+    /// its output's calls are parsed as under `auto`. A tool parser without a
+    /// tag here still sends a forced choice to the engine.
+    #[test]
+    fn forced_tool_choice_lowers_and_parses_qwen3_coder_calls() {
+        let settings = OpenAiSettings {
+            reasoning_parser: Some("qwen3".into()),
+            tool_call_parser: Some("qwen3_coder".into()),
+            tool_strict_level: Some(0),
+            ..OpenAiSettings::default()
+        };
+        let tools = json!([
+            {"type": "function", "function": {"name": "get_weather", "parameters": {
+                "type": "object", "properties": {"city": {"type": "string"}}, "required": ["city"]}}},
+            {"type": "function", "function": {"name": "get_time"}},
+        ]);
+        let output = "Checking.</think>\n\n<tool_call>\n<function=get_weather>\n\
+            <parameter=city>\nParis\n</parameter>\n</function>\n</tool_call>";
+        for (choice, callable) in [
+            (json!("required"), vec!["get_weather", "get_time"]),
+            (
+                json!({"type": "function", "function": {"name": "get_weather"}}),
+                vec!["get_weather"],
+            ),
+        ] {
+            let body = json!({
+                "model": "m",
+                "messages": [{"role": "user", "content": "weather?"}],
+                "tools": tools,
+                "tool_choice": choice,
+            });
+            let lower = |settings: &OpenAiSettings| {
+                lower_chat(
+                    &serde_json::to_vec(&body).unwrap(),
+                    &OpenAiHeaders::default(),
+                    settings,
+                    &ChatModel::default(),
+                    |_: &Value| Some(vec![1]),
+                    None,
+                )
+            };
+            let (generate, responder) = lower(&settings).unwrap();
+            let sampling = serde_json::to_value(&generate).unwrap()["sampling_params"].clone();
+            let tag: Value =
+                serde_json::from_str(sampling["structural_tag"].as_str().unwrap()).unwrap();
+            let format = &tag["format"];
+            let calls = match format["type"].as_str() {
+                Some("triggered_tags") => {
+                    assert_eq!(format["excludes"], json!([]), "{choice}");
+                    format["tags"].as_array().unwrap().clone()
+                }
+                _ => vec![format.clone()],
+            };
+            let names: Vec<&str> = calls
+                .iter()
+                .map(|call| call["begin"].as_str().unwrap())
+                .map(|begin| begin.trim_start_matches("<tool_call>\n<function="))
+                .map(|name| name.trim_end_matches(">\n"))
+                .collect();
+            assert_eq!(names, callable, "{choice}");
+
+            let frame: GenerateResponse = serde_json::from_value(json!({
+                "text": output,
+                "output_ids": [2],
+                "meta_info": {
+                    "id": "r",
+                    "finish_reason": {"type": "stop"},
+                    "prompt_tokens": 1,
+                    "completion_tokens": 1,
+                },
+            }))
+            .unwrap();
+            let reply = responder.unary(vec![frame]).expect("unary reply");
+            let choice_out = &serde_json::from_str::<Value>(&reply.body).unwrap()["choices"][0];
+            assert_eq!(choice_out["finish_reason"], "tool_calls", "{choice}");
+            let message = &choice_out["message"];
+            assert_eq!(message["reasoning_content"], "Checking.");
+            assert_eq!(message["tool_calls"][0]["function"]["name"], "get_weather");
+            assert_eq!(
+                message["tool_calls"][0]["function"]["arguments"],
+                "{\"city\": \"Paris\"}"
+            );
+
+            let hermes = OpenAiSettings {
+                tool_call_parser: Some("hermes".into()),
+                ..settings.clone()
+            };
+            assert_eq!(lower(&hermes).err(), Some(Unsupported("tool_choice")));
         }
     }
 
