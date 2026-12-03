@@ -51,6 +51,7 @@ def _model_config(*, is_draft: bool, ssm_dtype):
     model_config.is_draft_model = is_draft
     model_config.hf_config = hf_config
     model_config.hf_text_config = hf_config
+    model_config.quantization = None
     return model_config
 
 

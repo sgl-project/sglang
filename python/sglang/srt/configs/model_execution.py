@@ -8,8 +8,10 @@ code reads a ``get_model()`` leaf without knowing which model it serves.
 
 from __future__ import annotations
 
+import contextlib
 import copy
 import enum
+import functools
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Mapping, Optional
 
@@ -59,6 +61,9 @@ class ModelExecutionConfig(msgspec.Struct, frozen=True, kw_only=True):
     moe_backends: Optional[MoeBackends] = None
     # The model's shared-expert layout, decided under those MoE choices.
     shared_experts: Optional[SharedExpertsConfig] = None
+    # The quantization method the model is built with. Every rank reads it for
+    # every role, including a draft built on one pipeline stage only.
+    quantization: Optional[str] = None
 
 
 def resolve_model_execution_configs(
@@ -128,6 +133,7 @@ def _with_moe_and_layout(
         entry,
         moe_backends=moe_backends,
         shared_experts=resolve_role_shared_experts(role, model_config, moe_backends),
+        quantization=model_config.quantization,
     )
 
 
@@ -211,8 +217,73 @@ def roles_with_models(spec_algorithm: SpeculativeAlgorithm) -> tuple[ModelRole, 
     return (ModelRole.TARGET,)
 
 
+def draft_moe_backend_names() -> tuple[str, str]:
+    """(runner, all-to-all) names the draft is built and run with: its
+    resolved entry; without one (tools and tests that resolve no table), the
+    speculative flags, else the target's."""
+    from sglang.srt.runtime_context import get_exec, get_spec
+
+    entry = model_execution_config(ModelRole.DRAFT)
+    if entry is not None and entry.moe_backends is not None:
+        backends = entry.moe_backends
+        return backends.runner_backend.value, backends.a2a_backend.value
+    return (
+        get_spec().speculative_moe_runner_backend or get_exec().moe.moe_runner_backend,
+        get_spec().speculative_moe_a2a_backend or get_exec().moe.moe_a2a_backend,
+    )
+
+
 def model_execution_config(role: ModelRole) -> Optional[ModelExecutionConfig]:
-    """The installed entry for ``role``, None if none was resolved."""
+    """The installed entry for ``role``, None if none was resolved (including
+    before anything was published)."""
+    from sglang.srt.runtime_context import get_context, get_model
+
+    if not get_context().is_config_namespace_published("model"):
+        return None
+    return get_model().execution_configs.get(role)
+
+
+def entry_leaf_values(entry: Optional[ModelExecutionConfig]) -> dict:
+    """The ``get_model()`` leaves that select ``entry`` (None: no entry)."""
+    values = {
+        "linear_attn_backends": (
+            entry.linear_attn_backends if entry is not None else None
+        )
+    }
+    if entry is not None and entry.shared_experts is not None:
+        values["shared_experts"] = entry.shared_experts
+    if entry is not None and entry.moe_backends is not None:
+        values["moe_backends"] = entry.moe_backends
+    return values
+
+
+@contextlib.contextmanager
+def model_role_scope(role: ModelRole):
+    """Select ``role``'s installed entry for work on that model outside its
+    runner, restoring the previous values on exit (including on exceptions).
+    Selects nothing when no entry was resolved."""
     from sglang.srt.runtime_context import get_model
 
-    return get_model().execution_configs.get(role)
+    entry = model_execution_config(role)
+    if entry is None:
+        yield
+        return
+    with get_model().override(**entry_leaf_values(entry)):
+        yield
+
+
+def draft_model_scope():
+    """``model_role_scope`` for the process's speculative draft."""
+    return model_role_scope(ModelRole.DRAFT)
+
+
+def in_draft_model_scope(fn):
+    """Run ``fn`` in ``draft_model_scope()``: for draft-only work outside the
+    draft runner's forward (a worker helper, or a hook the target calls)."""
+
+    @functools.wraps(fn)
+    def wrapper(*args, **kwargs):
+        with draft_model_scope():
+            return fn(*args, **kwargs)
+
+    return wrapper

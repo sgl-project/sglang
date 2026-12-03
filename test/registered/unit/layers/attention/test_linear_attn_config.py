@@ -163,8 +163,8 @@ class TestModelExecutionConfigs(CustomTestCase):
         ):
             table = resolve_model_execution_configs(
                 {
-                    ModelRole.TARGET: SimpleNamespace(facts=gdn),
-                    ModelRole.DRAFT: SimpleNamespace(facts=None),
+                    ModelRole.TARGET: SimpleNamespace(facts=gdn, quantization=None),
+                    ModelRole.DRAFT: SimpleNamespace(facts=None, quantization=None),
                 }
             )
         target, draft = table[ModelRole.TARGET], table[ModelRole.DRAFT]

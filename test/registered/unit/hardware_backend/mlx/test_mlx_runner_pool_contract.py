@@ -27,8 +27,13 @@ import importlib.util
 import inspect
 import unittest
 from types import SimpleNamespace
+from unittest import mock
 
-from sglang.srt.runtime_context import get_context, get_model
+from sglang.srt.runtime_context import (
+    get_context,
+    get_model,
+    install_model_execution_configs,
+)
 from sglang.test.ci.ci_register import register_mlx_ci
 from sglang.test.test_utils import CustomTestCase
 
@@ -38,7 +43,12 @@ _HAS_MLX = importlib.util.find_spec("mlx") is not None
 _SKIP_REASON = "requires mlx"
 
 if _HAS_MLX:
+    from sglang.srt.configs.model_execution import (
+        ModelRole,
+        resolve_model_execution_configs,
+    )
     from sglang.srt.hardware_backend.mlx.model_runner_stub import MlxModelRunnerStub
+    from sglang.srt.layers.moe.utils import initialize_moe_config
     from sglang.srt.managers.tp_worker import TpModelWorker
     from sglang.srt.mem_cache.memory_pool import ReqToTokenPool
     from sglang.srt.model_executor.model_runner import ModelRunner
@@ -101,11 +111,23 @@ class TestMlxRunnerPoolContract(CustomTestCase):
         runner.load_model()
         graph_runner = SimpleNamespace(model_runner=runner)
 
-        with (
-            get_context().override_server_args(),
-            BaseRunner.model_context(graph_runner),
-        ):
-            self.assertEqual(get_model().shared_experts.num_fused_shared_experts, 0)
+        with get_context().override_server_args():
+            # The scheduler resolves the MLX target's entry before building the
+            # runner (MLX resolves no PyTorch quant config or kernel choice).
+            initialize_moe_config()
+            with mock.patch(
+                "sglang.srt.hardware_backend.mlx.runtime.use_mlx", return_value=True
+            ):
+                entries = resolve_model_execution_configs(
+                    {ModelRole.TARGET: runner.model_config}
+                )
+            install_model_execution_configs(entries)
+            with BaseRunner.model_context(graph_runner):
+                self.assertIs(
+                    get_model().shared_experts,
+                    entries[ModelRole.TARGET].shared_experts,
+                )
+                self.assertEqual(get_model().shared_experts.num_fused_shared_experts, 0)
 
     def test_stub_overrides_base_alloc_memory_pool(self):
         self.assertIn(

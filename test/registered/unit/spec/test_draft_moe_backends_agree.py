@@ -12,12 +12,12 @@ from sglang.srt.configs.model_execution import (
     ModelExecutionConfig,
     ModelRole,
     build_moe_backends,
+    draft_model_scope,
+    model_role_scope,
 )
 from sglang.srt.layers.moe.utils import (
     current_moe_backends,
     initialize_moe_config,
-    speculative_moe_a2a_backend_context,
-    speculative_moe_backend_context,
 )
 from sglang.srt.runtime_context import (
     get_context,
@@ -67,6 +67,8 @@ class TestDraftBuildMatchesDraftWork(CustomTestCase):
                 for role in (ModelRole.TARGET, ModelRole.DRAFT)
             }
         )
+        # As the scheduler does: its own work describes the served model.
+        self.enterContext(model_role_scope(ModelRole.TARGET))
 
     def _build(self, module, worker_cls):
         """The MoE choices a draft worker builds its draft model with."""
@@ -104,8 +106,8 @@ class TestDraftBuildMatchesDraftWork(CustomTestCase):
     def test_standalone_draft_is_built_with_what_it_runs_with(self):
         self._seed("STANDALONE", False)
         at_build = self._build(standalone, standalone.StandaloneDraftWorker)
-        # Its captures and forwards are EagleDraftWorker's, under both swaps.
-        with speculative_moe_backend_context(), speculative_moe_a2a_backend_context():
+        # Its captures and forwards are EagleDraftWorker's, in the draft scope.
+        with draft_model_scope():
             at_run = _choices()
         self.assertEqual(at_build, at_run)
         self.assertEqual(at_build, _choices_of(build_moe_backends(ModelRole.DRAFT)))
@@ -181,6 +183,96 @@ class TestDraftBuildMatchesDraftWork(CustomTestCase):
         plugin = _FrozenKvPlugin("FROZEN_KV_TEST", lambda server_args: object)
         self.assertFalse(plugin.is_eagle())
         self.assertEqual(plugin.draft_builds_with_own_moe_backends(), (True, True))
+
+
+class TestDraftGraphSetupFollowsTheDraftEntry(CustomTestCase):
+    def test_sizing_and_autotune_see_the_backends_the_draft_runs_with(self):
+        from sglang.srt.configs.model_execution import draft_moe_backend_names
+
+        for algorithm, own in (("DFLASH", False), ("DSPARK", False), ("EAGLE", True)):
+            with self.subTest(algorithm=algorithm):
+                override = get_context().override_server_args(
+                    moe_runner_backend="triton",
+                    moe_a2a_backend="none",
+                    speculative_moe_runner_backend="cutlass",
+                    speculative_moe_a2a_backend="deepep",
+                    speculative_algorithm=algorithm,
+                )
+                override.install()
+                self.addCleanup(override.restore)
+                initialize_moe_config()
+                install_model_execution_configs(
+                    {
+                        role: ModelExecutionConfig(
+                            moe_backends=build_moe_backends(role)
+                        )
+                        for role in (ModelRole.TARGET, ModelRole.DRAFT)
+                    }
+                )
+                expected = ("cutlass", "deepep") if own else ("triton", "none")
+                self.assertEqual(draft_moe_backend_names(), expected)
+                override.restore()
+
+
+class TestRunnerSelectsItsModelsMoeChoices(CustomTestCase):
+    def setUp(self):
+        override = get_context().override_server_args(
+            moe_runner_backend="triton",
+            moe_a2a_backend="none",
+            speculative_moe_runner_backend="cutlass",
+            speculative_moe_a2a_backend="deepep",
+            speculative_algorithm="EAGLE",
+        )
+        override.install()
+        self.addCleanup(override.restore)
+        initialize_moe_config()
+        self.entries = {
+            role: build_moe_backends(role)
+            for role in (ModelRole.TARGET, ModelRole.DRAFT)
+        }
+        install_model_execution_configs(
+            {
+                role: ModelExecutionConfig(moe_backends=backends)
+                for role, backends in self.entries.items()
+            }
+        )
+        self.enterContext(model_role_scope(ModelRole.TARGET))
+
+    @staticmethod
+    def _runner(*, is_draft_worker):
+        from sglang.srt.model_executor.model_runner import ModelRunner
+
+        runner = ModelRunner.__new__(ModelRunner)
+        runner.is_draft_worker = is_draft_worker
+        runner.model = SimpleNamespace()
+        return runner
+
+    def test_each_runner_selects_its_roles_choices_and_restores(self):
+        target = self._runner(is_draft_worker=False)
+        draft = self._runner(is_draft_worker=True)
+        ambient = current_moe_backends()
+        with target.model_context():
+            self.assertIs(current_moe_backends(), self.entries[ModelRole.TARGET])
+            with draft.model_context():
+                self.assertIs(current_moe_backends(), self.entries[ModelRole.DRAFT])
+            self.assertIs(current_moe_backends(), self.entries[ModelRole.TARGET])
+        self.assertEqual(current_moe_backends(), ambient)
+        with self.assertRaisesRegex(RuntimeError, "draft forward failed"):
+            with draft.model_context():
+                raise RuntimeError("draft forward failed")
+        self.assertEqual(current_moe_backends(), ambient)
+
+    def test_one_override_selects_one_roles_choices(self):
+        from sglang.srt.runtime_context import get_model
+
+        changed = build_moe_backends(ModelRole.TARGET)
+        table = dict(get_model().execution_configs)
+        table[ModelRole.DRAFT] = ModelExecutionConfig(moe_backends=changed)
+        with get_model().override(execution_configs=table):
+            with self._runner(is_draft_worker=True).model_context():
+                self.assertIs(current_moe_backends(), changed)
+            with self._runner(is_draft_worker=False).model_context():
+                self.assertIs(current_moe_backends(), self.entries[ModelRole.TARGET])
 
 
 def _choices_of(backends):
