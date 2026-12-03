@@ -68,6 +68,7 @@ from sglang.srt.runtime_context import (
     get_serving,
     get_spec,
 )
+from sglang.srt.sampling.custom_logit_processor import has_first_row_only_processor
 from sglang.srt.server_args import ServerArgs
 from sglang.srt.state_capturer.routed_experts import (
     PP_ROUTED_EXPERTS_KEY,
@@ -328,7 +329,7 @@ class TpModelWorker(BaseTpWorker):
         self.context_length = context_length
         # Draft worker: the attention backend the algorithm resolved for it.
         self.draft_attention_backend = draft_attention_backend
-        # The target worker's, under overlap, for algorithms whose verify calls it.
+        # The scheduler's, on an overlap target worker whose sample or verify calls it.
         self.sampling_barrier = sampling_barrier
 
         # MTP model runners
@@ -658,12 +659,30 @@ class TpModelWorker(BaseTpWorker):
         """Whether sampling waits until the last batch's result is processed."""
         if not get_schedule().launches_before_result or self.enable_spec:
             return False
-        facts = forward_batch.sampling_info.facts
-        if facts.grammar:
-            return True
+        sampling_info = forward_batch.sampling_info
         if forward_batch.is_prefill_only:
+            # The prefill-only branch below writes placeholder tokens; grammar
+            # rows need sampled ones.
+            return sampling_info.facts.grammar
+        return envs.SGLANG_ENABLE_DELAY_SAMPLE.get() or has_first_row_only_processor(
+            sampling_info
+        )
+
+    def _samples_behind_barrier(
+        self, batch: Optional[ScheduleBatch], forward_batch: ForwardBatch
+    ) -> bool:
+        """Whether the sample first calls the sampling barrier: a decode row's
+        queued result appends tokens its grammar or custom logit processor reads."""
+        if self.sampling_barrier is None or batch is None:
             return False
-        return facts.custom_logit_processor or envs.SGLANG_ENABLE_DELAY_SAMPLE.get()
+        facts = forward_batch.sampling_info.facts
+        if self.enable_spec:
+            # A speculative mixed step's processors sync instead of reading
+            # uncommitted output ids.
+            return batch.forward_mode.is_mixed() and facts.grammar
+        return batch.num_prefill_rows() < len(batch.reqs) and (
+            facts.grammar or facts.custom_logit_processor
+        )
 
     def forward_batch_generation(
         self,
@@ -809,17 +828,18 @@ class TpModelWorker(BaseTpWorker):
                 return batch_result
 
             if not forward_batch.is_prefill_only:
-                if (
-                    self.sampling_barrier is not None
-                    and batch is not None
-                    and batch.forward_mode.is_mixed()
-                    and batch.has_grammar
-                ):
-                    # Running rows' grammar FSMs still lack the queued results' tokens.
-                    self.sampling_barrier()
+                uncommitted_output_ids = None
+                if self._samples_behind_barrier(batch, forward_batch):
+                    pending_output_ids = self.sampling_barrier()
+                    if forward_batch.sampling_info.facts.custom_logit_processor:
+                        uncommitted_output_ids = [
+                            pending_output_ids.get(req, []) for req in batch.reqs
+                        ]
                 # For normal requests, sample the next token ids.
                 batch_result.next_token_ids = self.model_runner.sample(
-                    logits_output, forward_batch
+                    logits_output,
+                    forward_batch,
+                    uncommitted_output_ids=uncommitted_output_ids,
                 )
             else:
                 # For prefill-only requests, create dummy token IDs on CPU

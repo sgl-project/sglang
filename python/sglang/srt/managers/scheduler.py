@@ -1142,7 +1142,10 @@ class Scheduler(
             sampling_barrier=(
                 self._sampling_barrier
                 if get_schedule().launches_before_result
-                and self.spec_algorithm.supports_sampling_barrier()
+                and (
+                    self.spec_algorithm.is_none()
+                    or self.spec_algorithm.supports_sampling_barrier()
+                )
                 else None
             ),
         )
@@ -2427,7 +2430,7 @@ class Scheduler(
                 self.on_idle()
 
             # Run sample of the current batch
-            # It depends on the result of the last batch (e.g., grammar), so we run it after the last batch is processed.
+            # A delayed sample reads the last batch's processed result, so it runs after it.
             if self.is_generation:
                 self.launch_batch_sample_if_needed(batch_result, batch)
 
@@ -2475,7 +2478,7 @@ class Scheduler(
                 for i, req in enumerate(prev_batch.reqs)
                 if req.custom_logit_processor is not None and self.still_in_batch(req)
             ]
-            # Nothing for this verify: do not wait on its copy.
+            # Nothing this sample reads: do not wait on the batch's copy.
             if not processor_rows and not prev_batch.has_grammar:
                 continue
             output_ids = self.batch_result_processor.resolve_output_ids(
