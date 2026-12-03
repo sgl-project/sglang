@@ -117,8 +117,17 @@ class TestRequestDecompressionMiddleware(CustomTestCase):
             (COMPRESSED[half:], True),
             (b"", False),
         ]
-        seen, _ = _drive(scope, chunks)
+        seen, sent = _drive(scope, chunks)
         self.assertEqual(seen["body"], PAYLOAD)
+        self.assertEqual(sent, [])
+
+    def test_mid_body_disconnect_hands_off_to_app(self):
+        half = len(COMPRESSED) // 2
+        scope = {"type": "http", "headers": [(b"x-body-compressed", b"zstd")]}
+        # First chunk has more_body=True, followed by receive() exhausted -> http.disconnect
+        seen, sent = _drive(scope, [(COMPRESSED[:half], True)])
+        self.assertEqual(seen["body"], b"")
+        self.assertEqual(sent, [])
 
     def test_body_chunks_are_not_concatenated_pairwise(self):
         # `buffer += chunk` recopies the whole buffer per chunk (quadratic in
