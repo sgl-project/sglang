@@ -3,6 +3,7 @@ from array import array
 from dataclasses import replace
 from unittest import mock
 
+from sglang.srt.environ import envs
 from sglang.srt.mem_cache.base_prefix_cache import (
     EvictParams,
     InitLoadBackParams,
@@ -1390,6 +1391,41 @@ class TestHiCacheChunkBoundaryBackup(UnifiedRadixCacheHiCacheFixtures, CustomTes
 
         self.assertIs(
             node_device_value(cache, boundary_node, ComponentType.MAMBA), state_before
+        )
+        self.assertEqual(
+            req_to_token_pool.mamba_allocator.available_size(), mamba_avail
+        )
+        cache.writing_check()
+        cache.sanity_check()
+
+    def test_untracked_finish_after_boundary_mamba_eviction_inserts_no_state(self):
+        cache, allocator, req_to_token_pool = build_fixture(self.cfg)
+        self._init_hicache(cache)
+        tokens = list(range(1, 1 + 3 * self.cfg.page_size))
+        mamba_avail = req_to_token_pool.mamba_allocator.available_size()
+
+        with envs.SGLANG_OPT_MAMBA_SKIP_DECODE_LOCK.override(True):
+            req, boundary_node = self._seed_chunk_boundary_prefix(
+                cache, allocator, req_to_token_pool, tokens
+            )
+            self.assertEqual(
+                node_device_lock_ref(cache, boundary_node, ComponentType.MAMBA), 0
+            )
+            result = cache.evict(EvictParams(mamba_num=1))
+            self.assertEqual(result.mamba_num_evicted, 1)
+            self.assertIsNone(
+                node_device_value(cache, boundary_node, ComponentType.MAMBA)
+            )
+            self.assertIsNotNone(
+                node_device_value(cache, boundary_node, ComponentType.FULL)
+            )
+
+            self._finish_with_one_token(
+                cache, allocator, req_to_token_pool, req, tokens
+            )
+
+        self.assertIsNone(
+            node_device_value(cache, boundary_node, ComponentType.MAMBA)
         )
         self.assertEqual(
             req_to_token_pool.mamba_allocator.available_size(), mamba_avail

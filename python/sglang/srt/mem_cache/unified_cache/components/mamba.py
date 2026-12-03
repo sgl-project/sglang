@@ -964,9 +964,16 @@ class MambaComponent(TreeComponent):
         cache_len = req.kv.mamba_last_track_seqlen
         if cache_len is None:
             # No new checkpoint in the final short chunk: re-touch the committed
-            # prefix so its deferred write-through runs. Its state already exists;
-            # cleanup must discard the request's untracked ping-pong slot.
-            cache_len = req.kv.cache_protected_len
+            # prefix only while its device state survives. Decode may leave it
+            # unlocked; an evicted state cannot use an untracked ping-pong slot.
+            cache_len = 0
+            if (
+                self.tree_core.get_component_device_value(
+                    req.last_node, self.component_type
+                )
+                is not None
+            ):
+                cache_len = req.kv.cache_protected_len
 
         if cache_len <= token_ids_len:
             return cache_len, keep_idx
