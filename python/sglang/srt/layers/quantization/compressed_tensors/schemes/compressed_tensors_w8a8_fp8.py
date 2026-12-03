@@ -302,6 +302,24 @@ class CompressedTensorsW8A8Fp8(CompressedTensorsLinearScheme):
                 input_scale=x[1],
                 bias=bias,
             )
+        if (
+            isinstance(x, tuple)
+            and _use_aiter
+            and self.strategy == QuantizationStrategy.CHANNEL
+        ):
+            # GLM's fused RMSNorm + FP8 quant (quant_format="fp8_per_token") emits
+            # per-token scales [M, 1], which apply_fp8_linear's pre-quantized path
+            # rejects; the aiter ptpc GEMM consumes them directly. Pass the whole
+            # tuple: its 3rd element, when present, is the output dtype hint (or
+            # DSA's bf16 payload, which the ptpc path ignores).
+            return apply_fp8_ptpc_linear(
+                input=x,
+                weight=layer.weight,
+                weight_scale=layer.weight_scale,
+                bias=bias,
+                use_per_token_if_dynamic=True,
+                compressed_tensor_quant=True,
+            )
         if isinstance(x, tuple):
             # Pre-quantized activation from a fused RMSNorm+FP8 quant kernel:
             # x = (fp8_input, per_tensor_input_scale[, orig_dtype]).

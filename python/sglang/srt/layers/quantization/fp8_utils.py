@@ -54,6 +54,7 @@ from sglang.srt.utils import (
     is_gfx1250_supported,
     is_hip,
     is_musa,
+    is_rdna_supported,
     is_xpu,
 )
 from sglang.srt.utils.common import torch_release
@@ -71,6 +72,7 @@ _is_xpu = is_xpu()
 _is_fp8_fnuz = is_fp8_fnuz()
 _is_gfx95_supported = is_gfx95_supported()
 _is_gfx1250_supported = is_gfx1250_supported()
+_is_rdna = is_rdna_supported()
 _is_musa = is_musa()
 
 # gfx1250 (RDNA4) cannot compile the AITER CK quant/GEMM kernels, and even when
@@ -3047,9 +3049,13 @@ def apply_fp8_linear(
     # This could change in the future.
     # We also don't pad when using torch.compile,
     # as it breaks with dynamic shapes.
+    # On RDNA, hipBLASLt is no faster at 17 rows than at M <= 16 (slightly slower
+    # at M = 1-2), so padding only adds work there.
     if pad_output is None:
-        pad_output = not cutlass_fp8_supported and not get_bool_env_var(
-            "SGLANG_ENABLE_TORCH_COMPILE"
+        pad_output = (
+            not cutlass_fp8_supported
+            and not _is_rdna
+            and not get_bool_env_var("SGLANG_ENABLE_TORCH_COMPILE")
         )
     output_padding = 17 if pad_output else None
 
@@ -3340,14 +3346,19 @@ def apply_fp8_ptpc_linear(
     compressed_tensor_quant: bool = False,
 ) -> torch.Tensor:
     """FP8 per-token per-channel linear. Only used with the aiter (ROCm) backend."""
-    # Handle pre-quantized (fp8_tensor, scale[, bf16]) tuple from fused RMSNorm+Quant.
-    # The optional 3rd element is the unquantized bf16 tensor kept for DSA; ignore it.
+    # Handle a pre-quantized (fp8_tensor, scale[, extra]) tuple from fused RMSNorm+Quant.
+    # A torch.dtype 3rd element is the output dtype; a tensor 3rd element is the
+    # unquantized bf16 input kept for DSA, which this GEMM ignores. Default: bf16.
     if isinstance(input, tuple):
         q_input, x_scale = input[0], input[1]
-        q_input = q_input.view(-1, q_input.shape[-1])
+        output_dtype = torch.bfloat16
+        if len(input) > 2 and isinstance(input[2], torch.dtype):
+            output_dtype = input[2]
+        # Keep the activation's leading shape: take it before flattening.
         output_shape = [*q_input.shape[:-1], weight.shape[0]]
+        q_input = q_input.view(-1, q_input.shape[-1])
         output = aiter.gemm_a8w8_bpreshuffle(
-            q_input, weight, x_scale, weight_scale, None, torch.bfloat16
+            q_input, weight, x_scale, weight_scale, None, output_dtype
         )
         if bias is not None:
             output = output + bias
