@@ -6,10 +6,15 @@ import pytest
 import torch
 from torch import nn
 
+from sglang.kernels.ops.sampling.topk import radix_topk
+from sglang.srt.layers.logits_processor import LogitsProcessorOutput
 from sglang.srt.models import dflash
-from sglang.srt.models.dflash import _radix_topk
 from sglang.srt.models.xpress import Qwen3XPressModel, XPressRefinerHead
-from sglang.srt.speculative.dflash_worker_v2 import _validate_xpress_lm_head
+from sglang.srt.speculative.dflash_worker_v2 import (
+    _validate_xpress_lm_head,
+    _XPressDraftSampler,
+)
+from sglang.srt.speculative.draft_worker_common import make_draft_sampler_capture_hook
 from sglang.test.ci.ci_register import register_cpu_ci, register_cuda_ci
 
 register_cpu_ci(est_time=10, suite="base-a-test-cpu")
@@ -74,6 +79,36 @@ def test_xpress_target_head_validation():
     target_head.quant_method = None
     with pytest.raises(ValueError, match="shape"):
         _validate_xpress_lm_head(nn.Linear(31, 64, bias=False), head, config)
+
+
+def test_xpress_draft_sampler_capture_hook():
+    head = _head("cpu")
+    expected = torch.arange(14).view(2, 7)
+    head.jacobi_refine_greedy = Mock(return_value=expected)
+    lm_head = nn.Linear(32, 64, bias=False)
+    draft_model = SimpleNamespace(
+        config=SimpleNamespace(vocab_size=61, hidden_size=32),
+        xpress_head=head,
+        num_jacobi_passes=6,
+    )
+    sampler = _XPressDraftSampler(
+        draft_model=draft_model, lm_head=lm_head, block_size=8, max_bs=3, device="cpu"
+    )
+    input_ids = torch.arange(16)
+    hidden = torch.randn(16, 32)
+    out = LogitsProcessorOutput(next_token_logits=None, hidden_states=hidden)
+    batch = SimpleNamespace(input_ids=input_ids, req_pool_indices=torch.tensor([1, 5]))
+
+    sampler.prepare_step(bs=2, sampling_info=None)
+    make_draft_sampler_capture_hook(sampler)(None, out, batch, input_ids.numel())
+
+    base, _, anchor, passes = head.jacobi_refine_greedy.call_args.args
+    assert base.shape == (2, 8, 61)
+    torch.testing.assert_close(anchor, input_ids[::8])
+    assert passes == 6
+    torch.testing.assert_close(sampler.out[:14], expected.flatten())
+    sampler(hidden, input_ids)
+    torch.testing.assert_close(sampler.out[:14], expected.flatten())
 
 
 def test_xpress_checkpoint_load_folds_mixer(monkeypatch):
@@ -159,7 +194,7 @@ def test_xpress_fused_jacobi_matches_reference(topc):
     anchor = torch.randint(0, 61, (2,), device="cuda")
     block = torch.cat([anchor[:, None], base[:, 1:].argmax(dim=-1)], dim=1)
     candidates = (
-        _radix_topk(base[:, 1:].reshape(-1, 61), topc)[1].view(2, 7, topc)
+        radix_topk(base[:, 1:].reshape(-1, 61), topc)[1].view(2, 7, topc)
         if topc
         else None
     )
