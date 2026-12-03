@@ -64,8 +64,9 @@ class DeviceType(str, Enum):
     MUSA = "musa"
     NPU = "npu"  # Ascend NPU (torch_npu / sgl_kernel_npu)
     CPU = "cpu"
+    XPU = "xpu"
     MLU = "mlu"
-    # TODO(RFC #29630): XPU / ... as backends land.
+    # TODO(RFC #29630): other devices as backends land.
 
 
 class PlatformInfo(msgspec.Struct, frozen=True):
@@ -138,6 +139,9 @@ class PlatformInfo(msgspec.Struct, frozen=True):
                     cuda_arch_major=major,
                     cuda_arch_minor=minor,
                 )
+            xpu = getattr(torch, "xpu", None)
+            if xpu is not None and xpu.is_available():
+                return cls(device_type="xpu")
         except Exception:
             pass
         return cls()
@@ -159,7 +163,8 @@ class CapabilityRequirement(msgspec.Struct, frozen=True):
     (``min_cuda_arch`` / ``max_cuda_arch`` apply only when ``device == CUDA``).
 
     The device-only cases are so common that they are exposed as class constants
-    (``CapabilityRequirement.CUDA`` / ``.HIP`` / ``.MUSA`` / ``.NPU`` / ``.CPU``);
+    (``CapabilityRequirement.CUDA`` / ``.HIP`` / ``.MUSA`` / ``.NPU`` / ``.XPU``
+    / ``.MLU`` / ``.CPU``);
     use :meth:`cuda` for an
     arch-bounded CUDA requirement (e.g. ``CapabilityRequirement.cuda(
     min_sm=(10, 0))`` for SM100+).
@@ -175,6 +180,7 @@ class CapabilityRequirement(msgspec.Struct, frozen=True):
     HIP: ClassVar[CapabilityRequirement]
     MUSA: ClassVar[CapabilityRequirement]
     NPU: ClassVar[CapabilityRequirement]
+    XPU: ClassVar[CapabilityRequirement]
     MLU: ClassVar[CapabilityRequirement]
     CPU: ClassVar[CapabilityRequirement]
 
@@ -203,6 +209,7 @@ CapabilityRequirement.CUDA = CapabilityRequirement(device=DeviceType.CUDA)
 CapabilityRequirement.HIP = CapabilityRequirement(device=DeviceType.HIP)
 CapabilityRequirement.MUSA = CapabilityRequirement(device=DeviceType.MUSA)
 CapabilityRequirement.NPU = CapabilityRequirement(device=DeviceType.NPU)
+CapabilityRequirement.XPU = CapabilityRequirement(device=DeviceType.XPU)
 CapabilityRequirement.MLU = CapabilityRequirement(device=DeviceType.MLU)
 CapabilityRequirement.CPU = CapabilityRequirement(device=DeviceType.CPU)
 
