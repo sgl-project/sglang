@@ -25,6 +25,7 @@ def _check_fused_jacobi_matches_reference(topc):
     )
     head.fold_from_raw_(torch.randn_like(head.mix_L) * 0.1)
     head.build_fused_buffers()
+    assert ("w2_t" in head._fused_buf) == (topc == 0)
     base = torch.randn(2, 8, 61, device="cuda", dtype=torch.bfloat16)
     hidden = torch.randn(2, 8, 32, device="cuda", dtype=torch.bfloat16)
     anchor = torch.randint(0, 61, (2,), device="cuda")
