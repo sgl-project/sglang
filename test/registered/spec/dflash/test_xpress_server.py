@@ -80,10 +80,13 @@ class TestXPressServer(CustomTestCase):
                 "16",
             ],
         )
-        for expected, actual in zip(reference, speculative):
-            self.assertEqual(len(expected["output_ids"]), 32)
-            self.assertEqual(actual["output_ids"], expected["output_ids"])
-            self.assertGreater(actual["meta_info"]["spec_verify_ct"], 0)
+        for prompt, expected, actual in zip(
+            prompts, reference, speculative, strict=True
+        ):
+            with self.subTest(prompt=prompt):
+                self.assertEqual(len(expected["output_ids"]), 32)
+                self.assertEqual(actual["output_ids"], expected["output_ids"])
+                self.assertGreater(actual["meta_info"]["spec_verify_ct"], 0)
         self.assertGreater(
             sum(out["meta_info"]["spec_num_correct_drafts"] for out in speculative),
             0,

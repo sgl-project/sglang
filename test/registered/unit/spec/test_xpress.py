@@ -30,7 +30,11 @@ def test_xpress_mixer_folds_training_residual():
     h = torch.randn(2, 8, 32)
     prev = torch.randint(0, 61, (2, 8))
     cache = head.hidden_cache(h)
-    x = head.in_proj(torch.cat([cache, head.w1(prev)], dim=-1))
+    # The reference projects the repeated mean separately at every position.
+    repeated_mean = h.mean(dim=1, keepdim=True).expand_as(h)
+    reference_cache = torch.cat([head.down_h(h), head.down_g(repeated_mean)], dim=-1)
+    torch.testing.assert_close(cache, reference_cache)
+    x = head.in_proj(torch.cat([reference_cache, head.w1(prev)], dim=-1))
     causal = raw.tril()
     mixed = x + torch.bmm(causal, x.permute(2, 1, 0)).permute(2, 1, 0)
     expected = head.w2(
@@ -82,7 +86,7 @@ def test_xpress_draft_sampler_capture_hook():
     head.jacobi_refine_greedy = Mock(return_value=expected)
     lm_head = nn.Linear(32, 64, bias=False)
     draft_model = SimpleNamespace(
-        config=SimpleNamespace(vocab_size=61, hidden_size=32),
+        config=SimpleNamespace(vocab_size=61, hidden_size=32, logit_scale=0.5),
         xpress_head=head,
         num_jacobi_passes=6,
     )
@@ -98,7 +102,8 @@ def test_xpress_draft_sampler_capture_hook():
     make_draft_sampler_capture_hook(sampler)(None, out, batch, input_ids.numel())
 
     base, _, anchor, passes = head.jacobi_refine_greedy.call_args.args
-    assert base.shape == (2, 8, 61)
+    expected_base = (lm_head(hidden)[:, :61] * 0.5).view(2, 8, 61)
+    torch.testing.assert_close(base, expected_base, atol=1e-6, rtol=1e-5)
     torch.testing.assert_close(anchor, input_ids[::8])
     assert passes == 6
     torch.testing.assert_close(sampler.out[:14], expected.flatten())
