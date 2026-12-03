@@ -15,6 +15,7 @@ import subprocess
 import sys
 import sysconfig
 import tempfile
+import time
 from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
@@ -327,22 +328,30 @@ def _source_files(workspace: Path) -> Iterator[Path]:
 
 
 def query_rust_toolchain(
-    workspace: Path, cache_dir: Path | None = None
+    workspace: Path,
+    cache_dir: Path | None = None,
+    timeout: float | None = None,
 ) -> dict[str, str]:
     """The cargo and rustc versions that key cached builds of ``workspace``.
 
     Queried under a cache lock: rustup may install the pinned toolchain on first
     use, and concurrent installs fail.
     """
+    deadline = None if timeout is None else time.monotonic() + timeout
     lock_path = _cache_root(cache_dir) / "locks" / "rust-toolchain.lock"
-    with _filesystem_lock(lock_path):
+    with _filesystem_lock(path=lock_path, deadline=deadline):
         return {
-            "cargo": _command_version("cargo", "--version", "--verbose", cwd=workspace),
-            "rustc": _command_version("rustc", "-vV", cwd=workspace),
+            "cargo": _command_version(
+                "cargo", "--version", "--verbose", cwd=workspace, deadline=deadline
+            ),
+            "rustc": _command_version("rustc", "-vV", cwd=workspace, deadline=deadline),
         }
 
 
-def _command_version(command: str, *arguments: str, cwd: Path) -> str:
+def _command_version(
+    command: str, *arguments: str, cwd: Path, deadline: float | None
+) -> str:
+    command_line = f"{command} {' '.join(arguments)}"
     try:
         result = subprocess.run(
             [command, *arguments],
@@ -350,7 +359,12 @@ def _command_version(command: str, *arguments: str, cwd: Path) -> str:
             capture_output=True,
             text=True,
             cwd=cwd,
+            timeout=None if deadline is None else max(0.0, deadline - time.monotonic()),
         )
+    except subprocess.TimeoutExpired as exc:
+        raise RuntimeError(
+            f"querying the Rust toolchain with `{command_line}` timed out"
+        ) from exc
     except (OSError, subprocess.CalledProcessError) as exc:
         stderr = (
             (exc.stderr or "").strip()
@@ -358,7 +372,7 @@ def _command_version(command: str, *arguments: str, cwd: Path) -> str:
             else ""
         )
         raise RuntimeError(
-            f"failed to query the Rust toolchain with `{command} {' '.join(arguments)}`"
+            f"failed to query the Rust toolchain with `{command_line}`"
             + (f": {stderr}" if stderr else "")
         ) from exc
     return result.stdout.strip()
@@ -398,10 +412,20 @@ def _cached_extension_path(
 
 
 @contextmanager
-def _filesystem_lock(path: Path) -> Iterator[None]:
+def _filesystem_lock(path: Path, deadline: float | None = None) -> Iterator[None]:
     path.parent.mkdir(parents=True, exist_ok=True)
     with path.open("a+b") as lock_file:
-        fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX)
+        if deadline is None:
+            fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX)
+        else:
+            while True:
+                try:
+                    fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    break
+                except BlockingIOError:
+                    if time.monotonic() >= deadline:
+                        raise RuntimeError(f"timed out waiting for {path}") from None
+                    time.sleep(0.1)
         try:
             yield
         finally:
