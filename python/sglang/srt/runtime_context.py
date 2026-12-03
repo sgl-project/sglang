@@ -585,16 +585,18 @@ class CaptureFlags(_FlagGroupBase):
 
 class MoeFlags(_FlagGroupBase):
     """MoE runtime flags, materialized by ``initialize_moe_config`` (scheduler
-    init, after distributed setup). ``a2a_backend`` / ``runner_backend`` /
-    ``disable_fp4_allgather`` are the ACTIVE values: the speculative contexts
-    in ``layers.moe.utils`` swap them around draft-model forwards. Values are
-    the parsed enums from ``layers.moe.utils``; ``None`` means "not
-    initialized yet" and the accessors fall back lazily.
+    init, after distributed setup). The backend fields are the process's
+    seeded choices, not the values layers read: each model's choices are
+    resolved from them into its ``MoeBackends`` (``moe_backends_from_flags``,
+    and ``draft_moe_backends`` for a draft) and selected through
+    ``get_model().moe_backends``; nothing swaps these fields. Values are the
+    parsed enums from ``layers.moe.utils``; ``None`` means "not initialized
+    yet" and ``moe_backends_from_flags`` falls back to the defaults.
     """
 
     a2a_backend: Any = None
     runner_backend: Any = None
-    # Whether the user passed runner_backend; swapped with it for the draft.
+    # Whether the user passed runner_backend.
     runner_backend_explicit: bool = False
     speculative_runner_backend: Any = None
     speculative_runner_backend_explicit: bool = False
@@ -607,10 +609,11 @@ class MoeFlags(_FlagGroupBase):
     tbo_token_distribution_threshold: float | None = None
     disable_fp4_allgather: bool | None = None
     quantization: str | None = None
-    # True while draft construction/backend scopes are active.
+    # Seeds MoeBackends.is_draft for the served model (False); a draft's
+    # entry carries its own value.
     in_speculative_scope: bool = False
-    # Draft construction/execution uses a separate one-sided A2A workspace from
-    # the target model's concurrently live CUDA graphs.
+    # Seeds MoeBackends.speculative_context (a draft's separate one-sided A2A
+    # workspace) for the served model; a draft's entry carries its own value.
     speculative_context: bool = False
 
 
