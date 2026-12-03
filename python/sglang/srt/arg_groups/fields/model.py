@@ -164,7 +164,8 @@ class Model(msgspec.Struct):
         Arg(
             help=(
                 "Training-free looped transformer (arXiv:2605.23872) as a JSON "
-                "object: iterate decoder layers [start, end) k times at inference. "
+                "object: iterate decoder layers [start, end) k times at inference, "
+                "on models whose decoder stack opts in (currently gpt-oss). "
                 'Example: \'{"start":12,"end":15,"k":2,"mode":"block",'
                 '"anchor_beta":0.35,"decode_mode":"full"}\'. mode is "block" '
                 '(the whole window per iteration) or "layer" (each layer k times); '
