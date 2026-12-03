@@ -22,7 +22,6 @@ from sglang.srt.layers.moe import get_moe_runner_backend
 from sglang.srt.layers.quantization.base_config import QuantizationConfig
 from sglang.srt.utils import (
     cpu_has_amx_support,
-    get_bool_env_var,
     get_device_sm,
     get_hip_version,
     is_cpu,
@@ -30,6 +29,7 @@ from sglang.srt.utils import (
     is_gfx95_supported,
     is_gfx1250_supported,
     is_hip,
+    is_mlu,
     is_musa,
     is_npu,
     is_nvidia_cublas_version_ge_12_9,
@@ -39,11 +39,12 @@ from sglang.srt.utils import (
 
 _is_hip = is_hip()
 _is_cuda = is_cuda()
+_is_mlu = is_mlu()
 _is_npu = is_npu()
 _is_musa = is_musa()
 _is_sail = is_sail()
 _is_fp8_fnuz = is_fp8_fnuz()
-_use_aiter = get_bool_env_var("SGLANG_USE_AITER") and _is_hip
+_use_aiter = envs.SGLANG_USE_AITER.get() and _is_hip
 _is_cpu_amx_available = cpu_has_amx_support()
 _is_cpu = is_cpu()
 _is_xpu = is_xpu()
@@ -82,14 +83,24 @@ def _is_block_scale_fp8(proj: torch.nn.Module) -> bool:
     """Return True if proj uses block-scale fp8 quantization.
 
     Per-channel fp8 has weight_scale shape [N, 1] (one scale per output row).
-    Block-scale fp8 has weight_scale shape [N, K/block_size] (multiple columns).
+    Block-scale fp8 has weight_scale shape [N, K/block_size] (multiple columns);
+    Fp8LinearMethod stores it as an fp32 weight_scale_inv instead, and only its
+    [128, 128] blocks match the fused kernels' 128-wide activation groups.
     The fused gfx95 kernels (fused_rms_fp8_group_quant, fused_flatten_fp8_group_quant)
     are only compatible with block-scale layouts — per-channel layers must fall
     through to the plain bf16 path instead.
     """
     if not hasattr(proj, "weight") or proj.weight.dtype != torch.float8_e4m3fn:
         return False
-    weight_scale = getattr(proj, "weight_scale", None)
+    weight_scale = getattr(proj, "weight_scale_inv", None)
+    if weight_scale is not None:
+        block_size = getattr(
+            getattr(proj, "quant_method", None), "weight_block_size", None
+        )
+        if weight_scale.dtype != torch.float32 or list(block_size or ()) != [128, 128]:
+            return False
+    if weight_scale is None:
+        weight_scale = getattr(proj, "weight_scale", None)
     if weight_scale is None or weight_scale.dim() != 2:
         return False
     return weight_scale.shape[-1] > 1
@@ -104,7 +115,7 @@ def awq_dequantize_func():
         - None if the current device is not supported.
     """
     if _is_cuda:
-        from sglang.kernel_api_logging import debug_kernel_api
+        from sglang.kernels.kernel_api_logging import debug_kernel_api
         from sglang.kernels.ops.quantization.awq_dequantize import awq_dequantize
 
         return debug_kernel_api(awq_dequantize, op_name="DeepseekCommon.awq_dequantize")
