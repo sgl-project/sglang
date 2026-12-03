@@ -7,7 +7,7 @@ from dataclasses import dataclass, replace
 from typing import Optional
 from unittest.mock import patch
 
-from PIL import Image
+from PIL import Image, PngImagePlugin
 
 from sglang.srt.environ import envs
 from sglang.srt.multimodal.cache import MultimodalPreprocessCache, snapshot_media
@@ -125,6 +125,83 @@ class TestMediaArtifactProcessor(CustomTestCase):
 
                 with media_budget():
                     artifacts = await processor.prepare_media_artifacts([first])
+                    self.assertEqual(artifacts[0].feature.size, (8, 8))
+
+        try:
+            asyncio.run(exercise())
+        finally:
+            processor.close()
+
+    def test_lazy_pil_is_admitted_before_snapshot(self):
+        buffer = io.BytesIO()
+        Image.new("RGB", (9, 9), "navy").save(buffer, format="PNG")
+        lazy_image = Image.open(io.BytesIO(buffer.getvalue()))
+        valid_buffer = io.BytesIO()
+        Image.new("RGB", (8, 8), "olive").save(valid_buffer, format="PNG")
+        valid_image = Image.open(io.BytesIO(valid_buffer.getvalue()))
+        processor = _Processor()
+
+        async def exercise():
+            with envs.SGLANG_IMAGE_DECODE_MAX_REQUEST_PIXELS.override(64):
+                with (
+                    media_budget(),
+                    patch.object(
+                        PngImagePlugin.PngImageFile,
+                        "copy",
+                        side_effect=AssertionError("copied before pixel admission"),
+                    ),
+                    patch.object(
+                        processor.mm_preprocess_cache,
+                        "lookup_or_claim_many",
+                        side_effect=AssertionError(
+                            "claimed work before pixel admission"
+                        ),
+                    ),
+                ):
+                    with self.assertRaisesRegex(ValueError, "request pixel budget"):
+                        await processor.prepare_media_artifacts([lazy_image])
+
+                with media_budget():
+                    artifacts = await processor.prepare_media_artifacts([valid_image])
+                    self.assertEqual(artifacts[0].feature.size, (8, 8))
+                with media_budget():
+                    cached = await processor.prepare_media_artifacts([valid_image])
+                    self.assertEqual(cached[0].feature.size, (8, 8))
+                self.assertEqual(len(processor.batches), 1)
+
+        try:
+            asyncio.run(exercise())
+        finally:
+            processor.close()
+
+    def test_lazy_pil_is_admitted_before_uncached_snapshot(self):
+        buffer = io.BytesIO()
+        Image.new("RGB", (9, 9), "navy").save(buffer, format="PNG")
+        lazy_image = Image.open(io.BytesIO(buffer.getvalue()))
+        valid_buffer = io.BytesIO()
+        Image.new("RGB", (8, 8), "olive").save(valid_buffer, format="PNG")
+        valid_image = Image.open(io.BytesIO(valid_buffer.getvalue()))
+        processor = _Processor()
+
+        async def exercise():
+            with envs.SGLANG_IMAGE_DECODE_MAX_REQUEST_PIXELS.override(64):
+                with (
+                    media_budget(),
+                    patch.object(
+                        PngImagePlugin.PngImageFile,
+                        "copy",
+                        side_effect=AssertionError("copied before pixel admission"),
+                    ),
+                ):
+                    with self.assertRaisesRegex(ValueError, "request pixel budget"):
+                        await processor.prepare_media_artifacts_without_cache(
+                            [lazy_image]
+                        )
+
+                with media_budget():
+                    artifacts = await processor.prepare_media_artifacts_without_cache(
+                        [valid_image]
+                    )
                     self.assertEqual(artifacts[0].feature.size, (8, 8))
 
         try:

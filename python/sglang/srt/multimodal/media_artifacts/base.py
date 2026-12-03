@@ -42,6 +42,7 @@ from sglang.srt.multimodal.cache import (
     snapshot_media,
 )
 from sglang.srt.multimodal.media_budget import (
+    admit_image_pixels,
     decoding_admitted_image_pixels,
     decoding_admitted_media,
     get_image_pixel_budget,
@@ -187,6 +188,9 @@ class MediaArtifactCacheMixin:
             raise NotImplementedError(
                 f"{modality.name.lower()} artifact identity requires a model adapter"
             )
+        if isinstance(source, Image.Image):
+            # Lazy PIL inputs can allocate their pixels during snapshot/copy.
+            admit_image_pixels(source.size)
         return snapshot_media(source)
 
     def _snapshot_media_with_image_size(
@@ -362,6 +366,7 @@ class MediaArtifactCacheMixin:
             else self.snapshot_media_source
         )
         image_sizes: dict[int, tuple[int, int]] = {}
+        admitted_image_indices: set[int] = set()
         snapshot_futures = {
             index: self.io_executor.submit(snapshot_source, media_data[index], modality)
             for index in load_indices
@@ -370,6 +375,8 @@ class MediaArtifactCacheMixin:
             snapshot = await asyncio.wrap_future(future)
             if pixel_budget is not None:
                 snapshot, image_size = snapshot
+                if isinstance(snapshot.data, Image.Image):
+                    admitted_image_indices.add(index)
                 if image_size is not None:
                     image_sizes[index] = image_size
             caller_hash = content_hashes[index]
@@ -400,11 +407,10 @@ class MediaArtifactCacheMixin:
             first_index_by_key.setdefault(key, index)
 
         # Each request pays before its misses can be shared with other requests.
-        admitted_image_indices: set[int] = set()
         if pixel_budget is not None:
             for index in first_index_by_key.values():
                 image_size = image_sizes.get(index)
-                if image_size is not None:
+                if image_size is not None and index not in admitted_image_indices:
                     pixel_budget.charge(image_size)
                     admitted_image_indices.add(index)
 

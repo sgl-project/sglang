@@ -6,6 +6,7 @@ from typing import Dict, List, Optional, Union
 
 import numpy as np
 import requests
+from PIL import Image
 from transformers.models.auto.processing_auto import (
     PROCESSOR_MAPPING_NAMES as HF_MAPPING_NAMES,
 )
@@ -20,11 +21,15 @@ from sglang.srt.models.llava import (
 )
 from sglang.srt.models.llavavid import LlavaVidForCausalLM
 from sglang.srt.models.mistral import Mistral3ForConditionalGeneration
-from sglang.srt.multimodal.media_budget import decoding_admitted_media
+from sglang.srt.multimodal.media_budget import (
+    admit_image_pixels,
+    decoding_admitted_media,
+)
 from sglang.srt.multimodal.media_io import (
     CLIENT_MEDIA_EXCEPTIONS,
     ImageData,
     get_image_bytes,
+    image_size_from_header,
     load_image,
 )
 from sglang.srt.multimodal.mm_utils import (
@@ -152,6 +157,12 @@ class LlavaImageProcessor(BaseMultimodalProcessor):
             timeout = int(os.environ.get("REQUEST_TIMEOUT", "10"))
             deadline = loop.time() + timeout
             try:
+                # Admit aggregate pixels in the parent before independent CPU
+                # processes receive a fresh request-local budget.
+                if isinstance(image_input, Image.Image):
+                    admit_image_pixels(image_input.size)
+                else:
+                    admit_image_pixels(image_size_from_header(image_input))
                 # ProcessPoolExecutor.submit() can itself block after a worker
                 # exits. Keep submission off the request event loop so the
                 # timeout can still replace the failed pool.

@@ -99,6 +99,12 @@ def get_image_pixel_budget(data: bytes | None = None) -> ImagePixelBudget | None
     return _new_image_pixel_budget()
 
 
+def admit_image_pixels(size: tuple[int, int]) -> None:
+    budget = get_image_pixel_budget()
+    if budget is not None:
+        budget.charge(size)
+
+
 @contextmanager
 def decoding_admitted_image_pixels(data: bytes):
     """Allow a prechecked immutable image to enter a shared cache fill."""
