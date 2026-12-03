@@ -430,3 +430,105 @@ sgl-eval run gsm8k \
 
 The venv must be activated again in each new shell (`source .venv-sgl-eval/bin/activate`); run `deactivate` to leave
 it. To remove the venv, delete the `.venv-sgl-eval` directory.
+
+## 11. `ImportError: libhccl.so: cannot open shared object file` when importing torch_npu
+
+### Error message
+
+```text highlight=9
+Traceback (most recent call last):
+  File "<stdin>", line 1, in <module>
+  File "/usr/local/lib/python3.10/dist-packages/torch_npu/__init__.py", line 34, in <module>
+    import torch_npu.npu
+  File "/usr/local/lib/python3.10/dist-packages/torch_npu/npu/__init__.py", line 154, in <module>
+    from torch_npu.utils import _should_print_warning
+  File "/usr/local/lib/python3.10/dist-packages/torch_npu/utils/__init__.py", line 4, in <module>
+    from torch_npu import _C
+ImportError: libhccl.so: cannot open shared object file: No such file or directory. Please check that the cann package is installed. Please run 'source set_env.sh' in the CANN installation path.
+```
+
+When `torch` is imported first and the NPU backend is auto-loaded, the same
+missing-library problem surfaces as:
+
+```text
+RuntimeError: Failed to load the backend extension: torch_npu. You can disable extension auto-loading with TORCH_DEVICE_BACKEND_AUTOLOAD=0.
+```
+
+### Cause
+
+`torch_npu` links against the CANN runtime libraries (`libhccl.so`,
+`libascendcl.so`, ...). These libraries are not on the linker search path
+until the CANN environment script is sourced. On images where several CANN
+versions are installed side by side (for example `cann-9.0.0` and
+`cann-9.2.1` under `/usr/local/Ascend/`), the real `set_env.sh` lives inside
+a nested version directory. Sourcing a wrong or partial script (such as the
+toolkit script instead of the CANN runtime script) leaves `LD_LIBRARY_PATH`
+without the CANN `lib64` directory, and the import fails even though CANN is
+installed.
+
+### Solution
+
+Source the `set_env.sh` of the CANN runtime that matches your `torch_npu`
+build, not just any script under `/usr/local/Ascend`:
+
+```bash highlight=2-3
+# Locate the actual library first, then source the matching environment script
+find /usr/local/Ascend -name libhccl.so 2>/dev/null
+source /usr/local/Ascend/cann-9.2.1/cann/set_env.sh
+```
+
+Verify that the import now works and the NPU is visible:
+
+```bash
+python3 -c "import torch, torch_npu; print(torch_npu.__version__, torch.npu.device_count())"
+```
+
+If several CANN versions are installed, make sure the sourced version matches
+the one `torch_npu` was built against; sourcing an older CANN than the runtime
+that compiled `torch_npu` can lead to version mixing errors later. For a
+permanent fix, add the `source` line to `~/.bashrc` or to the container
+entrypoint.
+
+Applies to CANN 9.x with TorchNPU 2.8 (verified on CANN 9.2.1, TorchNPU
+2.8.0.post4; triton-ascend and sgl-kernel-npu are not involved in this
+failure path).
+
+## 12. `Could NOT find Python3 (missing: Development.Module)` when building sgl-kernel-npu
+
+### Error message
+
+```text highlight=2-3
+-- Found Python3: /usr/bin/python3 (found version "3.10.12") found components: Interpreter
+CMake Error at /usr/share/cmake-3.22/Modules/FindPackageHandleStandardArgs.cmake:230 (message):
+  Could NOT find Python3 (missing: Python3_INCLUDE_DIRS Development
+  Development.Module Development.Embed) (found version "3.10.12")
+-- Configuring incomplete, errors occurred!
+FAIL: Command failed (1); see build/cann/configure.log
+```
+
+### Cause
+
+Building the wheel compiles host-side C++ extensions against the Python C
+API, which needs `Python.h` and the development libraries. The interpreter
+package alone does not ship them, so CMake finds the interpreter but fails
+the `Development` component lookup, and configuration aborts before any
+kernel is compiled.
+
+### Solution
+
+Install the development package matching the interpreter and re-run the
+build:
+
+```bash highlight=1,4
+apt-get install -y python3-dev        # Ubuntu/Debian; other distros have an equivalent
+ls /usr/include/python3.10/Python.h   # confirm the header now exists
+cd sgl-kernel-npu
+python3 setup.py --arch-version 2201 --ops all --artifact wheel
+# (2201 covers A2/A3; use 3510 for A5-class devices)
+```
+
+Verified on an Atlas 800T A3 container (Ubuntu 22.04, aarch64), Python 3.10.12, torch 2.8.0, TorchNPU
+2.8.0.post4, CANN 9.2.1 (triton-ascend not installed in this environment),
+sgl-kernel-npu main as of 2026-11-30. If you use a non-system Python (venv/conda), install the dev
+headers for that exact interpreter instead (a conda `python=3.11` ships its
+own headers, while the system `python3-dev` does not help a 3.11 venv).
