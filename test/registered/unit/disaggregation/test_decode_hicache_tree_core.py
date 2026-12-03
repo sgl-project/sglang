@@ -1,6 +1,7 @@
 """Unit tests for decode HiCache TreeCore interactions."""
 
 import unittest
+from array import array
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
@@ -11,7 +12,17 @@ from sglang.srt.disaggregation.decode_hicache_mixin import (
     DecodeHiCacheTransferMixin,
     DecodePrefixMatch,
 )
+from sglang.srt.managers.req_types import MultimodalDataItem, MultimodalInputs
+from sglang.srt.managers.schedule_batch import Req
 from sglang.srt.mem_cache.base_prefix_cache import CacheRequestHandle
+from sglang.srt.mem_cache.hybrid_cache.hybrid_cache_controller import (
+    HybridCacheController,
+)
+from sglang.srt.mem_cache.radix_cache import RadixKey
+from sglang.srt.mem_cache.unified_radix_cache import UnifiedRadixCache
+from sglang.srt.mem_cache.utils import get_storage_hash_str
+from sglang.srt.multimodal.modality import Modality
+from sglang.srt.sampling.sampling_params import SamplingParams
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
@@ -19,6 +30,68 @@ register_cpu_ci(est_time=12, suite="base-a-test-cpu")
 
 
 class TestDecodeHiCacheTreeCore(CustomTestCase):
+    def test_appended_image_uses_prefills_storage_pages_only_for_same_prefix(self):
+        page = 4
+
+        def request(colors, salt):
+            ids, items = array("q", [7] * page), []
+            for color in colors:
+                start = len(ids)
+                item = MultimodalDataItem(
+                    modality=Modality.IMAGE,
+                    feature=torch.tensor([color]),
+                    offsets=[(start, start + 7)],
+                )
+                item.set_pad_value()
+                ids.extend(item.padding_sequence(8))
+                ids.extend([8] * page)
+                items.append(item)
+            req = Req("mm", None, ids, SamplingParams(), cache_salt=salt)
+            req.extend_image_inputs(MultimodalInputs(mm_items=items))
+            return req
+
+        def storage_keys(req):
+            return get_storage_hash_str(
+                RadixKey.from_req(req, req.origin_input_ids), page_size=page
+            )
+
+        source = request([1], "team-a")
+        stored = set(storage_keys(source))
+
+        def batch_exists(keys, info):
+            return next((i for i, k in enumerate(keys) if k not in stored), len(keys))
+
+        cache = UnifiedRadixCache.__new__(UnifiedRadixCache)
+        cache.tree_core = SimpleNamespace(enable_storage=True, is_eagle=False)
+        cache.page_size = cache.prefetch_threshold = page
+        cache._all_reduce_attn_groups = Mock()
+        cache.prefix_device_indices = lambda req: torch.arange(page)
+        cache.hicache_storage_pass_prefix_keys = False
+        cache.is_backuped = lambda node: True
+        controller = HybridCacheController.__new__(HybridCacheController)
+        controller.page_size = page
+        controller.prefetch_rate_limited = lambda: False
+        controller.storage_backend = SimpleNamespace(batch_exists=batch_exists)
+        cache.cache_controller = controller
+        harness = SimpleNamespace(
+            tree_cache=cache, scheduler=SimpleNamespace(enable_decode_hicache=True)
+        )
+        match = SimpleNamespace(host_hit_length=0, last_device_node=1, last_host_node=1)
+        for colors, tenant, expected in (
+            ([1, 2], "team-a", len(source.origin_input_ids) - page),
+            ([2], "team-a", 0),
+            ([1, 2], "team-b", 0),
+        ):
+            with self.subTest(colors=colors, tenant=tenant):
+                decode = request(colors, tenant)
+                # The harness already owns one local page. Seed the next lookup
+                # from the decode request, not from a saved prefill request.
+                cache.get_last_hash_value = lambda node: storage_keys(decode)[0]
+                result = DecodeHiCachePreallocMixin._build_decode_prefix_match(
+                    harness, decode, match
+                )
+                self.assertEqual(result.l3_storage_hit_length, expected)
+
     def test_stale_prefetch_anchor_degrades_to_l2(self):
         tree_cache = SimpleNamespace(
             tree_core=SimpleNamespace(is_eagle=False),
