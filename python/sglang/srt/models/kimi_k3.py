@@ -4371,6 +4371,21 @@ class KimiK3LinearForCausalLM(nn.Module):
                 rank0_log("Precompiled the Kimi-K3 KDA prefill kernel.")
             break
 
+        if _is_gfx95:
+            from sglang.kernels.ops.rocm_k31_flydsl import (
+                k31_flydsl_available,
+                warmup_router_top16,
+                warmup_sparse_mla_decode,
+            )
+
+            if k31_flydsl_available():
+                dev = next(self.parameters()).device
+                rank0_log(
+                    "ROCm K3.1 FlyDSL warmup: "
+                    f"router={warmup_router_top16(dev)}, "
+                    f"sparse_mla={warmup_sparse_mla_decode(dev)}"
+                )
+
 
 class KimiK3ForConditionalGeneration(nn.Module):
     """K3 multimodal wrapper: MoonViT3d tower + KimiK3LinearForCausalLM."""

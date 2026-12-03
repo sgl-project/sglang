@@ -1304,6 +1304,10 @@ class Envs:
     # output columns ride along nearly free.
     SGLANG_ROCM_K3_FUSE_KDA_INPROJ = EnvBool(True)
     SGLANG_ROCM_K3_FUSE_KDA_INPROJ_MAX_TOKENS = EnvInt(256)
+    # gfx950 FlyDSL kernels for Kimi-K3.1 decode: the top-16 router (behind
+    # SGLANG_K3_RADIX4_TOPK) and the DCP-shard fp8_ds_mla sparse MLA.
+    SGLANG_ROCM_K3_FLYDSL_ROUTER = EnvBool(True)
+    SGLANG_ROCM_K3_FLYDSL_SPARSE_MLA_DECODE = EnvBool(True)
     # On gfx95x with SGLANG_USE_AITER=1, quantize the BF16 Qwen3.5/3.8 GDN
     # in_proj_qkvz and out_proj to MXFP4 after loading. 0 keeps them BF16.
     SGLANG_ROCM_GDN_ONLINE_MXFP4 = EnvBool(True)
