@@ -56,6 +56,12 @@ _SPECS: tuple[tuple[str, KernelBackend, str, frozenset], ...] = (
         _CUDA,
     ),
     (
+        "diffusion.sana_wm_bidirectional_short_conv",
+        KernelBackend.KDA,
+        "sglang.kernels.kda_kernels.sana_wm_temporal_k:sana_wm_bidirectional_short_conv",
+        _CUDA_SM10X,
+    ),
+    (
         "diffusion.depthwise_conv3x3_bias_glu",
         KernelBackend.KDA,
         "sglang.kernels.kda_kernels.sana_depthwise_glu_triton:fused_depthwise_conv3x3_bias_glu",
@@ -883,6 +889,7 @@ _EXPORTS: dict[str, str] = {
     # Activation-function fusions
     "fused_bias_glu": "activation.sana_conv_post_triton",
     "fused_bias_silu": "activation.sana_conv_post_triton",
+    "sana_wm_bidirectional_short_conv": "sglang.kernels.kda_kernels.sana_wm_temporal_k",
     "fused_depthwise_conv3x3_bias_glu": "sglang.kernels.kda_kernels.sana_depthwise_glu_triton",
     "fused_packed_silu_mul_bitexact": "activation.silu_mul_bitexact",
     "fused_silu_mul_bitexact": "activation.silu_mul_bitexact",

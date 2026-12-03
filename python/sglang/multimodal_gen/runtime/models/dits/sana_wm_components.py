@@ -28,7 +28,9 @@ _SANA_WM_GDN_REVERSE = BitExactFusionGate(
     "SANA-WM reverse GDN scan", per_signature=True
 )
 
-_SANA_WM_TEMPORAL_K = BitExactFusionGate("SANA-WM dense temporal K filter", per_signature=True)
+_SANA_WM_TEMPORAL_K = BitExactFusionGate(
+    "SANA-WM dense temporal K filter", per_signature=True
+)
 
 _SANA_WM_TRITON_GDN_DISABLED_REASON: Optional[str] = None
 _SANA_WM_TRITON_GDN_FALLBACK_LOGGED = False
@@ -2173,7 +2175,9 @@ class BidirectionalGDNUCPESinglePathLiteLA(nn.Module):
 
     # ------------------------------------------------------------------ #
 
-    def _dense_temporal_k(self, x, conv, HW):
+    def _dense_temporal_k(
+        self, x: torch.Tensor, conv: _ShortConvolution, HW: Tuple[int, int, int]
+    ) -> torch.Tensor:
         def reference():
             return self._temporal_short_conv(x, conv, HW, bidirectional=True)
 
@@ -2181,6 +2185,7 @@ class BidirectionalGDNUCPESinglePathLiteLA(nn.Module):
             not x.is_cuda
             or x.dtype != torch.bfloat16
             or x.stride(-1) != 1
+            or x.numel() == 0
             or type(conv) is not _ShortConvolution
             or conv.kernel_size != 4
             or conv.weight.dtype != x.dtype
@@ -2189,13 +2194,23 @@ class BidirectionalGDNUCPESinglePathLiteLA(nn.Module):
             or conv._forward_hooks
             or torch.is_grad_enabled()
             or torch.compiler.is_compiling()
-            or torch.cuda.get_device_capability(x.device) != (10, 0)
+            or torch.cuda.get_device_capability(x.device)[0] != 10
         ):
             return reference()
-        from sglang.kernels.kda_kernels.sana_wm_temporal_k import temporal_k
         return _SANA_WM_TEMPORAL_K.run(
-            lambda: temporal_k(x, conv.weight, HW), reference,
-            sig=(x.shape, x.stride(), x.device, HW, torch.backends.cudnn.enabled, torch.backends.cudnn.deterministic, torch.backends.cudnn.benchmark), logger=logger,
+            lambda: diffusion_ops.sana_wm_bidirectional_short_conv(x, conv.weight, HW),
+            reference,
+            sig=(
+                x.shape,
+                x.stride(),
+                x.device,
+                tuple(HW),
+                torch.backends.cudnn.enabled,
+                torch.backends.cudnn.deterministic,
+                torch.backends.cudnn.benchmark,
+                torch.backends.cudnn.allow_tf32,
+            ),
+            logger=logger,
         )
 
     def _get_cam_qkv_params(self) -> Tuple[torch.Tensor, torch.Tensor]:
