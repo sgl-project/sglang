@@ -70,6 +70,7 @@ def _make_cache_config(**overrides) -> CacheConfig:
         attn_cp_size=1,
         moe_dense_tp_size=None,
         moe_a2a_backend="none",
+        moe_runner_backend="triton",
         quant_method="",
         quant_config_hash="",
         dtype="torch.float16",
@@ -277,7 +278,10 @@ class TestDaemonProtocolVersion(CustomTestCase):
         )
         parallel = SimpleNamespace(**config.to_dict(), moe_ep_size=config.ep_size)
         execution = SimpleNamespace(
-            moe=SimpleNamespace(moe_a2a_backend=config.moe_a2a_backend)
+            moe=SimpleNamespace(
+                moe_a2a_backend=config.moe_a2a_backend,
+                moe_runner_backend=config.moe_runner_backend,
+            )
         )
         env_stamp = {
             "device_capability": config.device_capability,
