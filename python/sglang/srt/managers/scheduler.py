@@ -2464,14 +2464,15 @@ class Scheduler(
         pending_output_ids: Dict[Req, List[int]] = {}
         for prev_batch, prev_result in self.result_queue:
             mode = prev_batch.forward_mode
-            if not (mode.is_decode() or mode.is_extend()):
+            # A prefill-only batch wrote placeholder tokens, not output ids.
+            if prev_batch.is_prefill_only or not (mode.is_decode() or mode.is_extend()):
                 continue
             processor_rows = [
                 i
                 for i, req in enumerate(prev_batch.reqs)
                 if req.custom_logit_processor is not None and self.still_in_batch(req)
             ]
-            # Nothing for this verify: do not wait on its copy.
+            # Nothing for this sample: do not wait on its copy.
             if not processor_rows and not prev_batch.has_grammar:
                 continue
             output_ids = self.batch_result_processor.resolve_output_ids(

@@ -176,15 +176,18 @@ class TestPendingOutputIdsLeadUncommitted(CustomTestCase):
 
 
 class TestSamplingBarrier(CustomTestCase):
-    def test_the_barrier_merges_processor_runs_and_resolves_grammar_results(self):
+    def test_the_barrier_merges_processor_runs_and_skips_prefill_only_results(self):
         processor_req, left, plain = _Req(), _Req(), _Req()
         for req in (processor_req, left):
             req.custom_logit_processor = "p"
         plain.custom_logit_processor = None
 
-        def queued(mode, reqs, output_ids, has_grammar=False):
+        def queued(mode, reqs, output_ids, has_grammar=False, is_prefill_only=False):
             batch = SimpleNamespace(
-                forward_mode=mode, reqs=reqs, has_grammar=has_grammar
+                forward_mode=mode,
+                reqs=reqs,
+                has_grammar=has_grammar,
+                is_prefill_only=is_prefill_only,
             )
             return batch, output_ids
 
@@ -192,6 +195,13 @@ class TestSamplingBarrier(CustomTestCase):
             queued(ForwardMode.DECODE, [processor_req, left], [[1, 2], [5]]),
             queued(ForwardMode.DECODE, [plain], [[7]], has_grammar=True),
             queued(ForwardMode.EXTEND, [plain, processor_req], [[3], [9]]),
+            queued(
+                ForwardMode.EXTEND,
+                [processor_req],
+                [[0]],
+                has_grammar=True,
+                is_prefill_only=True,
+            ),
         ]
         computed = []
         scheduler = SimpleNamespace(

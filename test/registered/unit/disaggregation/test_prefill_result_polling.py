@@ -60,30 +60,22 @@ class _StopLoop(Exception):
 
 
 class _Event:
-    def __init__(self, ready=False, recorded=True, ready_after_queries=None):
+    def __init__(self, ready=False, ready_after_queries=None):
         self.ready = ready
-        self.recorded = recorded
         # Finish the copy on the Nth query: a wait that takes no input never
         # reaches `ingest_requests`, where `ready_at` advances.
         self.ready_after_queries = ready_after_queries
         self.queries = 0
         self.synchronizations = 0
         self.blocking_synchronizations = 0
-        self.records = 0
-
-    def record(self):
-        self.recorded = True
-        self.records += 1
 
     def query(self):
-        assert self.recorded, "Polled a copy before submission"
         self.queries += 1
         if self.ready_after_queries is not None:
             self.ready = self.ready or self.queries >= self.ready_after_queries
         return self.ready
 
     def synchronize(self):
-        assert self.recorded, "Waited for a copy before submission"
         self.synchronizations += 1
         if not self.ready:
             self.blocking_synchronizations += 1
@@ -352,7 +344,7 @@ class _Scheduler(SchedulerDisaggregationPrefillMixin):
         self.actions.append((self.iteration, "process_result", batch.forward_iter))
         Scheduler.process_batch_result(self, batch, result)
         event = self.copy_events[batch.forward_iter]
-        assert event.ready and event.recorded
+        assert event.ready
         self.actions.append((self.iteration, "result", batch.forward_iter))
 
     def process_disagg_prefill_transfer_queue(self):

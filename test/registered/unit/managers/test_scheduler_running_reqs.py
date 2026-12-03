@@ -33,7 +33,6 @@ from sglang.srt.managers.scheduler_components.request_list import (
     move,
 )
 from sglang.srt.managers.scheduler_components.state_check import CheckPhase
-from sglang.srt.managers.utils import GenerationBatchResult
 from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.sampling.sampling_batch_info import SamplingFacts
 from sglang.srt.sampling.sampling_params import SamplingParams
@@ -345,7 +344,7 @@ class TestRunningReqsHooks(CustomTestCase):
                 Scheduler.run_batch(s, batch)
             except _ForwardLaunched:
                 launched.append((rids, [r.inflight_steps > 1 for r in batch.reqs]))
-                return GenerationBatchResult()
+                return SimpleNamespace()
 
         def process_batch_result(batch, result):
             _finish(done)
