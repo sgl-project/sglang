@@ -326,7 +326,6 @@ class TestMixWithRunningOutOfPlace(unittest.TestCase):
             sampling_info=MagicMock(),
             return_logprob=False,
             forward_mode=ForwardMode.EXTEND,
-            enable_overlap=False,
             is_prefill_only=True,
             out_cache_loc=torch.arange(6, dtype=torch.int64),
             prefix_lens=[0, 0],

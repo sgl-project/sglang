@@ -206,7 +206,9 @@ class TestOutputRankHostCache(CustomTestCase):
             mock.patch.object(
                 re_mod,
                 "get_schedule",
-                return_value=SimpleNamespace(chunked_prefill_size=8),
+                return_value=SimpleNamespace(
+                    chunked_prefill_size=8, launches_before_result=False
+                ),
             ),
             mock.patch.object(
                 re_mod, "get_moe_a2a_backend", return_value=MoeA2ABackend(backend)
