@@ -61,6 +61,9 @@ class ModelExecutionConfig(msgspec.Struct, frozen=True, kw_only=True):
     moe_backends: Optional[MoeBackends] = None
     # The model's shared-expert layout, decided under those MoE choices.
     shared_experts: Optional[SharedExpertsConfig] = None
+    # The quantization method the model is built with. Every rank reads it for
+    # every role, including a draft built on one pipeline stage only.
+    quantization: Optional[str] = None
 
 
 def resolve_model_execution_configs(
@@ -130,6 +133,7 @@ def _with_moe_and_layout(
         entry,
         moe_backends=moe_backends,
         shared_experts=resolve_role_shared_experts(role, model_config, moe_backends),
+        quantization=model_config.quantization,
     )
 
 
