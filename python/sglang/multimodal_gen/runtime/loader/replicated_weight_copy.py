@@ -17,7 +17,6 @@ from sglang.multimodal_gen import envs
 from sglang.multimodal_gen.runtime.disaggregation.roles import RoleType
 from sglang.multimodal_gen.runtime.distributed import get_world_group
 from sglang.multimodal_gen.runtime.distributed.utils import all_gather_single
-from sglang.multimodal_gen.runtime.platforms import current_platform
 from sglang.multimodal_gen.runtime.server_args import ServerArgs
 
 # below this a tensor is copied by every rank itself: the collective's fixed
@@ -36,7 +35,7 @@ def replicated_load_group(
     """
     if (
         not envs.SGLANG_DIFFUSION_REPLICATED_WEIGHT_COPY
-        or device.type != current_platform.device_type
+        or device.type not in ("cuda", "musa")
         or server_args.nnodes != 1
         or server_args.disagg_role != RoleType.MONOLITHIC
         or not dist.is_initialized()
