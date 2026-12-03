@@ -1,7 +1,27 @@
 """PD adapters for NPU token KV and replicated indexer state."""
 
 from sglang.srt.disaggregation.base.conn import StateType
-from sglang.srt.disaggregation.utils import remap_draft_layer_ids
+from sglang.srt.disaggregation.utils import (
+    remap_draft_layer_ids,
+    resolve_dcp_dst_entry_indices,
+)
+
+
+def get_npu_dcp_dst_item_lens(manager, decode_kv_args):
+    """Align NPU per-entry page widths with the prefill's KV buffer order."""
+    dst_item_lens = decode_kv_args.dst_kv_item_lens
+    if manager.kv_args.kv_layer_ids or decode_kv_args.dst_kv_layer_ids:
+        dst_indices = resolve_dcp_dst_entry_indices(
+            manager.kv_args.kv_layer_ids,
+            decode_kv_args.dst_kv_layer_ids,
+            len(manager.kv_args.kv_item_lens),
+            len(dst_item_lens),
+        )
+        return [dst_item_lens[j] for j in dst_indices]
+    _, dst_item_lens, _ = manager.get_mla_kv_ptrs_with_pp(
+        manager.kv_args.kv_item_lens, dst_item_lens
+    )
+    return dst_item_lens
 
 
 def register_npu_indexer_state(add, pool, draft_pool, total_kv_layers):

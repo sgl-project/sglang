@@ -185,7 +185,7 @@ class TestNpuIndependentIndexerState(CustomTestCase):
                         [(src + 2 * width, dst + 5 * width, width)],
                     )
 
-    def _register(self, mgr, info):
+    def _register(self, mgr, info, *, device="npu"):
         mgr._stopped = False
         mgr._worker_threads = []
         mgr.server_socket = None
@@ -199,6 +199,10 @@ class TestNpuIndependentIndexerState(CustomTestCase):
             patch(
                 "sglang.srt.disaggregation.mooncake.conn.KVArgsRegisterInfo.from_zmq",
                 return_value=info,
+            ),
+            patch(
+                "sglang.srt.disaggregation.mooncake.conn.get_device",
+                return_value=SimpleNamespace(device=device),
             ),
             patch("sglang.srt.disaggregation.mooncake.conn.threading.Thread") as thread,
         ):
@@ -262,7 +266,7 @@ class TestNpuIndependentIndexerState(CustomTestCase):
                     2, include_draft=True
                 )
 
-    def test_gpu_registration_preserves_positional_and_collapsed_draft_layouts(self):
+    def test_npu_registration_preserves_positional_and_collapsed_draft_layouts(self):
         mgr = object.__new__(MooncakeKVManager)
         mgr.kv_args = SimpleNamespace(
             kv_item_lens=[32, 32],
@@ -292,6 +296,55 @@ class TestNpuIndependentIndexerState(CustomTestCase):
                 self._register(mgr, info)
                 self.assertEqual(info.dcp_token_item_lens, [8, 8])
                 self.assertIs(mgr._publish_peer_registration.call_args.args[1], info)
+
+    def test_gpu_registration_keeps_legacy_page_widths(self):
+        mgr = object.__new__(MooncakeKVManager)
+        mgr.kv_args = SimpleNamespace(
+            kv_item_lens=[32, 32],
+            kv_layer_ids=[],
+            num_draft_entries=1,
+            page_size=4,
+        )
+        mgr.dcp_size, mgr.dcp_rank = 1, 0
+        mgr.is_mla_backend = True
+        mgr._init_dcp_pack_buffers_once = Mock()
+        mgr._publish_peer_registration = Mock(return_value=None)
+        cases = (
+            ([], [], [32, 32, 64], False),
+            ([], [], [32, 16, 8], False),
+            ([1, 3], [0, 1, 3], [32, 16, 8], False),
+            ([1, 3], [0, 1, 3], [32, 32, 32], True),
+            ([1, 3], [0, 1, 3], [], False),
+        )
+        for src_ids, dst_ids, widths, collapsed in cases:
+            with self.subTest(layer_ids=src_ids, widths=widths, collapsed=collapsed):
+                mgr.kv_args.kv_layer_ids = src_ids
+                info = SimpleNamespace(
+                    dst_dcp_size=2,
+                    dst_dcp_rank=0,
+                    dst_kv_item_len=32,
+                    dst_kv_item_lens=widths,
+                    dst_kv_layer_ids=dst_ids,
+                    dst_draft_rows_dcp_collapsed=collapsed,
+                )
+                with (
+                    patch.object(
+                        mgr,
+                        "prepare_dcp_token_item_lens",
+                        wraps=mgr.prepare_dcp_token_item_lens,
+                    ) as prepare,
+                    patch.object(mgr, "get_mla_kv_ptrs_with_pp") as pair_entries,
+                    patch(
+                        "sglang.srt.hardware_backend.npu.disaggregation.get_npu_dcp_dst_item_lens"
+                    ) as npu_widths,
+                ):
+                    self._register(mgr, info, device="cuda")
+                prepare.assert_called_once_with(
+                    [32, None], 2, draft_rows_collapsed=collapsed
+                )
+                pair_entries.assert_not_called()
+                npu_widths.assert_not_called()
+                self.assertEqual(info.dcp_token_item_lens, [8, 8])
 
 
 if __name__ == "__main__":
