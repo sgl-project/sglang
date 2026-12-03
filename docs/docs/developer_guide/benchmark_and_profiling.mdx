@@ -172,7 +172,7 @@ python -m sglang.benchmark.offline_throughput --model-path meta-llama/Llama-3.1-
 
 When the server is running (e.g., processing a decoding request), you can start live profiling immediately by sending a profile request to the server.
 
-You can do this by running `python3 -m sglang.profiler`. For example:
+You can do this by running `python3 -m sglang.profiler`. It calls the `/start_profile` admin endpoint, so the server must be launched with `SGLANG_ADMIN_API_KEY` set (or `--admin-api-key`), and `sglang.profiler` and `sglang.test.send_one --profile` read the same key from `SGLANG_ADMIN_API_KEY` (or `--admin-api-key`). For example:
 
 ```text Output
 # Terminal 1: Send a generation request
