@@ -30,6 +30,7 @@ import torch
 from torch import nn
 from transformers import PretrainedConfig
 
+from sglang.srt.layers.dp_attention import is_dp_attention_enabled
 from sglang.srt.layers.layernorm import RMSNorm
 from sglang.srt.layers.linear import ReplicatedLinear
 from sglang.srt.layers.logits_processor import LogitsProcessor
@@ -78,9 +79,13 @@ class NemotronShortcutMTPLayer(nn.Module):
         hidden_states: torch.Tensor,
         forward_batch: ForwardBatch,
     ) -> torch.Tensor:
-        x, _ = self.eh_proj(
-            torch.cat((self.enorm(input_embeds), self.hnorm(hidden_states)), dim=-1)
-        )
+        if input_embeds.shape[0] > 0:
+            x, _ = self.eh_proj(
+                torch.cat((self.enorm(input_embeds), self.hnorm(hidden_states)), dim=-1)
+            )
+        else:
+            x = input_embeds
+        # An idle attention-DP rank still runs the block to join the MoE token gather.
         x = self.block(x, forward_batch)
         return self.final_layernorm(x)
 
@@ -105,6 +110,8 @@ class NemotronShortcutForCausalLMMTP(nn.Module):
         self.embed_tokens = VocabParallelEmbedding(
             text_config.vocab_size,
             text_config.hidden_size,
+            # Must match the target's layout: set_embed_and_head shares its weight.
+            use_attn_tp_group=is_dp_attention_enabled(),
             prefix=add_prefix("model.language_model.embed_tokens", prefix),
         )
         self.mtp = NemotronShortcutMTPLayer(
@@ -137,9 +144,9 @@ class NemotronShortcutForCausalLMMTP(nn.Module):
                 input_ids,
             )
             input_embeds = self.embed_tokens(input_ids)
-        hidden_states = forward_batch.spec_info.hidden_states
-        if input_embeds.shape[0] > 0:
-            hidden_states = self.mtp(input_embeds, hidden_states, forward_batch)
+        hidden_states = self.mtp(
+            input_embeds, forward_batch.spec_info.hidden_states, forward_batch
+        )
         return self.logits_processor(
             input_ids, hidden_states, self.lm_head, forward_batch
         )
