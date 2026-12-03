@@ -209,6 +209,87 @@ def _ragged_verify_window_kernel(
         mask=mask,
         other=0,
     )
+    verify_id = tl.where(within == 0, anchor.to(tl.int64), draft.to(tl.int64))
+    tl.store(positions_ptr + offs, tl.where(valid, prefix + within, 0), mask=mask)
+    tl.store(
+        cache_loc_ptr + offs, tl.where(valid, cache_loc.to(tl.int64), 0), mask=mask
+    )
+    tl.store(verify_ids_ptr + offs, tl.where(valid, verify_id, 0), mask=mask)
+    tl.store(
+        window_index_ptr + offs,
+        tl.where(valid, safe_req.to(tl.int64) * width + within, -1),
+        mask=mask,
+    )
+
+
+@triton.jit(
+    do_not_specialize=[
+        "req_to_token_stride",
+        "draft_block_ids_stride",
+        "draft_tokens_stride",
+        "num_rows",
+        "bs",
+        "n",
+        "width",
+    ]
+)
+def _ragged_verify_window_kernel_npu(
+    verify_lens_ptr,
+    prefix_lens_ptr,
+    req_pool_indices_ptr,
+    req_to_token_ptr,
+    req_to_token_stride,
+    draft_block_ids_ptr,
+    draft_block_ids_stride,
+    draft_tokens_ptr,
+    draft_tokens_stride,
+    positions_ptr,
+    cache_loc_ptr,
+    verify_ids_ptr,
+    window_index_ptr,
+    num_rows,
+    bs,
+    n,
+    width,
+    BLOCK_T: tl.constexpr,
+    BLOCK_BS: tl.constexpr,
+):
+    offs = tl.program_id(0) * BLOCK_T + tl.arange(0, BLOCK_T)
+    mask = offs < n
+    req = tl.zeros([BLOCK_T], dtype=tl.int32)
+    start = tl.zeros([BLOCK_T], dtype=tl.int32)
+    total = 0
+    for row0 in range(0, num_rows, BLOCK_BS):
+        rows = row0 + tl.arange(0, BLOCK_BS)
+        lens = tl.load(verify_lens_ptr + rows, mask=rows < num_rows, other=0)
+        lens = lens.to(tl.int32)
+        incl = total + tl.cumsum(lens, axis=0)
+        before = incl[None, :] <= offs[:, None]
+        req += tl.sum(before.to(tl.int32), axis=1)
+        start += tl.sum(tl.where(before, lens[None, :], 0), axis=1)
+        total += tl.sum(lens, axis=0)
+    valid = mask & (offs < total)
+    safe_req = tl.minimum(req, bs - 1)
+    within = tl.where(valid, offs - start, 0)
+    prefix = tl.load(prefix_lens_ptr + safe_req, mask=mask, other=0).to(tl.int64)
+    pool_row = tl.load(req_pool_indices_ptr + safe_req, mask=mask, other=0).to(tl.int64)
+    cache_loc = tl.load(
+        req_to_token_ptr + pool_row * req_to_token_stride + prefix + within,
+        mask=valid,
+        other=0,
+    )
+    anchor = tl.load(
+        draft_block_ids_ptr + safe_req.to(tl.int64) * draft_block_ids_stride,
+        mask=mask,
+        other=0,
+    )
+    draft = tl.load(
+        draft_tokens_ptr
+        + safe_req.to(tl.int64) * draft_tokens_stride
+        + tl.maximum(within - 1, 0),
+        mask=mask,
+        other=0,
+    )
     # Avoid i1/i8 predicate mismatch when selecting int64 tokens.
     is_anchor = (within == 0).to(tl.int64)
     verify_id = is_anchor * anchor.to(tl.int64) + (1 - is_anchor) * draft.to(tl.int64)
@@ -244,7 +325,10 @@ def build_ragged_verify_window_triton(
     verify_cache_loc = torch.empty_like(positions)
     verify_ids = torch.empty_like(positions)
     window_index = torch.empty_like(positions)
-    _ragged_verify_window_kernel[(triton.cdiv(padded_total, 32),)](
+    kernel = (
+        _ragged_verify_window_kernel_npu if _is_npu else _ragged_verify_window_kernel
+    )
+    kernel[(triton.cdiv(padded_total, 32),)](
         verify_lens,
         batch.seq_lens,
         batch.req_pool_indices,
