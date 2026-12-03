@@ -1266,7 +1266,7 @@ class DSparkWorkerV2(BaseSpecWorker):
                 simulate_bonus_sampling_info=simulate_bonus_sampling_info,
             )
             and simulate_bonus_sampling_info is None
-            and not verify.facts.edits_logits
+            and not facts.edits_logits
             # These read the full logits after the accept.
             and not batch.return_logprob
             and sampling_info.sampling_mask_batch_indices is None

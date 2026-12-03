@@ -539,15 +539,14 @@ class LogitsMetadata:
 def gathered_shards_to_float32(
     logits: torch.Tensor, out: Optional[torch.Tensor] = None
 ) -> torch.Tensor:
-    """[rows, num_shards, shard_width] vocab shards to float32 [rows, vocab],
-    in one pass."""
+    """The permuted all-gather view [rows, num_shards, shard_width] of vocab
+    shards to float32 [rows, vocab], in one pass."""
     rows, num_shards, shard_width = logits.shape
     if out is None:
         out = torch.empty(
             (rows, num_shards * shard_width), dtype=torch.float32, device=logits.device
         )
-    out.view(rows, num_shards, shard_width).copy_(logits)
-    return out
+    return gathered_softcap_logits(logits.permute(1, 0, 2), None, out)
 
 
 @functools.cache

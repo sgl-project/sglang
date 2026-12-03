@@ -184,6 +184,12 @@ class TargetVerifyExecutor:
             else None
         )
         self._simulated_bonus_seed: Optional[int] = None
+        # No accept sync site: rank 0's accept is not broadcast, so nothing splits.
+        if accept_split_group is not None and not (
+            tp_sync.enabled(SpecTpSyncSite.DSPARK_ACCEPT_GREEDY)
+            or tp_sync.enabled(SpecTpSyncSite.DSPARK_ACCEPT_SAMPLE)
+        ):
+            accept_split_group = None
         self._accept_split_group = accept_split_group
         # With no in-graph epilogue reading them, target verify leaves the logits
         # as vocab shards and the split accept exchanges only the rows it reads.
@@ -1465,8 +1471,8 @@ def accept_draft_tokens_tp_split(
     sampling_info.top_ps = sampling_info.top_ps[rows]
     sampling_info.top_ks = sampling_info.top_ks[rows]
     sampling_info.min_ps = sampling_info.min_ps[rows]
-    if sampling_info.sampling_seed is not None:
-        sampling_info.sampling_seed = sampling_info.sampling_seed[rows]
+    if sampling_info.sampling_seeds is not None:
+        sampling_info.sampling_seeds = sampling_info.sampling_seeds[rows]
     corrected_logits = draft_block.corrected_logits
     if target_logits_are_shards:
         target_logits = _exchange_vocab_shards(
