@@ -39,9 +39,7 @@ from sglang.test.test_utils import (
     popen_launch_server,
 )
 
-TEST_MODEL = os.environ.get(
-    "NIXL_EP_TEST_MODEL", DEFAULT_MLA_FP8_MODEL_NAME_FOR_TEST
-)
+TEST_MODEL = os.environ.get("NIXL_EP_TEST_MODEL", DEFAULT_MLA_FP8_MODEL_NAME_FOR_TEST)
 os.environ.setdefault("SGLANG_NIXL_EP_NUM_MAX_DISPATCH_TOKENS_PER_RANK", "1024")
 
 ib_devices = get_rdma_devices_args()

@@ -19,9 +19,7 @@ from sglang.test.test_utils import (
     popen_launch_server,
 )
 
-TEST_MODEL = os.environ.get(
-    "NIXL_EP_TEST_MODEL", DEFAULT_MLA_FP8_MODEL_NAME_FOR_TEST
-)
+TEST_MODEL = os.environ.get("NIXL_EP_TEST_MODEL", DEFAULT_MLA_FP8_MODEL_NAME_FOR_TEST)
 os.environ.setdefault("SGLANG_NIXL_EP_NUM_MAX_DISPATCH_TOKENS_PER_RANK", "1024")
 
 ib_devices = get_rdma_devices_args()
@@ -63,6 +61,8 @@ class _EPTestBase(CustomTestCase):
 
     @classmethod
     def setUpClass(cls):
+        if cls is _EPTestBase:
+            raise unittest.SkipTest("Base class is not a test configuration")
         cls.model = TEST_MODEL
         cls.base_url = DEFAULT_URL_FOR_TEST
         cls.process = popen_launch_server(
@@ -104,9 +104,6 @@ class TestNixlEPDPAttn(_EPTestBase):
     server_args = [*NIXL_COMMON, *DP_ATTN]
 
 
-@unittest.skipIf(
-    is_in_ci(), "Skip NIXL Elastic EP backend in CI; retain pure NIXL coverage."
-)
 class TestNixlEPElasticEP(_EPTestBase):
     server_args = [*NIXL_COMMON, *DP_ATTN, *ELASTIC_NIXL]
 
@@ -127,7 +124,7 @@ class TestNixlMoeMooncakeElasticEP(_EPTestBase):
     def test_gsm8k_fault_1(self):
         subprocess.run(
             ["pkill", "-f", self.pkill_process_1],
-            check=False,
+            check=True,
         )
         # Bootstrap one forward on a survivor so the controller learns the
         # post-fault active-rank mask before dispatching concurrent requests.
