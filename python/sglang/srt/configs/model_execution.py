@@ -16,7 +16,6 @@ from types import MappingProxyType
 from typing import TYPE_CHECKING, Mapping, Optional
 
 import msgspec
-import torch
 
 from sglang.srt.layers.attention.linear.selection import (
     LinearAttnLaunch,
@@ -63,22 +62,50 @@ def resolve_model_execution_configs(
     """
     launch = LinearAttnLaunch.from_published()
     platform = LinearAttnPlatformFacts.probe()
+    state_config = _recurrent_state_config(model_configs)
     return MappingProxyType(
         {
-            role: _resolve_one(model_config, launch=launch, platform=platform)
+            role: _resolve_one(
+                model_config,
+                state_config=state_config.get(role, model_config),
+                launch=launch,
+                platform=platform,
+            )
             for role, model_config in model_configs.items()
         }
     )
 
 
+def _recurrent_state_config(
+    model_configs: Mapping[ModelRole, ModelConfig],
+) -> Mapping[ModelRole, ModelConfig]:
+    """The config whose recurrent state each role's runner binds.
+
+    A draft binds the target's recurrent state: a static draft shares the
+    target's allocator and a unified plan carries the target's state, so the
+    state's dtype is the target's even when the draft's checkpoint declares
+    another one (a full-attention MTP draft's GDN metadata describes state it
+    never uses). A target without recurrent state leaves a draft its own.
+    """
+    from sglang.srt.configs.hybrid_arch import mambaish_config
+
+    target = model_configs.get(ModelRole.TARGET)
+    if target is None or mambaish_config(target) is None:
+        return {}
+    return {role: target for role in model_configs}
+
+
 def _resolve_one(
     model_config: ModelConfig,
     *,
+    state_config: ModelConfig,
     launch: LinearAttnLaunch,
     platform: LinearAttnPlatformFacts,
 ) -> ModelExecutionConfig:
+    from sglang.srt.configs.hybrid_arch import linear_state_dtype
+
     facts = linear_attn_model_facts(
-        model_config, state_dtype_of=lambda: linear_attn_state_dtype(model_config)
+        model_config, state_dtype_of=lambda: linear_state_dtype(state_config)
     )
     if facts is None:
         return ModelExecutionConfig()
@@ -87,13 +114,6 @@ def _resolve_one(
     )
     log_linear_attn_backends(backends)
     return ModelExecutionConfig(linear_attn_backends=backends, linear_attn_facts=facts)
-
-
-def linear_attn_state_dtype(model_config: ModelConfig) -> torch.dtype:
-    """The SSM state dtype the model's state pool is built with."""
-    from sglang.srt.configs.hybrid_arch import mambaish_config
-
-    return mambaish_config(model_config).mamba2_cache_params.dtype.temporal
 
 
 def roles_with_models(spec_algorithm: SpeculativeAlgorithm) -> tuple[ModelRole, ...]:

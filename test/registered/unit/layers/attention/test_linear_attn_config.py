@@ -132,6 +132,10 @@ class TestModelExecutionConfigs(CustomTestCase):
                 side_effect=lambda model_config, state_dtype_of: model_config.facts,
             ),
             patch.object(LinearAttnPlatformFacts, "probe", return_value=sm100),
+            patch(
+                "sglang.srt.configs.model_execution._recurrent_state_config",
+                return_value={},
+            ),
         ):
             table = resolve_model_execution_configs(
                 {

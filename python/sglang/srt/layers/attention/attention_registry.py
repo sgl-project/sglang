@@ -61,12 +61,9 @@ def register_oot_linear_attention_backend(backend_class_name, factory, platform_
 
 
 def _check_runner_linear_attn_facts(runner) -> None:
-    """Fail unless this runner's model and state pool are the ones its role's
-    linear-attention kernels were resolved for."""
-    from sglang.srt.configs.model_execution import (
-        linear_attn_state_dtype,
-        model_execution_config,
-    )
+    """Fail unless this runner's model, and the recurrent state it binds, are
+    the ones its role's linear-attention kernels were resolved for."""
+    from sglang.srt.configs.model_execution import model_execution_config
     from sglang.srt.layers.attention.linear.selection import (
         LinearAttnFamily,
         linear_attn_model_facts,
@@ -81,23 +78,33 @@ def _check_runner_linear_attn_facts(runner) -> None:
             f"No linear-attention kernel choice was resolved for the {role} "
             "model before its runner was built."
         )
-    facts = linear_attn_model_facts(
-        runner.model_config,
-        state_dtype_of=lambda: linear_attn_state_dtype(runner.model_config),
-    )
-    if facts != entry.linear_attn_facts:
-        raise RuntimeError(
-            f"The {role} runner's model ({facts}) differs from the one its "
-            f"linear-attention kernels were resolved for ({entry.linear_attn_facts})."
-        )
-    if facts.family is LinearAttnFamily.GDN and is_cuda():
+    resolved = entry.linear_attn_facts
+
+    def bound_state_dtype():
+        # The state this runner's GDN kernels read: a draft's is the target's.
+        if not is_cuda():
+            return resolved.state_dtype
         part = runner.token_to_kv_pool.layer_router.part_view(STATE_PART)
-        pool_dtype = part.mamba_cache.temporal.dtype
-        if pool_dtype != facts.state_dtype:
-            raise RuntimeError(
-                f"The {role} runner's SSM state pool holds {pool_dtype}, but its "
-                f"config describes {facts.state_dtype}."
-            )
+        return part.mamba_cache.temporal.dtype
+
+    facts = linear_attn_model_facts(
+        runner.model_config, state_dtype_of=bound_state_dtype
+    )
+    if facts == resolved:
+        return
+    if (
+        facts.family is LinearAttnFamily.GDN
+        and resolved.family is LinearAttnFamily.GDN
+        and facts.state_dtype != resolved.state_dtype
+    ):
+        raise RuntimeError(
+            f"The {role} runner's SSM state pool holds {facts.state_dtype}, but "
+            f"its linear-attention kernels were resolved for {resolved.state_dtype}."
+        )
+    raise RuntimeError(
+        f"The {role} runner's model ({facts}) differs from the one its "
+        f"linear-attention kernels were resolved for ({resolved})."
+    )
 
 
 def _create_linear_attention_backend(runner, fallback):
