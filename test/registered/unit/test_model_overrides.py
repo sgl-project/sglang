@@ -1062,5 +1062,54 @@ class TestSm100DefaultAttnBackendHeadDims(CustomTestCase):
         self.assertEqual(self._default(_sm100_head_dim_model_config(192, 128)), "fa4")
 
 
+class TestHopperDefaultMlaBackendFp8Kv(CustomTestCase):
+    """Hopper MLA leaves fa3, which casts the whole FP8 latent pool to BF16
+    every forward, for triton when the KV cache is fp8_e4m3."""
+
+    def _default(self, kv_cache_dtype, **overrides):
+        fields = dict(
+            kv_cache_dtype=kv_cache_dtype,
+            enable_prefill_cp=False,
+            prefill_attention_backend=None,
+            decode_attention_backend=None,
+        )
+        fields.update(overrides)
+        server_args = SimpleNamespace(**fields)
+        with override_platform(
+            is_sail=False,
+            is_hopper_with_cuda_12_3=True,
+            is_sm100=False,
+            is_hip=False,
+            has_flashinfer=True,
+        ):
+            return base_module.get_default_attn_backend(
+                server_args,
+                use_mla_backend=True,
+                model_config=SimpleNamespace(
+                    hf_config=SimpleNamespace(architectures=["DeepseekV2ForCausalLM"])
+                ),
+            )
+
+    def test_fp8_e4m3_kv_uses_triton(self):
+        self.assertEqual(self._default("fp8_e4m3"), "triton")
+
+    def test_other_kv_dtypes_keep_fa3(self):
+        # fp8_e5m2 still returns fa3 here; _attention_backend_fa3_fp8_fallback
+        # moves it to triton later in launch resolution.
+        for kv_cache_dtype in ("auto", "bf16", "fp8_e5m2"):
+            with self.subTest(kv_cache_dtype=kv_cache_dtype):
+                self.assertEqual(self._default(kv_cache_dtype), "fa3")
+
+    def test_prefill_cp_keeps_fa3(self):
+        self.assertEqual(self._default("fp8_e4m3", enable_prefill_cp=True), "fa3")
+
+    def test_one_phase_backend_keeps_fa3(self):
+        for field in ("prefill_attention_backend", "decode_attention_backend"):
+            with self.subTest(field=field):
+                self.assertEqual(
+                    self._default("fp8_e4m3", **{field: "flashmla"}), "fa3"
+                )
+
+
 if __name__ == "__main__":
     unittest.main()
