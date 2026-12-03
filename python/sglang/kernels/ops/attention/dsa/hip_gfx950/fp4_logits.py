@@ -1,7 +1,7 @@
 """Top-2048 + page-table transform of the FP4 DSA indexer's paged MQA logits
-(gfx950), in two launches (or one mapping launch when row_cap <= 2048):
+(gfx950), in three launches (or one mapping launch when row_cap <= 2048):
 fp4_mqa_logits.cuh scores the keys and bins the scores, then topk_transform.cuh
-selects from that histogram in one scatter+last-arriver refine launch.
+runs k_scatter and k_refine (splitting crowded bins pre-scan with no spin wait).
 
 The logits are bit-identical to AITER FlyDSL's pa_mqa_logits_fp4_rowgroup, and
 the selection follows topk_from_logits (topk.py): rows up to 2048 long emit

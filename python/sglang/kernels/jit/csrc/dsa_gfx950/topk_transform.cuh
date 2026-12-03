@@ -75,7 +75,20 @@ static_assert(RANK_CAP <= BS, "the parallel rank needs a thread per candidate");
 constexpr uint32_t RC_STRIDE = 32u;
 constexpr uint32_t RC_WIN = 0u;   // winners emitted so far
 constexpr uint32_t RC_CAND = 1u;  // candidates appended so far
-constexpr uint32_t RC_ARR = 4u;  // arrivals: the last block refines and resets
+constexpr uint32_t RC_ARR = 4u;   // a split row's arrivals: the last one refines
+constexpr uint32_t RC_DEP = 5u;   // blocks done reading a row's counters: the last resets
+// A threshold bin over REF_CAP keys would leave the refinement streaming them
+// from global in one block, hundreds of us on clustered rows.  k_scatter only
+// counts such a row's bin on the keys' next SUB_BITS bits and records the bin;
+// k_refine scans it on the finer threshold those counts give.
+constexpr uint32_t SUB_BITS = 4u;
+constexpr uint32_t SUB_BINS = 1u << SUB_BITS;
+constexpr uint32_t SUB_SHIFT = LOW_BITS - SUB_BITS;
+static_assert(LOW_BITS >= SUB_BITS, "the sub-bins split the threshold bin's low key bits");
+constexpr uint32_t RC_THR = 6u;    // a split row's threshold bin + 1, else 0
+constexpr uint32_t RC_ABOVE = 7u;  // a split row's keys above that bin
+constexpr uint32_t RC_SUB = 16u;   // SUB_BINS counts, one 64-byte line
+static_assert(RC_SUB % 16u == 0u && RC_SUB + SUB_BINS <= RC_STRIDE, "the sub-bins must fit the row's counters");
 constexpr uint32_t SINGLE_BLOCK_MAX_CAP = 8192u;
 
 // PTMODE 2 stages a window of the page table in LDS.  A block's slice is
@@ -1064,12 +1077,11 @@ struct SlotOf {
   }
 };
 
-// Single-launch selection from ghist: every block finds the threshold and
-// scatters its slice, then arrives via a non-spinning agent acquire-release
-// handshake; the last arriving block resets ghist + cursor and refines the
-// threshold bin.  No block ever spins waiting for another block.
+// K2a: threshold from ghist, then scatter winners + candidates (or count
+// SUB_BITS sub-bins when thr_count > REF_CAP so clustered rows never stream
+// tens of thousands of candidates in one block).  No spin barrier.
 template <int PTMODE>
-__global__ __launch_bounds__(BS) void k_scatter_refine(
+__global__ __launch_bounds__(BS) void k_scatter(
     const float* __restrict__ logits,
     const int32_t* __restrict__ row_ends,
     const int32_t* __restrict__ page_table,
@@ -1086,7 +1098,6 @@ __global__ __launch_bounds__(BS) void k_scatter_refine(
     uint32_t cap,
     uint32_t G,
     uint32_t hcopies) {
-  // Flat histogram, then scatter staging, then refinement keys/slots.
   __shared__ union {
     uint32_t hist[HIST_BINS];
     struct {
@@ -1094,17 +1105,13 @@ __global__ __launch_bounds__(BS) void k_scatter_refine(
       int32_t cidx[STAGE];
       float cval[STAGE];
     } stage;
-    struct {
-      uint32_t key[REF_CAP];
-      int32_t slot[REF_CAP];
-    } ref;
   } s_pool;
-  __shared__ uint32_t s_radix[RADIX];
   __shared__ uint32_t s_grp[NWAVE];
-  __shared__ uint32_t s_thr, s_above, s_emit, s_last, s_nraw;
+  __shared__ uint32_t s_thr, s_above;
   __shared__ uint32_t s_wcnt, s_ccnt;
   __shared__ int32_t s_wbase, s_cbase;
   __shared__ int32_t s_pt[PTMODE == 2 ? PT_WIN : 1];
+  __shared__ uint32_t s_sub[SUB_BINS];
   uint32_t* const s_hist = s_pool.hist;
 
   const uint32_t row = blockIdx.y;
@@ -1171,11 +1178,35 @@ __global__ __launch_bounds__(BS) void k_scatter_refine(
   }
   __syncthreads();
 
+  uint32_t thr_count = th.count;
   if (need_flat) {
     find_thr<HIST_BINS>(s_hist, s_grp, TOPK, &s_thr, &s_above);
+    thr_count = s_hist[s_thr];
     __syncthreads();
   }
   const uint32_t thr = need_flat ? s_thr : th.bin;
+
+  if (thr_count > REF_CAP) {
+    for (uint32_t i = tx; i < SUB_BINS; i += BS) {
+      s_sub[i] = 0u;
+    }
+    __syncthreads();
+    scan_slice(in, sl, [&](float v, uint32_t) {
+      const uint32_t k = order_key16(v);
+      if ((k >> LOW_BITS) == thr) {
+        atomicAdd(&s_sub[(k >> SUB_SHIFT) & (SUB_BINS - 1u)], 1u);
+      }
+    });
+    __syncthreads();
+    if (tx < SUB_BINS && s_sub[tx] != 0u) {
+      atomicAdd((uint32_t*)&rc[RC_SUB + tx], s_sub[tx]);
+    }
+    if (g == 0u && tx == 0u) {
+      rc[RC_THR] = (int32_t)(thr + 1u);
+      rc[RC_ABOVE] = (int32_t)(need_flat ? s_above : th.above);
+    }
+    return;
+  }
 
   int32_t* __restrict__ ci = cand_idx + (size_t)row * cap;
   float* __restrict__ cv = cand_val + (size_t)row * cap;
@@ -1184,6 +1215,152 @@ __global__ __launch_bounds__(BS) void k_scatter_refine(
       sl,
       LOW_BITS,
       thr,
+      SlotOf<PTMODE>{s_pt, pt, pt_base, page_bits, page_mask},
+      rc,
+      o,
+      ci,
+      cv,
+      cap,
+      s_pool.stage.wbuf,
+      s_pool.stage.cidx,
+      s_pool.stage.cval,
+      &s_wcnt,
+      &s_ccnt,
+      &s_wbase,
+      &s_cbase);
+}
+
+// K2b: parallel exact rank / refinement for scattered rows, or fine SUB_BITS
+// scatter + last-arriver refinement for crowded rows; resets ghist & cursor.
+template <int PTMODE>
+__global__ __launch_bounds__(BS) void k_refine(
+    const float* __restrict__ logits,
+    const int32_t* __restrict__ row_ends,
+    const int32_t* __restrict__ page_table,
+    int32_t* __restrict__ out,
+    uint32_t* __restrict__ ghist,
+    int32_t* __restrict__ cursor,
+    int32_t* __restrict__ cand_idx,
+    float* __restrict__ cand_val,
+    int64_t lg_stride,
+    int64_t pt_stride,
+    uint32_t row_cap,
+    uint32_t page_bits,
+    uint32_t page_mask,
+    uint32_t cap,
+    uint32_t G,
+    uint32_t hcopies) {
+  __shared__ union {
+    struct {
+      int32_t wbuf[STAGE];
+      int32_t cidx[STAGE];
+      float cval[STAGE];
+    } stage;
+    struct {
+      uint32_t key[REF_CAP];
+      int32_t slot[REF_CAP];
+    } ref;
+  } s_pool;
+  __shared__ uint32_t s_radix[RADIX];
+  __shared__ uint32_t s_grp[NWAVE];
+  __shared__ uint32_t s_thr, s_above, s_emit, s_last, s_nraw;
+  __shared__ uint32_t s_wcnt, s_ccnt;
+  __shared__ int32_t s_wbase, s_cbase;
+  __shared__ int32_t s_pt[PTMODE == 2 ? PT_WIN : 1];
+
+  const uint32_t row = blockIdx.y;
+  const uint32_t g = blockIdx.x;
+  const uint32_t tx = threadIdx.x;
+  const uint32_t row_len = row_len_of(row_ends[row], row_cap);
+  if (row_len <= TOPK) {
+    return;
+  }
+  int32_t* __restrict__ rc = cursor + (size_t)row * RC_STRIDE;
+  int32_t* __restrict__ o = out + (size_t)row * TOPK;
+  int32_t* __restrict__ ci = cand_idx + (size_t)row * cap;
+  float* __restrict__ cv = cand_val + (size_t)row * cap;
+  const uint32_t split_flag = (uint32_t)rc[RC_THR];
+
+  static_assert(GH_STRIDE % 4u == 0u, "vectorised reset needs 4 | stride");
+  uint4* __restrict__ ghw4 = (uint4*)(ghist + (size_t)row * GH_STRIDE * hcopies);
+  for (uint32_t i = g * BS + tx; i < GH_STRIDE * hcopies / 4u; i += G * BS) {
+    ghw4[i] = make_uint4(0u, 0u, 0u, 0u);
+  }
+
+  if (split_flag == 0u) {
+    const int32_t pre_slot = ci[tx];
+    const float pre_val = cv[tx];
+    if (tx == 0) {
+      s_above = (uint32_t)__hip_atomic_load(&rc[RC_WIN], __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+      s_nraw = (uint32_t)__hip_atomic_load(&rc[RC_CAND], __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+    }
+    __syncthreads();
+    const uint32_t above = s_above;
+    const uint32_t nraw = s_nraw;
+    if (tx == 0) {
+      agent_release_fence();
+      const uint32_t d =
+          __hip_atomic_fetch_add((uint32_t*)&rc[RC_DEP], 1u, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+      if (d + 1u == G) {
+        __hip_atomic_store(&rc[RC_WIN], 0, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+        __hip_atomic_store(&rc[RC_CAND], 0, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+        __hip_atomic_store(&rc[RC_DEP], 0, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+      }
+    }
+    const uint32_t n = nraw > cap ? cap : nraw;
+    const uint32_t remain = above < TOPK ? TOPK - above : 0u;
+    if (!(n <= RANK_CAP && remain != 0u && n > remain) && g != 0u) {
+      return;
+    }
+    refine_row<true>(
+        row,
+        above,
+        nraw,
+        cap,
+        cand_idx,
+        cand_val,
+        o,
+        s_radix,
+        s_grp,
+        s_pool.ref.key,
+        s_pool.ref.slot,
+        &s_thr,
+        &s_above,
+        &s_emit,
+        pre_slot,
+        pre_val,
+        g,
+        G);
+    return;
+  }
+
+  const Slice sl = slice_of(row_len, g, G);
+  const int32_t* __restrict__ pt = page_table + (int64_t)row * pt_stride;
+  const uint32_t pt_base = (PTMODE == 2) ? (sl.start >> page_bits) : 0u;
+  if constexpr (PTMODE == 2) {
+    stage_pt_window(s_pt, pt, sl, pt_base, page_bits);
+  }
+  const uint32_t lane = tx & (WAVE - 1u);
+  const uint32_t c = lane < SUB_BINS ? (uint32_t)rc[RC_SUB + lane] : 0u;
+  const uint32_t s = wave_suffix_sum(c);
+  uint32_t sn = __shfl_down(s, 1, WAVE);
+  if (lane == WAVE - 1u) {
+    sn = 0u;
+  }
+  const uint32_t want = TOPK - (uint32_t)rc[RC_ABOVE];
+  const uint64_t b = __ballot(s >= want && sn < want);
+  const uint32_t sub_thr = b ? (uint32_t)(__ffsll((unsigned long long)b) - 1) : 0u;
+  if (tx == 0) {
+    s_wcnt = 0;
+    s_ccnt = 0;
+  }
+  __syncthreads();
+
+  scatter_slice(
+      logits + (int64_t)row * lg_stride,
+      sl,
+      SUB_SHIFT,
+      ((split_flag - 1u) << SUB_BITS) | sub_thr,
       SlotOf<PTMODE>{s_pt, pt, pt_base, page_bits, page_mask},
       rc,
       o,
@@ -1222,12 +1399,12 @@ __global__ __launch_bounds__(BS) void k_scatter_refine(
     rc[RC_WIN] = 0;
     rc[RC_CAND] = 0;
     rc[RC_ARR] = 0;
-  }
-  static_assert(GH_STRIDE % 4u == 0u, "vectorised reset needs 4 | stride");
-  uint4* const gh4 = reinterpret_cast<uint4*>(ghist + (size_t)row * GH_STRIDE * hcopies);
-  const uint32_t gh_n4 = (GH_STRIDE * hcopies) >> 2;
-  for (uint32_t i = tx; i < gh_n4; i += BS) {
-    gh4[i] = make_uint4(0u, 0u, 0u, 0u);
+    rc[RC_THR] = 0;
+    rc[RC_ABOVE] = 0;
+    int4* const sub4 = reinterpret_cast<int4*>(rc + RC_SUB);
+    for (uint32_t i = 0; i < SUB_BINS / 4u; ++i) {
+      sub4[i] = make_int4(0, 0, 0, 0);
+    }
   }
   __syncthreads();
   const uint32_t above = s_above;
@@ -1410,7 +1587,8 @@ struct ScatterLaunch {
       static_cast<fp32_t*>(cand_val.data_ptr()), s.lg_stride, s.pt_stride, s.row_cap, s.page_bits, s.page_mask, s.cap, \
       s.G, s.hcopies
 
-/// The selection from the row histograms in ghist: one launch (k_scatter_refine).
+/// The selection from the row histograms in ghist: k_map_short for <=2048,
+/// otherwise k_scatter + k_refine (with SUB_BITS splitting for crowded bins).
 inline void launch_select(
     const ScatterLaunch& s,
     const tvm::ffi::TensorView logits,
@@ -1443,9 +1621,11 @@ inline void launch_select(
     return;
   }
   if (s.use_pt_window) {
-    hipLaunchKernelGGL((impl::k_scatter_refine<2>), SGL_DSA_SCATTER_ARGS);
+    hipLaunchKernelGGL((impl::k_scatter<2>), SGL_DSA_SCATTER_ARGS);
+    hipLaunchKernelGGL((impl::k_refine<2>), SGL_DSA_SCATTER_ARGS);
   } else {
-    hipLaunchKernelGGL((impl::k_scatter_refine<0>), SGL_DSA_SCATTER_ARGS);
+    hipLaunchKernelGGL((impl::k_scatter<0>), SGL_DSA_SCATTER_ARGS);
+    hipLaunchKernelGGL((impl::k_refine<0>), SGL_DSA_SCATTER_ARGS);
   }
 }
 

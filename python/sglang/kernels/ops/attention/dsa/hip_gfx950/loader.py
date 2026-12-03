@@ -25,7 +25,7 @@ LOGITS_HIST_BITS = 12  # must match logits_hist_m<8, 12> and topk_transform.cuh
 LOGITS_BLOCKS_PER_ROW = 48
 TOPK_G = 64
 # fp4_mqa_logits.cuh's histogram, and the topk_transform.cuh build that reads it
-FP4_LOGITS_HIST_BITS = 9
+FP4_LOGITS_HIST_BITS = 10
 
 
 def require_gfx950() -> None:

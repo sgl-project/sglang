@@ -154,7 +154,6 @@ __global__ __launch_bounds__(WARPS * 64) void fp4_logits_hist(
   static_assert(GRP >= 1 && GRP <= 64 && (GRP & (GRP - 1)) == 0, "a coarse bin's owners share one wave");
   static_assert(RW * NBIN * 4 <= 160 * 1024, "the rows' histograms must fit LDS");
   alignas(16) __shared__ unsigned int s_hist[RW][NBIN];
-  alignas(16) __shared__ float s_w[RW][HEADS];
 
   const int seq = blockIdx.y;
   const int lane = threadIdx.x & 63;
@@ -188,20 +187,20 @@ __global__ __launch_bounds__(WARPS * 64) void fp4_logits_hist(
   // row past the sequence reads its first row; a row of len 0 is never stored.
   i32x4 qa[RW][2];
   int qsd[RW];
+  f32x4 w[RW][2];
 #pragma unroll
   for (int r = 0; r < RW; ++r) {
     const int row = first + (r < count ? r : 0);
 #pragma unroll
     for (int mi = 0; mi < 2; ++mi) {
       qa[r][mi] = *(const i32x4*)(q + ((size_t)row * HEADS + mi * 16 + c) * HEAD_BYTES + g * 16);
+      const f32x4 wr = *(const f32x4*)(wgt + (size_t)row * HEADS + mi * 16 + g * 4);
+#pragma unroll
+      for (int e = 0; e < 4; ++e) {
+        w[r][mi][e] = wr[e] * 0.5f;
+      }
     }
     qsd[r] = *(const int*)(qs + (size_t)row * QS_ROW_BYTES + g * 64 + c * 4);
-  }
-  for (int i = threadIdx.x; i < RW * HEADS; i += NTH) {
-    const int r = i / HEADS;
-    const int h = i % HEADS;
-    const int row = first + (r < count ? r : 0);
-    s_w[r][h] = wgt[(size_t)row * HEADS + h] * 0.5f;
   }
 
   __syncthreads();
@@ -219,8 +218,6 @@ __global__ __launch_bounds__(WARPS * 64) void fp4_logits_hist(
 #pragma unroll
     for (int r = 0; r < RW; ++r) {
       if (len[r] == 0) continue;
-      const f32x4 w0 = *reinterpret_cast<const f32x4*>(&s_w[r][g * 4]);
-      const f32x4 w1 = *reinterpret_cast<const f32x4*>(&s_w[r][16 + g * 4]);
       float tile[4];
 #pragma unroll
       for (int t = 0; t < 4; ++t) {
@@ -243,7 +240,7 @@ __global__ __launch_bounds__(WARPS * 64) void fp4_logits_hist(
             a1 = mfma_e2m1<1, 3>(qa[r][1], cur.b[3], qsd[r], cur.s);
             break;
         }
-        tile[t] = fold_heads(a0, a1, w0, w1);
+        tile[t] = fold_heads(a0, a1, w[r][0], w[r][1]);
       }
       // lanes 0-31 hold tile 0 (1), lanes 32-63 tile 2 (3); then group g tile g
       const float lo = swap32_sum(tile[0], tile[2]);
