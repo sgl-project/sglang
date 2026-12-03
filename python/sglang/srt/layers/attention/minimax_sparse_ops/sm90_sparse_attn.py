@@ -155,6 +155,6 @@ class Sm90Fp8PrefillWorkspace:
             max_seqlen_k=max_seqlen_k,
             num_sms=self._num_sms,
         )
-        if plan is None or any(n > cap for n, cap in zip(plan.numels, self._caps)):
+        if any(n > cap for n, cap in zip(plan.numels, self._caps)):
             return None
         return plan

@@ -25,10 +25,13 @@ Launch chain (every dispatch choice comes from the batch metadata):
      >= 1024 blocks use a separate ``_union_kernel`` pass). On the dense path each
      program also widens a slice of K / V into the dense fp16 buffers.
   1 + 2 are skipped when every row has <= 16 blocks (trivial selection).
-  3. Attention: ``_attn_tma_kernel`` over the dense position-indexed fp16 K / V
-     (TMA tiles), after ``_widen_kernel`` for a trivial selection.
-Batches with too few tiles or too much widening per tile for the dense path have
-no plan (``union_tile_fp8_plan`` returns None): the caller keeps the generic kernels.
+  3. Attention, one of
+       dense      (enough tiles, bounded widening): ``_attn_tma_kernel`` over the
+                  dense position-indexed fp16 K / V (TMA tiles), or for a trivial
+                  selection after ``_widen_kernel``;
+       in-register ``_attn_kernel`` (e4m3 -> fp16 by bit moves), with the trivial
+                  selection folded in, and split over the union walk with
+                  ``_merge_kernel`` when there are fewer tiles than SMs.
 Attention tiles (G tokens of one request) are numbered ragged: request b owns tile ids
 [off_b, off_b + cdiv(extend_b, G)) with off_b the tiles of the requests before it, so
 the tile buffers and the tile grids (one program per tile id) scale with the batch's
@@ -36,7 +39,7 @@ total extend tokens, never requests x the longest extend: a reservation of
 ``max_tokens`` tiles holds every batch of at most ``max_tokens`` tokens. Every
 launch after the first uses programmatic dependent launch where the architecture
 supports it. Scratch (``UnionTileFp8Scratch``: scores, unions,
-dense K / V, the all-zero select bitmaps) is caller-owned
+dense K / V, split partials, the all-zero select bitmaps) is caller-owned
 and passed as fixed views, so a call slices nothing; ``union_tile_fp8_plan`` gives
 each call's sizes, ``union_tile_fp8_capacity`` a reservation's. The zero
 buffer must start all-zero and every call restores it. Launches go through a
@@ -61,7 +64,9 @@ from triton.tools.tensor_descriptor import TensorDescriptor
 
 from sglang.kernels.jit.utils import is_arch_support_pdl
 from sglang.kernels.ops.attention.minimax_sparse.prefill._union_tile_fp8_sm90_kernels import (
+    _attn_kernel,
     _attn_tma_kernel,
+    _merge_kernel,
     _score_kernel,
     _select_row_kernel,
     _union_kernel,
@@ -94,12 +99,15 @@ SEL_ROW_CFG = {
     "union_warps": 4,
     "min_widen_rows": 16,
 }
+ATTN_CFG = {"SUBK": 128, "NUM_STAGES": 2, "num_warps": 4}
+ATTN_SPLIT = {"TARGET_PROGS": 264, "MAX_SPLIT": 8}  # split walks below one tile per SM
 DENSE_CFG = {"BT": 64, "widen_warps": 4, "SUBK": 64, "NUM_STAGES": 3, "num_warps": 4}
 SCORE_WAVE_FILL = 0.9  # one request: fewest query groups filling >= 90% of a wave
 DENSE_MIN_WAVES = 0.5  # dense when >= half a wave of tiles at one CTA per SM
 DENSE_MAX_ROWS_PER_TILE = 256  # ... and <= this many widened K / V rows per tile
 DENSE_WIDEN_PER_TOKEN = 4  # ... or (short prefix) <= 4 widened rows per extend token
 DENSE_MAX_TOKENS = 1 << 18  # B * max_seqlen_k bound of the dense fp16 K / V buffers
+_PART_ROW = G * NUM_Q_HEADS * (HEAD_DIM + 2)  # fp32 (acc, m, l) partial of one tile
 SCRATCH_DTYPES = (
     torch.float32,  # score: [T, nblk rounded up to 16] index block scores
     torch.int32,  # uid: [tiles, UCAP] union block ids
@@ -108,6 +116,7 @@ SCRATCH_DTYPES = (
     torch.int32,  # select_zero: [tiles, NB + 1] all-zero select bitmaps + counters
     torch.float16,  # dense_k: [B * nblk * 128, 128] dense widened K
     torch.float16,  # dense_v
+    torch.float32,  # part: split (acc, m, l) partials
     torch.int32,  # tile_map: [tiles, 2] (request, tile in request) of the dense path
 )
 
@@ -122,8 +131,9 @@ class UnionTileFp8Scratch(NamedTuple):
     select_zero: torch.Tensor
     dense_k: torch.Tensor
     dense_v: torch.Tensor
+    part: torch.Tensor
     tile_map: torch.Tensor
-    caps: tuple  # element counts of the eight buffers
+    caps: tuple  # element counts of the nine buffers
 
 
 # ---------------------------------------------------------------- host launch path
@@ -242,9 +252,10 @@ def _num_sms(dev: torch.device) -> int:
 class UnionTileFp8Plan(NamedTuple):
     """Dispatch of one call (host math on the batch metadata) and its scratch."""
 
-    path: str  # trivial_dense / dense
+    path: str  # trivial_dense / dense / trivial_inreg / inreg / split
     trivial: bool
     dense: bool
+    nsplit: int
     nblk: int
     # ragged tile ids the tile grids cover: >= the batch's sum of cdiv(extend_i, G)
     n_tiles: int
@@ -252,9 +263,10 @@ class UnionTileFp8Plan(NamedTuple):
     numels: tuple  # element counts per UnionTileFp8Scratch buffer
 
 
-def _plan_numels(*, T, B, nblk, n_tiles, trivial, dense):
+def _plan_numels(*, T, B, nblk, n_tiles, trivial, dense, nsplit):
     unions = n_tiles if dense or not trivial else 0
     dense_n = B * nblk * BLOCK * HEAD_DIM if dense else 0
+    part = n_tiles * nsplit * _PART_ROW if nsplit > 1 else 0
     return (
         0 if trivial else T * _score_stride(nblk),
         unions * UCAP,
@@ -263,6 +275,7 @@ def _plan_numels(*, T, B, nblk, n_tiles, trivial, dense):
         0 if trivial else n_tiles * (max(_pow2(nblk), 16) + 1),
         dense_n,
         dense_n,
+        part,
         2 * n_tiles if dense else 0,
     )
 
@@ -278,7 +291,7 @@ def _widen_rows(*, T: int, dense_tokens: int) -> int:
 
 def union_tile_fp8_plan(
     *, num_tokens: int, batch: int, max_seqlen_q: int, max_seqlen_k: int, num_sms: int
-) -> Optional[UnionTileFp8Plan]:
+) -> UnionTileFp8Plan:
     T, B = num_tokens, batch
     nblk = _cdiv(max_seqlen_k, BLOCK)
     # sum of cdiv(extend_i, G) <= both bounds; equal to cdiv(T, G) for one request
@@ -292,10 +305,18 @@ def union_tile_fp8_plan(
         )
         or dense_tokens <= DENSE_WIDEN_PER_TOKEN * T
     )
-    if not dense:
-        return None  # in-register shapes: the caller keeps the generic kernels
-    widen_rows = _widen_rows(T=T, dense_tokens=dense_tokens)
-    path = "trivial_dense" if trivial else "dense"
+    widen_rows = _widen_rows(T=T, dense_tokens=dense_tokens) if dense else 0
+    nsplit = 1
+    if not dense and n_tiles < num_sms:
+        nsplit = min(
+            ATTN_SPLIT["MAX_SPLIT"], _cdiv(ATTN_SPLIT["TARGET_PROGS"], n_tiles)
+        )
+    if dense:
+        path = "trivial_dense" if trivial else "dense"
+    elif nsplit > 1:
+        path = "split"
+    else:
+        path = "trivial_inreg" if trivial else "inreg"
     numels = _plan_numels(
         T=T,
         B=B,
@@ -303,11 +324,13 @@ def union_tile_fp8_plan(
         n_tiles=n_tiles,
         trivial=trivial,
         dense=dense,
+        nsplit=nsplit,
     )
     return UnionTileFp8Plan(
         path,
         trivial,
         dense,
+        nsplit,
         nblk,
         n_tiles,
         widen_rows,
@@ -332,6 +355,7 @@ def union_tile_fp8_capacity(
         max_tiles * (max(_pow2(nblk), 16) + 1),
         dense_n,
         dense_n,
+        (num_sms - 1) * ATTN_SPLIT["MAX_SPLIT"] * _PART_ROW,
         2 * max_tiles,
     )
 
@@ -419,8 +443,6 @@ def flash_prefill_union_tile_fp8_sm90(
             max_seqlen_k=max_seqlen_k,
             num_sms=num_sms,
         )
-        if plan is None:
-            raise ValueError("batch outside the dense paths: use the generic kernels")
         if any(n > cap for n, cap in zip(plan.numels, scratch.caps)):
             raise ValueError(f"scratch too small for plan {plan}")
     pdl = is_arch_support_pdl()
@@ -466,6 +488,23 @@ def flash_prefill_union_tile_fp8_sm90(
             prefix_lens=prefix_lens,
             qk_scale=qk_scale,
             scratch=scratch,
+        )
+    else:
+        _inreg_attention(
+            plan=plan,
+            q=q,
+            o=o,
+            k_cache=k_cache,
+            v_cache=v_cache,
+            r2t=req_to_token,
+            cu=cu_seqlens,
+            seq_lens=seq_lens,
+            prefix_lens=prefix_lens,
+            slot_ids=slot_ids,
+            topk_idx=topk_idx,
+            qk_scale=qk_scale,
+            scratch=scratch,
+            pdl=pdl,
         )
     return o, topk_idx
 
@@ -702,12 +741,107 @@ def _dense_attention(*, plan, q, o, cu, seq_lens, prefix_lens, qk_scale, scratch
     )
 
 
+def _inreg_attention(
+    *,
+    plan,
+    q,
+    o,
+    k_cache,
+    v_cache,
+    r2t,
+    cu,
+    seq_lens,
+    prefix_lens,
+    slot_ids,
+    topk_idx,
+    qk_scale,
+    scratch,
+    pdl,
+):
+    """In-register attention over the paged fp8 K / V (split + merge below one tile
+    per SM); a trivial selection is folded in and writes topk_idx."""
+    B = cu.shape[0] - 1
+    _, H, D = q.shape
+    n_tiles = plan.n_tiles
+    split = plan.nsplit > 1
+    if plan.trivial:  # unions unused: every token selects its blocks 0 .. own
+        uid = umem = ucnt = topk_idx
+    else:
+        uid, umem, ucnt = scratch.uid, scratch.umem, scratch.ucnt
+    # the kernel widens K / V to value * 2^-8 (exact bit moves): the 2^8 goes into
+    # the softmax scale and the final normalisation
+    _launch(
+        _attn_kernel,
+        (n_tiles, plan.nsplit),
+        q,
+        k_cache,
+        v_cache,
+        o,
+        r2t,
+        uid,
+        umem,
+        ucnt,
+        topk_idx,
+        cu,
+        seq_lens,
+        prefix_lens,
+        slot_ids,
+        q.stride(0),
+        q.stride(1),
+        k_cache.stride(0),
+        v_cache.stride(0),
+        o.stride(0),
+        o.stride(1),
+        r2t.stride(0),
+        k_cache.shape[0],
+        B,
+        qk_scale * 256.0,
+        scratch.part if split else o,
+        plan.nsplit,
+        G_=G,
+        H=H,
+        D=D,
+        BLK=BLOCK,
+        UCAP_=UCAP,
+        SUBK=ATTN_CFG["SUBK"],
+        NUM_STAGES=ATTN_CFG["NUM_STAGES"],
+        TRIVIAL=plan.trivial,
+        TOPK_=TOPK,
+        SPLIT=split,
+        num_warps=ATTN_CFG["num_warps"],
+        launch_pdl=pdl and not plan.trivial,
+    )
+    if split:
+        mr = 8
+        _launch(
+            _merge_kernel,
+            (n_tiles, G * H // mr),
+            scratch.part,
+            o,
+            cu,
+            o.stride(0),
+            o.stride(1),
+            B,
+            plan.nsplit,
+            G_=G,
+            H=H,
+            D=D,
+            MR=mr,
+            V_SCALE=1.0 / 256.0,
+            MAX_SPLIT=ATTN_SPLIT["MAX_SPLIT"],
+            num_warps=4,
+            launch_pdl=pdl,
+        )
+
+
 # ---------------------------------------------------------------- precompile
 
 
-def _precompile_plan(*, nblk, trivial=False, dense=False, tiles=1, widen=0):
+def _precompile_plan(*, nblk, trivial=False, dense=False, nsplit=1, tiles=1, widen=0):
     """A plan carrying only the fields the launch helpers read (no batch behind it)."""
-    return UnionTileFp8Plan("precompile", trivial, dense, nblk, tiles, widen, ())
+    return UnionTileFp8Plan(
+        "precompile", trivial, dense, nsplit, nblk, tiles, widen, ()
+    )
 
 
 def _precompile_launches(*, max_tokens: int, max_seqlen_k: int, num_sms: int) -> list:
@@ -718,16 +852,24 @@ def _precompile_launches(*, max_tokens: int, max_seqlen_k: int, num_sms: int) ->
       * score: QTMA (both);
       * per-row select (+ union pass from 1024 blocks): the block bucket
         NBM = pow2(nblk) from 32 to pow2(max blocks), its tail NT (powers of two up to
-        nblk - NBM / 2), and the dense widening WIDEN / WB: in chunks of 32 rows (< 8 extend tokens per context block) or 16
+        nblk - NBM / 2), and WIDEN / WB: no widening (in-register paths), or dense
+        widening in chunks of 32 rows (< 8 extend tokens per context block) or 16
         (>= 8); dense needs >= 4 extend tokens per block, so those are skipped where
         no batch within max_tokens has them;
-      * attention: trivial-dense widening and dense TMA.
+      * attention: in-register trivial x split (all four), trivial-dense widening
+        and dense TMA.
     """
     max_nblk = _cdiv(min(max_seqlen_k, MAX_CONTEXT_TOKENS), BLOCK)
     out = [
         (_widen_trivial, _precompile_plan(nblk=1, trivial=True, dense=True), 1, None),
         (_dense_attention, _precompile_plan(nblk=1, trivial=True, dense=True), 1, None),
     ]
+    for trivial in (True, False):
+        for nsplit in (1, 2):
+            plan = _precompile_plan(
+                nblk=1 if trivial else TOPK + 1, trivial=trivial, nsplit=nsplit
+            )
+            out.append((_inreg_attention, plan, 1, None))
     nb = 2 * TOPK
     while max_nblk > TOPK and nb <= _pow2(max_nblk):
         na, hi = nb // 2, min(nb, max_nblk)
@@ -738,6 +880,7 @@ def _precompile_launches(*, max_tokens: int, max_seqlen_k: int, num_sms: int) ->
             nblk = na + (nt // 2 if nt > 16 else 0) + 1
             if nblk > hi:
                 break
+            out.append((_score_select, _precompile_plan(nblk=nblk), 1, False))
             if 4 * nblk <= max_tokens:
                 for widen in (32, 16) if 8 * nblk <= max_tokens else (32,):
                     dense = _precompile_plan(nblk=nblk, dense=True, widen=widen)
@@ -745,8 +888,7 @@ def _precompile_launches(*, max_tokens: int, max_seqlen_k: int, num_sms: int) ->
             nt *= 2
         nb *= 2
     if max_nblk > TOPK:
-        qtma = _precompile_plan(nblk=TOPK + 1, dense=True, widen=32)
-        out.append((_score_select, qtma, 1, True))
+        out.append((_score_select, _precompile_plan(nblk=TOPK + 1), 1, True))
     return out
 
 
@@ -809,7 +951,7 @@ def union_tile_fp8_precompile(
                             pdl=pdl,
                             q_tma=q_tma,
                         )
-                    else:
+                    elif helper is _dense_attention:
                         helper(
                             plan=plan,
                             q=q,
@@ -820,6 +962,8 @@ def union_tile_fp8_precompile(
                             qk_scale=1.0,
                             scratch=scratch,
                         )
+                    else:
+                        helper(plan=plan, q=q, o=q, **kv, **meta, qk_scale=1.0, pdl=pdl)
         finally:
             _COMPILE_ONLY = False
     return len(launches)

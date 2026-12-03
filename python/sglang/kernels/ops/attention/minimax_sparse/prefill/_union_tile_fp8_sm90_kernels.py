@@ -1,8 +1,8 @@
 """Triton kernels of ``union_tile_fp8_sm90`` (FP8-cache MiniMax-M3.1 sparse prefill, SM90).
 
 The contract, dispatch and launch chain are documented in ``union_tile_fp8_sm90``;
-these are launched only from there. Scalars that vary per batch (request count,
-query-group counts, widening rows, cache size) are not specialized, nor is the
+these are launched only from there. Scalars that vary per batch (request count, split
+and query-group counts, widening rows, cache size) are not specialized, nor is the
 alignment of the per-request metadata, so a kernel's compiled variants follow from
 its constexprs and per-server constants alone (``union_tile_fp8_precompile``).
 
@@ -68,6 +68,36 @@ def _write_tile_map(
             offs = tl.arange(0, 32)
             for t0 in range(tile + 1, n_tiles, 32):
                 tl.store(tile_map + 2 * (t0 + offs), n_req, mask=t0 + offs < n_tiles)
+
+
+@triton.jit
+def _e4m3_to_f16_scaled(x):
+    """e4m3fn -> fp16 holding value * 2^-8, by bit moves only (2 elements per prmt + 3 logic ops, full-rate integer
+    pipe instead of the quarter-rate cvt): the e4m3 sign goes to bit 15, exponent+mantissa to bits 7..13. e4m3
+    subnormals land on fp16 subnormals, so the map is exact for every finite e4m3 value (no NaN: the store saturates).
+    The caller multiplies the 2^8 back (folded into the softmax scale / final normalisation, exact powers of two)."""
+    return tl.inline_asm_elementwise(
+        asm="""
+        {
+        .reg .b32 t0, t1, u0, u1;
+        prmt.b32 t0, $2, 0, 0x1404;
+        prmt.b32 t1, $2, 0, 0x3424;
+        shr.b32 u0, t0, 1;
+        shr.b32 u1, t1, 1;
+        and.b32 u0, u0, 0x3F803F80;
+        and.b32 u1, u1, 0x3F803F80;
+        and.b32 t0, t0, 0x80008000;
+        and.b32 t1, t1, 0x80008000;
+        or.b32 $0, t0, u0;
+        or.b32 $1, t1, u1;
+        }
+        """,
+        constraints="=r,=r,r",
+        args=[x.to(tl.uint8, bitcast=True)],
+        dtype=tl.float16,
+        is_pure=True,
+        pack=4,
+    )
 
 
 @triton.jit(
@@ -514,6 +544,274 @@ def _union_kernel(
     tl.store(umem_ptr + base + pos_b, mem_b, mask=u_b)
     tl.store(bm + offs_b, tl.zeros((NT,), dtype=tl.int32), mask=u_b)
     tl.store(ucnt_ptr + tile, n_ua + tl.sum(u_b.to(tl.int32), axis=0))
+
+
+@triton.jit(
+    do_not_specialize=["max_slots", "n_req", "nsplit"],
+    do_not_specialize_on_alignment=[
+        "cu_seqlens",
+        "seq_lens",
+        "prefix_lens",
+        "slot_ids",
+    ],
+)
+def _attn_kernel(
+    q_ptr,
+    k_ptr,
+    v_ptr,
+    o_ptr,
+    r2t_ptr,
+    uid_ptr,
+    umem_ptr,
+    ucnt_ptr,
+    topk_ptr,
+    cu_seqlens,
+    seq_lens,
+    prefix_lens,
+    slot_ids,
+    stride_qn,
+    stride_qh,
+    stride_ks,
+    stride_vs,
+    stride_on,
+    stride_oh,
+    stride_r2t,
+    max_slots,
+    n_req,
+    qk_scale,
+    part_ptr,
+    nsplit,
+    G_: tl.constexpr,
+    H: tl.constexpr,
+    D: tl.constexpr,
+    BLK: tl.constexpr,
+    UCAP_: tl.constexpr,
+    SUBK: tl.constexpr,
+    NUM_STAGES: tl.constexpr,
+    TRIVIAL: tl.constexpr,
+    TOPK_: tl.constexpr,
+    SPLIT: tl.constexpr,
+):
+    # SPLIT (fewer tiles than SMs, e.g. a short extend after a long prefix): program_id(1) takes an even share of the
+    # tile's union walk and writes its unnormalised (acc, m, l) to part_ptr; _merge_kernel combines the splits.
+    # TRIVIAL (every row of the batch has <= TOPK_ visible blocks): no score / select pass ran; each token selects
+    # all its blocks, so the tile's union is blocks 0 .. last with every token a member (blocks after a token's own
+    # block are causally masked anyway). This kernel then also writes topk_idx (0 .. nb - 1, -1 tail).
+    # requests in batch order, each request's latest tiles first: they have the most union blocks (longest-job-first
+    # evens out the tail)
+    gdc_launch_dependents()  # PDL: the merge grid may start (it waits for this grid's partials)
+    pid_s = tl.program_id(1)
+    pid_b, tile0 = _locate(cu_seqlens, n_req, tl.program_id(0), G_, True)
+    if pid_b >= n_req:
+        return
+    q_start = tl.load(cu_seqlens + pid_b)
+    q_len = tl.load(cu_seqlens + pid_b + 1) - q_start
+    pid_t = tl.cdiv(q_len, G_) - 1 - (tl.program_id(0) - tile0)
+    if pid_t < 0:
+        return
+    tile = tile0 + pid_t
+    prefix = tl.load(prefix_lens + pid_b)
+    seq_len = tl.load(seq_lens + pid_b)
+    sid = tl.load(slot_ids + pid_b).to(tl.int64)
+    ubase = tile.to(tl.int64) * UCAP_
+    p_last = prefix + tl.minimum(q_len, (pid_t + 1) * G_) - 1
+    if TRIVIAL:
+        ucnt = p_last // BLK + 1
+        offs_g = pid_t * G_ + tl.arange(0, G_)
+        offs_tk = tl.arange(0, TOPK_)
+        nb_g = (prefix + offs_g) // BLK + 1
+        ids = tl.where(offs_tk[None, :] < nb_g[:, None], offs_tk[None, :], -1)
+        tl.store(
+            topk_ptr
+            + (q_start + offs_g).to(tl.int64)[:, None] * TOPK_
+            + offs_tk[None, :],
+            ids,
+            mask=(offs_g < q_len)[:, None] & (pid_s == 0),
+        )
+    else:
+        gdc_wait()  # PDL (non-trivial selection): the select's unions complete and visible
+        ucnt = tl.load(ucnt_ptr + tile)
+    M: tl.constexpr = G_ * H
+    offs_m = tl.arange(0, M)
+    tok = pid_t * G_ + offs_m // H  # request-relative token of each row
+    head = offs_m % H
+    tok_ok = tok < q_len
+    offs_d = tl.arange(0, D)
+    row_q = (q_start + tok).to(tl.int64) * stride_qn + head * stride_qh
+    # bf16 -> fp16 is exact for |q| in [2^-14, 65504] (fp16 has 3 more mantissa bits); below 2^-14 it keeps
+    # 2^-24 absolute resolution, far under the bf16 rounding of the products production makes
+    q = tl.load(
+        q_ptr + row_q[:, None] + offs_d[None, :], mask=tok_ok[:, None], other=0.0
+    ).to(tl.float16)
+    pos_r = prefix + tok
+    tbit = offs_m // H
+    offs_k = tl.arange(0, SUBK)
+    NSUB: tl.constexpr = BLK // SUBK
+    m_i = tl.full((M,), -1.0e30, dtype=tl.float32)
+    l_i = tl.zeros((M,), dtype=tl.float32)
+    acc = tl.zeros((M, D), dtype=tl.float32)
+    # trailing sub-blocks of the last (= highest, the tiles' local) union block that lie entirely after the
+    # tile's last position are masked for every row: skip them
+    if TRIVIAL:
+        blk_last = ucnt - 1
+    else:
+        blk_last = tl.load(uid_ptr + ubase + ucnt - 1)
+    n_skip = tl.maximum(NSUB - 1 - (p_last - blk_last * BLK) // SUBK, 0)
+    n_it = ucnt * NSUB - n_skip
+    if SPLIT:
+        it0 = n_it * pid_s // nsplit
+        it1 = n_it * (pid_s + 1) // nsplit
+    else:
+        it0 = 0
+        it1 = n_it
+    # index chain (union entry -> block id -> positions -> paged slots) is software-pipelined by hand one
+    # iteration ahead; the K / V gathers of the next step are pipelined by Triton (NUM_STAGES).
+    i0 = tl.minimum(it0 // NSUB, ucnt - 1)
+    if TRIVIAL:
+        blk_n = i0
+        mem_n = 255
+    else:
+        blk_n = tl.load(uid_ptr + ubase + i0)
+        mem_n = tl.load(umem_ptr + ubase + i0)
+    p0_n = blk_n * BLK + (it0 % NSUB) * SUBK
+    pos_n = p0_n + offs_k
+    slots_n = tl.load(r2t_ptr + sid * stride_r2t + pos_n, mask=pos_n < seq_len, other=0)
+    for it in tl.range(it0, it1, num_stages=NUM_STAGES):
+        mem = mem_n
+        pos = pos_n
+        p0 = p0_n
+        slots = _wrap_slot(slots_n.to(tl.int64), max_slots)
+        itn = tl.minimum(it + 1, it1 - 1)
+        i_n = itn // NSUB
+        if TRIVIAL:
+            blk_n = i_n
+            mem_n = 255
+        else:
+            blk_n = tl.load(uid_ptr + ubase + i_n)
+            mem_n = tl.load(umem_ptr + ubase + i_n)
+        p0_n = blk_n * BLK + (itn % NSUB) * SUBK
+        pos_n = p0_n + offs_k
+        slots_n = tl.load(
+            r2t_ptr + sid * stride_r2t + pos_n, mask=pos_n < seq_len, other=0
+        )
+        pmask = pos < seq_len
+        k = tl.load(
+            k_ptr + slots[None, :] * stride_ks + offs_d[:, None],
+            mask=pmask[None, :],
+            other=0.0,
+        )
+        qk = tl.dot(
+            q, _e4m3_to_f16_scaled(k)
+        )  # fp16 MMA, fp32 acc; raw scores, qk_scale (with the 2^8) in exp2
+        lim = tl.where(
+            ((mem >> tbit) & 1) != 0, pos_r - p0, -1
+        )  # one compare per element (as _attn_tma_kernel)
+        qk = tl.where(offs_k[None, :] <= lim[:, None], qk, float("-inf"))
+        m_new = tl.maximum(m_i, tl.max(qk, axis=1))
+        m_s = m_new * qk_scale
+        p = tl.exp2(qk * qk_scale - m_s[:, None])
+        alpha = tl.exp2(m_i * qk_scale - m_s)
+        l_i = l_i * alpha + tl.sum(p, axis=1)
+        acc = acc * alpha[:, None]
+        v = tl.load(
+            v_ptr + slots[:, None] * stride_vs + offs_d[None, :],
+            mask=pmask[:, None],
+            other=0.0,
+        )
+        acc = tl.dot(
+            p.to(tl.float16), _e4m3_to_f16_scaled(v), acc
+        )  # acc = 2^-8 * P.V (fp16 P, fp32 acc)
+        m_i = m_new
+    if SPLIT:  # unnormalised partial (acc, m, l) of this split; _merge_kernel combines the splits
+        pbase = part_ptr + (tile * nsplit + pid_s).to(tl.int64) * (M * (D + 2))
+        tl.store(pbase + offs_m[:, None] * D + offs_d[None, :], acc)
+        tl.store(
+            pbase + M * D + offs_m, m_i * qk_scale
+        )  # running max in the exp2 domain of the merge
+        tl.store(pbase + M * D + M + offs_m, l_i)
+    else:
+        l_safe = tl.where(l_i > 0, l_i, 1.0) * (1.0 / 256.0)  # undo the 2^-8 of V
+        out = acc / l_safe[:, None]
+        row_o = (q_start + tok).to(tl.int64) * stride_on + head * stride_oh
+        tl.store(
+            o_ptr + row_o[:, None] + offs_d[None, :],
+            out.to(o_ptr.dtype.element_ty),
+            mask=tok_ok[:, None],
+        )
+
+
+@triton.jit(
+    do_not_specialize=["n_req", "nsplit"],
+    do_not_specialize_on_alignment=["cu_seqlens"],
+)
+def _merge_kernel(
+    part_ptr,
+    o_ptr,
+    cu_seqlens,
+    stride_on,
+    stride_oh,
+    n_req,
+    nsplit,
+    G_: tl.constexpr,
+    H: tl.constexpr,
+    D: tl.constexpr,
+    MR: tl.constexpr,
+    V_SCALE: tl.constexpr,
+    MAX_SPLIT: tl.constexpr,
+):
+    # V_SCALE: the partial accumulators hold V_SCALE * P.V (the attention kernel's exact 2^-8 widening of V)
+    # grid (ragged tiles, M // MR): each program merges MR of the tile's M = G_ * H rows. The split loops are
+    # unrolled to MAX_SPLIT with masks so all partial loads are in flight at once (latency-bound otherwise).
+    tile = tl.program_id(0)
+    pid_b, tile0 = _locate(cu_seqlens, n_req, tile, G_, True)
+    if pid_b >= n_req:
+        return
+    pid_t = tile - tile0
+    q_start = tl.load(cu_seqlens + pid_b)
+    q_len = tl.load(cu_seqlens + pid_b + 1) - q_start
+    if pid_t * G_ >= q_len:
+        return
+    gdc_wait()  # PDL: the attention partials complete and visible
+    M: tl.constexpr = G_ * H
+    offs_m = tl.program_id(1) * MR + tl.arange(0, MR)
+    offs_d = tl.arange(0, D)
+    base = part_ptr + (tile * nsplit).to(tl.int64) * (M * (D + 2))
+    m_all = tl.full((MR,), -1.0e30, dtype=tl.float32)
+    for sp in tl.static_range(MAX_SPLIT):
+        m_all = tl.maximum(
+            m_all,
+            tl.load(
+                base + sp * (M * (D + 2)) + M * D + offs_m,
+                mask=(offs_m < M) & (sp < nsplit),
+                other=-1.0e30,
+            ),
+        )
+    l_all = tl.zeros((MR,), dtype=tl.float32)
+    acc = tl.zeros((MR, D), dtype=tl.float32)
+    for sp in tl.static_range(MAX_SPLIT):
+        pb = base + sp * (M * (D + 2))
+        ok = sp < nsplit
+        w = tl.where(
+            ok,
+            tl.exp2(
+                tl.load(pb + M * D + offs_m, mask=(offs_m < M) & ok, other=0.0) - m_all
+            ),
+            0.0,
+        )
+        l_all += w * tl.load(pb + M * D + M + offs_m, mask=(offs_m < M) & ok, other=0.0)
+        acc += w[:, None] * tl.load(
+            pb + offs_m[:, None] * D + offs_d[None, :], mask=ok, other=0.0
+        )
+    tok = pid_t * G_ + offs_m // H
+    head = offs_m % H
+    l_safe = tl.where(l_all > 0, l_all, 1.0) * V_SCALE
+    out = acc / l_safe[:, None]
+    row_o = (q_start + tok).to(tl.int64) * stride_on + head * stride_oh
+    tl.store(
+        o_ptr + row_o[:, None] + offs_d[None, :],
+        out.to(o_ptr.dtype.element_ty),
+        mask=(tok < q_len)[:, None],
+    )
 
 
 @triton.jit(
