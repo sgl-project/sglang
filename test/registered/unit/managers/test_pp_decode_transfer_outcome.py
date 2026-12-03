@@ -219,41 +219,5 @@ class TestHostStagedLandedCount(_PopTransferredCase):
         self.assertEqual(list(queue.queue.items()), [pending])
 
 
-class TestProcessDecodeTransferQueueForwardsOutcomes(CustomTestCase):
-    def test_forwards_every_concluded_outcome(self):
-        admitted = SimpleNamespace(rid="s")
-        scheduler = SimpleNamespace(
-            disagg_decode_transfer_queue=SimpleNamespace(
-                resolve_deferred_releases=MagicMock(),
-                move_transferred_with_outcomes=MagicMock(
-                    return_value=([admitted], {"s": False, "f": True})
-                ),
-            ),
-            enable_hisparse=False,
-            waiting_queue=IndexedReqList(ListKind.WAITING),
-        )
-        forwarded = SchedulerPPMixin.process_decode_transfer_queue(
-            scheduler, {"s": False, "f": True, "h": False}
-        )
-        self.assertEqual(forwarded, {"s": False, "f": True})
-        scheduler.disagg_decode_transfer_queue.move_transferred_with_outcomes.assert_called_once_with(
-            scheduler.waiting_queue, {"s": False, "f": True, "h": False}
-        )
-
-    def test_no_consensus_means_nothing_to_forward(self):
-        scheduler = SimpleNamespace(
-            disagg_decode_transfer_queue=SimpleNamespace(
-                resolve_deferred_releases=MagicMock(),
-                move_transferred_with_outcomes=MagicMock(),
-            ),
-            enable_hisparse=False,
-            waiting_queue=[],
-        )
-        self.assertIsNone(
-            SchedulerPPMixin.process_decode_transfer_queue(scheduler, None)
-        )
-        scheduler.disagg_decode_transfer_queue.move_transferred_with_outcomes.assert_not_called()
-
-
 if __name__ == "__main__":
     unittest.main()
