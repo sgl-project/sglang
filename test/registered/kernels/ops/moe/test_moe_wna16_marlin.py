@@ -1277,6 +1277,8 @@ def test_muse_marlin_inactive_routes(
     layer.quant_config = SimpleNamespace(group_size=16)
     layer.moe_runner_config = SimpleNamespace(is_gated=True)
     layer.params_dtype = dtype
+    # __init__ is skipped, so set what it would; these cases test the Marlin path.
+    layer.use_fused_w4a16 = False
     layer.expert_tp_size = 1
     layer.intermediate_size_per_partition = intermediate
     layer.num_local_experts = local_experts
