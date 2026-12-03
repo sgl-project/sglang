@@ -41,6 +41,8 @@ class HiCacheStorageMooncakeBackendBaseMixin(HiCacheStorageBaseMixin):
             HiCacheStorageMooncakeBackendBaseMixin.mooncake_metadata_port_base
         )
 
+        cls.mooncake_metrics_port = find_available_port(20000)
+
         # Start Mooncake services first
         cls._start_mooncake_services()
 
@@ -92,7 +94,13 @@ class HiCacheStorageMooncakeBackendBaseMixin(HiCacheStorageBaseMixin):
         try:
             # Start master server with port configuration
             cls.master_service_process = subprocess.Popen(
-                ["mooncake_master", "--port", str(cls.mooncake_master_port)],
+                [
+                    "mooncake_master",
+                    "--port",
+                    str(cls.mooncake_master_port),
+                    "--metrics_port",
+                    str(cls.mooncake_metrics_port),
+                ],
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
                 preexec_fn=os.setsid,  # Create new process group
@@ -110,61 +118,39 @@ class HiCacheStorageMooncakeBackendBaseMixin(HiCacheStorageBaseMixin):
         """Wait for Mooncake services to be ready by checking their endpoints"""
         print("Waiting for Mooncake services to be ready...")
 
-        start_time = time.time()
-        services_ready = False
-
-        while time.time() - start_time < timeout:
+        deadline = time.monotonic() + timeout
+        metadata_url = f"http://127.0.0.1:{cls.mooncake_metadata_port}/metadata"
+        metrics_url = f"http://127.0.0.1:{cls.mooncake_metrics_port}/metrics"
+        params = {"key": "sglang-readiness"}
+        while time.monotonic() < deadline:
+            for name, process in (
+                ("metadata", cls.metadata_service_process),
+                ("master", cls.master_service_process),
+            ):
+                if process is None or process.poll() is not None:
+                    raise RuntimeError(f"Mooncake {name} service failed to start")
             try:
-                # Check metadata service
-                metadata_ready = False
-                if (
-                    cls.metadata_service_process
-                    and cls.metadata_service_process.poll() is None
-                ):
-                    try:
-                        # Try to connect to the metadata service
-                        metadata_url = (
-                            f"http://127.0.0.1:{cls.mooncake_metadata_port}/metadata"
-                        )
-                        response = requests.get(metadata_url, timeout=2)
-                        if response.status_code == 200:
-                            metadata_ready = True
-                            print("Mooncake metadata service is ready")
-                    except (requests.RequestException, ConnectionError):
-                        # Service might not be fully started yet
-                        pass
+                # A keyless GET returns 400; exercise the client's metadata protocol.
+                response = requests.put(
+                    metadata_url, params=params, data=b"ready", timeout=2
+                )
+                response.raise_for_status()
+                response = requests.get(metadata_url, params=params, timeout=2)
+                response.raise_for_status()
+                if response.content != b"ready":
+                    raise RuntimeError("Mooncake metadata readiness value mismatch")
+                requests.delete(
+                    metadata_url, params=params, timeout=2
+                ).raise_for_status()
+                requests.get(metrics_url, timeout=2).raise_for_status()
+                print("All Mooncake services are ready")
+                return True
+            except requests.RequestException:
+                time.sleep(0.2)
 
-                # Check master service (if it has a health endpoint)
-                master_ready = False
-                if (
-                    cls.master_service_process
-                    and cls.master_service_process.poll() is None
-                ):
-                    # For now, we'll assume master service is ready if process is running
-                    # and it's been a few seconds since startup
-                    if (
-                        time.time() - start_time > 5
-                    ):  # Give master service time to initialize
-                        master_ready = True
-                        print("Mooncake master service is ready")
-
-                # Both services should be ready
-                if metadata_ready and master_ready:
-                    services_ready = True
-                    print("All Mooncake services are ready")
-                    break
-
-            except Exception as e:
-                print(f"Error checking service readiness: {e}")
-
-            time.sleep(2)
-
-        if not services_ready:
-            print(
-                "Warning: Mooncake services may not be fully ready, continuing anyway..."
-            )
-
-        return services_ready
+        raise TimeoutError(
+            "Timed out waiting for Mooncake metadata and master services"
+        )
 
     @classmethod
     def _stop_mooncake_services(cls):

@@ -33,11 +33,16 @@ from sglang.kernels.registry import register_kernel
 from sglang.kernels.spec import CapabilityRequirement, KernelBackend, KernelSpec
 
 _CUDA = frozenset({CapabilityRequirement.CUDA})
+_CPU = frozenset({CapabilityRequirement.CPU})
 _CUDA_SM90_PLUS = frozenset({CapabilityRequirement.cuda(min_sm=(9, 0))})
 _CUDA_SM100_PLUS = frozenset({CapabilityRequirement.cuda(min_sm=(10, 0))})
 _HIP = frozenset({CapabilityRequirement.HIP})
 _CUDA_OR_HIP = frozenset({CapabilityRequirement.CUDA, CapabilityRequirement.HIP})
 _CUDA_SM10X = frozenset({CapabilityRequirement.cuda(min_sm=(10, 0), max_sm=(10, 9))})
+# Hopper (Gluon) and Blackwell datacenter kernels, nothing else.
+_CUDA_SM9X_SM10X = frozenset(
+    {CapabilityRequirement.cuda(min_sm=(9, 0), max_sm=(10, 9))}
+)
 
 # ---------------------------------------------------------------------------
 # Registry inventory.  Metadata only -- registering imports neither torch nor a
@@ -263,12 +268,6 @@ _SPECS: tuple[tuple[str, KernelBackend, str, frozenset], ...] = (
         _CUDA,
     ),
     (
-        "diffusion.rmsnorm_tanh_residual_sum2",
-        KernelBackend.TRITON,
-        "norm.native_bf16_rmsnorm_triton:rmsnorm_tanh_residual_sum2",
-        _CUDA,
-    ),
-    (
         "diffusion.modulate_scale_shift",
         KernelBackend.JIT,
         "modulate.modulate_scale_shift_jit:modulate_scale_shift",
@@ -279,12 +278,6 @@ _SPECS: tuple[tuple[str, KernelBackend, str, frozenset], ...] = (
         KernelBackend.KDA,
         "sglang.kernels.kda_kernels.residual_gate_add_jit:residual_gate_add",
         _CUDA,
-    ),
-    (
-        "diffusion.residual_gate_add_sum2",
-        KernelBackend.KDA,
-        "sglang.kernels.kda_kernels.residual_gate_add_jit:residual_gate_add_sum2",
-        _CUDA_SM90_PLUS,
     ),
     (
         "diffusion.residual_gate_add2",
@@ -605,6 +598,18 @@ _SPECS: tuple[tuple[str, KernelBackend, str, frozenset], ...] = (
         _CUDA,
     ),
     (
+        "diffusion.magi2_route_tokens",
+        KernelBackend.TRITON,
+        "routing.magi2_route_triton:magi2_route_tokens",
+        _CUDA,
+    ),
+    (
+        "diffusion.magi2_moe_bf16_ranked",
+        KernelBackend.TRITON,
+        "gemm.magi2_moe_triton:magi2_moe_bf16_ranked",
+        _CUDA_SM9X_SM10X,
+    ),
+    (
         "diffusion.usp_merge_heads",
         KernelBackend.JIT,
         "layout.usp_relayout_jit:usp_merge_heads",
@@ -639,6 +644,12 @@ _SPECS: tuple[tuple[str, KernelBackend, str, frozenset], ...] = (
         KernelBackend.TRITON,
         "layout.ulysses_qkv_triton:pack_qkv_norm_rope_destination_major",
         _CUDA_OR_HIP,
+    ),
+    (
+        "diffusion.pack_qkv_destination_major",
+        KernelBackend.AOT,
+        "layout.ulysses_qkv_cpu:pack_qkv_destination_major_cpu",
+        _CPU,
     ),
     (
         "diffusion.copy_head_groups",
@@ -766,7 +777,6 @@ _EXPORTS: dict[str, str] = {
     "xpu_layernorm_modulate": "norm.layernorm_modulate_xpu_triton",
     "rmsnorm_scale": "norm.native_bf16_rmsnorm_triton",
     "rmsnorm_tanh_residual": "norm.native_bf16_rmsnorm_triton",
-    "rmsnorm_tanh_residual_sum2": "norm.native_bf16_rmsnorm_triton",
     "norm_infer": "norm.norm_triton",
     "rms_norm_fn": "norm.norm_triton",
     "try_fused_bias_mul_add": "sglang.kernels.kda_kernels.norm_scale_shift_jit",
@@ -823,7 +833,6 @@ _EXPORTS: dict[str, str] = {
     "can_use_indexed_gate_rmsnorm_scale_shift": "norm.rmsnorm_scale_shift_triton",
     "can_use_rmsnorm_indexed_scale_shift": "norm.rmsnorm_scale_shift_triton",
     "indexed_gate_rmsnorm_scale_shift_": "norm.rmsnorm_scale_shift_triton",
-    "indexed_gate_rmsnorm_scale_shift_sum2_": "norm.rmsnorm_scale_shift_triton",
     "rmsnorm_indexed_scale_shift": "norm.rmsnorm_scale_shift_triton",
     "rmsnorm_scale_shift_per_token": "norm.rmsnorm_scale_shift_triton",
     "h3_vae_rmsnorm": "norm.h3_vae_fused_norm",
@@ -831,8 +840,6 @@ _EXPORTS: dict[str, str] = {
     # adaLN modulation, gating and timestep conditioning
     "indexed_gate_bf16": "modulate.indexed_modulation_triton",
     "indexed_gate_bf16_": "modulate.indexed_modulation_triton",
-    "indexed_gate_bf16_sum2_": "modulate.indexed_modulation_triton",
-    "can_use_indexed_gate_bf16_sum2": "modulate.indexed_modulation_triton",
     "indexed_scale_shift_bf16_": "modulate.indexed_modulation_triton",
     "indexed_gate_fp32": "modulate.indexed_modulation_triton",
     "indexed_gate_fp32_": "modulate.indexed_modulation_triton",
@@ -844,7 +851,6 @@ _EXPORTS: dict[str, str] = {
     "modulate_scale_shift_cuda": "modulate.modulate_scale_shift_jit",
     "can_use_residual_gate_add_cuda": "sglang.kernels.kda_kernels.residual_gate_add_jit",
     "residual_gate_add": "sglang.kernels.kda_kernels.residual_gate_add_jit",
-    "residual_gate_add_sum2": "sglang.kernels.kda_kernels.residual_gate_add_jit",
     "residual_gate_add_cuda": "sglang.kernels.kda_kernels.residual_gate_add_jit",
     "can_use_residual_gate_add2_cuda": "modulate.residual_gate_add2_jit",
     "residual_gate_add2": "modulate.residual_gate_add2_jit",
@@ -909,6 +915,8 @@ _EXPORTS: dict[str, str] = {
     # MoE routing
     "can_use_group_limited_topk": "routing.group_limited_topk_triton",
     "group_limited_topk": "routing.group_limited_topk_triton",
+    "magi2_route_tokens": "routing.magi2_route_triton",
+    "magi2_split_bf16x3": "routing.magi2_route_triton",
     # GEMMs with fused epilogues
     "flux3_clustered_fp8_linear": "gemm.flux3_fp8_prims_ts",
     "flux3_clustered_fp8_qkv_qknorm_rope": "gemm.flux3_fp8_prims_ts",
@@ -921,6 +929,8 @@ _EXPORTS: dict[str, str] = {
     "flux3_nvfp4_linear_swiglu_fp4": "gemm.flux3_nvfp4_prims_ts",
     "flux3_nvfp4_qkv_qknorm_rope": "gemm.flux3_nvfp4_prims_ts",
     "quantize_flux3_nvfp4_activation": "gemm.flux3_nvfp4_prims_ts",
+    "magi2_moe_bf16_ranked": "gemm.magi2_moe_triton",
+    "magi2_moe_ranked_supported": "gemm.magi2_moe_triton",
     # Data movement: bitwise identical to the aten chains they replace
     "can_use_fused_causal_conv3d_cat_pad_cuda": "sglang.kernels.kda_kernels.causal_conv3d_cat_pad_jit",
     "fused_causal_conv3d_cat_pad_cuda": "sglang.kernels.kda_kernels.causal_conv3d_cat_pad_jit",
@@ -928,6 +938,7 @@ _EXPORTS: dict[str, str] = {
     "pack_qkv_destination_major": "layout.ulysses_qkv_triton",
     "pack_qkv_norm_rope_destination_major": "layout.ulysses_qkv_triton",
     "can_use_pack_qkv_norm_rope": "layout.ulysses_qkv_triton",
+    "pack_qkv_destination_major_cpu": "layout.ulysses_qkv_cpu",
     "copy_head_groups": "layout.head_group_copy_triton",
     "prebuild_copy_head_groups": "layout.head_group_copy_triton",
     "fused_qknorm_rope_out_of_place": "rope.qknorm_rope_jit",

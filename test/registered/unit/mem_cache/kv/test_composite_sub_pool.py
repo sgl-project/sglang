@@ -155,7 +155,6 @@ def _build(plan, full_tokens=64):
             enable_memory_saver=False,
             need_sort=False,
             max_num_reqs=2,
-            disable_overlap_schedule=True,
         ),
     )
 
