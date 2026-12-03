@@ -21,6 +21,7 @@ SGLang provides several speculative decoding options, including EAGLE-2/EAGLE-3,
 - [Standalone Speculative Decoding (Small Draft Model)](#standalone-speculative-decoding-small-draft-model)
 - [Speculative Decoding V2 (Overlap Scheduler)](#speculative-decoding-v2-overlap-scheduler)
 - [Ngram Speculative Decoding](#ngram-speculative-decoding)
+- [MoE backends for the draft model](#moe-backends-for-the-draft-model)
 - [Full Parameter Reference](#full-parameter-reference)
 - [OOM Troubleshooting](#oom-troubleshooting)
 - [References](#references)
@@ -935,6 +936,23 @@ print(response.choices[0].message.content)
 
 ---
 
+## MoE backends for the draft model
+
+When the draft model has MoE layers, `--speculative-moe-runner-backend` and `--speculative-moe-a2a-backend` choose its MoE runner and all-to-all backend. Whether a draft uses them depends on the algorithm:
+
+| Algorithm | Draft MoE runner | Draft MoE all-to-all |
+|---|---|---|
+| EAGLE, EAGLE3 (including MTP checkpoints run with `EAGLE`), FROZEN_KV_MTP, STANDALONE | `--speculative-moe-runner-backend` | `--speculative-moe-a2a-backend` |
+| Multi-layer EAGLE (`--enable-multi-layer-eagle`, enabled automatically for some models such as MiMo-V2 and Step-3.5) | `--speculative-moe-runner-backend` | the target's `--moe-a2a-backend`; `--speculative-moe-a2a-backend` does not apply |
+| DFLASH, DSPARK (including Inkling2 MTP drafts) | the target's | the target's |
+| NGRAM, UNO, DFLY | no draft model | no draft model |
+
+For the entries above that use a `--speculative-moe-*` flag, an unset flag gives the draft the target's resolved value, with these exceptions: a `flashinfer_megamoe` target runner gives the draft `flashinfer_trtllm` (draft layers are usually unquantized), a `lora_*` target runner gives the draft `auto` (the draft carries no adapters), and a `flashinfer_megamoe` target all-to-all gives the draft `none`. Entries that use the target's backend keep the target's choice unchanged, with none of these exceptions. Some model defaults set the draft's backends themselves, and DSpark with DP attention requires the draft all-to-all to equal the target's.
+
+The choice is fixed when the draft is built: its MoE layers are prepared for, captured with and run with the same backends.
+
+A speculative algorithm registered as a plugin declares the same two facts through `CustomSpecAlgo.has_draft_model()` and `CustomSpecAlgo.draft_builds_with_own_moe_backends()`; see [Per-model execution choices](/docs/developer_guide/per_model_execution).
+
 ## Full Parameter Reference
 
 Below is a comprehensive list of all speculative decoding parameters available in SGLang:
@@ -1057,13 +1075,13 @@ Below is a comprehensive list of all speculative decoding parameters available i
       <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}><code>--speculative-moe-runner-backend</code></td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}><code>str</code></td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}><code>None</code></td>
-      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>MoE runner backend for the draft model</td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>MoE runner backend for the draft model; see <a href="#moe-backends-for-the-draft-model">MoE backends for the draft model</a> for which algorithms use it and its default</td>
     </tr>
     <tr>
       <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}><code>--speculative-moe-a2a-backend</code></td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}><code>str</code></td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}><code>None</code></td>
-      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>MoE all-to-all backend for the draft model</td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>MoE all-to-all backend for the draft model; see <a href="#moe-backends-for-the-draft-model">MoE backends for the draft model</a> for which algorithms use it and its default</td>
     </tr>
     <tr>
       <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}><code>--speculative-draft-model-quantization</code></td>
