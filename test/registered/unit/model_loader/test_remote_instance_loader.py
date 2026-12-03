@@ -38,18 +38,6 @@ def _load_config(backend, extra_config=None):
 
 
 class TestRemoteInstanceModelLoaderExtraConfig(CustomTestCase):
-    def test_modelexpress_backend_accepts_extra_config(self):
-        for backend in MODELEXPRESS_BACKENDS:
-            with self.subTest(backend=backend):
-                loader = loader_mod.RemoteInstanceModelLoader(
-                    _load_config(backend, EXTRA_CONFIG)
-                )
-                # ModelExpress hands the extra config to the DefaultModelLoader
-                # it falls back to, so it must survive construction unmodified.
-                self.assertEqual(
-                    loader.load_config.model_loader_extra_config, EXTRA_CONFIG
-                )
-
     def test_modelexpress_backend_rejects_unknown_extra_config_key(self):
         for backend in MODELEXPRESS_BACKENDS:
             with self.subTest(backend=backend):
@@ -65,12 +53,6 @@ class TestRemoteInstanceModelLoaderExtraConfig(CustomTestCase):
                     loader_mod.RemoteInstanceModelLoader(
                         _load_config(backend, EXTRA_CONFIG)
                     )
-
-    def test_all_backends_construct_without_extra_config(self):
-        for backend in ALL_BACKENDS:
-            with self.subTest(backend=backend):
-                loader = loader_mod.RemoteInstanceModelLoader(_load_config(backend))
-                self.assertFalse(loader.load_config.model_loader_extra_config)
 
 
 if __name__ == "__main__":

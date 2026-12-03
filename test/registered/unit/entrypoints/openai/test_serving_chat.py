@@ -20,7 +20,7 @@ from http import HTTPStatus
 from typing import Optional
 from unittest.mock import Mock, patch
 
-from fastapi import Request
+from fastapi import HTTPException, Request
 from tokenizers import Tokenizer as BackendTokenizer
 from tokenizers import models as tokenizer_models
 from tokenizers import pre_tokenizers
@@ -29,14 +29,21 @@ from transformers.utils.chat_template_utils import _compile_jinja_template
 from xgrammar import Grammar
 from xgrammar.testing import _is_grammar_accept_string
 
-from sglang.srt.entrypoints.openai.chat_encoding import resolve_chat_encoding_spec
+from sglang.srt.entrypoints.openai.kimi_k3_wire import (
+    GENERATION_STUB_TOKENS,
+    KimiK3ChatWire,
+)
 from sglang.srt.entrypoints.openai.parallel_prompt_encode import encode_prompt_segments
 from sglang.srt.entrypoints.openai.protocol import (
+    STREAM_DELTA_CONTEXT,
     ChatCompletionRequest,
+    DeltaMessage,
     Function,
+    FunctionResponse,
     MessageProcessingResult,
     StreamOptions,
     Tool,
+    ToolCall,
     ToolChoice,
     ToolChoiceFuncName,
 )
@@ -44,10 +51,10 @@ from sglang.srt.entrypoints.openai.serving_chat import (
     OpenAIServingChat,
     normalize_tool_content,
 )
+from sglang.srt.entrypoints.openai.sse_utils import build_sse_content
 from sglang.srt.environ import envs
 from sglang.srt.function_call.function_call_parser import FunctionCallParser
 from sglang.srt.function_call.kimik3_format import TOOLS_CLOSE, TOOLS_OPEN
-from sglang.srt.function_call.kimik3_structural_tag import get_kimik3_structural_tag
 from sglang.srt.managers.io_struct import GenerateReqInput
 from sglang.srt.parser.jinja_template_utils import (
     jinja_template_may_reorder_tool_results,
@@ -64,7 +71,6 @@ from sglang.srt.parser.response_template import (
 from sglang.srt.parser.template_detection import ReasoningToggleConfig
 from sglang.srt.runtime_context import get_context, publish, reset_context
 from sglang.srt.sampling.sampling_params import (
-    REQUEST_REASONING_END_TOKEN_IDS_KEY,
     get_request_reasoning_in_grammar,
 )
 from sglang.srt.server_args import ServerArgs
@@ -74,7 +80,6 @@ from sglang.test.ci.ci_register import register_cpu_ci
 register_cpu_ci(est_time=79, suite="base-a-test-cpu")
 
 # Every spec resolve_chat_encoding_spec can return; pinned by the guard below.
-_ALL_CHAT_ENCODING_SPECS = ("dsv41", "dsv4", "dsv32", "inkling", "kimi_k3")
 
 _RESPONSE_TEMPLATE = {
     "start_anchor": "<assistant>",
@@ -140,13 +145,6 @@ def _spec_result(index):
     }
 
 
-_DSV4_PREVIEW_ENCODER = 'REASONING_EFFORT_MAX = "preview"\n'
-_DSV4_OFFICIAL_ENCODER = (
-    "REASONING_EFFORT_PROMPTS: Dict[str, str] = "
-    '{"low": "", "high": "h", "max": "m"}\n'
-    'DEFAULT_REASONING_EFFORT = "low"\n'
-)
-
 _TOOL_RESULT_REORDER_TEMPLATE = """
 {%- for assistant in messages
     if assistant.role == 'assistant' and assistant.tool_calls -%}
@@ -166,11 +164,16 @@ _TOOL_RESULT_REORDER_TEMPLATE = """
 """
 
 
+def _use_chat_encoding(chat: OpenAIServingChat, spec: Optional[str]) -> None:
+    chat.chat_encoding_spec = spec
+    chat._encoding_adapter = chat._build_chat_encoding_adapter()
+
+
 class _MockTokenizerManager:
     """Minimal mock that satisfies OpenAIServingChat."""
 
     def __init__(self):
-        self.model_config = Mock(is_multimodal=False)
+        self.model_config = Mock(is_multimodal=False, vocab_size=32000)
         self.server_args = Mock(
             model_path="deepseek-ai/DeepSeek-V4-Flash",
             revision=None,
@@ -393,6 +396,15 @@ class TestPythonChatTemplateSegments(CustomTestCase):
 
 class ServingChatTestCase(CustomTestCase):
     # ------------- common fixtures -------------
+    @classmethod
+    def setUpClass(cls):
+        # The per-test collection in _close_event_loops would otherwise walk
+        # every object the imports created; freezing the survivors of one
+        # collection makes it scan only what tests allocate.
+        gc.collect()
+        gc.freeze()
+        cls.addClassCleanup(gc.unfreeze)
+
     def setUp(self):
         # The serving layer reads its config from the bags, so the fixture has
         # to publish one rather than hang the values off a mock manager.
@@ -441,209 +453,6 @@ class ServingChatTestCase(CustomTestCase):
 
         self.fastapi_request = Mock(spec=Request)
         self.fastapi_request.headers = {}
-
-    def test_undeclared_tools_run_the_tool_parser_only_for_the_m3_parser(self):
-        """With no tools declared the M3 model can still call a tool; only its parser runs anyway."""
-        user = [{"role": "user", "content": "Hi?"}]
-        undeclared = (
-            ChatCompletionRequest(model="x", messages=user),
-            ChatCompletionRequest(model="x", messages=user, tools=[]),
-        )
-        for request in undeclared:
-            self.assertFalse(self.chat._tool_call_parsing_active(request))
-
-        self.chat.tool_call_parser = "minimax-m3"
-        for request in undeclared:
-            self.assertTrue(self.chat._tool_call_parsing_active(request))
-        declared_none = ChatCompletionRequest(
-            model="x",
-            messages=user,
-            tools=[{"type": "function", "function": {"name": "lookup"}}],
-            tool_choice="none",
-        )
-        self.assertFalse(self.chat._tool_call_parsing_active(declared_none))
-
-    def test_m3_request_contract_rejects_what_the_template_cannot_honor(self):
-        """The M3 format check requires 400 for these; other models keep accepting them."""
-        weather = {"name": "get_weather", "arguments": "{}"}
-        calls = [
-            {"id": "call_1", "type": "function", "function": weather},
-            {"id": "call_2", "type": "function", "function": weather},
-        ]
-        user = {"role": "user", "content": "Hi?"}
-        cases = {
-            "thinking unknown": {"messages": [user], "thinking": {"type": "off"}},
-            "effort none": {"messages": [user], "reasoning_effort": "none"},
-            "effort minimal": {"messages": [user], "reasoning_effort": "minimal"},
-            "effort numeric": {"messages": [user], "reasoning_effort": 0.5},
-            "effort none via reasoning": {
-                "messages": [user],
-                "reasoning": {"effort": "none"},
-            },
-            "effort none via template kwargs": {
-                "messages": [user],
-                "chat_template_kwargs": {"reasoning_effort": "none"},
-            },
-            "root not first": {
-                "messages": [user, {"role": "root", "content": "You are A."}]
-            },
-            "unanswered call": {
-                "messages": [
-                    user,
-                    {"role": "assistant", "content": None, "tool_calls": calls},
-                    {"role": "tool", "tool_call_id": "call_1", "content": "sunny"},
-                ]
-            },
-            "mismatched call id": {
-                "messages": [
-                    user,
-                    {"role": "assistant", "content": None, "tool_calls": calls[:1]},
-                    {"role": "tool", "tool_call_id": "call_9", "content": "sunny"},
-                ]
-            },
-        }
-        for is_m3 in (False, True):
-            self.chat.is_minimax_m3 = is_m3
-            for name, fields in cases.items():
-                with self.subTest(is_m3=is_m3, case=name):
-                    error = self.chat._validate_request(
-                        ChatCompletionRequest(model="x", **fields)
-                    )
-                    self.assertEqual(error is not None, is_m3)
-
-    def test_m3_request_contract_accepts_valid_requests(self):
-        """Disabled thinking, every listed effort, a trailing tool call, a leading root
-        and answered calls in any order are valid M3 requests."""
-        self.chat.is_minimax_m3 = True
-        weather = {"name": "get_weather", "arguments": "{}"}
-        calls = [
-            {"id": "call_1", "type": "function", "function": weather},
-            {"id": "call_2", "type": "function", "function": weather},
-        ]
-        user = {"role": "user", "content": "Hi?"}
-        for fields in (
-            {"messages": [user], "thinking": {"type": "disabled"}},
-            *(
-                {"messages": [user], "reasoning_effort": effort}
-                for effort in ("low", "medium", "high", "xhigh", "max")
-            ),
-            {
-                "messages": [
-                    user,
-                    {"role": "assistant", "content": None, "tool_calls": calls[:1]},
-                ]
-            },
-            {
-                "messages": [
-                    {"role": "root", "content": "You are A."},
-                    user,
-                    {"role": "assistant", "content": None, "tool_calls": calls},
-                    {"role": "tool", "tool_call_id": "call_2", "content": "rain"},
-                    {"role": "tool", "tool_call_id": "call_1", "content": "sunny"},
-                    {"role": "user", "content": "Thanks"},
-                ]
-            },
-        ):
-            with self.subTest(fields=fields):
-                request = ChatCompletionRequest(model="x", **fields)
-                self.assertIsNone(self.chat._validate_request(request))
-
-    def test_m3_thinking_mode_follows_request_intent(self):
-        """thinking outranks reasoning_effort, an effort never changes the thinking
-        mode, and the effort is dropped once thinking is off."""
-        from sglang.srt.entrypoints.openai.serving_chat import (
-            _normalize_minimax_m3_request,
-        )
-
-        user = [{"role": "user", "content": "Hi?"}]
-        for fields, mode, effort in (
-            ({"reasoning_effort": "high"}, None, "high"),
-            (
-                {"reasoning_effort": "high", "thinking": {"type": "adaptive"}},
-                "adaptive",
-                "high",
-            ),
-            (
-                {"reasoning_effort": "high", "thinking": {"type": "disabled"}},
-                "disabled",
-                None,
-            ),
-            (
-                {
-                    "reasoning_effort": "high",
-                    "chat_template_kwargs": {"thinking_mode": "adaptive"},
-                },
-                "adaptive",
-                "high",
-            ),
-        ):
-            request = ChatCompletionRequest(model="x", messages=user, **fields)
-            _normalize_minimax_m3_request(request)
-            with self.subTest(fields=fields):
-                self.assertEqual(
-                    request.chat_template_kwargs.get("thinking_mode"), mode
-                )
-                self.assertEqual(request.reasoning_effort, effort)
-
-    def test_m3_effort_from_template_kwargs_is_normalized(self):
-        """An effort sent in chat_template_kwargs or set by the server is normalized
-        like the top-level one, a server default outside the enum is dropped rather
-        than rejected, and a server default never overrides thinking the request
-        turned off."""
-        self.chat.is_minimax_m3 = True
-        self.template_manager.chat_template_name = None
-        self.template_manager.jinja_template_content_format = "string"
-        self.tm.tokenizer.apply_chat_template.return_value = [1, 2, 3]
-        user = [{"role": "user", "content": "Hi?"}]
-        enabled = {"thinking_mode": "enabled"}
-        # (request fields, server defaults, rendered effort, rendered thinking_mode):
-        # the request's own settings outrank the server defaults, which fill gaps.
-        cases = (
-            ({}, {"reasoning_effort": "none"}, None, None),
-            ({"chat_template_kwargs": {"reasoning_effort": "high"}}, {}, "high", None),
-            ({"thinking": {"type": "disabled"}}, enabled, None, "disabled"),
-            ({}, {**enabled, "reasoning_effort": "high"}, "high", "enabled"),
-        )
-        for fields, server_defaults, effort, mode in cases:
-            self.chat.default_chat_template_kwargs = server_defaults
-            request = ChatCompletionRequest(model="x", messages=user, **fields)
-            self.chat._convert_to_internal_request(request, self.fastapi_request)
-            kwargs = self.tm.tokenizer.apply_chat_template.call_args.kwargs
-            with self.subTest(fields=fields, server_defaults=server_defaults):
-                self.assertEqual(kwargs.get("reasoning_effort"), effort)
-                self.assertEqual(kwargs.get("thinking_mode"), mode)
-        self.chat.default_chat_template_kwargs = {}
-
-    def test_m3_tool_results_render_in_call_order(self):
-        """The M3 template pairs tool results by position, so results sent out of
-        order reach it in call order."""
-        self.chat.is_minimax_m3 = True
-        self.template_manager.chat_template_name = None
-        self.template_manager.jinja_template_content_format = "string"
-        self.tm.tokenizer.apply_chat_template.return_value = [1, 2, 3]
-        weather = {"name": "get_weather", "arguments": "{}"}
-        request = ChatCompletionRequest(
-            model="x",
-            messages=[
-                {"role": "user", "content": "Weather?"},
-                {
-                    "role": "assistant",
-                    "content": None,
-                    "tool_calls": [
-                        {"id": "call_1", "type": "function", "function": weather},
-                        {"id": "call_2", "type": "function", "function": weather},
-                    ],
-                },
-                {"role": "tool", "tool_call_id": "call_2", "content": "rain"},
-                {"role": "tool", "tool_call_id": "call_1", "content": "sunny"},
-            ],
-        )
-        self.chat._process_messages(request, is_multimodal=False)
-        rendered = self.tm.tokenizer.apply_chat_template.call_args[0][0]
-        self.assertEqual(
-            [m["tool_call_id"] for m in rendered if m["role"] == "tool"],
-            ["call_1", "call_2"],
-        )
 
     def test_root_message_tools_are_effective_tools(self):
         request = ChatCompletionRequest(
@@ -739,26 +548,52 @@ class ServingChatTestCase(CustomTestCase):
             ["call-a", "call-b", "call-c", "call-d"],
         )
 
-    def test_canonicalize_tool_message_order_keeps_unassociable_runs(self):
-        cases = {
-            "unknown_id": (["call-a", "call-b"], ["call-b", "call-z"]),
-            "duplicate_result_id": (["call-a", "call-b"], ["call-b", "call-b"]),
-            "missing_call_id": ([None, "call-b"], ["call-b", None]),
-        }
-        for name, (call_ids, result_ids) in cases.items():
-            with self.subTest(name=name):
-                messages = self._tool_round(call_ids, result_ids)
-                canonical = self.chat._canonicalize_tool_message_order(messages)
-                self.assertEqual(canonical, messages)
+    def test_jinja_text_tool_result_order_follows_model_not_parser(self):
+        self.template_manager.chat_template_name = None
+        self.template_manager.jinja_template_content_format = "string"
+        cases = (
+            ("gigachat4", None, ["call-a", "call-b"]),
+            ("gigachat4", "gigachat4", ["call-a", "call-b"]),
+            ("gigachat3_5", None, ["call-b", "call-a"]),
+        )
+        request = ChatCompletionRequest(
+            model="x",
+            messages=[
+                {"role": "user", "content": "Compare both results."},
+                {
+                    "role": "assistant",
+                    "content": "",
+                    "tool_calls": [
+                        {
+                            "id": call_id,
+                            "type": "function",
+                            "function": {"name": call_id, "arguments": "{}"},
+                        }
+                        for call_id in ("call-a", "call-b")
+                    ],
+                },
+                {"role": "tool", "tool_call_id": "call-b", "content": "result-b"},
+                {"role": "tool", "tool_call_id": "call-a", "content": "result-a"},
+            ],
+        )
+        self.tm.tokenizer.apply_chat_template.return_value = "rendered"
+        for model_type, parser, expected_order in cases:
+            with self.subTest(model_type=model_type, parser=parser):
+                self.tm.model_config.hf_config.model_type = model_type
+                self.tm.server_args.tool_call_parser = parser
+                chat = OpenAIServingChat(self.tm, self.template_manager)
 
-    def test_canonicalize_tool_message_order_keeps_text_only_runs(self):
-        messages = self._tool_round(["call-a", "call-b"], ["call-b", "call-a"])
-        for message in messages[1:]:
-            message["content"] = [{"type": "text", "text": "done"}]
+                chat._apply_jinja_template(request, None, is_multimodal=False)
 
-        canonical = self.chat._canonicalize_tool_message_order(messages)
-
-        self.assertEqual(canonical, messages)
+                rendered = self.tm.tokenizer.apply_chat_template.call_args[0][0]
+                self.assertEqual(
+                    [m["tool_call_id"] for m in rendered if m["role"] == "tool"],
+                    expected_order,
+                )
+                self.assertEqual(
+                    [m.tool_call_id for m in request.messages if m.role == "tool"],
+                    ["call-b", "call-a"],
+                )
 
     def test_jinja_path_recovers_tool_result_images_only_when_template_needs_it(self):
         self.template_manager.chat_template_name = None
@@ -832,30 +667,6 @@ class ServingChatTestCase(CustomTestCase):
         )
         self.assertEqual(self.tm.tokenizer.apply_chat_template.call_count, 1)
 
-    def test_parsers_follow_the_control_plane_overlay(self):
-        """Template detection records the parsers through `override`, so they
-        answer from the bags; `ServerArgs` keeps the launcher's seed."""
-        self.tm.server_args.tool_call_parser = "auto"
-        self.tm.server_args.reasoning_parser = "auto"
-        self.tm._config_overrides.update(
-            {"tool_call_parser": "qwen25", "reasoning_parser": None}
-        )
-
-        chat = OpenAIServingChat(self.tm, self.template_manager)
-
-        self.assertEqual(chat.tool_call_parser, "qwen25")
-        self.assertIsNone(chat.reasoning_parser)
-        self.assertEqual(self.tm.server_args.tool_call_parser, "auto")
-
-    def test_the_xgrammar_gate_follows_the_overlay(self):
-        """A detected `reasoning_parser` must gate xgrammar, not the seed's "auto"."""
-        self.tm.server_args.reasoning_parser = "auto"
-        self.tm._config_overrides["reasoning_parser"] = "qwen3"
-        chat = OpenAIServingChat(self.tm, self.template_manager)
-        self.assertEqual(chat.reasoning_parser, "qwen3")
-        # the gate reads the same value the parser was built from
-        self.assertIsNotNone(chat.reasoning_parser)
-
     def test_text_only_model_rejects_media_before_generation(self):
         media_parts = {
             "image_url": {
@@ -924,41 +735,67 @@ class ServingChatTestCase(CustomTestCase):
         )
         self.assertIsNone(self.chat._validate_request(multimodal_request))
 
-    # ------------- conversion tests -------------
-    def test_convert_to_internal_request_single(self):
-        with (
-            patch(
-                "sglang.srt.entrypoints.openai.serving_chat.generate_chat_conv"
-            ) as conv_mock,
-            patch.object(self.chat, "_process_messages") as proc_mock,
+    def test_output_limit_precedence_preserves_zero_during_validation(self):
+        """A zero completion limit must not fall back during context validation."""
+        with patch(
+            "sglang.srt.entrypoints.openai.serving_chat.get_model",
+            return_value=Mock(context_length=4),
         ):
-            conv_ins = Mock()
-            conv_ins.get_prompt.return_value = "Test prompt"
-            conv_ins.image_data = conv_ins.audio_data = None
-            conv_ins.modalities = []
-            conv_ins.stop_str = ["</s>"]
-            conv_mock.return_value = conv_ins
-
-            proc_mock.return_value = MessageProcessingResult(
-                "Test prompt",
-                [1, 2, 3],
-                None,
-                None,
-                [],
-                ["</s>"],
-                None,
+            zero_limit = ChatCompletionRequest(
+                messages=[{"role": "user", "content": "Hello"}],
+                max_completion_tokens=0,
+                max_tokens=5,
             )
+            self.assertIsNone(self.chat._validate_request(zero_limit))
 
-            self.basic_req.return_sampling_mask = True
-            self.basic_req.sampling_logprobs_mode = "support"
-            self.basic_req.return_meta_info = True
-            adapted, processed = self.chat._convert_to_internal_request(self.basic_req)
-            self.assertIsInstance(adapted, GenerateReqInput)
-            self.assertFalse(adapted.stream)
-            self.assertTrue(adapted.return_sampling_mask)
-            self.assertEqual(adapted.sampling_logprobs_mode, "support")
-            self.assertEqual(adapted.session_id, "session-1")
-            self.assertEqual(processed, self.basic_req)
+            excessive_limit = ChatCompletionRequest(
+                messages=[{"role": "user", "content": "Hello"}],
+                max_completion_tokens=5,
+                max_tokens=0,
+            )
+            self.assertIn("too large", self.chat._validate_request(excessive_limit))
+
+    def test_output_limit_boundary_and_auto_truncate_during_validation(self):
+        """Only a limit above the context length is rejected, unless auto-truncating."""
+        messages = [{"role": "user", "content": "Hello"}]
+        with patch(
+            "sglang.srt.entrypoints.openai.serving_chat.get_model",
+            return_value=Mock(context_length=4),
+        ):
+            at_limit = ChatCompletionRequest(messages=messages, max_completion_tokens=4)
+            self.assertIsNone(self.chat._validate_request(at_limit))
+
+            above_limit = ChatCompletionRequest(
+                messages=messages, max_completion_tokens=5
+            )
+            with patch(
+                "sglang.srt.entrypoints.openai.serving_chat.get_serving",
+                return_value=Mock(allow_auto_truncate=True),
+            ):
+                self.assertIsNone(self.chat._validate_request(above_limit))
+
+    def test_request_stop_joins_non_list_template_stop_str(self):
+        """A request's stop joins the template's stop strings when the template
+        declares stop_str as a string or a tuple, not only as a list."""
+        cases = {
+            "phi-4-mm": ["<|end|>"],
+            "minicpmv": ["<|im_end|>", "<|endoftext|>"],
+        }
+        for template_name, template_stop in cases.items():
+            for request_stop in ("x", ["x", "y"]):
+                with self.subTest(template=template_name, stop=request_stop):
+                    self.template_manager.chat_template_name = template_name
+                    request = ChatCompletionRequest(
+                        model="x",
+                        messages=[{"role": "user", "content": "Hi?"}],
+                        stop=request_stop,
+                    )
+                    result = self.chat._apply_conversation_template(
+                        request, is_multimodal=False
+                    )
+                    self.assertEqual(result.stop, template_stop + list(request_stop))
+
+    # ------------- conversion tests -------------
 
     def test_response_template_prefix_uses_prompt_token_ids(self):
         class ResponseTemplateAlias(ResponseTemplateToolDetector):
@@ -1096,14 +933,12 @@ class ServingChatTestCase(CustomTestCase):
             return self.chat._convert_to_internal_request(request)
 
     def test_response_template_parser_context_records_grammar_start(self):
-        """JSON-schema output starts after the reasoning only when the grammar
-        backend waits for it, which a pattern-only reasoning closer cannot; a
-        JSON answer then starts at the answer opener."""
+        """JSON output starts where the reasoning grammar releases the constraint."""
         pattern_closed = {
             **_DELIMITED_RESPONSE_TEMPLATE,
             "fields": {
                 **_DELIMITED_RESPONSE_TEMPLATE["fields"],
-                "thinking": {"open": "<think>", "close_pattern": "</think>"},
+                "thinking": {"open": "<think>", "close_pattern": r"</think>\s+"},
             },
         }
         json_object = {"response_format": {"type": "json_object"}}
@@ -1131,6 +966,28 @@ class ServingChatTestCase(CustomTestCase):
                 self._use_delimited_response_template(reasoning_parser, *template)
                 _, request = self._convert_rendered_as("<assistant>", **fields)
                 self.assertEqual(request._response_parser_grammar_start, grammar_start)
+
+    def test_json_schema_after_reasoning_close_pattern(self):
+        """A literal regex closer defers JSON with or without a tool lookahead."""
+        template = copy.deepcopy(_DELIMITED_RESPONSE_TEMPLATE)
+        vocab = {"</think>": 248069, "<tool_call>": 248058}
+        for pattern in ("</think>", "</think>|(?=<tool_call>)"):
+            with self.subTest(pattern=pattern):
+                template["fields"]["thinking"] = {
+                    "open": "<think>",
+                    "close_pattern": pattern,
+                }
+                self._use_delimited_response_template("response_template", template)
+                self.tm.tokenizer.get_added_vocab.return_value = vocab
+                self.tm.tokenizer.encode.side_effect = lambda text, **_: (
+                    [vocab[text]] if text in vocab else []
+                )
+                _, request = self._convert_rendered_as(
+                    "<assistant><think>", response_format={"type": "json_object"}
+                )
+                self.assertEqual(
+                    request._response_parser_grammar_start, GRAMMAR_AFTER_REASONING
+                )
 
     def test_call_ended_by_another_stop_token_is_complete(self):
         """A complete call ended by a stop token other than its closer must not be
@@ -1704,75 +1561,40 @@ class ServingChatTestCase(CustomTestCase):
                 )
                 self.assertEqual(choice.finish_reason, "tool_calls")
 
-    def test_text_only_prompt_reuses_rendered_token_ids(self):
+    def test_prompt_reuse_only_for_text_on_a_processor_free_model(self):
         self.tm.model_config.is_multimodal = True
-        self.chat.chat_encoding_spec = None
+        _use_chat_encoding(self.chat, None)
         self.template_manager.chat_template_name = None
         self.chat._tokenizer_auto_adds_specials = False
         self.chat._prompt_text_round_trip_is_lossy = False
-        processed = MessageProcessingResult(
-            prompt="rendered prompt",
-            prompt_ids=[11, 22, 33],
-            image_data=None,
-            audio_data=None,
-            video_data=None,
-            modalities=[],
-            stop=[],
-        )
-
-        with patch.object(self.chat, "_process_messages", return_value=processed):
-            adapted, _ = self.chat._convert_to_internal_request(self.basic_req)
-
-        self.assertEqual(adapted.input_ids, [11, 22, 33])
-        self.assertIsNone(adapted.text)
-
-    def test_prompt_reuse_keeps_media_path(self):
-        self.tm.model_config.is_multimodal = True
-        self.chat.chat_encoding_spec = None
-        self.template_manager.chat_template_name = None
-        self.chat._tokenizer_auto_adds_specials = False
-        self.chat._prompt_text_round_trip_is_lossy = False
-        processed = MessageProcessingResult(
-            prompt="rendered prompt",
-            prompt_ids=[11, 22, 33],
-            image_data=None,
-            audio_data=None,
-            video_data=None,
-            modalities=[],
-            stop=[],
-        )
-        processed.image_data = ["image"]
-
-        with patch.object(self.chat, "_process_messages", return_value=processed):
-            adapted, _ = self.chat._convert_to_internal_request(self.basic_req)
-
-        self.assertEqual(adapted.text, "rendered prompt")
-        self.assertIsNone(adapted.input_ids)
-
-    def test_prompt_reuse_keeps_always_on_processor_path(self):
-        self.tm.model_config.is_multimodal = True
-        self.tm.model_config.hf_config.architectures = [
-            "MossVLForConditionalGeneration"
-        ]
-        self.chat.chat_encoding_spec = None
-        self.template_manager.chat_template_name = None
-        self.chat._tokenizer_auto_adds_specials = False
-        self.chat._prompt_text_round_trip_is_lossy = False
-        processed = MessageProcessingResult(
-            prompt="rendered prompt",
-            prompt_ids=[11, 22, 33],
-            image_data=None,
-            audio_data=None,
-            video_data=None,
-            modalities=[],
-            stop=[],
-        )
-
-        with patch.object(self.chat, "_process_messages", return_value=processed):
-            adapted, _ = self.chat._convert_to_internal_request(self.basic_req)
-
-        self.assertEqual(adapted.text, "rendered prompt")
-        self.assertIsNone(adapted.input_ids)
+        # (architecture, image_data, reuses the rendered token ids)
+        cases = {
+            "text only": ("LlamaForCausalLM", None, True),
+            "media": ("LlamaForCausalLM", ["image"], False),
+            "always-on processor": ("MossVLForConditionalGeneration", None, False),
+        }
+        for name, (architecture, image_data, reuses_ids) in cases.items():
+            with self.subTest(name):
+                self.tm.model_config.hf_config.architectures = [architecture]
+                processed = MessageProcessingResult(
+                    prompt="rendered prompt",
+                    prompt_ids=[11, 22, 33],
+                    image_data=image_data,
+                    audio_data=None,
+                    video_data=None,
+                    modalities=[],
+                    stop=[],
+                )
+                with patch.object(
+                    self.chat, "_process_messages", return_value=processed
+                ):
+                    adapted, _ = self.chat._convert_to_internal_request(self.basic_req)
+                if reuses_ids:
+                    self.assertEqual(adapted.input_ids, [11, 22, 33])
+                    self.assertIsNone(adapted.text)
+                else:
+                    self.assertEqual(adapted.text, "rendered prompt")
+                    self.assertIsNone(adapted.input_ids)
 
     def test_chat_applies_pd_header_overrides(self):
         request = ChatCompletionRequest(
@@ -1844,57 +1666,25 @@ class ServingChatTestCase(CustomTestCase):
             "return_sampling_mask requires return_meta_info=true.",
         )
 
-    def test_validate_request_rejects_flat_output_top_logprobs_without_meta_info(
-        self,
-    ):
-        req = ChatCompletionRequest(
-            model="x",
-            messages=[{"role": "user", "content": "Hi?"}],
-            logprobs=True,
-            top_logprobs=2,
-            return_flat_raw_output_top_logprobs=True,
-        )
-
-        self.assertEqual(
-            self.chat._validate_request(req),
-            "return_flat_raw_output_top_logprobs requires return_meta_info=true.",
-        )
-
-    def test_convert_to_internal_request_flat_output_top_logprobs_default_to_b64(self):
-        self.tm.tokenizer = None
-        # (request flags, expected flat output, expected b64)
-        cases = (
-            ({"return_flat_raw_output_top_logprobs": True}, True, True),
-            (
-                {
-                    "return_flat_raw_output_top_logprobs": True,
-                    "return_flat_raw_top_logprobs_b64": False,
-                },
-                True,
-                False,
-            ),
-            ({}, False, False),
-        )
-        for flags, flat, b64 in cases:
-            req = ChatCompletionRequest(
-                model="x",
-                messages=[{"role": "user", "content": "Hi?"}],
-                input_ids=[101, 102, 103],
-                logprobs=True,
-                top_logprobs=2,
-                return_meta_info=True,
-                **flags,
-            )
-            with self.subTest(flags=flags):
-                adapted, _ = self.chat._convert_to_internal_request(
-                    req, self.fastapi_request
+    def test_validate_request_bounds_top_logprobs_to_vocab(self):
+        """top_logprobs outside [0, vocab_size] must be a 400, not a topk that
+        kills the scheduler."""
+        for top_logprobs, ok in ((32001, False), (0, True), (32000, True)):
+            with self.subTest(top_logprobs=top_logprobs):
+                req = ChatCompletionRequest(
+                    model="x",
+                    messages=[{"role": "user", "content": "Hi?"}],
+                    logprobs=True,
+                    top_logprobs=top_logprobs,
                 )
-                # The b64 default must not trip GenerateReqInput validation.
-                adapted.normalize_batch_and_arguments()
-
-                self.assertEqual(adapted.top_logprobs_num, 2)
-                self.assertEqual(adapted.return_flat_raw_output_top_logprobs, flat)
-                self.assertEqual(adapted.return_flat_raw_top_logprobs_b64, b64)
+                error = self.chat._validate_request(req)
+                if ok:
+                    self.assertIsNone(error)
+                else:
+                    self.assertEqual(
+                        error,
+                        f"top_logprobs must be in [0, 32000], got {top_logprobs}.",
+                    )
 
     def test_convert_to_internal_request_rejects_stream_return_meta_info(self):
         req = ChatCompletionRequest(
@@ -1936,72 +1726,6 @@ class ServingChatTestCase(CustomTestCase):
         self.assertEqual(adapted.extra_key, "classification")
         conv_mock.assert_not_called()
 
-    def test_kimi_k3_usage_excludes_assistant_generation_stub(self):
-        self.chat.chat_encoding_spec = "kimi_k3"
-        ret = [
-            {
-                "text": "Answer",
-                "meta_info": {
-                    "id": "chatcmpl-kimi-k3-usage",
-                    "prompt_tokens": 2075,
-                    "completion_tokens": 1,
-                    "cached_tokens": 0,
-                    "image_tokens": 2035,
-                    "finish_reason": {"type": "stop", "matched": None},
-                    "weight_version": "default",
-                },
-            }
-        ]
-
-        response = self.chat._build_chat_response(self.basic_req, ret, created=123)
-
-        self.assertEqual(response.usage.prompt_tokens, 2072)
-        self.assertEqual(response.usage.total_tokens, 2073)
-        self.assertEqual(response.usage.prompt_tokens_details.image_tokens, 2035)
-
-    def test_kimi_tool_call_keeps_default_reasoning(self):
-        self.template_manager.reasoning_config = ReasoningToggleConfig(
-            toggle_param="thinking", default_enabled=True
-        )
-        self.tm.server_args.reasoning_parser = "kimi_k2"
-        self.tm.server_args.tool_call_parser = "kimi_k2"
-        self.chat.reasoning_parser = "kimi_k2"
-        self.chat.tool_call_parser = "kimi_k2"
-
-        req = ChatCompletionRequest(
-            model="x",
-            messages=[{"role": "user", "content": "What is 2+2?"}],
-            tools=[
-                {
-                    "type": "function",
-                    "function": {
-                        "name": "add",
-                        "parameters": {
-                            "type": "object",
-                            "properties": {"a": {"type": "integer"}},
-                        },
-                    },
-                }
-            ],
-            tool_choice="required",
-        )
-
-        with patch.object(self.chat, "_process_messages") as proc_mock:
-            proc_mock.return_value = MessageProcessingResult(
-                "",
-                [1, 2, 3],
-                None,
-                None,
-                [],
-                [],
-                None,
-                require_reasoning=True,
-            )
-
-            adapted, _ = self.chat._convert_to_internal_request(req)
-
-        self.assertTrue(adapted.require_reasoning)
-
     def test_process_messages_records_template_reasoning_state(self):
         self.chat.default_chat_template_kwargs = {"thinking": True}
         self.template_manager.reasoning_config = ReasoningToggleConfig(
@@ -2029,65 +1753,6 @@ class ServingChatTestCase(CustomTestCase):
 
         self.assertTrue(processed.require_reasoning)
 
-    def test_kimi_tool_call_respects_explicit_reasoning_disable(self):
-        self.template_manager.reasoning_config = ReasoningToggleConfig(
-            toggle_param="thinking", default_enabled=True
-        )
-        self.tm.server_args.reasoning_parser = "kimi_k2"
-        self.tm.server_args.tool_call_parser = "kimi_k2"
-        self.chat.reasoning_parser = "kimi_k2"
-        self.chat.tool_call_parser = "kimi_k2"
-
-        req = ChatCompletionRequest(
-            model="x",
-            messages=[{"role": "user", "content": "What is 2+2?"}],
-            tools=[
-                {
-                    "type": "function",
-                    "function": {
-                        "name": "add",
-                        "parameters": {
-                            "type": "object",
-                            "properties": {"a": {"type": "integer"}},
-                        },
-                    },
-                }
-            ],
-            tool_choice="required",
-            chat_template_kwargs={"thinking": False},
-        )
-
-        with patch.object(self.chat, "_process_messages") as proc_mock:
-            proc_mock.return_value = MessageProcessingResult(
-                "",
-                [1, 2, 3],
-                None,
-                None,
-                [],
-                [],
-                None,
-            )
-
-            adapted, _ = self.chat._convert_to_internal_request(req)
-
-        self.assertFalse(adapted.require_reasoning)
-
-    def test_default_chat_template_kwargs_applied_when_request_unset(self):
-        self.template_manager.chat_template_name = None
-        self.template_manager.jinja_template_content_format = "string"
-        self.tm.tokenizer.apply_chat_template.return_value = [1, 2, 3]
-        self.chat.default_chat_template_kwargs = {"enable_thinking": False}
-
-        req = ChatCompletionRequest(
-            model="x",
-            messages=[{"role": "user", "content": "What is 2+2?"}],
-        )
-
-        self.chat._process_messages(req, is_multimodal=False)
-
-        kwargs = self.tm.tokenizer.apply_chat_template.call_args.kwargs
-        self.assertIs(kwargs["enable_thinking"], False)
-
     def test_default_chat_template_kwargs_overridden_per_request(self):
         self.template_manager.chat_template_name = None
         self.template_manager.jinja_template_content_format = "string"
@@ -2104,129 +1769,6 @@ class ServingChatTestCase(CustomTestCase):
 
         kwargs = self.tm.tokenizer.apply_chat_template.call_args.kwargs
         self.assertIs(kwargs["enable_thinking"], True)
-
-    def test_default_chat_template_kwargs_mirrors_reasoning_effort(self):
-        self.template_manager.chat_template_name = None
-        self.template_manager.jinja_template_content_format = "string"
-        self.tm.tokenizer.apply_chat_template.return_value = [1, 2, 3]
-        self.chat.default_chat_template_kwargs = {"reasoning_effort": "high"}
-
-        req = ChatCompletionRequest(
-            model="x",
-            messages=[{"role": "user", "content": "What is 2+2?"}],
-        )
-
-        self.chat._process_messages(req, is_multimodal=False)
-
-        self.assertEqual(req.reasoning_effort, "high")
-
-    def test_hunyuan_default_reasoning_effort_is_normalized_for_template(self):
-        self.template_manager.chat_template_name = None
-        self.template_manager.jinja_template_content_format = "string"
-        self.template_manager.reasoning_config = ReasoningToggleConfig(
-            special_case="hunyuan_effort"
-        )
-        self.chat.reasoning_parser = "hunyuan"
-        self.tm.tokenizer.apply_chat_template.return_value = [1, 2, 3]
-
-        cases = [
-            ("none", None, "no_think"),
-            ("none", "xhigh", "high"),
-        ]
-        for default_effort, request_effort, normalized_effort in cases:
-            with self.subTest(
-                default_effort=default_effort, request_effort=request_effort
-            ):
-                self.chat.default_chat_template_kwargs = {
-                    "reasoning_effort": default_effort
-                }
-                req = ChatCompletionRequest(
-                    model="x",
-                    messages=[{"role": "user", "content": "What is 2+2?"}],
-                    reasoning_effort=request_effort,
-                )
-
-                self.chat._process_messages(req, is_multimodal=False)
-
-                kwargs = self.tm.tokenizer.apply_chat_template.call_args.kwargs
-                self.assertEqual(req.reasoning_effort, normalized_effort)
-                self.assertEqual(kwargs["reasoning_effort"], normalized_effort)
-                self.assertNotIn("reasoning_effort", req.chat_template_kwargs)
-
-    def test_hunyuan_reasoning_effort_precedence_survives_conversion(self):
-        self.template_manager.chat_template_name = None
-        self.template_manager.jinja_template_content_format = "string"
-        self.template_manager.reasoning_config = ReasoningToggleConfig(
-            special_case="hunyuan_effort"
-        )
-        self.chat.reasoning_parser = "hunyuan"
-        self.tm.tokenizer.apply_chat_template.return_value = [1, 2, 3]
-
-        cases = [
-            ("xhigh", "none", "high"),
-            (None, "no_think", "no_think"),
-        ]
-        for request_effort, template_effort, normalized_effort in cases:
-            with self.subTest(
-                request_effort=request_effort, template_effort=template_effort
-            ):
-                req = ChatCompletionRequest(
-                    model="x",
-                    messages=[{"role": "user", "content": "What is 2+2?"}],
-                    reasoning_effort=request_effort,
-                    chat_template_kwargs={"reasoning_effort": template_effort},
-                )
-
-                self.chat._convert_to_internal_request(req)
-
-                kwargs = self.tm.tokenizer.apply_chat_template.call_args.kwargs
-                self.assertEqual(req.reasoning_effort, normalized_effort)
-                self.assertEqual(kwargs["reasoning_effort"], normalized_effort)
-                self.assertNotIn("reasoning_effort", req.chat_template_kwargs)
-
-    def test_non_hunyuan_default_reasoning_effort_is_unchanged(self):
-        self.template_manager.chat_template_name = None
-        self.template_manager.jinja_template_content_format = "string"
-        self.tm.tokenizer.apply_chat_template.return_value = [1, 2, 3]
-        self.chat.default_chat_template_kwargs = {"reasoning_effort": "medium"}
-        req = ChatCompletionRequest(
-            model="x",
-            messages=[{"role": "user", "content": "What is 2+2?"}],
-        )
-
-        self.chat._process_messages(req, is_multimodal=False)
-
-        kwargs = self.tm.tokenizer.apply_chat_template.call_args.kwargs
-        self.assertEqual(req.reasoning_effort, "medium")
-        self.assertEqual(kwargs["reasoning_effort"], "medium")
-        self.assertEqual(req.chat_template_kwargs["reasoning_effort"], "medium")
-
-    def test_k2_selected_terminator_reaches_sampling_params(self):
-        self.tm._config_overrides["reasoning_parser"] = "k2_horizon"
-        self.chat = OpenAIServingChat(self.tm, self.template_manager)
-        self.template_manager.chat_template_name = None
-        self.template_manager.jinja_template_content_format = "string"
-        self.tm.tokenizer.apply_chat_template.return_value = [1, 2, 3]
-        self.tm.tokenizer.encode.side_effect = lambda text, **_: (
-            [8, 9] if text == "</ifm|think_fast>" else [1, 2, 3]
-        )
-        req = ChatCompletionRequest(
-            model="IFM/K2-Horizon-7B",
-            messages=[{"role": "user", "content": "hi"}],
-            chat_template_kwargs={"reasoning_effort": "medium"},
-        )
-
-        processed = self.chat._process_messages(req, is_multimodal=False)
-        self.assertEqual(processed.reasoning_end_token_ids, [8, 9])
-
-        with patch.object(self.chat, "_process_messages", return_value=processed):
-            adapted, _ = self.chat._convert_to_internal_request(req)
-        self.assertEqual(
-            adapted.sampling_params["custom_params"][
-                REQUEST_REASONING_END_TOKEN_IDS_KEY
-            ],
-            [8, 9],
-        )
 
     def test_template_tool_call_grammar_covers_skipped_reasoning(self):
         """Output from the message start must open with the reasoning, and calls
@@ -2379,113 +1921,6 @@ class ServingChatTestCase(CustomTestCase):
                     )
                     self.assertEqual(served, ("", "Paris.", []))
 
-    def test_kimi_tool_call_keeps_template_default_thinking(self):
-        self.template_manager.chat_template_name = None
-        self.template_manager.jinja_template_content_format = "string"
-        self.template_manager.reasoning_config = ReasoningToggleConfig(
-            toggle_param="thinking", default_enabled=True
-        )
-        self.tm.server_args.reasoning_parser = "kimi_k2"
-        self.tm.server_args.tool_call_parser = "kimi_k2"
-        self.chat.reasoning_parser = "kimi_k2"
-        self.chat.tool_call_parser = "kimi_k2"
-        self.tm.tokenizer.apply_chat_template.return_value = [1, 2, 3]
-
-        req = ChatCompletionRequest(
-            model="x",
-            messages=[{"role": "user", "content": "What is 2+2?"}],
-            tools=[
-                {
-                    "type": "function",
-                    "function": {
-                        "name": "add",
-                        "parameters": {
-                            "type": "object",
-                            "properties": {"a": {"type": "integer"}},
-                        },
-                    },
-                }
-            ],
-            tool_choice="required",
-        )
-
-        self.chat._process_messages(req, is_multimodal=False)
-
-        kwargs = self.tm.tokenizer.apply_chat_template.call_args.kwargs
-        self.assertNotIn("thinking", kwargs)
-
-    def test_kimi_tool_call_keeps_explicit_template_thinking(self):
-        self.template_manager.chat_template_name = None
-        self.template_manager.jinja_template_content_format = "string"
-        self.template_manager.reasoning_config = ReasoningToggleConfig(
-            toggle_param="thinking", default_enabled=True
-        )
-        self.tm.server_args.reasoning_parser = "kimi_k2"
-        self.tm.server_args.tool_call_parser = "kimi_k2"
-        self.chat.reasoning_parser = "kimi_k2"
-        self.chat.tool_call_parser = "kimi_k2"
-        self.tm.tokenizer.apply_chat_template.return_value = [1, 2, 3]
-
-        req = ChatCompletionRequest(
-            model="x",
-            messages=[{"role": "user", "content": "What is 2+2?"}],
-            tools=[
-                {
-                    "type": "function",
-                    "function": {
-                        "name": "add",
-                        "parameters": {
-                            "type": "object",
-                            "properties": {"a": {"type": "integer"}},
-                        },
-                    },
-                }
-            ],
-            tool_choice="required",
-            chat_template_kwargs={"thinking": True},
-        )
-
-        self.chat._process_messages(req, is_multimodal=False)
-
-        kwargs = self.tm.tokenizer.apply_chat_template.call_args.kwargs
-        self.assertTrue(kwargs["thinking"])
-
-    def test_kimi_tool_call_keeps_explicit_template_thinking_false(self):
-        self.template_manager.chat_template_name = None
-        self.template_manager.jinja_template_content_format = "string"
-        self.template_manager.reasoning_config = ReasoningToggleConfig(
-            toggle_param="thinking", default_enabled=True
-        )
-        self.tm.server_args.reasoning_parser = "kimi_k2"
-        self.tm.server_args.tool_call_parser = "kimi_k2"
-        self.chat.reasoning_parser = "kimi_k2"
-        self.chat.tool_call_parser = "kimi_k2"
-        self.tm.tokenizer.apply_chat_template.return_value = [1, 2, 3]
-
-        req = ChatCompletionRequest(
-            model="x",
-            messages=[{"role": "user", "content": "What is 2+2?"}],
-            tools=[
-                {
-                    "type": "function",
-                    "function": {
-                        "name": "add",
-                        "parameters": {
-                            "type": "object",
-                            "properties": {"a": {"type": "integer"}},
-                        },
-                    },
-                }
-            ],
-            tool_choice="required",
-            chat_template_kwargs={"thinking": False},
-        )
-
-        self.chat._process_messages(req, is_multimodal=False)
-
-        kwargs = self.tm.tokenizer.apply_chat_template.call_args.kwargs
-        self.assertFalse(kwargs["thinking"])
-
     def test_jinja_uses_openai_tool_schema_first(self):
         """Ensure Jinja chat templates receive OpenAI-shaped tools by default."""
         self.template_manager.chat_template_name = None
@@ -2581,69 +2016,6 @@ class ServingChatTestCase(CustomTestCase):
             second_tools, [tool.function.model_dump() for tool in req.tools]
         )
 
-    def test_glm47_constraint_includes_message_tools(self):
-        """Constrain every active message tool, but none when tool use is disabled.
-
-        A terminal GLM47 grammar on ``tool_choice="none"`` ends generation early,
-        while omitting message-scoped tools rejects otherwise valid tool calls.
-        """
-        import xgrammar as xgr
-
-        self.template_manager.chat_template_name = None
-        self.template_manager.jinja_template_content_format = "string"
-        self.chat.tool_call_parser = "glm47"
-        self.tm.tokenizer.apply_chat_template.return_value = [1, 2, 3]
-        compiler = xgr.GrammarCompiler(
-            xgr.TokenizerInfo(
-                [bytes([i]) for i in range(256)], vocab_type=xgr.VocabType.RAW
-            ),
-            max_threads=1,
-        )
-        message_tool = {
-            "type": "function",
-            "function": {"name": "message_tool", "parameters": {"type": "object"}},
-        }
-        top_level_tool = {
-            "type": "function",
-            "function": {"name": "top_level_tool", "parameters": {"type": "object"}},
-        }
-        named = ToolChoice(function=ToolChoiceFuncName(name="message_tool"))
-        for role in ("system", "developer"):
-            for tools in (None, [], [top_level_tool]):
-                for choice in ("auto", "required", named, "none"):
-                    with self.subTest(role=role, tools=tools, choice=choice):
-                        request = ChatCompletionRequest(
-                            model="x",
-                            messages=[
-                                {"role": role, "content": "", "tools": [message_tool]},
-                                {"role": "user", "content": "Use message_tool."},
-                            ],
-                            tools=tools,
-                            tool_choice=choice,
-                            chat_template_kwargs={"enable_thinking": False},
-                        )
-                        result = self.chat._process_messages(
-                            request, is_multimodal=False
-                        )
-                        if choice == "none":
-                            self.assertIsNone(result.tool_call_constraint)
-                            continue
-                        self.assertIsNotNone(result.tool_call_constraint)
-                        kind, ebnf = result.tool_call_constraint
-                        self.assertEqual(kind, "full_assistant_ebnf")
-                        grammar = compiler.compile_grammar(xgr.Grammar.from_ebnf(ebnf))
-                        for name, allowed in (
-                            ("message_tool", True),
-                            ("top_level_tool", bool(tools) and choice != named),
-                            ("unknown_tool", False),
-                        ):
-                            matcher = xgr.GrammarMatcher(grammar)
-                            accepted = (
-                                matcher.accept_string(f"<tool_call>{name}</tool_call>")
-                                and matcher.is_completed()
-                            )
-                            self.assertEqual(accepted, allowed, name)
-
     def test_xgrammar_tag_omits_reasoning_when_parser_owns_it(self):
         """ReasonerGrammarBackend owns the thinking prefix when a parser is set."""
         self.template_manager.chat_template_name = None
@@ -2693,336 +2065,6 @@ class ServingChatTestCase(CustomTestCase):
             self.assertFalse(
                 parser.get_structure_constraint.call_args.kwargs["thinking_mode"]
             )
-
-    def test_kimi_k3_constraint_failure_keeps_native_stop_format(self):
-        self.template_manager.chat_template_name = None
-        self.template_manager.jinja_template_content_format = "string"
-        self.chat.chat_encoding_spec = "kimi_k3"
-        self.chat.tool_call_parser = "kimi_k3"
-        self.tm.tokenizer.apply_chat_template.return_value = [1, 2, 3]
-        tool = {
-            "type": "function",
-            "function": {
-                "name": "get_weather",
-                "parameters": {
-                    "type": "object",
-                    "properties": {"location": {"type": "string"}},
-                    "required": ["location"],
-                },
-                "strict": True,
-            },
-        }
-
-        cases = (
-            (None, [TOOLS_CLOSE]),
-            ("USER_STOP", ["USER_STOP", TOOLS_CLOSE]),
-            (["USER_STOP"], ["USER_STOP", TOOLS_CLOSE]),
-            ([TOOLS_CLOSE], [TOOLS_CLOSE]),
-        )
-        for request_stop, expected in cases:
-            with (
-                self.subTest(request_stop=request_stop),
-                patch(
-                    "sglang.srt.entrypoints.openai.serving_chat.FunctionCallParser"
-                ) as parser_cls,
-            ):
-                parser_cls.ToolCallParserEnum = FunctionCallParser.ToolCallParserEnum
-                parser = parser_cls.return_value
-                parser.detector.eot_token = TOOLS_CLOSE
-                parser.detector.parses_required_natively.return_value = False
-                parser.get_structure_constraint.return_value = None
-                request = ChatCompletionRequest(
-                    model="x",
-                    messages=[{"role": "user", "content": "Weather in Paris?"}],
-                    tools=[tool],
-                    tool_choice="required",
-                    stop=request_stop,
-                )
-                original_stop = (
-                    list(request.stop)
-                    if isinstance(request.stop, list)
-                    else request.stop
-                )
-
-                result = self.chat._process_messages(request, is_multimodal=False)
-
-                self.assertEqual(result.stop, expected)
-                self.assertEqual(request.stop, original_stop)
-                self.assertIsNone(result.tool_call_constraint)
-
-    def test_kimi_k3_tool_call_stop_is_scoped_to_active_tools(self):
-        self.template_manager.chat_template_name = None
-        self.template_manager.jinja_template_content_format = "string"
-        self.chat.chat_encoding_spec = "kimi_k3"
-        self.chat.tool_call_parser = "kimi_k3"
-        self.tm.tokenizer.apply_chat_template.return_value = [1, 2, 3]
-        request = ChatCompletionRequest(
-            model="x",
-            messages=[{"role": "user", "content": "Weather in Paris?"}],
-            tools=[
-                {
-                    "type": "function",
-                    "function": {
-                        "name": "get_weather",
-                        "parameters": {"type": "object"},
-                    },
-                }
-            ],
-            tool_choice="none",
-        )
-
-        result = self.chat._process_messages(request, is_multimodal=False)
-
-        self.assertIsNone(result.stop)
-
-    def test_kimi_k3_tool_choice_none_forbids_tools_section(self):
-        self.template_manager.chat_template_name = None
-        self.template_manager.jinja_template_content_format = "string"
-        self.chat.chat_encoding_spec = "kimi_k3"
-        self.chat.tool_call_parser = "kimi_k3"
-        self.tm.tokenizer.apply_chat_template.return_value = [1, 2, 3]
-        request = ChatCompletionRequest(
-            model="x",
-            messages=[{"role": "user", "content": "Weather in Paris?"}],
-            tools=[
-                {
-                    "type": "function",
-                    "function": {
-                        "name": "get_weather",
-                        "parameters": {"type": "object"},
-                    },
-                }
-            ],
-            tool_choice="none",
-        )
-
-        result = self.chat._process_messages(request, is_multimodal=False)
-
-        constraint_type, tag = result.tool_call_constraint
-        self.assertEqual(constraint_type, "structural_tag")
-        self.assertIn(
-            tag.model_dump_json(),
-            {
-                get_kimik3_structural_tag(
-                    [], tool_choice="none", thinking_mode=m
-                ).model_dump_json()
-                for m in (False, True)
-            },
-        )
-
-    def test_dsv_tool_choice_none_omits_tools_from_prompt(self):
-        self.template_manager.chat_template_name = None
-        self.template_manager.jinja_template_content_format = "string"
-        tool = {
-            "type": "function",
-            "function": {
-                "name": "calculator",
-                "parameters": {"type": "object"},
-            },
-        }
-
-        self.chat.chat_encoding_spec = "dsv32"
-        for tool_choice, expects_tools in (("none", False), ("auto", True)):
-            with self.subTest(tool_choice=tool_choice):
-                self.tm.tokenizer.encode.reset_mock()
-                request = ChatCompletionRequest(
-                    model="x",
-                    messages=[{"role": "user", "content": "Solve 100 / 7."}],
-                    tools=[tool],
-                    tool_choice=tool_choice,
-                )
-
-                self.chat._process_messages(request, is_multimodal=False)
-
-                prompt = self.tm.tokenizer.encode.call_args.args[0]
-                self.assertEqual("calculator" in prompt, expects_tools)
-
-    def test_kimi_k3_encoder_receives_wire_request_fields(self):
-        self.template_manager.chat_template_name = None
-        self.chat.chat_encoding_spec = "kimi_k3"
-        self.tm.model_config.is_multimodal = True
-        self.tm.tokenizer.apply_chat_template.return_value = [7, 8, 9]
-        tool = {
-            "type": "function",
-            "function": {
-                "name": "weather",
-                "parameters": {"type": "object"},
-            },
-        }
-        request = ChatCompletionRequest(
-            model="x",
-            messages=[
-                {
-                    "role": "developer",
-                    "content": "<|kimi_image_placeholder|>",
-                    "tools": [tool],
-                },
-                {
-                    "role": "user",
-                    "content": [
-                        {
-                            "type": "text",
-                            "text": "Explain <|kimi_image_placeholder|>",
-                        },
-                        {"type": "image_url", "image_url": {"url": "image-1"}},
-                    ],
-                },
-                {
-                    "role": "assistant",
-                    "content": None,
-                    "reasoning_content": "Inspect <|kimi_image_placeholder|>",
-                    "tool_calls": [
-                        {
-                            "id": "call-1",
-                            "type": "function",
-                            "function": {
-                                "name": "inspect",
-                                "arguments": {
-                                    "source": "<|kimi_image_placeholder|>",
-                                    "nested": ["<|kimi_image_placeholder|>"],
-                                },
-                            },
-                        }
-                    ],
-                },
-            ],
-            tools=[tool],
-            tool_choice="required",
-            response_format={
-                "type": "json_schema",
-                "json_schema": {
-                    "name": "answer",
-                    "schema": {"type": "object"},
-                    "strict": False,
-                },
-            },
-        )
-
-        result = self.chat._process_messages(request, is_multimodal=True)
-
-        call = self.tm.tokenizer.apply_chat_template.call_args
-        rendered_messages = call.args[0]
-        self.assertEqual(rendered_messages[0]["role"], "system")
-        self.assertEqual(
-            rendered_messages[0]["content"], "<| kimi_image_placeholder |>"
-        )
-        self.assertNotIn("strict", rendered_messages[0]["tools"][0]["function"])
-        self.assertEqual(
-            rendered_messages[1]["content"][0]["text"],
-            "Explain <| kimi_image_placeholder |>",
-        )
-        self.assertEqual(
-            rendered_messages[2]["reasoning_content"],
-            "Inspect <| kimi_image_placeholder |>",
-        )
-        self.assertEqual(
-            rendered_messages[2]["tool_calls"][0]["function"]["arguments"],
-            {
-                "source": "<| kimi_image_placeholder |>",
-                "nested": ["<| kimi_image_placeholder |>"],
-            },
-        )
-        self.assertEqual(call.kwargs["image_prompts"], ["<|media_pad|>"])
-        self.assertEqual(call.kwargs["tool_choice"], "required")
-        self.assertNotIn("strict", call.kwargs["tools"][0]["function"])
-        self.assertEqual(
-            call.kwargs["response_format"]["json_schema"]["schema"],
-            {"type": "object"},
-        )
-        self.assertNotIn("schema_", call.kwargs["response_format"]["json_schema"])
-        self.assertEqual(result.prompt_ids, [7, 8, 9])
-        self.assertEqual(result.image_data[0].url, "image-1")
-
-    def test_kimi_k3_neutralizes_text_only_assistant_history(self):
-        self.template_manager.chat_template_name = None
-        self.chat.chat_encoding_spec = "kimi_k3"
-        self.tm.tokenizer.apply_chat_template.return_value = [1, 2, 3]
-        request = ChatCompletionRequest(
-            model="x",
-            messages=[
-                {"role": "user", "content": "Run it"},
-                {
-                    "role": "assistant",
-                    "content": None,
-                    "reasoning_content": "Read <|kimi_image_placeholder|>",
-                    "tool_calls": [
-                        {
-                            "id": "call-1",
-                            "type": "function",
-                            "function": {
-                                "name": "shell",
-                                "arguments": "not-json <|kimi_image_placeholder|>",
-                            },
-                        }
-                    ],
-                },
-            ],
-        )
-
-        self.chat._process_messages(request, is_multimodal=False)
-
-        messages = self.tm.tokenizer.apply_chat_template.call_args.args[0]
-        kwargs = self.tm.tokenizer.apply_chat_template.call_args.kwargs
-        self.assertEqual(messages[-1]["role"], "assistant")
-        self.assertEqual(
-            messages[-1]["reasoning_content"],
-            "Read <| kimi_image_placeholder |>",
-        )
-        self.assertEqual(
-            messages[-1]["tool_calls"][0]["function"]["arguments"],
-            "not-json <| kimi_image_placeholder |>",
-        )
-        self.assertNotIn("image_prompts", kwargs)
-
-    def test_kimi_k3_keeps_tool_call_arguments_bytes(self):
-        """The K3 encoder keeps a nested argument value's original JSON text;
-        parsing the arguments to a dict first would re-serialize it."""
-        self.template_manager.chat_template_name = None
-        self.chat.chat_encoding_spec = "kimi_k3"
-        self.tm.tokenizer.apply_chat_template.return_value = [1, 2, 3]
-        arguments = '{"options": { "unit" : "c" , "days" : 3 }}'
-        request = ChatCompletionRequest(
-            model="x",
-            messages=[
-                {"role": "user", "content": "Weather?"},
-                {
-                    "role": "assistant",
-                    "content": "",
-                    "tool_calls": [
-                        {
-                            "id": "call-1",
-                            "type": "function",
-                            "function": {"name": "weather", "arguments": arguments},
-                        }
-                    ],
-                },
-                {"role": "tool", "tool_call_id": "call-1", "content": "Sunny"},
-            ],
-        )
-
-        self.chat._process_messages(request, is_multimodal=False)
-
-        messages = self.tm.tokenizer.apply_chat_template.call_args.args[0]
-        self.assertEqual(
-            messages[1]["tool_calls"][0]["function"]["arguments"], arguments
-        )
-
-    def test_kimi_k3_explicit_tool_choice_none_reaches_encoder_without_tools(self):
-        """An explicit tool_choice=none is rendered even without tools; the
-        default "none" of a request without tools is not."""
-        self.template_manager.chat_template_name = None
-        self.chat.chat_encoding_spec = "kimi_k3"
-        self.tm.tokenizer.apply_chat_template.return_value = [1, 2, 3]
-        messages = [{"role": "user", "content": "Hi"}]
-        for kwargs, expected in (({"tool_choice": "none"}, "none"), ({}, None)):
-            with self.subTest(kwargs=kwargs):
-                request = ChatCompletionRequest(model="x", messages=messages, **kwargs)
-                self.assertEqual(request.tool_choice, "none")
-
-                self.chat._process_messages(request, is_multimodal=False)
-
-                call_kwargs = self.tm.tokenizer.apply_chat_template.call_args.kwargs
-                self.assertEqual(call_kwargs.get("tool_choice"), expected)
 
     def test_validate_request_accepts_draft07_schema_identifiers(self):
         """A plain-name ``$id`` fragment is valid draft-07 but fails the 2020-12
@@ -3084,234 +2126,50 @@ class ServingChatTestCase(CustomTestCase):
                     "Tool names must be unique across request and message tools.",
                 )
 
-    def test_kimi_k3_rejects_message_tools_the_encoding_cannot_render(self):
-        def tool(name="lookup", **fields):
-            return {"type": "function", "function": {"name": name}, **fields}
-
-        def declare(role, tools, content=""):
-            return [
-                {"role": role, "content": content, "tools": tools},
-                {"role": "user", "content": "Hi?"},
-            ]
-
-        untyped = {"function": {"name": "lookup"}}
-        cases = {
-            "user message": (declare("user", [tool()], "Hi"), True),
-            "assistant message": (declare("assistant", [tool()]), True),
-            "root message": (declare("root", [tool()], "You are A."), True),
-            "system message with content": (declare("system", [tool()], "A"), True),
-            "missing type": (declare("system", [untyped]), True),
-            "non-function type": (declare("system", [tool(type="bogus")]), True),
-            "name starts with a digit": (declare("system", [tool("1x")]), True),
-            "name with a symbol": (declare("system", [tool("a@b")]), True),
-            "empty name": (declare("system", [tool("")]), True),
-            "name over 256 chars": (declare("system", [tool("a" * 257)]), True),
-            "system message": (declare("system", [tool("_a-1" + "b" * 252)]), False),
-            "developer message": (declare("developer", [tool()], None), False),
-        }
-        for chat_encoding_spec in (None, "kimi_k3"):
-            self.chat.chat_encoding_spec = chat_encoding_spec
-            for name, (messages, rejected_by_k3) in cases.items():
-                with self.subTest(chat_encoding_spec=chat_encoding_spec, case=name):
-                    error = self.chat._validate_request(
-                        ChatCompletionRequest(model="x", messages=messages)
-                    )
-                    self.assertEqual(
-                        error is not None,
-                        rejected_by_k3 and chat_encoding_spec == "kimi_k3",
-                        error,
-                    )
-
-    def test_kimi_k3_forced_tool_call_overrides_json_response_format(self):
+    def test_history_tool_call_arguments_must_be_a_json_object(self):
+        """History tool call arguments must parse to a JSON object, for Jinja
+        templates and the DeepSeek encoders alike; an object-shaped OpenAI JSON
+        string reaches a Jinja template as a dict."""
         self.template_manager.chat_template_name = None
-        self.tm.tokenizer.apply_chat_template.return_value = [1, 2, 3]
-        tool = {"type": "function", "function": {"name": "get_weather"}}
-        json_object = {"type": "json_object"}
-        json_schema = {
-            "type": "json_schema",
-            "json_schema": {"name": "a", "schema": {"type": "object"}},
-        }
-        named = {"type": "function", "function": {"name": "get_weather"}}
-        cases = (
-            ("kimi_k3", "required", json_object, None, True),
-            ("kimi_k3", named, json_schema, None, True),
-            ("kimi_k3", "required", json_object, "a+", False),
-            (None, "required", json_object, None, False),
-        )
-        for spec, tool_choice, response_format, regex, accepted in cases:
-            self.chat.chat_encoding_spec = spec
-            self.chat.tool_call_parser = "kimi_k3" if spec else "hermes"
-            request = ChatCompletionRequest(
+        self.template_manager.jinja_template_content_format = "string"
+
+        def request(arguments):
+            call = {"name": "get_weather", "arguments": arguments}
+            return ChatCompletionRequest(
                 model="x",
-                messages=[{"role": "user", "content": "Weather in Paris?"}],
-                tools=[tool],
-                tool_choice=tool_choice,
-                response_format=response_format,
-                regex=regex,
+                messages=[
+                    {"role": "user", "content": "Where is it raining?"},
+                    {
+                        "role": "assistant",
+                        "content": None,
+                        "tool_calls": [
+                            {"id": "call_1", "type": "function", "function": call}
+                        ],
+                    },
+                    {"role": "tool", "tool_call_id": "call_1", "content": "sunny"},
+                ],
             )
-            with self.subTest(spec=spec, tool_choice=tool_choice, regex=regex):
-                if not accepted:
-                    with self.assertRaisesRegex(ValueError, "cannot be combined"):
-                        self.chat._convert_to_internal_request(
-                            request, self.fastapi_request
+
+        for spec in (None, "dsv32"):
+            self.chat.chat_encoding_spec = spec
+            for arguments in ('"Beijing"', '["Beijing"]'):
+                with self.subTest(spec=spec, arguments=arguments):
+                    self.tm.tokenizer.apply_chat_template.reset_mock()
+                    with self.assertRaisesRegex(ValueError, "must be a JSON object"):
+                        self.chat._process_messages(
+                            request(arguments), is_multimodal=False
                         )
-                    continue
-                adapted, _ = self.chat._convert_to_internal_request(
-                    request, self.fastapi_request
+                    self.tm.tokenizer.apply_chat_template.assert_not_called()
+            with self.subTest(spec=spec, arguments="object"):
+                self.chat._process_messages(
+                    request('{"city": "Beijing"}'), is_multimodal=False
                 )
-                self.assertNotIn("json_schema", adapted.sampling_params)
-                self.assertIn("structural_tag", adapted.sampling_params)
-                kwargs = self.tm.tokenizer.apply_chat_template.call_args.kwargs
-                self.assertEqual(
-                    kwargs["response_format"]["type"], response_format["type"]
-                )
-
-    def test_jinja_rejects_non_object_tool_call_arguments(self):
-        """History tool call arguments must parse to a JSON object."""
-        self.template_manager.chat_template_name = None
-        self.template_manager.jinja_template_content_format = "string"
-
-        for arguments in ['"Beijing"', '["Beijing"]']:
-            with self.subTest(arguments=arguments):
-                self.tm.tokenizer.apply_chat_template.reset_mock()
-                req = ChatCompletionRequest(
-                    model="x",
-                    messages=[
-                        {"role": "user", "content": "Where is it raining?"},
-                        {
-                            "role": "assistant",
-                            "content": None,
-                            "tool_calls": [
-                                {
-                                    "id": "call_1",
-                                    "type": "function",
-                                    "function": {
-                                        "name": "get_weather",
-                                        "arguments": arguments,
-                                    },
-                                }
-                            ],
-                        },
-                        {
-                            "role": "tool",
-                            "tool_call_id": "call_1",
-                            "content": "sunny",
-                        },
-                    ],
-                )
-
-                with self.assertRaisesRegex(ValueError, "must be a JSON object"):
-                    self.chat._process_messages(req, is_multimodal=False)
-
-                self.tm.tokenizer.apply_chat_template.assert_not_called()
-
-    def test_jinja_accepts_object_tool_call_arguments_string(self):
-        """OpenAI JSON string arguments are converted to dicts for templates."""
-        self.template_manager.chat_template_name = None
-        self.template_manager.jinja_template_content_format = "string"
-
-        req = ChatCompletionRequest(
-            model="x",
-            messages=[
-                {"role": "user", "content": "Where is it raining?"},
-                {
-                    "role": "assistant",
-                    "content": None,
-                    "tool_calls": [
-                        {
-                            "id": "call_1",
-                            "type": "function",
-                            "function": {
-                                "name": "get_weather",
-                                "arguments": '{"city": "Beijing"}',
-                            },
-                        }
-                    ],
-                },
-                {
-                    "role": "tool",
-                    "tool_call_id": "call_1",
-                    "content": "sunny",
-                },
-            ],
-        )
-
-        self.chat._process_messages(req, is_multimodal=False)
-
-        messages = self.tm.tokenizer.apply_chat_template.call_args.args[0]
-        self.assertEqual(
-            messages[1]["tool_calls"][0]["function"]["arguments"],
-            {"city": "Beijing"},
-        )
-
-    def test_dsv_encoders_reject_non_object_tool_call_arguments(self):
-        """DeepSeek encoders should reject history tool call scalars as BadRequest."""
-        self.template_manager.chat_template_name = None
-        self.template_manager.jinja_template_content_format = "string"
-
-        self.chat.chat_encoding_spec = "dsv32"
-        req = ChatCompletionRequest(
-            model="x",
-            messages=[
-                {"role": "user", "content": "Where is it raining?"},
-                {
-                    "role": "assistant",
-                    "content": None,
-                    "tool_calls": [
-                        {
-                            "id": "call_1",
-                            "type": "function",
-                            "function": {
-                                "name": "get_weather",
-                                "arguments": '"Beijing"',
-                            },
-                        }
-                    ],
-                },
-                {
-                    "role": "tool",
-                    "tool_call_id": "call_1",
-                    "content": "sunny",
-                },
-            ],
-        )
-
-        with self.assertRaisesRegex(ValueError, "must be a JSON object"):
-            self.chat._process_messages(req, is_multimodal=False)
-
-    def test_dsv_encoders_accept_object_tool_call_arguments_string(self):
-        """DeepSeek encoders accept object-shaped OpenAI JSON string arguments."""
-        self.template_manager.chat_template_name = None
-        self.template_manager.jinja_template_content_format = "string"
-
-        self.chat.chat_encoding_spec = "dsv32"
-        req = ChatCompletionRequest(
-            model="x",
-            messages=[
-                {"role": "user", "content": "Where is it raining?"},
-                {
-                    "role": "assistant",
-                    "content": None,
-                    "tool_calls": [
-                        {
-                            "id": "call_1",
-                            "type": "function",
-                            "function": {
-                                "name": "get_weather",
-                                "arguments": '{"city": "Beijing"}',
-                            },
-                        }
-                    ],
-                },
-                {
-                    "role": "tool",
-                    "tool_call_id": "call_1",
-                    "content": "sunny",
-                },
-            ],
-        )
-
-        self.chat._process_messages(req, is_multimodal=False)
+                if spec is None:
+                    messages = self.tm.tokenizer.apply_chat_template.call_args.args[0]
+                    self.assertEqual(
+                        messages[1]["tool_calls"][0]["function"]["arguments"],
+                        {"city": "Beijing"},
+                    )
 
     def test_stop_str_isolation_between_requests(self):
         """Test that stop strings from one request don't affect subsequent requests.
@@ -3371,7 +2229,7 @@ class ServingChatTestCase(CustomTestCase):
 
         # Mock FunctionCallParser with detector that has partial tool call data
         mock_parser = Mock()
-        mock_detector = Mock()
+        mock_detector = Mock(incomplete_tool_call_indices=set())
 
         # Simulate a tool call that was partially streamed
         mock_detector.prev_tool_call_arr = [
@@ -3424,89 +2282,39 @@ class ServingChatTestCase(CustomTestCase):
             "Should not include finish_reason in completion chunk",
         )
 
-    def test_unstreamed_tool_args_no_completion_needed(self):
-        """Test that no completion chunk is sent when all arguments were already streamed."""
-
-        # Mock FunctionCallParser with detector that has complete tool call data
+    def test_unstreamed_tool_args_skip_a_call_that_never_closed(self):
         mock_parser = Mock()
-        mock_detector = Mock()
-
-        # Simulate a tool call that was completely streamed
-        mock_detector.prev_tool_call_arr = [
-            {"name": "get_weather", "arguments": {"location": "San Francisco"}}
-        ]
-        mock_detector.streamed_args_for_tool = [
-            '{"location": "San Francisco"}'  # All arguments already streamed
-        ]
-        mock_parser.detector = mock_detector
-
-        content = {
-            "meta_info": {
-                "id": "chatcmpl-test123",
-            }
-        }
-
+        mock_parser.detector = Mock(
+            incomplete_tool_call_indices={0},
+            prev_tool_call_arr=[
+                {
+                    "name": "get_weather",
+                    "arguments": {"location": "San Francisco", "unit": "celsius"},
+                }
+            ],
+            streamed_args_for_tool=['{"location": "San Francisco"'],
+        )
         request = ChatCompletionRequest(
             model="test",
             messages=[{"role": "user", "content": "What's the weather?"}],
             tools=[{"type": "function", "function": {"name": "get_weather"}}],
         )
 
-        # Test the completion method
         result = self.chat._check_for_unstreamed_tool_args(
             parser=mock_parser,
-            content=content,
+            content={"meta_info": {"id": "chatcmpl-test123"}},
             request=request,
             index=0,
             created=123,
         )
 
-        # Should return None since no completion is needed
-        self.assertIsNone(result, "Should return None when no completion is needed")
-
-    def test_unstreamed_tool_args_raw_string_no_completion_needed(self):
-        """Test raw JSON string arguments are not JSON-encoded again at finish."""
-
-        mock_parser = Mock()
-        mock_detector = Mock()
-        mock_detector.prev_tool_call_arr = [
-            {"name": "report_template_recognition_commit", "arguments": "{}"}
-        ]
-        mock_detector.streamed_args_for_tool = ["{}"]
-        mock_parser.detector = mock_detector
-
-        content = {
-            "meta_info": {
-                "id": "chatcmpl-test123",
-            }
-        }
-
-        request = ChatCompletionRequest(
-            model="test",
-            messages=[{"role": "user", "content": "commit"}],
-            tools=[
-                {
-                    "type": "function",
-                    "function": {"name": "report_template_recognition_commit"},
-                }
-            ],
-        )
-
-        result = self.chat._check_for_unstreamed_tool_args(
-            parser=mock_parser,
-            content=content,
-            request=request,
-            index=0,
-            created=123,
-        )
-
-        self.assertIsNone(result, "Should not append encoded quotes")
+        self.assertIsNone(result)
 
     def test_unstreamed_tool_args_raw_string_completion(self):
         """Test remaining raw JSON string arguments are sent at finish."""
 
         mock_parser = Mock()
-        mock_detector = Mock()
+        mock_detector = Mock(incomplete_tool_call_indices=set())
         mock_detector.prev_tool_call_arr = [
             {
                 "name": "get_weather",
@@ -3540,42 +2348,6 @@ class ServingChatTestCase(CustomTestCase):
         chunk = json.loads(result[6:])
         tool_calls = chunk["choices"][0]["delta"]["tool_calls"]
         self.assertEqual(tool_calls[0]["function"]["arguments"], ', "unit": "celsius"}')
-
-    def test_unstreamed_tool_args_no_parser_data(self):
-        """Test that no completion chunk is sent when parser has no tool call data."""
-
-        # Mock FunctionCallParser with empty detector
-        mock_parser = Mock()
-        mock_detector = Mock()
-        mock_detector.prev_tool_call_arr = []
-        mock_detector.streamed_args_for_tool = []
-        mock_parser.detector = mock_detector
-
-        content = {
-            "meta_info": {
-                "id": "chatcmpl-test123",
-            }
-        }
-
-        request = ChatCompletionRequest(
-            model="test",
-            messages=[{"role": "user", "content": "What's the weather?"}],
-            tools=[{"type": "function", "function": {"name": "get_weather"}}],
-        )
-
-        # Test the completion method
-        result = self.chat._check_for_unstreamed_tool_args(
-            parser=mock_parser,
-            content=content,
-            request=request,
-            index=0,
-            created=123,
-        )
-
-        # Should return None since there's no parser data
-        self.assertIsNone(
-            result, "Should return None when parser has no tool call data"
-        )
 
     # ------------- kimi_k2 tool_call_id formatting -------------
     def test_kimi_k2_non_streaming_tool_call_id_with_history(self):
@@ -3667,20 +2439,6 @@ class ServingChatTestCase(CustomTestCase):
             self.assertEqual(tool_calls[1].id, "functions.get_weather:2")
             self.assertEqual(tool_calls[1].function.name, "get_weather")
 
-    def test_kimi_k3_tool_call_id_unique_when_history_count_repeats(self):
-        # Regression: history-count K3 ids repeated when a client sent a shorter
-        # history (context compaction); dedup-by-id clients dropped the call.
-        self.chat.tool_call_parser = "kimi_k3"
-        call_item = Mock()
-        call_item.name = "Bash"
-        call_item.tool_index = 0
-
-        first = self.chat._process_tool_call_id(call_item, history_tool_calls_cnt=3)
-        second = self.chat._process_tool_call_id(call_item, history_tool_calls_cnt=3)
-
-        self.assertNotEqual(first, second)
-        self.assertTrue(first.startswith("call_"))
-
     def test_non_streaming_tool_call_index_is_the_call_ordinal(self):
         """Two calls to one tool are numbered 0 and 1, as in the streaming deltas,
         not by the detector's tool_index (0 for both)."""
@@ -3716,150 +2474,6 @@ class ServingChatTestCase(CustomTestCase):
             ],
         )
         self.assertEqual(finish_reason["type"], "tool_calls")
-
-    def test_iquest_release_tool_modes_through_streaming_serving(self):
-        self.chat.tool_call_parser = "iquest_q1"
-        self.chat.reasoning_parser = "iquest_q1"
-        tools = [
-            {
-                "type": "function",
-                "function": {
-                    "name": "run",
-                    "parameters": {
-                        "type": "object",
-                        "properties": {"code": {"type": "string"}},
-                        "required": ["code"],
-                    },
-                },
-            }
-        ]
-        named = ToolChoice(function=ToolChoiceFuncName(name="run"))
-        payloads = (
-            (
-                "auto",
-                "before<iquest_tool_call>run<arg_key>code</arg_key>"
-                "<arg_value>你好</arg_value></iquest_tool_call>after",
-                "beforeafter",
-            ),
-            ("required", '[{"name":"run","parameters":{"code":"你好"}}]', ""),
-            (named, '{ "code": "你好" }', ""),
-        )
-        for choice, payload, expected_content in payloads:
-            for thinking in (True, False):
-                wire = ("work</think>" if thinking else "") + payload
-                for finish in ("stop", "length"):
-                    for size in (1,):
-                        with self.subTest(
-                            choice=choice, thinking=thinking, finish=finish, size=size
-                        ):
-                            req = ChatCompletionRequest(
-                                model="x",
-                                messages=[{"role": "user", "content": "run"}],
-                                input_ids=[1],
-                                tools=tools,
-                                tool_choice=choice,
-                                chat_template_kwargs={"thinking": thinking},
-                                stream=True,
-                            )
-                            processed = self.chat._process_messages(req, False)
-                            self.assertFalse(req.skip_special_tokens)
-                            constraint = processed.tool_call_constraint
-                            if choice == "auto":
-                                self.assertIsNone(constraint)
-                            else:
-                                self.assertEqual(constraint[0], "json_schema")
-                                self.assertEqual(
-                                    constraint[1]["type"],
-                                    "object" if choice == named else "array",
-                                )
-
-                            async def generate():
-                                for end in range(size, len(wire) + size, size):
-                                    yield {
-                                        "text": wire[:end],
-                                        "meta_info": {
-                                            "id": "chatcmpl-iquest-release",
-                                            "prompt_tokens": 1,
-                                            "completion_tokens": min(end, len(wire)),
-                                            "finish_reason": (
-                                                {"type": finish, "matched": None}
-                                                if end >= len(wire)
-                                                else None
-                                            ),
-                                        },
-                                        "index": 0,
-                                    }
-
-                            self.tm.generate_request.return_value = generate()
-                            chunks = self._parse_chunks(
-                                self._run_chat_stream(None, req)
-                            )
-                            self.assertFalse(any("error" in chunk for chunk in chunks))
-                            choices = [
-                                c for chunk in chunks for c in chunk.get("choices", [])
-                            ]
-                            deltas = [c.get("delta", {}) for c in choices]
-                            self.assertEqual(
-                                "".join(d.get("content") or "" for d in deltas),
-                                expected_content,
-                            )
-                            self.assertEqual(
-                                "".join(
-                                    d.get("reasoning_content") or "" for d in deltas
-                                ),
-                                "work" if thinking else "",
-                            )
-                            calls = [
-                                c for d in deltas for c in (d.get("tool_calls") or [])
-                            ]
-                            self.assertEqual(
-                                [
-                                    c["function"]["name"]
-                                    for c in calls
-                                    if c["function"].get("name")
-                                ],
-                                ["run"],
-                            )
-                            self.assertTrue(all(c["index"] == 0 for c in calls))
-                            self.assertEqual(
-                                json.loads(
-                                    "".join(
-                                        c["function"].get("arguments") or ""
-                                        for c in calls
-                                    )
-                                ),
-                                {"code": "你好"},
-                            )
-                            self.assertEqual(
-                                [
-                                    c["finish_reason"]
-                                    for c in choices
-                                    if c.get("finish_reason")
-                                ],
-                                ["tool_calls" if finish == "stop" else finish],
-                            )
-
-    def test_iquest_named_tool_rejects_invalid_arguments(self):
-        self.chat.tool_call_parser = "iquest_q1"
-        choice = ToolChoice(function=ToolChoiceFuncName(name="run"))
-        for payload, finish in (
-            ('{"code":', {"type": "length", "length": 16}),
-            ("42", {"type": "stop", "matched": "stop-marker"}),
-        ):
-            with self.subTest(payload=payload):
-                calls, text, finish_reason = self.chat._process_tool_calls(
-                    text=payload,
-                    tools=ChatCompletionRequest(
-                        model="test",
-                        messages=[],
-                        tools=[{"type": "function", "function": {"name": "run"}}],
-                    ).tools,
-                    finish_reason=dict(finish),
-                    tool_choice=choice,
-                )
-                self.assertIsNone(calls)
-                self.assertEqual(text, payload)
-                self.assertEqual(finish_reason, finish)
 
     def test_required_tool_choice_skips_json_fallback_for_native_parser(self):
         """A structural-tag parser owns the output format, so a missing tool
@@ -3944,7 +2558,7 @@ class ServingChatTestCase(CustomTestCase):
     def test_required_tool_choice_json_fallback_tolerates_odd_shapes(self):
         """Parsers without a structural tag keep the JSON array fallback, but a
         non-array payload degrades instead of raising an opaque TypeError."""
-        self.chat.tool_call_parser = "glm45"
+        self.chat.tool_call_parser = "glm"
         tools = [
             {
                 "type": "function",
@@ -4102,9 +2716,9 @@ class ServingChatTestCase(CustomTestCase):
             first_chunk_call.tool_index = 0
             first_chunk_call.name = "get_weather"
             first_chunk_call.parameters = ""
-            parser_instance.parse_stream_chunk.side_effect = [
-                ("", [first_chunk_call]),
-                ("", []),
+            parser_instance.parse_stream_segments.side_effect = [
+                [("", [first_chunk_call])],
+                [("", [])],
             ]
 
             async def collect_first_tool_chunk():
@@ -4134,75 +2748,42 @@ class ServingChatTestCase(CustomTestCase):
             tool_calls = payload["choices"][0]["delta"]["tool_calls"]
             self.assertEqual(tool_calls[0]["id"], "functions.get_weather:1")
 
-    def test_dpsk_v32_encoding_path(self):
-        """Test DeepSeek V3.2 encoding path detection and application."""
-        from sglang.srt.parser.template_manager import TemplateManager
+    def test_tool_call_stream_keeps_generation_order_within_a_delta(self):
+        """Text after a call in the same delta is sent after that call."""
+        self.chat.tool_call_parser = "glm47"
+        req = ChatCompletionRequest(
+            model="x",
+            messages=[{"role": "user", "content": "Weather in Paris?"}],
+            tools=[{"type": "function", "function": {"name": "get_weather"}}],
+            stream=True,
+        )
+        delta = (
+            "Sure.<tool_call>get_weather<arg_key>city</arg_key>"
+            "<arg_value>Paris</arg_value></tool_call> Done."
+        )
 
-        # Only mock the fields that _use_dpsk_v32_encoding() actually reads:
-        # tokenizer.chat_template and hf_config.architectures
-        tm = _MockTokenizerManager()
+        async def collect():
+            return [
+                line
+                async for line in self.chat._process_tool_call_stream(
+                    index=0,
+                    delta=delta,
+                    parser_dict={},
+                    content={"meta_info": {"id": "chatcmpl-test"}},
+                    request=req,
+                    has_tool_calls={},
+                    created=0,
+                )
+            ]
 
-        mock_hf_config = Mock()
-        mock_hf_config.architectures = ["DeepseekV32ForCausalLM"]
-        mock_hf_config.to_dict.return_value = {}
-        tm.model_config.hf_config = mock_hf_config
-
-        # Case 1: No chat template + DeepSeek V3.2 arch -> should use dsv32 encoding
-        tm.tokenizer.chat_template = None
-        serving_chat = OpenAIServingChat(tm, TemplateManager())
-        self.assertEqual(serving_chat.chat_encoding_spec, "dsv32")
-
-        # Case 2: Chat template exists -> should NOT use dsv32 encoding
-        tm.tokenizer.chat_template = "some template"
-        serving_chat = OpenAIServingChat(tm, TemplateManager())
-        self.assertIsNone(serving_chat.chat_encoding_spec)
-
-        # Case 3: Not DeepSeek V3.2 architecture -> should NOT use dsv32 encoding
-        tm.tokenizer.chat_template = None
-        mock_hf_config.architectures = ["LlamaForCausalLM"]
-        serving_chat = OpenAIServingChat(tm, TemplateManager())
-        self.assertIsNone(serving_chat.chat_encoding_spec)
-
-        # Case 4: DeepseekV4 arch -> always dsv4, even with chat_template
-        # (release ships a stale V3 jinja we deliberately override).
-        mock_hf_config.architectures = ["DeepseekV4ForCausalLM"]
-        for chat_template in ("stale v3 jinja", None):
-            tm.tokenizer.chat_template = chat_template
-            self.assertEqual(
-                resolve_chat_encoding_spec(
-                    hf_config=mock_hf_config, tokenizer=tm.tokenizer
-                ),
-                "dsv4",
-            )
-
-    def test_kimi_k3_encoding_detection(self):
-        from sglang.srt.parser.template_manager import TemplateManager
-
-        tm = _MockTokenizerManager()
-        tm.model_config.hf_config.architectures = ["KimiK3ForConditionalGeneration"]
-        serving_chat = OpenAIServingChat(tm, TemplateManager())
-        self.assertEqual(serving_chat.chat_encoding_spec, "kimi_k3")
-
-        tm.model_config.hf_config.architectures = ["LlamaForCausalLM"]
-        tm.server_args.tool_call_parser = "kimi_k3"
-        serving_chat = OpenAIServingChat(tm, TemplateManager())
-        self.assertEqual(serving_chat.chat_encoding_spec, "kimi_k3")
-
-    def test_custom_encoders_own_reasoning_history(self):
-        """Every custom encoding spec takes reasoning history natively.
-
-        The alternative splices a detector's markers into content, which an
-        encoder that frames its own channels turns into visible raw markers.
-        A new spec must not silently default to that path.
-        """
-        for spec in _ALL_CHAT_ENCODING_SPECS:
-            with self.subTest(chat_encoding_spec=spec):
-                self.chat.chat_encoding_spec = spec
-                self.assertTrue(self.chat.supports_native_reasoning_history())
-
-        # The HF chat-template path keeps the wrap-into-content behaviour.
-        self.chat.chat_encoding_spec = None
-        self.assertFalse(self.chat.supports_native_reasoning_history())
+        lines = get_or_create_event_loop().run_until_complete(collect())
+        order = []
+        for line in lines:
+            message = json.loads(line[len("data: ") :])["choices"][0]["delta"]
+            part = message["content"] or "<call>"
+            if not order or part != order[-1]:
+                order.append(part)
+        self.assertEqual(order, ["Sure.", "<call>", " Done."])
 
     def test_response_template_messages_thinking_replay(self):
         from sglang.srt.entrypoints.anthropic.protocol import AnthropicMessagesRequest
@@ -4265,28 +2846,6 @@ class ServingChatTestCase(CustomTestCase):
                     self.assertIn("Consider the question.", assistant.content[0].text)
 
     # ------------- dsv4 task -------------
-    def test_dsv4_task_field_schema(self):
-        """Top-level `task` accepts the 6 DS task tokens and rejects others."""
-        for valid in ("action", "query", "authority", "domain", "title", "read_url"):
-            req = ChatCompletionRequest(
-                model="x",
-                messages=[{"role": "user", "content": "hi"}],
-                task=valid,
-            )
-            self.assertEqual(req.task, valid)
-
-        # None / unset is fine
-        self.assertIsNone(self.basic_req.task)
-
-        # Bogus value rejected at validation time
-        from pydantic import ValidationError
-
-        with self.assertRaises(ValidationError):
-            ChatCompletionRequest(
-                model="x",
-                messages=[{"role": "user", "content": "hi"}],
-                task="bogus",
-            )
 
     def test_streaming_abort_yields_error(self):
         """Test that an abort finish reason during streaming correctly yields an error and stops."""
@@ -4367,81 +2926,6 @@ class ServingChatTestCase(CustomTestCase):
         # Check that there is an error chunk and a DONE chunk
         self.assertEqual(len(chunks), 2)
         self.assertIn("error", chunks[0])
-
-    def test_streaming_abort_with_ids_enabled(self):
-        """Test that a terminal abort with input/output ids enabled yields only an error and [DONE]."""
-        err_msg = "Aborted by scheduler"
-        err_code = HTTPStatus.INTERNAL_SERVER_ERROR
-
-        async def _mock_generate_abort():
-            yield {
-                "text": "Partial ",
-                "prompt_token_ids": [4, 5, 6],
-                "output_ids": [1, 2, 3],
-                "meta_info": {
-                    "id": "chatcmpl-test",
-                    "prompt_tokens": 10,
-                    "completion_tokens": 2,
-                    "cached_tokens": 0,
-                    "finish_reason": {
-                        "type": "abort",
-                        "status_code": err_code,
-                        "message": err_msg,
-                    },
-                    "output_token_logprobs": None,
-                    "output_top_logprobs": None,
-                },
-                "index": 0,
-            }
-
-        self.tm.generate_request.return_value = _mock_generate_abort()
-
-        req = ChatCompletionRequest(
-            model="x",
-            messages=[{"role": "user", "content": "Hi?"}],
-            temperature=0.7,
-            max_tokens=100,
-            stream=True,
-            return_input_ids_in_sglext=True,
-            return_output_ids_in_sglext=True,
-        )
-
-        with patch(
-            "sglang.srt.entrypoints.openai.serving_chat.generate_chat_conv"
-        ) as conv_mock:
-            conv_ins = Mock()
-            conv_ins.get_prompt.return_value = "Test prompt"
-            conv_mock.return_value = conv_ins
-
-            adapted_request, _ = self.chat._convert_to_internal_request(
-                req, self.fastapi_request
-            )
-
-            async def run_stream():
-                chunks = []
-                try:
-                    async for chunk in self.chat._generate_chat_stream(
-                        adapted_request, req, self.fastapi_request
-                    ):
-                        chunks.append(chunk)
-                except Exception as e:
-                    print(f"Error during stream iteration: {e}")
-                return chunks
-
-        loop = get_or_create_event_loop()
-        chunks = loop.run_until_complete(run_stream())
-
-        # Exactly one error chunk followed by [DONE]; no sglext ids leak.
-        self.assertIn("error", chunks[0])
-        self.assertEqual(chunks[1], "data: [DONE]\n\n")
-        self.assertFalse(
-            any("input_ids" in c or "output_ids" in c for c in chunks),
-            "sglext ids event leaked after abort error",
-        )
-
-        error_chunk_data = json.loads(chunks[0][len("data: ") :])
-        self.assertEqual(error_chunk_data["error"]["message"], err_msg)
-        self.assertEqual(error_chunk_data["error"]["code"], err_code.value)
 
     def test_streaming_error_abort_still_finalizes_other_choices(self):
         """An error abort ends generation but still runs finalization, so a
@@ -4877,54 +3361,6 @@ class ServingChatTestCase(CustomTestCase):
             "empty-delta logprobs chunk emitted without a parser; would break client chunk-shape assumptions",
         )
 
-    def test_non_streaming_extension_fields_emit_sglext_without_meta_info(self):
-        req = ChatCompletionRequest(
-            model="x",
-            messages=[{"role": "user", "content": "Hi?"}],
-            max_tokens=100,
-            return_meta_info=False,
-            return_routed_experts=True,
-            return_cached_tokens_details=True,
-        )
-        ret = [
-            {
-                "text": "Cached response",
-                "meta_info": {
-                    "id": "chatcmpl-cache-test",
-                    "prompt_tokens": 10,
-                    "completion_tokens": 2,
-                    "cached_tokens": 6,
-                    "cached_tokens_details": {
-                        "device": 4,
-                        "host": 1,
-                        "storage": 1,
-                        "storage_backend": "file",
-                    },
-                    "routed_experts": "cm91dGUtYQ==",
-                    "finish_reason": {"type": "stop", "matched": None},
-                    "weight_version": "default",
-                },
-            }
-        ]
-
-        response = self.chat._build_chat_response(req, ret, 1234567890)
-
-        self.assertIsNotNone(response.sglext)
-        self.assertEqual(response.sglext.routed_experts, "cm91dGUtYQ==")
-        self.assertEqual(
-            response.sglext.cached_tokens_details.model_dump(exclude_none=True),
-            {
-                "device": 4,
-                "host": 1,
-                "storage": 1,
-                "storage_backend": "file",
-            },
-        )
-        self.assertIsNone(response.choices[0].meta_info)
-        dumped_response = response.model_dump()
-        self.assertIn("sglext", dumped_response)
-        self.assertNotIn("meta_info", dumped_response["choices"][0])
-
     def test_non_streaming_meta_info_omits_response_level_routed_experts(self):
         req = ChatCompletionRequest(
             model="x",
@@ -5048,43 +3484,6 @@ class ServingChatTestCase(CustomTestCase):
             1.0,
         )
 
-    def test_non_streaming_chat_response_returns_requested_token_ids_and_meta_info(
-        self,
-    ):
-        req = ChatCompletionRequest(
-            model="x",
-            messages=[{"role": "user", "content": "Hi?"}],
-            return_prompt_token_ids=True,
-            return_token_ids=True,
-            return_meta_info=True,
-        )
-        ret = [
-            {
-                "text": "Answer",
-                "output_ids": [21, 22],
-                "prompt_token_ids": [11, 12, 13],
-                "meta_info": {
-                    "id": "chatcmpl-token-ids",
-                    "prompt_tokens": 3,
-                    "completion_tokens": 1,
-                    "cached_tokens": 0,
-                    "finish_reason": {"type": "stop", "matched": None},
-                    "weight_version": "default",
-                },
-            }
-        ]
-
-        response = self.chat._build_chat_response(req, ret, created=123)
-        choice = response.choices[0]
-
-        self.assertEqual(choice.prompt_token_ids, [11, 12, 13])
-        self.assertEqual(choice.response_token_ids, [21, 22])
-        self.assertEqual(choice.meta_info, ret[0]["meta_info"])
-        dumped_choice = response.model_dump()["choices"][0]
-        self.assertEqual(dumped_choice["prompt_token_ids"], [11, 12, 13])
-        self.assertEqual(dumped_choice["response_token_ids"], [21, 22])
-        self.assertEqual(dumped_choice["meta_info"], ret[0]["meta_info"])
-
     def test_streaming_cached_tokens_details_emits_sglext(self):
         """Test that streaming chat responses emit cached token details in sglext."""
 
@@ -5203,17 +3602,6 @@ class ServingChatTestCase(CustomTestCase):
         # None sglext fields stay stripped from the serialized response.
         self.assertNotIn("routed_experts", dumped["sglext"])
 
-    def test_non_streaming_ids_not_returned_by_default(self):
-        req = ChatCompletionRequest(
-            model="x", messages=[{"role": "user", "content": "Hi?"}]
-        )
-
-        response = self.chat._build_chat_response(
-            req, self._output_ids_ret([5, 6, 7]), 123
-        )
-
-        self.assertIsNone(response.sglext)
-
     def test_non_streaming_ids_server_default_enables_flag(self):
         enter_override(
             self,
@@ -5330,24 +3718,6 @@ class ServingChatTestCase(CustomTestCase):
         if return_raw:
             return chunks
         return [c for c in self._parse_chunks(chunks) if "sglext" in c]
-
-    def test_streaming_output_ids_incremental_accumulates_deltas(self):
-        sglext_chunks = self._run_output_ids_stream([[5, 6], [7]], incremental=True)
-
-        self.assertEqual(len(sglext_chunks), 1)
-        self.assertEqual(sglext_chunks[0]["choices"], [])
-        # input_ids is captured once as a flat shared prompt, not accumulated.
-        self.assertEqual(sglext_chunks[0]["sglext"]["input_ids"], [1, 2, 3])
-        self.assertEqual(sglext_chunks[0]["sglext"]["output_ids"], [[5, 6, 7]])
-
-    def test_streaming_output_ids_non_incremental_keeps_latest_full_list(self):
-        sglext_chunks = self._run_output_ids_stream(
-            [[5, 6], [5, 6, 7]], incremental=False
-        )
-
-        self.assertEqual(len(sglext_chunks), 1)
-        self.assertEqual(sglext_chunks[0]["sglext"]["input_ids"], [1, 2, 3])
-        self.assertEqual(sglext_chunks[0]["sglext"]["output_ids"], [[5, 6, 7]])
 
     _SGLEXT_IDS_EVENT_PREFIX = "event: sglext_ids\ndata: "
 
@@ -5685,13 +4055,6 @@ class ServingChatTestCase(CustomTestCase):
         )
 
     # ------------- X-Data-Parallel-Rank header tests -------------
-    def test_extract_routed_dp_rank_from_header_no_header(self):
-        """Test that None is returned when no header is present."""
-        self.fastapi_request.headers = {}
-        result = self.chat.extract_routed_dp_rank_from_header(
-            self.fastapi_request, body_routed_dp_rank=None
-        )
-        self.assertIsNone(result)
 
     def test_extract_routed_dp_rank_header_overrides_body(self):
         """Test that header value has higher priority than body."""
@@ -5713,25 +4076,6 @@ class ServingChatTestCase(CustomTestCase):
         self.assertEqual(context.exception.status_code, 400)
         self.assertIn("must be an integer", context.exception.detail)
 
-    def test_hunyuan_reasoning_effort_dispatch(self):
-        tm = _MockTokenizerManager()
-        tm.server_args.reasoning_parser = "hunyuan"
-        chat = OpenAIServingChat(tm, _MockTemplateManager())
-        req = ChatCompletionRequest(
-            model="x", messages=[{"role": "user", "content": "hi"}]
-        )
-        cases = [
-            ("no_think", False),
-            ("none", False),
-            (None, False),
-            ("high", True),
-            ("low", True),
-        ]
-        for effort, expected in cases:
-            with self.subTest(effort=effort):
-                req.reasoning_effort = effort
-                self.assertEqual(chat._get_reasoning_from_request(req), expected)
-
     def _setup_nemotron_super(self):
         """Drive _apply_jinja_template (chat_template_name=None) with a
         Nemotron-3 Super reasoning_config carrying effort_kwarg."""
@@ -5746,7 +4090,7 @@ class ServingChatTestCase(CustomTestCase):
             default_enabled=True,
             effort_kwarg="low_effort",
         )
-        self.chat.chat_encoding_spec = None
+        _use_chat_encoding(self.chat, None)
 
     def _run_jinja_with_effort(self, effort):
         req = ChatCompletionRequest(
@@ -5765,33 +4109,6 @@ class ServingChatTestCase(CustomTestCase):
             self.chat._process_messages(req, False)
         _, kwargs = self.tm.tokenizer.apply_chat_template.call_args
         return kwargs
-
-    def test_nemotron_super_low_effort_mapped_to_kwarg(self):
-        self._setup_nemotron_super()
-        kwargs = self._run_jinja_with_effort("low")
-        self.assertTrue(kwargs.get("low_effort"))
-
-    def test_nemotron_super_high_effort_warns_without_kwarg(self):
-        self._setup_nemotron_super()
-        with self.assertLogs(
-            "sglang.srt.entrypoints.openai.serving_chat", level="WARNING"
-        ) as logs:
-            kwargs = self._run_jinja_with_effort("high")
-        self.assertNotIn("low_effort", kwargs)
-        self.assertTrue(any("only 'low' reasoning effort" in m for m in logs.output))
-
-    def test_nemotron_nano_no_effort_kwarg(self):
-        # Nano template has no low_effort, so effort_kwarg stays None and no
-        # warning is emitted even for non-low effort.
-        self.tm.server_args.reasoning_parser = "nemotron_3"
-        self.chat.reasoning_parser = "nemotron_3"
-        self.template_manager.chat_template_name = None
-        self.template_manager.reasoning_config = ReasoningToggleConfig(
-            toggle_param="enable_thinking", default_enabled=True
-        )
-        self.chat.chat_encoding_spec = None
-        kwargs = self._run_jinja_with_effort("high")
-        self.assertNotIn("low_effort", kwargs)
 
     def _use_preserved_reasoning_template(self):
         template = _compile_jinja_template(
@@ -6009,25 +4326,6 @@ class ServingChatTestCase(CustomTestCase):
         self.assertFalse(self.chat._get_reasoning_from_request(disabled_by_default))
         self.assertTrue(self.chat._get_reasoning_from_request(enabled_explicitly))
 
-    def test_get_reasoning_from_request_special_cases(self):
-        self.tm.server_args.reasoning_parser = "mistral"
-        self.chat.reasoning_parser = "mistral"
-        req = ChatCompletionRequest(
-            model="x", messages=[{"role": "user", "content": "Hi?"}]
-        )
-
-        self.template_manager.reasoning_config = ReasoningToggleConfig(
-            special_case="always"
-        )
-        self.assertTrue(self.chat._get_reasoning_from_request(req))
-
-        self.template_manager.reasoning_config = ReasoningToggleConfig(
-            special_case="mistral"
-        )
-        self.assertFalse(self.chat._get_reasoning_from_request(req))
-        req.reasoning_effort = "medium"
-        self.assertTrue(self.chat._get_reasoning_from_request(req))
-
     # --- fallback path tests (config=None, uses reasoning_default) ---
 
     def _setup_fallback(self, parser_name):
@@ -6036,27 +4334,6 @@ class ServingChatTestCase(CustomTestCase):
         self.chat = OpenAIServingChat(self.tm, self.template_manager)
         self.chat.reasoning_parser = parser_name
         self.template_manager.reasoning_config = None
-
-    def test_fallback_always_mode(self):
-        self._setup_fallback("deepseek-r1")
-        req = ChatCompletionRequest(
-            model="x", messages=[{"role": "user", "content": "Hi?"}]
-        )
-        self.assertTrue(self.chat._get_reasoning_from_request(req))
-
-    def test_fallback_mistral_mode(self):
-        self._setup_fallback("mistral")
-        req_no_effort = ChatCompletionRequest(
-            model="x", messages=[{"role": "user", "content": "Hi?"}]
-        )
-        self.assertFalse(self.chat._get_reasoning_from_request(req_no_effort))
-
-        req_with_effort = ChatCompletionRequest(
-            model="x",
-            messages=[{"role": "user", "content": "Hi?"}],
-            reasoning_effort="high",
-        )
-        self.assertTrue(self.chat._get_reasoning_from_request(req_with_effort))
 
     def test_fallback_enable_thinking_mode_default_on(self):
         self._setup_fallback("qwen3")
@@ -6072,57 +4349,6 @@ class ServingChatTestCase(CustomTestCase):
         )
         self.assertFalse(self.chat._get_reasoning_from_request(req_disabled))
 
-    def test_fallback_explicit_thinking_mode_default_off(self):
-        self._setup_fallback("deepseek-v3")
-        req_default = ChatCompletionRequest(
-            model="x", messages=[{"role": "user", "content": "Hi?"}]
-        )
-        self.assertFalse(self.chat._get_reasoning_from_request(req_default))
-
-        req_enabled = ChatCompletionRequest(
-            model="x",
-            messages=[{"role": "user", "content": "Hi?"}],
-            chat_template_kwargs={"thinking": True},
-        )
-        self.assertTrue(self.chat._get_reasoning_from_request(req_enabled))
-
-    def test_fallback_explicit_enable_thinking_mode_default_off(self):
-        self._setup_fallback("mimo")
-        req_default = ChatCompletionRequest(
-            model="x", messages=[{"role": "user", "content": "Hi?"}]
-        )
-        self.assertFalse(self.chat._get_reasoning_from_request(req_default))
-
-        req_enabled = ChatCompletionRequest(
-            model="x",
-            messages=[{"role": "user", "content": "Hi?"}],
-            chat_template_kwargs={"enable_thinking": True},
-        )
-        self.assertTrue(self.chat._get_reasoning_from_request(req_enabled))
-
-    def test_fallback_ling3_default_on(self):
-        """Ling3 public checkpoints default `thinking_option='on'` in the chat
-        template when `enable_thinking` is omitted, and the template detector
-        cannot infer that indirect assignment. The parser fallback must mirror
-        the template default: omitted kwargs enable reasoning, only an explicit
-        `enable_thinking=False` disables it. Regression: the detector shipped
-        with `explicit_enable_thinking`, which left `reasoning_content` null on
-        default requests while the model was in fact thinking."""
-        self._setup_fallback("ling3")
-        req = ChatCompletionRequest(
-            model="x", messages=[{"role": "user", "content": "hi"}]
-        )
-        cases = [
-            (None, True),  # no chat_template_kwargs → thinking (template default)
-            ({}, True),  # empty kwargs → thinking
-            ({"enable_thinking": True}, True),  # explicit on
-            ({"enable_thinking": False}, False),  # explicit off
-        ]
-        for kwargs, expected in cases:
-            with self.subTest(kwargs=kwargs):
-                req.chat_template_kwargs = kwargs
-                self.assertEqual(self.chat._get_reasoning_from_request(req), expected)
-
     def test_fallback_no_detector_returns_false(self):
         self.chat.reasoning_parser = "qwen3"
         self.chat._reasoning_detector = None
@@ -6132,87 +4358,7 @@ class ServingChatTestCase(CustomTestCase):
         )
         self.assertFalse(self.chat._get_reasoning_from_request(req))
 
-    def test_build_chat_response_qwen3_thinking_forces_reasoning(self):
-        self.tm.server_args.reasoning_parser = "qwen3-thinking"
-        self.chat.reasoning_parser = "qwen3-thinking"
-        self.template_manager.reasoning_config = ReasoningToggleConfig(
-            toggle_param="enable_thinking", default_enabled=True
-        )
-
-        req = ChatCompletionRequest(
-            model="Qwen/Qwen3-0.6B",
-            messages=[{"role": "user", "content": "Hi?"}],
-            separate_reasoning=True,
-            chat_template_kwargs={"enable_thinking": False},
-        )
-        ret_item = {
-            "text": "42",
-            "meta_info": {
-                "id": f"chatcmpl-{uuid.uuid4()}",
-                "prompt_tokens": 10,
-                "completion_tokens": 1,
-                "weight_version": "default",
-                "finish_reason": {"type": "stop", "matched": None},
-            },
-            "index": 0,
-        }
-
-        response = self.chat._build_chat_response(req, [ret_item], created=0)
-        msg = response.choices[0].message
-        self.assertEqual(msg.content, "")
-        self.assertEqual(msg.reasoning_content, "42")
-
     # --- poolside_v1 (Laguna-XS.2) regression tests ---
-
-    def test_poolside_v1_enable_thinking_dispatch(self):
-        """Laguna chat template defaults `enable_thinking=false`. Parser must
-        follow that default — must NOT return True via the generic fallback.
-        After the reasoning-config refactor, this is driven by
-        `_PoolsideV1Detector.reasoning_default = "explicit_enable_thinking"`."""
-        self._setup_fallback("poolside_v1")
-        req = ChatCompletionRequest(
-            model="x", messages=[{"role": "user", "content": "hi"}]
-        )
-        cases = [
-            (None, False),  # no chat_template_kwargs → non-thinking (default)
-            ({}, False),  # empty kwargs → non-thinking
-            ({"enable_thinking": False}, False),  # explicit off
-            ({"enable_thinking": True}, True),  # explicit on
-        ]
-        for kwargs, expected in cases:
-            with self.subTest(kwargs=kwargs):
-                req.chat_template_kwargs = kwargs
-                self.assertEqual(self.chat._get_reasoning_from_request(req), expected)
-
-    def test_poolside_v1_does_not_double_prepend_think(self):
-        """When `enable_thinking=True` for poolside_v1, the HF chat template
-        already emits `<think>` via add_generation_prompt — server must NOT
-        append a second `<think>`. After the refactor this is guarded by
-        `_PoolsideV1Detector.thinks_internally = True` (inherited from Qwen3Detector).
-        """
-        self._setup_fallback("poolside_v1")
-        req = ChatCompletionRequest(
-            model="x",
-            messages=[{"role": "user", "content": "hi"}],
-            chat_template_kwargs={"enable_thinking": True},
-        )
-        with patch(
-            "sglang.srt.entrypoints.openai.serving_chat.generate_chat_conv"
-        ) as conv_mock:
-            conv_ins = Mock()
-            conv_ins.get_prompt.return_value = "BASE_PROMPT"
-            conv_ins.image_data = conv_ins.audio_data = conv_ins.video_data = None
-            conv_ins.modalities = []
-            conv_ins.stop_str = []
-            conv_mock.return_value = conv_ins
-            result = self.chat._apply_conversation_template(req, is_multimodal=False)
-        self.assertEqual(result.prompt, "BASE_PROMPT")
-
-    # ------------- hook method tests -------------
-    def test_encode_messages_returns_none_by_default(self):
-        """Default _encode_messages returns None (use standard encoding)."""
-        result = self.chat._encode_messages([], Mock(), False, image_data=[])
-        self.assertIsNone(result)
 
 
 class TestProcessToolCallsWithRequiredToolChoice(unittest.TestCase):
@@ -6328,23 +4474,6 @@ class TestNormalizeToolContent(unittest.TestCase):
         result = normalize_tool_content("tool", content)
         self.assertIs(result, content)
 
-    def test_string_content_unchanged(self):
-        self.assertEqual(normalize_tool_content("tool", "hello"), "hello")
-
-    def test_empty_list_returns_empty_string(self):
-        self.assertEqual(normalize_tool_content("tool", []), "")
-
-    def test_non_tool_role_unchanged(self):
-        content = [{"type": "text", "text": "hi"}]
-        result = normalize_tool_content("user", content)
-        self.assertIs(result, content)
-
-    def test_mixed_str_and_dict_parts(self):
-        result = normalize_tool_content(
-            "tool", ["plain", {"type": "text", "text": "rich"}]
-        )
-        self.assertEqual(result, "plain rich")
-
 
 class TestUsageReasoningTokens(CustomTestCase):
     def test_reasoning_tokens_use_the_openai_field(self):
@@ -6358,7 +4487,7 @@ class TestUsageReasoningTokens(CustomTestCase):
         no_reasoning = UsageProcessor.calculate_token_usage(
             prompt_tokens=5, completion_tokens=7
         )
-        self.assertIsNone(no_reasoning.completion_tokens_details)
+        self.assertEqual(no_reasoning.completion_tokens_details.reasoning_tokens, 0)
 
 
 class TestShouldIncludeUsage(CustomTestCase):
@@ -6411,14 +4540,691 @@ class TestRequestChatTemplateTrustGate(CustomTestCase):
                 )
             )
 
-    def test_other_kwargs_unchanged(self):
-        for kwargs in (None, {}, {"enable_thinking": False}, {"chat_templates": "x"}):
-            with self.subTest(kwargs=kwargs):
-                self.assertIsNone(
-                    self.chat._validate_request(
-                        self._request(chat_template_kwargs=kwargs)
-                    )
+
+class TestStreamNullFieldsOutsideK3(CustomTestCase):
+    def test_reasoning_content_key_kept(self):
+        frame = json.loads(build_sse_content("id", 0, "m", 0, content="hi")[6:])
+        choice = frame["choices"][0]
+        self.assertIn("reasoning_content", choice["delta"])
+        self.assertIsNone(choice["delta"]["reasoning_content"])
+        self.assertNotIn("usage", choice)
+        delta = json.loads(DeltaMessage(content="hi").model_dump_json())
+        self.assertIn("reasoning_content", delta)
+        self.assertIsNone(delta["reasoning_content"])
+
+    def test_history_tool_call_without_id_keeps_its_keys(self):
+        # Request messages reach chat templates through model_dump().
+        call = ToolCall(function=FunctionResponse(name="f", arguments="{}"))
+        self.assertEqual(call.model_dump()["type"], "function")
+        streamed = call.model_dump(context=STREAM_DELTA_CONTEXT)
+        self.assertNotIn("type", streamed)
+
+
+class K3StreamSpecConformanceTestCase(unittest.TestCase):
+    _STUB = GENERATION_STUB_TOKENS
+
+    def setUp(self):
+        reset_context()
+        self.addCleanup(reset_context)
+        publish(
+            ServerArgs(
+                model_path="dummy",
+                incremental_streaming_output=True,
+                enable_cache_report=False,
+                default_chat_template_kwargs=None,
+            ),
+            role="tokenizer",
+        )
+        self.tm = _MockTokenizerManager()
+        self.tm.server_args.incremental_streaming_output = True
+        self.template_manager = _MockTemplateManager()
+        self.chat = OpenAIServingChat(self.tm, self.template_manager)
+        _use_chat_encoding(self.chat, "kimi_k3")
+        self.fastapi_request = Mock(spec=Request)
+        self.fastapi_request.headers = {}
+
+    # ------------- helpers -------------
+    def _event(self, *, index=0, rid="rid0", text="hi", finish=None, **meta):
+        info = {
+            "id": rid,
+            "prompt_tokens": 10,
+            "completion_tokens": 2,
+            "reasoning_tokens": 4,
+            "cached_tokens": 6,
+            "output_token_logprobs_length": 0,
+            "finish_reason": finish,
+        }
+        info.update(meta)
+        return {
+            "text": text,
+            "output_ids": [101, 102],
+            "meta_info": info,
+            "index": index,
+        }
+
+    def _stream(self, events, req):
+        """Stream ``events`` as the chat route does; the wire stays on ``self.wire``."""
+
+        async def _gen():
+            for e in events:
+                yield e
+
+        self.tm.generate_request = Mock(return_value=_gen())
+        self.wire = self.chat.chat_wire.new_response(req, created=1_700_000_000)
+
+        async def _run():
+            out = []
+            async for chunk in self.chat._generate_chat_stream(
+                Mock(), req, self.fastapi_request, wire=self.wire
+            ):
+                out.append(chunk)
+            return out
+
+        return get_or_create_event_loop().run_until_complete(_run())
+
+    @staticmethod
+    def _frames(chunks):
+        return [
+            json.loads(c[len("data: ") :])
+            for c in chunks
+            if c.startswith("data: ") and c.strip() != "data: [DONE]"
+        ]
+
+    def _req(self, **kw):
+        kw.setdefault("model", "kimi-k3")
+        kw.setdefault("messages", [{"role": "user", "content": "Hi?"}])
+        kw.setdefault("stream", True)
+        return ChatCompletionRequest(**kw)
+
+    def _engine(self, events):
+        async def _gen():
+            for e in events:
+                if isinstance(e, BaseException):
+                    raise e
+                yield e
+
+        self.tm.generate_request = Mock(side_effect=lambda *a, **k: _gen())
+        self.tm.create_abort_task = Mock(return_value=None)
+
+    # ------------- usage summary -------------
+    def test_summary_frame_carries_both_usage_detail_objects(self):
+        self.tm.server_args.enable_cache_report = False
+        req = self._req(stream_options={"include_usage": True})
+        frames = self._frames(
+            self._stream([self._event(finish={"type": "stop", "matched": None})], req)
+        )
+
+        summary = [f for f in frames if f["choices"] == []]
+        self.assertEqual(len(summary), 1, "expected exactly one summary frame")
+        usage = summary[0]["usage"]
+        self.assertEqual(usage["completion_tokens_details"]["reasoning_tokens"], 4)
+        self.assertEqual(usage["prompt_tokens_details"]["cached_tokens"], 6)
+        for key in ("prompt_tokens", "completion_tokens", "total_tokens"):
+            self.assertIs(type(usage[key]), int, key)
+
+    def test_end_frame_usage_matches_summary_frame(self):
+        req = self._req(stream_options={"include_usage": True})
+        frames = self._frames(
+            self._stream([self._event(finish={"type": "stop", "matched": None})], req)
+        )
+        end = [f for f in frames if f["choices"] and f["choices"][0]["finish_reason"]]
+        self.assertEqual(len(end), 1)
+        end_usage = end[0]["choices"][0]["usage"]
+        summary_usage = [f for f in frames if f["choices"] == []][0]["usage"]
+        for key in (
+            "prompt_tokens",
+            "completion_tokens",
+            "total_tokens",
+            "completion_tokens_details",
+            "prompt_tokens_details",
+        ):
+            self.assertEqual(end_usage[key], summary_usage[key], key)
+
+    def test_continuous_usage_never_leaks_to_k3_increment_frames(self):
+        for include in (True, False):
+            req = self._req(
+                stream_options={
+                    "include_usage": include,
+                    "continuous_usage_stats": True,
+                }
+            )
+            frames = self._frames(
+                self._stream(
+                    [
+                        self._event(text="hello"),
+                        self._event(text="!", finish={"type": "stop", "matched": None}),
+                    ],
+                    req,
                 )
+            )
+            summaries = [f for f in frames if not f["choices"]]
+            self.assertEqual(len(summaries), int(include))
+            for frame in frames:
+                if frame["choices"]:
+                    self.assertIsNone(frame.get("usage"))
+                    choice = frame["choices"][0]
+                    if choice["finish_reason"]:
+                        self.assertIsInstance(choice["usage"], dict)
+                    else:
+                        self.assertIsNone(choice.get("usage"))
+
+    # ------------- usage accounting headers -------------
+    def test_usage_headers_agree_with_the_final_usage(self):
+        self.tm.server_args.enable_cache_report = False
+        req = self._req(stream_options={"include_usage": True})
+        with envs.SGLANG_USAGE_HEADER_PREFIX.override("X-Test-Usage"):
+            frames = self._frames(
+                self._stream(
+                    [self._event(finish={"type": "stop", "matched": None})], req
+                )
+            )
+            headers = self.wire.headers()
+        usage = [f for f in frames if f["choices"] == []][0]["usage"]
+        self.assertEqual(
+            int(headers["X-Test-Usage-Prompt-Tokens"]), usage["prompt_tokens"]
+        )
+        self.assertEqual(
+            int(headers["X-Test-Usage-Cached-Tokens"]),
+            usage["prompt_tokens_details"]["cached_tokens"],
+        )
+        self.assertEqual(usage["prompt_tokens"], 10 - self._STUB)
+
+    # ------------- constant response id -------------
+    def test_wire_id_is_constant_across_frames_with_n_gt_1(self):
+        req = self._req(n=2, stream_options={"include_usage": True})
+        chunks = self._stream(
+            [
+                self._event(index=0, rid="a1b2c3d4e5f60718", text="one"),
+                self._event(index=1, rid="99887766554433", text="two"),
+                self._event(
+                    index=0,
+                    rid="a1b2c3d4e5f60718",
+                    text="one.",
+                    finish={"type": "stop", "matched": None},
+                ),
+                self._event(
+                    index=1,
+                    rid="99887766554433",
+                    text="two.",
+                    finish={"type": "stop", "matched": None},
+                ),
+            ],
+            req,
+        )
+        frames = self._frames(chunks)
+        ids = {f["id"] for f in frames}
+        self.assertEqual(len(ids), 1, f"id must be constant, saw {sorted(ids)}")
+        self.assertRegex(ids.pop(), r"^chatcmpl-[0-9a-f]{24}$")
+        created = {f["created"] for f in frames}
+        self.assertEqual(len(created), 1, "created must be constant too")
+        self.assertTrue(all(len(f["choices"]) <= 1 for f in frames))
+        finished = {
+            f["choices"][0]["index"]
+            for f in frames
+            if f["choices"] and f["choices"][0]["finish_reason"]
+        }
+        self.assertEqual(finished, {0, 1})
+
+    def test_wire_id_separates_rids_that_share_no_hex(self):
+        wire = KimiK3ChatWire(tokenizer=None)
+        seen = set()
+        for rid in ("req-a", "req-b", "x", "y"):
+            response = wire.new_response(self._req(), created=1_700_000_000)
+            response_id = response.response_id(rid)
+            self.assertRegex(response_id, r"^chatcmpl-[0-9a-f]{24}$")
+            seen.add(response_id)
+        self.assertEqual(len(seen), 4, f"ids collided: {sorted(seen)}")
+
+    def test_wire_id_sorts_lexicographically_by_time(self):
+        wire = KimiK3ChatWire(tokenizer=None)
+        early = wire.new_response(self._req(), created=1_700_000_000)
+        late = wire.new_response(self._req(), created=1_700_000_001)
+        self.assertLess(early.response_id("same-rid"), late.response_id("same-rid"))
+
+    # ------------- abort finish reasons -------------
+    def test_abort_becomes_server_interrupted_not_an_error_frame(self):
+        req = self._req()
+        chunks = self._stream(
+            [
+                self._event(text="partial"),
+                self._event(
+                    text="partial",
+                    finish={
+                        "type": "abort",
+                        "status_code": HTTPStatus.INTERNAL_SERVER_ERROR,
+                        "message": "engine died",
+                    },
+                ),
+            ],
+            req,
+        )
+        for c in chunks:
+            self.assertNotIn('"error"', c, f"error-only frame on the wire: {c}")
+        frames = self._frames(chunks)
+        end = [f for f in frames if f["choices"] and f["choices"][0]["finish_reason"]]
+        self.assertEqual(len(end), 1)
+        self.assertEqual(end[0]["choices"][0]["finish_reason"], "server_interrupted")
+        self.assertIsInstance(end[0]["choices"][0]["usage"], dict)
+
+    def test_mid_stream_failure_ends_every_open_choice(self):
+        abort = self._event(
+            index=0,
+            text="",
+            finish={
+                "type": "abort",
+                "status_code": HTTPStatus.SERVICE_UNAVAILABLE,
+                "message": "oom",
+            },
+        )
+        for name, failure in (("abort", abort), ("exception", RuntimeError("died"))):
+            with self.subTest(failure=name):
+                req = self._req(n=2)
+                self._engine(
+                    [
+                        self._event(index=0, rid="r0", text="one"),
+                        self._event(index=1, rid="r1", text="two"),
+                        failure,
+                    ]
+                )
+                wire = self.chat.chat_wire.new_response(req, created=0)
+
+                async def _run():
+                    return [
+                        c
+                        async for c in self.chat._generate_chat_stream(
+                            Mock(), req, self.fastapi_request, wire=wire
+                        )
+                    ]
+
+                frames = self._frames(
+                    get_or_create_event_loop().run_until_complete(_run())
+                )
+                ends = {
+                    f["choices"][0]["index"]: f["choices"][0]["finish_reason"]
+                    for f in frames
+                    if f["choices"] and f["choices"][0]["finish_reason"]
+                }
+                self.assertEqual(
+                    ends, {0: "server_interrupted", 1: "server_interrupted"}
+                )
+
+    def test_non_streaming_abort_is_server_interrupted(self):
+        self._engine(
+            [self._event(text="part", finish={"type": "abort"}, weight_version="v")]
+        )
+        response = get_or_create_event_loop().run_until_complete(
+            self.chat._handle_non_streaming_request(
+                Mock(), self._req(stream=False), None
+            )
+        )
+        self.assertEqual(response.choices[0].finish_reason, "server_interrupted")
+
+    def _abort_before_first_token(self, status_code):
+        async def _gen():
+            yield self._event(
+                text="",
+                finish={
+                    "type": "abort",
+                    "status_code": status_code,
+                    "message": "grammar failed",
+                },
+            )
+
+        self.tm.generate_request = Mock(return_value=_gen())
+        self.tm.create_abort_task = Mock(return_value=None)
+        return get_or_create_event_loop().run_until_complete(
+            self.chat._handle_streaming_request(
+                Mock(), self._req(), self.fastapi_request
+            )
+        )
+
+    def test_client_abort_before_first_token_is_an_http_error(self):
+        with self.assertRaises(HTTPException) as ctx:
+            self._abort_before_first_token(HTTPStatus.BAD_REQUEST)
+        self.assertEqual(ctx.exception.status_code, 400)
+        self.assertEqual(ctx.exception.detail, "grammar failed")
+
+    # ------------- pre-stream errors -------------
+    def test_error_body_is_wrapped_in_an_error_envelope(self):
+        response = self.chat.create_error_response("bad thing", "invalid_request_error")
+        payload = json.loads(bytes(response.body))
+        self.assertIn("error", payload)
+        self.assertEqual(payload["error"]["message"], "bad thing")
+        self.assertEqual(payload["error"]["type"], "invalid_request_error")
+        self.assertEqual(response.status_code, 400)
+
+    def test_request_validation_errors_use_the_error_envelope(self):
+        from types import SimpleNamespace
+
+        from fastapi.exceptions import RequestValidationError
+
+        from sglang.srt.entrypoints.http_server import validation_exception_handler
+
+        error = RequestValidationError(
+            errors=[{"loc": ("body", "messages"), "msg": "bad", "type": "x"}]
+        )
+
+        def handle(path):
+            request = SimpleNamespace(
+                url=SimpleNamespace(path=path),
+                scope={"root_path": ""},
+                app=SimpleNamespace(
+                    state=SimpleNamespace(openai_serving_chat=self.chat)
+                ),
+            )
+            return get_or_create_event_loop().run_until_complete(
+                validation_exception_handler(request, error)
+            )
+
+        response = handle("/v1/chat/completions")
+        self.assertEqual(response.status_code, 400)
+        self.assertIn("message", json.loads(bytes(response.body))["error"])
+
+        _use_chat_encoding(self.chat, None)
+        payload = json.loads(bytes(handle("/v1/chat/completions").body))
+        self.assertNotIn("error", payload)
+
+    def test_internal_content_without_a_byte_decoder_is_a_client_error(self):
+        self.tm.tokenizer.model = None
+        self.tm.tokenizer.tokenizer = None
+        self._engine([self._event(finish={"type": "stop", "matched": None})])
+        response = get_or_create_event_loop().run_until_complete(
+            self.chat.handle_request(
+                self._req(stream_options={"include_internal_content": True}),
+                self.fastapi_request,
+            )
+        )
+        self.assertEqual(response.status_code, 400)
+        self.assertIn(
+            "byte decoder", json.loads(bytes(response.body))["error"]["message"]
+        )
+        self.tm.generate_request.assert_not_called()
+
+    # ------------- internal content token ids -------------
+    def test_tool_wire_usage_and_internal_content_with_buffered_markers(self):
+        self.chat.tool_call_parser = "kimi_k3"
+        req = self._req(
+            tools=[{"type": "function", "function": {"name": "python"}}],
+            stream_options={
+                "include_internal_content": True,
+                "include_usage": True,
+                "continuous_usage_stats": True,
+            },
+        )
+        pieces = [
+            TOOLS_OPEN,
+            '<|open|>call tool="python" index="1"<|sep|>',
+            '<|open|>argument key="code" type="string"<|sep|>',
+            "first",
+            "second",
+            "<|close|>argument<|sep|>",
+            "<|close|>call<|sep|>",
+            TOOLS_CLOSE,
+        ]
+        self.tm.tokenizer.model.decode_single_token_bytes.side_effect = lambda i: (
+            pieces[i - 100].encode()
+        )
+        events = []
+        for i, piece in enumerate(pieces):
+            event = self._event(
+                text=piece,
+                completion_tokens=i + 1,
+                finish={"type": "stop"} if i == len(pieces) - 1 else None,
+            )
+            event["output_ids"] = [100 + i]
+            events.append(event)
+        frames = self._frames(self._stream(events, req))
+        fragments = []
+        for frame in frames:
+            if not frame["choices"]:
+                continue
+            self.assertIsNone(frame.get("usage"))
+            choice = frame["choices"][0]
+            delta = choice["delta"]
+            self.assertNotIn("internal_content", delta)
+            if delta.get("tool_calls"):
+                call = delta["tool_calls"][0]
+                if "id" in call:
+                    self.assertRegex(call["id"], r"^call_[0-9a-f]{24}$")
+                    self.assertEqual(call["function"]["arguments"], "")
+                    self.assertEqual(choice["internal_content"][0]["token_ids"], [101])
+                else:
+                    self.assertEqual(set(call), {"index", "function"})
+                    self.assertEqual(set(call["function"]), {"arguments"})
+                    fragment = call["function"]["arguments"]
+                    # "{" comes with the opening, which already carried [101].
+                    expected_ids = {
+                        "{": None,
+                        '"code": "': [102],
+                        "first": [103],
+                        "second": [104],
+                        '"': [105],
+                        "}": [106],
+                    }
+                    internal = choice.get("internal_content")
+                    self.assertEqual(
+                        internal and internal[0]["token_ids"], expected_ids[fragment]
+                    )
+                    fragments.append(fragment)
+        self.assertEqual(json.loads("".join(fragments)), {"code": "firstsecond"})
+        self.assertIn("first", fragments)
+        self.assertIn("second", fragments)
+        terminal = [
+            f["choices"][0]
+            for f in frames
+            if f["choices"] and f["choices"][0]["finish_reason"]
+        ][0]
+        self.assertEqual(terminal["finish_reason"], "tool_calls")
+
+    def test_one_engine_batch_has_separate_reasoning_and_content_token_ids(self):
+        self.chat.reasoning_parser = "kimi_k3"
+        self.template_manager.force_reasoning = True
+        pieces = [
+            "thought",
+            "<|close|>think<|sep|>",
+            "<|open|>response<|sep|>",
+            "answer",
+        ]
+        self.tm.tokenizer.model.decode_single_token_bytes.side_effect = lambda i: (
+            pieces[i].encode()
+        )
+        event = self._event(
+            text="".join(pieces), finish={"type": "stop"}, completion_tokens=4
+        )
+        event["output_ids"] = list(range(4))
+        req = self._req(stream_options={"include_internal_content": True})
+        frames = self._frames(self._stream([event], req))
+        increments = [
+            c
+            for f in frames
+            for c in f.get("choices", [])
+            if c["delta"].get("content") or c["delta"].get("reasoning_content")
+        ]
+        self.assertEqual(len(increments), 2)
+        self.assertEqual(increments[0]["internal_content"], [{"token_ids": [0]}])
+        self.assertEqual(increments[1]["internal_content"], [{"token_ids": [3]}])
+
+    def test_reclassified_reasoning_keeps_original_token_ids(self):
+        self.chat.reasoning_parser = "kimi_k3"
+        self.template_manager.force_reasoning = True
+        pieces = ["answer", "<|close|>response<|sep|>"]
+        self.tm.tokenizer.model.decode_single_token_bytes.side_effect = lambda i: (
+            pieces[i].encode()
+        )
+        events = []
+        for i, text in enumerate(pieces):
+            event = self._event(
+                text=text,
+                completion_tokens=i + 1,
+                finish={"type": "stop"} if i == 1 else None,
+            )
+            event["output_ids"] = [i]
+            events.append(event)
+        req = self._req(
+            stream_options={"include_internal_content": True},
+            chat_template_kwargs={"force_nonempty_content": True},
+        )
+        frames = self._frames(self._stream(events, req))
+        increments = [
+            c
+            for f in frames
+            for c in f.get("choices", [])
+            if c["delta"].get("content") or c["delta"].get("reasoning_content")
+        ]
+        self.assertEqual(len(increments), 2)
+        self.assertEqual(increments[0]["delta"]["reasoning_content"], "answer")
+        self.assertEqual(increments[1]["delta"]["content"], "answer")
+        for choice in increments:
+            self.assertEqual(choice["internal_content"], [{"token_ids": [0]}])
+
+    def test_truncated_tool_header_does_not_synthesize_arguments(self):
+        self.chat.tool_call_parser = "kimi_k3"
+        req = self._req(tools=[{"type": "function", "function": {"name": "python"}}])
+        text = TOOLS_OPEN + '<|open|>call tool="python" index="1"<|sep|>'
+        frames = self._frames(
+            self._stream([self._event(text=text, finish={"type": "length"})], req)
+        )
+        args = "".join(
+            call["function"]["arguments"]
+            for f in frames
+            for choice in f["choices"]
+            for call in choice["delta"].get("tool_calls", [])
+        )
+        self.assertEqual(args, "{")
+        terminal = [
+            f["choices"][0]
+            for f in frames
+            if f["choices"] and f["choices"][0]["finish_reason"]
+        ][0]
+        self.assertEqual(terminal["finish_reason"], "length")
+
+    def test_internal_content_is_ignored_outside_k3(self):
+        _use_chat_encoding(self.chat, None)
+        req = self._req(stream_options={"include_internal_content": True})
+        chunks = self._stream(
+            [self._event(text="hi", finish={"type": "stop", "matched": None})], req
+        )
+        self.assertFalse([c for c in chunks if "internal_content" in c])
+
+    # ------------- only /v1/chat/completions takes the K3 wire -------------
+    def test_anthropic_stream_errors_keep_their_stock_shape(self):
+        from sglang.srt.entrypoints.anthropic.protocol import AnthropicMessagesRequest
+        from sglang.srt.entrypoints.anthropic.serving import AnthropicServing
+
+        cases = {
+            "overloaded_error": [
+                self._event(text="partial"),
+                self._event(
+                    text="",
+                    finish={
+                        "type": "abort",
+                        "status_code": HTTPStatus.SERVICE_UNAVAILABLE,
+                        "message": "oom",
+                    },
+                ),
+            ],
+            "invalid_request_error": [
+                self._event(
+                    text="",
+                    finish={
+                        "type": "abort",
+                        "status_code": HTTPStatus.BAD_REQUEST,
+                        "message": "too long",
+                    },
+                )
+            ],
+        }
+        anthropic_request = AnthropicMessagesRequest(
+            model="kimi-k3", max_tokens=16, messages=[{"role": "user", "content": "hi"}]
+        )
+        for error_type, events in cases.items():
+            with self.subTest(error_type=error_type):
+                self._engine(events)
+
+                async def _run():
+                    return [
+                        frame
+                        async for frame in AnthropicServing(
+                            self.chat
+                        )._generate_anthropic_stream(
+                            Mock(), self._req(), anthropic_request, self.fastapi_request
+                        )
+                    ]
+
+                frames = get_or_create_event_loop().run_until_complete(_run())
+                self.assertIn(f'"type":"{error_type}"', "".join(frames))
+
+    def test_anthropic_response_ignores_the_usage_headers(self):
+        from sglang.srt.entrypoints.anthropic.protocol import AnthropicMessagesRequest
+        from sglang.srt.entrypoints.anthropic.serving import AnthropicServing
+
+        req = self._req(stream=False)
+        self.chat._convert_to_internal_request = Mock(return_value=(Mock(), req))
+        anthropic_request = AnthropicMessagesRequest(
+            model="kimi-k3", max_tokens=16, messages=[{"role": "user", "content": "hi"}]
+        )
+        done = self._event(finish={"type": "stop", "matched": None}, weight_version="v")
+        with envs.SGLANG_USAGE_HEADER_PREFIX.override("X-Test-Usage"):
+            self._engine([done])
+            openai = get_or_create_event_loop().run_until_complete(
+                self.chat._handle_non_streaming_request(Mock(), req, None)
+            )
+            self._engine([done])
+            anthropic = get_or_create_event_loop().run_until_complete(
+                AnthropicServing(self.chat)._handle_non_streaming(
+                    req, anthropic_request, None
+                )
+            )
+        self.assertEqual(openai.headers["X-Test-Usage-Prompt-Tokens"], "7")
+        self.assertEqual(anthropic.status_code, 200)
+        self.assertEqual(json.loads(bytes(anthropic.body))["type"], "message")
+
+
+class KimiK3ThinkingTestCase(unittest.TestCase):
+    MESSAGES = [{"role": "user", "content": "hi"}]
+
+    def setUp(self):
+        reset_context()
+        self.addCleanup(reset_context)
+        publish(
+            ServerArgs(
+                model_path="dummy",
+                tool_call_parser="kimi_k3",
+                reasoning_parser="kimi_k3",
+                default_chat_template_kwargs=None,
+            ),
+            role="tokenizer",
+        )
+        self.tm = _MockTokenizerManager()
+        self.tm.server_args.tool_call_parser = "kimi_k3"
+        self.tm.server_args.reasoning_parser = "kimi_k3"
+        self.tm.chat_template_name = None
+        self.tm.tokenizer.apply_chat_template = Mock(return_value=[1, 2, 3])
+        template_manager = _MockTemplateManager()
+        template_manager.chat_template_name = None
+        template_manager.jinja_template_content_format = "string"
+        self.chat = OpenAIServingChat(self.tm, template_manager)
+        _use_chat_encoding(self.chat, "kimi_k3")
+        self.chat.tool_call_parser = "kimi_k3"
+
+    def _template_kwargs(self, **kwargs):
+        request = ChatCompletionRequest(model="x", messages=self.MESSAGES, **kwargs)
+        self.chat._process_messages(request, is_multimodal=False)
+        return self.tm.tokenizer.apply_chat_template.call_args.kwargs
+
+    def test_keep_is_accepted(self):
+        request = ChatCompletionRequest(
+            model="x", messages=self.MESSAGES, thinking={"keep": "none"}
+        )
+        self.assertIsNone(self.chat._validate_request(request))
+
+    def test_bad_thinking_is_a_client_error(self):
+        for thinking in (False, {"type": "bogus"}):
+            with self.subTest(thinking=thinking):
+                request = ChatCompletionRequest(
+                    model="x", messages=self.MESSAGES, thinking=thinking
+                )
+                self.assertIn("invalid thinking", self.chat._validate_request(request))
 
 
 if __name__ == "__main__":

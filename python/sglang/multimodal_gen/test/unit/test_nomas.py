@@ -2,6 +2,7 @@
 """Weightless Nomas tests: DiT segment session, pipeline stages and request contracts."""
 
 import json
+from contextlib import nullcontext
 from dataclasses import fields
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -19,6 +20,9 @@ from sglang.multimodal_gen.configs.models.vaes.nomas import (
 from sglang.multimodal_gen.configs.pipeline_configs.nomas import (
     NomasPipelineConfig,
     nomas_postprocess_text,
+)
+from sglang.multimodal_gen.runtime.layers.kvcache.nomas_segment_cache import (
+    NomasAttentionPlan,
 )
 from sglang.multimodal_gen.runtime.layers.linear import (
     ColumnParallelLinear,
@@ -44,9 +48,9 @@ from sglang.multimodal_gen.runtime.loader.nomas_weights import (
 from sglang.multimodal_gen.runtime.loader.transformer_load_utils import (
     resolve_transformer_quant_load_spec,
 )
-from sglang.multimodal_gen.runtime.models.dits.nomas import NomasTransformer3DModel
-from sglang.multimodal_gen.runtime.models.dits.nomas_kv_cache import (
-    NomasAttentionPlan,
+from sglang.multimodal_gen.runtime.models.dits.nomas import (
+    NomasTransformer3DModel,
+    _add_camera_residual,
 )
 from sglang.multimodal_gen.runtime.models.schedulers.scheduling_flow_match_euler_discrete import (
     FlowMatchEulerDiscreteScheduler,
@@ -276,6 +280,106 @@ def condition(device="cpu", dtype=torch.float32, padded=True):
     )
 
 
+@pytest.mark.skipif(
+    not torch.cuda.is_available() or torch.version.hip is not None,
+    reason="requires CUDA graph capture",
+)
+@pytest.mark.parametrize("with_camera", [False, True])
+@torch.inference_mode()
+def test_offline_graph_replays_with_current_action_mask(with_camera):
+    from functools import partial
+
+    from msgspec.structs import replace
+
+    model = tiny_model("cuda", "flex").bfloat16()
+    runner = model.offline_graph(warmup=True)
+    results = []
+    shape = (2, 2, 2)
+    padding = (True, False, True, True, True) if with_camera else (True, False, True)
+    for index, padded in enumerate(padding):
+        event = condition("cuda", torch.bfloat16, padded)
+        if not with_camera:
+            event = replace(event, camera_embedding=None, camera_has_mask=None)
+        elif index == 2:
+            event = replace(event, camera_embedding=-event.camera_embedding)
+        elif index == 3:
+            event = replace(
+                event, camera_has_mask=torch.zeros_like(event.camera_has_mask)
+            )
+
+        def generate(graph_predict=None):
+            session = NomasLatentSession(model, cache_capacity=0, seed=11, steps=2)
+            return session.generate_segment(
+                shape, event, cache_segment=False, graph_predict=graph_predict
+            )
+
+        expected = generate()
+        result = generate(partial(runner.predict, warmup=index == 0))
+        assert len(runner.entries) == 1
+        assert torch.equal(result, expected)
+        results.append(result)
+    assert torch.equal(results[0], results[-1])
+    for changed in results[1:-1]:
+        assert not torch.equal(results[0], changed)
+    model.release_cuda_graphs()
+    assert not runner.entries and model.offline_graph(warmup=False) is None
+
+
+@pytest.mark.skipif(
+    not torch.cuda.is_available() or torch.version.hip is not None,
+    reason="requires CUDA",
+)
+@torch.inference_mode()
+def test_offline_graph_uses_current_per_layer_history():
+    from functools import partial
+
+    from msgspec.structs import replace
+
+    model = tiny_model("cuda", "flex").bfloat16()
+    runner = model.offline_graph(warmup=True)
+    shape = (2, 2, 2)
+    second = replace(
+        condition("cuda", torch.bfloat16, True),
+        camera_embedding=None,
+        camera_has_mask=None,
+    )
+    finals = []
+    for i, padded in enumerate((True, False, True)):
+        first = replace(
+            condition("cuda", torch.bfloat16, padded),
+            camera_embedding=None,
+            camera_has_mask=None,
+        )
+
+        def generate(predict):
+            session = NomasLatentSession(model, cache_capacity=16, seed=17, steps=2)
+            if predict is not None:
+                predict = partial(predict, cache=session.cache)
+            first_latent = session.generate_segment(
+                shape, first, cache_segment=True, graph_predict=predict
+            )
+            assert session.cache.valid_length == 16
+            history = [
+                {k: t.clone() for k, t in v.items()} for v in session.cache.layers
+            ]
+            second_latent = session.generate_segment(
+                shape, second, cache_segment=False, graph_predict=predict
+            )
+            return first_latent, history, second_latent
+
+        ref, reference_cache, last = generate(None)
+        out, cache, actual = generate(partial(runner.predict, warmup=i == 0))
+        assert torch.equal(ref, out) and torch.equal(last, actual)
+        assert len(runner.entries) == 1
+        for ref_layer, layer in zip(reference_cache, cache, strict=True):
+            for name in ("k", "v"):
+                assert torch.equal(ref_layer[name], layer[name])
+        finals.append(actual)
+    assert torch.equal(finals[0], finals[2]) and not torch.equal(finals[0], finals[1])
+    model.release_cuda_graphs()
+    assert not runner.entries and model.offline_graph(warmup=False) is None
+
+
 def tiny_decoder():
     torch.manual_seed(5)
     arch = NomasVAEArchConfig(
@@ -344,6 +448,37 @@ def test_fused_qk_norm_rope_and_modulate_cast_are_bitwise_exact():
         fused = layers.modulate_for_linear(x, shift, scale)
     assert fused.dtype == torch.bfloat16
     assert torch.equal(fused, layers.modulate(x, shift, scale).to(torch.bfloat16))
+
+
+@pytest.mark.skipif(not is_nvidia_cuda, reason="fused kernels need CUDA")
+@torch.inference_mode()
+def test_mean_square_fusion_preserves_compiled_rope_and_camera_fallback():
+    from sglang.multimodal_gen.runtime.models.dits import nomas_layers as layers
+
+    for dim in (128, 64):
+        x = torch.randn(1, 2000, 3, 16, dim, device="cuda", dtype=torch.bfloat16)[
+            :, :, 1
+        ]
+        norm = layers.RMSNorm(dim).cuda().bfloat16()
+        norm.weight.normal_(1, 0.1)
+        angles = torch.randn(2000, dim, device="cuda")
+        freqs = (angles.cos(), angles.sin())
+        cos, sin = layers._rope_tables(x, freqs)
+        expected = layers._compiled_norm_rotate()(
+            x,
+            x.float().square().mean(-1, keepdim=True),
+            norm.eps,
+            norm.weight,
+            cos,
+            sin,
+            torch.bfloat16,
+        )
+        assert torch.equal(
+            layers.rms_norm_rotate(norm, x, freqs, torch.bfloat16), expected
+        )
+        if dim == 128:
+            assert layers._MEAN_SQUARE.is_verified((x.shape, x.stride(), x.device))
+            assert not layers._MEAN_SQUARE.disabled
 
 
 @pytest.mark.skipif(not is_nvidia_cuda, reason="fused kernels need CUDA")
@@ -664,6 +799,7 @@ def test_segment_context_reuse_matches_rebuilding_every_prediction(monkeypatch, 
 
     def rebuild(*args, **kwargs):
         kwargs.pop("_context", None)
+        kwargs.pop("_camera_residuals", None)
         return predict(*args, **kwargs)
 
     monkeypatch.setattr(model, "predict", rebuild)
@@ -839,6 +975,69 @@ def test_pixelumm_fused_qk_norm_mrope_is_bitwise_exact(tokens, heads, batch):
     assert torch.equal(actual, expected)
 
 
+@pytest.mark.skipif(
+    not torch.cuda.is_available() or torch.version.hip is not None,
+    reason="requires NVIDIA CUDA",
+)
+@torch.inference_mode()
+def test_pixelumm_mrope_fusion_matches_compiled_reference_and_fallback(monkeypatch):
+    from sglang.kernels import ops
+    from sglang.kernels.arch import current_arch
+    from sglang.kernels.ops.diffusion import BitExactFusionGate
+    from sglang.multimodal_gen.runtime.models.vaes import nomas
+
+    if not current_arch().is_sm_at_least(10):
+        pytest.skip("fusion requires SM100+")
+    gate = BitExactFusionGate("test Nomas VAE MRoPE", per_signature=True)
+    monkeypatch.setattr(nomas, "_QK_MROPE_FUSION", gate)
+    kernel = ops.diffusion.fused_nomas_qk_norm_mrope
+    calls = []
+
+    def counted(*args):
+        calls.append(args[0].shape)
+        return kernel(*args)
+
+    monkeypatch.setattr(ops.diffusion, "fused_nomas_qk_norm_mrope", counted)
+    torch.manual_seed(831)
+    for dim, batch, tokens, heads in (
+        (128, 1, 16384, 32),
+        (128, 2, 36, 8),
+        (64, 2, 36, 8),
+    ):
+        attention = (
+            nomas.GenAttention(nomas.GenExpertArch(hidden_size=128, head_dim=dim))
+            .cuda()
+            .bfloat16()
+        )
+        attention.q_norm_t.weight.normal_()
+        attention.q_norm_hw.weight.normal_()
+        x = torch.randn(batch, 35200, heads, dim, device="cuda", dtype=torch.bfloat16)[
+            :, :tokens
+        ]
+        cos, sin = nomas.mrope_tables(attention.arch, (10, 44, 80), "cuda")
+        cos, sin = cos[:, :tokens], sin[:, :tokens]
+        half = dim // 2
+        expected = nomas._compiled_qk_norm_mrope()(
+            x,
+            nomas._mean_square(x[..., :half]),
+            nomas._mean_square(x[..., half:]),
+            attention.q_norm_t.eps,
+            attention.q_norm_t.weight,
+            attention.q_norm_hw.weight,
+            cos,
+            sin,
+            attention.arch.rope_sections,
+            x.dtype,
+        )
+        before = len(calls)
+        actual = attention._prepare_qk(
+            x, cos, sin, attention.q_norm_t, attention.q_norm_hw, x.dtype
+        )
+        assert torch.equal(actual.view(torch.int16), expected.view(torch.int16))
+        assert (len(calls) > before) == (dim == 128)
+    assert gate.verified_sigs and not gate.disabled
+
+
 def test_scheduler_loader_uses_effective_shift(tmp_path):
 
     from sglang.multimodal_gen.runtime.loader.component_loaders.scheduler_loader import (
@@ -990,6 +1189,42 @@ def test_camera_chunk_of_one_reads_each_frames_value_without_attention(monkeypat
     )
 
 
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float32])
+def test_camera_residual_preserves_block_strides_and_dtype(dtype):
+    img = torch.randn(1, 24, 15, dtype=torch.bfloat16).transpose(1, 2)
+    values = torch.randn(1, 3, 24, dtype=dtype)
+    expected = img + values.repeat_interleave(5, dim=1)
+    actual = _add_camera_residual(img, values)
+    assert actual.stride() == img.stride()
+    torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+
+
+@torch.inference_mode()
+def test_camera_residuals_are_rebuilt_for_each_segment():
+    from msgspec.structs import replace
+
+    model = tiny_model()
+    first = condition()
+    second = replace(
+        first, camera_embedding=-first.camera_embedding, camera_has_mask=None
+    )
+
+    def run():
+        session = NomasLatentSession(model, cache_capacity=32, seed=7, steps=3)
+        cached = session.generate_segment((2, 2, 2), first)
+        final = session.generate_segment((2, 2, 2), second, cache_segment=False)
+        return cached, final
+
+    with patch.object(model, "prepare_camera_residuals", return_value=None):
+        expected = run()
+    projection = model.action_modules[0].proj_keyboard
+    with patch.object(projection, "forward", wraps=projection.forward) as calls:
+        actual = run()
+    assert calls.call_count == 2
+    for result, reference in zip(actual, expected, strict=True):
+        torch.testing.assert_close(result, reference, rtol=0, atol=0)
+
+
 def test_action_windows_and_camera_gate_follow_upstream():
     """Malformed action timing must degrade to full attention, not reject the
     request, and a camera-on segment must not carry a gate mask."""
@@ -1069,14 +1304,65 @@ def test_latent_preparation_preserves_offline_noise_and_skips_online_draw(online
         assert torch.equal(result.generator.get_state(), expected.generator.get_state())
 
 
-def _fp8_linear(in_features, out_features, device=None):
+def test_offline_request_with_several_outputs_runs_one_sample_per_output():
+    from sglang.multimodal_gen.configs.sample.nomas import NomasSamplingParams
+    from sglang.multimodal_gen.runtime.pipelines_core.executors.sync_executor import (
+        SyncExecutor,
+    )
+    from sglang.multimodal_gen.runtime.pipelines_core.schedule_batch import Req
+    from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.nomas.stages import (
+        NomasInputValidationStage,
+        NomasLatentPreparationStage,
+    )
+
+    args = SimpleNamespace(
+        pipeline_config=NomasPipelineConfig(), enable_cfg_parallel=False
+    )
+    stages = [
+        object.__new__(NomasInputValidationStage),
+        NomasLatentPreparationStage(FlowMatchEulerDiscreteScheduler(shift=5.0), None),
+    ]
+    executor = object.__new__(SyncExecutor)
+    executor.execute_group = lambda stages, batches, server_args: [
+        stages[0].forward(batch, server_args) for batch in batches
+    ]
+    executor.execute = lambda stages, batch, server_args: stages[0].forward(
+        batch, server_args
+    )
+
+    def run(num_outputs):
+        batch = Req(
+            sampling_params=NomasSamplingParams(
+                request_id="job",
+                prompt="road",
+                num_frames=17,
+                height=64,
+                width=64,
+                seed=42,
+                num_outputs_per_prompt=num_outputs,
+            )
+        )
+        batch.prompt_embeds = [torch.zeros(1, 8, 128)]
+        return list(executor.execute_group_sequentially(stages, [batch], args))
+
+    (single,) = run(1)
+    outputs = run(2)
+    assert [getattr(out, "error", None) for out in outputs] == [None, None]
+    assert [out.seed for out in outputs] == [42, 43]
+    assert [out.latents.shape for out in outputs] == [(1, 32, 5, 2, 2)] * 2
+    torch.testing.assert_close(outputs[0].latents, single.latents, atol=0, rtol=0)
+    assert not torch.equal(outputs[0].latents, outputs[1].latents)
+
+
+def _fp8_linear(in_features, out_features, device=None, quant_config=None):
     with torch.device(device or "cpu"):
         return Fp8Linear(
             in_features,
             out_features,
             bias=False,
             params_dtype=torch.bfloat16,
-            quant_config=Fp8Config(
+            quant_config=quant_config
+            or Fp8Config(
                 is_checkpoint_fp8_serialized=True,
                 weight_block_size=[128, 128],
                 activation_block_size=(128, 128),
@@ -1112,6 +1398,47 @@ def test_pixelumm_fp8_linear_quantized_reference(tokens):
     torch.testing.assert_close(output, reference, rtol=0.008, atol=0.008)
 
 
+@pytest.mark.skipif(
+    not is_nvidia_cuda or torch.cuda.get_device_capability() < (8, 9),
+    reason="requires NVIDIA SM89+ FP8 tensor cores",
+)
+@torch.inference_mode()
+def test_pixelumm_fp8_gate_up_share_only_the_current_input():
+    torch.manual_seed(17)
+    gate = _fp8_linear(256, 256, "cuda").eval()
+    up = _fp8_linear(256, 128, "cuda", gate.quant_method.quant_config).eval()
+    for layer in (gate, up):
+        weight = torch.randn_like(layer.weight, dtype=torch.bfloat16)
+        layer.weight.data, scales = _quantize_block_fp8_activation(weight)
+        layer.weight_scale_inv.data = scales[::128].contiguous()
+
+    x = torch.randn(2, 256, 65, device="cuda", dtype=torch.bfloat16).transpose(1, 2)
+    quantizer = _quantize_block_fp8_activation
+    with patch(
+        f"{quantizer.__module__}.{quantizer.__name__}", wraps=quantizer
+    ) as quant:
+
+        def check(value, expected_calls):
+            reference = gate(value), up(value)
+            quant.reset_mock()
+            result = gate.project_pair(value, up)
+            assert quant.call_count == expected_calls
+            for actual, expected in zip(result, reference, strict=True):
+                torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+
+        check(x, 1)
+        check(x + 1, 1)
+        check(x, 1)
+        with torch.autocast("cuda", dtype=torch.bfloat16):
+            check(x.float(), 1)
+            check(x[:, :0].float(), 0)
+        with up.register_forward_pre_hook(lambda _, args: (args[0] + 1,)):
+            check(x, 2)
+        up.train()
+        with pytest.raises(RuntimeError, match="requires eval"):
+            gate.project_pair(x, up)
+
+
 @pytest.mark.skipif(not is_nvidia_cuda, reason="requires CUDA transfers")
 @pytest.mark.parametrize("non_blocking", [False, True])
 def test_fp8_transfer_preserves_bytes_and_blocking_semantics(non_blocking):
@@ -1121,13 +1448,21 @@ def test_fp8_transfer_preserves_bytes_and_blocking_semantics(non_blocking):
     layer.weight_scale_inv.data = torch.full((2, 2), 0.01003).pin_memory()
     expected = {name: value.clone() for name, value in model.named_parameters()}
     stream = torch.cuda.Stream()
-    ready = torch.cuda.Event()
-    with torch.cuda.stream(stream):
-        # A blocking copy would also wait for this preceding stream work.
-        torch.cuda._sleep(100_000_000)
-        ready.record()
-        model.to("cuda", dtype=torch.bfloat16, non_blocking=non_blocking)
-    assert ready.query() is (not non_blocking)
+    previous_mode = torch.cuda.get_sync_debug_mode()
+    try:
+        torch.cuda.set_sync_debug_mode("error" if non_blocking else "warn")
+        # observe the copy's synchronization directly, independent of runner speed
+        expected_sync = (
+            nullcontext()
+            if non_blocking
+            else pytest.warns(
+                UserWarning, match="called a synchronizing CUDA operation"
+            )
+        )
+        with torch.cuda.stream(stream), expected_sync:
+            model.to("cuda", dtype=torch.bfloat16, non_blocking=non_blocking)
+    finally:
+        torch.cuda.set_sync_debug_mode(previous_mode)
     stream.synchronize()
     for name, value in model.named_parameters():
         assert value.is_cuda
@@ -1341,6 +1676,28 @@ def test_activation_scale_is_shared_across_token_blocks(block_m, tail):
         torch.testing.assert_close(scales[:, 0], torch.full((tokens,), 0.5))
 
 
+@pytest.mark.skipif(
+    not is_nvidia_cuda or torch.cuda.get_device_capability() != (10, 3),
+    reason="requires the SM103 block activation quantizer",
+)
+def test_block_fp8_activation_matches_torch_on_partial_strided_blocks():
+    values = torch.linspace(-2, 2, 256 * 129, device="cuda").bfloat16().view(256, 129).T
+    values[0, 0] = (
+        2.03125  # Multiplying by 1/448 and dividing by 448 round differently.
+    )
+    values[:128, 128:] = 0
+    values[-1, 0] = float("nan")
+    values[-1, 128] = float("inf")
+    quant, scales = _quantize_block_fp8_activation(values)
+    # FP32 inputs use the torch path with the same values and scale arithmetic.
+    ref_quant, ref_scales = _quantize_block_fp8_activation(values.float())
+    assert torch.equal(quant[:128].view(torch.uint8), ref_quant[:128].view(torch.uint8))
+    torch.testing.assert_close(
+        quant[-1].float(), ref_quant[-1].float(), rtol=0, atol=0, equal_nan=True
+    )
+    torch.testing.assert_close(scales, ref_scales, rtol=0, atol=0, equal_nan=True)
+
+
 @pytest.fixture
 def int8_layer():
     layer = QuantoInt8Linear(
@@ -1364,6 +1721,39 @@ def test_int8_group_boundary_and_partial_final_group(int8_layer):
     inputs[1, 128] = 1
     expected = (127 * int8_layer.weight_scale).bfloat16().T + int8_layer.bias
     torch.testing.assert_close(int8_layer(inputs), expected, rtol=0, atol=0)
+
+
+def test_int8_loading_rejects_invalid_group_metadata(int8_layer):
+    """Reject malformed groupwise scales during weight loading."""
+    int8_layer.quant_method.process_weights_after_loading(int8_layer)
+    int8_layer.weight_scale = torch.nn.Parameter(
+        torch.ones((2, 1), dtype=torch.float32), requires_grad=False
+    )
+    with pytest.raises(ValueError, match="groupwise shape"):
+        int8_layer.quant_method.process_weights_after_loading(int8_layer)
+
+
+@torch.inference_mode()
+def test_int8_dequant_survives_device_moves_and_compile(int8_layer):
+    """Fused dequantization supports component offload and compiled inference."""
+    if not torch.cuda.is_available():
+        pytest.skip("CUDA required")
+    inputs = torch.ones(2, 130, dtype=torch.bfloat16)
+    expected = int8_layer(inputs)
+    int8_layer.quant_method.process_weights_after_loading(int8_layer)
+    for device in ("cuda", "cpu", "cuda"):
+        int8_layer.to(device)
+        actual = int8_layer(inputs.to(device)).cpu()
+        torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+    compiled = torch.compile(int8_layer, fullgraph=True)
+    torch.testing.assert_close(compiled(inputs.cuda()).cpu(), expected, rtol=0, atol=0)
+    if torch.cuda.device_count() > 1:
+        current = torch.cuda.current_device()
+        other = (current + 1) % torch.cuda.device_count()
+        int8_layer.to(f"cuda:{other}")
+        actual = int8_layer(inputs.to(f"cuda:{other}")).cpu()
+        torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+        assert torch.cuda.current_device() == current
 
 
 @pytest.mark.parametrize(

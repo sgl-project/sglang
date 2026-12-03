@@ -7,32 +7,9 @@ import triton
 from triton.experimental import gluon
 from triton.experimental.gluon import language as gl
 
+from .common import _add, _encode_groups, _word_bytes
+
 _artifact_next_power_of_2 = triton.constexpr_function(triton.next_power_of_2)
-
-@gluon.jit
-def _add(a, b):
-    return a + b
-
-@gluon.jit
-def _encode_groups(x, shared):
-    peak = gl.max(gl.abs(x), 1)
-    divided = gl.div_rn(peak, 6.0)
-    bits = divided.to(gl.uint32, bitcast=True)
-    exponent = (bits >> 23 & 255).to(gl.int32) - 127 + (bits & 8388607 != 0)
-    peak_bits = peak.to(gl.uint32, bitcast=True)
-    floor_exp = (peak_bits >> 23 & 255).to(gl.int32) - 127
-    threshold = gl.exp2(floor_exp.to(gl.float32)) * 1.75
-    even_exp = floor_exp - 2 + (peak >= threshold).to(gl.int32)
-    exponent = gl.where(shared, even_exp, exponent)
-    exponent = gl.maximum(-127, gl.minimum(127, exponent))
-    scale = gl.exp2(exponent.to(gl.float32))
-    inverse_scale = gl.div_rn(1.0, scale)
-    a = gl.abs(x * inverse_scale[:, None])
-    low, high = gl.split(a.reshape((x.shape[0], 16, 2)))
-    packed = gl.inline_asm_elementwise('v_cvt_scalef32_pk_fp4_f32 $0, $1, $2, $3;', constraints='=v,v,v,v', args=[low, high, gl.full(low.shape, 1.0, gl.float32, low.type.layout)], dtype=gl.uint32, is_pure=True, pack=1)
-    signs = gl.where(x < 0, 8, 0).to(gl.uint8)
-    low_sign, high_sign = gl.split(signs.reshape((x.shape[0], 16, 2)))
-    return (packed.to(gl.uint8) & 119 | low_sign | high_sign << 4, (exponent + 127).to(gl.uint8))
 
 @gluon.jit
 def _quantize_input(X, Q, QS, M: gl.constexpr, H: gl.constexpr, SX: gl.constexpr, GROUPS: gl.constexpr, CTA_OFFSET: gl.constexpr=0, WARPS: gl.constexpr=1):
@@ -293,14 +270,6 @@ def _load_up_weight_scales(S, expert, column, base, N: gl.constexpr, K: gl.const
     sw = gl.amd.cdna4.buffer_load(S.to(gl.pointer_type(gl.uint32)), nb * (K // 4) + base * (BK // 4) + kg * 64 + inner)
     return sw & 4278190335 | sw >> 8 & 65280 | sw << 8 & 16711680
 
-@gluon.jit
-def _word_bytes(words):
-    b0 = words.to(gl.uint8)
-    b1 = (words >> 8).to(gl.uint8)
-    b2 = (words >> 16).to(gl.uint8)
-    b3 = (words >> 24).to(gl.uint8)
-    return gl.join(gl.join(b0, b2), gl.join(b1, b3)).reshape((words.shape[0], words.shape[1] * 4))
-
 @gluon.constexpr_function
 def _paired_scale_layout(rows, block_k, weight):
     if weight:
@@ -418,10 +387,10 @@ def _scaled_tile(X, XS, W, WS, Sorted, Q, QS, Parts, Y, block, column, expert, l
         b_slots = gl.allocate_shared_memory(gl.uint32, [2, BN * BK // 8], gl.SwizzledSharedLayout(1, 1, 1, [0]))
     elif not DIRECT_B:
         b_shared = gl.allocate_shared_memory(gl.uint32, [BN * BK // 8], gl.SwizzledSharedLayout(1, 1, 1, [0]))
-        b_native = b_shared._reinterpret(gl.uint8, [BK // 2, BN], _packed_weight_layout(BN, BK))
+        b_native = b_shared.reinterpret(gl.uint8, [BK // 2, BN], _packed_weight_layout(BN, BK))
     bs_shared = gl.allocate_shared_memory(gl.uint32, [BN * BK // 128], gl.SwizzledSharedLayout(1, 1, 1, [0]))
     bs_layout: gl.constexpr = _paired_scale_layout(BN, BK, True)
-    bs_native = bs_shared._reinterpret(gl.uint8, [BN, BK // 32], bs_layout)
+    bs_native = bs_shared.reinterpret(gl.uint8, [BN, BK // 32], bs_layout)
     if M > 1536:
         as_layout: gl.constexpr = _paired_scale_layout(TM, BK, False)
     else:
@@ -443,7 +412,7 @@ def _scaled_tile(X, XS, W, WS, Sorted, Q, QS, Parts, Y, block, column, expert, l
                 a_shared.store(_word_bytes(a_words))
                 as_shared.store(_word_bytes(sa_words))
                 bs_shared.store(scales)
-                b_current = b_slots.index(base % 2)._reinterpret(gl.uint8, [BK // 2, BN], _packed_weight_layout(BN, BK))
+                b_current = b_slots.index(base % 2).reinterpret(gl.uint8, [BK // 2, BN], _packed_weight_layout(BN, BK))
                 a = a_shared.load(ad)
                 sa = as_shared.load(asl)
                 b = gl.amd.cdna4.async_copy.load_shared_relaxed(b_current, bd)
@@ -467,7 +436,7 @@ def _scaled_tile(X, XS, W, WS, Sorted, Q, QS, Parts, Y, block, column, expert, l
                 a_shared.store(_word_bytes(a_words))
                 as_shared.store(_word_bytes(sa_words))
                 bs_shared.store(scales)
-                b_current = b_slots.index(base % 2)._reinterpret(gl.uint8, [BK // 2, BN], _packed_weight_layout(BN, BK))
+                b_current = b_slots.index(base % 2).reinterpret(gl.uint8, [BK // 2, BN], _packed_weight_layout(BN, BK))
                 a = a_shared.load(ad)
                 sa = as_shared.load(asl)
                 b = gl.amd.cdna4.async_copy.load_shared_relaxed(b_current, bd)
@@ -577,9 +546,9 @@ def _shared_finish(X, XS, W, WS, Sorted, Parts, Records, Y, M: gl.constexpr, H: 
     a_shared = gl.allocate_shared_memory(gl.uint8, [TM, BK // 2], gl.SwizzledSharedLayout(16, 1, 8, [1, 0]))
     if not DIRECT:
         b_shared = gl.allocate_shared_memory(gl.uint32, [BN * BK // 8], gl.SwizzledSharedLayout(1, 1, 1, [0]))
-        b_native = b_shared._reinterpret(gl.uint8, [BK // 2, BN], _packed_weight_layout(BN, BK))
+        b_native = b_shared.reinterpret(gl.uint8, [BK // 2, BN], _packed_weight_layout(BN, BK))
     bs_shared = gl.allocate_shared_memory(gl.uint32, [BN * BK // 128], gl.SwizzledSharedLayout(1, 1, 1, [0]))
-    bs_native = bs_shared._reinterpret(gl.uint8, [BN, BK // 32], _paired_scale_layout(BN, BK, True))
+    bs_native = bs_shared.reinterpret(gl.uint8, [BN, BK // 32], _paired_scale_layout(BN, BK, True))
     as_shared = gl.allocate_shared_memory(gl.uint8, [TM, BK // 32], _paired_scale_layout(TM, BK, False))
     as_load: gl.constexpr = gl.BlockedLayout([1, 2], [32, 2], [WARPS, 1], [1, 0])
     scale_row = gl.convert_layout(row, gl.SliceLayout(1, as_load))

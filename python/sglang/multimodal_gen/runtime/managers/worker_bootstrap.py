@@ -19,9 +19,12 @@ Keep module scope limited to the standard library and import-neutral types.
 
 from __future__ import annotations
 
+import ctypes
+import io
 import logging
 import pickle
 import sys
+import threading
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
 
@@ -78,6 +81,25 @@ def _warn_if_runtime_imported_early() -> None:
     )
 
 
+def _restore_config_tensor(data: bytes):
+    import torch
+
+    return torch.load(io.BytesIO(data), map_location="cpu", weights_only=True)
+
+
+class _ConfigPickler(pickle.Pickler):
+    def reducer_override(self, obj):
+        import torch
+
+        # Tensor subclasses may need globals rejected by the weights-only loader.
+        if type(obj) in (torch.Tensor, torch.nn.Parameter) and obj.device.type == "cpu":
+            # Tensor's pickle reducer uses legacy torch.save, which warns on NPU.
+            buffer = io.BytesIO()
+            torch.save(obj, buffer, _use_new_zipfile_serialization=True)
+            return _restore_config_tensor, (buffer.getvalue(),)
+        return NotImplemented
+
+
 @dataclass(frozen=True, slots=True)
 class ServerArgsPayload:
     """A deferred ``ServerArgs`` snapshot safe to unpickle before bootstrap."""
@@ -86,7 +108,9 @@ class ServerArgsPayload:
 
     @classmethod
     def capture(cls, server_args: ServerArgs) -> ServerArgsPayload:
-        return cls(pickle.dumps(server_args, protocol=pickle.HIGHEST_PROTOCOL))
+        buffer = io.BytesIO()
+        _ConfigPickler(buffer, protocol=pickle.HIGHEST_PROTOCOL).dump(server_args)
+        return cls(buffer.getvalue())
 
     def materialize(self) -> ServerArgs:
         # Importing ServerArgs pulls in pipeline configuration modules. This
@@ -107,6 +131,9 @@ class SchedulerProcessSpec:
     rank: int
     server_args: ServerArgsPayload
     pipe_writer: Connection
+    # CUDA ordinals of this rank's Ulysses peers when its exchanges will run
+    # over CUDA IPC (empty otherwise); see _enable_peer_access_early
+    ulysses_peer_devices: tuple[int, ...] = ()
 
 
 def bootstrap_scheduler_process(spec: SchedulerProcessSpec) -> None:
@@ -115,10 +142,14 @@ def bootstrap_scheduler_process(spec: SchedulerProcessSpec) -> None:
     # and a child that hangs there would outlive a dead launcher.
     from sglang.multimodal_gen.runtime.utils.process import (
         defer_full_gc_for_imports,
+        hold_nvml,
         kill_itself_when_parent_died,
+        use_thread_lock_for_tqdm,
     )
 
     kill_itself_when_parent_died()
+    use_thread_lock_for_tqdm()
+    hold_nvml()
 
     # Every rank re-executes the same script, so one rank reporting is enough.
     if spec.rank == 0:
@@ -131,6 +162,7 @@ def bootstrap_scheduler_process(spec: SchedulerProcessSpec) -> None:
         from sglang.multimodal_gen.runtime.platforms import initialize_current_platform
 
         initialize_current_platform()
+        _enable_peer_access_early(spec.local_rank, spec.ulysses_peer_devices)
 
         from sglang.multimodal_gen.runtime.platforms.plugins import (
             apply_plugin_hooks,
@@ -152,6 +184,57 @@ def bootstrap_scheduler_process(spec: SchedulerProcessSpec) -> None:
         server_args=server_args,
         pipe_writer=spec.pipe_writer,
     )
+
+
+def _enable_peer_access_early(device: int, peers: tuple[int, ...]) -> None:
+    """Enable peer access to the Ulysses peers in the background, now.
+
+    The CUDA IPC exchange enables peer access to every peer on its first use,
+    which creates a context on each peer GPU: ~11.5 s for seven peers on
+    8x B200, every rank at once, and it holds up whatever CUDA work runs beside
+    it. Started here it overlaps this process's runtime imports instead of
+    sitting in the first request; the exchange's own enable then finds it done.
+    """
+    if not peers:
+        return
+    from sglang.multimodal_gen.runtime.platforms import current_platform
+
+    if not current_platform.is_cuda():
+        return
+
+    def enable() -> None:
+        try:
+            cudart = ctypes.CDLL("libcudart.so")
+        except OSError:
+            return  # no unversioned runtime: the exchange cannot load it either
+        cudart.cudaSetDevice(device)
+        for peer in peers:
+            cudart.cudaDeviceEnablePeerAccess(peer, 0)
+        cudart.cudaGetLastError()
+
+    threading.Thread(target=enable, name="peer-access", daemon=True).start()
+
+
+def bootstrap_stage_role(server_args: ServerArgsPayload) -> None:
+    from sglang.multimodal_gen.runtime.platforms import initialize_current_platform
+    from sglang.multimodal_gen.runtime.utils.process import kill_itself_when_parent_died
+
+    kill_itself_when_parent_died()
+    initialize_current_platform()
+
+    from sglang.multimodal_gen.runtime.platforms.plugins import (
+        apply_plugin_hooks,
+        load_plugins,
+    )
+
+    load_plugins()
+    apply_plugin_hooks()
+
+    from sglang.multimodal_gen.runtime.disaggregation.deployment.launch import (
+        launch_stage_deployment,
+    )
+
+    launch_stage_deployment(server_args.materialize())
 
 
 def bootstrap_http_server_process(
