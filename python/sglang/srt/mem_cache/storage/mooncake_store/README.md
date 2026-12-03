@@ -395,6 +395,8 @@ python -m sglang.launch_server \
 
 By default Mooncake places every object on a random segment, so one prefix is spread over all segments and losing any segment cuts almost every prefix at its first missing page. When `colocate_write_batches` is set to `true`, SGLang passes the batch's first page key as Mooncake `placement_affinity_ids` for every object of a write batch, across ranks and pools, so the master places the batch on one segment. Losing a segment then only loses the batches placed on it.
 
+With a KV-sharded direct linker, each rank writes only the pages it owns and anchors its part of a batch on the first page it writes, so one batch spans up to one segment per rank.
+
 This option is disabled by default. It requires a Mooncake version that exposes `ReplicateConfig.placement_affinity_ids`; with an older package SGLang prints a warning and keeps the default placement.
 
 ```bash
