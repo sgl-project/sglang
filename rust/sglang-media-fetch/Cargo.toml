@@ -1,6 +1,6 @@
 [package]
 name = "sglang-media-fetch"
-description = "Media source resolution for SGLang's Rust multimodal paths"
+description = "Media source resolution for the SGLang Rust server"
 version.workspace = true
 edition.workspace = true
 license.workspace = true

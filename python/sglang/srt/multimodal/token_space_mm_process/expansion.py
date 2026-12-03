@@ -3,8 +3,8 @@
 from collections.abc import Mapping, Sequence
 
 
-# TODO(rockdu): port to rust/sglang-mm (the `_multimodal` PyO3 extension) so
-# expansion runs without holding the GIL on the processor worker thread.
+# TODO(rockdu): port to Rust so expansion runs without holding the GIL on the
+# processor worker thread.
 def expand_token_placeholders(
     input_ids: Sequence[int],
     mm_token_expansion_spec: Mapping[int, Sequence[Sequence[int]]],

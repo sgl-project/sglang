@@ -12,26 +12,16 @@ shopt -s nullglob
 # module would silently shift the archive layout.
 rm -rf rust-ext-staging
 built=()
-# Same suffix set across modules, or one ABI's Rust-server tests silently skip.
-expected_suffixes=""
 mkdir -p rust-ext-staging/rust_extensions
-for module in server multimodal; do
-    found=(python/sglang/srt/rust_extensions/_"${module}"*.so)
-    if [ ${#found[@]} -eq 0 ]; then
-        echo "::error::no extension module found for ${module}"
-        exit 1
-    fi
-    suffixes=$(printf '%s\n' "${found[@]##*/_${module}}" | sort)
-    if [ -z "${expected_suffixes}" ]; then
-        expected_suffixes="${suffixes}"
-    elif [ "${suffixes}" != "${expected_suffixes}" ]; then
-        echo "::error::extension modules for ${module} do not match server's interpreter set"
-        printf 'have:\n%s\nwant:\n%s\n' "${suffixes}" "${expected_suffixes}"
-        exit 1
-    fi
-    cp "${found[@]}" rust-ext-staging/rust_extensions/
-    built+=("${found[@]}")
-done
+found=(python/sglang/srt/rust_extensions/_server*.so)
+if [ ${#found[@]} -eq 0 ]; then
+    echo "::error::no extension module found for server"
+    exit 1
+fi
+# Same suffix set across modules, or one ABI's Rust-server tests silently skip.
+expected_suffixes=$(printf '%s\n' "${found[@]##*/_server}" | sort)
+cp "${found[@]}" rust-ext-staging/rust_extensions/
+built+=("${found[@]}")
 
 mkdir -p rust-ext-staging/mem_cache/rust_tree_core
 for module in mem_cache mem_cache_inspection; do

@@ -4105,20 +4105,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "sglang-mm"
-version = "0.1.0"
-dependencies = [
- "base64 0.22.1",
- "blake3",
- "half",
- "image",
- "numpy",
- "pyo3",
- "rayon",
- "sglang-media-fetch",
-]
-
-[[package]]
 name = "sglang-processor"
 version = "0.1.0"
 dependencies = [

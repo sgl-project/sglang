@@ -1,5 +1,5 @@
 [build-system]
-requires = ["setuptools>=61.0", "setuptools-rust>=1.10", "setuptools-scm>=8.0", "wheel"]
+requires = ["setuptools>=61.0", "setuptools-scm>=8.0", "wheel"]
 build-backend = "setuptools.build_meta"
 
 [project]
@@ -296,11 +296,13 @@ sglang = "sglang.cli.main:main"
 # Rust extension modules are auto-discovered by setup.py from the cargo
 # workspace in ../rust; this allowlist restricts which of them this platform
 # builds (case-insensitive substrings of the target module). grpc is
-# intentionally omitted here (it needs proto/tonic); ROCm only builds mm.
+# intentionally omitted here (it needs proto/tonic), so this platform builds none
+# and [build-system] omits setuptools-rust. The empty list still applies to a
+# --no-build-isolation build in an env that has setuptools-rust.
 # NOTE: setup.py reads this with a line regex, not a TOML parser — keep the
 # assignment on a single line.
 [tool.sglang]
-rust-extensions = ["multimodal"]
+rust-extensions = []
 
 [tool.setuptools.package-data]
 "sglang" = [

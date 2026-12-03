@@ -1077,10 +1077,10 @@ class TestPrepareServerArgs(CustomTestCase):
                 f"1.0; {REMOVED_ENVS['SGLANG_ENABLE_CP_V2']}.",
             ),
             (
-                {"SGL_MM_RS_THREADS": "1"},
+                {"SGL_ENABLE_JIT_DEEPGEMM": "1"},
                 {},
-                "Environment variable SGL_MM_RS_THREADS was removed in SGLang "
-                "1.0; use SGLANG_MM_RS_THREADS.",
+                "Environment variable SGL_ENABLE_JIT_DEEPGEMM was removed in SGLang "
+                "1.0; use SGLANG_ENABLE_JIT_DEEPGEMM.",
             ),
             (
                 {},

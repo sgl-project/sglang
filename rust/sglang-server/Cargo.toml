@@ -73,7 +73,7 @@ rmp-serde = "1"
 rmpv = { version = "1", features = ["with-serde"] }
 # Already in the tree; `/weights_checker`'s `per_engine_checksum`.
 sha2 = "0.10"
-# Media source resolution and its address policy, shared with sglang-mm.
+# Media source resolution and its address policy.
 sglang-media-fetch = { path = "../sglang-media-fetch" }
 tonic = { workspace = true }
 tower = { workspace = true }

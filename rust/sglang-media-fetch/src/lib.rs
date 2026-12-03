@@ -454,6 +454,39 @@ mod tests {
         std::fs::remove_file(&path).ok();
     }
 
+    #[test]
+    fn local_media_policy_switch_and_size_cap() {
+        let path = std::env::temp_dir().join(format!("sglang-policy-{}", std::process::id()));
+        std::fs::write(&path, [b'x'; 1024]).unwrap();
+        let uri = Url::from_file_path(&path).unwrap().to_string();
+        let budget = || ByteBudget::new(MAX_REQUEST_BYTES);
+        let off = MediaPolicy {
+            allow_local: false,
+            ..MediaPolicy::default()
+        };
+        assert_eq!(
+            fetch_with_policy(&uri, &budget(), &off).unwrap_err(),
+            "Local media files are not allowed"
+        );
+        let fits = MediaPolicy {
+            max_file_bytes: 1024,
+            ..MediaPolicy::default()
+        };
+        assert_eq!(
+            fetch_with_policy(&uri, &budget(), &fits).unwrap(),
+            [b'x'; 1024]
+        );
+        let tight = MediaPolicy {
+            max_file_bytes: 1023,
+            ..MediaPolicy::default()
+        };
+        assert_eq!(
+            fetch_with_policy(&uri, &budget(), &tight).unwrap_err(),
+            "Local media exceeds the file size limit"
+        );
+        std::fs::remove_file(&path).unwrap();
+    }
+
     /// The per-source cap holds even under a larger shared budget.
     #[test]
     fn per_source_cap_survives_a_large_budget() {

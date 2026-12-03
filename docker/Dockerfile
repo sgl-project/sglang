@@ -191,7 +191,7 @@ ARG GITHUB_ARTIFACTORY
 
 WORKDIR /sgl-workspace
 
-# Rust toolchain for setuptools-rust extensions (sglang-mm, sglang-server).
+# Rust toolchain for setuptools-rust extensions (sglang-server).
 # Requires >= 1.85 (edition 2024). Inherited by framework via FROM torch_deps.
 ENV PATH="/root/.cargo/bin:${PATH}"
 RUN curl --proto '=https' --tlsv1.2 --retry 3 --retry-delay 2 -sSf https://sh.rustup.rs \
@@ -208,11 +208,9 @@ RUN --mount=type=cache,target=/root/.cache/uv \
     # --no-deps prevents uv from pulling torch from default PyPI
     && uv pip install sglang-kernel==${SGL_KERNEL_VERSION} --reinstall --no-deps
 
-# Copy the dependency spec, Rust extension sources, and shared API types.
-# Split from the pip install so changes to these build inputs invalidate the
-# dependency layer, while unrelated Python source changes do not.
+# Copy the dependency spec. Split from the pip install so a change to it
+# invalidates the dependency layer, while unrelated Python source changes do not.
 COPY python/pyproject.toml /tmp/sglang_deps/python/pyproject.toml
-COPY rust/sglang-mm        /tmp/sglang_deps/rust/sglang-mm
 
 # Install sglang dependencies (torch, transformers, etc.).
 # Generate constraints.txt to prevent reinstalling these deps in later stages.

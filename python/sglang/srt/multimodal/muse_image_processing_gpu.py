@@ -1,7 +1,7 @@
 """GPU PIL-LANCZOS resampling with per-pass uint8 rounding.
 
-Coefficient geometry and 22-bit quantization follow the shared Rust/Pillow
-resampler. Keep the intermediate uint8 rounding; float bicubic is not equivalent.
+Coefficient geometry and 22-bit quantization follow the Pillow resampler.
+Keep the intermediate uint8 rounding; float bicubic is not equivalent.
 """
 
 import math
