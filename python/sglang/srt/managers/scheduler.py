@@ -54,6 +54,7 @@ from sglang.srt.runtime_context import (
     get_schedule,
     get_serving,
     get_spec,
+    install_model_execution_configs,
     is_scheduler_io_rank,
     publish,
     spawn_world_rank,
@@ -89,6 +90,11 @@ from sglang.srt.configs.model_config import (
     is_deepseek_v4,
     is_minimax_sparse,
     is_unlimited_ocr_v2,
+)
+from sglang.srt.configs.model_execution import (
+    ModelRole,
+    resolve_model_execution_configs,
+    roles_with_models,
 )
 from sglang.srt.constrained.grammar_manager import GrammarManager
 from sglang.srt.debug_utils.pr_fix_toggle import maybe_revert_pr_fix
@@ -635,6 +641,9 @@ class Scheduler(
 
         # Init mamba backend
         self.init_mamba_backend()
+
+        # Resolve each model's execution choices before any worker is built
+        self.init_model_execution_configs()
 
         # Must precede init_model_worker: revert targets like _init_pools run during it,
         # so patching them afterwards is a no-op.
@@ -1238,6 +1247,18 @@ class Scheduler(
         self.tp_worker.init_cuda_graphs()
         if self.draft_worker is not None:
             self.draft_worker.init_cuda_graphs()
+
+    def init_model_execution_configs(self):
+        model_configs = {ModelRole.TARGET: self.model_config}
+        if ModelRole.DRAFT in roles_with_models(self.spec_algorithm):
+            spec = get_spec()
+            model_configs[ModelRole.DRAFT] = ModelConfig.from_server_args(
+                self.server_args,
+                model_path=spec.speculative_draft_model_path,
+                model_revision=spec.speculative_draft_model_revision,
+                is_draft_model=True,
+            )
+        install_model_execution_configs(resolve_model_execution_configs(model_configs))
 
     def init_model_worker(self):
         # Load model weights.

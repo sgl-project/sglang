@@ -123,6 +123,25 @@ class CustomSpecAlgo:
     def carries_draft_hidden_states(self) -> bool:
         return False
 
+    def has_draft_model(self) -> bool:
+        """Whether this algorithm's worker builds a draft model runner.
+
+        Default: a draft model path is set, or a trait says the worker builds a
+        draft (EAGLE, EAGLE3, frozen-KV MTP, STANDALONE, DFlash, DSpark, which
+        may use the target's checkpoint). Override when that is wrong.
+        """
+        from sglang.srt.runtime_context import get_spec as get_spec_config
+
+        return get_spec_config().speculative_draft_model_path is not None or (
+            self.is_eagle()
+            or self.is_eagle3()
+            or self.is_frozen_kv_mtp()
+            or self.is_standalone()
+            or self.is_dflash()
+            or self.is_dspark()
+            or self.is_dflash_family()
+        )
+
     def need_topk(self) -> bool:
         return False
 

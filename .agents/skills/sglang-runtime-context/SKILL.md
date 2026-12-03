@@ -143,8 +143,8 @@ bag to override at all.
     only be changed where it is computed, so neither a test nor a second runner can
     select it with one override. Some per-model values still come from a runner that
     way (`ModelRunner(draft_attention_backend=...)`,
-    `model_runner.kv_cache_dtype_str`, `prefill_attention_backend_str`,
-    `linear_attn_backends`); they predate the shape.
+    `model_runner.kv_cache_dtype_str`, `prefill_attention_backend_str`); they
+    predate the shape.
 
   A per-runner choice is never written into a leaf that every runner reads: such
   a write is how a second runner inherits the first one's answer, which is
@@ -159,7 +159,9 @@ bag to override at all.
   - **Owned per model.** It describes one model and is not kept in a runtime
     flag group (`get_flags()`); keeping a target and its draft apart never
     relies on a speculative copy of the value or on hand-written save/restore
-    around a draft build.
+    around a draft build. Values resolved before any runner exists are held per
+    model role (target, draft); every runner of that model, such as multi-layer
+    EAGLE's step runners, shares its role's entry.
   - **Read from the `get_model()` namespace.** The code that works on a model
     selects that model's value with `get_model().override(...)` for exactly that
     span; the override restores on exit, exceptions included, so nothing
@@ -177,7 +179,10 @@ bag to override at all.
   `--speculative-draft-load-format` through `get_model().override(load_format=...)`
   for exactly the duration of the draft build, because model construction reads
   that leaf. So does the shared-expert layout, `get_model().shared_experts` (see
-  "Adding a model-specific config adjustment"). These are the intended pattern,
+  "Adding a model-specific config adjustment"), and so do the linear-attention
+  kernels, `get_model().linear_attn_backends`: the scheduler resolves them for
+  each model role before any runner exists, and `ModelRunner.model_context()`
+  selects the runner's role. These are the intended pattern,
   not exceptions to the rule above. A value whose handling predates this shape, in
   code or in a description elsewhere in this file, is brought to it by the change
   that reworks how that value is resolved, held or read; other values handled the

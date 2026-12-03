@@ -191,6 +191,13 @@ class SpeculativeAlgorithm(Enum):
         states (EAGLE-family only; STANDALONE's vanilla draft ignores them)."""
         return self.is_eagle()
 
+    def has_draft_model(self) -> bool:
+        """Whether the worker builds a draft model runner. NGRAM, UNO and DFLY
+        propose without a draft model of their own."""
+        return not (
+            self.is_none() or self.is_ngram() or self.is_uno() or self.is_dfly()
+        )
+
     def create_future_map(
         self,
         device: torch.device,

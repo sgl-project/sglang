@@ -32,13 +32,14 @@ import os
 import sys
 from contextlib import contextmanager
 from enum import Enum, auto
-from typing import TYPE_CHECKING, Any, Dict, Optional
+from typing import TYPE_CHECKING, Any, Dict, Mapping, Optional
 
 import msgspec
 
 from sglang.srt.arg_groups.prefill_buffer_ceiling import prefill_buffer_ceiling_of
 
 if TYPE_CHECKING:
+    from sglang.srt.configs.model_execution import ModelExecutionConfig, ModelRole
     from sglang.srt.model_executor.runner_utils.pool import GraphPoolBorrowState
     from sglang.srt.server_args import ServerArgs
 
@@ -1691,6 +1692,25 @@ def assert_published(server_args, *, role: str) -> RuntimeContext:
 def publish_role() -> str | None:
     """The role recorded by the last ``publish`` (None for a legacy set)."""
     return _CONTEXT._publish_role
+
+
+def install_model_execution_configs(
+    table: Mapping[ModelRole, ModelExecutionConfig],
+) -> None:
+    """Install every model's resolved execution config, once per publish.
+
+    The ``model`` namespace keeps the table until the next ``publish``
+    re-projects the bags; a second install in between is a bug, because a
+    runner built before it would have selected a different entry.
+    """
+    from types import MappingProxyType
+
+    bag = _CONTEXT.config_bag("model")
+    if bag.execution_configs:
+        raise RuntimeError(
+            "model execution configs are already installed for this publish"
+        )
+    bag._set("execution_configs", MappingProxyType(dict(table)))
 
 
 def get_stream(name: str) -> Any:
