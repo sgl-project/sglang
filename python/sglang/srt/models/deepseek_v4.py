@@ -4088,7 +4088,9 @@ class DeepseekV4Model(nn.Module):
         # A decode step's Engram value projections, beside the first layers.
         self.engram_kv_stream = (
             device_module.Stream()
-            if _is_cuda and self.engram_layout is not None
+            if _is_cuda
+            and self.engram_layout is not None
+            and envs.SGLANG_OPT_USE_MULTI_STREAM_OVERLAP.get()
             else None
         )
 

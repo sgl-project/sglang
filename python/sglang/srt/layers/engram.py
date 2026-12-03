@@ -692,7 +692,7 @@ def _in_checkpoint_mapping(t: torch.Tensor) -> bool:
     try:
         with open("/proc/self/maps") as f:
             for line in f:
-                fields = line.split()
+                fields = line.rstrip("\n").split(None, 5)
                 lo, hi = (int(x, 16) for x in fields[0].split("-"))
                 if not (lo <= start and end <= hi):
                     continue
