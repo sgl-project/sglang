@@ -328,12 +328,13 @@ class SendRecord:
     page move can tell when the engine is done with one send's rows; and the
     sends held until decode's transfer info is complete (Mooncake)."""
 
-    __slots__ = ("queued", "finished", "held")
+    __slots__ = ("queued", "finished", "held", "last_finished_at")
 
     def __init__(self) -> None:
         self.queued = 0
         self.finished = 0
         self.held: Optional[list] = None
+        self.last_finished_at: Optional[float] = None
 
 
 class CommonKVManager(BaseKVManager):
@@ -356,8 +357,8 @@ class CommonKVManager(BaseKVManager):
     _send_records: Optional[Dict[int, SendRecord]] = None
     kv_status_msg_carries_reason: bool = False
     sender_trace_module: Optional[str] = None
-    # Sender reports transfer_latency_s (first enqueue -> Success). Otherwise
-    # the metric keeps its last-chunk fallback, so dashboards do not move.
+    # Sender reports transfer_latency_s from first enqueue to transfer completion.
+    # Backends without sender timing keep the scheduler's last-chunk fallback.
     reports_transfer_latency: bool = False
 
     transfer_backend: Optional[str] = None
@@ -2873,8 +2874,12 @@ class CommonKVSender(BaseKVSender):
                 and self.kv_mgr.reports_transfer_latency
                 and self._transfer_start_time is not None
             ):
+                record = (self.kv_mgr._send_records or {}).get(self.bootstrap_room)
+                end_time = record.last_finished_at if record is not None else None
+                if end_time is None:
+                    end_time = time.perf_counter()
                 self._transfer_metric.transfer_latency_s = (
-                    time.perf_counter() - self._transfer_start_time
+                    end_time - self._transfer_start_time
                 )
             self.trace_ctx.trace_req_finish()
         return status

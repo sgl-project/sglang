@@ -370,6 +370,7 @@ def _uses_flat_entry_layout(
 
 class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
     sender_trace_module = "mooncake"
+    reports_transfer_latency = True
 
     AUX_DATA_HEADER = b"AUX_DATA"
     # Implements teardown() below, so runtime PD role switching is supported.
@@ -3750,6 +3751,12 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
 
                 if staging_deferred:
                     continue
+
+                # Publish the timestamp before a scheduler poll can observe
+                # Success with no outstanding chunks. A deferred chunk can
+                # finish after the last one, so stamp each completed send.
+                if self.reports_transfer_latency and kv_chunk.send_record is not None:
+                    kv_chunk.send_record.last_finished_at = time.perf_counter()
 
                 # A room started anew since this chunk was counted no longer
                 # counts it: the decrement and the report find nothing.
