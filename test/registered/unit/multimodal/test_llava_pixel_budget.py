@@ -1,5 +1,7 @@
 import asyncio
 import io
+import threading
+import unittest
 from concurrent.futures import ThreadPoolExecutor
 from types import SimpleNamespace
 
@@ -11,6 +13,10 @@ from sglang.srt.multimodal.media_budget import (
     clear_inherited_media_budget,
     media_budget,
 )
+from sglang.srt.multimodal.media_io import (
+    image_size_from_header as real_image_size_from_header,
+)
+from sglang.srt.multimodal.processors import llava as llava_module
 from sglang.srt.multimodal.processors.llava import LlavaImageProcessor
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
@@ -70,6 +76,80 @@ class TestLlavaPixelBudget(CustomTestCase):
 
         try:
             asyncio.run(exercise())
+        finally:
+            processor.cpu_executor.shutdown()
+            processor.io_executor.shutdown()
+
+    def test_process_pool_skips_header_open_when_limits_disabled(self):
+        processor = _processor()
+
+        async def exercise():
+            with (
+                envs.SGLANG_IMAGE_DECODE_MAX_PIXELS.override(0),
+                envs.SGLANG_IMAGE_DECODE_MAX_REQUEST_PIXELS.override(0),
+            ):
+                with media_budget():
+                    result = await processor._process_single_image(
+                        _png("navy"), None, None
+                    )
+                    self.assertEqual(result[2], (8, 8))
+
+        try:
+            with unittest.mock.patch.object(
+                llava_module,
+                "image_size_from_header",
+                side_effect=AssertionError(
+                    "opened an image header while limits were disabled"
+                ),
+            ):
+                asyncio.run(exercise())
+        finally:
+            processor.cpu_executor.shutdown()
+            processor.io_executor.shutdown()
+
+    def test_header_admission_runs_off_event_loop(self):
+        processor = _processor()
+        loop_thread = threading.get_ident()
+        header_threads = []
+
+        def header(data):
+            header_threads.append(threading.get_ident())
+            return real_image_size_from_header(data)
+
+        async def exercise():
+            with envs.SGLANG_IMAGE_DECODE_MAX_REQUEST_PIXELS.override(64):
+                with media_budget():
+                    await processor._process_single_image(_png("navy"), None, None)
+
+        try:
+            with unittest.mock.patch.object(
+                llava_module, "image_size_from_header", side_effect=header
+            ):
+                asyncio.run(exercise())
+        finally:
+            processor.cpu_executor.shutdown()
+            processor.io_executor.shutdown()
+        self.assertEqual(header_threads, [unittest.mock.ANY])
+        self.assertNotEqual(header_threads[0], loop_thread)
+
+    def test_header_bomb_is_normalized_as_client_error(self):
+        processor = _processor()
+
+        async def exercise():
+            with envs.SGLANG_IMAGE_DECODE_MAX_REQUEST_PIXELS.override(64):
+                with media_budget():
+                    with self.assertRaisesRegex(
+                        ValueError, "Error while processing image: bomb"
+                    ):
+                        await processor._process_single_image(_png("navy"), None, None)
+
+        try:
+            with unittest.mock.patch.object(
+                llava_module,
+                "image_size_from_header",
+                side_effect=Image.DecompressionBombError("bomb"),
+            ):
+                asyncio.run(exercise())
         finally:
             processor.cpu_executor.shutdown()
             processor.io_executor.shutdown()

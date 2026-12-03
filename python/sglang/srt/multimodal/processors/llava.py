@@ -22,8 +22,8 @@ from sglang.srt.models.llava import (
 from sglang.srt.models.llavavid import LlavaVidForCausalLM
 from sglang.srt.models.mistral import Mistral3ForConditionalGeneration
 from sglang.srt.multimodal.media_budget import (
-    admit_image_pixels,
     decoding_admitted_media,
+    get_image_pixel_budget,
 )
 from sglang.srt.multimodal.media_io import (
     CLIENT_MEDIA_EXCEPTIONS,
@@ -158,11 +158,26 @@ class LlavaImageProcessor(BaseMultimodalProcessor):
             deadline = loop.time() + timeout
             try:
                 # Admit aggregate pixels in the parent before independent CPU
-                # processes receive a fresh request-local budget.
-                if isinstance(image_input, Image.Image):
-                    admit_image_pixels(image_input.size)
-                else:
-                    admit_image_pixels(image_size_from_header(image_input))
+                # processes receive a fresh request-local budget. Do not open
+                # encoded images on the event loop or when limits are disabled.
+                pixel_budget = get_image_pixel_budget()
+                if pixel_budget is not None:
+                    try:
+                        if isinstance(image_input, Image.Image):
+                            pixel_budget.charge(image_input.size)
+                        else:
+                            image_size = (
+                                await asyncio.get_running_loop().run_in_executor(
+                                    self.io_executor,
+                                    image_size_from_header,
+                                    image_input,
+                                )
+                            )
+                            pixel_budget.charge(image_size)
+                    except CLIENT_MEDIA_EXCEPTIONS as error:
+                        raise ValueError(
+                            f"Error while processing image: {error}"
+                        ) from error
                 # ProcessPoolExecutor.submit() can itself block after a worker
                 # exits. Keep submission off the request event loop so the
                 # timeout can still replace the failed pool.
