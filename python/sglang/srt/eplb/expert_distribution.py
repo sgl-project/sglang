@@ -155,6 +155,12 @@ class ExpertDistributionRecorder(ABC):
         yield
 
     @contextmanager
+    def with_layer_call(self, layer_idx):
+        """Scope one call of a physical layer made from inside another
+        layer's scope (a composite layer call); restores the outer layer."""
+        yield
+
+    @contextmanager
     def with_debug_name(self, debug_name):
         yield
 
@@ -259,6 +265,9 @@ class _ExpertDistributionRecorderReal(ExpertDistributionRecorder):
 
     def with_current_layer(self, layer_idx):
         return self._current_layer_idx.with_value(layer_idx)
+
+    def with_layer_call(self, layer_idx):
+        return self._current_layer_idx.with_replaced_value(layer_idx)
 
     def with_debug_name(self, debug_name):
         return self._current_debug_name.with_value(debug_name)
