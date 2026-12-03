@@ -11,7 +11,10 @@ from sglang.srt.disaggregation.base.conn import StateType
 from sglang.srt.disaggregation.common.utils import build_dcp_token_transfer_plan
 from sglang.srt.disaggregation.nixl.conn import NixlKVManager, NixlKVSender
 from sglang.srt.disaggregation.prefill import SchedulerDisaggregationPrefillMixin
-from sglang.srt.disaggregation.utils import filter_kv_indices_for_cp_rank
+from sglang.srt.disaggregation.utils import (
+    filter_kv_indices_for_cp_rank,
+    filter_kv_indices_for_shard_rank,
+)
 from sglang.srt.disaggregation.warmup import warmup
 from sglang.srt.mem_cache.kv.alloc.id_space import IdSpace
 from sglang.srt.runtime_context import get_context
@@ -84,6 +87,37 @@ class TestMooncakeWarmupDcpCoverage(CustomTestCase):
                             f"prefill CP rank {cp_rank} did not write to decode DCP rank {dcp_rank}",
                         )
                 self.assertEqual(tokens, expected_tokens)
+
+    def test_warmup_prompt_reaches_each_plain_tp_mla_shard(self):
+        module = "sglang.srt.disaggregation.warmup"
+        prefill = {
+            "page_size": 64,
+            "attn_cp_size": 1,
+            "attn_tp_size": 4,
+            "attention_backend": "trtllm_mla",
+            "enable_kv_cache_sharding": True,
+            "disaggregation_bootstrap_port": 8998,
+        }
+        with (
+            patch(f"{module}._worker_info", side_effect=[prefill, {"dcp_size": 1}]),
+            patch(f"{module}._generate") as generate,
+        ):
+            asyncio.run(warmup("http://127.0.0.1:30000", "http://127.0.0.1:30001", 2))
+        tokens = len(generate.await_args_list[0].args[3]["input_ids"])
+        self.assertEqual(tokens, 256)
+        pages = np.arange(tokens // 64, dtype=np.int32)
+        for shard_rank in range(4):
+            owned, _ = filter_kv_indices_for_shard_rank(
+                kv_indices=pages,
+                index_slice=slice(0, pages.size),
+                shard_rank=shard_rank,
+                shard_size=4,
+            )
+            self.assertEqual(
+                owned.size,
+                1,
+                f"prefill shard {shard_rank} has no page to write",
+            )
 
 
 class TestDcpCollapsedDraftPlan(CustomTestCase):

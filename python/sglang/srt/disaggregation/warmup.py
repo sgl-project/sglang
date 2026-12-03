@@ -130,9 +130,37 @@ async def warmup(prefill_url, decode_url, timeout, api_key=None, admin_api_key=N
                 decode_dcp_size = decode.get("dcp_size", 1)
                 if type(decode_dcp_size) is not int or decode_dcp_size < 1:
                     raise RuntimeError("decode reported an invalid DCP size")
+                kv_sharding = prefill.get("enable_kv_cache_sharding", False)
+                if type(kv_sharding) is not bool:
+                    raise RuntimeError("prefill reported an invalid KV-sharding flag")
+                prefill_attention_backend = prefill.get(
+                    "prefill_attention_backend"
+                ) or prefill.get("attention_backend")
+                if kv_sharding and cp_size == 1 and prefill_attention_backend is None:
+                    raise RuntimeError(
+                        "prefill did not report the attention backend needed to size "
+                        "the KV-sharded warmup"
+                    )
+                kv_shard_size = 1
+                if (
+                    kv_sharding
+                    and cp_size == 1
+                    and prefill_attention_backend == "trtllm_mla"
+                ):
+                    # Plain-TP MLA stripes logical pages across attention TP.
+                    # Other supported shard layouts already have their width
+                    # covered by the CP factor below.
+                    kv_shard_size = prefill.get("attn_tp_size")
+                    if type(kv_shard_size) is not int or kv_shard_size < 1:
+                        raise RuntimeError(
+                            "prefill reported an invalid attention TP size for "
+                            "KV-sharded warmup"
+                        )
                 # CP ranks own contiguous page ranges. Give each range enough
-                # tokens to exercise every decode DCP rank's Mooncake path.
-                input_tokens = cp_size * math.lcm(page_size, decode_dcp_size)
+                # tokens to exercise every source shard and decode DCP rank.
+                input_tokens = cp_size * math.lcm(
+                    page_size * kv_shard_size, decode_dcp_size
+                )
                 payload = {
                     "rid": rid,
                     "input_ids": [10] * input_tokens,
