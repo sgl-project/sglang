@@ -561,6 +561,26 @@ for _fn in ("score_local_blocks", "select_local_candidates", "merge_candidates")
         )
     )
 del _fn
+# Only the MiniMax-M3.1 TP8 contract on SM90 with float8_e4m3fn KV / index-K caches;
+# the generic Triton kernels above serve every other configuration
+# (gate: srt minimax_sparse_ops/sm90_sparse_attn).
+for _mod, _fn in [
+    (
+        "minimax_sparse.prefill.union_tile_fp8_sm90",
+        "flash_prefill_union_tile_fp8_sm90",
+    ),
+]:
+    register_kernel(
+        KernelSpec(
+            op=f"attention.{_fn}",
+            backend=KernelBackend.TRITON,
+            target=f"sglang.kernels.ops.attention.{_mod}:{_fn}",
+            capabilities=frozenset(
+                {CapabilityRequirement.cuda(min_sm=(9, 0), max_sm=(9, 0))}
+            ),
+        )
+    )
+del _mod, _fn
 register_kernel(
     KernelSpec(
         op="attention.gluon_sparse_prefill",

@@ -1,12 +1,13 @@
-"""The SM90 MiniMax-M3.1 fp8 prefill selection must select what the generic path selects.
+"""The SM90 MiniMax-M3.1 sparse kernels must select what the generic path selects.
 
-``_score_select`` (index scores, per-row top-16, per-tile unions) replaces the
-generic indexer + top-k for one config (1 index head, 128-token pages, top-16,
-local 1) with a float8_e4m3fn index-K cache at unit scale. Index tensors sit on an
-integer grid (exact in e4m3), so every block score is exact in fp32 and the top-16
-is unique except on exact boundary ties; tied rows are excluded, every other row
-must match block for block. Each tile's union must be exactly the blocks its rows
-selected, with each row's bit set.
+The fused prefill and the grouped verify replace the generic indexer + top-k +
+sparse attention for one config (TP8: 8 Q heads, 1 KV head, 1 index head,
+128-token pages, top-16, local 1) with float8_e4m3fn KV + index K at unit scales.
+Index tensors sit on an integer grid (exact in e4m3), so every block score is
+exact in fp32 and the top-16 is unique except on exact boundary ties; tied rows
+are excluded, every other row must match block for block. Outputs are held to the
+kernels' contract bound (atol 8e-3, rtol 1.6e-2) against an fp32 attention over
+the generic path's selection.
 """
 
 import math
@@ -14,14 +15,13 @@ import math
 import pytest
 import torch
 
-from sglang.kernels.jit.utils import is_arch_support_pdl
 from sglang.kernels.ops.attention.minimax_sparse.prefill import (
     _union_tile_fp8_sm90_kernels as fp8_prefill_kernels,
 )
 from sglang.kernels.ops.attention.minimax_sparse.prefill.union_tile_fp8_sm90 import (
     SCRATCH_DTYPES,
     UnionTileFp8Scratch,
-    _score_select,
+    flash_prefill_union_tile_fp8_sm90,
     union_tile_fp8_capacity,
     union_tile_fp8_plan,
     union_tile_fp8_precompile,
@@ -31,10 +31,13 @@ from sglang.srt.layers.attention.minimax_sparse_ops.minimax_sparse import (
 )
 from sglang.test.ci.ci_register import register_cuda_ci
 
-register_cuda_ci(est_time=90, stage="base-b-kernel-unit", runner_config="1-gpu-large")
+register_cuda_ci(est_time=195, stage="base-b-kernel-unit", runner_config="1-gpu-large")
 
-BLOCK, TOPK, HQ, D, G = 128, 16, 8, 128, 8
-UCAP = G * TOPK
+BLOCK, TOPK, HQ, D, NUM_DRAFT = 128, 16, 8, 128, 8
+# Each kernel is within atol 8e-3 / rtol 1.6e-2 of an fp32 reference (the kernels'
+# contract bound); two of them compared against each other can differ by the sum.
+REF_ATOL, REF_RTOL = 8.0e-3, 1.6e-2
+ATOL, RTOL = 2 * REF_ATOL, 2 * REF_RTOL
 FP8 = torch.float8_e4m3fn
 
 requires_sm90 = pytest.mark.skipif(
@@ -126,13 +129,59 @@ def _fp8_caches(meta):
     return out
 
 
+def _sparse_attention_ref(q, k, v, r2t, slot_ids, row_lens, topk, sm_scale):
+    """fp32 attention of each row over its selected blocks, causal to its length."""
+    rows = q.shape[0]
+    out = torch.empty((rows, HQ, D), dtype=torch.float32, device="cuda")
+    tok = torch.arange(BLOCK, device="cuda")
+    for r0 in range(0, rows, 256):
+        r = slice(r0, min(r0 + 256, rows))
+        blk = topk[r].long()  # [n, 16], -1 tail
+        pos = (blk.clamp(min=0)[:, :, None] * BLOCK + tok).reshape(blk.shape[0], -1)
+        ok = (blk >= 0).repeat_interleave(BLOCK, dim=1) & (pos < row_lens[r, None])
+        slots = r2t[slot_ids[r].long()[:, None], pos.clamp(max=r2t.shape[1] - 1)].long()
+        kk = k[slots, 0].float()  # [n, 2048, 128]
+        vv = v[slots, 0].float()
+        s = torch.einsum("nhd,ntd->nht", q[r].float(), kk) * sm_scale
+        s = s.masked_fill(~ok[:, None, :], float("-inf"))
+        out[r] = torch.einsum("nht,ntd->nhd", torch.softmax(s, dim=-1), vv)
+    return out
+
+
+def _assert_fp8_match(o, topk, topk_generic, o_ref, tied):
+    ok = ~tied
+    assert ok.float().mean() > 0.5, "too few tie-free rows to be meaningful"
+    torch.testing.assert_close(
+        topk.reshape(-1, TOPK)[ok],
+        topk_generic.reshape(-1, TOPK)[ok],
+        rtol=0,
+        atol=0,
+    )
+    assert torch.isfinite(o).all()
+    torch.testing.assert_close(o[ok].float(), o_ref[ok], atol=REF_ATOL, rtol=REF_RTOL)
+
+
+def _prefill_row_meta(meta):
+    """Per-token (slot id, causal length) of a prefill batch."""
+    cu = meta["cu_seqlens"].tolist()
+    slot_rows, lens = [], []
+    for b in range(len(cu) - 1):
+        n = cu[b + 1] - cu[b]
+        p = int(meta["prefix_lens"][b])
+        slot_rows.append(meta["slot_ids"][b].repeat(n))
+        lens.append(torch.arange(p + 1, p + n + 1, device="cuda"))
+    return torch.cat(slot_rows), torch.cat(lens)
+
+
 def _num_sms():
     return torch.cuda.get_device_properties(0).multi_processor_count
 
 
 def _scratch(max_tokens, max_ctx):
-    caps = union_tile_fp8_capacity(max_tokens=max_tokens, max_seqlen_k=max_ctx)
-    # all-zero: the select bitmaps and counters must start zeroed
+    caps = union_tile_fp8_capacity(
+        max_tokens=max_tokens, max_seqlen_k=max_ctx, num_sms=_num_sms()
+    )
+    # all-zero: the select counters must start zeroed
     return UnionTileFp8Scratch(
         *(
             torch.zeros(max(n, 1), dtype=t, device="cuda")
@@ -140,6 +189,34 @@ def _scratch(max_tokens, max_ctx):
         ),
         caps=caps,
     )
+
+
+def _fp8_prefill(meta, scratch, plan=None):
+    return flash_prefill_union_tile_fp8_sm90(
+        **{
+            k: meta[k]
+            for k in (
+                "q",
+                "idx_q",
+                "k_cache",
+                "v_cache",
+                "idx_k_cache",
+                "req_to_token",
+                "slot_ids",
+                "cu_seqlens",
+                "seq_lens",
+                "prefix_lens",
+                "max_seqlen_q",
+                "max_seqlen_k",
+            )
+        },
+        sm_scale=D**-0.5,
+        scratch=scratch,
+        plan=plan,
+    )
+
+
+# ---------------------------------------------------------------- prefill
 
 
 def _prefill_case(extend, prefix, nan_block=None):
@@ -191,95 +268,65 @@ def _prefill_case(extend, prefix, nan_block=None):
     return meta, torch.cat(tied)
 
 
-def _select(meta, scratch):
-    T = meta["idx_q"].shape[0]
-    plan = union_tile_fp8_plan(
-        num_tokens=T,
-        batch=meta["cu_seqlens"].shape[0] - 1,
-        max_seqlen_q=meta["max_seqlen_q"],
-        max_seqlen_k=meta["max_seqlen_k"],
-    )
-    assert plan is not None
-    assert all(n <= cap for n, cap in zip(plan.numels, scratch.caps))
-    topk = torch.empty((1, T, TOPK), dtype=torch.int32, device="cuda")
-    _score_select(
-        plan=plan,
-        idx_q=meta["idx_q"],
-        idx_k_cache=meta["idx_k_cache"],
-        r2t=meta["req_to_token"],
-        cu=meta["cu_seqlens"],
-        seq_lens=meta["seq_lens"],
-        prefix_lens=meta["prefix_lens"],
-        slot_ids=meta["slot_ids"],
-        topk_idx=topk,
-        scratch=scratch,
-        max_seqlen_q=meta["max_seqlen_q"],
-        num_sms=_num_sms(),
-        pdl=is_arch_support_pdl(),
-    )
-    return topk
-
-
-def _assert_unions(scratch, topk, cu):
-    """Ragged tile t of request b holds G rows; its union is the ascending set of the
-    blocks they selected, bit r of a block's mask set when row r selected it."""
-    topk, cu = topk[0].tolist(), cu.tolist()
-    uid, umem, ucnt = scratch.uid.tolist(), scratch.umem.tolist(), scratch.ucnt.tolist()
-    tile = 0
-    for b in range(len(cu) - 1):
-        for t0 in range(cu[b], cu[b + 1], G):
-            mem = {}
-            for r in range(t0, min(t0 + G, cu[b + 1])):
-                for blk in topk[r]:
-                    if blk >= 0:
-                        mem[blk] = mem.get(blk, 0) | (1 << (r - t0))
-            n, base = ucnt[tile], tile * UCAP
-            assert n == len(mem), f"tile {tile}"
-            assert uid[base : base + n] == sorted(mem), f"tile {tile}"
-            assert umem[base : base + n] == [mem[k] for k in sorted(mem)], (
-                f"tile {tile}"
-            )
-            tile += 1
-
-
 @requires_sm90
 @pytest.mark.parametrize(
-    "extend,prefix",
+    "extend,prefix,path",
     [
-        ([1500, 700, 900], [0, 2560, 512]),
-        ([3000], [0]),
+        ([1000], [0], "trivial_dense"),
+        ([1500, 700, 900], [0, 2560, 512], "dense"),
+        ([3000], [0], "dense"),
         # mixed batches: radix-hit follow-ups next to a long fresh chunk (ragged tiles)
-        ([64] * 8 + [7168], [4096] * 8 + [0]),
-        # 45 short requests (one ragged tile each)
-        ([17] * 45, [4000] * 45),
-        ([1100], [40000]),
-        # >= 1024 blocks: the separate union pass
-        ([1237], [140000 - 1237]),
+        ([300, 5, 700], [0, 100, 0], "trivial_dense"),
+        ([64] * 8 + [7168], [4096] * 8 + [0], "dense"),
     ],
 )
-def test_fp8_select_matches_generic_topk(extend, prefix):
+def test_fp8_prefill_matches_generic_path(extend, prefix, path):
+    """Regression (mixed batches): the workspace held 4x the tiles of max_tokens
+    counted as requests x tiles of the longest extend, so 8 short extends next to
+    a 7168-token chunk (9 x 896 tiles) took the generic path."""
     meta, tied = _prefill_case(extend, prefix)
     meta = _fp8_caches(meta)
+    plan = union_tile_fp8_plan(
+        num_tokens=sum(extend),
+        batch=len(extend),
+        max_seqlen_q=max(extend),
+        max_seqlen_k=meta["max_seqlen_k"],
+        num_sms=_num_sms(),
+    )
+    assert plan.path == path
     scratch = _scratch(8192, 140000)
-    _, _, topk_generic = minimax_sparse_prefill(**meta)
-    topk = _select(meta, scratch)
-    ok = ~tied
-    assert ok.float().mean() > 0.5, "too few tie-free rows to be meaningful"
-    torch.testing.assert_close(topk[0][ok], topk_generic[0][ok], rtol=0, atol=0)
-    _assert_unions(scratch, topk, meta["cu_seqlens"])
-    # the select restores its all-zero bitmaps and counters
+    _, o_generic, topk_generic = minimax_sparse_prefill(**meta)
+    o, topk = _fp8_prefill(meta, scratch, plan)
+    assert topk.shape == (1, sum(extend), TOPK)
+    slot_rows, lens = _prefill_row_meta(meta)
+    o_ref = _sparse_attention_ref(
+        meta["q"],
+        meta["k_cache"],
+        meta["v_cache"],
+        meta["req_to_token"],
+        slot_rows,
+        lens,
+        topk_generic[0],
+        D**-0.5,
+    )
+    _assert_fp8_match(o, topk, topk_generic, o_ref, tied)
+    torch.testing.assert_close(
+        o[~tied].float(), o_generic[~tied].float(), atol=ATOL, rtol=RTOL
+    )
+    # every kernel restores the all-zero select counters
     assert not scratch.select_zero.any()
 
 
 @requires_sm90
-def test_fp8_select_nan_index_block_ranks_last():
+def test_fp8_prefill_nan_index_block_ranks_last():
     """A NaN index block ranks below every finite block, as in the bitonic top-k."""
     meta, tied = _prefill_case([1237], [4096], nan_block=(0, 5))
     meta = _fp8_caches(meta)
     _, _, topk_generic = minimax_sparse_prefill(**meta)
-    topk = _select(meta, _scratch(8192, 8192))
+    o, topk = _fp8_prefill(meta, _scratch(8192, 8192))
     ok = ~tied
     torch.testing.assert_close(topk[0][ok], topk_generic[0][ok], rtol=0, atol=0)
+    assert torch.isfinite(o).all()
 
 
 @requires_sm90
@@ -326,42 +373,58 @@ def test_fp8_select_picks_top_scores_on_tied_rows():
 
 
 @pytest.mark.parametrize(
-    "extend,prefix", [([1000], [0]), ([300, 5, 700], [0, 100, 0]), ([8], [2040])]
+    "extend,prefix",
+    [([17] * 45, [1900] * 45), ([100, 100, 100], [1500, 0, 0]), ([1100], [40000])],
 )
-def test_fp8_select_has_no_plan_without_a_selection(extend, prefix):
-    """Every row with <= 16 blocks selects all of them: no selection to launch."""
+def test_fp8_prefill_has_no_plan_outside_the_dense_paths(extend, prefix):
     plan = union_tile_fp8_plan(
         num_tokens=sum(extend),
         batch=len(extend),
         max_seqlen_q=max(extend),
         max_seqlen_k=max(p + e for p, e in zip(prefix, extend)),
+        num_sms=132,
     )
     assert plan is None
 
 
 def _no_compile_batches(max_tokens, max_ctx):
-    """(extends, prefixes): every block bucket and tail (one 8-token row per context
-    length in blocks, on and off page boundaries), the TMA idx_q load, mixed batches
-    and the separate union pass."""
-    yield [3000], [0]
-    yield [8192], [0]
-    yield [64] * 8 + [7168], [4096] * 8 + [0]
-    yield [1237], [max_ctx - 1237]
-    for nblk in range(TOPK + 1, -(-max_ctx // BLOCK) + 1):
+    """(extends, prefixes): every dispatch path, and at every context length in
+    blocks the in-register, dense (< 8 extend tokens per block) and dense (>= 8)
+    selections; contexts end on and off page boundaries."""
+    yield [1000], [0]  # trivial_dense
+    yield [17] * 45, [1900] * 45  # trivial_inreg
+    yield [1100], [40000]  # inreg
+    yield [1237], [max_ctx - 1237]  # inreg, separate union pass
+    for extend in (1000, 2000, 4000, 8000):  # one long request per tile bucket: dense
+        yield [extend], [4096]
+    yield [64] * 8 + [7168], [32000] * 8 + [0]  # mixed: inreg
+    yield [64] * 8 + [7168], [4096] * 8 + [0]  # mixed: dense
+    wave_tokens = _num_sms() * 4  # half a wave of 8-token tiles
+    for nblk in range(1, -(-max_ctx // BLOCK) + 1):
         ctx = min(nblk * BLOCK - nblk % 7, max_ctx)
         yield [8], [ctx - 8]
+        for per_block in (4, 8):
+            q = per_block * nblk
+            n = -(-wave_tokens // q)
+            if n * q <= max_tokens:
+                yield [q] * n, [ctx - q] * n
 
 
 @requires_sm90
-def test_fp8_select_compiles_nothing_after_precompile():
-    """``union_tile_fp8_precompile`` compiles every selection variant: calls across
-    every block bucket afterwards compile nothing."""
+def test_fp8_prefill_compiles_nothing_after_precompile():
+    """``union_tile_fp8_precompile`` compiles every fp8 prefill kernel variant: calls
+    across every block bucket and dispatch path afterwards compile nothing.
+
+    Regression: the kernels specialized on batch-dependent scalars (block count
+    modulo 16, one tile, one query group) and each new block bucket compiled on
+    first use while serving, stalling the first long prefills of a cold server.
+    """
     max_tokens, max_ctx = 8192, 140000
     gen = torch.Generator(device="cuda").manual_seed(5)
     scratch = _scratch(max_tokens, max_ctx)
     r2t = torch.arange(max_ctx, dtype=torch.int32, device="cuda").repeat(45, 1)
-    assert union_tile_fp8_precompile(
-        req_to_token=r2t, scratch=scratch, max_seqlen_k=max_ctx
+    union_tile_fp8_precompile(
+        req_to_token=r2t, scratch=scratch, max_tokens=max_tokens, max_seqlen_k=max_ctx
     )
     jit = [
         getattr(fp8_prefill_kernels, n)
@@ -373,23 +436,45 @@ def test_fp8_select_compiles_nothing_after_precompile():
         return sum(len(c[0]) for k in jit for c in k.device_caches.values())
 
     before = compiled()
-    idx_k = _to_fp8(torch.randn((max_ctx, 1, D), generator=gen, device="cuda"))
-    _, idx_q = _queries(gen, max_tokens)
+
+    k, v, idx_k = (
+        _to_fp8(torch.randn((max_ctx, 1, D), generator=gen, device="cuda"))
+        for _ in range(3)
+    )
+    q, idx_q = _queries(gen, max_tokens)
+    paths = set()
     for extend, prefix in _no_compile_batches(max_tokens, max_ctx):
         seq = [p + e for p, e in zip(prefix, extend)]
-        meta = dict(
+        plan = union_tile_fp8_plan(
+            num_tokens=sum(extend),
+            batch=len(extend),
+            max_seqlen_q=max(extend),
+            max_seqlen_k=max(seq),
+            num_sms=_num_sms(),
+        )
+        if plan is None:  # in-register shapes keep the generic kernels
+            continue
+        paths.add(plan.path)
+        cu = torch.tensor([0] + extend, dtype=torch.int32, device="cuda").cumsum(0)
+        flash_prefill_union_tile_fp8_sm90(
+            q=q[: sum(extend)],
             idx_q=idx_q[: sum(extend)],
+            k_cache=k,
+            v_cache=v,
             idx_k_cache=idx_k,
             req_to_token=r2t,
             slot_ids=torch.arange(len(extend), device="cuda") % r2t.shape[0],
-            cu_seqlens=torch.tensor([0] + extend, device="cuda").cumsum(0).int(),
+            cu_seqlens=cu.int(),
             seq_lens=torch.tensor(seq, dtype=torch.int32, device="cuda"),
             prefix_lens=torch.tensor(prefix, dtype=torch.int32, device="cuda"),
             max_seqlen_q=max(extend),
             max_seqlen_k=max(seq),
+            sm_scale=D**-0.5,
+            scratch=scratch,
+            plan=plan,
         )
-        _select(meta, scratch)
     torch.cuda.synchronize()
+    assert paths == {"dense", "trivial_dense"}
     assert compiled() == before
 
 
