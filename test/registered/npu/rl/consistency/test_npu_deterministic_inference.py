@@ -4,12 +4,12 @@ RL rollouts feed generated tokens and logprobs back into the trainer; a rollout
 engine that returns different logprobs for the same prompt depending on how many
 other requests shared the batch silently poisons the training signal. With
 ``--enable-deterministic-inference`` the NPU backend swaps in batch-invariant
-kernels (``torch.ops.batch_invariant_ops.npu_*``), so the same request must
+kernels, so the same request must
 produce bitwise-identical token ids and logprobs at batch size 1, at batch size
 N, and after reordering the batch.
 
-The suite requires both the batch-invariant torch extension and its CANN
-vendor operators.
+The suite probes the batch-invariant matmul exposed by sgl-kernel-npu, which
+requires the batch-invariant Torch extension and its CANN vendor operator.
 """
 
 import os
@@ -56,32 +56,22 @@ DETERMINISTIC_ARGS = (
 HAVE_MODEL = os.path.isfile(os.path.join(QWEN3_0_6B_WEIGHTS_PATH, "config.json"))
 
 
-def _batch_invariant_ops_available():
-    """Whether the native batch_invariant_ops extension is importable."""
-    try:
-        import batch_invariant_ops  # noqa: F401
-        import torch
-        import torch_npu  # noqa: F401
-
-        torch.ops.batch_invariant_ops.npu_mm_batch_invariant
-        torch.ops.batch_invariant_ops.npu_matmul_batch_invariant
-        torch.ops.batch_invariant_ops.npu_fused_infer_attention_score_batch_invariant
-    except Exception:
-        return False
-    return True
-
-
 def _require_batch_invariant_ops():
-    if not _batch_invariant_ops_available():
-        raise unittest.SkipTest("batch_invariant_ops torch extension is unavailable")
-
     import torch
+    from sgl_kernel_npu.operators.batch_invariant import matmul_batch_invariant
 
-    # PyTorch registration alone does not resolve the vendor symbols.
+    # The public wrapper loads the Torch extension lazily. Execute the op to
+    # check that its CANN vendor implementation can be resolved too.
     matrix = torch.zeros((16, 16), device="npu", dtype=torch.float16)
     try:
-        torch.ops.batch_invariant_ops.npu_matmul_batch_invariant(matrix, matrix)
+        matmul_batch_invariant(matrix, matrix)
         torch.npu.synchronize()
+    except ModuleNotFoundError as exc:
+        if exc.name not in {"batch_invariant_ops", "batch_invariant_ops_lib"}:
+            raise
+        raise unittest.SkipTest(
+            "batch_invariant_ops Torch extension is unavailable"
+        ) from exc
     except RuntimeError as exc:
         if "aclnnMatmulBatchInvariantGetWorkspaceSize not in" not in str(exc):
             raise
