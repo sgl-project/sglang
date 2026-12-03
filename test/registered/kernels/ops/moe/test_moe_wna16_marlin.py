@@ -619,7 +619,16 @@ def _dequant_mxfp4_reference(packed, scales):
     return fp4[codes.long()] * scales.double().repeat_interleave(32, -1)
 
 
-@pytest.mark.skipif(not is_sm90_supported(), reason="Hopper MXFP4 decode tile")
+requires_mxfp4_marlin = pytest.mark.skipif(
+    not (
+        is_sm90_supported()
+        or (torch.cuda.is_available() and torch.cuda.get_device_capability() == (8, 6))
+    ),
+    reason="MXFP4 Marlin on SM86 or Hopper",
+)
+
+
+@requires_mxfp4_marlin
 @pytest.mark.parametrize("m", [1, 4])
 def test_mxfp4_tp8_gate_decode(m):
     from sglang.srt.layers.quantization.marlin_utils_fp4 import (
@@ -708,6 +717,73 @@ def test_mxfp4_tp8_gate_decode(m):
             rtol=1 / 128,
             atol=expected.square().mean().sqrt().item() * 1e-4,
         )
+
+
+@requires_mxfp4_marlin
+def test_mxfp4_marlin_padded_gpt_oss_layer():
+    from sglang.srt.layers.moe.moe_runner.base import MoeRunnerConfig
+    from sglang.srt.layers.quantization.mxfp4 import Mxfp4MoEMethod
+
+    hidden, intermediate = 192, 160
+    layer = torch.nn.Module()
+    layer.hidden_size = hidden
+    layer.intermediate_size_per_partition = intermediate
+    layer.num_local_experts = 1
+    layer.moe_runner_config = MoeRunnerConfig(gemm1_alpha=1.702, gemm1_clamp_limit=7)
+    with (
+        get_context().override_server_args(model_path="dummy", device="cuda"),
+        get_flags().moe.override(runner_backend=MoeRunnerBackend.MARLIN),
+        torch.device("cuda"),
+    ):
+        method = Mxfp4MoEMethod("experts")
+        method.moe_runner_config = layer.moe_runner_config
+        method.create_weights(layer, 1, hidden, intermediate, torch.bfloat16)
+
+        # GPT-OSS gate/up rows are interleaved. Set the three diagonals to
+        # 1, 2 and 1 in checkpoint format, leaving both padding regions zero.
+        row = torch.arange(intermediate)
+        shift = (row % 2) * 4
+        layer.w13_weight[0, 2 * row, row // 2] = (2 << shift).byte()
+        layer.w13_weight[0, 2 * row + 1, row // 2] = (4 << shift).byte()
+        layer.w2_weight[0, row, row // 2] = (2 << shift).byte()
+        method.process_weights_after_loading(layer)
+        assert layer._mxfp4_backend == "marlin"
+
+        x = torch.zeros(4, method.hidden_size, dtype=torch.bfloat16)
+        weights = torch.ones(4, 1)
+        ids = torch.zeros(4, 1, dtype=torch.int32)
+
+        def run():
+            return fused_marlin_moe(
+                x,
+                layer.w13_weight,
+                layer.w2_weight,
+                layer.w13_weight_scale,
+                layer.w2_weight_scale,
+                weights,
+                weights,
+                ids,
+                w1_bias=layer.w13_weight_bias,
+                w2_bias=layer.w2_weight_bias,
+                workspace=layer.workspace,
+                num_bits=4,
+                gemm1_alpha=1.702,
+                clamp_limit=7,
+            )
+
+        run()
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            actual = run()
+        values = torch.linspace(-6, 6, 4 * hidden).reshape(4, hidden)
+        for sign in (1, -1):
+            x[:, :hidden].copy_(sign * values)
+            graph.replay()
+            gate = x[:, :intermediate].float()
+            up = (2 * gate).clamp(-7, 7)
+            expected = torch.zeros_like(x)
+            expected[:, :intermediate] = gate * torch.sigmoid(1.702 * gate) * (up + 1)
+            torch.testing.assert_close(actual, expected, rtol=1 / 128, atol=1e-5)
 
 
 @pytest.mark.skipif(not is_sm90_supported(), reason="Hopper MXFP4 weight loading")

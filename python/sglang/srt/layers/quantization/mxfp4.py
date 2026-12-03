@@ -620,12 +620,14 @@ class Mxfp4MoEMethod(FusedMoEMethodBase):
                 prepare_moe_mxfp4_layer_for_marlin,
             )
 
-            if (
-                not get_platform().is_sm90
-                and not get_platform().is_sm100
-                and not get_platform().is_sm120
+            platform = get_platform()
+            if not (
+                platform.is_sm90
+                or platform.is_sm100
+                or platform.is_sm120
+                or (platform.is_cuda and platform.device_capability == (8, 6))
             ):
-                raise RuntimeError("MXFP4 Marlin requires SM90+.")
+                raise RuntimeError("MXFP4 Marlin requires SM86, SM90, SM100 or SM120.")
             if not check_moe_marlin_supports_layer(layer, 32, allow_tile_padding=True):
                 raise RuntimeError(
                     "Current MXFP4 MoE layer is not supported by Marlin."
