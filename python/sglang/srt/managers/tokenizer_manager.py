@@ -78,9 +78,9 @@ from sglang.srt.elastic_ep.topology import (
 from sglang.srt.environ import envs
 from sglang.srt.hf_transformers import (
     get_processor,
-    get_tokenizer,
     get_tokenizer_from_processor,
 )
+from sglang.srt.hf_transformers.processor import get_text_tokenizer
 from sglang.srt.kv_canary.canary_info.tokenizer_manager_hook import (
     CanaryInfoTokenizerManagerHook,
     ReqStateCanaryInfo,
@@ -840,8 +840,9 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
             if get_serving().skip_tokenizer_init:
                 self.tokenizer = None
             else:
-                self.tokenizer = get_tokenizer(
+                self.tokenizer = get_text_tokenizer(
                     get_serving().tokenizer_path,
+                    model_architectures=self.model_config.hf_config.architectures,
                     tokenizer_mode=get_serving().tokenizer_mode,
                     trust_remote_code=get_model().trust_remote_code,
                     revision=get_model().revision,
@@ -1124,6 +1125,28 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
         self.sampling_params_class = SamplingParams
         self.signal_handler_class = SignalHandler
 
+    def _shares_kv_handshake_room(self, obj: GenerateReqInput) -> bool:
+        # The n>1 fan-out copies one bootstrap_room into every sample; only a
+        # request the prefill answers alone or the fake backend registers none.
+        if self.disaggregation_mode not in (
+            DisaggregationMode.PREFILL,
+            DisaggregationMode.DECODE,
+        ):
+            return False
+        if obj.parallel_sample_num == 1:
+            return False
+        transfer_backend = TransferBackend(get_disagg().disaggregation_transfer_backend)
+        if transfer_backend == TransferBackend.FAKE:
+            return False
+        return not all(
+            lacks_decode_peer(
+                obj[i],
+                disaggregation_mode=self.disaggregation_mode,
+                transfer_backend=transfer_backend,
+            )
+            for i in range(obj.batch_size)
+        )
+
     async def generate_request(
         self,
         obj: Union[GenerateReqInput, EmbeddingReqInput],
@@ -1142,6 +1165,12 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
             raise ValueError(
                 "max_thinking_tokens requires the server to be launched with "
                 "--enable-strict-thinking"
+            )
+
+        if isinstance(obj, GenerateReqInput) and self._shares_kv_handshake_room(obj):
+            raise ValueError(
+                "Parallel sampling (n > 1) is not supported under PD "
+                "disaggregation; send n separate requests instead."
             )
 
         self._validate_routed_dp_rank(obj)

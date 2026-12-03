@@ -12,6 +12,7 @@ import msgspec
 from sglang.srt.arg_groups.arg_utils import (
     A,
     Arg,
+    Derived,
 )
 from sglang.srt.arg_groups.argparse_actions import DeprecatedAction
 from sglang.srt.utils.common import human_readable_int
@@ -21,6 +22,19 @@ class Schedule(msgspec.Struct):
     """Namespace ``schedule``."""
 
     _NS_PATH = "schedule"
+
+    # ---- derived: computed at publish from the leaves below.
+    launches_before_result = Derived(
+        fn="sglang.srt.arg_groups.model_override_base.launches_before_result_of",
+        doc="Whether a request's previous step may still be in flight when it is "
+        "scheduled again (the torch overlap loop), so a finished request may still "
+        "have a forward in flight.",
+    )
+    runs_ahead_of_forwards = Derived(
+        fn="sglang.srt.arg_groups.model_override_base.runs_ahead_of_forwards_of",
+        doc="Whether launched steps may still be in flight while the scheduler "
+        "builds the next batch (the torch overlap and PP loops).",
+    )
 
     # -------------------------------------------------------------------------
     # Memory and scheduling
