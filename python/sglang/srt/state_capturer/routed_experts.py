@@ -118,6 +118,13 @@ class RoutedExpertsCapturer(BaseTopkCapturer):
             # send nothing, so they keep no rows.
             allocate_caches=is_scheduler_io_rank(),
             host_dtype=_host_dtype() if self.sort_rows else torch.int32,
+            # A retraction pins at most the rows of the requests then running, which
+            # the KV pool bounds.
+            num_spare_host_rows=(
+                num_tokens
+                if get_exec().features.enable_replay_routed_experts_on_retraction
+                else 0
+            ),
         )
 
         # Rebuild the full token batch before routed-expert readback.

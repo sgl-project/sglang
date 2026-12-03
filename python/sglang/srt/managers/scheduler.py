@@ -347,6 +347,7 @@ from sglang.srt.speculative.spec_sampling_mask import (
     validate_spec_sampling_mask_request,
 )
 from sglang.srt.speculative.uno_validation import validate_uno_request
+from sglang.srt.state_capturer import routed_experts_replay
 from sglang.srt.state_capturer.indexer_topk import destroy_global_indexer_capturer
 from sglang.srt.state_capturer.routed_experts import destroy_global_experts_capturer
 from sglang.srt.utils import (
@@ -3567,6 +3568,8 @@ class Scheduler(
     def _release_aborted_request(self, req: Req) -> None:
         """Drop the cache-side state an aborted request left behind."""
         req.release_mm_inputs_on_abort()
+        # A request retracted earlier waits without KV but with its rows pinned.
+        routed_experts_replay.unpin_replay_rows(req)
         self.tree_cache.finish(req.cache_request_handle, CacheRequestOutcome.ABORT)
         if req.session is not None and req.session.streaming:
             req.session.abort_req()
@@ -4534,6 +4537,7 @@ class Scheduler(
                 )
             self.new_token_ratio_tracker.current = new_token_ratio
             for req in reqs_to_abort:
+                routed_experts_replay.unpin_replay_rows(req)
                 abort_reason: FINISH_ABORT = req.to_finish
                 self.send_abort_output(
                     _make_abort_req(req, finished_reason=abort_reason.to_json()),

@@ -72,6 +72,7 @@ class TestDisaggregationPriorityQueueing(unittest.TestCase):
 
     def _new_req(self, priority=None):
         req = MagicMock()
+        req.routed_experts_replay_row_ids = None
         req.priority = priority
         req.rid = "req"
         req.output_ids = []
@@ -432,7 +433,9 @@ class TestOptimisticPrefillCacheOwnership(unittest.TestCase):
         scheduler = Scheduler.__new__(Scheduler)
         scheduler.chunked_req = None
         scheduler.mm_receiver = None
-        scheduler.waiting_queue = [MagicMock(rid="req")]
+        scheduler.waiting_queue = [
+            MagicMock(rid="req", routed_experts_replay_row_ids=None)
+        ]
         scheduler.beam_coordinator = MagicMock()
         scheduler.enable_hicache_storage = False
         scheduler.ipc_channels = MagicMock()

@@ -397,9 +397,20 @@ def discard_kv_cache_backup(
     req.kv.retraction_backup = None
 
 
-def release_kv_cache(req: Req, tree_cache: BasePrefixCache, *, checkpoint: bool):
+def release_kv_cache(
+    req: Req,
+    tree_cache: BasePrefixCache,
+    *,
+    checkpoint: bool,
+    keep_replay_rows: bool = False,
+):
     """Give the request's kv row back; with ``checkpoint`` the tree first keeps
-    what it can key."""
+    what it can key. A retraction passes ``keep_replay_rows``: the request replays
+    the routed-experts rows it pinned; every other release ends the request."""
+    if not keep_replay_rows and req.routed_experts_replay_row_ids is not None:
+        from sglang.srt.state_capturer import routed_experts_replay
+
+        routed_experts_replay.unpin_replay_rows(req)
     assert (not req.kv.holds_kv) == req.kv.is_kv_released
     # A mamba-capable cache may alloc mamba state before alloc KV cache
     if not req.kv.holds_kv:
