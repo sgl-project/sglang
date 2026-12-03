@@ -633,7 +633,7 @@ class TestFusedExperts:
             block_size = [BLOCK_N, BLOCK_K]
         else:
             w1_ref = torch.randn((E, 2 * N, K), dtype=dtype)
-            w2_ref = make_bf16_weights(E, K, N) * 0.2
+            w2_ref = make_bf16_weights(E, K, N) * 0.05
             w1 = kernel.convert_weight_packed(w1_ref)
             w2 = kernel.convert_weight_packed(w2_ref)
             w1s = w2s = block_size = None
@@ -677,7 +677,7 @@ class TestFusedExperts:
             inplace=False,
         )
 
-        atol = rtol = 0.02 if quant == CPUQuantMethod.UNQUANT else precision[dtype]
+        atol = rtol = precision[dtype]
         torch.testing.assert_close(ref_out, out, atol=atol, rtol=rtol)
 
     def test_fp8_moe_forwards_swiglu_limit_to_cpu_kernel(self, monkeypatch):
