@@ -16,6 +16,11 @@ if TYPE_CHECKING:
 
 def validate_fp4_index_cache_config() -> None:
     from sglang.srt.layers.dcp.layout import dsa_shards_index_k
+    from sglang.srt.model_executor.cuda_graph_config import (
+        Backend,
+        Phase,
+        check_cuda_graph_backend,
+    )
     from sglang.srt.runtime_context import get_disagg, get_memory, get_parallel
 
     mem = get_memory()
@@ -23,6 +28,11 @@ def validate_fp4_index_cache_config() -> None:
     if not (dsa_shards_index_k() or dcp_size == 1):
         raise ValueError(
             "--enable-dsa-fp4-indexer requires either DCP1 or DCP-sharded index-K"
+        )
+    if check_cuda_graph_backend(Phase.DECODE, Backend.BREAKABLE):
+        raise ValueError(
+            "--enable-dsa-fp4-indexer is not supported with breakable decode "
+            "CUDA graphs; use --cuda-graph-backend-decode full or disabled"
         )
     if mem.enable_flexkv or mem.radix_cache_backend == "flexkv":
         raise ValueError(

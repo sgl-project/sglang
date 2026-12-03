@@ -13,7 +13,13 @@ from sglang.srt.layers.attention.dsa import dsa_indexer_hip
 from sglang.srt.layers.attention.dsa.utils import aiter_can_use_preshuffle_paged_mqa
 from sglang.srt.layers.cp.utils import is_cp_active
 from sglang.srt.lora.layers import BaseLayerWithLoRA
-from sglang.srt.runtime_context import get_exec, get_parallel
+from sglang.srt.runtime_context import (
+    get_exec,
+    get_lora,
+    get_parallel,
+    get_spec,
+)
+from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
 
 
 def make_rocm_nope_prologue(indexer) -> Optional[RocmNoPEPrologue]:
@@ -30,6 +36,12 @@ def make_rocm_nope_prologue(indexer) -> Optional[RocmNoPEPrologue]:
             allow_draft_extend_v2=bool(
                 indexer.fp4_index_k and get_parallel().attn_dcp_size == 1
             ),
+            lora_enabled=bool(
+                get_lora().enable_lora
+                or SpeculativeAlgorithm.from_string(
+                    get_spec().speculative_algorithm
+                ).is_uno()
+            ),
         )
     return None
 
@@ -40,6 +52,7 @@ class RocmNoPEPrologue:
         mono_k_norm: bool = False,
         fp4_index_k: bool = False,
         allow_draft_extend_v2: bool = False,
+        lora_enabled: bool = False,
     ) -> None:
         # [wk | weights_proj] after merge_k_gate; the two weights become its views
         self.k_gate_weight: Optional[torch.Tensor] = None
@@ -47,8 +60,16 @@ class RocmNoPEPrologue:
         self.mono_k_norm = mono_k_norm
         self.fp4_index_k = fp4_index_k
         self.allow_draft_extend_v2 = allow_draft_extend_v2
+        self.lora_enabled = lora_enabled
 
     def merge_k_gate(self, indexer) -> None:
+        self.k_gate_weight = None
+        if (
+            self.lora_enabled
+            or isinstance(indexer.wk, BaseLayerWithLoRA)
+            or isinstance(indexer.weights_proj, BaseLayerWithLoRA)
+        ):
+            return
         if not (
             indexer.wk.weight.dtype == torch.bfloat16
             and indexer.weights_proj.weight.dtype == torch.bfloat16
@@ -96,12 +117,7 @@ class RocmNoPEPrologue:
             # AITER's fused RMSNorm hands (fp8, scale, bf16); wk and the gate read the bf16
             if isinstance(x, tuple):
                 x = x[2]
-            # k_gate_weight is base-only; a LoRA wrapper must own base+delta
-            if (
-                self.k_gate_weight is None
-                or isinstance(indexer.wk, BaseLayerWithLoRA)
-                or isinstance(indexer.weights_proj, BaseLayerWithLoRA)
-            ):
+            if self.k_gate_weight is None:
                 key, gate = indexer.wk(x)[0], indexer.weights_proj(x)[0]
             else:
                 # wk's unquantized route; the K3.1 bf16 GEMM table tunes N = 160

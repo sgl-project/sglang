@@ -23,13 +23,16 @@ from sglang.srt.mem_cache.index_key_cache_hip import (
     Fp4IndexKeyCache,
     validate_fp4_index_cache_config,
 )
+from sglang.srt.model_executor.cuda_graph_config import CudaGraphConfig
 from sglang.srt.model_executor.forward_context import ForwardContext, forward_context
 from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.runtime_context import (
     get_disagg,
     get_exec,
+    get_lora,
     get_memory,
     get_parallel,
+    get_spec,
 )
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase, published_topology
@@ -138,6 +141,14 @@ class TestDsaFp4IndexerDcp1(CustomTestCase):
 
             with get_disagg().override(disaggregation_mode="prefill"):
                 with self.assertRaisesRegex(ValueError, "PD disaggregation"):
+                    validate_fp4_index_cache_config()
+
+            with get_exec().graph.override(
+                cuda_graph_config=CudaGraphConfig.from_dict(
+                    {"decode": {"backend": "breakable"}}
+                )
+            ):
+                with self.assertRaisesRegex(ValueError, "breakable"):
                     validate_fp4_index_cache_config()
 
             with get_parallel().override(attn_dcp_size=8):
@@ -489,9 +500,12 @@ class TestDsaFp4IndexerDcp1(CustomTestCase):
             def __init__(self, width):
                 super().__init__()
                 self.width = width
+                self.weight = torch.nn.Parameter(
+                    torch.zeros(width, 16, dtype=torch.bfloat16)
+                )
                 self.quant_method = SimpleNamespace(
-                    apply=lambda layer, inp: torch.zeros(
-                        inp.shape[0], 160, dtype=torch.bfloat16
+                    apply=lambda layer, inp: torch.full(
+                        (inp.shape[0], 160), 7.0, dtype=torch.bfloat16
                     )
                 )
 
@@ -526,11 +540,23 @@ class TestDsaFp4IndexerDcp1(CustomTestCase):
                 (logits.shape[0], topk), 13, dtype=torch.int32
             ),
         )
+        indexer.wk = _BaseLinear(128)
+        indexer.weights_proj = _BaseLinear(32)
         with published_topology(), get_parallel().override(attn_dcp_size=1):
             indexer.rocm_nope_prologue = make_rocm_nope_prologue(indexer)
-        indexer.rocm_nope_prologue.k_gate_weight = torch.zeros(
-            160, 16, dtype=torch.bfloat16
-        )
+            indexer.prepare_merged_k_gate()
+            self.assertIsNotNone(indexer.rocm_nope_prologue.k_gate_weight)
+            with get_spec().override(speculative_algorithm="UNO"):
+                indexer.rocm_nope_prologue = make_rocm_nope_prologue(indexer)
+                indexer.prepare_merged_k_gate()
+                self.assertIsNone(indexer.rocm_nope_prologue.k_gate_weight)
+            with get_lora().override(enable_lora=True):
+                indexer.rocm_nope_prologue = make_rocm_nope_prologue(indexer)
+                indexer.rocm_nope_prologue.k_gate_weight = torch.zeros(
+                    160, 16, dtype=torch.bfloat16
+                )
+                indexer.prepare_merged_k_gate()
+                self.assertIsNone(indexer.rocm_nope_prologue.k_gate_weight)
         for lora_name in ("wk", "weights_proj"):
             indexer.wk = (
                 _LoraLinear(width=128, delta=3.0)
@@ -553,6 +579,9 @@ class TestDsaFp4IndexerDcp1(CustomTestCase):
             self.assertTrue(torch.all(observed["stored_key"] == key_delta), lora_name)
             self.assertTrue(torch.all(observed["gate"] == gate_delta), lora_name)
             self.assertTrue(torch.all(out == 13))
+            wrapped = RocmNoPEPrologue(fp4_index_k=True)
+            wrapped.merge_k_gate(indexer)
+            self.assertIsNone(wrapped.k_gate_weight)
 
     def _run_fp4_topk_dcp1(
         self,
