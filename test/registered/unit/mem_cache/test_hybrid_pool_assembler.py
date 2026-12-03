@@ -1109,14 +1109,17 @@ class TestMambaHostRatioScale(CustomTestCase):
                     self.subTest(gfx950=gfx950, absolute_ratio=absolute_ratio),
                     envs.SGLANG_HICACHE_MAMBA_HOST_RATIO.override(absolute_ratio),
                     envs.SGLANG_HICACHE_MAMBA_HOST_RATIO_SCALE.override(1.25),
-                    patch.object(rocm_budget, "is_gfx95_supported", return_value=gfx950),
+                    patch.object(
+                        rocm_budget, "is_gfx95_supported", return_value=gfx950
+                    ),
                 ):
                     overridden = gfx950 and absolute_ratio is not None
                     self.assertEqual(
                         rocm_budget.mamba_host_ratio(2.0), 3.0 if overridden else 2.0
                     )
                     self.assertEqual(
-                        rocm_budget.mamba_host_ratio_scale(), 1.0 if overridden else 1.25
+                        rocm_budget.mamba_host_ratio_scale(),
+                        1.0 if overridden else 1.25,
                     )
                     self.assertEqual(rocm_budget.mamba_host_ratio_scale_raw(), 1.25)
 
@@ -1173,7 +1176,9 @@ class TestMambaHostRatioScale(CustomTestCase):
                 self.subTest(scale=scale),
                 envs.SGLANG_HICACHE_MAMBA_HOST_RATIO.override(3.0),
                 envs.SGLANG_HICACHE_MAMBA_HOST_RATIO_SCALE.override(scale),
-                patch.object(rocm_budget, "_mamba_host_ratio_override", return_value=3.0),
+                patch.object(
+                    rocm_budget, "_mamba_host_ratio_override", return_value=3.0
+                ),
                 patch.object(hybrid_pool_assembler, "get_memory", return_value=memory),
                 patch.object(hybrid_pool_assembler, "MambaPoolHost") as host,
                 patch.object(hybrid_pool_assembler, "_device_capacity_tokens"),
