@@ -2,12 +2,14 @@
 Unit tests for the Ascend attention backends.
 """
 
+import math
 import sys
 import unittest
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 import torch
+from torch.nn import functional as F
 
 from sglang.test.ascend.test_ascend_utils import maybe_stub_npu
 from sglang.test.ci.ci_register import register_npu_ci
@@ -17,7 +19,7 @@ register_npu_ci(est_time=5, suite="extra-a-test-npu")
 
 maybe_stub_npu()  # must precede any import that pulls in torch_npu
 
-from sglang.srt.hardware_backend.npu.attention import ascend_dsa_backend
+from sglang.srt.hardware_backend.npu.attention import ascend_backend, ascend_dsa_backend
 from sglang.srt.hardware_backend.npu.attention.ascend_backend import (
     AscendAttnBackend,
     AscendAttnMaskBuilder,
@@ -28,6 +30,9 @@ from sglang.srt.hardware_backend.npu.attention.ascend_backend import (
 from sglang.srt.layers.cp import base as cp_base
 from sglang.srt.layers.cp.interleave import InterleaveCPStrategy
 from sglang.srt.layers.cp.padding import pad_logical_token_to_physical
+from sglang.srt.layers.radix_attention import AttentionType
+from sglang.srt.mem_cache import memory_pool as memory_pool_module
+from sglang.srt.mem_cache.memory_pool import NoOpMHATokenToKVPool
 from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.runtime_context import get_parallel
 
@@ -1150,6 +1155,383 @@ class TestAscendKPoolPrefillCP(CustomTestCase):
         self.assertIsNotNone(write.call_args)
         torch.testing.assert_close(write.call_args.kwargs["key"], key)
         torch.testing.assert_close(write.call_args.kwargs["gate_score"], score)
+
+
+_HAS_NPU = hasattr(torch, "npu") and torch.npu.is_available()
+
+
+class TestNoKvCachePrefill(CustomTestCase):
+    sequence_lengths = [5, 3, 9]
+    num_query_heads = 4
+    num_kv_heads = 2
+    head_dim = 64
+    device = "npu" if _HAS_NPU else "cpu"
+
+    def _make_inputs(self):
+        token_count = sum(self.sequence_lengths)
+        query = torch.randn(
+            (token_count + 2, self.num_query_heads, self.head_dim),
+            dtype=torch.bfloat16,
+            device=self.device,
+        )
+        key = torch.randn(
+            (token_count + 2, self.num_kv_heads, self.head_dim),
+            dtype=torch.bfloat16,
+            device=self.device,
+        )
+        value = torch.randn_like(key)
+        return query, key, value
+
+    def _make_backend(self):
+        backend = AscendAttnBackend.__new__(AscendAttnBackend)
+        backend.fia_mask = AscendAttnMaskBuilder.generate_mask_flag(2048).to(
+            self.device
+        )
+        return backend
+
+    def _make_layer(self, attention_type):
+        return SimpleNamespace(
+            tp_q_head_num=self.num_query_heads,
+            tp_k_head_num=self.num_kv_heads,
+            tp_v_head_num=self.num_kv_heads,
+            qk_head_dim=self.head_dim,
+            v_head_dim=self.head_dim,
+            scaling=1 / math.sqrt(self.head_dim),
+            attn_type=attention_type,
+            is_cross_attention=False,
+            sliding_window_size=-1,
+        )
+
+    def _reference(self, query, key, value, causal):
+        outputs = []
+        offset = 0
+        for sequence_length in self.sequence_lengths:
+            query_part = query[offset : offset + sequence_length]
+            key_part = key[offset : offset + sequence_length].repeat_interleave(
+                2, dim=1
+            )
+            value_part = value[offset : offset + sequence_length].repeat_interleave(
+                2, dim=1
+            )
+            output = F.scaled_dot_product_attention(
+                query_part.permute(1, 0, 2).unsqueeze(0),
+                key_part.permute(1, 0, 2).unsqueeze(0),
+                value_part.permute(1, 0, 2).unsqueeze(0),
+                is_causal=causal,
+                scale=1 / math.sqrt(self.head_dim),
+            )
+            outputs.append(
+                output.squeeze(0).permute(1, 0, 2).reshape(sequence_length, -1)
+            )
+            offset += sequence_length
+        return torch.cat(outputs, dim=0)
+
+    def test_raw_tnd_prompt_and_sdpa_paths_match_packed_reference(self):
+        if not _HAS_NPU:
+            self.skipTest("Ascend NPU device is unavailable")
+        prompt_attention = getattr(
+            ascend_backend.torch_npu, "npu_prompt_flash_attention", None
+        )
+        if prompt_attention is None:
+            self.skipTest("torch_npu.npu_prompt_flash_attention is unavailable")
+        raw_tnd_attention = ascend_backend.fused_infer_attention_score
+
+        query, key, value = self._make_inputs()
+        backend = self._make_backend()
+        forward_batch = SimpleNamespace(extend_seq_lens_cpu=self.sequence_lengths)
+        token_count = sum(self.sequence_lengths)
+
+        for attention_type, causal in (
+            (AttentionType.DECODER, True),
+            (AttentionType.ENCODER_ONLY, False),
+        ):
+            layer = self._make_layer(attention_type)
+            succeeded = []
+
+            def call_prompt_attention(*args, **kwargs):
+                result = prompt_attention(*args, **kwargs)
+                succeeded.append(True)
+                return result
+
+            reference = self._reference(query, key, value, causal)
+            with patch.object(
+                ascend_backend,
+                "fused_infer_attention_score",
+                wraps=raw_tnd_attention,
+            ) as raw_tnd_mock:
+                raw_tnd_output = backend._forward_extend_no_kv_cache(
+                    query, key, value, layer, forward_batch
+                )
+            self.assertEqual(raw_tnd_mock.call_count, 1)
+            torch.testing.assert_close(
+                raw_tnd_output[:token_count], reference, atol=1e-2, rtol=1e-2
+            )
+            self.assertEqual(raw_tnd_output.shape[0], query.shape[0])
+            self.assertEqual(raw_tnd_output[-2:].abs().max().item(), 0.0)
+
+            with (
+                patch.object(
+                    ascend_backend,
+                    "fused_infer_attention_score",
+                    side_effect=RuntimeError("mock raw TND operator failure"),
+                ) as raw_tnd_mock,
+                patch.object(
+                    ascend_backend.torch_npu,
+                    "npu_prompt_flash_attention",
+                    side_effect=call_prompt_attention,
+                ) as prompt_mock,
+            ):
+                prompt_output = backend._forward_extend_no_kv_cache(
+                    query, key, value, layer, forward_batch
+                )
+            self.assertEqual(raw_tnd_mock.call_count, 1)
+            self.assertEqual(prompt_mock.call_count, 1)
+            self.assertTrue(succeeded, "the CANN prompt attention call must succeed")
+            torch.testing.assert_close(
+                prompt_output[:token_count], reference, atol=1e-2, rtol=1e-2
+            )
+
+            with (
+                patch.object(
+                    ascend_backend,
+                    "fused_infer_attention_score",
+                    side_effect=RuntimeError("mock raw TND operator failure"),
+                ) as raw_tnd_mock,
+                patch.object(
+                    ascend_backend.torch_npu,
+                    "npu_prompt_flash_attention",
+                    side_effect=RuntimeError("mock prompt operator failure"),
+                ) as prompt_mock,
+            ):
+                fallback_output = backend._forward_extend_no_kv_cache(
+                    query, key, value, layer, forward_batch
+                )
+            self.assertEqual(raw_tnd_mock.call_count, 1)
+            self.assertEqual(prompt_mock.call_count, 1)
+            torch.testing.assert_close(
+                fallback_output[:token_count], reference, atol=1e-2, rtol=1e-2
+            )
+            self.assertEqual(fallback_output[-2:].abs().max().item(), 0.0)
+
+    def test_sdpa_fallback_matches_packed_reference_on_current_device(self):
+        query, key, value = self._make_inputs()
+        backend = self._make_backend()
+        forward_batch = SimpleNamespace(extend_seq_lens_cpu=self.sequence_lengths)
+        token_count = sum(self.sequence_lengths)
+
+        for attention_type, causal in (
+            (AttentionType.DECODER, True),
+            (AttentionType.ENCODER_ONLY, False),
+        ):
+            layer = self._make_layer(attention_type)
+            reference = self._reference(query, key, value, causal)
+            with (
+                patch.object(
+                    ascend_backend,
+                    "fused_infer_attention_score",
+                    side_effect=RuntimeError("force SDPA fallback"),
+                ),
+                patch.object(
+                    ascend_backend.torch_npu,
+                    "npu_prompt_flash_attention",
+                    side_effect=RuntimeError("force SDPA fallback"),
+                    create=True,
+                ),
+            ):
+                output = backend._forward_extend_no_kv_cache(
+                    query, key, value, layer, forward_batch
+                )
+            torch.testing.assert_close(
+                output[:token_count], reference, atol=1e-2, rtol=1e-2
+            )
+            self.assertEqual(output.shape[0], query.shape[0])
+            self.assertEqual(output[-2:].abs().max().item(), 0.0)
+
+    def test_noop_pool_allocator_and_forward_dispatch_do_not_write_kv(self):
+        pool = NoOpMHATokenToKVPool(
+            size=64,
+            page_size=16,
+            dtype=torch.bfloat16,
+            head_num=self.num_kv_heads,
+            head_dim=self.head_dim,
+            layer_num=1,
+            device=self.device,
+            enable_memory_saver=False,
+            start_layer=0,
+            end_layer=1,
+        )
+        expected_ptr_dtype = (
+            torch.int64 if memory_pool_module.current_platform.is_npu else torch.uint64
+        )
+        self.assertEqual(pool.k_data_ptrs.dtype, expected_ptr_dtype)
+        self.assertEqual(pool.v_data_ptrs.dtype, expected_ptr_dtype)
+        self.assertEqual(pool.data_ptrs.dtype, expected_ptr_dtype)
+        self.assertEqual(pool.get_kv_size_bytes(), (0, 0))
+        if _HAS_NPU:
+            from sglang.srt.hardware_backend.npu.allocator_npu import (
+                NPUPagedTokenToKVPoolAllocator,
+            )
+
+            allocator = NPUPagedTokenToKVPoolAllocator(
+                64,
+                page_size=16,
+                dtype=torch.bfloat16,
+                device=self.device,
+                kvcache=pool,
+                need_sort=False,
+            )
+            self.assertEqual(len(allocator.free_pages), 4)
+
+        backend = self._make_backend()
+        backend.token_to_kv_pool = pool
+        backend.use_mla = False
+        backend.is_hybrid_swa = False
+        backend.attn_cp_size = 1
+        layer = self._make_layer(AttentionType.ENCODER_ONLY)
+        forward_batch = SimpleNamespace(
+            forward_mode=ForwardMode.EXTEND,
+            attn_cp_metadata=None,
+            extend_seq_lens_cpu=self.sequence_lengths,
+        )
+        query, key, value = self._make_inputs()
+        output = backend.forward_extend(query, key, value, layer, forward_batch)
+        self.assertEqual(
+            output.shape, (query.shape[0], self.num_query_heads * self.head_dim)
+        )
+        self.assertEqual(output[-2:].abs().max().item(), 0.0)
+
+        with self.assertRaisesRegex(RuntimeError, "set_kv_buffer was called"):
+            pool.set_kv_buffer(None, None, None, None)
+
+    def test_sdpa_fallback_supports_slopes_and_attention_sinks(self):
+        query, key, value = self._make_inputs()
+        backend = self._make_backend()
+        layer = self._make_layer(AttentionType.DECODER)
+        forward_batch = SimpleNamespace(extend_seq_lens_cpu=self.sequence_lengths)
+        slopes = torch.randn(self.num_query_heads, device=self.device)
+        sinks = torch.randn(self.num_query_heads, device=self.device)
+        output = backend._forward_extend_no_kv_cache(
+            query, key, value, layer, forward_batch, sinks=sinks, slopes=slopes
+        )
+
+        references = []
+        offset = 0
+        for sequence_length in self.sequence_lengths:
+            query_part = (
+                query[offset : offset + sequence_length].float().permute(1, 0, 2)
+            )
+            key_part = (
+                key[offset : offset + sequence_length]
+                .float()
+                .repeat_interleave(2, dim=1)
+                .permute(1, 0, 2)
+            )
+            value_part = (
+                value[offset : offset + sequence_length]
+                .float()
+                .repeat_interleave(2, dim=1)
+                .permute(1, 0, 2)
+            )
+            scores = query_part @ key_part.transpose(-1, -2)
+            scores *= layer.scaling
+            key_positions = torch.arange(
+                sequence_length, dtype=torch.float32, device=self.device
+            )
+            scores += slopes.float().view(-1, 1, 1) * key_positions.view(1, 1, -1)
+            causal_mask = torch.ones(
+                (sequence_length, sequence_length),
+                dtype=torch.bool,
+                device=self.device,
+            ).triu_(1)
+            scores.masked_fill_(
+                causal_mask.view(1, sequence_length, sequence_length), float("-inf")
+            )
+            scores = torch.cat(
+                (scores, sinks.float().view(-1, 1, 1).expand(-1, sequence_length, 1)),
+                dim=-1,
+            )
+            sink_value = value_part.new_zeros((self.num_query_heads, 1, self.head_dim))
+            value_part = torch.cat((value_part, sink_value), dim=1)
+            result = (torch.softmax(scores, dim=-1) @ value_part).permute(1, 0, 2)
+            references.append(result.reshape(sequence_length, -1))
+            offset += sequence_length
+
+        reference = torch.cat(references, dim=0)
+        torch.testing.assert_close(
+            output[: reference.shape[0]],
+            reference.to(output.dtype),
+            atol=1e-2,
+            rtol=1e-2,
+        )
+        self.assertEqual(output[-2:].abs().max().item(), 0.0)
+
+
+class TestAscendNoKvCachePoolValidation(CustomTestCase):
+    def _validate(self, *, minimax_sparse=False, fp4=False, **overrides):
+        from sglang.srt.mem_cache import kv_cache_configurator as configurator_module
+        from sglang.srt.mem_cache.kv_cache_configurator import KVCacheConfigurator
+
+        values = {
+            "is_draft_worker": False,
+            "mambaish_config": None,
+            "use_mla_backend": False,
+            "is_hybrid_swa": False,
+            "model_config": SimpleNamespace(hf_config=SimpleNamespace()),
+            "kv_cache_dtype": torch.bfloat16,
+            "kv_cache_dtype_str": "bfloat16",
+        }
+        values.update(overrides)
+        is_dsa_model = values.pop("is_dsa_model", False)
+        config = object.__new__(KVCacheConfigurator)
+        for name, value in values.items():
+            setattr(config, name, value)
+
+        runtime = SimpleNamespace(kernel=SimpleNamespace(attention_backend="ascend"))
+        with (
+            patch.object(
+                configurator_module,
+                "get_schedule",
+                return_value=SimpleNamespace(prefill_only_disable_kv_cache=True),
+            ),
+            patch.object(configurator_module, "get_exec", return_value=runtime),
+            patch.object(
+                configurator_module,
+                "is_minimax_sparse",
+                return_value=minimax_sparse,
+            ),
+            patch.object(
+                configurator_module,
+                "is_float4_e2m1fn_x2",
+                return_value=fp4,
+            ),
+        ):
+            config._validate_prefill_only_disable_kv_cache_pool_family(
+                is_dsa_model,
+                False,
+                SimpleNamespace(is_out_of_tree=lambda: True),
+            )
+
+    def test_plain_mha_is_allowed_for_ascend(self):
+        self._validate()
+
+    def test_rejects_unsupported_ascend_pool_families(self):
+        cases = (
+            ({"use_mla_backend": True}, "MLA KV pool"),
+            ({"use_mla_backend": True, "is_dsa_model": True}, "DSA/MLA KV pool"),
+            (
+                {"use_mla_backend": True, "is_hybrid_swa": True},
+                "hybrid DSA/MLA-SWA",
+            ),
+            ({"is_hybrid_swa": True}, "SWA KV pool"),
+            ({"mambaish_config": {"kind": "mamba"}}, "hybrid linear/Mamba"),
+            ({"minimax_sparse": True}, "MiniMax sparse KV pool"),
+            ({"fp4": True}, "FP4 MHA KV pool"),
+            ({"kv_cache_dtype_str": "fp8_e4m3"}, "FP8 MHA KV pool on Ascend"),
+        )
+        for overrides, message in cases:
+            with self.subTest(overrides=overrides):
+                with self.assertRaisesRegex(RuntimeError, message):
+                    self._validate(**overrides)
 
 
 if __name__ == "__main__":

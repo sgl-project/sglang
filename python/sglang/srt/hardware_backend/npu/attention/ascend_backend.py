@@ -5,6 +5,7 @@ from typing import TYPE_CHECKING, List, Optional
 
 import torch
 import torch_npu
+from torch.nn import functional as F
 from sgl_kernel_npu.operators.attention import (
     attention_sinks,
     attention_sinks_prefill,
@@ -63,7 +64,11 @@ from sglang.srt.layers.cp.base import CPAttentionBackendKind, get_cp_strategy
 from sglang.srt.layers.dcp.comm import all_gather_kv_cache_for_dcp
 from sglang.srt.layers.dcp.layout import get_dcp_chain_spec_lens, get_dcp_lens
 from sglang.srt.layers.radix_attention import AttentionType
-from sglang.srt.mem_cache.memory_pool import KVWriteLoc, window_write_locs
+from sglang.srt.mem_cache.memory_pool import (
+    KVWriteLoc,
+    NoOpMHATokenToKVPool,
+    window_write_locs,
+)
 from sglang.srt.mem_cache.swa_memory_pool import SWAKVPool
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch
 from sglang.srt.model_executor.forward_mode import ForwardMode
@@ -2412,6 +2417,224 @@ class AscendAttnBackend(AttentionBackend):
             return gathered.split([self.kv_lora_rank, self.qk_rope_head_dim], dim=-1)
         return kv_cached, k_rope_cached
 
+    def _forward_extend_no_kv_cache(
+        self,
+        q,
+        k,
+        v,
+        layer: RadixAttention,
+        forward_batch: ForwardBatch,
+        sinks=None,
+        slopes=None,
+    ):
+        """Run packed prefill attention directly over the current K/V tensors."""
+        if k is None or v is None:
+            raise ValueError(
+                "--prefill-only-disable-kv-cache requires self-attention K/V tensors."
+            )
+
+        extend_seq_lens = getattr(forward_batch, "extend_seq_lens_cpu", None)
+        if extend_seq_lens is None:
+            extend_seq_lens = getattr(forward_batch, "extend_seq_lens", None)
+        if extend_seq_lens is None:
+            raise ValueError(
+                "The no-KV-cache prefill path requires per-request extend sequence lengths."
+            )
+        if isinstance(extend_seq_lens, torch.Tensor):
+            extend_seq_lens = extend_seq_lens.cpu().tolist()
+        sequence_lengths = [
+            int(length) for length in extend_seq_lens if int(length) > 0
+        ]
+        if any(int(length) < 0 for length in extend_seq_lens):
+            raise ValueError("Extend sequence lengths must be non-negative.")
+
+        num_query_heads = layer.tp_q_head_num
+        num_kv_heads = layer.tp_k_head_num
+        query = q.reshape(-1, num_query_heads, layer.qk_head_dim)
+        key = k.reshape(-1, num_kv_heads, layer.qk_head_dim)
+        value = v.reshape(-1, layer.tp_v_head_num, layer.v_head_dim)
+        total_actual_tokens = sum(sequence_lengths)
+        if total_actual_tokens > min(query.shape[0], key.shape[0], value.shape[0]):
+            raise ValueError(
+                "Extend sequence lengths exceed the packed Q/K/V token count."
+            )
+
+        causal = layer.attn_type == AttentionType.DECODER
+        output = query.new_zeros((query.shape[0], num_query_heads, layer.v_head_dim))
+        if total_actual_tokens == 0:
+            return output.reshape(query.shape[0], -1)
+
+        cumulative_lengths = []
+        total_tokens = 0
+        max_sequence_length = 0
+        for sequence_length in sequence_lengths:
+            total_tokens += sequence_length
+            cumulative_lengths.append(total_tokens)
+            max_sequence_length = max(max_sequence_length, sequence_length)
+
+        prompt_attention = getattr(torch_npu, "npu_prompt_flash_attention", None)
+        if prompt_attention is None:
+            prompt_attention = getattr(
+                torch.ops.npu, "npu_prompt_flash_attention", None
+            )
+        mask = getattr(self, "fia_mask", None)
+        head_dim = layer.qk_head_dim
+        supports_tnd_head_dims = (
+            head_dim in (64, 128, 192, 256) and layer.v_head_dim == head_dim
+        ) or (head_dim == 192 and layer.v_head_dim == 128)
+        can_use_tnd_attention = (
+            query.device.type == "npu"
+            and query.dtype == torch.bfloat16
+            and supports_tnd_head_dims
+            and (
+                not causal
+                or (mask is not None and max_sequence_length <= mask.shape[0])
+            )
+            and sinks is None
+            and slopes is None
+        )
+
+        fast_output = None
+        if can_use_tnd_attention:
+            try:
+                result = fused_infer_attention_score(
+                    query=query[:total_actual_tokens].contiguous(),
+                    key=key[:total_actual_tokens].contiguous(),
+                    value=value[:total_actual_tokens].contiguous(),
+                    input_layout="TND",
+                    actual_seq_lengths=cumulative_lengths,
+                    actual_seq_lengths_kv=cumulative_lengths,
+                    num_heads=num_query_heads,
+                    num_key_value_heads=num_kv_heads,
+                    scale=layer.scaling,
+                    sparse_mode=3 if causal else 0,
+                    atten_mask=mask if causal else None,
+                )
+                fast_output = result[0] if isinstance(result, (tuple, list)) else result
+            except (RuntimeError, TypeError, AttributeError):
+                fast_output = None
+
+        prompt_output = None
+        if (
+            fast_output is None
+            and can_use_tnd_attention
+            and prompt_attention is not None
+        ):
+            try:
+                result = prompt_attention(
+                    query[:total_actual_tokens].contiguous(),
+                    key[:total_actual_tokens].contiguous(),
+                    value[:total_actual_tokens].contiguous(),
+                    num_heads=num_query_heads,
+                    num_key_value_heads=num_kv_heads,
+                    scale_value=layer.scaling,
+                    actual_seq_lengths=cumulative_lengths,
+                    actual_seq_lengths_kv=cumulative_lengths,
+                    input_layout="TND",
+                    sparse_mode=3 if causal else 0,
+                    atten_mask=mask if causal else None,
+                )
+                prompt_output = (
+                    result[0] if isinstance(result, (tuple, list)) else result
+                )
+            except (RuntimeError, TypeError, AttributeError):
+                prompt_output = None
+
+        if fast_output is not None:
+            output[:total_actual_tokens] = fast_output.reshape(
+                total_actual_tokens, num_query_heads, layer.v_head_dim
+            )
+        elif prompt_output is not None:
+            output[:total_actual_tokens] = prompt_output.reshape(
+                total_actual_tokens, num_query_heads, layer.v_head_dim
+            )
+        else:
+            query_start = 0
+            for sequence_length in sequence_lengths:
+                query_end = query_start + sequence_length
+                query_part = query[query_start:query_end].permute(1, 0, 2).unsqueeze(0)
+                key_part = key[query_start:query_end].permute(1, 0, 2).unsqueeze(0)
+                value_part = value[query_start:query_end].permute(1, 0, 2).unsqueeze(0)
+                if num_query_heads != num_kv_heads:
+                    if num_query_heads % num_kv_heads != 0:
+                        raise ValueError(
+                            "Query heads must be divisible by KV heads for GQA."
+                        )
+                    repeat_factor = num_query_heads // num_kv_heads
+                    key_part = key_part.repeat_interleave(repeat_factor, dim=1)
+                    value_part = value_part.repeat_interleave(repeat_factor, dim=1)
+
+                if slopes is not None or sinks is not None:
+                    query_part = query_part.float()
+                    key_part = key_part.float()
+                    value_part = value_part.float()
+
+                attn_mask = None
+                is_causal = causal
+                if slopes is not None or sinks is not None:
+                    is_causal = False
+                    key_length = sequence_length
+                    extra_sink = sinks is not None
+                    mask_length = key_length + int(extra_sink)
+                    attn_mask = torch.zeros(
+                        (1, num_query_heads, sequence_length, mask_length),
+                        dtype=query_part.dtype,
+                        device=query.device,
+                    )
+                    if slopes is not None:
+                        if slopes.numel() != num_query_heads:
+                            raise ValueError(
+                                "ALiBi slopes must have one value per query head."
+                            )
+                        key_positions = torch.arange(
+                            key_length, dtype=torch.float32, device=query.device
+                        )
+                        alibi_bias = (
+                            slopes.to(query_part.dtype).view(1, num_query_heads, 1, 1)
+                            * key_positions.view(1, 1, 1, key_length)
+                        ).to(query_part.dtype)
+                        attn_mask[..., :key_length] += alibi_bias
+                    if causal:
+                        causal_mask = torch.ones(
+                            (sequence_length, key_length),
+                            dtype=torch.bool,
+                            device=query.device,
+                        ).triu_(1)
+                        attn_mask[..., :key_length].masked_fill_(
+                            causal_mask.view(1, 1, sequence_length, key_length),
+                            float("-inf"),
+                        )
+                    if extra_sink:
+                        if sinks.numel() not in (1, num_query_heads):
+                            raise ValueError(
+                                "Attention sinks must have one value per query head."
+                            )
+                        sink_key = key_part.new_zeros(
+                            (1, num_query_heads, 1, layer.qk_head_dim)
+                        )
+                        sink_value = value_part.new_zeros(
+                            (1, num_query_heads, 1, layer.v_head_dim)
+                        )
+                        key_part = torch.cat((key_part, sink_key), dim=2)
+                        value_part = torch.cat((value_part, sink_value), dim=2)
+                        attn_mask[..., -1] = sinks.to(query_part.dtype).reshape(
+                            1, -1, 1
+                        )
+
+                result = F.scaled_dot_product_attention(
+                    query_part,
+                    key_part,
+                    value_part,
+                    attn_mask=attn_mask,
+                    dropout_p=0.0,
+                    is_causal=is_causal,
+                    scale=layer.scaling,
+                )
+                output[query_start:query_end] = result.squeeze(0).permute(1, 0, 2)
+                query_start = query_end
+
+        return output.reshape(query.shape[0], -1)
+
     def forward_extend(
         self,
         q,
@@ -2429,6 +2652,39 @@ class AscendAttnBackend(AttentionBackend):
         q_descale: Optional[torch.Tensor] = None,
         **kwargs,
     ):
+        skip_kv_cache = isinstance(
+            self.token_to_kv_pool, NoOpMHATokenToKVPool
+        ) or getattr(self, "prefill_only_disable_kv_cache", False)
+        if skip_kv_cache:
+            if self.use_mla:
+                raise RuntimeError(
+                    "The no-KV-cache Ascend prefill path supports plain MHA only."
+                )
+            if topk_indices is not None:
+                raise RuntimeError(
+                    "The no-KV-cache Ascend prefill path does not support sparse attention."
+                )
+            if layer.is_cross_attention:
+                raise RuntimeError(
+                    "The no-KV-cache Ascend prefill path does not support cross attention."
+                )
+            if self._is_swa_layer(layer):
+                raise RuntimeError(
+                    "The no-KV-cache Ascend prefill path does not support SWA layers."
+                )
+            is_cp_mode = (
+                forward_batch.forward_mode.is_context_parallel_extend()
+                and forward_batch.attn_cp_metadata is not None
+                and self.attn_cp_size > 1
+            )
+            if is_cp_mode:
+                raise RuntimeError(
+                    "The no-KV-cache Ascend prefill path does not support context-parallel attention."
+                )
+            return self._forward_extend_no_kv_cache(
+                q, k, v, layer, forward_batch, sinks=sinks, slopes=slopes
+            )
+
         if is_mla_preprocess_enabled() and self.use_mla:
             # DSA callers set save_kv_cache based on whether preprocessing was used.
             # Only override it for the existing non-sparse MLA path.

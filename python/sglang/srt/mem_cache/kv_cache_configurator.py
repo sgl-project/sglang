@@ -992,9 +992,10 @@ class KVCacheConfigurator:
                 "family is not yet supported by --prefill-only-disable-kv-cache. "
                 "Supported configurations today: plain MHA models on CUDA (or on an "
                 "out-of-tree platform declaring prefill_only_noop_kv_pool) with the FA "
-                "(fa3/fa4) prefill backend, --is-embedding, --chunked-prefill-size=-1, "
-                "--disable-radix-cache, no context-parallel attention, no HiSparse, "
-                "and --kv-cache-dtype not in {nvfp4, fp4_mx_block16}."
+                "(fa3/fa4) prefill backend or Ascend with --attention-backend=ascend, "
+                "--is-embedding, --chunked-prefill-size=-1, --disable-radix-cache, no "
+                "context-parallel attention, no HiSparse, and --kv-cache-dtype not in "
+                "{nvfp4, fp4_mx_block16} (nor FP8 on Ascend)."
             )
         return _InitializedPools(
             req_to_token_pool=req_to_token_pool,
@@ -1583,12 +1584,24 @@ class KVCacheConfigurator:
             current_platform.is_out_of_tree()
             and not self.mambaish_config
             and not current_platform.capabilities.prefill_only_noop_kv_pool
+            and get_exec().kernel.attention_backend != "ascend"
         ):
             unsupported_pool_family = "out-of-tree platform KV pool"
-        elif (
-            get_exec().kernel.attention_backend == "ascend" and not self.mambaish_config
-        ):
-            unsupported_pool_family = "NPU/Ascend KV pool"
+        elif get_exec().kernel.attention_backend == "ascend":
+            if self.use_mla_backend and self.is_hybrid_swa:
+                unsupported_pool_family = "hybrid DSA/MLA-SWA KV pool"
+            elif self.use_mla_backend and is_dsa_model:
+                unsupported_pool_family = "DSA/MLA KV pool"
+            elif self.use_mla_backend:
+                unsupported_pool_family = "MLA KV pool"
+            elif self.is_hybrid_swa:
+                unsupported_pool_family = "SWA KV pool"
+            elif self.mambaish_config:
+                unsupported_pool_family = "hybrid linear/Mamba KV pool"
+            elif is_float4_e2m1fn_x2(self.kv_cache_dtype):
+                unsupported_pool_family = "FP4 MHA KV pool"
+            elif self.kv_cache_dtype_str in ("fp8", "fp8_e4m3", "fp8_e5m2"):
+                unsupported_pool_family = "FP8 MHA KV pool on Ascend"
         elif self.use_mla_backend and self.is_hybrid_swa:
             unsupported_pool_family = "hybrid DSA/MLA-SWA KV pool"
         elif self.use_mla_backend and is_dsa_model:
@@ -1607,10 +1620,11 @@ class KVCacheConfigurator:
                 "--prefill-only-disable-kv-cache is not supported for "
                 f"{unsupported_pool_family}. Supported configurations today: plain MHA "
                 "models on CUDA (or on an out-of-tree platform declaring "
-                "prefill_only_noop_kv_pool) with the FA (fa3/fa4) prefill backend, "
-                "--is-embedding, --chunked-prefill-size=-1, --disable-radix-cache, no "
-                "context-parallel attention, no HiSparse, and --kv-cache-dtype not in "
-                "{nvfp4, fp4_mx_block16}."
+                "prefill_only_noop_kv_pool) with the FA (fa3/fa4) prefill backend or "
+                "Ascend with --attention-backend=ascend, --is-embedding, "
+                "--chunked-prefill-size=-1, --disable-radix-cache, no context-parallel "
+                "attention, no HiSparse, and --kv-cache-dtype not in "
+                "{nvfp4, fp4_mx_block16} (nor FP8 on Ascend)."
             )
 
     def _req_pool_rows(self, max_running_requests: int) -> int:
@@ -2532,6 +2546,23 @@ class KVCacheConfigurator:
         return token_to_kv_pool
 
     def _build_ascend_mha_kv_pool(self, *, max_total_num_tokens: int) -> KVCache:
+        if get_schedule().prefill_only_disable_kv_cache:
+            return NoOpMHATokenToKVPool(
+                max_total_num_tokens,
+                page_size=self.pool_page_size,
+                dtype=self.kv_cache_dtype,
+                head_num=self.model_config.get_num_kv_heads(
+                    get_parallel().attn_tp_size, get_parallel().attn_dcp_size
+                ),
+                head_dim=self.model_config.head_dim,
+                v_head_dim=self.model_config.v_head_dim,
+                layer_num=self.layer_info.num_effective_layers,
+                device=self.device,
+                enable_memory_saver=get_exec().features.enable_memory_saver,
+                start_layer=self.layer_info.start_layer,
+                end_layer=self.layer_info.end_layer,
+            )
+
         from sglang.srt.hardware_backend.npu.memory_pool_npu import (
             NPUMHATokenToKVPool,
         )
