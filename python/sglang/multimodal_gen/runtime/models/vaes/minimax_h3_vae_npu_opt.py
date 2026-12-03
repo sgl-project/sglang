@@ -1,9 +1,11 @@
 # SPDX-License-Identifier: Apache-2.0
 """Quality-gated Ascend NPU 2D encode fast path for MiniMaxH3ImageVAE.
 
-Installed via :meth:`NPUPlatformBase.optimize_vae`: ``quality="lossless"`` /
-``"high"`` runs the 2D static-image (``D == 1``) path; ``"exact"`` runs the
-original 3D modules bit-for-bit.
+MiniMaxH3ImageVAE reuses the video VAE's 3D CNN encoder, so static images
+(``D == 1``) otherwise hit Ascend's slower 5D ``Conv3d`` / ``F.pad`` ops. Under
+``quality="lossless"`` / ``"high"`` this rewrites them to equivalent 4D ops
+(~4.8x faster cold 2K visual encode with tile batching); ``quality="exact"``
+runs the original 3D modules bit-for-bit.
 """
 
 from __future__ import annotations
@@ -32,9 +34,8 @@ logger = init_logger(__name__)
 def _base_conv3d_nopad_2d_forward(
     self: BaseConv3d, x: torch.Tensor, *, pre_padded: bool = False
 ) -> torch.Tensor:
-    # Collapse 5D single-frame (D == 1) no-pad 1xkHxkW convs to 4D F.conv2d on
-    # NPU, avoiding the slower 5D Conv3d path while preserving pre-padded,
-    # grad-enabled, and quality="exact" (gate off) calls.
+    # For D == 1, a no-pad 1xkHxkW Conv3d (e.g. nin_shortcut, Downsample3D.conv)
+    # is identical to 4D F.conv2d (~1.9x-3.0x faster than 5D Conv3d on A3).
     if (
         self._sgl_gate.enabled
         and not pre_padded
@@ -57,11 +58,10 @@ def _base_conv3d_nopad_2d_forward(
 def _base_conv3d_causal_2d_forward(
     self: BaseConv3d, x: torch.Tensor, *, pre_padded: bool = False
 ) -> torch.Tensor:
-    # Collapse causal zero-padded 3D convs on single-frame (D == 1) inputs to
-    # 4D F.conv2d: skips padding (kT - 1) zero frames and 2/3 wasted MACs, and
-    # uses the faster 4D NPU conv2d kernel (~4.8x cold 2K visual encode with
-    # tile batching). Only weight[:, :, -1] contributes because left-padded
-    # frames are all zero.
+    # On a single frame (D == 1), causal zero padding turns [x] into [0, ..., 0, x],
+    # so only weight[:, :, -1] contributes. Running 4D F.conv2d on that slice skips
+    # the zero-frame pad, drops 2/3 of the MACs for kT == 3, and avoids 5D Conv3d
+    # (~3.8x faster per 3x3x3 conv on A3; ~4.8x cold 2K visual encode with batching).
     if (
         self._sgl_gate.enabled
         and not pre_padded
@@ -86,8 +86,8 @@ def _base_conv3d_causal_2d_forward(
 
 
 def _downsample3d_2d_pad_forward(self: Downsample3D, x: torch.Tensor) -> torch.Tensor:
-    # Avoid NPU's slow 5D spatial reflect/replicate F.pad when D == 1 by
-    # padding the squeezed 4D frame before calling self.conv.
+    # Pad on the squeezed 4D frame to avoid 5D spatial F.pad; self.conv then runs
+    # via _base_conv3d_nopad_2d_forward (~1.9x faster for 1x3x3 stride-2 on A3).
     if (
         self._sgl_gate.enabled
         and not torch.is_grad_enabled()
@@ -100,7 +100,7 @@ def _downsample3d_2d_pad_forward(self: Downsample3D, x: torch.Tensor) -> torch.T
 
 
 def _quant_conv_2d_forward(self: nn.Conv3d, x: torch.Tensor) -> torch.Tensor:
-    # Run 1x1x1 no-pad quant_conv via 4D F.conv2d on single-frame inputs.
+    # Equivalent 1x1 F.conv2d on D == 1 (~1.6x-4.0x faster than 5D Conv3d on A3).
     if (
         self._sgl_gate.enabled
         and not torch.is_grad_enabled()
