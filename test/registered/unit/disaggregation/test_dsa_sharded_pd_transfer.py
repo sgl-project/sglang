@@ -176,7 +176,7 @@ class TestDSAShardedPDTransfer(_FragmentedPagesTestMixin, CustomTestCase):
         sender.trace_ctx = Mock()
         sender.conclude_state = None
         sender._transfer_start_time = None
-        sender._early_send_wait_event = None
+        sender._next_send_wait_event = None
         sender._transfer_metric = KVTransferMetric()
         sender._transfer_num_kv_indices = 0
         sender._transfer_num_state_indices = 0
