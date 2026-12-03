@@ -1031,6 +1031,50 @@ class TestFillOncePolicy(unittest.TestCase):
         self.assertTrue(torch.equal(buf[:2], torch.tensor([1, 2], dtype=torch.int32)))
         self.assertTrue(torch.equal(buf[2:], torch.tensor([99, 99], dtype=torch.int32)))
 
+    def test_fill_from_skips_same_tensor_view_copy(self):
+        from unittest.mock import patch
+
+        reg = CudaGraphBufferRegistry(
+            device=torch.device("cpu"), max_bs=4, max_num_tokens=8
+        )
+        reg.register_slot(
+            GraphSlot("input_ids", lambda bs, mt: (mt,), torch.int64, axis="tokens")
+        )
+        reg.register_slot(
+            GraphSlot("seq_lens", lambda bs, mt: (bs,), torch.int32, axis="bs")
+        )
+        ids_buf = reg.get_slot("input_ids").buffer
+        ids_buf[:4].copy_(torch.tensor([10, 20, 30, 40], dtype=torch.int64))
+        seq_src = torch.tensor([5, 6], dtype=torch.int32)
+        fb = _MiniForwardBatch(
+            batch_size=2,
+            input_ids=ids_buf[:4],
+            seq_lens=seq_src,
+        )
+        copied_srcs = []
+        orig_copy = torch.Tensor.copy_
+
+        def track_copy(dst, src, *args, **kwargs):
+            copied_srcs.append(src)
+            return orig_copy(dst, src, *args, **kwargs)
+
+        with patch.object(torch.Tensor, "copy_", track_copy):
+            reg.fill_from(
+                fb, raw_bs=2, padded_bs=2, raw_num_tokens=4, padded_num_tokens=4
+            )
+        # Only seq_lens was copied; input_ids aliased dst and was skipped.
+        self.assertEqual(len(copied_srcs), 1)
+        self.assertIs(copied_srcs[0], seq_src)
+        self.assertTrue(
+            torch.equal(ids_buf[:4], torch.tensor([10, 20, 30, 40], dtype=torch.int64))
+        )
+        self.assertTrue(
+            torch.equal(
+                reg.get_slot("seq_lens").buffer[:2],
+                torch.tensor([5, 6], dtype=torch.int32),
+            )
+        )
+
 
 if __name__ == "__main__":
     unittest.main()
