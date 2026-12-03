@@ -1309,8 +1309,6 @@ class TestHiCacheChunkBoundaryBackup(UnifiedRadixCacheHiCacheFixtures, CustomTes
         req.output_ids = array("q")
         req.full_untruncated_fill_ids = array("q", tokens)
         req.kv.cache_protected_len = 0
-        req.kv.swa_evicted_seqlen = 0
-        req.swa_uuid_for_lock = None
         req.extra_key = None
         return req
 
