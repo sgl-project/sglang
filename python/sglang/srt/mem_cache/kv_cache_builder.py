@@ -19,6 +19,7 @@ class KVCacheBuildResult:
     full_tokens_per_layer: Optional[int]
     swa_tokens_per_layer: Optional[int]
     req_to_token_pool: object
+    sampling_params_pool: object
     token_to_kv_pool_allocator: object
     disable_radix_cache: bool
     tree_cache: object
@@ -308,7 +309,7 @@ def resolve_decode_retraction_backup(*, tp_worker: BaseTpWorker) -> str:
         if backend == "host_pool" and not memory.enable_hierarchical_cache:
             ratio = BACKUP_ONLY_HICACHE_RATIO
             if memory.hicache_size == 0:
-                req_pool, allocator = tp_worker.get_memory_pool()
+                req_pool, allocator, _ = tp_worker.get_memory_pool()
                 kv_pool = allocator.get_kvcache()
                 min_tokens = decode_retraction_max_tokens(req_pool, kv_pool)
                 if disagg.disaggregation_decode_host_receive_threshold < 1:
@@ -404,7 +405,9 @@ def build_kv_cache(
             tp_worker.get_tokens_per_layer_info()
         )
 
-    req_to_token_pool, token_to_kv_pool_allocator = tp_worker.get_memory_pool()
+    req_to_token_pool, token_to_kv_pool_allocator, sampling_params_pool = (
+        tp_worker.get_memory_pool()
+    )
     # The tail a running request keeps of each window, which the prefix tree,
     # PD peers and admission read from the storage alone.
     kv_storage_of(req_to_token_pool, token_to_kv_pool_allocator).bind_window_retention(
@@ -548,6 +551,7 @@ def build_kv_cache(
         full_tokens_per_layer=full_tokens_per_layer,
         swa_tokens_per_layer=swa_tokens_per_layer,
         req_to_token_pool=req_to_token_pool,
+        sampling_params_pool=sampling_params_pool,
         token_to_kv_pool_allocator=token_to_kv_pool_allocator,
         disable_radix_cache=disable_radix_cache,
         tree_cache=tree_cache,

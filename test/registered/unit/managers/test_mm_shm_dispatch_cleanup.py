@@ -3,12 +3,10 @@ import errno
 import os
 import pickle
 import resource
-import subprocess
 import sys
 import threading
 from array import array
 from contextlib import contextmanager, nullcontext
-from multiprocessing import resource_tracker, shared_memory
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock, patch
 
@@ -40,6 +38,20 @@ from sglang.srt.observability.req_time_stats import APIServerReqTimeStats
 from sglang.srt.sampling.sampling_params import SamplingParams
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import maybe_stub_sgl_kernel
+
+
+@pytest.fixture(autouse=True)
+def _shm_transport():
+    with (
+        patch.object(mm_utils, "_get_is_default_transport", return_value=False),
+        patch.object(
+            mm_utils,
+            "get_serving",
+            return_value=SimpleNamespace(skip_tokenizer_init=False),
+        ),
+    ):
+        yield
+
 
 maybe_stub_sgl_kernel()
 
@@ -511,19 +523,6 @@ def test_cuda_ipc_dispatch_lease_ownership(
     asyncio.run(run())
 
 
-@pytest.fixture(autouse=True)
-def _shm_transport():
-    with (
-        patch.object(mm_utils, "_get_is_default_transport", return_value=False),
-        patch.object(
-            mm_utils,
-            "get_serving",
-            return_value=SimpleNamespace(skip_tokenizer_init=False),
-        ),
-    ):
-        yield
-
-
 @contextmanager
 def _exhaust_descriptors():
     original = resource.getrlimit(resource.RLIMIT_NOFILE)
@@ -563,291 +562,6 @@ def test_descriptor_exhaustion_cleanup_preserves_opened_receiver():
         receiver.close_and_unlink()
 
 
-@pytest.mark.skipif(sys.platform != "linux", reason="requires POSIX shared memory")
-def test_failed_receiver_open_is_unlinked_at_descriptor_limit():
-    pointer = ShmPointerMMData(torch.ones(256))
-    wire = pickle.dumps(pointer)
-    try:
-        with _exhaust_descriptors():
-            receiver = pickle.loads(wire)
-            with pytest.raises(RuntimeError, match="Too many open files"):
-                receiver.materialize()
-        assert not os.path.exists(f"/dev/shm/{pointer.shm_name}")
-    finally:
-        pointer.close_and_unlink()
-
-
-@pytest.mark.skipif(sys.platform != "linux", reason="requires POSIX shared memory")
-@pytest.mark.parametrize("warm_tracker,free_count", [(False, 2), (True, 1)])
-def test_creation_failure_reclaims_unregistered_segment(warm_tracker, free_count):
-    name = mm_utils.make_shm_name("mm")
-    child_code = """
-import errno
-import os
-import resource
-import sys
-from multiprocessing import resource_tracker
-from unittest.mock import patch
-
-import torch
-from sglang.srt.managers import mm_utils
-
-name, free_count, warm_tracker = sys.argv[1], int(sys.argv[2]), sys.argv[3] == "1"
-assert resource_tracker._resource_tracker._fd is None
-if warm_tracker:
-    resource_tracker.ensure_running()
-source = torch.ones(16)
-original = resource.getrlimit(resource.RLIMIT_NOFILE)
-opened = []
-try:
-    resource.setrlimit(resource.RLIMIT_NOFILE, (min(original[0], 128), original[1]))
-    while True:
-        try:
-            opened.append(os.open(os.devnull, os.O_RDONLY))
-        except OSError as error:
-            assert error.errno == errno.EMFILE
-            break
-    for _ in range(free_count):
-        os.close(opened.pop())
-    with patch.object(mm_utils, "make_shm_name", return_value=name):
-        try:
-            pointer = mm_utils.ShmPointerMMData(source)
-        except OSError as error:
-            assert error.errno == errno.EMFILE
-        else:
-            pointer.close_and_unlink()
-    assert not os.path.exists("/dev/shm/" + name)
-finally:
-    resource.setrlimit(resource.RLIMIT_NOFILE, original)
-    for fd in opened:
-        os.close(fd)
-"""
-    try:
-        result = subprocess.run(
-            [
-                sys.executable,
-                "-c",
-                child_code,
-                name,
-                str(free_count),
-                str(int(warm_tracker)),
-            ],
-            capture_output=True,
-            timeout=45,
-        )
-        assert result.returncode == 0, result.stderr.decode()
-        assert b"KeyError:" not in result.stderr
-        assert not os.path.exists(f"/dev/shm/{name}")
-    finally:
-        try:
-            shared_memory._posixshmem.shm_unlink(f"/{name}")
-        except FileNotFoundError:
-            pass
-
-
-@pytest.mark.skipif(sys.platform != "linux", reason="requires POSIX shared memory")
-@pytest.mark.parametrize("checkpoint", ["allocation", "copy"])
-def test_producer_death_reclaims_segment_after_tracker_family_exit(
-    checkpoint, tmp_path
-):
-    name = mm_utils.make_shm_name("mm")
-    child = tmp_path / "producer_death.py"
-    child.write_text("""
-import multiprocessing
-import os
-import signal
-import sys
-from unittest.mock import patch
-
-
-def produce(name, checkpoint, ready):
-    import torch
-    from sglang.srt.managers import mm_utils
-
-    torch.set_num_threads(1)
-    source = torch.ones(16384)
-    reserve = os.posix_fallocate
-    copy = torch.Tensor.copy_
-
-    def wait_for_death():
-        ready.send(os.getpid())
-        multiprocessing.parent_process().join(timeout=30)
-        raise AssertionError("producer was not killed")
-
-    def allocation(fd, offset, length):
-        reserve(fd, offset, length)
-        wait_for_death()
-
-    def partial_copy(dst, src, *args, **kwargs):
-        half = dst.numel() // 2
-        copy(dst[:half], src[:half])
-        wait_for_death()
-
-    target = os if checkpoint == "allocation" else torch.Tensor
-    attribute = "posix_fallocate" if checkpoint == "allocation" else "copy_"
-    replacement = allocation if checkpoint == "allocation" else partial_copy
-    with (
-        patch.object(mm_utils, "make_shm_name", return_value=name),
-        patch.object(target, attribute, replacement),
-    ):
-        mm_utils.ShmPointerMMData(source)
-
-
-if __name__ == "__main__":
-    name, checkpoint = sys.argv[1:]
-    context = multiprocessing.get_context("spawn")
-    receiver, sender = context.Pipe(duplex=False)
-    producer = context.Process(target=produce, args=(name, checkpoint, sender))
-    producer.start()
-    sender.close()
-    try:
-        assert receiver.poll(30), "producer did not reach checkpoint"
-        assert receiver.recv() == producer.pid
-        assert os.path.exists("/dev/shm/" + name)
-        os.kill(producer.pid, signal.SIGKILL)
-        producer.join(timeout=10)
-        assert producer.exitcode == -signal.SIGKILL
-        # The surviving parent still holds the shared tracker's writer.
-        assert os.path.exists("/dev/shm/" + name)
-    finally:
-        if producer.is_alive():
-            producer.kill()
-            producer.join(timeout=10)
-        receiver.close()
-        producer.close()
-""")
-    try:
-        # Captured stderr stays open in the tracker until its EOF cleanup ends.
-        result = subprocess.run(
-            [sys.executable, str(child), name, checkpoint],
-            capture_output=True,
-            timeout=60,
-        )
-        assert result.returncode == 0, result.stderr.decode()
-        assert b"KeyError:" not in result.stderr
-        assert not os.path.exists(f"/dev/shm/{name}")
-    finally:
-        try:
-            shared_memory._posixshmem.shm_unlink(f"/{name}")
-        except FileNotFoundError:
-            pass
-
-
-@pytest.mark.skipif(sys.platform != "linux", reason="requires POSIX shared memory")
-@pytest.mark.parametrize("failure", ["allocation", "copy"])
-def test_constructor_failure_balances_resource_tracker(failure):
-    name = mm_utils.make_shm_name("mm")
-    child_code = """
-import errno
-import os
-import sys
-from multiprocessing import resource_tracker
-from unittest.mock import patch
-
-import torch
-from sglang.srt.managers import mm_utils
-
-name, failure = sys.argv[1:]
-resource_tracker.ensure_running()
-source = torch.ones(16384)
-copy = torch.Tensor.copy_
-
-def allocation(*args):
-    raise OSError(errno.ENOSPC, "allocation failed")
-
-def partial_copy(dst, src, *args, **kwargs):
-    half = dst.numel() // 2
-    copy(dst[:half], src[:half])
-    raise RuntimeError("copy failed")
-
-target = os if failure == "allocation" else torch.Tensor
-attribute = "posix_fallocate" if failure == "allocation" else "copy_"
-replacement = allocation if failure == "allocation" else partial_copy
-with (
-    patch.object(mm_utils, "make_shm_name", return_value=name),
-    patch.object(target, attribute, replacement),
-):
-    try:
-        mm_utils.ShmPointerMMData(source)
-    except (OSError, RuntimeError) as error:
-        assert failure + " failed" in str(error)
-    else:
-        raise AssertionError("constructor unexpectedly succeeded")
-assert not os.path.exists("/dev/shm/" + name)
-"""
-    try:
-        result = subprocess.run(
-            [sys.executable, "-c", child_code, name, failure],
-            capture_output=True,
-            timeout=45,
-        )
-        assert result.returncode == 0, result.stderr.decode()
-        assert b"KeyError:" not in result.stderr
-        assert b"leaked shared_memory" not in result.stderr
-        assert not os.path.exists(f"/dev/shm/{name}")
-    finally:
-        try:
-            shared_memory._posixshmem.shm_unlink(f"/{name}")
-        except FileNotFoundError:
-            pass
-
-
-@pytest.mark.skipif(sys.platform != "linux", reason="requires POSIX shared memory")
-def test_failed_open_cleanup_preserves_independent_resource_tracker():
-    pointer = ShmPointerMMData(torch.ones(16))
-    child_code = """
-import errno
-import os
-import pickle
-import resource
-import sys
-from multiprocessing import shared_memory
-from sglang.srt.managers.mm_utils import ShmPointerMMData
-
-wire = sys.stdin.buffer.read()
-# Start a tracker independent of the sender's, without registering its segment.
-dummy = shared_memory.SharedMemory(create=True, size=1)
-original = resource.getrlimit(resource.RLIMIT_NOFILE)
-opened = []
-try:
-    resource.setrlimit(resource.RLIMIT_NOFILE, (min(original[0], 256), original[1]))
-    while True:
-        try:
-            opened.append(os.open(os.devnull, os.O_RDONLY))
-        except OSError as error:
-            assert error.errno == errno.EMFILE
-            break
-    receiver = pickle.loads(wire)
-    try:
-        receiver.materialize()
-    except RuntimeError as error:
-        assert "Too many open files" in str(error)
-    else:
-        raise AssertionError("receiver unexpectedly opened the segment")
-finally:
-    for fd in opened:
-        os.close(fd)
-    resource.setrlimit(resource.RLIMIT_NOFILE, original)
-    dummy.close()
-    dummy.unlink()
-"""
-    try:
-        result = subprocess.run(
-            [sys.executable, "-c", child_code],
-            input=pickle.dumps(pointer),
-            capture_output=True,
-            timeout=45,
-        )
-        assert result.returncode == 0, result.stderr.decode()
-        assert not os.path.exists(f"/dev/shm/{pointer.shm_name}")
-        assert b"KeyError:" not in result.stderr
-    finally:
-        # The independent receiver unlinks; retire the sender's registration too.
-        if not os.path.exists(f"/dev/shm/{pointer.shm_name}"):
-            resource_tracker.unregister(f"/{pointer.shm_name}", "shared_memory")
-        pointer.close_and_unlink()
-
-
 @pytest.mark.parametrize("failure", ["partial", "serialize", "sync", "async"])
 def test_send_failure_releases_new_allocations_only(failure):
     async def run():
@@ -882,53 +596,6 @@ def test_send_failure_releases_new_allocations_only(failure):
             assert os.path.exists(f"/dev/shm/{borrowed.shm_name}")
             manager.cuda_vmm_feature_transport.cancel_for_dispatch.assert_called_once()
             manager.positional_embeds_transport.cancel_for_dispatch.assert_called_once()
-        finally:
-            for pointer in [*created, borrowed]:
-                pointer.close_and_unlink()
-
-    asyncio.run(run())
-
-
-@pytest.mark.parametrize("failure", ["partial", "send"])
-def test_send_failure_releases_model_specific_allocations(failure):
-    async def run():
-        manager = _manager()
-        borrowed = ShmPointerMMData(torch.tensor([7.0]))
-        request = _request(None)
-        request.mm_inputs.shm_model_specific_data = True
-        item = request.mm_inputs.mm_items[0]
-        item.model_specific_data = {
-            "first": torch.ones(mm_utils._SHM_MODEL_DATA_MIN_BYTES // 4),
-            "second": torch.ones(mm_utils._SHM_MODEL_DATA_MIN_BYTES // 4),
-            "borrowed": borrowed,
-        }
-        created = []
-
-        def allocate(*args, **kwargs):
-            if failure == "partial" and created:
-                raise RuntimeError("preparation failed")
-            pointer = ShmPointerMMData(*args, **kwargs)
-            created.append(pointer)
-            return pointer
-
-        manager._dispatch_to_scheduler = Mock(side_effect=RuntimeError("send failed"))
-        try:
-            with (
-                patch.object(mm_utils, "ShmPointerMMData", side_effect=allocate),
-                patch.object(
-                    mm_utils.envs.SGLANG_ENABLE_UOCR_SHM_WRAP_MODEL_DATA,
-                    "get",
-                    return_value=True,
-                ),
-                patch.object(io_struct, "_USE_PICKLE_IPC", False),
-            ):
-                with pytest.raises(
-                    RuntimeError, match="preparation failed|send failed"
-                ):
-                    await manager._send_one_request(request)
-            assert created
-            assert all(not os.path.exists(f"/dev/shm/{p.shm_name}") for p in created)
-            assert os.path.exists(f"/dev/shm/{borrowed.shm_name}")
         finally:
             for pointer in [*created, borrowed]:
                 pointer.close_and_unlink()

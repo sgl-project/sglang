@@ -13,9 +13,10 @@ from sglang.kernels.jit.utils import get_ci_test_range
 from sglang.kernels.ops.moe import moe_fused_gate as moe_fused_gate_mod
 from sglang.kernels.ops.moe.map_local_experts import map_topk_ids_to_local_experts
 from sglang.kernels.ops.moe.moe_fused_gate import moe_fused_gate
-from sglang.test.ci.ci_register import register_cuda_ci
+from sglang.test.ci.ci_register import register_amd_ci, register_cuda_ci
 
 register_cuda_ci(est_time=15, stage="base-b-kernel-unit", runner_config="1-gpu-small")
+register_amd_ci(est_time=45, stage="base-a-jit-kernel-unit", runner_config="amd")
 
 DEVICE = "cuda"
 

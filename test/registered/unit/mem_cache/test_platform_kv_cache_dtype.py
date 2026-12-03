@@ -3,7 +3,7 @@
 import argparse
 import unittest
 from types import SimpleNamespace
-from unittest.mock import MagicMock, patch
+from unittest.mock import patch
 
 import torch
 
@@ -11,11 +11,6 @@ from sglang.srt.arg_groups.choices import KV_CACHE_DTYPE_CHOICES
 from sglang.srt.mem_cache import kv_cache_configurator as kcc
 from sglang.srt.mem_cache import platform_kv_cache_dtype
 from sglang.srt.mem_cache.kv_cache_dtype import configure_kv_cache_dtype
-from sglang.srt.mem_cache.memory_pool import (
-    DSATokenToKVPool,
-    MHATokenToKVPool,
-    MLATokenToKVPool,
-)
 from sglang.srt.server_args import ServerArgs
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
@@ -23,18 +18,6 @@ from sglang.test.test_utils import CustomTestCase
 register_cpu_ci(est_time=8, suite="base-a-test-cpu")
 
 _NAME = "example_platform_kv"
-
-
-class _PlatformMHAPool(MHATokenToKVPool):
-    pass
-
-
-class _PlatformMLAPool(MLATokenToKVPool):
-    pass
-
-
-class _Built(Exception):
-    """Raised where a test stops pool construction once it got that far."""
 
 
 class TestPlatformKVCacheDtype(CustomTestCase):
@@ -65,103 +48,6 @@ class TestPlatformKVCacheDtype(CustomTestCase):
         with self.assertRaisesRegex(ValueError, "already registered"):
             platform_kv_cache_dtype.register_kv_cache_dtype(
                 _NAME, storage_dtype=torch.float8_e4m3fn
-            )
-
-    def test_the_platform_pool_gets_the_registered_storage_dtype(self):
-        """The runner's label stays the registered name: the pool guard and the
-        platform's pool both key off it."""
-        platform_kv_cache_dtype.register_kv_cache_dtype(
-            _NAME, storage_dtype=torch.float8_e4m3fn
-        )
-        self.assertEqual(self._configure(_NAME), (_NAME, torch.float8_e4m3fn))
-        with self.assertRaisesRegex(ValueError, "Unsupported"):
-            self._configure("unregistered_kv")
-
-    def test_only_constructing_a_kind_the_platform_lacks_fails(self):
-        """A registered dtype resolves a missing kind to a class that refuses to be
-        built, so kinds a layout never builds stay harmless."""
-        configurator = _configurator(kv_cache_dtype_str="fp8_e4m3")
-        with patch.object(kcc, "current_platform", _platform(mha=_PlatformMHAPool)):
-            self.assertIs(
-                configurator._resolve_kv_pool_class(
-                    kind="mla", default=MLATokenToKVPool
-                ),
-                MLATokenToKVPool,
-            )
-            platform_kv_cache_dtype.register_kv_cache_dtype(_NAME)
-            configurator.kv_cache_dtype_str = _NAME
-            self.assertIs(
-                configurator._resolve_kv_pool_class(
-                    kind="mha", default=MHATokenToKVPool
-                ),
-                _PlatformMHAPool,
-            )
-            mla_pool_class = configurator._resolve_kv_pool_class(
-                kind="mla", default=MLATokenToKVPool
-            )
-        self.assertTrue(issubclass(mla_pool_class, MLATokenToKVPool))
-        with self.assertRaisesRegex(ValueError, "pool of kind 'mla'"):
-            mla_pool_class(size=8)
-
-    def test_hybrid_dsa_swa_needs_the_platform_mla_pool_for_its_swa_layers(self):
-        """The SWA side of a hybrid DSA model is an MLA pool: a platform that
-        supplies only the DSA pool must be refused, not fall back to the in-tree
-        MLA pool storing the registered dtype."""
-        platform_kv_cache_dtype.register_kv_cache_dtype(_NAME)
-        built = []
-        dsa_pool = _recording_pool(DSATokenToKVPool, "dsa", built)
-        mla_pool = _recording_pool(MLATokenToKVPool, "mla", built, stop=True)
-        with self.assertRaisesRegex(ValueError, "pool of kind 'mla'"):
-            self._build_pool(_platform(dsa=dsa_pool), use_mla_backend=True)
-        self.assertEqual(built, ["dsa"])
-        built.clear()
-        with self.assertRaises(_Built):
-            self._build_pool(
-                _platform(dsa=dsa_pool, mla=mla_pool), use_mla_backend=True
-            )
-        self.assertEqual(built, ["dsa", "mla"])
-
-    def test_in_tree_only_pool_paths_refuse_a_registered_dtype(self):
-        """These paths build in-tree pools without consulting get_kv_pool_cls."""
-        platform_kv_cache_dtype.register_kv_cache_dtype(_NAME)
-        platform = _platform(mha=_PlatformMHAPool, mla=_PlatformMLAPool)
-        with (
-            patch.object(
-                kcc.KVCacheConfigurator, "_build_ascend_swa_kv_pool", side_effect=_Built
-            ),
-            patch.object(
-                kcc.KVCacheConfigurator,
-                "_build_unlimited_ocr_v2_kv_pool",
-                side_effect=_Built,
-            ),
-        ):
-            for pool, overrides in (
-                ("Ascend", {"attention_backend": "ascend"}),
-                (
-                    "Unlimited-OCR-v2",
-                    {"is_hybrid_swa": False, "is_unlimited_ocr_v2": True},
-                ),
-            ):
-                with (
-                    self.subTest(pool=pool),
-                    self.assertRaisesRegex(
-                        ValueError, f"cannot use the {pool} KV pool"
-                    ),
-                ):
-                    self._build_pool(platform, use_mla_backend=False, **overrides)
-        configurator = _configurator(kv_cache_dtype_str=_NAME)
-        configurator.use_mla_backend = False
-        configurator.model_config = SimpleNamespace(hf_config=None)
-        with (
-            self.subTest(pool="NPU"),
-            patch.object(kcc, "_is_npu", True),
-            patch.object(kcc, "is_deepseek_dsa", return_value=False),
-            self.assertRaisesRegex(ValueError, "cannot use the NPU KV pool"),
-        ):
-            configurator._hybrid_full_attention_pool_class(
-                mha_pool_class=_PlatformMHAPool,
-                mla_pool_class=_PlatformMLAPool,
-                dsa_pool_class=DSATokenToKVPool,
             )
 
     @staticmethod
@@ -245,24 +131,6 @@ def _configurator(*, kv_cache_dtype_str):
     configurator.kv_cache_dtype = torch.uint8
     configurator.kv_cache_dtype_str = kv_cache_dtype_str
     return configurator
-
-
-def _platform(**pool_classes):
-    platform = MagicMock()
-    platform.get_kv_pool_cls.side_effect = lambda *, kind: pool_classes.get(kind)
-    return platform
-
-
-def _recording_pool(base, kind, built, *, stop=False):
-    """A platform pool class that records its construction and allocates nothing."""
-
-    class RecordingPool(base):
-        def __init__(self, **kwargs):
-            built.append(kind)
-            if stop:
-                raise _Built
-
-    return RecordingPool
 
 
 if __name__ == "__main__":

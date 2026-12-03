@@ -98,7 +98,7 @@ on the host; it selects all NPUs of the node with `ASCEND_VISIBLE_DEVICES`.
 NAME=sglang-glm-5-2
 
 # pull image
-docker pull swr.cn-southwest-2.myhuaweicloud.com/base_image/dockerhub/lmsysorg/sglang:cann9.2.0-a3-B051
+docker pull swr.cn-southwest-2.myhuaweicloud.com/base_image/dockerhub/lmsysorg/sglang:cann9.2.0-a3-B060
 
 # create container
 docker run -itd --shm-size=16g --name "$NAME" \
@@ -109,7 +109,7 @@ docker run -itd --shm-size=16g --name "$NAME" \
 -v /usr/local/Ascend/driver:/usr/local/Ascend/driver \
 -v /usr/local/Ascend/firmware:/usr/local/Ascend/firmware \
 --entrypoint=bash \
-swr.cn-southwest-2.myhuaweicloud.com/base_image/dockerhub/lmsysorg/sglang:cann9.2.0-a3-B051
+swr.cn-southwest-2.myhuaweicloud.com/base_image/dockerhub/lmsysorg/sglang:cann9.2.0-a3-B060
 
 # enter container
 docker exec -it "$NAME" bash
@@ -187,7 +187,7 @@ python3 -m sglang.launch_server \
         --cuda-graph-bs-decode 16 \
         --quantization modelslim \
         --speculative-draft-model-quantization unquant \
-        --speculative-algorithm NEXTN --speculative-num-steps 3 --speculative-eagle-topk 1 --speculative-num-draft-tokens 4  \
+        --speculative-algorithm NEXTN --speculative-num-steps 3 --speculative-eagle-topk 1 --speculative-num-draft-tokens 4 \
         --moe-a2a-backend deepep --deepep-mode auto
 ```
 

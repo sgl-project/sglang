@@ -1,9 +1,10 @@
 import pytest
 import torch
 
-from sglang.test.ci.ci_register import register_cuda_ci
+from sglang.test.ci.ci_register import register_amd_ci, register_cuda_ci
 
 register_cuda_ci(est_time=45, stage="base-b-kernel-unit", runner_config="1-gpu-small")
+register_amd_ci(est_time=25, stage="base-a-jit-kernel-unit", runner_config="amd")
 
 from sglang.kernels.ops.speculative.eagle import (
     prepare_draft_extend_inputs,
@@ -353,7 +354,7 @@ def test_dflash_commit_block_graph(block_size, bs, accept):
         dflash_chain_accept_indices,
         dflash_commit_block,
     )
-    from sglang.srt.speculative.dflash_worker_v2 import _commit_accept
+    from sglang.srt.speculative.dflash_utils import block_accept_tokens
 
     gen = torch.Generator(device="cuda").manual_seed(bs * 31 + block_size)
 
@@ -410,7 +411,7 @@ def test_dflash_commit_block_graph(block_size, bs, accept):
         bonus_tokens.copy_(bonus)
         graph.replay()
 
-        ref_tokens, ref_num_accept = _commit_accept(
+        ref_tokens, ref_num_accept = block_accept_tokens(
             candidates, num_correct_drafts, bonus_tokens
         )
         expected = (

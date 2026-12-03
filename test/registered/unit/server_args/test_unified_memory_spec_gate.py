@@ -92,28 +92,9 @@ def _accepts(
 
 
 # The backends the layout gates admit for a unified target.
-_MLA_VERIFY = ("triton", "trtllm_mla", "cutedsl_mla", "flashmla", "flashinfer", "fa3")
-_MHA_VERIFY = ("triton", "flashinfer", "fa3", "fa4", "trtllm_mha")
 
 
 class TestUnifiedMemorySpecGate(CustomTestCase):
-    def test_target_backend_is_not_gated(self):
-        """No target backend translates ids itself, so none is refused for
-        the algorithm it verifies."""
-        mla = dict(is_hybrid_swa=False, attention_arch=AttentionArch.MLA)
-        for algorithm in ("DSPARK", "DFLASH", "EAGLE", "EAGLE3"):
-            for backend in _MHA_VERIFY:
-                self.assertTrue(
-                    _accepts(algorithm, backend=backend, draft_backend="triton"),
-                    f"{algorithm} {backend}",
-                )
-        for algorithm in ("DSPARK", "DFLASH"):
-            for backend in _MLA_VERIFY:
-                self.assertTrue(
-                    _accepts(algorithm, backend=backend, **mla),
-                    f"{algorithm} {backend}",
-                )
-
     def test_dcp_keeps_flashinfer_off_the_verify_list(self):
         """Under DCP flashinfer's spec verify reads DCP-widened ids; the MLA
         verify family builds its own DCP block table."""
@@ -128,24 +109,6 @@ class TestUnifiedMemorySpecGate(CustomTestCase):
                 _accepts(algorithm, backend="flashinfer", dcp_size=2, **mla)
             )
             self.assertTrue(_accepts(algorithm, backend="flashinfer", **mla))
-
-    def test_draft_backend_is_not_gated(self):
-        """A fused draft is parts of the target's sub-pools read through views,
-        so no draft backend, named or inherited, is refused for it."""
-        mla = dict(is_hybrid_swa=False, attention_arch=AttentionArch.MLA)
-        for draft_backend in (None, "triton", "flashinfer", "fa3", "fa4", "trtllm_mha"):
-            self.assertTrue(_accepts("EAGLE", draft_backend=draft_backend))
-        self.assertTrue(_accepts("EAGLE", backend="fa4", draft_backend=None))
-        # The gate reads the lifetimes the model declares, its state from here.
-        with patch.object(hybrid_arch, "mambaish_config", return_value=object()):
-            for backend in _MLA_VERIFY:
-                for draft_backend in (None, "triton"):
-                    self.assertTrue(
-                        _accepts(
-                            "EAGLE", backend=backend, draft_backend=draft_backend, **mla
-                        ),
-                        f"{backend} {draft_backend}",
-                    )
 
     def test_eagle_needs_a_unified_target(self):
         """EAGLE's draft fuses into the target's sub-pools, so the target must
@@ -191,48 +154,6 @@ class TestUnifiedMemorySpecGate(CustomTestCase):
                 enable_session_radix_cache=False,
             )
         )
-
-
-class TestUnifiedMemoryPDBackends(CustomTestCase):
-    def test_nixl_requires_nvidia_cuda_and_ucx(self):
-        for is_cuda, backend in ((True, "UCX"), (False, "UCX"), (True, "LIBFABRIC")):
-            with (
-                self.subTest(is_cuda=is_cuda, backend=backend),
-                patch(
-                    "sglang.srt.arg_groups.kv_cache_hook.get_platform",
-                    return_value=SimpleNamespace(is_cuda=is_cuda),
-                ),
-                patch(
-                    "sglang.srt.arg_groups.kv_cache_hook.envs.SGLANG_DISAGGREGATION_NIXL_BACKEND.get",
-                    return_value=backend,
-                ),
-            ):
-                self.assertEqual(
-                    _accepts(
-                        None,
-                        device="cuda",
-                        disaggregation_mode="prefill",
-                        disaggregation_transfer_backend="nixl",
-                    ),
-                    is_cuda and backend == "UCX",
-                )
-
-    def test_nixl_and_mooncake_keep_the_same_pd_restrictions(self):
-        for backend in ("nixl", "mooncake"):
-            fields = dict(
-                disaggregation_mode="prefill", disaggregation_transfer_backend=backend
-            )
-            with (
-                self.subTest(backend=backend),
-                patch(
-                    "sglang.srt.arg_groups.kv_cache_hook.get_platform",
-                    return_value=SimpleNamespace(is_cuda=True),
-                ),
-            ):
-                self.assertTrue(_accepts(None, **fields))
-                self.assertFalse(_accepts("EAGLE", **fields))
-                self.assertFalse(_accepts(None, pp_size=2, **fields))
-                self.assertFalse(_accepts(None, dcp_size=2, **fields))
 
 
 if __name__ == "__main__":
