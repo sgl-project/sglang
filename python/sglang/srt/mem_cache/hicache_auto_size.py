@@ -107,7 +107,9 @@ def _estimate_hicache_bytes(
     total = _pool_bytes(pool)
     if params.req_to_token_pool.holds_state_slots:
         state_bytes = _leaf_bytes(params.token_to_kv_pool_allocator.state.pool)
-        if not isinstance(params.token_to_kv_pool_allocator.storage, KVStorage) and not (
+        if not isinstance(
+            params.token_to_kv_pool_allocator.storage, KVStorage
+        ) and not (
             is_gfx95_supported()
             and envs.SGLANG_HICACHE_MAMBA_HOST_RATIO.get() is not None
         ):
