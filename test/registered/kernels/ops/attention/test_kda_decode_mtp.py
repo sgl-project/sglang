@@ -399,6 +399,97 @@ class TestKdaDecodeMtpBf16State(CustomTestCase):
                 )
                 self._assert_bf16_matches_fp32(ref, got, ring=False)
 
+    def test_wy_verify_matches_sequential(self):
+        from sglang.kernels.arch import current_arch
+        from sglang.kernels.ops.attention.kda_decode_mtp_wy import (
+            fused_kda_decode_mtp_wy,
+        )
+
+        if not current_arch().is_sm(10, 7):
+            self.skipTest("tcgen05 WY verify path is SM107")
+
+        for state_dtype in (torch.float32, torch.bfloat16):
+            for onorm in (False, True):
+                with self.subTest(state_dtype=state_dtype, onorm=onorm):
+                    num_requests, num_spec, num_heads = 4, 7, 4
+                    base = _make_inputs(num_requests, num_spec, num_heads=num_heads)
+                    base["recurrent_state"] = base["recurrent_state"].to(state_dtype)
+                    base["ssm_state_indices"][-1] = -1  # CUDA-graph padding row
+                    num_slots = base["recurrent_state"].shape[0]
+                    ring_len = 1 + num_spec
+                    rings = dict(
+                        replayssm_rawv=torch.zeros(
+                            num_slots,
+                            num_heads,
+                            ring_len,
+                            128,
+                            device="cuda",
+                            dtype=torch.bfloat16,
+                        ),
+                        replayssm_rawk=torch.zeros(
+                            num_slots,
+                            num_heads,
+                            ring_len,
+                            128,
+                            device="cuda",
+                            dtype=torch.bfloat16,
+                        ),
+                        replayssm_g=torch.zeros(
+                            num_slots,
+                            num_heads,
+                            ring_len,
+                            128,
+                            device="cuda",
+                            dtype=torch.float32,
+                        ),
+                        replayssm_beta=torch.zeros(
+                            num_slots,
+                            num_heads,
+                            ring_len,
+                            device="cuda",
+                            dtype=torch.float32,
+                        ),
+                    )
+                    if onorm:
+                        base["onorm_gate"] = torch.randn_like(base["x_v"])
+                        base["onorm_weight"] = torch.randn(128, device="cuda")
+                        base["onorm_eps"] = 1e-6
+
+                    ref_in = {**base, **{k: v.clone() for k, v in rings.items()}}
+                    wy_in = {
+                        **{
+                            k: (v.clone() if isinstance(v, torch.Tensor) else v)
+                            for k, v in base.items()
+                        },
+                        **{k: v.clone() for k, v in rings.items()},
+                    }
+                    o_ref = fused_kda_decode_mtp_dspark(intermediate_ssm=None, **ref_in)
+                    o_wy = fused_kda_decode_mtp_wy(**wy_in)
+
+                    diff = o_wy.float() - o_ref.float()
+                    rel_rms = diff.pow(2).mean().sqrt().item() / max(
+                        o_ref.float().pow(2).mean().sqrt().item(), 1e-6
+                    )
+                    self.assertLess(rel_rms, 5e-3)
+                    # Padding row must be zeroed.
+                    pad_start = (num_requests - 1) * (1 + num_spec)
+                    self.assertTrue(torch.all(o_wy[:, pad_start:] == 0))
+                    # Conv windows and gate/beta rings match.
+                    for key in (
+                        "replayssm_g",
+                        "replayssm_beta",
+                        "intermediate_conv_q",
+                        "intermediate_conv_k",
+                        "intermediate_conv_v",
+                    ):
+                        torch.testing.assert_close(
+                            wy_in[key], ref_in[key], rtol=0, atol=0
+                        )
+                    for key in ("replayssm_rawv", "replayssm_rawk"):
+                        torch.testing.assert_close(
+                            wy_in[key], ref_in[key], rtol=1e-2, atol=1e-2
+                        )
+
 
 if __name__ == "__main__":
     unittest.main()

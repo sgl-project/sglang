@@ -1245,6 +1245,49 @@ def fused_kda_decode_mtp_dspark(
             raise ValueError(f"expected output-norm weight shape {(TILE_K,)}")
         if onorm_gate.dtype != torch.bfloat16 or onorm_weight.dtype != torch.float32:
             raise ValueError("expected output-norm gate=bf16 and weight=fp32")
+    arch = current_arch()
+    if (
+        cache_ring
+        and 1 <= num_spec <= 15
+        and H * N > arch.num_sms
+        and arch.is_sm(10, 7)
+    ):
+        from sglang.kernels.ops.attention.kda_decode_mtp_wy import (
+            fused_kda_decode_mtp_wy,
+        )
+
+        return fused_kda_decode_mtp_wy(
+            x_q=x_q,
+            x_k=x_k,
+            x_v=x_v,
+            w_q=w_q,
+            w_k=w_k,
+            w_v=w_v,
+            cs_q=cs_q,
+            cs_k=cs_k,
+            cs_v=cs_v,
+            g=g,
+            beta=beta,
+            A_log=A_log,
+            dt_bias=dt_bias,
+            recurrent_state=recurrent_state,
+            intermediate_state_indices=intermediate_state_indices,
+            intermediate_conv_q=intermediate_conv_q,
+            intermediate_conv_k=intermediate_conv_k,
+            intermediate_conv_v=intermediate_conv_v,
+            ssm_state_indices=ssm_state_indices,
+            cu_seqlens=cu_seqlens,
+            lower_bound=lower_bound,
+            replayssm_rawv=replayssm_rawv,
+            replayssm_rawk=replayssm_rawk,
+            replayssm_g=replayssm_g,
+            replayssm_beta=replayssm_beta,
+            scale=scale,
+            onorm_gate=onorm_gate,
+            onorm_weight=onorm_weight,
+            onorm_eps=onorm_eps,
+            replayssm_ring_indices=replayssm_ring_indices,
+        )
     block_threads = _block_threads(H=H, N=N, num_spec=num_spec)
     out = torch.empty_like(x_v)
     args = (
