@@ -7,7 +7,6 @@ from typing import TYPE_CHECKING, Any, Callable, Optional
 
 import torch
 
-from sglang.srt.environ import envs
 from sglang.srt.layers.dcp.layout import dsa_shards_index_k
 from sglang.srt.mem_cache.device_pool_info import (
     IndexKeyLayout,
@@ -53,6 +52,11 @@ from sglang.srt.mem_cache.pool_host.page_interleave import (
 )
 from sglang.srt.mem_cache.pool_host.page_unified import resolve_kv_host_geometry
 from sglang.srt.mem_cache.pool_host.qsa import QSAIndexerPoolHost
+from sglang.srt.mem_cache.pool_host.rocm_budget import (
+    mamba_host_ratio,
+    mamba_host_ratio_scale,
+    mamba_host_ratio_scale_raw,
+)
 from sglang.srt.mem_cache.pool_host.unified import UnifiedPageEnvelopeHostPool
 from sglang.srt.mem_cache.unified_cache.component_type import (
     ComponentType,
@@ -241,21 +245,12 @@ def _split_hicache_size(
     )
 
 
-def _mamba_host_ratio_scale() -> float:
-    scale = envs.SGLANG_HICACHE_MAMBA_HOST_RATIO_SCALE.get()
-    if not scale > 0:
-        raise ValueError(
-            f"SGLANG_HICACHE_MAMBA_HOST_RATIO_SCALE must be positive, got {scale}"
-        )
-    return scale
-
-
 def _rebalance_mamba_host_size(
     kv_host_size: float, mamba_host_size: float
 ) -> tuple[float, float]:
     # --hicache-size is a byte budget split by device pool size. Scale the Mamba
     # share inside it; the KV share gives or takes the difference.
-    scale = _mamba_host_ratio_scale()
+    scale = mamba_host_ratio_scale_raw()
     if scale == 1.0:
         return kv_host_size, mamba_host_size
     extra = mamba_host_size * (scale - 1.0)
@@ -1209,11 +1204,9 @@ def build_mamba_host_pool(
         (draft_info,) = draft_pool.get_device_pool_infos()
         draft_info.buffer_info.validate(layer_ids=draft_info.layer_ids)
         draft_buffer_infos.append(draft_info.buffer_info)
-    from sglang.srt.mem_cache.pool_host.rocm_budget import mamba_host_ratio
-
     return MambaPoolHost(
         pool_info.buffer_info,
-        mamba_host_ratio(get_memory().hicache_ratio * _mamba_host_ratio_scale()),
+        mamba_host_ratio(get_memory().hicache_ratio) * mamba_host_ratio_scale(),
         host_size,
         device_capacity=_device_capacity_tokens(mamba_pool),
         mtp_draft_buffer_infos=draft_buffer_infos,

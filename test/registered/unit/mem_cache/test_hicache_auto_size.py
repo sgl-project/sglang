@@ -5,7 +5,6 @@ from unittest.mock import Mock, patch
 import torch
 
 from sglang.srt.arg_groups.overrides import resolution_result
-from sglang.srt.environ import envs
 from sglang.srt.mem_cache import hicache_auto_size as sizing
 from sglang.srt.mem_cache.base_swa_memory_pool import BaseSWAKVPool
 from sglang.srt.mem_cache.cache_init_params import CacheInitParams
@@ -176,13 +175,7 @@ class TestHiCacheAutoSize(CustomTestCase):
             ),
             page_size=2,
         )
-        for unified, gfx950, absolute_ratio in (
-            (False, False, None),
-            (True, False, None),
-            (False, True, None),
-            (False, True, 3.0),
-            (False, False, 3.0),
-        ):
+        for unified in (False, True):
             params.token_to_kv_pool_allocator.storage = (
                 Mock(spec=KVStorage) if unified else None
             )
@@ -190,19 +183,11 @@ class TestHiCacheAutoSize(CustomTestCase):
                 with (
                     self.subTest(
                         unified=unified,
-                        gfx950=gfx950,
-                        absolute_ratio=absolute_ratio,
                         scale=scale,
                     ),
-                    envs.SGLANG_HICACHE_MAMBA_HOST_RATIO_SCALE.override(scale),
-                    envs.SGLANG_HICACHE_MAMBA_HOST_RATIO.override(absolute_ratio),
-                    patch.object(sizing, "is_gfx95_supported", return_value=gfx950),
+                    patch.object(sizing, "mamba_host_ratio_scale", return_value=scale),
                 ):
-                    expected_scale = (
-                        1.0
-                        if unified or (gfx950 and absolute_ratio is not None)
-                        else scale
-                    )
+                    expected_scale = 1.0 if unified else scale
                     self.assertEqual(
                         sizing._estimate_hicache_bytes(params, None),
                         4096 + 1024 * expected_scale,

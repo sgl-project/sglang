@@ -1,8 +1,9 @@
-"""gfx950 host-pool budgets: the amdgpu driver pins host memory only up to its TTM
-page limit, past which hipHostMalloc fails while RAM is still free.
+"""Host Mamba sizing and gfx950 host-pool budgets: the amdgpu driver pins host
+memory only up to its TTM page limit, past which hipHostMalloc fails while RAM
+is still free.
 
-The shared HiCache sizing code calls the helpers below unconditionally; each one
-leaves main's behavior unchanged off gfx950."""
+The shared HiCache sizing code calls the helpers below unconditionally; the
+budget limits and absolute Mamba ratio override apply only on gfx950."""
 
 from __future__ import annotations
 
@@ -46,11 +47,31 @@ def clamp_plain_budget(plain: int) -> int:
     return plain
 
 
+def _mamba_host_ratio_override() -> Optional[float]:
+    return envs.SGLANG_HICACHE_MAMBA_HOST_RATIO.get() if is_gfx95_supported() else None
+
+
 def mamba_host_ratio(hicache_ratio: float) -> float:
     """The Mamba host pool's host-to-device ratio: SGLANG_HICACHE_MAMBA_HOST_RATIO
     when set on gfx950, else ``hicache_ratio``."""
-    ratio = envs.SGLANG_HICACHE_MAMBA_HOST_RATIO.get() if is_gfx95_supported() else None
+    ratio = _mamba_host_ratio_override()
     return hicache_ratio if ratio is None else ratio
+
+
+def mamba_host_ratio_scale_raw() -> float:
+    """The positive scale, including when rebalancing a fixed host-size budget."""
+    scale = envs.SGLANG_HICACHE_MAMBA_HOST_RATIO_SCALE.get()
+    if not scale > 0:
+        raise ValueError(
+            f"SGLANG_HICACHE_MAMBA_HOST_RATIO_SCALE must be positive, got {scale}"
+        )
+    return scale
+
+
+def mamba_host_ratio_scale() -> float:
+    """The ratio-mode scale; 1.0 when an explicit gfx950 ratio takes precedence."""
+    scale = mamba_host_ratio_scale_raw()
+    return scale if _mamba_host_ratio_override() is None else 1.0
 
 
 def clamp_mamba_pool(
