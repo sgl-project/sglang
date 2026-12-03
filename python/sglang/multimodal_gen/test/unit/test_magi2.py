@@ -941,6 +941,48 @@ class TestMagi2PipelineGroups(unittest.TestCase):
         self.assertEqual(_peer_devices(peers([[0, 7], [2, 7], [0, 7]])), [])
 
 
+class TestMagi2WeightDerivedCaches(unittest.TestCase):
+    def test_the_update_hook_clears_a_sink_attention_at_its_real_nesting(self):
+        """The block owns ``attention.attn``, so a hook that guesses another path
+        leaves every sink cache serving the previous checkpoint."""
+        from sglang.multimodal_gen.runtime.models.dits.magi2_preview import (
+            Magi2PreviewDiT,
+        )
+
+        class Attention(nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.attn = Magi2SinkAttention(
+                    num_heads=2, head_dim=8, sink_token_num=1
+                )
+                self.rope = Magi2FourierRope(NUM_BANDS)
+
+        class Block(nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.attention = Attention()
+
+        class Model(nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.blocks = nn.ModuleList([Block()])
+                self.pre_adapter = nn.Module()
+                self.pre_adapter.rope = Magi2FourierRope(NUM_BANDS)
+
+        model = Model()
+        attention = model.blocks[0].attention.attn
+        attention._impl = object()
+        attention._group_impls = ((), [])
+        coords = magi2_coords.text_coords(num_tokens=3)
+        model.pre_adapter.rope._cache[coords] = ("fingerprint", coords)
+
+        Magi2PreviewDiT.refresh_weight_derived_caches(model, weights_path=None)
+
+        self.assertIsNone(attention._impl)
+        self.assertIsNone(attention._group_impls)
+        self.assertEqual(len(model.pre_adapter.rope._cache), 0)
+
+
 class TestMagi2MoERouterSelection(unittest.TestCase):
     def test_each_head_selects_only_from_its_own_expert_bank(self):
         heads, experts, top_k = 4, 8, 2

@@ -59,6 +59,11 @@ class Magi2FourierRope(nn.Module):
         self.bands = nn.Parameter(freq_bands(num_bands))
         self._cache = WeakTensorKeyDictionary()
 
+    def clear_cache(self) -> None:
+        """Drop the memoized projections; a weight update writes bands in place,
+        which neither moves the storage nor bumps the version the key watches."""
+        self._cache.clear()
+
     def forward(
         self, coords: torch.Tensor, lo: int = 0, hi: int | None = None
     ) -> torch.Tensor:

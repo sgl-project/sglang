@@ -111,9 +111,12 @@ class Magi2PreviewDiT(CachableDiT, LayerwiseOffloadableModuleMixin):
         self.__post_init__()
 
     def refresh_weight_derived_caches(self, *, weights_path: str | None) -> None:
-        """Each sink attention holds a dtype-cast copy of the sink logits."""
-        for block in self.blocks:
-            block.attn.clear_cached_impls()
+        """Sink impls hold a dtype-cast copy of the logits, and the rope projection is
+        memoized per coords tensor; a weight update makes both stale."""
+        self.pre_adapter.rope.clear_cache()
+        for module in self.modules():
+            if isinstance(module, Magi2SinkAttention):
+                module.clear_cached_impls()
 
     def forward(self, **kwargs) -> tuple[torch.Tensor, torch.Tensor | None]:
         unexpected = set(kwargs) - MAGI2_PREVIEW_FORWARD_KWARGS
