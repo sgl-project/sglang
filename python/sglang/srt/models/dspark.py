@@ -260,6 +260,21 @@ class BaseDSparkMarkovHead(nn.Module, ABC):
         sampling kernel to compute it; otherwise None."""
         return None
 
+    def fold_gemv(self) -> Optional[Tuple[torch.Tensor, torch.Tensor]]:
+        """(weight, bias) when the step bias is exactly addmm(bias, latent, weight^T)
+        of step_latent's latent, for the fused step kernel; otherwise None."""
+        return None
+
+    def step_latent(
+        self,
+        prev_tokens: torch.Tensor,
+        *,
+        hidden_states: Optional[torch.Tensor],
+        state: Optional[torch.Tensor],
+    ) -> Tuple[torch.Tensor, Optional[torch.Tensor]]:
+        """Return this step's fold latent and next state when fold_gemv is not None."""
+        raise NotImplementedError
+
     # Step logits = softcap(base + bias), masked from step_vocab_limit on.
     step_softcap: Optional[float] = None
     step_vocab_limit: Optional[int] = None
