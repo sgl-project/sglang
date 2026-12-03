@@ -843,10 +843,12 @@ _KIMI_K31_DSA_BACKEND_HIP = "triton"
 
 
 def _kimi_k31_default_dsa_backend(view: Any) -> str:
-    # HiSparse admits only flashmla_kv among the K3.1 backends.
+    # HiSparse and the unified memory pool admit only flashmla_kv among the
+    # K3.1 backends (the unified pages hold block-scaled FP8 rows).
     platform = get_platform()
     if (
         not view.enable_hisparse
+        and not view.enable_unified_memory
         and platform.is_sm100
         and platform.device_sm in (100, 103, 107)
     ):

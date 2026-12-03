@@ -2,6 +2,7 @@
 
 import unittest
 
+from sglang.srt.entrypoints.openai.protocol import ChatCompletionMessageContentTextPart
 from sglang.srt.parser.reasoning_parser import (
     Apertus2509Detector,
     BaseReasoningFormatDetector,
@@ -17,6 +18,7 @@ from sglang.srt.parser.reasoning_parser import (
     Nemotron3Detector,
     Qwen3Detector,
     ReasoningParser,
+    Step5Detector,
 )
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
@@ -437,6 +439,71 @@ class TestGlm45Detector(CustomTestCase):
         result = detector.detect_and_parse(text)
         self.assertEqual(result.reasoning_text, "More reasoning")
         self.assertEqual(result.normal_text, "<tool_call>tool call")
+
+
+class TestStep5Detector(CustomTestCase):
+    def test_think_in_streamed_tool_arguments_stays_normal_text(self):
+        detector = Step5Detector()
+        chunks = ["plan", "<tool_call>", '{"code": "', "<think>", 'x"}', "</tool_call>"]
+        results = [detector.parse_streaming_increment(chunk) for chunk in chunks]
+        self.assertEqual("".join(r.reasoning_text for r in results), "plan")
+        self.assertEqual(
+            "".join(r.normal_text for r in results),
+            '<tool_call>{"code": "<think>x"}</tool_call>',
+        )
+
+    def test_continued_prefix_inside_a_tool_call_is_normal_text(self):
+        detector = Step5Detector(
+            continue_final_message=True,
+            previous_content="plan<tool_call>\n<function=write>\n<parameter=code>\n",
+        )
+        result = detector.parse_streaming_increment("print(1)\n</parameter>")
+        self.assertEqual(result.reasoning_text, "")
+        self.assertEqual(result.normal_text, "print(1)\n</parameter>")
+
+    def test_continued_prefix_given_as_text_parts(self):
+        detector = Step5Detector(
+            continue_final_message=True,
+            previous_content=[
+                ChatCompletionMessageContentTextPart(type="text", text="plan"),
+                ChatCompletionMessageContentTextPart(type="text", text="<tool_call>\n"),
+            ],
+        )
+        result = detector.parse_streaming_increment("<function=write>")
+        self.assertEqual(result.reasoning_text, "")
+        self.assertEqual(result.normal_text, "<function=write>")
+
+    def test_text_parts_join_like_the_rendered_prefix(self):
+        detector = Step5Detector(
+            continue_final_message=True,
+            previous_content=[
+                ChatCompletionMessageContentTextPart(type="text", text="plan<tool_"),
+                ChatCompletionMessageContentTextPart(type="text", text="call>"),
+            ],
+        )
+        result = detector.parse_streaming_increment("more reasoning")
+        self.assertEqual(result.reasoning_text, "more reasoning")
+        self.assertEqual(result.normal_text, "")
+
+    def test_closed_text_part_prefix_without_streaming(self):
+        detector = Step5Detector(
+            continue_final_message=True,
+            previous_content=[
+                ChatCompletionMessageContentTextPart(type="text", text="plan</think>")
+            ],
+        )
+        result = detector.detect_and_parse("Use <think> here.")
+        self.assertEqual(result.reasoning_text, "")
+        self.assertEqual(result.normal_text, "Use <think> here.")
+
+    def test_think_in_tool_arguments_of_the_first_chunk_is_kept(self):
+        result = Step5Detector().parse_streaming_increment(
+            'plan<tool_call>{"code": "<think>x"}</tool_call>'
+        )
+        self.assertEqual(result.reasoning_text, "plan")
+        self.assertEqual(
+            result.normal_text, '<tool_call>{"code": "<think>x"}</tool_call>'
+        )
 
 
 class TestLing3Detector(CustomTestCase):
