@@ -1,6 +1,7 @@
-"""Training-free loop (layers/utils/training_free_loop.py) built by make_layers
-and run by layer_runner.run_layer_stack, on a toy layer stack that keeps its
-residual in forward_batch.residual_stream and a toy KV cache in
+"""Training-free loop (layers/utils/training_free_loop.py) run by the looped
+layer list make_layers builds (layers/utils/looped_layers.py), on a toy model
+whose forward is the plain index loop over its layers. The toy layers keep
+their residual in forward_batch.residual_stream and their K/V in
 forward_batch.kv_cache."""
 
 import unittest
@@ -9,21 +10,36 @@ from types import SimpleNamespace
 import torch
 from torch import nn
 
+from sglang.srt.arg_groups.validation_hook import validate_training_free_loop
 from sglang.srt.eplb.expert_distribution import set_global_expert_distribution_recorder
-from sglang.srt.layers.dp_attention import is_dp_attention_enabled
+from sglang.srt.layers.layer_boundary.layout import SumGroup
 from sglang.srt.layers.layer_boundary.residual import batch as residual_batch
 from sglang.srt.layers.layer_boundary.residual.access import from_pp
 from sglang.srt.layers.layer_boundary.residual.add_norm import PLAIN_ADD
-from sglang.srt.layers.layer_boundary.residual.stream import ResidualStream
+from sglang.srt.layers.layer_boundary.residual.stream import (
+    DeclaredSum,
+    OwedOutput,
+    ResidualStream,
+)
 from sglang.srt.layers.utils.layer_list import make_layers, make_pp_layers
-from sglang.srt.layers.utils.layer_runner import loop_plan_of, run_layer_stack
+from sglang.srt.layers.utils.looped_layers import (
+    LayerCallContract,
+    LayerCallSite,
+    LoopedLayerList,
+    StackLoop,
+    build_layer_list,
+    loopable_call_contract,
+    plan_local_windows,
+)
 from sglang.srt.layers.utils.training_free_loop import (
     LoopConfig,
+    TrainingFreeLoop,
     anchored_euler,
-    build_loop_plan,
+    check_loop_placement,
+    parse_loop_config,
 )
-from sglang.srt.model_executor.forward_batch_info import ForwardMode
-from sglang.srt.runtime_context import get_context, get_flags
+from sglang.srt.model_executor.forward_mode import ForwardMode
+from sglang.srt.server_args import ServerArgs
 from sglang.srt.utils.common import Withable
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase, published_topology
@@ -31,6 +47,7 @@ from sglang.test.test_utils import CustomTestCase, published_topology
 register_cpu_ci(est_time=5, suite="base-a-test-cpu")
 
 N_LAYERS = 7
+CONTRACT = LayerCallContract(per_layer_args=("capture_output",))
 
 
 def _config(**overrides):
@@ -39,10 +56,8 @@ def _config(**overrides):
     return LoopConfig(**config)
 
 
-def _model_config(architecture):
-    """The served model's configuration, as far as the loop reads it; a test
-    hands it to the published ServerArgs in place of loading a checkpoint."""
-    return SimpleNamespace(hf_config=SimpleNamespace(architectures=[architecture]))
+def _loop(config):
+    return StackLoop(rule=TrainingFreeLoop(config=config), contract=CONTRACT)
 
 
 def _batch(mode=ForwardMode.EXTEND):
@@ -68,12 +83,16 @@ class ToyLayer(nn.Module):
     The layer's "K/V" is its input x, kept in forward_batch.kv_cache[idx]. A
     paged layer attends to what the cache holds after its write, as fa3 and
     the decode kernels do; otherwise it uses the fresh x, like a ragged prefill
-    kernel. A layer adds ``positions`` scaled by ``pos_scale`` to its update,
-    so a layer that gets other positions computes something else."""
+    kernel. With a recorder, every call logs the recorder's current layer.
+    With owed, the output owes a sum the next boundary completes, as under
+    tensor parallelism, so the layer returns an OwedOutput handle."""
 
-    def __init__(self, idx, log, in_place=False, paged=False):
+    def __init__(
+        self, idx, log, in_place=False, paged=False, recorder=None, owed=False
+    ):
         super().__init__()
         self.idx, self.log, self.in_place, self.paged = idx, log, in_place, paged
+        self.recorder, self.owed = recorder, owed
         self.weight = nn.Parameter(torch.tensor(1.0))
 
     def _stage(self, hidden_states, stream, update):
@@ -95,10 +114,19 @@ class ToyLayer(nn.Module):
         cache = forward_batch.kv_cache
         cache[self.idx] = x.clone()
         key = cache[self.idx] if self.paged else x
-        return stream.record(self.weight * _update(self.idx, key), PLAIN_ADD)
+        declared_sum = (
+            DeclaredSum(SumGroup.TP, complete_sum=lambda value: value)
+            if self.owed
+            else None
+        )
+        return stream.record(
+            self.weight * _update(self.idx, key), PLAIN_ADD, declared_sum=declared_sum
+        )
 
-    def forward(self, positions, hidden_states, forward_batch):
+    def forward(self, positions, hidden_states, forward_batch, capture_output=None):
         self.log.append(self.idx)
+        if self.recorder is not None:
+            self.recorder.recorded.append((self.idx, self.recorder.layer.value))
         stream = residual_batch.stream_of(forward_batch)
         if not self.in_place:
             return self._attend(hidden_states, stream, forward_batch)
@@ -112,11 +140,12 @@ class PPMissingLayer(nn.Module):
     pass
 
 
-class ToyStack(nn.Module):
+class ToyModel(nn.Module):
     """A base model holding layers ``[start_layer, end_layer)`` of ``n`` (the
-    rest are PPMissingLayer) and running them through run_layer_stack, the
-    way GptOssModel.forward does. A rank that does not start the stack takes
-    a to_pp handoff; one that does not end it returns one."""
+    rest are PPMissingLayer), whose forward is the plain index loop; with
+    ``model_scope``, it opens an expert-recorder scope around each layer call,
+    like GptOssModel.forward. A rank that does not start the stack takes a
+    to_pp handoff; one that does not end it returns one."""
 
     def __init__(
         self,
@@ -126,21 +155,45 @@ class ToyStack(nn.Module):
         end_layer=None,
         in_place=False,
         paged=False,
+        recorder=None,
+        model_scope=False,
+        by_keyword=False,
+        owed=False,
     ):
         super().__init__()
         end_layer = n if end_layer is None else end_layer
         self.n, self.start_layer, self.end_layer = n, start_layer, end_layer
+        self.recorder = recorder if model_scope else None
+        self.by_keyword = by_keyword
         self.log = []
-        self.layers = nn.ModuleList(
-            ToyLayer(i, self.log, in_place, paged)
-            if start_layer <= i < end_layer
-            else PPMissingLayer()
-            for i in range(n)
+        self.layers = build_layer_list(
+            [
+                (
+                    ToyLayer(i, self.log, in_place, paged, recorder, owed)
+                    if start_layer <= i < end_layer
+                    else PPMissingLayer()
+                )
+                for i in range(n)
+            ],
+            loop=None if config is None else _loop(config),
+            num_hidden_layers=n,
+            start_layer=start_layer,
+            end_layer=end_layer,
         )
-        if config is not None:
-            self.layers.loop_plan = build_loop_plan(config, n, start_layer, end_layer)
-        self.layers_to_capture = []
-        self.positions_for = {}
+        self.capture_at = None
+
+    def _call(self, i, positions, hidden_states, forward_batch):
+        capture = (lambda _: None) if i == self.capture_at else None
+        if self.by_keyword:
+            return self.layers[i](
+                positions,
+                hidden_states=hidden_states,
+                forward_batch=forward_batch,
+                capture_output=capture,
+            )
+        return self.layers[i](
+            positions, hidden_states, forward_batch, capture_output=capture
+        )
 
     def forward(self, positions, x, forward_batch):
         if self.start_layer == 0:
@@ -151,21 +204,12 @@ class ToyStack(nn.Module):
             hidden_states, forward_batch.residual_stream = ResidualStream.from_handoff(
                 hidden, residual, PLAIN_ADD
             )
-
-        def call_layer(i, hidden_states):
-            return self.layers[i](
-                self.positions_for.get(i, positions), hidden_states, forward_batch
-            )
-
-        hidden_states = run_layer_stack(
-            self.layers,
-            self.start_layer,
-            self.end_layer,
-            hidden_states,
-            forward_batch,
-            call_layer,
-            capturing=bool(self.layers_to_capture),
-        )
+        for i in range(self.start_layer, self.end_layer):
+            if self.recorder is None:
+                hidden_states = self._call(i, positions, hidden_states, forward_batch)
+                continue
+            with self.recorder.with_current_layer(i):
+                hidden_states = self._call(i, positions, hidden_states, forward_batch)
         if self.end_layer < self.n:
             return residual_batch.to_pp(hidden_states, forward_batch)
         out = residual_batch.snapshot(hidden_states, forward_batch)
@@ -272,69 +316,56 @@ def _inputs():
     return torch.arange(4.0).unsqueeze(1), torch.randn(4, 3, dtype=torch.float64)
 
 
-class TestLoopConfig(CustomTestCase):
-    def test_off_when_unset(self):
-        for raw in (None, "", "{}"):
-            self.assertIsNone(LoopConfig.from_json(raw))
+class TestParseLoopConfig(CustomTestCase):
+    def test_off(self):
+        self.assertIsNone(parse_loop_config(None))
+        self.assertIsNone(parse_loop_config('{"start":1,"end":3,"k":1}'))
 
-    def test_defaults_and_legacy_keys(self):
-        config = LoopConfig.from_json(
-            '{"start":1,"end":3,"strategy":"block_anchored","cache_strategy":"first"}'
-        )
+    def test_defaults(self):
         self.assertEqual(
-            (
-                config.k,
-                config.mode,
-                config.anchor_beta,
-                config.decode_mode,
-                config.cache_strategy,
+            parse_loop_config('{"start":1,"end":3}'),
+            LoopConfig(
+                start=1,
+                end=3,
+                k=2,
+                mode="block",
+                anchor_beta=0.0,
+                decode_mode="full",
+                cache_strategy="first",
             ),
-            (2, "block", 0.0, "full", "first"),
+        )
+        # An integer is a valid anchor_beta.
+        self.assertEqual(
+            parse_loop_config('{"start":1,"end":3,"anchor_beta":1}').anchor_beta, 1.0
         )
 
     def test_rejects_bad_configs(self):
         for raw in (
-            '{"start":3,"end":3}',
+            "{}",
             '{"start":1}',
+            '{"start":3,"end":3}',
+            '{"start":-1,"end":2}',
             '{"start":1,"end":2,"k":0}',
+            '{"start":1,"end":2,"k":2.0}',
+            '{"start":1,"end":2,"k":true}',
+            '{"start":"1","end":2}',
             '{"start":1,"end":2,"mode":"loop"}',
             '{"start":1,"end":2,"anchor_beta":1.5}',
+            '{"start":1,"end":2,"anchor_beta":"0.3"}',
             '{"start":1,"end":2,"decode_mode":"first_n"}',
             '{"start":1,"end":2,"cache_strategy":"none"}',
-            '{"start":1,"end":2,"kv_mode":"skip_write"}',
-            '{"start":1,"end":2,"strategy":"heun"}',
             '{"start":1,"end":2,"typo":1}',
             "[1, 2]",
+            "not json",
         ):
             with self.subTest(raw=raw), self.assertRaises(ValueError):
-                LoopConfig.from_json(raw)
+                parse_loop_config(raw)
 
     def test_windows(self):
-        block = LoopConfig(start=2, end=5, mode="block")
-        layer = LoopConfig(start=2, end=5, mode="layer")
-        self.assertEqual(block.windows(), [range(2, 5)])
-        self.assertEqual(layer.windows(), [range(2, 3), range(3, 4), range(4, 5)])
-
-    def test_from_server_args(self):
-        for raw, want in (
-            ("{}", None),
-            ('{"start":1,"end":2,"k":1}', None),
-            ('{"start":1,"end":2,"k":3}', LoopConfig(start=1, end=2, k=3)),
-        ):
-            with (
-                self.subTest(raw=raw),
-                published_topology(training_free_loop=raw) as server_args,
-            ):
-                server_args._model_config = _model_config("GptOssForCausalLM")
-                self.assertEqual(LoopConfig.from_server_args(), want)
-
-    def test_rejects_other_architectures(self):
-        with published_topology(
-            training_free_loop='{"start":1,"end":2,"k":2}'
-        ) as server_args:
-            server_args._model_config = _model_config("MellumForCausalLM")
-            with self.assertRaisesRegex(NotImplementedError, "MellumForCausalLM"):
-                LoopConfig.from_server_args()
+        block = TrainingFreeLoop(config=LoopConfig(start=2, end=5, mode="block"))
+        layer = TrainingFreeLoop(config=LoopConfig(start=2, end=5, mode="layer"))
+        self.assertEqual(block.windows(), [(2, 5)])
+        self.assertEqual(layer.windows(), [(2, 3), (3, 4), (4, 5)])
 
 
 class TestAnchoredEuler(CustomTestCase):
@@ -347,31 +378,36 @@ class TestAnchoredEuler(CustomTestCase):
             return torch.sin(x)
 
         h1 = x0 + d(x0) / 2
-        got = anchored_euler(x0, x0 + d(x0), lambda x: x + d(x), 2, 0.35)
+        got = anchored_euler(
+            x0=x0, first=x0 + d(x0), g=lambda x: x + d(x), k=2, anchor_beta=0.35
+        )
         torch.testing.assert_close(got, x0 + 0.675 * d(x0) + 0.325 * d(h1))
 
     def test_beta_one_is_the_plain_model(self):
         x0 = torch.tensor([0.5], dtype=torch.float64)
         first = torch.tensor([2.0], dtype=torch.float64)
-        got = anchored_euler(x0, first, lambda x: 3 * x, 3, 1.0)
+        got = anchored_euler(x0=x0, first=first, g=lambda x: 3 * x, k=3, anchor_beta=1)
         torch.testing.assert_close(got, first)
 
 
 class TestLoop(CustomTestCase):
-    def _run(self, config, mode=ForwardMode.EXTEND, **stack_kwargs):
+    def _run(self, config, mode=ForwardMode.EXTEND, **model_kwargs):
         positions, x = _inputs()
-        stack = ToyStack(config, **stack_kwargs)
+        model = ToyModel(config, **model_kwargs)
         batch = _batch(mode)
-        out = stack(positions, x.clone(), batch)
-        return stack, batch, out, x
+        out = model(positions, x.clone(), batch)
+        return model, batch, out, x
 
     def test_block_and_layer_match_the_paper(self):
         for loop_mode in ("block", "layer"):
             for k in (2, 3):
-                with self.subTest(mode=loop_mode, k=k):
-                    _, _, out, x = self._run(_config(mode=loop_mode, k=k))
-                    expected = _reference(x, 2, 5, k, 0.35, loop_mode)
-                    torch.testing.assert_close(out, expected)
+                for by_keyword in (False, True):
+                    with self.subTest(mode=loop_mode, k=k, by_keyword=by_keyword):
+                        _, _, out, x = self._run(
+                            _config(mode=loop_mode, k=k), by_keyword=by_keyword
+                        )
+                        expected = _reference(x, 2, 5, k, 0.35, loop_mode)
+                        torch.testing.assert_close(out, expected)
 
     def test_in_place_residual_add_matches_the_paper(self):
         # The CUDA add+norm writes the sum into the residual's storage, and
@@ -410,10 +446,10 @@ class TestLoop(CustomTestCase):
                     torch.testing.assert_close(out, expected)
 
     def test_decode_loops_by_default(self):
-        stack, _, out, x = self._run(
+        model, _, out, x = self._run(
             LoopConfig(start=2, end=5, anchor_beta=0.35), ForwardMode.DECODE
         )
-        self.assertEqual(stack.calls(), [0, 1, 2, 3, 4, 2, 3, 4, 2, 3, 4, 5, 6])
+        self.assertEqual(model.calls(), [0, 1, 2, 3, 4, 2, 3, 4, 2, 3, 4, 5, 6])
         torch.testing.assert_close(out, _reference(x, 2, 5, 2, 0.35, "block"))
 
     def test_paged_attention_reads_its_own_kv(self):
@@ -466,76 +502,98 @@ class TestLoop(CustomTestCase):
 
     def test_last_iteration_runs_no_rewrite(self):
         for mode in (ForwardMode.EXTEND, ForwardMode.DECODE):
-            stack, _, _, _ = self._run(_config(cache_strategy="last_iteration"), mode)
-            self.assertEqual(stack.calls(), [0, 1, 2, 3, 4, 2, 3, 4, 5, 6])
+            model, _, _, _ = self._run(_config(cache_strategy="last_iteration"), mode)
+            self.assertEqual(model.calls(), [0, 1, 2, 3, 4, 2, 3, 4, 5, 6])
 
     def test_passthrough_is_the_plain_model(self):
         plain = _reference(_inputs()[1], 0, 0, 1, 0.0, "block")
         for config, mode in (
             (_config(decode_mode="bypass"), ForwardMode.DECODE),
-            (_config(), ForwardMode.MIXED),
             (_config(), ForwardMode.IDLE),
             (None, ForwardMode.EXTEND),
         ):
             with self.subTest(mode=mode.name, config=config):
-                stack, _, out, _ = self._run(config, mode)
-                self.assertEqual(stack.calls(), list(range(N_LAYERS)))
+                model, _, out, _ = self._run(config, mode)
+                self.assertEqual(model.calls(), list(range(N_LAYERS)))
                 torch.testing.assert_close(out, plain)
 
     def test_unvalidated_forward_modes_raise(self):
-        for mode in (ForwardMode.TARGET_VERIFY, ForwardMode.PREBUILT):
+        for mode in (
+            ForwardMode.MIXED,
+            ForwardMode.TARGET_VERIFY,
+            ForwardMode.PREBUILT,
+        ):
             with self.subTest(mode=mode.name), self.assertRaises(NotImplementedError):
                 self._run(_config(), mode)
 
-    def test_aux_hidden_state_capture_raises(self):
-        positions, x = _inputs()
-        stack = ToyStack(_config())
-        stack.layers_to_capture = [3]
-        with self.assertRaisesRegex(NotImplementedError, "aux hidden-state"):
-            stack(positions, x, _batch())
+    def test_per_layer_arguments_raise(self):
+        # A capture hook at the window's first call site or at a later one:
+        # the window would apply it to every layer, or drop it.
+        for capture_at in (2, 4):
+            with self.subTest(capture_at=capture_at):
+                positions, x = _inputs()
+                model = ToyModel(_config())
+                model.capture_at = capture_at
+                with self.assertRaisesRegex(NotImplementedError, "capture_output"):
+                    model(positions, x, _batch())
+        # Outside the windows, or on a forward that does not loop, it is fine.
+        for capture_at, mode, config in (
+            (5, ForwardMode.EXTEND, _config()),
+            (3, ForwardMode.DECODE, _config(decode_mode="bypass")),
+        ):
+            with self.subTest(capture_at=capture_at, mode=mode.name):
+                positions, x = _inputs()
+                model = ToyModel(config)
+                model.capture_at = capture_at
+                model(positions, x, _batch(mode))
 
-    def test_layers_keep_their_own_arguments(self):
-        # Every call goes through the model's call_layer, so a layer with its
-        # own positions keeps them on every iteration, in both modes.
-        positions, x = _inputs()
+    def test_owed_outputs_match_the_paper(self):
+        # Under tensor parallelism a layer returns an owed handle; the window
+        # passes it to the residual stream like a tensor.
+        returned = []
         for loop_mode in ("block", "layer"):
             with self.subTest(mode=loop_mode):
-                stack = ToyStack(_config(mode=loop_mode))
-                seen = []
-                layer = stack.layers[3]
-                original = layer.forward
+                positions, x = _inputs()
+                model = ToyModel(_config(mode=loop_mode), owed=True)
+                layer = model.layers.physical(3)
+                forward = layer.forward
 
-                def forward(pos, hidden_states, forward_batch):
-                    seen.append(pos)
-                    return original(pos, hidden_states, forward_batch)
+                def recording(*args, **kwargs):
+                    out = forward(*args, **kwargs)
+                    returned.append(out)
+                    return out
 
-                layer.forward = forward
-                stack.positions_for[3] = positions + 100
-                stack(positions, x.clone(), _batch())
-                self.assertTrue(seen)
-                for pos in seen:
-                    torch.testing.assert_close(pos, positions + 100)
+                layer.forward = recording
+                out = model(positions, x.clone(), _batch())
+                torch.testing.assert_close(out, _reference(x, 2, 5, 2, 0.35, loop_mode))
+        self.assertTrue(returned)
+        self.assertTrue(all(isinstance(out, OwedOutput) for out in returned))
 
-    def test_direct_forward_call_loops(self):
-        # The breakable prefill CUDA graph calls the base model's forward
-        # directly; the runner sits inside it.
+    def test_a_layer_returning_more_than_hidden_states_raises(self):
         positions, x = _inputs()
-        stack = ToyStack(_config())
-        out = stack.forward(positions, x.clone(), _batch())
-        torch.testing.assert_close(out, _reference(x, 2, 5, 2, 0.35, "block"))
+        model = ToyModel(_config())
+        layer = model.layers.physical(3)
+        forward = layer.forward
+
+        def two_outputs(positions, hidden_states, forward_batch, capture_output=None):
+            return forward(positions, hidden_states, forward_batch), None
+
+        layer.forward = two_outputs
+        with self.assertRaisesRegex(NotImplementedError, "only its hidden states"):
+            model(positions, x, _batch())
 
     def test_window_ending_at_a_pp_rank_boundary(self):
         # Rank 0 holds layers 0-4 (the window ends at its last layer), rank 1
-        # holds 5-6 and has no plan.
+        # holds 5-6 and keeps the plain list.
         positions, x = _inputs()
         for loop_mode in ("block", "layer"):
             for mode in (ForwardMode.EXTEND, ForwardMode.DECODE):
                 with self.subTest(loop_mode=loop_mode, mode=mode.name):
                     config = _config(mode=loop_mode)
-                    rank0 = ToyStack(config, start_layer=0, end_layer=5)
-                    rank1 = ToyStack(config, start_layer=5, end_layer=N_LAYERS)
-                    self.assertIsNotNone(loop_plan_of(rank0.layers))
-                    self.assertIsNone(loop_plan_of(rank1.layers))
+                    rank0 = ToyModel(config, start_layer=0, end_layer=5)
+                    rank1 = ToyModel(config, start_layer=5, end_layer=N_LAYERS)
+                    self.assertIsInstance(rank0.layers, LoopedLayerList)
+                    self.assertIs(type(rank1.layers), nn.ModuleList)
                     tensors = rank0(positions, x.clone(), _batch(mode))
                     self.assertIn("residual", tensors.tensors)
                     out = rank1(positions, tensors, _batch(mode))
@@ -545,59 +603,271 @@ class TestLoop(CustomTestCase):
 
 
 class _Recorder:
-    """The real recorder's per-layer scope: Withable, which refuses nesting."""
+    """The real recorder's layer scopes, on a Withable that refuses nesting
+    except through with_layer_call."""
 
     def __init__(self):
-        self._layer = Withable()
-        self.scopes = []
+        self.layer = Withable()
+        self.recorded = []
 
     def with_current_layer(self, layer_idx):
-        self.scopes.append(layer_idx)
-        return self._layer.with_value(layer_idx)
+        return self.layer.with_value(layer_idx)
+
+    def with_layer_call(self, layer_idx):
+        return self.layer.with_replaced_value(layer_idx)
 
 
 class TestExpertRecorderScope(CustomTestCase):
-    def test_every_call_gets_its_own_layer_scope(self):
-        # The runner opens one recorder scope per layer call, extra iterations
-        # and the KV rewrite included, and never nests them.
+    def test_every_call_counts_toward_its_physical_layer(self):
+        # Inside a window, each physical call runs in its own layer's scope,
+        # under the model's call-site scope or with none, and the outer scope
+        # comes back afterwards.
         recorder = _Recorder()
         set_global_expert_distribution_recorder(recorder)
         self.addCleanup(set_global_expert_distribution_recorder, None)
         positions, x = _inputs()
         for loop_mode in ("block", "layer"):
-            with self.subTest(mode=loop_mode):
-                recorder.scopes.clear()
-                stack = ToyStack(_config(mode=loop_mode))
-                stack(positions, x.clone(), _batch())
-                self.assertEqual(recorder.scopes, stack.calls())
+            for model_scope in (True, False):
+                with self.subTest(mode=loop_mode, model_scope=model_scope):
+                    recorder.recorded.clear()
+                    model = ToyModel(
+                        _config(mode=loop_mode),
+                        recorder=recorder,
+                        model_scope=model_scope,
+                    )
+                    model(positions, x.clone(), _batch())
+                    window_calls = [i for i in model.calls() if 2 <= i < 5]
+                    recorded = [
+                        (idx, layer)
+                        for idx, layer in recorder.recorded
+                        if model_scope or 2 <= idx < 5
+                    ]
+                    expected = model.calls() if model_scope else window_calls
+                    self.assertEqual(recorded, [(idx, idx) for idx in expected])
+                    self.assertIsNone(recorder.layer.value)
 
 
-class TestBuildLoopPlan(CustomTestCase):
-    def test_windows_and_pp_handoff(self):
-        plan = build_loop_plan(_config(mode="layer"), N_LAYERS, 0, 5)
-        self.assertEqual(
-            [(w.layer_ids, w.hands_off_to_pp) for w in plan.windows],
-            [(range(2, 3), False), (range(3, 4), False), (range(4, 5), True)],
+class TestLayerList(CustomTestCase):
+    def _layers(self, n=4, start_layer=0, end_layer=4):
+        return [
+            ToyLayer(i, []) if start_layer <= i < end_layer else PPMissingLayer()
+            for i in range(n)
+        ]
+
+    def _looped(self):
+        return build_layer_list(
+            self._layers(),
+            loop=_loop(_config(start=1, end=3)),
+            num_hidden_layers=4,
+            start_layer=0,
+            end_layer=4,
         )
-        plan = build_loop_plan(_config(), N_LAYERS, 0, N_LAYERS)
-        self.assertFalse(plan.windows[0].hands_off_to_pp)
+
+    def test_plain_list_without_a_local_window(self):
+        for loop, start_layer, end_layer in (
+            (None, 0, 4),
+            (_loop(_config(start=1, end=2)), 2, 4),
+        ):
+            with self.subTest(loop=loop is not None):
+                layers = build_layer_list(
+                    self._layers(4, start_layer, end_layer),
+                    loop=loop,
+                    num_hidden_layers=4,
+                    start_layer=start_layer,
+                    end_layer=end_layer,
+                )
+                self.assertIs(type(layers), nn.ModuleList)
+
+    def test_physical_structure_is_unchanged(self):
+        plain = build_layer_list(
+            self._layers(), loop=None, num_hidden_layers=4, start_layer=0, end_layer=4
+        )
+        looped = self._looped()
+        self.assertIsInstance(looped, LoopedLayerList)
+        self.assertIsInstance(looped, nn.ModuleList)
+        self.assertEqual(list(looped.state_dict()), list(plain.state_dict()))
+        self.assertEqual(
+            [name for name, _ in looped.named_modules()],
+            [name for name, _ in plain.named_modules()],
+        )
+        self.assertEqual(len(looped), 4)
+        self.assertEqual([type(m) for m in looped], [ToyLayer] * 4)
+        self.assertEqual([m.idx for m in looped], [0, 1, 2, 3])
+
+    def test_indexing_and_slicing(self):
+        looped = self._looped()
+        self.assertIsInstance(looped[0], ToyLayer)
+        self.assertIsInstance(looped[3], ToyLayer)
+        self.assertIsInstance(looped[-1], ToyLayer)
+        for index in (1, 2, -2):
+            with self.subTest(index=index):
+                site = looped[index]
+                self.assertIsInstance(site, LayerCallSite)
+                self.assertNotIsInstance(site, nn.Module)
+                self.assertIs(site.physical, looped.physical(index % 4))
+        sliced = looped[1:3]
+        self.assertIs(type(sliced), nn.ModuleList)
+        self.assertEqual([m.idx for m in sliced], [1, 2])
+
+    def test_call_site_attributes_are_the_physical_layers(self):
+        looped = self._looped()
+        site, layer = looped[2], looped.physical(2)
+        self.assertEqual(site.idx, 2)
+        self.assertIs(site.weight, layer.weight)
+        site.marker = "set through the call site"
+        self.assertEqual(layer.marker, "set through the call site")
+
+    def test_a_window_mixing_forward_signatures_raises(self):
+        class OtherLayer(nn.Module):
+            def forward(self, positions, hidden_states, forward_batch, extra=None):
+                return hidden_states
+
+        layers = self._layers()
+        layers[2] = OtherLayer()
+        with self.assertRaisesRegex(NotImplementedError, "signatures"):
+            build_layer_list(
+                layers,
+                loop=_loop(_config(start=1, end=3)),
+                num_hidden_layers=4,
+                start_layer=0,
+                end_layer=4,
+            )
+
+
+class TestPlanLocalWindows(CustomTestCase):
+    def test_windows_and_pp_handoff(self):
+        windows = TrainingFreeLoop(config=_config(mode="layer")).windows()
+        planned = plan_local_windows(
+            windows, num_hidden_layers=N_LAYERS, start_layer=0, end_layer=5
+        )
+        self.assertEqual(
+            [(w.start, w.end, w.hands_off_to_pp) for w in planned],
+            [(2, 3, False), (3, 4, False), (4, 5, True)],
+        )
+        (window,) = plan_local_windows(
+            [(2, 5)], num_hidden_layers=N_LAYERS, start_layer=0, end_layer=N_LAYERS
+        )
+        self.assertFalse(window.hands_off_to_pp)
 
     def test_window_past_the_last_layer(self):
         with self.assertRaisesRegex(ValueError, "past the last"):
-            build_loop_plan(_config(), 4, 0, 4)
+            plan_local_windows(
+                [(2, 5)], num_hidden_layers=4, start_layer=0, end_layer=4
+            )
 
-    def test_window_split_across_pp_ranks(self):
+    def test_window_across_pp_ranks(self):
         for start_layer, end_layer in ((0, 4), (3, N_LAYERS)):
             with self.subTest(rank=(start_layer, end_layer)):
                 with self.assertRaisesRegex(ValueError, "pipeline-parallel"):
-                    build_loop_plan(_config(), N_LAYERS, start_layer, end_layer)
+                    plan_local_windows(
+                        [(2, 5)],
+                        num_hidden_layers=N_LAYERS,
+                        start_layer=start_layer,
+                        end_layer=end_layer,
+                    )
 
-    def test_rank_without_the_window_has_no_plan(self):
-        self.assertIsNone(build_loop_plan(_config(), N_LAYERS, 5, N_LAYERS))
-        self.assertIsNone(build_loop_plan(_config(start=5, end=7), N_LAYERS, 0, 5))
+    def test_rank_without_the_window(self):
+        for windows, start_layer, end_layer in (
+            ([(2, 5)], 5, N_LAYERS),
+            ([(5, 7)], 0, 5),
+        ):
+            with self.subTest(windows=windows):
+                self.assertEqual(
+                    plan_local_windows(
+                        windows,
+                        num_hidden_layers=N_LAYERS,
+                        start_layer=start_layer,
+                        end_layer=end_layer,
+                    ),
+                    (),
+                )
 
-    def test_unsupported_runtime_configs(self):
-        cases = [
+    def test_placement_over_every_pp_rank(self):
+        # 7 layers on 2 ranks: [0, 3) and [3, 7).
+        check_loop_placement(_config(start=3, end=5), num_hidden_layers=7, pp_size=2)
+        check_loop_placement(_config(start=1, end=3), num_hidden_layers=7, pp_size=2)
+        with self.assertRaisesRegex(ValueError, "pipeline-parallel"):
+            check_loop_placement(
+                _config(start=2, end=5), num_hidden_layers=7, pp_size=2
+            )
+        with self.assertRaisesRegex(ValueError, "past the last"):
+            check_loop_placement(
+                _config(start=2, end=8), num_hidden_layers=7, pp_size=1
+            )
+
+
+class TestCallContract(CustomTestCase):
+    def test_listed_architectures(self):
+        self.assertEqual(
+            loopable_call_contract(["GptOssForCausalLM"]).per_layer_args,
+            ("capture_output",),
+        )
+        # Mellum reuses GptOssModel with its own decoder layer.
+        for architectures in (["MellumForCausalLM"], ["LlamaForCausalLM"], []):
+            with self.subTest(architectures=architectures):
+                with self.assertRaises(NotImplementedError):
+                    loopable_call_contract(architectures)
+
+
+def _model_config(architecture="GptOssForCausalLM", num_hidden_layers=24):
+    """The served model's configuration, as far as the loop reads it, handed
+    to ServerArgs in place of loading a checkpoint."""
+    return SimpleNamespace(
+        hf_config=SimpleNamespace(architectures=[architecture]),
+        num_hidden_layers=num_hidden_layers,
+    )
+
+
+class TestStartupValidation(CustomTestCase):
+    LOOP = '{"start":12,"end":15,"k":2,"anchor_beta":0.35}'
+
+    def _validate(self, model_config=None, **fields):
+        args = ServerArgs(model_path="dummy", **fields)
+        args._model_config = model_config or _model_config()
+        validate_training_free_loop(args)
+
+    def test_off_reads_no_model_config(self):
+        self._validate(model_config=SimpleNamespace())
+        # k=1 is the plain model, whatever the model.
+        self._validate(
+            model_config=SimpleNamespace(),
+            training_free_loop='{"start":1,"end":2,"k":1}',
+        )
+
+    def test_supported(self):
+        self._validate(training_free_loop=self.LOOP)
+        self._validate(
+            training_free_loop=self.LOOP,
+            enable_mixed_chunk=True,
+            chunked_prefill_size=-1,
+        )
+
+    def test_rejects_bad_configs_and_models(self):
+        for fields, model_config, message in (
+            (dict(training_free_loop='{"start":1}'), None, "end"),
+            (
+                dict(training_free_loop=self.LOOP),
+                _model_config("MellumForCausalLM"),
+                "MellumForCausalLM",
+            ),
+            (dict(training_free_loop='{"start":20,"end":26}'), None, "past the last"),
+            (
+                dict(training_free_loop='{"start":10,"end":14}', pp_size=2),
+                None,
+                "pipeline-parallel",
+            ),
+        ):
+            with (
+                self.subTest(fields=fields),
+                self.assertRaisesRegex((ValueError, NotImplementedError), message),
+            ):
+                self._validate(model_config=model_config, **fields)
+
+    def test_rejects_unsupported_features(self):
+        for fields, message in (
+            (dict(speculative_algorithm="EAGLE3"), "speculative decoding"),
+            (dict(attn_dp_size=2, tp_size=2), "DP attention"),
+            (dict(disaggregation_mode="prefill"), "PD disaggregation"),
             (dict(enable_two_batch_overlap=True), "--enable-two-batch-overlap"),
             (dict(cpu_offload_gb=1), "--cpu-offload-gb"),
             (dict(offload_group_size=2), "--offload-group-size"),
@@ -607,67 +877,54 @@ class TestBuildLoopPlan(CustomTestCase):
             ),
             (dict(enable_eplb=True), "--enable-eplb"),
             (dict(enable_torch_compile=True), "--enable-torch-compile"),
-            (dict(speculative_algorithm="EAGLE3"), "speculative decoding"),
-        ]
-        for fields, flag in cases:
-            with self.subTest(flag=flag), get_context().override_server_args(**fields):
-                with self.assertRaisesRegex(NotImplementedError, flag):
-                    build_loop_plan(_config(), N_LAYERS, 0, N_LAYERS)
+        ):
+            with (
+                self.subTest(message=message),
+                self.assertRaisesRegex(ValueError, message),
+            ):
+                self._validate(training_free_loop=self.LOOP, **fields)
 
     def test_layernorm_sp_rejects_a_window_at_the_stack_entry(self):
-        with get_context().override_server_args(enable_layernorm_sp=True):
-            with self.assertRaisesRegex(NotImplementedError, "layer 0"):
-                build_loop_plan(_config(start=0, end=2), N_LAYERS, 0, N_LAYERS)
-            self.assertIsNotNone(build_loop_plan(_config(), N_LAYERS, 0, N_LAYERS))
-
-    def test_mixed_chunk_without_chunked_prefill_is_fine(self):
-        with get_context().override_server_args(
-            enable_mixed_chunk=True, chunked_prefill_size=-1
-        ):
-            self.assertIsNotNone(build_loop_plan(_config(), N_LAYERS, 0, N_LAYERS))
-
-    def test_dp_attention(self):
-        with get_flags().dp.override(enabled=True):
-            self.assertTrue(is_dp_attention_enabled())
-            with self.assertRaisesRegex(NotImplementedError, "DP attention"):
-                build_loop_plan(_config(), N_LAYERS, 0, N_LAYERS)
+        with self.assertRaisesRegex(ValueError, "layer 0"):
+            self._validate(
+                training_free_loop='{"start":0,"end":2}', enable_layernorm_sp=True
+            )
+        self._validate(training_free_loop=self.LOOP, enable_layernorm_sp=True)
 
 
 class TestMakeLayers(CustomTestCase):
     def _layer_fn(self, idx, prefix):
-        return nn.Linear(2, 2)
+        return ToyLayer(idx, [])
 
-    def test_attaches_the_plan_and_keeps_parameter_names(self):
+    def test_loop_gives_a_looped_list_with_the_same_names(self):
         plain = make_layers(4, self._layer_fn, prefix="model.layers")
         looped = make_layers(
             4,
             self._layer_fn,
             prefix="model.layers",
-            loop_config=LoopConfig(start=1, end=3),
+            loop=_loop(LoopConfig(start=1, end=3)),
         )
-        self.assertIsNone(loop_plan_of(plain))
-        plan = loop_plan_of(looped)
-        self.assertEqual([w.layer_ids for w in plan.windows], [range(1, 3)])
+        self.assertIs(type(plain), nn.ModuleList)
+        self.assertIsInstance(looped, LoopedLayerList)
         self.assertEqual(list(looped.state_dict()), list(plain.state_dict()))
-        self.assertEqual([type(m) for m in looped], [nn.Linear] * 4)
 
     def test_validates_the_window(self):
         with self.assertRaisesRegex(ValueError, "past the last"):
-            make_layers(4, self._layer_fn, loop_config=LoopConfig(start=2, end=6))
+            make_layers(4, self._layer_fn, loop=_loop(LoopConfig(start=2, end=6)))
 
     def test_make_pp_layers_reads_the_server_flag(self):
-        for raw, windows in (
-            (None, None),
-            ('{"start":1,"end":3,"k":2}', [range(1, 3)]),
+        for raw, looped in (
+            (None, False),
+            ('{"start":1,"end":3,"k":1}', False),
+            ('{"start":1,"end":3,"k":2}', True),
         ):
             with (
                 self.subTest(raw=raw),
                 published_topology(training_free_loop=raw) as server_args,
             ):
-                server_args._model_config = _model_config("GptOssForCausalLM")
+                server_args._model_config = _model_config(num_hidden_layers=4)
                 layers, _, _ = make_pp_layers(4, self._layer_fn, prefix="m.layers")
-                plan = loop_plan_of(layers)
-                self.assertEqual(windows, plan and [w.layer_ids for w in plan.windows])
+                self.assertEqual(isinstance(layers, LoopedLayerList), looped)
 
 
 if __name__ == "__main__":
