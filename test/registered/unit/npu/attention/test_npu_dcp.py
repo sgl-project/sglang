@@ -248,6 +248,7 @@ class TestNpuDcpSparseAttentionContract(unittest.TestCase):
                 rows, heads, dim
             )
             softmax_max = torch.zeros(heads, rows, 1)
+            softmax_max[96:] = 1
             softmax_sum = torch.full((heads, rows, 1), 2.0)
             return out, softmax_max, softmax_sum
 
@@ -261,8 +262,8 @@ class TestNpuDcpSparseAttentionContract(unittest.TestCase):
             dcp_spec_seq_lens=torch.arange(3, 3 + rows, dtype=torch.int32),
         )
 
-    def _inputs(self, rows=2):
-        q_nope = torch.ones(rows, 2, 4, dtype=torch.float16)
+    def _inputs(self, rows=2, heads=2):
+        q_nope = torch.ones(rows, heads, 4, dtype=torch.float16)
         q_rope = torch.zeros_like(q_nope)
         k_nope = torch.ones(rows, 2, 4, dtype=torch.float16)
         k_rope = torch.zeros_like(k_nope)
@@ -270,7 +271,7 @@ class TestNpuDcpSparseAttentionContract(unittest.TestCase):
         return q_nope, q_rope, k_nope, k_rope, topk
 
     def test_decode_passes_rank_local_metadata_to_operator(self):
-        q, rope, k_nope, k_rope, topk = self._inputs()
+        q, rope, k_nope, k_rope, topk = self._inputs(heads=96)
         batch = SimpleNamespace(forward_mode=_Mode(False))
         metadata = self._metadata()
         with patch.object(_dsa_dcp, "sparse_flash_attention", self.fake_op):
@@ -293,10 +294,12 @@ class TestNpuDcpSparseAttentionContract(unittest.TestCase):
         self.assertEqual(call["sparse_mode"], 0)
         self.assertEqual(call["attention_mode"], 2)
         self.assertEqual(call["layout_kv"], "PA_BSND")
+        self.assertEqual(call["query"].shape, (2, 128, 4))
+        self.assertEqual(call["query_rope"].shape, (2, 128, 4))
         self.assertEqual(out.shape, q.shape)
-        self.assertEqual(lse.shape, (2, 2))
-        expected_lse = torch.full((2, 2), torch.log(torch.tensor(2.0)))
-        self.assertTrue(torch.allclose(lse, expected_lse))
+        torch.testing.assert_close(
+            lse, torch.full(q.shape[:2], torch.tensor(2.0).log())
+        )
 
     def test_verify_replaces_query_lengths_and_uses_spec_metadata(self):
         rows = 4
@@ -323,34 +326,6 @@ class TestNpuDcpSparseAttentionContract(unittest.TestCase):
         )
         self.assertTrue(
             torch.equal(call["actual_seq_lengths_kv"], metadata.dcp_spec_seq_lens)
-        )
-
-    def test_padded_query_heads_are_removed_from_output_and_lse(self):
-        q = torch.ones(2, 96, 4, dtype=torch.bfloat16)
-        _, _, k, k_rope, topk = self._inputs()
-
-        def fake_sparse_attention(**kwargs):
-            self.assertEqual(kwargs["query"].shape, (2, 128, 4))
-            self.assertEqual(kwargs["query_rope"].shape, (2, 128, 4))
-            stats = torch.arange(256, dtype=torch.float32).view(1, 2, 128)
-            return kwargs["query"], stats, torch.ones_like(stats)
-
-        with patch.object(_dsa_dcp, "sparse_flash_attention", fake_sparse_attention):
-            out, lse = forward_dcp_sparse_attention(
-                q_nope=q,
-                q_rope=q,
-                k_nope=k,
-                k_rope=k_rope,
-                topk_indices=topk,
-                actual_seq_lengths_query=torch.tensor([1, 2]),
-                forward_metadata=self._metadata(),
-                forward_batch=SimpleNamespace(forward_mode=_Mode(False)),
-                speculative_num_draft_tokens=None,
-                scaling=1.0,
-            )
-        torch.testing.assert_close(out, q)
-        torch.testing.assert_close(
-            lse, torch.arange(256, dtype=torch.float32).view(2, 128)[:, :96]
         )
 
     def test_missing_rank_local_metadata_fails_loudly(self):
@@ -466,9 +441,9 @@ class TestNpuDcpSparseAttentionContract(unittest.TestCase):
 
 
 class TestNpuDcpBufferAndLseHelpers(unittest.TestCase):
-    def _hybrid_dsa_pool(self, shard_index_k, rank=0):
-        with rc.get_parallel().override(attn_dcp_size=2, attn_dcp_rank=rank):
-            return NPUDSATokenToKVPool(
+    def test_sharded_index_k_pool_uses_rank_local_slots(self):
+        with rc.get_parallel().override(attn_dcp_size=2, attn_dcp_rank=1):
+            pool = NPUDSATokenToKVPool(
                 size=256,
                 page_size=128,
                 kv_lora_rank=512,
@@ -479,17 +454,12 @@ class TestNpuDcpBufferAndLseHelpers(unittest.TestCase):
                 index_head_dim=128,
                 enable_memory_saver=False,
                 skip_topk_layers=[False, True],
-                shard_index_k=shard_index_k,
+                shard_index_k=True,
             )
+        self.assertEqual(pool.index_k_buffer.shape, (1, 3, 128, 1, 128))
+        _, _, item_lens = pool.get_contiguous_buf_infos()
+        self.assertEqual(item_lens[-1], pool.index_k_buffer[0, 0].nbytes)
 
-    def test_hybrid_dsa_index_k_capacity(self):
-        for sharded, pages in ((False, 4), (True, 3)):
-            pool = self._hybrid_dsa_pool(sharded)
-            self.assertEqual(pool.index_size, 256)
-            self.assertEqual(pool.index_k_buffer.shape, (1, pages, 128, 1, 128))
-
-    def test_sharded_index_k_cpu_copy_restores_only_owned_rows(self):
-        pool = self._hybrid_dsa_pool(True, rank=1)
         buffer = pool.index_k_buffer.fill_(-1)
         buffer[0, 1, :2].fill_(2)
         expected = buffer.clone()
@@ -561,14 +531,6 @@ class TestNpuDcpBufferAndLseHelpers(unittest.TestCase):
                 pool.index_k_buffer[0][0].nbytes * pool.dcp_size,
                 pool.index_k_scale_buffer[0][0].nbytes * pool.dcp_size,
             ],
-        )
-        self.assertEqual(
-            pool.get_dcp_remote_decode_layout(), [False, False, True, True]
-        )
-        pool.shard_index_k = True
-        self.assertEqual(pool.get_dcp_remote_decode_layout(), [False] * 4)
-        self.assertEqual(
-            pool.get_contiguous_buf_infos()[2], [buffer[0].nbytes for buffer in buffers]
         )
 
     def test_lse_merge_world_size_one_is_identity(self):

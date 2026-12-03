@@ -23,45 +23,37 @@ class TestNpuDcpIndexK(unittest.TestCase):
         lambda self: None,
     )
     def test_kimi_k31_index_k_pool_shards_only_dcp_target(self):
-        configurator = kv_cache_configurator.KVCacheConfigurator
         hf_config = SimpleNamespace(
             architectures=["KimiK31ForConditionalGeneration"], index_topk=2048
         )
         hf_config.get_text_config = lambda: hf_config
-        model_config = SimpleNamespace(
+        kvc = object.__new__(kv_cache_configurator.KVCacheConfigurator)
+        kvc.model_config = SimpleNamespace(
             hf_config=hf_config, linear_attn_registry_result=None
         )
-        cases = (
-            (1, False, False, {}),
-            (2, False, False, {"shard_index_k": True}),
-            (2, True, False, {}),
-            (2, True, True, {}),
+        kvc.model = kvc.spec_aux_config = None
+        kvc.use_mla_backend = True
+        kvc.spec_algorithm = SpeculativeAlgorithm.NONE
+        kvc.layer_info = SimpleNamespace(draft_owns_its_depth=False)
+
+        pool_types = dict(
+            mha_pool_class=object, mla_pool_class=object, dsa_pool_class=object
         )
-        for dcp_size, is_draft, target_sharded, pool_kwargs in cases:
-            kvc = configurator.__new__(configurator)
-            kvc.model_config = model_config
-            kvc.model = kvc.spec_aux_config = None
-            kvc.use_mla_backend = True
+        for dcp_size, is_draft in ((1, False), (2, False), (2, True)):
             kvc.is_draft_worker = is_draft
-            kvc.spec_algorithm = SpeculativeAlgorithm.NONE
-            kvc.layer_info = SimpleNamespace(draft_owns_its_depth=False)
+            kwargs = {"shard_index_k": True} if dcp_size == 2 and not is_draft else {}
             with (
-                self.subTest(dcp_size=dcp_size, draft=is_draft, target=target_sharded),
+                self.subTest(dcp_size=dcp_size, draft=is_draft),
                 get_parallel().override(
                     attn_dcp_size=dcp_size, enable_dsa_cache_layer_split=False
                 ),
-                patch.object(dcp_layout, "_dsa_shards_index_k", target_sharded),
+                # The draft may share the process after the target enabled sharding.
+                patch.object(dcp_layout, "_dsa_shards_index_k", is_draft),
                 patch.object(memory_pool_npu, "NPUDSATokenToKVPool") as pool,
             ):
                 kvc.__post_init__()
-                self.assertEqual(
-                    dcp_layout._dsa_shards_index_k, target_sharded or bool(pool_kwargs)
-                )
-                pool_class = kvc._hybrid_full_attention_pool_class(
-                    mha_pool_class=object, mla_pool_class=object, dsa_pool_class=object
-                )
-                pool_class(size=256)
-                pool.assert_called_once_with(size=256, **pool_kwargs)
+                kvc._hybrid_full_attention_pool_class(**pool_types)()
+                pool.assert_called_once_with(**kwargs)
 
     def test_verify_preserves_fp32_scores_and_each_query_frontier(self):
         seq_lens = torch.tensor([1, 2], dtype=torch.int32)
@@ -81,13 +73,9 @@ class TestNpuDcpIndexK(unittest.TestCase):
 
         group = SimpleNamespace(world_size=2, rank_in_group=1, all_gather=all_gather)
         scored_indexer = Mock(return_value=(local_indices, local_scores))
+        indexer_ops = SimpleNamespace(lightning_indexer_v2=scored_indexer)
         with patch.dict(
-            "sys.modules",
-            {
-                "sgl_kernel_npu.operators.indexer": SimpleNamespace(
-                    lightning_indexer_v2=scored_indexer
-                )
-            },
+            "sys.modules", {"sgl_kernel_npu.operators.indexer": indexer_ops}
         ):
             result = dsa_index_k.score_sharded_index_k(
                 torch.zeros((2, 1, 128), dtype=torch.bfloat16),

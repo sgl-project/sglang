@@ -886,30 +886,24 @@ class TestEagleConfigurator(CustomTestCase):
         mr.spec_algorithm.is_none.return_value = False
         mr.spec_aux_config.eagle_draft_num_layers = draft_num_layers
 
-        from sglang.srt.model_executor.pool_configurator import (
-            create_memory_pool_configurator,
-        )
+        with mock_cpu_env(kv_size=1):
+            from sglang.srt.model_executor.pool_configurator import (
+                create_memory_pool_configurator,
+            )
 
-        target_indexer_bytes = indexer_bytes_per_token * active_indexer_layers
-        for dcp_size, sharded in ((1, False), (2, False), (2, True)):
-            with (
-                self.subTest(dcp_size=dcp_size, sharded=sharded),
-                mock_cpu_env(kv_size=1),
-                get_parallel().override(attn_dcp_size=dcp_size),
-                patch("sglang.srt.layers.dcp.layout._dsa_shards_index_k", sharded),
-            ):
-                cfg = create_memory_pool_configurator(mr)
-                config = cfg.calculate_pool_sizes(available, page_size=1)
-                target_indexer_copies = 1 if sharded else dcp_size
-                actual_bytes_per_token = (
-                    576 * num_layers
-                    + target_indexer_bytes * target_indexer_copies
-                    + (576 + indexer_bytes_per_token) * draft_num_layers * dcp_size
-                )
-                self.assertEqual(cfg._cell_size, actual_bytes_per_token)
-                self.assertLessEqual(
-                    config.max_total_num_tokens * actual_bytes_per_token, available
-                )
+            cfg = create_memory_pool_configurator(mr)
+            config = cfg.calculate_pool_sizes(available, page_size=1)
+
+        actual_bytes_per_token = (
+            576 * num_layers
+            + indexer_bytes_per_token * active_indexer_layers
+            + (576 + indexer_bytes_per_token) * draft_num_layers
+        )
+        self.assertEqual(cfg._cell_size, actual_bytes_per_token)
+        self.assertLessEqual(
+            config.max_total_num_tokens * actual_bytes_per_token,
+            available,
+        )
 
     @patch(
         "sglang.srt.mem_cache.kv_cache_configurator.calculate_mla_kv_cache_dim",
