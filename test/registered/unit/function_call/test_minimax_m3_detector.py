@@ -790,5 +790,129 @@ class TestMinimaxM3WithoutTools(CustomTestCase):
         self.assertEqual(parser.parse_non_stream(text), (text, []))
 
 
+class TestMinimaxM3OptionalAndWhitespace(CustomTestCase):
+    """Optional[X] parameters, as Pydantic emits them, and string values
+    ending in whitespace parse the same whole and streamed."""
+
+    def setUp(self):
+        def optional(schema):
+            return {"anyOf": [schema, {"type": "null"}]}
+
+        self.tools = [
+            Tool(
+                type="function",
+                function=Function(
+                    name="write_file",
+                    description="Write a file",
+                    parameters={
+                        "type": "object",
+                        "properties": {
+                            "content": {"type": "string"},
+                            "limit": optional({"type": "integer"}),
+                            "ratio": optional({"type": "number"}),
+                            "ids": optional(
+                                {"type": "array", "items": {"type": "integer"}}
+                            ),
+                            "owner": optional(
+                                {
+                                    "type": "object",
+                                    "properties": {
+                                        "uid": {"type": "integer"},
+                                        "name": {"type": "string"},
+                                    },
+                                }
+                            ),
+                            "label": optional({"type": "string"}),
+                            "either": {
+                                "anyOf": [{"type": "string"}, {"type": "boolean"}]
+                            },
+                        },
+                    },
+                ),
+            )
+        ]
+
+    def _assert_whole_and_streamed(self, segments, expected):
+        calls, _ = _parse_segments(segments, self.tools)
+        self.assertEqual(calls[0]["args"], expected)
+        self.assertEqual(_stream_segments(segments, self.tools), calls)
+        wire = _wire(*segments)
+        for size in (1, 5):
+            detector = MinimaxM3Detector()
+            streamed = []
+            for i in range(0, len(wire), size):
+                streamed += detector.parse_streaming_increment(
+                    wire[i : i + size], self.tools
+                ).calls
+            with self.subTest(chunk_size=size):
+                params = _collect_streamed_tool_calls(streamed)[0]["parameters"]
+                self.assertEqual(json.loads(params), expected)
+
+    def test_optional_values_follow_their_type(self):
+        segments = (
+            "<tool_call>",
+            '<invoke name="write_file">',
+            "<limit>5",
+            "</limit>",
+            "<ratio>0.25",
+            "</ratio>",
+            "<ids>",
+            "<item>1",
+            "</item>",
+            "<item>2",
+            "</item>",
+            "</ids>",
+            "<owner>",
+            "<uid>7",
+            "</uid>",
+            "<name>Ann",
+            "</name>",
+            "</owner>",
+            "<label>v2",
+            "</label>",
+            "</invoke>",
+            "</tool_call>",
+        )
+        self._assert_whole_and_streamed(
+            segments,
+            {
+                "limit": 5,
+                "ratio": 0.25,
+                "ids": [1, 2],
+                "owner": {"uid": 7, "name": "Ann"},
+                "label": "v2",
+            },
+        )
+
+    def test_union_of_several_types_is_unchanged(self):
+        segments = (
+            "<tool_call>",
+            '<invoke name="write_file">',
+            "<either>true",
+            "</either>",
+            "</invoke>",
+            "</tool_call>",
+        )
+        self._assert_whole_and_streamed(segments, {"either": True})
+
+    def test_string_keeps_trailing_whitespace(self):
+        content = "def f():\n    return 1\n"
+        segments = (
+            "<tool_call>",
+            '<invoke name="write_file">',
+            "<content>" + content,
+            "</content>",
+            "<owner>",
+            "<name>Ann \n",
+            "</name>",
+            "</owner>",
+            "</invoke>",
+            "</tool_call>",
+        )
+        self._assert_whole_and_streamed(
+            segments, {"content": content, "owner": {"name": "Ann \n"}}
+        )
+
+
 if __name__ == "__main__":
     unittest.main()

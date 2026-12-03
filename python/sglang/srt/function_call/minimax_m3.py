@@ -426,6 +426,7 @@ class MinimaxM3Detector(BaseFormatDetector):
         self, array_schema: Dict[str, Any], array_value: Any
     ) -> Optional[Dict]:
         item_index = len(array_value) if isinstance(array_value, list) else 0
+        array_schema = self._array_branch(array_schema)
 
         prefix_items = array_schema.get("prefixItems")
         if isinstance(prefix_items, list) and item_index < len(prefix_items):
@@ -450,12 +451,41 @@ class MinimaxM3Detector(BaseFormatDetector):
         if not isinstance(schema, dict):
             return []
 
+        types: List[str] = []
         schema_type = schema.get("type")
         if isinstance(schema_type, str):
-            return [schema_type.lower()]
-        if isinstance(schema_type, list):
-            return [t.lower() for t in schema_type if isinstance(t, str)]
-        return []
+            types.append(schema_type.lower())
+        elif isinstance(schema_type, list):
+            types.extend(t.lower() for t in schema_type if isinstance(t, str))
+
+        # Optional[X] arrives as {"anyOf": [{"type": X}, {"type": "null"}]}.
+        # Unions of several non-null types stay ambiguous and are not resolved.
+        for keyword in ("anyOf", "oneOf", "allOf"):
+            branches = schema.get(keyword)
+            if not isinstance(branches, list):
+                continue
+            branch_types: List[str] = []
+            for branch in branches:
+                for t in self._schema_types(branch):
+                    if t not in branch_types:
+                        branch_types.append(t)
+            if len(set(branch_types) - {"null"}) == 1:
+                types.extend(t for t in branch_types if t not in types)
+        return types
+
+    def _array_branch(self, schema: Dict[str, Any]) -> Dict[str, Any]:
+        """The schema that declares the array's items, looking through unions."""
+        if any(k in schema for k in ("items", "prefixItems", "additionalItems")):
+            return schema
+        for keyword in ("anyOf", "oneOf", "allOf"):
+            branches = schema.get(keyword)
+            if isinstance(branches, list):
+                for branch in branches:
+                    if isinstance(branch, dict) and self._schema_has_type(
+                        branch, ("array",)
+                    ):
+                        return self._array_branch(branch)
+        return schema
 
     def _schema_has_type(self, schema: Any, schema_types: Tuple[str, ...]) -> bool:
         return any(t in self._schema_types(schema) for t in schema_types)
@@ -545,8 +575,8 @@ class MinimaxM3Detector(BaseFormatDetector):
             }
         ]
 
-        for chunk in body.split(MINIMAX_NS_TOKEN):
-            chunk = chunk.strip()
+        for raw_chunk in body.split(MINIMAX_NS_TOKEN):
+            chunk = raw_chunk.strip()
             if not chunk:
                 continue
 
@@ -574,6 +604,12 @@ class MinimaxM3Detector(BaseFormatDetector):
                 child_schema = self._get_child_schema(
                     parent_frame["schema"], tag, parent_frame["value"]
                 )
+                if (
+                    self._is_scalar_schema(child_schema)
+                    and self._schema_has_type(child_schema, tuple(STRING_TYPES))
+                ) or (text and self._is_untyped_schema(child_schema)):
+                    # A string keeps trailing spaces and newlines, as when streamed.
+                    text = raw_chunk[raw_chunk.index(">") + 1 :]
 
                 if text or self._is_scalar_schema(child_schema):
                     value = self._convert_leaf_value(text, child_schema)
