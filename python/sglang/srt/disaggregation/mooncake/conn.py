@@ -1728,11 +1728,7 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
         )
         skip_target = False
         if slice_draft:
-            if (
-                dst_tp_rank is None
-                or dst_kv_item_len is None
-                or not dst_kv_item_lens
-            ):
+            if dst_tp_rank is None or dst_kv_item_len is None or not dst_kv_item_lens:
                 logger.error("Hybrid draft TP slicing requires destination layout")
                 return -1
             draft_total_kv_heads = self.kv_args.draft_total_kv_head_num

@@ -204,13 +204,20 @@ class TestHybridDraftHeterogeneousTp(CustomTestCase):
                     )
                     peer = SimpleNamespace(dst_attn_tp_size=dst_tp)
                     skip_kv, skip_state = (
-                        MooncakeKVManager._get_dsa_cache_transfer_skip_flags(manager, peer)
+                        MooncakeKVManager._get_dsa_cache_transfer_skip_flags(
+                            manager, peer
+                        )
                     )
                     self.assertFalse(skip_kv)
                     self.assertFalse(skip_state)
-                    with concurrent.futures.ThreadPoolExecutor(max_workers=1) as executor:
+                    with concurrent.futures.ThreadPoolExecutor(
+                        max_workers=1
+                    ) as executor:
                         kwargs = _decode_tp8_rank2_kwargs(executor)
-                        kwargs.update(dst_attn_tp_size=dst_tp, dst_tp_rank=rank // ranks_per_decode)
+                        kwargs.update(
+                            dst_attn_tp_size=dst_tp,
+                            dst_tp_rank=rank // ranks_per_decode,
+                        )
                         rc = MooncakeKVManager.send_kvcache(
                             manager,
                             **kwargs,
@@ -222,7 +229,9 @@ class TestHybridDraftHeterogeneousTp(CustomTestCase):
                     expected = expected + [
                         (
                             src + src_page_bytes + token * copy_bytes,
-                            dst + 3 * dst_page_bytes + token * dst_page_bytes // 2
+                            dst
+                            + 3 * dst_page_bytes
+                            + token * dst_page_bytes // 2
                             + (rank % ranks_per_decode) * copy_bytes,
                             copy_bytes,
                         )
