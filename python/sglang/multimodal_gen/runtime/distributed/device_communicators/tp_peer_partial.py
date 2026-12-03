@@ -31,12 +31,28 @@ from sglang.multimodal_gen.runtime.platforms import current_platform
 logger = logging.getLogger(__name__)
 
 
-def _open_peer(t: torch.Tensor, group, rank: int) -> torch.Tensor:
-    """The peer's `t`, opened in this rank's device context."""
+def _open_peer(t: torch.Tensor | None, group, rank: int) -> torch.Tensor:
+    """The peer's `t`, opened in this rank's device context.
+
+    The handle exchange runs even when this rank has nothing to export, and a
+    local error is raised only after it: a rank that left early would pair its
+    next collective with the peer's exchange.
+    """
     from torch.multiprocessing.reductions import reduce_tensor
 
+    handle, error = None, None
+    try:
+        if t is None:
+            raise _Unsupported("this rank has no buffer to export")
+        handle = reduce_tensor(t)
+    except Exception as e:
+        error = e
     handles: list = [None, None]
-    dist.all_gather_object(handles, reduce_tensor(t), group=group)
+    dist.all_gather_object(handles, handle, group=group)
+    if error is not None:
+        raise error
+    if handles[1 - rank] is None:
+        raise _Unsupported("the peer rank could not export its buffer")
     fn, args = handles[1 - rank]
     dev = torch.cuda.current_device()
     args = list(args)
@@ -66,14 +82,29 @@ def _peer_signal_delivered(memops, group, rank: int) -> bool:
     """
     import time
 
-    probe = ipc_shareable_zeros(1, dtype=torch.int32)
-    peer_probe = _open_peer(probe, group, rank)
-    torch.cuda.synchronize()
-    stream = torch.cuda.Stream()
-    memops.write(stream, peer_probe, _PEER_SIGNAL_PROBE_VALUE)
-    deadline = time.monotonic() + _PEER_SIGNAL_TIMEOUT_S
+    # A rank that fails locally still runs every collective below and votes
+    # False: leaving early would pair its next all-reduce with the peer's vote
+    # and strand the peer at the barrier.
+    probe = peer_probe = None
+    local_error = None
+    try:
+        probe = ipc_shareable_zeros(1, dtype=torch.int32)
+    except Exception as e:
+        local_error = e
+    try:
+        peer_probe = _open_peer(probe, group, rank)
+    except Exception as e:
+        local_error = local_error or e
+    if local_error is None:
+        try:
+            torch.cuda.synchronize()
+            stream = torch.cuda.Stream()
+            memops.write(stream, peer_probe, _PEER_SIGNAL_PROBE_VALUE)
+        except Exception as e:
+            local_error = e
     delivered = False
-    while time.monotonic() < deadline:
+    deadline = time.monotonic() + _PEER_SIGNAL_TIMEOUT_S
+    while local_error is None and time.monotonic() < deadline:
         if probe.item() == _PEER_SIGNAL_PROBE_VALUE:
             delivered = True
             break
@@ -85,6 +116,8 @@ def _peer_signal_delivered(memops, group, rank: int) -> bool:
     torch.cuda.synchronize()
     dist.barrier(group=group)
     del peer_probe, probe
+    if local_error is not None:
+        raise local_error
     return bool(agreed.item())
 
 
