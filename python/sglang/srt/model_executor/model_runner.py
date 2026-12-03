@@ -1809,6 +1809,7 @@ class ModelRunner:
             )
         )
 
+    @_in_model_scope
     def _get_attention_backend(self, init_new_workspace: bool = False):
         return get_attention_backend(
             model_runner=self, init_new_workspace=init_new_workspace

@@ -92,6 +92,26 @@ class TestModelExecutionConfigs(CustomTestCase):
             self.assertIs(bound_linear_attn_backends(), self.target_choice)
         self.assertIsNone(get_model().linear_attn_backends)
 
+    def test_rebuilt_backend_selects_its_role_after_init_scope_exits(self):
+        # Adaptive speculation and UNO rebuild a runner's attention backend
+        # after its init_attention_backends() scope has exited.
+        def build(model_runner, init_new_workspace):
+            return bound_linear_attn_backends()
+
+        with patch(
+            "sglang.srt.model_executor.model_runner.get_attention_backend",
+            side_effect=build,
+        ):
+            for runner, choice in (
+                (_runner(is_draft_worker=False), self.target_choice),
+                (_runner(is_draft_worker=True), self.draft_choice),
+            ):
+                self.assertIsNone(get_model().linear_attn_backends)
+                self.assertIs(
+                    runner._get_attention_backend(init_new_workspace=True), choice
+                )
+                self.assertIsNone(get_model().linear_attn_backends)
+
     def test_scope_restores_on_exception(self):
         draft = _runner(is_draft_worker=True)
         with self.assertRaisesRegex(RuntimeError, "draft build failed"):
