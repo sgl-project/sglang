@@ -178,6 +178,12 @@ foundry = [
   "foundry-core>=0.1.0rc5,<0.2 ; sys_platform == 'linux' and platform_machine == 'x86_64'",
 ]
 
+# Incremental radix tree of the waiting queue (Rust) behind
+# --schedule-policy peek-lpm. Only needed when that policy is selected.
+peek = [
+  "peek>=0.1.0",
+]
+
 test = [
   "accelerate",
   "addict",

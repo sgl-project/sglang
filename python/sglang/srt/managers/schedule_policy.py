@@ -8,6 +8,7 @@ from sglang.srt.layers.cp.base import get_cp_strategy, is_cp_sharded_padded
 from sglang.srt.layers.cp.utils import (
     get_cp_sharded_padded_allocation_tokens,
 )
+from sglang.srt.managers.pending_tree import PendingQueueTree
 from sglang.srt.managers.prefill_delayer import PrefillDelayerSinglePassExecutor
 from sglang.srt.managers.shortest_prefill_load import ShortestPrefillLoadScaling
 from sglang.srt.runtime_context import (
@@ -197,6 +198,12 @@ class CacheAwarePolicy(Enum):
     HRRN = "hrrn"  # highest response ratio next, token-based aging
     SHORTEST_PREFILL_FIRST = "shortest-prefill-first"
     UNIBOOST = "uniboost"  # tail-aware admission boosting (UniBoost)
+    # LPM's order, kept with an incremental radix tree of the waiting queue
+    PEEK_LPM = "peek-lpm"
+
+
+# Policies that rank by longest prefix match (and share LPM's bounded window).
+_LPM_POLICIES = (CacheAwarePolicy.LPM, CacheAwarePolicy.PEEK_LPM)
 
 
 class CacheAgnosticPolicy(Enum):
@@ -266,6 +273,11 @@ class SchedulePolicy:
         # It is used to find the matching prefix for in-batch prefix caching.
         self.waiting_queue_radix_tree = RadixCache.create_simulated()
 
+        # peek-lpm: the waiting queue as an incrementally-maintained radix tree.
+        self.pending_tree: Optional[PendingQueueTree] = None
+        if self.policy == CacheAwarePolicy.PEEK_LPM:
+            self.pending_tree = PendingQueueTree()
+
         # UniBoost state; inert unless the schedule policy is "uniboost".
         self.uniboost_gamma = uniboost_gamma
         self.uniboost_alpha_s_per_token = (
@@ -290,10 +302,12 @@ class SchedulePolicy:
     ) -> List[Req]:
         """The waiting requests in the order the policy admits them."""
         waiting_queue = list(waiting)
+        if self.pending_tree is not None:
+            self.pending_tree.sync(waiting_queue)
         if self._bounded_active or (
             len(waiting_queue) > WAITING_QUEUE_PREFIX_MATCH_MAX
             and self._bounded_lpm_enabled
-            and self.policy == CacheAwarePolicy.LPM
+            and self.policy in _LPM_POLICIES
         ):
             was_active = self._bounded_active
             if was_active:
@@ -375,7 +389,7 @@ class SchedulePolicy:
             temporary_deprioritized = self._compute_prefix_matches(
                 waiting_queue, policy
             )
-            if policy == CacheAwarePolicy.LPM:
+            if policy in _LPM_POLICIES:
                 SchedulePolicy._sort_by_longest_prefix(
                     waiting_queue, temporary_deprioritized
                 )
@@ -549,6 +563,7 @@ class SchedulePolicy:
             self.policy
             in (
                 CacheAwarePolicy.LPM,
+                CacheAwarePolicy.PEEK_LPM,
                 CacheAwarePolicy.HRRN,
             )
             and len(waiting_queue) > WAITING_QUEUE_PREFIX_MATCH_MAX
