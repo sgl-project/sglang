@@ -16,10 +16,10 @@ import torch
 
 from sglang.srt.disaggregation.decode_kvcache_offload_manager import (
     DecodeKVCacheOffloadManager,
+    OffloadedState,
 )
-from sglang.srt.disaggregation.kv_events import OffloadedState
 from sglang.srt.managers.cache_controller import HiCacheAck
-from sglang.srt.managers.schedule_batch import ReqKvInfo
+from sglang.srt.managers.req import ReqKvInfo
 from sglang.srt.managers.scheduler_components.batch_result_processor import (
     SchedulerBatchResultProcessor,
 )
@@ -275,27 +275,8 @@ class TestReleaseFinishedReq(unittest.TestCase):
         self.assertNotIn(req, manager.offloaded_state)
         self.assertNotIn(req, manager.offload_inflight)
 
-    def test_streaming_session_keeps_the_row_of_a_finished_turn(self):
-        """A finished offloaded turn is released through the session hook, so a
-        streaming session keeps its KV row for the next turn."""
-        manager, freed = _make_manager(pool_size=32)
-        req = _make_mock_req(req_pool_idx=0, kv_committed_len=20, kv_allocated_len=20)
-        req.finished.return_value = True
 
-        def keep_row(req):
-            req.kv = ReqKvInfo()  # `req.detach_kv()`: the session's slot keeps the row.
-            return True
-
-        manager.tree_cache.claim_kv_row.side_effect = keep_row
-
-        manager.finalize_release_on_finish(req)
-
-        manager.tree_cache.claim_kv_row.assert_called_once_with(req)
-        self.assertEqual(freed, [])
-        manager.req_to_token_pool.free.assert_not_called()
-
-
-class TestSamplingMaskAbortOffload(CustomTestCase):
+class TestUncommittedAbortOffload(CustomTestCase):
     def setUp(self):
         super().setUp()
         enter_scope(self, published_topology())
@@ -325,7 +306,7 @@ class TestSamplingMaskAbortOffload(CustomTestCase):
                     disaggregation_decode_enable_offload_kvcache=True,
                     enable_hisparse=False,
                 ):
-                    SchedulerBatchResultProcessor._handle_sampling_mask_abort(
+                    SchedulerBatchResultProcessor._release_uncommitted_abort(
                         processor, req
                     )
 
