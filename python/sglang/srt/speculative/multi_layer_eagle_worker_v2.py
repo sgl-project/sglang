@@ -162,7 +162,9 @@ class MultiLayerEagleDraftWorker(EagleDraftWorkerBase):
             DraftParallelSpec(tp_execution=DraftTPExecution.TARGET_LAYOUT)
         )
 
-        # Load draft model weights only.
+        # Load draft model weights only, with the draft's MoE runner: every
+        # later draft phase runs with it too. The draft keeps the target's
+        # all-to-all backend.
         with (
             draft_tp_context(self.parallel_layout),
             draft_pp_context(),
@@ -1181,12 +1183,15 @@ class MultiLayerEagleWorkerV2(BaseSpecWorker):
 
             # Chain-style MTP needs FULL to get all-token hidden states;
             # non-chain only needs LAST (the target model's hidden states).
-            batch_output.next_draft_input = self.draft_worker._draft_extend_for_prefill(
-                batch,
-                batch_output.logits_output.hidden_states,
-                batch_output.next_token_ids,
-                iteration_ids=iteration_ids,
-            )
+            with speculative_moe_backend_context():
+                batch_output.next_draft_input = (
+                    self.draft_worker._draft_extend_for_prefill(
+                        batch,
+                        batch_output.logits_output.hidden_states,
+                        batch_output.next_token_ids,
+                        iteration_ids=iteration_ids,
+                    )
+                )
             return batch_output
         else:
             if batch.spec_info is None:
@@ -1205,20 +1210,22 @@ class MultiLayerEagleWorkerV2(BaseSpecWorker):
                     topk=self.topk * self.speculative_num_steps,
                     capture_hidden_mode=capture_mode,
                 )
-            verify_input: EagleVerifyInput = self.draft_worker.draft(batch)
-            assert verify_input.is_verify_input()
-            batch.spec_info = verify_input
-            staged = self.draft_worker._draft_extend_plan_for_decode(batch)
+            with speculative_moe_backend_context():
+                verify_input: EagleVerifyInput = self.draft_worker.draft(batch)
+                assert verify_input.is_verify_input()
+                batch.spec_info = verify_input
+                staged = self.draft_worker._draft_extend_plan_for_decode(batch)
             batch_output = self.verify(batch)
             # Publish before draft_extend so the fence is at verify-end.
             if on_publish is not None:
                 on_publish(batch_output.new_seq_lens)
-            self.draft_worker._draft_extend_for_decode(
-                batch,
-                batch_output,
-                staged=staged,
-                iteration_ids=verify_input.iteration_ids,
-            )
+            with speculative_moe_backend_context():
+                self.draft_worker._draft_extend_for_decode(
+                    batch,
+                    batch_output,
+                    staged=staged,
+                    iteration_ids=verify_input.iteration_ids,
+                )
             return batch_output
 
     def verify(self, batch: ScheduleBatch):
