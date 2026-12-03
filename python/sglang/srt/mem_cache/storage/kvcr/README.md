@@ -1,5 +1,8 @@
 # KVCR HiCacheStorage backend
 
+For the KVCR backend of the unified cache external linker, see
+[README-linker.md](README-linker.md).
+
 This optional backend uses KVCR's indexed-region public API and NIXL/UCX
 transport. KVCR is not an SGLang dependency: install KVCR 0.2.0 or later from
 PyPI. An older KVCR (0.1.x) is rejected at startup. Selecting another HiCache

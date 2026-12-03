@@ -1,183 +1,172 @@
 # KVCR direct linker
 
-The KVCR linker transfers registered GPU KV pages directly to and from KVCR's
-local DRAM or a hinted remote KVCR peer. It uses `deposit`, `query`, and `deliver`,
-with at most four layer deliveries outstanding. Its owner thread continuously
-polls KVCR, including while idle, so peer requests and transfer lifecycle events
-keep progressing. Framework source pinning is disabled; peers can retrieve
-completed deposits in KVCR-owned DRAM.
+The KVCR linker is a backend of the unified cache external linker. It moves KV
+pages between registered GPU slots, KVCR's DRAM on the same worker, and the DRAM
+of a peer worker, over NIXL. Restores run layer by layer: each layer's pages are
+delivered while the forward runs the earlier layers.
 
-For SWA/state layouts, ranks confirm a shared prefix boundary by fetching its
-trailing window into KVCR DRAM with the complete expected layout. Those claims
-remain held through GPU loading. A missing window retries a shorter shared
-boundary; sparse state can require several probes. Full-prefix KV still uses
-direct delivery, and layouts without trailing state skip this confirmation.
+- **Offload.** Pages are deposited into local KVCR DRAM after the forward that
+  wrote them.
+- **Local restore.** A prefix found in local DRAM is delivered back into the
+  slots the scheduler allocated.
+- **Peer restore.** A request can carry a `kv.fetch` hint naming a source
+  worker. Pages that the source holds are written from its DRAM straight into
+  this worker's GPU slots.
 
-## Setup
+## Requirements
 
-Install KVCR with its NIXL/UCX dependencies in the serving environment. Use the
-public API from KVCR revision `5d5fa152` (PR #161) or a later revision with the
-split framework/router `KeyAdapter` API. The linker supports TP1 workers for now.
+- KVCR main at or after commit `6e5fb4f`, which adds the idle-wait and
+  wake-pipe fixes (#189, #206) after the 0.2.0 release. The linker has not been
+  tested with 0.2.0. Install it as in [README.md](README.md) (`--no-deps` in
+  the SGLang image).
+- `load_mode=layer_wise` (the only supported mode).
+- TP above 1 needs rank-replicated pools (MLA models) and
+  `--enable-linker-mla-dedup`: each rank then reads 1/TP of the pages and every
+  layer is all-gathered across the attention-TP group. Other TP>1 layouts keep
+  local reuse but disable peer hints.
+- Peer hints need CP1/PP1.
 
-DRAM additions and removals carry `ownership="kvcr"` in the existing KV event
-stream. Engine GPU events and cache clears retain the default ownership. Dynamo
-needs its ownership-aware, versioned state-agent ingress to consume these events;
-the legacy ingress rejects KVCR ownership. In-process DRAM does not survive engine
-loss or runtime reset, but its inventory shares the retained cache-owner lifetime.
-Ownership is not a durability claim.
+## Usage
 
-For in-process Dynamo serving, PR #16827 (on top of #16117) supplies the
-opt-in SGLang state-agent attachment. Its `--kvcr-state-agent-owner` option
-currently accepts only single-rank aggregated direct-linker workers. It must
-not be enabled for HiCacheStorage or TP>1, and is not an SGLang server flag.
-The ordinary source-hint path and independently owned CPU inventory are
-different integration contracts; a successful peer read alone does not prove
-the latter.
-
-This upstream port keeps loaded GPU slots private until the batch's forward
-completes. Layer waits resolve without publishing partial cache contents;
-the scheduler then waits for terminal native batch completion and aborts a
-failed load before consuming its output. Queued, unstarted loads may be
-cancelled, but active native transfers retain their slots until quiescence.
-Process-wide GC tuning is excluded from this initial integration. No new model
-accuracy or performance result is claimed.
-
-## Worker configuration
-
-An example worker configuration is:
+Single GPU:
 
 ```bash
 python -m sglang.launch_server \
-  --model-path Qwen/Qwen3-32B-FP8 \
-  --trust-remote-code --tp-size 1 --page-size 64 \
-  --attention-backend flashinfer --kv-cache-dtype bfloat16 \
+  --model-path Qwen/Qwen3-32B-FP8 --tp-size 1 --page-size 64 \
   --enable-unified-cache-external-linker \
   --unified-cache-external-linker-backend kvcr \
   --unified-cache-external-linker-config '{
+    "kvcr_service_socket_path": null,
     "dram_size_gb": 8,
-    "control_host": "0.0.0.0",
-    "advertise_host": "192.0.2.10",
-    "control_port": 19500,
-    "nixl_port": 20500,
-    "operation_timeout_ms": 1000,
-    "abandon_timeout_ms": 5000
+    "advertise_host": "192.0.2.10"
   }'
 ```
 
-Replace `192.0.2.10` with an address reachable by the other workers. These options
-are strict; unknown names fail startup. The KVCR linker supports only
-`load_mode=layer_wise`.
+MLA model on TP4 (linker settings used for the DeepSeek-V4.1 measurements; take
+the other serving flags from the model's cookbook page):
+
+```bash
+python -m sglang.launch_server \
+  --model-path deepseek-ai/DeepSeek-V4.1-Flash --tp-size 4 --page-size 256 \
+  --enable-unified-cache-external-linker \
+  --unified-cache-external-linker-backend kvcr \
+  --enable-linker-mla-dedup \
+  --unified-cache-external-linker-config '{
+    "kvcr_service_socket_path": null,
+    "dram_size_gb": 8,
+    "advertise_host": "192.0.2.10",
+    "control_port": 19500,
+    "nixl_port": 20500,
+    "operation_timeout_ms": 20000,
+    "abandon_timeout_ms": 60000,
+    "trailing_capacity_divisor": 16,
+    "replicated_source_rank_routing": true,
+    "shard_replicated": true
+  }'
+```
+
+Replace `192.0.2.10` with an address the other workers can reach. Each rank
+binds `control_port + rank` and `nixl_port + rank`; give colocated workers
+non-overlapping port ranges.
+
+A peer restore is requested per request through `kv_hints`. The router (or a
+test client) names the source worker's rank-0 control endpoint and the page
+hashes it expects there:
+
+```json
+{
+  "kv_hints": {
+    "protocol_version": "0.1",
+    "message_id": "<unique id>",
+    "actions": [{
+      "action_id": "load",
+      "action_type": "kv.fetch",
+      "action_version": "1.0",
+      "payload": {
+        "source_control_endpoint": "tcp://192.0.2.11:19500",
+        "block_hashes": [1234567890123456789]
+      }
+    }]
+  }
+}
+```
+
+`block_hashes` are the first 16 hex digits of each page's storage hash, as
+uint64. Hints are advisory: pages the source does not hold are computed.
+
+## Options
+
+Unknown option names fail startup.
 
 | Option | Default | Meaning |
 | --- | --- | --- |
-| `kvcr_service_socket_path` | `/run/kvcr/memory.sock` | Guard service socket; `null` explicitly selects in-process DRAM. |
-| `guard_index` | `0` | Base Guard index; the global rank is added. |
-| `compatibility_digest` | Model/layout/shard namespace | Must match the Guard service's deployment compatibility digest. |
-| `dram_size_gb` | `1` | Fallback in-process DRAM GiB per rank, rounded down to complete pages across all pools. |
-| `control_host` | `0.0.0.0` | Address on which KVCR binds peer control. |
-| `advertise_host` | Resolved local hostname | Address peers use to reach this worker. |
+| `kvcr_service_socket_path` | `/run/kvcr/memory.sock` | Guard service socket. `null` selects DRAM inside the serving process. |
+| `dram_size_gb` | `1` | In-process DRAM per rank, in GiB. Not used with Guard. |
+| `trailing_capacity_divisor` | `1` | Gives SWA/state pools 1/N of the pages in in-process DRAM, leaving more for full-prefix pools. |
+| `control_host` | `0.0.0.0` | Address KVCR binds for peer control. |
+| `advertise_host` | local hostname | Address peers use to reach this worker. |
 | `control_port` | `19500` | Base control port; the global rank is added. |
 | `nixl_port` | `20500` | Base NIXL port; the global rank is added. |
-| `operation_timeout_ms` | `1000` | Positive operation deadline in milliseconds. |
-| `abandon_timeout_ms` | `5000` | Failure-reporting deadline, at least twice the operation timeout. |
-| `enable_telemetry` | `false` | Log aggregate KVCR timings, counters, and state at INFO every five seconds and on close/reset. |
-| `trailing_capacity_divisor` | `1` | Positive integer reducing SWA-derived pools' page capacity in in-process DRAM; each retains at least one page. Guard capacities are configured separately. |
-| `replicated_source_rank_routing` | `false` | Opt in to fetching replicated KV from the corresponding source rank; requires the source topology described below. |
+| `operation_timeout_ms` | `1000` | Deadline of one KVCR operation. |
+| `abandon_timeout_ms` | `5000` | Failure-reporting deadline; at least twice `operation_timeout_ms`. |
+| `startup_timeout_seconds` | KVCR default | KVCR runtime startup deadline. |
+| `enable_telemetry` | `false` | Log KVCR timings, counters and state every five seconds and on close. |
+| `replicated_source_rank_routing` | `false` | Each destination rank reads from the same rank of the source worker. Requires rank-replicated pools, single-node CP1/PP1, and sources with the same attention-TP size and consecutive control ports. |
+| `shard_replicated` | `false` | With MLA dedup, each rank stores only the pages it owns, so a TP group keeps one copy. Requires `replicated_source_rank_routing`. |
+| `guard_index` | `0` | Base Guard index; the global rank is added. |
+| `compatibility_digest` | model/layout namespace | Must match the Guard service's digest. |
+| `publish_inventory` | `false` | Report DRAM additions and removals in the KV event stream with `ownership="kvcr"`, as a KVCR HiCache backend does, for Dynamo's KV state agent. Needs `--kv-events-config` with `"format": "dynamo"` and a zmq endpoint bound to a wildcard or routable address, and a non-loopback `advertise_host`. In-process DRAM and single-node TP1/CP1/PP1 only; the linker cannot then be detached at runtime. |
+| `gc_full_collection_threshold` | `1000000` | At the first load or offload, the linker freezes the existing Python objects out of GC and sets this full-collection threshold; `0` keeps the current thresholds. |
+| `load_mode` | `layer_wise` | Only `layer_wise` is supported. |
 
-## Guard memory and fallback
+## Lookup, confirmation and failures
 
-Workers first claim Guard-backed memory through KVCR's public API. A missing
-socket or refused connection falls back to anonymous DRAM inside the serving
-process. An incompatible/busy Guard, permission error, or interrupted claim
-fails startup: these do not prove that falling back is safe. KVCR owns Guard
-claiming, recovery, and release; SGLang does not allocate a second DRAM pool
-when a claim succeeds.
+For layouts with SWA or Mamba state, ranks agree on a common prefix at match
+time. Pages in local DRAM, and the trailing windows of SWA/state pools, are
+fetched and held until the load; fetch also checks that the stored state is
+complete. Full-prefix pages that KVCR reports on a peer are only queried and
+then delivered from the peer straight into GPU slots during the load. Layouts
+without SWA or Mamba state skip confirmation and deliver every page directly.
 
-Provision the service using KVCR's `kvcr-service` command with
-`--socket-path`, `--pool-dir`, `--guard-count`, `--pool-sizes-gb`, and
-`--compatibility-digest`. Startup logs include the requested digest and ordered
-pool layouts (name and block bytes). The service's ordered pool capacities, not
-`dram_size_gb`, size Guard memory. Allocate a distinct Guard index per worker;
-reserve separate index ranges and ports for colocated replicas. A service has
-one digest across its Guards. For nonreplicated TP shards, set the same explicit
-deployment digest on the service and all workers; change it when the model,
-dtype, layout, page size, or parallel topology changes. Storage keys still retain
-their individual shard namespaces.
+Neither the lookup nor the confirmation reserves the peer's copy. If the peer
+evicts a page before the load reaches it, the delivery fails. A failed load is
+reported on every rank after the forward, and the requests in it are aborted;
+there is no automatic recomputation. Queued loads that have not started can be
+cancelled; active transfers keep their GPU slots until KVCR reports them quiet.
 
-In fallback mode, pools receive the same page capacity by default. Increase
-`trailing_capacity_divisor` to give sparsely stored SWA/state pools fewer pages
-and reserve more of the budget for full-prefix pools. Set
-`"kvcr_service_socket_path": null` to select this mode explicitly.
+`flush_cache` drains transfers but does not clear KVCR DRAM. Recovered KV is
+valid only for unchanged weights and layout: after a weight update, restart with
+cleared storage or a new model identity.
 
-## Operational constraints
+## Guard memory
 
-Enable `replicated_source_rank_routing` only when every hinted source is a
-single-node worker with the same attention-TP size, advertises its attention
-group's rank-zero control endpoint, and uses consecutive control ports. The
-target must also use single-node, CP1/PP1 serving with rank-replicated pools.
-Each target attention-TP rank then adds its rank to the advertised source port.
-Leave this disabled for unknown or mixed source topologies; the original
-advertised endpoint is used unchanged by default.
+With `kvcr_service_socket_path` set, workers claim DRAM from a `kvcr-service`
+Guard instead of allocating it in process. A missing socket or refused
+connection falls back to in-process DRAM; an incompatible or busy Guard, a
+permission error, or an interrupted claim fails startup. Provision the service
+with `kvcr-service --socket-path --pool-dir --guard-count --pool-sizes-gb
+--compatibility-digest`; startup logs print the digest and pool layouts it must
+match. Give every worker its own Guard index range.
 
-DRAM and GPU registrations remain owned until successful KVCR shutdown. A
-shutdown error retains the mappings; an uncertain transfer keeps its affected
-GPU pages unavailable for reuse until quiescence is established.
+## Tests
 
-As with other external Linkers, `flush_cache` drains transfers but does not
-clear Guard storage. Recovered KV is valid only for unchanged model weights and
-layout. Online weight replacement requires a fresh model/cache identity or
-restarting with cleared storage and matching peers; flush alone is insufficient.
+Unit tests, one process per file as in CI:
 
-Remote hints use KVCR's versioned `kv.fetch` envelope, with a reachable
-`source_control_endpoint` and uint64 `block_hashes`. Hints are advisory. The
-full-prefix lookup does not reserve source storage: capacity eviction between
-lookup and delivery is an admitted load failure, including eviction caused by an older
-offload. Failed admitted loads follow Linker's error path, without automatic
-recomputation. Unsupported hint actions are ignored with a warning. The
-runtime maps a storage hash's first 16 hexadecimal digits to the router hash.
-With `cache_salt` or `extra_key`, existing KV events use a different hash chain;
-those event hashes do not produce remote hits unless the router supplies the
-corresponding storage hashes. Hints must target the matching source shard. The
-adapter disables remote hints for layouts requiring shard-specific routing,
-including CP/PP splits. Local reuse remains enabled.
+```bash
+python -m pytest test/registered/unit/mem_cache/test_kvcr_direct_linker.py -q
+python -m pytest test/registered/unit/mem_cache/test_unified_cache_linker.py -q
+python -m pytest test/registered/unit/mem_cache/test_linker_pool_assembler.py -q
+```
 
-## Manual checks and profiling
-
-Install model weights and the normal SGLang test dependencies alongside the
-KVCR/NIXL/UCX prerequisites above. Run the manual acceptance harness from the
-repository root; `--model-path` accepts a local checkpoint:
+Manual end-to-end checks (two GPUs on one host for `peer`; ports 19500/19600 and
+20500/20600):
 
 ```bash
 python test/manual/cache/test_kvcr_linker.py --model qwen3 --case local
 python test/manual/cache/test_kvcr_linker.py --model qwen3 --case peer --profile
 ```
 
-This example uses TP1. Peer checks need two GPUs on one host and, when using
-Guard, at least two Guards. Reserve control ports 19500 / 19600 and NIXL ports
-20500 / 20600.
-Start with fresh Guard pools for both replicas, especially the destination, so an
-old local copy cannot masquerade as peer delivery. Use a new `--pool-dir` when
-provisioning the Guard service for these checks.
-
-Local cases require host-tier hits and compare cached decode logprobs with cold
-prefill. Peer cases also compare greedy tokens with a cold source baseline,
-with no inference requests to the source during peer checks.
-
-`--output-dir` retains server logs, optional CPU/GPU profiles, and
-`runtime_versions.json` with the installed KVCR version/source and available
-repository commits/worktree changes. For profiling, align per-batch debug logs
-(per-layer readiness, total batch drain time, and CPU `deliver()` submission time)
-with the `--profile` GPU transfer and transformer-kernel timeline. Record the
-overlap interval and bytes transferred; CPU readiness times and overlapping HTTP
-requests alone cannot prove DMA/compute overlap. Use a system GPU trace if the
-PyTorch profile does not expose NIXL transfers. The harness asserts neither
-throughput nor overlap.
-
-Run unit tests in separate processes, as CI does:
-
-```bash
-python -m pytest test/registered/unit/mem_cache/test_unified_cache_linker.py -q
-python -m pytest test/registered/unit/mem_cache/test_linker_pool_assembler.py -q
-python -m pytest test/registered/unit/mem_cache/test_kvcr_direct_linker.py -q
-python -m pytest test/registered/unit/mem_cache/test_registry.py -q
-```
+Local cases compare cached decode logprobs with a cold prefill; peer cases also
+compare greedy tokens with a cold run on the source. Start peer checks with
+empty DRAM on the destination, so an old local copy cannot pass for a peer
+delivery.
