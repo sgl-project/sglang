@@ -41,6 +41,8 @@ class _FakeTokenizerManager:
             context_length=context_len,
             chunked_prefill_size=4096,
             max_prefill_tokens=16384,
+            page_size=1,
+            max_queued_requests=None,
         )
         self.tokenizer = SimpleNamespace(
             encode=MagicMock(return_value=[1, 2]),
@@ -77,7 +79,7 @@ class _FakeTokenizerManager:
         return SimpleNamespace(success=True, message="")
 
 
-def test_warmup_all_covers_all_paths_and_flushes_once():
+def test_warmup_all_covers_all_paths_without_flushing_grammar_cache():
     tm = _FakeTokenizerManager(context_len=65536, max_req_input_len=40960)
     asyncio.run(warmup_mod.execute_warmups("null", ["all"], tm))
 
@@ -93,7 +95,7 @@ def test_warmup_all_covers_all_paths_and_flushes_once():
     assert any("regex" in (r.sampling_params or {}) for r in tm.requests)
     tm.async_dynamic_batch_tokenizer.encode.assert_awaited_once()
     tm.tokenizer.apply_chat_template.assert_called_once()
-    assert tm.flush_count == 1
+    assert tm.flush_count == 0
 
 
 @pytest.mark.parametrize(
@@ -159,5 +161,65 @@ def test_warmup_all_skips_unsupported_speculative_features():
     tm.generate_request = _dflash_generate
     asyncio.run(warmup_mod.execute_warmups("null", ["all"], tm))
     assert len(tm.requests) > 0
-    assert tm.flush_count == 1
+    assert tm.flush_count == 0
     assert all((r.sampling_params or {}).get("min_p", 0) == 0 for r in tm.requests)
+
+
+def test_warmup_all_skips_grammar_probes_on_decode():
+    tm = _FakeTokenizerManager(context_len=512)
+    orig_generate = tm.generate_request
+
+    async def _decode_generate(req, request=None):
+        params = req.sampling_params or {}
+        if "json_schema" in params or "regex" in params:
+            raise RuntimeError("500: fake handoff token rejected by grammar")
+        async for out in orig_generate(req, request):
+            yield out
+
+    tm.generate_request = _decode_generate
+    asyncio.run(warmup_mod.execute_warmups("decode", ["all"], tm))
+    assert len(tm.requests) > 0
+    assert all(
+        "json_schema" not in (r.sampling_params or {})
+        and "regex" not in (r.sampling_params or {})
+        for r in tm.requests
+    )
+
+
+@pytest.mark.parametrize("name", ["all", "prefill_shapes"])
+def test_warmups_respect_pd_prefill_bootstrap_ceiling(name):
+    # 16,512 KV tokens with 128-token pages -> max_req_input_len=16,506,
+    # while PrefillBootstrapQueue caps input at 16,256.
+    tm = _FakeTokenizerManager(context_len=32768, max_req_input_len=16506)
+    tm.server_args.page_size = 128
+    asyncio.run(warmup_mod.execute_warmups("prefill", [name], tm))
+    lengths = [len(r.input_ids) for r in tm.requests if r.input_ids]
+    assert max(lengths) == 12288
+    assert all(length <= 16256 for length in lengths)
+
+
+def test_warmup_all_avoids_concurrent_gather_when_max_queued_requests_is_one():
+    tm = _FakeTokenizerManager(context_len=512)
+    tm.server_args.max_queued_requests = 1
+    orig_generate = tm.generate_request
+    in_flight = 0
+
+    async def _single_queue_generate(req, request=None):
+        nonlocal in_flight
+        in_flight += 1
+        try:
+            await asyncio.sleep(0)
+            if in_flight > 1:
+                raise RuntimeError("503: The request queue is full.")
+            async for out in orig_generate(req, request):
+                yield out
+        finally:
+            in_flight -= 1
+
+    tm.generate_request = _single_queue_generate
+    asyncio.run(warmup_mod.execute_warmups("null", ["all"], tm))
+    assert len(tm.requests) > 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(pytest.main([__file__, "-v"]))

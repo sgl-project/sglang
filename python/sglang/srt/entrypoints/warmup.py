@@ -152,7 +152,9 @@ def _positive_int(value: Any) -> Optional[int]:
     return None
 
 
-def _max_warmup_input_len(tm: Any, max_new_tokens: int = 1) -> Optional[int]:
+def _max_warmup_input_len(
+    tm: Any, max_new_tokens: int = 1, disaggregation_mode: str = "null"
+) -> Optional[int]:
     """Return the largest input token length accepted by tokenizer and scheduler."""
     server_args = getattr(tm, "server_args", None)
     model_config = getattr(tm, "model_config", None)
@@ -173,6 +175,15 @@ def _max_warmup_input_len(tm: Any, max_new_tokens: int = 1) -> Optional[int]:
     max_req_input_len = _positive_int(getattr(tm, "max_req_input_len", None))
     if max_req_input_len is not None:
         limits.append(max_req_input_len - 1)
+        if disaggregation_mode == "prefill":
+            page_size = _positive_int(getattr(server_args, "page_size", None))
+            if page_size is not None and page_size > 1:
+                # PrefillBootstrapQueue caps input at
+                # (capacity - shard_size * page_size - 3) // page_size * page_size,
+                # and max_req_input_len <= capacity - 6.
+                limits.append(
+                    (max_req_input_len + 3 - page_size) // page_size * page_size
+                )
 
     chunked_prefill_size = getattr(server_args, "chunked_prefill_size", None)
     max_prefill_tokens = _positive_int(getattr(server_args, "max_prefill_tokens", None))
@@ -207,7 +218,9 @@ async def prefill_shapes(disaggregation_mode: str, tokenizer_manager: TokenizerM
     Uses power-of-2 sizes plus intermediate points to cover the shape space
     that fused_moe, attention extend, and other Triton kernels may encounter.
     """
-    input_limit = _max_warmup_input_len(tokenizer_manager, max_new_tokens=1)
+    input_limit = _max_warmup_input_len(
+        tokenizer_manager, max_new_tokens=1, disaggregation_mode=disaggregation_mode
+    )
     max_size = (
         min(_DEFAULT_MAX_PREFILL_SIZE, input_limit)
         if input_limit is not None
@@ -264,10 +277,14 @@ async def _send_warmup_request(
     """
     params = dict(sampling_params)
     max_new_tokens = max(1, int(params.get("max_new_tokens", 1) or 1))
-    max_input = _max_warmup_input_len(tm, max_new_tokens)
+    max_input = _max_warmup_input_len(
+        tm, max_new_tokens, disaggregation_mode=disaggregation_mode
+    )
     if max_input is not None and max_input < 1:
         params["max_new_tokens"] = 1
-        max_input = _max_warmup_input_len(tm, max_new_tokens=1)
+        max_input = _max_warmup_input_len(
+            tm, max_new_tokens=1, disaggregation_mode=disaggregation_mode
+        )
     if max_input is not None:
         if max_input < 1:
             return False
@@ -398,8 +415,20 @@ async def warmup_all(disaggregation_mode: str, tokenizer_manager: TokenizerManag
             rand_ids(_WARMUP_PROMPT_LEN), penalty, optional=True
         )
 
-        max_input_len = _max_warmup_input_len(tokenizer_manager, max_new_tokens=1)
-        if max_input_len is None or max_input_len >= _WARMUP_PROMPT_LEN:
+        max_queued_requests = getattr(server_args, "max_queued_requests", None)
+        allow_concurrent = not (
+            isinstance(max_queued_requests, int)
+            and not isinstance(max_queued_requests, bool)
+            and max_queued_requests < 2
+        )
+        max_input_len = _max_warmup_input_len(
+            tokenizer_manager,
+            max_new_tokens=1,
+            disaggregation_mode=disaggregation_mode,
+        )
+        if allow_concurrent and (
+            max_input_len is None or max_input_len >= _WARMUP_PROMPT_LEN
+        ):
             await asyncio.gather(
                 send(rand_ids(_WARMUP_PROMPT_LEN), greedy, bootstrap_room=0),
                 send(rand_ids(_WARMUP_PROMPT_LEN), sampled, bootstrap_room=1),
@@ -450,9 +479,12 @@ async def warmup_all(disaggregation_mode: str, tokenizer_manager: TokenizerManag
                 )
 
         # 3. Constrained decoding (JSON schema and regex FSMs).
+        # On PD decode workers, fake handoff picks a token from req.rid; if it
+        # cannot start the grammar, process_prebuilt() aborts with HTTP 500.
         grammar_backend = getattr(server_args, "grammar_backend", None)
         if (
-            not getattr(tokenizer_manager, "skip_tokenizer_init", False)
+            disaggregation_mode != "decode"
+            and not getattr(tokenizer_manager, "skip_tokenizer_init", False)
             and grammar_backend != "none"
         ):
             schema = '{"type":"object","properties":{"ok":{"type":"boolean"}},"required":["ok"]}'
@@ -469,7 +501,11 @@ async def warmup_all(disaggregation_mode: str, tokenizer_manager: TokenizerManag
 
         # 4. Radix prefix-cache extend and prefill shapes up to context limit.
         max_prefill_size = _resolve_max_prefill_size(max_input_len)
-        extend_cap = _max_warmup_input_len(tokenizer_manager, max_new_tokens=2)
+        extend_cap = _max_warmup_input_len(
+            tokenizer_manager,
+            max_new_tokens=2,
+            disaggregation_mode=disaggregation_mode,
+        )
         extend_max = (
             min(max_prefill_size, extend_cap)
             if extend_cap is not None
@@ -496,15 +532,5 @@ async def warmup_all(disaggregation_mode: str, tokenizer_manager: TokenizerManag
                     rand_ids(size),
                     {"max_new_tokens": 1, "temperature": 0.0, "ignore_eos": True},
                 )
-
-        # 5. Flush synthetic warmup entries from the radix KV cache.
-        flush_fn = getattr(tokenizer_manager, "flush_cache", None)
-        if disaggregation_mode == "null" and callable(flush_fn):
-            try:
-                res = flush_fn()
-                if asyncio.iscoroutine(res):
-                    await res
-            except Exception:
-                logger.debug("Post-warmup flush_cache skipped", exc_info=True)
 
     await _warm_tokenizer(tokenizer_manager)
