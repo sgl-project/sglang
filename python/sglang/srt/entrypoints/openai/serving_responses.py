@@ -94,11 +94,13 @@ from sglang.srt.entrypoints.openai.responses_adapters import (
     namespace_function_names,
     namespace_functions,
     response_tool_name,
+    tool_search_output_tools,
 )
 from sglang.srt.entrypoints.openai.responses_tools.beam import (
     BeamToolAdapter,
     ResponseToolChoiceError,
 )
+from sglang.srt.entrypoints.openai.responses_tools.minicpm import MiniCPMToolAdapter
 from sglang.srt.entrypoints.openai.serving_chat import (
     OpenAIServingChat,
     _incomplete_tool_call_indices,
@@ -261,6 +263,18 @@ def _should_emit_normal_text_as_message(
 
 
 _RESPONSE_OUTPUT = TypeAdapter(ResponsesResponse.model_fields["output"].annotation)
+_TOOL_OUTPUT_MEDIA_PART_TYPES = (
+    "input_image",
+    "image_url",
+    "video_url",
+    "audio_url",
+    "input_audio",
+)
+
+_TOOL_ADAPTERS = {
+    "beam": BeamToolAdapter,
+    "minicpm5_moe": MiniCPMToolAdapter,
+}
 
 
 class OpenAIServingResponses(OpenAIServingChat):
@@ -291,9 +305,8 @@ class OpenAIServingResponses(OpenAIServingChat):
             tool_server.has_tool("python") if tool_server else False
         )
         self.tool_server = tool_server
-        # Beam renders namespaced and built-in tools as flat function tools.
-        self._translates_tools = (
-            self.tokenizer_manager.model_config.hf_config.model_type == "beam"
+        self._tool_adapter_cls = _TOOL_ADAPTERS.get(
+            self.tokenizer_manager.model_config.hf_config.model_type
         )
         # Get from model config
         self.use_harmony = (
@@ -409,11 +422,28 @@ class OpenAIServingResponses(OpenAIServingChat):
         # Validate model
         if not self.tokenizer_manager:
             return self.create_error_response("Model not loaded")
+        if not self.enable_response_store and request.previous_response_id is not None:
+            return self._response_store_disabled_error("previous_response_id")
+
+        # Handle the previous response ID
+        prev_response_id = request.previous_response_id
+        if prev_response_id is not None:
+            if not prev_response_id.startswith("resp_"):
+                return self._make_invalid_id_error(prev_response_id)
+            async with self.response_store_lock:
+                prev_response = self.response_store.get(prev_response_id)
+            if prev_response is None:
+                return self._make_not_found_error(prev_response_id)
+        else:
+            prev_response = None
+
         tool_adapter = None
-        if self._translates_tools:
+        if self._tool_adapter_cls is not None:
             try:
-                request, tool_adapter = BeamToolAdapter.from_request(
-                    request, tool_call_parser=self.tool_call_parser
+                request, tool_adapter = self._tool_adapter_cls.from_request(
+                    request,
+                    tool_call_parser=self.tool_call_parser,
+                    input_items=self._response_input_history(request),
                 )
             except ResponseToolChoiceError as exc:
                 return self.create_error_response(str(exc), param="tool_choice")
@@ -424,8 +454,6 @@ class OpenAIServingResponses(OpenAIServingChat):
                 "Shell tools are not supported by this model", param="tools"
             )
 
-        if not self.enable_response_store and request.previous_response_id is not None:
-            return self._response_store_disabled_error("previous_response_id")
         if not self.enable_response_store and request.background:
             return self._response_store_disabled_error("background")
         if request.background and not request.store:
@@ -518,18 +546,6 @@ class OpenAIServingResponses(OpenAIServingChat):
                 "with prefill-decode disaggregation",
                 param="tools",
             )
-
-        # Handle the previous response ID
-        prev_response_id = request.previous_response_id
-        if prev_response_id is not None:
-            if not prev_response_id.startswith("resp_"):
-                return self._make_invalid_id_error(prev_response_id)
-            async with self.response_store_lock:
-                prev_response = self.response_store.get(prev_response_id)
-            if prev_response is None:
-                return self._make_not_found_error(prev_response_id)
-        else:
-            prev_response = None
 
         try:
             model_name = request.model
@@ -1565,18 +1581,10 @@ class OpenAIServingResponses(OpenAIServingChat):
         for item in self._history_items(request):
             if not isinstance(item, dict) or item.get("type") != "tool_search_output":
                 continue
-            tools = item.get("tools")
-            if not isinstance(tools, list) or not all(
-                isinstance(tool, dict)
-                and tool.get("type") in ("function", "namespace", "custom")
-                and isinstance(tool.get("name"), str)
-                and tool["name"]
-                for tool in tools
-            ):
-                return (
-                    "tool_search_output tools must be a list of function, namespace "
-                    "or custom tools, each with a name"
-                )
+            try:
+                tools = tool_search_output_tools(item)
+            except ValueError as exc:
+                return str(exc)
             for tool in tools:
                 if tool["type"] == "namespace":
                     if not _holds_function_tools(tool.get("tools")):
@@ -1951,13 +1959,46 @@ class OpenAIServingResponses(OpenAIServingChat):
 
         return content_part
 
-    @staticmethod
-    def _flatten_tool_output(output: Any) -> str:
+    @classmethod
+    def _tool_output_for_chat(cls, output: Any, *, keep_media: bool = True) -> Any:
         """``output`` may be a string or an array of content parts (OpenAI allows
-        both); the chat tool message needs a string."""
-        if isinstance(output, list):
-            return "".join(p.get("text", "") for p in output if isinstance(p, dict))
-        return output
+        both). Text-only arrays flatten to a string; arrays with images keep
+        their parts so the chat template renders the images. Without
+        ``keep_media`` (a text-only model, where media validation would reject
+        the images) every array flattens to its text."""
+        if not isinstance(output, list):
+            return output
+        parts = [p for p in output if isinstance(p, dict)]
+        if not keep_media or not any(
+            p.get("type") in ("input_image", "image_url") for p in parts
+        ):
+            return "".join(p.get("text", "") for p in parts)
+        # Other parts keep only their text, as in the string path above, so
+        # parts chat validation rejects (input_file, untyped, refusal) drop out.
+        # NOTE: adjacent text parts merge with "" like the string path; chat
+        # templates join separate text parts with " " or render each one apart.
+        chat_parts = []
+        skipped_image = False
+        for part in parts:
+            part_type = part.get("type")
+            if part_type == "input_image" and not part.get("image_url"):
+                skipped_image = True  # A file_id-only image has no URL to load.
+            elif part_type in _TOOL_OUTPUT_MEDIA_PART_TYPES:
+                chat_parts.append(cls._normalize_response_content_part_for_chat(part))
+            elif "text" in part:
+                if chat_parts and chat_parts[-1]["type"] == "text":
+                    text = chat_parts[-1]["text"] + part["text"]
+                    chat_parts[-1] = {"type": "text", "text": text}
+                else:
+                    chat_parts.append({"type": "text", "text": part["text"]})
+        if skipped_image and not any(
+            p["type"] != "text" or p["text"] for p in chat_parts
+        ):
+            raise _MediaInputValidationError(
+                "function_call_output has no usable content: its image has no "
+                "image_url, and file_id images are not supported."
+            )
+        return chat_parts
 
     @staticmethod
     def _chat_tool_call_message(message: dict, name: Any, arguments: str) -> dict:
@@ -1974,7 +2015,11 @@ class OpenAIServingResponses(OpenAIServingChat):
 
     @classmethod
     def _normalize_response_message_for_chat(
-        cls, message: Any, *, tool_call_parser: Optional[str] = None
+        cls,
+        message: Any,
+        *,
+        tool_call_parser: Optional[str] = None,
+        keep_media: bool = True,
     ) -> Any:
         """Convert one Responses-API input item to a chat-completions message."""
         if hasattr(message, "model_dump"):
@@ -2024,7 +2069,9 @@ class OpenAIServingResponses(OpenAIServingChat):
             return {
                 "role": "tool",
                 "tool_call_id": message.get("call_id"),
-                "content": cls._flatten_tool_output(message.get("output", "")),
+                "content": cls._tool_output_for_chat(
+                    message.get("output", ""), keep_media=keep_media
+                ),
             }
         # Reasoning items render as {role: assistant, reasoning_content};
         # empty ones drop instead of injecting an empty assistant block.
@@ -2174,7 +2221,9 @@ class OpenAIServingResponses(OpenAIServingChat):
             if tool_adapter is not None:
                 input_item = tool_adapter.input_item(input_item)
             normalized = self._normalize_response_message_for_chat(
-                input_item, tool_call_parser=self.tool_call_parser
+                input_item,
+                tool_call_parser=self.tool_call_parser,
+                keep_media=self.tokenizer_manager.model_config.is_multimodal,
             )
             if normalized is not None:
                 messages.append(normalized)
@@ -2690,6 +2739,10 @@ class OpenAIServingResponses(OpenAIServingChat):
         created_time = created_time or int(time.time())
         sequence_number = 0
 
+        translate_event = (
+            tool_adapter.event if tool_adapter and tool_adapter.builtins else None
+        )
+
         def _send_event(event):
             nonlocal sequence_number
             if hasattr(event, "sequence_number"):
@@ -2698,9 +2751,9 @@ class OpenAIServingResponses(OpenAIServingChat):
             payload = event.model_dump()
             if isinstance(getattr(event, "item", None), ResponseOutputMessage):
                 payload["item"] = event.item.model_dump()
-            if tool_adapter is not None:
+            if translate_event is not None:
                 # An event the adapter suppresses takes no sequence number.
-                payload = tool_adapter.event(payload)
+                payload = translate_event(payload)
                 if payload is None:
                     return ""
                 event_type = payload["type"]
@@ -3220,9 +3273,7 @@ class OpenAIServingResponses(OpenAIServingChat):
                 elif tool_parser is not None and not self._answer_started(
                     reasoning_parser_obj
                 ):
-                    segments = tool_parser.parse_stream_segments(delta)
-                    if flush:
-                        segments.append(tool_parser.parse_stream_end())
+                    segments = tool_parser.parse_stream_segments(delta, finished=flush)
                 else:
                     segments = [(delta, [])]
 

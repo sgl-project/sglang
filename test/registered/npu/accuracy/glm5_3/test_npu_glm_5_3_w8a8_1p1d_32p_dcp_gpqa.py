@@ -1,9 +1,12 @@
+import os
 import unittest
+
+import requests
 
 from sglang.test.ascend.e2e.test_npu_accuracy_utils import (
     TestNpuAccuracyMultiNodePdSepTestCaseBase,
 )
-from sglang.test.ascend.e2e.test_npu_multi_node_utils import NIC_NAME
+from sglang.test.ascend.e2e.test_npu_multi_node_utils import NIC_NAME, check_role
 from sglang.test.ascend.e2e.test_npu_performance_utils import (
     GLM_5_3_W8A8_MODEL_PATH,
 )
@@ -225,6 +228,46 @@ GLM_5_3_DCP_PD_SEP_MODEL_CONFIG = {
     "router_envs": {},
 }
 
+PD_WARMUP_TIMEOUT = 120
+
+
+def assert_pd_service_warmup(host, port, model_name, timeout=PD_WARMUP_TIMEOUT):
+    """Fail fast when the PD KV transfer path cannot serve a request.
+
+    With the mooncake transfer backend and DCP, the prefill bootstrap thread can
+    die before any KV transfer starts. The first request then blocks until
+    SGLANG_DISAGGREGATION_WAITING_TIMEOUT (1200s) and evalscope keeps retrying,
+    which can waste hours of machine time. One short request bounds the failure
+    to `timeout` seconds.
+    """
+    try:
+        response = requests.post(
+            f"http://{host}:{port}/v1/chat/completions",
+            json={
+                "model": model_name,
+                "messages": [{"role": "user", "content": "Hello"}],
+                "max_tokens": 8,
+                "temperature": 0,
+                "stream": False,
+            },
+            timeout=timeout,
+        )
+    except requests.exceptions.RequestException as e:
+        raise AssertionError(
+            f"PD warmup request did not finish within {timeout}s: {e!r}. "
+            "The KV transfer path is likely broken."
+        ) from e
+
+    if response.status_code != 200:
+        raise AssertionError(
+            f"PD warmup request failed with HTTP {response.status_code}: "
+            f"{response.text[:500]}"
+        )
+    if not response.json().get("choices"):
+        raise AssertionError(
+            f"PD warmup request returned no choices: {response.text[:500]}"
+        )
+
 
 # DCP variant (EPLB currently disabled, see the commented blocks above)
 # 4-node PD separation, prefill dp8 + pp4, decode tp32/dp8/dcp4,
@@ -284,6 +327,12 @@ class TestNPUGLM5_3_W8A8_1P1D_DCP_GPQA(TestNpuAccuracyMultiNodePdSepTestCaseBase
             },
         }
         super().setUpClass()
+
+    @check_role(allowed_roles=["router"])
+    def run_accuracy(self):
+        model_name = os.path.basename(self.model_config.get("model_path"))
+        assert_pd_service_warmup(self.host, self.port, model_name)
+        super().run_accuracy()
 
     def test_npu_glm_5_3_w8a8_1p1d_dcp_gpqa(self):
         """Run NPU accuracy test for GLM-5.3-w8a8 PD separation 1p1d with DCP on gpqa_diamond"""
