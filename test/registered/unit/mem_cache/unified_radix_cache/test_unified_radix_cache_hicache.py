@@ -1289,9 +1289,9 @@ define_config_test_classes(UnifiedRadixCacheHiCacheSuite, globals())
 
 
 class TestHiCacheChunkBoundaryBackup(UnifiedRadixCacheHiCacheFixtures, CustomTestCase):
-    """A FULL+MAMBA prefix committed at a chunk boundary must still reach host
-    backup when the final extend is shorter than mamba_cache_chunk_size, and a
-    request served entirely from the tree must not insert an untracked state."""
+    """A FULL+MAMBA prefix ending at a chunk boundary must still reach host
+    backup after a cache hit whose final extend is shorter than the Mamba chunk,
+    without inserting an untracked request state."""
 
     _rid = 0
     cfg = CacheConfig(
@@ -1316,7 +1316,8 @@ class TestHiCacheChunkBoundaryBackup(UnifiedRadixCacheHiCacheFixtures, CustomTes
         kv_len = len(tokens)
         req.output_ids = array("q", [2000])
         req.full_untruncated_fill_ids = array("q", tokens + [2000])
-        req.set_extend_range(kv_len, kv_len + 1)
+        req.prefix_len = kv_len
+        req.extend_end = kv_len + 1
         req_to_token_pool.write(
             (req.kv.req_pool_idx, slice(kv_len, kv_len + 1)), allocator.alloc(1)
         )
@@ -1327,7 +1328,8 @@ class TestHiCacheChunkBoundaryBackup(UnifiedRadixCacheHiCacheFixtures, CustomTes
         """First chunk commits the whole prefix via the chunked insert; the
         one-token final extend is too short to track a new Mamba state."""
         req = self._new_req(req_to_token_pool, tokens)
-        req.set_extend_range(0, len(tokens))
+        req.prefix_len = 0
+        req.extend_end = len(tokens)
         kv_len = len(tokens)
         req_to_token_pool.write(
             (req.kv.req_pool_idx, slice(0, kv_len)), allocator.alloc(kv_len)
@@ -1341,16 +1343,40 @@ class TestHiCacheChunkBoundaryBackup(UnifiedRadixCacheHiCacheFixtures, CustomTes
         self.assertIsNone(req.kv.mamba_last_track_seqlen)
         return req, boundary_node
 
+    def _match_prefix_req(self, cache, req_to_token_pool, tokens):
+        req = self._new_req(req_to_token_pool, tokens)
+        match = cache.match_prefix(MatchPrefixParams(key=RadixKey(array("q", tokens))))
+        kv_len = len(tokens)
+        self.assertEqual(match.device_prefix_len, kv_len)
+        req.prefix_len = match.device_prefix_len
+        req.last_node = match.last_device_node
+        req.lock = cache.lock(match.last_device_node)
+        req_to_token_pool.write(
+            (req.kv.req_pool_idx, slice(0, kv_len)), cache.prefix_device_indices(req)
+        )
+        req.kv.set_row_len(kv_len)
+        req.kv.protect_prefix(kv_len)
+        self.assertIsNone(req.kv.mamba_last_track_seqlen)
+        return req
+
     def test_chunk_boundary_prefix_backed_up_after_finish(self):
         cache, allocator, req_to_token_pool = build_fixture(self.cfg)
-        self._init_hicache(cache)
-        cache.write_through_threshold = 1
-        tokens = list(range(1, 1 + 3 * self.cfg.page_size))
+        self._init_hicache(cache, write_policy="write_through_selective")
+        # The shared fixture suppresses automatic backups; restore this policy's
+        # two-request threshold. Repeated checkpoints of one request count once.
+        cache.write_through_threshold = 2
+        chunk_size = cache.components[ComponentType.MAMBA].mamba_cache_chunk_size
+        tokens = list(range(1, 1 + chunk_size))
 
         req, boundary_node = self._seed_chunk_boundary_prefix(
             cache, allocator, req_to_token_pool, tokens
         )
+        self._finish_with_one_token(cache, allocator, req_to_token_pool, req, tokens)
         self.assertFalse(cache.tree_core.is_backuped(boundary_node))
+
+        # The second request hits the entire boundary prefix and finishes without
+        # tracking another state. Its hit must still trigger the host backup.
+        req = self._match_prefix_req(cache, req_to_token_pool, tokens)
         self._finish_with_one_token(cache, allocator, req_to_token_pool, req, tokens)
 
         self.assertTrue(cache.tree_core.is_backuped(boundary_node))
@@ -1363,28 +1389,17 @@ class TestHiCacheChunkBoundaryBackup(UnifiedRadixCacheHiCacheFixtures, CustomTes
         insert must report mamba_exist and release the request's slot."""
         cache, allocator, req_to_token_pool = build_fixture(self.cfg)
         self._init_hicache(cache)
-        cache.write_through_threshold = 1
-        tokens = list(range(1, 1 + 3 * self.cfg.page_size))
+        chunk_size = cache.components[ComponentType.MAMBA].mamba_cache_chunk_size
+        tokens = list(range(1, 1 + chunk_size))
         req, boundary_node = self._seed_chunk_boundary_prefix(
             cache, allocator, req_to_token_pool, tokens
         )
+        cache.write_through_threshold = 1
         self._finish_with_one_token(cache, allocator, req_to_token_pool, req, tokens)
         state_before = node_device_value(cache, boundary_node, ComponentType.MAMBA)
         mamba_avail = req_to_token_pool.mamba_allocator.available_size()
 
-        req2 = self._new_req(req_to_token_pool, tokens)
-        match = cache.match_prefix(MatchPrefixParams(key=RadixKey(array("q", tokens))))
-        kv_len = len(tokens)
-        self.assertEqual(match.device_prefix_len, kv_len)
-        req2.prefix_len = match.device_prefix_len
-        req2.last_node = match.last_device_node
-        req2.lock = cache.lock(match.last_device_node)
-        req_to_token_pool.write(
-            (req2.kv.req_pool_idx, slice(0, kv_len)), cache.prefix_device_indices(req2)
-        )
-        req2.kv.kv_committed_len = req2.kv.kv_allocated_len = kv_len
-        req2.kv.cache_protected_len = kv_len
-        req2.kv.mamba_last_track_seqlen = None
+        req2 = self._match_prefix_req(cache, req_to_token_pool, tokens)
         self._finish_with_one_token(cache, allocator, req_to_token_pool, req2, tokens)
 
         self.assertIs(
@@ -1399,7 +1414,8 @@ class TestHiCacheChunkBoundaryBackup(UnifiedRadixCacheHiCacheFixtures, CustomTes
     def test_untracked_finish_after_boundary_mamba_eviction_inserts_no_state(self):
         cache, allocator, req_to_token_pool = build_fixture(self.cfg)
         self._init_hicache(cache)
-        tokens = list(range(1, 1 + 3 * self.cfg.page_size))
+        chunk_size = cache.components[ComponentType.MAMBA].mamba_cache_chunk_size
+        tokens = list(range(1, 1 + chunk_size))
         mamba_avail = req_to_token_pool.mamba_allocator.available_size()
 
         with envs.SGLANG_OPT_MAMBA_SKIP_DECODE_LOCK.override(True):
