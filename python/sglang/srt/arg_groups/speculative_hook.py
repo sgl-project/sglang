@@ -1467,6 +1467,13 @@ def _handle_eagle_family(server_args: ServerArgs) -> None:
             speculative_eagle_topk=topk,
             speculative_num_draft_tokens=draft_tokens,
         )
+    elif cfg.speculative_eagle_topk is None:
+        # Steps were given without a topk; use the chain default (topk=1).
+        declare_resolution(
+            server_args,
+            "_handle_eagle_family",
+            speculative_eagle_topk=1,
+        )
 
     if cfg.speculative_eagle_topk > 1 and getattr(
         model_config_of(server_args).hf_config, "dsa_draft_attends_to_own_chain", False
