@@ -305,6 +305,9 @@ async def generations(
                 request, "attention_backend_override"
             ),
             skip_softmax_params=request_extra_value(request, "skip_softmax_params"),
+            ulysses_comm_quantization=request_extra_value(
+                request, "ulysses_comm_quantization"
+            ),
             quality=_runtime_sampling_quality(request.quality),
             output_compression=request.output_compression,
             output_quality=request.output_quality,
