@@ -28,6 +28,19 @@ if TYPE_CHECKING:
     from sglang.srt.speculative.ngram_worker import NGRAMWorker
 
 
+def eagle_family_draft_moe_backends(algorithm) -> tuple[bool, bool]:
+    """The draft MoE build policy of EAGLE-style workers: EAGLE and frozen-KV
+    MTP drafts take their own runner and all-to-all backend, multi-layer EAGLE
+    drafts their own runner only, and every other draft the target's."""
+    from sglang.srt.runtime_context import get_spec
+
+    if algorithm.is_frozen_kv_mtp():
+        return True, True
+    if algorithm.is_eagle():
+        return True, not get_spec().enable_multi_layer_eagle
+    return False, False
+
+
 class SpeculativeAlgorithm(Enum):
     """Builtin speculative decoding algorithms. Plugin-registered ones are
     ``CustomSpecAlgo`` instances; ``from_string`` returns either type, and
@@ -197,6 +210,12 @@ class SpeculativeAlgorithm(Enum):
         return not (
             self.is_none() or self.is_ngram() or self.is_uno() or self.is_dfly()
         )
+
+    def draft_builds_with_own_moe_backends(self) -> tuple[bool, bool]:
+        """(own runner, own all-to-all): whether the worker builds its draft
+        with the draft's own MoE runner and all-to-all backend
+        (``--speculative-moe-*``) instead of the target's."""
+        return eagle_family_draft_moe_backends(self)
 
     def create_future_map(
         self,

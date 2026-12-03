@@ -5060,8 +5060,8 @@ class DeepseekV4ForCausalLM(
     @classmethod
     def shared_experts_fusion_disable_reason(cls, hf_config, quant_config):
         """V4 only fuses when explicitly asked to, and then the checkpoint must
-        carry exactly one shared expert. Asked by the loader before any layer is
-        built."""
+        carry exactly one shared expert. Asked once per model role, before the
+        model is built."""
         # Need to disable if quant precision mismatch, even if
         # --enforce-shared-experts-fusion is specified
         if quant_blocks_shared_experts_fusion(quant_config):

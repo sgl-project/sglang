@@ -12,7 +12,7 @@ One container owns process-static runtime state: `sglang.srt.runtime_context.Run
 |------|----------|-------|-----------|
 | raw config seed | `get_server_args()` | the published `ServerArgs` — the startup record, for debugging, dumps and provenance. **Business code does not read fields off it**: the read ratchet pins that at zero, and "Reading config: the seed is off limits" below says what to read instead, which forms the ratchet sees, and what is outside it by construction (a runtime-computed name; a whole-object hand-off) | published at process entry; re-publish is **last-publish-wins** (the tokenizer publish in the launcher process; sequential engine rebuild in one process, e.g. unit tests) and re-projects the bags; read-only |
 | resolved config | `get_exec()` `get_memory()` `get_schedule()` `get_model()` `get_spec()` `get_serving()` `get_observability()` `get_disagg()` `get_lora()` `get_mm()` `get_device()` | namespace **config bags** — the single source of truth for resolved config; leaves are real attributes (dynamo-traceable). Each is a **module function of no arguments**, and a module binds the name once: `manager.get_disagg()`, `self.get_disagg = get_disagg`, or a same-named import next to the bag one (`from model_loader import get_model`) all import fine and fail only when that path runs. `ruff --select F811` catches the import collision; `RuntimeContext` has no bag-named member and no `__getattr__`, so the member-call shapes are an `AttributeError` at call time — give it a delegating `__getattr__` and they go silent instead | projected at `publish` from the declarations over `server_args`' raw fields; mutated only via `get_context().override` |
-| runtime flags | `get_flags()` | state that is *not* a pure function of config: `capture` (cuda-graph lifecycle), `moe` (ACTIVE backends, swappable), `dp` (DP-attention runtime flags) | materialized at subsystem init; groups offer `override()` for tests |
+| runtime flags | `get_flags()` | state that is *not* a pure function of config: `capture` (cuda-graph lifecycle), `moe` (the served model's seeded MoE choices; a model's selection is the `get_model().moe_backends` leaf), `dp` (DP-attention runtime flags) | materialized at subsystem init; groups offer `override()` for tests |
 | resources | `get_resources()`, `get_stream(name)`, `get_buffer(name, factory)` | process-level handles: graph pools, EPLB state, EP dispatcher state, named side streams, workspace buffers | lazy; cleared by `reset_context()` |
 | per-forward | `get_forward()` | forward-scoped flags (multi-stream switch, MoE output buffer, attn-TP inputs, extend-in-batch) | contextvar-backed; `scoped(**kw)` restores on exit; new threads see defaults |
 | parallel | `get_parallel()` | one spelling per name: scoped override, then permanent stamp, then published parallel config leaf | ranks: stamped at publish; group handles: stamped at distributed init; configured and derived widths: after publish |
@@ -168,9 +168,7 @@ bag to override at all.
     outlives the scope and a target and its draft never see each other's value.
     A scope selects a value; it cannot resize weights, buffers or a captured
     graph built under another. A module may hand what it read to the submodules
-    it builds, and a consumer handed the model itself may read the model's own
-    value (the routed-experts capturer reads `model.shared_experts_config`). A
-    test controls the value by overriding the same leaf.
+    it builds. A test controls the value by overriding the same leaf.
   - **Built modules read it once, at construction, and keep it.** A layer, quant
     method or backend does not re-read it while executing; only per-batch code
     that owns no such module reads the leaf during execution.
@@ -493,14 +491,17 @@ under `sglang/srt/arg_groups/model_overrides/`, with the helpers from
   `run_post_process_pass` at its slot (reads a view, returns a declaration dict).
 - Values only knowable at load time are **per-model values**, not declarations:
   there is no `declare_load_time_override` any more. A model-family decision that
-  its checkpoint drives (shared-experts fusion) is a question the *loader* asks
-  the model class — `shared_experts_fusion_disable_reason(hf_config,
-  quant_config)`, a classmethod answering without an instance — at the single
-  model-instantiation point, together with how many shared experts it fuses
-  (`num_fusable_shared_experts(hf_config)`; an entry class without both hooks
-  fuses none). `resolve_shared_experts_config` returns one immutable config;
-  the loader scopes it through `get_model().override(shared_experts=config)`
-  while building and retains it on the resulting model. `num_shared_topk_slots`
+  its checkpoint drives (shared-experts fusion) is a question asked of the model
+  class — `shared_experts_fusion_disable_reason(hf_config, quant_config)`, a
+  classmethod answering without an instance — together with how many shared
+  experts it fuses (`num_fusable_shared_experts(hf_config)`; an entry class
+  without both hooks fuses none). The scheduler asks it once per model role,
+  before any worker exists, under the MoE choices that role's layers are built
+  with and with the quant config its loader builds it with
+  (`ModelExecutionConfig.shared_experts`); the runner's `model_context()`
+  selects it for loading, construction and execution. A caller that builds a
+  model without a runner binds `resolve_model_shared_experts` itself.
+  `resolve_shared_experts_config` returns one immutable config. `num_shared_topk_slots`
   derives from the fused count and frozen Waterfill policy, so ordinary routing
   and Waterfill cannot both claim the shared slots. `TopK`/`HashTopK` retain the
   same config; `top_k` counts only routed experts at construction.
@@ -533,9 +534,13 @@ not for a new per-model value: a flag group is process-wide, so it follows
 - Groups are typed dataclasses on `Flags` (`capture` / `moe` / `dp`): typo-safe writes,
   transactional test-only `override(**kw)` context manager.
 - `flags.moe` is materialized by `initialize_moe_config()` at scheduler init (it
-  reads `exec.moe` / `spec` / `model`, and takes no record);
-  accessors (`get_moe_a2a_backend` etc.) are thin shims with lazy defaults. The speculative
-  contexts (`speculative_moe_backend_context`) swap the ACTIVE leaves around draft forwards.
+  reads `exec.moe` / `spec` / `model`, and takes no record). Its runner, all-to-all and
+  FP4-allgather fields are the served model's seeded choices, not the active values: each
+  model's MoE choices are resolved into its execution entry, and accessors
+  (`get_moe_a2a_backend` etc.) read the `get_model().moe_backends` leaf the model scope
+  selects, falling back to the seeded fields when no table is installed. The speculative
+  contexts (`speculative_moe_backend_context`) select the draft's choices through a scoped
+  override of that leaf; they never write the flags.
 - `flags.dp` is materialized by `initialize_dp_attention`; `is_dp_attention_enabled()` is a
   shim over `flags.dp.enabled`.
 - Adding a leaf: declare the dataclass field with a default equal to the pre-init behavior,
@@ -667,7 +672,7 @@ Never module-skip a test "until the migration settles" — seed the context inst
   narrower and named: `draft_model_build_scope()` for the draft's construction-time
   MoE settings (the speculative-scope marker, boundary reduction and the MegaMoE MMA
   type), `speculative_moe_backend_context()` for the runner backends. Shared-expert
-  fusion is not among them: the loader resolves it for each model it builds.
+  fusion is not among them: each model role's entry carries its own.
 - **Registry-completeness timing**: a gate that consults an extensible list is only correct
   after the registrars ran (platform `init_backend()` at module import). See "load-time vs
   resolution-time".

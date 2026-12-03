@@ -4,6 +4,7 @@ import unittest
 from types import SimpleNamespace
 from unittest import mock
 
+from sglang.srt.configs.model_execution import ModelExecutionConfig
 from sglang.srt.configs.shared_experts import SharedExpertsConfig
 from sglang.srt.model_executor import model_runner as mr
 from sglang.srt.model_executor.model_runner import ModelRunner
@@ -25,7 +26,11 @@ class TestModelScopePhases(CustomTestCase):
             fusion_disabled=False, num_fused_shared_experts=1
         )
         self.runner = ModelRunner.__new__(ModelRunner)
-        self.runner.model = SimpleNamespace(shared_experts_config=self.layout)
+        self.runner.model = SimpleNamespace()
+        # No table is installed in this process, so the runner's own entry is used.
+        self.runner._unresolved_role_config = ModelExecutionConfig(
+            shared_experts=self.layout
+        )
         self.runner.is_draft_worker = True
         self.runner.spec_aux_config = mock.MagicMock()
         self.runner.model_config = SimpleNamespace(is_layer_types_hybrid_swa=False)

@@ -18,6 +18,7 @@ from sglang.srt.configs.model_execution import (
     resolve_model_execution_configs,
 )
 from sglang.srt.configs.qwen3_next import Qwen3NextConfig
+from sglang.srt.configs.shared_experts import SharedExpertsConfig
 from sglang.srt.layers.attention.attention_registry import (
     _check_runner_linear_attn_facts,
 )
@@ -73,7 +74,14 @@ class TestDraftBindsTargetState(CustomTestCase):
         self.target = _model_config(is_draft=False, ssm_dtype="bfloat16")
         # The MTP checkpoint omits the field: its unused metadata says float32.
         self.draft = _model_config(is_draft=True, ssm_dtype=None)
-        with patch.object(LinearAttnPlatformFacts, "probe", return_value=_CPU):
+        with (
+            patch.object(LinearAttnPlatformFacts, "probe", return_value=_CPU),
+            # These configs describe linear attention only.
+            patch(
+                "sglang.srt.configs.model_execution.resolve_role_shared_experts",
+                return_value=SharedExpertsConfig(),
+            ),
+        ):
             self.table = resolve_model_execution_configs(
                 {ModelRole.TARGET: self.target, ModelRole.DRAFT: self.draft}
             )

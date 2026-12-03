@@ -22,7 +22,10 @@ from sglang.srt.layers.moe import mega_moe
 from sglang.srt.layers.moe import topk as topk_module
 from sglang.srt.layers.moe.fused_moe_triton import layer as fused_moe_layer_module
 from sglang.srt.layers.moe.topk import TopK
-from sglang.srt.layers.moe.utils import draft_model_build_scope
+from sglang.srt.layers.moe.utils import (
+    draft_model_build_scope,
+    is_w4a4_mxfp4_megamoe_enabled,
+)
 from sglang.srt.layers.quantization.unquant import UnquantizedFusedMoEMethod
 from sglang.srt.model_executor.forward_context import ForwardContext, forward_context
 from sglang.srt.runtime_context import (
@@ -510,9 +513,11 @@ class TestDeepGemmMegaMoeApi(CustomTestCase):
         ):
             with self.assertRaisesRegex(RuntimeError, "draft build failed"):
                 with draft_model_build_scope():
-                    self.assertTrue(get_exec().moe.enable_w4a4_mxfp4_megamoe)
+                    self.assertTrue(is_w4a4_mxfp4_megamoe_enabled())
                     raise RuntimeError("draft build failed")
 
+            self.assertFalse(is_w4a4_mxfp4_megamoe_enabled())
+            # The operator's value is never rewritten.
             self.assertFalse(get_exec().moe.enable_w4a4_mxfp4_megamoe)
             target = self._build_fused_moe()
             self.assertEqual(mega_moe._mega_moe_mma_type(target), "fp8xfp4")

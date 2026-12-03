@@ -91,9 +91,9 @@ def build_draft_tp_worker(
     )
     from sglang.srt.layers.moe.utils import draft_model_build_scope
 
-    # Not swapping runner_backend here is deliberate: these workers run the
-    # draft outside speculative_moe_backend_context, so a build-only swap would
-    # build and execute under different backends.
+    # Not selecting the draft's own runner backend here is deliberate: these
+    # workers run the draft outside speculative_moe_backend_context, so a
+    # build-only choice would build and execute under different backends.
     with draft_model_build_scope():
         draft_worker = draft_worker_cls(
             server_args=server_args,
