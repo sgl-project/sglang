@@ -232,8 +232,9 @@ class TestPPPrefillLoopAppliesChunkedAbort(CustomTestCase):
                         envs.SGLANG_ENABLE_PP_PD_PREFILL_EARLY_SEND.override(
                             local_vote
                         ),
-                        patch("torch.distributed.all_gather_object", side_effect=gather)
-                        as all_gather,
+                        patch(
+                            "torch.distributed.all_gather_object", side_effect=gather
+                        ) as all_gather,
                         self.assertRaises(StopIteration),
                     ):
                         sched.event_loop_pp_disagg_prefill()

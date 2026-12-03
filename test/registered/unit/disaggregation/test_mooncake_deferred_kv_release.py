@@ -311,7 +311,11 @@ class TestMooncakeLastChunkWithoutAux(CustomTestCase):
     def test_only_non_last_pp_stages_can_omit_last_chunk_aux(self):
         for flag in (False, True):
             for pp_size, pp_rank in ((1, 0), (2, 0), (2, 1), (4, 2), (4, 3)):
-                for is_last_chunk, aux_index in ((False, None), (True, None), (True, 0)):
+                for is_last_chunk, aux_index in (
+                    (False, None),
+                    (True, None),
+                    (True, 0),
+                ):
                     with (
                         self.subTest(
                             flag=flag,
@@ -336,7 +340,11 @@ class TestMooncakeLastChunkWithoutAux(CustomTestCase):
                                 aux_index=aux_index,
                             )
 
-                        if is_last_chunk and aux_index is None and pp_rank == pp_size - 1:
+                        if (
+                            is_last_chunk
+                            and aux_index is None
+                            and pp_rank == pp_size - 1
+                        ):
                             with self.assertRaises(AssertionError):
                                 add_chunk()
                         else:
