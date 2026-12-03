@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+from pathlib import Path
 from typing import TYPE_CHECKING
 
 import torch
+from torch.utils.cpp_extension import load_inline
 
 from sglang.kernels.arch import current_arch
 from sglang.kernels.jit.utils import cache_once, load_jit
@@ -16,6 +18,74 @@ from sglang.srt.utils.custom_op import register_custom_op
 
 if TYPE_CHECKING:
     from tvm_ffi.module import Module
+
+
+_PTX_DISCOVERY_CUDA_SOURCE = r"""
+#include "diffusion/ltx2_qknorm_split_rope_vibecuda.cuh"
+
+void ltx2_qknorm_split_rope_vibecuda_emit_kernels(
+    tvm::ffi::TensorView q_out,
+    tvm::ffi::TensorView k_out,
+    tvm::ffi::TensorView q,
+    tvm::ffi::TensorView q_cos,
+    tvm::ffi::TensorView q_sin,
+    tvm::ffi::TensorView q_weight,
+    tvm::ffi::TensorView k,
+    tvm::ffi::TensorView k_cos,
+    tvm::ffi::TensorView k_sin,
+    tvm::ffi::TensorView k_weight,
+    double eps,
+    int64_t num_heads,
+    int64_t head_dim) {
+  sglang::ltx2_qknorm_split_rope_vibecuda::VibeCUDALTX2QKNormSplitRopeKernel::run(
+      q_out, k_out, q, q_cos, q_sin, q_weight, k, k_cos, k_sin, k_weight,
+      eps, num_heads, head_dim);
+}
+
+int ltx2_qknorm_split_rope_vibecuda_verification_build() {
+  return 6;
+}
+"""
+
+
+def _build_ltx2_qknorm_split_rope_vibecuda_for_verification():
+    """Expose the integrated header to CPU-only static PTX discovery."""
+    from tvm_ffi.libinfo import (
+        find_dlpack_include_path,
+        find_include_path,
+        find_libtvm_ffi,
+    )
+
+    jit_root = Path(__file__).resolve().parents[3] / "jit"
+    major, minor = torch.cuda.get_device_capability()
+    if (major, minor) not in ((10, 0), (10, 3)):
+        raise RuntimeError(
+            "LTX-2 verification builds require SM100 or SM103; "
+            f"got SM{major}{minor}"
+        )
+    target = f"{major}{minor}a"
+    return load_inline(
+        name="ltx2_qknorm_split_rope_vibecuda_verification",
+        cpp_sources=[
+            "int ltx2_qknorm_split_rope_vibecuda_verification_build();"
+        ],
+        cuda_sources=[_PTX_DISCOVERY_CUDA_SOURCE],
+        functions=["ltx2_qknorm_split_rope_vibecuda_verification_build"],
+        extra_cuda_cflags=[
+            "-O3",
+            "-std=c++20",
+            f"-DSGL_CUDA_ARCH={major * 100 + minor * 10}",
+            f"-gencode=arch=compute_{target},code=sm_{target}",
+        ],
+        extra_ldflags=[find_libtvm_ffi()],
+        extra_include_paths=[
+            str(jit_root / "csrc"),
+            str(jit_root / "include"),
+            find_include_path(),
+            find_dlpack_include_path(),
+        ],
+        verbose=False,
+    )
 
 
 def _require_supported_arch(x: torch.Tensor) -> bool:
