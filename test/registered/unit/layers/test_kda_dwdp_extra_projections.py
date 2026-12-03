@@ -283,11 +283,19 @@ class TestKdaDwdpExtraProjections(CustomTestCase):
             )
 
         # Pretend only kda was bound; shared, latent, and mla stayed unbound.
+        call_order = []
         mgr.kda._store = MagicMock()
-        mgr.kda.build = MagicMock()
-        mgr.build()
+        mgr.kda.build = MagicMock(side_effect=lambda: call_order.append("build"))
+        with (
+            patch("torch.cuda.is_available", return_value=True),
+            patch(
+                "torch.cuda.empty_cache",
+                side_effect=lambda: call_order.append("empty_cache"),
+            ),
+        ):
+            mgr.build()
         self.assertEqual(mgr._families, [mgr.kda])
-        mgr.kda.build.assert_called_once()
+        self.assertEqual(call_order, ["empty_cache", "build"])
         # Layer 2 still needs the post-last-kda wrap hook, whereas a dropped family
         # (e.g. if kda were also unbound) would clear hooks completely.
         self.assertTrue(mgr.needs_layer_hook(0))

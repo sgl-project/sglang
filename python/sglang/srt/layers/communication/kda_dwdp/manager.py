@@ -353,6 +353,13 @@ class KdaDwdp:
 
     def build(self) -> None:
         self._families = [w for w in self._families if w.is_bound]
+        if torch.cuda.is_available() and any(
+            w._device.type == "cuda" for w in self._families
+        ):
+            # Rebinding dense parameters frees their storage into PyTorch's
+            # caching allocator; return those blocks to the CUDA driver before
+            # map_shards() allocates VMM shards via cuMemCreate.
+            torch.cuda.empty_cache()
         for w in self._families:
             w.build()
 
