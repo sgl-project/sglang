@@ -164,9 +164,19 @@ class BreakableCudaGraphBackend(DedupedCudaGraphMixin, BaseBreakableGraphBackend
             )
             if capacity_rows is None:
                 capacity_rows = size
-            self._shared_output_buffer = self._alloc_full_buffer(
-                warmup_out, capacity_rows
+            # The shared output buffer is overwritten on every replay and can
+            # be paused without CPU backup.
+            alloc_ctx = (
+                self._memory_saver_adapter.region(
+                    tag=GPU_MEMORY_TYPE_CUDA_GRAPH, enable_cpu_backup=False
+                )
+                if self._segment_capture is not None
+                else nullcontext()
             )
+            with alloc_ctx:
+                self._shared_output_buffer = self._alloc_full_buffer(
+                    warmup_out, capacity_rows
+                )
         buffer = self._shared_output_buffer
         with (
             self._hicache_graph_events.capture_scope()
