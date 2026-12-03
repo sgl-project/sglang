@@ -225,7 +225,13 @@ def is_mega_moe_experts_ready(experts) -> bool:
     if not experts._mega_moe_weights_built:
         return False
     if _device_sm == 90:
-        return is_sm90_fp8_mega_moe_available(experts)
+        from sglang.srt.layers.moe.mega_moe_sm90_fi_nvfp4 import (
+            is_sm90_fi_nvfp4_mega_moe_available,
+        )
+
+        return is_sm90_fp8_mega_moe_available(experts) or (
+            is_sm90_fi_nvfp4_mega_moe_available(experts)
+        )
     # The SM100 mega kernels exist for compute capability 10.x only.
     return _device_sm // 10 == 10
 
@@ -338,6 +344,20 @@ def forward_mega_moe(
 def _mega_moe_buffer(moe: DeepseekV2MoE):
     from sglang.srt.runtime_context import get_parallel
 
+    if _device_sm == 90 and moe.experts._mega_moe_sm90_fi_nvfp4:
+        from sglang.srt.layers.moe.mega_moe_sm90_fi_nvfp4 import (
+            get_sm90_fi_nvfp4_symm_buffer,
+        )
+
+        return get_sm90_fi_nvfp4_symm_buffer(
+            get_parallel().moe_ep_group.device_group,
+            num_experts=moe.experts.num_experts,
+            cap=envs.SGLANG_OPT_DEEPGEMM_MEGA_MOE_NUM_MAX_TOKENS_PER_RANK.get(),
+            top_k=moe.config.num_experts_per_tok + moe.num_fused_shared_experts,
+            hidden=moe.config.hidden_size,
+            intermediate=moe.config.moe_intermediate_size,
+            activation_clamp=moe.experts.moe_runner_config.swiglu_limit,
+        )
     return _get_mega_moe_symm_buffer(
         get_parallel().moe_ep_group.device_group,
         num_experts=moe.experts.num_experts,
@@ -586,6 +606,39 @@ def run_mega_routed_experts(
         f"{num_max_tokens_per_rank}; raise the env var or lower "
         f"--cuda-graph-max-bs-decode / --chunked-prefill-size accordingly"
     )
+
+    if _device_sm == 90 and experts._mega_moe_sm90_fi_nvfp4:
+        from sglang.srt.layers.moe.mega_moe_sm90_fi_nvfp4 import (
+            get_sm90_fi_nvfp4_symm_buffer,
+            run_sm90_fi_nvfp4_mega_routed,
+        )
+
+        if num_tokens > 0:
+            ids, wts = topk_ids, topk_weights
+        else:
+            ids = hidden_states.new_empty((0, top_k), dtype=torch.int32)
+            wts = hidden_states.new_empty((0, top_k), dtype=torch.float32)
+        if buf is None:
+            buf = get_sm90_fi_nvfp4_symm_buffer(
+                get_parallel().moe_ep_group.device_group,
+                num_experts=experts.num_experts,
+                cap=num_max_tokens_per_rank,
+                top_k=top_k,
+                hidden=hidden_size,
+                intermediate=intermediate_size,
+                activation_clamp=activation_clamp,
+            )
+        return run_sm90_fi_nvfp4_mega_routed(
+            experts=experts,
+            hidden_states=hidden_states,
+            topk_ids=ids,
+            topk_weights=wts,
+            num_tokens=num_tokens,
+            buf=buf,
+            hidden_size=hidden_size,
+            top_k=top_k,
+            routed_scaling_factor=routed_scaling_factor,
+        )
 
     mma_type = _mega_moe_mma_type(experts)
     if buf is None:
