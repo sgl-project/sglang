@@ -61,11 +61,19 @@ class TestBoundaryOutputPolicy(unittest.TestCase):
     def test_dp_skip_and_collective_are_selected_together(self):
         import itertools
 
-        for policy, varlen, max_len, can_rs in itertools.product(
-            ("ar", "rs", "rsv", "rs+rsv"), (False, True), (False, True), (False, True)
+        for policy, varlen, gatherv, max_len, can_rs in itertools.product(
+            ("ar", "rs", "rsv", "rs+rsv"),
+            (False, True),
+            (False, True),
+            (False, True),
+            (False, True),
         ):
             with self.subTest(
-                policy=policy, varlen=varlen, max_len=max_len, can_rs=can_rs
+                policy=policy,
+                varlen=varlen,
+                gatherv=gatherv,
+                max_len=max_len,
+                can_rs=can_rs,
             ):
                 parallel = fixture.parallel_of(attn_dp=2, attn_tp=1)
                 # Whether the DP return is the reduce-scatterv is the configuration's.
@@ -85,6 +93,8 @@ class TestBoundaryOutputPolicy(unittest.TestCase):
                     calls.append("AR")
                     return value * 2
 
+                # The generic boundary retains its configured return even
+                # when gathering variable-length rows.
                 selected = (
                     "dp_reduce_scatterv"
                     if varlen and policy in ("rsv", "rs+rsv")
@@ -95,6 +105,7 @@ class TestBoundaryOutputPolicy(unittest.TestCase):
                 with (
                     fixture.planning(parallel),
                     patch_communicator("can_use_dp_reduce_scatter", lambda: can_rs),
+                    patch_communicator("dp_gather_is_variable", lambda batch: gatherv),
                     patch_communicator("to_dp_local", move),
                     patch_communicator("sum_output", summed),
                 ):
@@ -110,6 +121,23 @@ class TestBoundaryOutputPolicy(unittest.TestCase):
                     ["AR", selected] if selected == "_dp_scatter_step" else [selected],
                 )
                 self.assertEqual(result.shape, (1, 4))
+
+    def test_variable_gather_return_requires_the_callers_policy(self):
+        from sglang.srt.layers.layer_boundary import exit as boundary_exit
+        from sglang.srt.layers.layer_boundary.ops import dp_reduce_scatterv
+
+        for may_reduce_scatterv in (False, True):
+            with (
+                self.subTest(may_reduce_scatterv=may_reduce_scatterv),
+                patch_communicator("dp_gather_is_variable", lambda batch: True),
+            ):
+                selected = boundary_exit.select_dp_return(
+                    self.batch(max_len=False),
+                    may_reduce_scatter=False,
+                    may_reduce_scatterv=may_reduce_scatterv,
+                    reduce_scatterv=False,
+                )
+            self.assertIs(selected, dp_reduce_scatterv if may_reduce_scatterv else None)
 
     def test_complete_now_sums_then_only_scatters(self):
         # The operation-scheduled path (two-batch overlap) never defers: it

@@ -1,6 +1,7 @@
 ---
 title: Hy4 preview
 description: "Deploy Tencent Hy4 preview with SGLang — launch recipes for the 770B-parameter Mixture-of-Experts model with MLA, DeepSeek Sparse Attention (DSA), and MTP speculative decoding, in BF16 on H200/B200/B300/GB300 and MXFP8 on Blackwell GPUs."
+modalities: [text]
 ---
 
 ## Deployment
