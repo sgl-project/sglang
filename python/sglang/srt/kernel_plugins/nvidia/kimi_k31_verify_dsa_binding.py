@@ -101,9 +101,13 @@ class K31SparseVerifyHostBinding(K31VerifyHostBinding):
         return view
 
     def graph_variants(self):
+        if not self.supports_aux_stream():
+            return None
         return self.graph_policy
 
     def can_run_graph(self, built, forward_batch):
+        if not self.supports_aux_stream():
+            return False
         return forward_batch.forward_mode.is_target_verify()
 
     def plan(self, built, input_ids, forward_batch, *args, **kwargs):

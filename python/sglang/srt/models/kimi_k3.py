@@ -16,6 +16,7 @@ from typing import TYPE_CHECKING, List, Optional, Tuple
 
 import torch
 from torch import nn
+from transformers import PretrainedConfig
 
 from sglang.kernels.ops.attention.fla.fused_norm_gate import FusedRMSNormGated
 from sglang.srt.configs.kimi_k3 import KimiK3Config
@@ -178,6 +179,7 @@ _aiter_k3_opt = get_bool_env_var("SGLANG_AITER_K3_OPT")
 if _is_gfx95:
     from sglang.srt.models.kimi_k3_amd.kimi_k3_hip import (
         aggregate_stream_hip,
+        gather_stream_rows_hip,
         k3_bf16_gemm_hip,
         kda_f_b_gemm_hip,
         mono_output_gate_hip,
@@ -221,6 +223,33 @@ def _k3_side_stream_max_tokens() -> int:
 
 def _cdiv(a: int, b: int) -> int:
     return (a + b - 1) // b
+
+
+_DSPARK_AUX_HIDDEN_STREAMS = ("attn_res", "prefix")
+
+
+def _dspark_aux_hidden_stream(draft_cfg: PretrainedConfig) -> str:
+    fields = draft_cfg.to_dict()
+    dflash_config = fields.get("dflash_config")
+    if dflash_config is None:
+        dflash_config = {}
+    elif not isinstance(dflash_config, dict):
+        raise ValueError(
+            f"dflash_config must be a JSON object, got {type(dflash_config).__name__}."
+        )
+    stream = dflash_config.get("aux_hidden_stream")
+    if stream is None:
+        # A speculators export taps layer outputs, the prefix stream;
+        # its normalizer (configs/speculators.py) writes no dflash_config.
+        speculators = fields.get("speculators_model_type") == "dspark"
+        stream = "prefix" if speculators else "attn_res"
+    stream = str(stream)
+    if stream not in _DSPARK_AUX_HIDDEN_STREAMS:
+        raise ValueError(
+            f"Unknown dflash_config.aux_hidden_stream {stream!r}; "
+            f"expected one of {_DSPARK_AUX_HIDDEN_STREAMS}."
+        )
+    return stream
 
 
 def _uses_modelopt_fp8_pb_wo(
@@ -3486,6 +3515,7 @@ class KimiK3LinearModel(nn.Module):
         self.config = config
         self.pp_group = get_parallel().pp_group
         self.dspark_layers_to_capture: Optional[list[int]] = None
+        self.dspark_aux_hidden_stream: str = "attn_res"
         self._dp_attention = is_dp_attention_enabled()
         # Whether K3's SP collective is enabled on this rank, which the layers'
         # stage declarations depend on: settled once, before any is built.
@@ -3669,8 +3699,9 @@ class KimiK3LinearModel(nn.Module):
         captures = self.dspark_layers_to_capture or ()
         # On the standard residual path the stream a layer hands on is what the
         # next layer's attention input reads, captured there on every row (the
-        # final norm's, after the last layer). The bank's is the mixture the
-        # next read would form, captured after the layer.
+        # final norm's, after the last layer). On the bank path, `prefix`
+        # returns the residual snapshot and `attn_res` returns the next
+        # consumer's weighted mixture.
         captures_at_input = self.attn_bank is None
         if (
             self.dspark_layers_to_capture is not None
@@ -3758,11 +3789,16 @@ class KimiK3LinearModel(nn.Module):
         hidden_states: torch.Tensor,
         forward_batch: ForwardBatch,
     ) -> torch.Tensor:
-        """Stream value after `layer_idx` on the bank path: the pre-norm
-        mixture its next consumer would compute (next layer's attention side;
-        output side for the last layer). The standard path captures at the
-        next input instead."""
+        """Stream value after `layer_idx` on the bank path: `prefix` returns the
+        residual snapshot; `attn_res` returns the next consumer's weighted mixture."""
         hidden_states = residual_batch.snapshot(hidden_states, forward_batch)
+        # A prefix draft reads the stream rows themselves, on every row.
+        if self.dspark_aux_hidden_stream == "prefix":
+            if _is_gfx95:
+                return gather_stream_rows_hip(
+                    bank=self.attn_bank.require(), hidden_states=hidden_states
+                )
+            return hidden_states
         if layer_idx + 1 < self.end_layer:
             next_layer = self.layers[layer_idx + 1]
             score_proj = next_layer.self_attention_res_proj
@@ -3894,7 +3930,19 @@ class KimiK3LinearForCausalLM(nn.Module):
             return 0
         return len(self.model.dspark_layers_to_capture) * self.config.hidden_size
 
+    def set_dspark_aux_hidden_stream(self, draft_hf_config: PretrainedConfig) -> None:
+        self.model.dspark_aux_hidden_stream = _dspark_aux_hidden_stream(draft_hf_config)
+
     def set_dspark_layers_to_capture(self, layer_ids: list[int]) -> None:
+        self._set_aux_layers_to_capture(layer_ids=layer_ids)
+
+    def set_dflash_layers_to_capture(self, layer_ids: list[int]) -> None:
+        # DFLASH target_layer_ids name layer outputs, which is what the DSPARK
+        # taps already capture here, so reuse them without the usual +1 shift.
+        self.model.dspark_aux_hidden_stream = "attn_res"
+        self._set_aux_layers_to_capture(layer_ids=layer_ids)
+
+    def _set_aux_layers_to_capture(self, layer_ids: list[int]) -> None:
         if layer_ids is None:
             raise ValueError(
                 "DSPARK requires explicit layer_ids for aux hidden capture."
@@ -3907,11 +3955,6 @@ class KimiK3LinearForCausalLM(nn.Module):
             )
         self.capture_aux_hidden_states = True
         self.model.dspark_layers_to_capture = list(layer_ids)
-
-    def set_dflash_layers_to_capture(self, layer_ids: list[int]) -> None:
-        # DFLASH target_layer_ids name layer outputs, which is what the DSPARK
-        # taps already capture here, so reuse them without the usual +1 shift.
-        self.set_dspark_layers_to_capture(layer_ids)
 
     @torch.no_grad()
     def forward(
@@ -4536,6 +4579,13 @@ class KimiK3ForConditionalGeneration(nn.Module):
                 "DSPARK layer capture is not available in encoder-only mode"
             )
         self.language_model.set_dspark_layers_to_capture(layer_ids)
+
+    def set_dspark_aux_hidden_stream(self, draft_hf_config: PretrainedConfig) -> None:
+        if self.language_model is None:
+            raise AttributeError(
+                "DSPARK layer capture is not available in encoder-only mode"
+            )
+        self.language_model.set_dspark_aux_hidden_stream(draft_hf_config)
 
     def get_aux_hidden_states_width(self) -> int:
         if self.language_model is None:

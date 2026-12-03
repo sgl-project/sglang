@@ -859,6 +859,15 @@ class ModelRunner:
         self.maybe_enable_batch_invariant_mode()
         self.configure_kv_cache_dtype()
         # after every post-load change to the model, before the KV cache is sized
+        if (
+            self.spec_aux_config.dflash_use_aux_hidden_state
+            and self.spec_aux_config.is_dspark
+            and self.spec_aux_config.draft_model_config is not None
+            and hasattr(self.model, "set_dspark_aux_hidden_stream")
+        ):
+            self.model.set_dspark_aux_hidden_stream(
+                self.spec_aux_config.draft_model_config.hf_config
+            )
         install_megakernel(
             model=self.model,
             hf_config=self.model_config.hf_config,
@@ -1250,6 +1259,11 @@ class ModelRunner:
             dflash_use_aux_hidden_state=self.spec_aux_config.dflash_use_aux_hidden_state,
             dflash_target_layer_ids=self.spec_aux_config.dflash_target_layer_ids,
             is_dspark=self.spec_aux_config.is_dspark,
+            draft_hf_config=(
+                self.spec_aux_config.draft_model_config.hf_config
+                if self.spec_aux_config.draft_model_config is not None
+                else None
+            ),
         )
         # Resolve before building: backends read the pair off the runner while
         # they construct (the FlashInfer KV-access check).
