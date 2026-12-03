@@ -1101,7 +1101,12 @@ class SchedulerBatchResultProcessor:
                     continue
                 if req.grammar is not None and still_in_batch_rows[i]:
                     self._accept_grammar_tokens(req, next_token_ids[i])
-                output_ids.append([next_token_ids[i]])
+                if self.uocr_runtime is not None and self.uocr_runtime.splices_prefill(
+                    req
+                ):
+                    output_ids.append([])
+                else:
+                    output_ids.append([next_token_ids[i]])
         result.output_ids = output_ids
         result.grammar_rejected_rows = grammar_rejected_rows
         return output_ids

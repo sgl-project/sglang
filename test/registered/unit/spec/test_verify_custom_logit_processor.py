@@ -12,7 +12,7 @@ from sglang.srt.managers.schedule_batch import ScheduleBatch
 from sglang.srt.managers.scheduler import Scheduler
 from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.sampling.custom_logit_processor import (
-    ROW_PREFIX_KEY,
+    UNCOMMITTED_OUTPUT_IDS_KEY,
     CustomLogitProcessor,
 )
 from sglang.srt.sampling.host_verify_tree import HostVerifyTree
@@ -46,21 +46,22 @@ class _Req:
 
 
 class _CountUp(CustomLogitProcessor):
-    """Forces the token after the last one the row sees, its draft prefix included."""
+    """Forces the token after the last one the row sees, its uncommitted output
+    ids included."""
 
-    supports_row_prefix = True
+    supports_uncommitted_output_ids = True
 
     def __call__(self, logits, custom_param_list):
         for i, params in enumerate(custom_param_list):
             req = params["__req__"]
-            last = [*req.output_ids, *params.get(ROW_PREFIX_KEY, ())][-1]
+            last = [*req.output_ids, *params.get(UNCOMMITTED_OUTPUT_IDS_KEY, ())][-1]
             logits[i, :] = -float("inf")
             logits[i, last + 1] = 0.0
         return logits
 
 
-class _CountUpWithoutRowPrefix(_CountUp):
-    supports_row_prefix = False
+class _CountUpWithoutUncommitted(_CountUp):
+    supports_uncommitted_output_ids = False
 
 
 def _chain():
@@ -136,7 +137,7 @@ def _verify(batch, verify_input):
     )
 
 
-class TestPendingOutputIdsLeadRowPrefixes(CustomTestCase):
+class TestPendingOutputIdsLeadDraftPath(CustomTestCase):
     def test_adjust_calls_the_barrier_once_before_the_grammar_mask(self):
         batch = _batch(_CountUp(), greedy=True, device="cpu")
         batch.sampling_info.facts = SamplingFacts(
@@ -158,7 +159,7 @@ class TestPendingOutputIdsLeadRowPrefixes(CustomTestCase):
             patch(
                 f"{module}.apply_custom_logit_processor",
                 side_effect=lambda t, info, **kwargs: seen.append(
-                    kwargs["row_prefixes"]
+                    kwargs["uncommitted_output_ids"]
                 ),
             ),
         ):
@@ -213,7 +214,7 @@ class TestCustomLogitProcessorSync(CustomTestCase):
     def test_sync_without_the_barrier_for_a_first_row_only_processor_or_mixed(self):
         for name, processor, mixed_chunk, want in [
             ("DFLY", _CountUp(), False, False),
-            ("EAGLE", _CountUpWithoutRowPrefix(), False, True),
+            ("EAGLE", _CountUpWithoutUncommitted(), False, True),
             ("EAGLE", _CountUp(), True, True),
             ("NGRAM", _CountUp(), False, True),
         ]:
@@ -310,7 +311,7 @@ def _logits(layout, bs, *, peak):
 
 @unittest.skipUnless(torch.cuda.is_available(), "needs CUDA")
 class TestTreeVerifyCustomLogitProcessor(CustomTestCase):
-    def test_processor_sees_each_row_prefix_or_commits_one_token(self):
+    def test_processor_sees_each_rows_uncommitted_ids_or_commits_one_token(self):
         group = SimpleNamespace(world_size=1)
         parallel = SimpleNamespace(tp_group=group, attn_tp_group=group)
         spec = SimpleNamespace(
@@ -324,9 +325,9 @@ class TestTreeVerifyCustomLogitProcessor(CustomTestCase):
             ("eagle-tree", _tree()),
             ("ngram", _tree()),
         ]
-        # A row-prefix processor accepts the whole path; without the declaration,
-        # its request keeps the first token only.
-        processors = [(_CountUp(), [2, 3, 4]), (_CountUpWithoutRowPrefix(), [2])]
+        # A processor reading uncommitted output ids accepts the whole path;
+        # without the declaration, its request keeps the first token only.
+        processors = [(_CountUp(), [2, 3, 4]), (_CountUpWithoutUncommitted(), [2])]
         for (kind, layout), ((processor, accept), greedy) in itertools.product(
             cases, itertools.product(processors, (True, False))
         ):
