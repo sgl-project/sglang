@@ -463,7 +463,10 @@ def test_generated_ninja_keeps_depfiles_on_disk():
     assert "depfile = $out.d" in text
 
 
-def test_pure_cpp_module_does_not_link_the_gpu_runtime():
+@pytest.mark.parametrize("cudart_name", ["libcudart.so", "libcudart.so.13"])
+def test_pure_cpp_module_does_not_link_the_gpu_runtime(
+    tmp_path, monkeypatch, cudart_name
+):
     """A module with no `.cu` sources must not ask the linker for libcudart.
 
     `ngram_corpus` is five .cpp files and no device code, and it is built on
@@ -471,13 +474,22 @@ def test_pure_cpp_module_does_not_link_the_gpu_runtime():
     `cannot find -lcudart`. tvm-ffi keyed the runtime flags off the presence of
     `.cu` sources for exactly this reason.
     """
+    # CUDA pip wheels may ship only the versioned soname, without libcudart.so.
+    (tmp_path / cudart_name).touch()
+    monkeypatch.setattr(toolchain, "cuda_lib_dir", lambda: str(tmp_path))
     cpu_only = _spec(cpp_files=("/tmp/a.cpp",), cpp_wrappers=(), header_only=False)
     ldflags = next(
         line
         for line in ninja.generate(cpu_only).splitlines()
         if line.startswith("ldflags = ")
     )
-    gpu_runtime_flags = {"-lcudart", "-lamdhip64", "-lhggcrt1", "-lhggc"}
+    gpu_runtime_flags = {
+        "-lcudart",
+        f"-l:{cudart_name}",
+        "-lamdhip64",
+        "-lhggcrt1",
+        "-lhggc",
+    }
     assert not gpu_runtime_flags.intersection(ldflags.split())
 
     with_device = _spec(cuda_files=("/tmp/a.cu",), cpp_wrappers=(), header_only=False)
@@ -491,7 +503,8 @@ def test_pure_cpp_module_does_not_link_the_gpu_runtime():
     elif toolchain.is_hip_runtime():
         assert "-lamdhip64" in ldflags.split()
     else:
-        assert "-lcudart" in ldflags.split()
+        expected = "-lcudart" if cudart_name == "libcudart.so" else f"-l:{cudart_name}"
+        assert expected in ldflags.split()
 
 
 def test_generated_ninja_is_deterministic():
