@@ -156,10 +156,10 @@ bag to override at all.
   process) has one shape:
   - **Resolved once per model, immutable.** One resolver decides it; nothing
     downstream re-derives it or adjusts it.
-  - **Owned per model, never per role.** It is not kept in a runtime flag group
-    (`get_flags()`), and keeping a target and its draft apart never relies on a
-    speculative copy of the value or on hand-written save/restore around a
-    draft build.
+  - **Owned per model.** It describes one model and is not kept in a runtime
+    flag group (`get_flags()`); keeping a target and its draft apart never
+    relies on a speculative copy of the value or on hand-written save/restore
+    around a draft build.
   - **Read from the `get_model()` namespace.** The code that works on a model
     selects that model's value with `get_model().override(...)` for exactly that
     span; the override restores on exit, exceptions included, so nothing
