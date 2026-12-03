@@ -13,9 +13,9 @@ from sglang.multimodal_gen.runtime.cache.conditioning import (
 )
 from sglang.multimodal_gen.runtime.distributed import (
     get_local_torch_device,
+    get_replica_group,
     get_sp_group,
     get_tp_group,
-    get_world_size,
     model_parallel_is_initialized,
 )
 from sglang.multimodal_gen.runtime.managers.forward_context import set_forward_context
@@ -224,10 +224,11 @@ class QwenImage21EncodingStage(PipelineStage):
             with use_gpu_conditioning_hash(enabled=gpu_hash):
                 return vae.encode(pixels).mode()
 
-        # A local hit must never skip an encode collective on a sharded VAE.
-        if model_parallel_is_initialized() and get_world_size() > 1:
-            return encode()
-        return cached_vae_call(vae, "qwen21_reference_mode", (image, device), encode)
+        # A rank-local eviction must make every participant run the same VAE encode.
+        group = get_replica_group() if model_parallel_is_initialized() else None
+        return cached_vae_call(
+            vae, "qwen21_reference_mode", (image, device), encode, group=group
+        )
 
     def forward(self, batch, server_args):
         config = server_args.pipeline_config
