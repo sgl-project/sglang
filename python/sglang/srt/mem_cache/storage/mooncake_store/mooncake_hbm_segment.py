@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import ctypes
 import logging
+from typing import Optional
 
 import torch
 
@@ -135,3 +136,48 @@ class MooncakeHbmSegment:
             logger.error("Mooncake unmount of the lent HBM failed; leaking it.")
             return
         self._free()
+
+
+class MooncakeHbmLender:
+    """Lends HBM through a Mooncake client of its own, for an engine that has no
+    Mooncake storage backend to mount it on (e.g. a PD decode worker). The
+    MOONCAKE_* environment variables name the master and transport."""
+
+    def __init__(self, *, size: int | str, device: int, mem_fraction_static: float):
+        from mooncake.store import MooncakeDistributedStore
+
+        from sglang.srt.mem_cache.storage.mooncake_store.mooncake_store import (
+            MooncakeStoreConfig,
+        )
+
+        self.segment: Optional[MooncakeHbmSegment] = None
+        size = resolve_hbm_segment_bytes(
+            size, device=device, mem_fraction_static=mem_fraction_static
+        )
+        if size == 0:
+            logger.warning(
+                "MOONCAKE_HBM_SEGMENT_SIZE resolved to 0 bytes; lending no HBM."
+            )
+            return
+        config = MooncakeStoreConfig.load_from_env()
+        # The client only mounts the lent HBM: no host segment, no staging buffer.
+        self.store = MooncakeDistributedStore()
+        ret = self.store.setup(
+            config.local_hostname,
+            config.metadata_server,
+            0,
+            0,
+            config.protocol,
+            config.device_name,
+            config.master_server_address,
+        )
+        if ret:
+            raise RuntimeError(f"Failed to set up the Mooncake client: ret={ret}")
+        self.segment = MooncakeHbmSegment(
+            store=self.store, size=size, protocol=config.protocol, device=device
+        )
+
+    def close(self) -> None:
+        if self.segment is not None:
+            self.segment.close()
+            self.segment = None

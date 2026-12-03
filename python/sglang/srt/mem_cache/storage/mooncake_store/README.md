@@ -488,6 +488,20 @@ Host memory and lent HBM can share one NVLink pool: set `enable_egm_store_pool`
 with `global_segment_size` for the host part and `hbm_segment_size` for the device
 part (EGM must be enabled; see above).
 
+An engine without a Mooncake storage backend, such as a PD decode worker, lends
+through a client of its own: set `MOONCAKE_HBM_SEGMENT_SIZE` (same values as
+`hbm_segment_size`) with the `MOONCAKE_MASTER`, `MOONCAKE_PROTOCOL` and
+`MOONCAKE_DEVICE` variables of the pool, and bound its KV pool with
+`--max-total-tokens`. A decode worker only needs KV for its running requests, so
+most of its HBM can join the pool:
+
+```bash
+MOONCAKE_MASTER=<master-ip>:50051 MOONCAKE_PROTOCOL=rdma MOONCAKE_DEVICE=mlx5_0 \
+MOONCAKE_HBM_SEGMENT_SIZE=auto \
+python -m sglang.launch_server --model-path [model_path] \
+    --disaggregation-mode decode --max-total-tokens 3000000 ...
+```
+
 A peer that read or wrote a segment keeps it mapped, which pins that memory. With
 a Mooncake build that releases idle mappings, a peer drops a mapping no transfer
 used for `MC_NVLINK_REMAP_IDLE_SEC` seconds (default 60), so an engine that exits
