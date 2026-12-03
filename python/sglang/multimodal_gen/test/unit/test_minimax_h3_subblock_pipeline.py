@@ -135,3 +135,19 @@ def test_usp_declines_sm90_sage_fp8(monkeypatch):
         USPAttention._pipelined_ulysses(attention, q, q, q, None, None, layout="dense")
         is None
     )
+
+
+def test_usp_declines_quantize_before_a2a(monkeypatch):
+    monkeypatch.setattr(h3.envs, "SGLANG_DIFFUSION_ULYSSES_PIPELINE_GROUPS", 2)
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda *_: (12, 0))
+    attention = SimpleNamespace(
+        backend=AttentionBackendEnum.SUBBLOCK_SPARSE_ATTN,
+        attn_impl=SimpleNamespace(
+            schedule=SimpleNamespace(compute_mode="sage_fp8", quantize_before_a2a=True)
+        ),
+    )
+    q = SimpleNamespace(is_cuda=True, device=torch.device("cuda:0"))
+    assert (
+        USPAttention._pipelined_ulysses(attention, q, q, q, None, None, layout="dense")
+        is None
+    )
