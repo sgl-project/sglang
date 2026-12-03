@@ -130,6 +130,12 @@ an explicit task if several alternatives remain (for example `v2v` versus
 `f2v`). Pipelines with one task keep that task as their default. Sending a
 request never changes the server default or subsequent requests.
 
+For image generation, image edits and video creation, the optional boolean
+`allow_dynamic_batching` controls whether the scheduler may group this request
+with compatible requests. It does not change the output count (`n`).
+See [per-request batching](/docs/sglang-diffusion/dynamic_batching#per-request-control)
+for the behavior when the field is omitted.
+
 ### Prompt enhancement
 
 Image generation, image edits and video creation accept `enhance_prompt=true`

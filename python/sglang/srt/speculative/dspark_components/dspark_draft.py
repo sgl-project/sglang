@@ -18,6 +18,7 @@ from sglang.kernels.ops.speculative.dspark.markov_sample import (
     use_fold,
 )
 from sglang.srt.configs.draft_parallel import DraftParallelSpec, DraftTPExecution
+from sglang.srt.configs.model_execution import in_draft_model_scope
 from sglang.srt.environ import envs
 from sglang.srt.lora.layers import unwrap_lora_layer
 from sglang.srt.managers.schedule_batch import ScheduleBatch
@@ -514,6 +515,7 @@ class DraftBlockProposer:
     def _base_logits_context(self):
         return draft_tp_context(self._base_logits_layout)
 
+    @in_draft_model_scope
     def propose(
         self,
         *,

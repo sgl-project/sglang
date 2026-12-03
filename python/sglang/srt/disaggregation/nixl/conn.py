@@ -3715,11 +3715,7 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
             and self.check_status(room_to_be_aborted) != KVPoll.Success
         )
         if room_active:
-            self.record_failure(
-                room_to_be_aborted,
-                "Aborted by decode-side abort notification.",
-            )
-            self.update_status(room_to_be_aborted, KVPoll.Failed)
+            self._mark_aborted_by_decode(room_to_be_aborted)
             logger.debug(
                 f"Received abort notification for room {room_to_be_aborted}, "
                 f"marked as Failed"
