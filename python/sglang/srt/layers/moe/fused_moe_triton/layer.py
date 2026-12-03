@@ -1263,7 +1263,7 @@ class FusedMoE(torch.nn.Module):
 
     def stored_checkpoint_expert_ids(self) -> Optional[FrozenSet[int]]:
         """Ids of the checkpoint's routed experts whose weights this rank stores,
-        or None if the loader must read all of them."""
+        or None if that is all of them or the loader must read all of them."""
         params = list(self.parameters(recurse=False))
         if not params or isinstance(self.quant_method, KTEPWrapperMethod):
             return None
@@ -1282,7 +1282,7 @@ class FusedMoE(torch.nn.Module):
             if metadata is not None
             else self._num_global_routed
         )
-        return frozenset(
+        stored = frozenset(
             expert_id
             for expert_id in range(num_experts)
             if next(
@@ -1291,6 +1291,7 @@ class FusedMoE(torch.nn.Module):
             )
             is not None
         )
+        return None if len(stored) == num_experts else stored
 
     def _weight_loader_expert_ids(self, param: torch.nn.Parameter, expert_id: int):
         """Resolve destinations before online loaders allocate a source tensor."""

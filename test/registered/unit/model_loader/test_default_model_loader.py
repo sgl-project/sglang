@@ -69,7 +69,9 @@ class TestDefaultModelLoader(CustomTestCase):
                     lambda _: events.append("postprocess")
                 )
                 model.named_modules.return_value = [("layer", module)]
-                model_config = SimpleNamespace(modelopt_quant=None, dtype=torch.float32)
+                model_config = SimpleNamespace(
+                    modelopt_quant=None, dtype=torch.float32, is_draft_model=False
+                )
                 resolved_source = SimpleNamespace(source=object())
 
                 with (
@@ -118,7 +120,7 @@ class TestDefaultModelLoader(CustomTestCase):
                     resolved_source=resolved_source,
                     startup_prefetch_started=True,
                     startup_prefetch_active=True,
-                    tensor_filter=None,
+                    defer_read=None,
                 )
 
 

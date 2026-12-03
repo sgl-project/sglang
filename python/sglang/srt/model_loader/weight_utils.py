@@ -13,6 +13,7 @@ import hashlib
 import itertools
 import json
 import logging
+import math
 import os
 import re
 import struct
@@ -25,6 +26,7 @@ from typing import (
     Dict,
     Generator,
     Iterable,
+    Iterator,
     List,
     Optional,
     Set,
@@ -1326,18 +1328,86 @@ def _drop_file_cache_after_load(path: str) -> None:
             os.close(fd)
 
 
+_SAFETENSORS_DTYPES = {
+    "BOOL": torch.bool,
+    "U8": torch.uint8,
+    "I8": torch.int8,
+    "U16": torch.uint16,
+    "I16": torch.int16,
+    "U32": torch.uint32,
+    "I32": torch.int32,
+    "U64": torch.uint64,
+    "I64": torch.int64,
+    "F16": torch.float16,
+    "BF16": torch.bfloat16,
+    "F32": torch.float32,
+    "F64": torch.float64,
+    "F8_E4M3": torch.float8_e4m3fn,
+    "F8_E5M2": torch.float8_e5m2,
+    "F8_E8M0": torch.float8_e8m0fnu,
+}
+
+
+def _unread_safetensors_views(
+    st_file: str, names: List[str]
+) -> Dict[str, torch.Tensor]:
+    """Views of the named tensors over a private mapping of the file, which
+    read nothing until used. A tensor at an offset its dtype cannot address, or
+    of an unlisted dtype, gets no view."""
+    with open(st_file, "rb") as f:
+        header_size = struct.unpack("<Q", f.read(8))[0]
+        header = json.loads(f.read(header_size))
+    storage = torch.UntypedStorage.from_file(
+        st_file, shared=False, nbytes=os.path.getsize(st_file)
+    )
+    views = {}
+    for name in names:
+        info = header[name]
+        dtype = _SAFETENSORS_DTYPES.get(info["dtype"])
+        if dtype is None:
+            continue
+        begin, end = info["data_offsets"]
+        offset = 8 + header_size + begin
+        if (
+            offset % dtype.itemsize
+            or math.prod(info["shape"]) * dtype.itemsize != end - begin
+        ):
+            continue
+        views[name] = torch.empty(0, dtype=dtype, device="cpu").set_(
+            storage, offset // dtype.itemsize, info["shape"]
+        )
+    return views
+
+
+def _safetensors_items(
+    st_file: str, defer_read: Optional[Callable[[str], bool]]
+) -> Iterator[Tuple[str, torch.Tensor]]:
+    """Yield every tensor of a safetensors file. The ones ``defer_read``
+    selects are views of the mapped file, so their bytes come off the disk
+    only if the caller uses them."""
+    with safetensors.safe_open(st_file, framework="pt", device="cpu") as f:
+        names = list(f.keys())
+        deferred = [
+            name for name in names if defer_read is not None and defer_read(name)
+        ]
+        views = _unread_safetensors_views(st_file, deferred) if deferred else {}
+        for name in names:
+            view = views.get(name)
+            yield name, view if view is not None else f.get_tensor(name)
+
+
 def safetensors_weights_iterator(
     hf_weights_files: List[str],
     disable_mmap: bool = False,
     prefetch: bool = False,
     prefetch_num_threads: int = 4,
     drop_cache_after_load: bool = False,
-    tensor_filter: Optional[Callable[[str], bool]] = None,
+    defer_read: Optional[Callable[[str], bool]] = None,
 ) -> Generator[Tuple[str, torch.Tensor], None, None]:
     """Iterate over the weights in the model safetensor files.
 
-    ``tensor_filter`` names the tensors to read; the others are skipped unread
-    on the mmap path.
+    On the mmap path, the tensors ``defer_read`` selects are yielded unread
+    (see ``_safetensors_items``).
     """
     enable_tqdm = (
         not torch.distributed.is_initialized() or torch.distributed.get_rank() == 0
@@ -1360,13 +1430,9 @@ def safetensors_weights_iterator(
             with open(st_file, "rb") as f:
                 result = safetensors.torch.load(f.read())
                 for name in sorted(result.keys()):
-                    if tensor_filter is None or tensor_filter(name):
-                        yield name, result[name]
+                    yield name, result[name]
         else:
-            with safetensors.safe_open(st_file, framework="pt", device="cpu") as f:
-                for name in f.keys():
-                    if tensor_filter is None or tensor_filter(name):
-                        yield name, f.get_tensor(name)
+            yield from _safetensors_items(st_file, defer_read)
         if drop_cache_after_load:
             _drop_file_cache_after_load(st_file)
     if prefetch_handle is not None:
@@ -1570,7 +1636,7 @@ def buffered_multi_thread_safetensors_weights_iterator(
     prefetch_num_threads: int = 4,
     drop_cache_after_load: bool = False,
     max_inflight_bytes: Optional[int] = None,
-    tensor_filter: Optional[Callable[[str], bool]] = None,
+    defer_read: Optional[Callable[[str], bool]] = None,
 ) -> Generator[Tuple[str, torch.Tensor], None, None]:
     """Multi-threaded safetensor loader with bounded memory via a sliding window.
 
@@ -1582,8 +1648,8 @@ def buffered_multi_thread_safetensors_weights_iterator(
     Peak RAM is a small multiple of max(cap, largest shard): the shard being
     yielded is not counted, and with ``disable_mmap`` a shard is held as
     bytes and then as tensors (measured 2-3x with ``disable_mmap``).
-    ``tensor_filter`` names the tensors to read; the others are skipped unread
-    on the mmap path.
+    On the mmap path, the tensors ``defer_read`` selects are yielded unread
+    (see ``_safetensors_items``).
     """
     prefetch_handle = None
     if prefetch and not disable_mmap:
@@ -1597,17 +1663,8 @@ def buffered_multi_thread_safetensors_weights_iterator(
     def _load_file(st_file: str):
         if disable_mmap:
             with open(st_file, "rb") as f:
-                result = safetensors.torch.load(f.read())
-            if tensor_filter is not None:
-                result = {k: v for k, v in result.items() if tensor_filter(k)}
-        else:
-            with safetensors.safe_open(st_file, framework="pt", device="cpu") as f:
-                result = {
-                    k: f.get_tensor(k)
-                    for k in f.keys()
-                    if tensor_filter is None or tensor_filter(k)
-                }
-        return result
+                return safetensors.torch.load(f.read())
+        return dict(_safetensors_items(st_file, defer_read))
 
     # Sliding window: max_workers loading + 1 prefetched.
     buffer_size = max_workers + 1
