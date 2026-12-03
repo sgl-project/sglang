@@ -6,6 +6,7 @@ Runs CPU-only: torch_npu and the NPU attention op are mocked, following the
 same pattern as test_npu_ascend_backend.py.
 """
 
+import sys
 import unittest
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
@@ -85,7 +86,7 @@ class TestForwardExtendNoKvCache(unittest.TestCase):
             )
 
         with patch(
-            "torch.ops.npu.npu_fused_infer_attention_score",
+            "sglang.srt.hardware_backend.npu.attention.ascend_backend.fused_infer_attention_score",
             side_effect=fake_op,
             create=True,
         ) as op:
@@ -110,7 +111,7 @@ class TestForwardExtendNoKvCache(unittest.TestCase):
     def test_no_padding_passes_through(self):
         fake_self, layer, fb, q, k, v = _make_qkv(3, 3, [3])
         with patch(
-            "torch.ops.npu.npu_fused_infer_attention_score",
+            "sglang.srt.hardware_backend.npu.attention.ascend_backend.fused_infer_attention_score",
             return_value=(torch.randn(3, H_Q, D_V), None),
             create=True,
         ):
@@ -133,7 +134,7 @@ class TestForwardExtendNoKvCache(unittest.TestCase):
             return torch.randn(2, H_Q, D_V), None
 
         with patch(
-            "torch.ops.npu.npu_fused_infer_attention_score",
+            "sglang.srt.hardware_backend.npu.attention.ascend_backend.fused_infer_attention_score",
             side_effect=fake_op,
             create=True,
         ):
@@ -161,7 +162,7 @@ class TestForwardExtendNoKvCache(unittest.TestCase):
         # Batch total above 2048 rows but each sequence <= 2048: allowed.
         fake_self, layer, fb, q, k, v = _make_qkv(4000, 4000, [2000, 2000])
         with patch(
-            "torch.ops.npu.npu_fused_infer_attention_score",
+            "sglang.srt.hardware_backend.npu.attention.ascend_backend.fused_infer_attention_score",
             return_value=(torch.randn(4000, H_Q, D_V), None),
             create=True,
         ):

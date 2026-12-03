@@ -3313,20 +3313,20 @@ class AscendAttnBackend(AttentionBackend):
                 f"sequences up to {self.fia_mask.shape[0]} tokens (causal mask "
                 f"limit), got {max_seq_len}"
             )
-        attn_output, _ = torch.ops.npu.npu_fused_infer_attention_score(
-            q_,
-            k_.contiguous(),
-            v_.contiguous(),
+        attn_output = fused_infer_attention_score(
+            query=q_,
+            key=k_.contiguous(),
+            value=v_.contiguous(),
             num_heads=layer.tp_q_head_num,
             num_key_value_heads=layer.tp_k_head_num,
             input_layout="TND",
             atten_mask=self.fia_mask,
             sparse_mode=3,
+            next_tokens=0,
+            scale=layer.scaling,
             actual_seq_lengths=cu_seqlens,
             actual_seq_lengths_kv=cu_seqlens,
-            scale=layer.scaling,
-            next_tokens=0,
-        )
+        )[0]
         attn_output = attn_output.reshape(
             -1, layer.tp_q_head_num, layer.v_head_dim
         )
