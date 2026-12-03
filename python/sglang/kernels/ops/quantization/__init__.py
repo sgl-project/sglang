@@ -16,6 +16,20 @@ from sglang.kernels.spec import (
 if TYPE_CHECKING:
     import torch
 
+for _name, _backend in (
+    ("quantize_mxfp4", KernelBackend.TRITON),
+    ("quantize_mla_cache_separate", KernelBackend.JIT),
+):
+    register_kernel(
+        KernelSpec(
+            op=f"quantization.sail_dsa_{_name}",
+            backend=_backend,
+            target=f"sglang.kernels.ops.quantization.sail.dsa:{_name}",
+            capabilities=frozenset({CapabilityRequirement.cuda(min_sm=(8, 0))}),
+        )
+    )
+del _name, _backend
+
 
 register_kernel(
     KernelSpec(

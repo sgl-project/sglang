@@ -11,10 +11,21 @@ from typing import TYPE_CHECKING, Optional
 
 from sglang.kernels.registry import register_kernel
 from sglang.kernels.selector import get_kernel
-from sglang.kernels.spec import KernelBackend, KernelSpec
+from sglang.kernels.spec import CapabilityRequirement, KernelBackend, KernelSpec
 
 if TYPE_CHECKING:
     import torch
+
+for _name in ("gather_index_rows", "store_index_rows", "quantize_store_mxfp4"):
+    register_kernel(
+        KernelSpec(
+            op=f"kvcache.sail_dsa_{_name}",
+            backend=KernelBackend.TRITON,
+            target=f"sglang.kernels.ops.kvcache.sail.dsa:{_name}",
+            capabilities=frozenset({CapabilityRequirement.cuda(min_sm=(8, 0))}),
+        )
+    )
+del _name
 
 register_kernel(
     KernelSpec(

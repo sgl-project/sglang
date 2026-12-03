@@ -81,6 +81,27 @@ for _mod, _fn in _TRITON_KERNELS:
     )
 del _mod, _fn
 
+for _name in ("fused_q_rope_quant", "fused_k_norm_rope_store_mxfp4"):
+    register_kernel(
+        KernelSpec(
+            op=f"attention.sail_dsa_{_name}",
+            backend=KernelBackend.JIT,
+            target=f"sglang.kernels.ops.attention.dsa.sail.indexer:{_name}",
+            capabilities=frozenset({CapabilityRequirement.cuda(min_sm=(8, 0))}),
+        )
+    )
+for _name in ("mqa_logits", "paged_mqa_logits"):
+    register_kernel(
+        KernelSpec(
+            op=f"attention.sail_dsa_{_name}",
+            backend=KernelBackend.DEEPGEMM,
+            target=f"sglang.kernels.ops.attention.dsa.sail.mqa_logits:{_name}",
+            capabilities=frozenset({CapabilityRequirement.cuda(min_sm=(8, 0))}),
+        )
+    )
+del _name
+
+
 register_kernel(
     KernelSpec(
         op="attention.qk_norm_rope",
