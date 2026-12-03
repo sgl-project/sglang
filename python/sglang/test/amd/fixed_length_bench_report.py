@@ -1,11 +1,13 @@
-"""Render the records of the MI35x fixed-sequence benchmark as tables.
+"""Render the records of the MI35x fixed-length benchmark as tables.
 
-A record is one server cell of one recipe, as ``fixed_seq_common`` writes it:
+A record is one server cell of one recipe, as ``fixed_length_bench_common``
+writes it:
 its GSM8K gate and the ``bench_serving`` result of each (ISL, OSL, concurrency)
 point it ran. This module only reads records, so it stays standard library and
 runs on a bare runner:
 
-    python3 fixed_seq_report.py --markdown report.md --csv points.csv rec1.json ...
+    python3 fixed_length_bench_report.py --markdown report.md --csv points.csv \
+        [--recipe NAME] rec1.json ...
 """
 
 import argparse
@@ -157,7 +159,7 @@ def render_markdown(records: list) -> str:
     """Per model: the GSM8K gate of each server, then one table per workload
     with every concurrency, whichever server cell measured it."""
     if not records:
-        return "No fixed-sequence results.\n"
+        return "No fixed-length results.\n"
     out = [
         "tok/s/user = 1000 / median TPOT. Per GPU = divided by the server's TP size.\n"
     ]
@@ -218,7 +220,7 @@ def write_csv(records: list, path: Path) -> None:
 
 
 def load_records(paths: list) -> list:
-    """The fixed-seq records among ``paths``, sorted by recipe and cell; a file
+    """The fixed-length-bench records among ``paths``, sorted by recipe and cell; a file
     that does not parse or is not a record is reported on stderr and skipped,
     so one bad file does not lose the others."""
     records = []
@@ -229,7 +231,7 @@ def load_records(paths: list) -> list:
             print(f"Skipping {path}: {e}", file=sys.stderr)
             continue
         if not isinstance(record, dict) or "recipe" not in record:
-            print(f"Skipping {path}: not a fixed-seq record", file=sys.stderr)
+            print(f"Skipping {path}: not a fixed-length-bench record", file=sys.stderr)
             continue
         records.append(record)
     return sorted(records, key=lambda r: (r["recipe"], r.get("cell", "")))
@@ -240,8 +242,11 @@ def main() -> None:
     parser.add_argument("records", nargs="*", type=Path)
     parser.add_argument("--markdown", type=Path)
     parser.add_argument("--csv", type=Path)
+    parser.add_argument("--recipe", help="Only this recipe's records")
     args = parser.parse_args()
     records = load_records(args.records)
+    if args.recipe:
+        records = [r for r in records if r["recipe"] == args.recipe]
     markdown = render_markdown(records)
     if args.markdown:
         args.markdown.write_text(markdown, encoding="utf-8")

@@ -1,9 +1,10 @@
-# MI35x fixed-sequence benchmark configs (harness:
-# sglang.test.amd.fixed_seq_common). Each block is one server configuration;
-# nightly-benchmark-amd.yml runs one job per entry of its `concurrencies`, and
-# each job measures 1K/1K, 8K/1K and 70K/300 on its own server. `{conc}` in
-# `server_args` is the job's concurrency. Configs with the same `recipe` share
-# one section of the report.
+# MI35x fixed-length bench configs (harness:
+# sglang.test.amd.fixed_length_bench_common). Each block is one server
+# configuration; fixed-length-bench-amd.yml runs one job per entry of its
+# `concurrencies`, and each job measures 1K/1K, 8K/1K and 70K/300 on its own
+# server. `{conc}` in `server_args` is the job's concurrency. `recipe` is the
+# model the block belongs to: its blocks share one job group in
+# nightly-benchmark-amd.yml and one report.
 
 # Qwen3.5-397B-A17B FP8 with EAGLE MTP on TP4, served by the AMD monokernel.
 # The monokernel serves steps of 1 to 8 running requests; qwen35-fp8 is

@@ -1,0 +1,170 @@
+name: Fixed-Length Bench (AMD)
+
+# One model of the MI35x fixed-length benchmark: random ISL/OSL (1K/1K, 8K/1K,
+# 70K/300) on fixed server configs. nightly-benchmark-amd.yml calls this once
+# per model, so the run page shows each model as one group of jobs.
+#
+# The model's server configs and their concurrencies are the blocks of
+# test/registered/amd/perf/mi35x/fixed_length_bench_mi35x.yaml with
+# `recipe: <model>` (harness: sglang.test.amd.fixed_length_bench_common). Each
+# config at each concurrency is one job: it holds one node for 8-60 min, starts
+# that server, gates on GSM8K and measures the three workloads. Adding a
+# concurrency or a config of a model is an edit to that file only.
+on:
+  workflow_call:
+    inputs:
+      model:
+        description: 'The `recipe` of the configs to run'
+        required: true
+        type: string
+      conc:
+        description: 'One concurrency (empty: every one the configs list)'
+        required: false
+        default: ''
+        type: string
+
+# sbatch exports the launcher's environment to the cluster job, where
+# amd_ci_start_container.sh logs in to Docker Hub. HF_TOKEN comes from the
+# runner's .env; do not set it here, since even an empty value overrides it.
+env:
+  DOCKERHUB_AMD_USERNAME: ${{ secrets.DOCKERHUB_AMD_USERNAME }}
+  DOCKERHUB_AMD_TOKEN: ${{ secrets.DOCKERHUB_AMD_TOKEN }}
+
+jobs:
+  plan:
+    runs-on: ubuntu-latest
+    outputs:
+      jobs: ${{ steps.plan.outputs.jobs }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          sparse-checkout: test/registered/amd/perf/mi35x/fixed_length_bench_mi35x.yaml
+          sparse-checkout-cone-mode: false
+
+      - id: plan
+        env:
+          MODEL: ${{ inputs.model }}
+          CONC: ${{ inputs.conc }}
+        run: |
+          pip install pyyaml -q
+          jobs=$(python3 - <<'EOF'
+          import json, os, yaml
+          model, conc = os.environ["MODEL"], os.environ["CONC"]
+          with open("test/registered/amd/perf/mi35x/fixed_length_bench_mi35x.yaml") as f:
+              configs = yaml.safe_load(f)
+          jobs = [
+              # The job's name: what the config adds to the model's, then the concurrency.
+              {"config": name, "conc": c, "label": f"{name.removeprefix(model).strip('-')} c{c}".strip()}
+              for name, config in configs.items()
+              if config["recipe"] == model
+              for c in config["concurrencies"]
+              if conc in ("", str(c))
+          ]
+          if not jobs:
+              raise SystemExit(f"No config of model {model!r} at concurrency {conc or 'any'}")
+          print(json.dumps(jobs))
+          EOF
+          )
+          echo "jobs=$jobs" >> "$GITHUB_OUTPUT"
+
+  bench:
+    name: ${{ matrix.label }}
+    needs: plan
+    strategy:
+      fail-fast: false
+      # With the models run one after another, at most 2 nodes at a time: the
+      # AgentX curves of the same run keep the rest of the partition. A job
+      # waiting for a slot waits in the GitHub queue, outside its step timeout.
+      max-parallel: 2
+      matrix:
+        include: ${{ fromJson(needs.plan.outputs.jobs) }}
+    runs-on: linux-sglang-mi35x-perf-bench
+    timeout-minutes: 610
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      # Model load, GSM8K and the three workloads.
+      - name: Run on a cluster node
+        timeout-minutes: 600
+        env:
+          FIXED_LENGTH_BENCH_CONFIG: ${{ matrix.config }}
+          FIXED_LENGTH_BENCH_CONC: ${{ matrix.conc }}
+          MATRIX_CONFIG_NAME: ${{ matrix.config }}-c${{ matrix.conc }}
+          TIME_LIMIT: '04:00:00'
+        run: |
+          bash scripts/ci/slurm/launch_amd_ci_mi35x.sh \
+            --suite nightly-perf-test-8-gpu-amd-mi35x-fixed-length-bench \
+            --env "FIXED_LENGTH_BENCH_CONFIG=$FIXED_LENGTH_BENCH_CONFIG" \
+            --env "FIXED_LENGTH_BENCH_CONC=$FIXED_LENGTH_BENCH_CONC" \
+            -- --nightly --timeout-per-file 12600
+
+      - name: Upload result
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: fixed-length-bench-${{ matrix.config }}-c${{ matrix.conc }}
+          # Only this job's record: a job that fails before its checkout can
+          # still find an earlier job's files in ci_artifacts/.
+          path: ci_artifacts/fixed-length-bench-${{ matrix.config }}-c${{ matrix.conc }}.json
+          if-no-files-found: ignore
+          retention-days: 90
+          # A re-run attempt replaces the earlier attempt's result.
+          overwrite: true
+
+      - name: Cancel cluster jobs on failure/cancel
+        if: failure() || cancelled()
+        continue-on-error: true
+        run: |
+          # Same prefix launch_amd_ci_mi35x.sh names its jobs with. %200j widens
+          # the name column; Spur's squeue does not accept --me.
+          PREFIX="amd-ci-${RUNNER_NAME}-${GITHUB_RUN_ID}-"
+          JOBS=$(squeue --noheader --format="%i %200j" | grep -F "$PREFIX" | awk '{print $1}' || true)
+          if [ -n "$JOBS" ]; then
+            echo "Cancelling: $JOBS"
+            scancel $JOBS
+          fi
+
+  # The model's records in one report on the run's summary page: the GSM8K gate
+  # of each server, then one table per workload over all concurrencies; the
+  # points also as CSV.
+  report:
+    needs: [plan, bench]
+    if: always() && needs.plan.result == 'success'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          sparse-checkout: python/sglang/test/amd/fixed_length_bench_report.py
+          sparse-checkout-cone-mode: false
+
+      # Every model's records of this run so far; --recipe keeps this model's.
+      - uses: actions/download-artifact@v4
+        continue-on-error: true
+        with:
+          pattern: fixed-length-bench-*
+          path: records
+          merge-multiple: true
+
+      - name: Render report
+        env:
+          MODEL: ${{ inputs.model }}
+        run: |
+          shopt -s nullglob
+          files=(records/*.json)
+          python3 python/sglang/test/amd/fixed_length_bench_report.py --recipe "$MODEL" \
+            --markdown fixed-length-bench-report.md --csv fixed-length-bench-points.csv "${files[@]}"
+          cat fixed-length-bench-report.md >> "$GITHUB_STEP_SUMMARY"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: fixed-length-bench-report-${{ inputs.model }}
+          path: |
+            fixed-length-bench-report.md
+            fixed-length-bench-points.csv
+          retention-days: 90
+          overwrite: true

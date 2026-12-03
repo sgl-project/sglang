@@ -1,10 +1,9 @@
-"""Shared harness for the MI35x fixed-sequence benchmark (random ISL/OSL sweeps).
+"""Shared harness for the MI35x fixed-length benchmark (random ISL/OSL sweeps).
 
 A config is one server configuration and the concurrencies it is measured at,
-a block of ``test/registered/amd/perf/mi35x/fixed_seq_mi35x.yaml``. Adding a
-block there adds it to the sweep: ``nightly-benchmark-amd.yml`` runs one job
-per config and concurrency (FIXED_SEQ_CONFIG, FIXED_SEQ_CONC), which measures
-one cell:
+a block of ``test/registered/amd/perf/mi35x/fixed_length_bench_mi35x.yaml``.
+``fixed-length-bench-amd.yml`` runs one job per config and concurrency
+(FIXED_LENGTH_BENCH_CONFIG, FIXED_LENGTH_BENCH_CONC), which measures one cell:
 
 1. start the server with the cell's flags and env;
 2. gate on GSM8K (sgl-eval, GSM8K_EXAMPLES examples, thinking off, greedy):
@@ -13,7 +12,8 @@ one cell:
 3. run ``sglang.benchmark.serving`` on the random dataset for each workload,
    ``prompts_per_conc * conc`` prompts after ``warmups_per_conc * conc`` warmup
    requests, at ``--max-concurrency conc``;
-4. write one record (``fixed_seq_report`` renders it) to CI_ARTIFACT_DIR.
+4. write one record (``fixed_length_bench_report`` renders it) to
+   CI_ARTIFACT_DIR.
 
 The record lists every point of the cell from the start and is rewritten at
 each step, so a cell killed from outside still says how far it got. Reports
@@ -40,8 +40,8 @@ from sglang.srt.utils import find_local_repo_dir, kill_process_tree
 from sglang.test.sgl_eval_utils import run_sgl_eval
 from sglang.test.test_utils import DEFAULT_URL_FOR_TEST, popen_launch_server
 
-CONFIG = os.environ.get("FIXED_SEQ_CONFIG", "")
-CONC = int(os.environ.get("FIXED_SEQ_CONC", "0"))
+CONFIG = os.environ.get("FIXED_LENGTH_BENCH_CONFIG", "")
+CONC = int(os.environ.get("FIXED_LENGTH_BENCH_CONC", "0"))
 # One cell, server start included. With HEALTH_RECOVERY_TIMEOUT it stays under
 # the workflow's --timeout-per-file (12600 s), so the cell ends itself.
 CELL_BUDGET = 11400
@@ -94,7 +94,7 @@ class Gsm8k(msgspec.Struct, frozen=True, forbid_unknown_fields=True):
 
 
 class Config(msgspec.Struct, frozen=True, forbid_unknown_fields=True):
-    """One block of ``fixed_seq_mi35x.yaml``."""
+    """One block of ``fixed_length_bench_mi35x.yaml``."""
 
     # Configs with the same recipe share one section of the report.
     recipe: str
@@ -146,7 +146,7 @@ def run_cell(
             chat_template_kwargs=config.gsm8k.chat_template_kwargs,
             threshold=config.gsm8k.threshold,
         )
-        print(f"[fixed-seq] GSM8K {record['gsm8k']}", flush=True)
+        print(f"[fixed-length-bench] GSM8K {record['gsm8k']}", flush=True)
         stage = "points"
         _save(record, error=None)
         if record["gsm8k"]["passed"]:
@@ -210,7 +210,9 @@ def _run_points(
         # A hung or dead server would make every later point wait out its
         # timeout too.
         if points[i]["error"] and not _server_healthy(base_url, server):
-            print("[fixed-seq] server unhealthy; skipping the rest", flush=True)
+            print(
+                "[fixed-length-bench] server unhealthy; skipping the rest", flush=True
+            )
             skip = "server unhealthy after an earlier point"
 
 
@@ -331,11 +333,11 @@ def _run_point(
     """Run the client for one point; the point carries its result or its error."""
     point = _new_point(workload=workload, conc=conc)
     print(
-        f"[fixed-seq] {workload.isl}/{workload.osl} conc={conc} "
+        f"[fixed-length-bench] {workload.isl}/{workload.osl} conc={conc} "
         f"prompts={point['num_prompts']} warmups={point['warmups']}",
         flush=True,
     )
-    with tempfile.TemporaryDirectory(prefix="fixed-seq-") as tmp:
+    with tempfile.TemporaryDirectory(prefix="fixed-length-bench-") as tmp:
         output_file = Path(tmp) / "result.jsonl"
         command = [
             *(sys.executable, "-m", "sglang.benchmark.serving"),
@@ -381,9 +383,11 @@ def _run_point(
 
 def _save(record: dict, **updates) -> None:
     record.update(updates)
-    artifact_dir = Path(os.environ.get("CI_ARTIFACT_DIR", "fixed_seq_artifacts"))
+    artifact_dir = Path(
+        os.environ.get("CI_ARTIFACT_DIR", "fixed_length_bench_artifacts")
+    )
     artifact_dir.mkdir(parents=True, exist_ok=True)
-    path = artifact_dir / f"fixedseq-{record['id']}.json"
+    path = artifact_dir / f"fixed-length-bench-{record['id']}.json"
     # Replaced in one step: a kill mid-write must not leave half a record.
     partial = path.with_suffix(".partial")
     partial.write_text(json.dumps(record, indent=1))
