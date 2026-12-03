@@ -239,11 +239,11 @@ impl DetokenizerBackend {
     /// Python's `batch_decode([[id] for id in ids])`). Runs on this CPU-bound
     /// shard, not the api-server I/O threads. `Skip` mode (no tokenizer) yields
     /// no text, so the `[logprob, token_id, text]` tuple's text slot stays null.
-    fn decode_logprob_texts(&self, idxs: &[i32]) -> Vec<String> {
+    fn decode_logprob_texts(&self, idxs: impl IntoIterator<Item = i32>) -> Vec<String> {
         match self.tokenizer() {
             Some(t) => idxs
-                .iter()
-                .map(|&id| {
+                .into_iter()
+                .map(|id| {
                     t.decode(&[id as u32], false)
                         .map(String::from)
                         .unwrap_or_default()
@@ -489,12 +489,12 @@ fn handle_chunk(
     // stay parallel to the `idx` buffers, so `sglang_frame` just reads them. Only the
     // logprob-carrying frames have an `extras` box; a plain token frame skips this.
     if decode_logprob_text && let Some(ex) = ev.extras.as_deref_mut() {
-        ex.out_lp_txt = backend.decode_logprob_texts(&ex.out_lp_idx);
-        ex.in_lp_txt = backend.decode_logprob_texts(&ex.in_lp_idx);
-        ex.out_top_txt = backend.decode_logprob_texts(&ex.out_top_idx);
-        ex.in_top_txt = backend.decode_logprob_texts(&ex.in_top_idx);
-        ex.out_tid_txt = backend.decode_logprob_texts(&ex.out_tid_idx);
-        ex.in_tid_txt = backend.decode_logprob_texts(&ex.in_tid_idx);
+        ex.out_lp_txt = backend.decode_logprob_texts(ex.out_lp_idx.iter().copied());
+        ex.in_lp_txt = backend.decode_logprob_texts(ex.in_lp_idx.iter().copied());
+        ex.out_top_txt = backend.decode_logprob_texts(ex.out_top_idx.iter().copied());
+        ex.in_top_txt = backend.decode_logprob_texts(ex.in_top_idx.iter());
+        ex.out_tid_txt = backend.decode_logprob_texts(ex.out_tid_idx.iter().copied());
+        ex.in_tid_txt = backend.decode_logprob_texts(ex.in_tid_idx.iter().copied());
     }
 
     // Fill the decode outputs in place; the pre-decode columns (boxed logprobs/hidden,

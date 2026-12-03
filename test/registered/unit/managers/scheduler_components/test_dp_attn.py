@@ -27,6 +27,10 @@ from sglang.srt.speculative.spec_info import SpeculativeAlgorithm  # noqa: E402
 
 register_cpu_ci(est_time=61, suite="base-a-test-cpu")
 
+# The TP group's two process groups, told apart by identity.
+_DEVICE_GROUP = object()
+_CPU_GROUP = object()
+
 
 class TestDPBalanceStats(CustomTestCase):
     def _prepare_dp2_batch(
@@ -41,6 +45,8 @@ class TestDPBalanceStats(CustomTestCase):
         get_idle_batch=None,
         sync_wait_carry=None,
         wait_seconds=None,
+        runs_ahead_of_forwards=False,
+        disable_overlap_schedule=True,
     ):
         if reqs is None:
             # One-token rows, the shortest a decode row can be.
@@ -93,14 +99,22 @@ class TestDPBalanceStats(CustomTestCase):
                     attn_tp_size=1,
                     attn_cp_size=1,
                     tp_group=SimpleNamespace(
-                        device_group=object(),
+                        device_group=_DEVICE_GROUP,
                         device="cpu",
-                        cpu_group=object(),
+                        cpu_group=_CPU_GROUP,
                         active_ranks_cpu=torch.ones(2, dtype=torch.int64),
                     ),
                 ),
             ),
             patch.object(dp_attn, "check_cuda_graph_backend", return_value=False),
+            patch.object(
+                dp_attn,
+                "get_schedule",
+                return_value=SimpleNamespace(
+                    runs_ahead_of_forwards=runs_ahead_of_forwards,
+                    disable_overlap_schedule=disable_overlap_schedule,
+                ),
+            ),
             patch.object(
                 dp_attn, "exchange_sync_rows", side_effect=fake_all_gather_single
             ),
@@ -116,7 +130,6 @@ class TestDPBalanceStats(CustomTestCase):
                 or Mock(side_effect=AssertionError("local batch must not be replaced")),
                 disable_cuda_graph=False,
                 require_mlp_tp_gather=True,
-                disable_overlap_schedule=True,
                 offload_tags=set(),
                 sync_wait_carry=sync_wait_carry,
             )
@@ -135,6 +148,35 @@ class TestDPBalanceStats(CustomTestCase):
         self.assertEqual(stats.imbalance_tokens, 4)
         self.assertAlmostEqual(stats.max_over_mean, 8 * 2 / 12)
         self.assertGreater(stats.sync_wait_seconds, 0)
+
+    def test_gather_group_follows_forwards_in_flight(self):
+        """The MLP-sync gather rides the device group only when overlap is disabled
+        and no forward runs ahead; every other config gathers on the CPU group."""
+        loops = {
+            # name: (runs_ahead_of_forwards, disable_overlap_schedule, group)
+            "normal": (False, True, _DEVICE_GROUP),
+            "overlap": (True, False, _CPU_GROUP),
+            "pp2": (True, True, _CPU_GROUP),
+            "mlx_overlap": (False, False, _CPU_GROUP),
+        }
+        for name, (runs_ahead, overlap_off, group) in loops.items():
+            with (
+                self.subTest(loop=name),
+                patch.object(
+                    dp_attn.MLPSyncBatchInfo,
+                    "all_gather",
+                    autospec=True,
+                    side_effect=dp_attn.MLPSyncBatchInfo.all_gather,
+                ) as all_gather,
+            ):
+                self._prepare_dp2_batch(
+                    ForwardMode.DECODE,
+                    local_tokens=4,
+                    peer_tokens=8,
+                    runs_ahead_of_forwards=runs_ahead,
+                    disable_overlap_schedule=overlap_off,
+                )
+                self.assertIs(all_gather.call_args.kwargs["group"], group)
 
     def test_attention_pairs_follow_context_not_rows(self):
         """Fewer rows with longer contexts is the busier rank in pairs.
@@ -215,7 +257,6 @@ class TestDPBalanceStats(CustomTestCase):
             tree_cache=object(),
             offload_tags=set(),
             model_config=object(),
-            enable_overlap=False,
             spec_algorithm=SpeculativeAlgorithm.NONE,
             get_require_mlp_sync=lambda: True,
         )
@@ -381,7 +422,6 @@ class TestDPShutdownVote(CustomTestCase):
             tree_cache=None,
             offload_tags=set(),
             model_config=None,
-            enable_overlap=False,
             spec_algorithm=SpeculativeAlgorithm.NONE,
             get_require_mlp_sync=lambda: True,
             get_shutting_down=lambda: local_stop,
@@ -414,7 +454,9 @@ class TestDPShutdownVote(CustomTestCase):
             patch.object(
                 dp_attn,
                 "get_schedule",
-                return_value=SimpleNamespace(disable_overlap_schedule=True),
+                return_value=SimpleNamespace(
+                    runs_ahead_of_forwards=False, disable_overlap_schedule=True
+                ),
             ),
             patch.object(dp_attn, "exchange_sync_rows", side_effect=fake_exchange),
         ):
