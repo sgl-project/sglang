@@ -3912,13 +3912,22 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                             get_device().device == "npu"
                             and decode_kv_args.dst_kv_item_lens
                         ):
-                            from sglang.srt.hardware_backend.npu.disaggregation import (
-                                get_npu_dcp_dst_item_lens,
-                            )
-
-                            dst_item_lens = get_npu_dcp_dst_item_lens(
-                                self, decode_kv_args
-                            )
+                            dst_item_lens = decode_kv_args.dst_kv_item_lens
+                            if (
+                                self.kv_args.kv_layer_ids
+                                or decode_kv_args.dst_kv_layer_ids
+                            ):
+                                dst_indices = resolve_dcp_dst_entry_indices(
+                                    self.kv_args.kv_layer_ids,
+                                    decode_kv_args.dst_kv_layer_ids,
+                                    num_entries,
+                                    len(dst_item_lens),
+                                )
+                                dst_item_lens = [dst_item_lens[j] for j in dst_indices]
+                            else:
+                                _, dst_item_lens, _ = self.get_mla_kv_ptrs_with_pp(
+                                    self.kv_args.kv_item_lens, dst_item_lens
+                                )
                         decode_kv_args.dcp_token_item_lens = self.prepare_dcp_token_item_lens(
                             dst_item_lens,
                             decode_kv_args.dst_dcp_size,

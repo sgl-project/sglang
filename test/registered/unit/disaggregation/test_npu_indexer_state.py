@@ -335,15 +335,15 @@ class TestNpuIndependentIndexerState(CustomTestCase):
                     ) as prepare,
                     patch.object(mgr, "get_mla_kv_ptrs_with_pp") as pair_entries,
                     patch(
-                        "sglang.srt.hardware_backend.npu.disaggregation.get_npu_dcp_dst_item_lens"
-                    ) as npu_widths,
+                        "sglang.srt.disaggregation.mooncake.conn.resolve_dcp_dst_entry_indices"
+                    ) as resolve_entries,
                 ):
                     self._register(mgr, info, device="cuda")
                 prepare.assert_called_once_with(
                     [32, None], 2, draft_rows_collapsed=collapsed
                 )
                 pair_entries.assert_not_called()
-                npu_widths.assert_not_called()
+                resolve_entries.assert_not_called()
                 self.assertEqual(info.dcp_token_item_lens, [8, 8])
 
 
