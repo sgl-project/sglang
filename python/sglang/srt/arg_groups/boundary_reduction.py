@@ -87,9 +87,9 @@ def resolve_boundary_reduction(view):
                     trust_remote_code=view.trust_remote_code,
                     revision=view.speculative_draft_model_revision,
                     model_override_args=json.loads(view.json_model_override_args),
-                    model_config_parser=view.model_config_parser,
-                    target_model_path=view.model_path,
-                    target_revision=view.revision,
+                    model_config_parser=getattr(view, "model_config_parser", "auto"),
+                    target_model_path=getattr(view, "model_path", None),
+                    target_revision=getattr(view, "revision", None),
                 )
             else:
                 from sglang.srt.hf_transformers import get_config

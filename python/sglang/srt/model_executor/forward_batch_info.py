@@ -1812,7 +1812,7 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
             and self.spec_algorithm.is_dspark()
             and self.spec_info is not None
             and (self.forward_mode.is_target_verify() or self.forward_mode.is_idle())
-            and self.spec_info.num_tokens_per_req > 1
+            and getattr(self.spec_info, "num_tokens_per_req", 0) > 1
             and getattr(self.spec_info, "ragged_verify_layout", None) is None
         )
         token_alignment = attn_tp_size

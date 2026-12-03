@@ -15,7 +15,7 @@ from sglang.srt.mem_cache.kv.alloc.runner_ids import RunnerIds
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch
 from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.model_executor.model_runner import ModelRunner
-from sglang.srt.runtime_context import get_parallel
+from sglang.srt.runtime_context import get_parallel, reset_context
 from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
 from sglang.test.ci.ci_register import register_amd_ci, register_cuda_ci
 from sglang.test.test_utils import CustomTestCase
@@ -359,6 +359,17 @@ class TestFlashAttentionMlaDcpMetadata(CustomTestCase):
         self.assertTrue(torch.equal(masked_o[1], o[1]))
         self.assertTrue(torch.isneginf(lse[[0, 2]]).all())
         self.assertTrue(torch.equal(lse[1], softmax_lse[:, 1]))
+
+    def test_use_mla_dcp_tolerates_minimal_stub_and_unpublished_context(self):
+        reset_context()
+        bare = FlashAttentionBackend.__new__(FlashAttentionBackend)
+        self.assertFalse(bare._use_mla_dcp())
+
+        bare.use_mla = True
+        bare.fa_impl_ver = 3
+        self.assertFalse(bare._use_mla_dcp())
+        with get_parallel().override(dcp_enabled=True):
+            self.assertTrue(bare._use_mla_dcp())
 
 
 class TestSpecReadSeqLenDelta(CustomTestCase):

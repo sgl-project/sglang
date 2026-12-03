@@ -174,9 +174,9 @@ def read_draft_checkpoint_config(*, server_args: ServerArgs) -> DSparkDraftConfi
         trust_remote_code=resolving.trust_remote_code,
         revision=resolving.speculative_draft_model_revision,
         model_override_args=json.loads(resolving.json_model_override_args),
-        model_config_parser=resolving.model_config_parser,
-        target_model_path=resolving.model_path,
-        target_revision=resolving.revision,
+        model_config_parser=getattr(resolving, "model_config_parser", "auto"),
+        target_model_path=getattr(resolving, "model_path", None),
+        target_revision=getattr(resolving, "revision", None),
     )
     if _cfg_get(draft_hf_config, "architectures", []) == ["DSparkMiniMaxDraftModel"]:
         from sglang.srt.configs.minimax_vl import configure_minimax_m3_dspark

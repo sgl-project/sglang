@@ -1131,7 +1131,15 @@ class FlashAttentionBackend(AttentionBackend):
         return 0
 
     def _use_mla_dcp(self) -> bool:
-        return self.use_mla and self.fa_impl_ver == 3 and get_parallel().dcp_enabled
+        if not (
+            getattr(self, "use_mla", False) and getattr(self, "fa_impl_ver", None) == 3
+        ):
+            return False
+        parallel = get_parallel()
+        try:
+            return bool(parallel.dcp_enabled)
+        except (RuntimeError, ValueError):
+            return False
 
     def _fill_mla_dcp_decode_page_table(
         self, page_table, req_pool_indices, local_seq_lens
