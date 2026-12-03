@@ -196,7 +196,8 @@ class MiniMaxM3Nvfp4MoE(CompressedTensorsW4A4Nvfp4MoE):
         if w13_global_scale.dim() > 1:
             # Marlin carries one global scale per expert, so gate and up must
             # agree; a padded gated shard refuses columns that are not exactly
-            # equal, and any other shard where they differ is silently rescaled.
+            # equal, and any other shard keeps only the gate's (with a warning when
+            # the two are not close).
             if w13_global_scale.shape[1] >= 2:
                 if layer.moe_runner_config.is_gated:
                     check_gated_w13_scale_collapse_for_marlin(

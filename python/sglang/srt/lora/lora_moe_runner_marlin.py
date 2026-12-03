@@ -49,8 +49,8 @@ def check_lora_fits_marlin_width(
             "MoE LoRA on Marlin experts padded from an intermediate size of "
             f"{intermediate_size} to {padded_size} per partition needs a MoE TP "
             "size that leaves a multiple of 64 per partition, or, for a ModelOpt "
-            "NVFP4 checkpoint, --lora-backend triton_v2 with --moe-runner-backend "
-            "lora_marlin, which unpads each half."
+            "NVFP4 checkpoint on SM90 or SM100, --lora-backend triton_v2 with "
+            "--moe-runner-backend lora_marlin, which unpads each half."
         )
 
 

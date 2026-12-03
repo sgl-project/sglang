@@ -67,8 +67,6 @@ if TYPE_CHECKING:
 # 1 / (fp8_e4m3_max * 6)
 _NVFP4_PER_TOKEN_SCALE_INV = 1.0 / (448.0 * 6.0)
 
-# The Marlin MoE kernel tiles GEMM2 output columns (hidden) by 128 or 256.
-_MARLIN_HIDDEN_ALIGNMENT = 128
 _MARLIN_BLOCK_SIZE_M_CANDIDATES = (8, 16, 32, 48, 64)
 
 
@@ -145,11 +143,6 @@ class MuseSpark1xFp4Experts(nn.Module):
         capability = _worker_device_capability() if is_cuda() else None
         self.use_marlin = self.moe_runner_backend.is_marlin()
         self._sm_major = capability[0] if capability is not None else 0
-        if self.use_marlin:
-            assert hidden_size % _MARLIN_HIDDEN_ALIGNMENT == 0, (
-                f"NVFP4 Marlin MoE needs expert hidden_size divisible by "
-                f"{_MARLIN_HIDDEN_ALIGNMENT}, got {hidden_size}."
-            )
         from sglang.srt.layers.muse_spark.fused.glue import hopper_kernels_enabled
 
         # Why these experts cannot run the fused W4A16 kernels, or None.

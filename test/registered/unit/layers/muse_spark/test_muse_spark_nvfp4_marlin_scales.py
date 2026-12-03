@@ -1,8 +1,8 @@
 """Muse NVFP4 experts on Marlin go through the base ModelOpt Marlin weight prep
 with both w13 global scale columns. Marlin applies the gate's scale to both
 halves of w13, so a shard that Marlin pads (96 wide) is refused at load unless
-its gate and up scales are exactly equal; an unpadded shard (128 wide) keeps
-main's collapse to the gate column. w2's global scale is left as loaded."""
+its gate and up scales are exactly equal; an unpadded shard (128 wide) loads
+with w13's scale collapsed to the gate column. w2's global scale is left as loaded."""
 
 import unittest
 from types import SimpleNamespace

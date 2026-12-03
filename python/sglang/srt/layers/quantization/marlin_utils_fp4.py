@@ -560,14 +560,17 @@ def prepare_moe_mxfp4_layer_for_marlin(layer: torch.nn.Module) -> None:
 
 
 def _nvfp4_moe_marlin_padded_intermediate_size(
-    intermediate_size: int, num_shards: int
+    intermediate_size: int, *, num_shards: int
 ) -> int:
     # GEMM1's N (num_shards * intermediate size) needs a multiple of 128.
     return round_up(intermediate_size, 128 // num_shards)
 
 
 def check_gated_w13_scale_collapse_for_marlin(
-    intermediate_size: int, w1_global_scale: torch.Tensor, w3_global_scale: torch.Tensor
+    *,
+    intermediate_size: int,
+    w1_global_scale: torch.Tensor,
+    w3_global_scale: torch.Tensor,
 ) -> None:
     """Refuse a gated layer whose w1 and w3 global scale columns are not
     exactly equal when Marlin pads its shard."""
@@ -641,7 +644,7 @@ def prepare_moe_nvfp4_layer_for_marlin(
     perm = torch.empty(0, dtype=torch.int, device=device)
 
     padded_intermediate_size = _nvfp4_moe_marlin_padded_intermediate_size(
-        intermediate_size, num_shards
+        intermediate_size, num_shards=num_shards
     )
     intermediate_size_pad = padded_intermediate_size - intermediate_size
     if intermediate_size_pad:
