@@ -564,7 +564,7 @@ __global__ __launch_bounds__(1024) void down_items_kernel(
   if (t == 0) items[0] = make_int4(scan[1023], 0, 0, 0);
 }
 
-template <int BM, int NW, int KS>
+template <int BM, int NW, int KS, bool kShuffledScale = false>
 __global__ __launch_bounds__(NW * 64, 4) void down_ws_kernel(const DownParams p) {
   using C = DownWsCfg<BM, NW, KS>;
   constexpr int RT = C::RT, NTILE = C::NTILE, K1 = C::K1;
@@ -610,14 +610,16 @@ __global__ __launch_bounds__(NW * 64, 4) void down_ws_kernel(const DownParams p)
           ws_rsrc, (((u32)(tile0 / 2 + q) * k1_stride + k1) * 64 + lane) * 4, 0, 0);
 
   const auto a_rsrc = make_rsrc(p.inter, (uint64_t)live_m * BM * p.I);
-  const auto as_rsrc = make_rsrc(p.inter_scale, (uint64_t)live_m * BM * (p.I / 32));
+  const uint64_t as_bytes = kShuffledScale ? (uint64_t)(((live_m * BM + 31) / 32) * 32) * (uint64_t)ks_pad
+                                           : (uint64_t)live_m * BM * (p.I / 32);
+  const auto as_rsrc = make_rsrc(p.inter_scale, as_bytes);
   const auto y_rsrc = make_rsrc(p.y, (uint64_t)p.y_rows * p.N * 2);
 
   // A of block blk -> LDS slot by DMA: wave load g covers k-step s, rows 8 * rg .. + 7; lane l lands at
   // byte 16 l of it = row 8 rg + l / 8, swizzled chunk l % 8, so it fetches chunk (l % 8) ^ (row & 7).
   // The DMA is inline asm: as a builtin the waitcnt pass cannot tell the slots apart and would wait for
   // the next block's A before reading this one's. It writes LDS only, so no register can be reused early.
-  u32 st_sc[KS];
+  u32 st_sc[kShuffledScale ? 4 * K1 : KS];
   int st_sid = 0;
   const u32 lds_base = (u32)(uintptr_t)(__attribute__((address_space(3))) uint8_t*)lds;
   auto load_block = [&](int blk, int slot) {
@@ -637,9 +639,26 @@ __global__ __launch_bounds__(NW * 64, 4) void down_ws_kernel(const DownParams p)
     }
     if (tid < BM) {
       const int prow = blk * BM + tid;
+      if constexpr (kShuffledScale) {
+        // AITER e8m0_shuffle: byte(prow, k) lives at
+        //   (prow >> 5) * (ks_pad * 32) + (k >> 3) * 256 + (k & 3) * 64 + (prow & 15) * 4
+        //   + ((k >> 2) & 1) * 2 + ((prow >> 4) & 1).
+        const u32 d0 = (u32)(prow >> 5);
+        const u32 d2 = (u32)(prow & 15);
+        const u32 sbase = d0 * (u32)(ks_pad * 32) + d2 * 4u;
 #pragma unroll
-      for (int i = 0; i < KS; ++i)  // the row's 4 * KS scale bytes, one dword a k-step
-        st_sc[i] = __builtin_amdgcn_raw_buffer_load_b32(as_rsrc, (u32)prow * (u32)(p.I / 32) + 4 * i, 0, 0);
+        for (int j = 0; j < 4; ++j) {
+#pragma unroll
+          for (int q = 0; q < K1; ++q) {
+            st_sc[j * K1 + q] =
+                __builtin_amdgcn_raw_buffer_load_b32(as_rsrc, sbase + (u32)q * 256u + (u32)j * 64u, 0, 0);
+          }
+        }
+      } else {
+#pragma unroll
+        for (int i = 0; i < KS; ++i)  // the row's 4 * KS scale bytes, one dword a k-step
+          st_sc[i] = __builtin_amdgcn_raw_buffer_load_b32(as_rsrc, (u32)prow * (u32)(p.I / 32) + 4 * i, 0, 0);
+      }
       st_sid = p.sorted_ids[prow];  // decoded at staging, so the loop does not wait on it early
     }
   };
@@ -649,13 +668,28 @@ __global__ __launch_bounds__(NW * 64, 4) void down_ws_kernel(const DownParams p)
     if (tid < BM) {
       // dword j of the row: the scales of K blocks j, 4 + j, 8 + j(, 12 + j) -> opsel = k-step
       u32x4 o;
+      if constexpr (kShuffledScale) {
+        const u32 d1_shift = (u32)(((blk * BM + tid) >> 4) & 1) * 8u;
 #pragma unroll
-      for (int j = 0; j < 4; ++j) {
-        u32 v = 0;
+        for (int j = 0; j < 4; ++j) {
+          const u32 w0 = st_sc[j * K1 + 0];
+          const u32 w1 = st_sc[j * K1 + 1];
+          u32 v = ((w0 >> d1_shift) & 0xFFu) | (((w0 >> (16u + d1_shift)) & 0xFFu) << 8) |
+                  (((w1 >> d1_shift) & 0xFFu) << 16);
+          if constexpr (KS == 4) {
+            v |= ((w1 >> (16u + d1_shift)) & 0xFFu) << 24;
+          }
+          o[j] = v;
+        }
+      } else {
 #pragma unroll
-        for (int i = 0; i < KS; ++i)
-          v |= ((st_sc[i] >> (8 * j)) & 0xFF) << (8 * i);
-        o[j] = v;
+        for (int j = 0; j < 4; ++j) {
+          u32 v = 0;
+#pragma unroll
+          for (int i = 0; i < KS; ++i)
+            v |= ((st_sc[i] >> (8 * j)) & 0xFF) << (8 * i);
+          o[j] = v;
+        }
       }
       *reinterpret_cast<u32x4*>(base + C::A_BYTES + tid * 16) = o;
       const int tok = st_sid & 0xFFFFFF, topk_slot = (int)((u32)st_sid >> 24);
@@ -790,7 +824,7 @@ inline void launch_gateup(const GateUpParams& p, hipStream_t stream) {
   hipLaunchKernelGGL((gateup_kernel<BM, NW, NT>), dim3(p.max_blocks * nblk_n), dim3(C::NTHR), lds, stream, p);
 }
 
-template <int BM, int NW, int KS>
+template <int BM, int NW, int KS, bool kShuffledScale = false>
 inline void launch_down_ws(const DownParams& p, hipStream_t stream) {
   using C = DownWsCfg<BM, NW, KS>;
   hipLaunchKernelGGL(
@@ -807,7 +841,12 @@ inline void launch_down_ws(const DownParams& p, hipStream_t stream) {
       p.seg_blocks,
       const_cast<int4*>(p.items));
   hipLaunchKernelGGL(
-      (down_ws_kernel<BM, NW, KS>), dim3(p.max_items * (p.N / C::BN)), dim3(C::NTHR), C::LDS_BYTES, stream, p);
+      (down_ws_kernel<BM, NW, KS, kShuffledScale>),
+      dim3(p.max_items * (p.N / C::BN)),
+      dim3(C::NTHR),
+      C::LDS_BYTES,
+      stream,
+      p);
 }
 
 template <int TOPK>
@@ -930,11 +969,13 @@ struct K3A8W4MoE {
       const tvm::ffi::TensorView topk_weights,
       const tvm::ffi::TensorView work,
       const int64_t block_m,
-      const int64_t seg_blocks) {
+      const int64_t seg_blocks,
+      const int64_t shuffled_scale) {
     using namespace host;
     auto S_ = SymbolicSize{"max_sorted"};
     auto I_ = SymbolicSize{"inter"};
-    auto IG_ = SymbolicSize{"inter / 32"};
+    auto AS_ROWS_ = SymbolicSize{"inter_scale rows"};
+    auto AS_COLS_ = SymbolicSize{"inter_scale cols"};
     auto IP_ = SymbolicSize{"inter / 2"};
     auto E_ = SymbolicSize{"num_experts"};
     auto N_ = SymbolicSize{"hidden"};
@@ -947,7 +988,7 @@ struct K3A8W4MoE {
     auto device_ = SymbolicDevice{};
     device_.set_options<kDLGPU>();
     TensorMatcher({S_, I_}).with_dtype<uint8_t>().with_device(device_).verify(inter);
-    TensorMatcher({S_, IG_}).with_dtype<uint8_t>().with_device(device_).verify(inter_scale);
+    TensorMatcher({AS_ROWS_, AS_COLS_}).with_dtype<uint8_t>().with_device(device_).verify(inter_scale);
     TensorMatcher({E_, N_, IP_}).with_dtype<uint8_t>().with_device(device_).verify(w);
     TensorMatcher({EN_, GP_}).with_dtype<uint8_t>().with_device(device_).verify(w_scale);
     TensorMatcher({S_}).with_dtype<int32_t>().with_device(device_).verify(sorted_ids);
@@ -980,8 +1021,17 @@ struct K3A8W4MoE {
     RuntimeCheck(W_.unwrap() >= 4 * (1 + p.max_items), "work must hold 4 * (1 + max_items) ints");
     RuntimeCheck(reinterpret_cast<uintptr_t>(work.data_ptr()) % 16 == 0, "work must be 16 B aligned");
     p.items = static_cast<const int4*>(work.data_ptr());
-    RuntimeCheck(IP_.unwrap() * 2 == I_.unwrap() && IG_.unwrap() * 32 == I_.unwrap(), "inter packing");
-    RuntimeCheck(GP_.unwrap() == (IG_.unwrap() + 7) / 8 * 8, "w_scale columns must be pad8(inter / 32)");
+    const int64_t ig = I_.unwrap() / 32;
+    const int64_t ig_pad = (ig + 7) / 8 * 8;
+    RuntimeCheck(IP_.unwrap() * 2 == I_.unwrap() && ig * 32 == I_.unwrap(), "inter packing");
+    RuntimeCheck(GP_.unwrap() == ig_pad, "w_scale columns must be pad8(inter / 32)");
+    if (shuffled_scale) {
+      RuntimeCheck(AS_COLS_.unwrap() == ig_pad, "shuffled inter_scale cols must be pad8(inter / 32)");
+      RuntimeCheck(
+          AS_ROWS_.unwrap() >= ((S_.unwrap() + 31) / 32) * 32, "shuffled inter_scale rows below padded max_sorted");
+    } else {
+      RuntimeCheck(AS_ROWS_.unwrap() == S_.unwrap() && AS_COLS_.unwrap() == ig, "inter_scale shape");
+    }
     RuntimeCheck(EN_.unwrap() == E_.unwrap() * N_.unwrap(), "w_scale rows");
     // 8 waves x 64 columns a workgroup: hidden splits into 512-column chunks
     RuntimeCheck(p.N % 512 == 0, "hidden must be a multiple of 512, got ", p.N);
@@ -996,26 +1046,37 @@ struct K3A8W4MoE {
     const auto stream = LaunchKernel::resolve_device(device_.unwrap());
     // KS = inter / 128 k-steps, instantiated for 3 and 4
     RuntimeCheck(p.I == 384 || p.I == 512, "inter must be 384 or 512, got ", p.I);
-    auto go = [&](auto ks) {
+    auto go = [&](auto ks, auto shuf) {
       constexpr int KS = decltype(ks)::value;
+      constexpr bool kShuf = decltype(shuf)::value;
       switch (block_m) {
         case 16:
-          k3_a8w4::launch_down_ws<16, 8, KS>(p, stream);
+          if constexpr (kShuf) {
+            RuntimeCheck(false, "shuffled inter_scale requires block_m 32 or 64");
+          } else {
+            k3_a8w4::launch_down_ws<16, 8, KS, false>(p, stream);
+          }
           break;
         case 32:
-          k3_a8w4::launch_down_ws<32, 8, KS>(p, stream);
+          k3_a8w4::launch_down_ws<32, 8, KS, kShuf>(p, stream);
           break;
         case 64:
-          k3_a8w4::launch_down_ws<64, 8, KS>(p, stream);
+          k3_a8w4::launch_down_ws<64, 8, KS, kShuf>(p, stream);
           break;
         default:
           RuntimeCheck(false, "block_m must be 16, 32 or 64, got ", block_m);
       }
     };
+    auto dispatch_shuf = [&](auto ks) {
+      if (shuffled_scale)
+        go(ks, std::true_type{});
+      else
+        go(ks, std::false_type{});
+    };
     if (p.I == 384)
-      go(std::integral_constant<int, 3>{});
+      dispatch_shuf(std::integral_constant<int, 3>{});
     else
-      go(std::integral_constant<int, 4>{});
+      dispatch_shuf(std::integral_constant<int, 4>{});
     RuntimeDeviceCheck();
   }
 
