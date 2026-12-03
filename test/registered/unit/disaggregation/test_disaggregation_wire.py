@@ -3084,27 +3084,22 @@ class TestAscendHybridLayerSplitMetadata(CustomTestCase):
 
 class TestMetadataGateDroppedAuxRow(CustomTestCase):
     def test_gate_fails_a_room_whose_aux_row_was_dropped(self):
-        """A rejected row fails even when the room marker is still zero."""
-        buffers = SimpleNamespace(bootstrap_room=torch.tensor([[9], [9], [0], [0]]))
+        buffers = SimpleNamespace(bootstrap_room=torch.tensor([[9], [1], [0]]))
         decode_reqs = [
             SimpleNamespace(
                 req=SimpleNamespace(bootstrap_host="127.0.0.1"),
-                metadata_buffer_index=index,
-                kv_receiver=SimpleNamespace(dropped_aux_row=lambda d=dropped: d),
+                metadata_buffer_index=i,
+                kv_receiver=Mock(dropped_aux_row=Mock(return_value=dropped)),
             )
-            for index, dropped in enumerate((False, True, True, False))
+            for i, dropped in enumerate((False, True, False))
         ]
         polls = [int(KVPoll.Success)] * len(decode_reqs)
         _apply_metadata_gate(polls, decode_reqs, buffers)
         self.assertEqual(
             polls,
-            [
-                int(KVPoll.Success),
-                int(KVPoll.Failed),
-                int(KVPoll.Failed),
-                int(KVPoll.Transferring),
-            ],
+            [int(KVPoll.Success), int(KVPoll.Failed), int(KVPoll.Transferring)],
         )
+        decode_reqs[2].kv_receiver.dropped_aux_row.assert_not_called()
 
 
 class TestMoriDroppedAuxRow(CustomTestCase):
@@ -3172,7 +3167,7 @@ class TestMoriDroppedAuxRow(CustomTestCase):
         self.assertEqual(manager.request_status[15], KVPoll.Failed)
         self.assertIn("expected 8 bytes, received 0", manager.failure_records[15])
         self.assertNotIn(9, manager.failure_records)
-        self.assertEqual((list(rows), list(markers)), ([0, 0, 0], [0, 11, 0]))
+        self.assertEqual((list(rows), list(markers)), ([0, 0, 0], [1, 11, 15]))
 
 
 if __name__ == "__main__":

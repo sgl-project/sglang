@@ -1965,6 +1965,14 @@ class MoriKVManager(CommonKVManager):
             except ValueError as exc:
                 logger.error(f"Dropped AUX_DATA for bootstrap_room {room}: {exc}")
                 self._fail_decode_room_locked(room, f"AUX_DATA rejected: {exc}")
+                # A nonzero marker wakes the gate, which then sees Failed.
+                # Room zero needs the same wakeup.
+                AuxDataCodec.deserialize_data_to_buffer(
+                    self.kv_args,
+                    len(self._required_aux_item_lens()) - 1,
+                    aux_index,
+                    struct.pack("Q", room or 1),
+                )
 
     def _submit_kv_transfer(
         self,
