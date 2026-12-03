@@ -85,6 +85,12 @@ class BaseHostCache:
         self.name = name
         self._log_allocation()
 
+    def write(self, slots: torch.Tensor, rows: torch.Tensor) -> None:
+        self.buffer[slots] = rows
+
+    def read(self, slots: torch.Tensor) -> torch.Tensor:
+        return self.buffer[slots]
+
     def destroy(self):
         if self.buffer is None:
             return
@@ -101,6 +107,88 @@ class BaseHostCache:
             f"HostCache[{self.name}] allocated: shape={tuple(self.buffer.shape)}, "
             f"size={size_gb:.2f} GB"
         )
+
+
+class PinnableHostCache(BaseHostCache):
+    """A host cache whose rows can outlive the KV slots that wrote them.
+
+    Every slot points at one row, at first the row of its own index. `pin` keeps
+    the rows some slots point at from being overwritten: the next `write` to such a
+    slot lands on a spare row, and the pinned row stays in `buffer` under its row id
+    until every pin on it is undone. At most `num_spare_rows` distinct rows are
+    pinned at a time, so a write never runs out of spare rows. Not thread-safe.
+    """
+
+    def __init__(
+        self,
+        num_tokens: int,
+        num_spare_rows: int,
+        num_layers: int,
+        topk_size: int,
+        name: str,
+        device: str,
+        dtype: torch.dtype = torch.int32,
+    ):
+        num_rows = num_tokens + num_spare_rows
+        super().__init__(
+            num_tokens=num_rows,
+            num_layers=num_layers,
+            topk_size=topk_size,
+            name=name,
+            device=device,
+            dtype=dtype,
+        )
+        self.num_spare_rows = num_spare_rows
+        self.num_pinned_rows = 0
+        self._row_of_slot = torch.arange(num_tokens, dtype=torch.int32)
+        self._pins = torch.zeros(num_rows, dtype=torch.int32)
+        # Pinned rows no slot points at any more; they return to _free_rows once unpinned.
+        self._orphaned = torch.zeros(num_rows, dtype=torch.bool)
+        self._free_rows = torch.arange(num_tokens, num_rows, dtype=torch.int32)
+        self._num_free_rows = num_spare_rows
+
+    def write(self, slots: torch.Tensor, rows: torch.Tensor) -> None:
+        """Store one row per slot; `slots` must be distinct."""
+        row_ids = self._row_of_slot[slots]
+        if self.num_pinned_rows:
+            pinned = self._pins[row_ids] > 0
+            num_pinned = int(pinned.sum())
+            if num_pinned:
+                spare = self._free_rows[
+                    self._num_free_rows - num_pinned : self._num_free_rows
+                ]
+                self._num_free_rows -= num_pinned
+                self._orphaned[row_ids[pinned]] = True
+                row_ids[pinned] = spare
+                self._row_of_slot[slots[pinned]] = spare
+        self.buffer[row_ids] = rows
+
+    def read(self, slots: torch.Tensor) -> torch.Tensor:
+        return self.buffer[self._row_of_slot[slots]]
+
+    def pin(self, slots: torch.Tensor) -> Optional[torch.Tensor]:
+        """Pin the rows the distinct `slots` point at and return their row ids for
+        `unpin`, or None, pinning nothing, when that would pin more than
+        `num_spare_rows` distinct rows."""
+        row_ids = self._row_of_slot[slots]
+        num_newly_pinned = int((self._pins[row_ids] == 0).sum())
+        if self.num_pinned_rows + num_newly_pinned > self.num_spare_rows:
+            return None
+        self._pins[row_ids] += 1
+        self.num_pinned_rows += num_newly_pinned
+        return row_ids
+
+    def unpin(self, row_ids: torch.Tensor) -> None:
+        """Undo one `pin` that returned the distinct `row_ids`."""
+        self._pins[row_ids] -= 1
+        unpinned = row_ids[self._pins[row_ids] == 0]
+        self.num_pinned_rows -= unpinned.numel()
+        freed = unpinned[self._orphaned[unpinned]]
+        self._orphaned[freed] = False
+        self._free_rows[self._num_free_rows : self._num_free_rows + freed.numel()] = (
+            freed
+        )
+        self._num_free_rows += freed.numel()
 
 
 @dataclasses.dataclass
@@ -121,7 +209,7 @@ class TopkCaptureOutput:
         self.topk = fn(self.topk)
 
     def finalize(self):
-        self.host_cache.buffer[self.out_cache_loc] = self.topk
+        self.host_cache.write(self.out_cache_loc, self.topk)
 
 
 class BaseTopkCapturer:
@@ -228,7 +316,7 @@ class BaseTopkCapturer:
             .cpu()
             .clone()
         )
-        return self.host_cache.buffer[cache_pool_idx]
+        return self.host_cache.read(cache_pool_idx)
 
     def on_forward_end(
         self,
@@ -265,5 +353,5 @@ class BaseTopkCapturer:
                 host_cache=self.host_cache,
             )
         out_cache_loc_cpu = out_cache_loc.cpu()
-        self.host_cache.buffer[out_cache_loc_cpu] = rows.cpu()
+        self.host_cache.write(out_cache_loc_cpu, rows.cpu())
         return None
