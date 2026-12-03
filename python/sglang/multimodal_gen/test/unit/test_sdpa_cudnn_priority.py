@@ -29,11 +29,15 @@ pytestmark = pytest.mark.skipif(
 )
 
 
-def _qkv():
+@pytest.fixture(scope="module")
+def qkv():
     shape = (1, NUM_HEADS, SEQ_LEN, HEAD_DIM)
-    return tuple(
+    tensors = tuple(
         torch.randn(shape, device="cuda", dtype=torch.bfloat16) for _ in range(3)
     )
+    # Hopper initializes the default SDPA priority on the first dispatch.
+    F.scaled_dot_product_attention(*tensors)
+    return tensors
 
 
 def _kernel_under(context, q, k, v) -> str:
@@ -63,8 +67,8 @@ def _impl(allow_cudnn_sdp: bool, *, prefer_flash_sdp: bool = False) -> SDPAImpl:
     )
 
 
-def test_allow_cudnn_sdp_beats_the_backend_torch_would_pick():
-    q, k, v = _qkv()
+def test_allow_cudnn_sdp_beats_the_backend_torch_would_pick(qkv):
+    q, k, v = qkv
     params = torch.backends.cuda.SDPAParams(q, k, v, None, 0.0, False, False)
     with sdpa_kernel(SDPBackend.CUDNN_ATTENTION):
         if not torch.backends.cuda.can_use_cudnn_attention(params):
@@ -83,13 +87,13 @@ def test_allow_cudnn_sdp_beats_the_backend_torch_would_pick():
         assert _kernel_under(_impl(True)._sdpa_context(q), q, k, v) == "cudnn"
 
 
-def test_opting_out_leaves_backend_selection_alone():
-    q, _, _ = _qkv()
+def test_opting_out_leaves_backend_selection_alone(qkv):
+    q, _, _ = qkv
     assert isinstance(_impl(False)._sdpa_context(q), type(nullcontext()))
 
 
-def test_flash_preference_overrides_the_cudnn_first_context():
-    q, k, v = _qkv()
+def test_flash_preference_overrides_the_cudnn_first_context(qkv):
+    q, k, v = qkv
     with torch_default_sdpa_backends():
         params = torch.backends.cuda.SDPAParams(q, k, v, None, 0.0, False, False)
         if not torch.backends.cuda.can_use_flash_attention(params):
@@ -103,8 +107,8 @@ def test_cpu_tensors_do_not_get_a_cuda_context():
     assert isinstance(_impl(True)._sdpa_context(cpu_q), type(nullcontext()))
 
 
-def test_reference_sdpa_does_not_inherit_a_previous_attention_priority():
-    q, k, v = _qkv()
+def test_reference_sdpa_does_not_inherit_a_previous_attention_priority(qkv):
+    q, k, v = qkv
     params = torch.backends.cuda.SDPAParams(q, k, v, None, 0.0, False, False)
     with sdpa_kernel(_PYTORCH_DEFAULT_CUDA_SDP_BACKENDS, set_priority=True):
         with sdpa_kernel(SDPBackend.CUDNN_ATTENTION):
