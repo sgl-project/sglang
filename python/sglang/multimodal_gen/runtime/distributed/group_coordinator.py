@@ -318,7 +318,9 @@ class GroupCoordinator:
 
         self.srt_custom_allreduce = custom_allreduce_cls(**custom_allreduce_kwargs)
         logger.info(
-            "%s: custom all-reduce %s", self.unique_name, custom_allreduce_cls.__name__
+            "%s: custom all-reduce %s",
+            self.unique_name,
+            type(self.srt_custom_allreduce).__name__,
         )
 
     @property
