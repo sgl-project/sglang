@@ -71,6 +71,10 @@ jobs:
           cat sgl-flash-attn/sgl_fa3/python/sgl_fa3/_version.py
 
       - name: Build wheel
+        env:
+          # Parallel compile units (CMAKE_BUILD_PARALLEL_LEVEL). Overrides the build
+          # node's BUILD_JOBS=16, which overloads the node on the FA3 kernels.
+          BUILD_JOBS: "8"
         run: bash sgl-flash-attn/sgl_fa3/scripts/build.sh 3.10 13.4 "${{ github.workspace }}"
 
       - name: Upload artifacts
