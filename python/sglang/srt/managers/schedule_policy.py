@@ -1117,6 +1117,14 @@ class PrefillAdder:
     ):
         self.page_size = page_size
         self.mamba_chunk_grid = mamba_prefill_chunk_grid(tree_cache)
+        self.mamba_branch_checkpoint_grid = (
+            mamba_checkpoint_grid(tree_cache.page_size)
+            if get_context().is_config_namespace_published("exec")
+            and get_exec().mamba.enable_mamba_extra_buffer
+            and tree_cache.supports_mamba()
+            and not tree_cache.disable
+            else 0
+        )
         self.windows_retire_behind_checkpoints = windows_retire_behind_checkpoints(
             tree_cache
         )
@@ -1771,6 +1779,8 @@ class PrefillAdder:
         else:
             _rem_tokens = self.memory_budget.available_chunk_tokens(
                 self.rem_chunk_tokens
+                if self.rem_chunk_tokens is not None
+                else len(req.full_untruncated_fill_ids) - req.prefix_len
             )
             if _rem_tokens is None:
                 return req
@@ -1809,6 +1819,12 @@ class PrefillAdder:
             _rem_tokens = min(_rem_tokens, limit)
 
         cand_extend_input_len = len(req.full_untruncated_fill_ids) - req.prefix_len
+        _rem_tokens = self._mamba_branch_chunk_limit(
+            req,
+            prefix_len=req.prefix_len,
+            chunk_limit=_rem_tokens,
+            cut_alignment=self.mamba_chunk_grid,
+        )
         _rem_tokens = self.grid_continuation_limit(_rem_tokens, cand_extend_input_len)
         prefix_tokens = 0
         if is_cp_sharded_padded():
@@ -2331,6 +2347,33 @@ class PrefillAdder:
         # the request slot. Once loaded, only unallocated state remains pending.
         return total_tokens, self._state_slots_for_req(req, include_host_hit=True)
 
+    def _mamba_branch_chunk_limit(
+        self,
+        req: Req,
+        *,
+        prefix_len: int,
+        chunk_limit: Optional[int],
+        cut_alignment: int,
+    ) -> Optional[int]:
+        grid = self.mamba_branch_checkpoint_grid
+        if not grid:
+            return chunk_limit
+        branch = req.mamba_branching_seqlen
+        end = len(req.full_untruncated_fill_ids)
+        if (
+            branch is not None
+            and prefix_len < branch
+            and end - branch >= grid
+            and (branch - prefix_len) % mamba_cache_chunk_size() == 0
+            and (chunk_limit is None or end - prefix_len - chunk_limit < grid)
+        ):
+            # One extend tracks one state: leave the prompt-end snapshot to
+            # the next chunk instead of replacing it with the branch snapshot.
+            cut = -(-(branch - prefix_len) // cut_alignment) * cut_alignment
+            if end - prefix_len - cut >= grid:
+                return cut if chunk_limit is None else min(cut, chunk_limit)
+        return chunk_limit
+
     def _select_prefill_admission(
         self,
         req: Req,
@@ -2357,6 +2400,12 @@ class PrefillAdder:
             chunk_limit -= replay_len
             if chunk_limit <= 0:
                 return AddReqResult.OTHER
+        chunk_limit = self._mamba_branch_chunk_limit(
+            req,
+            prefix_len=prefix_len,
+            chunk_limit=chunk_limit,
+            cut_alignment=math.lcm(self.page_size, truncation_align_size or 1),
+        )
         can_admit, chunk_tokens_limit = self._check_prefill_budget(
             req,
             extend_input_len=extend_len,

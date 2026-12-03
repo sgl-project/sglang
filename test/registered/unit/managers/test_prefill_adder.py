@@ -498,6 +498,32 @@ class TestPrefillAdder(CustomTestCase):
                 )
                 self.assertEqual(req.extend_len, expected)
 
+    def test_mamba_branch_cut_respects_prefill_alignment(self):
+        """A branch below the cut alignment must not admit an empty chunk;
+        skip the cut when it leaves no later state boundary to preserve."""
+        self.mock_token_allocator.available_size.return_value = 32768
+        self.mock_tree_cache.supports_mamba.return_value = True
+        self.mock_tree_cache.page_size = 4
+        for branch, alignment, expected in ((4, 8, 8), (8, 16, 16), (12, 8, 16)):
+            with self.subTest(branch=branch, alignment=alignment):
+                with get_context().override_server_args(
+                    mamba_radix_cache_strategy="extra_buffer",
+                    _mamba_cache_chunk_size=4,
+                ):
+                    req = self.create_mock_req("branch", 0, 1)
+                    req.full_untruncated_fill_ids = list(range(16))
+                    req.mamba_branching_seqlen = branch
+                    adder = self.create_adder(
+                        self.create_running_batch(), page_size=4, rem_chunk_tokens=64
+                    )
+                    adder.add_one_req(
+                        req,
+                        has_chunked_req=False,
+                        truncation_align_size=alignment,
+                    )
+                    self.assertIn(req, adder.can_run_list)
+                    self.assertEqual(req.extend_len, expected)
+
     def test_encoder_replay_rows_share_the_chunk(self):
         # A hit's replay rows run in the same step as its extend, so both must
         # fit the chunk: the MegaMoE token cap is sized from it.

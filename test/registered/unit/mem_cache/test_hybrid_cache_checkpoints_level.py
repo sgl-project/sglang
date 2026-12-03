@@ -11,6 +11,7 @@ import torch
 from sglang.srt.managers.req import Req
 from sglang.srt.managers.req_types import FINISH_LENGTH, FINISH_MATCHED_TOKEN
 from sglang.srt.managers.schedule_batch import ScheduleBatch
+from sglang.srt.managers.schedule_policy import PrefillAdder
 from sglang.srt.managers.scheduler_components.batch_result_processor import (
     SchedulerBatchResultProcessor,
 )
@@ -97,6 +98,89 @@ def _cached_len(cache, tokens):
 
 
 class TestRequestEndCheckpoints(CustomTestCase):
+    def test_branch_prefill_keeps_tail_after_short_decode(self):
+        """A branch must not consume the only snapshot of a short response's
+        prompt, leaving the next turn to recompute beyond the branch."""
+        shapes = [
+            (prompt_len, chunk_limit, None)
+            for prompt_len, chunk_limit in itertools.product((15, 16), (None, 64, 12))
+        ] + [(16, 64, 16)]
+        for level, lazy, (prompt_len, chunk_limit, alignment) in itertools.product(
+            (2, 3), (False, True), shapes
+        ):
+            with self.subTest(
+                level=level,
+                lazy=lazy,
+                prompt_len=prompt_len,
+                chunk_limit=chunk_limit,
+                alignment=alignment,
+            ):
+                cache, allocator, pool = _build(
+                    level, enable_mamba_extra_buffer_lazy=lazy
+                )
+                req = _running_req(cache, allocator, pool, up_to=0)
+                req.origin_input_ids = array("q", PROMPT[:prompt_len])
+                req.refresh_fill_ids()
+                req.mamba_branching_seqlen = 8
+                req.kv.mamba_last_track_seqlen = None
+                batch = ScheduleBatch(reqs=[req])
+                batch.tree_cache = cache
+                batch.req_to_token_pool = pool
+                batch.token_to_kv_pool_allocator = allocator
+                batch.model_config = SimpleNamespace(
+                    hf_text_config=SimpleNamespace(mamba_chunk_size=4)
+                )
+                with get_context().override_server_args(
+                    mamba_radix_cache_strategy=(
+                        "extra_buffer_lazy" if lazy else "extra_buffer"
+                    ),
+                    _mamba_cache_chunk_size=4,
+                    mamba_track_interval=32,
+                    hybrid_cache_checkpoints_level=level,
+                ):
+                    continued = False
+                    for _ in range(4):
+                        adder = PrefillAdder(
+                            page_size=4,
+                            tree_cache=cache,
+                            token_to_kv_pool_allocator=allocator,
+                            running_batch=None,
+                            new_token_ratio=1.0,
+                            rem_input_tokens=64,
+                            rem_chunk_tokens=chunk_limit,
+                        )
+                        if continued:
+                            adder.add_chunked_req(req)
+                        else:
+                            adder.add_one_req(
+                                req,
+                                has_chunked_req=False,
+                                truncation_align_size=alignment,
+                            )
+                        self.assertIn(req, adder.can_run_list)
+                        batch._mamba_radix_cache_v2_req_prepare_for_extend(req)
+                        req.kv.kv_committed_len = req.extend_end
+                        cache.checkpoint(req, up_to=req.extend_end)
+                        req.prefix_len = req.extend_end
+                        if req.extend_end == prompt_len:
+                            break
+                        continued = True
+                    self.assertEqual(req.extend_end, prompt_len)
+                    # Finish before another decode tracking boundary is reached.
+                    req.output_ids.append(99)
+                    req.refresh_fill_ids()
+                    req.finished_reason = FINISH_LENGTH(length=1)
+                    cache.checkpoint(req, up_to=prompt_len)
+                    self.assertEqual(
+                        _cached_len(cache, PROMPT[:prompt_len]), prompt_len // 4 * 4
+                    )
+                    self.assertEqual(
+                        _cached_len(cache, PROMPT[:8] + [999]),
+                        8 if alignment is None else 0,
+                    )
+                    cache.unlock(req.lock)
+                    cache.sanity_check()
+
     def test_level3_publishes_running_checkpoint(self):
         cache, allocator, pool = _build(3)
         req = _running_req(cache, allocator, pool, up_to=8)

@@ -1188,13 +1188,19 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
                 # so we need to add 1 to the seqlen to retrieve the correct mamba state from h.
                 mamba_track_seqlen = _force_track_h(mamba_track_seqlen_aligned)
 
-            # Track the branching point instead, if it lies within this extend.
-            branch = branch_checkpoint(
-                req.prefix_len,
-                req.mamba_branching_seqlen,
-                mamba_track_seqlen,
-                cache_chunk_size,
-            )
+            # Admission splits at the branch when alignment permits. Otherwise
+            # keep the tail snapshot if no later chunk can take another one.
+            branch = None
+            if (
+                req.mamba_branching_seqlen is not None
+                and len(req.full_untruncated_fill_ids) - seq_end >= checkpoint_grid
+            ):
+                branch = branch_checkpoint(
+                    req.prefix_len,
+                    req.mamba_branching_seqlen,
+                    mamba_track_seqlen,
+                    cache_chunk_size,
+                )
             if branch is not None:
                 # We want to track mamba_track_seqlen_aligned, and it's not the last position,
                 # so we need to add 1 to the seqlen to retrieve the correct mamba state from h.
