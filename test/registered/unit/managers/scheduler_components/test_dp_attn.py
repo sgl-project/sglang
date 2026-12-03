@@ -20,15 +20,41 @@ from sglang.test.test_utils import (
 maybe_stub_sgl_kernel()
 
 from sglang.srt.environ import envs  # noqa: E402
+from sglang.srt.layers.dp_attention import ascend_allgather_row_sizes_for_batch  # noqa: E402
 from sglang.srt.managers.scheduler_components import dp_attn  # noqa: E402
 from sglang.srt.model_executor.cuda_graph_config import Backend  # noqa: E402
 from sglang.srt.model_executor.forward_mode import ForwardMode  # noqa: E402
+from sglang.srt.runtime_context import get_parallel  # noqa: E402
 from sglang.srt.speculative.spec_info import SpeculativeAlgorithm  # noqa: E402
 
 register_cpu_ci(est_time=61, suite="base-a-test-cpu")
 
 
 class TestDPAttnSchedulerMetadata(CustomTestCase):
+    def test_single_dp_prefill_uses_known_attention_tp_slices(self):
+        with get_parallel().override(
+            tp_size=8, moe_ep_size=8, attn_tp_size=8, attn_cp_size=1, attn_dp_size=1
+        ):
+            for mode, rows, sliced, expected in (
+                (ForwardMode.EXTEND, [8192], True, [1024] * 8),
+                (ForwardMode.EXTEND, [11], True, [2, 2, 2, 1, 1, 1, 1, 1]),
+                (ForwardMode.EXTEND, [8192], False, None),
+                (ForwardMode.EXTEND, [8192], None, None),
+                (ForwardMode.EXTEND, None, True, None),
+                (ForwardMode.EXTEND, [4096, 4096], True, None),
+                (ForwardMode.TARGET_VERIFY, [128], True, None),
+            ):
+                with self.subTest(mode=mode, rows=rows, sliced=sliced):
+                    batch = SimpleNamespace(
+                        forward_mode=mode, global_num_tokens_padded_cpu=rows
+                    )
+                    self.assertEqual(
+                        ascend_allgather_row_sizes_for_batch(
+                            batch, use_cp=False, use_tp_attn_a2a_scatter=sliced
+                        ),
+                        expected,
+                    )
+
     def test_dp1_skip_preserves_local_tbo_metadata(self):
         self._assert_replica_local_tbo_metadata(num_dp_ranks=1)
 
