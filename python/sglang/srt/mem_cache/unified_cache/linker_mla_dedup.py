@@ -22,6 +22,14 @@ class LinkerMLADedupBroadcaster(MLAHostDedupBroadcaster):
     loaded. Read completion, failure coordination and scheduling stay outside.
     """
 
+    @classmethod
+    def build(cls, device_pool, tp_group, attn_tp_group, *, kv_sharded: bool):
+        if kv_sharded:
+            # Shard ranks own different pages, so each attention-TP group
+            # needs its own reader even without attention DP.
+            tp_group, attn_tp_group = attn_tp_group, None
+        return super().build(device_pool, tp_group, attn_tp_group)
+
     def __init__(self, pool_group, group, src_global_rank):
         if not pool_group.rank_replicated:
             raise ValueError("Linker broadcasts require rank-replicated pools.")
@@ -52,6 +60,7 @@ class LinkerMLADedupBroadcaster(MLAHostDedupBroadcaster):
             group,
             src_global_rank,
         )
+        self.is_src = torch.distributed.get_rank(group) == 0
         # A physical page cannot be split into smaller rows by _bcast_layer.
         max_row_bytes = max(
             buf.shape[1]
