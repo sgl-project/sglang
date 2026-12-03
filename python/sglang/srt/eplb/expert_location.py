@@ -19,7 +19,7 @@ import logging
 import random
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import TYPE_CHECKING, Iterable, List, Optional
+from typing import TYPE_CHECKING, Iterable, List, Optional, Sequence
 
 import torch
 import torch.distributed
@@ -246,9 +246,16 @@ class ExpertLocationMetadata:
                 logical_count,
                 context=get_context(),
                 num_nodes=1 if use_flat_topology else None,
-                active_ranks=elastic_state.active_ranks
-                if elastic_state is not None
-                else None,
+                # The initial placement loads before the state manager exists, so
+                # every rank of the placement's EP topology counts as healthy,
+                # as the native path does.
+                active_ranks=(
+                    elastic_state.active_ranks
+                    if elastic_state is not None
+                    else ElasticEPStateManager.healthy_rank_state(
+                        ep_size=common["ep_size"], device=get_device().device
+                    )
+                ),
             )
             plan = moe_load_balancer.plan_placement(request)
             maps = to_sglang_maps(plan)
@@ -314,9 +321,13 @@ class ExpertLocationMetadata:
         logical_to_all_physical_map: torch.Tensor,
         moe_ep_rank: Optional[int] = None,
         mlb_routing_metadata: Optional[dict] = None,
+        layer_ids: Optional[Sequence[int]] = None,
     ):
+        """``layer_ids`` names the model layer of each row of the maps; it
+        defaults to every layer in order and is set only for a partial plan
+        (a one-layer refresh)."""
 
-        _, num_physical_experts = physical_to_logical_map.shape
+        num_layers, num_physical_experts = physical_to_logical_map.shape
 
         logical_to_all_physical_map_padded = F.pad(
             logical_to_all_physical_map,
@@ -350,7 +361,12 @@ class ExpertLocationMetadata:
                 or _mlb_requires_dispatch_map()
                 else None
             ),
-            mlb_routing_metadata=mlb_routing_metadata or {},
+            mlb_routing_metadata=_with_replica_tables(
+                mlb_routing_metadata,
+                physical_to_logical_map,
+                logical_to_all_physical_map.shape[1],
+                layer_ids if layer_ids is not None else range(num_layers),
+            ),
         )
 
     # -------------------------------- mutation ------------------------------------
@@ -620,6 +636,59 @@ def broadcast_global_expert_location_metadata(
     )
     set_global_expert_location_metadata(metadata, allow_overwrite=True)
     return metadata
+
+
+def compute_replica_tables(
+    physical_to_logical_map: torch.Tensor, num_logical_experts: int
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Every physical replica of every logical expert, the same on every EP rank.
+
+    Returns ``(candidates, count)``: ``candidates`` is ``(layers, logical,
+    max_replicas)`` holding the replicas' physical ids in ascending order, padded
+    with -1, and ``count`` is ``(layers, logical)``. They depend only on the
+    placement, unlike ``logical_to_all_physical_map``, whose rows
+    ``_compute_logical_to_all_physical_map`` narrows to the local replica on each
+    rank. A policy that decides from the replica counts, or runs a collective
+    only when some expert has several replicas, must see these tables: from the
+    narrowed ones ranks disagree and some skip the collective the others enter.
+    """
+    p2l = physical_to_logical_map.to(torch.int64)
+    num_layers, num_physical = p2l.shape
+    count = torch.zeros(
+        (num_layers, num_logical_experts), dtype=torch.int64, device=p2l.device
+    ).scatter_add_(1, p2l, torch.ones_like(p2l))
+    # Physical ids grouped by logical expert, ascending within a group.
+    order = torch.argsort(p2l, dim=1, stable=True)
+    start = count.cumsum(dim=1) - count
+    max_replicas = max(int(count.max()), 1)
+    slot = torch.arange(max_replicas, device=p2l.device)
+    index = (start.unsqueeze(-1) + slot).clamp(max=num_physical - 1)
+    candidates = order.gather(1, index.flatten(1)).view(index.shape)
+    candidates = torch.where(slot < count.unsqueeze(-1), candidates, -1)
+    return candidates, count
+
+
+def _with_replica_tables(
+    mlb_routing_metadata: Optional[dict],
+    physical_to_logical_map: torch.Tensor,
+    num_logical_experts: int,
+    layer_ids: Iterable[int],
+) -> dict:
+    """``mlb_routing_metadata`` plus, for each layer, the placement's complete
+    replica tables unless the plan already published its own. Only with a load
+    balancer: native routing reads the (per-rank narrowed) map directly."""
+    routing = dict(mlb_routing_metadata or {})
+    if get_exec().moe.moe_load_balancer_algorithm is None:
+        return routing
+    candidates, count = compute_replica_tables(
+        physical_to_logical_map, num_logical_experts
+    )
+    for row, layer_id in enumerate(layer_ids):
+        layer = dict(routing.get(layer_id, {}))
+        layer.setdefault("logical_to_physical_candidates", candidates[row])
+        layer.setdefault("logical_to_physical_count", count[row])
+        routing[layer_id] = layer
+    return routing
 
 
 def _compute_logical_to_all_physical_map(

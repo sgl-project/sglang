@@ -304,7 +304,6 @@ def test_refresh_decision_bootstraps_then_waits_for_representative_batches():
 def test_rank_counts_retain_source_rank_and_sum_recorded_steps():
     from sglang.srt.eplb.expert_distribution import _StatAccumulator
 
-    physical = torch.tensor([[[1, 2, 3, 4]], [[5, 6, 7, 8]]], dtype=torch.int32)
     expected = torch.tensor([[16, 20]], dtype=torch.int64)
 
     class Group:
@@ -315,8 +314,10 @@ def test_rank_counts_retain_source_rank_and_sum_recorded_steps():
             return torch.cat((value, value * 2), dim=dim)
 
     accumulator = object.__new__(_StatAccumulator)
-    accumulator._global_physical_count_of_buffered_step = SimpleNamespace(
-        get_all=lambda: physical
+    # Each recorded step is buffered already converted to logical experts.
+    logical = torch.tensor([[[4, 6]], [[12, 14]]], dtype=torch.int32)
+    accumulator._logical_count_of_buffered_step = SimpleNamespace(
+        get_all=lambda: logical
     )
     accumulator._expert_location_metadata = SimpleNamespace(
         num_layers=1,

@@ -668,6 +668,9 @@ class Resources(_FlagGroupBase):
     # logical_topk_ids), run by the routing glue ahead of each layer's dispatch.
     # None unless placement refreshes per layer.
     mlb_placement_refresh: Optional[Callable[[int, Any], None]] = None
+    # Per-layer balancer routings awaiting their EP dispatch
+    # (eplb.moe_routing_ledger); None unless a balancer is bound.
+    moe_routing_ledger: Any = None
     # Named side streams (see RuntimeContext.get_stream): name -> stream.
     streams: dict = msgspec.field(default_factory=dict)
     # Named persistent buffers (see RuntimeContext.get_buffer): name -> tensor.

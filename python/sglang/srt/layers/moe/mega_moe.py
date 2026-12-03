@@ -515,6 +515,12 @@ def run_mega_routed_experts(
     eplb_load_row: Optional[torch.Tensor] = None,
 ) -> torch.Tensor:
     # Rows are this rank's tokens; the returned rows are fully combined.
+    if getattr(experts, "checks_balancer_routing", False):
+        from sglang.srt.eplb.moe_routing_ledger import ensure_routed
+
+        # The fused kernel dispatches past the dispatcher's balancer check; an
+        # empty rank's substitute routing is unused (its empty ids are built below).
+        ensure_routed(experts.layer_id, num_tokens, hidden_states.device)
     import deep_gemm
 
     from sglang.srt.runtime_context import get_parallel

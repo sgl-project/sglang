@@ -231,9 +231,12 @@ class TestEvenMoERuntimeContext(unittest.TestCase):
                 use_flat_topology=True,
                 moe_load_balancer=mlb,
             )
-        adapt_request.assert_called_once_with(
-            counts, context=context, num_nodes=1, active_ranks=None
-        )
+        # No Elastic EP state yet at initial loading: every rank is healthy.
+        adapt_request.assert_called_once()
+        args, kwargs = adapt_request.call_args
+        self.assertIs(args[0], counts)
+        self.assertEqual((kwargs["context"], kwargs["num_nodes"]), (context, 1))
+        self.assertEqual(kwargs["active_ranks"].tolist(), [1, 1])
         mlb.plan_placement.assert_called_once_with(request)
         adapt_result.assert_called_once_with(mlb.plan_placement.return_value)
         self.assertIs(result, initialize.return_value)

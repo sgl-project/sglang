@@ -14,6 +14,7 @@ from typing import Optional
 
 import torch
 
+from sglang.srt.eplb.moe_routing_ledger import mark_routed
 from sglang.srt.model_executor.forward_context import (
     get_forward_context,
     has_forward_context,
@@ -84,6 +85,8 @@ def route_topk_with_mlb(
     context.resources.expert_distribution_recorder.on_select_experts(
         topk_ids=output.recorded_physical_topk_ids
     )
+    # The layer's EP dispatch consumes this (moe_routing_ledger).
+    mark_routed(layer_id)
     return StandardTopKOutput(
         topk_weights=output.topk_weights,
         topk_ids=output.topk_ids,

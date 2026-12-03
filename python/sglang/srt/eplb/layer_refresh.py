@@ -84,6 +84,7 @@ class LayerPlacementRefresher:
             physical_to_logical_map=maps.physical_to_logical_map,
             logical_to_all_physical_map=maps.logical_to_all_physical_map,
             mlb_routing_metadata=maps.routing_metadata,
+            layer_ids=[layer_id],
         )
         # Move this layer's expert weights against the still-live placement.
         self._get_expert_location_updater().update_layer(

@@ -21,6 +21,8 @@ from sglang.srt.distributed.device_communicators.pynccl_allocator import (
 )
 from sglang.srt.environ import envs
 from sglang.srt.eplb.expert_location import get_global_expert_location_metadata
+from sglang.srt.eplb.moe_load_balancer_glue import resolve_moe_load_balancer
+from sglang.srt.eplb.moe_routing_ledger import install_dispatch_check
 from sglang.srt.layers.dp_attention import is_allocation_symmetric
 from sglang.srt.layers.moe import (
     MoeRunnerConfig,
@@ -658,6 +660,16 @@ class FusedMoE(torch.nn.Module):
         self.dispatcher = create_moe_dispatcher(
             self.moe_runner_config, quant_method=self.quant_method
         )
+        # With a MoE load balancer, every EP rank must route this layer through
+        # it before dispatching (eplb.moe_routing_ledger).
+        self.checks_balancer_routing = (
+            self.moe_ep_size > 1
+            and not self.is_draft
+            and layer_id is not None
+            and resolve_moe_load_balancer() is not None
+        )
+        if self.checks_balancer_routing:
+            install_dispatch_check(self.dispatcher, layer_id)
         # Dispatchers are not nn.Modules, so they cannot register their own
         # buffers; the AITER expert mask would not survive a memory-saver resume.
         expert_mask = getattr(self.dispatcher, "expert_mask_gpu", None)

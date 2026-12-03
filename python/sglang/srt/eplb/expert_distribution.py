@@ -1058,11 +1058,13 @@ def _keeps_per_source_rank_statistics() -> bool:
 class _StatAccumulator(_UtilizationRateAccumulatorMixin):
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
-        self._global_physical_count_of_buffered_step = _Buffer.init_new(
+        # Counts are buffered per logical expert, converted when each forward is
+        # appended: a physical slot can change occupant before the dump (per-layer
+        # refresh), and converting then would credit old traffic to the new one.
+        self._logical_count_of_buffered_step = _Buffer.init_new(
             item_shape=(
                 self._expert_location_metadata.num_layers,
-                # Cannot use local_physical_count to support select_experts
-                self._expert_location_metadata.num_physical_experts,
+                self._expert_location_metadata.num_logical_experts,
             ),
             buffer_size=get_exec().moe.expert_distribution_recorder_buffer_size,
             dtype=torch.int32,
@@ -1079,21 +1081,22 @@ class _StatAccumulator(_UtilizationRateAccumulatorMixin):
     ):
         super().append(forward_pass_id, gatherer_key, single_pass_data, outputs)
         # Can optimize if overhead here is large
-        self._global_physical_count_of_buffered_step.append(
-            single_pass_data["global_physical_count"]
-        )
-
-    def reset(self):
-        super().reset()
-        self._global_physical_count_of_buffered_step.reset()
-
-    def dump(self, output_mode: _OutputMode):
-        logical_count_of_buffered_step = _convert_global_physical_count_to_logical_count(
-            self._global_physical_count_of_buffered_step.get_all(),
+        # Every layer routed this pass through the placement still live now: a
+        # per-layer refresh commits before its layer routes, at most once a pass.
+        logical_count = _convert_global_physical_count_to_logical_count(
+            single_pass_data["global_physical_count"].unsqueeze(0),
             num_layers=self._expert_location_metadata.num_layers,
             num_logical_experts=self._expert_location_metadata.num_logical_experts,
             physical_to_logical_map=self._expert_location_metadata.physical_to_logical_map,
         )
+        self._logical_count_of_buffered_step.append(logical_count[0])
+
+    def reset(self):
+        super().reset()
+        self._logical_count_of_buffered_step.reset()
+
+    def dump(self, output_mode: _OutputMode):
+        logical_count_of_buffered_step = self._logical_count_of_buffered_step.get_all()
 
         if self._first_dump:
             self._first_dump = False
