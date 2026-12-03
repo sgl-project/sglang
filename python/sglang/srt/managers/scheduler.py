@@ -329,6 +329,10 @@ from sglang.srt.managers.scheduler_components.pause_state import PauseState
 from sglang.srt.managers.scheduler_components.pool_stats_observer import (
     SchedulerPoolStatsObserver,
 )
+from sglang.srt.managers.scheduler_components.prefill_decode_interval import (
+    PrefillDecodeIntervalController,
+    PrefillGateMode,
+)
 from sglang.srt.managers.scheduler_components.profiler_manager import (
     SchedulerProfilerManager,
 )
@@ -540,6 +544,8 @@ class Scheduler(
     rust_server: Optional[RustServer] = None
     # The alignment a truncated prefill chunk is cut to; None leaves it free.
     truncation_align_size: Optional[int] = None
+    prefill_interval_controller: Optional[PrefillDecodeIntervalController] = None
+    _last_prefill_admitted_new: bool = False
 
     # Class-level default so on_idle's stall gate works even if a fork
     # overrides init_load_publisher (which would otherwise not set it).
@@ -1132,6 +1138,14 @@ class Scheduler(
 
         # This must be called after initialize_moe_config
         self.require_mlp_sync = require_mlp_sync()
+        if (
+            get_schedule().prefill_decode_min_interval is not None
+            and self.require_mlp_sync
+        ):
+            raise ValueError(
+                "--prefill-decode-min-interval is not supported when MLP sync "
+                "(DP attention or gathered buffer) is required."
+            )
 
     def init_tp_model_worker(self):
         worker_kwargs = dict(
@@ -1520,6 +1534,13 @@ class Scheduler(
         self.prefill_decode_interval_min_bs = (
             get_schedule().prefill_decode_interval_min_bs
         )
+        self.prefill_decode_min_interval = get_schedule().prefill_decode_min_interval
+        self.prefill_interval_controller = PrefillDecodeIntervalController(
+            full_interval=self.prefill_decode_interval,
+            min_interval=self.prefill_decode_min_interval,
+            min_bs=self.prefill_decode_interval_min_bs,
+        )
+        self._last_prefill_admitted_new = False
         uses_transformers_backend = (
             get_resolved_model_impl(self.model_config) == ModelImpl.TRANSFORMERS
         )
@@ -1563,6 +1584,9 @@ class Scheduler(
             self.dynamic_chunk_sizer = sizer
 
     def _should_defer_prefill(self, running_batch: ScheduleBatch) -> bool:
+        if self.prefill_interval_controller is not None:
+            gate = self._select_prefill_gate(running_batch)
+            return gate is PrefillGateMode.DEFER
         if self._prefill_decode_interval_remaining == 0:
             return False
 
@@ -1581,6 +1605,24 @@ class Scheduler(
         self._prefill_decode_interval_remaining -= 1
         return True
 
+    def _select_prefill_gate(self, running_batch: ScheduleBatch) -> PrefillGateMode:
+        if self.prefill_interval_controller is None:
+            return (
+                PrefillGateMode.DEFER
+                if self._should_defer_prefill(running_batch)
+                else PrefillGateMode.ADMIT
+            )
+        gate = self.prefill_interval_controller.select_gate(
+            running_bs=running_batch.batch_size(),
+            nothing_decodes=running_batch.is_empty() or running_batch.is_prefill_only,
+            has_continuing_chunk=self.chunked_req is not None,
+            require_mlp_sync=self.require_mlp_sync,
+        )
+        self._prefill_decode_interval_remaining = (
+            self.prefill_interval_controller.full_remaining
+        )
+        return gate
+
     def _negotiate_prefill_delayer_while_deferring(self) -> None:
         # A DP peer below prefill_decode_interval_min_bs does not defer and runs
         # the delayer's all-gather; join it with nothing to prefill.
@@ -1594,7 +1636,9 @@ class Scheduler(
             self.prefill_delayer, token_usage=0.0
         ).finalize(actual_prefill_bs=0)
 
-    def _arm_prefill_decode_interval(self, batch: Optional[ScheduleBatch]) -> None:
+    def _arm_prefill_decode_interval(
+        self, batch: Optional[ScheduleBatch], *, admitted_new: bool = True
+    ) -> None:
         if batch is None:
             return
         prefill_delayer = getattr(self, "prefill_delayer", None)
@@ -1618,7 +1662,16 @@ class Scheduler(
             if self.require_mlp_sync
             else batch.forward_mode.is_extend()
         )
-        if is_extend:
+        if self.prefill_interval_controller is not None:
+            self.prefill_interval_controller.observe_batch(
+                has_batch=True,
+                is_extend=is_extend,
+                admitted_new=admitted_new,
+            )
+            self._prefill_decode_interval_remaining = (
+                self.prefill_interval_controller.full_remaining
+            )
+        elif is_extend:
             self._prefill_decode_interval_remaining = self.prefill_decode_interval
 
     def init_metrics_reporter(self) -> None:
@@ -1688,6 +1741,8 @@ class Scheduler(
                     # per-pass gather on some passes.
                     self.prefill_decode_interval = 0
                     self._prefill_decode_interval_remaining = 0
+                    if self.prefill_interval_controller is not None:
+                        self.prefill_interval_controller.disable()
 
         # NOTE: preemption is enabled by default for priority scheduling.
         # TODO(ch-wan): a unified pool admits by pricing demands, and preemption
@@ -4675,15 +4730,24 @@ class Scheduler(
         if self._elastic_scale_down_in_transition():
             return NextBatchPlan(batch_to_run=None, running_batch=running_batch)
 
+        admitted_new_prefill = False
         if self.dllm_config is not None:
             new_batch = self.get_new_batch_dllm(running_batch, staged)
-        elif self._should_defer_prefill(running_batch):
-            new_batch = None
-            self._negotiate_prefill_delayer_while_deferring()
         else:
-            prefill_plan = self.get_new_batch_prefill(running_batch)
-            new_batch = prefill_plan.batch_to_run
-            running_batch = prefill_plan.running_batch
+            prefill_gate = self._select_prefill_gate(running_batch)
+            if prefill_gate is PrefillGateMode.DEFER:
+                new_batch = None
+                self._negotiate_prefill_delayer_while_deferring()
+            else:
+                self._last_prefill_admitted_new = False
+                prefill_plan = (
+                    self.get_new_batch_prefill(running_batch, chunk_only=True)
+                    if prefill_gate is PrefillGateMode.CHUNK_ONLY
+                    else self.get_new_batch_prefill(running_batch)
+                )
+                new_batch = prefill_plan.batch_to_run
+                running_batch = prefill_plan.running_batch
+                admitted_new_prefill = self._last_prefill_admitted_new
 
         need_mlp_sync = self.require_mlp_sync
         if (
@@ -4721,7 +4785,7 @@ class Scheduler(
         # A converted running batch stays the running batch; next step it comes
         # back as last_batch and is filtered in place, not merged with itself.
         ret = self.dp_attn_adapter.maybe_convert_decode_to_extend(ret)
-        self._arm_prefill_decode_interval(ret)
+        self._arm_prefill_decode_interval(ret, admitted_new=admitted_new_prefill)
 
         # Handle ngram embedding
         ret = self.ngram_embedding_manager.prepare_for_forward(
@@ -4761,7 +4825,9 @@ class Scheduler(
 
         return res
 
-    def get_new_batch_prefill(self, running_batch: ScheduleBatch) -> NextBatchPlan:
+    def get_new_batch_prefill(
+        self, running_batch: ScheduleBatch, *, chunk_only: bool = False
+    ) -> NextBatchPlan:
         prefill_delayer_single_pass = None
         if self.prefill_delayer:
             # Get max usage across all pools for prefill delay decision
@@ -4782,9 +4848,17 @@ class Scheduler(
                 **coalesce_inputs,
             )
 
-        ret, running_batch = self._get_new_batch_prefill_raw(
-            prefill_delayer_single_pass=prefill_delayer_single_pass,
-            running_batch=running_batch,
+        ret, running_batch = (
+            self._get_new_batch_prefill_raw(
+                prefill_delayer_single_pass=prefill_delayer_single_pass,
+                running_batch=running_batch,
+                chunk_only=True,
+            )
+            if chunk_only
+            else self._get_new_batch_prefill_raw(
+                prefill_delayer_single_pass=prefill_delayer_single_pass,
+                running_batch=running_batch,
+            )
         )
 
         if self.prefill_delayer:
@@ -4867,8 +4941,13 @@ class Scheduler(
         self,
         prefill_delayer_single_pass: Optional[PrefillDelayerSinglePassExecutor],
         running_batch: ScheduleBatch,
+        *,
+        chunk_only: bool = False,
     ) -> Tuple[Optional[ScheduleBatch], ScheduleBatch]:
+        self._last_prefill_admitted_new = False
         self.prefill_admission_no_token = False
+        if chunk_only and self.chunked_req is None:
+            return None, running_batch
         # Check if the grammar is ready in the grammar queue
         if self.grammar_manager.has_waiting_grammars():
             ready_grammar_requests = self.grammar_manager.get_ready_grammar_requests()
@@ -4926,21 +5005,26 @@ class Scheduler(
 
         # After the early returns, so a full-batch pass does not scan the queue.
         self._ack_waiting_health_checks()
-        # Get priority queue
-        self.policy.poll_storage_prefetches(self.waiting_queue)
-        self.waiting_queue.reorder(
-            self.policy.calc_priority(
-                self.waiting_queue,
-                running_batch,
-                processed_tokens=self.processed_tokens_counter,
-                bootstrap_queue=(
-                    self.disagg_prefill_bootstrap_queue.queue
-                    if self.disagg_prefill_bootstrap_queue is not None
-                    else []
-                ),
-                chunked_req=self.chunked_req,
+        if not chunk_only:
+            # Get priority queue
+            self.policy.poll_storage_prefetches(self.waiting_queue)
+            self.waiting_queue.reorder(
+                self.policy.calc_priority(
+                    self.waiting_queue,
+                    running_batch,
+                    processed_tokens=self.processed_tokens_counter,
+                    bootstrap_queue=(
+                        self.disagg_prefill_bootstrap_queue.queue
+                        if self.disagg_prefill_bootstrap_queue is not None
+                        else []
+                    ),
+                    chunked_req=self.chunked_req,
+                )
             )
-        )
+        else:
+            self.policy.refresh_shortest_prefill_load(
+                self.waiting_queue, self.chunked_req
+            )
 
         if TEST_RETRACT and running_bs > TEST_RETRACT_NO_PREFILL_BS:
             # If we are testing retraction and the running batch size exceeds
@@ -5009,12 +5093,16 @@ class Scheduler(
         resumed_req = self.chunked_req
         if resumed_req is not None:
             resumed_req.init_next_round_input()
-            adder.chunked_req_limit = self.policy.shortest_prefill_chunk_limit(
-                resumed_req,
-                self.waiting_queue,
-                adder.rem_chunk_tokens or 0,
-                self.page_size,
-                processed_tokens=self.processed_tokens_counter,
+            adder.chunked_req_limit = (
+                None
+                if chunk_only
+                else self.policy.shortest_prefill_chunk_limit(
+                    resumed_req,
+                    self.waiting_queue,
+                    adder.rem_chunk_tokens or 0,
+                    self.page_size,
+                    processed_tokens=self.processed_tokens_counter,
+                )
             )
             if adder.add_chunked_req(resumed_req) is None:
                 # Its last chunk is in this batch.
@@ -5045,7 +5133,9 @@ class Scheduler(
                     ),
                 )
 
-        mamba_allocator = self.token_to_kv_pool_allocator.state_slots
+        mamba_allocator = (
+            None if chunk_only else self.token_to_kv_pool_allocator.state_slots
+        )
         if mamba_allocator is not None:
             mamba_allocator.alloc_group_begin(len(self.waiting_queue))
         buffer_pipeline = self.tree_cache.buffer_pipeline
@@ -5066,9 +5156,13 @@ class Scheduler(
         # Get requests from the waiting queue to a new prefill batch
         bounded_active = self.policy._bounded_active
         candidates = (
-            self.policy.admission_candidates(self.waiting_queue)
-            if bounded_active
-            else self.waiting_queue
+            ()
+            if chunk_only
+            else (
+                self.policy.admission_candidates(self.waiting_queue)
+                if bounded_active
+                else self.waiting_queue
+            )
         )
         for req in candidates:
             if bounded_active and not self.policy.allows_admission(req):
@@ -5238,6 +5332,7 @@ class Scheduler(
                 retries.cancel(req.rid)
         # Every other request of the batch comes from the waiting queue.
         admitted = [req for req in can_run_list if req is not resumed_req]
+        self._last_prefill_admitted_new = bool(admitted)
         self.invariant_checker.check_admitted(admitted)
         new_chunked_req = adder.new_chunked_req
         if new_chunked_req is not None:

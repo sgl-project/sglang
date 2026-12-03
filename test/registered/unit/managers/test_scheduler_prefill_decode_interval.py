@@ -22,6 +22,10 @@ from sglang.srt.managers.prefill_delayer import (
     RecentPrefillBatchSizeTracker,
 )
 from sglang.srt.managers.scheduler import Scheduler
+from sglang.srt.managers.scheduler_components.prefill_decode_interval import (
+    PrefillDecodeIntervalController,
+    PrefillGateMode,
+)
 from sglang.srt.managers.scheduler_components.request_list import (
     IndexedReqList,
     ListKind,
@@ -39,6 +43,12 @@ def _make_scheduler(
     scheduler._prefill_decode_interval_remaining = 0
     scheduler.prefill_decode_interval_min_bs = min_bs
     scheduler.require_mlp_sync = require_mlp_sync
+    scheduler.chunked_reqs = IndexedReqList(ListKind.CHUNKED)
+    scheduler.prefill_interval_controller = PrefillDecodeIntervalController(
+        full_interval=interval,
+        min_interval=None,
+        min_bs=min_bs,
+    )
     return scheduler
 
 
@@ -286,6 +296,347 @@ class TestPrefillDecodeIntervalMinBsCollectives(CustomTestCase):
         ranks[0]._get_new_batch_prefill_raw.assert_not_called()
         ranks[1]._get_new_batch_prefill_raw.assert_called_once()
         self.assertEqual(self.group.log, [["mlp_sync"], ["mlp_sync"]])
+
+
+class TestTwoLevelPrefillDecodeInterval(CustomTestCase):
+    def test_continuing_chunk_uses_short_interval_without_resetting_outer_clock(self):
+        ctrl = PrefillDecodeIntervalController(
+            full_interval=6, min_interval=2, min_bs=0
+        )
+        self.assertEqual(
+            ctrl.select_gate(
+                running_bs=4, nothing_decodes=False, has_continuing_chunk=False
+            ),
+            PrefillGateMode.ADMIT,
+        )
+        ctrl.observe_batch(has_batch=True, is_extend=True, admitted_new=True)
+        self.assertEqual((ctrl.short_remaining, ctrl.full_remaining), (2, 6))
+
+        for _ in range(2):
+            self.assertEqual(
+                ctrl.select_gate(
+                    running_bs=4, nothing_decodes=False, has_continuing_chunk=True
+                ),
+                PrefillGateMode.DEFER,
+            )
+            ctrl.observe_batch(has_batch=True, is_extend=False, admitted_new=False)
+        self.assertEqual((ctrl.short_remaining, ctrl.full_remaining), (0, 4))
+
+        self.assertEqual(
+            ctrl.select_gate(
+                running_bs=4, nothing_decodes=False, has_continuing_chunk=True
+            ),
+            PrefillGateMode.CHUNK_ONLY,
+        )
+        ctrl.observe_batch(has_batch=True, is_extend=True, admitted_new=False)
+        self.assertEqual((ctrl.short_remaining, ctrl.full_remaining), (2, 4))
+
+        for _ in range(2):
+            self.assertEqual(
+                ctrl.select_gate(
+                    running_bs=4, nothing_decodes=False, has_continuing_chunk=True
+                ),
+                PrefillGateMode.DEFER,
+            )
+            ctrl.observe_batch(has_batch=True, is_extend=False, admitted_new=False)
+        self.assertEqual((ctrl.short_remaining, ctrl.full_remaining), (0, 2))
+        self.assertEqual(
+            ctrl.select_gate(
+                running_bs=4, nothing_decodes=False, has_continuing_chunk=True
+            ),
+            PrefillGateMode.CHUNK_ONLY,
+        )
+        ctrl.observe_batch(has_batch=True, is_extend=True, admitted_new=False)
+        self.assertEqual((ctrl.short_remaining, ctrl.full_remaining), (2, 2))
+
+        for _ in range(2):
+            self.assertEqual(
+                ctrl.select_gate(
+                    running_bs=4, nothing_decodes=False, has_continuing_chunk=False
+                ),
+                PrefillGateMode.DEFER,
+            )
+            ctrl.observe_batch(has_batch=True, is_extend=False, admitted_new=False)
+        self.assertEqual(
+            ctrl.select_gate(
+                running_bs=4, nothing_decodes=False, has_continuing_chunk=False
+            ),
+            PrefillGateMode.ADMIT,
+        )
+
+    def test_outer_clock_zero_admits_new_requests_even_if_short_clock_nonzero(self):
+        # Regression for full=3, min=2: after 2 decodes + last chunk + 1 decode,
+        # full_remaining reaches 0 with no continuing chunk left -> must ADMIT.
+        ctrl = PrefillDecodeIntervalController(
+            full_interval=3, min_interval=2, min_bs=0
+        )
+        ctrl.observe_batch(has_batch=True, is_extend=True, admitted_new=True)
+        for _ in range(2):
+            self.assertEqual(
+                ctrl.select_gate(
+                    running_bs=2, nothing_decodes=False, has_continuing_chunk=True
+                ),
+                PrefillGateMode.DEFER,
+            )
+            ctrl.observe_batch(has_batch=True, is_extend=False, admitted_new=False)
+        self.assertEqual(
+            ctrl.select_gate(
+                running_bs=2, nothing_decodes=False, has_continuing_chunk=True
+            ),
+            PrefillGateMode.CHUNK_ONLY,
+        )
+        ctrl.observe_batch(has_batch=True, is_extend=True, admitted_new=False)
+        self.assertEqual((ctrl.short_remaining, ctrl.full_remaining), (2, 1))
+        self.assertEqual(
+            ctrl.select_gate(
+                running_bs=2, nothing_decodes=False, has_continuing_chunk=False
+            ),
+            PrefillGateMode.DEFER,
+        )
+        ctrl.observe_batch(has_batch=True, is_extend=False, admitted_new=False)
+        self.assertEqual((ctrl.short_remaining, ctrl.full_remaining), (1, 0))
+        self.assertEqual(
+            ctrl.select_gate(
+                running_bs=2, nothing_decodes=False, has_continuing_chunk=False
+            ),
+            PrefillGateMode.ADMIT,
+        )
+
+    def test_zero_min_interval_allows_immediate_continuation_while_gating_waiting(self):
+        ctrl = PrefillDecodeIntervalController(
+            full_interval=4, min_interval=0, min_bs=0
+        )
+        ctrl.observe_batch(has_batch=True, is_extend=True, admitted_new=True)
+        self.assertEqual(
+            ctrl.select_gate(
+                running_bs=2, nothing_decodes=False, has_continuing_chunk=True
+            ),
+            PrefillGateMode.CHUNK_ONLY,
+        )
+        # A mixed/extend continuation does not count as a decode step.
+        ctrl.observe_batch(has_batch=True, is_extend=True, admitted_new=False)
+        self.assertEqual((ctrl.short_remaining, ctrl.full_remaining), (0, 4))
+        for _ in range(4):
+            self.assertEqual(
+                ctrl.select_gate(
+                    running_bs=2, nothing_decodes=False, has_continuing_chunk=False
+                ),
+                PrefillGateMode.DEFER,
+            )
+            ctrl.observe_batch(has_batch=True, is_extend=False, admitted_new=False)
+        self.assertEqual(
+            ctrl.select_gate(
+                running_bs=2, nothing_decodes=False, has_continuing_chunk=False
+            ),
+            PrefillGateMode.ADMIT,
+        )
+
+    def test_min_equal_full_matches_single_level_and_idle_does_not_decrement(self):
+        ctrl = PrefillDecodeIntervalController(
+            full_interval=3, min_interval=3, min_bs=0
+        )
+        ctrl.observe_batch(has_batch=True, is_extend=True, admitted_new=True)
+        # Idle pass (has_batch=False) must not decrement either clock.
+        ctrl.observe_batch(has_batch=False, is_extend=False, admitted_new=False)
+        self.assertEqual((ctrl.short_remaining, ctrl.full_remaining), (3, 3))
+        for _ in range(3):
+            self.assertEqual(
+                ctrl.select_gate(
+                    running_bs=2, nothing_decodes=False, has_continuing_chunk=True
+                ),
+                PrefillGateMode.DEFER,
+            )
+            ctrl.observe_batch(has_batch=True, is_extend=False, admitted_new=False)
+        self.assertEqual(
+            ctrl.select_gate(
+                running_bs=2, nothing_decodes=False, has_continuing_chunk=True
+            ),
+            PrefillGateMode.ADMIT,
+        )
+        # Non-last continuation chunk in ADMIT with no new reqs arms short=3, full=0;
+        # the continuing chunk must still wait short=3 decode steps before resuming.
+        ctrl.observe_batch(has_batch=True, is_extend=True, admitted_new=False)
+        self.assertEqual((ctrl.short_remaining, ctrl.full_remaining), (3, 0))
+        for _ in range(3):
+            self.assertEqual(
+                ctrl.select_gate(
+                    running_bs=2, nothing_decodes=False, has_continuing_chunk=True
+                ),
+                PrefillGateMode.DEFER,
+            )
+            ctrl.observe_batch(has_batch=True, is_extend=False, admitted_new=False)
+        self.assertEqual(
+            ctrl.select_gate(
+                running_bs=2, nothing_decodes=False, has_continuing_chunk=True
+            ),
+            PrefillGateMode.ADMIT,
+        )
+
+    def test_small_batch_or_idle_clears_both_clocks(self):
+        ctrl = PrefillDecodeIntervalController(
+            full_interval=10, min_interval=3, min_bs=4
+        )
+        ctrl.observe_batch(has_batch=True, is_extend=True, admitted_new=True)
+        self.assertEqual(
+            ctrl.select_gate(
+                running_bs=2, nothing_decodes=False, has_continuing_chunk=True
+            ),
+            PrefillGateMode.ADMIT,
+        )
+        self.assertEqual((ctrl.short_remaining, ctrl.full_remaining), (0, 0))
+
+        ctrl.observe_batch(has_batch=True, is_extend=True, admitted_new=True)
+        self.assertEqual(
+            ctrl.select_gate(
+                running_bs=4, nothing_decodes=True, has_continuing_chunk=True
+            ),
+            PrefillGateMode.ADMIT,
+        )
+        self.assertEqual((ctrl.short_remaining, ctrl.full_remaining), (0, 0))
+
+    def test_scheduler_wires_chunk_only_and_parked_fallback(self):
+        from sglang.srt.managers.schedule_batch import NextBatchPlan
+
+        scheduler = Scheduler.__new__(Scheduler)
+        scheduler.scheduler_stage_metrics = None
+        scheduler.last_batch = None
+        scheduler.disaggregation_mode = DisaggregationMode.NULL
+        scheduler.process_pending_chunked_abort = Mock()
+        scheduler._process_hicache_events = Mock()
+        scheduler.process_prefill_chunk = lambda **kw: None
+        scheduler.enable_fpm = False
+        scheduler.enable_hisparse = False
+        scheduler.invariant_checker = Mock()
+        scheduler.dllm_config = None
+        scheduler.require_mlp_sync = False
+        scheduler.prefill_delayer = None
+        scheduler.prefill_decode_interval = 4
+        scheduler._prefill_decode_interval_remaining = 0
+        scheduler.prefill_decode_interval_min_bs = 0
+        scheduler.prefill_interval_controller = PrefillDecodeIntervalController(
+            full_interval=4, min_interval=1, min_bs=0
+        )
+        from sglang.srt.managers.scheduler_components.request_list import move
+
+        scheduler.chunked_reqs = IndexedReqList(ListKind.CHUNKED)
+
+        class _FakeReq:
+            rid = "c0"
+            owner_list = None
+            extend_end = 0
+            prefix_len = 0
+
+        fake_chunk = _FakeReq()
+        move([fake_chunk], scheduler.chunked_reqs)
+        scheduler.spec_algorithm = SimpleNamespace(is_none=lambda: True)
+        scheduler.dp_attn_adapter = SimpleNamespace(
+            maybe_prepare_mlp_sync_batch=lambda b, need_sync=False: b,
+            maybe_convert_decode_to_extend=lambda b: b,
+        )
+        scheduler.ngram_embedding_manager = SimpleNamespace(
+            prepare_for_forward=lambda b, chunked_req=None: b
+        )
+        scheduler._elastic_scale_down_in_transition = lambda: False
+        decode_batches = [
+            SimpleNamespace(
+                is_empty=lambda: False,
+                forward_mode=SimpleNamespace(is_extend=lambda: False),
+                is_extend_in_batch=False,
+                reqs=[],
+            ),
+            SimpleNamespace(
+                is_empty=lambda: False,
+                forward_mode=SimpleNamespace(is_extend=lambda: False),
+                is_extend_in_batch=False,
+                reqs=[],
+            ),
+            SimpleNamespace(
+                is_empty=lambda: False,
+                forward_mode=SimpleNamespace(is_extend=lambda: False),
+                is_extend_in_batch=False,
+                reqs=[],
+            ),
+            # Last parked-chunk pass yields no runnable decode batch (None): must not decrement.
+            None,
+        ]
+        scheduler.update_running_batch = lambda rb: decode_batches.pop(0)
+
+        calls = []
+        fake_extend = SimpleNamespace(
+            forward_mode=SimpleNamespace(is_extend=lambda: True),
+            is_extend_in_batch=True,
+            reqs=[],
+        )
+
+        def fake_prefill(rb, *, chunk_only=False):
+            calls.append(chunk_only)
+            if len(calls) == 1:
+                scheduler._last_prefill_admitted_new = True
+                return NextBatchPlan(fake_extend, rb)
+            scheduler._last_prefill_admitted_new = False
+            if len(calls) == 2:
+                return NextBatchPlan(fake_extend, rb)
+            return NextBatchPlan(None, rb)
+
+        scheduler.get_new_batch_prefill = fake_prefill
+        rb = SimpleNamespace(
+            batch_size=lambda: 2,
+            is_empty=lambda: False,
+            is_prefill_only=False,
+            filter_batch=lambda: None,
+            batch_is_full=False,
+        )
+
+        with patch("sglang.srt.managers.scheduler.set_schedule_time_batch"):
+            scheduler.get_next_batch_to_run(rb, None)
+            self.assertEqual(calls, [False])
+            self.assertEqual(
+                (
+                    scheduler.prefill_interval_controller.short_remaining,
+                    scheduler.prefill_interval_controller.full_remaining,
+                ),
+                (1, 4),
+            )
+            scheduler.get_next_batch_to_run(rb, None)
+            self.assertEqual(calls, [False])
+            scheduler.get_next_batch_to_run(rb, None)
+            self.assertEqual(calls, [False, True])
+            self.assertEqual(
+                (
+                    scheduler.prefill_interval_controller.short_remaining,
+                    scheduler.prefill_interval_controller.full_remaining,
+                ),
+                (1, 3),
+            )
+            scheduler.get_next_batch_to_run(rb, None)
+            scheduler.get_next_batch_to_run(rb, None)
+            self.assertEqual(calls, [False, True, True])
+            self.assertEqual(
+                (
+                    scheduler.prefill_interval_controller.short_remaining,
+                    scheduler.prefill_interval_controller.full_remaining,
+                ),
+                (0, 1),
+            )
+            # Parked chunk + empty decode result (None): clocks must stay at (0, 1).
+            scheduler.get_next_batch_to_run(rb, None)
+            self.assertEqual(
+                (
+                    scheduler.prefill_interval_controller.short_remaining,
+                    scheduler.prefill_interval_controller.full_remaining,
+                ),
+                (0, 1),
+            )
+
+    def test_get_new_batch_prefill_raw_chunk_only_returns_none_without_chunk(self):
+        scheduler = Scheduler.__new__(Scheduler)
+        scheduler.chunked_reqs = IndexedReqList(ListKind.CHUNKED)
+        scheduler._last_prefill_admitted_new = True
+        rb = _make_running_batch(2)
+        ret, out_rb = scheduler._get_new_batch_prefill_raw(None, rb, chunk_only=True)
+        self.assertIsNone(ret)
+        self.assertIs(out_rb, rb)
+        self.assertFalse(scheduler._last_prefill_admitted_new)
 
 
 if __name__ == "__main__":

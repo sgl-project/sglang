@@ -1003,6 +1003,38 @@ def validate_prefill_decode_interval(server_args: Any):
         raise ValueError("--prefill-decode-interval must be non-negative.")
     if cfg.prefill_decode_interval_min_bs < 0:
         raise ValueError("--prefill-decode-interval-min-bs must be non-negative.")
+    min_interval = cfg.prefill_decode_min_interval
+    if min_interval is not None:
+        if min_interval < 0:
+            raise ValueError("--prefill-decode-min-interval must be non-negative.")
+        if cfg.prefill_decode_interval is not None:
+            if cfg.prefill_decode_interval <= 0:
+                raise ValueError(
+                    "--prefill-decode-min-interval requires --prefill-decode-interval > 0."
+                )
+            if min_interval > cfg.prefill_decode_interval:
+                raise ValueError(
+                    "--prefill-decode-min-interval must not exceed "
+                    "--prefill-decode-interval."
+                )
+        if attn_dp_enabled_of(cfg):
+            raise ValueError(
+                "--prefill-decode-min-interval is not supported with DP attention."
+            )
+        if cfg.pp_size > 1:
+            raise ValueError(
+                "--prefill-decode-min-interval is not supported with "
+                "pipeline parallelism (pp_size > 1)."
+            )
+        if cfg.enable_prefill_delayer:
+            raise ValueError(
+                "--prefill-decode-min-interval is not supported with "
+                "--enable-prefill-delayer."
+            )
+        if cfg.dllm_algorithm is not None:
+            raise ValueError(
+                "--prefill-decode-min-interval is not supported with --dllm-algorithm."
+            )
 
 
 def default_unset_prefill_decode_interval(server_args: Any):
@@ -1010,12 +1042,38 @@ def default_unset_prefill_decode_interval(server_args: Any):
     from sglang.srt.arg_groups.overrides import declare_resolution
 
     cfg = resolving_view(server_args)
+    resolved_interval = cfg.prefill_decode_interval
     if cfg.prefill_decode_interval is None:
+        resolved_interval = 0
         declare_resolution(
             server_args,
             "prefill_decode_interval_default",
             prefill_decode_interval=0,
         )
+    min_interval = cfg.prefill_decode_min_interval
+    if min_interval is not None:
+        if resolved_interval <= 0:
+            raise ValueError(
+                "--prefill-decode-min-interval requires --prefill-decode-interval > 0."
+            )
+        if min_interval > resolved_interval:
+            raise ValueError(
+                "--prefill-decode-min-interval must not exceed "
+                "--prefill-decode-interval."
+            )
+        if attn_dp_enabled_of(cfg):
+            raise ValueError(
+                "--prefill-decode-min-interval is not supported with DP attention."
+            )
+        if cfg.pp_size > 1:
+            raise ValueError(
+                "--prefill-decode-min-interval is not supported with "
+                "pipeline parallelism (pp_size > 1)."
+            )
+        if cfg.dllm_algorithm is not None:
+            raise ValueError(
+                "--prefill-decode-min-interval is not supported with --dllm-algorithm."
+            )
 
 
 def validate_removed_options(server_args: Any):

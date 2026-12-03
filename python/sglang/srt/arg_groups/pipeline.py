@@ -129,6 +129,7 @@ def run_resolution_pipeline(server_args: Any) -> None:
 
         run_post_process_pass(server_args, resolve_boundary_reduction)
         finalize_prefill_token_budget(server_args)
+        run_hook(default_unset_prefill_decode_interval, server_args)
         return
 
     from sglang.srt.arg_groups.model_path_hook import (

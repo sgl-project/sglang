@@ -727,6 +727,18 @@ class SchedulePolicy:
             self.shortest_prefill_load_scaling.class_boundary(backlog)
         )
 
+    def refresh_shortest_prefill_load(
+        self, waiting_queue: List[Req], chunked_req: Optional[Req]
+    ) -> None:
+        """Update shortest-prefill backlog without reordering the waiting queue."""
+        if (
+            self.policy == CacheAwarePolicy.SHORTEST_PREFILL_FIRST
+            and self.shortest_prefill_load_scaling is not None
+        ):
+            for req in waiting_queue:
+                match_kv_cache(req, self.tree_cache)
+            self._update_shortest_prefill_load(waiting_queue, chunked_req)
+
     def _log_shortest_prefill(self, waiting_queue: List[Req]) -> None:
         load = ""
         if self.shortest_prefill_load_scaling is not None:

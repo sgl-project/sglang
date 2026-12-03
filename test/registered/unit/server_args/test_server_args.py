@@ -1018,6 +1018,104 @@ class TestPrepareServerArgs(CustomTestCase):
                 model_path="dummy", prefill_decode_interval_min_bs=-1
             ).resolve_once()
 
+        args = ServerArgs(
+            model_path="dummy",
+            prefill_decode_interval=48,
+            prefill_decode_min_interval=8,
+        )
+        args.resolve_once()
+        self.assertEqual(args.prefill_decode_min_interval, 8)
+
+        with self.assertRaisesRegex(
+            ValueError, "--prefill-decode-min-interval must be non-negative"
+        ):
+            ServerArgs(
+                model_path="dummy",
+                prefill_decode_interval=16,
+                prefill_decode_min_interval=-1,
+            ).resolve_once()
+
+        with self.assertRaisesRegex(
+            ValueError,
+            "--prefill-decode-min-interval requires --prefill-decode-interval > 0",
+        ):
+            ServerArgs(
+                model_path="dummy",
+                prefill_decode_interval=0,
+                prefill_decode_min_interval=4,
+            ).resolve_once()
+
+        from sglang.srt.arg_groups.field_order import POSITIONAL_FIELD_ORDER
+
+        # New ServerArgs fields must append so positional indices stay stable.
+        self.assertEqual(
+            POSITIONAL_FIELD_ORDER.index("unified_cache_external_linker_config"), 531
+        )
+        self.assertEqual(
+            POSITIONAL_FIELD_ORDER.index("prefill_decode_min_interval"), 601
+        )
+
+        with self.assertRaisesRegex(
+            ValueError,
+            "--prefill-decode-min-interval requires --prefill-decode-interval > 0",
+        ):
+            ServerArgs(model_path="dummy", prefill_decode_min_interval=4).resolve_once()
+
+        with self.assertRaisesRegex(
+            ValueError,
+            "--prefill-decode-min-interval is not supported with pipeline parallelism",
+        ):
+            ServerArgs(
+                model_path="dummy",
+                pp_size=2,
+                prefill_decode_interval=16,
+                prefill_decode_min_interval=4,
+            ).resolve_once()
+
+        with self.assertRaisesRegex(
+            ValueError,
+            "--prefill-decode-min-interval must not exceed --prefill-decode-interval",
+        ):
+            ServerArgs(
+                model_path="dummy",
+                prefill_decode_interval=8,
+                prefill_decode_min_interval=12,
+            ).resolve_once()
+
+        with self.assertRaisesRegex(
+            ValueError,
+            "--prefill-decode-min-interval is not supported with DP attention",
+        ):
+            ServerArgs(
+                model_path="dummy",
+                tp_size=2,
+                attn_dp_size=2,
+                prefill_decode_interval=16,
+                prefill_decode_min_interval=4,
+            ).resolve_once()
+
+        with self.assertRaisesRegex(
+            ValueError,
+            "--prefill-decode-min-interval is not supported with --enable-prefill-delayer",
+        ):
+            ServerArgs(
+                model_path="dummy",
+                enable_prefill_delayer=True,
+                prefill_decode_interval=16,
+                prefill_decode_min_interval=4,
+            ).resolve_once()
+
+        with self.assertRaisesRegex(
+            ValueError,
+            "--prefill-decode-min-interval is not supported with --dllm-algorithm",
+        ):
+            ServerArgs(
+                model_path="dummy",
+                dllm_algorithm="LowConfidence",
+                prefill_decode_interval=16,
+                prefill_decode_min_interval=4,
+            ).resolve_once()
+
     def test_sampling_mask_max_tokens(self):
         self.assertEqual(ServerArgs(model_path="dummy").sampling_mask_max_tokens, 4096)
         self.assertEqual(
