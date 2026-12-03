@@ -78,10 +78,6 @@ class MlxAOTKernelRegistry:
     def __init__(self, specs: tuple[MlxAOTKernelSpec, ...]):
         self._specs = specs
 
-    @property
-    def registered_kernel_names(self) -> tuple[str, ...]:
-        return tuple(spec.name for spec in self._specs)
-
     def build_kernel_set(
         self,
         *,
