@@ -3963,6 +3963,8 @@ class DeepseekV4AttnBackend(
                 pool.get_index_k_with_scale_buffer(layer_id),
                 ratio=layer.compress_ratio,
             )
+            if layer_id == getattr(pool, "sm90_index_source", -1):
+                pool.update_sm90_index_side(layer_id, out_loc[: pos.shape[0]])
 
     def _low_ratio_compress_torch(
         self, layer, x, req, pos, projected=None, *, fuse_index_store=False
@@ -4077,6 +4079,8 @@ class DeepseekV4AttnBackend(
                     loc=slots,
                     cache_k=layer.indexer.index_keys(latent, freqs),
                 )
+            if layer.layer_id == getattr(pool, "sm90_index_source", -1):
+                pool.update_sm90_index_side(layer.layer_id, slots)
         if pool.get_extra_key_layout(layer.layer_id).is_fp4:
             # The fp4 cache stores e2m1 codes: the kernel rotates the tail and
             # rounds once, with no fake quantization in between.

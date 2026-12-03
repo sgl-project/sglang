@@ -30,7 +30,7 @@ from sglang.kernels.ops.attention.dsv4.topk import (
     topk_transform_paged_v2,
 )
 from sglang.srt.environ import envs
-from sglang.srt.runtime_context import get_platform
+from sglang.srt.runtime_context import get_platform, get_spec
 from sglang.srt.utils.device import async_h2d
 
 from .types import DecodeInputs, PrefillInputs, RowShard
@@ -625,31 +625,72 @@ def decode_scores(
     if lmax == 0:
         inputs.reset_outputs()
         return None
-    q = indexer.queries(inputs.q_lora, inputs.freqs_cis[pos])
+    use_side_path = (
+        paged
+        and not inputs.is_verify
+        and bs <= 4096
+        and inputs.layer_id in getattr(pool, "sm90_decode_index_layers", ())
+    )
+    rows_per_request = 1
+    if (
+        paged
+        and inputs.is_verify
+        and envs.SGLANG_OPT_DSV41_VERIFY_INDEXER_BF16_K_REUSE.get()
+    ):
+        rows_per_request = metadata.rows_per_request
+    use_fp8 = (
+        get_platform().is_sm90
+        and envs.SGLANG_OPT_DSV41_SM90_FP8_INDEX_DECODE.get()
+        and get_spec().speculative_algorithm == "DSPARK"
+    )
+    q_scale = None
+    if use_side_path or use_fp8:
+        from sglang.kernels.ops.attention.dsv4.sm90_index_k import prepare_query, score
+
+        projected, _ = indexer.wq_b(inputs.q_lora)
+        q, q_scale = prepare_query(
+            projected.view(bs, indexer.n_local_heads, indexer.index_head_dim),
+            inputs.freqs_cis[pos],
+            indexer.rope_head_dim,
+            reuse_group_scale=not use_side_path,
+        )
+    else:
+        q = indexer.queries(inputs.q_lora, inputs.freqs_cis[pos])
     weights = indexer.head_weights(inputs.x)
     table = pool.get_index_k_with_scale_buffer(inputs.layer_id)
     if paged:
         lens = lens.to(torch.int32)
         # Prepare the device-side plan before scoring, away from its top-k consumer.
         plan = plan_topk_v2(lens) if compute_topk_plan else None
-        scores = fp4_index_logits_paged(
-            q,
-            weights,
-            req,
-            req_to_token,
-            lens,
-            table,
-            table.shape[1] // 68,
-            lmax,
-            ratio,
-            candidate_mask,
-            rows_per_request=(
-                metadata.rows_per_request
-                if inputs.is_verify
-                and envs.SGLANG_OPT_DSV41_VERIFY_INDEXER_BF16_K_REUSE.get()
-                else 1
-            ),
-        )
+        if use_side_path:
+            scores = score(
+                q,
+                q_scale,
+                weights.contiguous(),
+                req,
+                req_to_token,
+                lens,
+                pool.sm90_index_side,
+                table.shape[1] // 68,
+                lmax,
+                ratio,
+                candidate_mask,
+            )
+        else:
+            scores = fp4_index_logits_paged(
+                q,
+                weights,
+                req,
+                req_to_token,
+                lens,
+                table,
+                table.shape[1] // 68,
+                lmax,
+                ratio,
+                candidate_mask,
+                q_scale=q_scale,
+                rows_per_request=rows_per_request,
+            )
         return PagedDecodeScores(
             bs=bs,
             lmax=lmax,

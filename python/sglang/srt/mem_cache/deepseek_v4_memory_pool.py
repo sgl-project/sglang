@@ -61,6 +61,38 @@ _is_hip = is_hip()
 
 ONLINE_C128 = not _is_hip and envs.SGLANG_OPT_USE_ONLINE_COMPRESS.get()
 
+# 128 E4M3 payload bytes plus four scale bytes (padded for per-vector FP8).
+DSV41_SM90_INDEX_SIDE_BYTES = 132
+
+
+def resolve_sm90_decode_index_k(kvc):
+    """Resolve the same owner and mode for pool sizing and allocation."""
+    mode = envs.SGLANG_OPT_DSV41_SM90_INDEX_K_MODE.get()
+    if mode == "bf16":
+        return "bf16", -1
+    if mode != "row_cached":
+        raise ValueError(f"Unknown SM90 decode index K mode: {mode}")
+    cfg = kvc.model_config.hf_config
+    source = getattr(cfg, "candidate_source_layer_id", -1)
+    args = kvc.server_args
+    if (
+        not get_platform().is_sm90
+        or kvc.is_draft_worker
+        or kvc.pp_size != 1
+        or args.speculative_algorithm is not None
+        or args.disaggregation_mode != "null"
+        or args.enable_hierarchical_cache
+        or args.enable_lmcache
+        or args.enable_hisparse
+        or source not in getattr(cfg, "kv_source_layer_ids", ())
+        or kvc.model_config.compress_ratios[source] != 1
+        or getattr(cfg, "index_n_heads", 0) != 32
+        or getattr(cfg, "index_head_dim", 0) != 128
+    ):
+        # Derived K pages are maintained by the ordinary serving writer.
+        return "bf16", -1
+    return mode, source
+
 
 def get_dsv4_indexer_bytes_per_token(
     index_head_dim: int, use_fp4_indexer: bool, *, use_bf16_indexer: bool = False
@@ -1024,6 +1056,9 @@ class DeepSeekV4TokenToKVPool(BaseSWAKVPool):
     # object.__new__ stubs (disagg wire test) skip __init__; False is the env
     # default, so the fp8 PD/HiCache refuses don't AttributeError on them.
     _unified_kv_fp8 = False
+    sm90_decode_index_layers = frozenset()
+    sm90_index_side = None
+    sm90_index_source = -1
 
     def __init__(
         self,
@@ -1057,6 +1092,7 @@ class DeepSeekV4TokenToKVPool(BaseSWAKVPool):
         is_draft_worker: bool = False,
         kv_layout: Union[str, KVLayout] = KVLayout.V4,
         compressed_kv_layout: Optional[str] = None,
+        sm90_decode_index_k: tuple[str, int] = ("bf16", -1),
     ):
         super().__init__(
             swa_size,
@@ -1365,6 +1401,28 @@ class DeepSeekV4TokenToKVPool(BaseSWAKVPool):
         )
 
         self._init_compressed_layer_mapping()
+
+        mode, self.sm90_index_source = sm90_decode_index_k
+        if self.sm90_index_source >= 0:
+            self.sm90_decode_index_layers = frozenset(
+                i
+                for i in self.stage_layer_ids
+                if self.compression_ratios[i] == 1
+                and self.source_layer_of(i) == self.sm90_index_source
+            )
+            base = self.get_index_k_with_scale_buffer(self.sm90_index_source)
+            self.sm90_index_side = base.new_zeros(
+                (
+                    base.shape[0],
+                    self.get_index_k_page_size(1) * DSV41_SM90_INDEX_SIDE_BYTES,
+                )
+            )
+            logger.info(
+                "SM90 decode index K: mode=%s source=%d side_bytes=%d",
+                mode,
+                self.sm90_index_source,
+                self.sm90_index_side.numel(),
+            )
 
         self._init_paged_compress_states(enable_memory_saver)
 
@@ -2280,6 +2338,18 @@ class DeepSeekV4TokenToKVPool(BaseSWAKVPool):
 
     def get_index_k_page_size(self, compress_ratio: int = 4) -> int:
         return self._indexer_pool(compress_ratio).page_size
+
+    def update_sm90_index_side(self, layer_id: int, slots: torch.Tensor):
+        if self.sm90_index_side is not None and layer_id == self.sm90_index_source:
+            from sglang.kernels.ops.attention.dsv4.sm90_index_k import expand_keys
+
+            expand_keys(
+                self.get_index_k_with_scale_buffer(layer_id),
+                self.sm90_index_side,
+                slots,
+                self.get_index_k_page_size(1),
+                skip_zero=True,
+            )
 
     def get_index_k_with_scale_buffer(self, layer_id: int) -> torch.Tensor:
         self.wait_layer_transfer(layer_id)

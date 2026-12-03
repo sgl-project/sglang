@@ -40,12 +40,14 @@ from sglang.srt.environ import envs
 from sglang.srt.layers.dcp.layout import dsa_shards_index_k
 from sglang.srt.mem_cache.allocation_sizing import get_max_decode_ahead
 from sglang.srt.mem_cache.deepseek_v4_memory_pool import (
+    DSV41_SM90_INDEX_SIDE_BYTES,
     collect_sources_by_ratio,
     get_compress_state_write_pad,
     get_draft_swa_ring_size,
     get_dsv4_indexer_bytes_per_token,
     get_swa_ring_size,
     resolve_compress_state_ring_size,
+    resolve_sm90_decode_index_k,
     uses_draft_swa_ring,
 )
 from sglang.srt.mem_cache.kv_cache_dtype import mxfp8_kv_via_bf16
@@ -1365,6 +1367,12 @@ class DSV4PoolConfigurator(MemoryPoolConfigurator):
         self.stage_owner_layers = collect_sources_by_ratio(
             cfg.compress_ratios, cfg.hf_config.kv_source_layer_ids, stage
         )
+        mode, owner = resolve_sm90_decode_index_k(kvc)
+        self.sm90_index_side_bytes = (
+            DSV41_SM90_INDEX_SIDE_BYTES
+            if mode == "row_cached" and owner in stage
+            else 0
+        )
         self.operator_swa_ratio = _operator_swa_full_tokens_ratio()
         self.swa_ratio = (
             self.operator_swa_ratio
@@ -1759,6 +1767,8 @@ class DSV4PoolConfigurator(MemoryPoolConfigurator):
                 index_slots - full_tokens // ratio
             ) * self.low_ratio_index_bytes
             padding_bytes += (main_padding + index_padding) * num_layers
+            if ratio == 1:
+                padding_bytes += (index_slots - full_tokens) * getattr(self, "sm90_index_side_bytes", 0)
         return padding_bytes
 
     def _get_bytes_per_full_token(self) -> float:
@@ -1767,7 +1777,7 @@ class DSV4PoolConfigurator(MemoryPoolConfigurator):
         swa_ratio = (
             0 if self._unified or self.swa_cap_tokens is not None else self.swa_ratio
         )
-        return swa_ratio * self.bytes_per_swa_token + sum(
+        return getattr(self, "sm90_index_side_bytes", 0) + swa_ratio * self.bytes_per_swa_token + sum(
             self._compressed_bytes_per_full_token(ratio) * len(layers)
             for ratio, layers in self.stage_owner_layers.items()
         )
