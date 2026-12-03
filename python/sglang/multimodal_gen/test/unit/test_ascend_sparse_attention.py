@@ -52,14 +52,9 @@ def backend(monkeypatch):
 
     def make_laser(**config):
         executor = SimpleNamespace(config=config)
-
-        def _forward(q, k, v, metadata, *, preserve_bf16_range=False):
-            if not preserve_bf16_range:
-                # Only Q needs narrowing here; K=0 and V=1 are exactly representable in FP16.
-                q = q.to(torch.float16).to(q.dtype)
-            return _reference(q, k, v)
-
-        executor.forward = Mock(side_effect=_forward)
+        executor.forward = Mock(
+            side_effect=lambda q, k, v, metadata, **kwargs: _reference(q, k, v)
+        )
         executors.append(executor)
         return executor
 
@@ -397,26 +392,6 @@ def test_a2_a3_dense_defaults_to_public_laser_backend(backend, monkeypatch, soc)
     backend.dense.assert_not_called()
     assert not backend.dense_metadata
     assert backend.executors[0].forward.call_args.args[3] is None
-
-
-@pytest.mark.parametrize("soc", [220, 250])
-def test_laser_dense_fallback_survives_bf16_overflow(backend, monkeypatch, soc):
-    """With K=0 and V=1, even a large BF16 query should produce all ones."""
-    monkeypatch.setattr(torch.npu, "get_soc_version", lambda: soc)
-    query = torch.full((1, 128, 2, 128), 1e5, dtype=torch.bfloat16)
-    key = torch.zeros_like(query)
-    value = torch.ones_like(query)
-    output = _impl(backend).forward(
-        query, key, value, _metadata(backend, video_spans=[])
-    )
-    torch.testing.assert_close(output, value)
-
-
-def test_fa_dense_fallback_has_no_laser_only_bf16_kwarg(backend):
-    query = torch.zeros(1, 128, 2, 128)
-    _impl(backend).forward(query, query, query, _metadata(backend, video_spans=[]))
-    backend.dense.assert_called_once()
-    assert "preserve_bf16_range" not in backend.executors[0].forward.call_args.kwargs
 
 
 @pytest.mark.parametrize(

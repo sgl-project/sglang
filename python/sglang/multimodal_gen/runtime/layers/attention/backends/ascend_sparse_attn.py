@@ -333,7 +333,11 @@ class AscendSparseAttentionImpl(AttentionImpl):
             )
         if self._dense_uses_laser:
             return self._dense_impl.forward(
-                query, key, value, self._dense_metadata, preserve_bf16_range=True
+                query,
+                key,
+                value,
+                self._dense_metadata,
+                preserve_bf16_range=self.packed_trailing_padding,
             )
         return self._dense_impl.forward(query, key, value, self._dense_metadata)
 
