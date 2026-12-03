@@ -1,0 +1,218 @@
+"""Unit tests for leaving other ranks' routed experts unread at weight load."""
+
+import json
+import os
+import struct
+import tempfile
+import unittest
+from types import SimpleNamespace
+from unittest.mock import patch
+
+import safetensors.torch
+import torch
+from torch import nn
+
+from sglang.srt.configs.load_config import LoadConfig
+from sglang.srt.model_loader import weight_utils
+from sglang.srt.model_loader.loader import DefaultModelLoader
+from sglang.srt.model_loader.local_experts import (
+    OtherRankExperts,
+    other_rank_experts,
+)
+from sglang.srt.model_loader.weight_utils import (
+    buffered_multi_thread_safetensors_weights_iterator,
+    safetensors_weights_iterator,
+)
+from sglang.test.ci.ci_register import register_cpu_ci
+from sglang.test.test_utils import CustomTestCase
+
+register_cpu_ci(est_time=5, suite="base-a-test-cpu")
+
+# This rank stores experts 0 and 1 of layer 1; experts 2 and 3 are other ranks'.
+_GUESS = OtherRankExperts({1: frozenset({0, 1})})
+_OTHER_RANK_EXPERT_PREFIXES = (
+    "model.layers.1.mlp.experts.2.",
+    "model.layers.1.mlp.experts.3.",
+)
+
+
+def _checkpoint() -> dict:
+    torch.manual_seed(0)
+    tensors = {
+        "model.embed_tokens.weight": torch.randn(8, 4, dtype=torch.bfloat16),
+        "model.layers.1.mlp.gate.weight": torch.randn(4, 4),
+        "model.layers.1.mlp.shared_experts.up_proj.weight": torch.randn(4, 4),
+    }
+    for expert in range(4):
+        prefix = f"model.layers.1.mlp.experts.{expert}"
+        tensors[f"{prefix}.gate_proj.weight"] = torch.randn(4, 4, dtype=torch.bfloat16)
+        tensors[f"{prefix}.down_proj.weight"] = torch.randn(4, 4).to(
+            torch.float8_e4m3fn
+        )
+        tensors[f"{prefix}.down_proj.weight_scale_inv"] = torch.rand(())
+    return tensors
+
+
+def _as_bytes(tensor: torch.Tensor) -> torch.Tensor:
+    return tensor.reshape(-1).view(torch.uint8)
+
+
+def _iterators(path: str, defer_read, disable_mmap: bool = False):
+    yield (
+        "single",
+        safetensors_weights_iterator(
+            [path], disable_mmap=disable_mmap, defer_read=defer_read
+        ),
+    )
+    yield (
+        "buffered",
+        buffered_multi_thread_safetensors_weights_iterator(
+            [path], max_workers=2, disable_mmap=disable_mmap, defer_read=defer_read
+        ),
+    )
+
+
+def _is_view_of_file(tensor: torch.Tensor, path: str) -> bool:
+    # A tensor read from the file owns a copy of its own bytes; an unread one
+    # is a view into storage that maps the whole file.
+    return tensor.untyped_storage().nbytes() == os.path.getsize(path)
+
+
+class _Moe(nn.Module):
+    def __init__(self, stored):
+        super().__init__()
+        self._stored = stored
+
+    def stored_checkpoint_expert_ids(self):
+        return self._stored
+
+
+def _model(*layer_1_stored) -> nn.Module:
+    model = nn.Module()
+    model.layers = nn.ModuleList([nn.Module(), nn.Module()])
+    for i, stored in enumerate(layer_1_stored):
+        model.layers[1].add_module(f"moe{i}", _Moe(stored))
+    return model
+
+
+class OtherRankExpertsTest(CustomTestCase):
+    def setUp(self):
+        self._dir = tempfile.TemporaryDirectory()
+        self.addCleanup(self._dir.cleanup)
+        self.path = os.path.join(self._dir.name, "model.safetensors")
+        self.tensors = _checkpoint()
+        safetensors.torch.save_file(self.tensors, self.path)
+
+    def _assert_every_tensor_arrives(self, loaded: dict) -> None:
+        self.assertCountEqual(loaded, self.tensors)
+        for name, tensor in loaded.items():
+            self.assertEqual(tensor.dtype, self.tensors[name].dtype)
+            self.assertEqual(tensor.shape, self.tensors[name].shape)
+            self.assertTrue(
+                torch.equal(_as_bytes(tensor), _as_bytes(self.tensors[name])), name
+            )
+
+    def test_other_rank_experts_arrive_unread_with_their_values(self):
+        for kind, weights in _iterators(self.path, _GUESS):
+            with self.subTest(iterator=kind):
+                loaded = dict(weights)
+                self._assert_every_tensor_arrives(loaded)
+                for name, tensor in loaded.items():
+                    self.assertEqual(
+                        _is_view_of_file(tensor, self.path),
+                        name.startswith(_OTHER_RANK_EXPERT_PREFIXES),
+                        name,
+                    )
+
+    def test_tensor_without_a_view_dtype_is_read(self):
+        dtypes = {
+            k: v for k, v in weight_utils._SAFETENSORS_DTYPES.items() if k != "BF16"
+        }
+        with patch.dict(weight_utils._SAFETENSORS_DTYPES, dtypes, clear=True):
+            for kind, weights in _iterators(self.path, _GUESS):
+                with self.subTest(iterator=kind):
+                    loaded = dict(weights)
+                    self._assert_every_tensor_arrives(loaded)
+                    name = "model.layers.1.mlp.experts.3.gate_proj.weight"
+                    self.assertFalse(_is_view_of_file(loaded[name], self.path))
+
+    def test_misaligned_tensor_is_read(self):
+        header = {
+            "pad": {"dtype": "U8", "shape": [1], "data_offsets": [0, 1]},
+            "model.layers.1.mlp.experts.3.w2.weight": {
+                "dtype": "F32",
+                "shape": [2],
+                "data_offsets": [1, 9],
+            },
+        }
+        header_bytes = json.dumps(header).encode()
+        header_bytes += b" " * (-len(header_bytes) % 8)
+        expert = torch.tensor([1.5, -2.0])
+        path = os.path.join(self._dir.name, "misaligned.safetensors")
+        with open(path, "wb") as f:
+            f.write(struct.pack("<Q", len(header_bytes)) + header_bytes)
+            f.write(b"\x07" + expert.numpy().tobytes())
+        for kind, weights in _iterators(path, _GUESS):
+            with self.subTest(iterator=kind):
+                loaded = dict(weights)
+                tensor = loaded["model.layers.1.mlp.experts.3.w2.weight"]
+                self.assertTrue(torch.equal(tensor, expert))
+                self.assertFalse(_is_view_of_file(tensor, path))
+
+    def test_disable_mmap_reads_every_tensor(self):
+        for kind, weights in _iterators(self.path, _GUESS, disable_mmap=True):
+            with self.subTest(iterator=kind):
+                loaded = dict(weights)
+                self._assert_every_tensor_arrives(loaded)
+                self.assertFalse(
+                    any(_is_view_of_file(t, self.path) for t in loaded.values())
+                )
+
+    def test_selects_only_routed_experts_this_rank_does_not_store(self):
+        cases = {
+            "model.layers.1.mlp.experts.2.gate_proj.weight": True,
+            "language_model.model.layers.1.block_sparse_moe.experts.3.w1.weight": True,
+            "model.layers.1.mlp.experts.1.gate_proj.weight": False,
+            "model.layers.1.mlp.shared_experts.up_proj.weight": False,
+            "model.layers.1.mlp.gate.weight": False,
+            "model.layers.2.mlp.experts.2.gate_proj.weight": False,
+            "model.embed_tokens.weight": False,
+        }
+        for name, selected in cases.items():
+            with self.subTest(name=name):
+                self.assertEqual(_GUESS(name), selected)
+
+    def test_logs_only_once_a_tensor_is_left_unread(self):
+        guess = OtherRankExperts({1: frozenset({0, 1})})
+        logger_name = "sglang.srt.model_loader.local_experts"
+        with self.assertNoLogs(logger_name, level="INFO"):
+            guess("model.layers.1.mlp.experts.gate_up_proj")
+            guess("model.layers.1.mlp.experts.1.gate_proj.weight")
+        with self.assertLogs(logger_name, level="INFO") as logs:
+            guess("model.layers.1.mlp.experts.2.gate_proj.weight")
+            guess("model.layers.1.mlp.experts.3.gate_proj.weight")
+        self.assertEqual(len(logs.records), 1)
+
+    def test_built_only_when_a_layer_leaves_experts_to_other_ranks(self):
+        guess = other_rank_experts(_model(frozenset({0, 1})))
+        self.assertIsNotNone(guess)
+        self.assertTrue(guess("model.layers.1.mlp.experts.2.w1.weight"))
+        self.assertFalse(guess("model.layers.1.mlp.experts.1.w1.weight"))
+        self.assertIsNone(other_rank_experts(_model(None)))
+        self.assertIsNone(other_rank_experts(_model(frozenset({0}), None)))
+
+    def test_loader_skips_guessing_for_draft_models_and_when_disabled(self):
+        model = _model(frozenset({0, 1}))
+        target = SimpleNamespace(is_draft_model=False)
+        draft = SimpleNamespace(is_draft_model=True)
+        enabled = DefaultModelLoader(LoadConfig())
+        disabled = DefaultModelLoader(
+            LoadConfig(model_loader_extra_config={"load_only_local_experts": False})
+        )
+        self.assertIsNotNone(enabled._other_rank_experts(model, target))
+        self.assertIsNone(enabled._other_rank_experts(model, draft))
+        self.assertIsNone(disabled._other_rank_experts(model, target))
+
+
+if __name__ == "__main__":
+    unittest.main()
