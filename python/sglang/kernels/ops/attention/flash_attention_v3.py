@@ -144,6 +144,18 @@ def _flash_attn_varlen_func_musa_fp32(
             "only_qv, or LSE output"
         )
 
+    if q.ndim == 4 and cu_seqlens_q is None and cu_seqlens_k is None:
+        return torch.nn.functional.scaled_dot_product_attention(
+            q.transpose(1, 2),
+            k.transpose(1, 2),
+            v.transpose(1, 2),
+            dropout_p=0.0,
+            is_causal=causal,
+            scale=softmax_scale,
+        ).transpose(1, 2)
+    if q.ndim != 3:
+        raise ValueError(f"Unsupported MUSA float32 attention input rank: {q.ndim}")
+
     q_offsets = [0, q.shape[0]] if cu_seqlens_q is None else cu_seqlens_q.tolist()
     k_offsets = [0, k.shape[0]] if cu_seqlens_k is None else cu_seqlens_k.tolist()
     if len(q_offsets) != len(k_offsets):

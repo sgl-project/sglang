@@ -70,6 +70,42 @@ def test_musa_fp32_varlen_attention_matches_reference():
     torch.testing.assert_close(actual, expected)
 
 
+def test_musa_fp32_batched_attention_matches_reference():
+    torch.manual_seed(1)
+    q = torch.randn(2, 3, 2, 4, dtype=torch.float32)
+    k = torch.randn(2, 5, 2, 4, dtype=torch.float32)
+    v = torch.randn(2, 5, 2, 4, dtype=torch.float32)
+
+    actual = _flash_attn_varlen_func_musa_fp32(
+        q,
+        k,
+        v,
+        cu_seqlens_q=None,
+        cu_seqlens_k=None,
+        seqused_q=None,
+        seqused_k=None,
+        page_table=None,
+        softmax_scale=0.5,
+        causal=False,
+        qv=None,
+        q_descale=None,
+        k_descale=None,
+        v_descale=None,
+        window_size=(-1, -1),
+        attention_chunk=0,
+        softcap=0.0,
+        pack_gqa=False,
+        only_qv=False,
+        return_softmax_lse=False,
+        sinks=None,
+        out=None,
+    )
+
+    scores = (q.transpose(1, 2) @ k.transpose(1, 2).transpose(-1, -2)) * 0.5
+    expected = (torch.softmax(scores, dim=-1) @ v.transpose(1, 2)).transpose(1, 2)
+    torch.testing.assert_close(actual, expected)
+
+
 def test_musa_fp32_varlen_attention_rejects_paged_attention():
     q = torch.randn(2, 2, 4, dtype=torch.float32)
     with pytest.raises(NotImplementedError, match="paged"):
