@@ -1307,6 +1307,7 @@
                   {
                     "group": "Baidu",
                     "pages": [
+                      "cookbook/autoregressive/Baidu/Unlimited-SVG",
                       "cookbook/autoregressive/Baidu/ERNIE-5.5-Flash",
                       "cookbook/autoregressive/Baidu/Ernie4.5",
                       "cookbook/autoregressive/Baidu/Ernie4.5-VL",

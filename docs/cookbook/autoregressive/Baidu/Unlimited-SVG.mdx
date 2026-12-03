@@ -1,0 +1,149 @@
+---
+title: Unlimited-SVG
+description: "Deploy Baidu Unlimited-SVG with SGLang to redraw an image as SVG source: a 3.34B-parameter DeepSeek-OCR-based MoE with about 0.5B activated parameters, on one NVIDIA GPU."
+tag: NEW
+modalities: [text]
+---
+
+## Deployment
+
+<a id="install" />
+
+<Accordion title="Install SGLang">
+
+Unlimited-SVG support is not in a tagged SGLang release yet. Until it is, install SGLang from a source build that contains it. For all methods and hardware platforms, see the [official SGLang installation guide](/docs/get-started/install).
+
+<Tabs>
+
+<Tab title="Python (pip / uv)">
+
+```bash Command
+pip install -U uv
+uv venv --python 3.12 && source .venv/bin/activate
+
+git clone https://github.com/sgl-project/sglang.git
+cd sglang
+uv pip install --prerelease=allow -e python
+```
+
+Then run the **Python** output of the command panel below in that environment.
+
+</Tab>
+
+<Tab title="Docker">
+
+```bash Command
+docker pull lmsysorg/sglang:dev
+```
+
+For how to launch the image, see [Install → Method 3: Using Docker](/docs/get-started/install#method-3-using-docker). Substitute the inner `sglang serve ...` with what the command generator below produces.
+
+</Tab>
+
+</Tabs>
+
+</Accordion>
+
+Pick your hardware to generate the launch command. The recipe is a default launch: the model path, host and port, with no other flags and no `--trust-remote-code`. SGLang applies the model's image preprocessing and prompt template on its own, and it recognizes the checkpoint from its config, so a Hugging Face id, a snapshot path and a renamed local copy all serve the same way.
+
+<Note>
+This recipe was tested on one NVIDIA A40 (48 GB) and no other GPU. It has no hardware-specific flags, so another single NVIDIA GPU with enough memory is expected to accept the same command, but that is untested.
+</Note>
+
+import { Deployment } from "/src/snippets/_deployment.jsx";
+import { config } from "/src/snippets/configs/baidu/unlimited-svg.jsx";
+
+<Deployment config={config} />
+
+## 1. Model Introduction
+
+[Unlimited-SVG](https://huggingface.co/baidu/Unlimited-SVG) is Baidu's multimodal model that redraws an image as SVG source. It reuses the DeepSeek-OCR architecture: the DeepEncoder vision tower feeds a DeepSeek-V2 Mixture-of-Experts decoder that activates about 0.5B parameters per token. The checkpoint has 3.34B parameters in BF16 and is released under the MIT license.
+
+The authors note that a complete SVG for a complex image often exceeds 10,000 tokens, so leave `max_tokens` generous.
+
+**Recommended generation:** `temperature=0` (or up to `0.3`) for CAD drawings, diagrams and charts; `0.5` to `0.8` for natural photos, to avoid repetition loops; `max_tokens` up to `30000`.
+
+**Resources:** [Hugging Face](https://huggingface.co/baidu/Unlimited-SVG) · [GitHub](https://github.com/baidu/Unlimited-SVG)
+
+## 2. Configuration Tips
+
+- **Image preprocessing is automatic:** SGLang builds one 2048x2048 global view with no crops. The image keeps its aspect ratio and is padded with gray (127, 127, 127) to a square. Together with the `<image> SVG:` prompt this makes 1060 prompt tokens.
+- **Prompt:** send the image, then a text part that reads `<image> SVG:`. The server keeps exactly one image placeholder, so send one image per request.
+- **Padding on the client is optional:** the authors pad images to 2048x2048 on the client, and sending the raw RGB PNG gave the same result on the one image checked. A JPEG goes through GPU decoding and is not pixel-identical to the client-side PIL padding, so its output differs slightly. For output that matches the authors' client, pad on the client and send a PNG. Like the authors' client, flatten transparent images onto white before sending.
+- **Sampling:** use the temperatures listed in section 1. When `temperature` is above 0, pass `top_k: -1` or omit it, because SGLang rejects `top_k: 0` while sampling. The authors' client sends `top_k: 0` at temperature 0, which is fine.
+- **Output length:** the context length is 32768 tokens. Set `max_tokens` high enough for the whole SVG; the authors use up to 30000. A reply that stops at `max_tokens` has no closing `</svg>` tag.
+- **The authors' client works unchanged:** add `--port 10000 --served-model-name Unlimited-SVG` to the launch command, then run `infer_vllm.py` from the [upstream repository](https://github.com/baidu/Unlimited-SVG) against it.
+
+## 3. Advanced Usage
+
+### 3.1 Redraw an image as SVG
+
+The example sends a local PNG, extracts the `<svg>` element from the reply and checks that it parses as XML. It uses greedy decoding, the authors' setting for exact geometry.
+
+<Accordion title="SVG Example (Python)">
+
+```python Example
+import base64
+import re
+from pathlib import Path
+from xml.etree import ElementTree
+
+from openai import OpenAI
+
+client = OpenAI(base_url="http://localhost:30000/v1", api_key="EMPTY", timeout=6000)
+
+image = base64.b64encode(Path("input.png").read_bytes()).decode("ascii")
+
+response = client.chat.completions.create(
+    model="baidu/Unlimited-SVG",
+    messages=[
+        {
+            "role": "user",
+            "content": [
+                {
+                    "type": "image_url",
+                    "image_url": {"url": f"data:image/png;base64,{image}"},
+                },
+                {"type": "text", "text": "<image> SVG:"},
+            ],
+        }
+    ],
+    temperature=0,
+    max_tokens=30000,
+)
+
+match = re.search(r"<svg\b.*?</svg>", response.choices[0].message.content, re.DOTALL)
+if match is None:
+    raise RuntimeError("Incomplete SVG; raise max_tokens")
+svg = match.group()
+ElementTree.fromstring(svg)
+Path("output.svg").write_text(svg, encoding="utf-8")
+```
+
+</Accordion>
+
+### 3.2 Choosing a temperature
+
+The authors recommend a temperature by image type.
+
+<table style={{width: "100%", borderCollapse: "collapse", tableLayout: "fixed"}}>
+  <thead>
+    <tr style={{borderBottom: "2px solid #d55816"}}>
+      <th style={{textAlign: "left", padding: "10px 12px", fontWeight: 700}}>Image type</th>
+      <th style={{textAlign: "left", padding: "10px 12px", fontWeight: 700}}>Temperature</th>
+      <th style={{textAlign: "left", padding: "10px 12px", fontWeight: 700}}>Reason</th>
+    </tr>
+  </thead>
+  <tbody>
+    <tr>
+      <td style={{padding: "9px 12px"}}>CAD drawings, diagrams, charts</td>
+      <td style={{padding: "9px 12px"}}><code>0</code> to <code>0.3</code></td>
+      <td style={{padding: "9px 12px"}}>Keeps geometry and text exact.</td>
+    </tr>
+    <tr>
+      <td style={{padding: "9px 12px"}}>Natural photos</td>
+      <td style={{padding: "9px 12px"}}><code>0.5</code> to <code>0.8</code></td>
+      <td style={{padding: "9px 12px"}}>Avoids repetition loops.</td>
+    </tr>
+  </tbody>
+</table>
