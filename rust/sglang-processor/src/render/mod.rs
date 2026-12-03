@@ -761,6 +761,14 @@ impl ChatFormatter {
         }
     }
 
+    /// Checks the formatter and tokenizer's automatic special tokens for multimodal
+    /// text-ID reuse. Callers also check the architecture (MossVL) and lossy round trips.
+    #[cfg(feature = "tokenizer")]
+    pub fn can_reuse_multimodal_text_ids(&self, tokenizer: &dyn crate::TextTokenizer) -> bool {
+        matches!(self, Self::HuggingFace { jinja: Some(_), .. })
+            && tokenizer.encode("", true).is_ok_and(|ids| ids.is_empty())
+    }
+
     /// Render and encode the request through one set of SGLang prompt rules.
     #[cfg(feature = "tokenizer")]
     pub fn encode_chat_request(
@@ -1155,4 +1163,53 @@ pub enum TemplateError {
 
     #[error("unsupported message role `{role}` in legacy chat template")]
     UnsupportedRole { role: &'static str },
+}
+
+#[cfg(all(test, feature = "tokenizer"))]
+mod multimodal_text_ids_tests {
+    use super::*;
+    use crate::{ProcessorError, TextTokenizer};
+
+    struct EmptyPrompt(Result<Vec<i32>, ProcessorError>);
+
+    impl TextTokenizer for EmptyPrompt {
+        fn encode(&self, text: &str, add_special_tokens: bool) -> Result<Vec<i32>, ProcessorError> {
+            assert_eq!(text, "");
+            assert!(add_special_tokens);
+            self.0.clone()
+        }
+    }
+
+    fn select(template: Option<&str>, tool_parser: Option<&str>) -> ChatFormatter {
+        let (formatter, error) = select_chat_formatter(&ChatFormatterOptions {
+            tokenizer_path: concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/tiny-chat").into(),
+            chat_template: template.map(str::to_owned),
+            tool_call_parser: tool_parser.map(str::to_owned),
+            ..Default::default()
+        });
+        assert!(error.is_none(), "{error:?}");
+        formatter.unwrap()
+    }
+
+    #[test]
+    fn jinja_requires_empty_encoding_with_special_tokens() {
+        let formatter = select(None, None);
+        assert!(formatter.can_reuse_multimodal_text_ids(&EmptyPrompt(Ok(vec![]))));
+        assert!(!formatter.can_reuse_multimodal_text_ids(&EmptyPrompt(Ok(vec![1]))));
+        assert!(!formatter.can_reuse_multimodal_text_ids(&EmptyPrompt(Err(
+            ProcessorError::Tokenize("probe failed".into())
+        ))));
+    }
+
+    #[test]
+    fn compat_legacy_and_native_formatters_decline() {
+        for formatter in [
+            select(None, Some("kimi_k3")),
+            select(Some("llama-2"), None),
+            ChatFormatter::KimiK3,
+            ChatFormatter::DeepSeekV4(None),
+        ] {
+            assert!(!formatter.can_reuse_multimodal_text_ids(&EmptyPrompt(Ok(vec![]))));
+        }
+    }
 }
