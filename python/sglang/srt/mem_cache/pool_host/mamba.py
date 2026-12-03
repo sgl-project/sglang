@@ -45,10 +45,14 @@ elif _is_xpu:
         transfer_kv_per_layer_direct_pf_lf,
     )
 if _is_npu:
-    from sgl_kernel_npu.operators.data_move import (
-        transfer_kv_all_layer_direct_lf_pf,
-        transfer_kv_per_layer_direct_pf_lf,
-    )
+    try:
+        from sgl_kernel_npu.operators.data_move import (
+            transfer_kv_all_layer_direct_lf_pf,
+            transfer_kv_per_layer_direct_pf_lf,
+        )
+    except ImportError:
+        transfer_kv_all_layer_direct_lf_pf = None
+        transfer_kv_per_layer_direct_pf_lf = None
 
 logger = logging.getLogger(__name__)
 

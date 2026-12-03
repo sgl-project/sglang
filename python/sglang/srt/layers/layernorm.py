@@ -172,17 +172,15 @@ logger = logging.getLogger(__name__)
 
 if _is_npu:
     import torch_npu
-    from sgl_kernel_npu.operators import norm as npu_norm_ops
+    try:
+        from sgl_kernel_npu.operators import norm as npu_norm_ops
+    except ImportError:
+        npu_norm_ops = None
 
     try:
         from sgl_kernel_npu.operators.norm import gemma_rmsnorm as npu_gemma_rms_norm
     except ImportError:
-        # sgl-kernel-npu wheels built before the target-specific Gemma provider
-        # landed expose only the torch_npu operator, which is exactly what that
-        # provider binds to on A2/A3 — so those deployments keep working
-        # unchanged. On Ascend 950 the operator is unregistered and the first Gemma
-        # forward fails loudly, same as before this indirection existed.
-        npu_gemma_rms_norm = torch_npu.npu_gemma_rms_norm
+        npu_gemma_rms_norm = getattr(torch_npu, "npu_gemma_rms_norm", None)
 
 if _is_mlu:
     import torch_mlu_ops
@@ -697,6 +695,10 @@ class RMSNorm(BaseFusedOp):
         post_residual_addition: Optional[torch.Tensor] = None,
         quant_linear: Optional[nn.Module] = None,
     ) -> Union[torch.Tensor, Tuple[torch.Tensor, torch.Tensor]]:
+        if npu_norm_ops is None:
+            return self.forward_native(
+                x, residual, post_residual_addition, quant_linear
+            )
         if residual is not None:
             if post_residual_addition is not None:
                 residual = residual + post_residual_addition
@@ -1445,6 +1447,8 @@ class GemmaRMSNorm(BaseFusedOp):
     ) -> Union[torch.Tensor, Tuple[torch.Tensor, torch.Tensor]]:
         if envs.SGLANG_NPU_FORWARD_NATIVE_GEMMA_RMS_NORM.get():
             return self.forward_native(x, residual)
+        if npu_norm_ops is None:
+            return self.forward_native(x, residual)
         if residual is not None:
             if post_residual_addition is not None:
                 residual = residual + post_residual_addition
@@ -1453,6 +1457,8 @@ class GemmaRMSNorm(BaseFusedOp):
             )
             return norm_out, residual
 
+        if npu_gemma_rms_norm is None:
+            return self.forward_native(x, residual)
         x, _ = npu_gemma_rms_norm(x, self.weight, self.variance_epsilon)
         return x
 
@@ -1635,6 +1641,8 @@ class Gemma3RMSNorm(BaseFusedOp):
         if envs.SGLANG_NPU_FORWARD_NATIVE_GEMMA_RMS_NORM.get():
             return self.forward_native(x, residual)
         if residual is not None:
+            return self.forward_native(x, residual)
+        if npu_gemma_rms_norm is None:
             return self.forward_native(x, residual)
         output, _ = npu_gemma_rms_norm(x, self.weight, self.eps)
         return output
