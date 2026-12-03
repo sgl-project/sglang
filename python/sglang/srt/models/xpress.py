@@ -81,8 +81,9 @@ class XPressRefinerHead(nn.Module):
             "wg_t": self.mlp_gate.weight.detach().t().contiguous(),
             "wu_t": self.mlp_up.weight.detach().t().contiguous(),
             "wd_t": self.mlp_down.weight.detach().t().contiguous(),
-            "w2_t": self.w2.weight.detach().t().contiguous(),
         }
+        if self.topc == 0:
+            self._fused_buf["w2_t"] = self.w2.weight.detach().t().contiguous()
 
     def jacobi_refine_greedy(
         self,
