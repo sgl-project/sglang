@@ -70,6 +70,7 @@ from sglang.srt.layers.attention.deepseek_v4_backend import (
     late_layer_num_tokens,
     late_layer_whole_extend,
 )
+from sglang.srt.layers.attention.dsa.utils import dsa_use_prefill_cp
 from sglang.srt.layers.attention.dsv4.compressor_v2 import (
     CompressorBackendMixin,
     FusedCompressMetadata,
@@ -109,8 +110,10 @@ from sglang.srt.mem_cache.deepseek_v4_memory_pool import DeepSeekV4TokenToKVPool
 from sglang.srt.mem_cache.dsv41_request_window import window_layout
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch
 from sglang.srt.model_executor.forward_mode import ForwardMode
+from sglang.srt.model_executor.runner_utils.capture_mode import get_is_capture_mode
 from sglang.srt.runtime_context import (
     get_exec,
+    get_flags,
     get_parallel,
     get_spec,
 )
@@ -2198,12 +2201,32 @@ class DeepseekV4HipRadixBackend(
         self.forward_metadata = self._build_forward_metadata(forward_batch)
         self.init_forward_metadata_in_graph(forward_batch)
         self._refresh_fp4_prefill_workspace(forward_batch)
+        metadata = self.forward_metadata
+        if self._builds_low_ratio_extend_rows(
+            metadata=metadata, forward_batch=forward_batch
+        ):
+            metadata.low_ratio_req_indices = token_req_indices(
+                forward_batch, num_tokens=forward_batch.positions.shape[0]
+            )
+            metadata.low_ratio_pos_i64 = forward_batch.positions.to(torch.int64)
         self.tail_forward_metadata = (
             self._build_late_layer_tail_metadata(forward_batch)
             if self.enable_decoder_swa_bounded_replay
             and not self.is_draft_worker
             and forward_batch.forward_mode.is_extend_without_speculative()
             else None
+        )
+
+    @staticmethod
+    def _builds_low_ratio_extend_rows(*, metadata, forward_batch: ForwardBatch) -> bool:
+        return (
+            isinstance(metadata, DSV4Metadata)
+            and bool(metadata.core_metadata.low_ratios)
+            and forward_batch.forward_mode.is_extend_without_speculative()
+            and not dsa_use_prefill_cp(forward_batch)
+            # A captured graph would bind these rows by address.
+            and not get_is_capture_mode()
+            and not get_flags().dp.capturing_prefill_graph
         )
 
     def late_layer_num_tokens(self, forward_batch: ForwardBatch) -> Optional[int]:
