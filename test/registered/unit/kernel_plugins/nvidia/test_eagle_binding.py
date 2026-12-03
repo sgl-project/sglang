@@ -941,11 +941,11 @@ class TestSpecRelayBypass(CustomTestCase):
             spec_info=draft_input,
             prefill_input_ids_cpu=None,
             input_ids=torch.tensor([0]),
-            enable_overlap=True,
             spec_algorithm=SimpleNamespace(is_none=lambda: False),
         )
 
-        overlap_utils.resolve_forward_inputs(batch, future_map)
+        with get_context().override_server_args(disable_overlap_schedule=False):
+            overlap_utils.resolve_forward_inputs(batch, future_map)
 
         future_map._stash.assert_not_called()
         self.assertIsNone(future_map._deferred_relay)
@@ -967,10 +967,11 @@ class TestSpecRelayBypass(CustomTestCase):
             spec_info=other,
             prefill_input_ids_cpu=None,
             input_ids=torch.tensor([0]),
-            enable_overlap=False,
+            spec_algorithm=SimpleNamespace(is_none=lambda: False),
         )
 
-        overlap_utils.resolve_forward_inputs(batch, future_map)
+        with get_context().override_server_args(disable_overlap_schedule=True):
+            overlap_utils.resolve_forward_inputs(batch, future_map)
 
         future_map._stash.assert_called_once_with(indices, payload)
         self.assertIsNone(future_map._deferred_relay)

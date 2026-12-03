@@ -103,10 +103,10 @@ def sampling_accept_commit_lens(
         rejection_noise=rejection_noise,
     )
     bonus_logits = io.logits
-    if epilogue.simulated_correct_len is not None:
+    if epilogue.simulated_num_correct_drafts is not None:
         bonus = epilogue.sim_bonus(io.logits, bs).to(bonus.dtype).view_as(bonus)
         bonus_logits = None
-    commit_lens = build_block_accept(
+    accept_lens = build_block_accept(
         correct_len=correct_len,
         bonus=bonus,
         cap_trim_lens=cap_trim_lens,
@@ -116,14 +116,14 @@ def sampling_accept_commit_lens(
         verify_num_draft_tokens=stride,
         tp_sync=tp_sync,
         sync_site=SpecTpSyncSite.DSPARK_ACCEPT_SAMPLE,
-        simulated_correct_len=epilogue.simulated_correct_len,
+        simulated_num_correct_drafts=epilogue.simulated_num_correct_drafts,
         target_logits=bonus_logits,
         out=epilogue.read_accept(bs),
         block_accept_lens_out=epilogue.read_block_accept_lens(bs),
     ).accept_lens
     if not gated:
         return None
-    return torch.minimum(commit_lens, verify_lens.to(torch.int32)) * gate
+    return torch.minimum(accept_lens, verify_lens.to(torch.int32)) * gate
 
 
 class DsparkSamplingAcceptGraph:
