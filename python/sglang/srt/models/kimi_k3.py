@@ -159,7 +159,7 @@ from sglang.srt.runtime_context import (
     linear_attn_tp_size,
 )
 from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
-from sglang.srt.utils import is_gfx95_supported, is_hip, is_npu
+from sglang.srt.utils import is_gfx95_supported, is_hip, is_npu, is_sail
 from sglang.srt.utils.common import BumpAllocator, LazyValue, get_bool_env_var
 from sglang.srt.utils.log_utils import print_warning_once, rank0_log
 
@@ -174,6 +174,7 @@ _EXPERT_WEIGHT_NAME = re.compile(r"experts\.\d+\.w[123]\.")
 _is_hip = is_hip()
 _is_gfx95 = is_gfx95_supported()
 _is_npu = is_npu()
+_is_sail = is_sail()
 _aiter_k3_opt = get_bool_env_var("SGLANG_AITER_K3_OPT")
 if _is_gfx95:
     from sglang.srt.models.kimi_k3_amd.kimi_k3_hip import (
@@ -4058,6 +4059,20 @@ class KimiK3LinearForCausalLM(nn.Module):
             _EXPERT_WEIGHT_NAME.fullmatch(key) for key in expert_params_lookup
         ), "ckpt expert names diverged from _EXPERT_WEIGHT_NAME; no expert would load"
 
+        # compressed-tensors MXFP4 stores as weight_packed; Mxfp4MoEMethod uses weight
+        # (NPU keeps weight_packed for NPUCompressedTensorsW4A8mxfp4MoE).
+        remap_weight_packed = not _is_npu
+        if _is_sail:
+            # SAIL also serves WNA16, which keeps weight_packed, so only MXFP4 is
+            # remapped. compressed-tensors reports its own name, so ask it to
+            # detect MXFP4 from the format or the resolved target scheme -- a
+            # mixed-precision checkpoint puts neither in quant_format.
+            detect_mxfp4 = getattr(self.quant_config, "_is_mxfp4_moe", None)
+            remap_weight_packed = self.quant_config is not None and (
+                self.quant_config.get_name() == "mxfp4"
+                or (detect_mxfp4 is not None and detect_mxfp4(layer_name=""))
+            )
+
         num_hidden_layers = self.config.num_hidden_layers
         for args in weights:
             name, loaded_weight = args[:2]
@@ -4079,9 +4094,7 @@ class KimiK3LinearForCausalLM(nn.Module):
                 if _lid.isdigit() and int(_lid) >= num_hidden_layers:
                     continue
 
-            # compressed-tensors MXFP4 stores as weight_packed; Mxfp4MoEMethod uses weight
-            # (NPU keeps weight_packed for NPUCompressedTensorsW4A8mxfp4MoE).
-            if "weight_packed" in name and not _is_npu:
+            if "weight_packed" in name and remap_weight_packed:
                 name = name.replace("weight_packed", "weight")
 
             # MLA: fuse q_a_proj + kv_a_proj_with_mqa → fused_qkv_a_proj_with_mqa
@@ -4442,8 +4455,13 @@ class KimiK3ForConditionalGeneration(nn.Module):
         # shard work across ranks image-wise via the DP runner.
         self.use_data_parallel = True
 
-        self.vision_tower = KimiK3VisionTower(config.vision_config)
-        self.mm_projector = KimiK3MultiModalProjector(config.vision_config)
+        self._skip_vision = config.language_only or config.language_model_only
+        if not self._skip_vision:
+            self.vision_tower = KimiK3VisionTower(config.vision_config)
+            self.mm_projector = KimiK3MultiModalProjector(config.vision_config)
+        else:
+            self.vision_tower = None
+            self.mm_projector = None
 
         self.language_model = None
         if not config.encoder_only:
@@ -4478,7 +4496,7 @@ class KimiK3ForConditionalGeneration(nn.Module):
             self.language_model.post_load_weights()
 
     def precompile_kernels_after_loading(self) -> None:
-        if self.config.language_only:
+        if self._skip_vision:
             return
         if self.vision_tower.precompile_fused_rope():
             logger.info("Precompiled dynamic-token fused K3 vision RoPE kernel")
@@ -4564,6 +4582,9 @@ class KimiK3ForConditionalGeneration(nn.Module):
         )
 
     def get_image_feature(self, items: List[MultimodalDataItem]) -> torch.Tensor:
+        if self.vision_tower is None:
+            # The tokenizer refuses images first; this only names a missed path.
+            raise ValueError("Kimi-K3 text-only servers have no vision tower")
         device = self.vision_tower.device
         target_dtype = self.vision_tower.patch_embed.proj.weight.dtype
         image_grid_thws = []
@@ -4817,7 +4838,7 @@ class KimiK3ForConditionalGeneration(nn.Module):
 
         vision_params = (
             None
-            if self.config.language_only
+            if self._skip_vision
             else dict(self.named_parameters(remove_duplicate=False))
         )
 

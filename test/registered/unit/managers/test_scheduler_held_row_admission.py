@@ -160,7 +160,6 @@ class TestHeldRowAdmission(CustomTestCase):
         s.enable_unified_cache_external_linker = False
         s.truncation_align_size = None
         s.model_config = None
-        s.enable_overlap = False
         s.spec_algorithm = None
         # The final chunk and the running requests hold rows; one row is free.
         s.req_to_token_pool = SimpleNamespace(

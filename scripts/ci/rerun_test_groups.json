@@ -268,5 +268,10 @@
     "registered/unit/models/test_nano_nemotron_vl.py",
     "registered/unit/models/test_nemotron_h_shared_add.py",
     "registered/unit/server_args/test_server_args.py"
+  ],
+  "weight-cache-daemon": [
+    "registered/model_loading/test_weight_cache_daemon.py",
+    "registered/unit/model_loader/test_weight_cache_protocol.py",
+    "registered/unit/model_loader/test_weight_cache_vmm_fd.py"
   ]
 }
