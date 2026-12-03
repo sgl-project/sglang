@@ -5,8 +5,8 @@ On SM100+, FlashInfer GDN decode and verify need a bf16 SSM state. The state
 pool's dtype follows ``--mamba-ssm-dtype``, else ``SGLANG_MAMBA_SSM_DTYPE``,
 else (GDN models only) the checkpoint config's ``mamba_ssm_dtype``, else
 float32; the launch checks follow the same precedence instead of the flag
-alone. Kimi keeps its Triton decode default for every source of a bf16 state,
-and no default picks a decode backend that ReplaySSM rejects.
+alone. The SM100 decode default still follows the flag alone, and no default
+picks a decode backend that ReplaySSM rejects.
 """
 
 import unittest
@@ -98,11 +98,14 @@ class TestLinearAttnStateDtypeAdmission(CustomTestCase):
                             **kwargs, **{f"linear_attn_{phase}_backend": "flashinfer"}
                         )
 
-    def test_sm100_decode_default_follows_the_state_dtype(self):
+    def test_sm100_decode_default_follows_the_flag(self):
+        """A bf16 state from the checkpoint or the variable alone keeps the
+        decode default (Triton); only --mamba-ssm-dtype bfloat16 selects
+        FlashInfer."""
         for name, kwargs, expected in (
             ("flag", {"mamba_ssm_dtype": "bfloat16"}, "flashinfer"),
-            ("checkpoint", {"checkpoint_dtype": "bfloat16"}, "flashinfer"),
-            ("environment", {"env_dtype": "bfloat16"}, "flashinfer"),
+            ("checkpoint", {"checkpoint_dtype": "bfloat16"}, None),
+            ("environment", {"env_dtype": "bfloat16"}, None),
             ("float32 state", {}, None),
             (
                 "flag overrides checkpoint",
@@ -117,10 +120,13 @@ class TestLinearAttnStateDtypeAdmission(CustomTestCase):
                     expected,
                 )
 
-    def test_kimi_keeps_triton_decode_for_every_bf16_state_source(self):
-        for name, kwargs in (
-            ("flag", {"mamba_ssm_dtype": "bfloat16"}),
-            ("environment", {"env_dtype": "bfloat16"}),
+    def test_kimi_never_gets_flashinfer_decode_by_default(self):
+        """Kimi declares Triton decode for a flagged bf16 state; a bf16 state
+        from the variable gets no default, so decode stays on the Triton base
+        backend and ReplaySSM accepts it either way."""
+        for name, kwargs, expected in (
+            ("flag", {"mamba_ssm_dtype": "bfloat16"}, "triton"),
+            ("environment", {"env_dtype": "bfloat16"}, None),
         ):
             for replayssm in (False, True):
                 with self.subTest(name=name, replayssm=replayssm):
@@ -132,7 +138,7 @@ class TestLinearAttnStateDtypeAdmission(CustomTestCase):
                     )
                     self.assertEqual(
                         resolution_result(server_args, "linear_attn_decode_backend"),
-                        "triton",
+                        expected,
                     )
                     self.assertIsNone(
                         resolution_result(server_args, "linear_attn_verify_backend")

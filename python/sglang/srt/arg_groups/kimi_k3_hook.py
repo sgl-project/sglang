@@ -71,19 +71,15 @@ def apply_kimi_k3_spec_backend_defaults(server_args: ServerArgs) -> None:
 
 def apply_kimi_k3_linear_attn_defaults(server_args: ServerArgs) -> None:
     """KDA decode-fallback default for Kimi hybrid models (spec-independent)."""
-    from sglang.srt.arg_groups.attention_hook import ssm_state_dtype
-
     cfg = resolving_view(server_args)
 
     # Preempts the generic SM100+bf16 flashinfer switch (a GDN default): on
     # KDA shapes the triton packed decode measures ~35% faster than
-    # recurrent_kda across bs 1-256, and ReplaySSM requires triton. Reads the
-    # same state dtype the generic switch does, so a bf16 state from
-    # SGLANG_MAMBA_SSM_DTYPE keeps Triton too.
+    # recurrent_kda across bs 1-256, and ReplaySSM requires triton.
     if (
         cfg.linear_attn_decode_backend is None
+        and cfg.mamba_ssm_dtype == "bfloat16"
         and get_platform().is_sm100
-        and ssm_state_dtype(server_args) == "bfloat16"
     ):
         declare_resolution(
             server_args,
