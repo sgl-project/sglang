@@ -2814,13 +2814,16 @@ null
         )
 
     def test_warning_logs_omit_raw_parameter_values(self):
-        """WARNING logs must not leak raw tool-call parameter payloads."""
+        """Default INFO/WARNING logs must not leak raw tool-call payloads."""
+        from sglang.srt.function_call.gigachat3_detector import GigaChat3Detector
         from sglang.srt.function_call.glm4_moe_detector import Glm4MoeDetector
         from sglang.srt.function_call.granite_toolcall_detector import (
             GraniteToolCallDetector,
         )
         from sglang.srt.function_call.inkling_detector import InklingDetector
+        from sglang.srt.function_call.internlm_detector import InternlmDetector
         from sglang.srt.function_call.mimo_detector import MiMoDetector
+        from sglang.srt.function_call.mistral_detector import MistralDetector
         from sglang.srt.function_call.qwen25_detector import Qwen25Detector
 
         secret = "SENSITIVE_PAYLOAD_MARKER_98765"
@@ -2857,14 +2860,39 @@ null
             Qwen25Detector().detect_and_parse(
                 f"<tool_call>\n{{invalid {secret}}}\n</tool_call>", tools
             )
+            MistralDetector().detect_and_parse(
+                f"[TOOL_CALLS] [{{invalid {secret}}}]", tools
+            )
+            giga = GigaChat3Detector()
+            giga.tool_started = True
+            giga.tool_name_sent = True
+            giga.prev_tool_call_arr = [
+                {"name": "edit", "arguments_str": f'{{"old": "{secret}"}}'}
+            ]
+            giga.parse_streaming_increment(
+                "<|function_call|>"
+                f'{{"name": "edit", "arguments": {{"new": "{secret}"}}}}',
+                tools,
+            )
             InklingDetector()._tool_call_item(
                 {"name": 123, "args": secret}, tools, 0
             )
             Glm4MoeDetector()._format_value_complete({"k": secret}, "number", False)
 
         joined = "\n".join(cm.output)
-        self.assertEqual(len(cm.output), 18)
+        self.assertEqual(len(cm.output), 20)
         self.assertNotIn(secret, joined)
+
+        with self.assertLogs("sglang.srt.function_call", level="INFO") as cm_info:
+            InternlmDetector().detect_and_parse(
+                "<|action_start|> <|plugin|>\n"
+                f'{{"name": "edit", "parameters": {{"n": "{secret}"}}}}'
+                "<|action_end|>",
+                tools,
+            )
+        joined_info = "\n".join(cm_info.output)
+        self.assertIn("Parsed tool call #1", joined_info)
+        self.assertNotIn(secret, joined_info)
 
     # ==================== Structural tag (xgrammar builtin) ====================
     # Qwen3 Coder uses the new builtin structural tag path. supports_structural_tag()
