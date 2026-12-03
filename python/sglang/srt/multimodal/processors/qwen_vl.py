@@ -46,6 +46,7 @@ from sglang.srt.multimodal.qwen_vl_media_processing import (
     IMAGE_FACTOR,
     MAX_PIXELS,
     MIN_PIXELS,
+    QWEN_PREFIX_STABLE_IMAGE_MODELS,
     _get_processor_video_config,
     preprocess_video_sync,
 )
@@ -930,7 +931,7 @@ class QwenVLImageProcessor(MediaArtifactCacheMixin, SGLangBaseProcessor):
             mrope_positions=mrope_positions.clone(),
             mrope_position_delta=mrope_position_delta.clone(),
             has_causal_image_positions=self.model_type
-            in ("qwen2_5_vl", "qwen3_vl", "qwen3_vl_moe"),
+            in QWEN_PREFIX_STABLE_IMAGE_MODELS,
         )
 
     def _normalize_prompt_for_fast_path(self, input_text, expected_image_count: int):
@@ -1124,7 +1125,7 @@ class QwenVLImageProcessor(MediaArtifactCacheMixin, SGLangBaseProcessor):
 
         mrope_result = self._get_precomputed_mrope_from_output(ret)
         has_causal_image_positions = (
-            self.model_type in ("qwen2_5_vl", "qwen3_vl", "qwen3_vl_moe")
+            self.model_type in QWEN_PREFIX_STABLE_IMAGE_MODELS
             and mrope_result is None
             and bool(image_data)
             and not request_obj.video_data
