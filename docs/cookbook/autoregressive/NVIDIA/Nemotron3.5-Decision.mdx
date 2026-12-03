@@ -217,15 +217,6 @@ Captured on one H100. Probabilities can vary with hardware and numerical backend
 
 </Accordion>
 
-### Checkpoint prompt settings
-
-`state_end_token_id` in the model repository's `config.json` names the separator
-written immediately after the state value. User-supplied control-token strings
-are escaped within JSON so they remain text rather than prompt control tokens.
-
-`decision_attention_layout` sets the default layout. Requests may override it
-through `read_kwargs`. `state_sees_all_questions` is not supported.
-
 ## 4. LoRA adapters
 
 Start the server with an adapter directory:
