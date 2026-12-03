@@ -8,6 +8,38 @@ import torch
 import triton
 import triton.language as tl
 
+_TRITON_MAX_META_BS = 1024
+
+
+@triton.jit
+def _dspark_ring_window_meta_kernel(
+    req_pool_indices_ptr,
+    seq_lens_ptr,
+    min_pos_ptr,
+    min_pos_stride,
+    indptr_ptr,
+    kv_lens_ptr,
+    starts_ptr,
+    bs,
+    sliding_window_size,
+    BLOCK_BS: tl.constexpr,
+):
+    offs = tl.arange(0, BLOCK_BS)
+    mask = offs < bs
+    lens = tl.maximum(tl.load(seq_lens_ptr + offs, mask=mask, other=0).to(tl.int64), 0)
+    slots = tl.load(req_pool_indices_ptr + offs, mask=mask, other=0).to(tl.int64)
+    floors = tl.load(min_pos_ptr + slots * min_pos_stride, mask=mask, other=0).to(
+        tl.int64
+    )
+    window = tl.full([1], sliding_window_size, dtype=tl.int64)
+    starts = tl.maximum(tl.maximum(floors, lens - window), 0)
+    kv_lens = tl.maximum(lens - starts, 0)
+    tl.store(starts_ptr + offs, starts, mask=mask)
+    tl.store(kv_lens_ptr + offs, kv_lens, mask=mask)
+    prefix = tl.cumsum(tl.where(mask, kv_lens, 0).to(tl.int32), axis=0)
+    tl.store(indptr_ptr + offs, tl.zeros([BLOCK_BS], dtype=tl.int32), mask=offs == 0)
+    tl.store(indptr_ptr + 1 + offs, prefix, mask=mask)
+
 
 @triton.jit
 def _dspark_ring_window_kv_indices_kernel(
@@ -152,13 +184,35 @@ def fill_dspark_ring_window_buffer_hip(
             if read_name != out_name and _share_storage(out, read):
                 raise ValueError(f"{out_name} and {read_name} share storage")
     req_slots = req_pool_indices[:bs]
-    # Nonnegative int64, so each kv_len stays within [0, window] and the offsets in bound.
-    lens = seq_lens[:bs].to(torch.int64).clamp_min(0)
-    floors = min_pos.index_select(0, req_slots.to(torch.int64)).to(torch.int64)
-    starts = torch.maximum(floors, lens - int(sliding_window_size)).clamp_min(0)
-    kv_lens = (lens - starts).clamp_min(0)
-    window_kv_indptr[0] = 0
-    window_kv_indptr[1 : bs + 1] = torch.cumsum(kv_lens, dim=0)
+    window_i64 = int(sliding_window_size)
+    if seq_lens.is_cuda and 0 < bs <= _TRITON_MAX_META_BS:
+        starts = torch.empty((bs,), dtype=torch.int64, device=seq_lens.device)
+        kv_lens = torch.empty((bs,), dtype=torch.int64, device=seq_lens.device)
+        block_bs = max(16, triton.next_power_of_2(bs))
+        _dspark_ring_window_meta_kernel[(1,)](
+            req_slots,
+            seq_lens,
+            min_pos,
+            min_pos.stride(0),
+            window_kv_indptr,
+            kv_lens,
+            starts,
+            bs,
+            window_i64,
+            BLOCK_BS=block_bs,
+        )
+    else:
+        # Nonnegative int64, so each kv_len stays within [0, window] and the offsets in bound.
+        lens = seq_lens[:bs].to(torch.int64).clamp_min(0)
+        floors = min_pos.index_select(0, req_slots.to(torch.int64)).to(torch.int64)
+        starts = torch.maximum(floors, lens - window_i64).clamp_min(0)
+        kv_lens = (lens - starts).clamp_min(0)
+        # Avoid window_kv_indptr[0] = 0: pageable host-to-device copy stalls HIP streams.
+        window_kv_indptr[:1].zero_()
+        if bs > 0:
+            torch.cumsum(
+                kv_lens, dim=0, dtype=torch.int32, out=window_kv_indptr[1 : bs + 1]
+            )
     indptr = window_kv_indptr[: bs + 1]
     if window_kv_indices is None:
         total = int(indptr[-1].item()) if bs > 0 else 0

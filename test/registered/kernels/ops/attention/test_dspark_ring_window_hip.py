@@ -371,6 +371,124 @@ class TestDSparkRingWindowHip(CustomTestCase):
                 with self.assertRaisesRegex(ValueError, f"{pair} share storage"):
                     fill_dspark_ring_window_buffer_hip(**args)
 
+    def test_graph_capture_and_zero_host_sync(self):
+        """Preallocated ring-window fill must capture in a HIP graph without host-to-device syncs."""
+        window = 512
+        rows_per_req = 528
+        bs = 2
+        device = torch.device("cuda")
+        min_pos = torch.zeros(POOL, dtype=torch.int32, device=device)
+        min_pos[3] = 200
+        req_pool_indices = torch.tensor([1, 3], dtype=torch.int64, device=device)
+        seq_lens = torch.tensor([128, 900], dtype=torch.int64, device=device)
+        indptr_buf = torch.full((bs + 1,), -1, dtype=torch.int32, device=device)
+        indices_buf = torch.full((bs * window,), -1, dtype=torch.int64, device=device)
+
+        # Warmup Triton compilation before graph capture.
+        fill_dspark_ring_window_buffer_hip(
+            min_pos=min_pos,
+            rows_per_req=rows_per_req,
+            dcp_size=1,
+            window_kv_indptr=indptr_buf,
+            req_pool_indices=req_pool_indices,
+            seq_lens=seq_lens,
+            bs=bs,
+            sliding_window_size=window,
+            window_kv_indices=indices_buf,
+        )
+        torch.cuda.synchronize()
+
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            indptr, indices, kv_lens, starts = fill_dspark_ring_window_buffer_hip(
+                min_pos=min_pos,
+                rows_per_req=rows_per_req,
+                dcp_size=1,
+                window_kv_indptr=indptr_buf,
+                req_pool_indices=req_pool_indices,
+                seq_lens=seq_lens,
+                bs=bs,
+                sliding_window_size=window,
+                window_kv_indices=indices_buf,
+            )
+
+        seq_lens.copy_(torch.tensor([700, 1200], dtype=torch.int64, device=device))
+        graph.replay()
+        torch.cuda.synchronize()
+
+        ref_indptr, ref_indices, ref_kv_lens, ref_starts = _reference(
+            min_pos.cpu(),
+            rows_per_req,
+            req_pool_indices.cpu(),
+            seq_lens.cpu(),
+            window,
+        )
+        self.assertEqual(indptr.cpu().tolist(), ref_indptr)
+        self.assertEqual(indices[: ref_indptr[-1]].cpu().tolist(), ref_indices)
+        self.assertEqual(kv_lens.cpu().tolist(), ref_kv_lens)
+        self.assertEqual(starts.cpu().tolist(), ref_starts)
+
+        with torch.profiler.profile(
+            activities=[
+                torch.profiler.ProfilerActivity.CPU,
+                torch.profiler.ProfilerActivity.CUDA,
+            ]
+        ) as prof:
+            fill_dspark_ring_window_buffer_hip(
+                min_pos=min_pos,
+                rows_per_req=rows_per_req,
+                dcp_size=1,
+                window_kv_indptr=indptr_buf,
+                req_pool_indices=req_pool_indices,
+                seq_lens=seq_lens,
+                bs=bs,
+                sliding_window_size=window,
+                window_kv_indices=indices_buf,
+            )
+            torch.cuda.synchronize()
+        runtime_names = {
+            ev.key
+            for ev in prof.key_averages()
+            if "Memcpy" in ev.key or "memcpy" in ev.key
+        }
+        self.assertEqual(runtime_names, set())
+
+    def test_strided_min_pos_matches_reference(self):
+        """1-D strided min_pos must index by stride(0), not contiguous slot offset."""
+        device = torch.device("cuda")
+        base = torch.tensor([0, 900, 20, 900], dtype=torch.int32, device=device)
+        min_pos = base[::2]
+        req_pool_indices = torch.tensor([1, 0], dtype=torch.int64, device=device)
+        seq_lens = torch.tensor([50, 40], dtype=torch.int64, device=device)
+        window = 64
+        rows_per_req = 64
+        indptr_buf = torch.full((3,), -1, dtype=torch.int32, device=device)
+        indices_buf = torch.full((2 * window,), -1, dtype=torch.int64, device=device)
+
+        indptr, indices, kv_lens, starts = fill_dspark_ring_window_buffer_hip(
+            min_pos=min_pos,
+            rows_per_req=rows_per_req,
+            dcp_size=1,
+            window_kv_indptr=indptr_buf,
+            req_pool_indices=req_pool_indices,
+            seq_lens=seq_lens,
+            bs=2,
+            sliding_window_size=window,
+            window_kv_indices=indices_buf,
+        )
+        ref_indptr, ref_indices, ref_kv_lens, ref_starts = _reference(
+            min_pos.cpu(),
+            rows_per_req,
+            req_pool_indices.cpu(),
+            seq_lens.cpu(),
+            window,
+        )
+        self.assertEqual(starts.cpu().tolist(), [20, 0])
+        self.assertEqual(starts.cpu().tolist(), ref_starts)
+        self.assertEqual(kv_lens.cpu().tolist(), ref_kv_lens)
+        self.assertEqual(indptr.cpu().tolist(), ref_indptr)
+        self.assertEqual(indices[: ref_indptr[-1]].cpu().tolist(), ref_indices)
+
 
 if __name__ == "__main__":
     unittest.main()
