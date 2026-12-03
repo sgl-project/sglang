@@ -91,7 +91,13 @@ class TestWanTembTableSlices(unittest.TestCase):
         dense = rows.expand(-1, -1, 5, -1, -1).flatten(1, 2).contiguous()
         table = torch.randn(1, 6, 256, **opts)
         ref = _wan_temb_table_slices(table, dense)
-        compact = (table + wanvideo._framewise_temb(dense, 3)).unbind(3)
+        frames = wanvideo._framewise_temb(dense, 3)
+        compact = _wan_temb_table_slices(table, frames)
+        for part, expected in zip(compact, (table + frames).unbind(3)):
+            self.assertTrue(part.is_contiguous())
+            self.assertTrue(
+                torch.equal(part.view(torch.int32), expected.view(torch.int32))
+            )
         x = torch.randn(2, 15, 256, **opts)
         residual = torch.randn_like(x)
         norm = wanvideo.LayerNormScaleShift(256)

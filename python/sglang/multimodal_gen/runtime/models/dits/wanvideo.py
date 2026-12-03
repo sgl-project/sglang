@@ -446,18 +446,25 @@ def _wan_temb_table_slices(
     verifies ``torch.equal`` and falls back permanently on mismatch.
     """
 
+    framewise = temb.ndim == 5
+    if framewise:
+        temb = temb.squeeze(2)
+
     def fused():
         buf = fused_temb_table_slices(table, temb)
         return tuple(buf[j] for j in range(6))
 
     if _is_cuda and temb.is_cuda:
-        return _WAN_TEMB_SLICES.run(
+        slices = _WAN_TEMB_SLICES.run(
             fused,
             lambda: _eager_temb_table_slices(table, temb),
             equal=tensors_equal,
             logger=logger,
         )
-    return _eager_temb_table_slices(table, temb)
+    else:
+        slices = _eager_temb_table_slices(table, temb)
+    # Keep the spatial broadcast dimension without copying any frame rows.
+    return tuple(part.unsqueeze(2) for part in slices) if framewise else slices
 
 
 class WanTransformerBlock(nn.Module):
@@ -1015,10 +1022,7 @@ class WanTransformerBlock(nn.Module):
             hidden_states = hidden_states.squeeze(1)
         bs, seq_length, _ = hidden_states.shape
         orig_dtype = hidden_states.dtype
-        if temb.dim() == 5:
-            # Frame-wise TI2V: each slice broadcasts as [B, F, 1, D].
-            slices = (self.scale_shift_table + temb).unbind(dim=3)
-        elif temb.dim() == 4:
+        if temb.dim() in (4, 5):
             slices = _wan_temb_table_slices(self.scale_shift_table, temb)
         else:
             slices = (self.scale_shift_table + temb.float()).chunk(6, dim=1)
