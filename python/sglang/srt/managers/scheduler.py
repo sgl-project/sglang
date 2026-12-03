@@ -2331,6 +2331,49 @@ class Scheduler(
             tmp_batch, tmp_result = self.result_queue.popleft()
             self.process_batch_result(tmp_batch, tmp_result)
 
+        # === [SGLANG_PROFILING_INJECTED:CONFIG] begin ===
+        import os
+        enable_profiling: bool = os.getenv("ENABLE_PROFILING", "0") == "1"
+        prof_bs: int = int(os.getenv("PROFILING_BS", "8"))
+        profiling_stage: str = os.getenv("PROFILING_STAGE", "decode")
+        prof_step: int = int(os.getenv("PROFILING_STEP", os.getenv("PROFILING_step", "20")))
+        profiling_path: str = os.getenv("PROFILING_PATH", "./profiling")
+        if enable_profiling:
+            import torch_npu
+
+            prof_cnt = 0
+            experimental_config = torch_npu.profiler._ExperimentalConfig(
+                aic_metrics=torch_npu.profiler.AiCMetrics.PipeUtilization,
+                profiler_level=torch_npu.profiler.ProfilerLevel.Level2,
+                l2_cache=False,
+                data_simplification=False,
+            )
+            parallel = get_parallel()
+            dp_rank = parallel.dp_rank if parallel.dp_rank is not None else 0
+            worker_name = (
+                f"tp{parallel.tp_rank}_pp{parallel.pp_rank}_dp{dp_rank}"
+                f"_attp{parallel.attn_tp_rank}_attcp{parallel.attn_cp_rank}"
+            )
+            os.makedirs(profiling_path, exist_ok=True)
+            prof = torch_npu.profiler.profile(
+                activities=[
+                    torch_npu.profiler.ProfilerActivity.CPU,
+                    torch_npu.profiler.ProfilerActivity.NPU,
+                ],
+                on_trace_ready=torch_npu.profiler.tensorboard_trace_handler(
+                    profiling_path, worker_name=worker_name
+                ),
+                schedule=torch_npu.profiler.schedule(
+                    wait=1, warmup=1, active=10, repeat=1, skip_first=1
+                ),
+                record_shapes=True,
+                profile_memory=True,
+                with_stack=True,
+                with_flops=False,
+                with_modules=False,
+                experimental_config=experimental_config,
+            )
+        # === [SGLANG_PROFILING_INJECTED:CONFIG] end ===
         while True:
             if self.gracefully_exit:
                 break
@@ -2367,10 +2410,29 @@ class Scheduler(
 
             # Launch the current batch
             if batch:
+                # === [SGLANG_PROFILING_INJECTED:START] begin ===
+                if enable_profiling:
+                    is_prof_stage = (
+                        (profiling_stage == "decode" and batch.forward_mode.is_decode())
+                        or (profiling_stage == "prefill" and batch.forward_mode.is_extend())
+                    )
+                    if len(batch.reqs) >= prof_bs and prof_cnt == 0 and is_prof_stage:
+                        prof.start()
+                        prof_cnt += 1
+                    if prof_cnt > 0 and is_prof_stage:
+                        prof_cnt += 1
+                    if prof_cnt == prof_step and is_prof_stage:
+                        torch.npu.synchronize()
+                        prof.stop()
+                # === [SGLANG_PROFILING_INJECTED:START] end ===
                 batch_result = self.run_batch(batch)
                 # Fence result processing behind this forward's shared reads.
                 self._apply_war_barrier()
                 self.result_queue.append((batch.copy(), batch_result))
+                # === [SGLANG_PROFILING_INJECTED:STEP] begin ===
+                if enable_profiling and 0 < prof_cnt < prof_step and is_prof_stage:
+                    prof.step()
+                # === [SGLANG_PROFILING_INJECTED:STEP] end ===
             else:
                 batch_result = None
                 self._sched_idled = True
