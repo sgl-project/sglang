@@ -167,7 +167,6 @@ jobs:
         timeout-minutes: 30
         env:
           SGLANG_MUSA_DEBUG_SYNC: 1
-          MUSA_LAUNCH_BLOCKING: 1
           RUNAI_STREAMER_MEMORY_LIMIT: 0
         run: |
           cd python
