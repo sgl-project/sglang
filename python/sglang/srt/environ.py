@@ -1873,6 +1873,8 @@ class Envs:
     # batch-invariant modes on SM100/SM103/SM107 (the BF16 GEMM today); False
     # returns to the previous DeepGEMM/Triton kernels.
     SGLANG_ENABLE_DETERMINISTIC_FLASHINFER_BI_KERNELS = EnvBool(True)
+    # ROCm: only an explicit value is read; unset means on only for single-node
+    # gfx1250 SPX TP2/TP4 (_use_custom_all_reduce_v2 in custom_all_reduce.py).
     SGLANG_OPT_USE_CUSTOM_ALL_REDUCE_V2 = EnvBool(True)
     # ROCm CustomAllReduceV2 workspace sharing: auto, fabric or posix_fd
     SGLANG_HIP_VMM_HANDLE_TYPE = EnvStr("auto")
@@ -2061,6 +2063,9 @@ class Envs:
     # set False to fall back to the per-image loop.
     SGLANG_VIT_ENABLE_VECTORIZED_POS_EMBED = EnvBool(True)
     SGLANG_MM_SKIP_COMPUTE_HASH = EnvBool(False)
+    # Name every media identity of a request in its KV namespace, even those its
+    # padded prompt binds; requests then share KV only with identical media lists.
+    SGLANG_FORCE_MM_KV_NAMESPACE = EnvBool(False)
     # Supported by Kimi-K2.5 and native diffusion RGB input preprocessing.
     SGLANG_FORCE_CPU_IMAGE_PREPROCESSING = EnvBool(False)
     # For pre-tokenized (list[int]) multimodal prompts,
@@ -2176,6 +2181,8 @@ class Envs:
     # Encoder pipeline and disaggregation
     # ===================================================================
     SGLANG_ENCODER_GRPC_TIMEOUT_SECS = EnvInt(60)
+    # A Rust language worker accepts the encoder an external router selected.
+    SGLANG_ENABLE_EXTERNAL_ENCODER_HANDOFF = EnvBool(False)
     # Encoder receiver selection: http|grpc (used by EPD paths).
     SGLANG_ENCODER_MM_RECEIVER_MODE = EnvStr("http")
     SGLANG_ENCODER_RECV_TIMEOUT = EnvFloat(180.0)

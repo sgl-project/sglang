@@ -33,6 +33,7 @@ from sglang.srt.constrained.base_grammar_backend import BaseGrammarObject
 from sglang.srt.disaggregation.base import BaseKVSender
 from sglang.srt.disaggregation.mode import FAKE_BOOTSTRAP_HOST, DisaggregationMode
 from sglang.srt.dllm.mixin.req import ReqDllmMixin
+from sglang.srt.environ import envs
 from sglang.srt.managers.embed_types import PositionalEmbeds
 from sglang.srt.managers.kv_hints import KvHintsEnvelope
 from sglang.srt.managers.mm_cache_proof import (
@@ -52,6 +53,7 @@ from sglang.srt.managers.req_types import (
     ReturnHiddenStatesMode,
     SamplingLogprobsMode,
     get_return_hidden_states_mode,
+    media_kv_namespace_identities,
 )
 from sglang.srt.mem_cache.base_prefix_cache import (
     BasePrefixCache,
@@ -453,13 +455,6 @@ class Req(ReqDllmMixin):
 
         self.extra_key = extra_key
         self._user_cache_salt = cache_salt or None
-        # Keep raw/token-only requests out of the cache-only token domain, even
-        # when the caller happens to supply a salt with our reserved prefix.
-        self.cache_salt = (
-            MM_PAGE_NAMESPACE + "user:" + cache_salt
-            if cache_salt and cache_salt.startswith(MM_PAGE_NAMESPACE)
-            else self._user_cache_salt
-        )
         self.mm_cache_proof: Optional[MediaCacheProof] = None
         self.lora_id = lora_id
         self.routing_key = routing_key
@@ -494,6 +489,8 @@ class Req(ReqDllmMixin):
 
         # For multimodal inputs
         self.multimodal_inputs: Optional[MultimodalInputs] = None
+        # Raw client ids are not range-checked and may hold sentinel ids without media.
+        self.bind_multimodal_cache_namespace()
         # Pre-computed multimodal prompt token counts; populated on the prefill
         # node and transferred to decode via the metadata buffer in disagg (PD) mode.
         self.mm_image_tokens: int = 0
@@ -923,15 +920,18 @@ class Req(ReqDllmMixin):
     def bind_multimodal_cache_namespace(self, *, cache_page_size: int = 0) -> None:
         """Use a shared root only when the first media page proves its identity."""
         self.mm_cache_proof = None
-        if self.multimodal_inputs is not None and self.multimodal_inputs.mm_items:
-            items = self.multimodal_inputs.mm_items
-            if (
-                cache_page_size
-                and self.session is None
-                and self.session_id is None
-                and self.input_embeds is None
-                and self.positional_embed_overrides is None
-            ):
+        items = self.multimodal_inputs.mm_items if self.multimodal_inputs else []
+        if items and (
+            envs.SGLANG_FORCE_MM_KV_NAMESPACE.get()
+            or self.session is not None
+            or self.session_id is not None
+            or self.input_embeds is not None
+            or self.positional_embed_overrides is not None
+            or not self.multimodal_inputs.has_causal_image_positions
+        ):
+            identities = tuple(item.cache_key for item in items)
+        else:
+            if items and cache_page_size:
                 self.mm_cache_proof = MediaCacheProof.build(
                     self.origin_input_ids, items, cache_page_size
                 )
@@ -940,7 +940,17 @@ class Req(ReqDllmMixin):
                         self._user_cache_salt or ""
                     )
                     return
-            identities = tuple(item.cache_key for item in items)
+            identities = media_kv_namespace_identities(
+                input_ids=self.origin_input_ids, mm_items=items
+            )
+        if identities is None:
+            salt = self._user_cache_salt
+            self.cache_salt = (
+                MM_PAGE_NAMESPACE + "user:" + salt
+                if salt and salt.startswith((MM_PAGE_NAMESPACE, "sglang-mm-v1:"))
+                else salt
+            )
+        else:
             self.cache_salt = (
                 "sglang-mm-v1:"
                 + structured_digest((self._user_cache_salt, identities)).hex()
