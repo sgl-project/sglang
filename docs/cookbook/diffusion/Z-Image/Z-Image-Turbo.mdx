@@ -3,6 +3,7 @@ title: Z-Image-Turbo
 description: "Deploy Z-Image-Turbo with SGLang - community contribution guide for Z-Image's fast image generation model."
 metatags:
     description: "Deploy Z-Image-Turbo with SGLang - community contribution guide for Z-Image's fast image generation model."
+modalities: [image]
 ---
 
 import { DiffusionModelTags } from '/src/snippets/diffusion/model-tags.jsx';
