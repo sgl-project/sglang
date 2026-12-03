@@ -259,6 +259,13 @@ def handle_model_specific_adjustments(server_args: Any):
 
             env_defaults.apply_kimi_k31_rocm_env_defaults()
 
+    if model_arch == "UnlimitedOCRV2ForCausalLM":
+        from sglang.srt.arg_groups.model_overrides.unlimited_ocr_v2 import (
+            apply_unlimited_ocr_v2_mps_kv_pool_default,
+        )
+
+        apply_unlimited_ocr_v2_mps_kv_pool_default(server_args)
+
     if model_arch == "Glm5NextForConditionalGeneration":
         from sglang.srt.arg_groups.glm5_next_hook import (
             apply_glm5_next_spec_backend_defaults,
@@ -388,18 +395,20 @@ def handle_model_specific_adjustments(server_args: Any):
                     "--enable-dsa-cache-layer-split requires "
                     "--enable-prefill-cp and --cp-strategy interleave."
                 )
-            # Layer split relies on an all-CP-rank KV/indexer transfer path,
-            # which only mooncake implements. mori/nixl support is a temporary
-            # limitation and will be added later by the community.
+            # Layer split relies on an all-CP-rank KV/indexer transfer path:
+            # mooncake on GPU/NPU, nixl on GPU.
+            allowed_transfer_backends = (
+                ("mooncake",) if get_platform().is_npu else ("mooncake", "nixl")
+            )
             if (
                 cfg.enable_dsa_cache_layer_split
-                and cfg.disaggregation_transfer_backend != "mooncake"
+                and cfg.disaggregation_transfer_backend not in allowed_transfer_backends
             ):
                 raise ValueError(
                     "--enable-dsa-cache-layer-split currently only supports "
-                    "the mooncake transfer backend. Got "
+                    "the mooncake transfer backend, or nixl on GPU. Got "
                     f"--disaggregation-transfer-backend "
-                    f"{cfg.disaggregation_transfer_backend!r}. mori/nixl "
+                    f"{cfg.disaggregation_transfer_backend!r}. mori "
                     "support will be added later by the community."
                 )
             if cfg.enable_dsa_cache_layer_split and cfg.pp_size > 1:
@@ -437,8 +446,13 @@ def handle_model_specific_adjustments(server_args: Any):
         run_post_process_pass(server_args, _deepseek_moe_quant_resolution)
         if get_platform().is_hip:
             if is_deepseek_dsa(hf_config) and not envs.SGLANG_OPT_USE_TOPK_V2.is_set():
-                # Prefer HIP top-k by default while honoring an explicit selection.
-                envs.SGLANG_OPT_USE_TOPK_V2.set(False)
+                # Prefer HIP top-k by default while honoring an explicit selection;
+                # gfx950 k-pool indexers take the top-k v2 kernel.
+                from sglang.srt.configs.model_config import get_dsa_index_kpool
+
+                envs.SGLANG_OPT_USE_TOPK_V2.set(
+                    get_platform().is_gfx95 and get_dsa_index_kpool(hf_config) > 1
+                )
             if not attn_dp_enabled_of(resolved_view(server_args)) and cfg.nnodes == 1:
                 # TODO (Hubert): Put this back later
                 # server_args.enable_aiter_allreduce_fusion = True

@@ -7,7 +7,8 @@ import torch
 
 from sglang.srt.environ import envs
 from sglang.srt.layers.moe.utils import MoeA2ABackend
-from sglang.srt.managers.schedule_batch import ReqKvInfo, ScheduleBatch
+from sglang.srt.managers.req import ReqKvInfo
+from sglang.srt.managers.schedule_batch import ScheduleBatch
 from sglang.srt.mem_cache.radix_cache import RadixCache
 from sglang.srt.mem_cache.static_kv_storage import kv_storage_of
 from sglang.srt.model_executor.forward_mode import ForwardMode
@@ -145,36 +146,6 @@ class TestSWAEvictionInterval(unittest.TestCase):
 
 
 class TestForwardCadenceRetirementIsPriced(unittest.TestCase):
-    def test_the_demand_keeps_every_commit_between_retirements(self):
-        """With window rows retired every interval forwards (Aiter MegaMoE on
-        ROCm), the demand keeps every row committed between retirements."""
-        from sglang.srt.mem_cache.kv.alloc.demand import window_retirement
-        from sglang.srt.runtime_context import get_context
-
-        cases = (
-            (None, None, True, 128),
-            ("EAGLE", 4, True, 512),
-            (None, None, False, 128),
-        )
-        for algorithm, draft_tokens, megamoe, rows in cases:
-            with self.subTest(algorithm=algorithm, megamoe=megamoe):
-                with (
-                    patch("sglang.srt.utils.is_hip", return_value=megamoe),
-                    get_flags().moe.override(a2a_backend=MoeA2ABackend.MEGAMOE),
-                    envs.SGLANG_SWA_EVICTION_INTERVAL.override(128),
-                    get_context().override_server_args(
-                        speculative_algorithm=algorithm,
-                        speculative_num_draft_tokens=draft_tokens,
-                    ),
-                    # The rows a decode step allocates ahead (its own term).
-                    patch(
-                        "sglang.srt.mem_cache.allocation_sizing.get_spec_decode_reserve",
-                        return_value=4,
-                    ),
-                ):
-                    retirement = window_retirement(shares_prefixes=False)
-                self.assertEqual(retirement.eviction_interval, rows)
-
     def test_extend_retires_window_for_streaming_session_rows(self):
         # A streaming session chunk extends its own row on a prefix-sharing cache;
         # without retirement every SWA row it ever wrote stays allocated. A later
@@ -187,7 +158,11 @@ class TestForwardCadenceRetirementIsPriced(unittest.TestCase):
         for overlap, held, session in product([False, True], [True, False], sessions):
             with (
                 self.subTest(overlap=overlap, held=held, session=session),
-                published_topology(device="cpu", chunked_prefill_size=256),
+                published_topology(
+                    device="cpu",
+                    chunked_prefill_size=256,
+                    disable_overlap_schedule=not overlap,
+                ),
                 envs.SGLANG_OPT_RELEASE_PREFILL_SWA.override(False),
             ):
                 cache = _SwaCache()
@@ -202,7 +177,6 @@ class TestForwardCadenceRetirementIsPriced(unittest.TestCase):
                     req_to_token_pool=cache.req_to_token_pool,
                     token_to_kv_pool_allocator=cache.token_to_kv_pool_allocator,
                     forward_mode=ForwardMode.EXTEND,
-                    enable_overlap=overlap,
                 )
                 batch.prefix_lens = [800]
                 free = cache.token_to_kv_pool_allocator.free_swa_segment

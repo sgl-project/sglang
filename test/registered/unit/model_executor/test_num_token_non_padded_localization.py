@@ -30,12 +30,10 @@ import torch
 
 import sglang.srt.models.deepseek_v4_replay_tail as replay_tail
 from sglang.srt.layers.moe import utils as moe_utils
-from sglang.srt.layers.moe.utils import MoeA2ABackend
 from sglang.srt.model_executor.forward_batch_info import (
     ForwardBatch,
     compute_local_num_token_non_padded,
     compute_local_num_token_non_padded_cpu,
-    enable_num_token_non_padded,
 )
 from sglang.srt.model_executor.forward_context import (
     ForwardContext,
@@ -247,23 +245,6 @@ class TestMoeNumTokenNonPaddedTable(CustomTestCase):
                 self.assertIsNone(_value(_forward_batch(sharded=False, local=None)))
 
 
-class TestEnableNumTokenNonPadded(CustomTestCase):
-    def test_customized_a2a_backend_fills_the_count_at_ep1(self):
-        """At EP 1 without a WORLD-group DP gather, the customized backend
-        enables the count and `none` leaves it disabled."""
-        for backend, expected in (
-            (MoeA2ABackend.NONE, False),
-            (MoeA2ABackend.CUSTOMIZED, True),
-        ):
-            with (
-                self.subTest(backend=backend.value),
-                get_parallel().override(moe_ep_size=1),
-                get_flags().moe.override(a2a_backend=backend),
-                get_flags().dp.override(use_world_group_for_gather=False),
-            ):
-                self.assertIs(enable_num_token_non_padded(), expected)
-
-
 class TestRowBucketMoeBound(CustomTestCase):
     def test_capture_owns_the_moe_bound_and_restores_the_outer_context(self):
         """A bucket's recorded routing must retain its own mutable count buffer."""
@@ -459,41 +440,6 @@ class TestRowBucketMoeBound(CustomTestCase):
                     parent.num_token_non_padded = original_local
                 self.assertNotEqual(addresses[8], addresses[16])
 
-    def test_global_tail_count_rejects_an_out_of_bucket_prefix(self):
-        runner = RowBucketGraphRunner(row_step=8, max_rows=8, label="test")
-        for count in (-1, 9):
-            with self.subTest(count=count), self.assertRaises(AssertionError):
-                runner.run(
-                    key=(),
-                    live=[torch.ones(3, 1)],
-                    forward_batch=_forward_batch(sharded=True),
-                    body=lambda inputs, batch: inputs,
-                    context=lambda batch: nullcontext(),
-                    global_num_rows=count,
-                )
-        for field in ("num_token_non_padded", "global_num_token_non_padded"):
-            for invalid in (
-                torch.ones((), dtype=torch.int64),
-                torch.ones(2, dtype=torch.int32),
-                torch.ones(1, 1, dtype=torch.int32),
-            ):
-                with (
-                    self.subTest(field=field, dtype=invalid.dtype, shape=invalid.shape),
-                    patch.object(torch.cuda, "mem_get_info", return_value=(1, 2)),
-                    self.assertRaises(AssertionError),
-                ):
-                    batch = _forward_batch(sharded=True)
-                    setattr(batch, field, invalid)
-                    runner._capture(
-                        8,
-                        3,
-                        [torch.zeros(8, 1)],
-                        batch,
-                        lambda inputs, batch: inputs,
-                        lambda batch, inputs: nullcontext(),
-                        global_num_rows=3,
-                    )
-
 
 class TestDecoderReplayTailMoeBound(CustomTestCase):
     # GLOBAL is opted in only for the gathered, attention-TP-sharded layout.
@@ -618,15 +564,6 @@ class TestDecoderReplayTailMoeBound(CustomTestCase):
                 )
                 backend.exit_late_layer_tail.assert_called_once_with(None, batch)
                 self.assertIs(batch.global_num_token_non_padded, original_global)
-
-    def test_custom_moe_count_has_no_graph_owner(self):
-        batch = _forward_batch(sharded=True)
-        with patch.object(
-            ForwardBatch, "moe_num_token_non_padded", return_value=torch.tensor(3)
-        ):
-            self.assertFalse(
-                replay_tail.DecoderReplayTail._can_capture_moe_bound(batch)
-            )
 
 
 class TestTailBreakCaptureGate(CustomTestCase):

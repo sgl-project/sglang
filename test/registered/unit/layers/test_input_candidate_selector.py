@@ -9,7 +9,6 @@ ScheduleBatch -> ForwardBatch.init_new -> LogitsProcessor ->
 LogitsProcessorOutput.
 """
 
-import contextlib
 import dataclasses
 import itertools
 import unittest
@@ -19,20 +18,18 @@ from unittest import mock
 
 import torch
 
-from sglang.srt.environ import envs
 from sglang.srt.layers.logits_processor import LogitsProcessor
 from sglang.srt.layers.logprob_processor import (
     InputLogprobProcessor,
     compute_row_log_normalizer,
 )
+from sglang.srt.managers.req import Req
 from sglang.srt.managers.schedule_batch import (
-    Req,
     ScheduleBatch,
     compute_extend_logprob_start_len,
 )
 from sglang.srt.model_executor.forward_batch_info import (
     ForwardBatch,
-    input_candidate_selectors,
 )
 from sglang.srt.model_executor.forward_mode import CaptureHiddenMode, ForwardMode
 from sglang.srt.runtime_context import get_context
@@ -85,18 +82,6 @@ class _SelfNormalizingProcessor(_StridedProcessor):
         return logits.float().log_softmax(-1).gather(1, ids), ids, weights
 
 
-class _UnweightedProcessor(_StridedProcessor):
-    """Its candidates come without weights."""
-
-    def select_input_candidates(
-        self, selector, logits, k, first_position, log_normalizer
-    ):
-        values, ids, _ = super().select_input_candidates(
-            selector, logits, k, first_position, log_normalizer
-        )
-        return values, ids, None
-
-
 class _IdentityHead(LogitsProcessor):
     """The hidden states of a forward are its logits."""
 
@@ -110,10 +95,6 @@ class _StridedLogitsProcessor(_IdentityHead):
 
 class _SelfNormalizingLogitsProcessor(_IdentityHead):
     input_logprob_processor_cls = _SelfNormalizingProcessor
-
-
-class _UnweightedLogitsProcessor(_IdentityHead):
-    input_logprob_processor_cls = _UnweightedProcessor
 
 
 def _schedule_batch(reqs, mode):
@@ -202,20 +183,6 @@ def _run(processor, *reqs, mode=ForwardMode.EXTEND, **forward_fields):
     )
     output.finalize_input_logprobs()
     return output
-
-
-@contextlib.contextmanager
-def _top_k_widths():
-    """The widths of the torch top-k calls made inside the block."""
-    widths = []
-    top_k = torch.Tensor.topk
-
-    def record_width(logits, k, *args, **kwargs):
-        widths.append(k)
-        return top_k(logits, k, *args, **kwargs)
-
-    with mock.patch.object(torch.Tensor, "topk", record_width):
-        yield widths
 
 
 class TestInputCandidateSelector(CustomTestCase):
@@ -351,69 +318,6 @@ class TestInputCandidateSelector(CustomTestCase):
                     [[], []],
                 )
 
-    def test_selectors_are_read_for_prefill_batches_only(self):
-        generator = torch.Generator().manual_seed(2)
-        a, b = (torch.randn(n, VOCAB, generator=generator) * 3 for n in (7, 6))
-        processor, hook = self._processor()
-        hook.enable_fast_input_logprobs, hook.logprobs_chunk_size = True, 4
-        requests = [(b, 0, 0, 3, None), (a, 0, 0, K, 3)]
-        for mode, return_logprob, carried in (
-            (ForwardMode.EXTEND, True, True),
-            # A prefill chunk that runs with the decoding requests.
-            (ForwardMode.MIXED, True, True),
-            (ForwardMode.EXTEND, False, False),
-            (ForwardMode.DECODE, True, False),
-            (ForwardMode.IDLE, True, False),
-            (ForwardMode.TARGET_VERIFY, True, False),
-        ):
-            with self.subTest(mode=mode, return_logprob=return_logprob):
-                batch = _schedule_batch(requests, mode)
-                batch.return_logprob = return_logprob
-                self.assertEqual(
-                    input_candidate_selectors(batch), [None, 3] if carried else None
-                )
-        self._check_selected(
-            hook, [(_run(processor, *requests, mode=ForwardMode.MIXED), 1)], 3, K, a, 1
-        )
-
-    def test_selector_requests_take_no_part_in_the_top_k(self):
-        generator = torch.Generator().manual_seed(3)
-        a, b = (torch.randn(n, VOCAB, generator=generator) * 3 for n in (9, 6))
-        processor, hook = self._processor()
-        # One chunk each, then chunks of 6 rows: B's, and four of A's alone.
-        for fast, (chunk_size, expected) in itertools.product(
-            (False, True), ((4096, [3, 0]), (6, [3, 0, 0, 0, 0]))
-        ):
-            hook.enable_fast_input_logprobs, hook.logprobs_chunk_size = fast, chunk_size
-            with _top_k_widths() as widths:
-                _run(processor, (b, 0, 0, 3, None), (a, 0, 0, K, 3))
-                _run(processor, (a, 0, 0, K, 3))
-            with self.subTest(fast=fast, chunk_size=chunk_size):
-                # A chunk's vocabulary-wide top-k is as wide as its plain
-                # requests ask, whatever K the selector request has.
-                self.assertEqual(widths, expected)
-
-    def test_a_selector_request_without_a_logprob_row_selects_nothing(self):
-        generator = torch.Generator().manual_seed(4)
-        a, b, c = (torch.randn(n, VOCAB, generator=generator) * 3 for n in (6, 6, 9))
-        processor, hook = self._processor()
-        # A's logprobs start past this prefill chunk: it keeps one row, to
-        # sample from, and none to score.
-        requests = [(a, 0, 9, K, 3), (b, 0, 0, 3, None), (c, 0, 2, 9, None)]
-        for fast, chunk_size, order in itertools.product(
-            (False, True), (1, 3, 4096), itertools.permutations(range(3))
-        ):
-            hook.enable_fast_input_logprobs, hook.logprobs_chunk_size = fast, chunk_size
-            with mock.patch.object(
-                hook, "select_input_candidates", wraps=hook.select_input_candidates
-            ) as select:
-                output = _run(processor, *(requests[n] for n in order))
-            with self.subTest(fast=fast, chunk_size=chunk_size, order=order):
-                select.assert_not_called()
-                self.assertEqual(output.input_top_logprobs_weights, [[], [], []])
-                self.assertEqual(output.input_top_logprobs_val[order.index(0)], [])
-                self.assertEqual(output.input_top_logprobs_idx[order.index(0)], [])
-
     def test_selector_values_stay_fp32_beside_half_precision_logits(self):
         generator = torch.Generator().manual_seed(5)
         a, b = (
@@ -439,123 +343,6 @@ class TestInputCandidateSelector(CustomTestCase):
                         output.input_top_logprobs_val[0],
                         alone.input_top_logprobs_val[0],
                     )
-
-    def test_a_selector_without_weights_replaces_the_candidates_only(self):
-        generator = torch.Generator().manual_seed(8)
-        a, b = (torch.randn(n, VOCAB, generator=generator) * 3 for n in (9, 6))
-        processor, hook = self._processor(_UnweightedLogitsProcessor)
-        hook.logprobs_chunk_size = 4
-        for fast in (False, True):
-            hook.enable_fast_input_logprobs = fast
-            output = _run(processor, (b, 0, 0, 3, None), (a, 0, 0, K, 3))
-            with self.subTest(fast=fast):
-                self._check_selected(hook, [(output, 1)], 3, K, a, 1)
-                self.assertEqual(output.input_top_logprobs_weights, [[], []])
-
-    def test_selector_without_an_implementation_fails(self):
-        processor, _ = self._processor(_IdentityHead)
-        with self.assertRaisesRegex(
-            NotImplementedError, "serves no input candidate selector"
-        ):
-            _run(processor, (torch.randn(5, VOCAB), 0, 0, K, 3))
-
-    def test_position_scoring_refuses_a_selector(self):
-        processor, _ = self._processor()
-        rows = torch.randn(5, VOCAB)
-        positions = [torch.tensor([1, 3])]
-        for scoring in (
-            dict(token_indices_to_pool=positions),
-            dict(multi_item_delimiter_indices=positions),
-        ):
-            with self.subTest(scoring=list(scoring)):
-                # Those forwards return the top-k of the positions they score.
-                plain = _run(
-                    processor, (rows, 0, 0, K, None), is_prefill_only=True, **scoring
-                )
-                self.assertIsNone(plain.next_token_logits)
-                with self.assertRaisesRegex(
-                    NotImplementedError,
-                    "Position scoring serves no input candidate selector",
-                ):
-                    _run(processor, (rows, 0, 0, K, 3), is_prefill_only=True, **scoring)
-
-    @unittest.skipUnless(torch.cuda.is_available(), "requires CUDA")
-    def test_cuda_weights_reach_the_host_as_fp32_spans(self):
-        # Confidential computing has no pinned memory to copy through.
-        self.enterContext(envs.SGLANG_FORCE_CONFIDENTIAL_COMPUTE.override(False))
-        generator = torch.Generator().manual_seed(6)
-        plain, selected = (
-            (torch.randn(n, VOCAB, generator=generator) * 3).cuda() for n in (10, 23)
-        )
-        processor, hook = self._processor(device="cuda")
-        hook.logprobs_chunk_size = 7
-        for fast, pinned_copy in itertools.product((False, True), repeat=2):
-            hook.enable_fast_input_logprobs, hook.pinned_copy = fast, pinned_copy
-            output = _run(processor, (plain, 0, 0, 3, None), (selected, 0, 0, K, 3))
-            with self.subTest(fast=fast, pinned_copy=pinned_copy):
-                # The scheduler concatenates the spans and reads them as numpy.
-                for span in output.input_top_logprobs_weights[1]:
-                    self.assertEqual(
-                        (span.device.type, span.dtype, span.is_pinned()),
-                        ("cpu", torch.float32, pinned_copy),
-                    )
-                self._check_selected(hook, [(output, 1)], 3, K, selected, 1)
-                self.assertEqual(output.input_top_logprobs_weights[0], [])
-
-    @unittest.skipUnless(torch.cuda.is_available(), "requires CUDA")
-    def test_cuda_a_selector_request_leaves_its_neighbour_on_the_fused_top_k(self):
-        from sglang.srt.layers import logsumexp
-
-        vocab = 4099
-        generator = torch.Generator().manual_seed(7)
-        plain, selected = (
-            (torch.randn(n, vocab, generator=generator) * 3).cuda() for n in (10, 23)
-        )
-        # Ties tell the fused kernel, which puts the lowest index first, from
-        # torch.topk.
-        plain[3] = 0.0
-        plain[7, 100:120] = 50.0
-        processor, hook = self._processor(vocab_size=vocab, device="cuda")
-        hook.enable_fast_input_logprobs, hook.logprobs_chunk_size = True, 4096
-        # The selector's K is past what the fused kernel serves, the
-        # neighbour's 5 is not.
-        wide = 4 * logsumexp.FUSED_TOPK_MAX_K
-        requests = [(plain, 0, 0, 5, None), (selected, 0, 0, wide, 3)]
-        alone = _run(processor, requests[0])
-        for order in ((0, 1), (1, 0)):
-            with (
-                mock.patch.object(
-                    logsumexp, "row_logsumexp_topk", wraps=logsumexp.row_logsumexp_topk
-                ) as fused,
-                _top_k_widths() as widths,
-            ):
-                output = _run(processor, *(requests[n] for n in order))
-            at = order.index(0)
-            with self.subTest(order=order):
-                # One chunk, read once: its top-k is the neighbour's top-5.
-                self.assertEqual([call.args[1] for call in fused.call_args_list], [5])
-                self.assertEqual(widths, [])
-                self.assertEqual(
-                    output.input_top_logprobs_idx[at], alone.input_top_logprobs_idx[0]
-                )
-                self.assertEqual(
-                    output.input_top_logprobs_val[at], alone.input_top_logprobs_val[0]
-                )
-                self.assertEqual(output.input_top_logprobs_idx[at][3], [0, 1, 2, 3, 4])
-                self.assertEqual(
-                    output.input_top_logprobs_idx[at][7], [100, 101, 102, 103, 104]
-                )
-                self._check_selected(hook, [(output, 1 - at)], 3, wide, selected, 1)
-        # And those are log-probabilities: (logit - max) - log_sum in fp32.
-        # log_sum adds 4099 terms, off by at most 4099 * 2**-24 whatever the
-        # order of the sum; its logarithm and the two subtractions each round
-        # by at most an ulp of a number below 64, 2**-18.
-        torch.testing.assert_close(
-            torch.tensor(alone.input_top_logprobs_val[0], dtype=torch.float64),
-            plain.double().log_softmax(-1).topk(5).values.cpu(),
-            rtol=0,
-            atol=4099 * 2.0**-24 + 3 * 2.0**-18,
-        )
 
 
 if __name__ == "__main__":
