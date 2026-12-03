@@ -253,6 +253,10 @@ from sglang.srt.state_capturer.routed_experts import (
     get_global_experts_capturer,
     set_global_experts_capturer,
 )
+from sglang.srt.state_capturer.routed_experts_forcing import (
+    RoutedExpertsForcing,
+    set_global_routed_experts_forcing,
+)
 from sglang.srt.state_capturer.routed_experts_replay_forward import (
     RoutedExpertsReplay,
     routed_experts_replay_context,
@@ -1106,6 +1110,7 @@ class ModelRunner:
             self.init_routed_experts_capturer()
         self.maybe_init_routed_experts_replay()
         self.init_indexer_capturer()
+        self.maybe_init_routed_experts_forcing()
 
         self.graph_shared_output = None
         # Set once real decode CUDA graphs are captured (makes on-flip role-switch
@@ -1356,6 +1361,18 @@ class ModelRunner:
             return
         get_resources().routed_experts_replay = RoutedExpertsReplay.create(
             model=self.model, capturer=get_global_experts_capturer()
+        )
+
+    def maybe_init_routed_experts_forcing(self):
+        if (
+            not get_exec().features.enable_routed_experts_forcing
+            or self.is_draft_worker
+        ):
+            return
+        set_global_routed_experts_forcing(
+            RoutedExpertsForcing.create(
+                host_cache=get_global_experts_capturer().host_cache
+            )
         )
 
     def init_indexer_capturer(self):

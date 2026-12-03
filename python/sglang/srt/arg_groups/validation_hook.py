@@ -263,6 +263,24 @@ def check_replay_routed_experts_on_retraction(server_args: Any) -> None:
         raise ValueError(f"{name} is not supported with " + "; ".join(conflicts))
 
 
+def check_routed_experts_forcing_server_args(server_args: Any) -> None:
+    """Reject server options --enable-routed-experts-forcing does not support."""
+    cfg = resolving_view(server_args)
+    if not cfg.enable_routed_experts_forcing:
+        return
+    name = "--enable-routed-experts-forcing"
+    if not cfg.enable_replay_routed_experts_on_retraction:
+        # The same gates replay a session's rows, with the same limits.
+        raise ValueError(
+            f"{name} requires --enable-replay-routed-experts-on-retraction"
+        )
+    if cfg.enable_return_indexer_topk:
+        raise ValueError(
+            f"{name} is not supported with --enable-return-indexer-topk "
+            "(indexers are not forced)"
+        )
+
+
 def validate_response_store(server_args: Any) -> None:
     cfg = resolving_view(server_args)
     if cfg.enable_response_store and cfg.disaggregation_mode != "null":
@@ -597,6 +615,8 @@ def check_server_args(server_args: Any):
         )
 
     check_watermark_server_args(server_args)
+
+    check_routed_experts_forcing_server_args(server_args)
 
     check_load_publish_args(server_args)
     warn_multi_node_kv_events(server_args)

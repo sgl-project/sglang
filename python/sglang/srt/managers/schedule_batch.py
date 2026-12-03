@@ -13,6 +13,9 @@ from sglang.srt.runtime_context import (
     mamba_track_grid,
 )
 from sglang.srt.state_capturer import routed_experts_replay
+from sglang.srt.state_capturer.routed_experts_forcing import (
+    get_global_routed_experts_forcing,
+)
 from sglang.srt.state_capturer.routed_experts_replay_forward import ReplayBatch
 from sglang.srt.utils.common import ceil_align, flatten_arrays_to_pinned_cpu
 from sglang.srt.utils.device import async_h2d, is_pin_memory_available
@@ -171,6 +174,7 @@ if TYPE_CHECKING:
     from sglang.srt.sampling.custom_logit_processor import PageGuardState
     from sglang.srt.session.session_controller import Session
     from sglang.srt.speculative.spec_info import SpecInput, SpeculativeAlgorithm
+    from sglang.srt.state_capturer.routed_experts_forcing import ForcingState
 
 logger = logging.getLogger(__name__)
 
@@ -735,6 +739,8 @@ class Req(ReqDllmMixin):
         self.indexer_topk: Optional[torch.Tensor] = (
             None  # cpu tensor: shape (seqlen, num_indexer_layers, index_topk)
         )
+        # Set for a request with a routed_experts_session_key; kept across retracts.
+        self.routed_experts_forcing_state: Optional[ForcingState] = None
         # Customized info
         self.customized_info: Optional[Dict[str, List[Any]]] = None
 
@@ -2589,6 +2595,10 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
         self.routed_experts_replay_batch = routed_experts_replay.build_extend_replay(
             reqs=reqs, prefix_lens=prefix_lens, extend_lens=extend_lens
         )
+        if (forcing := get_global_routed_experts_forcing()) is not None:
+            forcing.count_extend(
+                reqs=reqs, prefix_lens=prefix_lens, extend_lens=extend_lens
+            )
         for mm_input in multimodal_inputs:
             if mm_input is None:
                 continue

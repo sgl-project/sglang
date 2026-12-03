@@ -178,6 +178,10 @@ class PinnableHostCache(BaseHostCache):
         self.num_pinned_rows += num_newly_pinned
         return row_ids
 
+    def pin_rows(self, row_ids: torch.Tensor) -> None:
+        """Add a pin on each of the distinct, already pinned `row_ids`; `unpin` undoes it."""
+        self._pins[row_ids] += 1
+
     def unpin(self, row_ids: torch.Tensor) -> None:
         """Undo one `pin` that returned the distinct `row_ids`."""
         self._pins[row_ids] -= 1

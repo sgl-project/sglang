@@ -413,6 +413,10 @@ from sglang.srt.speculative.spec_sampling_mask import (
 from sglang.srt.speculative.uno_validation import validate_uno_request
 from sglang.srt.state_capturer.indexer_topk import destroy_global_indexer_capturer
 from sglang.srt.state_capturer.routed_experts import destroy_global_experts_capturer
+from sglang.srt.state_capturer.routed_experts_forcing import (
+    admit_forcing_request,
+    get_global_routed_experts_forcing,
+)
 from sglang.srt.utils import (
     DynamicGradMode,
     configure_gc_logging,
@@ -2102,6 +2106,8 @@ class Scheduler(
             "max_req_input_len": self.max_req_input_len,
             "startup_time": self.startup_time,
         }
+        if (forcing := get_global_routed_experts_forcing()) is not None:
+            result_dict["routed_experts_forcing"] = forcing.capability()
 
         if self.rust_server is not None:
             # The main process waits for this process's crash dump.
@@ -3746,6 +3752,14 @@ class Scheduler(
                 self._add_request_to_queue(req)
                 return
 
+        if recv_req.routed_experts_session_key is not None:
+            error_msg = admit_forcing_request(
+                req, key=recv_req.routed_experts_session_key
+            )
+            if error_msg is not None:
+                self._abort_unadmitted_request(req, error_msg)
+                return
+
         self._bind_pp_arrival_prefetch(req, recv_req)
 
         # Expected here too: the grammar queue holds it before it is queued.
@@ -3947,6 +3961,13 @@ class Scheduler(
         """Return a validation error as a 400 without running the model."""
         logger.error(f"{error_msg}, {req.rid=}")
         prepare_abort(req, error_msg, status_code=HTTPStatus.BAD_REQUEST)
+        self.request_retirer.retire_unadmitted(req)
+
+    def _abort_unadmitted_request(self, req: Req, error_msg: str) -> None:
+        """Finish a request before it is queued, without running the model: a
+        graceful abort that returns finish_reason "abort" and the request's
+        meta_info, not an HTTP error."""
+        prepare_abort(req, error_msg, status_code=None)
         self.request_retirer.retire_unadmitted(req)
 
     def _set_or_validate_priority(self, req: Req) -> bool:

@@ -146,10 +146,15 @@ class RoutedExpertsCapturer(BaseTopkCapturer):
             allocate_device_cache=is_scheduler_io_rank() or self.is_pipelined,
             host_dtype=self.host_dtype,
             # A retraction pins at most the rows of the requests then running, which
-            # the KV pool bounds.
+            # the KV pool bounds; forcing also pins the rows its sessions hold.
             num_spare_host_rows=(
                 num_tokens
                 if get_exec().features.enable_replay_routed_experts_on_retraction
+                else 0
+            )
+            + (
+                get_exec().features.routed_experts_forcing_max_tokens
+                if get_exec().features.enable_routed_experts_forcing
                 else 0
             ),
         )
