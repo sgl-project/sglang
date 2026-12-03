@@ -508,6 +508,10 @@ class DraftBlockProposer:
     def noise(self) -> DraftNoise:
         return self._noise
 
+    @property
+    def base_logits_layout(self):
+        return self._base_logits_layout
+
     def attach_draft_sampler(self, draft_sampler) -> None:
         self._draft_sampler = draft_sampler
 

@@ -50,7 +50,7 @@ from sglang.srt.hf_transformers import (
     get_hf_text_config,
 )
 from sglang.srt.hf_transformers.config import POINTER_ADAPTER_BASES
-from sglang.srt.runtime_context import get_model, get_platform
+from sglang.srt.runtime_context import get_context, get_model, get_platform
 from sglang.srt.server_args import ServerArgs
 from sglang.srt.utils import is_gfx95_supported, is_hip, is_npu, retry
 from sglang.srt.utils.runai_utils import ObjectStorageModel, is_runai_obj_uri
@@ -765,10 +765,12 @@ class ModelConfig:
             )
 
             config_reader = load_dspark_hf_config
-            config_kwargs.update(
-                target_model_path=get_model().model_path,
-                target_revision=get_model().revision,
-            )
+            if get_context().is_config_namespace_published("model"):
+                model_cfg = get_model()
+                config_kwargs.update(
+                    target_model_path=model_cfg.model_path,
+                    target_revision=model_cfg.revision,
+                )
         self.hf_config = copy.deepcopy(
             config_reader(
                 self.model_path,

@@ -811,6 +811,7 @@ class DSparkWorkerV2(BaseSpecWorker):
                 else None
             ),
             acceptance_estimator=self._acceptance_estimator,
+            base_logits_layout=self._proposer.base_logits_layout,
         )
 
     def clear_cache_pool(self):

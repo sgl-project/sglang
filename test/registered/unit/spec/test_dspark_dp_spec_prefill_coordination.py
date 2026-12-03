@@ -4,10 +4,14 @@ from unittest.mock import Mock, patch
 
 import torch
 
-from sglang.srt.configs.draft_parallel import DraftParallelSpec, DraftTPExecution
+from sglang.srt.configs.draft_parallel import (
+    DraftParallelLayout,
+    DraftParallelSpec,
+    DraftTPExecution,
+)
 from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.models.deepseek_v4_dspark import DSparkAttention
-from sglang.srt.runtime_context import get_parallel, override_platform
+from sglang.srt.runtime_context import get_parallel, override_platform, reset_context
 from sglang.srt.speculative.dp_spec_prefill_coordination import (
     DPSpecPrefillCoordinationPlan,
 )
@@ -160,6 +164,58 @@ class TestDSparkDPDraftContracts(CustomTestCase):
         _, k_nope, k_rope = pool.set_mla_kv_buffer.call_args.args[1:]
         self.assertEqual(k_nope.shape, (2, 1, 2))
         self.assertEqual(k_rope.shape, (2, 1, 1))
+
+    def test_draft_sampler_markov_block_runs_without_published_parallel_context(self):
+        from contextlib import contextmanager
+
+        from sglang.srt.speculative.dspark_components import (
+            dspark_draft_sampler as sampler_mod,
+        )
+
+        reset_context()
+        expected = torch.tensor([[3, 4]], dtype=torch.int64)
+        sampler = sampler_mod.DsparkDraftSampler.__new__(sampler_mod.DsparkDraftSampler)
+        sampler.model = SimpleNamespace(
+            compute_base_logits=lambda hidden: (torch.zeros(2, 5), hidden)
+        )
+        sampler.gamma = 2
+        sampler._markov_walker = None
+        sampler.markov_head = None
+        sampler.params = SimpleNamespace(step_temperatures=torch.zeros(1))
+        sampler._noise = None
+        sampler._tp_sync = None
+        sampler.greedy_draft = True
+        sampler.sharded_accept = False
+        sampler.out = torch.zeros(2, dtype=torch.int64)
+        sampler._base_logits_layout = None
+
+        hidden = torch.zeros(2, 4)
+        sample_hidden = torch.zeros(1, 2, 4)
+        anchor = torch.zeros(1, dtype=torch.int64)
+        with patch.object(
+            sampler_mod, "draft_markov_block", return_value=(expected, None)
+        ):
+            tokens, _ = sampler._markov_block(hidden, sample_hidden, anchor, 1)
+        self.assertTrue(torch.equal(tokens, expected))
+        self.assertTrue(torch.equal(sampler.out, expected.reshape(-1)))
+
+        entered = []
+        layout = DraftParallelLayout(tp_group=object(), attn_tp_size=2)
+        sampler._base_logits_layout = layout
+
+        @contextmanager
+        def _record_context(arg):
+            entered.append(arg)
+            yield
+
+        with (
+            patch.object(sampler_mod, "draft_tp_context", side_effect=_record_context),
+            patch.object(
+                sampler_mod, "draft_markov_block", return_value=(expected, None)
+            ),
+        ):
+            sampler._markov_block(hidden, sample_hidden, anchor, 1)
+        self.assertEqual(entered, [layout])
 
 
 if __name__ == "__main__":

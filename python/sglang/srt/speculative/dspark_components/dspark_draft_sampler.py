@@ -8,15 +8,13 @@ from typing import TYPE_CHECKING, Optional
 import torch
 
 from sglang.kernels.ops.speculative.dspark.markov_walk import MAX_BS, MarkovWalker
-from sglang.srt.configs.draft_parallel import DraftParallelSpec, DraftTPExecution
+from sglang.srt.configs.draft_parallel import DraftParallelLayout
 from sglang.srt.environ import envs
 from sglang.srt.kernel_plugins.nvidia.binding import megakernel_draft_sampler
 from sglang.srt.kernel_plugins.nvidia.dspark_binding import (
     bind_dspark_draft_strategy,
 )
 from sglang.srt.layers.vocab_parallel_embedding import VocabParallelEmbedding
-from sglang.srt.runtime_context import get_parallel
-from sglang.srt.speculative.draft_parallel import resolve_draft_parallel_layout
 from sglang.srt.speculative.dspark_components.dspark_block_accept_estimator import (
     block_accept_estimate_enabled,
 )
@@ -64,8 +62,10 @@ class DsparkDraftSampler:
         out=None,
         acceptance_estimator: Optional[OnlineAcceptanceEstimator] = None,
         markov_walker: Optional[MarkovWalker] = None,
+        base_logits_layout: Optional[DraftParallelLayout] = None,
     ):
         self.model = model
+        self._base_logits_layout = base_logits_layout
         self.markov_head = model.markov_head
         self.gamma = int(gamma)
         self.sample_from_anchor = bool(model.sample_from_anchor)
@@ -234,17 +234,13 @@ class DsparkDraftSampler:
             )
 
     def _markov_block(self, model_hidden, sample_hidden, anchor, bs: int):
-        # A TARGET_LAYOUT draft keeps global MoE participation, but its DP
-        # LM-head gather must stay within attention TP. Resolving at the call
-        # site also leaves an already narrowed dense draft's scope unchanged.
-        logits_layout = resolve_draft_parallel_layout(
-            DraftParallelSpec(tp_execution=DraftTPExecution.SINGLE_GROUP)
-        )
+        # A TARGET_LAYOUT draft keeps global MoE participation, while its DP
+        # LM-head gather stays within attention TP via the layout resolved once
+        # in target scope. Standalone callers leave base_logits_layout as None.
         logits_context = (
             nullcontext()
-            if logits_layout.tp_group is None
-            or logits_layout.tp_group is get_parallel().tp_group
-            else draft_tp_context(logits_layout)
+            if self._base_logits_layout is None
+            else draft_tp_context(self._base_logits_layout)
         )
         with logits_context:
             base_logits, confidence_features = self.model.compute_base_logits(
@@ -303,6 +299,7 @@ def maybe_build_draft_sampler(
     sharded_accept: bool = False,
     out=None,
     acceptance_estimator: Optional[OnlineAcceptanceEstimator] = None,
+    base_logits_layout: Optional[DraftParallelLayout] = None,
 ) -> Optional[DsparkDraftSampler]:
     """Build the graph-folded draft sampler, or None (reason logged) when the
     proposal must stay eager."""
@@ -341,6 +338,7 @@ def maybe_build_draft_sampler(
         out=out,
         acceptance_estimator=acceptance_estimator,
         markov_walker=markov_walker,
+        base_logits_layout=base_logits_layout,
     )
     if tp_rank == 0:
         logger.info(
