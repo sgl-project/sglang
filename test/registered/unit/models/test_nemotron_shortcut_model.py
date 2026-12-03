@@ -32,10 +32,14 @@ from sglang.srt.layers.attention.linear.gdp_backend import (  # noqa: E402
 from sglang.srt.layers.moe.utils import MoeA2ABackend  # noqa: E402
 from sglang.srt.models.nemotron_shortcut import (  # noqa: E402
     NemotronShortcutGDPMixer,
+    NemotronShortcutWideResidualConnection,
     _check_parallel_layout,
     _fp8_linear_scale_name,
     gdp_in_proj_blocks,
     shard_gdp_rows,
+)
+from sglang.srt.models.nemotron_shortcut_mtp import (  # noqa: E402
+    NemotronShortcutMTPLayer,
 )
 from sglang.srt.multimodal.processors.nemotron_shortcut import (  # noqa: E402
     NemotronShortcutMMProcessor,
@@ -235,15 +239,21 @@ class TestGDPHeadSharding(CustomTestCase):
 
 def _parallel(**overrides):
     fields = dict(
-        tp_size=4, attn_tp_size=4, attn_dcp_size=1, moe_dp_size=1, moe_ep_size=1
+        tp_size=4,
+        attn_tp_size=4,
+        attn_cp_size=1,
+        attn_dcp_size=1,
+        moe_dp_size=1,
+        moe_ep_size=1,
     )
     fields.update(overrides)
     return SimpleNamespace(**fields)
 
 
 class TestParallelLayout(CustomTestCase):
-    """Every rank must run its experts on every token: the routed partial sums
-    are added by one all-reduce over the TP group."""
+    """Every rank must run its experts on every token (gathered across
+    attention-DP ranks): the routed partial sums are added by one all-reduce
+    over the TP group."""
 
     def _check(self, parallel, a2a=MoeA2ABackend.NONE):
         with (
@@ -252,14 +262,16 @@ class TestParallelLayout(CustomTestCase):
         ):
             _check_parallel_layout()
 
-    def test_tensor_and_expert_parallel_are_accepted(self):
+    def test_tensor_expert_and_attention_dp_are_accepted(self):
         self._check(_parallel())
         self._check(_parallel(moe_ep_size=4))
         self._check(_parallel(moe_ep_size=2))
+        self._check(_parallel(attn_tp_size=2))
+        self._check(_parallel(attn_tp_size=1, moe_ep_size=4))
 
     def test_other_layouts_are_rejected(self):
         for parallel, a2a in (
-            (_parallel(attn_tp_size=2), MoeA2ABackend.NONE),
+            (_parallel(attn_tp_size=2, attn_cp_size=2), MoeA2ABackend.NONE),
             (_parallel(attn_dcp_size=2), MoeA2ABackend.NONE),
             (_parallel(moe_dp_size=2), MoeA2ABackend.NONE),
             (_parallel(moe_ep_size=4), MoeA2ABackend.DEEPEP),
@@ -267,6 +279,45 @@ class TestParallelLayout(CustomTestCase):
             with self.subTest(parallel=parallel, a2a=a2a):
                 with self.assertRaises(NotImplementedError):
                     self._check(parallel, a2a)
+
+
+class TestIdleRank(CustomTestCase):
+    def test_wide_residual_takes_zero_rows(self):
+        # An idle attention-DP rank runs the layers on zero tokens to join the
+        # MoE gather; reshaping its streams must not infer a dimension.
+        config = SimpleNamespace(
+            wide_residual_num_streams=3, wide_residual_retention_max_forget=0.5
+        )
+        connection = NemotronShortcutWideResidualConnection(config)
+        for param in connection.parameters():
+            torch.nn.init.zeros_(param)
+        streams = torch.zeros(0, 3 * 8)
+        self.assertEqual(connection.read(streams).shape, (0, 8))
+        update = torch.zeros(0, 8)
+        self.assertEqual(connection.write(streams, update).shape, (0, 24))
+
+    def test_draft_block_runs_on_zero_rows(self):
+        # The idle rank's draft forward must reach the MoE gather the busy rank waits on.
+        block_inputs = []
+
+        def block(x, forward_batch):
+            block_inputs.append(x)
+            return x
+
+        def eh_proj(_):
+            raise AssertionError("an idle rank has nothing to project")
+
+        layer = SimpleNamespace(
+            eh_proj=eh_proj, block=block, final_layernorm=lambda x: x
+        )
+        out = NemotronShortcutMTPLayer.forward(
+            layer,
+            input_embeds=torch.zeros(0, 8),
+            hidden_states=None,
+            forward_batch=None,
+        )
+        self.assertEqual(len(block_inputs), 1)
+        self.assertEqual(out.shape, (0, 8))
 
 
 class TestDecayClamp(CustomTestCase):

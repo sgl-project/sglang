@@ -14,7 +14,8 @@
 
 Tensor parallel shards GDP and attention by head and the experts by intermediate
 size, or by expert under --ep-size; the SDSA indexer, the MoE router and latent
-projections are replicated.
+projections are replicated. Under attention DP, GDP, attention and the dense MLPs
+shard over the attention-TP group, and the MoE gathers every DP rank's tokens.
 """
 
 from __future__ import annotations
@@ -39,6 +40,13 @@ from sglang.srt.configs.nemotron_shortcut import (
     gdp_value_dim,
 )
 from sglang.srt.distributed import tensor_model_parallel_all_reduce
+from sglang.srt.layers.dp_attention import (
+    dp_gather_replicate,
+    dp_scatter,
+    get_global_dp_buffer,
+    get_local_dp_buffer,
+    is_dp_attention_enabled,
+)
 from sglang.srt.layers.layernorm import RMSNorm
 from sglang.srt.layers.linear import (
     ColumnParallelLinear,
@@ -90,7 +98,8 @@ def clamped_relu2(x: torch.Tensor, clamp_value: float) -> torch.Tensor:
 
 
 def _split_streams(streams: torch.Tensor, num_streams: int) -> torch.Tensor:
-    return streams.view(streams.shape[0], num_streams, -1)
+    # Explicit width: an idle attention-DP rank passes zero rows.
+    return streams.view(streams.shape[0], num_streams, streams.shape[1] // num_streams)
 
 
 class NemotronShortcutWideResidualRead(nn.Module):
@@ -151,6 +160,7 @@ class NemotronShortcutMLP(nn.Module):
         intermediate_size: int,
         quant_config: Optional[QuantizationConfig],
         prefix: str,
+        parallel_group: Optional[str] = None,
     ):
         super().__init__()
         self.clamp_value = config.activation_clamp_value
@@ -159,6 +169,7 @@ class NemotronShortcutMLP(nn.Module):
             output_size=intermediate_size,
             bias=False,
             quant_config=quant_config,
+            parallel_group=parallel_group,
             prefix=add_prefix("up_proj", prefix),
         )
         self.down_proj = RowParallelLinear(
@@ -166,6 +177,10 @@ class NemotronShortcutMLP(nn.Module):
             output_size=config.hidden_size,
             bias=False,
             quant_config=quant_config,
+            parallel_group=parallel_group,
+            use_dp_attention_reduce=(
+                parallel_group == "attn_tp" and is_dp_attention_enabled()
+            ),
             prefix=add_prefix("down_proj", prefix),
         )
 
@@ -193,7 +208,7 @@ class NemotronShortcutGDPMixer(nn.Module):
     ):
         super().__init__()
         n = config.gdp_num_householder
-        tp_size = get_parallel().tp_size
+        tp_size = get_parallel().attn_tp_size
         # This rank's heads; every per-head block of in_proj and conv1d is
         # sharded on its own (gdp_in_proj_blocks).
         self.num_heads = config.gdp_num_heads // tp_size
@@ -212,6 +227,7 @@ class NemotronShortcutGDPMixer(nn.Module):
             output_size=sum(rows for rows, _ in gdp_in_proj_blocks(config)),
             bias=False,
             quant_config=quant_config,
+            parallel_group="attn_tp",
             prefix=add_prefix("in_proj", prefix),
         )
         self.conv1d = _Conv1dWeight(self.conv_dim, config.gdp_conv_kernel)
@@ -230,6 +246,8 @@ class NemotronShortcutGDPMixer(nn.Module):
             output_size=config.hidden_size,
             bias=False,
             quant_config=quant_config,
+            parallel_group="attn_tp",
+            use_dp_attention_reduce=is_dp_attention_enabled(),
             prefix=add_prefix("out_proj", prefix),
         )
         self.attn = RadixLinearAttention(
@@ -312,7 +330,7 @@ class NemotronShortcutAttention(nn.Module):
         use_sdsa: bool = True,
     ):
         super().__init__()
-        tp_size = get_parallel().tp_size
+        tp_size = get_parallel().attn_tp_size
         self.head_dim = config.head_dim
         # This rank's query heads; the one KV head is replicated.
         self.num_heads = config.num_attention_heads // tp_size
@@ -326,6 +344,7 @@ class NemotronShortcutAttention(nn.Module):
             config.num_key_value_heads,
             bias=False,
             quant_config=quant_config,
+            parallel_group="attn_tp",
             prefix=add_prefix("qkv_proj", prefix),
         )
         self.o_proj = RowParallelLinear(
@@ -333,6 +352,8 @@ class NemotronShortcutAttention(nn.Module):
             output_size=config.hidden_size,
             bias=False,
             quant_config=quant_config,
+            parallel_group="attn_tp",
+            use_dp_attention_reduce=is_dp_attention_enabled(),
             prefix=add_prefix("o_proj", prefix),
         )
         # SDSA: the indexer's one-head query/key pick each query's top-k keys
@@ -504,8 +525,31 @@ class NemotronShortcutMoE(nn.Module):
         )
         # Each rank's experts give a partial latent sum, reduced before fc2_norm.
         self.reduce_routed = get_parallel().tp_size > 1
+        # The experts and shared expert span the whole TP group, so under
+        # attention DP every DP rank's tokens are gathered around them.
+        self.gather_tokens = get_parallel().attn_dp_size > 1
 
     def forward(
+        self,
+        routed_input: torch.Tensor,
+        shared_input: torch.Tensor,
+        forward_batch: ForwardBatch,
+    ) -> torch.Tensor:
+        if not self.gather_tokens:
+            return self._forward(routed_input, shared_input)
+        same_input = shared_input is routed_input
+        routed_input = _gather_dp_tokens(routed_input, forward_batch)
+        shared_input = (
+            routed_input
+            if same_input
+            else _gather_dp_tokens(shared_input, forward_batch)
+        )
+        out = self._forward(routed_input, shared_input)
+        local = get_local_dp_buffer(get_parallel().tp_group)
+        dp_scatter(local_tokens=local, global_tokens=out, forward_batch=forward_batch)
+        return local
+
+    def _forward(
         self, routed_input: torch.Tensor, shared_input: torch.Tensor
     ) -> torch.Tensor:
         # Megatron routes in FP32; BF16 operands with FP32 accumulation match it.
@@ -519,6 +563,18 @@ class NemotronShortcutMoE(nn.Module):
             routed = tensor_model_parallel_all_reduce(routed)
         out, _ = self.fc2_latent_proj(self.fc2_norm(routed))
         return out + self.shared_experts(shared_input)
+
+
+def _gather_dp_tokens(
+    local_tokens: torch.Tensor, forward_batch: ForwardBatch
+) -> torch.Tensor:
+    global_tokens = get_global_dp_buffer(get_parallel().tp_group)
+    dp_gather_replicate(
+        global_tokens=global_tokens,
+        local_tokens=local_tokens,
+        forward_batch=forward_batch,
+    )
+    return global_tokens
 
 
 # ---------------------------------------------------------------------------
@@ -545,11 +601,13 @@ class NemotronShortcutSingleBranchLayer(nn.Module):
         self.residual_connection = NemotronShortcutWideResidualConnection(config)
         self.is_mlp = layer_type == "mlp"
         if self.is_mlp:
+            # Local tokens: no DP gather, so the MLP shards over attention TP.
             self.mlp = NemotronShortcutMLP(
                 config,
                 intermediate_size=config.intermediate_size,
                 quant_config=quant_config,
                 prefix=add_prefix("mlp", prefix),
+                parallel_group="attn_tp",
             )
         else:
             self.mixer = NemotronShortcutGDPMixer(
@@ -559,6 +617,8 @@ class NemotronShortcutSingleBranchLayer(nn.Module):
     def forward(
         self, streams: torch.Tensor, forward_batch: ForwardBatch
     ) -> torch.Tensor:
+        if forward_batch.forward_mode.is_idle():
+            return streams
         branch_input = self.input_layernorm(self.residual_connection.read(streams))
         if self.is_mlp:
             update = self.mlp(branch_input)
@@ -598,13 +658,15 @@ class ShortcutMoELayer(nn.Module):
         routed_input = self.shortcut_input_layernorm(self.shortcut_read(streams))
         mixer_input = self.input_layernorm(self.mixer_residual_connection.read(streams))
         mixer = self.mixer if self.uses_gdp else self.self_attn
-        streams = self.mixer_residual_connection.write(
-            streams, mixer(mixer_input, forward_batch)
-        )
+        # An idle attention-DP rank has no tokens, but joins the MoE gather.
+        if not forward_batch.forward_mode.is_idle():
+            streams = self.mixer_residual_connection.write(
+                streams, mixer(mixer_input, forward_batch)
+            )
         shared_input = self.pre_moe_layernorm(
             self.moe_residual_connection.read(streams)
         )
-        update = self.moe(routed_input, shared_input)
+        update = self.moe(routed_input, shared_input, forward_batch)
         return self.moe_residual_connection.write(streams, update)
 
 
@@ -630,11 +692,12 @@ class NemotronShortcutMoEAttentionLayer(nn.Module):
     def forward(
         self, hidden_states: torch.Tensor, forward_batch: ForwardBatch
     ) -> torch.Tensor:
-        hidden_states = hidden_states + self.self_attn(
-            self.input_layernorm(hidden_states), forward_batch
-        )
+        if not forward_batch.forward_mode.is_idle():
+            hidden_states = hidden_states + self.self_attn(
+                self.input_layernorm(hidden_states), forward_batch
+            )
         moe_input = self.pre_moe_layernorm(hidden_states)
-        return hidden_states + self.moe(moe_input, moe_input)
+        return hidden_states + self.moe(moe_input, moe_input, forward_batch)
 
 
 class NemotronShortcutTextModel(nn.Module):
@@ -650,6 +713,7 @@ class NemotronShortcutTextModel(nn.Module):
         self.embed_tokens = VocabParallelEmbedding(
             config.vocab_size,
             config.hidden_size,
+            use_attn_tp_group=is_dp_attention_enabled(),
             prefix=add_prefix("embed_tokens", prefix),
         )
         layers = []
@@ -738,6 +802,7 @@ class NemotronShortcutForConditionalGeneration(nn.Module):
             text_config.vocab_size,
             text_config.hidden_size,
             quant_config=quant_config,
+            use_attn_tp_group=get_parallel().enable_dp_lm_head,
             prefix=add_prefix("lm_head", prefix),
         )
         self.logits_processor = LogitsProcessor(text_config)
@@ -844,13 +909,14 @@ _FUSED_EXPERT_TENSORS = {
 
 
 def _check_parallel_layout() -> None:
-    """Attention is tensor parallel. The experts shard by intermediate size and,
-    with --ep-size, by expert, but every rank runs its experts on every token:
-    the routed partial sums then add up in one all-reduce over the TP group."""
+    """Attention is tensor parallel, optionally with attention DP. The experts
+    shard by intermediate size and, with --ep-size, by expert, but every rank
+    runs its experts on every token (gathered across attention-DP ranks): the
+    routed partial sums then add up in one all-reduce over the TP group."""
     parallel = get_parallel()
     unsupported = []
-    if parallel.attn_tp_size != parallel.tp_size:
-        unsupported.append("DP or context-parallel attention")
+    if parallel.attn_cp_size != 1:
+        unsupported.append("context-parallel attention")
     if parallel.attn_dcp_size != 1:
         unsupported.append("decode context parallel")
     if parallel.moe_dp_size != 1:
@@ -879,7 +945,7 @@ def gdp_head_sharded_params(
     """GDP parameters loaded through shard_gdp_rows under TP, with their
     full-size row blocks: in_proj and the block scales that follow its rows,
     conv1d, and the per-head A_log, dt_bias and gated-norm weight."""
-    if get_parallel().tp_size == 1:
+    if get_parallel().attn_tp_size == 1:
         return {}
     in_proj_blocks = gdp_in_proj_blocks(config)
     heads = [(config.gdp_num_heads, 1)]
@@ -961,8 +1027,8 @@ def load_nemotron_shortcut_weight(
             shard_gdp_rows(
                 loaded_weight,
                 head_sharded[name],
-                rank=get_parallel().tp_rank,
-                size=get_parallel().tp_size,
+                rank=get_parallel().attn_tp_rank,
+                size=get_parallel().attn_tp_size,
             ).view(param.shape)
         )
         loaded.add(name)
