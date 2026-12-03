@@ -227,24 +227,28 @@ needs no `parser` feature. `tests/reasoning_parity.rs` and the test in
 `tool_call/models/<model>.rs` and its names in that `models/mod.rs`. A detector
 that overrides the base splitting, as Kimi-K3's does, is its own `ThinkConfig`
 variant. Tool detectors get the request's tools: Qwen3-Coder's types argument
-values by their schemas. Kimi-K3's tool-call structural tags, for `auto`, for a
-`required` or named `tool_choice` over non-strict tools, and for `none` over
-declared tools, are in `openai/kimi_k3_tag.rs`, built from the xgrammar
-formats in `openai/structural_tag.rs`, which dumps each as the xgrammar pinned
-in `python/pyproject.toml` does;
-`tests/fixtures/openai_parity/kimi-k3.json` checks them byte for byte.
+values by their schemas. Kimi-K3's tool-call structural tags, for an `auto`,
+`required` or named `tool_choice` over strict or non-strict tools, and for
+`none` over declared tools, are in `openai/kimi_k3_tag.rs`, built from the
+xgrammar formats in `openai/structural_tag.rs`, which dumps each as the
+xgrammar pinned in `python/pyproject.toml` does;
+`tests/fixtures/openai_parity/kimi-k3.json` checks them byte for byte. A
+strict tool's schema prints into its tag, so a schema holding a number
+serde_json reads unlike Python (`-0`, an integer past 64 bits) is
+`Unsupported`, as is a tag Python fails to build and drops.
 `openai/chat/tools.rs` picks the request's tag and sets it beside the
 request's own `regex`, `ebnf` and `response_format` as `to_sampling_params`
 does: a forced call replaces a JSON `response_format` that K3's renderer
 states in the prompt, and beside any other of them is Python's 400, which the
-engine returns. The lowered chat path serves a forced `tool_choice` only for
-the `kimi_k3` tool parser: for the others it is `Unsupported`. The grammars
-model only the default `SGLANG_TOOL_STRICT_LEVEL`, `OFF`: above it Python
-constrains `auto` over any tools, and at `PARAMETER` holds every tool strict.
-`/server_info` reports the level as `tool_strict_level`. Above `OFF`, a
-request whose tools a tool parser constrains goes to the engine, and so does a
-forced `tool_choice` when the engine does not report the level; `auto` then
-assumes `OFF`. The Rust server refuses any other level at startup.
+engine returns. The lowered chat path serves a forced `tool_choice` or a
+strict tool only for the `kimi_k3` tool parser: for the others it is
+`Unsupported`. The grammars model only the default
+`SGLANG_TOOL_STRICT_LEVEL`, `OFF`: above it Python constrains `auto` over any
+tools, and at `PARAMETER` holds every tool strict. `/server_info` reports the
+level as `tool_strict_level`. Above `OFF`, a request whose tools a tool parser
+constrains goes to the engine, and so does a forced `tool_choice` when the
+engine does not report the level; `auto` then assumes `OFF`. The Rust server
+refuses any other level at startup.
 
 Pass-through for parsing:
 - Other reasoning parsers go through

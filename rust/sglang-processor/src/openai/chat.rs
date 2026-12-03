@@ -25,7 +25,7 @@ use super::wire::{
 use super::{OpenAiHeaders, OpenAiSettings, OpenAiTokenizer, Unsupported};
 use crate::think::{ReasoningDefault, ReasoningOptions, ThinkConfig, ThinkDetector, think_config};
 use crate::tool_call::{ToolCallItem, ToolDetector, tool_call_id, tool_detector};
-use tools::{ToolChoice, hoisted_definitions, request_tools, tool_call_constraint};
+use tools::{TagParser, ToolChoice, hoisted_definitions, request_tools, tool_call_constraint};
 
 #[cfg(feature = "render")]
 mod deepseek;
@@ -454,8 +454,8 @@ pub fn lower_chat(
     }
     let reasoning_parser = settings.reasoning_parser.as_deref();
     let tool_call_parser = settings.tool_call_parser.as_deref();
-    // Only K3's tool parser has its forced-call structural tag here.
-    let tools = request_tools(&raw, tool_call_parser == Some("kimi_k3"))?;
+    let tag_parser = tool_call_parser.and_then(TagParser::named);
+    let tools = request_tools(&raw, tag_parser.is_some())?;
     // `SGLANG_TOOL_STRICT_LEVEL`: above `OFF` Python constrains `auto` over any
     // tools (`FUNCTION`) and holds every tool strict (`PARAMETER`), which the
     // grammars here do not model. A forced call, lowered only by this layer's
@@ -581,9 +581,9 @@ pub fn lower_chat(
         _ => None,
     };
 
-    let tool_call = match (&tools, tool_call_parser, &tool_definitions) {
-        (Some(choice), Some(tool_parser), Some(definitions)) => tool_call_constraint(
-            tool_parser,
+    let tool_call = match (&tools, tag_parser, &tool_definitions) {
+        (Some(choice), Some(tag_parser), Some(definitions)) => tool_call_constraint(
+            tag_parser,
             choice,
             definitions,
             request.parallel_tool_calls,

@@ -5,12 +5,27 @@
 use serde_json::{Map, Value};
 
 use crate::openai::Unsupported;
-use crate::openai::kimi_k3_tag::{
-    ForcedChoice, auto_tool_call_tag, forced_tool_call_tag, none_tool_call_tag,
-};
-use crate::openai::request::ResponseFormat;
+use crate::openai::kimi_k3_tag::{auto_tool_call_tag, none_tool_call_tag, tool_choice_tag};
+use crate::openai::request::{ResponseFormat, function_strict};
+use crate::openai::structural_tag::{TagChoice, strip_excludes};
 use crate::py::{pydantic_bool, python_json};
 use crate::schema_defs::hoist_json_schema_defs;
+
+/// The tool parsers whose structural tags this layer builds, so whose forced
+/// choices and strict tools lower.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum TagParser {
+    KimiK3,
+}
+
+impl TagParser {
+    pub(super) fn named(tool_call_parser: &str) -> Option<Self> {
+        match tool_call_parser {
+            "kimi_k3" => Some(Self::KimiK3),
+            _ => None,
+        }
+    }
+}
 
 /// A request's `tool_choice`, among the values the lowered path serves.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -43,11 +58,18 @@ impl ToolChoice {
     }
 
     /// `"required"` or a named tool: the output must call a tool.
-    fn forced(&self) -> Option<ForcedChoice<'_>> {
+    fn forces_call(&self) -> bool {
+        matches!(self, Self::Required | Self::Named(_))
+    }
+
+    /// The choice a parser's structural tag holds the output to; `None` for
+    /// `"none"`.
+    fn tag_choice(&self) -> Option<TagChoice<'_>> {
         match self {
-            Self::Required => Some(ForcedChoice::Required),
-            Self::Named(name) => Some(ForcedChoice::Named(name)),
-            Self::Auto | Self::None => None,
+            Self::Auto => Some(TagChoice::Auto),
+            Self::Required => Some(TagChoice::Required),
+            Self::Named(name) => Some(TagChoice::Named(name)),
+            Self::None => None,
         }
     }
 }
@@ -57,19 +79,19 @@ impl ToolChoice {
 /// still constrains its output.
 ///
 /// `auto` over non-strict tools adds no constraint beyond the tool parser's.
-/// A choice that forces a call is served only with `forced_tag`, for a tool
-/// parser whose structural tag for it this layer builds; for the others it
-/// depends on the engine's own grammars.
+/// A forced choice or a strict tool is served only with `builds_tags`, for a
+/// tool parser whose structural tags this layer builds; for the others they
+/// depend on the engine's own grammars.
 pub(super) fn request_tools(
     raw: &Map<String, Value>,
-    forced_tag: bool,
+    builds_tags: bool,
 ) -> Result<Option<ToolChoice>, Unsupported> {
     let choice = ToolChoice::parse(raw)
-        .filter(|choice| forced_tag || choice.forced().is_none())
+        .filter(|choice| builds_tags || !choice.forces_call())
         .ok_or(Unsupported("tool_choice"))?;
     let tools = match raw.get("tools") {
         // `_validate_request`: a forced choice needs a tool to call.
-        None | Some(Value::Null) if choice.forced().is_some() => {
+        None | Some(Value::Null) if choice.forces_call() => {
             return Err(Unsupported("invalid_request"));
         }
         None | Some(Value::Null) => return Ok(None),
@@ -86,7 +108,9 @@ pub(super) fn request_tools(
             // would refuse goes to the engine for its 400.
             && is_pydantic_flag(tool.get("defer_loading"))
             && is_pydantic_flag(function.get("defer_loading"))
-            && function.get("strict").is_none_or(|s| s == false)
+            // `strict` dumps the same way; a strict tool needs this layer's tags.
+            && is_pydantic_flag(function.get("strict"))
+            && (builds_tags || function_strict(function) != Some(true))
             && function
                 .get("description")
                 .is_none_or(|d| d.is_string() || d.is_null())
@@ -98,12 +122,10 @@ pub(super) fn request_tools(
     }
     // `_validate_request`: a forced choice needs a tool to call, and a named
     // one a tool of its name.
-    match choice.forced() {
-        Some(_) if tools.is_empty() => return Err(Unsupported("invalid_request")),
-        Some(ForcedChoice::Named(name)) if !names.contains(&name) => {
-            return Err(Unsupported("invalid_request"));
-        }
-        _ => {}
+    let unknown_name =
+        matches!(&choice, ToolChoice::Named(name) if !names.contains(&name.as_str()));
+    if (choice.forces_call() && tools.is_empty()) || unknown_name {
+        return Err(Unsupported("invalid_request"));
     }
     Ok((!tools.is_empty()).then_some(choice))
 }
@@ -136,38 +158,44 @@ pub(super) struct ToolCallConstraint {
     forces_call: bool,
 }
 
-/// `_process_messages`' tool-call constraint for the request's tool parser
-/// over its `tools` (request tool definitions): the parser's structural tag
-/// (`get_structure_constraint`) without the reasoning parser's
-/// `think_tokens`, or for K3's tool parser on its encoder, a response-only
-/// tag under `tool_choice: "none"`.
+/// `_process_messages`' tool-call constraint from `parser` over `tools`
+/// (request tool definitions): its structural tag (`get_structure_constraint`)
+/// without the reasoning parser's `think_tokens`, or for K3's tool parser on
+/// its encoder, a response-only tag under `tool_choice: "none"`.
 pub(super) fn tool_call_constraint(
-    tool_parser: &str,
+    parser: TagParser,
     choice: &ToolChoice,
     tools: &[Value],
     parallel_tool_calls: bool,
     think_tokens: &[&str],
     kimi_k3_encoding: bool,
 ) -> Result<Option<ToolCallConstraint>, Unsupported> {
-    let forced = |choice| {
-        forced_tool_call_tag(tools, choice, parallel_tool_calls)
-            .map(Some)
-            .ok_or(Unsupported("invalid_request"))
-    };
-    let tag = match (tool_parser, choice) {
-        ("kimi_k3", ToolChoice::Auto) => {
-            auto_tool_call_tag(tools, parallel_tool_calls, think_tokens)?
-        }
-        ("kimi_k3", ToolChoice::Required) => forced(ForcedChoice::Required)?,
-        ("kimi_k3", ToolChoice::Named(name)) => forced(ForcedChoice::Named(name))?,
+    let Some(tag_choice) = choice.tag_choice() else {
         // The K3 prompt still lists the tools, so the output is held to a
         // nonempty response with no tools section.
-        ("kimi_k3", ToolChoice::None) if kimi_k3_encoding => Some(none_tool_call_tag()),
-        _ => None,
+        let tag = (parser == TagParser::KimiK3 && kimi_k3_encoding).then(none_tool_call_tag);
+        return Ok(tag.map(|tag| ToolCallConstraint {
+            tag,
+            forces_call: false,
+        }));
     };
-    Ok(tag.map(|tag| ToolCallConstraint {
-        tag,
-        forces_call: choice.forced().is_some(),
+    // `auto` takes the parser's own auto tag unless a tool is strict.
+    let strict = tools
+        .iter()
+        .any(|tool| function_strict(&tool["function"]) == Some(true));
+    let tag = match (parser, tag_choice) {
+        (TagParser::KimiK3, TagChoice::Auto) if !strict => {
+            auto_tool_call_tag(tools, parallel_tool_calls)?
+        }
+        (TagParser::KimiK3, choice) => Some(tool_choice_tag(tools, choice, parallel_tool_calls)?),
+    };
+    Ok(tag.map(|mut tag| {
+        // `strip_structural_tag_excludes`: the reasoning parser owns its think tokens.
+        strip_excludes(&mut tag, think_tokens);
+        ToolCallConstraint {
+            tag,
+            forces_call: choice.forces_call(),
+        }
     }))
 }
 
@@ -472,5 +500,63 @@ mod tests {
             lower(None, json!({"response_format": json_object})),
             refused
         );
+    }
+    /// Under K3's tool parser a strict tool lowers, `strict` read as
+    /// pydantic's lax `bool`, and `auto` over it takes the full tag, which
+    /// holds the arguments to their schema, without the think tokens the
+    /// reasoning parser owns. A value pydantic refuses goes to the engine.
+    #[test]
+    fn strict_kimi_k3_tools_lower() {
+        let k3 = ChatModel {
+            chat_encoding_spec: Some("kimi_k3".into()),
+            ..ChatModel::default()
+        };
+        let settings = OpenAiSettings {
+            reasoning_parser: Some("kimi_k3".into()),
+            tool_call_parser: Some("kimi_k3".into()),
+            ..OpenAiSettings::default()
+        };
+        let lower = |strict: Value| {
+            let body = json!({
+                "model": "m",
+                "messages": [{"role": "user", "content": "weather?"}],
+                "tools": [{"type": "function", "function": {"name": "get_weather", "strict": strict,
+                    "parameters": {"type": "object", "properties": {"city": {"type": "string"}}}}}],
+            });
+            let (generate, _) = lower_chat(
+                &serde_json::to_vec(&body).unwrap(),
+                &OpenAiHeaders::default(),
+                &settings,
+                &k3,
+                |_: &Value| Some(vec![1]),
+                None,
+            )?;
+            let sampling = serde_json::to_value(&generate).unwrap()["sampling_params"].clone();
+            Ok(
+                serde_json::from_str::<Value>(sampling["structural_tag"].as_str().unwrap())
+                    .unwrap(),
+            )
+        };
+        // The schema's string argument, as Qwen XML.
+        let holds_schema = |tag: &Value| python_json(tag, true).contains(r#""style": "qwen_xml""#);
+        for strict in [json!(true), json!("true"), json!(1), json!("YES")] {
+            let tag = lower(strict.clone()).unwrap();
+            assert!(holds_schema(&tag), "{strict}");
+            assert_eq!(
+                tag["format"]["excludes"],
+                json!(["<|open|>call"]),
+                "{strict}"
+            );
+        }
+        for strict in [json!(false), json!("false"), json!(0), json!(null)] {
+            assert!(!holds_schema(&lower(strict.clone()).unwrap()), "{strict}");
+        }
+        for strict in [json!("maybe"), json!(2), json!([true])] {
+            assert_eq!(
+                lower(strict.clone()).err(),
+                Some(Unsupported("tool_definition")),
+                "{strict}"
+            );
+        }
     }
 }
