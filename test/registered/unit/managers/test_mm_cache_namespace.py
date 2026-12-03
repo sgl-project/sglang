@@ -1,3 +1,4 @@
+import itertools
 import unittest
 from array import array
 from unittest.mock import patch
@@ -9,12 +10,14 @@ from sglang.srt.managers.req_types import MultimodalDataItem, MultimodalInputs
 from sglang.srt.mem_cache.base_prefix_cache import InsertParams
 from sglang.srt.mem_cache.common import match_kv_cache
 from sglang.srt.mem_cache.radix_cache import RadixKey
+from sglang.srt.mem_cache.unified_cache.component_type import ComponentType
 from sglang.srt.multimodal.cache.digest import structured_digest
 from sglang.srt.multimodal.modality import Modality
 from sglang.srt.sampling.sampling_params import SamplingParams
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.kits.unified_radix_cache.config import CacheConfig
 from sglang.test.kits.unified_radix_cache.fixtures import build_fixture
+from sglang.test.kits.unified_radix_cache.mixins import UnifiedRadixCacheFixtures
 from sglang.test.test_utils import CustomTestCase
 
 register_cpu_ci(est_time=5, suite="base-a-test-cpu")
@@ -43,7 +46,7 @@ def _request(items, length=48, salt="team-a", page_size=16):
     return req
 
 
-class TestMediaCacheNamespace(CustomTestCase):
+class TestMediaCacheNamespace(UnifiedRadixCacheFixtures, CustomTestCase):
     def assert_full_namespace(self, req):
         expected = structured_digest(
             (
@@ -60,18 +63,24 @@ class TestMediaCacheNamespace(CustomTestCase):
 
     def test_page_must_cover_entire_proof(self):
         # A lookup ending on the first touched page must have seen the complete identity.
-        for start, size, page, eligible in (
-            (11, 5, 16, True),  # last possible start in the page
-            (12, 16, 16, False),  # long enough, but crosses the page boundary
-            (16, 4, 16, False),  # page fits; span does not
-            (16, 0, 16, False),  # empty range is not a proof
-            (16, 16, 4, False),
-            (16, 16, 0, False),  # page geometry unknown
+        # Without a proof the request keeps its model IDs: a span holding the
+        # four-word sentinel cycle shares under the caller salt, any other is named.
+        for start, size, page, eligible, named in (
+            (11, 5, 16, True, False),  # last possible start in the page
+            (12, 16, 16, False, False),  # long enough, but crosses the page boundary
+            (16, 4, 16, False, False),  # page fits; span does not
+            (16, 0, 16, False, True),  # empty range is not a proof
+            (16, 16, 4, False, False),
+            (16, 16, 0, False, False),  # page geometry unknown
         ):
             with self.subTest(start=start, size=size, page=page):
                 req = _request([_image(1, start, size)], page_size=page)
                 if not eligible:
-                    self.assert_full_namespace(req)
+                    if named:
+                        self.assert_full_namespace(req)
+                    else:
+                        self.assertIsNone(req.mm_cache_proof)
+                        self.assertEqual(req.cache_salt, "team-a")
                     continue
                 self.assertIsNotNone(req.mm_cache_proof)
                 original = req.origin_input_ids[:]
@@ -152,6 +161,55 @@ class TestMediaCacheNamespace(CustomTestCase):
                 hit = match_kv_cache(req, cache)
                 self.assertEqual(hit.device_prefix_len, expected)
                 self.assertEqual(req.origin_input_ids, original)
+
+    def test_raw_prompt_shares_through_swa_and_mamba_trees(self):
+        """Hybrid-attention trees must reuse an appended-image prefix like a plain one.
+
+        A Mamba state exists only where a request ended, so a prompt that diverges
+        inside the cached one reuses nothing there.
+        """
+        full, swa, mamba = ComponentType.FULL, ComponentType.SWA, ComponentType.MAMBA
+        grid = itertools.product(
+            ("python", "rust"),
+            (
+                ((full,), {}, 16),
+                ((full, swa), dict(sliding_window_size=16), 16),
+                ((full, mamba), dict(enable_mamba_extra_buffer=True), 0),
+            ),
+        )
+        for backend, (components, options, changed_hit) in grid:
+            self.cfg = CacheConfig(
+                page_size=16,
+                components=components,
+                kv_size=512,
+                max_context_len=80,
+                **options,
+            )
+            with patch(
+                "sglang.test.kits.unified_radix_cache.fixtures.get_device",
+                return_value="cpu",
+            ):
+                cache, allocator, pool = build_fixture(
+                    self.cfg, tree_core_backend=backend
+                )
+            first = _request([_image(1, 16, 16)], page_size=0)
+            self._insert(
+                cache,
+                allocator,
+                pool,
+                list(first.origin_input_ids),
+                cache_salt=first.cache_salt,
+            )
+            for label, items, salt, expected in (
+                ("appended", [_image(1, 16, 16), _image(2, 48, 16)], "team-a", 48),
+                ("changed", [_image(2, 16, 16)], "team-a", changed_hit),
+                ("other salt", [_image(1, 16, 16)], "team-b", 0),
+            ):
+                with self.subTest(backend=backend, tree=components[-1], case=label):
+                    req = _request(items, length=80, salt=salt, page_size=0)
+                    self.assertEqual(
+                        match_kv_cache(req, cache).device_prefix_len, expected
+                    )
 
 
 if __name__ == "__main__":

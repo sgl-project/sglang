@@ -233,7 +233,7 @@ class AscendRunnerCore(MoeRunnerCore):
                     swiglu_limit=swiglu_limit,
                     # DSV4 only: clamps as min(silu(g), limit), not clip-before-SiLU.
                     fused_limit=swiglu_limit is not None
-                    and process_model_config().hf_config.model_type == "deepseek_v4",
+                    and process_model_config().hf_config.model_type != "deepseek_v41",
                 )
         else:
             # Non-DeepEP, no-A2A routing path
