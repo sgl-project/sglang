@@ -76,9 +76,14 @@ def _exchange_group_is_nvlink(group: dist.ProcessGroup) -> bool:
     )
     peers = [torch.zeros_like(own) for _ in range(dist.get_world_size(group=group))]
     dist.all_gather(peers, own, group=group)
+    return _peers_are_nvlink(peers, current_platform.is_full_nvlink)
+
+
+def _peers_are_nvlink(peers: list[torch.Tensor], is_full_nvlink) -> bool:
+    """The group-wide decision, from the all-gathered (device, host) pairs."""
     devices = _peer_devices(peers)
     # An empty handle list would read as "no pair to check", i.e. fully connected.
-    return bool(devices) and current_platform.is_full_nvlink(sorted(devices))
+    return bool(devices) and is_full_nvlink(sorted(devices))
 
 
 def resolve_pipeline_groups(

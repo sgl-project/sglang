@@ -578,7 +578,12 @@ class Magi2SinkAttention(nn.Module):
         ) = None
 
     def clear_cached_impls(self) -> None:
-        """Drop the impls built from ``sinks``; a weight update replaces the parameter."""
+        """Drop the impls built from ``sinks``.
+
+        A weight update writes the parameter in place, which leaves both the
+        storage and the version counter unchanged, so the cached copies have to
+        be dropped explicitly.
+        """
         self._impl = None
         self._impl_dtype = None
         self._group_impls = None

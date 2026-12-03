@@ -42,6 +42,7 @@ from sglang.multimodal_gen.runtime.loader.component_loaders.magi2_loader import 
 )
 from sglang.multimodal_gen.runtime.models.dits import magi2_preview
 from sglang.multimodal_gen.runtime.models.dits.magi2_layers import (
+    MAGI2_COORD_COLUMNS,
     MAGI2_MODALITY_AUDIO,
     MAGI2_MODALITY_TEXT,
     MAGI2_MODALITY_VIDEO,
@@ -50,6 +51,7 @@ from sglang.multimodal_gen.runtime.models.dits.magi2_layers import (
     Magi2ModalityRMSNorm,
     Magi2PostAdapter,
     Magi2PreAdapter,
+    Magi2SegmentLayout,
     apply_partial_rope,
     local_row_range,
     modality_runs,
@@ -309,17 +311,42 @@ class TestMagi2FourierRope(unittest.TestCase):
         embedding = rope(magi2_coords.video_coords(latent_shape=(1, 1, 1)))
         self.assertTrue(torch.isfinite(embedding).all())
 
-    def test_a_row_range_reuses_the_projection_it_cached(self):
-        """Callers pass the full coords plus a range; slicing a fresh view per step
-        would never hit the cache."""
-        rope = Magi2FourierRope(NUM_BANDS)
-        coords = magi2_coords.video_coords(latent_shape=(3, 4, 5))
+    def test_the_adapter_reuses_the_projection_across_steps(self):
+        """Slicing the coords in the caller makes a fresh view per step, which no
+        object-keyed cache can hit; the adapter passes the range instead."""
+        from types import SimpleNamespace
+
+        config = SimpleNamespace(
+            residual_stream_dim=8,
+            time_channel_dim=0,
+            video_in_channels=4,
+            audio_in_channels=2,
+            text_in_channels=3,
+            rope_bands=NUM_BANDS,
+        )
+        adapter = Magi2PreAdapter(config)
+        layout = Magi2SegmentLayout(
+            total_tokens=4,
+            video_index=torch.tensor([0, 1]),
+            audio_index=torch.tensor([2]),
+            text_index=torch.tensor([3]),
+            modality_ids=torch.tensor([0, 0, 1, 2]),
+            cu_seqlens=torch.tensor([0, 4], dtype=torch.int32),
+            max_seqlen=4,
+            video_latent_thw=(1, 2, 1),
+        )
+        inputs = dict(
+            video=torch.randn(2, 4),
+            audio=torch.randn(1, 2),
+            text=torch.randn(1, 3),
+            layout=layout,
+            coords=torch.randn(4, MAGI2_COORD_COLUMNS),
+            timestep=torch.zeros(1),
+        )
         with torch.no_grad():
-            windowed = rope(coords, 5, 12)
-            self.assertIs(rope(coords, 5, 12), windowed)
-            # A different window is a different value, not the cached one.
-            self.assertIsNot(rope(coords, 0, 7), windowed)
-            self.assertTrue(torch.equal(rope(coords, 5, 12), windowed))
+            _, first = adapter(**inputs)
+            _, second = adapter(**inputs)
+        self.assertIs(second, first)
 
     def test_a_parameter_built_under_inference_mode_still_caches(self):
         """An inference tensor has no version counter; reading one unguarded raises."""
@@ -912,7 +939,6 @@ class TestMagi2PipelineGroups(unittest.TestCase):
             resolve_pipeline_groups,
         )
 
-        original = envs.SGLANG_DIFFUSION_ULYSSES_PIPELINE_GROUPS
         try:
             for requested, local_heads, want in (
                 (0, 6, 1),
@@ -932,7 +958,8 @@ class TestMagi2PipelineGroups(unittest.TestCase):
                     f"requested={requested} local_heads={local_heads}",
                 )
         finally:
-            envs.SGLANG_DIFFUSION_ULYSSES_PIPELINE_GROUPS = original
+            # The module resolves this lazily; a restore would shadow the getter.
+            del envs.SGLANG_DIFFUSION_ULYSSES_PIPELINE_GROUPS
 
     def test_a_group_spanning_hosts_is_not_one_nvlink_domain(self):
         """Two ranks on each of two hosts report distinct ids, but NVML here sees
@@ -946,6 +973,22 @@ class TestMagi2PipelineGroups(unittest.TestCase):
         self.assertEqual(_peer_devices(peers([[0, 7], [1, 7]])), [0, 1])
         self.assertEqual(_peer_devices(peers([[0, 7], [1, 7], [2, 9], [3, 9]])), [])
         self.assertEqual(_peer_devices(peers([[0, 7], [2, 7], [0, 7]])), [])
+
+    def test_no_devices_reads_as_not_nvlink(self):
+        """An empty handle list has no pair to check, so the probe would say yes."""
+        from sglang.multimodal_gen.runtime.models.dits.magi2_moe import (
+            _peers_are_nvlink,
+        )
+
+        asked = []
+
+        def always_full(devices):
+            asked.append(devices)
+            return True
+
+        peers = [torch.tensor(row, dtype=torch.int64) for row in ([0, 7], [1, 9])]
+        self.assertFalse(_peers_are_nvlink(peers, always_full))
+        self.assertEqual(asked, [])
 
 
 class TestMagi2WeightDerivedCaches(unittest.TestCase):

@@ -410,7 +410,7 @@ class Magi2PreAdapter(nn.Module):
             time_embed = sinusoidal_embedding_1d(self.time_channel_dim, timestep[lo:hi])
             rows[:, : self.time_channel_dim] = time_embed.to(rows.dtype)
 
-        return rows, self.rope(coords, lo, hi)
+        return rows, self.rope(coords, lo=lo, hi=hi)
 
 
 class Magi2PostAdapter(nn.Module):
