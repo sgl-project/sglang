@@ -23,7 +23,7 @@ Building on [Thinking Machines Lab's batch-invariant operators](https://github.c
 
 ### Supported Backends
 
-Deterministic inference is supported with the following attention backends: `flashinfer`, `fa3`, `fa4`, `triton`, `ascend`, and `intel_xpu`. Radix cache under deterministic inference is supported with `fa3`, `fa4`, `triton`, and `ascend`.
+Deterministic inference is supported with the following attention backends: `flashinfer`, `fa3`, `fa4`, `triton`, `ascend`, and `intel_xpu`. Radix cache under deterministic inference is supported with `fa3`, `fa4`, `triton`, and `ascend`. On gfx950 (MI350X, MI355X), `aiter` is also accepted as `--prefill-attention-backend` or `--decode-attention-backend` (not as `--attention-backend`) for non-MLA models without speculative decoding. `aiter` prefill also needs a bf16 KV cache and a `--chunked-prefill-size` that is a multiple of 128, and it changes a page size that is not a multiple of 128 to 128.
 
 The following table shows feature compatibility for deterministic inference on the three most common backends:
 
