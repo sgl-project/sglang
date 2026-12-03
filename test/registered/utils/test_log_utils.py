@@ -1,5 +1,6 @@
 import io
 import json
+import logging
 import os
 import re
 import subprocess
@@ -9,8 +10,14 @@ import unittest
 import uuid
 from contextlib import redirect_stdout
 from pathlib import Path
+from types import SimpleNamespace
 
-from sglang.srt.utils.log_utils import create_log_targets, log_json
+from sglang.srt.utils.log_utils import (
+    configure_logger,
+    create_log_targets,
+    log_json,
+    resolve_log_level,
+)
 from sglang.test.ci.ci_register import register_cpu_ci
 
 register_cpu_ci(est_time=9, suite="base-a-test-cpu")
@@ -75,6 +82,35 @@ class TestLogUtils(unittest.TestCase):
             self.assertEqual(stdout_data["event"], "multi.event")
             self.assertEqual(file_data["event"], "multi.event")
             self.assertEqual(stdout_data["x"], file_data["x"])
+
+
+class TestResolveLogLevel(unittest.TestCase):
+    def test_valid_levels(self):
+        cases = [
+            ("debug", logging.DEBUG),
+            ("INFO", logging.INFO),
+            ("warning", logging.WARNING),
+            ("warn", logging.WARNING),
+            ("error", logging.ERROR),
+            ("critical", logging.CRITICAL),
+            ("fatal", logging.CRITICAL),
+        ]
+        for name, expected in cases:
+            with self.subTest(name=name):
+                self.assertEqual(resolve_log_level(name), expected)
+
+    def test_invalid_level_raises_value_error(self):
+        with self.assertRaises(ValueError) as ctx:
+            resolve_log_level("bogus")
+        message = str(ctx.exception)
+        self.assertIn("log_level must be one of", message)
+        self.assertIn("DEBUG, INFO, WARNING, ERROR, CRITICAL", message)
+        self.assertIn("'bogus'", message)
+
+    def test_configure_logger_rejects_invalid_level(self):
+        with self.assertRaises(ValueError) as ctx:
+            configure_logger(SimpleNamespace(log_level="bogus"))
+        self.assertIn("log_level must be one of", str(ctx.exception))
 
 
 class TestConfigureLoggerFromConfigPath(unittest.TestCase):
