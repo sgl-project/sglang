@@ -5,6 +5,7 @@ from unittest.mock import patch
 import torch
 
 from sglang.srt.models.dspark import (
+    DSparkDraftModel,
     RNNHead,
     VanillaMarkov,
 )
@@ -287,6 +288,298 @@ class TestDraftParamsBySlot(CustomTestCase):
         self.assertEqual(drafted(), [[1.0, 1.0], [True, True], [0.0, 0.0]])
         force_greedy.set(False)
         self.assertEqual(drafted(), [[f32(0.9), 0.5], [False, True], [f32(0.9), 0.0]])
+
+
+class TestDSparkDraftModelVocabParallelHip(CustomTestCase):
+    def _make_stub_draft(self, *, vocab_size=16, markov_rank=4):
+        draft = DSparkDraftModel.__new__(DSparkDraftModel)
+        torch.nn.Module.__init__(draft)
+        draft.is_nemotron_35_draft = False
+        draft._base_logits_gatherer = None
+        draft.markov_head = VanillaMarkov(
+            vocab_size=vocab_size, markov_rank=markov_rank
+        ).to(torch.bfloat16)
+        return draft
+
+    def _make_stub_lm_head(
+        self,
+        *,
+        org_vocab_size=16,
+        padded_vocab_size=16,
+        tp_size=2,
+        rank=1,
+        weight_dtype=torch.bfloat16,
+    ):
+        from sglang.srt.layers.vocab_parallel_embedding import VocabParallelEmbedding
+
+        per_partition = padded_vocab_size // tp_size
+        indices = VocabParallelEmbedding._get_indices(
+            padded_vocab_size,
+            padded_vocab_size,
+            org_vocab_size,
+            org_vocab_size,
+            rank,
+            tp_size,
+        )
+        return SimpleNamespace(
+            tp_size=tp_size,
+            org_vocab_size=org_vocab_size,
+            num_embeddings_per_partition=per_partition,
+            use_attn_tp_group=False,
+            shard_indices=indices,
+            weight=torch.empty((per_partition, 4), dtype=weight_dtype),
+        )
+
+    def test_rocm_enables_tp_sharded_markov_bias_slice_parity(self):
+        from sglang.srt.environ import envs
+
+        torch.manual_seed(0)
+        draft_hip = self._make_stub_draft(vocab_size=16, markov_rank=4)
+        ref_head = VanillaMarkov(vocab_size=16, markov_rank=4).to(torch.bfloat16)
+        ref_head.load_state_dict(draft_hip.markov_head.state_dict())
+
+        lm_head = self._make_stub_lm_head(
+            org_vocab_size=16, padded_vocab_size=16, tp_size=2, rank=1
+        )
+        embed = torch.nn.Embedding(16, 4)
+        tp_group = SimpleNamespace(world_size=2, rank_in_group=1)
+        prev = torch.tensor([1, 5, 11], dtype=torch.int64)
+
+        with (
+            patch("sglang.srt.models.dspark.is_hip", return_value=True),
+            patch(
+                "sglang.srt.models.dspark.get_parallel",
+                return_value=SimpleNamespace(tp_group=tp_group),
+            ),
+            envs.SGLANG_DSPARK_NVLINK_VOCAB_GATHER.override(False),
+            envs.SGLANG_DSPARK_OPT_MARKOV_W2_TP_SHARD.override(True),
+        ):
+            draft_hip.attach_shared_modules(embed_tokens=embed, lm_head=lm_head)
+            shard = draft_hip.markov_head.vocab_shard
+            self.assertIsNotNone(shard)
+            self.assertEqual((shard.start, shard.width), (8, 8))
+            local_bias, _ = draft_hip.markov_head.step_bias(
+                prev, hidden_states=None, state=None
+            )
+            full_bias, _ = ref_head.step_bias(prev, hidden_states=None, state=None)
+            torch.testing.assert_close(local_bias, full_bias[:, 8:16])
+
+        draft_flag_off = self._make_stub_draft()
+        with (
+            patch("sglang.srt.models.dspark.is_hip", return_value=True),
+            patch("sglang.srt.models.dspark.MultimemAllGatherer", return_value=None),
+            envs.SGLANG_DSPARK_OPT_MARKOV_W2_TP_SHARD.override(False),
+        ):
+            draft_flag_off.attach_shared_modules(embed_tokens=embed, lm_head=lm_head)
+            self.assertIsNone(draft_flag_off.markov_head.vocab_shard)
+
+        draft_non_hip = self._make_stub_draft()
+        with (
+            patch("sglang.srt.models.dspark.is_hip", return_value=False),
+            envs.SGLANG_DSPARK_OPT_MARKOV_W2_TP_SHARD.override(True),
+        ):
+            draft_non_hip.attach_shared_modules(embed_tokens=embed, lm_head=lm_head)
+            self.assertIsNone(draft_non_hip.markov_head.vocab_shard)
+
+    def test_tp_shard_handles_fp8_lm_head_and_empty_padded_tail_shard(self):
+        from sglang.kernels.ops.speculative.dspark.markov_sample import MarkovSampleStep
+        from sglang.srt.environ import envs
+
+        embed = torch.nn.Embedding(64, 4)
+
+        # Quantized FP8 lm_head weight must not fail torch.promote_types.
+        draft_fp8 = self._make_stub_draft(vocab_size=64, markov_rank=4)
+        lm_fp8 = self._make_stub_lm_head(
+            org_vocab_size=64,
+            padded_vocab_size=64,
+            tp_size=8,
+            rank=3,
+            weight_dtype=torch.float8_e4m3fn,
+        )
+        tp_group_fp8 = SimpleNamespace(world_size=8, rank_in_group=3)
+        with (
+            patch("sglang.srt.models.dspark.is_hip", return_value=True),
+            patch(
+                "sglang.srt.models.dspark.get_parallel",
+                return_value=SimpleNamespace(tp_group=tp_group_fp8),
+            ),
+            envs.SGLANG_DSPARK_NVLINK_VOCAB_GATHER.override(False),
+            envs.SGLANG_DSPARK_OPT_MARKOV_W2_TP_SHARD.override(True),
+        ):
+            draft_fp8.attach_shared_modules(embed_tokens=embed, lm_head=lm_fp8)
+            self.assertIsNotNone(draft_fp8.markov_head.vocab_shard)
+            self.assertEqual(draft_fp8.markov_head.vocab_shard.width, 8)
+
+        # Empty padded tail rank (vocab=51 padded to 64 at TP=8, rank 7 -> width=0)
+        # must keep vocab_start 4-aligned for MarkovSampleStep.
+        draft_tail = self._make_stub_draft(vocab_size=51, markov_rank=4)
+        lm_tail = self._make_stub_lm_head(
+            org_vocab_size=51, padded_vocab_size=64, tp_size=8, rank=7
+        )
+        tp_group_tail = SimpleNamespace(world_size=8, rank_in_group=7)
+        with (
+            patch("sglang.srt.models.dspark.is_hip", return_value=True),
+            patch(
+                "sglang.srt.models.dspark.get_parallel",
+                return_value=SimpleNamespace(tp_group=tp_group_tail),
+            ),
+            envs.SGLANG_DSPARK_NVLINK_VOCAB_GATHER.override(False),
+            envs.SGLANG_DSPARK_OPT_MARKOV_W2_TP_SHARD.override(True),
+        ):
+            draft_tail.attach_shared_modules(embed_tokens=embed, lm_head=lm_tail)
+            shard = draft_tail.markov_head.vocab_shard
+            self.assertIsNotNone(shard)
+            self.assertEqual(shard.width, 0)
+            self.assertEqual(shard.start % 4, 0)
+            bias, _ = draft_tail.markov_head.step_bias(
+                torch.tensor([1]), hidden_states=None, state=None
+            )
+            self.assertEqual(bias.shape, (1, 0))
+            picked = MarkovSampleStep.torch(
+                base_logits=torch.zeros(1, 8, dtype=torch.bfloat16),
+                bias=bias,
+                temperatures=torch.zeros(1, dtype=torch.float32),
+                key=1,
+                offset=torch.zeros(1, dtype=torch.int64),
+                step=0,
+                step_dtype=torch.bfloat16,
+                vocab_start=shard.start,
+                gather=lambda partial: partial.repeat(8, 1),
+            )
+            self.assertEqual(picked.shape, (1,))
+
+    def test_tp_shard_rejects_split_added_vocab_unaligned_org_layout(self):
+        from sglang.srt.environ import envs
+        from sglang.srt.layers.vocab_parallel_embedding import VocabParallelEmbedding
+
+        # org_padded=64, total_padded=128, tp=32 -> per_partition=4 but org_width=2.
+        indices = VocabParallelEmbedding._get_indices(128, 64, 67, 51, 1, 32)
+        lm_head = SimpleNamespace(
+            tp_size=32,
+            org_vocab_size=51,
+            num_embeddings_per_partition=4,
+            use_attn_tp_group=False,
+            shard_indices=indices,
+            weight=torch.empty((4, 4), dtype=torch.bfloat16),
+        )
+        draft = self._make_stub_draft(vocab_size=51, markov_rank=4)
+        tp_group = SimpleNamespace(world_size=32, rank_in_group=1)
+        with (
+            patch("sglang.srt.models.dspark.is_hip", return_value=True),
+            patch(
+                "sglang.srt.models.dspark.get_parallel",
+                return_value=SimpleNamespace(tp_group=tp_group),
+            ),
+            envs.SGLANG_DSPARK_NVLINK_VOCAB_GATHER.override(False),
+            envs.SGLANG_DSPARK_OPT_MARKOV_W2_TP_SHARD.override(True),
+        ):
+            draft.attach_shared_modules(
+                embed_tokens=torch.nn.Embedding(51, 4), lm_head=lm_head
+            )
+            self.assertIsNone(draft.markov_head.vocab_shard)
+
+        # Fallback gather on a split org+added vocab must slice to org rows before all-gather.
+
+        per_rank_org = []
+        for rank in range(32):
+            idx = VocabParallelEmbedding._get_indices(128, 64, 67, 51, rank, 32)
+            row = [
+                *range(idx.org_vocab_start_index, idx.org_vocab_end_index),
+                *([-1] * idx.num_org_vocab_padding),
+                *range(idx.added_vocab_start_index, idx.added_vocab_end_index),
+                *([-1] * idx.num_added_vocab_padding),
+            ]
+            per_rank_org.append(row[: idx.num_org_elements_padded])
+        gathered_org = torch.tensor(per_rank_org).reshape(1, -1)
+        split_narrow_draft = self._make_stub_draft(vocab_size=50, markov_rank=4)
+        split_narrow_draft.logits_mup_width_multiplier = None
+        with (
+            patch("sglang.srt.models.dspark.is_hip", return_value=True),
+            patch(
+                "sglang.srt.models.dspark.MultimemAllGatherer",
+                return_value=lambda _x: self.fail(
+                    "should bypass multimem gatherer on split vocab"
+                ),
+            ),
+            envs.SGLANG_DSPARK_OPT_MARKOV_W2_TP_SHARD.override(True),
+        ):
+            split_narrow_draft.attach_shared_modules(
+                embed_tokens=torch.nn.Embedding(51, 4), lm_head=lm_head
+            )
+        with (
+            patch(
+                "sglang.srt.models.dspark.project_through_lm_head",
+                return_value=torch.zeros((1, 4)),
+            ),
+            patch(
+                "sglang.srt.models.dspark.tensor_model_parallel_all_gather",
+                side_effect=lambda x, dim=-1: (
+                    self.assertEqual(x.shape[-1], 2) or gathered_org
+                ),
+            ),
+        ):
+            full, _ = split_narrow_draft.compute_base_logits(torch.zeros((1, 4)))
+            self.assertEqual(full[0, :8].tolist(), list(range(8)))
+
+        # Narrower Markov vocab keeps the unsharded path instead of aborting startup.
+        narrow_draft = self._make_stub_draft(vocab_size=12, markov_rank=4)
+        wide_lm = self._make_stub_lm_head(
+            org_vocab_size=16, padded_vocab_size=16, tp_size=2, rank=0
+        )
+        with (
+            patch("sglang.srt.models.dspark.is_hip", return_value=True),
+            patch("sglang.srt.models.dspark.MultimemAllGatherer", return_value=None),
+            envs.SGLANG_DSPARK_OPT_MARKOV_W2_TP_SHARD.override(True),
+        ):
+            narrow_draft.attach_shared_modules(
+                embed_tokens=torch.nn.Embedding(16, 4), lm_head=wide_lm
+            )
+            self.assertIsNone(narrow_draft.markov_head.vocab_shard)
+
+    def test_sharded_accept_gate_checks_recorder_and_target_vocab_match(self):
+        from sglang.srt.environ import envs
+        from sglang.srt.speculative.dspark_components.dspark_worker_v2 import (
+            _should_use_sharded_accept,
+        )
+
+        sharded_head = SimpleNamespace(vocab_shard=object(), vocab_size=201024)
+        with (
+            patch(
+                "sglang.srt.speculative.dspark_components.dspark_worker_v2.is_hip",
+                return_value=True,
+            ),
+            envs.SGLANG_DSPARK_BLOCK_ACCEPT_ONLINE_INTERVAL.override(0),
+        ):
+            with envs.SGLANG_DSPARK_BLOCK_ACCEPT_ESTIMATE_PATH.override(""):
+                self.assertTrue(
+                    _should_use_sharded_accept(
+                        greedy_draft=False,
+                        acceptance_estimator=None,
+                        markov_head=sharded_head,
+                        target_vocab_size=201024,
+                    )
+                )
+                # Padded LM head (201024) with cropped target logits (200058) must
+                # disable sharded accept uniformly across all ranks.
+                self.assertFalse(
+                    _should_use_sharded_accept(
+                        greedy_draft=False,
+                        acceptance_estimator=None,
+                        markov_head=sharded_head,
+                        target_vocab_size=200058,
+                    )
+                )
+            with envs.SGLANG_DSPARK_BLOCK_ACCEPT_ESTIMATE_PATH.override(
+                "/tmp/rec.jsonl"
+            ):
+                self.assertFalse(
+                    _should_use_sharded_accept(
+                        greedy_draft=False,
+                        acceptance_estimator=None,
+                        markov_head=sharded_head,
+                        target_vocab_size=201024,
+                    )
+                )
 
 
 if __name__ == "__main__":

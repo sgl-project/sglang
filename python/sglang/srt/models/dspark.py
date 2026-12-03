@@ -33,7 +33,7 @@ from sglang.srt.speculative.dspark_components.dspark_config import (
     get_dspark_sample_from_anchor,
     parse_dspark_draft_config,
 )
-from sglang.srt.utils.device import is_npu
+from sglang.srt.utils.device import is_hip, is_npu
 from sglang.srt.utils.invariants import Bucket, InClosedRange, Invariant, expect
 
 if TYPE_CHECKING:
@@ -122,6 +122,11 @@ _CONFIDENCE = Invariant(
 def gather_and_crop_vocab(
     local_logits: torch.Tensor, lm_head: nn.Module
 ) -> torch.Tensor:
+    shard_indices = lm_head.shard_indices
+    if shard_indices.num_added_elements_padded > 0:
+        local_logits = local_logits[
+            ..., : shard_indices.num_org_elements_padded
+        ].contiguous()
     full_logits = tensor_model_parallel_all_gather(local_logits, dim=-1)
     return full_logits[..., : int(lm_head.org_vocab_size)]
 
@@ -259,18 +264,38 @@ class VanillaMarkov(BaseDSparkMarkovHead):
                 f"the lm_head shard group, got {group.world_size} vs {tp_size}. "
                 "Disable SGLANG_DSPARK_OPT_MARKOV_W2_TP_SHARD."
             )
-        start = int(lm_head.shard_indices.org_vocab_start_index)
-        end = int(lm_head.shard_indices.org_vocab_end_index)
+        # Philox draws run in quads of global token ids; original and added vocab
+        # rows are partitioned separately, so check org-vocab layout uniformly.
+        indices = lm_head.shard_indices
+        if (
+            indices.num_added_elements_padded != 0
+            or indices.num_org_elements_padded % 4 != 0
+        ):
+            return
+        start = int(indices.org_vocab_start_index)
+        end = int(indices.org_vocab_end_index)
+        # Quantized lm_heads (e.g. FP8) store packed weights but emit activation-dtype
+        # logits; avoid torch.promote_types on non-standard storage dtypes.
+        base_dtype = (
+            lm_head.weight.dtype
+            if lm_head.weight.dtype in (torch.float16, torch.bfloat16, torch.float32)
+            else self.markov_w1.weight.dtype
+        )
         self._w2_rows = slice(start, end)
         gather = make_vocab_gather(
             group,
             local_width=per_partition,
-            dtype=self.step_logits_dtype(lm_head.weight.dtype),
+            dtype=self.step_logits_dtype(base_dtype),
             prefer_nvlink=prefer_nvlink,
         )
         if group.rank_in_group == 0:
             logger.info(f"DSpark markov_w2 vocab gather: {type(gather).__name__}")
-        self.vocab_shard = VocabShard(start=start, width=end - start, gather=gather)
+        # An empty padded tail shard has clamped start == org_vocab_size (possibly
+        # unaligned); pass 0 with width=0 so Philox/pointer assertions stay aligned.
+        shard_start = 0 if start == end else start
+        self.vocab_shard = VocabShard(
+            start=shard_start, width=end - start, gather=gather
+        )
 
     def get_prev_embeddings(self, token_ids: torch.Tensor) -> torch.Tensor:
         return self.markov_w1(token_ids.long())
@@ -640,6 +665,7 @@ class DSparkDraftMixin:
         if (
             type(self.markov_head) is VanillaMarkov
             and envs.SGLANG_DSPARK_OPT_MARKOV_W2_TP_SHARD.get()
+            and int(lm_head.org_vocab_size) == self.markov_head.vocab_size
         ):
             self.markov_head.configure_tp_shard(
                 lm_head=lm_head,
@@ -681,7 +707,10 @@ class DSparkDraftMixin:
         local_logits = project_through_lm_head(hidden, self.lm_head)
         if self.markov_head.vocab_shard is not None:
             return local_logits, confidence_features
-        if self._base_logits_gatherer is not None:
+        if (
+            self._base_logits_gatherer is not None
+            and self.lm_head.shard_indices.num_added_elements_padded == 0
+        ):
             full_logits = self._base_logits_gatherer(local_logits)
             return full_logits[..., : int(self.lm_head.org_vocab_size)], (
                 confidence_features
@@ -1109,6 +1138,10 @@ class DSparkDraftMixin:
 
 
 class DSparkDraftModel(DSparkDraftMixin, DFlashDraftModel):
+    @property
+    def supports_vocab_parallel_draft_logits(self) -> bool:
+        return is_hip()
+
     def prune_to_ctx_kv_injection(self) -> None:
         self.markov_head = None
         self.confidence_head = None
