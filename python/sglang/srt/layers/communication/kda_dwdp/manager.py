@@ -1,4 +1,4 @@
-"""DWDP for Kimi-K3 KDA projections and replicated shared experts (``--kda-dwdp-size N``).
+"""DWDP for Kimi-K3 dense projections (``--kda-dwdp-size N``).
 
 Each group rank keeps 1/N of every sharded layer's weights; a layer's full weights are
 gathered into a rotating slot by copy-engine peer pulls before it runs.
@@ -33,7 +33,7 @@ NUM_SLOTS = 2
 
 _ONLINE_UPDATE_ERROR = (
     "Online weight updates are not supported with --kda-dwdp-size: the sharded "
-    "KDA projections and shared experts live in per-rank shards that are loaded once at "
+    "dense projections live in per-rank shards that are loaded once at "
     "startup and gathered into reused slots. Restart without --kda-dwdp-size to "
     "allow online updates."
 )
@@ -53,7 +53,6 @@ class DwdpWeights:
         device: torch.device,
         dummy_load: bool,
         release_after_attn: bool = False,
-        num_model_layers: Optional[int] = None,
     ):
         self.name = name
         self.layers = list(layers)
@@ -63,12 +62,6 @@ class DwdpWeights:
         self._group, self._group_rank, self._group_size = group, group_rank, group_size
         self._device, self._dummy_load = device, dummy_load
         self._release_after_attn = release_after_attn
-        self._wrap_after_attn = (
-            release_after_attn
-            and num_model_layers is not None
-            and self.layers[-1] == num_model_layers - 1
-            and len(self.layers) % NUM_SLOTS != 0
-        )
         self._store: Optional[ShardStore] = None
         self._prefetch: Optional[SlotPrefetcher] = None
         self._running: Optional[int] = None
@@ -77,8 +70,25 @@ class DwdpWeights:
     def is_bound(self) -> bool:
         return self._store is not None
 
-    def can_bind_proj(self, proj, *, kind: str) -> bool:
+    def _check_unquantized(self, layer_idx: int, proj) -> None:
+        if isinstance(proj, LinearBase) and not isinstance(
+            proj.quant_method, UnquantizedLinearMethod
+        ):
+            raise ValueError(
+                f"--kda-dwdp-size shards unquantized weights only: layer "
+                f"{layer_idx} {self.name} uses {type(proj.quant_method).__name__}"
+            )
+
+    def can_bind_proj(
+        self,
+        proj,
+        *,
+        kind: str,
+        dtype: Optional[torch.dtype] = None,
+    ) -> bool:
         """Whether ``proj`` (``'col'``, ``'row'``, or ``'replicated'``) can be sharded."""
+        if kind not in ("col", "row", "replicated"):
+            raise ValueError(f"Unknown DWDP projection kind: {kind!r}")
         if proj is None:
             return False
         if isinstance(proj, LinearBase) and not isinstance(
@@ -88,12 +98,15 @@ class DwdpWeights:
         w = proj.weight
         if not isinstance(w, torch.Tensor) or w.ndim != 2:
             return False
+        if dtype is not None and w.dtype != dtype:
+            return False
         if kind == "col":
-            blocks = (
-                len(proj.output_sizes)
-                if isinstance(proj, MergedColumnParallelLinear)
-                else 1
-            )
+            if isinstance(proj, MergedColumnParallelLinear):
+                if not proj.output_sizes or len(set(proj.output_sizes)) != 1:
+                    return False
+                blocks = len(proj.output_sizes)
+            else:
+                blocks = 1
             return w.shape[0] % (blocks * self._group_size) == 0
         if kind == "row":
             return (
@@ -120,41 +133,30 @@ class DwdpWeights:
     ) -> None:
         """Bind any mix of column-parallel, row-parallel, and replicated weights into one unit."""
         entries: List[Tuple[str, object, int]] = []
-        for proj in col_projs:
-            if isinstance(proj, LinearBase) and not isinstance(
-                proj.quant_method, UnquantizedLinearMethod
-            ):
-                raise ValueError(
-                    f"--kda-dwdp-size shards unquantized weights only: layer "
-                    f"{layer_idx} {self.name} uses {type(proj.quant_method).__name__}"
-                )
-            blocks = (
-                len(proj.output_sizes)
-                if isinstance(proj, MergedColumnParallelLinear)
-                else 1
-            )
-            entries.append(("col", proj, blocks))
-        for proj in row_projs:
-            if isinstance(proj, LinearBase) and not isinstance(
-                proj.quant_method, UnquantizedLinearMethod
-            ):
-                raise ValueError(
-                    f"--kda-dwdp-size shards unquantized weights only: layer "
-                    f"{layer_idx} {self.name} uses {type(proj.quant_method).__name__}"
-                )
-            # Row-shard out_proj when rows divide group_size so every gather op
-            # is 1D contiguous (avoids strided cuMemcpy2DAsync).
-            out_row_blocks = 1 if proj.weight.shape[0] % self._group_size == 0 else 0
-            entries.append(("row", proj, out_row_blocks))
-        for proj in replicated_projs:
-            if isinstance(proj, LinearBase) and not isinstance(
-                proj.quant_method, UnquantizedLinearMethod
-            ):
-                raise ValueError(
-                    f"--kda-dwdp-size shards unquantized weights only: layer "
-                    f"{layer_idx} {self.name} uses {type(proj.quant_method).__name__}"
-                )
-            entries.append(("replicated", proj, 1))
+        for kind, projs in (
+            ("col", col_projs),
+            ("row", row_projs),
+            ("replicated", replicated_projs),
+        ):
+            for proj in projs:
+                self._check_unquantized(layer_idx, proj)
+                if kind == "col":
+                    if isinstance(proj, MergedColumnParallelLinear):
+                        if not proj.output_sizes or len(set(proj.output_sizes)) != 1:
+                            raise ValueError(
+                                f"DWDP {self.name}: layer {layer_idx} merged projection "
+                                f"has unequal output_sizes {proj.output_sizes}"
+                            )
+                        blocks = len(proj.output_sizes)
+                    else:
+                        blocks = 1
+                elif kind == "row":
+                    # Row-shard out_proj when rows divide group_size so every gather op
+                    # is 1D contiguous (avoids strided cuMemcpy2DAsync).
+                    blocks = 1 if proj.weight.shape[0] % self._group_size == 0 else 0
+                else:
+                    blocks = 1
+                entries.append((kind, proj, blocks))
         if not entries:
             return
 
@@ -285,8 +287,7 @@ class DwdpWeights:
 
     def on_attn_end(self, layer_idx: int) -> None:
         # Attention-phase families finish reading weights right after attention;
-        # releasing their slot early also lets a family ending on the final
-        # model layer issue unit 0 for the next forward without a wrap stall.
+        # releasing their slot early frees it before the MoE block runs.
         if (
             self._release_after_attn
             and self._running is not None
@@ -294,8 +295,6 @@ class DwdpWeights:
         ):
             self._prefetch.release(self._running)
             self._running = None
-            if self._wrap_after_attn and layer_idx == self.layers[-1]:
-                self._prefetch.issue(0)
 
     def wait_issued(self) -> None:
         self._prefetch.wait_issued()
@@ -312,7 +311,6 @@ class KdaDwdp:
         shared_expert_layers: Sequence[int],
         mla_layers: Sequence[int] = (),
         latent_layers: Sequence[int] = (),
-        num_model_layers: Optional[int] = None,
         dummy_load: bool,
     ):
         par = get_parallel()
@@ -328,7 +326,6 @@ class KdaDwdp:
             group_size=group_size,
             device=torch.device("cuda", torch.cuda.current_device()),
             dummy_load=dummy_load,
-            num_model_layers=num_model_layers,
         )
         self.shared = (
             DwdpWeights("shared experts", shared_expert_layers, **common)
