@@ -1726,32 +1726,43 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
             and dst_attn_tp_size is not None
             and dst_attn_tp_size != self.attn_tp_size
         )
+        skip_target = False
         if slice_draft:
             if (
                 dst_tp_rank is None
                 or dst_kv_item_len is None
-                or dst_kv_item_lens is None
+                or not dst_kv_item_lens
             ):
-                raise ValueError("Hybrid draft TP slicing requires destination layout")
+                logger.error("Hybrid draft TP slicing requires destination layout")
+                return -1
             draft_total_kv_heads = self.kv_args.draft_total_kv_head_num
             num_target -= self.kv_args.num_draft_entries
             if num_target < 0:
-                raise ValueError("Invalid draft KV entry count")
+                logger.error("Invalid draft KV entry count")
+                return -1
+            if self.attn_tp_size > dst_attn_tp_size:
+                # Every source rank sends its draft head shard, but only the
+                # first rank in each group sends the replicated target pages.
+                skip_target = (self.kv_args.engine_rank % self.attn_tp_size) % (
+                    self.attn_tp_size // dst_attn_tp_size
+                ) != 0
 
-        ret = self._send_kvcache_generic(
-            mooncake_session_id=mooncake_session_id,
-            item_lens=self.kv_args.kv_item_lens[:num_target],
-            prefill_data_indices=prefill_kv_indices,
-            dst_data_indices=dst_kv_indices,
-            executor=executor,
-            force_flat=get_memory().enable_unified_memory,
-            src_layer_ids=self.kv_args.kv_layer_ids[:num_target],
-            dst_layer_ids=dst_layer_ids,
-            dst_device_data_indices=dst_device_kv_indices,
-            dst_device_entries=dst_device_entries,
-            src_keys=self._local_keys.kv[:num_target],
-            dst_keys=self._peers[mooncake_session_id].keys.kv,
-        )
+        ret = 0
+        if not skip_target:
+            ret = self._send_kvcache_generic(
+                mooncake_session_id=mooncake_session_id,
+                item_lens=self.kv_args.kv_item_lens[:num_target],
+                prefill_data_indices=prefill_kv_indices,
+                dst_data_indices=dst_kv_indices,
+                executor=executor,
+                force_flat=get_memory().enable_unified_memory,
+                src_layer_ids=self.kv_args.kv_layer_ids[:num_target],
+                dst_layer_ids=dst_layer_ids,
+                dst_device_data_indices=dst_device_kv_indices,
+                dst_device_entries=dst_device_entries,
+                src_keys=self._local_keys.kv[:num_target],
+                dst_keys=self._peers[mooncake_session_id].keys.kv,
+            )
 
         if ret != 0 or not slice_draft:
             return ret
@@ -2276,7 +2287,8 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
         if dst_kv_item_lens is None:
             dst_kv_item_lens = [dst_kv_item_len] * len(dst_kv_ptrs)
         if len(dst_kv_ptrs) != len(dst_kv_item_lens):
-            raise ValueError("Destination KV pointers and item lengths must match")
+            logger.error("Destination KV pointers and item lengths must match")
+            return -1
 
         page_size = self.kv_args.page_size
 
@@ -2318,7 +2330,8 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                 )
             ]
         elif src_entry_start:
-            raise ValueError("Explicit KV entry ranges require layer IDs")
+            logger.error("Explicit KV entry ranges require layer IDs")
+            return -1
         else:
             src_k_ptrs, src_v_ptrs, dst_k_ptrs, dst_v_ptrs, layers_current_pp_stage = (
                 self.get_mha_kv_ptrs_with_pp(
@@ -2349,16 +2362,18 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                 or src_head_len <= 0
                 or src_head_len != dst_head_len
             ):
-                raise ValueError("Source and destination KV head widths must match")
+                logger.error("Source and destination KV head widths must match")
+                return -1
 
             src_head_slice_offset = src_head_start_offset * src_head_len
             dst_head_slice_offset = dst_head_start_offset * src_head_len
             transfer_len = num_heads_to_send * src_head_len
             if transfer_len > src_token_len or transfer_len > dst_token_len:
-                raise ValueError(
+                logger.error(
                     f"[{mooncake_session_id}] slice size {transfer_len} exceeds "
                     f"token slots src={src_token_len}, dst={dst_token_len}"
                 )
+                return -1
 
             src_token_slot_offsets = (
                 tokens_per_page * src_token_len + src_head_slice_offset
@@ -2732,7 +2747,12 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                 self.attn_tp_size // info.dst_attn_tp_size
             )
             if sub_rank != 0:
-                skip_kv = True
+                # The target is replicated, but appended MHA draft entries
+                # carry a distinct head shard on every source rank.
+                skip_kv = not (
+                    self.kv_args.num_draft_entries > 0
+                    and self.kv_args.draft_total_kv_head_num > 0
+                )
                 # Hybrid-MLA KV is replicated across these source ranks, but
                 # TP-sharded state needs every rank for the aggregation path.
 
