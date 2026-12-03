@@ -104,22 +104,20 @@ class TestSchedulerMoeConfig(CustomTestCase):
         built its layers with auto, as not passed explicitly, even under
         --moe-runner-backend flashinfer_cutlass. STANDALONE and EAGLE drafts are
         both built inside the speculative runner and all-to-all contexts."""
-        self._init_dense_target_with_draft(draft="moe")
-        for worker, contexts in (
-            ("standalone", _DRAFT_BUILD_CONTEXTS),
-            ("eagle", _DRAFT_BUILD_CONTEXTS),
-        ):
-            with self.subTest(worker=worker), ExitStack() as built:
-                for context in contexts:
-                    built.enter_context(context())
-                self.assertEqual(
-                    get_moe_runner_backend(), MoeRunnerBackend.FLASHINFER_CUTLASS
-                )
-                self.assertTrue(
-                    is_moe_runner_backend_explicit(
-                        backend=MoeRunnerBackend.FLASHINFER_CUTLASS
+        for algorithm in ("STANDALONE", "EAGLE"):
+            with self.subTest(algorithm=algorithm):
+                self._init_dense_target_with_draft(draft="moe", algorithm=algorithm)
+                with ExitStack() as built:
+                    for context in _DRAFT_BUILD_CONTEXTS:
+                        built.enter_context(context())
+                    self.assertEqual(
+                        get_moe_runner_backend(), MoeRunnerBackend.FLASHINFER_CUTLASS
                     )
-                )
+                    self.assertTrue(
+                        is_moe_runner_backend_explicit(
+                            backend=MoeRunnerBackend.FLASHINFER_CUTLASS
+                        )
+                    )
 
     def test_draft_path_without_a_speculative_algorithm_is_not_read(self):
         """Without --speculative-algorithm the draft is never loaded, so its
