@@ -1,0 +1,161 @@
+from __future__ import annotations
+
+import sys
+from types import SimpleNamespace
+from unittest.mock import patch
+
+import pytest
+import torch
+
+from sglang.kernels.ops.attention.dsa.sail.topk import topk_prefill_bf16
+from sglang.srt.environ import envs
+from sglang.test.ci.ci_register import register_cuda_ci
+
+register_cuda_ci(est_time=60, stage="base-b-kernel-unit", runner_config="1-gpu-large")
+
+pytestmark = pytest.mark.skipif(
+    not torch.cuda.is_available()
+    or torch.version.hip is not None
+    or torch.cuda.get_device_capability()[0] < 8,
+    reason="BF16 streaming top-k requires a CUDA SM80+ device",
+)
+
+
+def _check(scores, starts, ends, table, output, raw, page_size):
+    for row in range(scores.shape[0]):
+        start, end = starts[row].item(), ends[row].item()
+        count = min(output.shape[1], max(0, end - start))
+        selected = raw[row, :count].long()
+        assert selected.unique().numel() == count
+        assert ((selected >= 0) & (selected < end - start)).all()
+        actual = scores[row, start:end][selected].sort().values
+        expected = scores[row, start:end].topk(count).values.sort().values
+        torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+        mapped = table[row, selected // page_size] * page_size + selected % page_size
+        torch.testing.assert_close(output[row, :count], mapped.int(), rtol=0, atol=0)
+        assert (output[row, count:] == -1).all()
+        assert (raw[row, count:] == -1).all()
+
+
+@pytest.mark.parametrize("topk", [300, 512, 2048])
+@pytest.mark.parametrize("length", [1000, 16383, 16389, 32771])
+@pytest.mark.parametrize("ties", [False, True])
+def test_windows_and_ties(topk, length, ties):
+    if torch.cuda.get_device_capability()[0] < 8:
+        pytest.skip("cp.async requires SM80+")
+    torch.manual_seed(42)
+    width = length + 9
+    # Odd row strides and starts exercise both register and streaming boundaries.
+    scores = torch.randn(3, width + 2, dtype=torch.bfloat16, device="cuda")[:, :width]
+    if ties:
+        scores.fill_(1)
+    starts = torch.tensor([1, 3, 7], dtype=torch.int32, device="cuda")
+    ends = torch.tensor(
+        [1, 3 + length, 7 + min(length, topk - 1)], dtype=torch.int32, device="cuda"
+    )
+    pages = (length + 63) // 64
+    table = (
+        torch.arange(3 * pages, dtype=torch.int32, device="cuda")
+        .reshape(3, pages)
+        .flip(1)
+    )
+    output = torch.full((3, topk), -99, dtype=torch.int32, device="cuda")
+    raw = torch.empty_like(output)
+    topk_prefill_bf16(scores, starts, ends, table, output, 64, raw)
+    _check(scores, starts, ends, table, output, raw, 64)
+
+
+def test_graph_replay_and_empty_batch():
+    if torch.cuda.get_device_capability()[0] < 8:
+        pytest.skip("cp.async requires SM80+")
+    scores = torch.randn(2, 17000, dtype=torch.bfloat16, device="cuda")
+    starts = torch.tensor([1, 3], dtype=torch.int32, device="cuda")
+    ends = torch.tensor([16000, 16999], dtype=torch.int32, device="cuda")
+    table = torch.arange(2 * 266, dtype=torch.int32, device="cuda").reshape(2, 266)
+    output = torch.empty(2, 512, dtype=torch.int32, device="cuda")
+    raw = torch.empty_like(output)
+    topk_prefill_bf16(scores, starts, ends, table, output, 64, raw)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        topk_prefill_bf16(scores, starts, ends, table, output, 64, raw)
+    ends.copy_(torch.tensor([1, 500], dtype=torch.int32, device="cuda"))
+    graph.replay()
+    _check(scores, starts, ends, table, output, raw, 64)
+    topk_prefill_bf16(scores[:0], starts[:0], ends[:0], table[:0], output[:0], 64)
+
+
+@pytest.mark.parametrize("explicit_owners", [False, True])
+@pytest.mark.parametrize("use_native", [False, True])
+def test_metadata_query_owners(explicit_owners, use_native):
+    from sglang.srt.hardware_backend.sail.attention.dsa_backend import (
+        SailDSAIndexerMetadata,
+    )
+    from sglang.srt.layers.attention.dsa.dsa_topk_backend import TopkTransformMethod
+
+    # Equal query/request counts do not imply identity ownership: request 0 is empty.
+    table = torch.tensor([[10], [20]], dtype=torch.int32, device="cuda")
+    lengths = torch.tensor([2, 3], dtype=torch.int32, device="cuda")
+    metadata = SailDSAIndexerMetadata(
+        attn_metadata=SimpleNamespace(
+            real_page_table=table,
+            page_table_1=(
+                table[:, :, None] * 64
+                + torch.arange(64, dtype=torch.int32, device="cuda")
+            ).flatten(1),
+            page_size=64,
+            cu_seqlens_q=torch.tensor([0, 0, 2], dtype=torch.int32, device="cuda"),
+            dsa_seqlens_expanded=lengths,
+            topk_indices_offset=None,
+            token_to_batch_idx=None,
+        ),
+        topk_transform_method=TopkTransformMethod.PAGED,
+    )
+    kwargs = {}
+    if explicit_owners:
+        kwargs["batch_idx_list"] = torch.tensor(
+            [1, 1], dtype=torch.int32, device="cuda"
+        )
+    with (
+        envs.SGLANG_DSA_USE_DSV4_BF16_TOPK.override(use_native),
+        envs.SGLANG_DSA_FUSE_TOPK.override(True),
+        envs.SGLANG_OPT_USE_TOPK_V2.override(False),
+    ):
+        result = metadata.topk_transform(
+            torch.ones(2, 8, dtype=torch.bfloat16, device="cuda"), 2048, **kwargs
+        )
+    expected = torch.full_like(result, -1)
+    expected[0, :2] = torch.tensor([1280, 1281], dtype=torch.int32, device="cuda")
+    expected[1, :3] = torch.tensor([1280, 1281, 1282], dtype=torch.int32, device="cuda")
+    torch.testing.assert_close(result, expected, rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float32])
+def test_unfused_dtype_contract(dtype):
+    from sglang.srt.hardware_backend.sail.attention.dsa_backend import (
+        SailDSAIndexerMetadata,
+    )
+    from sglang.srt.layers.attention.dsa.dsa_indexer_metadata import DSAIndexerMetadata
+    from sglang.srt.layers.attention.dsa.dsa_topk_backend import TopkTransformMethod
+
+    metadata = SailDSAIndexerMetadata(
+        attn_metadata=SimpleNamespace(),
+        topk_transform_method=TopkTransformMethod.RAGGED,
+        force_unfused_topk=True,
+    )
+    scores = torch.arange(14, dtype=dtype, device="cuda").reshape(2, 7)
+
+    def consume(self, logits, topk, **kwargs):
+        assert logits.dtype == torch.float32
+        if dtype == torch.bfloat16:
+            assert logits.stride(0) % 4 == 0
+        else:
+            assert logits is scores
+        return logits[:, :topk]
+
+    with patch.object(DSAIndexerMetadata, "topk_transform", consume):
+        result = metadata.topk_transform(scores, 3)
+    torch.testing.assert_close(result, scores[:, :3].float(), rtol=0, atol=0)
+
+
+if __name__ == "__main__":
+    sys.exit(pytest.main([__file__]))

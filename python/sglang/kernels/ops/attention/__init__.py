@@ -101,6 +101,24 @@ for _name in ("mqa_logits", "paged_mqa_logits"):
     )
 del _name
 
+register_kernel(
+    KernelSpec(
+        op="attention.sail_dsa_topk_prefill_bf16",
+        backend=KernelBackend.JIT,
+        target="sglang.kernels.ops.attention.dsa.sail.topk:topk_prefill_bf16",
+        capabilities=frozenset({CapabilityRequirement.cuda(min_sm=(8, 0))}),
+    )
+)
+
+register_kernel(
+    KernelSpec(
+        op="attention.sail_dsa_topk_transform_ragged_bf16",
+        # SAIL DeepSelect wheel; Triton packs windows with nonzero starts.
+        backend=KernelBackend.AOT,
+        target="sglang.kernels.ops.attention.dsa.sail.topk:topk_transform_ragged_bf16",
+        capabilities=frozenset({CapabilityRequirement.cuda(min_sm=(8, 0))}),
+    )
+)
 
 register_kernel(
     KernelSpec(
