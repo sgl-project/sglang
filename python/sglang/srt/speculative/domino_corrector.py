@@ -526,7 +526,7 @@ class CorrectorDraftSampler:
         num_unary_slots: int,
         candidate_pool_size: int,
         sampling_enabled: bool,
-        sampling_params_table: Optional["SamplingParamsTable"],
+        sampling_params_table: "SamplingParamsTable",
         max_bs: int,
     ):
         self.corrector = corrector
@@ -579,11 +579,9 @@ class CorrectorDraftSampler:
         device = self.out.device
         temperatures = torch.empty((bs,), dtype=torch.float32, device=device)
         greedy_mask = torch.empty((bs,), dtype=torch.bool, device=device)
+        self._force_greedy.set(sampling_info.facts.all_greedy)
         self._resolve_rows(
-            req_pool_indices[:bs],
-            torch.tensor([sampling_info.facts.all_greedy], device=device),
-            temperatures,
-            greedy_mask,
+            req_pool_indices[:bs], self._force_greedy.flag, temperatures, greedy_mask
         )
         return CorrectorSampling(
             temperatures=temperatures,

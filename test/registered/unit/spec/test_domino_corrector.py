@@ -335,6 +335,7 @@ class TestCorrectorDraftSampler(unittest.TestCase):
             table = sp_pool.SamplingParamsTable(3, "cpu")
         table.values[table.TEMPERATURE].view(torch.float32)[2] = 0.8
         table.values[table.TOP_K, 2] = 50
+        table.values[table.TOP_K, 1] = 1
 
         def sampler(num_unary_slots, candidate_pool_size, sampling_enabled=False):
             return CorrectorDraftSampler(
@@ -392,8 +393,7 @@ class TestCorrectorDraftSampler(unittest.TestCase):
                 )
                 torch.testing.assert_close(eager, expected)
 
-        # Sampled: request 0 draws, request 1 (padding slot 0) is greedy, slot 1 is
-        # uncorrected.
+        # Sampled: request 0 draws, request 1 is greedy, slot 1 is uncorrected.
         sampling_info = SimpleNamespace(facts=SamplingFacts())
         head = sampler(1, 5, sampling_enabled=True)
         head.prepare_step(bs=2, sampling_info=sampling_info)
@@ -426,10 +426,18 @@ class TestCorrectorDraftSampler(unittest.TestCase):
         torch.testing.assert_close(dense[1], point_mass[1])
         self.assertLess(dense[0, 1:].max().item(), 1.0)
 
-        # An all-greedy batch drafts every row by argmax at temperature 1.
-        head.prepare_step(
-            bs=2, sampling_info=SimpleNamespace(facts=SamplingFacts(all_greedy=True))
+        mixed = head.eager_sampling(
+            bs=2, sampling_info=sampling_info, req_pool_indices=torch.tensor([2, 1])
         )
+        self.assertEqual(mixed.greedy_mask.tolist(), [False, True])
+        torch.testing.assert_close(mixed.temperatures, torch.tensor([0.8, 1.0]))
+        all_greedy = SimpleNamespace(facts=SamplingFacts(all_greedy=True))
+        forced = head.eager_sampling(
+            bs=2, sampling_info=all_greedy, req_pool_indices=torch.tensor([2, 1])
+        )
+        self.assertTrue(forced.greedy_mask.all())
+        torch.testing.assert_close(forced.temperatures, torch.ones(2))
+        head.prepare_step(bs=2, sampling_info=all_greedy)
         capture(head)
         self.assertTrue(head.greedy_mask.all())
         torch.testing.assert_close(head.temperatures, torch.ones(2))
