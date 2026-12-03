@@ -25,6 +25,7 @@ from ray.util.placement_group import PlacementGroup
 from ray.util.scheduling_strategies import PlacementGroupSchedulingStrategy
 
 from sglang.srt.arg_groups.overrides import declare_resolution
+from sglang.srt.dllm.config import NEMOTRON_DIFFUSION_ALGORITHMS
 from sglang.srt.entrypoints.engine import (
     Engine,
     SchedulerInitResult,
@@ -233,6 +234,8 @@ class RayEngine(Engine):
         # Set before super().__init__(): it launches the subprocesses, which need
         # the group to schedule the scheduler actors onto.
         self._placement_group = kwargs.pop("placement_group", None)
+        if kwargs.get("dllm_algorithm") in NEMOTRON_DIFFUSION_ALGORITHMS:
+            kwargs.setdefault("use_ray", True)
         if "log_level" not in kwargs:
             kwargs["log_level"] = "error"
         # Schedulers are separate Ray actors; default to the Ray-backed

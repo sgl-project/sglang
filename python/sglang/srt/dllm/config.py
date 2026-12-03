@@ -4,6 +4,8 @@ from sglang.srt.arg_groups.model_override_base import resolving_view
 from sglang.srt.configs.model_config import ModelConfig
 from sglang.srt.server_args import ServerArgs
 
+NEMOTRON_DIFFUSION_ALGORITHMS = ("NemotronFastDiffuser", "NemotronLinearSpec")
+
 
 class DllmConfig:
     def __init__(
@@ -18,6 +20,7 @@ class DllmConfig:
         capture_input_preparation: bool = False,
         delete_token_id: int | None = None,
         split_token_id: int | None = None,
+        retains_causal_prefix: bool = False,
     ):
         self.algorithm = algorithm
         self.algorithm_config = algorithm_config
@@ -27,6 +30,7 @@ class DllmConfig:
         self.first_done_first_out_mode = first_done_first_out_mode
         self.requires_separate_context_encoding = requires_separate_context_encoding
         self.capture_input_preparation = capture_input_preparation
+        self.retains_causal_prefix = retains_causal_prefix
         self.delete_token_id = delete_token_id
         self.split_token_id = split_token_id
 
@@ -64,6 +68,29 @@ class DllmConfig:
         if not architectures:
             raise RuntimeError("The model config does not declare an architecture")
         arch = architectures[0]
+        # Other models may not define these diffusion config fields.
+        if arch == "NemotronLabsDiffusionModel":
+            mask_id = model_config.hf_config.mask_token_id
+            vocab_size = model_config.vocab_size
+            if isinstance(mask_id, bool) or not isinstance(mask_id, int):
+                raise ValueError(
+                    f"mask_token_id must be an integer token ID, got {mask_id!r}"
+                )
+            if vocab_size < 2:
+                raise ValueError(
+                    "NemotronLabsDiffusionModel requires vocab_size >= 2 so at "
+                    f"least one non-mask token exists, got {vocab_size}"
+                )
+            if not 0 <= mask_id < vocab_size:
+                raise ValueError(
+                    "mask_token_id must be within the model vocabulary "
+                    f"[0, {vocab_size}), got {mask_id}"
+                )
+            DLLM_PARAMS[arch] = {
+                "block_size": model_config.hf_config.block_size,
+                "mask_id": mask_id,
+                "algorithms": NEMOTRON_DIFFUSION_ALGORITHMS,
+            }
         if arch in DLLM_PARAMS:
             params = DLLM_PARAMS[arch]
             block_size = params["block_size"]
@@ -86,6 +113,13 @@ class DllmConfig:
             raise ValueError(
                 f"{cfg.dllm_algorithm} does not support model architecture {arch}"
             )
+
+        allowed_algorithms = params.get("algorithms")
+        if (
+            allowed_algorithms is not None
+            and cfg.dllm_algorithm not in allowed_algorithms
+        ):
+            raise ValueError(f"{arch} requires one of {allowed_algorithms}")
 
         delete_token_id = None
         split_token_id = None
@@ -145,13 +179,46 @@ class DllmConfig:
                     "`pip install pyyaml`"
                 )
             with open(cfg.dllm_algorithm_config, "r") as f:
-                algorithm_config = yaml.safe_load(f) or {}
+                loaded = yaml.safe_load(f)
+            algorithm_config = {} if loaded is None else loaded
 
             if not isinstance(algorithm_config, dict):
                 raise ValueError("The dLLM algorithm config must be a YAML mapping")
 
             # Parse common algorithm configurations
             block_size = algorithm_config.get("block_size", block_size)
+
+        if arch == "NemotronLabsDiffusionModel":
+            if (
+                isinstance(block_size, bool)
+                or not isinstance(block_size, int)
+                or block_size < 2
+            ):
+                raise ValueError(
+                    f"{cfg.dllm_algorithm} block_size must be an integer >= 2"
+                )
+            if (
+                cfg.max_prefill_tokens is not None
+                and block_size > cfg.max_prefill_tokens
+            ):
+                raise ValueError(
+                    f"{cfg.dllm_algorithm} block_size ({block_size}) exceeds "
+                    f"max_prefill_tokens ({cfg.max_prefill_tokens})"
+                )
+            min_capacity = block_size + 8
+            if model_config.context_len < min_capacity:
+                raise ValueError(
+                    f"{cfg.dllm_algorithm} context_len ({model_config.context_len}) "
+                    f"leaves no prompt headroom for block_size ({block_size}), "
+                    f"requires at least {min_capacity} tokens"
+                )
+            if cfg.max_total_tokens is not None and cfg.max_total_tokens < min_capacity:
+                raise ValueError(
+                    f"{cfg.dllm_algorithm} max_total_tokens ({cfg.max_total_tokens}) "
+                    f"leaves no prompt headroom for block_size ({block_size}), "
+                    f"requires at least {min_capacity} tokens"
+                )
+            algorithm_cls.validate_algorithm_config(algorithm_config)
 
         checkpoint_block_size = getattr(model_config.hf_config, "block_size", None)
         if (
@@ -179,6 +246,7 @@ class DllmConfig:
                 algorithm_cls.capture_input_preparation
                 and algorithm_config.get("capture_input_preparation", True)
             ),
+            retains_causal_prefix=algorithm_cls.retains_causal_prefix,
             delete_token_id=delete_token_id,
             split_token_id=split_token_id,
         )
