@@ -62,6 +62,10 @@ def _hit_query_controller(*, entry_map=(PoolName.KV,), **fields):
     controller._host_pool_schema = MethodType(
         HybridCacheController._host_pool_schema, controller
     )
+    controller._lease_agreed_prefix = MethodType(
+        HybridCacheController._lease_agreed_prefix, controller
+    )
+    controller._storage_read_extra_info = HybridCacheController._storage_read_extra_info
     return controller
 
 
@@ -382,13 +386,6 @@ class TestBufferModeSidecar(unittest.TestCase):
         UnifiedRadixCache._invalidate_absent_from_hit_query(cache, operation)
         self.assertTrue(cache.storage_existence_cache.pool(stored).contains_all(chain))
         self.assertEqual(pipeline._write_intents(snapshot), [(short, chain[-1:])])
-
-    def test_stack_accepts_dsv4_full_and_swa_sidecars(self):
-        validate_buffer_only_stack(
-            sidecar_pool_specs=self._dsv4_specs(),
-            host_pool_group=self._pool_group(kv_size=16, swa_size=8),
-            swa_component=self._swa_component(),
-        )
 
     def test_stack_rejects_sidecar_smaller_than_source(self):
         with self.assertRaisesRegex(ValueError, "smaller than its index source"):

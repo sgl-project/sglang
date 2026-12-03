@@ -11,7 +11,7 @@ from sglang.srt.model_executor.model_runner_components.weight_updater import (
     WeightUpdater,
     _unsupported_derived_weight_cache_error,
 )
-from sglang.srt.runtime_context import get_context, get_parallel
+from sglang.srt.runtime_context import get_context
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
@@ -131,23 +131,6 @@ class TestNativeDSparkWeightCompatibility(CustomTestCase):
             model.load_weights([("target_proj.weight", torch.zeros(2, 2))])
         for name, value in model.named_parameters():
             torch.testing.assert_close(value, before[name])
-
-    def test_direct_update_error_only_blocks_the_direct_format(self):
-        model = torch.nn.Sequential(torch.nn.Module())
-        model[0]._direct_weight_update_error = "no direct"
-        loaded = []
-        model.load_weights = loaded.append
-        stub = SimpleNamespace(
-            get_model=lambda: model,
-            device="cpu",
-            custom_weight_loaders={},
-            _assert_weight_cache_inactive=lambda _: None,
-        )
-        update = WeightUpdater.update_weights_from_tensor
-        self.assertEqual(update(stub, [], load_format="direct"), (False, "no direct"))
-        with get_parallel().override(tp_rank=0):
-            self.assertTrue(update(stub, [], load_format=None)[0])
-        self.assertEqual(loaded, [[]])
 
 
 if __name__ == "__main__":

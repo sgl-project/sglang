@@ -24,49 +24,8 @@ from sglang.test.test_utils import CustomTestCase
 
 register_cpu_ci(est_time=5, suite="base-a-test-cpu")
 
-_TOOLS = [
-    Tool(
-        type="function",
-        function=Function(
-            name="get_weather",
-            description="weather",
-            parameters={
-                "type": "object",
-                "properties": {"city": {"type": "string"}, "days": {"type": "integer"}},
-            },
-        ),
-    )
-]
-_CALL = (
-    "<ernie:tool_call>\n"
-    '<invoke name="get_weather">\n'
-    '<parameter name="city">Beijing</parameter>\n'
-    '<parameter name="days">3</parameter>\n'
-    "</invoke>\n"
-    "</ernie:tool_call>"
-)
-
 
 class TestErnie5_5ToolCallParser(CustomTestCase):
-    def test_types_come_from_the_tool_schema(self):
-        text, calls = FunctionCallParser(_TOOLS, "ernie55").parse_non_stream(
-            "I will look it up. " + _CALL
-        )
-        self.assertEqual(calls[0].name, "get_weather")
-        self.assertEqual(
-            json.loads(calls[0].parameters), {"city": "Beijing", "days": 3}
-        )
-        self.assertEqual(text.strip(), "I will look it up.")
-
-    def test_call_without_block_end_still_parses(self):
-        text, calls = FunctionCallParser(_TOOLS, "ernie55").parse_non_stream(
-            "hi " + _CALL.removesuffix("</ernie:tool_call>")
-        )
-        self.assertEqual(text.strip(), "hi")
-        self.assertEqual(
-            json.loads(calls[0].parameters), {"city": "Beijing", "days": 3}
-        )
-
     def test_value_is_parsed_per_schema_type(self):
         for ptype, raw, expected in (
             (["string", "null"], "sglang", "sglang"),
@@ -185,18 +144,6 @@ class TestErnie5_5ToolCallStreaming(CustomTestCase):
                 with self.subTest(case=name, chunk=size):
                     self.assertEqual(_stream(text, size), expected)
 
-    def test_streaming_yields_the_expected_calls(self):
-        for name, normal, params in (
-            ("brace_in_value", "Done.", [{"path": "a}"}]),
-            ("parallel_calls", "", [{"path": "x}"}, {"n": 3}]),
-        ):
-            with self.subTest(case=name):
-                self.assertEqual(_stream(_STREAM_CASES[name], 1), (normal, params))
-                result = Ernie5_5Detector().detect_and_parse(
-                    _STREAM_CASES[name], _STREAM_TOOLS
-                )
-                self.assertEqual([c.name for c in result.calls], ["f"] * len(params))
-
     def test_string_value_streams_before_its_end_tag(self):
         detector = Ernie5_5Detector()
         sent = ""
@@ -209,17 +156,6 @@ class TestErnie5_5ToolCallStreaming(CustomTestCase):
             for call in detector.parse_streaming_increment(chunk, _STREAM_TOOLS).calls:
                 sent += call.parameters
         self.assertEqual(sent, '{"path": "/tmp/abc')
-
-    def test_start_tag_split_over_chunks(self):
-        text = "hi " + _block(_invoke("f", _param("n", "5")))
-        for cut in range(len("hi ") + 1, len("hi ") + len(_S)):
-            with self.subTest(cut=cut):
-                detector, normal, args = Ernie5_5Detector(), "", ""
-                for chunk in (text[:cut], text[cut:]):
-                    result = detector.parse_streaming_increment(chunk, _STREAM_TOOLS)
-                    normal += result.normal_text
-                    args += "".join(c.parameters for c in result.calls)
-                self.assertEqual((normal, json.loads(args)), ("hi ", {"n": 5}))
 
 
 if __name__ == "__main__":

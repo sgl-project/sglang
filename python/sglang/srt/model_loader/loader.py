@@ -49,6 +49,7 @@ from sglang.srt.model_loader.remote_instance_weight_loader_utils import (
     RemoteInstanceWeightLoaderBackend,
     get_remote_instance_transfer_engine_info_per_rank,
     register_memory_region,
+    trigger_transferring_weights_request,
 )
 from sglang.srt.runtime_context import (
     get_exec,
@@ -98,9 +99,6 @@ from sglang.srt.layers.quantization.base_config import (
 )
 from sglang.srt.layers.quantization.unquant import finalize_gfx115_weight_padding
 from sglang.srt.layers.radix_linear_attention import RadixLinearAttention
-from sglang.srt.model_loader.remote_instance_weight_loader_utils import (
-    trigger_transferring_weights_request,
-)
 from sglang.srt.model_loader.utils import (
     get_model_architecture,
     set_default_torch_dtype,
@@ -170,8 +168,6 @@ def device_loading_context(module: torch.nn.Module, target_device: torch.device)
         yield module
 
 
-logger = logging.getLogger(__name__)
-
 # The checkpoint files the default loader read, as (folder, files), by the weight source's
 # (model id or path, revision): state derived from the loaded weights (Paged Experts' expert
 # cache) keys on the files this start read, wherever they were found (a hub cache,
@@ -212,12 +208,26 @@ def _get_quantization_config(
         if quant_config is None:
             return None
         if _is_npu and model_config.quantization == "modelslim":
+            from sglang.srt.mem_cache.kv_cache_dtype import draft_reads_packed_dsa_kv
+
             draft_kv_cache_dtype = get_spec().speculative_draft_kv_cache_dtype
             requested_dtype = (
                 draft_kv_cache_dtype
                 if model_config.is_draft_model and draft_kv_cache_dtype is not None
                 else get_model().kv_cache_dtype
             )
+            if (
+                model_config.is_draft_model
+                and requested_dtype == "int8"
+                and not draft_reads_packed_dsa_kv(
+                    draft_model_config=model_config,
+                    draft_attention_backend=(
+                        get_spec().speculative_draft_attention_backend
+                    ),
+                )
+            ):
+                # The draft keeps its compute dtype (configure_kv_cache_dtype).
+                requested_dtype = "auto"
             quant_config.configure_kv_cache_quantization(requested_dtype)
         from sglang.srt.layers.quantization.fp8 import Fp8Config
 
@@ -479,9 +489,6 @@ class DefaultModelLoader(BaseModelLoader):
         hf_folder: str
         weight_files: Tuple[str, ...]
         use_safetensors: bool
-
-    counter_before_loading_weights: float = 0.0
-    counter_after_loading_weights: float = 0.0
 
     def __init__(self, load_config: LoadConfig):
         super().__init__(load_config)
@@ -788,8 +795,6 @@ class DefaultModelLoader(BaseModelLoader):
                 weights_iterator, source.prefix, self.load_config.draft_model_idx
             )
 
-        if self.counter_before_loading_weights == 0.0:
-            self.counter_before_loading_weights = time.perf_counter()
         # Apply the prefix.
         return ((source.prefix + name, tensor) for (name, tensor) in weights_iterator)
 
@@ -960,7 +965,6 @@ class DefaultModelLoader(BaseModelLoader):
                 weights_iterator(),
                 target_device,
             )
-        self.counter_after_loading_weights = time.perf_counter()
 
     def download_model(self, model_config: ModelConfig) -> None:
         self._prepare_weights(
@@ -1074,7 +1078,6 @@ class DefaultModelLoader(BaseModelLoader):
                 model, self._get_all_weights(model_config, model), target_device
             )
 
-        self.counter_after_loading_weights = time.perf_counter()
         return model.eval()
 
     @staticmethod
@@ -1254,7 +1257,6 @@ class QuantizedRLModelLoader(DefaultModelLoader):
     def __init__(self, load_config: LoadConfig):
         super().__init__(load_config)
         logger.info("[QuantizedRL] Profile-free FP8 quantization enabled")
-        self._initial_load_complete = False
 
     def _prepare_weights(
         self,
@@ -1351,7 +1353,6 @@ class QuantizedRLModelLoader(DefaultModelLoader):
                     quant_method.process_weights_after_loading(module)
 
         model.flash_rl_initial_load_complete = True
-        self._initial_load_complete = True
         logger.info("[QuantizedRL] Initial load complete")
 
     @staticmethod
@@ -2208,7 +2209,6 @@ class PreshardedModelLoader(DefaultModelLoader):
             del extras
             gc.collect()
 
-        self.counter_after_loading_weights = time.perf_counter()
         return model.eval()
 
     def _dump_state_to_disk(
@@ -2619,7 +2619,6 @@ class PreshardedModelLoader(DefaultModelLoader):
             if self._verify_on_load:
                 self._verify_rank_checksum(verify_hashes, plan, rank, presharded_dir)
 
-        self.counter_after_loading_weights = time.perf_counter()
         return model.eval()
 
 
@@ -2967,8 +2966,6 @@ class BitsAndBytesModelLoader(BaseModelLoader):
         else:
             self.column_parallel_weights_modules = []
 
-        self.model_type = type(model).__name__
-
         logger.info(
             "Loading weights with BitsAndBytes quantization.  May take a while ..."
         )
@@ -3101,7 +3098,9 @@ class GGUFModelLoader(BaseModelLoader):
     """
     Model loader that can load GGUF files. This is useful for loading models
     that are quantized with GGUF and saved in the GGUF format. This loader
-    supports loading both full models and sharded models.
+    supports loading both full models and sharded models. Plain DFlash drafts
+    with F32/F16/BF16 weights share the target embedding and output head and
+    are loaded without quantization.
     """
 
     def __init__(self, load_config: LoadConfig):
@@ -3186,22 +3185,34 @@ class GGUFModelLoader(BaseModelLoader):
         device_config: DeviceConfig,
     ) -> nn.Module:
 
+        from sglang.srt.hf_transformers.dflash_gguf import (
+            is_plain_dflash_gguf,
+            plain_dflash_gguf_weights,
+        )
+
         local_model_path = self._prepare_weights(model_config.model_path)
-        gguf_weights_map = self._get_gguf_weights_map(model_config)
-        # we can only know if tie word embeddings after mapping weights
-        if "lm_head.weight" in get_gguf_extra_tensor_names(
-            local_model_path, gguf_weights_map
-        ):
-            model_config.hf_config.update({"tie_word_embeddings": True})
+        plain_dflash = model_config.hf_config.architectures == [
+            "DFlashDraftModel"
+        ] and is_plain_dflash_gguf(local_model_path)
+        if not plain_dflash:
+            gguf_weights_map = self._get_gguf_weights_map(model_config)
+            # we can only know if tie word embeddings after mapping weights
+            if "lm_head.weight" in get_gguf_extra_tensor_names(
+                local_model_path, gguf_weights_map
+            ):
+                model_config.hf_config.update({"tie_word_embeddings": True})
+            quant_config = _get_quantization_config(model_config, self.load_config)
+            weights = self._get_weights_iterator(local_model_path, gguf_weights_map)
+        else:
+            # Plain DFlash weights are F32/F16/BF16, so no quantization is needed.
+            quant_config = None
+            weights = plain_dflash_gguf_weights(local_model_path)
 
         target_device = torch.device(device_config.device)
-        quant_config = _get_quantization_config(model_config, self.load_config)
         with set_default_torch_dtype(model_config.dtype):
             with target_device:
                 model = _initialize_model(model_config, self.load_config, quant_config)
-            model.load_weights(
-                self._get_weights_iterator(local_model_path, gguf_weights_map)
-            )
+            model.load_weights(weights)
 
             for _, module in model.named_modules():
                 quant_method = getattr(module, "quant_method", None)
@@ -3362,12 +3373,15 @@ class RemoteInstanceModelLoader(BaseModelLoader):
 
         start_get_weights_tic = time.time()
         with set_default_torch_dtype(model_config.dtype):
-            for _, tensor in model.named_parameters():
+            post_recv = getattr(model, "post_remote_instance_nccl_recv_tensor", None)
+            for name, tensor in model.named_parameters():
                 torch.distributed.broadcast(
                     tensor.data,
                     src=0,
                     group=client._model_update_group,
                 )
+                if post_recv is not None:
+                    post_recv(name, tensor.data)
             current_platform.synchronize()
 
             post_load_weights(model)
@@ -3624,9 +3638,6 @@ class IncModelLoader(DefaultModelLoader):
     Model loader that applies Intel AutoRound quantization
     """
 
-    def __init__(self, load_config: LoadConfig):
-        super().__init__(load_config)
-
     def load_model(
         self,
         *,
@@ -3727,10 +3738,6 @@ class ModelOptModelLoader(DefaultModelLoader):
     """
     Model loader that applies NVIDIA Model Optimizer quantization
     """
-
-    def __init__(self, load_config: LoadConfig):
-        super().__init__(load_config)
-        # Any ModelOpt specific initialization if needed
 
     def _setup_modelopt_quantization(
         self,
@@ -4276,7 +4283,8 @@ def get_model_loader(
 
     # Online modelopt_fp4 converts weights through DefaultModelLoader unless the
     # caller explicitly requests ModelOpt calibration/checkpoint/export work.
-    # Non-local loaders still own their weight transport path.
+    # Non-local loaders still own their weight transport path, and so does a
+    # weight-cache client (IPC_CACHE), which receives the daemon's weights.
     modelopt_fp4_online = (
         model_config
         and model_config.quantization == "modelopt_fp4"
@@ -4287,14 +4295,34 @@ def get_model_loader(
         model_config
         and not modelopt_fp4_online
         and load_config.load_format
-        not in (LoadFormat.RUNAI_STREAMER, LoadFormat.REMOTE_INSTANCE)
+        not in (
+            LoadFormat.RUNAI_STREAMER,
+            LoadFormat.REMOTE_INSTANCE,
+            LoadFormat.IPC_CACHE,
+        )
     )
 
-    if model_optloader_allowed and (
+    modelopt_quantization = model_config and (
         (hasattr(model_config, "modelopt_quant") and model_config.modelopt_quant)
         or model_config.quantization
         in ["modelopt_fp8", "modelopt_fp4", "modelopt_mixed", "modelopt"]
+    )
+    # A weight-cache client cannot run ModelOpt's load-time quantization
+    # (calibration, checkpoint restore or export); its disk fallback skips it too.
+    if (
+        load_config.load_format == LoadFormat.IPC_CACHE
+        and modelopt_quantization
+        and not modelopt_fp4_online
+        and not model_config._is_already_quantized()
     ):
+        raise ValueError(
+            "The weight cache serves a daemon's loaded weights and cannot "
+            "quantize this checkpoint with ModelOpt at load time (calibration, "
+            "checkpoint restore or export). Set --weight-cache-mode off to load "
+            "and quantize it from disk."
+        )
+
+    if model_optloader_allowed and modelopt_quantization:
         logger.info("Using ModelOptModelLoader due to ModelOpt quantization config.")
         return ModelOptModelLoader(load_config)
 

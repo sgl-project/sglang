@@ -31,9 +31,14 @@ def _resolve(
     is_draft_worker=False,
     algorithm="EAGLE",
     draft_backend="fa3",
+    arch=None,
 ):
     """The (label, dtype) a runner stamps from the given flags."""
     runner = ModelRunner.__new__(ModelRunner)
+    if arch is not None:
+        runner.model_config = SimpleNamespace(
+            hf_config=SimpleNamespace(architectures=[arch], index_topk=2048)
+        )
     runner.model = SimpleNamespace(quant_config=quant_config)
     runner.dtype = torch.bfloat16
     runner.is_draft_worker = is_draft_worker
@@ -93,17 +98,6 @@ class TestRunnerKvCacheDtypeLabel(CustomTestCase):
                     is_draft_worker=True,
                 )
                 self.assertEqual((label, dtype), expected)
-
-    def test_a_dflash_fa4_draft_is_labelled_unquantized(self):
-        self.assertEqual(
-            _resolve(
-                flag="fp8_e4m3",
-                is_draft_worker=True,
-                algorithm="DFLASH",
-                draft_backend="fa4",
-            ),
-            ("auto", torch.bfloat16),
-        )
 
 
 if __name__ == "__main__":

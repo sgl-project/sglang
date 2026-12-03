@@ -115,6 +115,8 @@ class RoutedExpertsCapturer(BaseTopkCapturer):
             topk_size=topk_size,
             device=device,
             name="routed_experts",
+            # Under PP the rows ride to the next stage instead of the host cache.
+            no_copy_to_cpu=get_schedule().launches_before_result or self.is_pipelined,
             device_topk_size=topk_size + num_fused_shared_experts,
             # Other ranks compute the same ids (or join the gather below) and
             # send nothing, so they keep no rows. Under PP every rank sends its
@@ -172,21 +174,6 @@ class RoutedExpertsCapturer(BaseTopkCapturer):
             target = context.tbo_parent_dp_offset
         self.device_cache.buffer[target + start : target + end, layer_id] = (
             topk_indices[source : source + end - start]
-        )
-
-    def on_forward_end(
-        self,
-        forward_batch: ForwardBatch,
-        can_run_graph: bool,
-        cuda_graph_batch: Optional[int],
-        no_copy_to_cpu: bool = False,
-    ) -> Optional[TopkCaptureOutput]:
-        # Under PP the rows ride to the next stage instead of the host cache.
-        return super().on_forward_end(
-            forward_batch=forward_batch,
-            can_run_graph=can_run_graph,
-            cuda_graph_batch=cuda_graph_batch,
-            no_copy_to_cpu=no_copy_to_cpu or self.is_pipelined,
         )
 
     def _get_local_slice(

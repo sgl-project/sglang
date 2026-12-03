@@ -17,6 +17,7 @@ from torch.nn.parameter import Parameter
 from sglang.kernels.fused_op import BaseFusedOp
 from sglang.srt.batch_invariant_ops import is_batch_invariant_mode_enabled
 from sglang.srt.environ import envs
+from sglang.srt.layers import deep_gemm_wrapper
 from sglang.srt.layers.amx_utils import (
     CPUQuantMethod,
     _amx_process_weight_after_loading,
@@ -51,13 +52,14 @@ from sglang.srt.runtime_context import (
 )
 from sglang.srt.utils import (
     cpu_has_amx_support,
-    get_bool_env_var,
     is_cpu,
     is_cuda,
     is_gfx95_supported,
     is_gfx115_supported,
+    is_gfx1250_supported,
     is_hip,
     is_npu,
+    is_sail,
     is_xpu,
     use_intel_amx_backend,
 )
@@ -79,7 +81,7 @@ _is_cuda = is_cuda()
 _is_hip = is_hip()
 _is_cpu = is_cpu()
 _is_npu = is_npu()
-_use_aiter = get_bool_env_var("SGLANG_USE_AITER") and _is_hip
+_use_aiter = envs.SGLANG_USE_AITER.get() and _is_hip
 _is_gfx95 = _is_hip and is_gfx95_supported()
 _is_gfx115 = _is_hip and is_gfx115_supported()
 # AITER picks the GEMM kernel, tile and split-K by the number of tokens, so
@@ -228,6 +230,9 @@ _hopper_bf16_gemv = None
 _use_hopper_bf16_gemv = None
 _hopper_bf16_tiny_gemv = None
 _use_hopper_bf16_tiny_gemv = None
+_sm12x_bf16_gemv = None
+_use_sm12x_bf16_gemv = None
+_b12x_bf16_gemv = None
 _splitk_tactic = None
 _run_splitk_dense = None
 _direct_default_tactic = None
@@ -485,6 +490,7 @@ def initialize_bf16_gemm_config() -> None:
     global _active_warp_splitk_tactics
     global _mm_bf16, _flashinfer_autotuner
     global _skip_aiter_unquant
+    global _sm12x_bf16_gemv, _use_sm12x_bf16_gemv, _b12x_bf16_gemv
 
     _skip_aiter_unquant = (
         _is_gfx95 and get_exec().deterministic.enable_deterministic_inference
@@ -580,6 +586,22 @@ def initialize_bf16_gemm_config() -> None:
 
             _mm_bf16 = mm_bf16
             _flashinfer_autotuner = AutoTuner.get()
+
+    _sm12x_bf16_gemv = _use_sm12x_bf16_gemv = _b12x_bf16_gemv = None
+    if (
+        backend.is_auto()
+        and get_platform().is_sm120
+        and not get_exec().deterministic.enable_deterministic_inference
+    ):
+        from sglang.kernels.ops.gemm.sm12x_bf16_gemv import (
+            b12x_bf16_gemv,
+            sm12x_bf16_gemv,
+            use_sm12x_bf16_gemv,
+        )
+
+        _sm12x_bf16_gemv = sm12x_bf16_gemv
+        _use_sm12x_bf16_gemv = use_sm12x_bf16_gemv
+        _b12x_bf16_gemv = b12x_bf16_gemv
 
     _BF16_GEMM_BACKEND = backend
 
@@ -812,6 +834,62 @@ def _can_accumulate_into_addend(
         and addend.shape == (x.shape[0], weight.shape[0])
         and not (x.requires_grad or addend.requires_grad or weight.requires_grad)
     )
+
+
+def _sm12x_bf16_gemv_eligible(
+    x: torch.Tensor, weight: torch.Tensor, bias: Optional[torch.Tensor] = None
+) -> bool:
+    return (
+        _sm12x_bf16_gemv is not None
+        and not torch.compiler.is_compiling()
+        and not is_batch_invariant_mode_enabled()
+        and not (x.requires_grad or weight.requires_grad)
+        and (bias is None or not bias.requires_grad)
+        and _use_sm12x_bf16_gemv(x, weight, bias)
+    )
+
+
+def _sm12x_bf16_gemv_writes(
+    out: torch.Tensor, x: torch.Tensor, weight: torch.Tensor, dtype: torch.dtype
+) -> bool:
+    # The GEMV stores row m at out + m * out.stride(0); rows must not overlap.
+    return (
+        out.dtype == dtype
+        and out.device == x.device
+        and out.stride(-1) == 1
+        and (out.shape[0] <= 1 or out.stride(0) >= weight.shape[0])
+    )
+
+
+def sm12x_fp32_lm_head_applies(
+    x: torch.Tensor, weight: torch.Tensor, out: Optional[torch.Tensor]
+) -> bool:
+    return _sm12x_bf16_gemv_eligible(x, weight) and (
+        out is None or _sm12x_bf16_gemv_writes(out, x, weight, torch.float32)
+    )
+
+
+def sm12x_fp32_lm_head(
+    x: torch.Tensor, weight: torch.Tensor, out: Optional[torch.Tensor]
+) -> torch.Tensor:
+    """FP32 logits of a BF16 LM head for sm12x_fp32_lm_head_applies operands."""
+    if x.numel() != x.shape[-1]:
+        return _sm12x_bf16_gemv(x, weight, out_dtype=torch.float32, out=out)
+    # One row: b12x's SIMT GEMV errs 4.1e-7 vs 7.4e-7 for cuBLAS and 1.2e-5 for
+    # the Triton GEMV (2304 -> 201024, FP64 reference), at the same 608 us on RTX
+    # PRO 6000; at 2-16 rows the Triton GEMV's error equals cuBLAS's.
+    if out is None:
+        out = x.new_empty((1, weight.shape[0]), dtype=torch.float32)
+    _b12x_bf16_gemv(x=x.reshape(1, -1), weight=weight, out=out)
+    return out.view(*x.shape[:-1], weight.shape[0])
+
+
+def sm12x_bf16_lm_head_applies(x: torch.Tensor, weight: torch.Tensor) -> bool:
+    return _sm12x_bf16_gemv_eligible(x, weight)
+
+
+def sm12x_bf16_lm_head(x: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
+    return _sm12x_bf16_gemv(x, weight)
 
 
 def bf16_gemm_needs_autotune() -> bool:
@@ -1097,6 +1175,9 @@ class UnquantizedLinearMethod(LinearMethodBase):
                 return bf16_gemm_dispatch(x, layer.weight, bias)
             return _bf16_gemm_dispatch_impl(x, layer.weight, bias)
 
+        # SM12x auto path; hopper_bf16_gemv is the opt-in gemv backend's 1-row kernel.
+        if _sm12x_bf16_gemv_eligible(x, layer.weight, bias):
+            return _sm12x_bf16_gemv(x, layer.weight, bias)
         if bias is not None:
             # RowParallelLinear holds its bias on TP rank 0 only, and FlashInfer
             # syncs each tuning call across TP ranks.
@@ -1185,7 +1266,12 @@ class UnquantizedLinearMethod(LinearMethodBase):
             )
         if _use_aiter and bias is None and a16w16_into(x, layer.weight, output):
             return output
-        torch.mm(x, layer.weight.t(), out=output)
+        if _sm12x_bf16_gemv_eligible(x, layer.weight) and _sm12x_bf16_gemv_writes(
+            output, x, layer.weight, torch.bfloat16
+        ):
+            _sm12x_bf16_gemv(x, layer.weight, out=output)
+        else:
+            torch.mm(x, layer.weight.t(), out=output)
         if bias is not None:
             output.add_(bias)
         return output
@@ -1410,6 +1496,26 @@ class UnquantizedFusedMoEMethod(FusedMoEMethodBase, BaseFusedOp):
             )
 
         self._maybe_apply_flashinfer_trtllm_bf16_block_layout(layer)
+        if self.use_flashinfer_trtllm_moe:
+            config = layer.moe_runner_config
+            swiglu_limit = config.swiglu_limit
+            if (
+                swiglu_limit is not None
+                and config.activation == "silu"
+                and config.is_gated
+                and not hasattr(layer, "_flashinfer_trtllm_gemm1_clamp_limit")
+            ):
+                clamp_limit = layer.w13_weight.new_full(
+                    (layer.num_local_experts,), swiglu_limit, dtype=torch.float32
+                )
+                # Keep the configured limit when resetting weights for validation.
+                clamp_limit._skip_weight_check = True
+                # Memory saver restores buffers in place for CUDA graph replay.
+                layer.register_buffer(
+                    "_flashinfer_trtllm_gemm1_clamp_limit",
+                    clamp_limit,
+                    persistent=False,
+                )
 
         if _is_npu:
             # The kernels set the dispatcher output dtype themselves -- they are
@@ -1646,6 +1752,10 @@ class UnquantizedFusedMoEMethod(FusedMoEMethodBase, BaseFusedOp):
         self._restore_trtllm_bf16_canonical_layout(layer, param, param_name)
 
     def _aiter_ck_moe_unsupported_reason(self, layer) -> Optional[str]:
+        # aiter's only gfx1250 MoE kernel takes MXFP4 weights with gate/up interleaved.
+        if is_gfx1250_supported():
+            return "aiter has no bf16 fused-MoE kernel on gfx1250"
+
         # aiter CK fused-MoE requires intermediate_size_per_partition to be 128-aligned
         # (GemmSpec=Default; otherwise CK raises "not support this GEMM problem").
         if layer.intermediate_size_per_partition % 128 != 0:
@@ -1676,7 +1786,39 @@ class UnquantizedFusedMoEMethod(FusedMoEMethodBase, BaseFusedOp):
         self, layer: torch.nn.Module, moe_runner_config: MoeRunnerConfig
     ):
         self.moe_runner_config = moe_runner_config
-        if self.use_flashinfer_trtllm_moe:
+        # SAIL's DeepGEMM MoE engines only implement gated SiLU and SiTU. A gelu
+        # or ungated checkpoint routed there trips the runner's assertion during
+        # construction, far from the cause, so decide that here instead; which
+        # layers the engines take -- the DeepEP-family rule and the opt-in one --
+        # is their own knowledge and stays in the SAIL package.
+        use_sail_deepgemm_for_a2a = False
+        use_sail_deepgemm_for_auto = False
+        if is_sail() and deep_gemm_wrapper.ENABLE_JIT_DEEPGEMM:
+            from sglang.srt.hardware_backend.sail.moe.deepgemm_moe import (
+                deepgemm_moe_selected_for_a2a,
+                deepgemm_moe_selected_for_auto,
+                sail_deepgemm_moe_unsupported_reason,
+            )
+
+            reason = sail_deepgemm_moe_unsupported_reason(moe_runner_config)
+            if reason is None:
+                use_sail_deepgemm_for_a2a = deepgemm_moe_selected_for_a2a()
+                use_sail_deepgemm_for_auto = deepgemm_moe_selected_for_auto()
+            else:
+                message = f"SAIL DeepGEMM MoE cannot run this layer: {reason}"
+                if (
+                    get_moe_runner_backend().is_deep_gemm()
+                    or get_moe_a2a_backend().is_deepep()
+                    or get_moe_a2a_backend().is_mooncake()
+                ):
+                    raise ValueError(
+                        f"{message}; use --moe-runner-backend triton or a gated "
+                        "SiLU/SiTU checkpoint."
+                    )
+                logger.warning_once(f"{message}; using the triton MoE runner.")
+        if use_sail_deepgemm_for_a2a:
+            backend = MoeRunnerBackend.DEEP_GEMM
+        elif self.use_flashinfer_trtllm_moe:
             backend = (
                 MoeRunnerBackend.FLASHINFER_TRTLLM_ROUTED
                 if get_moe_runner_backend().is_flashinfer_trtllm_routed()
@@ -1693,6 +1835,8 @@ class UnquantizedFusedMoEMethod(FusedMoEMethodBase, BaseFusedOp):
             layer.w2_kernel = NPUUnquantMoEMethod()
             moe_runner_config.layer = layer
             backend = MoeRunnerBackend.ASCEND
+        elif use_sail_deepgemm_for_auto and get_moe_runner_backend().is_auto():
+            backend = MoeRunnerBackend.DEEP_GEMM
         else:
             backend = MoeRunnerBackend.TRITON
         self.runner = MoeRunner(backend, moe_runner_config)
@@ -1806,6 +1950,9 @@ class UnquantizedFusedMoEMethod(FusedMoEMethodBase, BaseFusedOp):
                 gemm2_weights=layer.w2_weight,
                 global_num_experts=layer.num_experts,
                 local_expert_offset=layer.moe_ep_rank * layer.num_local_experts,
+                gemm1_clamp_limit=getattr(
+                    layer, "_flashinfer_trtllm_gemm1_clamp_limit", None
+                ),
             )
             return self.runner.run(dispatch_output, quant_info)
         else:
@@ -1906,6 +2053,7 @@ class UnquantizedFusedMoEMethod(FusedMoEMethodBase, BaseFusedOp):
         assert moe_runner_config.activation in [
             "silu",
             "gelu",
+            "gelu_tanh",  # Gemma 4 MoE (gelu_pytorch_tanh), e.g. DiffusionGemma.
             "relu2",  # Nemotron-H (NemotronHForCausalLM) uses squared-ReLU.
         ], f"activation = {moe_runner_config.activation} is not supported."
 
@@ -1913,6 +2061,14 @@ class UnquantizedFusedMoEMethod(FusedMoEMethodBase, BaseFusedOp):
         if not get_moe_runner_backend().is_triton():
             # sgl-kernel-xpu path
             from sgl_kernel import fused_experts
+
+            # sgl-kernel-xpu's "gelu" is the tanh approximation (fused epilogue and
+            # gelu_tanh_and_mul alike) and the kernel has no separate "gelu_tanh" name.
+            kernel_activation = (
+                "gelu"
+                if moe_runner_config.activation == "gelu_tanh"
+                else moe_runner_config.activation
+            )
 
             topk_weights, topk_ids, _ = topk_output
             if moe_runner_config.apply_router_weight_on_input:
@@ -1930,7 +2086,7 @@ class UnquantizedFusedMoEMethod(FusedMoEMethodBase, BaseFusedOp):
                 topk_ids,
                 b1=getattr(layer, "w13_weight_bias", None),
                 b2=getattr(layer, "w2_weight_bias", None),
-                activation=moe_runner_config.activation,
+                activation=kernel_activation,
                 routed_scaling_factor=moe_runner_config.routed_scaling_factor,
                 gemm1_alpha=moe_runner_config.gemm1_alpha,
                 gemm1_limit=moe_runner_config.gemm1_clamp_limit,

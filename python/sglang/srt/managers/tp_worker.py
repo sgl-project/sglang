@@ -17,10 +17,11 @@ from __future__ import annotations
 
 import logging
 from abc import ABC, abstractmethod
-from typing import TYPE_CHECKING, List, Optional, Tuple
+from typing import TYPE_CHECKING, Callable, Dict, List, Optional, Tuple
 
 import torch
 
+from sglang.srt.beam_search.batch_tail import is_beam_only_batch
 from sglang.srt.beam_search.logits_capture import capture_pre_sample_logits
 from sglang.srt.configs.draft_parallel import DraftParallelLayout
 from sglang.srt.configs.load_config import _DEFAULT_LOAD_GROUP, LoadGroup
@@ -43,7 +44,11 @@ from sglang.srt.managers.io_struct import (
     UnloadLoRAAdapterReqInput,
 )
 from sglang.srt.managers.schedule_batch import ScheduleBatch
-from sglang.srt.managers.utils import GenerationBatchResult
+from sglang.srt.managers.utils import (
+    GenerationBatchResult,
+    compute_num_reserved_tokens,
+    get_request_length_limits,
+)
 from sglang.srt.mem_cache.allocator import BaseTokenToKVPoolAllocator
 from sglang.srt.mem_cache.allocator.page_interleave import page_interleave_shard_size
 from sglang.srt.mem_cache.memory_pool import ReqToTokenPool
@@ -74,8 +79,10 @@ from sglang.srt.weight_sync.tensor_bucket import FlattenedTensorBucket
 
 if TYPE_CHECKING:
     from sglang.srt.managers.cache_controller import LayerDoneCounter
+    from sglang.srt.managers.req import Req
     from sglang.srt.model_executor.model_runner import ModelRunner
     from sglang.srt.model_executor.pool_configurator import MemoryPoolConfig
+    from sglang.srt.sampling.sampling_params_pool import SamplingParamsPool
 
 logger = logging.getLogger(__name__)
 
@@ -142,10 +149,13 @@ class BaseTpWorker(ABC):
     def get_pad_input_ids_func(self):
         return getattr(self.model_runner.model, "pad_input_ids", None)
 
-    def get_memory_pool(self) -> Tuple[ReqToTokenPool, BaseTokenToKVPoolAllocator]:
+    def get_memory_pool(
+        self,
+    ) -> Tuple[ReqToTokenPool, BaseTokenToKVPoolAllocator, SamplingParamsPool]:
         return (
             self.model_runner.req_to_token_pool,
             self.model_runner.token_to_kv_pool_allocator,
+            self.model_runner.sampling_params_pool,
         )
 
     def init_weights_update_group(self, recv_req: InitWeightsUpdateGroupReqInput):
@@ -195,12 +205,15 @@ class BaseTpWorker(ABC):
         return success, message
 
     def deserialize_own_rank(self, serialized_named_tensors):
-        """Each rank deserializes only its own payload (index tp_rank);
-        deserializing another rank's copy would break producer-side CUDA-IPC
-        refcounting."""
+        """Each rank deserializes only its own payload, at its engine world rank
+        (tp_size * pp_rank + tp_rank); deserializing another rank's copy would
+        break producer-side CUDA-IPC refcounting."""
+        parallel = get_parallel()
         monkey_patch_torch_reductions()
         return MultiprocessingSerializer.deserialize(
-            serialized_named_tensors[get_parallel().tp_rank]
+            serialized_named_tensors[
+                parallel.tp_size * parallel.pp_rank + parallel.tp_rank
+            ]
         )
 
     def get_weights_by_name(self, recv_req: GetWeightsByNameReqInput):
@@ -297,6 +310,7 @@ class TpModelWorker(BaseTpWorker):
         draft_attention_backend: Optional[str] = None,
         random_seed: Optional[int] = None,
         load_group: LoadGroup = _DEFAULT_LOAD_GROUP,
+        sampling_barrier: Optional[Callable[[], Dict[Req, List[int]]]] = None,
     ):
         # Parse args
         self.server_args = server_args
@@ -314,6 +328,8 @@ class TpModelWorker(BaseTpWorker):
         self.context_length = context_length
         # Draft worker: the attention backend the algorithm resolved for it.
         self.draft_attention_backend = draft_attention_backend
+        # The target worker's, under overlap, for algorithms whose verify calls it.
+        self.sampling_barrier = sampling_barrier
 
         # MTP model runners
         self.model_runner_list: List[ModelRunner] = []
@@ -390,7 +406,6 @@ class TpModelWorker(BaseTpWorker):
             )[0]
         set_random_seed(self.random_seed)
 
-        self.enable_overlap = not get_schedule().disable_overlap_schedule
         self.enable_spec = get_spec().speculative_algorithm is not None
         self.hicache_layer_transfer_counter = None
 
@@ -399,6 +414,7 @@ class TpModelWorker(BaseTpWorker):
         memory_pool_config: Optional[MemoryPoolConfig] = None,
         req_to_token_pool: Optional[ReqToTokenPool] = None,
         token_to_kv_pool_allocator: Optional[BaseTokenToKVPoolAllocator] = None,
+        sampling_params_pool: Optional[SamplingParamsPool] = None,
         *,
         draft_parallel_layout: DraftParallelLayout | None = None,
     ):
@@ -406,6 +422,8 @@ class TpModelWorker(BaseTpWorker):
         if req_to_token_pool is not None:
             self.req_to_token_pool = req_to_token_pool
             self.model_runner.req_to_token_pool = req_to_token_pool
+        if sampling_params_pool is not None:
+            self.model_runner.sampling_params_pool = sampling_params_pool
         if token_to_kv_pool_allocator is not None:
             self.token_to_kv_pool_allocator = token_to_kv_pool_allocator
             self.model_runner.token_to_kv_pool_allocator = token_to_kv_pool_allocator
@@ -414,6 +432,7 @@ class TpModelWorker(BaseTpWorker):
         )
         for mr in self.model_runner_list[1:]:
             mr.req_to_token_pool = self.req_to_token_pool
+            mr.sampling_params_pool = self.model_runner.sampling_params_pool
             mr.token_to_kv_pool_allocator = self.token_to_kv_pool_allocator
             mr.alloc_memory_pool(
                 memory_pool_config, draft_parallel_layout=draft_parallel_layout
@@ -421,11 +440,13 @@ class TpModelWorker(BaseTpWorker):
 
         # Validation
         assert self.model_runner.max_running_requests > 0, "max_running_request is zero"
-        max_req_len = min(
-            self.model_config.context_len - 1,
-            self.model_runner.effective_logical_max_total_num_tokens - 1,
-        )
-        assert max_req_len > 0, "Memory pool size is too small"
+        assert (
+            min(
+                self.model_config.context_len,
+                self.model_runner.effective_logical_max_total_num_tokens,
+            )
+            > 1
+        ), "Memory pool size is too small"
 
     def init_attention_backends(self):
         """Initialize attention backends for all model runners."""
@@ -567,13 +588,19 @@ class TpModelWorker(BaseTpWorker):
                 kv_capacity,
                 self.model_config.context_len,
             )
-        max_req_len = min(
-            self.model_config.context_len - 1,
-            kv_capacity - 1,
+        max_req_len, max_req_input_len = get_request_length_limits(
+            self.model_config.context_len,
+            kv_capacity,
+            dllm_block_size=(
+                self.dllm_algorithm.block_size if self.dllm_algorithm is not None else 0
+            ),
+            num_reserved_tokens=compute_num_reserved_tokens(),
         )
-        max_req_input_len = max_req_len - 5
-        if self.dllm_algorithm is not None:
-            max_req_input_len -= self.dllm_algorithm.block_size
+        assert max_req_input_len >= 1, (
+            f"No prompt fits: max_req_input_len={max_req_input_len} from "
+            f"context_len={self.model_config.context_len} and "
+            f"kv_capacity={kv_capacity}; raise the context length or the KV pool size."
+        )
         return (
             self.model_runner.logical_max_total_num_tokens,
             get_schedule().max_prefill_tokens,
@@ -585,7 +612,7 @@ class TpModelWorker(BaseTpWorker):
             self.device,
             self.model_runner.forward_stream,
             self.model_runner.req_to_token_pool.size,
-            self.model_runner.req_to_token_pool.max_context_len,
+            self.model_runner.req_to_token_pool.row_width,
             self.model_runner.token_to_kv_pool.size,
         )
 
@@ -620,6 +647,17 @@ class TpModelWorker(BaseTpWorker):
     def _maybe_finalize_elastic_cuda_graph_scale(self) -> None:
         if self.model_runner._elastic_cuda_graph_enabled():
             self.model_runner.maybe_join_ep_ranks()
+
+    def _delays_sample(self, forward_batch: ForwardBatch) -> bool:
+        """Whether sampling waits until the last batch's result is processed."""
+        if not get_schedule().launches_before_result or self.enable_spec:
+            return False
+        facts = forward_batch.sampling_info.facts
+        if facts.grammar:
+            return True
+        if forward_batch.is_prefill_only:
+            return False
+        return facts.custom_logit_processor or envs.SGLANG_ENABLE_DELAY_SAMPLE.get()
 
     def forward_batch_generation(
         self,
@@ -742,19 +780,17 @@ class TpModelWorker(BaseTpWorker):
                 # Skip sampling; spec_v2 worker fires its own publish post-verify.
                 return batch_result
 
-            # Delay sampling only for normal generation requests.
-            # Keep the existing grammar behavior unchanged.
-            if (
-                self.enable_overlap
-                and not self.enable_spec
-                and (
-                    forward_batch.sampling_info.grammars is not None
-                    or (
-                        envs.SGLANG_ENABLE_DELAY_SAMPLE.get()
-                        and not forward_batch.is_prefill_only
-                    )
+            if batch is not None and is_beam_only_batch(batch):
+                # The beam coordinator selects the tokens. The placeholder sets
+                # has_sampled_token_ids, which gates the scheduler's relay, CPU
+                # copy and result processing; beam reqs never read its values.
+                batch_result.next_token_ids = torch.zeros(
+                    len(batch.reqs), dtype=torch.int64
                 )
-            ):
+                self._maybe_finalize_elastic_cuda_graph_scale()
+                return batch_result
+
+            if self._delays_sample(forward_batch):
 
                 def sample_batch_func():
                     batch_result.next_token_ids = self.model_runner.sample(
@@ -767,6 +803,14 @@ class TpModelWorker(BaseTpWorker):
                 return batch_result
 
             if not forward_batch.is_prefill_only:
+                if (
+                    self.sampling_barrier is not None
+                    and batch is not None
+                    and batch.forward_mode.is_mixed()
+                    and batch.has_grammar
+                ):
+                    # Running rows' grammar FSMs still lack the queued results' tokens.
+                    self.sampling_barrier()
                 # For normal requests, sample the next token ids.
                 batch_result.next_token_ids = self.model_runner.sample(
                     logits_output, forward_batch

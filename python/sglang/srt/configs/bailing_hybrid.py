@@ -19,7 +19,6 @@ import enum
 from typing import Union
 
 from transformers.configuration_utils import PretrainedConfig
-from transformers.utils import logging
 
 from sglang.srt.configs.mamba_utils import (
     KimiLinearCacheParams,
@@ -29,8 +28,6 @@ from sglang.srt.configs.mamba_utils import (
 )
 from sglang.srt.configs.qwen3_vl import Qwen3VLMoeVisionConfig
 from sglang.srt.runtime_context import get_parallel
-
-logger = logging.get_logger(__name__)
 
 
 def is_bailing_multi_gate_enabled(config: PretrainedConfig) -> bool:
@@ -322,12 +319,6 @@ class BailingMoeV3VLConfig(PretrainedConfig):
         config.quantization_config.setdefault("modules_to_not_convert", []).append(
             f"model.layers.{config.num_hidden_layers}.eh_proj"
         )
-        config.expert_swiglu_limit_list = config.expert_swiglu_limit_list[
-            config.num_hidden_layers :
-        ]
-        config.share_expert_swiglu_limit_list = config.share_expert_swiglu_limit_list[
-            config.num_hidden_layers :
-        ]
         return config
 
     @property

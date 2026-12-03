@@ -67,17 +67,6 @@ class BailingMoeV3VLForConditionalGeneration(nn.Module):
         self.model.set_dspark_layers_to_capture(layer_ids)
 
     @staticmethod
-    def get_quantized_moe_intermediate_size(
-        model_config, *, tp_size, moe_ep_size, moe_dp_size
-    ) -> Optional[int]:
-        return BailingMoeV3ForCausalLM.get_quantized_moe_intermediate_size(
-            model_config,
-            tp_size=tp_size,
-            moe_ep_size=moe_ep_size,
-            moe_dp_size=moe_dp_size,
-        )
-
-    @staticmethod
     def shared_experts_fusion_disable_reason(hf_config, quant_config):
         return BailingMoeV3ForCausalLM.shared_experts_fusion_disable_reason(
             hf_config.text_config, quant_config

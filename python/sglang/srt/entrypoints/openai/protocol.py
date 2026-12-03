@@ -975,6 +975,9 @@ class DocSplitOptions(BaseModel):
 
 class ChatCompletionRequest(PDRoutingFields):
     _response_parser_prefix: str = PrivateAttr(default="")
+    # Set by an encoder that closed the final assistant turn's reasoning before
+    # the continued text, so the continuation parses as answer text.
+    _prompt_closed_reasoning: bool = PrivateAttr(default=False)
     _response_parser_grammar_start: Optional[str] = PrivateAttr(default=None)
     _response_parser_json_response_format: bool = PrivateAttr(default=False)
     _response_parser_tool_grammar: bool = PrivateAttr(default=False)
@@ -1022,6 +1025,12 @@ class ChatCompletionRequest(PDRoutingFields):
     # renders these, while ``tools`` (flattened to ``<namespace>.<function>``) still
     # drives tool-call parsing.
     _template_tools: Optional[List[Dict[str, Any]]] = PrivateAttr(default=None)
+    # Set with ``input_ids`` by a caller that rendered them itself: the images the
+    # prompt's placeholders stand for, in order.
+    _input_image_data: Optional[List[Any]] = PrivateAttr(default=None)
+    # Whether ``tools`` are the only tools the rendered prompt shows, so a call
+    # to any other tool is dropped rather than returned.
+    _drops_unlisted_tool_calls: bool = PrivateAttr(default=False)
     tool_choice: Union[ToolChoice, Literal["auto", "required", "none"]] = Field(
         default="auto", examples=["none"]
     )  # noqa
@@ -1259,12 +1268,21 @@ class ChatCompletionRequest(PDRoutingFields):
         if json_schema:
             return values
 
-        if schema:
+        if schema is not None:
+            if not isinstance(schema, dict):
+                raise ValueError("response_format.schema must be a JSON object")
             name_ = schema.get("title", "Schema")
             strict_ = None
-            if "properties" in schema and "strict" in schema["properties"]:
-                item = schema["properties"].pop("strict", None)
-                strict_ = bool(item and item.get("default", False))
+            # A missing key is fine; an explicit null is as invalid as a list.
+            properties = schema.get("properties", {})
+            if not isinstance(properties, dict):
+                raise ValueError(
+                    "response_format.schema.properties must be a JSON object"
+                )
+            # Only a model field's subschema doubles as the strict switch.
+            if isinstance(properties.get("strict"), dict):
+                item = properties.pop("strict")
+                strict_ = bool(item.get("default", False))
 
             response_format["json_schema"] = {
                 "name": name_,
@@ -1595,8 +1613,8 @@ class ClassifyRequest(BaseModel):
 
 class ClassifyData(BaseModel):
     index: int
-    label: str
-    probs: List[float]
+    label: Union[str, List[str]]
+    probs: Union[List[float], List[List[float]]]
     num_classes: int
 
 
@@ -1867,7 +1885,7 @@ class V1RerankReqInput(BaseModel):
 
 class RerankResponse(BaseModel):
     score: float
-    document: Optional[str] = None
+    document: Optional[RerankContent] = None
     index: int
     meta_info: Optional[dict] = None
 
@@ -2035,6 +2053,32 @@ class ResponseToolState(msgspec.Struct, frozen=True):
     public_tools: list[ResponseTool] | None = None
     public_choice: str | dict[str, Any] | None = None
     names: dict[str, dict[str, str]] = {}
+    # The tools the model can call after the history, from a request rendered in
+    # its own wire form; None when `tools` alone declares them.
+    chat_tools: list[Tool] | None = None
+    # ``custom`` tools a ``tool_search_output`` loaded, beside the declared ones.
+    discovered_custom_names: frozenset[str] = frozenset()
+
+
+class ResponseToolSearchCall(BaseModel):
+    """A client-executed ``tool_search`` call; the pinned openai SDK has no type."""
+
+    id: str
+    type: Literal["tool_search_call"] = "tool_search_call"
+    call_id: str
+    execution: Literal["client"] = "client"
+    arguments: Dict[str, Any]
+    status: Literal["in_progress", "completed", "incomplete"]
+
+
+class ResponseToolSearchCallEvent(BaseModel):
+    """``response.output_item.added`` / ``.done`` for a tool search call, which the
+    SDK's event types reject."""
+
+    type: Literal["response.output_item.added", "response.output_item.done"]
+    sequence_number: int
+    output_index: int
+    item: ResponseToolSearchCall
 
 
 class ResponseInputMessageParam(EasyInputMessageParam, total=False):
@@ -2064,6 +2108,11 @@ class ResponsesRequest(PDRoutingFields):
     """Request body for v1/responses endpoint."""
 
     _tool_state: ResponseToolState = PrivateAttr(default_factory=ResponseToolState)
+    # By call_id, the name the model called a tool by when the output item
+    # reports another; the stored history replays the call under it.
+    _called_tool_names: Dict[str, str] = PrivateAttr(default_factory=dict)
+    # The history and stored namespace calls the request continues, as first read.
+    _continued: Optional[Tuple[list, Dict[str, Any]]] = PrivateAttr(default=None)
     _response_parser_prefix: str = PrivateAttr(default="")
     _response_parser_grammar_start: Optional[str] = PrivateAttr(default=None)
     _response_parser_json_response_format: bool = PrivateAttr(default=False)
@@ -2377,6 +2426,7 @@ class ResponsesResponse(BaseModel):
             ResponseOutputItem,
             ResponseReasoningItem,
             ResponseFunctionToolCall,
+            ResponseToolSearchCall,
         ]
     ] = Field(default_factory=list)
     status: Literal[
@@ -2442,6 +2492,7 @@ class ResponsesResponse(BaseModel):
                 ResponseOutputItem,
                 ResponseReasoningItem,
                 ResponseFunctionToolCall,
+                ResponseToolSearchCall,
             ]
         ],
         status: str,
