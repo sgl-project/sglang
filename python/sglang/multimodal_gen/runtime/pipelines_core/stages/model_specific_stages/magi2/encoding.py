@@ -211,6 +211,9 @@ class Magi2TextEncodingStage(PipelineStage):
                 self._negative_embeds = self._encode_and_share([negative])
                 self._negative_prompt = negative
             batch.negative_prompt_embeds = list(self._negative_embeds)
+        else:
+            # No negative prompt is encoded, whatever guidance scale the request carries.
+            batch.do_classifier_free_guidance = False
 
         counts = batch.extra["magi2_ref_patch_counts"]
         if counts:

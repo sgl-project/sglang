@@ -38,6 +38,54 @@ INTERMEDIATE = 32
 
 
 class TestNvFp4MoeDispatch(CustomTestCase):
+    def test_hybrid_nvfp4_dispatches_draft_experts(self):
+        from sglang.srt.layers.moe.fused_moe_triton import FusedMoE
+        from sglang.srt.layers.moe.utils import initialize_moe_config
+        from sglang.srt.layers.quantization import fp8, modelopt_quant
+        from sglang.srt.layers.quantization.mxfp4_flashinfer_trtllm_moe import (
+            Mxfp4FlashinferTrtllmMoEMethod,
+        )
+        from sglang.srt.layers.quantization.mxfp4_marlin_moe import (
+            Mxfp4MarlinMoEMethod,
+        )
+        from sglang.test.test_utils import published_topology
+
+        config = modelopt_quant.HybridFp8NvFp4Config(
+            fp8.Fp8Config(is_fp4_experts=True),
+            modelopt_quant.ModelOptFp4Config(
+                is_checkpoint_nvfp4_serialized=True,
+                group_size=16,
+                exclude_modules=["stages.*"],
+            ),
+        )
+        layer = FusedMoE.__new__(FusedMoE)
+        draft_prefix = "stages.0.mlp.experts"
+
+        with (
+            published_topology(moe_runner_backend="marlin"),
+            mock.patch.object(modelopt_quant, "get_platform") as get_platform,
+            mock.patch.object(modelopt_quant, "ModelOptNvFp4FusedMoEMethod") as nvfp4,
+        ):
+            initialize_moe_config()
+            self.assertIs(
+                config.get_quant_method(layer, "model.layers.0.mlp.experts"),
+                nvfp4.return_value,
+            )
+            nvfp4.assert_called_once_with(config.nvfp4_config)
+
+            for arch, expected in (
+                ("sm90", Mxfp4MarlinMoEMethod),
+                ("sm120", Mxfp4MarlinMoEMethod),
+                ("sm100", Mxfp4FlashinferTrtllmMoEMethod),
+            ):
+                with self.subTest(arch=arch):
+                    get_platform.return_value = SimpleNamespace(
+                        is_sm90=arch == "sm90", is_sm120=arch == "sm120"
+                    )
+                    self.assertIsInstance(
+                        config.get_quant_method(layer, draft_prefix), expected
+                    )
+
     def test_cutlass_prescales_top1_router_weights(self):
         """Llama 4's router weight belongs on the MoE input. The CUTLASS runner
         scales each token's hidden states by its top-1 weight and passes unit
