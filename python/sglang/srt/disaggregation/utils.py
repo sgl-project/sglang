@@ -814,6 +814,20 @@ class MetadataBuffers:
     CUSTOMIZED_INFO_SLOTS = slice(6, 8)
     DEFAULT_TOP_LOGPROBS_NUM = 128
 
+    @classmethod
+    def hidden_states_buffer_index(
+        cls, customized_info: bool, sampling_mask: bool
+    ) -> int:
+        """Position of ``output_hidden_states`` in ``get_buf_infos``: after the
+        optional customized-info and sampling-mask buffers and the two
+        speculative top-k ones."""
+        return (
+            cls.CUSTOMIZED_INFO_SLOTS.start
+            + 2 * customized_info
+            + 3 * sampling_mask
+            + 2
+        )
+
     def __init__(
         self,
         size: int,
@@ -986,6 +1000,10 @@ class MetadataBuffers:
                 self.output_customized_info,
                 self.output_customized_info_len,
             ]
+        hidden_states_index = self.hidden_states_buffer_index(
+            self.output_customized_info is not None, self.enable_sampling_mask
+        )
+        assert bufs[hidden_states_index] is self.output_hidden_states
         ptrs = [buf.data_ptr() for buf in bufs]
         data_lens = [buf.nbytes for buf in bufs]
         item_lens = [buf[0].nbytes for buf in bufs]

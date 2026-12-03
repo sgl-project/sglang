@@ -57,6 +57,7 @@ class QwenTokenSpaceServingSpec(TokenSpaceServingSpec):
 
     def __init__(self, hf_config):
         super().__init__(hf_config)
+        self.supports_causal_image_positions = hf_config.model_type == "qwen2_5_vl"
         if hf_config.model_type == "qwen3_omni_moe":
             # Legacy Omni sits outside the Qwen tuning branch and keeps the default.
             self.auto_mm_io_worker_num = TokenSpaceServingSpec.auto_mm_io_worker_num
