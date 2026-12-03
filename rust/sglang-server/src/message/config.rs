@@ -23,6 +23,7 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
+use sglang_mm::common::fetch::MediaPolicy;
 
 /// Python's `--grpc-response-timeout-secs` default.
 pub const DEFAULT_GRPC_RESPONSE_TIMEOUT_SECS: u64 = 300;
@@ -236,6 +237,7 @@ pub struct ServerArgs {
     /// configured order: Python checks them in that order and reports the first
     /// one exceeded. Empty means no per-modality limit.
     pub limit_mm_data_per_request: Vec<(String, usize)>,
+    pub media_policy: MediaPolicy,
     /// Over-long inputs are truncated to fit the context instead of 400ing, and
     /// `max_new_tokens` is clamped rather than rejected (Python
     /// `TokenizerManager._validate_one_request`).
@@ -341,6 +343,7 @@ impl ServerArgs {
         lora_ids,
         enable_strict_thinking,
         limit_mm_data_per_request,
+        allowed_media_domains, allow_private_media_hosts, allow_local_media_files, media_max_file_bytes, media_url_timeout,
         allow_auto_truncate,
         enable_return_hidden_states,
         return_hidden_states_mode,
@@ -412,6 +415,11 @@ impl ServerArgs {
         lora_ids: BTreeMap<String, String>,
         enable_strict_thinking: bool,
         limit_mm_data_per_request: Vec<(String, usize)>,
+        allowed_media_domains: Vec<String>,
+        allow_private_media_hosts: bool,
+        allow_local_media_files: bool,
+        media_max_file_bytes: u64,
+        media_url_timeout: Option<std::time::Duration>,
         allow_auto_truncate: bool,
         enable_return_hidden_states: bool,
         return_hidden_states_mode: Option<String>,
@@ -481,6 +489,13 @@ impl ServerArgs {
             lora_ids,
             enable_strict_thinking,
             limit_mm_data_per_request,
+            media_policy: MediaPolicy {
+                domains: allowed_media_domains,
+                allow_private: allow_private_media_hosts,
+                allow_local: allow_local_media_files,
+                max_file_bytes: media_max_file_bytes,
+                timeout: media_url_timeout,
+            },
             allow_auto_truncate,
             enable_return_hidden_states,
             return_hidden_states_mode,
@@ -560,6 +575,7 @@ impl Default for ServerArgs {
             lora_ids: BTreeMap::new(),
             enable_strict_thinking: false,
             limit_mm_data_per_request: Vec::new(),
+            media_policy: Default::default(),
             allow_auto_truncate: false,
             enable_return_hidden_states: false,
             return_hidden_states_mode: None,
@@ -1128,6 +1144,102 @@ pub struct MmSpec {
     pub feature_shm: bool,
     /// The family pipeline and its resolved processor parameters.
     pub pipeline: sglang_processor::dynamo_multimodal::registry::ProcessorSpec,
+    /// SGLang's video sampling; `None` refuses video.
+    pub video: Option<sglang_processor::VideoSampling>,
+}
+
+/// Video input for an `MmSpec`, from `RustMmVideoSpec`: the token ids and HF
+/// video processor of the dynamo family, and SGLang's own sampling
+/// (`RustMmVideoSampling`). Typed keywords, as `MmSpec`.
+#[pyo3::pyclass(frozen, from_py_object, module = "sglang.srt.rust_extensions._server")]
+#[derive(Clone, Debug)]
+pub struct MmVideoSpec {
+    family: sglang_processor::dynamo_multimodal::models::qwen_vl::QwenVlVideoSpec,
+    sampling: sglang_processor::VideoSampling,
+}
+
+#[pyo3::pymethods]
+impl MmVideoSpec {
+    #[new]
+    #[pyo3(signature = (*,
+        video_token_id,
+        vision_start_token_id,
+        vision_end_token_id,
+        patch_size,
+        merge_size,
+        temporal_patch_size,
+        min_pixels,
+        max_pixels,
+        image_mean,
+        image_std,
+        config,
+        fps,
+        min_frames,
+        max_frames,
+        frame_factor,
+        factor,
+        sampling_min_pixels,
+        sampling_max_pixels,
+        sampling_total_pixels,
+    ))]
+    #[allow(clippy::too_many_arguments)]
+    fn py_new(
+        video_token_id: i32,
+        vision_start_token_id: i32,
+        vision_end_token_id: i32,
+        patch_size: usize,
+        merge_size: usize,
+        temporal_patch_size: usize,
+        min_pixels: usize,
+        max_pixels: usize,
+        image_mean: [f32; 3],
+        image_std: [f32; 3],
+        config: std::collections::HashMap<String, f64>,
+        fps: f64,
+        min_frames: f64,
+        max_frames: f64,
+        frame_factor: f64,
+        factor: f64,
+        sampling_min_pixels: f64,
+        sampling_max_pixels: f64,
+        sampling_total_pixels: f64,
+    ) -> pyo3::PyResult<Self> {
+        use sglang_processor::dynamo_multimodal::models::qwen_vl::{Qwen3VlVideo, QwenVlVideoSpec};
+        let invalid = |e: String| pyo3::exceptions::PyValueError::new_err(e);
+        let processor = Qwen3VlVideo::new(
+            patch_size,
+            merge_size,
+            temporal_patch_size,
+            min_pixels,
+            max_pixels,
+        )
+        .map_err(|e| invalid(e.to_string()))?;
+        let config = serde_json::to_value(&config)
+            .and_then(serde_json::from_value)
+            .map_err(|e| invalid(format!("video config: {e}")))?;
+        Ok(Self {
+            family: QwenVlVideoSpec {
+                video_token_id,
+                vision_start_token_id,
+                vision_end_token_id,
+                processor,
+                pre_resized: false,
+                image_mean,
+                image_std,
+            },
+            sampling: sglang_processor::VideoSampling {
+                config,
+                fps,
+                min_frames,
+                max_frames,
+                frame_factor,
+                factor,
+                min_pixels: sampling_min_pixels,
+                max_pixels: sampling_max_pixels,
+                total_pixels: sampling_total_pixels,
+            },
+        })
+    }
 }
 
 #[pyo3::pymethods]
@@ -1148,6 +1260,7 @@ impl MmSpec {
         image_mean,
         image_std,
         resample,
+        video,
     ))]
     #[allow(clippy::too_many_arguments)]
     fn py_new(
@@ -1162,6 +1275,7 @@ impl MmSpec {
         image_mean: [f32; 3],
         image_std: [f32; 3],
         resample: MmResample,
+        video: Option<MmVideoSpec>,
     ) -> Self {
         use sglang_processor::dynamo_multimodal::models::qwen_vl::QwenVlSpec;
         use sglang_processor::dynamo_multimodal::registry::ProcessorSpec;
@@ -1176,11 +1290,13 @@ impl MmSpec {
                 image_mean,
                 image_std,
                 resample: resample.into(),
+                video: video.as_ref().map(|v| v.family.clone()),
             }),
         };
         Self {
             feature_shm,
             pipeline,
+            video: video.map(|v| v.sampling),
         }
     }
 }
