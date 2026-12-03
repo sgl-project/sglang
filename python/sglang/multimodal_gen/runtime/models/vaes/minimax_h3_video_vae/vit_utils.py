@@ -1,12 +1,9 @@
 # SPDX-License-Identifier: Apache-2.0
 # ViT runtime helpers for the MiniMax H3 visual VAE.
 from collections.abc import Sequence
-from typing import TYPE_CHECKING, Tuple
+from typing import Tuple
 
 import torch
-
-if TYPE_CHECKING:
-    from sglang.multimodal_gen.runtime.layers.rotary_embedding import RotaryEmbedding
 
 
 def create_token_ids(
@@ -165,17 +162,17 @@ def apply_rotary_pos_emb_qk(
     query: torch.Tensor,
     key: torch.Tensor,
     rotary_pos_emb: Sequence[torch.Tensor],
-    rotary_embedding: RotaryEmbedding | None = None,
+    rotary_emb=None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Apply RoPE using existing N-D tables, preserving unrotated channels."""
     native = native_rope_cache(query, key, rotary_pos_emb)
     if native is not None:
-        from sgl_kernel import rotary_embedding as native_rotary_embedding
+        from sgl_kernel import rotary_embedding
 
         cache, positions = native
         query = query.contiguous()
         key = key.contiguous()
-        native_rotary_embedding(
+        rotary_embedding(
             positions,
             query.view(positions.shape[0], -1),
             key.view(positions.shape[0], -1),
@@ -186,19 +183,8 @@ def apply_rotary_pos_emb_qk(
         return query, key
 
     cos, sin = rotary_pos_emb[:2]
-    if (
-        rotary_embedding is not None
-        and query.device.type == "npu"
-        and query.shape == key.shape
-        and query.dtype == key.dtype
-        and query.dtype in (torch.float16, torch.bfloat16)
-        and query.ndim == 4
-        and cos.shape == sin.shape
-        and cos.ndim == 4
-        and cos.shape[:3] == (1, query.shape[1], 1)
-        and cos.shape[-1] == rotary_embedding.rotary_dim
-    ):
-        return rotary_embedding(
+    if rotary_emb is not None:
+        return rotary_emb(
             query=query,
             key=key,
             cos=cos[0, :, 0, :],

@@ -301,7 +301,7 @@ class Attention(nn.Module):
             if rotary_pos_emb is not None:
                 query, key = apply_rotary_pos_emb_qk(
                     query, key, rotary_pos_emb,
-                    rotary_embedding=self.rotary_embedding,
+                    rotary_emb=self.rotary_embedding,
                 )
 
         if self.attn is not None and query.dtype in (torch.float16, torch.bfloat16):
