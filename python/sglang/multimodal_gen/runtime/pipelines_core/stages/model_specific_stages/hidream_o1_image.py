@@ -9,6 +9,8 @@ the denoising stage converts the predicted clean image into a flow velocity, and
 decoding is a pure unpatchify.
 """
 
+from dataclasses import replace
+
 import torch
 
 from sglang.multimodal_gen.configs.pipeline_configs.hidream_o1_image import (
@@ -45,6 +47,8 @@ HIDREAM_O1_TMS_TOKEN = "<|tms_token|>"
 HIDREAM_O1_NOISE_SCALE = 8.0
 # Sigma floor so the clean-image -> velocity conversion never divides by zero.
 HIDREAM_O1_T_EPS = 0.001
+# Keep the reference attention for the noise-dominated part of the trajectory.
+HIDREAM_O1_MIXED_ATTENTION_MAX_SIGMA = 0.5
 # Image mrope positions start at a fixed offset instead of continuing the text
 # positions, so the grid does not shift when the prompt length changes.
 HIDREAM_O1_MROPE_FIX_POINT = 4096
@@ -194,8 +198,7 @@ class HiDreamO1ImageBeforeDenoisingStage(PipelineStage):
         w_patches: int,
         mask_dtype: torch.dtype,
         device: torch.device,
-        compact_mask: bool = False,
-    ) -> dict[str, torch.Tensor | None]:
+    ) -> dict[str, torch.Tensor]:
         input_ids = self._encode_prompt(prompt, device=device)
         text_len = input_ids.shape[-1]
         image_len = h_patches * w_patches
@@ -209,9 +212,7 @@ class HiDreamO1ImageBeforeDenoisingStage(PipelineStage):
                 w_patches=w_patches,
                 device=device,
             ),
-            "attention_mask": None
-            if compact_mask
-            else build_hidream_o1_attention_mask(
+            "attention_mask": build_hidream_o1_attention_mask(
                 text_len=text_len,
                 image_len=image_len,
                 dtype=mask_dtype,
@@ -276,21 +277,12 @@ class HiDreamO1ImageBeforeDenoisingStage(PipelineStage):
             )
 
         prompt = _resolve_single_prompt(batch.prompt, field_name="prompt")
-        compact_mask = (
-            device.type == "cuda"
-            and batch.sampling_params.quality == "high"
-            and batch.sampling_params.skip_softmax_params is None
-            and batch.sampling_params.attention_backend_override is None
-            and dit_dtype == torch.bfloat16
-            and torch.cuda.get_device_capability(device) == (10, 0)
-        )
         cond = self._build_conditioning(
             prompt,
             batch_size=batch_size,
             h_patches=h_patches,
             w_patches=w_patches,
             mask_dtype=dit_dtype,
-            compact_mask=compact_mask,
             device=device,
         )
         neg_cond = None
@@ -304,7 +296,6 @@ class HiDreamO1ImageBeforeDenoisingStage(PipelineStage):
                 h_patches=h_patches,
                 w_patches=w_patches,
                 mask_dtype=dit_dtype,
-                compact_mask=compact_mask,
                 device=device,
             )
 
@@ -357,6 +348,28 @@ class HiDreamO1ImageDenoisingStage(DenoisingStage):
     stage enforces.
     """
 
+    def _prepare_denoising_loop(self, batch: Req, server_args: ServerArgs):
+        ctx = super()._prepare_denoising_loop(batch, server_args)
+        params = batch.sampling_params
+        if (
+            params.quality == "high"
+            and params.attention_backend_override is None
+            and params.skip_softmax_params is None
+            and ctx.target_dtype == torch.bfloat16
+            and ctx.latents.device.type == "cuda"
+            and torch.cuda.get_device_capability(ctx.latents.device) == (10, 0)
+        ):
+            # Branches are read-only across steps. Bind a second policy to this
+            # request and share IDs/positions without mutating its dense masks.
+            ctx.extra["mixed_attention_cfg"] = replace(
+                ctx.cfg_policy,
+                branches=[
+                    replace(branch, kwargs={**branch.kwargs, "attention_mask": None})
+                    for branch in ctx.cfg_policy.branches
+                ],
+            )
+        return ctx
+
     def _run_denoising_step(
         self,
         ctx: DenoisingContext,
@@ -377,6 +390,11 @@ class HiDreamO1ImageDenoisingStage(DenoisingStage):
         # opposite to the scheduler's timestep (1000 -> 0).
         flow_position = (1.0 - sigma).reshape(-1).expand(ctx.latents.shape[0])
 
+        cfg_policy = ctx.cfg_policy
+        # batch.sigmas is the request's existing CPU list, including the exact
+        # (unrounded) scheduler sigmas. Reading it adds no device synchronization.
+        if batch.sigmas[step.step_index] <= HIDREAM_O1_MIXED_ATTENTION_MAX_SIGMA:
+            cfg_policy = ctx.extra.get("mixed_attention_cfg", cfg_policy)
         with maybe_nvtx_range("predict_noise", use_nvtx):
             x_pred = self._predict_noise_with_cfg(
                 current_model=step.current_model,
@@ -387,7 +405,7 @@ class HiDreamO1ImageDenoisingStage(DenoisingStage):
                 attn_metadata=step.attn_metadata,
                 target_dtype=ctx.target_dtype,
                 current_guidance_scale=step.current_guidance_scale,
-                cfg_policy=ctx.cfg_policy,
+                cfg_policy=cfg_policy,
                 cfg_gate_state=ctx.extra.get("cfg_gate_state"),
                 server_args=server_args,
                 guidance=ctx.guidance,
