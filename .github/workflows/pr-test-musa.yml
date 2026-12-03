@@ -166,6 +166,7 @@ jobs:
       - name: Run diffusion server tests (2-GPU)
         timeout-minutes: 30
         env:
+          MUSA_LAUNCH_BLOCKING: 1
           RUNAI_STREAMER_MEMORY_LIMIT: 0
         run: |
           cd python
