@@ -12,7 +12,8 @@ from unittest.mock import Mock, patch
 
 import torch
 
-from sglang.srt.managers.schedule_batch import ReqKvInfo, split_cached_prefix_by_tier
+from sglang.srt.managers.req import ReqKvInfo
+from sglang.srt.managers.schedule_batch import split_cached_prefix_by_tier
 from sglang.srt.mem_cache.base_prefix_cache import (
     CacheRequestHandle,
     InitLoadBackParams,
@@ -21,7 +22,11 @@ from sglang.srt.mem_cache.buffer_mode.pipeline import (
     BufferModePipeline,
     _StagedPrefetch,
 )
-from sglang.srt.mem_cache.hicache_storage import PoolName, PoolTransfer
+from sglang.srt.mem_cache.hicache_storage import (
+    HiCacheStorageConfig,
+    PoolName,
+    PoolTransfer,
+)
 from sglang.srt.mem_cache.hybrid_cache.hybrid_cache_controller import (
     HybridCacheController,
 )
@@ -34,14 +39,14 @@ from sglang.srt.mem_cache.unified_radix_cache import (
 )
 from sglang.srt.mem_cache.utils import get_hash_str
 from sglang.test.ci.ci_register import register_cpu_ci
-from sglang.test.test_utils import fork_ranks
+from sglang.test.test_utils import CustomTestCase, fork_ranks
 from sglang.test.tree_slots import index_slots
 
 
 def _window_hit(req):
     """The one window's ``Req.window_host_hit_lengths`` entry, read off a
     stand-in request."""
-    from sglang.srt.managers.schedule_batch import Req
+    from sglang.srt.managers.req import Req
 
     return max(Req.window_host_hit_lengths.fget(req).values(), default=0)
 
@@ -150,6 +155,7 @@ def _staged_fixture(full_match=2):
         kv=ReqKvInfo(cache_protected_len=2),
         extra_key=None,
         cache_salt=None,
+        _user_cache_salt=None,
         host_hit_length=0,
         host_hit_is_storage=False,
         host_loaded_length=0,
@@ -188,7 +194,7 @@ def _hit_drain_fixture():
     return cache
 
 
-class TestSharedStorageRead(unittest.TestCase):
+class TestSharedStorageRead(CustomTestCase):
     def setUp(self):
         self.cache, self.owner = _timeout_fixture(mode="cache")
         cache = self.cache
@@ -298,6 +304,51 @@ class TestSharedStorageRead(unittest.TestCase):
         other = self.add("other")
         self.cache.tree_components = (ComponentType.FULL, ComponentType.SWA)
         self.assertEqual(self.drain(), [self.owner, other])
+
+    def test_sharded_reads_keep_independent_rotation_and_publication(self):
+        """Reads in different KVShard layouts must keep their own host placement."""
+        other = self.add("other")
+        cache = self.cache
+        cc = cache.cache_controller
+        cc.storage_config = HiCacheStorageConfig(
+            tp_rank=0,
+            tp_size=4,
+            pp_rank=0,
+            pp_size=1,
+            attn_cp_rank=0,
+            attn_cp_size=1,
+            is_mla_model=False,
+            enable_storage_metrics=False,
+            is_page_first_layout=True,
+            model_name=None,
+            kv_sharded_store=True,
+        )
+        cache.tree_core.is_root = lambda node: True
+        cache.tree_core.rotation_base_below = lambda node, key: None
+        cache.token_to_kv_pool_allocator.least_full_class = Mock(side_effect=[1, 2])
+        cc.allocate_storage_hit.side_effect = lambda op, length, **kwargs: (
+            torch.arange(length) + 100 * kwargs["start_owner"],
+            length,
+        )
+        self.assertEqual(self.drain(), [self.owner, other])
+        self.assertEqual(cache._shared_storage_reads, {})
+        for operation, rotation in ((self.owner, 1), (other, 2)):
+            self.assertEqual(
+                cache.ongoing_prefetch[operation.handle].rotation_base, rotation
+            )
+            self.assertEqual(
+                operation.host_indices.tolist(),
+                list(range(100 * rotation, 100 * rotation + 8)),
+            )
+            operation.completed_tokens = 8
+            cache._handle_prefetch_result(operation)
+            args, kwargs = cache.tree_core.insert_host.call_args
+            self.assertEqual(
+                args[2].tolist(), list(range(100 * rotation, 100 * rotation + 8))
+            )
+            self.assertEqual(kwargs["rotation_base"], rotation)
+        self.assertEqual(cache.ongoing_prefetch, {})
+        self.assertEqual(cc.prefetch_tokens_occupied, 0)
 
 
 def _terminated_query(cache, rid, hit_tokens):

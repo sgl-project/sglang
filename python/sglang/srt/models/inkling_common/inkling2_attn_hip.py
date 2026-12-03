@@ -1,6 +1,7 @@
 """ROCm forward of Inkling2Attention: the Triton backend's relative-bias attention."""
 
 from sglang.kernels.ops.attention.inkling2_attn import gate_sink
+from sglang.srt.batch_invariant_ops import is_batch_invariant_mode_enabled
 from sglang.srt.layers.quantization.unquant import _prefer_triton_a16w16
 from sglang.srt.model_executor.forward_context import get_attn_backend
 from sglang.srt.runtime_context import get_parallel
@@ -76,6 +77,7 @@ def apply_wo_ud(layer, x):
     equal up to 64 rows."""
     if (
         _aiter_a16w16 is not None
+        and not is_batch_invariant_mode_enabled()
         and layer.bias is None
         and _prefer_triton_a16w16(x, layer.weight)
     ):

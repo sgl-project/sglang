@@ -114,6 +114,8 @@ class TestUnifiedQwen3HiCachePPL3(AccuracyTwoPassMixin, CustomTestCase):
     """Qwen3-32B + HiCache L3 (file backend) + PP + UnifiedRadixCache."""
 
     gsm8k_threshold = 0.8
+    # Leave room for the few-shot prompt in the deliberately small KV pool.
+    gsm8k_max_new_tokens = 9000
 
     @classmethod
     def setUpClass(cls):
