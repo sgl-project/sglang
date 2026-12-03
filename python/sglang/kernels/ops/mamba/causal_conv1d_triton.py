@@ -370,8 +370,8 @@ def _causal_conv1d_fwd_kernel(  # continuous batching
             col3 = col3.to(tl.float32)
     mask_x_1d = idx_feats < dim
     # Input rows are loaded 8 tokens ahead of use, from a ring the static unroll
-    # turns into register renaming. x may alias the output, so the compiler cannot
-    # hoist a row's load above the previous token's store on its own.
+    # turns into register renaming. The compiler cannot prove x and the output do
+    # not alias, so it does not hoist a row's load above the previous token's store.
     r0 = tl.load(x_base_1d, mask=mask_x_1d, other=0.0)
     r1 = tl.load(
         x_base_1d + 1 * stride_x_token, mask=mask_x_1d & (1 < segment_len), other=0.0
@@ -407,7 +407,7 @@ def _causal_conv1d_fwd_kernel(  # continuous batching
                     mask=mask_x_1d & (idx_token + 8 < segment_len),
                     other=0.0,
                 )
-            # Taps accumulate oldest first, as before.
+            # Taps accumulate oldest first.
             if KERNEL_WIDTH == 2:
                 acc = acc_preload + col0 * w_col0 + x_new * w_col1
                 col0 = x_new
@@ -436,7 +436,6 @@ def _causal_conv1d_fwd_kernel(  # continuous batching
 
             if SILU_ACTIVATION:
                 acc = acc / (1 + tl.exp(-acc))
-            mask_1d = mask_x_1d
             output_token = (sequence_start_index + token_offset + idx_token).to(
                 tl.int64
             )
@@ -456,7 +455,7 @@ def _causal_conv1d_fwd_kernel(  # continuous batching
                     o_ptr + output_token * stride_o_token + idx_feats * stride_o_dim
                 )
 
-            tl.store(o_ptrs, acc, mask=mask_1d)
+            tl.store(o_ptrs, acc, mask=mask_x_1d)
 
 
 def _causal_conv1d_fn_triton(
