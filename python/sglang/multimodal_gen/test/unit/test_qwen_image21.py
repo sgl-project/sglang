@@ -1016,6 +1016,24 @@ def test_condition_image_loading_preserves_alpha(tmp_path):
     assert InputValidationStage().load_condition_image(str(path)).mode == "RGB"
 
 
+def test_multiple_condition_images_preserve_order_alpha_and_orientation(tmp_path):
+    paths = [tmp_path / "first.png", tmp_path / "second.png"]
+    exif = Image.Exif()
+    exif[274] = 6
+    Image.new("RGBA", (2, 3), (10, 20, 30, 40)).save(paths[0], exif=exif)
+    Image.new("RGB", (5, 4), (70, 80, 90)).save(paths[1])
+
+    stage = QwenImage21InputValidationStage()
+    ordered = [str(paths[1]), str(paths[0]), str(paths[1])]
+    images = stage._load_condition_images(ordered)
+    assert [im.size for im in images] == [(5, 4), (3, 2), (5, 4)]
+    assert [im.getpixel((0, 0)) for im in images] == [
+        (70, 80, 90, 255),
+        (10, 20, 30, 40),
+        (70, 80, 90, 255),
+    ]
+
+
 def test_architecture_derived_dimensions():
     config = QwenImage21DitConfig(
         arch_config=QwenImage21ArchConfig(num_attention_heads=2, attention_head_dim=16)

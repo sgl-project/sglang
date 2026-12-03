@@ -10,6 +10,7 @@ from sglang.kernels.ops.speculative.gather_spec_extras import gather_spec_extras
 from sglang.srt.environ import envs
 from sglang.srt.runtime_context import (
     get_exec,
+    get_schedule,
     get_spec,
 )
 from sglang.srt.utils import is_cuda, is_hip, is_npu
@@ -148,7 +149,10 @@ def resolve_forward_inputs(
                 batch.mix_running_indices.record_stream(
                     torch.get_device_module(batch.device).current_stream()
                 )
-            if batch.enable_overlap and not batch.spec_algorithm.is_none():
+            if (
+                not batch.spec_algorithm.is_none()
+                and get_schedule().launches_before_result
+            ):
                 future_map.resolve_mixed_spec_tails(batch)
             decode_gpu = future_map.output_tokens_buf[batch.mix_running_indices]
             if _DEBUG_ASSERT:
@@ -171,7 +175,7 @@ def resolve_forward_inputs(
 
     # Only the overlap path relays spec extras through the future_map; the
     # synchronous (non-overlap) V2 path installs next_draft_input directly.
-    if batch.enable_overlap and not batch.spec_algorithm.is_none():
+    if not batch.spec_algorithm.is_none() and get_schedule().launches_before_result:
         future_map._resolve_spec_extras(batch)
     return False
 
