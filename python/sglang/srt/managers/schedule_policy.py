@@ -2856,7 +2856,7 @@ class PrefillAdder:
             return True
         if isinstance(
             self.tree_cache, UnifiedRadixCache
-        ) and self.tree_cache.load_back_waits(req):
+        ) and self.tree_cache.load_back_blocked(req):
             return False
         return self.memory_budget.load_back_fits(
             **self._load_back_budget(

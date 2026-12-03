@@ -1295,24 +1295,26 @@ class TestPrefillAdder(CustomTestCase):
                 kwargs = delayer.negotiate_should_allow_prefill.call_args.kwargs
                 self.assertEqual(kwargs["running_batch"], 0)
 
-    def test_preemption_waits_for_a_load_back_in_flight_on_the_anchor(self):
-        """Load-back defers a request whose anchor is still loading, so no one
-        is released for it until that load ends."""
-        for waits in (True, False):
-            with self.subTest(waits=waits):
+    def test_preemption_releases_nothing_while_the_load_back_is_blocked(self):
+        """A blocked load-back gives the request nothing, so no one is released
+        for the host hit until the load in its way ends."""
+        for blocked in (True, False):
+            with self.subTest(blocked=blocked):
                 low = self.create_mock_req("low", priority=0, max_new_tokens=16)
                 adder, running_batch = self._shared_preemption_adder([low])
                 new_req = self.create_shared_req("new")
                 new_req.priority = 5
                 new_req.needs_host_load_back.return_value = True
                 new_req.best_match_node = MagicMock()
-                self.mock_tree_cache.load_back_waits = lambda req: waits
+                self.mock_tree_cache.load_back_blocked = lambda req: blocked
                 adder.memory_budget.load_back_fits = lambda **kwargs: True
 
                 with patch.object(
                     schedule_policy, "UnifiedRadixCache", type(self.mock_tree_cache)
                 ):
-                    self._assert_swap(adder, running_batch, new_req, released=not waits)
+                    self._assert_swap(
+                        adder, running_batch, new_req, released=not blocked
+                    )
 
     def test_preemption_releases_nothing_for_an_ignore_eos_chunk_of_no_tokens(self):
         """An ignore-EOS chunk limit below the cut grid runs no chunk, so no one

@@ -4018,7 +4018,8 @@ class Scheduler(
         self, preempted: Sequence[Req], admitted: Sequence[Req]
     ) -> bool:
         """Whether `_abort_on_queued_limit` lets every one of ``preempted`` back
-        into the waiting queue once the ``admitted`` requests have left it."""
+        into the waiting queue once the ``admitted`` requests have left it. May
+        refuse more than it must when several requests share a rid."""
         # Only this queue has a limit.
         if (
             self.max_queued_requests is None
@@ -4039,12 +4040,20 @@ class Scheduler(
         direction = 1 if self.schedule_low_priority_values_first else -1
         least_preferred = max(direction * r.priority for r in preempted)
         leaving = set(admitted)
-        num_outranked = sum(
-            direction * r.priority > least_preferred
-            for r in self.waiting_queue
-            if r not in leaving
+        outranked = sorted(
+            (
+                r
+                for r in self.waiting_queue
+                if r not in leaving and direction * r.priority > least_preferred
+            ),
+            key=lambda r: (direction * r.priority, r.time_stats.wait_queue_entry_time),
+            reverse=True,
         )
-        return num_outranked >= overflow
+        if len(outranked) < overflow:
+            return False
+        # Evicting a request also refuses the incoming one if they share a rid.
+        evicted_rids = {r.rid for r in outranked[:overflow]}
+        return evicted_rids.isdisjoint(r.rid for r in preempted)
 
     def requeue_preempted(self, adder: PrefillAdder) -> None:
         """Requeue the requests a prefill pass preempted, and abort the ones it

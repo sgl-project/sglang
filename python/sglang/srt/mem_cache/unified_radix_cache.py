@@ -2509,10 +2509,8 @@ class UnifiedRadixCache(BasePrefixCache):
 
         # Skip if there is nothing to load, or if the Full-KV transfer is too
         # small / exceeds memory quota. Aux transfers should still run even
-        # when the Full-KV load is skipped by thresholding. max(1, ...): an
-        # entirely empty spec (e.g. foreign-pin rejection) must never report
-        # success, even at load_back_threshold <= 0.
-        if (kv_tokens < max(1, self.load_back_threshold) and not comp_xfers) or (
+        # when the Full-KV load is skipped by thresholding.
+        if self._transfers_nothing(kv_xfer, comp_xfers) or (
             mem_quota is not None and kv_tokens + result.delta > mem_quota
         ):
             self.dec_lock_ref(node_id, ancestor_lock_params)
@@ -2580,6 +2578,15 @@ class UnifiedRadixCache(BasePrefixCache):
             self.ongoing_load_back[node_id] = receipt
 
         return True
+
+    def _transfers_nothing(
+        self,
+        kv_xfer: PoolTransfer,
+        comp_xfers: dict[ComponentType, list[PoolTransfer]],
+    ) -> bool:
+        # An empty spec (foreign-pin rejection) fails even at a threshold <= 0.
+        min_kv_tokens = max(1, self.load_back_threshold)
+        return len(kv_xfer.host_indices) < min_kv_tokens and not comp_xfers
 
     def _commit_load_back(
         self,
@@ -4705,14 +4712,25 @@ class UnifiedRadixCache(BasePrefixCache):
     def _anchor_load_in_flight(self, node_id: NodeId) -> bool:
         return self._mamba_host_only_checkpoint() and node_id in self.ongoing_load_back
 
-    def load_back_waits(self, req: Req) -> bool:
-        """Whether `init_load_back` would defer ``req`` to a later pass because
-        an earlier load-back from its anchor is still in flight."""
+    def load_back_blocked(self, req: Req) -> bool:
+        """Whether `init_load_back` would load nothing for ``req`` now: an
+        earlier load from its anchor is in flight, or its transfers are empty,
+        as when another anchor's load pins a node it needs."""
         if self.buffer_pipeline is not None or (
             self.linker is not None and self.linker.has_hit(req.rid)
         ):
             return False
-        return self._anchor_load_in_flight(req.best_match_node)
+        if self._anchor_load_in_flight(req.best_match_node):
+            return True
+        # A host-only Mamba hit alone has no transfer until the load takes the
+        # request's state slot, and claims no node another load could pin.
+        if self._mamba_host_only_checkpoint() and not (
+            req.host_hit_length or any(req.window_host_hit_lengths.values())
+        ):
+            return False
+        return self._transfers_nothing(
+            *self.tree_core.build_load_back_spec(req.best_match_node, req=req)
+        )
 
     def load_back_is_cache_owned(self) -> bool:
         # Linker-loaded slots stay request-owned until the load succeeds.

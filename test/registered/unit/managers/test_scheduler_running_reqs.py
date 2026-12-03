@@ -549,7 +549,8 @@ class TestRequeuePreempted(CustomTestCase):
     def test_queue_check_agrees_with_the_queue_limit(self):
         """Preemption releases only requests the queue takes back, so the check
         must say yes exactly when `_abort_on_queued_limit` then queues them all,
-        whatever order they come back in."""
+        whatever order they come back in, and never yes to a lost request when
+        a preempted one shares a waiting request's rid."""
         priorities = (0, 1, 2)
         cases = itertools.product(
             (1, 2, 3),  # limit
@@ -563,8 +564,13 @@ class TestRequeuePreempted(CustomTestCase):
             itertools.permutations(priorities, 2),
             (False, True),
         )
+        # (preempted index, other index) of two requests that share a rid, or None.
+        twins = (None, *itertools.product((0, 1), repeat=2))
         answers = set()
-        for limit, others, preempted, low_first in [*cases, *two_preempted]:
+        twin_lost = False
+        for (limit, others, preempted, low_first), twin in itertools.product(
+            [*cases, *two_preempted], twins
+        ):
             for num_others in range(min(limit, len(others) + 1)):
                 s = _scheduler()
                 s.max_queued_requests = limit
@@ -573,7 +579,7 @@ class TestRequeuePreempted(CustomTestCase):
                 aborted = []
 
                 def abort(req, *, message):
-                    aborted.append(req.rid)
+                    aborted.append(req)
                     if req.owner_list is s.waiting_queue:
                         move([req], s.running_reqs)
 
@@ -587,6 +593,8 @@ class TestRequeuePreempted(CustomTestCase):
                 victims = [
                     _queued_req(f"victim{i}", p) for i, p in enumerate(preempted)
                 ]
+                if twin is not None:
+                    victims[twin[0] % len(victims)].rid = f"other{twin[1]}"
                 fits = s.can_requeue_preempted(victims, [admitted])
                 move([admitted], s.running_reqs)
 
@@ -596,13 +604,18 @@ class TestRequeuePreempted(CustomTestCase):
                         # Queued after the others, so a tie evicts it first.
                         victim.time_stats.wait_queue_entry_time = 1.0
 
-                kept = not any(rid.startswith("victim") for rid in aborted)
-                self.assertEqual(
-                    fits, kept, (limit, others[:num_others], preempted, low_first)
-                )
+                kept = not any(req in victims for req in aborted)
+                case = (limit, others[:num_others], preempted, low_first, twin)
+                if twin is None:
+                    self.assertEqual(fits, kept, case)
+                else:
+                    # Which preempted request evicts which depends on their order.
+                    self.assertFalse(fits and not kept, case)
+                    twin_lost |= not kept and len(aborted) > 1
                 answers.add((fits, len(aborted) > 0))
         # Refused, queued into free slots, and queued over an outranked request.
         self.assertEqual(answers, {(False, True), (True, False), (True, True)})
+        self.assertTrue(twin_lost)
 
     def test_a_dllm_pass_that_admits_nothing_still_requeues(self):
         """Preempted requests are released already, so a pass that admits no one
