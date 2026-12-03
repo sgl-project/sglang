@@ -17,7 +17,13 @@ from sglang.srt.managers.io_struct import (
     SetInternalStateReqOutput,
 )
 from sglang.srt.managers.scheduler_components.memory_usage import build_memory_usage
-from sglang.srt.runtime_context import get_context, get_exec, get_parallel
+from sglang.srt.runtime_context import (
+    get_context,
+    get_disagg,
+    get_exec,
+    get_parallel,
+    get_schedule,
+)
 from sglang.srt.server_args import compute_world_size, redact_server_args_secrets
 from sglang.srt.utils.msgspec_utils import msgspec_to_builtins
 
@@ -49,6 +55,7 @@ class SchedulerInternalStateController:
         state = redact_server_args_secrets(get_context().resolved_server_args_dict())
         for contribute in (
             self._add_topology,
+            self._add_scheduling,
             self._add_memory_usage,
             self._add_disaggregation,
             self._add_elastic_ep,
@@ -73,6 +80,9 @@ class SchedulerInternalStateController:
         state["startup_time"] = scheduler.startup_time
         state["effective_max_running_requests_per_dp"] = scheduler.max_running_requests
         state["last_gen_throughput"] = scheduler.metrics_reporter.last_gen_throughput
+
+    def _add_scheduling(self, state: Dict[str, Any]) -> None:
+        state["effective_chunked_prefill_size"] = self.scheduler.chunked_prefill_size
 
     def _add_memory_usage(self, state: Dict[str, Any]) -> None:
         scheduler = self.scheduler
@@ -198,6 +208,17 @@ class SchedulerInternalStateController:
             "dspark_clear_info_records": _UpdateHandler(
                 self._validate_dspark_clear_records, self._apply_dspark_clear_records
             ),
+            "chunked_prefill_size": _UpdateHandler(
+                self._validate_chunked_prefill_size, self._apply_chunked_prefill_size
+            ),
+            "prefill_decode_interval": _UpdateHandler(
+                self._validate_prefill_decode_interval,
+                self._apply_prefill_decode_interval,
+            ),
+            "prefill_decode_interval_min_bs": _UpdateHandler(
+                self._validate_prefill_decode_interval,
+                self._apply_prefill_decode_interval_min_bs,
+            ),
         }
 
     def _validate_pp_micro_batch_size(self, key: str, value: Any) -> None:
@@ -262,6 +283,80 @@ class SchedulerInternalStateController:
         ):
             raise UpdateRejected(f"{key} requires a DSpark or DFLASH draft worker.")
 
+    def _validate_chunked_prefill_size(self, key: str, value: Any) -> None:
+        size = _whole(key, value, minimum=1)
+        scheduler = self.scheduler
+        if get_disagg().disaggregation_mode == "decode":
+            raise UpdateRejected(f"Updating {key} is rejected on a PD decode server.")
+        if scheduler.chunked_prefill_size is None:
+            raise UpdateRejected(
+                f"Updating {key} is rejected because chunked prefill is off."
+            )
+        if getattr(scheduler, "dynamic_chunk_sizer", None) is not None:
+            raise UpdateRejected(
+                f"Updating {key} is rejected because dynamic chunking sizes "
+                "each pipeline stage's chunks."
+            )
+        if _coalescing(scheduler):
+            raise UpdateRejected(
+                f"Updating {key} is rejected because the coalescing prefill "
+                "delayer plans chunks of the launch size."
+            )
+        launch = get_schedule().chunked_prefill_size
+        if size > launch:
+            raise UpdateRejected(
+                f"Updating {key} to {size} is rejected: it can be lowered from "
+                f"its launch value {launch}, which buffers were sized from, "
+                "but not raised above it."
+            )
+        if size % scheduler.page_size:
+            raise UpdateRejected(
+                f"Updating {key} to {size} is rejected: it must be a multiple "
+                f"of the page size {scheduler.page_size}."
+            )
+        align = scheduler.truncation_align_size
+        if align is not None and size < align:
+            raise UpdateRejected(
+                f"Updating {key} to {size} is rejected: chunks are aligned to "
+                f"{align} tokens, so a prompt longer than {size} tokens could "
+                "never be scheduled."
+            )
+
+    def _apply_chunked_prefill_size(self, key: str, value: Any) -> None:
+        # The scheduler's per-batch chunk only: readers of the config size
+        # buffers from it, so it keeps the launch value.
+        self.scheduler.chunked_prefill_size = int(value)
+
+    def _validate_prefill_decode_interval(self, key: str, value: Any) -> None:
+        _whole(key, value, minimum=0)
+        if self.scheduler.require_mlp_sync:
+            # The ranks keep the interval's cadence in step, and an update
+            # reaches them at different passes.
+            raise UpdateRejected(
+                f"Updating {key} is rejected under data-parallel attention."
+            )
+        if _coalescing(self.scheduler):
+            raise UpdateRejected(
+                f"Updating {key} is rejected because the coalescing prefill "
+                "delayer counts the interval."
+            )
+
+    def _apply_prefill_decode_interval(self, key: str, value: Any) -> Dict[str, Any]:
+        interval = int(value)
+        scheduler = self.scheduler
+        scheduler.prefill_decode_interval = interval
+        # A shorter interval does not wait out the rest of a longer one.
+        scheduler._prefill_decode_interval_remaining = min(
+            scheduler._prefill_decode_interval_remaining, interval
+        )
+        return {key: interval}
+
+    def _apply_prefill_decode_interval_min_bs(
+        self, key: str, value: Any
+    ) -> Dict[str, Any]:
+        self.scheduler.prefill_decode_interval_min_bs = int(value)
+        return {key: int(value)}
+
     # ------------------------------------------------------------------ shared
 
     def _average_accept_length(self) -> Optional[float]:
@@ -297,3 +392,17 @@ class _UpdateHandler:
 
 def _override(key: str, value: Any) -> Dict[str, Any]:
     return {key: value}
+
+
+def _whole(key: str, value: Any, *, minimum: int) -> int:
+    """``value`` as a whole number of at least ``minimum``."""
+    if isinstance(value, bool) or not float(value).is_integer() or value < minimum:
+        raise UpdateRejected(
+            f"{key} must be a whole number of at least {minimum}, got {value}."
+        )
+    return int(value)
+
+
+def _coalescing(scheduler: Scheduler) -> bool:
+    prefill_delayer = getattr(scheduler, "prefill_delayer", None)
+    return prefill_delayer is not None and prefill_delayer.coalesce
