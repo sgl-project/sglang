@@ -16,6 +16,7 @@ from sglang.srt.models.dflash import (
 from sglang.srt.sampling.sampling_batch_info import SamplingBatchInfo, SamplingFacts
 from sglang.srt.sampling.sampling_params import TOP_K_ALL
 from sglang.srt.sampling.sampling_pipeline import SamplingPipeline
+from sglang.srt.sampling.verify_rows import VerifyRows
 from sglang.srt.speculative.dflash_utils import (
     block_accept_tokens,
     parse_dflash_draft_config,
@@ -670,8 +671,8 @@ def test_sparse_verify_is_eligible_only_where_the_support_matches(case, expected
     batch = SimpleNamespace(
         return_logprob=case.get("return_logprob", False), sampling_info=sampling_info
     )
-    verify = SamplingPipeline(sampler=None, watermark=None).plan_verify(
-        batch, watermark_full_mask=False
+    verify = SamplingPipeline(sampler=None, watermark=None).bind_verify(
+        batch, VerifyRows.block(torch.zeros(bs, 1, dtype=torch.long))
     )
     eligible = _sparse_verify().eligible(
         verify=verify,

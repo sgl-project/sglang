@@ -68,6 +68,7 @@ def _item(value, **kwargs):
 class TestFeatureIdentity(CustomTestCase):
     def test_qwen_artifacts_keep_typed_identity_without_feature_storage(self):
         processor = QwenVLImageProcessor.__new__(QwenVLImageProcessor)
+        processor.model_type = "qwen2_5_vl"
         processor._processor = SimpleNamespace(image_processor=Mock())
         processor._tokenizer = None
         processor.image_config = {}
@@ -119,6 +120,11 @@ class TestFeatureIdentity(CustomTestCase):
         self.assertEqual(full.mm_items[0].cache_key, cached.mm_items[0].cache_key)
         self.assertEqual(len(full.mm_items[0].cache_key), 32)
         self.assertEqual(full.padded_input_ids, cached.padded_input_ids)
+        self.assertTrue(full.has_causal_image_positions)
+        self.assertTrue(cached.has_causal_image_positions)
+        self.assertFalse(
+            MultimodalProcessorOutput(mm_items=[]).has_causal_image_positions
+        )
 
     def test_transport_preserves_padding_until_frontend_finalization(self):
         processor = LlavaImageProcessor.__new__(LlavaImageProcessor)

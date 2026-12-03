@@ -60,6 +60,8 @@ from sglang.srt.arg_groups.kv_cache_hook import (
 )
 from sglang.srt.arg_groups.kv_shard_hook import (
     handle_kv_cache_sharding,
+    kv_shard_storage_backend_supported,
+    register_kv_shard_storage_backend,
     validate_kv_shard_attention_backend,
 )
 from sglang.srt.arg_groups.lora_hook import check_lora_server_args
@@ -204,6 +206,7 @@ class TestMuseSparkLaunchDefaults(CustomTestCase):
         checkpoint="modelopt_fp4",
         arch="MuseSparkForConditionalGeneration",
         draft_arch="DFlash2DraftModel",
+        env_out=None,
         **options,
     ):
         from sglang.srt.arg_groups.model_override_base import resolving_view
@@ -241,6 +244,8 @@ class TestMuseSparkLaunchDefaults(CustomTestCase):
             ),
         ):
             apply_muse_spark_env_defaults(args)
+            if env_out is not None:
+                env_out.update(os.environ)
         return resolving_view(args)
 
     def test_nvfp4_hardware_defaults_and_explicit_overrides(self):
@@ -335,6 +340,40 @@ class TestMuseSparkLaunchDefaults(CustomTestCase):
                         **inputs, **options
                     ).speculative_draft_attention_backend
                 )
+
+    def test_hopper_env_defaults_follow_the_kill_switch(self):
+        """The Hopper path's environment defaults apply only to Muse Spark on SM90
+        with its Hopper kernels on."""
+        for options, kernels, expected in (
+            ({"platform": "hopper"}, True, True),
+            ({"platform": "hopper"}, False, False),
+            ({"platform": "blackwell"}, True, False),
+            ({"platform": "hopper", "arch": "LlamaForCausalLM"}, True, False),
+        ):
+            env = {}
+            with (
+                self.subTest(options=options, kernels=kernels),
+                patch.dict(os.environ),
+                envs.SGLANG_MUSE_SPARK_HOPPER_KERNELS.override(kernels),
+            ):
+                os.environ.pop("SGLANG_OPT_CUDA_GRAPH_FILL_FAST_PATH", None)
+                self.resolve(env_out=env, **options)
+                self.assertEqual(
+                    "SGLANG_OPT_CUDA_GRAPH_FILL_FAST_PATH" in env, expected
+                )
+
+    def test_deterministic_inference_keeps_the_stock_hopper_path(self):
+        """The Hopper kernels choose kernels and KV splits by batch shape, so
+        deterministic inference (also implied by an RL on-policy target) turns
+        the whole Hopper path off."""
+        for options in (
+            {"enable_deterministic_inference": True},
+            {"rl_on_policy_target": "fsdp"},
+        ):
+            env = {}
+            with self.subTest(options=options):
+                self.resolve(platform="hopper", env_out=env, **options)
+                self.assertEqual(env["SGLANG_MUSE_SPARK_HOPPER_KERNELS"], "False")
 
     def test_minimal_local_recipe_resolves_through_the_full_pipeline(self):
         """Omitted flags must reach later validators for both ModelOpt formats."""
@@ -5376,16 +5415,57 @@ class TestKvCacheShardingCompatibility(CustomTestCase):
         with self.assertRaisesRegex(ValueError, "does not support --enable-hisparse"):
             handle_kv_cache_sharding(args)
 
-    def test_hicache_host_offload_is_accepted_but_not_storage(self):
-        args = self._rounding_args(raw_mem_fraction=0.8, resolved_mem_fraction=0.8)
-        args.enable_hierarchical_cache = True
-        with envs.SGLANG_DISAGG_STAGING_BUFFER.override(False):
-            handle_kv_cache_sharding(args, 80 * 1024)
+    def test_hicache_storage_allowlist(self):
+        self.assertTrue(kv_shard_storage_backend_supported("file"))
+        with (
+            patch(
+                "sglang.srt.arg_groups.kv_shard_hook._KV_SHARD_STORAGE_BACKENDS",
+                {"file"},
+            ),
+            envs.SGLANG_DISAGG_STAGING_BUFFER.override(False),
+        ):
+            register_kv_shard_storage_backend("dynamic")
+            for backend in (None, "file", "dynamic"):
+                with self.subTest(backend=backend):
+                    args = self._rounding_args(
+                        raw_mem_fraction=0.8, resolved_mem_fraction=0.8
+                    )
+                    args.enable_hierarchical_cache = True
+                    args.hicache_storage_backend = backend
+                    if backend == "file":
+                        args.hicache_host_memory_mode = "cache"
+                        args.hicache_storage_key_scheme = "unified"
+                    handle_kv_cache_sharding(args, 80 * 1024)
 
+        for backend in ("dynamic", "fast_file", "mooncake"):
+            with self.subTest(backend=backend):
+                args = self._args(
+                    enable_hierarchical_cache=True, hicache_storage_backend=backend
+                )
+                with self.assertRaisesRegex(ValueError, backend):
+                    handle_kv_cache_sharding(args)
+
+    def test_hicache_file_storage_requires_unified_keys(self):
         args = self._args(
-            enable_hierarchical_cache=True, hicache_storage_backend="file"
+            enable_hierarchical_cache=True,
+            hicache_host_memory_mode="cache",
+            hicache_storage_backend="file",
+            hicache_storage_key_scheme="rank-suffix",
         )
-        with self.assertRaisesRegex(ValueError, "not --hicache-storage-backend"):
+        with self.assertRaisesRegex(ValueError, "requires .*key-scheme unified"):
+            handle_kv_cache_sharding(args)
+
+    def test_hicache_file_storage_rejects_dsa(self):
+        args = self._args(
+            enable_hierarchical_cache=True,
+            hicache_host_memory_mode="cache",
+            hicache_storage_backend="file",
+            hicache_storage_key_scheme="unified",
+        )
+        args._model_config.hf_config = SimpleNamespace(
+            architectures=["GlmMoeDsaForCausalLM"], index_topk=2048
+        )
+        with self.assertRaisesRegex(ValueError, "for DSA models"):
             handle_kv_cache_sharding(args)
 
     def test_incompatible_cache_tree_modes_are_rejected(self):
@@ -6215,6 +6295,7 @@ class TestRustServerUnsupportedArgs(CustomTestCase):
         "ssl_ca_certs": ["--ssl-ca-certs", "ca.pem"],
         "ssl_keyfile_password": ["--ssl-keyfile-password", "pw"],
         "enable_ssl_refresh": ["--enable-ssl-refresh"],
+        "allowed_local_media_paths": ["--allowed-local-media-paths", "/media"],
         "enable_trace": ["--enable-trace"],
         "completion_template": ["--completion-template", "deepseek_coder"],
         "hf_chat_template_name": ["--hf-chat-template-name", "tool_use"],
@@ -6312,6 +6393,13 @@ class TestRustServerUnsupportedArgs(CustomTestCase):
             ),
             ["--return-output-ids"],
         )
+
+    def test_empty_local_media_allowlist_is_refused_in_rust_server_mode(self):
+        with self.assertRaisesRegex(
+            ValueError, "does not support --allowed-local-media-paths:"
+        ):
+            self._resolve(["--allowed-local-media-paths"])
+        self._resolve(["--allowed-local-media-paths"], rust_server=False)
 
     def test_supported_and_default_valued_args_pass(self):
         self._resolve(

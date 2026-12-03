@@ -66,9 +66,11 @@ from sglang.srt.model_executor.forward_batch_deepseek_mha_mixin import (
 )
 from sglang.srt.model_executor.forward_mode import CaptureHiddenMode, ForwardMode
 from sglang.srt.runtime_context import (
+    get_disagg,
     get_exec,
     get_flags,
     get_lora,
+    get_memory,
     get_parallel,
     mamba_cache_chunk_size,
 )
@@ -84,6 +86,7 @@ from sglang.srt.utils import (
 from sglang.srt.utils.common import ceil_align
 from sglang.srt.utils.device import (
     async_h2d_stack,
+    is_cuda,
     is_pin_memory_available,
 )
 
@@ -189,6 +192,21 @@ def _host_ints_to_device(values: List[int], dtype: torch.dtype, device) -> torch
         stop = min(start + _HOST_INTS_PER_LAUNCH, size)
         write_host_ints((out[start:stop],), (padded[start:stop],))
     return out[:n]
+
+
+def direct_load_back_ints_to_device(values, device, *, non_blocking=None):
+    if (
+        is_cuda()
+        and torch.device(device).type == "cuda"
+        and get_disagg().disaggregation_mode == "decode"
+        and get_disagg().disaggregation_decode_host_receive_threshold < 1
+        and get_memory().hicache_io_backend == "direct"
+    ):
+        return _host_ints_to_device(values, torch.int64, device)
+    pin = is_pin_memory_available(device)
+    return torch.tensor(values, dtype=torch.int64, pin_memory=pin).to(
+        device, non_blocking=pin if non_blocking is None else non_blocking
+    )
 
 
 def _kernel_writes_metadata(device) -> bool:
