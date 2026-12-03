@@ -151,9 +151,14 @@ class SchedulerLoadInquirer:
             held = max(chunked_req.prefix_len, chunked_req.kv.kv_allocated_len)
             num_total_tokens += max(0, chunked_req.seqlen - held)
         num_active_tokens = max(0, num_total_tokens - awaiting_kv_tokens)
+        resident_queues = list(waiting_queues)
+        if self.disaggregation_mode == DisaggregationMode.PREFILL:
+            resident_queues.extend(
+                (lists[ListKind.PD_ROOM_WAITERS], lists[ListKind.PD_SENDING])
+            )
         num_resident_tokens = (
             sum(req.seqlen for req in running_reqs)
-            + sum(req.seqlen for queue in waiting_queues for req in queue)
+            + sum(req.seqlen for queue in resident_queues for req in queue)
             + (chunked_req.seqlen if chunked_req is not None else 0)
         )
 
