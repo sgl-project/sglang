@@ -12,6 +12,7 @@ from sglang.srt.mem_cache.memory_pool_host import (
     DeepSeekV4PagedHostPool,
 )
 from sglang.srt.mem_cache.pool_host import base
+from sglang.srt.mem_cache.pool_host import base as host_base
 from sglang.srt.mem_cache.pool_host import common as host_common
 from sglang.srt.mem_cache.pool_host.common import (
     ALLOC_MEMORY_FUNCS,
@@ -20,7 +21,10 @@ from sglang.srt.mem_cache.pool_host.common import (
     alloc_with_pin_memory_xpu,
 )
 from sglang.srt.mem_cache.storage.mmap import mmap_allocator
+from sglang.srt.runtime_context import get_context
+from sglang.srt.utils.common import temp_set_env
 from sglang.test.ci.ci_register import register_cpu_ci
+from sglang.test.test_utils import CustomTestCase
 
 register_cpu_ci(est_time=9, suite="base-a-test-cpu")
 
@@ -60,45 +64,249 @@ class _FakeCudart:
         return "injected error"
 
 
-class TestHiCacheHostRegister(unittest.TestCase):
+class TestHiCacheHostRegister(CustomTestCase):
     def _hip_non_userptr(self):
         return (
             mock.patch.object(host_common, "_is_hip", True),
             mock.patch.dict(os.environ, {"HSA_USERPTR_FOR_PAGED_MEM": "0"}),
         )
 
-    def test_hip_non_userptr_pool_is_exact_size_and_never_unregistered(self):
-        """The pool must not be rounded up to a power of two (torch pin_memory pins
-        256 GiB for a 180 GB pool) and destroy() must not cudaHostUnregister it."""
+    def test_hip_host_malloc_pool_is_exact_size_and_never_unregistered(self):
+        """Both selectors must allocate exact-size pools; only the HSA selector guarantees GTT."""
         dims = (3, 5, 7)  # 105 bf16 elements: 210 bytes, not a power of two
-        backing = (ctypes.c_uint8 * 210)()
-        allocator = host_common.HostTensorAllocator()
-        cudart = _FakeCudart()
-        is_hip, env = self._hip_non_userptr()
+        for switch, hsa_val, expect_gtt in (
+            (False, "0", True),
+            (True, None, False),
+        ):
+            with self.subTest(switch=switch, hsa_val=hsa_val):
+                backing = (ctypes.c_uint8 * 210)()
+                allocator = host_common.HostTensorAllocator(
+                    allow_hicache_hip_host_malloc=True
+                )
+                cudart = _FakeCudart()
+                with (
+                    mock.patch.object(host_common, "_is_hip", True),
+                    temp_set_env(HSA_USERPTR_FOR_PAGED_MEM=hsa_val),
+                    envs.SGLANG_USE_HIP_HOST_MALLOC_FOR_HICACHE.override(switch),
+                    mock.patch.object(
+                        host_common,
+                        "_hip_host_malloc",
+                        return_value=ctypes.addressof(backing),
+                    ) as malloc,
+                    mock.patch.object(host_common, "_hip_host_free"),
+                    mock.patch.object(allocator, "allocate") as allocate,
+                    mock.patch.object(torch.cuda, "cudart", return_value=cudart),
+                ):
+                    self.assertEqual(
+                        host_common.hip_host_memory_is_gtt(allocator), expect_gtt
+                    )
+                    buffer = host_common.alloc_with_host_register(
+                        dims=dims,
+                        dtype=torch.bfloat16,
+                        device="cpu",
+                        pin_memory=True,
+                        allocator=allocator,
+                    )
+                    try:
+                        malloc.assert_called_once_with(210)
+                        allocate.assert_not_called()
+                        self.assertEqual(buffer.shape, dims)
+                        self.assertEqual(buffer.data_ptr(), ctypes.addressof(backing))
+                        _cuda_host_unregister(buffer)
+                    finally:
+                        del buffer
+                        gc.collect()
+                self.assertEqual(cudart.registrations, [])
+                self.assertEqual(cudart.unregistrations, [])
+
+    def test_unpinned_preflight_keeps_hugetlb_credit_with_hip_switch(self):
+        """Unpinned pools use HostTensorAllocator even with the switch on, so preflight keeps hugetlb credit."""
+        gib = 1024**3
+        allocator = host_common.HostTensorAllocator(allow_hicache_hip_host_malloc=True)
         with (
-            is_hip,
-            env,
+            get_context().override_server_args(
+                model_path="dummy", enable_hierarchical_cache=True
+            ),
+            mock.patch.object(host_common, "_is_hip", True),
+            temp_set_env(HSA_USERPTR_FOR_PAGED_MEM=None),
+            envs.SGLANG_USE_HIP_HOST_MALLOC_FOR_HICACHE.override(True),
+            envs.SGLANG_HUGEPAGE_SIZE.override("2MB"),
+            envs.SGLANG_HUGEPAGE_MODE.override("prefer"),
+            mock.patch.object(
+                host_base,
+                "available_host_memory_bytes",
+                return_value=host_base.HICACHE_HOST_MEMORY_RESERVE_BYTES + gib,
+            ),
+            mock.patch.object(allocator, "free_hugetlb_bytes", return_value=4 * gib),
+            mock.patch.object(host_base, "ranks_per_host", return_value=1),
+        ):
+            unpinned = host_base.host_memory_preflight(
+                [2 * gib], allocator, "cpu", pin_memory=False
+            )
+            pinned = host_base.host_memory_preflight(
+                [2 * gib], allocator, "cpu", pin_memory=True
+            )
+        self.assertLessEqual(unpinned.allocation_bytes, unpinned.available_bytes)
+        self.assertGreater(pinned.allocation_bytes, pinned.available_bytes)
+
+        # With hugepages off, unpinned preflight must also skip ROCm's pinned-memory clamp.
+        with (
+            mock.patch.object(host_base, "is_hip", return_value=True),
+            mock.patch.object(host_common, "_is_hip", True),
+            envs.SGLANG_HUGEPAGE_SIZE.override(""),
+            mock.patch.object(
+                host_base,
+                "available_host_memory_bytes",
+                return_value=host_base.HICACHE_HOST_MEMORY_RESERVE_BYTES + 8 * gib,
+            ),
+            mock.patch.object(host_base, "ranks_per_host", return_value=1),
+            mock.patch(
+                "sglang.srt.mem_cache.pool_host.rocm_budget.rocm_pinnable_share_bytes",
+                return_value=gib,
+            ),
+        ):
+            unpinned_plain = host_base.host_memory_preflight(
+                [2 * gib], allocator, "cpu", pin_memory=False
+            )
+            pinned_plain = host_base.host_memory_preflight(
+                [2 * gib], allocator, "cpu", pin_memory=True
+            )
+        self.assertLessEqual(
+            unpinned_plain.allocation_bytes, unpinned_plain.available_bytes
+        )
+        self.assertGreater(pinned_plain.allocation_bytes, pinned_plain.available_bytes)
+
+        # Also exercise a pool constructor (_SharedPageEnvelopeHostBacking) with pin_memory=False.
+        from types import SimpleNamespace
+
+        from sglang.srt.mem_cache.kv.memory.host_backing import (
+            _SharedPageEnvelopeHostBacking,
+        )
+
+        dev_buf = torch.empty((4, 1024), dtype=torch.uint8)
+        with (
+            get_context().override_server_args(
+                model_path="dummy", enable_hierarchical_cache=True
+            ),
+            mock.patch.object(host_common, "_is_hip", True),
+            temp_set_env(HSA_USERPTR_FOR_PAGED_MEM=None),
+            envs.SGLANG_USE_HIP_HOST_MALLOC_FOR_HICACHE.override(True),
+            envs.SGLANG_HUGEPAGE_SIZE.override("2MB"),
+            envs.SGLANG_HUGEPAGE_MODE.override("prefer"),
+            mock.patch.object(
+                host_base,
+                "available_host_memory_bytes",
+                return_value=host_base.HICACHE_HOST_MEMORY_RESERVE_BYTES + gib,
+            ),
+            mock.patch.object(
+                host_common.HostTensorAllocator,
+                "free_hugetlb_bytes",
+                return_value=4 * gib,
+            ),
+            mock.patch.object(host_base, "ranks_per_host", return_value=1),
+            mock.patch.object(
+                host_common,
+                "alloc_mmap",
+                side_effect=lambda dims, dtype: torch.empty(16, dtype=dtype),
+            ),
+        ):
+            backing = _SharedPageEnvelopeHostBacking(
+                device_pools=[SimpleNamespace(page_size=1)],
+                pool_names=["full"],
+                buffer_infos=[
+                    SimpleNamespace(
+                        pages=dev_buf,
+                        allocation=dev_buf,
+                        registration_bytes=dev_buf.numel(),
+                        grow_direction="up",
+                    )
+                ],
+                host_to_device_ratio=0,
+                host_size=2.0,
+                pin_memory=False,
+                device="cpu",
+                allocator_type="default",
+            )
+            self.assertFalse(backing.pin_memory)
+
+    def test_state_capturer_ignores_hicache_hip_switch_but_honors_hsa_env(self):
+        """Non-HiCache callers keep mmap/register under the switch; HSA=0 still selects hipHostMalloc."""
+        from sglang.srt.state_capturer import base as state_capturer_base
+        from sglang.srt.state_capturer.base import BaseHostCache
+
+        backing = (ctypes.c_uint8 * 16)()
+        cudart = _FakeCudart()
+        with (
+            mock.patch.object(host_common, "_is_hip", True),
+            mock.patch.object(state_capturer_base, "_is_hip", True),
+            temp_set_env(HSA_USERPTR_FOR_PAGED_MEM=None),
+            envs.SGLANG_USE_HIP_HOST_MALLOC_FOR_HICACHE.override(True),
             mock.patch.object(
                 host_common, "_hip_host_malloc", return_value=ctypes.addressof(backing)
             ) as malloc,
             mock.patch.object(host_common, "_hip_host_free"),
-            mock.patch.object(allocator, "allocate") as allocate,
+            mock.patch.object(
+                host_common,
+                "alloc_mmap",
+                side_effect=lambda dims, dtype: torch.empty(dims, dtype=dtype),
+            ) as mmap_alloc,
             mock.patch.object(torch.cuda, "cudart", return_value=cudart),
         ):
-            buffer = host_common.alloc_with_host_register(
-                dims=dims,
-                dtype=torch.bfloat16,
-                device="cpu",
-                pin_memory=True,
-                allocator=allocator,
+            cache = BaseHostCache(2, 1, 2, "test", "cuda")
+            ptr = cache.buffer.data_ptr()
+            nbytes = cache.buffer.numel() * cache.buffer.element_size()
+            try:
+                malloc.assert_not_called()
+                mmap_alloc.assert_called_once()
+                self.assertEqual(cudart.registrations, [(ptr, nbytes, 0)])
+            finally:
+                cache.destroy()
+        self.assertEqual(cudart.unregistrations, [ptr])
+
+        # Standalone HiSparse (HiCache disabled) also opts out of the HiCache switch.
+        with (
+            get_context().override_server_args(
+                model_path="dummy", enable_hierarchical_cache=False
+            ),
+            mock.patch.object(host_common, "_is_hip", True),
+            temp_set_env(HSA_USERPTR_FOR_PAGED_MEM=None),
+            envs.SGLANG_USE_HIP_HOST_MALLOC_FOR_HICACHE.override(True),
+        ):
+            non_hicache_alloc = host_common.get_allocator_from_storage("default")
+            self.assertFalse(
+                host_common.hip_host_memory_uses_hip_host_malloc(non_hicache_alloc)
             )
-            malloc.assert_called_once_with(210)
-            allocate.assert_not_called()
-            self.assertEqual(buffer.shape, dims)
-            self.assertEqual(buffer.data_ptr(), ctypes.addressof(backing))
-            _cuda_host_unregister(buffer)
-        self.assertEqual(cudart.registrations, [])
-        self.assertEqual(cudart.unregistrations, [])
+        with (
+            get_context().override_server_args(
+                model_path="dummy", enable_hierarchical_cache=True
+            ),
+            mock.patch.object(host_common, "_is_hip", True),
+            temp_set_env(HSA_USERPTR_FOR_PAGED_MEM=None),
+            envs.SGLANG_USE_HIP_HOST_MALLOC_FOR_HICACHE.override(True),
+        ):
+            hicache_alloc = host_common.get_allocator_from_storage("default")
+            self.assertTrue(
+                host_common.hip_host_memory_uses_hip_host_malloc(hicache_alloc)
+            )
+
+        with (
+            mock.patch.object(host_common, "_is_hip", True),
+            mock.patch.object(state_capturer_base, "_is_hip", True),
+            temp_set_env(HSA_USERPTR_FOR_PAGED_MEM="0"),
+            envs.SGLANG_USE_HIP_HOST_MALLOC_FOR_HICACHE.override(False),
+            mock.patch.object(
+                host_common, "_hip_host_malloc", return_value=ctypes.addressof(backing)
+            ) as malloc,
+            mock.patch.object(host_common, "_hip_host_free"),
+            mock.patch.object(torch.cuda, "cudart", return_value=cudart),
+        ):
+            cache = BaseHostCache(2, 1, 2, "test", "cuda")
+            try:
+                malloc.assert_called_once_with(16)
+            finally:
+                cache.destroy()
+                del cache
+                gc.collect()
 
     def test_hip_host_pool_is_freed_once_after_its_last_view(self):
         """hipHostFree must wait for every view (the pools keep per-layer views)

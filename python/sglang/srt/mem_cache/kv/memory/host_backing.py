@@ -114,7 +114,9 @@ class _SharedPageEnvelopeHostBacking:
 
         if host_size == 0 and host_to_device_ratio == 0:
             total_bytes = host_memory_preflight(
-                allocator=self.allocator, device=device_buffers[0].device
+                allocator=self.allocator,
+                device=device_buffers[0].device,
+                pin_memory=pin_memory,
             ).available_bytes
         elif host_size > 0:
             total_bytes = max(nominal_view_bytes)
@@ -139,7 +141,10 @@ class _SharedPageEnvelopeHostBacking:
             )
 
         allocation_bytes, available_bytes = host_memory_preflight(
-            [total_bytes], self.allocator, device_buffers[0].device
+            [total_bytes],
+            self.allocator,
+            device_buffers[0].device,
+            pin_memory=pin_memory,
         )
         if allocation_bytes > available_bytes:
             raise ValueError(

@@ -1501,7 +1501,10 @@ def _host_pool(shard_rank, device_pages=32):
     with (
         unittest.mock.patch(
             "sglang.srt.mem_cache.pool_host.base.host_memory_preflight",
-            side_effect=lambda lengths, *args: (sum(lengths), sum(lengths)),
+            side_effect=lambda lengths, *args, pin_memory=True: (
+                sum(lengths),
+                sum(lengths),
+            ),
         ),
         unittest.mock.patch(
             "sglang.srt.mem_cache.pool_host.common.alloc_mmap",

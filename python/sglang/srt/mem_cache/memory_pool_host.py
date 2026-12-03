@@ -302,6 +302,7 @@ class DeepSeekV4PagedHostPool(HiSparseHostPoolMixin, HostKVCache):
             mapping_lengths,
             allocator=self.allocator,
             device=self.gpu_device,
+            pin_memory=self.pin_memory,
         )
         if allocation_bytes > available_bytes:
             raise ValueError(
@@ -847,6 +848,7 @@ class DeepSeekV4StateHostPool(HostKVCache):
             mapping_lengths,
             allocator=self.allocator,
             device=self.gpu_device,
+            pin_memory=self.pin_memory,
         )
         if allocation_bytes > available_bytes:
             raise ValueError(

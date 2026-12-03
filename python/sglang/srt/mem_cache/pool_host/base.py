@@ -21,7 +21,7 @@ from sglang.srt.mem_cache.pool_host.common import (
     _cuda_host_unregister,
     device_uses_allocator,
     get_allocator_from_storage,
-    hip_host_memory_is_gtt,
+    hip_host_memory_uses_hip_host_malloc,
 )
 from sglang.srt.mem_cache.pool_host.page_unified import PageUnifiedLayout
 from sglang.srt.mem_cache.storage.mmap.mmap_allocator import (
@@ -144,6 +144,8 @@ def ranks_per_host() -> int:
 def _hugetlb_supported(
     allocator: Optional[Union[HostTensorAllocator, type[HostTensorAllocator]]],
     device: Optional[Union[str, torch.device]],
+    *,
+    pin_memory: bool = True,
 ) -> bool:
     return (
         allocator is not None
@@ -151,15 +153,17 @@ def _hugetlb_supported(
         and device_uses_allocator(device)
         and allocator.supports_hugetlb()
         # hipHostMalloc takes no hugepages, so its pools get no hugetlb credit
-        and not hip_host_memory_is_gtt(allocator)
+        and not (pin_memory and hip_host_memory_uses_hip_host_malloc(allocator))
     )
 
 
 def _hugetlb_page_size_and_mode(
     allocator: Optional[Union[HostTensorAllocator, type[HostTensorAllocator]]],
     device: Optional[Union[str, torch.device]],
+    *,
+    pin_memory: bool = True,
 ) -> tuple[int, str]:
-    if not _hugetlb_supported(allocator, device):
+    if not _hugetlb_supported(allocator, device, pin_memory=pin_memory):
         return 0, HUGEPAGE_MODE_OFF
     page_size = hugepage_size_requested()
     mode = hugepage_mode(page_size)
@@ -205,6 +209,7 @@ def host_memory_budget_plain_hugetlb(
     auto_size: bool = False,
     free_hugetlb_bytes: Optional[int] = None,
     page_size_and_mode: Optional[tuple[int, str]] = None,
+    pin_memory: bool = True,
 ) -> tuple[int, int]:
     """The (plain RAM, hugetlb pool) bytes this rank may claim for HiCache.
 
@@ -223,7 +228,7 @@ def host_memory_budget_plain_hugetlb(
     )
     pool = 0
     page_size, mode = page_size_and_mode or _hugetlb_page_size_and_mode(
-        allocator, device
+        allocator, device, pin_memory=pin_memory
     )
     if mode != HUGEPAGE_MODE_OFF:
         pool = (
@@ -233,7 +238,7 @@ def host_memory_budget_plain_hugetlb(
         )
     ranks = ranks_per_host()
     # ROCm pins host memory only up to the amdgpu TTM page limit and free GTT
-    if is_hip():
+    if pin_memory and is_hip():
         from sglang.srt.mem_cache.pool_host.rocm_budget import clamp_plain_budget
 
         plain_share = clamp_plain_budget(plain=plain // ranks, allocator=allocator)
@@ -280,6 +285,7 @@ def host_memory_preflight(
     *,
     auto_size: bool = False,
     book: bool = True,
+    pin_memory: bool = True,
 ) -> HostMemoryPreflight:
     """Charge mapping_lengths against this rank's HiCache host-memory budget.
 
@@ -298,7 +304,9 @@ def host_memory_preflight(
     available = _host_memory_budget.get()
     if available is not None:
         plain_rem, pool_rem = available
-        page_size_and_mode = _hugetlb_page_size_and_mode(allocator, device)
+        page_size_and_mode = _hugetlb_page_size_and_mode(
+            allocator, device, pin_memory=pin_memory
+        )
         plain_part, pool_part = _host_memory_allocation_bytes(
             mapping_lengths,
             hugetlb_bookable_bytes=pool_rem,
@@ -331,7 +339,9 @@ def host_memory_preflight(
     # One snapshot per call: page size and mode derived and the pool read
     # once. The split bills against this rank's pool share, not the
     # host-wide pool.
-    page_size_and_mode = _hugetlb_page_size_and_mode(allocator, device)
+    page_size_and_mode = _hugetlb_page_size_and_mode(
+        allocator, device, pin_memory=pin_memory
+    )
     _, mode = page_size_and_mode
     free_hugetlb = allocator.free_hugetlb_bytes() if mode != HUGEPAGE_MODE_OFF else 0
     plain, pool = host_memory_budget_plain_hugetlb(
@@ -340,6 +350,7 @@ def host_memory_preflight(
         auto_size=auto_size,
         free_hugetlb_bytes=free_hugetlb,
         page_size_and_mode=page_size_and_mode,
+        pin_memory=pin_memory,
     )
     plain_part, pool_part = _host_memory_allocation_bytes(
         mapping_lengths,
@@ -503,7 +514,10 @@ class HostKVCache(abc.ABC):
         # Verify there is enough available host memory.
         budget_device = self._transfer_device
         allocation_bytes, available_bytes = host_memory_preflight(
-            self.get_mapping_lengths(), self.allocator, budget_device
+            self.get_mapping_lengths(),
+            self.allocator,
+            budget_device,
+            pin_memory=self.pin_memory,
         )
         if allocation_bytes > available_bytes:
             raise ValueError(

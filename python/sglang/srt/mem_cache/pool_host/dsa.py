@@ -172,7 +172,10 @@ class DSAIndexerPoolHost(HostKVCache):
             return
 
         allocation_bytes, available_bytes = host_memory_preflight(
-            self.get_mapping_lengths(), self.allocator, self._buffer_device
+            self.get_mapping_lengths(),
+            self.allocator,
+            self._buffer_device,
+            pin_memory=self.pin_memory,
         )
         if allocation_bytes > available_bytes:
             raise ValueError(

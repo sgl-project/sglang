@@ -1036,7 +1036,10 @@ class MHATokenToKOnlyPoolHost(HostKVCache):
         self.size_per_token = self.get_size_per_token()
 
         allocation_bytes, available_bytes = host_memory_preflight(
-            self.get_mapping_lengths(), self.allocator, self._transfer_device
+            self.get_mapping_lengths(),
+            self.allocator,
+            self._transfer_device,
+            pin_memory=self.pin_memory,
         )
         if allocation_bytes > available_bytes:
             raise ValueError(
