@@ -724,7 +724,6 @@ class TailTerminalHandoffTest(CustomTestCase):
         scheduler.req_to_token_pool = SimpleNamespace(
             req_to_token=torch.arange(16).reshape(1, -1)
         )
-        scheduler.enable_overlap = False
         scheduler.enable_staging = False
         scheduler.kv_checksum_computer = None
         scheduler.disagg_metadata_buffers = SimpleNamespace(
@@ -750,7 +749,9 @@ class TailTerminalHandoffTest(CustomTestCase):
         sender.kv_mgr.kv_shard_size = 0
         scheduler = self._scheduler(req)
         with (
-            get_context().override_server_args(page_size=1),
+            get_context().override_server_args(
+                page_size=1, disable_overlap_schedule=True
+            ),
             patch.object(
                 prefill_module,
                 "get_disagg",

@@ -481,7 +481,9 @@ class TestOptimisticPrefillCacheOwnership(unittest.TestCase):
         )
         scheduler.running_batch = ScheduleBatch(reqs=[])
         scheduler.last_batch = None
-        scheduler.enable_overlap = False
+        self.enterContext(
+            get_context().override_server_args(disable_overlap_schedule=True)
+        )
         scheduler._pp_microbatches_drained = MagicMock(return_value=True)
         scheduler.pause_state = PauseState()
         scheduler.request_receiver = MagicMock()
@@ -896,9 +898,12 @@ class TestDecodePrebuilt(unittest.TestCase):
         # The code under test reads its config from the bags.
         reset_context()
         self.addCleanup(reset_context)
-        publish(ServerArgs(model_path="dummy"), role="tokenizer")
+        publish(
+            ServerArgs(model_path="dummy", disable_overlap_schedule=True),
+            role="tokenizer",
+        )
 
-    def _new_scheduler(self, *, enable_overlap: bool) -> Scheduler:
+    def _new_scheduler(self) -> Scheduler:
         scheduler = Scheduler.__new__(Scheduler)
         scheduler.grammar_manager = MagicMock()
         scheduler.grammar_manager.has_waiting_grammars.return_value = False
@@ -912,7 +917,6 @@ class TestDecodePrebuilt(unittest.TestCase):
         scheduler.token_to_kv_pool_allocator = MagicMock()
         scheduler.tree_cache = MagicMock()
         scheduler.model_config = MagicMock()
-        scheduler.enable_overlap = enable_overlap
         scheduler.spec_algorithm = MagicMock()
         scheduler.draft_worker = None
         scheduler.max_running_requests = 1
@@ -926,7 +930,7 @@ class TestDecodePrebuilt(unittest.TestCase):
         return scheduler
 
     def test_waiting_queue_is_sorted_before_prebuilt_selection(self):
-        scheduler = self._new_scheduler(enable_overlap=False)
+        scheduler = self._new_scheduler()
         original_waiting_queue = [
             MagicMock(rid="low", owner_list=None),
             MagicMock(rid="high", owner_list=None),
@@ -965,7 +969,10 @@ class TestDecodePrebuilt(unittest.TestCase):
         self.assertEqual([req.rid for req in scheduler.waiting_queue], ["low"])
 
     def test_overlap_waits_for_forward_before_processing_prebuilt(self):
-        scheduler = self._new_scheduler(enable_overlap=True)
+        scheduler = self._new_scheduler()
+        self.enterContext(
+            get_context().override_server_args(disable_overlap_schedule=False)
+        )
         move([MagicMock(rid="request", owner_list=None)], scheduler.waiting_queue)
 
         call_order = []
@@ -999,7 +1006,7 @@ class TestDecodePrebuilt(unittest.TestCase):
         self.assertEqual(call_order, ["prepare", "wait", "process"])
 
     def test_tail_extend_uses_policy_when_only_one_request_fits(self):
-        scheduler = self._new_scheduler(enable_overlap=False)
+        scheduler = self._new_scheduler()
         scheduler.enable_priority_scheduling = True
         scheduler.kv_checksum_computer = None
         move(
@@ -1039,7 +1046,7 @@ class TestDecodePrebuilt(unittest.TestCase):
         scheduler.sampling_params_pool.admit.assert_called_once_with(batch.reqs)
 
     def test_tail_checksum_survivors_define_batch_grammar(self):
-        scheduler = self._new_scheduler(enable_overlap=False)
+        scheduler = self._new_scheduler()
         scheduler.req_to_token_pool.size = 2
         scheduler.max_running_requests = 2
         scheduler.kv_checksum_computer = MagicMock()
@@ -1086,7 +1093,7 @@ class TestDecodePrebuilt(unittest.TestCase):
 
     def test_prebuilt_requests_run_from_their_admission(self):
         """Admission moves the requests from waiting into running."""
-        scheduler = self._new_scheduler(enable_overlap=False)
+        scheduler = self._new_scheduler()
         scheduler.req_to_token_pool = MagicMock(size=2)
         scheduler.max_running_requests = 2
         scheduler.kv_checksum_computer = None

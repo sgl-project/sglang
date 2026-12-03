@@ -42,6 +42,13 @@ from sglang.srt.disaggregation.common.bootstrap import (
     BootstrapNotification,
     DeferredBootstrap,
 )
+from sglang.srt.disaggregation.common.wire import (
+    LEGACY_VERSIONS,
+    SupportedVersions,
+    decode_route_versions,
+    encode_route_versions,
+    negotiate_versions,
+)
 from sglang.srt.disaggregation.mode import DisaggregationMode
 from sglang.srt.disaggregation.pp_consensus_store import PPConsensusStore
 from sglang.srt.disaggregation.utils import (
@@ -157,6 +164,11 @@ class PrefillServerInfo:
     # Each prefill shard-group rank owns a subset of logical KV pages.
     enable_kv_cache_sharding: bool = False
     stores_to_linker: bool = False
+    # None when the prefill predates version negotiation.
+    transfer_backend: Optional[str] = None
+    # Parallel lists: Header Vers, and the [min, max] Transport Ver under each.
+    header_vers: Optional[List[int]] = None
+    transport_vers: Optional[List[List[int]]] = None
 
     # PD true-retraction rebootstrap: the prefill's HTTP API port. The decode
     # already knows the prefill host (the bootstrap_addr host), so it can POST
@@ -171,6 +183,8 @@ class PrefillServerInfo:
     target_pp_ranks: Optional[List[int]] = None
     required_dst_info_num: Optional[int] = None
     required_prefill_response_num: Optional[int] = None
+    header_ver: Optional[int] = None
+    transport_ver: Optional[int] = None
 
     def __post_init__(self):
         self.attn_tp_size = int(self.attn_tp_size)
@@ -311,16 +325,21 @@ class DeferredAbortAckState(msgspec.Struct):
 
 class SendRecord:
     """A room's sends queued for the transfer worker and finished by it, so a
-    page move can tell when the engine is done with one send's rows."""
+    page move can tell when the engine is done with one send's rows; and the
+    sends held until decode's transfer info is complete (Mooncake)."""
 
-    __slots__ = ("queued", "finished")
+    __slots__ = ("queued", "finished", "held")
 
     def __init__(self) -> None:
         self.queued = 0
         self.finished = 0
+        self.held: Optional[list] = None
 
 
 class CommonKVManager(BaseKVManager):
+    # Header Ver -> inclusive (min, max) Transport Ver this transport speaks
+    # under it; a transport adds Header Ver 1 once it gains a v1 codec.
+    supported_versions: SupportedVersions = LEGACY_VERSIONS
     defer_decode_allocation: bool = False
     deferred_bootstrap: Optional[DeferredBootstrap] = None
     _staging_ctx = None
@@ -332,8 +351,8 @@ class CommonKVManager(BaseKVManager):
     # carries tagged messages prefix a tag frame and may append a reason:
     # ``[tag, room, status, prefill_rank, reason]``.
     kv_status_msg_tag: Optional[bytes] = None
-    # Each room's `SendRecord`, from its first queued send until the sender is
-    # cleared or the room starts a new lifecycle. Created on first use.
+    # Each room's `SendRecord`, from its first queued or held send until the
+    # sender is cleared or the room starts a new lifecycle. Created on first use.
     _send_records: Optional[Dict[int, SendRecord]] = None
     kv_status_msg_carries_reason: bool = False
     sender_trace_module: Optional[str] = None
@@ -341,6 +360,7 @@ class CommonKVManager(BaseKVManager):
     # the metric keeps its last-chunk fallback, so dashboards do not move.
     reports_transfer_latency: bool = False
 
+    transfer_backend: Optional[str] = None
     kv_layout: Optional[str] = None
     dsv41_spec_layout: Optional[dict] = None
     spec_kv_layout: Optional[dict] = None
@@ -370,8 +390,10 @@ class CommonKVManager(BaseKVManager):
         self.customized_info_enabled = (
             envs.SGLANG_DISAGG_CUSTOMIZED_INFO_MAX_BYTES.get() > 0
         )
-        self.exchange_aux_item_lens = self.customized_info_enabled or (
-            get_disagg().disaggregation_max_top_logprobs_num
+        self.exchange_aux_item_lens = (
+            self.customized_info_enabled
+            or envs.SGLANG_ENABLE_DISAGG_SAMPLING_MASK.get()
+            or get_disagg().disaggregation_max_top_logprobs_num
             != MetadataBuffers.DEFAULT_TOP_LOGPROBS_NUM
         )
         # Decode reports this at registration: with a radix cache it reuses
@@ -380,6 +402,7 @@ class CommonKVManager(BaseKVManager):
             get_disagg().disaggregation_decode_enable_radix_cache
         )
         self.kv_cache_dtype_str = args.kv_cache_dtype_str
+        self.transfer_backend = get_disagg().disaggregation_transfer_backend
         self.kv_layout = args.kv_layout
         self.dsv41_spec_layout = get_dsv41_spec_layout(args)
         self.spec_kv_layout = get_spec_kv_layout(args)
@@ -911,31 +934,39 @@ class CommonKVManager(BaseKVManager):
         required_buffers = len(src_ptrs) - int(
             get_disagg().disaggregation_enable_kv_checksum
         )
-        slots = MetadataBuffers.CUSTOMIZED_INFO_SLOTS
         if not (
             dst_aux_item_lens is not None
             and len(src_ptrs) == len(src_item_lens)
             and len(dst_aux_ptrs) == len(dst_aux_item_lens)
             and len(dst_aux_ptrs) in (required_buffers, required_buffers + 1)
             and (len(dst_aux_ptrs) == required_buffers or dst_aux_item_lens[-1] == 64)
-            and (
-                not self.customized_info_enabled
-                or (
-                    min(len(src_item_lens), len(dst_aux_item_lens)) >= slots.stop
-                    and src_item_lens[slots] == dst_aux_item_lens[slots]
-                )
-            )
-            and all(src <= dst for src, dst in zip(src_item_lens, dst_aux_item_lens))
+            and self._aux_rows_match(src_item_lens, dst_aux_item_lens)
         ):
             raise ValueError(
                 "Disaggregation metadata buffer layout mismatch: "
                 f"prefill has {len(src_ptrs)} buffers with item sizes {src_item_lens}, "
                 f"decode has {len(dst_aux_ptrs)} buffers with item sizes {dst_aux_item_lens}. "
                 "Both servers must run a build that reports metadata buffer sizes, "
-                "with the same SGLANG_DISAGG_CUSTOMIZED_INFO_MAX_BYTES, a decode "
-                "--disaggregation-max-top-logprobs-num at least prefill's, and "
-                "compatible metadata buffers."
+                "with the same SGLANG_DISAGG_CUSTOMIZED_INFO_MAX_BYTES, "
+                "--disaggregation-max-top-logprobs-num and --sampling-mask-max-tokens, "
+                "and compatible metadata buffers."
             )
+
+    def _aux_rows_match(
+        self, src_item_lens: List[int], dst_item_lens: List[int]
+    ) -> bool:
+        """A prefill row shorter than decode's leaves the rest of decode's row
+        unwritten, which is safe only if decode never reads that part. That is
+        a property of each buffer, so row sizes must be equal except where
+        listed here: hidden states, whose row on a prefill without speculative
+        decoding is a placeholder for a decode that runs a draft model."""
+        hidden_states_index = MetadataBuffers.hidden_states_buffer_index(
+            self.customized_info_enabled, envs.SGLANG_ENABLE_DISAGG_SAMPLING_MASK.get()
+        )
+        return all(
+            src <= dst if i == hidden_states_index else src == dst
+            for i, (src, dst) in enumerate(zip(src_item_lens, dst_item_lens))
+        )
 
     def update_status(self, bootstrap_room: int, status: KVPoll):
         # Bootstrap thread and scheduler thread can both open the same room.
@@ -1685,6 +1716,34 @@ class CommonKVManager(BaseKVManager):
             return False
 
         # Sanity checks
+        # A mismatched prefill fails only the requests routed to it: in a
+        # router pool, raising here would take down this whole decode.
+        if (
+            info.transfer_backend is not None
+            and info.transfer_backend != self.transfer_backend
+        ):
+            logger.error(
+                f"Transfer backend mismatch: prefill server {bootstrap_addr} uses "
+                f"{info.transfer_backend}, but decode server uses "
+                f"{self.transfer_backend}. Both servers must use the same "
+                f"--disaggregation-transfer-backend value."
+            )
+            return False
+        remote_versions = decode_route_versions(
+            header_vers=info.header_vers, transport_vers=info.transport_vers
+        )
+        versions = negotiate_versions(
+            local=self.supported_versions, remote=remote_versions
+        )
+        if versions is None:
+            logger.error(
+                f"No common PD wire version: prefill server {bootstrap_addr} speaks "
+                f"{remote_versions}, decode speaks {self.supported_versions} "
+                f"(Header Ver -> Transport Ver range). Upgrade the older server."
+            )
+            return False
+        info.header_ver, info.transport_ver = versions
+
         if info.page_size is not None and info.page_size != self.kv_args.page_size:
             raise RuntimeError(
                 f"Page size mismatch: prefill server has page_size={info.page_size}, "
@@ -1984,6 +2043,7 @@ class CommonKVManager(BaseKVManager):
             "rank_port": self.rank_port,
             "page_size": self.kv_args.page_size,
             "kv_cache_dtype": self.kv_cache_dtype_str,
+            "transfer_backend": self.transfer_backend,
             "kv_layout": self.kv_layout,
             "dsv41_spec_layout": self.dsv41_spec_layout,
             "spec_kv_layout": self.spec_kv_layout or None,
@@ -1997,6 +2057,9 @@ class CommonKVManager(BaseKVManager):
             "prefill_http_port": get_serving().port,
         }
 
+        payload["header_vers"], payload["transport_vers"] = encode_route_versions(
+            self.supported_versions
+        )
         payload["decode_allocation_policy"] = (
             get_disagg().disaggregation_decode_allocation_policy
         )
@@ -2036,7 +2099,8 @@ class CommonKVManager(BaseKVManager):
                     logger.debug("Prefill successfully registered to bootstrap server.")
                     return
                 logger.warning(
-                    f"Prefill register attempt {attempt + 1}/{max_retries} failed: status {response.status_code}"
+                    f"Prefill register attempt {attempt + 1}/{max_retries} failed: "
+                    f"status {response.status_code}: {response.text}"
                 )
             except Exception as e:
                 # Walk to root cause to skip misleading urllib3 wrapper messages
@@ -2941,6 +3005,15 @@ class CommonKVSender(BaseKVSender):
             return
         self.kv_mgr.record_failure(self.bootstrap_room, ABORT_REASON_REQUEST)
         self.kv_mgr.update_status(self.bootstrap_room, KVPoll.Failed)
+        if self.kv_mgr.deferred_bootstrap is None:
+            # clear() drops the decode targets without telling decode, which would
+            # then hold its preallocated KV until the client gives up.
+            self.kv_mgr.send_kv_status_message(
+                targets=self.kv_mgr._room_notify_targets(self.bootstrap_room),
+                bootstrap_room=self.bootstrap_room,
+                status=KVPoll.Failed,
+                failure_reason="Aborted by AbortReq.",
+            )
         self.conclude_state = KVPoll.Failed
         # Some abort paths release the request without ever clearing the
         # sender: retire its sends here, or the record outlives the room.
@@ -3520,6 +3593,9 @@ class CommonKVBootstrapServer(BaseKVBootstrapServer):
         self.dp_size = None
         self.page_size = None
         self.kv_cache_dtype: Optional[str] = None
+        self.transfer_backend: Optional[str] = None
+        self.header_vers: Optional[list] = None
+        self.transport_vers: Optional[list] = None
         self.kv_layout: Optional[str] = None
         self.dsv41_spec_layout: Optional[dict] = None
         self.spec_kv_layout: Optional[dict] = None
@@ -3619,7 +3695,19 @@ class CommonKVBootstrapServer(BaseKVBootstrapServer):
         prefill_http_port = data.get("prefill_http_port")
         dsv41_spec_layout = data.get("dsv41_spec_layout")
         spec_kv_layout = data.get("spec_kv_layout")
+        transfer_backend = data.get("transfer_backend")
+        header_vers = data.get("header_vers")
+        transport_vers = data.get("transport_vers")
 
+        if self._registered_count and (
+            self.transfer_backend,
+            self.header_vers,
+            self.transport_vers,
+        ) != (transfer_backend, header_vers, transport_vers):
+            return web.Response(
+                text="Transfer backend or PD versions differ across prefill ranks",
+                status=400,
+            )
         if self._registered_count and self.dsv41_spec_layout != dsv41_spec_layout:
             return web.Response(
                 text="DeepSeek-V4.1 DSpark PD layout differs across prefill ranks",
@@ -3638,6 +3726,9 @@ class CommonKVBootstrapServer(BaseKVBootstrapServer):
             return web.Response(
                 text="Inconsistent prefill allocation policies", status=400
             )
+        self.transfer_backend = transfer_backend
+        self.header_vers = header_vers
+        self.transport_vers = transport_vers
         self.dsv41_spec_layout = dsv41_spec_layout
         if self.spec_kv_layout is None:
             self.spec_kv_layout = spec_kv_layout
@@ -3754,6 +3845,9 @@ class CommonKVBootstrapServer(BaseKVBootstrapServer):
                 pp_size=self.pp_size,
                 page_size=self.page_size,
                 kv_cache_dtype=self.kv_cache_dtype,
+                transfer_backend=self.transfer_backend,
+                header_vers=self.header_vers,
+                transport_vers=self.transport_vers,
                 kv_layout=self.kv_layout,
                 dsv41_spec_layout=self.dsv41_spec_layout,
                 spec_kv_layout=self.spec_kv_layout,
@@ -3777,6 +3871,15 @@ class CommonKVBootstrapServer(BaseKVBootstrapServer):
                 payload.pop("spec_kv_layout")
             if info.kv_layout is None:
                 payload.pop("kv_layout")
+            if info.transfer_backend is None:
+                payload.pop("transfer_backend")
+            if info.header_vers is None:
+                payload.pop("header_vers")
+            if info.transport_vers is None:
+                payload.pop("transport_vers")
+            # Decode fills in the negotiated pair; prefill never sends one.
+            payload.pop("header_ver")
+            payload.pop("transport_ver")
             # No state entries are stated as none, as a server that predates
             # them answers, so an older decode reads a dense prefill's answer.
             if not info.state_wire:
