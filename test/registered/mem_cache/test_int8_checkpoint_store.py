@@ -115,6 +115,23 @@ class TestInt8CheckpointCodec(unittest.TestCase):
         rel_store = (loaded.float() - small.float()).norm() / small.float().norm()
         self.assertLess(rel_store.item(), 5e-2)
 
+        # Finite float16 max (65504) and large fp32 -> fp16 scales must stay finite
+        # without overflowing scale to inf (0 * inf = NaN) or dequantize to inf.
+        max_fp16 = torch.full(
+            (L, 2, H, V, K), torch.finfo(torch.float16).max, dtype=torch.float16
+        )
+        q_max, s_max = Int8CheckpointStore.quantize(max_fp16)
+        deq_max = Int8CheckpointStore.dequantize(q_max, s_max, torch.float16)
+        self.assertTrue(torch.isfinite(deq_max).all())
+
+        huge_fp32 = torch.full((L, 2, H, V, K), 1e7, dtype=torch.float32)
+        q_huge, s_huge = Int8CheckpointStore.quantize(
+            huge_fp32, scale_dtype=torch.float16
+        )
+        self.assertTrue(torch.isfinite(s_huge).all())
+        deq_huge = Int8CheckpointStore.dequantize(q_huge, s_huge, torch.float32)
+        self.assertTrue(torch.isfinite(deq_huge).all())
+
     def test_estimate_matches_actual_mem(self):
         # the pre-allocation estimate (used to fit-check HBM before building the
         # pool) must equal the real allocated footprint, for any temporal dtype

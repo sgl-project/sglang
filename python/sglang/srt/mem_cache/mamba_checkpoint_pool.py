@@ -132,7 +132,7 @@ class Int8CheckpointStore:
         finfo = torch.finfo(target_dtype)
         min_scale = max(1e-8 / cls.QMAX, finfo.tiny * finfo.eps)
         amax = state_fp32.abs().amax(dim=-2, keepdim=True)
-        scale = (amax / cls.QMAX).clamp(min=min_scale).to(target_dtype)
+        scale = (amax / cls.QMAX).clamp(min=min_scale, max=finfo.max).to(target_dtype)
         q = (
             torch.round(state_fp32 / scale.to(torch.float32))
             .clamp(-cls.QMAX, cls.QMAX)
@@ -142,7 +142,11 @@ class Int8CheckpointStore:
 
     @staticmethod
     def dequantize(q: torch.Tensor, scale: torch.Tensor, out_dtype: torch.dtype):
-        return (q.to(torch.float32) * scale.to(torch.float32)).to(out_dtype)
+        out = q.to(torch.float32) * scale.to(torch.float32)
+        if out_dtype.is_floating_point:
+            max_val = torch.finfo(out_dtype).max
+            out = out.clamp(-max_val, max_val)
+        return out.to(out_dtype)
 
     # ---- store / load (caller supplies slot indices) ----
 
