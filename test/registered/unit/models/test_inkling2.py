@@ -462,7 +462,6 @@ def test_chunked_prefill_excludes_padded_next_prompt_tokens(token_id, expected):
         token_to_kv_pool_allocator=None,
         tree_cache=None,
         model_config=SimpleNamespace(vocab_size=8, token_id_vocab_size=6),
-        enable_overlap=False,
         spec_algorithm=None,
         chunked_req=SimpleNamespace(extend_end=1, origin_input_ids=[1, token_id]),
     )
