@@ -125,8 +125,7 @@ jobs:
           fi
 
   # The model's records in one report on the run's summary page: the GSM8K gate
-  # of each server, then one table per workload over all concurrencies; the
-  # points also as CSV.
+  # of each server, then one table per workload over all concurrencies.
   report:
     needs: [plan, bench]
     if: always() && needs.plan.result == 'success'
@@ -153,14 +152,12 @@ jobs:
           shopt -s nullglob
           files=(records/*.json)
           python3 python/sglang/test/amd/fixed_length_bench_report.py --recipe "$MODEL" \
-            --markdown fixed-length-bench-report.md --csv fixed-length-bench-points.csv "${files[@]}"
+            "${files[@]}" > fixed-length-bench-report.md
           cat fixed-length-bench-report.md >> "$GITHUB_STEP_SUMMARY"
 
       - uses: actions/upload-artifact@v4
         with:
           name: fixed-length-bench-report-${{ inputs.model }}
-          path: |
-            fixed-length-bench-report.md
-            fixed-length-bench-points.csv
+          path: fixed-length-bench-report.md
           retention-days: 90
           overwrite: true
