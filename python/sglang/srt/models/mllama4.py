@@ -621,9 +621,13 @@ class Llama4ForConditionalGeneration(nn.Module):
         modules = name.split(".")
 
         # rotary embeds should be sliced
-        # Block scales are per output row, so they take the weight's row order.
+        # NVFP4's block scales (FP8, one row per output) take their weight's row
+        # order. Other formats keep their scales where they are: compressed-tensors
+        # INT4, for one, names its weight weight_packed, which is not permuted.
         permuted = modules[-1] == "weight" or (
-            modules[-1] == "weight_scale" and loaded_weight.dim() == 2
+            modules[-1] == "weight_scale"
+            and loaded_weight.dim() == 2
+            and loaded_weight.dtype == torch.float8_e4m3fn
         )
         if ("wk" in modules or "k_proj" in modules) and permuted:
             if _is_cpu:

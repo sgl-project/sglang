@@ -126,7 +126,7 @@ class TestRotaryPermuteQuantized(CustomTestCase):
     def test_packed_fp4_weight_and_block_scales_take_the_same_rows(self):
         rows = self.HEADS * self.HEAD_DIM
         packed = torch.randint(0, 255, (rows, self.HIDDEN // 2), dtype=torch.uint8)
-        scales = torch.randn(rows, self.HIDDEN // 16)
+        scales = torch.randn(rows, self.HIDDEN // 16).to(torch.float8_e4m3fn)
         order = rotary_rows(rows, self.HEADS)
         prefix = "language_model.model.layers.0.self_attn.q_proj"
 
@@ -134,7 +134,18 @@ class TestRotaryPermuteQuantized(CustomTestCase):
             self.permute(f"{prefix}.weight", packed), packed[order]
         )
         torch.testing.assert_close(
-            self.permute(f"{prefix}.weight_scale", scales), scales[order]
+            self.permute(f"{prefix}.weight_scale", scales).view(torch.uint8),
+            scales[order].view(torch.uint8),
+        )
+
+    def test_int4_group_scales_stay_with_their_unpermuted_weight(self):
+        # compressed-tensors INT4 stores weight_packed, which is not permuted, and
+        # float group scales [rows, in / group] that must keep the same row order.
+        rows = self.KV_HEADS * self.HEAD_DIM
+        scales = torch.randn(rows, self.HIDDEN // 32, dtype=torch.bfloat16)
+        prefix = "language_model.model.layers.0.self_attn.k_proj"
+        torch.testing.assert_close(
+            self.permute(f"{prefix}.weight_scale", scales), scales
         )
 
     def test_scalar_scales_are_not_permuted(self):
