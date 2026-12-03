@@ -1231,52 +1231,31 @@ class ModelRunner:
             ),
         )
 
-    def measure_post_capture_transient(self) -> int:
-        """Replay the largest captured decode batch and prefill bucket once and
-        record the allocator growth they need on the current stream.
-
-        Post-capture KV sizing reads free memory after this, so the blocks the
-        replays leave cached are already outside the KV budget; the recorded
-        size sets the margin kept for shapes the replays do not reach."""
-        torch.cuda.synchronize()
-        base_bytes = torch.cuda.memory_stats()["reserved_bytes.all.current"]
-        torch.cuda.reset_peak_memory_stats()
-        replayed = []
-        unreplayable = []
-        decode_runner = self.decode_cuda_graph_runner
-        if isinstance(decode_runner, DecodeCudaGraphRunner):
-            forward_batch, _, pp_proxy_tensors = decode_runner.capture_prepare(
-                decode_runner.max_bs
-            )
-            if decode_runner.can_run_graph(forward_batch):
-                output = self.forward(forward_batch, pp_proxy_tensors=pp_proxy_tensors)
-                replayed.append(("decode", decode_runner.max_bs, output.can_run_graph))
-            else:
-                unreplayable.append(("decode", decode_runner.max_bs, forward_batch))
-        prefill_runner = self.prefill_cuda_graph_runner
-        if isinstance(prefill_runner, PrefillCudaGraphRunner):
-            num_tokens = max(prefill_runner.capture_num_tokens)
-            forward_batch, _ = prefill_runner.capture_prepare(num_tokens)
+    def replay_post_capture_shape(self, phase: str) -> None:
+        """Replay the largest captured ``"decode"`` batch or ``"prefill"`` bucket once
+        as a served batch."""
+        pp_proxy_tensors = None
+        if phase == "decode":
+            runner = self.decode_cuda_graph_runner
+            if not isinstance(runner, DecodeCudaGraphRunner):
+                return
+            size = runner.max_bs
+            forward_batch, _, pp_proxy_tensors = runner.capture_prepare(size)
+        else:
+            runner = self.prefill_cuda_graph_runner
+            if not isinstance(runner, PrefillCudaGraphRunner):
+                return
+            size = max(runner.capture_num_tokens)
+            forward_batch, _ = runner.capture_prepare(size)
             # A served text batch carries token ids only. The capture batch points
             # input_embeds at the runner's static slot (multimodal-classified
             # models), which the replay fills itself and which marks the batch
             # as not replayable.
             forward_batch.input_embeds = None
-            if prefill_runner.can_run_graph(forward_batch):
-                output = self.forward(forward_batch)
-                replayed.append(("prefill", num_tokens, output.can_run_graph))
-            else:
-                unreplayable.append(("prefill", num_tokens, forward_batch))
-        torch.cuda.synchronize()
-        self.post_capture_transient_bytes = (
-            torch.cuda.memory_stats()["reserved_bytes.all.peak"] - base_bytes
-        )
-        self.post_capture_unreplayable_shapes = [
-            (phase, size) for phase, size, _ in unreplayable
-        ]
-        for phase, size, forward_batch in unreplayable:
+        if not runner.can_run_graph(forward_batch):
             # Post-capture sizing assumes every shape replays a graph; this one
             # does not, so the resize keeps the eager activation reserve.
+            self.post_capture_unreplayable_shapes.append((phase, size))
             logger.warning(
                 "Post-capture KV sizing: the %s CUDA graph rejected its largest "
                 "captured shape (%d) as a served batch (can_run_graph=False: "
@@ -1293,20 +1272,15 @@ class ModelRunner:
                 forward_batch.return_logprob,
                 forward_batch.global_num_tokens_cpu,
             )
-        for phase, size, can_run_graph in replayed:
-            if not can_run_graph:
-                logger.warning(
-                    "Post-capture KV sizing: %s warmup at size %d ran eagerly; "
-                    "the measured transient includes eager activations",
-                    phase,
-                    size,
-                )
-        logger.info(
-            "Post-capture KV sizing: worst-shape replay transient %.2f GB (%s)",
-            self.post_capture_transient_bytes / (1 << 30),
-            ", ".join(f"{phase} {size}" for phase, size, _ in replayed),
-        )
-        return self.post_capture_transient_bytes
+            return
+        output = self.forward(forward_batch, pp_proxy_tensors=pp_proxy_tensors)
+        if not output.can_run_graph:
+            logger.warning(
+                "Post-capture KV sizing: %s warmup at size %d ran eagerly; "
+                "the measured transient includes eager activations",
+                phase,
+                size,
+            )
 
     def post_capture_resize_kv_pool(self, *, draft_runners=()):
         resize = compute_post_capture_kv_resize(self, draft_runners=draft_runners)

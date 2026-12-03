@@ -99,11 +99,7 @@ def compute_post_capture_kv_resize(
             + POST_CAPTURE_FIXED_MARGIN_GB
         )
         headroom_source = "measured transient + fixed margin"
-    logger.info(
-        "Post-capture KV sizing: headroom %.2f GB from %s",
-        headroom_gb,
-        headroom_source,
-    )
+    base_headroom_gb = headroom_gb
     decode_cuda_graph_config = get_exec().graph.cuda_graph_config.decode
     decode_max_bs = int(decode_cuda_graph_config.max_bs or 0)
     running_requests = int(model_runner.max_running_requests or decode_max_bs or 1)
@@ -164,6 +160,12 @@ def compute_post_capture_kv_resize(
             headroom_gb,
             model_runner.sampling_prewarm_result.sampling_headroom_bytes / (1 << 30),
         )
+    logger.info(
+        "Post-capture KV sizing: headroom %.2f GB (%.2f GB from %s)",
+        headroom_gb,
+        base_headroom_gb,
+        headroom_source,
+    )
     mm_reservation_gb = mm_runtime_reservation_gb(
         is_multimodal=model_runner.model_config.is_multimodal,
         mm_feature_transport=get_mm().mm_feature_transport,

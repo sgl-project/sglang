@@ -3,6 +3,7 @@ from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 from sglang.srt.arg_groups import overrides
+from sglang.srt.managers.scheduler_components import post_capture_transient
 from sglang.srt.mem_cache.kv_cache_configurator import KVCacheConfigurator
 from sglang.srt.model_executor.cuda_graph_config import (
     Backend,
@@ -185,6 +186,47 @@ class TestDecodeGraphRunningCap(CustomTestCase):
         self.assertIsNone(self._cap(active=False))
         self.assertIsNone(self._cap(mode="prefill"))
         self.assertIsNone(self._cap(backend=Backend.DISABLED))
+
+
+class TestPostCaptureTransient(CustomTestCase):
+    """The transient is the largest growth of the prefill replay and of the decode
+    replay, or of one speculative step when there is a draft."""
+
+    def _measure(self, *, draft, disaggregation_mode="null"):
+        replays = []
+        runner = SimpleNamespace(
+            replay_post_capture_shape=replays.append, post_capture_transient_bytes=0
+        )
+        scheduler = SimpleNamespace(
+            tp_worker=SimpleNamespace(model_runner=runner),
+            draft_worker=object() if draft else None,
+        )
+        growth = {"prefill": 3 * _GIB, "decode": 1 * _GIB}
+        with (
+            get_context().override_server_args(disaggregation_mode=disaggregation_mode),
+            patch.object(
+                post_capture_transient,
+                "_peak_growth",
+                lambda step: step() or growth[replays[-1]],
+            ),
+            patch.object(
+                post_capture_transient, "_speculative_step", return_value=5 * _GIB
+            ),
+        ):
+            post_capture_transient.measure_post_capture_transient(scheduler)
+        return replays, runner.post_capture_transient_bytes
+
+    def test_decode_replay_without_a_draft(self):
+        self.assertEqual(self._measure(draft=False), (["prefill", "decode"], 3 * _GIB))
+
+    def test_speculative_step_replaces_the_decode_replay(self):
+        self.assertEqual(self._measure(draft=True), (["prefill"], 5 * _GIB))
+
+    def test_pd_prefill_worker_runs_no_speculative_step(self):
+        self.assertEqual(
+            self._measure(draft=True, disaggregation_mode="prefill"),
+            (["prefill", "decode"], 3 * _GIB),
+        )
 
 
 if __name__ == "__main__":

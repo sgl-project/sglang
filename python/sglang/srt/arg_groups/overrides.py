@@ -2273,11 +2273,18 @@ def post_capture_kv_sizing_planned(server_args: Any) -> bool:
 
     model_config = model_config_of(server_args)
 
-    if (
-        cfg.disaggregation_mode != "prefill"
-        and cfg.cuda_graph_config.decode.backend == Backend.DISABLED
-    ):
-        return False
+    if cfg.disaggregation_mode != "prefill":
+        # The headroom measures one speculative step through the worker, which
+        # needs the scheduler relay (PP), a live pool before finalization (not
+        # the unified arena) and idle batches on every DP rank (not UNO).
+        if cfg.speculative_algorithm is not None and (
+            cfg.pp_size > 1
+            or cfg.enable_unified_memory
+            or (cfg.speculative_algorithm == "UNO" and cfg.attn_dp_size > 1)
+        ):
+            return False
+        if cfg.cuda_graph_config.decode.backend == Backend.DISABLED:
+            return False
 
     if cfg.disaggregation_mode != "decode":
         prefill_cfg = cfg.cuda_graph_config.prefill
