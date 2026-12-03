@@ -1320,7 +1320,7 @@ class Envs:
     # Requantization is lossy (128x128 FP32 scales -> 1x32 UE8M0): enable
     # explicitly for performance after validating workload accuracy.
     SGLANG_NPU_ARCH35_REQUANT_BLOCK_FP8 = EnvBool(False)
-    # Enable Ascend 950 (arch35) fused Triton GDN speculative verify & commit operators.
+    # Enable Ascend (arch22 / arch35) fused Triton GDN speculative verify & commit operators.
     SGLANG_NPU_ENABLE_FUSED_GDN_VERIFY = EnvBool(True)
     SGLANG_NPU_USE_MULTI_STREAM = EnvBool(False)
     # Kimi-K3 attention-TP shared experts: overlap AG / MLP / RS with the

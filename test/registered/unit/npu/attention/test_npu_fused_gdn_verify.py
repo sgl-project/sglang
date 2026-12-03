@@ -1,4 +1,4 @@
-"""Integration tests for Ascend 950 fused GDN speculative verify delegation & fallback."""
+"""Integration tests for Ascend fused GDN speculative verify delegation & fallback."""
 
 import os
 import unittest
@@ -7,24 +7,29 @@ from unittest.mock import patch
 
 import torch
 
-from sglang.srt.hardware_backend.npu.attention import (
-    ascend_gdn_backend,
-    ascend_hybrid_linear_attn_backend,
-)
-from sglang.srt.hardware_backend.npu.utils import init_npu_backend, is_npu_arch35
 from sglang.srt.utils import is_npu
 from sglang.test.ci.ci_register import register_npu_ci
 
 register_npu_ci(est_time=20, suite="extra-a-test-npu")
 
 if is_npu():
-    init_npu_backend()
+    from sglang.srt.hardware_backend.npu.attention import (
+        ascend_gdn_backend,
+        ascend_hybrid_linear_attn_backend,
+    )
+    from sglang.srt.hardware_backend.npu.utils import init_npu_backend
 
-_HAS_SGL_KERNEL_VERIFY = (
-    ascend_gdn_backend._sgl_fused_gdn_verify is not None
-    and ascend_gdn_backend._sgl_fused_conv1d_gdn_verify is not None
-    and ascend_hybrid_linear_attn_backend._sgl_fused_gdn_commit is not None
-)
+    init_npu_backend()
+    _HAS_SGL_KERNEL_VERIFY = (
+        ascend_gdn_backend._sgl_fused_gdn_verify is not None
+        and ascend_gdn_backend._sgl_fused_conv1d_gdn_verify is not None
+        and ascend_hybrid_linear_attn_backend._sgl_fused_gdn_commit is not None
+        and ascend_gdn_backend.is_fused_gdn_verify_supported()
+    )
+else:
+    ascend_gdn_backend = None
+    ascend_hybrid_linear_attn_backend = None
+    _HAS_SGL_KERNEL_VERIFY = False
 
 
 class TestSpecUtilsMambaTrackSkip(unittest.TestCase):
@@ -77,8 +82,8 @@ class TestSpecUtilsMambaTrackSkip(unittest.TestCase):
 
 
 @unittest.skipUnless(
-    is_npu() and torch.npu.is_available() and is_npu_arch35(),
-    "Requires Ascend 950 (arch35) NPU",
+    is_npu() and torch.npu.is_available(),
+    "Requires Ascend NPU",
 )
 class TestNpuFusedGdnVerifyDelegation(unittest.TestCase):
     def test_copy_tracked_and_rollback_wrappers_with_fallback(self):
@@ -144,6 +149,13 @@ class TestNpuFusedGdnVerifyDelegation(unittest.TestCase):
         b = torch.randn(bs * k, nv, dtype=torch.bfloat16, device="npu")
         ssm = torch.randn(8, nv, D, D, dtype=torch.bfloat16, device="npu")
 
+        # When supported sgl_kernel_npu is present, valid shapes must enable the fused path.
+        if _HAS_SGL_KERNEL_VERIFY:
+            self.assertTrue(
+                ascend_gdn_backend._can_use_fused_gdn_verify(
+                    layer, mixed_qkv, a, b, ssm, bs, k, topk=1
+                )
+            )
         # Missing sgl_kernel_npu operator must disable fused path cleanly.
         with patch.object(ascend_gdn_backend, "_sgl_fused_gdn_verify", None):
             self.assertFalse(

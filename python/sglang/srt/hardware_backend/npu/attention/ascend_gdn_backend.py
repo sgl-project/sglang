@@ -1,3 +1,4 @@
+from functools import lru_cache
 from typing import Optional, Tuple, Union
 
 import torch
@@ -15,7 +16,6 @@ from sglang.srt.environ import envs
 from sglang.srt.hardware_backend.npu.attention.ascend_hybrid_linear_attn_backend import (
     AscendMambaAttnBackendBase,
 )
-from sglang.srt.hardware_backend.npu.utils import is_npu_arch35
 from sglang.srt.layers.attention.linear.gdn_backend import GDNKernelDispatcher
 from sglang.srt.layers.radix_linear_attention import RadixLinearAttention
 from sglang.srt.mem_cache.memory_pool import MambaPool
@@ -40,6 +40,34 @@ except ImportError:
     _sgl_fused_gdn_verify = None
 
 
+@lru_cache(maxsize=1)
+def is_fused_gdn_verify_supported() -> bool:
+    """Return True if the installed sgl_kernel_npu supports fused GDN verify & commit on this NPU."""
+    if (
+        _sgl_fused_gdn_verify is None
+        or _sgl_fused_conv1d_gdn_verify is None
+        or _create_gdn_verify_workspace is None
+    ):
+        return False
+    try:
+        from sgl_kernel_npu.operators.attention.gdn import (  # noqa: F401
+            fused_gdn_commit,
+        )
+        from sgl_kernel_npu.operators.utils.registry import get_impl_by_name
+    except ImportError:
+        return False
+    for op_name in (
+        "attention.gdn.fused_gdn_verify",
+        "attention.gdn.fused_conv1d_gdn_verify",
+        "attention.gdn.fused_gdn_commit",
+    ):
+        try:
+            get_impl_by_name(op_name, "auto")
+        except Exception:
+            return False
+    return True
+
+
 def _check_common_gdn_verify_layer(
     layer,
     ssm_states: torch.Tensor,
@@ -47,11 +75,11 @@ def _check_common_gdn_verify_layer(
     draft_token_num: int,
     topk: int,
 ) -> Optional[Tuple[int, int, int]]:
-    """Shared shape/env/dtype gate for Ascend 950 fused GDN verify."""
+    """Shared shape/env/dtype gate for Ascend fused GDN verify."""
     if (
         _sgl_fused_gdn_verify is None
         or not envs.SGLANG_NPU_ENABLE_FUSED_GDN_VERIFY.get()
-        or not is_npu_arch35()
+        or not is_fused_gdn_verify_supported()
         or topk > 1
         or batch_size <= 0
         or not (2 <= draft_token_num <= 16)
