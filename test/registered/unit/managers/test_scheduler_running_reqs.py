@@ -18,8 +18,9 @@ maybe_stub_sgl_kernel()
 
 from sglang.srt.disaggregation.mode import DisaggregationMode
 from sglang.srt.environ import envs
+from sglang.srt.managers.req import Req
 from sglang.srt.managers.req_types import FINISH_LENGTH
-from sglang.srt.managers.schedule_batch import NextBatchPlan, Req, ScheduleBatch
+from sglang.srt.managers.schedule_batch import NextBatchPlan, ScheduleBatch
 from sglang.srt.managers.schedule_policy import AddReqResult, PrefillAdder
 from sglang.srt.managers.scheduler import Scheduler
 from sglang.srt.managers.scheduler_components.invariant_checker import (
@@ -33,6 +34,7 @@ from sglang.srt.managers.scheduler_components.request_list import (
 )
 from sglang.srt.managers.scheduler_components.state_check import CheckPhase
 from sglang.srt.model_executor.forward_mode import ForwardMode
+from sglang.srt.sampling.sampling_batch_info import SamplingFacts
 from sglang.srt.sampling.sampling_params import SamplingParams
 from sglang.srt.sampling.sampling_params_pool import SamplingParamsPool
 from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
@@ -283,6 +285,8 @@ class TestRunningReqsHooks(CustomTestCase):
         running = _batch([done, kept], ForwardMode.DECODE)
         running.spec_algorithm = SpeculativeAlgorithm.NGRAM
         running.has_grammar = True
+        # No custom logit processor: under NGRAM one would process every result early.
+        running.sampling_info.facts = SamplingFacts()
         s = Scheduler.__new__(Scheduler)
         empty_request_lists(s)
         s.running_batch = running
@@ -307,6 +311,7 @@ class TestRunningReqsHooks(CustomTestCase):
         s._process_hicache_events = Mock()
         s.require_mlp_sync = False
         s.spec_algorithm = SpeculativeAlgorithm.NGRAM
+        s.is_mixed_chunk = False
         s._should_defer_prefill = Mock(return_value=False)
         s.get_new_batch_prefill = lambda b: NextBatchPlan(None, b)
         s.update_running_batch = lambda b: b
@@ -326,7 +331,6 @@ class TestRunningReqsHooks(CustomTestCase):
         s.scripted_scheduler_hook = None
         s.profiler_manager = MagicMock()
         s.forward_sleep_time = None
-        s.enable_overlap = True
         s.sampling_params_pool = SamplingParamsPool(
             num_rows=8, vocab_size=1, device="cpu"
         )

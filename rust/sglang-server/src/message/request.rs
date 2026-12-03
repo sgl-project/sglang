@@ -516,6 +516,8 @@ pub fn into_requests(
                 return_sampling_mask: false,
                 return_hidden_states: return_hidden_states.unwrap_or(false),
                 return_text_in_logprobs,
+                // Outside the schema: native `/generate` sets them from the body.
+                flat_top_logprobs: FlatTopLogprobs::default(),
                 bootstrap_host,
                 bootstrap_port,
                 bootstrap_room,
@@ -720,6 +722,10 @@ pub struct GenerateRequest {
     /// it is consumed on the way out, by `register_detok` → `DetokMsg::Register`
     /// → the shard's `decode_logprob_texts`.
     pub return_text_in_logprobs: Option<bool>,
+    /// Top logprobs as flat arrays plus their shape, instead of nested rows.
+    /// Consumed on the way out by native `/generate`; only the prompt flag
+    /// reaches the scheduler, which then assembles the prompt rows as arrays.
+    pub flat_top_logprobs: FlatTopLogprobs,
     /// PD-disaggregation routing, forwarded verbatim to the scheduler (which
     /// fills a `None` port from `--disaggregation-bootstrap-port` and 400-aborts
     /// a room-less request in PD mode).
@@ -767,6 +773,17 @@ pub struct GenerateRequest {
     /// When the request was handed to the scheduler, set by the stage that
     /// pushes it.
     pub dispatch_finish_time: DispatchFinishTime,
+}
+
+/// Python's `return_flat_raw_top_logprobs` (prompt rows),
+/// `return_flat_raw_output_top_logprobs` (output rows, on the finished
+/// response only) and `return_flat_raw_top_logprobs_b64` (the flat arrays in
+/// base64): request-level, so every item of a batch takes the same.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct FlatTopLogprobs {
+    pub prompt: bool,
+    pub output: bool,
+    pub b64: bool,
 }
 
 /// When a request was handed to the scheduler channel: Python's
