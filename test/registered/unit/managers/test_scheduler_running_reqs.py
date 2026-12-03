@@ -33,6 +33,7 @@ from sglang.srt.managers.scheduler_components.request_list import (
     move,
 )
 from sglang.srt.managers.scheduler_components.state_check import CheckPhase
+from sglang.srt.managers.utils import GenerationBatchResult
 from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.sampling.sampling_batch_info import SamplingFacts
 from sglang.srt.sampling.sampling_params import SamplingParams
@@ -304,7 +305,6 @@ class TestRunningReqsHooks(CustomTestCase):
         s.is_generation = True
         s.enable_unified_memory = False
         s._apply_war_barrier = Mock()
-        s.launch_batch_sample_if_needed = Mock()
         # Scheduling: no admission; every step decodes.
         s.scheduler_stage_metrics = None
         s.process_pending_chunked_abort = Mock()
@@ -346,7 +346,7 @@ class TestRunningReqsHooks(CustomTestCase):
                 Scheduler.run_batch(s, batch)
             except _ForwardLaunched:
                 launched.append((rids, [r.inflight_steps > 1 for r in batch.reqs]))
-                return SimpleNamespace()
+                return GenerationBatchResult()
 
         def process_batch_result(batch, result):
             _finish(done)

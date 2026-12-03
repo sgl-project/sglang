@@ -780,7 +780,6 @@ class TestSchedulerIdleStepCounters(CustomTestCase):
         scheduler._war_barrier_is_coarse = Mock(return_value=True)
         scheduler._apply_war_barrier = Mock()
         scheduler.process_disagg_prefill_transfer_queue = Mock()
-        scheduler.launch_batch_sample_if_needed = Mock()
         scheduler.on_idle = Mock()
         return scheduler
 

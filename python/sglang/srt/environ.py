@@ -812,10 +812,6 @@ class Envs:
     # ===================================================================
     # Process a prefill step's result before scheduling the next step, for TTFT.
     SGLANG_DISABLE_OVERLAP_AFTER_PREFILL = EnvBool(False)
-    # Force delay_sample_func for every overlap step that is not prefill-only,
-    # allowing CPU result processing to overlap with subsequent forward computation
-    # and reducing the impact of sampling overhead on the critical path.
-    SGLANG_ENABLE_DELAY_SAMPLE = EnvBool(False)
     # Force-enable the WAR (write-after-read) barrier for the overlap and PP schedulers
     # off CUDA (e.g. ROCm); it is always on on CUDA or with --enable-unified-memory.
     SGLANG_ENABLE_WAR_BARRIER = EnvBool(False)
@@ -2927,6 +2923,9 @@ _DEPRECATED_ENVS: Dict[str, _DeprecatedEnv] = {
     "SGLANG_GRPC_WORKER_THREADS": _DeprecatedEnv(
         note="The Python gRPC bridge was removed; the Rust server sizes its own "
         "thread pools."
+    ),
+    "SGLANG_ENABLE_DELAY_SAMPLE": _DeprecatedEnv(
+        note="Delayed sampling was removed; it has no replacement."
     ),
 }
 

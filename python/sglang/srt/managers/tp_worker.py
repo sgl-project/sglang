@@ -311,7 +311,7 @@ class TpModelWorker(BaseTpWorker):
         draft_attention_backend: Optional[str] = None,
         random_seed: Optional[int] = None,
         load_group: LoadGroup = _DEFAULT_LOAD_GROUP,
-        sampling_barrier: Optional[Callable[[], Dict[Req, List[int]]]] = None,
+        sampling_barrier: Optional[Callable[..., Dict[Req, List[int]]]] = None,
     ):
         # Parse args
         self.server_args = server_args
@@ -407,7 +407,6 @@ class TpModelWorker(BaseTpWorker):
             )[0]
         set_random_seed(self.random_seed)
 
-        self.enable_overlap = not get_schedule().disable_overlap_schedule
         self.enable_spec = get_spec().speculative_algorithm is not None
         self.hicache_layer_transfer_counter = None
 
@@ -650,23 +649,11 @@ class TpModelWorker(BaseTpWorker):
         if self.model_runner._elastic_cuda_graph_enabled():
             self.model_runner.maybe_join_ep_ranks()
 
-    def _delays_sample(self, forward_batch: ForwardBatch) -> bool:
-        """Whether sampling waits until the last batch's result is processed."""
-        if not self.enable_overlap or self.enable_spec:
-            return False
-        sampling_info = forward_batch.sampling_info
-        if forward_batch.is_prefill_only:
-            # The prefill-only branch below writes placeholder tokens; grammar rows need sampled ones.
-            return sampling_info.facts.grammar
-        return envs.SGLANG_ENABLE_DELAY_SAMPLE.get() or has_first_row_only_processor(
-            sampling_info
-        )
-
     def _samples_behind_barrier(
         self, batch: Optional[ScheduleBatch], forward_batch: ForwardBatch
     ) -> bool:
         """Whether the sample first calls the sampling barrier: a decode row's
-        queued result appends tokens its grammar or row-prefix processor reads."""
+        queued result appends tokens its grammar or custom logit processor reads."""
         if self.sampling_barrier is None or batch is None:
             return False
         facts = forward_batch.sampling_info.facts
@@ -808,26 +795,22 @@ class TpModelWorker(BaseTpWorker):
                 self._maybe_finalize_elastic_cuda_graph_scale()
                 return batch_result
 
-            if self._delays_sample(forward_batch):
-
-                def sample_batch_func():
-                    batch_result.next_token_ids = self.model_runner.sample(
-                        logits_output, forward_batch
-                    )
-                    self._maybe_finalize_elastic_cuda_graph_scale()
-                    return batch_result
-
-                batch_result.delay_sample_func = sample_batch_func
-                return batch_result
-
             if not forward_batch.is_prefill_only:
                 row_prefixes = None
                 if self._samples_behind_barrier(batch, forward_batch):
-                    pending_output_ids = self.sampling_barrier()
-                    if forward_batch.sampling_info.facts.custom_logit_processor:
-                        row_prefixes = [
-                            pending_output_ids.get(req, []) for req in batch.reqs
-                        ]
+                    sampling_info = forward_batch.sampling_info
+                    if not self.enable_spec and has_first_row_only_processor(
+                        sampling_info
+                    ):
+                        # The processor reads the request itself, not a row prefix.
+                        self.sampling_barrier(process_results_behind=batch)
+                        batch_result.queued_results_processed = True
+                    else:
+                        pending_output_ids = self.sampling_barrier()
+                        if sampling_info.facts.custom_logit_processor:
+                            row_prefixes = [
+                                pending_output_ids.get(req, []) for req in batch.reqs
+                            ]
                 # For normal requests, sample the next token ids.
                 batch_result.next_token_ids = self.model_runner.sample(
                     logits_output, forward_batch, row_prefixes=row_prefixes

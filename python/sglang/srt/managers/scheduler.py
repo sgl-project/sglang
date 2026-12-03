@@ -2369,27 +2369,26 @@ class Scheduler(
             self.cur_batch_for_debug = batch
 
             # Launch the current batch
+            queued_results_processed = False
             if batch:
                 batch_result = self.run_batch(batch)
-                # Fence result processing behind this forward's shared reads.
-                self._apply_war_barrier()
+                queued_results_processed = (
+                    self.is_generation and batch_result.queued_results_processed
+                )
+                if not queued_results_processed:
+                    # Fence result processing behind this forward's shared reads.
+                    self._apply_war_barrier()
                 self.result_queue.append((batch.copy(), batch_result))
             else:
-                batch_result = None
                 self._sched_idled = True
 
             # Process the last batch
             if self.last_batch:
-                if not process_last_batch_early:
+                if not (process_last_batch_early or queued_results_processed):
                     pop_and_process()
             elif batch is None:
                 # When the server is idle, do self-check and re-init some states
                 self.on_idle()
-
-            # Run sample of the current batch
-            # A delayed sample reads the last batch's processed result, so it runs after it.
-            if self.is_generation:
-                self.launch_batch_sample_if_needed(batch_result, batch)
 
             # Update last_batch
             self.last_batch = batch
@@ -2422,9 +2421,29 @@ class Scheduler(
             )
         )
 
-    def _sampling_barrier(self) -> Dict[Req, List[int]]:
+    def _sampling_barrier(
+        self, process_results_behind: Optional[ScheduleBatch] = None
+    ) -> Dict[Req, List[int]]:
         """Advance the grammar FSM over the queued results and return each custom
-        logit processor request's pending output ids. Idempotent."""
+        logit processor request's pending output ids. Idempotent.
+
+        With `process_results_behind`, the non-speculative batch whose forward
+        was just launched, instead process the queued results in full, once per
+        forward, so the sample reads current requests."""
+        if process_results_behind is not None:
+            # The loop's steps after `run_batch`; the sample waits for them.
+            if self.enable_unified_memory:
+                self._record_unified_forward(
+                    batch=process_results_behind,
+                    stream=self.forward_stream,
+                    written_tokens=process_results_behind.out_cache_loc,
+                )
+            self._apply_war_barrier()
+            with self.device_module.stream(self.schedule_stream):
+                while self.result_queue:
+                    self.process_batch_result(*self.result_queue.popleft())
+            self.forward_stream.wait_stream(self.schedule_stream)
+            return {}
         pending_output_ids: Dict[Req, List[int]] = {}
         for prev_batch, prev_result in self.result_queue:
             mode = prev_batch.forward_mode
@@ -5729,7 +5748,10 @@ class Scheduler(
                             self.batch_record_buf[self.batch_record_ct].extend(
                                 batch_result.extra_keep_alive_refs
                             )
-                        if self.enable_unified_memory:
+                        if (
+                            self.enable_unified_memory
+                            and not batch_result.queued_results_processed
+                        ):
                             # Before copy_to_cpu, so the event covers only the forward.
                             batch_result.unified_forward_done = (
                                 self._record_unified_forward(
@@ -5740,21 +5762,16 @@ class Scheduler(
                             )
                         # FIXME(lsyin): maybe move this to forward_batch_generation
                         batch_result.copy_done = self.device_module.Event()
-                        if batch_result.delay_sample_func is None:
-                            self._relay_forward_payload(
-                                batch, future_indices, batch_result
+                        self._relay_forward_payload(batch, future_indices, batch_result)
+                        if _is_hip:
+                            # Cross-stream sync costs more than the tiny D2H it
+                            # overlaps.
+                            batch_result.copy_to_cpu(
+                                return_logprob=batch.return_logprob,
+                                return_hidden_states=batch.return_hidden_states,
                             )
-                            if _is_hip:
-                                # Cross-stream sync costs more than the tiny D2H it
-                                # overlaps.
-                                batch_result.copy_to_cpu(
-                                    return_logprob=batch.return_logprob,
-                                    return_hidden_states=batch.return_hidden_states,
-                                )
-                            else:
-                                self._copy_result_to_cpu(batch_result, batch)
                         else:
-                            batch_result.future_indices = future_indices
+                            self._copy_result_to_cpu(batch_result, batch)
 
                 # Next-iter input_ids relayed via future_map.
                 batch.input_ids = None
@@ -6102,34 +6119,6 @@ class Scheduler(
                 copy_fn()
             else:
                 batch_result.copy_done = self.async_d2h_worker.submit(copy_fn)
-
-    def launch_batch_sample_if_needed(
-        self, batch_result: GenerationBatchResult, cur_batch: ScheduleBatch
-    ) -> Union[GenerationBatchResult]:
-        # TODO(lsyin): make the delayed sample a default behavior after
-        # unifying the forward_batch_generation interface (related to spec V2).
-        if batch_result is None or batch_result.delay_sample_func is None:
-            return
-
-        with self.forward_stream_ctx:
-            self.forward_stream.wait_stream(self.schedule_stream)
-            _batch_result = batch_result.delay_sample_func()
-            assert _batch_result is batch_result
-            # Delay-sample is non-spec only; relays the sampled bonus tokens.
-            self._relay_forward_payload(
-                cur_batch, batch_result.future_indices, batch_result
-            )
-
-        self._copy_result_to_cpu(batch_result, cur_batch)
-
-        # Release the closure and large GPU tensors that are no longer needed.
-        # The delay_sample_func closure captures forward_batch and logits_output
-        # (which holds next_token_logits). Without clearing these, they stay alive via
-        # batch_result in result_queue and batch_record_buf until the next
-        # iteration, causing a steady VRAM leak with structured output.
-        batch_result.delay_sample_func = None
-        if batch_result.logits_output is not None:
-            batch_result.logits_output.next_token_logits = None
 
     @scheduler_stage_method(SCHEDULER_STAGE_PROCESS_BATCH_RESULT)
     def process_batch_result(

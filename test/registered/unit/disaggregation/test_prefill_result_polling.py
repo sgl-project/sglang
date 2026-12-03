@@ -5,7 +5,7 @@ import tempfile
 import unittest
 from array import array
 from collections import Counter, deque
-from contextlib import contextmanager, nullcontext
+from contextlib import contextmanager
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock, call, patch
@@ -101,14 +101,11 @@ def _batch(forward_iter, reqs=None):
     )
 
 
-def _result(event=None, delayed=False):
-    result = GenerationBatchResult(
+def _result(event=None):
+    return GenerationBatchResult(
         next_token_ids=torch.tensor([11]),
         copy_done=event if event is not None else _Event(),
     )
-    if delayed:
-        result.delay_sample_func = lambda: result
-    return result
 
 
 def _input(batch):
@@ -138,8 +135,6 @@ class _Scheduler(SchedulerDisaggregationPrefillMixin):
     """Run real scheduling and result handling with controlled intake and GPU events."""
 
     chunked_req = Scheduler.chunked_req
-    launch_batch_sample_if_needed = Scheduler.launch_batch_sample_if_needed
-    _copy_result_to_cpu = Scheduler._copy_result_to_cpu
     pause_generation = Scheduler.pause_generation
     _start_pause_window = Scheduler._start_pause_window
     _retract_batches = Scheduler._retract_batches
@@ -211,7 +206,6 @@ class _Scheduler(SchedulerDisaggregationPrefillMixin):
         self.enable_hierarchical_cache = False
         self.enable_hicache_storage = False
         self.enable_overlap = True
-        self.enable_async_d2h_copy = False
         self.enable_overlap_mlx = False
         self.disagg_prefill_bootstrap_queue = SimpleNamespace(
             move_bootstrapped=lambda dst: []
@@ -219,12 +213,6 @@ class _Scheduler(SchedulerDisaggregationPrefillMixin):
         self.ngram_embedding_manager = SimpleNamespace(
             prepare_for_forward=lambda batch, chunked_req: batch
         )
-        self.forward_stream_ctx = nullcontext()
-        self.copy_stream_ctx = nullcontext()
-        self.forward_stream = Mock(spec=["wait_stream"])
-        self.copy_stream = Mock(spec=["wait_stream"])
-        self.schedule_stream = object()
-        self._relay_forward_payload = Mock()
         self.tree_cache = Mock(spec=["flush_pending_backups", "finish"])
         self.batch_result_processor = Mock(
             spec=[
@@ -349,15 +337,7 @@ class _Scheduler(SchedulerDisaggregationPrefillMixin):
         assert len(self.result_queue) < 2, "Overwrote a live forward's keep-alive slot"
         self.actions.append((self.iteration, "launch", batch.forward_iter))
         batch.add_inflight_step()
-        result = self.results[batch.forward_iter]
-        if result.delay_sample_func is not None:
-
-            def sample():
-                self.actions.append((self.iteration, "sample", batch.forward_iter))
-                return result
-
-            result.delay_sample_func = sample
-        return result
+        return self.results[batch.forward_iter]
 
     war_barrier_is_coarse = True
 
@@ -374,7 +354,6 @@ class _Scheduler(SchedulerDisaggregationPrefillMixin):
         Scheduler.process_batch_result(self, batch, result)
         event = self.copy_events[batch.forward_iter]
         assert event.ready and event.recorded
-        assert result.delay_sample_func is None
         self.actions.append((self.iteration, "result", batch.forward_iter))
 
     def process_disagg_prefill_transfer_queue(self):
@@ -524,12 +503,7 @@ class TestPrefillResultPolling(CustomTestCase):
                 with self.subTest(enabled=enabled, shutdown_at=shutdown_at):
                     scheduler = StoppingScheduler(
                         [_batch(1), _batch(2), _batch(3), None],
-                        {
-                            name: _result(
-                                _Event(ready=True, recorded=False), delayed=True
-                            )
-                            for name in (1, 2, 3)
-                        },
+                        {name: _result(_Event(ready=True)) for name in (1, 2, 3)},
                         {},
                     )
                     _run_loop(scheduler, enabled=enabled)
@@ -680,32 +654,6 @@ class TestPrefillResultPolling(CustomTestCase):
                         scheduler.copy_events[1].blocking_synchronizations,
                         int(continuous),
                     )
-
-    def test_delayed_sample_is_submitted_after_predecessor_before_query(self):
-        for enabled in (False, True):
-            with self.subTest(enabled=enabled):
-                scheduler = _Scheduler(
-                    [_batch(1), _batch(2)] + [None] * 5,
-                    {
-                        1: _result(_Event(recorded=False), delayed=True),
-                        2: _result(_Event(recorded=False), delayed=True),
-                    },
-                    {1: 4, 2: 5},
-                )
-                _run_loop(scheduler, enabled=enabled)
-                first_done, second_done = (4, 5) if enabled else (1, 2)
-                self.assertIn((0, "sample", 1), scheduler.actions)
-                self.assertLess(
-                    scheduler.actions.index((first_done, "result", 1)),
-                    scheduler.actions.index((first_done, "sample", 2)),
-                )
-                self.assertIn((second_done, "result", 2), scheduler.actions)
-                for name, result in scheduler.results.items():
-                    event = scheduler.copy_events[name]
-                    self.assertEqual(event.records, 1)
-                    self.assertIsNone(result.delay_sample_func)
-                    self.assertEqual(event.synchronizations, 1)
-                    self.assertEqual(event.blocking_synchronizations, int(not enabled))
 
     def test_transfer_retirement_frees_metadata_once_at_the_first_successful_poll(self):
         # The prior request's transfer finishes at iteration 3 while batch 1's
