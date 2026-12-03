@@ -12,7 +12,7 @@ register_cpu_ci(est_time=24, suite="base-a-test-cpu")
 
 _PACKAGE = ("sglang", "srt", "models")
 # Calls that build layers inside a stack of their own.
-_STACK_BUILDERS = ("make_layers", "make_pp_layers")
+_STACK_BUILDERS = ("make_layers", "make_pp_layers", "make_vpp_layers")
 
 
 def _call_name(func):
