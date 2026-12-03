@@ -1826,7 +1826,7 @@ class GPUWorker(GPUWorkerPostTrainingMixin):
             return OutputBatch(error="Profiler is already running")
 
         try:
-            profiler = SGLDiffusionProfiler(
+            SGLDiffusionProfiler(
                 request_id=profile_id,
                 rank=self.rank,
                 full_profile=True,  # Always profile all stages
