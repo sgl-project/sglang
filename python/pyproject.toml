@@ -204,6 +204,8 @@ test = [
   "antlr4-python3-runtime==4.9.3",
   "pandas",
   "parameterized",
+  # Runs the --schedule-policy peek-lpm tests (wheels: Linux x86_64).
+  "peek-kv>=0.1.0 ; sys_platform == 'linux' and platform_machine == 'x86_64'",
   "peft>=0.18.0",
   "polars",
   "pytest",
