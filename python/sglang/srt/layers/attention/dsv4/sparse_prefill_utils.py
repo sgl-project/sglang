@@ -117,12 +117,14 @@ class SparsePrefillKVBuffer:
         current_capacity = self._buffer.shape[0] if self._buffer is not None else 0
         current_dtype = self._buffer.dtype if self._buffer is not None else None
         if num_tokens > current_capacity or dtype != current_dtype:
-            self._buffer = torch.empty(
+            self._buffer = None
+            self._head_source = None
+            new_buffer = torch.empty(
                 (num_tokens, 1, WORKSPACE_DIM),
                 dtype=dtype,
                 device=self.device,
             )
-            self._head_source = None
+            self._buffer = new_buffer
         return self._buffer[:num_tokens]
 
 
