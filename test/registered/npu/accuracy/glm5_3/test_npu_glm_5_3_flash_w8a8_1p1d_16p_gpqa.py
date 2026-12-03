@@ -49,6 +49,15 @@ GLM_5_3_FLASH_PD_SEP_COMMON_ENVS = {
     "SGLANG_DISAGGREGATION_WAITING_TIMEOUT": "1200",
     "HCCL_SOCKET_IFNAME": NIC_NAME,
     "GLOO_SOCKET_IFNAME": NIC_NAME,
+    # Route torch.cuda to torch.npu via torch_npu's own auto-load and keep the
+    # NPU Inductor backend on ascendc. With the default triton backend, the
+    # first @torch.compile (swiglu_clamped in the vision MLP) loads
+    # torch_npu._inductor.patch_is_gpu(), which calls get_gpu_type.cache_clear()
+    # on the plain-function replacement installed by transfer_to_npu and raises
+    # AttributeError. The ascendc backend skips that patch, so both PD nodes
+    # need these two variables.
+    "TORCH_TRANSFER_TO_NPU": "1",
+    "TORCHINDUCTOR_NPU_BACKEND": "ascendc",
 }
 
 # Prefill node environment variables, aligned with the Wiki launch script.
@@ -66,13 +75,6 @@ GLM_5_3_FLASH_PD_SEP_PREFILL_ENVS = {
     "MF_STORE_PROTOCOL": "device_sdma",
     # Keep the storage engine independent of the PD Mooncake transfer engine.
     "SGLANG_HICACHE_MOONCAKE_REUSE_TE": "0",
-    # Workaround for the torch_npu 26.2.0 Inductor conflict: importing
-    # transfer_to_npu replaces torch._inductor.utils.get_gpu_type with a plain
-    # function, and the first @torch.compile (swiglu_clamped in the vision MLP)
-    # makes torch_npu._inductor.patch_is_gpu() call get_gpu_type.cache_clear(),
-    # which raises AttributeError. This accuracy case does not rely on Inductor,
-    # so disable dynamo on the prefill side to skip that code path entirely.
-    "TORCHDYNAMO_DISABLE": "1",
 }
 
 # Decode node environment variables, aligned with the Wiki launch script.
