@@ -7579,6 +7579,8 @@ def _dispatch_event_loop_once(scheduler: Scheduler):
     # A PD role switch can select a different loop on the same scheduler.
     scheduler.enable_continuous_input_polling = False
     scheduler.enable_skip_finishing_decode = False
+    if getattr(scheduler.tp_worker.model_runner.model, "vpp_layout", None) is not None:
+        return scheduler.event_loop_vpp()
     overlap = get_schedule().launches_before_result
     disaggregation_mode: DisaggregationMode = scheduler.disaggregation_mode
     if disaggregation_mode == DisaggregationMode.NULL:

@@ -79,6 +79,8 @@ POSITIONAL_FIELD_ORDER = (
     "pp_size",
     "pp_max_micro_batch_size",
     "pp_async_batch_depth",
+    "pp_virtual_stages",
+    "pp_vpp_layer_partition",
     "pp_vpp_max_inflight",
     "dp_size",
     "attn_dp_size",

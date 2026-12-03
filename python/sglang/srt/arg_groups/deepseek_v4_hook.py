@@ -350,7 +350,7 @@ def validate_deepseek_v41_features(server_args: ServerArgs) -> None:
                 "--enable-encoder-swa-bounded-replay requires DeepSeek-V4.1"
             )
         return
-    if cfg.pp_size > 1:
+    if cfg.pp_size > 1 and cfg.pp_virtual_stages == 1:
         validate_deepseek_v41_pp(cfg)
     if (
         cfg.dsv4_attn_backend == "trtllm"
@@ -482,7 +482,9 @@ def validate_deepseek_v41_features(server_args: ServerArgs) -> None:
             ),
         ),
     )
-    incompatible += (("pipeline parallelism", cfg.pp_size > 1),)
+    incompatible += (
+        ("pipeline parallelism", cfg.pp_size > 1 and cfg.pp_virtual_stages == 1),
+    )
     if cfg.enable_decoder_swa_bounded_replay:
         for feature, unsupported in incompatible:
             if unsupported:

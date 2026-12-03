@@ -2002,6 +2002,8 @@ class ModelRunner:
         forward_batch: ForwardBatch,
         skip_attn_backend_init: Optional[bool] = None,  # deprecated
         pp_proxy_tensors: Optional[PPProxyTensors] = None,
+        *,
+        vpp_stage_id: Optional[int] = None,
     ) -> ModelRunnerOutput:
         # Deprecated kwarg: pre-planners mark the batch themselves now.
         forward_batch.apply_deprecated_skip_attn_backend_init(skip_attn_backend_init)
@@ -2056,7 +2058,12 @@ class ModelRunner:
             ) as recorder_outputs,
             get_forward().scoped(forward_batch=forward_batch),
         ):
-            output = self._forward_raw(forward_batch, pp_proxy_tensors)
+            if vpp_stage_id is None:
+                output = self._forward_raw(forward_batch, pp_proxy_tensors)
+            else:
+                output = self._forward_raw(
+                    forward_batch, pp_proxy_tensors, vpp_stage_id=vpp_stage_id
+                )
             if self.enable_elastic_ep:
                 output = self._maybe_rebalance_after_rank_fault(
                     output, forward_batch, pp_proxy_tensors
@@ -2184,6 +2191,8 @@ class ModelRunner:
         self,
         forward_batch: ForwardBatch,
         pp_proxy_tensors: Optional[PPProxyTensors],
+        *,
+        vpp_stage_id: Optional[int] = None,
     ) -> ModelRunnerOutput:
         prepare = getattr(self.model, "prepare_for_forward", None)
         if prepare is not None:
@@ -2201,6 +2210,15 @@ class ModelRunner:
             get_model().override(shared_experts=self.model.shared_experts_config),
             ctx_mgr,
         ):
+            if vpp_stage_id is not None:
+                return ModelRunnerOutput(
+                    logits_output=self.eager_runner.execute(
+                        forward_batch=forward_batch,
+                        pp_proxy_tensors=pp_proxy_tensors,
+                        vpp_stage_id=vpp_stage_id,
+                    ),
+                    can_run_graph=False,
+                )
             mode_check = (
                 forward_batch.forward_mode.is_cpu_graph
                 if self.device == "cpu"

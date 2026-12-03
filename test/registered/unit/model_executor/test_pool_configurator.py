@@ -593,6 +593,30 @@ class TestHybridSWAConfigurator(CustomTestCase):
                 cap = compute_swa_request_cap(page_size=256, window=128, attn_dp_size=1)
             self.assertEqual(cap, request_slots + (pp_size + async_depth) * 8192 + 256)
 
+    def test_vpp_swa_cap_keeps_source_chunk_budget(self):
+        from sglang.srt.model_executor.pool_configurator import compute_swa_request_cap
+
+        _publish_config(
+            self,
+            max_running_requests=8,
+            chunked_prefill_size=8192,
+            disable_overlap_schedule=True,
+            speculative_algorithm=None,
+            speculative_num_draft_tokens=None,
+            disaggregation_mode="prefill",
+        )
+        with (
+            mock_cpu_env(),
+            get_parallel().override(
+                pp_size=2,
+                pp_virtual_stages=2,
+                pp_async_batch_depth=3,
+                pp_vpp_max_inflight=8,
+            ),
+        ):
+            cap = compute_swa_request_cap(page_size=256, window=128, attn_dp_size=1)
+        self.assertEqual(cap, (128 + 4 + 256 + 256) * 8 + 8192 + 256)
+
     def test_swa_request_cap_pipeline_pool_stays_within_memory_budget(self):
         available = 1_000_000
         mr = _make_model_runner(

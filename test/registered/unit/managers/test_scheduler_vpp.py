@@ -27,6 +27,7 @@ from sglang.srt.distributed.vpp_transport import P2PWorkGroup
 from sglang.srt.managers.req_types import FINISH_ABORT
 from sglang.srt.managers.scheduler_vpp_core import SchedulingVPPCore
 from sglang.srt.managers.scheduler_vpp_mixin import SchedulerVPPMixin, _snapshot_tensors
+from sglang.srt.managers.tp_worker import TpModelWorker
 from sglang.srt.mem_cache.common import checkpoint_kv_cache
 from sglang.srt.model_executor.forward_batch_info import PPProxyTensors
 from sglang.srt.model_executor.forward_mode import ForwardMode
@@ -1993,6 +1994,57 @@ class TestSchedulerVPP(CustomTestCase):
 
 
 class TestNativeVPPAdapter(CustomTestCase):
+    def test_physical_last_rank_samples_only_at_global_final_stage(self):
+        """The last physical rank's earlier passes must return activations."""
+        samples = []
+        layout = VPPLayout(12, 2, virtual_stages=3)
+
+        def forward(batch, *, pp_proxy_tensors, vpp_stage_id):
+            return SimpleNamespace(
+                logits_output=(
+                    SimpleNamespace(next_token_logits=torch.ones(1, 4))
+                    if vpp_stage_id == 5
+                    else PPProxyTensors({"hidden_states": torch.ones(1, 2)})
+                ),
+                can_run_graph=False,
+                expert_distribution_metrics=None,
+                routed_experts_output=None,
+                indexer_topk_output=None,
+                kv_weight_version_record=None,
+            )
+
+        worker = object.__new__(TpModelWorker)
+        worker.__dict__.update(
+            pp_group=SimpleNamespace(is_last_rank=True),
+            sampling_barrier=None,
+            _delays_sample=lambda batch: True,
+            enable_spec=False,
+            is_dllm=lambda: False,
+            _maybe_finalize_elastic_cuda_graph_scale=lambda: None,
+            _model_runner=SimpleNamespace(
+                model=SimpleNamespace(vpp_layout=layout),
+                forward=forward,
+                sample=lambda logits, batch: samples.append(batch) or torch.tensor([2]),
+            ),
+        )
+        batch = SimpleNamespace(
+            apply_deprecated_skip_attn_backend_init=lambda value: None,
+            is_prefill_only=False,
+            sampling_info=SimpleNamespace(grammars=[object()]),
+        )
+        for stage_id in (1, 3, 5):
+            result = worker.forward_batch_generation(
+                None, forward_batch=batch, vpp_stage_id=stage_id
+            )
+            if stage_id < 5:
+                self.assertIsNotNone(result.pp_hidden_states_proxy_tensors)
+                self.assertIsNone(result.next_token_ids)
+                self.assertEqual(samples, [])
+            else:
+                self.assertEqual(result.next_token_ids.tolist(), [2])
+                self.assertIsNone(result.delay_sample_func)
+                self.assertEqual(samples, [batch])
+
     def test_completion_fences_copy_before_retiring_batch(self):
         order = []
         event = SimpleNamespace(

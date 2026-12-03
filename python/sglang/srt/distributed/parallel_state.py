@@ -3403,10 +3403,7 @@ def initialize_model_parallel(
         max_world_size=max_world_size,
     )
 
-    if (
-        pipeline_model_parallel_size == 2
-        and getattr(get_parallel(), "pp_virtual_stages", 1) > 1
-    ):
+    if pipeline_model_parallel_size == 2 and get_parallel().pp_virtual_stages > 1:
         # PP2's forward and wraparound edges have the same peers. Separate NCCL
         # communicators let each direction progress even when the other is
         # waiting for a send that has not yet been submitted by the CPU.

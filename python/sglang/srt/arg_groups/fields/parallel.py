@@ -74,6 +74,21 @@ class Parallel(msgspec.Struct):
         int,
         "The async batch depth of pipeline parallelism.",
     ] = 0
+    pp_virtual_stages: A[
+        int,
+        "Logical stages per physical pipeline rank. 1 uses ordinary PP; "
+        "2 enables fixed-TP VPP with --pp-size 2 for DeepSeek V4 and text-only "
+        "V4.1 on CUDA, with --disaggregation-mode prefill.",
+    ] = 1
+    pp_vpp_layer_partition: A[
+        Optional[list[int]],
+        Arg(
+            help="Layer counts in logical stage order for VPP. Supply "
+            "pp_size * pp_virtual_stages positive counts whose sum is the "
+            "model depth; omitted distributes layers evenly.",
+            nargs="+",
+        ),
+    ] = None
     pp_vpp_max_inflight: A[
         int,
         "Maximum number of inflight VPP microbatches (at least 2). "
