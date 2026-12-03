@@ -321,6 +321,8 @@ class QSAPoolView(msgspec.Struct, frozen=True):
     k: Tuple[torch.Tensor, ...]
     v: Tuple[torch.Tensor, ...]
     compressed_k: Tuple[torch.Tensor, ...]  # slot = token slot // compress_ratio
+    # Address the pending ring with the step metadata's pending_ring_slots and
+    # group-ring locations; compress_ratio is the group width, not the ring stride.
     key_state: Tuple[torch.Tensor, ...]  # pending raw-key ring
     rope_positions: torch.Tensor  # [request slots * ring_size, 3] of the pending keys
     compress_ratio: int
@@ -413,7 +415,8 @@ class QwenSparseAttnBackend(AttentionBackend):
             )
         draft_tokens = int(getattr(spec_info, "draft_token_num", 0) or 0)
         if draft_tokens > self.compress_ratio:
-            # Wider verify windows need separate validation of the QSA paths.
+            # qsa_pending_ring_size() fits N <= ratio; grow the ring before
+            # lifting this bound and validating wider QSA verify windows.
             raise NotImplementedError(
                 "Qwen QSA requires speculative_num_draft_tokens <= the QSA "
                 f"compress ratio ({self.compress_ratio}); got {draft_tokens}"

@@ -134,10 +134,17 @@ class DraftBackendFactory:
             ) + self.draft_extend_num_front_tokens
             ratio = self.draft_model_runner.token_to_kv_pool.qsa_compress_ratio
             if width > ratio:
+                front_hint = (
+                    "; set SGLANG_ENABLE_MTP_BOUNDARY_KV_FIX=0 to drop the "
+                    "boundary-KV front rows"
+                    if self.draft_extend_num_front_tokens
+                    else ""
+                )
                 raise NotImplementedError(
                     "Qwen QSA draft extension requires maximum draft-extend width "
                     f"<= the draft pool's compress ratio ({ratio}); got {width} "
                     f"(including {self.draft_extend_num_front_tokens} front tokens)"
+                    f"{front_hint}"
                 )
             return self._create_qwen_qsa_draft_extend_backend()
 

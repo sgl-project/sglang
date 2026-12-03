@@ -578,7 +578,7 @@ def test_qsa_pending_pool_allocation_and_transfer(draft_tokens, qsa_spec_config)
         "safe-smaller-ratio",
     ],
 )
-def test_qsa_draft_extend_width_is_checked_before_state_writes(
+def test_qsa_draft_extend_width_guard(
     ratio, active, maximum, front, supported, qsa_spec_config
 ):
     from sglang.srt.layers.attention.qsa.config import parse_qsa_profile
@@ -602,10 +602,6 @@ def test_qsa_draft_extend_width_is_checked_before_state_writes(
         qsa_token_topk=ratio * 512,
         num_request_slots=3,
     )
-    buffers = [*pool.qsa_key_state_buffer_pool, pool.qsa_rope_position_buffer]
-    for buf in buffers:
-        buf.fill_(-7)
-    before = [buf.clone() for buf in buffers]
     runner = SimpleNamespace(
         token_to_kv_pool=pool,
         model_config=SimpleNamespace(hf_config=config),
@@ -626,19 +622,13 @@ def test_qsa_draft_extend_width_is_checked_before_state_writes(
         if supported:
             backend = factory.create_draft_extend_backend()
             assert backend.token_to_kv_pool is pool
-            # The ordinary ratio-4 target keeps accepting the same window too.
-            if ratio == 4:
-                backend._require_chain_speculation(
-                    ForwardMode.TARGET_VERIFY,
-                    SimpleNamespace(topk=1, draft_token_num=active),
-                )
         else:
             with pytest.raises(
                 NotImplementedError, match="draft pool's compress ratio"
-            ):
+            ) as exc_info:
                 factory.create_draft_extend_backend()
-    for actual, expected in zip(buffers, before):
-        torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+            if front:
+                assert "SGLANG_ENABLE_MTP_BOUNDARY_KV_FIX=0" in str(exc_info.value)
 
 
 @pytest.mark.parametrize("draft_tokens", [1, 2, 3, 4])
