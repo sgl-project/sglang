@@ -1606,6 +1606,39 @@ class TestPreallocIsPricedOnTheSharedGrid(_PoolTestCase):
 
 
 class TestFullAttentionDeclarations(CustomTestCase):
+    def test_pure_attention_refuses_unvalidated_execution_modes(self):
+        """Removing the hybrid gate must not silently enable draft or PD paths."""
+        from transformers import LlamaConfig
+
+        from sglang.srt.arg_groups.kv_cache_hook import handle_unified_memory_pool
+        from sglang.srt.configs.model_config import ModelConfig
+        from sglang.srt.runtime_context import get_context
+
+        model = object.__new__(ModelConfig)
+        model.is_hybrid_swa = False
+        model.hf_config = LlamaConfig(architectures=["LlamaForCausalLM"])
+        for algorithm, mode in (
+            ("EAGLE", "null"),
+            ("DFLASH", "null"),
+            ("DSPARK", "null"),
+            (None, "decode"),
+        ):
+            with self.subTest(algorithm=algorithm, mode=mode):
+                with get_context().override_server_args(model_path="dummy"):
+                    args = SimpleNamespace(
+                        enable_unified_memory=True,
+                        speculative_algorithm=algorithm,
+                        disaggregation_mode=mode,
+                    )
+                    with patch(
+                        "sglang.srt.arg_groups.kv_cache_hook.model_config_of",
+                        return_value=model,
+                    ):
+                        with self.assertRaisesRegex(
+                            AssertionError, "pure full-attention"
+                        ):
+                            handle_unified_memory_pool(args)
+
     def test_pure_attention_keeps_all_local_layers(self):
         """Full-attention-only runners must build KV without recurrent state."""
         from transformers import LlamaConfig
@@ -1652,6 +1685,13 @@ class TestFullAttentionDeclarations(CustomTestCase):
                 with get_parallel().override(attn_tp_size=1, attn_dcp_size=1):
                     declarations = config._kv_layer_decls()
                 self.assertEqual(tuple(d.layer_id for d in declarations), (3, 4, 5, 6))
+                from sglang.srt.mem_cache.kv.plan import plan_kv_storage
+
+                for page_size in (1, 16):
+                    storage_plan = plan_kv_storage(declarations, page_size=page_size)
+                    self.assertEqual(
+                        tuple(p.name for p in storage_plan.sub_pools), ("full",)
+                    )
                 for declaration in declarations:
                     self.assertEqual(len(declaration.parts), 1)
                     part = declaration.parts[0]
