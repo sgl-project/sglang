@@ -171,9 +171,13 @@ def argmax(logits: torch.Tensor) -> torch.Tensor:
             )
             and logits.shape[1] >= 4096
         ):
-            from sgl_kernel_npu.operators.sample import row_argmax
+            try:
+                from sgl_kernel_npu.operators.sample import row_argmax
+            except ImportError:
+                row_argmax = None
 
-            return row_argmax(logits)
+            if row_argmax is not None:
+                return row_argmax(logits)
         return torch.argmax(logits, dim=-1)
 
     from sglang.kernels.ops.sampling import argmax_jit
