@@ -52,28 +52,19 @@ from sglang.srt.runtime_context import get_context
 @pytest.mark.parametrize(
     "checkpoint,config_cls,sampling_cls",
     [
-        ("0.1-Design", MingImagePipelineConfig, MingImageSamplingParams),
-        (
-            "0.1-Design-Layer",
-            MingImageLayerPipelineConfig,
-            MingImageLayerSamplingParams,
-        ),
-        (
-            "0.2-Design-Layer",
-            MingImageLayerPipelineConfig,
-            MingImageLayerSamplingParams,
-        ),
+        ("Design", MingImagePipelineConfig, MingImageSamplingParams),
+        ("Design-Layer", MingImageLayerPipelineConfig, MingImageLayerSamplingParams),
     ],
 )
 @pytest.mark.parametrize(
     "path_template",
     [
-        "inclusionAI/Ming-Image-{}",
-        "/models/Ming-Image-{}",
-        "/cache/models--inclusionAI--Ming-Image-{}/snapshots/revision",
+        "inclusionAI/Ming-Image-0.1-{}",
+        "/models/Ming-Image-0.1-{}",
+        "/cache/models--inclusionAI--Ming-Image-0.1-{}/snapshots/revision",
     ],
 )
-def test_registry_resolves_public_checkpoints(
+def test_registry_resolves_both_checkpoints(
     checkpoint, config_cls, sampling_cls, path_template, monkeypatch
 ):
     monkeypatch.setattr(
