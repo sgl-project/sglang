@@ -260,6 +260,9 @@ jobs:
               - "python/pyproject_other.toml"
               - "docker/rocm.Dockerfile"
 
+  runner-maintenance:
+    uses: ./.github/workflows/_amd-runner-maintenance.yml
+
   # =============================================== extra (scheduled) ====================================================
   # Chain the label-gated AMD extra tier into the scheduled run, mirroring
   # pr-test.yml's `call-pr-test-extra`. On `schedule` (and run_all_tests
@@ -300,7 +303,7 @@ jobs:
       fail-fast: false
       matrix:
         rocm_version: ${{ fromJson(needs.check-changes.outputs.rocm_versions) }}
-    needs: [check-changes, call-gate]
+    needs: [check-changes, call-gate, runner-maintenance]
     if: |
       (always() && !cancelled() &&
       (
@@ -312,12 +315,18 @@ jobs:
         )
       ))
       && needs.call-gate.outputs.opted-in != 'false'
-    runs-on: ${{ format('linux-{0}-1gpu-sglang', inputs.runner_arch || 'mi300') }}
+    runs-on: ${{ contains(needs.runner-maintenance.outputs.maintenance_runners, format(',{0},', format('linux-{0}-1gpu-sglang', inputs.runner_arch || 'mi300'))) && 'ubuntu-latest' || format('linux-{0}-1gpu-sglang', inputs.runner_arch || 'mi300') }}
     steps:
       - name: Checkout code
         uses: actions/checkout@v4
         with:
           ref: ${{ inputs.pr_head_sha || inputs.ref || github.sha }}
+
+      - uses: ./.github/actions/amd-runner-maintenance
+        id: runner-maintenance
+        if: contains(needs.runner-maintenance.outputs.maintenance_runners, format(',{0},', format('linux-{0}-1gpu-sglang', inputs.runner_arch || 'mi300')))
+        with:
+          runner: ${{ format('linux-{0}-1gpu-sglang', inputs.runner_arch || 'mi300') }}
 
       - uses: ./.github/actions/setup-amd-ci
         with:
@@ -355,7 +364,7 @@ jobs:
       fail-fast: false
       matrix:
         rocm_version: ${{ fromJson(needs.check-changes.outputs.rocm_versions) }}
-    needs: [check-changes, call-gate]
+    needs: [check-changes, call-gate, runner-maintenance]
     if: |
       (always() && !cancelled() &&
       (
@@ -367,12 +376,18 @@ jobs:
         )
       ))
       && needs.call-gate.outputs.opted-in != 'false'
-    runs-on: ${{ format('linux-{0}-2gpu-sglang', inputs.runner_arch || 'mi300') }}
+    runs-on: ${{ contains(needs.runner-maintenance.outputs.maintenance_runners, format(',{0},', format('linux-{0}-2gpu-sglang', inputs.runner_arch || 'mi300'))) && 'ubuntu-latest' || format('linux-{0}-2gpu-sglang', inputs.runner_arch || 'mi300') }}
     steps:
       - name: Checkout code
         uses: actions/checkout@v4
         with:
           ref: ${{ inputs.pr_head_sha || inputs.ref || github.sha }}
+
+      - uses: ./.github/actions/amd-runner-maintenance
+        id: runner-maintenance
+        if: contains(needs.runner-maintenance.outputs.maintenance_runners, format(',{0},', format('linux-{0}-2gpu-sglang', inputs.runner_arch || 'mi300')))
+        with:
+          runner: ${{ format('linux-{0}-2gpu-sglang', inputs.runner_arch || 'mi300') }}
 
       - uses: ./.github/actions/setup-amd-ci
         with:
@@ -393,7 +408,7 @@ jobs:
       fail-fast: false
       matrix:
         rocm_version: ${{ fromJson(needs.check-changes.outputs.rocm_versions) }}
-    needs: [check-changes, call-gate]
+    needs: [check-changes, call-gate, runner-maintenance]
     if: |
       (always() && !cancelled() &&
       (
@@ -405,12 +420,18 @@ jobs:
         )
       ))
       && needs.call-gate.outputs.opted-in != 'false'
-    runs-on: ${{ format('linux-{0}-1gpu-sglang', inputs.runner_arch || 'mi300') }}
+    runs-on: ${{ contains(needs.runner-maintenance.outputs.maintenance_runners, format(',{0},', format('linux-{0}-1gpu-sglang', inputs.runner_arch || 'mi300'))) && 'ubuntu-latest' || format('linux-{0}-1gpu-sglang', inputs.runner_arch || 'mi300') }}
     steps:
       - name: Checkout code
         uses: actions/checkout@v4
         with:
           ref: ${{ inputs.pr_head_sha || inputs.ref || github.sha }}
+
+      - uses: ./.github/actions/amd-runner-maintenance
+        id: runner-maintenance
+        if: contains(needs.runner-maintenance.outputs.maintenance_runners, format(',{0},', format('linux-{0}-1gpu-sglang', inputs.runner_arch || 'mi300')))
+        with:
+          runner: ${{ format('linux-{0}-1gpu-sglang', inputs.runner_arch || 'mi300') }}
 
       - uses: ./.github/actions/setup-amd-ci
         with:
@@ -428,7 +449,7 @@ jobs:
       matrix:
         rocm_version: ${{ fromJson(needs.check-changes.outputs.rocm_versions) }}
         part: [0, 1, 2, 3]
-    needs: [check-changes, call-gate]
+    needs: [check-changes, call-gate, runner-maintenance]
     if: |
       (always() && !cancelled() &&
       (
@@ -440,12 +461,18 @@ jobs:
         )
       ))
       && needs.call-gate.outputs.opted-in != 'false'
-    runs-on: ${{ format('linux-{0}-1gpu-sglang', inputs.runner_arch || 'mi300') }}
+    runs-on: ${{ contains(needs.runner-maintenance.outputs.maintenance_runners, format(',{0},', format('linux-{0}-1gpu-sglang', inputs.runner_arch || 'mi300'))) && 'ubuntu-latest' || format('linux-{0}-1gpu-sglang', inputs.runner_arch || 'mi300') }}
     steps:
       - name: Checkout code
         uses: actions/checkout@v4
         with:
           ref: ${{ inputs.pr_head_sha || inputs.ref || github.sha }}
+
+      - uses: ./.github/actions/amd-runner-maintenance
+        id: runner-maintenance
+        if: contains(needs.runner-maintenance.outputs.maintenance_runners, format(',{0},', format('linux-{0}-1gpu-sglang', inputs.runner_arch || 'mi300')))
+        with:
+          runner: ${{ format('linux-{0}-1gpu-sglang', inputs.runner_arch || 'mi300') }}
 
       - uses: ./.github/actions/setup-amd-ci
         with:
@@ -462,7 +489,7 @@ jobs:
       fail-fast: false
       matrix:
         rocm_version: ${{ fromJson(needs.check-changes.outputs.rocm_versions) }}
-    needs: [check-changes, call-gate]
+    needs: [check-changes, call-gate, runner-maintenance]
     if: |
       (always() && !cancelled() &&
       (
@@ -474,12 +501,18 @@ jobs:
         )
       ))
       && needs.call-gate.outputs.opted-in != 'false'
-    runs-on: ${{ format('linux-{0}-1gpu-sglang', inputs.runner_arch || 'mi300') }}
+    runs-on: ${{ contains(needs.runner-maintenance.outputs.maintenance_runners, format(',{0},', format('linux-{0}-1gpu-sglang', inputs.runner_arch || 'mi300'))) && 'ubuntu-latest' || format('linux-{0}-1gpu-sglang', inputs.runner_arch || 'mi300') }}
     steps:
       - name: Checkout code
         uses: actions/checkout@v4
         with:
           ref: ${{ inputs.pr_head_sha || inputs.ref || github.sha }}
+
+      - uses: ./.github/actions/amd-runner-maintenance
+        id: runner-maintenance
+        if: contains(needs.runner-maintenance.outputs.maintenance_runners, format(',{0},', format('linux-{0}-1gpu-sglang', inputs.runner_arch || 'mi300')))
+        with:
+          runner: ${{ format('linux-{0}-1gpu-sglang', inputs.runner_arch || 'mi300') }}
 
       - uses: ./.github/actions/setup-amd-ci
         with:
@@ -520,7 +553,7 @@ jobs:
 
   base-b-test-1-gpu-small-amd:
     name: ${{ format('base-b-test-1-gpu-small-amd ({0}, linux-{1}-1gpu-sglang, {2})', matrix.rocm_version, inputs.runner_arch || 'mi300', matrix.part) }}
-    needs: [check-changes, wait-for-base-a-amd]
+    needs: [check-changes, wait-for-base-a-amd, runner-maintenance]
     if: |
       always() &&
       (
@@ -537,12 +570,18 @@ jobs:
       matrix:
         rocm_version: ${{ fromJson(needs.check-changes.outputs.rocm_versions) }}
         part: [0, 1, 2, 3, 4, 5, 6, 7]
-    runs-on: ${{ format('linux-{0}-1gpu-sglang', inputs.runner_arch || 'mi300') }}
+    runs-on: ${{ contains(needs.runner-maintenance.outputs.maintenance_runners, format(',{0},', format('linux-{0}-1gpu-sglang', inputs.runner_arch || 'mi300'))) && 'ubuntu-latest' || format('linux-{0}-1gpu-sglang', inputs.runner_arch || 'mi300') }}
     steps:
       - name: Checkout code
         uses: actions/checkout@v4
         with:
           ref: ${{ inputs.pr_head_sha || inputs.ref || github.sha }}
+
+      - uses: ./.github/actions/amd-runner-maintenance
+        id: runner-maintenance
+        if: contains(needs.runner-maintenance.outputs.maintenance_runners, format(',{0},', format('linux-{0}-1gpu-sglang', inputs.runner_arch || 'mi300')))
+        with:
+          runner: ${{ format('linux-{0}-1gpu-sglang', inputs.runner_arch || 'mi300') }}
 
       - uses: ./.github/actions/setup-amd-ci
         with:
@@ -565,7 +604,7 @@ jobs:
   # another workflow, and pr_head_sha dispatches stay on linux-mi35x-gpu-1.
   base-b-test-1-gpu-small-amd-mi35x:
     name: ${{ format('base-b-test-1-gpu-small-amd-mi35x ({0}, {1})', matrix.rocm_version, matrix.runner) }}
-    needs: [check-changes, call-gate, wait-for-base-b-amd]
+    needs: [check-changes, call-gate, wait-for-base-b-amd, runner-maintenance]
     if: |
       (always() &&
       (
@@ -582,7 +621,7 @@ jobs:
       matrix:
         rocm_version: ${{ fromJson(needs.check-changes.outputs.rocm_versions) }}
         runner: ${{ fromJson((github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && !inputs.pr_head_sha)) && endsWith(github.workflow_ref, '/.github/workflows/pr-test-amd.yml@refs/heads/main') && '["linux-sglang-mi35x-spur"]' || '["linux-mi35x-gpu-1"]') }}
-    runs-on: ${{matrix.runner}}
+    runs-on: ${{ contains(needs.runner-maintenance.outputs.maintenance_runners, format(',{0},', matrix.runner)) && 'ubuntu-latest' || matrix.runner }}
     steps:
       - name: Checkout code
         uses: actions/checkout@v4
@@ -590,6 +629,12 @@ jobs:
           ref: ${{ inputs.pr_head_sha || inputs.ref || github.sha }}
           # The Spur runners keep their work directory on shared storage.
           persist-credentials: ${{ matrix.runner != 'linux-sglang-mi35x-spur' }}
+
+      - uses: ./.github/actions/amd-runner-maintenance
+        id: runner-maintenance
+        if: contains(needs.runner-maintenance.outputs.maintenance_runners, format(',{0},', matrix.runner))
+        with:
+          runner: ${{ matrix.runner }}
 
       - uses: ./.github/actions/setup-amd-ci
         if: matrix.runner != 'linux-sglang-mi35x-spur'
@@ -618,7 +663,7 @@ jobs:
             -- ${{ needs.check-changes.outputs.continue_on_error == 'true' && '--continue-on-error' || '' }}
 
       - name: Cancel cluster jobs on failure/cancel
-        if: matrix.runner == 'linux-sglang-mi35x-spur' && (failure() || cancelled())
+        if: matrix.runner == 'linux-sglang-mi35x-spur' && (failure() || cancelled()) && steps.runner-maintenance.outcome != 'failure'
         continue-on-error: true
         run: |
           # Same prefix launch_amd_ci_mi35x.sh names its jobs with. %200j widens
@@ -632,7 +677,7 @@ jobs:
 
   base-b-test-1-gpu-large-amd:
     name: ${{ format('base-b-test-1-gpu-large-amd ({0}, linux-{1}-1gpu-sglang, {2})', matrix.rocm_version, inputs.runner_arch || 'mi300', matrix.part) }}
-    needs: [check-changes, wait-for-base-a-amd]
+    needs: [check-changes, wait-for-base-a-amd, runner-maintenance]
     if: |
       always() &&
       (
@@ -649,12 +694,18 @@ jobs:
       matrix:
         rocm_version: ${{ fromJson(needs.check-changes.outputs.rocm_versions) }}
         part: [0]
-    runs-on: ${{ format('linux-{0}-1gpu-sglang', inputs.runner_arch || 'mi300') }}
+    runs-on: ${{ contains(needs.runner-maintenance.outputs.maintenance_runners, format(',{0},', format('linux-{0}-1gpu-sglang', inputs.runner_arch || 'mi300'))) && 'ubuntu-latest' || format('linux-{0}-1gpu-sglang', inputs.runner_arch || 'mi300') }}
     steps:
       - name: Checkout code
         uses: actions/checkout@v4
         with:
           ref: ${{ inputs.pr_head_sha || inputs.ref || github.sha }}
+
+      - uses: ./.github/actions/amd-runner-maintenance
+        id: runner-maintenance
+        if: contains(needs.runner-maintenance.outputs.maintenance_runners, format(',{0},', format('linux-{0}-1gpu-sglang', inputs.runner_arch || 'mi300')))
+        with:
+          runner: ${{ format('linux-{0}-1gpu-sglang', inputs.runner_arch || 'mi300') }}
 
       - uses: ./.github/actions/setup-amd-ci
         with:
@@ -667,7 +718,7 @@ jobs:
 
   base-b-test-2-gpu-large-amd:
     name: ${{ format('base-b-test-2-gpu-large-amd ({0}, linux-{1}-2gpu-sglang, {2})', matrix.rocm_version, inputs.runner_arch || 'mi300', matrix.part) }}
-    needs: [check-changes, wait-for-base-a-amd]
+    needs: [check-changes, wait-for-base-a-amd, runner-maintenance]
     if: |
       always() &&
       (
@@ -684,12 +735,18 @@ jobs:
       matrix:
         rocm_version: ${{ fromJson(needs.check-changes.outputs.rocm_versions) }}
         part: [0]
-    runs-on: ${{ format('linux-{0}-2gpu-sglang', inputs.runner_arch || 'mi300') }}
+    runs-on: ${{ contains(needs.runner-maintenance.outputs.maintenance_runners, format(',{0},', format('linux-{0}-2gpu-sglang', inputs.runner_arch || 'mi300'))) && 'ubuntu-latest' || format('linux-{0}-2gpu-sglang', inputs.runner_arch || 'mi300') }}
     steps:
       - name: Checkout code
         uses: actions/checkout@v4
         with:
           ref: ${{ inputs.pr_head_sha || inputs.ref || github.sha }}
+
+      - uses: ./.github/actions/amd-runner-maintenance
+        id: runner-maintenance
+        if: contains(needs.runner-maintenance.outputs.maintenance_runners, format(',{0},', format('linux-{0}-2gpu-sglang', inputs.runner_arch || 'mi300')))
+        with:
+          runner: ${{ format('linux-{0}-2gpu-sglang', inputs.runner_arch || 'mi300') }}
 
       - uses: ./.github/actions/setup-amd-ci
         with:
@@ -702,7 +759,7 @@ jobs:
 
   multimodal-gen-test-1-gpu-amd:
     name: ${{ format('multimodal-gen-test-1-gpu-amd ({0}, linux-{1}-1gpu-sglang, {2})', matrix.rocm_version, inputs.runner_arch || 'mi300', matrix.part) }}
-    needs: [check-changes, call-gate]
+    needs: [check-changes, call-gate, runner-maintenance]
     if: |
       (always() && !cancelled() &&
       (
@@ -720,12 +777,18 @@ jobs:
       matrix:
         rocm_version: ${{ fromJson(needs.check-changes.outputs.rocm_versions) }}
         part: [0, 1, 2, 3]
-    runs-on: ${{ format('linux-{0}-1gpu-sglang', inputs.runner_arch || 'mi300') }}
+    runs-on: ${{ contains(needs.runner-maintenance.outputs.maintenance_runners, format(',{0},', format('linux-{0}-1gpu-sglang', inputs.runner_arch || 'mi300'))) && 'ubuntu-latest' || format('linux-{0}-1gpu-sglang', inputs.runner_arch || 'mi300') }}
     steps:
       - name: Checkout code
         uses: actions/checkout@v4
         with:
           ref: ${{ inputs.pr_head_sha || inputs.ref || github.sha }}
+
+      - uses: ./.github/actions/amd-runner-maintenance
+        id: runner-maintenance
+        if: contains(needs.runner-maintenance.outputs.maintenance_runners, format(',{0},', format('linux-{0}-1gpu-sglang', inputs.runner_arch || 'mi300')))
+        with:
+          runner: ${{ format('linux-{0}-1gpu-sglang', inputs.runner_arch || 'mi300') }}
 
       - name: Ensure VRAM is clear
         run: bash scripts/ci/amd/ensure_vram_clear.sh rocm
@@ -829,7 +892,7 @@ jobs:
       # Run after failed server tests too, so a regression cannot hide them.
       # Skips the CUDA-only ltx2_vae_channels_last memory-format assertion.
       - name: Run diffusion unit tests
-        if: success() || failure()
+        if: (success() || failure()) && steps.runner-maintenance.outcome != 'failure'
         timeout-minutes: 30
         run: |
           docker exec \
@@ -853,7 +916,7 @@ jobs:
 
   multimodal-gen-test-2-gpu-amd:
     name: ${{ format('multimodal-gen-test-2-gpu-amd ({0}, linux-{1}-2gpu-sglang, {2})', matrix.rocm_version, inputs.runner_arch || 'mi300', matrix.part) }}
-    needs: [check-changes, call-gate]
+    needs: [check-changes, call-gate, runner-maintenance]
     if: |
       (always() && !cancelled() &&
       (
@@ -876,12 +939,18 @@ jobs:
         # 180 min step timeout, and halve the ~2h per-job container pull plus
         # dependency install.
         part: [0, 1]
-    runs-on: ${{ format('linux-{0}-2gpu-sglang', inputs.runner_arch || 'mi300') }}
+    runs-on: ${{ contains(needs.runner-maintenance.outputs.maintenance_runners, format(',{0},', format('linux-{0}-2gpu-sglang', inputs.runner_arch || 'mi300'))) && 'ubuntu-latest' || format('linux-{0}-2gpu-sglang', inputs.runner_arch || 'mi300') }}
     steps:
       - name: Checkout code
         uses: actions/checkout@v4
         with:
           ref: ${{ inputs.pr_head_sha || inputs.ref || github.sha }}
+
+      - uses: ./.github/actions/amd-runner-maintenance
+        id: runner-maintenance
+        if: contains(needs.runner-maintenance.outputs.maintenance_runners, format(',{0},', format('linux-{0}-2gpu-sglang', inputs.runner_arch || 'mi300')))
+        with:
+          runner: ${{ format('linux-{0}-2gpu-sglang', inputs.runner_arch || 'mi300') }}
 
       - name: Ensure VRAM is clear
         run: bash scripts/ci/amd/ensure_vram_clear.sh rocm
@@ -1030,7 +1099,7 @@ jobs:
 
   base-c-test-4-gpu-amd:
     name: ${{ format('base-c-test-4-gpu-amd ({0}, linux-{1}-4gpu-sglang, {2})', matrix.rocm_version, inputs.runner_arch || 'mi300', matrix.part) }}
-    needs: [check-changes, call-gate, wait-for-base-b-amd]
+    needs: [check-changes, call-gate, wait-for-base-b-amd, runner-maintenance]
     if: |
       (always() &&
       (
@@ -1047,12 +1116,18 @@ jobs:
       matrix:
         rocm_version: ${{ fromJson(needs.check-changes.outputs.rocm_versions) }}
         part: [0]
-    runs-on: ${{ format('linux-{0}-4gpu-sglang', inputs.runner_arch || 'mi300') }}
+    runs-on: ${{ contains(needs.runner-maintenance.outputs.maintenance_runners, format(',{0},', format('linux-{0}-4gpu-sglang', inputs.runner_arch || 'mi300'))) && 'ubuntu-latest' || format('linux-{0}-4gpu-sglang', inputs.runner_arch || 'mi300') }}
     steps:
       - name: Checkout code
         uses: actions/checkout@v4
         with:
           ref: ${{ inputs.pr_head_sha || inputs.ref || github.sha }}
+
+      - uses: ./.github/actions/amd-runner-maintenance
+        id: runner-maintenance
+        if: contains(needs.runner-maintenance.outputs.maintenance_runners, format(',{0},', format('linux-{0}-4gpu-sglang', inputs.runner_arch || 'mi300')))
+        with:
+          runner: ${{ format('linux-{0}-4gpu-sglang', inputs.runner_arch || 'mi300') }}
 
       - uses: ./.github/actions/setup-amd-ci
         with:
@@ -1081,7 +1156,7 @@ jobs:
 
   base-c-test-large-8-gpu-amd:
     name: ${{ format('base-c-test-large-8-gpu-amd ({0}, linux-{1}-8gpu-sglang, {2})', matrix.rocm_version, inputs.runner_arch || 'mi300', matrix.part) }}
-    needs: [check-changes, call-gate, wait-for-base-b-amd]
+    needs: [check-changes, call-gate, wait-for-base-b-amd, runner-maintenance]
     if: |
       (always() &&
       (
@@ -1102,12 +1177,18 @@ jobs:
         # One job: since the large-model tests moved to nightly (#46708) this
         # suite is ~7 min of 8-GPU all-reduce/all-gather tests.
         part: [0]
-    runs-on: ${{ format('linux-{0}-8gpu-sglang', inputs.runner_arch || 'mi300') }}
+    runs-on: ${{ contains(needs.runner-maintenance.outputs.maintenance_runners, format(',{0},', format('linux-{0}-8gpu-sglang', inputs.runner_arch || 'mi300'))) && 'ubuntu-latest' || format('linux-{0}-8gpu-sglang', inputs.runner_arch || 'mi300') }}
     steps:
       - name: Checkout code
         uses: actions/checkout@v4
         with:
           ref: ${{ inputs.pr_head_sha || inputs.ref || github.sha }}
+
+      - uses: ./.github/actions/amd-runner-maintenance
+        id: runner-maintenance
+        if: contains(needs.runner-maintenance.outputs.maintenance_runners, format(',{0},', format('linux-{0}-8gpu-sglang', inputs.runner_arch || 'mi300')))
+        with:
+          runner: ${{ format('linux-{0}-8gpu-sglang', inputs.runner_arch || 'mi300') }}
 
       - uses: ./.github/actions/setup-amd-ci
         with:
@@ -1131,7 +1212,7 @@ jobs:
   # workflow, and pr_head_sha dispatches stay on linux-mi35x-gpu-8.
   base-c-test-large-8-gpu-amd-mi35x:
     name: ${{ format('base-c-test-large-8-gpu-amd-mi35x ({0}, {1}, {2})', matrix.rocm_version, matrix.runner, matrix.part) }}
-    needs: [check-changes, call-gate, wait-for-base-b-amd]
+    needs: [check-changes, call-gate, wait-for-base-b-amd, runner-maintenance]
     if: |
       (always() &&
       (
@@ -1149,7 +1230,7 @@ jobs:
         rocm_version: ${{ fromJson(needs.check-changes.outputs.rocm_versions) }}
         runner: ${{ fromJson((github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && !inputs.pr_head_sha)) && endsWith(github.workflow_ref, '/.github/workflows/pr-test-amd.yml@refs/heads/main') && '["linux-sglang-mi35x-spur"]' || '["linux-mi35x-gpu-8"]') }}
         part: [0]
-    runs-on: ${{matrix.runner}}
+    runs-on: ${{ contains(needs.runner-maintenance.outputs.maintenance_runners, format(',{0},', matrix.runner)) && 'ubuntu-latest' || matrix.runner }}
     steps:
       - name: Checkout code
         uses: actions/checkout@v4
@@ -1157,6 +1238,12 @@ jobs:
           ref: ${{ inputs.pr_head_sha || inputs.ref || github.sha }}
           # The Spur runners keep their work directory on shared storage.
           persist-credentials: ${{ matrix.runner != 'linux-sglang-mi35x-spur' }}
+
+      - uses: ./.github/actions/amd-runner-maintenance
+        id: runner-maintenance
+        if: contains(needs.runner-maintenance.outputs.maintenance_runners, format(',{0},', matrix.runner))
+        with:
+          runner: ${{ matrix.runner }}
 
       - uses: ./.github/actions/setup-amd-ci
         if: matrix.runner != 'linux-sglang-mi35x-spur'
@@ -1187,7 +1274,7 @@ jobs:
             ${{ needs.check-changes.outputs.continue_on_error == 'true' && '--continue-on-error' || '' }}
 
       - name: Cancel cluster jobs on failure/cancel
-        if: matrix.runner == 'linux-sglang-mi35x-spur' && (failure() || cancelled())
+        if: matrix.runner == 'linux-sglang-mi35x-spur' && (failure() || cancelled()) && steps.runner-maintenance.outcome != 'failure'
         continue-on-error: true
         run: |
           # Same prefix launch_amd_ci_mi35x.sh names its jobs with. %200j widens
@@ -1202,7 +1289,7 @@ jobs:
   # =============================================== Disaggregation ====================================================
   base-b-disaggregation-test-large-8-gpu-amd-mi35x:
     name: ${{ format('base-b-disaggregation-test-large-8-gpu-amd-mi35x ({0}, {1})', matrix.rocm_version, matrix.runner) }}
-    needs: [check-changes, wait-for-base-a-amd]
+    needs: [check-changes, wait-for-base-a-amd, runner-maintenance]
     if: |
       always() &&
       (
@@ -1219,13 +1306,19 @@ jobs:
         rocm_version: ${{ fromJson(needs.check-changes.outputs.rocm_versions) }}
         runner: [linux-mi35x-gpu-8.fabric]
 
-    runs-on: ${{matrix.runner}}
+    runs-on: ${{ contains(needs.runner-maintenance.outputs.maintenance_runners, format(',{0},', matrix.runner)) && 'ubuntu-latest' || matrix.runner }}
 
     steps:
       - name: Checkout code
         uses: actions/checkout@v4
         with:
           ref: ${{ inputs.pr_head_sha || inputs.ref || github.sha }}
+
+      - uses: ./.github/actions/amd-runner-maintenance
+        id: runner-maintenance
+        if: contains(needs.runner-maintenance.outputs.maintenance_runners, format(',{0},', matrix.runner))
+        with:
+          runner: ${{ matrix.runner }}
 
       # Cache-only: no sgl-router-build here. amd_ci_exec.sh maps the path into the container.
       # Credentialed job: build from source; the cache may hold a pull_request_target run's files.
@@ -1354,6 +1447,7 @@ jobs:
       [
         call-gate,
         check-changes,
+        runner-maintenance,
 
         base-a-sgl-kernel-unit-test-amd,
         base-a-sgl-kernel-unit-test-2-gpu-amd,
