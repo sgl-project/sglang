@@ -378,6 +378,7 @@ class DispatcherOutputDtype(Enum):
     - BF16: dispatch hidden states in bf16
     - FP8: dispatch hidden states in fp8
     - INT8: dispatch hidden states in int8
+    - UINT8: dispatch hidden states in uint8 (mxfp4, SAIL only)
     - NVFP4: dispatch hidden states in nvfp4
     - MXFP4: dispatch hidden states in mxfp4 (fp4_e2m1 + e8m0 block scale)
     - MXFP8: dispatch hidden states in mxfp8 (fp8_e4m3 + e8m0 block scale)
@@ -386,6 +387,7 @@ class DispatcherOutputDtype(Enum):
     BF16 = "bf16"
     FP8 = "fp8"
     INT8 = "int8"
+    UINT8 = "uint8"
     NVFP4 = "nvfp4"
     MXFP4 = "mxfp4"
     MXFP8 = "mxfp8"
@@ -772,8 +774,14 @@ def is_deepep_class_backend() -> bool:
 
 
 def uses_per_rank_fused_shared_slots() -> bool:
-    """Check whether fused shared experts use per-rank physical slots."""
-    return is_deepep_class_backend() or get_moe_a2a_backend().is_megamoe()
+    """Check whether fused shared experts use per-rank physical slots.
+
+    ascend_fuseep is deliberately absent: its fused dispatch (forward_fuseep ->
+    aclnnFusedDeepMoe) has no per-rank shared-slot layout, so it must not be
+    sized like DeepEP-family expert blocks.
+    """
+    b = get_moe_a2a_backend()
+    return is_deepep_class_backend() or b.is_megamoe() or b.is_ascend_ops()
 
 
 def has_per_rank_fused_shared_slots(num_shared: int) -> bool:
