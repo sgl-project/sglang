@@ -239,7 +239,7 @@ class TestHostKVCache(CustomTestCase):
             managers.append(
                 SimpleNamespace(
                     offload_tags={GPU_MEMORY_TYPE_KV_CACHE},
-                    memory_saver_adapter=unittest.mock.Mock(),
+                    memory_saver_adapter=unittest.mock.Mock(enabled=False),
                     scheduler=SimpleNamespace(
                         tree_cache=cache, disaggregation_mode=None
                     ),
