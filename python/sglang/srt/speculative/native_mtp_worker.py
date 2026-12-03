@@ -12,6 +12,8 @@ from sglang.srt.model_executor.forward_batch_info import ForwardBatch
 from sglang.srt.model_executor.forward_context import (
     ForwardContext,
     forward_context,
+    get_forward_context,
+    has_forward_context,
 )
 from sglang.srt.model_executor.model_runner import ModelRunner, ModelRunnerOutput
 from sglang.srt.model_executor.model_runner_components.attention_backend_setup import (
@@ -127,10 +129,17 @@ class NativeMTPModelRunner(ModelRunner):
 
     def forward(self, forward_batch: ForwardBatch) -> ModelRunnerOutput:
         self.forward_pass_id += 1
-        attn_backend = self.attn_backend or self.draft_attn_backend
+        ctx = (
+            get_forward_context()
+            if has_forward_context()
+            else ForwardContext(
+                attn_backend=self.attn_backend or self.draft_attn_backend
+            )
+        )
+        attn_backend = ctx.attn_backend
         if attn_backend is None:
             raise RuntimeError("Native MTP attention backend is not initialized.")
-        with forward_context(ForwardContext(attn_backend=attn_backend)):
+        with forward_context(ctx, forward_batch=forward_batch):
             ModelRunner._prepare_eager_forward_batch(self, forward_batch)
             if forward_batch.needs_forward_metadata_init():
                 if hasattr(self.model, "prepare_forward_batch"):

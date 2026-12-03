@@ -3,6 +3,7 @@
 import argparse
 import json
 import unittest
+from contextlib import nullcontext
 from types import SimpleNamespace
 from unittest.mock import patch
 
@@ -12,6 +13,12 @@ from sglang.srt.arg_groups.overrides import resolution_result
 from sglang.srt.configs.qwen3_next import Qwen3NextConfig
 from sglang.srt.distributed import parallel_state
 from sglang.srt.distributed.parallel_state import GroupCoordinator
+from sglang.srt.model_executor.forward_context import (
+    ForwardContext,
+    forward_context,
+    get_forward_context,
+    has_forward_context,
+)
 from sglang.srt.runtime_context import get_model, get_parallel, get_spec
 from sglang.srt.server_args import ServerArgs
 from sglang.srt.speculative.eagle_worker_v2 import EAGLEWorkerV2
@@ -189,6 +196,76 @@ class TestNativeMTPInitialization(CustomTestCase):
                 )
                 self.assertIsNone(worker._draft_worker)
                 self.assertIsNone(worker.draft_parallel_layout)
+
+
+class TestNativeMTPForwardContext(CustomTestCase):
+    def test_draft_forward_preserves_step_backend_and_batch_bindings(self):
+        """Draft decode must use its step's pre-planned KV metadata."""
+
+        class Backend:
+            def __init__(self, planned):
+                self.planned = planned
+
+            def init_forward_metadata(self, batch):
+                self.planned = True
+
+        class Model:
+            def __call__(self, *args, **kwargs):
+                ctx = get_forward_context()
+                return (
+                    ctx.attn_backend,
+                    ctx.attn_backend.planned,
+                    ctx.moe_num_token_non_padded()
+                    if ctx.moe_num_token_non_padded
+                    else None,
+                    ctx.moe_dp_real_rows() if ctx.moe_dp_real_rows else None,
+                )
+
+        runner = NativeMTPModelRunner.__new__(NativeMTPModelRunner)
+        runner._target_runner = SimpleNamespace()
+        runner.forward_pass_id = 0
+        runner.model = Model()
+        runner.attn_backend = Backend(planned=False)
+        runner.draft_attn_backend = None
+        batch = SimpleNamespace(
+            input_ids=object(),
+            positions=object(),
+            input_embeds=None,
+            global_num_tokens_cpu=None,
+            moe_num_token_non_padded=lambda: 7,
+            moe_dp_real_rows=lambda: 5,
+        )
+
+        for use_step_backend, metadata_ready in (
+            (True, True),
+            (True, False),
+            (False, False),
+        ):
+            with self.subTest(step=use_step_backend, metadata_ready=metadata_ready):
+                step_backend = Backend(planned=metadata_ready)
+                expected_backend = (
+                    step_backend if use_step_backend else runner.attn_backend
+                )
+                runner.attn_backend.planned = False
+                batch.needs_forward_metadata_init = lambda: not metadata_ready
+                ctx = (
+                    forward_context(ForwardContext(attn_backend=step_backend))
+                    if use_step_backend
+                    else nullcontext()
+                )
+                with (
+                    patch(
+                        "sglang.srt.model_executor.model_runner.ModelRunner._prepare_eager_forward_batch"
+                    ),
+                    ctx,
+                ):
+                    result = runner.forward(batch)
+                    self.assertEqual(
+                        result.logits_output, (expected_backend, True, 7, 5)
+                    )
+                    if use_step_backend:
+                        self.assertIs(get_forward_context().attn_backend, step_backend)
+                self.assertFalse(has_forward_context())
 
 
 if __name__ == "__main__":
