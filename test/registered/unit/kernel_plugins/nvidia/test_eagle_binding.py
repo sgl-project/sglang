@@ -848,26 +848,6 @@ class TestEagleEntries(CustomTestCase):
         )  # SGLang's stock sampler there
 
 
-class TestSpeculativeRuntimeContract(CustomTestCase):
-    def test_strategy_passes_the_local_policy_to_runtime(self):
-        output = spec.PostVerifyOutput(
-            token_ids=torch.tensor([1]),
-            accepted_lengths=torch.tensor([1]),
-            accepted_indices=torch.tensor([0]),
-        )
-        local_keys = lambda view: view.values.argmax(-1)
-        calls = []
-
-        def run(io, policy):
-            calls.append((io, policy))
-            return output
-
-        io = object()
-        strategy = spec.PostVerifyStrategy(run=run, local_keys=local_keys)
-        self.assertIs(strategy(io), output)
-        self.assertEqual(calls, [(io, local_keys)])
-
-
 def _defaults() -> spec.SpeculativeRuntimeHooks:
     return speculative_runtime.default_speculative_runtime_hooks()
 
@@ -905,19 +885,14 @@ class TestSpeculativeRuntimeHooks(CustomTestCase):
                 selected = runtime.bind_speculative_runtime_hooks(model, defaults)
             self.assertIs(selected, defaults)
 
-    def test_factory_wraps_defaults_and_changes_only_local_keys(self):
+    def test_factory_replaces_the_local_keys(self):
         defaults = _defaults()
         custom_keys = lambda view: torch.zeros(
             view.values.shape[0], dtype=torch.int64, device=view.values.device
         )
 
         def factory(stock):
-            return spec.SpeculativeRuntimeHooks(
-                post_verify=spec.PostVerifyStrategy(
-                    run=stock.post_verify.run,
-                    local_keys=custom_keys,
-                )
-            )
+            return spec.SpeculativeRuntimeHooks(local_keys=custom_keys)
 
         model = _model(speculative_runtime_hooks=factory)
         with (
@@ -925,60 +900,7 @@ class TestSpeculativeRuntimeHooks(CustomTestCase):
             patch.object(runtime, "_gather_tp", return_value=[True]),
         ):
             selected = runtime.bind_speculative_runtime_hooks(model, defaults)
-        self.assertIs(selected.post_verify.run, defaults.post_verify.run)
-        self.assertIs(selected.post_verify.local_keys, custom_keys)
-
-    def test_default_post_verify_uses_the_stock_signature(self):
-        io = SimpleNamespace(
-            device=torch.device("cpu"),
-            is_idle=False,
-            seq_lens=torch.tensor([3]),
-            sampling_info=SimpleNamespace(),
-            req_pool_indices=torch.tensor([0]),
-            return_logprob=False,
-            verify_tree=object(),
-            logits=object(),
-            grammar_mask=None,
-            sparse_target_max_top_k=None,
-            watermark=None,
-            watermark_full_mask=True,
-            simulated_accept_length=None,
-            simulated_accept_length_rng=None,
-            sparse_bonus_argmax=False,
-        )
-        expected = (
-            torch.tensor([1]),
-            torch.tensor([0]),
-            torch.tensor([0]),
-        )
-        with (
-            patch(
-                "sglang.srt.speculative.eagle_utils.LOCAL_KEYS_SUPPORTED",
-                False,
-                create=True,
-            ),
-            patch(
-                "sglang.srt.speculative.eagle_utils.eagle_sample",
-                return_value=expected,
-            ) as sample,
-        ):
-            output = speculative_runtime.default_post_verify(io, lambda view: None)
-        self.assertEqual(
-            sample.call_args.kwargs,
-            {
-                "uno_target_max_top_k": None,
-                "watermark": None,
-                "simulated_acc_len": None,
-                "simulated_acc_len_rng": None,
-                "sparse_bonus_argmax": False,
-            },
-        )
-        self.assertTrue(torch.equal(output.token_ids, expected[0]))
-        batch = sample.call_args.args[1]
-        self.assertIsInstance(batch, speculative_runtime.StockVerifyBatch)
-        self.assertIs(batch.forward_mode, ForwardMode.TARGET_VERIFY)
-        self.assertIs(batch.sampling_info, io.sampling_info)
-        self.assertIs(batch.req_pool_indices, io.req_pool_indices)
+        self.assertIs(selected.local_keys, custom_keys)
 
 
 class TestSpecRelayBypass(CustomTestCase):
@@ -1019,11 +941,11 @@ class TestSpecRelayBypass(CustomTestCase):
             spec_info=draft_input,
             prefill_input_ids_cpu=None,
             input_ids=torch.tensor([0]),
-            enable_overlap=True,
             spec_algorithm=SimpleNamespace(is_none=lambda: False),
         )
 
-        overlap_utils.resolve_forward_inputs(batch, future_map)
+        with get_context().override_server_args(disable_overlap_schedule=False):
+            overlap_utils.resolve_forward_inputs(batch, future_map)
 
         future_map._stash.assert_not_called()
         self.assertIsNone(future_map._deferred_relay)
@@ -1045,10 +967,11 @@ class TestSpecRelayBypass(CustomTestCase):
             spec_info=other,
             prefill_input_ids_cpu=None,
             input_ids=torch.tensor([0]),
-            enable_overlap=False,
+            spec_algorithm=SimpleNamespace(is_none=lambda: False),
         )
 
-        overlap_utils.resolve_forward_inputs(batch, future_map)
+        with get_context().override_server_args(disable_overlap_schedule=True):
+            overlap_utils.resolve_forward_inputs(batch, future_map)
 
         future_map._stash.assert_called_once_with(indices, payload)
         self.assertIsNone(future_map._deferred_relay)

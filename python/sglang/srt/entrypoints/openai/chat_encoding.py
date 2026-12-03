@@ -37,6 +37,8 @@ def resolve_chat_encoding_spec(
     if tool_call_parser == "kimi_k3":
         return "kimi_k3"
 
+    from sglang.srt.configs.inkling2 import INKLING2_ARCHS
+
     architectures = hf_config.architectures
     arch = architectures[0] if architectures else ""
 
@@ -50,10 +52,17 @@ def resolve_chat_encoding_spec(
     # Inkling has no Jinja chat_template and uses a tiktoken base + a special-token
     # overlay + negative MM placeholders, so it can't go through apply_chat_template;
     # render input_ids directly via the Inkling renderer (serving_chat._encode_messages).
-    if "Inkling2ForConditionalGeneration" in arch:
+    if arch in INKLING2_ARCHS:
         return "inkling2"
     if "InklingForConditionalGeneration" in arch:
         return "inkling"
+
+    # ERNIE 5.5's ErnieChatTokenizer renders chat in Python (render_chat), not
+    # from a Jinja string; any other tokenizer for it keeps the default path.
+    if ("Ernie5_5" in arch or hf_config.model_type == "ernie5_5_moe") and hasattr(
+        type(tokenizer), "render_chat"
+    ):
+        return "ernie5_5"
 
     has_chat_template = tokenizer is not None and tokenizer.chat_template is not None
     if "DeepseekV3" in arch and not has_chat_template:
@@ -63,8 +72,8 @@ def resolve_chat_encoding_spec(
 
 def spec_supports_inline_system(spec: Optional[str]) -> bool:
     """Native encoders verified to render mid-conversation system messages in place."""
-    # K3's tokenizer renders in Python, so there is no Jinja source to probe.
-    return spec == "kimi_k3"
+    # K3's and ERNIE's tokenizers render in Python: no Jinja source to probe.
+    return spec in ("kimi_k3", "ernie5_5")
 
 
 def spec_owns_reasoning_history(spec: Optional[str]) -> bool:
@@ -131,6 +140,17 @@ def encode_simple_chat(
             messages, thinking_mode=thinking_mode
         )
         return tokenizer.encode(real_input)
+
+    if spec == "ernie5_5":
+        # Thinking follows the template default unless requested, as when served.
+        thinking = {"enable_thinking": True} if thinking_mode == "thinking" else {}
+        return tokenizer.apply_chat_template(
+            messages,
+            add_generation_prompt=True,
+            tokenize=True,
+            return_dict=False,
+            **thinking,
+        )
 
     if getattr(tokenizer, "chat_template", None) is None:
         raise ValueError(
