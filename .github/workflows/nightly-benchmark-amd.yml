@@ -689,9 +689,8 @@ jobs:
   # configs, every day. One matrix entry per model; fixed-length-bench-amd.yml
   # runs it, one config at one concurrency per job, from the model's blocks of
   # test/registered/amd/perf/mi35x/fixed_length_bench_mi35x.yaml. Adding a model
-  # is a block there and its name in the list here. The models run side by
-  # side, each one job at a time, so the bench takes one node per model and
-  # the AgentX curves keep the rest of the partition.
+  # is a block there and its name in the list here. Its jobs share the four
+  # perf-bench runners with the AgentX points, each taking one as it frees up.
   # ============================================================================
   fixed-length-bench-mi35x:
     name: ${{ matrix.model }}-fixed-length-bench-mi35x

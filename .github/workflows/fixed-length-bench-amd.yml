@@ -73,10 +73,6 @@ jobs:
     needs: plan
     strategy:
       fail-fast: false
-      # One node per model: the caller runs the models side by side, and the
-      # AgentX curves of the same run keep the rest of the partition. A job
-      # waiting for its turn waits in the GitHub queue, outside its step timeout.
-      max-parallel: 1
       matrix:
         include: ${{ fromJson(needs.plan.outputs.jobs) }}
     runs-on: linux-sglang-mi35x-perf-bench
