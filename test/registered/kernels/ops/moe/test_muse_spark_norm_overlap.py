@@ -98,7 +98,12 @@ def serialized(layer, x):
         None, logits, layer.top_k, True, want_packed=True
     )
     if layer.pre_expert_norm is not None:
-        projected = layer.pre_expert_norm(projected)
+        if muse_spark._hopper_kernels_enabled():
+            projected = muse_spark._pre_expert_rms_norm(
+                layer.pre_expert_norm, projected
+            )
+        else:
+            projected = layer.pre_expert_norm(projected)
     return layer.experts(
         projected, scores, ids, layer.experts.post_expert_norm, packed_topk_ids=packed
     )

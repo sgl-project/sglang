@@ -11,7 +11,9 @@ of a loaded model. CUDA tests skip on CPU-only machines.
 
 import ast
 import contextlib
+import itertools
 import unittest
+from functools import partial
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -33,7 +35,7 @@ def load_methods(scope, source=SOURCE):
         n
         for n in cls.body
         if isinstance(n, ast.FunctionDef)
-        and n.name in ("_forward_experts", "_forward_sp_experts")
+        and n.name in ("_forward_experts", "_forward_sp_experts", "_run_local_experts")
     ]
     module = ast.Module(
         body=[*ast.parse("from __future__ import annotations").body, *methods],
@@ -53,6 +55,7 @@ class Fixture:
         projection=True,
         norm=True,
         split=False,
+        hopper=False,
         hidden=32,
         expert_hidden=32,
         num_experts=8,
@@ -73,7 +76,11 @@ class Fixture:
                 _is_cpu=device == "cpu",
                 get_forward=lambda: self.forward,
                 _use_split_bf16_router=lambda _: split,
+                _hopper_kernels_enabled=lambda: hopper,
+                is_cuda=lambda: torch.cuda.is_available(),
+                _pre_expert_rms_norm=self.hopper_norm,
                 muse_workspace=lambda: None,
+                glue=SimpleNamespace(sliced_prefill_projection=lambda x, w: None),
                 bf16_gemm_dispatch=lambda x, w, _: self.project(x),
                 get_global_experts_capturer=lambda: None,
             ),
@@ -88,6 +95,8 @@ class Fixture:
             tp_size=1,
             top_k=top_k,
             expert_hidden_size=expert_hidden,
+            sp_gathers=False,
+            sp_buffers=None,
             pre_expert_proj=SimpleNamespace(weight=self.weight) if projection else None,
             pre_expert_norm=self.norm if norm else None,
             _side_stream=lambda: self.side,
@@ -96,6 +105,10 @@ class Fixture:
         if device == "cpu" and projection:
             self.model.pre_expert_proj = lambda x: (self.project(x), None)
         self.model._forward_sp_experts = self.sp_experts
+        if "_run_local_experts" in self.scope:
+            self.model._run_local_experts = partial(
+                self.scope["_run_local_experts"], self.model
+            )
 
     def project(self, x):
         self.events.append("project")
@@ -104,6 +117,10 @@ class Fixture:
     def norm(self, x):
         self.events.append("norm")
         return F.rms_norm(x, (x.shape[-1],))
+
+    def hopper_norm(self, norm, x):
+        self.events.append("hopper_norm")
+        return norm(x)
 
     class Gate:
         def __init__(self, fixture):
@@ -187,12 +204,22 @@ class Stream:
 
 class TestHostSchedule(unittest.TestCase):
     def test_fork_norm_join_and_lifetime(self):
-        for sp in (False, True):
-            for nvfp4 in (False, True):
-                for capture in (False, True):
-                    with self.subTest(sp=sp, nvfp4=nvfp4, capture=capture):
-                        f = Fixture(sp=sp, nvfp4=nvfp4, projection=False)
+        for sp, capture, projection in itertools.product((False, True), repeat=3):
+            for nvfp4, marlin in ((False, False), (True, False), (True, True)):
+                for hopper in (False, True):
+                    with self.subTest(
+                        sp=sp,
+                        nvfp4=nvfp4,
+                        marlin=marlin,
+                        hopper=hopper,
+                        capture=capture,
+                        projection=projection,
+                    ):
+                        f = Fixture(sp=sp, nvfp4=nvfp4, projection=False, hopper=hopper)
                         f.scope["_is_cpu"] = False
+                        f.model.experts.use_marlin = marlin
+                        if projection:
+                            f.model.pre_expert_proj = SimpleNamespace(weight=f.weight)
                         main, side = Stream("main", f.events), Stream("side", f.events)
                         f.side = side
                         with (
@@ -228,7 +255,19 @@ class TestHostSchedule(unittest.TestCase):
                         self.assertLess(
                             f.events.index("main waits side"), f.events.index("experts")
                         )
-                        if not sp:
+                        hopper_norm = hopper and not sp and (not nvfp4 or marlin)
+                        self.assertEqual(
+                            f.events.count("hopper_norm"), int(hopper_norm)
+                        )
+                        if hopper_norm:
+                            self.assertLess(
+                                f.events.index("hopper_norm"), f.events.index("gate")
+                            )
+                        if not sp and not nvfp4 and not hopper:
+                            self.assertLess(
+                                f.events.index("route"), f.events.index("norm")
+                            )
+                        if not sp and (not marlin or hopper):
                             self.assertLess(
                                 f.events.index("norm"),
                                 f.events.index("main waits side"),
