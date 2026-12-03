@@ -40,7 +40,7 @@ _FAMILIES = {
     ("EAGLE", False): _BOTH,
     ("EAGLE3", False): _BOTH,
     ("FROZEN_KV_MTP", False): _BOTH,
-    ("EAGLE", True): _BOTH,
+    ("EAGLE", True): (speculative_moe_backend_context,),
     ("STANDALONE", False): _BOTH,
     ("DFLASH", False): (),
     ("DSPARK", False): (),

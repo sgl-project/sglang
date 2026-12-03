@@ -14,7 +14,6 @@
 
 from __future__ import annotations
 
-import contextlib
 import logging
 import time
 from dataclasses import replace
@@ -31,7 +30,6 @@ from sglang.srt.layers.attention.qsa.config import parse_qsa_profile
 from sglang.srt.layers.dp_attention import require_gathered_buffer
 from sglang.srt.layers.moe.utils import (
     draft_model_build_scope,
-    speculative_moe_a2a_backend_context,
     speculative_moe_backend_context,
 )
 from sglang.srt.managers.schedule_batch import ScheduleBatch
@@ -116,14 +114,6 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 
-@contextlib.contextmanager
-def _draft_moe_backends():
-    """The draft's MoE runner and all-to-all backend, for draft work the
-    worker runs eagerly (the draft was built and captured with them)."""
-    with speculative_moe_backend_context(), speculative_moe_a2a_backend_context():
-        yield
-
-
 class MultiLayerEagleDraftWorker(EagleDraftWorkerBase):
     last_draft_extend_staged: bool = False
 
@@ -172,13 +162,13 @@ class MultiLayerEagleDraftWorker(EagleDraftWorkerBase):
             DraftParallelSpec(tp_execution=DraftTPExecution.TARGET_LAYOUT)
         )
 
-        # Load draft model weights only, with the draft's MoE runner and
-        # all-to-all backend: every later draft phase runs with them too.
+        # Load draft model weights only, with the draft's MoE runner: every
+        # later draft phase runs with it too. The draft keeps the target's
+        # all-to-all backend.
         with (
             draft_tp_context(self.parallel_layout),
             draft_pp_context(),
             speculative_moe_backend_context(),
-            speculative_moe_a2a_backend_context(),
             draft_model_build_scope(),
         ):
             self.draft_worker = TpModelWorker(
@@ -239,7 +229,6 @@ class MultiLayerEagleDraftWorker(EagleDraftWorkerBase):
             draft_pp_context(),
             draft_tp_context(self.parallel_layout),
             speculative_moe_backend_context(),
-            speculative_moe_a2a_backend_context(),
         ):
             super().init_attention_backends()
 
@@ -248,7 +237,6 @@ class MultiLayerEagleDraftWorker(EagleDraftWorkerBase):
             draft_pp_context(),
             draft_tp_context(self.parallel_layout),
             speculative_moe_backend_context(),
-            speculative_moe_a2a_backend_context(),
         ):
             super().init_cuda_graphs()
 
@@ -1195,7 +1183,7 @@ class MultiLayerEagleWorkerV2(BaseSpecWorker):
 
             # Chain-style MTP needs FULL to get all-token hidden states;
             # non-chain only needs LAST (the target model's hidden states).
-            with _draft_moe_backends():
+            with speculative_moe_backend_context():
                 batch_output.next_draft_input = (
                     self.draft_worker._draft_extend_for_prefill(
                         batch,
@@ -1222,7 +1210,7 @@ class MultiLayerEagleWorkerV2(BaseSpecWorker):
                     topk=self.topk * self.speculative_num_steps,
                     capture_hidden_mode=capture_mode,
                 )
-            with _draft_moe_backends():
+            with speculative_moe_backend_context():
                 verify_input: EagleVerifyInput = self.draft_worker.draft(batch)
                 assert verify_input.is_verify_input()
                 batch.spec_info = verify_input
@@ -1231,7 +1219,7 @@ class MultiLayerEagleWorkerV2(BaseSpecWorker):
             # Publish before draft_extend so the fence is at verify-end.
             if on_publish is not None:
                 on_publish(batch_output.new_seq_lens)
-            with _draft_moe_backends():
+            with speculative_moe_backend_context():
                 self.draft_worker._draft_extend_for_decode(
                     batch,
                     batch_output,

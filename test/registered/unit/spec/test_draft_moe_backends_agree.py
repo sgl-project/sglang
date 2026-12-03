@@ -1,5 +1,7 @@
-"""A STANDALONE or multi-layer EAGLE draft is built with the MoE runner and
-all-to-all backend that its draft work then runs with."""
+"""A STANDALONE or multi-layer EAGLE draft is built with the MoE choices its
+draft work then runs with: a STANDALONE draft with its own runner and
+all-to-all backend, a multi-layer EAGLE draft with its own runner and the
+target's all-to-all backend."""
 
 import contextlib
 import unittest
@@ -164,6 +166,21 @@ class TestDraftBuildMatchesDraftWork(CustomTestCase):
                 self.assertEqual(at_run, at_build)
         self.assertEqual(at_build, _choices_of(build_moe_backends(ModelRole.DRAFT)))
         self.assertNotEqual(at_build, target)
+        # Its own runner, and the target's all-to-all with its FP4-allgather and
+        # workspace choices (--speculative-moe-a2a-backend does not apply).
+        self.assertEqual(at_build[0].value, "cutlass")
+        self.assertEqual(at_build[1:], target[1:])
+
+    def test_registered_frozen_kv_algorithm_takes_both_draft_backends(self):
+        from sglang.srt.speculative.spec_registry import CustomSpecAlgo
+
+        class _FrozenKvPlugin(CustomSpecAlgo):
+            def is_frozen_kv_mtp(self):
+                return True
+
+        plugin = _FrozenKvPlugin("FROZEN_KV_TEST", lambda server_args: object)
+        self.assertFalse(plugin.is_eagle())
+        self.assertEqual(plugin.draft_builds_with_own_moe_backends(), (True, True))
 
 
 def _choices_of(backends):
