@@ -6,9 +6,9 @@ import logging
 import time
 from collections import deque
 from concurrent.futures import Future
-from itertools import chain
 from typing import Any, Optional
 
+import numpy as np
 import torch
 from lmcache.integration.sglang.lmcache_mp_metadata import (
     LMCacheLinkerCollectedPrefix,
@@ -20,6 +20,7 @@ from lmcache.integration.sglang.lmcache_mp_metadata import (
 from lmcache.integration.sglang.unified_lmcache_mp_connector import (
     UnifiedLMCacheMPConnector,
 )
+from lmcache.v1.common.token_codec import num_packed_tokens
 
 from sglang.srt.arg_groups.model_override_base import model_config_of
 from sglang.srt.mem_cache.cache_init_params import CacheInitParams
@@ -35,6 +36,15 @@ from sglang.srt.utils import get_device_module
 
 logger = logging.getLogger(__name__)
 device_module = get_device_module()
+
+
+def _pack_radix_key(key: RadixKey) -> bytes:
+    """Encode the visible radix tokens as LMCache's big-endian uint32 words."""
+    # The array view avoids boxing the radix tree's int64 tokens as Python ints.
+    tokens = np.asarray(key.token_ids)[: len(key)]
+    if tokens.size and (tokens.min() < 0 or tokens.max() > 0xFFFFFFFF):
+        raise OverflowError("LMCache token IDs must fit in uint32")
+    return tokens.astype(">u4", copy=False).tobytes()
 
 
 class _LookupFuture(Future[list[int]]):
@@ -192,7 +202,7 @@ class LMCacheDirectLinker(UnifiedCacheLinker):
         self._pending_stores: deque[LMCacheLinkerPendingStore] = deque()
         self._completed_stores: deque[bool] = deque()
         self._offload_sequence = 0
-        self._cached_prefixes: dict[int, list[int]] = {}
+        self._cached_prefixes: dict[int, bytes] = {}
 
     def lookup(
         self,
@@ -266,7 +276,7 @@ class LMCacheDirectLinker(UnifiedCacheLinker):
 
         return self.connector.submit_lookup(
             rid,
-            list(key.raw_token_ids()[: len(key)]),
+            _pack_radix_key(key),
             local_hit_tokens=device_hit_len,
             cache_salt=self.connector.build_cache_salt(key.cache_salt, key.extra_key),
         )
@@ -407,7 +417,7 @@ class LMCacheDirectLinker(UnifiedCacheLinker):
         if collected is None:
             return False
         by_pool = {transfer.name: transfer for transfer in transfers}
-        node_end = len(collected.token_ids)
+        node_end = num_packed_tokens(collected.token_bytes)
         # PD decode may trim the KV transfer at the prefill boundary.
         transfer_start = node_end - len(by_pool[PoolName.KV].device_indices)
         store_start = transfer_start // chunk_size * chunk_size
@@ -431,7 +441,7 @@ class LMCacheDirectLinker(UnifiedCacheLinker):
             self.record_transfer_ready().wait(stream)
             operation = self.connector.submit_store(
                 request_id,
-                collected.token_ids,
+                collected.token_bytes,
                 self.connector.device_indices_by_group(
                     full_indices,
                     mamba_value=None if mamba is None else mamba.device_indices,
@@ -536,10 +546,10 @@ class LMCacheDirectLinker(UnifiedCacheLinker):
         if current_node is None:
             return None
 
-        node_tokens = list(current_node.key.raw_token_ids())
-        cached_tokens = self._cached_prefixes.pop(current_node.parent_node_id, None)
-        if cached_tokens is not None:
-            prefix_token_ids = cached_tokens + node_tokens
+        node_tokens = _pack_radix_key(current_node.key)
+        cached_prefix = self._cached_prefixes.get(current_node.parent_node_id)
+        if cached_prefix is not None:
+            packed_prefix = cached_prefix + node_tokens
         else:
             chunks = [node_tokens]
             current = current_node.parent_node_id
@@ -549,18 +559,16 @@ class LMCacheDirectLinker(UnifiedCacheLinker):
                 )
                 if snapshot is None:
                     return None
-                chunks.append(snapshot.key.raw_token_ids())
+                chunks.append(_pack_radix_key(snapshot.key))
                 current = snapshot.parent_node_id
-            chunks.reverse()
-            prefix_token_ids = list(chain.from_iterable(chunks))
+            packed_prefix = b"".join(reversed(chunks))
 
         # TODO: Bound this cache so interleaved request paths can be retained.
         self._cached_prefixes.clear()
-        self._cached_prefixes[node_id] = prefix_token_ids
-        total_len = len(prefix_token_ids)
+        self._cached_prefixes[node_id] = packed_prefix
         return LMCacheLinkerCollectedPrefix(
-            token_ids=prefix_token_ids,
-            node_start=total_len - len(node_tokens),
+            token_bytes=packed_prefix,
+            node_start=num_packed_tokens(packed_prefix) - len(current_node.key),
             extra_key=current_node.key.extra_key,
             cache_salt=current_node.key.cache_salt,
             terminal_hash=current_node.hash_values[-1],
