@@ -1655,10 +1655,12 @@ class CompressedTensorsFusedMoEMethod(FusedMoEMethodBase):
     def create_moe_runner(
         self, layer: torch.nn.Module, moe_runner_config: MoeRunnerConfig
     ):
+        runner = layer.scheme.create_moe_runner(layer, moe_runner_config)
+        # Read by FusedMoE once the runner exists.
         self.fuse_routed_scaling_factor_in_topk = getattr(
             layer.scheme, "fuse_routed_scaling_factor_in_topk", False
         )
-        return layer.scheme.create_moe_runner(layer, moe_runner_config)
+        return runner
 
     def get_moe_runner_backend(self, layer):
         return layer.scheme.get_moe_runner_backend(layer)
