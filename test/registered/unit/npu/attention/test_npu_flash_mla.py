@@ -8,26 +8,12 @@ from unittest.mock import MagicMock, Mock, patch
 import pytest
 import torch
 
-# Load Transformers before mocking torch_npu so package discovery sees a real spec.
-import sglang.srt.hf_transformers  # noqa: F401
+from sglang.test.ascend.test_ascend_utils import maybe_stub_npu
 from sglang.test.ci.ci_register import register_npu_ci
 
 register_npu_ci(est_time=3, suite="extra-a-test-npu")
 
-for name in (
-    "torch_npu",
-    "torch_npu.contrib",
-    "sgl_kernel_npu",
-    "sgl_kernel_npu.attention",
-    "sgl_kernel_npu.attention.sinks_attention",
-    "sgl_kernel_npu.operators",
-    "sgl_kernel_npu.operators.attention",
-    "sglang.srt.speculative",
-    "sglang.srt.speculative.decoupled_spec_io",
-    "sglang.srt.speculative.spec_info",
-    "sglang.srt.speculative.eagle_info",
-):
-    sys.modules.setdefault(name, MagicMock())
+maybe_stub_npu()  # must precede any import that pulls in torch_npu
 
 from sglang.srt.hardware_backend.npu import memory_pool_npu as pool_mod
 from sglang.srt.hardware_backend.npu.attention import ascend_backend as mod
@@ -282,8 +268,15 @@ def test_non_speculative_decode_keeps_default_operators(backend, graph, use_fia)
         patch.object(mod, "is_mla_preprocess_enabled", return_value=False),
         patch.object(mod, "is_fia_nz", return_value=False),
         patch.object(mod, "torch_npu", npu_ops),
-        patch.object(
-            torch.ops.npu, "npu_fused_infer_attention_score", eager_fia, create=True
+        patch.multiple(
+            mod,
+            fused_infer_attention_score=eager_fia,
+            fused_infer_attention_score_v2=Mock(),
+            fused_infer_attention_score_get_max_workspace=Mock(return_value=0),
+            fused_infer_attention_score_out=graph_fia,
+            paged_attention=Mock(),
+            paged_attention_mla=paged_mla,
+            create=True,
         ),
     ):
         output = backend.forward_decode(
@@ -552,15 +545,10 @@ def test_merged_cache_preserves_split_views_and_page_boundary_writes(
     key = torch.arange(3 * 512, dtype=torch.float32).view(3, 1, 512).to(torch.bfloat16)
     rope = torch.arange(3 * 64, dtype=torch.float32).view(3, 1, 64).to(torch.bfloat16)
 
-    def scatter(destination, indices, updates):
+    def scatter(destination, indices, updates, *, impl):
         destination.index_copy_(0, indices.flatten().long(), updates)
 
-    with patch.object(
-        pool_mod,
-        "torch_npu",
-        SimpleNamespace(npu_scatter_nd_update_=scatter),
-        create=True,
-    ):
+    with patch.object(pool_mod, "scatter_nd_update_", scatter, create=True):
         pool.set_kv_buffer(SimpleNamespace(layer_id=0), locations, key, rope)
     combined = pool.get_combined_kv_buffer(0).view(-1, 1, 576)
     torch.testing.assert_close(combined[locations], torch.cat((key, rope), dim=-1))

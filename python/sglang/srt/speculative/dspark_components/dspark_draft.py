@@ -10,7 +10,13 @@ import torch
 from sglang.kernels.ops.speculative.dspark.dspark_draft_model import (
     MarkovGreedyStep,
 )
-from sglang.kernels.ops.speculative.dspark.markov_sample import MarkovSampleStep
+from sglang.kernels.ops.speculative.dspark.markov_sample import (
+    FOLD_STREAMED_MAX_ROWS,
+    MarkovFold,
+    MarkovSampleStep,
+    markov_fold_step,
+    use_fold,
+)
 from sglang.srt.configs.draft_parallel import DraftParallelSpec, DraftTPExecution
 from sglang.srt.environ import envs
 from sglang.srt.lora.layers import unwrap_lora_layer
@@ -231,6 +237,8 @@ def _draft_step(
     step: int,
     logits_out: Optional[torch.Tensor],
     sharded_accept: bool,
+    sm120_fold: Optional[tuple[torch.Tensor, torch.Tensor]],
+    last_step: bool,
 ) -> tuple[torch.Tensor, Optional[torch.Tensor]]:
     activation = markov_head.step_logits_activation
     # The fused kernel has no vocab mask, and softcap rounding can tie its argmax.
@@ -251,6 +259,25 @@ def _draft_step(
                 w2_weight=w2_weight,
             )
             return tokens, state
+    if sm120_fold is not None:
+        latent, state = markov_head.step_latent(
+            prev_tokens, hidden_states=hidden_states, state=state
+        )
+        tokens = markov_fold_step(
+            base_logits=base_logits,
+            fold=MarkovFold(latent=latent, weight=sm120_fold[0], bias=sm120_fold[1]),
+            keep_in_l2=not last_step,
+            temperatures=temperatures,
+            key=noise.key,
+            offset=noise.offset,
+            step=step,
+            step_dtype=markov_head.step_logits_dtype(base_logits.dtype),
+            logits_out=logits_out,
+            has_sampled_rows=None if logits_out is not None else False,
+            softcap=markov_head.step_softcap,
+            vocab_limit=markov_head.step_vocab_limit,
+        )
+        return tokens, state
     # A folded step passes its latents as bias; the sampling kernel computes the bias.
     folded = (
         markov_head.step_fold(prev_tokens, hidden_states=hidden_states, state=state)
@@ -328,18 +355,42 @@ def draft_markov_block(
     state = markov_head.init_state(draft_hidden)
     prev_tokens = anchor_tokens.long()
     draft_tokens = []
+    sm120_fold = (
+        markov_head.fold_gemv()
+        if 0 < bs <= FOLD_STREAMED_MAX_ROWS
+        and gamma > 0
+        and markov_head.step_logits_activation is None
+        and markov_head.vocab_shard is None
+        and not sharded_accept
+        else None
+    )
     for step in range(gamma):
+        step_base = base_logits[:, step]
+        step_out = None if greedy_draft else logits_out[:, step]
+        if (
+            sm120_fold is not None
+            and step == 0
+            and not use_fold(
+                base_logits=step_base,
+                weight=sm120_fold[0],
+                bias=sm120_fold[1],
+                logits_out=step_out,
+            )
+        ):
+            sm120_fold = None
         prev_tokens, state = _draft_step(
             markov_head,
             prev_tokens,
-            base_logits[:, step],
+            step_base,
             hidden_states=None if draft_hidden is None else draft_hidden[:, step],
             state=state,
             temperatures=step_temperatures,
             noise=noise,
             step=step,
-            logits_out=None if greedy_draft else logits_out[:, step],
+            logits_out=step_out,
             sharded_accept=sharded_accept,
+            sm120_fold=sm120_fold,
+            last_step=step == gamma - 1,
         )
         prev_tokens = tp_sync.sync(SpecTpSyncSite.DSPARK_DRAFT, prev_tokens)
         draft_tokens.append(prev_tokens)

@@ -3011,12 +3011,14 @@ class DeepseekV4AttnBackend(
             return
 
         # Prefill CP lays out its own padding (cp_metadata).
-        real_num_tokens = (
-            padded_extend_real_tokens(forward_batch.positions.shape[0], forward_batch)
-            if _get_logical_forward_mode(forward_batch).is_prefill()
-            and not is_cp_active(forward_batch)
-            else None
-        )
+        real_num_tokens = None
+        if logical_forward_mode.is_prefill() and not is_cp_active(forward_batch):
+            # TBO pads the model inputs after splitting, while the child's batch
+            # positions keep their unpadded extent. Attention must trim those rows too.
+            num_tokens = forward_batch.tbo_padded_len
+            if num_tokens is None:
+                num_tokens = forward_batch.positions.shape[0]
+            real_num_tokens = padded_extend_real_tokens(num_tokens, forward_batch)
         with (
             real_rows_scope(forward_batch, real_num_tokens)
             if real_num_tokens is not None

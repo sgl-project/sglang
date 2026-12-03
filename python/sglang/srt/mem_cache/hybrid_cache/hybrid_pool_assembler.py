@@ -1,9 +1,12 @@
 from __future__ import annotations
 
 import logging
+from collections.abc import Iterable, Sequence
 from dataclasses import dataclass, field
 from functools import partial
 from typing import TYPE_CHECKING, Any, Callable, Optional
+
+import torch
 
 from sglang.srt.layers.dcp.layout import dsa_shards_index_k
 from sglang.srt.mem_cache.device_pool_info import (
@@ -599,13 +602,34 @@ def _check_dsv4_indexer_page_size(key: DSV4PagedBufferInfo, page_size: int) -> N
         )
 
 
+def _dsv4_full_page_index_row(
+    buffer: torch.Tensor,
+    *,
+    full_pages: int,
+    index_pages_per_full_page: int,
+    slots_per_full_page: int,
+) -> torch.Tensor:
+    """One full-page row per buffer, preserving an NPU PA_ND view.
+
+    GPU index buffers are 2-D rows; NPU buffers are 4-D PA_ND pages whose
+    native K slots must be folded into one full logical page.
+    """
+    page = buffer[: full_pages * index_pages_per_full_page]
+    if page.ndim == 4:
+        return page.reshape(full_pages, slots_per_full_page, *page.shape[2:])
+    return page.view(torch.uint8).reshape(full_pages, -1)
+
+
+def _dsv4_full_page_bytes(buffers: list[torch.Tensor]) -> int:
+    """Bytes in one full logical page, for either 2-D or 4-D device rows."""
+    return buffers[0][0].numel() * buffers[0].element_size()
+
+
 def _dsv4_low_ratio_regions(
     kvcache: Any, infos: dict[PoolName, DevicePoolInfo], page_size: int
 ) -> list[tuple[PoolName, Any, list, dict[int, int]]]:
     """(name, device_pool, buffers, layer_mapping) per shared source KV and
     indexer buffer group, in FULL-page units."""
-    import torch
-
     regions = []
     for ratio, names in (
         (
@@ -651,9 +675,12 @@ def _dsv4_low_ratio_regions(
             for buffer in index.buffer_info.buffers:
                 full_pages = buffer.shape[0] // index_pages_per_full_page
                 rows.append(
-                    buffer[: full_pages * index_pages_per_full_page]
-                    .view(torch.uint8)
-                    .reshape(full_pages, -1)
+                    _dsv4_full_page_index_row(
+                        buffer,
+                        full_pages=full_pages,
+                        index_pages_per_full_page=index_pages_per_full_page,
+                        slots_per_full_page=slots_per_page,
+                    )
                 )
             regions.append((name, kvcache.index_pools[ratio], rows, layer_mapping))
     return regions
@@ -665,19 +692,21 @@ def _dsv4_low_ratio_entries(
     page_size: int,
     num_host_pages: int,
     transfer_layer_id_max: int,
+    *,
+    regions: list[tuple[PoolName, Any, list, dict[int, int]]] | None = None,
 ):
     """Mirror shared KV; ratio-2 request state is rebuilt at page boundaries."""
+    if regions is None:
+        regions = _dsv4_low_ratio_regions(kvcache, infos, page_size)
     entries = []
-    for name, device_pool, buffers, layer_mapping in _dsv4_low_ratio_regions(
-        kvcache, infos, page_size
-    ):
+    for name, device_pool, buffers, layer_mapping in regions:
         entries.append(
             build_pool_entry(
                 name=name,
                 host_pool=DeepSeekV4PagedHostPool(
                     pool_name=str(name),
                     device_buffers=buffers,
-                    item_bytes=buffers[0].shape[1] * buffers[0].element_size(),
+                    item_bytes=_dsv4_full_page_bytes(buffers),
                     num_host_pages=num_host_pages,
                     slot_page_size=page_size,
                     layout=get_memory().hicache_mem_layout,
@@ -792,6 +821,9 @@ def _dsv4_host_mapping_lengths(
     host_pages: tuple[int, int, int],
     num_draft_swa_layers: int,
     layout: str,
+    *,
+    low_ratio_buffers: Iterable[list[torch.Tensor]] = (),
+    sidecar_draft_swa_layer_bytes: Sequence[int] = (),
 ) -> list[int]:
     """Collect the allocation lengths for DSV4 Host pools before they are built."""
     full_pages, swa_pages, c128_pages = host_pages
@@ -834,7 +866,41 @@ def _dsv4_host_mapping_lengths(
     if c128 is not None and c128.layer_ids:
         add_paged(PoolName.DEEPSEEK_V4_C128, c128_pages)
         add_paged(PoolName.DEEPSEEK_V4_C128_ROPE, c128_pages)
+
+    for buffers in low_ratio_buffers:
+        lengths.extend(
+            DeepSeekV4PagedHostPool.mapping_lengths_for(
+                full_pages, len(buffers), _dsv4_full_page_bytes(buffers), layout
+            )
+        )
+
+    # The late DRAFT_SWA pool uses its own row width.
+    if sidecar_draft_swa_layer_bytes:
+        if layout == "layer_first":
+            lengths.extend(sidecar_draft_swa_layer_bytes)
+        else:
+            lengths.append(sum(sidecar_draft_swa_layer_bytes))
     return lengths
+
+
+def _sidecar_draft_swa_layer_bytes(
+    params: CacheInitParams, *, swa_num_host_pages: int
+) -> list[int]:
+    """Host bytes of each sidecar DSpark SWA layer, matching build_swa_draft_pools."""
+    from sglang.srt.mem_cache.deepseek_v4_memory_pool import DeepSeekV4TokenToKVPool
+
+    layer_bytes = []
+    for pool in params.sidecar_draft_device_pools:
+        if not isinstance(pool, DeepSeekV4TokenToKVPool):
+            continue
+        draft_swa = _dsv4_pool_infos(pool).get(PoolName.SWA)
+        if draft_swa is None or not draft_swa.layer_ids:
+            continue
+        layer_bytes.extend(
+            [swa_num_host_pages * draft_swa.buffer_info.page_bytes]
+            * len(draft_swa.buffer_info.buffers)
+        )
+    return layer_bytes
 
 
 def build_deepseek_v4_hicache_stack(
@@ -872,8 +938,13 @@ def build_deepseek_v4_hicache_stack(
             DeepSeekV4TokenToKVPool,
         )
 
+        # Sidecar drafts get their own DRAFT_SWA host pool; only packed drafts
+        # share the target's SWA rows.
+        sidecar_draft_ids = {id(pool) for pool in params.sidecar_draft_device_pools}
         # NextN has one layer per pool, while DSpark keeps all stages in one pool.
         for pool in params.mtp_draft_device_pools:
+            if id(pool) in sidecar_draft_ids:
+                continue
             if isinstance(pool, DeepSeekV4TokenToKVPool) and not pool.swa_layer_ids():
                 # A draft with no SWA layer has no SWA buffer to pack.
                 continue
@@ -909,7 +980,9 @@ def build_deepseek_v4_hicache_stack(
         c128_attn_allocator=c128_attn_allocator,
     )
 
+    low_ratio_regions = None
     if is_npu() and memfabric_host_memory_enabled():
+        low_ratio_regions = _dsv4_low_ratio_regions(kvcache, infos, page_size)
         ensure_memfabric_host_capacity(
             sum(
                 _dsv4_host_mapping_lengths(
@@ -917,6 +990,16 @@ def build_deepseek_v4_hicache_stack(
                     (num_host_pages, swa_num_host_pages, c128_num_host_pages),
                     len(mtp_swa_device_buffers),
                     get_memory().hicache_mem_layout,
+                    low_ratio_buffers=(
+                        buffers for _, _, buffers, _ in low_ratio_regions
+                    ),
+                    sidecar_draft_swa_layer_bytes=(
+                        _sidecar_draft_swa_layer_bytes(
+                            params, swa_num_host_pages=swa_num_host_pages
+                        )
+                        if swa_info is not None
+                        else ()
+                    ),
                 )
             )
         )
@@ -1128,7 +1211,12 @@ def build_deepseek_v4_hicache_stack(
 
     entries.extend(
         _dsv4_low_ratio_entries(
-            kvcache, infos, page_size, num_host_pages, transfer_layer_id_max
+            kvcache,
+            infos,
+            page_size,
+            num_host_pages,
+            transfer_layer_id_max,
+            regions=low_ratio_regions,
         )
     )
     entries.extend(

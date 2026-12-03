@@ -2,9 +2,11 @@ import sys
 from types import SimpleNamespace
 from unittest.mock import patch
 
+import msgspec
 import pytest
 import torch
 
+from sglang.srt.layers.vocab_parallel_embedding import VocabParallelEmbedding
 from sglang.srt.models.dflash import (
     CandidateSelector,
     DFlash2DraftModel,
@@ -12,8 +14,11 @@ from sglang.srt.models.dflash import (
     candidate_topk,
 )
 from sglang.srt.sampling.sampling_batch_info import SamplingBatchInfo, SamplingFacts
+from sglang.srt.sampling.sampling_params import TOP_K_ALL
+from sglang.srt.sampling.sampling_pipeline import SamplingPipeline
+from sglang.srt.sampling.verify_rows import VerifyRows
 from sglang.srt.speculative.dflash_utils import (
-    commit_accept,
+    block_accept_tokens,
     parse_dflash_draft_config,
 )
 from sglang.test.ci.ci_register import register_cpu_ci
@@ -474,10 +479,10 @@ def test_selector_accept_uses_greedy_fallback_without_staged_sample(monkeypatch)
         bs=1,
     )
 
-    assert accept.correct_len.tolist() == [0]
-    assert accept.commit_lens.tolist() == [1]
-    assert accept.bonus.tolist() == [7]
-    assert accept.out_tokens.tolist() == [[7, 0]]
+    assert accept.num_correct_drafts.tolist() == [0]
+    assert accept.accept_lens.tolist() == [1]
+    assert accept.bonus_tokens.tolist() == [7]
+    assert accept.tokens.tolist() == [[7, 0]]
     assert accept.cap_trim_lens is None
     assert observed["target_predict"].tolist() == [[1, 0]]
     assert sync_sites == [worker_mod.SpecTpSyncSite.DFLASH_ACCEPT_GREEDY]
@@ -501,7 +506,7 @@ def test_accept_commits_the_block_in_one_launch_into_the_accept_ring(
 
     def commit_block(**kwargs):
         launches.append(kwargs)
-        tokens, num_accept = commit_accept(
+        tokens, num_accept = block_accept_tokens(
             kwargs["candidates"], kwargs["num_correct_drafts"], kwargs["bonus_tokens"]
         )
         kwargs["out_tokens"].copy_(tokens)
@@ -515,7 +520,7 @@ def test_accept_commits_the_block_in_one_launch_into_the_accept_ring(
         _use_triton_accept_bonus=True,
         _accept_bonus_buffer_cap=0,
         _accept_bonus_buffer_slot=0,
-        _accept_len_buf=None,
+        _num_correct_drafts_buf=None,
         _selector_sample=None,
         _tp_sync=SimpleNamespace(sync=lambda site, tensor: None),
     )
@@ -562,19 +567,19 @@ def test_accept_commits_the_block_in_one_launch_into_the_accept_ring(
     rounds = [worker_mod.DFlashWorkerV2._accept_block(worker, **inputs) for _ in "ab"]
 
     for slot, accept in enumerate(rounds):
-        assert accept.out_tokens.tolist() == [
+        assert accept.tokens.tolist() == [
             [11, 2, 3, 0],
             [4, 5, 6, 12],
             [7, 13, 0, 0],
         ]
-        assert accept.commit_lens.dtype == torch.int32
-        assert accept.commit_lens.tolist() == [1, 4, 2]
+        assert accept.accept_lens.dtype == torch.int32
+        assert accept.accept_lens.tolist() == [1, 4, 2]
         assert accept.new_seq_lens.tolist() == [101, 204, 302]
         if branch == "triton_failed":
             continue
-        assert accept.out_tokens.data_ptr() == worker._out_tokens_bufs[slot].data_ptr()
+        assert accept.tokens.data_ptr() == worker._accept_tokens_bufs[slot].data_ptr()
         assert (
-            accept.commit_lens.data_ptr() == worker._commit_lens_bufs[slot].data_ptr()
+            accept.accept_lens.data_ptr() == worker._accept_lens_bufs[slot].data_ptr()
         )
         assert (
             accept.new_seq_lens.data_ptr() == worker._new_seq_lens_bufs[slot].data_ptr()
@@ -611,6 +616,202 @@ def test_grouped_conv_supports_runtime_block_sizes():
                     value += coefficient * hidden_3d[batch, position - tap]
                 expected[batch * block_size + position] = value.flatten()
         torch.testing.assert_close(actual, expected)
+
+
+_SPARSE_WORLD = 4
+_SPARSE_SHARD = 256
+
+
+def _sparse_verify():
+    from sglang.srt.speculative.dflash_sparse_verify import DFlashSparseVerify
+
+    return DFlashSparseVerify(
+        softcap=20.0, vocab_size=_SPARSE_WORLD * _SPARSE_SHARD, tp_size=_SPARSE_WORLD
+    )
+
+
+@pytest.mark.parametrize(
+    ("case", "expected"),
+    [
+        (dict(), True),
+        (dict(top_ks=(65,)), False),
+        (dict(top_ks=(64, 128)), False),
+        (dict(top_ks=(64, TOP_K_ALL)), False),
+        (dict(top_ks=(TOP_K_ALL, TOP_K_ALL)), False),
+        (dict(shard_width=_SPARSE_SHARD + 1), False),
+        (dict(facts={"need_top_p": True}), False),
+        (dict(facts={"need_min_p": True}), False),
+        (dict(facts={"custom_logit_processor": True}), False),
+        (dict(facts={"penalties": True}), False),
+        (dict(facts={"logit_bias": True}), False),
+        (dict(facts={"watermark": True}), False),
+        (dict(facts={"grammar": True}), False),
+        (dict(facts={"sanitize": True}), False),
+        (dict(sampling_mask_batch_indices=torch.zeros(1)), False),
+        (dict(return_logprob=True), False),
+    ],
+)
+def test_sparse_verify_is_eligible_only_where_the_support_matches(case, expected):
+    """Only a sampled batch with top_k <= 64, no logit adjustment and unpadded vocab
+    shards may skip the dense gather; top_k -1 or above 64 keeps it."""
+    top_ks = case.get("top_ks", (64, 20, 1, 64))
+    bs = len(top_ks)
+    facts = SamplingFacts.from_top_ks(
+        min(top_ks), max(top_ks), need_top_p=False, need_min_p=False
+    )
+    sampling_info = SamplingBatchInfo(
+        temperatures=torch.ones(bs, 1),
+        top_ps=torch.ones(bs),
+        top_ks=torch.tensor(top_ks, dtype=torch.int32),
+        min_ps=torch.zeros(bs),
+        sampling_mask_batch_indices=case.get("sampling_mask_batch_indices"),
+        facts=msgspec.structs.replace(facts, **case.get("facts", {})),
+        vocab_size=_SPARSE_WORLD * _SPARSE_SHARD,
+    )
+    batch = SimpleNamespace(
+        return_logprob=case.get("return_logprob", False), sampling_info=sampling_info
+    )
+    verify = SamplingPipeline(sampler=None, watermark=None).bind_verify(
+        batch, VerifyRows.block(torch.zeros(bs, 1, dtype=torch.long))
+    )
+    eligible = _sparse_verify().eligible(
+        verify=verify,
+        max_top_k=max(top_ks),
+        shard_width=case.get("shard_width", _SPARSE_SHARD),
+    )
+    assert eligible is expected
+
+
+def test_sparse_verify_gathers_rank_major_shards_with_global_ids(monkeypatch):
+    """The merge reads rank r's candidates at gathered rows r * rows.., with ids
+    offset by r * shard_width."""
+    from sglang.srt.speculative import dflash_sparse_verify as sparse_mod
+
+    calls = []
+
+    def fake_pack(logits_shard, *, max_top_k, col_offset):
+        calls.append(("pack", max_top_k, col_offset))
+        return torch.zeros(logits_shard.shape[0], 256, dtype=torch.int32)
+
+    def fake_merge(gathered, *, world, softcap, max_top_k):
+        calls.append(("merge", world, softcap, max_top_k))
+        return "support"
+
+    monkeypatch.setattr(sparse_mod, "pack_shard_topk", fake_pack)
+    monkeypatch.setattr(sparse_mod, "merge_shard_topk", fake_merge)
+    gathered = []
+    group = SimpleNamespace(
+        world_size=_SPARSE_WORLD,
+        rank_in_group=2,
+        all_gather_into_tensor=lambda output, input: gathered.append(output.shape),
+    )
+    support = _sparse_verify().support(
+        tp_group=group, logits_shard=torch.zeros(4 * 8, _SPARSE_SHARD), max_top_k=64
+    )
+    assert support == "support"
+    assert calls == [
+        ("pack", 64, 2 * _SPARSE_SHARD),
+        ("merge", _SPARSE_WORLD, 20.0, 64),
+    ]
+    assert gathered == [torch.Size([_SPARSE_WORLD * 4 * 8, 256])]
+
+
+class _SparseHead(VocabParallelEmbedding):
+    """A target lm_head with a 256-wide vocab shard and no ``weight`` (as GGUF)."""
+
+    def __init__(self):
+        torch.nn.Module.__init__(self)
+        self.num_embeddings_per_partition = _SPARSE_SHARD
+
+
+@pytest.mark.parametrize(
+    ("case", "expected"),
+    [
+        (dict(), True),
+        (dict(enabled=False), False),
+        (dict(softcap=None), False),
+        (dict(tp_size=1), False),
+        (dict(has_selector=False), False),
+        (dict(block_verification=True), False),
+        # 1000 splits evenly over TP 4, but the LM head pads each shard to 256.
+        (dict(vocab_size=1000), False),
+        # No vocab-parallel head, so verify never gets a vocab shard.
+        (dict(lm_head=None), False),
+    ],
+)
+def test_sparse_verify_is_built_only_where_it_can_run(case, expected, monkeypatch):
+    """merge_shard_topk always softcaps, so a target without softcap keeps the
+    dense gather; enabling sparse verify there compiled the merge kernel with
+    softcap=None and failed startup.
+    Without a sampled draft, under block verification or with padded vocab shards
+    the sparse path never runs, so it must not log, prewarm or count."""
+    from sglang.srt.environ import envs
+    from sglang.srt.speculative import dflash_sparse_verify as sparse_mod
+
+    monkeypatch.setattr(sparse_mod, "is_cuda", lambda: True)
+    monkeypatch.setattr(sparse_mod, "get_parallel", lambda: SimpleNamespace(tp_rank=0))
+    args = dict(
+        enabled=True,
+        softcap=20.0,
+        tp_size=_SPARSE_WORLD,
+        has_selector=True,
+        block_verification=False,
+        vocab_size=_SPARSE_WORLD * _SPARSE_SHARD,
+        lm_head=_SparseHead(),
+    )
+    args.update(case)
+    with envs.SGLANG_OPT_DFLASH_SPARSE_VERIFY.override(args["enabled"]):
+        built = sparse_mod.DFlashSparseVerify.create(
+            logits_processor=SimpleNamespace(
+                final_logit_softcapping=args["softcap"], vocab_size=args["vocab_size"]
+            ),
+            tp_size=args["tp_size"],
+            has_selector=args["has_selector"],
+            block_verification=args["block_verification"],
+            lm_head=args["lm_head"],
+        )
+    assert (built is not None) is expected
+
+
+def test_sparse_support_samples_even_with_a_resolved_argmax(monkeypatch):
+    """Real-draft-token simulation also hands the sparse path a resolved argmax, which
+    alone means a greedy accept; the support must still route to the sampled accept,
+    whose decision syncs like the dense selector accept's."""
+    from sglang.srt.speculative import dflash_worker_v2 as worker_mod
+
+    monkeypatch.setattr(worker_mod, "SIMULATE_ACC_LEN", 0)
+    bs, block = 2, 4
+    worker = worker_mod.DFlashWorkerV2.__new__(worker_mod.DFlashWorkerV2)
+    worker._selector_sample = ("ids", "q")
+    syncs = []
+    worker._tp_sync = SimpleNamespace(sync=lambda site, tensor: syncs.append(site))
+    worker.block_size = block
+    sparse_calls = []
+
+    def fake_sparse_accept(**kwargs):
+        sparse_calls.append(kwargs["support"])
+        return torch.ones(bs, dtype=torch.int32), torch.zeros(bs, dtype=torch.int64)
+
+    worker._sparse_verify = SimpleNamespace(accept=fake_sparse_accept)
+    worker._selector_sampling_accept = lambda **kwargs: pytest.fail("dense accept")
+    worker._use_triton_accept_bonus = False
+    accept = worker._accept_block(
+        candidates=torch.zeros(bs, block, dtype=torch.int64),
+        next_token_logits=None,
+        sampling_info=None,
+        draft_input=SimpleNamespace(max_top_k=64),
+        prefix_lens=torch.zeros(bs, dtype=torch.int64),
+        bs=bs,
+        target_predict=torch.zeros(bs, block, dtype=torch.int64),
+        sparse_support="support",
+    )
+    assert sparse_calls == ["support"]
+    assert accept.num_correct_drafts.tolist() == [1, 1]
+    assert syncs == [worker_mod.SpecTpSyncSite.DFLASH_SELECTOR] * 2
+    # Zero trims, like the dense selector accept, so block_accept_lens counts the step.
+    assert accept.cap_trim_lens.tolist() == [0, 0]
+    block_accept_lens = accept.num_correct_drafts + 1 + accept.cap_trim_lens
+    assert block_accept_lens.tolist() == accept.accept_lens.tolist()
 
 
 if __name__ == "__main__":
