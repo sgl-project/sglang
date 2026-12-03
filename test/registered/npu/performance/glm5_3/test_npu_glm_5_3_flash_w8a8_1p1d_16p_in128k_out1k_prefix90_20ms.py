@@ -33,31 +33,33 @@ MOONCAKE_ENVS = {
 }
 
 # Common environment variables for GLM-5.3-Flash PD-Sep 128k1k deployment,
-# aligned with the Wiki launch script (GLM5.3-FLASH-1P1D).
+# aligned with the Wiki "GLM5.3-FLASH-1P1D" (性能最优) launch script.
 GLM_5_3_FLASH_PD_SEP_COMMON_ENVS = {
-    "SGLANG_SET_CPU_AFFINITY": "1",
-    "PYTORCH_NPU_ALLOC_CONF": "expandable_segments:True",
-    "STREAMS_PER_DEVICE": "32",
     "SGLANG_ENABLE_OVERLAP_PLAN_STREAM": "1",
-    "SGLANG_ENABLE_JIT_DEEPGEMM": "False",
-    "SGLANG_OPT_DEEPGEMM_HC_PRENORM": "False",
     "SGLANG_OPT_USE_TILELANG_MHC_PRE": "False",
     "SGLANG_OPT_USE_TILELANG_MHC_POST": "False",
-    "SGLANG_DISAGGREGATION_BOOTSTRAP_TIMEOUT": "1200",
-    "SGLANG_DISAGGREGATION_WAITING_TIMEOUT": "1200",
     "HCCL_SOCKET_IFNAME": NIC_NAME,
     "GLOO_SOCKET_IFNAME": NIC_NAME,
+    "SGLANG_DISAGGREGATION_BOOTSTRAP_TIMEOUT": "1200",
+    "SGLANG_DISAGGREGATION_WAITING_TIMEOUT": "1200",
+    "TORCH_TRANSFER_TO_NPU": "1",
+    "TORCHINDUCTOR_NPU_BACKEND": "ascendc",
 }
 
 GLM_5_3_FLASH_PD_SEP_PREFILL_ENVS = {
     **GLM_5_3_FLASH_PD_SEP_COMMON_ENVS,
     "HCCL_BUFFSIZE": "1200",
+    "DEEPEP_HCCL_BUFFSIZE": "1200",
+    "DEEPEP_NORMAL_LONG_SEQ_ROUND": "128",
+    "DEEPEP_NORMAL_LONG_SEQ_PER_ROUND_TOKENS": "1024",
+    "DEEP_NORMAL_MODE_USE_INT8_QUANT": "1",
     "HCCL_IF_BASE_PORT": "61000",
 }
 
 GLM_5_3_FLASH_PD_SEP_DECODE_ENVS = {
     **GLM_5_3_FLASH_PD_SEP_COMMON_ENVS,
     "HCCL_BUFFSIZE": "512",
+    "DEEPEP_HCCL_BUFFSIZE": "512",
     "SGLANG_DEEPEP_NUM_MAX_DISPATCH_TOKENS_PER_RANK": "32",
     "SGLANG_ENABLE_SPEC_V2": "1",
     "SGLANG_SPEC_ENABLE_OVERLAP_REFLOW": "1",
@@ -67,131 +69,132 @@ GLM_5_3_FLASH_PD_SEP_DECODE_ENVS = {
 }
 
 # NEXTN (MTP) speculative arguments shared by the prefill and decode nodes,
-# aligned with the Wiki launch script. The MTP draft layer is W8A8_DYNAMIC in
-# the checkpoint; do NOT set --speculative-draft-model-quantization unquant —
-# the draft inherits --quantization modelslim by default.
+# aligned with the Wiki "GLM5.3-FLASH-1P1D" (性能最优) launch script. The MTP
+# draft layer is W8A8_DYNAMIC in the checkpoint; do NOT set
+# --speculative-draft-model-quantization unquant — the draft inherits
+# --quantization modelslim by default.
 GLM_5_3_FLASH_PD_SEP_SPECULATIVE_ARGS = [
     "--speculative-draft-model-path",
     GLM_5_3_FLASH_W8A8_MODEL_PATH,
     "--speculative-algorithm",
     "NEXTN",
     "--speculative-num-steps",
-    4,
+    5,
     "--speculative-eagle-topk",
     1,
     "--speculative-num-draft-tokens",
-    5,
+    6,
 ]
 
-GLM_5_3_FLASH_PD_SEP_PREFILL_ARGS = [
+# Arguments shared by the prefill and decode nodes. --model-path,
+# --disaggregation-bootstrap-port and --dist-init-addr are injected by the
+# test harness.
+GLM_5_3_FLASH_PD_SEP_COMMON_ARGS = [
+    *GLM_5_3_FLASH_PD_SEP_SPECULATIVE_ARGS,
     "--quantization",
     "modelslim",
+    "--kv-cache-dtype",
+    "int8",
+    "--indexer-kv-cache-dtype",
+    "int8",
     "--device",
     "npu",
-    "--disaggregation-mode",
-    "prefill",
     "--disaggregation-transfer-backend",
     DISAGGREGATION_TRANSFER_BACKEND,
     "--attention-backend",
     "ascend",
     "--trust-remote-code",
-    "--enable-multimodal",
+    "--disable-multimodal",
     "--served-model-name",
     "GLM-NEXT",
-    "--tp-size",
-    16,
-    "--pp-size",
-    1,
     "--nnodes",
     1,
     "--moe-a2a-backend",
-    "ascend_ops",
-    "--moe-ascend-ops-config",
-    '{"prefill": "alltoallv", "decode": "low_latency"}',
+    "deepep",
     "--load-balance-method",
     "round_robin",
-    "--mem-fraction-static",
-    0.78,
     "--page-size",
     128,
+    "--watchdog-timeout",
+    9000,
+    # NPU DSA KPool widens the logical page to 512, so the mamba track
+    # interval must be a multiple of 512 to land on the radix grid.
+    "--mamba-track-interval",
+    512,
+]
+
+# Prefill uses tp=4 x pp=4 with attn-dp=2 on 16 cards, and deepep normal mode.
+GLM_5_3_FLASH_PD_SEP_PREFILL_ARGS = [
+    *GLM_5_3_FLASH_PD_SEP_COMMON_ARGS,
+    "--disaggregation-mode",
+    "prefill",
+    "--tp-size",
+    4,
+    "--pp-size",
+    4,
+    "--attn-dp-size",
+    2,
+    "--enable-dp-lm-head",
+    "--deepep-mode",
+    "normal",
+    "--mem-fraction-static",
+    0.78,
     "--max-running-requests",
     32,
     "--chunked-prefill-size",
     16384,
     "--max-prefill-tokens",
     16384,
-    "--watchdog-timeout",
-    9000,
-    # NPU DSA KPool widens the logical page to 512, so the mamba track
-    # interval must be a multiple of 512 to land on the radix grid.
-    "--mamba-track-interval",
-    512,
-    "--disable-radix-cache",
-    *GLM_5_3_FLASH_PD_SEP_SPECULATIVE_ARGS,
+    "--enable-hierarchical-cache",
+    "--hicache-io-backend",
+    "kernel_ascend",
+    "--hicache-mem-layout",
+    "page_first",
+    "--hicache-write-policy",
+    "write_through",
+    "--hicache-ratio",
+    1.5,
 ]
 
+# Decode uses tp=16 x attn-dp=16 with deepep low_latency mode.
 GLM_5_3_FLASH_PD_SEP_DECODE_ARGS = [
-    "--quantization",
-    "modelslim",
-    "--device",
-    "npu",
+    *GLM_5_3_FLASH_PD_SEP_COMMON_ARGS,
     "--disaggregation-mode",
     "decode",
-    "--disaggregation-transfer-backend",
-    DISAGGREGATION_TRANSFER_BACKEND,
     "--disaggregation-decode-enable-radix-cache",
-    "--attention-backend",
-    "ascend",
-    "--trust-remote-code",
-    "--enable-multimodal",
-    "--served-model-name",
-    "GLM-NEXT",
     "--tp-size",
     16,
     "--pp-size",
     1,
     "--attn-dp-size",
     16,
-    "--nnodes",
-    1,
-    "--moe-a2a-backend",
-    "ascend_ops",
-    "--moe-ascend-ops-config",
-    '{"prefill": "alltoallv", "decode": "low_latency"}',
-    "--load-balance-method",
-    "round_robin",
+    "--deepep-mode",
+    "low_latency",
     "--mem-fraction-static",
-    0.80,
-    "--page-size",
-    128,
+    0.85,
     "--max-running-requests",
     64,
-    "--cuda-graph-bs-decode",
-    1,
-    2,
-    3,
-    4,
-    "--watchdog-timeout",
-    9000,
-    # NPU DSA KPool widens the logical page to 512, so the mamba track
-    # interval must be a multiple of 512 to land on the radix grid.
-    "--mamba-track-interval",
-    512,
-    "--enable-hierarchical-cache",
-    "--hicache-io-backend",
-    "kernel_ascend",
-    "--hicache-mem-layout",
-    "page_first",
-    *GLM_5_3_FLASH_PD_SEP_SPECULATIVE_ARGS,
+    "--cuda-graph-max-bs-decode",
+    16,
 ]
 
+# The harness injects --no-tokenizer / --worker-urls /
+# --stale-request-timeout-secs into the router command; the stale timeout
+# mirrors --request-timeout-secs, as in the Wiki router command.
 GLM_5_3_FLASH_PD_SEP_MODEL_CONFIG = {
     "model_path": GLM_5_3_FLASH_W8A8_MODEL_PATH,
     "prefill_args": GLM_5_3_FLASH_PD_SEP_PREFILL_ARGS,
     "decode_args": GLM_5_3_FLASH_PD_SEP_DECODE_ARGS,
     "prefill_envs": GLM_5_3_FLASH_PD_SEP_PREFILL_ENVS,
     "decode_envs": GLM_5_3_FLASH_PD_SEP_DECODE_ENVS,
-    "router_args": ["--policy", "round_robin"],
+    "router_args": [
+        "--policy",
+        "round_robin",
+        "--request-timeout-secs",
+        7200,
+        "--retry-max-attempts",
+        1,
+    ],
     "router_envs": {},
 }
 
