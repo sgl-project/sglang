@@ -543,6 +543,29 @@ class SanaWMTransformer3DModel(CachableDiT, LayerwiseOffloadableModuleMixin):
             self._plucker_emb_cache = (key, chunk_plucker, plucker_emb)
         return plucker_emb
 
+    def prepare_graph_camera(
+        self,
+        latent_shape: tuple[int, int, int],
+        camera_conditions: torch.Tensor,
+        chunk_plucker: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor | None]:
+        grid = tuple(
+            size // patch for size, patch in zip(latent_shape, self.patch_size)
+        )
+        if camera_conditions.shape[1] != grid[0]:
+            raise ValueError("Expected one camera condition per latent frame.")
+        raymats = process_camera_conditions_ucpe(
+            camera_conditions, HW=grid, patch_size=self.patch_size
+        ).reshape(camera_conditions.shape[0], -1, 4, 4)
+        plucker = None
+        if self.plucker_embedder is not None and (
+            self.use_chunk_plucker_input or self.use_chunk_plucker_post_attn
+        ):
+            plucker = self._get_plucker_emb(
+                chunk_plucker, latent_token_count=raymats.size(1)
+            )
+        return raymats, plucker
+
     def forward(
         self,
         hidden_states: torch.Tensor,
@@ -552,6 +575,7 @@ class SanaWMTransformer3DModel(CachableDiT, LayerwiseOffloadableModuleMixin):
         camera_conditions: Optional[torch.Tensor] = None,
         chunk_plucker: Optional[torch.Tensor] = None,
         guidance: Optional[torch.Tensor] = None,  # kept for compat
+        prepared_camera: tuple[torch.Tensor, torch.Tensor | None] | None = None,
         **kwargs,
     ) -> torch.Tensor:
         if encoder_hidden_states is None:
@@ -611,7 +635,11 @@ class SanaWMTransformer3DModel(CachableDiT, LayerwiseOffloadableModuleMixin):
 
         # Camera conditioning: UCPE prope_fns + Plücker
         prope_fns = None
-        if camera_conditions is not None:
+        plucker_emb = None
+        if prepared_camera is not None:
+            raymats, plucker_emb = prepared_camera
+            prope_fns = _build_ucpe_apply_fns(self.attention_head_dim, raymats, freqs)
+        elif camera_conditions is not None:
             if camera_conditions.shape[1] != T:
                 raise ValueError(
                     "SANA-WM camera_conditions must be sampled at latent "
@@ -625,7 +653,6 @@ class SanaWMTransformer3DModel(CachableDiT, LayerwiseOffloadableModuleMixin):
             )
 
         # Plücker post-attn embedding (shared across all blocks)
-        plucker_emb = None
         needs_plucker_emb = (
             chunk_plucker is not None
             and self.plucker_embedder is not None

@@ -17,6 +17,9 @@ from sglang.kernels.ops import diffusion as diffusion_ops
 from sglang.kernels.ops.diffusion import BitExactFusionGate, tensors_equal
 from sglang.multimodal_gen.runtime.layers.attention import LocalAttention
 from sglang.multimodal_gen.runtime.utils.logging_utils import init_logger
+from sglang.srt.model_executor.runner_backend_utils.breakable_cuda_graph import (
+    is_in_breakable_cuda_graph,
+)
 
 logger = init_logger(__name__)
 
@@ -2276,6 +2279,11 @@ class BidirectionalGDNUCPESinglePathLiteLA(nn.Module):
         head_dim: int,
         device: torch.device,
     ) -> Tuple[torch.Tensor, torch.Tensor]:
+        # The eager cache only owns the last grid's tables. Record their
+        # construction in the graph so another resolution cannot free them.
+        if is_in_breakable_cuda_graph():
+            return prepare_rope_tables(rotary_emb, N, head_dim, device)
+
         key = (
             "triton_rope_tables",
             N,
@@ -3187,6 +3195,7 @@ class MultiHeadCrossAttention(nn.Module):
             num_heads=num_heads,
             head_size=self.head_dim,
             is_cross_attention=True,
+            capture_dense_attention=True,
         )
 
     def forward(
