@@ -16,6 +16,12 @@ from sglang.srt.distributed.parallel_state import P2PWork
 from sglang.srt.environ import envs
 from sglang.srt.layers.attention.linear.utils import pp_spec_stable_rows_enabled
 from sglang.srt.layers.logits_processor import LogitsProcessorOutput
+from sglang.srt.managers.io_struct import (
+    DestroyWeightsUpdateGroupReqInput,
+    InitWeightsUpdateGroupReqInput,
+    PauseGenerationReqInput,
+    UpdateWeightsFromDistributedReqInput,
+)
 from sglang.srt.managers.overlap_utils import RelayPayload
 from sglang.srt.managers.schedule_batch import FINISH_ABORT, Req, ScheduleBatch
 from sglang.srt.managers.utils import (
@@ -95,6 +101,102 @@ class PPBatchMetadata:
 
 
 class SchedulerPPMixin:
+    # A pause waiting for the in-flight micro-batches to drain, and the inputs
+    # received after it. Class-level defaults like _pp_spec_relay below.
+    _pp_pause_request: Optional[PauseGenerationReqInput] = None
+    _pp_pause_ticks: int = 0
+
+    def _pp_dispatch_input_requests(self: Scheduler, recv_reqs: List) -> None:
+        """Hold a pause, and every input after it, until all stages drain.
+
+        Pausing at once would stop scheduling on this stage while the others
+        still wait on its in-flight micro-batches. Instead no new micro-batch
+        is scheduled for 2 * pp_loop_size iterations, which carries every
+        in-flight one through all stages, and the pause then runs on every
+        stage at the same iteration.
+        """
+        if self._pp_pause_request is not None:
+            self._pp_deferred_requests.extend(recv_reqs)
+            return
+        for index, req in enumerate(recv_reqs):
+            if isinstance(req, PauseGenerationReqInput):
+                self.process_input_requests(recv_reqs[:index])
+                self._pp_pause_request = req
+                self._pp_pause_ticks = 2 * self.pp_loop_size
+                self._pp_deferred_requests = list(recv_reqs[index + 1 :])
+                return
+        self.process_input_requests(recv_reqs)
+
+    def _pp_finish_pause(self: Scheduler) -> None:
+        """Run a held pause once its drain iterations have passed."""
+        req = self._pp_pause_request
+        if req is None:
+            return
+        self._pp_pause_ticks -= 1
+        if self._pp_pause_ticks:
+            return
+        assert all(batch is None for batch in self.mbs)
+        assert not self.last_rank_comm_queue and self.pp_outputs is None
+        self._pp_commit_comm_work(self.send_proxy_work)
+        self._pp_commit_comm_work(self.send_output_work)
+        self._pp_commit_comm_work(self.send_req_work)
+        torch.distributed.barrier(group=self.world_group.cpu_group)
+        if req.mode == "retract":
+            # pause_generation retracts running_batch; gather every micro-batch's
+            # unfinished requests into it first.
+            requests = {}
+            for batch in self.running_mbs + self.last_mbs:
+                if batch is not None:
+                    for item in batch.reqs:
+                        if not item.finished():
+                            requests.setdefault(item.rid, item)
+            if self.chunked_req is not None and not self.chunked_req.finished():
+                requests.setdefault(self.chunked_req.rid, self.chunked_req)
+            self.running_batch = ScheduleBatch(
+                reqs=list(requests.values()), batch_is_full=False
+            )
+            self.last_batch = None
+        self.pause_generation(req)
+        if req.mode == "retract":
+            self.running_mbs = [
+                ScheduleBatch(reqs=[], batch_is_full=False) for _ in self.mbs
+            ]
+            self.last_mbs = [None] * self.pp_loop_size
+            self.mb_metadata = [None] * self.pp_loop_size
+        self._pp_pause_request = None
+        deferred, self._pp_deferred_requests = self._pp_deferred_requests, []
+        self._pp_dispatch_input_requests(deferred)
+
+    def _pp_process_input_requests(self: Scheduler, recv_reqs: List) -> None:
+        """Relay inputs to the next stage, before handling them when they hold a
+        cross-stage weight-update control.
+
+        The handlers of these controls wait for every stage (the NCCL group init
+        and destroy, the broadcast, and the result agreement). Handling one before
+        relaying it leaves the next stage waiting for a relay that never comes.
+        """
+        collective = any(
+            isinstance(
+                req,
+                (
+                    InitWeightsUpdateGroupReqInput,
+                    DestroyWeightsUpdateGroupReqInput,
+                    UpdateWeightsFromDistributedReqInput,
+                ),
+            )
+            for req in recv_reqs
+        )
+        if not collective:
+            self._pp_dispatch_input_requests(recv_reqs)
+        if not self.pp_group.is_last_rank:
+            self._pp_commit_comm_work(self.send_req_work)
+            with torch.profiler.record_function("send_reqs_to_next_stage"):
+                self.send_req_work = self._pp_send_pyobj_to_next_stage(
+                    recv_reqs, async_send=True
+                )
+        if collective:
+            self._pp_dispatch_input_requests(recv_reqs)
+
     # Gated PP+spec relay flow. Class-level default so schedulers that never
     # ran init_pp_loop_state (plain TP, unit-test doubles) read False;
     # init_pp_loop_state overwrites it per instance.
@@ -136,20 +238,17 @@ class SchedulerPPMixin:
                 ) % self.pp_loop_size
                 next_mb_id = (mb_id + 1) % self.pp_loop_size
                 with torch.profiler.record_function("recv_requests"):
-                    recv_reqs = self.ingest_requests()
-                if not self.pp_group.is_last_rank:
-                    self._pp_commit_comm_work(self.send_req_work)
-                    with torch.profiler.record_function("send_reqs_to_next_stage"):
-                        self.send_req_work = self._pp_send_pyobj_to_next_stage(
-                            recv_reqs,
-                            async_send=True,
-                        )
+                    recv_reqs = self.ingest_requests(process=False)
+                    self._pp_process_input_requests(recv_reqs)
                 with torch.profiler.record_function("get_next_batch_to_run"):
-                    plan = self.get_next_batch_to_run(
-                        running_batch=self.running_batch, last_batch=self.last_batch
-                    )
-                    self.running_batch = plan.running_batch
-                    self.mbs[mb_id] = plan.batch_to_run
+                    if self._engine_paused or self._pp_pause_request is not None:
+                        self.mbs[mb_id] = None
+                    else:
+                        plan = self.get_next_batch_to_run(
+                            running_batch=self.running_batch, last_batch=self.last_batch
+                        )
+                        self.running_batch = plan.running_batch
+                        self.mbs[mb_id] = plan.batch_to_run
                 self.running_mbs[mb_id] = self.running_batch
                 cur_batch: Optional[ScheduleBatch] = self.mbs[mb_id]
                 self.cur_batch_for_debug = cur_batch
@@ -207,6 +306,7 @@ class SchedulerPPMixin:
                         self._pp_send_proxy_to_next_stage(result)
 
                 self.pp_outputs = next_pp_outputs
+                self._pp_finish_pause()
 
             # When the server is idle, self-check and re-init some states
             if server_is_idle:
@@ -569,6 +669,7 @@ class SchedulerPPMixin:
             for _ in range(self.pp_loop_size)
         ]
         self.mb_metadata: List[Optional[PPBatchMetadata]] = [None] * self.pp_loop_size
+        self._pp_deferred_requests: List = []
         self.pp_outputs: Optional[PPProxyTensors] = None
         self.last_rank_comm_queue: deque[Tuple[torch.Event, PPProxyTensors]] = deque()
         self._pp_spec_relay = (
