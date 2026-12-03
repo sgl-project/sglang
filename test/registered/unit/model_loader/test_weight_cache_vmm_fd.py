@@ -105,14 +105,18 @@ def _host_vmm(free_bytes=1 << 40):
     free device memory."""
     with (
         mock.patch.object(cuda_vmm_utils, "VmmReservation", _HostReservation),
-        mock.patch.object(
-            cuda_vmm_utils, "tensor_from_pointer", _cpu_tensor_from_pointer
-        ),
+        mock.patch.object(transport, "tensor_from_pointer", _cpu_tensor_from_pointer),
         mock.patch("torch.cuda.synchronize"),
         mock.patch("torch.cuda.empty_cache") as empty_cache,
         mock.patch("torch.cuda.mem_get_info", return_value=(free_bytes, free_bytes)),
     ):
         yield empty_cache
+
+
+def setUpModule():
+    force_cuda_vmm = mock.patch.object(transport, "is_hip", return_value=False)
+    force_cuda_vmm.start()
+    unittest.addModuleCleanup(force_cuda_vmm.stop)
 
 
 def _open_fd_count() -> int:
@@ -392,7 +396,7 @@ class TestVmmExportAndImport(CustomTestCase):
                 mock.patch.object(backend, "_export_fds", return_value=exported),
                 mock.patch.object(client, "_map_imported", side_effect=fake_map),
                 mock.patch.object(
-                    cuda_vmm_utils, "tensor_from_pointer", _cpu_tensor_from_pointer
+                    transport, "tensor_from_pointer", _cpu_tensor_from_pointer
                 ),
             ):
                 backend.send_fetch_state_response(
@@ -800,7 +804,7 @@ class TestAttachAfterAFailedAttach(CustomTestCase):
                 cuda_vmm_utils, "_get_cuda_driver", return_value=self.driver
             ),
             mock.patch.object(
-                cuda_vmm_utils, "tensor_from_pointer", _cpu_tensor_from_pointer
+                transport, "tensor_from_pointer", _cpu_tensor_from_pointer
             ),
         ):
             patcher.start()
