@@ -22,6 +22,7 @@ from sglang.srt.mem_cache.kv.alloc.demand import KVDemand
 from sglang.srt.mem_cache.radix_cache import RadixKey
 from sglang.srt.mem_cache.unified_cache.cache_action import BackupKV
 from sglang.srt.mem_cache.unified_cache.component_type import ComponentType
+from sglang.srt.runtime_context import get_context
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.hicache_write_back_fixtures import (
     BATCH_TOKENS,
@@ -238,7 +239,9 @@ class _WriteBackBatchingSuite:
         scheduler = Scheduler.__new__(Scheduler)
         scheduler.running_batch = SimpleNamespace(is_empty=lambda: False)
         scheduler.last_batch = None
-        scheduler.enable_overlap = False
+        self.enterContext(
+            get_context().override_server_args(disable_overlap_schedule=True)
+        )
         scheduler._pp_microbatches_drained = lambda: True
         scheduler.pause_state = SimpleNamespace(paused=False)
         scheduler.request_receiver = SimpleNamespace(has_pending=lambda: False)

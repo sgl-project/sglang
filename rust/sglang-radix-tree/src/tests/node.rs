@@ -1117,6 +1117,44 @@ fn cache_salt_is_a_distinct_child_namespace_dimension() -> Result<(), TreeCoreRu
 }
 
 #[test]
+fn request_cache_salt_is_metadata_not_cache_identity() {
+    let internal = KeyNamespaceRef::new(None, Some("sglang-mm-v1:internal"));
+    assert_eq!(
+        internal.to_owned().request_cache_salt().as_deref(),
+        Some("sglang-mm-v1:internal")
+    );
+    for user_salt in [None, Some("tenant-a")] {
+        let labeled = internal.with_request_cache_salt(user_salt);
+        assert_eq!(labeled, internal);
+        let owned = labeled.to_owned();
+        let shared = owned.clone();
+        assert!(owned.ptr_eq(&shared));
+        assert_eq!(owned, shared);
+        let engine_namespace = internal.to_owned();
+        assert!(!owned.ptr_eq(&engine_namespace));
+        assert_eq!(owned, engine_namespace);
+        assert_eq!(owned.request_cache_salt(), user_salt.map(Arc::from));
+        let mut plain_hash = DefaultHasher::new();
+        let mut labeled_hash = DefaultHasher::new();
+        internal.hash(&mut plain_hash);
+        owned.hash(&mut labeled_hash);
+        assert_eq!(plain_hash.finish(), labeled_hash.finish());
+        let separate = owned.as_ref().to_owned();
+        assert!(!owned.ptr_eq(&separate));
+        assert_eq!(owned, separate);
+        assert_eq!(separate.request_cache_salt(), owned.request_cache_salt());
+    }
+    assert_eq!(KeyNamespace::default().request_cache_salt(), None);
+    assert!(KeyNamespace::default().ptr_eq(&KeyNamespace::default()));
+    let metadata_only = KeyNamespace::default().with_request_cache_salt(Some("tenant-a"));
+    assert_eq!(metadata_only, KeyNamespace::default());
+    assert!(!metadata_only.ptr_eq(&KeyNamespace::default()));
+    assert!(!KeyNamespace::default().ptr_eq(&metadata_only));
+    assert_eq!(KeyNamespaceRef::default().request_cache_salt(), None);
+    assert_eq!(KeyNamespaceRef::new(None, None).request_cache_salt(), None);
+}
+
+#[test]
 fn namespace_hashing_uses_the_cached_digest_but_equality_checks_strings() {
     let long_extra_key = "x".repeat(64 * 1024);
     let long_cache_salt = "y".repeat(64 * 1024);
@@ -1133,11 +1171,13 @@ fn namespace_hashing_uses_the_cached_digest_but_equality_checks_strings() {
     let first = KeyNamespaceRef {
         extra_key: Some("adapter-a"),
         cache_salt: Some("tenant-a"),
+        request_cache_salt: None,
         hash: 7,
     };
     let second = KeyNamespaceRef {
         extra_key: Some("adapter-b"),
         cache_salt: Some("tenant-b"),
+        request_cache_salt: None,
         hash: 7,
     };
     assert_ne!(first, second);

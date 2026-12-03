@@ -1,17 +1,20 @@
-"""gfx950 host-pool budgets: the amdgpu driver pins host memory only up to its TTM
-page limit, past which hipHostMalloc fails while RAM is still free.
-
-The shared HiCache sizing code calls the helpers below unconditionally; each one
-leaves main's behavior unchanged off gfx950."""
+"""ROCm host-pool budgets: the amdgpu driver pins host memory only up to its TTM
+page limit, and hipHostMalloc'd pools only up to the GTT left free, past which
+hipHostMalloc fails while RAM is still free. Off gfx950 only the GTT bound applies."""
 
 from __future__ import annotations
 
 import logging
 import resource
-from typing import TYPE_CHECKING, Optional
+from pathlib import Path
+from typing import TYPE_CHECKING, Optional, Union
 
 from sglang.srt.environ import envs
 from sglang.srt.mem_cache.pool_host import base
+from sglang.srt.mem_cache.pool_host.common import (
+    HostTensorAllocator,
+    hip_host_memory_is_gtt,
+)
 from sglang.srt.utils import is_gfx95_supported
 
 if TYPE_CHECKING:
@@ -23,24 +26,53 @@ logger = logging.getLogger(__name__)
 ROCM_PINNED_RESERVE_BYTES: int = 4 * (1024**3)
 
 
-def rocm_pinnable_share_bytes() -> Optional[int]:
-    """A local rank's share of the host memory the amdgpu driver can pin: the TTM
-    page limit (half of RAM by default), past which hipHostMalloc fails while RAM
-    is still free. None off gfx950 or when the limit is not visible."""
-    if not is_gfx95_supported():
-        return None
-    try:
-        with open("/sys/module/ttm/parameters/pages_limit") as f:
-            limit = int(f.read()) * resource.getpagesize()
-    except (OSError, ValueError):
+def rocm_pinnable_share_bytes(
+    allocator: Optional[Union[HostTensorAllocator, type[HostTensorAllocator]]],
+) -> Optional[int]:
+    """A local rank's share of the host memory the amdgpu driver pins through
+    ``allocator``: the TTM page limit on gfx950 (half of RAM by default) and the
+    free GTT when the memory is hipHostMalloc'd. None when neither is visible."""
+    limits = []
+    if is_gfx95_supported():
+        limits.append(_ttm_limit_bytes())
+    if hip_host_memory_is_gtt(allocator):
+        limits.append(_gtt_free_bytes())
+    visible_limits = [limit for limit in limits if limit is not None]
+    if not visible_limits:
         return None
     ranks = base.ranks_per_host()
-    return (limit - ROCM_PINNED_RESERVE_BYTES * ranks) // ranks
+    return (min(visible_limits) - ROCM_PINNED_RESERVE_BYTES * ranks) // ranks
 
 
-def clamp_plain_budget(plain: int) -> int:
+def _ttm_limit_bytes() -> Optional[int]:
+    try:
+        with open("/sys/module/ttm/parameters/pages_limit") as f:
+            return int(f.read()) * resource.getpagesize()
+    except (OSError, ValueError):
+        return None
+
+
+def _gtt_free_bytes(sysfs_root: Path = Path("/sys/class/drm")) -> Optional[int]:
+    """GTT left for hipHostMalloc. Every process's pools are charged to one card's
+    GTT whichever GPU it runs on, other engines' included, so take the least free."""
+    free = []
+    for device in sysfs_root.glob("card*/device"):
+        try:
+            total = int((device / "mem_info_gtt_total").read_text())
+            used = int((device / "mem_info_gtt_used").read_text())
+        except (OSError, ValueError):
+            continue
+        free.append(total - used)
+    return min(free, default=None)
+
+
+def clamp_plain_budget(
+    *,
+    plain: int,
+    allocator: Optional[Union[HostTensorAllocator, type[HostTensorAllocator]]],
+) -> int:
     """A rank's plain host budget, bounded by its pinnable share where visible."""
-    pinnable = rocm_pinnable_share_bytes()
+    pinnable = rocm_pinnable_share_bytes(allocator)
     if pinnable is not None:
         plain = min(plain, pinnable)
     return plain
