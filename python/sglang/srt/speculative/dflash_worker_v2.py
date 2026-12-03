@@ -306,7 +306,10 @@ class _XPressDraftSampler:
             device=device,
         )
 
-    def __call__(self, hidden_states, input_ids):
+    def prepare_step(self, *, bs: int, sampling_info: SamplingBatchInfo) -> None:
+        pass
+
+    def __call__(self, hidden_states, input_ids, req_pool_indices=None):
         b = self.block_size
         n = hidden_states.shape[0] // b
         hidden = hidden_states.view(n, b, -1)
@@ -336,16 +339,6 @@ def _validate_xpress_lm_head(lm_head, xpress_head, draft_config):
         )
     if weight.dtype != xpress_head.w2.weight.dtype:
         raise ValueError("XPress refiner and target LM head must use the same dtype.")
-
-
-def _commit_accept(candidates, accept_len, bonus_tokens):
-    """The committed block: drafted tokens shifted left, the bonus at the accept
-    boundary. Returns it with the commit lengths."""
-    out_tokens = torch.empty_like(candidates, dtype=torch.int64)
-    out_tokens[:, :-1].copy_(candidates[:, 1:])
-    out_tokens[:, -1].fill_(0)
-    out_tokens.scatter_(1, accept_len.to(torch.int64)[:, None], bonus_tokens[:, None])
-    return out_tokens, accept_len.to(torch.int32) + 1
 
 
 def _resolve_dflash_embedding_module(draft_model, target_model):
@@ -1565,7 +1558,6 @@ class DFlashWorkerV2(BaseSpecWorker):
         lm_head = self._sampling_lm_head
         if lm_head is None:
             return _eager("no sampling lm_head")
-        sampling_params_table = self.draft_model_runner.sampling_params_pool.table
 
         if self.xpress is not None:
             return _XPressDraftSampler(
@@ -1575,6 +1567,8 @@ class DFlashWorkerV2(BaseSpecWorker):
                 max_bs=max(get_exec().graph.cuda_graph_config.decode.bs),
                 device=self.device,
             )
+
+        sampling_params_table = self.draft_model_runner.sampling_params_pool.table
 
         # A gate-admitted quantized head is capture-safe: the target's own
         # logits path already runs the same kernel under CUDA graphs.

@@ -9,7 +9,8 @@ import torch
 import torch.nn.functional as F
 from torch import nn
 
-from sglang.srt.models.dflash import DFlashDraftModel, _radix_topk
+from sglang.kernels.ops.sampling.topk import radix_topk
+from sglang.srt.models.dflash import DFlashDraftModel
 from sglang.srt.speculative import xpress_kernels
 
 
@@ -110,7 +111,7 @@ class XPressRefinerHead(nn.Module):
 
         if self.topc:
             c = min(self.topc, v)
-            base_c, cand = _radix_topk(base_logits[:, 1:].reshape(rows, v), c)
+            base_c, cand = radix_topk(base_logits[:, 1:].reshape(rows, v), c)
             w2c = self.w2.weight[cand].reshape(rows, c, self.rank)
             for _ in range(num_passes):
                 xpress_kernels.xpress_latent_pass(
