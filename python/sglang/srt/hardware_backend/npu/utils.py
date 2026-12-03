@@ -112,7 +112,10 @@ def use_npu_arch35_mxfp8_wo_a(
     ):
         return False
     weight_block_size = getattr(quant_config, "weight_block_size", None)
-    return tuple(weight_block_size or ()) == (128, 128)
+    # V4.1-Flash ships 32x32 ue8m0 blocks. The layout pass expands each block
+    # to the 1x32 MXFP8 groups the Ascend 950 batched GEMM consumes, so both
+    # block shapes are valid here.
+    return tuple(weight_block_size or ()) in ((128, 128), (32, 32))
 
 
 class NPUACLFormat(IntEnum):

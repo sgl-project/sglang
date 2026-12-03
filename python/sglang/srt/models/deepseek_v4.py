@@ -1638,6 +1638,139 @@ class MQALayer(MqaAttentionBase):
         wo_a = self.wo_a.weight.view(self.n_local_groups, self.o_lora_rank, -1)
         self.mega_wo_a = quantize_wo_a(interleave_output_columns(wo_a))
 
+    def setup_v41f_wv_o_proj(self) -> None:
+        """Prepare the DeepGEMM fused WV+O projection for NPU decode.
+
+        ``experimental.v41f_wv_o_proj`` fuses the wo_a MXFP8 batched GEMM, the
+        intermediate activation quant and the wo_b GEMM into one kernel. It is
+        only valid for the fixed V4.1-Flash geometry on a full 32-core Ascend
+        950 with unsharded attention (attn_tp == 1); every other configuration
+        keeps the two-step path.
+        """
+        self.use_v41f_wv_o_proj = False
+        self._v41f_wv = None
+        self._v41f_o = None
+        if not getattr(type(self), "_v41f_setup_diag_logged", False):
+            type(self)._v41f_setup_diag_logged = True
+            _d = {
+                "layer_id": self.layer_id,
+                "obj_id": id(self),
+                "is_npu": _is_npu,
+                "arch35_wo_a": bool(self.use_npu_arch35_mxfp8_wo_a),
+                "env": bool(envs.SGLANG_NPU_V41F_WV_O_PROJ.get()),
+                "attn_tp_size": self.attn_tp_size,
+                "n_local_groups": self.n_local_groups,
+                "geom": (
+                    self.n_heads,
+                    self.qk_nope_head_dim + self.qk_rope_head_dim,
+                    self.o_lora_rank,
+                    self.hidden_size,
+                ),
+                "wo_b_bias_none": self.wo_b.bias is None,
+                "wv_dtype": str(self.wo_a.weight.dtype),
+                "o_dtype": str(self.wo_b.weight.dtype),
+                "wv_sf": getattr(self.wo_a, "weight_scale_inv", None) is not None,
+                "o_sf": getattr(self.wo_b, "weight_scale_inv", None) is not None,
+            }
+            try:
+                import deep_gemm
+
+                _d["has_v41f_op"] = hasattr(
+                    getattr(deep_gemm, "experimental", None), "v41f_wv_o_proj"
+                )
+                _d["num_sms"] = deep_gemm.get_num_sms()
+            except Exception as _e:
+                _d["deep_gemm_err"] = repr(_e)
+            logger.info("v41f setup diag: %s", _d)
+        if not _is_npu or not self.use_npu_arch35_mxfp8_wo_a:
+            return
+        if not envs.SGLANG_NPU_V41F_WV_O_PROJ.get():
+            return
+        if self.attn_tp_size != 1 or self.n_local_groups != 8:
+            return
+        if (
+            self.n_heads,
+            self.qk_nope_head_dim + self.qk_rope_head_dim,
+            self.o_lora_rank,
+            self.hidden_size,
+        ) != (64, 512, 1024, 5120):
+            return
+        if self.wo_b.bias is not None:
+            return
+        try:
+            import deep_gemm
+        except Exception:
+            return
+        exp = getattr(deep_gemm, "experimental", None)
+        if exp is None or not hasattr(exp, "v41f_wv_o_proj"):
+            return
+        if deep_gemm.get_num_sms() != 32:
+            return
+        wv = self.wo_a.weight
+        o_w = self.wo_b.weight
+        wv_sf = getattr(self.wo_a, "weight_scale_inv", None)
+        o_sf = getattr(self.wo_b, "weight_scale_inv", None)
+        if (
+            wv.dtype != torch.float8_e4m3fn
+            or o_w.dtype != torch.float8_e4m3fn
+            or wv_sf is None
+            or o_sf is None
+        ):
+            return
+        def _sf_to_fp32(sf: torch.Tensor) -> torch.Tensor:
+            # The checkpoint stores UE8M0 bytes; the loader may hand us fp32
+            # (exact powers of two), e8m0 or raw uint8. Normalize to fp32 so
+            # DeepGEMM can cast it back to ue8m0 inside the layout transform.
+            if sf.dtype == torch.float32:
+                return sf
+            if sf.dtype == torch.float8_e8m0fnu:
+                sf = sf.view(torch.uint8)
+            if sf.dtype == torch.uint8:
+                return (sf.to(torch.int32) << 23).view(torch.float32)
+            return sf.to(torch.float32)
+
+        # Raw (pre-quant-postprocess) checkpoint layout:
+        #   wo_a.weight [G*R, D]  -> kernel wants [G, R, D] contiguous
+        #   wo_a.scale  [G*R/32, D/32] -> [G, R, D/64] int16 MN-major
+        #   wo_b.weight [hidden, G*R] -> kernel wants [hidden, G*R] contiguous
+        #   wo_b.scale  [hidden/32, G*R/32] -> [hidden, G*R/64] int16 MN-major
+        wv_input_dim = wv.shape[-1]
+        wv_data = (
+            wv.view(self.n_local_groups, self.o_lora_rank, wv_input_dim)
+            .detach()
+            .contiguous()
+        )
+        o_data = (
+            o_w if o_w.shape[0] == self.hidden_size else o_w.transpose(0, 1)
+        ).detach().contiguous()
+
+        wv_sf_f32 = _sf_to_fp32(wv_sf.detach()).contiguous().reshape(
+            self.n_local_groups, self.o_lora_rank // 32, wv_input_dim // 32
+        )
+        wv_scale = deep_gemm.transform_sf_into_required_layout(
+            wv_sf_f32,
+            self.o_lora_rank,
+            wv_input_dim,
+            recipe=(1, 32, 32),
+            num_groups=self.n_local_groups,
+            is_sfa=False,
+        )
+
+        o_sf_f32 = _sf_to_fp32(o_sf.detach()).contiguous()
+        if o_sf_f32.shape[0] != o_data.shape[0] // 32:
+            o_sf_f32 = o_sf_f32.transpose(0, 1).contiguous()
+        o_scale = deep_gemm.transform_sf_into_required_layout(
+            o_sf_f32.reshape(o_data.shape[0] // 32, o_data.shape[1] // 32),
+            o_data.shape[0],
+            o_data.shape[1],
+            recipe=(1, 32, 32),
+            is_sfa=False,
+        )
+
+        self._v41f_wv = (wv_data, wv_scale)
+        self._v41f_o = (o_data, o_scale)
+        self.use_v41f_wv_o_proj = True
+
     def accepts_deepgemm_mxfp8_input(self) -> bool:
         return self.fuse_wqa_wkv and self.wqkv_a.deepgemm_mxfp8_input
 
@@ -3022,6 +3155,10 @@ class MQALayer(MqaAttentionBase):
                     **({} if inv_rope is None else {"inv_rope": inv_rope}),
                 )
             o = o[:, tp_slice, :]
+        if self._can_use_v41f_wv_o_proj(
+            o, forward_batch, inv_rope, wo_a_quant_freqs, defer_all_reduce
+        ):
+            return self._project_wv_o_fused(o, positions, forward_batch)
         o = self._project_wo_a(
             o,
             positions=positions,
@@ -3205,6 +3342,89 @@ class MQALayer(MqaAttentionBase):
                     )
 
         return o
+
+    def _can_use_v41f_wv_o_proj(
+        self, o, forward_batch, inv_rope, wo_a_quant_freqs, defer_all_reduce
+    ) -> bool:
+        _is_decode = forward_batch.forward_mode.is_decode()
+        _seen = getattr(type(self), "_v41f_rt_diag_seen", None)
+        if _seen is None:
+            _seen = set()
+            type(self)._v41f_rt_diag_seen = _seen
+        _mode = "decode" if _is_decode else "prefill"
+        if _mode not in _seen:
+            _seen.add(_mode)
+            _d = {
+                "layer_id": self.layer_id,
+                "obj_id": id(self),
+                "mode": _mode,
+                "use_v41f": self.use_v41f_wv_o_proj,
+                "defer_all_reduce": defer_all_reduce,
+                "inv_rope_none": inv_rope is None,
+                "wo_a_quant_freqs_none": wo_a_quant_freqs is None,
+                "is_tensor": isinstance(o, torch.Tensor),
+                "T": o.shape[0] if isinstance(o, torch.Tensor) else None,
+                "dtype": str(o.dtype) if isinstance(o, torch.Tensor) else None,
+                "is_decode": _is_decode,
+            }
+            try:
+                import deep_gemm
+
+                _d["num_sms"] = deep_gemm.get_num_sms()
+            except Exception as _e:
+                _d["deep_gemm_err"] = repr(_e)
+            logger.info("v41f runtime diag: %s", _d)
+        if (
+            not self.use_v41f_wv_o_proj
+            or defer_all_reduce
+            or inv_rope is not None
+            or wo_a_quant_freqs is not None
+            or not isinstance(o, torch.Tensor)
+            or o.shape[0] == 0
+            or o.dtype != torch.bfloat16
+            or not forward_batch.forward_mode.is_decode()
+        ):
+            return False
+        import deep_gemm
+
+        return deep_gemm.get_num_sms() == 32
+
+    def _project_wv_o_fused(self, o, positions, forward_batch):
+        if not getattr(self, "_v41f_wv_o_proj_logged", False):
+            logger.info(
+                "v41f_wv_o_proj called: T=%d hidden=%d", o.shape[0], self.hidden_size
+            )
+            self._v41f_wv_o_proj_logged = True
+        # Fused path consumes the post-attention output exactly like the NPU
+        # wo_a branch: inverse RoPE in place, then view to [T, G, D].
+        cos4, sin4 = self._get_npu_rope_position_cache(
+            forward_batch, positions, o.dtype, inverse=True
+        )
+        Dsv4NpuRoPE.apply_rotary_mul_inplace(
+            o,
+            None,
+            cos4,
+            sin4,
+            qk_nope_dim=self.qk_nope_head_dim,
+        )
+        o = o.view(o.shape[0], self.n_local_groups, -1)
+        x_fp8, x_scale = torch_npu.npu_dynamic_mx_quant(
+            o, dst_type=torch.float8_e4m3fn
+        )
+        # [T, G, D/64, 2] u8 -> int16 [T, G, D/64], then MN-major for the kernel.
+        x_sf = x_scale.contiguous().view(torch.int16).squeeze(-1)
+        x_sf = x_sf.permute(1, 2, 0).contiguous().permute(2, 0, 1)
+        y = torch.empty(
+            (x_fp8.shape[0], self.hidden_size),
+            dtype=torch.bfloat16,
+            device=x_fp8.device,
+        )
+        import deep_gemm
+
+        deep_gemm.experimental.v41f_wv_o_proj(
+            (x_fp8, x_sf), self._v41f_wv, self._v41f_o, y
+        )
+        return y
 
     def _project_wo_b(self, o, defer_all_reduce: bool = False):
         from sglang.srt.layers.moe.utils import should_skip_mlp_all_reduce
@@ -5460,6 +5680,7 @@ class DeepseekV4ForCausalLM(
         for module in self.modules():
             if isinstance(module, MQALayer):
                 module.setup_mega_attention()
+                module.setup_v41f_wv_o_proj()
 
         if is_nextn:
             return

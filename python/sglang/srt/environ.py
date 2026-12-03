@@ -1320,6 +1320,10 @@ class Envs:
     # Requantization is lossy (128x128 FP32 scales -> 1x32 UE8M0): enable
     # explicitly for performance after validating workload accuracy.
     SGLANG_NPU_ARCH35_REQUANT_BLOCK_FP8 = EnvBool(False)
+    # Fuse the V4.1-Flash decode WV (wo_a) + O (wo_b) projections into the
+    # DeepGEMM experimental.v41f_wv_o_proj kernel when the geometry, FP8
+    # weights and 32-core budget all match. Set to 0 to keep the two-step path.
+    SGLANG_NPU_V41F_WV_O_PROJ = EnvBool(True)
     SGLANG_NPU_USE_MULTI_STREAM = EnvBool(False)
     # Kimi-K3 attention-TP shared experts: overlap AG / MLP / RS with the
     # routed front / DeepEP dispatch / routed GEMMs, respectively.
