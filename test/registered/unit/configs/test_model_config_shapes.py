@@ -165,6 +165,26 @@ class TestModelConfigShapes(CustomTestCase):
                 self.assertEqual(hf_config.full_attention_layer_ids, [0])
                 self.assertEqual(hf_config.linear_layer_ids, [])
 
+        # A KDA (Ling-V3) draft: its linear-state cache describes no layers.
+        from sglang.srt.runtime_context import get_context
+
+        kda = BailingHybridConfig(
+            num_hidden_layers=8,
+            layer_group_size=4,
+            short_conv_kernel_size=4,
+            architectures=["BailingMoeV3ForCausalLM"],
+        )
+        self.assertTrue(kda.use_kda)
+        model_config = ModelConfig.__new__(ModelConfig)
+        model_config.is_draft_model = True
+        model_config.speculative_algorithm = "EAGLE"
+        model_config.hf_config = kda
+        model_config.hf_text_config = kda
+        model_config._config_draft_model()
+        self.assertEqual(kda.linear_layer_ids, [])
+        with get_context().override_server_args():
+            self.assertEqual(kda.mamba2_cache_params.layers, [])
+
         target = BailingHybridConfig(
             num_hidden_layers=8,
             layer_group_size=4,
