@@ -587,7 +587,10 @@ class SchedulerBatchResultProcessor:
                         self._apply_prefill_grammar(
                             req=req,
                             next_token_id=next_token_id,
-                            already_advanced=result.output_ids is not None,
+                            # The sampling barrier may have advanced the FSM over
+                            # this token; a prefill-only batch sampled no token.
+                            advance=result.output_ids is None
+                            and not batch.is_prefill_only,
                         )
 
                 else:
@@ -910,10 +913,9 @@ class SchedulerBatchResultProcessor:
         )
 
     def _apply_prefill_grammar(
-        self, *, req: Req, next_token_id: int, already_advanced: bool = False
+        self, *, req: Req, next_token_id: int, advance: bool
     ) -> None:
-        # The sampling barrier may have advanced the FSM over this token already.
-        if not already_advanced:
+        if advance:
             # FIXME: this try-except block is for handling unexpected xgrammar issue.
             try:
                 req.grammar.accept_token(next_token_id)

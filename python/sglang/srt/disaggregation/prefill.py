@@ -1356,7 +1356,8 @@ class SchedulerDisaggregationPrefillMixin:
                     continue
 
                 req.output_ids.append(next_token_id)
-                if req.grammar is not None:
+                # A prefill-only batch sampled no token for its grammar to accept.
+                if req.grammar is not None and not batch.is_prefill_only:
                     try:
                         req.grammar.accept_token(next_token_id)
                     except ValueError as e:
