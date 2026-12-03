@@ -1,29 +1,43 @@
 """Exercise the allocation policy through production transport and queue methods."""
 
 import threading
+import time
 import unittest
 from collections import defaultdict, deque
 from concurrent.futures import ThreadPoolExecutor, TimeoutError
 from types import MethodType, SimpleNamespace
 from unittest.mock import MagicMock, Mock, call, patch
 
-import torch
+import numpy as np
 
-from sglang.srt.arg_groups.pd_disaggregation_hook import handle_pd_disaggregation
 from sglang.srt.disaggregation.base import KVPoll
 from sglang.srt.disaggregation.common.bootstrap import DeferredBootstrap
-from sglang.srt.disaggregation.common.conn import CommonKVReceiver, PrefillServerInfo
+from sglang.srt.disaggregation.common.conn import (
+    CommonKVReceiver,
+    KVTransferError,
+    PrefillServerInfo,
+)
 from sglang.srt.disaggregation.common.utils import TransferKVChunk
 from sglang.srt.disaggregation.decode import DecodePreallocQueue, DecodeRequest
 from sglang.srt.disaggregation.fake.conn import FakeKVSender
-from sglang.srt.disaggregation.mode import FAKE_BOOTSTRAP_HOST
+from sglang.srt.disaggregation.mode import FAKE_BOOTSTRAP_HOST, DisaggregationMode
 from sglang.srt.disaggregation.mooncake.conn import (
     MooncakeKVManager,
     MooncakeKVReceiver,
     MooncakeKVSender,
 )
-from sglang.srt.disaggregation.prefill import SchedulerDisaggregationPrefillMixin
-from sglang.srt.managers.schedule_batch import Req
+from sglang.srt.disaggregation.pp_consensus_store import PPConsensusStore
+from sglang.srt.disaggregation.prefill import (
+    PrefillBootstrapQueue,
+    SchedulerDisaggregationPrefillMixin,
+)
+from sglang.srt.disaggregation.utils import (
+    TransferBackend,
+    poll_and_all_reduce_prefill_pp_sections,
+)
+from sglang.srt.distributed.communication_tags import P2PTag
+from sglang.srt.distributed.pp_sync_window import PPSyncSendWindow
+from sglang.srt.managers.req import Req
 from sglang.srt.managers.scheduler import Scheduler
 from sglang.srt.managers.scheduler_components.request_list import (
     IndexedReqList,
@@ -31,24 +45,36 @@ from sglang.srt.managers.scheduler_components.request_list import (
     ListKind,
     move,
 )
-from sglang.srt.managers.utils import GenerationBatchResult
+from sglang.srt.managers.scheduler_pp_mixin import SchedulerPPMixin
 from sglang.srt.mem_cache.base_prefix_cache import (
     CacheRequestHandle,
     CacheRequestOutcome,
 )
 from sglang.srt.mem_cache.memory_pool import ReqToTokenPool
-from sglang.srt.runtime_context import get_context, publish, reset_context
+from sglang.srt.runtime_context import (
+    get_context,
+    get_parallel,
+    publish,
+    reset_context,
+)
 from sglang.srt.sampling.sampling_params import SamplingParams
 from sglang.srt.server_args import ServerArgs
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.scheduler_test_utils import (
     FakeReq,
     decode_queue,
+    leaving_retirer,
     release_only_retirer,
 )
 from sglang.test.test_utils import CustomTestCase, enter_scope
 
 register_cpu_ci(est_time=11, suite="base-a-test-cpu")
+
+# The decode manager's control endpoint in TestAllocationIntegration.
+DECODE = ("decode", 2)
+# Decode's complete transfer info for room 1, as the prefill bootstrap thread
+# receives it (no destination indices: nothing here runs the transfer worker).
+TRANSFER_INFO = [b"1", b"decode", b"2", b"decode:5", b"", b"", b"", b"1"]
 
 
 class _ChunkedSlot(SimpleNamespace):
@@ -57,41 +83,16 @@ class _ChunkedSlot(SimpleNamespace):
     chunked_req = Scheduler.chunked_req
 
 
-class TestAllocationConfiguration(CustomTestCase):
-    def test_unsupported_modes_fail_explicitly(self):
-        combinations = [
-            {"disaggregation_mode": "null"},
-            {"disaggregation_transfer_backend": "nixl"},
-            {"tp_size": 2},
-            {"pp_size": 2},
-            {"attn_cp_size": 2},
-            {"dcp_size": 2},
-            {"enable_hisparse": True},
-            {
-                "disaggregation_mode": "decode",
-                "disaggregation_decode_host_receive_threshold": 0.5,
-            },
-            {"enable_pd_role_switch": True},
-            {"language_only": True},
-            {
-                "enable_hierarchical_cache": True,
-                "hicache_write_policy": "write_through",
-            },
-            {
-                "disaggregation_mode": "decode",
-                "disaggregation_decode_enable_radix_cache": True,
-            },
-        ]
-        for changed in combinations:
-            with self.subTest(changed=changed):
-                values = dict(
-                    model_path="dummy",
-                    disaggregation_mode="prefill",
-                    disaggregation_decode_allocation_policy="prefill_complete",
-                )
-                values.update(changed)
-                with self.assertRaisesRegex(ValueError, "prefill_complete"):
-                    handle_pd_disaggregation(ServerArgs(**values))
+class _BroadcastGroup:
+    """Stands in for the PP group's object broadcast in one process."""
+
+    def __init__(self):
+        self.obj = None
+
+    def broadcast_object(self, obj, src=0):
+        if obj is not None:
+            self.obj = obj
+        return self.obj
 
 
 class TestAllocationIntegration(CustomTestCase):
@@ -134,6 +135,7 @@ class TestAllocationIntegration(CustomTestCase):
         mgr.enable_staging = False
         mgr.is_dummy_cp_rank = False
         mgr._staging_outstanding = {}
+        mgr._staging_lock = threading.Lock()
         mgr._prefill_unique_rank = Mock(return_value=0)
         mgr.get_session_id = Mock(return_value="decode-session")
         mgr._send_multipart_locked = lambda endpoint, msg, **kw: self.wire.append(
@@ -144,30 +146,56 @@ class TestAllocationIntegration(CustomTestCase):
     def flush(self):
         while self.wire:
             endpoint, msg = self.wire.popleft()
-            if endpoint == "tcp://prefill:1":
-                self.prefill._handle_bootstrap_message(msg)
-            else:
-                self.assertEqual(endpoint, "tcp://decode:2")
-                room, status, rank, reason = self.decode.parse_kv_status_message(msg)
-                self.decode.apply_prefill_status(
-                    bootstrap_room=room,
-                    status=status,
-                    prefill_rank=rank,
-                    failure_reason=reason,
-                )
+            ip, port = endpoint.removeprefix("tcp://").split(":")
+            mgr = self.endpoints[(ip, int(port))]
+            if mgr.deferred_bootstrap is not None:
+                mgr._handle_bootstrap_message(msg)
+                continue
+            room, status, rank, reason = mgr.parse_kv_status_message(msg)
+            mgr.apply_prefill_status(
+                bootstrap_room=room,
+                status=status,
+                prefill_rank=rank,
+                failure_reason=reason,
+            )
+
+    def pp_stages(self, pp_size):
+        """Prefill managers of one PP server; stage statuses replicate to stage 0."""
+        group = _BroadcastGroup()
+        stages = [self.prefill]
+        for pp_rank in range(1, pp_size):
+            stages.append(self.manager("prefill", 1 + 2 * pp_rank))
+        for pp_rank, mgr in enumerate(stages):
+            mgr.request_status = PPConsensusStore(pp_size, pp_rank, group)
+            self.addCleanup(mgr.request_status.close)
+            mgr._prefill_unique_rank = Mock(return_value=pp_rank)
+            self.endpoints[(mgr.local_ip, mgr.rank_port)] = mgr
+        return stages
+
+    def wait_until(self, condition):
+        deadline = time.monotonic() + 5
+        while not condition():
+            self.assertLess(time.monotonic(), deadline, "condition not met")
+            time.sleep(0.01)
 
     def sender(self, room=1):
         return MooncakeKVSender(self.prefill, "prefill:8998", room)
 
-    def receiver(self, room=1, policy="prefill_complete"):
-        receiver = MooncakeKVReceiver(self.decode, "prefill:8998", room)
-        receiver.bootstrap_infos = [{"rank_ip": "prefill", "rank_port": 1}]
-        self.decode.prefill_info_table = {
+    def receiver(
+        self, room=1, policy="prefill_complete", stages=None, decode=None, fan_in=1
+    ):
+        stages = stages or [self.prefill]
+        decode = decode or self.decode
+        receiver = MooncakeKVReceiver(decode, "prefill:8998", room)
+        receiver.bootstrap_infos = [
+            {"rank_ip": mgr.local_ip, "rank_port": mgr.rank_port} for mgr in stages
+        ]
+        decode.prefill_info_table = {
             receiver.bootstrap_addr: PrefillServerInfo(
                 attn_tp_size=1,
                 attn_cp_size=1,
                 dp_size=1,
-                pp_size=1,
+                pp_size=len(stages),
                 page_size=1,
                 kv_cache_dtype=None,
                 follow_bootstrap_room=True,
@@ -175,17 +203,20 @@ class TestAllocationIntegration(CustomTestCase):
                 target_tp_rank=0,
                 target_tp_ranks=[0],
                 target_cp_ranks=[0],
-                target_pp_ranks=[0],
-                required_dst_info_num=1,
-                required_prefill_response_num=1,
+                target_pp_ranks=list(range(len(stages))),
+                required_dst_info_num=fan_in,
+                required_prefill_response_num=len(stages),
             )
         }
-        sock = SimpleNamespace(
-            send_multipart=lambda msg: self.wire.append(("tcp://prefill:1", msg))
-        )
-        receiver._connect_to_bootstrap_server = Mock(
-            return_value=(sock, threading.Lock())
-        )
+
+        def connect(info):
+            endpoint = f"tcp://{info['rank_ip']}:{info['rank_port']}"
+            sock = SimpleNamespace(
+                send_multipart=lambda msg: self.wire.append((endpoint, msg))
+            )
+            return sock, threading.Lock()
+
+        receiver._connect_to_bootstrap_server = Mock(side_effect=connect)
         with patch.object(receiver, "_setup_bootstrap_infos"):
             receiver.init(0)
         return receiver
@@ -198,6 +229,20 @@ class TestAllocationIntegration(CustomTestCase):
         sender.mark_prefill_complete()
         self.flush()
         self.assertEqual(receiver.poll(), KVPoll.WaitingForInput)
+
+    def test_decode_ranks_pulling_one_prefill_rank_all_admit(self):
+        """Decode DCP ranks sharing a prefill rank all hear the room's readiness."""
+        second = self.manager("decode", 3)
+        self.endpoints[("decode", 3)] = second
+        sender = self.sender()
+        receivers = [
+            self.receiver(decode=mgr, fan_in=2) for mgr in (self.decode, second)
+        ]
+        self.flush()
+        sender.mark_prefill_complete()
+        self.flush()
+        for receiver in receivers:
+            self.assertEqual(receiver.poll(), KVPoll.WaitingForInput)
 
     def test_shared_receive_wrapper_preserves_native_abort_and_metadata(self):
         sender = self.sender()
@@ -239,13 +284,14 @@ class TestAllocationIntegration(CustomTestCase):
                     [b"BOOTSTRAP", b"1", b"decode", b"2"]
                 )
                 self.assertEqual(list(self.wire), [])
-                self.prefill.conclude_transfer(bootstrap_room=1, status=KVPoll.Success)
+                self.prefill.conclude_transfer(
+                    bootstrap_room=1, status=KVPoll.Success, targets=[DECODE]
+                )
                 self.flush()
-                self.assertEqual(receiver.poll(), KVPoll.WaitingForInput)
+                # The transfer worker's Success reaches decode before release.
+                self.assertEqual(receiver.poll(), KVPoll.Success)
                 self.assertEqual(sender.poll(), KVPoll.Success)
                 sender.clear()
-                self.flush()
-                self.assertEqual(receiver.poll(), KVPoll.Success)
                 receiver.clear()
                 self.assertNotIn(1, self.prefill.deferred_bootstrap.rooms)
                 self.assertNotIn(1, self.prefill.request_status)
@@ -289,6 +335,19 @@ class TestAllocationIntegration(CustomTestCase):
             CommonKVReceiver.init(receiver, 0)
         self.assertEqual(receiver.conclude_state, KVPoll.Failed)
         self.assertIn("policy mismatch", self.decode.failure_records[1])
+        setup.assert_not_called()
+
+    def test_peer_with_dummy_prefill_ranks_fails_request(self):
+        """An MLA prefill wider than decode has dummy ranks that never report Success."""
+        receiver = self.receiver()
+        info = self.decode.prefill_info_table[receiver.bootstrap_addr]
+        info.attn_tp_size, info.target_tp_ranks = 2, [0, 1]
+        with patch.object(receiver, "_setup_bootstrap_infos") as setup:
+            CommonKVReceiver.init(receiver, 0)
+        self.assertEqual(receiver.conclude_state, KVPoll.Failed)
+        self.assertIn(
+            "at least the prefill attention TP", self.decode.failure_records[1]
+        )
         setup.assert_not_called()
 
     def test_scheduler_does_not_reserve_request_rows_for_unready_prefill(self):
@@ -436,6 +495,7 @@ class TestAllocationIntegration(CustomTestCase):
         class _Req:
             owner_list = None
             release_mm_inputs_on_abort = Req.release_mm_inputs_on_abort
+            kv_sent_on_transfer_info = False
 
         req = _Req()
         req.rid = "retry-mm"
@@ -535,81 +595,23 @@ class TestAllocationIntegration(CustomTestCase):
                     finally:
                         override.restore()
 
-    def test_parked_chunk_is_neither_checkpointed_nor_sent(self):
-        for overlap in (False, True):
-            with self.subTest(overlap=overlap):
-                # add_chunked_req parked it: extend_end stayed at prefix_len.
-                req = Mock(prefix_len=64, extend_end=64, tmp_end_idx=None)
-                scheduler = SimpleNamespace(
-                    chunked_req=req,
-                    enable_overlap=overlap,
-                    check_bootstrap=Mock(return_value=True),
-                    checkpoint_disagg_prefill=Mock(),
-                    send_kv_chunk=Mock(),
-                )
-                running = SimpleNamespace(batch_is_full=True)
-                SchedulerDisaggregationPrefillMixin.process_prefill_chunk(
-                    scheduler, None, running
-                )
-                scheduler.checkpoint_disagg_prefill.assert_not_called()
-                scheduler.send_kv_chunk.assert_not_called()
-                self.assertIsNone(req.tmp_end_idx)
-                self.assertIs(scheduler.chunked_req, req)
-                self.assertFalse(running.batch_is_full)
-
-    def test_yielded_request_requeues_after_its_chunk_once_bootstrap_completes(self):
-        # The yield is decided before its chunk in flight is processed; a bootstrap
-        # completing in between must not leave the request without a next holder.
-        req = Req("yielded", "", list(range(12)), SamplingParams())
-        req.extend_end = 4
-        req.pending_bootstrap = False
-        batch = SimpleNamespace(
-            reqs=[req],
-            chunked_req=req,
-            spec_info=None,
-            prefill_stats=None,
-            dp_cooperation_info=None,
-        )
-        result = GenerationBatchResult(
-            logits_output=None,
-            next_token_ids=torch.tensor([7]),
-            next_draft_input=None,
-            copy_done=None,
-        )
-        scheduler = SimpleNamespace(
-            chunked_req=None,
-            batch_result_processor=SimpleNamespace(
-                snapshot_auxiliary_output_starts=Mock(return_value=[]),
-                move_logprobs_to_cpu=Mock(),
-                consume_auxiliary_output=Mock(),
-            ),
-            spec_algorithm=SimpleNamespace(is_eagle=lambda: False),
-            optimistic_release_and_requeue=Mock(),
-            prefill_launched_reqs=KeyedReqList(ListKind.PREFILL_LAUNCHED),
-            metrics_reporter=SimpleNamespace(report_prefill_stats=Mock()),
-            maybe_send_health_check_signal=Mock(),
-        )
-
-        SchedulerDisaggregationPrefillMixin.process_batch_result_disagg_prefill(
-            scheduler, batch, result
-        )
-
-        scheduler.optimistic_release_and_requeue.assert_called_once_with(req)
-
     def inflight_scheduler(self, reqs):
         scheduler = SchedulerDisaggregationPrefillMixin()
+        scheduler.disaggregation_mode = DisaggregationMode.PREFILL
+        scheduler.transfer_backend = TransferBackend.MOONCAKE
         scheduler.tree_cache = Mock()
         scheduler.scheduler_stage_metrics = None
         scheduler.disagg_prefill_transfer_queue = IndexedReqList(ListKind.PD_SENDING)
         move(reqs, scheduler.disagg_prefill_transfer_queue)
         scheduler.attn_cp_cpu_group = scheduler.attn_tp_cpu_group = object()
         scheduler.output_streamer = Mock()
-        scheduler.send_kv_chunk = Mock()
+        scheduler.send_kv = Mock()
         enter_scope(
             self,
+            # Single rank: the TP/CP reduction is the identity.
             patch(
-                "sglang.srt.disaggregation.prefill.poll_and_all_reduce_attn_cp_tp_group",
-                side_effect=lambda senders, *groups: [s.poll() for s in senders],
+                "sglang.srt.disaggregation.utils._all_reduce_polls",
+                side_effect=lambda polls, group: polls,
             ),
         )
         enter_scope(
@@ -645,12 +647,93 @@ class TestAllocationIntegration(CustomTestCase):
         )
         self.assertEqual(scheduler.process_disagg_prefill_transfer_queue(), [])
         self.assertEqual(list(scheduler.disagg_prefill_transfer_queue), [req])
-        scheduler.send_kv_chunk.assert_not_called()
+        scheduler.send_kv.assert_not_called()
         # This is the existing metadata-received transition, not readiness.
         self.prefill.update_status(1, KVPoll.WaitingForInput)
         self.assertEqual(scheduler.process_disagg_prefill_transfer_queue(), [])
-        scheduler.send_kv_chunk.assert_called_once_with(req, last_chunk=True)
+        scheduler.send_kv.assert_called_once_with(req)
         self.assertFalse(req.pending_bootstrap)
+
+    def receive_on_bootstrap_thread(self, mgr, msg):
+        """Run ``mgr``'s bootstrap thread over one message, then stop it."""
+
+        def recv_multipart():
+            mgr._stopped = True
+            return msg
+
+        mgr.server_socket = SimpleNamespace(recv_multipart=recv_multipart)
+        mgr._stopped = False
+        mgr._worker_threads = []
+        mgr.is_mla_backend = False
+        mgr.start_prefill_thread()
+        mgr._worker_threads[0].join(5)
+        self.assertFalse(mgr._worker_threads[0].is_alive())
+
+    def transfer_queue_puts(self, mgr):
+        """Each chunk queued for ``mgr``'s transfer worker, with its thread."""
+        puts = []
+        mgr.disaggregation_mode = DisaggregationMode.PREFILL
+        mgr.enable_all_cp_ranks_for_transfer = False
+        mgr.transfer_queues = [
+            SimpleNamespace(
+                put=lambda chunk: puts.append((chunk, threading.current_thread()))
+            )
+        ]
+        return puts
+
+    def scheduler_with_parked_req(self, sender):
+        """A parked request and the scheduler that builds its last send."""
+        req = FakeReq(
+            rid="parked",
+            disagg_kv_sender=sender,
+            pending_bootstrap=True,
+            return_routed_experts=False,
+            finished_reason=None,
+            bootstrap_host=FAKE_BOOTSTRAP_HOST,
+            finish_outside_step=Mock(),
+            return_logprob=False,
+            origin_input_ids=[1, 2],
+            metadata_buffer_index=0,
+            time_stats=Mock(),
+        )
+        scheduler = self.inflight_scheduler([req])
+        bootstrap_queue = PrefillBootstrapQueue.__new__(PrefillBootstrapQueue)
+        bootstrap_queue.scheduler = SimpleNamespace(
+            token_to_kv_pool_allocator=SimpleNamespace(page_size=1)
+        )
+        scheduler.disagg_prefill_bootstrap_queue = bootstrap_queue
+        scheduler.send_kv = Mock(
+            side_effect=lambda r: r.disagg_kv_sender.send(
+                np.arange(len(r.origin_input_ids), dtype=np.int32)
+            )
+        )
+        return scheduler, req
+
+    def test_send_on_transfer_info_is_queued_on_the_bootstrap_thread(self):
+        sender, receiver = self.sender(), self.receiver()
+        self.flush()
+        puts = self.transfer_queue_puts(self.prefill)
+        scheduler, req = self.scheduler_with_parked_req(sender)
+        scheduler.send_kv_on_transfer_info(req)
+        sender.mark_prefill_complete()
+        self.flush()
+        self.assertEqual(receiver.poll(), KVPoll.WaitingForInput)
+        self.assertEqual(puts, [])
+        self.assertEqual(scheduler.process_disagg_prefill_transfer_queue(), [])
+        self.assertTrue(req.pending_bootstrap)
+
+        self.receive_on_bootstrap_thread(self.prefill, TRANSFER_INFO)
+        [(chunk, thread)] = puts
+        self.assertTrue(chunk.is_last_chunk)
+        self.assertIsNot(thread, threading.current_thread())
+        self.assertEqual(self.prefill.send_counts(1), (1, 0))
+
+        # The step boundary only finishes the bootstrap; it sends nothing.
+        self.assertEqual(scheduler.process_disagg_prefill_transfer_queue(), [])
+        self.assertFalse(req.pending_bootstrap)
+        req.time_stats.set_bootstrap_done_time.assert_called_once_with()
+        scheduler.send_kv.assert_called_once_with(req)
+        self.assertEqual(len(puts), 1)
 
     def test_parked_prefill_reclaims_only_one_slot(self):
         reqs = [Req(str(i), "", [1], SamplingParams()) for i in range(2)]
@@ -701,70 +784,365 @@ class TestAllocationIntegration(CustomTestCase):
         )
         return scheduler.process_disagg_prefill_transfer_queue()
 
-    def test_transferred_request_releases_multimodal_features(self):
-        done = self.mm_req("done", sent=True)
-        transferring = self.mm_req("transferring", sent=False)
-        mm_inputs = done.multimodal_inputs
+    def test_pp_prefill_room_succeeds_only_after_every_stage(self):
+        stages = self.pp_stages(2)
+        senders = [MooncakeKVSender(mgr, "prefill:8998", 1) for mgr in stages]
+        receiver = self.receiver(stages=stages)
+        self.flush()
+        # Stage 0 finishes the last chunk first; its readiness alone admits the room.
+        senders[0].mark_prefill_complete()
+        self.flush()
+        self.assertEqual(receiver.poll(), KVPoll.WaitingForInput)
+        stages[0].conclude_transfer(
+            bootstrap_room=1, status=KVPoll.Success, targets=[DECODE]
+        )
+        senders[0].clear()
+        self.flush()
+        self.assertEqual(receiver.poll(), KVPoll.WaitingForInput)
+        # The last stage's readiness can trail stage 0's Success, never its own.
+        senders[1].mark_prefill_complete()
+        self.flush()
+        self.assertEqual(receiver.poll(), KVPoll.WaitingForInput)
+        stages[1].conclude_transfer(
+            bootstrap_room=1, status=KVPoll.Success, targets=[DECODE]
+        )
+        senders[1].clear()
+        self.flush()
+        self.assertEqual(receiver.poll(), KVPoll.Success)
 
-        self.assertEqual(self.drain_transfer_queue([done, transferring]), [done])
+    def mock_pp_sync(self):
+        """Every stage's PP poll sync returns PP0's last payload; self.pp_syncs
+        records the syncing ranks."""
+        polls_from_stage0 = []
+        self.pp_syncs = []
 
-        mm_inputs.release_features.assert_called_once_with()
-        self.assertIsNone(done.multimodal_inputs)
-        transferring.multimodal_inputs.release_features.assert_not_called()
+        def sync_polls(polls, pp_group, pp_rank, pp_size, send_window, p2p_tag):
+            self.pp_syncs.append(pp_rank)
+            if pp_rank == 0:
+                polls_from_stage0.append(polls)
+            return polls_from_stage0[-1]
 
-    def test_transferred_session_request_keeps_multimodal_features(self):
-        req = self.mm_req("session", sent=True, session=object())
+        enter_scope(
+            self,
+            patch(
+                "sglang.srt.disaggregation.utils.pp_sync_polls", side_effect=sync_polls
+            ),
+        )
+        enter_scope(
+            self,
+            patch(
+                "sglang.srt.disaggregation.utils._all_reduce_polls",
+                side_effect=lambda polls, group: polls,
+            ),
+        )
 
-        self.assertEqual(self.drain_transfer_queue([req]), [req])
+    def pp_parked_schedulers(self, senders, queued_senders=None, waiting=False):
+        """One scheduler per PP stage, each holding the same pending request,
+        parked or, if ``waiting``, in the waiting queue, and, if given, the same
+        request in the bootstrap queue."""
+        self.mock_pp_sync()
 
-        req.multimodal_inputs.release_features.assert_not_called()
+        def finalize(req):
+            req.pending_bootstrap = False
+            return True
 
-    def test_success_is_sent_once_after_all_sender_state_is_cleared(self):
+        schedulers = []
+        for pp_rank, sender in enumerate(senders):
+            req = FakeReq(
+                rid="pending",
+                disagg_kv_sender=sender,
+                pending_bootstrap=True,
+                to_finish=None,
+                finished_reason=None,
+            )
+            scheduler = self.inflight_scheduler([] if waiting else [req])
+            scheduler.pp_group = None
+            scheduler.waiting_queue = IndexedReqList(ListKind.WAITING)
+            if waiting:
+                move([req], scheduler.waiting_queue)
+            # Like the real handler, whose retirer takes it out of its list.
+            scheduler.handle_bootstrap_failure = Mock(
+                side_effect=leaving_retirer().release
+            )
+            queue = PrefillBootstrapQueue.__new__(PrefillBootstrapQueue)
+            queue.queue = IndexedReqList(ListKind.PD_BOOTSTRAP)
+            if queued_senders is not None:
+                move(
+                    [
+                        FakeReq(
+                            rid="queued",
+                            disagg_kv_sender=queued_senders[pp_rank],
+                            pending_bootstrap=True,
+                            to_finish=None,
+                            finished_reason=None,
+                            prefill_attempt_count=0,
+                            is_retracted=False,
+                            metadata_buffer_index=0,
+                            time_stats=MagicMock(),
+                        )
+                    ],
+                    queue.queue,
+                )
+            queue.pp_rank, queue.pp_size = pp_rank, len(senders)
+            queue.pp_poll_send_window = PPSyncSendWindow(rounds=len(senders))
+            queue.room_waiters = IndexedReqList(ListKind.PD_ROOM_WAITERS)
+            scheduler.processed_tokens_counter = 0
+            queue.scheduler = scheduler
+            queue.scheduler_stage_metrics = None
+            queue.finalize_bootstrap = Mock(side_effect=finalize)
+            scheduler.disagg_prefill_bootstrap_queue = queue
+            schedulers.append(scheduler)
+        return schedulers
+
+    def pp_step(self, schedulers):
+        """One PP loop iteration's bootstrap step, in PP rank order."""
+        syncs = []
+        for scheduler in schedulers:
+            self.pp_syncs.clear()
+            SchedulerPPMixin.process_bootstrapped_queue(scheduler)
+            syncs.append(len(self.pp_syncs))
+        # Later stages consume PP0's syncs in order, so every stage must sync as
+        # often as PP0; pp_poll_send_window is sized for at most once.
+        self.assertIn(syncs, ([0] * len(schedulers), [1] * len(schedulers)))
+
+    def test_pp_stages_finalize_parked_prefill_on_consensus_only(self):
+        """Finalizing re-checkpoints the radix cache, so a stage acting on its own
+        poll would schedule against a different cache than the other stages."""
+        stages = self.pp_stages(2)
+        senders = [MooncakeKVSender(mgr, "prefill:8998", 1) for mgr in stages]
+        queued = [MooncakeKVSender(mgr, "prefill:8998", 2) for mgr in stages]
+        schedulers = self.pp_parked_schedulers(senders, queued_senders=queued)
+        reqs = [scheduler.disagg_prefill_transfer_queue[0] for scheduler in schedulers]
+        # Decode destinations reach the last stage first.
+        stages[1].update_status(1, KVPoll.WaitingForInput)
+        self.wait_until(
+            lambda: (
+                stages[0].request_status.collect(1)
+                == [KVPoll.Bootstrapping, KVPoll.WaitingForInput]
+            )
+        )
+        self.pp_step(schedulers)
+        for scheduler, req in zip(schedulers, reqs):
+            scheduler.send_kv.assert_not_called()
+            self.assertTrue(req.pending_bootstrap)
+            # The queued request is admitted on the same shared poll.
+            self.assertEqual([r.rid for r in scheduler.waiting_queue], ["queued"])
+            self.assertEqual(list(scheduler.disagg_prefill_bootstrap_queue.queue), [])
+        stages[0].update_status(1, KVPoll.WaitingForInput)
+        self.wait_until(
+            lambda: (
+                stages[0].request_status.collect(1)
+                == [KVPoll.WaitingForInput, KVPoll.WaitingForInput]
+            )
+        )
+        self.pp_step(schedulers)
+        for scheduler, req in zip(schedulers, reqs):
+            scheduler.send_kv.assert_called_once_with(req)
+            self.assertFalse(req.pending_bootstrap)
+            self.assertEqual(list(scheduler.disagg_prefill_transfer_queue), [req])
+
+    def test_pp_stage_local_bootstrap_failure_drops_parked_prefill_everywhere(self):
+        stages = self.pp_stages(2)
+        senders = [MooncakeKVSender(mgr, "prefill:8998", 1) for mgr in stages]
+        schedulers = self.pp_parked_schedulers(senders)
+        reqs = [scheduler.disagg_prefill_transfer_queue[0] for scheduler in schedulers]
+        # Decode's cancellation reached the last stage only.
+        senders[1].abort()
+        self.wait_until(lambda: stages[0].request_status.collect(1)[1] == KVPoll.Failed)
+        self.pp_step(schedulers)
+        for scheduler, req in zip(schedulers, reqs):
+            scheduler.handle_bootstrap_failure.assert_called_once_with(req)
+            self.assertEqual(list(scheduler.disagg_prefill_transfer_queue), [])
+            scheduler.send_kv.assert_not_called()
+
+    def test_pp_stage_local_bootstrap_failure_drops_waiting_prefill_everywhere(self):
+        """Under PP no stage-local poll may drop a waiting request, so without the
+        consensus one whose decode peer gave up is prefilled in full first."""
+        stages = self.pp_stages(2)
+        senders = [MooncakeKVSender(mgr, "prefill:8998", 1) for mgr in stages]
+        schedulers = self.pp_parked_schedulers(senders, waiting=True)
+        reqs = [scheduler.waiting_queue[0] for scheduler in schedulers]
+        senders[1].abort()
+        self.wait_until(lambda: stages[0].request_status.collect(1)[1] == KVPoll.Failed)
+        self.pp_step(schedulers)
+        for scheduler, req in zip(schedulers, reqs):
+            scheduler.handle_bootstrap_failure.assert_called_once_with(req)
+            self.assertEqual(list(scheduler.waiting_queue), [])
+
+    def test_pp_release_leaves_parked_prefill_to_consensus(self):
+        """The release poll waits until every stage concludes, so with one stage
+        failed and another ready it would finalize and send a parked request
+        that the consensus poll fails."""
+        stages = self.pp_stages(2)
+        senders = [MooncakeKVSender(mgr, "prefill:8998", 1) for mgr in stages]
+        stages[0].update_status(1, KVPoll.WaitingForInput)
+        senders[1].abort()
+        self.wait_until(
+            lambda: (
+                stages[0].request_status.collect(1)
+                == [KVPoll.WaitingForInput, KVPoll.Failed]
+            )
+        )
+        self.assertEqual(senders[0].poll_pp_release(), KVPoll.WaitingForInput)
+        self.mock_pp_sync()
+        req = FakeReq(rid="parked", disagg_kv_sender=senders[0], pending_bootstrap=True)
+        scheduler = self.inflight_scheduler([req])
+        scheduler.handle_bootstrap_failure = Mock()
+        with get_parallel().override(pp_size=2):
+            self.assertEqual(scheduler.process_disagg_prefill_transfer_queue(), [])
+        self.assertEqual(self.pp_syncs, [])
+        scheduler.handle_bootstrap_failure.assert_not_called()
+        scheduler.send_kv.assert_not_called()
+        self.assertTrue(req.pending_bootstrap)
+        self.assertEqual(list(scheduler.disagg_prefill_transfer_queue), [req])
+
+    def test_pp_consensus_fails_when_stages_order_requests_differently(self):
+        """Stages holding as many requests as PP0 per queue, or in total, but in
+        another order or split would otherwise apply PP0's polls to other
+        requests; each stage re-sorts its waiting queue on its own."""
+        a, b = (
+            SimpleNamespace(
+                bootstrap_room=room, poll_pp_consensus=lambda: KVPoll.Bootstrapping
+            )
+            for room in (1, 2)
+        )
+        self.mock_pp_sync()
+        groups = dict(
+            attn_cp_cpu_group=None,
+            attn_tp_cpu_group=None,
+            pp_group=None,
+            pp_size=2,
+            pp_poll_send_window=PPSyncSendWindow(rounds=2),
+            p2p_tag=P2PTag.DISAGG_BOOTSTRAP_PP_SYNC,
+        )
+        self.assertEqual(
+            poll_and_all_reduce_prefill_pp_sections([[a, b], []], pp_rank=0, **groups),
+            [[KVPoll.Bootstrapping] * 2, []],
+        )
+        for label, sections in (("reordered", [[b, a], []]), ("split", [[a], [b]])):
+            with self.subTest(label):
+                with self.assertRaisesRegex(AssertionError, "PP stages disagree"):
+                    poll_and_all_reduce_prefill_pp_sections(
+                        sections, pp_rank=1, **groups
+                    )
+
+    def test_pp_chunked_prefill_ignores_stage_local_bootstrap_failure(self):
+        """Releasing a chunked request on one stage's poll desynchronizes the PP
+        stages, which keep scheduling its next chunk."""
+        for pp_size in (1, 2):
+            with self.subTest(pp_size=pp_size):
+                sender = self.sender(room=pp_size)
+                sender.abort()
+                req = SimpleNamespace(
+                    rid="chunked", disagg_kv_sender=sender, pending_bootstrap=True
+                )
+                scheduler = self.inflight_scheduler([])
+                scheduler.handle_bootstrap_failure = Mock()
+                with get_parallel().override(pp_size=pp_size):
+                    self.assertFalse(scheduler.check_bootstrap(req))
+                self.assertEqual(
+                    scheduler.handle_bootstrap_failure.call_count, int(pp_size == 1)
+                )
+
+    def test_recompute_waits_in_bootstrap_queue_until_room_release(self):
+        """A retraction recompute that reaches prefill before it released the
+        room's previous request would fail to open the room as a duplicate."""
+        table = self.prefill.deferred_bootstrap
+        owner = object()
+        table.open(1, owner)
+        table.register(1, DECODE)
+        table.complete(1, owner)
+        table.conclude(1)
+        queue = PrefillBootstrapQueue.__new__(PrefillBootstrapQueue)
+        queue.kv_manager = SimpleNamespace(deferred_bootstrap=table)
+        queue.queue = IndexedReqList(ListKind.PD_BOOTSTRAP)
+        queue.room_waiters = IndexedReqList(
+            ListKind.PD_ROOM_WAITERS, req_of=lambda waiter: waiter[0]
+        )
+        queue._check_if_req_exceed_kv_capacity = Mock(return_value=False)
+        queue.create_sender = Mock()
+        req = SimpleNamespace(
+            owner_list=None,
+            to_finish=None,
+            finished_reason=None,
+            bootstrap_host="prefill",
+            bootstrap_room=1,
+        )
+        queue.add(req, 8)
+        queue.admit_room_waiters()
+        queue.create_sender.assert_not_called()
+        self.assertEqual(list(queue.queue), [])
+        table.close(1, owner, success=True)
+        queue.admit_room_waiters()
+        queue.create_sender.assert_called_once_with(req, 8)
+        self.assertEqual((list(queue.queue), list(queue.room_waiters)), ([req], []))
+
+    def test_success_reaches_decode_before_release_and_resume_waits(self):
+        """The transfer worker tells decode at once. A retraction resume that
+        registers before prefill released the room is carried over to the room's
+        next request rather than attached to the finished one, and no second
+        Success can admit it early."""
         sender, receiver = self.sender(), self.receiver()
         self.flush()
         sender.mark_prefill_complete()
         self.flush()
-        self.prefill.conclude_transfer(bootstrap_room=1, status=KVPoll.Success)
+        self.prefill.conclude_transfer(
+            bootstrap_room=1, status=KVPoll.Success, targets=[DECODE]
+        )
+        self.flush()
+        self.assertEqual(receiver.poll(), KVPoll.Success)
+        receiver.clear()
+        new_receiver = self.receiver()
+        self.flush()
+        table = self.prefill.deferred_bootstrap
+        self.assertTrue(table.awaits_release(1))
         self.assertEqual(sender.poll(), KVPoll.Success)
-        self.prefill.req_to_decode_prefix_len[1] = 0
-        self.prefill.transfer_infos[1] = {}
-        send = self.prefill.send_kv_status_message
-        next_transfer = []
-
-        def success(**kwargs):
-            self.assertEqual(kwargs["status"], KVPoll.Success)
-            for table in (
-                self.prefill.deferred_bootstrap.rooms,
-                self.prefill.request_status,
-                self.prefill.req_to_decode_prefix_len,
-                self.prefill.transfer_infos,
-            ):
-                self.assertNotIn(1, table)
-            send(**kwargs)
-            self.flush()
-            self.assertEqual(receiver.poll(), KVPoll.Success)
-            receiver.clear()
-            # Resume immediately, before the old clear() call even returns.
-            new_sender, new_receiver = self.sender(), self.receiver()
-            self.flush()
-            next_transfer.extend((new_sender, new_receiver))
-
-        self.prefill.send_kv_status_message = Mock(side_effect=success)
         sender.clear()
         sender.clear()
-        self.prefill.send_kv_status_message.assert_called_once()
-        new_sender, new_receiver = next_transfer
-        self.assertIs(self.prefill.deferred_bootstrap.rooms[1].owner, new_sender)
-        self.assertEqual(new_receiver.poll(), KVPoll.Bootstrapping)
+        self.assertFalse(table.awaits_release(1))
         self.assertEqual(list(self.wire), [])
+        self.assertEqual(new_receiver.poll(), KVPoll.Bootstrapping)
+        new_sender = self.sender()
+        new_sender.mark_prefill_complete()
+        self.flush()
+        self.assertEqual(new_receiver.poll(), KVPoll.WaitingForInput)
 
-    def test_worker_cleanup_finishes_before_sender_can_report_success(self):
+    def test_prefill_abort_after_worker_success_leaves_decode_alone(self):
+        """Decode already heard Success, so an abort of the request on prefill
+        during the worker's cleanup must neither send decode Failed for the room
+        nor cancel decode's retraction resume that registered meanwhile."""
         sender, receiver = self.sender(), self.receiver()
         self.flush()
         sender.mark_prefill_complete()
         self.flush()
-        mgr = self.prefill
-        mgr._staging_outstanding = defaultdict(int)
+        self.prefill.conclude_transfer(
+            bootstrap_room=1, status=KVPoll.Success, targets=[DECODE]
+        )
+        self.flush()
+        self.assertEqual(receiver.poll(), KVPoll.Success)
+        receiver.clear()
+        new_receiver = self.receiver()
+        self.flush()
+        # After the worker's cleanup the abort would leave the room Success.
+        self.prefill._staging_outstanding[1] = 0
+        sender.abort()
+        self.prefill._staging_outstanding.pop(1)
+        self.assertEqual(sender.poll(), KVPoll.Failed)
+        with self.assertRaises(KVTransferError):
+            sender.failure_exception()
+        self.assertEqual(list(self.wire), [])
+        new_sender = self.sender()
+        new_sender.mark_prefill_complete()
+        self.flush()
+        self.assertEqual(new_receiver.poll(), KVPoll.WaitingForInput)
+
+    def _run_last_chunk_through_worker(self, during_cleanup, mgr=None):
+        """Run room 1's last chunk through mgr's (default: stage 0's) Mooncake
+        transfer worker, calling during_cleanup() after its writes and Success,
+        inside its room cleanup."""
+        mgr = mgr or self.prefill
+        if not isinstance(mgr._staging_outstanding, defaultdict):
+            mgr._staging_outstanding = defaultdict(int)
         mgr.session_lock = threading.Lock()
         mgr.failed_sessions = set()
         mgr.state_layout_rejections = {}
@@ -791,16 +1169,14 @@ class TestAllocationIntegration(CustomTestCase):
         }
         cleanup_observed = []
 
-        def during_cleanup(room, default=None):
+        def pop(room, default=None):
             # The worker has finished writes and decremented its counter, but
-            # is still deleting room-indexed state. Force a scheduler poll here.
+            # is still deleting room-indexed state.
             self.assertEqual(mgr._staging_outstanding[room], 0)
-            self.assertEqual(sender.poll(), KVPoll.Transferring)
-            self.flush()
-            self.assertEqual(receiver.poll(), KVPoll.WaitingForInput)
+            during_cleanup()
             cleanup_observed.append(room)
 
-        mgr.req_to_decode_prefix_len = SimpleNamespace(pop=during_cleanup)
+        mgr.req_to_decode_prefix_len = SimpleNamespace(pop=pop)
         chunk = TransferKVChunk(
             room=1,
             index_slice=slice(0, 0),
@@ -812,19 +1188,201 @@ class TestAllocationIntegration(CustomTestCase):
         mgr.transfer_worker(Mock(get=Mock(side_effect=[chunk, None])), None)
         self.assertEqual(cleanup_observed, [1])
         self.assertNotIn(1, mgr._staging_outstanding)
-        self.assertEqual(sender.poll(), KVPoll.Success)
-        self.assertEqual(receiver.poll(), KVPoll.WaitingForInput)
         mgr.req_to_decode_prefix_len = {}
+
+    def test_release_waits_for_worker_cleanup(self):
+        """Decode hears Success from the worker before its room cleanup, but
+        prefill's sender, whose release lets a recompute open the room, reports
+        Success only after it."""
+        sender, receiver = self.sender(), self.receiver()
+        self.flush()
+        sender.mark_prefill_complete()
+        self.flush()
+
+        def during_cleanup():
+            self.assertEqual(sender.poll(), KVPoll.Transferring)
+            self.flush()
+            self.assertEqual(receiver.poll(), KVPoll.Success)
+
+        self._run_last_chunk_through_worker(during_cleanup)
+        self.assertEqual(sender.poll(), KVPoll.Success)
         sender.clear()
+        self.assertEqual(list(self.wire), [])
+
+    def test_abort_after_success_still_waits_for_worker_cleanup(self):
+        """An abort after the worker's Success caches Failed, but the room stays
+        held until the worker's room-keyed cleanup ends; a recompute reusing it
+        would otherwise lose the transfer state the old worker still erases."""
+        sender, receiver = self.sender(), self.receiver()
+        self.flush()
+        sender.mark_prefill_complete()
+        self.flush()
+
+        def during_cleanup():
+            sender.abort()
+            self.assertEqual(sender.poll(), KVPoll.Transferring)
+
+        self._run_last_chunk_through_worker(during_cleanup)
+        self.assertEqual(sender.poll(), KVPoll.Failed)
+        with self.assertRaises(KVTransferError):
+            sender.failure_exception()
         self.flush()
         self.assertEqual(receiver.poll(), KVPoll.Success)
+
+    def pp_concluded_room(self, stage0_success=True):
+        """Room 1 on two PP stages, both bootstrapped and prefilled; stage 0's
+        worker has sent Success and cleaned up if ``stage0_success``."""
+        stages = self.pp_stages(2)
+        senders = [MooncakeKVSender(mgr, "prefill:8998", 1) for mgr in stages]
+        receiver = self.receiver(stages=stages)
+        self.flush()
+        for sender in senders:
+            sender.mark_prefill_complete()
+        self.flush()
+        if stage0_success:
+            stages[0].conclude_transfer(
+                bootstrap_room=1, status=KVPoll.Success, targets=[DECODE]
+            )
+        return stages, senders, receiver
+
+    def abort_on_every_stage(self, stages, senders):
+        for sender in senders:
+            sender.abort()
+        self.wait_until(lambda: stages[0].request_status.collect(1)[1] == KVPoll.Failed)
+
+    def test_pp_abort_after_success_waits_for_every_stage_worker_cleanup(self):
+        """An abort after stage 0's Success and cleanup leaves stage 0 Success but
+        fails a later stage still in its room cleanup; stage 0 releases the room
+        for every stage, so it waits for that cleanup."""
+        stages, senders, receiver = self.pp_concluded_room()
+
+        def during_cleanup():
+            self.abort_on_every_stage(stages, senders)
+            self.assertEqual(stages[0].request_status[1], KVPoll.Success)
+            self.assertEqual(senders[0].poll_pp_release(), KVPoll.Transferring)
+
+        self._run_last_chunk_through_worker(during_cleanup, stages[1])
+        self.wait_until(lambda: senders[0].poll_pp_release() == KVPoll.Failed)
+        for sender in senders:
+            with self.assertRaises(KVTransferError):
+                sender.failure_exception()
+        self.flush()
+        self.assertEqual(receiver.poll(), KVPoll.Success)
+
+    def test_pp_abort_during_stage0_cleanup_waits_for_a_stage_yet_to_conclude(self):
+        """Stage 0's abort during its own room cleanup caches Failed. Once that
+        cleanup ends, the release still waits for a later stage whose worker has
+        not taken its last chunk: it may commit Success before its own abort."""
+        stages, senders, _ = self.pp_concluded_room()
+        stages[0]._add_staging_outstanding(1, 0)
+        senders[0].abort()
+        self.assertEqual(senders[0].conclude_state, KVPoll.Failed)
+        stages[0]._pop_staging_outstanding(1)
+        self.assertNotIn(
+            stages[0].request_status.collect(1)[1], (KVPoll.Success, KVPoll.Failed)
+        )
+        self.assertEqual(senders[0].poll_pp_release(), KVPoll.Transferring)
+        senders[1].abort()
+        self.wait_until(lambda: stages[0].request_status.collect(1)[1] == KVPoll.Failed)
+        self.assertEqual(senders[0].poll_pp_release(), KVPoll.Failed)
+
+    def test_pp_abort_after_success_skips_a_stage_whose_last_chunk_was_dropped(self):
+        """A stage that failed before its worker took the last chunk holds
+        nothing, so the abort's release does not wait for it."""
+        stages, senders, _ = self.pp_concluded_room()
+        stage = stages[1]
+        stage.disaggregation_mode = DisaggregationMode.PREFILL
+        # A destination and a queue, so only the Failed status drops the chunk.
+        stage.transfer_infos[1] = {"decode:1234": Mock()}
+        stage.transfer_queues = [Mock()]
+        stage.record_failure(1, "decode session failed")
+        stage.update_status(1, KVPoll.Failed)
+        stage.add_transfer_request(1, [], slice(0, 0), True, aux_index=0)
+        stage.transfer_queues[0].put.assert_not_called()
+        self.abort_on_every_stage(stages, senders)
+        self.assertEqual(senders[0].poll_pp_release(), KVPoll.Failed)
+
+    def test_pp_abort_before_stage0_success_releases_at_once(self):
+        """Without stage 0's Success decode cannot recompute into the room, so
+        an abort releases it at once, even during a later stage's cleanup."""
+        stages, senders, receiver = self.pp_concluded_room(stage0_success=False)
+
+        def during_cleanup():
+            self.abort_on_every_stage(stages, senders)
+            self.assertEqual(senders[0].poll_pp_release(), KVPoll.Failed)
+
+        self._run_last_chunk_through_worker(during_cleanup, stages[1])
+        self.flush()
+        self.assertEqual(receiver.poll(), KVPoll.Failed)
+
+    def test_failure_racing_worker_success_is_decodes_only_notice(self):
+        """An abort landing between the worker's Success decision and its commit
+        fails the room; decode must then hear Failed, never Success."""
+        sender, receiver = self.sender(), self.receiver()
+        self.flush()
+        sender.mark_prefill_complete()
+        self.flush()
+        table = self.prefill.deferred_bootstrap
+        commit = table.conclude
+
+        def abort_first(room):
+            sender.abort()
+            return commit(room)
+
+        table.conclude = abort_first
+        send = Mock(wraps=self.prefill.send_kv_status_message)
+        self.prefill.send_kv_status_message = send
+        # The worker counts its chunk at dequeue, before it concludes.
+        self.prefill._staging_outstanding[1] = 1
+        self.prefill.conclude_transfer(
+            bootstrap_room=1, status=KVPoll.Success, targets=[DECODE]
+        )
+        self.assertEqual(
+            [call.kwargs["status"] for call in send.call_args_list], [KVPoll.Failed]
+        )
+        self.flush()
+        self.assertEqual(receiver.poll(), KVPoll.Failed)
+
+    def test_decode_abort_racing_worker_success_fails_the_request(self):
+        """Decode's ABORT arriving after the worker cached Success but before
+        its commit wins the room. Both ABORT handlers skip a Success room, so
+        prefill must still release the request as failed, not as Success."""
+        sender = self.sender()
+        self.receiver()
+        self.flush()
+        sender.mark_prefill_complete()
+        self.flush()
+        self.prefill.enable_deferred_decode_kv_release = True
+        table = self.prefill.deferred_bootstrap
+        commit = table.conclude
+        abort = [b"ABORT", b"1", b"decode", b"2"]
+
+        def decode_abort_first(room):
+            self.assertEqual(self.prefill.request_status[room], KVPoll.Success)
+            # Prefill's receive path: the room table, then Mooncake's handler.
+            if not self.prefill._handle_bootstrap_message(abort):
+                self.prefill._handle_abort_notification(abort)
+            return commit(room)
+
+        table.conclude = decode_abort_first
+        status = self.prefill.conclude_transfer(
+            bootstrap_room=1, status=KVPoll.Success, targets=[DECODE]
+        )
+        self.assertEqual(status, KVPoll.Failed)
+        self.assertEqual(list(self.wire), [])
+        self.assertEqual(sender.poll(), KVPoll.Failed)
+        with self.assertRaises(KVTransferError):
+            sender.failure_exception()
+        self.assertTrue(table.rooms[1].failed)
 
     def test_recompute_http_error_after_success_before_retirement_is_ignored(self):
         sender, receiver = self.sender(), self.receiver()
         self.flush()
         sender.mark_prefill_complete()
         self.flush()
-        self.prefill.conclude_transfer(bootstrap_room=1, status=KVPoll.Success)
+        self.prefill.conclude_transfer(
+            bootstrap_room=1, status=KVPoll.Success, targets=[DECODE]
+        )
         self.assertEqual(sender.poll(), KVPoll.Success)
         sender.clear()
         self.flush()
@@ -887,105 +1445,191 @@ class TestAllocationIntegration(CustomTestCase):
         self.assertFalse(entry.waiting_for_input)
         self.assertEqual(req.disagg_prefill_dp_rank, 0)
 
-    def test_rebootstrap_dispatches_once_across_init_and_metadata(self):
-        for policy in ("early", "prefill_complete"):
-            with self.subTest(policy=policy):
-                override = get_context().override_server_args(
-                    disaggregation_decode_allocation_policy=policy
-                )
-                override.install()
-                try:
-                    receiver = Mock(conclude_state=None)
-                    req = SimpleNamespace(
-                        bootstrap_host="prefill",
-                        build_rebootstrap_payload=lambda: {"rid": "resume"},
-                        time_stats=Mock(),
-                    )
-                    entry = DecodeRequest(
-                        req=req, kv_receiver=receiver, is_rebootstrap=True
-                    )
-                    queue = DecodePreallocQueue.__new__(DecodePreallocQueue)
-                    queue.kv_manager = Mock()
-                    queue.req_to_metadata_buffer_idx_allocator = Mock()
-                    queue._transfer_page_indices = Mock(return_value=[0])
-                    queue.token_to_kv_pool_allocator = SimpleNamespace(storage=None)
-                    queue.req_to_token_pool = Mock()
-                    queue.transfer_queue = SimpleNamespace(
-                        enable_staging=False, enable_deferred_kv_release=False
-                    )
-                    queue._num_published_destinations = 0
-                    queue.scheduler = SimpleNamespace(enable_overlap=False)
-                    events = Mock()
-                    events.attach_mock(receiver.send_metadata, "metadata")
-                    events.attach_mock(
-                        queue.kv_manager.submit_prefill_recompute, "recompute"
-                    )
-                    queue._init_receiver(entry, 0)
-                    queue._send_kv_metadata(entry, [0], 1)
-                    queue.kv_manager.submit_prefill_recompute.assert_called_once_with(
-                        receiver, {"rid": "resume"}
-                    )
-                    self.assertEqual(
-                        [event[0] for event in events.mock_calls],
-                        (
-                            ["metadata", "recompute"]
-                            if policy == "early"
-                            else ["recompute", "metadata"]
-                        ),
-                    )
-                    self.assertEqual(queue._num_published_destinations, 1)
-                finally:
-                    override.restore()
+    def early_prefill_manager(self, port=1):
+        mgr = self.manager("prefill", port)
+        mgr.defer_decode_allocation = False
+        mgr.deferred_bootstrap = None
+        mgr._staging_outstanding = defaultdict(int)
+        return mgr
 
-    def test_normal_bootstrap_keeps_room_without_dispatching_recompute(self):
-        queue = DecodePreallocQueue.__new__(DecodePreallocQueue)
-        queue._check_if_req_exceed_kv_capacity = Mock(return_value=False)
-        req = SimpleNamespace(
-            bootstrap_room=7,
-            bootstrap_host="prefill",
-            bootstrap_port=8998,
-            disagg_prefill_dp_rank=None,
-            to_finish=None,
-            finished_reason=None,
-        )
-        receiver = Mock(conclude_state=None)
-        entry = DecodeRequest(req=req, kv_receiver=receiver)
-        queue._create_receiver_and_enqueue = Mock(return_value=entry)
-        queue.kv_manager = SimpleNamespace(
-            prefill_info_table={
-                "prefill:8998": SimpleNamespace(dp_size=1),
-            },
-            submit_prefill_recompute=Mock(),
-        )
-        queue.add(req)
-        self.assertEqual(req.bootstrap_room, 7)
-        receiver.init.assert_called_once_with(0)
-        queue.kv_manager.submit_prefill_recompute.assert_not_called()
-        self.assertFalse(entry.waiting_for_input)
+    def early_sender(self, mgr, room=1):
+        with get_context().override_server_args(
+            disaggregation_decode_allocation_policy="early"
+        ):
+            sender = MooncakeKVSender(mgr, "prefill:8998", room)
+        mgr.update_status(room, KVPoll.WaitingForInput)
+        return sender
 
-    def test_rebootstrap_keeps_room_and_prefill_rank(self):
-        queue = DecodePreallocQueue.__new__(DecodePreallocQueue)
-        queue._check_if_req_exceed_kv_capacity = Mock(return_value=False)
-        queue.queue = []
-        queue._create_receiver_and_enqueue = Mock()
-        queue._init_receiver = Mock()
-        req = SimpleNamespace(
-            bootstrap_room=1,
-            bootstrap_host="prefill",
-            bootstrap_port=8998,
-            disagg_prefill_dp_rank=3,
+    def conclude_success(self, mgr, room=1):
+        mgr.conclude_transfer(
+            bootstrap_room=room,
+            status=KVPoll.Success,
+            targets=[("decode", 2)],
         )
-        queue.kv_manager = SimpleNamespace(
-            prefill_info_table={"prefill:8998": SimpleNamespace(dp_size=4)}
+
+    def test_abort_after_drained_success_keeps_success(self):
+        """An abort after the transfer drained must not turn Success into Failed."""
+        mgr = self.early_prefill_manager()
+        sender = self.early_sender(mgr)
+        self.conclude_success(mgr)
+        sender.abort()
+        self.assertEqual(mgr.request_status.get(1), KVPoll.Success)
+        self.assertNotIn(1, mgr.failure_records)
+        self.assertEqual(sender.poll(), KVPoll.Success)
+
+    def test_abort_with_deferred_chunk_outstanding_fails(self):
+        """Success is provisional while an earlier deferred chunk can still fail."""
+        mgr = self.early_prefill_manager()
+        sender = self.early_sender(mgr)
+        mgr._staging_outstanding[1] = 2
+        self.conclude_success(mgr)
+        mgr._staging_outstanding[1] -= 1
+        sender.abort()
+        mgr._staging_outstanding[1] -= 1
+        self.assertEqual(mgr.request_status.get(1), KVPoll.Failed)
+        self.assertEqual(sender.poll(), KVPoll.Failed)
+
+    def test_abort_after_deferred_chunk_drains_keeps_success(self):
+        """Success becomes final when a deferred chunk drains after the last chunk."""
+        mgr = self.early_prefill_manager()
+        sender = self.early_sender(mgr)
+        mgr._staging_outstanding[1] = 2
+        self.conclude_success(mgr)
+        mgr._staging_outstanding[1] -= 2
+        sender.abort()
+        self.assertEqual(mgr.request_status.get(1), KVPoll.Success)
+
+    def test_abort_while_last_chunk_is_still_counted_keeps_failed(self):
+        """The sender cannot tell the concluding chunk's count from a deferred chunk."""
+        mgr = self.early_prefill_manager()
+        sender = self.early_sender(mgr)
+        mgr._staging_outstanding[1] = 1
+        self.conclude_success(mgr)
+        sender.abort()
+        mgr._staging_outstanding[1] -= 1
+        self.assertEqual(mgr.request_status.get(1), KVPoll.Failed)
+        self.assertEqual(sender.poll(), KVPoll.Failed)
+
+    def test_split_rank_abort_concludes_failed_on_both_ranks(self):
+        """Ranks that disagree on an abort must both clear the room after consensus."""
+        landed, failed = self.early_prefill_manager(1), self.early_prefill_manager(3)
+        landed_sender = self.early_sender(landed)
+        failed_sender = self.early_sender(failed)
+        self.conclude_success(landed)
+        landed_sender.abort()
+        failed_sender.abort()
+        self.assertEqual(landed_sender.poll(), KVPoll.Success)
+        self.assertEqual(failed_sender.poll(), KVPoll.Failed)
+
+        with self.assertRaises(KVTransferError) as landed_error:
+            landed_sender.failure_exception()
+        with self.assertRaises(KVTransferError) as failed_error:
+            failed_sender.failure_exception()
+        self.assertTrue(landed_error.exception.is_from_another_rank)
+        self.assertFalse(failed_error.exception.is_from_another_rank)
+        for mgr in (landed, failed):
+            self.assertNotIn(1, mgr.request_status)
+            self.assertNotIn(1, mgr.failure_records)
+
+    def test_abort_during_deferred_worker_cleanup_fails_the_room(self):
+        """With deferred allocation a zero entry means the worker is still cleaning
+        up and poll reports Transferring, so an abort lands; decode keeps the
+        Success the worker sent."""
+        sender, receiver = self.sender(), self.receiver()
+        self.flush()
+        sender.mark_prefill_complete()
+        self.flush()
+        self.prefill.conclude_transfer(
+            bootstrap_room=1, status=KVPoll.Success, targets=[DECODE]
         )
-        queue.add(req, is_rebootstrap=True)
-        self.assertEqual(req.bootstrap_room, 1)
-        queue._init_receiver.assert_called_once_with(
-            queue._create_receiver_and_enqueue.return_value, 3
+        self.prefill._staging_outstanding[1] = 0
+        self.assertEqual(sender.poll(), KVPoll.Transferring)
+        sender.abort()
+        self.prefill._staging_outstanding.pop(1)
+        self.assertEqual(sender.poll(), KVPoll.Failed)
+        sender.clear()
+        self.flush()
+        self.assertEqual(receiver.poll(), KVPoll.Success)
+
+    def test_worker_survives_a_room_cleared_between_its_cleanup_status_reads(self):
+        """An abort that lands during worker cleanup lets the scheduler clear the
+        room while the worker is still reading its status."""
+        from sglang.srt.disaggregation.common.conn import KVTransferError
+
+        sender, receiver = self.sender(), self.receiver()
+        self.flush()
+        sender.mark_prefill_complete()
+        self.flush()
+        mgr = self.prefill
+        mgr._staging_outstanding = defaultdict(int)
+        mgr.session_lock = threading.Lock()
+        mgr.failed_sessions = set()
+        mgr.state_layout_rejections = {}
+        mgr.state_strides_validated = set()
+        mgr.enable_deferred_decode_kv_release = True
+        mgr.decode_kv_args_table = {
+            "session": SimpleNamespace(
+                requires_dcp_relayout=False, dst_aux_ptrs=[], dst_aux_item_lens=None
+            )
+        }
+        mgr._get_dsa_cache_transfer_skip_flags = Mock(return_value=(False, False))
+        mgr.send_aux = Mock(return_value=0)
+        mgr.transfer_infos[1] = {
+            "session": SimpleNamespace(
+                is_dummy=False,
+                mooncake_session_id="session",
+                dst_kv_indices=[],
+                dst_device_kv_indices=None,
+                endpoint="decode",
+                dst_port=2,
+                room=1,
+                required_dst_info_num=1,
+            )
+        }
+        steps = []
+
+        def scheduler_clears_once():
+            # The scheduler polls Failed and clears the room after the worker's
+            # next status read.
+            if steps == ["aborted"]:
+                steps.append("cleared")
+                with self.assertRaises(KVTransferError):
+                    sender.failure_exception()
+
+        class Statuses(dict):
+            def get(table, room, default=None):
+                status = dict.get(table, room, default)
+                scheduler_clears_once()
+                return status
+
+        mgr.request_status = Statuses(mgr.request_status)
+        check_status, note_send_finished = mgr.check_status, mgr.note_send_finished
+
+        def check_then_clear(room):
+            status = check_status(room)
+            scheduler_clears_once()
+            return status
+
+        def abort_after_uncount(room, record=None):
+            note_send_finished(room, record)
+            self.assertEqual(mgr._staging_outstanding[room], 0)
+            sender.abort()
+            steps.append("aborted")
+
+        mgr.check_status = check_then_clear
+        mgr.note_send_finished = abort_after_uncount
+        chunk = TransferKVChunk(
+            room=1,
+            index_slice=slice(0, 0),
+            prefill_kv_indices=[],
+            is_last_chunk=True,
+            state_indices=None,
+            prefill_aux_index=0,
         )
-        queue.add(req, is_rebootstrap=True)
-        self.assertEqual(req.bootstrap_room, 1)
-        self.assertEqual(req.disagg_prefill_dp_rank, 3)
+        mgr.transfer_worker(Mock(get=Mock(side_effect=[chunk, None])), None)
+        self.assertEqual(steps, ["aborted", "cleared"])
+        self.assertNotIn(1, mgr._staging_outstanding)
+        self.assertNotIn(1, mgr.request_status)
 
 
 if __name__ == "__main__":

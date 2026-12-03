@@ -7,12 +7,14 @@ import torch
 from sglang.srt.distributed.device_communicators.pynccl_allocator import (
     use_symmetric_memory,
 )
+from sglang.srt.environ import envs as _envs
 from sglang.srt.layers.dp_attention import (
     get_dp_global_num_tokens,
     get_local_dp_buffer,
     is_allocation_symmetric,
     is_dp_max_padding,
     mask_dp_pad_moe_topk_ids,
+    mask_zero_hidden_moe_topk_ids,
 )
 from sglang.srt.layers.moe.moe_runner.base import MoeRunnerConfig
 from sglang.srt.layers.moe.token_dispatcher.base import (
@@ -28,18 +30,12 @@ from sglang.srt.layers.moe.utils import (
     should_use_flashinfer_cutlass_moe_fp4_allgather,
 )
 from sglang.srt.runtime_context import get_lora, get_parallel
-from sglang.srt.utils.common import get_bool_env_var
 from sglang.srt.utils.device import get_device, is_hip
 
-_is_hip = is_hip()
-_use_aiter = get_bool_env_var("SGLANG_USE_AITER") and _is_hip
-
-from sglang.srt.environ import envs as _envs
-
 _MASK_DP_PAD_MOE = _envs.SGLANG_OPT_MASK_DP_PAD_MOE.get()
+_MASK_DP_PAD_TOPK_HIP = is_hip() and _envs.SGLANG_HIP_DP_MASK_PAD_TOPK.get()
 
 if TYPE_CHECKING:
-    from sglang.srt.layers.moe.topk import TopKOutput
     from sglang.srt.layers.moe.utils import MoeRunnerBackendLike
 
 
@@ -54,6 +50,13 @@ try:
 except ImportError:
     fp4_quantize_flashinfer = None
     nvfp4_block_scale_interleave_flashinfer = None
+
+
+class GatheredMxfp8Scale(NamedTuple):
+    """pre_quant_input whose ``hidden_states`` are already MXFP8 (fp8) rows: their
+    group-32 e8m0 scales, carried as ``hidden_states_scale``."""
+
+    scale: torch.Tensor
 
 
 class StandardDispatchOutput(NamedTuple):
@@ -119,12 +122,6 @@ class StandardDispatcher(BaseDispatcher):
         self.runner_backend = backend
         self.enable_flashinfer_cutlass_moe = (
             backend is not None and backend.is_flashinfer_cutlass()
-        )
-        self.enable_flashinfer_mxfp4_moe = (
-            backend is not None and backend.is_flashinfer_mxfp4()
-        )
-        self.enable_flashinfer_trtllm_routed_moe = (
-            backend is not None and backend.is_flashinfer_trtllm_routed()
         )
         self.use_aiter_moe_runner = backend is not None and backend.is_aiter()
         self.skip_local_expert_mapping = _keeps_global_expert_ids(backend)
@@ -249,7 +246,6 @@ class StandardDispatcher(BaseDispatcher):
                 router_logits=topk_output.router_logits,  # never tested
             )
         else:
-            hidden_states = hidden_states
             hidden_states_scale = None
 
         if (
@@ -269,6 +265,18 @@ class StandardDispatcher(BaseDispatcher):
                     )
                     .to(torch.int32)
                     .to(device="cuda")
+                )
+            if (
+                self.use_aiter_moe_runner
+                and _MASK_DP_PAD_TOPK_HIP
+                and is_dp_max_padding()
+                and TopKOutputChecker.format_is_standard(topk_output)
+            ):
+                # Any routed id outside this rank's local range is masked off by
+                # expert_mask_gpu; aiter's sort reads the mask unchecked, so -1 is unsafe.
+                pad_id = 0 if self.moe_ep_rank > 0 else self.num_local_routed_experts
+                mask_zero_hidden_moe_topk_ids(
+                    hidden_states, topk_output.topk_ids, pad_id
                 )
             elif not self.use_aiter_moe_runner:
                 if TopKOutputChecker.format_is_standard(topk_output):

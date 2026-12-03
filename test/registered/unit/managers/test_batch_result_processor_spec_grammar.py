@@ -1,4 +1,4 @@
-"""Unit tests for Spec V2 grammar truncation in _resolve_spec_v2_tokens.
+"""Unit tests for Spec V2 grammar truncation in resolve_output_ids.
 
 The grammar-constrained spec path stops accepting at the grammar-terminating
 token, so the over-drafted suffix is never committed to KV nor emitted.
@@ -12,7 +12,7 @@ from unittest.mock import MagicMock
 import torch
 
 from sglang.srt.disaggregation.decode import DecodeRequest, DecodeTransferQueue
-from sglang.srt.managers.schedule_batch import Req
+from sglang.srt.managers.req import Req
 from sglang.srt.managers.scheduler_components.batch_result_processor import (
     SchedulerBatchResultProcessor,
 )
@@ -72,6 +72,7 @@ class _FakeBatch:
         self.has_grammar = any(req.grammar is not None for req in reqs)
         self.forward_mode = _FakeForwardMode()
         self.spec_algorithm = _FakeSpecAlgorithm()
+        self.return_logprob = False
 
 
 def _make_processor() -> SchedulerBatchResultProcessor:
@@ -79,7 +80,9 @@ def _make_processor() -> SchedulerBatchResultProcessor:
         is_generation=True,
         disaggregation_mode=None,
         model_config=SimpleNamespace(
-            think_end_ids=None, self_opened_think_start_ids=None
+            think_end_ids=None,
+            think_end_lookahead_id=None,
+            self_opened_think_start_ids=None,
         ),
         token_to_kv_pool_allocator=None,
         tree_cache=None,
@@ -123,6 +126,16 @@ def _make_result(num_draft_tokens, accept_lens, flat_tokens):
         accept_lens=torch.tensor(accept_lens, dtype=torch.long),
         speculative_num_draft_tokens=num_draft_tokens,
     )
+
+
+def _decode_output_ids(processor, result, batch):
+    output_ids, _ = processor._normalize_decode_outputs(
+        batch=batch,
+        result=result,
+        still_in_batch_rows=[True] * len(batch.reqs),
+        logits_output=None,
+    )
+    return output_ids
 
 
 def _commit_disagg_handoff(
@@ -189,7 +202,7 @@ class TestSpecV2GrammarTruncation(CustomTestCase):
         batch.out_cache_loc = torch.tensor([1, 2, 3])
         result = _make_result(4, [3], [101, 102, 103, 0])
 
-        processor._resolve_spec_v2_tokens(result, batch, [True])
+        _decode_output_ids(processor, result, batch)
 
         spans = tracker._lookup_spans(torch.tensor([1, 2, 3, 7, 5, 6]))
         self.assertEqual(
@@ -204,24 +217,47 @@ class TestSpecV2GrammarTruncation(CustomTestCase):
         # stride=4, accept_len=3 -> proposed [101, 102, 103]; grammar finishes at 102.
         result = _make_result(4, [3], [101, 102, 103, 0])
 
-        predict_tokens = proc._resolve_spec_v2_tokens(result, _FakeBatch([req]), [True])
+        predict_tokens = _decode_output_ids(proc, result, _FakeBatch([req]))
 
         self.assertEqual(predict_tokens, [[101, 102]])
         # No pre-claim: commit the full retained run (no -1 refund).
         self.assertEqual(req.kv.kv_committed_len, 2)
 
-    def test_resolve_keeps_all_when_grammar_not_terminated(self):
-        req = _make_req(terminate_after=99)
+    def test_output_ids_the_barrier_resolved_advance_the_grammar_once(self):
+        req = _make_req(terminate_after=2)
         proc = _make_processor()
-        result = _make_result(4, [3], [201, 202, 203, 0])
+        batch = _FakeBatch([req])
+        result = _make_result(4, [3], [101, 102, 103, 0])
 
-        predict_tokens = proc._resolve_spec_v2_tokens(result, _FakeBatch([req]), [True])
+        # The sampling barrier, inside the next verify, then result processing.
+        output_ids = proc.resolve_output_ids(result, batch)
+        predict_tokens = _decode_output_ids(proc, result, batch)
 
-        self.assertEqual(predict_tokens, [[201, 202, 203]])
-        self.assertEqual(req.kv.kv_committed_len, 3)
+        self.assertIs(predict_tokens, output_ids)
+        self.assertEqual(predict_tokens, [[101, 102]])
+        self.assertEqual(req.grammar.accepted, [101, 102])
+        self.assertEqual(req.kv.kv_committed_len, 2)
 
 
 class TestReasoningTokenAccounting(CustomTestCase):
+    def test_reasoning_count_stops_before_lookahead(self):
+        """The first tool token belongs to the call, including in batched decode."""
+        processor = _make_processor()
+        processor.model_config.think_end_ids = [7]
+        processor.model_config.think_end_lookahead_id = 8
+        for batches, expected in (
+            ([10, [11, 7, 8]], 3),
+            ([10, [11, 8, 12]], 2),
+            ([8, 12], 0),
+        ):
+            with self.subTest(batches=batches):
+                req = _make_req(terminate_after=99)
+                req.require_reasoning = True
+                for batch in batches:
+                    processor._maybe_update_reasoning_tokens(req, batch)
+                self.assertTrue(req._is_reasoning_over)
+                self.assertEqual(req.reasoning_tokens, expected)
+
     def test_multi_token_end_can_span_decode_steps(self):
         req = _make_req(terminate_after=99)
         req.require_reasoning = True
@@ -303,19 +339,6 @@ class TestReasoningTokenAccounting(CustomTestCase):
                 processor._maybe_update_reasoning_tokens(req, token)
             self.assertEqual(req.reasoning_tokens, 0)
 
-    def test_unforced_reasoning_spans_multi_token_steps(self):
-        req = _make_req(terminate_after=99)
-        processor = _make_processor()
-        processor.model_config.think_end_ids = [8, 9]
-        processor.model_config.self_opened_think_start_ids = [4, 5]
-
-        processor._maybe_update_reasoning_tokens(req, [4])
-        processor._maybe_update_reasoning_tokens(req, [5, 10, 8])
-        processor._maybe_update_reasoning_tokens(req, [9, 11, 11])
-
-        self.assertEqual(req.reasoning_tokens, 5)
-        self.assertTrue(req._is_reasoning_over)
-
     def test_disagg_rebootstrap_does_not_recount_boundary(self):
         req = _make_req(terminate_after=99)
         req.require_reasoning = True
@@ -371,7 +394,10 @@ class TestFinishedMambaSpecCheckpoint(CustomTestCase):
                 result = _make_result(3, [3], [4, 5, 6])
                 result.num_correct_drafts_per_req_cpu = [2]
                 result.num_non_draft_tokens_per_req = non_draft
-                result.grammar_retained_tokens = [retained]
+                if retained is None:
+                    req.grammar = None
+                else:
+                    result.output_ids = [retained]
                 self.assertEqual(
                     processor._mamba_can_cache_finished_req(req, result, 0), expected
                 )
@@ -405,7 +431,7 @@ class TestFinishedMambaSpecCheckpoint(CustomTestCase):
                     finalize_release_on_finish=lambda req: None,
                 ),
             )
-            tokens = processor._resolve_spec_v2_tokens(result, batch, [True])[0]
+            tokens = _decode_output_ids(processor, result, batch)[0]
             req.output_ids.extend(tokens)
             req.update_finish_state(len(tokens))
             self.assertTrue(req.finished())
