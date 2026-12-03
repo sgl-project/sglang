@@ -29,7 +29,12 @@ from sglang.srt.distributed import (
 )
 from sglang.srt.hf_transformers import get_rope_config
 from sglang.srt.layers.activation import SiluAndMul
-from sglang.srt.layers.layer_boundary import append_stages, declare_attn, declare_ffn
+from sglang.srt.layers.layer_boundary import (
+    append_stages,
+    declare_attn,
+    declare_ffn,
+    layer_stack,
+)
 from sglang.srt.layers.layer_boundary.residual import batch as residual_batch
 from sglang.srt.layers.layernorm import RMSNorm
 from sglang.srt.layers.linear import (
@@ -204,9 +209,11 @@ class DeepseekMoE(nn.Module):
         layer_id: int,
         quant_config: Optional[QuantizationConfig] = None,
         prefix: str = "",
+        reduce_results: bool = True,
     ):
         super().__init__()
         self.config = config
+        self.reduce_results = reduce_results
         self.tp_size = get_parallel().tp_size
         self.n_routed_experts = config.n_routed_experts
         self.top_k = config.num_experts_per_tok
@@ -318,7 +325,8 @@ class DeepseekMoE(nn.Module):
             )
         if self.config.n_shared_experts is not None:
             final_hidden_states = final_hidden_states + shared_output
-        final_hidden_states = tensor_model_parallel_all_reduce(final_hidden_states)
+        if self.reduce_results:
+            final_hidden_states = tensor_model_parallel_all_reduce(final_hidden_states)
 
         return final_hidden_states.view(num_tokens, hidden_dim)
 
@@ -537,22 +545,7 @@ class DeepseekModel(nn.Module):
             config.hidden_size,
             use_attn_tp_group=self.unlimited_parallel_moe,
         )
-        if self.unlimited_parallel_moe:
-            from sglang.srt.layers.layer_boundary import layer_stack
-
-            with layer_stack():
-                self.layers = nn.ModuleList(
-                    [
-                        DeepseekDecoderLayer(
-                            config,
-                            layer_id,
-                            quant_config,
-                            prefix=add_prefix(f"layers.{layer_id}", prefix),
-                        )
-                        for layer_id in range(config.num_hidden_layers)
-                    ]
-                )
-        else:
+        with layer_stack():
             self.layers = nn.ModuleList(
                 [
                     DeepseekDecoderLayer(

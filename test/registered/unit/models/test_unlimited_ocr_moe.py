@@ -38,9 +38,9 @@ class TestUnlimitedOCRMoE(CustomTestCase):
 
     def test_loader_packs_projections_into_fused_layout(self):
         experts, hidden, intermediate = 4, 6, 8
-        gate = torch.arange(experts * intermediate * hidden).reshape(
-            experts, intermediate, hidden
-        )
+        gate = torch.arange(
+            experts * intermediate * hidden, dtype=torch.float32
+        ).reshape(experts, intermediate, hidden)
         up = gate + 1000
         down = gate + 2000
         prefix = "model.model.layers.1.mlp.experts."
