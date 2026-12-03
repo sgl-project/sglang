@@ -606,6 +606,7 @@ def maybe_apply(
         get_schedule,
         max_prefill_buffer_tokens,
     )
+    from sglang.srt.utils.common import parse_connector_type
 
     par = get_parallel()
     if (
@@ -633,6 +634,19 @@ def maybe_apply(
             "--weight-cache-mode daemon or client: weight-cache daemons load the "
             "default split in separate processes and do not receive the auto split"
         )
+    elif get_model().load_format == "sharded_state" or (
+        get_model().load_format == "remote"
+        and parse_connector_type(
+            getattr(model_config, "model_weights", model_config.model_path)
+        ) == "redis"
+    ):
+        preflight = (
+            "SGLANG_ENABLE_PP_PARTITION_AUTO cannot be used with "
+            "--load-format sharded_state or remote with a KV connector: each shard "
+            "is keyed by pp_rank * tp_size + tp_rank and contains that stage's "
+            "layer names; a different auto split cannot load the saved shard. "
+            "Use an explicit SGLANG_PP_LAYER_PARTITION matching the checkpoint instead"
+        )
     elif (
         get_memory().hicache_storage_backend is not None
         and get_memory().hicache_storage_key_scheme != "unified"
@@ -642,10 +656,10 @@ def maybe_apply(
             "--hicache-storage-key-scheme unified: rank-suffix keys omit layer ranges, "
             "so different auto splits can silently load KV for the wrong layers"
         )
-    elif get_disagg().disaggregation_mode in ("prefill", "decode"):
+    elif get_disagg().disaggregation_mode == "decode":
         preflight = (
             "SGLANG_ENABLE_PP_PARTITION_AUTO cannot be used with "
-            "--disaggregation-mode prefill or decode: PD KV transfers require the "
+            "--disaggregation-mode decode and pp_size > 1: PD KV transfers require the "
             "same layer range on corresponding stages; use matching explicit "
             "SGLANG_PP_LAYER_PARTITION values instead"
         )
@@ -659,6 +673,14 @@ def maybe_apply(
         preflight_error=preflight,
         all_gather=gather,
     )
+    if get_disagg().disaggregation_mode == "prefill" and world.rank_in_group == 0:
+        logger.warning(
+            "Auto split on PD prefill requires decode not to use PP at the same "
+            "pp_size (%d), unless decode sets an explicit SGLANG_PP_LAYER_PARTITION "
+            "matching the prefill's logged split on every boot. A non-PP decode "
+            "holds all layers. This prefill process cannot verify the decode split.",
+            par.pp_size,
+        )
     proxy_tokens = m.proxy_tokens
     if m.proxy_bytes_per_token and not proxy_tokens:
         proxy_tokens = max_prefill_buffer_tokens() or get_schedule().max_prefill_tokens

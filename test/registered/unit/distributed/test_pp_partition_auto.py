@@ -436,10 +436,13 @@ class TestMaybeApply(CustomTestCase):
     """The switch, the conflict with a fixed split, and the result reaching
     get_pp_indices, with a fake two-rank world on this process."""
 
-    CONFIG = SimpleNamespace(num_hidden_layers=8, is_hybrid_swa=False, hidden_size=8)
+    CONFIG = SimpleNamespace(
+        num_hidden_layers=8, is_hybrid_swa=False, hidden_size=8, model_path="dummy"
+    )
 
     def _run(
-        self, speed, cost_model="", pre_model_load_memory=80.0, **server_args_fields
+        self, speed, cost_model="", pre_model_load_memory=80.0,
+        model_config=None, **server_args_fields
     ):
         hybrid = SimpleNamespace(
             full_attention_layer_ids=[3, 7],
@@ -476,7 +479,7 @@ class TestMaybeApply(CustomTestCase):
                 patch("torch.distributed.all_gather_object", all_gather_object)
             )
             ppa.maybe_apply(
-                model_config=self.CONFIG,
+                model_config=self.CONFIG if model_config is None else model_config,
                 is_draft_worker=False,
                 mem_fraction_static=0.8,
                 pre_model_load_memory=pre_model_load_memory,
@@ -530,18 +533,80 @@ class TestMaybeApply(CustomTestCase):
                 self._run("1.0,1.3", weight_cache_mode=mode)
             resolve.assert_not_called()
 
-    def test_pd_disaggregation_is_rejected_before_measuring(self):
-        for mode in ("prefill", "decode"):
+    def test_rank_sharded_loaders_are_rejected_before_measuring(self):
+        for load_format, paths in (
+            ("sharded_state", {}),
+            ("remote", {"model_path": "redis://localhost:6379/model"}),
+            ("remote", {"model_weights": "redis://localhost:6379/model"}),
+        ):
             with (
-                self.subTest(mode=mode),
+                self.subTest(load_format=load_format, paths=paths),
                 envs.SGLANG_PP_LAYER_PARTITION.override(None),
                 patch.object(ppa, "resolve") as resolve,
                 self.assertRaisesRegex(
-                    RuntimeError, "rank 0: .*disaggregation-mode.*same layer range"
+                    RuntimeError, "rank 0: .*load-format.*pp_rank.*layer names"
                 ),
             ):
-                self._run("1.0,1.3", disaggregation_mode=mode)
+                self._run(
+                    "1.0,1.3", load_format=load_format,
+                    model_config=SimpleNamespace(**(vars(self.CONFIG) | paths)),
+                )
             resolve.assert_not_called()
+
+    def test_remote_filesystem_loaders_are_allowed(self):
+        for url in ("s3://bucket/model", "az://container/model",
+                    "https://account.blob.core.windows.net/container/model"):
+            with self.subTest(url=url), envs.SGLANG_PP_LAYER_PARTITION.override(None):
+                self.assertEqual(
+                    self._run(
+                        "1.0,1.3", load_format="remote",
+                        model_config=SimpleNamespace(
+                            **(vars(self.CONFIG) | {"model_weights": url})
+                        ),
+                    ),
+                    ("5,3", (0, 5)),
+                )
+
+    def test_pp_decode_is_rejected_before_measuring(self):
+        with (
+            envs.SGLANG_PP_LAYER_PARTITION.override(None),
+            patch.object(ppa, "resolve") as resolve,
+            self.assertRaisesRegex(
+                RuntimeError, "rank 0: .*disaggregation-mode decode.*same layer range"
+            ),
+        ):
+            self._run("1.0,1.3", disaggregation_mode="decode")
+        resolve.assert_not_called()
+
+    def test_non_pp_decode_skips_auto(self):
+        with (
+            envs.SGLANG_ENABLE_PP_PARTITION_AUTO.override(True),
+            envs.SGLANG_PP_LAYER_PARTITION.override(None),
+            published_topology(role="scheduler", pp_size=1, disaggregation_mode="decode"),
+            patch(
+                "sglang.srt.distributed.parallel_state.get_world_group",
+                side_effect=AssertionError("no collective for non-PP decode"),
+            ),
+        ):
+            ppa.maybe_apply(
+                model_config=self.CONFIG, is_draft_worker=False,
+                mem_fraction_static=0.8, pre_model_load_memory=80.0,
+            )
+            self.assertIsNone(envs.SGLANG_PP_LAYER_PARTITION.get())
+
+    def test_pd_prefill_is_allowed_and_warns_about_the_decode_split(self):
+        with (
+            envs.SGLANG_PP_LAYER_PARTITION.override(None),
+            self.assertLogs(ppa.logger, level="WARNING") as logs,
+        ):
+            self.assertEqual(
+                self._run("1.0,1.3", disaggregation_mode="prefill"),
+                ("5,3", (0, 5)),
+            )
+        self.assertEqual(len(logs.output), 1)
+        self.assertIn("decode not to use PP at the same pp_size (2)", logs.output[0])
+        self.assertIn("explicit SGLANG_PP_LAYER_PARTITION", logs.output[0])
+        self.assertIn("cannot verify the decode split", logs.output[0])
 
     def test_hicache_storage_requires_layer_aware_keys_before_measuring(self):
         with (

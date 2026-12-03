@@ -844,9 +844,14 @@ class Envs:
     # is an error. Speeds come from a concurrent burn of BURN_S seconds on every GPU,
     # or from SPEED: one factor per stage, larger = slower (fewer layers), for tests
     # and fixed setups. BURN_SCALE stretches the burn's spread around 1.
-    # PD disaggregation (prefill or decode) cannot use auto: corresponding stages
-    # must share layer ranges. Use matching explicit SGLANG_PP_LAYER_PARTITION values.
-    # KV capacity and activation headroom bounds require a cost model.
+    # PD decode with pp_size > 1 cannot use auto. PD prefill can: non-PP decode
+    # holds all layers, and prefill sends from each stage's absolute start layer.
+    # A decode with the same pp_size must use an explicit SGLANG_PP_LAYER_PARTITION
+    # matching the prefill's logged split on every boot; burn noise can change it.
+    # Prefill cannot verify the decode split and warns about this requirement.
+    # KV capacity and activation headroom bounds require a cost model. The KV floor
+    # is relative to the default split. Headroom is an absolute requirement: reject
+    # splits the cost model predicts will OOM, even if the default split also fails.
     # The search does not model model-specific split constraints (e.g. Solar skip
     # connections); such models may reject the auto split, so leave this flag off.
     SGLANG_ENABLE_PP_PARTITION_AUTO = EnvBool(False)
