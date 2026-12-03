@@ -54,10 +54,6 @@ def _compact_width(max_pages: int, *, cp_size: int) -> int:
 def _symmetric_empty(numel: int, *, dtype: torch.dtype, device, group_name: str):
     import torch.distributed._symmetric_memory as symm_mem
 
-    if hasattr(
-        symm_mem, "is_symm_mem_enabled_for_group"
-    ) and not symm_mem.is_symm_mem_enabled_for_group(group_name):
-        symm_mem.enable_symm_mem_for_group(group_name)
     # Outside inference mode: an inference tensor rejects the in-graph writes.
     with torch.inference_mode(False):
         tensor = symm_mem.empty(numel, dtype=dtype, device=device)
