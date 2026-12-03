@@ -854,7 +854,53 @@ class TestNixlTransferWorker(CustomTestCase):
         with self.assertRaises(SystemExit):
             mgr.transfer_worker(queue, staging_buffer=object())
 
-    def test_deferred_staging_chunk_still_transfers_after_last_chunk_success(self):
+    def test_staged_peer_truncation_is_local(self):
+        mgr = self._make_staging_manager(27)
+        first = mgr.transfer_infos[27]["agent"]
+        other = TransferInfo(**{**vars(first), "agent_name": "other"})
+        mgr.transfer_infos[27]["other"] = other
+        mgr.decode_kv_args_table["other"] = mgr.decode_kv_args_table["agent"]
+        first.dst_kv_indices = first.dst_kv_indices[:1]
+        chunk = self._make_chunk(27, [7, 9], is_last_chunk=True)
+        sent = []
+
+        def stage(_strategy, _chunk, indices, req, _target, _queue):
+            sent.append((req.agent_name, indices.tolist()))
+            return [req.agent_name], False, 0
+
+        mgr._do_staging_transfer = stage
+        self._run_staging_worker(mgr, [chunk])
+        self.assertEqual(sent, [("agent", [7]), ("other", [7, 9])])
+        self.assertEqual(chunk.prefill_kv_indices.tolist(), [7, 9])
+        self.assertEqual(
+            [call.kwargs["num_pages"] for call in mgr.send_chunk_ready.call_args_list],
+            [1, 2],
+        )
+
+    def test_transfer_is_bounded_by_one_reservation(self):
+        mgr = self._make_staging_manager(27)
+        req = mgr.transfer_infos[27]["agent"]
+        dst = mgr.decode_kv_args_table["agent"]
+        dst.staging_total_size = 512
+        dst.decode_tp_rank = 0
+        dst.dst_kv_item_len = 64
+        chunk = self._make_chunk(27, [7, 9], is_last_chunk=True)
+        strategy = MagicMock()
+        mgr.send_kvcache_staged = MagicMock(return_value=["kv"])
+        for end in (128, 513):
+            strategy.check_ready.return_value = (True, 0, 128, 0, end)
+            with self.assertRaisesRegex(ValueError, "reservation"):
+                mgr._do_staging_transfer(
+                    strategy, chunk, chunk.prefill_kv_indices, req, dst, None
+                )
+        mgr.send_kvcache_staged.assert_not_called()
+        strategy.check_ready.return_value = (True, 0, 128, 0, 160)
+        mgr._do_staging_transfer(
+            strategy, chunk, chunk.prefill_kv_indices, req, dst, None
+        )
+        self.assertEqual(mgr.send_kvcache_staged.call_args.args[2:4], (128, 32))
+
+    def test_last_chunk_success_waits_for_deferred_staging_chunk(self):
         room = 27
         mgr = self._make_staging_manager(room)
         first = self._make_chunk(room, [1], is_last_chunk=False)
@@ -881,7 +927,7 @@ class TestNixlTransferWorker(CustomTestCase):
         self._run_staging_worker(mgr, [first, last])
         self.assertEqual(attempts, [0, 1, 0])
         self.assertEqual(
-            events, [("chunk", 1), ("status", KVPoll.Success), ("chunk", 0)]
+            events, [("chunk", 1), ("chunk", 0), ("status", KVPoll.Success)]
         )
         self.assertNotIn(room, mgr.transfer_infos)
         self.assertNotIn(room, mgr._staging_outstanding)

@@ -1794,7 +1794,11 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
                     self._kv_packers[worker_index] if self.enable_kv_packing else None
                 )
 
-                reqs_to_be_processed = list(room_transfer_infos.values())
+                reqs_to_be_processed = (
+                    ()
+                    if kv_chunk.staging_payload_sent
+                    else list(room_transfer_infos.values())
+                )
                 # Note(kpham-sgl): Pack each DCP rank once into its fixed region.
                 # NIXL reads regions asynchronously; the chunk barrier prevents
                 # reuse until every transfer completes.
@@ -1829,13 +1833,8 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
                         if kv_shard_mismatch is not None:
                             raise RuntimeError(kv_shard_mismatch)
 
-                    # Skip KV RDMA transfer when there are no pages to send
-                    # (e.g., decode-side radix cache matched the entire prefix).
-                    # Aux data is still sent below when is_last_chunk=True.
-                    if (
-                        len(kv_chunk.prefill_kv_indices) > 0
-                        and self.kv_args.kv_data_ptrs
-                    ):
+                    src_prefill_kv_indices = kv_chunk.prefill_kv_indices
+                    if len(src_prefill_kv_indices) and self.kv_args.kv_data_ptrs:
                         is_dcp_transfer = dst_info.requires_dcp_relayout
                         if is_dcp_transfer:
                             chunked_dst_kv_indice = req.dst_kv_indices
@@ -1843,23 +1842,19 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
                             chunked_dst_kv_indice = req.dst_kv_indices[
                                 kv_chunk.index_slice
                             ]
-
-                            # NOTE: This is temporarily a workaround to deal with the case where the prefill_kv_indices
-                            # is mismatched with the dst_kv_indices when page size > 1, this should never happen.
-                            if len(chunked_dst_kv_indice) < len(
-                                kv_chunk.prefill_kv_indices
-                            ):
+                            if len(chunked_dst_kv_indice) < len(src_prefill_kv_indices):
                                 logger.warning(
-                                    f"len(chunked_dst_kv_indice) = {len(chunked_dst_kv_indice)}, len(kv_chunk.prefill_kv_indices) = {len(kv_chunk.prefill_kv_indices)}"
+                                    "Truncating %d prefill pages to %d destination pages for %s",
+                                    len(src_prefill_kv_indices),
+                                    len(chunked_dst_kv_indice),
+                                    req.agent_name,
                                 )
-                                kv_chunk.prefill_kv_indices = (
-                                    kv_chunk.prefill_kv_indices[
-                                        : len(chunked_dst_kv_indice)
-                                    ]
-                                )
+                                src_prefill_kv_indices = src_prefill_kv_indices[
+                                    : len(chunked_dst_kv_indice)
+                                ]
 
-                        src_prefill_kv_indices = kv_chunk.prefill_kv_indices
-
+                    # An empty prefix still needs the last chunk's state and aux.
+                    if len(src_prefill_kv_indices) and self.kv_args.kv_data_ptrs:
                         # Decide which kv send path to use:
                         #   1. Staging (heterogeneous TP, both sides have
                         #      registered staging, watermark/alloc ready)
@@ -2008,7 +2003,7 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
                                     room=room,
                                     chunk_idx=staging_chunk_idx,
                                     page_start=kv_chunk.index_slice.start,
-                                    num_pages=len(kv_chunk.prefill_kv_indices),
+                                    num_pages=len(src_prefill_kv_indices),
                                     writer_id=req.agent_name,
                                     targets=[(req.endpoint, req.dst_port)],
                                 )
@@ -2060,6 +2055,18 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
                 if staging_deferred:
                     # Drain posted writes before the retry reuses this worker's
                     # packing buffers; the re-enqueued chunk stays counted.
+                    continue
+                if (
+                    self.enable_staging
+                    and kv_chunk.is_last_chunk
+                    and self._staging_outstanding.get(room, 0) > 1
+                ):
+                    # The last chunk's data and aux have already landed. Requeue
+                    # only its success notification behind the earlier deferred chunk.
+                    kv_chunk.staging_payload_sent = True
+                    with self._staging_ctx.watermark_cv:
+                        self._staging_ctx.watermark_cv.wait(STAGING_WATERMARK_WAIT_S)
+                    queue.put(kv_chunk)
                     continue
                 # Clear with the decrement: the failure path below reads this
                 # flag, so a raise after this point must not uncount twice.
@@ -2973,9 +2980,9 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
             instead of falling back to the slice path.
         """
         page_start = kv_chunk.index_slice.start
-        num_pages = len(kv_chunk.prefill_kv_indices)
+        num_pages = len(src_prefill_kv_indices)
 
-        ready, chunk_idx, c_offset, _, _ = staging_strategy.check_ready(
+        ready, chunk_idx, c_offset, _, c_end = staging_strategy.check_ready(
             req, page_start, num_pages, session_id=req.agent_name
         )
         if not ready:
@@ -2998,11 +3005,16 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
             queue.put(kv_chunk)
             return (None, True, chunk_idx)
 
+        if not 0 <= c_offset < c_end <= dst_info.staging_total_size:
+            raise ValueError(
+                f"Invalid decode staging reservation [{c_offset}, {c_end}) "
+                f"for room {kv_chunk.room}, pool size {dst_info.staging_total_size}"
+            )
         handles = self.send_kvcache_staged(
             req.agent_name,
             src_prefill_kv_indices,
             c_offset,
-            dst_info.staging_total_size - c_offset,
+            c_end - c_offset,
             dst_info.decode_tp_rank,
             dst_info.decode_tp_size,
             dst_info.dst_kv_item_len,
