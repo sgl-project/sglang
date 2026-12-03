@@ -31,6 +31,7 @@ dependencies = [
   "build",
   "compressed-tensors==0.18.0",
   "cuda-python>=13.0",
+  "cuda-toolkit[nvcc]",  # JIT nvcc; unversioned, so torch's cuda-toolkit pin keeps it at torch's CUDA minor
   "datasets",
   "decord2 ; sys_platform == 'linux' and (platform_machine == 'aarch64' or platform_machine == 'arm64' or platform_machine == 'armv7l')",
   "distro",
@@ -82,7 +83,7 @@ dependencies = [
   "setproctitle",
   "sgl-deep-ep==0.1.3",
   "sgl-deep-gemm==0.2.9",
-  "sgl-deepseek-recipe==0.2.1 ; (sys_platform == 'linux' and (platform_machine == 'x86_64' or platform_machine == 'aarch64')) or sys_platform == 'darwin'",
+  "sgl-deepseek-recipe==0.2.2 ; (sys_platform == 'linux' and (platform_machine == 'x86_64' or platform_machine == 'aarch64')) or sys_platform == 'darwin'",
   "sgl-fa3==0.1.0 ; sys_platform == 'linux' and platform_machine == 'x86_64'",  # Only an x86_64 wheel is published.
   "sgl-flash-mla==1.0.5",
   "sglang-kernel==0.4.11",
@@ -131,6 +132,7 @@ diffusion = [
   "msgpack",
   "nvidia-modelopt",
   "opencv-python-headless==4.10.0.84",
+  "PyNvVideoCodec==2.2.3 ; sys_platform == 'linux'",
   "PyYAML==6.0.1",
   "remote-pdb==2.1.0",
   "runai_model_streamer>=0.15.7",
