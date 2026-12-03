@@ -365,6 +365,7 @@ class TestLinkerDevicePrefetch(CustomTestCase):
         policy="wait_complete",
         session=False,
         metrics=None,
+        load_mode="prefetch",
     ):
         cfg = CacheConfig(
             page_size=1 if mamba else 2,
@@ -384,7 +385,7 @@ class TestLinkerDevicePrefetch(CustomTestCase):
         backend = _FakeLinker()
         if swa:
             backend.pools[PoolName.SWA] = object()
-        backend.load_mode = "prefetch"
+        backend.load_mode = load_mode
         backend.prefetch_policy = policy
         backend.prefetch_futures = []
 
@@ -457,6 +458,43 @@ class TestLinkerDevicePrefetch(CustomTestCase):
             tree_cache=cache,
         )
         Scheduler._prefetch_kvcache(scheduler, req)
+
+    def test_layer_wise_hit_needs_this_rank_to_hold_the_agreed_prefix(self):
+        """A layer-wise hit agreed below this rank's longest hit is kept only if this rank can lease it; agreeing ranks pay no extra collective."""
+        for peer_pages, relookup, hit_tokens, reduced_sizes in (
+            (2, [2, 3], 4, [5, 1]),
+            (2, [], 0, [5, 1]),
+            (3, None, 6, [5]),
+        ):
+            with self.subTest(peer_pages=peer_pages, relookup=relookup):
+                cache, backend, req, _ = self._fixture(swa=True, load_mode="layer_wise")
+                results = iter(([2, 3], relookup))
+                leased = set()
+                reduced = []
+
+                def lookup(rid, transfers):
+                    pages = len(
+                        next(t for t in transfers if t.name == PoolName.KV).keys
+                    )
+                    hits = [p for p in next(results) if p <= pages]
+                    leased.update(hits[-1:])
+                    return hits
+
+                def peer_restores(value, op):
+                    reduced.append(value.numel())
+                    if value.numel() > 1:
+                        num_pages = value.numel() - 2
+                        value[peer_pages + 1 : -1] = 0
+                        value[-1] = min(int(value[-1]), num_pages - peer_pages)
+
+                backend.lookup = lookup
+                cache._all_reduce_attn_groups = peer_restores
+                match = cache.match_prefix(
+                    MatchPrefixParams(key=RadixKey(req.origin_input_ids[:-1]), req=req)
+                )
+                assert match.host_hit_length == hit_tokens
+                assert not hit_tokens or hit_tokens // 2 in leased
+                assert reduced == reduced_sizes
 
     def test_publication_owns_swa_and_mamba_slots_and_frees_racing_duplicates(self):
         for mamba in (False, True):
@@ -1614,7 +1652,7 @@ class TestUnifiedCacheLinkerTreeCoreRustBackend(
 
 
 def test_restorable_prefix_intersects_sparse_rank_results():
-    remote_mask = torch.tensor([0, 0, 1, 0, 0], dtype=torch.int)
+    remote_mask = torch.tensor([0, 0, 1, 0, 0, 2], dtype=torch.int)
 
     def intersect_remote_mask(mask, op):
         assert op == torch.distributed.ReduceOp.MIN
@@ -1623,9 +1661,10 @@ def test_restorable_prefix_intersects_sparse_rank_results():
     cache = _cache_for_wrapper(_all_reduce_attn_groups=intersect_remote_mask)
     wrapper = UnifiedCacheLinkerWrapper(cache, _FakeLinker())
 
-    hit_pages = wrapper._sync_restorable_prefix([2, 4], num_pages=4, device_hit_pages=0)
-
-    assert hit_pages == 2
+    assert wrapper._sync_restorable_prefix([2, 4], num_pages=4, device_hit_pages=0) == (
+        2,
+        4,
+    )
 
 
 def test_restorable_prefix_ignores_candidates_outside_the_tail():
@@ -1633,16 +1672,16 @@ def test_restorable_prefix_ignores_candidates_outside_the_tail():
     wrapper = UnifiedCacheLinkerWrapper(cache, _FakeLinker())
 
     # Candidates at or below the device hit and beyond the tail are dropped.
-    assert (
-        wrapper._sync_restorable_prefix(
-            [1, 2, 3, 5, 9], num_pages=5, device_hit_pages=2
-        )
-        == 5
+    assert wrapper._sync_restorable_prefix(
+        [1, 2, 3, 5, 9], num_pages=5, device_hit_pages=2
+    ) == (5, 5)
+    assert wrapper._sync_restorable_prefix(
+        [1, 2, 9], num_pages=5, device_hit_pages=2
+    ) == (0, 0)
+    assert wrapper._sync_restorable_prefix([], num_pages=5, device_hit_pages=0) == (
+        0,
+        0,
     )
-    assert (
-        wrapper._sync_restorable_prefix([1, 2, 9], num_pages=5, device_hit_pages=2) == 0
-    )
-    assert wrapper._sync_restorable_prefix([], num_pages=5, device_hit_pages=0) == 0
 
 
 def test_async_offload_pins_node_until_completion():

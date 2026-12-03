@@ -87,6 +87,7 @@ from sglang.srt.mem_cache.kv.alloc.demand import windows_retire_by_forward
 from sglang.srt.mem_cache.memory_pool import ReqToTokenPool
 from sglang.srt.mem_cache.static_kv_storage import kv_storage_of
 from sglang.srt.model_executor.encoder_swa_replay import resets_swa_window
+from sglang.srt.model_executor.forward_batch_info import direct_load_back_ints_to_device
 from sglang.srt.model_executor.forward_mode import CaptureHiddenMode, ForwardMode
 from sglang.srt.multimodal.modality import Modality
 from sglang.srt.observability.metrics_collector import DPBalanceStats, DPCooperationInfo
@@ -400,7 +401,6 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
 
     # Batch configs
     model_config: ModelConfig = None
-    enable_overlap: bool = False
 
     # Device
     device: str = "cuda"
@@ -613,7 +613,6 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
         token_to_kv_pool_allocator: BaseTokenToKVPoolAllocator,
         tree_cache: BasePrefixCache,
         model_config: ModelConfig,
-        enable_overlap: bool,
         spec_algorithm: SpeculativeAlgorithm,
         chunked_req: Optional[Req] = None,
         dllm_config: Optional[DllmConfig] = None,
@@ -628,7 +627,6 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
             token_to_kv_pool_allocator=token_to_kv_pool_allocator,
             tree_cache=tree_cache,
             model_config=model_config,
-            enable_overlap=enable_overlap,
             return_logprob=return_logprob,
             has_grammar=any(req.grammar for req in reqs),
             device=req_to_token_pool.device,
@@ -680,16 +678,24 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
         return (
             self.has_grammar
             and not self.spec_algorithm.is_none()
-            and not self.spec_algorithm.supports_grammar_overlap()
+            and not self.spec_algorithm.supports_sampling_barrier()
         )
 
-    def custom_logit_processor_needs_sync(self) -> bool:
+    def custom_logit_processor_needs_sync(self, *, mixed_chunk: bool) -> bool:
         """Custom logit processors at verify read req.output_ids, which only
-        result processing extends."""
-        return (
-            self.sampling_info is not None
-            and self.sampling_info.facts.custom_logit_processor
-            and not self.spec_algorithm.is_none()
+        result processing extends. A mixed step ignores the barrier's pending output ids."""
+        info = self.sampling_info
+        if (
+            info is None
+            or not info.facts.custom_logit_processor
+            or self.spec_algorithm.is_none()
+        ):
+            return False
+        if mixed_chunk or not self.spec_algorithm.supports_sampling_barrier():
+            return True
+        return any(
+            not entry.processor.supports_row_prefix
+            for entry in info.custom_logit_processors
         )
 
     def prepare_encoder_info_extend(
@@ -822,7 +828,7 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
 
         # Init tensors
         reqs = self.reqs
-        input_ids = [r.get_fill_ids()[r.prefix_len :] for r in reqs]
+        input_ids = [r.get_extend_ids() for r in reqs]
         extend_num_tokens = sum(len(ids) for ids in input_ids)
         seq_lens = [r.extend_end for r in reqs]
         orig_seq_lens = [max(r.extend_end, len(r.origin_input_ids)) for r in reqs]
@@ -1766,7 +1772,7 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
             self.mamba_track_mask_cpu = track_mask_cpu.tolist()
             self.mamba_track_mask_next_cpu = (
                 (track_remainders_cpu == mamba_track_interval - 1).tolist()
-                if self.enable_overlap
+                if get_schedule().launches_before_result
                 else None
             )
             # ScheduleBatch.copy() snapshots the list of requests, but the Req
@@ -1822,11 +1828,9 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
             # No need to filter
             return
 
-        keep_indices_device = torch.tensor(
-            keep_indices,
-            dtype=torch.int64,
-            pin_memory=is_pin_memory_available(self.device),
-        ).to(self.device, non_blocking=True)
+        keep_indices_device = direct_load_back_ints_to_device(
+            keep_indices, self.device, non_blocking=True
+        )
 
         if self.model_config.is_encoder_decoder:
             self.encoder_lens = self.encoder_lens[keep_indices_device]
@@ -1984,7 +1988,6 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
             is_extend_in_batch=self.is_extend_in_batch,
             is_prefill_only=self.is_prefill_only,
             seq_lens_cpu=self.seq_lens_cpu,
-            enable_overlap=self.enable_overlap,
             mamba_track_indices=self.mamba_track_indices,
             mamba_track_buffer_indices=self.mamba_track_buffer_indices,
             mamba_track_mask=self.mamba_track_mask,
@@ -2073,7 +2076,7 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
                     and not self.tree_cache.supports_prefix_sharing()
                 ):
                     pre_len = self.prefix_lens[idx]
-                    if self.enable_overlap:
+                    if get_schedule().launches_before_result:
                         # In chunked prefill case, when the second extend batch is scheduling, the first extend batch is still running, so we cannot evict swa tokens
                         if req.extend_batch_idx < 2:
                             continue
@@ -2101,7 +2104,7 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
                     # be in flight.
                     pre_len = self.prefix_lens[idx]
                     chunk = get_schedule().chunked_prefill_size
-                    if self.enable_overlap and chunk > 0:
+                    if get_schedule().launches_before_result and chunk > 0:
                         pre_len -= chunk
                     self._evict_swa(req, pre_len)
             self.token_to_kv_pool_allocator.free_group_end()
