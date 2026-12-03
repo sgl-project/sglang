@@ -9,14 +9,13 @@ from __future__ import annotations
 import torch
 
 from sglang.kernels.jit.utils import cache_once, load_jit
-from sglang.kernels.kda_kernels import _cuda_source
 
 
 @cache_once
 def load_ext():
     return load_jit(
         "kda_decode_gfx950",
-        cuda_files=[_cuda_source("attention/kda_decode_gfx950.cu")],
+        cuda_files=["attention/kda_decode_gfx950.cu"],
         cuda_wrappers=[("kda_decode_gfx950", "kda_decode_gfx950")],
     )
 
