@@ -95,6 +95,8 @@ def test_import_stays_metadata_only():
         "('sgl_kernel', 'cutlass', 'flydsl', 'aiter', "
         "'sglang.kernels.ops.gemm.kimi_k3', "
         "'sglang.kernels.ops.activation.softcap', "
+        "'sglang.kernels.ops.activation.kimi_k3_situ_and_mul', "
+        "'sglang.kernels.ops.quantization.sail_mxfp4', "
         "'sglang.kernels.ops.attention.dllm_kv_pack', "
         "'sglang.kernels.ops.attention.flash_attention_v4', "
         "'sglang.kernels.ops.attention.dsv4.cute_sparse_mla_h16', "
@@ -273,6 +275,8 @@ def test_reclassified_public_entry_points_are_inventoried():
         "layernorm.grouped_gemma_rmsnorm",
         "moe.dsv4",
         "activation.silu_and_mul_clamp",
+        "activation.kimi_k3_situ_and_mul",
+        "quantization.sail_mxfp4",
         "moe.gemma4_routing",
         "moe.shared_expert_gate",
         "memory.adler32",
