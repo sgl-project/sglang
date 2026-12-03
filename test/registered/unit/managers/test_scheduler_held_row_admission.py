@@ -150,6 +150,7 @@ class TestHeldRowAdmission(CustomTestCase):
         )
         s.policy.continuing_chunk_limit.return_value = None
         s.policy.fits_shared_chunk.return_value = True
+        s.policy.needs_consensus_clock = False
         s.policy.prefill_token_budget.return_value = None
         s.processed_tokens_counter = 0
         s.chunked_prefill_size = 8192

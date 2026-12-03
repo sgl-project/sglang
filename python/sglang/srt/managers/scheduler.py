@@ -338,6 +338,10 @@ from sglang.srt.managers.scheduler_components.request_receiver import (
     SchedulerRequestReceiver,
 )
 from sglang.srt.managers.scheduler_components.request_retirer import RequestRetirer
+from sglang.srt.managers.scheduler_components.shortest_prefill_tiers import (
+    ShortestPrefillTiers,
+    consensus_wall_time,
+)
 from sglang.srt.managers.scheduler_components.state_check import CheckPhase
 from sglang.srt.managers.scheduler_components.weight_updater import (
     RPC_METHODS,
@@ -1615,6 +1619,11 @@ class Scheduler(
                 budget_doubling_chunks=get_schedule().shortest_prefill_budget_doubling_chunks,
             ),
             prefill_chunk_share_min_tokens=get_schedule().prefill_chunk_share_min_tokens,
+            shortest_prefill_tiers=ShortestPrefillTiers.from_args(
+                small_tokens=get_schedule().shortest_prefill_small_bypass_tokens,
+                soft_age_s=get_schedule().shortest_prefill_age_cap_s,
+                hard_age_s=get_schedule().shortest_prefill_hard_age_cap_s,
+            ),
         )
         self.policy._on_bounded_state_change = lambda active: (
             self.waiting_queue.set_on_leave(
@@ -4891,6 +4900,13 @@ class Scheduler(
                     else []
                 ),
                 chunked_req=self.chunked_req,
+                consensus_now=(
+                    consensus_wall_time(
+                        (self.attn_tp_cpu_group, self.attn_cp_cpu_group)
+                    )
+                    if self.policy.needs_consensus_clock
+                    else None
+                ),
             )
         )
 

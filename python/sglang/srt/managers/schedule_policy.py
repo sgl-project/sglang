@@ -12,6 +12,13 @@ from sglang.srt.managers.prefill_delayer import PrefillDelayerSinglePassExecutor
 from sglang.srt.managers.scheduler_components.prefill_chunk_sharer import (
     PrefillChunkSharer,
 )
+from sglang.srt.managers.scheduler_components.shortest_prefill_tiers import (
+    HARD_AGED,
+    REST,
+    SMALL,
+    SOFT_AGED,
+    ShortestPrefillTiers,
+)
 from sglang.srt.managers.shortest_prefill_load import ShortestPrefillLoadScaling
 from sglang.srt.runtime_context import (
     get_context,
@@ -59,6 +66,7 @@ from typing import (
     Mapping,
     Optional,
     Set,
+    Tuple,
     Union,
 )
 
@@ -230,6 +238,7 @@ class SchedulePolicy:
         uniboost_step_clock: Optional[Callable[[], int]] = None,
         shortest_prefill_load_scaling: Optional[ShortestPrefillLoadScaling] = None,
         prefill_chunk_share_min_tokens: int = 0,
+        shortest_prefill_tiers: Optional[ShortestPrefillTiers] = None,
     ):
         self._lpm_gate_calls = 0
         self._on_bounded_state_change = None
@@ -257,14 +266,23 @@ class SchedulePolicy:
             raise ValueError(
                 f"prefill_chunk_share_min_tokens must be >= 0, got {prefill_chunk_share_min_tokens}"
             )
-        if (
-            prefill_chunk_share_min_tokens
-            and self.policy == CacheAwarePolicy.SHORTEST_PREFILL_FIRST
-        ):
+        is_spf = self.policy == CacheAwarePolicy.SHORTEST_PREFILL_FIRST
+        if shortest_prefill_tiers is not None and not is_spf:
+            raise ValueError(
+                "the shortest-prefill-first small class and age caps require "
+                "schedule_policy=shortest-prefill-first"
+            )
+        if prefill_chunk_share_min_tokens and is_spf and shortest_prefill_tiers is None:
             raise ValueError(
                 "prefill_chunk_share_min_tokens does not apply to schedule_policy=shortest-prefill-first, "
-                "which reserves room for shorter prefills itself"
+                "which reserves room for shorter prefills itself; with the small class or "
+                "age caps it sets the chunked prompt's floor"
             )
+        self._tiers = shortest_prefill_tiers
+        # Under the tiers it is only the chunked prompt's floor per pass.
+        self._chunk_share_min_tokens = prefill_chunk_share_min_tokens
+        # The attention group's agreed wall clock of the current ranking pass.
+        self._clock_now: Optional[float] = None
         self._chunk_sharer = (
             PrefillChunkSharer(
                 min_tokens=prefill_chunk_share_min_tokens,
@@ -272,7 +290,7 @@ class SchedulePolicy:
                 prefill_work=self._shortest_prefill_work,
                 scan_limit=WAITING_QUEUE_PREFIX_MATCH_MAX,
             )
-            if prefill_chunk_share_min_tokens
+            if prefill_chunk_share_min_tokens and not is_spf
             else None
         )
         self.tree_cache = tree_cache
@@ -313,8 +331,11 @@ class SchedulePolicy:
         processed_tokens: int = 0,
         bootstrap_queue: Iterable[Req] = (),
         chunked_req: Optional[Req] = None,
+        consensus_now: Optional[float] = None,
     ) -> List[Req]:
-        """The waiting requests in the order the policy admits them."""
+        """The waiting requests in the order the policy admits them. Under the
+        shortest-prefill-first age caps, `consensus_now` is the attention group's
+        agreed wall clock (see `needs_consensus_clock`)."""
         waiting_queue = list(waiting)
         if self._bounded_active or (
             len(waiting_queue) > WAITING_QUEUE_PREFIX_MATCH_MAX
@@ -414,6 +435,7 @@ class SchedulePolicy:
             elif policy == CacheAwarePolicy.SHORTEST_PREFILL_FIRST:
                 if self.shortest_prefill_load_scaling is not None:
                     self._update_shortest_prefill_load(waiting_queue, chunked_req)
+                self._stamp_queue_clock(waiting_queue, consensus_now)
                 self._sort_by_shortest_prefill(
                     waiting_queue,
                     temporary_deprioritized,
@@ -713,6 +735,12 @@ class SchedulePolicy:
         # arrival order, so a large request is not passed indefinitely.
         def key(r: Req):
             arrived = r.time_stats.wait_queue_entry_time
+            if self._tiers is not None:
+                return (
+                    r.rid in temporary_deprioritized,
+                    *self._tier_rank(r, self._shortest_prefill_work(r)),
+                    arrived,
+                )
             by_arrival = self._shortest_prefill_by_arrival(r)
             return (
                 r.rid in temporary_deprioritized,
@@ -760,6 +788,14 @@ class SchedulePolicy:
                 f" class_boundary={int(self.shortest_prefill_class_boundary)}"
                 f" backlog={self.shortest_prefill_backlog}"
             )
+        if self._tiers is not None:
+            counts = [0, 0, 0, 0]
+            for r in waiting_queue:
+                counts[self._tier_rank(r, self._shortest_prefill_work(r))[0]] += 1
+            load += (
+                f" hard_aged={counts[HARD_AGED]} small={counts[SMALL]}"
+                f" soft_aged={counts[SOFT_AGED]} rest={counts[REST]}"
+            )
         logger.info(
             "Experimental shortest-prefill-first: queue=%d shortest_uncached=%d%s",
             len(waiting_queue),
@@ -806,6 +842,10 @@ class SchedulePolicy:
             or budget < 2 * page_size
         ):
             return None
+        if self._tiers is not None:
+            return self._tiered_chunk_limit(
+                chunked_req, waiting_queue, budget, page_size
+            )
         remaining = len(chunked_req.full_untruncated_fill_ids) - chunked_req.prefix_len
         chunked_rank = self._prefill_rank(chunked_req, remaining, processed_tokens)
         reserved = 0
@@ -827,6 +867,60 @@ class SchedulePolicy:
         if not reserved:
             return None
         # Page alignment keeps continuation boundaries allocator-compatible.
+        return (budget - reserved) // page_size * page_size
+
+    @property
+    def needs_consensus_clock(self) -> bool:
+        """Whether calc_priority needs `consensus_now`: the age caps compare
+        waits, which ranks sharing a queue must agree on."""
+        return self._tiers is not None and self._tiers.uses_clock
+
+    def _stamp_queue_clock(
+        self, waiting_queue: List[Req], consensus_now: Optional[float]
+    ) -> None:
+        self._clock_now = consensus_now
+        if consensus_now is None or not self.needs_consensus_clock:
+            return
+        for r in waiting_queue:
+            if r.prefill_queue_clock is None:
+                r.prefill_queue_clock = consensus_now
+
+    def _tier_rank(self, r: Req, work: int) -> Tuple[int, float]:
+        return self._tiers.rank(
+            work=work, entered=r.prefill_queue_clock, now=self._clock_now
+        )
+
+    def _tiered_chunk_limit(
+        self,
+        chunked_req: Req,
+        waiting_queue: List[Req],
+        budget: int,
+        page_size: int,
+    ) -> Optional[int]:
+        """Reserve room beside the continuing chunk for the waiting requests that
+        rank ahead of it, and for the small class even when the chunk was aged
+        ahead of it, so a long aged prompt never holds a whole pass; the chunk
+        keeps at least the --prefill-chunk-share-min-tokens floor."""
+        remaining = len(chunked_req.full_untruncated_fill_ids) - chunked_req.prefix_len
+        chunked_rank = self._tier_rank(chunked_req, remaining)
+        keep = max(
+            page_size, _ceil_div(self._chunk_share_min_tokens, page_size) * page_size
+        )
+        reserved = 0
+        for req in waiting_queue[:WAITING_QUEUE_PREFIX_MATCH_MAX]:
+            work = self._shortest_prefill_work(req)
+            if not (
+                self._tier_rank(req, work) < chunked_rank or self._tiers.is_small(work)
+            ):
+                continue
+            charge = _ceil_div(work, page_size) * page_size
+            cached = len(req.origin_input_ids) + len(req.output_ids) - work
+            charge += PrefillAdder._replay_len(req, cached)
+            # Admission passes over a request that does not fit, as here.
+            if reserved + charge <= budget - keep:
+                reserved += charge
+        if not reserved:
+            return None
         return (budget - reserved) // page_size * page_size
 
     def continuing_chunk_limit(
@@ -856,11 +950,19 @@ class SchedulePolicy:
         )
 
     def fits_shared_chunk(self, req: Req, rem_chunk_tokens: Optional[int]) -> bool:
-        """Whether req may try to join a pass beside a continuing chunk; always
-        true without chunk sharing."""
-        return self._chunk_sharer is None or self._chunk_sharer.can_join(
-            req=req, rem_chunk_tokens=rem_chunk_tokens
-        )
+        """Whether req may try to join a pass beside a continuing chunk. With chunk
+        sharing or the shortest-prefill-first tiers, a request longer than what the
+        pass has left is passed over instead of ending admission; otherwise true."""
+        if self._chunk_sharer is not None:
+            return self._chunk_sharer.can_join(
+                req=req, rem_chunk_tokens=rem_chunk_tokens
+            )
+        if self._tiers is not None:
+            return (
+                rem_chunk_tokens is None
+                or self._shortest_prefill_work(req) <= rem_chunk_tokens
+            )
+        return True
 
     @staticmethod
     def _sort_by_longest_prefix(
