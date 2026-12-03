@@ -27,14 +27,19 @@ def _make_connector(mock_client, url, local_dir):
 
 class TestListFilesPrefix(CustomTestCase):
     """These tests mock the S3 protocol, so they must follow however
-    list_files() talks to S3 (currently a single list_objects_v2 call)."""
+    list_files() talks to S3 (currently the list_objects_v2 paginator)."""
 
     def _list(self, url):
         client = MagicMock()
-        client.list_objects_v2.return_value = {
-            "Contents": [{"Key": "model/config.json"}]
-        }
-        _, prefix, _ = list_files(client, url)
+        client.get_paginator.return_value.paginate.return_value = [
+            {"Contents": [{"Key": "model/config.json"}]}
+        ]
+        _, prefix, paths = list_files(client, url)
+        client.get_paginator.assert_called_once_with("list_objects_v2")
+        client.get_paginator.return_value.paginate.assert_called_once_with(
+            Bucket="bucket", Prefix=prefix
+        )
+        self.assertEqual(paths, ["model/config.json"])
         return client, prefix
 
     def test_prefix_is_matched_as_a_directory(self):
@@ -43,7 +48,6 @@ class TestListFilesPrefix(CustomTestCase):
         client, prefix = self._list("s3://bucket/model")
 
         self.assertEqual(prefix, "model/")
-        self.assertEqual(client.list_objects_v2.call_args.kwargs["Prefix"], "model/")
 
     def test_prefix_with_trailing_slash_is_not_duplicated(self):
         client, prefix = self._list("s3://bucket/model/")
