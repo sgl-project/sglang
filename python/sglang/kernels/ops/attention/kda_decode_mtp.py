@@ -647,8 +647,10 @@ def kda_decode_mtp_kernel(
             _win = [_csv0, _csv1, _csv2]
             for _t in cutlass.range_constexpr(T_LOOP):
                 _win.append(
-                    cutlass.Float32(
-                        x_v[0, bos + cutlass.min(_t, n_tok - 1), i_hv, _v_idx]
+                    _ld_p1(
+                        P1_NC,
+                        x_v,
+                        (0, bos + cutlass.min(_t, n_tok - 1), i_hv, _v_idx),
                     )
                 )
             for _t in cutlass.range_constexpr(T_LOOP):
@@ -1016,7 +1018,7 @@ def _run_kda_decode_mtp_dspark(
     )
 
 
-def _block_threads(*, H: int, N: int) -> int:
+def _block_threads(*, H: int, N: int, num_spec: int = 1) -> int:
     """Pick the block width for this grid.
 
     The grid is (H, N). Below one wave every SM gets a single block whatever
@@ -1027,9 +1029,14 @@ def _block_threads(*, H: int, N: int) -> int:
 
     Measured on GB300 (152 SMs, H=12, num_spec=5): N=1 -8.8%, N=8 -11.3%,
     but N=64 +47.3%.
+    On SM107 (VR200, 212 SMs, H=12, num_spec=7), the narrow block with
+    ld.global.nc phase-1 loads and 2x (instead of 4x) q/k conv warps beats
+    the wide block even below one wave (N=4 -5.7%, N=8 -6.5%, N=16 -5.8%).
     """
-    num_sms = current_arch().num_sms
-    return BLOCK_THREADS_WIDE if H * N <= num_sms else BLOCK_THREADS_NARROW
+    arch = current_arch()
+    if num_spec > 0 and arch.is_sm(10, 7):
+        return BLOCK_THREADS_NARROW
+    return BLOCK_THREADS_WIDE if H * N <= arch.num_sms else BLOCK_THREADS_NARROW
 
 
 _DSPARK_COMPILED = get_jit_cache(
@@ -1238,7 +1245,7 @@ def fused_kda_decode_mtp_dspark(
             raise ValueError(f"expected output-norm weight shape {(TILE_K,)}")
         if onorm_gate.dtype != torch.bfloat16 or onorm_weight.dtype != torch.float32:
             raise ValueError("expected output-norm gate=bf16 and weight=fp32")
-    block_threads = _block_threads(H=H, N=N)
+    block_threads = _block_threads(H=H, N=N, num_spec=num_spec)
     out = torch.empty_like(x_v)
     args = (
         recurrent_state,
