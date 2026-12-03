@@ -31,6 +31,17 @@ class TestDSV41FullTopKCP(CustomTestCase):
                 use_deep_gemm_prefill=False,
                 use_deep_gemm_decode=False,
             )
+        # These cases pin how CP-interleaved rows reach `write_prefill`; the fused
+        # ragged selection they now feed JIT-compiles a CUDA kernel, so the CPU
+        # runner keeps the torch selection it could already evaluate here.
+        patcher = patch(
+            "sglang.srt.layers.attention.dsv4.v41_indexer.full_topk.prefill_topk_indices",
+            side_effect=lambda request, chunk: (
+                chunk.scores.topk(request.k, dim=-1, sorted=False).indices
+            ),
+        )
+        patcher.start()
+        self.addCleanup(patcher.stop)
 
     def _inputs(self, req, pos, counts, ratio, *, explicit=False, device_counts=True):
         rows = pos.numel()
