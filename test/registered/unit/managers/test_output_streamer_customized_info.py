@@ -53,7 +53,7 @@ from sglang.srt.utils.weight_versions import (
 )
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.scheduler_test_utils import FakeReq
-from sglang.test.test_utils import enter_scope, published_topology
+from sglang.test.test_utils import CustomTestCase, enter_scope, published_topology
 
 register_cpu_ci(est_time=10, suite="base-a-test-cpu")
 
@@ -835,7 +835,37 @@ class TestOutputStreamerRustRequestStats(unittest.TestCase):
         )
 
 
-class TestOutputStreamerStreamInterval(unittest.TestCase):
+class TestOutputStreamerStreamInterval(CustomTestCase):
+    def test_literal_stop_regex_withholds_partial_match(self):
+        pieces = {1: '{"ok":true}', 2: "\nEND OF", 3: " OUTPUT"}
+        tokenizer = SimpleNamespace(
+            decode=lambda ids: "".join(pieces[token_id] for token_id in ids),
+            eos_token_id=-1,
+            additional_stop_token_ids=None,
+        )
+        for no_stop_trim, expected in (
+            (False, [[1], [], [2, 3]]),
+            (True, [[1], [2], [3]]),
+        ):
+            with self.subTest(no_stop_trim=no_stop_trim):
+                params = SamplingParams(
+                    stop_regex="\nEND OF OUTPUT", no_stop_trim=no_stop_trim
+                )
+                params.normalize(tokenizer)
+                req = Req("r", "", array("q"), params, stream=True)
+                req.tokenizer = tokenizer
+
+                sent = []
+                for token_id in pieces:
+                    req.output_ids.append(token_id)
+                    req.update_finish_state()
+                    accumulator = _accumulator()
+                    accumulator.accept(req=req)
+                    sent.append(list(accumulator.output_ids_flat))
+
+                self.assertEqual(req.finished_reason.matched, params.stop_regex_strs[0])
+                self.assertEqual(sent, expected)
+
     def test_sends_once_interval_tokens_are_unsent(self):
         """With stream_interval=4, the first token goes out at once, then a chunk
         whenever 4 or more tokens are unsent, however many each step appends."""

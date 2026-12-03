@@ -70,6 +70,7 @@ from sglang.srt.runtime_context import get_parallel, get_serving, get_spec
 from sglang.srt.sampling.logit_bias import LogitBiasEntries
 from sglang.srt.sampling.sampling_mask import SamplingMaskRows
 from sglang.srt.sampling.sampling_params import SamplingParams
+from sglang.srt.sampling.stop_regex import is_literal_stop_regex
 from sglang.srt.utils.common import ceil_align
 from sglang.srt.utils.token_sequence_matcher import TokenSequenceMatcher
 from sglang.srt.utils.weight_versions import (
@@ -1192,8 +1193,24 @@ class Req(ReqDllmMixin):
         tail_len = self._stop_match_tail_len(new_accepted_len)
         return self.tokenizer.decode(self.output_ids[-tail_len:])
 
+    @cached_property
+    def _streaming_stop_strs(self) -> list[str]:
+        # Final detokenization trims the regex source as text. Hold back a
+        # regex prefix only when that source is also the literal match.
+        return list(self.sampling_params.stop_strs) + [
+            pattern
+            for pattern in self.sampling_params.stop_regex_strs
+            if is_literal_stop_regex(pattern)
+        ]
+
     def check_match_stop_str_prefix(self) -> bool:
-        if not self.sampling_params.stop_strs:
+        stop_strs = self.sampling_params.stop_strs
+        if (
+            self.sampling_params.stop_regex_strs
+            and not self.sampling_params.no_stop_trim
+        ):
+            stop_strs = self._streaming_stop_strs
+        if not stop_strs:
             return False
 
         tail_str = self.tail_str()
@@ -1202,7 +1219,7 @@ class Req(ReqDllmMixin):
         if not tail_str:
             return False
 
-        for stop_str in self.sampling_params.stop_strs:
+        for stop_str in stop_strs:
             if not stop_str:
                 continue
             # Check if stop_str is contained in tail_str (fastest check first)

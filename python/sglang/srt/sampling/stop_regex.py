@@ -53,6 +53,13 @@ def validate_stop_regex(pattern: str) -> sre_parse.SubPattern:
     return parsed
 
 
+def is_literal_stop_regex(pattern: str) -> bool:
+    """Whether the pattern matches its source text literally."""
+    return list(sre_parse.parse(pattern)) == [
+        (sre_parse.LITERAL, ord(char)) for char in pattern
+    ]
+
+
 def _check_cost(
     subpattern: sre_parse.SubPattern,
     *,
