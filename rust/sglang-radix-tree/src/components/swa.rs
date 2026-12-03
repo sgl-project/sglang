@@ -23,29 +23,15 @@ use crate::unified_tree_core::{
     UnifiedTreeCore,
 };
 
-/// Boolean env var with Python `EnvBool` semantics: `true/1/yes/y` → true,
-/// `false/0/no/n` → false (case-insensitive); anything else is invalid and
-/// keeps `default`, mirroring `EnvField.get`'s warn-and-default. The literal
-/// sets are the ones `sglang-server`'s `utils::environ::env_bool` mirrors;
-/// this crate is excluded from the root workspace and cannot depend on it, so
-/// the parse is kept in sync by hand and pinned by a unit test.
-fn env_bool(name: &str, default: bool) -> bool {
-    let Ok(raw) = std::env::var(name) else {
-        return default;
-    };
-    match raw.to_lowercase().as_str() {
-        "true" | "1" | "yes" | "y" => true,
-        "false" | "0" | "no" | "n" => false,
-        _ => default,
-    }
-}
-
 /// SWA component driver; owns the SWA device/host value slots.
 pub struct SwaComponent {
     /// Sliding window size in tokens.
     sliding_window_size: usize,
     /// Per-request rings are rebuilt by the request and do not gate tree reuse.
     swa_req_ring: bool,
+    /// A device lock walk pins one window, splitting a longer live node
+    /// (`CacheInitParams::swa_lock_window_only`).
+    lock_window_only: bool,
 }
 
 impl SwaComponent {
@@ -68,6 +54,7 @@ impl SwaComponent {
         SwaComponent {
             sliding_window_size,
             swa_req_ring: params.swa_req_ring,
+            lock_window_only: params.swa_lock_window_only,
         }
     }
 
@@ -130,10 +117,10 @@ impl SwaComponent {
                 node.is_root(),
                 node.device_lock_ref(SWA) > 0,
                 node.has_device_value(SWA),
-                // A write-through backup reads the node as it is now. The
-                // buffer-mode guard lives on the Python side
-                // (`inflight_backup_pools`), which the Rust core cannot see.
-                node.write_through_pending_id.is_some(),
+                // A write-through or buffer-mode backup reads the node as it is
+                // now; in buffer mode the backup's own D2H pin is this walk. The
+                // buffer pipeline mirrors its pending set onto the node.
+                node.write_through_pending_id.is_some() || node.buffer_backup_pending,
                 node.key.atom_len(),
             )
         };
@@ -160,12 +147,6 @@ impl SwaComponent {
             );
             cache_actions.push(Box::new(action) as Box<dyn CacheAction>);
         }
-    }
-
-    /// The window-only lock split is on by default, matching Python
-    /// `SGLANG_SWA_LOCK_WINDOW_ONLY` (an EnvBool defaulting to True).
-    fn swa_lock_window_only() -> bool {
-        env_bool("SGLANG_SWA_LOCK_WINDOW_ONLY", true)
     }
 
     // Tier-selected SWA slot reads for the lock walks; `host` picks the host slot.
@@ -1274,9 +1255,9 @@ impl<K: ChildKeyType> TreeComponent<K> for SwaComponent {
         let sliding_window_size = self.sliding_window_size;
         let mut covered = 0;
         let mut swa_uuid = None;
-        // Read once per walk, like Python (`window_only = not lock_host and
+        // Device walks only, like Python (`window_only = not lock_host and
         // envs.SGLANG_SWA_LOCK_WINDOW_ONLY.get()`, above its loop).
-        let window_only = !lock_host && Self::swa_lock_window_only();
+        let window_only = !lock_host && self.lock_window_only;
 
         let mut cur = node_id;
         loop {

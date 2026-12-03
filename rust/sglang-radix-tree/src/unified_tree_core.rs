@@ -583,6 +583,10 @@ pub struct CacheInitParams {
     /// Keep SWA access ticks for joint Full/SWA eviction: the joint_lru policy on a
     /// Full/SWA tree over the unified memory pool's two-ended allocator.
     pub joint_lru: bool,
+    /// An SWA device lock walk splits a live, unlocked node longer than what the
+    /// window still needs and pins only its in-window tail (Python
+    /// `SGLANG_SWA_LOCK_WINDOW_ONLY`); false pins whole nodes.
+    pub swa_lock_window_only: bool,
 }
 
 impl Default for CacheInitParams {
@@ -607,6 +611,7 @@ impl Default for CacheInitParams {
             mamba_max_states_per_path: None,
             mamba_host_only_checkpoint: false,
             joint_lru: false,
+            swa_lock_window_only: true,
         }
     }
 }
@@ -4723,6 +4728,16 @@ impl<K: ChildKeyType> UnifiedTreeCore<K> {
             self.arena.node_extra_key(node_id).map(str::to_string),
             self.arena.node_cache_salt(node_id).map(str::to_string),
         ))
+    }
+
+    /// Mark or clear the buffer-mode backup-pending flag the SWA window-lock
+    /// split consults (`Node::buffer_backup_pending`). The pending set lives in
+    /// the cache's buffer pipeline, which mirrors it here. An unknown id is
+    /// ignored: a freed node took its flag with it, and ids are never reused.
+    pub fn set_buffer_backup_pending(&mut self, node_id: NodeId, pending: bool) {
+        if let Ok(idx) = self.arena.resolve(node_id) {
+            self.arena.node_mut(idx).buffer_backup_pending = pending;
+        }
     }
 
     /// Whether the node's Full KV is present on host.

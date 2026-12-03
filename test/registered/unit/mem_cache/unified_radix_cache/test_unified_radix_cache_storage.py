@@ -43,6 +43,9 @@ from sglang.srt.mem_cache.pool_host import PoolEntry
 from sglang.srt.mem_cache.pool_host.mha import MHATokenToKVPoolHost
 from sglang.srt.mem_cache.radix_cache import RadixKey
 from sglang.srt.mem_cache.static_kv_storage import acquire_rows
+from sglang.srt.mem_cache.unified_cache.cache_action import (
+    UpdatePendingBackupOnNodeSplit,
+)
 from sglang.srt.mem_cache.unified_cache.component_type import ComponentType
 from sglang.srt.mem_cache.unified_cache.components.base import CacheTransferPhase
 from sglang.srt.mem_cache.unified_cache.storage_attachment import StorageAttachment
@@ -1482,8 +1485,9 @@ class UnifiedRadixCacheStorageSuite(UnifiedRadixCacheStorageFixtures):
     @requires_hicache
     def test_swa_lock_window_split_in_buffer_only_mode(self):
         """Buffer-only HiCache has every node split return a pending-backup action
-        with no tree ack. The lock walk's window split applies it instead of
-        tripping on it and still pins one page-aligned window; a node whose
+        with no tree ack. The lock walk's window split hands it to the cache on
+        either core (the Python component applies it, the Rust core returns it
+        with the receipt) and still pins one page-aligned window; a node whose
         buffer-mode write is pending is left whole, since that write reads all
         of it and pins it with a lock walk of its own."""
         ps = self.cfg.page_size
@@ -1507,8 +1511,25 @@ class UnifiedRadixCacheStorageSuite(UnifiedRadixCacheStorageFixtures):
         m = match_prefix(cache, key)
         self.assertEqual(m.device_prefix_len, matched)
         self.assertFalse(cache.buffer_backup_pending(m.last_device_node))
-        lock_result = cache.inc_lock_ref(m.last_device_node)
+        path = self._path_chain(cache, m.last_device_node)
+        with mock.patch.object(
+            cache, "_apply_cache_action", wraps=cache._apply_cache_action
+        ) as apply_action:
+            lock_result = cache.inc_lock_ref(m.last_device_node)
         cache.sanity_check()
+        # The walk split one live node of the locked path (the matched node or
+        # an ancestor, by window and page size); it kept its id as the
+        # in-window tail under a new head.
+        (action,) = [
+            c.args[0]
+            for c in apply_action.call_args_list
+            if isinstance(c.args[0], UpdatePendingBackupOnNodeSplit)
+        ]
+        self.assertIsNone(action.ack_id)
+        self.assertIn(action.old_node_id, path)
+        self.assertEqual(action.new_child_node_id, action.old_node_id)
+        self.assertNotIn(action.new_node_id, path)
+        self.assertEqual(node_parent(cache, action.old_node_id), action.new_node_id)
         self.assertEqual(window_protected(cache), tail_size)
         self.assertEqual(cache.full_protected_size(), matched)
         cache.dec_lock_ref(m.last_device_node, lock_result.to_dec_params())
@@ -1538,6 +1559,78 @@ class UnifiedRadixCacheStorageSuite(UnifiedRadixCacheStorageFixtures):
         cache.dec_lock_ref(parent, lock_result.to_dec_params())
         cache.sanity_check()
         self.assertEqual(window_protected(cache), 0)
+
+    def _drain_recording_kv_writes(self, cache) -> set[tuple[str, ...]]:
+        """Drain the buffer pipeline; return the key tuples of its KV writes."""
+        controller = cache.cache_controller
+        with mock.patch.object(
+            controller, "write_storage", wraps=controller.write_storage
+        ) as write_storage:
+            self._drain_buffer_writes(cache)
+        return {tuple(c.args[2]) for c in write_storage.call_args_list if c.args[2]}
+
+    def test_buffer_backup_pin_does_not_split_the_node_it_writes(self):
+        """The backup's own D2H pin is a lock walk: the node it writes must
+        keep its keys, so the SWA window split has to leave it whole."""
+        self._skip_unsupported_hicache_test()
+        storage_dir = self._make_storage_dir()
+        cache, allocator, req_to_token_pool = self._build_buffer_hicache_fixture(
+            storage_dir
+        )
+        seq = self._buffer_swa_seq()
+        self._insert(cache, allocator, req_to_token_pool, seq)
+        leaf = match_prefix(cache, seq).last_device_node
+        chain = self._path_chain(cache, leaf)
+        before = [node_key_length(cache, n) for n in chain]
+        write_backup(cache, leaf)
+        kv_writes = self._drain_recording_kv_writes(cache)
+        cache.sanity_check()
+        self.assertEqual([node_key_length(cache, n) for n in chain], before)
+        self.assertEqual(
+            kv_writes, {tuple(cache.tree_core.get_hash_values(n)) for n in chain}
+        )
+
+    @requires_swa_only
+    @requires_hicache
+    def test_buffer_backup_pin_keeps_readmitted_split_pieces_whole(self):
+        """A queued node split before its write stages is re-admitted as its
+        pieces (``_refresh_pending_backup_intents``). Each piece's D2H pin is a
+        lock walk, so every piece, the split's new head included, stays pending
+        until its ack and is written whole."""
+        ps = self.cfg.page_size
+        tail_pages = (self.cfg.sliding_window_size + ps - 1) // ps
+        head_pages = tail_pages + 4
+        storage_dir = self._make_storage_dir()
+        cache, allocator, req_to_token_pool = self._build_buffer_hicache_fixture(
+            storage_dir
+        )
+        # A live parent of tail_pages + 8 pages, then the one-window leaf the
+        # insert caps; the whole chain's backup is queued, not yet staged.
+        seq = self._make_seq(1, 2 * tail_pages + 8)
+        self._insert(cache, allocator, req_to_token_pool, seq)
+        leaf = match_prefix(cache, seq).last_device_node
+        parent = node_parent(cache, leaf)
+        self.assertEqual(node_key_length(cache, parent), (tail_pages + 8) * ps)
+        write_backup(cache, leaf)
+        self.assertTrue(cache.buffer_backup_pending(parent))
+
+        # Diverge inside the queued parent: the match splits it. The new head,
+        # longer than the window, joins the pending set only when the refresh
+        # re-admits the pieces.
+        m = match_prefix(cache, seq[: head_pages * ps] + self._make_seq(300_000, 1))
+        self.assertEqual(m.device_prefix_len, head_pages * ps)
+        head = m.last_device_node
+        self.assertEqual(node_parent(cache, parent), head)
+        self.assertFalse(cache.buffer_backup_pending(head))
+        chain = self._path_chain(cache, leaf)
+        before = [node_key_length(cache, n) for n in chain]
+
+        kv_writes = self._drain_recording_kv_writes(cache)
+        cache.sanity_check()
+        self.assertEqual([node_key_length(cache, n) for n in chain], before)
+        self.assertEqual(
+            kv_writes, {tuple(cache.tree_core.get_hash_values(n)) for n in chain}
+        )
 
     @requires_hicache
     def test_buffer_only_split_pool_sidecar_storage_roundtrip(self):

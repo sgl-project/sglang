@@ -654,6 +654,7 @@ class RustUnifiedTreeCore(UnifiedTreeCoreInterface):
                 ),
                 # The joint Full/SWA LRU, kept only where uses_joint_lru holds.
                 joint_lru=uses_joint_lru(params, self.tree_components),
+                swa_lock_window_only=envs.SGLANG_SWA_LOCK_WINDOW_ONLY.get(),
             ),
             # Each slot's id and family: the native core picks a slot's driver
             # by its family.
@@ -1094,6 +1095,9 @@ class RustUnifiedTreeCore(UnifiedTreeCoreInterface):
 
     def set_host_memory_buffer_only(self) -> None:
         self._binding.set_host_memory_buffer_only()
+
+    def set_buffer_backup_pending(self, node_id: NodeId, pending: bool) -> None:
+        self._binding.set_buffer_backup_pending(node_id, pending)
 
     def set_mamba_path_cap_counts_host(self, enabled: bool) -> None:
         self._binding.set_mamba_path_cap_counts_host(enabled)

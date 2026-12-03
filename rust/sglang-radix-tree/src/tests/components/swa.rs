@@ -7146,3 +7146,146 @@ fn joint_lru_pending_swa_backup_on_a_full_leaf_strips_only_swa() {
         tc.sanity_check(&[], &[]);
     }
 }
+
+/// A live-SWA chain for the window-lock split tests: an `ancestor_len`-atom
+/// ancestor (e.g. a finished request's untrimmed last chunk) under the root
+/// and a `leaf_len`-atom leaf below it, both with SWA device values.
+fn live_ancestor_and_leaf(
+    tc: &mut UnifiedTreeCore<Vec<i64>>,
+    ancestor_len: i64,
+    leaf_len: i64,
+) -> (NodeIdx_, NodeIdx_) {
+    let ancestor = tc
+        .arena
+        .alloc_child(tc.arena.root(), (1..=ancestor_len).collect(), 0, None)
+        .unwrap();
+    let leaf = tc
+        .arena
+        .alloc_child(
+            ancestor,
+            (ancestor_len + 1..=ancestor_len + leaf_len).collect(),
+            0,
+            None,
+        )
+        .unwrap();
+    store_swa_device(tc, ancestor);
+    store_swa_device(tc, leaf);
+    (ancestor, leaf)
+}
+
+/// #41580: a match that ends inside a capped window leaf leaves a node shorter
+/// than the window, so the device lock walk reaches a long live-SWA ancestor
+/// and would pin all of it. With `swa_lock_window_only` (the default) the walk
+/// splits the ancestor and pins only the page-aligned tail the window still
+/// needs; off, it pins the ancestor whole. Window 8: a 40-atom ancestor plus a
+/// 3-atom leaf pins 8 instead of 43 at page size 1, and 8 instead of 44 with a
+/// 4-atom leaf at page size 4.
+#[test]
+fn swa_lock_walk_splits_a_long_live_ancestor_to_one_window() {
+    let window = 8;
+    for (page_size, leaf_len) in [(1, 3), (4, 4)] {
+        for window_only in [true, false] {
+            let label = format!("page_size {page_size}, window_only {window_only}");
+            let mut tc = UnifiedTreeCore::new(
+                CacheInitParams {
+                    page_size,
+                    swa_lock_window_only: window_only,
+                    ..swa_params_with_window(window)
+                },
+                vec![FULL, SWA],
+            );
+            let (ancestor, leaf) = live_ancestor_and_leaf(&mut tc, 40, leaf_len as i64);
+            let ancestor_id = tc.arena.node(ancestor).id;
+            let leaf_id = tc.arena.node(leaf).id;
+            let total = 40 + leaf_len;
+            let tail = (window - leaf_len).div_ceil(page_size) * page_size;
+
+            let receipt = tc
+                .inc_lock_ref(leaf_id, ComponentSet::EMPTY)
+                .expect("live test node");
+            assert!(receipt.cache_actions.is_empty(), "{label}");
+            assert_eq!(tc.arena.device_lock_ref(leaf, SWA), 1, "{label}");
+            assert_eq!(tc.arena.device_lock_ref(ancestor, SWA), 1, "{label}");
+            // The ancestor keeps its id (lock receipts anchored on it stay
+            // valid); with the split it is the in-window tail.
+            assert_eq!(tc.arena.node(ancestor).id, ancestor_id, "{label}");
+            if window_only {
+                assert_eq!(tc.arena.node(ancestor).key.atom_len(), tail, "{label}");
+                let head = tc.arena.node(ancestor).parent();
+                assert_eq!(tc.arena.node(head).key.atom_len(), 40 - tail, "{label}");
+                assert_eq!(tc.arena.device_lock_ref(head, SWA), 0, "{label}");
+                assert_eq!(tc.swa_protected_size(), leaf_len + tail, "{label}");
+                assert_eq!(tc.swa_protected_size(), window, "{label}");
+                assert_eq!(tc.swa_evictable_size(), 40 - tail, "{label}");
+            } else {
+                assert_eq!(tc.arena.node(ancestor).key.atom_len(), 40, "{label}");
+                assert_eq!(tc.swa_protected_size(), total, "{label}");
+                assert_eq!(tc.swa_evictable_size(), 0, "{label}");
+            }
+
+            // The split is topology only: the release round-trips through the
+            // same receipt and everything unlocks.
+            tc.dec_lock_ref(leaf_id, &receipt.to_dec_params(), false)
+                .expect("live test node");
+            assert_eq!(tc.arena.device_lock_ref(leaf, SWA), 0, "{label}");
+            assert_eq!(tc.arena.device_lock_ref(ancestor, SWA), 0, "{label}");
+            assert_eq!(tc.swa_protected_size(), 0, "{label}");
+            assert_eq!(tc.swa_evictable_size(), total, "{label}");
+        }
+    }
+}
+
+/// A buffer-mode HiCache backup pins the node it writes with `inc_lock_ref`,
+/// and that pin is a lock walk: unguarded, the walk would split the node the
+/// write is about to read, which keeps its id as the shorter tail, so the
+/// written keys stop matching it. The cache's buffer pipeline marks the node
+/// from enqueue to storage ack (`set_buffer_backup_pending`), the term Python's
+/// `_maybe_split_for_window_lock` reads from `inflight_backup_pools`.
+#[test]
+fn swa_lock_walk_leaves_a_buffer_backup_pending_node_whole() {
+    let mut tc = swa_core(/* window = */ 8, /* page_size = */ 1);
+    let (ancestor, leaf) = live_ancestor_and_leaf(&mut tc, 40, 3);
+    let ancestor_id = tc.arena.node(ancestor).id;
+    let leaf_id = tc.arena.node(leaf).id;
+
+    // Pending: the walk pins the node whole, which is what the write reads.
+    tc.set_buffer_backup_pending(ancestor_id, true);
+    let pending_pin = tc
+        .inc_lock_ref(leaf_id, ComponentSet::EMPTY)
+        .expect("live test node");
+    assert_eq!(tc.arena.node(ancestor).key.atom_len(), 40);
+    assert_eq!(tc.swa_protected_size(), 43);
+    tc.dec_lock_ref(leaf_id, &pending_pin.to_dec_params(), false)
+        .expect("live test node");
+
+    // Acked: the same walk splits. The guard follows the flag, so this arm is
+    // the unguarded behaviour on the same tree.
+    tc.set_buffer_backup_pending(ancestor_id, false);
+    tc.inc_lock_ref(leaf_id, ComponentSet::EMPTY)
+        .expect("live test node");
+    assert_eq!(tc.arena.node(ancestor).key.atom_len(), 5);
+    assert_eq!(tc.swa_protected_size(), 8);
+}
+
+/// The pipeline clears the mark when a write finishes or its span is swept,
+/// when the node may already be freed: an id no slot maps to is ignored, and
+/// the flag never lands on a recycled slot.
+#[test]
+fn set_buffer_backup_pending_ignores_a_freed_id() {
+    let mut tc = swa_core(/* window = */ 8, /* page_size = */ 1);
+    let node = tc
+        .arena
+        .alloc_child(tc.arena.root(), (1..=3).collect(), 0, None)
+        .unwrap();
+    let stale_id = tc.arena.node(node).id;
+    tc.arena.free_leaf(node).unwrap();
+
+    tc.set_buffer_backup_pending(stale_id, true);
+
+    let fresh = tc
+        .arena
+        .alloc_child(tc.arena.root(), (4..=6).collect(), 0, None)
+        .unwrap();
+    assert!(!tc.arena.node(fresh).buffer_backup_pending);
+    assert_ne!(tc.arena.node(fresh).id, stale_id, "ids are never reused");
+}

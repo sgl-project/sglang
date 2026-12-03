@@ -661,6 +661,17 @@ class UnifiedTreeCoreInterface(ABC):
         ...
 
     @abstractmethod
+    def set_buffer_backup_pending(self, node_id: NodeId, pending: bool) -> None:
+        """Mirror the buffer pipeline's pending-write set onto one node.
+
+        The SWA window-lock split leaves a node whole while a buffer-mode write
+        of it is queued, staged or awaiting its ack: the write's own D2H pin is
+        a lock walk. A core that decides that split itself must be told; the
+        Python core reads the cache's set directly, so it is a no-op there. An
+        id no live node has is ignored."""
+        ...
+
+    @abstractmethod
     def set_mamba_path_cap_counts_host(self, enabled: bool) -> None:
         """Make the per-path Mamba cap count and free host copies (HiCache init)."""
         ...
