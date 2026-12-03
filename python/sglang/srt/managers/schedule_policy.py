@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import itertools
 import logging
 import math
 
@@ -148,10 +149,7 @@ if PREFILL_TILE_BUDGET_MODE not in {"legacy", "compact"}:
 
 # Arbitrary; bounds per-round prefix work on the waiting queue.
 WAITING_QUEUE_PREFIX_MATCH_MAX = 128
-# peek-lpm keeps lpm's order at any depth: the incremental tree and O(|T|) walk
-# need no >128 cutoff (PEEK, Sec. 3.3). 0 = unbounded (default); a positive value
-# re-imposes an FCFS cutoff at that depth. A pass the walk cannot rank matches
-# per request, so on such deployments a positive value bounds that cost.
+# peek-lpm has no 128 cutoff (see SGLANG_PEEK_LPM_PREFIX_MATCH_MAX).
 PEEK_LPM_PREFIX_MATCH_MAX = envs.SGLANG_PEEK_LPM_PREFIX_MATCH_MAX.get()
 # Bound the walk cost using scheduling passes, which agree across TP ranks.
 WAITING_PREFIX_REFRESH_INTERVAL = 32
@@ -205,10 +203,6 @@ class CacheAwarePolicy(Enum):
     UNIBOOST = "uniboost"  # tail-aware admission boosting (UniBoost)
     # LPM's order, kept with an incremental radix tree of the waiting queue
     PEEK_LPM = "peek-lpm"
-
-
-# Policies that rank by longest prefix match (and share LPM's bounded window).
-_LPM_POLICIES = (CacheAwarePolicy.LPM, CacheAwarePolicy.PEEK_LPM)
 
 
 class CacheAgnosticPolicy(Enum):
@@ -319,12 +313,6 @@ class SchedulePolicy:
     ) -> List[Req]:
         """The waiting requests in the order the policy admits them."""
         waiting_queue = list(waiting)
-        peek_walk = False
-        if self.pending_tree is not None:
-            self.pending_tree.sync(waiting_queue)
-            peek_walk = self.pending_tree.walkable(waiting_queue)
-        # Above the cutoff lpm matches only a bounded 64-request window. peek-lpm
-        # ranks the whole queue at any depth (PEEK_LPM_PREFIX_MATCH_MAX caps it).
         if self._bounded_active or (
             len(waiting_queue) > WAITING_QUEUE_PREFIX_MATCH_MAX
             and self._bounded_lpm_enabled
@@ -408,10 +396,10 @@ class SchedulePolicy:
         elif policy == CacheAwarePolicy.UNIBOOST:
             self._sort_by_uniboost(waiting_queue)
         elif isinstance(policy, CacheAwarePolicy):
-            # peek_walk is only ever True for peek-lpm inside the walk's scope.
+            # Only peek-lpm inside the walk's scope keeps a pending tree.
             device_hits = (
-                self.pending_tree.device_hits(waiting_queue, walkable=True)
-                if peek_walk and policy == CacheAwarePolicy.PEEK_LPM
+                self.pending_tree.device_hits(waiting_queue)
+                if self.pending_tree is not None
                 else None
             )
             if device_hits is not None:
@@ -421,7 +409,7 @@ class SchedulePolicy:
             temporary_deprioritized = self._compute_prefix_matches(
                 waiting_queue, policy, device_hits
             )
-            if policy in _LPM_POLICIES:
+            if policy in (CacheAwarePolicy.LPM, CacheAwarePolicy.PEEK_LPM):
                 SchedulePolicy._sort_by_longest_prefix(
                     waiting_queue, temporary_deprioritized
                 )
@@ -649,28 +637,30 @@ class SchedulePolicy:
         self,
         waiting_queue: List[Req],
         policy: CacheAwarePolicy,
-        device_hits: Optional[Dict[str, int]] = None,
+        device_hits: Optional[List[int]] = None,
     ) -> Set[int]:
         """Match each request against the KV cache, then pick the requests the
-        in-batch prefix check defers. ``device_hits`` (rid -> device prefix
-        length, from peek-lpm's pending-tree walk) replaces the per-request
-        match; it is only given when no host tier exists, so a request's
-        matched-prefix count is its device hit capped as matching caps it."""
+        in-batch prefix check defers. ``device_hits`` (each request's device
+        prefix length in queue order, from peek-lpm's pending-tree walk)
+        replaces the per-request match; it is only given when no host tier
+        exists, so a request's matched-prefix count is its device hit capped as
+        matching caps it."""
         temporary_deprioritized: Set[int] = set()
         self.waiting_queue_radix_tree.reset()
 
         # In-batch prefix caching: of the requests with almost nothing cached that
         # share a prefix, only one runs, so the shared prefix is computed once.
         candidates = []
-        for r in waiting_queue:
-            if device_hits is None:
+        hits = itertools.repeat(None) if device_hits is None else device_hits
+        for r, prefix_len in zip(waiting_queue, hits):
+            if prefix_len is None:
                 prefix_ids = r.origin_input_ids + r.output_ids
                 match_kv_cache(r, self.tree_cache, prefix_ids)
                 prefix_len = r.prefix_len
             else:
                 prefix_ids = None
-                prefix_len = device_hits[r.rid]
-                r.num_matched_prefix_tokens = min(
+                # The cap is >= 0, so a miss needs no cap.
+                r.num_matched_prefix_tokens = prefix_len and min(
                     prefix_len,
                     r._compute_max_prefix_len(
                         len(r.origin_input_ids) + len(r.output_ids)

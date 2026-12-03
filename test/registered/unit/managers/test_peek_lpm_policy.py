@@ -208,9 +208,21 @@ class TestCacheMirrorObserver(CustomTestCase):
         obs = pending_tree_mod._CacheMirrorObserver(SimpleNamespace(root_node=root))
         self.assertEqual(self._hits(obs, [_make_req("x", [5, 6, 8])]), [2])
 
-    def test_namespaced_key_breaks_mirror(self):
+    def test_namespaced_keys_are_skipped(self):
+        # Namespaced subtrees never hold an unnamespaced prefix: the mirror
+        # skips them and stays intact for unnamespaced requests.
         root, obs = self._mirror()
-        obs.on_add(root, _node(1, [1, 2], extra_key="lora-a"))
+        lora = _node(1, [1, 2, 3], extra_key="lora-a")
+        obs.on_add(root, lora)
+        obs.on_split(lora, _node(2, [1], extra_key="lora-a"), 1)
+        obs.on_remove(lora)
+        obs.on_add(root, _node(3, [1, 2]))
+        self.assertIsNone(obs.broken())
+        self.assertEqual(self._hits(obs, [_make_req("x", [1, 2, 3])]), [2])
+
+    def test_unrepresentable_key_breaks_mirror(self):
+        root, obs = self._mirror()
+        obs.on_add(root, _node(1, [1, 2], limit=1))
         self.assertIsNotNone(obs.broken())
 
 
@@ -248,6 +260,35 @@ class TestPendingTreeWalkMatchesMatching(CustomTestCase):
         sp.calc_priority(q[1:])
         self.assertEqual(len(sp.pending_tree), 1)
 
+    def test_namespaced_request_blocks_walk_only_while_waiting(self):
+        sp = _policy("peek-lpm", self.cache)
+        salted = self._req("s", [1, 2, 3])
+        salted.cache_salt = "tenant-a"
+        plain = self._req("p", [4, 5])
+        self.assertIsNone(sp.pending_tree.device_hits([plain, salted]))
+        self.assertEqual(sp.pending_tree.device_hits([plain]), [0])
+
+    def test_namespaced_cache_entries_keep_the_walk(self):
+        # A cache_salt / LoRA request that was cached (and split, and evicted)
+        # must not turn the walk off for later unnamespaced queues.
+        sp = _policy("peek-lpm", self.cache)
+        shared = list(range(300, 340))
+        self.kit._insert(
+            self.cache, self.allocator, self.pool, shared + [1], cache_salt="t"
+        )
+        self.kit._insert(
+            self.cache, self.allocator, self.pool, shared + [2], extra_key="lora-a"
+        )
+        self._insert(shared[:20])
+        self.cache.evict(EvictParams(num_tokens=10))
+        q = [self._req("a", shared + [9]), self._req("b", [5, 6])]
+        hits = sp.pending_tree.device_hits(q)
+        self.assertIsNotNone(hits)
+        self.assertIsNone(sp.pending_tree._mirror.broken())
+        for r, hit in zip(q, hits):
+            match_kv_cache(r, self.cache)
+            self.assertEqual(hit, r.prefix_len, r.rid)
+
     def test_hierarchical_cache_is_out_of_scope(self):
         sp = SchedulePolicy(
             policy="peek-lpm",
@@ -278,12 +319,11 @@ class TestPendingTreeWalkMatchesMatching(CustomTestCase):
                 )
                 for i in range(rng.randrange(1, 24))
             ]
-            sp.pending_tree.sync(q)
             hits = sp.pending_tree.device_hits(q)
             self.assertIsNotNone(hits)
-            for r in q:
+            for r, hit in zip(q, hits):
                 match_kv_cache(r, self.cache)
-                self.assertEqual(hits[r.rid], r.prefix_len, r.rid)
+                self.assertEqual(hit, r.prefix_len, r.rid)
 
     def test_order_equals_lpm(self):
         rng = random.Random(2)
@@ -353,7 +393,8 @@ class TestPendingTreeWalkMatchesMatching(CustomTestCase):
         q[3].cache_salt = "tenant-a"
 
         sp = _policy("peek-lpm", self.cache)
-        self.assertFalse(sp.pending_tree.walkable(q))
+        self.assertIsNone(sp.pending_tree.device_hits(q))
+        self.assertFalse(sp.pending_tree.walkable())
         self.assertEqual(sp._determine_active_policy(q), CacheAwarePolicy.PEEK_LPM)
         order = [r.rid for r in sp.calc_priority(list(q))]
         self.assertFalse(sp._bounded_active)

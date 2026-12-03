@@ -27,7 +27,7 @@ Reference: PEEK (Xie et al., 2026), https://github.com/xiexbing/peek
 from __future__ import annotations
 
 from array import array
-from typing import TYPE_CHECKING, Any, Dict, Iterable, List, Optional, Set, Tuple
+from typing import TYPE_CHECKING, Any, Dict, List, Optional, Set, Tuple
 
 from sglang.srt.environ import envs
 
@@ -70,6 +70,8 @@ class PendingQueueTree:
         self._rid_to_int: Dict[str, int] = {}
         self._next_int = 0
         self._held: Set[str] = set()
+        # Held requests the walk cannot rank (see Scope); fixed per request.
+        self._unwalkable: Set[str] = set()
         self._tree_cache: Optional[BasePrefixCache] = None
         self._mirror: Optional[_CacheMirrorObserver] = None
         self._walk_memo: Tuple[Optional[Tuple[int, int]], Dict[int, int]] = (None, {})
@@ -81,27 +83,35 @@ class PendingQueueTree:
         """The tree's integer id for a request currently held."""
         return self._rid_to_int[rid]
 
-    def sync(self, waiting_queue: Iterable[Req]) -> None:
-        current: Set[str] = set()
-        inserted = False
-        for req in waiting_queue:
-            if req.rid in current:
-                continue
-            current.add(req.rid)
-            if req.rid not in self._held:
-                self._insert(req)
-                inserted = True
-        # With no arrival, current is a subset of the held set, so equal sizes
-        # mean nothing departed either.
-        if inserted or len(current) != len(self._held):
-            for rid in self._held - current:
-                self.tree.discard(self._rid_to_int.pop(rid))
+    def sync(self, waiting_queue: List[Req]) -> None:
+        current = {r.rid for r in waiting_queue}
+        held = self._held
+        if current == held:
+            return
+        for rid in held - current:
+            self.tree.discard(self._rid_to_int.pop(rid))
+            self._unwalkable.discard(rid)
+        arrived = current - held
+        if arrived:
+            for r in waiting_queue:
+                if r.rid in arrived:
+                    arrived.discard(r.rid)
+                    self._insert(r)
         self._held = current
 
     def _insert(self, req: Req) -> None:
         rid_int = self._next_int
         self._next_int += 1
         self._rid_to_int[req.rid] = rid_int
+        # Set before the request is queued and kept while it waits, so checked
+        # once here rather than every pass.
+        if (
+            req.extra_key is not None
+            or req.cache_salt is not None
+            or req.positional_embed_overrides is not None
+            or req.is_dllm()
+        ):
+            self._unwalkable.add(req.rid)
         origin, output = req.origin_input_ids, req.output_ids
         if (
             type(origin) is array
@@ -140,6 +150,7 @@ class PendingQueueTree:
         Returns why the deployment is outside the walk's scope, or None once
         attached.
         """
+        from sglang.srt.mem_cache.unified_cache.component_type import ComponentType
         from sglang.srt.mem_cache.unified_cache.unified_tree_core import (
             UnifiedTreeCore,
         )
@@ -156,7 +167,7 @@ class PendingQueueTree:
             )
         if core.page_size != 1:
             return f"page_size={core.page_size}"
-        if core.component_types != (_full_component_type(),):
+        if core.component_types != (ComponentType.FULL,):
             return "the cache holds components beyond FULL attention"
         if core.is_eagle:
             return "EAGLE bigram keys"
@@ -173,41 +184,29 @@ class PendingQueueTree:
         core.structure_observer = self._mirror
         return None
 
-    def walkable(self, waiting_queue: List[Req]) -> bool:
-        """Whether this pass can be ranked by the walk (see Scope above).
-        O(N) attribute checks; no walk."""
+    def walkable(self) -> bool:
+        """Whether the held queue can be ranked by the walk (see Scope above).
+        O(1): per-request checks happen once, on insert."""
         mirror = self._mirror
-        if (
+        return not (
             mirror is None
+            or self._unwalkable
             or mirror.broken() is not None
             or self._tree_cache.linker is not None
             or envs.SGLANG_RADIX_FORCE_MISS.get()
-        ):
-            return False
-        for r in waiting_queue:
-            if (
-                r.extra_key is not None
-                or r.cache_salt is not None
-                or r.positional_embed_overrides is not None
-                or r.is_dllm()
-            ):
-                return False
-        return True
+        )
 
-    def device_hits(
-        self, waiting_queue: List[Req], walkable: Optional[bool] = None
-    ) -> Optional[Dict[str, int]]:
-        """Each waiting request's device prefix length in the KV cache: the
-        ``prefix_len`` that ``match_kv_cache`` would set, found by one co-walk
-        of the pending tree and the cache mirror instead of a match per request.
+    def device_hits(self, waiting_queue: List[Req]) -> Optional[List[int]]:
+        """Each waiting request's device prefix length in the KV cache, in queue
+        order: the ``prefix_len`` that ``match_kv_cache`` would set, found by one
+        co-walk of the pending tree and the cache mirror instead of a match per
+        request. Syncs the tree with the queue first.
 
-        Returns None (the caller matches per request) whenever the walk is not
-        provably equal to matching (see ``walkable``; pass its result when the
-        caller already has it for this queue).
+        Returns None (the caller matches per request) when the walk is not
+        provably equal to matching (see ``walkable``).
         """
-        if walkable is None:
-            walkable = self.walkable(waiting_queue)
-        if not walkable:
+        self.sync(waiting_queue)
+        if not self.walkable():
             return None
         mirror = self._mirror
         key = (self.tree.version(), mirror.version())
@@ -215,21 +214,23 @@ class PendingQueueTree:
         if memo_key != key:
             hits = self.tree.compute_main_hits_mirror(mirror.mirror)
             self._walk_memo = (key, hits)
-        to_int = self._rid_to_int
-        return {r.rid: hits.get(to_int[r.rid], 0) for r in waiting_queue}
+        get, to_int = hits.get, self._rid_to_int
+        return [get(to_int[r.rid], 0) for r in waiting_queue]
 
 
-def _full_component_type():
-    from sglang.srt.mem_cache.unified_cache.component_type import ComponentType
-
-    return ComponentType.FULL
+def _namespaced(key: Any) -> bool:
+    return key.extra_key is not None or key.cache_salt is not None
 
 
 class _CacheMirrorObserver:
-    """A native copy of a UnifiedTreeCore's token structure (TreeStructureObserver).
+    """A native copy of a UnifiedTreeCore's unnamespaced token structure
+    (TreeStructureObserver).
 
-    Anything the copy cannot represent exactly (keys in a namespace, bigram
-    keys, limited keys) marks it broken; the scheduler then matches per request.
+    Namespaced keys (LoRA ``extra_key``, ``cache_salt``) have their own child
+    keys, so their subtrees never hold an unnamespaced prefix: the copy skips
+    them and stays exact for the unnamespaced requests the walk ranks. Keys it
+    cannot represent (bigram, limited) mark it broken; the scheduler then
+    matches per request.
     """
 
     def __init__(self, core: Any) -> None:
@@ -249,12 +250,9 @@ class _CacheMirrorObserver:
 
     def on_add(self, parent: Any, node: Any) -> None:
         key = node.key
-        if (
-            key.extra_key is not None
-            or key.cache_salt is not None
-            or key.is_bigram
-            or key.limit is not None
-        ):
+        if _namespaced(key):
+            return
+        if key.is_bigram or key.limit is not None:
             self.mirror.mark_broken(f"unmirrorable key at node {node.id}")
             return
         tokens = key.token_ids
@@ -264,10 +262,12 @@ class _CacheMirrorObserver:
             self.mirror.add_list(int(parent.id), int(node.id), list(tokens))
 
     def on_split(self, child: Any, new_parent: Any, split_len: int) -> None:
-        self.mirror.split(int(child.id), int(new_parent.id), int(split_len))
+        if not _namespaced(child.key):
+            self.mirror.split(int(child.id), int(new_parent.id), int(split_len))
 
     def on_remove(self, node: Any) -> None:
-        self.mirror.remove(int(node.id))
+        if not _namespaced(node.key):
+            self.mirror.remove(int(node.id))
 
     def on_reset(self, root: Any) -> None:
         self.mirror.reset(int(root.id))
