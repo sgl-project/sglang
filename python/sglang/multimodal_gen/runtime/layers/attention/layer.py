@@ -124,12 +124,19 @@ PIPELINED_ATTENTION_BACKENDS = (
 def supports_pipelined_attention(
     backend: AttentionBackendEnum, impl: AttentionImpl, device: torch.device
 ) -> bool:
-    # SpargeAttention's SM90 Sage kernels launch on the default CUDA stream.
-    return backend in PIPELINED_ATTENTION_BACKENDS and not (
-        backend is AttentionBackendEnum.SUBBLOCK_SPARSE_ATTN
-        and impl.schedule.compute_mode == "sage_fp8"
-        and torch.cuda.get_device_capability(device) == (9, 0)
-    )
+    if backend not in PIPELINED_ATTENTION_BACKENDS:
+        return False
+    if backend is AttentionBackendEnum.SUBBLOCK_SPARSE_ATTN:
+        # Prepared Sage opt-in quantizes before A2A in _minimax_h3_attention_core_impl.
+        if getattr(impl.schedule, "quantize_before_a2a", False):
+            return False
+        # SpargeAttention's SM90 Sage kernels launch on the default CUDA stream.
+        if (
+            impl.schedule.compute_mode == "sage_fp8"
+            and torch.cuda.get_device_capability(device) == (9, 0)
+        ):
+            return False
+    return True
 
 
 def _resolve_sp_attention_mode(
