@@ -1,6 +1,6 @@
-from typing import Dict, Type
+from typing import Dict, Tuple, Type
 
-from sglang.benchmark.datasets.autobench import AutoBenchmarkDataset
+from sglang.benchmark.datasets.agentic_trace import AgenticTraceDataset
 from sglang.benchmark.datasets.common import BaseDataset, DatasetRow
 from sglang.benchmark.datasets.custom import CustomDataset
 from sglang.benchmark.datasets.generated_shared_prefix import (
@@ -16,7 +16,7 @@ from sglang.benchmark.datasets.sharegpt import ShareGPTDataset
 from sglang.benchmark.datasets.speed_bench import SpeedBenchDataset
 
 DATASET_MAPPING: Dict[str, Type[BaseDataset]] = {
-    "autobench": AutoBenchmarkDataset,
+    "agentic-trace": AgenticTraceDataset,
     "sharegpt": ShareGPTDataset,
     "custom": CustomDataset,
     "openai": OpenAIDataset,
@@ -30,6 +30,29 @@ DATASET_MAPPING: Dict[str, Type[BaseDataset]] = {
     "mooncake": MooncakeDataset,
     "longbench_v2": LongBenchV2Dataset,
     "speed-bench": SpeedBenchDataset,
+}
+
+DATASET_RESULT_ARG_KEYS: Dict[str, Tuple[str, ...]] = {
+    "agentic-trace": ("sharegpt_output_len",),
+    "autobench": ("sharegpt_output_len",),
+    "sharegpt": ("sharegpt_output_len",),
+    "custom": ("sharegpt_output_len",),
+    "openai": ("sharegpt_output_len",),
+    "longbench_v2": ("sharegpt_output_len",),
+    "random": ("random_input_len", "random_output_len", "random_range_ratio"),
+    "random-ids": ("random_input_len", "random_output_len", "random_range_ratio"),
+    "generated-shared-prefix": (
+        "gsp_num_groups",
+        "gsp_prompts_per_group",
+        "gsp_system_prompt_len",
+        "gsp_question_len",
+        "gsp_output_len",
+        "gsp_range_ratio",
+        "gsp_group_distribution",
+        "gsp_zipf_alpha",
+    ),
+    "mmmu": ("random_output_len",),
+    "image": ("random_input_len", "random_output_len", "random_range_ratio"),
 }
 
 
@@ -48,6 +71,7 @@ def get_dataset(args, tokenizer, model_id=None):
 
 __all__ = [
     "DATASET_MAPPING",
+    "DATASET_RESULT_ARG_KEYS",
     "DatasetRow",
     "get_dataset",
 ]

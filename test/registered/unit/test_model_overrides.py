@@ -1,0 +1,1066 @@
+"""Unit tests for the model-override machinery: whitelist metadata, registry,
+gate, publish wiring, and the per-arch golden diffs for migrated families."""
+
+from sglang.test.ci.ci_register import register_cpu_ci
+
+register_cpu_ci(est_time=12, suite="base-a-test-cpu")
+
+import dataclasses
+import json
+import os
+import shutil
+import tempfile
+import unittest
+from types import SimpleNamespace
+from typing import Optional
+from unittest.mock import patch
+
+from sglang.srt.arg_groups import model_override_base as base_module
+from sglang.srt.arg_groups.arg_utils import A, Arg, resolvable_fields
+from sglang.srt.arg_groups.model_override_base import register_model_override
+from sglang.srt.arg_groups.model_overrides import qwen3_vl as qwen3_vl_module
+from sglang.srt.arg_groups.overrides import (
+    collect_model_override_declarations,
+    resolution_result,
+    validate_declarations,
+)
+from sglang.srt.configs.minicpm import MiniCPMHybridConfig
+from sglang.srt.environ import envs
+from sglang.srt.runtime_context import (
+    get_context,
+    get_server_args,
+    override_platform,
+    reset_context,
+)
+from sglang.test.test_utils import CustomTestCase
+
+
+@dataclasses.dataclass
+class _FakeArgs:
+    plain: A[int, "help text only"] = 0
+    resolved_by_model: A[str, Arg(help="x", resolvable=True)] = "auto"
+    also_resolved: A[Optional[int], Arg(help="y", resolvable=True)] = None
+    metadata_but_not_overridable: A[bool, Arg(help="z")] = False
+
+
+class TestBoundaryParallelismResolution(CustomTestCase):
+    def config(self, **options):
+        return SimpleNamespace(
+            **dict(
+                dict(
+                    model_path="dummy",
+                    attn_cp_size=1,
+                    enable_prefill_cp=False,
+                    enable_attn_tp_input_scattered=False,
+                    moe_dp_size=1,
+                    cp_strategy=None,
+                    cp_kv_layout=None,
+                    enable_unified_memory=False,
+                    tp_size=4,
+                    dp_size=1,
+                    attn_dp_size=1,
+                    enable_aiter_allreduce_fusion=False,
+                ),
+                **options,
+            )
+        )
+
+    def test_input_scattered_is_resolved_only_for_forwards_without_the_scope(self):
+        from sglang.srt.arg_groups.model_override_base import resolving_view
+        from sglang.srt.arg_groups.parallel_hook import handle_context_parallelism
+
+        for model_type in (
+            "nemotron_h",
+            "nemotron_h_puzzle",
+            "longcat_flash",
+            "deepseek_v3",
+        ):
+            with self.subTest(model_type=model_type):
+                cfg = self.config(enable_attn_tp_input_scattered=True)
+                model = SimpleNamespace(
+                    hf_config=SimpleNamespace(architectures=["TestModel"]),
+                    hf_text_config=SimpleNamespace(model_type=model_type),
+                )
+                with (
+                    patch("sglang.srt.arg_groups.parallel_hook.run_hook"),
+                    patch(
+                        "sglang.srt.arg_groups.parallel_hook.model_config_of",
+                        return_value=model,
+                    ),
+                    patch("sglang.srt.layers.cp.base.init_cp_strategy"),
+                ):
+                    handle_context_parallelism(cfg)
+                self.assertTrue(cfg.enable_attn_tp_input_scattered)
+                self.assertEqual(
+                    resolving_view(cfg).enable_attn_tp_input_scattered,
+                    model_type == "deepseek_v3",
+                )
+
+
+class TestModelOverridableWhitelist(CustomTestCase):
+    def test_whitelist_derivation_from_annotated_metadata(self):
+        self.assertEqual(
+            resolvable_fields(_FakeArgs),
+            frozenset({"resolved_by_model", "also_resolved"}),
+        )
+
+    def test_server_args_whitelist_is_exactly_the_migrated_fields(self):
+        # Fields are whitelisted one family at a time by the migration
+        # sweeps. This pin makes accidental tagging visible — extend it in
+        # the same commit that tags a new field.
+        from sglang.srt.server_args import ServerArgs
+
+        self.assertEqual(
+            resolvable_fields(ServerArgs),
+            frozenset(
+                {
+                    "dtype",
+                    "enable_tf32_matmul",
+                    "enable_multi_layer_eagle",
+                    "swa_full_tokens_ratio",
+                    "disable_hybrid_swa_memory",
+                    "sampling_backend",
+                    "attention_backend",
+                    "prefill_kv_cache_dequant_dtype",
+                    "page_size",
+                    "max_prefill_tokens",
+                    "moe_runner_backend",
+                    "quantization",
+                    "dp_size",
+                    "attn_dp_size",
+                    "enable_attn_tp_input_scattered",
+                    "disable_attn_tp_gather",
+                    "enable_dp_lm_head",
+                    "enable_tp_lm_head_all_to_all",
+                    "moe_a2a_backend",
+                    "ep_size",
+                    "moe_dense_tp_size",
+                    "attn_cp_size",
+                    "dcp_comm_backend",
+                    "dcp_replicate_q_proj",
+                    "enable_cp_tp_group_sharing",
+                    "disable_overlap_schedule",
+                    "num_continuous_decode_steps",
+                    "disable_radix_cache",
+                    "uses_mamba_radix_cache",
+                    "decode_state_free_radix_default",
+                    "mamba_radix_cache_strategy",
+                    "mamba_full_memory_ratio",
+                    "ple_offload_embedding",
+                    "speculative_moe_runner_backend",
+                    "speculative_moe_a2a_backend",
+                    "disable_shared_experts_fusion",
+                    "kv_cache_dtype",
+                    "reasoning_parser",
+                    "tool_call_parser",
+                    "dsa_prefill_backend",
+                    "dsa_decode_backend",
+                    "dsv4_attn_backend",
+                    "enable_decoder_swa_bounded_replay",
+                    "dsa_topk_backend",
+                    "enable_dsa_fused_indexer",
+                    "enable_fused_qk_norm_rope",
+                    "prefill_attention_backend",
+                    "decode_attention_backend",
+                    "flashinfer_allreduce_fusion_backend",
+                    "fp8_gemm_runner_backend",
+                    "fp4_gemm_runner_backend",
+                    "disable_custom_all_reduce",
+                    "enable_p2p_check",
+                    "boundary_reduction",
+                    "speculative_boundary_reduction",
+                    "enable_aiter_allreduce_fusion",
+                    "disable_aiter_allreduce_fusion_in_prefill",
+                    "disable_aiter_allreduce_fusion_in_decode",
+                    "enable_symm_mem",
+                    "speculative_attention_mode",
+                    "speculative_draft_attention_backend",
+                    "speculative_draft_kv_cache_dtype",
+                    "speculative_draft_model_quantization",
+                    "speculative_dspark_lm_head_dtype",
+                    "speculative_dflash_draft_kv_ring",
+                    "aux_hidden_state_capture",
+                    "watermark_context_window",
+                    "watermark_default_enabled",
+                    "watermark_enforce_all",
+                    "watermark_key",
+                    "watermark_key_b",
+                    "watermark_max_probability",
+                    "watermark_mixing_probability",
+                    "watermark_keys",
+                    "watermark_ngram_len",
+                    "watermark_num_candidates",
+                    "watermark_context_history_size",
+                    "watermark_skip_first_ngram_calls",
+                    "prefill_decode_interval",
+                    "radix_eviction_policy",
+                    "mm_preprocess_cache_size_mb",
+                    "mm_feature_transport",
+                    "mm_enable_dp_encoder",
+                    "enable_flashmla_prefill_token_packing",
+                    "hicache_host_memory_mode",
+                    "hicache_size",
+                }
+            ),
+        )
+
+
+class _IsolatedRegistry(CustomTestCase):
+    """Run each test against empty registries (they are process-global)."""
+
+    def setUp(self):
+        super().setUp()
+        # The registries live in `model_override_base`; that is the one address
+        # to isolate, because the registrars and the collector both use it.
+        self._patches = [
+            patch.dict(base_module.MODEL_OVERRIDES, clear=True),
+            patch.dict(base_module._MODEL_OVERRIDE_FNS, clear=True),
+            patch.object(base_module, "_PREDICATE_OVERRIDE_FNS", []),
+        ]
+        for p in self._patches:
+            p.start()
+
+    def tearDown(self):
+        for p in self._patches:
+            p.stop()
+        super().tearDown()
+
+
+class TestModelOverrideRegistry(_IsolatedRegistry):
+    def test_const_then_callables_in_registration_order(self):
+        base_module.MODEL_OVERRIDES["FakeForCausalLM"] = {"a": 1}
+
+        @register_model_override("FakeForCausalLM")
+        def _first(server_args, hf_config):
+            return {"b": server_args.base + 1}
+
+        @register_model_override("FakeForCausalLM")
+        def _second(server_args, hf_config):
+            return {"a": 3}
+
+        declarations = collect_model_override_declarations(
+            "FakeForCausalLM", SimpleNamespace(base=10), hf_config=None
+        )
+        self.assertEqual(
+            declarations,
+            [
+                ("MODEL_OVERRIDES['FakeForCausalLM']", {"a": 1}),
+                (_first.__qualname__, {"b": 11}),
+                (_second.__qualname__, {"a": 3}),
+            ],
+        )
+
+    def test_unknown_architecture_yields_nothing(self):
+        self.assertEqual(
+            collect_model_override_declarations("NoSuchArch", None, None), []
+        )
+
+    def test_empty_declarations_are_dropped(self):
+        @register_model_override("FakeForCausalLM")
+        def _nothing_applies(server_args, hf_config):
+            return {}
+
+        self.assertEqual(
+            collect_model_override_declarations("FakeForCausalLM", None, None), []
+        )
+
+    def test_non_dict_return_is_rejected(self):
+        @register_model_override("FakeForCausalLM")
+        def _bad(server_args, hf_config):
+            return None
+
+        with self.assertRaises(TypeError):
+            collect_model_override_declarations("FakeForCausalLM", None, None)
+
+    def test_predicate_keyed_provider(self):
+        from sglang.srt.arg_groups.model_override_base import (
+            register_model_override_predicate,
+        )
+
+        @register_model_override("FakeStep9ForCausalLM")
+        def _exact(server_args, hf_config):
+            return {"a": 1}
+
+        @register_model_override_predicate(lambda arch: "Step9" in arch)
+        def _by_predicate(server_args, hf_config):
+            return {"b": 2}
+
+        # matching arch: exact-keyed first, then predicate-keyed
+        self.assertEqual(
+            collect_model_override_declarations("FakeStep9ForCausalLM", None, None),
+            [(_exact.__qualname__, {"a": 1}), (_by_predicate.__qualname__, {"b": 2})],
+        )
+        # non-matching arch: predicate does not fire
+        self.assertEqual(
+            collect_model_override_declarations("OtherForCausalLM", None, None), []
+        )
+
+
+class TestResolvedViewAndPasses(CustomTestCase):
+    """Pipeline skeleton: read-only view semantics + transition invocation."""
+
+    def test_view_forwards_reads_and_rejects_writes(self):
+        from sglang.srt.arg_groups.model_override_base import ResolvedView
+
+        live = SimpleNamespace(a=1, method=lambda: "m")
+        view = ResolvedView(live)
+        self.assertEqual(view.a, 1)
+        self.assertEqual(view.method(), "m")  # method forwarding
+        live.a = 2
+        self.assertEqual(view.a, 2)  # live, not a snapshot
+        with self.assertRaises(AttributeError):
+            view.a = 3
+
+    def test_view_overlay_wins(self):
+        from sglang.srt.arg_groups.model_override_base import ResolvedView
+
+        view = ResolvedView(SimpleNamespace(a=1, b=2), overlay={"a": 10})
+        self.assertEqual(view.a, 10)
+        self.assertEqual(view.b, 2)
+
+    def test_run_pass_appends_stash_and_stays_pristine(self):
+        from sglang.srt.arg_groups.overrides import run_post_process_pass
+
+        live = SimpleNamespace(x=None, _resolved_overrides=[])
+
+        def _fill_x(view):
+            return {"x": "filled"} if view.x is None else {}
+
+        run_post_process_pass(live, _fill_x)
+        self.assertIsNone(live.x)  # never applied in place
+        self.assertEqual(
+            live._resolved_overrides, [(_fill_x.__qualname__, {"x": "filled"})]
+        )
+        # the next invocation sees the declared value through the overlay
+        run_post_process_pass(live, _fill_x)
+        self.assertEqual(len(live._resolved_overrides), 1)
+
+    def test_run_pass_rejects_non_dict(self):
+        from sglang.srt.arg_groups.overrides import run_post_process_pass
+
+        with self.assertRaises(TypeError):
+            run_post_process_pass(
+                SimpleNamespace(_resolved_overrides=[]), lambda view: None
+            )
+
+
+class _IsolatedPublish(CustomTestCase):
+    """Publishing writes the process-global context; save/restore around it."""
+
+    def setUp(self):
+        super().setUp()
+        self._saved_server_args = get_context()._server_args
+
+    def tearDown(self):
+        reset_context()
+        if self._saved_server_args is not None:
+            get_context()._server_args = self._saved_server_args
+        super().tearDown()
+
+
+class TestPublishInstallsSlot(_IsolatedPublish):
+    """Publish wiring: set_server_args installs the already-resolved object
+    into the context-owned slot (no transformation at publish time)."""
+
+    def test_dummy_fixture_publishes_the_object_it_resolved(self):
+        from sglang.srt.server_args import (
+            ServerArgs,
+            set_global_server_args_for_scheduler,
+        )
+
+        sa = ServerArgs(model_path="dummy")  # construction resolves nothing
+        self.assertFalse(hasattr(sa, "_resolved_overrides"))
+        set_global_server_args_for_scheduler(sa)
+        self.assertIs(get_server_args(), sa)
+        # Publishing is what resolved it; the handlers ahead of the dummy
+        # short-circuit still declare. What they decided is the projection --
+        # the fields keep what the caller passed.
+        from sglang.srt.arg_groups.overrides import resolution_result
+
+        self.assertTrue(sa._resolved_overrides, "publishing declared nothing")
+        for source, declared in sa._resolved_overrides:
+            for field, value in declared.items():
+                self.assertEqual(
+                    resolution_result(sa, field), value, f"{source}: {field}"
+                )
+
+
+class TestGoldenModelOverrides(_IsolatedPublish):
+    """Per-arch golden diff for migrated families: the declarative path must
+    reproduce the legacy imperative writes byte-identically in the resolution
+    result; the publish round-trip returns the same object.
+
+    `_resolved` is how the assertions read it. A model-specific override only
+    declares -- it does not write the field -- so the record keeps what the
+    caller passed and the projection carries the override.
+    """
+
+    def _resolved(self, server_args, field):
+        from sglang.srt.arg_groups.overrides import resolution_result
+
+        return resolution_result(server_args, field)
+
+    def _leaf(self, field):
+        """The published value of `field`, whichever bag owns it.
+
+        The publish round-trip is checked on the bags: the record the process
+        publishes is the raw input, and the leaf is what every reader reads.
+        """
+        from sglang.srt.runtime_context import get_context
+
+        return get_context().config_leaf(field)
+
+    _MINI_CONFIG = {
+        "hidden_size": 64,
+        "intermediate_size": 128,
+        "num_attention_heads": 4,
+        "num_hidden_layers": 2,
+        "num_key_value_heads": 2,
+        "vocab_size": 512,
+        "max_position_embeddings": 128,
+        "rms_norm_eps": 1e-5,
+        "torch_dtype": "bfloat16",
+        # MLA shape fields (required by the MistralLarge3/Pixtral arch
+        # family; inert extras for non-MLA control arches).
+        "kv_lora_rank": 32,
+        "qk_nope_head_dim": 16,
+        "qk_rope_head_dim": 8,
+        "v_head_dim": 16,
+    }
+
+    @staticmethod
+    def _minicpm_overrides(
+        architecture,
+        *,
+        sparse_attention=False,
+        lightning_attention=False,
+        attention_backend=None,
+        prefill_attention_backend=None,
+        decode_attention_backend=None,
+        disaggregation_mode="null",
+        attn_dp_size=1,
+        enable_hierarchical_cache=False,
+        enable_unified_memory=False,
+    ):
+        args = SimpleNamespace(
+            attention_backend=attention_backend,
+            prefill_attention_backend=prefill_attention_backend,
+            decode_attention_backend=decode_attention_backend,
+            disaggregation_mode=disaggregation_mode,
+            attn_dp_size=attn_dp_size,
+            ep_join_mode=None,
+            enable_hierarchical_cache=enable_hierarchical_cache,
+            enable_unified_memory=enable_unified_memory,
+        )
+        mixer_types = []
+        if sparse_attention:
+            mixer_types.append("minicpm4")
+        if lightning_attention:
+            mixer_types.append("lightning-attn")
+        if not mixer_types:
+            mixer_types.append("minicpm4")
+        declarations = collect_model_override_declarations(
+            architecture,
+            args,
+            hf_config=MiniCPMHybridConfig(
+                num_hidden_layers=len(mixer_types),
+                num_attention_heads=1,
+                num_key_value_heads=1,
+                mixer_types=mixer_types,
+                sparse_config={} if sparse_attention else None,
+            ),
+        )
+        return {
+            field: value
+            for _, declaration in declarations
+            for field, value in declaration.items()
+        }
+
+    def _construct(self, arch, model_type, config_extra=None, **server_kwargs):
+        from sglang.srt.server_args import ServerArgs
+
+        # Golden resolution must be host-independent: accelerator-less CI
+        # runners resolve only the base platform, where get_device() raises.
+        server_kwargs.setdefault("device", "cuda")
+        config = dict(self._MINI_CONFIG, architectures=[arch], model_type=model_type)
+        config.update(config_extra or {})
+        config_dir = tempfile.mkdtemp(prefix="golden_override_")
+        self.addCleanup(shutil.rmtree, config_dir, ignore_errors=True)
+        with open(os.path.join(config_dir, "config.json"), "w") as f:
+            json.dump(config, f)
+        server_args = ServerArgs(model_path=config_dir, **server_kwargs)
+        server_args.resolve_once()
+        return server_args
+
+    def _publish(self, server_args):
+        from sglang.srt.server_args import (
+            set_global_server_args_for_scheduler,
+        )
+
+        set_global_server_args_for_scheduler(server_args)
+        return get_server_args()
+
+    def test_explicit_extra_buffer_without_mamba_state_fails_fast(self):
+        with self.assertRaisesRegex(ValueError, "needs mamba state"):
+            self._construct(
+                "LlamaForCausalLM", "llama", mamba_radix_cache_strategy="extra_buffer"
+            )
+
+    def test_explicit_extra_buffer_is_harmless_with_radix_cache_disabled(self):
+        sa = self._construct(
+            "LlamaForCausalLM",
+            "llama",
+            mamba_radix_cache_strategy="extra_buffer",
+            disable_radix_cache=True,
+        )
+        self.assertFalse(self._resolved(sa, "uses_mamba_radix_cache"))
+
+    def test_explicit_extra_buffer_accepts_predicate_registered_mamba_state(self):
+        from transformers import LlamaConfig
+
+        from sglang.srt.configs import linear_attn_model_registry as registry
+
+        spec = registry.LinearAttnModelSpec(
+            config_class=LlamaConfig,
+            backend_class_name="pkg.mod.Backend",
+            config_predicate=lambda cfg: getattr(cfg, "linear_attn", False),
+            support_mamba_cache_extra_buffer=True,
+        )
+        with (
+            patch.object(registry, "_LINEAR_ATTN_MODEL_REGISTRY", [spec]),
+            override_platform(is_cuda=True),
+        ):
+            sa = self._construct(
+                "LlamaForCausalLM",
+                "llama",
+                config_extra={"linear_attn": True},
+                mamba_radix_cache_strategy="extra_buffer",
+            )
+        self.assertTrue(self._resolved(sa, "uses_mamba_radix_cache"))
+
+    # ---- Command-A-Plus (Cohere2Moe) MoE runner gate ----
+
+    _NVFP4_QUANT = {
+        "quant_method": "compressed-tensors",
+        "format": "nvfp4-pack-quantized",
+        "config_groups": {"group_0": {"targets": ["Linear"]}},
+    }
+    _FP8_QUANT = {
+        "quant_method": "compressed-tensors",
+        "format": "float-quantized",
+        "config_groups": {"group_0": {"format": "float-quantized"}},
+    }
+
+    def test_inkling2_mxfp8_kv_on_sm90(self):
+        """MXFP8 KV on SM90 reads scales interleaved per 128-token page, so a bare
+        launch defaults the page size to 128, and rejects compact ragged verify;
+        BF16 on SM90, Blackwell FA4 and an explicit page size keep theirs."""
+        from sglang.srt.arg_groups.model_overrides.inkling import _inkling_overrides
+
+        def page_size(sm=90, kv_cache_dtype="mxfp8", page_size=None, spec=None):
+            hf = SimpleNamespace(architectures=["Inkling2ForConditionalGeneration"])
+            args = SimpleNamespace(
+                tool_call_parser="inkling2",
+                reasoning_parser="inkling",
+                tp_size=1,
+                moe_dp_size=1,
+                ep_size=1,
+                attn_dp_size=1,
+                moe_a2a_backend="none",
+                kv_cache_dtype=kv_cache_dtype,
+                page_size=page_size,
+                speculative_algorithm=spec,
+                swa_full_tokens_ratio=0.1,
+                mamba_full_memory_ratio=0.1,
+                mamba_radix_cache_strategy="extra_buffer",
+                disable_radix_cache=False,
+                attention_backend="fa4",
+                prefill_attention_backend=None,
+                decode_attention_backend=None,
+            )
+            with override_platform(
+                is_cuda=True, device_sm=sm, is_sm90=sm == 90, is_sm120=False
+            ):
+                return _inkling_overrides(args, hf).get("page_size", page_size)
+
+        self.assertEqual(page_size(), 128)
+        self.assertIsNone(page_size(kv_cache_dtype="auto"))
+        self.assertIsNone(page_size(sm=100))
+        self.assertEqual(page_size(page_size=256), 256)
+        # The MXFP8 verify kernel gives every request the same draft count.
+        self.assertEqual(page_size(spec="DSPARK"), 128)
+        with (
+            envs.SGLANG_RAGGED_VERIFY_MODE.override("compact"),
+            self.assertRaisesRegex(ValueError, "SGLANG_RAGGED_VERIFY_MODE"),
+        ):
+            page_size(spec="DSPARK")
+
+    def _nemotron_h_args(self, *, quantized_layers):
+        hf_config = SimpleNamespace(
+            architectures=["NemotronHForCausalLM"],
+            mlp_hidden_act="relu2",
+            quantization_config={
+                "quant_algo": "MIXED_PRECISION",
+                "quant_method": "modelopt_mixed",
+                "quantized_layers": quantized_layers,
+            },
+        )
+        model_config = SimpleNamespace(
+            quantization="modelopt_mixed", hf_config=hf_config
+        )
+        return (
+            SimpleNamespace(
+                quantization="modelopt_fp4",
+                moe_runner_backend="auto",
+                moe_a2a_backend="none",
+                attention_backend=None,
+                prefill_attention_backend=None,
+                decode_attention_backend=None,
+                speculative_algorithm=None,
+                speculative_eagle_topk=None,
+                speculative_draft_attention_backend=None,
+                page_size=None,
+                mamba_radix_cache_strategy="auto",
+                enable_eplb=False,
+                ep_num_redundant_experts=0,
+                init_expert_location="trivial",
+                _model_config=model_config,
+            ),
+            hf_config,
+        )
+
+    def _nemotron_h_omni_args(self, architecture, quant_algo, quantized_layers=None):
+        quantization_config = {"quant_algo": quant_algo}
+        if quantized_layers is not None:
+            quantization_config["quantized_layers"] = quantized_layers
+        outer_config = SimpleNamespace(
+            architectures=[architecture],
+            quantization_config=quantization_config,
+        )
+        model_config = SimpleNamespace(
+            quantization="modelopt",
+            hf_config=outer_config,
+            hf_text_config=SimpleNamespace(mlp_hidden_act="relu2"),
+        )
+        server_args = SimpleNamespace(
+            quantization=None,
+            moe_runner_backend="auto",
+            moe_a2a_backend="none",
+            attention_backend=None,
+            enable_eplb=False,
+            ep_num_redundant_experts=0,
+            init_expert_location="trivial",
+            _model_config=model_config,
+        )
+        return server_args, outer_config
+
+    # The mini config's two layers: one sliding-window layer, one full layer.
+    _SWA_MIX = {
+        "layer_types": ["sliding_attention", "full_attention"],
+        "sliding_window": 64,
+    }
+
+    def test_deterministic_inference_forces_pytorch_sampling(self):
+        sa = self._construct(
+            "LlamaForCausalLM", "llama", enable_deterministic_inference=True
+        )
+        # two pass writers chain: default fill, then the deterministic force --
+        # last writer wins. The end state lives in the stash, which is what the
+        # projection reads and the bags are built from; the field still holds
+        # what the caller passed.
+        self.assertEqual(resolution_result(sa, "sampling_backend"), "pytorch")
+        flags = self._publish(sa)
+        self.assertEqual(self._leaf("sampling_backend"), "pytorch")
+        # the deterministic attention fill declared a compatible backend and
+        # the compatibility default-fill then had nothing to do
+        deterministic_fills = [
+            decl["attention_backend"]
+            for source, decl in sa._resolved_overrides
+            if source == "_deterministic_attention_backend"
+        ]
+        self.assertEqual(len(deterministic_fills), 1)
+        self.assertEqual(
+            resolution_result(sa, "attention_backend"), deterministic_fills[0]
+        )
+        self.assertEqual(self._leaf("attention_backend"), deterministic_fills[0])
+
+    def test_deterministic_inference_disables_mixed_chunk(self):
+        """A mixed batch runs decode tokens through the extend kernels, so deterministic
+        mode must not put prefill and decode tokens in one batch."""
+        sa = self._construct(
+            "LlamaForCausalLM",
+            "llama",
+            enable_deterministic_inference=True,
+            enable_mixed_chunk=True,
+        )
+        self.assertFalse(resolution_result(sa, "enable_mixed_chunk"))
+        self.assertTrue(
+            resolution_result(
+                self._construct("LlamaForCausalLM", "llama", enable_mixed_chunk=True),
+                "enable_mixed_chunk",
+            )
+        )
+
+    def test_deterministic_incompatible_backend_raises(self):
+        from sglang.srt.arg_groups.model_override_base import ResolvedView
+        from sglang.srt.arg_groups.overrides import _deterministic_attention_backend
+
+        view = ResolvedView(
+            SimpleNamespace(
+                enable_deterministic_inference=True,
+                attention_backend="flashmla",
+                prefill_attention_backend=None,
+                decode_attention_backend=None,
+            )
+        )
+        with self.assertRaises(ValueError):
+            _deterministic_attention_backend(view)
+
+    def test_deterministic_incompatible_phase_backend_raises(self):
+        from sglang.srt.arg_groups.model_override_base import ResolvedView
+        from sglang.srt.arg_groups.overrides import _deterministic_attention_backend
+
+        # A per-phase backend overrides --attention-backend for its phase, so a
+        # non-deterministic one must be refused even when the main backend is fine.
+        for field in ("prefill_attention_backend", "decode_attention_backend"):
+            with (
+                self.subTest(field=field),
+                patch(
+                    "sglang.srt.arg_groups.overrides.is_gfx95_supported",
+                    return_value=False,
+                ),
+            ):
+                phases = {
+                    "prefill_attention_backend": None,
+                    "decode_attention_backend": None,
+                    field: "aiter",
+                }
+                view = ResolvedView(
+                    SimpleNamespace(
+                        enable_deterministic_inference=True,
+                        attention_backend="triton",
+                        **phases,
+                    )
+                )
+                with self.assertRaisesRegex(ValueError, field.replace("_", "-")):
+                    _deterministic_attention_backend(view)
+
+    def test_attention_backend_leaf_materializes_end_state(self):
+        # The default-fill pass declares the platform-selected backend; the
+        # leaf must equal the last declared value while the server_args field
+        # stays pristine (dual-apply retired).
+        sa = self._construct("LlamaForCausalLM", "llama")
+        declared_values = [
+            d["attention_backend"]
+            for _s, d in sa._resolved_overrides
+            if "attention_backend" in d
+        ]
+        self.assertTrue(declared_values)  # default fill declared
+        self.assertEqual(
+            self._resolved(sa, "attention_backend"), declared_values[-1]
+        )  # materialized
+        self.assertEqual(
+            (self._publish(sa), self._leaf("attention_backend"))[1], declared_values[-1]
+        )
+
+    def test_a_pass_after_resolution_declares_without_writing(self):
+        from sglang.srt.arg_groups.overrides import run_post_process_pass
+
+        sa = self._construct("LlamaForCausalLM", "llama")
+        raw_before = sa.attention_backend
+
+        def _force_triton(view):
+            return {"attention_backend": "triton"}
+
+        run_post_process_pass(sa, _force_triton)
+
+        self.assertEqual("triton", self._resolved(sa, "attention_backend"))
+        self.assertEqual(
+            (self._publish(sa), self._leaf("attention_backend"))[1], "triton"
+        )
+        self.assertEqual(
+            raw_before,
+            sa.attention_backend,
+            "the pass wrote the field, so the record stopped answering with the "
+            "operator's input",
+        )
+
+    def test_a_pass_that_declares_nothing_runs_on_the_published_record(self):
+        """A validation slot has to survive a rebuild on the same record.
+
+        `Engine.shutdown()` leaves the launch published, and `Engine(server_args=sa)`
+        with the same instance calls `check_server_args()` again before
+        republishing. `_hisparse_validation` reaches the pass runner from there
+        and returns nothing, so refusing on identity alone would fail the
+        second launch.
+        """
+        from sglang.srt.arg_groups.overrides import run_post_process_pass
+        from sglang.srt.runtime_context import publish, reset_context
+
+        sa = self._construct("LlamaForCausalLM", "llama")
+        self.addCleanup(reset_context)
+        publish(sa, role="scheduler")
+
+        def _declares_nothing(view):
+            return {}
+
+        run_post_process_pass(sa, _declares_nothing)  # must not raise
+
+        def _declares_something(view):
+            return {"attention_backend": "triton"}
+
+        with self.assertRaisesRegex(ValueError, r"on the published config"):
+            run_post_process_pass(sa, _declares_something)
+
+    def test_attention_backend_user_choice_declares_nothing_extra(self):
+        sa = self._construct("LlamaForCausalLM", "llama", attention_backend="triton")
+        self.assertEqual(self._resolved(sa, "attention_backend"), "triton")
+        self.assertEqual(
+            (self._publish(sa), self._leaf("attention_backend"))[1], "triton"
+        )
+
+    def test_mamba_radix_cache_resolution_reads_registry_specs(self):
+        """A spec registered by config predicate (archs=[]) drives the leaves
+        exactly like an arch-registered one, and the spec's
+        `support_mamba_cache_extra_buffer` gates the extra_buffer strategy."""
+        from sglang.srt.arg_groups.model_override_base import ResolvedView
+        from sglang.srt.arg_groups.overrides import (
+            _mamba_radix_cache_resolution,
+            supports_mamba_cache_extra_buffer,
+        )
+        from sglang.srt.configs import linear_attn_model_registry as registry
+
+        class _PredicateConfig:
+            def __init__(self, linear_attn):
+                self.architectures = ["PredicateHybridForCausalLM"]
+                self.linear_attn = linear_attn
+
+        class _ArchConfig:
+            architectures = ["ArchHybridForCausalLM"]
+
+        def _view(hf, **kw):
+            defaults = dict(
+                disable_radix_cache=False,
+                mamba_radix_cache_strategy="auto",
+                disable_overlap_schedule=False,
+                page_size=None,
+                linear_attn_backend="triton",
+                linear_attn_prefill_backend=None,
+            )
+            defaults.update(kw)
+            return ResolvedView(
+                SimpleNamespace(_model_config=SimpleNamespace(hf_config=hf), **defaults)
+            )
+
+        by_predicate = registry.LinearAttnModelSpec(
+            config_class=_PredicateConfig,
+            backend_class_name="pkg.mod.Backend",
+            config_predicate=lambda cfg: cfg.linear_attn,
+            support_mamba_cache_extra_buffer=True,
+        )
+        by_arch = registry.LinearAttnModelSpec(
+            config_class=_ArchConfig,
+            backend_class_name="pkg.mod.Backend",
+            arch_names=["ArchHybridForCausalLM"],
+        )
+        with patch.object(registry, "_LINEAR_ATTN_MODEL_REGISTRY", []):
+            registry.register_linear_attn_model(by_predicate)
+            registry.register_linear_attn_model(by_arch)
+
+            # predicate hit: the leaf is declared and the spec opts into
+            # extra_buffer on the triton linear-attn backend only
+            self.assertEqual(
+                _mamba_radix_cache_resolution(_view(_PredicateConfig(True))),
+                {
+                    "uses_mamba_radix_cache": True,
+                    "mamba_radix_cache_strategy": "extra_buffer",
+                },
+            )
+            self.assertEqual(
+                _mamba_radix_cache_resolution(
+                    _view(_PredicateConfig(True), linear_attn_backend="fla")
+                ),
+                {
+                    "uses_mamba_radix_cache": True,
+                    "mamba_radix_cache_strategy": "no_buffer",
+                    "disable_overlap_schedule": True,
+                },
+            )
+            self.assertTrue(
+                supports_mamba_cache_extra_buffer(
+                    SimpleNamespace(linear_attn_backend="triton"),
+                    _PredicateConfig(True),
+                )
+            )
+            # predicate miss: not a hybrid model at all
+            self.assertEqual(
+                _mamba_radix_cache_resolution(_view(_PredicateConfig(False))), {}
+            )
+            self.assertFalse(
+                supports_mamba_cache_extra_buffer(
+                    SimpleNamespace(linear_attn_backend="triton"),
+                    _PredicateConfig(False),
+                )
+            )
+            # arch-registered spec without the opt-in: unchanged, no_buffer
+            self.assertEqual(
+                _mamba_radix_cache_resolution(_view(_ArchConfig())),
+                {
+                    "uses_mamba_radix_cache": True,
+                    "mamba_radix_cache_strategy": "no_buffer",
+                    "disable_overlap_schedule": True,
+                },
+            )
+            self.assertFalse(
+                supports_mamba_cache_extra_buffer(
+                    SimpleNamespace(linear_attn_backend="triton"), _ArchConfig()
+                )
+            )
+            # hard-coded archs do not need a spec
+            self.assertEqual(
+                _mamba_radix_cache_resolution(
+                    _view(SimpleNamespace(architectures=["Qwen3NextForCausalLM"]))
+                )["mamba_radix_cache_strategy"],
+                "extra_buffer",
+            )
+
+
+class TestDeclarationValidation(CustomTestCase):
+    def test_declarations_never_mutate_server_args(self):
+        args = _FakeArgs()
+        declarations = [("src", {"resolved_by_model": "dsv4", "also_resolved": 7})]
+        validate_declarations(args, declarations)
+        # validation is a pure whitelist check: the fields stay untouched
+        self.assertEqual(args.resolved_by_model, _FakeArgs.resolved_by_model)
+        self.assertEqual(args.also_resolved, _FakeArgs.also_resolved)
+
+    def test_validation_rejects_unknown_fields(self):
+        args = _FakeArgs()
+        with self.assertRaises(ValueError):
+            validate_declarations(args, [("src", {"nope": 1})])
+
+
+class TestQwen3VLHopperServingOverrides(CustomTestCase):
+    def setUp(self):
+        super().setUp()
+        self.addCleanup(envs.SGLANG_VLM_CACHE_SIZE_MB.clear)
+        self.addCleanup(envs.SGLANG_MM_FEATURE_CACHE_MB.clear)
+        envs.SGLANG_VLM_CACHE_SIZE_MB.clear()
+        envs.SGLANG_MM_FEATURE_CACHE_MB.clear()
+
+    @staticmethod
+    def _args(**overrides):
+        from sglang.srt.server_args import ServerArgs
+
+        values = {
+            "mm_preprocess_cache_size_mb": None,
+            "mm_feature_transport": None,
+            "max_running_requests": 400,
+            "radix_eviction_policy": "lru",
+            "prefill_decode_interval": None,
+            "attention_backend": None,
+            "decode_attention_backend": None,
+        }
+        values.update(overrides)
+        return ServerArgs(model_path="dummy", **values)
+
+    @patch.object(
+        qwen3_vl_module,
+        "large_hopper_qwen3_vl_model_type",
+        return_value="qwen3_vl",
+    )
+    def test_profiled_defaults_are_valid_model_overrides(self, _mock_model_type):
+        server_args = self._args()
+        updates = qwen3_vl_module._qwen3vl_hopper_serving_overrides(server_args, None)
+
+        self.assertEqual(
+            updates,
+            {
+                "mm_preprocess_cache_size_mb": 0,
+                "mm_feature_transport": "cuda_ipc",
+                "radix_eviction_policy": "priority",
+                "prefill_decode_interval": 22,
+                "decode_attention_backend": "flashinfer",
+            },
+        )
+        validate_declarations(
+            server_args,
+            [("_qwen3vl_hopper_serving_overrides", updates)],
+        )
+        self.assertEqual(envs.SGLANG_VLM_CACHE_SIZE_MB.get(), 0)
+        self.assertEqual(envs.SGLANG_MM_FEATURE_CACHE_MB.get(), 3 * 1024)
+
+
+def _sm100_head_dim_model_config(head_dim, v_head_dim=None, *, swa_head_dim=None):
+    v_head_dim = head_dim if v_head_dim is None else v_head_dim
+    swa_head_dim = head_dim if swa_head_dim is None else swa_head_dim
+    return SimpleNamespace(
+        hf_config=SimpleNamespace(architectures=["LlamaForCausalLM"]),
+        head_dim=head_dim,
+        v_head_dim=v_head_dim,
+        swa_head_dim=swa_head_dim,
+        swa_v_head_dim=swa_head_dim,
+        has_asymmetric_kv=head_dim != v_head_dim,
+        has_attention_sinks=False,
+    )
+
+
+class TestSm100DefaultAttnBackendHeadDims(CustomTestCase):
+    """SM100 default MHA backend leaves trtllm_mha when trtllm-gen has no kernel for the head dims."""
+
+    def _default(self, model_config):
+        server_args = SimpleNamespace(
+            speculative_algorithm=None, speculative_eagle_topk=None
+        )
+        with override_platform(
+            is_sail=False,
+            is_hopper_with_cuda_12_3=False,
+            is_sm100=True,
+            is_hip=False,
+            has_flashinfer=True,
+        ):
+            return base_module.get_default_attn_backend(
+                server_args, use_mla_backend=False, model_config=model_config
+            )
+
+    def test_trtllm_gen_head_dims_keep_trtllm_mha(self):
+        for head_dim in (64, 128, 256, 512):
+            with self.subTest(head_dim=head_dim):
+                self.assertEqual(
+                    self._default(_sm100_head_dim_model_config(head_dim)), "trtllm_mha"
+                )
+
+    def test_other_head_dims_fall_back_to_fa4(self):
+        cases = {
+            "32 (bge-small, MiniLM)": 32,
+            "80 (Phi-2; trtllm-gen has context but no decode kernels)": 80,
+            "96 (Phi-3-mini)": 96,
+            "112": 112,
+        }
+        for label, head_dim in cases.items():
+            with self.subTest(label):
+                self.assertEqual(
+                    self._default(_sm100_head_dim_model_config(head_dim)), "fa4"
+                )
+
+    def test_head_dims_neither_serves_fall_back_to_triton(self):
+        # fa4 on SM100 takes 8..128 in steps of 8 (plus 192/128 and 256/256).
+        cases = {"above 128": 160, "not a multiple of 8": 76}
+        for label, head_dim in cases.items():
+            with self.subTest(label):
+                self.assertEqual(
+                    self._default(_sm100_head_dim_model_config(head_dim)), "triton"
+                )
+
+    def test_swa_layer_head_dims_are_checked_and_logged(self):
+        with self.assertLogs(base_module.logger.name, level="INFO") as logs:
+            backend = self._default(_sm100_head_dim_model_config(128, swa_head_dim=96))
+        self.assertEqual(backend, "fa4")
+        self.assertIn("(96, 96); using fa4", "\n".join(logs.output))
+
+    def test_asymmetric_kv_still_uses_fa4(self):
+        self.assertEqual(self._default(_sm100_head_dim_model_config(192, 128)), "fa4")
+
+
+if __name__ == "__main__":
+    unittest.main()

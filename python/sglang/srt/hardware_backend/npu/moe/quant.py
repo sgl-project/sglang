@@ -1,0 +1,56 @@
+"""
+Quantization kernel wrappers for NPU MoE.
+
+Each class quantises hidden states and returns a (quantized_tensor, scale) tuple.
+"""
+
+from abc import ABC, abstractmethod
+from typing import Optional, Tuple
+
+import torch
+
+from sglang.srt.utils.device import is_npu
+
+if is_npu():
+    from sgl_kernel_npu.operators import quant as npu_quant_ops
+
+
+class BaseHiddenStatesQuant(ABC):
+    """Abstract base for NPU hidden state quantisation."""
+
+    def __init__(self, quant_dtype: torch.dtype) -> None:
+        self.quant_dtype = quant_dtype
+
+    @abstractmethod
+    def __call__(
+        self, hidden_states: torch.Tensor, **kwargs
+    ) -> Tuple[torch.Tensor, Optional[torch.Tensor]]: ...
+
+
+class HiddenStatesDynamicQuant(BaseHiddenStatesQuant):
+    """
+    Dynamic per‑token quantisation of hidden states.
+
+    ``torch.float8_e4m3fn`` selects the MX (block-scaled) op. Set
+    ``use_mx_quant`` for other MX dtypes whose NPU op argument is not represented
+    by the matching torch dtype object; the int8/int4 dtypes keep the plain
+    per-token op.
+
+    Returns ``(quantized_hidden_states, per‑token_scale)``.
+    """
+
+    def __init__(self, quant_dtype: torch.dtype, use_mx_quant: bool = False) -> None:
+        super().__init__(quant_dtype)
+        if use_mx_quant or quant_dtype == torch.float8_e4m3fn:
+            self._op_name = "dynamic_mx_quant"
+        elif quant_dtype in (torch.int8, torch.quint4x2):
+            self._op_name = "dynamic_quant"
+        else:
+            raise ValueError(f"Unsupported dynamic quant dtype: {quant_dtype}")
+
+    def __call__(
+        self, hidden_states: torch.Tensor
+    ) -> Tuple[torch.Tensor, torch.Tensor]:
+        # Resolve lazily so construction does not require torch_npu.
+        op = getattr(npu_quant_ops, self._op_name)
+        return op(hidden_states, dst_type=self.quant_dtype)

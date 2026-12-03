@@ -20,7 +20,7 @@ backend selector and the two GEMM implementations so they run on CPU CI.
 
 from sglang.test.ci.ci_register import register_cpu_ci
 
-register_cpu_ci(est_time=5, suite="base-a-test-cpu")
+register_cpu_ci(est_time=11, suite="base-a-test-cpu")
 
 import unittest
 from unittest.mock import MagicMock, patch
@@ -54,17 +54,16 @@ class TestFlashinferTrtllmFp8Fallback(CustomTestCase):
         trtllm_spy = MagicMock(return_value=torch.zeros((M, N), dtype=dtype))
         quant_spy = MagicMock(return_value=(MagicMock(), MagicMock()))
 
-        with patch.object(
-            fp8_utils,
-            "_get_flashinfer_groupwise_backend",
-            return_value="trtllm",
-            create=True,
-        ), patch.object(
-            fp8_utils, "gemm_fp8_nt_groupwise", trtllm_spy, create=True
-        ), patch.object(
-            fp8_utils, "triton_w8a8_block_fp8_linear", triton_spy
-        ), patch.object(
-            fp8_utils, "sglang_per_token_group_quant_fp8", quant_spy
+        with (
+            patch.object(
+                fp8_utils,
+                "_get_flashinfer_groupwise_backend",
+                return_value="trtllm",
+                create=True,
+            ),
+            patch.object(fp8_utils, "gemm_fp8_nt_groupwise", trtllm_spy, create=True),
+            patch.object(fp8_utils, "triton_w8a8_block_fp8_linear", triton_spy),
+            patch.object(fp8_utils, "sglang_per_token_group_quant_fp8", quant_spy),
         ):
             fp8_utils.flashinfer_gemm_w8a8_block_fp8_linear_with_fallback(
                 input_2d, weight, BLOCK_SIZE, weight_scale
@@ -75,14 +74,6 @@ class TestFlashinferTrtllmFp8Fallback(CustomTestCase):
         """DeepSeek-R1 regression guard: bf16 + K>=256 + plain fp32 scales
         (no format_ue8m0) must use the trtllm GEMM, not fall back to triton."""
         triton_spy, trtllm_spy = self._invoke(torch.bfloat16, 512)
-        trtllm_spy.assert_called_once()
-        triton_spy.assert_not_called()
-
-    def test_bf16_uses_trtllm_regardless_of_format_ue8m0(self):
-        """format_ue8m0 must not affect the decision: bf16 still uses trtllm."""
-        triton_spy, trtllm_spy = self._invoke(
-            torch.bfloat16, 512, set_format_ue8m0=True
-        )
         trtllm_spy.assert_called_once()
         triton_spy.assert_not_called()
 

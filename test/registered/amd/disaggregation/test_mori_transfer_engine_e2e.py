@@ -14,7 +14,7 @@ from sglang.test.test_utils import (
     try_cached_model,
 )
 
-register_amd_ci(est_time=900, suite="stage-b-test-large-8-gpu-mi35x-disaggregation-amd")
+register_amd_ci(est_time=900, suite="base-b-disaggregation-test-large-8-gpu-amd-mi35x")
 
 
 class MoriTransferEngineBase(PDDisaggregationServerBase):
@@ -39,7 +39,7 @@ class MoriTransferEngineBase(PDDisaggregationServerBase):
                 raise unittest.SkipTest("torch.cuda is not available.")
             if torch.cuda.device_count() < cls.required_gpus:
                 raise unittest.SkipTest(
-                    f"MORI PD smoke test requires >= {cls.required_gpus} visible GPUs."
+                    f"MORI PD check requires >= {cls.required_gpus} visible GPUs."
                 )
         except Exception as e:
             raise unittest.SkipTest(f"torch is not available/usable: {e}")

@@ -7,32 +7,79 @@ import math
 import os
 import typing as tp
 from dataclasses import dataclass
-from functools import wraps
 from typing import Optional, Tuple
 
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
 from einops import rearrange
+from transformers import AttentionInterface
 from transformers.activations import ACT2FN
 from transformers.configuration_utils import PretrainedConfig
+from transformers.masking_utils import (
+    ALL_MASK_ATTENTION_FUNCTIONS,
+    AttentionMaskInterface,
+)
 from transformers.modeling_utils import PreTrainedModel
 from transformers.models.qwen2.configuration_qwen2 import Qwen2Config
 from transformers.models.qwen2.modeling_qwen2 import Qwen2Model
 
+from sglang.srt.layers.attention.vision import VisionAttention
 from sglang.srt.layers.quantization.base_config import QuantizationConfig
-from sglang.srt.server_args import get_global_server_args
-from sglang.srt.utils import is_cuda
-
-if is_cuda():
-    from sgl_kernel.flash_attn import flash_attn_varlen_func
-else:
-
-    def flash_attn_varlen_func(*args, **kwargs):
-        raise RuntimeError("MiMoAudioTokenizer requires CUDA to run.")
-
+from sglang.srt.runtime_context import (
+    get_model,
+    get_parallel,
+)
+from sglang.srt.utils import is_sm90_supported
 
 logger = logging.getLogger(__name__)
+
+
+def _mimo_local_attention_forward(
+    module,
+    query,
+    key,
+    value,
+    attention_mask,
+    dropout=0.0,
+    scaling=None,
+    is_causal=None,
+    position_bias=None,
+    **kwargs,
+):
+    from transformers.integrations.sdpa_attention import sdpa_attention_forward
+
+    if (
+        query.dtype in (torch.float16, torch.bfloat16)
+        and attention_mask is None
+        and position_bias is None
+        and dropout == 0.0
+        and not kwargs.get("output_attentions", False)
+    ):
+        from sglang.kernels.ops.attention.mimo_local_attention import (
+            mimo_local_attention,
+        )
+
+        causal = is_causal if is_causal is not None else module.is_causal
+        return mimo_local_attention(
+            query,
+            key,
+            value,
+            scale=scaling if scaling is not None else 0.25,
+            is_causal=bool(causal),
+        ), None
+    return sdpa_attention_forward(
+        module,
+        query,
+        key,
+        value,
+        attention_mask,
+        dropout=dropout,
+        scaling=scaling,
+        is_causal=is_causal,
+        position_bias=position_bias,
+        **kwargs,
+    )
 
 
 def _compute_default_rope_parameters(
@@ -78,53 +125,6 @@ _ROPE_INIT_FUNCTIONS = {
 }
 
 
-def _dynamic_rope_update(rope_forward):
-    def longrope_frequency_update(self, position_ids, device):
-        seq_len = torch.max(position_ids) + 1
-        if hasattr(self.config, "original_max_position_embeddings"):
-            original_max_position_embeddings = (
-                self.config.original_max_position_embeddings
-            )
-        else:
-            original_max_position_embeddings = self.config.max_position_embeddings
-        if seq_len > original_max_position_embeddings:
-            if not hasattr(self, "long_inv_freq"):
-                self.long_inv_freq, _ = self.rope_init_fn(
-                    self.config, device, seq_len=original_max_position_embeddings + 1
-                )
-            self.register_buffer("inv_freq", self.long_inv_freq, persistent=False)
-        else:
-            self.original_inv_freq = self.original_inv_freq.to(device)
-            self.register_buffer("inv_freq", self.original_inv_freq, persistent=False)
-
-    def dynamic_frequency_update(self, position_ids, device):
-        seq_len = torch.max(position_ids) + 1
-        if seq_len > self.max_seq_len_cached:  # growth
-            inv_freq, self.attention_scaling = self.rope_init_fn(
-                self.config, device, seq_len=seq_len
-            )
-            self.register_buffer("inv_freq", inv_freq, persistent=False)
-            self.max_seq_len_cached = seq_len
-
-        if (
-            seq_len < self.original_max_seq_len
-            and self.max_seq_len_cached > self.original_max_seq_len
-        ):
-            self.original_inv_freq = self.original_inv_freq.to(device)
-            self.register_buffer("inv_freq", self.original_inv_freq, persistent=False)
-            self.max_seq_len_cached = self.original_max_seq_len
-
-    @wraps(rope_forward)
-    def wrapper(self, x, position_ids):
-        if "dynamic" in self.rope_type:
-            dynamic_frequency_update(self, position_ids, device=x.device)
-        elif self.rope_type == "longrope":
-            longrope_frequency_update(self, position_ids, device=x.device)
-        return rope_forward(self, x, position_ids)
-
-    return wrapper
-
-
 class AudioRotaryEmbedding(nn.Module):
     def __init__(self, base, dim, max_seq_len, rope_type="default", device=None):
         super().__init__()
@@ -135,10 +135,8 @@ class AudioRotaryEmbedding(nn.Module):
             device=device, base=base, dim=dim
         )
         self.register_buffer("inv_freq", inv_freq, persistent=False)
-        self.original_inv_freq = self.inv_freq
 
     @torch.no_grad()
-    @_dynamic_rope_update
     def forward(self, x, position_ids):
         inv_freq_expanded = self.inv_freq[:, None].float().expand(-1, 1).to(x.device)
         position_ids_expanded = position_ids[None, :].float()
@@ -477,6 +475,22 @@ def get_position_ids(lengths):
 LAYER_NORM = {"LayerNorm": nn.LayerNorm}
 
 
+def _audio_rope_applier(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    position_embeddings: Tuple[torch.Tensor, torch.Tensor],
+    x_shape,
+) -> Tuple[torch.Tensor, torch.Tensor]:
+    cos, sin = position_embeddings
+    cos = cos.unsqueeze(1)
+    sin = sin.unsqueeze(1)
+    x1_q, x2_q = q[..., : q.shape[-1] // 2], q[..., q.shape[-1] // 2 :]
+    x1_k, x2_k = k[..., : k.shape[-1] // 2], k[..., k.shape[-1] // 2 :]
+    q_embed = q * cos + torch.cat((-x2_q, x1_q), dim=-1) * sin
+    k_embed = k * cos + torch.cat((-x2_k, x1_k), dim=-1) * sin
+    return q_embed, k_embed
+
+
 class AudioEncoderAttention(nn.Module):
     def __init__(
         self,
@@ -492,10 +506,24 @@ class AudioEncoderAttention(nn.Module):
         self.window_size = window_size
         self.causal = causal
 
-        self.k_proj = nn.Linear(embed_dim, embed_dim, bias=False)
-        self.v_proj = nn.Linear(embed_dim, embed_dim, bias=True)
-        self.q_proj = nn.Linear(embed_dim, embed_dim, bias=True)
-        self.out_proj = nn.Linear(embed_dim, embed_dim, bias=True)
+        self.attn = VisionAttention(
+            embed_dim=embed_dim,
+            num_heads=num_heads,
+            projection_size=embed_dim,
+            use_qkv_parallel=True,
+            qkv_bias=True,
+            proj_bias=True,
+            flatten_batch=True,
+            window_size=window_size,
+            customized_position_embedding_applier=_audio_rope_applier,
+            prefix="attn",
+            # TODO: the audio encoder does not follow --mm-enable-dp-encoder and
+            # reduces over the full TP group, so its output is wrong under
+            # attention DP narrower than TP. Rejecting that would reject the
+            # documented MiMo-V2.5 `--tp 8 --attn-dp-size 2` launch; fix the
+            # reduce group or run the encoder data-parallel instead.
+            allow_tp_reduce_mismatch=True,
+        )
 
     def forward(
         self,
@@ -504,51 +532,13 @@ class AudioEncoderAttention(nn.Module):
         max_seqlen: int,
         rope_position_embeddings=None,
     ):
-        bsz, _ = hidden_states.size()
-
-        query_states = self.q_proj(hidden_states).view(
-            bsz, self.num_heads, self.head_dim
+        out = self.attn(
+            hidden_states,
+            cu_seqlens=cu_seqlens,
+            position_embeddings=rope_position_embeddings,
+            max_seqlen=max_seqlen,
         )
-        key_states = self.k_proj(hidden_states).view(bsz, self.num_heads, self.head_dim)
-        value_states = self.v_proj(hidden_states).view(
-            bsz, self.num_heads, self.head_dim
-        )
-
-        if rope_position_embeddings is not None:
-            cos, sin = rope_position_embeddings
-            query_states, key_states = self.apply_rotary_pos_emb(
-                query_states, key_states, cos, sin
-            )
-
-        attn_output = flash_attn_varlen_func(
-            query_states,
-            key_states,
-            value_states,
-            cu_seqlens,
-            cu_seqlens,
-            max_seqlen,
-            max_seqlen,
-            causal=self.causal,
-            window_size=self.window_size,
-        )
-
-        attn_output = attn_output.reshape(bsz, self.embed_dim)
-        attn_output = self.out_proj(attn_output)
-        return attn_output
-
-    @staticmethod
-    def _rotate_half(x):
-        x1 = x[..., : x.shape[-1] // 2]
-        x2 = x[..., x.shape[-1] // 2 :]
-        return torch.cat((-x2, x1), dim=-1)
-
-    @classmethod
-    def apply_rotary_pos_emb(cls, q, k, cos, sin, unsqueeze_dim=1):
-        cos = cos.unsqueeze(unsqueeze_dim)
-        sin = sin.unsqueeze(unsqueeze_dim)
-        q_embed = (q * cos) + (cls._rotate_half(q) * sin)
-        k_embed = (k * cos) + (cls._rotate_half(k) * sin)
-        return q_embed, k_embed
+        return out.squeeze(0)
 
 
 class AudioEncoderTransformerLayer(nn.Module):
@@ -800,11 +790,6 @@ class AudioEncoder(nn.Module):
         hidden_states = torch.where(attention_mask, hidden_states, 0)
         return hidden_states, hidden_states_packed, output_length, codes
 
-    @torch.no_grad()
-    def decode_vq(self, codes):
-        self.quantizer.float()
-        return self.quantizer.decode(codes)
-
 
 class MiMoAudioTokenizer(PreTrainedModel):
     config_class = MiMoAudioTokenizerConfig
@@ -823,7 +808,6 @@ class MiMoAudioTokenizer(PreTrainedModel):
     @torch.no_grad()
     def encode(self, mels, input_lens, use_quantizer=True):
         input_features = mels
-        encoder_output_length = self.get_output_length(input_lens)
         hidden_states, hidden_states_packed, encoder_output_length, codes = (
             self.encoder.encode(
                 input_features, input_lens=input_lens, use_quantizer=use_quantizer
@@ -996,149 +980,96 @@ class MiMoV2AudioConfig:
         input_projection_layers: int = 2,
         output_projection_layers: int = 2,
         add_encoder_post_norm: bool = True,
-        audio_config: dict = None,
         **kwargs,
     ):
         for key, value in kwargs.items():
             setattr(self, key, value)
 
-        if audio_config is not None:
-            self._load_from_audio_config(audio_config)
-        else:
-            self.speech_vocab_size = speech_vocab_size
-            self.speech_lm_head_sizes = (
-                speech_lm_head_sizes
-                if speech_lm_head_sizes is not None
-                else speech_vocab_size
-            )
-            self.speech_zeroemb_idx = speech_zeroemb_idx
-            self.delay_pattern = delay_pattern
-            self.group_size = group_size
-            self.audio_channels = audio_channels
-            self.input_local_dim = input_local_dim
-            self.input_local_layers = input_local_layers
-            self.input_local_attn_heads = input_local_attn_heads
-            self.input_local_intermediate_size = input_local_intermediate_size
-            self.input_local_rope_theta = input_local_rope_theta
-            self.input_local_partial_rotary_factor = input_local_partial_rotary_factor
-            self.output_local_dim = output_local_dim
-            self.output_local_layers = output_local_layers
-            self.output_local_attn_heads = output_local_attn_heads
-            self.output_local_intermediate_size = output_local_intermediate_size
-            self.output_local_rope_theta = output_local_rope_theta
-            self.output_local_partial_rotary_factor = output_local_partial_rotary_factor
-            self.input_projection_layers = input_projection_layers
-            self.output_projection_layers = output_projection_layers
-            self.add_encoder_post_norm = add_encoder_post_norm
+        self.speech_vocab_size = speech_vocab_size
+        self.speech_lm_head_sizes = (
+            speech_lm_head_sizes
+            if speech_lm_head_sizes is not None
+            else speech_vocab_size
+        )
+        self.speech_zeroemb_idx = speech_zeroemb_idx
+        self.delay_pattern = delay_pattern
+        self.group_size = group_size
+        self.audio_channels = audio_channels
+        self.input_local_dim = input_local_dim
+        self.input_local_layers = input_local_layers
+        self.input_local_attn_heads = input_local_attn_heads
+        self.input_local_intermediate_size = input_local_intermediate_size
+        self.input_local_rope_theta = input_local_rope_theta
+        self.input_local_partial_rotary_factor = input_local_partial_rotary_factor
+        self.output_local_dim = output_local_dim
+        self.output_local_layers = output_local_layers
+        self.output_local_attn_heads = output_local_attn_heads
+        self.output_local_intermediate_size = output_local_intermediate_size
+        self.output_local_rope_theta = output_local_rope_theta
+        self.output_local_partial_rotary_factor = output_local_partial_rotary_factor
+        self.input_projection_layers = input_projection_layers
+        self.output_projection_layers = output_projection_layers
+        self.add_encoder_post_norm = add_encoder_post_norm
 
         self._attn_implementation_internal = "sdpa"
-
-    def _load_from_audio_config(self, audio_config: dict):
-        """Load audio parameters from audio_config dict in checkpoint.
-
-        Uses naming that matches megatron2hf conversion output to minimize manual mapping.
-        """
-        self.group_size = audio_config.get("group_size", 4)
-        self.audio_channels = audio_config.get("audio_channels", 20)
-        self.speech_vocab_size = audio_config.get("speech_vocab_size", "1280")
-        self.speech_lm_head_sizes = audio_config.get(
-            "speech_lm_head_sizes", self.speech_vocab_size
-        )
-        self.speech_zeroemb_idx = audio_config.get("speech_zeroemb_idx", "1280")
-        # Per-channel decode delays; len must equal audio_channels.
-        self.delay_pattern = audio_config.get(
-            "audio_output_delay_pattern", "0-1-2-3-4-5-6-7-7-7-7-7-7-7-7-7-7-7-7-7"
-        )
-
-        self.input_local_dim = audio_config.get("input_local_dim", 1024)
-        self.input_local_layers = audio_config.get("input_local_layers", 6)
-        self.input_local_attn_heads = audio_config.get("input_local_attn_heads", 16)
-        self.input_local_intermediate_size = audio_config.get(
-            "input_local_intermediate_size", 4096
-        )
-        self.input_local_rope_theta = audio_config.get(
-            "input_local_rope_theta", 640000.0
-        )
-        self.input_local_partial_rotary_factor = audio_config.get(
-            "input_local_partial_rotary_factor", 1.0
-        )
-
-        self.output_local_dim = audio_config.get("output_local_dim", 1024)
-        self.output_local_layers = audio_config.get("output_local_layers", 6)
-        self.output_local_attn_heads = audio_config.get("output_local_attn_heads", 16)
-        self.output_local_intermediate_size = audio_config.get(
-            "output_local_intermediate_size", 4096
-        )
-        self.output_local_rope_theta = audio_config.get(
-            "output_local_rope_theta", 640000.0
-        )
-        self.output_local_partial_rotary_factor = audio_config.get(
-            "output_local_partial_rotary_factor", 1.0
-        )
-
-        self.input_projection_layers = audio_config.get("input_projection_layers", 2)
-        self.output_projection_layers = audio_config.get("output_projection_layers", 2)
-
-        self.add_encoder_post_norm = audio_config.get("add_encoder_post_norm", True)
 
     def _parse_maybe_list(self, value: str | int, length: int) -> list[int]:
         if isinstance(value, str) and "-" in value:
             return [int(s) for s in value.split("-")]
         return [int(value)] * length
 
-    def parsed_speech_empty_ids(self):
-        return self._parse_maybe_list(self.speech_zeroemb_idx, self.audio_channels)
 
-    def parsed_speech_vocab_sizes(self):
-        return self._parse_maybe_list(self.speech_vocab_size, self.audio_channels)
+def _remap_audio_tokenizer_state_dict(state_dict: dict) -> dict:
 
-    def parsed_speech_lm_head_sizes(self):
-        return self._parse_maybe_list(self.speech_lm_head_sizes, self.audio_channels)
+    tp_size = get_parallel().attn_tp_size
+    tp_rank = get_parallel().attn_tp_rank
 
-    def parsed_delay_pattern(self):
-        return self._parse_maybe_list(self.delay_pattern, self.audio_channels)
-
-    def input_local_config(self):
-        """Create config for input local transformer."""
-        config = Qwen2Config()
-        for attr in dir(self):
-            if not attr.startswith("_") and hasattr(config, attr):
-                setattr(config, attr, getattr(self, attr))
-
-        config.hidden_size = self.input_local_dim
-        config.num_hidden_layers = self.input_local_layers
-        config.num_attention_heads = self.input_local_attn_heads
-        config.num_key_value_heads = self.input_local_attn_heads
-        config.head_dim = getattr(
-            self,
-            "input_local_head_dim",
-            self.input_local_dim // self.input_local_attn_heads,
-        )
-        config.intermediate_size = self.input_local_intermediate_size
-        config.rope_theta = self.input_local_rope_theta
-        config.partial_rotary_factor = self.input_local_partial_rotary_factor
-        config._attn_implementation_internal = "sdpa"
-
-        return config
-
-    def output_local_config(self):
-        """Create config for output local transformer."""
-        config = Qwen2Config()
-        for attr in dir(self):
-            if not attr.startswith("_") and hasattr(config, attr):
-                setattr(config, attr, getattr(self, attr))
-
-        config.hidden_size = self.output_local_dim
-        config.num_hidden_layers = self.output_local_layers
-        config.num_attention_heads = self.output_local_attn_heads
-        config.num_key_value_heads = self.output_local_attn_heads
-        config.head_dim = self.output_local_dim // self.output_local_attn_heads
-        config.intermediate_size = self.output_local_intermediate_size
-        config.rope_theta = self.output_local_rope_theta
-        config.partial_rotary_factor = self.output_local_partial_rotary_factor
-        config._attn_implementation_internal = "sdpa"
-
-        return config
+    remapped = {}
+    qkv_parts: dict[str, dict] = {}
+    for key, value in state_dict.items():
+        if "self_attn.out_proj" in key:
+            new_key = key.replace("self_attn.out_proj", "self_attn.attn.proj")
+            if tp_size > 1 and key.endswith(".weight"):
+                chunk_size = value.shape[-1] // tp_size
+                value = value[..., tp_rank * chunk_size : (tp_rank + 1) * chunk_size]
+            remapped[new_key] = value
+        elif (
+            "self_attn.q_proj" in key
+            or "self_attn.k_proj" in key
+            or "self_attn.v_proj" in key
+        ):
+            suffix = ".weight" if key.endswith(".weight") else ".bias"
+            base = key.rsplit(".", 1)[0]
+            qkv_key = (
+                base.replace("self_attn.q_proj", "self_attn.attn.qkv_proj")
+                .replace("self_attn.k_proj", "self_attn.attn.qkv_proj")
+                .replace("self_attn.v_proj", "self_attn.attn.qkv_proj")
+                + suffix
+            )
+            if qkv_key not in qkv_parts:
+                qkv_parts[qkv_key] = {}
+            if "q_proj" in key:
+                qkv_parts[qkv_key]["q"] = value
+            elif "k_proj" in key:
+                qkv_parts[qkv_key]["k"] = value
+            elif "v_proj" in key:
+                qkv_parts[qkv_key]["v"] = value
+        else:
+            remapped[key] = value
+    for qkv_key, parts in qkv_parts.items():
+        q = parts.get("q")
+        k = parts.get("k")
+        v = parts.get("v")
+        if q is not None and v is not None:
+            if k is None:
+                k = torch.zeros_like(q)
+            if tp_size > 1:
+                chunk_size = q.shape[0] // tp_size
+                q = q[tp_rank * chunk_size : (tp_rank + 1) * chunk_size]
+                k = k[tp_rank * chunk_size : (tp_rank + 1) * chunk_size]
+                v = v[tp_rank * chunk_size : (tp_rank + 1) * chunk_size]
+            remapped[qkv_key] = torch.cat([q, k, v], dim=0)
+    return remapped
 
 
 class AudioEncoderMixin:
@@ -1165,8 +1096,7 @@ class AudioEncoderMixin:
 
     def build_audio_encoder(self, config) -> None:
         if not isinstance(config, MiMoV2AudioConfig):
-            cfg_dict = vars(config) if hasattr(config, "__dict__") else config.__dict__
-            config = MiMoV2AudioConfig(**cfg_dict)
+            config = MiMoV2AudioConfig(**vars(config))
 
         self.audio_channels = config.audio_channels
         self.audio_group_size = config.group_size
@@ -1193,6 +1123,19 @@ class AudioEncoderMixin:
             partial_rotary_factor=config.partial_rotary_factor,
         )
         input_local_config.head_dim = config.input_local_head_dim
+        input_local_config._attn_implementation = "sdpa"
+        if (
+            is_sm90_supported()
+            and input_local_config.head_dim == 16
+            and 0 < self.audio_group_size <= 4
+        ):
+            attention_name = "sglang_mimo_local"
+            AttentionInterface.register(attention_name, _mimo_local_attention_forward)
+            # Reuse SDPA's mask preparation for the custom attention implementation.
+            AttentionMaskInterface.register(
+                attention_name, ALL_MASK_ATTENTION_FUNCTIONS["sdpa"]
+            )
+            input_local_config._attn_implementation = attention_name
         self.input_local_transformer = Qwen2Model(input_local_config)
         if not config.add_post_norm:
             self.input_local_transformer.norm = nn.Identity()
@@ -1223,7 +1166,7 @@ class AudioEncoderMixin:
         else:
             raise ValueError(f"Invalid projection layers: {config.projection_layers}")
 
-        model_path = get_global_server_args().model_path
+        model_path = get_model().model_path
         if not os.path.isdir(model_path):
             from huggingface_hub import snapshot_download
 
@@ -1262,8 +1205,7 @@ class AudioEncoderMixin:
                 f"No model weights found in {path} "
                 "(expected model.safetensors or pytorch_model.bin)"
             )
-        # strict=False: upstream ckpt also carries decoder/vocoder weights
-        # that this encoder-only MiMoAudioTokenizer doesn't materialize.
+        state_dict = _remap_audio_tokenizer_state_dict(state_dict)
         model.load_state_dict(state_dict, strict=False)
         model = model.to(device=device, dtype=torch.bfloat16)
         model.eval()

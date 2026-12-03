@@ -1,25 +1,20 @@
 from __future__ import annotations
 
-import contextvars
 from abc import ABC, abstractmethod
-from contextlib import contextmanager
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any, Callable, Generator, Optional, Tuple, TypeGuard
+from typing import TYPE_CHECKING, Any, Callable, Optional, Tuple
 
 import torch
 
 from sglang.srt.layers.moe.utils import (
     MoeA2ABackend,
     MoeRunnerBackend,
+    MoeRunnerBackendLike,
     RoutingMethodType,
 )
+from sglang.srt.runtime_context import get_forward
 
 if TYPE_CHECKING:
-    from sglang.srt.layers.moe.moe_runner.triton import (
-        TritonRunnerCore,
-        TritonRunnerInput,
-        TritonRunnerOutput,
-    )
     from sglang.srt.layers.moe.token_dispatcher import (
         CombineInput,
         CombineInputFormat,
@@ -28,18 +23,10 @@ if TYPE_CHECKING:
     )
 
 
-_moe_output_buf: contextvars.ContextVar[Optional[torch.Tensor]] = (
-    contextvars.ContextVar("moe_output_buf", default=None)
-)
+def moe_output_buffer_ctx(buf: torch.Tensor):
+    """Provide the MoE output buffer for the current forward scope."""
 
-
-@contextmanager
-def moe_output_buffer_ctx(buf: torch.Tensor) -> Generator[None, None, None]:
-    token = _moe_output_buf.set(buf)
-    try:
-        yield
-    finally:
-        _moe_output_buf.reset(token)
+    return get_forward().scoped(moe_output_buffer=buf)
 
 
 @dataclass
@@ -55,16 +42,61 @@ class MoeRunnerConfig:
     params_dtype: Optional[torch.dtype] = None
     routing_method_type: Optional[RoutingMethodType] = None
 
+    # None denotes a direct kernel with standard TopK and local expert IDs.
+    runner_backend: Optional[MoeRunnerBackendLike] = None
+
     # Runner configuration
     activation: str = "silu"
     is_gated: bool = True
     apply_router_weight_on_input: bool = False
     inplace: bool = True
     no_combine: bool = False
+    # With no_combine: still apply the router weight, leaving only the top-k sum to
+    # the caller (triton and marlin runners).
+    no_combine_keep_router_weight: bool = False
     routed_scaling_factor: Optional[float] = None
     gemm1_alpha: Optional[float] = None
+    gemm1_beta: Optional[float] = None
     gemm1_clamp_limit: Optional[float] = None
     swiglu_limit: Optional[float] = None
+    # Whether gate/up weights are stored interleaved (vs split). Only the
+    # silu+is_gated swiglu path consumes it (interleaved -> swiglu_gpt_oss_*,
+    # otherwise chunk gate/up then apply alpha/limit).
+    gate_up_interleaved: bool = True
+    layer: Optional[torch.nn.Module] = None
+    use_tp_all_gather_activation: bool = False
+    # Request FP32 SiLU/multiply intermediates until FP8 quantization.
+    # False preserves backend defaults, including their existing FP32 paths.
+    silu_mul_keep_fp32: bool = False
+
+    # The MoE placement a fused func needs is the layer's own, not the
+    # deployment's: DWDP's `FusedMoE.bind_full_expert_weights` collapses a
+    # layer's EP view after load. Read it off the layer so there is one
+    # address to keep correct.
+    @property
+    def moe_tp_size(self) -> int:
+        return self._layer_placement("moe_tp_size")
+
+    @property
+    def moe_tp_rank(self) -> int:
+        return self._layer_placement("moe_tp_rank")
+
+    @property
+    def moe_ep_size(self) -> int:
+        return self._layer_placement("moe_ep_size")
+
+    @property
+    def moe_ep_rank(self) -> int:
+        return self._layer_placement("moe_ep_rank")
+
+    def _layer_placement(self, name: str) -> int:
+        if self.layer is None:
+            raise AttributeError(
+                f"{name} is the layer's MoE placement, but this runner config "
+                "has no layer. A layer that runs fused MoE funcs states itself "
+                "on its runner config."
+            )
+        return getattr(self.layer, name)
 
 
 @dataclass
@@ -73,17 +105,11 @@ class RunnerInput(ABC):
     @abstractmethod
     def runner_backend(self) -> MoeRunnerBackend: ...
 
-    def runner_backend_is_triton(self) -> TypeGuard[TritonRunnerInput]:
-        return self.runner_backend == MoeRunnerBackend.TRITON
-
 
 class RunnerOutput(ABC):
     @property
     @abstractmethod
     def runner_backend(self) -> MoeRunnerBackend: ...
-
-    def runner_backend_is_triton(self) -> TypeGuard[TritonRunnerOutput]:
-        return self.runner_backend == MoeRunnerBackend.TRITON
 
 
 @dataclass
@@ -111,8 +137,25 @@ class MoeRunnerCore(ABC):
     @abstractmethod
     def runner_backend(self) -> MoeRunnerBackend: ...
 
-    def runner_backend_is_triton(self) -> TypeGuard[TritonRunnerCore]:
-        return self.runner_backend == MoeRunnerBackend.TRITON
+
+class DispatchMoeRunnerCore(ABC):
+    """Runner core that consumes the standard dispatch representation directly."""
+
+    def __init__(self, config: MoeRunnerConfig):
+        self.config = config
+
+    @property
+    @abstractmethod
+    def runner_backend(self) -> MoeRunnerBackendLike: ...
+
+    @abstractmethod
+    def run_from_dispatch(
+        self,
+        dispatch_output: DispatchOutput,
+        quant_info: MoeQuantInfo,
+        runner_config: MoeRunnerConfig,
+        hooks: Any = None,
+    ) -> CombineInput: ...
 
 
 class FusedOpPool:
@@ -127,12 +170,12 @@ class FusedOpPool:
             raise ValueError(
                 f"Fused function for {a2a_backend_name} to {runner_backend_name} is already registered."
             )
-        assert MoeA2ABackend(
-            a2a_backend_name
-        ), f"Invalid dispatch name: {a2a_backend_name}"
-        assert MoeRunnerBackend(
-            runner_backend_name
-        ), f"Invalid runner name: {runner_backend_name}"
+        assert MoeA2ABackend(a2a_backend_name), (
+            f"Invalid dispatch name: {a2a_backend_name}"
+        )
+        assert MoeRunnerBackend(runner_backend_name), (
+            f"Invalid runner name: {runner_backend_name}"
+        )
         cls._fused_funcs[key] = fused_func
 
     @classmethod
@@ -149,6 +192,16 @@ class PermuteMethodPool:
     _post_permute_methods: dict[
         Tuple[MoeRunnerBackend, CombineInputFormat], Callable
     ] = {}
+    # Platform-scoped overrides, keyed by the extra platform key a runner passes
+    # on lookup. A platform registers under the same (dispatch, runner) pair as
+    # the shared implementation and wins the lookup, so the shared entry keeps
+    # serving every other platform.
+    _platform_pre_permute_methods: dict[
+        Tuple[DispatchOutputFormat, MoeRunnerBackend, str], Callable
+    ] = {}
+    _platform_post_permute_methods: dict[
+        Tuple[MoeRunnerBackend, CombineInputFormat, str], Callable
+    ] = {}
 
     @classmethod
     def register_pre_permute(
@@ -156,6 +209,7 @@ class PermuteMethodPool:
         dispatch_output_name: str,
         runner_backend_name: str,
         permute_func: Callable,
+        platform: Optional[str] = None,
     ):
         """
         Register a customized pre-permute function for the given DispatchOutputFormat and MoeRunnerBackend.
@@ -163,14 +217,23 @@ class PermuteMethodPool:
         :param dispatch_output_name: The DispatchOutputFormat name.
         :param runner_backend_name: The MoeRunnerBackend name.
         :param permute_func: The permute function to register.
+        :param platform: Optional platform key. Registers an override that only
+            that platform picks up, leaving the shared entry untouched.
         """
         # TODO: check if registration is valid
-        key = (dispatch_output_name, runner_backend_name)
-        if key in cls._pre_permute_methods:
+        if platform is None:
+            registry = cls._pre_permute_methods
+            key = (dispatch_output_name, runner_backend_name)
+        else:
+            registry = cls._platform_pre_permute_methods
+            key = (dispatch_output_name, runner_backend_name, platform)
+        if key in registry:
+            scope = "" if platform is None else f" on platform {platform!r}"
             raise ValueError(
-                f"Pre-permute method for {dispatch_output_name} to {runner_backend_name} is already registered."
+                f"Pre-permute method for {dispatch_output_name} to {runner_backend_name}"
+                f"{scope} is already registered."
             )
-        cls._pre_permute_methods[key] = permute_func
+        registry[key] = permute_func
 
     @classmethod
     def register_post_permute(
@@ -178,6 +241,7 @@ class PermuteMethodPool:
         runner_backend_name: str,
         combine_input_name: str,
         permute_func: Callable,
+        platform: Optional[str] = None,
     ):
         """
         Register a customized post-permute function for the given MoeRunnerBackend and CombineInputFormat.
@@ -185,33 +249,52 @@ class PermuteMethodPool:
         :param runner_backend_name: The MoeRunnerBackend name.
         :param combine_input_name: The CombineInputFormat name.
         :param permute_func: The permute function to register.
+        :param platform: Optional platform key. Registers an override that only
+            that platform picks up, leaving the shared entry untouched.
         """
         # TODO: check if registration is valid
-        key = (runner_backend_name, combine_input_name)
-        if key in cls._post_permute_methods:
+        if platform is None:
+            registry = cls._post_permute_methods
+            key = (runner_backend_name, combine_input_name)
+        else:
+            registry = cls._platform_post_permute_methods
+            key = (runner_backend_name, combine_input_name, platform)
+        if key in registry:
+            scope = "" if platform is None else f" on platform {platform!r}"
             raise ValueError(
-                f"Post-permute method for {runner_backend_name} to {combine_input_name} is already registered."
+                f"Post-permute method for {runner_backend_name} to {combine_input_name}"
+                f"{scope} is already registered."
             )
-        cls._post_permute_methods[key] = permute_func
+        registry[key] = permute_func
 
     @classmethod
     def get_pre_permute(
         cls,
         dispatch_output_format: DispatchOutputFormat,
         runner_input_format: MoeRunnerBackend,
+        platform: Optional[str] = None,
     ) -> Callable:
         """
         Retrieve the pre-permute function for the given DispatchOutputFormat and MoeRunnerBackend.
 
         :param dispatch_output_format: The DispatchOutputFormat type.
         :param runner_input_format: The MoeRunnerBackend type.
+        :param platform: Optional platform key; its override takes precedence
+            over the shared entry.
         :return: The registered permute function or None if not found.
         """
-        key = (dispatch_output_format, runner_input_format)
-        pre_permute_func = cls._pre_permute_methods.get(key)
-        assert (
-            pre_permute_func is not None
-        ), f"Pre-permute function for {dispatch_output_format} to {runner_input_format} is not registered"
+        pre_permute_func = None
+        if platform is not None:
+            pre_permute_func = cls._platform_pre_permute_methods.get(
+                (dispatch_output_format, runner_input_format, platform)
+            )
+        if pre_permute_func is None:
+            pre_permute_func = cls._pre_permute_methods.get(
+                (dispatch_output_format, runner_input_format)
+            )
+        assert pre_permute_func is not None, (
+            f"Pre-permute function for {dispatch_output_format} to {runner_input_format} is not registered"
+        )
         return pre_permute_func
 
     @classmethod
@@ -219,19 +302,29 @@ class PermuteMethodPool:
         cls,
         runner_output_format: MoeRunnerBackend,
         combine_input_format: CombineInputFormat,
+        platform: Optional[str] = None,
     ) -> Callable:
         """
         Retrieve the post-permute function for the given MoeRunnerBackend and CombineInputFormat.
 
         :param runner_output_format: The MoeRunnerBackend type.
         :param combine_input_format: The CombineInputFormat type.
+        :param platform: Optional platform key; its override takes precedence
+            over the shared entry.
         :return: The registered permute function or None if not found.
         """
-        key = (runner_output_format, combine_input_format)
-        post_permute_func = cls._post_permute_methods.get(key)
-        assert (
-            post_permute_func is not None
-        ), f"Post-permute function for {runner_output_format} to {combine_input_format} is not registered"
+        post_permute_func = None
+        if platform is not None:
+            post_permute_func = cls._platform_post_permute_methods.get(
+                (runner_output_format, combine_input_format, platform)
+            )
+        if post_permute_func is None:
+            post_permute_func = cls._post_permute_methods.get(
+                (runner_output_format, combine_input_format)
+            )
+        assert post_permute_func is not None, (
+            f"Post-permute function for {runner_output_format} to {combine_input_format} is not registered"
+        )
         return post_permute_func
 
 
@@ -259,12 +352,14 @@ def register_fused_func(
 def register_pre_permute(
     dispatch_output_name: str,
     runner_backend_name: str,
+    platform: Optional[str] = None,
 ) -> Callable:
     """
     Decorator to register a pre-permute function for the given DispatchOutputFormat and MoeRunnerBackend.
 
     :param dispatch_output_name: The DispatchOutputFormat name.
     :param runner_backend_name: The MoeRunnerBackend name.
+    :param platform: Optional platform key for a platform-specific override.
     :return: The decorator function.
     """
 
@@ -274,7 +369,7 @@ def register_pre_permute(
         ],
     ) -> Callable:
         PermuteMethodPool.register_pre_permute(
-            dispatch_output_name, runner_backend_name, permute_func
+            dispatch_output_name, runner_backend_name, permute_func, platform
         )
         return permute_func
 
@@ -284,12 +379,14 @@ def register_pre_permute(
 def register_post_permute(
     runner_backend_name: str,
     combine_input_name: str,
+    platform: Optional[str] = None,
 ) -> Callable:
     """
     Decorator to register a post-permute function for the given MoeRunnerBackend and CombineInputFormat.
 
     :param runner_backend_name: The MoeRunnerBackend name.
     :param combine_input_name: The CombineInputFormat name.
+    :param platform: Optional platform key for a platform-specific override.
     :return: The decorator function.
     """
 
@@ -299,7 +396,7 @@ def register_post_permute(
         ],
     ) -> Callable:
         PermuteMethodPool.register_post_permute(
-            runner_backend_name, combine_input_name, permute_func
+            runner_backend_name, combine_input_name, permute_func, platform
         )
         return permute_func
 

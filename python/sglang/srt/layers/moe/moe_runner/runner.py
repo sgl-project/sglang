@@ -2,32 +2,58 @@ from __future__ import annotations
 
 import logging
 import os
-from typing import TYPE_CHECKING, Any, Optional
+from collections.abc import Callable
+from typing import TYPE_CHECKING, Optional
 
 from sglang.srt.layers.moe.moe_runner.base import (
+    DispatchMoeRunnerCore,
     FusedOpPool,
     MoeRunnerConfig,
     PermuteMethodPool,
 )
 from sglang.srt.layers.moe.moe_runner.deep_gemm import DeepGemmRunnerCore
-from sglang.srt.layers.moe.moe_runner.triton import TritonRunnerCore
-from sglang.srt.layers.moe.moe_runner.triton_kernels import TritonKernelsRunnerCore
-from sglang.srt.layers.moe.utils import get_moe_a2a_backend
+from sglang.srt.layers.moe.moe_runner.triton import TritonRunnerCore, TritonRunnerInput
+from sglang.srt.layers.moe.utils import (
+    MoeRunnerBackendLike,
+    get_moe_a2a_backend,
+    get_moe_runner_backend,
+    register_moe_runner_backend_name,
+    resolve_moe_runner_backend,
+)
+from sglang.srt.utils import is_sail
 
 if TYPE_CHECKING:
     from sglang.srt.batch_overlap.single_batch_overlap import DownGemmOverlapArgs
     from sglang.srt.layers.moe.moe_runner.base import MoeQuantInfo
     from sglang.srt.layers.moe.token_dispatcher.base import CombineInput, DispatchOutput
-    from sglang.srt.layers.moe.utils import MoeRunnerBackend
     from sglang.srt.lora.lora_moe_runners import LoRAHooks
 
 logger = logging.getLogger(__name__)
+
+_CUSTOM_RUNNER_CORE_FACTORIES: dict[
+    str, Callable[[MoeRunnerConfig], DispatchMoeRunnerCore]
+] = {}
+
+
+def register_moe_runner_core(
+    backend_name: str,
+    factory: Callable[[MoeRunnerConfig], DispatchMoeRunnerCore],
+) -> None:
+    """Register a runner-core factory for a new or built-in backend name."""
+
+    if backend_name in _CUSTOM_RUNNER_CORE_FACTORIES:
+        raise ValueError(f"Runner core for {backend_name!r} is already registered")
+    try:
+        resolve_moe_runner_backend(backend_name)
+    except ValueError:
+        register_moe_runner_backend_name(backend_name)
+    _CUSTOM_RUNNER_CORE_FACTORIES[backend_name] = factory
 
 
 class MoeRunner:
     def __init__(
         self,
-        runner_backend: MoeRunnerBackend,
+        runner_backend: MoeRunnerBackendLike,
         config: MoeRunnerConfig,
         lora_enabled: bool = False,
     ):
@@ -35,14 +61,79 @@ class MoeRunner:
         self.config = config
         self.lora_enabled = lora_enabled
 
-        self.fused_func = None
+        if config.silu_mul_keep_fp32 and not runner_backend.is_deep_gemm():
+            raise ValueError(
+                "silu_mul_keep_fp32 is currently supported only by deep_gemm, "
+                f"got {runner_backend.value}"
+            )
 
-        if runner_backend.is_triton():
+        # --moe-runner-backend hpc_ops makes the standard dispatcher keep
+        # global expert ids (skip_local_expert_mapping), so every MoE layer
+        # must actually run the hpc_ops runner. A quant method that falls
+        # back to another runner here (e.g. an unquantized MoE never enters
+        # the FP8 path) would consume global ids as local ones and misroute
+        # tokens under EP>1, so fail loudly at startup instead.
+        if get_moe_runner_backend().is_hpc_ops() and not runner_backend.is_hpc_ops():
+            raise ValueError(
+                "--moe-runner-backend hpc_ops was requested, but this MoE "
+                f"layer's quantization method selected the "
+                f"'{runner_backend.value}' runner (hpc_ops only supports FP8 "
+                "blockwise / per-tensor quantized MoE). Remove "
+                "--moe-runner-backend hpc_ops for this model."
+            )
+
+        if get_moe_a2a_backend().is_deepep_v2() and not runner_backend.is_deep_gemm():
+            raise ValueError(
+                "--moe-a2a-backend deepep_v2 requires the deep_gemm MoE runner, "
+                f"but this MoE layer's quantization method selected the "
+                f"'{runner_backend.value}' runner. deepep_v2 dispatches into "
+                "the deep_gemm grouped-GEMM layout (FP8 activations plus "
+                "scales, or BF16 activations for unquantized experts); use an "
+                "FP8 blockwise-quantized or BF16 checkpoint, or "
+                "--moe-a2a-backend deepep."
+            )
+
+        self.fused_func = None
+        # Platform whose permute overrides apply on lookup; None uses the shared
+        # entries in PermuteMethodPool.
+        self.permute_platform: Optional[str] = None
+
+        if custom_factory := _CUSTOM_RUNNER_CORE_FACTORIES.get(runner_backend.value):
+            self.runner_core = custom_factory(config)
+        elif runner_backend.is_triton():
             self.runner_core = TritonRunnerCore(config)
-        elif runner_backend.is_triton_kernels():
-            self.runner_core = TritonKernelsRunnerCore(config)
+        elif runner_backend.is_ascend():
+            from sglang.srt.layers.moe.moe_runner.ascend import AscendRunnerCore
+
+            self.runner_core = AscendRunnerCore(config)
         elif runner_backend.is_deep_gemm():
-            self.runner_core = DeepGemmRunnerCore(config)
+            if is_sail():
+                # SAIL's EP kernels live in a subclass so that the shared
+                # DeepGEMM runner stays free of them.
+                # Importing deepgemm_moe registers the TP fused funcs (e.g.
+                # ("none", "deep_gemm")) against the shared runner. Do it here,
+                # where the runner is built, rather than in a launcher-only
+                # platform hook, so spawn TP workers get the same registrations
+                # as the launcher process.
+                import sglang.srt.hardware_backend.sail.moe.deepgemm_moe  # noqa: F401
+                from sglang.srt.hardware_backend.sail.moe.deepgemm_ep import (
+                    SailDeepGemmEpRunnerCore,
+                )
+
+                # Importing the permute module registers SAIL's pre-permute
+                # overrides for the DeepEP dispatch formats.
+                from sglang.srt.hardware_backend.sail.moe.permute import (
+                    PERMUTE_PLATFORM as SAIL_PERMUTE_PLATFORM,
+                )
+
+                self.runner_core = SailDeepGemmEpRunnerCore(config)
+                self.permute_platform = SAIL_PERMUTE_PLATFORM
+            else:
+                self.runner_core = DeepGemmRunnerCore(config)
+        elif runner_backend.is_humming():
+            from sglang.srt.layers.moe.moe_runner.humming import HummingRunnerCore
+
+            self.runner_core = HummingRunnerCore(config)
         elif runner_backend.is_aiter():
             from sglang.srt.layers.moe.moe_runner.aiter import AiterRunnerCore
 
@@ -61,8 +152,38 @@ class MoeRunner:
             self.runner_core = None  # FlashInfer TRT-LLM only supports fused path
         elif runner_backend.is_flashinfer_cutedsl():
             self.runner_core = None  # FlashInfer CuteDSL only supports fused path
+        elif runner_backend.is_flashinfer_cutlass():
+            self.runner_core = None  # FlashInfer CUTLASS only supports fused path
         elif runner_backend.is_flashinfer_mxfp4():
             self.runner_core = None  # FlashInfer MXFP4 only supports fused path
+            # Import flashinfer_cutlass here (not at module top, to avoid a circular
+            # import) to register the flashinfer_mxfp4 fused func before the pool lookup.
+            from sglang.srt.layers.moe.moe_runner import (  # noqa: F401
+                flashinfer_cutlass,
+            )
+        elif runner_backend.is_flashinfer_megamoe():
+            if lora_enabled:
+                raise NotImplementedError(
+                    "FlashInfer MegaMOE does not support LoRA because it requires a fused path."
+                )
+            self.runner_core = None  # FlashInfer MegaMOE only supports fused path
+            import sglang.srt.layers.moe.flashinfer_megamoe  # noqa: F401
+        elif runner_backend.is_cutlass():
+            self.runner_core = None  # CUTLASS uses the direct cutlass_moe_fp4 path
+        elif runner_backend.is_hpc_ops():
+            import torch
+
+            major, minor = torch.cuda.get_device_capability()
+            if major != 9:
+                raise ValueError(
+                    "--moe-runner-backend hpc_ops requires an SM90 (Hopper) "
+                    "GPU (the HPC-Ops kernels ship sm90a only), got "
+                    f"sm{major}{minor}."
+                )
+            self.runner_core = None  # HPC-Ops only supports the fused path
+            # Import here (not at module top, to avoid a circular import) to
+            # register the hpc_ops fused func before the pool lookup.
+            from sglang.srt.layers.moe.moe_runner import hpc_ops  # noqa: F401
         else:
             raise NotImplementedError(f"Unsupported runner backend: {runner_backend}")
 
@@ -102,7 +223,16 @@ class MoeRunner:
 
         assert self.runner_core is not None
 
-        def _maybe_build_lora_hooks(_runner_input: Any) -> LoRAHooks:
+        def _maybe_build_lora_hooks(
+            _runner_input: DispatchOutput | TritonRunnerInput,
+        ) -> Optional[LoRAHooks]:
+            # Bail out before touching the runner input: LoRA is only wired up
+            # for the Triton runner, so every other backend (deep_gemm,
+            # triton_kernels, aiter, ascend, ...) gets here with LoRA disabled
+            # and its runner input carries no topk_ids to read.
+            if not self.lora_enabled or lora_info is None:
+                return None
+
             from sglang.srt.layers.moe.token_dispatcher.base import DispatchOutput
             from sglang.srt.lora.lora_moe_runners import build_lora_hooks
 
@@ -112,19 +242,18 @@ class MoeRunner:
                     _runner_input.topk_output.topk_ids,
                 )
             else:
+                assert isinstance(_runner_input, TritonRunnerInput), type(_runner_input)
                 hidden_states = _runner_input.hidden_states
-                topk_ids = getattr(_runner_input, "topk_ids", None)
-            if self.lora_enabled and lora_info is not None:
-                return build_lora_hooks(
-                    hidden_states,
-                    lora_info,
-                    topk_ids,
-                )
-            return None
+                topk_ids = _runner_input.topk_ids
+            return build_lora_hooks(
+                hidden_states,
+                lora_info,
+                topk_ids,
+            )
 
         # Runners that handle dispatch_output directly (e.g., MarlinRunnerCore)
         # bypass the pre-permute step and do their own alignment internally.
-        if hasattr(self.runner_core, "run_from_dispatch"):
+        if isinstance(self.runner_core, DispatchMoeRunnerCore):
             hooks = _maybe_build_lora_hooks(dispatch_output)
             return self.runner_core.run_from_dispatch(
                 dispatch_output, quant_info, self.config, hooks=hooks
@@ -133,7 +262,7 @@ class MoeRunner:
         dispatch_format = dispatch_output.format.value
         runner_format = self.runner_core.runner_backend.value
         self.pre_permute_func = PermuteMethodPool.get_pre_permute(
-            dispatch_format, runner_format
+            dispatch_format, runner_format, self.permute_platform
         )
 
         running_state = {}
@@ -154,7 +283,7 @@ class MoeRunner:
         runner_format = self.runner_core.runner_backend.value
         combine_format = dispatch_output.format.value
         self.post_permute_func = PermuteMethodPool.get_post_permute(
-            runner_format, combine_format
+            runner_format, combine_format, self.permute_platform
         )
         combine_input = self.post_permute_func(
             runner_output, quant_info, self.config, running_state

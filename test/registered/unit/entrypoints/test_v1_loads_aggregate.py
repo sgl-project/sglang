@@ -8,14 +8,15 @@ from types import SimpleNamespace
 
 import msgspec.msgpack
 
-from sglang.srt.entrypoints.v1_loads import get_loads
 from sglang.srt.managers.load_snapshot import (
     HEADER_STRUCT,
     MAGIC,
     SLOT_LEN_STRUCT,
     SLOT_SIZE,
     VERSION,
+    DisaggregationMetrics,
     LoadSnapshot,
+    QueueMetrics,
     ShmLoadSnapshotReader,
     ShmLoadSnapshotWriter,
     slot_offset,
@@ -27,7 +28,7 @@ from sglang.test.test_utils import CustomTestCase, maybe_stub_sgl_kernel
 maybe_stub_sgl_kernel()
 
 
-register_cpu_ci(est_time=10, suite="base-a-test-cpu")
+register_cpu_ci(est_time=11, suite="base-a-test-cpu")
 
 
 def _temp_path() -> str:
@@ -40,9 +41,9 @@ def _temp_path() -> str:
 class _FakeTokenizerManager(TokenizerControlMixin):
     def __init__(self, reader, dp_size: int):
         self.load_snapshot_reader = reader
+        self.elastic_worker_count = dp_size
         self.server_args = SimpleNamespace(
             dp_size=dp_size,
-            enable_dp_attention=False,
             nnodes=1,
         )
 
@@ -50,42 +51,23 @@ class _FakeTokenizerManager(TokenizerControlMixin):
         pass
 
 
-class _FakeHttpTokenizerManager:
-    metrics_collector = None
-
-    def __init__(self, loads):
-        self.loads = loads
-
-    async def get_loads(self, include=None, dp_rank=None):
-        results = []
-        for load in self.loads:
-            if dp_rank is not None and load.dp_rank != dp_rank:
-                continue
-            results.append(load)
-        return results
-
-
-class TestLoadsResponse(CustomTestCase):
-    def test_response_omits_server_side_aggregate_and_redundant_fields(self):
-        manager = _FakeHttpTokenizerManager(
-            [
-                LoadSnapshot(
-                    dp_rank=0,
-                    num_running_reqs=3,
-                    num_waiting_reqs=2,
-                    num_total_tokens=256,
-                )
-            ]
+class TestLoadsStorageCounters(CustomTestCase):
+    def test_counters_survive_the_msgpack_slot(self):
+        snapshot = LoadSnapshot(
+            dp_rank=0,
+            total_storage_prefetch_hit_tokens=7,
+            total_storage_prefetch_unfulfilled_tokens={"storage_transfer": 1},
         )
-
-        response = asyncio.run(get_loads(tokenizer_manager=manager))
-
-        self.assertNotIn("dp_rank_count", response)
-        self.assertNotIn("aggregate", response)
-        self.assertEqual(len(response["loads"]), 1)
-        self.assertNotIn("num_total_reqs", response["loads"][0])
-        self.assertEqual(response["loads"][0]["num_running_reqs"], 3)
-        self.assertEqual(response["loads"][0]["num_waiting_reqs"], 2)
+        decoded = msgspec.msgpack.decode(
+            msgspec.msgpack.encode(snapshot), type=LoadSnapshot
+        )
+        self.assertEqual(decoded, snapshot)
+        self.assertEqual(
+            msgspec.msgpack.decode(
+                msgspec.msgpack.encode(LoadSnapshot()), type=LoadSnapshot
+            ).total_storage_prefetch_unfulfilled_tokens,
+            None,
+        )
 
 
 class TestGetLoads(CustomTestCase):
@@ -150,14 +132,12 @@ class TestGetLoads(CustomTestCase):
                     cache_hit_rate=0.75,
                     utilization=0.5,
                     max_running_requests=128,
-                    has_disaggregation=1,
-                    disagg_mode=2,
-                    decode_transfer_queue_reqs=4,
-                    has_queues=1,
-                    queue_waiting=2,
-                    queue_grammar=1,
-                    queue_paused=0,
-                    queue_retracted=3,
+                    disaggregation=DisaggregationMetrics(
+                        mode="decode", decode_transfer_queue_reqs=4
+                    ),
+                    queues=QueueMetrics(
+                        waiting=2, grammar=1, paused=0, retracted=3, prealloc_ready=1
+                    ),
                 )
             )
 

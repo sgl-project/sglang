@@ -24,12 +24,14 @@ import torch
 from torch import nn
 from transformers import PretrainedConfig
 
-from sglang.srt.distributed import get_pp_group
-from sglang.srt.layers.communicator import AttentionInputs, get_attn_tp_context
+from sglang.srt.configs.draft_parallel import DraftParallelSpec, DraftTPExecution
+from sglang.srt.distributed.device_communicators import triton_symm_mem_ag
+from sglang.srt.layers.layer_boundary import AttentionInputs, get_attn_tp_context
 from sglang.srt.layers.layernorm import RMSNorm
-from sglang.srt.layers.linear import ReplicatedLinear
+from sglang.srt.layers.linear import ColumnParallelLinear, ReplicatedLinear
 from sglang.srt.layers.logits_processor import LogitsProcessor
 from sglang.srt.layers.quantization.base_config import QuantizationConfig
+from sglang.srt.layers.utils.common import add_prefix
 from sglang.srt.layers.vocab_parallel_embedding import (
     ParallelLMHead,
     VocabParallelEmbedding,
@@ -38,7 +40,8 @@ from sglang.srt.layers.vocab_parallel_embedding import (
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch, PPProxyTensors
 from sglang.srt.model_loader.weight_utils import default_weight_loader
 from sglang.srt.models.deepseek_v2 import DeepseekV2AttentionMLA, DeepseekV2MLP
-from sglang.srt.utils import BumpAllocator, add_prefix
+from sglang.srt.runtime_context import get_parallel
+from sglang.srt.utils import BumpAllocator
 
 logger = logging.getLogger(__name__)
 
@@ -122,7 +125,7 @@ class Eagle3MLADecoderLayer(nn.Module):
         )
         # Recompute fused-proj-dependent flags so they reflect the new input dim.
         attn.has_fused_proj = True
-        attn.use_min_latency_fused_a_gemm = False
+        attn._use_min_latency_fused_a_gemm = False
         quant_method = getattr(attn.fused_qkv_a_proj_with_mqa, "quant_method", None)
         attn.is_packed_weight = (
             quant_method is not None
@@ -160,7 +163,7 @@ class Eagle3MLADecoderLayer(nn.Module):
         attn_input = torch.cat([embeds, hidden_states], dim=-1)
 
         # MLA's forward_absorb_prepare reads the qkv-down projection result
-        # from attn_tp_context. We bypass LayerCommunicator here (the eagle3
+        # from attn_tp_context. We bypass layer boundary preparation here (the eagle3
         # draft layer is one isolated layer with custom pre-attention norms),
         # so publish the attention input ourselves.
         get_attn_tp_context().set_attn_inputs(
@@ -207,10 +210,20 @@ class Eagle3MLAModel(nn.Module):
             getattr(config, "target_hidden_size", None) or config.hidden_size
         )
         self.num_aux_hidden_states = _get_eagle_aux_layer_count(config)
-        self.fc = nn.Linear(
+        self.fc = ColumnParallelLinear(
             target_hidden_size * self.num_aux_hidden_states,
             config.hidden_size,
             bias=getattr(config, "bias", False),
+            gather_output=False,
+            quant_config=quant_config,
+            prefix=add_prefix("fc", prefix),
+        )
+        # Guarded multimem all-gather for the fc output; buffer covers prefill.
+        self._fc_gatherer = triton_symm_mem_ag.MultimemAllGatherer(
+            max_tokens=triton_symm_mem_ag.recommended_max_tokens(
+                include_prefill=True, floor=512
+            ),
+            skip_entry_sync=False,
         )
 
         # Per-aux RMSNorm before fc; enabled via `fc_norm` or legacy
@@ -278,7 +291,8 @@ class Eagle3MLAModel(nn.Module):
                     [norm(chunk) for norm, chunk in zip(self.fc_norm, chunks)],
                     dim=-1,
                 )
-            hidden_states = self.fc(hidden_states)
+            hidden_states, _ = self.fc(hidden_states)
+            hidden_states = self._fc_gatherer(hidden_states)
 
         if hidden_states.shape[0] == 0:
             return hidden_states, [hidden_states]
@@ -307,6 +321,15 @@ class Eagle3DeepseekV2ForCausalLM(nn.Module):
     matches the target's MLA cache.
     """
 
+    draft_parallel_spec = DraftParallelSpec(tp_execution=DraftTPExecution.SINGLE_GROUP)
+
+    @staticmethod
+    def own_quant_config(hf_config, quant_config):
+        """Like deepseek_nextn: modelopt_fp4 is target-only; the draft is bf16."""
+        if quant_config is not None and quant_config.get_name() == "modelopt_fp4":
+            return None
+        return quant_config
+
     def __init__(
         self,
         config: PretrainedConfig,
@@ -315,16 +338,15 @@ class Eagle3DeepseekV2ForCausalLM(nn.Module):
     ) -> None:
         super().__init__()
         self.config = config
-        # Match deepseek_nextn behavior: modelopt_fp4 is target-only and the
-        # bf16 draft must not inherit the FP4 quant method.
-        if quant_config is not None and quant_config.get_name() == "modelopt_fp4":
+        loader_quant_config = quant_config
+        quant_config = self.own_quant_config(config, quant_config)
+        if loader_quant_config is not None and quant_config is None:
             logger.warning(
                 "Overriding Eagle3DeepseekV2ForCausalLM quant config for "
                 "modelopt_fp4 target; draft weights are bf16."
             )
-            quant_config = None
         self.quant_config = quant_config
-        self.pp_group = get_pp_group()
+        self.pp_group = get_parallel().pp_group
 
         self.model = Eagle3MLAModel(
             config, quant_config=quant_config, prefix=add_prefix("model", prefix)
@@ -406,9 +428,6 @@ class Eagle3DeepseekV2ForCausalLM(nn.Module):
         self.lm_head.weight = head
         torch.cuda.empty_cache()
         torch.cuda.synchronize()
-
-    def get_hot_token_id(self):
-        return self.hot_token_id
 
     def load_weights(self, weights: Iterable[Tuple[str, torch.Tensor]]) -> None:
         params_dict = dict(self.named_parameters())

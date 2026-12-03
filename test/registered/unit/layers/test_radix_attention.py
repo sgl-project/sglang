@@ -1,0 +1,157 @@
+"""CPU contracts shared by the full and breakable prefill attention paths."""
+
+import sys
+from contextlib import contextmanager
+from types import SimpleNamespace
+from unittest.mock import patch
+
+import pytest
+import torch
+
+from sglang.srt.layers.radix_attention import RadixAttention
+from sglang.srt.model_executor.forward_context import ForwardContext, forward_context
+from sglang.srt.model_executor.runner_utils.forward_batch import (
+    set_forward_batch,
+)
+from sglang.srt.model_executor.runner_utils.prefill_graph import (
+    get_prefill_raw_num_tokens,
+    is_in_full_prefill_graph,
+    prefill_graph_scope,
+)
+from sglang.test.ci.ci_register import register_cpu_ci
+
+register_cpu_ci(est_time=8, suite="base-a-test-cpu")
+
+
+@contextmanager
+def attention_scope(
+    batch, backend, *, full_graph=False, raw_num_tokens=None, zero_padded_tail=True
+):
+    with (
+        forward_context(ForwardContext(backend)),
+        set_forward_batch(batch),
+        prefill_graph_scope(
+            full_graph=full_graph,
+            raw_num_tokens=raw_num_tokens,
+            zero_padded_tail=zero_padded_tail,
+        ),
+    ):
+        yield
+
+
+def make_batch(tokens=2, rows=4, return_lse=False):
+    return SimpleNamespace(
+        forward_mode=SimpleNamespace(
+            is_extend=lambda: True, is_target_verify=lambda: False
+        ),
+        global_num_token_non_padded_cpu=tokens,
+        out_cache_loc=torch.arange(rows),
+        positions=torch.arange(rows),
+        _attn_output=None,
+        mha_return_lse=return_lse,
+    )
+
+
+@pytest.mark.parametrize("breakable", [False, True])
+@pytest.mark.parametrize("return_lse", [False, True])
+@pytest.mark.parametrize("tokens", [0, 2, 4])
+@pytest.mark.parametrize("flat_q", [False, True])
+def test_dense_outputs_padding_and_lse(breakable, return_lse, tokens, flat_q):
+    layer = RadixAttention(2, 3, 1.0, 2, 7)
+    batch = make_batch(tokens=tokens, return_lse=return_lse)
+    original = batch.out_cache_loc, batch.positions
+    calls = []
+
+    def attention(q, k, v, actual_layer, live_batch, save_kv_cache, **kwargs):
+        assert actual_layer is layer
+        assert live_batch is batch
+        assert q.shape[0] == tokens
+        assert k.shape[0] == v.shape[0] == 3
+        assert batch.positions.shape[0] == batch.out_cache_loc.shape[0] == tokens
+        calls.append(q)
+        out = torch.full_like(q, 3)
+        if return_lse:
+            return out, torch.full((tokens, 2), 7.0)
+        return out
+
+    q = torch.zeros(4, 6) if flat_q else torch.zeros(4, 2, 3)
+    with (
+        attention_scope(
+            batch,
+            SimpleNamespace(forward=attention),
+            full_graph=not breakable,
+            raw_num_tokens=tokens,
+        ),
+        patch(
+            "sglang.srt.layers.radix_attention.is_in_breakable_cuda_graph",
+            return_value=breakable,
+        ),
+    ):
+        result = layer(q, q, q, batch, key_value_num_tokens=3)
+    output, lse = result if return_lse else (result, None)
+    torch.testing.assert_close(output[:tokens], torch.full_like(output[:tokens], 3))
+    assert torch.count_nonzero(output[tokens:]) == 0
+    assert len(calls) == bool(tokens)
+    assert batch.out_cache_loc is original[0] and batch.positions is original[1]
+    assert batch._attn_output is None
+    if return_lse:
+        assert lse.shape == (4, 2)
+        assert torch.all(lse[:tokens] == 7)
+        assert torch.count_nonzero(lse[tokens:]) == 0
+
+
+def test_extra_kwargs_and_exception_restore():
+    layer = RadixAttention(2, 3, 1.0, 2, 0)
+    batch = make_batch()
+    sentinel = torch.empty(1)
+    batch._attn_output = sentinel
+    original = batch.out_cache_loc, batch.positions
+    modifier = lambda score: score
+    q = torch.zeros(4, 2, 3)
+    aux = [torch.arange(4)]
+
+    def attention(q, k, v, actual_layer, live_batch, save_kv_cache, **kwargs):
+        assert kwargs["score_mod"] is modifier
+        assert kwargs["aux_tensors"][0].shape == (2,)
+        assert kwargs["q_rope"].shape[0] == 2
+        assert kwargs["k_rope"].shape[0] == 3
+        assert kwargs["q_descale"].shape[0] == 2
+        raise RuntimeError("backend failed")
+
+    with attention_scope(
+        batch, SimpleNamespace(forward=attention), full_graph=True, raw_num_tokens=2
+    ):
+        with pytest.raises(RuntimeError, match="backend failed"):
+            layer(
+                q,
+                q,
+                q,
+                batch,
+                key_value_num_tokens=3,
+                score_mod=modifier,
+                aux_tensors=aux,
+                q_rope=q,
+                k_rope=q,
+                q_descale=q,
+            )
+    assert batch.out_cache_loc is original[0] and batch.positions is original[1]
+    assert batch._attn_output is sentinel
+    assert aux[0].shape == (4,)
+
+
+def test_prefill_graph_policy_restores_after_exception():
+
+    with prefill_graph_scope(full_graph=True, raw_num_tokens=3):
+        with pytest.raises(RuntimeError):
+            with prefill_graph_scope(full_graph=False, raw_num_tokens=1):
+                assert not is_in_full_prefill_graph()
+                assert get_prefill_raw_num_tokens() == 1
+                raise RuntimeError("forward failed")
+        assert is_in_full_prefill_graph()
+        assert get_prefill_raw_num_tokens() == 3
+    assert not is_in_full_prefill_graph()
+    assert get_prefill_raw_num_tokens() is None
+
+
+if __name__ == "__main__":
+    sys.exit(pytest.main([__file__, "-v"]))

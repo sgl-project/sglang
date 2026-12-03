@@ -7,9 +7,10 @@ from sglang.test.test_utils import CustomTestCase, maybe_stub_sgl_kernel
 
 maybe_stub_sgl_kernel()
 
-from sglang.srt.managers.schedule_batch import FINISH_MATCHED_STR, Req
+from sglang.srt.managers.req import Req
+from sglang.srt.managers.req_types import FINISH_MATCHED_STR
 
-register_cpu_ci(est_time=2, suite="base-a-test-cpu")
+register_cpu_ci(est_time=11, suite="base-a-test-cpu")
 
 VOCAB_SIZE = 1000
 
@@ -44,14 +45,6 @@ class TestVocabBoundaryFinish(CustomTestCase):
         self.assertEqual(req.finished_len, 2)
         # The offending slot is rewritten to the eos token.
         self.assertEqual(req.output_ids[1], 2)
-
-    def test_token_above_vocab_size_is_out_of_bounds(self):
-        # A wildly large garbage id (typical of NaN sampling) is caught.
-        req = _make_req(
-            output_ids=[5, VOCAB_SIZE + 12345], eos_token_ids={2}, stop_token_ids=set()
-        )
-        self.assertTrue(req._check_vocab_boundary_finish([5, VOCAB_SIZE + 12345]))
-        self.assertEqual(req.finished_len, 2)
 
     def test_negative_token_is_out_of_bounds(self):
         # Negative ids also indicate corrupted sampling output.

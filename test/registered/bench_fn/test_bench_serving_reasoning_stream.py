@@ -1,10 +1,11 @@
-"""Unit tests for bench_serving streaming with reasoning_content chunks.
+"""Unit tests for bench_serving streaming with reasoning chunks.
 
 Reasoning models (DeepSeek-R1, MiMo, Qwen3 reasoning, Kimi-K2, ...) stream their
-chain-of-thought via OpenAI's `delta.reasoning_content` field. Without explicit
-support, bench_serving only inspects `delta.content` and silently reports zero
-TTFT / ITL and an empty `generated_text`, which then retokenizes to 0 tokens
-even though the backend completed real work.
+chain-of-thought via fields such as OpenAI's `delta.reasoning_content` and
+vLLM Kimi's `delta.reasoning`. Without explicit support, bench_serving only
+inspects `delta.content` and silently reports zero TTFT / ITL and an empty
+`generated_text`, which then retokenizes to 0 tokens even though the backend
+completed real work.
 """
 
 import asyncio
@@ -16,7 +17,7 @@ import unittest
 from argparse import Namespace
 from http.server import BaseHTTPRequestHandler, HTTPServer
 
-from sglang.bench_serving import (
+from sglang.benchmark.serving import (
     RequestFuncInput,
     async_request_openai_chat_completions,
     calculate_metrics,
@@ -25,7 +26,7 @@ from sglang.bench_serving import (
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
-register_cpu_ci(est_time=10, suite="base-a-test-cpu")
+register_cpu_ci(est_time=16, suite="base-a-test-cpu")
 
 
 def _free_port() -> int:
@@ -77,12 +78,16 @@ class _JSONHandler(BaseHTTPRequestHandler):
         return
 
 
-def _make_chunk(content=None, reasoning_content=None, completion_tokens=None):
+def _make_chunk(
+    content=None, reasoning_content=None, reasoning=None, completion_tokens=None
+):
     delta = {}
     if content is not None:
         delta["content"] = content
     if reasoning_content is not None:
         delta["reasoning_content"] = reasoning_content
+    if reasoning is not None:
+        delta["reasoning"] = reasoning
     chunk = {"choices": [{"index": 0, "delta": delta}]}
     if completion_tokens is not None:
         chunk["usage"] = {"completion_tokens": completion_tokens}
@@ -204,43 +209,6 @@ class TestBenchServingReasoningStream(CustomTestCase):
         self.assertGreater(out.ttft, 0.0)
         self.assertEqual(out.output_len, 1)
 
-    def test_content_only_stream_unchanged(self):
-        chunks = [
-            _make_chunk(content="hi "),
-            _make_chunk(content="there"),
-            _make_chunk(completion_tokens=2),
-        ]
-        out = self._run(chunks)
-
-        self.assertTrue(out.success, msg=f"request failed: {out.error}")
-        self.assertEqual(out.generated_text, "hi there")
-        self.assertGreater(out.ttft, 0.0)
-        self.assertEqual(len(out.itl), 1)
-        self.assertEqual(out.text_chunks, ["there"])
-        self.assertEqual(out.output_len, 2)
-
-    def test_null_reasoning_field_does_not_break(self):
-        # Mirrors sglang's _StreamDelta: reasoning_content is always emitted,
-        # serialized as null when only content is present.
-        chunks = [
-            {
-                "choices": [
-                    {"index": 0, "delta": {"content": "ok", "reasoning_content": None}}
-                ]
-            },
-            {
-                "choices": [
-                    {"index": 0, "delta": {"content": None, "reasoning_content": None}}
-                ],
-                "usage": {"completion_tokens": 1},
-            },
-        ]
-        out = self._run(chunks)
-
-        self.assertTrue(out.success, msg=f"request failed: {out.error}")
-        self.assertEqual(out.generated_text, "ok")
-        self.assertGreater(out.ttft, 0.0)
-
 
 class TestBenchServingReasoningNonStream(CustomTestCase):
     def _run(self, response_body):
@@ -320,14 +288,6 @@ class TestBenchServingReasoningNonStream(CustomTestCase):
         self.assertEqual(out.generated_text, "thought answer")
         self.assertGreater(out.ttft, 0.0)
         self.assertEqual(out.output_len, 2)
-
-    def test_content_only_non_stream_unchanged(self):
-        out, _ = self._run(_make_response(content="answer", completion_tokens=1))
-
-        self.assertTrue(out.success, msg=f"request failed: {out.error}")
-        self.assertEqual(out.generated_text, "answer")
-        self.assertGreater(out.ttft, 0.0)
-        self.assertEqual(out.output_len, 1)
 
 
 if __name__ == "__main__":

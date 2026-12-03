@@ -15,7 +15,7 @@ from sglang.srt.layers.quantization.marlin_utils import (
     marlin_permute_scales,
     moe_awq_to_marlin_zero_points,
 )
-from sglang.srt.layers.quantization.utils import get_scalar_types, replace_parameter
+from sglang.srt.layers.quantization.utils import replace_parameter
 from sglang.srt.utils import is_hip, is_xpu
 
 if TYPE_CHECKING:
@@ -42,15 +42,15 @@ if is_xpu():
         pass
 elif is_hip():
     try:
-        from sglang.srt.layers.quantization.awq.awq_triton import (
+        from sglang.kernels.ops.quantization.awq_triton import (
             awq_dequantize_triton as awq_dequantize,
         )
     except ImportError:
         pass
 else:
     try:
-        from sglang.jit_kernel.awq_dequantize import awq_dequantize
-        from sglang.jit_kernel.awq_marlin_repack import (
+        from sglang.kernels.ops.quantization.awq_dequantize import awq_dequantize
+        from sglang.kernels.ops.quantization.awq_marlin_repack import (
             awq_marlin_moe_repack,
             awq_marlin_repack,
         )
@@ -64,16 +64,11 @@ else:
         )
     except ImportError:
         try:
-            from sglang.srt.layers.quantization.awq.awq_triton import (
+            from sglang.kernels.ops.quantization.awq_triton import (
                 awq_dequantize_triton as awq_dequantize,
             )
         except ImportError:
-            try:
-                from sgl_kernel import awq_dequantize
-            except ImportError:
-                pass
-
-_, scalar_types = get_scalar_types()
+            pass
 
 
 class AWQLinearKernel:

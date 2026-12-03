@@ -3,13 +3,20 @@
 One concrete runner per phase. Each runner owns its phase-specific
 shape semantics (decode → batch size; prefill → token count) and
 delegates capture/replay mechanics to a pluggable
-BaseCudaGraphBackend chosen via cuda_graph_config.
+BaseGraphBackend chosen via cuda_graph_config.
 
 Public API:
-  - BaseCudaGraphRunner — abstract base; shared init + bucket
-    padding + capture-loop scaffolding.
+  - BaseRunner — minimal abstract base shared by the cuda-graph runners
+    and the eager runner (shared __init__ + warmup + abstract
+    can_run_graph/load_batch/execute).
+  - BaseCudaGraphRunner — abstract cuda-graph base; bucket padding +
+    capture-loop scaffolding on top of BaseRunner.
   - DecodeCudaGraphRunner — concrete decode-phase runner.
-  - PrefillCudaGraphRunner — concrete prefill-phase runner.
+  - PrefillCudaGraphRunner — concrete prefill-phase runner (extend family;
+    MIXED batches replay the EXTEND-captured graphs).
+  - EagerRunner — no-cuda-graph runner; runs model.forward live (the
+    eager dual of the cuda-graph runners), mode-dispatched over decode +
+    extend + idle.
   - Buffer dataclasses, capture-mode flags, the global memory pool,
     and the DeepEP adapter live in
     sglang.srt.model_executor.runner_utils; they are
@@ -22,26 +29,33 @@ from sglang.srt.model_executor.runner.base_cuda_graph_runner import (  # noqa: F
     freeze_gc,
     get_batch_sizes_to_capture,
 )
+from sglang.srt.model_executor.runner.base_runner import BaseRunner  # noqa: F401
 from sglang.srt.model_executor.runner.decode_cuda_graph_runner import (
     DecodeCudaGraphRunner,
 )
+from sglang.srt.model_executor.runner.eager_runner import EagerRunner  # noqa: F401
 from sglang.srt.model_executor.runner.prefill_cuda_graph_runner import (  # noqa: F401
     PrefillCudaGraphRunner,
 )
 from sglang.srt.model_executor.runner.shape_key import ShapeKey  # noqa: F401
 from sglang.srt.model_executor.runner_backend_utils.tc_piecewise_cuda_graph import (  # noqa: F401
-    TC_PIECEWISE_CUDA_GRAPH_CAPTURE_FAILED_MSG,
+    TCPCG_FAILURE_HINT,
 )
-from sglang.srt.model_executor.runner_utils import (  # noqa: F401
+from sglang.srt.model_executor.runner_utils.buffers import (  # noqa: F401
     DecodeInputBuffers,
-    DeepEPCudaGraphRunnerAdapter,
     PrefillInputBuffers,
     _grouped_foreach_copy_,
-    _set_capture_lora_variant,
+)
+from sglang.srt.model_executor.runner_utils.capture_mode import (  # noqa: F401
     compile_in_capture_mode,
     get_capture_lora_variant,
-    get_global_graph_memory_pool,
     get_is_capture_mode,
     model_capture_mode,
+)
+from sglang.srt.model_executor.runner_utils.deepep_adapter import (  # noqa: F401
+    DeepEPCudaGraphRunnerAdapter,
+)
+from sglang.srt.model_executor.runner_utils.pool import (  # noqa: F401
+    get_global_graph_memory_pool,
     set_global_graph_memory_pool,
 )
