@@ -56,6 +56,13 @@ def _active(node) -> bool:
     return node.get("mode") not in (MUTED, BYPASS)
 
 
+def _has_linked_input(node, name):
+    return any(
+        inp.get("name") == name and inp.get("link") is not None
+        for inp in node.get("inputs") or []
+    )
+
+
 # ---------------------------------------------------------------- UI workflow
 
 
@@ -215,14 +222,18 @@ class _UIConverter:
 
     def model_names(self, g, node):
         """The file a loader loads, once per subgraph instance when the name is a
-        promoted widget (the inner widget then holds a stale value)."""
+        promoted widget. Return None when a link supplies the name at runtime."""
         values = node.get("widgets_values")
         own = values[0] if isinstance(values, list) and values else None
+        promoted = self.promoted(g, node, "unet_name")
+        if promoted is None and _has_linked_input(node, "unet_name"):
+            return None
         if g is self.root:
             return [own]
-        promoted = self.promoted(g, node, "unet_name")
         names = []
         for _, inst in self.instances(g):
+            if promoted is not None and _has_linked_input(inst, promoted):
+                return None
             values = inst.get("widgets_values") or []
             idx = self.instance_index(inst, node, "unet_name", promoted)
             names.append(values[idx] if idx is not None and idx < len(values) else own)
@@ -295,8 +306,14 @@ class _UIConverter:
                 if kind not in rules.STOCK_LOADERS:
                     continue
                 names = self.model_names(g, node)
-                sgld = [rules.is_sgld_model(n) for n in names]
                 where = _label(f"{g.where}{node['id']}", node)
+                if names is None:
+                    self.report.reminders.append(
+                        f"{where}: unet_name comes from a link; check the selected "
+                        "model before converting this loader."
+                    )
+                    continue
+                sgld = [rules.is_sgld_model(n) for n in names]
                 if any(sgld) and not all(sgld):
                     self.report.reminders.append(
                         f"{where}: its subgraph is used with SGLD and non-SGLD models "
