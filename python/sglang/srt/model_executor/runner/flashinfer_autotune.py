@@ -582,6 +582,19 @@ def _json_cache_autotune(model_runner: ModelRunner):
         tuner.save_configs(str(autotune_cache))
 
 
+def _post_capture_kv_view_ctx(model_runner: ModelRunner):
+    """Before post-capture finalize only a prefix of an MLA reservation is backed,
+    while MLA decode autotuning reads pages drawn from the whole kv_cache; expose
+    one backed page per request of the largest captured decode batch."""
+    from sglang.srt.mem_cache.memory_pool import MLATokenToKVPool
+
+    pool = model_runner.token_to_kv_pool
+    if not (isinstance(pool, MLATokenToKVPool) and pool.post_capture_active):
+        return empty_context()
+    decode_max_bs = get_exec().graph.cuda_graph_config.decode.max_bs or 1
+    return pool.backed_prefix_view(decode_max_bs * pool.page_size)
+
+
 @contextlib.contextmanager
 def autotune_dummy_run_ctx(model_runner: ModelRunner, buffers):
     """Run context of an autotune dummy forward: canary manager and varied token ids."""
@@ -591,7 +604,7 @@ def autotune_dummy_run_ctx(model_runner: ModelRunner, buffers):
         if (c := mr.canary_manager) is not None
         else empty_context()
     )
-    with canary_run_ctx:
+    with canary_run_ctx, _post_capture_kv_view_ctx(mr):
         input_ids = buffers.input_ids
         vocab_size = mr.model_config.vocab_size
         generator = torch.Generator().manual_seed(get_parallel().attn_dp_rank)
