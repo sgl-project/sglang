@@ -36,6 +36,7 @@ from typing import TYPE_CHECKING, NamedTuple, Optional
 
 import torch
 
+from sglang.srt.mem_cache.allocator.page_interleave import page_interleave_shard_size
 from sglang.srt.mem_cache.base_prefix_cache import (
     CacheRequestHandle,
     DecLockRefParams,
@@ -46,6 +47,7 @@ from sglang.srt.mem_cache.hicache_storage import (
     PoolName,
     PoolTransfer,
 )
+from sglang.srt.mem_cache.kv.alloc.demand import KVDemand
 from sglang.srt.mem_cache.radix_cache import RadixKey
 from sglang.srt.mem_cache.unified_cache.components import (
     ComponentType,
@@ -58,17 +60,18 @@ from sglang.srt.session.streaming_session import is_virtual_node
 from sglang.srt.utils import get_device_module
 
 if TYPE_CHECKING:
-    from sglang.srt.managers.schedule_batch import Req
+    from sglang.srt.managers.req import Req
     from sglang.srt.mem_cache.unified_cache.unified_tree_core_interface import NodeId
     from sglang.srt.mem_cache.unified_radix_cache import UnifiedRadixCache
 
 logger = logging.getLogger(__name__)
 device_module = get_device_module()
 
+# The token and state components the linker stores, besides the tree's window
+# slots (which it finds by family, whatever ids the tree gives them).
 _EXTERNAL_LINKER_SUPPORTED_COMPONENTS = frozenset(
     {
         ComponentType.FULL,
-        ComponentType.SWA,
         ComponentType.MAMBA,
     }
 )
@@ -93,6 +96,8 @@ class LayerWiseLoadCounter:
         self.producer_index = -1
         self.consumer_index = -1
         self.futures: dict[int, list[Future]] = {}
+        # Seconds the consumer spent blocked on unfinished layers, per batch.
+        self.blocked_seconds: dict[int, float] = {}
 
     def update_producer(self) -> int:
         self.producer_index += 1
@@ -116,7 +121,15 @@ class LayerWiseLoadCounter:
         if futures is None:
             return
         # Blocks until the layer resolves; a failure is reported by finish().
-        futures[threshold].exception()
+        future = futures[threshold]
+        if future.done():
+            future.exception()
+        else:
+            start = time.perf_counter()
+            future.exception()
+            self.blocked_seconds[index] = (
+                self.blocked_seconds.get(index, 0.0) + time.perf_counter() - start
+            )
         # Runs on failure too: an MLA dedup source must still issue the layer
         # broadcast its peers are waiting for.
         if self.on_layer_ready is not None:
@@ -133,22 +146,48 @@ class LayerWiseLoadCounter:
         del self.futures[index]
         return landed
 
+    def pop_blocked_seconds(self, index: int) -> float:
+        """Seconds the consumer of batch ``index`` waited on unfinished layers."""
+        return self.blocked_seconds.pop(index, 0.0)
+
     def reset(self) -> None:
         self.producer_index = -1
         self.consumer_index = -1
         self.futures.clear()
+        self.blocked_seconds.clear()
+
+
+class OffsetLayerCounter:
+    """Layer wait hook for a pool whose layer ``i`` rides transfer layer ``offset + i``."""
+
+    def __init__(self, counter: object, offset: int):
+        self.counter = counter
+        self.offset = offset
+
+    def wait_until(self, threshold: int) -> None:
+        self.counter.wait_until(self.offset + threshold)
 
 
 class TransferReady(NamedTuple):
-    events: list[torch.cuda.Event]
+    """What a transfer waits on: the page indices, then the forward using the pages."""
+
+    indices_ready: torch.cuda.Event
+    # None when the current stream is the only one using the pages.
+    forward_done: Optional[torch.cuda.Event] = None
+
+    def synchronize_indices(self) -> None:
+        """Wait only until the page indices exist; the pages may still be in use."""
+        self.indices_ready.synchronize()
 
     def synchronize(self) -> None:
-        for event in self.events:
-            event.synchronize()
+        self.indices_ready.synchronize()
+        if self.forward_done is not None:
+            self.forward_done.synchronize()
 
     def wait(self, stream: torch.cuda.Stream) -> None:
-        for event in self.events:
-            stream.wait_event(event)
+        stream.wait_event(self.indices_ready)
+        if self.forward_done is not None:
+            stream.wait_event(self.forward_done)
 
 
 class UnifiedCacheLinker(ABC):
@@ -176,12 +215,21 @@ class UnifiedCacheLinker(ABC):
         """
         indices_ready = device_module.Event()
         indices_ready.record()
-        events = [indices_ready]
-        if self.forward_stream is not None:
-            forward_done = device_module.Event()
-            forward_done.record(self.forward_stream)
-            events.append(forward_done)
-        return TransferReady(events)
+        if self.forward_stream is None:
+            return TransferReady(indices_ready)
+        forward_done = device_module.Event()
+        forward_done.record(self.forward_stream)
+        return TransferReady(indices_ready, forward_done)
+
+    def draft_layer_counter(self) -> OffsetLayerCounter:
+        """Layer wait hook for the sidecar draft pool.
+
+        The offset comes from the DRAFT entry's transfer layers, so the wait
+        follows wherever the pool assembler placed the draft bytes.
+        """
+        return OffsetLayerCounter(
+            self.layer_done_counter, min(self.pools[PoolName.DRAFT].layer_mapping)
+        )
 
     def prefetch(self, transfers: list[PoolTransfer]) -> Future[bool] | None:
         """Read all layers; the future completes after all device writes stop."""
@@ -265,17 +313,21 @@ class _ExternalCachePrefetch:
     key: RadixKey
     anchor_node_id: NodeId
     anchor_lock: DecLockRefParams
+    req: Req
     component_transfers: list[tuple[TreeComponent, PoolTransfer]]
     future: Future[bool] | None = None
     timeout_s: float = 0.0
     wait_started: float | None = None
     discard: bool = False
+    # Outcome label when it ends unpublished for a known reason; "failed" otherwise.
+    stop_reason: str = ""
 
 
 class _PendingOffload(NamedTuple):
     lock_node_id: NodeId
     lock_params: DecLockRefParams
     publish_node_ids: list[NodeId]
+    queued_at: float
 
 
 class UnifiedCacheLinkerWrapper:
@@ -286,28 +338,40 @@ class UnifiedCacheLinkerWrapper:
         cache: UnifiedRadixCache,
         cache_linker: UnifiedCacheLinker,
     ):
-        unsupported = set(cache.tree_components) - _EXTERNAL_LINKER_SUPPORTED_COMPONENTS
+        # The linker keeps every window slot of the tree, each as its own pool.
+        windows = cache.window_slots()
+        supported = _EXTERNAL_LINKER_SUPPORTED_COMPONENTS | set(windows)
+        unsupported = set(cache.tree_components) - supported
         if unsupported:
             names = ", ".join(
                 component.name for component in sorted(unsupported, key=int)
             )
             raise ValueError(
-                "External cache linker supports only Full, SWA and Mamba tree "
+                "External cache linker supports only Full, window and Mamba tree "
                 f"components; unsupported: {names}"
             )
 
         self.cache = cache
         self.cache_linker = cache_linker
         self.load_mode = cache_linker.load_mode
+        self.kv_sharded = (
+            page_interleave_shard_size(cache.token_to_kv_pool_allocator) > 1
+        )
         if self.load_mode == "prefetch" and cache.pp_size > 1:
             raise ValueError("External linker prefetch currently requires PP=1.")
-        swa = cache.components.get(ComponentType.SWA)
-        # A store without SWA pages tombstones restored tails instead.
-        self._skip_swa = swa is not None and PoolName.SWA not in cache_linker.pools
+        if self.load_mode == "prefetch" and self.kv_sharded:
+            raise ValueError("External linker prefetch does not support KV sharding.")
+        self._windows = tuple(cache.components[slot] for slot in windows)
+        # A window whose pages the store lacks tombstones restored tails instead.
+        self._skipped_windows = tuple(
+            window
+            for window in self._windows
+            if window.pool_name not in cache_linker.pools
+        )
         self._components = tuple(
             component
             for component in cache._components_tuple
-            if not (self._skip_swa and component is swa)
+            if not any(component is window for window in self._skipped_windows)
         )
         # rid -> what match found, consumed by the next init_load_back.
         self.hit_markers: dict[str, ExternalCacheHitMarker] = {}
@@ -324,7 +388,11 @@ class UnifiedCacheLinkerWrapper:
         self.offload_skip_prefix_len = 0
 
         cache.tree_core.enable_external_cache_linker = True
+        self.saved_write_through_threshold = cache.write_through_threshold
         cache.write_through_threshold = 1
+        self.metrics = cache.metrics_collector
+        if self.metrics is not None:
+            self.metrics.init_linker_metrics()
 
     @property
     def layer_done_counter(self) -> object:
@@ -361,21 +429,19 @@ class UnifiedCacheLinkerWrapper:
         by_pool = {transfer.name: transfer for transfer in lookup_transfers}
 
         # Tail-relative: page 0 of `tail_hashes` is the first uncached page.
-        hit_pages = self._sync_restorable_prefix(
-            self.cache_linker.lookup(req.rid, lookup_transfers),
-            num_pages=len(tail_hashes),
-            device_hit_pages=0,
+        restorable = self.cache_linker.lookup(rid=req.rid, transfers=lookup_transfers)
+        hit_pages, longest_pages = self._sync_restorable_prefix(
+            restorable, num_pages=len(tail_hashes), device_hit_pages=0
         )
+        if 0 < hit_pages < longest_pages:
+            hit_pages = self._sync_leased_prefix(
+                rid=req.rid, hashes=tail_hashes, restorable=restorable, pages=hit_pages
+            )
+        self._record_lookup(len(tail_hashes) * page, hit_pages * page)
         if hit_pages == 0:
             return result
         hit_tokens = hit_pages * page
 
-        swa_transfer = by_pool.get(PoolName.SWA)
-        swa_host_hit_length = (
-            min(len(swa_transfer.keys), hit_pages) * page
-            if swa_transfer is not None
-            else 0
-        )
         # Mamba keeps a single state slot per node, so a hit is worth one slot.
         mamba_host_hit_length = 1 if PoolName.MAMBA in by_pool else 0
 
@@ -383,10 +449,16 @@ class UnifiedCacheLinkerWrapper:
             tail_hashes=list(tail_hashes[:hit_pages]),
             device_hit_len=device_hit_len,
         )
+        window_hits = dict(result.window_host_hit_lengths)
+        for window in self._windows:
+            transfer = by_pool.get(window.pool_name)
+            hit = min(len(transfer.keys), hit_pages) * page if transfer else 0
+            name = window.window_sub_pool
+            window_hits[name] = max(window_hits.get(name, 0), hit)
         return result._replace(
             last_host_node=result.best_match_node,
             host_hit_length=hit_tokens,
-            swa_host_hit_length=max(result.swa_host_hit_length, swa_host_hit_length),
+            window_host_hit_lengths=window_hits,
             mamba_host_hit_length=max(
                 result.mamba_host_hit_length, mamba_host_hit_length
             ),
@@ -399,17 +471,16 @@ class UnifiedCacheLinkerWrapper:
         request = req.cache_request_handle
         for previous in self.prefetches:
             if previous.rid == request.rid and previous != request:
-                self._cancel_prefetch(previous)
+                self._cancel_prefetch(previous, reason="released")
         if self.cache.disable or request in self.prefetches:
             return
         req.init_next_round_input(self.cache, cow_mamba=False)
         if is_virtual_node(req.last_node) or req.positional_embed_overrides is not None:
             return
         page = self.cache.page_size
-        key = RadixKey(
+        key = RadixKey.from_req(
+            req,
             req.full_untruncated_fill_ids,
-            extra_key=req.extra_key,
-            cache_salt=req.cache_salt,
             is_bigram=self.cache.tree_core.is_eagle,
             limit=req._compute_max_prefix_len(len(req.full_untruncated_fill_ids)),
         ).page_aligned(page)
@@ -429,10 +500,13 @@ class UnifiedCacheLinkerWrapper:
             restorable = self.cache_linker.lookup(req.rid, lookups)
         except Exception:
             logger.warning("External linker prefetch lookup failed", exc_info=True)
+            if self.metrics is not None:
+                self.metrics.increment_linker_failures("lookup")
             restorable = []
-        pages = self._sync_restorable_prefix(
+        pages, _ = self._sync_restorable_prefix(
             restorable, num_pages=len(hashes), device_hit_pages=0
         )
+        self._record_lookup(len(hashes) * page, pages * page)
         if not pages:
             return
         end = start + pages * page
@@ -440,28 +514,33 @@ class UnifiedCacheLinkerWrapper:
             key[:end],
             req.last_node,
             self.cache.inc_lock_ref(req.last_node).to_dec_params(),
+            req,
             [],
             timeout_s=self.cache.prefetch_timeout_base
             + len(hashes) * self.cache.prefetch_timeout_per_page,
         )
         self.prefetches[request] = state
         try:
-            for component in self._components:
-                transfer = component.build_external_linker_transfer(
-                    LinkerTransferPhase.LOAD, None, hashes[:pages]
-                )
-                if transfer is None:
-                    break
-                state.component_transfers.append((component, transfer))
-            if len(state.component_transfers) == len(self._components):
-                state.future = self.cache_linker.prefetch(
-                    [t for _, t in state.component_transfers]
-                )
+            if self._lease_agreed_prefix(
+                rid=req.rid, hashes=hashes, restorable=restorable, pages=pages
+            ):
+                for component in self._components:
+                    transfer = component.build_external_linker_transfer(
+                        LinkerTransferPhase.LOAD, None, hashes[:pages]
+                    )
+                    if transfer is None:
+                        break
+                    state.component_transfers.append((component, transfer))
+                if len(state.component_transfers) == len(self._components):
+                    state.future = self.cache_linker.prefetch(
+                        [t for _, t in state.component_transfers]
+                    )
         except Exception:
             logger.warning("External linker prefetch submission failed", exc_info=True)
         accepted = torch.tensor([state.future is not None], dtype=torch.int)
         self.cache._all_reduce_attn_groups(accepted, torch.distributed.ReduceOp.MIN)
         if not accepted.item():
+            state.stop_reason = "rejected"
             self._cancel_prefetch(request)
             self.check_prefetch_events()
 
@@ -487,12 +566,17 @@ class UnifiedCacheLinkerWrapper:
         # Consume any fully completed read before stopping. Running reads keep
         # their private slots until every rank has stopped writing to them.
         self.check_prefetch_events()
+        state = self.prefetches.get(request)
+        if state is not None and not state.stop_reason:
+            state.stop_reason = "stopped"
         self._cancel_prefetch(request)
         return True
 
-    def _cancel_prefetch(self, request: CacheRequestHandle) -> None:
+    def _cancel_prefetch(self, request: CacheRequestHandle, reason: str = "") -> None:
         state = self.prefetches.get(request)
         if state is not None:
+            if reason and not state.stop_reason:
+                state.stop_reason = reason
             state.discard = True
             if state.future is not None:
                 state.future.cancel()
@@ -537,6 +621,9 @@ class UnifiedCacheLinkerWrapper:
         if state.future is not None:
             assert state.future.done()
         end = len(state.key)
+        if self.metrics is not None:
+            outcome = "published" if publish else (state.stop_reason or "failed")
+            self.metrics.increment_linker_prefetch_requests(outcome)
         try:
             if not publish:
                 self._update_load(
@@ -548,19 +635,18 @@ class UnifiedCacheLinkerWrapper:
             full = by_pool[PoolName.KV].device_indices
             start = end - len(full)
             evicted = {}
-            if ComponentType.SWA in self.cache.components:
-                swa = by_pool.get(PoolName.SWA)
-                if swa is not None:
+            page = self.cache.page_size
+            for window in self._windows:
+                transfer = by_pool.get(window.pool_name)
+                if transfer is not None:
                     storage.bind_window(
-                        storage.tree_sub_pool(ComponentType.SWA.name),
-                        full[-len(swa.device_indices) :],
-                        swa.device_indices,
+                        window.window_sub_pool,
+                        full[-len(transfer.device_indices) :],
+                        transfer.device_indices,
                     )
-                page = self.cache.page_size
-                window = (self.cache.sliding_window_size + page - 1) // page * page
-                evicted[ComponentType.SWA] = (
-                    end if self._skip_swa else max(0, end - window)
-                )
+                skipped = any(window is w for w in self._skipped_windows)
+                kept = (window.sliding_window_size + page - 1) // page * page
+                evicted[window.component_type] = end if skipped else max(0, end - kept)
             prefix = self.cache.path_device_indices(state.anchor_node_id)
             assert len(prefix) == start
             # The normal insert protects the borrowed prefix and frees duplicate
@@ -584,28 +670,74 @@ class UnifiedCacheLinkerWrapper:
                 storage.free_state_slots(sub_pool, mamba.device_indices)
             self.cache.prefetch_loaded_tokens_by_reqid[request] = len(full)
             self.cache.prefetch_loaded_storage_start_by_reqid[request] = start
+            # Otherwise the published KV holds no session ref until the request
+            # finishes, and session-aware eviction drops it first while queued.
+            self.cache.session_refs.register_session_ref(
+                state.req, inserted.last_device_node
+            )
+            if self.metrics is not None:
+                self.metrics.increment_linker_load_tokens(len(full), "prefetch")
         finally:
             self.cache.dec_lock_ref(state.anchor_node_id, state.anchor_lock)
 
+    def _record_lookup(self, lookup_tokens: int, hit_tokens: int) -> None:
+        if self.metrics is not None:
+            self.metrics.increment_linker_lookup_tokens(lookup_tokens, hit_tokens)
+
     def _sync_restorable_prefix(
         self, restorable: list[int], *, num_pages: int, device_hit_pages: int
-    ) -> int:
+    ) -> tuple[int, int]:
         """Intersect the per-rank sets of restorable prefix lengths and return the
-        longest one, or 0 when the ranks share none beyond the device prefix.
+        longest one, or 0 when the ranks share none beyond the device prefix,
+        together with the longest prefix any rank can restore.
 
         A rank's set is sparse, so reducing per-rank maxima could land on a
         length that only some ranks can restore. On a 0/1 mask MIN is AND, which
         makes the reduction an intersection.
         """
-        mask = torch.zeros(num_pages + 1, dtype=torch.int)
-        for pages in restorable:
-            if device_hit_pages < pages <= num_pages:
-                mask[pages] = 1
+        mask = torch.zeros(num_pages + 2, dtype=torch.int)
+        # A lookup reports up to one candidate per page; a per-element tensor
+        # store costs microseconds each on the scheduler's critical path.
+        valid = [pages for pages in restorable if device_hit_pages < pages <= num_pages]
+        if valid:
+            mask[torch.tensor(valid, dtype=torch.long)] = 1
+        # The trailing slot carries num_pages minus this rank's longest prefix.
+        mask[-1] = num_pages - max(valid, default=0)
         self.cache._all_reduce_attn_groups(mask, torch.distributed.ReduceOp.MIN)
-        common = mask.nonzero()
+        longest_pages = num_pages - int(mask[-1].item())
+        common = mask[:-1].nonzero()
         if common.numel() == 0:
-            return 0
-        return int(common[-1].item())
+            return 0, longest_pages
+        return int(common[-1].item()), longest_pages
+
+    def _sync_leased_prefix(
+        self, *, rid: str, hashes: list[str], restorable: list[int], pages: int
+    ) -> int:
+        """The agreed ``pages`` if every rank holds it leased, else 0."""
+        leased = torch.tensor(
+            self._lease_agreed_prefix(
+                rid=rid, hashes=hashes, restorable=restorable, pages=pages
+            ),
+            dtype=torch.int,
+        )
+        self.cache._all_reduce_attn_groups(leased, torch.distributed.ReduceOp.MIN)
+        return pages if leased.item() else 0
+
+    def _lease_agreed_prefix(
+        self, *, rid: str, hashes: list[str], restorable: list[int], pages: int
+    ) -> bool:
+        """Re-look up an agreed prefix shorter than this rank's longest hit, which its lookup did not lease."""
+        if pages >= max(restorable, default=0):
+            return True
+        lookups = [
+            component.build_external_linker_transfer(
+                phase=LinkerTransferPhase.LOOKUP, node=None, keys=hashes[:pages]
+            )
+            for component in self._components
+        ]
+        if any(transfer is None for transfer in lookups):
+            return False
+        return pages in self.cache_linker.lookup(rid=rid, transfers=lookups)
 
     def _tail_hashes(
         self, key: RadixKey, result: MatchResult, device_hit_len: int
@@ -649,10 +781,14 @@ class UnifiedCacheLinkerWrapper:
 
         # Build per-component linker transfers.
         component_transfers: list[tuple[TreeComponent, PoolTransfer]] = []
+        rotation_base = None
         for component in self._components:
-            transfer = component.build_external_linker_transfer(
-                LinkerTransferPhase.LOAD, None, tail_hashes
-            )
+            if self.kv_sharded and component.component_type == ComponentType.FULL:
+                rotation_base, transfer = self._take_sharded_load_slots(req, hit)
+            else:
+                transfer = component.build_external_linker_transfer(
+                    LinkerTransferPhase.LOAD, None, tail_hashes
+                )
             if transfer is None:
                 self._update_load(
                     ExternalLinkerLoadPhase.ABORT,
@@ -690,12 +826,12 @@ class UnifiedCacheLinkerWrapper:
         )
 
         # Components omitted from the linker do not run their PREPARE hook.
-        # Keep a non-restorable SWA range as tombstones instead of rebuilding
-        # it from an uninitialized FULL-to-SWA mapping when the tail is inserted.
-        if self._skip_swa:
+        # Keep a non-restorable window range as tombstones instead of rebuilding
+        # it from an uninitialized FULL-to-window mapping when the tail is inserted.
+        for window in self._skipped_windows:
+            name = window.window_sub_pool
             req.kv.set_evicted_seqlen(
-                ComponentType.SWA,
-                max(req.kv.get_evicted_seqlen(ComponentType.SWA), prefix_len),
+                name, max(req.kv.get_evicted_seqlen(name), prefix_len)
             )
 
         # match placed the SWA branch point before this tail was known; a point
@@ -705,9 +841,43 @@ class UnifiedCacheLinkerWrapper:
             and req.swa_branching_seqlen <= prefix_len
         ):
             req.swa_branching_seqlen = None
+        if rotation_base is not None:
+            req.kv_rotation_base = rotation_base
         self.private_load_indices[req.rid] = full_transfer.device_indices
         self.inflight_load_rids.append(req.rid)
+        # The tail comes from the external store, not a host tier.
+        req.host_hit_is_storage = True
         return len(full_transfer.device_indices), req.last_node
+
+    def _take_sharded_load_slots(
+        self, req: Req, hit: ExternalCacheHitMarker
+    ) -> tuple[Optional[int], Optional[PoolTransfer]]:
+        """Slots for the loaded tail that continue its chain's owner rotation,
+        and the chain's rotation base."""
+        cache = self.cache
+        allocator = cache.token_to_kv_pool_allocator
+        page = cache.page_size
+        num_tokens = len(hit.tail_hashes) * page
+        # available_size is set by the tightest class, so every rotation fits.
+        if allocator.available_size() < num_tokens:
+            cache.evict_for_alloc(KVDemand(full_tokens=num_tokens))
+        if hit.device_hit_len:
+            rotation_base = cache.rotation_base_of(req.last_node)
+            if rotation_base is None:
+                rotation_base = req.kv_rotation_base
+            assert rotation_base is not None
+            start_class = rotation_base + hit.device_hit_len // page
+        else:
+            rotation_base = start_class = allocator.least_full_class()
+        slots = allocator.alloc_cyclic(start_class=start_class, need_size=num_tokens)
+        if slots is None:
+            return None, None
+        return rotation_base, PoolTransfer(
+            name=PoolName.KV,
+            device_indices=slots.to(torch.int64),
+            keys=list(hit.tail_hashes),
+            start_owner=start_class,
+        )
 
     def _update_load(
         self,
@@ -743,8 +913,19 @@ class UnifiedCacheLinkerWrapper:
             )
             if transfers is None:
                 continue
-            if self._skip_swa:
-                transfers = [t for t in transfers if t.name != PoolName.SWA]
+            if self.kv_sharded:
+                start_owner = self.cache.tree_core.rotation_phase_of(node_id)
+                transfers = [
+                    (
+                        replace(t, start_owner=start_owner)
+                        if t.name == PoolName.KV
+                        else t
+                    )
+                    for t in transfers
+                ]
+            if self._skipped_windows:
+                skipped = {window.pool_name for window in self._skipped_windows}
+                transfers = [t for t in transfers if t.name not in skipped]
             if self.offload_skip_prefix_len:
                 transfers = self._drop_offload_skip_prefix(node_id, transfers)
                 if transfers is None:
@@ -786,6 +967,11 @@ class UnifiedCacheLinkerWrapper:
                     transfer,
                     keys=transfer.keys[drop:],
                     device_indices=transfer.device_indices[drop * page :],
+                    start_owner=(
+                        None
+                        if transfer.start_owner is None
+                        else transfer.start_owner + drop
+                    ),
                 )
             kept.append(transfer)
         return kept
@@ -805,7 +991,15 @@ class UnifiedCacheLinkerWrapper:
             return
 
         cache.tree_core.mark_external_linker_offload_pending(node_id)
-        self.pending_offloads.append(_PendingOffload(node_id, lock_params, [node_id]))
+        self.pending_offloads.append(
+            _PendingOffload(node_id, lock_params, [node_id], time.perf_counter())
+        )
+        if self.metrics is not None:
+            kv = next((t for t in transfers if t.name == PoolName.KV), None)
+            self.metrics.increment_linker_offload_tokens(
+                len(kv.keys) * cache.page_size if kv is not None else 0
+            )
+            self.metrics.set_linker_offloads_in_flight(len(self.pending_offloads))
 
     def replace_pending_offload_node(
         self, ack_id: NodeId, old_node_id: NodeId, new_node_ids: list[NodeId]
@@ -835,12 +1029,19 @@ class UnifiedCacheLinkerWrapper:
 
     def commit_completed_offloads(self, successes: Sequence[bool]) -> None:
         assert len(successes) <= len(self.pending_offloads)
+        now = time.perf_counter()
         for success in successes:
             pending = self.pending_offloads.pop(0)
             self.cache.tree_core.finish_external_linker_offload(
                 pending.publish_node_ids, pending.lock_node_id, success
             )
             self.cache.dec_lock_ref(pending.lock_node_id, pending.lock_params)
+            if self.metrics is not None:
+                self.metrics.observe_linker_offload_duration(now - pending.queued_at)
+                if not success:
+                    self.metrics.increment_linker_failures("offload")
+        if self.metrics is not None and successes:
+            self.metrics.set_linker_offloads_in_flight(len(self.pending_offloads))
 
     def start_layer_wise_loading(self) -> int:
         self.inflight_load_index = self.cache_linker.start_layer_wise_loading()
@@ -860,18 +1061,35 @@ class UnifiedCacheLinkerWrapper:
         if not rids:
             return []
         index, self.inflight_load_index = self.inflight_load_index, -1
+        start = time.perf_counter()
         landed = torch.tensor(
             [int(self.cache_linker.finish_layer_wise_loading(index))],
             dtype=torch.int,
         )
+        finish_wait = time.perf_counter() - start
+        counter = self.cache_linker.layer_done_counter
+        forward_wait = (
+            counter.pop_blocked_seconds(index)
+            if isinstance(counter, LayerWiseLoadCounter)
+            else None
+        )
+        if self.metrics is not None:
+            self.metrics.observe_linker_load_waits(forward_wait, finish_wait)
         self.cache._all_reduce_attn_groups(landed, torch.distributed.ReduceOp.MIN)
+        loaded_tokens = 0
         for rid in rids:
-            self.private_load_indices.pop(rid, None)
+            indices = self.private_load_indices.pop(rid, None)
+            if self.metrics is not None and indices is not None:
+                loaded_tokens += len(indices)
         if landed.item():
+            if self.metrics is not None:
+                self.metrics.increment_linker_load_tokens(loaded_tokens, "layer_wise")
             return []
         logger.error(
             "External linker load failed; aborting %d request(s): %s", len(rids), rids
         )
+        if self.metrics is not None:
+            self.metrics.increment_linker_failures("load", len(rids))
         return rids
 
     # ---- lifecycle ----
@@ -881,7 +1099,8 @@ class UnifiedCacheLinkerWrapper:
         self._clear_state()
 
     def _clear_state(self) -> None:
-        for request in list(self.prefetches):
+        for request, state in list(self.prefetches.items()):
+            state.stop_reason = state.stop_reason or "released"
             self._finish_prefetch(request, publish=False)
         self.hit_markers.clear()
         self.inflight_load_rids.clear()
@@ -893,11 +1112,13 @@ class UnifiedCacheLinkerWrapper:
             )
             self.cache.dec_lock_ref(pending.lock_node_id, pending.lock_params)
         self.pending_offloads.clear()
+        if self.metrics is not None:
+            self.metrics.set_linker_offloads_in_flight(0)
 
     def release_request(self, request: CacheRequestHandle) -> None:
         rid = request.rid
         self.hit_markers.pop(rid, None)
-        self._cancel_prefetch(request)
+        self._cancel_prefetch(request, reason="released")
         # A queued load targets slots the request owns and is about to free.
         # A started one is finished by finish_loads before anything is freed.
         if rid in self.inflight_load_rids and self.cache_linker.cancel_queued_load(rid):
@@ -907,3 +1128,5 @@ class UnifiedCacheLinkerWrapper:
     def close(self) -> None:
         self.cache_linker.close()
         self._clear_state()
+        self.cache.tree_core.enable_external_cache_linker = False
+        self.cache.write_through_threshold = self.saved_write_through_threshold

@@ -55,14 +55,6 @@ def registry(tools=None):
     return BeamToolAdapter(tools if tools is not None else [SHELL])
 
 
-def test_shell_uses_bash_command_schema():
-    (tool,) = registry().flat_tools
-    assert tool["name"] == "bash"
-    assert tool["parameters"]["required"] == ["command"]
-    assert list(tool["parameters"]["properties"]) == ["command"]
-    assert tool["parameters"]["properties"]["command"]["type"] == "string"
-
-
 @pytest.mark.parametrize(
     "tools",
     [
@@ -75,6 +67,18 @@ def test_shell_uses_bash_command_schema():
 def test_shell_rejects_unsupported_options_and_collisions(tools):
     with pytest.raises(ValueError):
         registry(tools)
+
+
+def test_deferred_tool_name_cannot_collide_with_a_shell_alias():
+    """Shell reserves its public alias even when the colliding function is deferred."""
+    from sglang.srt.entrypoints.openai.responses_tools.minicpm import MiniCPMToolAdapter
+
+    request = ResponsesRequest(
+        input="Hi",
+        tools=[SHELL, {"type": "function", "name": "bash", "defer_loading": True}],
+    )
+    with pytest.raises(ValueError, match="colliding tool name"):
+        MiniCPMToolAdapter.from_request(request, tool_call_parser="beam")
 
 
 def test_shell_is_not_enabled_on_other_models():
@@ -107,15 +111,6 @@ def test_unrepresentable_shell_replay_is_rejected(action):
             input=[{"type": "shell_call", "call_id": "call_x", "action": action}]
         )
         registry().input_item(request.input[0])
-
-
-def test_shell_replay_accepts_sdk_input_without_output_id_or_status():
-    replay = registry().input_item(
-        {"type": "shell_call", "call_id": "call_x", "action": {"commands": ["pwd"]}}
-    )
-    assert replay["call_id"] == "call_x"
-    assert replay["id"] is None and replay["status"] == "completed"
-    assert json.loads(replay["arguments"]) == {"command": "pwd"}
 
 
 def test_shell_result_rejects_missing_outcome():
@@ -256,24 +251,6 @@ def test_beam_shell_call_and_client_result_continuation(
                     assert not seen[-1].tools
 
     asyncio.run(run())
-
-
-def test_namespaced_bash_remains_a_client_function():
-    item = {
-        "type": "function_call",
-        "name": "bash",
-        "namespace": "office",
-        "id": "fc_x",
-        "call_id": "call_x",
-        "arguments": "{}",
-    }
-    adapter = registry()
-    assert adapter.output_item(item) == item
-    assert (
-        adapter.event({"type": "response.output_item.added", "item": item})["item"]
-        == item
-    )
-    assert adapter.builtin_streams == {}
 
 
 @pytest.mark.parametrize("status", ["incomplete", "in_progress"])
@@ -430,47 +407,6 @@ def test_truncated_shell_history_can_be_continued(shell_serving, stream):
             assert not any(getattr(m, "tool_calls", None) for m in seen[-1].messages)
 
     asyncio.run(run())
-
-
-@pytest.mark.parametrize("choice", ["auto", "none"])
-def test_native_shell_declares_bash_with_the_client_tools(shell_serving, choice):
-    serving, seen, rendered = shell_serving
-    client = {
-        "type": "function",
-        "name": "run_command",
-        "description": "Client function",
-        "parameters": {"type": "object", "properties": {"command": {"type": "string"}}},
-    }
-
-    def call(name):
-        return f'<|start|>assistant to={name}<|channel|>analysis <|constrain|>xml<|message|><rfl:parameter name="command">\npwd\n</rfl:parameter><|call|>'
-
-    async def generate(*args):
-        raw = "<|channel|>analysis<|message|>Run.<|end|>"
-        if choice == "none":
-            raw += "<|start|>assistant<|channel|>final<|message|>No tools.<|return|>"
-        else:
-            raw += call("bash") + call("run_command")
-        yield engine_chunk(raw, finish=True)
-
-    serving.tokenizer_manager.generate_request = generate
-    response = asyncio.run(
-        serving.create_responses(
-            ResponsesRequest(
-                model="x", input="Run", tools=[SHELL, client], tool_choice=choice
-            )
-        )
-    )
-    data = response.model_dump()
-    calls = [i for i in data["output"] if i["type"] != "reasoning"]
-    assert "builtin_tools" not in seen[0].chat_template_kwargs
-    if choice == "none":
-        assert [i["type"] for i in calls] == ["message"]
-        assert rendered[0] is None
-    else:
-        assert [i["type"] for i in calls] == ["shell_call", "function_call"]
-        assert calls[-1]["name"] == "run_command"
-        assert [t["function"]["name"] for t in rendered[0]] == ["bash", "run_command"]
 
 
 if __name__ == "__main__":

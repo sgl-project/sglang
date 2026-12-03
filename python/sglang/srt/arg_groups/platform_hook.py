@@ -48,6 +48,62 @@ def handle_npu_backends(server_args: Any):
         set_default_server_args(server_args)
 
 
+def handle_mlu_backends(server_args: Any):
+    """Resolve backend-independent MLU runtime defaults."""
+    cfg = resolving_view(server_args)
+    if cfg.device != "mlu":
+        return
+    if cfg.quantization is not None:
+        raise NotImplementedError(
+            "MLU inference currently requires unquantized weights."
+        )
+    if cfg.speculative_algorithm is not None:
+        raise NotImplementedError("MLU speculative decoding is not supported yet.")
+    if cfg.sampling_backend not in (None, "pytorch"):
+        raise ValueError("MLU inference requires the pytorch sampling backend.")
+    if cfg.sampling_backend is None:
+        declare_resolution(
+            server_args, "handle_mlu_backends", sampling_backend="pytorch"
+        )
+    if cfg.page_size is None:
+        declare_resolution(server_args, "handle_mlu_backends", page_size=16)
+    # MLU does not support CustomAllReduce.
+    declare_resolution(
+        server_args, "handle_mlu_backends", disable_custom_all_reduce=True
+    )
+
+
+def handle_mlu_attention_backend_compatibility(server_args: Any):
+    """Validate MLU cache layouts after model and attention defaults resolve."""
+    cfg = resolving_view(server_args)
+    if cfg.device != "mlu":
+        return
+    for field in (
+        "attention_backend",
+        "prefill_attention_backend",
+        "decode_attention_backend",
+    ):
+        if getattr(cfg, field) not in (None, "mlu", "triton"):
+            raise ValueError(f"MLU inference requires {field}='mlu' or 'triton'.")
+    prefill_backend, decode_backend = attention_backends_of(cfg)
+    if prefill_backend != decode_backend:
+        raise ValueError(
+            "MLU prefill and decode share a KV cache memory pool. "
+            "Use the same attention backend to ensure compatible layouts."
+        )
+    use_hnd = prefill_backend == "mlu"
+    if (
+        envs.SGLANG_USE_HND_KVCACHE.is_set()
+        and envs.SGLANG_USE_HND_KVCACHE.get() != use_hnd
+    ):
+        # MLA uses token-linear storage independently of the MHA layout.
+        if not use_mla_backend(server_args):
+            raise ValueError(
+                f"MLU MHA attention backend {prefill_backend!r} "
+                f"requires SGLANG_USE_HND_KVCACHE={int(use_hnd)}."
+            )
+
+
 def handle_mps_backends(server_args: Any):
     cfg = resolving_view(server_args)
     if cfg.device == "mps":
@@ -198,12 +254,57 @@ def handle_xpu_backends(server_args: Any):
             )
 
 
+def _disable_sail_unsupported_mhc_paths() -> None:
+    """Pin the MHC pre-norm engines SAIL does not implement off.
+
+    The DeepGEMM TF32 pre-norm GEMM and the FlashInfer MHC pre-norm are
+    NVIDIA kernels; SAIL serves the pre-norm from its own MHC ops. The model
+    reads both switches directly, so they are forced here instead of being
+    re-checked at every dispatch site. Only an explicit opt-in is worth a
+    warning -- the DeepGEMM one defaults to on, and that default is not a
+    choice anybody made.
+    """
+    for name, var in (
+        ("SGLANG_OPT_DEEPGEMM_HC_PRENORM", envs.SGLANG_OPT_DEEPGEMM_HC_PRENORM),
+        ("SGLANG_OPT_USE_FLASHINFER_MHC", envs.SGLANG_OPT_USE_FLASHINFER_MHC),
+    ):
+        if var.get():
+            if var.is_set():
+                logger.warning("%s is not supported on SAIL; disabling it.", name)
+            var.set(False)
+
+
 def handle_sail_backends(server_args: Any):
     if not get_platform().is_sail:
         return
     from sglang.srt.configs.model_config import is_deepseek_dsa
 
+    _disable_sail_unsupported_mhc_paths()
+
+    if not envs.SGLANG_SAIL_DEEPGEMM_DENSE.is_set():
+        envs.SGLANG_SAIL_DEEPGEMM_DENSE.set(True)
+    if not envs.SGLANG_SAIL_DEEPGEMM_MOE.is_set():
+        envs.SGLANG_SAIL_DEEPGEMM_MOE.set(True)
+
     cfg = resolving_view(server_args)
+    if cfg.moe_a2a_backend == "megamoe":
+        raise ValueError(
+            "SAIL does not support MegaMoE; please use --moe-a2a-backend none."
+        )
+    valu_enabled = envs.SGLANG_SAIL_DEEPGEMM_MXFP4_W4A16.get()
+    mma_enabled = envs.SGLANG_SAIL_DEEPGEMM_MXFP4_W4A16_MMA.get()
+    # The flags are not published yet, so hand the guard the values being
+    # resolved. Its hardware half stays with the quant method: probing the device
+    # or the DeepGEMM build here would fail before the model is even built.
+    from sglang.srt.hardware_backend.sail.quantization.mxfp4 import validate_w4a16_modes
+
+    validate_w4a16_modes(
+        valu_enabled,
+        mma_enabled,
+        runner_backend=cfg.moe_runner_backend,
+        a2a_backend=cfg.moe_a2a_backend,
+        check_hardware=False,
+    )
     # A captured prefill graph pins MLA to the absorbed path, which hands the
     # backend a non-None q_v; the SAIL FA3 interface rejects that argument, so
     # MLA prefill must stay eager on SAIL. DSA models keep their own policy.
