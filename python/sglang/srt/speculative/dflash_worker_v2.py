@@ -45,6 +45,7 @@ from sglang.srt.mem_cache.memory_pool import (
     KVWriteLoc,
     layer_window_locs,
 )
+from sglang.srt.mem_cache.swa_memory_pool import SWAKVPool
 from sglang.srt.model_executor.cuda_graph_config import Backend
 from sglang.srt.model_executor.forward_batch_info import (
     ForwardBatch,
@@ -85,6 +86,10 @@ from sglang.srt.speculative.dflash_draft_ring import (
     DFlashDraftKVRing,
     draft_kv_ring_is_paged,
     draft_kv_ring_rows_per_req_from_config,
+)
+from sglang.srt.speculative.dflash_draft_window import (
+    check_draft_window_backend,
+    is_draft_window_pool,
 )
 from sglang.srt.speculative.dflash_info import DFlashVerifyInput
 from sglang.srt.speculative.dflash_info_v2 import DFlashDraftInputV2
@@ -844,6 +849,25 @@ class DFlashWorkerV2(BaseSpecWorker):
             logger.info("DFLASH aux graph runs on a side stream beside the draft prep")
         self._init_verify_planner()
 
+    @property
+    def draft_window_reaches(self) -> dict[str, int]:
+        # A window-geometry draft pool reads its window back from the block's first query row.
+        if not self._hosts_draft:
+            return {}
+        runner = self.draft_model_runner
+        pool = runner.token_to_kv_pool
+        if not isinstance(pool, SWAKVPool):
+            return {}
+        router = pool.layer_router
+        if not router.routes_to(IdSpaceKind.SLIDING_WINDOW):
+            return {}
+        return {
+            router.storage_name(IdSpaceKind.SLIDING_WINDOW): (
+                get_dflash_attention_sliding_window_size(runner.model_config.hf_config)
+                + int(self.block_size)
+            )
+        }
+
     def _init_verify_planner(self) -> None:
         """Confidence-scheduled verify (SGLANG_RAGGED_VERIFY_MODE cap-accept or
         compact) on DSpark's verify planner and target-verify executor. DFLASH
@@ -1054,6 +1078,8 @@ class DFlashWorkerV2(BaseSpecWorker):
             self._draft_worker.init_attention_backends()
         if self.draft_kv_ring is not None:
             self.draft_model_runner.attn_backend.set_draft_kv_ring(self.draft_kv_ring)
+        if is_draft_window_pool(self.draft_model_runner.token_to_kv_pool):
+            check_draft_window_backend(self.draft_model_runner.attn_backend)
         self._need_mamba_verify_commit = mambaish_config(
             self.model_runner.model_config
         ) is not None and hasattr(

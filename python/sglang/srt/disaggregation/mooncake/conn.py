@@ -1280,6 +1280,17 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                 f"prefill={self.attn_tp_size}, "
                 f"decode={registration_info.dst_attn_tp_size}"
             )
+        if (
+            StateType.SWA in state_types
+            and self.kv_args.draft_kv_window
+            and registration_info.dst_attn_tp_size != self.attn_tp_size
+        ):
+            # Head slicing follows the target's head count, not the draft's.
+            return False, (
+                "A DFLASH draft window in the target's SWA slots needs the same "
+                f"attention TP size: prefill={self.attn_tp_size}, "
+                f"decode={registration_info.dst_attn_tp_size}"
+            )
         fully_checked = True
         for i, st in enumerate(state_types):
             if not self._is_generic_kvcache_state_type(st):

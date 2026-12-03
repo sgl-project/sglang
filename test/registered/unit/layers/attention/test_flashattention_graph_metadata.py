@@ -12,9 +12,11 @@ from sglang.srt.layers.attention import flashattention_backend as flashattention
 from sglang.srt.layers.attention.flashattention_backend import FlashAttentionBackend
 from sglang.srt.mem_cache.kv.alloc.id_space import IdSpace, IdSpaceKind
 from sglang.srt.mem_cache.kv.alloc.runner_ids import RunnerIds
+from sglang.srt.mem_cache.swa_memory_pool import SWAKVPool
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch
 from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.model_executor.model_runner import ModelRunner
+from sglang.srt.speculative.dflash_draft_window import check_draft_window_backend
 from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
 from sglang.test.ci.ci_register import register_amd_ci, register_cuda_ci
 from sglang.test.test_utils import CustomTestCase
@@ -82,7 +84,13 @@ class TestFlashAttentionDraftWidth(CustomTestCase):
     """
 
     def _make_backend(
-        self, *, algorithm, is_draft_worker, sample_from_anchor, fa_impl_ver
+        self,
+        *,
+        algorithm,
+        is_draft_worker,
+        sample_from_anchor,
+        fa_impl_ver,
+        token_to_kv_pool=None,
     ):
         spec = SimpleNamespace(
             speculative_algorithm=algorithm.name,
@@ -94,6 +102,8 @@ class TestFlashAttentionDraftWidth(CustomTestCase):
             is_draft_worker=is_draft_worker,
             sample_from_anchor=sample_from_anchor,
         )
+        if token_to_kv_pool is not None:
+            runner.token_to_kv_pool = token_to_kv_pool
         parallel = SimpleNamespace(
             attn_cp_size=1,
             attn_tp_size=1,
@@ -198,6 +208,46 @@ class TestFlashAttentionDraftWidth(CustomTestCase):
                             actual_query_token_count,
                             "cu_seqlens_q must cover every flattened draft query row",
                         )
+
+
+class TestDraftWindowBackendCheck(CustomTestCase):
+    _make_backend = TestFlashAttentionDraftWidth._make_backend
+
+    def test_only_a_backend_reading_the_swa_page_table_passes(self):
+        """A DFLASH draft in the target's SWA slots must be read through the
+        sliding-window page table; a backend reading its rows by full-token id
+        would read other tokens' KV, so the worker refuses it at startup."""
+        window_pool = SWAKVPool(
+            size=64,
+            size_swa=16,
+            page_size=1,
+            dtype=torch.float16,
+            head_num=1,
+            head_dim=8,
+            swa_attention_layer_ids=[0, 1],
+            full_attention_layer_ids=[],
+            device="cpu",
+            v_head_dim=8,
+        )
+        draft = dict(
+            algorithm=SpeculativeAlgorithm.DFLASH,
+            is_draft_worker=True,
+            sample_from_anchor=False,
+        )
+        for fa_impl_ver in (3, 4):
+            with self.subTest(fa_impl_ver=fa_impl_ver):
+                check_draft_window_backend(
+                    self._make_backend(
+                        **draft,
+                        fa_impl_ver=fa_impl_ver,
+                        token_to_kv_pool=window_pool,
+                    )
+                )
+                full_token_reader = self._make_backend(**draft, fa_impl_ver=fa_impl_ver)
+                with self.assertRaisesRegex(RuntimeError, "sliding-window page"):
+                    check_draft_window_backend(full_token_reader)
+        with self.assertRaisesRegex(RuntimeError, "sliding-window page"):
+            check_draft_window_backend(SimpleNamespace())
 
 
 class TestFlashAttentionGraphMetadata(CustomTestCase):
