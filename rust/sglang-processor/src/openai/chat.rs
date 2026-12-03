@@ -13,9 +13,6 @@ use sglang_api_types::api::v1::{
     token_ids_or_list,
 };
 
-use super::kimi_k3_tag::{
-    ForcedChoice, auto_tool_call_tag, forced_tool_call_tag, none_tool_call_tag,
-};
 use super::kimi_k3_wire::{self, KimiK3Wire};
 use super::request::{
     OneOrList, ResponseFormat, StreamOptions, custom_labels, default_model, format_json_schema,
@@ -26,12 +23,13 @@ use super::wire::{
     logprobs_length, now, status_abort, unary_reply, unary_response,
 };
 use super::{OpenAiHeaders, OpenAiSettings, OpenAiTokenizer, Unsupported};
-use crate::py::{pydantic_bool, python_json};
 use crate::think::{ReasoningDefault, ReasoningOptions, ThinkConfig, ThinkDetector, think_config};
 use crate::tool_call::{ToolCallItem, ToolDetector, tool_call_id, tool_detector};
+use tools::{ToolChoice, request_tools, tool_call_constraint};
 
 #[cfg(feature = "render")]
 mod deepseek;
+mod tools;
 /// Without `render` there is no recipe: requests whose output it would parse
 /// fall back.
 #[cfg(not(feature = "render"))]
@@ -198,6 +196,12 @@ impl ChatModel {
 
     fn is_kimi_k3(&self) -> bool {
         self.chat_encoding_spec.as_deref() == Some("kimi_k3")
+    }
+
+    /// The encoding adapter's `renders_response_format`: K3's states the
+    /// request's `response_format` in the prompt.
+    fn renders_response_format(&self) -> bool {
+        self.is_kimi_k3()
     }
 
     /// Match Python chat's detokenization for models whose parsers need special tokens.
@@ -571,13 +575,30 @@ pub fn lower_chat(
         _ => None,
     };
 
+    let tool_call = match (&tools, tool_call_parser, &tool_definitions) {
+        (Some(choice), Some(tool_parser), Some(definitions)) => tool_call_constraint(
+            tool_parser,
+            choice,
+            definitions,
+            request.parallel_tool_calls,
+            // `strip_structural_tag_excludes`: the reasoning parser owns its think tokens.
+            &parser
+                .map(|config| config.think_tokens())
+                .unwrap_or_default(),
+            model.is_kimi_k3(),
+        )?,
+        _ => None,
+    };
+    if let Some(tool_call) = &tool_call {
+        request.response_format = request.response_format.take().filter(|format| {
+            !tool_call.drops_response_format(format, model.renders_response_format())
+        });
+    }
+
     let mut lowered = generate_body(
         &request, &kwargs, model, prompt_ids, thinking, headers, settings,
     )?;
     lowered.custom_labels = labels;
-    // `get_structure_constraint`: K3's tool parser constrains tool calls by its
-    // structural tag, unless the request is already constrained; Python tests
-    // the constraints by truthiness, so empty strings are unset.
     let Some(sampling_params_or_list::Value::One(sampling)) = lowered
         .sampling_params
         .as_mut()
@@ -585,43 +606,9 @@ pub fn lower_chat(
     else {
         unreachable!("one sampling configuration")
     };
-    let constrained = [&sampling.regex, &sampling.ebnf, &sampling.json_schema]
-        .iter()
-        .any(|value| value.as_deref().is_some_and(|v| !v.is_empty()));
-    let forced = tools.as_ref().and_then(ToolChoice::forced);
-    if let (Some(forced), Some((tool_parser, _)), Some(definitions)) =
-        (forced, &tool_parsing, &tool_definitions)
-        && tool_parser == "kimi_k3"
-    {
-        // `to_sampling_params` refuses a forced call under another output
-        // constraint, except a JSON `response_format` a renderer states in the
-        // prompt, which it drops; the engine's layer serves both.
-        if constrained {
-            return Err(Unsupported("tool_choice"));
-        }
-        let tag = forced_tool_call_tag(definitions, forced, request.parallel_tool_calls)
-            .ok_or(Unsupported("invalid_request"))?;
-        sampling.structural_tag = Some(python_json(&tag, true));
-    } else if let (Some((tool_parser, _)), Some(definitions)) = (&tool_parsing, &tool_definitions)
-        && tool_parser == "kimi_k3"
-        && !constrained
-    {
-        // `strip_structural_tag_excludes`: the reasoning parser owns the think tokens.
-        let strip = parser
-            .map(|config| config.think_tokens())
-            .unwrap_or_default();
-        let strip: Vec<&str> = strip.into_iter().filter(|t| !t.is_empty()).collect();
-        if let Some(tag) = auto_tool_call_tag(definitions, request.parallel_tool_calls, &strip)? {
-            sampling.structural_tag = Some(python_json(&tag, true));
-        }
-    } else if tools == Some(ToolChoice::None)
-        && tool_call_parser == Some("kimi_k3")
-        && model.is_kimi_k3()
-        && !constrained
-    {
-        // `_process_messages`: the K3 prompt still lists the tools, so the
-        // output is held to a nonempty response with no tools section.
-        sampling.structural_tag = Some(python_json(&none_tool_call_tag(), true));
+    if let Some(tool_call) = &tool_call {
+        sampling.structural_tag =
+            tool_call.structural_tag([&sampling.regex, &sampling.ebnf, &sampling.json_schema])?;
     }
     if let Some(stop) = tool_call_stop {
         let mut stops = match sampling.stop.take().and_then(|s| s.value) {
@@ -677,174 +664,6 @@ pub fn lower_chat(
         interruption: None,
     };
     Ok((lowered, responder))
-}
-
-/// A request's `tool_choice`, among the values the lowered path serves.
-#[derive(Debug, Clone, PartialEq, Eq)]
-enum ToolChoice {
-    Auto,
-    None,
-    Required,
-    /// `{"type": "function", "function": {"name": ...}}`.
-    Named(String),
-}
-
-impl ToolChoice {
-    /// The choice as Pydantic reads it; `None` for a value it types otherwise
-    /// or rejects, which the engine's OpenAI layer answers.
-    fn parse(raw: &Map<String, Value>) -> Option<Self> {
-        match raw.get("tool_choice") {
-            None | Some(Value::Null) => Some(Self::Auto),
-            Some(Value::String(choice)) => match choice.as_str() {
-                "auto" => Some(Self::Auto),
-                "none" => Some(Self::None),
-                "required" => Some(Self::Required),
-                _ => None,
-            },
-            Some(Value::Object(choice)) if choice.get("type").is_none_or(|t| t == "function") => {
-                let name = choice.get("function")?.get("name")?.as_str()?;
-                Some(Self::Named(name.to_owned()))
-            }
-            Some(_) => None,
-        }
-    }
-
-    /// `"required"` or a named tool: the output must call a tool.
-    fn forced(&self) -> Option<ForcedChoice<'_>> {
-        match self {
-            Self::Required => Some(ForcedChoice::Required),
-            Self::Named(name) => Some(ForcedChoice::Named(name)),
-            Self::Auto | Self::None => None,
-        }
-    }
-}
-
-/// The `tool_choice` of a request that declares tools, or `None` without any.
-/// `ToolChoice::None` turns the tools off for parsing and the prompt, but K3
-/// still constrains its output.
-///
-/// `auto` over non-strict tools adds no constraint beyond the tool parser's.
-/// A choice that forces a call is served only with `forced_tag`, for a tool
-/// parser whose structural tag for it this layer builds; for the others it
-/// depends on the engine's own grammars.
-fn request_tools(
-    raw: &Map<String, Value>,
-    forced_tag: bool,
-) -> Result<Option<ToolChoice>, Unsupported> {
-    let choice = ToolChoice::parse(raw)
-        .filter(|choice| forced_tag || choice.forced().is_none())
-        .ok_or(Unsupported("tool_choice"))?;
-    let tools = match raw.get("tools") {
-        // `_validate_request`: a forced choice needs a tool to call.
-        None | Some(Value::Null) if choice.forced().is_some() => {
-            return Err(Unsupported("invalid_request"));
-        }
-        None | Some(Value::Null) => return Ok(None),
-        Some(Value::Array(tools)) => tools,
-        Some(_) => return Err(Unsupported("invalid_request")),
-    };
-    let mut names = Vec::with_capacity(tools.len());
-    for tool in tools {
-        let function = &tool["function"];
-        let well_formed = tool.get("type").is_none_or(Value::is_string)
-            // A deferred tool lowers: every renderer dumps the flag as
-            // `Tool._propagate_defer_loading` leaves it, and the templates that
-            // read it (GLM-5.3's) hide the tool as Python's do. A value pydantic
-            // would refuse goes to the engine for its 400.
-            && is_pydantic_flag(tool.get("defer_loading"))
-            && is_pydantic_flag(function.get("defer_loading"))
-            && function.get("strict").is_none_or(|s| s == false)
-            && function
-                .get("description")
-                .is_none_or(|d| d.is_string() || d.is_null())
-            && (function["parameters"].is_null() || schema_is_standard(&function["parameters"]));
-        let (true, Some(name)) = (well_formed, function["name"].as_str()) else {
-            return Err(Unsupported("tool_definition"));
-        };
-        names.push(name);
-    }
-    // `_validate_request`: a forced choice needs a tool to call, and a named
-    // one a tool of its name.
-    match choice.forced() {
-        Some(_) if tools.is_empty() => return Err(Unsupported("invalid_request")),
-        Some(ForcedChoice::Named(name)) if !names.contains(&name) => {
-            return Err(Unsupported("invalid_request"));
-        }
-        _ => {}
-    }
-    Ok((!tools.is_empty()).then_some(choice))
-}
-
-const SCHEMA_TYPES: &[&str] = &[
-    "string", "number", "integer", "boolean", "object", "array", "null",
-];
-
-/// Whether `value` is an unset `Optional[bool]` or one pydantic's lax `bool`
-/// accepts.
-fn is_pydantic_flag(value: Option<&Value>) -> bool {
-    value.is_none_or(|value| value.is_null() || pydantic_bool(value).is_ok())
-}
-
-/// A schema `normalize_json_schema_types` leaves as is and `check_schema`
-/// accepts, judged on the keywords tool schemas use.
-fn schema_is_standard(schema: &Value) -> bool {
-    let Value::Object(map) = schema else {
-        return schema.is_boolean();
-    };
-    let schemas = |v: &Value| {
-        v.as_object()
-            .is_some_and(|m| m.values().all(schema_is_standard))
-    };
-    let schema_list = |v: &Value| {
-        v.as_array()
-            .is_some_and(|l| !l.is_empty() && l.iter().all(schema_is_standard))
-    };
-    let unique_strings = |v: &Value, allowed: Option<&[&str]>| {
-        v.as_array().is_some_and(|l| {
-            let set: std::collections::HashSet<_> = l.iter().filter_map(Value::as_str).collect();
-            set.len() == l.len() && allowed.is_none_or(|a| set.iter().all(|t| a.contains(t)))
-        })
-    };
-    let strings = |v: &Value| v.as_array().is_some_and(|l| l.iter().all(Value::is_string));
-    map.iter().all(|(key, value)| match key.as_str() {
-        "type" => match value {
-            Value::String(t) => SCHEMA_TYPES.contains(&t.as_str()),
-            types => {
-                !types.as_array().is_some_and(Vec::is_empty)
-                    && unique_strings(types, Some(SCHEMA_TYPES))
-            }
-        },
-        "properties" | "$defs" | "definitions" => schemas(value),
-        "items" | "additionalProperties" | "not" | "contains" | "contentSchema" => {
-            schema_is_standard(value)
-        }
-        "anyOf" | "oneOf" | "allOf" | "prefixItems" => schema_list(value),
-        "required" => unique_strings(value, None),
-        "enum" | "examples" => value.is_array(),
-        "description" | "title" | "format" | "$ref" | "$comment" | "$schema" | "$id"
-        | "$anchor" | "$dynamicRef" | "$dynamicAnchor" | "contentEncoding" | "contentMediaType" => {
-            value.is_string()
-        }
-        "minimum" | "maximum" | "exclusiveMinimum" | "exclusiveMaximum" => value.is_number(),
-        "multipleOf" => value.as_f64().is_some_and(|m| m > 0.0),
-        "minLength" | "maxLength" | "minItems" | "maxItems" | "minProperties" | "maxProperties"
-        | "minContains" | "maxContains" => value.is_u64(),
-        "uniqueItems" | "readOnly" | "writeOnly" | "deprecated" => value.is_boolean(),
-        "dependentRequired" => value.as_object().is_some_and(|m| m.values().all(strings)),
-        // Python `re` and Rust `regex` accept different patterns; normalization
-        // also walks the remaining keywords, which tool schemas rarely use.
-        "pattern"
-        | "patternProperties"
-        | "dependentSchemas"
-        | "dependencies"
-        | "if"
-        | "then"
-        | "else"
-        | "propertyNames"
-        | "unevaluatedItems"
-        | "unevaluatedProperties" => false,
-        _ => true,
-    })
 }
 
 fn truthy(value: &Value) -> bool {
@@ -1086,7 +905,10 @@ fn generate_body(
             1.0,
         )?),
         regex: request.regex.clone(),
-        json_schema: format_json_schema(request.response_format.as_ref(), model.is_kimi_k3())?,
+        json_schema: format_json_schema(
+            request.response_format.as_ref(),
+            model.renders_response_format(),
+        )?,
         ebnf: request.ebnf.clone(),
         n: Some(request.n),
         no_stop_trim: Some(request.no_stop_trim),
@@ -1790,47 +1612,6 @@ impl ChatResponder {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    /// Claude Code's deferred tools (`defer_loading: true`, on the tool as the
-    /// Anthropic conversion puts it or on the function) lower with the rest,
-    /// so a request that declares one still takes the token path; a flag
-    /// pydantic refuses goes to the engine.
-    #[test]
-    fn deferred_tools_lower() {
-        let with = |tool: Value| {
-            let raw = json!({"tools": [
-                {"type": "function", "function": {"name": "Read", "parameters": {"type": "object"}}},
-                tool,
-            ]});
-            request_tools(raw.as_object().unwrap(), true)
-        };
-        let placeholder = |defer: Value| {
-            json!({"type": "function", "defer_loading": defer, "function": {
-                "name": "DeferredToolPlaceholder",
-                "description": "Reserved placeholder that keeps deferred tool loading active; never call this tool.",
-                "parameters": {"type": "object", "properties": {}}}})
-        };
-        let auto = Ok(Some(ToolChoice::Auto));
-        for defer in [
-            json!(true),
-            json!(false),
-            json!(null),
-            json!(1),
-            json!("no"),
-        ] {
-            assert_eq!(with(placeholder(defer.clone())), auto, "{defer}");
-        }
-        let on_function = json!({"type": "function", "function": {
-            "name": "DeferredToolPlaceholder", "defer_loading": true, "parameters": {"type": "object"}}});
-        assert_eq!(with(on_function), auto);
-        for defer in [json!(2), json!("maybe"), json!([true]), json!({})] {
-            assert_eq!(
-                with(placeholder(defer.clone())),
-                Err(Unsupported("tool_definition")),
-                "{defer}"
-            );
-        }
-    }
 
     /// `parallel_tool_calls` is read as pydantic's lax `bool`: a false word
     /// or 0 limits K3's tags to one call as `false` does, a true one keeps
