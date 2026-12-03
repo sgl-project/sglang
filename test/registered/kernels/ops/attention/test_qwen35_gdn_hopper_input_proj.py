@@ -64,6 +64,7 @@ def _model():
 
 @pytest.fixture
 def model(monkeypatch):
+    monkeypatch.setenv("SGLANG_QWEN35_PACKED_IN_PROJ", "1")
     monkeypatch.setattr(
         qwen3_5, "get_lora", lambda: SimpleNamespace(enable_lora=False, lora_paths=None)
     )
@@ -72,6 +73,19 @@ def model(monkeypatch):
     monkeypatch.setattr(qwen3_5, "get_is_capture_mode", lambda: False)
     torch.manual_seed(42)
     return _model()
+
+
+def test_cuda_default_keeps_the_original_projection_path(model, monkeypatch):
+    wrapper, gdn = model
+    monkeypatch.delenv("SGLANG_QWEN35_PACKED_IN_PROJ", raising=False)
+    pointers = (gdn.in_proj_qkvz.weight.data_ptr(), gdn.in_proj_ba.weight.data_ptr())
+    wrapper.prepare_before_cuda_graph_capture(None)
+    assert gdn._fused_in_proj_weight is None
+    assert gdn._fused_in_proj_min_tokens == 0
+    assert pointers == (
+        gdn.in_proj_qkvz.weight.data_ptr(),
+        gdn.in_proj_ba.weight.data_ptr(),
+    )
 
 
 def test_dense_wrapper_prepares_aliased_weights_before_capture(model):

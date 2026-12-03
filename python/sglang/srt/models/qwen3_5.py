@@ -1883,10 +1883,11 @@ class Qwen3_5ForCausalLM(nn.Module):
         return self.embed_tokens
 
     def prepare_before_cuda_graph_capture(self, model_runner) -> None:
-        # On Hopper the 27B BF16 projections benefit from packing in prefill;
-        # small decode batches keep the concurrent separate GEMMs.
+        # Hopper packing is opt-in: its prefill gain depends on the workload.
+        # Small decode batches keep the concurrent separate GEMMs.
         cuda_27b = (
             _is_cuda
+            and get_bool_env_var("SGLANG_QWEN35_PACKED_IN_PROJ", "False")
             and self.config.model_type == "qwen3_5_text"
             and self.config.hidden_size == 5120
             and self.config.linear_num_key_heads == 16
