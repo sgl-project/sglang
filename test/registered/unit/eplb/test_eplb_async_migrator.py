@@ -11,7 +11,7 @@ import torch
 import torch.distributed
 import torch.multiprocessing as mp
 
-from sglang.srt.eplb.eplb_async_migrator import plan_layer_pull
+from sglang.srt.eplb.eplb_async_migrator import expert_balancedness, plan_layer_pull
 from sglang.test.test_utils import CustomTestCase, find_available_port
 
 _WORLD_SIZE = 2
@@ -106,6 +106,7 @@ def _run_rank(rank, master_port, shared, writer):
                     moe_ep_rank=None,
                 ),
                 logical_to_rank_dispatch_physical_map=None,
+                physical_capacity=new_physical_to_logical_map.shape[-1],
             )
 
             transport = _SharedMemoryTransport(
@@ -128,8 +129,9 @@ def _run_rank(rank, master_port, shared, writer):
                 time.sleep(0.005)
             migrator.build_metadata(job)
 
+            assert job.changed_layer_ids == job.layer_ids, job.changed_layer_ids
             polls_per_layer = []
-            for layer_id in job.layer_ids:
+            for layer_id in job.changed_layer_ids:
                 migrator.issue_layer(job, layer_id)
                 polls = 0
                 while not migrator.layer_ready(job, layer_id):
@@ -190,6 +192,26 @@ class TestPlanLayerPull(CustomTestCase):
         plan2 = plan_layer_pull(old, new, 2, 2, rank=2)
         self.assertEqual(plan2.reads, {0: [(0, 0)]})
         self.assertEqual(plan2.buffer2weight_copies, [(0, 0), (0, 1)])
+
+
+class TestExpertBalancedness(CustomTestCase):
+    def test_rank_load_under_placement_and_replicas(self):
+        count = torch.tensor([[6, 2, 2, 2]])
+        # Ranks hold experts {0, 1} and {2, 3}: loads 8 and 4, mean 6.
+        self.assertAlmostEqual(
+            expert_balancedness(count, torch.tensor([[0, 1, 2, 3]]), ep_size=2), 0.75
+        )
+        # Swapping experts 1 and 2 changes nothing; each rank still totals the same.
+        self.assertAlmostEqual(
+            expert_balancedness(count, torch.tensor([[0, 2, 1, 3]]), ep_size=2), 0.75
+        )
+        # Expert 0 on both ranks splits its 6 tokens: loads 3+2 and 3+2.
+        self.assertAlmostEqual(
+            expert_balancedness(
+                torch.tensor([[6, 2, 2]]), torch.tensor([[0, 1, 0, 2]]), ep_size=2
+            ),
+            1.0,
+        )
 
 
 class TestEplbAsyncMigrator(CustomTestCase):

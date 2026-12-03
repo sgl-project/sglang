@@ -251,12 +251,22 @@ class EPLBManager:
             passes += 1
 
         new_expert_location_metadata = self._async_migrator.build_metadata(job)
+        logger.info(
+            "[EPLBManager] async placement ready: balancedness %.4f -> %.4f over the "
+            "counted window, %d/%d layers change, placement %.3fs, passes=%d",
+            job.balancedness_old,
+            job.balancedness_new,
+            len(job.changed_layer_ids),
+            len(job.layer_ids),
+            job.placement_s,
+            passes,
+        )
         self._log_rebalance_layout_before_update(
             new_expert_location_metadata,
-            update_layer_ids=job.layer_ids,
+            update_layer_ids=job.changed_layer_ids,
         )
 
-        for layer_id in job.layer_ids:
+        for layer_id in job.changed_layer_ids:
             self._async_migrator.issue_layer(job, layer_id)
             while True:
                 yield
@@ -274,12 +284,16 @@ class EPLBManager:
 
             init_lplb_solvers(model_config=model_config)
 
-        self._log_rebalance_layout_after_update(update_layer_ids=job.layer_ids)
+        self._log_rebalance_layout_after_update(update_layer_ids=job.changed_layer_ids)
         logger.info(
-            "[EPLBManager] rebalance end (async) layers=%d passes=%d wall=%.3fs",
+            "[EPLBManager] rebalance end (async) layers=%d/%d passes=%d wall=%.3fs "
+            "reads total=%.3fs max layer=%.3fs",
+            len(job.changed_layer_ids),
             len(job.layer_ids),
             passes,
             time.time() - job.time_start,
+            job.read_s_total,
+            job.read_s_max,
         )
 
     def snapshot_logical_count(self):

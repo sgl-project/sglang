@@ -134,7 +134,13 @@ class MooncakeExpertTransport(ExpertTransport):
         self._remote: List[Tuple[str, Dict[int, List[Tuple[int, int]]]]] = []
 
     def _register(self, tensor: torch.Tensor) -> None:
-        assert tensor.is_contiguous()
+        if not tensor.is_contiguous():
+            raise ValueError(
+                "--eplb-async-rebalance reads each expert as one byte range, so expert "
+                f"weights must be contiguous; got shape {tuple(tensor.shape)} with "
+                f"strides {tensor.stride()} (SGLANG_OPT_DEEPGEMM_MEGA_MOE_LOCALIZE "
+                "stores experts strided)."
+            )
         ret = self._engine.engine.register_memory(
             tensor.data_ptr(), tensor.numel() * tensor.element_size()
         )
@@ -182,6 +188,27 @@ class MooncakeExpertTransport(ExpertTransport):
             )
 
 
+def expert_balancedness(
+    logical_count: torch.Tensor, physical_to_logical_map: torch.Tensor, ep_size: int
+) -> float:
+    """Mean over layers of mean / max rank load for the counted window under a
+    placement; a replicated expert's count is split evenly over its copies."""
+    num_layers, num_physical = physical_to_logical_map.shape
+    count = logical_count.reshape(-1, num_layers, logical_count.shape[-1]).sum(0)
+    count = count.to(torch.float64)
+    p2l = physical_to_logical_map.to(torch.int64)
+    copies = torch.zeros_like(count).scatter_add_(
+        1, p2l, torch.ones_like(p2l, dtype=torch.float64)
+    )
+    load = torch.gather(count, 1, p2l) / torch.gather(copies, 1, p2l)
+    rank_load = load.view(num_layers, ep_size, num_physical // ep_size).sum(-1)
+    peak = rank_load.max(-1).values
+    counted = peak > 0
+    if not bool(counted.any()):
+        return float("nan")
+    return float((rank_load.mean(-1)[counted] / peak[counted]).mean())
+
+
 class AsyncRebalanceJob(msgspec.Struct):
     layer_ids: List[int]
     old_metadata: ExpertLocationMetadata
@@ -195,9 +222,15 @@ class AsyncRebalanceJob(msgspec.Struct):
     placement_error: Optional[BaseException] = None
     placement: Optional[EplbPlacement] = None
     plans: Dict[int, LayerPullPlan] = {}
+    changed_layer_ids: List[int] = []
     new_metadata: Optional[ExpertLocationMetadata] = None
     layers_done: Dict[int, bool] = {}
     layers_installed: int = 0
+    placement_s: float = 0.0
+    balancedness_old: float = float("nan")
+    balancedness_new: float = float("nan")
+    read_s_total: float = 0.0
+    read_s_max: float = 0.0
 
 
 class AsyncExpertMigrator:
@@ -297,20 +330,36 @@ class AsyncExpertMigrator:
 
     def _run_placement(self, job: AsyncRebalanceJob):
         try:
+            time_start = time.perf_counter()
             placement = job.compute_placement(job.logical_count_host)
             if placement is None:
                 raise RuntimeError("EPLB produced no placement for this model")
             job.placement = placement
             new_map_cpu = placement.physical_to_logical_map.cpu()
+            job.placement_s = time.perf_counter() - time_start
+            job.balancedness_old = expert_balancedness(
+                job.logical_count_host,
+                job.old_metadata.physical_to_logical_map_cpu,
+                job.old_metadata.ep_size,
+            )
+            job.balancedness_new = expert_balancedness(
+                job.logical_count_host, new_map_cpu, job.old_metadata.ep_size
+            )
             world_size = torch.distributed.get_world_size(self._cpu_group)
             rank = get_parallel().tp_rank
             num_gpu_per_node = world_size // get_parallel().nnodes
             for layer_id in job.layer_ids:
+                old_map = job.old_metadata.physical_to_logical_map_cpu[
+                    layer_id
+                ].tolist()
+                new_map = new_map_cpu[layer_id].tolist()
+                # Every rank computes the same placement, so all skip the same layers.
+                if old_map == new_map:
+                    continue
+                job.changed_layer_ids.append(layer_id)
                 job.plans[layer_id] = plan_layer_pull(
-                    old_physical_to_logical_map=job.old_metadata.physical_to_logical_map_cpu[
-                        layer_id
-                    ].tolist(),
-                    new_physical_to_logical_map=new_map_cpu[layer_id].tolist(),
+                    old_physical_to_logical_map=old_map,
+                    new_physical_to_logical_map=new_map,
                     num_local_physical_experts=job.old_metadata.num_local_physical_experts,
                     num_gpu_per_node=num_gpu_per_node,
                     rank=rank,
@@ -343,10 +392,14 @@ class AsyncExpertMigrator:
             try:
                 self._install_event.synchronize()
                 plan = job.plans[layer_id]
+                time_start = time.perf_counter()
                 for src_rank, slot_pairs in plan.reads.items():
                     self._transport.read_experts(
                         src_rank, layer_id, slot_pairs, self._staging
                     )
+                elapsed = time.perf_counter() - time_start
+                job.read_s_total += elapsed
+                job.read_s_max = max(job.read_s_max, elapsed)
                 job.layers_done[layer_id] = True
             except BaseException as e:
                 self._read_error = e
