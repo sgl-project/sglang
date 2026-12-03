@@ -342,6 +342,7 @@ class QwenSparseAttnBackend(AttentionBackend):
     # Every seq_lens_cpu read here has a device fallback (one readback);
     # the graphed decode path never reads it, so opting out is safe.
     needs_cpu_seq_lens: bool = False
+    use_npu_qsa_block_path = False
     _kv_shard_pool: Optional[PageInterleaveKVPoolMixin] = None
 
     def __init__(self, runner=None) -> None:
@@ -362,6 +363,15 @@ class QwenSparseAttnBackend(AttentionBackend):
         if config is None:
             config = getattr(model_config, "hf_config", None)
         self.qsa_profile = parse_qsa_profile(config)
+        if _is_npu:
+            from sglang.srt.hardware_backend.npu.attention.qsa_config import (
+                supports_qsa_block_attention,
+            )
+
+            self.use_npu_qsa_block_path = (
+                self.qsa_profile is not None
+                and supports_qsa_block_attention(self.qsa_profile)
+            )
         req_pool = getattr(runner, "req_to_token_pool", None)
         self.compress_ratio = (
             self.qsa_profile.compress_ratio
@@ -883,6 +893,8 @@ class QwenSparseAttnBackend(AttentionBackend):
         if (
             _is_npu
             and self.qsa_profile is not None
+            # The FIA/GBSA block plan uses full-request query rows and page tables.
+            and not self.use_npu_qsa_block_path
             and forward_batch.forward_mode.is_context_parallel_extend()
             and forward_batch.attn_cp_metadata is None
             and not self.runner.is_draft_worker
@@ -925,12 +937,33 @@ class QwenSparseAttnBackend(AttentionBackend):
             prefill_sequence_lengths_cpu=prefill_sequence_lengths_cpu,
             prefill_tp_layout=prefill_tp_layout,
         )
+        if _is_npu:
+            indexer_metadata = self._prepare_npu_qsa(
+                indexer_metadata,
+                forward_batch.forward_mode,
+                forward_batch.spec_info,
+                forward_batch,
+            )
         return QwenSparseAttnMetadata(
             sequence_lengths=sequence_lengths,
             token_to_batch_idx=token_to_batch_idx,
             token_slot_table=token_slot_table,
             indexer_metadata=indexer_metadata,
             row_req_pool_indices=row_req_pool_indices,
+        )
+
+    def _prepare_npu_qsa(self, indexer_metadata, mode, spec_info, batch=None):
+        """Attach the batch data shared by NPU block selection and attention."""
+        if (
+            not self.use_npu_qsa_block_path
+            or not indexer_metadata.token_to_batch_idx.numel()
+        ):
+            return indexer_metadata
+        from sglang.srt.hardware_backend.npu.attention.qsa import NPUQSAMetadata
+
+        return msgspec.structs.replace(
+            indexer_metadata,
+            npu_qsa=NPUQSAMetadata(self, indexer_metadata, batch, mode, spec_info),
         )
 
     def init_forward_metadata(self, forward_batch):
@@ -1144,6 +1177,10 @@ class QwenSparseAttnBackend(AttentionBackend):
             graph_ring_group_locs=self._graph_ring_group_locs[:metadata_rows],
             defer_block_expansion=self._can_defer_block_expansion(forward_mode),
         )
+        if _is_npu:
+            indexer_metadata = self._prepare_npu_qsa(
+                indexer_metadata, forward_mode, spec_info
+            )
         metadata = QwenSparseAttnMetadata(
             sequence_lengths=self._graph_seq_lens[:metadata_rows],
             token_to_batch_idx=self._graph_token_to_batch[:metadata_rows],
@@ -1216,6 +1253,10 @@ class QwenSparseAttnBackend(AttentionBackend):
         self._update_qsa_cuda_graph_metadata(
             metadata.indexer_metadata, metadata.row_req_pool_indices
         )
+        if _is_npu and metadata.indexer_metadata.npu_qsa is not None:
+            # [NPU QSA block path] After the shared page table and lengths are
+            # updated, use them to refresh the NPU inputs for this replay.
+            metadata.indexer_metadata.npu_qsa.refresh_graph(metadata.indexer_metadata)
         self.forward_metadata = metadata
 
     def _can_replay_with_gpu_kernels(self, metadata, seq_lens) -> bool:
@@ -1728,6 +1769,25 @@ class QwenSparseAttnBackend(AttentionBackend):
             return self._pad_extend_output(output, num_output_rows)
         if _is_npu or not q.is_cuda:
             metadata = self._resolve_metadata(forward_batch)
+            if _is_npu and self._uses_block_indices(topk_indices):
+                plan = metadata.indexer_metadata.npu_qsa
+                if plan is not None:
+                    # [NPU QSA block path] Pass block IDs to the FIA/GBSA prefill plan.
+                    cache = self.token_to_kv_pool.layer_router.read(layer.layer_id)
+                    output = plan.attend(
+                        q, cache.key(), cache.value(), topk_indices, layer.scaling
+                    )
+                    return self._pad_extend_output(output, num_output_rows)
+                # Unlike decode, ordinary prefill has no defer_expansion option.
+                # Expanding here lets prefill accept either block IDs
+                # or token IDs from the indexer.
+                topk_indices = expand_qsa_block_indices(
+                    topk_indices,
+                    forward_batch.positions.flatten()[:num_valid_rows],
+                    metadata.indexer_metadata.get_seqlens_expanded(),
+                    self.compress_ratio,
+                    self.qsa_profile.budget,
+                )
             if layout is not None:
                 padded_rows = sum(layout.attention_splits)
                 if num_valid_rows != padded_rows:
@@ -2263,6 +2323,12 @@ class QwenSparseAttnBackend(AttentionBackend):
         k_buffer = pool.layer_router.read(layer.layer_id).key()
         v_buffer = pool.layer_router.read(layer.layer_id).value()
         metadata = self._resolve_metadata(forward_batch)
+        plan = metadata.indexer_metadata.npu_qsa
+        if _is_npu and self._uses_block_indices(topk_indices) and plan is not None:
+            # [NPU QSA block path] GBSA reads block IDs directly for decode and verify.
+            return plan.attend(
+                q, k_buffer, v_buffer, topk_indices, layer.scaling
+            ).flatten(1)
         topk_indices = self._expand_block_indices(topk_indices, metadata)
         if _is_npu or not q.is_cuda:
             slots = self._logical_to_physical(topk_indices, metadata)
