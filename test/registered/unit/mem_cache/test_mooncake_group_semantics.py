@@ -5,6 +5,7 @@ from unittest.mock import patch
 
 import torch
 
+from sglang.srt.mem_cache.hicache_key_scheme import plan_unified_kv
 from sglang.srt.mem_cache.hicache_storage import (
     HiCacheStorageConfig,
     HiCacheStorageExtraInfo,
@@ -381,32 +382,44 @@ class TestMooncakeGroupSemantics(CustomTestCase):
                         result.kv_hit_pages, expected[-1] if expected else 0
                     )
 
-    def test_kv_shard_keys_keep_heads_and_drop_cp_ownership(self):
+    def test_kv_shard_unified_keys_keep_heads_and_drop_cp_ownership(self):
         keys = {}
         for rank in range(4):
+            plan = plan_unified_kv(
+                model_id="model",
+                dtype="bfloat16",
+                page_size=1,
+                rank_replicated=False,
+                local_kv_heads=1,
+                attn_tp_rank=rank % 2,
+                attn_tp_size=2,
+                attn_cp_size=2,
+                start_layer=0,
+                end_layer=2,
+                is_final_stage=True,
+                head_group=1,
+                layer_partition=1,
+            )
             cfg = replace(
-                _make_config(tp_size=4, tp_rank=rank),
+                _make_config(model_name="model", tp_size=4, tp_rank=rank),
                 attn_cp_rank=rank // 2,
                 attn_cp_size=2,
-                key_tp_rank=rank % 2,
-                model_name="model-kvshard-page_first-atp2",
+                is_page_first_layout=False,
+                kv_sharded_store=True,
+                unified_suffixes=plan.suffixes,
+                unified_chunk_spans=[(0, 4), (4, 4)],
             )
             store, fake = _make_store(storage_config=cfg)
-            store.register_mem_pool_host(FakeHostKVCache(2))
+            store.register_mem_pool_host(FakeHostKVCache(1))
             self.assertEqual(store.batch_set_v1(["page"], torch.arange(1)), [True])
             keys[rank] = fake.batch_put_calls[-1]["keys"]
+            expected_keys = [f"model_page_{suffix}" for suffix in plan.suffixes]
+            self.assertEqual(keys[rank], expected_keys)
             self.assertEqual(store.local_rank, rank)
             self.assertEqual(fake.setup_calls[0][0][2], 1024 * 1024 // 4)
         self.assertEqual(keys[0], keys[2])
         self.assertEqual(keys[1], keys[3])
-        self.assertNotEqual(keys[0], keys[1])
-        self.assertEqual(
-            keys[1],
-            [
-                "model-kvshard-page_first-atp2_page_1_k",
-                "model-kvshard-page_first-atp2_page_1_v",
-            ],
-        )
+        self.assertTrue(set(keys[0]).isdisjoint(keys[1]))
 
     def test_dcp_shard_keys_and_replicas(self):
         base = replace(

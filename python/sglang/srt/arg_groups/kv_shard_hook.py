@@ -45,8 +45,8 @@ def register_kv_shard_transfer_backend(name: str) -> None:
     _KV_SHARD_TRANSFER_BACKENDS.add(name)
 
 
-# Built-in HiCache storage backends and their required key schemes under KV sharding.
-KV_SHARD_NATIVE_STORAGE_BACKENDS = {"file": "unified", "mooncake": "rank-suffix"}
+# Built-in HiCache storage backends that use ownership-filtered unified keys.
+KV_SHARD_NATIVE_STORAGE_BACKENDS = frozenset({"file", "mooncake"})
 _KV_SHARD_STORAGE_BACKENDS: set[str] = set(KV_SHARD_NATIVE_STORAGE_BACKENDS)
 
 
@@ -138,18 +138,17 @@ def check_kv_shard_storage(
         raise ValueError(
             f"HiCache storage backend {storage_backend!r} does not support KV sharding."
         )
-    required_key_scheme = KV_SHARD_NATIVE_STORAGE_BACKENDS.get(storage_backend)
-    if required_key_scheme is None:
+    if storage_backend not in KV_SHARD_NATIVE_STORAGE_BACKENDS:
         return
     if host_memory_mode != "cache":
         raise ValueError(
             "--enable-kv-cache-sharding requires --hicache-host-memory-mode "
             "cache with a storage backend."
         )
-    if key_scheme != required_key_scheme:
+    if key_scheme != "unified":
         raise ValueError(
             "--enable-kv-cache-sharding requires --hicache-storage-key-scheme "
-            f"{required_key_scheme} with the {storage_backend} storage backend."
+            f"unified with the {storage_backend} storage backend."
         )
 
 

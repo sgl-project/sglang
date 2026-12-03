@@ -183,7 +183,7 @@ class TestKVShardMooncakeStorage(PDDisaggregationServerBase):
         "--hicache-ratio",
         "2",
         "--hicache-mem-layout",
-        "page_first",
+        "page_unified",
         "--hicache-write-policy",
         "write_through",
         "--hicache-storage-prefetch-policy",
@@ -191,7 +191,7 @@ class TestKVShardMooncakeStorage(PDDisaggregationServerBase):
         "--hicache-storage-backend",
         "mooncake",
         "--hicache-storage-key-scheme",
-        "rank-suffix",
+        "unified",
         "--enable-metrics",
     ]
 

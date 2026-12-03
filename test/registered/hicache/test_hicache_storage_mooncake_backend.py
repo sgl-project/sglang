@@ -21,6 +21,7 @@ from sglang.srt.managers.cache_controller import (
     HiCacheController,
     storage_model_name,
 )
+from sglang.srt.mem_cache.hicache_key_scheme import normalize_dtype, plan_unified_kv
 from sglang.srt.mem_cache.hicache_storage import HiCacheStorageConfig
 from sglang.srt.mem_cache.memory_pool import MHATokenToKVPool, MLATokenToKVPool
 from sglang.srt.mem_cache.page_interleave import (
@@ -344,9 +345,11 @@ class TestKVShardMooncakeIO(CustomTestCase):
             host_cls = MLATokenToKVPoolHost
             host_kwargs = {"target_layer_num": self.layers}
         else:
-            device_pool = MHATokenToKVPool(**common, head_num=2, head_dim=64)
+            device_pool = MHATokenToKVPool(
+                **common, head_num=2, head_dim=64, kv_cache_layout="nhd"
+            )
             host_cls = MHATokenToKVPoolHost
-            host_kwargs = {}
+            host_kwargs = {"head_group_num": device_pool.head_num}
         placement = PageInterleavePlacement(
             PageShardSpec(
                 shard_rank=rank,
@@ -361,7 +364,7 @@ class TestKVShardMooncakeIO(CustomTestCase):
             2.0,
             0,
             self.page_size,
-            "page_first",
+            "page_unified",
             pin_memory=True,
             device="cpu",
             device_capacity_tokens=device_pool.size,
@@ -377,27 +380,40 @@ class TestKVShardMooncakeIO(CustomTestCase):
 
     def _store(self, host, rank, is_mla, namespace):
         # GQA tests one head shard replicated across CP. MLA tests distinct
-        # owners across plain TP. Physical ranks deliberately differ from the
-        # GQA key rank so a rank-dependent key cannot accidentally pass.
-        key_rank = rank if is_mla else 1
+        # page owners across plain TP.
+        attn_tp_rank = rank if is_mla else 1
+        attn_tp_size = self.shard_count if is_mla else 2
+        cp_rank = 0 if is_mla else rank
+        cp_size = 1 if is_mla else self.shard_count
+        model_name = storage_model_name("kv-shard-io", host, host.dtype)
+        plan = plan_unified_kv(
+            model_id=model_name,
+            dtype=normalize_dtype(host.dtype),
+            page_size=host.page_size,
+            rank_replicated=is_mla,
+            local_kv_heads=0 if is_mla else host.head_num,
+            attn_tp_rank=attn_tp_rank,
+            attn_tp_size=attn_tp_size,
+            attn_cp_size=cp_size,
+            start_layer=host.start_layer,
+            end_layer=host.end_layer,
+            is_final_stage=True,
+            head_group=1,
+            layer_partition=1,
+        )
         config = HiCacheStorageConfig(
-            tp_rank=rank if is_mla else rank * 2 + 1,
-            tp_size=self.shard_count if is_mla else self.shard_count * 2,
+            tp_rank=cp_rank * attn_tp_size + attn_tp_rank,
+            tp_size=cp_size * attn_tp_size,
             pp_rank=0,
             pp_size=1,
-            attn_cp_rank=0 if is_mla else rank,
-            attn_cp_size=1 if is_mla else self.shard_count,
+            attn_cp_rank=cp_rank,
+            attn_cp_size=cp_size,
             is_mla_model=is_mla,
             enable_storage_metrics=False,
-            is_page_first_layout=True,
-            model_name=storage_model_name(
-                "kv-shard-io",
-                host,
-                torch.bfloat16,
-                storage_format_tag=host.sharded_storage_format_tag,
-            )
-            + "-atp2",
-            key_tp_rank=key_rank,
+            is_page_first_layout=False,
+            model_name=model_name,
+            unified_suffixes=plan.suffixes,
+            unified_chunk_spans=plan.chunk_spans(host.page_unified_layout),
             kv_sharded_store=True,
             storage_writer_override=True,
             extra_config={
@@ -432,7 +448,6 @@ class TestKVShardMooncakeIO(CustomTestCase):
             self._store(host, rank, is_mla, namespace)
             for rank, host in enumerate(hosts)
         ]
-        self.assertEqual(len({host.sharded_storage_format_tag for host in hosts}), 1)
         page_count = 7
         keys = [f"page-{page}" for page in range(page_count)]
         source = hosts[0].alloc(page_count * self.page_size, start_owner=0)

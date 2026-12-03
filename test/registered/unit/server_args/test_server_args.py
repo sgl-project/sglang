@@ -5429,7 +5429,7 @@ class TestKvCacheShardingCompatibility(CustomTestCase):
             for backend, key_scheme in (
                 (None, "rank-suffix"),
                 ("file", "unified"),
-                ("mooncake", "rank-suffix"),
+                ("mooncake", "unified"),
                 ("dynamic", "rank-suffix"),
             ):
                 with self.subTest(backend=backend):
@@ -5450,39 +5450,32 @@ class TestKvCacheShardingCompatibility(CustomTestCase):
                 with self.assertRaisesRegex(ValueError, backend):
                     handle_kv_cache_sharding(args)
 
-    def test_hicache_file_storage_requires_unified_keys(self):
-        args = self._args(
-            enable_hierarchical_cache=True,
-            hicache_host_memory_mode="cache",
-            hicache_storage_backend="file",
-            hicache_storage_key_scheme="rank-suffix",
-        )
-        with self.assertRaisesRegex(ValueError, "requires .*key-scheme unified"):
-            handle_kv_cache_sharding(args)
-
-    def test_hicache_mooncake_storage_requires_rank_suffix_and_cache_mode(self):
-        for host_mode, key_scheme, error in (
-            ("cache", "unified", "requires .*key-scheme rank-suffix"),
-            ("buffer_only", "rank-suffix", "requires .*host-memory-mode cache"),
-        ):
-            with self.subTest(host_mode=host_mode, key_scheme=key_scheme):
-                args = self._args(
-                    enable_hierarchical_cache=True,
-                    hicache_host_memory_mode=host_mode,
-                    hicache_storage_backend="mooncake",
-                    hicache_storage_key_scheme=key_scheme,
-                )
-                with self.assertRaisesRegex(ValueError, error):
-                    handle_kv_cache_sharding(args)
+    def test_hicache_native_storage_requires_unified_keys_and_cache_mode(self):
+        for backend in ("file", "mooncake"):
+            for host_mode, key_scheme, error in (
+                ("cache", "rank-suffix", "requires .*key-scheme unified"),
+                ("buffer_only", "unified", "requires .*host-memory-mode cache"),
+            ):
+                with self.subTest(
+                    backend=backend, host_mode=host_mode, key_scheme=key_scheme
+                ):
+                    args = self._args(
+                        enable_hierarchical_cache=True,
+                        hicache_host_memory_mode=host_mode,
+                        hicache_storage_backend=backend,
+                        hicache_storage_key_scheme=key_scheme,
+                    )
+                    with self.assertRaisesRegex(ValueError, error):
+                        handle_kv_cache_sharding(args)
 
     def test_hicache_native_storage_rejects_dsa(self):
-        for backend, key_scheme in (("file", "unified"), ("mooncake", "rank-suffix")):
+        for backend in ("file", "mooncake"):
             with self.subTest(backend=backend):
                 args = self._args(
                     enable_hierarchical_cache=True,
                     hicache_host_memory_mode="cache",
                     hicache_storage_backend=backend,
-                    hicache_storage_key_scheme=key_scheme,
+                    hicache_storage_key_scheme="unified",
                 )
                 args._model_config.hf_config = SimpleNamespace(
                     architectures=["GlmMoeDsaForCausalLM"], index_topk=2048
