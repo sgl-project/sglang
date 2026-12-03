@@ -1360,8 +1360,8 @@ class ModelConfig:
             and self.hf_config.architectures[0] == "BailingMoeForCausalLMNextN"
             and isinstance(self.hf_config, BailingHybridConfig)
         ):
-            # The NextN draft builds one full-attention layer; a hybrid config
-            # describes that layout once this is set, before anything sizes it.
+            # The NextN draft builds one full-attention layer; set the layout
+            # before anything sizes it.
             self.hf_config.for_nextn_model = True
         if (
             is_draft_model

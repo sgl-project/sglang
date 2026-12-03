@@ -1741,9 +1741,8 @@ class ModelRunner:
     def model_context(self):
         """Select the per-model values of this runner's current model.
 
-        The one place a runner binds them. Reads ``self.model`` when entered, so
-        a replaced model brings its own values, and restores the previous values
-        on exit, including on exceptions.
+        Reads ``self.model`` when entered and restores the previous values on
+        exit, including on exceptions.
         """
         return get_model().override(shared_experts=self.model.shared_experts_config)
 
@@ -2216,7 +2215,7 @@ class ModelRunner:
         forward_batch: ForwardBatch,
         pp_proxy_tensors: Optional[PPProxyTensors],
     ) -> ModelRunnerOutput:
-        # The model's own hooks (prepare_for_forward) run inside the scope too.
+        # The model's hooks must see this model's values.
         prepare = getattr(self.model, "prepare_for_forward", None)
         if prepare is not None:
             prepare(forward_batch)
