@@ -18,6 +18,8 @@ def _rms_norm_tiled_onepass(
     EPS: tl.constexpr,
     BLOCK_SIZE_SEQ: tl.constexpr,
     BLOCK_SIZE_DIM: tl.constexpr,
+    HEADS: tl.constexpr,
+    TOKEN_STRIDE: tl.constexpr,
 ):
     seq_blk_id = tl.program_id(0)
     seq_id = seq_blk_id * BLOCK_SIZE_SEQ
@@ -27,7 +29,12 @@ def _rms_norm_tiled_onepass(
     d_offset = tl.arange(0, BLOCK_SIZE_DIM)[None, :]
     d_mask = d_offset < DIM
     y_blk = y_ptr + seq_offset * DIM + d_offset
-    x_blk = x_ptr + seq_offset * DIM + d_offset
+    if TOKEN_STRIDE == HEADS * DIM:
+        x_blk = x_ptr + seq_offset * DIM + d_offset
+    else:
+        token = seq_offset // HEADS
+        head = seq_offset % HEADS
+        x_blk = x_ptr + token * TOKEN_STRIDE + head * DIM + d_offset
     mask = s_mask & d_mask
 
     x = tl.load(x_blk, mask=mask, other=0.0).to(tl.float32)
@@ -37,30 +44,52 @@ def _rms_norm_tiled_onepass(
     tl.store(y_blk, x * rstd * w, mask=mask)
 
 
-@register_custom_op(op_name="triton_one_pass_rms_norm_cuda", out_shape="x")
+def _fake_one_pass(x, w, eps=1e-6):
+    return torch.empty_like(x, memory_format=torch.contiguous_format)
+
+
+@register_custom_op(op_name="triton_one_pass_rms_norm_cuda", fake_impl=_fake_one_pass)
 def _triton_one_pass_rms_norm_cuda(
     x: torch.Tensor, w: torch.Tensor, eps: float = 1e-6
 ) -> torch.Tensor:
     shape = x.shape
-    x = x.contiguous()
-    y = torch.empty_like(x)
-    x_view = x.reshape(-1, shape[-1])
-    y_view = y.reshape(-1, shape[-1])
-    S, D = x_view.shape
+    D = shape[-1]
+    if (
+        x.ndim == 4
+        and x.dtype == torch.bfloat16
+        and torch.version.hip is None
+        and D == 128
+        and x.numel() > 0
+        and x.stride(-1) == 1
+        and x.stride(-2) == D
+        and x.stride(1) > shape[2] * D
+        and (shape[0] == 1 or x.stride(0) == shape[1] * x.stride(1))
+        and (shape[0] * shape[1] - 1) * x.stride(1) + shape[2] * D <= 2**31
+    ):
+        # [batch, token, head, dim] with gaps only between adjacent tokens.
+        heads, token_stride = shape[2], x.stride(1)
+        S = x.numel() // D
+    else:
+        x = x.contiguous().reshape(-1, D)
+        S, D = x.shape
+        heads, token_stride = 1, D
+    y = torch.empty(shape, dtype=x.dtype, device=x.device)
 
     block_size_seq = min(16, triton.next_power_of_2(max(1, S // 512)))
     grid = (triton.cdiv(S, block_size_seq),)
 
     with torch.get_device_module().device(x.device):
         _rms_norm_tiled_onepass[grid](
-            y_view,
-            x_view,
+            y,
+            x,
             w,
             S,
             D,
             eps,
             BLOCK_SIZE_DIM=triton.next_power_of_2(D),
             BLOCK_SIZE_SEQ=block_size_seq,
+            HEADS=heads,
+            TOKEN_STRIDE=token_stride,
         )
     return y
 
