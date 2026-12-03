@@ -1803,6 +1803,11 @@ SGLang supports various environment variables that can be used to configure its 
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>Run shared-context beam attention (<code>SGLANG_ENABLE_BEAM_SHARED_CONTEXT_ATTENTION=1</code>) with the split-KV kernel, which splits each prompt across CTAs, instead of the default kernel.</td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}><code>false</code></td>
     </tr>
+    <tr>
+      <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}><code>SGLANG_ENABLE_GDN_REPLAYSSM_VERIFY_CUDA</code></td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>Run the GDN ReplaySSM target verify in a tcgen05 CUDA kernel instead of the Triton kernel. Applies on SM100 with <code>--enable-linear-replayssm-spec</code>, bf16 activations and SSM state, head dim 128, a 16-entry ring and at most 4 draft tokens. Other GPUs and layouts keep the Triton kernel. The CUDA kernel also reads the low bf16 parts of the ring, which the Triton kernel skips. Outputs match the Triton kernel to a tolerance, not bit for bit.</td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}><code>false</code></td>
+    </tr>
   </tbody>
 </table>
 
