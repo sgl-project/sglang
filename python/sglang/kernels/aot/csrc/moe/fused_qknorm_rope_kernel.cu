@@ -153,15 +153,16 @@ __global__ void fusedQKNormRopeKernel(
   constexpr int vecSize = elemSizeBytes / 4;  // Use packed_as<uint, vecSize> to perform loading/saving.
   using vec_T = typename tensorrt_llm::common::packed_as<uint, vecSize>::type;
 
-  int offsetWarp;  // Offset for the warp
+  int64_t offsetWarp;  // Offset for the warp
   if (isQ) {
     // Q segment: token offset + head offset within Q segment
-    offsetWarp = tokenIdx * num_heads * head_dim + headIdx * head_dim;
+    offsetWarp = static_cast<int64_t>(tokenIdx) * num_heads * head_dim + static_cast<int64_t>(headIdx) * head_dim;
   } else {
     // K segment: token offset + entire Q segment + head offset within K segment
-    offsetWarp = tokenIdx * num_heads * head_dim + num_heads_q * head_dim + headIdx * head_dim;
+    offsetWarp = static_cast<int64_t>(tokenIdx) * num_heads * head_dim +
+                 static_cast<int64_t>(num_heads_q + headIdx) * head_dim;
   }
-  int offsetThread = offsetWarp + laneId * numElemsPerThread;
+  int64_t offsetThread = offsetWarp + laneId * numElemsPerThread;
 
   // Sum of squares for RMSNorm
   float sumOfSquares = 0.0f;
@@ -283,8 +284,8 @@ void launchFusedQKNormRope(
   constexpr int blockSize = 256;
   int const warpsPerBlock = blockSize / 32;
   int const totalQKHeads = num_heads_q + num_heads_k;
-  int const totalWarps = num_tokens * totalQKHeads;
-  int const gridSize = common::divUp(totalWarps, warpsPerBlock);
+  int64_t const totalWarps = static_cast<int64_t>(num_tokens) * totalQKHeads;
+  int const gridSize = static_cast<int>(common::divUp(totalWarps, static_cast<int64_t>(warpsPerBlock)));
   dim3 gridDim(gridSize);
   dim3 blockDim(blockSize);
   // Head dimensions should be a multiple of 64
