@@ -564,15 +564,10 @@ class WeightCacheDaemon:
             set_global_expert_location_metadata,
         )
 
-        expert_rank = get_parallel().moe_ep_rank + (
-            get_parallel().ep_join_rank_offset
-            if get_exec().moe.is_ep_scale_joiner
-            else 0
-        )
         set_global_expert_location_metadata(
             compute_initial_expert_location_metadata(
                 model_config=model_config,
-                moe_ep_rank=expert_rank,
+                moe_ep_rank=get_parallel().moe_ep_rank,
             )
         )
 

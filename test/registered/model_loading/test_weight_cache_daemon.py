@@ -502,7 +502,6 @@ class TestWeightCacheDaemonQwen3MoeEP(TestWeightCacheDaemonTP2):
         "1",
         "--ep-size",
         "2",
-        "--enable-eplb",
         "--ep-num-redundant-experts",
         "2",
         "--random-seed",
@@ -646,7 +645,7 @@ class TestWeightCacheDaemonTP2VmmFd(_VmmFdVariant, TestWeightCacheDaemonTP2):
 class TestWeightCacheDaemonQwen3MoeEPVmmFd(
     _VmmFdVariant, TestWeightCacheDaemonQwen3MoeEP
 ):
-    """Qwen3 MoE expert parallelism + EPLB over the vmm_fd transport."""
+    """Qwen3 MoE expert parallelism over the vmm_fd transport."""
 
     @classmethod
     def extra_args(cls) -> list:

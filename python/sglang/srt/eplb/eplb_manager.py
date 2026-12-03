@@ -28,10 +28,6 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 
-def _weight_cache_mode() -> str:
-    return get_model().weight_cache_mode
-
-
 class ExpertLayoutDivergence(ElasticLayoutFatal):
     """A reshuffle stopped after a chunk installed, so cohort layouts may disagree."""
 
@@ -78,15 +74,6 @@ class EPLBManager:
         )
 
         self._main_generator = self._entrypoint()
-
-        weight_cache_mode = _weight_cache_mode()
-        if weight_cache_mode != "off":
-            reason = (
-                f"--weight-cache-mode {weight_cache_mode}: the expert weights are "
-                "shared with the weight cache daemon, so EPLB keeps the initial layout"
-            )
-            logger.warning(f"[EPLBManager] rebalance disabled: {reason}")
-            self.disable_rebalance(reason)
 
     def on_forward_pass_end(self):
         next(self._main_generator)

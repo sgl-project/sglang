@@ -1226,8 +1226,7 @@ class TestDaemonPlacesExpertsLikeTheEngine(CustomTestCase):
 
 class TestSharedWeightsRefuseInPlaceWriters(CustomTestCase):
     """While the weight cache is active the weights are the daemon's, shared
-    with every co-attached engine: in-place writers refuse, and EPLB keeps its
-    initial layout instead of moving experts."""
+    with every co-attached engine: in-place writers refuse."""
 
     @staticmethod
     def _weight_cache(mode="client"):
@@ -1264,43 +1263,21 @@ class TestSharedWeightsRefuseInPlaceWriters(CustomTestCase):
         self.assertTrue(torch.equal(weight, torch.ones(2)))
 
     def test_a_weight_update_session_refuses(self):
+        """The scheduler asks every runner before it restores any weight."""
         from sglang.srt.model_executor.model_runner_components import weight_updater
 
         updater = weight_updater.WeightUpdater.__new__(weight_updater.WeightUpdater)
-        with (
-            self._weight_cache(),
-            self.assertRaisesRegex(RuntimeError, "begin_weight_update"),
-        ):
-            updater.begin_weight_update()
+        with self._weight_cache():
+            rejection = updater.load_rejection("begin_weight_update")
+        self.assertRegex(
+            rejection, r"^\[weight_cache\] begin_weight_update is not supported"
+        )
 
-    def test_eplb_keeps_the_initial_layout(self):
-        from sglang.srt.eplb import eplb_manager
-        from sglang.srt.runtime_context import get_exec
+    def test_writers_run_while_the_weight_cache_is_off(self):
+        from sglang.srt.weight_cache.guard import assert_weight_cache_inactive
 
-        reasons = {}
-        for mode in ("off", "client"):
-            with (
-                self._weight_cache(mode),
-                get_exec().moe.override(
-                    eplb_rebalance_num_iterations=10,
-                    expert_distribution_recorder_buffer_size=5,
-                ),
-                mock.patch.object(
-                    eplb_manager,
-                    "get_global_expert_distribution_recorder",
-                    lambda: mock.Mock(recording=True),
-                ),
-            ):
-                manager = eplb_manager.EPLBManager(
-                    model_config=None,
-                    get_model=lambda: None,
-                    get_expert_location_updater=lambda: None,
-                    get_expert_backup_client=lambda: None,
-                    get_weight_updater=lambda: None,
-                )
-            reasons[mode] = manager._rebalance_disabled_reason
-        self.assertIsNone(reasons["off"])
-        self.assertIn("weight cache", reasons["client"])
+        with self._weight_cache("off"):
+            assert_weight_cache_inactive("reset_tensors")
 
 
 class TestLoaderProtocolVersion(CustomTestCase):

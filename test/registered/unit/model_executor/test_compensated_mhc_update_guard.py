@@ -35,12 +35,16 @@ class TestCompensatedMhcUpdateGuard(CustomTestCase):
                     original = model[0].weight.detach().clone()
                     setattr(model[0], field, (torch.ones(1), torch.zeros(1)))
                     model.load_weights = Mock()
-                    updater = SimpleNamespace(
-                        get_model=lambda: model, _assert_weight_cache_inactive=Mock()
-                    )
-                    with patch(
-                        "sglang.srt.model_executor.model_runner_components.weight_updater.default_weight_loader"
-                    ) as loader:
+                    updater = SimpleNamespace(get_model=lambda: model)
+                    with (
+                        patch(
+                            "sglang.srt.weight_cache.guard.get_model",
+                            return_value=SimpleNamespace(weight_cache_mode="off"),
+                        ),
+                        patch(
+                            "sglang.srt.model_executor.model_runner_components.weight_updater.default_weight_loader"
+                        ) as loader,
+                    ):
                         ok, message = getattr(WeightUpdater, method)(updater, *args)
                     self.assertFalse(ok)
                     self.assertIn("compensated mHC", message)

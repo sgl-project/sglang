@@ -37,6 +37,7 @@ from .protocol import (
     recv_msg,
     resolve_cache_quantization,
     send_msg,
+    weight_quant_method,
 )
 from .transport import (
     AUTO_BACKEND,
@@ -63,14 +64,8 @@ def _post_load_layout_ok(
     A declared layout is required, not only allowed: the weight must arrive in
     that shape, contiguous, with the meta model's dtype and element count, and
     with the packing digest this engine computes for it (post_load_packing)."""
-    module_name, _, param_name = name.rpartition(".")
-    try:
-        module = model.get_submodule(module_name)
-    except AttributeError:
-        return None
-    shape_after = getattr(
-        getattr(module, "quant_method", None), "post_load_weight_shape", None
-    )
+    module, param_name, quant_method = weight_quant_method(model, name)
+    shape_after = getattr(quant_method, "post_load_weight_shape", None)
     declared = None if shape_after is None else shape_after(module, param_name)
     if declared is None:
         return None

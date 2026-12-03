@@ -20,7 +20,6 @@ from sglang.srt.models.deepseek_common.deepseek_weight_loader import (
     DeepseekV2WeightLoaderMixin,
     _load_fused_indexer_wk,
 )
-from sglang.srt.runtime_context import get_context
 from sglang.test.test_utils import CustomTestCase
 
 
@@ -143,12 +142,7 @@ class TestQuarkBlockFp8WeightLoading(CustomTestCase):
         loader = _FakeDeepseekLoader({_FUSED_QKV_A_SCALE: target})
         loader.do_load_weights([(_Q_A_SCALE, torch.ones((2, 3)))])
 
-        with (
-            patch.object(DefaultModelLoader, "restore_weights_before_loading"),
-            get_context().override_server_args(
-                model_path="dummy", weight_cache_mode="off"
-            ),
-        ):
+        with patch.object(DefaultModelLoader, "restore_weights_before_loading"):
             _weight_updater(loader).begin_weight_update()
         loader.do_load_weights([(_KV_A_SCALE, torch.ones((1, 3)))])
 
@@ -176,7 +170,7 @@ class TestQuarkBlockFp8WeightLoading(CustomTestCase):
         module = weight_updater.__name__
         with (
             patch(
-                f"{module}.get_model",
+                "sglang.srt.weight_cache.guard.get_model",
                 return_value=SimpleNamespace(weight_cache_mode="off"),
             ),
             patch(f"{module}.LoadConfig"),
@@ -217,9 +211,8 @@ class TestQuarkBlockFp8WeightLoading(CustomTestCase):
                     "sglang.srt.checkpoint_engine.checkpoint_engine_worker": worker_module
                 },
             ),
-            patch.object(
-                weight_updater,
-                "get_model",
+            patch(
+                "sglang.srt.weight_cache.guard.get_model",
                 return_value=SimpleNamespace(weight_cache_mode="off"),
             ),
         ):

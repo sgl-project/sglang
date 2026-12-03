@@ -26,8 +26,9 @@ from sglang.srt.eplb.expert_location import (
     ExpertLocationMetadata,
     get_global_expert_location_metadata,
 )
-from sglang.srt.runtime_context import get_device, get_model
+from sglang.srt.runtime_context import get_device
 from sglang.srt.utils import get_bool_env_var, is_npu
+from sglang.srt.weight_cache.guard import assert_weight_cache_inactive
 
 _is_npu = is_npu()
 if _is_npu:
@@ -59,14 +60,7 @@ class ExpertLocationUpdater:
         Returns a map of layer_id to expert_ids that are missing due to rank
         failures during fault conditions when elastic EP is enabled.
         """
-        weight_cache_mode = get_model().weight_cache_mode
-        if weight_cache_mode != "off":
-            raise RuntimeError(
-                "[weight_cache] moving experts is not supported while the weight "
-                f"cache is active (--weight-cache-mode {weight_cache_mode}): the "
-                "expert weights are shared with the daemon and every co-attached "
-                "engine, so moving them in place would rewrite them all."
-            )
+        assert_weight_cache_inactive("moving experts")
         if self._first_execution:
             self._first_execution = False
             torch.get_device_module().empty_cache()

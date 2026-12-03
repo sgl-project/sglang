@@ -37,7 +37,7 @@ from sglang.srt.mem_cache.kv_weight_version_tracker import (
 )
 from sglang.srt.model_executor.forward_mode import CaptureHiddenMode, ForwardMode
 from sglang.srt.model_executor.model_runner import ModelRunner
-from sglang.srt.runtime_context import get_context, get_parallel
+from sglang.srt.runtime_context import get_parallel
 from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.scheduler_test_utils import release_only_retirer
@@ -370,46 +370,24 @@ class TestRecordWeightVersionAfterUpdate(_WeightUpdaterManagerTestBase):
         self.assertEqual(self.recorded, ["v2"])
 
 
-class _PublishesTheModelConfig:
-    """begin_weight_update reads the published weight cache mode (off here)."""
-
-    def setUp(self):
-        super().setUp()
-        published = get_context().override_server_args(model_path="dummy")
-        published.install()
-        self.addCleanup(published.restore)
-
-
-class TestWeightUpdateSession(_PublishesTheModelConfig, _WeightUpdaterManagerTestBase):
+class TestWeightUpdateSession(_WeightUpdaterManagerTestBase):
     def test_rejects_all_runners_before_restoring_any_derived_weights(self):
+        """A rejection (the weight cache, a derived-weight cache) is an answer,
+        not an exception, and no runner restores its weights."""
         target, draft = _runner(), _runner()
-        draft.weight_updater.get_model.return_value._derived_weight_cache_error = (
+        draft.weight_updater.load_rejection.return_value = (
             "CP decode attention TP requires restart"
         )
         manager = self._manager(target, draft, session=False)
-        with patch(
-            "sglang.kernels.ops.gemm.bf16_fp32.hpc_bf16xfp32_gemm_enabled",
-            return_value=False,
-        ):
-            result = manager.begin_weight_update(BeginWeightUpdateReqInput())
+        result = manager.begin_weight_update(BeginWeightUpdateReqInput())
         self.assertFalse(result.success)
         self.assertIn("CP decode attention TP", result.message)
         self.assertIsNone(manager._session)
+        target.weight_updater.load_rejection.assert_called_once_with(
+            "begin_weight_update"
+        )
         target.weight_updater.begin_weight_update.assert_not_called()
         draft.weight_updater.begin_weight_update.assert_not_called()
-
-    def test_refuses_while_the_weight_cache_shares_the_weights(self):
-        """Restoring would rewrite the daemon's weights; refuse, do not raise."""
-        target = _runner()
-        manager = self._manager(target, session=False)
-        with get_context().override_server_args(
-            model_path="dummy", weight_cache_mode="client"
-        ):
-            result = manager.begin_weight_update(BeginWeightUpdateReqInput())
-        self.assertFalse(result.success)
-        self.assertIn("weight cache", result.message)
-        self.assertIsNone(manager._session)
-        target.weight_updater.begin_weight_update.assert_not_called()
 
     def test_distributed_update_receives_once_on_target_loads_into_each(self):
         """A draft runner that received its own broadcast would deadlock the update group."""
@@ -774,9 +752,7 @@ class _RecordingStream:
         self.log.append(f"{self.name} waits for {stream.name}")
 
 
-class TestWeightWritesWaitForLaunchedForward(
-    _PublishesTheModelConfig, _WeightUpdaterManagerTestBase
-):
+class TestWeightWritesWaitForLaunchedForward(_WeightUpdaterManagerTestBase):
     def setUp(self):
         super().setUp()
 
