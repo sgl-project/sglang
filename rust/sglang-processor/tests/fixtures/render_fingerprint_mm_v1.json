@@ -20,7 +20,8 @@
     "resample": "pil",
     "vision_start_token_id": 11,
     "vision_end_token_id": 12,
-    "video_token_id": null
+    "video_token_id": null,
+    "video": null
   },
-  "expected_fingerprint": "9bb3d46e5cf6e5c94c795714ba5304e927b2ebda4121e5c716af15b9c51762ce"
+  "expected_fingerprint": "d832b81623e4742f9c9e28bebfc7f2f668c1bbab2f6d95246772e0138b1e9d76"
 }

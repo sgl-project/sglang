@@ -77,8 +77,11 @@ fn fingerprint_with_formatter(
                 v41,
                 config.default_chat_template_kwargs,
             );
+            // The sgl-deepseek-recipe 0.2.2 implementation adds dynamic tool
+            // rendering. Keep its identity distinct from deepseek-recipe 0.2.0.
             json!({
                 "native": if v41 { "deepseek_recipe_v41" } else { "deepseek_recipe_v4" },
+                "recipe": "sgl-deepseek-recipe-0.2.2",
                 "defaults": defaults,
             })
         }

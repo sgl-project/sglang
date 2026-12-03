@@ -881,66 +881,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "be1e0bca6c3637f992fc1cc7cbc52a78c1ef6db076dbf1059c4323d6a2048376"
 
 [[package]]
-name = "deepseek-recipe"
-version = "0.2.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "7e9a3c713c6026c73883e20f51a91e21e6dcbb3dd1dd89d9eaaa82b11d97febc"
-dependencies = [
- "async-stream",
- "base64 0.22.1",
- "data-url",
- "deepseek-recipe-core",
- "deepseek-recipe-macros",
- "indexmap 2.14.2",
- "itertools",
- "jsonschema 0.58.6",
- "rand 0.9.5",
- "serde",
- "serde_json",
- "strum_macros 0.28.0",
- "tokenizers 0.23.2",
- "tokio-stream",
- "xxhash-rust",
-]
-
-[[package]]
-name = "deepseek-recipe-core"
-version = "0.2.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "82329b9b368a326f06eb0114710c86a085bc8792e6e5cffd259125b422cbabef"
-dependencies = [
- "deepseek-recipe-macros",
- "serde",
- "serde_json",
-]
-
-[[package]]
-name = "deepseek-recipe-encoding"
-version = "0.2.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "136e9554e91dc94beeb9dfa60e9955db1d1b0a4661429c626a2c6ff2c0f74d45"
-dependencies = [
- "aho-corasick",
- "deepseek-recipe-core",
- "serde",
- "serde_json",
- "thiserror 2.0.19",
- "tokenizers 0.23.2",
- "tracing",
-]
-
-[[package]]
-name = "deepseek-recipe-macros"
-version = "0.2.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1263cc15fcdc65e4ac61cdee44b1ac5f95868bdaab35579960a6cdc150fa5801"
-dependencies = [
- "proc-macro2",
- "quote",
- "syn 2.0.119",
-]
-
-[[package]]
 name = "deranged"
 version = "0.5.8"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1041,13 +981,14 @@ checksum = "d0881ea181b1df73ff77ffaaf9c7544ecc11e82fba9b5f27b262a3c73a332555"
 
 [[package]]
 name = "dynamo-multimodal"
-version = "0.2.3"
+version = "0.2.14"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "59f050bab8f84b8881f319ef02c47ba76996b3ddcbba37f05e822be68115a571"
+checksum = "18d2d23e198d6ea7835245d2b9170a42df7b26a8eec22a0acb8dd58f1a53b350"
 dependencies = [
  "blake3",
  "gif",
  "image",
+ "matroska-demuxer",
  "png",
  "serde",
  "serde_json",
@@ -2085,6 +2026,9 @@ name = "ipnet"
 version = "2.12.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d98f6fed1fde3f8c21bc40a1abb88dd75e67924f9cffc3ef95607bad8017f8e2"
+dependencies = [
+ "serde",
+]
 
 [[package]]
 name = "is-macro"
@@ -2365,6 +2309,12 @@ dependencies = [
  "autocfg",
  "rawpointer",
 ]
+
+[[package]]
+name = "matroska-demuxer"
+version = "0.8.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "4cbf36668475a45a46bf8710e927e7458b7c387e7c46ddb5457ae0c71cf5e817"
 
 [[package]]
 name = "maybe-rayon"
@@ -4037,6 +3987,66 @@ dependencies = [
 ]
 
 [[package]]
+name = "sgl-deepseek-recipe"
+version = "0.2.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "6edef65bd27791a43ef77d3a31b61469e3b98022e06cf1e120c96fd8f3fb30de"
+dependencies = [
+ "async-stream",
+ "base64 0.22.1",
+ "data-url",
+ "indexmap 2.14.2",
+ "itertools",
+ "jsonschema 0.58.6",
+ "rand 0.9.5",
+ "serde",
+ "serde_json",
+ "sgl-deepseek-recipe-core",
+ "sgl-deepseek-recipe-macros",
+ "strum_macros 0.28.0",
+ "tokenizers 0.23.2",
+ "tokio-stream",
+ "xxhash-rust",
+]
+
+[[package]]
+name = "sgl-deepseek-recipe-core"
+version = "0.2.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "4674d7f5d87878e3525adfe24e0861f5207455b077be255a817193f730a9cb16"
+dependencies = [
+ "serde",
+ "serde_json",
+ "sgl-deepseek-recipe-macros",
+]
+
+[[package]]
+name = "sgl-deepseek-recipe-encoding"
+version = "0.2.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d1eeb2a844faa20387d13295d1249ecba15dbb4ebfc9009c08e9d38ac992e400"
+dependencies = [
+ "aho-corasick",
+ "serde",
+ "serde_json",
+ "sgl-deepseek-recipe-core",
+ "thiserror 2.0.19",
+ "tokenizers 0.23.2",
+ "tracing",
+]
+
+[[package]]
+name = "sgl-deepseek-recipe-macros"
+version = "0.2.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "9beed3a02499be64426c4a938606bf7d9e292f79cd62781531065f4d6df00770"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "syn 2.0.119",
+]
+
+[[package]]
 name = "sglang-api-codegen"
 version = "0.1.0"
 dependencies = [
@@ -4082,25 +4092,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "sglang-grpc"
-version = "0.1.0"
-dependencies = [
- "async-stream",
- "prost-types",
- "pyo3",
- "serde_json",
- "sglang-runtime-v1-types",
- "tokenizers 0.21.4",
- "tokio",
- "tokio-stream",
- "tonic",
- "tonic-prost",
- "tracing",
- "tracing-subscriber",
- "uuid",
-]
-
-[[package]]
 name = "sglang-mm"
 version = "0.1.0"
 dependencies = [
@@ -4108,12 +4099,15 @@ dependencies = [
  "blake3",
  "half",
  "image",
+ "ipnet",
+ "libc",
  "numpy",
  "pyo3",
  "rayon",
  "serde",
  "serde_json",
  "ureq",
+ "url",
 ]
 
 [[package]]
@@ -4122,9 +4116,6 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "async-stream",
- "deepseek-recipe",
- "deepseek-recipe-core",
- "deepseek-recipe-encoding",
  "dynamo-multimodal",
  "dynamo-parsers",
  "dynamo-protocols",
@@ -4136,22 +4127,15 @@ dependencies = [
  "regex",
  "serde",
  "serde_json",
+ "sgl-deepseek-recipe",
+ "sgl-deepseek-recipe-core",
+ "sgl-deepseek-recipe-encoding",
  "sglang-api-types",
  "sha2",
  "thiserror 2.0.19",
  "tokenizers 0.23.2",
  "tracing",
  "uuid",
-]
-
-[[package]]
-name = "sglang-runtime-v1-types"
-version = "0.1.0"
-dependencies = [
- "prost",
- "prost-types",
- "tonic",
- "tonic-prost",
 ]
 
 [[package]]

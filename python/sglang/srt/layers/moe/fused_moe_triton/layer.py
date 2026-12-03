@@ -39,6 +39,7 @@ from sglang.srt.layers.moe.token_dispatcher.base import BaseDispatcher
 from sglang.srt.layers.moe.token_dispatcher.deepep_v2 import DeepEPv2Dispatcher
 from sglang.srt.layers.moe.token_dispatcher.flashinfer import FlashinferDispatcher
 from sglang.srt.layers.moe.token_dispatcher.standard import (
+    GatheredMxfp8Scale,
     StandardDispatcher,
 )
 from sglang.srt.layers.moe.topk import (
@@ -89,15 +90,17 @@ from sglang.srt.utils import (
     is_cpu,
     is_hip,
     is_npu,
+    is_sail,
     round_up,
 )
 from sglang.srt.utils.custom_op import register_custom_op
 
 _is_hip = is_hip()
+_is_sail = is_sail()
 _is_cpu_amx_available = cpu_has_amx_support()
 _is_cpu = is_cpu()
 _is_npu = is_npu()
-_use_aiter = get_bool_env_var("SGLANG_USE_AITER") and _is_hip
+_use_aiter = envs.SGLANG_USE_AITER.get() and _is_hip
 
 # Log the deferred-finalize config at most once per process (rank). Different MoE
 # layers can resolve to different quant methods, so print_info_once (keyed on the
@@ -162,6 +165,36 @@ def _maybe_copy_weight_view_before_h2d(
     if not envs.SGLANG_MOE_COPY_WEIGHT_VIEWS_BEFORE_H2D.get():
         return loaded_weight
     return _copy_weight_view_before_h2d(loaded_weight)
+
+
+def _shard_gguf_expert_weight(
+    *,
+    loaded_weight: torch.Tensor,
+    shard_id: str,
+    w2_weight_type: Optional[int],
+    tp_size: int,
+    tp_rank: int,
+) -> torch.Tensor:
+    # A GGUF expert is [out_features, packed in_features bytes]. Gate/up are
+    # column-parallel and shard rows; down is row-parallel and shards the packed axis.
+    if shard_id == "w2":
+        from gguf import GGML_QUANT_SIZES
+
+        shard_dim = 1
+        block_size, type_size = GGML_QUANT_SIZES[w2_weight_type]
+        # Quantized tensors arrive as raw bytes, F16 as elements.
+        align = type_size if loaded_weight.dtype == torch.uint8 else block_size
+    else:
+        shard_dim = 0
+        align = 1
+    full_size = loaded_weight.size(shard_dim)
+    if full_size % (tp_size * align) != 0:
+        raise ValueError(
+            f"GGUF expert {shard_id} with shape {tuple(loaded_weight.shape)} cannot "
+            f"be split into {tp_size} TP shards of whole quant blocks."
+        )
+    shard_size = full_size // tp_size
+    return loaded_weight.narrow(shard_dim, tp_rank * shard_size, shard_size).clone()
 
 
 def _weight_layout_method(layer):
@@ -238,6 +271,8 @@ def create_moe_dispatcher(
         or a2a_backend.is_nixl()
         or a2a_backend.is_pplx()
     ):
+        # A SAIL-only knob; every other platform keeps the upstream default.
+        use_recv_hook = envs.SGLANG_SAIL_DEEPEP_RECV_HOOK.get() if _is_sail else True
         return MaybeTboDeepEPDispatcher(
             runner_backend=moe_runner_config.runner_backend,
             group=_get_deepep_comm_group(a2a_backend),
@@ -249,7 +284,7 @@ def create_moe_dispatcher(
             params_dtype=moe_runner_config.params_dtype,
             deepep_mode=get_deepep_mode(),
             async_finish=True,
-            return_recv_hook=True,
+            return_recv_hook=use_recv_hook,
         )
     elif a2a_backend.is_deepep_v2():
         output_dtype = get_deepep_v2_dispatcher_output_dtype(
@@ -451,7 +486,8 @@ class FusedMoE(torch.nn.Module):
             num_shared_slots = num_fused_shared_experts
 
         self._num_global_routed = num_experts - num_shared_slots
-        if get_exec().moe.ep_join_mode == "scale":
+        # Offset > 0: launch-cohort storage so DeepGEMM cache and MoE shapes match.
+        if get_parallel().ep_join_rank_offset > 0:
             storage_ep_size = get_parallel().elastic_ep_initial_size
             assert storage_ep_size is not None
             self._expert_storage_rank = (
@@ -674,6 +710,17 @@ class FusedMoE(torch.nn.Module):
 
         if self.use_flashinfer_trtllm_moe:
             self.moe_runner_config.inplace = False
+
+        # SAIL's DeepEP needs its wire format before the weights are loaded;
+        # elsewhere the quant method configures the dispatcher itself once the
+        # checkpoint dtype is final. Writing a still-empty dict back here would
+        # build MORI EPv2's op with the wrong format.
+        if _is_sail:
+            from sglang.srt.hardware_backend.sail.moe.dispatcher_quant import (
+                build_early_dispatcher_quant_config,
+            )
+
+            self.dispatcher.set_quant_config(build_early_dispatcher_quant_config(self))
 
         self.should_fuse_routed_scaling_factor_in_topk = (
             _fuses_routed_scaling_factor_in_topk(self.quant_method, self.runner_backend)
@@ -1342,14 +1389,16 @@ class FusedMoE(torch.nn.Module):
             return True
 
         if is_gguf_weight:
-            output_dim = getattr(param, "output_dim", None)
-            if self.moe_tp_size > 1:
-                if shard_id in ["w1", "w3", "w2"] and output_dim == 0:
-                    shard_size = loaded_weight.size(0) // self.moe_tp_size
-                    start_idx = self.moe_tp_rank * shard_size
-                    loaded_weight = loaded_weight.narrow(
-                        0, start_idx, shard_size
-                    ).clone()
+            if self.moe_tp_size > 1 and shard_id in ("w1", "w3", "w2"):
+                loaded_weight = _shard_gguf_expert_weight(
+                    loaded_weight=loaded_weight,
+                    shard_id=shard_id,
+                    w2_weight_type=(
+                        self.w2_qweight_type.weight_type if shard_id == "w2" else None
+                    ),
+                    tp_size=self.moe_tp_size,
+                    tp_rank=self.moe_tp_rank,
+                )
 
             # Store in data_container with expert/shard info
             if not hasattr(param, "expert_data_map"):
@@ -1408,6 +1457,7 @@ class FusedMoE(torch.nn.Module):
                     "CompressedTensorsWNA16MarlinMoE",
                     "CompressedTensorsWNA16MoE",
                     "CompressedTensorsWNA16TritonMoE",
+                    "CompressedTensorsWNA16DeepGemmMoE",
                 ]
             )
             and "zero" not in weight_name
@@ -1660,6 +1710,7 @@ class FusedMoE(torch.nn.Module):
                 in [
                     "CompressedTensorsWNA16MoE",
                     "CompressedTensorsWNA16TritonMoE",
+                    "CompressedTensorsWNA16DeepGemmMoE",
                 ]
             )
             and "zero" not in weight_name
@@ -1800,6 +1851,8 @@ class FusedMoE(torch.nn.Module):
         dispatch_output = self.dispatcher.dispatch(
             hidden_states=hidden_states, topk_output=topk_output
         )
+        if isinstance(pre_quant_input, GatheredMxfp8Scale):
+            return dispatch_output._replace(hidden_states_scale=pre_quant_input.scale)
         if (
             pre_quant_input is not None
             and dispatch_output.format.is_standard()

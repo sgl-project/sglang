@@ -41,7 +41,7 @@ import requests
 from tqdm.asyncio import tqdm
 from transformers import PreTrainedTokenizerBase
 
-from sglang.benchmark.datasets import DatasetRow, get_dataset
+from sglang.benchmark.datasets import DATASET_RESULT_ARG_KEYS, DatasetRow, get_dataset
 from sglang.benchmark.datasets.mooncake import get_mooncake_request_over_time
 from sglang.benchmark.goodput import (
     GOODPUT_SLO_METRICS,
@@ -1383,6 +1383,17 @@ def wrap_multi_turn_request_func(request_func: Callable, backend: str) -> Callab
     return f
 
 
+def _dataset_specific_args(args: argparse.Namespace) -> Dict[str, Any]:
+    """Return dataset-shaping args relevant to ``args.dataset_name``.
+
+    For programmatic/manual namespaces, missing dataset-relevant fields are
+    tolerated and surfaced as ``None`` instead of raising ``AttributeError``.
+    """
+    dataset_name = getattr(args, "dataset_name", None)
+    result_keys = DATASET_RESULT_ARG_KEYS.get(dataset_name, ())
+    return {key: getattr(args, key, None) for key in result_keys}
+
+
 async def benchmark(
     backend: str,
     api_url: str,
@@ -1872,10 +1883,7 @@ async def benchmark(
             "dataset_name": args.dataset_name,
             "request_rate": "trace" if use_trace_timestamps else request_rate,
             "max_concurrency": max_concurrency,
-            "sharegpt_output_len": args.sharegpt_output_len,
-            "random_input_len": args.random_input_len,
-            "random_output_len": args.random_output_len,
-            "random_range_ratio": args.random_range_ratio,
+            **_dataset_specific_args(args),
             # Information
             "server_info": server_info,
             # Results
@@ -2251,6 +2259,15 @@ def _finite_positive_float(value) -> float:
     return parsed
 
 
+def _parse_request_rate(value: str) -> float:
+    rate = float(value)
+    if not rate > 0:
+        raise argparse.ArgumentTypeError(
+            f"expected a positive rate or 'inf', got {value!r}"
+        )
+    return rate
+
+
 def _goodput_slo(pair: str) -> Tuple[str, float]:
     """argparse type for one --goodput KEY:VALUE entry; VALUE is in milliseconds."""
     name, _, value = pair.partition(":")
@@ -2470,7 +2487,7 @@ def cli_main():
     )
     parser.add_argument(
         "--request-rate",
-        type=float,
+        type=_parse_request_rate,
         default=float("inf"),
         help="Number of requests per second. If this is inf, then all the requests are sent at time 0. "
         "Otherwise, we use Poisson process to synthesize the request arrival times. Default is inf.",

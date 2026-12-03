@@ -79,9 +79,9 @@ class Serving(msgspec.Struct):
     ] = False
     grpc_port: A[
         Optional[int],
-        "Port for the native gRPC server, started alongside HTTP. Setting this "
-        "(or SGLANG_GRPC_PORT) enables the native gRPC server; it is off by "
-        "default. Follower nodes expose GetServerInfo only.",
+        "Port for the native gRPC server (sglang.api.v1), served by the Rust "
+        "server alongside HTTP; requires SGLANG_RUST_SERVER=1. Setting this "
+        "(or SGLANG_GRPC_PORT) enables it; it is off by default.",
     ] = None
     grpc_response_timeout_secs: A[
         int,
@@ -96,16 +96,17 @@ class Serving(msgspec.Struct):
             choices=["ignore", "reject"],
         ),
     ] = "ignore"
-    # Env-only (SGLANG_GRPC_WORKER_THREADS); a field so the projection sees it.
+    # Deprecated and ignored: the Python gRPC bridge it sized was removed. Kept
+    # so the positional constructor signature does not shift.
     grpc_worker_threads: A[Optional[int], Arg(no_cli=True)] = None
     sidecar: A[
         Optional[str],
         "Start a locally managed sidecar against the native gRPC server. "
         "The selected module must expose main(argv) and read the resolved "
         "native gRPC endpoint from SGLANG_GRPC_ENDPOINT. Requires --grpc-port "
-        "or SGLANG_GRPC_PORT. With SGLANG_RUST_SERVER, every node that hosts a "
-        "Rust listener runs one sidecar, with SGLANG_GRPC_ENDPOINT set to that "
-        "node's first listener (--grpc-port).",
+        "or SGLANG_GRPC_PORT. Every node that hosts a Rust listener runs one "
+        "sidecar, with SGLANG_GRPC_ENDPOINT set to that node's first listener "
+        "(--grpc-port).",
     ] = None
     sidecar_args: A[
         Optional[List[str]],
