@@ -119,8 +119,6 @@ sgl-eval run gsm8k \\
   },
 
   playgroundFeatures: {
-    normalizeDeltas: (deltas, derived, base) => base.hw === "xeon" ? {} : deltas,
-
     // M.1 is global-attention (no SWA); expose TP + DP-Attention here. No CP: the default
     // trtllm_mha backend has no CP-aware KV-store (crashes), and the engine's built-in attention CP
     // knob emits prefill-CP flags (--enable-prefill-cp / --cp-strategy / --attn-cp-size) that apply

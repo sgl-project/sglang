@@ -72,10 +72,6 @@ export const config = {
     cookbookModel: "ornith-ai/Ornith-1.5",
   },
 
-  playgroundFeatures: {
-    normalizeDeltas: (deltas, derived, base) => base.hw === "xeon" ? {} : deltas,
-  },
-
   cells: [
     {
       match: { hw: "h100", variant: "122b", quant: "bf16", strategy: "balanced", nodes: "single" },
