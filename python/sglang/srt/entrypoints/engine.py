@@ -50,6 +50,7 @@ import msgspec
 import torch
 import uvloop
 
+from sglang._checkpoint_stop import mark_scheduler_subprocess
 from sglang.srt.arg_groups.model_override_base import (
     attention_backends_of,
     resolved_view,
@@ -964,6 +965,7 @@ class Engine(EngineScoreMixin, EngineBase):
                             memory_saver_adapter.configure_subprocess(),
                             foundry_adapter.configure_subprocess(server_args),
                             numa_utils.configure_subprocess(server_args, gpu_id),
+                            mark_scheduler_subprocess(),
                         ):
                             proc.start()
 
