@@ -1,9 +1,9 @@
-"""Manual single-host Elastic EP recovery test.
+"""Single-host Elastic EP recovery test.
 
 Run:
 
     CUDA_VISIBLE_DEVICES=0,1,2,3,4,5,6,7 python -m pytest \
-        test/manual/ep/test_elastic_recover.py -v -s
+        test/registered/ep/test_elastic_recover.py -v -s
 """
 
 import os
