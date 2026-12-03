@@ -9,6 +9,7 @@ import sglang_simulator.hook as sglang_simulator_hook
 from sglang_simulator.simulation.sglang import (
     cache_controller,
     hicache_storage,
+    mamba_pool,
     mem_cache_allocator,
     mem_pool_host,
     model_runner,
@@ -47,6 +48,8 @@ def install_simulator_hooks() -> None:
             cache_controller.C_HybridCacheController,
             unified_radix_cache.C_UnifiedRadixCacheHook,
             mem_cache_allocator.C_PagedTokenToKVPoolAllocatorHook,
+            mamba_pool.C_MambaPoolHook,
+            mamba_pool.C_MambaPoolHostHook,
             mem_pool_host.C_MHATokenToKVPoolHostHook,
             mem_pool_host.C_HostKVCacheHook,
             mem_pool_host.C_PackedSingleKVPoolHook,
