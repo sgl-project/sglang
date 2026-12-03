@@ -23,6 +23,7 @@ import logging
 import os
 from typing import Dict, Optional
 
+from sglang.srt.configs.deepseek_ocr import is_unlimited_svg_config
 from sglang.srt.managers.tokenizer_manager import TokenizerManager
 from sglang.srt.parser.code_completion_parser import (
     CompletionTemplate,
@@ -179,8 +180,12 @@ class TemplateManager:
         if chat_template_arg:
             self._load_explicit_chat_template(tokenizer_manager, chat_template_arg)
         else:
-            # Guess chat template from model path
-            self.guess_chat_template_from_model_path(model_path)
+            self._guess_chat_template_from_model_config(
+                tokenizer_manager.model_config.hf_config
+            )
+            if self._chat_template_name is None:
+                # Guess chat template from model path
+                self.guess_chat_template_from_model_path(model_path)
 
             # If no pre-defined template was found, fallback to HuggingFace template
             if self._chat_template_name is None:
@@ -250,6 +255,12 @@ class TemplateManager:
             self._load_jinja_template(tokenizer_manager, chat_template_arg)
         else:
             self._load_json_chat_template(chat_template_arg)
+
+    def _guess_chat_template_from_model_config(self, hf_config) -> None:
+        # The path cannot identify a renamed copy, and its model_type matches DeepSeek-VL2.
+        if is_unlimited_svg_config(hf_config):
+            logger.info("Inferred chat template from model config: unlimited-ocr")
+            self._chat_template_name = "unlimited-ocr"
 
     def guess_chat_template_from_model_path(self, model_path: str) -> None:
         """

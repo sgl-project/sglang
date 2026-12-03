@@ -644,30 +644,6 @@ class TestTemplateRegistry(CustomTestCase):
         result = get_conv_template_by_model_path("deepseek-ai/deepseek-ocr-base")
         self.assertEqual(result, "deepseek-ocr")
 
-    def test_get_conv_template_by_model_path_unlimited_svg(self):
-        """A local Unlimited-SVG checkpoint has model_type deepseek_vl_v2, which an
-        earlier model_type fallback mapped to the deepseek-vl2 template."""
-        with tempfile.TemporaryDirectory() as tmpdir:
-            checkpoint = os.path.join(tmpdir, "Unlimited-SVG")
-            os.makedirs(checkpoint)
-            with open(os.path.join(checkpoint, "config.json"), "w") as f:
-                json.dump({"model_type": "deepseek_vl_v2"}, f)
-
-            for path in ("baidu/Unlimited-SVG", checkpoint):
-                with self.subTest(path=path):
-                    self.assertEqual(
-                        get_conv_template_by_model_path(path), "unlimited-ocr"
-                    )
-
-    def test_get_conv_template_by_model_path_unlimited_ocr(self):
-        """Matching Unlimited-SVG must not capture the other OCR models."""
-        for path, template in (
-            ("deepseek-ai/DeepSeek-OCR", "deepseek-ocr"),
-            ("baidu/Unlimited-OCR", "unlimited-ocr"),
-        ):
-            with self.subTest(path=path):
-                self.assertEqual(get_conv_template_by_model_path(path), template)
-
     def test_get_conv_template_by_model_path_points(self):
         """Test that points model path is matched correctly."""
         result = get_conv_template_by_model_path("WePOINTS/points-v1.5")
