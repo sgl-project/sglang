@@ -1658,14 +1658,15 @@ class CommonKVManager(BaseKVManager):
         ``AbortReq``.
         """
         with kv_receiver._lifecycle_lock:
-            if self.defer_decode_allocation and (
+            if (
                 not kv_receiver._owns_bootstrap_room
                 or kv_receiver.conclude_state == KVPoll.Success
                 or self.request_status.get(kv_receiver.bootstrap_room) == KVPoll.Success
             ):
-                # The HTTP response can arrive after KV transfer has succeeded.
-                # Serialize errors with polling/retirement so an old callback
-                # cannot leave a failure record for a reused room.
+                # The HTTP response can arrive after KV transfer has succeeded,
+                # or after the receiver retired and a rebootstrap reused its
+                # room. Under prefill_complete the lock also serializes errors
+                # with polling/retirement.
                 return
             kv_receiver.abort()
             self.record_failure(kv_receiver.bootstrap_room, reason)
@@ -3533,8 +3534,7 @@ class CommonKVReceiver(BaseKVReceiver):
         self.kv_mgr.addr_to_rooms_tracker[self.bootstrap_addr].discard(
             self.bootstrap_room
         )
-        if self.kv_mgr.defer_decode_allocation:
-            self._owns_bootstrap_room = False
+        self._owns_bootstrap_room = False
 
     def failure_exception(self):
         self.conclude_state = KVPoll.Failed

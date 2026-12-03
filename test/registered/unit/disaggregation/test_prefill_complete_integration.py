@@ -1392,6 +1392,22 @@ class TestAllocationIntegration(CustomTestCase):
         self.assertEqual(receiver.poll(), KVPoll.Success)
         self.assertNotIn(1, self.decode.failure_records)
 
+    def test_early_policy_ignores_late_recompute_errors(self):
+        self.decode.defer_decode_allocation = False
+        old = MooncakeKVReceiver(self.decode, "prefill:8998", 1)
+        old.clear()
+        # A rebootstrap keeps the request's bootstrap_room.
+        current = MooncakeKVReceiver(self.decode, "prefill:8998", 1)
+        with self.subTest("retired receiver"):
+            self.decode._fail_prefill_recompute(old, "late HTTP error")
+            self.assertEqual(current.poll(), KVPoll.Bootstrapping)
+            self.assertNotIn(1, self.decode.failure_records)
+        with self.subTest("transfer already succeeded"):
+            self.decode.update_status(1, KVPoll.Success)
+            self.decode._fail_prefill_recompute(current, "late HTTP timeout")
+            self.assertEqual(current.poll(), KVPoll.Success)
+            self.assertNotIn(1, self.decode.failure_records)
+
     def test_receiver_retirement_waits_for_recompute_error_callback(self):
         receiver = self.receiver()
         error_started = threading.Event()
