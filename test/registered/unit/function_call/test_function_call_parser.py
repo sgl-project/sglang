@@ -2885,6 +2885,32 @@ null
                 buf += c.parameters or ""
         self.assertEqual(json.loads(buf), expected)
 
+        # MiMoDetector (non-streaming and streaming)
+        from sglang.srt.function_call.mimo_detector import MiMoDetector
+
+        mimo_text = (
+            "<tool_call>\n"
+            "<function=edit_file>\n"
+            f"<parameter=edits>\n{raw_edits}\n</parameter>\n"
+            "</function>\n"
+            "</tool_call>"
+        )
+        mimo_expected = {"edits": expected["edits"]}
+        mimo_res = MiMoDetector().detect_and_parse(mimo_text, tools)
+        self.assertEqual(len(mimo_res.calls), 1)
+        self.assertEqual(json.loads(mimo_res.calls[0].parameters), mimo_expected)
+
+        mimo_det = MiMoDetector()
+        mimo_buf = ""
+        mimo_chunks = ["<tool_call>"] + [
+            mimo_text[i : i + 7] for i in range(len("<tool_call>"), len(mimo_text), 7)
+        ]
+        for chunk in mimo_chunks:
+            inc = mimo_det.parse_streaming_increment(chunk, tools)
+            for c in inc.calls:
+                mimo_buf += c.parameters or ""
+        self.assertEqual(json.loads(mimo_buf), mimo_expected)
+
     # ==================== Structural tag (xgrammar builtin) ====================
     # Qwen3 Coder uses the new builtin structural tag path. supports_structural_tag()
     # is True so required/named tool_choice routes through FunctionCallParser
