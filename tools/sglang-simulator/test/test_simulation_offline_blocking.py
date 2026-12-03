@@ -168,3 +168,33 @@ def test_offline_idle_host_work_is_counted_once(
         assert stats.gen_token_latencies == pytest.approx([expected_latency])
     finally:
         StateManager.reset()
+
+
+def test_profile_metrics_skip_unregistered_warmup_request():
+    """A warm-up request the dispatcher skipped must not reach profile metrics.
+
+    In BLOCKING mode its first latency is a wall-clock timestamp, which once sized
+    the throughput buckets to ~1.8e9 entries and crashed the scheduler.
+    """
+    from sglang_simulator.simulation.sglang.req_stats_manager import RequestStatsManager
+    from sglang_simulator.simulation.sglang.scheduler import (
+        select_profiled_request_stats,
+    )
+    from sglang_simulator.simulation.utils import calc_metrics
+
+    stats_manager = RequestStatsManager()
+    # Batch hooks create stats on first sight; the warm-up keeps the defaults.
+    warmup = stats_manager.get_req_stats("warmup")
+    warmup.gen_token_latencies.append(1.8e9)
+    warmup.last_event_time = 1.8e9
+    registered = stats_manager.get_req_stats("registered")
+    registered.input_length = 8
+    registered.output_length = 1
+    registered.created_time = registered.queue_start = registered.queue_end = 0.5
+    registered.gen_token_latencies.append(0.02)
+    registered.last_event_time = 0.52
+
+    stats = select_profiled_request_stats(stats_manager.get_all_req_stats())
+
+    assert [item.rid for item in stats] == ["registered"]
+    assert calc_metrics(stats)["completed"] == 1

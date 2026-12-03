@@ -59,6 +59,20 @@ def block_on_l2_load(mode: SimulationMode, delay: float) -> float:
     return time.perf_counter() - start
 
 
+def select_profiled_request_stats(
+    all_stats: list[RequestStats],
+) -> list[RequestStats]:
+    """Requests the dispatcher registered in this profile window, by arrival."""
+    # Batch hooks also create stats for requests the dispatcher skipped, such as
+    # the server warm-up; those keep the default created_time of -1.
+    stats = [
+        item
+        for item in all_stats
+        if item.rid is not None and item.input_length > 0 and item.created_time >= 0
+    ]
+    return sorted(stats, key=lambda req: req.created_time)
+
+
 class C_SglangPrefillAdderHook(BaseHook):
     HOOK_CLASS_NAME = "PrefillAdder"
     HOOK_MODULE_NAME = "sglang.srt.managers.schedule_policy"
@@ -556,12 +570,9 @@ class C_SchedulerHook(BaseHook):
 
         def override_profile(req, *args, **kwargs):
             is_start_profile = req.req_type.name == "START_PROFILE"
-            stats: list[RequestStats] = []
-            for item in request_stats_manager.get_all_req_stats():
-                if item.rid is not None and item.input_length > 0:
-                    stats.append(item)
-
-            stats = sorted(stats, key=lambda req: req.created_time)
+            stats = select_profiled_request_stats(
+                request_stats_manager.get_all_req_stats()
+            )
 
             output_dir = Envs.output_dir()
             os.makedirs(output_dir, exist_ok=True)
