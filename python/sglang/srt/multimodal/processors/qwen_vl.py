@@ -46,7 +46,6 @@ from sglang.srt.multimodal.qwen_vl_media_processing import (
     IMAGE_FACTOR,
     MAX_PIXELS,
     MIN_PIXELS,
-    QWEN_PREFIX_STABLE_IMAGE_MODELS,
     _get_processor_video_config,
     preprocess_video_sync,
 )
@@ -930,8 +929,6 @@ class QwenVLImageProcessor(MediaArtifactCacheMixin, SGLangBaseProcessor):
             audio_token_id=self.mm_tokens.audio_token_id,
             mrope_positions=mrope_positions.clone(),
             mrope_position_delta=mrope_position_delta.clone(),
-            has_causal_image_positions=self.model_type
-            in QWEN_PREFIX_STABLE_IMAGE_MODELS,
         )
 
     def _normalize_prompt_for_fast_path(self, input_text, expected_image_count: int):
@@ -1124,13 +1121,9 @@ class QwenVLImageProcessor(MediaArtifactCacheMixin, SGLangBaseProcessor):
         )
 
         mrope_result = self._get_precomputed_mrope_from_output(ret)
-        has_causal_image_positions = (
-            self.model_type in QWEN_PREFIX_STABLE_IMAGE_MODELS
-            and mrope_result is None
-            and bool(image_data)
-            and not request_obj.video_data
-            and not request_obj.audio_data
-            and not any(self._is_preprocessed_input(item) for item in image_data)
+        # Caller-supplied positions are not derived from the prompt tokens.
+        has_causal_image_positions = mrope_result is None and not any(
+            self._is_preprocessed_input(item) for item in image_data or []
         )
         if mrope_result is None:
             if (

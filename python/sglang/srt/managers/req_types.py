@@ -377,11 +377,7 @@ class MultimodalDataItem(msgspec.Struct, kw_only=True, dict=True, array_like=Tru
 def _padding_binds_item(
     *, ids: np.ndarray, item: MultimodalDataItem, page_size: int
 ) -> bool:
-    if (
-        item.format != MultimodalInputFormat.NORMAL
-        or not isinstance(item.identity, bytes)
-        or len(item.identity) != 32
-    ):
+    if not isinstance(item.identity, bytes) or len(item.identity) != 32:
         return False
     # Recomputed from the identity, so scalar or overridden padding never binds.
     cycle = np.asarray(_compute_pad_values(item.cache_key), dtype=np.int64)
@@ -434,6 +430,10 @@ def media_kv_namespace_identities(
     cursor = 0
     unowned = ids >= MM_PAD_SHIFT_VALUE
     for item in mm_items:
+        # A caller-supplied processor output or embedding may carry positions
+        # for the whole prompt, so one such item unbinds every span.
+        if item.format != MultimodalInputFormat.NORMAL:
+            return all_identities
         if not isinstance(item.offsets, (tuple, list)) or not item.offsets:
             return all_identities
         for offset in item.offsets:
@@ -501,9 +501,10 @@ class MultimodalProcessorOutput(
     # for transformers-compatibility
     token_type_ids: Optional[torch.Tensor] = None
 
-    # Appending raw images preserves earlier model inputs and positions. Not
-    # implied by a model name, canonical sentinels, or caller-supplied embeddings.
-    has_causal_image_positions: bool = False
+    # Appending raw media leaves earlier model inputs, positions and attention
+    # unchanged. A processor clears it for cross-attention to a request-wide
+    # encoder state, and for caller-supplied positions or embeddings.
+    has_causal_image_positions: bool = True
 
     # A ClassVar, so it never goes on the wire. A processor's subclass sets it to
     # have wrap_shm_features also move large model_specific_data tensors to SHM.
@@ -711,7 +712,7 @@ class MultimodalInputs:
     media_nums_per_sample: Optional[List[int]] = None
     visible_frame_counts: Optional[torch.Tensor] = None
 
-    has_causal_image_positions: bool = False
+    has_causal_image_positions: bool = True
 
     def get_mrope_position_delta_on_device(self, device) -> torch.Tensor:
         # Rebuilding this from Python ints every decode step costs a blocking H2D copy.

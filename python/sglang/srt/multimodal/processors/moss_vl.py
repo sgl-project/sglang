@@ -606,6 +606,8 @@ class MossVLImageProcessor(SGLangBaseProcessor):
                     else None
                 ),
                 visible_frame_counts=visible_frame_counts,
+                # Cross-attention reads one request-wide vision prefix and mask.
+                has_causal_image_positions=False,
             )
         finally:
             self._remove_temp_video_paths(temp_video_paths)

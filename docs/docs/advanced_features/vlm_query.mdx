@@ -51,25 +51,35 @@ that collisions are impossible.
   preprocessing-cache lookup before verifying the supplied media.
 - Embedding caching and batch deduplication retain the full identity. In the KV
   cache key, each media span is padded with a repeating cycle of four 62-bit
-  sentinels derived from the item's identity. For native raw-image paths with
-  prefix-stable positions (Qwen2.5-VL, Qwen3-VL/MoE, Kimi K3/K3.1 and
-  Pixtral), a whole-page radix cache can share earlier turns when an image is
-  appended. On the raw-token path the first cacheable page touching **each**
-  span must contain its full four-word cycle. A page ending after only one
-  word is not a proof. The existing Qwen2.5-VL cache-only page proof remains
-  unchanged where enabled.
+  sentinels derived from the item's identity, so a whole-page radix cache
+  shares earlier turns when media are appended, and the text before media that
+  differ. This is on by default for every natively served multimodal model.
+  The first cacheable page touching **each** span must contain its full
+  four-word cycle: `--page-size` must be at least 4, and a span must not start
+  in the last three tokens of a page. A page ending after only one word is not
+  a proof. The existing Qwen2.5-VL cache-only page proof remains unchanged
+  where enabled.
 - Media that cannot hold the cycle (a span shorter than four tokens, missing or
   truncated offsets, model-specific scalar padding) are named in the KV
   namespace instead, together with every media before them and `cache_salt`.
   Such a request shares KV only with requests that start with the same media;
   media appended after the last such item still share through their spans.
-  Unknown processor semantics, external embeddings, session continuations and
-  unsupported cache geometry retain the full-request namespace. Deployments
-  using HiCache or PD must use the same model, processor, page geometry and
-  settings across participating workers. This feature does not project model
-  token IDs onto the storage or transfer wire. DCP may group physical pages;
-  the proof must fit the smallest participating page. DFLASH uses ordinary
-  target tokens; bigram-based speculative cache keys do not use this path. Set
+- A request names all of its media, and so shares KV only with requests that
+  carry the same media list, when prefix tokens cannot determine its KV:
+  - the model cross-attends to an encoder state built from the whole request
+    (Llama 3.2 Vision, Moss-VL, Whisper);
+  - any media arrives as processor output or precomputed embeddings, including
+    embeddings from an EPD encoder, or the request carries `input_embeds` or
+    positional embedding overrides;
+  - the request continues a streaming session;
+  - the page size is below 4, or DCP page grouping is not a multiple of it;
+  - the cache is keyed by token bigrams (EAGLE, EAGLE3 and frozen-KV MTP
+    speculative decoding), or is a storage-specific radix cache.
+
+  A processor for a model whose earlier inputs, positions or attention change
+  when media are appended must set `has_causal_image_positions=False` on its
+  output. Deployments using HiCache or PD must use the same model, processor,
+  page geometry and settings across participating workers. Set
   `SGLANG_FORCE_MM_KV_NAMESPACE=1` to name every media of every request in the
   namespace, which removes prefix sharing across different media lists.
 - Pin model revisions when sharing encoder caches. Clear caches or restart when

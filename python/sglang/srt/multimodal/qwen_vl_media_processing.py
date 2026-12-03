@@ -14,8 +14,6 @@ from sglang.srt.utils.video_decoder import VideoDecoderWrapper
 
 logger = logging.getLogger(__name__)
 
-QWEN_PREFIX_STABLE_IMAGE_MODELS = frozenset({"qwen2_5_vl", "qwen3_vl", "qwen3_vl_moe"})
-
 IMAGE_FACTOR = 28
 MIN_PIXELS = 4 * 28 * 28
 MAX_PIXELS = envs.SGLANG_IMAGE_MAX_PIXELS.get()

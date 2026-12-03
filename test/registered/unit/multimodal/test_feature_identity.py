@@ -1,5 +1,6 @@
 """Default VLM identity contract, independent of any model-specific opt-in."""
 
+import asyncio
 import itertools
 import pickle
 import runpy
@@ -9,7 +10,7 @@ from dataclasses import dataclass, replace
 from functools import partial
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import Mock, patch
+from unittest.mock import AsyncMock, Mock, patch
 
 import msgspec
 import torch
@@ -36,8 +37,9 @@ from sglang.srt.multimodal.cache.identity import (
     media_preprocess_kwargs,
 )
 from sglang.srt.multimodal.media_artifacts.base import MediaArtifactInput
-from sglang.srt.multimodal.modality import Modality
+from sglang.srt.multimodal.modality import Modality, MultimodalInputFormat
 from sglang.srt.multimodal.processors.llava import LlavaImageProcessor
+from sglang.srt.multimodal.processors.mlama import MllamaImageProcessor
 from sglang.srt.multimodal.processors.qwen_vl import QwenVLImageProcessor
 from sglang.srt.multimodal.processors.unlimited_ocr import UnlimitedOCRProcessor
 from sglang.srt.multimodal.transport.feature_transport import (
@@ -181,9 +183,6 @@ class TestFeatureIdentity(CustomTestCase):
         self.assertEqual(full.padded_input_ids, cached.padded_input_ids)
         self.assertTrue(full.has_causal_image_positions)
         self.assertTrue(cached.has_causal_image_positions)
-        self.assertFalse(
-            MultimodalProcessorOutput(mm_items=[]).has_causal_image_positions
-        )
 
     def test_transport_preserves_padding_until_frontend_finalization(self):
         processor = LlavaImageProcessor.__new__(LlavaImageProcessor)
@@ -395,7 +394,8 @@ class TestFeatureIdentity(CustomTestCase):
         """Requests must reuse the KV of every leading token whose input is equal.
 
         Text before different media, and the earlier turns of a session that
-        appends media, stay cached; different media at one position never do.
+        appends media, stay cached; a hit never reaches the first page of a span
+        whose media differ.
         """
         sys, a, b, c = [1] * 32, _media(1.0), _media(2.0), _media(3.0)
         clip = _media(4.0, Modality.AUDIO)
@@ -405,6 +405,8 @@ class TestFeatureIdentity(CustomTestCase):
         # A one-token clip cannot hold its identity, so it is named in the namespace.
         weak1 = [*turn1, (clip, [1]), [5] * 20]
         weak2 = [*weak1, (b, [32]), [6] * 20]
+        # Each further short clip renames the namespace, so nothing is reused.
+        weak3 = [*weak1, (_media(5.0, Modality.AUDIO), [1]), [6] * 20]
         whole = None
         # (cached, incoming, salt of the cached request, reused tokens)
         cases = (
@@ -416,6 +418,7 @@ class TestFeatureIdentity(CustomTestCase):
             (turn1, turn2, "other", 0),
             (turn1, weak1, "tenant", 0),
             (weak1, weak2, "tenant", whole),
+            (weak1, weak3, "tenant", 0),
         )
         grid = itertools.product(("radix", "python", "rust"), (1, 16), enumerate(cases))
         for kind, page_size, (index, case) in grid:
@@ -485,6 +488,19 @@ class TestFeatureIdentity(CustomTestCase):
             "truncated": (edited(bound_ids[: b_start + 6]), 2),
             "unowned_sentinel": (edited(bound_ids + [a.pad_value]), 2),
             "sentinel_without_media": ((bound_ids, []), 0),
+            "preprocessed_before_bound": (
+                (
+                    bound_ids,
+                    [
+                        msgspec.structs.replace(
+                            bound_items[0],
+                            format=MultimodalInputFormat.PROCESSOR_OUTPUT,
+                        ),
+                        bound_items[1],
+                    ],
+                ),
+                2,
+            ),
         }
         for name, ((ids, items), num_named) in cases.items():
             for force in (False, True):
@@ -500,6 +516,33 @@ class TestFeatureIdentity(CustomTestCase):
                             "sglang-mm-v1:" + structured_digest(("tenant", named)).hex()
                         )
                     self.assertEqual(req.cache_salt, expected)
+
+    def test_processors_share_appended_media_unless_they_opt_out(self):
+        """A processor that says nothing shares; cross-attention must not.
+
+        Mllama text attends to one encoder prefix of every image, so the KV of
+        an earlier turn changes when an image is appended.
+        """
+        ids, items = _prompt([1] * 16, (_media(1.0), [16]), [2] * 16)
+        mllama = MllamaImageProcessor.__new__(MllamaImageProcessor)
+        mllama.mm_tokens = SimpleNamespace(image_token_id=7)
+        mllama.load_mm_data = AsyncMock()
+        mllama.process_and_combine_mm_data_async = AsyncMock(
+            return_value=(items, torch.tensor(ids), None)
+        )
+        for output, salt in (
+            (MultimodalProcessorOutput(mm_items=items, input_ids=ids), "tenant"),
+            (
+                asyncio.run(mllama.process_mm_data_async([], "")),
+                "sglang-mm-v1:"
+                + structured_digest(("tenant", (items[0].cache_key,))).hex(),
+            ),
+        ):
+            with self.subTest(causal=output.has_causal_image_positions):
+                req = _mm_req(
+                    ids, output.mm_items, causal=output.has_causal_image_positions
+                )
+                self.assertEqual(req.cache_salt, salt)
 
     def test_raw_sharing_requires_causal_positions_and_a_complete_first_page(self):
         a, b = _media(1.0), _media(2.0)

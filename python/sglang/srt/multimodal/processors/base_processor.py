@@ -584,6 +584,8 @@ class BaseMultimodalProcessor(MultimodalProcessorMixin, ABC):
         """
         output = self.get_mm_data(prompt, embeddings, **kwargs)
         self._validate_precomputed_embedding_layout(output, embeddings)
+        # The encoder's embeddings arrive detached from the media they encode.
+        output.has_causal_image_positions = False
         return output
 
     @staticmethod

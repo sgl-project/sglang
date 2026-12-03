@@ -3401,16 +3401,9 @@ class Scheduler(
                     self.logical_page_size,
                 )
             )
-            # DFLASH uses ordinary target token IDs; EAGLE compares bigrams.
-            or not (self.spec_algorithm.is_none() or self.spec_algorithm.is_dflash())
-            or get_resolved_model_impl(self.model_config) != ModelImpl.SGLANG
-        ):
-            return 0
-        if type(tree) is UnifiedRadixCache and (
-            tree.linker is not None
-            or tree.is_swa_enabled
-            or tree.is_mamba_enabled
-            or tree.enable_session_radix_cache
+            # The EAGLE family keys the tree by token bigrams; every other
+            # algorithm keys it by the target's token IDs.
+            or self.spec_algorithm.is_eagle()
         ):
             return 0
         return self.page_size

@@ -11,6 +11,7 @@ from sglang.srt.managers.scheduler import Scheduler
 from sglang.srt.mem_cache.base_prefix_cache import InsertParams
 from sglang.srt.mem_cache.common import match_kv_cache
 from sglang.srt.mem_cache.radix_cache import RadixCache, RadixKey
+from sglang.srt.mem_cache.unified_radix_cache import UnifiedRadixCache
 from sglang.srt.multimodal.cache.digest import structured_digest
 from sglang.srt.multimodal.modality import Modality
 from sglang.srt.sampling.sampling_params import SamplingParams
@@ -47,30 +48,35 @@ def _request(items, length=48, salt="team-a", page_size=16):
 
 
 class TestMediaCacheNamespace(CustomTestCase):
-    def test_raw_page_geometry_handles_dcp_and_dflash_without_admitting_bigrams(self):
-        tree = RadixCache.__new__(RadixCache)
-        tree.disable = False
-        tree.logical_page_size = tree.page_size = 512
+    def test_raw_page_size_opts_out_only_bigram_keys_and_unaligned_pages(self):
+        radix = RadixCache.__new__(RadixCache)
+        radix.page_size = 512
+        unified = UnifiedRadixCache.__new__(UnifiedRadixCache)
+        unified.tree_core = SimpleNamespace(page_size=512)
         sched = SimpleNamespace(
-            tree_cache=tree,
             model_config=SimpleNamespace(is_multimodal=True),
             page_size=64,
             logical_page_size=512,
         )
-        with patch(
-            "sglang.srt.managers.scheduler.get_resolved_model_impl",
-            return_value="sglang",
+        algos = SpeculativeAlgorithm
+        for tree, algo, logical, expected in (
+            (radix, algos.NONE, 512, 64),
+            (unified, algos.NONE, 512, 64),
+            (radix, algos.DFLASH, 512, 64),
+            (unified, algos.DSPARK, 512, 64),
+            (unified, algos.NGRAM, 512, 64),
+            (unified, algos.STANDALONE, 512, 64),
+            (radix, algos.EAGLE, 512, 0),
+            (unified, algos.EAGLE3, 512, 0),
+            (unified, algos.FROZEN_KV_MTP, 512, 0),
+            (radix, algos.DFLASH, 100, 0),
         ):
-            for algo, logical, expected in (
-                (SpeculativeAlgorithm.NONE, 512, 64),
-                (SpeculativeAlgorithm.DFLASH, 512, 64),
-                (SpeculativeAlgorithm.EAGLE, 512, 0),
-                (SpeculativeAlgorithm.DFLASH, 100, 0),
-            ):
-                with self.subTest(algo=algo, logical=logical):
-                    sched.spec_algorithm = algo
-                    tree.logical_page_size = logical
-                    self.assertEqual(Scheduler._mm_raw_cache_page_size(sched), expected)
+            with self.subTest(tree=type(tree).__name__, algo=algo, logical=logical):
+                tree.disable = False
+                tree.logical_page_size = logical
+                sched.tree_cache = tree
+                sched.spec_algorithm = algo
+                self.assertEqual(Scheduler._mm_raw_cache_page_size(sched), expected)
 
     def assert_full_namespace(self, req):
         expected = structured_digest(
