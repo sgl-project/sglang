@@ -10,7 +10,6 @@ approximate path, including when layout/pooling fusion is disabled.
 from __future__ import annotations
 
 import os
-from functools import partial
 from typing import TYPE_CHECKING, NamedTuple
 
 import torch
@@ -57,10 +56,43 @@ def _dequantize_for_routing(
     return (q_bf16, k_bf16)
 
 
+class _CakeOperands(NamedTuple):
+    q_bhsd: torch.Tensor
+    k_bhsd: torch.Tensor
+    v_bhds: torch.Tensor
+    qs: torch.Tensor
+    ks: torch.Tensor
+
+
 class _BlockSelection(NamedTuple):
     index: torch.Tensor
     topk: int
     block_counts: torch.Tensor | None = None
+
+
+def _pack_unfused(operands: UlyssesQKV) -> _CakeOperands:
+    q_int8, k_int8, v_fp8 = operands.q, operands.k, operands.v
+    q_scale, k_scale = operands.q_scale, operands.k_scale
+    used_sequence = operands.used_sequence
+    q_bhsd = q_int8[:, :used_sequence].transpose(1, 2).contiguous()
+    k_bhsd = k_int8[:, :used_sequence].transpose(1, 2).contiguous()
+    v_slots = (used_sequence + BLOCK - 1) // BLOCK * BLOCK
+    v_bhds = v_fp8[..., :v_slots].transpose(1, 2).contiguous()
+    qs = q_scale[:, :, : (used_sequence + 127) // 128 * 4].contiguous()
+    ks = k_scale[:, :, : (used_sequence + BLOCK - 1) // BLOCK].contiguous()
+    return _CakeOperands(q_bhsd, k_bhsd, v_bhds, qs, ks)
+
+
+def _pack_fused(operands: UlyssesQKV) -> _CakeOperands:
+    from .cake_prepost_kernels import pack_cake_operands
+
+    q_int8, k_int8, v_fp8 = operands.q, operands.k, operands.v
+    q_scale, k_scale = operands.q_scale, operands.k_scale
+    used_sequence = operands.used_sequence
+    q_bhsd, k_bhsd, v_bhds, qs, ks = pack_cake_operands(
+        q_int8, k_int8, v_fp8, q_scale, k_scale, used_sequence
+    )
+    return _CakeOperands(q_bhsd, k_bhsd, v_bhds, qs, ks)
 
 
 def _route_dense(q_bhsd: torch.Tensor) -> _BlockSelection:
@@ -75,71 +107,94 @@ def _route_dense(q_bhsd: torch.Tensor) -> _BlockSelection:
     return _BlockSelection(dense, num_blocks)
 
 
-class PreparedSubBlockSageAttention:
-    """Route and consume prepared INT8/FP8 operands without requantization.
+def _attention_forward(
+    operands: UlyssesQKV,
+    packed: _CakeOperands,
+    selection: _BlockSelection,
+    *,
+    softmax_scale: float,
+) -> torch.Tensor:
+    q_bhsd, k_bhsd, v_bhds, qs, ks = packed
+    index, topk, block_counts = selection
+    used_sequence = operands.used_sequence
+    v_scale = operands.v_scale
+    return load_bsa_attn_sm120_blk64_sage_fwd()(
+        q_bhsd,
+        k_bhsd,
+        v_bhds,
+        qs,
+        ks,
+        v_scale,
+        index,
+        topk,
+        block_sizes=_cached_block_sizes(used_sequence, q_bhsd.device),
+        q2k_block_nums=block_counts,
+        softmax_scale=softmax_scale,
+        out=torch.empty_like(q_bhsd, dtype=torch.bfloat16),
+        uniform_block_count=block_counts is None,
+        contiguous_block_indices=False,
+        backend="cake",
+    )
 
-    The caller admits only sparse steps; dense warmup retains the native path.
+
+def _output_unfused(
+    attn: torch.Tensor, out: torch.Tensor, operands: UlyssesQKV
+) -> None:
+    used_sequence = operands.used_sequence
+    global_sequence = operands.logical_sequence
+    output_dtype = operands.input_dtype
+    if used_sequence != global_sequence:
+        out.zero_()
+    out[:, :used_sequence] = attn.transpose(1, 2).to(output_dtype)
+
+
+def _output_fused(attn: torch.Tensor, out: torch.Tensor, operands: UlyssesQKV) -> None:
+    from .cake_prepost_kernels import write_cake_output
+
+    used_sequence = operands.used_sequence
+    global_sequence = operands.logical_sequence
+    write_cake_output(attn, out, used_sequence, global_sequence)
+
+
+class PreparedSubBlockSageAttention:
+    """Compose layout packing, routing, CAKE forward and output writeback.
+
+    Sparse routing and output writeback each have fused/unfused implementations.
+    Dense indices are also used for non-video/mixed query blocks.
     """
 
-    def __init__(self, schedule: SubBlockSparseSchedule, query_block_mask=None):
+    def __init__(
+        self,
+        schedule: SubBlockSparseSchedule,
+        query_block_mask=None,
+        *,
+        softmax_scale: float,
+    ):
         self.schedule = schedule
+        self._softmax_scale = softmax_scale
         self.query_block_mask = query_block_mask
         self.router = SubBlockRouter(n_k=schedule.n_k, n_q=schedule.n_q)
-
-    def __call__(self, operands: UlyssesQKV, *, softmax_scale: float) -> torch.Tensor:
-        if operands.layout != "sage2_sm89_sm120":
-            raise ValueError("SM120 SubBlock CAKE requires sage2_sm89_sm120 operands")
-        q_int8, k_int8, v_fp8 = operands.q, operands.k, operands.v
-        q_scale, k_scale, v_scale = (
-            operands.q_scale,
-            operands.k_scale,
-            operands.v_scale,
+        self._fused_prepost = (
+            os.environ.get("SGLANG_DIFFUSION_H3_SAGE_FUSED_PREPOST", "1") != "0"
         )
+
+    def _route_fused(self, operands: UlyssesQKV) -> _BlockSelection:
+        from .cake_prepost_kernels import mixed_row_indices, route_prequantized
+
+        softmax_scale = self._softmax_scale
+        q_int8, k_int8, k_scale = operands.q, operands.k, operands.k_scale
         used_sequence = operands.used_sequence
-        global_sequence = operands.logical_sequence
-        output_dtype = operands.input_dtype
-        out = torch.empty_like(q_int8, dtype=output_dtype)
-        fused = (
-            q_int8.is_cuda
-            and os.environ.get("SGLANG_DIFFUSION_H3_SAGE_FUSED_PREPOST", "1") != "0"
+        index, topk = route_prequantized(
+            q_int8,
+            k_int8,
+            k_scale,
+            used_sequence,
+            self.schedule.n_q,
+            self.schedule.n_k,
+            self.schedule.sparsity,
+            softmax_scale,
         )
-        if fused:
-            from .cake_prepost_kernels import (
-                mixed_row_indices,
-                pack_cake_operands,
-                route_prequantized,
-                write_cake_output,
-            )
-
-            q_bhsd, k_bhsd, v_bhds, qs, ks = pack_cake_operands(
-                q_int8, k_int8, v_fp8, q_scale, k_scale, used_sequence
-            )
-            index, topk = route_prequantized(
-                q_int8,
-                k_int8,
-                k_scale,
-                used_sequence,
-                self.schedule.n_q,
-                self.schedule.n_k,
-                self.schedule.sparsity,
-                softmax_scale,
-            )
-        else:
-            q_bhsd = q_int8[:, :used_sequence].transpose(1, 2).contiguous()
-            k_bhsd = k_int8[:, :used_sequence].transpose(1, 2).contiguous()
-            v_slots = (used_sequence + BLOCK - 1) // BLOCK * BLOCK
-            v_bhds = v_fp8[..., :v_slots].transpose(1, 2).contiguous()
-            qs = q_scale[:, :, : (used_sequence + 127) // 128 * 4].contiguous()
-            ks = k_scale[:, :, : (used_sequence + BLOCK - 1) // BLOCK].contiguous()
-            q_route, k_route = _dequantize_for_routing(q_bhsd, k_bhsd, ks)
-            plan = self.router.route(
-                q_route.transpose(1, 2),
-                k_route.transpose(1, 2),
-                sparsity=self.schedule.sparsity,
-                softmax_scale=softmax_scale,
-            )
-            index, topk = plan.index, plan.topk
-        batch, heads = q_bhsd.shape[:2]
+        heads = q_int8.shape[2]
         num_blocks = (used_sequence + BLOCK - 1) // BLOCK
         logger.info_once(
             f"Prepared Sage SubBlock active: S={used_sequence} heads={heads} "
@@ -147,53 +202,69 @@ class PreparedSubBlockSageAttention:
         )
         block_counts = None
         if self.query_block_mask is not None:
-            if fused:
-                index, block_counts = mixed_row_indices(
-                    index, self.query_block_mask, num_blocks
-                )
-            else:
-                mask = self.query_block_mask.to(
-                    device=q_bhsd.device, dtype=torch.bool
-                ).view(-1)
-                if mask.numel() != num_blocks:
-                    raise ValueError(
-                        "H3 sparse query-block mask does not match the live sequence"
-                    )
-                dense = _route_dense(q_bhsd).index
-                dense[..., :topk] = torch.where(
-                    mask.view(1, 1, -1, 1), index, dense[..., :topk]
-                )
-                block_counts = (
-                    torch.where(mask.view(1, 1, -1), topk, num_blocks)
-                    .expand(batch, heads, num_blocks)
-                    .to(torch.int32)
-                    .contiguous()
-                )
-                index = dense
+            index, block_counts = mixed_row_indices(
+                index, self.query_block_mask, num_blocks
+            )
             topk = num_blocks
-        attn = load_bsa_attn_sm120_blk64_sage_fwd()(
-            q_bhsd,
-            k_bhsd,
-            v_bhds,
-            qs,
-            ks,
-            v_scale,
-            index,
-            topk,
-            block_sizes=_cached_block_sizes(used_sequence, q_bhsd.device),
-            q2k_block_nums=block_counts,
+        return _BlockSelection(index, topk, block_counts)
+
+    def _route_unfused(self, packed: _CakeOperands) -> _BlockSelection:
+        softmax_scale = self._softmax_scale
+        q_bhsd, k_bhsd, _, _, ks = packed
+        q_route, k_route = _dequantize_for_routing(q_bhsd, k_bhsd, ks)
+        plan = self.router.route(
+            q_route.transpose(1, 2),
+            k_route.transpose(1, 2),
+            sparsity=self.schedule.sparsity,
             softmax_scale=softmax_scale,
-            out=torch.empty_like(q_bhsd, dtype=torch.bfloat16),
-            uniform_block_count=block_counts is None,
-            contiguous_block_indices=False,
-            backend="cake",
         )
+        index, topk = plan.index, plan.topk
+        batch, heads, used_sequence, _ = q_bhsd.shape
+        num_blocks = (used_sequence + BLOCK - 1) // BLOCK
+        logger.info_once(
+            f"Prepared Sage SubBlock active: S={used_sequence} heads={heads} "
+            f"keeping {topk}/{num_blocks} key blocks per sparse query block"
+        )
+        block_counts = None
+        if self.query_block_mask is not None:
+            mask = self.query_block_mask.to(
+                device=q_bhsd.device, dtype=torch.bool
+            ).view(-1)
+            if mask.numel() != num_blocks:
+                raise ValueError(
+                    "H3 sparse query-block mask does not match the live sequence"
+                )
+            dense = _route_dense(q_bhsd).index
+            dense[..., :topk] = torch.where(
+                mask.view(1, 1, -1, 1), index, dense[..., :topk]
+            )
+            block_counts = (
+                torch.where(mask.view(1, 1, -1), topk, num_blocks)
+                .expand(batch, heads, num_blocks)
+                .to(torch.int32)
+                .contiguous()
+            )
+            index = dense
+            topk = num_blocks
+        return _BlockSelection(index, topk, block_counts)
+
+    def __call__(self, operands: UlyssesQKV) -> torch.Tensor:
+        if operands.layout != "sage2_sm89_sm120":
+            raise ValueError("SM120 SubBlock CAKE requires sage2_sm89_sm120 operands")
+        q_int8 = operands.q
+        output_dtype = operands.input_dtype
+        out = torch.empty_like(q_int8, dtype=output_dtype)
+        fused = self._fused_prepost and q_int8.is_cuda
+        packed = _pack_fused(operands) if fused else _pack_unfused(operands)
         if fused:
-            write_cake_output(attn, out, used_sequence, global_sequence)
+            selection = self._route_fused(operands)
         else:
-            if used_sequence != global_sequence:
-                out.zero_()
-            out[:, :used_sequence] = attn.transpose(1, 2).to(output_dtype)
+            selection = self._route_unfused(packed)
+        attn = _attention_forward(
+            operands, packed, selection, softmax_scale=self._softmax_scale
+        )
+        output = _output_fused if fused else _output_unfused
+        output(attn, out, operands)
         return out
 
 
@@ -276,9 +347,8 @@ def prepared_subblock_sage_attention_forward(
         raise ValueError(
             "H3 prepared Sage QKV requires the live sparse query-block mask"
         )
-    attention = partial(
-        PreparedSubBlockSageAttention(impl.schedule, query_block_mask),
-        softmax_scale=impl.softmax_scale,
+    attention = PreparedSubBlockSageAttention(
+        impl.schedule, query_block_mask, softmax_scale=impl.softmax_scale
     )
     result = sage_ulysses.prepared_sage_ulysses_forward(
         query,
