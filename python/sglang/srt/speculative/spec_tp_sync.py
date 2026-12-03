@@ -33,6 +33,8 @@ class SpecTpSyncSite(IntEnum):
     DFLASH_ACCEPT_SAMPLE = 14
     DFLASH_ACCEPT_GREEDY = 15
     DFLASH_TARGET = 16
+    # The block every rank verifies and, under simulated acceptance, commits.
+    DFLASH_DRAFT = 20
 
     DFLY_ACCEPT_GREEDY = 18
     DFLY_ACCEPT_SAMPLE = 19
@@ -52,6 +54,7 @@ _RNG = frozenset(
         SpecTpSyncSite.DSPARK_ACCEPT_SAMPLE,
         SpecTpSyncSite.DSPARK_TARGET,
         SpecTpSyncSite.DFLASH_SELECTOR,
+        SpecTpSyncSite.DFLASH_DRAFT,
         SpecTpSyncSite.DFLASH_ACCEPT_SAMPLE,
         SpecTpSyncSite.DFLASH_TARGET,
         SpecTpSyncSite.DFLY_ACCEPT_SAMPLE,
