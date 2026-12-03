@@ -66,6 +66,7 @@ from sglang.srt.mem_cache.buffer_mode.storage_existence_cache import (
 from sglang.srt.mem_cache.capacity import owner_rows_ready
 from sglang.srt.mem_cache.common import RetractionBackup
 from sglang.srt.mem_cache.hicache_storage import (
+    HiCacheStorageConfig,
     PoolHitPolicy,
     PoolName,
     PoolTransfer,
@@ -220,6 +221,7 @@ class _OngoingPrefetch(NamedTuple):
     operation: PrefetchOperation
     anchor_lock_params: DecLockRefParams
     comp_xfers: dict[ComponentType, list[PoolTransfer]]
+    rotation_base: Optional[int] = None
 
 
 class UnifiedRadixCache(BasePrefixCache):
@@ -765,11 +767,10 @@ class UnifiedRadixCache(BasePrefixCache):
         # Convert the request's raw-token skip boundary to page-aligned radix-key units.
         if self.linker is None:
             return nullcontext()
-        skip_key = RadixKey(
+        skip_key = RadixKey.from_req(
+            req,
             token_ids[: req.linker_offload_skip_prefix_len],
-            req.extra_key,
             is_bigram=self.tree_core.is_eagle,
-            cache_salt=req.cache_salt,
         ).page_aligned(self.page_size)
         return self.linker.skip_offload_prefix(len(skip_key))
 
@@ -1728,11 +1729,10 @@ class UnifiedRadixCache(BasePrefixCache):
         for comp in self._components_tuple:
             effective_cache_len = comp.floor_cache_len(effective_cache_len)
 
-        radix_key = RadixKey(
+        radix_key = RadixKey.from_req(
+            req,
             token_ids[:effective_cache_len],
-            req.extra_key,
             is_bigram=self.tree_core.is_eagle,
-            cache_salt=req.cache_salt,
         )
 
         if (
@@ -1798,11 +1798,10 @@ class UnifiedRadixCache(BasePrefixCache):
         # Split the leaf at the prompt boundary so eviction can drop the output
         # KV without the prompt. prev_prefix_len keeps the overlapping indices
         # from being freed as duplicates.
-        prompt_key = RadixKey(
+        prompt_key = RadixKey.from_req(
+            req,
             req.origin_input_ids,
-            req.extra_key,
             is_bigram=self.tree_core.is_eagle,
-            cache_salt=req.cache_salt,
         ).page_aligned(self.page_size)
         if (
             len(self._components_tuple) == 1
@@ -1925,11 +1924,10 @@ class UnifiedRadixCache(BasePrefixCache):
             if cache_len is not None:
                 effective_cache_len = min(effective_cache_len, cache_len)
 
-        radix_key = RadixKey(
+        radix_key = RadixKey.from_req(
+            req,
             token_ids[:effective_cache_len],
-            req.extra_key,
             is_bigram=self.tree_core.is_eagle,
-            cache_salt=req.cache_salt,
         )
         if envs.SGLANG_OPT_UNIFIED_CACHE_FREE_OUT_OF_WINDOW_SLOTS.get():
             for comp in self._components_tuple:
@@ -2734,6 +2732,31 @@ class UnifiedRadixCache(BasePrefixCache):
             )
         return metadata
 
+    def _uses_sharded_storage(self) -> bool:
+        config = getattr(self.cache_controller, "storage_config", None)
+        return isinstance(config, HiCacheStorageConfig) and config.kv_sharded_store
+
+    def _prefetch_rotation_base(
+        self, anchor_node_id: NodeId, prefetch_key: RadixKey
+    ) -> Optional[int]:
+        """Logical-page KV sharding: the rotation an L3 prefetch's host bounce is
+        drawn in. A chain keeps its anchor's base; a root anchor adopts a chain
+        that took the prefix since issue, else starts one seeded like a new
+        extend. None when sharding is off."""
+        if not self._uses_sharded_storage():
+            return None
+        tree_core = self.tree_core
+        if tree_core.is_root(anchor_node_id):
+            base = tree_core.rotation_base_below(anchor_node_id, prefetch_key)
+            return (
+                self.token_to_kv_pool_allocator.least_full_class()
+                if base is None
+                else base
+            )
+        base = tree_core.rotation_base_of(anchor_node_id)
+        assert base is not None, "a sharded chain node carries a rotation base"
+        return base
+
     def query_storage_hit_length(
         self,
         last_host_node_id: NodeId,
@@ -2795,6 +2818,7 @@ class UnifiedRadixCache(BasePrefixCache):
         storage_hit_end: Optional[int] = None,
         *,
         kv_hints: Optional[KvHintsEnvelope] = None,
+        request_cache_salt: str | None | msgspec.UnsetType = msgspec.UNSET,
     ) -> Optional[bool]:
         if not self.enable_storage or self.cache_controller is None:
             return
@@ -2845,6 +2869,7 @@ class UnifiedRadixCache(BasePrefixCache):
             extra_key=extra_key,
             is_bigram=self.tree_core.is_eagle,
             cache_salt=cache_salt,
+            request_cache_salt=request_cache_salt,
         ).page_aligned(self.page_size)
         assume_stored = (
             assume_stored and storage_start + len(prefetch_key) == storage_hit_end
@@ -3227,6 +3252,7 @@ class UnifiedRadixCache(BasePrefixCache):
             _,
             anchor_lock_params,
             comp_xfers,
+            rotation_base,
         ) = self.ongoing_prefetch[request]
 
         # All PP/TP ranks will get the same `min_completed_tokens`, because `completed_tokens`
@@ -3258,12 +3284,12 @@ class UnifiedRadixCache(BasePrefixCache):
                 request, completed_tokens, hash_value
             )
 
-        fetched_key = prefetch_key[:completed_tokens]
         insert_result = self.tree_core.insert_host(
             last_host_node_id,
-            fetched_key,
+            prefetch_key[:completed_tokens],
             host_indices[:completed_tokens],
             hash_value[: completed_tokens // self.page_size],
+            rotation_base=rotation_base,
         )
 
         # Apply the host-insert walk's actions before the transfer commit.
@@ -3830,6 +3856,7 @@ class UnifiedRadixCache(BasePrefixCache):
                 extra_key=old_key.extra_key,
                 is_bigram=old_key.is_bigram,
                 cache_salt=old_key.cache_salt,
+                request_cache_salt=old_key.request_cache_salt,
             )
         )
         self.ongoing_prefetch[request] = info
@@ -3961,12 +3988,20 @@ class UnifiedRadixCache(BasePrefixCache):
             # shortened recovery boundary may be invalid in storage; only
             # full-only models may truncate the prefix to fit host capacity.
             allow_partial = not info.comp_xfers
+            rotation_base = self._prefetch_rotation_base(
+                info.anchor_node_id, info.prefetch_key
+            )
             host_indices, alloc_len = cc.allocate_storage_hit(
                 operation,
                 hit_tokens,
                 allow_partial=allow_partial,
                 min_tokens=self.prefetch_threshold if allow_partial else hit_tokens,
                 evict_host=self.evict_host,
+                start_owner=(
+                    rotation_base + operation.storage_start // self.page_size
+                    if rotation_base is not None
+                    else None
+                ),
             )
             if host_indices is None:
                 self._finish_storage_prefetch(
@@ -4001,7 +4036,9 @@ class UnifiedRadixCache(BasePrefixCache):
             operation.storage_hit_count = alloc_len
             operation.hash_value = operation.hash_value[: alloc_len // self.page_size]
             operation.host_indices = host_indices
-            self.ongoing_prefetch[request] = info._replace(host_indices=host_indices)
+            self.ongoing_prefetch[request] = info._replace(
+                host_indices=host_indices, rotation_base=rotation_base
+            )
             cc.prefetch_buffer.put(operation)
             return True
 

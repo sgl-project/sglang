@@ -2,6 +2,7 @@
 title: MiniMax-M2
 metatags:
     description: "Deploy MiniMax-M2 with SGLang - community contribution guide for MiniMax M2 model deployment."
+modalities: [text]
 ---
 
 import { MiniMaxM2Deployment } from '/src/snippets/autoregressive/minimax-m2-deployment.jsx';
