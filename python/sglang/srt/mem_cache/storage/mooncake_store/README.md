@@ -391,6 +391,16 @@ python -m sglang.launch_server \
     --hicache-storage-backend-extra-config '{"master_server_address": "127.0.0.1:50051", "enable_group_semantics": true}'
 ```
 
+**Co-locating Write Batches (`colocate_write_batches`):**
+
+By default Mooncake places every object on a random segment, so one prefix is spread over all segments and losing any segment cuts almost every prefix at its first missing page. When `colocate_write_batches` is set to `true`, SGLang passes the batch's first page key as Mooncake `placement_affinity_ids` for every object of a write batch, across ranks and pools, so the master places the batch on one segment. Losing a segment then only loses the batches placed on it.
+
+This option is disabled by default. It requires a Mooncake version that exposes `ReplicateConfig.placement_affinity_ids`; with an older package SGLang prints a warning and keeps the default placement.
+
+```bash
+--hicache-storage-backend-extra-config '{"master_server_address": "127.0.0.1:50051", "colocate_write_batches": true}'
+```
+
 **HiCache Related Parameters for SGLang Server**
 
 For a comprehensive overview of HiCache-related parameters, please refer to [this document](https://docs.sglang.io/advanced_features/hicache_design.html#related-parameters).
