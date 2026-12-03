@@ -13,7 +13,8 @@
 """Nemotron Shortcut: the GDP / SDSA hybrid text stack and the Pixtral vision tower.
 
 Tensor parallel shards GDP and attention by head and the experts by intermediate
-size; the SDSA indexer, the MoE router and latent projections are replicated.
+size, or by expert under --ep-size; the SDSA indexer, the MoE router and latent
+projections are replicated.
 """
 
 from __future__ import annotations
@@ -49,7 +50,11 @@ from sglang.srt.layers.logits_processor import LogitsProcessor
 from sglang.srt.layers.moe.ep_moe.layer import get_moe_impl_class
 from sglang.srt.layers.moe.fused_moe_triton.layer import FusedMoE
 from sglang.srt.layers.moe.topk import TopK
-from sglang.srt.layers.moe.utils import RoutingMethodType, get_moe_runner_backend
+from sglang.srt.layers.moe.utils import (
+    RoutingMethodType,
+    get_moe_a2a_backend,
+    get_moe_runner_backend,
+)
 from sglang.srt.layers.quantization import QuantizationConfig
 from sglang.srt.layers.radix_attention import RadixAttention
 from sglang.srt.layers.radix_linear_attention import RadixLinearAttention
@@ -718,11 +723,7 @@ class NemotronShortcutForConditionalGeneration(nn.Module):
     ):
         super().__init__()
         text_config = config.get_text_config()
-        parallel = get_parallel()
-        if parallel.attn_tp_size != parallel.tp_size or parallel.moe_ep_size != 1:
-            raise NotImplementedError(
-                "Nemotron Shortcut supports tensor parallel only (no DP attention, EP=1)."
-            )
+        _check_parallel_layout()
         self.config = config
         self.text_config = text_config
         self.quant_config = quant_config
@@ -840,6 +841,26 @@ _FUSED_EXPERT_TENSORS = {
     "down_proj": ("w2_weight", "w2"),
     "down_proj_scale": ("w2_weight_scale_inv", "w2"),
 }
+
+
+def _check_parallel_layout() -> None:
+    """Attention is tensor parallel. The experts shard by intermediate size and,
+    with --ep-size, by expert, but every rank runs its experts on every token:
+    the routed partial sums then add up in one all-reduce over the TP group."""
+    parallel = get_parallel()
+    unsupported = []
+    if parallel.attn_tp_size != parallel.tp_size:
+        unsupported.append("DP or context-parallel attention")
+    if parallel.attn_dcp_size != 1:
+        unsupported.append("decode context parallel")
+    if parallel.moe_dp_size != 1:
+        unsupported.append("MoE data parallel")
+    if parallel.moe_ep_size > 1 and not get_moe_a2a_backend().is_none():
+        unsupported.append("an MoE all-to-all backend")
+    if unsupported:
+        raise NotImplementedError(
+            f"Nemotron Shortcut does not support {', '.join(unsupported)}."
+        )
 
 
 def nemotron_shortcut_expert_params_mapping(num_experts: int):

@@ -29,8 +29,10 @@ from sglang.srt.configs.nemotron_shortcut import (  # noqa: E402
 from sglang.srt.layers.attention.linear.gdp_backend import (  # noqa: E402
     build_gdp_track_plan,
 )
+from sglang.srt.layers.moe.utils import MoeA2ABackend  # noqa: E402
 from sglang.srt.models.nemotron_shortcut import (  # noqa: E402
     NemotronShortcutGDPMixer,
+    _check_parallel_layout,
     _fp8_linear_scale_name,
     gdp_in_proj_blocks,
     shard_gdp_rows,
@@ -38,6 +40,8 @@ from sglang.srt.models.nemotron_shortcut import (  # noqa: E402
 from sglang.srt.multimodal.processors.nemotron_shortcut import (  # noqa: E402
     NemotronShortcutMMProcessor,
 )
+
+_MODEL = "sglang.srt.models.nemotron_shortcut"
 
 register_cpu_ci(est_time=20, suite="base-a-test-cpu")
 
@@ -227,6 +231,42 @@ class TestGDPHeadSharding(CustomTestCase):
                 torch.arange(conv_rows) + offset, conv_blocks, rank=rank, size=2
             )
             self.assertEqual(in_conv.tolist(), from_conv.tolist())
+
+
+def _parallel(**overrides):
+    fields = dict(
+        tp_size=4, attn_tp_size=4, attn_dcp_size=1, moe_dp_size=1, moe_ep_size=1
+    )
+    fields.update(overrides)
+    return SimpleNamespace(**fields)
+
+
+class TestParallelLayout(CustomTestCase):
+    """Every rank must run its experts on every token: the routed partial sums
+    are added by one all-reduce over the TP group."""
+
+    def _check(self, parallel, a2a=MoeA2ABackend.NONE):
+        with (
+            patch(f"{_MODEL}.get_parallel", return_value=parallel),
+            patch(f"{_MODEL}.get_moe_a2a_backend", return_value=a2a),
+        ):
+            _check_parallel_layout()
+
+    def test_tensor_and_expert_parallel_are_accepted(self):
+        self._check(_parallel())
+        self._check(_parallel(moe_ep_size=4))
+        self._check(_parallel(moe_ep_size=2))
+
+    def test_other_layouts_are_rejected(self):
+        for parallel, a2a in (
+            (_parallel(attn_tp_size=2), MoeA2ABackend.NONE),
+            (_parallel(attn_dcp_size=2), MoeA2ABackend.NONE),
+            (_parallel(moe_dp_size=2), MoeA2ABackend.NONE),
+            (_parallel(moe_ep_size=4), MoeA2ABackend.DEEPEP),
+        ):
+            with self.subTest(parallel=parallel, a2a=a2a):
+                with self.assertRaises(NotImplementedError):
+                    self._check(parallel, a2a)
 
 
 class TestDecayClamp(CustomTestCase):
