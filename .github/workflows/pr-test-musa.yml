@@ -230,6 +230,7 @@ jobs:
           pytest test/registered/kernels/ops/speculative/test_eagle_utils.py
           pytest test/registered/kernels/ops/speculative/test_ngram_utils.py
           pytest test/registered/kernels/ops/speculative/test_speculative_sampling.py
+          pytest test/registered/kernels/ops/attention/test_flash_attention_v3_musa.py
           pytest python/sglang/kernels/aot/tests/test_torch_defaults_reset.py
 
 

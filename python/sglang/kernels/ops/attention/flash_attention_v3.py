@@ -87,6 +87,94 @@ def _load_fa3_kernel_from_sgl_fa3():
     }
 
 
+def _flash_attn_varlen_func_musa_fp32(
+    q,
+    k,
+    v,
+    *,
+    cu_seqlens_q,
+    cu_seqlens_k,
+    seqused_q,
+    seqused_k,
+    page_table,
+    softmax_scale,
+    causal,
+    qv,
+    q_descale,
+    k_descale,
+    v_descale,
+    window_size,
+    attention_chunk,
+    softcap,
+    pack_gqa,
+    only_qv,
+    return_softmax_lse,
+    sinks,
+    out,
+):
+    if any(
+        value is not None
+        for value in (
+            seqused_q,
+            seqused_k,
+            page_table,
+            qv,
+            q_descale,
+            k_descale,
+            v_descale,
+            attention_chunk,
+            softcap,
+            sinks,
+        )
+    ):
+        raise NotImplementedError(
+            "MUSA float32 FlashAttention fallback does not support paged or "
+            "quantized attention"
+        )
+    if window_size not in (None, (-1, -1)):
+        raise NotImplementedError(
+            "MUSA float32 FlashAttention fallback does not support sliding windows"
+        )
+    if pack_gqa or only_qv or return_softmax_lse:
+        raise NotImplementedError(
+            "MUSA float32 FlashAttention fallback does not support packed GQA, "
+            "only_qv, or LSE output"
+        )
+
+    q_offsets = [0, q.shape[0]] if cu_seqlens_q is None else cu_seqlens_q.tolist()
+    k_offsets = [0, k.shape[0]] if cu_seqlens_k is None else cu_seqlens_k.tolist()
+    if len(q_offsets) != len(k_offsets):
+        raise ValueError("cu_seqlens_q and cu_seqlens_k must have the same batch size")
+
+    outputs = []
+    for q_start, q_end, k_start, k_end in zip(
+        q_offsets, q_offsets[1:], k_offsets, k_offsets[1:]
+    ):
+        if q_start == q_end:
+            continue
+        q_i = q[q_start:q_end].transpose(0, 1).unsqueeze(0)
+        k_i = k[k_start:k_end].transpose(0, 1).unsqueeze(0)
+        v_i = v[k_start:k_end].transpose(0, 1).unsqueeze(0)
+        outputs.append(
+            torch.nn.functional.scaled_dot_product_attention(
+                q_i,
+                k_i,
+                v_i,
+                dropout_p=0.0,
+                is_causal=causal,
+                scale=softmax_scale,
+            )
+            .squeeze(0)
+            .transpose(0, 1)
+        )
+
+    result = torch.cat(outputs, dim=0)
+    if out is not None:
+        out.copy_(result)
+        return out
+    return result
+
+
 @cache_once
 def _is_fa3_supported() -> bool:
     #  There some fa3 FYI
@@ -257,6 +345,32 @@ def flash_attn_varlen_func(
                 softcap=softcap,
                 return_attn_probs=return_softmax_lse,
             )
+
+    if is_musa() and q.dtype == torch.float32:
+        return _flash_attn_varlen_func_musa_fp32(
+            q,
+            k,
+            v,
+            cu_seqlens_q=cu_seqlens_q,
+            cu_seqlens_k=cu_seqlens_k,
+            seqused_q=seqused_q,
+            seqused_k=seqused_k,
+            page_table=page_table,
+            softmax_scale=softmax_scale,
+            causal=causal,
+            qv=qv,
+            q_descale=q_descale,
+            k_descale=k_descale,
+            v_descale=v_descale,
+            window_size=window_size,
+            attention_chunk=attention_chunk,
+            softcap=softcap,
+            pack_gqa=pack_gqa,
+            only_qv=only_qv,
+            return_softmax_lse=return_softmax_lse,
+            sinks=sinks,
+            out=out,
+        )
 
     kwargs = {
         "q": q,
