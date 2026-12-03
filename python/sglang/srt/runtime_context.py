@@ -769,6 +769,7 @@ class ForwardFlags:
             "lora_batch_layout",
             "sp_active",
             "attn_tp_sequence_sharded",
+            "moe_input_attn_tp_sliced",
         }
     )
 
