@@ -282,7 +282,6 @@ def try_get_optimal_moe_config(
     from sglang.srt.layers.moe.moe_runner.triton_utils import (
         get_config,
         get_config_lookup,
-        get_down_config,
     )
 
     lookup = get_config_lookup()
@@ -293,6 +292,8 @@ def try_get_optimal_moe_config(
     override_config = get_config()
     if override_config:
         config = override_config
+        from sglang.srt.layers.moe.moe_runner.triton_utils import get_down_config
+
         override_down_config = get_down_config()
         if return_down_config and override_down_config is not None:
             down_config = dict(override_down_config)

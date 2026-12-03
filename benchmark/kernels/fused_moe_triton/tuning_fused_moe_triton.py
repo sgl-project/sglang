@@ -14,6 +14,7 @@ import triton
 from common_utils import (
     BenchmarkConfig,
     get_config_filename,
+    get_config_n,
     get_configs_compute_bound,
     get_default_batch_sizes,
     get_model_config,
@@ -50,12 +51,13 @@ def get_runtime_down_config(
     per_channel_quant: bool,
     block_shape: Optional[List[int]],
     is_gated: bool,
+    use_int4_w4a16: bool,
 ) -> Optional[Dict[str, Any]]:
     """The `_down` config the server pairs with any up config at this batch size, or
     None when no `_down` config file exists and the server reuses the up config."""
     down_configs = get_moe_configs(
         num_experts,
-        shard_intermediate_size // 2 if is_gated else shard_intermediate_size,
+        get_config_n(shard_intermediate_size, is_gated, use_int4_w4a16),
         dtype_str,
         block_shape[0] if block_shape else 0,
         block_shape[1] if block_shape else 0,
@@ -311,16 +313,14 @@ class BenchmarkWorker:
             dtype,
             use_int8_w8a16=use_int8_w8a16,
             use_fp8_w8a8=use_fp8_w8a8,
+            use_int8_w8a8=use_int8_w8a8,
             use_int4_w4a16=use_int4_w4a16,
         )
-        # NOTE(woosuk): The current naming convention uses w2.shape[2], which
-        # is the intermediate size after silu_and_mul.
         block_n = block_shape[0] if block_shape else 0
         block_k = block_shape[1] if block_shape else 0
-        N = shard_intermediate_size // 2 if is_gated else shard_intermediate_size
         op_config = get_moe_configs(
             num_experts,
-            N,
+            get_config_n(shard_intermediate_size, is_gated, use_int4_w4a16),
             dtype_str,
             block_n,
             block_k,
@@ -347,6 +347,7 @@ class BenchmarkWorker:
             per_channel_quant,
             block_shape,
             is_gated=is_gated,
+            use_int4_w4a16=use_int4_w4a16,
         )
         with torch.cuda.device(self.device_id) if is_hip() else nullcontext():
             kernel_time = benchmark_config(
@@ -365,7 +366,9 @@ class BenchmarkWorker:
                 block_shape,
                 activation=activation,
                 is_gated=is_gated,
-                down_config=down_config,
+                # With no `_down` file the server runs down with the up config,
+                # USE_TMA included, so time exactly that.
+                down_config=down_config if down_config is not None else config,
             )
         return config, kernel_time
 
@@ -406,6 +409,7 @@ class BenchmarkWorker:
             per_channel_quant,
             block_shape,
             is_gated=is_gated,
+            use_int4_w4a16=use_int4_w4a16,
         )
         print(
             f"Tuning batch_size={num_tokens} against down config "
@@ -435,7 +439,11 @@ class BenchmarkWorker:
                         num_iters=10,
                         activation=activation,
                         is_gated=is_gated,
-                        down_config=down_config,
+                        # With no `_down` file the server runs down with the
+                        # up config, USE_TMA included, so time exactly that.
+                        down_config=(
+                            down_config if down_config is not None else config
+                        ),
                     )
                 except (triton.runtime.autotuner.OutOfResources, RuntimeError):
                     # Some configurations may be invalid and fail to compile.
