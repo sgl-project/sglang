@@ -288,6 +288,64 @@ class TestPendingTreeWalkMatchesMatching(CustomTestCase):
                 [r.num_matched_prefix_tokens for r in lpm_q],
             )
 
+    def test_unbounded_above_cutoff(self):
+        # Above stock LPM's 128-request cutoff (where lpm and hrrn fall back to
+        # FCFS), peek-lpm keeps ordering by the dual-walk -- unbounded by default
+        # -- so warm (cached) requests still sort ahead of cold ones.
+        from sglang.srt.managers.schedule_policy import (
+            WAITING_QUEUE_PREFIX_MATCH_MAX,
+        )
+
+        warm = list(range(100, 160))
+        self._insert(warm)
+        n = WAITING_QUEUE_PREFIX_MATCH_MAX + 80  # safely above the cutoff
+        q = []
+        for i in range(n):
+            if i % 2 == 0:
+                q.append(self._req(f"w{i}", warm + [50000 + i]))  # cached prefix
+            else:
+                q.append(self._req(f"c{i}", [40000 + i, 41000 + i]))  # cold
+        sp = _policy("peek-lpm", self.cache)
+        order = [r.rid for r in sp.calc_priority(q)]
+        warm_ids = {r.rid for r in q if r.rid[0] == "w"}
+        # Every warm request precedes every cold one: cache-aware, not FCFS.
+        self.assertEqual(set(order[: len(warm_ids)]), warm_ids)
+        # The walk actually ran (each warm request matched the cached prefix).
+        self.assertTrue(
+            all(r.num_matched_prefix_tokens == len(warm) for r in q if r.rid[0] == "w")
+        )
+
+    def test_fallback_unbounded_by_default(self):
+        # One cache_salt request makes the pass unwalkable, so peek-lpm matches
+        # per request. It still ranks the whole queue past lpm's 128 cutoff by
+        # default; SGLANG_PEEK_LPM_PREFIX_MATCH_MAX re-imposes an FCFS cutoff.
+        from sglang.srt.managers import schedule_policy as spm
+
+        warm = list(range(100, 160))
+        self._insert(warm)
+        n = spm.WAITING_QUEUE_PREFIX_MATCH_MAX + 80
+        q = []
+        for i in range(n):
+            if i % 2 == 0:
+                q.append(self._req(f"w{i}", warm + [50000 + i]))
+            else:
+                q.append(self._req(f"c{i}", [40000 + i, 41000 + i]))
+        q[3].cache_salt = "tenant-a"
+
+        sp = _policy("peek-lpm", self.cache)
+        self.assertFalse(sp.pending_tree.walkable(q))
+        self.assertEqual(sp._determine_active_policy(q), CacheAwarePolicy.PEEK_LPM)
+        order = [r.rid for r in sp.calc_priority(list(q))]
+        self.assertFalse(sp._bounded_active)
+        warm_ids = {r.rid for r in q if r.rid[0] == "w"}
+        # Cache-aware past the cutoff: every warm request precedes every cold one.
+        self.assertEqual(set(order[: len(warm_ids)]), warm_ids)
+
+        with patch.object(spm, "PEEK_LPM_PREFIX_MATCH_MAX", 128):
+            self.assertEqual(
+                sp._determine_active_policy(q), spm.CacheAgnosticPolicy.FCFS
+            )
+
 
 if __name__ == "__main__":
     unittest.main()

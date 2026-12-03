@@ -148,6 +148,11 @@ if PREFILL_TILE_BUDGET_MODE not in {"legacy", "compact"}:
 
 # Arbitrary; bounds per-round prefix work on the waiting queue.
 WAITING_QUEUE_PREFIX_MATCH_MAX = 128
+# peek-lpm keeps lpm's order at any depth: the incremental tree and O(|T|) walk
+# need no >128 cutoff (PEEK, Sec. 3.3). 0 = unbounded (default); a positive value
+# re-imposes an FCFS cutoff at that depth. A pass the walk cannot rank matches
+# per request, so on such deployments a positive value bounds that cost.
+PEEK_LPM_PREFIX_MATCH_MAX = envs.SGLANG_PEEK_LPM_PREFIX_MATCH_MAX.get()
 # Bound the walk cost using scheduling passes, which agree across TP ranks.
 WAITING_PREFIX_REFRESH_INTERVAL = 32
 
@@ -313,12 +318,16 @@ class SchedulePolicy:
     ) -> List[Req]:
         """The waiting requests in the order the policy admits them."""
         waiting_queue = list(waiting)
+        peek_walk = False
         if self.pending_tree is not None:
             self.pending_tree.sync(waiting_queue)
+            peek_walk = self.pending_tree.walkable(waiting_queue)
+        # Above the cutoff lpm matches only a bounded 64-request window. peek-lpm
+        # ranks the whole queue at any depth (PEEK_LPM_PREFIX_MATCH_MAX caps it).
         if self._bounded_active or (
             len(waiting_queue) > WAITING_QUEUE_PREFIX_MATCH_MAX
             and self._bounded_lpm_enabled
-            and self.policy in _LPM_POLICIES
+            and self.policy == CacheAwarePolicy.LPM
         ):
             was_active = self._bounded_active
             if was_active:
@@ -399,7 +408,7 @@ class SchedulePolicy:
             self._sort_by_uniboost(waiting_queue)
         elif isinstance(policy, CacheAwarePolicy):
             device_hits = (
-                self.pending_tree.device_hits(waiting_queue)
+                self.pending_tree.device_hits(waiting_queue, peek_walk)
                 if policy == CacheAwarePolicy.PEEK_LPM
                 else None
             )
@@ -580,11 +589,17 @@ class SchedulePolicy:
             touch_waiting_prefix(r, self.tree_cache)
 
     def _determine_active_policy(self, waiting_queue: List[Req]) -> Policy:
+        if self.policy == CacheAwarePolicy.PEEK_LPM:
+            # Unbounded by default; a positive override re-imposes a cutoff.
+            if PEEK_LPM_PREFIX_MATCH_MAX and len(waiting_queue) > (
+                PEEK_LPM_PREFIX_MATCH_MAX
+            ):
+                return CacheAgnosticPolicy.FCFS
+            return self.policy
         if (
             self.policy
             in (
                 CacheAwarePolicy.LPM,
-                CacheAwarePolicy.PEEK_LPM,
                 CacheAwarePolicy.HRRN,
             )
             and len(waiting_queue) > WAITING_QUEUE_PREFIX_MATCH_MAX

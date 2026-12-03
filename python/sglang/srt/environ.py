@@ -854,6 +854,11 @@ class Envs:
     # Radix and sparse KV caches
     # ===================================================================
     SGLANG_RADIX_FORCE_MISS = EnvBool(False)
+    # peek-lpm keeps its cache-aware (LPM) order at any queue depth: its
+    # incremental pending tree + O(|T|) dual-walk avoid stock LPM's per-cycle
+    # rebuild, so it needs no >128 FCFS cutoff. Set a positive value to re-impose
+    # one (fall back to FCFS above this many waiting requests); 0 = unbounded.
+    SGLANG_PEEK_LPM_PREFIX_MATCH_MAX = EnvInt(0)
     SGLANG_CHUNKED_PREFIX_CACHE_THRESHOLD = EnvInt(8192)
     SGLANG_MAX_KV_CHUNK_CAPACITY = EnvInt(128 * 1024)
     # Kill-switch for the shared-index (IndexShare) swap-in prefetch

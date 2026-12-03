@@ -139,18 +139,14 @@ class PendingQueueTree:
         core.structure_observer = self._mirror
         return None
 
-    def device_hits(self, waiting_queue: List[Req]) -> Optional[Dict[str, int]]:
-        """Each waiting request's device prefix length in the KV cache: the
-        ``prefix_len`` that ``match_kv_cache`` would set, found by one co-walk
-        of the pending tree and the cache mirror instead of a match per request.
-
-        Returns None (the caller matches per request) whenever the walk is not
-        provably equal to matching: a cache with tiers or components beyond the
-        device FULL tree, keys in namespaces, or a mirror that lost track.
+    def walkable(self, waiting_queue: List[Req]) -> bool:
+        """Whether ``device_hits`` can rank this queue by the walk: False for a
+        cache with tiers or components beyond the device FULL tree, keys in
+        namespaces, or a mirror that lost track. O(N) attribute checks; no walk.
         """
         cache, mirror = self._tree_cache, self._mirror
         if cache is None or mirror is None or mirror.broken() is not None:
-            return None
+            return False
         core = cache.tree_core
         if (
             core.component_types != (_full_component_type(),)
@@ -161,7 +157,7 @@ class PendingQueueTree:
             or cache.linker is not None
             or envs.SGLANG_RADIX_FORCE_MISS.get()
         ):
-            return None
+            return False
         for r in waiting_queue:
             if (
                 r.extra_key is not None
@@ -169,7 +165,25 @@ class PendingQueueTree:
                 or r.positional_embed_overrides is not None
                 or r.is_dllm()
             ):
-                return None
+                return False
+        return True
+
+    def device_hits(
+        self, waiting_queue: List[Req], walkable: Optional[bool] = None
+    ) -> Optional[Dict[str, int]]:
+        """Each waiting request's device prefix length in the KV cache: the
+        ``prefix_len`` that ``match_kv_cache`` would set, found by one co-walk
+        of the pending tree and the cache mirror instead of a match per request.
+
+        Returns None (the caller matches per request) whenever the walk is not
+        provably equal to matching (see ``walkable``; pass its result when the
+        caller already has it for this queue).
+        """
+        if walkable is None:
+            walkable = self.walkable(waiting_queue)
+        if not walkable:
+            return None
+        mirror = self._mirror
         key = (self.tree.version(), mirror.version())
         memo_key, hits = self._walk_memo
         if memo_key != key:
