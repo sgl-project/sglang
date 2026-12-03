@@ -39,7 +39,7 @@ if TYPE_CHECKING:
         DeviceAuxiliaryOutput,
         HostAuxiliaryOutput,
     )
-    from sglang.srt.managers.schedule_batch import Req
+    from sglang.srt.managers.req import Req
     from sglang.srt.mem_cache.kv.alloc.forward_steps import ForwardLaunch
     from sglang.srt.mem_cache.kv.alloc.iteration_ids import IterationIds
     from sglang.srt.observability.forward_pass_metrics import (
@@ -156,12 +156,11 @@ class GenerationBatchResult:
     # algorithms have one bonus token; UNO also emits its clean root.
     num_non_draft_tokens_per_req: int = 1
 
-    # Grammar FSM advance memoization (spec-v2 overlap). advance_grammar_fsm sets
-    # these once — eagerly via the scheduler's grammar barrier inside verify(), or
-    # lazily in _resolve_spec_v2_tokens — and the latter consumes
-    # grammar_retained_tokens instead of re-advancing the FSM.
-    grammar_advanced: bool = False
-    grammar_retained_tokens: Optional[list] = None
+    # Per batch row, set together by SchedulerBatchResultProcessor.resolve_output_ids:
+    # what this result adds to req.output_ids, grammar rejection, spec accept lens.
+    output_ids: Optional[List[List[int]]] = None
+    grammar_rejected_rows: Optional[List[bool]] = None
+    accept_lens_cpu: Optional[List[int]] = None
 
     # FIXME(lsyin): maybe move to a better place?
     # sync path: forward stream -> output processor
@@ -226,8 +225,9 @@ class GenerationBatchResult:
 
     @property
     def has_sampled_token_ids(self) -> bool:
-        """True when this iter sampled token ids; False when none were produced
-        this rank/split (a non-last PP rank or a non-final prefill split)."""
+        """True when this iter produced next tokens (sampled, or a beam placeholder);
+        False when none were produced this rank/split (a non-last PP rank or a
+        non-final prefill split)."""
         return isinstance(self.next_token_ids, torch.Tensor)
 
     def get_num_generated_tokens(self, batch_size: int) -> int:

@@ -109,6 +109,7 @@ from sglang.srt.mem_cache.unified_cache.components import (
     SWAComponent,
     TreeComponent,
 )
+from sglang.srt.mem_cache.unified_cache.linker_attachment import LinkerAttachment
 from sglang.srt.mem_cache.unified_cache.session_ref_tracker import (
     UnifiedSessionRefTracker,
 )
@@ -143,7 +144,7 @@ from sglang.srt.utils.poll_timer import PollTimer
 if TYPE_CHECKING:
     from sglang.srt.managers.kv_hints import KvHintsEnvelope
     from sglang.srt.managers.cache_controller import HiCacheAck
-    from sglang.srt.managers.schedule_batch import Req, ReqKvInfo
+    from sglang.srt.managers.req import Req, ReqKvInfo
     from sglang.srt.mem_cache.cache_init_params import CacheInitParams
     from sglang.srt.mem_cache.unified_cache.unified_tree_core_interface import (
         BaseEvictionResult,
@@ -387,6 +388,8 @@ class UnifiedRadixCache(BasePrefixCache):
         # Owns the storage backend lifecycle; built by init_hicache.
         self._storage_attachment: Optional[StorageAttachment] = None
         self.linker: Optional[UnifiedCacheLinkerWrapper] = None
+        # Owns the external linker lifecycle; built by the registry.
+        self.linker_attachment: Optional[LinkerAttachment] = None
         self.prefetch_stop_policy = "best_effort"
         self.prefetch_threshold = 256
         self.prefetch_timeout_base = 1.0
@@ -628,6 +631,16 @@ class UnifiedRadixCache(BasePrefixCache):
                 further_window_components=further_windows,
                 storage_prefetch_threshold=storage_prefetch_threshold,
             )
+            staging_tokens = self.host_pool_group.anchor_entry.host_pool.logical_size
+            context_len = get_model().context_length or 0
+            if staging_tokens < context_len:
+                logger.warning(
+                    "HiCache buffer_only staging buffer holds %d tokens, fewer "
+                    "than the %d-token context: storage hits longer than the "
+                    "buffer are recomputed. Raise --hicache-size to load them.",
+                    staging_tokens,
+                    context_len,
+                )
             self.buffer_pipeline = self.component_of(TREE_TOKEN).create_buffer_pipeline(
                 context_length=get_model().context_length or 0,
                 swa_component=swa,
@@ -696,6 +709,10 @@ class UnifiedRadixCache(BasePrefixCache):
         self.sidecar_pool_specs.append(spec)
 
     def release_host_resources(self) -> None:
+        # Storage workers can still read host buffers after requests finish.
+        # If a worker cannot stop, retain the buffers instead of freeing them.
+        if self.cache_controller is not None:
+            self.cache_controller._stop_storage_threads()
         if self.linker is not None:
             self.linker.close()
         if self.host_pool_group is not None:
@@ -748,11 +765,10 @@ class UnifiedRadixCache(BasePrefixCache):
         # Convert the request's raw-token skip boundary to page-aligned radix-key units.
         if self.linker is None:
             return nullcontext()
-        skip_key = RadixKey(
+        skip_key = RadixKey.from_req(
+            req,
             token_ids[: req.linker_offload_skip_prefix_len],
-            req.extra_key,
             is_bigram=self.tree_core.is_eagle,
-            cache_salt=req.cache_salt,
         ).page_aligned(self.page_size)
         return self.linker.skip_offload_prefix(len(skip_key))
 
@@ -1711,11 +1727,10 @@ class UnifiedRadixCache(BasePrefixCache):
         for comp in self._components_tuple:
             effective_cache_len = comp.floor_cache_len(effective_cache_len)
 
-        radix_key = RadixKey(
+        radix_key = RadixKey.from_req(
+            req,
             token_ids[:effective_cache_len],
-            req.extra_key,
             is_bigram=self.tree_core.is_eagle,
-            cache_salt=req.cache_salt,
         )
 
         if (
@@ -1781,11 +1796,10 @@ class UnifiedRadixCache(BasePrefixCache):
         # Split the leaf at the prompt boundary so eviction can drop the output
         # KV without the prompt. prev_prefix_len keeps the overlapping indices
         # from being freed as duplicates.
-        prompt_key = RadixKey(
+        prompt_key = RadixKey.from_req(
+            req,
             req.origin_input_ids,
-            req.extra_key,
             is_bigram=self.tree_core.is_eagle,
-            cache_salt=req.cache_salt,
         ).page_aligned(self.page_size)
         if (
             len(self._components_tuple) == 1
@@ -1908,11 +1922,10 @@ class UnifiedRadixCache(BasePrefixCache):
             if cache_len is not None:
                 effective_cache_len = min(effective_cache_len, cache_len)
 
-        radix_key = RadixKey(
+        radix_key = RadixKey.from_req(
+            req,
             token_ids[:effective_cache_len],
-            req.extra_key,
             is_bigram=self.tree_core.is_eagle,
-            cache_salt=req.cache_salt,
         )
         if envs.SGLANG_OPT_UNIFIED_CACHE_FREE_OUT_OF_WINDOW_SLOTS.get():
             for comp in self._components_tuple:
@@ -2778,6 +2791,7 @@ class UnifiedRadixCache(BasePrefixCache):
         storage_hit_end: Optional[int] = None,
         *,
         kv_hints: Optional[KvHintsEnvelope] = None,
+        request_cache_salt: str | None | msgspec.UnsetType = msgspec.UNSET,
     ) -> Optional[bool]:
         if not self.enable_storage or self.cache_controller is None:
             return
@@ -2828,6 +2842,7 @@ class UnifiedRadixCache(BasePrefixCache):
             extra_key=extra_key,
             is_bigram=self.tree_core.is_eagle,
             cache_salt=cache_salt,
+            request_cache_salt=request_cache_salt,
         ).page_aligned(self.page_size)
         assume_stored = (
             assume_stored and storage_start + len(prefetch_key) == storage_hit_end
@@ -3813,6 +3828,7 @@ class UnifiedRadixCache(BasePrefixCache):
                 extra_key=old_key.extra_key,
                 is_bigram=old_key.is_bigram,
                 cache_salt=old_key.cache_salt,
+                request_cache_salt=old_key.request_cache_salt,
             )
         )
         self.ongoing_prefetch[request] = info
