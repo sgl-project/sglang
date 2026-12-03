@@ -132,6 +132,7 @@ from sglang.srt.observability.metrics_collector import (
     StorageMetricsCollector,
 )
 from sglang.srt.runtime_context import (
+    get_context,
     get_disagg,
     get_memory,
     get_model,
@@ -233,6 +234,7 @@ class UnifiedRadixCache(BasePrefixCache):
     # Whether storage can hold Full KV past its last SWA window, a gap the cache
     # then heals: a buffer-mode Full + SWA cache, resolved in init_hicache.
     _heals_storage_swa_gap: bool = False
+    logical_page_size: Optional[int] = None
 
     def __init__(
         self,
@@ -487,8 +489,12 @@ class UnifiedRadixCache(BasePrefixCache):
 
     def init_cache_linker(self, cache_linker: UnifiedCacheLinker) -> None:
         """Attach an external KV store directly to the device pools."""
-        if cache_linker.load_mode == "prefetch":
-            self.prefetch_stop_policy = cache_linker.prefetch_policy
+        self.prefetch_stop_policy = cache_linker.prefetch_policy
+        if (
+            self.logical_page_size is not None
+            and get_context().is_config_namespace_published("memory")
+        ):
+            config = get_memory().unified_cache_external_linker_config
             (
                 _,
                 _,
@@ -496,7 +502,7 @@ class UnifiedRadixCache(BasePrefixCache):
                 timeout_per_ki_token,
                 _,
             ) = HybridCacheController.parse_storage_backend_extra_config(
-                json.dumps(get_memory().unified_cache_external_linker_config)
+                json.dumps(config) if config is not None else None
             )
             self.prefetch_timeout_per_page = (
                 self.page_size / 1024 * timeout_per_ki_token
@@ -3205,7 +3211,7 @@ class UnifiedRadixCache(BasePrefixCache):
 
     @rank_consensus(same_params=True, same_results=True)
     def check_prefetch_progress(self, request: CacheRequestHandle) -> bool:
-        if self.linker is not None and self.linker.load_mode == "prefetch":
+        if self.linker is not None:
             return self.linker.check_prefetch_progress(request)
         if self._is_pp_ticketed(request):
             return self._check_pp_prefetch_progress(request)

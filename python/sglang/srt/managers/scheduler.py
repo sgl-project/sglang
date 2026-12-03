@@ -6427,7 +6427,7 @@ class Scheduler(
                 or (
                     self.enable_unified_cache_external_linker
                     and self.tree_cache.linker is not None
-                    and self.tree_cache.linker.prefetches
+                    and self.tree_cache.linker.has_pending_prefetches()
                 )
             ):
                 # Storage, transfer, and deferred-output workers need the GIL
@@ -6569,7 +6569,7 @@ class Scheduler(
                 self.enable_unified_cache_external_linker
                 and self.tree_cache.linker is not None
             ):
-                idle &= not self.tree_cache.linker.prefetches
+                idle &= not self.tree_cache.linker.has_pending_prefetches()
 
         return idle
 
