@@ -179,7 +179,9 @@ class TestDSABackendDPPadding(CustomTestCase):
             use_fused_topk=True,
             hisparse_coordinator=None,
             dsa_index_kpool=1,
-            forward_metadata=SimpleNamespace(max_seq_len_k=64),
+            forward_metadata=SimpleNamespace(
+                max_seq_len_k=64, dcp_gathered_prefill=False
+            ),
             token_to_kv_pool=_routed(
                 SimpleNamespace(
                     get_key_buffer=lambda _: torch.zeros(64, 1, 3),

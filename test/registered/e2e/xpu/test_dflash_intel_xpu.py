@@ -14,13 +14,20 @@ _TEST_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "..",
 if _TEST_ROOT not in sys.path:
     sys.path.insert(0, _TEST_ROOT)
 
-# Reference the base as a module attribute rather than importing the `Test*`
-# name directly: pytest collects by class __name__, so a bare
+# Reference the `Test*` bases as module attributes rather than importing them
+# directly: pytest collects by class __name__, so a bare
 # `from ... import TestDFlashServerBase` (even aliased) would make it re-collect
 # the base's CUDA/flashinfer config here. Only the XPU subclass should run.
+# Importing the non-`Test*` mixins is safe because unittest does not collect them.
 from registered.spec.dflash import test_dflash as _dflash_base
+from registered.spec.dflash.test_dflash import (
+    DFlashPage256RadixMixin,
+    DFlashServerContractsMixin,
+    DFlashServerLaunchMixin,
+)
 
 from sglang.test.ci.ci_register import register_xpu_ci
+from sglang.test.test_utils import CustomTestCase
 
 register_xpu_ci(est_time=600, suite="nightly-kernel-main-test-1-gpu-xpu", nightly=True)
 
@@ -41,16 +48,22 @@ class TestDFlashIntelXPU(_dflash_base.TestDFlashServerBase):
 
 
 @unittest.skipUnless(is_xpu(), "Intel XPU not available")
-class TestDFlashIntelXPUPage256(_dflash_base.TestDFlashServerPage256):
+class TestDFlashIntelXPUPage256(
+    DFlashServerLaunchMixin,
+    CustomTestCase,
+    DFlashServerContractsMixin,
+    DFlashPage256RadixMixin,
+):
     """page_size=256 + radix-attention smoke test on XPU."""
 
+    page_size = 256
     max_running_requests = 8
     attention_backend = "triton"
     other_launch_args = _XPU_LAUNCH_ARGS
 
 
 @unittest.skipUnless(is_xpu(), "Intel XPU not available")
-class TestDFlashIntelXPUChunkedPrefill(_dflash_base.TestDFlashServerChunkedPrefill):
+class TestDFlashIntelXPUChunkedPrefill(_dflash_base.TestDFlashServerBase):
     """Chunked prefill (size 4) on XPU."""
 
     max_running_requests = 8
@@ -69,7 +82,9 @@ class TestDFlashIntelXPUDecodeGraph(_dflash_base.TestDFlashServerBase):
 
 
 @unittest.skipUnless(is_xpu(), "Intel XPU not available")
-class TestDFlashIntelXPUOverlap(_dflash_base.TestDFlashServerOverlap):
+class TestDFlashIntelXPUOverlap(
+    _dflash_base.TestDFlashServerOverlap, DFlashServerContractsMixin
+):
     """Overlap schedule enabled on XPU."""
 
     max_running_requests = 8
@@ -79,9 +94,11 @@ class TestDFlashIntelXPUOverlap(_dflash_base.TestDFlashServerOverlap):
 
 @unittest.skipUnless(is_xpu(), "Intel XPU not available")
 class TestDFlashIntelXPUOverlapPlanStream(
-    _dflash_base.TestDFlashServerOverlapPlanStream
+    _dflash_base.TestDFlashServerOverlap, DFlashServerContractsMixin
 ):
     """Overlap schedule with the plan stream on XPU."""
+
+    overlap_plan_stream = True
 
     max_running_requests = 8
     attention_backend = "triton"
@@ -104,18 +121,22 @@ class TestDFlashIntelXPUBackend(_dflash_base.TestDFlashServerBase):
 
 
 @unittest.skipUnless(is_xpu(), "Intel XPU not available")
-class TestDFlashIntelXPUBackendPage256(_dflash_base.TestDFlashServerPage256):
+class TestDFlashIntelXPUBackendPage256(
+    DFlashServerLaunchMixin,
+    CustomTestCase,
+    DFlashServerContractsMixin,
+    DFlashPage256RadixMixin,
+):
     """page_size=256 + radix-attention smoke test on XPU (intel_xpu backend)."""
 
+    page_size = 256
     max_running_requests = 8
     attention_backend = "intel_xpu"
     other_launch_args = _XPU_LAUNCH_ARGS
 
 
 @unittest.skipUnless(is_xpu(), "Intel XPU not available")
-class TestDFlashIntelXPUBackendChunkedPrefill(
-    _dflash_base.TestDFlashServerChunkedPrefill
-):
+class TestDFlashIntelXPUBackendChunkedPrefill(_dflash_base.TestDFlashServerBase):
     """Chunked prefill (size 128) on XPU (intel_xpu backend)."""
 
     max_running_requests = 8
@@ -124,7 +145,7 @@ class TestDFlashIntelXPUBackendChunkedPrefill(
 
 
 @unittest.skipUnless(is_xpu(), "Intel XPU not available")
-class TestDFlashIntelXPUBackendNoCudaGraph(_dflash_base.TestDFlashServerNoCudaGraph):
+class TestDFlashIntelXPUBackendNoCudaGraph(_dflash_base.TestDFlashServerBase):
     """CUDA-graph disabled on XPU (intel_xpu backend)."""
 
     max_running_requests = 8
@@ -136,7 +157,9 @@ class TestDFlashIntelXPUBackendNoCudaGraph(_dflash_base.TestDFlashServerNoCudaGr
 
 
 @unittest.skipUnless(is_xpu(), "Intel XPU not available")
-class TestDFlashIntelXPUBackendOverlap(_dflash_base.TestDFlashServerOverlap):
+class TestDFlashIntelXPUBackendOverlap(
+    _dflash_base.TestDFlashServerOverlap, DFlashServerContractsMixin
+):
     """Overlap schedule enabled on XPU (intel_xpu backend)."""
 
     max_running_requests = 8
@@ -146,9 +169,11 @@ class TestDFlashIntelXPUBackendOverlap(_dflash_base.TestDFlashServerOverlap):
 
 @unittest.skipUnless(is_xpu(), "Intel XPU not available")
 class TestDFlashIntelXPUBackendOverlapPlanStream(
-    _dflash_base.TestDFlashServerOverlapPlanStream
+    _dflash_base.TestDFlashServerOverlap, DFlashServerContractsMixin
 ):
     """Overlap schedule with the plan stream on XPU (intel_xpu backend)."""
+
+    overlap_plan_stream = True
 
     max_running_requests = 8
     attention_backend = "intel_xpu"

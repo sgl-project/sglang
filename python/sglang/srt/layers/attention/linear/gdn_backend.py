@@ -85,6 +85,7 @@ if is_cuda() or is_hip() or is_xpu():
         fused_qkv_gating_gdn_prefill,
         fused_qkv_split_gdn_prefill,
         fused_qkvzba_causal_conv1d_update_contiguous,
+        fused_qkvzba_causal_conv1d_update_contiguous_op,
         fused_qkvzba_split_reshape_cat_contiguous,
     )
 
@@ -1231,7 +1232,12 @@ class GDNAttnBackend(MambaAttnBackendBase):
                         conv_state_indices=ref_indices,
                     )
 
-                mixed_qkv, z, b, a = fused_qkvzba_causal_conv1d_update_contiguous(
+                fused_update = (
+                    fused_qkvzba_causal_conv1d_update_contiguous_op
+                    if torch.compiler.is_compiling()
+                    else fused_qkvzba_causal_conv1d_update_contiguous
+                )
+                mixed_qkv, z, b, a = fused_update(
                     projected_qkvz,
                     projected_ba,
                     conv_states,
@@ -1642,8 +1648,10 @@ class GDNAttnBackend(MambaAttnBackendBase):
                 mixed_qkv_to_track = mixed_qkv[
                     forward_metadata.track_conv_indices
                 ].transpose(1, 2)
+                # Conv states use SGLANG_MAMBA_CONV_DTYPE, which can differ from the
+                # activation dtype (e.g. --dtype float16), and index_put rejects a mismatch.
                 conv_states[forward_metadata.conv_states_mask_indices] = (
-                    mixed_qkv_to_track
+                    mixed_qkv_to_track.to(conv_states.dtype)
                 )
 
             mixed_qkv = self._convolve_prefill(
@@ -1822,7 +1830,7 @@ class GDNAttnBackend(MambaAttnBackendBase):
                     ssm_states=ssm_states_contig,
                     cache_indices=state_cache_indices,
                     query_start_loc=query_start_loc,
-                    seq_lens_cpu=forward_batch.extend_seq_lens_cpu,
+                    seq_lens_cpu=getattr(forward_batch, "extend_seq_lens_cpu", None),
                     requires_intermediate_states=bool(needs_track_state),
                     state_checkpoint_cu_starts=(
                         forward_metadata.state_checkpoint_cu_starts
