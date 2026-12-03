@@ -119,3 +119,48 @@ def make_layer_forward(original):
 - The complete model, prefill backend and Candidate binding must remain stable
   across repeated calls; failed recapture requires full rollback or fail-stop.
   Real MI355X TP2/DSpark full-graph experiments are required before promotion.
+
+
+### BREAKABLE implementation update — plugin-side segmented release
+
+This draft now explicitly resets the old Breakable CUDA Graph segments before
+tearing down the backend, drops their eager-break callbacks, releases Decode
+graphs, and creates a **fresh shared graph pool generation**. It also performs
+device-cache and optional host-cache housekeeping before recapturing Prefill
+and Decode. The procedure is intentionally aligned with the cleanup concerns
+reported in [SGLang #44284](https://github.com/sgl-project/sglang/issues/44284)
+and proposed [#44296](https://github.com/sgl-project/sglang/pull/44296);
+it is **not** validated against every ROCm/PyTorch allocator combination.
+
+MI355X is capable of running BREAKABLE graphs, but HIP/ROCm prefill Graphs
+are not enabled by default on all setups. Explicitly select the backend:
+
+```bash
+# In an isolated MI355X test process; never enable on public serving.
+export SGLANG_FORWARD_HOT_RELOAD=1
+export SGLANG_FORWARD_HOT_RELOAD_EXPERIMENTAL_BREAKABLE=1
+export SGLANG_FORWARD_HOT_RELOAD_TEST_PREFILL=1
+export SGLANG_FORWARD_HOT_RELOAD_TEST_MODEL=Qwen/Qwen2.5-0.5B-Instruct
+export SGLANG_FORWARD_HOT_RELOAD_TEST_SERVER_ARGS='["--cuda-graph-backend-prefill","breakable"]'
+python -m pytest examples/plugins/forward_hot_reload/tests/test_e2e_prefill.py -v -s
+```
+
+The GPU test swaps the outer+inner forwards, checks that the inner forward
+was exercised during graph construction, checks baseline output consistency,
+restores, and repeats. It does **not** prove an optimized GPU Kernel was
+captured (a candidate must be separately profiled), and does not guarantee
+Graph Pool/Allocator robustness on other models or MI355X versions.
+
+For **DeepSeek-V4.1-Flash + DSpark + decoder SWA bounded replay**, verify
+the runtime carefully: [#48148](https://github.com/sgl-project/sglang/pull/48148)
+and [#48641](https://github.com/sgl-project/sglang/pull/48641) document
+HIP-specific prefill BREAKABLE incompatibilities and optimizations. Do not
+enable this combination blindly on upstream main.
+
+```bash
+python -m pytest -q examples/plugins/forward_hot_reload/tests/test_prefill_recapture.py
+```
+
+The CPU unit tests cover segment release, fresh pool selection, cleanup order,
+opt-in gating, and failure paths. The full plugin integration and MI355X E2E
+remain **unverified** until run in the target image.

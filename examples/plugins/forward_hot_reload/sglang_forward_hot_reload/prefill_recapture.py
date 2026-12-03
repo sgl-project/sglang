@@ -1,8 +1,10 @@
-"""Experimental, plugin-only prefill + decode graph recapture.
+"""Opt-in, plugin-only FULL/BREAKABLE prefill graph recapture.
 
-Targets SGLang FULL and BREAKABLE prefill backends. BREAKABLE is blocked by
-default because repeated capture is not proven safe across PyTorch allocator
-versions (sgl-project/sglang#44284, #44296). Not a production API.
+BREAKABLE is a research adapter, not a production-safe serving API. A
+SGLang/PyTorch combination failed when reusing a drained graph-pool handle:
+https://github.com/sgl-project/sglang/issues/44284. Release/reset follows
+the relevant steps of proposed upstream fix #44296 without changing Core.
+Real GPU and allocator tests are required before removing safeguards.
 """
 
 from __future__ import annotations
@@ -13,7 +15,7 @@ import os
 import torch
 
 BREAKABLE_OPT_IN = "SGLANG_FORWARD_HOT_RELOAD_EXPERIMENTAL_BREAKABLE"
-SUPPORTED_BACKENDS = frozenset({"full", "breakable"})
+SUPPORTED_BACKENDS = frozenset(("full", "breakable"))
 
 
 def active_prefill_backend(runner) -> str | None:
@@ -22,6 +24,15 @@ def active_prefill_backend(runner) -> str | None:
     if graph is None or graph is getattr(runner, "eager_runner", None):
         return None
     return getattr(graph, "prefill_backend_name", None) or "unknown"
+
+
+def _require_breakable_backend(backend) -> None:
+    """Reject unknown upstream contracts before touching graph state."""
+    if not isinstance(getattr(backend, "_graphs", None), dict):
+        raise RuntimeError("BREAKABLE backend has no expected _graphs registry")
+    for name in ("close", "cleanup"):
+        if not callable(getattr(backend, name, None)):
+            raise RuntimeError(f"BREAKABLE backend has no {name}() method")
 
 
 def validate_prefill_backend(runner) -> str:
@@ -36,12 +47,70 @@ def validate_prefill_backend(runner) -> str:
         getattr(graph.layer_model, "forward", None)
     ):
         raise RuntimeError("prefill graph has no replaceable layer_model.forward")
-    if backend == "breakable" and os.getenv(BREAKABLE_OPT_IN) != "1":
-        raise RuntimeError(
-            "BREAKABLE prefill recapture is experimental (see SGLang #44284); "
-            f"set {BREAKABLE_OPT_IN}=1 only in an isolated GPU test engine"
-        )
+    if backend == "breakable":
+        if os.getenv(BREAKABLE_OPT_IN) != "1":
+            raise RuntimeError(
+                "BREAKABLE prefill recapture is experimental (SGLang #44284); "
+                f"set {BREAKABLE_OPT_IN}=1 only in an isolated GPU test engine"
+            )
+        _require_breakable_backend(graph.backend)
     return backend
+
+
+def _release_breakable_segments(backend) -> None:
+    """Explicitly reset segment CUDAGraphs even when cyclic GC is frozen.
+
+    Current upstream BreakableCUDAGraph has no reset() method; #44296 adds
+    one. Until then, walk its private _segments list after dedup cleanup.
+    """
+    _require_breakable_backend(backend)
+    backend.close()
+    for graph in tuple(backend._graphs.values()):
+        reset_graph = getattr(graph, "reset", None)
+        if callable(reset_graph):
+            reset_graph()
+            continue
+        segments = getattr(graph, "_segments", None)
+        if not isinstance(segments, list):
+            raise RuntimeError("BREAKABLE graph segment layout changed upstream")
+        for segment in tuple(segments):
+            reset = getattr(segment, "reset", None)
+            if callable(reset):
+                reset()
+                continue
+            original = getattr(segment, "original_graph", None)
+            if original is not None and callable(getattr(original, "reset", None)):
+                original.reset()
+            elif original is None and hasattr(segment, "registry"):
+                # Deduplicated graph was already reset by backend.close().
+                continue
+            else:
+                raise RuntimeError(
+                    f"cannot reset BREAKABLE graph segment {type(segment).__name__}"
+                )
+        segments.clear()
+        for name in ("_break_fns", "_hicache_wait_nodes"):
+            value = getattr(graph, name, None)
+            if isinstance(value, list):
+                value.clear()
+
+
+def _refresh_breakable_pool() -> None:
+    """Mint a fresh pool id and clear allocator caches before BCG recapture.
+
+    This is an experimental workaround, not proof that no other graph holds
+    an allocation in the previous pool generation.
+    """
+    from sglang.srt.model_executor.runner_utils.pool import (
+        set_global_graph_memory_pool,
+    )
+
+    set_global_graph_memory_pool(None)
+    gc.collect()
+    torch.cuda.empty_cache()
+    host_empty_cache = getattr(torch._C, "_host_emptyCache", None)
+    if callable(host_empty_cache):
+        host_empty_cache()
 
 
 def recapture_prefill_and_decode(runner, *, expected_backend: str) -> None:
@@ -63,6 +132,8 @@ def recapture_prefill_and_decode(runner, *, expected_backend: str) -> None:
         raise RuntimeError(
             f"prefill backend changed: {old_backend!r} != {expected_backend!r}"
         )
+    if expected_backend == "breakable" and old_prefill not in (None, eager):
+        _require_breakable_backend(old_prefill.backend)
 
     from sglang.srt.model_executor.model_runner_components.cuda_graph_setup import (
         release_decode_cuda_graph,
@@ -70,27 +141,21 @@ def recapture_prefill_and_decode(runner, *, expected_backend: str) -> None:
 
     torch.cuda.synchronize()
     release_decode_cuda_graph(
-        decode_runner=runner.decode_cuda_graph_runner, eager_runner=eager
+        decode_runner=runner.decode_cuda_graph_runner,
+        eager_runner=eager,
     )
     runner.decode_cuda_graph_runner = None
     if old_prefill is not None and old_prefill is not eager:
+        if expected_backend == "breakable":
+            _release_breakable_segments(old_prefill.backend)
         old_prefill.backend.cleanup()
     runner.prefill_cuda_graph_runner = None
+    # Avoid keeping the old runner's static tensors alive across GC.
+    del old_prefill
     torch.cuda.synchronize()
 
     if expected_backend == "breakable":
-        # Experimental workaround for drained graph pool handles. #44296
-        # would provide this lifecycle inside SGLang Core.
-        from sglang.srt.model_executor.runner_utils.pool import (
-            set_global_graph_memory_pool,
-        )
-
-        set_global_graph_memory_pool(None)
-        gc.collect()
-        torch.cuda.empty_cache()
-        empty_host = getattr(torch._C, "_host_emptyCache", None)
-        if callable(empty_host):
-            empty_host()
+        _refresh_breakable_pool()
 
     runner.init_prefill_cuda_graph()
     if active_prefill_backend(runner) != expected_backend:
