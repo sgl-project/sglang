@@ -317,6 +317,12 @@ def refresh_deep_gemm_layout_memory_budget(
         # already used a world-wide collective, so this guard is rank-uniform
         # and also covers a draft-only DeepGEMM backend outside draft context.
     else:
+        if model_runner.is_draft_worker and _deep_gemm_layout_memory_budget_initialized:
+            # The target set the shared budget with every rank before its own
+            # capture, and the scheduler refreshes it with every rank after
+            # startup. A draft may live on the last pipeline stage only, so it
+            # reuses that budget instead of reducing over WORLD by itself.
+            return
         if model_runner.is_draft_worker:
             from sglang.srt.configs.model_execution import draft_moe_backend_names
 
