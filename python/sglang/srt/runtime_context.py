@@ -588,10 +588,11 @@ class MoeFlags(_FlagGroupBase):
     init, after distributed setup). ``a2a_backend`` / ``runner_backend`` /
     ``disable_fp4_allgather`` are the served model's choices as configured;
     each model's resolved choices (``get_model().moe_backends``) start from
-    them, and the accessors in ``layers.moe.utils`` fall back to them only
-    when no model's choices are selected. Values are the parsed enums from
-    ``layers.moe.utils``; ``None`` means "not initialized yet" and the
-    accessors fall back lazily.
+    them. The accessors in ``layers.moe.utils`` read these fields only in a
+    process that installed no execution configs (tools and tests); once they
+    are installed, a read outside every model scope raises. Values are the
+    parsed enums from ``layers.moe.utils``; ``None`` means "not initialized
+    yet" and the accessors fall back lazily.
     """
 
     a2a_backend: Any = None
