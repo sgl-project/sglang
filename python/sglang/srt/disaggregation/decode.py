@@ -4278,8 +4278,9 @@ class SchedulerDisaggregationDecodeMixin:
             # Reused FutureMap rows are seeded after the previous forward and
             # before the next one, without parking the host behind that forward.
             self.forward_stream.wait_stream(self.schedule_stream)
-            with self.forward_stream_ctx:
-                batch.process_prebuilt(self.future_map)
+            batch.process_prebuilt(
+                self.future_map, seed_stream_ctx=self.forward_stream_ctx
+            )
             batch.req_pool_indices.record_stream(self.forward_stream)
             batch.seq_lens.record_stream(self.forward_stream)
         else:
@@ -4290,22 +4291,34 @@ class SchedulerDisaggregationDecodeMixin:
         return batch
 
     def _nonblocking_admit_in_scope(self: Scheduler, batch: ScheduleBatch) -> bool:
-        # EAGLE's seed uses pinned async_h2d_stack already. Other seed paths,
-        # host restores and grammar may read device results back to the host.
-        return (
-            envs.SGLANG_ENABLE_NV_MEGA_RUNTIME_OPTIMIZATION.get()
-            and envs.SGLANG_ENABLE_NV_MEGA_PDDEC_RUNTIME_OPTIMIZATION.get()
-            and self.enable_overlap
-            and self.spec_algorithm.is_eagle()
+        # Default non-spec and NV_MEGA EAGLE seed FutureMap via pinned async
+        # H2D on forward_stream without stalling schedule_stream. Other seed
+        # paths, KV checksums, engram/ngram, radix cache, host restores, and
+        # grammar stay on the blocking path.
+        if not (
+            self.enable_overlap
             and not self.enable_hisparse
+            and self.kv_checksum_computer is None
             # Cache checkpointing may free/rebind allocator pages on this stream;
             # keep that work ordered with the scheduler's subsequent allocations.
             and not get_disagg().disaggregation_decode_enable_radix_cache
             and get_disagg().disaggregation_decode_host_receive_threshold == 1
+            and not getattr(self.ngram_embedding_manager, "enabled", False)
+            and getattr(self.ngram_embedding_manager, "engram_hasher", None) is None
             and all(
-                req.grammar is None
-                and req.output_dsa_topk_indices is None
-                and req.kv.retraction_backup is None
+                req.grammar is None and req.kv.retraction_backup is None
+                for req in batch.reqs
+            )
+        ):
+            return False
+        if self.spec_algorithm.is_none():
+            return True
+        return (
+            envs.SGLANG_ENABLE_NV_MEGA_RUNTIME_OPTIMIZATION.get()
+            and envs.SGLANG_ENABLE_NV_MEGA_PDDEC_RUNTIME_OPTIMIZATION.get()
+            and self.spec_algorithm.is_eagle()
+            and all(
+                req.output_dsa_topk_indices is None
                 and req.hidden_states_tensor is not None
                 for req in batch.reqs
             )
