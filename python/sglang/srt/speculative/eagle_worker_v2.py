@@ -41,10 +41,12 @@ from sglang.srt.model_executor.cuda_graph_config import (
     Backend,
     Phase,
     check_cuda_graph_backend,
+    with_phase,
 )
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch, PPProxyTensors
 from sglang.srt.model_executor.forward_context import ForwardContext, forward_context
 from sglang.srt.model_executor.forward_mode import CaptureHiddenMode, ForwardMode
+from sglang.srt.model_executor.graph_shared_output import GraphSharedOutput
 from sglang.srt.model_executor.runner import (
     BaseRunner,
     DecodeCudaGraphRunner,
@@ -722,9 +724,14 @@ class EagleDraftWorker(EagleDraftWorkerBase):
         )
         # Capture extend
         # TODO: support draft extend cuda graph for more attention backends
+        skip_zero_step_draft_extend = (
+            self.speculative_num_steps == 0
+            and envs.SGLANG_SPEC_SKIP_ZERO_STEP_DRAFT_EXTEND.get()
+        )
         if (
             self.draft_extend_attn_backend
             and not envs.SGLANG_DISABLE_DRAFT_EXTEND_CUDA_GRAPH.get()
+            and not skip_zero_step_draft_extend
             and extend_runner_cls is not None
         ):
             tic = time.perf_counter()
@@ -1706,7 +1713,17 @@ class EAGLEWorkerV2(BaseSpecWorker):
         )
 
     def init_cuda_graphs(self):
-        super().init_cuda_graphs()
+        if self.adaptive_controller is not None:
+            if self._draft_worker is not None:
+                draft_runner = self._draft_worker.draft_runner
+                if draft_runner.graph_shared_output is None:
+                    draft_runner.graph_shared_output = (
+                        GraphSharedOutput.create_for_model_runner(draft_runner)
+                    )
+            with self.initial_adaptive_capture_context():
+                super().init_cuda_graphs()
+        else:
+            super().init_cuda_graphs()
         # Build adaptive runtime states after target and draft backends exist.
         if self.adaptive_controller is not None:
             self.adaptive_controller.register(
@@ -2226,6 +2243,55 @@ class EAGLEWorkerV2(BaseSpecWorker):
             speculative_num_steps=state.speculative_num_steps,
             speculative_num_draft_tokens=state.speculative_num_draft_tokens,
         )
+
+    @contextlib.contextmanager
+    def initial_adaptive_capture_context(self):
+        """Temporarily prune decode CUDA graph BS for the initial adaptive tier."""
+        if self.adaptive_controller is None or check_cuda_graph_backend(
+            Phase.DECODE, Backend.DISABLED
+        ):
+            yield
+            return
+
+        graph = get_exec().graph
+        orig_cfg = graph.cuda_graph_config
+        orig_bs_decode = graph.cuda_graph_bs_decode
+        full_bs = (
+            list(orig_cfg.decode.bs)
+            if (orig_cfg is not None and orig_cfg.decode.bs is not None)
+            else (list(orig_bs_decode) if orig_bs_decode is not None else None)
+        )
+        if orig_cfg is None or not full_bs:
+            yield
+            return
+
+        self.adaptive_controller.params.set_cuda_graph_bs(full_bs)
+        init_bs = self.adaptive_controller.params.cuda_graph_bs_for_step(
+            self.speculative_num_steps
+        )
+        if init_bs is None or len(init_bs) == len(full_bs):
+            yield
+            return
+
+        pruned_cfg = with_phase(
+            orig_cfg,
+            Phase.DECODE,
+            bs=init_bs,
+            **({"backend": Backend.DISABLED} if not init_bs else {}),
+        )
+        get_context().override(
+            "adaptive_spec.init_capture_override",
+            cuda_graph_bs_decode=init_bs,
+            cuda_graph_config=pruned_cfg,
+        )
+        try:
+            yield
+        finally:
+            get_context().override(
+                "adaptive_spec.init_capture_restore",
+                cuda_graph_bs_decode=orig_bs_decode,
+                cuda_graph_config=orig_cfg,
+            )
 
     @contextlib.contextmanager
     def _override_worker_state(
