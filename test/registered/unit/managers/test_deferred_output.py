@@ -22,7 +22,7 @@ from sglang.srt.managers.scheduler_components.pause_state import PauseState
 from sglang.srt.managers.scheduler_components.request_receiver import (
     SchedulerRequestReceiver,
 )
-from sglang.srt.runtime_context import get_serving
+from sglang.srt.runtime_context import get_context, get_serving
 from sglang.srt.sampling.sampling_params import SamplingParams
 from sglang.srt.utils.weight_versions import (
     WeightVersionSpan,
@@ -187,7 +187,6 @@ def test_held_responses_do_not_change_idle_state():
     scheduler.request_receiver = object.__new__(SchedulerRequestReceiver)
     object.__setattr__(scheduler.request_receiver, "input_blocker", None)
     scheduler.pause_state = PauseState()
-    scheduler.enable_overlap = False
     scheduler.last_batch = None
     scheduler.running_batch = SimpleNamespace(is_empty=lambda: True)
     scheduler.result_queue = deque()
@@ -199,8 +198,9 @@ def test_held_responses_do_not_change_idle_state():
     scheduler.defer_response(_req("held"), Future())
 
     assert scheduler.deferred_responses.has_pending()
-    assert scheduler.is_fully_idle()
-    assert scheduler.is_fully_idle(for_health_check=True)
+    with get_context().override_server_args(disable_overlap_schedule=True):
+        assert scheduler.is_fully_idle()
+        assert scheduler.is_fully_idle(for_health_check=True)
 
 
 @pytest.mark.parametrize("state", ["batch", "busy", "idle", "paused"])

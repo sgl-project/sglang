@@ -124,7 +124,6 @@ class TestEmbeddingForwardRecords(_Bands):
         scheduler._on_step_launch = mock.Mock()
         scheduler.forward_sleep_time = None
         scheduler.is_generation = False
-        scheduler.enable_overlap = True
         scheduler.enable_unified_memory = True
         scheduler.enable_unified_cache_external_linker = False
         scheduler.record_batch_in_overlap = mock.Mock()
