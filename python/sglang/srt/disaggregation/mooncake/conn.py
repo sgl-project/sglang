@@ -2083,7 +2083,9 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
             raise ValueError(
                 "PD DCP with different draft TP sizes requires destination KV lengths"
             )
-        units = contiguous_units(plan.draft_src_token_indices, plan.draft_dst_token_indices)
+        units = contiguous_units(
+            plan.draft_src_token_indices, plan.draft_dst_token_indices
+        )
         copies, slices = [], []
         for entry in draft_entries:
             src_width = token_bytes[entry]
