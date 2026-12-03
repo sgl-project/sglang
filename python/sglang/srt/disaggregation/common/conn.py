@@ -1626,6 +1626,9 @@ class CommonKVManager(BaseKVManager):
                 "URL from bootstrap info.",
             )
             return
+        # The HTTP callback can now race the scheduler's poll() and clear().
+        if isinstance(kv_receiver._lifecycle_lock, nullcontext):
+            kv_receiver._lifecycle_lock = threading.RLock()
         self._ensure_prefill_recompute_executor().submit(
             self._run_prefill_recompute, kv_receiver, prefill_url, payload
         )
@@ -1643,14 +1646,13 @@ class CommonKVManager(BaseKVManager):
         ``AbortReq``.
         """
         with kv_receiver._lifecycle_lock:
+            if not kv_receiver._owns_bootstrap_room:
+                return
             if self.defer_decode_allocation and (
-                not kv_receiver._owns_bootstrap_room
-                or kv_receiver.conclude_state == KVPoll.Success
+                kv_receiver.conclude_state == KVPoll.Success
                 or self.request_status.get(kv_receiver.bootstrap_room) == KVPoll.Success
             ):
                 # The HTTP response can arrive after KV transfer has succeeded.
-                # Serialize errors with polling/retirement so an old callback
-                # cannot leave a failure record for a reused room.
                 return
             kv_receiver.abort()
             self.record_failure(kv_receiver.bootstrap_room, reason)
@@ -3492,8 +3494,7 @@ class CommonKVReceiver(BaseKVReceiver):
         self.kv_mgr.addr_to_rooms_tracker[self.bootstrap_addr].discard(
             self.bootstrap_room
         )
-        if self.kv_mgr.defer_decode_allocation:
-            self._owns_bootstrap_room = False
+        self._owns_bootstrap_room = False
 
     def failure_exception(self):
         self.conclude_state = KVPoll.Failed

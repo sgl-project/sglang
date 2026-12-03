@@ -1392,6 +1392,57 @@ class TestAllocationIntegration(CustomTestCase):
         self.assertEqual(receiver.poll(), KVPoll.Success)
         self.assertNotIn(1, self.decode.failure_records)
 
+    def test_early_recompute_failure_cannot_be_overwritten_by_a_poll(self):
+        self.decode.defer_decode_allocation = False
+        self.decode.attn_tp_rank = self.decode.attn_cp_rank = self.decode.pp_rank = 0
+        receiver = MooncakeKVReceiver(self.decode, "prefill:8998", 1)
+        self.decode._resolve_rebootstrap_prefill_url = Mock(
+            return_value="http://prefill"
+        )
+        self.decode._ensure_prefill_recompute_executor = Mock(return_value=Mock())
+        self.decode.submit_prefill_recompute(receiver, {})
+        receiver.ensure_abort_notified = Mock()
+        self.decode.request_status[1] = KVPoll.Success
+        poll_read = threading.Event()
+        finish_poll = threading.Event()
+        error_started = threading.Event()
+
+        def read_status(room):
+            status = self.decode.request_status[room]
+            poll_read.set()
+            if not finish_poll.wait(timeout=5):
+                raise TimeoutError("test did not release the poll")
+            return status
+
+        def fail():
+            error_started.set()
+            self.decode._fail_prefill_recompute(receiver, "HTTP error")
+
+        self.decode.check_status = read_status
+        with ThreadPoolExecutor(max_workers=2) as executor:
+            poll = executor.submit(receiver.poll)
+            try:
+                self.assertTrue(poll_read.wait(timeout=5))
+                error = executor.submit(fail)
+                self.assertTrue(error_started.wait(timeout=5))
+                with self.assertRaises(TimeoutError):
+                    error.result(timeout=0.05)
+            finally:
+                finish_poll.set()
+            self.assertEqual(poll.result(timeout=5), KVPoll.Success)
+            error.result(timeout=5)
+        self.assertEqual(receiver.poll(), KVPoll.Failed)
+        self.assertEqual(self.decode.failure_records[1], "HTTP error")
+
+    def test_early_recompute_error_after_room_reuse_is_ignored(self):
+        self.decode.defer_decode_allocation = False
+        old = MooncakeKVReceiver(self.decode, "prefill:8998", 1)
+        old.clear()
+        current = MooncakeKVReceiver(self.decode, "prefill:8998", 1)
+        self.decode._fail_prefill_recompute(old, "late HTTP error")
+        self.assertEqual(current.poll(), KVPoll.Bootstrapping)
+        self.assertNotIn(1, self.decode.failure_records)
+
     def test_receiver_retirement_waits_for_recompute_error_callback(self):
         receiver = self.receiver()
         error_started = threading.Event()
