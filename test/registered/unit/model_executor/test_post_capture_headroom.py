@@ -39,6 +39,7 @@ class TestPostCaptureHeadroom(CustomTestCase):
         eager_gap=False,
         unreplayable=(),
         speculative=False,
+        indexer_logits_gb=0,
     ):
         config = MemoryPoolConfig(max_total_num_tokens=1024)
         pool = Mock(post_capture_backed_bytes=_BACKED_GB * _GIB, dtype="bfloat16")
@@ -53,6 +54,7 @@ class TestPostCaptureHeadroom(CustomTestCase):
             post_capture_transient_bytes=int(transient_gb * _GIB),
             post_capture_unreplayable_shapes=list(unreplayable),
             spec_algorithm=SimpleNamespace(is_speculative=lambda: speculative),
+            model=SimpleNamespace(modules=lambda: ()),
             max_running_requests=16 if eager_gap else None,
             model_config=SimpleNamespace(is_multimodal=False),
             sampling_prewarm_result=SimpleNamespace(sampling_headroom_bytes=0),
@@ -97,6 +99,11 @@ class TestPostCaptureHeadroom(CustomTestCase):
             ),
             patch.object(
                 kv_pool_runtime, "mm_runtime_reservation_gb", return_value=_MM_GB
+            ),
+            patch.object(
+                kv_pool_runtime,
+                "_dsa_indexer_logits_reserve_bytes",
+                return_value=int(indexer_logits_gb * _GIB),
             ),
             patch.object(
                 kv_pool_runtime,
@@ -156,6 +163,12 @@ class TestPostCaptureHeadroom(CustomTestCase):
         self.assertEqual(
             self._budget(speculative=True, transient_gb=5),
             self._expected(5 + kv_pool_runtime.POST_CAPTURE_FIXED_MARGIN_GB),
+        )
+
+    def test_dsa_indexer_logits_scratch_is_reserved(self):
+        self.assertEqual(
+            self._budget(transient_gb=1, indexer_logits_gb=2),
+            self._expected(1 + kv_pool_runtime.POST_CAPTURE_FIXED_MARGIN_GB) - 2 * _GIB,
         )
 
     def test_eager_decode_gap_keeps_activation_reserve(self):

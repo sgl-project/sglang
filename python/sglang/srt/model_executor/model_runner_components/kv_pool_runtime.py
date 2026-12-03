@@ -12,6 +12,8 @@ from sglang.srt.arg_groups.overrides import (
     post_capture_kv_sizing_plan,
 )
 from sglang.srt.configs.hybrid_arch import mambaish_config
+from sglang.srt.layers.attention.dsa.dsa_indexer import Indexer
+from sglang.srt.layers.attention.mqa_logits_utils import mqa_logits_static_budget_bytes
 from sglang.srt.mem_cache.kv_cache_configurator import mm_runtime_reservation_gb
 from sglang.srt.model_executor.cuda_graph_config import Backend
 from sglang.srt.model_executor.runner_utils.pool import graph_pool_borrow_enabled
@@ -77,6 +79,13 @@ class PostCaptureKVResize(msgspec.Struct, frozen=True, kw_only=True):
     swa_max_total_num_tokens: Optional[int]
     unified_memory_pool_bytes: Optional[int]
     capped_max_running_requests: Optional[int]
+
+
+def _dsa_indexer_logits_reserve_bytes(model_runner: ModelRunner) -> int:
+    """Bytes of the largest DSA indexer logits chunk, 0 for models without one."""
+    if not any(isinstance(module, Indexer) for module in model_runner.model.modules()):
+        return 0
+    return mqa_logits_static_budget_bytes(device_index=torch.cuda.current_device())
 
 
 def compute_post_capture_kv_resize(
@@ -206,6 +215,16 @@ def compute_post_capture_kv_resize(
         ),
         default=0,
     )
+    # The DSA indexer scores query rows against the whole prefix into an fp32
+    # logits scratch that lives outside every pool and graph. Its row chunking
+    # caps the scratch at mqa_logits_static_budget_bytes; the worst-shape replay
+    # runs a short context and does not reach that cap, so reserve it here.
+    indexer_logits_bytes = _dsa_indexer_logits_reserve_bytes(model_runner)
+    if indexer_logits_bytes:
+        logger.info(
+            "Post-capture KV sizing: DSA indexer logits reserve %.2f GB",
+            indexer_logits_bytes / (1 << 30),
+        )
     # Drafts take the target's token count; the target cell already charges their
     # bytes. A draft that aliases the target pool is finalized once, as the target.
     owners = {id(pool.backing_owner)}
@@ -223,6 +242,7 @@ def compute_post_capture_kv_resize(
         + pool.post_capture_backed_bytes
         + sum(draft_pool.post_capture_backed_bytes for draft_pool in draft_pools)
         - canary_workspace_bytes
+        - indexer_logits_bytes
     )
     config = model_runner.kv_cache_configurator.config_from_budget(
         budget_bytes, cap_tokens=model_runner.max_total_num_tokens
