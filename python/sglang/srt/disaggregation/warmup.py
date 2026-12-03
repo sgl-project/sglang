@@ -110,7 +110,7 @@ async def warmup(prefill_url, decode_url, timeout, api_key=None, admin_api_key=N
         rid = f"pd-warmup-{uuid.uuid4().hex}"
         try:
             async with asyncio.timeout(timeout):
-                prefill, _ = await asyncio.gather(
+                prefill, decode = await asyncio.gather(
                     *(_worker_info(session, url, role) for url, role in workers)
                 )
                 page_size = prefill.get("page_size")
@@ -127,7 +127,12 @@ async def warmup(prefill_url, decode_url, timeout, api_key=None, admin_api_key=N
                     raise RuntimeError(
                         "prefill reported an invalid KV or bootstrap layout"
                     )
-                input_tokens = page_size * cp_size
+                decode_dcp_size = decode.get("dcp_size", 1)
+                if type(decode_dcp_size) is not int or decode_dcp_size < 1:
+                    raise RuntimeError("decode reported an invalid DCP size")
+                # CP ranks own contiguous page ranges. Give each range enough
+                # tokens to exercise every decode DCP rank's Mooncake path.
+                input_tokens = cp_size * math.lcm(page_size, decode_dcp_size)
                 payload = {
                     "rid": rid,
                     "input_ids": [10] * input_tokens,

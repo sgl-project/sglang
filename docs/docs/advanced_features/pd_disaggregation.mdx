@@ -122,12 +122,13 @@ python -m sglang.srt.disaggregation.warmup \
 
 Use the direct worker URLs, with a prefill hostname the decode worker can reach.
 The probe requests one output token using the prefill worker's advertised
-bootstrap port. Its input length is the KV page size times the prefill
-context-parallel size. It uses a unique cache salt and succeeds only when both
-workers complete the request. Gate admission on its exit status. The probe
-deadline defaults to 30 seconds. If generation fails or times out, the probe
-allows up to five more seconds to request cancellation from both workers before
-returning a nonzero exit status. For authenticated workers, pass the shared
+bootstrap port. The prompt provides a page-aligned range for each prefill
+context-parallel rank, with enough tokens in each range to reach every decode
+context-parallel rank. The probe uses a unique cache salt and succeeds only
+when both workers complete the request. Gate admission on its exit status.
+The deadline defaults to 30 seconds. If generation fails or times out, the
+probe allows up to five more seconds to request cancellation from both workers
+before returning a nonzero exit status. For authenticated workers, pass the shared
 `--api-key`. If the workers require an admin key for aborts, set
 `SGLANG_ADMIN_API_KEY` or pass `--admin-api-key` as well.
 
