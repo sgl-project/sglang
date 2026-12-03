@@ -62,7 +62,6 @@ from sglang.srt.layers.utils import PPMissingLayer, get_layer_id
 from sglang.srt.layers.utils.common import add_prefix
 from sglang.srt.layers.utils.layer_list import make_pp_layers
 from sglang.srt.layers.utils.layer_runner import run_layer_stack
-from sglang.srt.layers.utils.training_free_loop import LoopConfig
 from sglang.srt.layers.vocab_parallel_embedding import (
     ParallelLMHead,
     VocabParallelEmbedding,
@@ -683,13 +682,6 @@ class GptOssModel(nn.Module):
             ),
             prefix=add_prefix("layers", prefix),
             stage_facts=lambda idx: decoder_layer_type.stage_facts(config, idx),
-            # GptOssDecoderLayer (attention + stateless MoE) can be re-run on
-            # the same input, so this stack can loop (--training-free-loop).
-            loop_config=(
-                LoopConfig.from_server_args()
-                if decoder_layer_type is GptOssDecoderLayer
-                else None
-            ),
         )
         if self.pp_group.is_last_rank:
             self.norm = RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
