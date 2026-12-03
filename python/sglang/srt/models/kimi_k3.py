@@ -4367,7 +4367,9 @@ class KimiK3LinearForCausalLM(nn.Module):
                 and layer.self_attn.indexer is not None
             ):
                 layer.self_attn.indexer.prepare_merged_k_gate()
-                if _is_gfx95:
+                if _is_gfx95 and not getattr(
+                    layer.self_attn, "_kimi_split_gguf_kv_b", False
+                ):
                     layer.self_attn.dsa_front = dsa_prologue_hip.merge_front_weights(
                         layer.self_attn
                     )

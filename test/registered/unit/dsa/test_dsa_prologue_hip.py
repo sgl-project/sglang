@@ -96,13 +96,19 @@ class TestSwitch(CustomTestCase):
         prologue.enabled_parts.cache_clear()
 
 
+_NO_LORA = SimpleNamespace(enable_lora=False, lora_paths=None)
+
+
 class TestMergedFront(CustomTestCase):
     def setUp(self):
-        patch = mock.patch.object(
-            prologue, "part_enabled", side_effect=lambda part: part == "gemm"
-        )
-        patch.start()
-        self.addCleanup(patch.stop)
+        for patch in (
+            mock.patch.object(
+                prologue, "part_enabled", side_effect=lambda part: part == "gemm"
+            ),
+            mock.patch("sglang.srt.runtime_context.get_lora", return_value=_NO_LORA),
+        ):
+            patch.start()
+            self.addCleanup(patch.stop)
 
     def _merge(self, attn):
         front = prologue.merge_front_weights(attn)
@@ -162,6 +168,22 @@ class TestMergedFront(CustomTestCase):
         attn.g_proj.bias = torch.zeros(GATE, dtype=torch.bfloat16)
         self.assertIsNone(self._merge(attn))
 
+    def test_lora_declines(self):
+        # adapters wrap the four projections after this runs; the merged GEMM would
+        # bypass them (an adapter on g_proj lost, one on qkv_a without a quant_method)
+        for lora in (
+            SimpleNamespace(enable_lora=True, lora_paths=None),
+            SimpleNamespace(enable_lora=None, lora_paths=["adapter"]),
+        ):
+            with (
+                self.subTest(lora=lora),
+                mock.patch("sglang.srt.runtime_context.get_lora", return_value=lora),
+            ):
+                attn = _attn()
+                before = attn.g_proj.weight.data_ptr()
+                self.assertIsNone(self._merge(attn))
+                self.assertEqual(attn.g_proj.weight.data_ptr(), before)
+
     def test_split_matches_separate_gemms(self):
         attn = _attn(seed=3, merged_k_gate=False)
         ref_w = [
@@ -196,7 +218,21 @@ class TestMergedFront(CustomTestCase):
             )
             return SimpleNamespace(forward_mode=mode)
 
-        with mock.patch("sglang.srt.layers.cp.utils.is_cp_active", return_value=False):
+        graph = "sglang.srt.layers.attention.dsa.dsa_prefill_cuda_graph"
+        with (
+            mock.patch("sglang.srt.layers.cp.utils.is_cp_active", return_value=False),
+            mock.patch(
+                f"{graph}._is_in_piecewise_or_breakable_cuda_graph", return_value=True
+            ),
+        ):
+            # the indexer skips RocmNoPEPrologue there: no front either
+            self.assertFalse(prologue.front_applies(attn, x, batch(decode=True)))
+        with (
+            mock.patch("sglang.srt.layers.cp.utils.is_cp_active", return_value=False),
+            mock.patch(
+                f"{graph}._is_in_piecewise_or_breakable_cuda_graph", return_value=False
+            ),
+        ):
             self.assertTrue(prologue.front_applies(attn, x, batch(decode=True)))
             self.assertTrue(prologue.front_applies(attn, x, batch(verify=True)))
             self.assertFalse(prologue.front_applies(attn, x, batch()))
@@ -208,7 +244,7 @@ class TestMergedFront(CustomTestCase):
 
 
 class TestKvStoreDeclines(CustomTestCase):
-    def test_declines_when_part_off_or_shape_unsupported(self):
+    def test_declines_unsupported_shapes(self):
         pool = SimpleNamespace(
             write_loc_is_dcp_resolved=False, dcp_replicated=False, kv_scale_ue8m0=True
         )
@@ -216,17 +252,12 @@ class TestKvStoreDeclines(CustomTestCase):
         loc = torch.arange(4)
         nope = torch.zeros(4, 1, 512, dtype=torch.bfloat16)
         rope = torch.zeros(4, 1, 64, dtype=torch.bfloat16)
-        with mock.patch.object(prologue, "part_enabled", return_value=False):
-            self.assertFalse(prologue.fp8_ds_mla_store(pool, buf, loc, nope, rope))
-        with mock.patch.object(prologue, "part_enabled", return_value=True):
-            self.assertFalse(
-                prologue.fp8_ds_mla_store(pool, buf, loc, nope.float(), rope)
-            )
-            self.assertFalse(
-                prologue.fp8_ds_mla_store(pool, buf, loc, nope, rope[..., :32])
-            )
-            # one write slot per row, or the stock write
-            self.assertFalse(prologue.fp8_ds_mla_store(pool, buf, loc[:3], nope, rope))
+        self.assertFalse(prologue.fp8_ds_mla_store(pool, buf, loc, nope.float(), rope))
+        self.assertFalse(
+            prologue.fp8_ds_mla_store(pool, buf, loc, nope, rope[..., :32])
+        )
+        # one write slot per row, or the stock write
+        self.assertFalse(prologue.fp8_ds_mla_store(pool, buf, loc[:3], nope, rope))
 
 
 def _mode_batch(tokens, decode=False, verify=False):
@@ -239,26 +270,12 @@ def _mode_batch(tokens, decode=False, verify=False):
 
 
 class TestIndexPrepDeclines(CustomTestCase):
-    """index_qk_prep_plan: decode / verify only, no CP, one slot per key, and the FP4
-    store's 64-slot pages; a decline happens before any pool hook runs."""
+    """index_layer (static, once per layer) and index_qk_prep_plan (per forward):
+    decode / verify only, no CP, one slot per key, the FP4 store's 64-slot pages and
+    the FP8 store's 128-wide blocks; a decline happens before any pool hook runs."""
 
-    def _plan(
-        self,
-        batch,
-        page_size=64,
-        cp=False,
-        tokens=4,
-        fp4=True,
-        block_size=128,
-        pool=None,
-    ):
-        from sglang.srt.layers.attention.dsa import dsa_indexer as stock
-
-        if pool is None:
-            pool = mock.MagicMock(index_page_size=page_size)
-        pool.get_index_k_fp4_buffers.return_value = ("payload", "scale")
-        pool.get_index_k_with_scale_buffer.return_value = "cache"
-        indexer = SimpleNamespace(
+    def _indexer(self, fp4=True, block_size=128):
+        return SimpleNamespace(
             head_dim=128,
             n_heads=2,
             fp4_index_k=fp4,
@@ -266,28 +283,51 @@ class TestIndexPrepDeclines(CustomTestCase):
             block_size=block_size,
             scale_fmt="ue8m0",
         )
+
+    def _layer(self, use_aiter=True, **kw):
+        from sglang.srt.layers.attention.dsa import dsa_indexer as stock
+
+        norm = (torch.ones(128), torch.zeros(128), 1e-6)
+        with (
+            mock.patch.object(stock, "_use_aiter", use_aiter, create=True),
+            mock.patch.object(stock, "_use_aiter_preshuffle", True, create=True),
+            mock.patch.object(prologue, "_key_norm_params", return_value=norm),
+        ):
+            return prologue.index_layer(self._indexer(**kw))
+
+    def _plan(self, batch, page_size=64, cp=False, tokens=4, fp4=True, pool=None):
+        from sglang.srt.layers.attention.dsa import dsa_indexer as stock
+
+        if pool is None:
+            pool = mock.MagicMock(index_page_size=page_size)
+        pool.get_index_k_fp4_buffers.return_value = ("payload", "scale")
+        pool.get_index_k_with_scale_buffer.return_value = "cache"
         key = torch.zeros(tokens, 128, dtype=torch.bfloat16)
         query = torch.zeros(tokens, 256, dtype=torch.bfloat16)
         gate = torch.zeros(tokens, 2, dtype=torch.bfloat16)
-        norm = (torch.ones(128), torch.zeros(128), 1e-6)
+        layer = self._layer(fp4=fp4)
         with (
-            mock.patch.object(stock, "_use_aiter", True, create=True),
-            mock.patch.object(stock, "_use_aiter_preshuffle", True, create=True),
             mock.patch.object(stock, "_index_k_dcp", return_value=(1, 0), create=True),
-            mock.patch.object(prologue, "_key_norm_params", return_value=norm),
             mock.patch(
                 "sglang.srt.model_executor.forward_context.get_token_to_kv_pool",
                 return_value=pool,
             ),
             mock.patch("sglang.srt.layers.cp.utils.is_cp_active", return_value=cp),
         ):
-            plan = prologue.index_qk_prep_plan(indexer, batch, 0, query, gate, key)
+            plan = prologue.index_qk_prep_plan(layer, batch, 0, query, gate, key)
         return plan, pool
+
+    def test_static_layer_declines(self):
+        self.assertIsNotNone(self._layer())
+        self.assertTrue(self._layer().fp4)
+        self.assertIsNone(self._layer(use_aiter=False))
+        # FP8 keys need the stock store's 128-wide quant blocks
+        self.assertIsNone(self._layer(fp4=False, block_size=64))
+        self.assertIsNotNone(self._layer(fp4=True, block_size=64))
 
     def test_routes_decode_and_verify_only(self):
         plan, pool = self._plan(_mode_batch(4, decode=True))
-        self.assertTrue(plan[0])
-        self.assertEqual((plan[1]["payload"], plan[1]["scale"]), ("payload", "scale"))
+        self.assertEqual((plan["payload"], plan["scale"]), ("payload", "scale"))
         pool.invalidate_index_buffer_for_layer.assert_called_once_with(0)
         plan, _ = self._plan(_mode_batch(4, verify=True))
         self.assertIsNotNone(plan)
@@ -303,18 +343,15 @@ class TestIndexPrepDeclines(CustomTestCase):
                 pool.get_index_k_fp4_buffers.assert_not_called()
                 pool.invalidate_index_buffer_for_layer.assert_not_called()
 
-    def test_fp8_keys_need_128_blocks_and_16_slot_pages(self):
+    def test_fp8_keys_need_16_slot_pages(self):
         plan, pool = self._plan(_mode_batch(4, verify=True), fp4=False)
-        self.assertFalse(plan[0])
-        self.assertEqual(plan[1]["index_k_cache"], "cache")
-        self.assertEqual(plan[1]["page_size"], 64)
-        self.assertTrue(plan[1]["preshuffle"])
-        for kw in ({"block_size": 64}, {"page_size": 72}):
-            with self.subTest(kw=kw):
-                plan, pool = self._plan(_mode_batch(4, verify=True), fp4=False, **kw)
-                self.assertIsNone(plan)
-                pool.get_index_k_with_scale_buffer.assert_not_called()
-                pool.invalidate_index_buffer_for_layer.assert_not_called()
+        self.assertEqual(plan["index_k_cache"], "cache")
+        self.assertEqual(plan["page_size"], 64)
+        self.assertTrue(plan["preshuffle"])
+        plan, pool = self._plan(_mode_batch(4, verify=True), fp4=False, page_size=72)
+        self.assertIsNone(plan)
+        pool.get_index_k_with_scale_buffer.assert_not_called()
+        pool.invalidate_index_buffer_for_layer.assert_not_called()
 
     def test_layer_split_pool_declines(self):
         from sglang.srt.mem_cache.dsa_cache_layer_split import (
@@ -329,47 +366,37 @@ class TestIndexPrepDeclines(CustomTestCase):
 
 
 class TestIndexPrep(CustomTestCase):
-    """index_qk_prep runs the kernel its plan names, and none when the plan declines."""
+    """index_qk_prep runs the kernel of the layer's key format, and none when the plan
+    declines."""
 
-    def _run(self, plan):
+    def _run(self, fp4, plan):
         from sglang.kernels.ops.attention.dsa import dsa_prologue_hip as kernels
 
+        layer = SimpleNamespace(fp4=fp4)
         with (
             mock.patch.object(prologue, "index_qk_prep_plan", return_value=plan),
-            mock.patch.object(kernels, "index_qk_prep_fp4", return_value="fp4") as fp4,
-            mock.patch.object(kernels, "index_qk_prep_fp8", return_value="fp8") as fp8,
+            mock.patch.object(kernels, "index_qk_prep_fp4", return_value="fp4") as fp4k,
+            mock.patch.object(kernels, "index_qk_prep_fp8", return_value="fp8") as fp8k,
         ):
-            got = prologue.index_qk_prep(None, None, 0, None, None, None)
-        return got, fp4, fp8
+            got = prologue.index_qk_prep(layer, None, 0, None, None, None)
+        return got, fp4k, fp8k
 
-    def test_routes_to_the_planned_kernel(self):
-        got, fp4, fp8 = self._run((True, {"loc": 1}))
+    def test_routes_to_the_layers_kernel(self):
+        got, fp4, fp8 = self._run(True, {"loc": 1})
         self.assertEqual(got, "fp4")
         fp4.assert_called_once_with(loc=1)
         fp8.assert_not_called()
-        got, fp4, fp8 = self._run((False, {"loc": 2}))
+        got, fp4, fp8 = self._run(False, {"loc": 2})
         self.assertEqual(got, "fp8")
         fp8.assert_called_once_with(loc=2)
         fp4.assert_not_called()
 
     def test_decline_launches_nothing(self):
-        got, fp4, fp8 = self._run(None)
-        self.assertIsNone(got)
-        fp4.assert_not_called()
-        fp8.assert_not_called()
-
-
-class TestKvStoreSwitchOff(CustomTestCase):
-    def test_part_off_returns_before_any_import(self):
-        # with the part off the helper must cost no import
-        def no_import(name, *args, **kwargs):
-            raise AssertionError(f"imported {name} with the kv part off")
-
-        with (
-            mock.patch.object(prologue, "part_enabled", return_value=False),
-            mock.patch("builtins.__import__", side_effect=no_import),
-        ):
-            self.assertFalse(prologue.fp8_ds_mla_store(None, None, None, None, None))
+        for fp4 in (True, False):
+            got, fp4k, fp8k = self._run(fp4, None)
+            self.assertIsNone(got)
+            fp4k.assert_not_called()
+            fp8k.assert_not_called()
 
 
 def _pool(**kw):
