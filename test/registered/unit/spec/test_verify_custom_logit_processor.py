@@ -8,22 +8,27 @@ from unittest.mock import patch
 import torch
 
 from sglang.srt.layers.logits_processor import LogitsProcessorOutput
+from sglang.srt.managers.schedule_batch import ScheduleBatch
+from sglang.srt.managers.scheduler import Scheduler
+from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.sampling.custom_logit_processor import (
     ROW_PREFIX_KEY,
     CustomLogitProcessor,
 )
+from sglang.srt.sampling.host_verify_tree import HostVerifyTree
 from sglang.srt.sampling.sampling_batch_info import (
-    ProcessorEntry,
+    ProcessorRows,
     SamplingBatchInfo,
     SamplingFacts,
 )
 from sglang.srt.sampling.sampling_pipeline import VerifyStep
-from sglang.srt.sampling.verify_accept import ChainAccept
+from sglang.srt.sampling.verify_accept import BlockAccept, TreeAccept
+from sglang.srt.sampling.verify_rows import VerifyRows
 from sglang.srt.speculative import eagle_utils
 from sglang.srt.speculative.dspark_components.dspark_worker_v2 import DSparkWorkerV2
 from sglang.srt.speculative.eagle_worker_common import accept_draft_tree
-from sglang.srt.speculative.host_verify_tree import HostVerifyTree
 from sglang.srt.speculative.ngram_info import NgramVerifyInput
+from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
 from sglang.test.ci.ci_register import register_cuda_ci
 from sglang.test.test_utils import CustomTestCase
 
@@ -31,6 +36,13 @@ register_cuda_ci(est_time=15, stage="base-b", runner_config="1-gpu-small")
 
 VOCAB = 32
 ROOT = 1
+
+
+class _Req:
+    """A request stub, hashable like Req: the barrier's tokens key on it."""
+
+    def __init__(self, **fields):
+        self.__dict__.update(fields)
 
 
 class _CountUp(CustomLogitProcessor):
@@ -81,7 +93,7 @@ def _host_tree(layout, bs):
 
 def _sampling_info(processor, *, greedy, device):
     # Request 0 runs the processor after its committed output; request 1 has none.
-    req = SimpleNamespace(output_ids=[5, ROOT])
+    req = _Req(output_ids=[5, ROOT])
     return SamplingBatchInfo(
         temperatures=torch.ones((2, 1), device=device),
         top_ps=torch.ones(2, device=device),
@@ -92,73 +104,176 @@ def _sampling_info(processor, *, greedy, device):
             all_greedy=greedy, any_greedy=greedy, custom_logit_processor=True
         ),
         custom_params=[{"__req__": req}, None],
-        custom_logit_processor={
-            0: ProcessorEntry(
+        custom_logit_processors=[
+            ProcessorRows(
                 processor=processor,
-                rows=[0],
-                indices=torch.tensor([0], device=device),
+                rows_host=[0],
+                rows=torch.tensor([0], device=device),
             )
-        },
+        ],
         device=device,
     )
 
 
 def _batch(processor, *, greedy, device):
+    info = _sampling_info(processor, greedy=greedy, device=device)
     return SimpleNamespace(
+        reqs=[info.custom_params[0]["__req__"], _Req()],
         device=device,
         forward_mode=SimpleNamespace(is_idle=lambda: False),
         seq_lens=torch.tensor([7, 11], device=device),
-        sampling_info=_sampling_info(processor, greedy=greedy, device=device),
+        sampling_info=info,
         req_pool_indices=torch.tensor([3, 5], device=device),
         return_logprob=False,
     )
 
 
-def _verify(batch):
+def _verify(batch, verify_input):
     return VerifyStep(
         batch=batch,
-        facts=batch.sampling_info.facts,
+        rows=VerifyRows.tree(verify_input, full_mask=False),
         watermark=None,
-        watermark_full_mask=True,
     )
 
 
-class TestFirstRowOnlyAccept(CustomTestCase):
-    def _verify(self, first_row_only):
-        verify = VerifyStep(
-            batch=None,
-            facts=SamplingFacts(custom_logit_processor=True),
-            watermark=None,
-            watermark_full_mask=True,
+class TestPendingOutputIdsLeadRowPrefixes(CustomTestCase):
+    def test_adjust_calls_the_barrier_once_before_the_grammar_mask(self):
+        batch = _batch(_CountUp(), greedy=True, device="cpu")
+        batch.sampling_info.facts = SamplingFacts(
+            all_greedy=True, any_greedy=True, grammar=True, custom_logit_processor=True
         )
-        verify.first_row_only_indices = torch.tensor(first_row_only)
-        return verify
+        req = batch.reqs[0]
+        events, seen = [], []
 
-    def test_first_row_only_chain_commits_one_token_and_counts_the_uncut_accept(self):
+        def barrier():
+            events.append("barrier")
+            return {req: [ROOT]}
+
+        module = "sglang.srt.sampling.sampling_pipeline"
+        with (
+            patch(
+                f"{module}.build_verify_grammar_mask",
+                side_effect=lambda **kwargs: events.append("grammar mask"),
+            ),
+            patch(
+                f"{module}.apply_custom_logit_processor",
+                side_effect=lambda t, info, **kwargs: seen.append(
+                    kwargs["row_prefixes"]
+                ),
+            ),
+        ):
+            VerifyStep(
+                batch=batch,
+                rows=VerifyRows.block(torch.zeros(2, 3, dtype=torch.long)),
+                watermark=None,
+            ).adjust(
+                LogitsProcessorOutput(next_token_logits=torch.zeros(6, VOCAB)),
+                host_tree=_host_tree(_chain(), 2),
+                barrier=barrier,
+            )
+        self.assertEqual(events, ["barrier", "grammar mask"])
+        self.assertEqual(seen, [[[ROOT], [ROOT, 2], [ROOT, 2, 3], [], [2], [2, 3]]])
+
+
+class TestSamplingBarrier(CustomTestCase):
+    def test_the_barrier_merges_processor_runs_and_resolves_grammar_results(self):
+        processor_req, left, plain = _Req(), _Req(), _Req()
+        for req in (processor_req, left):
+            req.custom_logit_processor = "p"
+        plain.custom_logit_processor = None
+
+        def queued(mode, reqs, output_ids, has_grammar=False):
+            batch = SimpleNamespace(
+                forward_mode=mode, reqs=reqs, has_grammar=has_grammar
+            )
+            return batch, output_ids
+
+        queue = [
+            queued(ForwardMode.DECODE, [processor_req, left], [[1, 2], [5]]),
+            queued(ForwardMode.DECODE, [plain], [[7]], has_grammar=True),
+            queued(ForwardMode.EXTEND, [plain, processor_req], [[3], [9]]),
+        ]
+        computed = []
+        scheduler = SimpleNamespace(
+            result_queue=queue,
+            still_in_batch=lambda req: req is not left,
+            batch_result_processor=SimpleNamespace(
+                resolve_output_ids=lambda output_ids, batch: (
+                    computed.append(output_ids) or output_ids
+                )
+            ),
+        )
+        self.assertEqual(
+            Scheduler._sampling_barrier(scheduler), {processor_req: [1, 2, 9]}
+        )
+        self.assertEqual(computed, [[[1, 2], [5]], [[7]], [[3], [9]]])
+
+
+class TestCustomLogitProcessorSync(CustomTestCase):
+    def test_sync_without_the_barrier_for_a_first_row_only_processor_or_mixed(self):
+        for name, processor, mixed_chunk, want in [
+            ("DFLY", _CountUp(), False, False),
+            ("EAGLE", _CountUpWithoutRowPrefix(), False, True),
+            ("EAGLE", _CountUp(), True, True),
+            ("NGRAM", _CountUp(), False, True),
+        ]:
+            batch = SimpleNamespace(
+                sampling_info=_sampling_info(processor, greedy=True, device="cpu"),
+                spec_algorithm=SpeculativeAlgorithm.from_string(name),
+            )
+            with self.subTest(
+                algorithm=name,
+                processor=type(processor).__name__,
+                mixed_chunk=mixed_chunk,
+            ):
+                self.assertEqual(
+                    ScheduleBatch.custom_logit_processor_needs_sync(
+                        batch, mixed_chunk=mixed_chunk
+                    ),
+                    want,
+                )
+
+
+class TestFirstRowOnlyAccept(CustomTestCase):
+    def test_first_row_only_block_commits_one_token_and_counts_the_uncut_accept(self):
         """Request 0 accepted 2 drafts and was cut to one token, request 1 accepted
         none, request 2 is not first-row-only."""
-        accept = ChainAccept(
-            correct_len=torch.tensor([2, 0, 2]),
-            bonus=torch.tensor([23, 31, 43]),
+        accept = BlockAccept(
+            num_correct_drafts=torch.tensor([2, 0, 2]),
+            bonus_tokens=torch.tensor([23, 31, 43]),
             cap_trim_lens=torch.tensor([1, 0, 0], dtype=torch.int32),
-            commit_lens=torch.tensor([3, 1, 3], dtype=torch.int32),
+            accept_lens=torch.tensor([3, 1, 3], dtype=torch.int32),
             new_seq_lens=torch.tensor([13, 21, 33]),
-            out_tokens=torch.tensor([[21, 22, 23], [31, 0, 0], [41, 42, 43]]),
+            tokens=torch.tensor([[21, 22, 23], [31, 0, 0], [41, 42, 43]]),
         )
-        self._verify([0, 1]).restrict_chain_accept_to_first_row(
-            accept, prefix_lens=torch.tensor([10, 20, 30])
-        )
-        self.assertEqual(accept.commit_lens.tolist(), [1, 1, 3])
-        self.assertEqual(accept.commit_lens.dtype, torch.int32)
-        self.assertEqual(accept.bonus.tolist(), [21, 31, 43])
-        self.assertEqual(accept.new_seq_lens.tolist(), [11, 21, 33])
+        cut = accept.first_row_only(torch.tensor([0, 1]))
+        self.assertEqual(cut.accept_lens.tolist(), [1, 1, 3])
+        self.assertEqual(cut.accept_lens.dtype, torch.int32)
+        self.assertEqual(cut.bonus_tokens.tolist(), [21, 31, 43])
+        self.assertEqual(cut.new_seq_lens.tolist(), [11, 21, 33])
+        self.assertEqual(accept.accept_lens.tolist(), [3, 1, 3])
+        self.assertEqual(accept.bonus_tokens.tolist(), [23, 31, 43])
+        self.assertEqual(accept.new_seq_lens.tolist(), [13, 21, 33])
         block_accept_lens = DSparkWorkerV2._block_accept_lens(
             SimpleNamespace(_verify_epilogue=None),
-            accept=accept,
+            accept=cut,
             folded_accept=False,
             bs=3,
         )
         self.assertEqual(block_accept_lens.tolist(), [4, 1, 3])
+
+    def test_first_row_only_tree_returns_a_new_accept_and_leaves_the_input(self):
+        accept = TreeAccept(
+            tokens=torch.arange(6),
+            accept_lens=torch.tensor([3, 2], dtype=torch.int32),
+            accept_index=torch.tensor([[0, 1, 2], [3, 4, -1]], dtype=torch.int32),
+        )
+        cut = accept.first_row_only(torch.tensor([0]))
+        self.assertEqual(cut.accept_lens.tolist(), [1, 2])
+        self.assertEqual(cut.accept_index.tolist(), [[0, -1, -1], [3, 4, -1]])
+        self.assertTrue(torch.equal(cut.accept_mask(), cut.accept_index >= 0))
+        self.assertEqual(accept.accept_lens.tolist(), [3, 2])
+        self.assertEqual(accept.accept_index.tolist(), [[0, 1, 2], [3, 4, -1]])
 
 
 def _verify_input(layout, *, kind, bs):
@@ -229,24 +344,22 @@ class TestTreeVerifyCustomLogitProcessor(CustomTestCase):
                 logits_output = LogitsProcessorOutput(
                     next_token_logits=_logits(layout, 2, peak=50.0)
                 )
-                verify = _verify(batch)
                 verify_input = _verify_input(layout, kind=kind, bs=2)
-                result = verify.run(
-                    logits_output,
-                    draft_tokens=verify_input.draft_token.reshape(
-                        -1, verify_input.draft_token_num
-                    ),
-                    tree=verify_input,
-                    host_tree=_host_tree(layout, 2),
-                    barrier=None,
-                    accept_core=lambda logits, info: accept_draft_tree(
-                        verify,
+                verify = _verify(batch, verify_input)
+                logits, info = verify.adjust(
+                    logits_output, host_tree=_host_tree(layout, 2), barrier=None
+                )
+                result = verify.commit(
+                    accept_draft_tree(
+                        batch,
                         logits,
                         info,
+                        watermark=False,
                         verify_input=verify_input,
                         logits_output=logits_output,
                         speculative_runtime_hooks=None,
                     ),
+                    logits_output=logits_output,
                 )
                 tokens = result.accept_tokens()
                 self.assertEqual(
