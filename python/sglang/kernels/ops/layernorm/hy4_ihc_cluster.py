@@ -159,6 +159,11 @@ def _plan(variant: _Variant, device_index: int) -> tuple[ClusterConfig, ...]:
             return tuple(plan)
 
 
+def _device_index(device: torch.device) -> int:
+    # A bare torch.device("cuda") has no index; forward looks plans up by the tensor's index.
+    return device.index if device.index is not None else torch.cuda.current_device()
+
+
 def hy4_ihc_cluster_max_tokens(
     *,
     hc_mult: int,
@@ -170,7 +175,7 @@ def hy4_ihc_cluster_max_tokens(
 ) -> int:
     """Largest token count `hy4_ihc_cluster` serves for this variant on `device`."""
     variant = _Variant(hc_mult, hidden_size, has_output, out_norm, quant)
-    return len(_plan(variant, device.index)) - 1
+    return len(_plan(variant, _device_index(device))) - 1
 
 
 def prepare_hy4_ihc_cluster(
@@ -188,7 +193,7 @@ def prepare_hy4_ihc_cluster(
         (lambda v=v, c=c: _module(v, c)) for v in variants for c in configs
     )
     for variant in variants:
-        _plan(variant, device.index)
+        _plan(variant, _device_index(device))
 
 
 def hy4_ihc_cluster(
