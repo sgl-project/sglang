@@ -221,7 +221,12 @@ impl ExtensionCounter {
 
     /// Add one to the series with these labels.
     pub fn inc(&self, labels: &[(&str, &str)]) {
-        self.0.extension_series(labels).inc(1);
+        self.inc_by(labels, 1);
+    }
+
+    /// Add `amount` to the series with these labels.
+    pub(crate) fn inc_by(&self, labels: &[(&str, &str)], amount: u64) {
+        self.0.extension_series(labels).inc(amount);
     }
 
     /// Create the series with these labels at zero, as prometheus_client's
@@ -1425,7 +1430,7 @@ mod tests {
             let framed =
                 frame_decode_batch_cols(&bytes(&batch["header"]), &[&bytes(&batch["data"])]);
             let mut events = Vec::new();
-            assert!(for_each_chunk(&framed[1..], |event| events.push(event)).ok);
+            assert!(for_each_chunk(&framed.slice(1..), |event| events.push(event)).ok);
             for event in events {
                 let rid = event.rid.as_str().to_owned();
                 // Never flushed, so the directory is not written.

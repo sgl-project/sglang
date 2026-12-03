@@ -10,8 +10,36 @@
   },
   "redirects": [
     {
+      "source": "/cookbook/use-cases/robotics-physical-ai",
+      "destination": "/cookbook/browse/by-use-case#robotics"
+    },
+    {
+      "source": "/cookbook/vla/intro",
+      "destination": "/cookbook/browse/by-modality#action"
+    },
+    {
+      "source": "/cookbook/vla/FLUX/FLUX-3-Action",
+      "destination": "/cookbook/diffusion/FLUX/FLUX-3-Action"
+    },
+    {
+      "source": "/cookbook/vla/GensPI/Motubrain-2.0",
+      "destination": "/cookbook/diffusion/GensPI/Motubrain-2.0"
+    },
+    {
+      "source": "/cookbook/vla/OpenPI/Pi0.5",
+      "destination": "/cookbook/diffusion/OpenPI/Pi0.5"
+    },
+    {
+      "source": "/cookbook/vla/Runway/Praxis-1",
+      "destination": "/cookbook/diffusion/Runway/Praxis-1"
+    },
+    {
       "source": "/cookbook/autoregressive/Ernie/:slug*",
       "destination": "/cookbook/autoregressive/Baidu/:slug*"
+    },
+    {
+      "source": "/cookbook/diffusion/LingBot-Video/LingBot-Video",
+      "destination": "/cookbook/diffusion/LingBot-Video/LingBot-Video-MoE"
     },
     {
       "source": "/cookbook/autoregressive/Reflection/Beam-1.0",
@@ -940,6 +968,7 @@
                   "docs/basic_usage/openai_api_embeddings"
                 ]
               },
+              "docs/basic_usage/cohere_api_embeddings",
               "docs/basic_usage/anthropic_api",
               "docs/basic_usage/ollama_api",
               "docs/basic_usage/offline_engine_api",
@@ -1008,6 +1037,7 @@
               "docs/advanced_features/llm-d",
               "docs/advanced_features/deterministic_inference",
               "docs/advanced_features/observability",
+              "docs/advanced_features/activation_monitors",
               "docs/advanced_features/model_loading",
               "docs/advanced_features/object_storage",
               "docs/advanced_features/checkpoint_engine",
@@ -1160,6 +1190,7 @@
                           "docs/hardware-platforms/ascend-npus/model-deployment/tutorials/deepseek_r1",
                           "docs/hardware-platforms/ascend-npus/model-deployment/tutorials/deepseek_v3_2",
                           "docs/hardware-platforms/ascend-npus/model-deployment/tutorials/deepseek_v4_flash",
+                          "docs/hardware-platforms/ascend-npus/model-deployment/tutorials/deepseek_v4.1_flash",
                           "docs/hardware-platforms/ascend-npus/model-deployment/tutorials/glm_5_1",
                           "docs/hardware-platforms/ascend-npus/model-deployment/tutorials/glm_5_2",
                           "docs/hardware-platforms/ascend-npus/model-deployment/tutorials/glm_5_3",
@@ -1172,10 +1203,10 @@
                           "docs/hardware-platforms/ascend-npus/model-deployment/tutorials/qwen3_32b",
                           "docs/hardware-platforms/ascend-npus/model-deployment/tutorials/qwen3_30b_a3b",
                           "docs/hardware-platforms/ascend-npus/model-deployment/tutorials/qwen3_235b_a22b",
+                          "docs/hardware-platforms/ascend-npus/model-deployment/tutorials/qwen3_next_80b_a3b_instruct",
                           "docs/hardware-platforms/ascend-npus/model-deployment/tutorials/qwen3_5_397b",
                           "docs/hardware-platforms/ascend-npus/model-deployment/tutorials/qwen3_6_27b",
                           "docs/hardware-platforms/ascend-npus/model-deployment/tutorials/qwen3_6_35b_a3b",
-                          "docs/hardware-platforms/ascend-npus/model-deployment/tutorials/qwen3_next_80b_a3b_instruct",
                           "docs/hardware-platforms/ascend-npus/model-deployment/tutorials/qwen3_8_max"
                         ]
                       },
@@ -1185,9 +1216,12 @@
                           "docs/hardware-platforms/ascend-npus/model-deployment/best-practices/deepseek_r1",
                           "docs/hardware-platforms/ascend-npus/model-deployment/best-practices/deepseek_v3_2",
                           "docs/hardware-platforms/ascend-npus/model-deployment/best-practices/deepseek_v4_flash",
+                          "docs/hardware-platforms/ascend-npus/model-deployment/best-practices/deepseek_v4_pro",
                           "docs/hardware-platforms/ascend-npus/model-deployment/best-practices/glm_5_1",
                           "docs/hardware-platforms/ascend-npus/model-deployment/best-practices/glm_5_2",
+                          "docs/hardware-platforms/ascend-npus/model-deployment/best-practices/glm_5_3",
                           "docs/hardware-platforms/ascend-npus/model-deployment/best-practices/kimi_k2_6",
+                          "docs/hardware-platforms/ascend-npus/model-deployment/best-practices/kimi_k3",
                           "docs/hardware-platforms/ascend-npus/model-deployment/best-practices/minimax_m2_5",
                           "docs/hardware-platforms/ascend-npus/model-deployment/best-practices/mimo_v2_flash",
                           "docs/hardware-platforms/ascend-npus/model-deployment/best-practices/mimo_v2_5_pro",
@@ -1195,10 +1229,12 @@
                           "docs/hardware-platforms/ascend-npus/model-deployment/best-practices/qwen3_32b",
                           "docs/hardware-platforms/ascend-npus/model-deployment/best-practices/qwen3_30b_a3b",
                           "docs/hardware-platforms/ascend-npus/model-deployment/best-practices/qwen3_235b_a22b",
+                          "docs/hardware-platforms/ascend-npus/model-deployment/best-practices/qwen3_next_80b_a3b_instruct",
+                          "docs/hardware-platforms/ascend-npus/model-deployment/best-practices/qwen3_5_122b",
+                          "docs/hardware-platforms/ascend-npus/model-deployment/best-practices/qwen3_5_35b_a3b",
                           "docs/hardware-platforms/ascend-npus/model-deployment/best-practices/qwen3_5_397b",
                           "docs/hardware-platforms/ascend-npus/model-deployment/best-practices/qwen3_6_27b",
-                          "docs/hardware-platforms/ascend-npus/model-deployment/best-practices/qwen3_6_35b_a3b",
-                          "docs/hardware-platforms/ascend-npus/model-deployment/best-practices/qwen3_next_80b_a3b_instruct"
+                          "docs/hardware-platforms/ascend-npus/model-deployment/best-practices/qwen3_6_35b_a3b"
                         ]
                       }
                     ]
@@ -1268,6 +1304,12 @@
                 "pages": [
                   "cookbook/autoregressive/intro",
                   {
+                    "group": "Amazon",
+                    "pages": [
+                      "cookbook/autoregressive/Amazon/Ergo"
+                    ]
+                  },
+                  {
                     "group": "Baidu",
                     "pages": [
                       "cookbook/autoregressive/Baidu/ERNIE-5.5-Flash",
@@ -1315,7 +1357,8 @@
                     "group": "GigaChat",
                     "pages": [
                       "cookbook/autoregressive/GigaChat/GigaChat3.5",
-                      "cookbook/autoregressive/GigaChat/GigaChat3.5-Reasoning"
+                      "cookbook/autoregressive/GigaChat/GigaChat3.5-Reasoning",
+                      "cookbook/autoregressive/GigaChat/GigaChat4"
                     ]
                   },
                   {
@@ -1361,6 +1404,7 @@
                   {
                     "group": "InclusionAI",
                     "pages": [
+                      "cookbook/autoregressive/InclusionAI/Ling-3.2-air",
                       "cookbook/autoregressive/InclusionAI/Ling-3.1-flash",
                       "cookbook/autoregressive/InclusionAI/Ling-3.0-flash-VL",
                       "cookbook/autoregressive/InclusionAI/Ling-3.0-flash",
@@ -1590,16 +1634,29 @@
                   },
                   {
                     "group": "Black Forest Labs",
-                    "tag": "NEW",
                     "pages": [
                       "cookbook/diffusion/FLUX/FLUX.3",
-                      "cookbook/diffusion/FLUX/FLUX"
+                      "cookbook/diffusion/FLUX/FLUX",
+                      "cookbook/diffusion/FLUX/FLUX-3-Action"
                     ]
                   },
                   {
                     "group": "CircleStone",
                     "pages": [
                       "cookbook/diffusion/CircleStone/Anima"
+                    ]
+                  },
+                  {
+                    "group": "FireRedTeam",
+                    "pages": [
+                      "cookbook/diffusion/FireRed/FireRed-Image-Edit"
+                    ]
+                  },
+                  {
+                    "group": "GensPI",
+                    "tag": "NEW",
+                    "pages": [
+                      "cookbook/diffusion/GensPI/Motubrain-2.0"
                     ]
                   },
                   {
@@ -1624,12 +1681,12 @@
                   {
                     "group": "JD.com",
                     "pages": [
+                      "cookbook/diffusion/JoyAI-Image/JoyAI-Image-Edit",
                       "cookbook/diffusion/JoyEcho/JoyEcho"
                     ]
                   },
                   {
                     "group": "Kandinsky",
-                    "tag": "NEW",
                     "pages": [
                       "cookbook/diffusion/Kandinsky/Kandinsky6",
                       "cookbook/diffusion/Kandinsky/Kandinsky6-SR"
@@ -1649,6 +1706,13 @@
                     ]
                   },
                   {
+                    "group": "MAGI",
+                    "tag": "NEW",
+                    "pages": [
+                      "cookbook/diffusion/MAGI/MAGI-2"
+                    ]
+                  },
+                  {
                     "group": "Meituan",
                     "pages": [
                       "cookbook/diffusion/LongCat/LongCat-Image"
@@ -1656,6 +1720,7 @@
                   },
                   {
                     "group": "MiniMax",
+                    "tag": "NEW",
                     "pages": [
                       "cookbook/diffusion/MiniMax/MiniMax-H3",
                       "cookbook/diffusion/MiniMax/MiniMax-H3-Image"
@@ -1678,6 +1743,12 @@
                     ]
                   },
                   {
+                    "group": "OpenPI",
+                    "pages": [
+                      "cookbook/diffusion/OpenPI/Pi0.5"
+                    ]
+                  },
+                  {
                     "group": "Qwen",
                     "pages": [
                       "cookbook/diffusion/Qwen-Image/Qwen-Image-2.1",
@@ -1694,6 +1765,13 @@
                     ]
                   },
                   {
+                    "group": "Runway",
+                    "tag": "NEW",
+                    "pages": [
+                      "cookbook/diffusion/Runway/Praxis-1"
+                    ]
+                  },
+                  {
                     "group": "SenseNova",
                     "pages": [
                       "cookbook/diffusion/SenseNova/SenseNova-U1.5-8B-MoT"
@@ -1702,6 +1780,7 @@
                   {
                     "group": "Tencent",
                     "pages": [
+                      "cookbook/diffusion/Tencent/Hunyuan3D-2",
                       "cookbook/diffusion/Tencent/HunyuanImage3",
                       "cookbook/diffusion/HY-Nomas/HY-Nomas"
                     ]
@@ -1714,7 +1793,6 @@
                   },
                   {
                     "group": "Wan",
-                    "tag": "NEW",
                     "pages": [
                       "cookbook/diffusion/Wan/Wan2.1",
                       "cookbook/diffusion/Wan/Wan2.2",
@@ -1724,30 +1802,10 @@
                 ]
               },
               {
-                "group": "VLA (Vision-Language-Action) Models",
+                "group": "Browse",
                 "pages": [
-                  "cookbook/vla/intro",
-                  {
-                    "group": "Black Forest Labs",
-                    "tag": "NEW",
-                    "pages": [
-                      "cookbook/vla/FLUX/FLUX-3-Action"
-                    ]
-                  },
-                  {
-                    "group": "OpenPI",
-                    "tag": "NEW",
-                    "pages": [
-                      "cookbook/vla/OpenPI/Pi0.5"
-                    ]
-                  },
-                  {
-                    "group": "Runway",
-                    "tag": "NEW",
-                    "pages": [
-                      "cookbook/vla/Runway/Praxis-1"
-                    ]
-                  }
+                  "cookbook/browse/by-modality",
+                  "cookbook/browse/by-use-case"
                 ]
               },
               {
@@ -1778,7 +1836,14 @@
               "docs/sglang-diffusion/index",
               "docs/sglang-diffusion/installation",
               "docs/sglang-diffusion/compatibility_matrix",
-              "docs/sglang-diffusion/disaggregation",
+              {
+                "group": "Disaggregated serving",
+                "pages": [
+                  "docs/sglang-diffusion/disaggregation",
+                  "docs/sglang-diffusion/disaggregation/stage-deployments",
+                  "docs/sglang-diffusion/disaggregation/stage-contracts"
+                ]
+              },
               {
                 "group": "Usage",
                 "pages": [

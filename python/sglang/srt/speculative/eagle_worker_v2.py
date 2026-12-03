@@ -11,6 +11,9 @@ from sglang.kernels.ops.speculative.topk1 import (
 )
 from sglang.srt.configs.model_config import get_dsa_mtp_topk_width
 from sglang.srt.environ import envs
+from sglang.srt.kernel_plugins.nvidia.speculative_runtime import (
+    STOCK_SPECULATIVE_RUNTIME_HOOKS,
+)
 from sglang.srt.kv_canary.runner.canary_manager import context_tuple
 from sglang.srt.layers.attention.flashinfer_backend import FlashInferAttnBackend
 from sglang.srt.layers.attention.index_topk_share import IndexTopKShareState
@@ -33,7 +36,7 @@ from sglang.srt.layers.moe.utils import (
 from sglang.srt.managers.schedule_batch import ScheduleBatch
 from sglang.srt.managers.tp_worker import TpModelWorker
 from sglang.srt.managers.utils import GenerationBatchResult
-from sglang.srt.mem_cache.kv.alloc.iteration_ids import IterationIds
+from sglang.srt.mem_cache.kv.alloc.iteration_ids import Cols, IterationIds
 from sglang.srt.model_executor.cuda_graph_config import (
     Backend,
     Phase,
@@ -43,7 +46,9 @@ from sglang.srt.model_executor.forward_batch_info import ForwardBatch, PPProxyTe
 from sglang.srt.model_executor.forward_context import ForwardContext, forward_context
 from sglang.srt.model_executor.forward_mode import CaptureHiddenMode, ForwardMode
 from sglang.srt.model_executor.runner import (
+    BaseRunner,
     DecodeCudaGraphRunner,
+    PrefillCudaGraphRunner,
     get_batch_sizes_to_capture,
 )
 from sglang.srt.model_loader.weight_utils import get_pp_stage_load_group
@@ -93,9 +98,10 @@ from sglang.srt.speculative.eagle_utils import (
     get_draft_recurrent_hidden_state_spec,
     organize_draft_results,
     per_step_draft_out_cache_loc,
+    should_split_prefill_draft_extend,
+    split_prefill_draft_extend,
 )
 from sglang.srt.speculative.eagle_worker_common import (
-    STOCK_SPECULATIVE_RUNTIME_HOOKS,
     bind_eagle_runtime_hooks,
     build_eagle_verify_input,
     check_draft_branch_tail_copy,
@@ -173,6 +179,14 @@ def _qsa_index_share_requested(hf_config) -> bool:
     )
 
 
+def _prefill_graph_max_tokens(graph_runner: Optional[BaseRunner]) -> int:
+    """The largest prefill batch this runner captured a graph for; 0 for an eager
+    runner, which captures none."""
+    if isinstance(graph_runner, PrefillCudaGraphRunner):
+        return graph_runner.max_num_tokens
+    return 0
+
+
 class EagleDraftWorker(EagleDraftWorkerBase):
     # Always-present draft dispatch. init_attention_backends resolves it before
     # graph capture; the class default keeps __new__-based test harnesses on stock.
@@ -192,7 +206,6 @@ class EagleDraftWorker(EagleDraftWorkerBase):
         # copy args
         self.server_args = server_args
         self.gpu_id = gpu_id
-        self.nccl_port = nccl_port
         self.target_worker = target_worker
 
         # Args for easy access
@@ -243,6 +256,7 @@ class EagleDraftWorker(EagleDraftWorkerBase):
         self._init_dsa_index_share_state()
         # Eager draft-extend seed buffer (graph paths use their own static ones).
         self.dsa_extend_topk_buf: Optional[torch.Tensor] = None
+        self.can_split_prefill_draft_extend = self._can_split_prefill_draft_extend()
         self.tree_mask_mode = default_tree_mask_mode()
 
         self.plan_stream, self.plan_stream_ctx = get_plan_stream(self.device)
@@ -267,6 +281,7 @@ class EagleDraftWorker(EagleDraftWorkerBase):
         memory_pool_config=None,
         req_to_token_pool=None,
         token_to_kv_pool_allocator=None,
+        sampling_params_pool=None,
     ):
         """Allocate draft KV cache pools (called by scheduler)."""
         self.req_to_token_pool = req_to_token_pool
@@ -275,6 +290,7 @@ class EagleDraftWorker(EagleDraftWorkerBase):
             memory_pool_config=memory_pool_config,
             req_to_token_pool=req_to_token_pool,
             token_to_kv_pool_allocator=token_to_kv_pool_allocator,
+            sampling_params_pool=sampling_params_pool,
         )
         check_draft_branch_tail_copy(
             self.draft_runner.token_to_kv_pool, self.topk, get_schedule().page_size
@@ -630,6 +646,24 @@ class EagleDraftWorker(EagleDraftWorkerBase):
                 or isinstance(self.draft_extend_attn_backend, QwenSparseAttnBackend)
             )
 
+            # The vectorized_5d KV layout shuffles the cache as
+            # (block, page, head, dim). A captured draft-extend graph bakes in
+            # the capture-time gather length; on replay with a longer prompt the
+            # attention reads the live KV offsets, desyncing the page/token
+            # mapping and mixing token positions. Fall back to eager draft
+            # extend (which re-reads live offsets each call) for this opt-in
+            # layout; every other layout keeps the graph.
+            if supports_hip_draft_extend_graph and (
+                getattr(
+                    self.draft_extend_attn_backend, "kv_cache_is_vectorized_5d", False
+                )
+                or any(
+                    getattr(b, "kv_cache_is_vectorized_5d", False)
+                    for b in getattr(self.draft_attn_backend, "attn_backends", [])
+                )
+            ):
+                supports_hip_draft_extend_graph = False
+
         graph_supported_backend_types = [
             TritonAttnBackend,
             TRTLLMMLABackend,
@@ -788,7 +822,10 @@ class EagleDraftWorker(EagleDraftWorkerBase):
                     self.draft_attn_backend.init_forward_metadata(forward_batch)
                     forward_batch.mark_forward_metadata_ready()
                 parent_list, top_scores_index, draft_tokens, draft_probs = (
-                    self.draft_forward(forward_batch)
+                    self.draft_forward(
+                        forward_batch,
+                        greedy=forward_batch.sampling_info.facts.all_greedy,
+                    )
                 )
 
         verify_input = build_eagle_verify_input(
@@ -816,7 +853,7 @@ class EagleDraftWorker(EagleDraftWorkerBase):
             return verify_input, parent_list, top_scores_index
         return verify_input
 
-    def draft_forward(self, forward_batch: ForwardBatch):
+    def draft_forward(self, forward_batch: ForwardBatch, *, greedy: bool):
         # Parse args
         spec_info: EagleDraftInput = forward_batch.spec_info
         if forward_batch.forward_mode.is_idle():
@@ -847,10 +884,7 @@ class EagleDraftWorker(EagleDraftWorkerBase):
         parents_list: List[torch.Tensor] = []
         # Verify commits argmax for an all-greedy batch and never reads the
         # draft distribution, so skip building it.
-        needs_draft_probs = (
-            get_spec().speculative_use_rejection_sampling
-            and not forward_batch.sampling_info.is_all_greedy
-        )
+        needs_draft_probs = get_spec().speculative_use_rejection_sampling and not greedy
         draft_probs_list: Optional[List[torch.Tensor]] = None
         if needs_draft_probs:
             draft_probs_list = [spec_info.draft_probs]
@@ -950,7 +984,7 @@ class EagleDraftWorker(EagleDraftWorkerBase):
                         logits_output.next_token_logits,
                         forward_batch.sampling_info.temperatures,
                         forward_batch.sampling_info.top_ks,
-                        sampling_seed=forward_batch.sampling_info.sampling_seed,
+                        sampling_seeds=forward_batch.sampling_info.sampling_seeds,
                         positions=forward_batch.positions + 1,
                         draft_step=i + 1,
                         fused=self.use_fused_draft_sample,
@@ -1105,6 +1139,24 @@ class EagleDraftWorker(EagleDraftWorkerBase):
                 slots.
         """
         self.draft_runtime.note_draft_extend()
+        if self.can_split_prefill_draft_extend and should_split_prefill_draft_extend(
+            batch,
+            mm_input_embeds=mm_input_embeds,
+            draft_prefill_graph_max_tokens=_prefill_graph_max_tokens(
+                self.draft_runner.prefill_cuda_graph_runner
+            ),
+            target_prefill_graph_max_tokens=_prefill_graph_max_tokens(
+                self.target_worker.model_runner.prefill_cuda_graph_runner
+            ),
+        ):
+            return self._draft_extend_for_prefill_split(
+                batch,
+                target_hidden_states=target_hidden_states,
+                next_token_ids=next_token_ids,
+                mm_input_embeds=mm_input_embeds,
+                iteration_ids=iteration_ids,
+            )
+
         # Construct input_ids
         if not batch.forward_mode.is_idle():
             # Chunked-prefill-aware tail tokens (see PR #26329).
@@ -1133,6 +1185,102 @@ class EagleDraftWorker(EagleDraftWorkerBase):
             if mm_input_embeds is not None:
                 mm_input_embeds = rotated_mm
 
+        return self._run_draft_extend_for_prefill(
+            batch,
+            target_hidden_states=target_hidden_states,
+            next_token_ids=next_token_ids,
+            mm_input_embeds=mm_input_embeds,
+            iteration_ids=iteration_ids,
+        )
+
+    def _can_split_prefill_draft_extend(self) -> bool:
+        if not _is_cuda:
+            return False
+        from sglang.srt.models.deepseek_nextn import DeepseekV3ForCausalLMNextN
+
+        model = self.draft_runner.model
+        kv_cache_dtype = self.draft_runner.kv_cache_dtype
+        return (
+            isinstance(model, DeepseekV3ForCausalLMNextN)
+            and model.supports_forward_kv_only(kv_cache_dtype=kv_cache_dtype)
+            # With an FP8 cache and no prefix, these DSA prefills read fresh KV,
+            # while the last-token pass reads the cache; flashmla_auto may pick one.
+            and not (
+                kv_cache_dtype == torch.float8_e4m3fn
+                and get_exec().kernel.dsa_prefill_backend
+                in (
+                    "flashmla_sparse",
+                    "flashmla_sparse_q8",
+                    "triton_sparse_mla",
+                    "flashmla_auto",
+                )
+            )
+            and not get_parallel().attn_dp_enabled
+            and not get_parallel().enable_prefill_cp
+            # The split is not validated with decode context parallel's KV layout.
+            and not get_parallel().dcp_enabled
+            # The indexer top-k capturer copies the top-k rows per forward; the KV-only
+            # pass computes none. Read the flag: this runs before the capturer exists.
+            and not get_exec().features.enable_return_indexer_topk
+        )
+
+    def _draft_extend_for_prefill_split(
+        self,
+        batch: ScheduleBatch,
+        *,
+        target_hidden_states: torch.Tensor,
+        next_token_ids: torch.Tensor,
+        mm_input_embeds: Optional[torch.Tensor],
+        iteration_ids: Optional[IterationIds],
+    ) -> EagleDraftInput:
+        """Write the draft KV of every request's tokens but its last without attention
+        or MoE, then run the full draft layer on the last tokens."""
+        tail_tokens = _eagle_prefill_tail_tokens(batch, next_token_ids)
+        kv_batch, last_batch, kv_rows, last_rows = split_prefill_draft_extend(
+            batch, tail_tokens=tail_tokens
+        )
+
+        kv_batch.spec_info = EagleDraftExtendInput(
+            hidden_states=target_hidden_states[kv_rows],
+            num_tokens_per_req=1,
+            num_tokens_for_logprob_per_req=1,
+            kv_only=True,
+        )
+        forward_batch = ForwardBatch.init_new(
+            kv_batch,
+            self.draft_runner,
+            capture_hidden_mode=CaptureHiddenMode.NULL,
+            return_hidden_states_before_norm=False,
+            iteration_ids=iteration_ids,
+            write_cols=None if iteration_ids is None else kv_rows,
+        )
+        if mm_input_embeds is not None:
+            forward_batch.mm_input_embeds = mm_input_embeds[kv_rows + 1]
+        with self._draft_canary_ctx(forward_batch):
+            self.draft_runner.forward(forward_batch)
+
+        # The draft model embeds each last row from its tail token.
+        return self._run_draft_extend_for_prefill(
+            last_batch,
+            target_hidden_states=target_hidden_states[last_rows],
+            next_token_ids=next_token_ids,
+            mm_input_embeds=(
+                None if mm_input_embeds is None else mm_input_embeds[last_rows]
+            ),
+            iteration_ids=iteration_ids,
+            write_cols=None if iteration_ids is None else last_rows,
+        )
+
+    def _run_draft_extend_for_prefill(
+        self,
+        batch: ScheduleBatch,
+        *,
+        target_hidden_states: torch.Tensor,
+        next_token_ids: torch.Tensor,
+        mm_input_embeds: Optional[torch.Tensor],
+        iteration_ids: Optional[IterationIds] = None,
+        write_cols: Optional[Cols] = None,
+    ) -> EagleDraftInput:
         # Draft-extend spec_info for the extend forward; carries only
         # hidden_states + shape info.
         batch.spec_info = EagleDraftExtendInput(
@@ -1156,6 +1304,7 @@ class EagleDraftWorker(EagleDraftWorkerBase):
             capture_hidden_mode=capture_hidden_mode,
             return_hidden_states_before_norm=False,
             iteration_ids=iteration_ids,
+            write_cols=write_cols,
         )
         forward_batch.return_logprob = False
         if mm_input_embeds is not None:
@@ -1176,18 +1325,7 @@ class EagleDraftWorker(EagleDraftWorkerBase):
                 torch.cumsum(forward_batch.extend_seq_lens, dim=0) - 1
             ).long()
 
-        canary_ctx = (
-            context_tuple(
-                c.with_ops_outside_graph(
-                    single_forward_indices=[0],
-                    maybe_inaccurate_forward_batch=forward_batch,
-                ),
-                c.with_active_single_forward_manager(0),
-            )
-            if (c := self.draft_runner.canary_manager) is not None
-            else contextlib.nullcontext()
-        )
-        with canary_ctx:
+        with self._draft_canary_ctx(forward_batch):
             logits_output = self.draft_runner.forward(forward_batch).logits_output
         maybe_detect_nan(logits_output.next_token_logits, "draft_extend_for_prefill")
         maybe_detect_inf(logits_output.next_token_logits, "draft_extend_for_prefill")
@@ -1204,7 +1342,7 @@ class EagleDraftWorker(EagleDraftWorkerBase):
                 batch.sampling_info.temperatures,
                 # Greedy argmax is free in the fused kernel; the stock chain would add a full-vocab one.
                 batch.sampling_info.top_ks if self.use_fused_draft_sample else None,
-                sampling_seed=batch.sampling_info.sampling_seed,
+                sampling_seeds=batch.sampling_info.sampling_seeds,
                 positions=batch.seq_lens,
                 fused=self.use_fused_draft_sample,
             )
@@ -1223,6 +1361,17 @@ class EagleDraftWorker(EagleDraftWorkerBase):
             num_tokens_for_logprob_per_req=1,
             dsa_topk_indices=prefill_dsa_topk,
             cuda_graph_compatible=not (seed_from_extend and prefill_dsa_topk is None),
+        )
+
+    def _draft_canary_ctx(self, forward_batch: ForwardBatch):
+        if (c := self.draft_runner.canary_manager) is None:
+            return contextlib.nullcontext()
+        return context_tuple(
+            c.with_ops_outside_graph(
+                single_forward_indices=[0],
+                maybe_inaccurate_forward_batch=forward_batch,
+            ),
+            c.with_active_single_forward_manager(0),
         )
 
     def _get_dsa_extend_topk_buf(self, num_tokens: int) -> torch.Tensor:
@@ -1381,7 +1530,7 @@ class EagleDraftWorker(EagleDraftWorkerBase):
                     draft_logits_output.next_token_logits,
                     batch.sampling_info.temperatures,
                     batch.sampling_info.top_ks,
-                    sampling_seed=batch.sampling_info.sampling_seed,
+                    sampling_seeds=batch.sampling_info.sampling_seeds,
                     positions=batch_result.new_seq_lens,
                     fused=self.use_fused_draft_sample,
                 )
@@ -1499,12 +1648,6 @@ class EAGLEWorkerV2(BaseSpecWorker):
                 ),
             )
 
-        # Some dummy tensors
-        self.num_new_pages_per_topk = torch.empty(
-            (), dtype=torch.int64, device=self.device
-        )
-        self.extend_lens = torch.empty((), dtype=torch.int64, device=self.device)
-
         self.plan_stream, self.plan_stream_ctx = get_plan_stream(self.device)
 
     @property
@@ -1590,7 +1733,6 @@ class EAGLEWorkerV2(BaseSpecWorker):
         self,
         batch: ScheduleBatch,
         on_publish=None,
-        grammar_barrier=None,
         pp_proxy_tensors: Optional[PPProxyTensors] = None,
     ):
         self._wait_for_fused_hicache_load(batch)
@@ -1613,7 +1755,7 @@ class EAGLEWorkerV2(BaseSpecWorker):
                     )
                 else:
                     return self._forward_dp_spec_prefill_coordination(
-                        batch, plan, on_publish, grammar_barrier, pp_proxy_tensors
+                        batch, plan, on_publish, pp_proxy_tensors
                     )
         else:
             self.activate_step_by_batch(batch.seq_lens.shape[0])
@@ -1654,11 +1796,7 @@ class EAGLEWorkerV2(BaseSpecWorker):
                     verify_input: EagleVerifyInput = self.draft_worker.draft(batch)
             assert verify_input.is_verify_input()
             batch.spec_info = verify_input
-            batch_output = self.verify(
-                batch,
-                pp_proxy_tensors=pp_proxy_tensors,
-                grammar_barrier=grammar_barrier,
-            )
+            batch_output = self.verify(batch, pp_proxy_tensors=pp_proxy_tensors)
             # Publish before draft_extend so the fence is at verify-end.
             if on_publish is not None:
                 on_publish(batch_output.new_seq_lens)
@@ -1779,7 +1917,7 @@ class EAGLEWorkerV2(BaseSpecWorker):
             return batch_output
 
     def _forward_dp_spec_prefill_coordination(
-        self, batch, plan, on_publish, grammar_barrier, pp_proxy_tensors
+        self, batch, plan, on_publish, pp_proxy_tensors
     ):
         """Run draft, target, and draft-extend with each rank's local mode."""
         rank = get_parallel().attn_dp_rank
@@ -1799,7 +1937,6 @@ class EAGLEWorkerV2(BaseSpecWorker):
                 batch.token_to_kv_pool_allocator,
                 batch.tree_cache,
                 batch.model_config,
-                batch.enable_overlap,
                 batch.spec_algorithm,
             )
             draft_batch.prepare_for_idle()
@@ -1839,7 +1976,7 @@ class EAGLEWorkerV2(BaseSpecWorker):
             return result
 
         batch.spec_info = verify_input
-        result = self.verify(batch, grammar_barrier=grammar_barrier)
+        result = self.verify(batch)
         if on_publish is not None:
             on_publish(result.new_seq_lens)
         plan.apply(batch, "draft_extend", rank, local_only=draft_local_only)
@@ -1888,7 +2025,9 @@ class EAGLEWorkerV2(BaseSpecWorker):
             elif batch.seq_lens_cpu is not None:
                 seq_lens_sum = int(batch.seq_lens_cpu.sum())
             else:
-                seq_lens_sum = bs * attn_backend.max_context_len
+                seq_lens_sum = (
+                    bs * self._target_worker.model_runner.req_to_token_pool.row_width
+                )
             custom_mask = torch.ones(seq_lens_sum + bs, dtype=torch.bool, device=device)
 
         positions = batch.seq_lens.to(torch.int64)
@@ -2159,7 +2298,7 @@ class EAGLEWorkerV2(BaseSpecWorker):
             )
             dw._rebuild_topk1_chain_buffers()
 
-    def verify(self, batch: ScheduleBatch, pp_proxy_tensors=None, grammar_barrier=None):
+    def verify(self, batch: ScheduleBatch, pp_proxy_tensors=None):
         # SGLANG_OPT_SPEC_COMPACT_VERIFY_SAMPLING: the compact top-k branch, when
         # every request allows it, in the post-verify graphs and the eager verify
         max_top_k = compact_verify_max_top_k(batch)
@@ -2175,9 +2314,8 @@ class EAGLEWorkerV2(BaseSpecWorker):
             topk=self.topk,
             num_draft_tokens=self.speculative_num_draft_tokens,
             device=self.device,
-            metadata_ready_pre_pad=False,
             finalize_tree_path=True,
-            grammar_barrier=grammar_barrier,
+            sampling_barrier=self.target_worker.sampling_barrier,
             uno_target_max_top_k=max_top_k,
             post_verify_graphs=self._post_verify_graphs,
             simulated_acc_len_rng=self._simulated_acc_len_rng,

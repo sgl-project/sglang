@@ -6,8 +6,9 @@ from typing import TYPE_CHECKING, Callable, List, Optional, Set
 
 from sglang.srt.dllm.config import DllmConfig
 from sglang.srt.dllm.mixin.req import DllmReqPhase
+from sglang.srt.managers.req import Req
 from sglang.srt.managers.req_types import FINISH_LENGTH
-from sglang.srt.managers.schedule_batch import Req, ScheduleBatch
+from sglang.srt.managers.schedule_batch import ScheduleBatch
 from sglang.srt.managers.schedule_policy import AddReqResult, PrefillAdder
 from sglang.srt.managers.scheduler_components.request_list import (
     IndexedReqList,
@@ -79,7 +80,7 @@ class SchedulerDllmMixin:
 
         # Record metrics and update state
         set_time_batch(can_run_list, "set_forward_entry_time")
-        self._update_state_for_batch(can_run_list, adder)
+        self._update_state_for_batch(adder)
 
         # Create and prepare batch
         new_batch = self._create_dllm_batch(
@@ -92,6 +93,11 @@ class SchedulerDllmMixin:
         batch: ScheduleBatch,
         result: GenerationBatchResult,
     ):
+        # Commits every row without a membership check, so no step may be in
+        # flight when a request leaves; server args turn overlap off for dLLM.
+        assert not get_schedule().launches_before_result, (
+            "dLLM requires overlap scheduling off"
+        )
         if result.copy_done is not None:
             result.copy_done.synchronize()
 
@@ -337,9 +343,7 @@ class SchedulerDllmMixin:
                 adder, incoming_reqs, running_batch=running_batch
             )
 
-    def _update_state_for_batch(
-        self: Scheduler, can_run_list: List[Req], adder: PrefillAdder
-    ) -> None:
+    def _update_state_for_batch(self: Scheduler, adder: PrefillAdder) -> None:
         """Update state for the batch."""
 
         if adder.preempt_list:
@@ -360,11 +364,11 @@ class SchedulerDllmMixin:
             self.token_to_kv_pool_allocator,
             self.tree_cache,
             self.model_config,
-            self.enable_overlap,
             self.spec_algorithm,
             dllm_config=self.dllm_config,
         )
         new_batch.prepare_for_extend()
+        self.sampling_params_pool.write(new_batch.reqs)
         new_batch.forward_mode = forward_mode
         new_batch.decoding_reqs = None
 
@@ -440,9 +444,6 @@ class DllmManager:
         abort: Callable[[Req], None],
     ):
         self.dllm_config = dllm_config
-        self.max_running_reqs = (
-            dllm_config.max_running_requests if dllm_config is not None else 1
-        )
         self.waiting_queue = IndexedReqList(ListKind.DLLM, abort=self._abort)
         self._abort_one = abort
 

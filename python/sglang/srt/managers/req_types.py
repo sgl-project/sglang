@@ -9,6 +9,7 @@ from __future__ import annotations
 import dataclasses
 import hashlib
 import logging
+from functools import lru_cache
 from typing import (
     Callable,
     ClassVar,
@@ -45,6 +46,16 @@ _MM_WIDE_PAD_TAG = b"sglang-mm-wide-pad-v1"
 _MM_WIDE_PAD_MASK = (1 << 62) - 1
 
 logger = logging.getLogger(__name__)
+
+
+@lru_cache(maxsize=1)
+def sanity_check_mm_pad_shift_value(vocab_size: int) -> None:
+    if vocab_size > MM_PAD_SHIFT_VALUE:
+        raise ValueError(
+            f"Model vocab_size ({vocab_size}) exceeds MM_PAD_SHIFT_VALUE ({MM_PAD_SHIFT_VALUE}). "
+            f"MM pad_values may overlap with valid token IDs. "
+            f"Please increase MM_PAD_SHIFT_VALUE in req_types.py."
+        )
 
 
 ReturnHiddenStatesMode = Union[bool, Literal["last"]]
@@ -401,31 +412,13 @@ class MultimodalProcessorOutput(
     # for transformers-compatibility
     token_type_ids: Optional[torch.Tensor] = None
 
+    # The Qwen image processor derived positions from this prompt and image
+    # grids; caller-provided processor outputs must not opt into page sharing.
+    has_causal_image_positions: bool = False
+
     # A ClassVar, so it never goes on the wire. A processor's subclass sets it to
     # have wrap_shm_features also move large model_specific_data tensors to SHM.
     shm_model_specific_data: ClassVar[bool] = False
-
-    @staticmethod
-    def from_dict(d: dict) -> MultimodalProcessorOutput:
-        return MultimodalProcessorOutput(
-            mm_items=d["mm_items"],
-            input_ids=d.get("input_ids"),
-            padded_input_ids=d.get("padded_input_ids"),
-            im_token_id=d.get("im_token_id"),
-            im_start_id=d.get("im_start_id"),
-            im_end_id=d.get("im_end_id"),
-            slice_start_id=d.get("slice_start_id"),
-            slice_end_id=d.get("slice_end_id"),
-            video_token_id=d.get("video_token_id"),
-            audio_token_id=d.get("audio_token_id"),
-            audio_start_id=d.get("audio_start_id"),
-            audio_end_id=d.get("audio_end_id"),
-            mrope_positions=d.get("mrope_positions"),
-            mrope_position_delta=d.get("mrope_position_delta"),
-            vision_position_ids=d.get("vision_position_ids"),
-            media_nums_per_sample=d.get("media_nums_per_sample"),
-            visible_frame_counts=d.get("visible_frame_counts"),
-        )
 
     def map_object_fields(
         self, transform: Callable[[list], list]
@@ -629,6 +622,8 @@ class MultimodalInputs:
     media_nums_per_sample: Optional[List[int]] = None
     visible_frame_counts: Optional[torch.Tensor] = None
 
+    has_causal_image_positions: bool = False
+
     def get_mrope_position_delta_on_device(self, device) -> torch.Tensor:
         # Rebuilding this from Python ints every decode step costs a blocking H2D copy.
         if self.mrope_position_delta_device_cache is None:
@@ -718,6 +713,7 @@ class MultimodalInputs:
             mm_items=mm_items,
             padded_input_ids=obj.padded_input_ids,
             token_modalities=token_modalities,
+            has_causal_image_positions=obj.has_causal_image_positions,
         )
         optional_args = [
             "mrope_positions",

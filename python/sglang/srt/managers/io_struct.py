@@ -50,7 +50,7 @@ import numpy as np
 import torch
 import zmq
 import zmq.asyncio
-from pydantic import PlainValidator
+from pydantic import Discriminator, PlainValidator, Tag
 
 from sglang.srt.beam_search.types import BeamSearchSequence
 from sglang.srt.environ import envs
@@ -70,7 +70,10 @@ from sglang.srt.multimodal.modality import Modality
 from sglang.srt.observability.req_time_stats import SchedulerOutputTimeStats
 from sglang.srt.sampling.sampling_mask import SamplingMaskChunk
 from sglang.srt.sampling.sampling_params import SamplingParams, validate_n
-from sglang.srt.utils.field_validators import validate_optional_list_i64_1d_2d
+from sglang.srt.utils.field_validators import (
+    input_embeds_union_tag,
+    validate_optional_list_i64_1d_2d,
+)
 from sglang.srt.utils.msgpack_utils import (
     dec_hook,
     enc_hook,
@@ -233,7 +236,15 @@ class GenerateReqInput:
         PlainValidator(validate_optional_list_i64_1d_2d),
     ] = None
     # The embeddings for input_ids; one can specify either text or input_ids or input_embeds.
-    input_embeds: Optional[Union[List[List[List[float]]], List[List[float]]]] = None
+    input_embeds: Optional[
+        Annotated[
+            Union[
+                Annotated[List[List[float]], Tag("single")],
+                Annotated[List[List[List[float]]], Tag("batch")],
+            ],
+            Discriminator(input_embeds_union_tag),
+        ]
+    ] = None
     # The image input. It can be an image instance, file name, URL, or base64 encoded string.
     # Can be formatted as:
     # - Single image for a single request
@@ -322,8 +333,9 @@ class GenerateReqInput:
     # Whether to return captured routed experts
     return_routed_experts: bool = False
     # Absolute start position for returned routings; response covers
-    # `[routed_experts_start_len, seqlen - 1)`. Must be in [0, prompt_tokens].
-    # 0 = full sequence.
+    # `[routed_experts_start_len, seqlen - 1)`. Must be in [0, prompt_tokens]
+    # or -1. 0 = full sequence. -1 = prompt_tokens - 1, i.e. one row per
+    # generated token, with prompt_tokens counted after multimodal expansion.
     routed_experts_start_len: int = 0
     return_indexer_topk: bool = False
 
@@ -644,6 +656,8 @@ class GenerateReqInput:
             self.sampling_params = self.sampling_params.copy()
         if self.rid is None:
             self.rid = uuid.uuid4().hex
+        elif not isinstance(self.rid, str):
+            raise ValueError("rid should be a string for a single request.")
         if self.return_logprob is None:
             self.return_logprob = False
         if self.logprob_start_len is None:
@@ -1324,6 +1338,8 @@ class TokenizedGenerateReqInput(BaseReq, kw_only=True):
     mm_routing_labels: Optional[Dict[str, List[str]]] = None
     # See GenerateReqInput.token_ids_logprob_rows.
     token_ids_logprob_rows: Optional[List[List[int]]] = None
+    # Internal: the scheduler overwrites it on receipt; see Req.filler_seed.
+    filler_seed: Optional[int] = None
 
     def wrap_pickle_fields(self):
         self.mm_inputs = wrap_object_fields_as_pickle(self.mm_inputs)
@@ -1418,6 +1434,12 @@ class EmbeddingReqInput:
     # "float" (default / None) returns list[float]; "tensor" returns the raw
     # torch.Tensor at the engine's native compute dtype.
     encoding_format: Optional[str] = None
+    # Request-scoped embedding input budget. None preserves legacy/native behavior.
+    # Applied after multimodal processing, before the request reaches the scheduler.
+    embedding_truncate: Optional[Literal["END", "START", "NONE"]] = None
+    embedding_max_tokens: Optional[int] = None
+    # Templates already contain special tokens; raw text keeps tokenizer defaults.
+    embedding_add_special_tokens: Optional[bool] = None
     # Whether to return pooled hidden states (pre-head transformer output)
     return_pooled_hidden_states: bool = False
     # Whether to return prompt token IDs without computing logprobs
@@ -1519,6 +1541,8 @@ class EmbeddingReqInput:
         if self.is_single:
             if self.rid is None:
                 self.rid = uuid.uuid4().hex
+            elif not isinstance(self.rid, str):
+                raise ValueError("rid should be a string for a single request.")
             if self.sampling_params is None:
                 self.sampling_params = {}
             else:
@@ -1621,6 +1645,9 @@ class EmbeddingReqInput:
                 positional_embed_overrides=self._get_positional_embed_overrides_item(i),
                 http_worker_ipc=self.http_worker_ipc,
                 priority=self.priority,
+                embedding_truncate=self.embedding_truncate,
+                embedding_max_tokens=self.embedding_max_tokens,
+                embedding_add_special_tokens=self.embedding_add_special_tokens,
                 return_pooled_hidden_states=self.return_pooled_hidden_states,
                 return_prompt_token_ids=self.return_prompt_token_ids,
                 encoding_format=self.encoding_format,
@@ -1655,6 +1682,9 @@ class EmbeddingReqInput:
                 positional_embed_overrides=self._get_positional_embed_overrides_item(i),
                 http_worker_ipc=self.http_worker_ipc,
                 priority=self.priority,
+                embedding_truncate=self.embedding_truncate,
+                embedding_max_tokens=self.embedding_max_tokens,
+                embedding_add_special_tokens=self.embedding_add_special_tokens,
                 dimensions=self.dimensions,
                 encoding_format=self.encoding_format,
                 return_pooled_hidden_states=self.return_pooled_hidden_states,
@@ -2065,6 +2095,8 @@ class ClearHiCacheReqOutput(BaseReq, kw_only=True):
 
 class FlushCacheReqInput(BaseReq, kw_only=True):
     timeout_s: Optional[float] = None
+    # Internal PP relay: PP0 asks the stages of this DP replica to vote.
+    pp_probe: bool = False
 
 
 class FlushCacheReqOutput(BaseReq, kw_only=True):
@@ -2131,6 +2163,15 @@ class DetachHiCacheStorageReqInput(BaseReq, kw_only=True):
 
 
 class DetachHiCacheStorageReqOutput(BaseReq, kw_only=True):
+    success: bool
+    message: str = ""
+
+
+class UpdateCacheLinkerReqInput(BaseReq, kw_only=True):
+    attach: bool
+
+
+class UpdateCacheLinkerReqOutput(BaseReq, kw_only=True):
     success: bool
     message: str = ""
 
@@ -2238,7 +2279,8 @@ class UpdateWeightsFromDistributedReqOutput(BaseReq, kw_only=True):
 class UpdateWeightsFromTensorReqInput(BaseReq, kw_only=True):
     """Internal IPC request for updating model weights from serialized tensors."""
 
-    # Serialized named tensors, normalized to raw MultiprocessingSerializer
+    # Serialized named tensors, one per engine rank in world-rank order
+    # (tp_size * pp_rank + tp_rank), normalized to raw MultiprocessingSerializer
     # bytes before scheduler IPC. Python Engine callers construct this field
     # with bytes directly. FastAPI HTTP callers send base64 strings because JSON
     # has no bytes type; the Annotated Base64Bytes marker is used only by the
@@ -2575,13 +2617,19 @@ class ElasticScaleUpdateReq(BaseReq, kw_only=True):
     # DPC capacity and worker activation use logical DP slots.
     slot_offset: int = 0
     slot_count: int = 0
+    direction: str = "grow"  # "grow" adds DPC routing slots; "shrink" removes them.
     error: Optional[str] = None
+
+
+class ElasticDrainClearReq(BaseReq, kw_only=True):
+    """Tell the DPC to route to the retiring slots again: the shrink is off."""
 
 
 class ScaleElasticEPReqInput(BaseReq, kw_only=True):
     """Request to scale EP by changing the effective EP size (dp_attention mode)."""
 
     new_ep_size: int
+    operation_id: Optional[str] = None  # Caller tag echoed by /is_scaling_elastic_ep.
 
 
 class ScaleElasticEPReqOutput(BaseReq, kw_only=True):
@@ -2591,6 +2639,16 @@ class ScaleElasticEPReqOutput(BaseReq, kw_only=True):
     new_ep_size: int = 0
     pending_ep_size: Optional[int] = None
     scale_phase: str = "idle"
+    required_ep_size: Optional[int] = None  # Width a waiting recover joiner sized for.
+    retry_when_joiner_announces: bool = False  # No joiner announced yet; resend later.
+
+
+class ElasticControlOutput(BaseReq, kw_only=True):
+    """A control reply stamped with its sender's DP rank, so a fan-out that narrows
+    mid-call can drop the replies retirees sent and wait on the survivors."""
+
+    sender_dp_rank: int
+    payload: PickleWrapper
 
 
 class GetInternalStateReq(BaseReq, kw_only=True):
@@ -2824,9 +2882,9 @@ class LoadLoRAAdapterFromTensorsReqInput(BaseReq, kw_only=True):
     # The PEFT adapter_config.json, already JSON — a tighter type would only add
     # decode strictness with no benefit.
     config_dict: Dict[str, Any]
-    # One serialized copy of the adapter tensors per TP rank; each rank
-    # deserializes only its own copy. Same normalization conventions as
-    # UpdateWeightsFromTensorReqInput.serialized_named_tensors.
+    # One serialized copy of the adapter tensors per engine rank; each rank
+    # deserializes only its own copy. Same order and normalization conventions
+    # as UpdateWeightsFromTensorReqInput.serialized_named_tensors.
     serialized_named_tensors: Annotated[List[bytes], Base64Bytes()]
     pinned: bool = False
     added_tokens_config: Optional[Dict[str, int]] = None
@@ -3009,12 +3067,12 @@ def msgpack_decode(data: bytes) -> Any:
     return _maybe_unwrap_pickle(_msgpack_decoder.decode(data))
 
 
-def sock_send(socket: zmq.Socket, obj: Any, flags: int = 0) -> None:
+def sock_send(socket: zmq.Socket, obj: Any, flags: int = 0):
+    """Return enqueue completion for async sockets; sync sockets return None."""
     if _USE_PICKLE_IPC:
-        socket.send_pyobj(obj, flags=flags, protocol=pickle.HIGHEST_PROTOCOL)
-        return
+        return socket.send_pyobj(obj, flags=flags, protocol=pickle.HIGHEST_PROTOCOL)
 
-    socket.send(msgpack_encode(obj), flags=flags)
+    return socket.send(msgpack_encode(obj), flags=flags)
 
 
 def sock_recv(socket: zmq.Socket, flags: int = 0) -> Any:

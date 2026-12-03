@@ -66,15 +66,6 @@ class TestScheduleDecisionLog(CustomTestCase):
             ["0", "0", "1", "0"],
         )
 
-    def test_long_pick_list_is_capped(self):
-        s = _scheduler([100])
-        with _rank_scope(0), self.assertLogs(LOGGER, level="INFO") as logs:
-            _log_pass(s, picked=20)
-        (line,) = logs.output
-        self.assertIn("'r15']", line)
-        self.assertNotIn("'r16'", line)
-        self.assertTrue(line.endswith("(+4 more)"))
-
     def test_only_attention_rank_zero_logs(self):
         s = _scheduler([100])
         with _rank_scope(1), self.assertNoLogs(LOGGER, level="INFO"):

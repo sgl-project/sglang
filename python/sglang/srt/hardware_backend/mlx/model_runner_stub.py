@@ -27,6 +27,7 @@ from sglang.srt.runtime_context import (
     get_parallel,
     get_schedule,
 )
+from sglang.srt.sampling.sampling_params_pool import SamplingParamsPool
 
 logger = logging.getLogger(__name__)
 
@@ -297,7 +298,7 @@ class MlxModelRunnerStub(ModelRunner):
                 )
             self.req_to_token_pool = MlxAuxiliaryStateReqToTokenPool(
                 size=self.max_running_requests,
-                max_context_len=self.model_config.context_len,
+                row_width=self.model_config.context_len,
                 device="cpu",
                 enable_memory_saver=False,
                 auxiliary_state_size=auxiliary_state_size,
@@ -305,10 +306,15 @@ class MlxModelRunnerStub(ModelRunner):
         else:
             self.req_to_token_pool = ReqToTokenPool(
                 size=self.max_running_requests,
-                max_context_len=self.model_config.context_len,
+                row_width=self.model_config.context_len,
                 device="cpu",
                 enable_memory_saver=False,
             )
+        self.sampling_params_pool = SamplingParamsPool(
+            num_rows=self.req_to_token_pool.req_to_token.shape[0],
+            vocab_size=self.model_config.vocab_size,
+            device=self.req_to_token_pool.device,
+        )
 
         dummy_kv = _DummyKVCache(
             size=self.max_total_num_tokens,

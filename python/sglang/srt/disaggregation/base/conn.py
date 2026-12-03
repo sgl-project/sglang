@@ -35,6 +35,8 @@ class StateType(str, enum.Enum):
     DRAFT_RING = "draft_ring"
     # DeepSeek-V4 request-scoped compression state; preserve the legacy wire value.
     DSV4_REQUEST_STATE = "c128_state"
+    # DeepSeek-V4 compressed KV pages on NPU.
+    DSV4_C128 = "dsv4_c128"
     # One item per request row (req_pool_idx), sent row to row: the DeepSeek-V4
     # DSpark draft's SWA valid-from, and the DFLASH draft KV ring's floor.
     REQUEST_ROW = "request_row"
@@ -110,6 +112,15 @@ class KVArgs:
     gpu_id: int
     kv_head_num: int
     total_kv_head_num: int
+    # Main KV is the MSA-v1 NVFP4 page-row layout: [K, K scale, V, V scale] per page,
+    # each component head-major.
+    main_kv_page_row: bool = False
+    main_kv_head_dim: int = 0
+    # Per-rank KV heads of the draft entries appended after the target entries.
+    draft_kv_head_num: int = 0
+    # Trailing pages of draft KV that decode reads when every draft layer is
+    # sliding-window; 0 sends all pages.
+    draft_window_pages: int = 0
     page_size: int
     draft_rows_dcp_collapsed: bool = False
     draft_kv_ring_paged: bool = False
@@ -228,9 +239,6 @@ class BaseKVSender(ABC):
         """Optional page-aligned limit for one scheduler KV send."""
         return None
 
-    def should_send_kv_chunk(self, num_pages: int, last_chunk: bool) -> bool:
-        return num_pages > 0
-
     @abstractmethod
     def get_transfer_metric(self) -> KVTransferMetric:
         """Return backend-specific transfer metrics for this sender."""
@@ -249,6 +257,11 @@ class BaseKVSender(ABC):
         Raise an exception if the kv cache transfer fails.
         """
         ...
+
+    def failed_by_requested_abort(self) -> bool:
+        """Whether this rank's failure is an abort the client or decode asked
+        for; read-only, unlike failure_exception, which consumes the failure."""
+        return False
 
     def clear(self):
         """

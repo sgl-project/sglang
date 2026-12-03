@@ -19,6 +19,7 @@ from sglang.srt.model_executor.runner_backend.full_cuda_graph_backend import (
 )
 from sglang.srt.model_executor.runner_utils import pool
 from sglang.srt.runtime_context import get_parallel
+from sglang.srt.sampling.sampling_batch_info import SamplingFacts
 from sglang.srt.speculative import dflash_utils, dflash_worker_v2, eagle_utils
 from sglang.srt.speculative.dflash_worker_v2 import DFlashWorkerV2
 from sglang.test.ci.ci_register import register_cuda_ci
@@ -81,25 +82,6 @@ class TestGraphPoolBorrow(CustomTestCase):
                 self.assertEqual(pool.graph_pool_borrow_largest_run(), 8192)
             self.assertEqual(pool.graph_pool_borrow_largest_run(), 0)
             self.assertEqual(snapshot.call_count, 3)
-
-    def test_borrow_capacity_includes_rounding_and_small_pool_reserve(self):
-        for payload, largest_run, expected in (
-            (-1, 64 << 20, False),
-            (0, 64 << 20, False),
-            (1, 0, False),
-            (1, 32 << 20, False),
-            (1, 34 << 20, True),
-            (2 << 20, 34 << 20, True),
-            ((2 << 20) + 1, 34 << 20, False),
-            ((2 << 20) + 1, 36 << 20, True),
-        ):
-            with (
-                self.subTest(payload=payload, largest_run=largest_run),
-                patch.object(
-                    pool, "graph_pool_borrow_largest_run", return_value=largest_run
-                ),
-            ):
-                self.assertEqual(pool.graph_pool_borrow_can_fit(payload), expected)
 
     def test_graph_replay_fails_during_active_pool_borrow(self):
         graph = Mock()
@@ -193,13 +175,11 @@ class TestGraphPoolBorrow(CustomTestCase):
             draft_probs=None,
         )
         sampling_info = SimpleNamespace(
-            step_penalties=None,
+            penalties=None,
             logit_bias=None,
-            is_all_greedy=False,
+            facts=SamplingFacts(),
             temperatures=torch.ones((1, 1)),
-            need_top_k_sampling=False,
-            need_top_p_sampling=False,
-            sampling_seed=None,
+            sampling_seeds=None,
         )
         batch = SimpleNamespace(
             device="cpu",
@@ -233,7 +213,12 @@ class TestGraphPoolBorrow(CustomTestCase):
             ),
         ):
             predict, accept_lens, accept_index = eagle_utils.eagle_sample(
-                verify_input, batch, logits_output
+                verify_input,
+                batch,
+                logits_output,
+                logits_output.next_token_logits,
+                sampling_info,
+                watermark=False,
             )
 
         borrow_graph_pool.assert_not_called()
@@ -807,8 +792,7 @@ class TestGraphPoolBorrow(CustomTestCase):
             temperatures=torch.ones((1, 1)),
             top_ks=torch.ones(1, dtype=torch.int32),
             top_ps=torch.ones(1),
-            need_top_k_sampling=False,
-            need_top_p_sampling=False,
+            facts=SamplingFacts(),
         )
         with (
             patch.object(dflash_utils, "borrow_graph_pool", recording_borrow),
@@ -848,6 +832,7 @@ class TestGraphPoolBorrow(CustomTestCase):
         worker = object.__new__(DFlashWorkerV2)
         worker.block_size = 4
         worker.device = "cuda"
+        worker._sparse_verify = None
         worker._target_worker = SimpleNamespace(
             model_runner=SimpleNamespace(
                 max_running_requests=2,

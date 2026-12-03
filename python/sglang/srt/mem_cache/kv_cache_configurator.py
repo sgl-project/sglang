@@ -5,7 +5,7 @@ import logging
 import math
 from dataclasses import dataclass, field
 from functools import partial
-from typing import TYPE_CHECKING, Any, Optional, Tuple
+from typing import TYPE_CHECKING, Any, Optional
 
 import msgspec
 import torch
@@ -42,13 +42,14 @@ from sglang.srt.configs.model_config import (
 )
 from sglang.srt.distributed.utils import get_pp_indices
 from sglang.srt.environ import envs
+from sglang.srt.layers.attention.linear.utils import resolve_linear_attn_verify_backend
 from sglang.srt.layers.quantization.fp4_kv_cache_quant_method import (
     get_kv_cache_quant_method,
     resolve_kv_cache_quant,
 )
 from sglang.srt.mem_cache.allocation_sizing import (
     get_mamba_tracking_slots,
-    get_req_to_token_extra_context_len,
+    get_req_to_token_row_width,
 )
 from sglang.srt.mem_cache.allocator import (
     BaseTokenToKVPoolAllocator,
@@ -86,6 +87,7 @@ from sglang.srt.mem_cache.memory_pool import (
     ReqToTokenPool,
     UnlimitedOCRV2KVPool,
     get_minimax_sparse_index_dtype,
+    spec_intermediate_bytes_per_req,
 )
 from sglang.srt.mem_cache.page_interleave import (
     PageShardSpec,
@@ -116,12 +118,14 @@ from sglang.srt.runtime_context import (
     get_mm,
     get_model,
     get_parallel,
+    get_platform,
     get_schedule,
     get_spec,
     mamba_cache_chunk_size,
     max_speculative_num_draft_tokens,
     pre_capture_activation_reserve_mb,
 )
+from sglang.srt.sampling.sampling_params_pool import SamplingParamsPool
 from sglang.srt.server_args import ServerArgs
 from sglang.srt.speculative.draft_parallel import legacy_draft_attn_tp_size
 from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
@@ -150,7 +154,9 @@ def _should_elide_dsa_index_k(*, is_draft_worker: bool) -> bool:
     if _is_npu and memory_config.enable_hierarchical_cache:
         return False
     return (
-        not memory_config.enable_hisparse
+        # HiSparse target shared-topk layers never read index-K. Keep the
+        # speculative path dense until its cache lifecycle is validated too.
+        (not memory_config.enable_hisparse or get_spec().speculative_algorithm is None)
         and not is_draft_worker
         and not memory_config.enable_unified_cache_external_linker
     )
@@ -315,6 +321,7 @@ class KVCacheConfigResult(msgspec.Struct, frozen=True, kw_only=True):
     full_max_total_num_tokens: Optional[int]
     swa_max_total_num_tokens: Optional[int]
     req_to_token_pool: ReqToTokenPool
+    sampling_params_pool: SamplingParamsPool
     token_to_kv_pool: KVCache
     token_to_kv_pool_allocator: BaseTokenToKVPoolAllocator
     memory_pool_config: MemoryPoolConfig
@@ -427,6 +434,7 @@ class KVCacheConfigurator:
     layer_info: ModelLayerInfo
     forward_stream: Any
     req_to_token_pool: Optional[ReqToTokenPool]
+    sampling_params_pool: Optional[SamplingParamsPool]
     token_to_kv_pool_allocator: Optional[BaseTokenToKVPoolAllocator]
     memory_pool_config: Optional[MemoryPoolConfig]
     draft_parallel_layout: DraftParallelLayout | None = None
@@ -476,6 +484,7 @@ class KVCacheConfigurator:
                 draft_model_config=aux.draft_model_config,
                 draft_num_layers=aux.dflash_draft_num_layers,
                 attn_tp_size=self.draft_attn_tp_size,
+                algo_label="DFLASH" if self.spec_algorithm.is_dflash() else None,
             )
             self.dflash_draft_loc_space_scale = draft_loc_space_scale(
                 hf_config=aux.draft_model_config.hf_config,
@@ -646,12 +655,23 @@ class KVCacheConfigurator:
             f"avail mem={get_available_gpu_memory(self.device, self.gpu_id):.2f} GB"
         )
 
+        # One entry per request slot, before graph capture so draft graphs can
+        # read its table; a draft runner is handed the target's.
+        sampling_params_pool = self.sampling_params_pool
+        if sampling_params_pool is None:
+            sampling_params_pool = SamplingParamsPool(
+                num_rows=pools.req_to_token_pool.req_to_token.shape[0],
+                vocab_size=self.model_config.vocab_size,
+                device=pools.req_to_token_pool.device,
+            )
+
         return KVCacheConfigResult(
             max_total_num_tokens=sizes.max_total_num_tokens,
             max_running_requests=sizes.max_running_requests,
             full_max_total_num_tokens=sizes.full_max_total_num_tokens,
             swa_max_total_num_tokens=swa_max_total_num_tokens,
             req_to_token_pool=pools.req_to_token_pool,
+            sampling_params_pool=sampling_params_pool,
             token_to_kv_pool=pools.token_to_kv_pool,
             token_to_kv_pool_allocator=pools.token_to_kv_pool_allocator,
             memory_pool_config=config,
@@ -1261,7 +1281,7 @@ class KVCacheConfigurator:
             raise RuntimeError("unified storage must be sized before construction")
         from sglang.srt.mem_cache.kv.decl import StateLifetime
 
-        extra_max_context_len, decode_pre_alloc_size = self._unified_request_rows(
+        decode_pre_alloc_size = self._unified_pre_alloc_rows(
             has_state=StateLifetime in self._unified_plan.lifetime_types()
         )
         storage = build_kv_storage(
@@ -1284,8 +1304,6 @@ class KVCacheConfigurator:
                 ),
                 head_dim=self.model_config.head_dim,
                 max_num_reqs=sizes.max_running_requests,
-                model_context_len=self.model_config.context_len,
-                extra_max_context_len=extra_max_context_len,
                 state_cache_params=(
                     self.mambaish_config.mamba2_cache_params if has_state else None
                 ),
@@ -1296,30 +1314,27 @@ class KVCacheConfigurator:
                     if _pd_prefill_skips_mamba_spec_state()
                     else max_speculative_num_draft_tokens()
                 ),
-                disable_overlap_schedule=get_schedule().disable_overlap_schedule,
+                launches_before_result=get_schedule().launches_before_result,
                 decode_pre_alloc_size=decode_pre_alloc_size,
                 mamba_full_memory_ratio=get_schedule().mamba_full_memory_ratio,
             ),
         )
         return storage
 
-    def _unified_request_rows(self, *, has_state: bool) -> Tuple[int, int]:
-        """The request table's row headroom beyond the model context, and the
-        rows a decode node hands to PREALLOCATED transfers on top of the
-        running set, by the rules the static request pools follow."""
+    def _unified_pre_alloc_rows(self, *, has_state: bool) -> int:
+        """The request table's rows a decode node hands to PREALLOCATED
+        transfers on top of the running set, by the rules the static request
+        pools follow."""
         disagg = get_disagg()
         if has_state:
-            extra_max_context_len = 4
-            draft_tokens = max_speculative_num_draft_tokens()
-            if draft_tokens is not None:
-                extra_max_context_len += draft_tokens
             pre_alloc_size = (
                 disagg.disaggregation_decode_extra_slots
                 if disagg.disaggregation_mode == "decode"
                 else 0
             )
-            return extra_max_context_len, pre_alloc_size
-        return get_req_to_token_extra_context_len(), self._req_pool_pre_alloc_size()
+        else:
+            pre_alloc_size = self._req_pool_pre_alloc_size()
+        return pre_alloc_size
 
     def _unified_swa_head_geometry(self) -> _UnifiedSWAHeadGeometry:
         """Head geometry of a hybrid-SWA host's full and SWA sub-pools."""
@@ -1490,6 +1505,7 @@ class KVCacheConfigurator:
             is_dflash=self.spec_algorithm.is_dflash_family(),
             speculative_draft_attention_backend=draft_backend,
             speculative_draft_kv_cache_dtype=draft_kv_cache_dtype,
+            model_config=aux.draft_model_config,
         )
         decision = place_fused_draft(
             profile=profile,
@@ -1629,7 +1645,9 @@ class KVCacheConfigurator:
         return 0
 
     def _build_req_to_token_pool(self, *, max_num_reqs: int) -> ReqToTokenPool:
-        extra_max_context_len = get_req_to_token_extra_context_len()
+        req_to_token_row_width = get_req_to_token_row_width(
+            self.model_config.context_len
+        )
 
         disagg = get_disagg()
         if disagg.disaggregation_mode == "decode" or disagg.enable_pd_role_switch:
@@ -1637,23 +1655,23 @@ class KVCacheConfigurator:
             if self.mambaish_config:
                 return self._build_hybrid_mamba_decode_req_pool(
                     max_num_reqs=max_num_reqs,
-                    extra_max_context_len=extra_max_context_len,
+                    req_to_token_row_width=req_to_token_row_width,
                     pre_alloc_size=pre_alloc_size,
                 )
             return self._build_decode_req_pool(
                 max_num_reqs=max_num_reqs,
-                extra_max_context_len=extra_max_context_len,
+                req_to_token_row_width=req_to_token_row_width,
                 pre_alloc_size=pre_alloc_size,
             )
 
         if self.mambaish_config:
             return self._build_hybrid_req_pool(
                 max_num_reqs=max_num_reqs,
-                extra_max_context_len=extra_max_context_len,
+                req_to_token_row_width=req_to_token_row_width,
             )
         return self._build_default_req_pool(
             max_num_reqs=max_num_reqs,
-            extra_max_context_len=extra_max_context_len,
+            req_to_token_row_width=req_to_token_row_width,
         )
 
     def _get_mamba_layer_ids_for_req_pool(self) -> list:
@@ -1692,16 +1710,17 @@ class KVCacheConfigurator:
         self,
         *,
         max_num_reqs: int,
-        extra_max_context_len: int,
+        req_to_token_row_width: int,
         pre_alloc_size: int,
     ) -> ReqToTokenPool:
         from sglang.srt.disaggregation.decode import (
             HybridMambaDecodeReqToTokenPool,
         )
+        from sglang.srt.layers.attention.linear.utils import max_verify_batch_size
 
         req_to_token_pool = HybridMambaDecodeReqToTokenPool(
             size=max_num_reqs,
-            max_context_len=self.model_config.context_len + extra_max_context_len,
+            row_width=req_to_token_row_width,
             device=self.device,
             enable_memory_saver=get_exec().features.enable_memory_saver,
             cache_params=self.mambaish_config.mamba2_cache_params,
@@ -1727,10 +1746,12 @@ class KVCacheConfigurator:
                     or self.hybrid_kda_config is not None
                 )
             ),
+            enable_linear_lossless_verify=self._linear_lossless_verify_enabled(),
             replayssm_request_ring=(
                 host_only_mamba_checkpoint() and self.hybrid_kda_config is not None
             ),
             allocate_intermediate_ssm=self.allocate_intermediate_ssm,
+            max_verify_batch_size=max_verify_batch_size(max_num_reqs),
         )
         return req_to_token_pool
 
@@ -1738,7 +1759,7 @@ class KVCacheConfigurator:
         self,
         *,
         max_num_reqs: int,
-        extra_max_context_len: int,
+        req_to_token_row_width: int,
         pre_alloc_size: int,
     ) -> ReqToTokenPool:
         if _is_npu and is_deepseek_v4(self.model_config.hf_config):
@@ -1750,7 +1771,7 @@ class KVCacheConfigurator:
 
         req_to_token_pool = DecodeReqToTokenPool(
             size=max_num_reqs,
-            max_context_len=self.model_config.context_len + extra_max_context_len,
+            row_width=req_to_token_row_width,
             device=self.device,
             enable_memory_saver=get_exec().features.enable_memory_saver,
             pre_alloc_size=pre_alloc_size,
@@ -1761,13 +1782,13 @@ class KVCacheConfigurator:
         self,
         *,
         max_num_reqs: int,
-        extra_max_context_len: int,
+        req_to_token_row_width: int,
     ) -> ReqToTokenPool:
         req_to_token_pool = HybridReqToTokenPool(
             size=max_num_reqs,
             mamba_size=get_schedule().max_mamba_cache_size,
             mamba_spec_state_size=max_num_reqs,
-            max_context_len=self.model_config.context_len + extra_max_context_len,
+            row_width=req_to_token_row_width,
             device=self.device,
             enable_memory_saver=get_exec().features.enable_memory_saver,
             cache_params=self.mambaish_config.mamba2_cache_params,
@@ -1797,6 +1818,7 @@ class KVCacheConfigurator:
                     or self.hybrid_kda_config is not None
                 )
             ),
+            enable_linear_lossless_verify=self._linear_lossless_verify_enabled(),
             replayssm_request_ring=(
                 host_only_mamba_checkpoint() and self.hybrid_kda_config is not None
             ),
@@ -1808,7 +1830,7 @@ class KVCacheConfigurator:
         self,
         *,
         max_num_reqs: int,
-        extra_max_context_len: int,
+        req_to_token_row_width: int,
     ) -> ReqToTokenPool:
         # DSV4 on NPU needs an extended ReqToTokenPool holding per-req
         # swa/c4/c128/c{4,128}_state tables; others stay on the stock one.
@@ -1822,7 +1844,7 @@ class KVCacheConfigurator:
 
         req_to_token_pool = req_to_token_pool_cls(
             size=max_num_reqs,
-            max_context_len=self.model_config.context_len + extra_max_context_len,
+            row_width=req_to_token_row_width,
             device=self.device,
             enable_memory_saver=get_exec().features.enable_memory_saver,
         )
@@ -2376,10 +2398,12 @@ class KVCacheConfigurator:
         max_running_requests: int,
         is_dsa_model: bool,
     ) -> KVCache:
+        from sglang.srt.hardware_backend.npu.kv_capability import (
+            resolve_npu_kv_capability,
+        )
         from sglang.srt.hardware_backend.npu.memory_pool_npu import (
             NPUMLATokenToKVPool,
         )
-        from sglang.srt.hardware_backend.npu.utils import is_npu_arch35
         from sglang.srt.mem_cache.kv_cache_dtype import resolve_indexer_quant_mode
 
         # NPU mirror of the GPU DSA cache layer split: under prefill CP, swap
@@ -2398,7 +2422,6 @@ class KVCacheConfigurator:
             index_size = max_total_num_tokens
         else:
             index_size = max_total_num_tokens * dcp_size
-        is_arch35 = is_npu_arch35()
         # Shared layers never access the indexer; pool sizing uses the same gate
         # so the saved indexer memory can be used for additional KV tokens.
         use_compact_indexer_layout = is_dsa_model and _should_elide_dsa_index_k(
@@ -2414,8 +2437,10 @@ class KVCacheConfigurator:
                 )
                 if not dsa_layer_skips_topk(self.model_config.hf_config, layer_id)
             )
-        use_dsa_fp8_kv_cache_storage = (
-            self.kv_cache_dtype == torch.float8_e4m3fn and is_arch35
+        # Only the DSA layout has a packed record; dense MLA and ModelSlim KV
+        # pools keep their own layouts.
+        kv_capability = (
+            resolve_npu_kv_capability(self.kv_cache_dtype) if is_dsa_model else None
         )
         dsa_pool_kwargs = {}
         if is_dsa_model and get_dsa_index_kpool(self.model_config.hf_config) > 1:
@@ -2436,6 +2461,47 @@ class KVCacheConfigurator:
                     ]
                 ),
             }
+        if kv_capability is not None and not kv_capability.supported:
+            requested = self.kv_cache_dtype_str or self.server_args.kv_cache_dtype
+            raise ValueError(
+                f"--kv-cache-dtype {requested} is not supported: "
+                f"{kv_capability.unsupported_reason}"
+            )
+        main_kv_packed = kv_capability is not None and kv_capability.main_kv_packed
+        if main_kv_packed and envs.SGLANG_NPU_ENABLE_SPARSE_KV_OFFLOAD.get():
+            # The sparse KV offload reads the main KV as separate unquantized
+            # latent and rope buffers; it has no packed-record path.
+            requested = self.kv_cache_dtype_str or self.server_args.kv_cache_dtype
+            raise ValueError(
+                f"--kv-cache-dtype {requested} stores the DSA MLA KV as a packed "
+                "quantized record, which SGLANG_NPU_ENABLE_SPARSE_KV_OFFLOAD "
+                "cannot read. Disable it or use --kv-cache-dtype bf16."
+            )
+        if (
+            main_kv_packed
+            and self.kv_cache_dtype == torch.int8
+            and dcp_size > 1
+            and not self.is_draft_worker
+        ):
+            # DCP sparse attention reads the packed record through
+            # kv_quant_sparse_flash_attention, which is wired for fp8_e4m3 on
+            # arch35 only; the INT8 record has no DCP read path yet.
+            raise ValueError(
+                "--kv-cache-dtype int8 is not supported with --dcp-size > 1. "
+                "Disable DCP or use --kv-cache-dtype bf16."
+            )
+        if (
+            main_kv_packed
+            and self.kv_cache_dtype == torch.int8
+            and dsa_cp_layer_shard_rank is not None
+        ):
+            # The layer-split pool uses FP32 indexer scales for packed KV;
+            # the INT8 indexer requires FP16 scales.
+            raise ValueError(
+                "--kv-cache-dtype int8 is not supported with "
+                "--enable-dsa-cache-layer-split. Disable the layer split or use "
+                "--kv-cache-dtype bf16."
+            )
         pool_cls = NPUMLATokenToKVPool
         pool_kwargs = {}
         if dsa_cp_layer_shard_rank is not None:
@@ -2454,15 +2520,15 @@ class KVCacheConfigurator:
             qk_rope_head_dim=self.model_config.qk_rope_head_dim,
             index_head_dim=(self.model_config.index_head_dim if is_dsa_model else None),
             index_size=index_size,
-            index_page_size=get_schedule().page_size,
             indexer_layer_ids=indexer_layer_ids,
             kv_cache_dim=(
                 calculate_mla_kv_cache_dim(
                     model_config=self.model_config, kv_cache_dtype=self.kv_cache_dtype
                 )
-                if use_dsa_fp8_kv_cache_storage
+                if main_kv_packed
                 else None
             ),
+            kv_capability=kv_capability,
             is_draft_worker=self.is_draft_worker,
             indexer_quant_mode=resolve_indexer_quant_mode(
                 self.server_args.indexer_kv_cache_dtype, self.kv_cache_dtype
@@ -3008,6 +3074,20 @@ class KVCacheConfigurator:
         self, *, mha_pool_class: type, mla_pool_class: type, dsa_pool_class: type
     ) -> type:
         if self.use_mla_backend and is_deepseek_dsa(self.model_config.hf_config):
+            if (
+                _is_npu
+                and get_parallel().enable_dsa_cache_layer_split
+                and not self.is_draft_worker
+            ):
+                from sglang.srt.hardware_backend.npu.dsa_cache_layer_split import (
+                    LayerSplitNPUDSATokenToKVPool,
+                )
+
+                return partial(
+                    LayerSplitNPUDSATokenToKVPool,
+                    layer_shard_rank=get_parallel().attn_cp_rank,
+                    layer_shard_size=get_parallel().attn_cp_size,
+                )
             if _is_npu and get_dsa_index_kpool(self.model_config.hf_config) > 1:
                 from sglang.srt.hardware_backend.npu.memory_pool_npu import (
                     NPUMLATokenToKVPool,
@@ -3309,10 +3389,11 @@ class KVCacheConfigurator:
         # measured against an understated free-memory figure and the pool can be
         # sized orders of magnitude too small while GPU memory sits idle.
         gc.collect()
+        solo_join = get_exec().moe.is_ep_offset_joiner  # No WORLD peers to poll.
         available_gpu_memory = get_available_gpu_memory(
             self.device,
             self.gpu_id,
-            distributed=get_parallel().launch_world_size > 1,
+            distributed=not solo_join and get_parallel().launch_world_size > 1,
             cpu_group=get_parallel().world_group.cpu_group,
         )
 
@@ -3383,7 +3464,7 @@ class KVCacheConfigurator:
                 return 1
             return 1 + get_mamba_tracking_slots(
                 extra_buffer=True,
-                overlap=not get_schedule().disable_overlap_schedule,
+                overlap=get_schedule().launches_before_result,
                 lazy=get_exec().mamba.enable_mamba_extra_buffer_lazy,
             )
 
@@ -3394,13 +3475,13 @@ class KVCacheConfigurator:
 
         additional_ratio = 0
         if get_exec().mamba.enable_mamba_extra_buffer:
-            if get_schedule().disable_overlap_schedule:
+            if not get_schedule().launches_before_result:
                 assert not get_exec().mamba.enable_mamba_extra_buffer_lazy, (
                     "Lazy extra buffer requires overlap schedule (--disable-overlap-schedule is incompatible)"
                 )
             additional_ratio = get_mamba_tracking_slots(
                 extra_buffer=True,
-                overlap=not get_schedule().disable_overlap_schedule,
+                overlap=get_schedule().launches_before_result,
                 lazy=get_exec().mamba.enable_mamba_extra_buffer_lazy,
             )
         elif skip_decode_lock:
@@ -3422,7 +3503,7 @@ class KVCacheConfigurator:
         # Apply user-specified upper bound
         if user_limit is not None:
             if user_limit > token_capacity:
-                logging.warning(
+                logger.warning(
                     f"max_total_tokens={user_limit} is larger than the profiled value "
                     f"{token_capacity}. Use the profiled value instead."
                 )
@@ -3565,6 +3646,64 @@ class KVCacheConfigurator:
             )
         return config
 
+    def _linear_lossless_verify_enabled(self) -> bool:
+        """Whether GDN target-verify keeps (u, k, g) tuples instead of snapshots.
+
+        The tuple replay is bit-identical to the snapshot verify, so it is used
+        wherever it is supported: a GDN hybrid model verifying a linear draft
+        chain with the Triton verify kernel on CUDA or ROCm. Everything else
+        (tree verify, KDA, ReplaySSM, unified memory, ragged verify, FlashInfer
+        verify, the AMD monokernel, other platforms) keeps the full-state
+        snapshots.
+        """
+        if self.hybrid_gdn_config is None or self.spec_algorithm.is_none():
+            return False
+        if not (get_platform().is_cuda or get_platform().is_hip):
+            return False
+        from sglang.srt.speculative.ragged_verify import (
+            RaggedVerifyMode,
+            read_ragged_verify_mode,
+        )
+
+        mamba = get_exec().mamba
+        return (
+            get_spec().speculative_eagle_topk == 1
+            and not mamba.enable_linear_replayssm
+            and not mamba.enable_linear_replayssm_spec
+            # Only the Triton verify kernel writes the tuples.
+            and resolve_linear_attn_verify_backend().is_triton()
+            and not get_memory().enable_unified_memory
+            # The verify reshapes the batch to a fixed draft width.
+            and read_ragged_verify_mode() is RaggedVerifyMode.STATIC
+            # sgl-amd-mono's GDN verify writes per-step snapshots into
+            # intermediate_ssm, which the tuple verify does not allocate.
+            and not get_exec().kernel.enable_amd_monokernel
+        )
+
+    def _spec_intermediate_bytes(
+        self, n_slots: int, stage_per_req: int, pp_layer_scale: float
+    ) -> int:
+        """Target-verify scratch to reserve for ``n_slots`` request slots.
+
+        The snapshot verify keeps a full (conv + SSM) snapshot per draft token,
+        charged as ``stage_per_req * D`` (the priced state entry, including a
+        fused draft's widening). The lossless tuple verify keeps only (u, k, g)
+        per draft token, ~K x less; charging it the snapshot cost would park the
+        difference as idle memory instead of KV cache, so ask memory_pool, which
+        owns the allocation, for the real size.
+        """
+        if not self._linear_lossless_verify_enabled():
+            return stage_per_req * n_slots * get_spec().speculative_num_draft_tokens
+        per_req = spec_intermediate_bytes_per_req(
+            self.mambaish_config.mamba2_cache_params,
+            # Same draft count the pool is built with (adaptive-aware maximum).
+            max_speculative_num_draft_tokens()
+            or get_spec().speculative_num_draft_tokens,
+            speculative_eagle_topk=get_spec().speculative_eagle_topk,
+            enable_linear_lossless_verify=True,
+        )
+        return int(per_req * pp_layer_scale) * n_slots
+
     def _unified_config_from_budget(self, budget_bytes, *, cap_tokens=None):
         from sglang.srt.mem_cache.kv.plan import plan_kv_storage
         from sglang.srt.mem_cache.kv.sizing import KVSizingInputs, size_plan
@@ -3596,13 +3735,15 @@ class KVCacheConfigurator:
 
         has_state = StateLifetime in self._unified_plan.lifetime_types()
         has_window = WindowLifetime in self._unified_plan.lifetime_types()
-        extra_context, pre_alloc = self._unified_request_rows(has_state=has_state)
+        pre_alloc = self._unified_pre_alloc_rows(has_state=has_state)
         ratio = schedule.mamba_full_memory_ratio
         requested = schedule.max_running_requests
         inp = KVSizingInputs(
             budget_bytes=budget_bytes,
             context_len=self.model_config.context_len,
-            extra_context_len=extra_context,
+            req_to_token_row_width=get_req_to_token_row_width(
+                self.model_config.context_len
+            ),
             pre_alloc_rows=pre_alloc,
             max_running_requests=None
             if requested is None
@@ -3616,7 +3757,7 @@ class KVCacheConfigurator:
                 radix_cache=not get_memory().disable_radix_cache,
                 decode_only=get_disagg().disaggregation_mode == "decode",
                 extra_buffer=get_exec().mamba.enable_mamba_extra_buffer,
-                overlap=not schedule.disable_overlap_schedule,
+                overlap=schedule.launches_before_result,
                 lazy=get_exec().mamba.enable_mamba_extra_buffer_lazy,
                 skip_decode_lock=envs.SGLANG_OPT_MAMBA_SKIP_DECODE_LOCK.get(),
             ),
@@ -3806,10 +3947,8 @@ class KVCacheConfigurator:
                     max(1, get_schedule().max_running_requests // self.attn_dp_size),
                     get_schedule().max_mamba_cache_size // ratio,
                 )
-                intermediate_size = (
-                    stage_per_req
-                    * (capped_reqs + 1)
-                    * get_spec().speculative_num_draft_tokens
+                intermediate_size = self._spec_intermediate_bytes(
+                    capped_reqs + 1, stage_per_req, pp_layer_scale
                 )
                 total_rest_memory = total_rest_memory - (intermediate_size / (1 << 30))
         elif (
@@ -3824,10 +3963,10 @@ class KVCacheConfigurator:
             # Reserve intermediate memory based on capped max_num_reqs (+1: the
             # pool's padding slot). Skipped under replayssm and on PD prefill.
             if reserves_spec_state:
-                intermediate_size = (
-                    stage_per_req
-                    * (get_schedule().max_mamba_cache_size + 1)
-                    * get_spec().speculative_num_draft_tokens
+                intermediate_size = self._spec_intermediate_bytes(
+                    get_schedule().max_mamba_cache_size + 1,
+                    stage_per_req,
+                    pp_layer_scale,
                 )
                 total_rest_memory = total_rest_memory - (intermediate_size / (1 << 30))
         else:
@@ -3847,21 +3986,44 @@ class KVCacheConfigurator:
             if reserves_spec_state:
                 ratio = self._calculate_mamba_ratio()
                 D = get_spec().speculative_num_draft_tokens
+                max_reqs = max(
+                    1, get_schedule().max_running_requests // self.attn_dp_size
+                )
                 # Joint solve: main_state + intermediate = mamba_budget
+                max_mamba_cache_size = int(
+                    (mamba_budget_bytes - per_req * (1 + D) - extra_per_slot)
+                    // (per_req * (1 + D / ratio) + extra_per_slot)
+                )
+                if self._linear_lossless_verify_enabled():
+                    # The solve prices each running request's verify scratch as
+                    # D full-state snapshots; the tuple verify needs far less.
+                    # Spend the difference on slots while they still cap the
+                    # running requests (ratio slots each, up to max_reqs) and
+                    # leave the rest to the KV cache, so neither shrinks.
+                    capped_reqs = min(max_reqs, max_mamba_cache_size // ratio)
+                    tuple_row = self._spec_intermediate_bytes(
+                        1, per_req, pp_layer_scale
+                    )
+                    freed = (capped_reqs + 1) * (per_req * D - tuple_row)
+                    extra_reqs = min(
+                        max_reqs - capped_reqs,
+                        freed // (ratio * (per_req + extra_per_slot) + tuple_row),
+                    )
+                    max_mamba_cache_size = max(
+                        max_mamba_cache_size, ratio * (capped_reqs + extra_reqs)
+                    )
                 get_context().override(
                     "mamba_pool.memory_budget_spec",
-                    max_mamba_cache_size=int(
-                        (mamba_budget_bytes - per_req * (1 + D) - extra_per_slot)
-                        // (per_req * (1 + D / ratio) + extra_per_slot)
-                    ),
+                    max_mamba_cache_size=max_mamba_cache_size,
                 )
                 # Intermediate memory is included in mamba_budget, subtract it
                 # so the return value only has main_state subtracted from total
                 capped_reqs = min(
-                    max(1, get_schedule().max_running_requests // self.attn_dp_size),
-                    get_schedule().max_mamba_cache_size // ratio,
+                    max_reqs, get_schedule().max_mamba_cache_size // ratio
                 )
-                intermediate_size = per_req * (capped_reqs + 1) * D
+                intermediate_size = self._spec_intermediate_bytes(
+                    capped_reqs + 1, per_req, pp_layer_scale
+                )
                 total_rest_memory = total_rest_memory - (intermediate_size / (1 << 30))
             else:
                 per_slot = per_req + extra_per_slot
@@ -3900,7 +4062,6 @@ def calculate_mla_kv_cache_dim(
     *, model_config: ModelConfig, kv_cache_dtype: torch.dtype
 ) -> int:
     is_dsa_model = is_deepseek_dsa(model_config.hf_config)
-    kv_cache_dtype = kv_cache_dtype
     kv_lora_rank = model_config.kv_lora_rank
     qk_rope_head_dim = model_config.qk_rope_head_dim
     kv_cache_dim = kv_lora_rank + qk_rope_head_dim  # default mla kv cache dim
@@ -3960,7 +4121,9 @@ def calculate_mla_kv_cache_dim(
     quant_block_size = DSATokenToKVPool.quant_block_size
     # Calculate override_kv_cache_dim for FP8 storage in backends that use scaled KV layout
     # (excluding TRTLLM and HIP raw-layout kernels).
-    if kv_cache_dtype == torch.float8_e4m3fn:
+    # An int8 KV cache is only accepted for DSA on non-arch35 Ascend NPUs,
+    # where it is always the packed record.
+    if kv_cache_dtype in (torch.float8_e4m3fn, torch.int8):
         assert kv_lora_rank % quant_block_size == 0, (
             f"kv_lora_rank {kv_lora_rank} must be multiple of quant_block_size {quant_block_size}"
         )

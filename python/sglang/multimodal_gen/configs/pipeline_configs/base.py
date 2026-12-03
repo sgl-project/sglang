@@ -235,6 +235,18 @@ class PipelineConfig:
         # return the model-specific config for optimal deployment setting
         return ModelDeploymentConfig()
 
+    def extra_dit_components(self, server_args: Any) -> tuple[str, ...]:
+        """DiTs this deployment loads next to the checkpoint's ``transformer``
+        that model_index.json does not list, for the automatic memory policy."""
+        del server_args
+        return ()
+
+    def unloaded_checkpoint_components(self, server_args: Any) -> tuple[str, ...]:
+        """model_index.json components this deployment does not load, for the
+        automatic memory policy."""
+        del server_args
+        return ()
+
     def get_supported_task_types(self) -> tuple[ModelTaskType, ...]:
         """Return the tasks implemented by this configured pipeline.
 
@@ -335,6 +347,11 @@ class PipelineConfig:
 
         return False
 
+    def custom_action_router(self) -> Any | None:
+        """Optional FastAPI APIRouter replacing the default action routers."""
+
+        return None
+
     def action_metadata(self, server_args: Any) -> dict[str, Any] | None:
         """Model-owned ``GET /v1/actions/metadata`` payload; None uses the generic one."""
 
@@ -381,6 +398,10 @@ class PipelineConfig:
             (target_width, target_height), PIL.Image.Resampling.LANCZOS
         ), (target_width, target_height)
 
+    def output_size_condition_image(self, images):
+        """Return the condition image whose size sets an unspecified output size."""
+        return images[-1]
+
     def prepare_calculated_size(self, image):
         return self.calculate_condition_image_size(image, image.width, image.height)
 
@@ -425,6 +446,11 @@ class PipelineConfig:
 
     def slice_noise_pred(self, noise, latents):
         return noise
+
+    def batch_cfg_branch_kwargs(self, cond_kwargs, uncond_kwargs):
+        """DiT kwargs that run the [cond, uncond] CFG branches as one batch-2
+        forward, or None when the model cannot batch them."""
+        return None
 
     def adjust_num_frames(self, num_frames, *, log_adjustment: bool = True):
         return num_frames
@@ -479,6 +505,11 @@ class PipelineConfig:
         """Return whether multi-service disaggregated deployment is supported."""
 
         return True
+
+    def ulysses_exchange_over_cuda_ipc(self, server_args: Any) -> bool:
+        """Return whether the DiT's Ulysses exchanges run over CUDA IPC between
+        the group's GPUs, so that each worker enables peer access at its start."""
+        return False
 
     def supports_native_grouped_requests(self):
         """Return whether dynamic batches should run as grouped Req lists."""
@@ -1107,11 +1138,19 @@ class PipelineConfig:
                     )
                 pipeline_config_cls = model_info.pipeline_config_cls
         else:
-            model_info = get_model_info(
-                model_path,
-                backend=kwargs.get("backend"),
-                model_id=kwargs.get("model_id"),
-            )
+            try:
+                model_info = get_model_info(
+                    model_path,
+                    backend=kwargs.get("backend"),
+                    model_id=kwargs.get("model_id"),
+                )
+            except (ValueError, OSError):
+                if (
+                    not pipeline_class_name
+                    or get_pipeline_config_classes(pipeline_class_name) is None
+                ):
+                    raise
+                model_info = None
             if model_info is None:
                 if pipeline_class_name:
                     config_classes = get_pipeline_config_classes(pipeline_class_name)
