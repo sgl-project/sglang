@@ -3,14 +3,16 @@
 import unittest
 from array import array
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import numpy as np
 import torch
 
+from sglang.srt.disaggregation.base.conn import KVPoll
+from sglang.srt.disaggregation.common.conn import CommonKVSender
 from sglang.srt.disaggregation.prefill import SchedulerDisaggregationPrefillMixin
 from sglang.srt.environ import envs
-from sglang.srt.managers.schedule_batch import Req
+from sglang.srt.managers.req import Req
 from sglang.srt.mem_cache.allocator.swa import SWATokenToKVPoolAllocator
 from sglang.srt.mem_cache.base_prefix_cache import (
     EvictParams,
@@ -65,9 +67,6 @@ class _Sender:
     def get_max_transfer_tokens(self):
         return None
 
-    def should_send_kv_chunk(self, num_pages, last_chunk):
-        return num_pages > 0 or last_chunk
-
     def send(self, page_indices, state_indices=None, num_kv_tokens=None):
         pages = np.asarray(page_indices).reshape(-1).tolist()
         self.in_flight.update(pages)
@@ -79,7 +78,6 @@ def _scheduler(cache, allocator, pool):
     scheduler.tree_cache = cache
     scheduler.token_to_kv_pool_allocator = allocator
     scheduler.req_to_token_pool = pool
-    scheduler.enable_overlap = False
     scheduler.enable_staging = False
     scheduler.kv_checksum_computer = None
     scheduler.disagg_metadata_buffers = SimpleNamespace(set_buf=lambda req: None)
@@ -96,7 +94,7 @@ def _drive(
     backend, chunk_ends, *, sibling, swa_size=128, unpublished=False, skip_insert=False
 ):
     pool = ReqToTokenPool(
-        size=4, max_context_len=128, device="cpu", enable_memory_saver=False
+        size=4, row_width=128, device="cpu", enable_memory_saver=False
     )
     kv = SWAKVPool(
         size=256,
@@ -132,11 +130,12 @@ def _drive(
     )
 
     def insert(tokens):
-        indices = allocator.alloc(len(tokens))
-        result = cache.insert(
-            InsertParams(key=RadixKey(array("q", tokens)), value=indices)
+        # The cache frees the duplicate prefix of the inserted value itself.
+        cache.insert(
+            InsertParams(
+                key=RadixKey(array("q", tokens)), value=allocator.alloc(len(tokens))
+            )
         )
-        allocator.free(indices[: result.prefix_len])
 
     prefix = list(range(1, 5))
     old_suffix = list(range(100, 116))
@@ -196,7 +195,7 @@ def _drive(
             scheduler.process_prefill_chunk(last_batch=None, running_batch=running)
         else:
             scheduler.checkpoint_disagg_prefill(req)
-            scheduler.send_kv_chunk(req, last_chunk=True)
+            scheduler.send_kv(req)
         steps.append(
             SimpleNamespace(
                 freed=set(allocator.freed),
@@ -226,7 +225,9 @@ class TestPrefillSendProtection(CustomTestCase):
         for backend in ("python", "rust"):
             with (
                 self.subTest(backend=backend),
-                get_context().override_server_args(page_size=1),
+                get_context().override_server_args(
+                    page_size=1, disable_overlap_schedule=True
+                ),
             ):
                 first, second = _drive(backend, (20, 28), sibling=True)
                 self.assertFalse(
@@ -242,7 +243,9 @@ class TestPrefillSendProtection(CustomTestCase):
         for backend in ("python", "rust"):
             with (
                 self.subTest(backend=backend),
-                get_context().override_server_args(page_size=1),
+                get_context().override_server_args(
+                    page_size=1, disable_overlap_schedule=True
+                ),
                 envs.SGLANG_OPT_UNIFIED_CACHE_FREE_OUT_OF_WINDOW_SLOTS.override(True),
             ):
                 steps = _drive(backend, ends, sibling=False, swa_size=40)
@@ -260,7 +263,9 @@ class TestPrefillSendProtection(CustomTestCase):
         for backend in ("python", "rust"):
             with (
                 self.subTest(backend=backend),
-                get_context().override_server_args(page_size=1),
+                get_context().override_server_args(
+                    page_size=1, disable_overlap_schedule=True
+                ),
                 envs.SGLANG_OPT_UNIFIED_CACHE_FREE_OUT_OF_WINDOW_SLOTS.override(True),
                 patch(
                     "sglang.srt.disaggregation.prefill._uses_write_through_cache",
@@ -290,26 +295,25 @@ class TestPrefillSendProtection(CustomTestCase):
                 )
 
     def test_send_boundaries(self):
-        # end, final, sharing, skip_insert, protected, start, staging, expected
+        # end, sharing, skip_insert, protected, start, staging, expected; end 31
+        # reaches the input's end, so that send is the last.
         cases = [
-            (None, False, True, False, 11, 0, False, 8),
-            (20, False, True, False, 11, 0, False, 8),
-            (8, False, True, False, 20, 0, False, 8),
-            (None, False, True, False, 24, 0, False, 24),
-            (None, False, True, False, 0, 0, False, 0),
-            (None, False, True, False, 4, 12, False, 12),
-            (None, False, False, False, 0, 0, False, 24),
-            (None, False, True, True, 0, 0, False, 24),
-            (31, True, True, False, 0, 0, False, 31),
-            (None, False, True, False, 19, 4, True, 12),
-            (None, False, True, False, 7, 4, True, 4),
-            (31, True, True, False, 0, 4, True, 31),
+            (None, True, False, 11, 0, False, 8),
+            (20, True, False, 11, 0, False, 8),
+            (8, True, False, 20, 0, False, 8),
+            (None, True, False, 24, 0, False, 24),
+            (None, True, False, 0, 0, False, 0),
+            (None, True, False, 4, 12, False, 12),
+            (None, False, False, 0, 0, False, 24),
+            (None, True, True, 0, 0, False, 24),
+            (31, True, False, 0, 0, False, 31),
+            (None, True, False, 19, 4, True, 12),
+            (None, True, False, 7, 4, True, 4),
+            (31, True, False, 0, 4, True, 31),
         ]
-        for end, final, sharing, skip, protected, start, staging, expected in cases:
+        for end, sharing, skip, protected, start, staging, expected in cases:
             with (
-                self.subTest(
-                    case=(end, final, sharing, skip, protected, start, staging)
-                ),
+                self.subTest(case=(end, sharing, skip, protected, start, staging)),
                 get_context().override_server_args(page_size=4, chunked_prefill_size=8),
             ):
                 req = Req("boundary", None, array("q", range(31)), SamplingParams())
@@ -332,10 +336,54 @@ class TestPrefillSendProtection(CustomTestCase):
                     SimpleNamespace(req_to_token=torch.arange(32).reshape(1, -1)),
                 )
                 scheduler.enable_staging = staging
-                scheduler.send_kv_chunk(req, last_chunk=final, end_idx=end)
+                scheduler.send_kv(req, end_idx=end)
                 self.assertEqual(req.start_send_idx, expected)
                 pages = [p for send in sender.sends for p in send]
                 self.assertEqual(pages, list(range(start // 4, (expected + 3) // 4)))
+
+    def test_empty_send_goes_out_only_when_last(self):
+        # The last send carries the metadata and state, and the sender concludes
+        # on it, so it goes out even with no pages left. Everything up to
+        # extend_end is already sent; 31 is the input's end.
+        for extend_end, sends in ((24, []), (31, [[]])):
+            with (
+                self.subTest(extend_end=extend_end),
+                get_context().override_server_args(page_size=4, chunked_prefill_size=8),
+            ):
+                req = Req("empty", None, array("q", range(31)), SamplingParams())
+                req.kv.req_pool_idx = 0
+                req.extend_end = extend_end
+                req.start_send_idx = req.disagg_decode_prefix_len = extend_end
+                req.disagg_kv_sender = sender = _Sender()
+                scheduler = _scheduler(
+                    SimpleNamespace(supports_prefix_sharing=lambda: False),
+                    SimpleNamespace(
+                        page_size=4,
+                        translate_kv_indices_for_transfer=lambda x: x,
+                        storage=SimpleNamespace(
+                            record_network_transfer=lambda *args, **kwargs: None
+                        ),
+                    ),
+                    SimpleNamespace(req_to_token=torch.arange(32).reshape(1, -1)),
+                )
+                scheduler.send_kv(req)
+                self.assertEqual(sender.sends, sends)
+
+    def test_unaligned_decode_prefix_fails_the_room(self):
+        for prefix, fails in ((8, False), (6, True)):
+            with self.subTest(prefix=prefix):
+                manager = SimpleNamespace(
+                    req_to_decode_prefix_len={7: prefix},
+                    kv_args=SimpleNamespace(page_size=4),
+                    record_failure=Mock(),
+                    update_status=Mock(),
+                )
+                sender = SimpleNamespace(kv_mgr=manager, bootstrap_room=7)
+                self.assertEqual(CommonKVSender.pop_decode_prefix_len(sender), prefix)
+                if fails:
+                    manager.update_status.assert_called_once_with(7, KVPoll.Failed)
+                else:
+                    manager.update_status.assert_not_called()
 
 
 if __name__ == "__main__":

@@ -133,7 +133,7 @@ class InsertStepResult(msgspec.Struct, frozen=True):
 if TYPE_CHECKING:
     import torch
 
-    from sglang.srt.managers.schedule_batch import Req
+    from sglang.srt.managers.req import Req
     from sglang.srt.mem_cache.base_prefix_cache import (
         DecLockRefParams,
         DecLockRefResult,
@@ -272,6 +272,10 @@ class UnifiedTreeCoreInterface(ABC):
         stays constructible, and its None means "sharding is off" -- never
         "sharding is on but unknown", which the constructor gate rules out.
         """
+        return None
+
+    def rotation_base_below(self, node_id: NodeId, key: RadixKey) -> Optional[int]:
+        """Return the rotation of the child that the first page would extend."""
         return None
 
     def rotation_phase_of(self, node_id: NodeId) -> Optional[int]:
@@ -642,12 +646,19 @@ class UnifiedTreeCoreInterface(ABC):
         ...
 
     @abstractmethod
+    def set_mamba_path_cap_counts_host(self, enabled: bool) -> None:
+        """Make the per-path Mamba cap count and free host copies (HiCache init)."""
+        ...
+
+    @abstractmethod
     def insert_host(
         self,
         node_id: NodeId,
         key: RadixKey,
         host_value: torch.Tensor,
         hash_value: list[str],
+        *,
+        rotation_base: Optional[int] = None,
     ) -> InsertResult:
         """Insert a host-side (backuped) tree path descending from the given node."""
         ...

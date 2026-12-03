@@ -34,6 +34,38 @@ if not (torch.cuda.is_available() and torch.cuda.get_device_capability()[0] == 1
     )
 
 
+@pytest.mark.parametrize(
+    ("length", "padding", "num_sms", "shared_offsets", "expected_m"),
+    [
+        (6177, 31, 188, True, 128),
+        (6205, 19, 188, True, 128),
+        (3329, 31, 188, True, 64),  # Eight long CTAs in the final wide-tile wave.
+        (6177, 128, 188, True, 64),
+        (6177, 31, 110, True, 64),
+        (6177, 31, 188, False, 64),
+    ],
+)
+def test_sm120_packed_global_mha_query_tile(
+    length, padding, num_sms, shared_offsets, expected_m
+):
+    from sglang.kernels.ops.attention.fa4_sm120.flash_fwd import (
+        FlashAttentionForwardSm120,
+    )
+
+    assert FlashAttentionForwardSm120.get_fwd_tile_size(
+        128,
+        128,
+        num_batch=2,
+        num_head_kv=56,
+        qhead_per_kvhead=1,
+        seqlen_q=length,
+        seqlen_k=length,
+        is_plain_packed_self_attention=shared_offsets,
+        total_q_rows=(length + padding) * 56,
+        num_sms=num_sms,
+    ) == (expected_m, 64)
+
+
 def test_sm120_runtime_policy_delegates_decode_shapes():
     policy = get_flash_attention_v4_sm120_runtime_policy(
         device_capability=(12, 0),
@@ -58,6 +90,80 @@ def test_sm120_runtime_policy_delegates_decode_shapes():
     assert future_policy.num_splits == 0
     assert future_policy.decode_num_splits == 0
     assert not future_policy.decode_uses_static_max_seqlen_k
+
+
+@pytest.mark.parametrize(("q_len", "q_heads"), [(2, 6), (8, 16)])
+def test_sm120_short_query_auto_split_matches_unsplit_graph(
+    monkeypatch, q_len, q_heads
+):
+    sm120_forward_host.clear_launch_plans()
+    resolved_plans = []
+    original_resolve_plan = Sm120ForwardHost.resolve_plan
+
+    def recording_resolve_plan(**kwargs):
+        plan = original_resolve_plan(**kwargs)
+        resolved_plans.append((kwargs["requested_num_splits"], plan))
+        return plan
+
+    monkeypatch.setattr(
+        Sm120ForwardHost,
+        "resolve_plan",
+        staticmethod(recording_resolve_plan),
+    )
+    torch.manual_seed(20260904 + q_len)
+    kv_len, page_size, head_dim = 1024, 64, 128
+    q = torch.randn(q_len, q_heads, head_dim, device="cuda", dtype=torch.bfloat16)
+    k = torch.randn(
+        kv_len // page_size,
+        page_size,
+        1,
+        head_dim,
+        device="cuda",
+        dtype=torch.bfloat16,
+    )
+    v = torch.randn_like(k)
+    page_table = torch.arange(kv_len // page_size, device="cuda", dtype=torch.int32)[
+        None
+    ]
+    cache_seqlens = torch.tensor([kv_len], device="cuda", dtype=torch.int32)
+    cu_seqlens_q = torch.tensor([0, q_len], device="cuda", dtype=torch.int32)
+
+    def run(num_splits, out):
+        return flash_attn_with_kvcache(
+            q,
+            k,
+            v,
+            page_table=page_table,
+            cache_seqlens=cache_seqlens,
+            cu_seqlens_q=cu_seqlens_q,
+            max_seqlen_q=q_len,
+            max_seqlen_k=kv_len,
+            causal=True,
+            num_splits=num_splits,
+            pack_gqa=True,
+            out=out,
+        )
+
+    unsplit_out = torch.empty_like(q)
+    eager_auto_out = torch.empty_like(q)
+    graph_auto_out = torch.empty_like(q)
+    run(1, unsplit_out)
+    run(0, eager_auto_out)
+    torch.cuda.synchronize()
+
+    auto_plans = [plan for requested, plan in resolved_plans if requested == 0]
+    assert auto_plans
+    assert all(plan.num_splits > 1 for plan in auto_plans)
+    torch.testing.assert_close(eager_auto_out, unsplit_out, atol=2e-3, rtol=0.0)
+
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        captured = run(0, graph_auto_out)
+    graph.replay()
+    torch.cuda.synchronize()
+
+    assert captured.data_ptr() == graph_auto_out.data_ptr()
+    torch.testing.assert_close(graph_auto_out, unsplit_out, atol=2e-3, rtol=0.0)
 
 
 @pytest.mark.parametrize(
@@ -1298,19 +1404,7 @@ def test_sm120_low_hd_paged_decode_reuses_cached_host_plan(
 ):
     """Low-HD MHA/GQA/MQA decode must reuse its compiled TVM-FFI plan."""
     sm120_forward_host.clear_launch_plans()
-    cache_hits = []
-    original_try_paged_decode = sm120_forward_host.try_paged_decode
-
-    def record_cache_hit(**kwargs):
-        result = original_try_paged_decode(**kwargs)
-        cache_hits.append(result is not None)
-        return result
-
-    monkeypatch.setattr(
-        sm120_forward_host,
-        "try_paged_decode",
-        record_cache_hit,
-    )
+    cache_hits = _record_paged_cache_hits(monkeypatch)
     torch.manual_seed(20260731 + head_dim + num_kv_heads)
     batch_size, num_q_heads = 2, 8
     max_seqlen, page_size = 512, 64
@@ -1372,6 +1466,116 @@ def test_sm120_low_hd_paged_decode_reuses_cached_host_plan(
     assert not any(cache_hits[:-1])
     assert cache_hits[-1]
     torch.testing.assert_close(first, second, atol=0.0, rtol=0.0)
+
+
+def _paged_prefill_batch(lengths, page_size, num_q_heads, num_kv_heads, head_dim):
+    pages = [-(-length // page_size) for length in lengths]
+    page_ids = torch.randperm(sum(pages), device="cuda").to(torch.int32)
+    page_table = torch.zeros(len(lengths), max(pages), device="cuda", dtype=torch.int32)
+    offsets = [0]
+    for i, num_pages in enumerate(pages):
+        page_table[i, :num_pages] = page_ids[offsets[-1] : offsets[-1] + num_pages]
+        offsets.append(offsets[-1] + num_pages)
+    q_offsets = [0]
+    for length in lengths:
+        q_offsets.append(q_offsets[-1] + length)
+    q = torch.randn(
+        sum(lengths), num_q_heads, head_dim, device="cuda", dtype=torch.bfloat16
+    )
+    k_cache = torch.randn(
+        sum(pages),
+        page_size,
+        num_kv_heads,
+        head_dim,
+        device="cuda",
+        dtype=torch.bfloat16,
+    )
+    return dict(
+        q=q,
+        k_cache=k_cache,
+        v_cache=torch.randn_like(k_cache),
+        page_table=page_table,
+        cache_seqlens=torch.tensor(lengths, device="cuda", dtype=torch.int32),
+        cu_seqlens_q=torch.tensor(q_offsets, device="cuda", dtype=torch.int32),
+    )
+
+
+def _record_paged_cache_hits(monkeypatch):
+    cache_hits = []
+    original_try_paged = sm120_forward_host.try_paged
+
+    def record_cache_hit(**kwargs):
+        result = original_try_paged(**kwargs)
+        cache_hits.append(result is not None)
+        return result
+
+    monkeypatch.setattr(sm120_forward_host, "try_paged", record_cache_hit)
+    return cache_hits
+
+
+@pytest.mark.parametrize(("page_size", "num_kv_heads"), [(1, 8), (64, 2)])
+def test_sm120_paged_prefill_reuses_cached_host_plan(
+    monkeypatch,
+    page_size,
+    num_kv_heads,
+):
+    sm120_forward_host.clear_launch_plans()
+    cache_hits = _record_paged_cache_hits(monkeypatch)
+    torch.manual_seed(20261102 + page_size + num_kv_heads)
+    lengths = (192, 128, 77)
+    layers = [
+        _paged_prefill_batch(lengths, page_size, 16, num_kv_heads, 128)
+        for _ in range(3)
+    ]
+
+    # FlashAttentionBackend's paged extend passes no max_seqlen_k; the host then
+    # keys the plan on the KV pool's capacity.
+    def run(layer, out, max_seqlen_k=None):
+        return flash_attn_with_kvcache(
+            **layer,
+            max_seqlen_q=max(lengths),
+            max_seqlen_k=max_seqlen_k,
+            causal=True,
+            num_splits=1,
+            pack_gqa=None,
+            out=out,
+        )
+
+    outs = [torch.empty_like(layer["q"]) for layer in layers]
+    for layer, out in zip(layers, outs):
+        assert run(layer, out).data_ptr() == out.data_ptr()
+    torch.cuda.synchronize()
+    # The first layer misses in the wrapper and in the generic path, then registers.
+    assert cache_hits == [False, False, True, True]
+
+    for layer, cached in zip(layers, outs):
+        sm120_forward_host.clear_launch_plans()
+        generic = run(layer, torch.empty_like(layer["q"]))
+        torch.testing.assert_close(generic, cached, atol=0.0, rtol=0.0)
+
+    # Tile selection reads the exact max_seqlen_k, so another value needs its own plan.
+    cache_hits.clear()
+    for _ in range(2):
+        run(layers[0], torch.empty_like(outs[0]), max_seqlen_k=max(lengths) + 64)
+    assert cache_hits == [False, False, True]
+
+
+def test_sm120_split_kv_paged_prefill_is_not_replayed_from_a_plan():
+    """A prefill plan replays one launch, which would skip a SplitKV prefill's
+    combine step: repeated SplitKV launches must keep matching the unsplit one."""
+    sm120_forward_host.clear_launch_plans()
+    torch.manual_seed(20261118)
+    lengths = (512, 448, 400)
+    batch = _paged_prefill_batch(lengths, 64, 16, 2, 128)
+
+    def run(num_splits):
+        return flash_attn_with_kvcache(
+            **batch, max_seqlen_q=max(lengths), causal=True, num_splits=num_splits
+        )
+
+    unsplit = run(1)
+    for _ in range(2):
+        _assert_attention_close(run(2), unsplit)
 
 
 @pytest.mark.parametrize(
@@ -1714,20 +1918,28 @@ def test_sm120_forward_only_varlen_cache_is_pack_order_independent(monkeypatch):
             for start, end in zip(alternate_offsets[:-1], alternate_offsets[1:])
         ]
     )
-    alternate_output = flash_attn_varlen_func(
-        q,
-        k,
-        v,
-        cu_seqlens_q=alternate_cu_seqlens,
-        cu_seqlens_k=alternate_cu_seqlens,
-        max_seqlen_q=max(alternate_lengths),
-        max_seqlen_k=max(alternate_lengths),
-        softmax_scale=head_dim**-0.5,
-        causal=True,
-        pack_gqa=False,
-    )
-    assert cache_hits[-1]
-    _assert_attention_close(alternate_output, alternate_reference)
+    # Equal shapes can represent self-attention or differently packed Q and K.
+    separate_offsets = alternate_cu_seqlens.clone()
+    for cu_k, expected_hit in (
+        (alternate_cu_seqlens, True),
+        (separate_offsets, False),
+        (separate_offsets, True),
+        (alternate_cu_seqlens, True),
+    ):
+        alternate_output = flash_attn_varlen_func(
+            q,
+            k,
+            v,
+            cu_seqlens_q=alternate_cu_seqlens,
+            cu_seqlens_k=cu_k,
+            max_seqlen_q=max(alternate_lengths),
+            max_seqlen_k=max(alternate_lengths),
+            softmax_scale=head_dim**-0.5,
+            causal=True,
+            pack_gqa=False,
+        )
+        assert cache_hits[-1] == expected_hit
+        _assert_attention_close(alternate_output, alternate_reference)
 
 
 def test_sm120_varlen_padding_ctas_are_inert_across_tile_specializations():
@@ -1816,19 +2028,7 @@ def test_sm120_paged_decode_ragged_splits_are_cache_order_independent(
 ):
     """Ragged SplitKV must remain correct across uniform/ragged cache reuse."""
     sm120_forward_host.clear_launch_plans()
-    cache_hits = []
-    original_try_paged_decode = sm120_forward_host.try_paged_decode
-
-    def record_cache_hit(**kwargs):
-        result = original_try_paged_decode(**kwargs)
-        cache_hits.append(result is not None)
-        return result
-
-    monkeypatch.setattr(
-        sm120_forward_host,
-        "try_paged_decode",
-        record_cache_hit,
-    )
+    cache_hits = _record_paged_cache_hits(monkeypatch)
     torch.manual_seed(1234)
     batch_size, num_q_heads, head_dim = 4, 6, 256
     max_seqlen, page_size = 1024, 64
@@ -2110,19 +2310,7 @@ def test_sm120_paged_decode_graph_pdl_is_correct_and_eager_reusable(
 ):
     """Every SplitKV dataflow must safely launch its captured combine early."""
     sm120_forward_host.clear_launch_plans()
-    cache_hits = []
-    original_try_paged_decode = sm120_forward_host.try_paged_decode
-
-    def record_cache_hit(**kwargs):
-        result = original_try_paged_decode(**kwargs)
-        cache_hits.append(result is not None)
-        return result
-
-    monkeypatch.setattr(
-        sm120_forward_host,
-        "try_paged_decode",
-        record_cache_hit,
-    )
+    cache_hits = _record_paged_cache_hits(monkeypatch)
     torch.manual_seed(20260730)
     batch_size, head_dim = 1, 256
     max_seqlen, page_size = 2048, 64
