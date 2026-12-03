@@ -3008,6 +3008,9 @@ class KVCacheConfigurator:
             extra_args["use_mla"] = self.use_mla_backend
         else:
             pool_class = QSATokenToKVPool
+            # PD transfers use the same per-request layout on both endpoints.
+            if _is_npu and get_disagg().disaggregation_mode == "null":
+                extra_args["verify_width"] = max_speculative_num_draft_tokens() or 1
             extra_args.update(
                 qsa_index_kv_heads=qsa_profile.kv_heads,
                 qsa_index_head_dim=qsa_profile.head_dim,

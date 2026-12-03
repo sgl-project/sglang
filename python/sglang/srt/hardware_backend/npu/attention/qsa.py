@@ -265,7 +265,7 @@ class NPUQSAMetadata:
             config.head_dim,
         )
         self.index_heads = backend.qsa_profile.n_heads
-        # Each live request writes distinct slots in the four-token pending ring.
+        # Each live request writes distinct slots for up to four new token keys.
         self.direct_ring_store = indexer_metadata.is_cuda_graph and (
             mode.is_decode()
             or (mode.is_target_verify() and spec_info.draft_token_num <= 4)
