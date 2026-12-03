@@ -15,6 +15,7 @@ use crate::openai::kimi_k3_tag::{
 };
 use crate::openai::request::ResponseFormat;
 use crate::py::{pydantic_bool, python_json};
+use crate::schema_defs::hoist_json_schema_defs;
 
 const DEFINITION_KEYS: [&str; 2] = ["$defs", "definitions"];
 
@@ -72,10 +73,9 @@ impl Tool {
         serde_json::from_value(tool.clone()).ok()
     }
 
-    fn reproduced(&self, forced: bool) -> bool {
+    fn reproduced(&self) -> bool {
         let parameters = &self.function.parameters;
-        (parameters.is_null() || schema_is_standard(parameters))
-            && !(forced && has_nested_definitions(parameters))
+        parameters.is_null() || schema_is_standard(parameters)
     }
 
     fn is_named(&self, name: &str) -> bool {
@@ -167,6 +167,9 @@ impl ToolChoice {
 pub(super) struct RequestTools {
     pub(super) choice: ToolChoice,
     tools: Vec<Tool>,
+    /// The request's tool definitions as `_validate_request` leaves them
+    /// (`hoist_json_schema_defs`), for the tool parser and its tags.
+    definitions: Vec<Value>,
 }
 
 impl RequestTools {
@@ -185,11 +188,29 @@ impl RequestTools {
             Some(_) => return Err(Unsupported("invalid_request")),
         };
         choice.validate(&tools)?;
-        let forced = choice.forces_call();
-        if !tools.iter().all(|tool| tool.reproduced(forced)) {
+        if !tools.iter().all(Tool::reproduced) {
             return Err(Unsupported("tool_definition"));
         }
-        Ok((!tools.is_empty()).then_some(Self { choice, tools }))
+        if tools.is_empty() {
+            return Ok(None);
+        }
+        let definitions = hoisted_definitions(raw["tools"].as_array().expect("parsed above"))?;
+        // `_validate_request` hoists before anything reads the schemas.
+        let tools = definitions
+            .iter()
+            .map(Tool::parse)
+            .collect::<Option<_>>()
+            .ok_or(Unsupported("tool_definition"))?;
+        Ok(Some(Self {
+            choice,
+            tools,
+            definitions,
+        }))
+    }
+
+    /// The tool definitions the tool parser and its tags read.
+    pub(super) fn definitions(&self) -> &[Value] {
+        &self.definitions
     }
 
     /// Whether the model may call the tools, i.e. `tool_choice` is not `none`.
@@ -240,8 +261,6 @@ impl RequestTools {
 /// The tool parser and request settings a [`ToolCallConstraint`] is built for.
 pub(super) struct ConstraintContext<'a> {
     pub tool_parser: Option<&'a str>,
-    /// The request's tool definitions, as the K3 tags read them.
-    pub definitions: &'a [Value],
     pub parallel_tool_calls: bool,
     /// `strip_structural_tag_excludes`: the reasoning parser owns these.
     pub think_tokens: &'a [&'a str],
@@ -280,7 +299,7 @@ impl RequestTools {
                 None => return Ok(None),
             },
             (Some("kimi_k3"), ToolChoice::Auto) => {
-                match auto_tool_call_tag(context.definitions, parallel, context.think_tokens)? {
+                match auto_tool_call_tag(&self.definitions, parallel, context.think_tokens)? {
                     Some(tag) => (ConstraintKind::StructuralTag, tag),
                     None => return Ok(None),
                 }
@@ -290,7 +309,7 @@ impl RequestTools {
             }
             (Some("kimi_k3"), ToolChoice::Required | ToolChoice::Named(_)) => {
                 let forced = self.choice.forced().expect("a forced choice");
-                let tag = forced_tool_call_tag(context.definitions, forced, parallel)
+                let tag = forced_tool_call_tag(&self.definitions, forced, parallel)
                     .ok_or(Unsupported("invalid_request"))?;
                 (ConstraintKind::StructuralTag, tag)
             }
@@ -363,21 +382,22 @@ fn merged_definitions(tools: &[&Tool], key: &str) -> Result<Map<String, Value>, 
     Ok(merged)
 }
 
-fn has_nested_definitions(schema: &Value) -> bool {
-    schema
-        .as_object()
-        .is_some_and(|root| root.values().any(contains_definitions))
-}
-
-fn contains_definitions(value: &Value) -> bool {
-    match value {
-        Value::Object(map) => {
-            DEFINITION_KEYS.iter().any(|key| map.contains_key(*key))
-                || map.values().any(contains_definitions)
-        }
-        Value::Array(items) => items.iter().any(contains_definitions),
-        _ => false,
-    }
+/// Each tool with its schema's buried `$defs` hoisted, as `_validate_request`
+/// leaves it. A schema whose hoist only Python can tell goes to the engine.
+fn hoisted_definitions(tools: &[Value]) -> Result<Vec<Value>, Unsupported> {
+    tools
+        .iter()
+        .map(|tool| {
+            let mut tool = tool.clone();
+            if let Some(parameters) = tool
+                .get_mut("function")
+                .and_then(|function| function.get_mut("parameters"))
+            {
+                hoist_json_schema_defs(parameters).map_err(|_| Unsupported("tool_definition"))?;
+            }
+            Ok(tool)
+        })
+        .collect()
 }
 
 fn is_python_truthy(value: &Value) -> bool {
@@ -652,21 +672,72 @@ mod tests {
         );
     }
 
+    /// The JSON schema of a forced call reads each tool's schema as
+    /// `hoist_json_schema_defs` leaves it: buried `$defs` a reference reaches
+    /// join the root's.
     #[test]
-    fn a_forced_call_refuses_definitions_to_hoist() {
-        let root = tool(
+    fn a_forced_call_reads_hoisted_definitions() {
+        let string = json!({"type": "string"});
+        let buried = tool(
             "f",
-            json!({"type": "object", "$defs": {"a": {"type": "string"}}}),
+            json!({"type": "object", "properties": {"x": {"$defs": {"A": string},
+                "$ref": "#/$defs/A"}}, "required": ["x"]}),
         );
-        let nested = tool(
-            "f",
-            json!({"type": "object", "properties": {"x": {"$defs": {}}}}),
-        );
-        assert!(request(&[root], json!("required")).is_ok());
-        assert!(request(slice::from_ref(&nested), json!("auto")).is_ok());
+        let required = constraint(slice::from_ref(&buried), json!("required"), true)
+            .unwrap()
+            .unwrap();
+        assert_eq!(required["$defs"], json!({"A": string}));
+        let parameters = &required["items"]["anyOf"][0]["properties"]["parameters"];
+        assert_eq!(parameters["$defs"], json!({"A": string}));
+        let tools = request(&[buried], json!("auto")).unwrap().unwrap();
         assert_eq!(
-            request(&[nested], json!("required")).err(),
-            Some(Unsupported("tool_definition"))
+            tools.definitions()[0]["function"]["parameters"]["$defs"],
+            json!({"A": string})
         );
+    }
+
+    /// Schemas `check_schema` refuses go to the engine, as `tool_definition`;
+    /// those `hoist_json_schema_defs` rewrites lower, and one whose hoist only
+    /// Python can tell goes to the engine.
+    #[test]
+    fn tool_schemas_python_refuses_go_to_the_engine() {
+        let tools = |parameters: &Value| {
+            request(&[tool("f", parameters.clone())], json!("auto")).map(|tools| tools.is_some())
+        };
+        let string = json!({"type": "string"});
+        for parameters in [
+            json!({"type": "object", "properties": {"x": {"$ref": "#/$defs/S"}},
+                "$defs": {"S": string}}),
+            json!({"type": "object", "properties": {"x": {"$defs": {"S": string},
+                "$ref": "#/$defs/S"}}, "$defs": {}}),
+            json!({"type": "object", "properties": {"$defs": {"type": "object"}}}),
+            json!({"type": "object", "default": {"$defs": {"S": string}}}),
+            json!({"type": "object", "dependentRequired": {"x": ["y", "z"]}}),
+            json!({"type": "object", "const": {}, "x-order": 1}),
+            // Hoisted to the root by Python.
+            json!({"type": "object", "properties": {"x": {"$defs": {"A": string},
+                "$ref": "#/$defs/A"}}, "required": ["x"]}),
+            json!({"anyOf": [{"definitions": {"A": string}}, {"$ref": "#/definitions/A"}]}),
+            json!({"type": "object", "properties": {"x": {"$ref": "#/$defs/T"}},
+                "definitions": {"S": {"$defs": {"T": string}}}}),
+            // Left as is by Python, which hoists only what a reference reaches.
+            json!({"type": "object", "properties": {"x": {"$defs": {"A": string}}}}),
+        ] {
+            assert_eq!(tools(&parameters), Ok(true), "{parameters}");
+        }
+        for parameters in [
+            // `check_schema`: `dependentRequired` lists unique names, and
+            // `$vocabulary` is an object.
+            json!({"type": "object", "dependentRequired": {"x": ["y", "y"]}}),
+            json!({"type": "object", "$vocabulary": false}),
+            // A list index only Python's Unicode tables read.
+            json!({"anyOf": [string], "items": {"$ref": "#/anyOf/\u{0663}"}}),
+        ] {
+            assert_eq!(
+                tools(&parameters),
+                Err(Unsupported("tool_definition")),
+                "{parameters}"
+            );
+        }
     }
 }

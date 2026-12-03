@@ -19,6 +19,7 @@ use tokenizers::{AddedVocabulary, Tokenizer};
 use super::pydantic_dump::{continues_final_message, function_dump};
 use crate::py::pydantic_bool;
 use crate::py::python_json_compact;
+use crate::render::RenderError;
 use crate::render::reasoning::{EFFORT_TIERS, requested_effort, requested_thinking};
 
 /// The checkpoint tokenizer's image token; recipe's bundled tokenizer spells it `<｜image｜>`.
@@ -100,7 +101,7 @@ pub(crate) fn render(
     v41: bool,
     request: Value,
     defaults: &HashMap<String, Value>,
-) -> Result<(RenderedPrompt, Vec<String>), String> {
+) -> Result<(RenderedPrompt, Vec<String>), RenderError> {
     let thinking = thinking(&request, defaults);
     let (effort, budget) = effort(v41, &request, defaults)?;
     let task = task(&request)?;
@@ -400,7 +401,7 @@ fn parse_effort_budget(effort: &Value) -> Result<u32, String> {
 
 /// The handler's tool dumps: none when `tool_choice` is `"none"` or the request
 /// has no tools, only the chosen one for a named choice (`serving_chat.py`).
-fn handler_tools(request: &Value) -> Result<Option<Vec<Value>>, String> {
+fn handler_tools(request: &Value) -> Result<Option<Vec<Value>>, RenderError> {
     let Some(tools) = request["tools"]
         .as_array()
         .filter(|tools| !tools.is_empty())
@@ -431,7 +432,7 @@ fn handler_tools(request: &Value) -> Result<Option<Vec<Value>>, String> {
 }
 
 /// `Tool.model_dump()`, with the null fields `serving_deepseek_recipe` strips left out.
-fn tool_dump(tool: &Value) -> Result<Value, String> {
+fn tool_dump(tool: &Value) -> Result<Value, RenderError> {
     let mut function = function_dump(tool)?;
     function.retain(|_, value| !value.is_null());
     let mut dump = Map::new();

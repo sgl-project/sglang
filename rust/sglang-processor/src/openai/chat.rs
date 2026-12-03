@@ -514,11 +514,13 @@ pub fn lower_chat(
     {
         return Err(Unsupported("tool_grammar"));
     }
-    let tool_definitions = raw.get("tools").and_then(Value::as_array).cloned();
-    let tool_parsing = match (tool_call_parser, parses_tools, &tool_definitions) {
+    // The tool parser and its tags read the schemas `_validate_request`
+    // hoists; `render` hoists its own from `original`.
+    let tool_definitions = tools.as_ref().map(RequestTools::definitions);
+    let tool_parsing = match (tool_call_parser, parses_tools, tool_definitions) {
         (Some(parser), true, Some(definitions)) if deepseek.is_none() => {
             tool_detector(parser, definitions).ok_or(Unsupported("tool_parser"))?;
-            Some((parser.to_owned(), definitions.clone()))
+            Some((parser.to_owned(), definitions.to_vec()))
         }
         _ => None,
     };
@@ -604,7 +606,6 @@ pub fn lower_chat(
     let tool_call = match &tools {
         Some(tools) => tools.constraint(&ConstraintContext {
             tool_parser: tool_call_parser,
-            definitions: tool_definitions.as_deref().unwrap_or_default(),
             parallel_tool_calls: request.parallel_tool_calls,
             think_tokens: &think_tokens,
             kimi_k3_encoding: model.is_kimi_k3(),
@@ -712,7 +713,6 @@ fn schema_is_standard(schema: &Value) -> bool {
             set.len() == l.len() && allowed.is_none_or(|a| set.iter().all(|t| a.contains(t)))
         })
     };
-    let strings = |v: &Value| v.as_array().is_some_and(|l| l.iter().all(Value::is_string));
     map.iter().all(|(key, value)| match key.as_str() {
         "type" => match value {
             Value::String(t) => SCHEMA_TYPES.contains(&t.as_str()),
@@ -737,7 +737,9 @@ fn schema_is_standard(schema: &Value) -> bool {
         "minLength" | "maxLength" | "minItems" | "maxItems" | "minProperties" | "maxProperties"
         | "minContains" | "maxContains" => value.is_u64(),
         "uniqueItems" | "readOnly" | "writeOnly" | "deprecated" => value.is_boolean(),
-        "dependentRequired" => value.as_object().is_some_and(|m| m.values().all(strings)),
+        "dependentRequired" => value
+            .as_object()
+            .is_some_and(|m| m.values().all(|names| unique_strings(names, None))),
         // Python `re` and Rust `regex` accept different patterns; normalization
         // also walks the remaining keywords, which tool schemas rarely use.
         "pattern"
@@ -750,6 +752,9 @@ fn schema_is_standard(schema: &Value) -> bool {
         | "propertyNames"
         | "unevaluatedItems"
         | "unevaluatedProperties" => false,
+        // Metaschema keywords, which `check_schema` constrains and tool
+        // schemas have no use for.
+        "$vocabulary" | "$recursiveAnchor" | "$recursiveRef" => false,
         _ => true,
     })
 }
