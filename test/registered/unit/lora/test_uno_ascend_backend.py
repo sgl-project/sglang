@@ -11,13 +11,14 @@ from sglang.srt.speculative.uno_lora import (
     uno_lora_backend_for_device,
 )
 from sglang.test.ci.ci_register import register_cpu_ci, register_npu_ci
+from sglang.test.test_utils import CustomTestCase
 
 register_cpu_ci(est_time=8, suite="base-a-test-cpu")
 register_npu_ci(est_time=15, suite="extra-b-test-1-npu-a3")
 register_npu_ci(est_time=15, suite="nightly-test-1-npu-a3", nightly=True)
 
 
-class TestUnoAscendLoRA(unittest.TestCase):
+class TestUnoAscendLoRA(CustomTestCase):
     def setUp(self):
         self.backend = UnoAscendLoRABackend.__new__(UnoAscendLoRABackend)
         self.backend.device = torch.device("cpu")
@@ -208,6 +209,48 @@ class TestUnoAscendLoRA(unittest.TestCase):
             actual = self.backend.run_lora_b_sgemm(hidden, b, base_output=base.clone())
             torch.testing.assert_close(actual, expected)
             torch.testing.assert_close(actual[::8], base[::8], atol=0, rtol=0)
+
+    def test_lm_head_lora_preserves_padded_logits(self):
+        """An unpadded adapter updates only valid vocabulary columns."""
+        adapter = self.prepare(2, 1)
+        x = torch.arange(16, dtype=torch.float32).reshape(-1, 1)
+        a = torch.ones(2, 1, 1)
+        b = torch.zeros(2, 65, 1)
+        b[adapter] = 0.5
+        base = torch.arange(16 * 128, dtype=torch.float32).reshape(16, 128)
+        output = base.clone()
+        expected = base.clone()
+        expected[1:8, :65] += 8 * x[1:8]
+        expected[9:, :65] += 8 * x[9:]
+
+        actual = self.backend.run_lora_b_sgemm(
+            self.backend.run_lora_a_sgemm(x, a),
+            b,
+            output_offset_cpu=torch.tensor([0, 65], dtype=torch.int32),
+            base_output=output,
+        )
+        self.assertIs(actual, output)
+        torch.testing.assert_close(actual, expected, atol=0, rtol=0)
+
+    def test_routed_expert_targets_are_rejected_at_startup(self):
+        """Explicit UNO token segments carry no routed-expert metadata."""
+        from sglang.srt.layers.moe.fused_moe_triton.layer import FusedMoE
+
+        model = torch.nn.Module()
+        model.layers = torch.nn.ModuleList([torch.nn.Module()])
+        # Target validation runs on the module hierarchy before any adapter
+        # weights or MoE kernels are initialized.
+        experts = FusedMoE.__new__(FusedMoE)
+        torch.nn.Module.__init__(experts)
+        model.layers[0].experts = experts
+
+        self.backend.validate_lora_targets(model, {"qkv_proj"})
+        for targets in ({"gate_up_proj", "down_proj"}, {"experts"}):
+            with (
+                self.subTest(targets=targets),
+                self.assertRaisesRegex(ValueError, "routed-expert LoRA targets"),
+            ):
+                self.backend.validate_lora_targets(model, targets)
 
     def test_invalid_route_and_token_count_fail_before_matmul(self):
         with self.assertRaises(ValueError):

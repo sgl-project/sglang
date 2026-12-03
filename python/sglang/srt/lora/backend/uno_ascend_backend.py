@@ -31,6 +31,32 @@ class UnoAscendLoRABackend(AscendLoRABackend):
     supports_dp_attention = False
     skip_inactive_lora_batches = True
 
+    def validate_lora_targets(
+        self, base_model: torch.nn.Module, target_modules: set[str]
+    ) -> None:
+        from sglang.srt.layers.moe.fused_moe_triton.layer import FusedMoE
+        from sglang.srt.layers.utils import get_layer_id
+        from sglang.srt.models.inkling_common.dense_mlp import InklingBatchDenseMLP
+
+        # LoRAManager also wraps these modules implicitly for paired MLP targets.
+        targets_mlp = {"gate_up_proj", "down_proj"} <= target_modules
+        should_apply = getattr(base_model, "should_apply_lora", None)
+        for name, layer in base_model.named_modules():
+            if (
+                isinstance(layer, (FusedMoE, InklingBatchDenseMLP))
+                and get_layer_id(name) is not None
+                and (should_apply is None or should_apply(name))
+                and (
+                    targets_mlp
+                    or name.rsplit(".", 1)[-1] in target_modules
+                    or ".".join(name.rsplit(".", 2)[-2:]) in target_modules
+                )
+            ):
+                raise ValueError(
+                    "UNO on Ascend does not support routed-expert LoRA targets. "
+                    f"The adapter would wrap {name}; use dense LoRA targets."
+                )
+
     def prepare_lora_token_segments(
         self, *, segment_lens, weight_indices, lora_ranks, scalings
     ):
@@ -106,7 +132,13 @@ class UnoAscendLoRABackend(AscendLoRABackend):
             raise ValueError("Invalid UNO Ascend LoRA-B weight geometry.")
         if base_output is None:
             base_output = x.new_zeros((x.shape[0], weights.shape[1]))
-        if base_output.shape != (x.shape[0], weights.shape[1]):
+        # The base output can include extra columns, such as padded logits.
+        # The adapter only owns the columns covered by its output offsets.
+        if (
+            base_output.ndim != 2
+            or base_output.shape[0] != x.shape[0]
+            or base_output.shape[1] < offsets[-1]
+        ):
             raise ValueError("UNO Ascend LoRA output shape mismatch.")
         for i, (start, end) in enumerate(zip(offsets, offsets[1:])):
             hidden = x[:, i * route.rank : (i + 1) * route.rank].contiguous()
