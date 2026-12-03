@@ -74,6 +74,7 @@ class HarmonyContext(ConversationContext):
         # TODO
         self.num_prompt_tokens = 0
         self.num_cached_tokens = 0
+        self.num_cache_write_tokens = None
         self.num_output_tokens = 0
         self.num_reasoning_tokens = 0
         self.finish_reason = None
@@ -93,6 +94,8 @@ class HarmonyContext(ConversationContext):
                     self.num_prompt_tokens = meta_info["prompt_tokens"]
                 if "cached_tokens" in meta_info:
                     self.num_cached_tokens = meta_info["cached_tokens"]
+                if "cache_write_tokens" in meta_info:
+                    self.num_cache_write_tokens = meta_info["cache_write_tokens"]
                 if "completion_tokens" in meta_info:
                     self.num_output_tokens += meta_info["completion_tokens"]
                 self._record_finish_reason(meta_info)
@@ -221,6 +224,8 @@ class StreamingHarmonyContext(HarmonyContext):
                 self.num_prompt_tokens = meta_info["prompt_tokens"]
             if "cached_tokens" in meta_info:
                 self.num_cached_tokens = meta_info["cached_tokens"]
+            if "cache_write_tokens" in meta_info:
+                self.num_cache_write_tokens = meta_info["cache_write_tokens"]
             if completion_tokens is not None:
                 # completion_tokens is cumulative within one generation turn.
                 self.num_output_tokens = (

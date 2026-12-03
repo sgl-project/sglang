@@ -1,6 +1,7 @@
 import asyncio
 import sys
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 import orjson
@@ -650,6 +651,83 @@ class ResponseTemplateRequiredToolTestCase(CustomTestCase):
                         )
 
 
+class FullResponseUsageTestCase(CustomTestCase):
+    def test_prompt_usage_uses_chat_reporting_boundary_for_all_sources(self):
+        class AttributeOutput(dict):
+            prompt_token_ids = list(range(11))
+            outputs = [SimpleNamespace(token_ids=list(range(7)))]
+            num_cached_tokens = 3
+
+        for encoding, raw_prompt, stub, expected_prompt, cached, expected_cached in (
+            ("kimi_k3", 11, 3, 8, 3, 3),
+            ("kimi_k3", 11, 3, 8, 10, 8),
+            ("kimi_k3", 2, 3, 0, 2, 0),
+            ("kimi_k3", 11, 5, 6, 10, 6),
+            (None, 11, 3, 11, 10, 10),
+        ):
+            for source in ("meta", "dict_ids", "attribute_ids"):
+                with self.subTest(
+                    encoding=encoding, source=source, stub=stub, cached=cached
+                ):
+                    serving = make_serving()
+                    serving.chat_encoding_spec = encoding
+                    serving._uncounted_prompt_tokens = Mock(
+                        return_value=stub if encoding == "kimi_k3" else 0
+                    )
+                    serving.enable_prompt_tokens_details = True
+                    context = SimpleContext()
+                    if source == "meta":
+                        context.last_output = {
+                            "text": "done",
+                            "meta_info": {
+                                "prompt_tokens": raw_prompt,
+                                "completion_tokens": 7,
+                                "cached_tokens": cached,
+                                "reasoning_tokens": 2,
+                            },
+                        }
+                    elif source == "dict_ids":
+                        context.last_output = {
+                            "text": "done",
+                            "prompt_token_ids": list(range(raw_prompt)),
+                            "output_ids": list(range(7)),
+                            "num_cached_tokens": cached,
+                        }
+                    else:
+                        context.last_output = AttributeOutput(text="done")
+                        context.last_output.prompt_token_ids = list(range(raw_prompt))
+                        context.last_output.num_cached_tokens = cached
+                    request = ResponsesRequest(model="x", input="hi", store=False)
+                    metadata = RequestResponseMetadata(request_id=request.request_id)
+
+                    async def empty_generator():
+                        if False:
+                            yield
+
+                    response = asyncio.run(
+                        serving.responses_full_generator(
+                            request,
+                            {},
+                            empty_generator(),
+                            context,
+                            "x",
+                            serving.tokenizer_manager.tokenizer,
+                            metadata,
+                            require_reasoning=False,
+                        )
+                    )
+                    self.assertEqual(response.usage.prompt_tokens, expected_prompt)
+                    self.assertEqual(response.usage.completion_tokens, 7)
+                    self.assertEqual(
+                        response.usage.prompt_tokens_details.cached_tokens
+                        if response.usage.prompt_tokens_details
+                        else 0,
+                        expected_cached,
+                    )
+                    self.assertEqual(response.usage.total_tokens, expected_prompt + 7)
+                    self.assertEqual(metadata.final_usage_info, response.usage)
+
+
 class InputItemNormalizationTestCase(CustomTestCase):
     def test_function_call_output_keeps_media_parts(self):
         video = {"type": "video_url", "video_url": {"url": "https://x/clip.mp4"}}
@@ -922,6 +1000,7 @@ def response_serving():
             ServerArgs(
                 model_path="dummy",
                 enable_response_store=enabled,
+                enable_cache_report=True,
                 disaggregation_mode=mode,
             ),
             role="tokenizer",
@@ -1175,6 +1254,52 @@ def test_completion_preserves_cancelled_response(response_serving, stream):
         assert response.status == "completed"
     assert serving.response_store[request.request_id] is cancelled
     assert serving.msg_store[request.request_id] == ["original"]
+
+
+@pytest.mark.parametrize("stream", [False, True])
+def test_harmony_preserves_measured_cache_writes(response_serving, stream):
+    """Harmony usage must carry engine cache writes to the response wire."""
+    serving = response_serving(enabled=True, harmony=True)
+    serving.enable_prompt_tokens_details = True
+    serving.tokenizer_manager.model_config.hf_config.model_type = "gpt_oss"
+    serving.use_harmony = True
+    request = ResponsesRequest(model="x", input="hi", stream=stream)
+
+    async def generate(*args, **kwargs):
+        chunk = engine_chunk("ok", finish=True)
+        chunk["output_ids"] = get_encoding().render_conversation(
+            Conversation.from_messages(
+                [
+                    Message.from_role_and_content(Role.ASSISTANT, "ok").with_channel(
+                        "final"
+                    )
+                ]
+            )
+        )
+        chunk["meta_info"].update(
+            prompt_tokens=20,
+            cached_tokens=4,
+            cache_write_tokens=16,
+            completion_tokens=len(chunk["output_ids"]),
+        )
+        yield chunk
+
+    serving.tokenizer_manager.generate_request = generate
+
+    async def get_usage():
+        result = await serving.create_responses(request)
+        if stream:
+            payloads = event_payloads([event async for event in result])
+            return payloads[-1]["response"]["usage"]
+        return result.model_dump()["usage"]
+
+    usage = asyncio.run(get_usage())
+    assert usage["input_tokens"] == 20
+    assert usage["input_tokens_details"] == {
+        "cached_tokens": 4,
+        "cache_write_tokens": 16,
+        "cache_write_tokens_reported": True,
+    }
 
 
 def _harmony_turn_ids(message):
