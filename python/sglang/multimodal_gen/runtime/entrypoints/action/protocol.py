@@ -81,7 +81,10 @@ def _decode_b64_image(payload: dict[str, Any]) -> Image.Image:
         raise ValueError("image payload requires b64_json")
     if isinstance(data, str) and "," in data and data.startswith("data:"):
         data = data.split(",", 1)[1]
-    return Image.open(io.BytesIO(base64.b64decode(data))).convert("RGB")
+    try:
+        return Image.open(io.BytesIO(base64.b64decode(data))).convert("RGB")
+    except (OSError, TypeError, SyntaxError) as exc:
+        raise ValueError(f"invalid base64 image payload: {exc}") from exc
 
 
 def _decode_tensor_payload(payload: dict[str, Any]) -> Any:

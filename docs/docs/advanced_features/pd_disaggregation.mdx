@@ -42,9 +42,10 @@ removes overlap between chunked prefill and KV transfer. Compare both policies
 for your workload; this option is not a general throughput improvement.
 
 This initial implementation requires Mooncake (RDMA or `mooncake_tcp`), the Python
-bootstrap registry, attention TP/CP sizes of one, and a decode pipeline size of one;
-prefill may use pipeline parallelism. Attention DP
-is allowed when each DP rank has attention TP size one. Prefill automatically
+bootstrap registry, an attention CP size of one, and a decode pipeline size of one;
+prefill may use pipeline parallelism. Attention TP, attention DP, and decode context
+parallelism (`--dcp-size`) are supported; for MLA models, decode attention TP must be at
+least prefill attention TP. Prefill automatically
 resolves `--optimistic-prefill-attempts` from zero to one; configurations that
 disable optimistic prefill after model validation are rejected.
 Chunked prefill does not yield just because decode has not admitted the request.

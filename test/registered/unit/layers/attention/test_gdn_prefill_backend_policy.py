@@ -89,14 +89,17 @@ class TestFlashInferGDNPrefillBackendPolicy(CustomTestCase):
         backend = object.__new__(GDNAttnBackend)
         backend.device = "cpu"
         backend.mis_metadata = None
+        # Nine blocks for the long request, one for each short one.
+        long_len = 8 * gdn_backend.CAUSAL_CONV1D_FWD_BLOCK_M + 1
+        seq_lens = [long_len, 1, 0, 1, 1, 1, 1, 1]
         backend.forward_metadata = ForwardMetadata(
-            query_start_loc=torch.tensor([0, 65, 66, 66, 67, 68, 69, 70, 71]),
+            query_start_loc=torch.tensor([0] + seq_lens).cumsum(0),
             mamba_cache_indices=torch.arange(8),
         )
         batch = SimpleNamespace(
             forward_mode=ForwardMode.MIXED,
             tbo_parent_token_range=None,
-            extend_seq_lens_cpu=[65, 1, 0, 1, 1, 1, 1, 1],
+            extend_seq_lens_cpu=seq_lens,
         )
         with (
             patch.object(gdn_backend, "is_cuda", return_value=True),
