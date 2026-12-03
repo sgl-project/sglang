@@ -30,7 +30,7 @@ class MusaPythonStackTest(unittest.TestCase):
 
     def test_select_compatible_wheel_accepts_pure_python(self) -> None:
         supported = frozenset({Tag("py3", "none", "any")})
-        compatible = Path("torchada-0.1.112-py3-none-any.whl")
+        compatible = Path("torchada-0.1.115-py3-none-any.whl")
 
         selected = musa_python_stack.select_compatible_wheel(
             [compatible],
@@ -137,7 +137,7 @@ class MusaPythonStackTest(unittest.TestCase):
         versions = {
             "torch": "2.13.0.post1+musa5.2.0",
             "torch-musa": "2.13.0.post1+musa5.2.0",
-            "torchada": "0.1.112",
+            "torchada": "0.1.115",
             "triton": "3.2.0",
             "torchaudio": "2.11.0.post2+musa5.2.0",
             "torchvision": "0.28.0.post1+musa5.2.0",

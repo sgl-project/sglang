@@ -416,7 +416,7 @@ jobs:
       # whatever version the node happens to carry.
       - name: Install torchada
         run: |
-          "$PYTHON" -m pip install --no-deps --target "${RUNNER_TEMP}/torchada" "torchada==0.1.112"
+          "$PYTHON" -m pip install --no-deps --target "${RUNNER_TEMP}/torchada" "torchada==0.1.115"
           echo "PYTHONPATH=${RUNNER_TEMP}/torchada${PYTHONPATH:+:$PYTHONPATH}" >> "$GITHUB_ENV"
 
       - name: Build wheels

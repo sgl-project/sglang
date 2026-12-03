@@ -34,7 +34,7 @@ readonly MUSA_TRITON_VERSION="3.2.0"
 # MUSA stack required by dev_musa; constraints preserve the installed versions.
 readonly MUSA_TRITON_SHA256="9dbf79ce4437b34d3b9681436e7ed3d37c957b787b140384cb5b4cc2f60a7c3e"
 readonly MUSA_TRITON_INDEX_URL="https://dl.mthreads.com/repo/api/pypi/pypi/simple"
-readonly MUSA_TORCHADA_VERSION="0.1.112"
+readonly MUSA_TORCHADA_VERSION="0.1.115"
 readonly MUSA_TORCHADA_SHA256="3795ee0d021a024a9552673569370ea1ed803eaee9ff4846324371bc845f8524"
 readonly MUSA_TORCHADA_INDEX_URL="https://pypi.org/simple"
 readonly MUSA_PACKAGING_SPEC="packaging>=23.2"

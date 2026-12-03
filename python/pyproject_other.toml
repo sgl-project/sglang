@@ -214,7 +214,7 @@ srt_musa = [
   "torch==2.13.0.post1+musa5.2.0",
   "torch-c-dlpack-ext==0.1.5",
   "torch_musa==2.13.0.post1+musa5.2.0",
-  "torchada>=0.1.112",
+  "torchada>=0.1.115",
   # No torchaudio 2.13 release exists; this is the wheel paired with torch 2.13.
   "torchaudio==2.11.0.post2+musa5.2.0",
   "torchvision==0.28.0.post1+musa5.2.0",

@@ -32,37 +32,7 @@
 #ifndef CUDA_VERSION
 #define CUDA_VERSION 0
 #endif
-using CUcontext = MUcontext;
-using CUdevice = MUdevice;
-using CUdeviceptr = MUdeviceptr;
-using CUfunction = MUfunction;
-using CUmodule = MUmodule;
-using CUresult = MUresult;
-using CUstream = MUstream;
-using cudaLaunchAttribute = musaLaunchAttribute;
-using cudaLaunchConfig_t = musaLaunchConfig_t;
-#ifdef CUDA_SUCCESS
-#undef CUDA_SUCCESS
-#endif
-#define CUDA_SUCCESS MUSA_SUCCESS
-#define cuGetErrorName muGetErrorName
-#define cuGetErrorString muGetErrorString
-#define CUDA_ERROR_INVALID_VALUE MUSA_ERROR_INVALID_VALUE
-#define cudaDevAttrComputeCapabilityMajor musaDevAttrComputeCapabilityMajor
-#define cudaDevAttrComputeCapabilityMinor musaDevAttrComputeCapabilityMinor
-#define cudaDeviceGetAttribute musaDeviceGetAttribute
-#define cudaFuncAttributeMaxDynamicSharedMemorySize musaFuncAttributeMaxDynamicSharedMemorySize
-#define cudaFuncSetAttribute musaFuncSetAttribute
-#define cudaGetLastError musaGetLastError
-#define cudaLaunchAttributeClusterDimension musaLaunchAttributeClusterDimension
-#define cudaLaunchAttributeCooperative musaLaunchAttributeCooperative
-#define cudaLaunchAttributeProgrammaticStreamSerialization musaLaunchAttributeProgrammaticStreamSerialization
-#define cudaLaunchKernel musaLaunchKernel
-#define cudaLaunchKernelEx musaLaunchKernelEx
-#define cudaMemcpyAsync musaMemcpyAsync
-#define cudaMemcpyDeviceToHost musaMemcpyDeviceToHost
-#define cudaMemcpyHostToDevice musaMemcpyHostToDevice
-#define cudaStreamPerThread musaStreamPerThread
+#include <cuda.h>
 #else
 #include <cuda.h>
 #endif
