@@ -136,9 +136,9 @@ class TestSessionTokenShare(CustomTestCase):
         first.extend_image_inputs(
             MultimodalInputs(mm_items=[image], causal_media_prefix=True)
         )
-        original = first.media_prefix_identity
-        self.assertTrue(original.boundaries)
-        self.assertIsNone(first.cache_salt)
+        original_salt = first.cache_salt
+        self.assertTrue(original_salt.startswith("sglang-mm-v1:"))
+        self.assertFalse(first.media_prefix_identity.boundaries)
         self._decode_and_finish(first, [5])
 
         extra = MultimodalDataItem(modality=Modality.IMAGE, offsets=[(5, 5)])
@@ -147,12 +147,14 @@ class TestSessionTokenShare(CustomTestCase):
         second.extend_image_inputs(
             MultimodalInputs(mm_items=[extra], causal_media_prefix=True)
         )
-        self.assertEqual(second.media_prefix_identity.slice(0, 5), original.slice(0, 5))
-        self.assertNotEqual(second.media_prefix_identity.at(5), original.at(5))
-        self.assertEqual(first.media_prefix_identity, original)
+        self.assertTrue(second.cache_salt.startswith("sglang-mm-v1:"))
+        self.assertNotEqual(second.cache_salt, original_salt)
+        self.assertFalse(second.media_prefix_identity.boundaries)
+        self.assertEqual(first.cache_salt, original_salt)
         self.session.abort_req()
         third = self._create("third", [8])
-        self.assertEqual(third.media_prefix_identity, original)
+        self.assertEqual(third.cache_salt, original_salt)
+        self.assertFalse(third.media_prefix_identity.boundaries)
         self.assertEqual(len(third.multimodal_inputs.mm_items), 1)
 
     def test_normal_multi_turn_share_and_carry(self):
