@@ -609,6 +609,13 @@ class Envs:
     # DSpark opt-in: with SGLANG_SIMULATE_ACC_LEN set, temperature-only sampling requests
     # run the greedy draft/accept path and only the bonus token is temperature-sampled.
     SGLANG_SIMULATE_ACC_GREEDY = EnvBool(False)
+    # MiniMax NVFP4 verify index scorer; gfx950 only (measured on MI355X), other platforms
+    # keep the previous kernels.
+    # Default on: load each NVFP4 block scale once instead of per column.
+    SGLANG_VERIFY_SCORE_SCALE_ONCE = EnvBool(True)
+    # Default on: score with the Gluon warp-per-block kernel (block size 128, at most 16 rows
+    # per request, at most 64 requests; other shapes use Triton).
+    SGLANG_VERIFY_SCORE_GLUON = EnvBool(True)
     # DSpark opt-in: apply the simulated correct_len / bonus inside the folded verify epilogue
     # (CUDA/HIP graph) instead of falling back to the eager accept + commit path.
     SGLANG_DSPARK_SIMULATE_FOLD = EnvBool(False)

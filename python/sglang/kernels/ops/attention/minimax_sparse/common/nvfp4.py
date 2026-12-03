@@ -106,6 +106,7 @@ def nvfp4_load_even_odd(
     scale_row_off,
     row_mask,
     D: tl.constexpr,
+    SCALE_ONCE: tl.constexpr = False,
 ):
     """Load rows as their even and odd columns, two fp16 ``[N, D//2]`` tiles.
 
@@ -113,6 +114,11 @@ def nvfp4_load_even_odd(
     split needs no interleave; a dot over D is the sum of the even and odd dots.
     e2m1 times an E4M3 scale has at most 6 significant bits and stays in the fp16
     normal range, so the dequantized values are exact. gfx950 only.
+
+    ``SCALE_ONCE`` reads each block scale once as an ``[N, D//16]`` tile and
+    broadcasts it in registers (as ``nvfp4_load_rows`` does) instead of gathering
+    ``[N, D//2]`` scale bytes; the values are identical. Triton 3.8 lays the gather
+    out one byte per thread through LDS.
     """
     HALF: tl.constexpr = D // 2
     cols = tl.arange(0, HALF)
@@ -121,13 +127,24 @@ def nvfp4_load_even_odd(
         mask=row_mask[:, None],
         other=0,
     )
-    scale_bytes = tl.load(
-        scale_ptr + scale_row_off[:, None] + (cols // 8)[None, :],
-        mask=row_mask[:, None],
-        other=0,
-    )
+    if SCALE_ONCE:
+        N: tl.constexpr = payload_row_off.shape[0]
+        NBLK: tl.constexpr = D // 16
+        scale_bytes = tl.load(
+            scale_ptr + scale_row_off[:, None] + tl.arange(0, NBLK)[None, :],
+            mask=row_mask[:, None],
+            other=0,
+        )
+        scale = scale_bytes.to(tl.float8e4nv, bitcast=True).to(tl.float16)
+        scale = tl.reshape(tl.broadcast_to(scale[:, :, None], [N, NBLK, 8]), [N, HALF])
+    else:
+        scale_bytes = tl.load(
+            scale_ptr + scale_row_off[:, None] + (cols // 8)[None, :],
+            mask=row_mask[:, None],
+            other=0,
+        )
+        scale = scale_bytes.to(tl.float8e4nv, bitcast=True).to(tl.float16)
     even, odd = _fp4x2_to_f16(packed.to(tl.int32))
-    scale = scale_bytes.to(tl.float8e4nv, bitcast=True).to(tl.float16)
     return even * scale, odd * scale
 
 
