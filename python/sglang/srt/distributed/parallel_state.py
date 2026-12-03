@@ -1389,10 +1389,11 @@ class GroupCoordinator:
         return output
 
     def _all_gather_into_tensor(self, output: torch.Tensor, input: torch.Tensor):
-        # Aiter custom all-gather (ROCm). Set SGLANG_USE_AITER_AG=0 to disable.
-        # Aiter's should_custom_ag still owns shape/layout validation:
-        # 16B alignment, weak-contiguous, supported topology, and per-rank
-        # size <= max_size/(world*2).
+        # Custom all-gather (ROCm): AITER's, or carv2's on gfx1250 SPX TP2/TP4.
+        # Set SGLANG_USE_AITER_AG=0 to disable both.
+        # The communicator's should_custom_ag owns shape/layout validation
+        # (for AITER: 16B alignment, weak-contiguous, supported topology, and
+        # per-rank size <= max_size/(world*2)).
         # On a hit, writes directly into the caller's pre-allocated `output` via
         # all_gather_reg during CUDA-graph capture, and all_gather_unreg
         # under torch_memory_saver and other paths.
@@ -2873,20 +2874,34 @@ def initialize_model_parallel(
                 dcp_group_ranks.append(
                     tp_group[start : start + decode_context_parallel_size]
                 )
-        _DCP = init_model_parallel_group(
-            dcp_group_ranks,
-            get_world_group().local_rank,
-            backend,
-            # Current DCP paths use all-gather/reduce-scatter, all-to-all, or
-            # FP32 all-reduce. QuickAllReduce does not serve these collectives,
-            # but its communicator reserves a large workspace on every rank.
-            use_quick_allreduce=False,
-            use_message_queue_broadcaster=_use_message_queue_broadcaster(),
-            group_name="dcp",
-            recovered_rank=recovered_rank,
-            rank_offset=rank_offset,
-            max_world_size=max_world_size,
-        )
+        dcp_reuses_tp = False
+        if is_hip():
+            from sglang.srt.distributed.parallel_state_rocm import dcp_can_reuse_tp
+
+            dcp_reuses_tp = dcp_can_reuse_tp(
+                dcp_size=decode_context_parallel_size,
+                tp_size=tensor_model_parallel_size,
+                tp_group=_TP,
+                world_group=get_world_group(),
+                elastic_ep=get_exec().moe.elastic_ep_backend is not None,
+            )
+        if dcp_reuses_tp:
+            # Full-width DCP preserves TP rank order.
+            _DCP = _TP
+        else:
+            _DCP = init_model_parallel_group(
+                dcp_group_ranks,
+                get_world_group().local_rank,
+                backend,
+                # A quantized QR regime would round DCP's bf16 MHA-merge all-reduce,
+                # and the QR communicator reserves a large workspace on every rank.
+                use_quick_allreduce=False,
+                use_message_queue_broadcaster=_use_message_queue_broadcaster(),
+                group_name="dcp",
+                recovered_rank=recovered_rank,
+                rank_offset=rank_offset,
+                max_world_size=max_world_size,
+            )
         if _TP.rank_in_group == 0:
             logger.info(
                 f"DCP enabled, dcp_size={decode_context_parallel_size}, tp_size={tensor_model_parallel_size}"
@@ -3431,55 +3446,31 @@ def destroy_model_parallel():
         dwdp_mgr.cleanup()
         set_global_dwdp_manager(None)
 
-    global _SHARED_EXPERTS_TP
-    global _ATTN_TP
-    global _TP
-    if (
-        _SHARED_EXPERTS_TP is not None
-        and _SHARED_EXPERTS_TP is not _ATTN_TP
-        and _SHARED_EXPERTS_TP is not _TP
-    ):
-        _SHARED_EXPERTS_TP.destroy()
-    _SHARED_EXPERTS_TP = None
+    global _SHARED_EXPERTS_TP, _TP, _PP, _DCP, _MOE_EP, _MOE_TP, _MOE_DP
+    global _ATTN_CP, _ATTN_TP
+    _destroy_groups_once(
+        _SHARED_EXPERTS_TP,
+        _TP,
+        _PP,
+        _DCP,
+        _MOE_EP,
+        _MOE_TP,
+        _MOE_DP,
+        _ATTN_CP,
+        _ATTN_TP,
+    )
+    _SHARED_EXPERTS_TP = _TP = _PP = _DCP = None
+    _MOE_EP = _MOE_TP = _MOE_DP = _ATTN_CP = _ATTN_TP = None
 
-    if _TP:
-        _TP.destroy()
-    _TP = None
 
-    global _PP
-    if _PP:
-        _PP.destroy()
-    _PP = None
-
-    global _DCP
-    if _DCP:
-        _DCP.destroy()
-    _DCP = None
-
-    global _MOE_EP
-    if _MOE_EP:
-        _MOE_EP.destroy()
-    _MOE_EP = None
-
-    global _MOE_TP
-    if _MOE_TP:
-        _MOE_TP.destroy()
-    _MOE_TP = None
-
-    global _ATTN_CP
-    global _MOE_DP
-    # Destroy _MOE_DP before _ATTN_CP since it may alias _ATTN_CP.
-    # Only destroy if not aliasing another group.
-    if _MOE_DP and _MOE_DP is not _ATTN_CP and _MOE_DP is not _TP:
-        _MOE_DP.destroy()
-    _MOE_DP = None
-    if _ATTN_CP:
-        _ATTN_CP.destroy()
-    _ATTN_CP = None
-
-    if _ATTN_TP:
-        _ATTN_TP.destroy()
-    _ATTN_TP = None
+def _destroy_groups_once(*groups: Optional[GroupCoordinator]) -> None:
+    # Several groups (_DCP, _ATTN_CP, _ATTN_TP, _MOE_*) may alias _TP or each other.
+    destroyed: set[int] = set()
+    for group in groups:
+        if group is None or id(group) in destroyed:
+            continue
+        destroyed.add(id(group))
+        group.destroy()
 
 
 def destroy_distributed_environment():

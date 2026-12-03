@@ -35,6 +35,7 @@ import torch
 logger = logging.getLogger(__name__)
 
 from sglang.srt.layers.cp.base import get_cp_strategy, is_cp_sharded_padded
+from sglang.srt.managers.mm_cache_proof import is_mm_page_proof_namespace
 from sglang.srt.mem_cache.base_prefix_cache import (
     BasePrefixCache,
     DecLockRefParams,
@@ -106,6 +107,8 @@ class RadixKey:
         is_bigram: bool = False,
         limit: Optional[int] = None,
     ) -> RadixKey:
+        if is_mm_page_proof_namespace(req.cache_salt):
+            token_ids = req.cache_key_token_ids(token_ids)
         # Avoid keyword dispatch on the request-key hot path.
         return cls(
             token_ids,
