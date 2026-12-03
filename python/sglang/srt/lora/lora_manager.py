@@ -1044,6 +1044,10 @@ class LoRAManager:
         """Wrap any module (standard or MoE) with LoRA support."""
         lora_module = get_lora_layer(module, self.lora_backend, **kwargs)
         replace_submodule(self.base_model, module_name, lora_module)
+        # LoRA kernels need the unquantized input: stop norms from pre-quantizing it.
+        for m in self.base_model.modules():
+            if getattr(m, "_quant_linear", None) is module:
+                m.fuse_input_quant(None)
         return lora_module
 
     def init_lora_modules(self):
