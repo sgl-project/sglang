@@ -107,13 +107,14 @@ def _split_payload(payload: str, tools: Sequence[Tool]) -> tuple[str, str, Any]:
     3. Name + JSON: ``func{...}``
     """
     payload = payload.strip()
-    param_pos = payload.find(PARAM_KEY_START_TOKEN)
-    if param_pos != -1:
-        return payload[:param_pos].strip(), payload[param_pos:], None
-
-    # Pure JSON: extract tool name from the "name" field.
-    if payload.startswith("{"):
+    brace_pos = payload.find("{")
+    if brace_pos == 0:
         return "", "", _deserialize(payload)
+
+    # A <param_key> after the opening JSON brace can be part of a string.
+    param_pos = payload.find(PARAM_KEY_START_TOKEN)
+    if param_pos != -1 and (brace_pos == -1 or param_pos < brace_pos):
+        return payload[:param_pos].strip(), payload[param_pos:], None
 
     for tool_name in _iter_tool_names(tools):
         if payload == tool_name:
@@ -124,7 +125,6 @@ def _split_payload(payload: str, tools: Sequence[Tool]) -> tuple[str, str, Any]:
                 return tool_name, "", _deserialize(rest)
 
     # Name + JSON for tools not declared in `tools` (forwarded as-is).
-    brace_pos = payload.find("{")
     if brace_pos > 0:
         candidate_name = payload[:brace_pos].strip()
         parsed = _deserialize(payload[brace_pos:])
