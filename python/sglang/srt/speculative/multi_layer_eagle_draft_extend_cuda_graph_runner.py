@@ -128,7 +128,7 @@ class MultiLayerEagleDraftExtendInputBuffers(ForwardInputBuffers):
     # of draft_probs selects the in-graph proposal branch in _run_step_body).
     temperatures: Optional[torch.Tensor]
     draft_probs: Optional[torch.Tensor]
-    sampling_seed: Optional[torch.Tensor]
+    sampling_seeds: Optional[torch.Tensor]
     # Only with the fused proposal (the worker's use_fused_draft_sample), else None.
     top_ks: Optional[torch.Tensor]
 
@@ -399,9 +399,9 @@ class MultiLayerEagleDraftExtendCudaGraphRunner(DecodeCudaGraphRunner):
         ret.topk_p, ret.topk_index = fast_sample(
             probs,
             num_samples=1,
-            sampling_seed=(
-                buffers.sampling_seed[:bs]
-                if buffers.sampling_seed is not None
+            sampling_seeds=(
+                buffers.sampling_seeds[:bs]
+                if buffers.sampling_seeds is not None
                 else None
             ),
             positions=buffers.seq_lens[:bs],
@@ -707,7 +707,7 @@ class MultiLayerEagleMultiStepDraftExtendCudaGraphRunner:
                     (max_bs, self.speculative_num_steps, vocab_size),
                     dtype=torch.float,
                 )
-                sampling_seed = (
+                sampling_seeds = (
                     torch.zeros((max_bs,), dtype=torch.int64)
                     if get_exec().deterministic.enable_deterministic_inference
                     else None
@@ -720,7 +720,7 @@ class MultiLayerEagleMultiStepDraftExtendCudaGraphRunner:
             else:
                 temperatures = None
                 draft_probs = None
-                sampling_seed = None
+                sampling_seeds = None
                 top_ks = None
 
             if self.require_gathered_buffer:
@@ -765,7 +765,7 @@ class MultiLayerEagleMultiStepDraftExtendCudaGraphRunner:
             global_num_tokens_for_logprob_gpu=global_num_tokens_for_logprob_gpu,
             temperatures=temperatures,
             draft_probs=draft_probs,
-            sampling_seed=sampling_seed,
+            sampling_seeds=sampling_seeds,
             top_ks=top_ks,
         )
 
@@ -896,9 +896,9 @@ class MultiLayerEagleMultiStepDraftExtendCudaGraphRunner:
             self.seq_len_fill_value,
         )
 
-        if buffers.sampling_seed is not None:
-            buffers.sampling_seed[:raw_bs].copy_(
-                forward_batch.sampling_info.sampling_seed[:raw_bs]
+        if buffers.sampling_seeds is not None:
+            buffers.sampling_seeds[:raw_bs].copy_(
+                forward_batch.sampling_info.sampling_seeds[:raw_bs]
             )
         if buffers.top_ks is not None:
             buffers.top_ks[:raw_bs].copy_(forward_batch.sampling_info.top_ks[:raw_bs])
