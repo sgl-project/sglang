@@ -7,9 +7,11 @@ backend and fall back cleanly when unavailable.
 
 from __future__ import annotations
 
-from functools import lru_cache
-
 import torch
+
+from sglang.multimodal_gen.runtime.utils.logging_utils import init_logger
+
+logger = init_logger(__name__)
 
 try:
     import triton
@@ -23,16 +25,37 @@ except ImportError:  # pragma: no cover - non-Triton environments
     _triton_driver = None
     _HAS_TRITON = False
 
+# Only cache positive vector-core counts; transient driver failures must not
+# permanently disable Triton kernels for the process lifetime.
+_VECTORCORE_CACHE: dict[int, int] = {}
 
-@lru_cache(maxsize=8)
+
 def _get_num_vectorcores(device_index: int) -> int:
+    cached = _VECTORCORE_CACHE.get(device_index)
+    if cached is not None:
+        return cached
     if not _HAS_TRITON or _triton_driver is None:
         return 0
     try:
         props = _triton_driver.active.utils.get_device_properties(device_index)
-        return max(0, int(props.get("num_vectorcore", 0)))
-    except Exception:
+        num_cores = max(0, int(props.get("num_vectorcore", 0)))
+    except Exception as exc:
+        logger.warning_once(
+            "Failed to query Triton-Ascend vector cores on NPU %d (%s); "
+            "falling back to non-Triton ops.",
+            device_index,
+            exc,
+        )
         return 0
+    if num_cores > 0:
+        _VECTORCORE_CACHE[device_index] = num_cores
+    else:
+        logger.warning_once(
+            "Triton-Ascend reported 0 vector cores on NPU %d; "
+            "falling back to non-Triton ops.",
+            device_index,
+        )
+    return num_cores
 
 
 def _require_num_vectorcores(device: torch.device) -> int:
@@ -47,9 +70,15 @@ def _require_num_vectorcores(device: torch.device) -> int:
 
 def can_use_npu_triton(device: torch.device | None = None) -> bool:
     """Return True when Triton-Ascend can launch vector kernels on ``device``."""
-    if not _HAS_TRITON or not (hasattr(torch, "npu") and torch.npu.is_available()):
+    if not (hasattr(torch, "npu") and torch.npu.is_available()):
         return False
     if device is not None and device.type != "npu":
+        return False
+    if not _HAS_TRITON:
+        logger.warning_once(
+            "Triton-Ascend is not installed; falling back to PyTorch/torch_npu "
+            "ops for MiniMax-H3 fused kernels."
+        )
         return False
     idx = (
         device.index

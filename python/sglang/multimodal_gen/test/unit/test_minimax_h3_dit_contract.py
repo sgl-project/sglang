@@ -1641,10 +1641,9 @@ def test_npu_adaln_runs_and_modulation_parity():
         torch.testing.assert_close(x_preserved, x, rtol=0, atol=0)
 
 
-def test_npu_cross_block_add_rms_norm_and_qkv_pack_parity():
+def test_npu_qkv_pack_and_no_add_rms_norm_fallback(monkeypatch):
     if not (hasattr(torch, "npu") and torch.npu.is_available()):
         pytest.skip("requires Ascend NPU")
-    import torch_npu
 
     device = torch.device("npu")
     torch.manual_seed(11)
@@ -1668,19 +1667,28 @@ def test_npu_cross_block_add_rms_norm_and_qkv_pack_parity():
     )
     torch.testing.assert_close(fast_pack, ref_pack, rtol=0, atol=0)
 
-    # Verify cross-block fused npu_add_rms_norm parity against unfused add + rms_norm
-    res = torch.randn(s_loc, 256, device=device, dtype=torch.bfloat16)
-    mlp_out = torch.randn(s_loc, 256, device=device, dtype=torch.bfloat16)
-    w = torch.ones(256, device=device, dtype=torch.bfloat16)
-    eps = 1e-6
+    # Without Triton, the NPU gated-residual + norm2 predicate must return False
+    # so execution stays on the unfused BF16 path (never CANN add_rms_norm).
+    from sglang.kernels.ops.diffusion import MINIMAX_H3_NORM_MODULATE
+    from sglang.multimodal_gen.runtime.layers.layernorm import RMSNorm
+    from sglang.multimodal_gen.runtime.models.dits import minimax_h3 as h3_mod
+
+    monkeypatch.setattr(
+        h3_mod,
+        "can_use_npu_triton_indexed_gate_rms_norm_scale_shift",
+        lambda *args, **kwargs: False,
+    )
+    block = h3_mod.MiniMaxH3DiTBlock.__new__(h3_mod.MiniMaxH3DiTBlock)
+    torch.nn.Module.__init__(block)
+    block.preserve_input_for_cache_dit = False
+    block.mlp = SimpleNamespace(fc1=torch.nn.Linear(256, 256))
+    block.norm2 = RMSNorm(256, eps=1e-6).to(device=device, dtype=torch.bfloat16)
+    MINIMAX_H3_NORM_MODULATE.mark(block)
+    setattr(block, MINIMAX_H3_NORM_MODULATE.enabled_attr, True)
+    x = torch.randn(s_loc, 256, device=device, dtype=torch.bfloat16)
+    mod = torch.randn(3, 256, device=device, dtype=torch.bfloat16)
     with torch.inference_mode():
-        fused_norm, _, fused_res = torch_npu.npu_add_rms_norm(
-            res.clone(), mlp_out, w, eps
-        )
-        ref_res = res + mlp_out
-        ref_norm, _ = torch_npu.npu_rms_norm(ref_res, w, eps)
-        torch.testing.assert_close(fused_res, ref_res, rtol=0, atol=0)
-        torch.testing.assert_close(fused_norm, ref_norm, rtol=1e-2, atol=1e-2)
+        assert not block._uses_npu_fused_gate_norm2(x, x, mod, mod, mod)
 
 
 def test_npu_triton_fused_kernels_parity():
@@ -1740,44 +1748,56 @@ def test_npu_triton_fused_kernels_parity():
                 torch.testing.assert_close(got_post, ref_post, rtol=0, atol=0)
 
         # 2. RMSNorm + indexed scale/shift & IndexedGate + RMSNorm + scale/shift
+        # Validate against BOTH the original eager BF16 rounding chain
+        # (RMSNorm -> BF16 -> *(1+scale) -> BF16 -> +shift -> BF16) and the
+        # two-step gated residual -> fused norm/mod path (matching CUDA #50391).
+        from sglang.multimodal_gen.runtime.layers.layernorm import RMSNorm
+
         rows, hidden = 128, 5376
         res = torch.randn(rows, hidden, device=device, dtype=torch.bfloat16)
         branch = torch.randn(rows, hidden, device=device, dtype=torch.bfloat16)
         gate = torch.randn(3, hidden, device=device, dtype=torch.bfloat16) * 0.1
-        weight = torch.randn(hidden, device=device, dtype=torch.bfloat16)
+        weight = (1.0 + 0.1 * torch.randn(hidden, device=device)).to(torch.bfloat16)
         shift = torch.randn(3, hidden, device=device, dtype=torch.bfloat16) * 0.1
         scale = torch.randn(3, hidden, device=device, dtype=torch.bfloat16) * 0.1
         indices = torch.zeros(rows, device=device, dtype=torch.long)
         indices[:16] = 1
         indices[16:32] = 2
 
+        eager_norm = RMSNorm(hidden, eps=1e-5).to(device=device, dtype=torch.bfloat16)
+        eager_norm.weight.copy_(weight)
+
+        def _eager_bf16_norm_mod(x_in: torch.Tensor) -> torch.Tensor:
+            normed_bf16 = eager_norm(x_in)
+            scale_p1_bf16 = (1.0 + scale.index_select(0, indices)).to(torch.bfloat16)
+            scaled_bf16 = (normed_bf16 * scale_p1_bf16).to(torch.bfloat16)
+            return (scaled_bf16 + shift.index_select(0, indices)).to(torch.bfloat16)
+
         got_norm = npu_triton_rms_norm_indexed_scale_shift(
             res, weight, shift, scale, indices, 1e-5
         )
-        ref_norm = (
-            res.float()
-            * torch.rsqrt(res.float().pow(2).mean(-1, keepdim=True) + 1e-5)
-            * weight.float()
-            * (1.0 + scale.float()[indices])
-            + shift.float()[indices]
-        ).to(torch.bfloat16)
-        torch.testing.assert_close(got_norm, ref_norm, rtol=2e-2, atol=2e-2)
+        ref_norm_eager = _eager_bf16_norm_mod(res)
+        torch.testing.assert_close(
+            got_norm.float(), ref_norm_eager.float(), rtol=2**-6, atol=2**-6
+        )
 
         got_res, got_mod = npu_triton_indexed_gate_rms_norm_scale_shift(
             res.clone(), branch, gate, weight, shift, scale, indices, 1e-5
         )
-        ref_res_f = res.float() + gate.float()[indices] * branch.float()
-        ref_mod = (
-            ref_res_f
-            * torch.rsqrt(ref_res_f.pow(2).mean(-1, keepdim=True) + 1e-5)
-            * weight.float()
-            * (1.0 + scale.float()[indices])
-            + shift.float()[indices]
-        ).to(torch.bfloat16)
-        torch.testing.assert_close(
-            got_res, ref_res_f.to(torch.bfloat16), rtol=2e-2, atol=2e-2
+        # Residual update must match unfused BF16 rounding bit-for-bit, and
+        # the fused output must match two-step gate -> norm/mod bitwise and
+        # stay within 2**-6 of the eager BF16 operation chain.
+        ref_gated = (gate.index_select(0, indices) * branch).to(torch.bfloat16)
+        ref_res_bf16 = (res + ref_gated).to(torch.bfloat16)
+        ref_two_step = npu_triton_rms_norm_indexed_scale_shift(
+            ref_res_bf16, weight, shift, scale, indices, 1e-5
         )
-        torch.testing.assert_close(got_mod, ref_mod, rtol=2e-2, atol=2e-2)
+        ref_mod_eager = _eager_bf16_norm_mod(ref_res_bf16)
+        torch.testing.assert_close(got_res, ref_res_bf16, rtol=0, atol=0)
+        torch.testing.assert_close(got_mod, ref_two_step, rtol=0, atol=0)
+        torch.testing.assert_close(
+            got_mod.float(), ref_mod_eager.float(), rtol=2**-6, atol=2**-6
+        )
 
         # Verify non-contiguous residual slice with inplace_residual=True preserves
         # surrounding columns using stride_res_out_row.
@@ -1798,10 +1818,8 @@ def test_npu_triton_fused_kernels_parity():
         )
         assert got_strided_res.data_ptr() == strided_res.data_ptr()
         torch.testing.assert_close(wide_buf[:, hidden:], canary, rtol=0, atol=0)
-        torch.testing.assert_close(
-            got_strided_res, ref_res_f.to(torch.bfloat16), rtol=2e-2, atol=2e-2
-        )
-        torch.testing.assert_close(got_strided_mod, ref_mod, rtol=2e-2, atol=2e-2)
+        torch.testing.assert_close(got_strided_res, ref_res_bf16, rtol=0, atol=0)
+        torch.testing.assert_close(got_strided_mod, ref_two_step, rtol=0, atol=0)
 
         # 3. Split QKV + Q/K RMSNorm + partial NeoX RoPE + Ulysses pack
         t, nh, ws, groups = 64, 24, 2, 2
@@ -1846,6 +1864,52 @@ def test_npu_triton_fused_kernels_parity():
             .contiguous()
         )
         torch.testing.assert_close(got_pack, ref_pack, rtol=2e-2, atol=2e-2)
+
+
+def test_npu_triton_vectorcore_query_does_not_cache_failure_and_warns(monkeypatch):
+    from sglang.multimodal_gen.runtime.layers.attention.backends import (
+        laser_attn_triton,
+    )
+
+    warnings: list[tuple] = []
+    monkeypatch.setattr(
+        laser_attn_triton.logger,
+        "warning_once",
+        lambda *args, **kwargs: warnings.append(args),
+    )
+    monkeypatch.setattr(laser_attn_triton, "_VECTORCORE_CACHE", {})
+
+    # Missing Triton on an available NPU warns instead of silently falling back.
+    monkeypatch.setattr(laser_attn_triton, "_HAS_TRITON", False)
+    fake_npu = SimpleNamespace(is_available=lambda: True, current_device=lambda: 0)
+    monkeypatch.setattr(torch, "npu", fake_npu, raising=False)
+    assert not laser_attn_triton.can_use_npu_triton(
+        SimpleNamespace(type="npu", index=0)
+    )
+    assert len(warnings) == 1
+
+    # A transient driver failure must not cache 0 permanently.
+    calls = {"n": 0}
+
+    def flaky_props(idx: int):
+        calls["n"] += 1
+        if calls["n"] == 1:
+            raise RuntimeError("driver not ready")
+        return {"num_vectorcore": 48}
+
+    fake_driver = SimpleNamespace(
+        active=SimpleNamespace(utils=SimpleNamespace(get_device_properties=flaky_props))
+    )
+    monkeypatch.setattr(laser_attn_triton, "_HAS_TRITON", True)
+    monkeypatch.setattr(laser_attn_triton, "_triton_driver", fake_driver)
+    assert laser_attn_triton._get_num_vectorcores(0) == 0
+    assert 0 not in laser_attn_triton._VECTORCORE_CACHE
+    assert len(warnings) == 2
+    assert laser_attn_triton._get_num_vectorcores(0) == 48
+    assert laser_attn_triton._VECTORCORE_CACHE[0] == 48
+    # Subsequent queries hit the cache without re-invoking the driver.
+    assert laser_attn_triton._get_num_vectorcores(0) == 48
+    assert calls["n"] == 2
 
 
 def test_npu_usp_prepacked_qkv_rejects_non_npu(monkeypatch):

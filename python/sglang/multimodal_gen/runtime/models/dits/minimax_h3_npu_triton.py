@@ -84,12 +84,17 @@ if _HAS_TRITON:
             r = tl.load(res_ptr + row_id * stride_res_row + lane).to(tl.float32)
             b = tl.load(branch_ptr + row_id * stride_branch_row + lane).to(tl.float32)
             g = tl.load(gate_ptr + idx * stride_gate_row + lane).to(tl.float32)
-            updated = r + g * b
+            # Match CUDA #50391 and unfused BF16 residual rounding: round
+            # gate * branch and the residual sum to BF16 before RMSNorm so
+            # norm statistics use the exact stored BF16 residual.
+            gated = (g * b).to(tl.bfloat16).to(tl.float32)
+            updated_bf16 = (r + gated).to(tl.bfloat16)
             tl.store(
                 res_out_ptr + row_id * stride_res_out_row + lane,
-                updated.to(tl.bfloat16),
+                updated_bf16,
             )
 
+            updated = updated_bf16.to(tl.float32)
             mean_sq = tl.sum(updated * updated, axis=0) / HIDDEN_SIZE
             normed = updated * tl.rsqrt(mean_sq + EPS) * w
             sc = tl.load(scale_ptr + idx * stride_scale_row + lane).to(tl.float32)

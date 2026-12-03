@@ -26,6 +26,7 @@ from sglang.multimodal_gen.runtime.models.vaes.minimax_h3_video_vae.klvae import
     get_tile_parallel_state,
     tile_owners,
 )
+from sglang.multimodal_gen.runtime.platforms import current_platform
 
 
 class MiniMaxH3VideoVAE(AutoencoderKLLegacy, LayerwiseOffloadableModuleMixin):
@@ -126,9 +127,15 @@ class MiniMaxH3ImageVAE(MiniMaxH3VideoVAE):
         # Reuse native overlapping-tile assembly and batched ViT attention.
         # Bound activation memory as the image canvas grows. Exact requests and
         # non-NPU encoding retain their original scheduling and numerical path.
-        if self._sgl_gate.enabled and not self.training and tile_indices:
-            device_type = tiles[0].device.type
-            if forward_fn == self.decode and device_type in ("cuda", "npu"):
+        if (
+            self._sgl_gate.enabled
+            and not self.training
+            and tile_indices
+            and current_platform.tensor_on_device(tiles[0])
+        ):
+            if forward_fn == self.decode and (
+                current_platform.is_cuda_alike() or current_platform.is_npu()
+            ):
                 tile_rank, tile_world_size = get_tile_parallel_state()
                 parallel_decode = (
                     self.use_parallel_decode
@@ -148,7 +155,7 @@ class MiniMaxH3ImageVAE(MiniMaxH3VideoVAE):
                 if parallel_decode:
                     return self._all_gather_tiled_results(outputs, owners)
                 return outputs
-            if forward_fn == self.encode and device_type == "npu":
+            if forward_fn == self.encode and current_platform.is_npu():
                 # VisualEncodingStage runs on the owner rank only, so never issue
                 # collectives here; batch up to 16 encoder tiles per NPU forward to
                 # amortize Conv2d/GroupNorm launch and cache-hash overhead.
