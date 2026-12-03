@@ -71,7 +71,8 @@ def _load_fa3_kernels():
 
 def _load_fa3_kernel_from_sgl_fa3():
     if is_musa():
-        from flash_attn_interface import (
+        import torchada  # noqa: F401
+        from sgl_kernel.flash_attn import (
             flash_attn_varlen_func,
             flash_attn_with_kvcache,
         )
@@ -401,11 +402,7 @@ def flash_attn_varlen_func(
         "sinks": sinks,
         "out": out,
     }
-    if is_musa():
-        if only_qv:
-            raise NotImplementedError("MUSA FlashAttention v3 does not support only_qv")
-    else:
-        kwargs["only_qv"] = only_qv
+    kwargs["only_qv"] = only_qv
 
     return _call_fa3_kernel(
         _load_fa3_kernels()["flash_attn_varlen_func"],
