@@ -8,6 +8,7 @@ import torch
 from sglang.srt.distributed.device_communicators import custom_all_reduce_utils
 from sglang.srt.utils import cuda_vmm_utils
 from sglang.test.ci.ci_register import register_cpu_ci
+from sglang.test.test_utils import CustomTestCase
 
 register_cpu_ci(est_time=3, suite="base-a-test-cpu")
 
@@ -15,7 +16,7 @@ GPU_2 = "GPU-22222222-2222-2222-2222-222222222222"
 GPU_7 = "GPU-77777777-7777-7777-7777-777777777777"
 
 
-class TestP2pCacheFilename(unittest.TestCase):
+class TestP2pCacheFilename(CustomTestCase):
     def test_tp8_uuid_mask_has_short_and_order_sensitive_filename(self):
         uuids = [f"GPU-00000000-0000-0000-0000-{i:012x}" for i in range(8)]
         mask = ",".join(uuids)
@@ -38,8 +39,22 @@ class TestP2pCacheFilename(unittest.TestCase):
         filename = custom_all_reduce_utils._gpu_p2p_cache_filename(mask)
         self.assertLessEqual(len(os.fsencode(filename)), 255)
 
+    def test_hashed_cache_filename_is_scoped_by_hostname(self):
+        mask = "GPU-a,GPU-b"
+        with patch.object(
+            custom_all_reduce_utils.socket, "gethostname", return_value="node-a"
+        ):
+            name_a = custom_all_reduce_utils._gpu_p2p_cache_filename(mask)
+            name_a_repeat = custom_all_reduce_utils._gpu_p2p_cache_filename(mask)
+        with patch.object(
+            custom_all_reduce_utils.socket, "gethostname", return_value="node-b"
+        ):
+            name_b = custom_all_reduce_utils._gpu_p2p_cache_filename(mask)
+        self.assertEqual(name_a, name_a_repeat)
+        self.assertNotEqual(name_a, name_b)
 
-class TestCudaVisibleDevices(unittest.TestCase):
+
+class TestCudaVisibleDevices(CustomTestCase):
     def setUp(self):
         uuids = [f"GPU-00000000-0000-0000-0000-{i:012x}" for i in range(8)]
         uuids[2], uuids[7] = GPU_2, GPU_7
@@ -158,6 +173,56 @@ class TestCudaVisibleDevices(unittest.TestCase):
             is_full_nvlink.assert_not_called()
         self.assertEqual(len(warnings.output), 1)
         self.assertIn("cuda:1: NVML UUID lookup failed", warnings.output[0])
+
+    def test_nvlink_query_failure_is_shared_by_all_ranks(self):
+        os.environ["CUDA_VISIBLE_DEVICES"] = f"{GPU_7},{GPU_2}"
+        group = object()
+        with (
+            patch.object(custom_all_reduce_utils, "dist") as dist,
+            patch.object(
+                custom_all_reduce_utils,
+                "in_the_same_node_as",
+                return_value=[True, True],
+            ),
+            patch.object(
+                custom_all_reduce_utils,
+                "is_full_nvlink",
+                side_effect=[True, RuntimeError("NVML link query failed")],
+            ) as is_full_nvlink,
+            patch.object(custom_all_reduce_utils, "can_p2p") as can_p2p,
+            self.assertLogs(
+                custom_all_reduce_utils.logger, level="WARNING"
+            ) as warnings,
+        ):
+            dist.get_backend.return_value = "gloo"
+            dist.get_world_size.return_value = 2
+            for rank, local_nvlink in enumerate((1, -1)):
+                with self.subTest(rank=rank):
+                    dist.get_rank.return_value = rank
+                    calls = {"n": 0}
+
+                    def all_gather(outputs, value, *, group):
+                        calls["n"] += 1
+                        if calls["n"] == 1:
+                            outputs[0].fill_(7)
+                            outputs[1].fill_(2)
+                        else:
+                            self.assertEqual(int(value), local_nvlink)
+                            outputs[0].fill_(1)
+                            outputs[1].fill_(-1)
+
+                    dist.all_gather.side_effect = all_gather
+                    with self.assertRaisesRegex(
+                        RuntimeError, "NVLink topology on all ranks"
+                    ):
+                        custom_all_reduce_utils.can_use_custom_all_reduce_with_nvlink(
+                            group, torch.device("cuda", rank), [2], "CustomAllreduce"
+                        )
+            self.assertEqual(is_full_nvlink.call_count, 2)
+            self.assertEqual(dist.all_gather.call_count, 4)
+            can_p2p.assert_not_called()
+        self.assertEqual(len(warnings.output), 1)
+        self.assertIn("cuda:1: NVML link query failed", warnings.output[0])
 
     def test_fabric_clique_uses_physical_index(self):
         class FabricInfo(ctypes.Structure):

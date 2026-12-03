@@ -255,9 +255,11 @@ def _gpu_p2p_cache_filename(visible_devices: str) -> str:
     # Keep existing cache names for ordinal masks that fit in one path component.
     if re.fullmatch(r"[0-9,]*", visible_devices) and len(filename) <= 255:
         return filename
-    # The probe subprocess inherits this exact mask. Hash it without another
-    # NVML lookup so cache readers can compute the key independently.
-    digest = sha256(os.fsencode(visible_devices)).hexdigest()[:16]
+    # The probe subprocess inherits this exact mask. Include the hostname so
+    # identical short UUID prefixes on different nodes cannot collide in a
+    # shared cache directory, without requiring another NVML lookup.
+    key = f"{socket.gethostname()}\0{visible_devices}"
+    digest = sha256(os.fsencode(key)).hexdigest()[:16]
     return f"{prefix}sha256-{digest}.json"
 
 
@@ -538,7 +540,30 @@ def can_use_custom_all_reduce_with_nvlink(
     physical_device_ids = gather_physical_device_ids(group, device)
     if physical_device_ids is None:
         raise RuntimeError("could not resolve physical GPU indices on all ranks")
-    full_nvlink = is_full_nvlink(physical_device_ids, world_size)
+
+    nvlink_failure_reason = None
+    try:
+        local_full_nvlink = 1 if is_full_nvlink(physical_device_ids, world_size) else 0
+    except Exception as error:
+        nvlink_failure_reason = str(error)
+        local_full_nvlink = -1
+
+    # Keep every rank in lockstep before entering P2P's collective barrier.
+    nvlink_tensor = torch.tensor([local_full_nvlink], dtype=torch.int, device="cpu")
+    nvlink_gathered = [
+        torch.tensor([0], dtype=torch.int, device="cpu") for _ in range(world_size)
+    ]
+    dist.all_gather(nvlink_gathered, nvlink_tensor, group=group)
+    nvlink_results = [int(t) for t in nvlink_gathered]
+    if -1 in nvlink_results:
+        if rank == nvlink_results.index(-1):
+            logger.warning_once(
+                "Failed to query NVLink topology on %s: %s",
+                device,
+                nvlink_failure_reason or "NVLink topology query failed",
+            )
+        raise RuntimeError("could not query NVLink topology on all ranks")
+    full_nvlink = all(result == 1 for result in nvlink_results)
 
     # test nvlink first, this will filter out most of the cases
     # where custom allreduce is not supported
