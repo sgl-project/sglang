@@ -408,6 +408,7 @@ class AscendAttnBackend(AttentionBackend):
         self.dense_mla_dcp_target = dense_mla and self.dcp_size > 1
         self.dsa_dcp_target = self.use_dsa and self.dcp_size > 1
         self.use_decode_indexer_request_shard = parallel.attn_tp_size > 1
+        print(f"====coverage====")
         if self.use_mla:
             self.nope_padding_dtype = self.model_dtype or torch.bfloat16
             if (
