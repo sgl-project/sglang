@@ -21,7 +21,6 @@ import msgspec
 import torch
 
 from sglang.srt.constants import (
-    GPU_MEMORY_ALL_TYPES,
     GPU_MEMORY_TYPE_CUDA_GRAPH,
     GPU_MEMORY_TYPE_KV_CACHE,
     GPU_MEMORY_TYPE_WEIGHTS,
@@ -71,6 +70,11 @@ from sglang.srt.model_executor.model_runner_components.weight_updater import (
 from sglang.srt.model_executor.weight_checker import overall_checksum
 from sglang.srt.platforms import current_platform
 from sglang.srt.runtime_context import get_model, get_parallel
+from sglang.srt.utils.sleep_comm import (
+    all_known_tags,
+    make_sleep_comm_backend,
+    resolve_release_tags,
+)
 
 if TYPE_CHECKING:
     from sglang.srt.model_executor.model_runner import ModelRunner
@@ -508,13 +512,60 @@ class SchedulerWeightUpdaterManager:
             [count for count, _ in outcomes],
         )
 
+    def _sleep_comm_backend(self):
+        """The current platform's comm-tag executor, or None when it has none."""
+        return make_sleep_comm_backend(
+            tp_worker=self.tp_worker,
+            draft_worker=self.draft_worker,
+            scheduler=self.scheduler,
+        )
+
     def release_memory_occupation(self, recv_req: ReleaseMemoryOccupationReqInput):
         scheduler = self.scheduler
+        backend = self._sleep_comm_backend()
+        backend_tag = backend.tag if backend is not None else None
+
+        # Client-caused rejections are returned in the payload: raising here
+        # would take down the scheduler event loop.
+        error = None
+        try:
+            tags = resolve_release_tags(recv_req.tags)
+            if backend_tag is not None and backend_tag in tags:
+                reason = backend.unsupported_reason()
+                if reason is not None:
+                    if recv_req.tags:
+                        raise ValueError(reason)
+                    # A tag-less full release degrades instead of failing.
+                    logger.info("%s Excluding it from the default tag set.", reason)
+                    tags.remove(backend_tag)
+        except ValueError as e:
+            tags, error = None, str(e)
+
+        if error is not None:
+            return ReleaseMemoryOccupationReqOutput(success=False, message=error)
+
         idle = self.is_fully_idle(
             ignore_waiting=scheduler is not None and scheduler.pause_state.paused
         )
-        # A rank refusing alone would leave its peers in the barriers below.
-        if not all(control_request_all_gather_object(idle)):
+        if backend is not None and backend_tag in tags:
+            # Only the comm backend runs world-group collectives, so only this
+            # case joins a cross-rank vote. Every rank must enter it, idle or
+            # not, or a refusing rank would leave its peers in the vote.
+            if not backend.agree(idle):
+                if idle:
+                    error = (
+                        "The release was refused on another rank of this process "
+                        "set; see that rank's log."
+                    )
+                else:
+                    error = (
+                        "Memory was not released because requests are still "
+                        "running or queued. Finish them, or pause generation in "
+                        "retract mode, then retry."
+                    )
+                return ReleaseMemoryOccupationReqOutput(success=False, message=error)
+        elif not all(control_request_all_gather_object(idle)):
+            # A rank refusing alone would leave its peers in the barriers below.
             return ReleaseMemoryOccupationReqOutput(
                 success=False,
                 message="Memory was not released because requests are still "
@@ -522,13 +573,28 @@ class SchedulerWeightUpdaterManager:
                 "mode, then retry.",
             )
 
-        tags = recv_req.tags
+        # Idempotent: skip tags that are already released.
+        tags = [tag for tag in tags if tag not in self.offload_tags]
+        comm_in_tags = backend_tag is not None and backend_tag in tags
 
-        if tags is None or len(tags) == 0:
-            tags = GPU_MEMORY_ALL_TYPES
+        # Claim each tag as its step completes, so a partial failure is recorded.
+        applied = set()
+        try:
+            error = self._release_tags(
+                tags, comm_in_tags, backend, backend_tag, applied
+            )
+        finally:
+            self.offload_tags |= applied
 
-        # Only tags not yet released; each is recorded once its own release succeeds.
-        tags = set(tags) - self.offload_tags
+        if error is not None:
+            return ReleaseMemoryOccupationReqOutput(success=False, message=error)
+        return ReleaseMemoryOccupationReqOutput(success=True, message="Success")
+
+    def _release_tags(
+        self, tags, comm_in_tags, backend, backend_tag, applied
+    ) -> Optional[str]:
+        """Apply the tags, claiming each one in ``applied``; return an error."""
+        scheduler = self.scheduler
 
         if GPU_MEMORY_TYPE_KV_CACHE in tags:
             if scheduler is not None:
@@ -545,7 +611,7 @@ class SchedulerWeightUpdaterManager:
             self.memory_saver_adapter.pause(GPU_MEMORY_TYPE_KV_CACHE)
             # Cannot be refused: its idle gate is the check at the top.
             self.flush_cache()
-            self.offload_tags.add(GPU_MEMORY_TYPE_KV_CACHE)
+            applied.add(GPU_MEMORY_TYPE_KV_CACHE)
 
         if GPU_MEMORY_TYPE_WEIGHTS in tags:
             self._assert_weight_cache_inactive("release_memory_occupation")
@@ -554,30 +620,135 @@ class SchedulerWeightUpdaterManager:
             )
             control_request_barrier()
             self.memory_saver_adapter.pause(GPU_MEMORY_TYPE_WEIGHTS)
-            self.offload_tags.add(GPU_MEMORY_TYPE_WEIGHTS)
+            applied.add(GPU_MEMORY_TYPE_WEIGHTS)
 
+        # The backend owns the graph lifecycle, so the memory saver must not
+        # also pause this tag.
+        graph_tag_owned_by_backend = comm_in_tags and backend.handles_cuda_graph
         if GPU_MEMORY_TYPE_CUDA_GRAPH in tags:
-            self.memory_saver_adapter.pause(GPU_MEMORY_TYPE_CUDA_GRAPH)
-            self.offload_tags.add(GPU_MEMORY_TYPE_CUDA_GRAPH)
+            if graph_tag_owned_by_backend:
+                if GPU_MEMORY_TYPE_CUDA_GRAPH in self.offload_tags:
+                    # Take the graphs back from the memory saver first.
+                    self.memory_saver_adapter.resume(GPU_MEMORY_TYPE_CUDA_GRAPH)
+                self.offload_tags.discard(GPU_MEMORY_TYPE_CUDA_GRAPH)
+                applied.add(GPU_MEMORY_TYPE_CUDA_GRAPH)
+            else:
+                self.memory_saver_adapter.pause(GPU_MEMORY_TYPE_CUDA_GRAPH)
+                applied.add(GPU_MEMORY_TYPE_CUDA_GRAPH)
+
+        if comm_in_tags:
+            try:
+                backend.release()
+            except Exception as e:  # noqa: BLE001 - never kill the scheduler loop
+                logger.exception(
+                    "Releasing the '%s' memory occupation tag failed.",
+                    backend_tag,
+                )
+                # Half destroyed: leave the tag unclaimed so a retry re-runs it.
+                return f"Releasing '{backend_tag}' failed: {e}"
+            applied.add(backend_tag)
 
         torch.get_device_module().synchronize()
-        # The verdict leaves on return; every peer that received the request must have released by then.
+        # The verdict leaves on return; every peer that received the request
+        # must have released by then.
         control_request_barrier()
-
-        return ReleaseMemoryOccupationReqOutput(success=True, message="Success")
+        return None
 
     def resume_memory_occupation(self, recv_req: ResumeMemoryOccupationReqInput):
-        tags = recv_req.tags
+        backend = self._sleep_comm_backend()
+        backend_tag = backend.tag if backend is not None else None
+        try:
+            if not recv_req.tags:
+                # No tags means "resume what was released", not "resume all".
+                tags = [tag for tag in all_known_tags() if tag in self.offload_tags]
+            else:
+                tags = resolve_release_tags(recv_req.tags)
 
-        if tags is None or len(tags) == 0:
-            tags = GPU_MEMORY_ALL_TYPES
+            comm_released = backend_tag is not None and backend_tag in self.offload_tags
+            if backend_tag is not None and (backend_tag in tags or comm_released):
+                reason = backend.unsupported_reason()
+                if reason is not None:
+                    raise ValueError(reason)
 
-        # Only released tags; each is cleared once its own resume succeeds.
-        tags = self.offload_tags.intersection(tags)
+            # Only tags that are still released are resumed; a repeated or
+            # partially retried request drops the tags it already restored.
+            requested = tags
+            tags = [tag for tag in requested if tag in self.offload_tags]
 
-        if GPU_MEMORY_TYPE_CUDA_GRAPH in tags:
+            # Recapturing graphs reads weights and the KV cache, so the comm
+            # rebuild waits for a request that brings them back.
+            pending = (
+                sorted(
+                    (self.offload_tags & set(backend.resume_requires))
+                    - set(requested)
+                )
+                if (comm_released and backend is not None)
+                else []
+            )
+
+            if comm_released and backend_tag not in requested:
+                if pending:
+                    # A legacy client waking in stages: rebuild the comms on the
+                    # request that completes the dependency set, not here.
+                    logger.info(
+                        "'%s' stays released until %s is/are resumed; the device "
+                        "communication domains are rebuilt then.",
+                        backend_tag,
+                        pending,
+                    )
+                elif tags:
+                    logger.info(
+                        "'%s' was released; adding it to the resume tag set so "
+                        "the device communication domains are rebuilt.",
+                        backend_tag,
+                    )
+                    tags.append(backend_tag)
+            elif pending:
+                raise ValueError(
+                    f"Resuming '{backend_tag}' recaptures the CUDA graphs, which "
+                    f"needs the still-released tag(s) {pending} to be resumed in "
+                    "the same request."
+                )
+            comm_in_tags = backend_tag is not None and backend_tag in tags
+        except ValueError as e:
+            # Request-local: no rank enters the backend, so do not join a world
+            # collective (that would hang under pp). Log-only, no error channel.
+            logger.warning("Refusing the resume memory occupation request: %s", e)
+            return ResumeMemoryOccupationReqOutput()
+
+        if comm_in_tags:
+            # Validation passed; align the go decision across the ranks.
+            if not backend.agree(True):
+                logger.warning(
+                    "The resume memory occupation request was refused on another "
+                    "rank of this process set; see that rank's log."
+                )
+                return ResumeMemoryOccupationReqOutput()
+
+        # Claim each tag as its step completes; a backend failure (logged in
+        # place) only gates the cuda_graph claim below.
+        applied = set()
+        error = None
+        try:
+            error = self._resume_tags(tags, comm_in_tags, backend, backend_tag, applied)
+        finally:
+            self.offload_tags -= applied
+            if error is None and comm_in_tags and backend.handles_cuda_graph:
+                # Graphs were recaptured, so cuda_graph is no longer offloaded.
+                self.offload_tags.discard(GPU_MEMORY_TYPE_CUDA_GRAPH)
+
+        return ResumeMemoryOccupationReqOutput()
+
+    def _resume_tags(
+        self, tags, comm_in_tags, backend, backend_tag, applied
+    ) -> Optional[str]:
+        """Restore the tags, claiming each one in ``applied``; return an error."""
+        # The backend recaptures the graphs itself, so skip the memory saver.
+        if GPU_MEMORY_TYPE_CUDA_GRAPH in tags and not (
+            comm_in_tags and backend.handles_cuda_graph
+        ):
             self.memory_saver_adapter.resume(GPU_MEMORY_TYPE_CUDA_GRAPH)
-            self.offload_tags.discard(GPU_MEMORY_TYPE_CUDA_GRAPH)
+            applied.add(GPU_MEMORY_TYPE_CUDA_GRAPH)
 
         if GPU_MEMORY_TYPE_WEIGHTS in tags:
             self._assert_weight_cache_inactive("resume_memory_occupation")
@@ -588,7 +759,7 @@ class SchedulerWeightUpdaterManager:
                 self.stashed_model_static_state,
             )
             del self.stashed_model_static_state
-            self.offload_tags.discard(GPU_MEMORY_TYPE_WEIGHTS)
+            applied.add(GPU_MEMORY_TYPE_WEIGHTS)
 
         if GPU_MEMORY_TYPE_KV_CACHE in tags:
             self.memory_saver_adapter.resume(GPU_MEMORY_TYPE_KV_CACHE)
@@ -608,9 +779,20 @@ class SchedulerWeightUpdaterManager:
                     queue = getattr(scheduler, "disagg_prefill_bootstrap_queue", None)
                     if queue is not None:
                         queue.resume_memory_occupation()
-            self.offload_tags.discard(GPU_MEMORY_TYPE_KV_CACHE)
+            applied.add(GPU_MEMORY_TYPE_KV_CACHE)
 
-        return ResumeMemoryOccupationReqOutput()
+        # Backend last: recapturing graphs needs the rebuilt comms and weights.
+        if comm_in_tags:
+            try:
+                backend.resume()
+            except Exception as e:  # noqa: BLE001 - never kill the scheduler loop
+                logger.exception(
+                    "Resuming the '%s' memory occupation tag failed.", backend_tag
+                )
+                # Half rebuilt: leave the tag unclaimed so a retry re-runs it.
+                return f"Resuming '{backend_tag}' failed: {e}"
+            applied.add(backend_tag)
+        return None
 
     def check_weights(self, recv_req: CheckWeightsReqInput):
         try:
