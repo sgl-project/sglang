@@ -7,6 +7,7 @@ import sys
 from array import array
 from typing import TYPE_CHECKING, Callable, Mapping, Optional, Sequence
 
+import msgspec
 import torch
 
 from sglang.srt.disaggregation.kv_events import (
@@ -30,8 +31,10 @@ from sglang.srt.mem_cache.base_prefix_cache import (
 from sglang.srt.mem_cache.events import (
     KvEventLoraNames,
     enable_mm_routing_labels,
+    event_namespace_seed,
     mm_routing_spans,
 )
+from sglang.srt.mem_cache.evict_policy import StateCostStrategy
 from sglang.srt.mem_cache.hicache_storage import PoolHitPolicy, PoolName, PoolTransfer
 from sglang.srt.mem_cache.kv.plan import TREE_STATE, TREE_WINDOW
 from sglang.srt.mem_cache.radix_cache import RadixKey
@@ -61,7 +64,6 @@ from sglang.srt.mem_cache.unified_cache.tree_core_registry import (
 )
 from sglang.srt.mem_cache.unified_cache.unified_tree_core import StorageBackupSpec
 from sglang.srt.mem_cache.unified_cache.unified_tree_core_interface import (
-    JOINT_LRU_EVICTION_POLICY,
     BufferBackupSnapshot,
     BufferBackupState,
     DecSwaLockOnlyResult,
@@ -75,6 +77,7 @@ from sglang.srt.mem_cache.unified_cache.unified_tree_core_interface import (
     RadixCacheWalkResult,
     TreePathNodeInfo,
     UnifiedTreeCoreInterface,
+    uses_joint_lru,
 )
 from sglang.srt.mem_cache.utils import (
     get_eviction_strategy,
@@ -83,7 +86,7 @@ from sglang.srt.runtime_context import get_exec
 from sglang.srt.utils import assert_int64_array
 
 if TYPE_CHECKING:
-    from sglang.srt.managers.schedule_batch import Req
+    from sglang.srt.managers.req import Req
     from sglang.srt.mem_cache.cache_init_params import CacheInitParams
     from sglang.srt.mem_cache.hicache_storage import PoolTransferResult
     from sglang.srt.mem_cache.unified_cache.cache_action import (
@@ -120,7 +123,7 @@ def _kv_event_from_tagged(
 ):
     """Build the Python KV cache event for one of the binding's tagged tuples.
 
-    Rust hashes are LoRA-agnostic; the trailing extra_key selects the LoRA
+    Rust hashes are LoRA-agnostic; extra_key selects the LoRA
     namespace, applied here as in KVCacheEventRecorder.
     """
     tag = event[0]
@@ -148,6 +151,9 @@ def _kv_event_from_tagged(
             lora_id=None,
             medium=StorageMedium(event[5]),
             cache_salt=event[6],
+            request_cache_salt=(
+                event[9] if dynamo_format and event[10] else msgspec.UNSET
+            ),
             session_id=event[7],
             lora_name=lora_name,
             mm_routing_spans=(
@@ -205,7 +211,7 @@ def _cache_action_from_tagged(action: tuple, ids: _CoreIds) -> CacheAction:
     if tag == "free_device_kv":
         return FreeDeviceKV(indices=list(action[1]))
     if tag == "free_device_kv_full_only":
-        return FreeDeviceKVFullOnly(indices=list(action[1]))
+        return FreeDeviceKVFullOnly(indices=list(action[1]), tree_owned=action[2])
     if tag == "backup_kv":
         return BackupKV(node_ids=list(action[1]))
     if tag == "mamba_evict_excess_path_states":
@@ -379,6 +385,13 @@ class _RustKVCacheEventRecorder:
         self._lora_names = lora_names
         self._dynamo_format = dynamo_format
 
+    def namespace_seed(
+        self, extra_key: Optional[str], cache_salt: Optional[str]
+    ) -> Optional[bytes]:
+        return event_namespace_seed(
+            extra_key, cache_salt, self._dynamo_format, self._lora_names
+        )
+
     def record_all_cleared(self) -> None:
         self._binding.record_all_cleared_event()
 
@@ -395,6 +408,7 @@ class RustUnifiedTreeCore(UnifiedTreeCoreInterface):
 
     _bindings = bindings
     supports_rotation_base = True
+    supports_joint_eviction = True
 
     def _cache_action_from_tagged(self, action: tuple) -> CacheAction | ComponentAction:
         return _cache_action_from_tagged(action, self._ids)
@@ -506,6 +520,12 @@ class RustUnifiedTreeCore(UnifiedTreeCoreInterface):
         # The core keeps each family's slot by its own id; translate at the
         # binding, so the tree's ids never reach it.
         self._ids = _CoreIds(params.tree_slots)
+        # The window slot the joint order covers (the tree's one window).
+        self.joint_window_type: Optional[ComponentType] = (
+            self.slot_id(TREE_WINDOW)
+            if uses_joint_lru(params, self.tree_components)
+            else None
+        )
         # Validate the same constructor options as Python before passing the
         # configured eviction parameters to the native strategy.
         eviction_strategy = get_eviction_strategy(
@@ -568,6 +588,9 @@ class RustUnifiedTreeCore(UnifiedTreeCoreInterface):
             self.device = torch.device("cpu")
 
         self.enable_kv_cache_events = params.enable_kv_cache_events
+        self._emit_request_cache_salt = (
+            params.enable_kv_cache_events and params.dynamo_kv_event_format
+        )
         has_mamba = TREE_STATE in families
         from sglang.srt.mem_cache.kv_cache_configurator import (
             host_only_mamba_checkpoint,
@@ -579,23 +602,24 @@ class RustUnifiedTreeCore(UnifiedTreeCoreInterface):
 
         self._binding = self._binding_class()(
             self._bindings.TreeCoreInitParamsBinding(
-                # This core keeps no joint order; joint_lru evicts each
-                # component as lru here.
-                eviction_policy=(
-                    "lru"
-                    if params.eviction_policy.lower() == JOINT_LRU_EVICTION_POLICY
-                    else params.eviction_policy
-                ),
+                eviction_policy=params.eviction_policy,
                 slru_protected_threshold=getattr(
                     eviction_strategy, "protected_threshold", 2
                 ),
                 tlru_tail_budget=tlru_tail_budget,
                 tlru_float_config=tlru_float_config,
+                state_cost=(
+                    (eviction_strategy.d, eviction_strategy.e)
+                    if isinstance(eviction_strategy, StateCostStrategy)
+                    else None
+                ),
                 page_size=params.page_size,
                 is_write_back=False,
                 enable_hicache=False,
                 write_through_threshold=256,
-                device=str(self.device),
+                empty_device_indices=torch.empty(
+                    0, dtype=torch.int64, device=self.device
+                ),
                 # The window slot's history, as SWAComponent keeps it, the
                 # fused draft's front rows included.
                 swa_sliding_window_size=window,
@@ -613,6 +637,8 @@ class RustUnifiedTreeCore(UnifiedTreeCoreInterface):
                 mamba_host_only_checkpoint=(
                     host_only_mamba_checkpoint() if has_mamba else False
                 ),
+                # The joint Full/SWA LRU, kept only where uses_joint_lru holds.
+                joint_lru=uses_joint_lru(params, self.tree_components),
             ),
             # Each slot's id and family: the native core picks a slot's driver
             # by its family.
@@ -761,6 +787,16 @@ class RustUnifiedTreeCore(UnifiedTreeCoreInterface):
         return result
 
     # ==== Device eviction (driven step-wise by the Controller's evict()) ====
+
+    def start_joint_eviction(self) -> None:
+        self._binding.start_joint_eviction()
+
+    def next_joint_eviction_victim(self) -> Optional[tuple[ComponentType, NodeId]]:
+        victim = self._binding.next_joint_eviction_victim()
+        return None if victim is None else (self._ids.tree(victim[0]), victim[1])
+
+    def end_joint_eviction(self) -> None:
+        self._binding.end_joint_eviction()
 
     def evict_device_start(
         self, component_type: ComponentType, request_cnt: int
@@ -942,12 +978,22 @@ class RustUnifiedTreeCore(UnifiedTreeCoreInterface):
             # The binding always receives a value tensor; fall back to the
             # token ids materialized on the core's device.
             value = torch.tensor(key_buffer, dtype=torch.int64, device=self.device)
+        # Shared identity marks inheritance;
+        # equal-but-distinct salts use the explicit path.
+        has_request_cache_salt = (
+            self._emit_request_cache_salt
+            and key.request_cache_salt is not key.cache_salt
+        )
         step = self._binding.begin_insert(
             self._bindings.InsertParamsBinding(
                 key=key_buffer,
                 value=value,
                 extra_key=key.extra_key,
                 cache_salt=key.cache_salt,
+                request_cache_salt=(
+                    key.request_cache_salt if has_request_cache_salt else None
+                ),
+                has_request_cache_salt=has_request_cache_salt,
                 session_id=params.session_id,
                 mamba_value=params.mamba_value,
                 mamba_host_value=params.mamba_host_value,
@@ -1005,6 +1051,9 @@ class RustUnifiedTreeCore(UnifiedTreeCoreInterface):
 
     def set_host_memory_buffer_only(self) -> None:
         self._binding.set_host_memory_buffer_only()
+
+    def set_mamba_path_cap_counts_host(self, enabled: bool) -> None:
+        self._binding.set_mamba_path_cap_counts_host(enabled)
 
     @property
     def is_host_memory_buffer_only(self) -> bool:
@@ -1071,7 +1120,15 @@ class RustUnifiedTreeCore(UnifiedTreeCoreInterface):
         key: RadixKey,
         host_value: torch.Tensor,
         hash_value: list[str],
+        *,
+        rotation_base: Optional[int] = None,
     ) -> InsertResult:
+        # Shared identity marks inheritance;
+        # equal-but-distinct salts use the explicit path.
+        has_request_cache_salt = (
+            self._emit_request_cache_salt
+            and key.request_cache_salt is not key.cache_salt
+        )
         result = self._binding.insert_host(
             node_id,
             key.extra_key,
@@ -1079,6 +1136,11 @@ class RustUnifiedTreeCore(UnifiedTreeCoreInterface):
             host_value,
             list(hash_value),
             key.cache_salt,
+            request_cache_salt=(
+                key.request_cache_salt if has_request_cache_salt else None
+            ),
+            has_request_cache_salt=has_request_cache_salt,
+            rotation_base=rotation_base,
         )
         return InsertResult(
             prefix_len=result.prefix_len,
@@ -1206,6 +1268,9 @@ class RustUnifiedTreeCore(UnifiedTreeCoreInterface):
     def is_backuped(self, node_id: NodeId) -> bool:
         return self._binding.node_backuped(node_id)
 
+    def needs_incremental_component_backup(self, node_id: NodeId) -> bool:
+        return self._binding.needs_incremental_component_backup(node_id)
+
     def is_root(self, node_id: NodeId) -> bool:
         return self._binding.is_root(node_id)
 
@@ -1261,6 +1326,17 @@ class RustUnifiedTreeCore(UnifiedTreeCoreInterface):
 
     def rotation_base_of(self, node_id: NodeId) -> Optional[int]:
         return self._binding.rotation_base_of(node_id)
+
+    def rotation_base_below(self, node_id: NodeId, key: RadixKey) -> Optional[int]:
+        return self._binding.rotation_base_below(
+            node_id,
+            key.extra_key,
+            _radix_key_buffer(key[: self.page_size]),
+            key.cache_salt,
+        )
+
+    def rotation_phase_of(self, node_id: NodeId) -> Optional[int]:
+        return self._binding.rotation_phase_of(node_id)
 
     def dfs_weight_order(self, node_ids: Sequence[NodeId]) -> list[int]:
         return self._binding.dfs_weight_order(list(node_ids))

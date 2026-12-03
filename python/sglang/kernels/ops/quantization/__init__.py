@@ -19,6 +19,16 @@ if TYPE_CHECKING:
 
 register_kernel(
     KernelSpec(
+        op="quantization.groupwise_int8_dequant",
+        backend=KernelBackend.TRITON,
+        target="sglang.kernels.ops.quantization.groupwise_int8_dequant:groupwise_int8_dequant",
+        capabilities=CUDA_ONLY,
+    )
+)
+
+
+register_kernel(
+    KernelSpec(
         op="quantization.sgl_per_token_quant_fp8",
         backend=KernelBackend.JIT,
         target="sglang.kernels.ops.quantization.per_token_quant_fp8:per_token_quant_fp8",
@@ -162,6 +172,26 @@ register_kernel(
     )
 )
 
+register_kernel(
+    KernelSpec(
+        op="quantization.downcast_to_mxfp4",
+        backend=KernelBackend.TRITON,
+        target="sglang.kernels.ops.quantization.sail_mxfp4:downcast_to_mxfp4",
+        capabilities=frozenset({CapabilityRequirement.cuda(min_sm=(8, 9))}),
+    )
+)
+
+register_kernel(
+    KernelSpec(
+        op="quantization.preprocess_mxfp4_w4a16_mma_scales",
+        backend=KernelBackend.TORCH,
+        target=(
+            "sglang.kernels.ops.quantization.sail_mxfp4"
+            ":preprocess_mxfp4_w4a16_mma_scales"
+        ),
+    )
+)
+
 # act_quant also has a TileLang implementation (act_quant_tilelang, used on HIP);
 # KernelBackend has no TileLang provenance, so only the Triton one is inventoried.
 register_kernel(
@@ -200,3 +230,13 @@ for _mod, _fn, _desc in _MUSE_SPARK_GFX950_KERNELS:
         )
     )
 del _mod, _fn, _desc
+register_kernel(
+    KernelSpec(
+        op="quantization.inkling2_mxfp8_weight_scales_sm120",
+        backend=KernelBackend.TORCH,
+        target="sglang.kernels.ops.quantization.inkling2_mxfp8_scales_sm120:mxfp8_weight_scales",
+        capabilities=frozenset(
+            {CapabilityRequirement.cuda(min_sm=(12, 0), max_sm=(12, 9))}
+        ),
+    )
+)
