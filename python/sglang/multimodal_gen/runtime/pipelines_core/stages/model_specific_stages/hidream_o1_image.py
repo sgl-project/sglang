@@ -194,7 +194,8 @@ class HiDreamO1ImageBeforeDenoisingStage(PipelineStage):
         w_patches: int,
         mask_dtype: torch.dtype,
         device: torch.device,
-    ) -> dict[str, torch.Tensor]:
+        compact_mask: bool = False,
+    ) -> dict[str, torch.Tensor | None]:
         input_ids = self._encode_prompt(prompt, device=device)
         text_len = input_ids.shape[-1]
         image_len = h_patches * w_patches
@@ -208,7 +209,7 @@ class HiDreamO1ImageBeforeDenoisingStage(PipelineStage):
                 w_patches=w_patches,
                 device=device,
             ),
-            "attention_mask": build_hidream_o1_attention_mask(
+            "attention_mask": None if compact_mask else build_hidream_o1_attention_mask(
                 text_len=text_len,
                 image_len=image_len,
                 dtype=mask_dtype,
@@ -273,12 +274,20 @@ class HiDreamO1ImageBeforeDenoisingStage(PipelineStage):
             )
 
         prompt = _resolve_single_prompt(batch.prompt, field_name="prompt")
+        compact_mask = (
+            batch.quality == "high"
+            and batch.skip_softmax_params is None
+            and device.type == "cuda"
+            and dit_dtype == torch.bfloat16
+            and torch.cuda.get_device_capability(device) == (10, 0)
+        )
         cond = self._build_conditioning(
             prompt,
             batch_size=batch_size,
             h_patches=h_patches,
             w_patches=w_patches,
             mask_dtype=dit_dtype,
+            compact_mask=compact_mask,
             device=device,
         )
         neg_cond = None
@@ -292,6 +301,7 @@ class HiDreamO1ImageBeforeDenoisingStage(PipelineStage):
                 h_patches=h_patches,
                 w_patches=w_patches,
                 mask_dtype=dit_dtype,
+                compact_mask=compact_mask,
                 device=device,
             )
 
