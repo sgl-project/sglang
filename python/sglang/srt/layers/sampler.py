@@ -78,7 +78,10 @@ _disable_aiter_greedy_sample = (
 
 if is_npu():
     import torch_npu
-    from sgl_kernel_npu.operators import sampler as npu_sampler_ops
+    try:
+        from sgl_kernel_npu.operators import sampler as npu_sampler_ops
+    except ImportError:
+        npu_sampler_ops = None
 
 logger = logging.getLogger(__name__)
 
@@ -910,7 +913,9 @@ def top_k_top_p_min_p_sampling_from_logits_ascend(
     filtered_probs = None
     # torch_npu.npu_top_k_top_p requires top_k value range in [1, 1024]
     use_npu_top_k_top_p = (
-        hasattr(torch_npu, "npu_top_k_top_p") and npu_top_k_top_p_eligible
+        npu_sampler_ops is not None
+        and hasattr(torch_npu, "npu_top_k_top_p")
+        and npu_top_k_top_p_eligible
     )
     if use_npu_top_k_top_p:
         from sglang.srt.hardware_backend.npu.utils import is_npu_op_supported

@@ -33,7 +33,10 @@ _is_cuda = is_cuda()
 _is_npu = is_npu()
 
 if _is_npu:
-    from sgl_kernel_npu.operators import sampler as npu_sampler_ops
+    try:
+        from sgl_kernel_npu.operators import sampler as npu_sampler_ops
+    except ImportError:
+        npu_sampler_ops = None
 
 if _is_cuda:
     from sglang.kernels.ops.speculative.dflash_simulated_accept import (
@@ -78,6 +81,8 @@ def _dflash_npu_top_k_top_p_renorm_prob(
     top_ps: Optional[torch.Tensor] = None,
 ) -> Optional[torch.Tensor]:
     if not _is_npu or probs.device.type != "npu":
+        return None
+    if npu_sampler_ops is None:
         return None
     try:
         import torch_npu

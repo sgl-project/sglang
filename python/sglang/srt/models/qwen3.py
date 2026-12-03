@@ -99,7 +99,10 @@ if _use_aiter:
         pass
 
 if _is_npu:
-    from sgl_kernel_npu.operators.norm import split_qkv_rmsnorm_rope
+    try:
+        from sgl_kernel_npu.operators.norm import split_qkv_rmsnorm_rope
+    except ImportError:
+        split_qkv_rmsnorm_rope = None
 
     from sglang.srt.hardware_backend.npu.cmo import get_cmo_stream, wait_cmo_stream
 
@@ -438,6 +441,8 @@ class Qwen3Attention(nn.Module):
         return q, k, v
 
     def forward_prepare_npu(self, positions, hidden_states, forward_batch):
+        if split_qkv_rmsnorm_rope is None:
+            return self.forward_prepare_native(positions, hidden_states, forward_batch)
         qkv, _ = self.qkv_proj(hidden_states)
 
         if self.attn.layer_id == self.start_layer:

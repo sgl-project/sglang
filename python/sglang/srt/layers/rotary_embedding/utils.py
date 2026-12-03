@@ -15,7 +15,10 @@ _is_cpu_amx_available = cpu_has_amx_support()
 
 
 if _is_npu:
-    from sgl_kernel_npu.operators import rope as npu_rope_ops
+    try:
+        from sgl_kernel_npu.operators import rope as npu_rope_ops
+    except ImportError:
+        npu_rope_ops = None
 
     NPU_ROTARY_MUL_MAX_NUM_HEADS = 1000
     NPU_ROTARY_MUL_MAX_HEAD_SIZE = 896
@@ -148,7 +151,7 @@ def apply_rotary_pos_emb_npu(
         cos: [num_tokens, head_size]
         sin: [num_tokens, head_size]
     """
-    if (
+    if npu_rope_ops is None or (
         cos.dim() != 2
         or q.dim() != 3
         or q.shape[1] >= NPU_ROTARY_MUL_MAX_NUM_HEADS

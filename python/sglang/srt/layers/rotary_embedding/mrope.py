@@ -36,7 +36,10 @@ _is_xpu = is_xpu()
 _is_cpu_amx_available = cpu_has_amx_support()
 
 if _is_npu:
-    from sgl_kernel_npu.operators import rope as npu_rope_ops
+    try:
+        from sgl_kernel_npu.operators import rope as npu_rope_ops
+    except ImportError:
+        npu_rope_ops = None
 
 if _is_xpu:
     try:
@@ -304,6 +307,8 @@ class MRotaryEmbedding(RotaryEmbedding):
         if positions.ndim == 2 and self.mrope_section:
             return self.forward_triton(positions, query, key)
         # 1-D text: the fused CANN op; an all-zero section means plain RoPE.
+        if npu_rope_ops is None:
+            return self.forward_native(positions, query, key, fused_set_kv_buffer_arg)
         if query.shape[1] > 4096:
             return self.forward_native(positions, query, key, fused_set_kv_buffer_arg)
         rotary_mode = "half" if self.is_neox_style else "interleave"

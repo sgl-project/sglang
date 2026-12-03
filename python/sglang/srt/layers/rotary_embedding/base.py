@@ -49,7 +49,10 @@ if _is_cuda:
     from sglang.kernels.ops.attention.rope import apply_rope_with_cos_sin_cache_inplace
 
 if _is_npu:
-    from sgl_kernel_npu.operators import rope as npu_rope_ops
+    try:
+        from sgl_kernel_npu.operators import rope as npu_rope_ops
+    except ImportError:
+        npu_rope_ops = None
 
     # `fused_rope_qk_mqa` is an optional fast-path kernel shipped with
     # `sgl_kernel_npu`. Older NPU CANN / sgl_kernel_npu builds may not include
@@ -399,6 +402,8 @@ class RotaryEmbedding(BaseFusedOp):
                 )
             else:
                 return self.forward_native(positions, query, key, offsets)
+        if npu_rope_ops is None:
+            return self.forward_native(positions, query, key, offsets)
         if self.is_neox_style:
             rotary_mode = "half"
         else:

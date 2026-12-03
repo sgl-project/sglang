@@ -20,7 +20,10 @@ logger = logging.getLogger(__name__)
 _is_npu = is_npu()
 
 if _is_npu:
-    from sgl_kernel_npu.operators.mem_cache import scatter_nd_update_
+    try:
+        from sgl_kernel_npu.operators.mem_cache import scatter_nd_update_
+    except ImportError:
+        scatter_nd_update_ = None
 
     from sglang.srt.hardware_backend.npu.allocator_npu import (
         NPUPagedTokenToKVPoolAllocator,
@@ -501,6 +504,8 @@ class SWATokenToKVPoolAllocator(BaseTokenToKVPoolAllocator):
             return None
 
         if _is_npu:
+            if scatter_nd_update_ is None:
+                raise RuntimeError("SWA NPU mapping requires sgl_kernel_npu on Ascend")
             indices_2d = alloc_full_indices.to(torch.int64).unsqueeze(-1)
             scatter_nd_update_(
                 self.full_to_swa_index_mapping,

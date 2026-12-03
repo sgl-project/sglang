@@ -50,7 +50,10 @@ _is_cpu_amx_available = cpu_has_amx_support()
 _is_xpu = is_xpu()
 
 if _is_npu:
-    from sgl_kernel_npu.operators.attention import fused_infer_attention_score
+    try:
+        from sgl_kernel_npu.operators.attention import fused_infer_attention_score
+    except ImportError:
+        fused_infer_attention_score = None
 
 if _is_cuda:
     from sglang.kernels.ops.attention.flash_attention import flash_attn_varlen_func
@@ -988,6 +991,8 @@ class VisionAscendAttention(nn.Module):
                 k = k[valid_indices]
                 v = v[valid_indices]
 
+        if fused_infer_attention_score is None:
+            raise RuntimeError("Vision attention requires sgl_kernel_npu on Ascend")
         attn_output = fused_infer_attention_score(
             query=q,
             key=k,

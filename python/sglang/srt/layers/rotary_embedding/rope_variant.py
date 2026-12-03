@@ -39,7 +39,10 @@ _use_aiter_rope_gfx1250 = _use_aiter and is_gfx1250_supported()
 _is_cpu_amx_available = cpu_has_amx_support()
 
 if _is_npu:
-    from sgl_kernel_npu.operators import rope as npu_rope_ops
+    try:
+        from sgl_kernel_npu.operators import rope as npu_rope_ops
+    except ImportError:
+        npu_rope_ops = None
 
 if _use_aiter_rope_gfx1250:
     import aiter
@@ -571,6 +574,8 @@ class DeepseekScalingRotaryEmbedding(RotaryEmbedding):
         key: torch.Tensor,
         offsets: Optional[torch.Tensor] = None,
     ) -> Tuple[torch.Tensor, torch.Tensor]:
+        if npu_rope_ops is None:
+            return self.forward_native(positions, query, key, offsets)
         num_tokens, num_q_heads, _ = query.shape
         num_k_heads = key.shape[1]
         cos, sin = self.get_cos_sin_cache(positions, query.dtype, offsets)

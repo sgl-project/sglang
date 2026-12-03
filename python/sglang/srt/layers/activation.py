@@ -124,7 +124,10 @@ if _use_aiter:
 
 
 if _is_npu:
-    from sgl_kernel_npu.operators import activation as npu_activation_ops
+    try:
+        from sgl_kernel_npu.operators import activation as npu_activation_ops
+    except ImportError:
+        npu_activation_ops = None
 
 if is_mlu():
     import torch_mlu_ops
@@ -169,6 +172,8 @@ class SiluAndMul(BaseFusedOp):
             return self.forward_native(x)
 
     def forward_npu(self, x: torch.Tensor) -> torch.Tensor:
+        if npu_activation_ops is None:
+            return self.forward_native(x)
         out = npu_activation_ops.swiglu(x)
         return out
 
@@ -227,7 +232,10 @@ class SituAndMul(BaseFusedOp):
         return situ_and_mul(x, None, self.beta, self.linear_beta)
 
     def forward_npu(self, x: torch.Tensor) -> torch.Tensor:
-        from sgl_kernel_npu.operators.activation import situ_and_mul
+        try:
+            from sgl_kernel_npu.operators.activation import situ_and_mul
+        except ImportError:
+            return self.forward_native(x)
 
         return situ_and_mul(x)
 
@@ -289,6 +297,8 @@ class GeluAndMul(BaseFusedOp):
 
     def forward_npu(self, x: torch.Tensor) -> torch.Tensor:
         if envs.SGLANG_NPU_FORWARD_NATIVE_GELUTANH.get():
+            return self.forward_native(x)
+        if npu_activation_ops is None:
             return self.forward_native(x)
         y_npu, gelu_npu = npu_activation_ops.geglu(
             x,
@@ -373,6 +383,8 @@ class QuickGELU(BaseFusedOp):
         return out
 
     def forward_npu(self, x: torch.Tensor) -> torch.Tensor:
+        if npu_activation_ops is None:
+            return self.forward_native(x)
         return npu_activation_ops.fast_gelu(x)
 
     def forward_mlu(self, x: torch.Tensor) -> torch.Tensor:

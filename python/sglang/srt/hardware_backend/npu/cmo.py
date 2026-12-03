@@ -1,5 +1,9 @@
 import torch
-from sgl_kernel_npu.operators import data_move as npu_data_move_ops
+
+try:
+    from sgl_kernel_npu.operators import data_move as npu_data_move_ops
+except ImportError:
+    npu_data_move_ops = None
 
 cmo_stream = None
 share_stream = None
@@ -27,6 +31,9 @@ def prepare_weight_cache(handle, cache, PREFETCH_MAX_SIZE=1000000000):
         time ≈ PREFETCH_MAX_SIZE / system_bandwidth
     """
     if cache is None:
+        return
+
+    if npu_data_move_ops is None:
         return
 
     from sglang.srt.hardware_backend.npu.utils import is_npu_op_supported
