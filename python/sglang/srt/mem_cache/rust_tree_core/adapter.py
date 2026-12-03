@@ -157,7 +157,7 @@ def _kv_event_from_tagged(
             session_id=event[7],
             lora_name=lora_name,
             mm_routing_spans=(
-                mm_routing_spans(event[3], event[4], len(event[1]))
+                mm_routing_spans(event[3], event[4], len(event[1]), event[6])
                 if dynamo_format
                 else None
             ),

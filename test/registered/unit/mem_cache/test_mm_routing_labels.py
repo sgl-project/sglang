@@ -4,7 +4,7 @@
 processed items within each media type. SGLang keeps its own item identity: a
 label never changes hashes, pad values or reuse. In the "dynamo" KV event
 format, the recorder maps each labeled item's pad values to the first label
-seen and reports per-block `[start, length, label]` runs on BlockStored
+seen in the native cache namespace and reports per-block `[start, length, label]` runs on BlockStored
 (`mm_routing_spans`), so an external router can translate those blocks into
 its own routing representation. The default format ignores labels.
 """
@@ -17,13 +17,14 @@ from types import SimpleNamespace
 import msgspec
 import torch
 
-from sglang.srt.disaggregation.kv_events import BlockStored, EventBatch
+from sglang.srt.disaggregation.kv_events import BlockStored, EventBatch, StorageMedium
 from sglang.srt.managers.io_struct import (
     GenerateReqInput,
     TokenizedGenerateReqInput,
     msgpack_decode,
     msgpack_encode,
 )
+from sglang.srt.managers.req import Req
 from sglang.srt.managers.req_types import (
     MultimodalDataItem,
     MultimodalInputs,
@@ -121,18 +122,70 @@ class TestMmRoutingLabels(CustomTestCase):
         self.assertEqual(decoded.mm_routing_labels, {"image": [LABEL_U, ""]})
         events.enable_mm_routing_labels()
         mm_inputs = MultimodalInputs.from_processor_output(decoded.mm_inputs)
+        request = Req(
+            rid="fingerprint",
+            origin_input_text=None,
+            origin_input_ids=[1, 2],
+            sampling_params=SamplingParams(),
+            cache_salt="caller",
+        )
+        request.extend_image_inputs(mm_inputs)
         labeled, unlabeled = mm_inputs.mm_items
         self.assertEqual(labeled.routing_label, LABEL_U)
         self.assertEqual(labeled.processor_fingerprint, fingerprint)
         self.assertEqual(labeled.identity, final_identity)
         self.assertEqual(labeled.padding_values(), final_padding)
         self.assertIsNone(unlabeled.routing_label)
+        labels = self.registry.labels_for(request.cache_salt)
         for value in labeled.padding_values():
-            self.assertEqual(self.registry.get(value), LABEL_U)
+            self.assertEqual(labels.get(value), LABEL_U)
         for value in initial_padding:
-            self.assertIsNone(self.registry.get(value))
+            self.assertIsNone(labels.get(value))
         for value in unlabeled.padding_values():
-            self.assertIsNone(self.registry.get(value))
+            self.assertIsNone(labels.get(value))
+
+    def test_capacity_bounds_pads_across_namespaces(self):
+        self.registry.register(X, LABEL_U, "first")
+        self.registry.register(X, LABEL_V, "second")
+        self.registry.register(X, LABEL_V, "first")
+        self.registry.register(Y, LABEL_V, "third")
+
+        self.assertEqual(self.registry.labels_for("first"), dict.fromkeys(X, LABEL_U))
+        self.assertIsNone(self.registry.labels_for("second"))
+        self.assertEqual(self.registry.labels_for("third"), dict.fromkeys(Y, LABEL_V))
+
+    def test_same_item_in_distinct_namespaces_keeps_each_routing_label(self):
+        cache = RadixCache.create_simulated(
+            page_size=4, enable_kv_cache_events=True, dynamo_kv_event_format=True
+        )
+        cache.take_events()
+        nodes = []
+        for label in (LABEL_U, LABEL_V):
+            item = MultimodalDataItem(
+                modality=Modality.IMAGE, hash=0xDEADBEEF, routing_label=label
+            )
+            inputs = MultimodalInputs.from_processor_output(
+                MultimodalProcessorOutput(mm_items=[item])
+            )
+            tokens = array("q", item.padding_sequence(4))
+            request = Req(
+                rid=label,
+                origin_input_text=None,
+                origin_input_ids=tokens,
+                sampling_params=SamplingParams(),
+                cache_salt=label,
+            )
+            request.extend_image_inputs(inputs)
+            key = RadixKey.from_req(request, tokens)
+            node = cache.insert(InsertParams(key=key)).last_device_node
+            nodes.append(node)
+            [stored] = cache.take_events()
+            self.assertEqual(stored.mm_routing_spans, [[(0, 4, label)]])
+
+        for node, label in zip(nodes, (LABEL_U, LABEL_V)):
+            cache.kv_events.record_store(node, medium=StorageMedium.CPU)
+            [stored] = cache.take_events()
+            self.assertEqual(stored.mm_routing_spans, [[(0, 4, label)]])
 
     def test_label_does_not_change_item_identity(self):
         labeled = MultimodalDataItem(

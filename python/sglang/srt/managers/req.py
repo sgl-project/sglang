@@ -59,6 +59,7 @@ from sglang.srt.mem_cache.base_prefix_cache import (
     TreeLock,
 )
 from sglang.srt.mem_cache.common import RetractionBackup, match_kv_cache
+from sglang.srt.mem_cache.events import register_mm_routing_labels
 from sglang.srt.multimodal.cache.digest import structured_digest
 from sglang.srt.observability.metrics_collector import SchedulerMetricsCollector
 from sglang.srt.observability.req_time_stats import (
@@ -935,16 +936,17 @@ class Req(ReqDllmMixin):
                 self.mm_cache_proof = MediaCacheProof.build(
                     self.origin_input_ids, items, cache_page_size
                 )
-                if self.mm_cache_proof is not None:
-                    self.cache_salt = MM_PAGE_PROOF_NAMESPACE + (
-                        self._user_cache_salt or ""
-                    )
-                    return
-            identities = tuple(item.cache_key for item in items)
-            self.cache_salt = (
-                "sglang-mm-v1:"
-                + structured_digest((self._user_cache_salt, identities)).hex()
-            )
+            if self.mm_cache_proof is not None:
+                self.cache_salt = MM_PAGE_PROOF_NAMESPACE + (
+                    self._user_cache_salt or ""
+                )
+            else:
+                identities = tuple(item.cache_key for item in items)
+                self.cache_salt = (
+                    "sglang-mm-v1:"
+                    + structured_digest((self._user_cache_salt, identities)).hex()
+                )
+            register_mm_routing_labels(items, self.cache_salt)
 
     def _extend_session_image_inputs(self, image_inputs):
         """Append media while preserving the saved session and its position history."""
