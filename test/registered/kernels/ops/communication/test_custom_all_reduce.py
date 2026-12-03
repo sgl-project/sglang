@@ -485,6 +485,180 @@ def test_custom_all_reduce_tuned_ring() -> None:
     torch.testing.assert_close(expected, _eager_all_reduce(comm, inp), atol=0, rtol=0)
 
 
+_GFX1250_ONLY = pytest.mark.skipif(
+    not (
+        torch.version.hip
+        and torch.cuda.is_available()
+        and torch.cuda.get_device_properties(0).gcnArchName.startswith("gfx1250")
+    ),
+    reason="the inbox and the carv2 all-gather are gfx1250 only",
+)
+
+
+@cache_once
+def _init_default_comm_once() -> CustomAllReduceV2:
+    """carv2 with its default workspace sizes, as serving builds it."""
+    comm = CustomAllReduceV2(
+        _init_cpu_group_once(), torch.device(f"cuda:{int(os.environ['LOCAL_RANK'])}")
+    )
+    if comm.disabled:
+        raise RuntimeError("JIT CustomAllReduceV2 is disabled on this system")
+    register_comm_cleanup(comm)
+    return comm
+
+
+@_GFX1250_ONLY
+@pytest.mark.parametrize("use_graph", USE_GRAPH_OPTIONS)
+@pytest.mark.parametrize("dtype", TEST_DTYPES)
+@torch.inference_mode()
+def test_inbox_mixed_sizes(dtype: torch.dtype, use_graph: bool) -> None:
+    """gfx1250 SPX inbox: sizes that take the inbox one-shot, two-shot and the push
+    plane, back to back with no sync, so waves sit out calls and rejoin later; the
+    graph is replayed twice, since the inbox rounds live on the device."""
+    comm = _init_default_comm_once()
+    inbox = comm._inbox
+    if inbox is None:
+        pytest.skip("the inbox is on only for single-node gfx1250 SPX groups of 2 or 4")
+    nccl_group = _init_nccl_group_once()
+    device = torch.device(f"cuda:{int(os.environ['LOCAL_RANK'])}")
+    top = max(inbox.one_shot_max, inbox.two_shot_max)
+    sizes = [16, 4096, inbox.one_shot_max, 4112, top + 16, 528, 64 * 1024, 2 * top]
+    if inbox.two_shot_max:
+        sizes += [inbox.two_shot_max, inbox.one_shot_max + 16, 48]
+    xs = [
+        torch.randint(-8, 8, (n // dtype.itemsize,), device=device).to(dtype)
+        for n in sizes * 2
+    ]
+    xs = [x for x in xs if comm.should_custom_ar(x)]
+    assert any(x.numel() * dtype.itemsize > top for x in xs), "no push-plane size"
+    replays = 1
+    if use_graph:
+        for x in xs:
+            comm.custom_all_reduce(x)
+        torch.cuda.synchronize()
+        graph = torch.cuda.CUDAGraph()
+        with comm.capture(), torch.cuda.graph(graph):
+            outs = [comm.custom_all_reduce(x) for x in xs]
+        replays = 2
+    for _ in range(replays):
+        for x in xs:
+            x.copy_(torch.randint(-8, 8, x.shape, device=device).to(dtype))
+        if use_graph:
+            graph.replay()
+        else:
+            outs = [comm.custom_all_reduce(x) for x in xs]
+        torch.cuda.synchronize()
+        for x, out in zip(xs, outs):
+            ref = x.clone()
+            dist.all_reduce(ref, group=nccl_group)
+            torch.testing.assert_close(ref, out, atol=0, rtol=0)
+
+
+_GATHER_MARKER = 0x80000001 - (1 << 32)
+
+
+def _gather_words(n: int, device: torch.device) -> torch.Tensor:
+    """int32 words for the all-gather tests: small integers with zeros, plus the
+    gather inbox's empty marker (0x80000001) every 7th word and in one whole pack,
+    which take the escape masks."""
+    words = torch.randint(0, 4, (n,), dtype=torch.int32, device=device)
+    words[::7] = _GATHER_MARKER
+    words[:4] = _GATHER_MARKER
+    return words
+
+
+@_GFX1250_ONLY
+@pytest.mark.parametrize("use_graph", USE_GRAPH_OPTIONS)
+@pytest.mark.parametrize("dtype", TEST_DTYPES)
+@pytest.mark.parametrize("nbytes", [16, 4096, 768 * 1024, 3 << 20])
+@torch.inference_mode()
+def test_all_gather(nbytes: int, dtype: torch.dtype, use_graph: bool) -> None:
+    """gfx1250 SPX all-gather, byte for byte: callers send integer data (ids, scales,
+    positions) bit-cast to a float dtype; words equal to the inbox marker take the
+    escape masks (polled with the packs up to 2 MB, on demand above); interleaved
+    with an all-reduce."""
+    comm = _init_default_comm_once()
+    device = torch.device(f"cuda:{int(os.environ['LOCAL_RANK'])}")
+    words = _gather_words(nbytes // 4, device)
+    inp = words.view(dtype)
+    if not comm.should_custom_ag(inp):
+        pytest.skip("the carv2 all-gather is on only with the gfx1250 SPX inbox")
+    nccl_group = _init_nccl_group_once()
+    other = torch.randint(-8, 8, (1024,), device=device).to(dtype)
+    out = torch.empty(comm.world_size * inp.numel(), dtype=dtype, device=device)
+    if use_graph:
+        graph = torch.cuda.CUDAGraph()
+        with comm.capture(), torch.cuda.graph(graph):
+            comm.all_gather_unreg(inp, out=out)
+            reduced = comm.custom_all_reduce(other)
+            comm.all_gather_unreg(inp, out=out)
+        for _ in range(2):
+            words.copy_(_gather_words(words.numel(), device).roll(1))
+            graph.replay()
+    else:
+        comm.all_gather_unreg(inp, out=out)
+        reduced = comm.custom_all_reduce(other)
+        comm.all_gather_unreg(inp, out=out)
+    ref = torch.empty_like(out)
+    dist.all_gather_into_tensor(ref, inp, group=nccl_group)
+    ref_reduced = other.clone()
+    dist.all_reduce(ref_reduced, group=nccl_group)
+    torch.cuda.synchronize()
+    assert torch.equal(out.view(torch.int32), ref.view(torch.int32))
+    torch.testing.assert_close(ref_reduced, reduced, atol=0, rtol=0)
+
+
+@_GFX1250_ONLY
+@pytest.mark.parametrize("dtype", TEST_DTYPES)
+@torch.inference_mode()
+def test_all_gather_replay_and_eager(dtype: torch.dtype) -> None:
+    """gfx1250 SPX all-gather: graph replays and eager calls back to back with no
+    sync (small and large), plus inputs and outputs that are not
+    16-byte aligned, which every rank must still send through the same path."""
+    comm = _init_default_comm_once()
+    device = torch.device(f"cuda:{int(os.environ['LOCAL_RANK'])}")
+    world = comm.world_size
+
+    def words(nbytes: int) -> torch.Tensor:
+        return _gather_words(nbytes // 4, device)
+
+    graph_in = [words(n).view(dtype) for n in (4096, 768 * 1024)]
+    eager_in = [words(n).view(dtype) for n in (64 * 1024, 768 * 1024)]
+    if not all(comm.should_custom_ag(x) for x in graph_in + eager_in):
+        pytest.skip("the carv2 all-gather is on only with the gfx1250 SPX inbox")
+    nccl_group = _init_nccl_group_once()
+    graph_out = [
+        torch.empty(world * x.numel(), dtype=dtype, device=device) for x in graph_in
+    ]
+    graph = torch.cuda.CUDAGraph()
+    with comm.capture(), torch.cuda.graph(graph):
+        for x, out in zip(graph_in, graph_out):
+            comm.all_gather_unreg(x, out=out)
+    pairs = []
+    for _ in range(3):
+        for x in graph_in:
+            x.view(torch.int32).copy_(words(x.numel() * dtype.itemsize))
+        graph.replay()
+        pairs += [(x.clone(), out.clone()) for x, out in zip(graph_in, graph_out)]
+        for x in eager_in:
+            x.view(torch.int32).copy_(words(x.numel() * dtype.itemsize))
+            out = torch.empty(world * x.numel(), dtype=dtype, device=device)
+            comm.all_gather_unreg(x, out=out)
+            pairs.append((x.clone(), out))
+    n = 4096 // dtype.itemsize
+    buf_in = words(4096 + 16).view(dtype)
+    buf_out = torch.empty(world * n + 1, dtype=dtype, device=device)
+    x, out = buf_in[1 : 1 + n], buf_out[1:]
+    assert comm.should_custom_ag(x) and x.data_ptr() % 16 and out.data_ptr() % 16
+    comm.all_gather_unreg(x, out=out)
+    pairs.append((x, out))
+    torch.cuda.synchronize()
+    for x, out in pairs:
+        ref = torch.empty_like(out)
+        dist.all_gather_into_tensor(ref, x.contiguous(), group=nccl_group)
+        assert torch.equal(out.view(torch.int16), ref.view(torch.int16))
+
+
 @torch.inference_mode()
 def test_custom_all_reduce_eager_plan_follows_config() -> None:
     """The cached eager launch is rebuilt when the config object is replaced."""
