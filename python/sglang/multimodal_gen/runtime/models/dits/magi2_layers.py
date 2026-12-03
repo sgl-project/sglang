@@ -59,16 +59,30 @@ class Magi2FourierRope(nn.Module):
         self.bands = nn.Parameter(freq_bands(num_bands))
         self._cache = WeakTensorKeyDictionary()
 
-    def forward(self, coords: torch.Tensor) -> torch.Tensor:
+    def forward(
+        self, coords: torch.Tensor, lo: int = 0, hi: int | None = None
+    ) -> torch.Tensor:
+        """Rotary terms for rows ``[lo, hi)``.
+
+        The range is part of the key rather than sliced by the caller: a slice is
+        a fresh tensor object every forward, so caching on it would never hit.
+        """
+        hi = coords.shape[0] if hi is None else hi
         # Coords are per branch and per request, reused by every step of both passes.
         # Bands are not: a reload or a park swap swaps the storage under them.
         if torch.is_grad_enabled():
-            return _fourier_rope(coords=coords, bands=self.bands)
-        fingerprint = (id(self.bands), self.bands.data_ptr(), self.bands._version)
+            return _fourier_rope(coords=coords[lo:hi], bands=self.bands)
+        fingerprint = (
+            id(self.bands),
+            self.bands.data_ptr(),
+            self.bands._version,
+            lo,
+            hi,
+        )
         entry = self._cache.get(coords)
         if entry is not None and entry[0] == fingerprint:
             return entry[1]
-        rope = _fourier_rope(coords=coords, bands=self.bands)
+        rope = _fourier_rope(coords=coords[lo:hi], bands=self.bands)
         self._cache[coords] = (fingerprint, rope)
         return rope
 
@@ -379,7 +393,7 @@ class Magi2PreAdapter(nn.Module):
             time_embed = sinusoidal_embedding_1d(self.time_channel_dim, timestep[lo:hi])
             rows[:, : self.time_channel_dim] = time_embed.to(rows.dtype)
 
-        return rows, self.rope(coords[lo:hi])
+        return rows, self.rope(coords, lo, hi)
 
 
 class Magi2PostAdapter(nn.Module):

@@ -309,6 +309,18 @@ class TestMagi2FourierRope(unittest.TestCase):
         embedding = rope(magi2_coords.video_coords(latent_shape=(1, 1, 1)))
         self.assertTrue(torch.isfinite(embedding).all())
 
+    def test_a_row_range_reuses_the_projection_it_cached(self):
+        """Callers pass the full coords plus a range; slicing a fresh view per step
+        would never hit the cache."""
+        rope = Magi2FourierRope(NUM_BANDS)
+        coords = magi2_coords.video_coords(latent_shape=(3, 4, 5))
+        with torch.no_grad():
+            windowed = rope(coords, 5, 12)
+            self.assertIs(rope(coords, 5, 12), windowed)
+            # A different window is a different value, not the cached one.
+            self.assertIsNot(rope(coords, 0, 7), windowed)
+            self.assertTrue(torch.equal(rope(coords, 5, 12), windowed))
+
 
 class TestApplyPartialRope(unittest.TestCase):
     def _cos_sin(self, tokens, rotary_half):
