@@ -100,6 +100,7 @@ _MAX_GRAPH_INPUTS = 131072
 # 756 KB, where the all-reduce alone still takes 1shot_push), and in between
 # every option is within ~1 us.
 _FUSED_RMSNORM_1SHOT_MAX_BYTES = 256 * 1024
+_FUSED_RMSNORM_PARTIALS = 4096
 # resolved once at import time; explicit constructor sizes take precedence
 _DEFAULT_MAX_SIZE = envs.SGLANG_CUSTOM_ALL_REDUCE_V2_MAX_SIZE_KB.get() * 1024
 # forced per-direction workspace sizes; highest priority, override both the
@@ -296,6 +297,11 @@ class CustomAllReduceV2:
             (_MAX_GRAPH_INPUTS, self.world_size),
             dtype=torch.uint64,
             device=self.device,
+        )
+        # fused 1shot all-reduce + RMSNorm: one tagged sum of squares per
+        # 32-vector segment of a row
+        self._rmsnorm_partials = torch.zeros(
+            _FUSED_RMSNORM_PARTIALS, dtype=torch.int64, device=self.device
         )
         register_v2_push_slot_bytes(group, self._max_push_size)
         _lease = request_symm_workspace(
@@ -582,11 +588,14 @@ class CustomAllReduceV2:
             else:
                 algo = AllReduceAlgo.TWO_SHOT_PUSH
         if algo == AllReduceAlgo.ONE_SHOT_PUSH:
-            # a slot holds a rank's whole input
+            # a slot holds a rank's whole input; a partial per 512-byte segment
+            segments = -(-row_bytes // 512)
             if nbytes > self._max_push_size:
                 return None
+            if num_rows * segments > self._rmsnorm_partials.numel():
+                return None
             return custom_all_reduce_rmsnorm(
-                self.obj, input, residual, weight, eps, algo
+                self.obj, input, residual, weight, eps, algo, self._rmsnorm_partials
             )
         if algo != AllReduceAlgo.TWO_SHOT_PUSH:
             return None

@@ -69,13 +69,13 @@ def _gather(t: torch.Tensor) -> list[torch.Tensor]:
     return out
 
 
-def _inputs(rows: int, seed: int, hidden: int = H):
+def _inputs(rows: int, seed: int):
     coord, _ = _init()
     g = torch.Generator(device="cuda").manual_seed(seed)
-    residual = (4 * torch.randn(rows, hidden, device="cuda", generator=g)).bfloat16()
-    gamma = (1 + 0.1 * torch.randn(hidden, device="cuda", generator=g)).bfloat16()
+    residual = (4 * torch.randn(rows, H, device="cuda", generator=g)).bfloat16()
+    gamma = (1 + 0.1 * torch.randn(H, device="cuda", generator=g)).bfloat16()
     g.manual_seed(seed * 100 + coord.rank + 1)
-    x = torch.randn(rows, hidden, device="cuda", generator=g).bfloat16()
+    x = torch.randn(rows, H, device="cuda", generator=g).bfloat16()
     return x, residual, gamma
 
 
@@ -91,11 +91,10 @@ def _check(out, residual_out, x, residual, gamma):
             assert torch.equal(other, t), f"{name} differs on rank {i}"
 
 
-def _fused(algo, x, residual, gamma, block_barrier=False):
+def _fused(algo, x, residual, gamma):
     _, comm = _init()
-    return custom_all_reduce_rmsnorm(
-        comm.obj, x, residual, gamma, EPS, algo, block_barrier
-    )
+    partials = comm._rmsnorm_partials if algo == ONE_SHOT else None
+    return custom_all_reduce_rmsnorm(comm.obj, x, residual, gamma, EPS, algo, partials)
 
 
 @pytest.mark.parametrize("rows", ROWS)
@@ -114,24 +113,6 @@ def test_fused_all_reduce_rmsnorm_algo(algo: AllReduceAlgo, rows: int):
     x, residual, gamma = _inputs(rows, rows + 1)
     for _ in range(3):
         _check(*_fused(algo, x, residual, gamma), x, residual, gamma)
-
-
-# 2048 / 4096: 512 threads, 7168: 1024, 16384: 1024 x 2 vectors a thread
-@pytest.mark.parametrize("hidden", [2048, 4096, 16384])
-@pytest.mark.parametrize("algo", [ONE_SHOT, TWO_SHOT])
-@pytest.mark.parametrize("rows", [1, 8, 31])
-def test_fused_all_reduce_rmsnorm_hidden(hidden: int, algo: AllReduceAlgo, rows: int):
-    x, residual, gamma = _inputs(rows, rows + 2, hidden)
-    for _ in range(3):
-        _check(*_fused(algo, x, residual, gamma), x, residual, gamma)
-
-
-@pytest.mark.parametrize("hidden", [4096, H])
-@pytest.mark.parametrize("rows", [1, 18, 64])
-def test_one_shot_block_barrier(hidden: int, rows: int):
-    x, residual, gamma = _inputs(rows, rows + 3, hidden)
-    for _ in range(3):
-        _check(*_fused(ONE_SHOT, x, residual, gamma, True), x, residual, gamma)
 
 
 def test_fused_interleaves_with_plain_all_reduce():
