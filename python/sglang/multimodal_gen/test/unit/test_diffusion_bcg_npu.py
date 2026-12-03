@@ -287,7 +287,7 @@ class TestNPUBCGGatingAndDistributed(unittest.TestCase):
         args.residency_mode = lambda _name: "resident"
         return args
 
-    def test_breakable_cuda_graph_default_allows_npu_when_resident(self):
+    def test_breakable_cuda_graph_default_remains_opt_in_on_npu(self):
         args = self._make_server_args()
         with (
             patch.object(current_platform, "is_cuda", return_value=False),
@@ -301,14 +301,16 @@ class TestNPUBCGGatingAndDistributed(unittest.TestCase):
                 return_value=(LTX2_RESIDENT_AUTO_ENABLE_MEM_GB + 1) * 1024**3,
             ),
         ):
-            self.assertTrue(args._breakable_cuda_graph_default())
-
-            args.dit_layerwise_offload = True
             self.assertFalse(args._breakable_cuda_graph_default())
 
-            args.dit_layerwise_offload = False
-            args.enable_torch_compile = True
-            self.assertFalse(args._breakable_cuda_graph_default())
+            args.enable_breakable_cuda_graph = None
+            args._adjust_breakable_cuda_graph_support()
+            self.assertFalse(args.enable_breakable_cuda_graph)
+
+            args.enable_breakable_cuda_graph = True
+            args.warmup_resolutions = [(1024, 1024)]
+            args._adjust_breakable_cuda_graph_support()
+            self.assertTrue(args.enable_breakable_cuda_graph)
 
     def test_group_coordinator_graph_capture_uses_npu_stream(self):
         events: list[str] = []
