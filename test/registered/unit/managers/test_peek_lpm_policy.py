@@ -272,14 +272,14 @@ class TestPendingTreeWalkMatchesMatching(CustomTestCase):
         shared = list(range(20000, 20040))
         for p in ([1] * 50, list(range(100, 160)), shared[:10]):
             self._insert(p)
-        for _ in range(20):
+        for step in range(20):
             ids = [
                 rng.choice([[1] * 50, list(range(100, 160)), shared, [7]])
                 + [rng.randrange(1, 30000)]
                 for _ in range(rng.randrange(1, 30))
             ]
-            peek_q = [self._req(f"r{i}", t) for i, t in enumerate(ids)]
-            lpm_q = [self._req(f"r{i}", t) for i, t in enumerate(ids)]
+            peek_q = [self._req(f"s{step}r{i}", t) for i, t in enumerate(ids)]
+            lpm_q = [self._req(f"s{step}r{i}", t) for i, t in enumerate(ids)]
             peek_order = [r.rid for r in peek_sp.calc_priority(peek_q)]
             lpm_order = [r.rid for r in lpm_sp.calc_priority(lpm_q)]
             self.assertEqual(peek_order, lpm_order)
