@@ -41,12 +41,18 @@ from sglang.multimodal_gen.runtime.layers.rotary_embedding import (
 from sglang.multimodal_gen.runtime.layers.vocab_parallel_embedding import (
     VocabParallelEmbedding,
 )
+from sglang.multimodal_gen.runtime.managers.forward_context import (
+    get_forward_context_or_none,
+)
 from sglang.multimodal_gen.runtime.models.dits.base import BaseDiT
 from sglang.multimodal_gen.runtime.platforms import AttentionBackendEnum
 from sglang.multimodal_gen.runtime.utils.logging_utils import init_logger
 
 logger = init_logger(__name__)
 _HIDREAM_ROPE = BitExactFusionGate("HiDream fused RoPE")
+_HIDREAM_MASKED_GQA = BitExactFusionGate(
+    "HiDream dense grouped attention", per_signature=True
+)
 
 # Checkpoint prefixes that carry no parameter of this model.
 UNUSED_CHECKPOINT_PREFIXES = ("model.visual.", "lm_head.")
@@ -243,7 +249,46 @@ class HiDreamO1Attention(nn.Module):
         else:
             q, k = qwen3_apply_rotary_pos_emb(q, k, cos, sin)
 
-        attn_output = self.attn(q, k, v, attn_mask=attention_mask)
+        ctx = get_forward_context_or_none()
+        params = getattr(getattr(ctx, "forward_batch", None), "sampling_params", None)
+        if (
+            batch_size == 1
+            and self.num_heads == 32
+            and self.num_kv_heads == 8
+            and self.head_dim == 128
+            and q.is_cuda
+            and torch.version.hip is None
+            and q.dtype == torch.bfloat16
+            and attention_mask.dtype == q.dtype
+            and attention_mask.ndim == 4
+            and attention_mask.shape[:2] == (1, 1)
+            and params is not None
+            and params.quality == "lossless"
+            and params.attention_backend_override is None
+            and params.skip_softmax_params is None
+            and not self.attn.allow_cudnn_sdp
+            and not torch.compiler.is_compiling()
+            and torch.cuda.get_device_capability(q.device) == (10, 0)
+            and torch.backends.cuda.mem_efficient_sdp_enabled()
+            and not torch.backends.cuda.cudnn_sdp_enabled()
+        ):
+            attn_output = _HIDREAM_MASKED_GQA.run(
+                lambda: self.attn(
+                    q, k, v, attn_mask=attention_mask, native_masked_gqa=True
+                ),
+                lambda: self.attn(q, k, v, attn_mask=attention_mask),
+                sig=(
+                    q.device,
+                    seq_len,
+                    q.stride(),
+                    k.stride(),
+                    v.stride(),
+                    attention_mask.stride(),
+                ),
+                logger=logger,
+            )
+        else:
+            attn_output = self.attn(q, k, v, attn_mask=attention_mask)
         output, _ = self.o_proj(attn_output.reshape(batch_size, seq_len, -1))
         return output
 

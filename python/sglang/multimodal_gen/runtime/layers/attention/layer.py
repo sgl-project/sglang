@@ -770,6 +770,8 @@ class LocalAttention(nn.Module):
         k: torch.Tensor,
         v: torch.Tensor,
         attn_mask: torch.Tensor | None = None,
+        *,
+        native_masked_gqa: bool = False,
     ) -> torch.Tensor:
         """
         Apply local attention between query, key and value tensors.
@@ -801,7 +803,7 @@ class LocalAttention(nn.Module):
             v_ = v.transpose(1, 2)
             mask = prepare_sdpa_mask(attn_mask, dtype=q_.dtype, device=q_.device)
 
-            if q_.shape[1] != k_.shape[1]:
+            if q_.shape[1] != k_.shape[1] and not native_masked_gqa:
                 repeat_factor = q_.shape[1] // k_.shape[1]
                 k_ = k_.repeat_interleave(repeat_factor, dim=1)
                 v_ = v_.repeat_interleave(repeat_factor, dim=1)
@@ -817,6 +819,8 @@ class LocalAttention(nn.Module):
                 "is_causal": False,
                 "scale": self.softmax_scale,
             }
+            if native_masked_gqa:
+                attn_kwargs["enable_gqa"] = True
             with sdpa_context:
                 return torch.nn.functional.scaled_dot_product_attention(
                     q_,
@@ -834,6 +838,8 @@ class LocalAttention(nn.Module):
         k: torch.Tensor,
         v: torch.Tensor,
         attn_mask: torch.Tensor | None = None,
+        *,
+        native_masked_gqa: bool = False,
     ) -> torch.Tensor:
         return _new_attention_output(q, v)
 
