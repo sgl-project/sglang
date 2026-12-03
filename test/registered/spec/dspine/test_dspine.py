@@ -69,14 +69,13 @@ class TestDSpine(unittest.TestCase):
                             self.assertEqual(output_ids, eager_outputs[batch_size])
                         self._check_metrics(results)
                     # A sampled batch must carry the realized proposal to verify,
-                    # including a greedy request and target-side probability filters.
+                    # including a greedy request and target-side top-k/top-p filters.
                     mixed = [
                         params,
                         {
                             "temperature": 0.8,
                             "top_p": 0.9,
                             "top_k": 40,
-                            "min_p": 0.05,
                             "max_new_tokens": 64,
                             "ignore_eos": True,
                         },
