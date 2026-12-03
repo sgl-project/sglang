@@ -35,18 +35,20 @@ def _check_fused_jacobi_matches_reference(topc):
         else None
     )
     cache = head.hidden_cache(hidden)
-    for _ in range(4):
+    # The fused kernel rounds BF16 intermediates at different boundaries from
+    # eager PyTorch. Check the score gap independently at each Jacobi pass.
+    for passes in range(1, 5):
         prev = torch.cat([anchor[:, None], block[:, :-1]], dim=1)
-        refined = base + head.refine_bias(prev, cache)
-        if candidates is None:
-            block[:, 1:] = refined[:, 1:].argmax(dim=-1)
-        else:
-            scores = refined[:, 1:].gather(-1, candidates)
-            block[:, 1:] = candidates.gather(
-                -1, scores.argmax(dim=-1, keepdim=True)
-            ).squeeze(-1)
-    actual = head.jacobi_refine_greedy(base, hidden, anchor, 4)
-    torch.testing.assert_close(actual, block[:, 1:])
+        scores = (base + head.refine_bias(prev, cache))[:, 1:]
+        actual = head.jacobi_refine_greedy(base, hidden, anchor, passes)
+        selected_scores = scores.gather(-1, actual.unsqueeze(-1)).squeeze(-1)
+        if candidates is not None:
+            assert (candidates == actual.unsqueeze(-1)).any(dim=-1).all().item()
+            scores = scores.gather(-1, candidates)
+        torch.testing.assert_close(
+            selected_scores, scores.amax(dim=-1), rtol=0, atol=0.02
+        )
+        block[:, 1:] = actual
 
 
 @torch.inference_mode()
@@ -116,6 +118,13 @@ def _check_graph_replays_each_blocks_strided_anchor(topc):
     sampler(hidden, batch.input_ids)
     torch.testing.assert_close(replayed, sampler.out)
     torch.testing.assert_close(replayed.view(batch_size, -1)[:, 0], expected.flip(0))
+
+    # Reload a packed projection without recapturing. Replay must see the new
+    # projection at the same storage address and now prefer the opposite token.
+    head.in_proj.weight[0, 2 * rank] = -1
+    head.build_fused_buffers()
+    graph.replay()
+    torch.testing.assert_close(sampler.out.view(batch_size, -1)[:, 0], expected)
 
 
 @unittest.skipUnless(

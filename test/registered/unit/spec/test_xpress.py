@@ -144,10 +144,13 @@ def test_xpress_post_load_refreshes_fused_mixer():
     model.layers = nn.ModuleList()
     model.xpress_head = _head()
     model.post_load_weights()
-    old_mixer = model.xpress_head._fused_buf["mix_kjc"].clone()
+    buffers = model.xpress_head._fused_buf.copy()
+    old_mixer = buffers["mix_kjc"].clone()
     model.xpress_head.fold_from_raw_(torch.randn_like(model.xpress_head.mix_L))
     model.post_load_weights()
-    assert not torch.equal(model.xpress_head._fused_buf["mix_kjc"], old_mixer)
+    for name, buf in buffers.items():
+        assert model.xpress_head._fused_buf[name] is buf
+    assert not torch.equal(buffers["mix_kjc"], old_mixer)
 
 
 def test_xpress_post_load_runs_parent_before_refiner(monkeypatch):
