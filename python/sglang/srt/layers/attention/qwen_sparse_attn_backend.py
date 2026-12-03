@@ -1254,15 +1254,17 @@ class QwenSparseAttnBackend(AttentionBackend):
         self._graph_compressed_lengths = torch.zeros(
             max_num_tokens, dtype=torch.int32, device=self.device
         )
-        self._graph_block_positions = torch.full(
-            (
-                max_num_tokens,
-                max_pages * self.token_to_kv_pool.qsa_compressed_page_size,
-            ),
-            -1,
-            dtype=torch.int32,
-            device=self.device,
-        )
+        self._graph_block_positions = None
+        if owner_group is not None:
+            self._graph_block_positions = torch.full(
+                (
+                    max_num_tokens,
+                    max_pages * self.token_to_kv_pool.qsa_compressed_page_size,
+                ),
+                -1,
+                dtype=torch.int32,
+                device=self.device,
+            )
         self._graph_prefix_lengths = torch.zeros(
             max_num_tokens, dtype=torch.int32, device=self.device
         )
@@ -1366,7 +1368,11 @@ class QwenSparseAttnBackend(AttentionBackend):
                 :metadata_rows
             ],
             graph_compressed_lengths=self._graph_compressed_lengths[:metadata_rows],
-            decode_block_positions=self._graph_block_positions[:metadata_rows],
+            decode_block_positions=(
+                self._graph_block_positions[:metadata_rows]
+                if self._graph_block_positions is not None
+                else None
+            ),
             graph_prefix_lengths=self._graph_prefix_lengths[:metadata_rows],
             decode_logical_positions=self._graph_logical_positions[:metadata_rows],
             pending_ring_slots=self._graph_state_slots[:metadata_rows],

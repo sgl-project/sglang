@@ -148,46 +148,50 @@ def _qsa_graph_row_metadata_kernel(
     # page-aligned req_to_token row; the scoring kernels turn them into
     # compressed slots as page_id * (FULL_PAGE // RATIO) + block_in_page.
     table_row = page_table_ptr + row.to(tl.int64) * max_pages
-    positions_row = block_positions_ptr + row.to(tl.int64) * max_pages * COMPRESSED_PAGE
     offs = tl.arange(0, PAGE_BLOCK)
     row_width_pages = req_to_token_row_stride // FULL_PAGE
     visible_pages = tl.cdiv(compressed, COMPRESSED_PAGE)
-    local_page_count = 0
-    local_block_count = 0
-    for p0 in range(0, visible_pages, PAGE_BLOCK):
-        idx = p0 + offs
+    if WORLD_SIZE == 1:
+        idx = tl.program_id(1) * PAGE_BLOCK + offs
         valid = idx < tl.minimum(visible_pages, tl.minimum(max_pages, row_width_pages))
         loc = tl.load(
             req_to_token_ptr + token_row + idx * FULL_PAGE, mask=valid, other=0
         )
-        global_page = tl.maximum(loc // FULL_PAGE, 0)
-        owner = valid & (global_page % WORLD_SIZE == RANK)
-        owner_i = owner.to(tl.int32)
-        local_indices = local_page_count + tl.cumsum(owner_i, axis=0) - 1
-        tl.store(
-            table_row + local_indices,
-            global_page // WORLD_SIZE,
-            mask=owner,
+        tl.store(table_row + idx, tl.maximum(loc // FULL_PAGE, 0), mask=valid)
+        if tl.program_id(1) == 0:
+            tl.store(compressed_lens_ptr + row, compressed)
+    else:
+        positions_row = (
+            block_positions_ptr + row.to(tl.int64) * max_pages * COMPRESSED_PAGE
         )
-        blocks = tl.maximum(
-            0,
-            tl.minimum(
-                COMPRESSED_PAGE,
-                compressed - idx * COMPRESSED_PAGE,
-            ),
-        )
-        for k in tl.static_range(COMPRESSED_PAGE):
-            block_valid = owner & (k < blocks)
-            tl.store(
-                positions_row + local_indices * COMPRESSED_PAGE + k,
-                tl.where(block_valid, idx * COMPRESSED_PAGE + k, -1),
-                mask=owner,
+        local_page_count = 0
+        local_block_count = 0
+        for p0 in range(0, visible_pages, PAGE_BLOCK):
+            idx = p0 + offs
+            valid = idx < tl.minimum(
+                visible_pages, tl.minimum(max_pages, row_width_pages)
             )
-        local_page_count += tl.sum(owner_i, axis=0)
-        local_block_count += tl.sum(tl.where(owner, blocks, 0), axis=0)
-    # Consumers are bounded by local_block_count, so graph replays may leave the
-    # unreachable tail intact when a sequence shrinks.
-    tl.store(compressed_lens_ptr + row, local_block_count)
+            loc = tl.load(
+                req_to_token_ptr + token_row + idx * FULL_PAGE, mask=valid, other=0
+            )
+            global_page = tl.maximum(loc // FULL_PAGE, 0)
+            owner = valid & (global_page % WORLD_SIZE == RANK)
+            owner_i = owner.to(tl.int32)
+            local_indices = local_page_count + tl.cumsum(owner_i, axis=0) - 1
+            tl.store(table_row + local_indices, global_page // WORLD_SIZE, mask=owner)
+            blocks = tl.minimum(
+                tl.maximum(compressed - idx * COMPRESSED_PAGE, 0), COMPRESSED_PAGE
+            )
+            for k in tl.static_range(COMPRESSED_PAGE):
+                block_valid = owner & (k < blocks)
+                tl.store(
+                    positions_row + local_indices * COMPRESSED_PAGE + k,
+                    tl.where(block_valid, idx * COMPRESSED_PAGE + k, -1),
+                    mask=owner,
+                )
+            local_page_count += tl.sum(owner_i, axis=0)
+            local_block_count += tl.sum(tl.where(owner, blocks, 0), axis=0)
+        tl.store(compressed_lens_ptr + row, local_block_count)
 
 
 def supports_graph_metadata_kernels(pool, device) -> bool:
@@ -238,7 +242,12 @@ def launch_graph_metadata(
             num_padding,
             num_warps=1,
         )
-    _qsa_graph_row_metadata_kernel[(num_rows, 1)](
+    world_size = (
+        compressed_sharding.world_size if compressed_sharding is not None else 1
+    )
+    _qsa_graph_row_metadata_kernel[
+        (num_rows, triton.cdiv(max_pages, 128) if world_size == 1 else 1)
+    ](
         row_seq_lens,
         row_req_pool,
         indexer.graph_compressed_lengths,
@@ -255,9 +264,7 @@ def launch_graph_metadata(
         RATIO=indexer.compress_ratio,
         FULL_PAGE=pool.qsa_compressed_page_size * indexer.compress_ratio,
         COMPRESSED_PAGE=pool.qsa_compressed_page_size,
-        WORLD_SIZE=(
-            compressed_sharding.world_size if compressed_sharding is not None else 1
-        ),
+        WORLD_SIZE=world_size,
         RANK=(compressed_sharding.rank if compressed_sharding is not None else 0),
         PAGE_BLOCK=128,
         seq_lens_ptr=seq_lens,
@@ -367,7 +374,9 @@ def launch_draft_graph_metadata(args, seq_lens, req_pool_indices, bs, num_paddin
     ) = args
     if bs == 0:
         return
-    _qsa_draft_graph_metadata_kernel[(bs, 1, len(buffers))](
+    _qsa_draft_graph_metadata_kernel[
+        (bs, triton.cdiv(max_pages, 128) if world_size == 1 else 1, len(buffers))
+    ](
         buffers,
         seq_lens,
         req_pool_indices,

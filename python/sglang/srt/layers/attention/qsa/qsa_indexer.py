@@ -65,12 +65,12 @@ def _qsa_prefill_row_chunk_size(
     collective_keys: int | None = None,
     collective_world_size: int = 1,
 ) -> int:
-    if rows <= 0 or keys <= 0:
-        return max(rows, 1)
     if collective_keys is not None:
         if collective_world_size <= 0:
             raise ValueError("collective_world_size must be positive")
         keys = -(collective_keys // -collective_world_size)
+    if rows <= 0 or keys <= 0:
+        return max(rows, 1)
     block_q = max(1, 128 // heads)
     bytes_per_row = keys * torch.float32.itemsize
     max_padded_rows = max(block_q, _QSA_PREFILL_LOGITS_BUDGET_BYTES // bytes_per_row)
@@ -245,12 +245,13 @@ class QSAIndexer(MultiPlatformOp):
 
                 key_state_buffer = pool.get_qsa_key_state_buffer(self.layer_id)
                 fused_state_slots = cache_loc[: qk.shape[0]].long()
-                assert_qsa_indices_in_bounds(
-                    fused_state_slots,
-                    key_state_buffer.shape[0],
-                    valid_mask=torch.ones_like(fused_state_slots, dtype=torch.bool),
-                    label="QSA pending-state write locations",
-                )
+                if os.environ.get("SGLANG_QSA_DEBUG_BOUNDS") == "1":
+                    assert_qsa_indices_in_bounds(
+                        fused_state_slots,
+                        key_state_buffer.shape[0],
+                        valid_mask=torch.ones_like(fused_state_slots, dtype=torch.bool),
+                        label="QSA pending-state write locations",
+                    )
                 q = qsa_index_q_norm_rope_store(
                     qk,
                     positions.long(),
@@ -809,9 +810,6 @@ class QSAIndexer(MultiPlatformOp):
             and not is_batch_invariant_mode_enabled()
             and getattr(self, "distributed_topk_group", None) is None
         )
-        skip_local_scores = (
-            use_fast_topk and getattr(self, "distributed_topk_group", None) is None
-        )
         with torch.profiler.record_function("qsa.local_scan"):
             logits = qsa_mqa_decode(
                 q,
@@ -819,7 +817,7 @@ class QSAIndexer(MultiPlatformOp):
                 compressed_page_table,
                 compressed_lengths,
                 max_model_len,
-                min_scored_len=self.block_topk if skip_local_scores else 0,
+                min_scored_len=self.block_topk if use_fast_topk else 0,
                 rows_per_request=rows_per_request,
                 num_query_heads=self.index_n_heads,
             )
@@ -1048,15 +1046,11 @@ class QSAIndexer(MultiPlatformOp):
             state_slots=state_slots,
             state_stored=state_stored,
         )
-        static_buffers = (
-            getattr(
-                indexer_metadata.token_to_kv_pool,
-                "qsa_cache_sharding_buffers",
-                None,
+        static_buffers = None
+        if indexer_metadata.is_cuda_graph:
+            static_buffers = getattr(
+                indexer_metadata.token_to_kv_pool, "qsa_cache_sharding_buffers", None
             )
-            if indexer_metadata.is_cuda_graph
-            else None
-        )
         if forward_mode.is_decode() or is_target_verify or is_draft_extend:
             compressed_cache, page_table, compressed_lengths, max_model_len = (
                 indexer_metadata.get_decode_mqa_inputs(self.layer_id)
