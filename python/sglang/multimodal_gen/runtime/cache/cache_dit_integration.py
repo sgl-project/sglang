@@ -14,7 +14,9 @@ import torch.distributed as dist
 
 from sglang.multimodal_gen.runtime.distributed.parallel_state import (
     get_classifier_free_guidance_world_size,
+    get_dit_group,
     get_ring_parallel_world_size,
+    get_tp_sp_group,
     get_tp_world_size,
     get_ulysses_parallel_world_size,
 )
@@ -31,8 +33,6 @@ try:
         DBCacheConfig,
         DMDCalibratorConfig,
         ForwardPattern,
-        ParallelismBackend,
-        ParallelismConfig,
         ParamsModifier,
         TaylorSeerCalibratorConfig,
         steps_mask,
@@ -49,12 +49,9 @@ except ImportError:
         steps_mask,
     )
     from cache_dit.caching.block_adapters import BlockAdapterRegister
-    from cache_dit.parallelism import ParallelismBackend, ParallelismConfig
 
     # DMD calibrator requires cache-dit >= 1.5.0; guarded at enable time
     DMDCalibratorConfig = None
-
-from sglang.multimodal_gen.runtime.distributed.parallel_state import get_dit_group
 
 _original_similarity = None
 
@@ -117,7 +114,32 @@ def _patch_cache_dit_similarity():
                 prefix=prefix,
             )
 
-        # Adapted from https://github.com/vipshop/cache-dit/blob/main/src/cache_dit/caching/cache_contexts/cache_manager.py#L495-L523
+        # Match upstream early guards before issuing collectives.
+        if threshold <= 0.0:
+            self.add_residual_diff(-0.0)
+            return False
+
+        if threshold >= 1.0:
+            self.add_residual_diff(-1.0)
+            return True
+
+        if t1.shape != t2.shape:
+            self.add_residual_diff(-2.0)
+            return False
+
+        if hasattr(self, "enable_separate_cfg") and all(
+            (
+                self.enable_separate_cfg(),
+                self.is_separate_cfg_step(),
+                not self.cfg_diff_compute_separate(),
+                self.get_current_step_residual_diff() is not None,
+            )
+        ):
+            diff = self.get_current_step_residual_diff()
+            self.add_residual_diff(diff)
+            return diff < threshold
+
+        # Adapted from https://github.com/vipshop/cache-dit/blob/main/src/cache_dit/caching/cache_contexts/cache_manager.py#L591-L619
         condition_thresh = self.get_important_condition_threshold()
         if condition_thresh > 0.0:
             raw_diff = (t1 - t2).abs()
@@ -136,20 +158,96 @@ def _patch_cache_dit_similarity():
             mean_diff = (t1 - t2).abs().mean()
             mean_t1 = t1.abs().mean()
 
-        dist.all_reduce(mean_diff, op=dist.ReduceOp.AVG, group=target_group)
-        dist.all_reduce(mean_t1, op=dist.ReduceOp.AVG, group=target_group)
+        # Use a single contiguous float32 SUM all_reduce instead of two AVG calls:
+        # 1) ReduceOp.SUM is portable across NCCL, HCCL (Ascend NPU), and Gloo.
+        # 2) The 1 / group_size factor cancels in the mean_diff / mean_t1 ratio.
+        # 3) Packing both scalars into one tensor halves collective latency.
+        stats = torch.stack(
+            (
+                mean_diff.detach().to(torch.float32),
+                mean_t1.detach().to(torch.float32),
+            )
+        ).contiguous()
+        dist.all_reduce(stats, op=dist.ReduceOp.SUM, group=target_group)
 
-        diff = (mean_diff / mean_t1).item()
+        diff = (stats[0] / stats[1]).item()
         self.add_residual_diff(diff)
         return diff < threshold
 
     cache_manager.CachedContextManager.similarity = patched_similarity
 
 
+@dataclass
+class _SglangParallelismMetadata:
+    """Side-effect-free parallelism descriptor for cache-dit summary output.
+
+    SGLang manages distributed groups externally and always passes
+    ``parallelism_config=None`` to ``cache_dit.enable_cache()``. Instantiating
+    ``cache_dit.ParallelismConfig`` directly triggers
+    ``_maybe_init_hybrid_meshes()`` when both SP and TP are active, which calls
+    ``init_device_mesh`` over ranks ``[0, ..., ring * ulysses * tp - 1]`` and
+    raises on ranks outside that prefix (for example ranks 8..15 under
+    ``tp=2, sp=4, cfg=2`` on 16 devices).
+    """
+
+    ulysses_size: Optional[int] = None
+    ring_size: Optional[int] = None
+    tp_size: Optional[int] = None
+    cfg_size: Optional[int] = None
+
+    def enabled(self) -> bool:
+        return (
+            (self.ulysses_size is not None and self.ulysses_size > 1)
+            or (self.ring_size is not None and self.ring_size > 1)
+            or (self.tp_size is not None and self.tp_size > 1)
+        )
+
+    def cp_enabled(self) -> bool:
+        return (self.ulysses_size is not None and self.ulysses_size > 1) or (
+            self.ring_size is not None and self.ring_size > 1
+        )
+
+    def tp_enabled(self) -> bool:
+        return self.tp_size is not None and self.tp_size > 1
+
+    def hybrid_enabled(self) -> bool:
+        return self.cp_enabled() and self.tp_enabled()
+
+    def strify(
+        self,
+        details: bool = False,
+        text_encoder: bool = False,
+        vae: bool = False,
+        controlnet: bool = False,
+    ) -> str:
+        if details:
+            parts = ["SglangParallelism(backend=sglang"]
+            if self.ulysses_size is not None:
+                parts.append(f"ulysses_size={self.ulysses_size}")
+            if self.ring_size is not None:
+                parts.append(f"ring_size={self.ring_size}")
+            if self.tp_size is not None:
+                parts.append(f"tp_size={self.tp_size}")
+            if self.cfg_size is not None and self.cfg_size > 1:
+                parts.append(f"cfg_size={self.cfg_size}")
+            return ", ".join(parts) + ")"
+
+        parts = []
+        if self.ulysses_size is not None:
+            parts.append(f"Ulysses{self.ulysses_size}")
+        if self.ring_size is not None:
+            parts.append(f"Ring{self.ring_size}")
+        if self.tp_size is not None:
+            parts.append(f"TP{self.tp_size}")
+        if self.cfg_size is not None and self.cfg_size > 1:
+            parts.append(f"CFG{self.cfg_size}")
+        return "_".join(parts)
+
+
 def _build_parallelism_config(
     sp_group: Optional[torch.distributed.ProcessGroup],
     tp_group: Optional[torch.distributed.ProcessGroup],
-):
+) -> Optional[_SglangParallelismMetadata]:
     if sp_group is None and tp_group is None:
         return None
 
@@ -163,12 +261,38 @@ def _build_parallelism_config(
     if tp_group is not None:
         tp_size = get_tp_world_size()
 
-    return ParallelismConfig(
-        backend=ParallelismBackend.AUTO,
+    try:
+        cfg_size = get_classifier_free_guidance_world_size()
+    except AssertionError:
+        cfg_size = None
+
+    return _SglangParallelismMetadata(
         ulysses_size=ulysses_size,
         ring_size=ring_size,
         tp_size=tp_size,
+        cfg_size=cfg_size,
     )
+
+
+def _attach_sglang_parallel_groups(
+    context_manager,
+    sp_group: Optional[torch.distributed.ProcessGroup],
+    tp_group: Optional[torch.distributed.ProcessGroup],
+) -> None:
+    if context_manager is None:
+        return
+
+    context_manager._sglang_sp_group = sp_group
+    context_manager._sglang_tp_group = tp_group
+    # In mixed TP + SP (Ulysses/Ring) mode, cache-dit decisions must agree
+    # across the per-branch TP x SP slice without crossing CFG, DP, or PP peers.
+    tp_sp_group = None
+    if sp_group is not None and tp_group is not None:
+        tp_sp_coordinator = get_tp_sp_group()
+        tp_sp_group = (
+            tp_sp_coordinator.device_group if tp_sp_coordinator is not None else None
+        )
+    context_manager._sglang_tp_sp_group = tp_sp_group
 
 
 def _mark_transformer_parallelized(transformer, config):
@@ -670,22 +794,10 @@ def enable_cache_on_transformer(
     if custom_adapter is not None:
         transformer._sglang_cache_dit_adapter = custom_adapter
 
-    if parallelism_config is not None:
-        context_manager = getattr(transformer, "_context_manager", None)
-        if context_manager is not None:
-            context_manager._sglang_sp_group = sp_group
-            context_manager._sglang_tp_group = tp_group
-            # In mixed TP + SP (Ulysses/Ring) mode, cache-dit decisions must be consistent
-            # across the full TP×SP model-parallel slice. Prefer using SGLang's DIT group
-            # as a conservative superset group; fallback to None.
-            tp_sp_group = None
-            if sp_group is not None and tp_group is not None:
-                tp_sp_group = get_dit_group()
-
-            context_manager._sglang_tp_sp_group = tp_sp_group
+    context_manager = getattr(transformer, "_context_manager", None)
+    _attach_sglang_parallel_groups(context_manager, sp_group, tp_group)
 
     if joint_cfg_decision and get_classifier_free_guidance_world_size() > 1:
-        context_manager = getattr(transformer, "_context_manager", None)
         if context_manager is not None:
             # The DiT group spans the CFG ranks (and any TP ranks within them).
             context_manager._sglang_tp_sp_group = get_dit_group()
@@ -737,6 +849,8 @@ def enable_cache_on_dual_transformer(
             "Please provide it in CacheDitConfig."
         )
 
+    effective_separate_cfg = adapter_spec.has_separate_cfg and has_separate_cfg
+
     # Build DBCacheConfig for primary transformer
     primary_cache_config = DBCacheConfig(
         num_inference_steps=primary_config.num_inference_steps,
@@ -747,6 +861,7 @@ def enable_cache_on_dual_transformer(
         max_continuous_cached_steps=primary_config.max_continuous_cached_steps,
         steps_computation_mask=primary_config.steps_computation_mask,
         steps_computation_policy=primary_config.steps_computation_policy,
+        enable_separate_cfg=effective_separate_cfg,
     )
 
     # Build DBCacheConfig for secondary transformer
@@ -759,6 +874,7 @@ def enable_cache_on_dual_transformer(
         max_continuous_cached_steps=secondary_config.max_continuous_cached_steps,
         steps_computation_mask=secondary_config.steps_computation_mask,
         steps_computation_policy=secondary_config.steps_computation_policy,
+        enable_separate_cfg=effective_separate_cfg,
     )
 
     # Build calibrator configs. DMD and TaylorSeer are mutually exclusive
@@ -854,7 +970,9 @@ def enable_cache_on_dual_transformer(
         )
 
     parallelism_config = _build_parallelism_config(sp_group, tp_group)
-    if parallelism_config is not None:
+    if parallelism_config is not None or (
+        dist.is_initialized() and dist.get_world_size() > 1
+    ):
         _patch_cache_dit_similarity()
 
     _mark_transformer_parallelized(transformer, parallelism_config)
@@ -881,24 +999,15 @@ def enable_cache_on_dual_transformer(
             params_modifiers=[primary_modifier, secondary_modifier],
             check_forward_pattern=adapter_spec.check_forward_pattern,
             check_num_outputs=adapter_spec.check_num_outputs,
-            has_separate_cfg=adapter_spec.has_separate_cfg and has_separate_cfg,
+            has_separate_cfg=effective_separate_cfg,
         ),
         parallelism_config=None,
     )
 
-    if parallelism_config is not None:
-        for t in [transformer, transformer_2]:
-            context_manager = getattr(t, "_context_manager", None)
-            if context_manager is not None:
-                context_manager._sglang_sp_group = sp_group
-                context_manager._sglang_tp_group = tp_group
-                tp_sp_group = None
-                if sp_group is not None and tp_group is not None:
-                    try:
-                        tp_sp_group = get_dit_group()
-                    except Exception:
-                        tp_sp_group = None
-                context_manager._sglang_tp_sp_group = tp_sp_group
+    for t in (transformer, transformer_2):
+        _attach_sglang_parallel_groups(
+            getattr(t, "_context_manager", None), sp_group, tp_group
+        )
 
     return transformer, transformer_2
 
