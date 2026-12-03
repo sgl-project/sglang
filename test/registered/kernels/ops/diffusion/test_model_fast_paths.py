@@ -2091,6 +2091,43 @@ def test_qwen21_vae_folded_upsampler_follows_the_weights_and_moves(qwen21_vae_ga
         )
 
 
+@pytest.mark.skipif(
+    not torch.cuda.is_available() or torch.cuda.get_device_capability() != (10, 3),
+    reason="SM103 high-quality deconvolution",
+)
+@torch.no_grad()
+def test_qwen21_high_upsample_view_and_weight_lifetime():
+    gate = VaeFastPathGate()
+    gate.enabled = gate.high = True
+    conv = torch.nn.Conv2d(288, 288, 3, padding=1, device="cuda", dtype=torch.bfloat16)
+    chain = torch.nn.Sequential(torch.nn.Upsample(scale_factor=2, mode="nearest"), conv)
+    wrapper = qwen21_vae_opt.FusedUpsample2xConv(chain, gate).to(
+        memory_format=torch.channels_last
+    )
+    x = torch.randn((1, 288, 512, 512), device="cuda", dtype=torch.bfloat16).contiguous(
+        memory_format=torch.channels_last
+    )
+    cropped = wrapper.forward_no_bias(x)
+    padded = wrapper._sgl_folded
+    assert padded.shape == (288, 320, 4, 4)
+    assert cropped.shape == (1, 288, 1024, 1024)
+    assert cropped.stride(1) == 1 and cropped.stride(3) == 320
+    reference = F.conv_transpose2d(x, padded, stride=2, padding=1)
+    assert torch.equal(cropped, reference[:, :288])
+    del cropped, reference
+    gate.high = False
+    native = wrapper.forward_no_bias(x)
+    assert wrapper._sgl_folded.shape == (288, 288, 4, 4)
+    assert torch.equal(
+        native, F.conv_transpose2d(x, wrapper._sgl_folded, stride=2, padding=1)
+    )
+    del native
+    conv.weight.zero_()
+    gate.high = True
+    assert torch.count_nonzero(wrapper.forward_no_bias(x)).item() == 0
+    assert wrapper.state_dict().keys() == {"1.weight", "1.bias"}
+
+
 def test_qwen21_vae_fold_rejects_convs_it_cannot_express():
     good = torch.nn.Conv2d(4, 6, 3, padding=1)
     assert fold_upsample2x_conv2d_weight(good).shape == (4, 6, 4, 4)

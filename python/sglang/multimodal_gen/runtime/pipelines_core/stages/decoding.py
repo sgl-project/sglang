@@ -435,6 +435,7 @@ class DecodingStage(PipelineStage):
             with use_vae_fast_path(
                 vae,
                 quality_allows(batch.sampling_params.quality, "lossless"),
+                high=batch.sampling_params.quality == "high",
             ):
                 decode_latents = server_args.pipeline_config.prepare_decoding_latents(
                     batch, server_args=server_args, vae=vae
