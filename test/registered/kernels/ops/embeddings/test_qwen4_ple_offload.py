@@ -6,7 +6,7 @@ import pytest
 import torch
 from torch import nn
 
-from sglang.srt.configs.qwen4_exp import Qwen4ExpTextConfig
+from sglang.srt.configs.qwen4_exp import Qwen4ExpConfig, Qwen4ExpTextConfig
 from sglang.srt.layers.quantization.unquant import UnquantizedEmbeddingMethod
 from sglang.srt.layers.utils.common import set_weight_attrs
 from sglang.srt.layers.vocab_parallel_embedding import (
@@ -308,6 +308,35 @@ def test_qwen4_ple_offload_avoids_device_table(single_rank_runtime_context):
     assert emb.weight.device.type == "cpu" and emb.weight.is_pinned()
     assert emb.weight_scale.device.type == DEVICE
     assert not any(t.is_meta for t in (*layer.parameters(), *layer.buffers()))
+
+
+def test_qwen4_encoder_only_post_load_precompile(single_rank_runtime_context):
+    from sglang.srt.model_executor.model_runner_components.load_model_utils import (
+        maybe_precompile_model_kernels_after_loading,
+    )
+
+    config = Qwen4ExpConfig(
+        text_config={"hidden_size": 16, "num_attention_heads": 2, "vocab_size": 64},
+        vision_config={
+            "hidden_size": 16,
+            "intermediate_size": 32,
+            "num_heads": 2,
+            "depth": 1,
+            "out_hidden_size": 16,
+            "deepstack_visual_indexes": [],
+        },
+    )
+    config.encoder_only = True
+    with (
+        get_parallel().override(
+            pp_group=SimpleNamespace(
+                is_first_rank=True, is_last_rank=True, world_size=1
+            )
+        ),
+        torch.device(DEVICE),
+    ):
+        model = qwen4_exp_module.Qwen4ExpForConditionalGeneration(config)
+    maybe_precompile_model_kernels_after_loading(model, DEVICE)
 
 
 def _file_backend_supported() -> bool:
