@@ -3,7 +3,7 @@ from __future__ import annotations
 import logging
 import time
 import traceback
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass, field
 from typing import (
     TYPE_CHECKING,
@@ -65,6 +65,7 @@ from sglang.srt.managers.scheduler_components.request_list import (
     ListKind,
     assert_empty,
 )
+from sglang.srt.mem_cache.pool_host.base import host_memory_budget_scope
 from sglang.srt.model_executor.model_runner_components.weight_updater import (
     unwrap_local_serialized_tensors,
 )
@@ -580,6 +581,20 @@ class SchedulerWeightUpdaterManager:
         if tags is None or len(tags) == 0:
             tags = GPU_MEMORY_ALL_TYPES
 
+        hicache_budget = None
+        if GPU_MEMORY_TYPE_KV_CACHE in tags and get_memory().release_hicache:
+            scheduler = self.scheduler
+            prepare = (
+                getattr(scheduler.tree_cache, "prepare_resume_memory_occupation", None)
+                if scheduler is not None
+                else None
+            )
+            if prepare is not None:
+                hicache_budget = prepare()
+            # Sample on every control rank before any of them allocates. This
+            # precedes tag filtering so an already-resumed rank still joins.
+            control_request_barrier()
+
         # Only released tags; each is cleared once its own resume succeeds.
         tags = self.offload_tags.intersection(tags)
 
@@ -614,7 +629,13 @@ class SchedulerWeightUpdaterManager:
                         scheduler.tree_cache, "resume_memory_occupation", None
                     )
                     if resume_hicache is not None:
-                        resume_hicache()
+                        budget_scope = (
+                            host_memory_budget_scope(hicache_budget)
+                            if hicache_budget is not None
+                            else nullcontext()
+                        )
+                        with budget_scope:
+                            resume_hicache()
                 if scheduler.disaggregation_mode == DisaggregationMode.DECODE:
                     queue = getattr(scheduler, "disagg_decode_prealloc_queue", None)
                     if queue is not None:

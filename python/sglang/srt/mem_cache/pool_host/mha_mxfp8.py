@@ -116,6 +116,13 @@ class MHATokenToKVPoolMXFP8Host(MHATokenToKVPoolHost):
     def _host_buffer_attr_names(self) -> tuple[str, ...]:
         return (*super()._host_buffer_attr_names(), "k_scale_host", "v_scale_host")
 
+    def _host_derived_attr_names(self) -> tuple[str, ...]:
+        return (
+            *super()._host_derived_attr_names(),
+            "k_scale_host_layers",
+            "v_scale_host_layers",
+        )
+
     def _post_init_host_buffers(self) -> None:
         super()._post_init_host_buffers()
         self._init_scale_buffers(self._k_scales, self._v_scales)

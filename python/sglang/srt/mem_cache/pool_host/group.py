@@ -15,7 +15,11 @@ from sglang.srt.mem_cache.hicache_storage import (
     merge_source_transfers,
 )
 from sglang.srt.mem_cache.kv.memory.views import MHAKVView
-from sglang.srt.mem_cache.pool_host.base import HostKVCache, shared_host_layout_domains
+from sglang.srt.mem_cache.pool_host.base import (
+    HostKVCache,
+    host_memory_budget_plain_hugetlb,
+    shared_host_layout_domains,
+)
 from sglang.srt.mem_cache.pool_host.npu_host_memory import get_host_memory_backend
 from sglang.srt.utils import is_npu
 
@@ -95,6 +99,31 @@ class HostPoolGroup:
             release = getattr(entry.host_pool, "release_memory_occupation", None)
             if release is not None:
                 release()
+
+    def prepare_resume_memory_occupation(self) -> tuple[int, int] | None:
+        """Sample one budget for every pool before any rank starts allocating."""
+        if not self.memory_occupation_released:
+            return None
+        # A logical anchor owns no backing or allocator. Use a released leaf;
+        # every pool in the group is built with the same allocator policy.
+        pool = next(
+            (
+                entry.host_pool
+                for entry in self.entries
+                if getattr(entry.host_pool, "_host_memory_released", False)
+                and not getattr(entry.host_pool, "_is_dummy", False)
+            ),
+            None,
+        )
+        if pool is None:
+            return None
+        device = getattr(pool, "_transfer_device", None)
+        if device is None:
+            device = getattr(pool, "_buffer_device", None)
+        if device is None:
+            pages = getattr(pool, "_device_page_buffer", None)
+            device = pages.device if pages is not None else None
+        return host_memory_budget_plain_hugetlb(pool.allocator, device)
 
     def resume_memory_occupation(self) -> None:
         """Restore every pool in the group that was offloaded."""

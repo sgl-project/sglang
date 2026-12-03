@@ -568,6 +568,11 @@ class UnifiedRadixCache(BasePrefixCache):
         if self.cache_controller is not None:
             self.cache_controller.mem_pool_host.release_memory_occupation()
 
+    def prepare_resume_memory_occupation(self) -> tuple[int, int] | None:
+        if self.enable_storage or self.cache_controller is None:
+            return None
+        return self.cache_controller.mem_pool_host.prepare_resume_memory_occupation()
+
     def resume_memory_occupation(self) -> None:
         if self.enable_storage:
             return
