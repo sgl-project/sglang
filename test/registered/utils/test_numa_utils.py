@@ -12,9 +12,11 @@ from sglang.srt.utils.numa_utils import (
     _numactl_cpu_mem_args,
     _probe_numactl_args,
     configure_subprocess,
+    get_numa_node_if_available,
     numa_bind_to_node,
 )
 from sglang.test.ci.ci_register import register_cpu_ci, register_cuda_ci
+from sglang.test.test_utils import CustomTestCase
 
 register_cpu_ci(est_time=6, suite="base-a-test-cpu")
 register_cuda_ci(est_time=7, stage="base-c", runner_config="4-gpu-gb300")
@@ -44,9 +46,32 @@ def _get_gpu_info():
 _gpu_name, _gpu_count = _get_gpu_info()
 
 
-class TestNumaBindIntersection(unittest.TestCase):
+class TestNumaBindIntersection(CustomTestCase):
     """Tests for constraint-aware NUMA binding (node CPUs intersected with the
     process's allowed CPUs)."""
+
+    @patch.dict(os.environ, {"SGLANG_AUTO_NUMA_BIND": "1"})
+    @patch("sglang.srt.utils.numa_utils._is_numa_available", return_value=True)
+    @patch("sglang.srt.utils.numa_utils._query_numa_node_for_gpu", return_value=[0])
+    @patch("sglang.srt.utils.numa_utils._node_cpus", return_value=set(range(128)))
+    def test_automatic_binding_preserves_cpu_capacity(self, _cpus, _gpu, _available):
+        """Automatic NUMA binding must not collapse a worker's CPU allocation."""
+        for local, remote, expected in (
+            (2, 28, None),
+            (14, 16, None),
+            (15, 15, 0),
+            (28, 2, 0),
+            (128, 384, 0),
+        ):
+            allowed = set(range(local)) | set(range(128, 128 + remote))
+            with (
+                self.subTest(local=local, remote=remote),
+                patch("os.sched_getaffinity", return_value=allowed, create=True),
+            ):
+                self.assertEqual(
+                    get_numa_node_if_available(MagicMock(numa_node=None), gpu_id=0),
+                    expected,
+                )
 
     @patch("os.sched_getaffinity", return_value=set(range(72)))
     @patch("sglang.srt.utils.numa_utils._node_cpus", return_value=set(range(72)))
